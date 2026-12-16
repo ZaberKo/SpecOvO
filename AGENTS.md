@@ -1,4 +1,4 @@
-# SpecOvO Workspace Rules
+# Spec-as-Source Workspace Rules
 
 This repository follows a **Spec-as-Source** workflow:
 - **Human (Admin)** defines intent, makes product/architecture/taste decisions, approves `spec/changes/` plans, and accepts deliverables from black-box evidence. The human never hand-writes code or reviews raw code diffs.
@@ -8,7 +8,7 @@ This repository follows a **Spec-as-Source** workflow:
 
 ## Language Policy
 
-- **Repository files**: Write all repository prose, identifiers, specs, skills, comments, tests, and Git commit messages in **English** (American spelling). Quoted user-facing localized copy literals (e.g., Chinese Feishu card/reply strings) and i18n test fixtures are permitted where required by product behavior.
+- **Repository files**: Write all repository prose, identifiers, specs, skills, comments, tests, and Git commit messages in **English** (American spelling). Quoted user-facing localized copy literals (e.g., localized UI/message strings) and i18n test fixtures are permitted where required by product behavior.
 - **Conversation**: Converse with the user in **Chinese** (unless the user switches language).
 
 ## Context Pointers

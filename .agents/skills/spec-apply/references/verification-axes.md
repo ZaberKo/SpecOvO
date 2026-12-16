@@ -3,7 +3,7 @@
 After completing all `tasks.md` slices, launch two parallel fresh-context referee subagents via `invoke_subagent` using **`TypeName: "self"`** (so referees have full search, shell, and browser verification tools). Both referees evaluate the **current live repository state on disk** and report back via `send_message`. Keep their reports separate so passing one axis never masks failing the other.
 
 **Mandatory Non-Mutation & Isolation Rule (include verbatim in BOTH referee prompts)**:
-> "You are a black-box/audit referee. Do NOT edit, format, stage, or commit any repository files (`src/`, `tests/`, `spec/`, `.agents/`, or config files). Write any temporary adversarial probe scripts or scratch test databases exclusively under `/tmp` and use ephemeral ports, cleaning up background processes before returning so `git status` remains completely untouched."
+> "You are a black-box/audit referee. Do NOT edit, format, stage, or commit any workspace or repository files. Write any temporary adversarial probe scripts or scratch test data exclusively under `/tmp` and use ephemeral ports, cleaning up background processes before returning so `git status` remains completely untouched."
 
 ---
 
@@ -38,7 +38,7 @@ After completing all `tasks.md` slices, launch two parallel fresh-context refere
 **Referee B Mandate**:
 1. **Constitution & Workflow Redlines (Hard Violations)**:
    - Confirm `tasks.md` has zero unchecked `- [ ]` items, `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1, and no `design.md` exists.
-   - Check `package.json` and lockfiles: every dependency MUST appear either in `CONSTITUTION.md`'s Dependency Allowlist **or** as an explicit Gate-1-approved `L3` addition in `spec/changes/<change-slug>/proposal.md`.
+   - Check dependency manifests and lockfiles: every dependency MUST appear either in `CONSTITUTION.md`'s Dependency Allowlist **or** as an explicit Gate-1-approved `L3` addition in `spec/changes/<change-slug>/proposal.md`.
    - Confirm all repository prose, comments, and identifiers follow American English (allowing quoted localized UI/bot copy literals and i18n fixtures where required by product behavior).
    - Check touched modules against `CONSTITUTION.md` architectural redlines (e.g., deterministic state gates, error handling, permission/idempotency guards), taste rules, and `OVERVIEW.md` canonical glossary terms / `_Avoid_` list.
 2. **Engineering & Test Smell Audit**:

@@ -1,10 +1,10 @@
-# SpecOvO System Overview
+# System Overview
 
 > Status: Initial skeleton (to be populated during the foundational `spec-grill` session).
 
 ## 1. Mission & Positioning
 
-<!-- One or two sentences defining what core problem SpecOvO solves, who it serves, and what it deliberately excludes. -->
+<!-- One or two sentences defining what core problem this system solves, who it serves, and what it deliberately excludes. -->
 (Pending foundational interview)
 
 ## 2. Ubiquitous Language (Glossary)

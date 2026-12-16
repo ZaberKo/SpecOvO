@@ -17,7 +17,7 @@ Synthesize or revise settled decisions into a coherent three-part change package
 1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) fresh from disk.
    - **Guard against unaligned fresh sessions**: If `CONSTITUTION.md` still has `(Pending foundational...)` placeholders, or if the request carries unresolved requirement conflicts or material ambiguity (e.g., invoked directly in a fresh session without settled decisions), switch to `spec-grill` before writing change files.
 2. Inspect active directories under `spec/changes/` (excluding `archive/`):
-   - **New change**: Choose an action-oriented `kebab-case` slug at `spec/changes/<change-slug>/` (e.g., `add-feishu-ws-intake`). Warn the user if another active change already targets the same `<domain>/<capability>.md`.
+   - **New change**: Choose an action-oriented `kebab-case` slug at `spec/changes/<change-slug>/` (e.g., `add-session-expiry`). Warn the user if another active change already targets the same `<domain>/<capability>.md`.
    - **Revising an existing change**: Auto-select if only one active change exists (or ask if ambiguous), re-read its `proposal.md`, `specs/**`, and `tasks.md` from disk, and reconcile all three bidirectionally (`proposal.md` <-> `specs/**` <-> `tasks.md`).
 
 ### 2. Write the Three Change Artifacts (Strictly Inside `spec/changes/<change-slug>/`)
@@ -44,7 +44,7 @@ Maintain an exact **1:1 set match** between paths listed in `Affected Capabiliti
 
 #### (3) `tasks.md` — Tracer-Bullet Vertical Slices
 Break implementation into numbered `- [ ]` checkboxes (`- [ ] 1.1 ...`, with at most 3 to 5 lines of optional public test-seam notes at the top):
-- Every checkbox cuts an end-to-end vertical slice (`input -> logic -> automated behavioral test` at the public seam) and states its concrete verification check (e.g., `- [ ] 1.1 Handle webhook challenge handshake and verify via pnpm test webhook`).
+- Every checkbox cuts an end-to-end vertical slice (`input -> logic -> automated behavioral test` at the public seam) and states its concrete verification check (e.g., `- [ ] 1.1 Reject expired auth tokens and verify via the auth-seam test suite`).
 
 ### 3. Agentic Self-Check Before Handoff
 

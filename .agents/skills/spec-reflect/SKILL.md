@@ -27,7 +27,7 @@ When the user rejects work, flags a repeated mistake, or asks to reflect on a ru
 Prefer deterministic enforcement over adding more prose to docs. Climb from Level 1 downward and pick the highest level that works:
 
 1. **Level 1 — Architecture**: Restructure module exports, state ownership, or interfaces so the wrong path cannot be called; delete dead patterns agents might copy.
-2. **Level 2 — Types, Lint, or CI Check**: Make the illegal state unrepresentable in the static type system (e.g., TypeScript discriminated unions), or add a lint/check rule whose failure message names the exact fix.
+2. **Level 2 — Types, Lint, or CI Check**: Make the illegal state unrepresentable in the static type system (e.g., discriminated unions / newtypes), or add a lint/check rule whose failure message names the exact fix.
 3. **Level 3 — Behavioral Regression Test**: Add a test at the public seam that goes red if the broken behavior ever returns.
 4. **Level 4 — Constitution Rule with Good/Bad Examples (Judgment & Taste Only)**: When Levels 1 to 3 cannot enforce it, distill a tight, executable rule paired with `Good` and `Bad` examples (in American English) for [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md).
    - **Respect Admin Authority**: Write to `CONSTITUTION.md` immediately ONLY when the user explicitly instructed that rule/policy change; otherwise propose the exact 2 to 3 line `Good/Bad` rule and ask for user confirmation before editing `CONSTITUTION.md`.

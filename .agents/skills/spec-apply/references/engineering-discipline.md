@@ -5,7 +5,7 @@ Consult this reference during `spec-apply` to keep the codebase AI-maintainable 
 ## 1. Deep Modules & Public Seams
 
 - **Deep Modules**: Hide substantial behavior behind a small, simple public interface (`small interface + deep implementation`). Apply the deletion test: if removing a wrapper does not push complexity onto its callers, delete the pass-through layer.
-- **Boundary Discipline**: Concentrate external adapters and validation at system edges (network, Feishu SDK, child-process CLIs, filesystem, database). Keep core state transitions and domain rules pure or behind clean injected interfaces so behavioral tests run fast and deterministically.
+- **Boundary Discipline**: Concentrate external adapters and validation at system edges (network, third-party SDKs, subprocesses, filesystem, database). Keep core state transitions and domain rules pure or behind clean injected interfaces so behavioral tests run fast and deterministically.
 - **Test Only at Public Seams**: Exercise modules through the exact public interface real callers use. Never reach inside to test private helpers or assert against hidden internal state.
 
 ## 2. Four Banned Testing Anti-Patterns
