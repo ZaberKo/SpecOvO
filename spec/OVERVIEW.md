@@ -1,6 +1,6 @@
 # SpecOvO System Overview
 
-> Status: Initial skeleton (to be populated during the foundational `grill` session).
+> Status: Initial skeleton (to be populated during the foundational `spec-grill` session).
 
 ## 1. Mission & Positioning
 
@@ -14,9 +14,9 @@
 One or two tight sentences defining what it IS in this domain (bold references to other **Canonical Terms**).
 _Avoid_: Banned synonyms or overloaded terms
 -->
-(Captured inline during `grill` interviews)
+(Captured inline during `spec-grill` interviews)
 
 ## 3. Capability Map
 
-<!-- Indexes ONLY implemented and accepted capabilities living under spec/specs/<domain>/<capability>.md; maintained by the archive skill. -->
+<!-- Indexes ONLY implemented and accepted capabilities living under spec/specs/<domain>/<capability>.md; maintained by the spec-sync skill. -->
 (No archived capabilities yet)

@@ -1,13 +1,13 @@
 ---
-name: implement
+name: spec-apply
 description: >-
-  Use this skill when the user approves a change under spec/changes/ and asks
-  to build, execute, or implement it. Drives vertical-slice TDD implementation
-  against tasks.md, then dispatches independent fresh-context subagents for
-  two-axis black-box verification before presenting human-readable evidence.
+  Use this skill when the user approves a change plan under spec/changes/ and
+  asks to build, execute, or apply it, or invokes "spec-apply". Drives
+  vertical-slice TDD against tasks.md, then dispatches independent fresh-context
+  subagents for two-axis black-box verification before reporting evidence.
 ---
 
-# Implement
+# Spec Apply
 
 Execute an approved `spec/changes/<change-slug>/` package via vertical-slice TDD and verify the result through independent fresh-context referee subagents. **Never mutate living specs under `spec/specs/` or archive the change before explicit user acceptance.**
 
@@ -19,7 +19,7 @@ Execute an approved `spec/changes/<change-slug>/` package via vertical-slice TDD
 2. Read in full:
    - [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) (enforce canonical domain vocabulary in types, modules, and fields)
    - [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) (enforce dependency allowlist, architectural redlines, and taste standards)
-   - The change's `proposal.md`, `specs/**`, `tasks.md` (and `design.md` if present)
+   - The change's `proposal.md`, `specs/**`, and `tasks.md`
    - [references/engineering-discipline.md](./references/engineering-discipline.md) (deep modules, seams, and TDD anti-patterns)
 3. **Hard Stop on Redline Breaches**: If implementation reveals a need for a dependency outside `CONSTITUTION.md` or forces observable behaviour to diverge from `specs/**`, **pause immediately and ask the user** rather than improvising around the spec.
 
@@ -49,4 +49,4 @@ Present a **concise, zero-code-diff acceptance brief** to the user (in the user'
 2. **Two-Axis Referee Verdict**: Separate status for the Spec/Black-Box axis (including regression checks) and the Constitution/Standards axis.
 3. **Residual Manual Boundaries**: Honest disclosure of any external boundary that could not be exercised locally (or "None").
 
-**Stop immediately** and wait for the user's acceptance decision (to trigger `archive` or `correct`).
+**Stop immediately** and wait for the user's acceptance decision (to trigger `spec-sync` or `spec-reflect`).

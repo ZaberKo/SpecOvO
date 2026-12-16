@@ -1,6 +1,6 @@
 # Engineering Discipline: Deep Modules, Seams & TDD
 
-Consult this reference during `implement` to keep the codebase AI-maintainable and prevent self-serving tests.
+Consult this reference during `spec-apply` to keep the codebase AI-maintainable and prevent self-serving tests.
 
 ## 1. Deep Modules & Public Seams
 

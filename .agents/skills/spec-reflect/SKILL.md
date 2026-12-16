@@ -1,21 +1,21 @@
 ---
-name: correct
+name: spec-reflect
 description: >-
   Use this skill whenever the user rejects an output, points out a repeated
   mistake, architecture violation, or taste mismatch, or explicitly invokes
-  "correct" to record a lesson so future runs never repeat the mistake.
+  "spec-reflect" to capture lessons so future runs never repeat the mistake.
 ---
 
-# Correct
+# Spec Reflect
 
-When the user rejects work or flags a mistake, fix the immediate problem AND change the repository so future agent runs cannot repeat the same class of mistake.
+When the user rejects work, flags a mistake, or asks to reflect on a run, fix the immediate problem AND harden the repository so future agent runs cannot repeat the same class of mistake.
 
 ## Process
 
 ### 1. Fix First, Then Classify
 
 1. Fix the rejected code, copy, or spec artifact right away and verify the fix.
-2. Classify the mistake:
+2. Classify the lesson:
    - **Mechanical / Structural**: Unauthorized dependencies, illegal state shapes, wrong module imports, missing boundary validation, or deterministic rule violations.
    - **Judgement / Taste**: UX restraint, copy tone, language conventions, or architectural trade-off preferences that static tooling alone cannot express.
 

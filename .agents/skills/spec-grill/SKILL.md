@@ -1,13 +1,13 @@
 ---
-name: grill
+name: spec-grill
 description: >-
   Use this skill when the user proposes a new feature, idea, requirement change,
-  bug report, or foundational constitution setup, or explicitly asks to "grill"
-  or interview them before planning. Interviews the user round-by-round along a
-  decision tree while checking conflicts against existing specs.
+  bug report, or foundational constitution setup, or explicitly invokes
+  "spec-grill" to align intent before planning. Interviews the user round-by-round
+  along a decision tree while checking conflicts against existing specs.
 ---
 
-# Grill
+# Spec Grill
 
 Interview the user relentlessly to reach shared understanding and eliminate silent assumptions. **This phase is strictly read-and-interview: do not create `spec/changes/` folders, do not modify `spec/specs/` capability files, and do not write project code.**
 
@@ -48,11 +48,11 @@ Model open decisions as a dependency tree:
 ### 4. Capture Global Glossary or Constitution Updates Inline (Global Scope Only)
 
 - When conducting a foundational setup interview, or when a new global domain term or constitution rule is explicitly settled and approved by the user, update `spec/OVERVIEW.md` (Mission / Glossary) or `spec/CONSTITUTION.md` in English.
-- Keep all feature-specific requirement decisions in the conversation record until the `spec` phase.
+- Keep all feature-specific requirement decisions in the conversation record until `spec-plan`.
 
 ## Completion Criterion & Phase Boundary
 
 The interview finishes only when the decision tree frontier is empty and nothing material remains silently assumed:
 
 1. Present a tight bulleted recap of all confirmed decisions (in the user's conversation language).
-2. Stop and ask explicitly whether to proceed to the `spec` phase to generate the change proposal and task breakdown. Wait for the user's confirmation in a new turn before writing change artifacts.
+2. Stop and ask explicitly whether to proceed to `spec-plan` to generate the change proposal, spec deltas, and task breakdown. Wait for the user's confirmation in a new turn before writing change artifacts.

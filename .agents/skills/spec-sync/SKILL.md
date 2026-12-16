@@ -1,15 +1,15 @@
 ---
-name: archive
+name: spec-sync
 description: >-
   Use this skill ONLY after the user explicitly accepts and approves the
-  delivered results from implement, or asks to "archive" / finalize a completed
-  change. Merges delta specs into living spec/specs/, updates OVERVIEW.md, and
-  archives the change folder.
+  delivered results from spec-apply, or invokes "spec-sync" to finalize a
+  completed change. Syncs delta specs into living spec/specs/, updates
+  OVERVIEW.md, and archives the change folder.
 ---
 
-# Archive
+# Spec Sync
 
-Finalize a user-accepted change by syncing its behavioural deltas into `spec/specs/` so the living specification library remains 100% faithful to shipped code.
+Finalize a user-accepted change by syncing its behavioural deltas into `spec/specs/` so the living specification library remains 100% faithful to shipped code, then archiving the change folder.
 
 ## Process
 
