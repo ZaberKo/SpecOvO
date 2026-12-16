@@ -25,7 +25,7 @@ After completing all `tasks.md` slices, launch two parallel fresh-context refere
 
 **Inputs passed to Subagent**:
 - [spec/CONSTITUTION.md](../../../../spec/CONSTITUTION.md) and [spec/OVERVIEW.md](../../../../spec/OVERVIEW.md)
-- Git diff / working tree changes for this run
+- Exact Git diff range `git diff <Base-Commit>..HEAD` (from `Base-Commit:` in `tasks.md`, plus `git status` to confirm no untracked/uncommitted drift)
 
 **Referee B Mandate**:
 1. **Constitution Redlines (Hard Failures)**:

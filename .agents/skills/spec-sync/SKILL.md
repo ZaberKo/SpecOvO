@@ -15,8 +15,8 @@ Finalize a user-accepted change by syncing its behavioural deltas into `spec/spe
 
 ### 1. Verify Preconditions (Stateless-Safe)
 
-1. Confirm the user has explicitly accepted the delivered result for `spec/changes/<change-slug>/`.
-2. Verify all tracked items in `tasks.md` are marked `- [x]` and that `tasks.md` carries a `## Verification` record matching the current code state (surface any missing checks or unverified commits to the user before proceeding).
+1. Confirm the user has explicitly accepted the delivered result for `spec/changes/<change-slug>/` (and ensure `proposal.md` is not an unfinished `Status: Grilling` draft).
+2. Verify all tracked items in `tasks.md` are marked `- [x]`, `tasks.md` carries a passing `## Verification` section with `Verified-Code-Commit: <sha>`, and `git diff <sha>..HEAD` has **zero changes outside `spec/changes/<change-slug>/tasks.md`** (surface any unverified code edits or dirty working-tree files to the user before proceeding).
 
 ### 2. Sync 1:1 Mirrored Deltas into `spec/specs/`
 

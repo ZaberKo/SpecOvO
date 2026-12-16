@@ -48,7 +48,7 @@ Model open decisions as a dependency tree:
 ### 4. Capture Global Glossary or Constitution Updates Inline (Global Scope Only)
 
 - When conducting a foundational setup interview, or when a new global domain term or constitution rule is explicitly settled and approved by the user, update `spec/OVERVIEW.md` (Mission / Glossary) or `spec/CONSTITUTION.md` in English.
-- Keep all feature-specific requirement decisions in the conversation record until `spec-plan`.
+- Keep feature-specific requirement decisions in the conversation record until `spec-plan`. **Stateless pause exception**: if the user explicitly asks to pause/save an unfinished interview across sessions, write a brief checkpoint (`Status: Grilling`, confirmed decisions, and next open frontier questions) to `spec/changes/<draft-slug>/proposal.md` so a fresh agent session can resume the interview without losing context.
 
 ## Completion Criterion & Phase Boundary
 
