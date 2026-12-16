@@ -22,7 +22,7 @@ Inspect the repository silently before asking anything. Never ask the user to su
    - If `spec/grill.md` exists on disk and matches the current topic, restore all previously settled decisions from it and resume directly at the next `## Open Frontier` question without repeating answered questions (or jump to the Completion Criterion recap if `## Open Frontier` is already empty).
    - If `spec/grill.md` holds an unfinished interview on an unrelated topic, do not overwrite it silently — ask whether to resume it or park it first at `spec/changes/parked-<topic-slug>/grill.md`.
    - Read relevant `spec/specs/<domain>/<capability>.md` files and active `spec/changes/` folders to check for conflicts or overlapping work.
-3. Verify codebase or environment facts directly (use a read-only `research` subagent when broad exploration would clutter context).
+3. Verify relevant codebase or environment facts directly before forming questions.
 
 ### 2. Surface Conflicts and Ambiguous Terms Immediately
 
@@ -31,11 +31,10 @@ Inspect the repository silently before asking anything. Never ask the user to su
 
 ### 3. Ask Strictly ONE Question per Turn (or Fast-Handoff When Zero Ambiguity Exists)
 
-Human attention is finite. Model open decisions as a dependency tree, and **ask only ONE single question per message** (batch multiple questions ONLY if the user explicitly asks you to batch):
+**Ask only ONE single question per message** (batch multiple questions ONLY if the user explicitly asks you to batch):
 
 - **Zero-question fast handoff**: If `spec/grill.md` was not started yet, `CONSTITUTION.md` has no `(Pending foundational setup)` placeholders, **zero** conflicts exist, and **zero** unstated product, UX, boundary, or dependency assumptions are required, skip filler questions — read [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately, draft the change package, and stop for user approval.
-- **Pick the single highest-leverage frontier node**: Choose the one open decision that unlocks the most downstream branches (or resolves the biggest conflict first).
-- **Pair it with a grounded recommendation**: Keep it crisp in the user's conversation language so a short reply answers it in seconds:
+- **Pick the highest-leverage open question**: Choose the one decision that unlocks the most downstream choices (or resolves the biggest conflict first), paired with one clear recommended answer in the user's conversation language:
 
 ```markdown
 ❓ **<Question title>**: <Concise context, edge case, or option trade-offs>

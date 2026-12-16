@@ -1,6 +1,6 @@
 # Project Constitution
 
-> **Authority**: Only explicit user approval may modify this document (synced via `spec-sync`, or added via user-approved `spec-reflect`). Agents must treat every rule below as an invariant.
+> **Authority**: Only explicit user approval may modify this document (synced via `spec-sync`). Agents must treat every rule below as an invariant.
 
 ## 1. Tech Stack & Dependency Allowlist
 
@@ -14,4 +14,5 @@
 
 ## 3. Conventions & Taste
 
-- **Repository vs. Chat Language Split**: Write all repository prose, specs, skills, code, comments, and commit messages in American English (quoting localized user-facing copy literals only where product behavior requires them); converse with the user in Chinese unless the user switches language.
+<!-- Project-wide code conventions, error-handling rules, and product/UX taste standards. -->
+(Pending foundational setup)
