@@ -18,5 +18,5 @@ _Avoid_: Banned synonyms or overloaded terms
 
 ## 3. Capability Map
 
-<!-- Indexes ONLY implemented and accepted capabilities living under spec/specs/<domain>/<capability>.md; maintained by the spec-sync skill. -->
-(No archived capabilities yet)
+<!-- Indexes ONLY implemented and accepted capabilities living under spec/specs/<domain>/<capability>.md; maintained by spec-sync. -->
+(No accepted capabilities yet)

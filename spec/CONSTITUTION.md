@@ -14,14 +14,14 @@
 
 ## 3. Product Taste & Communication Standards
 
-- **Repository vs. Chat Language Split**: Write every committed file (`spec/**`, `.agents/**`, code, comments, commit messages) in crisp English; converse with the user in Chinese.
-  - Good: `spec/changes/add-feishu-intake/proposal.md` written in English, presented to the user in chat with a concise Chinese summary.
-  - Bad: Writing Chinese prose inside `SKILL.md` or `spec/` markdown files, or replying to the user in English walls of text.
+- **Repository vs. Chat Language Split**: Write all repository prose, specs, skills, code, comments, and commit messages in crisp American English (quoting localized user-facing UI/bot literals only where product behavior requires them); converse with the user in Chinese unless the user switches language.
+  - Good: `spec/changes/add-feishu-intake/proposal.md` written in English (quoting `"无操作权限"` as a required Feishu reply literal), summarized concisely in Chinese in chat.
+  - Bad: Writing Chinese prose explanations inside `SKILL.md` or `spec/` files, or replying to a Chinese prompt with unrequested English walls of text.
 
-<!-- Additional executable taste rules (Good vs. Bad examples) are appended via the `spec-reflect` flywheel whenever outputs are rejected. -->
+<!-- Additional executable taste rules (Good vs. Bad examples) are appended via user-approved `spec-reflect` updates whenever outputs are rejected. -->
 
 ## 4. Risk Tier Gates (L1 - L3)
 
-- **L1 Low Risk (Green)**: Copy tweaks, internal cleanups preserving external behavior, isolated deterministic bug fixes.
-- **L2 Standard Change (Yellow)**: New or modified capabilities, user-facing flows, or business rules. Requires `proposal + specs` sign-off before coding and black-box evidence before syncing.
-- **L3 Architectural / High Risk (Red)**: New third-party dependencies, core state-machine or schema changes, auth/permission boundaries, or irreversible operations. Must be explicitly highlighted in `proposal.md` and receive dedicated admin sign-off.
+- **L1 Low Risk (Green)**: Unambiguous copy tweaks, behavior-preserving internal cleanups, or isolated deterministic bug fixes with zero spec/constitution conflict. May skip `spec-grill` straight to `spec-plan`; still requires Gate-1 plan approval (recording any bug/copy rule in `specs/`), automated verification, and Gate-2 acceptance before `spec-sync`.
+- **L2 Standard Change (Yellow)**: New or modified capabilities, user-facing flows, or business rules. Requires `spec-grill` alignment (whenever open decisions exist), Gate-1 `spec-plan` approval, parallel two-axis referee verification in `spec-apply`, and Gate-2 acceptance before `spec-sync`.
+- **L3 Architectural / High Risk (Red)**: New third-party dependencies, core state-machine or persistent schema changes, auth/permission boundaries, irreversible operations, or `.agents/` workflow edits. Requires explicit `L3` callout of proposed `CONSTITUTION.md` amendments in `proposal.md`, dedicated admin sign-off at Gate 1, and `CONSTITUTION.md` sync during `spec-sync`.

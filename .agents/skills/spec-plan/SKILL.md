@@ -1,59 +1,56 @@
 ---
 name: spec-plan
 description: >-
-  Use this skill after requirements have been aligned via spec-grill, or when
-  the user explicitly invokes "spec-plan" or asks to draft or revise a change
-  proposal, spec deltas, and vertical-slice tasks under spec/changes/.
+  Change package planner for spec/changes/<change-slug>/. Use after spec-grill
+  converges, for unambiguous L1 bug/copy plans, or when the user asks to draft
+  or revise a change plan or invokes "spec-plan".
 ---
 
 # Spec Plan
 
-Synthesize or revise settled decisions into a coherent three-part change package under `spec/changes/<change-slug>/`. **Do not re-interview the user (unless a critical behavioural gap surfaces), do not modify living specs under `spec/specs/`, and do not edit project code.**
+Synthesize or revise settled decisions into a coherent three-part change package under `spec/changes/<change-slug>/`. **Keep living specs under `spec/specs/`, `spec/CONSTITUTION.md`, and project source code untouched during planning.**
 
 ## Process
 
-### 1. Align Vocabulary and Change Target
+### 1. Check Readiness, Target Slug & Overlaps
 
-1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) fresh from disk. All generated files MUST be written in **English**, using exact canonical terms from the glossary and respecting every constitution redline.
-2. Run `python3 .agents/scripts/spec_check.py status`:
-   - For a new change, choose an action-oriented `kebab-case` folder name at `spec/changes/<change-slug>/` (e.g., `add-feishu-ws-intake`).
-   - When revising an existing change, re-read its `proposal.md`, `specs/**`, and `tasks.md` from disk and reconcile all three files bidirectionally (`proposal.md` <-> `specs/**` <-> `tasks.md`) so edits to one never leave the others contradictory or incomplete.
+1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) fresh from disk.
+   - **Guard against unaligned fresh sessions**: If `CONSTITUTION.md` still has `(Pending foundational...)` placeholders, or if the request carries unresolved requirement conflicts or material ambiguity (e.g., invoked directly in a fresh session without settled decisions), switch to `spec-grill` before writing change files.
+2. Inspect active directories under `spec/changes/` (excluding `archive/`):
+   - **New change**: Choose an action-oriented `kebab-case` slug at `spec/changes/<change-slug>/` (e.g., `add-feishu-ws-intake`). Warn the user if another active change already targets the same `<domain>/<capability>.md`.
+   - **Revising an existing change**: Auto-select if only one active change exists (or ask if ambiguous), re-read its `proposal.md`, `specs/**`, and `tasks.md` from disk, and reconcile all three bidirectionally (`proposal.md` <-> `specs/**` <-> `tasks.md`).
 
 ### 2. Write the Three Change Artifacts (Strictly Inside `spec/changes/<change-slug>/`)
 
-Never create a `design.md` file. Every change consists solely of the three artifact types below:
+Write solely these three artifact types in American English (no `design.md` or extra files):
 
 #### (1) `proposal.md` — Concise Admin Triage Brief (25 Lines Max)
-Keep it tight and non-repetitive (never copy requirement details from `specs/`):
-- **Risk Tier**: Declare `L1 (Low)`, `L2 (Standard)`, or `L3 (Architectural / High Risk)`. Explicitly highlight any new third-party dependency, core state-machine mutation, or permission boundary change under `L3`.
+Keep it tight and non-repetitive (reference `specs/` rather than copying requirement clauses):
+- **Risk Tier**: Declare `L1 (Low)`, `L2 (Standard)`, or `L3 (Architectural / High Risk)`. For `L3`, explicitly list any proposed `CONSTITUTION.md` amendments (exact package names for the Dependency Allowlist, or architectural/permission rule updates).
 - **Why**: Problem statement and intended outcome in 2 to 4 sentences.
-- **Affected Capabilities**: List new or modified `<domain>/<capability>.md` paths (or state `None — internal refactor / tooling only` when zero required behaviour changes).
+- **Affected Capabilities**: List every `<domain>/<capability>.md` path being created, modified, or `(retired)` — or state `None — internal refactor / tooling only` when zero required behavior changes.
 - **Out of Scope**: Explicit boundaries excluded from this change.
 
-#### (2) `specs/<domain>/<capability>.md` — 1:1 Mirrored Behavioural Deltas
-Mirror the exact hierarchical path of `spec/specs/<domain>/<capability>.md` (one file per path listed in `Affected Capabilities`, named for a durable business capability rather than a ticket verb; any incremental user feedback or bug report MUST record its expected behaviour rule/scenario here so future builds from `spec/` never regress it):
-- **New capability**: Draft the four standard sections:
-  1. `## Purpose & Scope` (what it owns and does not own)
-  2. `## Concepts & State` (optional: required state transitions, roles, permissions, and external contracts)
-  3. `## Requirements & Scenarios` (normative `SHALL`/`MUST` behavioural rules, each paired with black-box `WHEN ... -> THEN ...` scenarios covering happy and failure paths)
+#### (2) `specs/<domain>/<capability>.md` — 1:1 Mirrored Behavioral Deltas
+Maintain an exact **1:1 set match** between paths listed in `Affected Capabilities` and `.md` files under `spec/changes/<change-slug>/specs/` (zero files when `Affected Capabilities` is `None`). Name files for durable business capabilities rather than ticket verbs, and record every incremental user requirement or bug-fix rule so future builds from `spec/` never regress it:
+- **New capability**: Draft the standard sections, naming each rule with a stable `### <Requirement Name>` subheading:
+  1. `## Purpose & Scope` (what it owns and excludes)
+  2. `## Concepts & State` (optional: required state transitions, roles, permissions, external contracts)
+  3. `## Requirements & Scenarios` (normative `SHALL`/`MUST` rules under `### <Requirement Name>`, each paired with black-box `WHEN ... -> THEN ...` scenarios covering happy and failure paths)
   4. `## Taste & UX Constraints` (optional: copy tone, interaction restraint, Good/Bad examples)
-- **Modified capability**: Read `spec/specs/<domain>/<capability>.md` in full first, then write ONLY `## ADDED Requirements`, `## MODIFIED Requirements`, or `## REMOVED Requirements` with complete updated requirement and scenario blocks. Leave untouched rules out of the delta.
-- **Intent vs. Freedom Boundary**: Capture all required logic, constraints, and bug-fix expectations completely so any LLM building from `spec/` satisfies every user requirement, **without** over-specifying unconstrained visual design, UI layout, source file paths, or internal implementation choices that should remain free within `CONSTITUTION.md` taste rules.
+- **Modified capability**: Read `spec/specs/<domain>/<capability>.md` in full first. Include any updated `## Purpose & Scope`, `## Concepts & State`, or `## Taste & UX Constraints` sections if changed, plus `## ADDED Requirements`, `## MODIFIED Requirements`, and/or `## REMOVED Requirements` matching existing `### <Requirement Name>` headings verbatim (note `Replaces: ### <Old Name>` when renaming). Omit untouched rules.
+- **Retired capability**: Mark `(retired)` in `proposal.md` and list all retired rules under `## REMOVED Requirements` so verification confirms their removal.
+- **Intent vs. Freedom Boundary**: Capture all required logic, external contracts, and bug-fix expectations completely while leaving unconstrained visual design, UI layout, file paths, and internal implementation choices free within `CONSTITUTION.md` bounds.
 
 #### (3) `tasks.md` — Tracer-Bullet Vertical Slices
-Break implementation into numbered markdown checkboxes (`- [ ] 1.1 ...`):
-- If a brief agent-facing note on public test seams is helpful, place at most 3 to 5 lines at the top of `tasks.md`.
-- **Vertical slices only**: Every checkbox must cut a narrow, end-to-end verifiable path (input -> logic -> automated behavioural test at the agreed seam).
-- **No horizontal layering**: Never group tasks as "1. Write all types -> 2. Write all services -> 3. Write all tests at the end".
-- State the concrete verification check (test or command) inside each task line.
+Break implementation into numbered `- [ ]` checkboxes (`- [ ] 1.1 ...`, with at most 3 to 5 lines of optional public test-seam notes at the top):
+- Every checkbox cuts an end-to-end vertical slice (`input -> logic -> automated behavioral test` at the public seam) and states its concrete verification check (e.g., `- [ ] 1.1 Handle webhook challenge handshake and verify via pnpm test webhook`).
 
-### 3. Run Deterministic Plan Gate
+### 3. Agentic Self-Check Before Handoff
 
-Run `python3 .agents/scripts/spec_check.py gate <change-slug> --phase plan` and fix any reported missing capability file, checkbox formatting issue, or non-English leak before presenting the plan.
+Verify directly on disk that: (a) only `proposal.md`, `specs/**`, and `tasks.md` exist in the change folder, (b) `Affected Capabilities` matches `specs/**` 1:1, (c) `tasks.md` contains `>= 1` `- [ ]` items using standard `[ ]`/`[x]` markers, and (d) all prose adheres to the English repository policy.
 
 ## Completion Criterion & Gate 1 Stop
 
-Once the gate script passes:
-
-1. Share clickable file links, the risk tier, and a 3 to 5 line summary in the user's conversation language (calling out any `L3` approval items).
-2. **Stop immediately.** Wait for explicit user approval in a subsequent message before starting `spec-apply`, even if the user's earlier prompt asked to build the feature.
+1. Share clickable file links, the risk tier, and a 3 to 5 line summary in the user's conversation language (highlighting any `L3` items requiring dedicated approval).
+2. **Stop immediately.** Wait for explicit user approval in a new turn before starting `spec-apply`, even if the user's earlier prompt asked to build the feature.

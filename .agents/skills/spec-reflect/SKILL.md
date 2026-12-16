@@ -1,36 +1,40 @@
 ---
 name: spec-reflect
 description: >-
-  Use this skill whenever the user rejects an output, points out a repeated
-  mistake, architecture violation, or taste mismatch, or explicitly invokes
-  "spec-reflect" to capture lessons so future runs never repeat the mistake.
+  Mistake remediation and repository hardening flywheel. Use when the user
+  rejects agent output for a mistake, constitution/architecture breach, test
+  smell, or taste mismatch, or invokes "spec-reflect".
 ---
 
 # Spec Reflect
 
-When the user rejects work, flags a mistake, or asks to reflect on a run, fix the immediate problem AND harden the repository so future agent runs cannot repeat the same class of mistake.
+When the user rejects work, flags a repeated mistake, or asks to reflect on a run, remediate the issue within the active workflow gate AND harden the repository so future agent runs cannot repeat the same class of mistake.
 
 ## Process
 
-### 1. Fix First, Then Classify
+### 1. Remediate Within the Active Phase Gate & Classify
 
-1. Fix the rejected code, copy, or spec artifact right away and verify the fix.
-2. Classify the lesson:
-   - **Mechanical / Structural**: Unauthorized dependencies, illegal state shapes, wrong module imports, missing boundary validation, or deterministic rule violations.
-   - **Judgement / Taste**: UX restraint, copy tone, language conventions, or architectural trade-off preferences that static tooling alone cannot express.
+1. **Respect active `spec/` state**:
+   - If fixing an active change in **Gate 2 / `spec-apply`**: update `spec/changes/<change-slug>/specs/**` and `tasks.md` first whenever expected behavior or UX rules changed, fix the code/tests via Red -> Green, commit, and **re-run affected referee checks** ([verification-axes.md](../spec-apply/references/verification-axes.md)) so Gate-2 evidence stays valid.
+   - If fixing an unapproved plan at **Gate 1 / `spec-plan`**: reconcile `proposal.md` <-> `specs/**` <-> `tasks.md` and hold at Gate 1.
+   - Otherwise, fix the rejected artifact directly and verify.
+2. **Classify the mistake**:
+   - **Mechanical / Structural**: Unauthorized dependencies, illegal state shapes, wrong module imports, missing boundary validation, or deterministic rule breaches.
+   - **Judgment / Taste**: UX restraint, copy tone, communication conventions, or architectural trade-off preferences that static tooling alone cannot express.
 
 ### 2. Encode at the Highest Enforceable Level
 
-Never default to dumping more prose into docs when a deterministic check can prevent the mistake. Climb from level 1 downward and pick the highest level that works:
+Prefer deterministic enforcement over adding more prose to docs. Climb from Level 1 downward and pick the highest level that works:
 
-1. **Level 1 — Architecture**: Restructure module exports, ownership, or interfaces so the wrong path cannot be called; delete dead patterns agents might copy.
-2. **Level 2 — Types, Lint, or Script Guard**: Make the illegal state unrepresentable in TypeScript, or add a lint/check rule (including extending [.agents/scripts/spec_check.py](../../scripts/spec_check.py) for repository/spec invariants) whose failure message names the exact fix.
-3. **Level 3 — Behavioural Regression Test**: Add a test at the public seam that goes red if the broken behaviour ever returns.
-4. **Level 4 — Constitution Rule with Good/Bad Examples (Judgement & Taste Only)**: When levels 1 to 3 cannot enforce it, distil a tight, executable rule paired with `Good` and `Bad` examples (in English) into [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md).
-   - If `CONSTITUTION.md` already had prose covering this mistake and the agent still violated it, prose failed: promote the rule to levels 1 to 3 in this same change, or replace vague prose with concrete examples while pruning stale text.
+1. **Level 1 — Architecture**: Restructure module exports, state ownership, or interfaces so the wrong path cannot be called; delete dead patterns agents might copy.
+2. **Level 2 — Types, Lint, or CI Check**: Make the illegal state unrepresentable in the static type system (e.g., TypeScript discriminated unions), or add a lint/check rule whose failure message names the exact fix.
+3. **Level 3 — Behavioral Regression Test**: Add a test at the public seam that goes red if the broken behavior ever returns.
+4. **Level 4 — Constitution Rule with Good/Bad Examples (Judgment & Taste Only)**: When Levels 1 to 3 cannot enforce it, distill a tight, executable rule paired with `Good` and `Bad` examples (in American English) for [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md).
+   - **Respect Admin Authority**: Write to `CONSTITUTION.md` immediately ONLY when the user explicitly instructed that rule/policy change; otherwise propose the exact 2 to 3 line `Good/Bad` rule and ask for user confirmation before editing `CONSTITUTION.md`.
+   - If `CONSTITUTION.md` already had prose covering this mistake and the agent still violated it, promote the rule to Levels 1 to 3 in the same change or replace vague prose with concrete examples while pruning stale text.
 
 ## Completion Criterion
 
-Reply to the user (in their conversation language) in 3 lines or fewer:
-1. How the immediate issue was fixed and verified;
-2. Which level (1 to 4) now enforces the lesson, with a clickable file link.
+Reply concisely in the user's conversation language:
+1. How the immediate issue was remediated and verified (including updated Gate-2 referee status if an active build changed);
+2. Which level (1 to 4) now enforces the lesson (or the proposed Level-4 `CONSTITUTION.md` rule awaiting sign-off), with clickable file links.
