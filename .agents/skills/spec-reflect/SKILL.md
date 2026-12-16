@@ -24,7 +24,7 @@ When the user rejects work, flags a mistake, or asks to reflect on a run, fix th
 Never default to dumping more prose into docs when a deterministic check can prevent the mistake. Climb from level 1 downward and pick the highest level that works:
 
 1. **Level 1 — Architecture**: Restructure module exports, ownership, or interfaces so the wrong path cannot be called; delete dead patterns agents might copy.
-2. **Level 2 — Types, Lint, or Script Guard**: Make the illegal state unrepresentable in TypeScript, or add a lint/check rule whose failure message names the exact fix.
+2. **Level 2 — Types, Lint, or Script Guard**: Make the illegal state unrepresentable in TypeScript, or add a lint/check rule (including extending [.agents/scripts/spec_check.py](../../scripts/spec_check.py) for repository/spec invariants) whose failure message names the exact fix.
 3. **Level 3 — Behavioural Regression Test**: Add a test at the public seam that goes red if the broken behaviour ever returns.
 4. **Level 4 — Constitution Rule with Good/Bad Examples (Judgement & Taste Only)**: When levels 1 to 3 cannot enforce it, distil a tight, executable rule paired with `Good` and `Bad` examples (in English) into [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md).
    - If `CONSTITUTION.md` already had prose covering this mistake and the agent still violated it, prose failed: promote the rule to levels 1 to 3 in this same change, or replace vague prose with concrete examples while pruning stale text.

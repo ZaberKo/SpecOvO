@@ -18,7 +18,7 @@ Interview the user relentlessly to reach shared understanding and eliminate sile
 Before asking anything, inspect the repository silently. Never ask the user to supply facts you can verify yourself:
 
 1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) for the domain glossary, architectural redlines, and capability map.
-2. Read relevant `spec/specs/<domain>/<capability>.md` files and check `spec/changes/` for related in-flight work.
+2. Run `python3 .agents/scripts/spec_check.py status` to check any active in-flight changes, and read relevant `spec/specs/<domain>/<capability>.md` files.
 3. Verify codebase or environment facts directly (dispatch a read-only `research` subagent with a fresh context window when broad exploration is needed).
 
 ### 2. Surface Conflicts and Fuzzy Language Immediately
@@ -48,7 +48,7 @@ Model open decisions as a dependency tree:
 ### 4. Capture Global Glossary or Constitution Updates Inline (Global Scope Only)
 
 - When conducting a foundational setup interview, or when a new global domain term or constitution rule is explicitly settled and approved by the user, update `spec/OVERVIEW.md` (Mission / Glossary) or `spec/CONSTITUTION.md` in English.
-- Keep feature-specific requirement decisions in the conversation record until `spec-plan`. **Stateless pause exception**: if the user explicitly asks to pause/save an unfinished interview across sessions, write a brief checkpoint (`Status: Grilling`, confirmed decisions, and next open frontier questions) to `spec/changes/<draft-slug>/proposal.md` so a fresh agent session can resume the interview without losing context.
+- Keep feature-specific requirement decisions in the conversation record until `spec-plan`.
 
 ## Completion Criterion & Phase Boundary
 

@@ -4,7 +4,7 @@ This repository follows a **Spec-as-Source** workflow:
 - **Human (Admin)** defines intent, makes product/architecture/taste decisions during interviews, approves `spec/changes/` proposals, and accepts deliverables based on black-box verification evidence. The human never hand-writes code or reviews raw code diffs.
 - **AI Agent** drives requirement interviews, maintains specifications, implements code and automated tests, and verifies deliverables via fresh-context referee subagents.
 - **Spec-as-Source (Intent Completeness + Design Freedom)**: `spec/` (`OVERVIEW.md`, `CONSTITUTION.md`, and `spec/specs/**`) captures every human-required logic rule, external contract, taste constraint, and **every incremental bug/requirement feedback given during development**, so any LLM building from `spec/` satisfies all required behaviour without regressing past feedback — while leaving unconstrained UI/visual design and implementation details free for the LLM. Never leave user-requested logic or bug-fix expectations solely in code or chat history.
-- **Stateless Agent Continuity**: Every agent run is stateless and disposable. All durable context, slice checkpoints, and mid-flight handoff notes live on disk (`spec/` + atomic Git commits) so a fresh agent session can take over any change at any boundary without prior chat history.
+- **Stateless Agent Continuity**: Every agent run is stateless and disposable. Progress and state are derived directly from idempotent disk artifacts (`spec/` files + `- [ ]` / `- [x]` checkboxes in `tasks.md`, inspected via `python3 .agents/scripts/spec_check.py`) and clean slice commits, with zero reliance on prior chat history or fragile commit-hash metadata.
 
 ## Language Policy
 
