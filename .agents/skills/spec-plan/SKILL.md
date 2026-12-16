@@ -29,14 +29,14 @@ Keep it tight and non-repetitive (never copy requirement details from `specs/`):
 - **Out of Scope**: Explicit boundaries excluded from this change.
 
 #### (2) `specs/<domain>/<capability>.md` — 1:1 Mirrored Behavioural Deltas
-Mirror the exact hierarchical path of `spec/specs/<domain>/<capability>.md` (one file per affected capability, named for a durable business capability rather than a ticket verb; omit ONLY for pure internal refactors with zero external behaviour or persistent state change — even a bug fix that clarifies an unspecified edge case MUST carry a spec delta):
+Mirror the exact hierarchical path of `spec/specs/<domain>/<capability>.md` (one file per affected capability, named for a durable business capability rather than a ticket verb; omit ONLY for pure internal refactors with zero required behaviour change — any incremental user feedback or bug report MUST record its expected behaviour rule/scenario here so future builds from `spec/` never regress it):
 - **New capability**: Draft the four standard sections:
   1. `## Purpose & Scope` (what it owns and does not own)
-  2. `## Concepts & State` (optional: state transitions, roles, permissions, and persistent storage/protocol contracts required for compatible re-implementation)
+  2. `## Concepts & State` (optional: required state transitions, roles, permissions, and external contracts)
   3. `## Requirements & Scenarios` (normative `SHALL`/`MUST` behavioural rules, each paired with black-box `WHEN ... -> THEN ...` scenarios covering happy and failure paths)
   4. `## Taste & UX Constraints` (optional: copy tone, interaction restraint, Good/Bad examples)
 - **Modified capability**: Read `spec/specs/<domain>/<capability>.md` in full first, then write ONLY `## ADDED Requirements`, `## MODIFIED Requirements`, or `## REMOVED Requirements` with complete updated requirement and scenario blocks. Leave untouched rules out of the delta.
-- **Spec-as-Source Completeness & Abstraction**: Define every externally observable behaviour, interface boundary, and persistent state contract so another LLM could re-synthesize a drop-in compatible implementation from `spec/` alone, while excluding internal source file paths, private helper names, and implementation code snippets.
+- **Intent vs. Freedom Boundary**: Capture all required logic, constraints, and bug-fix expectations completely so any LLM building from `spec/` satisfies every user requirement, **without** over-specifying unconstrained visual design, UI layout, source file paths, or internal implementation choices that should remain free within `CONSTITUTION.md` taste rules.
 
 #### (3) `tasks.md` — Tracer-Bullet Vertical Slices
 Break implementation into numbered markdown checkboxes (`- [ ] 1.1 ...`):

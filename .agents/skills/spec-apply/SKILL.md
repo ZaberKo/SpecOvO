@@ -24,7 +24,9 @@ Execute an approved `spec/changes/<change-slug>/` package via vertical-slice TDD
 3. **Reconcile Mid-Flight State (Shift-Worker Handoff)**: Inspect `git status`, `git log -n 5`, `tasks.md`, and run existing checks before editing:
    - If the working tree is clean and checks pass, resume directly at the first unchecked `- [ ]` item.
    - If a prior stateless run stopped mid-slice (uncommitted edits, failing test, or an indented `> Handoff:` note under the active `- [ ]`), inspect `git diff` against that slice's goal and complete or fix it cleanly (never run destructive Git history/worktree resets).
-4. **Spec First on Mid-Flight Clarifications**: If implementation reveals a need for a dependency outside `CONSTITUTION.md`, or uncovers an unspecified edge case / behavioural divergence, **pause immediately and ask the user**. Once the user decides, **update `spec/changes/<change-slug>/specs/**` FIRST** before writing the code so zero decisions live solely in code or chat.
+4. **Capture Incremental Feedback, Exercise Freedom Elsewhere**:
+   - If implementation hits a dependency need outside `CONSTITUTION.md` or a genuine requirement conflict/ambiguity, **pause and ask the user**. Whenever the user gives mid-flight requirement clarifications or bug/behaviour feedback, **record that required rule in `spec/changes/<change-slug>/specs/**` FIRST** before coding so user feedback is never trapped solely in code or chat.
+   - For unconstrained details (e.g., visual layout, UI styling, internal structure) not restricted by `specs/**` or `CONSTITUTION.md`, exercise good judgement directly without padding `specs/**`.
 
 ### 2. Drive Vertical-Slice Red -> Green Cycles
 
@@ -40,7 +42,7 @@ Work through `tasks.md` from the first unchecked item (`- [ ]`) in dependency or
 Once every checkbox in `tasks.md` is `- [x]` and the full test/typecheck/lint suite is green, read [references/verification-axes.md](./references/verification-axes.md) and call `invoke_subagent` to launch **two parallel referee subagents, each with a fresh context window**:
 
 - **Context Hygiene**: Pass ONLY file pointers (`spec/CONSTITUTION.md`, `spec/OVERVIEW.md`, `spec/changes/<change-slug>/`, `spec/specs/`, and the Git diff/working tree scope). Never pass your implementation narrative or excuses.
-- **Referee A — Spec & Adversarial Black-Box Axis**: Exercises every `WHEN -> THEN` scenario and probes edge cases by **actually running commands, scripts, or black-box checks** (findings or approvals without live execution output do not count). Checks for missing/broken requirements, unauthorized scope creep or undocumented behaviour/state invented in code, and regressions.
+- **Referee A — Spec & Adversarial Black-Box Axis**: Exercises every `WHEN -> THEN` scenario and probes edge cases by **actually running commands, scripts, or black-box checks** (findings or approvals without live execution output do not count). Checks for missing/broken requirements, `Out of Scope` violations, unrecorded user feedback, and regressions — while respecting the agent's freedom on unconstrained UI/implementation choices.
 - **Referee B — Constitution & Engineering Standards Axis**: Audits the diff against `CONSTITUTION.md` (dependency allowlist, architectural redlines, taste rules, glossary naming) and code/test smell baselines.
 
 If either referee reports verified defects, fix them and re-run a fresh referee check until zero critical issues remain. Once both pass, append a compact `## Verification` section at the bottom of `tasks.md` (recording the verified `HEAD` commit SHA, commands executed, and Referee A/B pass summary) and commit it so any subsequent stateless session has on-disk verification proof.

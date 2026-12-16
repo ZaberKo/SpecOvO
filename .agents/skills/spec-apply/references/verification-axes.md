@@ -16,7 +16,7 @@ After completing all `tasks.md` slices, launch two parallel fresh-context refere
 2. **Adversarial Probing**: Actively try to break the change with edge-case inputs (empty payloads, duplicate events, unauthorized actors, malformed strings, timeouts/cancellations). Keep ONLY findings proven by an actual failing run and command output; discard speculative nitpicks.
 3. **Three-Part Verdict**:
    - **Missing or Broken Behaviour**: Quote the spec clause, the exact command executed, actual output, and expected output.
-   - **Scope Creep & Undocumented Dark Matter (`Code -> Spec` Completeness)**: Flag any externally observable behaviour, CLI/protocol surface, error contract, or persistent data schema introduced in the diff that `proposal.md` placed Out of Scope or `specs/**` failed to document (`spec/` alone must completely define the software).
+   - **Scope Boundaries & Feedback Capture**: Flag behaviour that violates `proposal.md` `Out of Scope`, contradicts `specs/**`, or implements user-requested fixes/logic from the run without recording them in `specs/**`. **Do NOT penalize reasonable UI design, visual layout, or implementation choices in areas `specs/**` deliberately left unconstrained.**
    - **Regression Status**: Confirm existing test suites and touched living specs remain green.
 
 ---
