@@ -8,7 +8,7 @@ description: >-
 
 # Spec Grill
 
-Act as the single entry gate for new unplanned requests: inspect repository facts first, then interview the user relentlessly — **strictly one question at a time** — while persisting every settled decision immediately to `spec/grill.md` so nothing is lost to context compression or session restarts. **Leave `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, `spec/changes/**`, and project code strictly untouched during interviewing.**
+Act as the single entry point for new unplanned requests: inspect repository facts first, then interview the user — **strictly one question at a time** — while persisting every settled decision immediately to `spec/grill.md` so nothing is lost to context compression or session restarts. **Leave `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, `spec/changes/**`, and project code strictly untouched during interviewing.**
 
 ## Process
 
@@ -16,26 +16,26 @@ Act as the single entry gate for new unplanned requests: inspect repository fact
 
 Inspect the repository silently before asking anything. Never ask the user to supply facts you can verify yourself:
 
-1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) for the domain glossary, architectural redlines, and capability map.
-   - **Day-0 check**: If either file still holds `(Pending foundational setup)` placeholders, prioritize foundational mission, core glossary terms, tech stack/dependency allowlist, and architectural redlines first so downstream builds never run against an uninitialized constitution.
+1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) for the domain glossary, architectural boundaries, and capability map.
+   - **Day-0 check**: If either file still holds `(Pending foundational setup)` placeholders, prioritize foundational mission, core glossary terms, tech stack/dependency allowlist, and architectural boundaries first so downstream work never runs against an uninitialized constitution.
 2. Check `spec/grill.md` and active directories under `spec/changes/` (excluding `archive/`):
    - If `spec/grill.md` exists on disk and matches the current topic, restore all previously settled decisions from it and resume directly at the next `## Open Frontier` question without repeating answered questions (or jump to the Completion Criterion recap if `## Open Frontier` is already empty).
    - If `spec/grill.md` holds an unfinished interview on an unrelated topic, do not overwrite it silently — ask whether to resume it or park it first at `spec/changes/parked-<topic-slug>/grill.md`.
    - Read relevant `spec/specs/<domain>/<capability>.md` files and active `spec/changes/` folders to check for conflicts or overlapping work.
-3. Verify codebase or environment facts directly (dispatch a read-only `research` subagent with a fresh context window when broad exploration is needed).
+3. Verify codebase or environment facts directly (use a read-only `research` subagent when broad exploration would clutter context).
 
-### 2. Surface Conflicts and Fuzzy Language Immediately
+### 2. Surface Conflicts and Ambiguous Terms Immediately
 
 - **Spec or Constitution Conflicts**: When the user's request contradicts `CONSTITUTION.md`, an existing rule in `spec/specs/`, or an active change in `spec/changes/`, make resolving that exact conflict your very first question.
-- **Glossary Discipline**: When the user uses a term listed under `_Avoid_` in `OVERVIEW.md`, or introduces an overloaded/vague noun, call it out and propose a precise canonical term.
+- **Terminology Consistency**: Align with terms defined in `OVERVIEW.md` (`## 2. Glossary`); call out ambiguous or conflicting nouns and agree on a clear term.
 
 ### 3. Ask Strictly ONE Question per Turn (or Fast-Handoff When Zero Ambiguity Exists)
 
 Human attention is finite. Model open decisions as a dependency tree, and **ask only ONE single question per message** (batch multiple questions ONLY if the user explicitly asks you to batch):
 
-- **Zero-question fast handoff**: If `spec/grill.md` was not started yet, `CONSTITUTION.md` has no `(Pending foundational setup)` placeholders, **zero** conflicts exist, and **zero** unstated product, UX, boundary, or dependency assumptions are required, skip filler questions — read [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately, draft the change package, and stop at Gate 1.
-- **Pick the single highest-leverage frontier node**: Choose the one open decision that unlocks the most downstream branches (or resolves the biggest conflict/risk first).
-- **Pair it with a grounded recommendation**: Keep it crisp in the user's conversation language so a simple "同意" / "选 B" answers it in seconds:
+- **Zero-question fast handoff**: If `spec/grill.md` was not started yet, `CONSTITUTION.md` has no `(Pending foundational setup)` placeholders, **zero** conflicts exist, and **zero** unstated product, UX, boundary, or dependency assumptions are required, skip filler questions — read [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately, draft the change package, and stop for user approval.
+- **Pick the single highest-leverage frontier node**: Choose the one open decision that unlocks the most downstream branches (or resolves the biggest conflict first).
+- **Pair it with a grounded recommendation**: Keep it crisp in the user's conversation language so a short reply answers it in seconds:
 
 ```markdown
 ❓ **<Question title>**: <Concise context, edge case, or option trade-offs>
@@ -51,7 +51,7 @@ Long interviews get compacted or split across sessions, and scope is not yet fir
 2. `## Settled Decisions` (append each confirmed decision cleanly as it is answered; update an entry if the user pivots; prefix decisions that initialize or amend `OVERVIEW.md` or `CONSTITUTION.md` with `[GLOBAL]` so `spec-plan` compiles them into `proposal.md` `## Global Updates`)
 3. `## Open Frontier` (short bullet list of remaining open decision branches — remove items as they are answered and add newly unlocked child branches)
 
-## Completion Criterion & Phase Boundary
+## Completion Criterion
 
 Once `## Open Frontier` in `spec/grill.md` is empty:
 

@@ -2,8 +2,8 @@
 name: spec-sync
 description: >-
   Post-acceptance spec sync and change archiver. Use ONLY after the user
-  accepts Gate-2 results for a completed code change (`0` pending `- [ ]`),
-  approves Gate-1 for a zero-code global update, or explicitly invokes "spec-sync".
+  accepts a completed change (`0` pending `- [ ]` tasks, or an approved
+  zero-code global update), or explicitly invokes "spec-sync".
 ---
 
 # Spec Sync
@@ -14,7 +14,7 @@ Atomically finalize a user-accepted `spec/changes/<change-slug>/` change by idem
 
 ### 1. Stateless Selection & Pre-Sync Checks
 
-1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`), auto-selecting if only one exists or asking if ambiguous. Confirm the user has accepted the change (Gate-2 acceptance after `spec-apply`, Gate-1 approval for a zero-code global update, or explicit `spec-sync` invocation; never auto-chain into `spec-sync` without a user turn).
+1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`), auto-selecting if only one exists or asking if ambiguous. Confirm the user has accepted the change (acceptance after `spec-apply`, plan approval for a zero-code global update, or explicit `spec-sync` invocation; never auto-chain into `spec-sync` without a user turn).
 2. **Verify disk readiness**:
    - Confirm `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1.
    - **Code-bearing change (`tasks.md` exists)**: Confirm `tasks.md` contains `>= 1` `- [x]` items and **zero** unfinished `- [ ]` items.
@@ -26,14 +26,14 @@ Atomically finalize a user-accepted `spec/changes/<change-slug>/` change by idem
 If `proposal.md` declares `Affected Capabilities: None` (and `changes/<slug>/specs/` has zero files), skip Step 2. Otherwise, for every delta file at `spec/changes/<change-slug>/specs/<domain>/<capability>.md`, compare against `spec/specs/<domain>/<capability>.md` and merge idempotently in American English:
 
 - **New capability (living file does not exist yet)**: Create `spec/specs/<domain>/<capability>.md` as a clean, present-tense specification (strip any delta-only labels so it reads as the authoritative current specification).
-- **Modified capability (living file exists)**: Read the living file in full, compare against the delta, and apply any not-yet-synced updates to `## Purpose & Scope`, `## Concepts & State`, `## Taste & UX Constraints`, and `ADDED`, `MODIFIED`, or `REMOVED` `### <Requirement Name>` blocks (honoring `Replaces:` renames) while preserving untouched rules and scenarios verbatim. Leave zero changelog clutter inside living specs.
+- **Modified capability (living file exists)**: Read the living file in full, compare against the delta, and apply any not-yet-synced updates to `## Purpose & Scope`, `## Concepts & State`, `## UX & Taste Constraints`, and `ADDED`, `MODIFIED`, or `REMOVED` `### <Requirement Name>` blocks (honoring `Replaces:` renames) while preserving untouched rules and scenarios verbatim. Leave zero changelog clutter inside living specs.
 - **Self-Contained Blueprint Rule**: Every living spec under `spec/specs/` MUST stand completely on its own so a fresh LLM can build that capability without reading `changes/archive/` or `src/` (never leave relative phrasing such as "same as previous behavior" or "see proposal").
 - **Retired capability**: When `proposal.md` explicitly marks `<domain>/<capability>.md (retired)` and zero requirements remain, remove the living file using **`git rm`** (never bare `rm`).
 
 ### 3. Idempotent Sync into `OVERVIEW.md` & `CONSTITUTION.md`
 
 1. **Apply `## Global Updates` (when present in `proposal.md`)**:
-   - Idempotently merge accepted updates into [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) (`## 1. Mission & Positioning`, `## 2. Ubiquitous Language (Glossary)` — replacing `(Pending foundational setup)` placeholders and updating `> Status:` on initial bootstrap) and/or [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) (`## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Redlines`, `## 3. Product Taste & Communication Standards`).
+   - Idempotently merge accepted updates into [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) (`## 1. Mission & Positioning`, `## 2. Glossary` — replacing `(Pending foundational setup)` placeholders and updating `> Status:` on initial bootstrap) and/or [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) (`## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, `## 3. Conventions & Taste`).
 2. **Update `## 3. Capability Map` in [spec/OVERVIEW.md](../../../spec/OVERVIEW.md)**:
    - Whenever `specs/**` introduced, retired, or reshaped capabilities, replace `(No accepted capabilities yet)` on first capability sync and add, rename, or remove capability links and one-line summaries so `Capability Map` matches `spec/specs/**`.
 

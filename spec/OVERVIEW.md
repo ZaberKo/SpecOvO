@@ -7,13 +7,9 @@
 <!-- One or two sentences defining what core problem this system solves, who it serves, and what it deliberately excludes. -->
 (Pending foundational setup)
 
-## 2. Ubiquitous Language (Glossary)
+## 2. Glossary
 
-<!-- Format convention:
-**Canonical Term**:
-One or two tight sentences defining what it IS in this domain (bold references to other **Canonical Terms**).
-_Avoid_: Banned synonyms or overloaded terms
--->
+<!-- Core domain terms and definitions (optionally noting ambiguous synonyms to avoid). -->
 (Pending foundational setup)
 
 ## 3. Capability Map
