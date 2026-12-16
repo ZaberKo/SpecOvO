@@ -1,16 +1,16 @@
-# 工程施工纪律：深模块接缝与 TDD 反模式
+# Engineering Discipline: Deep Modules, Seams & TDD
 
-本参考文档在 `implement` 编码阶段启用，用于保证 AI 产出的代码具备长期“可 AI 维护性”，杜绝迎合自身代码的假测试。
+Consult this reference during `implement` to keep the codebase AI-maintainable and prevent self-serving tests.
 
-## 1. 深模块与公共接缝（Deep Modules & Seams）
+## 1. Deep Modules & Public Seams
 
-- **深模块原则**：用极小、清晰的公共接口隐藏内部复杂实现（`小接口 + 深实现`）。避免编写只做参数透传的浅层包装类/函数（删除该模块若不会让调用方变复杂，说明它不该存在）。
-- **依赖注入与纯逻辑分离**：在系统边界（网络、飞书 SDK、子进程 CLI、文件系统、数据库）集中做外部适配与数据校验；核心状态流转与业务规则尽量保持纯函数或可注入适配器的干净接口，便于在不连外网的情况下做真实行为测试。
-- **测试只挂在公共接缝（Seam）上**：测试调用的接口应当与真实调用方使用的接口一致，不得绕过公共接口去测私有方法或直接扒底层内部状态。
+- **Deep Modules**: Hide substantial behaviour behind a small, simple public interface (`small interface + deep implementation`). Apply the deletion test: if removing a wrapper does not push complexity onto its callers, delete the pass-through layer.
+- **Boundary Discipline**: Concentrate external adapters and validation at system edges (network, Feishu SDK, child-process CLIs, filesystem, SQLite). Keep core state transitions and domain rules pure or behind clean injected interfaces so behavioural tests run fast and deterministically.
+- **Test Only at Public Seams**: Exercise modules through the exact public interface real callers use. Never reach inside to test private helpers or assert against hidden internal state.
 
-## 2. 严禁出现的 4 类假测试反模式
+## 2. Four Banned Testing Anti-Patterns
 
-1. **实现耦合测试（Implementation-coupled）**：Mock 掉内部协作函数而不是外部系统边界，导致重构内部结构但外部行为未变时测试大片报错。
-2. **同义反复断言（Tautological）**：测试里的期望值是用跟业务代码一模一样的公式现算出来的，永远不可能报错。期望值必须来自 Spec 中写死的独立已知字面量或样例。
-3. **Mock 漂移（Mock Drift）**：在外部边界（如飞书事件回调、ACP JSON-RPC 流）捏造真实第三方绝不会返回的数据结构。边界夹具（Fixture）必须严格依据官方文档 Schema 或真实录制样本。
-4. **水平批量测试（Horizontal Slicing）**：一口气先写完十几个空测试再去写实现。必须坚持**一个垂直切片一轮红绿循环**（写 1 个失败行为测试 → 写最小实现变绿 → 下一个切片）。
+1. **Implementation-Coupled Tests**: Mocking internal collaborators rather than external boundaries, causing tests to break during behaviour-preserving refactors.
+2. **Tautological Assertions**: Recomputing the expected output with the same formula as production code so the test passes by construction. Derive expected values from independent literals or worked examples in the spec.
+3. **Mock Drift**: Returning invented payloads at external boundaries (e.g., Feishu events, ACP JSON-RPC frames) that the real external service never emits. Ground boundary fixtures in official schemas or recorded payloads.
+4. **Horizontal Batching**: Writing dozens of tests upfront before any implementation. Work strictly one vertical tracer-bullet slice at a time (`1 failing behavioural test -> minimal passing code -> next slice`).

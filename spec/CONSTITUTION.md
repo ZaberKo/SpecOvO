@@ -1,24 +1,27 @@
-# SpecOvO 架构与品味宪法 (Constitution)
+# SpecOvO Architecture & Taste Constitution
 
-> **最高权限约束**：本文件仅允许在人类管理员明确拍板后修改。AI 在任何阶段不得擅自篡改本文件，亦不得绕过下列红线。
+> **Authority**: Only explicit human admin approval may modify this document. Agents must treat every rule below as an invariant.
 
-## 1. 技术栈与依赖白名单
+## 1. Tech Stack & Dependency Allowlist
 
-<!-- 明确语言、运行时、包管理器与允许使用的核心第三方库。引入任何不在白名单内的依赖属于 L3 红灯变更，必须先获管理员批准 -->
-（待首次 `grill` 采访确认）
+<!-- Approved runtime, language, package manager, and third-party libraries. Introducing any dependency outside this list is an L3 Red-Gate change requiring prior admin approval. -->
+(Pending foundational `grill` interview)
 
-## 2. 架构与安全红线
+## 2. Architectural & Security Redlines
 
-<!-- 明确模块分层、状态机确定性要求、数据与权限不可触碰的底线 -->
-（待首次 `grill` 采访确认）
+<!-- Module boundaries, deterministic state-machine invariants, data and permission redlines. -->
+(Pending foundational `grill` interview)
 
-## 3. 产品品味与交互准则 (Taste)
+## 3. Product Taste & Communication Standards
 
-<!-- 用可执行的正反例（✅ 应该怎样 / ❌ 禁止怎样）定义文案调性、交互克制感与报错体验；每次打回纠偏（correct）时持续追加 -->
-（待首次 `grill` 采访确认，并随开发过程持续演进）
+- **Repository vs. Chat Language Split**: Write every committed file (`spec/**`, `.agents/**`, code, comments, commit messages) in crisp English; converse with the user in Chinese.
+  - Good: `spec/changes/add-feishu-intake/proposal.md` written in English, presented to the user in chat with a concise Chinese summary.
+  - Bad: Writing Chinese prose inside `SKILL.md` or `spec/` markdown files, or replying to the user in English walls of text.
 
-## 4. 风险分级放行标准
+<!-- Additional executable taste rules (Good vs. Bad examples) are appended via the `correct` flywheel whenever outputs are rejected. -->
 
-- **L1 低风险（绿灯）**：纯文案微调、不影响外部契约的小修补、确定性单点小 Bug。
-- **L2 常规变更（黄灯）**：新增或修改业务能力、交互流程、状态流转规则。必须经 `proposal + specs` 审批后施工，完工经黑盒实测凭证验收。
-- **L3 架构与高危变更（红灯）**：新增第三方依赖、变更核心数据结构/状态机骨架、触及权限鉴权或破坏性操作。必须在方案中单独高亮并获管理员明确放行。
+## 4. Risk Tier Gates (L1 - L3)
+
+- **L1 Low Risk (Green)**: Copy tweaks, internal cleanups preserving external behavior, isolated deterministic bug fixes.
+- **L2 Standard Change (Yellow)**: New or modified capabilities, user-facing flows, or business rules. Requires `proposal + specs` sign-off before coding and black-box evidence before archiving.
+- **L3 Architectural / High Risk (Red)**: New third-party dependencies, core state-machine or schema changes, auth/permission boundaries, or irreversible operations. Must be explicitly highlighted in `proposal.md` and receive dedicated admin sign-off.

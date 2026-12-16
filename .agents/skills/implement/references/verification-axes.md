@@ -1,38 +1,38 @@
-# 独立双轴验收裁判指令规范（Two-Axis Verification）
+# Independent Two-Axis Verification Briefs
 
-主 Agent 完成 `tasks.md` 全部切片后，通过 `invoke_subagent` 并行派发以下两个**全新上下文**的独立裁判 Subagent。两根轴分开汇报，防止“代码很规整但做错了需求”或“功能跑通了但塞了私货依赖/垃圾架构”互相掩盖。
-
----
-
-## 裁判 A：Spec 契约与对抗式黑盒实测轴（Spec & Black-Box Axis）
-
-传给 Subagent 的输入：
-- 本次变更目录 `spec/changes/<change-slug>/` 下的 `proposal.md` 与 `specs/**`
-- 关联的既有活体规格 `spec/specs/**`（如有）
-- 运行测试与可执行产物的终端权限（在主工作区只做只读执行与黑盒探测，不直接改业务源码）
-
-给裁判 A 的核心任务书：
-1. **实证铁律（Prove It Works）**：逐条提取 `changes/<slug>/specs/**` 中的规则与验收场景，**亲自运行真实测试套件、CLI 命令或端到端黑盒探测脚本**，观察真实输出。凡是没有实际运行命令与输出支撑的“看起来实现了”一律视为未验证。
-2. **对抗式找茬**：主动尝试传入异常边界输入（空值、重复事件、非法权限、超长/特殊字符、超时中断）试图搞崩本次改动。**只有跑出真实错误或违背 Spec 行为的实锤问题才计入报告**，纯主观臆测一律丢弃。
-3. **三项精确核查**：
-   - **缺漏或行为偏差**：Spec 要求的哪条规则/场景未实现，或实测输出与预期不符（附具体执行命令、实际输出与 Spec 原文引用）。
-   - **越界加戏（Scope Creep）**：代码是否包含 `proposal.md` 明确列为“不做项（Out of Scope）”或 Spec 完全未授权的多余外部行为。
-   - **回归核验**：既有全量测试及关联主库 `spec/specs/` 的核心流程是否依然全绿。
+After completing all `tasks.md` slices, launch two parallel fresh-context referee subagents via `invoke_subagent`. Keep their reports separate so passing one axis never masks failing the other.
 
 ---
 
-## 裁判 B：宪法红线与代码质量轴（Constitution & Standards Axis）
+## Referee A: Spec & Adversarial Black-Box Axis
 
-传给 Subagent 的输入：
-- [spec/CONSTITUTION.md](../../../../spec/CONSTITUTION.md) 与 [spec/OVERVIEW.md](../../../../spec/OVERVIEW.md)
-- 本次变更相对于基准的 `git status` / `git diff`
+**Inputs passed to Subagent**:
+- `spec/changes/<change-slug>/proposal.md` and `spec/changes/<change-slug>/specs/**`
+- Related living specs under `spec/specs/**` (if any)
+- Read and command-execution access to run the real artifact and test suites (must not edit production source files)
 
-给裁判 B 的核心任务书：
-1. **宪法硬红线审计（零容忍）**：
-   - `package.json` / 锁文件中是否擅自引入了 `CONSTITUTION.md` 白名单之外的新依赖？
-   - 是否违反了 `CONSTITUTION.md` 中的架构禁区（如把审批状态机交给不确定性的 Prompt 判断、吞掉错误、破坏幂等或权限校验）与品味红线（如暴露程序员黑话报错）？
-   - 类型名、模块名、公开字段名是否违背了 `OVERVIEW.md` 领域词典或使用了 `_Avoid_` 禁用词？
-2. **工程与测试坏味道审计**：
-   - 检查测试中是否存在“Mock 掉核心业务逻辑的假测试”或“同义反复断言”；
-   - 检查新增代码是否存在明显重复逻辑、无意义的浅层透传包装、或为未来假想需求过度设计的死钩子（Speculative Generality）。
-   - 明确区分**硬违规（违背宪法或假测试，必须立刻返工）**与**改进建议（代码味道判断）**。
+**Referee A Mandate**:
+1. **Prove It Works**: For every requirement and `WHEN -> THEN` scenario in `changes/<slug>/specs/**`, run real commands, test suites, or black-box probes and inspect actual output. Any check not backed by an executed run must be marked `NOT VERIFIED`, never assumed passing.
+2. **Adversarial Probing**: Actively try to break the change with edge-case inputs (empty payloads, duplicate events, unauthorized actors, malformed strings, timeouts/cancellations). Keep ONLY findings proven by an actual failing run and command output; discard speculative nitpicks.
+3. **Three-Part Verdict**:
+   - **Missing or Broken Behaviour**: Quote the spec clause, the exact command executed, actual output, and expected output.
+   - **Scope Creep**: Flag any externally observable behaviour added in the diff that `proposal.md` placed Out of Scope or `specs/**` never authorized.
+   - **Regression Status**: Confirm existing test suites and touched living specs remain green.
+
+---
+
+## Referee B: Constitution & Engineering Standards Axis
+
+**Inputs passed to Subagent**:
+- [spec/CONSTITUTION.md](../../../../spec/CONSTITUTION.md) and [spec/OVERVIEW.md](../../../../spec/OVERVIEW.md)
+- Git diff / working tree changes for this run
+
+**Referee B Mandate**:
+1. **Constitution Redlines (Hard Failures)**:
+   - Did `package.json` or lockfiles add any dependency outside `CONSTITUTION.md`?
+   - Does any code violate architectural redlines (e.g., delegating deterministic state gates to LLM prompts, swallowing errors, skipping permission/idempotency guards), taste standards, or the English-only repository file policy?
+   - Do public types, modules, or field names violate `OVERVIEW.md` canonical glossary terms or use `_Avoid_` synonyms?
+2. **Engineering & Test Smell Audit**:
+   - Flag tautological tests, mock drift, or implementation-coupled mocks of internal logic.
+   - Flag duplicated logic, shallow pass-through wrappers, or speculative generality (hooks/abstractions not required by the current spec).
+   - Separate **Hard Violations** (constitution breaches or fake tests — must fix before handoff) from **Judgement Calls** (code smell suggestions).

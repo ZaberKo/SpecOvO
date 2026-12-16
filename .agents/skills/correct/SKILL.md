@@ -6,31 +6,31 @@ description: >-
   "correct" to record a lesson so future runs never repeat the mistake.
 ---
 
-# Correct（打回纠偏与工程硬化飞轮）
+# Correct
 
-当人类打回错误、架构越界或品味问题时，不仅要修好眼前问题，更要改造仓库环境，使同类错误在未来**无法再犯**。
+When the user rejects work or flags a mistake, fix the immediate problem AND change the repository so future agent runs cannot repeat the same class of mistake.
 
-## 执行步骤
+## Process
 
-### 1. 立即修复眼前问题并定性错误类别
+### 1. Fix First, Then Classify
 
-1. 先按用户反馈彻底修好当前的代码、文案或方案问题，并验证修复生效。
-2. 将刚犯的错误归类：
-   - **机械性 / 结构性错误**：依赖越界、非法状态、错误调用方式、命名/目录违规、遗漏边界校验等可通过确定性规则判定对错的问题。
-   - **判断性 / 品味（Taste）偏好**：交互克制感、文案人话调性、模块职责切分审美等无法完全用死代码表达的高层准则。
+1. Fix the rejected code, copy, or spec artifact right away and verify the fix.
+2. Classify the mistake:
+   - **Mechanical / Structural**: Unauthorized dependencies, illegal state shapes, wrong module imports, missing boundary validation, or deterministic rule violations.
+   - **Judgement / Taste**: UX restraint, copy tone, language conventions, or architectural trade-off preferences that static tooling alone cannot express.
 
-### 2. 按四级硬化阶梯焊入仓库（优先选最高可行层级）
+### 2. Encode at the Highest Enforceable Level
 
-严禁不管什么错误都往文档里塞一句废话（文档越厚 AI 越容易忽略）。必须从上往下寻找能锁死该错误的最高层级：
+Never default to dumping more prose into docs when a deterministic check can prevent the mistake. Climb from level 1 downward and pick the highest level that works:
 
-1. **第 1 级 —— 架构消除**：调整模块导出边界、状态归属或接口设计，使错误路径在代码结构上根本无从调用；清理会诱导 AI 照抄的旧死代码。
-2. **第 2 级 —— 类型 / Lint / 校验脚本硬拦截**：用 TypeScript 类型系统（让非法状态不可表示）、Linter 规则或仓库检查脚本在编译/校验阶段直接报错，并在报错信息里指明正确写法。
-3. **第 3 级 —— 行为回归测试**：在公共接缝处补充一条针对外部可观测行为的回归测试，确保将来一旦退化立即变红。
-4. **第 4 级 —— 写入宪法正反例（仅限判断与品味）**：仅当前三级无法覆盖时，将偏好提炼为一句简明死规矩并配上 **`✅ 正例 / ❌ 反例`**，写入 [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) 对应章节。
-   - 若 `CONSTITUTION.md` 里早已写过类似条文却依然犯错，说明纯文字约束已失效——必须在本次改动中将其升级为前三级代码检查，或删除含糊空话改为具体的正反例，防止宪法文字膨胀腐化。
+1. **Level 1 — Architecture**: Restructure module exports, ownership, or interfaces so the wrong path cannot be called; delete dead patterns agents might copy.
+2. **Level 2 — Types, Lint, or Script Guard**: Make the illegal state unrepresentable in TypeScript, or add a lint/check rule whose failure message names the exact fix.
+3. **Level 3 — Behavioural Regression Test**: Add a test at the public seam that goes red if the broken behaviour ever returns.
+4. **Level 4 — Constitution Rule with Good/Bad Examples (Judgement & Taste Only)**: When levels 1 to 3 cannot enforce it, distil a tight, executable rule paired with `Good` and `Bad` examples (in English) into [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md).
+   - If `CONSTITUTION.md` already had prose covering this mistake and the agent still violated it, prose failed: promote the rule to levels 1 to 3 in this same change, or replace vague prose with concrete examples while pruning stale text.
 
-## 完成标准
+## Completion Criterion
 
-向用户做三行以内的极简汇报：
-1. 当前问题已如何修复并验证；
-2. 该教训已硬化在哪一层（附上新增检查、测试或 `CONSTITUTION.md` 条款的文件链接）。
+Reply to the user (in their conversation language) in 3 lines or fewer:
+1. How the immediate issue was fixed and verified;
+2. Which level (1 to 4) now enforces the lesson, with a clickable file link.

@@ -1,22 +1,27 @@
 # SpecOvO Workspace Rules
 
-本仓库采用 **Spec-as-Source（规格即唯一源码）** 协作模式：
-- **人类（管理员）**只负责提出诉求、在采访中做业务/架构/品味决策、审批 `spec/changes/` 方案、以及按黑盒实测凭证验收结果，**不手写代码也不审代码 Diff**。
-- **AI Agent** 负责采访收敛、维护规格、编写代码与自动化测试，并通过独立干净上下文的裁判 Subagent 完成黑盒实测。
+This repository follows a **Spec-as-Source** workflow:
+- **Human (Admin)** defines intent, makes product/architecture/taste decisions during interviews, approves `spec/changes/` proposals, and accepts deliverables based on black-box verification evidence. The human never hand-writes code or reviews raw code diffs.
+- **AI Agent** drives requirement interviews, maintains specifications, implements code and automated tests, and verifies deliverables via fresh-context referee subagents.
 
-## 真相源导航（Context Pointers）
+## Language Policy
 
-- [spec/OVERVIEW.md](./spec/OVERVIEW.md)：项目定位、统一领域词典（含禁用同义词 `_Avoid_`）与现行系统能力目录地图。查全局背景或排查冲突时先读此文件。
-- [spec/CONSTITUTION.md](./spec/CONSTITUTION.md)：技术栈与依赖白名单、架构禁区、产品品味准则与风险分级门禁。**未经用户明确批准，严禁修改此文件或引入白名单之外的第三方依赖。**
-- `spec/specs/<业务域>/<能力名>.md`：**活体主规格库**，只记录**已实现并通过用户验收**的现行系统行为。在途需求未完成用户验收前，严禁提前改写此目录。
-- `spec/changes/<需求名>/`：**在途变更施工区**（含 `proposal.md`、1:1 镜像路径的增量 `specs/`、按需 `design.md`、以及进度打卡单 `tasks.md`）。验收通过后合入主库并归档至 `spec/changes/archive/`。
+- **Repository files**: Write ALL repository files (`AGENTS.md`, `spec/**`, `.agents/skills/**`, source code, comments, tests, and Git commit messages) in **English**.
+- **Conversation**: Converse with the user in **Chinese** (unless the user switches language).
 
-## 相位门禁与工作流（`.agents/skills/`）
+## Context Pointers
 
-严格按人工拍板断点推进，严禁跨阶段抢跑：
+- [spec/OVERVIEW.md](./spec/OVERVIEW.md): Project mission, ubiquitous language glossary (with `_Avoid_` banned synonyms), and the capability map of living specs. Read this first when checking project context or conflicts.
+- [spec/CONSTITUTION.md](./spec/CONSTITUTION.md): Approved tech stack and dependency allowlist, architectural redlines, product taste standards, and L1-L3 risk gates. **Never modify this file or add dependencies outside the allowlist without explicit user approval.**
+- `spec/specs/<domain>/<capability>.md`: **Living specification library**, recording ONLY behavior that is currently implemented and accepted by the user. Never mutate this directory for in-flight work before user acceptance.
+- `spec/changes/<change-slug>/`: **In-flight change workspace** (`proposal.md`, 1:1 mirrored delta `specs/`, optional `design.md`, and vertical-slice `tasks.md`). Merged into `spec/specs/` and moved to `spec/changes/archive/` upon user acceptance.
 
-1. **探索与采访（`grill`）**：收到新需求、新想法、报障或顶层规划诉求时激活。先读 `spec/` 查冲突，按决策树前沿轮询提问；在用户明确确认前，不建变更单、不写业务代码。
-2. **出单待批（`spec`）**：采访对齐后激活。在 `spec/changes/<需求名>/` 下生成审批方案与垂直切片 `tasks.md`，**写完立即停手等待用户签字**，不在同一轮写代码。
-3. **施工与独立验收（`implement`）**：用户批准方案后激活。按 `tasks.md` 垂直切片 TDD 实现并打卡，完工后启动**全新上下文的独立裁判 Subagent** 执行双轴黑盒实测，向用户交付零代码废话的实测简报并**停在待验收状态**。
-4. **入账归档（`archive`）**：仅在用户明确表示验收通过后激活。将增量规格同步合并进 `spec/specs/`，更新 `OVERVIEW.md` 地图，并将施工单无损归档至 `spec/changes/archive/`。
-5. **打回纠偏（`correct`）**：用户打回错误、架构越界或品味问题时激活。先修复问题，再按“架构/类型/Lint/测试硬约束优先，品味准则写入 `CONSTITUTION.md` 兜底”的阶梯焊入仓库。
+## Phase Gates and Skills (`.agents/skills/`)
+
+Advance strictly phase by phase across human decision gates. Never skip ahead:
+
+1. **Interview (`grill`)**: Activate on new feature ideas, requirement changes, bug reports, or foundational setup. Inspect `spec/` for conflicts and interview the user round-by-round along the decision tree frontier. Never create change files or edit project code before explicit confirmation.
+2. **Draft Change (`spec`)**: Activate once `grill` converges. Generate `spec/changes/<change-slug>/` artifacts and vertical-slice `tasks.md`, then **stop immediately and wait for user approval**. Never implement code in the same turn.
+3. **Build and Verify (`implement`)**: Activate after the user approves a change. Drive vertical-slice TDD against `tasks.md`, then dispatch **fresh-context referee subagents** for two-axis black-box verification. Deliver a concise, zero-code-diff evidence summary and **stop pending user acceptance**.
+4. **Sync and Archive (`archive`)**: Activate ONLY after explicit user acceptance. Merge delta specs into `spec/specs/`, update `OVERVIEW.md`, and archive the change directory to `spec/changes/archive/`.
+5. **Harden Lessons (`correct`)**: Activate whenever the user rejects an output or flags a mistake, boundary breach, or taste mismatch. Fix the immediate issue, then encode the lesson at the highest enforceable level (architecture, types/lint/checks, tests, and `CONSTITUTION.md` last).

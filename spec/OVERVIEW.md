@@ -1,22 +1,22 @@
-# SpecOvO 系统总纲 (Overview)
+# SpecOvO System Overview
 
-> 状态：初始空骨架（待通过首次 `grill` 采访填充项目定位与核心词典）
+> Status: Initial skeleton (to be populated during the foundational `grill` session).
 
-## 1. 项目定位
+## 1. Mission & Positioning
 
-<!-- 一到两句话定义项目解决什么核心问题、面向谁、不做什么 -->
-（待采访确认）
+<!-- One or two sentences defining what core problem SpecOvO solves, who it serves, and what it deliberately excludes. -->
+(Pending foundational interview)
 
-## 2. 统一领域词典 (Glossary)
+## 2. Ubiquitous Language (Glossary)
 
-<!-- 格式约定：
-**标准术语**:
-一句话定义它在本项目中的精确含义（引用其他词典术语时用 **加粗**）。
-_Avoid_: 禁止混用的同义词或歧义词
+<!-- Format convention:
+**Canonical Term**:
+One or two tight sentences defining what it IS in this domain (bold references to other **Canonical Terms**).
+_Avoid_: Banned synonyms or overloaded terms
 -->
-（随 `grill` 采访实时沉淀）
+(Captured inline during `grill` interviews)
 
-## 3. 能力目录地图 (Capability Map)
+## 3. Capability Map
 
-<!-- 仅索引已实现并验收归档进 spec/specs/<业务域>/<能力名>.md 的现行能力；由 archive 流程自动维护 -->
-（当前尚无已归档业务能力）
+<!-- Indexes ONLY implemented and accepted capabilities living under spec/specs/<domain>/<capability>.md; maintained by the archive skill. -->
+(No archived capabilities yet)

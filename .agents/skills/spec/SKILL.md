@@ -6,50 +6,50 @@ description: >-
   current discussion into a spec and tasks under spec/changes/.
 ---
 
-# Spec（生成变更施工单待批）
+# Spec
 
-将对话中已对齐的决策合成为 `spec/changes/<需求名>/` 下的结构化变更方案与垂直切片任务单。**本阶段不再重复采访（除非发现关键缺漏），严禁改写主库 `spec/specs/`，严禁编写或修改业务代码。**
+Synthesize settled decisions from the conversation into a reviewable change package under `spec/changes/<change-slug>/`. **Do not re-interview the user (unless a critical behavioural gap surfaces), do not modify living specs under `spec/specs/`, and do not edit project code.**
 
-## 执行步骤
+## Process
 
-### 1. 核对上下文与命名变更目录
+### 1. Align Vocabulary and Change Slug
 
-1. 读取 [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) 与 [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md)，确保全文严格使用统一领域词典中的标准术语，且不违背架构与品味红线。
-2. 为本次需求拟定一个动作语义清晰的 `kebab-case` 目录名：`spec/changes/<change-slug>/`（例如 `add-feishu-ws-intake`、`fix-duplicate-card-callback`）。若同名变更已存在，先向用户确认是继续更新还是另建。
+1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md). All generated files MUST be written in **English**, using exact canonical terms from the glossary and respecting every constitution redline.
+2. Choose an action-oriented `kebab-case` folder name at `spec/changes/<change-slug>/` (e.g., `add-feishu-ws-intake`, `fix-duplicate-card-callback`). If a change folder with that name already exists, ask whether to update it or create a distinct slug.
 
-### 2. 生成变更文件集（仅限 `spec/changes/<change-slug>/` 内）
+### 2. Write Change Artifacts (Strictly Inside `spec/changes/<change-slug>/`)
 
-按顺序创建以下文件：
+Create the following files in English:
 
-#### (1) `proposal.md` —— 面向管理员的一页审批单
-使用清晰的中文业务语言，包含四节：
-- **风险分级**：明确标注 `L1 低风险` / `L2 常规变更` / `L3 架构与高危变更`（若触及新增第三方依赖、核心状态机变更或权限边界，必须标为 `L3` 并醒目列出需放行项）。
-- **背景与目标**：解决什么问题、达成什么业务结果。
-- **影响的能力路径**：列出本次将新增或修改的能力路径（对应 `<业务域>/<能力名>.md`）。
-- **明确不做项（Out of Scope）**：划清本次不触碰的边界，防止范围蔓延。
+#### (1) `proposal.md` — One-Page Admin Triage Brief
+Keep it concise and product-focused:
+- **Risk Tier**: Declare `L1 (Low)`, `L2 (Standard)`, or `L3 (Architectural / High Risk)`. Highlight any new third-party dependency, core state-machine mutation, or permission boundary change under `L3`.
+- **Why**: Problem statement and intended outcome in 2 to 4 sentences.
+- **Affected Capabilities**: List new or modified `<domain>/<capability>.md` paths.
+- **Out of Scope**: Explicit boundaries excluded from this change.
 
-#### (2) `specs/<业务域>/<能力名>.md` —— 1:1 镜像主库路径的行为契约
-路径层级必须与主库 `spec/specs/<业务域>/<能力名>.md` 完全镜像（涉及几个能力就写几个文件，`<能力名>` 用持久业务能力名词，不用工单动作名）：
-- **若为全新能力**，按主库标准四节起草：
-  1. `## 职责与边界`（管什么、不管什么）
-  2. `## 核心概念与状态`（按需：状态流转、关键角色权限）
-  3. `## 行为规则与验收场景`（逐条规则 + 正常/异常黑盒场景：`当 [触发条件] → 系统必须 [可观测结果]`）
-  4. `## 品味与交互约束`（按需：文案调性、交互克制正反例）
-- **若为修改已有能力**，先完整阅读 `spec/specs/<业务域>/<能力名>.md`，仅在增量文件中写出 `## 新增规则`、`## 修改规则` 或 `## 删除规则`（附修改后的完整规则与验收场景，未变动的老规则不重复抄写）。
-- **写作铁律**：只写外部可观测行为与验收标准，**不写具体代码文件路径、内部函数/类名或易过期的代码片段**。
+#### (2) `specs/<domain>/<capability>.md` — 1:1 Mirrored Behavioural Deltas
+Mirror the exact hierarchical path of `spec/specs/<domain>/<capability>.md` (one file per affected capability, named for a durable business capability rather than a ticket verb):
+- **New capability**: Draft the four standard sections:
+  1. `## Purpose & Scope` (what it owns and does not own)
+  2. `## Concepts & State` (optional: state transitions, roles, permissions)
+  3. `## Requirements & Scenarios` (normative `SHALL`/`MUST` behavioural rules, each paired with black-box `WHEN ... -> THEN ...` scenarios covering happy and failure paths)
+  4. `## Taste & UX Constraints` (optional: copy tone, interaction restraint, Good/Bad examples)
+- **Modified capability**: Read `spec/specs/<domain>/<capability>.md` in full first, then write ONLY `## ADDED Requirements`, `## MODIFIED Requirements`, or `## REMOVED Requirements` with complete updated requirement and scenario blocks. Leave untouched rules out of the delta.
+- **Abstraction rule**: Describe externally observable behaviour only. Never embed specific source file paths, internal class/function names, or fragile code snippets.
 
-#### (3) `design.md` —— 底层技术取舍（按需创建，AI 施工自用）
-仅当存在跨模块架构衔接、核心状态机数据形状或测试接缝（Seam）选型难点时创建，记录选型理由与取舍；简单直观的需求直接省略此文件。
+#### (3) `design.md` — Technical Approach & Seams (Optional, Agent-Facing)
+Create ONLY when cross-module integration, state-machine data shapes, or public test seam choices require explicit technical trade-offs. Omit for straightforward changes.
 
-#### (4) `tasks.md` —— 垂直切片进度打卡单
-将实现工作拆分为带复选框的编号清单（`- [ ] 1.1 ...`）：
-- **必须采用垂直切片（Tracer-bullet vertical slices）**：每一条任务都必须打通“输入 → 处理 → 可验证行为与对应自动化测试”的完整小闭环，做完一条就能真跑通一条。
-- **禁止按代码层水平切分**（禁止拆成“1. 写完所有类型定义 → 2. 写完所有业务逻辑 → 3. 最后集中补测试”）。
-- 每条任务末尾写明该步的确定性验证方式（运行的测试或命令）。
+#### (4) `tasks.md` — Tracer-Bullet Vertical Slices
+Break implementation into numbered markdown checkboxes (`- [ ] 1.1 ...`):
+- **Vertical slices only**: Every checkbox must cut a narrow, end-to-end verifiable path (input -> logic -> automated behavioural test at the agreed seam).
+- **No horizontal layering**: Never group tasks as "1. Write all types -> 2. Write all services -> 3. Write all tests at the end".
+- State the concrete verification check (test or command) inside each task line.
 
-## 完成标准与停止边界（Gate 1 人工审批门禁）
+## Completion Criterion & Gate 1 Stop
 
-所有施工单文件落盘并核验存在后：
+Once all change files are written and verified on disk:
 
-1. 向用户展示所创建文件的点击链接、风险分级，以及 3~5 行零代码废话的方案摘要（若有 `L3` 审批项单独高亮）。
-2. **立即停止本轮操作**，提示用户审阅拍板后再发出执行（`implement`）指令。即使最初对话里用户提过“顺便写完代码”，在此门禁处也必须停下等待明确签字。
+1. Share clickable file links, the risk tier, and a 3 to 5 line summary in the user's conversation language (calling out any `L3` approval items).
+2. **Stop immediately.** Wait for explicit user approval in a subsequent message before starting `implement`, even if the user's earlier prompt asked to build the feature.
