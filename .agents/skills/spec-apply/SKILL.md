@@ -39,18 +39,25 @@ Loop through pending `- [ ]` tasks in `tasks.md` in order (when `0` `- [ ]` task
 2. **Run Checks**: Run the relevant tests, typecheck, and linter to confirm passing status.
 3. **Checkbox & Commit Discipline**: Mark a task `- [x]` in `tasks.md` **ONLY** when its implementation and verification pass — never for partial or deferred work. Create a clean atomic Git commit after each completed task (`<change-slug>: <task summary>`) so any future stateless session resumes from a clean checkpoint.
 
-### 3. Final Spec & Ledger Verification
+### 3. Independent Subagent Verification
 
-Once every item in `tasks.md` is `- [x]`:
+Once every item in `tasks.md` is `- [x]` and deterministic checks pass, launch **one** fresh-context verifier subagent via `invoke_subagent` (`TypeName: "self"`). Pass **only** file pointers (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/changes/<change-slug>/`, affected `spec/specs/**`) and the change's `git diff`/`git log` range — zero implementation narrative — along with these rules:
 
-1. Run the full test, typecheck, and lint suite (plus any relevant CLI/runtime verification) to confirm zero regressions.
-2. Walk through `proposal.md` and `specs/**` line by line:
-   - Confirm every new, `ADDED`, and `MODIFIED` requirement/scenario is implemented and verified, and every `REMOVED` requirement is genuinely removed.
-   - Confirm every enforced user rule or mid-flight bug fix is recorded in `specs/**` (or `proposal.md` `## Global Updates`), and no settled decision from `grill.md` (if present) was accidentally omitted.
-   - Confirm all dependencies appear in `spec/CONSTITUTION.md` or `proposal.md` `## Global Updates`, repository text adheres to American English, and `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**` remain untouched prior to `spec-sync`.
+- **Non-mutation**: Do NOT edit, stage, or commit any workspace files; keep temporary probe scripts/data strictly under `/tmp` and clean up background processes before returning.
+- **Two-part report** (separating blocking **`Must Fix`** findings from non-blocking **`Notes`** in each section):
+  1. **`## 1. Spec & Ledger Verification`**:
+     - **Live scenario proof**: Run tests/checks and exercise the real changed surface (CLI/API/UI/module) against `specs/**` normal and error scenarios; check baseline `spec/specs/**` to confirm `REMOVED` behaviors are genuinely gone; mark external boundaries that cannot run locally as `Not verified (<reason>)` rather than passing.
+     - **Compliance & completeness**: Verify zero `Out of Scope` creep, zero dependencies outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, zero premature edits to `spec/OVERVIEW.md`, `CONSTITUTION.md`, or `spec/specs/**`, and confirm every enforced business rule, mid-flight fix, or settled `grill.md` decision is recorded in `specs/**` or `proposal.md` (without penalizing unconstrained UI/visual or internal implementation choices).
+  2. **`## 2. Code & Test Quality`**:
+     - **Hidden defects**: Swallowed errors, unhandled boundary inputs, or resource/process leaks missed by happy-path tests.
+     - **Test validity**: Flag tautological assertions or over-mocked tests that only test mocks rather than real behavior.
+     - **Anti-slop & coherence**: Flag duplicated logic where existing repo utilities apply, dead code or debug leftovers, and speculative abstractions not needed by the current spec.
+
+Wait for the subagent's report. Fix every **`Must Fix`** finding, re-run checks, and commit cleanly (re-running verification if substantive source code changed) before reporting to the user.
 
 ## Completion Criterion
 
 Report concisely in the user's conversation language:
-1. Summary of completed changes and how the spec scenarios were verified (plus any external boundary that requires manual checking, if applicable).
-2. **Stop immediately** and ask the user to confirm acceptance before syncing `spec/` and archiving the change.
+1. Summary of completed changes and the independent subagent verification verdict.
+2. Any `Not verified` external boundaries requiring manual check (and any notable non-blocking `Notes`, if present).
+3. **Stop immediately** and ask the user to confirm acceptance before syncing `spec/` and archiving the change.
