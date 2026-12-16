@@ -1,14 +1,16 @@
 ---
 name: spec-apply
 description: >-
-  Implement and verify an approved spec/changes/<change-slug>/ plan. Use when
-  the user approves a plan with pending `- [ ]` tasks, requests revisions on an
-  active change, or invokes "spec-apply".
+  Implement, resume, or revise code and tests for an approved change plan in
+  spec/changes/<change-slug>/. Use when the user approves a proposed plan to
+  start coding, asks to continue unfinished tasks in tasks.md, or reports bugs,
+  test failures, or revision feedback on an active unarchived change before
+  final acceptance.
 ---
 
 # Spec Apply
 
-Implement an approved `spec/changes/<change-slug>/` package against baseline `spec/` overlaid with `spec/changes/<change-slug>/`. **Leave `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and `spec/changes/archive/` strictly untouched until `spec-sync`.**
+Implement an approved `spec/changes/<change-slug>/` package against baseline `spec/` overlaid with `spec/changes/<change-slug>/`, deriving active progress directly from disk (`tasks.md` `- [ ]`/`- [x]` and `git status`/`git log`) rather than prior chat memory. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and `spec/changes/archive/` strictly read-only until `spec-sync`.**
 
 ## Process
 
@@ -17,16 +19,16 @@ Implement an approved `spec/changes/<change-slug>/` package against baseline `sp
 1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`):
    - Auto-select if only one active change exists (announce `Using change: <change-slug>`).
    - If multiple active changes exist, list them (most recently modified first, with `done/total` task counts) and ask the user to choose.
-   - If zero planned changes exist (e.g., only an unplanned `spec/grill.md` draft exists), stop and route to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) or [../spec-plan/SKILL.md](../spec-plan/SKILL.md).
-2. **Read fresh from disk & verify plan integrity** (never rely on conversation memory or raw `grill.md` notes for uncompiled rules):
+   - If zero planned changes exist, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) (if `spec/grill.md` is already converged and confirmed) or [../spec-grill/SKILL.md](../spec-grill/SKILL.md) (for new/unfinished requests).
+2. **Read fresh from disk & verify plan integrity** (never rely on raw `grill.md` notes for uncompiled rules):
    - Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md), [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md), and the change's `proposal.md` (treating any approved `## Global Updates` as active rules for this change), `specs/**`, and `tasks.md`.
    - If the folder contains only `grill.md` without `proposal.md`, stop and tell the user it is still a parked `spec-grill` draft.
-   - If `proposal.md` is an approved **zero-code global update** (`tasks.md` omitted, `Affected Capabilities: None`, `## Global Updates` present), no code build applies — route directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
+   - If `proposal.md` is an approved **zero-code global update** (`tasks.md` omitted, `Affected Capabilities: None`, `## Global Updates` present), read and execute [../spec-sync/SKILL.md](../spec-sync/SKILL.md) immediately.
    - Otherwise confirm `proposal.md`'s `Affected Capabilities` matches `specs/**` 1:1 and `tasks.md` contains `>= 1` valid `- [ ]` or `- [x]` items.
    - Inspect `git status` and run existing checks/tests once (when present) to orient on the current working tree. If unexpected unrelated dirty files conflict with the work, pause and ask the user rather than resetting worktree state.
 3. **Coherent Revisions vs. Design Freedom**:
    - **Boundary check**: If implementation hits a requirement ambiguity/conflict, or needs a dependency/rule exception outside **both** `spec/CONSTITUTION.md` **and** `proposal.md` `## Global Updates`, **pause and ask the user** before introducing it.
-   - **Capture feedback on disk first**: Whenever the user supplies mid-flight clarifications, bug reports, dependency approvals, or revision requests, update `proposal.md` (including `## Global Updates` when approved) <-> `specs/**` <-> `tasks.md` inside `spec/changes/<change-slug>/` **FIRST** (updating the spec delta and adding or unchecking affected `- [ ]` tasks) before editing code.
+   - **Capture feedback on disk first (Spec-as-Source Completeness)**: Whenever the user supplies mid-flight clarifications, bug reports, dependency approvals, or revision requests, update `proposal.md` (including `## Global Updates` when approved) <-> `specs/**` <-> `tasks.md` inside `spec/changes/<change-slug>/` **FIRST** (updating the spec delta and adding or unchecking affected `- [ ]` tasks) before editing code, so zero required logic ever lives solely in code or chat history.
    - **Design freedom**: Decide unconstrained visual layout, UI styling, and internal structure directly in code within constitution bounds, without padding `specs/**`.
 
 ### 2. Execute `tasks.md` Checkpoints
@@ -51,4 +53,4 @@ Once every item in `tasks.md` is `- [x]`:
 
 Report concisely in the user's conversation language:
 1. Summary of completed changes and how the spec scenarios were verified (plus any external boundary that requires manual checking, if applicable).
-2. **Stop immediately** and wait for user acceptance before running `spec-sync`.
+2. **Stop immediately** and ask the user to confirm acceptance before syncing `spec/` and archiving the change.

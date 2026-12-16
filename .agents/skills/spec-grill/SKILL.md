@@ -1,25 +1,32 @@
 ---
 name: spec-grill
 description: >-
-  Mandatory requirement interview and conflict check for every new unplanned
-  request (features, bugs, scope changes, or foundational setup), or when the
-  user invokes "spec-grill".
+  CRITICAL: Use FIRST before planning or writing any code whenever the user
+  proposes or asks to build, add, modify, refactor, or fix any feature, bug,
+  requirement, dependency, or initialize a project — or when continuing an
+  active spec/grill.md discussion. Checks spec/ conflicts and aligns
+  requirements one question at a time. Do NOT use for pure read-only codebase
+  questions, or when approving, implementing, or accepting an existing plan in
+  spec/changes/.
 ---
 
 # Spec Grill
 
-Act as the single entry point for new unplanned requests: inspect repository facts first, then interview the user — **strictly one question at a time** — while persisting every settled decision immediately to `spec/grill.md` so nothing is lost to context compression or session restarts. **Leave `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, `spec/changes/**`, and project code strictly untouched during interviewing.**
+Act as the single entry point for new unplanned changes in this **Spec-as-Source** repository: derive state directly from disk (never prior chat memory), inspect repository facts first, and interview the user — **strictly one question at a time** — while saving every settled answer immediately to `spec/grill.md`. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, `spec/changes/**`, and project source code strictly read-only during interviewing.**
 
 ## Process
 
-### 1. Look Up Facts & Resume Disk State First
+### 1. Orient from Disk & Check Phase Handoffs First
 
 Inspect the repository silently before asking anything. Never ask the user to supply facts you can verify yourself:
 
-1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) for the domain glossary, architectural boundaries, and capability map.
+1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) for the project mission, glossary, dependency allowlist, architectural boundaries, and capability map.
    - **Day-0 check**: If either file still holds `(Pending foundational setup)` placeholders, prioritize foundational mission, core glossary terms, tech stack/dependency allowlist, and architectural boundaries first so downstream work never runs against an uninitialized constitution.
 2. Check `spec/grill.md` and active directories under `spec/changes/` (excluding `archive/`):
-   - If `spec/grill.md` exists on disk and matches the current topic, restore all previously settled decisions from it and resume directly at the next `## Open Frontier` question without repeating answered questions (or jump to the Completion Criterion recap if `## Open Frontier` is already empty).
+   - **Phase handoff check**:
+     - If `spec/grill.md` exists with an empty `## Open Frontier` and the user is confirming those settled decisions, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately.
+     - If an active `spec/changes/<change-slug>/` already exists and the user's message is revising its unimplemented plan, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md); if approving its plan, resuming its `tasks.md`, or reporting bugs/revisions on its active build, read and follow [../spec-apply/SKILL.md](../spec-apply/SKILL.md) (or [../spec-sync/SKILL.md](../spec-sync/SKILL.md) if accepting completed work).
+   - If `spec/grill.md` exists on disk and matches the current topic, restore all settled decisions from it and resume directly at the next `## Open Frontier` question without repeating answered questions.
    - If `spec/grill.md` holds an unfinished interview on an unrelated topic, do not overwrite it silently — ask whether to resume it or park it first at `spec/changes/parked-<topic-slug>/grill.md`.
    - Read relevant `spec/specs/<domain>/<capability>.md` files and active `spec/changes/` folders to check for conflicts or overlapping work.
 3. Verify relevant codebase or environment facts directly before forming questions.
@@ -44,10 +51,10 @@ Inspect the repository silently before asking anything. Never ask the user to su
 
 ### 4. Persist Every Answer Immediately to `spec/grill.md` (Anti-Compression Memory)
 
-Long interviews get compacted or split across sessions, and scope is not yet firm enough to pick a `<change-slug>`. **Upon asking the first question and after EVERY user answer, write the updated interview state to `spec/grill.md` in American English before asking the next question**:
+Long interviews get compacted or split across stateless sessions, and scope is not yet firm enough to pick a `<change-slug>`. **Upon asking the first question and after EVERY user answer, write the updated interview state to `spec/grill.md` in American English before asking the next question**:
 
 1. `## Seed Intent` (1 to 2 sentences capturing the goal)
-2. `## Settled Decisions` (append each confirmed decision cleanly as it is answered; update an entry if the user pivots; prefix decisions that initialize or amend `OVERVIEW.md` or `CONSTITUTION.md` with `[GLOBAL]` so `spec-plan` compiles them into `proposal.md` `## Global Updates`)
+2. `## Settled Decisions` (append each confirmed decision cleanly as it is answered; update an entry if the user pivots; prefix decisions that initialize or amend `OVERVIEW.md` or `CONSTITUTION.md` with `[GLOBAL]` so planning compiles them into `proposal.md` `## Global Updates`)
 3. `## Open Frontier` (short bullet list of remaining open decision branches — remove items as they are answered and add newly unlocked child branches)
 
 ## Completion Criterion
@@ -55,4 +62,4 @@ Long interviews get compacted or split across sessions, and scope is not yet fir
 Once `## Open Frontier` in `spec/grill.md` is empty:
 
 1. **Dropped or Already-Satisfied Idea**: If no `spec/grill.md` was created, stop cleanly with zero files written; if `spec/grill.md` exists and the user drops the idea, record `Status: Dropped (<reason>)` in `spec/grill.md` and move it to `spec/changes/archive/<YYYY-MM-DD>-<topic-slug>-dropped/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
-2. **Converged Scope**: Ensure the final answer is saved in `spec/grill.md`, present a tight bulleted recap of settled decisions in the user's conversation language (calling out any `[GLOBAL]` updates for `OVERVIEW.md` or `CONSTITUTION.md`), and ask explicitly whether to proceed to `spec-plan` (in this session or a fresh session). Wait for confirmation in a new turn.
+2. **Converged Scope**: Ensure the final answer is saved in `spec/grill.md`, present a tight bulleted recap of settled decisions in the user's conversation language (calling out any `[GLOBAL]` updates for `OVERVIEW.md` or `CONSTITUTION.md`), and ask the user to confirm so you can generate the change plan. Wait for confirmation in a new turn.

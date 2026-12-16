@@ -1,23 +1,25 @@
 ---
 name: spec-sync
 description: >-
-  Post-acceptance spec sync and change archiver. Use ONLY after the user
-  accepts a completed change (`0` pending `- [ ]` tasks, or an approved
-  zero-code global update), or explicitly invokes "spec-sync".
+  Finalize an accepted change by merging spec/changes/<change-slug>/ deltas into
+  spec/specs/, spec/OVERVIEW.md, and spec/CONSTITUTION.md, then archiving the
+  change folder. Use ONLY when the user explicitly accepts or signs off on
+  completed implementation work, or approves a zero-code global
+  overview/constitution proposal.
 ---
 
 # Spec Sync
 
-Atomically finalize a user-accepted `spec/changes/<change-slug>/` change by idempotently syncing its behavioral deltas into `spec/specs/` and any `proposal.md` `## Global Updates` into `spec/OVERVIEW.md` and `spec/CONSTITUTION.md`, updating `OVERVIEW.md`'s Capability Map, and archiving the change folder.
+Atomically update the **Spec-as-Source** main ledger (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**`) once a change is accepted by the user, idempotently merging `spec/changes/<change-slug>/` deltas and archiving the change folder.
 
 ## Process
 
 ### 1. Stateless Selection & Pre-Sync Checks
 
-1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`), auto-selecting if only one exists or asking if ambiguous. Confirm the user has accepted the change (acceptance after `spec-apply`, plan approval for a zero-code global update, or explicit `spec-sync` invocation; never auto-chain into `spec-sync` without a user turn).
+1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`), auto-selecting if only one exists or asking if ambiguous. Confirm the user has explicitly accepted the change (after `spec-apply` completion, or upon approving a zero-code global proposal; never auto-chain into `spec-sync` without a user turn).
 2. **Verify disk readiness**:
    - Confirm `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1.
-   - **Code-bearing change (`tasks.md` exists)**: Confirm `tasks.md` contains `>= 1` `- [x]` items and **zero** unfinished `- [ ]` items.
+   - **Code-bearing change (`tasks.md` exists)**: If any `- [ ]` item remains unchecked, do not sync — read and follow [../spec-apply/SKILL.md](../spec-apply/SKILL.md) first. Otherwise confirm `tasks.md` contains `>= 1` `- [x]` items and **zero** `- [ ]` items.
    - **Zero-code global change (`tasks.md` omitted)**: Confirm `Affected Capabilities` is `None`, `proposal.md` contains `## Global Updates`, and zero uncommitted production source edits are sitting dirty.
    - Compute the archive destination `spec/changes/archive/<target-name>` (use `<change-slug>` as-is if already prefixed with `YYYY-MM-DD-`, otherwise `<YYYY-MM-DD>-<change-slug>`). If that destination directory already exists, append `-2` (or `-3`, etc.) so `git mv` / `mv` never silently nests directories.
 
@@ -27,7 +29,7 @@ If `proposal.md` declares `Affected Capabilities: None` (and `changes/<slug>/spe
 
 - **New capability (living file does not exist yet)**: Create `spec/specs/<domain>/<capability>.md` as a clean, present-tense specification (strip any delta-only labels so it reads as the authoritative current specification).
 - **Modified capability (living file exists)**: Read the living file in full, compare against the delta, and apply any not-yet-synced updates to `## Purpose & Scope`, `## Concepts & State`, `## UX & Taste Constraints`, and `ADDED`, `MODIFIED`, or `REMOVED` `### <Requirement Name>` blocks (honoring `Replaces:` renames) while preserving untouched rules and scenarios verbatim. Leave zero changelog clutter inside living specs.
-- **Self-Contained Blueprint Rule**: Every living spec under `spec/specs/` MUST stand completely on its own so a fresh LLM can build that capability without reading `changes/archive/` or `src/` (never leave relative phrasing such as "same as previous behavior" or "see proposal").
+- **Self-Contained Blueprint Rule**: Every living spec under `spec/specs/` MUST stand completely on its own so any LLM can build that capability from `spec/` without reading `changes/archive/` or `src/` (never leave relative phrasing such as "same as previous behavior" or "see proposal").
 - **Retired capability**: When `proposal.md` explicitly marks `<domain>/<capability>.md (retired)` and zero requirements remain, remove the living file using **`git rm`** (never bare `rm`).
 
 ### 3. Idempotent Sync into `OVERVIEW.md` & `CONSTITUTION.md`
