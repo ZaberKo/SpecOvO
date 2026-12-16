@@ -1,0 +1,17 @@
+# Temporary reference clones and local scratch
+/tmp/
+
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+coverage/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor files
+.DS_Store
+*.log
