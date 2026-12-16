@@ -16,13 +16,13 @@ This repository follows a **Spec-as-Source** workflow:
 - [spec/OVERVIEW.md](./spec/OVERVIEW.md): Project mission, ubiquitous language glossary (with `_Avoid_` banned synonyms), and the capability map of accepted living specs. Read first when checking context or conflicts.
 - [spec/CONSTITUTION.md](./spec/CONSTITUTION.md): Approved tech stack and dependency allowlist, architectural redlines, product taste rules, and L1–L3 risk gates. **Never modify this file or add dependencies outside the allowlist without explicit user approval.**
 - `spec/specs/<domain>/<capability>.md`: **Living specification library**, recording ONLY behavior currently implemented and accepted by the user. Leave untouched during in-flight work until `spec-sync`.
-- `spec/changes/<change-slug>/`: **In-flight change workspace** holding solely `proposal.md`, 1:1 mirrored delta `specs/`, and vertical-slice `tasks.md`. Synced into `spec/specs/` and archived to `spec/changes/archive/` upon user acceptance.
+- `spec/changes/<change-slug>/`: **In-flight change workspace** holding optional `grill.md` (incremental interview decision log), `proposal.md`, 1:1 mirrored delta `specs/`, and vertical-slice `tasks.md`. Synced into `spec/specs/` and archived to `spec/changes/archive/` upon user acceptance.
 
 ## Phase Gates & Workflow Routing (`.agents/skills/`)
 
 Advance across human decision gates without skipping ahead:
 
-1. **Interview (`spec-grill`)**: For unplanned features, scope changes, ambiguous bug reports, or Day-0 `OVERVIEW.md`/`CONSTITUTION.md` setup. Unambiguous `L1` fixes with zero conflicts may proceed straight to `spec-plan`.
+1. **Interview (`spec-grill`)**: For unplanned features, scope changes, ambiguous bug reports, or Day-0 `OVERVIEW.md`/`CONSTITUTION.md` setup. Asks **one question at a time** and persists each settled answer to disk immediately (`OVERVIEW.md`/`CONSTITUTION.md` for global setup, or `spec/changes/<slug>/grill.md` for feature changes) so long interviews survive context compression and session handoffs. Unambiguous `L1` fixes with zero conflicts may proceed straight to `spec-plan`.
 2. **Plan (`spec-plan` -> Gate 1 Approval)**: Synthesize or revise `spec/changes/<change-slug>/` (`proposal.md`, delta `specs/`, `tasks.md`), then **stop for user sign-off**.
 3. **Apply & Verify (`spec-apply` -> Gate 2 Acceptance)**: Execute pending `- [ ]` slices via TDD (and reconcile disk specs/tasks first on any mid-flight or Gate-2 revision feedback), verify live state with independent referees, and **stop with a zero-code-diff evidence brief**.
 4. **Sync & Archive (`spec-sync`)**: Run **only after explicit Gate-2 user acceptance**. Idempotently merge deltas into `spec/specs/` (and any accepted `L3` amendments into `CONSTITUTION.md`), update `OVERVIEW.md`, and archive the change folder.

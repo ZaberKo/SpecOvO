@@ -14,15 +14,15 @@ Synthesize or revise settled decisions into a coherent three-part change package
 
 ### 1. Check Readiness, Target Slug & Overlaps
 
-1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) fresh from disk.
-   - **Guard against unaligned fresh sessions**: If `CONSTITUTION.md` still has `(Pending foundational...)` placeholders, or if the request carries unresolved requirement conflicts or material ambiguity (e.g., invoked directly in a fresh session without settled decisions), switch to `spec-grill` before writing change files.
+1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) fresh from disk, plus `spec/changes/<slug>/grill.md` whenever an interview log exists on disk (allowing `spec-plan` to run cleanly in a brand-new stateless session after `spec-grill`).
+   - **Guard against unaligned fresh sessions**: If `CONSTITUTION.md` still has `(Pending foundational...)` placeholders, if `grill.md` still lists unresolved `## Open Frontier` items, or if the request carries unresolved conflicts/ambiguity with no `grill.md`, switch to `spec-grill` before writing plan files.
 2. Inspect active directories under `spec/changes/` (excluding `archive/`):
-   - **New change**: Choose an action-oriented `kebab-case` slug at `spec/changes/<change-slug>/` (e.g., `add-session-expiry`). Warn the user if another active change already targets the same `<domain>/<capability>.md`.
-   - **Revising an existing change**: Auto-select if only one active change exists (or ask if ambiguous), re-read its `proposal.md`, `specs/**`, and `tasks.md` from disk, and reconcile all three bidirectionally (`proposal.md` <-> `specs/**` <-> `tasks.md`).
+   - **From `grill.md` or new change**: Reuse the existing `spec/changes/<draft-slug>/` folder from `grill.md` (renaming the folder slug cleanly if settled scope warrants a sharper action-oriented `kebab-case` name) or create `spec/changes/<change-slug>/` (e.g., `add-session-expiry`). Warn the user if another active change already targets the same `<domain>/<capability>.md`.
+   - **Revising an existing plan**: Auto-select if only one active change exists (or ask if ambiguous), re-read its `grill.md` (if present), `proposal.md`, `specs/**`, and `tasks.md` from disk, and reconcile `proposal.md` <-> `specs/**` <-> `tasks.md` bidirectionally.
 
 ### 2. Write the Three Change Artifacts (Strictly Inside `spec/changes/<change-slug>/`)
 
-Write solely these three artifact types in American English (no `design.md` or extra files):
+Write solely these three plan artifact types in American English inside `spec/changes/<change-slug>/` (preserve `grill.md` if present; never create `design.md` or extra files):
 
 #### (1) `proposal.md` — Concise Admin Triage Brief (25 Lines Max)
 Keep it tight and non-repetitive (reference `specs/` rather than copying requirement clauses):
@@ -48,7 +48,7 @@ Break implementation into numbered `- [ ]` checkboxes (`- [ ] 1.1 ...`, with at 
 
 ### 3. Agentic Self-Check Before Handoff
 
-Verify directly on disk that: (a) only `proposal.md`, `specs/**`, and `tasks.md` exist in the change folder, (b) `Affected Capabilities` matches `specs/**` 1:1, (c) `tasks.md` contains `>= 1` `- [ ]` items using standard `[ ]`/`[x]` markers, and (d) all prose adheres to the English repository policy.
+Verify directly on disk that: (a) only `proposal.md`, `specs/**`, and `tasks.md` (plus optional `grill.md`) exist in the change folder, (b) `Affected Capabilities` matches `specs/**` 1:1, (c) `tasks.md` contains `>= 1` `- [ ]` items using standard `[ ]`/`[x]` markers, and (d) all prose adheres to the English repository policy.
 
 ## Completion Criterion & Gate 1 Stop
 

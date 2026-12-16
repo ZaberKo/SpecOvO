@@ -20,7 +20,7 @@ Execute an approved `spec/changes/<change-slug>/` package via vertical-slice TDD
    - If multiple active changes exist, list them (most recently modified first, with `done/total` task counts) and ask the user to choose.
 2. **Read fresh from disk & verify plan integrity** (never rely on conversation memory):
    - Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md), [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md), the change's `proposal.md`, `specs/**`, `tasks.md`, and [references/engineering-discipline.md](./references/engineering-discipline.md).
-   - Confirm `proposal.md`'s `Affected Capabilities` matches `specs/**` 1:1 and `tasks.md` contains `>= 1` valid `- [ ]` or `- [x]` items (repair or ask the user before proceeding if the plan is incomplete or malformed).
+   - If the change folder contains only `grill.md` without `proposal.md` and `tasks.md`, stop and tell the user the change is still an unplanned `spec-grill` draft (route to `spec-grill` or `spec-plan`). Otherwise confirm `proposal.md`'s `Affected Capabilities` matches `specs/**` 1:1 and `tasks.md` contains `>= 1` valid `- [ ]` or `- [x]` items.
    - Inspect `git status` and run existing tests/checks once (when a test runner exists) to orient on the current working tree. If unexpected unrelated dirty files conflict with the work, pause and ask the user rather than resetting worktree state.
 3. **Coherent Revisions vs. Design Freedom**:
    - **Redline check**: If implementation hits a requirement ambiguity/conflict, or needs a dependency/redline exception outside **both** `CONSTITUTION.md` **and** the Gate-1-approved `L3` items declared in `proposal.md`, **pause and ask the user** (escalate new `L3` requests for explicit approval).

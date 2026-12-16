@@ -37,7 +37,7 @@ After completing all `tasks.md` slices, launch two parallel fresh-context refere
 
 **Referee B Mandate**:
 1. **Constitution & Workflow Redlines (Hard Violations)**:
-   - Confirm `tasks.md` has zero unchecked `- [ ]` items, `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1, and no `design.md` exists.
+   - Confirm `tasks.md` has zero unchecked `- [ ]` items, `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1, and no `design.md` or stray files exist (only `proposal.md`, `specs/**`, `tasks.md`, and optional `grill.md`).
    - Check dependency manifests and lockfiles: every dependency MUST appear either in `CONSTITUTION.md`'s Dependency Allowlist **or** as an explicit Gate-1-approved `L3` addition in `spec/changes/<change-slug>/proposal.md`.
    - Confirm all repository prose, comments, and identifiers follow American English (allowing quoted localized UI/bot copy literals and i18n fixtures where required by product behavior).
    - Check touched modules against `CONSTITUTION.md` architectural redlines (e.g., deterministic state gates, error handling, permission/idempotency guards), taste rules, and `OVERVIEW.md` canonical glossary terms / `_Avoid_` list.
