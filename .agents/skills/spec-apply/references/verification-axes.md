@@ -33,14 +33,15 @@ After completing all `tasks.md` slices, launch two parallel fresh-context refere
 
 **Inputs passed to Subagent** (file pointers only):
 - [spec/CONSTITUTION.md](../../../../spec/CONSTITUTION.md) and [spec/OVERVIEW.md](../../../../spec/OVERVIEW.md)
-- `spec/changes/<change-slug>/proposal.md`, `specs/**`, and `tasks.md`
+- `spec/changes/<change-slug>/proposal.md`, `specs/**`, `tasks.md` (and `grill.md` if present)
 
 **Referee B Mandate**:
 1. **Constitution & Workflow Redlines (Hard Violations)**:
-   - Confirm `tasks.md` has zero unchecked `- [ ]` items, `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1, and no `design.md` or stray files exist (only `proposal.md`, `specs/**`, `tasks.md`, and optional `grill.md`).
-   - Check dependency manifests and lockfiles: every dependency MUST appear either in `CONSTITUTION.md`'s Dependency Allowlist **or** as an explicit Gate-1-approved `L3` addition in `spec/changes/<change-slug>/proposal.md`.
+   - Confirm `tasks.md` has zero unchecked `- [ ]` items, `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1, and no `design.md` or stray files exist (only `proposal.md`, `specs/**`, `tasks.md`, and optional `grill.md`). Also confirm `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**` were not mutated prematurely before `spec-sync`.
+   - If `grill.md` exists in `spec/changes/<change-slug>/`, confirm every settled requirement or `[GLOBAL]` decision in `grill.md` was compiled into `specs/**` or `proposal.md` (unless explicitly superseded in `proposal.md`/`specs/**`), so archiving `grill.md` at `spec-sync` never drops user intent.
+   - Check dependency manifests and lockfiles: every dependency MUST appear either in `spec/CONSTITUTION.md`'s Dependency Allowlist **or** as an approved entry in `spec/changes/<change-slug>/proposal.md` under `## Global Updates`.
    - Confirm all repository prose, comments, and identifiers follow American English (allowing quoted localized UI/bot copy literals and i18n fixtures where required by product behavior).
-   - Check touched modules against `CONSTITUTION.md` architectural redlines (e.g., deterministic state gates, error handling, permission/idempotency guards), taste rules, and `OVERVIEW.md` canonical glossary terms / `_Avoid_` list.
+   - Check touched modules against `spec/CONSTITUTION.md` and `spec/OVERVIEW.md` overlaid with `proposal.md` `## Global Updates` (architectural redlines, taste rules, and canonical glossary terms / `_Avoid_` list).
 2. **Engineering & Test Smell Audit**:
    - Flag tautological assertions, mock drift, or implementation-coupled mocks of internal logic.
    - Flag duplicated logic, shallow pass-through wrappers, or speculative generality (hooks/abstractions not required by the current spec).

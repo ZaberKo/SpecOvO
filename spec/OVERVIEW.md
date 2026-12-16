@@ -1,11 +1,11 @@
 # System Overview
 
-> Status: Initial skeleton (to be populated during the foundational `spec-grill` session).
+> Status: Initial skeleton (populated via `spec-sync` once foundational setup is accepted).
 
 ## 1. Mission & Positioning
 
 <!-- One or two sentences defining what core problem this system solves, who it serves, and what it deliberately excludes. -->
-(Pending foundational interview)
+(Pending foundational setup)
 
 ## 2. Ubiquitous Language (Glossary)
 
@@ -14,7 +14,7 @@
 One or two tight sentences defining what it IS in this domain (bold references to other **Canonical Terms**).
 _Avoid_: Banned synonyms or overloaded terms
 -->
-(Captured inline during `spec-grill` interviews)
+(Pending foundational setup)
 
 ## 3. Capability Map
 

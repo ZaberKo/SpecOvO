@@ -9,7 +9,7 @@ description: >-
 
 # Spec Apply
 
-Execute an approved `spec/changes/<change-slug>/` package via vertical-slice TDD and verify the current live repository state through fresh-context referee subagents. **Leave living specs under `spec/specs/`, `spec/CONSTITUTION.md`, and `spec/changes/archive/` untouched until `spec-sync`.**
+Execute an approved `spec/changes/<change-slug>/` package via vertical-slice TDD against baseline `spec/` overlaid with `spec/changes/<change-slug>/`, and verify the live repository state through parallel fresh-context referee subagents. **Leave `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and `spec/changes/archive/` strictly untouched until `spec-sync`.**
 
 ## Process
 
@@ -18,14 +18,17 @@ Execute an approved `spec/changes/<change-slug>/` package via vertical-slice TDD
 1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`):
    - Auto-select if only one active change exists (announce `Using change: <change-slug>`).
    - If multiple active changes exist, list them (most recently modified first, with `done/total` task counts) and ask the user to choose.
-2. **Read fresh from disk & verify plan integrity** (never rely on conversation memory):
-   - Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md), [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md), the change's `proposal.md`, `specs/**`, `tasks.md`, and [references/engineering-discipline.md](./references/engineering-discipline.md).
-   - If the change folder contains only `grill.md` without `proposal.md` and `tasks.md`, stop and tell the user the change is still an unplanned `spec-grill` draft (route to `spec-grill` or `spec-plan`). Otherwise confirm `proposal.md`'s `Affected Capabilities` matches `specs/**` 1:1 and `tasks.md` contains `>= 1` valid `- [ ]` or `- [x]` items.
+   - If zero planned changes exist (e.g., only an unplanned `spec/grill.md` draft exists), stop and route to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) or [../spec-plan/SKILL.md](../spec-plan/SKILL.md).
+2. **Read fresh from disk & verify plan integrity** (never rely on conversation memory or raw `grill.md` notes for uncompiled rules):
+   - Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md), [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md), the change's `proposal.md` (treating any Gate-1-approved `## Global Updates` as active overlay rules for this change), `specs/**`, `tasks.md`, and [references/engineering-discipline.md](./references/engineering-discipline.md).
+   - If the folder contains only `grill.md` without `proposal.md`, stop and tell the user it is still a parked `spec-grill` draft.
+   - If `proposal.md` is an approved **zero-code global update** (`tasks.md` omitted, `Affected Capabilities: None`, `## Global Updates` present), no code build applies — route directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
+   - Otherwise confirm `proposal.md`'s `Affected Capabilities` matches `specs/**` 1:1 and `tasks.md` contains `>= 1` valid `- [ ]` or `- [x]` items.
    - Inspect `git status` and run existing tests/checks once (when a test runner exists) to orient on the current working tree. If unexpected unrelated dirty files conflict with the work, pause and ask the user rather than resetting worktree state.
 3. **Coherent Revisions vs. Design Freedom**:
-   - **Redline check**: If implementation hits a requirement ambiguity/conflict, or needs a dependency/redline exception outside **both** `CONSTITUTION.md` **and** the Gate-1-approved `L3` items declared in `proposal.md`, **pause and ask the user** (escalate new `L3` requests for explicit approval).
-   - **Capture feedback on disk first**: Whenever the user supplies mid-flight clarifications, bug reports, or Gate-2 revision requests, reconcile `proposal.md` <-> `specs/**` <-> `tasks.md` on disk **FIRST** (updating the spec delta and adding or unchecking affected `- [ ]` tasks) before editing code.
-   - **Design freedom**: Decide unconstrained visual layout, UI styling, and internal structure directly in code within `CONSTITUTION.md` bounds, without padding `specs/**`.
+   - **Redline check**: If implementation hits a requirement ambiguity/conflict, or needs a dependency/redline exception outside **both** `spec/CONSTITUTION.md` **and** the Gate-1-approved `## Global Updates` in `proposal.md`, **pause and ask the user** for explicit approval before introducing it.
+   - **Capture feedback on disk first**: Whenever the user supplies mid-flight clarifications, bug reports, dependency approvals, or Gate-2 revision requests, reconcile `proposal.md` (including `## Global Updates` when approved) <-> `specs/**` <-> `tasks.md` inside `spec/changes/<change-slug>/` **FIRST** (updating the spec delta and adding or unchecking affected `- [ ]` tasks) before editing code.
+   - **Design freedom**: Decide unconstrained visual layout, UI styling, and internal structure directly in code within constitution bounds, without padding `specs/**`.
 
 ### 2. Drive Vertical-Slice Red -> Green Cycles
 
@@ -39,10 +42,8 @@ Loop through pending `- [ ]` tasks in `tasks.md` in order (when `0` `- [ ]` task
 
 Once every item in `tasks.md` is `- [x]` and the full test/typecheck/lint suite is green:
 
-- For **`L2` and `L3` changes** (or any `L1` change touching user-visible logic): Read [references/verification-axes.md](./references/verification-axes.md) in full and dispatch **Referee A** and **Referee B** in parallel via `invoke_subagent` (`TypeName: "self"`, fresh context windows, zero implementation narrative passed).
-- For **trivial `L1` copy/internal-cleanup changes**: Either dispatch a single fresh-context referee (`TypeName: "self"`) covering both axes from [references/verification-axes.md](./references/verification-axes.md), or run both axes if any doubt exists.
-
-If any referee reports a Spec/Regression/Scope failure or a Referee B **Hard Violation**, fix it, run deterministic checks, commit, and re-verify both axes with fresh referee runs whenever production source changed, until zero failures and zero Hard Violations remain.
+- Read [references/verification-axes.md](./references/verification-axes.md) in full and dispatch **Referee A** and **Referee B** in parallel via `invoke_subagent` (`TypeName: "self"`, fresh context windows, zero implementation narrative passed).
+- If either referee reports a Spec/Regression/Scope failure or a Referee B **Hard Violation**, fix it, run deterministic checks, commit, and re-verify both axes with fresh referee runs whenever production source changed, until zero failures and zero Hard Violations remain.
 
 ## Completion Criterion & Gate 2 Stop
 

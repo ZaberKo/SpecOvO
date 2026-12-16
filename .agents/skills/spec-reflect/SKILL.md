@@ -15,8 +15,9 @@ When the user rejects work, flags a repeated mistake, or asks to reflect on a ru
 ### 1. Remediate Within the Active Phase Gate & Classify
 
 1. **Respect active `spec/` state**:
-   - If fixing an active change in **Gate 2 / `spec-apply`**: update `spec/changes/<change-slug>/specs/**` and `tasks.md` first whenever expected behavior or UX rules changed, fix the code/tests via Red -> Green, commit, and **re-run affected referee checks** ([verification-axes.md](../spec-apply/references/verification-axes.md)) so Gate-2 evidence stays valid.
-   - If fixing an unapproved plan at **Gate 1 / `spec-plan`**: reconcile `proposal.md` <-> `specs/**` <-> `tasks.md` and hold at Gate 1.
+   - If fixing an active change in **Gate 2 / `spec-apply`**: update `spec/changes/<change-slug>/specs/**` (or `proposal.md` `## Global Updates`) and `tasks.md` first whenever expected behavior, dependencies, or UX rules changed, fix the code/tests via Red -> Green, commit, and **re-run affected referee checks** ([verification-axes.md](../spec-apply/references/verification-axes.md)) so Gate-2 evidence stays valid.
+   - If fixing an unapproved plan at **Gate 1 / `spec-plan`**: reconcile `proposal.md` <-> `specs/**` <-> `tasks.md` inside `spec/changes/<change-slug>/` and hold at Gate 1.
+   - If fixing an active interview in **`spec-grill`**: update `spec/grill.md` and continue asking one question at a time.
    - Otherwise, fix the rejected artifact directly and verify.
 2. **Classify the mistake**:
    - **Mechanical / Structural**: Unauthorized dependencies, illegal state shapes, wrong module imports, missing boundary validation, or deterministic rule breaches.
