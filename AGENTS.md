@@ -3,6 +3,8 @@
 This repository follows a **Spec-as-Source** workflow:
 - **Human (Admin)** defines intent, makes product/architecture/taste decisions during interviews, approves `spec/changes/` proposals, and accepts deliverables based on black-box verification evidence. The human never hand-writes code or reviews raw code diffs.
 - **AI Agent** drives requirement interviews, maintains specifications, implements code and automated tests, and verifies deliverables via fresh-context referee subagents.
+- **Spec Completeness**: `spec/` (`OVERVIEW.md`, `CONSTITUTION.md`, and `spec/specs/**`) completely defines the software's externally observable behaviour, persistent data/protocol contracts, architecture redlines, and taste standards. Code is a replaceable compilation output: never invent undocumented external behaviour or persistent state schemas solely in code or transient chat.
+- **Stateless Agent Continuity**: Every agent run is stateless and disposable. All durable context, slice checkpoints, and mid-flight handoff notes live on disk (`spec/` + atomic Git commits) so a fresh agent session can take over any change at any boundary without prior chat history.
 
 ## Language Policy
 

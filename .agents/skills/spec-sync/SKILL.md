@@ -13,10 +13,10 @@ Finalize a user-accepted change by syncing its behavioural deltas into `spec/spe
 
 ## Process
 
-### 1. Verify Preconditions
+### 1. Verify Preconditions (Stateless-Safe)
 
 1. Confirm the user has explicitly accepted the delivered result for `spec/changes/<change-slug>/`.
-2. Verify all tracked items in `tasks.md` are marked `- [x]`. If any remain unchecked, surface them and ask the user before proceeding.
+2. Verify all tracked items in `tasks.md` are marked `- [x]` and that `tasks.md` carries a `## Verification` record matching the current code state (surface any missing checks or unverified commits to the user before proceeding).
 
 ### 2. Sync 1:1 Mirrored Deltas into `spec/specs/`
 
@@ -24,6 +24,7 @@ For every delta file at `spec/changes/<change-slug>/specs/<domain>/<capability>.
 
 - **New capability (living file does not exist yet)**: Create `spec/specs/<domain>/<capability>.md` as a clean, present-tense specification (strip delta headers like `ADDED Requirements` so it reads as the authoritative current specification).
 - **Modified capability (living file exists)**: Read the living file in full, then apply `ADDED`, `MODIFIED`, and `REMOVED` requirement blocks cleanly into their sections while preserving untouched requirements and scenarios verbatim. Leave no historical changelog clutter inside the living spec.
+- **Self-Contained Blueprint Rule**: Every living spec under `spec/specs/` MUST stand completely on its own so a fresh LLM could re-synthesize that capability without reading `changes/archive/` or `src/` (never leave relative references like "same as previous behaviour" or "see proposal").
 - **Retired capability**: Remove a living capability file ONLY when `proposal.md` explicitly retires that capability and zero requirements remain.
 
 ### 3. Update the Overview Capability Map
