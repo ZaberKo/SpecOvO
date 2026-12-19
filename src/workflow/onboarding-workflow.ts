@@ -8,7 +8,7 @@ import { assertSafeIdentifier, type ProjectConfig, type SpecovoStore } from '../
 import { commitChangePackage, resolveChangeDir } from './change-package.js';
 import { WorkflowError } from './errors.js';
 import type { GateWorkflowEngine } from './gate-workflow.js';
-import { replyInThread } from './thread-messaging.js';
+import { replyInThread, streamOrchestratorTurnInThread } from './thread-messaging.js';
 import {
   SILENT_WORKFLOW_LOGGER,
   type GateSubmissionResult,
@@ -361,25 +361,33 @@ export class ProjectOnboardingWorkflow {
       ? this.store.readTaskState(project.id, INITIALIZATION_TASK_SLUG).specWorktreePath
       : undefined;
 
-    // 3. Delegate to ThreadOrchestratorManager (auto-triggers provisionInitialWorkspace + empty vs legacy branching).
-    const turn = await this.options.orchestrator.handleThreadMessage({
-      projectConfig: this.store.readProjectConfig(project.id),
-      threadId: input.threadId,
-      senderId: input.senderId,
-      ...(input.senderName ? { senderName: input.senderName } : {}),
-      messageText: input.text,
-      messageId: input.messageId,
-      changeSlug: INITIALIZATION_TASK_SLUG,
-      ...(existingSpecWorktree ? { specWorktreePath: existingSpecWorktree } : {}),
+    // 3. Delegate to ThreadOrchestratorManager inside a CardKit 2.0 StreamingReplyCardSession.
+    const turn = await streamOrchestratorTurnInThread({
+      client,
+      replyToMessageId: input.messageId,
+      projectId: project.id,
+      canonicalThreadId: input.threadId,
+      initialStatus: hadWorkspaceBefore
+        ? 'Continuing baseline Spec interview...'
+        : 'Provisioning Spec workspace & preparing interview...',
+      ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
+      runTurn: (onToolStep) =>
+        this.options.orchestrator.handleThreadMessage({
+          projectConfig: this.store.readProjectConfig(project.id),
+          threadId: input.threadId,
+          senderId: input.senderId,
+          ...(input.senderName ? { senderName: input.senderName } : {}),
+          messageText: input.text,
+          messageId: input.messageId,
+          changeSlug: INITIALIZATION_TASK_SLUG,
+          ...(existingSpecWorktree ? { specWorktreePath: existingSpecWorktree } : {}),
+          onToolStep,
+        }),
     });
 
     // Ensure workspace was provisioned even if a custom worktreePort bypassed our callback.
     if (!this.provisionedWorkspaces.has(project.id)) {
       await this.provisionInitialWorkspace(project.id);
-    }
-
-    if (turn.replyText.trim().length > 0) {
-      await replyInThread(client, input.messageId, turn.replyText);
     }
 
     return {

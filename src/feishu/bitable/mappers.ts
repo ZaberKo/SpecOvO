@@ -1265,11 +1265,11 @@ export function evaluateChangesFlowRowEdit(params: {
         error: `One-Click Revert is only available for tasks in "merged" stage (current stage: "${currentTask.stage}")`,
       };
     }
-    if (!currentTask.specCommitSha || !currentTask.codeCommitSha) {
+    if (!currentTask.specCommitSha) {
       return {
         ok: false,
         kind: "validation_error",
-        error: `Merged task "${currentTask.slug}" is missing paired commit SHAs (specCommitSha / codeCommitSha)`,
+        error: `Merged task "${currentTask.slug}" is missing specCommitSha required for revert`,
       };
     }
     triggerPairedRevert = true;

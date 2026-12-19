@@ -198,14 +198,38 @@ export function stripJsoncComments(input: string, sourcePath?: string): string {
   return chars.join('');
 }
 
+function resolveLineColumnFromOffset(
+  text: string,
+  offset: number,
+): { line: number; column: number } {
+  let line = 1;
+  let column = 1;
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  for (let idx = 0; idx < clamped; idx += 1) {
+    if (text[idx] === '\n') {
+      line += 1;
+      column = 1;
+    } else {
+      column += 1;
+    }
+  }
+  return { line, column };
+}
+
 export function parseJsonc<T = unknown>(content: string, sourcePath?: string): T {
   const stripped = stripJsoncComments(content, sourcePath);
   try {
     return JSON.parse(stripped) as T;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+    const posMatch = /position\s+(\d+)/i.exec(reason);
+    const loc =
+      posMatch?.[1] !== undefined
+        ? resolveLineColumnFromOffset(stripped, Number.parseInt(posMatch[1], 10))
+        : undefined;
     throw new JsoncParseError(`Invalid JSONC syntax: ${reason}`, {
       sourcePath,
+      ...(loc ? { line: loc.line, column: loc.column } : {}),
       cause: error,
     });
   }

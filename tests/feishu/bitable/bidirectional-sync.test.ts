@@ -9,11 +9,13 @@ import {
   type TaskState,
 } from "../../../src/storage/index.js";
 import {
+  BitableProvisioner,
   BitableSyncEngine,
   CHANGES_FLOW_FIELDS,
   GLOBAL_AGENT_FIELDS,
   INHERIT_PROJECT_DEFAULT_OPTION,
   InMemoryBitableApiClient,
+  ModeBBitableApiClient,
   PROJECT_CONFIG_FIELDS,
   type ApprovalDecisionCallbackPayload,
   type BitableNotification,
@@ -743,5 +745,143 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       "Reverted",
     );
     expect(notifications.at(-1)?.kind).toBe("revert_completed");
+  });
+
+  it("supports One-Click Revert on zero-code merged tasks (specCommitSha set, codeCommitSha undefined), Mode B per-project Bitable client isolation, and drive.file.bitable_record_changed_v1 translation", async () => {
+    // 1. Seed a zero-code merged task (`specCommitSha` only, `codeCommitSha` omitted)
+    store.writeTaskState({
+      slug: "initialize-baseline-spec",
+      projectId: "order-svc",
+      title: "Initialize Baseline Spec",
+      threadId: "omt_init_zero_code",
+      requesterId: "ou_maint_lead",
+      stage: "merged",
+      revisionRound: 1,
+      riskTier: "yellow",
+      flaggedDecisions: ["Global Updates"],
+      checkedDecisions: ["Global Updates"],
+      approvalState: {
+        gate1: { status: "approved", approvedBy: "ou_maint_lead" },
+        gate2: { status: "approved", approvedBy: "ou_maint_lead" },
+      },
+      specCommitSha: "9999000099990000999900009999000099990000",
+      createdAt: "2026-12-19T06:00:00.000Z",
+      updatedAt: "2026-12-19T06:10:00.000Z",
+    });
+
+    await engine.reconcileAll();
+    const orderBinding = engine.provisioner.getProjectBinding("order-svc")!;
+    expect(api.subscribedAppTokens.has(orderBinding.appToken)).toBe(true);
+
+    const flowRows = await api.listRecords(
+      orderBinding.appToken,
+      orderBinding.changesFlowTableId,
+    );
+    const zeroCodeRow = flowRows.find(
+      (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === "initialize-baseline-spec",
+    )!;
+    const flowFields = await api.listFields(
+      orderBinding.appToken,
+      orderBinding.changesFlowTableId,
+    );
+    const revertFieldId = flowFields.find(
+      (f) => f.fieldName === CHANGES_FLOW_FIELDS.oneClickRevert,
+    )!.fieldId!;
+
+    nextRevertOutcome = {
+      ok: true,
+      revertSpecCommitSha: "eeee5555eeee5555eeee5555eeee5555eeee5555",
+    };
+
+    // Trigger via raw `drive.file.bitable_record_changed_v1` event (omitting `table_id`, using `after_value` field_id)!
+    const driveResults = await engine.handleDriveBitableRecordChanged({
+      event_id: "evt_drive_zero_code_revert_1",
+      file_type: "bitable",
+      file_token: orderBinding.appToken,
+      operator_id: { open_id: "ou_maint_lead" },
+      action_list: [
+        {
+          record_id: zeroCodeRow.recordId,
+          action: "record_edited",
+          after_value: [
+            {
+              field_id: revertFieldId,
+              field_value: JSON.stringify("Revert"),
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(driveResults).toEqual([{ status: "applied" }]);
+    expect(revertRequests.at(-1)).toEqual({
+      projectId: "order-svc",
+      taskSlug: "initialize-baseline-spec",
+      operatorId: "ou_maint_lead",
+      specCommitSha: "9999000099990000999900009999000099990000",
+    });
+    const revertedZeroCode = store.readTaskState("order-svc", "initialize-baseline-spec");
+    expect(revertedZeroCode.stage).toBe("reverted");
+    expect(revertedZeroCode.revertSpecCommitSha).toBe(
+      "eeee5555eeee5555eeee5555eeee5555eeee5555",
+    );
+    expect(revertedZeroCode.revertCodeCommitSha).toBeUndefined();
+
+    // 2. Verify ModeBBitableApiClient routes each project's Base strictly through its own dedicated Bot client!
+    const orderClientApi = new InMemoryBitableApiClient();
+    const billingClientApi = new InMemoryBitableApiClient();
+    const globalClientApi = new InMemoryBitableApiClient();
+
+    // Clear previously persisted Base tokens to verify fresh Mode B provisioning isolation
+    store.writeGlobalConfig({
+      ...store.readGlobalConfig(),
+      globalConfigBaseToken: undefined,
+      globalConfigTableId: undefined,
+    });
+    store.writeProjectConfig({
+      ...store.readProjectConfig("order-svc"),
+      controlBaseToken: undefined,
+      changesFlowTableId: undefined,
+      projectConfigTableId: undefined,
+    });
+    store.writeProjectConfig({
+      ...store.readProjectConfig("billing-svc"),
+      controlBaseToken: undefined,
+      changesFlowTableId: undefined,
+      projectConfigTableId: undefined,
+    });
+
+    const modeBApi = new ModeBBitableApiClient({
+      getGlobalApi: () => globalClientApi,
+      getProjectApi: (pid) =>
+        pid === "order-svc"
+          ? orderClientApi
+          : pid === "billing-svc"
+            ? billingClientApi
+            : undefined,
+      listProjects: () =>
+        store.listProjectIds().map((pid) => {
+          const cfg = store.readProjectConfig(pid);
+          return {
+            id: cfg.id,
+            ...(cfg.controlBaseToken ? { controlBaseToken: cfg.controlBaseToken } : {}),
+          };
+        }),
+    });
+
+    const modeBProvisioner = new BitableProvisioner({ store, api: modeBApi });
+    const ensured = await modeBProvisioner.ensureAllBases();
+
+    // Global Base exists ONLY in globalClientApi; order Base ONLY in orderClientApi; billing Base ONLY in billingClientApi!
+    expect(await globalClientApi.getApp(ensured.global.appToken)).not.toBeNull();
+    expect(await orderClientApi.getApp(ensured.global.appToken)).toBeNull();
+    expect(await billingClientApi.getApp(ensured.global.appToken)).toBeNull();
+
+    const orderEnsured = ensured.projects.find((p) => p.projectId === "order-svc")!;
+    const billingEnsured = ensured.projects.find((p) => p.projectId === "billing-svc")!;
+    expect(await orderClientApi.getApp(orderEnsured.appToken)).not.toBeNull();
+    expect(await billingClientApi.getApp(orderEnsured.appToken)).toBeNull();
+    expect(await billingClientApi.getApp(billingEnsured.appToken)).not.toBeNull();
+    expect(await orderClientApi.getApp(billingEnsured.appToken)).toBeNull();
   });
 });

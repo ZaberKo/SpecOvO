@@ -217,6 +217,12 @@ export interface BitableApiClient {
     appToken: string,
     roles: BitableCustomRoleSpec[],
   ): Promise<void>;
+
+  /**
+   * Subscribes `appToken` via `drive.file.subscribe({ file_type: "bitable" })` so
+   * `drive.file.bitable_record_changed_v1` events stream over the Bot's `WSClient`.
+   */
+  subscribeFileEvents?(appToken: string): Promise<void>;
 }
 
 export interface GlobalBaseBinding {
@@ -294,12 +300,31 @@ export interface TaskLifecycleCallbackPayload {
   action: "pause_and_revise" | "abandon_and_close";
 }
 
+export interface DriveBitableRecordChangedEvent {
+  event_id?: string;
+  file_type?: string;
+  file_token?: string;
+  table_id?: string;
+  revision?: number;
+  operator_id?: {
+    union_id?: string;
+    user_id?: string;
+    open_id?: string;
+  };
+  action_list?: Array<{
+    record_id: string;
+    action: string;
+    before_value?: Array<{ field_id: string; field_value?: string }>;
+    after_value?: Array<{ field_id: string; field_value?: string }>;
+  }>;
+}
+
 export interface PairedRevertRequest {
   projectId: string;
   taskSlug: string;
   operatorId: string;
   specCommitSha: string;
-  codeCommitSha: string;
+  codeCommitSha?: string;
 }
 
 export type PairedRevertResult =

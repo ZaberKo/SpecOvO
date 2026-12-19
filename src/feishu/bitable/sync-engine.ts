@@ -39,6 +39,7 @@ import type {
   BitableGateKey,
   BitableGlobalConfig,
   BitableInboundEvent,
+  BitableInboundEventAction,
   BitableNotification,
   BitableNotifier,
   BitableProjectConfig,
@@ -49,6 +50,7 @@ import type {
   BitableSyncCallbacks,
   BitableTaskState,
   DmCardApprovalSyncInput,
+  DriveBitableRecordChangedEvent,
   InboundEventResult,
   ProjectBaseBinding,
 } from "./types.js";
@@ -421,6 +423,180 @@ export class BitableSyncEngine {
         reason: `Unregistered tableId "${event.tableId}" in Base "${event.appToken}"`,
       };
     });
+  }
+
+  private candidateTablesForApp(appToken: string): string[] {
+    const globalBinding = this.provisioner.getGlobalBinding();
+    if (globalBinding && globalBinding.appToken === appToken) {
+      return [globalBinding.globalAgentConfigTableId];
+    }
+    const projectBinding = this.provisioner
+      .listProjectBindings()
+      .find((b) => b.appToken === appToken);
+    if (projectBinding) {
+      return [projectBinding.changesFlowTableId, projectBinding.projectConfigTableId];
+    }
+    return [];
+  }
+
+  private inferKnownTableForRecord(appToken: string, recordId: string): string | undefined {
+    const projectBinding = this.provisioner
+      .listProjectBindings()
+      .find((b) => b.appToken === appToken);
+    if (!projectBinding) {
+      const globalBinding = this.provisioner.getGlobalBinding();
+      return globalBinding?.appToken === appToken
+        ? globalBinding.globalAgentConfigTableId
+        : undefined;
+    }
+    if (this.projectConfigRecordIds.get(projectBinding.projectId) === recordId) {
+      return projectBinding.projectConfigTableId;
+    }
+    for (const [key, trackedId] of this.taskRecordIds.entries()) {
+      if (key.startsWith(`${projectBinding.projectId}:`) && trackedId === recordId) {
+        return projectBinding.changesFlowTableId;
+      }
+    }
+    return undefined;
+  }
+
+  private static decodeDriveFieldValue(rawValue: string | undefined): unknown {
+    if (rawValue === undefined) {
+      return "";
+    }
+    const trimmed = rawValue.trim();
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+      (trimmed.startsWith("{") && trimmed.endsWith("}"))
+    ) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return rawValue;
+      }
+    }
+    return rawValue;
+  }
+
+  /**
+   * Translates a raw Feishu `drive.file.bitable_record_changed_v1` WebSocket event
+   * (emitted when a subscribed Base is edited in Feishu web/mobile UI) into normalized
+   * `BitableInboundEvent`s and processes each record action through `handleInboundEvent`.
+   */
+  public async handleDriveBitableRecordChanged(
+    rawEvent: DriveBitableRecordChangedEvent,
+  ): Promise<InboundEventResult[]> {
+    const appToken = rawEvent.file_token?.trim() ?? "";
+    if (!appToken) {
+      return [{ status: "ignored_unknown_target", reason: "Missing file_token in drive event" }];
+    }
+    const candidateTables = rawEvent.table_id?.trim()
+      ? [rawEvent.table_id.trim()]
+      : this.candidateTablesForApp(appToken);
+    if (candidateTables.length === 0) {
+      return [
+        {
+          status: "ignored_unknown_target",
+          reason: `Unregistered Base appToken "${appToken}"`,
+        },
+      ];
+    }
+
+    const operatorId = rawEvent.operator_id?.open_id?.trim() ?? "";
+    const actions = rawEvent.action_list ?? [];
+    const results: InboundEventResult[] = [];
+
+    for (let idx = 0; idx < actions.length; idx += 1) {
+      const item = actions[idx]!;
+      const recordId = item.record_id?.trim() ?? "";
+      if (!recordId) {
+        continue;
+      }
+      const normalizedAction: BitableInboundEventAction =
+        item.action === "record_deleted"
+          ? "record_deleted"
+          : item.action === "record_added" || item.action === "record_created"
+            ? "record_created"
+            : "record_edited";
+
+      const actionEventId = rawEvent.event_id
+        ? `${rawEvent.event_id}:${idx}:${recordId}`
+        : undefined;
+
+      if (normalizedAction === "record_deleted") {
+        const deletedTableId =
+          rawEvent.table_id?.trim() ??
+          this.inferKnownTableForRecord(appToken, recordId) ??
+          candidateTables[0]!;
+        results.push(
+          await this.handleInboundEvent({
+            ...(actionEventId ? { eventId: actionEventId } : {}),
+            action: "record_deleted",
+            appToken,
+            tableId: deletedTableId,
+            recordId,
+            operatorId,
+            ...(rawEvent.revision !== undefined ? { revision: rawEvent.revision } : {}),
+          }),
+        );
+        continue;
+      }
+
+      let matchedTableId: string | undefined;
+      let matchedRecord: BitableRecord | undefined;
+
+      for (const tblId of candidateTables) {
+        const records = await this.api.listRecords(appToken, tblId);
+        const found = records.find((r) => r.recordId === recordId);
+        if (found) {
+          matchedTableId = tblId;
+          matchedRecord = found;
+          break;
+        }
+      }
+
+      const targetTableId =
+        matchedTableId ??
+        this.inferKnownTableForRecord(appToken, recordId) ??
+        candidateTables[0]!;
+      const mergedFields: BitableRecordFields = matchedRecord ? { ...matchedRecord.fields } : {};
+
+      if (item.after_value && item.after_value.length > 0) {
+        const schemaFields = await this.api.listFields(appToken, targetTableId);
+        const fieldIdToName = new Map<string, string>();
+        for (const f of schemaFields) {
+          if (f.fieldId) {
+            fieldIdToName.set(f.fieldId, f.fieldName);
+          }
+          fieldIdToName.set(f.fieldName, f.fieldName);
+        }
+        for (const afterEntry of item.after_value) {
+          const fieldName = fieldIdToName.get(afterEntry.field_id);
+          if (fieldName) {
+            mergedFields[fieldName] = BitableSyncEngine.decodeDriveFieldValue(
+              afterEntry.field_value,
+            ) as BitableRecordFields[string];
+          }
+        }
+      }
+
+      const effectiveRevision = rawEvent.revision ?? matchedRecord?.revision;
+      results.push(
+        await this.handleInboundEvent({
+          ...(actionEventId ? { eventId: actionEventId } : {}),
+          action: normalizedAction,
+          appToken,
+          tableId: targetTableId,
+          recordId,
+          operatorId,
+          fields: mergedFields,
+          ...(effectiveRevision !== undefined ? { revision: effectiveRevision } : {}),
+        }),
+      );
+    }
+
+    return results;
   }
 
   // ---------------------------------------------------------------------------
@@ -1534,7 +1710,7 @@ export class BitableSyncEngine {
         taskSlug: currentTask.slug,
         operatorId: event.operatorId,
         specCommitSha: currentTask.specCommitSha!,
-        codeCommitSha: currentTask.codeCommitSha!,
+        ...(currentTask.codeCommitSha ? { codeCommitSha: currentTask.codeCommitSha } : {}),
       });
 
       if (!revertResult.ok) {

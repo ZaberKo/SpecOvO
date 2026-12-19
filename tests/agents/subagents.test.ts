@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
 import {
   fauxAssistantMessage,
@@ -11,6 +12,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   AGENT_CONTAINMENT_HIERARCHY,
   AgentRuntimeError,
+  SandboxedDurableExecutionEnv,
   runPreApprovalAuditorSubagent,
   runResearchSubagent,
   validatePreApprovalAuditVerdict,
@@ -414,5 +416,69 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
         blockingReasons: [],
       }),
     ).toThrow(AgentRuntimeError);
+  });
+
+  it('forwards buffered stdout/stderr from non-streaming SandboxedBashExecutor in SandboxedDurableExecutionEnv.exec without duplicating streamed chunks', async () => {
+    const envBuffered = new SandboxedDurableExecutionEnv({
+      envId: 'test-buffered-exec',
+      cwd: tempDir,
+      projectId: 'proj-alpha',
+      stage: 'pre_gate_1',
+      readableRoots: [tempDir, '/tmp'],
+      writableRoots: [],
+      readOnlyMode: true,
+      bashExecutor: async () => ({
+        exitCode: 0,
+        stdout: 'BUFFERED_STDOUT_LINE\n',
+        stderr: 'BUFFERED_STDERR_WARN\n',
+      }),
+    });
+
+    const collectedBuffered: Array<{ chunk: string; stream: string }> = [];
+    const bufferedRes = await envBuffered.exec(
+      'git status',
+      {
+        onOutput: (chunk, _ctx, meta) => {
+          collectedBuffered.push({ chunk, stream: meta.stream });
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    expect(bufferedRes.ok).toBe(true);
+    expect(collectedBuffered).toEqual([
+      { chunk: 'BUFFERED_STDOUT_LINE\n', stream: 'stdout' },
+      { chunk: 'BUFFERED_STDERR_WARN\n', stream: 'stderr' },
+    ]);
+
+    const envStreaming = new SandboxedDurableExecutionEnv({
+      envId: 'test-streaming-exec',
+      cwd: tempDir,
+      projectId: 'proj-alpha',
+      stage: 'pre_gate_1',
+      readableRoots: [tempDir, '/tmp'],
+      writableRoots: [],
+      readOnlyMode: true,
+      bashExecutor: async (req) => {
+        req.onOutput?.('LIVE_CHUNK_1\n', 'stdout');
+        return {
+          exitCode: 0,
+          stdout: 'LIVE_CHUNK_1\n',
+          stderr: '',
+        };
+      },
+    });
+
+    const collectedStreaming: string[] = [];
+    const streamingRes = await envStreaming.exec(
+      'git log -n 1',
+      {
+        onOutput: (chunk) => {
+          collectedStreaming.push(chunk);
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    expect(streamingRes.ok).toBe(true);
+    expect(collectedStreaming).toEqual(['LIVE_CHUNK_1\n']);
   });
 });

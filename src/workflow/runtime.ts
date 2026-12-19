@@ -21,7 +21,10 @@ import type {
 import type { SpecovoStore, TaskState } from '../storage/index.js';
 import { GateWorkflowEngine } from './gate-workflow.js';
 import { ProjectOnboardingWorkflow } from './onboarding-workflow.js';
-import { replyInThread } from './thread-messaging.js';
+import {
+  streamOrchestratorTurnInThread,
+  type ThreadAliasRegistrar,
+} from './thread-messaging.js';
 import type {
   ControlBaseProvisionerPort,
   GateBitableSyncPort,
@@ -53,6 +56,7 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly remindCooldownMs?: number;
   readonly cloudDocsDomainOrigin?: string;
   readonly preInitBlockMessage?: string;
+  readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly now?: () => Date;
   readonly logger?: WorkflowLogger;
 }
@@ -206,6 +210,7 @@ export function createSpecovoWorkflowRuntime(
     getClient: options.getClient,
     ...(options.legacyBootstrapSkill ? { legacyBootstrapSkill: options.legacyBootstrapSkill } : {}),
     ...(options.preInitBlockMessage ? { preInitBlockMessage: options.preInitBlockMessage } : {}),
+    ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
     now: nowFn,
     ...(options.logger ? { logger: options.logger } : {}),
   });
@@ -234,16 +239,33 @@ export function createSpecovoWorkflowRuntime(
       gate.registerThreadAnchor(project.id, task.slug, turn.rootMessageId);
     }
 
-    const result = await orchestrator.handleThreadMessage({
-      projectConfig: project,
-      threadId: turn.threadId,
-      senderId: turn.senderId,
-      ...(turn.senderName ? { senderName: turn.senderName } : {}),
-      messageText: turn.text,
-      messageId: turn.messageId,
-      changeSlug: task.slug,
-      ...(task.specWorktreePath ? { specWorktreePath: task.specWorktreePath } : {}),
-      ...(task.codeWorktreePath ? { codeWorktreePath: task.codeWorktreePath } : {}),
+    const wasBlockedBeforeTurn = task.stage === 'blocked';
+    const effectiveMessageText = wasBlockedBeforeTurn
+      ? `[System Notice: Task "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
+      : turn.text;
+
+    const result = await streamOrchestratorTurnInThread({
+      client: options.getClient(project.id),
+      replyToMessageId: turn.messageId,
+      projectId: project.id,
+      canonicalThreadId: turn.threadId,
+      initialStatus: wasBlockedBeforeTurn
+        ? 'Processing recovery guidance...'
+        : 'Analyzing request...',
+      ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
+      runTurn: (onToolStep) =>
+        orchestrator.handleThreadMessage({
+          projectConfig: project,
+          threadId: turn.threadId,
+          senderId: turn.senderId,
+          ...(turn.senderName ? { senderName: turn.senderName } : {}),
+          messageText: effectiveMessageText,
+          messageId: turn.messageId,
+          changeSlug: task.slug,
+          ...(task.specWorktreePath ? { specWorktreePath: task.specWorktreePath } : {}),
+          ...(task.codeWorktreePath ? { codeWorktreePath: task.codeWorktreePath } : {}),
+          onToolStep,
+        }),
     });
 
     if (result.rolledBackCodeWorktree) {
@@ -277,11 +299,12 @@ export function createSpecovoWorkflowRuntime(
         currentAction: 'Mid-execution requirement change: Code worktree rolled back; revising Spec',
         reworkRound: undefined,
       });
-      await options.bitableSync?.syncTaskOutbound(project.id, task.slug);
+      await gate.syncTaskToBitable(project.id, task.slug);
+      return;
     }
 
-    if (result.replyText.trim().length > 0) {
-      await replyInThread(options.getClient(project.id), turn.messageId, result.replyText);
+    if (wasBlockedBeforeTurn) {
+      await gate.tryContextualThreadRetry(project.id, task.slug, turn.senderId, turn.text);
     }
   };
 

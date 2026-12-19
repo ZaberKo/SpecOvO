@@ -153,7 +153,19 @@ export class BitableProvisioner {
     this.globalBinding = binding;
 
     await applyGlobalBasePermissions(this.api, binding, globalConfig.globalAdmins);
+    await this.trySubscribeFileEvents(appToken);
     return { ...binding };
+  }
+
+  private async trySubscribeFileEvents(appToken: string): Promise<void> {
+    if (!this.api.subscribeFileEvents) {
+      return;
+    }
+    try {
+      await this.api.subscribeFileEvents(appToken);
+    } catch {
+      // Non-fatal on environments or plans where Drive file event subscriptions are pre-configured.
+    }
   }
 
   /**
@@ -275,6 +287,7 @@ export class BitableProvisioner {
     this.projectBindings.set(projectId, binding);
 
     await applyProjectBasePermissions(this.api, binding, project);
+    await this.trySubscribeFileEvents(appToken);
     return { ...binding };
   }
 

@@ -195,6 +195,7 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
     }
 
     try {
+      let streamedLive = false;
       const result = await this.policy.bashExecutor({
         command: commandString,
         cwd: effectiveCwd,
@@ -207,6 +208,7 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         timeoutMs: options?.timeout,
         signal: context.abortSignal,
         onOutput: (chunk, stream) => {
+          streamedLive = true;
           options?.onOutput?.(chunk, context, { stream });
         },
       });
@@ -218,10 +220,13 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         return err(new ExecutionError('timeout', 'Sandboxed bash command timed out'));
       }
 
-      if (!options?.onOutput) {
-        // Output was not streamed live via callback; nothing extra required for ShellExecResult.
-      } else {
-        // If executor buffered stdout/stderr instead of streaming via onOutput, forward only when needed.
+      if (options?.onOutput && !streamedLive) {
+        if (result.stdout.length > 0) {
+          options.onOutput(result.stdout, context, { stream: 'stdout' });
+        }
+        if (result.stderr.length > 0) {
+          options.onOutput(result.stderr, context, { stream: 'stderr' });
+        }
       }
 
       return ok({ exitCode: result.exitCode });
@@ -485,6 +490,7 @@ export const SearchChatLogParametersSchema = Type.Object(
 
 export interface SearchChatLogToolTrackers {
   readonly queriesExecuted: ChatLogSearchQuery[];
+  readonly onQuery?: (query: ChatLogSearchQuery) => void | Promise<void>;
 }
 
 /**
@@ -518,6 +524,7 @@ export function createSearchChatLogTool(
         limit: args.limit ?? 20,
       };
       trackers?.queriesExecuted.push(normalizedQuery);
+      await trackers?.onQuery?.(normalizedQuery);
 
       const entries = await chatLogPort.search(projectId, normalizedQuery);
       if (entries.length === 0) {
@@ -563,6 +570,7 @@ export const UnifiedBashParametersSchema = Type.Object(
 
 export interface UnifiedBwrapBashToolOptions {
   readonly bashExecutor: SandboxedBashExecutor;
+  readonly onStep?: (command: string) => void | Promise<void>;
   readonly getExecutionTarget: () => {
     readonly projectId: string;
     readonly stage: SandboxCeilingStage;
@@ -587,6 +595,7 @@ export function createUnifiedBwrapBashTool(
     async execute(rawArgs, api, context) {
       assert.ok(Value.Check(UnifiedBashParametersSchema, rawArgs), 'Invalid bash tool arguments');
       const args = rawArgs as { command: string; timeoutMs?: number };
+      await options.onStep?.(args.command);
       const target = options.getExecutionTarget();
 
       const result = await options.bashExecutor({

@@ -1,3 +1,7 @@
+import {
+  StreamingReplyCardSession,
+  type ConclusionFoldOptions,
+} from '../feishu/cards/index.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
 
 const MAX_THREAD_TEXT_LENGTH = 4000;
@@ -10,7 +14,7 @@ function sanitizeThreadText(text: string): string {
 }
 
 /**
- * Posts a plain-text reply inside the Feishu sub-thread anchored at `messageId`.
+ * Posts a plain-text system notice inside the Feishu sub-thread anchored at `messageId`.
  * Text is JSON-encoded as a Feishu `text` payload (never interpreted as card markup).
  */
 export async function replyInThread(
@@ -34,4 +38,92 @@ export async function replyInThread(
     throw new Error(`Failed to reply in Feishu thread: ${res.msg ?? String(res.code)}`);
   }
   return res.data?.message_id;
+}
+
+export type ThreadAliasRegistrar = (
+  projectId: string,
+  aliasId: string,
+  canonicalThreadId: string,
+) => void;
+
+export interface StreamOrchestratorTurnOptions<T extends { readonly replyText: string }> {
+  readonly client: FeishuSdkClient;
+  readonly replyToMessageId: string;
+  readonly projectId: string;
+  readonly canonicalThreadId: string;
+  readonly initialStatus?: string;
+  readonly foldOptions?: ConclusionFoldOptions;
+  readonly onThreadAlias?: ThreadAliasRegistrar;
+  readonly runTurn: (
+    onToolStep: (stepDescription: string) => Promise<void>,
+  ) => Promise<T>;
+}
+
+function supportsStreamingCards(client: FeishuSdkClient): boolean {
+  const cardkit = (client as Partial<FeishuSdkClient>).cardkit?.v1;
+  return (
+    typeof cardkit?.card?.create === 'function' &&
+    typeof cardkit?.card?.update === 'function' &&
+    typeof cardkit?.card?.settings === 'function' &&
+    typeof cardkit?.cardElement?.content === 'function'
+  );
+}
+
+/**
+ * Delivers an interactive `Orchestrator` turn via Feishu CardKit JSON 2.0
+ * `StreamingReplyCardSession` (`"schema": "2.0"`, `streaming_mode: true`), streaming
+ * live tool/thinking steps in the header, binding any Feishu-assigned `thread_id`
+ * back to `canonicalThreadId`, stripping raw diff walls, auto-collapsing the
+ * thinking panel, and folding verbose detail into a conclusion-first `collapsible_panel`.
+ */
+export async function streamOrchestratorTurnInThread<
+  T extends { readonly replyText: string },
+>(options: StreamOrchestratorTurnOptions<T>): Promise<T> {
+  const anchorId = options.replyToMessageId.trim();
+  if (!anchorId || !supportsStreamingCards(options.client)) {
+    const result = await options.runTurn(async () => undefined);
+    if (anchorId && result.replyText.trim().length > 0) {
+      await replyInThread(options.client, anchorId, result.replyText);
+    }
+    return result;
+  }
+
+  const session = new StreamingReplyCardSession(options.client);
+  const started = await session.start({
+    replyToMessageId: anchorId,
+    initialStatus: options.initialStatus ?? 'Thinking...',
+    ...(options.foldOptions ? { foldOptions: options.foldOptions } : {}),
+  });
+
+  if (started.threadId && started.threadId !== options.canonicalThreadId) {
+    options.onThreadAlias?.(
+      options.projectId,
+      started.threadId,
+      options.canonicalThreadId,
+    );
+  }
+  if (started.messageId) {
+    options.onThreadAlias?.(
+      options.projectId,
+      started.messageId,
+      options.canonicalThreadId,
+    );
+  }
+
+  let result: T;
+  try {
+    result = await options.runTurn(async (stepDescription: string) => {
+      await session.reportToolStep(stepDescription);
+    });
+  } catch (error) {
+    await session
+      .complete('Turn aborted due to a validation or runtime error.')
+      .catch(() => undefined);
+    throw error;
+  }
+
+  const finalText = result.replyText.trim() || 'Completed.';
+  await session.streamText(finalText);
+  await session.complete(finalText);
+  return result;
 }

@@ -484,6 +484,34 @@ export interface BatchDocumentComment {
 }
 
 /**
+ * Payload delivered by Feishu `drive.file.bitable_record_changed_v1` over `WSClient`
+ * after a Base file is subscribed via `drive.file.subscribe({ file_type: "bitable" })`.
+ */
+export interface FeishuBitableFieldValueEntry {
+  field_id: string;
+  field_value?: string;
+}
+
+export interface FeishuBitableRecordChangedEvent {
+  event_id?: string;
+  file_type?: string;
+  file_token?: string;
+  table_id?: string;
+  revision?: number;
+  operator_id?: {
+    union_id?: string;
+    user_id?: string;
+    open_id?: string;
+  };
+  action_list?: Array<{
+    record_id: string;
+    action: string;
+    before_value?: FeishuBitableFieldValueEntry[];
+    after_value?: FeishuBitableFieldValueEntry[];
+  }>;
+}
+
+/**
  * Minimal subset of `@larksuiteoapi/node-sdk` `Client` used across Feishu modules,
  * enabling strict typing with real `Lark.Client` instances and deterministic test doubles.
  */

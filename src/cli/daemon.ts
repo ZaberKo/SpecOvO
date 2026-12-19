@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { LarkSdkBitableApiClient } from '../feishu/bitable/lark-client.js';
+import {
+  LarkSdkBitableApiClient,
+  ModeBBitableApiClient,
+} from '../feishu/bitable/lark-client.js';
 import {
   BitableSyncEngine,
   type BitableSyncEngineOptions,
@@ -10,6 +13,8 @@ import type {
   BitableApiClient,
   BitableNotifier,
   BitableSyncCallbacks,
+  DriveBitableRecordChangedEvent,
+  InboundEventResult,
 } from '../feishu/bitable/types.js';
 import {
   MultiProjectFeishuGateway,
@@ -43,6 +48,7 @@ import { isActiveTaskStage } from './status.js';
 import { createFeishuStoreAdapter } from './store-adapters.js';
 import {
   createDaemonWorkflowHandlers,
+  createDefaultFeishuBitableNotifier,
   type DaemonWorkflowOptions,
 } from './workflow-bridge.js';
 
@@ -71,6 +77,7 @@ export function createStreamLogger(stream: { write(chunk: string): unknown }): D
 export interface DaemonGateway {
   readonly router?: {
     seedActiveThread(projectId: string, threadId: string, rootMessageId?: string): void;
+    registerThreadAlias?(projectId: string, aliasId: string, canonicalThreadId: string): void;
   };
   startProject(projectId: string): Promise<unknown>;
   stopAll(): void;
@@ -82,6 +89,9 @@ export interface DaemonGateway {
 export interface DaemonSyncEngine {
   start(): Promise<void>;
   stop(): Promise<void>;
+  handleDriveBitableRecordChanged?(
+    event: DriveBitableRecordChangedEvent,
+  ): Promise<InboundEventResult[]>;
 }
 
 export interface SignalTarget {
@@ -434,6 +444,11 @@ export class SpecovoDaemon {
           await this.handlers.onRolesUpdated(projectId, roster, this.context);
         }
       },
+      onBitableRecordChanged: async (_projectId, event) => {
+        if (this.syncEngine?.handleDriveBitableRecordChanged) {
+          await this.syncEngine.handleDriveBitableRecordChanged(event);
+        }
+      },
       onError: (projectId, error) => {
         this.logger.error(`Feishu gateway error in project "${projectId}": ${describeError(error)}`);
       },
@@ -610,28 +625,71 @@ export class SpecovoDaemon {
     }
   }
 
-  private createDefaultBitableApi(): BitableApiClient | undefined {
+  private createDefaultBitableApi(ctx: DaemonContext): BitableApiClient | undefined {
     const env = this.options.env ?? process.env;
-    for (const projectId of this.store.listProjectIds()) {
+    const perProjectCache = new Map<
+      string,
+      { readonly signature: string; readonly api: BitableApiClient }
+    >();
+
+    const resolveProjectApi = (projectId: string): BitableApiClient | undefined => {
       try {
         const project = this.store.readProjectConfig(projectId);
         const appSecret = env[project.appSecretEnvVar]?.trim();
         if (!appSecret) {
-          continue;
+          return undefined;
         }
-        const client = new Lark.Client({
-          appId: project.appId,
-          appSecret,
-          appType: Lark.AppType.SelfBuild,
-          domain: project.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
-          loggerLevel: Lark.LoggerLevel.warn,
-        });
-        return new LarkSdkBitableApiClient(client);
+        const gatewayClient = ctx.getProjectClient(projectId) as
+          | (FeishuSdkClient & Partial<Pick<Lark.Client, 'bitable'>>)
+          | undefined;
+        const signature = `${project.appId}:${project.domain ?? 'feishu'}:${Boolean(gatewayClient?.bitable)}`;
+        const cached = perProjectCache.get(projectId);
+        if (cached && cached.signature === signature) {
+          return cached.api;
+        }
+        const larkClient =
+          gatewayClient && gatewayClient.bitable
+            ? (gatewayClient as unknown as Lark.Client)
+            : new Lark.Client({
+                appId: project.appId,
+                appSecret,
+                appType: Lark.AppType.SelfBuild,
+                domain: project.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
+                loggerLevel: Lark.LoggerLevel.warn,
+              });
+        const api = new LarkSdkBitableApiClient(larkClient);
+        perProjectCache.set(projectId, { signature, api });
+        return api;
       } catch {
-        continue;
+        return undefined;
       }
+    };
+
+    const hasAnyConfiguredProjectCredentials = this.store
+      .listProjectIds()
+      .some((projectId) => resolveProjectApi(projectId) !== undefined);
+    if (!hasAnyConfiguredProjectCredentials) {
+      return undefined;
     }
-    return undefined;
+
+    return new ModeBBitableApiClient({
+      getProjectApi: resolveProjectApi,
+      listProjects: () => {
+        const refs: Array<{ id: string; controlBaseToken?: string }> = [];
+        for (const projectId of this.store.listProjectIds()) {
+          try {
+            const proj = this.store.readProjectConfig(projectId);
+            refs.push({
+              id: proj.id,
+              ...(proj.controlBaseToken ? { controlBaseToken: proj.controlBaseToken } : {}),
+            });
+          } catch {
+            // Invalid project configs are skipped (fail-closed).
+          }
+        }
+        return refs;
+      },
+    });
   }
 
   private async startBitableSync(ctx: DaemonContext): Promise<void> {
@@ -640,7 +698,7 @@ export class SpecovoDaemon {
       this.bitableState = 'disabled';
       return;
     }
-    const api = bitable?.createApi ? bitable.createApi(ctx) : this.createDefaultBitableApi();
+    const api = bitable?.createApi ? bitable.createApi(ctx) : this.createDefaultBitableApi(ctx);
     if (!api) {
       this.bitableState = 'disabled';
       this.logger.warn('Bitable sync disabled: no project Bot credentials are available');
@@ -650,7 +708,7 @@ export class SpecovoDaemon {
       store: this.store,
       api,
       ...(this.handlers.bitableCallbacks ? { callbacks: this.handlers.bitableCallbacks } : {}),
-      ...(this.handlers.bitableNotifier ? { notifier: this.handlers.bitableNotifier } : {}),
+      notifier: this.handlers.bitableNotifier ?? createDefaultFeishuBitableNotifier(ctx),
       ...(bitable?.debounceMs !== undefined ? { debounceMs: bitable.debounceMs } : {}),
       onWatchError: (error, filePath) => {
         this.logger.warn(`Bitable fs.watch error on ${filePath}: ${describeError(error)}`);

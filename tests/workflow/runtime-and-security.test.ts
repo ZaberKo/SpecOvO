@@ -1,6 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux';
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+} from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
 import { branchExists } from '../../src/execution/index.js';
 import {
@@ -328,6 +331,225 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       await runtime.gate.whenIdle();
 
       expect(sb.store.readTaskState('export-svc', 'flaky-cli-task').stage).toBe('outcome_review');
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('streams CardKit 2.0 reply cards with auto-collapsed tool steps, conclusion-first folding, diff stripping, thread alias registration, and contextual in-thread error retry from blocked', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'export-svc',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1', 'ou_member_2'],
+    });
+
+    // Seed group chat log so `search_chat_log` executes a real tool step during the turn.
+    sb.store.appendChatLog('export-svc', {
+      messageId: 'om_hist_1',
+      senderId: 'ou_member_2',
+      senderName: 'Teammate',
+      isBotMention: false,
+      text: 'Empty CSV headers threw a parser error yesterday.',
+      timestamp: new Date().toISOString(),
+    });
+
+    const registeredAliases: Array<{ projectId: string; aliasId: string; canonicalThreadId: string }> = [];
+    let coderAttempt = 0;
+    const coderPrompts: string[] = [];
+    const sim = createSimulatedCliBashExecutor();
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      provisioner: sb.provisioner,
+      models: sb.models,
+      auditorModel: sb.auditorModel,
+      onThreadAlias: (projectId, aliasId, canonicalThreadId) => {
+        registeredAliases.push({ projectId, aliasId, canonicalThreadId });
+      },
+      bashExecutor: async (req) => {
+        if (req.command.includes('Execute spec-apply')) {
+          coderAttempt += 1;
+          coderPrompts.push(req.command);
+          if (coderAttempt === 1) {
+            return { exitCode: 1, stdout: '', stderr: 'Failed parsing empty CSV header row' };
+          }
+        }
+        return sim.bashExecutor(req);
+      },
+    });
+
+    try {
+      const verboseReplyWithDiffWall = [
+        'Confirmed CSV empty-header fix scope from group chat history.',
+        '',
+        '- Handle zero-column header lines gracefully without throwing.',
+        '- Preserve backward-compatible UTF-8 row delimiters across streaming batches and multi-megabyte exports.',
+        '- Add edge-case regression coverage for blank lines, trailing commas, quoted newlines, and header-only payloads across all downstream consumers in the reporting pipeline so operators never hit unhandled exceptions.',
+        '',
+        '```diff',
+        '--- a/src/export.ts',
+        '+++ b/src/export.ts',
+        '@@ -1,2 +1,3 @@',
+        '+if (rows.length === 0) return "";',
+        '```',
+      ].join('\n');
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('search_chat_log', { keyword: 'Empty CSV' })],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage(verboseReplyWithDiffWall),
+        fauxAssistantMessage('Only the requester or a Project Maintainer may retry a blocked task.'),
+        fauxAssistantMessage('Acknowledged supplemental header guidance; retrying execution now.'),
+      ]);
+
+      await runtime.handleRoutedTurn({
+        projectId: 'export-svc',
+        chatId: 'oc_export_group',
+        threadId: 'thread_om_stream_root',
+        rootMessageId: 'om_stream_root',
+        messageId: 'om_stream_root',
+        senderId: 'ou_member_1',
+        senderName: 'Requester',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'fix-empty-header',
+        rawText: '@Bot fix-empty-header',
+        timestamp: new Date().toISOString(),
+      });
+
+      // 1. Verify interactive Orchestrator turn posted a CardKit JSON 2.0 streaming card (NOT plain text)
+      const interactiveReplies = sb.feishu.threadReplies.filter(
+        (r) => r.replyToMessageId === 'om_stream_root' && r.msgType === 'interactive',
+      );
+      expect(interactiveReplies.length).toBeGreaterThanOrEqual(2); // progress card + streaming reply card
+      const streamCardId = sb.feishu.streamedElements[0]?.cardId;
+      expect(streamCardId).toBeTruthy();
+      expect(
+        sb.feishu.cardSettingsHistory.some(
+          (entry) =>
+            entry.cardId === streamCardId &&
+            JSON.stringify(entry.settings).includes('"streaming_mode":false'),
+        ),
+      ).toBe(true);
+
+      const finalStreamCard = sb.feishu.cards.get(streamCardId!)!;
+      expect(finalStreamCard.schema).toBe('2.0');
+      const finalStreamCardJson = JSON.stringify(finalStreamCard);
+      // Tool step (`search_chat_log`) recorded & auto-collapsed into `thinking_panel` (`expanded: false`)
+      expect(finalStreamCardJson).toContain('"element_id":"thinking_panel","expanded":false');
+      expect(finalStreamCardJson).toContain('Completed 2 steps');
+      expect(finalStreamCardJson).toContain('Searching group chat history');
+      // Raw diff wall stripped & extended details folded into `collapsible_panel`
+      expect(finalStreamCardJson).not.toContain('+++ b/src/export.ts');
+      expect(finalStreamCardJson).toContain('collapsible_panel');
+
+      // Feishu's assigned `omt_for_om_stream_root` thread_id was registered back to `thread_om_stream_root`!
+      expect(registeredAliases).toContainEqual({
+        projectId: 'export-svc',
+        aliasId: 'omt_for_om_stream_root',
+        canonicalThreadId: 'thread_om_stream_root',
+      });
+
+      // 2. Drive task into `blocked` via first Coder failure, then test contextual in-thread guidance retry!
+      const task = sb.store.readTaskState('export-svc', 'fix-empty-header');
+      await writeChangeFilesInWorktree({
+        specWorktreePath: task.specWorktreePath!,
+        slug: 'fix-empty-header',
+        proposalMd: [
+          '# Change Proposal: Fix Empty CSV Header Handling',
+          '',
+          '## Why',
+          'Prevent parser errors on empty CSV headers.',
+          '',
+          '## Affected Capabilities',
+          '- `export/header.md` (new)',
+          '',
+          '## Out of Scope',
+          '- Binary formats',
+          '',
+        ].join('\n'),
+        tasksMd: '- [ ] 1.1 Handle empty CSV header row\n',
+        deltaSpecs: {
+          'export/header.md': [
+            '# Empty Header Handling',
+            '',
+            '## Purpose & Scope',
+            'Handles empty CSV header rows.',
+            '',
+            '## Requirements & Scenarios',
+            '',
+            '### Empty Input',
+            'Empty input MUST return an empty string.',
+            '',
+          ].join('\n'),
+        },
+      });
+
+      const g1 = await runtime.gate.submitGate1ForReview('export-svc', 'fix-empty-header');
+      await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+        action: {
+          value: {
+            approvalSessionId: g1.approvalSessionId,
+            projectId: 'export-svc',
+            taskSlug: 'fix-empty-header',
+            gate: 'gate_1',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      await runtime.gate.whenIdle();
+      expect(sb.store.readTaskState('export-svc', 'fix-empty-header').stage).toBe('blocked');
+
+      // 2a. Unrelated Member (`ou_member_2`) replying in-thread while blocked MUST NOT trigger retry!
+      await runtime.handleRoutedTurn({
+        projectId: 'export-svc',
+        chatId: 'oc_export_group',
+        threadId: 'thread_om_stream_root',
+        rootMessageId: 'om_stream_root',
+        messageId: 'om_unauth_guidance',
+        senderId: 'ou_member_2',
+        senderName: 'Other Member',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Try skipping header validation',
+        rawText: 'Try skipping header validation',
+        timestamp: new Date().toISOString(),
+      });
+      await runtime.gate.whenIdle();
+      expect(coderAttempt).toBe(1);
+      expect(sb.store.readTaskState('export-svc', 'fix-empty-header').stage).toBe('blocked');
+
+      // 2b. Task requester (`ou_member_1`) replies in-thread with supplemental guidance -> automatically retries with guidance injected into Coder prompt!
+      await runtime.handleRoutedTurn({
+        projectId: 'export-svc',
+        chatId: 'oc_export_group',
+        threadId: 'thread_om_stream_root',
+        rootMessageId: 'om_stream_root',
+        messageId: 'om_requester_guidance',
+        senderId: 'ou_member_1',
+        senderName: 'Requester',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Guard rows.length === 0 before reading header columns',
+        rawText: 'Guard rows.length === 0 before reading header columns',
+        timestamp: new Date().toISOString(),
+      });
+      await runtime.gate.whenIdle();
+
+      expect(coderAttempt).toBe(2);
+      expect(coderPrompts[1]).toContain('Supplemental Thread Recovery Guidance');
+      expect(coderPrompts[1]).toContain('Guard rows.length === 0 before reading header columns');
+      expect(sb.store.readTaskState('export-svc', 'fix-empty-header').stage).toBe('outcome_review');
     } finally {
       await runtime.dispose();
     }

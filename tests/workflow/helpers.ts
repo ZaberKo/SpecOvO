@@ -33,7 +33,9 @@ export interface StoredFakeComment {
 export interface DispatchedDmMessage {
   readonly messageId: string;
   readonly receiveId: string;
+  readonly msgType?: string;
   readonly cardId: string;
+  readonly text?: string;
 }
 
 export interface ThreadReplyMessage {
@@ -48,6 +50,8 @@ export interface FakeFeishuEnvironment {
   readonly client: FeishuSdkClient;
   readonly cards: Map<string, CardKitV2Card>;
   readonly cardUpdateCounts: Map<string, number>;
+  readonly cardSettingsHistory: Array<{ cardId: string; settings: Record<string, unknown> }>;
+  readonly streamedElements: Array<{ cardId: string; elementId: string; content: string }>;
   readonly dmMessages: DispatchedDmMessage[];
   readonly threadReplies: ThreadReplyMessage[];
   readonly folders: Map<string, { name: string; parentToken: string }>;
@@ -74,6 +78,8 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
 
   const cards = new Map<string, CardKitV2Card>();
   const cardUpdateCounts = new Map<string, number>();
+  const cardSettingsHistory: Array<{ cardId: string; settings: Record<string, unknown> }> = [];
+  const streamedElements: Array<{ cardId: string; elementId: string; content: string }> = [];
   const dmMessages: DispatchedDmMessage[] = [];
   const threadReplies: ThreadReplyMessage[] = [];
   const folders = new Map<string, { name: string; parentToken: string }>();
@@ -107,6 +113,30 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
             cardUpdateCounts.set(cardId, (cardUpdateCounts.get(cardId) ?? 0) + 1);
             return { code: 0, data: {} };
           },
+          settings: async (payload: {
+            path: { card_id: string };
+            data: { settings: string };
+          }) => {
+            cardSettingsHistory.push({
+              cardId: payload.path.card_id,
+              settings: JSON.parse(payload.data.settings) as Record<string, unknown>,
+            });
+            return { code: 0, data: {} };
+          },
+        },
+        cardElement: {
+          content: async (payload: {
+            path: { card_id: string; element_id: string };
+            data: { content: string };
+          }) => {
+            streamedElements.push({
+              cardId: payload.path.card_id,
+              elementId: payload.path.element_id,
+              content: payload.data.content,
+            });
+            return { code: 0, data: {} };
+          },
+          update: async () => ({ code: 0, data: {} }),
         },
       },
     },
@@ -116,11 +146,16 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
           data: { receive_id: string; msg_type: string; content: string };
         }) => {
           const messageId = `om_dm_${++msgSeq}`;
-          const parsed = JSON.parse(payload.data.content) as { data?: { card_id?: string } };
+          const parsed = JSON.parse(payload.data.content) as {
+            text?: string;
+            data?: { card_id?: string };
+          };
           dmMessages.push({
             messageId,
             receiveId: payload.data.receive_id,
+            msgType: payload.data.msg_type,
             cardId: parsed.data?.card_id ?? '',
+            ...(parsed.text !== undefined ? { text: parsed.text } : {}),
           });
           return { code: 0, data: { message_id: messageId } };
         },
@@ -129,6 +164,7 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
           data: { msg_type: string; content: string };
         }) => {
           const messageId = `om_reply_${++msgSeq}`;
+          const threadId = `omt_for_${payload.path.message_id}`;
           const parsed = JSON.parse(payload.data.content) as {
             text?: string;
             data?: { card_id?: string };
@@ -140,7 +176,7 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
             ...(parsed.text !== undefined ? { text: parsed.text } : {}),
             ...(parsed.data?.card_id !== undefined ? { cardId: parsed.data.card_id } : {}),
           });
-          return { code: 0, data: { message_id: messageId } };
+          return { code: 0, data: { message_id: messageId, thread_id: threadId } };
         },
       },
     },
@@ -333,6 +369,8 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     client,
     cards,
     cardUpdateCounts,
+    cardSettingsHistory,
+    streamedElements,
     dmMessages,
     threadReplies,
     folders,

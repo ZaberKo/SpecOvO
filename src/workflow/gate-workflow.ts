@@ -120,6 +120,7 @@ interface Gate2BugfixContext {
 
 interface ExecutionLaunchOptions {
   readonly bugfixRemark?: string;
+  readonly retryGuidance?: string;
   readonly gate2Bugfix?: Gate2BugfixContext;
 }
 
@@ -1116,6 +1117,7 @@ export class GateWorkflowEngine {
           : {}),
         onHeartbeat: (heartbeat) => this.onExecutionHeartbeat(projectId, slug, heartbeat, true),
         ...(launch.bugfixRemark ? { gate2BugfixRemark: launch.bugfixRemark } : {}),
+        ...(launch.retryGuidance ? { retryGuidance: launch.retryGuidance } : {}),
       });
       this.executions.set(key, handle);
       this.orchestrator.attachBackgroundSpecApply(projectId, task.threadId, handle);
@@ -1637,10 +1639,50 @@ export class GateWorkflowEngine {
     );
   }
 
-  public async retryTask(projectId: string, slug: string, operatorId: string): Promise<void> {
+  public async retryTask(
+    projectId: string,
+    slug: string,
+    operatorId: string,
+    guidanceText?: string,
+  ): Promise<void> {
     await this.enqueueTaskJob(projectId, slug, 'retry', () =>
-      this.retryTaskInternal(projectId, slug, operatorId),
+      this.retryTaskInternal(projectId, slug, operatorId, guidanceText),
     );
+  }
+
+  /**
+   * Handles contextual error recovery when the requester or a Project Maintainer replies
+   * in-thread with supplemental guidance text while a task is `blocked`.
+   */
+  public async tryContextualThreadRetry(
+    projectId: string,
+    slug: string,
+    senderId: string,
+    guidanceText: string,
+  ): Promise<boolean> {
+    const cleanSender = senderId.trim();
+    const cleanGuidance = guidanceText.trim();
+    if (!cleanSender || !cleanGuidance) {
+      return false;
+    }
+    const project = this.store.readProjectConfig(projectId);
+    const task = this.store.readTaskState(projectId, slug);
+    if (task.stage !== 'blocked') {
+      return false;
+    }
+    if (cleanSender !== task.requesterId && !isVerifiedMaintainer(project, cleanSender)) {
+      return false;
+    }
+    const card = await this.ensureProgressCard(projectId, slug);
+    if (card) {
+      return card.handleThreadGuidanceReply(cleanSender, cleanGuidance);
+    }
+    await this.retryTask(projectId, slug, cleanSender, cleanGuidance);
+    return true;
+  }
+
+  public async syncTaskToBitable(projectId: string, slug: string): Promise<void> {
+    await this.syncTaskOutbound(projectId, slug);
   }
 
   private assertRequesterOrMaintainer(project: ProjectConfig, task: TaskState, operatorId: string): void {
@@ -1741,12 +1783,20 @@ export class GateWorkflowEngine {
     await this.syncTaskOutbound(projectId, slug);
   }
 
-  private async retryTaskInternal(projectId: string, slug: string, operatorId: string): Promise<void> {
+  private async retryTaskInternal(
+    projectId: string,
+    slug: string,
+    operatorId: string,
+    guidanceText?: string,
+  ): Promise<void> {
     const project = this.store.readProjectConfig(projectId);
-    if (!isVerifiedMaintainer(project, operatorId)) {
+    const task = this.store.readTaskState(projectId, slug);
+    const cleanGuidance = guidanceText?.trim();
+    if (cleanGuidance) {
+      this.assertRequesterOrMaintainer(project, task, operatorId);
+    } else if (!isVerifiedMaintainer(project, operatorId)) {
       throw new WorkflowError('UNAUTHORIZED_MAINTAINER', `Only Maintainers may retry "${slug}".`);
     }
-    const task = this.store.readTaskState(projectId, slug);
     if (task.stage !== 'blocked') {
       throw new WorkflowError('INVALID_STAGE', `Task "${slug}" is not blocked (stage "${task.stage}").`);
     }
@@ -1758,8 +1808,12 @@ export class GateWorkflowEngine {
       }));
       await this.updateProgressCard(projectId, slug, {
         stage: 'merging',
-        currentAction: 'Retrying serialized Spec-first merge',
+        errorSummary: undefined,
+        currentAction: cleanGuidance
+          ? 'Retrying serialized Spec-first merge with supplemental thread guidance'
+          : 'Retrying serialized Spec-first merge',
       });
+      await this.syncTaskOutbound(projectId, slug);
       await this.runSpecFirstMerge(project, slug, task.approvalState.gate2.approvedBy ?? operatorId);
       return;
     }
@@ -1771,9 +1825,15 @@ export class GateWorkflowEngine {
       }));
       await this.updateProgressCard(projectId, slug, {
         stage: 'coding',
-        currentAction: 'Retrying Coder + fresh Reviewer execution',
+        errorSummary: undefined,
+        currentAction: cleanGuidance
+          ? 'Retrying with supplemental thread guidance...'
+          : 'Retrying Coder + fresh Reviewer execution',
       });
-      this.launchExecution(projectId, slug, {});
+      await this.syncTaskOutbound(projectId, slug);
+      this.launchExecution(projectId, slug, {
+        ...(cleanGuidance ? { retryGuidance: cleanGuidance } : {}),
+      });
       return;
     }
     this.store.updateTaskState(projectId, slug, (current) => ({
@@ -1781,6 +1841,7 @@ export class GateWorkflowEngine {
       stage: project.initialized ? 'intake' : 'initializing',
       updatedAt: this.nowFn().toISOString(),
     }));
+    await this.syncTaskOutbound(projectId, slug);
     await this.submitGate1Internal(projectId, slug);
   }
 
@@ -1799,7 +1860,7 @@ export class GateWorkflowEngine {
           slug: request.taskSlug,
           projectId: request.projectId,
           specCommitSha: request.specCommitSha,
-          codeCommitSha: request.codeCommitSha,
+          ...(request.codeCommitSha ? { codeCommitSha: request.codeCommitSha } : {}),
         },
         maintainerId: request.operatorId,
       });
@@ -1862,9 +1923,9 @@ export class GateWorkflowEngine {
           this.abandonTaskInternal(projectId, slug, operatorId),
         );
       },
-      onRetry: ({ operatorId }) => {
+      onRetry: ({ operatorId, guidanceText }) => {
         this.deferTaskJob(projectId, slug, 'retry', () =>
-          this.retryTaskInternal(projectId, slug, operatorId),
+          this.retryTaskInternal(projectId, slug, operatorId, guidanceText),
         );
       },
       ...(this.options.progressHeartbeatIntervalMs !== undefined

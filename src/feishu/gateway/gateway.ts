@@ -1,6 +1,7 @@
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { resolveSecretFromEnv } from "../../storage/secrets.js";
 import type {
+  FeishuBitableRecordChangedEvent,
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
   FeishuDomainKind,
@@ -42,6 +43,10 @@ export interface MultiProjectFeishuGatewayOptions {
   ) => FeishuCardActionResponse | undefined | Promise<FeishuCardActionResponse | undefined>;
   onRolesUpdated?: RoleSyncUpdateListener;
   onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
+  onBitableRecordChanged?: (
+    projectId: string,
+    event: FeishuBitableRecordChangedEvent,
+  ) => void | Promise<void>;
   onError?: (projectId: string, error: unknown) => void;
   env?: NodeJS.ProcessEnv;
   syncRolesOnStart?: boolean;
@@ -86,6 +91,7 @@ export class MultiProjectFeishuGateway {
 
   private readonly store: FeishuProjectStoreAdapter;
   private readonly onCardAction?: MultiProjectFeishuGatewayOptions["onCardAction"];
+  private readonly onBitableRecordChanged?: MultiProjectFeishuGatewayOptions["onBitableRecordChanged"];
   private readonly onError?: (projectId: string, error: unknown) => void;
   private readonly env: NodeJS.ProcessEnv;
   private readonly syncRolesOnStart: boolean;
@@ -104,6 +110,7 @@ export class MultiProjectFeishuGateway {
   constructor(options: MultiProjectFeishuGatewayOptions) {
     this.store = options.store;
     this.onCardAction = options.onCardAction;
+    this.onBitableRecordChanged = options.onBitableRecordChanged;
     this.onError = options.onError;
     this.env = options.env ?? process.env;
     this.syncRolesOnStart = options.syncRolesOnStart ?? true;
@@ -344,6 +351,19 @@ export class MultiProjectFeishuGateway {
       "im.chat.managers.updated": async (raw) => {
         try {
           await this.roleSync.handleChatEvent(projectId, "im.chat.managers.updated", raw);
+        } catch (error) {
+          this.reportError(projectId, error);
+        }
+      },
+      "drive.file.bitable_record_changed_v1": async (raw) => {
+        if (!this.onBitableRecordChanged) {
+          return;
+        }
+        try {
+          await this.onBitableRecordChanged(
+            projectId,
+            raw as unknown as FeishuBitableRecordChangedEvent,
+          );
         } catch (error) {
           this.reportError(projectId, error);
         }

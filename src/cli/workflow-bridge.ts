@@ -15,6 +15,7 @@ import type {
 import {
   BitableProvisioner,
   LarkSdkBitableApiClient,
+  type BitableNotification,
   type BitableNotifier,
 } from '../feishu/bitable/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
@@ -69,8 +70,7 @@ interface SyncEngineWithWorkflowHooks extends DaemonSyncEngine, GateBitableSyncP
   readonly provisioner?: BitableProvisioner;
   handleGroupRoleChanged?(
     projectId: string,
-    maintainers: string[],
-    members: string[],
+    updatedRoles?: { maintainers: string[]; members: string[] },
   ): Promise<void>;
 }
 
@@ -108,6 +108,65 @@ function isGlobalConfigDmCommand(text: string): boolean {
     normalized === 'global config' ||
     normalized === 'specovo global config'
   );
+}
+
+/**
+ * Default Feishu DM `BitableNotifier` used by `SpecovoDaemon` so Bitable Dual-Lock
+ * permission denials, `🟡`/`🔴` anti-rubber-stamp remark prompts, TypeBox validation
+ * notices, and paired `git revert` results are delivered directly via Feishu Bot DM.
+ */
+export function createDefaultFeishuBitableNotifier(ctx: DaemonContext): BitableNotifier {
+  return async (note: BitableNotification) => {
+    const recipientId = note.recipientId?.trim() ?? '';
+    if (!recipientId || recipientId === 'unknown') {
+      return;
+    }
+    const resolveClient = (): FeishuSdkClient | undefined => {
+      if (note.projectId) {
+        const projectClient = ctx.getProjectClient(note.projectId);
+        if (projectClient) {
+          return projectClient;
+        }
+      }
+      for (const projectId of ctx.gateway.listActiveProjectIds()) {
+        const fallback = ctx.getProjectClient(projectId);
+        if (fallback) {
+          return fallback;
+        }
+      }
+      return undefined;
+    };
+
+    const client = resolveClient();
+    if (!client?.im?.message?.create) {
+      return;
+    }
+
+    const checklistLines =
+      note.unconfirmedChecklistItems && note.unconfirmedChecklistItems.length > 0
+        ? [
+            '',
+            'Unconfirmed checklist items:',
+            ...note.unconfirmedChecklistItems.map((item) => `- ${item}`),
+          ]
+        : [];
+    const text = [`[${note.title}]`, note.message, ...checklistLines].join('\n');
+
+    try {
+      await client.im.message.create({
+        params: { receive_id_type: 'open_id' },
+        data: {
+          receive_id: recipientId,
+          msg_type: 'text',
+          content: JSON.stringify({ text }),
+        },
+      });
+    } catch (error) {
+      ctx.logger.warn(
+        `Failed to deliver Bitable DM notification (${note.kind}) to "${recipientId}": ${describeError(error)}`,
+      );
+    }
+  };
 }
 
 async function handleGlobalConfigDmShortcut(
@@ -239,6 +298,9 @@ export function createDaemonWorkflowHandlers(
       ...(options.preInitBlockMessage
         ? { preInitBlockMessage: options.preInitBlockMessage }
         : {}),
+      onThreadAlias: (projectId, aliasId, canonicalThreadId) => {
+        ctx.gateway.router?.registerThreadAlias?.(projectId, aliasId, canonicalThreadId);
+      },
       ...(options.now ? { now: options.now } : {}),
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
@@ -260,15 +322,14 @@ export function createDaemonWorkflowHandlers(
       onRolesUpdated: async (projectId, roster, rolesCtx) => {
         const engine = rolesCtx.getSyncEngine() as Partial<SyncEngineWithWorkflowHooks> | undefined;
         if (typeof engine?.handleGroupRoleChanged === 'function') {
-          await engine.handleGroupRoleChanged(
-            projectId,
-            [...roster.maintainers],
-            [...roster.members],
-          );
+          await engine.handleGroupRoleChanged(projectId, {
+            maintainers: [...roster.maintainers],
+            members: [...roster.members],
+          });
         }
       },
       bitableCallbacks: runtime.gate.createBitableCallbacks(),
-      ...(options.bitableNotifier ? { bitableNotifier: options.bitableNotifier } : {}),
+      bitableNotifier: options.bitableNotifier ?? createDefaultFeishuBitableNotifier(ctx),
       recoverThreadSession: async (session) => {
         const projectConfig = ctx.store.readProjectConfig(session.projectId);
         const inferredRootId = session.threadId.startsWith('thread_')

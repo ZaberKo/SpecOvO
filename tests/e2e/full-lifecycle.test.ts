@@ -40,7 +40,6 @@ import {
   INHERIT_PROJECT_DEFAULT_OPTION,
   InMemoryBitableApiClient,
   PROJECT_CONFIG_FIELDS,
-  type BitableNotification,
   type InboundEventResult,
 } from '../../src/feishu/bitable/index.js';
 import {
@@ -700,7 +699,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
       };
 
       const bitableApi = new InMemoryBitableApiClient();
-      const bitableNotifications: BitableNotification[] = [];
       const provisioner = new BitableProvisioner({ store, api: bitableApi });
       const signals1 = new EventEmitter() as EventEmitter & SignalTarget;
       const logger1 = new SilentDaemonLogger();
@@ -746,9 +744,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           resolveMemberName,
           heartbeatIntervalMs: 30,
           progressHeartbeatIntervalMs: 40,
-          bitableNotifier: (note) => {
-            bitableNotifications.push(note);
-          },
+          // Intentionally omit `bitableNotifier` so `SpecovoDaemon` exercises its default Feishu DM `BitableNotifier`!
           onRuntimeCreated: (rt) => {
             activeRuntime = rt;
           },
@@ -1014,14 +1010,74 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const flagsConfigAfterInit = store.readProjectConfig('greenfield-flags');
         const exportConfigAfterInit = store.readProjectConfig('legacy-export');
         expect(exportConfigAfterInit.initialized).toBe(true);
-        // Isolated 2-sheet Project Control Bases with distinct tokens across projects!
+        // Isolated 2-sheet Project Control Bases with distinct tokens across projects, subscribed via `drive.file.subscribe`!
         expect(flagsConfigAfterInit.controlBaseToken).toBeTruthy();
         expect(exportConfigAfterInit.controlBaseToken).toBeTruthy();
         expect(flagsConfigAfterInit.controlBaseToken).not.toBe(
           exportConfigAfterInit.controlBaseToken,
         );
+        expect(bitableApi.subscribedAppTokens.has(flagsConfigAfterInit.controlBaseToken!)).toBe(
+          true,
+        );
+        expect(bitableApi.subscribedAppTokens.has(exportConfigAfterInit.controlBaseToken!)).toBe(
+          true,
+        );
         // Legacy Target Code Repo remains 100% unpolluted.
         expect((await runGit(exportRepoPath, ['ls-files'])).stdout).toBe(initialExportTrackedFiles);
+
+        // Live Feishu group admin promotion event (`im.chat.updated_v1`) through `SpecovoDaemon`:
+        // Verify promoting `ou_flags_member` to `chat_managers` preserves `ou_flags_owner` AND updates Base custom roles!
+        flagsBot.managers.push('ou_flags_member');
+        await gateway1.getConnection('greenfield-flags')!.eventDispatcher.invoke(
+          {
+            schema: '2.0',
+            header: {
+              event_id: 'evt_promote_flags_member',
+              event_type: 'im.chat.updated_v1',
+            },
+            event: {
+              chat_id: 'oc_flags_group',
+              moderator_list: {
+                added_member_list: [{ user_id: { open_id: 'ou_flags_member' } }],
+              },
+            },
+          },
+          { needCheck: false },
+        );
+        expect(store.readProjectConfig('greenfield-flags').maintainers).toEqual([
+          'ou_flags_member',
+          'ou_flags_owner',
+        ]);
+        expect(store.readProjectConfig('greenfield-flags').members).toEqual([]);
+        const flagsPermsAfterPromo = bitableApi.inspectAppPermissions(
+          flagsConfigAfterInit.controlBaseToken!,
+        );
+        const maintRole = flagsPermsAfterPromo.customRoles.find((r) =>
+          r.roleName.toLowerCase().includes('maintainer'),
+        )!;
+        expect(maintRole.memberOpenIds).toEqual(
+          expect.arrayContaining(['ou_flags_owner', 'ou_flags_member']),
+        );
+        // Demote `ou_flags_member` back to regular Member for subsequent Member feature intake checks
+        flagsBot.managers = [];
+        await gateway1.getConnection('greenfield-flags')!.eventDispatcher.invoke(
+          {
+            schema: '2.0',
+            header: {
+              event_id: 'evt_demote_flags_member',
+              event_type: 'im.chat.updated_v1',
+            },
+            event: {
+              chat_id: 'oc_flags_group',
+              moderator_list: {
+                removed_member_list: [{ user_id: { open_id: 'ou_flags_member' } }],
+              },
+            },
+          },
+          { needCheck: false },
+        );
+        expect(store.readProjectConfig('greenfield-flags').maintainers).toEqual(['ou_flags_owner']);
+        expect(store.readProjectConfig('greenfield-flags').members).toEqual(['ou_flags_member']);
 
         // =====================================================================
         // 3. PASSIVE CHAT-LOG, @BOT THREAD INTAKE, AGENTIC SEARCH, INLINE
@@ -1079,19 +1135,25 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(taskAAfterIntake.specWorktreePath).toBeTruthy();
         expect(taskAAfterIntake.codeWorktreePath).toBeUndefined(); // Locked before Gate 1!
 
-        // In-thread follow-up WITHOUT `@Bot` routes to the same `threadId`!
-        await gateway1.router.handleIncomingMessage(
+        // Verify Orchestrator turn rendered as a CardKit JSON 2.0 streaming card & registered Feishu's `omt_for_om_task_a_root` thread alias!
+        expect(exportBot.feishu.streamedElements.length).toBeGreaterThanOrEqual(1);
+        expect(
+          gateway1.router.isManagedThread('legacy-export', 'omt_for_om_task_a_root'),
+        ).toBe(true);
+
+        // In-thread follow-up WITHOUT `@Bot` AND carrying ONLY Feishu's assigned `omt_for_om_task_a_root` `thread_id` routes cleanly via registered alias!
+        const aliasFollowupOutcome = await gateway1.router.handleIncomingMessage(
           'legacy-export',
           buildGroupPlainEvent({
             eventId: 'evt_task_a_2',
             messageId: 'om_task_a_followup',
             chatId: 'oc_export_group',
             senderId: 'ou_member_1',
-            threadId: taskAAfterIntake.threadId,
-            rootId: 'om_task_a_root',
+            threadId: 'omt_for_om_task_a_root',
             text: 'Yes, 5,000 rows initially and include download audit logging.',
           }),
         );
+        expect(aliasFollowupOutcome.kind).toBe('routed_to_orchestrator');
 
         const taskAChangeDir = await writeChangeFilesInWorktree({
           specWorktreePath: taskAAfterIntake.specWorktreePath!,
@@ -1580,7 +1642,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === 'task-a-bom',
         )!;
 
-        // Regular Member (`ou_member_2`) attempting Bitable approval is rejected and reverted!
+        // Regular Member (`ou_member_2`) attempting Bitable approval via live `drive.file.bitable_record_changed_v1` WebSocket event is rejected, reverted, and DM-notified!
+        const dmsBeforeBitableGuards = exportBot.feishu.dmMessages.length;
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
           tableId: exportBase.changesFlowTableId,
@@ -1590,20 +1653,34 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             [CHANGES_FLOW_FIELDS.approvalRemark]: 'Member trying to self-approve',
           },
         });
-        const memberBitableAttempt = await syncEngine1.handleInboundEvent({
-          action: 'record_edited',
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskAFlowRow.recordId,
-          operatorId: 'ou_member_2',
-          fields: {
-            [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-            [CHANGES_FLOW_FIELDS.approvalRemark]: 'Member trying to self-approve',
+        await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
+          {
+            schema: '2.0',
+            header: {
+              event_id: 'evt_bitable_member_try',
+              event_type: 'drive.file.bitable_record_changed_v1',
+            },
+            event: {
+              event_id: 'evt_bitable_member_try',
+              file_type: 'bitable',
+              file_token: exportBase.appToken,
+              table_id: exportBase.changesFlowTableId,
+              operator_id: { open_id: 'ou_member_2' },
+              action_list: [{ record_id: taskAFlowRow.recordId, action: 'record_edited' }],
+            },
           },
-        });
-        expect(memberBitableAttempt.status).toBe('rejected_permission');
+          { needCheck: false },
+        );
+        expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
+        expect(
+          exportBot.feishu.dmMessages
+            .slice(dmsBeforeBitableGuards)
+            .some((dm) => dm.receiveId === 'ou_member_2' && (dm.text ?? '').includes('Unauthorized')),
+        ).toBe(true);
 
-        // Maintainer Alice attempts Bitable `Approve` on `🟡` Task A with empty remark -> blocked by anti-rubber-stamp guard!
+        // Maintainer Alice attempts Bitable `Approve` on `🟡` Task A with empty remark over `drive.file.bitable_record_changed_v1`
+        // -> blocked by anti-rubber-stamp guard & default Feishu DM `bitableNotifier` sends checklist prompt DM!
+        const dmsBeforeEmptyRemark = exportBot.feishu.dmMessages.length;
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
           tableId: exportBase.changesFlowTableId,
@@ -1613,21 +1690,37 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             [CHANGES_FLOW_FIELDS.approvalRemark]: '   ',
           },
         });
-        const emptyRemarkAttempt = await syncEngine1.handleInboundEvent({
-          action: 'record_edited',
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskAFlowRow.recordId,
-          operatorId: 'ou_maint_a',
-          fields: {
-            [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-            [CHANGES_FLOW_FIELDS.approvalRemark]: '   ',
+        await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
+          {
+            schema: '2.0',
+            header: {
+              event_id: 'evt_bitable_empty_remark',
+              event_type: 'drive.file.bitable_record_changed_v1',
+            },
+            event: {
+              event_id: 'evt_bitable_empty_remark',
+              file_type: 'bitable',
+              file_token: exportBase.appToken,
+              table_id: exportBase.changesFlowTableId,
+              operator_id: { open_id: 'ou_maint_a' },
+              action_list: [{ record_id: taskAFlowRow.recordId, action: 'record_edited' }],
+            },
           },
-        });
-        expect(emptyRemarkAttempt.status).toBe('rejected_anti_rubber_stamp');
-        expect(bitableNotifications.at(-1)?.kind).toBe('anti_rubber_stamp_prompt');
+          { needCheck: false },
+        );
+        expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
+        expect(
+          exportBot.feishu.dmMessages
+            .slice(dmsBeforeEmptyRemark)
+            .some(
+              (dm) =>
+                dm.receiveId === 'ou_maint_a' &&
+                (dm.text ?? '').includes('Unconfirmed checklist items:'),
+            ),
+        ).toBe(true);
 
-        // Maintainer Alice supplies explicit confirmation remark in Bitable -> approves Gate 2 on Task A & locks sibling DM cards!
+        // Maintainer Alice supplies explicit confirmation remark in Bitable over `drive.file.bitable_record_changed_v1`
+        // -> approves Gate 2 on Task A & locks sibling DM cards!
         const taskAGate2Remark = 'Confirmed RangeError on >10,000 rows';
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
@@ -1638,18 +1731,24 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             [CHANGES_FLOW_FIELDS.approvalRemark]: taskAGate2Remark,
           },
         });
-        const approvedTaskABitable = await syncEngine1.handleInboundEvent({
-          action: 'record_edited',
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskAFlowRow.recordId,
-          operatorId: 'ou_maint_a',
-          fields: {
-            [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-            [CHANGES_FLOW_FIELDS.approvalRemark]: taskAGate2Remark,
+        await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
+          {
+            schema: '2.0',
+            header: {
+              event_id: 'evt_bitable_approve_task_a',
+              event_type: 'drive.file.bitable_record_changed_v1',
+            },
+            event: {
+              event_id: 'evt_bitable_approve_task_a',
+              file_type: 'bitable',
+              file_token: exportBase.appToken,
+              table_id: exportBase.changesFlowTableId,
+              operator_id: { open_id: 'ou_maint_a' },
+              action_list: [{ record_id: taskAFlowRow.recordId, action: 'record_edited' }],
+            },
           },
-        });
-        expect(approvedTaskABitable.status).toBe('applied');
+          { needCheck: false },
+        );
         await activeRuntime.gate.whenIdle();
 
         const mergedTaskA = store.readTaskState('legacy-export', 'task-a-bom');
@@ -1899,22 +1998,38 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         });
         expect(unauthRevert.status).toBe('rejected_permission');
 
-        // Maintainer Alice triggers one-click paired `git revert` -> reverts both Code & Spec commits!
+        // Maintainer Alice triggers one-click paired `git revert` over live `drive.file.bitable_record_changed_v1`
+        // -> reverts both Code & Spec commits and sends completion DM via default `bitableNotifier`!
+        const dmsBeforeRevert = exportBot.feishu.dmMessages.length;
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
           tableId: exportBase.changesFlowTableId,
           recordId: taskBFlowRow.recordId,
           fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: 'Revert' },
         });
-        const maintRevert = await syncEngine1.handleInboundEvent({
-          action: 'record_edited',
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskBFlowRow.recordId,
-          operatorId: 'ou_maint_a',
-          fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: 'Revert' },
-        });
-        expect(maintRevert.status).toBe('applied');
+        await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
+          {
+            schema: '2.0',
+            header: {
+              event_id: 'evt_bitable_revert_task_b',
+              event_type: 'drive.file.bitable_record_changed_v1',
+            },
+            event: {
+              event_id: 'evt_bitable_revert_task_b',
+              file_type: 'bitable',
+              file_token: exportBase.appToken,
+              table_id: exportBase.changesFlowTableId,
+              operator_id: { open_id: 'ou_maint_a' },
+              action_list: [{ record_id: taskBFlowRow.recordId, action: 'record_edited' }],
+            },
+          },
+          { needCheck: false },
+        );
+        expect(
+          exportBot.feishu.dmMessages
+            .slice(dmsBeforeRevert)
+            .some((dm) => dm.receiveId === 'ou_maint_a' && (dm.text ?? '').includes('Revert')),
+        ).toBe(true);
 
         const revertedTaskB = store.readTaskState('legacy-export', 'task-b-quoting');
         expect(revertedTaskB.stage).toBe('reverted');

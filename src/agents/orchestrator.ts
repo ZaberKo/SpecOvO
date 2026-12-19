@@ -146,6 +146,7 @@ interface ActiveOrchestratorSession {
   currentCodeWorktreePath?: string;
   currentChangeSlug?: string;
   currentTargetRepoPath: string;
+  currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
   lastActiveAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
 }
@@ -176,6 +177,7 @@ export interface HandleThreadMessageInput {
   readonly codeWorktreePath?: string;
   readonly intentOverride?: InFlightMessageIntent;
   readonly allowBatchQuestions?: boolean;
+  readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
   readonly signal?: AbortSignal;
   readonly context?: Context;
 }
@@ -435,11 +437,22 @@ export class ThreadOrchestratorManager {
       const searchChatLogTool = createSearchChatLogTool(
         this.options.chatLogPort,
         projectConfig.id,
-        { queriesExecuted: searchQueries },
+        {
+          queriesExecuted: searchQueries,
+          onQuery: async (query) => {
+            const label = query.keyword
+              ? `Searching group chat history for "${query.keyword.slice(0, 48)}"...`
+              : 'Searching group chat history...';
+            await sessionBox.ref?.currentOnToolStep?.(label);
+          },
+        },
       );
 
       const unifiedBashTool = createUnifiedBwrapBashTool({
         bashExecutor: this.options.bashExecutor,
+        onStep: async () => {
+          await sessionBox.ref?.currentOnToolStep?.('Running sandboxed bash inspection...');
+        },
         getExecutionTarget: () => {
           const active = sessionBox.ref;
           return {
@@ -470,6 +483,7 @@ export class ThreadOrchestratorManager {
         async execute(rawArgs, _api, toolContext) {
           const { question } = rawArgs as { question: string };
           const active = sessionBox.ref;
+          await active?.currentOnToolStep?.('Delegating read-only Research Subagent...');
           const roots = [
             projectConfig.repoPath,
             active?.currentSpecWorktreePath,
@@ -646,8 +660,10 @@ export class ThreadOrchestratorManager {
       input.codeWorktreePath,
       input.changeSlug,
     );
+    session.currentOnToolStep = input.onToolStep;
 
-    const priorQueriesLen = session.searchQueries.length;
+    try {
+      const priorQueriesLen = session.searchQueries.length;
 
     let currentWorkflow = await session.harness.snapshot(
       ThreadWorkflowDoc,
@@ -726,6 +742,7 @@ export class ThreadOrchestratorManager {
       } else {
         onboardingMode = 'legacy_bootstrap';
         if (this.options.legacyBootstrapSkill) {
+          await session.currentOnToolStep?.('Probing pre-existing repository modules...');
           const probed = await this.options.legacyBootstrapSkill.probeRepository(
             projectConfig.repoPath,
             this.options.bashExecutor,
@@ -937,21 +954,24 @@ export class ThreadOrchestratorManager {
 
     this.armIdleHibernationTimer(session);
 
-    return {
-      status: 'answered',
-      replyText,
-      conversationId: String(session.conversation.id),
-      durableDir: session.durableDir,
-      wokeFromHibernation,
-      provisionedWorkspace,
-      onboardingMode: onboardingMode ?? undefined,
-      cancelledSubagent,
-      rolledBackCodeWorktree,
-      conclusionFirst: inspectConclusionFirstReply(replyText),
-      interviewQuestionCount: countInterviewQuestions(replyText),
-      chatLogQueriesExecuted: turnSearchQueries,
-      workflowState: latestWorkflow,
-    };
+      return {
+        status: 'answered',
+        replyText,
+        conversationId: String(session.conversation.id),
+        durableDir: session.durableDir,
+        wokeFromHibernation,
+        provisionedWorkspace,
+        onboardingMode: onboardingMode ?? undefined,
+        cancelledSubagent,
+        rolledBackCodeWorktree,
+        conclusionFirst: inspectConclusionFirstReply(replyText),
+        interviewQuestionCount: countInterviewQuestions(replyText),
+        chatLogQueriesExecuted: turnSearchQueries,
+        workflowState: latestWorkflow,
+      };
+    } finally {
+      session.currentOnToolStep = undefined;
+    }
   }
 
   /**

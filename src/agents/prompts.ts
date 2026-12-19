@@ -234,6 +234,7 @@ export interface BuildCoderCliPromptOptions {
   readonly reworkRound: number;
   readonly priorMustFix?: readonly ReviewerFinding[];
   readonly gate2BugfixRemark?: string;
+  readonly retryGuidance?: string;
 }
 
 /**
@@ -273,6 +274,13 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
     parts.push(
       '## Gate-2 Implementation Bugfix Feedback (Approved Spec Remains Locked)',
       options.gate2BugfixRemark,
+    );
+  }
+
+  if (options.retryGuidance) {
+    parts.push(
+      '## Supplemental Thread Recovery Guidance (Approved Spec Remains Locked)',
+      options.retryGuidance,
     );
   }
 

@@ -84,6 +84,7 @@ export interface StartSpecApplySubagentOptions {
   readonly heartbeatIntervalMs?: number;
   readonly onHeartbeat?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
   readonly gate2BugfixRemark?: string;
+  readonly retryGuidance?: string;
   readonly now?: () => number;
 }
 
@@ -528,6 +529,7 @@ export async function startSpecApplySubagent(
           reworkRound: round,
           priorMustFix,
           gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
+          retryGuidance: round === 1 ? options.retryGuidance : undefined,
         });
 
         const coderSessionId = crypto.randomUUID();

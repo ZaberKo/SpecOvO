@@ -200,6 +200,11 @@ export interface ProjectOnboardingWorkflowOptions {
   /** Informational only: the hook itself is installed on `ThreadOrchestratorManager`. */
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly preInitBlockMessage?: string;
+  readonly onThreadAlias?: (
+    projectId: string,
+    aliasId: string,
+    canonicalThreadId: string,
+  ) => void;
   readonly now?: () => Date;
   readonly logger?: WorkflowLogger;
 }
