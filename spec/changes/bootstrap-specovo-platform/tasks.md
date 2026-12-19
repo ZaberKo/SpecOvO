@@ -37,5 +37,5 @@
 
 ## Phase 7: Service CLI Entrypoint & End-to-End Lifecycle Verification
 
-- [ ] 7.1 Implement the `specovo` CLI entrypoint (`specovo start`, `specovo status`, `specovo doctor` validating Node.js 26, `git`, `bwrap` user-namespace availability, `lark-cli`, configured `SPECOVO_HOME` schemas, and registered `codex`/`claude`/`agy` binaries) with clean signal handling (`SIGINT`/`SIGTERM`), active `WSClient` teardown, and `pi-durable` session recovery on restart. Verify `doctor` diagnostics and restart recovery in `vitest`.
+- [x] 7.1 Implement the `specovo` CLI entrypoint (`specovo start`, `specovo status`, `specovo doctor` validating Node.js 26, `git`, `bwrap` user-namespace availability, `lark-cli`, configured `SPECOVO_HOME` schemas, and registered `codex`/`claude`/`agy` binaries) with clean signal handling (`SIGINT`/`SIGTERM`), active `WSClient` teardown, and `pi-durable` session recovery on restart. Verify `doctor` diagnostics and restart recovery in `vitest`.
 - [ ] 7.2 Build and pass a comprehensive end-to-end integration test suite exercising multi-project isolation, first-time `Maintainer` onboarding, `@Bot` thread intake -> Gate-1 `🟡` checkbox approval -> `Coder`+`Reviewer` auto-rework with progress card heartbeats -> inline comment batch revision -> concurrent `Spec`-first merge reconciliation -> Bitable bidirectional config/revert controls.

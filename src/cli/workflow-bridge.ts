@@ -1,0 +1,322 @@
+import type * as Lark from '@larksuiteoapi/node-sdk';
+import type { Models } from '@earendil-works/pi-ai';
+import { builtinModels } from '@earendil-works/pi-ai/providers/all';
+import type { ModelRef } from '@earendil-works/pi-durable';
+import type {
+  ChatLogSearchPort,
+  LegacySpecBootstrapSkillHook,
+  SandboxedBashExecutor,
+} from '../agents/index.js';
+import type {
+  BwrapSandbox,
+  DualWorktreeManager,
+  SpecFirstMerger,
+} from '../execution/index.js';
+import {
+  BitableProvisioner,
+  LarkSdkBitableApiClient,
+  type BitableNotifier,
+} from '../feishu/bitable/index.js';
+import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
+import type { DirectMessageEvent } from '../feishu/gateway/index.js';
+import type { FeishuSdkClient } from '../feishu/types.js';
+import {
+  createSpecovoWorkflowRuntime,
+  type ControlBaseProvisionerPort,
+  type GateBitableSyncPort,
+  type SpecovoWorkflowRuntime,
+  type WorkflowLogger,
+} from '../workflow/index.js';
+import type {
+  DaemonContext,
+  DaemonLogger,
+  DaemonSyncEngine,
+  SpecovoWorkflowHandlers,
+} from './daemon.js';
+import { describeError } from './errors.js';
+
+export interface DaemonWorkflowOptions {
+  readonly models?: Models;
+  readonly auditorModel?: ModelRef;
+  readonly subagentModel?: ModelRef;
+  readonly provisioner?: ControlBaseProvisionerPort;
+  readonly createProvisioner?: (ctx: DaemonContext) => ControlBaseProvisionerPort;
+  readonly worktreeManager?: DualWorktreeManager;
+  readonly merger?: SpecFirstMerger;
+  readonly sandbox?: BwrapSandbox;
+  readonly bashExecutor?: SandboxedBashExecutor;
+  readonly chatLogPort?: ChatLogSearchPort;
+  readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
+  readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
+  readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
+  readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
+  readonly idleHibernationMs?: number;
+  readonly maxReworkRounds?: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly progressHeartbeatIntervalMs?: number;
+  readonly remindCooldownMs?: number;
+  readonly cloudDocsDomainOrigin?: string;
+  readonly preInitBlockMessage?: string;
+  readonly bitableNotifier?: BitableNotifier;
+  readonly now?: () => Date;
+  readonly onRuntimeCreated?: (
+    runtime: SpecovoWorkflowRuntime,
+    ctx: DaemonContext,
+  ) => void | Promise<void>;
+}
+
+interface SyncEngineWithWorkflowHooks extends DaemonSyncEngine, GateBitableSyncPort {
+  readonly provisioner?: BitableProvisioner;
+  handleGroupRoleChanged?(
+    projectId: string,
+    maintainers: string[],
+    members: string[],
+  ): Promise<void>;
+}
+
+function isGateBitableSyncPort(engine: DaemonSyncEngine | undefined): engine is SyncEngineWithWorkflowHooks {
+  if (!engine) {
+    return false;
+  }
+  const candidate = engine as Partial<SyncEngineWithWorkflowHooks>;
+  return (
+    typeof candidate.syncApprovalFromDmCard === 'function' &&
+    typeof candidate.syncTaskOutbound === 'function'
+  );
+}
+
+function createWorkflowLoggerAdapter(logger: DaemonLogger): WorkflowLogger {
+  const format = (message: string, details?: Record<string, unknown>): string => {
+    if (!details || Object.keys(details).length === 0) {
+      return message;
+    }
+    return `${message} ${JSON.stringify(details)}`;
+  };
+  return {
+    info: (message, details) => logger.info(format(message, details)),
+    warn: (message, details) => logger.warn(format(message, details)),
+    error: (message, details) => logger.error(format(message, details)),
+  };
+}
+
+function isGlobalConfigDmCommand(text: string): boolean {
+  const normalized = text.trim().toLowerCase();
+  return (
+    normalized === '/config' ||
+    normalized === 'config' ||
+    normalized === '/global-config' ||
+    normalized === 'global config' ||
+    normalized === 'specovo global config'
+  );
+}
+
+async function handleGlobalConfigDmShortcut(
+  dm: DirectMessageEvent,
+  ctx: DaemonContext,
+  resolveProvisioner: (projectId: string) => BitableProvisioner | undefined,
+): Promise<void> {
+  if (!isGlobalConfigDmCommand(dm.text)) {
+    return;
+  }
+  const client = ctx.getProjectClient(dm.projectId);
+  if (!client) {
+    return;
+  }
+  const provisioner = resolveProvisioner(dm.projectId);
+  if (!provisioner) {
+    return;
+  }
+  const access = await provisioner.getGlobalConfigDmShortcut(dm.senderId);
+  const replyText = access.allowed
+    ? `${access.title}: ${access.url}`
+    : `Permission denied: ${access.reason}`;
+  await client.im.message.create({
+    params: { receive_id_type: 'open_id' },
+    data: {
+      receive_id: dm.senderId,
+      msg_type: 'text',
+      content: JSON.stringify({ text: replyText }),
+    },
+  });
+}
+
+/**
+ * Builds the `SpecovoWorkflowHandlers` factory wiring `src/workflow`
+ * (`createSpecovoWorkflowRuntime`: `GateWorkflowEngine`, `ProjectOnboardingWorkflow`,
+ * `ThreadOrchestratorManager`, `DualWorktreeManager`, `BwrapSandbox`, `SpecFirstMerger`)
+ * directly into `SpecovoDaemon`.
+ */
+export function createDaemonWorkflowHandlers(
+  options: DaemonWorkflowOptions = {},
+): (ctx: DaemonContext) => Promise<SpecovoWorkflowHandlers> {
+  return async (ctx: DaemonContext): Promise<SpecovoWorkflowHandlers> => {
+    const getClient = (projectId: string): FeishuSdkClient => {
+      const client = ctx.getProjectClient(projectId);
+      if (!client) {
+        throw new Error(`No active Feishu Bot client available for project "${projectId}"`);
+      }
+      return client;
+    };
+
+    const fallbackProvisioners = new Map<string, BitableProvisioner>();
+    const resolveBitableProvisioner = (projectId: string): BitableProvisioner | undefined => {
+      const syncEngine = ctx.getSyncEngine() as Partial<SyncEngineWithWorkflowHooks> | undefined;
+      if (syncEngine?.provisioner instanceof BitableProvisioner) {
+        return syncEngine.provisioner;
+      }
+      const cached = fallbackProvisioners.get(projectId);
+      if (cached) {
+        return cached;
+      }
+      const client = ctx.getProjectClient(projectId);
+      if (!client) {
+        return undefined;
+      }
+      const created = new BitableProvisioner({
+        store: ctx.store,
+        api: new LarkSdkBitableApiClient(client as unknown as Lark.Client),
+      });
+      fallbackProvisioners.set(projectId, created);
+      return created;
+    };
+
+    const provisioner: ControlBaseProvisionerPort =
+      options.provisioner ??
+      (options.createProvisioner
+        ? options.createProvisioner(ctx)
+        : {
+            ensureProjectControlBase: async (projectId: string) => {
+              const resolved = resolveBitableProvisioner(projectId);
+              if (!resolved) {
+                throw new Error(
+                  `Cannot provision Project Control Base for "${projectId}": no Bitable API client available`,
+                );
+              }
+              return resolved.ensureProjectControlBase(projectId);
+            },
+          });
+
+    const models = options.models ?? builtinModels();
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: ctx.store,
+      getClient,
+      provisioner,
+      models,
+      ...(options.auditorModel ? { auditorModel: options.auditorModel } : {}),
+      ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
+      ...(options.worktreeManager ? { worktreeManager: options.worktreeManager } : {}),
+      ...(options.merger ? { merger: options.merger } : {}),
+      ...(options.sandbox ? { sandbox: options.sandbox } : {}),
+      ...(options.bashExecutor ? { bashExecutor: options.bashExecutor } : {}),
+      ...(options.chatLogPort ? { chatLogPort: options.chatLogPort } : {}),
+      ...(options.legacyBootstrapSkill
+        ? { legacyBootstrapSkill: options.legacyBootstrapSkill }
+        : {}),
+      ...(options.getMirror ? { getMirror: options.getMirror } : {}),
+      ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
+      ...(options.onProjectInitialized
+        ? { onProjectInitialized: options.onProjectInitialized }
+        : {}),
+      ...(options.idleHibernationMs !== undefined
+        ? { idleHibernationMs: options.idleHibernationMs }
+        : {}),
+      ...(options.maxReworkRounds !== undefined
+        ? { maxReworkRounds: options.maxReworkRounds }
+        : {}),
+      ...(options.heartbeatIntervalMs !== undefined
+        ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
+        : {}),
+      ...(options.progressHeartbeatIntervalMs !== undefined
+        ? { progressHeartbeatIntervalMs: options.progressHeartbeatIntervalMs }
+        : {}),
+      ...(options.remindCooldownMs !== undefined
+        ? { remindCooldownMs: options.remindCooldownMs }
+        : {}),
+      ...(options.cloudDocsDomainOrigin
+        ? { cloudDocsDomainOrigin: options.cloudDocsDomainOrigin }
+        : {}),
+      ...(options.preInitBlockMessage
+        ? { preInitBlockMessage: options.preInitBlockMessage }
+        : {}),
+      ...(options.now ? { now: options.now } : {}),
+      logger: createWorkflowLoggerAdapter(ctx.logger),
+    });
+
+    await options.onRuntimeCreated?.(runtime, ctx);
+
+    return {
+      onOrchestratorTurn: async (turn) => {
+        await runtime.handleRoutedTurn(turn);
+      },
+      onCardAction: async (_projectId, event) => runtime.handleCardAction(event),
+      onDirectMessage: async (dm, dmCtx) => {
+        try {
+          await handleGlobalConfigDmShortcut(dm, dmCtx, resolveBitableProvisioner);
+        } catch (error) {
+          dmCtx.logger.warn(`Failed to handle DM in "${dm.projectId}": ${describeError(error)}`);
+        }
+      },
+      onRolesUpdated: async (projectId, roster, rolesCtx) => {
+        const engine = rolesCtx.getSyncEngine() as Partial<SyncEngineWithWorkflowHooks> | undefined;
+        if (typeof engine?.handleGroupRoleChanged === 'function') {
+          await engine.handleGroupRoleChanged(
+            projectId,
+            [...roster.maintainers],
+            [...roster.members],
+          );
+        }
+      },
+      bitableCallbacks: runtime.gate.createBitableCallbacks(),
+      ...(options.bitableNotifier ? { bitableNotifier: options.bitableNotifier } : {}),
+      recoverThreadSession: async (session) => {
+        const projectConfig = ctx.store.readProjectConfig(session.projectId);
+        const inferredRootId = session.threadId.startsWith('thread_')
+          ? session.threadId.slice('thread_'.length)
+          : session.task.progressCardMessageId;
+        ctx.gateway.router?.seedActiveThread(session.projectId, session.threadId, inferredRootId);
+        const anchorId = session.task.progressCardMessageId ?? inferredRootId;
+        if (anchorId) {
+          runtime.gate.registerThreadAnchor(session.projectId, session.task.slug, anchorId);
+        }
+        await runtime.orchestrator.recoverThreadSession({
+          projectConfig,
+          threadId: session.threadId,
+          changeSlug: session.task.slug,
+          ...(session.task.specWorktreePath
+            ? { specWorktreePath: session.task.specWorktreePath }
+            : {}),
+          ...(session.task.codeWorktreePath
+            ? { codeWorktreePath: session.task.codeWorktreePath }
+            : {}),
+        });
+        return {
+          hibernate: async () => {
+            await runtime.orchestrator.hibernateThread(session.projectId, session.threadId);
+          },
+        };
+      },
+      recoverProgressHeartbeat: async (task) => {
+        const card = await runtime.gate.ensureProgressCard(task.projectId, task.slug);
+        if (!card) {
+          return undefined;
+        }
+        card.startHeartbeat();
+        return {
+          stop: () => {
+            card.stopHeartbeat();
+          },
+        };
+      },
+      onStarted: (startedCtx) => {
+        const engine = startedCtx.getSyncEngine();
+        if (isGateBitableSyncPort(engine)) {
+          runtime.gate.attachBitableSync(engine);
+        }
+      },
+      onShutdown: async () => {
+        await runtime.dispose();
+      },
+    };
+  };
+}
