@@ -12,7 +12,7 @@ Owns SpecOvO's local filesystem data root (`SPECOVO_HOME`, defaulting to `~/.spe
   - `projects/<project-id>/project.jsonc`: Tier 2 per-project settings (`id`, `repoPath`, `baseBranch`, Feishu `appId`, `chatId`, synced `maintainers` and `members` rosters, `initialized` baseline flag, `controlBaseToken`, `cloudDocsRootToken`, default `coder` and `reviewer` preset keys).
   - `projects/<project-id>/tasks/<change-slug>.jsonc`: Tier 3 per-task state (`slug`, `projectId`, `threadId`, `requesterId`, `stage`, optional `coder`/`reviewer` overrides, `specBranch`, `codeBranch`, `specWorktreePath`, `codeWorktreePath`, `reviewDocToken`, `revisionRound`, `riskTier`, `flaggedDecisions`, `checkedDecisions`, `approvalState`, `specCommitSha`, `codeCommitSha`, timestamps).
   - `projects/<project-id>/spec-repo/`: Standalone Git repository holding the project's authoritative `spec/`.
-  - `projects/<project-id>/worktrees/<change-slug>/{spec,code}`: Active task Git worktrees.
+  - `projects/<project-id>/worktrees/<change-slug>/{spec,code,artifacts}`: Active task Git worktrees plus an isolated task-scoped verification proof artifact directory (`artifacts/`) outside both Git trees.
   - `projects/<project-id>/chat-log/YYYY-MM-DD.jsonl`: Append-only group message records for agentic search.
   - `projects/<project-id>/durable/`: `@earendil-works/pi-durable` conversation persistence files.
 - **Task Lifecycle Stages**: `initializing` | `intake` | `plan_review` | `coding` | `verifying` | `outcome_review` | `merging` | `merged` | `paused` | `abandoned` | `reverted` | `blocked`.

@@ -1,6 +1,5 @@
 import type * as Lark from '@larksuiteoapi/node-sdk';
 import type { Models } from '@earendil-works/pi-ai';
-import { builtinModels } from '@earendil-works/pi-ai/providers/all';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import type {
   ChatLogSearchPort,
@@ -35,9 +34,12 @@ import type {
   SpecovoWorkflowHandlers,
 } from './daemon.js';
 import { describeError } from './errors.js';
+import { createConfiguredModels } from './models-auth.js';
 
 export interface DaemonWorkflowOptions {
   readonly models?: Models;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly piAuthPath?: string | null;
   readonly auditorModel?: ModelRef;
   readonly subagentModel?: ModelRef;
   readonly provisioner?: ControlBaseProvisionerPort;
@@ -255,7 +257,13 @@ export function createDaemonWorkflowHandlers(
             },
           });
 
-    const models = options.models ?? builtinModels();
+    const models =
+      options.models ??
+      createConfiguredModels({
+        store: ctx.store,
+        env: options.env ?? process.env,
+        ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
+      });
 
     const runtime = createSpecovoWorkflowRuntime({
       store: ctx.store,

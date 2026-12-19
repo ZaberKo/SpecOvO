@@ -39,21 +39,16 @@ Loop through pending `- [ ]` tasks in `tasks.md` in order (when `0` `- [ ]` task
 2. **Run Checks**: Run the relevant tests, typecheck, and linter to confirm passing status.
 3. **Checkbox & Commit Discipline**: Mark a task `- [x]` in `tasks.md` **ONLY** when its implementation and verification pass — never for partial or deferred work. Create a clean atomic Git commit after each completed task (`<change-slug>: <task summary>`) so any future stateless session resumes from a clean checkpoint.
 
-### 3. Independent Subagent Verification
+### 3. Independent Subagent Verification (`spec-verify`)
 
-Once every item in `tasks.md` is `- [x]` and deterministic checks pass, launch **one** fresh-context verifier subagent via `invoke_subagent` (`TypeName: "self"`). Pass **only** file pointers (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/changes/<change-slug>/`, affected `spec/specs/**`) and the change's `git diff`/`git log` range — zero implementation narrative — along with these rules:
+Once every item in `tasks.md` is `- [x]` and deterministic checks pass, launch **one** fresh-context verifier subagent via `invoke_subagent` (`TypeName: "self"`). Pass **only** file pointers (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/changes/<change-slug>/`, affected `spec/specs/**`, and [../spec-verify/SKILL.md](../spec-verify/SKILL.md)) plus the change's `git diff`/`git log` range — zero implementation narrative — and instruct the subagent to read and execute [../spec-verify/SKILL.md](../spec-verify/SKILL.md) in full:
 
-- **Non-mutation**: Do NOT edit, stage, or commit any workspace files; keep temporary probe scripts/data strictly under `/tmp` and clean up background processes before returning.
-- **Two-part report** (separating blocking **`Must Fix`** findings from non-blocking **`Notes`** in each section):
-  1. **`## 1. Spec & Ledger Verification`**:
-     - **Live scenario proof**: Run tests/checks and exercise the real changed surface (CLI/API/UI/module) against `specs/**` normal and error scenarios; check baseline `spec/specs/**` to confirm `REMOVED` behaviors are genuinely gone; mark external boundaries that cannot run locally as `Not verified (<reason>)` rather than passing.
-     - **Compliance & completeness**: Verify zero `Out of Scope` creep, zero dependencies outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, zero premature edits to `spec/OVERVIEW.md`, `CONSTITUTION.md`, or `spec/specs/**`, and confirm every enforced business rule, mid-flight fix, or settled `grill.md` decision is recorded in `specs/**` or `proposal.md` (without penalizing unconstrained UI/visual or internal implementation choices).
-  2. **`## 2. Code & Test Quality`**:
-     - **Hidden defects**: Swallowed errors, unhandled boundary inputs, or resource/process leaks missed by happy-path tests.
-     - **Test validity**: Flag tautological assertions or over-mocked tests that only test mocks rather than real behavior.
-     - **Anti-slop & coherence**: Flag duplicated logic where existing repo utilities apply, dead code or debug leftovers, and speculative abstractions not needed by the current spec.
+- **Non-mutation & clean tree**: Do NOT edit, stage, or commit workspace files; keep temporary probe scripts strictly under `/tmp`, bind any local test server strictly to `127.0.0.1`, clean up spawned child processes, and verify surviving proof artifacts remain outside Git.
+- **Full `spec-verify` protocol**:
+  1. **`## 1. Spec & Ledger Verification`**: Direction-aware `ADDED`/`MODIFIED`/`REMOVED`/`RENAMED` coverage, surface-matched live execution (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`), executable blast-radius safety-fact proof, `Implicit Decisions`, and honest `Not verified (<attempted check + unmet prerequisite>)` boundaries.
+  2. **`## 2. Code & Test Quality`**: Two-edit behavioral test audit (`break behavior` fails loud; `change internals` stays green), hidden boundary/resource defects, and anti-slop coherence.
 
-Wait for the subagent's report. Fix every **`Must Fix`** finding, re-run checks, and commit cleanly (re-running verification if substantive source code changed) before reporting to the user.
+Wait for the subagent's report. Fix every **`Must Fix`** finding, re-run checks, and commit cleanly (re-running `spec-verify` in a fresh subagent if substantive source code changed) before reporting to the user.
 
 ## Completion Criterion
 

@@ -7,12 +7,13 @@ Owns lifecycle management of each project's standalone `Spec Repo` and external 
 ## Concepts & State
 
 - **Primary Checkout Invariant**: Both `projects/<id>/spec-repo/` and `project.repoPath` keep their primary working directories pinned read-only on their configured `baseBranch` (never assuming `main`).
-- **Task Worktree Pair**:
+- **Task Worktree & Artifact Layout**:
   - `Spec worktree`: `projects/<id>/worktrees/<slug>/spec` on branch `specovo/spec/<slug>`, provisioned at task intake.
   - `Code worktree`: `projects/<id>/worktrees/<slug>/code` on branch `specovo/code/<slug>`, provisioned strictly after Gate-1 `Maintainer` approval.
+  - `Verification artifacts`: `projects/<id>/worktrees/<slug>/artifacts`, mounted writable during `post_gate_1` so `Coder`/`Reviewer` proof captures and screenshots survive `bwrap` teardown without polluting `Code worktree` or `Spec worktree`.
 - **Sandbox Write Ceiling Stages**:
   1. `pre_gate_1` (`intake` / `plan_review`): `Spec worktree` writable (plus its `.git/objects`, `.git/worktrees/<wt>`, and `refs/heads/specovo/spec/<slug>`); `Target Code Repo` primary checkout read-only; all primary checkouts and `refs/heads/<baseBranch>` read-only.
-  2. `post_gate_1` (`coding` / `verifying` / `outcome_review`): `Code worktree` writable (plus its `.git/objects`, `.git/worktrees/<wt>`, and `refs/heads/specovo/code/<slug>`) and `Spec worktree` (`tasks.md` checkpoint updates only; baseline `spec/` immutable); no extra read-only sandbox layer is imposed on `Reviewer` runs inside the isolated `Code worktree`.
+  2. `post_gate_1` (`coding` / `verifying` / `outcome_review`): `Code worktree` writable (plus its `.git/objects`, `.git/worktrees/<wt>`, and `refs/heads/specovo/code/<slug>`), `Spec worktree` (`tasks.md` checkpoint updates only; baseline `spec/` immutable), and task `artifacts/` directory writable; no extra read-only sandbox layer is imposed on `Reviewer` runs inside the isolated `Code worktree`.
   3. `post_gate_2_sync` (`merging`): `Spec worktree` unlocked for `spec-sync` updates to `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `changes/archive/**`, followed by backend TypeScript paired non-force base-branch merge.
 
 ## Requirements & Scenarios

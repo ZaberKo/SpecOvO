@@ -477,8 +477,12 @@ export class SpecovoDaemon {
     if (this.options.workflow) {
       const workflowOpts =
         this.options.workflow === true
-          ? { ...(this.options.now ? { now: this.options.now } : {}) }
+          ? {
+              ...(this.options.env ? { env: this.options.env } : {}),
+              ...(this.options.now ? { now: this.options.now } : {}),
+            }
           : {
+              ...(this.options.env ? { env: this.options.env } : {}),
               ...(this.options.now ? { now: this.options.now } : {}),
               ...this.options.workflow,
             };

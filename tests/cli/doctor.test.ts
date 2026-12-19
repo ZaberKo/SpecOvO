@@ -8,6 +8,7 @@ import {
   type DiagnosticCheck,
   type DoctorReport,
 } from '../../src/cli/doctor.js';
+import { createConfiguredModels } from '../../src/cli/models-auth.js';
 import { assessNodeRuntime } from '../../src/cli/node-runtime.js';
 import { runSpecovoCli } from '../../src/cli/run-cli.js';
 import {
@@ -326,5 +327,85 @@ describe('specovo doctor', () => {
     expect(await runSpecovoCli(['doctor', '--bogus'], { stdout: usage, stderr: usage })).toBe(2);
     expect(usage.text).toContain('Usage: specovo');
     expect(await runSpecovoCli(['status', '--allow-node24'], { stdout: usage, stderr: usage })).toBe(2);
+  });
+
+  it('bridges custom orchestrator.apiKeyEnvVar and local ~/.pi/agent/auth.json into pi-ai Models and doctor', async () => {
+    const seeded = seedHealthyHome('doctor-models-auth');
+    seeded.store.writeGlobalConfig({
+      ...seeded.store.readGlobalConfig(),
+      orchestrator: {
+        provider: 'google',
+        model: 'gemini-2.5-pro',
+        apiKeyEnvVar: 'SPECOVO_CUSTOM_GEMINI_KEY',
+        maxReworkRounds: 3,
+      },
+    });
+    const customEnv: NodeJS.ProcessEnv = {
+      ...seeded.env,
+      SPECOVO_CUSTOM_GEMINI_KEY: 'custom-gemini-secret-never-logged',
+    };
+    delete customEnv.GEMINI_API_KEY;
+    delete customEnv.GOOGLE_API_KEY;
+
+    const models = createConfiguredModels({
+      store: seeded.store,
+      env: customEnv,
+      piAuthPath: null,
+    });
+    const resolvedAuth = await models.getAuth('google');
+    expect(resolvedAuth?.auth.apiKey).toBe('custom-gemini-secret-never-logged');
+
+    const reportWithCustomEnv = await runDoctor({
+      homeDir: seeded.home,
+      env: customEnv,
+      probe: new FakeHostProbe(),
+      piAuthPath: null,
+    });
+    expect(check(reportWithCustomEnv, 'secrets.orchestrator').status).toBe('pass');
+    expect(JSON.stringify(reportWithCustomEnv)).not.toContain('custom-gemini-secret-never-logged');
+
+    // Also verify fallback to ~/.pi/agent/auth.json when orchestrator.apiKeyEnvVar is omitted.
+    const piAuthPath = path.join(seeded.root, 'pi-auth.json');
+    fs.writeFileSync(
+      piAuthPath,
+      JSON.stringify({
+        anthropic: {
+          type: 'api_key',
+          key: 'pi-stored-anthropic-key-never-logged',
+        },
+      }),
+      { mode: 0o600 },
+    );
+    seeded.store.writeGlobalConfig({
+      globalAdmins: ['ou_admin_1'],
+      orchestrator: {
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        maxReworkRounds: 3,
+      },
+      agents: seeded.store.readGlobalConfig().agents,
+    });
+    const envWithoutProviderKeys: NodeJS.ProcessEnv = {
+      PATH: seeded.env.PATH,
+      HOME: seeded.root,
+      [APP_SECRET_ENV]: FAKE_SECRET_VALUE,
+    };
+
+    const piModels = createConfiguredModels({
+      store: seeded.store,
+      env: envWithoutProviderKeys,
+      piAuthPath,
+    });
+    const piResolved = await piModels.getAuth('anthropic');
+    expect(piResolved?.auth.apiKey).toBe('pi-stored-anthropic-key-never-logged');
+
+    const piDoctorReport = await runDoctor({
+      homeDir: seeded.home,
+      env: envWithoutProviderKeys,
+      probe: new FakeHostProbe(),
+      piAuthPath,
+    });
+    expect(check(piDoctorReport, 'secrets.orchestrator').status).toBe('pass');
+    expect(JSON.stringify(piDoctorReport)).not.toContain('pi-stored-anthropic-key-never-logged');
   });
 });

@@ -23,8 +23,12 @@ import {
 } from './slots.js';
 import {
   AgentRuntimeError,
+  assertSafeSegment,
+  assertWithinDirectoryBoundary,
   isTaskGate1Approved,
   type AllowedCliEngine,
+  type BlastRadiusProof,
+  type BlastRadiusProofLevel,
   type CodingImplicitDecision,
   type ExternalCliSlot,
   type Gate2RejectionKind,
@@ -36,6 +40,8 @@ import {
   type ReviewerRunReport,
   type SandboxedBashExecutor,
   type TaskAgentState,
+  type VerificationSurface,
+  type VerifiedScenarioProof,
   type WorktreeLifecyclePort,
 } from './types.js';
 
@@ -76,6 +82,7 @@ export interface StartSpecApplySubagentOptions {
   readonly taskState: TaskAgentState;
   readonly codeWorktreePath: string;
   readonly specWorktreePath: string;
+  readonly artifactsDirPath?: string;
   readonly bashExecutor: SandboxedBashExecutor;
   readonly worktreePort?: WorktreeLifecyclePort;
   readonly models?: Models;
@@ -207,6 +214,23 @@ export function parseReviewerCliOutput(options: {
   const notes: ReviewerFinding[] = [];
   const notVerifiedBoundaries: string[] = [];
   const implicitDecisions: CodingImplicitDecision[] = [];
+  const scenarioProofs: VerifiedScenarioProof[] = [];
+  let blastRadius: BlastRadiusProof | undefined;
+
+  const VALID_SURFACES = new Set<VerificationSurface>([
+    'cli',
+    'api',
+    'ui',
+    'storage',
+    'library',
+    'other',
+  ]);
+  const VALID_PROOF_LEVELS = new Set<BlastRadiusProofLevel>([
+    'live_app',
+    'executed_code',
+    'trace_walkthrough',
+    'unproven',
+  ]);
 
   const fencedJsonMatch = /```json\s*([\s\S]*?)```/i.exec(rawOutput);
   const candidateJson = fencedJsonMatch
@@ -305,6 +329,70 @@ export function parseReviewerCliOutput(options: {
           }
         }
       }
+
+      if (Array.isArray(obj.scenarioProofs)) {
+        for (const rawProof of obj.scenarioProofs) {
+          if (typeof rawProof !== 'object' || rawProof === null) {
+            continue;
+          }
+          const rec = rawProof as Record<string, unknown>;
+          const scenario = typeof rec.scenario === 'string' ? rec.scenario.trim() : '';
+          const observedResult =
+            typeof rec.observedResult === 'string' ? rec.observedResult.trim() : '';
+          if (!scenario || !observedResult) {
+            continue;
+          }
+          const surfaceCandidate = typeof rec.surface === 'string' ? rec.surface.trim() : 'other';
+          const surface: VerificationSurface = VALID_SURFACES.has(
+            surfaceCandidate as VerificationSurface,
+          )
+            ? (surfaceCandidate as VerificationSurface)
+            : 'other';
+          const artifactPaths = Array.isArray(rec.artifactPaths)
+            ? rec.artifactPaths
+                .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+                .map((p) => p.trim())
+            : undefined;
+          scenarioProofs.push({
+            scenario,
+            ...(typeof rec.capability === 'string' && rec.capability.trim()
+              ? { capability: rec.capability.trim() }
+              : {}),
+            surface,
+            ...(typeof rec.command === 'string' && rec.command.trim()
+              ? { command: rec.command.trim() }
+              : {}),
+            observedResult,
+            ...(typeof rec.ioSample === 'string' && rec.ioSample.trim()
+              ? { ioSample: rec.ioSample }
+              : {}),
+            ...(artifactPaths && artifactPaths.length > 0 ? { artifactPaths } : {}),
+            verified: rec.verified !== false,
+          });
+        }
+      }
+
+      if (typeof obj.blastRadius === 'object' && obj.blastRadius !== null) {
+        const br = obj.blastRadius as Record<string, unknown>;
+        const safetyFact = typeof br.safetyFact === 'string' ? br.safetyFact.trim() : '';
+        const result = typeof br.result === 'string' ? br.result.trim() : '';
+        if (safetyFact && result) {
+          const levelCandidate = typeof br.proofLevel === 'string' ? br.proofLevel.trim() : '';
+          const proofLevel: BlastRadiusProofLevel = VALID_PROOF_LEVELS.has(
+            levelCandidate as BlastRadiusProofLevel,
+          )
+            ? (levelCandidate as BlastRadiusProofLevel)
+            : 'executed_code';
+          blastRadius = {
+            safetyFact,
+            proofLevel,
+            ...(typeof br.commandOrTest === 'string' && br.commandOrTest.trim()
+              ? { commandOrTest: br.commandOrTest.trim() }
+              : {}),
+            result,
+          };
+        }
+      }
     } catch {
       parsedJson = false;
     }
@@ -361,6 +449,8 @@ export function parseReviewerCliOutput(options: {
     notes,
     notVerifiedBoundaries,
     implicitDecisions,
+    ...(scenarioProofs.length > 0 ? { scenarioProofs } : {}),
+    ...(blastRadius ? { blastRadius } : {}),
     rawOutput,
   };
 }
@@ -486,6 +576,26 @@ export async function startSpecApplySubagent(
   const runLoop = async (): Promise<SpecApplyExecutionResult> => {
     const cliInvocations: RecordedCliInvocation[] = [];
     const usedSessionIds = new Set<string>();
+    let resolvedArtifactsDir = options.artifactsDirPath
+      ? path.resolve(options.artifactsDirPath)
+      : undefined;
+    if (!resolvedArtifactsDir && options.specovoHome) {
+      const safeProj = assertSafeSegment(options.projectConfig.id, 'projectId');
+      const safeSlug = assertSafeSegment(options.taskState.slug, 'changeSlug');
+      const worktreesRoot = path.join(
+        path.resolve(options.specovoHome),
+        'projects',
+        safeProj,
+        'worktrees',
+      );
+      resolvedArtifactsDir = assertWithinDirectoryBoundary(
+        worktreesRoot,
+        path.join(worktreesRoot, safeSlug, 'artifacts'),
+      );
+    }
+    if (resolvedArtifactsDir) {
+      await fs.mkdir(resolvedArtifactsDir, { recursive: true });
+    }
     const lockedSpecSnapshot = await captureLockedSpecSnapshot(
       options.specWorktreePath,
       options.taskState.slug,
@@ -526,6 +636,7 @@ export async function startSpecApplySubagent(
           changeSlug: options.taskState.slug,
           specWorktreePath: options.specWorktreePath,
           codeWorktreePath: options.codeWorktreePath,
+          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
           reworkRound: round,
           priorMustFix,
           gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
@@ -540,6 +651,7 @@ export async function startSpecApplySubagent(
           prompt: coderPrompt,
           codeWorktreePath: options.codeWorktreePath,
           specWorktreePath: options.specWorktreePath,
+          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
           changeSlug: options.taskState.slug,
           specovoHome: options.specovoHome,
           projectId: options.projectConfig.id,
@@ -640,6 +752,7 @@ export async function startSpecApplySubagent(
           changeSlug: options.taskState.slug,
           specWorktreePath: options.specWorktreePath,
           codeWorktreePath: options.codeWorktreePath,
+          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
           round,
         });
 
@@ -648,6 +761,7 @@ export async function startSpecApplySubagent(
           prompt: reviewerPrompt,
           codeWorktreePath: options.codeWorktreePath,
           specWorktreePath: options.specWorktreePath,
+          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
           changeSlug: options.taskState.slug,
           specovoHome: options.specovoHome,
           projectId: options.projectConfig.id,

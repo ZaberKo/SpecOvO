@@ -146,6 +146,7 @@ export interface SpecovoPaths {
   taskWorktreeRootDir(projectId: string, slug: string): string;
   specWorktreeDir(projectId: string, slug: string): string;
   codeWorktreeDir(projectId: string, slug: string): string;
+  taskArtifactsDir(projectId: string, slug: string): string;
   chatLogDir(projectId: string): string;
   chatLogFilePath(projectId: string, dateStr: string): string;
   durableDir(projectId: string): string;
@@ -231,6 +232,12 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
       return assertPathWithinBoundary(
         homeDir,
         path.join(taskWorktreeRootDir(projectId, slug), 'code'),
+      );
+    },
+    taskArtifactsDir(projectId: string, slug: string): string {
+      return assertPathWithinBoundary(
+        homeDir,
+        path.join(taskWorktreeRootDir(projectId, slug), 'artifacts'),
       );
     },
     chatLogDir,

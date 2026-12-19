@@ -442,8 +442,10 @@ export class BwrapSandbox {
       baseBranch,
     });
 
-    // Mount Code worktree writable strictly in `post_gate_1` (and `post_gate_2_sync` when present).
-    // No extra read-only sandbox layer is imposed on `Reviewer` runs inside `Code worktree`.
+    // Mount Code worktree writable strictly in `post_gate_1` (and `post_gate_2_sync` when present),
+    // paired with the task-scoped surviving verification artifacts directory (`worktrees/<slug>/artifacts`)
+    // outside both Git trees so Reviewer screenshots/proofs survive `bwrap` teardown without target-repo pollution.
+    let taskArtifactsPath: string | undefined;
     if (codeWorktreePath) {
       await appendWritableWorktreeMounts({
         mounts,
@@ -453,6 +455,13 @@ export class BwrapSandbox {
         branchName: manager.getCodeBranchName(task.slug),
         slug: task.slug,
         baseBranch,
+      });
+      taskArtifactsPath = manager.getTaskArtifactsPath(project.id, task.slug);
+      await fs.mkdir(taskArtifactsPath, { recursive: true });
+      appendMount(mounts, args, {
+        kind: 'bind',
+        src: taskArtifactsPath,
+        dest: taskArtifactsPath,
       });
     }
 
@@ -468,6 +477,9 @@ export class BwrapSandbox {
     const allowedCwdRoots = [specWorktreePath, targetCodeRepoPath, specRepoPath, '/tmp'];
     if (codeWorktreePath) {
       allowedCwdRoots.push(codeWorktreePath);
+    }
+    if (taskArtifactsPath) {
+      allowedCwdRoots.push(taskArtifactsPath);
     }
     if (!allowedCwdRoots.some((root) => isPathEqualOrInside(effectiveCwd, root))) {
       throw new WorktreeError(

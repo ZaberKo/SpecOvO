@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   AgentRuntimeError,
@@ -402,7 +403,8 @@ export class GateWorkflowEngine {
       );
     }
     const specWorktreePath = this.requireSpecWorktree(task);
-    const round = revision?.round ?? 1;
+    const prevRound = this.lastRoundByGate.get(this.gateKey(projectId, slug, 'gate_1')) ?? 0;
+    const round = revision?.round ?? (prevRound > 0 ? prevRound + 1 : 1);
 
     const guard = await checkPreSyncSpecImmutability({
       specWorktreePath,
@@ -479,7 +481,8 @@ export class GateWorkflowEngine {
       );
     }
     const specWorktreePath = this.requireSpecWorktree(task);
-    const round = revision?.round ?? 1;
+    const prevGate2Round = this.lastRoundByGate.get(this.gateKey(projectId, slug, 'gate_2')) ?? 0;
+    const round = revision?.round ?? (prevGate2Round > 0 ? prevGate2Round + 1 : 1);
     const guard = await checkPreSyncSpecImmutability({
       specWorktreePath,
       baseBranch: project.baseBranch,
@@ -506,6 +509,7 @@ export class GateWorkflowEngine {
       proposalMarkdown: pkg.proposalMarkdown,
       reviewerReport,
       verdict,
+      artifactsDirPath: this.worktreeManager.getTaskArtifactsPath(projectId, slug),
       ...(round >= 2 ? { revisionDeltas: ensureRevisionDeltas(revision?.deltas, round) } : {}),
     });
 
@@ -541,9 +545,15 @@ export class GateWorkflowEngine {
   }): Promise<GateSubmissionResult> {
     const { project, slug, gate, round, reviewInput, verdict } = params;
     const mirror = this.getMirror(project.id);
+    let screenshotAllowedRootDir: string | undefined;
+    if (gate === 'gate_2') {
+      screenshotAllowedRootDir = this.worktreeManager.getTaskArtifactsPath(project.id, slug);
+      await fs.mkdir(screenshotAllowedRootDir, { recursive: true });
+    }
     const published = await mirror.publishReviewDocForGate({
       changeSlug: slug,
       reviewInput,
+      ...(screenshotAllowedRootDir ? { screenshotAllowedRootDir } : {}),
       allowUnlockForNextRound: true,
     });
 

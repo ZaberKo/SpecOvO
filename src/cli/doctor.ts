@@ -10,6 +10,7 @@ import {
 import type { GlobalConfig, ProjectConfig } from '../storage/schemas.js';
 import { describeError } from './errors.js';
 import { NodeHostProbe, type HostProbe } from './host-probe.js';
+import { createConfiguredModels } from './models-auth.js';
 import { assessNodeRuntime } from './node-runtime.js';
 
 export type DiagnosticStatus = 'pass' | 'warn' | 'fail' | 'skip';
@@ -50,6 +51,7 @@ export interface DoctorOptions {
   /** Downgrades Node.js 24/25 from `fail` to a non-fatal development `warn`. */
   readonly allowNode24?: boolean;
   readonly bwrapPath?: string;
+  readonly piAuthPath?: string | null;
   readonly now?: () => Date;
 }
 
@@ -523,32 +525,66 @@ function checkSchemaFiles(store: SpecovoStore, out: CheckCollector): void {
   });
 }
 
-function checkOrchestratorSecret(
+async function checkOrchestratorSecret(
+  store: SpecovoStore,
   config: GlobalConfig,
   env: NodeJS.ProcessEnv,
+  piAuthPath: string | null | undefined,
   out: CheckCollector,
-): void {
+): Promise<void> {
   const envVar = config.orchestrator.apiKeyEnvVar;
-  if (envVar === undefined) {
+  if (envVar !== undefined) {
+    const present = typeof env[envVar] === 'string' && env[envVar]!.trim().length > 0;
+    out.add({
+      id: 'secrets.orchestrator',
+      category: 'secrets',
+      title: 'Orchestrator model API key',
+      status: present ? 'pass' : 'fail',
+      message: present
+        ? `Environment variable ${envVar} is set`
+        : `Environment variable ${envVar} (orchestrator.apiKeyEnvVar) is not set`,
+      ...(present ? {} : { hint: `Export ${envVar} in the service environment before \`specovo start\`.` }),
+    });
+    return;
+  }
+
+  const models = createConfiguredModels({
+    store,
+    env,
+    ...(piAuthPath !== undefined ? { piAuthPath } : {}),
+  });
+  const providerId = config.orchestrator.provider;
+  const provider = models.getProvider(providerId);
+  if (!provider) {
     out.add({
       id: 'secrets.orchestrator',
       category: 'secrets',
       title: 'Orchestrator model API key',
       status: 'skip',
-      message: 'orchestrator.apiKeyEnvVar is not configured',
+      message: `orchestrator.apiKeyEnvVar is not configured (custom provider "${providerId}")`,
     });
     return;
   }
-  const present = typeof env[envVar] === 'string' && env[envVar]!.trim().length > 0;
+
+  const authCheck = await models.checkAuth(providerId);
+  if (authCheck) {
+    out.add({
+      id: 'secrets.orchestrator',
+      category: 'secrets',
+      title: 'Orchestrator model API key',
+      status: 'pass',
+      message: `Orchestrator provider "${providerId}" credentials resolved (${authCheck.source ?? authCheck.type})`,
+    });
+    return;
+  }
+
   out.add({
     id: 'secrets.orchestrator',
     category: 'secrets',
     title: 'Orchestrator model API key',
-    status: present ? 'pass' : 'fail',
-    message: present
-      ? `Environment variable ${envVar} is set`
-      : `Environment variable ${envVar} (orchestrator.apiKeyEnvVar) is not set`,
-    ...(present ? {} : { hint: `Export ${envVar} in the service environment before \`specovo start\`.` }),
+    status: 'warn',
+    message: `No credentials detected for Orchestrator provider "${providerId}"`,
+    hint: 'Set orchestrator.apiKeyEnvVar in config.jsonc, export the provider API key environment variable, or sign in via ~/.pi/agent/auth.json.',
   });
 }
 
@@ -942,7 +978,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     globalConfig = checkGlobalConfig(store, out);
     checkSchemaFiles(store, out);
     if (globalConfig) {
-      checkOrchestratorSecret(globalConfig, env, out);
+      await checkOrchestratorSecret(store, globalConfig, env, options.piAuthPath, out);
     }
     await checkProjects(probe, store, globalConfig, gitPath, env, out);
   } else {

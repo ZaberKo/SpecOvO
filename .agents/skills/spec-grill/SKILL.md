@@ -21,7 +21,9 @@ Act as the single entry point for new unplanned changes in this **Spec-as-Source
 Inspect the repository silently before asking anything. Never ask the user to supply facts you can verify yourself:
 
 1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) for the project mission, glossary, dependency allowlist, architectural boundaries, and capability map.
-   - **Day-0 check**: If either file still holds `(Pending foundational setup)` placeholders, prioritize foundational mission, core glossary terms, tech stack/dependency allowlist, and architectural boundaries first so downstream work never runs against an uninitialized constitution.
+   - **Day-0 vs. Existing-Codebase check**: If either file still holds `(Pending foundational setup)` placeholders:
+     - When the repository already contains existing application source code, read and follow [../spec-bootstrap/SKILL.md](../spec-bootstrap/SKILL.md) immediately to run an evidence-first repository census and Maintainer baseline interview.
+     - When the repository is empty (greenfield), prioritize foundational mission, core glossary terms, tech stack/dependency allowlist, and architectural boundaries first so downstream work never runs against an uninitialized constitution.
 2. Check `spec/grill.md` and active directories under `spec/changes/` (excluding `archive/`):
    - **Phase handoff check**:
      - If `spec/grill.md` exists with an empty `## Open Frontier` and the user is confirming those settled decisions, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately.

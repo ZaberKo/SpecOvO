@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { archiveConvergedRootGrillToChange } from '../agents/index.js';
 import { assertSafeIdentifier } from '../storage/index.js';
 import { runGit } from '../execution/index.js';
 import type { CanonicalSpecFileContent } from '../feishu/docs/index.js';
@@ -162,11 +163,22 @@ export async function commitChangePackage(
   slug: string,
   message: string,
 ): Promise<string[]> {
+  await archiveConvergedRootGrillToChange(specWorktreePath, slug);
   const changed = await listUncommittedChangePaths(specWorktreePath, slug);
-  if (changed.length === 0) {
+  const grillStatus = await runGit(specWorktreePath, [
+    'status',
+    '--porcelain',
+    '--',
+    'spec/grill.md',
+  ]);
+  const hasRootGrillChange = grillStatus.stdout.trim().length > 0;
+  if (changed.length === 0 && !hasRootGrillChange) {
     return [];
   }
-  await runGit(specWorktreePath, ['add', '-A', '--', `spec/changes/${slug}`]);
+  const pathsToStage = hasRootGrillChange
+    ? ['add', '-A', '--', `spec/changes/${slug}`, 'spec/grill.md']
+    : ['add', '-A', '--', `spec/changes/${slug}`];
+  await runGit(specWorktreePath, pathsToStage);
   const staged = await runGit(specWorktreePath, ['diff', '--cached', '--name-only']);
   if (staged.stdout.trim().length > 0) {
     await runGit(specWorktreePath, ['commit', '-m', message]);

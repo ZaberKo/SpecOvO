@@ -192,6 +192,7 @@ export interface BuildExternalCliInvocationOptions {
   readonly codeWorktreePath: string;
   readonly specWorktreePath: string;
   readonly changeSlug: string;
+  readonly artifactsDirPath?: string;
   readonly specovoHome?: string;
   readonly projectId?: string;
   readonly sessionId?: string;
@@ -238,8 +239,13 @@ export function buildExternalCliInvocation(
     );
   }
 
+  let resolvedArtifactsDir = options.artifactsDirPath
+    ? path.resolve(options.artifactsDirPath)
+    : undefined;
+
   if (options.specovoHome && options.projectId) {
     const safeProjectId = assertSafeSegment(options.projectId, 'projectId');
+    const safeChangeSlug = assertSafeSegment(options.changeSlug, 'changeSlug');
     const projectWorktreesRoot = path.join(
       path.resolve(options.specovoHome),
       'projects',
@@ -248,6 +254,19 @@ export function buildExternalCliInvocation(
     );
     assertWithinDirectoryBoundary(projectWorktreesRoot, resolvedCodeWorktree);
     assertWithinDirectoryBoundary(projectWorktreesRoot, resolvedSpecWorktree);
+    if (!resolvedArtifactsDir) {
+      resolvedArtifactsDir = path.join(projectWorktreesRoot, safeChangeSlug, 'artifacts');
+    }
+    assertWithinDirectoryBoundary(projectWorktreesRoot, resolvedArtifactsDir);
+  }
+  if (
+    resolvedArtifactsDir &&
+    (resolvedArtifactsDir === resolvedCodeWorktree || resolvedArtifactsDir === resolvedSpecWorktree)
+  ) {
+    throw new AgentRuntimeError(
+      'PATH_BOUNDARY_VIOLATION',
+      'artifactsDirPath must be isolated from codeWorktreePath and specWorktreePath',
+    );
   }
 
   const { slot, presetKey, preset } = options.resolvedSlot;
@@ -268,6 +287,7 @@ export function buildExternalCliInvocation(
       resolvedCodeWorktree,
       '--add-dir',
       resolvedSpecWorktree,
+      ...(resolvedArtifactsDir ? ['--add-dir', resolvedArtifactsDir] : []),
     );
     if (preset.model) {
       argv.push('--model', preset.model);
@@ -284,6 +304,7 @@ export function buildExternalCliInvocation(
       resolvedCodeWorktree,
       '--add-dir',
       resolvedSpecWorktree,
+      ...(resolvedArtifactsDir ? ['--add-dir', resolvedArtifactsDir] : []),
     );
     if (preset.model) {
       argv.push('--model', preset.model);
@@ -300,6 +321,7 @@ export function buildExternalCliInvocation(
       resolvedCodeWorktree,
       '--add-dir',
       resolvedSpecWorktree,
+      ...(resolvedArtifactsDir ? ['--add-dir', resolvedArtifactsDir] : []),
     );
     if (preset.model) {
       argv.push('--model', preset.model);
@@ -324,6 +346,7 @@ export function buildExternalCliInvocation(
       SPECOVO_CLI_PRESET: presetKey,
       SPECOVO_CLI_SESSION_ID: sessionId,
       SPECOVO_ACTIVE_SPEC_ROOT: path.join(resolvedSpecWorktree, 'spec'),
+      ...(resolvedArtifactsDir ? { SPECOVO_PROOF_ARTIFACTS_DIR: resolvedArtifactsDir } : {}),
     },
   };
 }

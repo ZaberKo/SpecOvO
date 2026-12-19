@@ -311,6 +311,12 @@ export class DualWorktreeManager {
     return this.paths.codeWorktreeDir(projectId, slug);
   }
 
+  public getTaskArtifactsPath(projectId: string, slug: string): string {
+    validateSafeIdentifier(projectId, 'projectId');
+    validateSafeIdentifier(slug, 'slug');
+    return this.paths.taskArtifactsDir(projectId, slug);
+  }
+
   public getSpecBranchName(slug: string): string {
     validateSafeIdentifier(slug, 'slug');
     return `specovo/spec/${slug}`;

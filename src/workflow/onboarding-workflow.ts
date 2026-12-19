@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { ProvisionedProjectWorkspace } from '../agents/index.js';
+import {
+  inspectGate1PackageReadiness,
+  readProposalDigest,
+  type ProvisionedProjectWorkspace,
+} from '../agents/index.js';
 import { isVerifiedMaintainer, type DualWorktreeManager } from '../execution/index.js';
 import { DEFAULT_PRE_INIT_BLOCK_REPLY } from '../feishu/gateway/index.js';
 import type { RoutedOrchestratorTurn } from '../feishu/types.js';
@@ -360,6 +364,9 @@ export class ProjectOnboardingWorkflow {
       .includes(INITIALIZATION_TASK_SLUG)
       ? this.store.readTaskState(project.id, INITIALIZATION_TASK_SLUG).specWorktreePath
       : undefined;
+    const proposalDigestBefore = existingSpecWorktree
+      ? await readProposalDigest(existingSpecWorktree, INITIALIZATION_TASK_SLUG)
+      : undefined;
 
     // 3. Delegate to ThreadOrchestratorManager inside a CardKit 2.0 StreamingReplyCardSession.
     const turn = await streamOrchestratorTurnInThread({
@@ -388,6 +395,35 @@ export class ProjectOnboardingWorkflow {
     // Ensure workspace was provisioned even if a custom worktreePort bypassed our callback.
     if (!this.provisionedWorkspaces.has(project.id)) {
       await this.provisionInitialWorkspace(project.id);
+    }
+
+    // Post-turn deterministic safeguard: if Orchestrator authored a complete baseline
+    // change package during this turn (with zero open questions) without calling
+    // `submit_gate1_review`, submit it for Maintainer Gate-1 approval automatically.
+    if (!turn.gate1Submitted && turn.interviewQuestionCount === 0) {
+      const initTask = this.store
+        .listTaskSlugs(project.id)
+        .includes(INITIALIZATION_TASK_SLUG)
+        ? this.store.readTaskState(project.id, INITIALIZATION_TASK_SLUG)
+        : undefined;
+      if (
+        initTask?.specWorktreePath &&
+        (initTask.stage === 'initializing' || initTask.stage === 'intake' || initTask.stage === 'paused')
+      ) {
+        const proposalDigestAfter = await readProposalDigest(
+          initTask.specWorktreePath,
+          INITIALIZATION_TASK_SLUG,
+        );
+        if (proposalDigestAfter !== undefined && proposalDigestAfter !== proposalDigestBefore) {
+          const readiness = await inspectGate1PackageReadiness(
+            initTask.specWorktreePath,
+            INITIALIZATION_TASK_SLUG,
+          );
+          if (readiness.ready) {
+            await this.submitBaselineForApproval(project.id);
+          }
+        }
+      }
     }
 
     return {

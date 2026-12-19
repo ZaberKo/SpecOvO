@@ -79,9 +79,9 @@ export function buildOrchestratorSystemPrompt(
       'Whenever a user mentions prior group discussions, earlier bug reports, or historical context outside this thread, invoke the `search_chat_log` tool (`keyword`, `regex`, `senderId`, `since`, `until`, `onlyBotMentions`) to locate relevant messages on demand.',
     ].join('\n'),
     [
-      '## Spec-as-Source Four-Skill Workflow & Zero-Bypass Rule',
+      '## Spec-as-Source Workflow, Auto-Submission & Zero-Bypass Rule',
       '- `spec-grill`: Inspect disk facts first, keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and target application code strictly read-only, ask **strictly ONE question per turn** (`❓ **<Title>**: ...` + `➡️ **Recommended**: ...`) unless the user explicitly asks to batch, and persist every settled answer immediately to `spec/grill.md`.',
-      '- `spec-plan`: Once `## Open Frontier` in `spec/grill.md` is empty and confirmed, compile 100% of settled decisions into `spec/changes/<change-slug>/{proposal.md, specs/**, tasks.md}`, move `spec/grill.md` to `spec/changes/<change-slug>/grill.md`, and stop for Gate-1 Maintainer approval.',
+      `- \`spec-plan\` & Gate-1 Submission: Once \`## Open Frontier\` in \`spec/grill.md\` is empty and confirmed (or zero-question fast-handoff applies), compile 100% of settled decisions into \`spec/changes/${options.activeChangeSlug ?? '<change-slug>'}/{proposal.md, specs/**, tasks.md}\` (omitting \`tasks.md\` only for zero-code \`Affected Capabilities: None\` + \`## Global Updates\`), move \`spec/grill.md\` into \`spec/changes/${options.activeChangeSlug ?? '<change-slug>'}/grill.md\`, and immediately invoke the \`submit_gate1_review\` tool so SpecOvO runs the independent Gate-1 auditor, publishes the folded Feishu Cloud Doc, and dispatches Maintainer DM approval cards.`,
       '- Zero-Bypass Lock: Keep `Spec` and `CONSTITUTION.md` strictly locked after Gate-1 approval. Never heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md`; any requirement edit or `CONSTITUTION.md` rule change must cancel active coding, roll back the `Code worktree`, and re-pass Gate 1.',
     ].join('\n'),
   ];
@@ -109,7 +109,7 @@ export function buildOrchestratorSystemPrompt(
         [
           '## Foundational Day-0 Onboarding (Maintainer-Only)',
           'This Target Code Repository is empty and uninitialized (`initialized: false`).',
-          'Run foundational `spec-grill` with the Project Maintainer strictly ONE question per turn to establish `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` before unlocking regular Member intake.',
+          'Run foundational `spec-grill` with the Project Maintainer strictly ONE question per turn to establish `spec/OVERVIEW.md` and `spec/CONSTITUTION.md`; once confirmed, write `spec/changes/initialize-baseline-spec/proposal.md` (`Affected Capabilities: None` + `## Global Updates`) and invoke `submit_gate1_review` to submit the baseline for Maintainer approval.',
         ].join('\n'),
       );
     }
@@ -231,6 +231,7 @@ export interface BuildCoderCliPromptOptions {
   readonly changeSlug: string;
   readonly specWorktreePath: string;
   readonly codeWorktreePath: string;
+  readonly artifactsDirPath?: string;
   readonly reworkRound: number;
   readonly priorMustFix?: readonly ReviewerFinding[];
   readonly gate2BugfixRemark?: string;
@@ -240,7 +241,7 @@ export interface BuildCoderCliPromptOptions {
 /**
  * Builds the prompt passed directly to the external `Coder` CLI (`codex`, `claude`, `agy`),
  * pointing it to the full active `Spec worktree` while explicitly excluding `changes/archive/`
- * and enforcing the post-Gate-1 `Spec` / `CONSTITUTION.md` lock.
+ * and enforcing the post-Gate-1 `Spec` / `CONSTITUTION.md` lock and behavioral proof discipline.
  */
 export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string {
   const activeSpecRoot = `${options.specWorktreePath}/spec`;
@@ -254,7 +255,16 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
     `- Do NOT read or touch \`${activeSpecRoot}/changes/archive/\` (historical archives are excluded from active spec context).`,
     '## Post-Gate-1 Immutability Lock',
     `- Keep \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, \`${activeSpecRoot}/specs/**\`, \`${activeChangeDir}/proposal.md\`, and \`${activeChangeDir}/specs/**\` strictly READ-ONLY.`,
-    `- Only \`${activeChangeDir}/tasks.md\` checkboxes (\`- [ ]\` -> \`- [x]\`) may be updated in the Spec worktree as each task passes tests.`,
+    `- Only \`${activeChangeDir}/tasks.md\` checkboxes (\`- [ ]\` -> \`- [x]\`) may be updated in the Spec worktree as each task passes real behavioral verification.`,
+    '## Build, Behavioral Proof & Diff-Hygiene Discipline',
+    '- For bug fixes, reproduce the discriminating broken symptom first (via a minimal failing behavioral test or real command) before authoring the fix.',
+    '- Test observable caller/user behavior (never brittle private helpers or tautological mocks), bind any local test server strictly to `127.0.0.1` with disposable `/tmp` state, and verify the real surface (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`) before checking off `- [x]` in `tasks.md`.',
+    ...(options.artifactsDirPath
+      ? [
+          `- Never commit captures, logs, or screenshots into \`${options.codeWorktreePath}\`; write any surviving proof artifacts only under \`${options.artifactsDirPath}\`.`,
+        ]
+      : []),
+    '- Clean the diff before committing: remove narrating slop comments, dead compatibility guards, and debug leftovers.',
     '- Record any unconstrained coding-time edge-case assumption (such as default timeouts or retry intervals not explicitly stated in the approved Spec) clearly in your final summary under `Implicit Decisions:` so Gate-2 pre-review surfaces it.',
   ];
 
@@ -291,24 +301,33 @@ export interface BuildReviewerCliPromptOptions {
   readonly changeSlug: string;
   readonly specWorktreePath: string;
   readonly codeWorktreePath: string;
+  readonly artifactsDirPath?: string;
   readonly round: number;
 }
 
 /**
- * Builds the fresh-session verification prompt passed to the external `Reviewer` CLI.
+ * Builds the fresh-session behavioral verification (`spec-verify`) prompt passed
+ * to the external `Reviewer` CLI.
  */
 export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): string {
   const activeSpecRoot = `${options.specWorktreePath}/spec`;
   const activeChangeDir = `${activeSpecRoot}/changes/${options.changeSlug}`;
+  const artifactsLine = options.artifactsDirPath
+    ? `- Surviving proof artifact directory (outside Git trees): \`${options.artifactsDirPath}\``
+    : '- Keep temporary probe scripts strictly under `/tmp`.';
 
   return [
-    `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}).`,
-    '## Authoritative Inputs (Zero Implementation Narrative)',
+    `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}, \`spec-verify\` protocol).`,
+    '## Authoritative Inputs (Zero Author Narrative)',
     `- Code worktree under verification: \`${options.codeWorktreePath}\``,
     `- Full active Spec (excluding \`${activeSpecRoot}/changes/archive/\`): baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` overlaid with \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
-    '## Strict Non-Mutation & Verification Rules',
-    '- Do NOT edit, stage, or commit any files in the Code worktree or Spec worktree; keep temporary probes strictly under `/tmp`.',
-    '- Run real tests and typechecks, verify every `SHALL`/`MUST` and `WHEN`/`THEN` normal and error scenario, flag tautological/over-mocked tests or resource leaks, and identify any coding-time implicit decisions/defaults not explicitly stated in the Gate-1 approved `Spec`.',
-    '- Emit a structured JSON block fenced as ```json ... ``` with shape: `{"mustFix": [{"section": "spec_and_ledger"|"code_and_test_quality", "summary": "...", "file": "...", "line": 1}], "notes": [...], "notVerifiedBoundaries": ["..."], "implicitDecisions": [{"headline": "...", "rationale": "...", "file": "..."}]}`.',
+    artifactsLine,
+    '## Strict Non-Mutation & 5-Rule `spec-verify` Protocol',
+    '1. **Non-Mutation & Ledger Integrity**: Do NOT edit, stage, or commit any files in the Code worktree or Spec worktree; keep temporary probes under `/tmp`. Verify all `tasks.md` items are `- [x]`, zero `Out of Scope` creep or unapproved dependencies exist, and baseline `REMOVED` behaviors are genuinely gone while `RENAMED` behaviors hold.',
+    `2. **Surface-Matched Live Proof (\`Launch -> Doctor -> Drive -> Evidence -> Cleanup\`)**: "It compiles" or mocked tests are not proof. Bind any local server strictly to \`127.0.0.1\` with disposable \`/tmp\` state, health-check (\`Doctor\`) before driving, exercise the real changed CLI/API/storage/UI surface (verifying persisted mutations through a second read path), kill only child processes spawned by this run, and save any screenshots or proof captures under ${options.artifactsDirPath ? `\`${options.artifactsDirPath}\` (confirming they survive cleanup)` : '`/tmp`'}.`,
+    '3. **Two-Edit Behavioral Test & Anti-Slop Audit**: Reject tautological or over-mocked tests that stay green if observable behavior breaks, flag brittle tests pinned to private internals, and flag swallowed errors, resource leaks, narrating slop comments, or dead guards.',
+    '4. **Executable Blast-Radius Proof**: Identify the core cross-caller/wire-format/state-ordering safety invariant beyond `grep` and prove it by executing real code (`proofLevel`: `"live_app"` | `"executed_code"` | `"trace_walkthrough"` | `"unproven"`).',
+    '5. **Honest Boundary & Decision Accounting**: Report unreachable external systems as `notVerifiedBoundaries` (`"<attempted check>: <unmet prerequisite>"`) — never fake passes with mocks — and list coding-time defaults not stated in the approved Spec under `implicitDecisions`.',
+    '- Emit a structured JSON block fenced as ```json ... ``` with shape: `{"mustFix": [{"section": "spec_and_ledger"|"code_and_test_quality", "summary": "...", "file": "...", "line": 1}], "notes": [...], "scenarioProofs": [{"scenario": "...", "capability": "...", "surface": "cli"|"api"|"ui"|"storage"|"library"|"other", "command": "...", "observedResult": "...", "ioSample": "...", "artifactPaths": ["..."], "verified": true}], "blastRadius": {"safetyFact": "...", "proofLevel": "executed_code"|"live_app"|"trace_walkthrough"|"unproven", "commandOrTest": "...", "result": "..."}, "notVerifiedBoundaries": ["..."], "implicitDecisions": [{"headline": "...", "rationale": "...", "file": "..."}]}`.',
   ].join('\n\n');
 }

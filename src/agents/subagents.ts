@@ -530,6 +530,15 @@ function inspectDeterministicArtifactFindings(artifacts: PreApprovalAuditArtifac
         rationale: `Reviewer marked external boundary as Not verified: ${boundary}`,
       });
     });
+
+    if (artifacts.reviewerReport.blastRadius?.proofLevel === 'unproven') {
+      checklistItems.push({
+        id: 'gate2-unproven-blast-radius',
+        category: 'not_verified_boundary',
+        headline: `Confirm unproven blast-radius safety invariant: ${artifacts.reviewerReport.blastRadius.safetyFact}`,
+        rationale: `Reviewer could not prove blast-radius safety invariant by executing code: ${artifacts.reviewerReport.blastRadius.result}`,
+      });
+    }
   }
 
   return { blockingReasons, checklistItems };

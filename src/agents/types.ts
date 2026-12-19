@@ -306,6 +306,10 @@ export interface LegacyRepoModuleSummary {
   readonly modules: readonly string[];
   readonly detectedStack: readonly string[];
   readonly entrypoints: readonly string[];
+  readonly candidateCapabilities?: readonly string[];
+  readonly verificationCommands?: readonly string[];
+  readonly competingDependencies?: readonly string[];
+  readonly ambiguitySignals?: readonly string[];
 }
 
 export interface LegacySpecBootstrapTurnInput {
@@ -325,8 +329,8 @@ export interface LegacySpecBootstrapTurnResult {
 }
 
 /**
- * Pluggable Legacy Spec Bootstrap Skill hook for pre-existing codebases
- * (internal codebase-analysis prompt mechanics authored separately per proposal Out of Scope).
+ * Legacy Spec Bootstrap Skill (`spec-bootstrap`) contract for pre-existing codebases.
+ * SpecOvO ships `DefaultLegacySpecBootstrapSkill` by default and accepts custom overrides.
  */
 export interface LegacySpecBootstrapSkillHook {
   probeRepository(
@@ -354,6 +358,32 @@ export interface CodingImplicitDecision {
   readonly file?: string;
 }
 
+export type VerificationSurface = 'cli' | 'api' | 'ui' | 'storage' | 'library' | 'other';
+
+export interface VerifiedScenarioProof {
+  readonly scenario: string;
+  readonly capability?: string;
+  readonly surface: VerificationSurface;
+  readonly command?: string;
+  readonly observedResult: string;
+  readonly ioSample?: string;
+  readonly artifactPaths?: readonly string[];
+  readonly verified: boolean;
+}
+
+export type BlastRadiusProofLevel =
+  | 'live_app'
+  | 'executed_code'
+  | 'trace_walkthrough'
+  | 'unproven';
+
+export interface BlastRadiusProof {
+  readonly safetyFact: string;
+  readonly proofLevel: BlastRadiusProofLevel;
+  readonly commandOrTest?: string;
+  readonly result: string;
+}
+
 export interface ReviewerRunReport {
   readonly sessionId: string;
   readonly presetKey: string;
@@ -364,6 +394,8 @@ export interface ReviewerRunReport {
   readonly notes: readonly ReviewerFinding[];
   readonly notVerifiedBoundaries: readonly string[];
   readonly implicitDecisions: readonly CodingImplicitDecision[];
+  readonly scenarioProofs?: readonly VerifiedScenarioProof[];
+  readonly blastRadius?: BlastRadiusProof;
   readonly rawOutput: string;
 }
 

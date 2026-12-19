@@ -2,6 +2,8 @@ import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import {
   ThreadOrchestratorManager,
+  inspectGate1PackageReadiness,
+  readProposalDigest,
   type ChatLogSearchPort,
   type LegacySpecBootstrapSkillHook,
   type SandboxedBashExecutor,
@@ -20,7 +22,10 @@ import type {
 } from '../feishu/types.js';
 import type { SpecovoStore, TaskState } from '../storage/index.js';
 import { GateWorkflowEngine } from './gate-workflow.js';
-import { ProjectOnboardingWorkflow } from './onboarding-workflow.js';
+import {
+  INITIALIZATION_TASK_SLUG,
+  ProjectOnboardingWorkflow,
+} from './onboarding-workflow.js';
 import {
   streamOrchestratorTurnInThread,
   type ThreadAliasRegistrar,
@@ -215,6 +220,19 @@ export function createSpecovoWorkflowRuntime(
     ...(options.logger ? { logger: options.logger } : {}),
   });
 
+  orchestrator.setGate1ReviewSubmitter(async ({ projectId, changeSlug }) => {
+    const project = options.store.readProjectConfig(projectId);
+    const submitted =
+      !project.initialized && changeSlug === INITIALIZATION_TASK_SLUG
+        ? await onboarding.submitBaselineForApproval(projectId)
+        : await gate.submitGate1ForReview(projectId, changeSlug);
+    return {
+      reviewDocUrl: submitted.reviewDocUrl,
+      riskTier: submitted.riskTier,
+      round: submitted.round,
+    };
+  });
+
   const handleRoutedTurn = async (turn: RoutedOrchestratorTurn): Promise<void> => {
     const project = options.store.readProjectConfig(turn.projectId);
     if (!project.initialized || turn.isInitialization) {
@@ -240,6 +258,9 @@ export function createSpecovoWorkflowRuntime(
     }
 
     const wasBlockedBeforeTurn = task.stage === 'blocked';
+    const proposalDigestBefore = task.specWorktreePath
+      ? await readProposalDigest(task.specWorktreePath, task.slug)
+      : undefined;
     const effectiveMessageText = wasBlockedBeforeTurn
       ? `[System Notice: Task "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
       : turn.text;
@@ -305,6 +326,32 @@ export function createSpecovoWorkflowRuntime(
 
     if (wasBlockedBeforeTurn) {
       await gate.tryContextualThreadRetry(project.id, task.slug, turn.senderId, turn.text);
+      return;
+    }
+
+    // Post-turn deterministic safeguard: if Orchestrator authored or updated a valid,
+    // converged change package during this turn (with zero open questions) without invoking
+    // `submit_gate1_review`, automatically submit Gate 1 for Maintainer review.
+    if (!result.gate1Submitted && result.interviewQuestionCount === 0) {
+      const latestTask = options.store.readTaskState(project.id, task.slug);
+      if (
+        latestTask.specWorktreePath &&
+        (latestTask.stage === 'intake' || latestTask.stage === 'paused')
+      ) {
+        const proposalDigestAfter = await readProposalDigest(
+          latestTask.specWorktreePath,
+          latestTask.slug,
+        );
+        if (proposalDigestAfter !== undefined && proposalDigestAfter !== proposalDigestBefore) {
+          const readiness = await inspectGate1PackageReadiness(
+            latestTask.specWorktreePath,
+            latestTask.slug,
+          );
+          if (readiness.ready) {
+            await gate.submitGate1ForReview(project.id, latestTask.slug);
+          }
+        }
+      }
     }
   };
 

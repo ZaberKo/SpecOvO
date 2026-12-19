@@ -1,4 +1,5 @@
 export * from './errors.js';
+export * from './models-auth.js';
 export * from './host-probe.js';
 export * from './node-runtime.js';
 export * from './runtime-files.js';

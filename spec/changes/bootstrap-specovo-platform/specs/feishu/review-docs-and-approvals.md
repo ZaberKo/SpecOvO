@@ -9,7 +9,7 @@ Owns per-project Feishu Cloud Docs (`docx`) 1:1 directory mirroring of the Git `
 - **1:1 `spec/` Cloud Docs Tree**: Per-project Cloud Docs root folder mirroring `OVERVIEW`, `CONSTITUTION`, `specs/<domain>/<capability>`, and `changes/<change-slug>/` (moved to `changes/archive/<YYYY-MM-DD>-<change-slug>/` upon Gate-2 merge).
 - **Gate Deliverables**:
   - *Gate 1 (Pre-Coding)*: Unified single-page `Spec` review Cloud Doc inlining `proposal.md` (`Why`, `Out of Scope`, `Global Updates`) and all delta `specs/**` clauses while keeping underlying Git `.md` files strictly canonical.
-  - *Gate 2 (Pre-Merge Final Acceptance)*: Unified single-page verification report Cloud Doc generated from `Reviewer` output, inlining scenario verification proofs, input/output samples, any coding-time implicit decisions/unverified boundaries, and uploaded screenshots produced by project test runs (zero hosted preview server).
+  - *Gate 2 (Pre-Merge Final Acceptance)*: Unified single-page verification report Cloud Doc generated from `Reviewer` (`spec-verify`) output, inlining per-scenario behavioral verification proofs, executable blast-radius safety proofs, input/output samples, any coding-time implicit decisions/unverified boundaries, and surviving screenshots captured under `projects/<id>/worktrees/<slug>/artifacts/` (zero hosted preview server and zero target-repo file pollution).
 - **3 Anti-Rubber-Stamp Risk Tiers** (assigned strictly by the independent pre-review `Subagent`):
   - `🟢 Routine`: Direct one-tap approval allowed.
   - `🟡 Decision / Risk Confirmation Required`: Explicit per-decision checkbox sign-off mandatory before approval.

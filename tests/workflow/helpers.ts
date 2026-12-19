@@ -65,6 +65,12 @@ export interface FakeFeishuEnvironment {
     isWhole: boolean;
   }>;
   readonly solvedCommentIds: Array<{ fileToken: string; commentId: string }>;
+  readonly uploadedMedia: Array<{
+    fileToken: string;
+    fileName: string;
+    parentNode: string;
+    size: number;
+  }>;
   seedDocComments(fileToken: string, comments: StoredFakeComment[]): void;
   extractDocPlainText(docId: string): string;
 }
@@ -93,6 +99,13 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     isWhole: boolean;
   }> = [];
   const solvedCommentIds: Array<{ fileToken: string; commentId: string }> = [];
+  const uploadedMedia: Array<{
+    fileToken: string;
+    fileName: string;
+    parentNode: string;
+    size: number;
+  }> = [];
+  let mediaSeq = 0;
 
   const client = {
     cardkit: {
@@ -208,9 +221,6 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
           return { code: 0, data: { task_id: 'move_ok' } };
         },
       },
-      media: {
-        uploadAll: async () => ({ file_token: `img_${++docSeq}` }),
-      },
       fileComment: {
         patch: async (payload: {
           path: { file_token: string; comment_id: string };
@@ -253,6 +263,26 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
           };
         },
       },
+      media: {
+        uploadAll: async (payload: {
+          data: {
+            file_name: string;
+            parent_type: string;
+            parent_node: string;
+            size: number;
+            file: Buffer;
+          };
+        }) => {
+          const fileToken = `img_tok_${++mediaSeq}`;
+          uploadedMedia.push({
+            fileToken,
+            fileName: payload.data.file_name,
+            parentNode: payload.data.parent_node,
+            size: payload.data.size,
+          });
+          return { file_token: fileToken };
+        },
+      },
     },
     docx: {
       document: {
@@ -277,7 +307,20 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
             .map((b) => b.block_id);
           return { code: 0, data: { block: { children } } };
         },
-        patch: async () => ({ code: 0, data: {} }),
+        patch: async (payload: {
+          path: { document_id: string; block_id: string };
+          data?: { replace_image?: { token?: string } };
+        }) => {
+          const doc = docs.get(payload.path.document_id);
+          const token = payload.data?.replace_image?.token;
+          if (doc && token) {
+            const target = doc.blocks.find((b) => b.block_id === payload.path.block_id);
+            if (target?.image) {
+              target.image.token = token;
+            }
+          }
+          return { code: 0, data: {} };
+        },
       },
       documentBlockChildren: {
         batchDelete: async (payload: { path: { document_id: string } }) => {
@@ -379,6 +422,7 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     commentsByDoc,
     postedCommentReplies,
     solvedCommentIds,
+    uploadedMedia,
     seedDocComments(fileToken, comments) {
       commentsByDoc.set(
         fileToken,

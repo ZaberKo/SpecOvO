@@ -584,4 +584,184 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       expect(content).not.toMatch(/\bWorker\b/);
     }
   });
+
+  it('auto-triggers Gate-1 review from live Feishu chat via submit_gate1_review (with in-turn self-correction) and post-turn readiness safeguard', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'live-chat-proj',
+      baseBranch: 'main',
+      initialized: true,
+      maintainers: ['ou_maint_live'],
+      members: ['ou_member_live'],
+    });
+
+    const slug1 = deriveTaskSlugFromPrompt('Add CSV webhook export', 'omt_live_1', new Set());
+    const slug2 = deriveTaskSlugFromPrompt('Add audit timestamp column', 'omt_live_2', new Set([slug1]));
+
+    sb.fauxOrch.setResponses([
+      // Thread 1, Turn 1: writes converged grill.md + proposal.md + delta spec, omits tasks.md, and calls submit_gate1_review
+      fauxAssistantMessage([
+        fauxToolCall('write', {
+          path: 'spec/grill.md',
+          content: [
+            '## Seed Intent',
+            'Add CSV webhook export.',
+            '',
+            '## Settled Decisions',
+            '- Emit UTF-8 CSV rows.',
+            '',
+            '## Open Frontier',
+            '- None',
+            '',
+          ].join('\n'),
+        }),
+        fauxToolCall('write', {
+          path: `spec/changes/${slug1}/proposal.md`,
+          content: [
+            '# Change Proposal: Add CSV Webhook Export',
+            '',
+            '## Why',
+            'Deliver webhook export payloads in UTF-8 CSV.',
+            '',
+            '## Affected Capabilities',
+            '- `webhooks/export.md` (new)',
+            '',
+            '## Out of Scope',
+            '- Binary Excel formats',
+            '',
+          ].join('\n'),
+        }),
+        fauxToolCall('write', {
+          path: `spec/changes/${slug1}/specs/webhooks/export.md`,
+          content: [
+            '# Webhook CSV Export',
+            '',
+            '## Purpose & Scope',
+            'Formats webhook export rows.',
+            '',
+            '## Requirements & Scenarios',
+            '',
+            '### UTF-8 CSV Payload',
+            'Webhook export SHALL emit UTF-8 CSV lines.',
+            '',
+          ].join('\n'),
+        }),
+        fauxToolCall('submit_gate1_review', {}),
+      ], { stopReason: 'toolUse' }),
+      // Thread 1, Turn 1 continuation after tool reports missing tasks.md -> writes tasks.md and resubmits!
+      fauxAssistantMessage([
+        fauxToolCall('write', {
+          path: `spec/changes/${slug1}/tasks.md`,
+          content: '- [ ] 1.1 Implement UTF-8 CSV webhook formatter\n',
+        }),
+        fauxToolCall('submit_gate1_review', { summary: 'Add UTF-8 CSV webhook export.' }),
+      ], { stopReason: 'toolUse' }),
+      fauxAssistantMessage(
+        'Compiled the CSV webhook export Spec package and submitted it for Gate-1 Maintainer approval.',
+      ),
+      // Thread 2, Turn 1: writes complete valid change package via `write` tools and replies with 0 questions WITHOUT calling submit_gate1_review
+      fauxAssistantMessage([
+        fauxToolCall('write', {
+          path: `spec/changes/${slug2}/proposal.md`,
+          content: [
+            '# Change Proposal: Add Audit Timestamp Column',
+            '',
+            '## Why',
+            'Include ISO-8601 audit timestamps on exported rows.',
+            '',
+            '## Affected Capabilities',
+            '- `audit/timestamps.md` (new)',
+            '',
+            '## Out of Scope',
+            '- Historical backfill',
+            '',
+          ].join('\n'),
+        }),
+        fauxToolCall('write', {
+          path: `spec/changes/${slug2}/specs/audit/timestamps.md`,
+          content: [
+            '# Audit Timestamps',
+            '',
+            '## Purpose & Scope',
+            'Appends ISO-8601 timestamps.',
+            '',
+            '## Requirements & Scenarios',
+            '',
+            '### ISO-8601 Timestamp Column',
+            'Every audit row MUST include an ISO-8601 UTC timestamp.',
+            '',
+          ].join('\n'),
+        }),
+        fauxToolCall('write', {
+          path: `spec/changes/${slug2}/tasks.md`,
+          content: '- [ ] 1.1 Append ISO-8601 UTC timestamp column\n',
+        }),
+      ], { stopReason: 'toolUse' }),
+      fauxAssistantMessage(
+        'Compiled the audit timestamp plan and submitted it for Maintainer review.',
+      ),
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      provisioner: sb.provisioner,
+      models: sb.models,
+      auditorModel: sb.auditorModel,
+    });
+
+    try {
+      // Thread 1: explicit `submit_gate1_review` tool (self-correcting missing tasks.md in-turn)
+      await runtime.handleRoutedTurn({
+        projectId: 'live-chat-proj',
+        chatId: 'oc_live_group',
+        threadId: 'omt_live_1',
+        rootMessageId: 'om_live_root_1',
+        messageId: 'om_live_root_1',
+        senderId: 'ou_member_live',
+        senderName: 'Member Live',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'Add CSV webhook export',
+        rawText: '@Bot Add CSV webhook export',
+        timestamp: new Date().toISOString(),
+      });
+
+      const task1 = sb.store.readTaskState('live-chat-proj', slug1);
+      expect(task1.stage).toBe('plan_review');
+      expect(task1.gate1DocToken).toBeTruthy();
+      expect(task1.approvalState.gate1?.dmCardMessageIds?.ou_maint_live).toBeTruthy();
+      // Converged `spec/grill.md` was moved into `spec/changes/<slug1>/grill.md`
+      await expect(fs.access(path.join(task1.specWorktreePath!, 'spec', 'grill.md'))).rejects.toThrow();
+      const archivedGrill = await fs.readFile(
+        path.join(task1.specWorktreePath!, 'spec', 'changes', slug1, 'grill.md'),
+        'utf8',
+      );
+      expect(archivedGrill).toContain('Add CSV webhook export.');
+
+      // Thread 2: deterministic post-turn safeguard when complete plan was written with 0 open questions
+      await runtime.handleRoutedTurn({
+        projectId: 'live-chat-proj',
+        chatId: 'oc_live_group',
+        threadId: 'omt_live_2',
+        rootMessageId: 'om_live_root_2',
+        messageId: 'om_live_root_2',
+        senderId: 'ou_member_live',
+        senderName: 'Member Live',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'Add audit timestamp column',
+        rawText: '@Bot Add audit timestamp column',
+        timestamp: new Date().toISOString(),
+      });
+
+      const task2 = sb.store.readTaskState('live-chat-proj', slug2);
+      expect(task2.stage).toBe('plan_review');
+      expect(task2.gate1DocToken).toBeTruthy();
+      expect(task2.approvalState.gate1?.dmCardMessageIds?.ou_maint_live).toBeTruthy();
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });

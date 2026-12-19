@@ -31,6 +31,11 @@ import {
   createUnifiedBwrapBashTool,
 } from './durable-env.js';
 import {
+  archiveConvergedRootGrillToChange,
+  inspectGate1PackageReadiness,
+} from './gate1-readiness.js';
+import { createDefaultLegacySpecBootstrapSkill } from './legacy-bootstrap-skill.js';
+import {
   buildOrchestratorSystemPrompt,
   countInterviewQuestions,
   inspectConclusionFirstReply,
@@ -59,6 +64,10 @@ export type LegacyRepoModuleSummaryJson = {
   modules: string[];
   detectedStack: string[];
   entrypoints: string[];
+  candidateCapabilities?: string[];
+  verificationCommands?: string[];
+  competingDependencies?: string[];
+  ambiguitySignals?: string[];
 };
 
 export type DurableThreadWorkflowState = {
@@ -106,6 +115,16 @@ function toJsonProbeSummary(summary: LegacyRepoModuleSummary): LegacyRepoModuleS
     modules: [...summary.modules],
     detectedStack: [...summary.detectedStack],
     entrypoints: [...summary.entrypoints],
+    ...(summary.candidateCapabilities
+      ? { candidateCapabilities: [...summary.candidateCapabilities] }
+      : {}),
+    ...(summary.verificationCommands
+      ? { verificationCommands: [...summary.verificationCommands] }
+      : {}),
+    ...(summary.competingDependencies
+      ? { competingDependencies: [...summary.competingDependencies] }
+      : {}),
+    ...(summary.ambiguitySignals ? { ambiguitySignals: [...summary.ambiguitySignals] } : {}),
   };
 }
 
@@ -147,9 +166,28 @@ interface ActiveOrchestratorSession {
   currentChangeSlug?: string;
   currentTargetRepoPath: string;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
+  turnSubmittedGate1: boolean;
   lastActiveAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
 }
+
+export interface Gate1ReviewToolSubmissionInput {
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly changeSlug: string;
+  readonly specWorktreePath: string;
+  readonly summary?: string;
+}
+
+export interface Gate1ReviewToolSubmissionOutcome {
+  readonly reviewDocUrl?: string;
+  readonly riskTier?: 'green' | 'yellow' | 'red';
+  readonly round?: number;
+}
+
+export type Gate1ReviewSubmitter = (
+  input: Gate1ReviewToolSubmissionInput,
+) => Promise<Gate1ReviewToolSubmissionOutcome>;
 
 export interface ThreadOrchestratorManagerOptions {
   readonly specovoHome: string;
@@ -159,6 +197,7 @@ export interface ThreadOrchestratorManagerOptions {
   readonly bashExecutor: SandboxedBashExecutor;
   readonly worktreePort: WorktreeLifecyclePort;
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
+  readonly onSubmitGate1Review?: Gate1ReviewSubmitter;
   readonly idleHibernationMs?: number;
   readonly includeRecentBotInvocations?: boolean;
   readonly maxRecentBotInvocations?: number;
@@ -195,6 +234,7 @@ export interface OrchestratorTurnResult {
   readonly conclusionFirst: ConclusionFirstInspection;
   readonly interviewQuestionCount: number;
   readonly chatLogQueriesExecuted: readonly ChatLogSearchQuery[];
+  readonly gate1Submitted?: boolean;
   readonly workflowState?: Readonly<DurableThreadWorkflowState>;
 }
 
@@ -227,10 +267,19 @@ export class ThreadOrchestratorManager {
   private readonly backgroundRuns = new Map<string, SpecApplyExecutionHandle>();
   private readonly hibernatedThreads = new Set<string>();
   private readonly nowFn: () => number;
+  private readonly legacyBootstrapSkill: LegacySpecBootstrapSkillHook;
+  private gate1Submitter?: Gate1ReviewSubmitter;
 
   public constructor(options: ThreadOrchestratorManagerOptions) {
     this.options = options;
     this.nowFn = options.now ?? Date.now;
+    this.legacyBootstrapSkill =
+      options.legacyBootstrapSkill ?? createDefaultLegacySpecBootstrapSkill();
+    this.gate1Submitter = options.onSubmitGate1Review;
+  }
+
+  public setGate1ReviewSubmitter(submitter: Gate1ReviewSubmitter | undefined): void {
+    this.gate1Submitter = submitter;
   }
 
   private sessionKey(projectId: string, threadId: string): string {
@@ -433,6 +482,7 @@ export class ThreadOrchestratorManager {
       const sessionBox: { ref?: ActiveOrchestratorSession } = {};
       const optionsRef = this.options;
       const modelRefFn = (): ModelRef => this.resolveOrchestratorModelRef();
+      const getGate1Submitter = (): Gate1ReviewSubmitter | undefined => this.gate1Submitter;
 
       const searchChatLogTool = createSearchChatLogTool(
         this.options.chatLogPort,
@@ -510,6 +560,115 @@ export class ThreadOrchestratorManager {
         },
       });
 
+      const submitGate1ReviewTool = defineTool({
+        name: 'submit_gate1_review',
+        description:
+          'Validate the authored Spec change package under spec/changes/<slug>/, archive converged spec/grill.md, run the independent Gate-1 pre-approval auditor, publish the single-page folded Feishu review Cloud Doc, and dispatch Maintainer DM approval cards.',
+        parameters: Type.Object(
+          {
+            slug: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description:
+                  'Target change slug under spec/changes/<slug>/ (defaults to the active thread change slug).',
+              }),
+            ),
+            summary: Type.Optional(
+              Type.String({
+                description: 'Optional 1-sentence summary of the submitted change package.',
+              }),
+            ),
+          },
+          { additionalProperties: false },
+        ),
+        replay: 'safe',
+        async execute(rawArgs) {
+          const parsedArgs = rawArgs as { slug?: string; summary?: string };
+          const active = sessionBox.ref;
+          if (!active) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: 'Cannot submit Gate-1 review: Orchestrator session is not initialized.',
+                },
+              ],
+            };
+          }
+          if (active.currentSandboxStage !== 'pre_gate_1') {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: `Cannot submit Gate-1 review while task is in sandbox stage "${active.currentSandboxStage}".`,
+                },
+              ],
+            };
+          }
+          const targetSlug = (parsedArgs.slug?.trim() || active.currentChangeSlug || '').trim();
+          const specWorktree = active.currentSpecWorktreePath;
+          if (!targetSlug || !specWorktree) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: 'Cannot submit Gate-1 review: active changeSlug or Spec worktree path is not available.',
+                },
+              ],
+            };
+          }
+
+          await active.currentOnToolStep?.(`Validating change package "${targetSlug}" for Gate-1 review...`);
+          const readiness = await inspectGate1PackageReadiness(specWorktree, targetSlug);
+          if (!readiness.ready) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: `Gate-1 submission blocked: ${readiness.reason ?? 'incomplete change package'} Complete the required files under spec/changes/${targetSlug}/ and call submit_gate1_review again.`,
+                },
+              ],
+            };
+          }
+
+          await archiveConvergedRootGrillToChange(specWorktree, targetSlug);
+          const submitter = getGate1Submitter();
+          if (!submitter) {
+            active.turnSubmittedGate1 = true;
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: `Validated change package "${targetSlug}" for Gate-1 review.`,
+                },
+              ],
+            };
+          }
+
+          await active.currentOnToolStep?.(
+            `Running Gate-1 pre-review auditor & publishing review Cloud Doc for "${targetSlug}"...`,
+          );
+          const submitted = await submitter({
+            projectId: projectConfig.id,
+            threadId,
+            changeSlug: targetSlug,
+            specWorktreePath: specWorktree,
+            ...(parsedArgs.summary ? { summary: parsedArgs.summary } : {}),
+          });
+          active.turnSubmittedGate1 = true;
+          const docNote = submitted.reviewDocUrl ? ` Review Doc: ${submitted.reviewDocUrl}` : '';
+          const tierNote = submitted.riskTier ? ` (tier=${submitted.riskTier}, round=${submitted.round ?? 1})` : '';
+          return {
+            output: [
+              {
+                type: 'text',
+                text: `Submitted "${targetSlug}" for Gate-1 Maintainer approval${tierNote}.${docNote}`,
+              },
+            ],
+          };
+        },
+      });
+
       const OrchestratorExtension = defineExtension({
         name: 'specovo-orchestrator',
         sections: [
@@ -526,6 +685,7 @@ export class ThreadOrchestratorManager {
           createEditTool(),
           unifiedBashTool,
           delegateResearchTool,
+          submitGate1ReviewTool,
         ],
       });
 
@@ -604,6 +764,7 @@ export class ThreadOrchestratorManager {
           codeWorktreePath ?? existingDoc?.codeWorktreePath ?? undefined,
         currentChangeSlug: changeSlug ?? existingDoc?.changeSlug ?? undefined,
         currentTargetRepoPath: projectConfig.repoPath,
+        turnSubmittedGate1: false,
         lastActiveAt: this.nowFn(),
       };
 
@@ -661,6 +822,7 @@ export class ThreadOrchestratorManager {
       input.changeSlug,
     );
     session.currentOnToolStep = input.onToolStep;
+    session.turnSubmittedGate1 = false;
 
     try {
       const priorQueriesLen = session.searchQueries.length;
@@ -741,21 +903,13 @@ export class ThreadOrchestratorManager {
         onboardingMode = 'empty_repo_grill';
       } else {
         onboardingMode = 'legacy_bootstrap';
-        if (this.options.legacyBootstrapSkill) {
-          await session.currentOnToolStep?.('Probing pre-existing repository modules...');
-          const probed = await this.options.legacyBootstrapSkill.probeRepository(
-            projectConfig.repoPath,
-            this.options.bashExecutor,
-            projectConfig.id,
-          );
-          legacyProbeSummary = toJsonProbeSummary(probed);
-        } else {
-          legacyProbeSummary = {
-            modules: [],
-            detectedStack: [],
-            entrypoints: [],
-          };
-        }
+        await session.currentOnToolStep?.('Probing pre-existing repository modules...');
+        const probed = await this.legacyBootstrapSkill.probeRepository(
+          projectConfig.repoPath,
+          this.options.bashExecutor,
+          projectConfig.id,
+        );
+        legacyProbeSummary = toJsonProbeSummary(probed);
       }
     }
 
@@ -803,10 +957,10 @@ export class ThreadOrchestratorManager {
     if (
       !projectConfig.initialized &&
       onboardingMode === 'legacy_bootstrap' &&
-      this.options.legacyBootstrapSkill?.handleInterviewTurn &&
+      this.legacyBootstrapSkill.handleInterviewTurn &&
       legacyProbeSummary !== null
     ) {
-      const hookTurn = await this.options.legacyBootstrapSkill.handleInterviewTurn({
+      const hookTurn = await this.legacyBootstrapSkill.handleInterviewTurn({
         projectId: projectConfig.id,
         threadId,
         maintainerId: senderId,
@@ -877,8 +1031,8 @@ export class ThreadOrchestratorManager {
     const legacyCustomSection =
       onboardingMode === 'legacy_bootstrap' &&
       legacyProbeSummary !== null &&
-      this.options.legacyBootstrapSkill?.buildSystemPromptSection
-        ? this.options.legacyBootstrapSkill.buildSystemPromptSection(legacyProbeSummary)
+      this.legacyBootstrapSkill.buildSystemPromptSection
+        ? this.legacyBootstrapSkill.buildSystemPromptSection(legacyProbeSummary)
         : undefined;
 
     session.currentSystemPrompt = buildOrchestratorSystemPrompt({
@@ -967,6 +1121,7 @@ export class ThreadOrchestratorManager {
         conclusionFirst: inspectConclusionFirstReply(replyText),
         interviewQuestionCount: countInterviewQuestions(replyText),
         chatLogQueriesExecuted: turnSearchQueries,
+        gate1Submitted: session.turnSubmittedGate1,
         workflowState: latestWorkflow,
       };
     } finally {

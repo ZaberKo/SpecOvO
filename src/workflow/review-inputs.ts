@@ -1,18 +1,99 @@
-import type {
-  AuditChecklistItem,
-  PreApprovalAuditVerdict,
-  ReviewerRunReport,
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  assertWithinDirectoryBoundary,
+  type AuditChecklistItem,
+  type PreApprovalAuditVerdict,
+  type ReviewerRunReport,
+  type VerifiedScenarioProof,
 } from '../agents/index.js';
 import type {
   FlaggedDecisionCategory,
   FlaggedDecisionItem,
 } from '../feishu/cards/index.js';
 import type {
+  Gate2ScreenshotInput,
   ReviewDecisionItem,
   RevisionDeltaEntry,
   SinglePageReviewDocInput,
 } from '../feishu/docs/index.js';
 import { extractBulletItems, extractH2Section } from './change-package.js';
+
+const SCREENSHOT_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+
+function resolveVerifiedScreenshots(
+  artifactPaths: readonly string[] | undefined,
+  artifactsDirPath: string | undefined,
+  scenarioLabel: string,
+): Gate2ScreenshotInput[] | undefined {
+  if (!artifactPaths || artifactPaths.length === 0 || !artifactsDirPath) {
+    return undefined;
+  }
+  const resolvedRoot = path.resolve(artifactsDirPath);
+  const screenshots: Gate2ScreenshotInput[] = [];
+  for (const rawCandidate of artifactPaths) {
+    const candidate = path.isAbsolute(rawCandidate)
+      ? rawCandidate
+      : path.join(resolvedRoot, rawCandidate);
+    try {
+      const safePath = assertWithinDirectoryBoundary(resolvedRoot, candidate);
+      const ext = path.extname(safePath).toLowerCase();
+      if (!SCREENSHOT_EXTENSIONS.has(ext)) {
+        continue;
+      }
+      const stat = fs.statSync(safePath);
+      if (stat.isFile() && stat.size > 0) {
+        screenshots.push({
+          filePath: safePath,
+          caption: `${scenarioLabel} (${path.basename(safePath)})`,
+        });
+      }
+    } catch {
+      // Reject any out-of-boundary, symlinked, or missing artifact path (fail-closed).
+    }
+  }
+  return screenshots.length > 0 ? screenshots : undefined;
+}
+
+function buildScenarioProofItem(
+  proof: VerifiedScenarioProof,
+  index: number,
+  slug: string,
+  artifactsDirPath: string | undefined,
+  touched: { touchedInCurrentRound?: boolean },
+): ReviewDecisionItem {
+  const surfaceTag = proof.surface.toUpperCase();
+  const statusVerb = proof.verified ? 'Verified' : 'Unverified';
+  const rawHeadline = `${statusVerb} [${surfaceTag}] ${proof.scenario}: ${proof.observedResult}`;
+  const decisionHeadline =
+    rawHeadline.length > 160 ? `${rawHeadline.slice(0, 157)}...` : rawHeadline;
+  const rationaleLines = [
+    `Surface: ${proof.surface}${proof.capability ? ` (${proof.capability})` : ''}`,
+    ...(proof.command ? [`Driven via: \`${proof.command}\``] : []),
+    `Observed outcome: ${proof.observedResult}`,
+  ];
+  const screenshots = resolveVerifiedScreenshots(
+    proof.artifactPaths,
+    artifactsDirPath,
+    proof.scenario,
+  );
+  const verbatimParts = [
+    `Scenario: ${proof.scenario}`,
+    ...(proof.command ? [`Command: ${proof.command}`] : []),
+    `Result: ${proof.observedResult}`,
+  ];
+  return {
+    id: `gate2_scenario_proof_${index + 1}`,
+    tier: proof.verified ? 'green' : 'yellow',
+    sourcePath: proof.capability ? `specs/${proof.capability.replace(/^specs\//, '')}` : `changes/${slug}/tasks.md`,
+    decisionHeadline,
+    rationale: rationaleLines.join('\n'),
+    verbatimContent: verbatimParts.join('\n'),
+    ...(proof.ioSample ? { ioSampleCode: proof.ioSample } : {}),
+    ...(screenshots ? { screenshots } : {}),
+    ...touched,
+  };
+}
 
 const CATEGORY_MAP: Record<AuditChecklistItem['category'], FlaggedDecisionCategory> = {
   global_update_or_dependency: 'global_update',
@@ -101,6 +182,7 @@ export function buildGate2ReviewInput(params: {
   readonly proposalMarkdown: string;
   readonly reviewerReport: ReviewerRunReport;
   readonly verdict: PreApprovalAuditVerdict;
+  readonly artifactsDirPath?: string;
   readonly revisionDeltas?: readonly RevisionDeltaEntry[];
 }): SinglePageReviewDocInput {
   const { reviewerReport, verdict } = params;
@@ -125,6 +207,39 @@ export function buildGate2ReviewInput(params: {
       ...touched,
     },
   ];
+
+  if (reviewerReport.scenarioProofs && reviewerReport.scenarioProofs.length > 0) {
+    reviewerReport.scenarioProofs.forEach((proof, idx) => {
+      items.push(
+        buildScenarioProofItem(proof, idx, params.slug, params.artifactsDirPath, touched),
+      );
+    });
+  }
+
+  if (reviewerReport.blastRadius) {
+    const br = reviewerReport.blastRadius;
+    const executed = br.proofLevel === 'executed_code' || br.proofLevel === 'live_app';
+    items.push({
+      id: 'gate2_blast_radius_proof',
+      tier: executed ? 'green' : 'yellow',
+      sourcePath: `changes/${params.slug}/proposal.md`,
+      decisionHeadline: `${executed ? 'Blast-radius safety invariant proven' : 'Blast-radius safety invariant requires confirmation'} (${br.proofLevel}): ${br.safetyFact}`,
+      rationale: [
+        `Safety invariant: ${br.safetyFact}`,
+        `Proof level: ${br.proofLevel}`,
+        ...(br.commandOrTest ? [`Executed check: \`${br.commandOrTest}\``] : []),
+        `Outcome: ${br.result}`,
+      ].join('\n'),
+      verbatimContent: [
+        `Safety Fact: ${br.safetyFact}`,
+        `Proof Level: ${br.proofLevel}`,
+        ...(br.commandOrTest ? [`Check: ${br.commandOrTest}`] : []),
+        `Result: ${br.result}`,
+      ].join('\n'),
+      ...(br.commandOrTest ? { ioSampleCode: `$ ${br.commandOrTest}\n${br.result}` } : {}),
+      ...touched,
+    });
+  }
 
   reviewerReport.implicitDecisions.forEach((decision, index) => {
     items.push({
