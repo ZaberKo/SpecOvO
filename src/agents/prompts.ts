@@ -1,0 +1,306 @@
+import type {
+  AuditGateKind,
+  LegacyRepoModuleSummary,
+  RecentBotInvocationSummary,
+  ReviewerFinding,
+} from './types.js';
+
+export interface OrchestratorPromptOptions {
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly baseBranch: string;
+  readonly initialized: boolean;
+  readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
+  readonly legacyProbeSummary?: LegacyRepoModuleSummary;
+  readonly legacyCustomSection?: string;
+  readonly activeChangeSlug?: string;
+  readonly specWorktreePath?: string;
+  readonly recentBotInvocations?: readonly RecentBotInvocationSummary[];
+  readonly maxRecentInvocations?: number;
+}
+
+const DEFAULT_MAX_RECENT_INVOCATIONS = 5;
+const MAX_SUMMARY_LINE_CHARS = 140;
+
+function sanitizeCompactLine(value: string): string {
+  const collapsed = value.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= MAX_SUMMARY_LINE_CHARS) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, MAX_SUMMARY_LINE_CHARS - 3)}...`;
+}
+
+/**
+ * Formats an optional compact list of recent `@Bot` task summaries without
+ * ever injecting raw group chat chatter into the prompt.
+ */
+export function formatCompactRecentBotInvocations(
+  invocations: readonly RecentBotInvocationSummary[] | undefined,
+  maxItems = DEFAULT_MAX_RECENT_INVOCATIONS,
+): string | undefined {
+  if (!invocations || invocations.length === 0 || maxItems <= 0) {
+    return undefined;
+  }
+  const bounded = invocations.slice(0, maxItems);
+  const lines = bounded.map((item) => {
+    const stageTag = item.stage ? ` [${sanitizeCompactLine(item.stage)}]` : '';
+    const who = sanitizeCompactLine(item.senderName || 'user');
+    const summary = sanitizeCompactLine(item.summary);
+    return `- (${sanitizeCompactLine(item.timestamp)}) thread=${sanitizeCompactLine(item.threadId)} by ${who}${stageTag}: ${summary}`;
+  });
+  return [
+    'Recent @Bot Task Summaries (compact index only; use `search_chat_log` for full messages):',
+    ...lines,
+  ].join('\n');
+}
+
+/**
+ * Builds the modular system prompt for a per-thread persistent `Orchestrator`
+ * conversation in `@earendil-works/pi-durable`.
+ */
+export function buildOrchestratorSystemPrompt(
+  options: OrchestratorPromptOptions,
+): string {
+  const sections: string[] = [
+    [
+      '## Role & Containment Hierarchy',
+      `You are the persistent SpecOvO \`Orchestrator\` bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\` (configured base branch: \`${options.baseBranch}\`).`,
+      'Follow the strict hierarchy `SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`. Never self-grade Gate-1 or Gate-2 deliverables; independent pre-approval auditing and `spec-apply` CLI runs execute in stateless `Subagent` sessions.',
+    ].join('\n'),
+    [
+      '## Conclusion-First Output Contract',
+      '1. Open every reply with a single standalone sentence stating the direct answer, decision, or current status.',
+      '2. Open every subsequent paragraph and every bullet or numbered list item with a standalone conclusion sentence before supporting details or trade-offs.',
+      '3. Never dump raw CLI stdout/stderr walls or source-code diffs into chat replies.',
+    ].join('\n'),
+    [
+      '## Agentic Group Chat History Search (`search_chat_log`)',
+      'Raw group chat messages are intentionally omitted from this context to prevent prompt flooding.',
+      'Whenever a user mentions prior group discussions, earlier bug reports, or historical context outside this thread, invoke the `search_chat_log` tool (`keyword`, `regex`, `senderId`, `since`, `until`, `onlyBotMentions`) to locate relevant messages on demand.',
+    ].join('\n'),
+    [
+      '## Spec-as-Source Four-Skill Workflow & Zero-Bypass Rule',
+      '- `spec-grill`: Inspect disk facts first, keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and target application code strictly read-only, ask **strictly ONE question per turn** (`❓ **<Title>**: ...` + `➡️ **Recommended**: ...`) unless the user explicitly asks to batch, and persist every settled answer immediately to `spec/grill.md`.',
+      '- `spec-plan`: Once `## Open Frontier` in `spec/grill.md` is empty and confirmed, compile 100% of settled decisions into `spec/changes/<change-slug>/{proposal.md, specs/**, tasks.md}`, move `spec/grill.md` to `spec/changes/<change-slug>/grill.md`, and stop for Gate-1 Maintainer approval.',
+      '- Zero-Bypass Lock: Keep `Spec` and `CONSTITUTION.md` strictly locked after Gate-1 approval. Never heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md`; any requirement edit or `CONSTITUTION.md` rule change must cancel active coding, roll back the `Code worktree`, and re-pass Gate 1.',
+    ].join('\n'),
+  ];
+
+  if (!options.initialized) {
+    if (options.onboardingMode === 'legacy_bootstrap') {
+      const modulesText = options.legacyProbeSummary
+        ? [
+            `Detected modules: ${options.legacyProbeSummary.modules.join(', ') || 'none'}`,
+            `Detected stack: ${options.legacyProbeSummary.detectedStack.join(', ') || 'unknown'}`,
+            `Entrypoints: ${options.legacyProbeSummary.entrypoints.join(', ') || 'none'}`,
+          ].join('\n')
+        : 'Repository module probe pending.';
+      sections.push(
+        [
+          '## Legacy Spec Bootstrap Onboarding (Maintainer-Only)',
+          'This Target Code Repository already contains existing source files and awaits initial baseline `spec/` setup.',
+          modulesText,
+          options.legacyCustomSection ??
+            'Interview the Project Maintainer strictly ONE question per turn to align `OVERVIEW.md`, `CONSTITUTION.md`, and foundational capability specs before submitting the baseline `spec/` for Maintainer approval.',
+        ].join('\n'),
+      );
+    } else {
+      sections.push(
+        [
+          '## Foundational Day-0 Onboarding (Maintainer-Only)',
+          'This Target Code Repository is empty and uninitialized (`initialized: false`).',
+          'Run foundational `spec-grill` with the Project Maintainer strictly ONE question per turn to establish `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` before unlocking regular Member intake.',
+        ].join('\n'),
+      );
+    }
+  }
+
+  if (options.activeChangeSlug || options.specWorktreePath) {
+    const details: string[] = ['## Active Thread Workspace'];
+    if (options.activeChangeSlug) {
+      details.push(`Active change slug: \`${options.activeChangeSlug}\``);
+    }
+    if (options.specWorktreePath) {
+      details.push(`Isolated Spec worktree: \`${options.specWorktreePath}\``);
+    }
+    sections.push(details.join('\n'));
+  }
+
+  const compactRecent = formatCompactRecentBotInvocations(
+    options.recentBotInvocations,
+    options.maxRecentInvocations,
+  );
+  if (compactRecent) {
+    sections.push(compactRecent);
+  }
+
+  return sections.join('\n\n');
+}
+
+export interface ConclusionFirstInspection {
+  readonly valid: boolean;
+  readonly openingSentence: string;
+  readonly violations: readonly string[];
+}
+
+const PREAMBLE_FILLER_PATTERN =
+  /^(let me think|let's look at|first,?\s+i will|thinking through|i am going to search)/i;
+
+/**
+ * Deterministically inspects a reply against the Conclusion-First contract:
+ * 1. Non-empty opening standalone sentence without filler preamble.
+ * 2. Every paragraph and list item begins with a complete sentence/clause.
+ */
+export function inspectConclusionFirstReply(replyText: string): ConclusionFirstInspection {
+  const trimmed = replyText.trim();
+  if (trimmed.length === 0) {
+    return {
+      valid: false,
+      openingSentence: '',
+      violations: ['Reply is empty'],
+    };
+  }
+
+  const blocks = trimmed.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
+  const firstBlockFirstLine = blocks[0]?.split('\n')[0]?.trim() ?? '';
+  const openingSentenceMatch = /^[^.!?\n]+[.!?]?/.exec(firstBlockFirstLine);
+  const openingSentence = openingSentenceMatch?.[0]?.trim() ?? firstBlockFirstLine;
+
+  const violations: string[] = [];
+  if (PREAMBLE_FILLER_PATTERN.test(openingSentence)) {
+    violations.push('Opening sentence starts with thinking/filler preamble instead of the conclusion');
+  }
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const lines = blocks[i]!.split('\n').map((l) => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      if (/^([-*]|\d+\.)\s+/.test(line)) {
+        const itemBody = line.replace(/^([-*]|\d+\.)\s+/, '').trim();
+        if (itemBody.length === 0) {
+          violations.push(`Empty list item in block ${i + 1}`);
+        } else if (PREAMBLE_FILLER_PATTERN.test(itemBody)) {
+          violations.push(`List item opens with filler preamble: "${itemBody.slice(0, 40)}"`);
+        }
+      }
+    }
+  }
+
+  return {
+    valid: violations.length === 0,
+    openingSentence,
+    violations,
+  };
+}
+
+/**
+ * Counts distinct interview questions in a `spec-grill` reply to enforce the
+ * 1-question-at-a-time rule unless batching was explicitly requested.
+ */
+export function countInterviewQuestions(replyText: string): number {
+  const explicitQuestionMarkers = replyText.match(/❓\s*\*\*/g);
+  if (explicitQuestionMarkers && explicitQuestionMarkers.length > 0) {
+    return explicitQuestionMarkers.length;
+  }
+  const lines = replyText
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('>') && !line.startsWith('```'));
+
+  let count = 0;
+  for (const line of lines) {
+    if (line.endsWith('?')) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function buildAuditorSystemPrompt(gate: AuditGateKind): string {
+  const gateLabel = gate === 'gate_1' ? 'Gate 1 (Pre-Coding Spec Plan)' : 'Gate 2 (Pre-Merge Outcome Verification)';
+  return [
+    `You are an independent, fresh-context SpecOvO Pre-Approval Auditor \`Subagent\` evaluating ${gateLabel}.`,
+    'You have ZERO author conversation history and MUST grade strictly from the supplied canonical artifacts.',
+    'Invoke `submit_audit_verdict` with a structured JSON verdict obeying these exact risk tiers:',
+    '- `green` (`Recommend Accept`): Zero `## Global Updates` or new dependencies, zero unconfirmed AI-assumed plan defaults, zero coding-time implicit decisions/deviations from approved `Spec`, and 100% scenarios live-verified.',
+    '- `yellow` (`Recommend Accept` conditional on explicit Maintainer checkbox sign-off): Enumerate every `## Global Updates` / new dependency, AI-supplied plan assumption, coding-time implicit decision/deviation from Gate-1 `Spec`, or `Not verified` external boundary as discrete `checklistItems`.',
+    '- `red` (`Recommend Reject`): Any `CONSTITUTION.md` violation, prohibited dependency, premature baseline `spec/` mutation, `Spec` contradiction, unchecked `tasks.md` item, or unresolved `Must Fix` defect.',
+  ].join('\n');
+}
+
+export interface BuildCoderCliPromptOptions {
+  readonly changeSlug: string;
+  readonly specWorktreePath: string;
+  readonly codeWorktreePath: string;
+  readonly reworkRound: number;
+  readonly priorMustFix?: readonly ReviewerFinding[];
+  readonly gate2BugfixRemark?: string;
+}
+
+/**
+ * Builds the prompt passed directly to the external `Coder` CLI (`codex`, `claude`, `agy`),
+ * pointing it to the full active `Spec worktree` while explicitly excluding `changes/archive/`
+ * and enforcing the post-Gate-1 `Spec` / `CONSTITUTION.md` lock.
+ */
+export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string {
+  const activeSpecRoot = `${options.specWorktreePath}/spec`;
+  const activeChangeDir = `${activeSpecRoot}/changes/${options.changeSlug}`;
+
+  const parts: string[] = [
+    `Execute spec-apply for approved change \`${options.changeSlug}\` inside isolated Code worktree \`${options.codeWorktreePath}\`.`,
+    '## Full Active Spec Context (External Spec Worktree)',
+    `- Read baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\`.`,
+    `- Overlay active change package \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
+    `- Do NOT read or touch \`${activeSpecRoot}/changes/archive/\` (historical archives are excluded from active spec context).`,
+    '## Post-Gate-1 Immutability Lock',
+    `- Keep \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, \`${activeSpecRoot}/specs/**\`, \`${activeChangeDir}/proposal.md\`, and \`${activeChangeDir}/specs/**\` strictly READ-ONLY.`,
+    `- Only \`${activeChangeDir}/tasks.md\` checkboxes (\`- [ ]\` -> \`- [x]\`) may be updated in the Spec worktree as each task passes tests.`,
+    '- Record any unconstrained coding-time edge-case assumption (such as default timeouts or retry intervals not explicitly stated in the approved Spec) clearly in your final summary under `Implicit Decisions:` so Gate-2 pre-review surfaces it.',
+  ];
+
+  if (options.reworkRound > 1 && options.priorMustFix && options.priorMustFix.length > 0) {
+    parts.push(
+      `## Auto-Rework Round ${options.reworkRound}: Blocking Must-Fix Defects to Resolve`,
+      ...options.priorMustFix.map((finding, idx) => {
+        const loc = finding.file
+          ? ` (${finding.file}${finding.line ? `:${finding.line}` : ''})`
+          : '';
+        return `${idx + 1}. [${finding.section}]${loc} ${finding.summary}`;
+      }),
+    );
+  }
+
+  if (options.gate2BugfixRemark) {
+    parts.push(
+      '## Gate-2 Implementation Bugfix Feedback (Approved Spec Remains Locked)',
+      options.gate2BugfixRemark,
+    );
+  }
+
+  return parts.join('\n\n');
+}
+
+export interface BuildReviewerCliPromptOptions {
+  readonly changeSlug: string;
+  readonly specWorktreePath: string;
+  readonly codeWorktreePath: string;
+  readonly round: number;
+}
+
+/**
+ * Builds the fresh-session verification prompt passed to the external `Reviewer` CLI.
+ */
+export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): string {
+  const activeSpecRoot = `${options.specWorktreePath}/spec`;
+  const activeChangeDir = `${activeSpecRoot}/changes/${options.changeSlug}`;
+
+  return [
+    `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}).`,
+    '## Authoritative Inputs (Zero Implementation Narrative)',
+    `- Code worktree under verification: \`${options.codeWorktreePath}\``,
+    `- Full active Spec (excluding \`${activeSpecRoot}/changes/archive/\`): baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` overlaid with \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
+    '## Strict Non-Mutation & Verification Rules',
+    '- Do NOT edit, stage, or commit any files in the Code worktree or Spec worktree; keep temporary probes strictly under `/tmp`.',
+    '- Run real tests and typechecks, verify every `SHALL`/`MUST` and `WHEN`/`THEN` normal and error scenario, flag tautological/over-mocked tests or resource leaks, and identify any coding-time implicit decisions/defaults not explicitly stated in the Gate-1 approved `Spec`.',
+    '- Emit a structured JSON block fenced as ```json ... ``` with shape: `{"mustFix": [{"section": "spec_and_ledger"|"code_and_test_quality", "summary": "...", "file": "...", "line": 1}], "notes": [...], "notVerifiedBoundaries": ["..."], "implicitDecisions": [{"headline": "...", "rationale": "...", "file": "..."}]}`.',
+  ].join('\n\n');
+}
