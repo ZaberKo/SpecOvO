@@ -1,0 +1,2057 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import {
+  AgentRuntimeError,
+  classifyGate2RejectionRemark,
+  routeGate2Rejection,
+  runPreApprovalAuditorSubagent,
+  startSpecApplySubagent,
+  type GlobalAgentConfig,
+  type PreApprovalAuditArtifacts,
+  type PreApprovalAuditVerdict,
+  type ProgressHeartbeatEvent,
+  type ReviewerRunReport,
+  type SandboxedBashExecutor,
+  type SpecApplyExecutionHandle,
+  type SpecApplyExecutionResult,
+  type ThreadOrchestratorManager,
+  type WorktreeLifecyclePort,
+} from '../agents/index.js';
+import {
+  BwrapSandbox,
+  checkPreSyncSpecImmutability,
+  getRefSha,
+  isVerifiedMaintainer,
+  type CodeReconciliationContext,
+  type CodeReconciliationResult,
+  type DualWorktreeManager,
+  type PairedMergeResult,
+  type SpecFirstMerger,
+} from '../execution/index.js';
+import type {
+  ApprovalDecisionCallbackPayload,
+  BitableSyncCallbacks,
+  PairedRevertRequest,
+  PairedRevertResult,
+  TaskLifecycleCallbackPayload,
+} from '../feishu/bitable/index.js';
+import {
+  APPROVAL_CARD_ACTIONS,
+  ApprovalCardsController,
+  ThreadProgressCardController,
+  parseTasksMarkdownChecklist,
+  type GateApprovalResolution,
+  type MaintainerRecipient,
+  type ThreadProgressCardState,
+} from '../feishu/cards/index.js';
+import {
+  CloudDocBatchCommentsClient,
+  SpecCloudDocsMirror,
+  buildGate1ReviewInputFromChangeFiles,
+  type MappedBatchDocumentComment,
+  type RevisionDeltaEntry,
+  type SinglePageReviewDocInput,
+} from '../feishu/docs/index.js';
+import type {
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
+  FeishuSdkClient,
+  GateKind,
+} from '../feishu/types.js';
+import {
+  assertSafeIdentifier,
+  type GateApprovalRecord,
+  type ProjectConfig,
+  type SpecovoStore,
+  type TaskStage,
+  type TaskState,
+} from '../storage/index.js';
+import {
+  commitChangePackage,
+  listChangedLivingSpecPaths,
+  readChangePackage,
+} from './change-package.js';
+import { WorkflowError } from './errors.js';
+import {
+  applyGate1RoundAnnotations,
+  buildGate2ReviewInput,
+  firstSentence,
+  mapVerdictToFlaggedDecisions,
+} from './review-inputs.js';
+import { OrchestratorSpecRevisionAuthor } from './revision-author.js';
+import { replyInThread } from './thread-messaging.js';
+import {
+  SILENT_WORKFLOW_LOGGER,
+  type GateBitableSyncPort,
+  type GateDecisionEvent,
+  type GateDecisionKind,
+  type GateSubmissionResult,
+  type GateWorkflowEngineOptions,
+  type RevisionCommentInput,
+  type SpecRevisionAuthor,
+  type SpecRevisionReason,
+  type TaskIntakeInput,
+  type WorkflowJobFailure,
+  type WorkflowLogger,
+} from './types.js';
+
+interface ApprovalSessionRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly slug: string;
+  readonly gate: GateKind;
+  readonly round: number;
+  readonly controller: ApprovalCardsController;
+  pendingDecisionKind?: GateDecisionKind;
+}
+
+interface GateRevisionPlan {
+  readonly round: number;
+  readonly deltas: readonly RevisionDeltaEntry[];
+  readonly touchedPaths: readonly string[];
+}
+
+interface Gate2BugfixContext {
+  readonly round: number;
+  readonly docToken: string;
+  readonly comments: readonly MappedBatchDocumentComment[];
+  readonly remark?: string;
+}
+
+interface ExecutionLaunchOptions {
+  readonly bugfixRemark?: string;
+  readonly gate2Bugfix?: Gate2BugfixContext;
+}
+
+interface AppliedRevision {
+  readonly deltas: RevisionDeltaEntry[];
+  readonly touchedPaths: string[];
+  readonly resolutionById: ReadonlyMap<string, string>;
+}
+
+const TERMINAL_STAGES = new Set<TaskStage>(['merged', 'abandoned', 'reverted']);
+const GATE1_SUBMITTABLE_STAGES = new Set<TaskStage>(['intake', 'initializing', 'paused']);
+const BASELINE_MERGE_REMARK =
+  'Zero-code baseline Spec initialization: verified Maintainer Gate-1 approval accepted as baseline merge acceptance.';
+
+function gateRecordKey(gate: GateKind): 'gate1' | 'gate2' {
+  return gate === 'gate_1' ? 'gate1' : 'gate2';
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isCancellationError(error: unknown): boolean {
+  return error instanceof AgentRuntimeError && error.code === 'SUBAGENT_CANCELLED';
+}
+
+function withoutCodeWorktree(task: TaskState): TaskState {
+  const { codeWorktreePath: _codePath, codeBranch: _codeBranch, ...rest } = task;
+  return rest;
+}
+
+function ensureRevisionDeltas(
+  deltas: readonly RevisionDeltaEntry[] | undefined,
+  round: number,
+): RevisionDeltaEntry[] {
+  if (deltas && deltas.length > 0) {
+    return [...deltas];
+  }
+  return [
+    {
+      priorFeedback: 'Maintainer requested another review round.',
+      resolutionSummary: `Re-published for Round ${round}.`,
+    },
+  ];
+}
+
+/**
+ * End-to-end Gate-1 / Gate-2 state machine (Task 5.1) wiring the `Orchestrator`,
+ * independent pre-review auditor, single-page review Cloud Docs, multi-Maintainer DM
+ * approval cards, `Changes Flow Table` decisions, batch inline-comment revisions,
+ * post-Gate-1 `spec-apply` execution, and the `Spec`-first serialized merger.
+ *
+ * Every gate decision is re-verified against `project.maintainers` in backend TypeScript
+ * before any side effect. Heavy follow-up work (revisions, coding, merging) runs on a
+ * per-task serialized job queue so Feishu callbacks return immediately.
+ */
+export class GateWorkflowEngine {
+  private readonly options: GateWorkflowEngineOptions;
+  private readonly store: SpecovoStore;
+  private readonly worktreeManager: DualWorktreeManager;
+  private readonly merger: SpecFirstMerger;
+  private readonly orchestrator: ThreadOrchestratorManager;
+  private readonly worktreePort: WorktreeLifecyclePort;
+  private readonly bashExecutor: SandboxedBashExecutor;
+  private readonly revisionAuthor: SpecRevisionAuthor;
+  private readonly logger: WorkflowLogger;
+  private readonly nowFn: () => Date;
+  private bitableSync?: GateBitableSyncPort;
+
+  private readonly mirrors = new Map<string, SpecCloudDocsMirror>();
+  private readonly progressCards = new Map<string, ThreadProgressCardController>();
+  private readonly threadAnchors = new Map<string, string>();
+  private readonly approvalSessions = new Map<string, ApprovalSessionRecord>();
+  private readonly activeSessionByGate = new Map<string, string>();
+  private readonly lastRoundByGate = new Map<string, number>();
+  private readonly taskQueues = new Map<string, Promise<void>>();
+  private readonly inflight = new Set<Promise<unknown>>();
+  private readonly executions = new Map<string, SpecApplyExecutionHandle>();
+  private readonly failures: WorkflowJobFailure[] = [];
+
+  public constructor(options: GateWorkflowEngineOptions) {
+    this.options = options;
+    this.store = options.store;
+    this.worktreeManager = options.worktreeManager;
+    this.merger = options.merger;
+    this.orchestrator = options.orchestrator;
+    this.worktreePort = options.worktreePort;
+    this.bashExecutor =
+      options.bashExecutor ?? new BwrapSandbox().createStoreBackedBashExecutor(options.store);
+    this.revisionAuthor =
+      options.revisionAuthor ?? new OrchestratorSpecRevisionAuthor(options.orchestrator);
+    this.logger = options.logger ?? SILENT_WORKFLOW_LOGGER;
+    this.nowFn = options.now ?? (() => new Date());
+    this.bitableSync = options.bitableSync;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wiring & accessors
+  // ---------------------------------------------------------------------------
+
+  public attachBitableSync(port: GateBitableSyncPort | undefined): void {
+    this.bitableSync = port;
+  }
+
+  /**
+   * Callbacks to install on `BitableSyncEngine` so `Changes Flow Table` approvals,
+   * lifecycle actions, and one-click reverts route into this state machine.
+   */
+  public createBitableCallbacks(): BitableSyncCallbacks {
+    return {
+      onApprovalDecision: (payload) => this.handleBitableApprovalDecision(payload),
+      onTaskLifecycleAction: (payload) => this.handleBitableLifecycleAction(payload),
+      onPairedRevertRequested: (request) => this.revertMergedTask(request),
+    };
+  }
+
+  public getClient(projectId: string): FeishuSdkClient {
+    return this.options.getClient(projectId);
+  }
+
+  public getMirror(projectId: string): SpecCloudDocsMirror {
+    if (this.options.getMirror) {
+      return this.options.getMirror(projectId);
+    }
+    assertSafeIdentifier(projectId, 'projectId');
+    let mirror = this.mirrors.get(projectId);
+    if (!mirror) {
+      const project = this.store.readProjectConfig(projectId);
+      mirror = new SpecCloudDocsMirror({
+        client: this.options.getClient(projectId),
+        projectId,
+        ...(project.cloudDocsRootToken ? { rootFolderToken: project.cloudDocsRootToken } : {}),
+        ...(this.options.cloudDocsDomainOrigin
+          ? { domainOrigin: this.options.cloudDocsDomainOrigin }
+          : {}),
+      });
+      this.mirrors.set(projectId, mirror);
+    }
+    return mirror;
+  }
+
+  public registerThreadAnchor(projectId: string, slug: string, rootMessageId: string): void {
+    assertSafeIdentifier(projectId, 'projectId');
+    assertSafeIdentifier(slug, 'slug');
+    const trimmed = rootMessageId.trim();
+    if (trimmed.length > 0) {
+      this.threadAnchors.set(this.taskKey(projectId, slug), trimmed);
+    }
+  }
+
+  public getThreadAnchor(projectId: string, slug: string): string | undefined {
+    return this.threadAnchors.get(this.taskKey(projectId, slug));
+  }
+
+  public getProgressCard(projectId: string, slug: string): ThreadProgressCardController | undefined {
+    return this.progressCards.get(this.taskKey(projectId, slug));
+  }
+
+  public getActiveApprovalSession(
+    projectId: string,
+    slug: string,
+    gate: GateKind,
+  ): ApprovalCardsController | undefined {
+    const id = this.activeSessionByGate.get(this.gateKey(projectId, slug, gate));
+    return id ? this.approvalSessions.get(id)?.controller : undefined;
+  }
+
+  public getRecentFailures(): readonly WorkflowJobFailure[] {
+    return [...this.failures];
+  }
+
+  public isExecutionRunning(projectId: string, slug: string): boolean {
+    return this.executions.get(this.taskKey(projectId, slug))?.isRunning() ?? false;
+  }
+
+  /**
+   * Resolves once every queued job, background execution, and deferred decision settles.
+   */
+  public async whenIdle(maxIterations = 500): Promise<void> {
+    for (let i = 0; i < maxIterations; i += 1) {
+      if (this.inflight.size === 0) {
+        return;
+      }
+      await Promise.allSettled([...this.inflight]);
+    }
+  }
+
+  public async dispose(): Promise<void> {
+    for (const handle of this.executions.values()) {
+      if (handle.isRunning()) {
+        await handle.cancel();
+      }
+    }
+    for (const card of this.progressCards.values()) {
+      card.dispose();
+    }
+    await this.whenIdle();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Intake & Gate-1 submission
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Registers a new daily `@Bot` request thread: provisions the task `Spec worktree`,
+   * writes the Tier-3 task state, and posts the single in-place progress card.
+   */
+  public async startTaskIntake(input: TaskIntakeInput): Promise<TaskState> {
+    assertSafeIdentifier(input.projectId, 'projectId');
+    assertSafeIdentifier(input.slug, 'slug');
+    const project = this.store.readProjectConfig(input.projectId);
+    if (!project.initialized) {
+      throw new WorkflowError(
+        'PROJECT_NOT_INITIALIZED',
+        `Project "${project.id}" awaits Maintainer initialization before accepting requests.`,
+      );
+    }
+    if (this.store.listTaskSlugs(project.id).includes(input.slug)) {
+      throw new WorkflowError('INVALID_STAGE', `Task "${input.slug}" already exists.`);
+    }
+
+    return this.enqueueTaskJob(project.id, input.slug, 'intake', async () => {
+      const provision = await this.worktreeManager.provisionSpecWorktree({
+        project,
+        slug: input.slug,
+        ...(input.plannedCapabilities ? { plannedCapabilities: input.plannedCapabilities } : {}),
+      });
+      const nowIso = this.nowFn().toISOString();
+      const task = this.store.writeTaskState({
+        slug: input.slug,
+        projectId: project.id,
+        ...(input.title ? { title: input.title } : {}),
+        threadId: input.threadId,
+        requesterId: input.requesterId,
+        ...(input.requesterName ? { requesterName: input.requesterName } : {}),
+        stage: 'intake',
+        specBranch: provision.branch,
+        specWorktreePath: provision.worktreePath,
+        revisionRound: 0,
+        flaggedDecisions: [],
+        checkedDecisions: [],
+        approvalState: {},
+        ...(provision.overlaps.length > 0
+          ? { overlappingSlugs: provision.overlaps.map((o) => o.siblingSlug) }
+          : {}),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      this.registerThreadAnchor(project.id, input.slug, input.rootMessageId);
+      await this.updateProgressCard(project.id, input.slug, { stage: 'intake' });
+      await this.syncTaskOutbound(project.id, input.slug);
+      return task;
+    });
+  }
+
+  /**
+   * Commits the authored change package, runs the independent Gate-1 pre-review auditor,
+   * publishes the Round-1 single-page review Cloud Doc, and DMs every `Maintainer`.
+   */
+  public async submitGate1ForReview(projectId: string, slug: string): Promise<GateSubmissionResult> {
+    assertSafeIdentifier(projectId, 'projectId');
+    assertSafeIdentifier(slug, 'slug');
+    return this.enqueueTaskJob(projectId, slug, 'gate1-submit', () =>
+      this.submitGate1Internal(projectId, slug),
+    );
+  }
+
+  private async submitGate1Internal(
+    projectId: string,
+    slug: string,
+    revision?: GateRevisionPlan,
+  ): Promise<GateSubmissionResult> {
+    const project = this.store.readProjectConfig(projectId);
+    const task = this.store.readTaskState(projectId, slug);
+    if (!GATE1_SUBMITTABLE_STAGES.has(task.stage)) {
+      throw new WorkflowError(
+        'INVALID_STAGE',
+        `Task "${slug}" cannot enter Gate-1 review from stage "${task.stage}".`,
+      );
+    }
+    const specWorktreePath = this.requireSpecWorktree(task);
+    const round = revision?.round ?? 1;
+
+    const guard = await checkPreSyncSpecImmutability({
+      specWorktreePath,
+      baseBranch: project.baseBranch,
+      restoreOnViolation: true,
+    });
+    if (!guard.clean) {
+      this.logger.warn('Restored unauthorized baseline spec mutations before Gate-1 review', {
+        projectId,
+        slug,
+        violatedPaths: guard.violatedPaths,
+      });
+    }
+    await commitChangePackage(
+      specWorktreePath,
+      slug,
+      `Submit change package ${slug} for Gate-1 review (round ${round})`,
+    );
+    const pkg = await readChangePackage(specWorktreePath, slug);
+
+    const verdict = await this.runAudit({
+      gate: 'gate_1',
+      changeSlug: slug,
+      proposalMarkdown: pkg.proposalMarkdown,
+      deltaSpecs: pkg.deltaSpecs,
+      ...(pkg.tasksMarkdown !== undefined ? { tasksMarkdown: pkg.tasksMarkdown } : {}),
+      ...(pkg.baselineOverviewMarkdown !== undefined
+        ? { baselineOverviewMarkdown: pkg.baselineOverviewMarkdown }
+        : {}),
+      ...(pkg.baselineConstitutionMarkdown !== undefined
+        ? { baselineConstitutionMarkdown: pkg.baselineConstitutionMarkdown }
+        : {}),
+      ...(task.overlappingSlugs ? { siblingOverlaps: task.overlappingSlugs } : {}),
+      preSyncGuard: guard,
+    });
+
+    const baseInput = buildGate1ReviewInputFromChangeFiles({
+      taskSlug: slug,
+      revisionRound: round,
+      proposalMarkdown: pkg.proposalMarkdown,
+      deltaSpecFiles: pkg.canonicalFiles.filter((f) => f.relativePath.startsWith('specs/')),
+      ...(round >= 2 ? { revisionDeltas: ensureRevisionDeltas(revision?.deltas, round) } : {}),
+    });
+    const reviewInput = applyGate1RoundAnnotations(baseInput, {
+      round,
+      touchedPaths: new Set(revision?.touchedPaths ?? []),
+      verdict,
+    });
+
+    this.lastRoundByGate.set(this.gateKey(projectId, slug, 'gate_1'), round);
+    return this.publishGateReview({
+      project,
+      slug,
+      gate: 'gate_1',
+      round,
+      reviewInput,
+      verdict,
+      checklistMarkdown: pkg.tasksMarkdown,
+    });
+  }
+
+  private async submitGate2Internal(
+    projectId: string,
+    slug: string,
+    reviewerReport: ReviewerRunReport,
+    revision?: { round: number; deltas: readonly RevisionDeltaEntry[] },
+  ): Promise<GateSubmissionResult> {
+    const project = this.store.readProjectConfig(projectId);
+    const task = this.store.readTaskState(projectId, slug);
+    if (task.stage !== 'outcome_review') {
+      throw new WorkflowError(
+        'INVALID_STAGE',
+        `Task "${slug}" cannot enter Gate-2 review from stage "${task.stage}".`,
+      );
+    }
+    const specWorktreePath = this.requireSpecWorktree(task);
+    const round = revision?.round ?? 1;
+    const guard = await checkPreSyncSpecImmutability({
+      specWorktreePath,
+      baseBranch: project.baseBranch,
+      restoreOnViolation: true,
+    });
+    const pkg = await readChangePackage(specWorktreePath, slug);
+
+    const verdict = await this.runAudit({
+      gate: 'gate_2',
+      changeSlug: slug,
+      approvedProposalMarkdown: pkg.proposalMarkdown,
+      approvedDeltaSpecs: pkg.deltaSpecs,
+      ...(pkg.tasksMarkdown !== undefined ? { tasksMarkdown: pkg.tasksMarkdown } : {}),
+      ...(pkg.baselineConstitutionMarkdown !== undefined
+        ? { baselineConstitutionMarkdown: pkg.baselineConstitutionMarkdown }
+        : {}),
+      reviewerReport,
+      preSyncGuard: guard,
+    });
+
+    const reviewInput = buildGate2ReviewInput({
+      slug,
+      round,
+      proposalMarkdown: pkg.proposalMarkdown,
+      reviewerReport,
+      verdict,
+      ...(round >= 2 ? { revisionDeltas: ensureRevisionDeltas(revision?.deltas, round) } : {}),
+    });
+
+    this.lastRoundByGate.set(this.gateKey(projectId, slug, 'gate_2'), round);
+    return this.publishGateReview({
+      project,
+      slug,
+      gate: 'gate_2',
+      round,
+      reviewInput,
+      verdict,
+      checklistMarkdown: pkg.tasksMarkdown,
+    });
+  }
+
+  private async runAudit(artifacts: PreApprovalAuditArtifacts): Promise<PreApprovalAuditVerdict> {
+    const result = await runPreApprovalAuditorSubagent({
+      artifacts,
+      models: this.options.models,
+      model: this.options.auditorModel,
+    });
+    return result.verdict;
+  }
+
+  private async publishGateReview(params: {
+    project: ProjectConfig;
+    slug: string;
+    gate: GateKind;
+    round: number;
+    reviewInput: SinglePageReviewDocInput;
+    verdict: PreApprovalAuditVerdict;
+    checklistMarkdown?: string;
+  }): Promise<GateSubmissionResult> {
+    const { project, slug, gate, round, reviewInput, verdict } = params;
+    const mirror = this.getMirror(project.id);
+    const published = await mirror.publishReviewDocForGate({
+      changeSlug: slug,
+      reviewInput,
+      allowUnlockForNextRound: true,
+    });
+
+    const flagged = verdict.riskTier === 'yellow' ? mapVerdictToFlaggedDecisions(verdict) : [];
+    const sessionId = `${project.id}--${slug}--${gate}--r${round}--${randomUUID().slice(0, 8)}`;
+    const recordKey = gateRecordKey(gate);
+    const stage: TaskStage = gate === 'gate_1' ? 'plan_review' : 'outcome_review';
+    const nowIso = this.nowFn().toISOString();
+
+    this.store.updateTaskState(project.id, slug, (current) => ({
+      ...current,
+      stage,
+      revisionRound: round,
+      riskTier: verdict.riskTier,
+      flaggedDecisions: flagged.map((f) => f.id),
+      checkedDecisions: [],
+      reviewDocToken: published.documentId,
+      ...(gate === 'gate_1'
+        ? { gate1DocToken: published.documentId }
+        : { gate2DocToken: published.documentId }),
+      approvalState: {
+        ...current.approvalState,
+        [recordKey]: { status: 'pending' } satisfies GateApprovalRecord,
+      },
+      updatedAt: nowIso,
+    }));
+
+    const controller = new ApprovalCardsController({
+      client: this.options.getClient(project.id),
+      approvalSessionId: sessionId,
+      projectId: project.id,
+      taskSlug: slug,
+      gate,
+      revisionRound: round,
+      riskTier: verdict.riskTier,
+      verdictSummary: verdict.summary,
+      reviewDocUrl: published.url,
+      l1DecisionHeadlines: reviewInput.items.map(
+        (item) => `${item.tier === 'yellow' ? '🟡' : '🟢'} ${item.decisionHeadline}`,
+      ),
+      ...(flagged.length > 0 ? { flaggedDecisions: flagged } : {}),
+      ...(verdict.blockingReasons.length > 0 ? { blockingFindings: verdict.blockingReasons } : {}),
+      getMaintainers: () => this.listMaintainerRecipients(project.id),
+      onGateResolved: (resolution) => this.onGateResolved(sessionId, resolution),
+      nowIso: () => this.nowFn().toISOString(),
+    });
+    const session: ApprovalSessionRecord = {
+      id: sessionId,
+      projectId: project.id,
+      slug,
+      gate,
+      round,
+      controller,
+    };
+    this.approvalSessions.set(sessionId, session);
+    this.activeSessionByGate.set(this.gateKey(project.id, slug, gate), sessionId);
+
+    const dispatched = await controller.dispatchToMaintainers();
+    const dmCardMessageIds: Record<string, string> = {};
+    for (const record of dispatched) {
+      if (record.messageId) {
+        dmCardMessageIds[record.maintainerId] = record.messageId;
+      }
+    }
+    if (Object.keys(dmCardMessageIds).length > 0) {
+      this.store.updateTaskState(project.id, slug, (current) => ({
+        ...current,
+        approvalState: {
+          ...current.approvalState,
+          [recordKey]: {
+            ...(current.approvalState[recordKey] ?? { status: 'pending' }),
+            dmCardMessageIds,
+          },
+        },
+      }));
+    }
+
+    const tierLabel =
+      verdict.riskTier === 'green'
+        ? '🟢 Routine'
+        : verdict.riskTier === 'yellow'
+          ? '🟡 Decision / Risk Confirmation Required'
+          : '🔴 Blocking Issue';
+    await this.updateProgressCard(project.id, slug, {
+      stage,
+      reviewDocUrl: published.url,
+      currentAction: `Round ${round} ${gate === 'gate_1' ? 'Spec review' : 'outcome acceptance'} published (${tierLabel})`,
+      ...(params.checklistMarkdown
+        ? { checklist: parseTasksMarkdownChecklist(params.checklistMarkdown) }
+        : {}),
+    });
+    await this.syncTaskOutbound(project.id, slug);
+
+    return {
+      projectId: project.id,
+      slug,
+      gate,
+      round,
+      riskTier: verdict.riskTier,
+      reviewDocId: published.documentId,
+      reviewDocUrl: published.url,
+      approvalSessionId: sessionId,
+      dispatchedMaintainers: dispatched.map((d) => d.maintainerId),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gate decision entry points (DM cards & Changes Flow Table)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Routes a Feishu `card.action.trigger` callback to the matching DM approval session
+   * or thread progress card. Returns immediately; follow-up work runs on the task queue.
+   */
+  public async handleCardAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse> {
+    const value = event.action?.value ?? {};
+    const action = typeof value.action === 'string' ? value.action : '';
+    if (action.startsWith('approval.')) {
+      return this.handleApprovalCardAction(event);
+    }
+    if (action.startsWith('progress.')) {
+      const projectId = typeof value.projectId === 'string' ? value.projectId : '';
+      const taskSlug = typeof value.taskSlug === 'string' ? value.taskSlug : '';
+      const controller = this.progressCards.get(this.taskKey(projectId, taskSlug));
+      if (!controller) {
+        return { toast: { type: 'warning', content: 'This progress card is no longer active.' } };
+      }
+      return controller.handleCardAction(event);
+    }
+    return { toast: { type: 'warning', content: 'Unrecognized card action.' } };
+  }
+
+  private async handleApprovalCardAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse> {
+    const value = event.action?.value ?? {};
+    const sessionId = typeof value.approvalSessionId === 'string' ? value.approvalSessionId : '';
+    const session = this.approvalSessions.get(sessionId);
+    if (!session) {
+      return { toast: { type: 'error', content: 'This approval card is no longer active.' } };
+    }
+
+    const operatorId = event.operator?.open_id?.trim() ?? '';
+    const project = this.store.readProjectConfig(session.projectId);
+    if (!isVerifiedMaintainer(project, operatorId)) {
+      return {
+        toast: {
+          type: 'error',
+          content: 'Permission denied: Only verified Project Maintainers may act on Gate approvals.',
+        },
+      };
+    }
+
+    const activeId = this.activeSessionByGate.get(
+      this.gateKey(session.projectId, session.slug, session.gate),
+    );
+    if (!session.controller.isLocked() && activeId !== session.id) {
+      return {
+        toast: {
+          type: 'info',
+          content: 'This review round was superseded by a newer round. Please use the latest card.',
+        },
+      };
+    }
+
+    const actionKind = typeof value.action === 'string' ? value.action : '';
+    session.pendingDecisionKind =
+      actionKind === APPROVAL_CARD_ACTIONS.APPROVE ||
+      actionKind === APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE
+        ? 'approved'
+        : actionKind === APPROVAL_CARD_ACTIONS.REQUEST_CHANGES
+          ? 'changes_requested'
+          : actionKind === APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON
+            ? 'rejected'
+            : undefined;
+    try {
+      return await session.controller.handleCardAction(event);
+    } finally {
+      session.pendingDecisionKind = undefined;
+    }
+  }
+
+  /**
+   * `BitableSyncEngine.onApprovalDecision` hook: the engine has already validated the
+   * row edit and persisted the decision; this locks sibling DM cards in-place and
+   * defers the gate transition (never awaiting engine work to avoid queue re-entry).
+   */
+  public async handleBitableApprovalDecision(
+    payload: ApprovalDecisionCallbackPayload,
+  ): Promise<void> {
+    const project = this.store.readProjectConfig(payload.projectId);
+    if (!isVerifiedMaintainer(project, payload.operatorId)) {
+      this.logger.warn('Ignored Changes Flow Table decision from non-Maintainer', {
+        projectId: payload.projectId,
+        slug: payload.taskSlug,
+        operatorId: payload.operatorId,
+      });
+      return;
+    }
+    const gate: GateKind = payload.gate === 'gate1' ? 'gate_1' : 'gate_2';
+    const operatorName = await this.resolveName(payload.projectId, payload.operatorId);
+    const sessionId = this.activeSessionByGate.get(
+      this.gateKey(payload.projectId, payload.taskSlug, gate),
+    );
+    const session = sessionId ? this.approvalSessions.get(sessionId) : undefined;
+
+    if (session) {
+      if (session.controller.isLocked()) {
+        this.logger.info('Ignored duplicate Changes Flow Table decision for locked gate', {
+          projectId: payload.projectId,
+          slug: payload.taskSlug,
+        });
+        return;
+      }
+      session.pendingDecisionKind = payload.decision;
+      try {
+        await session.controller.resolveFromBitable({
+          maintainerId: payload.operatorId,
+          maintainerName: operatorName,
+          decision: payload.decision === 'approved' ? 'Approved' : 'Rejected',
+          ...(payload.remark.trim() ? { remark: payload.remark.trim() } : {}),
+        });
+      } catch (error) {
+        this.logger.warn('Failed to lock sibling DM cards from Changes Flow Table decision', {
+          error: errorMessage(error),
+        });
+      } finally {
+        session.pendingDecisionKind = undefined;
+      }
+      return;
+    }
+
+    const task = this.store.readTaskState(payload.projectId, payload.taskSlug);
+    this.deferTaskJob(payload.projectId, payload.taskSlug, `${gate}-decision`, () =>
+      this.processGateDecision({
+        projectId: payload.projectId,
+        slug: payload.taskSlug,
+        gate,
+        round: task.revisionRound,
+        decision: payload.decision,
+        operatorId: payload.operatorId,
+        operatorName,
+        ...(payload.remark.trim() ? { remark: payload.remark.trim() } : {}),
+        checkedDecisionIds: payload.checkedDecisions,
+        source: 'bitable',
+      }),
+    );
+  }
+
+  private async handleBitableLifecycleAction(payload: TaskLifecycleCallbackPayload): Promise<void> {
+    const label = payload.action === 'pause_and_revise' ? 'pause' : 'abandon';
+    this.deferTaskJob(payload.projectId, payload.taskSlug, label, () =>
+      payload.action === 'pause_and_revise'
+        ? this.pauseTaskInternal(payload.projectId, payload.taskSlug, payload.operatorId)
+        : this.abandonTaskInternal(payload.projectId, payload.taskSlug, payload.operatorId),
+    );
+  }
+
+  private async onGateResolved(sessionId: string, resolution: GateApprovalResolution): Promise<void> {
+    const session = this.approvalSessions.get(sessionId);
+    if (!session) {
+      return;
+    }
+    const decision: GateDecisionKind =
+      resolution.decision === 'Approved'
+        ? 'approved'
+        : session.pendingDecisionKind === 'rejected'
+          ? 'rejected'
+          : 'changes_requested';
+    const event: GateDecisionEvent = {
+      projectId: session.projectId,
+      slug: session.slug,
+      gate: session.gate,
+      round: session.round,
+      decision,
+      operatorId: resolution.handledById,
+      operatorName: resolution.handledByName,
+      ...(resolution.remark ? { remark: resolution.remark } : {}),
+      ...(resolution.checkedDecisionIds ? { checkedDecisionIds: resolution.checkedDecisionIds } : {}),
+      ...(resolution.isRedOverride ? { isRedOverride: true } : {}),
+      source: resolution.source,
+    };
+    this.deferTaskJob(session.projectId, session.slug, `${session.gate}-decision`, () =>
+      this.processGateDecision(event),
+    );
+  }
+
+  private async processGateDecision(event: GateDecisionEvent): Promise<void> {
+    const project = this.store.readProjectConfig(event.projectId);
+    if (!isVerifiedMaintainer(project, event.operatorId)) {
+      throw new WorkflowError(
+        'UNAUTHORIZED_MAINTAINER',
+        `Operator "${event.operatorId}" is not a verified Maintainer of "${project.id}".`,
+      );
+    }
+    let task = this.store.readTaskState(event.projectId, event.slug);
+    const expectedStage: TaskStage = event.gate === 'gate_1' ? 'plan_review' : 'outcome_review';
+    if (task.stage !== expectedStage || task.revisionRound !== event.round) {
+      this.logger.warn('Ignored stale gate decision', {
+        projectId: event.projectId,
+        slug: event.slug,
+        gate: event.gate,
+        stage: task.stage,
+        round: task.revisionRound,
+        decisionRound: event.round,
+      });
+      return;
+    }
+
+    if (event.source === 'dm_card') {
+      await this.persistDmDecision(event);
+      task = this.store.readTaskState(event.projectId, event.slug);
+    } else {
+      const recordKey = gateRecordKey(event.gate);
+      if (task.approvalState[recordKey]?.status !== event.decision) {
+        this.persistLocalGateRecord(event);
+        await this.syncTaskOutbound(event.projectId, event.slug);
+        task = this.store.readTaskState(event.projectId, event.slug);
+      }
+    }
+
+    if (event.gate === 'gate_1') {
+      if (event.decision === 'approved') {
+        if (project.initialized) {
+          await this.onGate1Approved(project, task, event);
+        } else {
+          await this.onBaselineApproved(project, task, event);
+        }
+      } else {
+        await this.onGate1ChangesRequested(project, task, event);
+      }
+      return;
+    }
+
+    if (event.decision === 'approved') {
+      await this.onGate2Approved(project, task, event);
+    } else {
+      await this.onGate2ChangesRequested(project, task, event);
+    }
+  }
+
+  private async persistDmDecision(event: GateDecisionEvent): Promise<void> {
+    const recordKey = gateRecordKey(event.gate);
+    if (this.bitableSync) {
+      await this.bitableSync.syncApprovalFromDmCard({
+        projectId: event.projectId,
+        taskSlug: event.slug,
+        gate: recordKey,
+        maintainerId: event.operatorId,
+        maintainerName: event.operatorName,
+        decision: event.decision,
+        ...(event.remark ? { remark: event.remark } : {}),
+        ...(event.checkedDecisionIds ? { checkedDecisions: [...event.checkedDecisionIds] } : {}),
+      });
+      return;
+    }
+    this.persistLocalGateRecord(event);
+    await this.syncTaskOutbound(event.projectId, event.slug);
+  }
+
+  private persistLocalGateRecord(event: GateDecisionEvent): void {
+    const recordKey = gateRecordKey(event.gate);
+    const nowIso = this.nowFn().toISOString();
+    this.store.updateTaskState(event.projectId, event.slug, (current) => {
+      const approved = event.decision === 'approved';
+      const record: GateApprovalRecord = {
+        ...(current.approvalState[recordKey] ?? {}),
+        status: event.decision,
+        approved,
+        approvedBy: event.operatorId,
+        approvedByName: event.operatorName,
+        decidedAt: nowIso,
+        ...(approved ? { approvedAt: nowIso } : {}),
+        ...(event.remark ? { remark: event.remark } : {}),
+        ...(event.isRedOverride && event.remark ? { overrideReason: event.remark } : {}),
+      };
+      return {
+        ...current,
+        checkedDecisions:
+          approved && current.flaggedDecisions.length > 0
+            ? [...(event.checkedDecisionIds ?? current.flaggedDecisions)]
+            : current.checkedDecisions,
+        approvalState: { ...current.approvalState, [recordKey]: record },
+        updatedAt: nowIso,
+      };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gate-1 transitions
+  // ---------------------------------------------------------------------------
+
+  private async onGate1Approved(
+    project: ProjectConfig,
+    task: TaskState,
+    event: GateDecisionEvent,
+  ): Promise<void> {
+    const provision = await this.worktreeManager.provisionCodeWorktree({
+      project,
+      task,
+      maintainerId: event.operatorId,
+    });
+    this.store.updateTaskState(project.id, task.slug, (current) => ({
+      ...current,
+      stage: 'coding',
+      codeBranch: provision.branch,
+      codeWorktreePath: provision.worktreePath,
+      reworkRound: 0,
+      updatedAt: this.nowFn().toISOString(),
+    }));
+    await this.updateProgressCard(project.id, task.slug, {
+      stage: 'coding',
+      currentAction: `Gate-1 approved by ${event.operatorName}; running Coder CLI`,
+    });
+    await this.syncTaskOutbound(project.id, task.slug);
+    this.launchExecution(project.id, task.slug, {});
+  }
+
+  private async onGate1ChangesRequested(
+    project: ProjectConfig,
+    task: TaskState,
+    event: GateDecisionEvent,
+  ): Promise<void> {
+    const docToken = task.gate1DocToken;
+    if (!docToken) {
+      throw new WorkflowError('MISSING_REVIEW_DOC', `Task "${task.slug}" has no Gate-1 review doc.`);
+    }
+    const specWorktreePath = this.requireSpecWorktree(task);
+    const pkg = await readChangePackage(specWorktreePath, task.slug);
+    const comments = await new CloudDocBatchCommentsClient(
+      this.options.getClient(project.id),
+    ).fetchAndMapUnresolvedComments(docToken, pkg.canonicalFiles);
+    const nextRound = task.revisionRound + 1;
+
+    const revisedStage: TaskStage = project.initialized ? 'intake' : 'initializing';
+    this.store.updateTaskState(project.id, task.slug, (current) => ({
+      ...current,
+      stage: revisedStage,
+      updatedAt: this.nowFn().toISOString(),
+    }));
+    await this.updateProgressCard(project.id, task.slug, {
+      stage: revisedStage,
+      currentAction: `Applying ${comments.length} inline review comment(s) for Gate-1 Round ${nextRound}`,
+    });
+    await this.syncTaskOutbound(project.id, task.slug);
+
+    const applied = await this.applySpecRevision({
+      project,
+      task: this.store.readTaskState(project.id, task.slug),
+      reason: 'gate1_request_changes',
+      operatorId: event.operatorId,
+      specWorktreePath,
+      changeDir: pkg.changeDir,
+      comments,
+      ...(event.remark ? { remark: event.remark } : {}),
+      nextRound,
+    });
+
+    await this.resolveCommentThreads(
+      project.id,
+      docToken,
+      comments,
+      applied.resolutionById,
+      `Resolved in Gate-1 Round ${nextRound}: `,
+    );
+
+    await this.submitGate1Internal(project.id, task.slug, {
+      round: nextRound,
+      deltas: applied.deltas,
+      touchedPaths: applied.touchedPaths,
+    });
+  }
+
+  /**
+   * Zero-code baseline initialization (`initialized: false`): the verified Maintainer's
+   * Gate-1 approval doubles as baseline acceptance and runs the `Spec`-only merge.
+   */
+  private async onBaselineApproved(
+    project: ProjectConfig,
+    task: TaskState,
+    event: GateDecisionEvent,
+  ): Promise<void> {
+    const nowIso = this.nowFn().toISOString();
+    this.store.updateTaskState(project.id, task.slug, (current) => ({
+      ...current,
+      stage: 'merging',
+      approvalState: {
+        ...current.approvalState,
+        gate2: {
+          status: 'approved',
+          approved: true,
+          approvedBy: event.operatorId,
+          approvedByName: event.operatorName,
+          approvedAt: nowIso,
+          decidedAt: nowIso,
+          remark: BASELINE_MERGE_REMARK,
+        },
+      },
+      updatedAt: nowIso,
+    }));
+    await this.updateProgressCard(project.id, task.slug, {
+      stage: 'merging',
+      currentAction: 'Merging approved baseline spec/ into Spec Repo',
+    });
+
+    const specRepoPath = this.worktreeManager.getSpecRepoPath(project.id);
+    const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${project.baseBranch}`);
+    const result = await this.merger.mergeAcceptedTask({
+      project,
+      task: this.store.readTaskState(project.id, task.slug),
+      maintainerId: event.operatorId,
+      requireAllTasksChecked: false,
+      cleanupWorktreesOnMerge: true,
+      now: this.nowFn(),
+    });
+    if (result.status !== 'merged') {
+      await this.markTaskBlocked(
+        project.id,
+        task.slug,
+        `Baseline merge paused for Maintainer arbitration: ${(result.contradictions ?? []).map((c) => c.reason).join('; ')}`,
+      );
+      return;
+    }
+
+    this.store.updateProjectConfig(project.id, (current) => ({ ...current, initialized: true }));
+    await this.finalizeMerged(project.id, task.slug, preSpecSha, result);
+    try {
+      await this.bitableSync?.syncProjectConfigOutbound?.(project.id);
+    } catch (error) {
+      this.logger.warn('Failed to push initialized project config to Feishu Base', {
+        error: errorMessage(error),
+      });
+    }
+    await this.replyToThread(
+      project.id,
+      task.slug,
+      `Baseline Spec approved by ${event.operatorName} and merged into \`${project.baseBranch}\`. Project initialization is complete: Project Members can now @Bot to submit requests.`,
+    );
+    await this.options.onProjectInitialized?.(project.id);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Post-Gate-1 execution (Coder + fresh-session Reviewer)
+  // ---------------------------------------------------------------------------
+
+  private globalAgentConfig(): GlobalAgentConfig {
+    return this.store.readGlobalConfig();
+  }
+
+  private launchExecution(projectId: string, slug: string, launch: ExecutionLaunchOptions): void {
+    const key = this.taskKey(projectId, slug);
+    const execution = (async () => {
+      const project = this.store.readProjectConfig(projectId);
+      const task = this.store.readTaskState(projectId, slug);
+      const handle = await startSpecApplySubagent({
+        specovoHome: this.store.homeDir,
+        globalConfig: this.globalAgentConfig(),
+        projectConfig: project,
+        taskState: task,
+        codeWorktreePath: this.requireCodeWorktree(task),
+        specWorktreePath: this.requireSpecWorktree(task),
+        bashExecutor: this.bashExecutor,
+        worktreePort: this.worktreePort,
+        models: this.options.models,
+        ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
+        ...(this.options.maxReworkRounds ? { maxReworkRounds: this.options.maxReworkRounds } : {}),
+        ...(this.options.heartbeatIntervalMs !== undefined
+          ? { heartbeatIntervalMs: this.options.heartbeatIntervalMs }
+          : {}),
+        onHeartbeat: (heartbeat) => this.onExecutionHeartbeat(projectId, slug, heartbeat, true),
+        ...(launch.bugfixRemark ? { gate2BugfixRemark: launch.bugfixRemark } : {}),
+      });
+      this.executions.set(key, handle);
+      this.orchestrator.attachBackgroundSpecApply(projectId, task.threadId, handle);
+
+      let result: SpecApplyExecutionResult;
+      try {
+        result = await handle.result;
+      } catch (error) {
+        if (isCancellationError(error)) {
+          this.logger.info('spec-apply Subagent cancelled', { projectId, slug });
+          return;
+        }
+        throw error;
+      } finally {
+        if (this.executions.get(key) === handle) {
+          this.executions.delete(key);
+        }
+      }
+      await this.enqueueTaskJob(projectId, slug, 'execution-complete', () =>
+        this.onExecutionFinished(projectId, slug, result, launch),
+      );
+    })();
+
+    this.track(
+      execution.catch(async (error: unknown) => {
+        this.recordFailure(projectId, slug, 'execution', error);
+        await this.markTaskBlocked(projectId, slug, `Execution failed: ${errorMessage(error)}`);
+      }),
+    );
+  }
+
+  private onExecutionHeartbeat(
+    projectId: string,
+    slug: string,
+    heartbeat: ProgressHeartbeatEvent,
+    persistStage: boolean,
+  ): void {
+    const cardStage: TaskStage | undefined =
+      heartbeat.stage === 'coding' || heartbeat.stage === 'verifying' ? heartbeat.stage : undefined;
+    if (persistStage && cardStage) {
+      try {
+        this.store.updateTaskState(projectId, slug, (current) =>
+          current.stage === 'coding' || current.stage === 'verifying'
+            ? {
+                ...current,
+                stage: cardStage,
+                reworkRound: heartbeat.reworkRound ?? current.reworkRound ?? 1,
+                updatedAt: this.nowFn().toISOString(),
+              }
+            : current,
+        );
+      } catch (error) {
+        this.logger.warn('Failed to persist heartbeat stage', { error: errorMessage(error) });
+      }
+    }
+    const card = this.progressCards.get(this.taskKey(projectId, slug));
+    if (!card) {
+      return;
+    }
+    const patch: Partial<ThreadProgressCardState> = {
+      currentAction: heartbeat.action,
+      reworkRound: { current: heartbeat.reworkRound ?? 1, max: heartbeat.maxReworkRounds },
+      ...(persistStage && cardStage ? { stage: cardStage } : {}),
+    };
+    void card.updateProgress(patch).catch((error: unknown) => {
+      this.logger.warn('Progress card heartbeat update failed', { error: errorMessage(error) });
+    });
+  }
+
+  private async onExecutionFinished(
+    projectId: string,
+    slug: string,
+    result: SpecApplyExecutionResult,
+    launch: ExecutionLaunchOptions,
+  ): Promise<void> {
+    const task = this.store.readTaskState(projectId, slug);
+    if (task.stage !== 'coding' && task.stage !== 'verifying') {
+      this.logger.warn('Discarded spec-apply result for task no longer coding', {
+        projectId,
+        slug,
+        stage: task.stage,
+      });
+      return;
+    }
+
+    if (result.status !== 'ready_for_gate_2' || !result.reviewerReport) {
+      const summary =
+        result.status === 'exhausted_rework'
+          ? `Reviewer auto-rework exhausted after ${result.roundsUsed} round(s) with ${result.reviewerReport?.mustFix.length ?? 0} Must Fix remaining`
+          : `Coder execution blocked: ${result.errorMessage ?? 'unknown error'}`;
+      await this.markTaskBlocked(projectId, slug, summary);
+      return;
+    }
+
+    this.store.updateTaskState(projectId, slug, (current) => ({
+      ...current,
+      stage: 'outcome_review',
+      reworkRound: result.roundsUsed,
+      updatedAt: this.nowFn().toISOString(),
+    }));
+
+    let revision: { round: number; deltas: RevisionDeltaEntry[] } | undefined;
+    if (launch.gate2Bugfix) {
+      const fixSummary = `Fixed via incremental Coder + fresh-session Reviewer pass against the unchanged approved Spec (Reviewer round ${result.reviewerReport.round}, 0 Must Fix).`;
+      const resolutionById = new Map<string, string>(
+        launch.gate2Bugfix.comments.map((c) => [c.commentId, fixSummary]),
+      );
+      await this.resolveCommentThreads(
+        projectId,
+        launch.gate2Bugfix.docToken,
+        launch.gate2Bugfix.comments,
+        resolutionById,
+        `Resolved in Gate-2 Round ${launch.gate2Bugfix.round}: `,
+      );
+      const deltas: RevisionDeltaEntry[] = launch.gate2Bugfix.comments.map((c) => ({
+        priorFeedback: c.combinedFeedback || 'Inline Gate-2 comment',
+        ...(c.quote ? { quote: c.quote } : {}),
+        resolutionSummary: fixSummary,
+      }));
+      if (launch.gate2Bugfix.remark?.trim()) {
+        deltas.push({
+          priorFeedback: launch.gate2Bugfix.remark.trim(),
+          resolutionSummary: fixSummary,
+        });
+      }
+      revision = { round: launch.gate2Bugfix.round, deltas };
+    }
+
+    await this.submitGate2Internal(projectId, slug, result.reviewerReport, revision);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gate-2 transitions
+  // ---------------------------------------------------------------------------
+
+  private async onGate2ChangesRequested(
+    project: ProjectConfig,
+    task: TaskState,
+    event: GateDecisionEvent,
+  ): Promise<void> {
+    const docToken = task.gate2DocToken;
+    if (!docToken) {
+      throw new WorkflowError('MISSING_REVIEW_DOC', `Task "${task.slug}" has no Gate-2 review doc.`);
+    }
+    const specWorktreePath = this.requireSpecWorktree(task);
+    const pkg = await readChangePackage(specWorktreePath, task.slug);
+    const comments = await new CloudDocBatchCommentsClient(
+      this.options.getClient(project.id),
+    ).fetchAndMapUnresolvedComments(docToken, pkg.canonicalFiles);
+
+    const feedbackParts = [
+      ...comments.map((c) => c.combinedFeedback.trim()).filter((t) => t.length > 0),
+      ...(event.remark?.trim() ? [event.remark.trim()] : []),
+    ];
+    const joinedFeedback =
+      feedbackParts.join('\n') || 'Maintainer rejected the Gate-2 outcome without remarks.';
+    const requiresSpecChange = feedbackParts.some(
+      (part) => classifyGate2RejectionRemark(part).kind === 'requirement_or_constitution_change',
+    );
+
+    const routing = await routeGate2Rejection({
+      projectConfig: project,
+      taskState: task,
+      maintainerId: event.operatorId,
+      rejectionRemark: joinedFeedback,
+      explicitKind: requiresSpecChange ? 'requirement_or_constitution_change' : 'implementation_bug',
+      worktreePort: this.worktreePort,
+    });
+
+    if (routing.action === 'rollback_to_gate_1') {
+      const nowIso = this.nowFn().toISOString();
+      this.store.updateTaskState(project.id, task.slug, (current) => {
+        const rest = withoutCodeWorktree(current);
+        return {
+          ...rest,
+          stage: 'intake',
+          reworkRound: 0,
+          approvalState: {
+            ...current.approvalState,
+            gate1: {
+              ...(current.approvalState.gate1 ?? { status: 'changes_requested' }),
+              status: 'changes_requested',
+              approved: false,
+              remark: 'Gate-2 requirement change: Code worktree rolled back for Gate-1 re-entry.',
+            },
+          },
+          updatedAt: nowIso,
+        };
+      });
+      await this.updateProgressCard(project.id, task.slug, {
+        stage: 'intake',
+        currentAction:
+          'Requirement change detected at Gate 2: Code worktree rolled back; revising Spec for Gate-1 re-entry',
+        reworkRound: undefined,
+      });
+      await this.syncTaskOutbound(project.id, task.slug);
+
+      const nextGate1Round =
+        (this.lastRoundByGate.get(this.gateKey(project.id, task.slug, 'gate_1')) ?? 1) + 1;
+      const applied = await this.applySpecRevision({
+        project,
+        task: this.store.readTaskState(project.id, task.slug),
+        reason: 'gate2_requirement_change',
+        operatorId: event.operatorId,
+        specWorktreePath,
+        changeDir: pkg.changeDir,
+        comments,
+        ...(event.remark ? { remark: event.remark } : {}),
+        nextRound: nextGate1Round,
+      });
+      await this.resolveCommentThreads(
+        project.id,
+        docToken,
+        comments,
+        applied.resolutionById,
+        'Requirement change routed through Gate-1 re-entry (Code worktree rolled back): ',
+      );
+      await this.submitGate1Internal(project.id, task.slug, {
+        round: nextGate1Round,
+        deltas: applied.deltas,
+        touchedPaths: applied.touchedPaths,
+      });
+      return;
+    }
+
+    this.store.updateTaskState(project.id, task.slug, (current) => ({
+      ...current,
+      stage: 'coding',
+      updatedAt: this.nowFn().toISOString(),
+    }));
+    await this.updateProgressCard(project.id, task.slug, {
+      stage: 'coding',
+      currentAction: `Incremental Coder + fresh Reviewer bugfix pass for ${Math.max(comments.length, 1)} Gate-2 finding(s)`,
+    });
+    await this.syncTaskOutbound(project.id, task.slug);
+    this.launchExecution(project.id, task.slug, {
+      bugfixRemark: joinedFeedback,
+      gate2Bugfix: {
+        round: task.revisionRound + 1,
+        docToken,
+        comments,
+        ...(event.remark ? { remark: event.remark } : {}),
+      },
+    });
+  }
+
+  private async onGate2Approved(
+    project: ProjectConfig,
+    task: TaskState,
+    event: GateDecisionEvent,
+  ): Promise<void> {
+    this.store.updateTaskState(project.id, task.slug, (current) => ({
+      ...current,
+      stage: 'merging',
+      updatedAt: this.nowFn().toISOString(),
+    }));
+    await this.updateProgressCard(project.id, task.slug, {
+      stage: 'merging',
+      currentAction: `Gate-2 accepted by ${event.operatorName}; running serialized Spec-first merge`,
+    });
+    await this.syncTaskOutbound(project.id, task.slug);
+    await this.runSpecFirstMerge(project, task.slug, event.operatorId);
+  }
+
+  private async runSpecFirstMerge(
+    project: ProjectConfig,
+    slug: string,
+    maintainerId: string,
+  ): Promise<void> {
+    const specRepoPath = this.worktreeManager.getSpecRepoPath(project.id);
+    const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${project.baseBranch}`);
+    let result: PairedMergeResult;
+    try {
+      result = await this.merger.mergeAcceptedTask({
+        project,
+        task: this.store.readTaskState(project.id, slug),
+        maintainerId,
+        reconcileCode: (context) => this.reconcileWithCoderAndReviewer(project.id, slug, context),
+        cleanupWorktreesOnMerge: true,
+        now: this.nowFn(),
+      });
+    } catch (error) {
+      this.recordFailure(project.id, slug, 'spec-first-merge', error);
+      await this.markTaskBlocked(project.id, slug, `Spec-first merge failed: ${errorMessage(error)}`);
+      return;
+    }
+    if (result.status !== 'merged') {
+      await this.markTaskBlocked(
+        project.id,
+        slug,
+        `Spec-first merge paused for Maintainer arbitration: ${(result.contradictions ?? []).map((c) => c.reason).join('; ')}`,
+      );
+      return;
+    }
+    await this.finalizeMerged(project.id, slug, preSpecSha, result);
+  }
+
+  /**
+   * `SpecFirstMerger` post-advance reconciliation hook: dispatches `Coder` + a brand-new
+   * fresh-session `Reviewer` guided by the newly synced authoritative `spec/` and latest code.
+   */
+  private async reconcileWithCoderAndReviewer(
+    projectId: string,
+    slug: string,
+    context: CodeReconciliationContext,
+  ): Promise<CodeReconciliationResult> {
+    const project = this.store.readProjectConfig(projectId);
+    const task = this.store.readTaskState(projectId, slug);
+    await this.updateProgressCard(projectId, slug, {
+      stage: 'merging',
+      currentAction: `Reconciling with advanced ${context.baseBranch} via Coder + fresh Reviewer`,
+    });
+    const remark = [
+      `Post-advance Spec-first merge reconciliation for change ${slug}.`,
+      `Code baseBranch "${context.baseBranch}" advanced from ${context.previousMergeBaseSha} to ${context.latestBaseSha}.`,
+      context.hasGitConflicts
+        ? `Resolve Git conflicts in: ${context.conflictedFiles.join(', ')}.`
+        : 'No textual Git conflicts; re-verify every scenario against the merged code.',
+      'Reconcile strictly against the newly synced authoritative spec/ in the Spec worktree plus the latest base-branch code, then re-run all tests until green.',
+    ].join('\n');
+
+    const handle = await startSpecApplySubagent({
+      specovoHome: this.store.homeDir,
+      globalConfig: this.globalAgentConfig(),
+      projectConfig: project,
+      taskState: task,
+      codeWorktreePath: context.codeWorktreePath,
+      specWorktreePath: context.specWorktreePath,
+      bashExecutor: this.bashExecutor,
+      models: this.options.models,
+      ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
+      ...(this.options.maxReworkRounds ? { maxReworkRounds: this.options.maxReworkRounds } : {}),
+      ...(this.options.heartbeatIntervalMs !== undefined
+        ? { heartbeatIntervalMs: this.options.heartbeatIntervalMs }
+        : {}),
+      onHeartbeat: (heartbeat) => this.onExecutionHeartbeat(projectId, slug, heartbeat, false),
+      gate2BugfixRemark: remark,
+    });
+    const result = await handle.result;
+    const verified =
+      result.status === 'ready_for_gate_2' && (result.reviewerReport?.passed ?? false);
+    return {
+      resolved: result.status === 'ready_for_gate_2',
+      verifiedByReviewer: verified,
+      summary:
+        result.status === 'ready_for_gate_2'
+          ? `Reconciled and re-verified by fresh Reviewer in ${result.roundsUsed} round(s).`
+          : `Reconciliation ${result.status}: ${result.errorMessage ?? `${result.reviewerReport?.mustFix.length ?? 0} Must Fix remaining`}`,
+    };
+  }
+
+  private async finalizeMerged(
+    projectId: string,
+    slug: string,
+    preSpecSha: string | null,
+    result: PairedMergeResult,
+  ): Promise<void> {
+    const specRepoPath = this.worktreeManager.getSpecRepoPath(projectId);
+    const specRoot = path.join(specRepoPath, 'spec');
+    let specDocUrl: string | undefined;
+    try {
+      const modified =
+        preSpecSha && result.specCommitSha
+          ? await listChangedLivingSpecPaths(specRepoPath, preSpecSha, result.specCommitSha)
+          : [];
+      const mirror = this.getMirror(projectId);
+      const archived = await mirror.syncGate2MergeAndArchive({
+        specRootDir: specRoot,
+        changeSlug: slug,
+        archivedFolderName: path.posix.basename(result.archiveRelativePath ?? slug),
+        modifiedLivingSpecPaths: modified,
+      });
+      specDocUrl = archived.archivedFolderToken
+        ? mirror.getFolderUrl(archived.archivedFolderToken)
+        : undefined;
+    } catch (error) {
+      this.recordFailure(projectId, slug, 'cloud-docs-archive', error);
+    }
+
+    this.store.updateTaskState(projectId, slug, (current) => ({
+      ...current,
+      stage: 'merged',
+      ...(result.specCommitSha ? { specCommitSha: result.specCommitSha } : {}),
+      ...(result.codeCommitSha ? { codeCommitSha: result.codeCommitSha } : {}),
+      updatedAt: this.nowFn().toISOString(),
+    }));
+    await this.updateProgressCard(projectId, slug, {
+      stage: 'merged',
+      currentAction: undefined,
+      reworkRound: undefined,
+      ...(specDocUrl ? { specDocUrl } : {}),
+    });
+    this.progressCards.get(this.taskKey(projectId, slug))?.stopHeartbeat();
+    await this.syncTaskOutbound(projectId, slug);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Batch revisions
+  // ---------------------------------------------------------------------------
+
+  private async applySpecRevision(request: {
+    project: ProjectConfig;
+    task: TaskState;
+    reason: SpecRevisionReason;
+    operatorId: string;
+    specWorktreePath: string;
+    changeDir: string;
+    comments: readonly MappedBatchDocumentComment[];
+    remark?: string;
+    nextRound: number;
+  }): Promise<AppliedRevision> {
+    const revisionComments: RevisionCommentInput[] = request.comments.map((c) => ({
+      commentId: c.commentId,
+      isWhole: c.isWhole,
+      ...(c.quote ? { quote: c.quote } : {}),
+      feedback: c.combinedFeedback,
+      sourceMatches: c.sourceMatches,
+    }));
+    const result = await this.revisionAuthor.reviseChangePackage({
+      project: request.project,
+      task: request.task,
+      reason: request.reason,
+      operatorId: request.operatorId,
+      specWorktreePath: request.specWorktreePath,
+      changeDir: request.changeDir,
+      comments: revisionComments,
+      ...(request.remark ? { remark: request.remark } : {}),
+      nextRound: request.nextRound,
+    });
+
+    const guard = await checkPreSyncSpecImmutability({
+      specWorktreePath: request.specWorktreePath,
+      baseBranch: request.project.baseBranch,
+      restoreOnViolation: true,
+    });
+    if (!guard.clean) {
+      this.logger.warn('Restored baseline spec paths mutated during batch revision', {
+        violatedPaths: guard.violatedPaths,
+      });
+    }
+    const touchedPaths = await commitChangePackage(
+      request.specWorktreePath,
+      request.task.slug,
+      `Revise change package ${request.task.slug} for review round ${request.nextRound}`,
+    );
+
+    const resolutionById = new Map<string, string>();
+    for (const comment of request.comments) {
+      const fromAuthor = result.resolutions.find((r) => r.commentId === comment.commentId);
+      const target = comment.sourceMatches[0]?.relativePath;
+      resolutionById.set(
+        comment.commentId,
+        fromAuthor?.resolutionSummary.trim() ||
+          (target ? `Revised ${target}.` : `Addressed in round ${request.nextRound}.`),
+      );
+    }
+
+    const deltas: RevisionDeltaEntry[] = request.comments.map((comment) => ({
+      priorFeedback: comment.combinedFeedback.trim() || 'Inline review comment',
+      ...(comment.quote ? { quote: comment.quote } : {}),
+      resolutionSummary: resolutionById.get(comment.commentId) ?? 'Addressed.',
+      ...(comment.sourceMatches[0] ? { targetFile: comment.sourceMatches[0].relativePath } : {}),
+    }));
+    if (request.remark?.trim()) {
+      deltas.push({
+        priorFeedback: request.remark.trim(),
+        resolutionSummary: result.summary?.trim()
+          ? firstSentence(result.summary, `Addressed in round ${request.nextRound}.`)
+          : `Addressed in round ${request.nextRound}.`,
+      });
+    }
+    if (deltas.length === 0) {
+      deltas.push({
+        priorFeedback: 'Maintainer requested changes without inline comments.',
+        resolutionSummary:
+          touchedPaths.length > 0
+            ? `Revised ${touchedPaths.join(', ')}.`
+            : 'Re-submitted the change package for another review round.',
+      });
+    }
+
+    return { deltas, touchedPaths, resolutionById };
+  }
+
+  private async resolveCommentThreads(
+    projectId: string,
+    docToken: string,
+    comments: readonly MappedBatchDocumentComment[],
+    resolutionById: ReadonlyMap<string, string>,
+    prefix: string,
+  ): Promise<void> {
+    if (comments.length === 0) {
+      return;
+    }
+    const client = new CloudDocBatchCommentsClient(this.options.getClient(projectId));
+    await client.resolveCommentBatch(
+      docToken,
+      comments.map((comment) => ({
+        commentId: comment.commentId,
+        isWhole: comment.isWhole,
+        replyText: `${prefix}${resolutionById.get(comment.commentId) ?? 'Addressed.'}`,
+      })),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle actions: pause, abandon, retry, paired revert
+  // ---------------------------------------------------------------------------
+
+  public async pauseTask(projectId: string, slug: string, operatorId: string): Promise<void> {
+    await this.enqueueTaskJob(projectId, slug, 'pause', () =>
+      this.pauseTaskInternal(projectId, slug, operatorId),
+    );
+  }
+
+  public async abandonTask(projectId: string, slug: string, operatorId: string): Promise<void> {
+    await this.enqueueTaskJob(projectId, slug, 'abandon', () =>
+      this.abandonTaskInternal(projectId, slug, operatorId),
+    );
+  }
+
+  public async retryTask(projectId: string, slug: string, operatorId: string): Promise<void> {
+    await this.enqueueTaskJob(projectId, slug, 'retry', () =>
+      this.retryTaskInternal(projectId, slug, operatorId),
+    );
+  }
+
+  private assertRequesterOrMaintainer(project: ProjectConfig, task: TaskState, operatorId: string): void {
+    const trimmed = operatorId.trim();
+    const isRequester = trimmed.length > 0 && task.requesterId === trimmed;
+    const allowed = isRequester || isVerifiedMaintainer(project, trimmed);
+    if (!allowed) {
+      throw new WorkflowError(
+        'UNAUTHORIZED_OPERATOR',
+        `Operator "${operatorId}" is neither the requester nor a Maintainer for "${task.slug}".`,
+      );
+    }
+  }
+
+  private dropApprovalSessions(projectId: string, slug: string): void {
+    this.activeSessionByGate.delete(this.gateKey(projectId, slug, 'gate_1'));
+    this.activeSessionByGate.delete(this.gateKey(projectId, slug, 'gate_2'));
+  }
+
+  private async pauseTaskInternal(projectId: string, slug: string, operatorId: string): Promise<void> {
+    const project = this.store.readProjectConfig(projectId);
+    const task = this.store.readTaskState(projectId, slug);
+    this.assertRequesterOrMaintainer(project, task, operatorId);
+    if (TERMINAL_STAGES.has(task.stage) || task.stage === 'merging') {
+      throw new WorkflowError('INVALID_STAGE', `Task "${slug}" cannot be paused from "${task.stage}".`);
+    }
+
+    const paused = await this.orchestrator.handlePauseAndRevise({
+      projectConfig: project,
+      threadId: task.threadId,
+      operatorId,
+      changeSlug: slug,
+    });
+    const running = this.executions.get(this.taskKey(projectId, slug));
+    if (running?.isRunning()) {
+      await running.cancel();
+    }
+    if (!paused.rolledBackCodeWorktree && task.codeWorktreePath) {
+      await this.worktreePort.rollbackCodeWorktree(projectId, slug);
+    }
+    this.dropApprovalSessions(projectId, slug);
+
+    this.store.updateTaskState(projectId, slug, (current) => {
+      const rest = withoutCodeWorktree(current);
+      const { gate2: _gate2, ...approvalRest } = current.approvalState;
+      return {
+        ...rest,
+        stage: 'paused',
+        reworkRound: 0,
+        approvalState: {
+          ...approvalRest,
+          ...(current.approvalState.gate1
+            ? {
+                gate1: {
+                  ...current.approvalState.gate1,
+                  status: 'changes_requested',
+                  approved: false,
+                  remark: 'Paused for requirement revision; Gate-1 re-approval required.',
+                },
+              }
+            : {}),
+        },
+        updatedAt: this.nowFn().toISOString(),
+      };
+    });
+    await this.updateProgressCard(projectId, slug, {
+      stage: 'paused',
+      currentAction: undefined,
+      reworkRound: undefined,
+    });
+    await this.syncTaskOutbound(projectId, slug);
+  }
+
+  private async abandonTaskInternal(projectId: string, slug: string, operatorId: string): Promise<void> {
+    const project = this.store.readProjectConfig(projectId);
+    const task = this.store.readTaskState(projectId, slug);
+    this.assertRequesterOrMaintainer(project, task, operatorId);
+    if (TERMINAL_STAGES.has(task.stage) || task.stage === 'merging') {
+      throw new WorkflowError('INVALID_STAGE', `Task "${slug}" cannot be abandoned from "${task.stage}".`);
+    }
+    const running = this.executions.get(this.taskKey(projectId, slug));
+    if (running?.isRunning()) {
+      await running.cancel();
+    }
+    await this.worktreeManager.teardownTaskWorktrees({ project, slug, deleteBranches: true });
+    this.dropApprovalSessions(projectId, slug);
+    this.store.updateTaskState(projectId, slug, (current) => ({
+      ...withoutCodeWorktree(current),
+      stage: 'abandoned',
+      updatedAt: this.nowFn().toISOString(),
+    }));
+    await this.updateProgressCard(projectId, slug, {
+      stage: 'abandoned',
+      currentAction: undefined,
+      reworkRound: undefined,
+    });
+    this.progressCards.get(this.taskKey(projectId, slug))?.stopHeartbeat();
+    await this.syncTaskOutbound(projectId, slug);
+  }
+
+  private async retryTaskInternal(projectId: string, slug: string, operatorId: string): Promise<void> {
+    const project = this.store.readProjectConfig(projectId);
+    if (!isVerifiedMaintainer(project, operatorId)) {
+      throw new WorkflowError('UNAUTHORIZED_MAINTAINER', `Only Maintainers may retry "${slug}".`);
+    }
+    const task = this.store.readTaskState(projectId, slug);
+    if (task.stage !== 'blocked') {
+      throw new WorkflowError('INVALID_STAGE', `Task "${slug}" is not blocked (stage "${task.stage}").`);
+    }
+    if (task.approvalState.gate2?.status === 'approved') {
+      this.store.updateTaskState(projectId, slug, (current) => ({
+        ...current,
+        stage: 'merging',
+        updatedAt: this.nowFn().toISOString(),
+      }));
+      await this.updateProgressCard(projectId, slug, {
+        stage: 'merging',
+        currentAction: 'Retrying serialized Spec-first merge',
+      });
+      await this.runSpecFirstMerge(project, slug, task.approvalState.gate2.approvedBy ?? operatorId);
+      return;
+    }
+    if (task.approvalState.gate1?.status === 'approved' && task.codeWorktreePath) {
+      this.store.updateTaskState(projectId, slug, (current) => ({
+        ...current,
+        stage: 'coding',
+        updatedAt: this.nowFn().toISOString(),
+      }));
+      await this.updateProgressCard(projectId, slug, {
+        stage: 'coding',
+        currentAction: 'Retrying Coder + fresh Reviewer execution',
+      });
+      this.launchExecution(projectId, slug, {});
+      return;
+    }
+    this.store.updateTaskState(projectId, slug, (current) => ({
+      ...current,
+      stage: project.initialized ? 'intake' : 'initializing',
+      updatedAt: this.nowFn().toISOString(),
+    }));
+    await this.submitGate1Internal(projectId, slug);
+  }
+
+  /**
+   * `Maintainer`-only one-click paired `git revert` requested from `Changes Flow Table`.
+   */
+  public async revertMergedTask(request: PairedRevertRequest): Promise<PairedRevertResult> {
+    const project = this.store.readProjectConfig(request.projectId);
+    if (!isVerifiedMaintainer(project, request.operatorId)) {
+      return { ok: false, reason: `Operator "${request.operatorId}" is not a verified Maintainer.` };
+    }
+    try {
+      const result = await this.merger.revertMergedTask({
+        project,
+        task: {
+          slug: request.taskSlug,
+          projectId: request.projectId,
+          specCommitSha: request.specCommitSha,
+          codeCommitSha: request.codeCommitSha,
+        },
+        maintainerId: request.operatorId,
+      });
+      if (result.status !== 'reverted') {
+        return {
+          ok: false,
+          reason: `Paired revert aborted safely (${result.conflictRepo ?? 'unknown'} conflict): ${result.conflictDetails ?? 'subsequent commits conflict'}`,
+        };
+      }
+      return {
+        ok: true,
+        ...(result.specRevertCommitSha ? { revertSpecCommitSha: result.specRevertCommitSha } : {}),
+        ...(result.codeRevertCommitSha ? { revertCodeCommitSha: result.codeRevertCommitSha } : {}),
+      };
+    } catch (error) {
+      return { ok: false, reason: errorMessage(error) };
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Progress card, thread replies & Bitable helpers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Creates (once) the single in-place thread progress card for a task.
+   */
+  public async ensureProgressCard(
+    projectId: string,
+    slug: string,
+  ): Promise<ThreadProgressCardController | undefined> {
+    const key = this.taskKey(projectId, slug);
+    const existing = this.progressCards.get(key);
+    if (existing) {
+      return existing;
+    }
+    const task = this.store.readTaskState(projectId, slug);
+    const anchor = this.threadAnchors.get(key) ?? task.progressCardMessageId;
+    if (!anchor) {
+      this.logger.warn('No thread anchor registered for progress card', { projectId, slug });
+      return undefined;
+    }
+    const controller = new ThreadProgressCardController({
+      client: this.options.getClient(projectId),
+      initialState: {
+        projectId,
+        taskSlug: slug,
+        ...(task.title ? { title: task.title } : {}),
+        requesterId: task.requesterId,
+        stage: task.stage,
+      },
+      replyToMessageId: anchor,
+      getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
+      onPauseAndRevise: ({ operatorId }) => {
+        this.deferTaskJob(projectId, slug, 'pause', () =>
+          this.pauseTaskInternal(projectId, slug, operatorId),
+        );
+      },
+      onAbandonAndClose: ({ operatorId }) => {
+        this.deferTaskJob(projectId, slug, 'abandon', () =>
+          this.abandonTaskInternal(projectId, slug, operatorId),
+        );
+      },
+      onRetry: ({ operatorId }) => {
+        this.deferTaskJob(projectId, slug, 'retry', () =>
+          this.retryTaskInternal(projectId, slug, operatorId),
+        );
+      },
+      ...(this.options.progressHeartbeatIntervalMs !== undefined
+        ? { heartbeatIntervalMs: this.options.progressHeartbeatIntervalMs }
+        : {}),
+      ...(this.options.remindCooldownMs !== undefined
+        ? { remindCooldownMs: this.options.remindCooldownMs }
+        : {}),
+      now: () => this.nowFn().getTime(),
+    });
+    this.progressCards.set(key, controller);
+    const started = await controller.ensureStarted();
+    if (started.messageId && !task.progressCardMessageId) {
+      this.store.updateTaskState(projectId, slug, (current) => ({
+        ...current,
+        progressCardMessageId: started.messageId,
+      }));
+    }
+    return controller;
+  }
+
+  private async updateProgressCard(
+    projectId: string,
+    slug: string,
+    patch: Partial<Omit<ThreadProgressCardState, 'projectId' | 'taskSlug' | 'requesterId'>>,
+  ): Promise<void> {
+    try {
+      const card = await this.ensureProgressCard(projectId, slug);
+      await card?.updateProgress(patch);
+    } catch (error) {
+      this.logger.warn('Progress card update failed', {
+        projectId,
+        slug,
+        error: errorMessage(error),
+      });
+    }
+  }
+
+  private async replyToThread(projectId: string, slug: string, text: string): Promise<void> {
+    const key = this.taskKey(projectId, slug);
+    const anchor =
+      this.threadAnchors.get(key) ?? this.store.readTaskState(projectId, slug).progressCardMessageId;
+    if (!anchor) {
+      return;
+    }
+    try {
+      await replyInThread(this.options.getClient(projectId), anchor, text);
+    } catch (error) {
+      this.logger.warn('Thread reply failed', { projectId, slug, error: errorMessage(error) });
+    }
+  }
+
+  private async syncTaskOutbound(projectId: string, slug: string): Promise<void> {
+    if (!this.bitableSync) {
+      return;
+    }
+    try {
+      await this.bitableSync.syncTaskOutbound(projectId, slug);
+    } catch (error) {
+      this.logger.warn('Changes Flow Table outbound sync failed', {
+        projectId,
+        slug,
+        error: errorMessage(error),
+      });
+    }
+  }
+
+  private async markTaskBlocked(projectId: string, slug: string, summary: string): Promise<void> {
+    try {
+      this.store.updateTaskState(projectId, slug, (current) =>
+        TERMINAL_STAGES.has(current.stage)
+          ? current
+          : { ...current, stage: 'blocked', updatedAt: this.nowFn().toISOString() },
+      );
+    } catch (error) {
+      this.logger.error('Failed to persist blocked stage', { error: errorMessage(error) });
+    }
+    await this.updateProgressCard(projectId, slug, { stage: 'blocked', errorSummary: summary });
+    await this.syncTaskOutbound(projectId, slug);
+  }
+
+  private async listMaintainerRecipients(projectId: string): Promise<MaintainerRecipient[]> {
+    const project = this.store.readProjectConfig(projectId);
+    return Promise.all(
+      project.maintainers.map(async (openId) => ({
+        openId,
+        name: await this.resolveName(projectId, openId),
+      })),
+    );
+  }
+
+  private async resolveName(projectId: string, openId: string): Promise<string> {
+    if (!this.options.resolveMemberName) {
+      return openId;
+    }
+    try {
+      const name = await this.options.resolveMemberName(projectId, openId);
+      return name.trim() || openId;
+    } catch {
+      return openId;
+    }
+  }
+
+  private requireSpecWorktree(task: TaskState): string {
+    if (!task.specWorktreePath) {
+      throw new WorkflowError('MISSING_WORKTREE', `Task "${task.slug}" has no Spec worktree.`);
+    }
+    return task.specWorktreePath;
+  }
+
+  private requireCodeWorktree(task: TaskState): string {
+    if (!task.codeWorktreePath) {
+      throw new WorkflowError('MISSING_WORKTREE', `Task "${task.slug}" has no Code worktree.`);
+    }
+    return task.codeWorktreePath;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-task serialized job queue
+  // ---------------------------------------------------------------------------
+
+  private taskKey(projectId: string, slug: string): string {
+    return `${projectId}/${slug}`;
+  }
+
+  private gateKey(projectId: string, slug: string, gate: GateKind): string {
+    return `${projectId}/${slug}/${gate}`;
+  }
+
+  private track<T>(promise: Promise<T>): Promise<T> {
+    this.inflight.add(promise);
+    void promise.then(
+      () => this.inflight.delete(promise),
+      () => this.inflight.delete(promise),
+    );
+    return promise;
+  }
+
+  private recordFailure(projectId: string, slug: string, job: string, error: unknown): void {
+    const failure: WorkflowJobFailure = {
+      projectId,
+      slug,
+      job,
+      message: errorMessage(error),
+      at: this.nowFn().toISOString(),
+    };
+    this.failures.push(failure);
+    if (this.failures.length > 200) {
+      this.failures.shift();
+    }
+    this.logger.error('Workflow job failed', { ...failure });
+  }
+
+  private enqueueTaskJob<T>(
+    projectId: string,
+    slug: string,
+    label: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = this.taskKey(projectId, slug);
+    const previous = this.taskQueues.get(key) ?? Promise.resolve();
+    const run = previous.then(fn);
+    const settled = run.then(
+      () => undefined,
+      (error: unknown) => {
+        this.recordFailure(projectId, slug, label, error);
+      },
+    );
+    this.taskQueues.set(key, settled);
+    void settled.then(() => {
+      if (this.taskQueues.get(key) === settled) {
+        this.taskQueues.delete(key);
+      }
+    });
+    this.track(settled);
+    return run;
+  }
+
+  /**
+   * Schedules a fire-and-forget task job; failures mark the task `blocked`.
+   */
+  private deferTaskJob(projectId: string, slug: string, label: string, fn: () => Promise<void>): void {
+    void this.enqueueTaskJob(projectId, slug, label, fn).catch(async (error: unknown) => {
+      if (error instanceof WorkflowError && error.code === 'UNAUTHORIZED_OPERATOR') {
+        return;
+      }
+      await this.markTaskBlocked(projectId, slug, `${label} failed: ${errorMessage(error)}`);
+    });
+  }
+}
