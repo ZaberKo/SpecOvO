@@ -1,0 +1,785 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  APPROVAL_CARD_ACTIONS,
+  ApprovalCardsController,
+  assertValidCardV2Schema,
+  buildMaintainerApprovalCard,
+  buildStreamingReplyCard,
+  buildThreadProgressCard,
+  CardSchemaViolationError,
+  escapeCardMarkdownText,
+  foldConclusionFirstReply,
+  parseTasksMarkdownChecklist,
+  PROGRESS_CARD_ACTIONS,
+  sanitizeCardUrl,
+  StreamingReplyCardSession,
+  ThreadProgressCardController,
+} from "../../../src/feishu/cards/index.js";
+import type {
+  CardKitV2Card,
+  CardKitV2CollapsiblePanel,
+  FeishuSdkClient,
+} from "../../../src/feishu/types.js";
+
+function createMockCardKitClient() {
+  let cardSeq = 0;
+  let msgSeq = 0;
+  const createdCards = new Map<string, CardKitV2Card>();
+  const updatedCards = new Map<string, CardKitV2Card[]>();
+  const settingsPatches: Array<{ cardId: string; settings: Record<string, unknown> }> = [];
+  const streamedContents: Array<{ cardId: string; elementId: string; content: string }> = [];
+  const threadReplies: Array<{ messageId: string; msgType: string; content: string }> = [];
+  const dmsCreated: Array<{ receiveId: string; msgType: string; content: string }> = [];
+
+  const client = {
+    cardkit: {
+      v1: {
+        card: {
+          create: vi.fn(async (payload: { data: { data: string } }) => {
+            const cardId = `card_${++cardSeq}`;
+            createdCards.set(cardId, JSON.parse(payload.data.data) as CardKitV2Card);
+            return { code: 0, data: { card_id: cardId } };
+          }),
+          update: vi.fn(
+            async (payload: { path: { card_id: string }; data: { card: { data: string } } }) => {
+              const parsed = JSON.parse(payload.data.card.data) as CardKitV2Card;
+              assertValidCardV2Schema(parsed);
+              const list = updatedCards.get(payload.path.card_id) ?? [];
+              list.push(parsed);
+              updatedCards.set(payload.path.card_id, list);
+              return { code: 0, data: {} };
+            },
+          ),
+          settings: vi.fn(
+            async (payload: { path: { card_id: string }; data: { settings: string } }) => {
+              settingsPatches.push({
+                cardId: payload.path.card_id,
+                settings: JSON.parse(payload.data.settings) as Record<string, unknown>,
+              });
+              return { code: 0, data: {} };
+            },
+          ),
+        },
+        cardElement: {
+          content: vi.fn(
+            async (payload: {
+              path: { card_id: string; element_id: string };
+              data: { content: string };
+            }) => {
+              streamedContents.push({
+                cardId: payload.path.card_id,
+                elementId: payload.path.element_id,
+                content: payload.data.content,
+              });
+              return { code: 0, data: {} };
+            },
+          ),
+        },
+      },
+    },
+    im: {
+      message: {
+        reply: vi.fn(
+          async (payload: {
+            path: { message_id: string };
+            data: { msg_type: string; content: string };
+          }) => {
+            threadReplies.push({
+              messageId: payload.path.message_id,
+              msgType: payload.data.msg_type,
+              content: payload.data.content,
+            });
+            return {
+              code: 0,
+              data: {
+                message_id: `om_reply_${++msgSeq}`,
+                thread_id: "omt_thread_1",
+              },
+            };
+          },
+        ),
+        create: vi.fn(
+          async (payload: {
+            data: { receive_id: string; msg_type: string; content: string };
+          }) => {
+            dmsCreated.push({
+              receiveId: payload.data.receive_id,
+              msgType: payload.data.msg_type,
+              content: payload.data.content,
+            });
+            return {
+              code: 0,
+              data: {
+                message_id: `om_dm_${++msgSeq}`,
+              },
+            };
+          },
+        ),
+      },
+    },
+  } as unknown as FeishuSdkClient;
+
+  return {
+    client,
+    createdCards,
+    updatedCards,
+    settingsPatches,
+    streamedContents,
+    threadReplies,
+    dmsCreated,
+  };
+}
+
+describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Controllers", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  describe("CardKit JSON 2.0 Structural Guard & Sanitization", () => {
+    it("rejects non-2.0 schemas, update_multi=false, and any form nested inside collapsible_panel", () => {
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "1.0",
+          body: { elements: [] },
+        }),
+      ).toThrow(CardSchemaViolationError);
+
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          config: { update_multi: false },
+          body: { elements: [] },
+        }),
+      ).toThrow(/update_multi=false/);
+
+      // Direct form inside collapsible_panel -> strictly rejected
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          body: {
+            elements: [
+              {
+                tag: "collapsible_panel",
+                expanded: false,
+                header: { title: { tag: "plain_text", content: "Details" } },
+                elements: [
+                  {
+                    tag: "form",
+                    name: "illegal_form",
+                    elements: [],
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      ).toThrow(/"form" MUST NEVER be nested inside "collapsible_panel"/);
+
+      // Deeply nested form inside collapsible_panel -> column_set -> column -> form -> rejected
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          body: {
+            elements: [
+              {
+                tag: "collapsible_panel",
+                expanded: false,
+                header: { title: { tag: "plain_text", content: "Details" } },
+                elements: [
+                  {
+                    tag: "column_set",
+                    columns: [
+                      {
+                        tag: "column",
+                        elements: [{ tag: "form", name: "deep_illegal", elements: [] }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      ).toThrow(/"form" MUST NEVER be nested inside "collapsible_panel"/);
+
+      expect(escapeCardMarkdownText("<script>alert(1)</script>")).toBe(
+        "&lt;script&gt;alert(1)&lt;/script&gt;",
+      );
+      expect(sanitizeCardUrl("javascript:alert(1)")).toBeUndefined();
+      expect(sanitizeCardUrl("https://feishu.cn/docx/abc123")).toBe(
+        "https://feishu.cn/docx/abc123",
+      );
+    });
+  });
+
+  describe("Streaming Reply Cards with Auto-Collapsing Status & Conclusion-First Folding", () => {
+    it("streams live tool status, collapses thinking header on completion, keeps conclusion visible, and folds verbose details into collapsible_panel", async () => {
+      const mock = createMockCardKitClient();
+      const session = new StreamingReplyCardSession(mock.client);
+
+      const started = await session.start({
+        replyToMessageId: "om_root_1",
+        initialStatus: "Searching codebase files...",
+        foldOptions: { maxVisibleWords: 25, maxVisibleChars: 180 },
+      });
+      expect(started.cardId).toBe("card_1");
+      expect(started.threadId).toBe("omt_thread_1");
+
+      const initialCard = mock.createdCards.get("card_1")!;
+      expect(initialCard.schema).toBe("2.0");
+      expect(initialCard.config?.streaming_mode).toBe(true);
+      const initialThinking = initialCard.body.elements[0] as CardKitV2CollapsiblePanel;
+      expect(initialThinking.tag).toBe("collapsible_panel");
+      expect(initialThinking.expanded).toBe(true);
+
+      await session.reportToolStep("Inspecting src/export/csv-writer.ts...");
+      await session.streamText("Yes, we should use RFC-4180 UTF-8 CSV streaming.");
+      expect(mock.streamedContents).toHaveLength(1);
+
+      const verboseAnswer = [
+        "We should stream UTF-8 CSV rows directly with ISO-8601 header timestamps. Should failed rows abort the export or collect into a summary footer?",
+        "I inspected `src/export/csv-writer.ts` and `src/orders/repository.ts`. The existing batch query yields up to 250,000 rows per tenant, so buffering the entire payload in memory would spike RSS above 512 MiB.",
+        "- Streaming chunk size: 1,000 rows per cursor batch.\n- Timestamp header format: `# Generated-At: 2026-12-19T14:25:32Z`.",
+      ].join("\n\n");
+
+      const finalCard = await session.complete(verboseAnswer);
+      expect(finalCard.schema).toBe("2.0");
+      expect(finalCard.config?.streaming_mode).toBe(false);
+      expect(mock.settingsPatches[0]?.settings).toMatchObject({
+        config: { streaming_mode: false },
+      });
+
+      // 1. Thinking panel automatically collapsed once done
+      const completedThinking = finalCard.body.elements.find(
+        (el) => el.tag === "collapsible_panel" && el.element_id === "thinking_panel",
+      ) as CardKitV2CollapsiblePanel;
+      expect(completedThinking).toBeDefined();
+      expect(completedThinking.expanded).toBe(false);
+      expect(completedThinking.header.title.content).toBe("Completed 2 steps");
+
+      // 2. Leading conclusion stays visible on mobile screen
+      const visibleReply = finalCard.body.elements.find(
+        (el) => el.tag === "markdown" && el.element_id === "reply_content",
+      );
+      expect(visibleReply?.tag).toBe("markdown");
+      if (visibleReply?.tag === "markdown") {
+        expect(visibleReply.content).toContain(
+          "We should stream UTF-8 CSV rows directly with ISO-8601 header timestamps.",
+        );
+        expect(visibleReply.content).not.toContain("250,000 rows");
+      }
+
+      // 3. Detailed context folded inside expandable `collapsible_panel` (`expanded: false`)
+      const detailsPanel = finalCard.body.elements.find(
+        (el) => el.tag === "collapsible_panel" && el.element_id === "details_panel",
+      ) as CardKitV2CollapsiblePanel;
+      expect(detailsPanel).toBeDefined();
+      expect(detailsPanel.expanded).toBe(false);
+      const detailsMarkdown = detailsPanel.elements[0];
+      expect(detailsMarkdown?.tag).toBe("markdown");
+      if (detailsMarkdown?.tag === "markdown") {
+        expect(detailsMarkdown.content).toContain("250,000 rows per tenant");
+        expect(detailsMarkdown.content).toContain("Streaming chunk size");
+      }
+    });
+
+    it("keeps short answers unfolded and strips accidental raw Git diffs", () => {
+      const shortFold = foldConclusionFirstReply("Confirmed: default timeout is 30 seconds.");
+      expect(shortFold.isFolded).toBe(false);
+      expect(shortFold.foldedDetails).toBeUndefined();
+
+      const cardWithDiff = buildStreamingReplyCard({
+        phase: "completed",
+        text: "Updated validation rule.\n```diff\ndiff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n```",
+      });
+      const serialized = JSON.stringify(cardWithDiff);
+      expect(serialized).not.toContain("diff --git");
+      expect(serialized).toContain("Source-code diff omitted");
+    });
+  });
+
+  describe("Single In-Place Progress Card, Silent ~30s Heartbeat & Action Permissions", () => {
+    it("updates elapsed heartbeat silently every ~30s for 4 minutes without chat spam and blocks unauthorized Member pause attempts", async () => {
+      vi.useFakeTimers();
+      let currentTimeMs = 1_734_600_000_000;
+      const mock = createMockCardKitClient();
+
+      const checklist = parseTasksMarkdownChecklist(
+        "- [x] 1.1 Define CSV schema\n- [ ] 1.2 Stream cursor batches\n- [ ] 1.3 Verify UTF-8 BOM",
+      );
+      expect(checklist).toHaveLength(3);
+      expect(checklist[0]?.completed).toBe(true);
+      expect(checklist[1]?.completed).toBe(false);
+
+      const onPauseSpy = vi.fn();
+      const onAbandonSpy = vi.fn();
+
+      const controller = new ThreadProgressCardController({
+        client: mock.client,
+        replyToMessageId: "om_thread_root",
+        getMaintainers: () => ["ou_maintainer_1"],
+        onPauseAndRevise: onPauseSpy,
+        onAbandonAndClose: onAbandonSpy,
+        now: () => currentTimeMs,
+        initialState: {
+          projectId: "order-svc",
+          taskSlug: "add-export",
+          requesterId: "ou_requester",
+          stage: "coding",
+          currentAction: "Running Coder (cc)",
+          reworkRound: { current: 1, max: 3 },
+          reviewDocUrl: "https://feishu.cn/docx/gate1_doc",
+          checklist,
+        },
+      });
+
+      const { cardId } = await controller.ensureStarted();
+      // Strictly 1 thread message sent (the single persistent progress card)
+      expect(mock.threadReplies).toHaveLength(1);
+      expect(controller.isHeartbeatRunning()).toBe(true);
+
+      // Verify compact ~3-line primary body + collapsed `tasks.md` checklist
+      const initialCard = mock.createdCards.get(cardId)!;
+      const summaryEl = initialCard.body.elements[0];
+      expect(summaryEl?.tag).toBe("markdown");
+      if (summaryEl?.tag === "markdown") {
+        expect(summaryEl.content.split("\n").length).toBeLessThanOrEqual(3);
+        expect(summaryEl.content).toContain("Reviewer auto-rework 1/3");
+      }
+      const checklistPanel = initialCard.body.elements.find(
+        (el) => el.tag === "collapsible_panel" && el.element_id === "tasks_checklist_panel",
+      ) as CardKitV2CollapsiblePanel;
+      expect(checklistPanel.expanded).toBe(false);
+      expect(checklistPanel.header.title.content).toBe("Tasks Checklist (1/3 completed)");
+
+      // Simulate Coder running for 4 minutes (8 x 30s silent heartbeats)
+      for (let tick = 1; tick <= 8; tick += 1) {
+        currentTimeMs += 30_000;
+        await vi.advanceTimersByTimeAsync(30_000);
+      }
+
+      // Updated silently in-place 8 times; ZERO new chat messages posted!
+      expect(mock.updatedCards.get(cardId)?.length).toBe(8);
+      expect(mock.threadReplies).toHaveLength(1);
+      const fourMinCard = mock.updatedCards.get(cardId)!.at(-1)!;
+      expect(JSON.stringify(fourMinCard)).toContain("Elapsed: 4m 00s");
+
+      // WHEN an unrelated group member (neither requester nor Maintainer) clicks `[ Pause & Revise Requirement ]`
+      const unauthorizedRes = await controller.handleCardAction({
+        operator: { open_id: "ou_unrelated_member" },
+        action: {
+          value: {
+            projectId: "order-svc",
+            taskSlug: "add-export",
+            action: PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE,
+          },
+        },
+      });
+
+      // THEN click is rejected with permission notice and Coder keeps running!
+      expect(unauthorizedRes.toast?.type).toBe("error");
+      expect(unauthorizedRes.toast?.content).toMatch(/Permission denied/);
+      expect(onPauseSpy).not.toHaveBeenCalled();
+      expect(controller.getState().stage).toBe("coding");
+      expect(controller.isHeartbeatRunning()).toBe(true);
+
+      // WHEN the authorized requester clicks `[ Pause & Revise Requirement ]`
+      const authorizedPause = await controller.handleCardAction({
+        operator: { open_id: "ou_requester" },
+        action: {
+          value: {
+            projectId: "order-svc",
+            taskSlug: "add-export",
+            action: PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE,
+          },
+        },
+      });
+      expect(authorizedPause.toast?.type).toBe("info");
+      expect(onPauseSpy).toHaveBeenCalledOnce();
+      expect(controller.getState().stage).toBe("paused");
+      expect(controller.isHeartbeatRunning()).toBe(false);
+
+      controller.dispose();
+    });
+
+    it("throttles [ Remind Maintainer ] cooldown, supports contextual retry on blocked tasks, and renders clean Merged archive with zero Revert button", async () => {
+      let nowMs = 1_734_600_000_000;
+      const mock = createMockCardKitClient();
+      const onRetrySpy = vi.fn();
+
+      const controller = new ThreadProgressCardController({
+        client: mock.client,
+        replyToMessageId: "om_thread_root",
+        getMaintainers: () => ["ou_maint_a", "ou_maint_b"],
+        onRetry: onRetrySpy,
+        now: () => nowMs,
+        initialState: {
+          projectId: "order-svc",
+          taskSlug: "add-export",
+          requesterId: "ou_req",
+          stage: "plan_review",
+          reviewDocUrl: "https://feishu.cn/docx/gate1_doc",
+        },
+      });
+
+      await controller.ensureStarted();
+
+      // 1. First `[ Remind Maintainer ]` sends polite DMs to both Maintainers
+      const remind1 = await controller.handleCardAction({
+        operator: { open_id: "ou_req" },
+        action: { value: { action: PROGRESS_CARD_ACTIONS.REMIND_MAINTAINER } },
+      });
+      expect(remind1.toast?.type).toBe("success");
+      expect(mock.dmsCreated).toHaveLength(2);
+
+      // 2. Second click 5 minutes later is throttled by 30m cooldown (zero extra DMs)
+      nowMs += 5 * 60_000;
+      const remind2 = await controller.handleCardAction({
+        operator: { open_id: "ou_req" },
+        action: { value: { action: PROGRESS_CARD_ACTIONS.REMIND_MAINTAINER } },
+      });
+      expect(remind2.toast?.type).toBe("warning");
+      expect(remind2.toast?.content).toContain("25m");
+      expect(mock.dmsCreated).toHaveLength(2);
+
+      // 3. Transition to `blocked`: card turns red and sends 1 single alert message
+      const blockedCard = await controller.updateProgress({
+        stage: "blocked",
+        errorSummary: "Auto-rework exhausted (3/3 rounds): CSV header timezone mismatch",
+      });
+      expect(blockedCard.header?.template).toBe("red");
+      // 1 initial card reply + 1 blocked alert message = 2 thread replies total
+      expect(mock.threadReplies).toHaveLength(2);
+
+      // Non-Maintainer cannot tap `[ Retry ]` button
+      const memberRetry = await controller.handleCardAction({
+        operator: { open_id: "ou_req" },
+        action: { value: { action: PROGRESS_CARD_ACTIONS.RETRY } },
+      });
+      expect(memberRetry.toast?.type).toBe("error");
+      expect(onRetrySpy).not.toHaveBeenCalled();
+
+      // Requester or Maintainer CAN recover by replying in-thread with supplemental guidance text
+      const recovered = await controller.handleThreadGuidanceReply(
+        "ou_req",
+        "Use UTC offset +00:00 via Date.toISOString()",
+      );
+      expect(recovered).toBe(true);
+      expect(onRetrySpy).toHaveBeenCalledWith({
+        operatorId: "ou_req",
+        taskSlug: "add-export",
+        guidanceText: "Use UTC offset +00:00 via Date.toISOString()",
+      });
+      expect(controller.getState().stage).toBe("coding");
+
+      // 4. Gate-2 Merge archives card cleanly with final Cloud Doc links and ZERO `[ Revert ]` button!
+      const mergedCard = await controller.updateProgress({
+        stage: "merged",
+        specDocUrl: "https://feishu.cn/docx/spec_export",
+        verificationDocUrl: "https://feishu.cn/docx/gate2_report",
+      });
+      expect(mergedCard.header?.template).toBe("green");
+      const mergedSerialized = JSON.stringify(mergedCard);
+      expect(mergedSerialized).toContain("https://feishu.cn/docx/spec_export");
+      expect(mergedSerialized).toContain("https://feishu.cn/docx/gate2_report");
+      expect(mergedSerialized).not.toMatch(/revert/i);
+      expect(
+        mergedCard.body.elements.some((el) => el.tag === "button" || el.tag === "column_set"),
+      ).toBe(false);
+
+      controller.dispose();
+    });
+
+    it("ensures buildThreadProgressCard never exposes a revert button across all stages", () => {
+      const merged = buildThreadProgressCard({
+        projectId: "p1",
+        taskSlug: "t1",
+        requesterId: "ou_1",
+        stage: "merged",
+      });
+      expect(JSON.stringify(merged)).not.toMatch(/revert/i);
+    });
+  });
+
+  describe("3-Tier Anti-Rubber-Stamp Maintainer DM Approval Cards & Sibling Card Lock", () => {
+    it("blocks yellow Gate-2 approval until ALL uncollapsed checker checkboxes are ticked", async () => {
+      const mock = createMockCardKitClient();
+      const resolvedSpy = vi.fn();
+
+      const controller = new ApprovalCardsController({
+        client: mock.client,
+        approvalSessionId: "appr_yellow_1",
+        projectId: "order-svc",
+        taskSlug: "add-export",
+        gate: "gate_2",
+        revisionRound: 1,
+        riskTier: "yellow",
+        verdictSummary: "Conditional accept: 2 items require explicit Maintainer confirmation.",
+        reviewDocUrl: "https://feishu.cn/docx/gate2_doc",
+        l1DecisionHeadlines: [
+          "🟡 Retry failed S3 upload chunks with 30s timeout",
+          "🟡 External partner webhook callback Not verified in sandbox",
+          "🟢 Stream UTF-8 CSV rows in 1,000-row batches",
+        ],
+        flaggedDecisions: [
+          {
+            id: "dec_retry_30s",
+            label: "Confirm coding-time 30s S3 chunk retry timeout assumption",
+            category: "implicit_coding_decision",
+          },
+          {
+            id: "dec_webhook_unverified",
+            label: "Acknowledge external partner webhook delivery is Not verified",
+            category: "not_verified",
+          },
+        ],
+        getMaintainers: () => [{ openId: "ou_maint_a", name: "Maintainer A" }],
+        onGateResolved: resolvedSpy,
+      });
+
+      const dispatched = await controller.dispatchToMaintainers();
+      expect(dispatched).toHaveLength(1);
+
+      // Verify `checker` elements are UNCOLLAPSED top-level elements (not hidden inside collapsible_panel)
+      const initialCard = mock.createdCards.get(dispatched[0]!.cardId)!;
+      assertValidCardV2Schema(initialCard);
+      const topLevelCheckers = initialCard.body.elements.filter((el) => el.tag === "checker");
+      expect(topLevelCheckers).toHaveLength(2);
+
+      // Maintainer ticks ONLY 1 checker
+      await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          checked: true,
+          value: {
+            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
+            decisionId: "dec_retry_30s",
+          },
+        },
+      });
+
+      // Tapping `[ Approve ]` with 1 unticked checker MUST be blocked!
+      const blockedApprove = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          value: { action: APPROVAL_CARD_ACTIONS.APPROVE },
+        },
+      });
+      expect(blockedApprove.toast?.type).toBe("warning");
+      expect(blockedApprove.toast?.content).toContain("Not verified");
+      expect(controller.isLocked()).toBe(false);
+      expect(resolvedSpy).not.toHaveBeenCalled();
+
+      // Maintainer ticks the 2nd checker and taps `[ Approve ]` -> succeeds!
+      await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          checked: true,
+          value: {
+            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
+            decisionId: "dec_webhook_unverified",
+          },
+        },
+      });
+
+      const unlockedApprove = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          value: { action: APPROVAL_CARD_ACTIONS.APPROVE },
+          form_value: { remark: "Confirmed both items." },
+        },
+      });
+      expect(unlockedApprove.toast?.type).toBe("success");
+      expect(controller.isLocked()).toBe(true);
+      expect(resolvedSpy).toHaveBeenCalledOnce();
+      expect(controller.getResolution()).toMatchObject({
+        decision: "Approved",
+        handledById: "ou_maint_a",
+        checkedDecisionIds: ["dec_retry_30s", "dec_webhook_unverified"],
+      });
+    });
+
+    it("enforces red-tier primary rejection and blocks override without secondary confirmation + non-empty reason", async () => {
+      const mock = createMockCardKitClient();
+      const controller = new ApprovalCardsController({
+        client: mock.client,
+        approvalSessionId: "appr_red_1",
+        projectId: "order-svc",
+        taskSlug: "bad-dep",
+        gate: "gate_1",
+        revisionRound: 1,
+        riskTier: "red",
+        verdictSummary: "Recommend Reject: Proposal introduces unallowlisted dependency `zod`.",
+        reviewDocUrl: "https://feishu.cn/docx/gate1_red",
+        l1DecisionHeadlines: ["🟡 Validate payload schema"],
+        blockingFindings: ["CONSTITUTION §1 violation: `zod` is strictly prohibited; use `typebox`."],
+        getMaintainers: () => [{ openId: "ou_maint_a", name: "Maintainer A" }],
+      });
+
+      const [record] = await controller.dispatchToMaintainers();
+      const redCard = mock.createdCards.get(record!.cardId)!;
+      assertValidCardV2Schema(redCard);
+      expect(redCard.header?.template).toBe("red");
+      expect(JSON.stringify(redCard)).toContain("Reject with Reason");
+
+      // Direct APPROVE action is rejected
+      const directApprove = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+      });
+      expect(directApprove.toast?.type).toBe("error");
+      expect(controller.isLocked()).toBe(false);
+
+      // Confirming override BEFORE entering secondary override step is rejected
+      const prematureConfirm = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          value: { action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE },
+          form_value: { override_reason: "skip" },
+        },
+      });
+      expect(prematureConfirm.toast?.type).toBe("error");
+      expect(controller.isLocked()).toBe(false);
+
+      // Step 1: Enter secondary override confirmation
+      const step1 = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE } },
+      });
+      expect(step1.card?.data).toBeDefined();
+      assertValidCardV2Schema(step1.card!.data);
+
+      // Step 2 with empty/whitespace reason -> rejected!
+      const emptyReason = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          value: { action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE },
+          form_value: { override_reason: "   " },
+        },
+      });
+      expect(emptyReason.toast?.type).toBe("warning");
+      expect(controller.isLocked()).toBe(false);
+
+      // Step 2 with explicit non-empty override reason -> approved with `isRedOverride: true`
+      const validOverride = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          value: { action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE },
+          form_value: {
+            override_reason: "False positive: `zod` was only mentioned in Out of Scope text.",
+          },
+        },
+      });
+      expect(validOverride.toast?.type).toBe("success");
+      expect(controller.isLocked()).toBe(true);
+      expect(controller.getResolution()).toMatchObject({
+        decision: "Approved",
+        isRedOverride: true,
+        remark: "False positive: `zod` was only mentioned in Out of Scope text.",
+      });
+    });
+
+    it("locks sibling Maintainer DM cards in-place immediately to 'Handled by <Name>: Approved' and syncs with Bitable", async () => {
+      const mock = createMockCardKitClient();
+      const bitableSyncSpy = vi.fn();
+
+      const controller = new ApprovalCardsController({
+        client: mock.client,
+        approvalSessionId: "appr_multi_1",
+        projectId: "order-svc",
+        taskSlug: "add-export",
+        gate: "gate_1",
+        revisionRound: 1,
+        riskTier: "green",
+        verdictSummary: "Routine specification update.",
+        reviewDocUrl: "https://feishu.cn/docx/gate1_green",
+        l1DecisionHeadlines: ["🟢 Export CSV with ISO-8601 header"],
+        getMaintainers: () => [
+          { openId: "ou_maint_a", name: "Maintainer A" },
+          { openId: "ou_maint_b", name: "Maintainer B" },
+        ],
+        onGateResolved: bitableSyncSpy,
+      });
+
+      const dispatched = await controller.dispatchToMaintainers();
+      expect(dispatched).toHaveLength(2);
+      const cardIdA = dispatched[0]!.cardId;
+      const cardIdB = dispatched[1]!.cardId;
+
+      // Maintainer A approves Gate 1 from their DM card
+      const approveRes = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_a", name: "Maintainer A" },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+      });
+      expect(approveRes.toast?.type).toBe("success");
+
+      // Maintainer B's DM card updates in-place immediately to "Handled by Maintainer A: Approved"
+      const siblingBUpdates = mock.updatedCards.get(cardIdB) ?? [];
+      expect(siblingBUpdates).toHaveLength(1);
+      const siblingBJson = JSON.stringify(siblingBUpdates[0]);
+      expect(siblingBJson).toContain("Handled by Maintainer A: Approved");
+      expect(siblingBJson).toContain('"disabled":true');
+
+      // Maintainer A's card also updated to locked state
+      expect(JSON.stringify(mock.updatedCards.get(cardIdA)?.[0])).toContain(
+        "Handled by Maintainer A: Approved",
+      );
+
+      // Changes Flow Table sync hook notified
+      expect(bitableSyncSpy).toHaveBeenCalledOnce();
+      expect(bitableSyncSpy.mock.calls[0]?.[0]).toMatchObject({
+        decision: "Approved",
+        handledByName: "Maintainer A",
+      });
+
+      // Subsequent tap by Maintainer B is blocked cleanly
+      const duplicateTap = await controller.handleCardAction({
+        operator: { open_id: "ou_maint_b" },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.REQUEST_CHANGES } },
+      });
+      expect(duplicateTap.toast?.content).toContain("Already handled by Maintainer A: Approved");
+
+      // Also verify external Bitable approval guard rejects yellow approval with empty remark
+      const yellowBitableSession = new ApprovalCardsController({
+        client: mock.client,
+        approvalSessionId: "appr_bitable_guard",
+        projectId: "order-svc",
+        taskSlug: "t2",
+        gate: "gate_1",
+        revisionRound: 1,
+        riskTier: "yellow",
+        verdictSummary: "Needs sign-off.",
+        reviewDocUrl: "https://feishu.cn/docx/d2",
+        l1DecisionHeadlines: ["🟡 Timeout 30s"],
+        flaggedDecisions: [{ id: "d1", label: "Confirm 30s timeout" }],
+        getMaintainers: () => [{ openId: "ou_maint_a", name: "Maintainer A" }],
+      });
+      await expect(
+        yellowBitableSession.resolveFromBitable({
+          maintainerId: "ou_maint_a",
+          maintainerName: "Maintainer A",
+          decision: "Approved",
+          remark: "  ",
+        }),
+      ).rejects.toThrow(/Anti-rubber-stamp guard/);
+
+      // Ensure static card builders for all 3 tiers pass Card 2.0 schema check
+      for (const tier of ["green", "yellow", "red"] as const) {
+        const card = buildMaintainerApprovalCard({
+          approvalSessionId: "s",
+          projectId: "p",
+          taskSlug: "slug",
+          gate: "gate_1",
+          revisionRound: 1,
+          riskTier: tier,
+          verdictSummary: "Summary",
+          reviewDocUrl: "https://feishu.cn/docx/1",
+          l1DecisionHeadlines: ["🟢 Concrete decision statement here"],
+          flaggedDecisions: [{ id: "f1", label: "Flagged item" }],
+          blockingFindings: ["Blocking defect"],
+        });
+        assertValidCardV2Schema(card);
+      }
+    });
+  });
+});

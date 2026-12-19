@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import type { CardKitV2Card } from "../types.js";
+
+export class CardSchemaViolationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CardSchemaViolationError";
+  }
+}
+
+/**
+ * Escape untrusted plain text before interpolating into Feishu CardKit `markdown` blocks
+ * so external input cannot inject HTML/CardKit tags (`<at>`, `<font>`, `<script>`, etc.).
+ */
+export function escapeCardMarkdownText(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/**
+ * Validate external/Cloud-Doc URLs before embedding in CardKit markdown links or buttons.
+ * Allows HTTPS URLs (and localhost/127.0.0.1 HTTP in local tests), rejecting `javascript:`, `data:`, etc.
+ */
+export function sanitizeCardUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) {
+    return undefined;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+    ) {
+      return parsed.toString();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function inspectElementTree(
+  elements: unknown[],
+  ancestors: { insideCollapsiblePanel: boolean; insideForm: boolean },
+  pathPrefix: string,
+): void {
+  for (let i = 0; i < elements.length; i += 1) {
+    const el = elements[i];
+    const currentPath = `${pathPrefix}[${i}]`;
+    if (!el || typeof el !== "object") {
+      throw new CardSchemaViolationError(`Invalid Card 2.0 element at ${currentPath}`);
+    }
+    const record = el as Record<string, unknown>;
+    const tag = record.tag;
+    if (typeof tag !== "string" || !tag.trim()) {
+      throw new CardSchemaViolationError(`Missing element tag at ${currentPath}`);
+    }
+
+    if (tag === "form") {
+      if (ancestors.insideCollapsiblePanel) {
+        throw new CardSchemaViolationError(
+          `Card 2.0 violation at ${currentPath}: "form" MUST NEVER be nested inside "collapsible_panel"`,
+        );
+      }
+      if (ancestors.insideForm) {
+        throw new CardSchemaViolationError(
+          `Card 2.0 violation at ${currentPath}: "form" MUST NOT be nested inside another "form"`,
+        );
+      }
+      if (!Array.isArray(record.elements)) {
+        throw new CardSchemaViolationError(`Card 2.0 "form" at ${currentPath} requires elements[]`);
+      }
+      inspectElementTree(
+        record.elements,
+        { insideCollapsiblePanel: ancestors.insideCollapsiblePanel, insideForm: true },
+        `${currentPath}.elements`,
+      );
+      continue;
+    }
+
+    if (tag === "collapsible_panel") {
+      if (typeof record.expanded !== "boolean") {
+        throw new CardSchemaViolationError(
+          `Card 2.0 "collapsible_panel" at ${currentPath} requires boolean "expanded"`,
+        );
+      }
+      if (!Array.isArray(record.elements)) {
+        throw new CardSchemaViolationError(
+          `Card 2.0 "collapsible_panel" at ${currentPath} requires elements[]`,
+        );
+      }
+      inspectElementTree(
+        record.elements,
+        { insideCollapsiblePanel: true, insideForm: ancestors.insideForm },
+        `${currentPath}.elements`,
+      );
+      continue;
+    }
+
+    if (tag === "column_set") {
+      if (!Array.isArray(record.columns)) {
+        throw new CardSchemaViolationError(
+          `Card 2.0 "column_set" at ${currentPath} requires columns[]`,
+        );
+      }
+      for (let c = 0; c < record.columns.length; c += 1) {
+        const col = record.columns[c] as Record<string, unknown> | undefined;
+        if (!col || col.tag !== "column" || !Array.isArray(col.elements)) {
+          throw new CardSchemaViolationError(
+            `Card 2.0 "column" at ${currentPath}.columns[${c}] requires tag="column" and elements[]`,
+          );
+        }
+        inspectElementTree(col.elements, ancestors, `${currentPath}.columns[${c}].elements`);
+      }
+    }
+  }
+}
+
+/**
+ * Runtime structural assertion guaranteeing Feishu CardKit JSON 2.0 validity:
+ * 1. `"schema": "2.0"`
+ * 2. `config.update_multi` is never `false` (prohibited by CardKit v1 OpenAPI)
+ * 3. `form` is NEVER nested inside `collapsible_panel` at any depth.
+ */
+export function assertValidCardV2Schema(card: unknown): asserts card is CardKitV2Card {
+  if (!card || typeof card !== "object") {
+    throw new CardSchemaViolationError("Card payload must be an object");
+  }
+  const record = card as Record<string, unknown>;
+  if (record.schema !== "2.0") {
+    throw new CardSchemaViolationError(
+      `CardKit payload must set schema="2.0" (got ${JSON.stringify(record.schema)})`,
+    );
+  }
+  if (record.config && typeof record.config === "object") {
+    const cfg = record.config as Record<string, unknown>;
+    if (cfg.update_multi === false) {
+      throw new CardSchemaViolationError(
+        'CardKit JSON 2.0 entities do not permit config.update_multi=false',
+      );
+    }
+  }
+  const body = record.body as Record<string, unknown> | undefined;
+  assert.ok(body && Array.isArray(body.elements), "Card 2.0 payload requires body.elements[]");
+  inspectElementTree(
+    body.elements,
+    { insideCollapsiblePanel: false, insideForm: false },
+    "body.elements",
+  );
+}
