@@ -1,0 +1,667 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { SpecovoStore } from '../storage/index.js';
+import { assertStageCeilingAuthorized } from './auth-guard.js';
+import { ensureLooseBranchRef, isGitRepository, resolveWorktreeGitDirs } from './git.js';
+import { checkPreSyncSpecImmutability, enforcePreSyncSpecGuard } from './pre-sync-guard.js';
+import {
+  assertWithinBoundary,
+  buildSanitizedSandboxEnv,
+  isPathEqualOrInside,
+  validateBashBinary,
+  validateBranchRefName,
+  validateBwrapBinary,
+  validateSafeIdentifier,
+} from './security.js';
+import {
+  type BwrapBuildOptions,
+  type BwrapCommandSpec,
+  type BwrapExecOptions,
+  type BwrapExecResult,
+  type BwrapMountEntry,
+  type PathAccessEvaluation,
+  WorktreeError,
+} from './types.js';
+import { DualWorktreeManager } from './worktree-manager.js';
+
+const HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS: readonly RegExp[] = [
+  /bwrap:\s*Creating new namespace failed:\s*(?:Function not implemented|Operation not permitted|Permission denied)/i,
+  /bwrap:\s*No permissions to creating? new namespace/i,
+  /bwrap:\s*setting up uid map:\s*(?:Operation not permitted|Permission denied)/i,
+];
+
+/**
+ * Detects whether a `bwrap` failure was caused specifically by an outer container
+ * seccomp / kernel policy blocking unprivileged `CLONE_NEWUSER` / `unshare` syscalls.
+ */
+export function isHostNamespaceSeccompBlocked(stderr: string, exitCode: number): boolean {
+  if (exitCode === 0 || !stderr) {
+    return false;
+  }
+  return HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS.some((pattern) => pattern.test(stderr));
+}
+
+async function listSiblingEntriesExcept(dirPath: string, allowedName: string): Promise<string[]> {
+  let entries;
+  try {
+    entries = await fs.readdir(dirPath);
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((name) => name !== allowedName && !name.startsWith(`${allowedName}.lock`))
+    .sort()
+    .map((name) => path.join(dirPath, name));
+}
+
+function appendMount(mounts: BwrapMountEntry[], args: string[], entry: BwrapMountEntry): void {
+  mounts.push(entry);
+  switch (entry.kind) {
+    case 'ro-bind':
+      args.push('--ro-bind', entry.src!, entry.dest);
+      break;
+    case 'ro-bind-try':
+      args.push('--ro-bind-try', entry.src!, entry.dest);
+      break;
+    case 'bind':
+      args.push('--bind', entry.src!, entry.dest);
+      break;
+    case 'dev':
+      args.push('--dev', entry.dest);
+      break;
+    case 'tmpfs':
+      args.push('--tmpfs', entry.dest);
+      break;
+    case 'remount-ro':
+      args.push('--remount-ro', entry.dest);
+      break;
+  }
+}
+
+async function appendWritableWorktreeMounts(params: {
+  mounts: BwrapMountEntry[];
+  args: string[];
+  worktreePath: string;
+  primaryRepoPath: string;
+  branchName: string;
+  slug: string;
+  baseBranch: string;
+}): Promise<void> {
+  const { mounts, args, worktreePath, primaryRepoPath, branchName, slug, baseBranch } = params;
+  const { worktreeGitDir, commonGitDir } = await resolveWorktreeGitDirs(
+    worktreePath,
+    primaryRepoPath,
+  );
+  const { refParentDir, logParentDir } = await ensureLooseBranchRef(
+    primaryRepoPath,
+    commonGitDir,
+    branchName,
+  );
+
+  // 1. Whole-worktree directory writable mount (permits atomic temp-file rename and `git mv`).
+  appendMount(mounts, args, {
+    kind: 'bind',
+    src: worktreePath,
+    dest: worktreePath,
+  });
+
+  // 2. Repository `.git/objects` writable so `git add` and `git commit` write blobs/trees/commits.
+  const objectsDir = path.join(commonGitDir, 'objects');
+  appendMount(mounts, args, {
+    kind: 'bind',
+    src: objectsDir,
+    dest: objectsDir,
+  });
+
+  // 3. Dedicated `.git/worktrees/<wt-name>` writable for index.lock, HEAD, COMMIT_EDITMSG.
+  appendMount(mounts, args, {
+    kind: 'bind',
+    src: worktreeGitDir,
+    dest: worktreeGitDir,
+  });
+
+  // 4. Dedicated branch ref directory writable for `<slug>.lock` -> `<slug>` atomic ref updates,
+  //    while read-only binding every sibling task's ref file in that directory.
+  appendMount(mounts, args, {
+    kind: 'bind',
+    src: refParentDir,
+    dest: refParentDir,
+  });
+  for (const siblingRefPath of await listSiblingEntriesExcept(refParentDir, slug)) {
+    appendMount(mounts, args, {
+      kind: 'ro-bind',
+      src: siblingRefPath,
+      dest: siblingRefPath,
+    });
+  }
+
+  // 5. Dedicated branch reflog directory writable for commit reflog appends,
+  //    while read-only binding sibling reflog files.
+  appendMount(mounts, args, {
+    kind: 'bind',
+    src: logParentDir,
+    dest: logParentDir,
+  });
+  for (const siblingLogPath of await listSiblingEntriesExcept(logParentDir, slug)) {
+    appendMount(mounts, args, {
+      kind: 'ro-bind',
+      src: siblingLogPath,
+      dest: siblingLogPath,
+    });
+  }
+
+  // 6. Explicit defensive read-only locks on primary `.git/HEAD`, `refs/heads/<baseBranch>`, and `packed-refs`.
+  const primaryHeadFile = path.join(commonGitDir, 'HEAD');
+  appendMount(mounts, args, {
+    kind: 'ro-bind',
+    src: primaryHeadFile,
+    dest: primaryHeadFile,
+  });
+
+  const baseBranchRefFile = path.join(commonGitDir, 'refs', 'heads', ...baseBranch.split('/'));
+  appendMount(mounts, args, {
+    kind: 'ro-bind-try',
+    src: baseBranchRefFile,
+    dest: baseBranchRefFile,
+  });
+
+  const packedRefsFile = path.join(commonGitDir, 'packed-refs');
+  appendMount(mounts, args, {
+    kind: 'ro-bind-try',
+    src: packedRefsFile,
+    dest: packedRefsFile,
+  });
+}
+
+/**
+ * Evaluates effective visibility and write permission for any `candidatePath` against a
+ * constructed `BwrapCommandSpec` mount table using Linux longest-prefix mount semantics.
+ */
+export function evaluateMountTableAccess(
+  spec: BwrapCommandSpec,
+  candidatePath: string,
+  existingHostChecker?: (hostPath: string) => boolean,
+): PathAccessEvaluation {
+  const resolvedCandidate = path.resolve(candidatePath);
+
+  interface SimMount {
+    dest: string;
+    kind: 'ro-bind' | 'bind' | 'dev' | 'tmpfs';
+    writable: boolean;
+  }
+
+  const activeMounts: SimMount[] = [];
+
+  for (const entry of spec.mounts) {
+    const dest = path.resolve(entry.dest);
+
+    if (entry.kind === 'ro-bind-try') {
+      if (existingHostChecker && entry.src && !existingHostChecker(entry.src)) {
+        continue;
+      }
+      activeMounts.push({ dest, kind: 'ro-bind', writable: false });
+      continue;
+    }
+
+    if (entry.kind === 'remount-ro') {
+      // `--remount-ro` remounts the most recent mountpoint at `dest` non-recursively.
+      for (let i = activeMounts.length - 1; i >= 0; i -= 1) {
+        if (activeMounts[i]!.dest === dest) {
+          activeMounts[i]!.writable = false;
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (entry.kind === 'tmpfs') {
+      // Mounting a new tmpfs hides any previous mounts strictly beneath `dest`.
+      for (let i = activeMounts.length - 1; i >= 0; i -= 1) {
+        if (isPathEqualOrInside(activeMounts[i]!.dest, dest)) {
+          activeMounts.splice(i, 1);
+        }
+      }
+      activeMounts.push({ dest, kind: 'tmpfs', writable: true });
+      continue;
+    }
+
+    if (entry.kind === 'ro-bind') {
+      activeMounts.push({ dest, kind: 'ro-bind', writable: false });
+    } else if (entry.kind === 'bind') {
+      activeMounts.push({ dest, kind: 'bind', writable: true });
+    } else if (entry.kind === 'dev') {
+      activeMounts.push({ dest, kind: 'dev', writable: true });
+    }
+  }
+
+  // Find the last deepest matching mount covering `resolvedCandidate`.
+  let best: SimMount | undefined;
+  for (const m of activeMounts) {
+    if (isPathEqualOrInside(resolvedCandidate, m.dest)) {
+      if (!best || m.dest.length >= best.dest.length) {
+        best = m;
+      }
+    }
+  }
+
+  if (!best) {
+    return {
+      candidatePath: resolvedCandidate,
+      visible: false,
+      writable: false,
+      matchedMountDest: '/',
+      effectiveKind: 'ro-bind',
+    };
+  }
+
+  // If covered by a `tmpfs` (other than writable scratch `/tmp`), only explicitly created
+  // child mountpoint parent directories exist inside that masked tmpfs; host files like
+  // `SPECOVO_HOME/config.jsonc` or sibling worktrees do not exist inside the tmpfs.
+  if (best.kind === 'tmpfs' && best.dest !== '/tmp') {
+    const isAutoCreatedMountParent = activeMounts.some(
+      (child) =>
+        child !== best &&
+        isPathEqualOrInside(child.dest, best.dest) &&
+        isPathEqualOrInside(child.dest, resolvedCandidate),
+    );
+    return {
+      candidatePath: resolvedCandidate,
+      visible: isAutoCreatedMountParent || resolvedCandidate === best.dest,
+      writable: best.writable,
+      matchedMountDest: best.dest,
+      effectiveKind: isAutoCreatedMountParent ? 'tmpfs' : 'masked-child',
+    };
+  }
+
+  return {
+    candidatePath: resolvedCandidate,
+    visible: true,
+    writable: best.writable,
+    matchedMountDest: best.dest,
+    effectiveKind: best.kind,
+  };
+}
+
+/**
+ * Unified outer Linux `bwrap` (`bubblewrap`) `bash` tool wrapper enforcing whole-worktree
+ * stage write ceilings (`pre_gate_1`, `post_gate_1`, `post_gate_2_sync`), preserving `/proc`
+ * without `unshare`-blocking `seccomp` so nested CLI sandboxes (`codex`, `claude`, `agy`)
+ * work seamlessly, and running the deterministic pre-sync `spec/` guard.
+ */
+export class BwrapSandbox {
+  private readonly defaultBwrapBinary: string;
+  private readonly defaultBashBinary: string;
+
+  public constructor(options?: { bwrapBinary?: string; bashBinary?: string }) {
+    this.defaultBwrapBinary = validateBwrapBinary(options?.bwrapBinary ?? '/usr/bin/bwrap');
+    this.defaultBashBinary = validateBashBinary(options?.bashBinary ?? '/bin/bash');
+  }
+
+  /**
+   * Builds and validates the deterministic `bwrap` command specification and mount table
+   * for a given task and stage ceiling.
+   */
+  public async buildCommandSpec(options: BwrapBuildOptions): Promise<BwrapCommandSpec> {
+    const { project, task, stage, command } = options;
+    validateSafeIdentifier(project.id, 'project.id');
+    validateSafeIdentifier(task.slug, 'task.slug');
+    const baseBranch = validateBranchRefName(project.baseBranch, 'project.baseBranch');
+
+    if (baseBranch.startsWith('specovo/')) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Project baseBranch "${baseBranch}" cannot use reserved "specovo/" prefix.`,
+      );
+    }
+
+    // 1. Deterministic backend Maintainer stage ceiling authorization check.
+    assertStageCeilingAuthorized(project, task, stage, options.maintainerId);
+
+    const bwrapBinary = options.bwrapBinary
+      ? validateBwrapBinary(options.bwrapBinary)
+      : this.defaultBwrapBinary;
+    const bashBinary = options.bashBinary
+      ? validateBashBinary(options.bashBinary)
+      : this.defaultBashBinary;
+
+    const manager = new DualWorktreeManager({ specovoHome: options.specovoHome });
+    const specovoHome = manager.specovoHome;
+    const specRepoPath = manager.getSpecRepoPath(project.id);
+    const targetCodeRepoPath = path.resolve(project.repoPath);
+
+    const specWorktreePath = task.specWorktreePath
+      ? assertWithinBoundary(
+          task.specWorktreePath,
+          manager.getTaskWorktreeRoot(project.id, task.slug),
+          'task.specWorktreePath',
+          { allowEqual: false },
+        )
+      : manager.getSpecWorktreePath(project.id, task.slug);
+
+    if (!(await isGitRepository(specWorktreePath))) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Spec worktree "${specWorktreePath}" is not provisioned for task "${task.slug}".`,
+      );
+    }
+
+    let codeWorktreePath: string | undefined;
+    if (stage === 'post_gate_1' || stage === 'post_gate_2_sync') {
+      const candidateCodeWt = task.codeWorktreePath
+        ? assertWithinBoundary(
+            task.codeWorktreePath,
+            manager.getTaskWorktreeRoot(project.id, task.slug),
+            'task.codeWorktreePath',
+            { allowEqual: false },
+          )
+        : manager.getCodeWorktreePath(project.id, task.slug);
+
+      if (stage === 'post_gate_1') {
+        if (!(await isGitRepository(candidateCodeWt))) {
+          throw new WorktreeError(
+            'WORKTREE_ERROR',
+            `Code worktree "${candidateCodeWt}" must be provisioned before entering "post_gate_1" sandbox.`,
+          );
+        }
+        codeWorktreePath = candidateCodeWt;
+      } else if (await isGitRepository(candidateCodeWt)) {
+        codeWorktreePath = candidateCodeWt;
+      }
+    }
+
+    const mounts: BwrapMountEntry[] = [];
+    const args: string[] = ['--die-with-parent'];
+
+    // Base root read-only filesystem + full `/proc` hierarchy (without subpath masks or seccomp
+    // filters blocking nested `unshare`/`clone` for codex/claude/agy native `--sandbox`).
+    appendMount(mounts, args, { kind: 'ro-bind', src: '/', dest: '/' });
+    appendMount(mounts, args, { kind: 'bind', src: '/proc', dest: '/proc' });
+    appendMount(mounts, args, { kind: 'dev', dest: '/dev' });
+    appendMount(mounts, args, { kind: 'tmpfs', dest: '/tmp' });
+
+    // Mask any unrelated project directories outside SPECOVO_HOME and remount them read-only
+    // so reads see an empty directory (`ENOENT`) and writes fail immediately with `EROFS`.
+    const discoveredSiblingProjectRepos: string[] = [];
+    try {
+      for (const otherId of manager.store.listProjectIds()) {
+        if (otherId !== project.id) {
+          const otherCfg = manager.store.readProjectConfig(otherId);
+          discoveredSiblingProjectRepos.push(otherCfg.repoPath);
+        }
+      }
+    } catch {
+      // Optional store auto-discovery when SPECOVO_HOME has initialized project configs.
+    }
+
+    const combinedMaskedPaths = new Set<string>([
+      ...discoveredSiblingProjectRepos,
+      ...(options.additionalMaskedPaths ?? []),
+    ]);
+
+    for (const rawMaskPath of combinedMaskedPaths) {
+      const resolvedMask = path.resolve(rawMaskPath);
+      if (
+        resolvedMask === '/' ||
+        resolvedMask === targetCodeRepoPath ||
+        isPathEqualOrInside(targetCodeRepoPath, resolvedMask) ||
+        isPathEqualOrInside(specovoHome, resolvedMask)
+      ) {
+        continue;
+      }
+      appendMount(mounts, args, { kind: 'tmpfs', dest: resolvedMask });
+      appendMount(mounts, args, { kind: 'remount-ro', dest: resolvedMask });
+    }
+
+    // Mask entire SPECOVO_HOME (`config.jsonc`, `durable/`, `chat-log/`, other projects, sibling worktrees).
+    appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
+
+    // Restore primary checkouts strictly read-only.
+    appendMount(mounts, args, {
+      kind: 'ro-bind',
+      src: specRepoPath,
+      dest: specRepoPath,
+    });
+    if (await isGitRepository(targetCodeRepoPath)) {
+      appendMount(mounts, args, {
+        kind: 'ro-bind',
+        src: targetCodeRepoPath,
+        dest: targetCodeRepoPath,
+      });
+    }
+
+    // Mount Spec worktree writable across `pre_gate_1`, `post_gate_1`, and `post_gate_2_sync`
+    // paired with `.git/objects`, `.git/worktrees/<wt>`, and dedicated branch ref.
+    await appendWritableWorktreeMounts({
+      mounts,
+      args,
+      worktreePath: specWorktreePath,
+      primaryRepoPath: specRepoPath,
+      branchName: manager.getSpecBranchName(task.slug),
+      slug: task.slug,
+      baseBranch,
+    });
+
+    // Mount Code worktree writable strictly in `post_gate_1` (and `post_gate_2_sync` when present).
+    // No extra read-only sandbox layer is imposed on `Reviewer` runs inside `Code worktree`.
+    if (codeWorktreePath) {
+      await appendWritableWorktreeMounts({
+        mounts,
+        args,
+        worktreePath: codeWorktreePath,
+        primaryRepoPath: targetCodeRepoPath,
+        branchName: manager.getCodeBranchName(task.slug),
+        slug: task.slug,
+        baseBranch,
+      });
+    }
+
+    // Remount the SPECOVO_HOME tmpfs superblock read-only (non-recursive in bwrap) so attempts
+    // to create `SPECOVO_HOME/config.jsonc` or sibling directories fail with `EROFS`/`ENOENT`
+    // while the separate `--bind` worktree mountpoints remain writable.
+    appendMount(mounts, args, { kind: 'remount-ro', dest: specovoHome });
+
+    const defaultCwd =
+      stage === 'post_gate_1' && codeWorktreePath ? codeWorktreePath : specWorktreePath;
+    const effectiveCwd = options.cwd ? path.resolve(options.cwd) : defaultCwd;
+
+    const allowedCwdRoots = [specWorktreePath, targetCodeRepoPath, specRepoPath, '/tmp'];
+    if (codeWorktreePath) {
+      allowedCwdRoots.push(codeWorktreePath);
+    }
+    if (!allowedCwdRoots.some((root) => isPathEqualOrInside(effectiveCwd, root))) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Sandbox working directory "${effectiveCwd}" is outside accessible task repositories.`,
+      );
+    }
+
+    args.push('--chdir', effectiveCwd, '--', bashBinary, '-c', command);
+
+    const env = buildSanitizedSandboxEnv(process.env, {
+      projectAppSecretEnvVar: project.appSecretEnvVar,
+      extraEnv: options.extraEnv,
+    });
+
+    return {
+      binary: bwrapBinary,
+      args,
+      mounts,
+      cwd: effectiveCwd,
+      stage,
+      env,
+    };
+  }
+
+  /**
+   * Executes a `bash` command inside the unified outer `bwrap` sandbox and enforces
+   * the deterministic pre-sync `spec/` immutability guard prior to `post_gate_2_sync`.
+   */
+  public async executeBash(options: BwrapExecOptions): Promise<BwrapExecResult> {
+    const spec = await this.buildCommandSpec(options);
+    const manager = new DualWorktreeManager({ specovoHome: options.specovoHome });
+    const specWorktreePath = options.task.specWorktreePath
+      ? path.resolve(options.task.specWorktreePath)
+      : manager.getSpecWorktreePath(options.project.id, options.task.slug);
+
+    const execResult = await new Promise<{
+      exitCode: number;
+      stdout: string;
+      stderr: string;
+      timedOut: boolean;
+      cancelled: boolean;
+    }>((resolve, reject) => {
+      if (options.signal?.aborted) {
+        resolve({
+          exitCode: 130,
+          stdout: '',
+          stderr: 'Sandbox command aborted before launch.',
+          timedOut: false,
+          cancelled: true,
+        });
+        return;
+      }
+
+      const child = spawn(spec.binary, spec.args, {
+        env: spec.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let timedOut = false;
+      let cancelled = false;
+      let settled = false;
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutChunks.push(chunk);
+        options.onOutput?.(chunk.toString('utf8'), 'stdout');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+        options.onOutput?.(chunk.toString('utf8'), 'stderr');
+      });
+
+      const timeoutHandle =
+        options.timeoutMs && options.timeoutMs > 0
+          ? setTimeout(() => {
+              timedOut = true;
+              child.kill('SIGKILL');
+            }, options.timeoutMs)
+          : undefined;
+
+      const onAbort = (): void => {
+        cancelled = true;
+        child.kill('SIGKILL');
+      };
+
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const cleanup = (): void => {
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+        }
+        options.signal?.removeEventListener('abort', onAbort);
+      };
+
+      child.on('error', (err) => {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      child.on('close', (code) => {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          resolve({
+            exitCode: typeof code === 'number' ? code : cancelled ? 130 : 1,
+            stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+            stderr: Buffer.concat(stderrChunks).toString('utf8'),
+            timedOut,
+            cancelled,
+          });
+        }
+      });
+    });
+
+    const namespaceBlocked = isHostNamespaceSeccompBlocked(
+      execResult.stderr,
+      execResult.exitCode,
+    );
+
+    let preSyncGuardResult;
+    const shouldEnforcePreSyncGuard =
+      (options.enforcePreSyncGuard ?? true) && options.stage !== 'post_gate_2_sync';
+
+    if (shouldEnforcePreSyncGuard) {
+      if (options.throwOnPreSyncViolation ?? true) {
+        preSyncGuardResult = await enforcePreSyncSpecGuard({
+          specWorktreePath,
+          baseBranch: options.project.baseBranch,
+        });
+      } else {
+        preSyncGuardResult = await checkPreSyncSpecImmutability({
+          specWorktreePath,
+          baseBranch: options.project.baseBranch,
+          restoreOnViolation: true,
+        });
+      }
+    }
+
+    return {
+      ...execResult,
+      namespaceBlockedByHostSeccomp: namespaceBlocked,
+      preSyncGuard: preSyncGuardResult,
+    };
+  }
+
+  /**
+   * Creates a `SandboxedBashExecutor`-compatible function wired directly to `SpecovoStore`
+   * for `pi-durable` `Orchestrator` and `Subagent` unified `bash` tool execution.
+   */
+  public createStoreBackedBashExecutor(store: SpecovoStore) {
+    return async (request: {
+      readonly command: string;
+      readonly cwd: string;
+      readonly stage: BwrapBuildOptions['stage'];
+      readonly projectId: string;
+      readonly changeSlug?: string;
+      readonly specWorktreePath?: string;
+      readonly codeWorktreePath?: string;
+      readonly env?: Readonly<Record<string, string>>;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+      readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+    }): Promise<BwrapExecResult> => {
+      const project = store.readProjectConfig(request.projectId);
+      const slug = request.changeSlug;
+      if (!slug) {
+        throw new WorktreeError(
+          'WORKTREE_ERROR',
+          `Sandboxed bash execution in project "${request.projectId}" requires a task changeSlug.`,
+        );
+      }
+      const task = store.readTaskState(request.projectId, slug);
+      return this.executeBash({
+        specovoHome: store.homeDir,
+        project,
+        task: {
+          ...task,
+          ...(request.specWorktreePath ? { specWorktreePath: request.specWorktreePath } : {}),
+          ...(request.codeWorktreePath ? { codeWorktreePath: request.codeWorktreePath } : {}),
+        },
+        stage: request.stage,
+        command: request.command,
+        cwd: request.cwd,
+        extraEnv: request.env,
+        timeoutMs: request.timeoutMs,
+        signal: request.signal,
+        onOutput: request.onOutput,
+        throwOnPreSyncViolation: false,
+      });
+    };
+  }
+}
