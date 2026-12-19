@@ -1,0 +1,305 @@
+import type { Models } from '@earendil-works/pi-ai';
+import type { ModelRef } from '@earendil-works/pi-durable';
+import {
+  ThreadOrchestratorManager,
+  type ChatLogSearchPort,
+  type LegacySpecBootstrapSkillHook,
+  type SandboxedBashExecutor,
+} from '../agents/index.js';
+import {
+  BwrapSandbox,
+  DualWorktreeManager,
+  SpecFirstMerger,
+} from '../execution/index.js';
+import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
+import type {
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
+  FeishuSdkClient,
+  RoutedOrchestratorTurn,
+} from '../feishu/types.js';
+import type { SpecovoStore, TaskState } from '../storage/index.js';
+import { GateWorkflowEngine } from './gate-workflow.js';
+import { ProjectOnboardingWorkflow } from './onboarding-workflow.js';
+import { replyInThread } from './thread-messaging.js';
+import type {
+  ControlBaseProvisionerPort,
+  GateBitableSyncPort,
+  WorkflowLogger,
+} from './types.js';
+import { WorkflowWorktreePort } from './worktree-port.js';
+
+export interface CreateSpecovoWorkflowRuntimeOptions {
+  readonly store: SpecovoStore;
+  readonly getClient: (projectId: string) => FeishuSdkClient;
+  readonly provisioner: ControlBaseProvisionerPort;
+  readonly models: Models;
+  readonly auditorModel?: ModelRef;
+  readonly subagentModel?: ModelRef;
+  readonly worktreeManager?: DualWorktreeManager;
+  readonly merger?: SpecFirstMerger;
+  readonly sandbox?: BwrapSandbox;
+  readonly bashExecutor?: SandboxedBashExecutor;
+  readonly chatLogPort?: ChatLogSearchPort;
+  readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
+  readonly bitableSync?: GateBitableSyncPort;
+  readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
+  readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
+  readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
+  readonly idleHibernationMs?: number;
+  readonly maxReworkRounds?: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly progressHeartbeatIntervalMs?: number;
+  readonly remindCooldownMs?: number;
+  readonly cloudDocsDomainOrigin?: string;
+  readonly preInitBlockMessage?: string;
+  readonly now?: () => Date;
+  readonly logger?: WorkflowLogger;
+}
+
+export interface SpecovoWorkflowRuntime {
+  readonly store: SpecovoStore;
+  readonly worktreeManager: DualWorktreeManager;
+  readonly merger: SpecFirstMerger;
+  readonly sandbox: BwrapSandbox;
+  readonly bashExecutor: SandboxedBashExecutor;
+  readonly worktreePort: WorkflowWorktreePort;
+  readonly orchestrator: ThreadOrchestratorManager;
+  readonly gate: GateWorkflowEngine;
+  readonly onboarding: ProjectOnboardingWorkflow;
+  handleRoutedTurn(turn: RoutedOrchestratorTurn): Promise<void>;
+  handleCardAction(event: FeishuCardActionTriggerEvent): Promise<FeishuCardActionResponse>;
+  dispose(): Promise<void>;
+}
+
+/**
+ * Derives a deterministic, filesystem-safe task slug from the opening `@Bot` prompt
+ * and `threadId`, avoiding collisions with any existing task slug in the project.
+ */
+export function deriveTaskSlugFromPrompt(
+  promptText: string,
+  threadId: string,
+  existingSlugs: ReadonlySet<string>,
+): string {
+  const words = promptText
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter((word) => word.length >= 2)
+    .slice(0, 5);
+  const stem = (words.join('-') || 'task').replace(/^-+|-+$/g, '').slice(0, 40) || 'task';
+  const safeStem = /^[a-z0-9]/.test(stem) ? stem : `t-${stem}`;
+  if (!existingSlugs.has(safeStem)) {
+    return safeStem;
+  }
+  const threadSuffix =
+    threadId
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '')
+      .slice(-8) || '1';
+  const withThread = `${safeStem}-${threadSuffix}`;
+  if (!existingSlugs.has(withThread)) {
+    return withThread;
+  }
+  let counter = 2;
+  while (existingSlugs.has(`${withThread}-${counter}`)) {
+    counter += 1;
+  }
+  return `${withThread}-${counter}`;
+}
+
+function findActiveTaskByThread(tasks: readonly TaskState[], threadId: string): TaskState | undefined {
+  return tasks.find(
+    (task) =>
+      task.threadId === threadId &&
+      task.stage !== 'merged' &&
+      task.stage !== 'abandoned' &&
+      task.stage !== 'reverted',
+  );
+}
+
+/**
+ * Assembles the complete Phase-5 SpecOvO workflow stack (`WorkflowWorktreePort`,
+ * `ThreadOrchestratorManager`, `GateWorkflowEngine`, and `ProjectOnboardingWorkflow`)
+ * over a shared `SpecovoStore`, `DualWorktreeManager`, `BwrapSandbox`, and `SpecFirstMerger`.
+ */
+export function createSpecovoWorkflowRuntime(
+  options: CreateSpecovoWorkflowRuntimeOptions,
+): SpecovoWorkflowRuntime {
+  const nowFn = options.now ?? (() => new Date());
+  const worktreeManager = options.worktreeManager ?? new DualWorktreeManager({ store: options.store });
+  const merger =
+    options.merger ?? new SpecFirstMerger({ store: options.store, worktreeManager });
+  const sandbox = options.sandbox ?? new BwrapSandbox();
+  const bashExecutor =
+    options.bashExecutor ?? sandbox.createStoreBackedBashExecutor(options.store);
+  const worktreePort = new WorkflowWorktreePort({
+    store: options.store,
+    worktreeManager,
+  });
+
+  const resolveAuditorModel = (): ModelRef => {
+    if (options.auditorModel) {
+      return options.auditorModel;
+    }
+    const cfg = options.store.readGlobalConfig().orchestrator;
+    return {
+      provider: cfg.provider,
+      modelId: cfg.model,
+    };
+  };
+
+  const orchestrator = new ThreadOrchestratorManager({
+    specovoHome: options.store.homeDir,
+    models: options.models,
+    globalConfig: () => options.store.readGlobalConfig(),
+    chatLogPort: options.chatLogPort ?? options.store,
+    bashExecutor,
+    worktreePort,
+    ...(options.legacyBootstrapSkill ? { legacyBootstrapSkill: options.legacyBootstrapSkill } : {}),
+    ...(options.idleHibernationMs !== undefined
+      ? { idleHibernationMs: options.idleHibernationMs }
+      : {}),
+    includeRecentBotInvocations: true,
+    now: () => nowFn().getTime(),
+  });
+
+  const gate = new GateWorkflowEngine({
+    store: options.store,
+    worktreeManager,
+    merger,
+    orchestrator,
+    worktreePort,
+    getClient: options.getClient,
+    models: options.models,
+    auditorModel: resolveAuditorModel(),
+    ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
+    bashExecutor,
+    ...(options.bitableSync ? { bitableSync: options.bitableSync } : {}),
+    ...(options.getMirror ? { getMirror: options.getMirror } : {}),
+    ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
+    ...(options.onProjectInitialized ? { onProjectInitialized: options.onProjectInitialized } : {}),
+    ...(options.maxReworkRounds !== undefined ? { maxReworkRounds: options.maxReworkRounds } : {}),
+    ...(options.heartbeatIntervalMs !== undefined
+      ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
+      : {}),
+    ...(options.progressHeartbeatIntervalMs !== undefined
+      ? { progressHeartbeatIntervalMs: options.progressHeartbeatIntervalMs }
+      : {}),
+    ...(options.remindCooldownMs !== undefined
+      ? { remindCooldownMs: options.remindCooldownMs }
+      : {}),
+    ...(options.cloudDocsDomainOrigin
+      ? { cloudDocsDomainOrigin: options.cloudDocsDomainOrigin }
+      : {}),
+    now: nowFn,
+    ...(options.logger ? { logger: options.logger } : {}),
+  });
+
+  const onboarding = new ProjectOnboardingWorkflow({
+    store: options.store,
+    worktreeManager,
+    orchestrator,
+    gate,
+    provisioner: options.provisioner,
+    worktreePort,
+    getClient: options.getClient,
+    ...(options.legacyBootstrapSkill ? { legacyBootstrapSkill: options.legacyBootstrapSkill } : {}),
+    ...(options.preInitBlockMessage ? { preInitBlockMessage: options.preInitBlockMessage } : {}),
+    now: nowFn,
+    ...(options.logger ? { logger: options.logger } : {}),
+  });
+
+  const handleRoutedTurn = async (turn: RoutedOrchestratorTurn): Promise<void> => {
+    const project = options.store.readProjectConfig(turn.projectId);
+    if (!project.initialized || turn.isInitialization) {
+      await onboarding.handleRoutedTurn(turn);
+      return;
+    }
+
+    let task = findActiveTaskByThread(options.store.listTasks(project.id), turn.threadId);
+    if (!task) {
+      const existingSlugs = new Set(options.store.listTaskSlugs(project.id));
+      const slug = deriveTaskSlugFromPrompt(turn.text, turn.threadId, existingSlugs);
+      task = await gate.startTaskIntake({
+        projectId: project.id,
+        slug,
+        threadId: turn.threadId,
+        rootMessageId: turn.rootMessageId,
+        requesterId: turn.senderId,
+        ...(turn.senderName ? { requesterName: turn.senderName } : {}),
+        title: turn.text.slice(0, 100),
+      });
+    } else {
+      gate.registerThreadAnchor(project.id, task.slug, turn.rootMessageId);
+    }
+
+    const result = await orchestrator.handleThreadMessage({
+      projectConfig: project,
+      threadId: turn.threadId,
+      senderId: turn.senderId,
+      ...(turn.senderName ? { senderName: turn.senderName } : {}),
+      messageText: turn.text,
+      messageId: turn.messageId,
+      changeSlug: task.slug,
+      ...(task.specWorktreePath ? { specWorktreePath: task.specWorktreePath } : {}),
+      ...(task.codeWorktreePath ? { codeWorktreePath: task.codeWorktreePath } : {}),
+    });
+
+    if (result.rolledBackCodeWorktree) {
+      const nowIso = nowFn().toISOString();
+      options.store.updateTaskState(project.id, task.slug, (current) => {
+        const { codeWorktreePath: _codePath, codeBranch: _codeBranch, ...rest } = current;
+        return {
+          ...rest,
+          stage: 'intake',
+          reworkRound: 0,
+          approvalState: {
+            ...current.approvalState,
+            ...(current.approvalState.gate1
+              ? {
+                  gate1: {
+                    ...current.approvalState.gate1,
+                    status: 'changes_requested',
+                    approved: false,
+                    remark:
+                      'Mid-execution requirement change: Code worktree rolled back for Gate-1 re-entry.',
+                  },
+                }
+              : {}),
+          },
+          updatedAt: nowIso,
+        };
+      });
+      const progress = gate.getProgressCard(project.id, task.slug);
+      await progress?.updateProgress({
+        stage: 'intake',
+        currentAction: 'Mid-execution requirement change: Code worktree rolled back; revising Spec',
+        reworkRound: undefined,
+      });
+      await options.bitableSync?.syncTaskOutbound(project.id, task.slug);
+    }
+
+    if (result.replyText.trim().length > 0) {
+      await replyInThread(options.getClient(project.id), turn.messageId, result.replyText);
+    }
+  };
+
+  return {
+    store: options.store,
+    worktreeManager,
+    merger,
+    sandbox,
+    bashExecutor,
+    worktreePort,
+    orchestrator,
+    gate,
+    onboarding,
+    handleRoutedTurn,
+    handleCardAction: (event) => gate.handleCardAction(event),
+    dispose: async () => {
+      await gate.dispose();
+      await orchestrator.closeAll();
+    },
+  };
+}
