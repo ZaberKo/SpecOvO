@@ -1,0 +1,31 @@
+{
+  "name": "specovo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Feishu-native Spec-as-Source software factory",
+  "type": "module",
+  "bin": {
+    "specovo": "./dist/cli/bin.js"
+  },
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && chmod 755 dist/cli/bin.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "^1.10.0",
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-durable": "^1.10.0",
+    "@larksuite/cli": "^1.0.101",
+    "@larksuiteoapi/node-sdk": "^1.78.0",
+    "typebox": "^1.4.10"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}

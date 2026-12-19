@@ -1,0 +1,5 @@
+verifyDepsBeforeRun: false
+allowBuilds:
+  '@larksuite/cli': false
+  esbuild: false
+  protobufjs: false
