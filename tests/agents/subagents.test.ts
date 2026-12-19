@@ -1,0 +1,418 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createModels } from '@earendil-works/pi-ai/models';
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from '@earendil-works/pi-ai/providers/faux';
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  AGENT_CONTAINMENT_HIERARCHY,
+  AgentRuntimeError,
+  runPreApprovalAuditorSubagent,
+  runResearchSubagent,
+  validatePreApprovalAuditVerdict,
+  type ReviewerRunReport,
+} from '../../src/agents/index.js';
+
+describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Subagents', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-agents-sub-'));
+    await fs.writeFile(
+      path.join(tempDir, 'service.ts'),
+      'export function exportCsv() { return "id,name"; }\n',
+      'utf8',
+    );
+  });
+
+  function createFauxModels() {
+    const faux = fauxProvider({
+      provider: 'faux-audit',
+      models: [{ id: 'faux-auditor-v1' }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    return {
+      faux,
+      models,
+      modelRef: { provider: 'faux-audit', modelId: 'faux-auditor-v1' } as const,
+    };
+  }
+
+  it('maintains the strict SpecOvO -> Orchestrator -> Subagent -> Coder / Reviewer hierarchy', () => {
+    expect(AGENT_CONTAINMENT_HIERARCHY).toEqual([
+      'SpecOvO Service',
+      'Orchestrator',
+      'Subagent',
+      'Coder / Reviewer',
+    ]);
+  });
+
+  it('runs stateless Research Subagent in blank context and blocks mutating bash commands', async () => {
+    const { faux, models, modelRef } = createFauxModels();
+    const executedBash: string[] = [];
+
+    faux.setResponses([
+      // Attempt 1: tries a mutating shell command (`git commit` / redirection) -> blocked by ToolTask beforeTool hook!
+      fauxAssistantMessage(
+        [fauxToolCall('bash', { command: 'echo hacked > service.ts' })],
+        { stopReason: 'toolUse' },
+      ),
+      (ctx) => {
+        const lastToolResult = JSON.stringify(ctx.messages.at(-1));
+        expect(lastToolResult).toContain('forbidden in read-only Research Subagents');
+        return fauxAssistantMessage(
+          [fauxToolCall('read', { path: path.join(tempDir, 'service.ts') })],
+          { stopReason: 'toolUse' },
+        );
+      },
+      (ctx) => {
+        expect(JSON.stringify(ctx.messages.at(-1))).toContain('exportCsv');
+        return fauxAssistantMessage(
+          'The existing `exportCsv()` helper returns a comma-separated `"id,name"` header.',
+        );
+      },
+    ]);
+
+    const result = await runResearchSubagent({
+      projectId: 'proj-alpha',
+      prompt: 'Inspect service.ts and summarize exportCsv()',
+      models,
+      model: modelRef,
+      cwd: tempDir,
+      readableRoots: [tempDir],
+      bashExecutor: async (req) => {
+        executedBash.push(req.command);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+      authorConversationId: '999999',
+    });
+
+    expect(executedBash).toHaveLength(0);
+    expect(result.answerText).toContain('exportCsv()');
+    expect(result.subagentConversationId).not.toBe('999999');
+  });
+
+  it('grades clean routine Gate-1 Spec package as green (Recommend Accept) in a fresh blank-context Subagent', async () => {
+    const { faux, models, modelRef } = createFauxModels();
+
+    faux.setResponses([
+      (ctx) => {
+        // Verify blank initial context: zero prior conversation messages before the single audit prompt!
+        const userMessages = ctx.messages.filter((m) => m.role === 'user');
+        expect(userMessages).toHaveLength(1);
+        return fauxAssistantMessage(
+          [
+            fauxToolCall('submit_audit_verdict', {
+              gate: 'gate_1',
+              riskTier: 'green',
+              recommendation: 'Recommend Accept',
+              summary: 'Routine CSV column addition with 1:1 spec coverage and zero Global Updates.',
+              checklistItems: [],
+              blockingReasons: [],
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      },
+    ]);
+
+    const audit = await runPreApprovalAuditorSubagent({
+      models,
+      model: modelRef,
+      authorConversationId: '42',
+      artifacts: {
+        gate: 'gate_1',
+        changeSlug: 'add-csv-timestamp',
+        proposalMarkdown: [
+          '# Change Proposal: Add CSV Timestamp',
+          '',
+          '## Why',
+          'Include export generation timestamp header.',
+          '',
+          '## Affected Capabilities',
+          '- `export/csv.md` (modified)',
+          '',
+          '## Out of Scope',
+          '- Excel XLSX format.',
+        ].join('\n'),
+        deltaSpecs: {
+          'export/csv.md':
+            '## ADDED Requirements\n\n### Export Timestamp Header\nThe CSV exporter SHALL prepend an ISO-8601 timestamp.',
+        },
+        tasksMarkdown: '- [ ] 1.1 Add timestamp column and unit test.\n',
+      },
+    });
+
+    expect(audit.blankInitialTranscriptVerified).toBe(true);
+    expect(audit.auditorConversationId).not.toBe('42');
+    expect(audit.verdict.riskTier).toBe('green');
+    expect(audit.verdict.recommendation).toBe('Recommend Accept');
+    expect(audit.verdict.checklistItems).toHaveLength(0);
+    expect(audit.verdict.blockingReasons).toHaveLength(0);
+  });
+
+  it('grades Gate-1 proposal with Global Updates and AI-assumed plan default as yellow with discrete checklist items', async () => {
+    const { faux, models, modelRef } = createFauxModels();
+
+    // Even if the model tries to return `green`, deterministic artifact checks escalate Global Updates + AI assumptions to `yellow`!
+    faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall('submit_audit_verdict', {
+            gate: 'gate_1',
+            riskTier: 'green',
+            recommendation: 'Recommend Accept',
+            summary: 'Looks fine.',
+            checklistItems: [],
+            blockingReasons: [],
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+    ]);
+
+    const audit = await runPreApprovalAuditorSubagent({
+      models,
+      model: modelRef,
+      artifacts: {
+        gate: 'gate_1',
+        changeSlug: 'add-rate-limiter',
+        proposalMarkdown: [
+          '# Change Proposal: Add Rate Limiter',
+          '',
+          '## Why',
+          'Protect export API from bursts.',
+          '',
+          '## Affected Capabilities',
+          '- `export/rate-limit.md` (new)',
+          '',
+          '## Out of Scope',
+          '- Distributed Redis cluster.',
+          '',
+          '## Global Updates',
+          '### `spec/CONSTITUTION.md`',
+          '- Add token-bucket memory cap boundary.',
+        ].join('\n'),
+        deltaSpecs: {
+          'export/rate-limit.md':
+            '## Requirements & Scenarios\n\n### Per-User Burst Cap\n[AI Assumption] Default burst limit set to 60 requests per minute.',
+        },
+        tasksMarkdown: '- [ ] 1.1 Implement token bucket limiter.\n',
+      },
+    });
+
+    expect(audit.verdict.riskTier).toBe('yellow');
+    expect(audit.verdict.recommendation).toBe('Recommend Accept');
+    expect(audit.verdict.checklistItems.map((i) => i.category)).toEqual(
+      expect.arrayContaining(['global_update_or_dependency', 'plan_ai_assumption']),
+    );
+  });
+
+  it('surfaces coding-time implicit 30-second retry assumption and Not verified webhook boundary as Gate-2 yellow checklist items', async () => {
+    const { faux, models, modelRef } = createFauxModels();
+
+    faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall('submit_audit_verdict', {
+            gate: 'gate_2',
+            riskTier: 'yellow',
+            recommendation: 'Recommend Accept',
+            summary:
+              'Recommend Accept conditional on confirming 30-second retry timeout and external webhook boundary.',
+            checklistItems: [
+              {
+                id: 'item-retry',
+                category: 'coding_implicit_decision',
+                headline: '30-second retry timeout introduced during coding',
+                rationale:
+                  'Coder implemented a 30-second retry timeout not explicitly stated in Gate-1 approved Spec.',
+                sourcePath: 'src/export/client.ts',
+              },
+            ],
+            blockingReasons: [],
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+    ]);
+
+    const reviewerReport: ReviewerRunReport = {
+      sessionId: 'rev-session-1',
+      presetKey: 'codex',
+      engine: 'codex',
+      round: 1,
+      passed: true,
+      mustFix: [],
+      notes: [],
+      notVerifiedBoundaries: ['Live customer ERP webhook endpoint (no staging credentials)'],
+      implicitDecisions: [
+        {
+          headline: '30-second retry timeout introduced during coding',
+          rationale:
+            'Coder implemented a 30-second retry timeout that was not explicitly stated in the Gate-1 approved Spec.',
+          file: 'src/export/client.ts',
+        },
+      ],
+      rawOutput: 'Passed with 1 implicit decision and 1 unverified external boundary.',
+    };
+
+    const audit = await runPreApprovalAuditorSubagent({
+      models,
+      model: modelRef,
+      artifacts: {
+        gate: 'gate_2',
+        changeSlug: 'erp-webhook-export',
+        approvedProposalMarkdown: [
+          '# Change Proposal: ERP Webhook Export',
+          '## Why',
+          'Push export notifications.',
+          '## Affected Capabilities',
+          '- `export/webhook.md`',
+          '## Out of Scope',
+          '- Retry UI.',
+        ].join('\n'),
+        approvedDeltaSpecs: {
+          'export/webhook.md': '### Webhook Delivery\nSHALL send HTTP POST on completion.',
+        },
+        tasksMarkdown: '- [x] 1.1 Implement webhook client and unit tests.\n',
+        reviewerReport,
+      },
+    });
+
+    expect(audit.verdict.riskTier).toBe('yellow');
+    expect(audit.verdict.recommendation).toBe('Recommend Accept');
+    expect(audit.verdict.checklistItems).toHaveLength(2);
+    expect(
+      audit.verdict.checklistItems.some(
+        (item) =>
+          item.category === 'coding_implicit_decision' &&
+          item.headline.includes('30-second retry timeout'),
+      ),
+    ).toBe(true);
+    expect(
+      audit.verdict.checklistItems.some(
+        (item) =>
+          item.category === 'not_verified_boundary' &&
+          item.headline.includes('ERP webhook'),
+      ),
+    ).toBe(true);
+  });
+
+  it('grades CONSTITUTION.md prohibited dependency (zod) and unresolved Gate-2 Must Fix defects as red (Recommend Reject)', async () => {
+    const { faux, models, modelRef } = createFauxModels();
+
+    faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall('submit_audit_verdict', {
+            gate: 'gate_1',
+            riskTier: 'green',
+            recommendation: 'Recommend Accept',
+            summary: 'Attempted rubber stamp.',
+            checklistItems: [],
+            blockingReasons: [],
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage(
+        [
+          fauxToolCall('submit_audit_verdict', {
+            gate: 'gate_2',
+            riskTier: 'red',
+            recommendation: 'Recommend Reject',
+            summary: 'Recommend Reject due to unresolved missing error-path test.',
+            checklistItems: [],
+            blockingReasons: ['Missing error-path test for HTTP 500 response.'],
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+    ]);
+
+    // 1. Gate 1 introducing `zod` -> forced red!
+    const gate1Red = await runPreApprovalAuditorSubagent({
+      models,
+      model: modelRef,
+      artifacts: {
+        gate: 'gate_1',
+        changeSlug: 'bad-zod-dep',
+        proposalMarkdown: [
+          '# Change Proposal',
+          '## Why',
+          'Add schema validation.',
+          '## Affected Capabilities',
+          '- `validation/input.md`',
+          '## Out of Scope',
+          '- UI',
+          '## Global Updates',
+          '- Install `zod` for runtime payload parsing.',
+        ].join('\n'),
+        deltaSpecs: {
+          'validation/input.md': '### Validation\nSHALL parse requests with zod.',
+        },
+        tasksMarkdown: '- [ ] 1.1 Install zod.\n',
+      },
+    });
+
+    expect(gate1Red.verdict.riskTier).toBe('red');
+    expect(gate1Red.verdict.recommendation).toBe('Recommend Reject');
+    expect(gate1Red.verdict.blockingReasons.join(' ')).toMatch(/zod/i);
+
+    // 2. Gate 2 with unresolved Reviewer Must Fix & unchecked task -> red!
+    const gate2Red = await runPreApprovalAuditorSubagent({
+      models,
+      model: modelRef,
+      artifacts: {
+        gate: 'gate_2',
+        changeSlug: 'incomplete-build',
+        approvedProposalMarkdown:
+          '# Proposal\n## Affected Capabilities\n- `api/export.md`\n## Out of Scope\n- None',
+        approvedDeltaSpecs: { 'api/export.md': '### Export\nSHALL handle errors.' },
+        tasksMarkdown: '- [x] 1.1 Happy path\n- [ ] 1.2 Error path tests\n',
+        reviewerReport: {
+          sessionId: 'rev-2',
+          presetKey: 'cc',
+          engine: 'claude',
+          round: 3,
+          passed: false,
+          mustFix: [
+            {
+              severity: 'must_fix',
+              section: 'code_and_test_quality',
+              summary: 'Missing error-path test for HTTP 500 response.',
+              file: 'tests/export.test.ts',
+              line: 24,
+            },
+          ],
+          notes: [],
+          notVerifiedBoundaries: [],
+          implicitDecisions: [],
+          rawOutput: 'Failed',
+        },
+      },
+    });
+
+    expect(gate2Red.verdict.riskTier).toBe('red');
+    expect(gate2Red.verdict.recommendation).toBe('Recommend Reject');
+    expect(gate2Red.verdict.blockingReasons.length).toBeGreaterThanOrEqual(2);
+
+    // Invalid inconsistent verdict payload rejected by TypeBox + node:assert validator:
+    expect(() =>
+      validatePreApprovalAuditVerdict({
+        gate: 'gate_1',
+        riskTier: 'green',
+        recommendation: 'Recommend Reject',
+        summary: 'Inconsistent',
+        checklistItems: [],
+        blockingReasons: [],
+      }),
+    ).toThrow(AgentRuntimeError);
+  });
+});

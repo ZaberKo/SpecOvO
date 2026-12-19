@@ -1,0 +1,807 @@
+import assert from 'node:assert/strict';
+import {
+  BACKGROUND_CONTEXT,
+  withAbortSignal,
+  type Context,
+} from '@earendil-works/chord/context';
+import { contentText, type Models } from '@earendil-works/pi-ai';
+import {
+  AssistantEntry,
+  Harness,
+  MemoryStorage,
+  ToolTask,
+  createRegistry,
+  defineExtension,
+  defineTool,
+  hook,
+  type ModelRef,
+} from '@earendil-works/pi-durable';
+import { createReadTool } from '@earendil-works/pi-durable/tools';
+import { Value } from 'typebox/value';
+import {
+  SandboxedDurableExecutionEnv,
+  createUnifiedBwrapBashTool,
+} from './durable-env.js';
+import { buildAuditorSystemPrompt } from './prompts.js';
+import {
+  AgentRuntimeError,
+  PreApprovalAuditVerdictSchema,
+  validatePreApprovalAuditVerdict,
+  type AuditChecklistItem,
+  type AuditGateKind,
+  type CodingImplicitDecision,
+  type DurableConversationRef,
+  type PreApprovalAuditVerdict,
+  type PreSyncSpecGuardReport,
+  type ReviewerRunReport,
+  type SandboxedBashExecutor,
+} from './types.js';
+
+export interface ResearchSubagentOptions {
+  readonly projectId: string;
+  readonly prompt: string;
+  readonly models: Models;
+  readonly model: ModelRef;
+  readonly cwd: string;
+  readonly readableRoots: readonly string[];
+  readonly bashExecutor: SandboxedBashExecutor;
+  readonly specWorktreePath?: string;
+  readonly authorConversationId?: DurableConversationRef;
+  readonly maxTurns?: number;
+  readonly signal?: AbortSignal;
+  readonly context?: Context;
+}
+
+export interface ResearchSubagentResult {
+  readonly subagentConversationId: string;
+  readonly answerText: string;
+  readonly transcriptEntryCount: number;
+}
+
+const MUTATING_SHELL_COMMAND_PATTERN =
+  /\b(git\s+(commit|push|checkout|reset|clean|mv|rm|merge|rebase)|rm\s+|mv\s+|cp\s+|tee\s+|sed\s+-i|chmod\s+|chown\s+)\b|>>?/;
+
+/**
+ * Spawns a stateless, blank-context `@earendil-works/pi-durable` `Subagent`
+ * strictly scoped to read-only repository exploration during `spec-grill` / `spec-plan`.
+ */
+export async function runResearchSubagent(
+  options: ResearchSubagentOptions,
+): Promise<ResearchSubagentResult> {
+  const baseContext = options.context ?? BACKGROUND_CONTEXT;
+  const runContext = options.signal
+    ? withAbortSignal(options.signal, baseContext)
+    : baseContext;
+
+  const readTool = createReadTool();
+  const readOnlyBashTool = createUnifiedBwrapBashTool({
+    bashExecutor: options.bashExecutor,
+    getExecutionTarget: () => ({
+      projectId: options.projectId,
+      stage: 'pre_gate_1',
+      cwd: options.cwd,
+      specWorktreePath: options.specWorktreePath,
+    }),
+  });
+
+  const ReadOnlyResearchExtension = defineExtension({
+    name: 'specovo-research-subagent',
+    tools: [readTool, readOnlyBashTool],
+    hooks: [
+      hook(ToolTask, {
+        beforeTool(call) {
+          if (call.name === 'write' || call.name === 'edit') {
+            return { block: `Tool "${call.name}" is forbidden in read-only Research Subagents.` };
+          }
+          if (call.name === 'bash') {
+            const cmd =
+              typeof call.arguments === 'object' &&
+              call.arguments !== null &&
+              'command' in call.arguments &&
+              typeof call.arguments.command === 'string'
+                ? call.arguments.command
+                : '';
+            if (MUTATING_SHELL_COMMAND_PATTERN.test(cmd)) {
+              return {
+                block: 'Mutating shell commands and output redirections are forbidden in read-only Research Subagents.',
+              };
+            }
+          }
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const registry = createRegistry();
+  registry.install(ReadOnlyResearchExtension);
+
+  const harness = await Harness.open(
+    new MemoryStorage(),
+    {
+      models: options.models,
+      registry,
+      env: ({ cwd }) =>
+        new SandboxedDurableExecutionEnv({
+          envId: `research:${options.projectId}`,
+          cwd: cwd ?? options.cwd,
+          projectId: options.projectId,
+          stage: 'pre_gate_1',
+          readableRoots: options.readableRoots,
+          writableRoots: [],
+          readOnlyMode: true,
+          specWorktreePath: options.specWorktreePath,
+          bashExecutor: options.bashExecutor,
+        }),
+    },
+    BACKGROUND_CONTEXT,
+  );
+
+  try {
+    const conversation = await harness.createConversation(
+      {
+        ownership: { kind: 'ownerless' },
+        agent: {
+          model: options.model,
+          cwd: options.cwd,
+          maxTurns: options.maxTurns ?? 15,
+          instructions:
+            'You are a stateless, read-only SpecOvO Research Subagent. Explore repository facts accurately and answer concisely without modifying any files.',
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    if (
+      options.authorConversationId !== undefined &&
+      String(conversation.id) === String(options.authorConversationId)
+    ) {
+      throw new AgentRuntimeError(
+        'SELF_AUDIT_FORBIDDEN',
+        'Subagent conversation must not reuse Orchestrator conversation ID',
+      );
+    }
+
+    const initialContext = await conversation.context(BACKGROUND_CONTEXT);
+    assert.equal(
+      initialContext.entries.length,
+      0,
+      'Ephemeral Research Subagent must start with a blank transcript',
+    );
+
+    const onAbort = (): void => {
+      void conversation.abort(BACKGROUND_CONTEXT);
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const submission = await conversation.submit(
+        { type: 'input', content: options.prompt },
+        runContext,
+      );
+      const settled = await submission.wait(runContext);
+
+      if (options.signal?.aborted || (settled.status === 'unanswered' && settled.reason === 'aborted')) {
+        throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Research Subagent was cancelled');
+      }
+      if (settled.status !== 'done' || settled.type !== 'input') {
+        throw new Error(
+          `Research Subagent did not produce an answer (status=${settled.status})`,
+        );
+      }
+
+      const entry = await conversation.commit(
+        (tx) => tx.entry(AssistantEntry, settled.answer),
+        BACKGROUND_CONTEXT,
+      );
+      const answerMessage = entry?.model?.[0];
+      const answerText = answerMessage ? contentText(answerMessage.content).trim() : '';
+      const finalContext = await conversation.context(BACKGROUND_CONTEXT);
+
+      return {
+        subagentConversationId: String(conversation.id),
+        answerText,
+        transcriptEntryCount: finalContext.entries.length,
+      };
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort);
+    }
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+}
+
+export interface PlanAssumptionNote {
+  readonly headline: string;
+  readonly rationale: string;
+  readonly sourcePath?: string;
+}
+
+export interface Gate1AuditInput {
+  readonly gate: 'gate_1';
+  readonly changeSlug: string;
+  readonly proposalMarkdown: string;
+  readonly deltaSpecs: Readonly<Record<string, string>>;
+  readonly tasksMarkdown?: string;
+  readonly baselineOverviewMarkdown?: string;
+  readonly baselineConstitutionMarkdown?: string;
+  readonly baselineSpecs?: Readonly<Record<string, string>>;
+  readonly planAssumptions?: readonly PlanAssumptionNote[];
+  readonly siblingOverlaps?: readonly string[];
+  readonly preSyncGuard?: PreSyncSpecGuardReport;
+}
+
+export interface Gate2AuditInput {
+  readonly gate: 'gate_2';
+  readonly changeSlug: string;
+  readonly approvedProposalMarkdown: string;
+  readonly approvedDeltaSpecs: Readonly<Record<string, string>>;
+  readonly tasksMarkdown?: string;
+  readonly baselineConstitutionMarkdown?: string;
+  readonly reviewerReport: ReviewerRunReport;
+  readonly preSyncGuard?: PreSyncSpecGuardReport;
+  readonly specMutatedPostGate1?: readonly string[];
+  readonly addedDependencies?: readonly string[];
+}
+
+export type PreApprovalAuditArtifacts = Gate1AuditInput | Gate2AuditInput;
+
+export interface PreApprovalAuditorSubagentOptions {
+  readonly artifacts: PreApprovalAuditArtifacts;
+  readonly models: Models;
+  readonly model: ModelRef;
+  readonly authorConversationId?: DurableConversationRef;
+  readonly signal?: AbortSignal;
+  readonly context?: Context;
+}
+
+export interface PreApprovalAuditorSubagentResult {
+  readonly auditorConversationId: string;
+  readonly blankInitialTranscriptVerified: boolean;
+  readonly verdict: PreApprovalAuditVerdict;
+}
+
+const PROHIBITED_CONSTITUTION_PATTERNS: readonly { pattern: RegExp; reason: string }[] = [
+  {
+    pattern: /\bzod\b/i,
+    reason: 'Prohibited dependency "zod" referenced (CONSTITUTION.md mandates TypeBox + node:assert only).',
+  },
+  {
+    pattern: /\bacpx\b/i,
+    reason: 'Prohibited CLI wrapper "acpx" referenced (CONSTITUTION.md requires direct bash CLI invocation).',
+  },
+];
+
+function extractMarkdownSection(markdown: string, headingName: string): string | undefined {
+  const escaped = headingName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const headingRegex = new RegExp(`^##\\s+${escaped}\\b[^\\n]*$`, 'im');
+  const match = headingRegex.exec(markdown);
+  if (!match || match.index === undefined) {
+    return undefined;
+  }
+  const afterHeading = markdown.slice(match.index + match[0].length);
+  const nextH2 = /^##\s+/m.exec(afterHeading);
+  const body = nextH2 ? afterHeading.slice(0, nextH2.index) : afterHeading;
+  return body.trim();
+}
+
+function parseAffectedCapabilities(proposalMarkdown: string): {
+  isNone: boolean;
+  paths: string[];
+} {
+  const sectionBody = extractMarkdownSection(proposalMarkdown, 'Affected Capabilities');
+  if (!sectionBody) {
+    return { isNone: false, paths: [] };
+  }
+  if (/^\s*none\b/i.test(sectionBody)) {
+    return { isNone: true, paths: [] };
+  }
+  const paths: string[] = [];
+  for (const rawLine of sectionBody.split('\n')) {
+    const line = rawLine.trim();
+    if (!line.startsWith('-') && !line.startsWith('*')) {
+      continue;
+    }
+    const backticked = /`([^`]+\.md)`/.exec(line);
+    const extracted = backticked
+      ? backticked[1]!
+      : line
+          .replace(/^[-*]\s+/, '')
+          .replace(/\(.*?\)/g, '')
+          .trim();
+    if (extracted.endsWith('.md')) {
+      const normalized = extracted.replace(/^specs\//, '');
+      paths.push(normalized);
+    }
+  }
+  return { isNone: false, paths };
+}
+
+function extractInlinePlanAssumptions(
+  proposalMarkdown: string,
+  deltaSpecs: Readonly<Record<string, string>>,
+): PlanAssumptionNote[] {
+  const detected: PlanAssumptionNote[] = [];
+  const assumptionRegex =
+    /(?:\[AI[ -]?Assumption\]|AI-assumed default:|Assumed default:)\s*([^\n]+)/gi;
+
+  let match: RegExpExecArray | null = assumptionRegex.exec(proposalMarkdown);
+  while (match !== null) {
+    const statement = match[1]!.trim();
+    if (statement.length > 0) {
+      detected.push({
+        headline: `Confirm AI-assumed plan default: ${statement}`,
+        rationale: `Plan artifact proposal.md includes an unconfirmed AI assumption ("${statement}").`,
+        sourcePath: 'proposal.md',
+      });
+    }
+    match = assumptionRegex.exec(proposalMarkdown);
+  }
+
+  for (const [specPath, content] of Object.entries(deltaSpecs)) {
+    assumptionRegex.lastIndex = 0;
+    let specMatch = assumptionRegex.exec(content);
+    while (specMatch !== null) {
+      const statement = specMatch[1]!.trim();
+      if (statement.length > 0) {
+        detected.push({
+          headline: `Confirm AI-assumed spec rule in ${specPath}: ${statement}`,
+          rationale: `Delta spec ${specPath} includes an AI-supplied assumption ("${statement}").`,
+          sourcePath: `specs/${specPath}`,
+        });
+      }
+      specMatch = assumptionRegex.exec(content);
+    }
+  }
+
+  return detected;
+}
+
+function inspectDeterministicArtifactFindings(artifacts: PreApprovalAuditArtifacts): {
+  blockingReasons: string[];
+  checklistItems: AuditChecklistItem[];
+} {
+  const blockingReasons: string[] = [];
+  const checklistItems: AuditChecklistItem[] = [];
+
+  if (artifacts.preSyncGuard && !artifacts.preSyncGuard.clean) {
+    blockingReasons.push(
+      `Premature mutation of living baseline spec paths detected: ${artifacts.preSyncGuard.violatedPaths.join(', ')}`,
+    );
+  }
+
+  if (artifacts.gate === 'gate_1') {
+    const globalUpdatesBody = extractMarkdownSection(
+      artifacts.proposalMarkdown,
+      'Global Updates',
+    );
+    const hasGlobalUpdates = Boolean(globalUpdatesBody && globalUpdatesBody.length > 0);
+
+    for (const rule of PROHIBITED_CONSTITUTION_PATTERNS) {
+      const proposalWithoutNegation = artifacts.proposalMarkdown
+        .split('\n')
+        .filter((line) => !/\b(prohibited|zero|never|not|without|forbid)\b/i.test(line))
+        .join('\n');
+      if (rule.pattern.test(proposalWithoutNegation)) {
+        blockingReasons.push(rule.reason);
+      }
+      for (const [specPath, specContent] of Object.entries(artifacts.deltaSpecs)) {
+        const activeLines = specContent
+          .split('\n')
+          .filter((line) => !/\b(prohibited|zero|never|not|without|forbid)\b/i.test(line))
+          .join('\n');
+        if (rule.pattern.test(activeLines)) {
+          blockingReasons.push(`${specPath}: ${rule.reason}`);
+        }
+      }
+    }
+
+    const affected = parseAffectedCapabilities(artifacts.proposalMarkdown);
+    const actualSpecPaths = Object.keys(artifacts.deltaSpecs)
+      .map((p) => p.replace(/^specs\//, ''))
+      .sort();
+    const declaredPaths = [...affected.paths].sort();
+
+    if (affected.isNone) {
+      if (actualSpecPaths.length > 0) {
+        blockingReasons.push(
+          `proposal.md declares "Affected Capabilities: None" but delta specs exist: ${actualSpecPaths.join(', ')}`,
+        );
+      }
+      if (!hasGlobalUpdates) {
+        blockingReasons.push(
+          'Zero-capability proposal declares neither Affected Capabilities nor Global Updates.',
+        );
+      }
+    } else {
+      if (declaredPaths.length === 0) {
+        blockingReasons.push('proposal.md is missing valid Affected Capabilities entries.');
+      } else if (
+        declaredPaths.length !== actualSpecPaths.length ||
+        declaredPaths.some((p, i) => p !== actualSpecPaths[i])
+      ) {
+        blockingReasons.push(
+          `1:1 mismatch between proposal.md Affected Capabilities [${declaredPaths.join(', ')}] and delta specs [${actualSpecPaths.join(', ')}].`,
+        );
+      }
+      const checkedOrUncheckedTasks = artifacts.tasksMarkdown?.match(/^-\s*\[[ xX]\]\s+/gm) ?? [];
+      if (checkedOrUncheckedTasks.length === 0) {
+        blockingReasons.push(
+          'Code-bearing change package is missing tasks.md or contains zero checklist items.',
+        );
+      }
+    }
+
+    if (hasGlobalUpdates) {
+      checklistItems.push({
+        id: 'gate1-global-updates',
+        category: 'global_update_or_dependency',
+        headline: 'Approve proposed Global Updates to OVERVIEW.md / CONSTITUTION.md',
+        rationale:
+          'proposal.md includes a ## Global Updates section modifying project-wide architecture, glossary, or dependency allowlists.',
+        sourcePath: 'proposal.md',
+      });
+    }
+
+    const allAssumptions: PlanAssumptionNote[] = [
+      ...(artifacts.planAssumptions ?? []),
+      ...extractInlinePlanAssumptions(artifacts.proposalMarkdown, artifacts.deltaSpecs),
+    ];
+    allAssumptions.forEach((assumption, index) => {
+      checklistItems.push({
+        id: `gate1-plan-assumption-${index + 1}`,
+        category: 'plan_ai_assumption',
+        headline: assumption.headline,
+        rationale: assumption.rationale,
+        sourcePath: assumption.sourcePath,
+      });
+    });
+  } else {
+    if (artifacts.specMutatedPostGate1 && artifacts.specMutatedPostGate1.length > 0) {
+      blockingReasons.push(
+        `Post-Gate-1 Spec lock violated; modified spec files during coding: ${artifacts.specMutatedPostGate1.join(', ')}`,
+      );
+    }
+
+    if (artifacts.tasksMarkdown !== undefined) {
+      const remainingUnchecked = artifacts.tasksMarkdown.match(/^-\s*\[\s\]\s+.+$/gm) ?? [];
+      if (remainingUnchecked.length > 0) {
+        blockingReasons.push(
+          `tasks.md still has ${remainingUnchecked.length} unchecked task item(s).`,
+        );
+      }
+    }
+
+    if (artifacts.reviewerReport.mustFix.length > 0 || !artifacts.reviewerReport.passed) {
+      for (const defect of artifacts.reviewerReport.mustFix) {
+        const loc = defect.file ? ` (${defect.file}${defect.line ? `:${defect.line}` : ''})` : '';
+        blockingReasons.push(`Unresolved Reviewer Must Fix${loc}: ${defect.summary}`);
+      }
+      if (artifacts.reviewerReport.mustFix.length === 0) {
+        blockingReasons.push('Independent Reviewer session reported non-passing verification status.');
+      }
+    }
+
+    if (artifacts.addedDependencies && artifacts.addedDependencies.length > 0) {
+      const globalUpdates =
+        extractMarkdownSection(artifacts.approvedProposalMarkdown, 'Global Updates') ?? '';
+      const constitution = artifacts.baselineConstitutionMarkdown ?? '';
+
+      for (const dep of artifacts.addedDependencies) {
+        if (/\bzod\b/i.test(dep)) {
+          blockingReasons.push(`Prohibited dependency "${dep}" introduced in package dependencies.`);
+          continue;
+        }
+        const approvedInSpec =
+          constitution.includes(dep) || globalUpdates.includes(dep);
+        if (!approvedInSpec) {
+          blockingReasons.push(
+            `Unapproved dependency "${dep}" added outside CONSTITUTION.md and Gate-1 approved Global Updates.`,
+          );
+        } else {
+          checklistItems.push({
+            id: `gate2-dependency-${dep.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+            category: 'global_update_or_dependency',
+            headline: `Confirm newly introduced dependency "${dep}"`,
+            rationale: `Build introduces allowlisted dependency "${dep}" declared under Global Updates.`,
+            sourcePath: 'package.json',
+          });
+        }
+      }
+    }
+
+    artifacts.reviewerReport.implicitDecisions.forEach(
+      (decision: CodingImplicitDecision, idx: number) => {
+        checklistItems.push({
+          id: `gate2-implicit-decision-${idx + 1}`,
+          category: 'coding_implicit_decision',
+          headline: decision.headline,
+          rationale: decision.rationale,
+          sourcePath: decision.file,
+        });
+      },
+    );
+
+    artifacts.reviewerReport.notVerifiedBoundaries.forEach((boundary, idx) => {
+      checklistItems.push({
+        id: `gate2-not-verified-${idx + 1}`,
+        category: 'not_verified_boundary',
+        headline: `Confirm unverified external boundary: ${boundary}`,
+        rationale: `Reviewer marked external boundary as Not verified: ${boundary}`,
+      });
+    });
+  }
+
+  return { blockingReasons, checklistItems };
+}
+
+function mergeAuditVerdict(
+  gate: AuditGateKind,
+  modelCandidate: PreApprovalAuditVerdict | undefined,
+  deterministic: {
+    blockingReasons: string[];
+    checklistItems: AuditChecklistItem[];
+  },
+): PreApprovalAuditVerdict {
+  const mergedBlocking = new Set<string>(deterministic.blockingReasons);
+  if (modelCandidate) {
+    for (const reason of modelCandidate.blockingReasons) {
+      if (reason.trim().length > 0) {
+        mergedBlocking.add(reason.trim());
+      }
+    }
+  }
+
+  const checklistByIdOrHeadline = new Map<string, AuditChecklistItem>();
+  for (const item of deterministic.checklistItems) {
+    checklistByIdOrHeadline.set(item.headline.toLowerCase(), item);
+  }
+  if (modelCandidate) {
+    for (const item of modelCandidate.checklistItems) {
+      const key = item.headline.toLowerCase();
+      if (!checklistByIdOrHeadline.has(key)) {
+        checklistByIdOrHeadline.set(key, item);
+      }
+    }
+  }
+
+  const finalBlocking = [...mergedBlocking];
+  const finalChecklist = [...checklistByIdOrHeadline.values()];
+
+  if (finalBlocking.length > 0) {
+    return validatePreApprovalAuditVerdict({
+      gate,
+      riskTier: 'red',
+      recommendation: 'Recommend Reject',
+      summary:
+        modelCandidate?.riskTier === 'red' && modelCandidate.summary.trim().length > 0
+          ? modelCandidate.summary
+          : `Recommend Reject: ${finalBlocking[0]}`,
+      checklistItems: finalChecklist,
+      blockingReasons: finalBlocking,
+    });
+  }
+
+  if (finalChecklist.length > 0) {
+    return validatePreApprovalAuditVerdict({
+      gate,
+      riskTier: 'yellow',
+      recommendation: 'Recommend Accept',
+      summary:
+        modelCandidate?.riskTier === 'yellow' && modelCandidate.summary.trim().length > 0
+          ? modelCandidate.summary
+          : `Recommend Accept conditional on Maintainer confirmation of ${finalChecklist.length} flagged decision/risk item(s).`,
+      checklistItems: finalChecklist,
+      blockingReasons: [],
+    });
+  }
+
+  return validatePreApprovalAuditVerdict({
+    gate,
+    riskTier: 'green',
+    recommendation: 'Recommend Accept',
+    summary:
+      modelCandidate?.riskTier === 'green' && modelCandidate.summary.trim().length > 0
+        ? modelCandidate.summary
+        : 'Recommend Accept: routine change with zero Global Updates, zero unapproved assumptions, and 100% verified scenarios.',
+    checklistItems: [],
+    blockingReasons: [],
+  });
+}
+
+function formatArtifactsForAuditorPrompt(artifacts: PreApprovalAuditArtifacts): string {
+  if (artifacts.gate === 'gate_1') {
+    const deltaBlocks = Object.entries(artifacts.deltaSpecs)
+      .map(([specPath, body]) => `### specs/${specPath}\n${body}`)
+      .join('\n\n');
+    return [
+      `Audit Gate-1 change package \`${artifacts.changeSlug}\` and call \`submit_audit_verdict\`:`,
+      `## proposal.md\n${artifacts.proposalMarkdown}`,
+      `## Delta Specs\n${deltaBlocks || '(none)'}`,
+      `## tasks.md\n${artifacts.tasksMarkdown ?? '(omitted)'}`,
+      artifacts.planAssumptions && artifacts.planAssumptions.length > 0
+        ? `## Declared Plan Assumptions\n${JSON.stringify(artifacts.planAssumptions, null, 2)}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  return [
+    `Audit Gate-2 final verification outcome for \`${artifacts.changeSlug}\` and call \`submit_audit_verdict\`:`,
+    `## Approved proposal.md\n${artifacts.approvedProposalMarkdown}`,
+    `## tasks.md\n${artifacts.tasksMarkdown ?? '(omitted)'}`,
+    `## Independent Reviewer Report (session=${artifacts.reviewerReport.sessionId}, round=${artifacts.reviewerReport.round})\n${JSON.stringify(
+      {
+        passed: artifacts.reviewerReport.passed,
+        mustFix: artifacts.reviewerReport.mustFix,
+        notes: artifacts.reviewerReport.notes,
+        notVerifiedBoundaries: artifacts.reviewerReport.notVerifiedBoundaries,
+        implicitDecisions: artifacts.reviewerReport.implicitDecisions,
+      },
+      null,
+      2,
+    )}`,
+  ].join('\n\n');
+}
+
+function tryParseVerdictFromAssistantText(
+  text: string,
+  expectedGate: AuditGateKind,
+): PreApprovalAuditVerdict | undefined {
+  const fenced = /```json\s*([\s\S]*?)```/i.exec(text);
+  const rawJson = fenced ? fenced[1]!.trim() : text.trim();
+  if (!rawJson.startsWith('{')) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      Value.Check(PreApprovalAuditVerdictSchema, { gate: expectedGate, ...parsed })
+    ) {
+      return validatePreApprovalAuditVerdict({ gate: expectedGate, ...parsed });
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Spawns an independent, fresh-context `@earendil-works/pi-durable` `Subagent`
+ * to audit Gate-1 (`Spec` plan) or Gate-2 (verification outcome) reasonableness,
+ * strictly isolated from `Orchestrator` and `Coder` conversation context.
+ */
+export async function runPreApprovalAuditorSubagent(
+  options: PreApprovalAuditorSubagentOptions,
+): Promise<PreApprovalAuditorSubagentResult> {
+  const baseContext = options.context ?? BACKGROUND_CONTEXT;
+  const runContext = options.signal
+    ? withAbortSignal(options.signal, baseContext)
+    : baseContext;
+
+  let capturedToolVerdict: PreApprovalAuditVerdict | undefined;
+
+  const submitVerdictTool = defineTool({
+    name: 'submit_audit_verdict',
+    description:
+      'Submit the structured Gate-1 or Gate-2 pre-approval risk audit verdict (green, yellow, or red).',
+    parameters: PreApprovalAuditVerdictSchema,
+    replay: 'safe',
+    async execute(rawArgs) {
+      const validated = validatePreApprovalAuditVerdict(rawArgs);
+      capturedToolVerdict = validated;
+      return {
+        output: [{ type: 'text', text: `Recorded ${validated.riskTier} verdict.` }],
+        control: { terminate: true },
+      };
+    },
+  });
+
+  const AuditorExtension = defineExtension({
+    name: 'specovo-pre-approval-auditor',
+    tools: [submitVerdictTool],
+  });
+
+  const registry = createRegistry();
+  registry.install(AuditorExtension);
+
+  const harness = await Harness.open(
+    new MemoryStorage(),
+    {
+      models: options.models,
+      registry,
+    },
+    BACKGROUND_CONTEXT,
+  );
+
+  try {
+    const auditorConversation = await harness.createConversation(
+      {
+        ownership: { kind: 'ownerless' },
+        agent: {
+          model: options.model,
+          maxTurns: 4,
+          instructions: buildAuditorSystemPrompt(options.artifacts.gate),
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    if (
+      options.authorConversationId !== undefined &&
+      String(auditorConversation.id) === String(options.authorConversationId)
+    ) {
+      throw new AgentRuntimeError(
+        'SELF_AUDIT_FORBIDDEN',
+        'Pre-approval auditor Subagent must never share a conversation with the authoring Orchestrator',
+      );
+    }
+
+    const beforeView = await auditorConversation.context(BACKGROUND_CONTEXT);
+    assert.equal(
+      beforeView.entries.length,
+      0,
+      'Pre-approval auditor Subagent must start with zero prior conversation entries',
+    );
+
+    const onAbort = (): void => {
+      void auditorConversation.abort(BACKGROUND_CONTEXT);
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const submission = await auditorConversation.submit(
+        {
+          type: 'input',
+          content: formatArtifactsForAuditorPrompt(options.artifacts),
+        },
+        runContext,
+      );
+      const settled = await submission.wait(runContext);
+
+      if (
+        options.signal?.aborted ||
+        (settled.status === 'unanswered' && settled.reason === 'aborted')
+      ) {
+        throw new AgentRuntimeError(
+          'SUBAGENT_CANCELLED',
+          'Pre-approval auditor Subagent was cancelled',
+        );
+      }
+
+      if (!capturedToolVerdict && settled.status === 'done' && settled.type === 'input') {
+        const answerEntry = await auditorConversation.commit(
+          (tx) => tx.entry(AssistantEntry, settled.answer),
+          BACKGROUND_CONTEXT,
+        );
+        const message = answerEntry?.model?.[0];
+        if (message) {
+          capturedToolVerdict = tryParseVerdictFromAssistantText(
+            contentText(message.content),
+            options.artifacts.gate,
+          );
+        }
+      }
+
+      const deterministicFindings = inspectDeterministicArtifactFindings(options.artifacts);
+      const finalVerdict = mergeAuditVerdict(
+        options.artifacts.gate,
+        capturedToolVerdict,
+        deterministicFindings,
+      );
+
+      return {
+        auditorConversationId: String(auditorConversation.id),
+        blankInitialTranscriptVerified: true,
+        verdict: finalVerdict,
+      };
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort);
+    }
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+}
