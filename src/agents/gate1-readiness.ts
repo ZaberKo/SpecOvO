@@ -193,8 +193,8 @@ export async function readProposalDigest(
 }
 
 /**
- * Validates whether `<specWorktree>/spec/changes/<slug>/` is complete and ready to enter
- * Gate-1 pre-review (`proposal.md` present, `spec/grill.md` has zero open frontier items,
+ * Validates whether `<specWorktree>/changes/<slug>/` is complete and ready to enter
+ * Gate-1 pre-review (`proposal.md` present, `grill.md` has zero open frontier items,
  * `Affected Capabilities` matches `specs/**` 1:1, and `tasks.md` has checklist items when
  * capabilities are affected).
  */
@@ -213,7 +213,7 @@ export async function inspectGate1PackageReadiness(
   if (rootGrill !== undefined && hasUnresolvedOpenFrontier(rootGrill)) {
     return {
       ready: false,
-      reason: 'spec/grill.md still lists unresolved ## Open Frontier items.',
+      reason: 'grill.md still lists unresolved ## Open Frontier items.',
       hasOpenGrillFrontier: true,
       grillAtRoot: true,
       declaredCapabilities: [],
@@ -226,7 +226,7 @@ export async function inspectGate1PackageReadiness(
   if (changeGrill !== undefined && hasUnresolvedOpenFrontier(changeGrill)) {
     return {
       ready: false,
-      reason: `spec/changes/${safeSlug}/grill.md still lists unresolved ## Open Frontier items.`,
+      reason: `changes/${safeSlug}/grill.md still lists unresolved ## Open Frontier items.`,
       hasOpenGrillFrontier: true,
       grillAtRoot,
       declaredCapabilities: [],
@@ -239,7 +239,7 @@ export async function inspectGate1PackageReadiness(
   if (!proposalMarkdown || proposalMarkdown.trim().length === 0) {
     return {
       ready: false,
-      reason: `spec/changes/${safeSlug}/proposal.md has not been written yet.`,
+      reason: `changes/${safeSlug}/proposal.md has not been written yet.`,
       hasOpenGrillFrontier: false,
       grillAtRoot,
       declaredCapabilities: [],
@@ -260,7 +260,7 @@ export async function inspectGate1PackageReadiness(
     if (actualSpecFiles.length > 0) {
       return {
         ready: false,
-        reason: `proposal.md declares "Affected Capabilities: None" but delta spec files exist under spec/changes/${safeSlug}/specs/: ${actualSpecFiles.join(', ')}.`,
+        reason: `proposal.md declares "Affected Capabilities: None" but delta spec files exist under changes/${safeSlug}/specs/: ${actualSpecFiles.join(', ')}.`,
         hasOpenGrillFrontier: false,
         grillAtRoot,
         proposalDigest,
@@ -328,7 +328,7 @@ export async function inspectGate1PackageReadiness(
   if (checklistMatches.length === 0) {
     return {
       ready: false,
-      reason: `Code-bearing change package spec/changes/${safeSlug}/tasks.md is missing or has zero "- [ ]" checklist items.`,
+      reason: `Code-bearing change package changes/${safeSlug}/tasks.md is missing or has zero "- [ ]" checklist items.`,
       hasOpenGrillFrontier: false,
       grillAtRoot,
       proposalDigest,
@@ -350,8 +350,8 @@ export async function inspectGate1PackageReadiness(
 }
 
 /**
- * Moves a converged `<specWorktree>/spec/grill.md` (with zero unresolved `Open Frontier`
- * items) into `<specWorktree>/spec/changes/<slug>/grill.md` without using `rm`.
+ * Moves a converged `<specWorktree>/grill.md` (with zero unresolved `Open Frontier`
+ * items) into `<specWorktree>/changes/<slug>/grill.md` without using `rm`.
  */
 export async function archiveConvergedRootGrillToChange(
   specWorktreePath: string,

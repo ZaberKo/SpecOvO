@@ -55,7 +55,7 @@ export interface SpecRevisionRequest {
   readonly reason: SpecRevisionReason;
   readonly operatorId: string;
   readonly specWorktreePath: string;
-  /** Absolute path of `spec/changes/<slug>/` inside the task's `Spec worktree`. */
+  /** Absolute path of `changes/<slug>/` inside the task's `Spec worktree`. */
   readonly changeDir: string;
   readonly comments: readonly RevisionCommentInput[];
   readonly remark?: string;

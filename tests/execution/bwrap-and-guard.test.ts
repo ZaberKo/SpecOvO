@@ -125,8 +125,8 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     expect(preSpec.env.SAFE_CLI_FLAG).toBe('enabled');
 
     // Verify `pre_gate_1` mount-table access permissions:
-    // - Spec worktree is writable
-    expect(evaluateMountTableAccess(preSpec, path.join(specA.worktreePath, 'spec', 'grill.md'))).toMatchObject({
+    // - Flattened Spec worktree is writable
+    expect(evaluateMountTableAccess(preSpec, path.join(specA.worktreePath, 'grill.md'))).toMatchObject({
       visible: true,
       writable: true,
     });
@@ -246,7 +246,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     const task2Wt = await manager.provisionSpecWorktree({ project: projectA, slug: 'sneaky-agent' });
     const task2SpecRoot = task2Wt.worktreePath;
 
-    // Legitimate edits inside `spec/changes/sneaky-agent/proposal.md`
+    // Legitimate edits inside `changes/sneaky-agent/proposal.md`
     const validChangeDir = path.join(task2SpecRoot, 'changes', 'sneaky-agent');
     await fs.mkdir(validChangeDir, { recursive: true });
     await fs.writeFile(path.join(validChangeDir, 'proposal.md'), '# Valid Proposal\n', 'utf8');
@@ -279,7 +279,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       'utf8',
     );
 
-    // 3. Untracked new file under `spec/specs/evil/backdoor.md` and `spec/changes/archive/fake.md`
+    // 3. Untracked new file under `specs/evil/backdoor.md` and `changes/archive/fake.md`
     await fs.mkdir(path.join(task2SpecRoot, 'specs', 'evil'), { recursive: true });
     await fs.writeFile(path.join(task2SpecRoot, 'specs', 'evil', 'backdoor.md'), 'evil', 'utf8');
     await fs.mkdir(path.join(task2SpecRoot, 'changes', 'archive'), { recursive: true });

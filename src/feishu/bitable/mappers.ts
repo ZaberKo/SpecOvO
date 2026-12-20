@@ -887,7 +887,7 @@ export function formatOneClickRevertCell(stage: BitableTaskStage): string {
 }
 
 /**
- * Serializes Tier-3 `projects/<id>/tasks/<slug>.jsonc` into its `Changes Flow Table` row.
+ * Serializes Tier-3 `projects/<id>/state/<slug>.jsonc` into its `Changes Flow Table` row.
  */
 export function taskStateToRow(task: BitableTaskState): BitableRecordFields {
   assert(

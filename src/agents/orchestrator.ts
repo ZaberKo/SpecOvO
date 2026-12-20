@@ -945,8 +945,8 @@ export class ThreadOrchestratorManager {
               {
                 type: 'text',
                 text: cancelled.cancelledSubagent
-                  ? `Aborted Execution Subagent and rolled back Code worktree for "${cancelled.slug}". Update spec/changes/${cancelled.slug}/ and invoke submit_gate1_review.`
-                  : `Code worktree reset to pre_gate_1 for "${cancelled.slug}". Update spec/changes/${cancelled.slug}/ and invoke submit_gate1_review.`,
+                  ? `Aborted Execution Subagent and rolled back Code worktree for "${cancelled.slug}". Update changes/${cancelled.slug}/ and invoke submit_gate1_review.`
+                  : `Code worktree reset to pre_gate_1 for "${cancelled.slug}". Update changes/${cancelled.slug}/ and invoke submit_gate1_review.`,
               },
             ],
           };
@@ -956,7 +956,7 @@ export class ThreadOrchestratorManager {
       const recordCommentResolutionsTool = defineTool({
         name: 'record_comment_resolutions',
         description:
-          'Record structured per-comment resolution summaries (`{ commentId, resolutionSummary }`) after applying inline Cloud Doc review comments to spec/changes/<slug>/.',
+          'Record structured per-comment resolution summaries (`{ commentId, resolutionSummary }`) after applying inline Cloud Doc review comments to changes/<slug>/.',
         parameters: RecordCommentResolutionsToolSchema,
         replay: 'safe',
         async execute(rawArgs) {
@@ -989,14 +989,14 @@ export class ThreadOrchestratorManager {
       const submitGate1ReviewTool = defineTool({
         name: 'submit_gate1_review',
         description:
-          'Validate the authored Spec change package under spec/changes/<slug>/, archive converged spec/grill.md, run the independent Gate-1 pre-approval auditor, publish the single-page folded Feishu review Cloud Doc, and dispatch Maintainer DM approval cards.',
+          'Validate the authored Spec change package under changes/<slug>/, archive converged grill.md, run the independent Gate-1 pre-approval auditor, publish the single-page folded Feishu review Cloud Doc, and dispatch Maintainer DM approval cards.',
         parameters: Type.Object(
           {
             slug: Type.Optional(
               Type.String({
                 minLength: 1,
                 description:
-                  'Target change slug under spec/changes/<slug>/ (defaults to the active thread change slug).',
+                  'Target change slug under changes/<slug>/ (defaults to the active thread change slug).',
               }),
             ),
             summary: Type.Optional(
@@ -1038,7 +1038,7 @@ export class ThreadOrchestratorManager {
               output: [
                 {
                   type: 'text',
-                  text: `Gate-1 submission blocked: requested slug "${requestedSlug}" does not match this thread's active change slug "${activeSlug}". Write the change package under spec/changes/${activeSlug}/ and call submit_gate1_review again.`,
+                  text: `Gate-1 submission blocked: requested slug "${requestedSlug}" does not match this thread's active change slug "${activeSlug}". Write the change package under changes/${activeSlug}/ and call submit_gate1_review again.`,
                 },
               ],
             };
@@ -1063,7 +1063,7 @@ export class ThreadOrchestratorManager {
               output: [
                 {
                   type: 'text',
-                  text: `Gate-1 submission blocked: ${readiness.reason ?? 'incomplete change package'} Complete the required files under spec/changes/${targetSlug}/ and call submit_gate1_review again.`,
+                  text: `Gate-1 submission blocked: ${readiness.reason ?? 'incomplete change package'} Complete the required files under changes/${targetSlug}/ and call submit_gate1_review again.`,
                 },
               ],
             };
@@ -1578,7 +1578,7 @@ export class ThreadOrchestratorManager {
     );
 
     const effectiveContent = cancelledSubagent
-      ? `[System Notice: Active background Subagent was cancelled and Code worktree was rolled back due to mid-execution requirement change. Update the Spec delta under spec/changes/ and route back through Gate-1 approval.]\n\n${messageText}`
+      ? `[System Notice: Active background Subagent was cancelled and Code worktree was rolled back due to mid-execution requirement change. Update the Spec delta under changes/ and route back through Gate-1 approval.]\n\n${messageText}`
       : activeRunStatusNote
         ? `${activeRunStatusNote}\n\n${messageText}`
         : messageText;

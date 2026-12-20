@@ -8,7 +8,7 @@ import type { CanonicalSpecFileContent } from '../feishu/docs/index.js';
 import { WorkflowError } from './errors.js';
 
 /**
- * Snapshot of a change package (`spec/changes/<slug>/`) read from a task's `Spec worktree`.
+ * Snapshot of a change package (`changes/<slug>/`) read from a task's `Spec worktree`.
  */
 export interface ChangePackageSnapshot {
   readonly slug: string;
@@ -99,7 +99,7 @@ export function resolveChangeDir(specWorktreePath: string, slug: string): string
 }
 
 /**
- * Reads the canonical change package from `<specWorktree>/spec/changes/<slug>/`.
+ * Reads the canonical change package from `<specWorktree>/changes/<slug>/`.
  */
 export async function readChangePackage(
   specWorktreePath: string,
@@ -145,7 +145,7 @@ export async function readChangePackage(
 }
 
 /**
- * Lists paths (relative to `spec/changes/<slug>/`) with uncommitted edits in the `Spec worktree`.
+ * Lists paths (relative to `changes/<slug>/`) with uncommitted edits in the `Spec worktree`.
  */
 export async function listUncommittedChangePaths(
   specWorktreePath: string,

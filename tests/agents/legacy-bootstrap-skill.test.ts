@@ -166,13 +166,13 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
 
     let capturedSystemPrompt = '';
     sb.fauxOrch.setResponses([
-      // Turn 1: Inspects injected built-in census and asks strictly 1 governance question while persisting spec/grill.md
+      // Turn 1: Inspects injected built-in census and asks strictly 1 governance question while persisting grill.md
       (ctx) => {
         capturedSystemPrompt = JSON.stringify(ctx);
         return fauxAssistantMessage(
           [
             fauxToolCall('write', {
-              path: 'spec/grill.md',
+              path: 'grill.md',
               content: [
                 '## Seed Intent',
                 'Bootstrap Spec-as-Source baseline for legacy-ledger.',

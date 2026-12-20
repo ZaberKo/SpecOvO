@@ -264,7 +264,7 @@ export interface DualWorktreeManagerOptions {
 }
 
 /**
- * Manages standalone `Spec Repo` (`projects/<id>/spec-repo/`) and external `Target Code Repo`
+ * Manages standalone flattened `Spec Repo` (`projects/<id>/spec/`) and external `Target Code Repo`
  * worktrees, enforcing configured `baseBranch` pinning, sibling `Affected Capabilities` overlap
  * detection at intake, Maintainer-gated `Code worktree` creation, and whole-worktree transactional rollback.
  */

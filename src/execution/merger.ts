@@ -499,7 +499,7 @@ export class SpecFirstMerger {
         }
       }
 
-      // Persist paired commit SHAs to `projects/<id>/tasks/<slug>.jsonc` when task state file exists in SPECOVO_HOME.
+      // Persist paired commit SHAs to `projects/<id>/state/<slug>.jsonc` when task state file exists in SPECOVO_HOME.
       const taskStatePath = this.worktreeManager.paths.taskStatePath(project.id, task.slug);
       if (
         fs.existsSync(taskStatePath) &&
@@ -668,7 +668,7 @@ export class SpecFirstMerger {
         }
       }
 
-      // Persist paired revert SHAs to `projects/<id>/tasks/<slug>.jsonc` when task state file exists in SPECOVO_HOME.
+      // Persist paired revert SHAs to `projects/<id>/state/<slug>.jsonc` when task state file exists in SPECOVO_HOME.
       const taskStatePath = this.worktreeManager.paths.taskStatePath(project.id, task.slug);
       if (
         fs.existsSync(taskStatePath) &&

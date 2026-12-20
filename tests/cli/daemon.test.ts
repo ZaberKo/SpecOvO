@@ -291,7 +291,7 @@ describe('SpecovoDaemon', () => {
       tasks: [buildTaskState({ slug: 'fix-export', stage: 'plan_review', threadId: 'omt_export_thread_1' })],
     });
     const specWorktree = seeded.store.paths.specWorktreeDir(PROJECT_ID, 'fix-export');
-    fs.mkdirSync(path.join(specWorktree, 'spec'), { recursive: true });
+    fs.mkdirSync(specWorktree, { recursive: true });
 
     const faux = fauxProvider({ provider: 'faux-test', models: [{ id: 'faux-orchestrator-v1' }] });
     const models = createModels();

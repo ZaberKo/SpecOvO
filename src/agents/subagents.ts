@@ -62,9 +62,6 @@ export interface ExploreSubagentResult {
   readonly transcriptEntryCount: number;
 }
 
-export type ResearchSubagentOptions = ExploreSubagentOptions;
-export type ResearchSubagentResult = ExploreSubagentResult;
-
 /**
  * Spawns a stateless, blank-context `@earendil-works/pi-durable` `Explore Subagent`
  * strictly scoped to read-only repository and `Spec` exploration during

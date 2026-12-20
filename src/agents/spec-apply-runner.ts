@@ -249,10 +249,7 @@ export type CompleteExecutionPayload = Static<typeof CompleteExecutionPayloadSch
 
 function isEditableTasksChecklistPath(relPosixPath: string, changeSlug: string): boolean {
   const normalized = relPosixPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  return (
-    normalized === `changes/${changeSlug}/tasks.md` ||
-    normalized === `spec/changes/${changeSlug}/tasks.md`
-  );
+  return normalized === `changes/${changeSlug}/tasks.md`;
 }
 
 /**

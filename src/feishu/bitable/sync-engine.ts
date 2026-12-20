@@ -1908,10 +1908,10 @@ export class BitableSyncEngine {
       for (const slug of taskSlugs) {
         const task = await this.store.readTaskState(projectId, slug);
         if (task.coder && !nextAllowedAgents.has(task.coder)) {
-          return `Preset "${task.coder}" is still referenced by projects/${projectId}/tasks/${slug}.jsonc coder`;
+          return `Preset "${task.coder}" is still referenced by projects/${projectId}/state/${slug}.jsonc coder`;
         }
         if (task.reviewer && !nextAllowedAgents.has(task.reviewer)) {
-          return `Preset "${task.reviewer}" is still referenced by projects/${projectId}/tasks/${slug}.jsonc reviewer`;
+          return `Preset "${task.reviewer}" is still referenced by projects/${projectId}/state/${slug}.jsonc reviewer`;
         }
       }
     }

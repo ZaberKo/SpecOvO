@@ -620,7 +620,52 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       operatorId: "ou_global_admin",
     });
     expect(deleteReferencedRes.status).toBe("rejected_validation");
+    expect(deleteReferencedRes.reason).toContain("projects/order-svc/project.jsonc");
     expect(store.readGlobalConfig().agents.cc).toBeDefined();
+
+    // 4. Prevents deleting a preset referenced by a Tier-3 task override and cites `projects/<id>/state/<slug>.jsonc`
+    store.updateGlobalConfig((cur) => ({
+      ...cur,
+      agents: {
+        ...cur.agents,
+        "cc-task-override": {
+          cli: "claude",
+          model: "claude-sonnet-4-6",
+          args: [],
+        },
+      },
+    }));
+    store.updateTaskState("order-svc", "retry-webhook", (cur) => ({
+      ...cur,
+      coder: "cc-task-override",
+    }));
+    await engine.reconcileAll();
+
+    const refreshedGlobalRecords = await api.listRecords(
+      globalBinding.appToken,
+      globalBinding.globalAgentConfigTableId,
+    );
+    const taskPresetRecord = refreshedGlobalRecords.find(
+      (r) => r.fields[GLOBAL_AGENT_FIELDS.presetId] === "cc-task-override",
+    )!;
+    api.simulateUserUiDeleteRow({
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalAgentConfigTableId,
+      recordId: taskPresetRecord.recordId,
+    });
+    const deleteTaskReferencedRes = await engine.handleInboundEvent({
+      action: "record_deleted",
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalAgentConfigTableId,
+      recordId: taskPresetRecord.recordId,
+      operatorId: "ou_global_admin",
+    });
+    expect(deleteTaskReferencedRes.status).toBe("rejected_validation");
+    expect(deleteTaskReferencedRes.reason).toContain(
+      "projects/order-svc/state/retry-webhook.jsonc coder",
+    );
+    expect(deleteTaskReferencedRes.reason).not.toContain("/tasks/");
+    expect(store.readGlobalConfig().agents["cc-task-override"]).toBeDefined();
   });
 
   it("supports bidirectional DM-card -> Changes Flow Table approval sync and Maintainer-only one-click paired git revert (clean & conflict abort)", async () => {

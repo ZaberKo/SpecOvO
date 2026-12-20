@@ -55,7 +55,7 @@ export type ExecutionProjectConfig = Pick<ProjectConfig, 'id' | 'repoPath' | 'ba
 };
 
 /**
- * Structural representation of Tier-3 `TaskState` (`projects/<id>/tasks/<slug>.jsonc`) needed by execution.
+ * Structural representation of Tier-3 `TaskState` (`projects/<id>/state/<slug>.jsonc`) needed by execution.
  */
 export type ExecutionTaskState = Pick<TaskState, 'slug' | 'projectId' | 'stage'> & {
   threadId?: string;

@@ -549,7 +549,7 @@ export class ProjectOnboardingWorkflow {
   }
 
   /**
-   * Writes a compiled `BaselineSpecDraft` into `<specWorktree>/spec/changes/initialize-baseline-spec/`
+   * Writes a compiled `BaselineSpecDraft` into `<specWorktree>/changes/initialize-baseline-spec/`
    * and commits it onto `specovo/spec/initialize-baseline-spec`.
    */
   public async writeBaselineChangePackage(

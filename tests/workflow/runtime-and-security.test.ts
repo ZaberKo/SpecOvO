@@ -673,14 +673,25 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
         }),
         fauxToolCall('submit_gate1_review', {}),
       ], { stopReason: 'toolUse' }),
-      // Thread 1, Turn 1 continuation after tool reports missing tasks.md -> writes tasks.md and resubmits!
-      fauxAssistantMessage([
-        fauxToolCall('write', {
-          path: `changes/${slug1}/tasks.md`,
-          content: '- [ ] 1.1 Implement UTF-8 CSV webhook formatter\n',
-        }),
-        fauxToolCall('submit_gate1_review', { summary: 'Add UTF-8 CSV webhook export.' }),
-      ], { stopReason: 'toolUse' }),
+      // Thread 1, Turn 1 continuation after submit_gate1_review diagnostic -> extracts the exact change directory from tool output (verifying flattened `changes/<slug>/`, never `spec/changes/`) and resubmits!
+      (ctx) => {
+        const serializedCtx = JSON.stringify(ctx);
+        expect(serializedCtx).toContain('Gate-1 submission blocked:');
+        expect(serializedCtx).not.toContain('spec/changes/');
+        expect(serializedCtx).not.toContain('spec/grill.md');
+        const dirMatch = /Complete the required files under ((?:spec\/)?changes\/[a-z0-9-]+\/)/.exec(
+          serializedCtx,
+        );
+        expect(dirMatch?.[1]).toBe(`changes/${slug1}/`);
+        const extractedChangeDir = dirMatch![1]!;
+        return fauxAssistantMessage([
+          fauxToolCall('write', {
+            path: `${extractedChangeDir}tasks.md`,
+            content: '- [ ] 1.1 Implement UTF-8 CSV webhook formatter\n',
+          }),
+          fauxToolCall('submit_gate1_review', { summary: 'Add UTF-8 CSV webhook export.' }),
+        ], { stopReason: 'toolUse' });
+      },
       fauxAssistantMessage(
         'Compiled the CSV webhook export Spec package and submitted it for Gate-1 Maintainer approval.',
       ),
