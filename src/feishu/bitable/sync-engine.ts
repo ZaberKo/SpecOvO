@@ -250,7 +250,7 @@ export class BitableSyncEngine {
   /**
    * Bidirectional DM-card -> `Changes Flow Table` approval sync:
    * Validates `Maintainer` authority and tier-specific anti-rubber-stamp prerequisites,
-   * persists the decision atomically to `tasks/<slug>.jsonc`, and updates `Changes Flow Table`
+   * persists the decision atomically to `state/<slug>.jsonc`, and updates `Changes Flow Table`
    * in-place with echo-loop suppression.
    */
   public async syncApprovalFromDmCard(
@@ -1221,7 +1221,7 @@ export class BitableSyncEngine {
     const taskSlug = task.slug;
     if (!Value.Check(BitableTaskStateSchema, task)) {
       throw new Error(
-        `Local tasks/${taskSlug}.jsonc failed typebox validation: ${formatTypeboxErrors(BitableTaskStateSchema, task)}`,
+        `Local state/${taskSlug}.jsonc failed typebox validation: ${formatTypeboxErrors(BitableTaskStateSchema, task)}`,
       );
     }
     let binding = this.provisioner.getProjectBinding(projectId);

@@ -22,10 +22,9 @@ import { Type, type Static } from 'typebox';
 import { Value } from 'typebox/value';
 import {
   BwrapSandbox,
+  checkLockedCommitSpecImmutability,
   getRefSha,
   isGitRepository,
-  restoreSpecPathsFromRef,
-  runGit,
 } from '../execution/index.js';
 import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
 import {
@@ -254,16 +253,10 @@ export const CompleteExecutionPayloadSchema = Type.Object(
 
 export type CompleteExecutionPayload = Static<typeof CompleteExecutionPayloadSchema>;
 
-function isEditableTasksChecklistPath(relPosixPath: string, changeSlug: string): boolean {
-  const normalized = relPosixPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  return normalized === `changes/${changeSlug}/tasks.md`;
-}
-
 /**
- * Enforces post-Gate-1 `Spec`/`CONSTITUTION.md` immutability using a deterministic
- * Git `diff` / `ls-files` check against the `Spec worktree` HEAD captured at the
- * start of `spec-apply` (supporting both normal `post_gate_1` coding and post-`spec-sync`
- * merge reconciliation without redundant recursive SHA-256 directory hashing).
+ * Enforces post-Gate-1 `Spec`/`CONSTITUTION.md` immutability by delegating directly
+ * to `checkLockedCommitSpecImmutability` in `execution/pre-sync-guard.ts` (restoring
+ * any unauthorized drift to `approvedGate1CommitSha` before throwing `SPEC_LOCK_VIOLATION`).
  */
 async function assertLockedSpecUnchanged(params: {
   specWorktreePath: string;
@@ -282,38 +275,20 @@ async function assertLockedSpecUnchanged(params: {
     sandboxStage = 'post_gate_1',
     preSyncGuard,
   } = params;
-  const allowTasksChecklistEdit = sandboxStage === 'post_gate_1';
-  const violatedSet = new Set<string>(preSyncGuard && !preSyncGuard.clean ? preSyncGuard.violatedPaths : []);
+  const violatedSet = new Set<string>(
+    preSyncGuard && !preSyncGuard.clean ? preSyncGuard.violatedPaths : [],
+  );
 
   if (approvedGate1CommitSha && (await isGitRepository(specWorktreePath))) {
-    const [workingDiff, stagedDiff, committedDiff, untracked] = await Promise.all([
-      runGit(specWorktreePath, ['diff', '--name-only', approvedGate1CommitSha]),
-      runGit(specWorktreePath, ['diff', '--cached', '--name-only', approvedGate1CommitSha]),
-      runGit(specWorktreePath, ['diff', '--name-only', approvedGate1CommitSha, 'HEAD']),
-      runGit(specWorktreePath, ['ls-files', '--others', '--exclude-standard']),
-    ]);
-
-    const toRestore = new Set<string>();
-    for (const chunk of [
-      workingDiff.stdout,
-      stagedDiff.stdout,
-      committedDiff.stdout,
-      untracked.stdout,
-    ]) {
-      for (const rawLine of chunk.split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
-        if (
-          trimmed.length > 0 &&
-          !(allowTasksChecklistEdit && isEditableTasksChecklistPath(trimmed, changeSlug))
-        ) {
-          violatedSet.add(trimmed);
-          toRestore.add(trimmed);
-        }
-      }
-    }
-
-    if (toRestore.size > 0) {
-      await restoreSpecPathsFromRef(specWorktreePath, approvedGate1CommitSha, [...toRestore].sort());
+    const guard = await checkLockedCommitSpecImmutability({
+      specWorktreePath,
+      approvedCommitSha: approvedGate1CommitSha,
+      slug: changeSlug,
+      allowTasksChecklistEdit: sandboxStage === 'post_gate_1',
+      restoreOnViolation: true,
+    });
+    for (const violatedPath of guard.violatedPaths) {
+      violatedSet.add(violatedPath);
     }
   }
 

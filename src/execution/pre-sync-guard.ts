@@ -166,6 +166,69 @@ export async function restoreSpecPathsFromRef(
 }
 
 /**
+ * Inspects and optionally restores any paths in `Spec worktree` that drifted from an
+ * approved commit SHA (`approvedCommitSha`), permitting `changes/<slug>/tasks.md`
+ * checkbox edits only when `allowTasksChecklistEdit` is `true`.
+ */
+export async function checkLockedCommitSpecImmutability(options: {
+  specWorktreePath: string;
+  approvedCommitSha: string;
+  slug: string;
+  allowTasksChecklistEdit?: boolean;
+  excludeProtectedBaseline?: boolean;
+  restoreOnViolation?: boolean;
+}): Promise<PreSyncGuardResult> {
+  const specWorktreePath = path.resolve(options.specWorktreePath);
+  const allowTasksChecklist = options.allowTasksChecklistEdit ?? true;
+  const excludeBaseline = options.excludeProtectedBaseline ?? false;
+  const restoreOnViolation = options.restoreOnViolation ?? true;
+
+  const [workingDiff, stagedDiff, committedDiff, untrackedFiles] = await Promise.all([
+    runGit(specWorktreePath, ['diff', '--name-only', options.approvedCommitSha]),
+    runGit(specWorktreePath, ['diff', '--cached', '--name-only', options.approvedCommitSha]),
+    runGit(specWorktreePath, ['diff', '--name-only', options.approvedCommitSha, 'HEAD']),
+    runGit(specWorktreePath, ['ls-files', '--others', '--exclude-standard']),
+  ]);
+
+  const candidates = new Set<string>();
+  for (const chunk of [
+    workingDiff.stdout,
+    stagedDiff.stdout,
+    committedDiff.stdout,
+    untrackedFiles.stdout,
+  ]) {
+    for (const line of chunk.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (allowTasksChecklist && isEditableTasksChecklistPath(trimmed, options.slug)) {
+        continue;
+      }
+      if (excludeBaseline && isProtectedBaselineSpecPath(trimmed)) {
+        continue;
+      }
+      candidates.add(trimmed);
+    }
+  }
+
+  const violatedPaths = [...candidates].sort();
+  if (violatedPaths.length === 0) {
+    return { clean: true, violatedPaths: [], restoredPaths: [] };
+  }
+
+  const restoredPaths = restoreOnViolation
+    ? await restoreSpecPathsFromRef(specWorktreePath, options.approvedCommitSha, violatedPaths)
+    : [];
+
+  return {
+    clean: false,
+    violatedPaths,
+    restoredPaths: [...new Set(restoredPaths)].sort(),
+  };
+}
+
+/**
  * Deterministic `git diff` guard inspecting `Spec worktree` prior to `post_gate_2_sync`
  * and restoring any unauthorized edits, deletions, or additions to `OVERVIEW.md`,
  * `CONSTITUTION.md`, `specs/**`, or `changes/archive/**` from `baseBranch`.
@@ -219,41 +282,15 @@ export async function checkPreSyncSpecImmutability(
 
   const lockedChangeViolations: string[] = [];
   if (options.approvedGate1CommitSha && options.slug) {
-    const slug = options.slug;
-    const [postGateDiff, postGateStaged, postGateCommitted] = await Promise.all([
-      runGit(specWorktreePath, ['diff', '--name-only', options.approvedGate1CommitSha]),
-      runGit(specWorktreePath, [
-        'diff',
-        '--cached',
-        '--name-only',
-        options.approvedGate1CommitSha,
-      ]),
-      runGit(specWorktreePath, [
-        'diff',
-        '--name-only',
-        options.approvedGate1CommitSha,
-        'HEAD',
-      ]),
-    ]);
-    const postGateCandidates = new Set<string>();
-    for (const chunk of [
-      postGateDiff.stdout,
-      postGateStaged.stdout,
-      postGateCommitted.stdout,
-      untrackedFiles.stdout,
-    ]) {
-      for (const line of chunk.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (
-          trimmed.length > 0 &&
-          !isEditableTasksChecklistPath(trimmed, slug) &&
-          !isProtectedBaselineSpecPath(trimmed)
-        ) {
-          postGateCandidates.add(trimmed);
-        }
-      }
-    }
-    lockedChangeViolations.push(...[...postGateCandidates].sort());
+    const lockedRes = await checkLockedCommitSpecImmutability({
+      specWorktreePath,
+      approvedCommitSha: options.approvedGate1CommitSha,
+      slug: options.slug,
+      allowTasksChecklistEdit: true,
+      excludeProtectedBaseline: true,
+      restoreOnViolation: false,
+    });
+    lockedChangeViolations.push(...lockedRes.violatedPaths);
   }
 
   const allViolated = [...new Set([...baselineViolations, ...lockedChangeViolations])].sort();

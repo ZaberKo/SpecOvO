@@ -11,6 +11,7 @@ import {
   checkPreSyncSpecImmutability,
   enforcePreSyncSpecGuard,
   evaluateMountTableAccess,
+  getRefSha,
   runGit,
   type ExecutionProjectConfig,
   type ExecutionTaskState,
@@ -331,6 +332,44 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       baseBranch: 'develop',
     });
     expect(afterRestore.clean).toBe(true);
+
+    // Direct unit check for post-Gate-1 `approvedGate1CommitSha` + `slug` lock:
+    // commit approved Gate-1 package (`proposal.md` + `tasks.md`), then simulate rogue Coder
+    // committing `proposal.md` while legitimately checking off `- [x]` in `tasks.md`.
+    await fs.writeFile(path.join(validChangeDir, 'tasks.md'), '- [ ] 1.1 Implement export\n', 'utf8');
+    await runGit(task2Wt.worktreePath, ['add', 'changes/sneaky-agent']);
+    await runGit(task2Wt.worktreePath, ['commit', '-m', 'plan(sneaky-agent): approved Gate 1']);
+    const gate1Sha = (await getRefSha(task2Wt.worktreePath, 'HEAD'))!;
+
+    await fs.writeFile(path.join(validChangeDir, 'proposal.md'), '# Tampered Proposal\n', 'utf8');
+    await runGit(task2Wt.worktreePath, ['add', 'changes/sneaky-agent/proposal.md']);
+    await runGit(task2Wt.worktreePath, ['commit', '-m', 'Rogue Coder committed proposal']);
+    await fs.writeFile(path.join(validChangeDir, 'tasks.md'), '- [x] 1.1 Implement export\n', 'utf8');
+
+    let postGateViolation: PreSyncViolationError | undefined;
+    try {
+      await enforcePreSyncSpecGuard({
+        specWorktreePath: task2Wt.worktreePath,
+        baseBranch: 'develop',
+        approvedGate1CommitSha: gate1Sha,
+        slug: 'sneaky-agent',
+      });
+    } catch (err) {
+      if (err instanceof PreSyncViolationError) {
+        postGateViolation = err;
+      } else {
+        throw err;
+      }
+    }
+    expect(postGateViolation).toBeInstanceOf(PreSyncViolationError);
+    expect(postGateViolation?.violatedPaths).toEqual(['changes/sneaky-agent/proposal.md']);
+    expect(await fs.readFile(path.join(validChangeDir, 'proposal.md'), 'utf8')).toBe(
+      '# Valid Proposal\n',
+    );
+    expect(await fs.readFile(path.join(validChangeDir, 'tasks.md'), 'utf8')).toBe(
+      '- [x] 1.1 Implement export\n',
+    );
+
     expect(specWt.worktreePath).toBeTruthy();
   });
 
