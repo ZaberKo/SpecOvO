@@ -88,9 +88,11 @@ During `spec-apply`, `Orchestrator` delegates background supervision to `Executi
   - **WHEN** `Execution Subagent` drives `Coder` in `Herdr`, spawns a fresh `Reviewer` `Herdr` session that runs `<skills>/verify-<app>/` + `spec-verify` and reports 1 run-proven `Must Fix` defect, and relays that defect via `Herdr` `send` back into the live `Coder` session
   - **THEN** `Coder` fixes and commits a clean verified checkpoint without losing session context, a brand-new `Reviewer` `Herdr` session re-verifies live behavior and saves Gate-2 screenshots under `worktrees/<slug>/artifacts/`, and `Execution Subagent` closes all `Herdr` sessions cleanly before Gate-2 publication.
 
-### Zero Bypass for `Spec` & `CONSTITUTION.md` Updates
+### Zero Bypass for `Spec` & `CONSTITUTION.md` Updates & Zero Natural-Language Regex Branching
 
-Agents MUST NOT heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md` and MUST keep `Spec` locked after Gate 1: Gate-2 rejections addressing implementation bugs run incremental `Coder` + `Reviewer` fixes on `Code worktree` against the unchanged approved `Spec`, whereas any requirement change or `CONSTITUTION.md` rule addition MUST roll back `Code worktree` (if in coding/outcome review) and route strictly through the standard Gate-1 `Spec` approval workflow (including zero-code `Global Updates` proposals).
+Agents MUST NOT heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md`, MUST NOT use natural-language keyword/punctuation regexes for semantic workflow branching, and MUST keep `Spec` locked after Gate 1:
+- **Zero Natural-Language Regex Branching**: Semantic branching, comment-resolution extraction, reviewer report submission, slug naming, and Gate-2 rejection classification (`implementation_bug` vs. `requirement_or_constitution_change`) MUST use `typebox`-validated structured LLM tool calls (or explicit UI action fields), structured `package.json` inspection, and kernel-level `bwrap --ro-bind` read-only mounts for `Explore Subagent`—never brittle English keyword regexes, `?` counting, shell-command string regexes, or `RESOLVED <id>:` line scraping.
+- **Gate-2 Routing**: Gate-2 rejections addressing implementation bugs run incremental `Coder` + `Reviewer` fixes on `Code worktree` against the unchanged approved `Spec`, whereas any requirement change or `CONSTITUTION.md` rule addition MUST roll back `Code worktree` (if in coding/outcome review) and route strictly through the standard Gate-1 `Spec` approval workflow (including zero-code `Global Updates` proposals).
 
 - **Scenario: Gate-2 rejection requesting a new business rule**
   - **WHEN** a `Maintainer` rejects Gate 2 asking to change pagination from page numbers to cursors
