@@ -239,6 +239,10 @@ export function assertStageCeilingAuthorized(
     );
   }
 
+  if (requestedStage === 'read_only') {
+    return { stage: 'read_only' };
+  }
+
   if (requestedStage === 'pre_gate_1') {
     return { stage: 'pre_gate_1' };
   }

@@ -16,7 +16,7 @@ import type {
 
 export type TaskLifecycleStage = TaskStage;
 
-export type SandboxCeilingStage = 'pre_gate_1' | 'post_gate_1' | 'post_gate_2_sync';
+export type SandboxCeilingStage = 'read_only' | 'pre_gate_1' | 'post_gate_1' | 'post_gate_2_sync';
 
 export type RiskTier = StorageRiskTier;
 

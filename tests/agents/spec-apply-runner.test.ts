@@ -177,8 +177,10 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
       projectId: 'proj-beta',
     });
     expect(claudeCmd.binary).toBe('claude');
-    expect(claudeCmd.argv).toContain('--no-session-persistence');
-    expect(claudeCmd.argv).toContain('--sandbox');
+    expect(claudeCmd.argv).not.toContain('-p');
+    expect(claudeCmd.argv).toContain('--settings');
+    expect(claudeCmd.argv).toContain('{"sandbox":{"enabled":true}}');
+    expect(claudeCmd.argv).toContain('--permission-mode');
     expect(claudeCmd.argv).toContain('--add-dir');
     expect(claudeCmd.argv).toContain(codeWorktreeDir);
     expect(claudeCmd.argv).toContain(specWorktreeDir);
@@ -198,11 +200,12 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
     });
     expect(codexCmd.argv.slice(0, 5)).toEqual([
       'codex',
-      'exec',
-      '--ephemeral',
+      '--no-alt-screen',
+      '--no-daemon',
       '--sandbox',
       'workspace-write',
     ]);
+    expect(codexCmd.argv).not.toContain('exec');
     expect(codexCmd.argv).toContain(specWorktreeDir);
 
     const agyCmd = buildExternalCliInvocation({
@@ -214,8 +217,10 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
       specovoHome,
       projectId: 'proj-beta',
     });
-    expect(agyCmd.argv).toContain('--new-session');
+    expect(agyCmd.argv).toContain('--no-server');
     expect(agyCmd.argv).toContain('--sandbox');
+    expect(agyCmd.argv).toContain('--mode');
+    expect(agyCmd.argv).toContain('-i');
     // `--resume old-session-id` in `agy` preset MUST be stripped on Reviewer runs!
     expect(agyCmd.argv).not.toContain('--resume');
     expect(agyCmd.argv).not.toContain('old-session-id');

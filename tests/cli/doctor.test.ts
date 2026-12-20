@@ -49,6 +49,7 @@ describe('specovo doctor', () => {
       'binary.git',
       'binary.bwrap',
       'sandbox.userns',
+      'binary.herdr',
       'binary.lark-cli',
       'home.directory',
       'config.global',
@@ -144,15 +145,17 @@ describe('specovo doctor', () => {
     expect(check(blank, `secrets.feishu.${PROJECT_ID}`).status).toBe('fail');
   });
 
-  it('reports missing git and missing registered coding CLI binaries', async () => {
+  it('reports missing git, missing herdr, and missing registered coding CLI binaries', async () => {
     const seeded = seedHealthyHome('doctor-binaries');
-    const { codex: _codex, git: _git, ...remaining } = DEFAULT_FAKE_BINARIES;
+    const { codex: _codex, git: _git, herdr: _herdr, ...remaining } = DEFAULT_FAKE_BINARIES;
     const report = await runDoctor({
       homeDir: seeded.home,
       env: seeded.env,
       probe: new FakeHostProbe({ binaries: remaining }),
     });
     expect(check(report, 'binary.git').status).toBe('fail');
+    expect(check(report, 'binary.herdr').status).toBe('fail');
+    expect(check(report, 'binary.herdr').hint).toContain('herdr.dev/install.sh');
     expect(check(report, `repo.${PROJECT_ID}`).status).toBe('skip');
     const codexCheck = check(report, 'agents.codex');
     expect(codexCheck.status).toBe('fail');

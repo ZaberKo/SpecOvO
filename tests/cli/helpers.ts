@@ -132,6 +132,7 @@ export interface FakeProbeConfig {
 
 export const DEFAULT_FAKE_BINARIES: Readonly<Record<string, string>> = {
   git: '/usr/bin/git',
+  herdr: '/opt/fake-bin/herdr',
   claude: '/opt/fake-bin/claude',
   codex: '/opt/fake-bin/codex',
   agy: '/opt/fake-bin/agy',
@@ -194,6 +195,9 @@ export class FakeHostProbe extends NodeHostProbe {
         return { exitCode: 0, stdout: 'bubblewrap 0.9.0\n', stderr: '' };
       }
       return this.config.bwrapProbe ?? { exitCode: 0, stdout: '', stderr: '' };
+    }
+    if (absoluteBinary === '/opt/fake-bin/herdr' || absoluteBinary === '/opt/fake-bin/hc') {
+      return { exitCode: 0, stdout: 'herdr 0.9.5\n', stderr: '' };
     }
     return super.runCommand(absoluteBinary, args, options);
   }

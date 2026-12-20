@@ -359,6 +359,34 @@ async function checkBash(probe: HostProbe, out: CheckCollector): Promise<void> {
   });
 }
 
+async function checkHerdr(probe: HostProbe, out: CheckCollector): Promise<string | undefined> {
+  const herdrPath = (await probe.resolveExecutable('herdr')) ?? (await probe.resolveExecutable('hc'));
+  if (!herdrPath) {
+    out.add({
+      id: 'binary.herdr',
+      category: 'binaries',
+      title: 'herdr (agent terminal runtime)',
+      status: 'fail',
+      message: '`herdr` (or `hc`) was not found on PATH',
+      hint: 'Install Herdr (`curl -fsSL https://herdr.dev/install.sh | sh`) and ensure ~/.local/bin is on PATH.',
+    });
+    return undefined;
+  }
+  const version = await probe.runCommand(herdrPath, ['--version']);
+  out.add({
+    id: 'binary.herdr',
+    category: 'binaries',
+    title: 'herdr (agent terminal runtime)',
+    status: version.exitCode === 0 ? 'pass' : 'fail',
+    message:
+      version.exitCode === 0
+        ? `${firstLine(version.stdout) || 'herdr'} (${herdrPath})`
+        : `\`${herdrPath} --version\` failed: ${firstLine(version.stderr) || version.spawnError || 'unknown error'}`,
+    details: { path: herdrPath },
+  });
+  return version.exitCode === 0 ? herdrPath : undefined;
+}
+
 async function checkLarkCli(probe: HostProbe, out: CheckCollector): Promise<void> {
   // Never execute the npm `scripts/run.js` shim here: it silently downloads the
   // native binary over the network when missing. Only resolve paths.
@@ -755,7 +783,7 @@ function checkProjectTasks(
   out.add({
     id: `config.tasks.${project.id}`,
     category: 'config',
-    title: `tasks/*.jsonc (Tier 3, ${project.id})`,
+    title: `state/*.jsonc (Tier 3, ${project.id})`,
     status: invalid.length === 0 ? 'pass' : 'fail',
     message:
       invalid.length === 0
@@ -952,6 +980,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const gitPath = await checkGit(probe, out);
   await checkBash(probe, out);
   await checkBwrap(probe, options, out);
+  await checkHerdr(probe, out);
   await checkLarkCli(probe, out);
 
   let specovoHome: string;

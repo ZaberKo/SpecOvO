@@ -35,7 +35,7 @@ export type TaskLifecycleStage =
   | 'reverted'
   | 'blocked';
 
-export type SandboxCeilingStage = 'pre_gate_1' | 'post_gate_1' | 'post_gate_2_sync';
+export type SandboxCeilingStage = 'read_only' | 'pre_gate_1' | 'post_gate_1' | 'post_gate_2_sync';
 
 export type AuditGateKind = 'gate_1' | 'gate_2';
 export type RiskTier = 'green' | 'yellow' | 'red';

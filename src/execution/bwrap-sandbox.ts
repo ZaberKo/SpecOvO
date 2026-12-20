@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { SpecovoStore } from '../storage/index.js';
@@ -32,9 +33,18 @@ const HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Detects whether a `bwrap` failure was caused specifically by an outer container
- * seccomp / kernel policy blocking unprivileged `CLONE_NEWUSER` / `unshare` syscalls.
+ * Computes a deterministic short `/tmp/spv-<12hex>` mount path (`<= 21` chars) for a task's
+ * `.runtime` directory so Linux `AF_UNIX` sockets (`sockaddr_un.sun_path <= 108` bytes) inside
+ * `Herdr` never overflow regardless of `SPECOVO_HOME` or `changeSlug` length.
  */
+export function resolveShortTaskRuntimeSocketDir(taskRuntimePath: string): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(path.resolve(taskRuntimePath))
+    .digest('hex')
+    .slice(0, 12);
+  return path.posix.join('/tmp', `spv-${digest}`);
+}
 export function isHostNamespaceSeccompBlocked(stderr: string, exitCode: number): boolean {
   if (exitCode === 0 || !stderr) {
     return false;
@@ -339,7 +349,8 @@ export class BwrapSandbox {
         )
       : manager.getSpecWorktreePath(project.id, task.slug);
 
-    if (!(await isGitRepository(specWorktreePath))) {
+    const hasSpecWorktree = await isGitRepository(specWorktreePath);
+    if (!hasSpecWorktree && stage !== 'read_only') {
       throw new WorktreeError(
         'WORKTREE_ERROR',
         `Spec worktree "${specWorktreePath}" is not provisioned for task "${task.slug}".`,
@@ -347,16 +358,16 @@ export class BwrapSandbox {
     }
 
     let codeWorktreePath: string | undefined;
-    if (stage === 'post_gate_1' || stage === 'post_gate_2_sync') {
-      const candidateCodeWt = task.codeWorktreePath
-        ? assertWithinBoundary(
-            task.codeWorktreePath,
-            manager.getTaskWorktreeRoot(project.id, task.slug),
-            'task.codeWorktreePath',
-            { allowEqual: false },
-          )
-        : manager.getCodeWorktreePath(project.id, task.slug);
+    const candidateCodeWt = task.codeWorktreePath
+      ? assertWithinBoundary(
+          task.codeWorktreePath,
+          manager.getTaskWorktreeRoot(project.id, task.slug),
+          'task.codeWorktreePath',
+          { allowEqual: false },
+        )
+      : manager.getCodeWorktreePath(project.id, task.slug);
 
+    if (stage === 'post_gate_1' || stage === 'post_gate_2_sync') {
       if (stage === 'post_gate_1') {
         if (!(await isGitRepository(candidateCodeWt))) {
           throw new WorktreeError(
@@ -368,6 +379,8 @@ export class BwrapSandbox {
       } else if (await isGitRepository(candidateCodeWt)) {
         codeWorktreePath = candidateCodeWt;
       }
+    } else if (stage === 'read_only' && (await isGitRepository(candidateCodeWt))) {
+      codeWorktreePath = candidateCodeWt;
     }
 
     const mounts: BwrapMountEntry[] = [];
@@ -413,16 +426,27 @@ export class BwrapSandbox {
       appendMount(mounts, args, { kind: 'remount-ro', dest: resolvedMask });
     }
 
-    // Mask entire SPECOVO_HOME (`config.jsonc`, `durable/`, `chat-log/`, other projects, sibling worktrees).
+    // Mask entire SPECOVO_HOME (`config.jsonc`, `projects/*/state/`, `durable/`, `chat-log/`, other projects, sibling worktrees).
     appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
 
-    // Restore primary checkouts strictly read-only.
+    // Expose curated platform skills (`SPECOVO_HOME/skills`) strictly read-only across all stages.
+    const skillsDirPath = manager.paths.skillsDir;
     appendMount(mounts, args, {
-      kind: 'ro-bind',
-      src: specRepoPath,
-      dest: specRepoPath,
+      kind: 'ro-bind-try',
+      src: skillsDirPath,
+      dest: skillsDirPath,
     });
-    if (await isGitRepository(targetCodeRepoPath)) {
+
+    // Restore primary checkouts strictly read-only when present.
+    if (await isGitRepository(specRepoPath)) {
+      appendMount(mounts, args, {
+        kind: 'ro-bind',
+        src: specRepoPath,
+        dest: specRepoPath,
+      });
+    }
+    const hasTargetCodeRepo = await isGitRepository(targetCodeRepoPath);
+    if (hasTargetCodeRepo) {
       appendMount(mounts, args, {
         kind: 'ro-bind',
         src: targetCodeRepoPath,
@@ -430,39 +454,74 @@ export class BwrapSandbox {
       });
     }
 
-    // Mount Spec worktree writable across `pre_gate_1`, `post_gate_1`, and `post_gate_2_sync`
-    // paired with `.git/objects`, `.git/worktrees/<wt>`, and dedicated branch ref.
-    await appendWritableWorktreeMounts({
-      mounts,
-      args,
-      worktreePath: specWorktreePath,
-      primaryRepoPath: specRepoPath,
-      branchName: manager.getSpecBranchName(task.slug),
-      slug: task.slug,
-      baseBranch,
-    });
-
-    // Mount Code worktree writable strictly in `post_gate_1` (and `post_gate_2_sync` when present),
-    // paired with the task-scoped surviving verification artifacts directory (`worktrees/<slug>/artifacts`)
-    // outside both Git trees so Reviewer screenshots/proofs survive `bwrap` teardown without target-repo pollution.
     let taskArtifactsPath: string | undefined;
-    if (codeWorktreePath) {
+    let taskRuntimePath: string | undefined;
+
+    if (stage === 'read_only') {
+      // Kernel-level read-only exploration ceiling: zero writable repo/worktree mounts; only `/tmp` is writable.
+      if (hasSpecWorktree) {
+        appendMount(mounts, args, {
+          kind: 'ro-bind',
+          src: specWorktreePath,
+          dest: specWorktreePath,
+        });
+      }
+      if (codeWorktreePath) {
+        appendMount(mounts, args, {
+          kind: 'ro-bind',
+          src: codeWorktreePath,
+          dest: codeWorktreePath,
+        });
+      }
+    } else {
+      // Mount Spec worktree writable across `pre_gate_1`, `post_gate_1`, and `post_gate_2_sync`
+      // paired with `.git/objects`, `.git/worktrees/<wt>`, and dedicated branch ref.
       await appendWritableWorktreeMounts({
         mounts,
         args,
-        worktreePath: codeWorktreePath,
-        primaryRepoPath: targetCodeRepoPath,
-        branchName: manager.getCodeBranchName(task.slug),
+        worktreePath: specWorktreePath,
+        primaryRepoPath: specRepoPath,
+        branchName: manager.getSpecBranchName(task.slug),
         slug: task.slug,
         baseBranch,
       });
-      taskArtifactsPath = manager.getTaskArtifactsPath(project.id, task.slug);
-      await fs.mkdir(taskArtifactsPath, { recursive: true });
-      appendMount(mounts, args, {
-        kind: 'bind',
-        src: taskArtifactsPath,
-        dest: taskArtifactsPath,
-      });
+
+      // Mount Code worktree writable strictly in `post_gate_1` (and `post_gate_2_sync` when present),
+      // paired with the task-scoped surviving verification artifacts directory (`worktrees/<slug>/artifacts`)
+      // and task-scoped Herdr socket/runtime directory (`worktrees/<slug>/.runtime`) outside both Git trees.
+      if (codeWorktreePath) {
+        await appendWritableWorktreeMounts({
+          mounts,
+          args,
+          worktreePath: codeWorktreePath,
+          primaryRepoPath: targetCodeRepoPath,
+          branchName: manager.getCodeBranchName(task.slug),
+          slug: task.slug,
+          baseBranch,
+        });
+        taskArtifactsPath = manager.getTaskArtifactsPath(project.id, task.slug);
+        await fs.mkdir(taskArtifactsPath, { recursive: true });
+        appendMount(mounts, args, {
+          kind: 'bind',
+          src: taskArtifactsPath,
+          dest: taskArtifactsPath,
+        });
+        if (stage === 'post_gate_1') {
+          taskRuntimePath = manager.getTaskRuntimePath(project.id, task.slug);
+          await fs.mkdir(taskRuntimePath, { recursive: true });
+          appendMount(mounts, args, {
+            kind: 'bind',
+            src: taskRuntimePath,
+            dest: taskRuntimePath,
+          });
+          const shortRuntimeMount = resolveShortTaskRuntimeSocketDir(taskRuntimePath);
+          appendMount(mounts, args, {
+            kind: 'bind',
+            src: taskRuntimePath,
+            dest: shortRuntimeMount,
+          });
+        }
+      }
     }
 
     // Remount the SPECOVO_HOME tmpfs superblock read-only (non-recursive in bwrap) so attempts
@@ -471,15 +530,22 @@ export class BwrapSandbox {
     appendMount(mounts, args, { kind: 'remount-ro', dest: specovoHome });
 
     const defaultCwd =
-      stage === 'post_gate_1' && codeWorktreePath ? codeWorktreePath : specWorktreePath;
+      stage === 'post_gate_1' && codeWorktreePath
+        ? codeWorktreePath
+        : hasSpecWorktree
+          ? specWorktreePath
+          : targetCodeRepoPath;
     const effectiveCwd = options.cwd ? path.resolve(options.cwd) : defaultCwd;
 
-    const allowedCwdRoots = [specWorktreePath, targetCodeRepoPath, specRepoPath, '/tmp'];
+    const allowedCwdRoots = [specWorktreePath, targetCodeRepoPath, specRepoPath, skillsDirPath, '/tmp'];
     if (codeWorktreePath) {
       allowedCwdRoots.push(codeWorktreePath);
     }
     if (taskArtifactsPath) {
       allowedCwdRoots.push(taskArtifactsPath);
+    }
+    if (taskRuntimePath) {
+      allowedCwdRoots.push(taskRuntimePath);
     }
     if (!allowedCwdRoots.some((root) => isPathEqualOrInside(effectiveCwd, root))) {
       throw new WorktreeError(
@@ -606,7 +672,9 @@ export class BwrapSandbox {
 
     let preSyncGuardResult;
     const shouldEnforcePreSyncGuard =
-      (options.enforcePreSyncGuard ?? true) && options.stage !== 'post_gate_2_sync';
+      (options.enforcePreSyncGuard ?? true) &&
+      options.stage !== 'post_gate_2_sync' &&
+      options.stage !== 'read_only';
 
     if (shouldEnforcePreSyncGuard) {
       if (options.throwOnPreSyncViolation ?? true) {
@@ -650,13 +718,32 @@ export class BwrapSandbox {
     }): Promise<BwrapExecResult> => {
       const project = store.readProjectConfig(request.projectId);
       const slug = request.changeSlug;
-      if (!slug) {
+      if (!slug && request.stage !== 'read_only') {
         throw new WorktreeError(
           'WORKTREE_ERROR',
           `Sandboxed bash execution in project "${request.projectId}" requires a task changeSlug.`,
         );
       }
-      const task = store.readTaskState(request.projectId, slug);
+      const task: BwrapBuildOptions['task'] = slug
+        ? (() => {
+            try {
+              return store.readTaskState(request.projectId, slug);
+            } catch (err) {
+              if (request.stage === 'read_only') {
+                return {
+                  slug,
+                  projectId: request.projectId,
+                  stage: 'intake' as const,
+                };
+              }
+              throw err;
+            }
+          })()
+        : {
+            slug: 'read-only-explore',
+            projectId: request.projectId,
+            stage: 'intake',
+          };
       return this.executeBash({
         specovoHome: store.homeDir,
         project,

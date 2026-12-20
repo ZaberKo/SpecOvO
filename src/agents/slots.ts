@@ -26,7 +26,10 @@ const SESSION_CONTINUATION_FLAG_PREFIXES = [
   '-r',
   '--session-id',
   '--fork-session',
+  '--conversation',
 ] as const;
+
+const NON_INTERACTIVE_FLAG_TOKENS = new Set(['-p', '--print', 'exec']);
 
 function validateCliBinary(engine: AllowedCliEngine, customBinary: string | undefined): string {
   if (customBinary === undefined) {
@@ -82,6 +85,10 @@ function sanitizePresetFlags(
       continue;
     }
 
+    if (NON_INTERACTIVE_FLAG_TOKENS.has(rawFlag.trim().toLowerCase())) {
+      continue;
+    }
+
     if (slot === 'reviewer') {
       const normalized = rawFlag.trim().toLowerCase();
       if (normalized === 'resume') {
@@ -91,7 +98,13 @@ function sanitizePresetFlags(
         (prefix) => normalized === prefix || normalized.startsWith(`${prefix}=`),
       );
       if (matchesContinuation) {
-        if (!normalized.includes('=') && (normalized === '--resume' || normalized === '-r' || normalized === '--session-id')) {
+        if (
+          !normalized.includes('=') &&
+          (normalized === '--resume' ||
+            normalized === '-r' ||
+            normalized === '--session-id' ||
+            normalized === '--conversation')
+        ) {
           skipNextValue = true;
         }
         continue;
@@ -193,36 +206,52 @@ export interface BuildExternalCliInvocationOptions {
   readonly specWorktreePath: string;
   readonly changeSlug: string;
   readonly artifactsDirPath?: string;
+  readonly skillsDirPath?: string;
   readonly specovoHome?: string;
   readonly projectId?: string;
   readonly sessionId?: string;
 }
 
-export interface BuiltExternalCliInvocation {
+export interface BuildHerdrCliLaunchOptions {
+  readonly resolvedSlot: ResolvedExecutionSlot;
+  readonly codeWorktreePath: string;
+  readonly specWorktreePath: string;
+  readonly changeSlug: string;
+  readonly artifactsDirPath?: string;
+  readonly skillsDirPath?: string;
+  readonly specovoHome?: string;
+  readonly projectId?: string;
+  readonly sessionId?: string;
+}
+
+export interface HerdrCliLaunchSpec {
   readonly slot: ExternalCliSlot;
   readonly presetKey: string;
   readonly engine: AllowedCliEngine;
   readonly binary: string;
   readonly sessionId: string;
   readonly freshBlankSession: boolean;
-  readonly argv: readonly string[];
-  readonly command: string;
+  /** Arguments passed after `--` to `herdr agent start <name> --kind <engine> --pane <id> -- ...` */
+  readonly cliArgs: readonly string[];
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
 }
 
+export interface BuiltExternalCliInvocation extends HerdrCliLaunchSpec {
+  readonly argv: readonly string[];
+  readonly command: string;
+}
+
 /**
- * Builds a direct `bash` invocation command for `codex`, `claude`, or `agy`
- * (zero `acpx`, zero custom CLI wrapper process) with native `--sandbox` and
- * allowed-directory flags, enforcing a brand-new blank session for every `Reviewer` run.
+ * Builds verified interactive CLI launch arguments and environment for `herdr agent start`
+ * across `codex`, `claude`, and `agy` (zero `-p`/`exec` one-shot mode, zero `tmux`, zero `acpx`),
+ * keeping native CLI sandboxes active inside outer `bwrap` and enforcing a brand-new blank
+ * session for every `Reviewer` run.
  */
-export function buildExternalCliInvocation(
-  options: BuildExternalCliInvocationOptions,
-): BuiltExternalCliInvocation {
+export function buildHerdrCliLaunchSpec(
+  options: BuildHerdrCliLaunchOptions,
+): HerdrCliLaunchSpec {
   assertSafeSegment(options.changeSlug, 'changeSlug');
-  if (typeof options.prompt !== 'string' || options.prompt.trim().length === 0) {
-    throw new AgentRuntimeError('UNSAFE_CLI_ARGUMENT', 'CLI prompt must be non-empty');
-  }
   if (!path.isAbsolute(options.codeWorktreePath) || !path.isAbsolute(options.specWorktreePath)) {
     throw new AgentRuntimeError(
       'PATH_BOUNDARY_VIOLATION',
@@ -242,22 +271,25 @@ export function buildExternalCliInvocation(
   let resolvedArtifactsDir = options.artifactsDirPath
     ? path.resolve(options.artifactsDirPath)
     : undefined;
+  let resolvedSkillsDir = options.skillsDirPath
+    ? path.resolve(options.skillsDirPath)
+    : undefined;
 
   if (options.specovoHome && options.projectId) {
+    const resolvedHome = path.resolve(options.specovoHome);
     const safeProjectId = assertSafeSegment(options.projectId, 'projectId');
     const safeChangeSlug = assertSafeSegment(options.changeSlug, 'changeSlug');
-    const projectWorktreesRoot = path.join(
-      path.resolve(options.specovoHome),
-      'projects',
-      safeProjectId,
-      'worktrees',
-    );
+    const projectWorktreesRoot = path.join(resolvedHome, 'projects', safeProjectId, 'worktrees');
     assertWithinDirectoryBoundary(projectWorktreesRoot, resolvedCodeWorktree);
     assertWithinDirectoryBoundary(projectWorktreesRoot, resolvedSpecWorktree);
     if (!resolvedArtifactsDir) {
       resolvedArtifactsDir = path.join(projectWorktreesRoot, safeChangeSlug, 'artifacts');
     }
     assertWithinDirectoryBoundary(projectWorktreesRoot, resolvedArtifactsDir);
+    if (!resolvedSkillsDir) {
+      resolvedSkillsDir = path.join(resolvedHome, 'skills');
+    }
+    assertWithinDirectoryBoundary(resolvedHome, resolvedSkillsDir);
   }
   if (
     resolvedArtifactsDir &&
@@ -271,65 +303,71 @@ export function buildExternalCliInvocation(
 
   const { slot, presetKey, preset } = options.resolvedSlot;
   const binary = validateCliBinary(preset.engine, preset.binary);
-  const sessionId = options.sessionId ?? crypto.randomUUID();
+  // Every `Reviewer` run MUST allocate a brand-new blank session ID even if a caller passes one.
+  const sessionId =
+    slot === 'reviewer' || options.sessionId === undefined
+      ? crypto.randomUUID()
+      : options.sessionId;
   assertSafeSegment(sessionId, 'sessionId');
 
   const userFlags = sanitizePresetFlags(preset.flags, slot);
-  const argv: string[] = [binary];
+  const cliArgs: string[] = [];
 
   if (preset.engine === 'codex') {
-    argv.push(
-      'exec',
-      '--ephemeral',
+    cliArgs.push(
+      '--no-alt-screen',
+      '--no-daemon',
       '--sandbox',
       'workspace-write',
+      '--ask-for-approval',
+      'on-request',
       '-C',
       resolvedCodeWorktree,
       '--add-dir',
       resolvedSpecWorktree,
       ...(resolvedArtifactsDir ? ['--add-dir', resolvedArtifactsDir] : []),
+      ...(resolvedSkillsDir ? ['--add-dir', resolvedSkillsDir] : []),
     );
     if (preset.model) {
-      argv.push('--model', preset.model);
+      cliArgs.push('--model', preset.model);
     }
-    argv.push(...userFlags, options.prompt);
+    cliArgs.push(...userFlags);
   } else if (preset.engine === 'claude') {
-    argv.push(
-      '-p',
-      '--no-session-persistence',
+    cliArgs.push(
       '--session-id',
       sessionId,
-      '--sandbox',
+      '--settings',
+      '{"sandbox":{"enabled":true}}',
+      '--permission-mode',
+      'auto',
       '--add-dir',
       resolvedCodeWorktree,
       '--add-dir',
       resolvedSpecWorktree,
       ...(resolvedArtifactsDir ? ['--add-dir', resolvedArtifactsDir] : []),
+      ...(resolvedSkillsDir ? ['--add-dir', resolvedSkillsDir] : []),
     );
     if (preset.model) {
-      argv.push('--model', preset.model);
+      cliArgs.push('--model', preset.model);
     }
-    argv.push(...userFlags, options.prompt);
+    cliArgs.push(...userFlags);
   } else {
     assert.equal(preset.engine, 'agy');
-    argv.push(
-      '--new-session',
-      '--session-id',
-      sessionId,
+    cliArgs.push(
+      '--no-server',
       '--sandbox',
-      '--workspace',
-      resolvedCodeWorktree,
+      '--mode',
+      'auto',
       '--add-dir',
       resolvedSpecWorktree,
       ...(resolvedArtifactsDir ? ['--add-dir', resolvedArtifactsDir] : []),
+      ...(resolvedSkillsDir ? ['--add-dir', resolvedSkillsDir] : []),
     );
     if (preset.model) {
-      argv.push('--model', preset.model);
+      cliArgs.push('--model', preset.model);
     }
-    argv.push(...userFlags, options.prompt);
+    cliArgs.push(...userFlags);
   }
-
-  const command = argv.map((token) => shellQuote(token)).join(' ');
 
   return {
     slot,
@@ -337,9 +375,8 @@ export function buildExternalCliInvocation(
     engine: preset.engine,
     binary,
     sessionId,
-    freshBlankSession: true,
-    argv,
-    command,
+    freshBlankSession: slot === 'reviewer' || options.sessionId === undefined,
+    cliArgs,
     cwd: resolvedCodeWorktree,
     env: {
       SPECOVO_CLI_SLOT: slot,
@@ -347,6 +384,34 @@ export function buildExternalCliInvocation(
       SPECOVO_CLI_SESSION_ID: sessionId,
       SPECOVO_ACTIVE_SPEC_ROOT: resolvedSpecWorktree,
       ...(resolvedArtifactsDir ? { SPECOVO_PROOF_ARTIFACTS_DIR: resolvedArtifactsDir } : {}),
+      ...(resolvedSkillsDir ? { SPECOVO_SKILLS_DIR: resolvedSkillsDir } : {}),
     },
+  };
+}
+
+/**
+ * Builds an interactive CLI invocation spec for `codex`, `claude`, or `agy`
+ * (zero `acpx`, zero custom CLI wrapper process) with verified interactive flags,
+ * native CLI sandboxing, allowed directories, and fresh blank session enforcement on `Reviewer`.
+ */
+export function buildExternalCliInvocation(
+  options: BuildExternalCliInvocationOptions,
+): BuiltExternalCliInvocation {
+  if (typeof options.prompt !== 'string' || options.prompt.trim().length === 0) {
+    throw new AgentRuntimeError('UNSAFE_CLI_ARGUMENT', 'CLI prompt must be non-empty');
+  }
+
+  const launch = buildHerdrCliLaunchSpec(options);
+  const argv: string[] = [
+    launch.binary,
+    ...launch.cliArgs,
+    ...(launch.engine === 'agy' ? ['-i', options.prompt] : [options.prompt]),
+  ];
+  const command = argv.map((token) => shellQuote(token)).join(' ');
+
+  return {
+    ...launch,
+    argv,
+    command,
   };
 }
