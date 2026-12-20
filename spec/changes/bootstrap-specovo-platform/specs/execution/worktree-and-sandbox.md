@@ -2,15 +2,16 @@
 
 ## Purpose & Scope
 
-Owns lifecycle management of each project's standalone `Spec Repo` and external `Target Code Repo` Git worktrees, the unified outer Linux `bwrap` (`bubblewrap`) `bash` sandbox wrapping all `pi-durable` agents while permitting nested native CLI sandboxes, deterministic backend `Maintainer`-gated stage write ceilings, pre-sync baseline `spec/` immutability checks, lock-free parallel development with `Spec`-first serialized base-branch merging, and `Maintainer`-only paired `git revert`.
+Owns lifecycle management of each project's flattened standalone `Spec Repo` (`projects/<id>/spec/`) and external `Target Code Repo` Git worktrees, the unified outer Linux `bwrap` (`bubblewrap`) `bash` sandbox wrapping all `pi-durable` agents while hosting task-scoped `Herdr` (`herdr-core` / `hc`) interactive agent sessions and nested native CLI sandboxes, deterministic backend `Maintainer`-gated stage write ceilings, single-source Git `diff` pre-sync `Spec` immutability checks (without redundant SHA-256 file-walk hashing), lock-free parallel development with `Spec`-first serialized base-branch merging, and `Maintainer`-only paired `git revert`.
 
 ## Concepts & State
 
-- **Primary Checkout Invariant**: Both `projects/<id>/spec-repo/` and `project.repoPath` keep their primary working directories pinned read-only on their configured `baseBranch` (never assuming `main`).
-- **Task Worktree & Artifact Layout**:
-  - `Spec worktree`: `projects/<id>/worktrees/<slug>/spec` on branch `specovo/spec/<slug>`, provisioned at task intake.
+- **Primary Checkout Invariant**: Both `projects/<id>/spec/` (holding `OVERVIEW.md`, `CONSTITUTION.md`, `specs/`, and `changes/` directly at repository root) and `project.repoPath` keep their primary working directories pinned read-only on their configured `baseBranch` (never assuming `main`).
+- **Task Worktree, Runtime Socket & Artifact Layout**:
+  - `Spec worktree`: `projects/<id>/worktrees/<slug>/spec` on branch `specovo/spec/<slug>` (directly exposing `OVERVIEW.md`, `CONSTITUTION.md`, `specs/`, and `changes/<slug>/` at its root), provisioned at task intake.
   - `Code worktree`: `projects/<id>/worktrees/<slug>/code` on branch `specovo/code/<slug>`, provisioned strictly after Gate-1 `Maintainer` approval.
-  - `Verification artifacts`: `projects/<id>/worktrees/<slug>/artifacts`, mounted writable during `post_gate_1` so `Coder`/`Reviewer` proof captures and screenshots survive `bwrap` teardown without polluting `Code worktree` or `Spec worktree`.
+  - `Verification artifacts`: `projects/<id>/worktrees/<slug>/artifacts`, mounted writable during `post_gate_1` so key `Coder`/`Reviewer` Gate-2 screenshots and proof captures survive `bwrap` teardown outside Git trees (while ephemeral probes and disposable test DBs use `/tmp`).
+  - `Task Herdr runtime`: Task-scoped `Herdr` socket (`HERDR_SOCKET_PATH` / `HC_SOCKET`) hosted inside a task-lifetime outer `bwrap` daemon during `post_gate_1` so interactive `Coder` and `Reviewer` panes persist across `Execution Subagent` tool turns and terminate atomically without orphan processes when the task finishes or is cancelled.
 - **Sandbox Write Ceiling Stages**:
   1. `pre_gate_1` (`intake` / `plan_review`): `Spec worktree` writable (plus its `.git/objects`, `.git/worktrees/<wt>`, and `refs/heads/specovo/spec/<slug>`); `Target Code Repo` primary checkout read-only; all primary checkouts and `refs/heads/<baseBranch>` read-only.
   2. `post_gate_1` (`coding` / `verifying` / `outcome_review`): `Code worktree` writable (plus its `.git/objects`, `.git/worktrees/<wt>`, and `refs/heads/specovo/code/<slug>`), `Spec worktree` (`tasks.md` checkpoint updates only; baseline `spec/` immutable), and task `artifacts/` directory writable; no extra read-only sandbox layer is imposed on `Reviewer` runs inside the isolated `Code worktree`.
@@ -29,24 +30,24 @@ The execution layer MUST read each repository's configured `baseBranch` from `pr
   - **WHEN** a task is still in `intake` or `plan_review` without a verified `Maintainer` Gate-1 approval record
   - **THEN** `Code worktree` provisioning and writable code mounts are refused by backend TypeScript regardless of prompt instructions.
 
-### Unified Outer `bwrap` Sandbox Permitting Nested CLI Sandboxes
+### Unified Outer `bwrap` Sandbox Hosting Task-Scoped `Herdr` & Nested CLI Sandboxes
 
-Every `pi-durable` agent (`Orchestrator` and `Subagent`) MUST execute shell commands through one unified `bash` tool wrapped in outer Linux `bwrap` configured with `--ro-bind / /`, `--bind /proc /proc` (preserving full `/proc` hierarchy without masking subpaths and without `unshare`-blocking `seccomp` filters), writable `/tmp` scratch tmpfs, and `--tmpfs` masks hiding `SPECOVO_HOME` internals, other projects, and sibling task worktrees—so `codex`, `claude`, and `agy` invoked directly in `bash` can start their own native `--sandbox` nested inside while remaining strictly bounded by the outer `bwrap` mount ceiling.
+Every `pi-durable` agent (`Orchestrator` and `Subagent`) MUST execute shell commands through one unified `bash` tool wrapped in outer Linux `bwrap` configured with `--ro-bind / /`, `--bind /proc /proc` (preserving full `/proc` hierarchy without masking subpaths and without `unshare`-blocking `seccomp` filters), `--dev /dev` (PTY support), writable `/tmp` scratch tmpfs, read-only bind of `SPECOVO_HOME/skills`, and `--tmpfs` masks hiding `SPECOVO_HOME` internals (`config.jsonc`, `projects/*/state/`, `durable/`, `chat-log/`), other projects, and sibling task worktrees. During `post_gate_1`, the sandbox layer SHALL bind a task-scoped `Herdr` (`herdr-core` / `hc`) socket inside a task-lifetime outer `bwrap` holder (`--die-with-parent`) so interactive `codex`, `claude`, and `agy` sessions driven via `Herdr` persist across `Execution Subagent` turns with their native `--sandbox` nested inside and terminate atomically when the task ends or cancels.
 
-- **Scenario: Nested CLI sandbox succeeds inside outer `bwrap` ceiling**
-  - **WHEN** a `post_gate_1` `Subagent` runs `claude` / `codex` / `agy` with its native sandbox flags inside the unified `bash` tool
-  - **THEN** inner namespace creation succeeds without `mount_too_revealing` errors, writes inside the task's `Code worktree` succeed, and any write attempt to another project directory, `SPECOVO_HOME/config.jsonc`, or the primary `baseBranch` checkout fails with `EROFS` or `ENOENT`.
+- **Scenario: Interactive CLI session inside task-scoped `Herdr` and outer `bwrap` ceiling**
+  - **WHEN** a `post_gate_1` `Execution Subagent` starts and drives an interactive `claude` / `codex` / `agy` session via `Herdr` (`HERDR_SOCKET_PATH` / `HC_SOCKET`) across multiple tool calls and then cancels the task
+  - **THEN** the CLI session remains alive across turns inside `Code worktree`, any write attempt to `projects/<id>/state/<slug>.jsonc`, another project, or `baseBranch` fails with `EROFS`/`ENOENT`, and tearing down the task's outer `bwrap` holder terminates the `Herdr` server and all child CLI processes cleanly.
 
-### Whole-Worktree Write Granularity & Pre-Sync Baseline `spec/` Guard
+### Whole-Worktree Write Granularity & Single-Source Git `diff` `Spec` Guard
 
-`bwrap` MUST mount writable access at whole-`worktree` directory granularity (avoiding fragile single-file bind mounts that break atomic temp-file `rename` and `git mv`), pairing each writable worktree with writable mounts for its repository `.git/objects`, `.git/worktrees/<wt-name>`, and dedicated `refs/heads/specovo/*/<slug>` directory while keeping primary checkouts, `.git/HEAD`, and `refs/heads/<baseBranch>` read-only. Prior to `post_gate_2_sync`, backend TypeScript MUST run a deterministic `git diff` guard rejecting and reverting any mutation to `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, or `spec/changes/archive/**`.
+`bwrap` MUST mount writable access at whole-`worktree` directory granularity (avoiding fragile single-file bind mounts that break atomic temp-file `rename` and `git mv`), pairing each writable worktree with writable mounts for its repository `.git/objects`, `.git/worktrees/<wt-name>`, and dedicated `refs/heads/specovo/*/<slug>` directory while keeping primary checkouts, `.git/HEAD`, and `refs/heads/<baseBranch>` read-only. Prior to `post_gate_2_sync`, backend TypeScript MUST enforce `Spec` immutability solely via a deterministic `git diff` guard (`pre-sync-guard`, without redundant recursive SHA-256 directory hashing) rejecting and restoring any unauthorized mutation to `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/**`, or post-Gate-1 locked `changes/<slug>/{proposal.md,specs/**}` (allowing only `changes/<slug>/tasks.md` checkbox updates during `post_gate_1`).
 
 - **Scenario: Atomic file writes and `git commit` inside `worktree` cannot touch base branch**
   - **WHEN** an agent inside `bwrap` atomically writes files via temp-file `rename`, runs `git mv`, and runs `git commit` in its `Spec` or `Code` worktree
   - **THEN** the commit succeeds on the task's dedicated branch, while `git checkout <baseBranch>` or writing `refs/heads/<baseBranch>` fails due to read-only base-branch ref mounts.
-- **Scenario: Pre-sync mutation of living `spec/` detected and blocked**
-  - **WHEN** an agent modifies `spec/CONSTITUTION.md` or `spec/specs/foo/bar.md` inside `Spec worktree` prior to Gate-2 acceptance
-  - **THEN** the deterministic `git diff` guard blocks stage progression and restores baseline `spec/` paths from `baseBranch`.
+- **Scenario: Pre-sync mutation of living or Gate-1-locked `Spec` detected and blocked by `git diff`**
+  - **WHEN** an agent modifies `CONSTITUTION.md`, `specs/foo/bar.md`, or post-Gate-1 `changes/<slug>/proposal.md` inside `Spec worktree` prior to Gate-2 acceptance
+  - **THEN** the deterministic `git diff` guard blocks stage progression and restores locked `Spec` paths from `baseBranch` / the approved Gate-1 commit.
 
 ### Whole-Worktree Transactional Rollback on Interruption
 
@@ -61,7 +62,7 @@ When a user triggers `[ Pause & Revise Requirement ]`, changes requirements mid-
 Tasks MUST run in parallel without a pre-coding module-queue scheduler and serialize strictly at final Gate-2 merge under a per-project mutex executed only after backend TypeScript verifies a `Maintainer`'s Feishu ID:
 1. Pull the latest `Spec` `baseBranch` into `Spec worktree` and run `spec-sync` to merge `changes/<slug>/` deltas into the latest living `spec/` and move `changes/<slug>/` to `changes/archive/` (pausing for `Maintainer` arbitration only if a concurrent change introduced a contradictory rule).
 2. Merge the latest `Code` `baseBranch` into `Code worktree`; if `Code` `baseBranch` advanced since branching or Git conflicts occur, invoke `Coder` + fresh `Reviewer` guided by the newly synced authoritative `spec/` and latest code until all tests and checks pass.
-3. Advance both `Spec` and `Code` `baseBranch` refs via non-force merge commits in a single paired transaction, recording `specCommitSha` and `codeCommitSha` in `tasks/<slug>.jsonc` to support `Maintainer`-only one-click paired `git revert`.
+3. Advance both `Spec` and `Code` `baseBranch` refs via non-force merge commits in a single paired transaction, recording `specCommitSha` and `codeCommitSha` in `state/<slug>.jsonc` to support `Maintainer`-only one-click paired `git revert`.
 
 - **Scenario: Concurrent task merges cleanly via `Spec`-first reconciliation**
   - **WHEN** Task A advances `baseBranch` while Task B is in flight, and a `Maintainer` approves Gate 2 on Task B

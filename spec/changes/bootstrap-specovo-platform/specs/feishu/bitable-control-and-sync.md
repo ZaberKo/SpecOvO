@@ -2,7 +2,7 @@
 
 ## Purpose & Scope
 
-Owns provisioning, schema management, dual-lock role permission enforcement, and deterministic TypeScript bidirectional synchronization between SpecOvO's 3-tier local `.jsonc` files (`config.jsonc`, `project.jsonc`, `tasks/<slug>.jsonc`) and their 1:1 Feishu Base (Bitable) surfaces—with zero LLM involvement in config synchronization.
+Owns provisioning, schema management, dual-lock role permission enforcement, and deterministic TypeScript bidirectional synchronization between SpecOvO's 3-tier local `.jsonc` files (`config.jsonc`, `project.jsonc`, `state/<slug>.jsonc`) and their 1:1 Feishu Base (Bitable) surfaces—with zero LLM involvement in config synchronization.
 
 ## Concepts & State
 
@@ -12,7 +12,7 @@ Owns provisioning, schema management, dual-lock role permission enforcement, and
      - Row 1 is the pinned `orchestrator` row (`id: "orchestrator"`, provider/engine, model, parameters); rows 2..N define named downstream CLI presets (`cc`, `cc-opus`, `codex`, `agy` with `cli`, `model`, `args`).
   2. **Tier 2 Project (`projects/<id>/project.jsonc`)** <-> **`Project Config Table`** (Sheet B inside that project's isolated `Project Control Base`):
      - Manages per-project `baseBranch`, default `coder` preset dropdown, and default `reviewer` preset dropdown (whose dropdown options auto-sync from Tier-1 `agents` keys).
-  3. **Tier 3 Task (`projects/<id>/tasks/<slug>.jsonc`)** <-> **`Changes Flow Table`** (Sheet A inside that project's isolated `Project Control Base`):
+  3. **Tier 3 Task (`projects/<id>/state/<slug>.jsonc`)** <-> **`Changes Flow Table`** (Sheet A inside that project's isolated `Project Control Base`):
      - 1 row = 1 change/task; exposes display columns (change title/thread link, requester, current stage, review Cloud Doc link, AI pre-review risk tier `🟢`/`🟡`/`🔴`, flagged decision summary) and control columns (`Approval Action`, `Approval Confirmation / Rejection Remark`, per-task `Coder` override dropdown, per-task `Reviewer` override dropdown, `Pause / Cancel`, and `Maintainer`-only `One-Click Revert`).
 
 ## Requirements & Scenarios
@@ -52,7 +52,7 @@ To maintain strict parity with `🟡` / `🔴` DM approval cards, if a `Maintain
 
 All synchronization between local `.jsonc` files and Feishu Base tables MUST run in deterministic TypeScript code (zero LLM calls) with content-hash / revision fingerprinting so outbound pushes do not re-trigger inbound writes:
 - **Feishu -> Local `.jsonc`**: Validate incoming Base edits with `typebox`; write atomically to `.jsonc` on pass, or revert Base cells and notify on schema failure.
-- **Local `.jsonc` -> Feishu**: Watch `config.jsonc`, `projects/*/project.jsonc`, and `projects/*/tasks/*.jsonc` via debounced `fs.watch` (plus startup reconciliation), pushing valid local edits directly to the corresponding Feishu Base rows.
+- **Local `.jsonc` -> Feishu**: Watch `config.jsonc`, `projects/*/project.jsonc`, and `projects/*/state/*.jsonc` via debounced `fs.watch` (plus startup reconciliation), pushing valid local edits directly to the corresponding Feishu Base rows.
 
 - **Scenario: Direct local edit to `project.jsonc` syncs to Feishu without echo loop**
   - **WHEN** an operator edits `defaults.reviewer` in `projects/order-svc/project.jsonc` on disk
