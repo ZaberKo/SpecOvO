@@ -45,12 +45,12 @@ Short interactive `Orchestrator` turns MUST render as Feishu CardKit JSON 2.0 (`
 When a task enters approval wait or multi-minute background execution, SpecOvO MUST detach immediately and maintain **1 single CardKit 2.0 progress card** inside the thread (updating in-place over its multi-day CardKit lifecycle without posting repeated chat messages, sending a new notification message only upon Gate completion or blocking error):
 - **Compact Layout & Silent Heartbeat**: Keep the primary card body ~3 lines (current stage badge + Cloud Doc link, with granular `tasks.md` checkboxes tucked inside a collapsed `collapsible_panel`) and silently refresh a status heartbeat line roughly every 30 seconds during active CLI runs (showing elapsed duration, current action, or `Reviewer` auto-rework round `1/3`).
 - **Polite Approval Nudge**: While awaiting Gate 1 or Gate 2, display waiting status and expose a cooldown-throttled **`[ Remind Maintainer ]`** button (e.g., max once per 30 minutes) that sends a polite DM reminder to project `Maintainer`s.
-- **Split `[ Pause & Revise Requirement ]` vs. `[ Abandon & Close ]`**: Allow only the task requester or a `Maintainer` to click **`[ Pause & Revise Requirement ]`** (halting active CLI token spend, rolling back `Code worktree`, and keeping `Spec` context open in-thread for edits) or secondary **`[ Abandon & Close ]`** (with confirmation dialog); reject clicks from unrelated `Member`s.
+- **Authorized `[ Abandon & Close ]`**: Allow only the task requester or a `Maintainer` to click **`[ Abandon & Close ]`** (with confirmation dialog, permanently closing the task, halting any active `Subagent`/`Herdr` session, and tearing down active worktrees; requirement adjustments happen directly in-thread via `Bot` `steer` without a separate pause button); reject clicks from unrelated `Member`s.
 - **Contextual Error Retry**: If bounded auto-rework exhausts or an execution error occurs, turn the card red, send 1 alert message, and allow recovery either via **`[ Retry ]`** (`Maintainer`) or by replying in-thread with supplemental guidance text.
 - **Clean Completion Archive**: Upon Gate-2 merge, collapse process details into a clean `Merged` summary card with final Cloud Doc links and **no exposed `[ Revert ]` button** in chat (keeping one-click `git revert` exclusively inside `Project Control Base`).
 
-- **Scenario: Silent heartbeat during long CLI build and unauthorized pause attempt**
-  - **WHEN** `Coder` runs for 4 minutes on task `add-export` and an unrelated group member (neither requester nor `Maintainer`) clicks `[ Pause & Revise Requirement ]`
+- **Scenario: Silent heartbeat during long CLI build and unauthorized abandon attempt**
+  - **WHEN** `Coder` runs for 4 minutes on task `add-export` and an unrelated group member (neither requester nor `Maintainer`) clicks `[ Abandon & Close ]`
   - **THEN** the card updates its elapsed-time heartbeat silently in-place every ~30s without chat notification spam, and the unauthorized click is rejected with an ephemeral permission notice leaving `Coder` running.
 
 ## UX & Taste Constraints

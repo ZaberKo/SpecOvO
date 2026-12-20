@@ -41,7 +41,7 @@ Every `pi-durable` agent (`Orchestrator` and `Subagent`) MUST execute shell comm
 
 ### Whole-Worktree Write Granularity & Single-Source Git `diff` `Spec` Guard
 
-`bwrap` MUST mount writable access at whole-`worktree` directory granularity (avoiding fragile single-file bind mounts that break atomic temp-file `rename` and `git mv`), pairing each writable worktree with writable mounts for its repository `.git/objects`, `.git/worktrees/<wt-name>`, and dedicated `refs/heads/specovo/*/<slug>` directory while keeping primary checkouts, `.git/HEAD`, and `refs/heads/<baseBranch>` read-only. Prior to `post_gate_2_sync`, backend TypeScript MUST enforce `Spec` immutability solely via a deterministic `git diff` guard (`pre-sync-guard`, without redundant recursive SHA-256 directory hashing) rejecting and restoring any unauthorized mutation to `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/**`, or post-Gate-1 locked `changes/<slug>/{proposal.md,specs/**}` (allowing only `changes/<slug>/tasks.md` checkbox updates during `post_gate_1`).
+`bwrap` MUST mount writable access at whole-`worktree` directory granularity (avoiding fragile single-file bind mounts that break atomic temp-file `rename` and `git mv`), pairing each writable worktree with writable mounts for its repository `.git/objects`, `.git/worktrees/<wt-name>`, and dedicated `refs/heads/specovo/*/<slug>` directory while keeping primary checkouts, `.git/HEAD`, and `refs/heads/<baseBranch>` read-only. Prior to `post_gate_2_sync`, backend TypeScript MUST enforce `Spec` immutability solely via a deterministic `git diff` guard (`pre-sync-guard`, without redundant recursive SHA-256 directory hashing) rejecting and restoring any unauthorized mutation to `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/**`, or `Coder`-side unauthorized edits to `changes/<slug>/{proposal.md,specs/**}` relative to `Orchestrator`'s latest committed `Spec worktree` revision (allowing `Coder` to update only `changes/<slug>/tasks.md` checkboxes during `post_gate_1`, while `Orchestrator` alone may commit user/Maintainer-aligned `changes/<slug>/` revisions).
 
 - **Scenario: Atomic file writes and `git commit` inside `worktree` cannot touch base branch**
   - **WHEN** an agent inside `bwrap` atomically writes files via temp-file `rename`, runs `git mv`, and runs `git commit` in its `Spec` or `Code` worktree
@@ -50,13 +50,13 @@ Every `pi-durable` agent (`Orchestrator` and `Subagent`) MUST execute shell comm
   - **WHEN** an agent modifies `CONSTITUTION.md`, `specs/foo/bar.md`, or post-Gate-1 `changes/<slug>/proposal.md` inside `Spec worktree` prior to Gate-2 acceptance
   - **THEN** the deterministic `git diff` guard blocks stage progression and restores locked `Spec` paths from `baseBranch` / the approved Gate-1 commit.
 
-### Whole-Worktree Transactional Rollback on Interruption
+### Whole-Worktree Teardown on `[ Abandon & Close ]` (Preserving `Code worktree` Across Incremental Revisions)
 
-When a user triggers `[ Pause & Revise Requirement ]`, changes requirements mid-build, or abandons a task, backend TypeScript MUST tear down and discard/reset the task's `Code worktree` and code branch as a single transactional unit while leaving the primary `Target Code Repo` untouched.
+Mid-execution requirement adjustments (`steer_subagent`) and Gate-2 `[ Request Changes ]` feedback MUST preserve the task's `Code worktree` and existing commits for incremental `Coder` updates rather than rolling back working code. Only when the requester or a `Maintainer` triggers **`[ Abandon & Close ]`** SHALL backend TypeScript cancel any active `Execution Subagent` / `Herdr` session and tear down the task's `Code worktree`, `Spec worktree`, and task branches cleanly while leaving primary repositories untouched.
 
-- **Scenario: Mid-coding requirement revision cleanly discards partial code**
-  - **WHEN** `Coder` has committed 2 of 5 tasks in `Code worktree` and the requester pauses to revise requirements
-  - **THEN** the running `Subagent` is cancelled, the `Code worktree` and `specovo/code/<slug>` branch are discarded cleanly as a whole, and zero partial commits remain on `baseBranch`.
+- **Scenario: Abandoning an active task cleanly discards isolated worktrees without touching base branch**
+  - **WHEN** `Coder` has committed 2 of 5 tasks in `Code worktree` and the requester confirms `[ Abandon & Close ]`
+  - **THEN** the running `Subagent` and `Herdr` server are terminated, the task's worktrees and `specovo/*/<slug>` branches are removed cleanly, `state/<slug>.jsonc` transitions to `abandoned`, and zero partial commits remain on `baseBranch`.
 
 ### Lock-Free Parallel Execution, `Spec`-First Serialized Merge & Paired `git revert`
 

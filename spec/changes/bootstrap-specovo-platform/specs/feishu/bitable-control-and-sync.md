@@ -13,7 +13,7 @@ Owns provisioning, schema management, dual-lock role permission enforcement, and
   2. **Tier 2 Project (`projects/<id>/project.jsonc`)** <-> **`Project Config Table`** (Sheet B inside that project's isolated `Project Control Base`):
      - Manages per-project `baseBranch`, default `coder` preset dropdown, and default `reviewer` preset dropdown (whose dropdown options auto-sync from Tier-1 `agents` keys).
   3. **Tier 3 Task (`projects/<id>/state/<slug>.jsonc`)** <-> **`Changes Flow Table`** (Sheet A inside that project's isolated `Project Control Base`):
-     - 1 row = 1 change/task; exposes display columns (change title/thread link, requester, current stage, review Cloud Doc link, AI pre-review risk tier `🟢`/`🟡`/`🔴`, flagged decision summary) and control columns (`Approval Action`, `Approval Confirmation / Rejection Remark`, per-task `Coder` override dropdown, per-task `Reviewer` override dropdown, `Pause / Cancel`, and `Maintainer`-only `One-Click Revert`).
+     - 1 row = 1 change/task; exposes display columns (change title/thread link, requester, current stage, review Cloud Doc link, AI pre-review risk tier `🟢`/`🟡`/`🔴`, flagged decision summary) and control columns (`Approval Action`, `Approval Confirmation / Rejection Remark`, per-task `Coder` override dropdown, per-task `Reviewer` override dropdown, `Abandon / Close`, and `Maintainer`-only `One-Click Revert`).
 
 ## Requirements & Scenarios
 
@@ -33,7 +33,7 @@ SpecOvO MUST keep project workspaces strictly isolated per Target Repository (no
 SpecOvO MUST enforce permissions on every `Project Control Base` through two redundant layers:
 1. **Feishu Base Permission Rules** (provisioned automatically via Feishu OpenAPI and refreshed whenever Feishu group owner/admin/member events fire):
    - `Project Config Table`: Full edit for `Maintainer`s (`owner_id` + `chat_managers`), read-only for `Member`s.
-   - `Changes Flow Table`: Globally readable by all project group members; `Maintainer`s have full edit access, while `Member`s are restricted to triggering cancellation/pause only on rows where `requesterId` matches their own Feishu ID.
+   - `Changes Flow Table`: Globally readable by all project group members; `Maintainer`s have full edit access, while `Member`s are restricted to triggering `Abandon / Close` only on rows where `requesterId` matches their own Feishu ID.
 2. **Backend TypeScript Operator Verification**: Every incoming Feishu Base record-edit event MUST verify the operator's Feishu ID against `project.jsonc` (`maintainers` / `requesterId`) or `config.jsonc` (`globalAdmins`) before applying state changes; unauthorized edits (including on Feishu plans lacking granular row/column Bitable locks) MUST be ignored, reverted to local `.jsonc` truth, and notified.
 
 - **Scenario: Regular `Member` attempts to approve a task or edit another member's row in Bitable**

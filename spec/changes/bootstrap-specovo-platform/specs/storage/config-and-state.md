@@ -16,7 +16,7 @@ Owns SpecOvO's local filesystem data root (`SPECOVO_HOME`, defaulting to `~/.spe
   - `projects/<project-id>/worktrees/<change-slug>/{spec,code,artifacts}`: Active task Git worktrees (`spec/` directly containing `OVERVIEW.md`, `CONSTITUTION.md`, `specs/`, `changes/`) plus an isolated task-scoped verification proof artifact directory (`artifacts/`) outside both Git trees.
   - `projects/<project-id>/chat-log/YYYY-MM-DD.jsonl`: Append-only group message records for agentic search.
   - `projects/<project-id>/durable/`: `@earendil-works/pi-durable` conversation persistence files.
-- **Task Lifecycle Stages**: `initializing` | `intake` | `plan_review` | `coding` | `verifying` | `outcome_review` | `merging` | `merged` | `paused` | `abandoned` | `reverted` | `blocked`.
+- **Task Lifecycle Stages**: `initializing` | `intake` | `plan_review` | `coding` | `verifying` | `outcome_review` | `merging` | `merged` | `abandoned` | `reverted` | `blocked`.
 
 ## Requirements & Scenarios
 
