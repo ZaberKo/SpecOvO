@@ -4,14 +4,14 @@ description: >-
   Reverse-engineer an existing (non-empty) codebase into a foundational
   Spec-as-Source baseline (spec/OVERVIEW.md, spec/CONSTITUTION.md, and initial
   spec/specs/<domain>/<capability>.md files) through an evidence-first
-  repository census and a one-question-at-a-time Maintainer interview. Use when
+  repository census and a one-question-at-a-time user interview. Use when
   initializing Spec-as-Source governance on a pre-existing project whose
   OVERVIEW.md or CONSTITUTION.md is still uninitialized.
 ---
 
 # Spec Bootstrap
 
-Establish a trustworthy **Spec-as-Source** baseline for an existing codebase without freezing accidental bugs, migration residue, or legacy tech debt as permanent law. Derive every observable fact from disk first, interview the human Maintainer **strictly one question at a time** on governance choices code alone cannot settle, and compile the baseline change package under `spec/changes/initialize-baseline-spec/` for review before touching living `spec/` files. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and target application source code strictly read-only throughout bootstrapping.**
+Establish a trustworthy **Spec-as-Source** baseline for an existing codebase without freezing accidental bugs, migration residue, or legacy tech debt as permanent law. Derive every observable fact from disk first, interview the user **strictly one question at a time** on governance choices code alone cannot settle, and compile the baseline change package under `spec/changes/initialize-baseline-spec/` for review before touching living `spec/` files. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and target application source code strictly read-only throughout bootstrapping.**
 
 ## Core Guardrail: Intent vs. Accidental Implementation
 
@@ -39,9 +39,9 @@ Inspect the repository silently first (using parallel read-only subagents for la
 5. **Ambiguity & Drift Hotspots**:
    - Note high-impact `TODO`/`FIXME`/`HACK` workarounds, README-vs-code contradictions, or asymmetric error/auth handling across sibling endpoints.
 
-### 2. Evidence Brief + One-Question-at-a-Time Maintainer Interview (`spec/grill.md`)
+### 2. Evidence Brief + One-Question-at-a-Time Baseline Interview (`spec/grill.md`)
 
-1. **Turn-1 Compact Evidence Brief**: On the first turn, present a tight 5 to 8 line census summary (detected stack, proposed `<domain>/<capability>.md` map, detected verification commands, and any spotted competing dependencies or legacy zones) — proving you read the repo so the Maintainer never repeats disk facts — followed immediately by **strictly ONE** highest-leverage question:
+1. **Turn-1 Compact Evidence Brief**: On the first turn, present a tight 5 to 8 line census summary (detected stack, proposed `<domain>/<capability>.md` map, detected verification commands, and any spotted competing dependencies or legacy zones) — proving you read the repo so the user never repeats disk facts — followed immediately by **strictly ONE** highest-leverage question:
 
 ```markdown
 ❓ **<Question title>**: <Concise trade-off or code ambiguity citing real paths/packages>
@@ -86,4 +86,4 @@ Once confirmed, compile 100% of the census and settled decisions into `spec/chan
 
 1. Verify `Affected Capabilities` matches `spec/changes/initialize-baseline-spec/specs/**` 1:1, `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and application code remain untouched, and every `[AI-Assumption]` is explicitly labeled.
 2. Stage `spec/changes/initialize-baseline-spec/` (and any moved `spec/grill.md`) and create **one clean English Git commit** recording the baseline spec package.
-3. In SpecOvO runtime threads, invoke `submit_gate1_review` immediately to trigger the independent Gate-1 pre-approval auditor (`🟡` checkboxes for `Global Updates` and `[AI-Assumption]` items), folded Feishu Cloud Doc, and Maintainer DM approval cards. In interactive local CLI sessions, share clickable file links + a 3 to 5 line summary (calling out `Global Updates` and any `[AI-Assumption]` items) and **stop for explicit user acceptance** before running [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
+3. Share clickable file links and a 3 to 5 line summary in the user's conversation language (calling out `## Global Updates` and any `[AI-Assumption]` items requiring confirmation), then **stop immediately** for explicit user acceptance before running [../spec-sync/SKILL.md](../spec-sync/SKILL.md).

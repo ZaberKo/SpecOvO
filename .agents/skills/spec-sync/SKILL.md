@@ -4,8 +4,8 @@ description: >-
   Finalize an accepted change by merging spec/changes/<change-slug>/ deltas into
   spec/specs/, spec/OVERVIEW.md, and spec/CONSTITUTION.md, then archiving the
   change folder. Use ONLY when the user explicitly accepts or signs off on
-  completed implementation work, or approves a zero-code global
-  overview/constitution proposal.
+  completed implementation work, approves a completed spec-bootstrap baseline
+  package, or approves a zero-code global overview/constitution proposal.
 ---
 
 # Spec Sync
@@ -16,7 +16,7 @@ Atomically update the **Spec-as-Source** main ledger (`spec/OVERVIEW.md`, `spec/
 
 ### 1. Stateless Selection & Pre-Sync Checks
 
-1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`), auto-selecting if only one exists or asking if ambiguous. Confirm the user has explicitly accepted the change (after `spec-apply` completion, or upon approving a zero-code global proposal; never auto-chain into `spec-sync` without a user turn).
+1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`), auto-selecting if only one exists or asking if ambiguous. Confirm the user has explicitly accepted the change (after `spec-apply` completion, upon approving a completed `spec-bootstrap` baseline package, or upon approving a zero-code global proposal; never auto-chain into `spec-sync` without a user turn).
 2. **Verify disk readiness**:
    - Confirm `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1.
    - **Code-bearing change (`tasks.md` exists)**: If any `- [ ]` item remains unchecked, do not sync — read and follow [../spec-apply/SKILL.md](../spec-apply/SKILL.md) first. Otherwise confirm `tasks.md` contains `>= 1` `- [x]` items and **zero** `- [ ]` items.
