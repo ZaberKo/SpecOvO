@@ -118,6 +118,16 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       updatedAt: '2026-12-19T10:00:00.000Z',
     });
 
+    // Flattened layout assertions: `projects/<id>/spec`, `projects/<id>/state/<slug>.jsonc`, and `skills/`
+    expect(fs.existsSync(store.paths.skillsDir)).toBe(true);
+    expect(store.paths.specRepoDir('order-svc')).toBe(
+      path.join(specovoHome, 'projects', 'order-svc', 'spec'),
+    );
+    expect(store.paths.taskStatePath('order-svc', 'bootstrap-auth')).toBe(
+      path.join(specovoHome, 'projects', 'order-svc', 'state', 'bootstrap-auth.jsonc'),
+    );
+    expect(fs.existsSync(store.paths.taskStatePath('order-svc', 'bootstrap-auth'))).toBe(true);
+
     // Zero Target-Repository Pollution check: targetRepoDir has ONLY README.md!
     expect(fs.readdirSync(targetRepoDir)).toEqual(['README.md']);
   });

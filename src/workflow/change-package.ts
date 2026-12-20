@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { archiveConvergedRootGrillToChange } from '../agents/index.js';
@@ -71,9 +72,29 @@ async function listMarkdownFilesRecursive(rootDir: string, relPrefix = ''): Prom
   return collected.sort();
 }
 
+function resolveSpecRootLayout(repoOrWorktreePath: string): {
+  specRoot: string;
+  gitPrefix: string;
+} {
+  const resolved = path.resolve(repoOrWorktreePath);
+  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
+    if (fsSync.existsSync(path.join(resolved, marker))) {
+      return { specRoot: resolved, gitPrefix: '' };
+    }
+  }
+  const nested = path.join(resolved, 'spec');
+  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
+    if (fsSync.existsSync(path.join(nested, marker))) {
+      return { specRoot: nested, gitPrefix: 'spec/' };
+    }
+  }
+  return { specRoot: resolved, gitPrefix: '' };
+}
+
 export function resolveChangeDir(specWorktreePath: string, slug: string): string {
   const safeSlug = assertSafeIdentifier(slug, 'slug');
-  const changesRoot = path.join(path.resolve(specWorktreePath), 'spec', 'changes');
+  const { specRoot } = resolveSpecRootLayout(specWorktreePath);
+  const changesRoot = path.join(specRoot, 'changes');
   return assertInside(changesRoot, path.join(changesRoot, safeSlug), 'changeDir');
 }
 
@@ -106,7 +127,7 @@ export async function readChangePackage(
     canonicalFiles.push({ relativePath: `specs/${relFile}`, content });
   }
 
-  const specRoot = path.join(path.resolve(specWorktreePath), 'spec');
+  const { specRoot } = resolveSpecRootLayout(specWorktreePath);
   const baselineOverviewMarkdown = await readOptional(path.join(specRoot, 'OVERVIEW.md'));
   const baselineConstitutionMarkdown = await readOptional(path.join(specRoot, 'CONSTITUTION.md'));
 
@@ -131,13 +152,15 @@ export async function listUncommittedChangePaths(
   slug: string,
 ): Promise<string[]> {
   resolveChangeDir(specWorktreePath, slug);
-  const prefix = `spec/changes/${slug}/`;
+  const { gitPrefix } = resolveSpecRootLayout(specWorktreePath);
+  const changeRelDir = `${gitPrefix}changes/${slug}`;
+  const prefix = `${changeRelDir}/`;
   const status = await runGit(specWorktreePath, [
     'status',
     '--porcelain',
     '--untracked-files=all',
     '--',
-    `spec/changes/${slug}`,
+    changeRelDir,
   ]);
   const paths = new Set<string>();
   for (const rawLine of status.stdout.split(/\r?\n/)) {
@@ -155,7 +178,7 @@ export async function listUncommittedChangePaths(
 }
 
 /**
- * Stages and commits pending edits under `spec/changes/<slug>/` onto `specovo/spec/<slug>`.
+ * Stages and commits pending edits under `changes/<slug>/` onto `specovo/spec/<slug>`.
  * Returns the committed paths relative to the change root.
  */
 export async function commitChangePackage(
@@ -165,19 +188,22 @@ export async function commitChangePackage(
 ): Promise<string[]> {
   await archiveConvergedRootGrillToChange(specWorktreePath, slug);
   const changed = await listUncommittedChangePaths(specWorktreePath, slug);
+  const { gitPrefix } = resolveSpecRootLayout(specWorktreePath);
+  const grillRelPath = `${gitPrefix}grill.md`;
+  const changeRelDir = `${gitPrefix}changes/${slug}`;
   const grillStatus = await runGit(specWorktreePath, [
     'status',
     '--porcelain',
     '--',
-    'spec/grill.md',
+    grillRelPath,
   ]);
   const hasRootGrillChange = grillStatus.stdout.trim().length > 0;
   if (changed.length === 0 && !hasRootGrillChange) {
     return [];
   }
   const pathsToStage = hasRootGrillChange
-    ? ['add', '-A', '--', `spec/changes/${slug}`, 'spec/grill.md']
-    : ['add', '-A', '--', `spec/changes/${slug}`];
+    ? ['add', '-A', '--', changeRelDir, grillRelPath]
+    : ['add', '-A', '--', changeRelDir];
   await runGit(specWorktreePath, pathsToStage);
   const staged = await runGit(specWorktreePath, ['diff', '--cached', '--name-only']);
   if (staged.stdout.trim().length > 0) {
@@ -187,31 +213,34 @@ export async function commitChangePackage(
 }
 
 /**
- * Lists living spec paths (relative to `spec/`) changed between two `Spec Repo` commits.
+ * Lists living spec paths (relative to `Spec Repo` root) changed between two `Spec Repo` commits.
  */
 export async function listChangedLivingSpecPaths(
   specRepoPath: string,
   fromSha: string,
   toSha: string,
 ): Promise<string[]> {
+  const { specRoot, gitPrefix } = resolveSpecRootLayout(specRepoPath);
   const diff = await runGit(specRepoPath, [
     'diff',
     '--name-only',
     fromSha,
     toSha,
     '--',
-    'spec/OVERVIEW.md',
-    'spec/CONSTITUTION.md',
-    'spec/specs',
+    `${gitPrefix}OVERVIEW.md`,
+    `${gitPrefix}CONSTITUTION.md`,
+    `${gitPrefix}specs`,
   ]);
-  const specRoot = path.join(path.resolve(specRepoPath), 'spec');
   const results: string[] = [];
   for (const rawLine of diff.stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
-    if (!line.startsWith('spec/')) {
+    if (!line) {
       continue;
     }
-    const rel = line.slice('spec/'.length);
+    if (gitPrefix && !line.startsWith(gitPrefix)) {
+      continue;
+    }
+    const rel = gitPrefix ? line.slice(gitPrefix.length) : line;
     const full = assertInside(specRoot, path.join(specRoot, ...rel.split('/')), 'livingSpecPath');
     if ((await readOptional(full)) !== undefined) {
       results.push(rel);

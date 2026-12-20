@@ -232,11 +232,11 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
 
       const specRepoPath = runtime.worktreeManager.getSpecRepoPath('greenfield-app');
       const mergedOverview = await fs.readFile(
-        path.join(specRepoPath, 'spec', 'OVERVIEW.md'),
+        path.join(specRepoPath, 'OVERVIEW.md'),
         'utf8',
       );
       const mergedConstitution = await fs.readFile(
-        path.join(specRepoPath, 'spec', 'CONSTITUTION.md'),
+        path.join(specRepoPath, 'CONSTITUTION.md'),
         'utf8',
       );
       expect(mergedOverview).toContain('feature-flag evaluation and rollout control plane');
@@ -369,7 +369,7 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
         'legacy-billing',
         INITIALIZATION_TASK_SLUG,
       ).specWorktreePath!;
-      const grillOnDisk = await fs.readFile(path.join(initSpecWt, 'spec', 'grill.md'), 'utf8');
+      const grillOnDisk = await fs.readFile(path.join(initSpecWt, 'grill.md'), 'utf8');
       expect(grillOnDisk).toContain('Probed billing & export modules');
 
       // Verify 1-question-at-a-time invariant rejects multi-question bootstrap turns
@@ -425,7 +425,7 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       expect(round1.round).toBe(1);
 
       // Maintainer leaves an inline comment on Round 1 of the baseline Spec before approving Round 2!
-      const changeDir = path.join(initSpecWt, 'spec', 'changes', INITIALIZATION_TASK_SLUG);
+      const changeDir = path.join(initSpecWt, 'changes', INITIALIZATION_TASK_SLUG);
       sb.feishu.seedDocComments(round1.reviewDocId, [
         {
           commentId: 'cmt_legacy_1',
@@ -503,7 +503,7 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
 
       const specRepoPath = runtime.worktreeManager.getSpecRepoPath('legacy-billing');
       const livingInvoiceSpec = await fs.readFile(
-        path.join(specRepoPath, 'spec', 'specs', 'billing', 'invoice.md'),
+        path.join(specRepoPath, 'specs', 'billing', 'invoice.md'),
         'utf8',
       );
       expect(livingInvoiceSpec).toContain('non-negative integer cents (`>= 0`)');

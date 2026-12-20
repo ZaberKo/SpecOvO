@@ -60,7 +60,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     const targetEntriesBefore = (await fs.readdir(targetRepoPath)).sort();
 
     const specRepoPath = await manager.ensureSpecRepo(project);
-    expect(specRepoPath).toBe(path.join(specovoHome, 'projects', 'auth-service', 'spec-repo'));
+    expect(specRepoPath).toBe(path.join(specovoHome, 'projects', 'auth-service', 'spec'));
     expect(await getSymbolicHeadBranch(specRepoPath)).toBe('develop');
     expect(await getSymbolicHeadBranch(targetRepoPath)).toBe('develop');
 
@@ -82,7 +82,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     expect(first.baseBranch).toBe('develop');
     expect(first.overlaps).toEqual([]);
 
-    const firstChangeDir = path.join(first.worktreePath, 'spec', 'changes', 'refactor-login');
+    const firstChangeDir = path.join(first.worktreePath, 'changes', 'refactor-login');
     await fs.mkdir(path.join(firstChangeDir, 'specs', 'auth'), { recursive: true });
     await fs.writeFile(
       path.join(firstChangeDir, 'proposal.md'),
@@ -129,7 +129,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     ]);
 
     // Also verify disk-based overlap rescan once Task 2 writes its own proposal.md
-    const secondChangeDir = path.join(second.worktreePath, 'spec', 'changes', 'add-mfa-prompt');
+    const secondChangeDir = path.join(second.worktreePath, 'changes', 'add-mfa-prompt');
     await fs.mkdir(secondChangeDir, { recursive: true });
     await fs.writeFile(
       path.join(secondChangeDir, 'proposal.md'),

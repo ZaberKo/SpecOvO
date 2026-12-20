@@ -466,13 +466,13 @@ export class ProjectOnboardingWorkflow {
   ): Promise<ProvisionedProjectWorkspace> {
     let project: ProjectConfig = this.store.readProjectConfig(projectId);
 
-    // 1. Standalone Spec Repo under SPECOVO_HOME/projects/<id>/spec-repo/
+    // 1. Flattened standalone Spec Repo under SPECOVO_HOME/projects/<id>/spec/
     const specRepoPath = await this.worktreeManager.ensureSpecRepo(project);
 
     // 2. 1:1 spec/ Feishu Cloud Docs tree (root + specs/ + changes/ + changes/archive/ + living skeleton)
     const mirror = this.gate.getMirror(projectId);
     const folders = await mirror.ensureBaseFolders(project.cloudDocsRootToken ?? '');
-    await mirror.syncLivingSpecTree(path.join(specRepoPath, 'spec'));
+    await mirror.syncLivingSpecTree(specRepoPath);
 
     if (project.cloudDocsRootToken !== folders.rootFolderToken) {
       project = this.store.updateProjectConfig(projectId, (current) => ({

@@ -33,7 +33,7 @@ async function writeChangePackage(params: {
   tasksMd?: string;
   deltas?: Record<string, string>;
 }): Promise<void> {
-  const changeDir = path.join(params.specWorktreePath, 'spec', 'changes', params.slug);
+  const changeDir = path.join(params.specWorktreePath, 'changes', params.slug);
   await fs.mkdir(changeDir, { recursive: true });
   await fs.writeFile(path.join(changeDir, 'proposal.md'), params.proposalMd, 'utf8');
   if (params.tasksMd !== undefined) {
@@ -195,7 +195,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     });
 
     expect(merge1.status).toBe('merged');
-    expect(merge1.archiveRelativePath).toBe('spec/changes/archive/2026-12-19-init-auth');
+    expect(merge1.archiveRelativePath).toBe('changes/archive/2026-12-19-init-auth');
     expect(merge1.specCommitSha).toBeTruthy();
     expect(merge1.codeCommitSha).toBeTruthy();
 
@@ -205,7 +205,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     expect(savedTask1.specCommitSha).toBe(merge1.specCommitSha);
     expect(savedTask1.codeCommitSha).toBe(merge1.codeCommitSha);
 
-    const specRepoRoot = path.join(manager.getSpecRepoPath(project.id), 'spec');
+    const specRepoRoot = manager.getSpecRepoPath(project.id);
     const overviewAfter1 = await fs.readFile(path.join(specRepoRoot, 'OVERVIEW.md'), 'utf8');
     expect(overviewAfter1).toContain('> Status: Active (maintained via `spec-sync`).');
     expect(overviewAfter1).toContain('Core authentication service for internal apps.');
@@ -292,7 +292,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     });
 
     expect(merge2.status).toBe('merged');
-    expect(merge2.archiveRelativePath).toBe('spec/changes/archive/2026-12-19-init-auth-2');
+    expect(merge2.archiveRelativePath).toBe('changes/archive/2026-12-19-init-auth-2');
 
     const syncedSession = await fs.readFile(
       path.join(specRepoRoot, 'specs', 'auth', 'session.md'),
@@ -398,11 +398,11 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
           // CRITICAL: Because `spec-sync` ran FIRST in Task B's Spec worktree, both Task A's
           // `specs/auth/headers.md` AND Task B's `specs/auth/metrics.md` MUST already be present!
           const headersSpec = await fs.readFile(
-            path.join(ctx.specWorktreePath, 'spec', 'specs', 'auth', 'headers.md'),
+            path.join(ctx.specWorktreePath, 'specs', 'auth', 'headers.md'),
             'utf8',
           );
           const metricsSpec = await fs.readFile(
-            path.join(ctx.specWorktreePath, 'spec', 'specs', 'auth', 'metrics.md'),
+            path.join(ctx.specWorktreePath, 'specs', 'auth', 'metrics.md'),
             'utf8',
           );
           if (headersSpec.includes('X-Trace') && metricsSpec.includes('Counter')) {
@@ -531,7 +531,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
   it('pauses for Maintainer arbitration without touching base branches when a concurrent task introduces a contradictory Spec rule', async () => {
     // Seed living `specs/auth/policy.md` on `develop`
     const specRepoPath = await manager.ensureSpecRepo(project);
-    const policyPath = path.join(specRepoPath, 'spec', 'specs', 'auth', 'policy.md');
+    const policyPath = path.join(specRepoPath, 'specs', 'auth', 'policy.md');
     await fs.mkdir(path.dirname(policyPath), { recursive: true });
     await fs.writeFile(
       policyPath,
@@ -693,7 +693,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     await expect(fs.access(path.join(targetRepoPath, 'src', 'logout.ts'))).rejects.toThrow();
     await expect(
-      fs.access(path.join(manager.getSpecRepoPath(project.id), 'spec', 'specs', 'auth', 'logout.md')),
+      fs.access(path.join(manager.getSpecRepoPath(project.id), 'specs', 'auth', 'logout.md')),
     ).rejects.toThrow();
     expect(store.readTaskState(project.id, 'add-logout').stage).toBe('reverted');
 
@@ -771,7 +771,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       'v3-subsequent',
     );
     await expect(
-      fs.access(path.join(specRepoPath, 'spec', 'specs', 'auth', 'v2.md')),
+      fs.access(path.join(specRepoPath, 'specs', 'auth', 'v2.md')),
     ).resolves.toBeUndefined();
   });
 });

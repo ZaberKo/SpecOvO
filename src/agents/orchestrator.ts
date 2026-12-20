@@ -983,7 +983,7 @@ export class ThreadOrchestratorManager {
       });
 
       if (hookTurn.updatedGrillMarkdown && session.currentSpecWorktreePath) {
-        const grillPath = path.join(session.currentSpecWorktreePath, 'spec', 'grill.md');
+        const grillPath = path.join(session.currentSpecWorktreePath, 'grill.md');
         await fs.mkdir(path.dirname(grillPath), { recursive: true });
         await fs.writeFile(grillPath, hookTurn.updatedGrillMarkdown, 'utf8');
       }

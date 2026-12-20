@@ -722,10 +722,10 @@ function checkProjectTasks(
   project: ProjectConfig,
   out: CheckCollector,
 ): void {
-  const tasksDir = store.paths.tasksDir(project.id);
-  const files = fs.existsSync(tasksDir)
+  const stateDir = store.paths.stateDir(project.id);
+  const files = fs.existsSync(stateDir)
     ? fs
-        .readdirSync(tasksDir, { withFileTypes: true })
+        .readdirSync(stateDir, { withFileTypes: true })
         .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonc'))
         .map((entry) => entry.name)
         .sort()

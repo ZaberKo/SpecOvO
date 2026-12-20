@@ -72,33 +72,36 @@ export const INITIAL_CONSTITUTION_SKELETON = `# Project Constitution
 `;
 
 /**
- * Resolves the canonical `spec/` directory inside a `Spec Repo` or `Spec worktree`,
- * supporting both `<repo>/spec/{OVERVIEW.md,specs/,changes/}` (default) and root-level layouts.
+ * Resolves the canonical `spec/` directory inside a `Spec Repo` (`projects/<id>/spec/`) or
+ * `Spec worktree` (`projects/<id>/worktrees/<slug>/spec/`), defaulting to the flattened root
+ * layout (`{OVERVIEW.md, CONSTITUTION.md, specs/, changes/}` directly at repository root) while
+ * still recognizing legacy nested `<repo>/spec/...` fixtures if explicitly passed.
  */
 export async function resolveSpecTreeRoot(
   repoOrWorktreePath: string,
 ): Promise<{ specRootPath: string; relPrefix: string }> {
   const resolvedRoot = path.resolve(repoOrWorktreePath);
-  const nestedSpecDir = path.join(resolvedRoot, 'spec');
-  try {
-    const stat = await fs.stat(nestedSpecDir);
-    if (stat.isDirectory()) {
-      return { specRootPath: nestedSpecDir, relPrefix: 'spec' };
-    }
-  } catch {
-    // Check if root-level spec markers exist without outer `spec/` folder.
-  }
 
-  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes']) {
+  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
     try {
       await fs.access(path.join(resolvedRoot, marker));
       return { specRootPath: resolvedRoot, relPrefix: '' };
     } catch {
-      // Continue checking markers.
+      // Check next root-level marker.
     }
   }
 
-  return { specRootPath: nestedSpecDir, relPrefix: 'spec' };
+  const nestedSpecDir = path.join(resolvedRoot, 'spec');
+  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
+    try {
+      await fs.access(path.join(nestedSpecDir, marker));
+      return { specRootPath: nestedSpecDir, relPrefix: 'spec' };
+    } catch {
+      // Check next nested marker.
+    }
+  }
+
+  return { specRootPath: resolvedRoot, relPrefix: '' };
 }
 
 /**
@@ -317,6 +320,12 @@ export class DualWorktreeManager {
     return this.paths.taskArtifactsDir(projectId, slug);
   }
 
+  public getTaskRuntimePath(projectId: string, slug: string): string {
+    validateSafeIdentifier(projectId, 'projectId');
+    validateSafeIdentifier(slug, 'slug');
+    return this.paths.taskRuntimeDir(projectId, slug);
+  }
+
   public getSpecBranchName(slug: string): string {
     validateSafeIdentifier(slug, 'slug');
     return `specovo/spec/${slug}`;
@@ -328,7 +337,8 @@ export class DualWorktreeManager {
   }
 
   /**
-   * Initializes the standalone `Spec Repo` under `projects/<id>/spec-repo/` if not yet created,
+   * Initializes the flattened standalone `Spec Repo` under `projects/<id>/spec/` if not yet created,
+   * holding `OVERVIEW.md`, `CONSTITUTION.md`, `specs/`, and `changes/archive/` directly at root and
    * pinning its primary working tree on `project.baseBranch` (never assuming `main`).
    */
   public async ensureSpecRepo(project: ExecutionProjectConfig): Promise<string> {
@@ -348,12 +358,11 @@ export class DualWorktreeManager {
     if (!hasCommits) {
       // Ensure HEAD points to configured baseBranch before creating the initial skeleton commit.
       await runGit(specRepoPath, ['symbolic-ref', 'HEAD', `refs/heads/${baseBranch}`]);
-      const specDir = path.join(specRepoPath, 'spec');
-      await fs.mkdir(path.join(specDir, 'specs'), { recursive: true });
-      await fs.mkdir(path.join(specDir, 'changes', 'archive'), { recursive: true });
+      await fs.mkdir(path.join(specRepoPath, 'specs'), { recursive: true });
+      await fs.mkdir(path.join(specRepoPath, 'changes', 'archive'), { recursive: true });
 
-      const overviewPath = path.join(specDir, 'OVERVIEW.md');
-      const constitutionPath = path.join(specDir, 'CONSTITUTION.md');
+      const overviewPath = path.join(specRepoPath, 'OVERVIEW.md');
+      const constitutionPath = path.join(specRepoPath, 'CONSTITUTION.md');
       try {
         await fs.access(overviewPath);
       } catch {
@@ -365,7 +374,7 @@ export class DualWorktreeManager {
         await fs.writeFile(constitutionPath, INITIAL_CONSTITUTION_SKELETON, 'utf8');
       }
 
-      await runGit(specRepoPath, ['add', 'spec/OVERVIEW.md', 'spec/CONSTITUTION.md']);
+      await runGit(specRepoPath, ['add', 'OVERVIEW.md', 'CONSTITUTION.md']);
       await runGit(specRepoPath, [
         'commit',
         '-m',

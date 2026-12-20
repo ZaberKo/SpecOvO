@@ -15,6 +15,11 @@ import {
   type ModelRef,
 } from '@earendil-works/pi-durable';
 import { Type } from 'typebox';
+import {
+  getRefSha,
+  isGitRepository,
+  runGit,
+} from '../execution/index.js';
 import { buildCoderCliPrompt, buildReviewerCliPrompt } from './prompts.js';
 import {
   buildExternalCliInvocation,
@@ -95,104 +100,60 @@ export interface StartSpecApplySubagentOptions {
   readonly now?: () => number;
 }
 
-interface SpecFileSnapshot {
-  readonly files: Map<string, string>;
-}
-
-async function walkDirectoryFiles(rootDir: string): Promise<string[]> {
-  let entries;
-  try {
-    entries = await fs.readdir(rootDir, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return [];
-    }
-    throw error;
-  }
-
-  const results: string[] = [];
-  for (const entry of entries) {
-    const fullPath = path.join(rootDir, entry.name);
-    if (entry.isDirectory()) {
-      const children = await walkDirectoryFiles(fullPath);
-      results.push(...children);
-    } else if (entry.isFile()) {
-      results.push(fullPath);
-    }
-  }
-  return results.sort();
-}
-
-function sha256Text(content: Buffer): string {
-  return crypto.createHash('sha256').update(content).digest('hex');
+function isEditableTasksChecklistPath(relPosixPath: string, changeSlug: string): boolean {
+  const normalized = relPosixPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  return (
+    normalized === `changes/${changeSlug}/tasks.md` ||
+    normalized === `spec/changes/${changeSlug}/tasks.md`
+  );
 }
 
 /**
- * Captures SHA-256 digests of every locked file under `<specWorktreePath>/spec/`,
- * excluding ONLY `<specWorktreePath>/spec/changes/<changeSlug>/tasks.md` (which
- * `Coder` updates with `- [x]` task checkpoints during `post_gate_1`).
+ * Enforces post-Gate-1 `Spec`/`CONSTITUTION.md` immutability using a deterministic
+ * Git `diff` / `ls-files` check against the `Spec worktree` HEAD captured at the
+ * start of `spec-apply` (supporting both normal `post_gate_1` coding and post-`spec-sync`
+ * merge reconciliation without redundant recursive SHA-256 directory hashing).
  */
-async function captureLockedSpecSnapshot(
-  specWorktreePath: string,
-  changeSlug: string,
-): Promise<SpecFileSnapshot> {
-  const specRoot = path.join(path.resolve(specWorktreePath), 'spec');
-  const allowedEditableTasksFile = path.join(specRoot, 'changes', changeSlug, 'tasks.md');
-  const allFiles = await walkDirectoryFiles(specRoot);
-  const digestMap = new Map<string, string>();
-
-  for (const filePath of allFiles) {
-    if (path.resolve(filePath) === path.resolve(allowedEditableTasksFile)) {
-      continue;
-    }
-    const rel = path.relative(specRoot, filePath);
-    const bytes = await fs.readFile(filePath);
-    digestMap.set(rel, sha256Text(bytes));
+async function assertLockedSpecUnchanged(params: {
+  specWorktreePath: string;
+  changeSlug: string;
+  projectId: string;
+  baseBranch: string;
+  approvedGate1CommitSha?: string;
+  worktreePort?: WorktreeLifecyclePort;
+}): Promise<void> {
+  const { specWorktreePath, changeSlug, approvedGate1CommitSha } = params;
+  if (!approvedGate1CommitSha || !(await isGitRepository(specWorktreePath))) {
+    return;
   }
 
-  return { files: digestMap };
-}
+  const [workingDiff, stagedDiff, committedDiff, untracked] = await Promise.all([
+    runGit(specWorktreePath, ['diff', '--name-only', approvedGate1CommitSha]),
+    runGit(specWorktreePath, ['diff', '--cached', '--name-only', approvedGate1CommitSha]),
+    runGit(specWorktreePath, ['diff', '--name-only', approvedGate1CommitSha, 'HEAD']),
+    runGit(specWorktreePath, ['ls-files', '--others', '--exclude-standard']),
+  ]);
 
-async function assertLockedSpecUnchanged(
-  before: SpecFileSnapshot,
-  specWorktreePath: string,
-  changeSlug: string,
-  projectId: string,
-  worktreePort?: WorktreeLifecyclePort,
-): Promise<void> {
-  if (worktreePort?.verifyBaselineSpecImmutable) {
-    const guard = await worktreePort.verifyBaselineSpecImmutable(
-      projectId,
-      changeSlug,
-      specWorktreePath,
-    );
-    if (!guard.clean) {
-      throw new AgentRuntimeError(
-        'SPEC_LOCK_VIOLATION',
-        `Post-Gate-1 baseline Spec lock violated on paths: ${guard.violatedPaths.join(', ')}`,
-      );
+  const mutated = new Set<string>();
+  for (const chunk of [
+    workingDiff.stdout,
+    stagedDiff.stdout,
+    committedDiff.stdout,
+    untracked.stdout,
+  ]) {
+    for (const rawLine of chunk.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (trimmed.length > 0 && !isEditableTasksChecklistPath(trimmed, changeSlug)) {
+        mutated.add(trimmed);
+      }
     }
   }
 
-  const after = await captureLockedSpecSnapshot(specWorktreePath, changeSlug);
-  const mutated: string[] = [];
-
-  for (const [relPath, beforeHash] of before.files.entries()) {
-    const afterHash = after.files.get(relPath);
-    if (afterHash !== beforeHash) {
-      mutated.push(`spec/${relPath}`);
-    }
-  }
-  for (const relPath of after.files.keys()) {
-    if (!before.files.has(relPath)) {
-      mutated.push(`spec/${relPath}`);
-    }
-  }
-
-  if (mutated.length > 0) {
+  if (mutated.size > 0) {
+    const violated = [...mutated].sort();
     throw new AgentRuntimeError(
       'SPEC_LOCK_VIOLATION',
-      `Post-Gate-1 Spec/CONSTITUTION.md lock violated; unauthorized modifications in Spec worktree: ${mutated.sort().join(', ')}`,
+      `Post-Gate-1 Spec/CONSTITUTION.md lock violated; unauthorized modifications in Spec worktree: ${violated.join(', ')}`,
     );
   }
 }
@@ -596,10 +557,9 @@ export async function startSpecApplySubagent(
     if (resolvedArtifactsDir) {
       await fs.mkdir(resolvedArtifactsDir, { recursive: true });
     }
-    const lockedSpecSnapshot = await captureLockedSpecSnapshot(
-      options.specWorktreePath,
-      options.taskState.slug,
-    );
+    const approvedGate1CommitSha = (await isGitRepository(options.specWorktreePath))
+      ? ((await getRefSha(options.specWorktreePath, 'HEAD')) ?? undefined)
+      : undefined;
 
     const heartbeatTimer =
       heartbeatIntervalMs > 0
@@ -694,13 +654,14 @@ export async function startSpecApplySubagent(
           exitCode: coderExecResult.exitCode,
         });
 
-        await assertLockedSpecUnchanged(
-          lockedSpecSnapshot,
-          options.specWorktreePath,
-          options.taskState.slug,
-          options.projectConfig.id,
-          options.worktreePort,
-        );
+        await assertLockedSpecUnchanged({
+          specWorktreePath: options.specWorktreePath,
+          changeSlug: options.taskState.slug,
+          projectId: options.projectConfig.id,
+          baseBranch: options.projectConfig.baseBranch,
+          approvedGate1CommitSha,
+          worktreePort: options.worktreePort,
+        });
 
         if (coderExecResult.exitCode !== 0) {
           await emitHeartbeat(
@@ -802,13 +763,14 @@ export async function startSpecApplySubagent(
           exitCode: reviewerExecResult.exitCode,
         });
 
-        await assertLockedSpecUnchanged(
-          lockedSpecSnapshot,
-          options.specWorktreePath,
-          options.taskState.slug,
-          options.projectConfig.id,
-          options.worktreePort,
-        );
+        await assertLockedSpecUnchanged({
+          specWorktreePath: options.specWorktreePath,
+          changeSlug: options.taskState.slug,
+          projectId: options.projectConfig.id,
+          baseBranch: options.projectConfig.baseBranch,
+          approvedGate1CommitSha,
+          worktreePort: options.worktreePort,
+        });
 
         const combinedReviewerOut = [reviewerExecResult.stdout, reviewerExecResult.stderr]
           .filter((part) => part.trim().length > 0)

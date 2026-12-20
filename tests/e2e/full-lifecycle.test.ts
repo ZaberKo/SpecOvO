@@ -521,12 +521,12 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             reconciliationCoderRan = true;
             // Verify Spec-first invariant: Task A's capabilities (`export/csv.md` & `audit/log.md`) are ALREADY synced into living `spec/`!
             const syncedOverview = await fs.readFile(
-              path.join(req.specWorktreePath, 'spec', 'OVERVIEW.md'),
+              path.join(req.specWorktreePath, 'OVERVIEW.md'),
               'utf8',
             );
             expect(syncedOverview).toContain('audit/log.md');
             const syncedCsvSpec = await fs.readFile(
-              path.join(req.specWorktreePath, 'spec', 'specs', 'export', 'csv.md'),
+              path.join(req.specWorktreePath, 'specs', 'export', 'csv.md'),
               'utf8',
             );
             expect(syncedCsvSpec).toContain('10,000 rows');
@@ -601,7 +601,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             ]);
           }
 
-          const tasksPath = path.join(req.specWorktreePath, 'spec', 'changes', slug, 'tasks.md');
+          const tasksPath = path.join(req.specWorktreePath, 'changes', slug, 'tasks.md');
           try {
             const rawTasks = await fs.readFile(tasksPath, 'utf8');
             await fs.writeFile(
@@ -2045,7 +2045,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
 
         const specRepoExportPath = activeRuntime.worktreeManager.getSpecRepoPath('legacy-export');
         await expect(
-          fs.access(path.join(specRepoExportPath, 'spec', 'specs', 'export', 'quoting.md')),
+          fs.access(path.join(specRepoExportPath, 'specs', 'export', 'quoting.md')),
         ).rejects.toThrow();
 
         // =====================================================================

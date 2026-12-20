@@ -577,7 +577,7 @@ export async function writeChangeFilesInWorktree(params: {
   tasksMd?: string;
   deltaSpecs?: Readonly<Record<string, string>>;
 }): Promise<string> {
-  const changeDir = path.join(params.specWorktreePath, 'spec', 'changes', params.slug);
+  const changeDir = path.join(params.specWorktreePath, 'changes', params.slug);
   await fs.mkdir(changeDir, { recursive: true });
   await fs.writeFile(path.join(changeDir, 'proposal.md'), params.proposalMd, 'utf8');
   if (params.tasksMd !== undefined) {
@@ -646,7 +646,7 @@ export function createSimulatedCliBashExecutor(options?: {
           await runGit(req.codeWorktreePath, ['commit', '-m', `Implement ${slug} (round ${round})`]);
         }
 
-        const tasksPath = path.join(req.specWorktreePath, 'spec', 'changes', slug, 'tasks.md');
+        const tasksPath = path.join(req.specWorktreePath, 'changes', slug, 'tasks.md');
         try {
           const tasksRaw = await fs.readFile(tasksPath, 'utf8');
           const checked = tasksRaw.replace(/^-\s*\[\s\]\s+/gm, '- [x] ');

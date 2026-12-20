@@ -180,7 +180,7 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
           await runGit(req.codeWorktreePath!, ['commit', '-m', 'verify-csv: implement formatCsv']);
 
           await fs.writeFile(
-            path.join(req.specWorktreePath!, 'spec', 'changes', 'verify-csv', 'tasks.md'),
+            path.join(req.specWorktreePath!, 'changes', 'verify-csv', 'tasks.md'),
             '- [x] 1.1 Implement formatCsv and behavioral verification\n',
             'utf8',
           );

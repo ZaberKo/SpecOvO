@@ -5,6 +5,7 @@ import type {
 } from '../agents/index.js';
 import {
   checkPreSyncSpecImmutability,
+  getRefSha,
   type DualWorktreeManager,
 } from '../execution/index.js';
 import type { SpecovoStore } from '../storage/index.js';
@@ -47,13 +48,16 @@ export class WorkflowWorktreePort implements WorktreeLifecyclePort {
 
   public async verifyBaselineSpecImmutable(
     projectId: string,
-    _changeSlug: string,
+    changeSlug: string,
     specWorktreePath: string,
   ): Promise<PreSyncSpecGuardReport> {
     const project = this.store.readProjectConfig(projectId);
+    const headSha = await getRefSha(specWorktreePath, 'HEAD');
     const result = await checkPreSyncSpecImmutability({
       specWorktreePath,
       baseBranch: project.baseBranch,
+      ...(headSha ? { approvedGate1CommitSha: headSha } : {}),
+      slug: changeSlug,
       restoreOnViolation: true,
     });
     return {

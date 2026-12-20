@@ -133,12 +133,14 @@ export interface SpecovoPaths {
   readonly homeDir: string;
   readonly configPath: string;
   readonly schemasDir: string;
+  readonly skillsDir: string;
   readonly configSchemaPath: string;
   readonly projectSchemaPath: string;
   readonly taskSchemaPath: string;
   readonly projectsDir: string;
   projectDir(projectId: string): string;
   projectConfigPath(projectId: string): string;
+  stateDir(projectId: string): string;
   tasksDir(projectId: string): string;
   taskStatePath(projectId: string, slug: string): string;
   specRepoDir(projectId: string): string;
@@ -147,6 +149,7 @@ export interface SpecovoPaths {
   specWorktreeDir(projectId: string, slug: string): string;
   codeWorktreeDir(projectId: string, slug: string): string;
   taskArtifactsDir(projectId: string, slug: string): string;
+  taskRuntimeDir(projectId: string, slug: string): string;
   chatLogDir(projectId: string): string;
   chatLogFilePath(projectId: string, dateStr: string): string;
   durableDir(projectId: string): string;
@@ -155,6 +158,7 @@ export interface SpecovoPaths {
 export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
   const homeDir = path.resolve(specovoHome);
   const schemasDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'schemas'));
+  const skillsDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'skills'));
   const projectsDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'projects'));
 
   const projectDir = (projectId: string): string => {
@@ -162,8 +166,8 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     return assertPathWithinBoundary(projectsDir, path.join(projectsDir, safeId));
   };
 
-  const tasksDir = (projectId: string): string => {
-    return assertPathWithinBoundary(homeDir, path.join(projectDir(projectId), 'tasks'));
+  const stateDir = (projectId: string): string => {
+    return assertPathWithinBoundary(homeDir, path.join(projectDir(projectId), 'state'));
   };
 
   const worktreesDir = (projectId: string): string => {
@@ -186,6 +190,7 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     homeDir,
     configPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'config.jsonc')),
     schemasDir,
+    skillsDir,
     configSchemaPath: assertPathWithinBoundary(
       schemasDir,
       path.join(schemasDir, 'config.schema.json'),
@@ -206,18 +211,19 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
         path.join(projectDir(projectId), 'project.jsonc'),
       );
     },
-    tasksDir,
+    stateDir,
+    tasksDir: stateDir,
     taskStatePath(projectId: string, slug: string): string {
       const safeSlug = assertSafeIdentifier(slug, 'slug');
       return assertPathWithinBoundary(
-        tasksDir(projectId),
-        path.join(tasksDir(projectId), `${safeSlug}.jsonc`),
+        stateDir(projectId),
+        path.join(stateDir(projectId), `${safeSlug}.jsonc`),
       );
     },
     specRepoDir(projectId: string): string {
       return assertPathWithinBoundary(
         homeDir,
-        path.join(projectDir(projectId), 'spec-repo'),
+        path.join(projectDir(projectId), 'spec'),
       );
     },
     worktreesDir,
@@ -238,6 +244,12 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
       return assertPathWithinBoundary(
         homeDir,
         path.join(taskWorktreeRootDir(projectId, slug), 'artifacts'),
+      );
+    },
+    taskRuntimeDir(projectId: string, slug: string): string {
+      return assertPathWithinBoundary(
+        homeDir,
+        path.join(taskWorktreeRootDir(projectId, slug), '.runtime'),
       );
     },
     chatLogDir,

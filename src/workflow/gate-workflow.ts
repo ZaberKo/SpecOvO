@@ -23,6 +23,7 @@ import {
   checkPreSyncSpecImmutability,
   getRefSha,
   isVerifiedMaintainer,
+  resolveSpecTreeRoot,
   type CodeReconciliationContext,
   type CodeReconciliationResult,
   type DualWorktreeManager,
@@ -1486,7 +1487,7 @@ export class GateWorkflowEngine {
     result: PairedMergeResult,
   ): Promise<void> {
     const specRepoPath = this.worktreeManager.getSpecRepoPath(projectId);
-    const specRoot = path.join(specRepoPath, 'spec');
+    const { specRootPath: specRoot } = await resolveSpecTreeRoot(specRepoPath);
     let specDocUrl: string | undefined;
     try {
       const modified =

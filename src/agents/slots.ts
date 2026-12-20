@@ -345,7 +345,7 @@ export function buildExternalCliInvocation(
       SPECOVO_CLI_SLOT: slot,
       SPECOVO_CLI_PRESET: presetKey,
       SPECOVO_CLI_SESSION_ID: sessionId,
-      SPECOVO_ACTIVE_SPEC_ROOT: path.join(resolvedSpecWorktree, 'spec'),
+      SPECOVO_ACTIVE_SPEC_ROOT: resolvedSpecWorktree,
       ...(resolvedArtifactsDir ? { SPECOVO_PROOF_ARTIFACTS_DIR: resolvedArtifactsDir } : {}),
     },
   };

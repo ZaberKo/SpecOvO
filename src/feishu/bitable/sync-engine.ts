@@ -725,7 +725,7 @@ export class BitableSyncEngine {
           path.join(projectDir, "project.jsonc"),
           () => this.handleWatchedProjectConfigChange(projectId),
         );
-      } else if (name === "tasks") {
+      } else if (name === "state") {
         this.attachProjectTasksWatcher(homeDir, projectId, projectDir);
       }
     });
@@ -741,15 +741,15 @@ export class BitableSyncEngine {
     if (!this.watching) {
       return;
     }
-    const tasksDir = assertInsideDirectoryBoundary(
+    const stateDir = assertInsideDirectoryBoundary(
       homeDir,
-      path.join(projectDir, "tasks"),
+      path.join(projectDir, "state"),
     );
-    if (!fs.existsSync(tasksDir)) {
+    if (!fs.existsSync(stateDir)) {
       return;
     }
 
-    this.ensureWatcher(tasksDir, (_eventType, filename) => {
+    this.ensureWatcher(stateDir, (_eventType, filename) => {
       if (!filename) {
         return;
       }
@@ -762,8 +762,8 @@ export class BitableSyncEngine {
         return;
       }
       const taskFilePath = assertInsideDirectoryBoundary(
-        tasksDir,
-        path.join(tasksDir, name),
+        stateDir,
+        path.join(stateDir, name),
       );
       this.scheduleDebouncedFileSync(taskFilePath, () =>
         this.handleWatchedTaskFileChange(projectId, slug, taskFilePath),

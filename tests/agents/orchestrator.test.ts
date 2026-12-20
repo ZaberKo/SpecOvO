@@ -55,19 +55,19 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     );
 
     await fs.mkdir(targetRepoDir, { recursive: true });
-    await fs.mkdir(path.join(specWorktreeDir, 'spec', 'specs'), { recursive: true });
-    await fs.mkdir(path.join(specWorktreeDir, 'spec', 'changes', 'fix-export'), {
+    await fs.mkdir(path.join(specWorktreeDir, 'specs'), { recursive: true });
+    await fs.mkdir(path.join(specWorktreeDir, 'changes', 'fix-export'), {
       recursive: true,
     });
     await fs.mkdir(codeWorktreeDir, { recursive: true });
 
     await fs.writeFile(
-      path.join(specWorktreeDir, 'spec', 'OVERVIEW.md'),
+      path.join(specWorktreeDir, 'OVERVIEW.md'),
       '# Project Overview\n',
       'utf8',
     );
     await fs.writeFile(
-      path.join(specWorktreeDir, 'spec', 'CONSTITUTION.md'),
+      path.join(specWorktreeDir, 'CONSTITUTION.md'),
       '# Project Constitution\n',
       'utf8',
     );
@@ -172,7 +172,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       async provisionInitialWorkspace(projectId) {
         provisions.push(projectId);
         return {
-          specRepoPath: path.join(specovoHome, 'projects', projectId, 'spec-repo'),
+          specRepoPath: path.join(specovoHome, 'projects', projectId, 'spec'),
           specWorktreePath: specWorktreeDir,
           controlBaseToken: 'bascn_init_1',
           cloudDocsRootToken: 'fldcn_init_1',
@@ -372,7 +372,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(legacyProbes).toEqual([targetRepoDir]);
     expect(maintLegacy.interviewQuestionCount).toBe(1);
     const persistedGrill = await fs.readFile(
-      path.join(specWorktreeDir, 'spec', 'grill.md'),
+      path.join(specWorktreeDir, 'grill.md'),
       'utf8',
     );
     expect(persistedGrill).toContain('Bootstrap legacy repo');
@@ -551,17 +551,17 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     });
 
-    // Allowed write to spec/grill.md inside Spec worktree during pre_gate_1:
+    // Allowed write to grill.md inside Spec worktree during pre_gate_1:
     const allowedWrite = await env.writeFile(
-      path.join(specWorktreeDir, 'spec', 'grill.md'),
+      path.join(specWorktreeDir, 'grill.md'),
       '# Grill\n',
       BACKGROUND_CONTEXT,
     );
     expect(allowedWrite.ok).toBe(true);
 
-    // Blocked write to baseline spec/CONSTITUTION.md prior to post_gate_2_sync:
+    // Blocked write to baseline CONSTITUTION.md prior to post_gate_2_sync:
     const blockedBaselineWrite = await env.writeFile(
-      path.join(specWorktreeDir, 'spec', 'CONSTITUTION.md'),
+      path.join(specWorktreeDir, 'CONSTITUTION.md'),
       'tampered',
       BACKGROUND_CONTEXT,
     );

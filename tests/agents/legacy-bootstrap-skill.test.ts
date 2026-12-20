@@ -205,7 +205,7 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
       fauxAssistantMessage(
         [
           fauxToolCall('write', {
-            path: 'spec/grill.md',
+            path: 'grill.md',
             content: [
               '## Seed Intent',
               'Bootstrap Spec-as-Source baseline for legacy-ledger.',
@@ -219,7 +219,7 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
             ].join('\n'),
           }),
           fauxToolCall('write', {
-            path: `spec/changes/${INITIALIZATION_TASK_SLUG}/proposal.md`,
+            path: `changes/${INITIALIZATION_TASK_SLUG}/proposal.md`,
             content: [
               '# Change Proposal: Initialize Baseline Spec for legacy-ledger',
               '',
@@ -257,7 +257,7 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
             ].join('\n'),
           }),
           fauxToolCall('write', {
-            path: `spec/changes/${INITIALIZATION_TASK_SLUG}/specs/ledger/posting.md`,
+            path: `changes/${INITIALIZATION_TASK_SLUG}/specs/ledger/posting.md`,
             content: [
               '# Ledger Posting',
               '',
@@ -276,7 +276,7 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
             ].join('\n'),
           }),
           fauxToolCall('write', {
-            path: `spec/changes/${INITIALIZATION_TASK_SLUG}/tasks.md`,
+            path: `changes/${INITIALIZATION_TASK_SLUG}/tasks.md`,
             content: '- [x] 1.1 Capture baseline capability specification (`ledger/posting.md`)\n',
           }),
           fauxToolCall('submit_gate1_review', {
@@ -373,7 +373,7 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
       expect(sb.store.readProjectConfig('builtin-legacy-proj').initialized).toBe(true);
       const specRepoPath = runtime.worktreeManager.getSpecRepoPath('builtin-legacy-proj');
       const livingSpec = await fs.readFile(
-        path.join(specRepoPath, 'spec', 'specs', 'ledger', 'posting.md'),
+        path.join(specRepoPath, 'specs', 'ledger', 'posting.md'),
         'utf8',
       );
       expect(livingSpec).toContain('Integer-Cent Posting Amounts');

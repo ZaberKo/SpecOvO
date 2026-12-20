@@ -135,8 +135,30 @@ function parseProposalCapabilities(proposalMarkdown: string): {
   return { isNone: false, paths: [...paths].sort() };
 }
 
+async function resolveActiveSpecRoot(specWorktreePath: string): Promise<string> {
+  const resolved = path.resolve(specWorktreePath);
+  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
+    try {
+      await fs.access(path.join(resolved, marker));
+      return resolved;
+    } catch {
+      // Check next marker.
+    }
+  }
+  const nested = path.join(resolved, 'spec');
+  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
+    try {
+      await fs.access(path.join(nested, marker));
+      return nested;
+    } catch {
+      // Check next marker.
+    }
+  }
+  return resolved;
+}
+
 /**
- * Computes a combined SHA-256 hex digest across `<specWorktree>/spec/changes/<slug>/{proposal.md, specs/**, tasks.md}`
+ * Computes a combined SHA-256 hex digest across `<specWorktree>/changes/<slug>/{proposal.md, specs/**, tasks.md}`
  * (or `undefined` when `proposal.md` is absent) to detect whether a turn authored or revised any change-package artifact.
  */
 export async function readProposalDigest(
@@ -144,7 +166,7 @@ export async function readProposalDigest(
   slug: string,
 ): Promise<string | undefined> {
   const safeSlug = assertSafeSegment(slug, 'slug');
-  const specRoot = path.join(path.resolve(specWorktreePath), 'spec');
+  const specRoot = await resolveActiveSpecRoot(specWorktreePath);
   const changesDir = path.join(specRoot, 'changes');
   const changeDir = assertWithinDirectoryBoundary(changesDir, path.join(changesDir, safeSlug));
   const proposal = await readTextIfPresent(path.join(changeDir, 'proposal.md'));
@@ -181,7 +203,7 @@ export async function inspectGate1PackageReadiness(
   slug: string,
 ): Promise<Gate1PackageReadiness> {
   const safeSlug = assertSafeSegment(slug, 'slug');
-  const specRoot = path.join(path.resolve(specWorktreePath), 'spec');
+  const specRoot = await resolveActiveSpecRoot(specWorktreePath);
   const changesDir = path.join(specRoot, 'changes');
   const changeDir = assertWithinDirectoryBoundary(changesDir, path.join(changesDir, safeSlug));
 
@@ -336,7 +358,7 @@ export async function archiveConvergedRootGrillToChange(
   slug: string,
 ): Promise<boolean> {
   const safeSlug = assertSafeSegment(slug, 'slug');
-  const specRoot = path.join(path.resolve(specWorktreePath), 'spec');
+  const specRoot = await resolveActiveSpecRoot(specWorktreePath);
   const rootGrillPath = path.join(specRoot, 'grill.md');
   const rootGrill = await readTextIfPresent(rootGrillPath);
   if (rootGrill === undefined || hasUnresolvedOpenFrontier(rootGrill)) {

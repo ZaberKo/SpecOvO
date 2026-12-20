@@ -14,6 +14,7 @@ import {
   type SandboxedBashRequest,
   type TaskAgentState,
 } from '../../src/agents/index.js';
+import { runGit } from '../../src/execution/index.js';
 
 describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero-Bypass Spec Lock', () => {
   let tempRoot: string;
@@ -74,46 +75,55 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
       'code',
     );
 
-    await fs.mkdir(path.join(specWorktreeDir, 'spec', 'specs', 'export'), { recursive: true });
-    await fs.mkdir(path.join(specWorktreeDir, 'spec', 'changes', 'archive', '2026-12-01-old'), {
+    await fs.mkdir(path.join(specWorktreeDir, 'specs', 'export'), { recursive: true });
+    await fs.mkdir(path.join(specWorktreeDir, 'changes', 'archive', '2026-12-01-old'), {
       recursive: true,
     });
     await fs.mkdir(
-      path.join(specWorktreeDir, 'spec', 'changes', 'add-export', 'specs', 'export'),
+      path.join(specWorktreeDir, 'changes', 'add-export', 'specs', 'export'),
       { recursive: true },
     );
     await fs.mkdir(codeWorktreeDir, { recursive: true });
 
     await fs.writeFile(
-      path.join(specWorktreeDir, 'spec', 'OVERVIEW.md'),
+      path.join(specWorktreeDir, 'OVERVIEW.md'),
       '# Overview\n',
       'utf8',
     );
     await fs.writeFile(
-      path.join(specWorktreeDir, 'spec', 'CONSTITUTION.md'),
+      path.join(specWorktreeDir, 'CONSTITUTION.md'),
       '# Constitution\n',
       'utf8',
     );
     await fs.writeFile(
-      path.join(specWorktreeDir, 'spec', 'specs', 'export', 'csv.md'),
+      path.join(specWorktreeDir, 'specs', 'export', 'csv.md'),
       '# CSV Spec\n',
       'utf8',
     );
+    await runGit(specWorktreeDir, ['init', '--initial-branch=develop']);
+    await runGit(specWorktreeDir, ['config', 'user.email', 'test@specovo.local']);
+    await runGit(specWorktreeDir, ['config', 'user.name', 'SpecOvO Test']);
+    await runGit(specWorktreeDir, ['add', 'OVERVIEW.md', 'CONSTITUTION.md', 'specs']);
+    await runGit(specWorktreeDir, ['commit', '-m', 'Baseline spec on develop']);
+    await runGit(specWorktreeDir, ['checkout', '-b', 'specovo/spec/add-export']);
+
     await fs.writeFile(
-      path.join(specWorktreeDir, 'spec', 'changes', 'add-export', 'proposal.md'),
+      path.join(specWorktreeDir, 'changes', 'add-export', 'proposal.md'),
       '# Proposal: Add Export\n',
       'utf8',
     );
     await fs.writeFile(
-      path.join(specWorktreeDir, 'spec', 'changes', 'add-export', 'specs', 'export', 'csv.md'),
+      path.join(specWorktreeDir, 'changes', 'add-export', 'specs', 'export', 'csv.md'),
       '## ADDED Requirements\n### CSV Export\nSHALL export rows.\n',
       'utf8',
     );
     await fs.writeFile(
-      path.join(specWorktreeDir, 'spec', 'changes', 'add-export', 'tasks.md'),
+      path.join(specWorktreeDir, 'changes', 'add-export', 'tasks.md'),
       '- [ ] 1.1 Implement CSV export\n',
       'utf8',
     );
+    await runGit(specWorktreeDir, ['add', 'changes/add-export']);
+    await runGit(specWorktreeDir, ['commit', '-m', 'plan(add-export): draft change package']);
 
     projectConfig = {
       id: 'proj-beta',
@@ -269,7 +279,7 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
         if (req.env?.SPECOVO_CLI_SLOT === 'coder') {
           // Coder is allowed to check off tasks.md `- [ ]` -> `- [x]` during post_gate_1!
           await fs.writeFile(
-            path.join(specWorktreeDir, 'spec', 'changes', 'add-export', 'tasks.md'),
+            path.join(specWorktreeDir, 'changes', 'add-export', 'tasks.md'),
             '- [x] 1.1 Implement CSV export\n',
             'utf8',
           );
@@ -405,7 +415,7 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
       heartbeatIntervalMs: 0,
       bashExecutor: async () => {
         await fs.appendFile(
-          path.join(specWorktreeDir, 'spec', 'CONSTITUTION.md'),
+          path.join(specWorktreeDir, 'CONSTITUTION.md'),
           '\n- Unauthorized constitution edit\n',
           'utf8',
         );

@@ -307,7 +307,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
 
       const specRepoPath = runtime.worktreeManager.getSpecRepoPath('export-svc');
       const livingCsvSpec = await fs.readFile(
-        path.join(specRepoPath, 'spec', 'specs', 'export', 'csv.md'),
+        path.join(specRepoPath, 'specs', 'export', 'csv.md'),
         'utf8',
       );
       expect(livingCsvSpec).toContain('wrap string fields containing commas in double quotes');
@@ -640,7 +640,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         if (st.stdout.trim().length > 0) {
           await runGit(codeWorktreePath, ['commit', '-m', `Coder pass ${round}`]);
         }
-        const tasksFile = path.join(specWorktreePath, 'spec', 'changes', slug, 'tasks.md');
+        const tasksFile = path.join(specWorktreePath, 'changes', slug, 'tasks.md');
         const raw = await fs.readFile(tasksFile, 'utf8');
         await fs.writeFile(tasksFile, raw.replace(/^-\s*\[\s\]\s+/gm, '- [x] '), 'utf8');
       },
@@ -698,7 +698,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       });
 
       const specPath = path.join(changeDir, 'specs', 'orders', 'pagination.md');
-      const constitutionPath = path.join(task.specWorktreePath!, 'spec', 'CONSTITUTION.md');
+      const constitutionPath = path.join(task.specWorktreePath!, 'CONSTITUTION.md');
       const specBeforeGate1 = await fs.readFile(specPath, 'utf8');
       const constitutionBefore = await fs.readFile(constitutionPath, 'utf8');
 
@@ -862,7 +862,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
           reconciliationCoderInvoked = true;
           // Verify Spec-first invariant: Task A's synced living spec is ALREADY present in Task B's Spec worktree!
           const syncedOverview = await fs.readFile(
-            path.join(specWorktreePath, 'spec', 'OVERVIEW.md'),
+            path.join(specWorktreePath, 'OVERVIEW.md'),
             'utf8',
           );
           expect(syncedOverview).toContain('export/bom.md');
@@ -910,7 +910,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
 
         await runGit(codeWorktreePath, ['add', '-A']);
         await runGit(codeWorktreePath, ['commit', '-m', `Implement ${slug}`]);
-        const tasksFile = path.join(specWorktreePath, 'spec', 'changes', slug, 'tasks.md');
+        const tasksFile = path.join(specWorktreePath, 'changes', slug, 'tasks.md');
         const raw = await fs.readFile(tasksFile, 'utf8');
         await fs.writeFile(tasksFile, raw.replace(/^-\s*\[\s\]\s+/gm, '- [x] '), 'utf8');
       },

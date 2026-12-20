@@ -97,7 +97,7 @@ describe('specovo doctor', () => {
 
     // Repair the project and corrupt one task file against the TypeBox schema instead.
     seeded.store.writeProjectConfig(buildProjectConfig(seeded.repo));
-    fs.mkdirSync(seeded.store.paths.tasksDir(PROJECT_ID), { recursive: true });
+    fs.mkdirSync(seeded.store.paths.stateDir(PROJECT_ID), { recursive: true });
     fs.writeFileSync(
       seeded.store.paths.taskStatePath(PROJECT_ID, 'bad-task'),
       JSON.stringify({ slug: 'bad-task', projectId: PROJECT_ID, stage: 'not-a-stage' }),

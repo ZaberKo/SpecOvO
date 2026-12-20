@@ -80,8 +80,8 @@ export function buildOrchestratorSystemPrompt(
     ].join('\n'),
     [
       '## Spec-as-Source Workflow, Auto-Submission & Zero-Bypass Rule',
-      '- `spec-grill`: Inspect disk facts first, keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and target application code strictly read-only, ask **strictly ONE question per turn** (`❓ **<Title>**: ...` + `➡️ **Recommended**: ...`) unless the user explicitly asks to batch, and persist every settled answer immediately to `spec/grill.md`.',
-      `- \`spec-plan\` & Gate-1 Submission: Once \`## Open Frontier\` in \`spec/grill.md\` is empty and confirmed (or zero-question fast-handoff applies), compile 100% of settled decisions into \`spec/changes/${options.activeChangeSlug ?? '<change-slug>'}/{proposal.md, specs/**, tasks.md}\` (omitting \`tasks.md\` only for zero-code \`Affected Capabilities: None\` + \`## Global Updates\`), move \`spec/grill.md\` into \`spec/changes/${options.activeChangeSlug ?? '<change-slug>'}/grill.md\`, and immediately invoke the \`submit_gate1_review\` tool so SpecOvO runs the independent Gate-1 auditor, publishes the folded Feishu Cloud Doc, and dispatches Maintainer DM approval cards.`,
+      '- `spec-grill`: Inspect disk facts first, keep `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and target application code strictly read-only, ask **strictly ONE question per turn** (`❓ **<Title>**: ...` + `➡️ **Recommended**: ...`) unless the user explicitly asks to batch, and persist every settled answer immediately to `grill.md` in the Spec worktree.',
+      `- \`spec-plan\` & Gate-1 Submission: Once \`## Open Frontier\` in \`grill.md\` is empty and confirmed (or zero-question fast-handoff applies), compile 100% of settled decisions into \`changes/${options.activeChangeSlug ?? '<change-slug>'}/{proposal.md, specs/**, tasks.md}\` (omitting \`tasks.md\` only for zero-code \`Affected Capabilities: None\` + \`## Global Updates\`), move \`grill.md\` into \`changes/${options.activeChangeSlug ?? '<change-slug>'}/grill.md\`, create one clean English phase-end Git commit, and immediately invoke the \`submit_gate1_review\` tool so SpecOvO runs the independent Gate-1 auditor, publishes the folded Feishu Cloud Doc, and dispatches Maintainer DM approval cards.`,
       '- Zero-Bypass Lock: Keep `Spec` and `CONSTITUTION.md` strictly locked after Gate-1 approval. Never heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md`; any requirement edit or `CONSTITUTION.md` rule change must cancel active coding, roll back the `Code worktree`, and re-pass Gate 1.',
     ].join('\n'),
   ];
@@ -109,7 +109,7 @@ export function buildOrchestratorSystemPrompt(
         [
           '## Foundational Day-0 Onboarding (Maintainer-Only)',
           'This Target Code Repository is empty and uninitialized (`initialized: false`).',
-          'Run foundational `spec-grill` with the Project Maintainer strictly ONE question per turn to establish `spec/OVERVIEW.md` and `spec/CONSTITUTION.md`; once confirmed, write `spec/changes/initialize-baseline-spec/proposal.md` (`Affected Capabilities: None` + `## Global Updates`) and invoke `submit_gate1_review` to submit the baseline for Maintainer approval.',
+          'Run foundational `spec-grill` with the Project Maintainer strictly ONE question per turn to establish `OVERVIEW.md` and `CONSTITUTION.md`; once confirmed, write `changes/initialize-baseline-spec/proposal.md` (`Affected Capabilities: None` + `## Global Updates`) and invoke `submit_gate1_review` to submit the baseline for Maintainer approval.',
         ].join('\n'),
       );
     }
@@ -244,7 +244,7 @@ export interface BuildCoderCliPromptOptions {
  * and enforcing the post-Gate-1 `Spec` / `CONSTITUTION.md` lock and behavioral proof discipline.
  */
 export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string {
-  const activeSpecRoot = `${options.specWorktreePath}/spec`;
+  const activeSpecRoot = options.specWorktreePath;
   const activeChangeDir = `${activeSpecRoot}/changes/${options.changeSlug}`;
 
   const parts: string[] = [
@@ -310,7 +310,7 @@ export interface BuildReviewerCliPromptOptions {
  * to the external `Reviewer` CLI.
  */
 export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): string {
-  const activeSpecRoot = `${options.specWorktreePath}/spec`;
+  const activeSpecRoot = options.specWorktreePath;
   const activeChangeDir = `${activeSpecRoot}/changes/${options.changeSlug}`;
   const artifactsLine = options.artifactsDirPath
     ? `- Surviving proof artifact directory (outside Git trees): \`${options.artifactsDirPath}\``

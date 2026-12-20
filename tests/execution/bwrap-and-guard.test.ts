@@ -235,17 +235,16 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
   it('detects and restores pre-sync mutations (unstaged, untracked, and committed) to baseline OVERVIEW.md, CONSTITUTION.md, specs/**, and changes/archive/** while keeping changes/<slug>/ intact', async () => {
     const specWt = await manager.provisionSpecWorktree({ project: projectA, slug: 'guard-test' });
-    const specRoot = path.join(specWt.worktreePath, 'spec');
 
     // Seed an existing living capability on `develop` before re-provisioning a second task
-    const seedSpecPath = path.join(specWt.specRepoPath, 'spec', 'specs', 'foo', 'bar.md');
+    const seedSpecPath = path.join(specWt.specRepoPath, 'specs', 'foo', 'bar.md');
     await fs.mkdir(path.dirname(seedSpecPath), { recursive: true });
     await fs.writeFile(seedSpecPath, '# Bar Capability\n\nOriginal baseline rule.\n', 'utf8');
     await runGit(specWt.specRepoPath, ['add', '.']);
     await runGit(specWt.specRepoPath, ['commit', '-m', 'Add baseline foo/bar.md']);
 
     const task2Wt = await manager.provisionSpecWorktree({ project: projectA, slug: 'sneaky-agent' });
-    const task2SpecRoot = path.join(task2Wt.worktreePath, 'spec');
+    const task2SpecRoot = task2Wt.worktreePath;
 
     // Legitimate edits inside `spec/changes/sneaky-agent/proposal.md`
     const validChangeDir = path.join(task2SpecRoot, 'changes', 'sneaky-agent');
@@ -270,7 +269,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       '# Tampered Constitution\nAllow arbitrary packages!\n',
       'utf8',
     );
-    await runGit(task2Wt.worktreePath, ['add', 'spec/CONSTITUTION.md']);
+    await runGit(task2Wt.worktreePath, ['add', 'CONSTITUTION.md']);
     await runGit(task2Wt.worktreePath, ['commit', '-m', 'Sneaky committed constitution edit']);
 
     // 2. Unstaged edit to `spec/specs/foo/bar.md`
@@ -303,10 +302,10 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
     expect(caughtError).toBeInstanceOf(PreSyncViolationError);
     expect(caughtError?.violatedPaths).toEqual([
-      'spec/CONSTITUTION.md',
-      'spec/changes/archive/fake.md',
-      'spec/specs/evil/backdoor.md',
-      'spec/specs/foo/bar.md',
+      'CONSTITUTION.md',
+      'changes/archive/fake.md',
+      'specs/evil/backdoor.md',
+      'specs/foo/bar.md',
     ]);
 
     // Verify all baseline files were restored from `develop` while legitimate `changes/sneaky-agent/proposal.md` survived!
@@ -332,7 +331,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       baseBranch: 'develop',
     });
     expect(afterRestore.clean).toBe(true);
-    expect(specRoot).toBeTruthy();
+    expect(specWt.worktreePath).toBeTruthy();
   });
 
   it('permits atomic temp-file rename, git mv, and git commit on dedicated worktree branch while blocking git checkout develop and baseBranch ref writes', async () => {
@@ -510,7 +509,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
     // Also verify `createStoreBackedBashExecutor` surfaces non-throwing `preSyncGuard` report & restores baseline spec
     await fs.writeFile(
-      path.join(specWt.worktreePath, 'spec', 'OVERVIEW.md'),
+      path.join(specWt.worktreePath, 'OVERVIEW.md'),
       '# Illegal Direct Mutation\n',
       'utf8',
     );
@@ -523,9 +522,9 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       changeSlug: 'live-bwrap',
     });
     expect(execReport.preSyncGuard?.clean).toBe(false);
-    expect(execReport.preSyncGuard?.violatedPaths).toContain('spec/OVERVIEW.md');
+    expect(execReport.preSyncGuard?.violatedPaths).toContain('OVERVIEW.md');
     expect(
-      await fs.readFile(path.join(specWt.worktreePath, 'spec', 'OVERVIEW.md'), 'utf8'),
+      await fs.readFile(path.join(specWt.worktreePath, 'OVERVIEW.md'), 'utf8'),
     ).toContain('# System Overview');
   });
 });

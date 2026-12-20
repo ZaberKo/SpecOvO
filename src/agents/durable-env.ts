@@ -49,6 +49,10 @@ export interface SandboxedEnvPolicy {
 }
 
 const IMMUTABLE_PRE_SYNC_SPEC_SUBPATHS = [
+  'OVERVIEW.md',
+  'CONSTITUTION.md',
+  'specs',
+  path.join('changes', 'archive'),
   path.join('spec', 'OVERVIEW.md'),
   path.join('spec', 'CONSTITUTION.md'),
   path.join('spec', 'specs'),

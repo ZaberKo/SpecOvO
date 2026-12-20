@@ -185,6 +185,7 @@ export class SpecovoStore {
   public initializeSync(initialConfig?: GlobalConfig): GlobalConfig {
     fs.mkdirSync(this.paths.homeDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.schemasDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.paths.skillsDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.projectsDir, { recursive: true, mode: 0o700 });
 
     emitJsonSchemasSync(this.paths);
@@ -209,6 +210,7 @@ export class SpecovoStore {
   public async initialize(initialConfig?: GlobalConfig): Promise<GlobalConfig> {
     await fsp.mkdir(this.paths.homeDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.schemasDir, { recursive: true, mode: 0o700 });
+    await fsp.mkdir(this.paths.skillsDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.projectsDir, { recursive: true, mode: 0o700 });
 
     await emitJsonSchemas(this.paths);
@@ -577,7 +579,7 @@ export class SpecovoStore {
   }
 
   public listTaskSlugs(projectId: string): string[] {
-    const dir = this.paths.tasksDir(projectId);
+    const dir = this.paths.stateDir(projectId);
     if (!fs.existsSync(dir)) {
       return [];
     }

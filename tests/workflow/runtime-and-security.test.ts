@@ -601,7 +601,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       // Thread 1, Turn 1: writes converged grill.md + proposal.md + delta spec, omits tasks.md, and calls submit_gate1_review
       fauxAssistantMessage([
         fauxToolCall('write', {
-          path: 'spec/grill.md',
+          path: 'grill.md',
           content: [
             '## Seed Intent',
             'Add CSV webhook export.',
@@ -615,7 +615,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
           ].join('\n'),
         }),
         fauxToolCall('write', {
-          path: `spec/changes/${slug1}/proposal.md`,
+          path: `changes/${slug1}/proposal.md`,
           content: [
             '# Change Proposal: Add CSV Webhook Export',
             '',
@@ -631,7 +631,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
           ].join('\n'),
         }),
         fauxToolCall('write', {
-          path: `spec/changes/${slug1}/specs/webhooks/export.md`,
+          path: `changes/${slug1}/specs/webhooks/export.md`,
           content: [
             '# Webhook CSV Export',
             '',
@@ -650,7 +650,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       // Thread 1, Turn 1 continuation after tool reports missing tasks.md -> writes tasks.md and resubmits!
       fauxAssistantMessage([
         fauxToolCall('write', {
-          path: `spec/changes/${slug1}/tasks.md`,
+          path: `changes/${slug1}/tasks.md`,
           content: '- [ ] 1.1 Implement UTF-8 CSV webhook formatter\n',
         }),
         fauxToolCall('submit_gate1_review', { summary: 'Add UTF-8 CSV webhook export.' }),
@@ -661,7 +661,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       // Thread 2, Turn 1: writes complete valid change package via `write` tools and replies with 0 questions WITHOUT calling submit_gate1_review
       fauxAssistantMessage([
         fauxToolCall('write', {
-          path: `spec/changes/${slug2}/proposal.md`,
+          path: `changes/${slug2}/proposal.md`,
           content: [
             '# Change Proposal: Add Audit Timestamp Column',
             '',
@@ -677,7 +677,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
           ].join('\n'),
         }),
         fauxToolCall('write', {
-          path: `spec/changes/${slug2}/specs/audit/timestamps.md`,
+          path: `changes/${slug2}/specs/audit/timestamps.md`,
           content: [
             '# Audit Timestamps',
             '',
@@ -692,7 +692,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
           ].join('\n'),
         }),
         fauxToolCall('write', {
-          path: `spec/changes/${slug2}/tasks.md`,
+          path: `changes/${slug2}/tasks.md`,
           content: '- [ ] 1.1 Append ISO-8601 UTC timestamp column\n',
         }),
       ], { stopReason: 'toolUse' }),
@@ -731,10 +731,10 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       expect(task1.stage).toBe('plan_review');
       expect(task1.gate1DocToken).toBeTruthy();
       expect(task1.approvalState.gate1?.dmCardMessageIds?.ou_maint_live).toBeTruthy();
-      // Converged `spec/grill.md` was moved into `spec/changes/<slug1>/grill.md`
-      await expect(fs.access(path.join(task1.specWorktreePath!, 'spec', 'grill.md'))).rejects.toThrow();
+      // Converged `grill.md` was moved into `changes/<slug1>/grill.md`
+      await expect(fs.access(path.join(task1.specWorktreePath!, 'grill.md'))).rejects.toThrow();
       const archivedGrill = await fs.readFile(
-        path.join(task1.specWorktreePath!, 'spec', 'changes', slug1, 'grill.md'),
+        path.join(task1.specWorktreePath!, 'changes', slug1, 'grill.md'),
         'utf8',
       );
       expect(archivedGrill).toContain('Add CSV webhook export.');

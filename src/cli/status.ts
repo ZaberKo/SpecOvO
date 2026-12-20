@@ -112,7 +112,7 @@ function worktreeStatus(worktreePath: string | undefined): WorktreeStatus | unde
 }
 
 function collectTaskFiles(store: SpecovoStore, projectId: string): string[] {
-  const dir = store.paths.tasksDir(projectId);
+  const dir = store.paths.stateDir(projectId);
   if (!fs.existsSync(dir)) {
     return [];
   }
