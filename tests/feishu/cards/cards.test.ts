@@ -318,7 +318,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         client: mock.client,
         replyToMessageId: "om_thread_root",
         getMaintainers: () => ["ou_maintainer_1"],
-        onPauseAndRevise: onPauseSpy,
         onAbandonAndClose: onAbandonSpy,
         now: () => currentTimeMs,
         initialState: {
@@ -338,8 +337,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mock.threadReplies).toHaveLength(1);
       expect(controller.isHeartbeatRunning()).toBe(true);
 
-      // Verify compact ~3-line primary body + collapsed `tasks.md` checklist
+      // Verify compact ~3-line primary body + collapsed `tasks.md` checklist + zero Pause button
       const initialCard = mock.createdCards.get(cardId)!;
+      expect(JSON.stringify(initialCard)).not.toContain("Pause & Revise Requirement");
       const summaryEl = initialCard.body.elements[0];
       expect(summaryEl?.tag).toBe("markdown");
       if (summaryEl?.tag === "markdown") {
@@ -364,14 +364,14 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const fourMinCard = mock.updatedCards.get(cardId)!.at(-1)!;
       expect(JSON.stringify(fourMinCard)).toContain("Elapsed: 4m 00s");
 
-      // WHEN an unrelated group member (neither requester nor Maintainer) clicks `[ Pause & Revise Requirement ]`
+      // WHEN an unrelated group member (neither requester nor Maintainer) clicks `[ Abandon & Close ]`
       const unauthorizedRes = await controller.handleCardAction({
         operator: { open_id: "ou_unrelated_member" },
         action: {
           value: {
             projectId: "order-svc",
             taskSlug: "add-export",
-            action: PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE,
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
           },
         },
       });
@@ -379,24 +379,24 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       // THEN click is rejected with permission notice and Coder keeps running!
       expect(unauthorizedRes.toast?.type).toBe("error");
       expect(unauthorizedRes.toast?.content).toMatch(/Permission denied/);
-      expect(onPauseSpy).not.toHaveBeenCalled();
+      expect(onAbandonSpy).not.toHaveBeenCalled();
       expect(controller.getState().stage).toBe("coding");
       expect(controller.isHeartbeatRunning()).toBe(true);
 
-      // WHEN the authorized requester clicks `[ Pause & Revise Requirement ]`
-      const authorizedPause = await controller.handleCardAction({
+      // WHEN the authorized requester clicks `[ Abandon & Close ]`
+      const authorizedAbandon = await controller.handleCardAction({
         operator: { open_id: "ou_requester" },
         action: {
           value: {
             projectId: "order-svc",
             taskSlug: "add-export",
-            action: PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE,
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
           },
         },
       });
-      expect(authorizedPause.toast?.type).toBe("info");
-      expect(onPauseSpy).toHaveBeenCalledOnce();
-      expect(controller.getState().stage).toBe("paused");
+      expect(authorizedAbandon.toast?.type).toBe("info");
+      expect(onAbandonSpy).toHaveBeenCalledOnce();
+      expect(controller.getState().stage).toBe("abandoned");
       expect(controller.isHeartbeatRunning()).toBe(false);
 
       controller.dispose();

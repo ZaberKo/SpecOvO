@@ -306,7 +306,6 @@ describe('SpecovoDaemon', () => {
       listRecentBotInvocations: () => [],
     };
     const worktreePort: WorktreeLifecyclePort = {
-      rollbackCodeWorktree: async () => undefined,
       provisionInitialWorkspace: async () => {
         throw new Error('not used');
       },

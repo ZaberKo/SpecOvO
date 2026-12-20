@@ -235,7 +235,7 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       validateWithSchema(ProjectConfigSchema, validProject, 'ProjectConfig').baseBranch,
     ).toBe('develop');
 
-    expect(TASK_STAGES).toHaveLength(12);
+    expect(TASK_STAGES).toHaveLength(11);
     for (const stage of TASK_STAGES) {
       const taskCandidate: TaskState = {
         slug: 'add-csv-export',

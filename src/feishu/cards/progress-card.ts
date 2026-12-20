@@ -16,7 +16,6 @@ import {
 
 export const PROGRESS_CARD_ACTIONS = {
   REMIND_MAINTAINER: "progress.remind_maintainer",
-  PAUSE_AND_REVISE: "progress.pause_and_revise",
   ABANDON_AND_CLOSE: "progress.abandon_and_close",
   RETRY: "progress.retry",
 } as const;
@@ -141,12 +140,6 @@ function stagePresentation(stage: TaskLifecycleStage): {
         badge: "Merged",
         template: "green",
         defaultStatus: "Specification synced and changes merged cleanly into base branches",
-      };
-    case "paused":
-      return {
-        badge: "Paused for Requirement Revision",
-        template: "grey",
-        defaultStatus: "CLI execution halted and Code worktree rolled back; reply here to revise Spec",
       };
     case "abandoned":
       return {
@@ -365,20 +358,6 @@ function buildStageButtons(state: ThreadProgressCardState): CardKitV2Button[] {
     });
   }
 
-  if (state.stage !== "paused") {
-    buttons.push({
-      tag: "button",
-      element_id: "btn_pause_revise",
-      type: "default",
-      size: "small",
-      text: { tag: "plain_text", content: "Pause & Revise Requirement" },
-      value: {
-        ...basePayload,
-        action: PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE,
-      },
-    });
-  }
-
   buttons.push({
     tag: "button",
     element_id: "btn_abandon_close",
@@ -390,7 +369,7 @@ function buildStageButtons(state: ThreadProgressCardState): CardKitV2Button[] {
       text: {
         tag: "plain_text",
         content:
-          "This permanently closes the current change and cleans up active worktrees without merging. To adjust requirements instead, choose Pause & Revise Requirement.",
+          "This permanently closes the current change and cleans up active worktrees without merging.",
       },
     },
     value: {
@@ -407,7 +386,6 @@ export interface ProgressCardControllerOptions {
   initialState: ThreadProgressCardState;
   replyToMessageId: string;
   getMaintainers: () => string[] | Promise<string[]>;
-  onPauseAndRevise?: (params: { operatorId: string; taskSlug: string }) => void | Promise<void>;
   onAbandonAndClose?: (params: { operatorId: string; taskSlug: string }) => void | Promise<void>;
   onRetry?: (params: {
     operatorId: string;
@@ -423,7 +401,7 @@ export interface ProgressCardControllerOptions {
  * Stateful lifecycle controller for a task thread's single in-place progress card.
  * - Maintains 1 CardKit 2.0 entity updated in-place (zero chat message spam during ~30s heartbeats).
  * - Sends new thread alert messages ONLY on Gate completion (`merged`) or blocking error (`blocked`).
- * - Enforces requester/`Maintainer` permissions on `[ Pause & Revise Requirement ]` & `[ Abandon & Close ]`,
+ * - Enforces requester/`Maintainer` permissions on `[ Abandon & Close ]`,
  *   `Maintainer`-only `[ Retry ]` (plus contextual in-thread text retry), and cooldown-throttled `[ Remind Maintainer ]`.
  */
 export class ThreadProgressCardController {
@@ -431,7 +409,6 @@ export class ThreadProgressCardController {
   private state: ThreadProgressCardState;
   private readonly replyToMessageId: string;
   private readonly getMaintainers: () => string[] | Promise<string[]>;
-  private readonly onPauseAndRevise?: ProgressCardControllerOptions["onPauseAndRevise"];
   private readonly onAbandonAndClose?: ProgressCardControllerOptions["onAbandonAndClose"];
   private readonly onRetry?: ProgressCardControllerOptions["onRetry"];
   private readonly heartbeatIntervalMs: number;
@@ -450,7 +427,6 @@ export class ThreadProgressCardController {
     this.state = { ...options.initialState };
     this.replyToMessageId = options.replyToMessageId;
     this.getMaintainers = options.getMaintainers;
-    this.onPauseAndRevise = options.onPauseAndRevise;
     this.onAbandonAndClose = options.onAbandonAndClose;
     this.onRetry = options.onRetry;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
@@ -671,45 +647,19 @@ export class ThreadProgressCardController {
       };
     }
 
-    if (
-      actionKind === PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE ||
-      actionKind === PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE
-    ) {
-      // Strict authorization: ONLY the task requester or a Project Maintainer may pause or abandon!
+    if (actionKind === PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE) {
+      // Strict authorization: ONLY the task requester or a Project Maintainer may abandon and close!
       if (!isRequester && !isMaintainer) {
         return {
           toast: {
             type: "error",
             content:
-              "Permission denied: Only the task requester or a Project Maintainer may pause or close this task.",
+              "Permission denied: Only the task requester or a Project Maintainer may abandon and close this task.",
           },
         };
       }
 
       this.stopHeartbeat();
-
-      if (actionKind === PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE) {
-        if (this.onPauseAndRevise) {
-          await this.onPauseAndRevise({
-            operatorId,
-            taskSlug: this.state.taskSlug,
-          });
-        }
-        this.state = {
-          ...this.state,
-          stage: "paused",
-          currentAction:
-            "Execution paused and Code worktree rolled back; reply in-thread to revise requirements",
-        };
-        const updated = await this.pushCardInPlace();
-        return {
-          toast: {
-            type: "info",
-            content: "Execution paused. Reply in-thread with your revised requirements.",
-          },
-          card: { type: "raw", data: updated },
-        };
-      }
 
       if (this.onAbandonAndClose) {
         await this.onAbandonAndClose({

@@ -30,7 +30,6 @@ export type TaskLifecycleStage =
   | 'outcome_review'
   | 'merging'
   | 'merged'
-  | 'paused'
   | 'abandoned'
   | 'reverted'
   | 'blocked';
@@ -44,6 +43,7 @@ export type AuditRecommendation = 'Recommend Accept' | 'Recommend Reject';
 export type AuditChecklistCategory =
   | 'global_update_or_dependency'
   | 'plan_ai_assumption'
+  | 'post_gate_1_spec_delta'
   | 'coding_implicit_decision'
   | 'not_verified_boundary';
 
@@ -53,6 +53,7 @@ export const AuditChecklistItemSchema = Type.Object(
     category: Type.Union([
       Type.Literal('global_update_or_dependency'),
       Type.Literal('plan_ai_assumption'),
+      Type.Literal('post_gate_1_spec_delta'),
       Type.Literal('coding_implicit_decision'),
       Type.Literal('not_verified_boundary'),
     ]),
@@ -292,7 +293,6 @@ export interface ProvisionedProjectWorkspace {
 }
 
 export interface WorktreeLifecyclePort {
-  rollbackCodeWorktree(projectId: string, changeSlug: string): Promise<void>;
   verifyBaselineSpecImmutable?(
     projectId: string,
     changeSlug: string,
@@ -411,9 +411,10 @@ export interface ProgressHeartbeatEvent {
   readonly timestamp: number;
 }
 
-export type Gate2RejectionKind =
-  | 'implementation_bug'
-  | 'requirement_or_constitution_change';
+export interface PostGate1SpecDeltaItem {
+  readonly filePath: string;
+  readonly summary: string;
+}
 
 export type AgentErrorCode =
   | 'INVALID_IDENTIFIER'

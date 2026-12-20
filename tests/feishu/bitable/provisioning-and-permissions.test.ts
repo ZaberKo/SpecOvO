@@ -344,7 +344,7 @@ describe("Phase 6.1: 3-Tier Feishu Base Provisioning & Dual-Lock Role Permission
     expect(maintProjCfgRule.tablePerm).toBe(2);
     expect(memProjCfgRule.tablePerm).toBe(1);
 
-    // Changes Flow Table: Member restricted to own-row `Pause / Cancel`
+    // Changes Flow Table: Member restricted to own-row `Abandon / Close`
     const memFlowRule = memberRole.tableRoles.find(
       (tr) => tr.tableName === CHANGES_FLOW_TABLE_NAME,
     )!;
@@ -352,7 +352,7 @@ describe("Phase 6.1: 3-Tier Feishu Base Provisioning & Dual-Lock Role Permission
       CHANGES_FLOW_FIELDS.requester,
     );
     expect(memFlowRule.recordRule?.conditions[0]?.matchCurrentUser).toBe(true);
-    expect(memFlowRule.fieldPerm?.[CHANGES_FLOW_FIELDS.pauseOrCancel]).toBe(2);
+    expect(memFlowRule.fieldPerm?.[CHANGES_FLOW_FIELDS.abandonOrClose]).toBe(2);
     expect(memFlowRule.fieldPerm?.[CHANGES_FLOW_FIELDS.approvalAction]).toBe(1);
     expect(memFlowRule.fieldPerm?.[CHANGES_FLOW_FIELDS.oneClickRevert]).toBe(1);
 
@@ -441,13 +441,13 @@ describe("Phase 6.1: 3-Tier Feishu Base Provisioning & Dual-Lock Role Permission
     );
     expect(notifications.at(-1)?.kind).toBe("permission_denied");
 
-    // 2. Regular Member Alice tries to pause Bob's row
+    // 2. Regular Member Alice tries to abandon Bob's row
     api.simulateUserUiEdit({
       appToken: orderBinding.appToken,
       tableId: orderBinding.changesFlowTableId,
       recordId: bobRec.recordId,
       fields: {
-        [CHANGES_FLOW_FIELDS.pauseOrCancel]: "Pause & Revise",
+        [CHANGES_FLOW_FIELDS.abandonOrClose]: "Abandon & Close",
       },
     });
     const crossRowRes = await engine.handleInboundEvent({
@@ -457,7 +457,7 @@ describe("Phase 6.1: 3-Tier Feishu Base Provisioning & Dual-Lock Role Permission
       recordId: bobRec.recordId,
       operatorId: "ou_member_alice",
       fields: {
-        [CHANGES_FLOW_FIELDS.pauseOrCancel]: "Pause & Revise",
+        [CHANGES_FLOW_FIELDS.abandonOrClose]: "Abandon & Close",
       },
     });
 
@@ -468,7 +468,7 @@ describe("Phase 6.1: 3-Tier Feishu Base Provisioning & Dual-Lock Role Permission
     const revertedBobRow = (
       await api.listRecords(orderBinding.appToken, orderBinding.changesFlowTableId)
     ).find((r) => r.recordId === bobRec.recordId)!;
-    expect(revertedBobRow.fields[CHANGES_FLOW_FIELDS.pauseOrCancel]).toBe("");
+    expect(revertedBobRow.fields[CHANGES_FLOW_FIELDS.abandonOrClose]).toBe("");
 
     // 3. Regular Member Alice tries to edit Project Config Table
     const projCfgRec = (
@@ -498,33 +498,33 @@ describe("Phase 6.1: 3-Tier Feishu Base Provisioning & Dual-Lock Role Permission
     expect(projCfgRes.status).toBe("rejected_permission");
     expect(store.readProjectConfig("order-svc").defaults.coder).toBe("cc");
 
-    // 4. Regular Member Bob pauses HIS OWN task row -> permitted!
+    // 4. Regular Member Bob abandons HIS OWN task row -> permitted!
     api.simulateUserUiEdit({
       appToken: orderBinding.appToken,
       tableId: orderBinding.changesFlowTableId,
       recordId: bobRec.recordId,
       fields: {
-        [CHANGES_FLOW_FIELDS.pauseOrCancel]: "Pause & Revise",
+        [CHANGES_FLOW_FIELDS.abandonOrClose]: "Abandon & Close",
       },
     });
-    const ownPauseRes = await engine.handleInboundEvent({
+    const ownAbandonRes = await engine.handleInboundEvent({
       action: "record_edited",
       appToken: orderBinding.appToken,
       tableId: orderBinding.changesFlowTableId,
       recordId: bobRec.recordId,
       operatorId: "ou_member_bob",
       fields: {
-        [CHANGES_FLOW_FIELDS.pauseOrCancel]: "Pause & Revise",
+        [CHANGES_FLOW_FIELDS.abandonOrClose]: "Abandon & Close",
       },
     });
-    expect(ownPauseRes.status).toBe("applied");
+    expect(ownAbandonRes.status).toBe("applied");
     expect(store.readTaskState("order-svc", "fix-tax-rounding").stage).toBe(
-      "paused",
+      "abandoned",
     );
     expect(lifecycleActions).toEqual([
       {
         slug: "fix-tax-rounding",
-        action: "pause_and_revise",
+        action: "abandon_and_close",
         operatorId: "ou_member_bob",
       },
     ]);

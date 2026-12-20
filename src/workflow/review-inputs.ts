@@ -105,6 +105,7 @@ function buildScenarioProofItem(
 const CATEGORY_MAP: Record<AuditChecklistItem['category'], FlaggedDecisionCategory> = {
   global_update_or_dependency: 'global_update',
   plan_ai_assumption: 'ai_assumption',
+  post_gate_1_spec_delta: 'global_update',
   coding_implicit_decision: 'implicit_coding_decision',
   not_verified_boundary: 'not_verified',
 };
@@ -191,6 +192,7 @@ export function buildGate2ReviewInput(params: {
   readonly verdict: PreApprovalAuditVerdict;
   readonly artifactsDirPath?: string;
   readonly revisionDeltas?: readonly RevisionDeltaEntry[];
+  readonly postGate1SpecDeltas?: readonly { readonly filePath: string; readonly summary: string }[];
 }): SinglePageReviewDocInput {
   const { reviewerReport, verdict } = params;
   const titleMatch = /^#\s+(?:Change Proposal:\s*)?(.+)$/m.exec(params.proposalMarkdown);
@@ -248,6 +250,20 @@ export function buildGate2ReviewInput(params: {
     });
   }
 
+  if (params.postGate1SpecDeltas && params.postGate1SpecDeltas.length > 0) {
+    params.postGate1SpecDeltas.forEach((specDelta, index) => {
+      items.push({
+        id: `gate2_post_gate1_spec_delta_${index + 1}`,
+        tier: 'yellow',
+        sourcePath: specDelta.filePath,
+        decisionHeadline: `Post-Gate-1 Spec revision requires confirmation (${specDelta.filePath}): ${specDelta.summary}`,
+        rationale: `Orchestrator updated ${specDelta.filePath} after initial Gate-1 approval (${specDelta.summary}).`,
+        verbatimContent: `${specDelta.filePath}: ${specDelta.summary}`,
+        ...touched,
+      });
+    });
+  }
+
   reviewerReport.implicitDecisions.forEach((decision, index) => {
     items.push({
       id: `gate2_implicit_decision_${index + 1}`,
@@ -292,6 +308,14 @@ export function buildGate2ReviewInput(params: {
     removedOrBreaking: [],
     ...(params.revisionDeltas && params.revisionDeltas.length > 0
       ? { revisionDeltas: [...params.revisionDeltas] }
+      : {}),
+    ...(params.postGate1SpecDeltas && params.postGate1SpecDeltas.length > 0
+      ? {
+          postGate1SpecDeltas: params.postGate1SpecDeltas.map((d) => ({
+            filePath: d.filePath,
+            summary: d.summary,
+          })),
+        }
       : {}),
     items,
   };

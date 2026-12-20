@@ -408,7 +408,7 @@ export class ProjectOnboardingWorkflow {
         : undefined;
       if (
         initTask?.specWorktreePath &&
-        (initTask.stage === 'initializing' || initTask.stage === 'intake' || initTask.stage === 'paused')
+        (initTask.stage === 'initializing' || initTask.stage === 'intake')
       ) {
         const proposalDigestAfter = await readProposalDigest(
           initTask.specWorktreePath,

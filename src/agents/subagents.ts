@@ -17,7 +17,7 @@ import {
   type ModelRef,
 } from '@earendil-works/pi-durable';
 import { createReadTool } from '@earendil-works/pi-durable/tools';
-import { Type, type Static } from 'typebox';
+import { Type } from 'typebox';
 import { Value } from 'typebox/value';
 import {
   SandboxedDurableExecutionEnv,
@@ -32,7 +32,7 @@ import {
   type AuditGateKind,
   type CodingImplicitDecision,
   type DurableConversationRef,
-  type Gate2RejectionKind,
+  type PostGate1SpecDeltaItem,
   type PreApprovalAuditVerdict,
   type PreSyncSpecGuardReport,
   type ReviewerRunReport,
@@ -236,6 +236,7 @@ export interface Gate2AuditInput {
   readonly reviewerReport: ReviewerRunReport;
   readonly preSyncGuard?: PreSyncSpecGuardReport;
   readonly specMutatedPostGate1?: readonly string[];
+  readonly postGate1SpecDeltas?: readonly PostGate1SpecDeltaItem[];
   readonly addedDependencies?: readonly string[];
   readonly packageJsonContent?: string | Readonly<Record<string, unknown>>;
 }
@@ -526,6 +527,18 @@ function inspectDeterministicArtifactFindings(artifacts: PreApprovalAuditArtifac
           });
         }
       }
+    }
+
+    if (artifacts.postGate1SpecDeltas && artifacts.postGate1SpecDeltas.length > 0) {
+      artifacts.postGate1SpecDeltas.forEach((delta, idx) => {
+        checklistItems.push({
+          id: `gate2-post-gate1-spec-delta-${idx + 1}`,
+          category: 'post_gate_1_spec_delta',
+          headline: `Confirm post-Gate-1 Spec revision in ${delta.filePath}: ${delta.summary}`,
+          rationale: `Orchestrator committed a Spec revision to ${delta.filePath} after initial Gate-1 approval (${delta.summary}).`,
+          sourcePath: delta.filePath,
+        });
+      });
     }
 
     artifacts.reviewerReport.implicitDecisions.forEach(
@@ -828,152 +841,6 @@ export async function runPreApprovalAuditorSubagent(
     } finally {
       options.signal?.removeEventListener('abort', onAbort);
     }
-  } finally {
-    await harness.close(BACKGROUND_CONTEXT);
-  }
-}
-
-export const Gate2RejectionTriageSchema = Type.Object(
-  {
-    kind: Type.Union([
-      Type.Literal('implementation_bug'),
-      Type.Literal('requirement_or_constitution_change'),
-    ]),
-    explicitlyMentionsGlobalRule: Type.Boolean(),
-    rationale: Type.String({ minLength: 1 }),
-  },
-  { additionalProperties: false },
-);
-
-export type Gate2RejectionTriage = Static<typeof Gate2RejectionTriageSchema>;
-
-export interface Gate2RejectionTriageSubagentOptions {
-  readonly changeSlug: string;
-  readonly rejectionFeedback: string;
-  readonly approvedProposalMarkdown?: string;
-  readonly approvedDeltaSpecs?: Readonly<Record<string, string>>;
-  readonly models: Models;
-  readonly model: ModelRef;
-  readonly signal?: AbortSignal;
-  readonly context?: Context;
-}
-
-/**
- * Classifies a Gate-2 rejection into `implementation_bug` vs.
- * `requirement_or_constitution_change` via a fresh-context `pi-durable` LLM tool call
- * (`classify_gate2_feedback`, validated by `TypeBox`) comparing the Maintainer's feedback
- * (in any language) against the locked Gate-1 approved `Spec` — zero natural-language keyword regexes.
- */
-export async function runGate2RejectionTriageSubagent(
-  options: Gate2RejectionTriageSubagentOptions,
-): Promise<Gate2RejectionTriage> {
-  const baseContext = options.context ?? BACKGROUND_CONTEXT;
-  const runContext = options.signal ? withAbortSignal(options.signal, baseContext) : baseContext;
-
-  let captured: Gate2RejectionTriage | undefined;
-
-  const classifyTool = defineTool({
-    name: 'classify_gate2_feedback',
-    description:
-      'Classify Gate-2 Maintainer feedback against the approved Spec into implementation_bug (fix code while keeping Spec locked) vs requirement_or_constitution_change (roll back Code worktree and re-enter Gate-1 Spec approval).',
-    parameters: Gate2RejectionTriageSchema,
-    replay: 'safe',
-    async execute(rawArgs) {
-      if (!Value.Check(Gate2RejectionTriageSchema, rawArgs)) {
-        throw new AgentRuntimeError(
-          'INVALID_AUDIT_VERDICT',
-          'Invalid Gate-2 rejection triage payload',
-        );
-      }
-      captured = rawArgs;
-      return {
-        output: [{ type: 'text', text: `Classified Gate-2 feedback as ${rawArgs.kind}.` }],
-        control: { terminate: true },
-      };
-    },
-  });
-
-  const registry = createRegistry();
-  registry.install(
-    defineExtension({
-      name: 'specovo-gate2-triage-subagent',
-      tools: [classifyTool],
-    }),
-  );
-
-  const harness = await Harness.open(
-    new MemoryStorage(),
-    {
-      models: options.models,
-      registry,
-    },
-    BACKGROUND_CONTEXT,
-  );
-
-  try {
-    const conversation = await harness.createConversation(
-      {
-        ownership: { kind: 'ownerless' },
-        agent: {
-          model: options.model,
-          maxTurns: 3,
-          instructions: [
-            'You are a stateless SpecOvO Gate-2 Feedback Triage Subagent.',
-            'Compare the Maintainer feedback (which may be written in Chinese, English, or mixed language) against the Gate-1 approved Spec and invoke `classify_gate2_feedback`:',
-            '- Choose `implementation_bug` when the feedback reports a defect, crash, missing edge-case check, or test failure against the ALREADY approved Spec requirements without changing the Spec rules.',
-            '- Choose `requirement_or_constitution_change` when the feedback adds, removes, or alters product behavior, API contracts, schema fields, dependencies, `OVERVIEW.md`, or `CONSTITUTION.md` rules (set `explicitlyMentionsGlobalRule: true` only when the feedback explicitly asks for a project-wide `CONSTITUTION.md` / `OVERVIEW.md` / `Global Updates` rule).',
-          ].join('\n'),
-        },
-      },
-      BACKGROUND_CONTEXT,
-    );
-
-    const deltaSummary = options.approvedDeltaSpecs
-      ? Object.entries(options.approvedDeltaSpecs)
-          .map(([relPath, content]) => `### specs/${relPath}\n${content}`)
-          .join('\n\n')
-      : '(not provided)';
-
-    const submission = await conversation.submit(
-      {
-        type: 'input',
-        content: [
-          `Triage Gate-2 feedback for change \`${options.changeSlug}\` and call \`classify_gate2_feedback\`:`,
-          `## Maintainer Gate-2 Feedback\n${options.rejectionFeedback}`,
-          `## Approved proposal.md\n${options.approvedProposalMarkdown ?? '(not provided)'}`,
-          `## Approved Delta Specs\n${deltaSummary}`,
-        ].join('\n\n'),
-      },
-      runContext,
-    );
-    const settled = await submission.wait(runContext);
-    if (!captured && settled.status === 'done' && settled.type === 'input') {
-      const entry = await conversation.commit(
-        (tx) => tx.entry(AssistantEntry, settled.answer),
-        BACKGROUND_CONTEXT,
-      );
-      const text = entry?.model?.[0] ? contentText(entry.model[0].content).trim() : '';
-      const fenced = /```json\s*([\s\S]*?)```/i.exec(text);
-      const rawJson = fenced ? fenced[1]!.trim() : text;
-      if (rawJson.startsWith('{')) {
-        try {
-          const parsed = JSON.parse(rawJson) as unknown;
-          if (Value.Check(Gate2RejectionTriageSchema, parsed)) {
-            captured = parsed;
-          }
-        } catch {
-          // Ignore non-JSON fallback text.
-        }
-      }
-    }
-
-    return (
-      captured ?? {
-        kind: 'implementation_bug',
-        explicitlyMentionsGlobalRule: false,
-        rationale: 'Defaulted to implementation bugfix against locked Spec (no requirement pivot classified).',
-      }
-    );
   } finally {
     await harness.close(BACKGROUND_CONTEXT);
   }

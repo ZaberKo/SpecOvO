@@ -25,7 +25,6 @@ export class WorkflowWorktreePort implements WorktreeLifecyclePort {
   private readonly store: SpecovoStore;
   private readonly worktreeManager: DualWorktreeManager;
   private initialWorkspaceProvisioner?: InitialWorkspaceProvisioner;
-  private readonly rollbackLog: Array<{ projectId: string; slug: string }> = [];
 
   public constructor(options: { store: SpecovoStore; worktreeManager: DualWorktreeManager }) {
     this.store = options.store;
@@ -34,16 +33,6 @@ export class WorkflowWorktreePort implements WorktreeLifecyclePort {
 
   public setInitialWorkspaceProvisioner(provisioner: InitialWorkspaceProvisioner | undefined): void {
     this.initialWorkspaceProvisioner = provisioner;
-  }
-
-  public getRollbackLog(): ReadonlyArray<{ projectId: string; slug: string }> {
-    return this.rollbackLog;
-  }
-
-  public async rollbackCodeWorktree(projectId: string, changeSlug: string): Promise<void> {
-    const project = this.store.readProjectConfig(projectId);
-    await this.worktreeManager.rollbackCodeWorktree({ project, slug: changeSlug });
-    this.rollbackLog.push({ projectId, slug: changeSlug });
   }
 
   public async verifyBaselineSpecImmutable(

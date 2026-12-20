@@ -138,7 +138,7 @@ export function verifyProjectConfigOperator(
 /**
  * Lock 2 (Backend TypeScript): Fail-closed role classification for `Changes Flow Table` events.
  * - `Maintainer`: `owner_id` + `chat_managers` in `project.maintainers`
- * - `Member`: normal group member in `project.members` (further restricted to own-row `Pause / Cancel`)
+ * - `Member`: normal group member in `project.members` (further restricted to own-row `Abandon / Close`)
  * - Anyone else (or missing ID): denied immediately.
  */
 export function verifyChangesFlowOperator(params: {
@@ -180,12 +180,12 @@ export function verifyChangesFlowOperator(params: {
 
   if (params.changedFields && params.changedFields.length > 0) {
     const disallowed = params.changedFields.filter(
-      (field) => field !== CHANGES_FLOW_FIELDS.pauseOrCancel,
+      (field) => field !== CHANGES_FLOW_FIELDS.abandonOrClose,
     );
     if (disallowed.length > 0) {
       return {
         allowed: false,
-        reason: `Member "${cleanId}" is restricted to own-row "${CHANGES_FLOW_FIELDS.pauseOrCancel}" only (unauthorized fields: ${disallowed.join(", ")})`,
+        reason: `Member "${cleanId}" is restricted to own-row "${CHANGES_FLOW_FIELDS.abandonOrClose}" only (unauthorized fields: ${disallowed.join(", ")})`,
       };
     }
   }
@@ -237,7 +237,7 @@ export function buildGlobalBaseRoleSpecs(
  * isolated 2-sheet `Project Control Base`:
  * - `Project Config Table`: Full edit for `Maintainer`s (`owner_id` + `chat_managers`), read-only for `Member`s.
  * - `Changes Flow Table`: Readable by all group members; full edit for `Maintainer`s;
- *   `Member`s restricted strictly to editing `Pause / Cancel` on rows where `Requester` matches their own ID.
+ *   `Member`s restricted strictly to editing `Abandon / Close` on rows where `Requester` matches their own ID.
  */
 export function buildProjectBaseRoleSpecs(
   binding: ProjectBaseBinding,
@@ -276,7 +276,7 @@ export function buildProjectBaseRoleSpecs(
   const memberFieldPerm: Record<string, 1 | 2> = {};
   for (const fieldName of Object.values(CHANGES_FLOW_FIELDS)) {
     memberFieldPerm[fieldName] =
-      fieldName === CHANGES_FLOW_FIELDS.pauseOrCancel ? 2 : 1;
+      fieldName === CHANGES_FLOW_FIELDS.abandonOrClose ? 2 : 1;
   }
 
   const roles: BitableCustomRoleSpec[] = [

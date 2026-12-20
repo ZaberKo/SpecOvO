@@ -13,7 +13,6 @@ import {
   buildExternalCliInvocation,
   resolveExecutionSlots,
   resolveHerdrBinary,
-  routeGate2Rejection,
   startSpecApplySubagent,
   type GlobalAgentConfig,
   type PendingSubagentQuestion,
@@ -408,7 +407,7 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
     expect(handle.latestHeartbeat()?.stage).toBe('blocked');
   });
 
-  it('enforces zero-bypass post-Gate-1 Spec/CONSTITUTION.md lock and routes Gate-2 requirement rejections back through Code worktree rollback + Gate 1 without auto-promoting CONSTITUTION.md', async () => {
+  it('enforces Bot-only Spec authority (blocking Coder tampering with CONSTITUTION.md or proposal.md) while allowing Bot-committed steerSubagent Spec updates to run an incremental Coder pass', async () => {
     const approvedTask: TaskAgentState = {
       slug: 'add-export',
       projectId: 'proj-beta',
@@ -418,7 +417,7 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
       gate1ApprovedBy: 'ou_maint_1',
     };
 
-    // 1. Coder attempts out-of-band edit to spec/CONSTITUTION.md during post_gate_1 -> immediately blocked!
+    // 1. Coder attempts out-of-band edit to CONSTITUTION.md during post_gate_1 -> immediately blocked!
     const rogueHandle = await startSpecApplySubagent({
       specovoHome,
       globalConfig,
@@ -440,80 +439,75 @@ describe('Task 4.3: spec-apply Execution Subagent, Direct bash CLI Runner & Zero
     await expect(rogueHandle.result).rejects.toMatchObject({
       code: 'SPEC_LOCK_VIOLATION',
     });
+    await runGit(specWorktreeDir, ['checkout', '--', 'CONSTITUTION.md']);
 
-    // 2. Gate-2 rejection requesting a new business rule in Chinese (zero English keyword regexes!):
-    const triageFaux = fauxProvider({
-      provider: 'faux-triage',
-      models: [{ id: 'faux-triage-v1' }],
+    // 2. Bot commits a steered `changes/add-export/proposal.md` update and delivers `steerSubagent` ->
+    //    Coder runs an incremental pass receiving the steered guidance without false SPEC_LOCK_VIOLATION!
+    const coderPromptsSeen: string[] = [];
+    let unblockFirstCoder!: () => void;
+    const firstCoderEntered = new Promise<void>((resolve) => {
+      let called = false;
+      unblockFirstCoder = () => {
+        if (!called) {
+          called = true;
+          resolve();
+        }
+      };
     });
-    const triageModels = createModels();
-    triageModels.setProvider(triageFaux.provider);
-    const triageModel = { provider: 'faux-triage', modelId: 'faux-triage-v1' } as const;
+    let releaseFirstCoder!: () => void;
+    const firstCoderGate = new Promise<void>((resolve) => {
+      releaseFirstCoder = resolve;
+    });
 
-    triageFaux.setResponses([
-      fauxAssistantMessage(
-        [
-          fauxToolCall('classify_gate2_feedback', {
-            kind: 'requirement_or_constitution_change',
-            explicitlyMentionsGlobalRule: false,
-            rationale: 'Maintainer asked to switch pagination from page numbers to cursors.',
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-      fauxAssistantMessage(
-        [
-          fauxToolCall('classify_gate2_feedback', {
-            kind: 'implementation_bug',
-            explicitlyMentionsGlobalRule: false,
-            rationale: 'Null pointer crash on empty CSV array violates approved Spec.',
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-    ]);
-
-    const rolledBackSlugs: string[] = [];
-    const worktreePort = {
-      async rollbackCodeWorktree(_projId: string, slug: string) {
-        rolledBackSlugs.push(slug);
+    const steeredHandle = await startSpecApplySubagent({
+      specovoHome,
+      globalConfig,
+      projectConfig,
+      taskState: approvedTask,
+      codeWorktreePath: codeWorktreeDir,
+      specWorktreePath: specWorktreeDir,
+      heartbeatIntervalMs: 0,
+      bashExecutor: async (req) => {
+        if (req.env?.SPECOVO_CLI_SLOT === 'coder') {
+          coderPromptsSeen.push(req.command);
+          if (coderPromptsSeen.length === 1) {
+            unblockFirstCoder();
+            await firstCoderGate;
+          }
+          return { exitCode: 0, stdout: 'Coder completed incremental slice', stderr: '' };
+        }
+        return {
+          exitCode: 0,
+          stdout: '```json\n{"mustFix": [], "notes": []}\n```',
+          stderr: '',
+        };
       },
-    };
-
-    const reqChangeDecision = await routeGate2Rejection({
-      projectConfig,
-      taskState: { ...approvedTask, stage: 'outcome_review' },
-      maintainerId: 'ou_maint_1',
-      rejectionRemark: '把导出接口的分页从页码改成游标 cursor 分页。',
-      models: triageModels,
-      triageModel,
-      worktreePort,
     });
 
-    expect(reqChangeDecision.kind).toBe('requirement_or_constitution_change');
-    expect(reqChangeDecision.action).toBe('rollback_to_gate_1');
-    expect(reqChangeDecision.rolledBackCodeWorktree).toBe(true);
-    expect(reqChangeDecision.autoPromotedToConstitution).toBe(false);
-    expect(reqChangeDecision.nextStage).toBe('intake');
-    expect(rolledBackSlugs).toEqual(['add-export']);
+    await firstCoderEntered;
+    // Simulate Bot updating & committing `changes/add-export/proposal.md` and steering live Execution Subagent
+    await fs.appendFile(
+      path.join(specWorktreeDir, 'changes', 'add-export', 'proposal.md'),
+      '\n- Added phone column via live Bot steer\n',
+      'utf8',
+    );
+    await runGit(specWorktreeDir, ['add', 'changes/add-export/proposal.md']);
+    await runGit(specWorktreeDir, ['commit', '-m', 'plan(add-export): add phone column from steer']);
+    const newBotShaRes = await runGit(specWorktreeDir, ['rev-parse', 'HEAD']);
+    const newBotSha = newBotShaRes.stdout.trim();
 
-    // 3. Gate-2 rejection reporting an implementation bug against unchanged Spec:
-    const bugfixDecision = await routeGate2Rejection({
-      projectConfig,
-      taskState: { ...approvedTask, stage: 'outcome_review' },
-      maintainerId: 'ou_maint_1',
-      rejectionRemark: '当 CSV 行数组为空时触发空指针异常。',
-      models: triageModels,
-      triageModel,
-      worktreePort,
+    const steeredOk = await steeredHandle.steerSubagent({
+      guidance: 'Re-read changes/add-export/proposal.md and add the phone column incrementally.',
+      steeredBy: 'ou_member_1',
+      updatedSpecCommitSha: newBotSha,
     });
+    expect(steeredOk).toBe(true);
+    releaseFirstCoder();
 
-    expect(bugfixDecision.kind).toBe('implementation_bug');
-    expect(bugfixDecision.action).toBe('incremental_code_bugfix');
-    expect(bugfixDecision.rolledBackCodeWorktree).toBe(false);
-    expect(bugfixDecision.autoPromotedToConstitution).toBe(false);
-    expect(bugfixDecision.nextStage).toBe('coding');
-    expect(rolledBackSlugs).toEqual(['add-export']); // unchanged
+    const steeredOutcome = await steeredHandle.result;
+    expect(steeredOutcome.status).toBe('ready_for_gate_2');
+    expect(coderPromptsSeen).toHaveLength(2);
+    expect(coderPromptsSeen[1]).toContain('add the phone column incrementally');
   });
 
   it('runs Execution Subagent as a non-coding pi-durable LLM supervisor over Herdr: blocks direct write/edit, parks on ask_bot until deliverBotReply wakes it, relays answer into live Coder, and finishes via complete_execution', async () => {

@@ -1,7 +1,6 @@
 import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import type {
-  Gate2RejectionKind,
   LegacySpecBootstrapSkillHook,
   SandboxedBashExecutor,
   ThreadOrchestratorManager,
@@ -47,7 +46,7 @@ export interface RevisionCommentInput {
   readonly sourceMatches: readonly QuoteSourceMatch[];
 }
 
-export type SpecRevisionReason = 'gate1_request_changes' | 'gate2_requirement_change';
+export type SpecRevisionReason = 'gate1_request_changes' | 'gate2_request_changes';
 
 export interface SpecRevisionRequest {
   readonly project: ProjectConfig;
@@ -92,7 +91,6 @@ export interface GateDecisionEvent {
   readonly operatorId: string;
   readonly operatorName: string;
   readonly remark?: string;
-  readonly rejectionKind?: Gate2RejectionKind;
   readonly checkedDecisionIds?: readonly string[];
   readonly isRedOverride?: boolean;
   readonly source: 'dm_card' | 'bitable';

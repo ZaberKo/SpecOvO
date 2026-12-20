@@ -3,11 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   AgentRuntimeError,
-  routeGate2Rejection,
   runPreApprovalAuditorSubagent,
   startSpecApplySubagent,
   type GlobalAgentConfig,
   type PendingSubagentQuestion,
+  type PostGate1SpecDeltaItem,
   type PreApprovalAuditArtifacts,
   type PreApprovalAuditVerdict,
   type ProgressHeartbeatEvent,
@@ -22,8 +22,10 @@ import {
   BwrapSandbox,
   checkPreSyncSpecImmutability,
   getRefSha,
+  isGitRepository,
   isVerifiedMaintainer,
   resolveSpecTreeRoot,
+  runGit,
   type CodeReconciliationContext,
   type CodeReconciliationResult,
   type DualWorktreeManager,
@@ -118,6 +120,9 @@ interface Gate2BugfixContext {
   readonly docToken: string;
   readonly comments: readonly MappedBatchDocumentComment[];
   readonly remark?: string;
+  readonly specDeltas?: readonly RevisionDeltaEntry[];
+  readonly specResolutionById?: ReadonlyMap<string, string>;
+  readonly touchedSpecPaths?: readonly string[];
 }
 
 interface ExecutionLaunchOptions {
@@ -133,7 +138,7 @@ interface AppliedRevision {
 }
 
 const TERMINAL_STAGES = new Set<TaskStage>(['merged', 'abandoned', 'reverted']);
-const GATE1_SUBMITTABLE_STAGES = new Set<TaskStage>(['intake', 'initializing', 'paused']);
+const GATE1_SUBMITTABLE_STAGES = new Set<TaskStage>(['intake', 'initializing']);
 const BASELINE_MERGE_REMARK =
   'Zero-code baseline Spec initialization: verified Maintainer Gate-1 approval accepted as baseline merge acceptance.';
 
@@ -503,6 +508,12 @@ export class GateWorkflowEngine {
       }
     }
 
+    const postGate1SpecDeltas = await this.computePostGate1SpecDeltas(
+      specWorktreePath,
+      slug,
+      task.gate1ApprovedSpecCommitSha,
+    );
+
     const verdict = await this.runAudit({
       gate: 'gate_2',
       changeSlug: slug,
@@ -514,6 +525,7 @@ export class GateWorkflowEngine {
         : {}),
       reviewerReport,
       preSyncGuard: guard,
+      ...(postGate1SpecDeltas.length > 0 ? { postGate1SpecDeltas } : {}),
       ...(packageJsonContent !== undefined ? { packageJsonContent } : {}),
     });
 
@@ -525,6 +537,7 @@ export class GateWorkflowEngine {
       verdict,
       artifactsDirPath: this.worktreeManager.getTaskArtifactsPath(projectId, slug),
       ...(round >= 2 ? { revisionDeltas: ensureRevisionDeltas(revision?.deltas, round) } : {}),
+      ...(postGate1SpecDeltas.length > 0 ? { postGate1SpecDeltas } : {}),
     });
 
     this.lastRoundByGate.set(this.gateKey(projectId, slug, 'gate_2'), round);
@@ -820,11 +833,8 @@ export class GateWorkflowEngine {
   }
 
   private async handleBitableLifecycleAction(payload: TaskLifecycleCallbackPayload): Promise<void> {
-    const label = payload.action === 'pause_and_revise' ? 'pause' : 'abandon';
-    this.deferTaskJob(payload.projectId, payload.taskSlug, label, () =>
-      payload.action === 'pause_and_revise'
-        ? this.pauseTaskInternal(payload.projectId, payload.taskSlug, payload.operatorId)
-        : this.abandonTaskInternal(payload.projectId, payload.taskSlug, payload.operatorId),
+    this.deferTaskJob(payload.projectId, payload.taskSlug, 'abandon', () =>
+      this.abandonTaskInternal(payload.projectId, payload.taskSlug, payload.operatorId),
     );
   }
 
@@ -967,6 +977,10 @@ export class GateWorkflowEngine {
     task: TaskState,
     event: GateDecisionEvent,
   ): Promise<void> {
+    const specWorktreePath = this.requireSpecWorktree(task);
+    const gate1SpecSha = (await isGitRepository(specWorktreePath))
+      ? ((await getRefSha(specWorktreePath, 'HEAD')) ?? undefined)
+      : undefined;
     const provision = await this.worktreeManager.provisionCodeWorktree({
       project,
       task,
@@ -977,6 +991,7 @@ export class GateWorkflowEngine {
       stage: 'coding',
       codeBranch: provision.branch,
       codeWorktreePath: provision.worktreePath,
+      ...(gate1SpecSha ? { gate1ApprovedSpecCommitSha: gate1SpecSha } : {}),
       reworkRound: 0,
       updatedAt: this.nowFn().toISOString(),
     }));
@@ -1269,10 +1284,16 @@ export class GateWorkflowEngine {
 
     let revision: { round: number; deltas: RevisionDeltaEntry[] } | undefined;
     if (launch.gate2Bugfix) {
-      const fixSummary = `Fixed via incremental Coder + fresh-session Reviewer pass against the unchanged approved Spec (Reviewer round ${result.reviewerReport.round}, 0 Must Fix).`;
-      const resolutionById = new Map<string, string>(
-        launch.gate2Bugfix.comments.map((c) => [c.commentId, fixSummary]),
-      );
+      const specUpdated =
+        (launch.gate2Bugfix.touchedSpecPaths?.length ?? 0) > 0;
+      const fixSummary = specUpdated
+        ? `Updated changes/${slug}/ Spec (${launch.gate2Bugfix.touchedSpecPaths!.join(', ')}) and verified incremental Coder + fresh-session Reviewer pass in existing Code worktree (Reviewer round ${result.reviewerReport.round}, 0 Must Fix).`
+        : `Fixed via incremental Coder + fresh-session Reviewer pass in existing Code worktree (Reviewer round ${result.reviewerReport.round}, 0 Must Fix).`;
+      const resolutionById = new Map<string, string>();
+      for (const c of launch.gate2Bugfix.comments) {
+        const specRes = launch.gate2Bugfix.specResolutionById?.get(c.commentId);
+        resolutionById.set(c.commentId, specUpdated && specRes ? `${specRes} ${fixSummary}` : fixSummary);
+      }
       await this.resolveCommentThreads(
         projectId,
         launch.gate2Bugfix.docToken,
@@ -1280,21 +1301,86 @@ export class GateWorkflowEngine {
         resolutionById,
         `Resolved in Gate-2 Round ${launch.gate2Bugfix.round}: `,
       );
-      const deltas: RevisionDeltaEntry[] = launch.gate2Bugfix.comments.map((c) => ({
-        priorFeedback: c.combinedFeedback || 'Inline Gate-2 comment',
-        ...(c.quote ? { quote: c.quote } : {}),
-        resolutionSummary: fixSummary,
-      }));
-      if (launch.gate2Bugfix.remark?.trim()) {
-        deltas.push({
-          priorFeedback: launch.gate2Bugfix.remark.trim(),
-          resolutionSummary: fixSummary,
-        });
-      }
+      const deltas: RevisionDeltaEntry[] =
+        specUpdated && launch.gate2Bugfix.specDeltas && launch.gate2Bugfix.specDeltas.length > 0
+          ? launch.gate2Bugfix.specDeltas.map((d) => ({
+              ...d,
+              resolutionSummary: `${d.resolutionSummary} (${fixSummary})`,
+            }))
+          : [
+              ...launch.gate2Bugfix.comments.map((c) => ({
+                priorFeedback: c.combinedFeedback || 'Inline Gate-2 comment',
+                ...(c.quote ? { quote: c.quote } : {}),
+                resolutionSummary: fixSummary,
+              })),
+              ...(launch.gate2Bugfix.remark?.trim()
+                ? [
+                    {
+                      priorFeedback: launch.gate2Bugfix.remark.trim(),
+                      resolutionSummary: fixSummary,
+                    },
+                  ]
+                : []),
+            ];
       revision = { round: launch.gate2Bugfix.round, deltas };
     }
 
     await this.submitGate2Internal(projectId, slug, result.reviewerReport, revision);
+  }
+
+  private async computePostGate1SpecDeltas(
+    specWorktreePath: string,
+    slug: string,
+    gate1ApprovedSpecCommitSha: string | undefined,
+  ): Promise<PostGate1SpecDeltaItem[]> {
+    if (!gate1ApprovedSpecCommitSha || !(await isGitRepository(specWorktreePath))) {
+      return [];
+    }
+    const headSha = await getRefSha(specWorktreePath, 'HEAD');
+    if (!headSha || headSha === gate1ApprovedSpecCommitSha) {
+      return [];
+    }
+    const proposalRel = `changes/${slug}/proposal.md`;
+    const specsRel = `changes/${slug}/specs`;
+    const diffRes = await runGit(
+      specWorktreePath,
+      ['diff', '--name-status', `${gate1ApprovedSpecCommitSha}..${headSha}`, '--', proposalRel, specsRel],
+      { allowFailure: true },
+    );
+    if (diffRes.exitCode !== 0 || diffRes.stdout.trim().length === 0) {
+      return [];
+    }
+    const logRes = await runGit(
+      specWorktreePath,
+      ['log', '--format=%s', `${gate1ApprovedSpecCommitSha}..${headSha}`, '--', proposalRel, specsRel],
+      { allowFailure: true },
+    );
+    const subjects = (logRes.stdout || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const summaryLabel =
+      subjects.length > 0 ? subjects.join('; ') : 'Revised after Gate-1 approval';
+
+    const deltas: PostGate1SpecDeltaItem[] = [];
+    for (const rawLine of diffRes.stdout.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\t+/);
+      const status = parts[0] ?? 'M';
+      const filePath = (parts[parts.length - 1] ?? '').trim();
+      if (!filePath) continue;
+      const verb = status.startsWith('A')
+        ? 'Added'
+        : status.startsWith('D')
+          ? 'Removed'
+          : 'Modified';
+      deltas.push({
+        filePath,
+        summary: `${verb} since Gate 1 (${summaryLabel})`,
+      });
+    }
+    return deltas;
   }
 
   // ---------------------------------------------------------------------------
@@ -1321,76 +1407,25 @@ export class GateWorkflowEngine {
       ...(event.remark?.trim() ? [event.remark.trim()] : []),
     ];
     const joinedFeedback =
-      feedbackParts.join('\n') || 'Maintainer rejected the Gate-2 outcome without remarks.';
+      feedbackParts.join('\n') || 'Maintainer requested changes on Gate 2 without remarks.';
 
-    const routing = await routeGate2Rejection({
-      projectConfig: project,
-      taskState: task,
-      maintainerId: event.operatorId,
-      rejectionRemark: joinedFeedback,
-      ...(event.rejectionKind ? { explicitKind: event.rejectionKind } : {}),
-      approvedProposalMarkdown: pkg.proposalMarkdown,
-      approvedDeltaSpecs: pkg.deltaSpecs,
-      models: this.options.models,
-      triageModel: this.options.auditorModel,
-      worktreePort: this.worktreePort,
+    const nextGate2Round =
+      (this.lastRoundByGate.get(this.gateKey(project.id, task.slug, 'gate_2')) ?? task.revisionRound ?? 1) + 1;
+
+    // Unified incremental Gate-2 rework: Bot updates `changes/<slug>/` first if feedback modifies
+    // requirements/rules (leaving `changes/<slug>/` untouched for pure implementation bugs and never
+    // auto-promoting into `CONSTITUTION.md` unless explicitly requested), while preserving `Code worktree`.
+    const applied = await this.applySpecRevision({
+      project,
+      task,
+      reason: 'gate2_request_changes',
+      operatorId: event.operatorId,
+      specWorktreePath,
+      changeDir: pkg.changeDir,
+      comments,
+      ...(event.remark ? { remark: event.remark } : {}),
+      nextRound: nextGate2Round,
     });
-
-    if (routing.action === 'rollback_to_gate_1') {
-      const nowIso = this.nowFn().toISOString();
-      this.store.updateTaskState(project.id, task.slug, (current) => {
-        const rest = withoutCodeWorktree(current);
-        return {
-          ...rest,
-          stage: 'intake',
-          reworkRound: 0,
-          approvalState: {
-            ...current.approvalState,
-            gate1: {
-              ...(current.approvalState.gate1 ?? { status: 'changes_requested' }),
-              status: 'changes_requested',
-              approved: false,
-              remark: 'Gate-2 requirement change: Code worktree rolled back for Gate-1 re-entry.',
-            },
-          },
-          updatedAt: nowIso,
-        };
-      });
-      await this.updateProgressCard(project.id, task.slug, {
-        stage: 'intake',
-        currentAction:
-          'Requirement change detected at Gate 2: Code worktree rolled back; revising Spec for Gate-1 re-entry',
-        reworkRound: undefined,
-      });
-      await this.syncTaskOutbound(project.id, task.slug);
-
-      const nextGate1Round =
-        (this.lastRoundByGate.get(this.gateKey(project.id, task.slug, 'gate_1')) ?? 1) + 1;
-      const applied = await this.applySpecRevision({
-        project,
-        task: this.store.readTaskState(project.id, task.slug),
-        reason: 'gate2_requirement_change',
-        operatorId: event.operatorId,
-        specWorktreePath,
-        changeDir: pkg.changeDir,
-        comments,
-        ...(event.remark ? { remark: event.remark } : {}),
-        nextRound: nextGate1Round,
-      });
-      await this.resolveCommentThreads(
-        project.id,
-        docToken,
-        comments,
-        applied.resolutionById,
-        'Requirement change routed through Gate-1 re-entry (Code worktree rolled back): ',
-      );
-      await this.submitGate1Internal(project.id, task.slug, {
-        round: nextGate1Round,
-        deltas: applied.deltas,
-        touchedPaths: applied.touchedPaths,
-      });
-      return;
-    }
 
     this.store.updateTaskState(project.id, task.slug, (current) => ({
       ...current,
@@ -1399,16 +1434,22 @@ export class GateWorkflowEngine {
     }));
     await this.updateProgressCard(project.id, task.slug, {
       stage: 'coding',
-      currentAction: `Incremental Coder + fresh Reviewer bugfix pass for ${Math.max(comments.length, 1)} Gate-2 finding(s)`,
+      currentAction:
+        applied.touchedPaths.length > 0
+          ? `Updated changes/${task.slug}/ Spec and running incremental Coder + fresh Reviewer rework in existing Code worktree`
+          : `Incremental Coder + fresh Reviewer rework for ${Math.max(comments.length, 1)} Gate-2 finding(s)`,
     });
     await this.syncTaskOutbound(project.id, task.slug);
     this.launchExecution(project.id, task.slug, {
       bugfixRemark: joinedFeedback,
       gate2Bugfix: {
-        round: task.revisionRound + 1,
+        round: nextGate2Round,
         docToken,
         comments,
         ...(event.remark ? { remark: event.remark } : {}),
+        specDeltas: applied.deltas,
+        specResolutionById: applied.resolutionById,
+        touchedSpecPaths: applied.touchedPaths,
       },
     });
   }
@@ -1674,14 +1715,8 @@ export class GateWorkflowEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Lifecycle actions: pause, abandon, retry, paired revert
+  // Lifecycle actions: abandon, retry, paired revert
   // ---------------------------------------------------------------------------
-
-  public async pauseTask(projectId: string, slug: string, operatorId: string): Promise<void> {
-    await this.enqueueTaskJob(projectId, slug, 'pause', () =>
-      this.pauseTaskInternal(projectId, slug, operatorId),
-    );
-  }
 
   public async abandonTask(projectId: string, slug: string, operatorId: string): Promise<void> {
     await this.enqueueTaskJob(projectId, slug, 'abandon', () =>
@@ -1750,60 +1785,6 @@ export class GateWorkflowEngine {
   private dropApprovalSessions(projectId: string, slug: string): void {
     this.activeSessionByGate.delete(this.gateKey(projectId, slug, 'gate_1'));
     this.activeSessionByGate.delete(this.gateKey(projectId, slug, 'gate_2'));
-  }
-
-  private async pauseTaskInternal(projectId: string, slug: string, operatorId: string): Promise<void> {
-    const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readTaskState(projectId, slug);
-    this.assertRequesterOrMaintainer(project, task, operatorId);
-    if (TERMINAL_STAGES.has(task.stage) || task.stage === 'merging') {
-      throw new WorkflowError('INVALID_STAGE', `Task "${slug}" cannot be paused from "${task.stage}".`);
-    }
-
-    const paused = await this.orchestrator.handlePauseAndRevise({
-      projectConfig: project,
-      threadId: task.threadId,
-      operatorId,
-      changeSlug: slug,
-    });
-    const running = this.executions.get(this.taskKey(projectId, slug));
-    if (running?.isRunning()) {
-      await running.cancel();
-    }
-    if (!paused.rolledBackCodeWorktree && task.codeWorktreePath) {
-      await this.worktreePort.rollbackCodeWorktree(projectId, slug);
-    }
-    this.dropApprovalSessions(projectId, slug);
-
-    this.store.updateTaskState(projectId, slug, (current) => {
-      const rest = withoutCodeWorktree(current);
-      const { gate2: _gate2, ...approvalRest } = current.approvalState;
-      return {
-        ...rest,
-        stage: 'paused',
-        reworkRound: 0,
-        approvalState: {
-          ...approvalRest,
-          ...(current.approvalState.gate1
-            ? {
-                gate1: {
-                  ...current.approvalState.gate1,
-                  status: 'changes_requested',
-                  approved: false,
-                  remark: 'Paused for requirement revision; Gate-1 re-approval required.',
-                },
-              }
-            : {}),
-        },
-        updatedAt: this.nowFn().toISOString(),
-      };
-    });
-    await this.updateProgressCard(projectId, slug, {
-      stage: 'paused',
-      currentAction: undefined,
-      reworkRound: undefined,
-    });
-    await this.syncTaskOutbound(projectId, slug);
   }
 
   private async abandonTaskInternal(projectId: string, slug: string, operatorId: string): Promise<void> {
@@ -1963,11 +1944,6 @@ export class GateWorkflowEngine {
       },
       replyToMessageId: anchor,
       getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
-      onPauseAndRevise: ({ operatorId }) => {
-        this.deferTaskJob(projectId, slug, 'pause', () =>
-          this.pauseTaskInternal(projectId, slug, operatorId),
-        );
-      },
       onAbandonAndClose: ({ operatorId }) => {
         this.deferTaskJob(projectId, slug, 'abandon', () =>
           this.abandonTaskInternal(projectId, slug, operatorId),

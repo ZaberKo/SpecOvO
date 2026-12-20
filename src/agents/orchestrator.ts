@@ -27,6 +27,12 @@ import {
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
 import {
+  checkPreSyncSpecImmutability,
+  getRefSha,
+  isGitRepository,
+  runGit,
+} from '../execution/index.js';
+import {
   SandboxedDurableExecutionEnv,
   createSearchChatLogTool,
   createUnifiedBwrapBashTool,
@@ -194,8 +200,6 @@ function toJsonProbeSummary(summary: LegacyRepoModuleSummary): LegacyRepoModuleS
   };
 }
 
-export type InFlightMessageIntent = 'casual_qa' | 'requirement_change';
-
 const RecordCommentResolutionsToolSchema = Type.Object(
   {
     resolutions: Type.Array(
@@ -230,8 +234,6 @@ interface ActiveOrchestratorSession {
   currentTurnSenderIsAuthorized: boolean;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
   turnSubmittedGate1: boolean;
-  turnCancelledSubagent: boolean;
-  turnRolledBackCodeWorktree: boolean;
   turnRepliedSubagent: boolean;
   turnSteeredSubagent: boolean;
   turnDeniedUnauthorizedEdit: boolean;
@@ -283,7 +285,6 @@ export interface HandleThreadMessageInput {
   readonly changeSlug?: string;
   readonly specWorktreePath?: string;
   readonly codeWorktreePath?: string;
-  readonly intentOverride?: InFlightMessageIntent;
   readonly allowBatchQuestions?: boolean;
   readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
   readonly signal?: AbortSignal;
@@ -298,10 +299,9 @@ export interface OrchestratorTurnResult {
   readonly wokeFromHibernation: boolean;
   readonly provisionedWorkspace?: ProvisionedProjectWorkspace;
   readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
-  readonly cancelledSubagent: boolean;
-  readonly rolledBackCodeWorktree: boolean;
   readonly repliedSubagent?: boolean;
   readonly steeredSubagent?: boolean;
+  readonly updatedSpecCommitSha?: string;
   readonly recordedCommentResolutions?: Readonly<Record<string, string>>;
   readonly conclusionFirst: ConclusionFirstInspection;
   readonly interviewQuestionCount: number;
@@ -310,27 +310,12 @@ export interface OrchestratorTurnResult {
   readonly workflowState?: Readonly<DurableThreadWorkflowState>;
 }
 
-export interface PauseAndReviseInput {
-  readonly projectConfig: ProjectAgentConfig;
-  readonly threadId: string;
-  readonly operatorId: string;
-  readonly changeSlug?: string;
-}
-
-export interface PauseAndReviseResult {
-  readonly authorized: boolean;
-  readonly cancelledSubagent: boolean;
-  readonly rolledBackCodeWorktree: boolean;
-  readonly stage?: TaskLifecycleStage;
-  readonly message: string;
-}
-
 /**
  * Manages 1:1 persistent per-thread `@earendil-works/pi-durable` `Orchestrator`
  * sessions stored under `<SPECOVO_HOME>/projects/<id>/durable/`, supporting
  * idle disk hibernation, wake-on-event recovery, agentic `chat-log/` search,
  * Maintainer-only Day-0 / Legacy Spec Bootstrap onboarding, non-blocking Q&A,
- * and transactional mid-task `Subagent` cancellation + `Code worktree` rollback.
+ * and `Bot`-buffered incremental `changes/<slug>/` revision steering.
  */
 export class ThreadOrchestratorManager {
   private readonly options: ThreadOrchestratorManagerOptions;
@@ -652,49 +637,41 @@ export class ThreadOrchestratorManager {
 
       const getActiveRunFn = (): SpecApplyExecutionHandle | undefined =>
         this.getActiveBackgroundRun(projectConfig.id, threadId);
-      const cancelRunForRevisionFn = async (
-        _reason: string,
-        toolApi: { commit: ActiveOrchestratorSession['conversation']['commit'] },
-        toolContext: Context,
-      ): Promise<{ slug: string; cancelledSubagent: boolean; rolledBackCodeWorktree: boolean }> => {
-        const active = sessionBox.ref!;
-        const bgRun = this.getActiveBackgroundRun(projectConfig.id, threadId);
-        let didCancel = false;
-        if (bgRun) {
-          await bgRun.cancel();
-          this.backgroundRuns.delete(this.sessionKey(projectConfig.id, threadId));
-          didCancel = true;
-          active.turnCancelledSubagent = true;
+
+      const commitBotSpecRevisionIfDirty = async (
+        active: ActiveOrchestratorSession,
+        reasonLabel: string,
+      ): Promise<string | undefined> => {
+        const specWorktree = active.currentSpecWorktreePath;
+        const slug = active.currentChangeSlug;
+        if (!specWorktree || !slug || !(await isGitRepository(specWorktree))) {
+          return undefined;
         }
-        const existingSnap = await active.harness.snapshot(
-          ThreadWorkflowDoc,
-          active.conversation.id,
-          BACKGROUND_CONTEXT,
-        );
-        const slugToRollback =
-          active.currentChangeSlug ??
-          existingSnap?.changeSlug ??
-          bgRun?.changeSlug ??
-          'active-change';
-        await this.options.worktreePort.rollbackCodeWorktree(projectConfig.id, slugToRollback);
-        active.turnRolledBackCodeWorktree = true;
-        active.currentSandboxStage = 'pre_gate_1';
-        active.currentCodeWorktreePath = undefined;
-        await toolApi.commit(async (tx) => {
-          const doc = await tx.doc(ThreadWorkflowDoc, active.conversation.id);
-          doc.stage = 'intake';
-          doc.sandboxStage = 'pre_gate_1';
-          doc.codeWorktreePath = null;
-          doc.gate1Approved = false;
-          doc.liveProgress = null;
-          doc.pendingSubagentQuestion = null;
-          doc.changeSlug = slugToRollback;
-        }, toolContext);
-        return {
-          slug: slugToRollback,
-          cancelledSubagent: didCancel,
-          rolledBackCodeWorktree: true,
-        };
+        await checkPreSyncSpecImmutability({
+          specWorktreePath: specWorktree,
+          baseBranch: active.currentProjectConfig.baseBranch,
+          restoreOnViolation: true,
+        });
+        const changeRel = `changes/${slug}`;
+        const statusRes = await runGit(specWorktree, ['status', '--porcelain', '--', changeRel], {
+          allowFailure: true,
+        });
+        if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
+          await runGit(specWorktree, ['add', '-A', '--', changeRel]);
+          const stagedRes = await runGit(
+            specWorktree,
+            ['diff', '--cached', '--name-only', '--', changeRel],
+            { allowFailure: true },
+          );
+          if (stagedRes.exitCode === 0 && stagedRes.stdout.trim().length > 0) {
+            await runGit(specWorktree, [
+              'commit',
+              '-m',
+              `plan(${slug}): ${reasonLabel}`,
+            ]);
+          }
+        }
+        return (await getRefSha(specWorktree, 'HEAD')) ?? undefined;
       };
 
       const searchChatLogTool = createSearchChatLogTool(
@@ -820,10 +797,15 @@ export class ThreadOrchestratorManager {
               output: [{ type: 'text', text: 'No active Execution Subagent is currently running.' }],
             };
           }
+          const updatedSpecSha = await commitBotSpecRevisionIfDirty(
+            active,
+            'revise change package from thread reply clarification',
+          );
           const delivered = await bgRun.deliverBotReply({
             replyText: args.replyText,
             answeredBy: active.currentTurnSenderId ?? 'user',
             ...(args.questionId ? { questionId: args.questionId } : {}),
+            ...(updatedSpecSha ? { updatedSpecCommitSha: updatedSpecSha } : {}),
           });
           if (!delivered) {
             return {
@@ -854,12 +836,13 @@ export class ThreadOrchestratorManager {
       const steerSubagentTool = defineTool({
         name: 'steer_subagent',
         description:
-          'Send proactive non-Spec-changing execution guidance into a running Execution Subagent without cancelling or rolling back its Code worktree.',
+          'Steer the running Execution Subagent (and its live Herdr Coder session) with incremental guidance or newly committed changes/<slug>/ requirement updates without killing the session or rolling back Code worktree.',
         parameters: Type.Object(
           {
             guidance: Type.String({
               minLength: 1,
-              description: 'Execution guidance for Execution Subagent.',
+              description:
+                'Concise incremental guidance for Execution Subagent / live Coder (if requirements changed, update changes/<slug>/ files FIRST before calling steer_subagent).',
             }),
           },
           { additionalProperties: false },
@@ -877,7 +860,7 @@ export class ThreadOrchestratorManager {
               output: [
                 {
                   type: 'text',
-                  text: 'Permission denied: only the task requester or a Project Maintainer may steer Execution Subagent.',
+                  text: 'Permission denied: only the task requester or a Project Maintainer may steer Execution Subagent or modify requirements.',
                 },
               ],
             };
@@ -888,9 +871,14 @@ export class ThreadOrchestratorManager {
               output: [{ type: 'text', text: 'No active Execution Subagent is currently running.' }],
             };
           }
+          const updatedSpecSha = await commitBotSpecRevisionIfDirty(
+            active,
+            'revise change package from live thread steer',
+          );
           const ok = await bgRun.steerSubagent({
             guidance,
             steeredBy: active.currentTurnSenderId ?? 'user',
+            ...(updatedSpecSha ? { updatedSpecCommitSha: updatedSpecSha } : {}),
           });
           if (ok) {
             active.turnSteeredSubagent = true;
@@ -900,53 +888,8 @@ export class ThreadOrchestratorManager {
               {
                 type: 'text',
                 text: ok
-                  ? 'Delivered live steering guidance to Execution Subagent.'
+                  ? 'Committed any changes/<slug>/ Spec revision and delivered live steering guidance to Execution Subagent.'
                   : 'Could not steer Execution Subagent (run already finishing).',
-              },
-            ],
-          };
-        },
-      });
-
-      const cancelAndReviseSpecTool = defineTool({
-        name: 'cancel_and_revise_spec',
-        description:
-          'Explicitly abort the running Execution Subagent and its Herdr sessions, transactionally roll back the Code worktree, and reset the thread to pre_gate_1 Spec editing when the task requester or a Project Maintainer genuinely changes requirements or CONSTITUTION.md rules mid-execution.',
-        parameters: Type.Object(
-          {
-            reason: Type.String({
-              minLength: 1,
-              description: 'Summary of the requirement or rule change triggering rollback to Gate 1.',
-            }),
-          },
-          { additionalProperties: false },
-        ),
-        replay: 'unsafe',
-        async execute(rawArgs, api, toolContext) {
-          const { reason } = rawArgs as { reason: string };
-          const active = sessionBox.ref;
-          if (!active) {
-            return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
-          }
-          if (!active.currentTurnSenderIsAuthorized) {
-            active.turnDeniedUnauthorizedEdit = true;
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: 'Permission denied: only the task requester or a Project Maintainer may cancel execution and revise requirements.',
-                },
-              ],
-            };
-          }
-          const cancelled = await cancelRunForRevisionFn(reason, api, toolContext);
-          return {
-            output: [
-              {
-                type: 'text',
-                text: cancelled.cancelledSubagent
-                  ? `Aborted Execution Subagent and rolled back Code worktree for "${cancelled.slug}". Update changes/${cancelled.slug}/ and invoke submit_gate1_review.`
-                  : `Code worktree reset to pre_gate_1 for "${cancelled.slug}". Update changes/${cancelled.slug}/ and invoke submit_gate1_review.`,
               },
             ],
           };
@@ -1126,7 +1069,6 @@ export class ThreadOrchestratorManager {
           submitGate1ReviewTool,
           replySubagentTool,
           steerSubagentTool,
-          cancelAndReviseSpecTool,
           recordCommentResolutionsTool,
         ],
       });
@@ -1149,11 +1091,13 @@ export class ThreadOrchestratorManager {
               '/tmp',
             ].filter((p): p is string => Boolean(p));
             const writableRoots =
-              active?.currentSandboxStage === 'post_gate_2_sync'
-                ? [active.currentSpecWorktreePath, active.currentCodeWorktreePath].filter(
-                    (p): p is string => Boolean(p),
-                  )
-                : [active?.currentSpecWorktreePath].filter((p): p is string => Boolean(p));
+              active && !active.currentTurnSenderIsAuthorized
+                ? []
+                : active?.currentSandboxStage === 'post_gate_2_sync'
+                  ? [active.currentSpecWorktreePath, active.currentCodeWorktreePath].filter(
+                      (p): p is string => Boolean(p),
+                    )
+                  : [active?.currentSpecWorktreePath].filter((p): p is string => Boolean(p));
 
             return new SandboxedDurableExecutionEnv({
               envId: `orchestrator:${projectConfig.id}:${threadId}`,
@@ -1209,8 +1153,6 @@ export class ThreadOrchestratorManager {
         currentProjectConfig: projectConfig,
         currentTurnSenderIsAuthorized: true,
         turnSubmittedGate1: false,
-        turnCancelledSubagent: false,
-        turnRolledBackCodeWorktree: false,
         turnRepliedSubagent: false,
         turnSteeredSubagent: false,
         turnDeniedUnauthorizedEdit: false,
@@ -1250,18 +1192,14 @@ export class ThreadOrchestratorManager {
         status: 'blocked_uninitialized',
         replyText: politeReply,
         wokeFromHibernation: false,
-        cancelledSubagent: false,
-        rolledBackCodeWorktree: false,
         conclusionFirst: inspectConclusionFirstReply(politeReply),
         interviewQuestionCount: 0,
         chatLogQueriesExecuted: [],
       };
     }
 
-    // 2. Check active background spec-apply Subagent for Q&A vs transactional cancellation.
+    // 2. Check active background spec-apply Subagent for progress Q&A, ask_bot reply, or live steering.
     const activeRun = this.getActiveBackgroundRun(projectConfig.id, threadId);
-    let cancelledSubagent = false;
-    let rolledBackCodeWorktree = false;
     let activeRunStatusNote: string | undefined;
 
     const { session, wokeFromHibernation } = await this.acquireOrWakeSession(
@@ -1273,8 +1211,6 @@ export class ThreadOrchestratorManager {
     );
     session.currentOnToolStep = input.onToolStep;
     session.turnSubmittedGate1 = false;
-    session.turnCancelledSubagent = false;
-    session.turnRolledBackCodeWorktree = false;
     session.turnRepliedSubagent = false;
     session.turnSteeredSubagent = false;
     session.turnDeniedUnauthorizedEdit = false;
@@ -1296,72 +1232,35 @@ export class ThreadOrchestratorManager {
       session.currentTurnSenderIsAuthorized = senderAuthorizedForTaskEdits;
 
       if (activeRun && activeRun.isRunning()) {
-        if (input.intentOverride === 'requirement_change') {
-          if (!senderAuthorizedForTaskEdits) {
-            const deniedText =
-              'Only the task requester or a Project Maintainer may modify requirements while execution is running.';
-            this.armIdleHibernationTimer(session);
-            return {
-              status: 'unauthorized_mid_task_edit',
-              replyText: deniedText,
-              conversationId: String(session.conversation.id),
-              durableDir: session.durableDir,
-              wokeFromHibernation,
-              cancelledSubagent: false,
-              rolledBackCodeWorktree: false,
-              conclusionFirst: inspectConclusionFirstReply(deniedText),
-              interviewQuestionCount: 0,
-              chatLogQueriesExecuted: [],
-              workflowState: currentWorkflow,
-            };
-          }
-
-          const slugToRollback =
-            input.changeSlug ?? currentWorkflow?.changeSlug ?? activeRun.changeSlug;
-          await activeRun.cancel();
-          this.backgroundRuns.delete(this.sessionKey(projectConfig.id, threadId));
-          cancelledSubagent = true;
-
-          await this.options.worktreePort.rollbackCodeWorktree(
-            projectConfig.id,
-            slugToRollback,
-          );
-          rolledBackCodeWorktree = true;
-          session.currentSandboxStage = 'pre_gate_1';
-        } else {
-          // Zero natural-language regex pre-classification: keep Execution Subagent alive by default
-          // and expose live progress + pending ask_bot question so Orchestrator routes via explicit tools
-          // (`reply_subagent`, `steer_subagent`, `cancel_and_revise_spec`, or direct progress Q&A answer).
-          const hb = activeRun.latestHeartbeat();
-          const lp = currentWorkflow?.liveProgress;
-          const useDocProgress = Boolean(lp && (!hb || lp.updatedAt >= hb.timestamp));
-          const pendingQ = activeRun.pendingQuestion();
-          const statusParts: string[] = [];
-          if (useDocProgress && lp) {
-            statusParts.push(
-              `[Live Background Subagent Status — DO NOT INTERRUPT UNLESS USER CHANGES REQUIREMENTS]: stage=${lp.stage}, action="${lp.action}", round=${lp.reworkRound}/${lp.maxReworkRounds}, elapsedMs=${lp.elapsedMs}.`,
-            );
-          } else if (hb) {
-            statusParts.push(
-              `[Live Background Subagent Status — DO NOT INTERRUPT UNLESS USER CHANGES REQUIREMENTS]: stage=${hb.stage}, action="${hb.action}", round=${hb.reworkRound ?? 1}/${hb.maxReworkRounds}, elapsedMs=${hb.elapsedMs}.`,
-            );
-          } else {
-            statusParts.push(
-              `[Live Background Subagent Status — DO NOT INTERRUPT UNLESS USER CHANGES REQUIREMENTS]: change="${activeRun.changeSlug}" is actively running.`,
-            );
-          }
-          if (pendingQ) {
-            statusParts.push(
-              `[Parked ask_bot Question Awaiting reply_subagent (questionId=${pendingQ.questionId})]: "${pendingQ.question}"`,
-            );
-          }
+        const hb = activeRun.latestHeartbeat();
+        const lp = currentWorkflow?.liveProgress;
+        const useDocProgress = Boolean(lp && (!hb || lp.updatedAt >= hb.timestamp));
+        const pendingQ = activeRun.pendingQuestion();
+        const statusParts: string[] = [];
+        if (useDocProgress && lp) {
           statusParts.push(
-            senderAuthorizedForTaskEdits
-              ? '[Sender Authorization]: Authorized task requester / Maintainer (may answer via reply_subagent, guide via steer_subagent, or cancel via cancel_and_revise_spec if requirements genuinely changed).'
-              : '[Sender Authorization]: Read-only group Member (may ask progress questions ONLY; do NOT call reply_subagent, steer_subagent, or cancel_and_revise_spec).',
+            `[Live Background Subagent Status]: stage=${lp.stage}, action="${lp.action}", round=${lp.reworkRound}/${lp.maxReworkRounds}, elapsedMs=${lp.elapsedMs}.`,
           );
-          activeRunStatusNote = statusParts.join('\n');
+        } else if (hb) {
+          statusParts.push(
+            `[Live Background Subagent Status]: stage=${hb.stage}, action="${hb.action}", round=${hb.reworkRound ?? 1}/${hb.maxReworkRounds}, elapsedMs=${hb.elapsedMs}.`,
+          );
+        } else {
+          statusParts.push(
+            `[Live Background Subagent Status]: change="${activeRun.changeSlug}" is actively running.`,
+          );
         }
+        if (pendingQ) {
+          statusParts.push(
+            `[Parked ask_bot Question Awaiting reply_subagent (questionId=${pendingQ.questionId})]: "${pendingQ.question}"`,
+          );
+        }
+        statusParts.push(
+          senderAuthorizedForTaskEdits
+            ? '[Sender Authorization]: Authorized task requester / Maintainer (may answer via reply_subagent, or update changes/<slug>/ and guide live Coder via steer_subagent without killing or rolling back Code worktree).'
+            : '[Sender Authorization]: Read-only group Member (may ask progress questions ONLY; do NOT modify files or call reply_subagent / steer_subagent).',
+        );
+        activeRunStatusNote = statusParts.join('\n');
       }
 
     // 3. First-time Maintainer onboarding provisioning & empty-repo vs Legacy Spec Bootstrap branching.
@@ -1413,15 +1312,10 @@ export class ThreadOrchestratorManager {
       if (session.currentSpecWorktreePath) {
         doc.specWorktreePath = session.currentSpecWorktreePath;
       }
-      if (session.currentCodeWorktreePath && !rolledBackCodeWorktree) {
+      if (session.currentCodeWorktreePath) {
         doc.codeWorktreePath = session.currentCodeWorktreePath;
       }
-      if (rolledBackCodeWorktree) {
-        doc.codeWorktreePath = null;
-        doc.stage = 'intake';
-        doc.sandboxStage = 'pre_gate_1';
-        doc.gate1Approved = false;
-      } else if (!projectConfig.initialized) {
+      if (!projectConfig.initialized) {
         doc.stage = 'initializing';
         doc.sandboxStage = 'pre_gate_1';
       }
@@ -1495,8 +1389,6 @@ export class ThreadOrchestratorManager {
         wokeFromHibernation,
         provisionedWorkspace,
         onboardingMode,
-        cancelledSubagent,
-        rolledBackCodeWorktree,
         conclusionFirst: inspectConclusionFirstReply(hookTurn.replyText),
         interviewQuestionCount: qCount,
         chatLogQueriesExecuted: [],
@@ -1577,11 +1469,9 @@ export class ThreadOrchestratorManager {
       BACKGROUND_CONTEXT,
     );
 
-    const effectiveContent = cancelledSubagent
-      ? `[System Notice: Active background Subagent was cancelled and Code worktree was rolled back due to mid-execution requirement change. Update the Spec delta under changes/ and route back through Gate-1 approval.]\n\n${messageText}`
-      : activeRunStatusNote
-        ? `${activeRunStatusNote}\n\n${messageText}`
-        : messageText;
+    const effectiveContent = activeRunStatusNote
+      ? `${activeRunStatusNote}\n\n${messageText}`
+      : messageText;
 
     const baseCtx = input.context ?? BACKGROUND_CONTEXT;
     const turnCtx = input.signal ? withAbortSignal(input.signal, baseCtx) : baseCtx;
@@ -1626,9 +1516,6 @@ export class ThreadOrchestratorManager {
       BACKGROUND_CONTEXT,
     );
 
-    const finalCancelledSubagent = cancelledSubagent || session.turnCancelledSubagent;
-    const finalRolledBackCodeWorktree =
-      rolledBackCodeWorktree || session.turnRolledBackCodeWorktree;
     const recordedResolutionsObj =
       session.turnRecordedCommentResolutions.size > 0
         ? Object.fromEntries(session.turnRecordedCommentResolutions.entries())
@@ -1644,8 +1531,6 @@ export class ThreadOrchestratorManager {
         wokeFromHibernation,
         provisionedWorkspace,
         onboardingMode: onboardingMode ?? undefined,
-        cancelledSubagent: finalCancelledSubagent,
-        rolledBackCodeWorktree: finalRolledBackCodeWorktree,
         ...(session.turnRepliedSubagent ? { repliedSubagent: true } : {}),
         ...(session.turnSteeredSubagent ? { steeredSubagent: true } : {}),
         ...(recordedResolutionsObj ? { recordedCommentResolutions: recordedResolutionsObj } : {}),
@@ -1658,105 +1543,5 @@ export class ThreadOrchestratorManager {
     } finally {
       session.currentOnToolStep = undefined;
     }
-  }
-
-  /**
-   * Handles `[ Pause & Revise Requirement ]` card button action:
-   * allows only the task requester or a Project Maintainer, immediately cancels
-   * any running `Subagent` via `pi-durable`, rolls back `Code worktree`, and
-   * preserves durable `Spec` context in-thread for requirement edits.
-   */
-  public async handlePauseAndRevise(
-    input: PauseAndReviseInput,
-  ): Promise<PauseAndReviseResult> {
-    const { projectConfig, threadId, operatorId } = input;
-    const { session } = await this.acquireOrWakeSession(
-      projectConfig,
-      threadId,
-      undefined,
-      undefined,
-      input.changeSlug,
-    );
-
-    const existingDoc = await session.harness.snapshot(
-      ThreadWorkflowDoc,
-      session.conversation.id,
-      BACKGROUND_CONTEXT,
-    );
-
-    const requesterId = existingDoc?.requesterId ?? '';
-    const authorized =
-      isMaintainer(projectConfig, operatorId) ||
-      (requesterId.length > 0 && requesterId === operatorId);
-
-    if (!authorized) {
-      this.armIdleHibernationTimer(session);
-      return {
-        authorized: false,
-        cancelledSubagent: false,
-        rolledBackCodeWorktree: false,
-        stage: existingDoc?.stage,
-        message:
-          'Permission denied: only the task requester or a Project Maintainer can pause and revise requirements.',
-      };
-    }
-
-    let cancelledSubagent = false;
-    const activeRun = this.getActiveBackgroundRun(projectConfig.id, threadId);
-    if (activeRun) {
-      await activeRun.cancel();
-      this.backgroundRuns.delete(this.sessionKey(projectConfig.id, threadId));
-      cancelledSubagent = true;
-    }
-
-    const targetSlug =
-      input.changeSlug ?? existingDoc?.changeSlug ?? activeRun?.changeSlug;
-    let rolledBackCodeWorktree = false;
-    if (targetSlug) {
-      await this.options.worktreePort.rollbackCodeWorktree(projectConfig.id, targetSlug);
-      rolledBackCodeWorktree = true;
-    }
-
-    session.currentSandboxStage = 'pre_gate_1';
-    session.currentCodeWorktreePath = undefined;
-
-    const updated = await session.conversation.commit(async (tx) => {
-      const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
-      doc.stage = 'paused';
-      doc.sandboxStage = 'pre_gate_1';
-      doc.codeWorktreePath = null;
-      doc.gate1Approved = false;
-      if (targetSlug) {
-        doc.changeSlug = targetSlug;
-      }
-      return cloneWorkflowDocState(doc);
-    }, BACKGROUND_CONTEXT);
-
-    await session.conversation.submit(
-      {
-        type: 'write',
-        entry: {
-          kind: 'specovo.thread.paused',
-          data: {
-            operatorId,
-            changeSlug: targetSlug ?? null,
-            cancelledSubagent,
-            rolledBackCodeWorktree,
-          },
-        },
-      },
-      BACKGROUND_CONTEXT,
-    );
-
-    this.armIdleHibernationTimer(session);
-
-    return {
-      authorized: true,
-      cancelledSubagent,
-      rolledBackCodeWorktree,
-      stage: updated.stage,
-      message:
-        'Execution paused and Code worktree rolled back cleanly. Reply in this thread to revise the Spec and re-submit Gate 1.',
-    };
   }
 }

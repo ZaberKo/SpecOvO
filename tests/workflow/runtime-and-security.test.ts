@@ -5,7 +5,7 @@ import {
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
-import { branchExists } from '../../src/execution/index.js';
+import { branchExists, runGit } from '../../src/execution/index.js';
 import {
   APPROVAL_CARD_ACTIONS,
   PROGRESS_CARD_ACTIONS,
@@ -23,8 +23,8 @@ import {
   writeChangeFilesInWorktree,
 } from './helpers.js';
 
-describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security Boundaries', () => {
-  it('answers casual in-flight Q&A without disturbing running spec-apply Subagent, then cancels Subagent and rolls back Code worktree on mid-flight requirement change', async () => {
+describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery & Security Boundaries', () => {
+  it('answers casual in-flight Q&A, denies unauthorized Member steer attempts, and commits Bot Spec updates + steers active Coder in-place without rolling back Code worktree while surfacing Spec Delta Since Gate 1 at Gate 2', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'export-svc',
       baseBranch: 'develop',
@@ -37,33 +37,12 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
     const coderStarted = new Promise<void>((resolve) => {
       coderStartedResolve = resolve;
     });
-
-    sb.fauxOrch.setResponses([
-      fauxAssistantMessage('Captured contact CSV export request; ready to compile Gate-1 plan.'),
-      fauxAssistantMessage('Coder CLI is currently running step 1.1 in the sandboxed Code worktree.'),
-      fauxAssistantMessage(
-        [
-          fauxToolCall('cancel_and_revise_spec', {
-            reason: 'Unauthorized member requested adding home address column',
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-      fauxAssistantMessage(
-        'Only the task requester or a Project Maintainer may modify requirements while execution is running.',
-      ),
-      fauxAssistantMessage(
-        [
-          fauxToolCall('cancel_and_revise_spec', {
-            reason: 'Requester added phone number column to export',
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-      fauxAssistantMessage(
-        'Cancelled active build and rolled back Code worktree. Updating Spec delta to add the phone number column before re-submitting Gate 1.',
-      ),
-    ]);
+    let releaseFirstCoderResolve!: () => void;
+    const releaseFirstCoder = new Promise<void>((resolve) => {
+      releaseFirstCoderResolve = resolve;
+    });
+    const coderCommands: string[] = [];
+    let coderPassCount = 0;
 
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
@@ -73,17 +52,54 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       auditorModel: sb.auditorModel,
       bashExecutor: async (req) => {
         if (req.command.includes('Execute spec-apply for approved change')) {
-          coderStartedResolve();
-          return new Promise((resolve) => {
-            const finishCancel = () => {
-              resolve({ exitCode: 130, stdout: '', stderr: 'cancelled', cancelled: true });
-            };
-            if (req.signal?.aborted) {
-              finishCancel();
-              return;
+          coderPassCount += 1;
+          coderCommands.push(req.command);
+          if (coderPassCount === 1) {
+            coderStartedResolve();
+            await releaseFirstCoder;
+          }
+          if (req.codeWorktreePath && req.specWorktreePath && req.changeSlug) {
+            await fs.mkdir(path.join(req.codeWorktreePath, 'src'), { recursive: true });
+            await fs.writeFile(
+              path.join(req.codeWorktreePath, 'src', 'export.ts'),
+              `export const exportedPass = ${coderPassCount};\n`,
+              'utf8',
+            );
+            await runGit(req.codeWorktreePath, ['add', '-A']);
+            const st = await runGit(req.codeWorktreePath, ['status', '--porcelain']);
+            if (st.stdout.trim().length > 0) {
+              await runGit(req.codeWorktreePath, ['commit', '-m', `Coder pass ${coderPassCount}`]);
             }
-            req.signal?.addEventListener('abort', finishCancel, { once: true });
-          });
+            const tasksPath = path.join(
+              req.specWorktreePath,
+              'changes',
+              req.changeSlug,
+              'tasks.md',
+            );
+            const rawTasks = await fs.readFile(tasksPath, 'utf8');
+            await fs.writeFile(
+              tasksPath,
+              rawTasks.replace(/^-\s*\[\s\]\s+/gm, '- [x] '),
+              'utf8',
+            );
+          }
+          return { exitCode: 0, stdout: `Coder pass ${coderPassCount} complete.\n`, stderr: '' };
+        }
+        if (req.command.includes('Perform an independent, fresh-context Gate-2 verification')) {
+          return {
+            exitCode: 0,
+            stdout: `\`\`\`json\n${JSON.stringify(
+              {
+                mustFix: [],
+                notes: [],
+                implicitDecisions: [],
+                summary: 'Fresh-session Reviewer verified steered contact export.',
+              },
+              null,
+              2,
+            )}\n\`\`\``,
+            stderr: '',
+          };
         }
         return { exitCode: 0, stdout: 'ok\n', stderr: '' };
       },
@@ -97,6 +113,60 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
         rootMessageId: 'om_root_inflight_1',
         requesterId: 'ou_member_1',
       });
+
+      const exportSpecPath = path.join(
+        task.specWorktreePath!,
+        'changes',
+        'export-contacts',
+        'specs',
+        'contacts',
+        'export.md',
+      );
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage('Captured contact CSV export request; ready to compile Gate-1 plan.'),
+        fauxAssistantMessage(
+          'Coder CLI is currently running step 1.1 in the sandboxed Code worktree.',
+        ),
+        fauxAssistantMessage(
+          [
+            fauxToolCall('steer_subagent', {
+              guidance: 'Unauthorized member requested adding home address column',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage(
+          'Only the task requester or a Project Maintainer may steer requirements while execution is running.',
+        ),
+        fauxAssistantMessage(
+          [
+            fauxToolCall('write', {
+              path: exportSpecPath,
+              content: [
+                '# Contacts CSV Export',
+                '',
+                '## Purpose & Scope',
+                'Exports contact rows.',
+                '',
+                '## Requirements & Scenarios',
+                '',
+                '### Contact Columns',
+                'Exports SHALL include name, email, and phone columns.',
+                '',
+              ].join('\n'),
+            }),
+            fauxToolCall('steer_subagent', {
+              guidance:
+                'Include phone number column per updated changes/export-contacts/specs/contacts/export.md.',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage(
+          'Updated changes/export-contacts/specs/contacts/export.md and steered active Coder in-place without rolling back Code worktree.',
+        ),
+      ]);
 
       // Requester opens the Orchestrator thread during intake
       await runtime.handleRoutedTurn({
@@ -167,6 +237,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       await coderStarted;
       expect(runtime.gate.isExecutionRunning('export-svc', 'export-contacts')).toBe(true);
       const runningTask = sb.store.readTaskState('export-svc', 'export-contacts');
+      expect(runningTask.gate1ApprovedSpecCommitSha).toMatch(/^[0-9a-f]{40}$/);
       const codeWt = runningTask.codeWorktreePath!;
 
       // 1. Casual progress question in-thread -> answered immediately without disturbing Subagent!
@@ -187,7 +258,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       });
       expect(runtime.gate.isExecutionRunning('export-svc', 'export-contacts')).toBe(true);
 
-      // 1b. Non-requester Member (`ou_member_2`) attempting mid-flight requirement edit is denied without cancelling Subagent!
+      // 1b. Non-requester Member (`ou_member_2`) attempting mid-flight requirement steer is denied!
       await runtime.handleRoutedTurn({
         projectId: 'export-svc',
         chatId: 'oc_export_group',
@@ -205,7 +276,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       });
       expect(runtime.gate.isExecutionRunning('export-svc', 'export-contacts')).toBe(true);
 
-      // 2. Requester (`ou_member_1`) modifies requirements mid-execution -> cancels Subagent & rolls back Code worktree!
+      // 2. Requester (`ou_member_1`) modifies requirements mid-execution -> Bot commits Spec delta & steers active Coder in-place!
       await runtime.handleRoutedTurn({
         projectId: 'export-svc',
         chatId: 'oc_export_group',
@@ -221,16 +292,23 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
         rawText: 'Also add a phone number column to the export',
         timestamp: new Date().toISOString(),
       });
+
+      releaseFirstCoderResolve();
       await runtime.gate.whenIdle();
 
-      expect(runtime.gate.isExecutionRunning('export-svc', 'export-contacts')).toBe(false);
-      await expect(fs.access(codeWt)).rejects.toThrow();
-      expect(await branchExists(sb.targetRepoPath, 'specovo/code/export-contacts')).toBe(false);
+      expect(coderPassCount).toBe(2);
+      expect(coderCommands[1]).toContain('Live Steering Guidance');
+      expect(coderCommands[1]).toContain('Include phone number column');
+      await expect(fs.access(codeWt)).resolves.toBeUndefined();
+      expect(await branchExists(sb.targetRepoPath, 'specovo/code/export-contacts')).toBe(true);
 
-      const resetTask = sb.store.readTaskState('export-svc', 'export-contacts');
-      expect(resetTask.stage).toBe('intake');
-      expect(resetTask.codeWorktreePath).toBeUndefined();
-      expect(resetTask.approvalState.gate1?.status).toBe('changes_requested');
+      const atGate2 = sb.store.readTaskState('export-svc', 'export-contacts');
+      expect(atGate2.stage).toBe('outcome_review');
+      expect(atGate2.codeWorktreePath).toBe(codeWt);
+      expect(atGate2.riskTier).toBe('yellow');
+      const gate2Plain = sb.feishu.extractDocPlainText(atGate2.gate2DocToken!);
+      expect(gate2Plain).toContain('Spec Delta Since Gate 1');
+      expect(gate2Plain).toContain('changes/export-contacts/specs/contacts/export.md');
     } finally {
       await runtime.dispose();
     }
@@ -566,7 +644,7 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       await runtime.gate.whenIdle();
 
       expect(coderAttempt).toBe(2);
-      expect(coderPrompts[1]).toContain('Supplemental Thread Recovery Guidance');
+      expect(coderPrompts[1]).toContain('Supplemental Thread & Live Steering Guidance');
       expect(coderPrompts[1]).toContain('Guard rows.length === 0 before reading header columns');
       expect(sb.store.readTaskState('export-svc', 'fix-empty-header').stage).toBe('outcome_review');
     } finally {

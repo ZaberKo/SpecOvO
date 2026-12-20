@@ -162,13 +162,9 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       },
     };
 
-    const rollbacks: Array<{ projectId: string; changeSlug: string }> = [];
     const provisions: string[] = [];
 
     const worktreePort: WorktreeLifecyclePort = {
-      async rollbackCodeWorktree(projectId, changeSlug) {
-        rollbacks.push({ projectId, changeSlug });
-      },
       async provisionInitialWorkspace(projectId) {
         provisions.push(projectId);
         return {
@@ -197,7 +193,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       chatLogPort,
       worktreePort,
       bashExecutor,
-      rollbacks,
       provisions,
       bashCalls,
     };
@@ -409,7 +404,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     await emptyManager.closeAll();
   });
 
-  it('answers Chinese progress queries without `?` from centralized Orchestrator state, relays reply_subagent clarifications without false rollback, blocks unauthorized Member edits, and runs explicit cancel_and_revise_spec on requirement pivot', async () => {
+  it('answers Chinese progress queries without `?` from centralized Orchestrator state, relays reply_subagent clarifications without false disruption, blocks unauthorized Member edits, and commits Spec delta + steers active Execution Subagent via steer_subagent on requirement pivot', async () => {
     const setup = createTestSetup();
     setup.faux.setResponses([
       fauxAssistantMessage('Initial Export Spec drafted and submitted to Gate 1.'),
@@ -432,27 +427,32 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
         { stopReason: 'toolUse' },
       ),
       fauxAssistantMessage('已将本地 5432 测试端口确认传递给实时运行的 Coder 会话继续执行。'),
-      // Turn 4: Unauthorized third member (`ou_member_2`) asks to cancel -> Orchestrator tool enforces requester/Maintainer check!
+      // Turn 4: Unauthorized third member (`ou_member_2`) tries `steer_subagent` -> Orchestrator tool enforces requester/Maintainer check!
       fauxAssistantMessage(
         [
-          fauxToolCall('cancel_and_revise_spec', {
-            reason: 'Unauthorized member tried to alter export columns',
+          fauxToolCall('steer_subagent', {
+            guidance: 'Unauthorized member tried to alter export columns',
           }),
         ],
         { stopReason: 'toolUse' },
       ),
-      fauxAssistantMessage('仅任务发起人或项目 Maintainer 可以中断当前构建并修改需求。'),
-      // Turn 5: Authorized requester (`ou_member_1`) pivots requirement in Chinese ("导出还需要加一列手机号") -> invokes `cancel_and_revise_spec`!
+      fauxAssistantMessage('仅任务发起人或项目 Maintainer 可以修改当前需求或引导构建。'),
+      // Turn 5: Authorized requester (`ou_member_1`) adds requirement in Chinese ("导出还需要加一列手机号") -> updates `changes/fix-export/` and invokes `steer_subagent` WITHOUT killing Subagent or rolling back Code worktree!
       fauxAssistantMessage(
         [
-          fauxToolCall('cancel_and_revise_spec', {
-            reason: '导出需要新增手机号列，回滚当前代码并重新提交 Gate 1 审批',
+          fauxToolCall('write', {
+            path: 'changes/fix-export/proposal.md',
+            content:
+              '# Change Proposal: CSV User Export\n\n## Why\nExport users including phone column.\n\n## Affected Capabilities\n- `export/users.md` (new)\n\n## Out of Scope\n- XLSX\n',
+          }),
+          fauxToolCall('steer_subagent', {
+            guidance: '已将手机号列写入 changes/fix-export/proposal.md，请在现有 Code worktree 中增量补齐手机号列导出。',
           }),
         ],
         { stopReason: 'toolUse' },
       ),
       fauxAssistantMessage(
-        '已终止后台构建并回滚 Code worktree，正在将手机号列更新至 Spec 变更包并重新提交 Gate 1 审批。',
+        '已更新 changes/fix-export/ 规格并通过 steer 实时引导后台 Coder 在现有 Code worktree 中增量补齐手机号列。',
       ),
     ]);
 
@@ -514,6 +514,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       heartbeatIntervalMs: 50,
     });
 
+    let deliveredSteerGuidance: string | undefined;
     const bgHandle = {
       ...rawHandle,
       latestHeartbeat: () => undefined,
@@ -528,6 +529,10 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       }),
       deliverBotReply: async (reply: { replyText: string }) => {
         deliveredClarification = reply.replyText;
+        return true;
+      },
+      steerSubagent: async (steer: { guidance: string }) => {
+        deliveredSteerGuidance = steer.guidance;
         return true;
       },
     };
@@ -546,7 +551,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     manager.attachBackgroundSpecApply('proj-alpha', 'omt_live_build', bgHandle);
     expect(bgHandle.isRunning()).toBe(true);
 
-    // 1. Chinese progress question WITHOUT `?` -> answered immediately, zero false rollback!
+    // 1. Chinese progress question WITHOUT `?` -> answered immediately from centralized progress!
     const qaReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -555,13 +560,10 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     });
 
     expect(qaReply.status).toBe('answered');
-    expect(qaReply.cancelledSubagent).toBe(false);
-    expect(qaReply.rolledBackCodeWorktree).toBe(false);
     expect(bgHandle.isRunning()).toBe(true);
     expect(subagentSignalAborted).toBe(false);
-    expect(setup.rollbacks).toHaveLength(0);
 
-    // 2. Chinese clarification answer WITHOUT `?` -> relayed via `reply_subagent`, zero false rollback!
+    // 2. Chinese clarification answer WITHOUT `?` -> relayed via `reply_subagent`!
     const relayReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -570,11 +572,10 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     });
     expect(relayReply.status).toBe('answered');
     expect(relayReply.repliedSubagent).toBe(true);
-    expect(relayReply.cancelledSubagent).toBe(false);
     expect(deliveredClarification).toBe('用本地 5432 测试端口就行');
     expect(bgHandle.isRunning()).toBe(true);
 
-    // 3. Unrelated Member (`ou_member_2`) tries both in-thread `cancel_and_revise_spec` AND `[ Pause & Revise Requirement ]` -> rejected!
+    // 3. Unrelated Member (`ou_member_2`) tries in-thread `steer_subagent` -> rejected, run stays untouched!
     const unauthChatPivot = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -582,40 +583,30 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       messageText: '把导出改成 JSON 格式',
     });
     expect(unauthChatPivot.status).toBe('unauthorized_mid_task_edit');
-    expect(unauthChatPivot.cancelledSubagent).toBe(false);
+    expect(deliveredSteerGuidance).toBeUndefined();
     expect(bgHandle.isRunning()).toBe(true);
 
-    const unauthorizedPause = await manager.handlePauseAndRevise({
-      projectConfig: setup.projectConfig,
-      threadId: 'omt_live_build',
-      operatorId: 'ou_member_2',
-      changeSlug: 'fix-export',
-    });
-
-    expect(unauthorizedPause.authorized).toBe(false);
-    expect(unauthorizedPause.cancelledSubagent).toBe(false);
-    expect(bgHandle.isRunning()).toBe(true);
-    expect(setup.rollbacks).toHaveLength(0);
-
-    // 4. Requester (`ou_member_1`) pivots requirement in Chinese -> explicit `cancel_and_revise_spec` cancels Subagent + rolls back Code worktree!
-    const pivotReply = await manager.handleThreadMessage({
+    // 4. Requester (`ou_member_1`) adds requirement in Chinese -> updates `changes/fix-export/` and steers live Subagent WITHOUT killing or rolling back!
+    const steerReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
       senderId: 'ou_member_1',
       messageText: '导出还需要加一列手机号',
       changeSlug: 'fix-export',
+      specWorktreePath: specWorktreeDir,
     });
 
-    expect(pivotReply.status).toBe('answered');
-    expect(pivotReply.cancelledSubagent).toBe(true);
-    expect(pivotReply.rolledBackCodeWorktree).toBe(true);
-    expect(subagentSignalAborted).toBe(true);
-    expect(setup.rollbacks).toEqual([{ projectId: 'proj-alpha', changeSlug: 'fix-export' }]);
-    expect(pivotReply.workflowState?.stage).toBe('intake');
-    expect(pivotReply.workflowState?.gate1Approved).toBe(false);
+    expect(steerReply.status).toBe('answered');
+    expect(steerReply.steeredSubagent).toBe(true);
+    expect(subagentSignalAborted).toBe(false);
+    expect(bgHandle.isRunning()).toBe(true);
+    expect(deliveredSteerGuidance).toContain('手机号列');
+    expect(
+      await fs.readFile(path.join(specWorktreeDir, 'changes', 'fix-export', 'proposal.md'), 'utf8'),
+    ).toContain('phone column');
 
-    await expect(rawHandle.result).rejects.toThrow(AgentRuntimeError);
     await manager.closeAll();
+    await expect(rawHandle.result).rejects.toThrow(AgentRuntimeError);
   });
 
   it('enforces directory boundary and pre-sync baseline spec immutability in SandboxedDurableExecutionEnv', async () => {
@@ -729,9 +720,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       globalConfig: () => store.readGlobalConfig(),
       chatLogPort: store,
       bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
-      worktreePort: {
-        async rollbackCodeWorktree() {},
-      },
+      worktreePort: {},
       includeRecentBotInvocations: true,
     });
 

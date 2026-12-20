@@ -21,8 +21,8 @@ function clip(text: string, max = MAX_FEEDBACK_CHARS): string {
  */
 export function buildBatchRevisionPrompt(request: SpecRevisionRequest): string {
   const header =
-    request.reason === 'gate2_requirement_change'
-      ? `[System Notice: Gate-2 feedback requests a requirement / rule change for change \`${request.task.slug}\`. The Code worktree was rolled back. Revise ONLY the Spec delta under changes/${request.task.slug}/ (proposal.md, specs/**, tasks.md) so it can re-enter Gate-1 review as Round ${request.nextRound}. Never edit baseline OVERVIEW.md, CONSTITUTION.md, or specs/** directly; express rule changes as Global Updates only if explicitly requested.]`
+    request.reason === 'gate2_request_changes'
+      ? `[System Notice: A Project Maintainer requested changes at Gate 2 for change \`${request.task.slug}\` (Code worktree is preserved for incremental rework). If the feedback modifies, adds, or removes product requirements, scenarios, or explicitly requested Global Updates, update the Spec delta under changes/${request.task.slug}/ (proposal.md, specs/**, tasks.md); if the feedback reports pure implementation bugs against the existing Spec, leave changes/${request.task.slug}/{proposal.md,specs/**} untouched. Never edit baseline OVERVIEW.md, CONSTITUTION.md, or specs/** directly, and never heuristically auto-promote remarks into CONSTITUTION.md unless explicitly requested.]`
       : `[System Notice: A Project Maintainer requested changes on the Gate-1 review Cloud Doc for change \`${request.task.slug}\`. Apply every inline comment below to the canonical Git files under changes/${request.task.slug}/ so the next review is Round ${request.nextRound}. Never edit baseline OVERVIEW.md, CONSTITUTION.md, or specs/** directly.]`;
 
   const commentLines = request.comments.map((comment, index) => {
@@ -75,7 +75,6 @@ export class OrchestratorSpecRevisionAuthor implements SpecRevisionAuthor {
       messageText: buildBatchRevisionPrompt(request),
       changeSlug: request.task.slug,
       specWorktreePath: request.specWorktreePath,
-      intentOverride: 'requirement_change',
       allowBatchQuestions: true,
     });
 

@@ -71,7 +71,7 @@ export const CHANGES_FLOW_FIELDS = {
   approvalRemark: "Approval Confirmation / Rejection Remark",
   coder: "Coder",
   reviewer: "Reviewer",
-  pauseOrCancel: "Pause / Cancel",
+  abandonOrClose: "Abandon / Close",
   oneClickRevert: "One-Click Revert",
 } as const;
 
@@ -98,8 +98,7 @@ export const APPROVAL_ACTION_OPTIONS = [
   "Reject",
 ] as const;
 
-export const PAUSE_CANCEL_OPTIONS = [
-  "Pause & Revise",
+export const ABANDON_CLOSE_OPTIONS = [
   "Abandon & Close",
 ] as const;
 
@@ -364,9 +363,9 @@ export function buildChangesFlowFieldSchemas(
       options: overrideOptions,
     },
     {
-      fieldName: CHANGES_FLOW_FIELDS.pauseOrCancel,
+      fieldName: CHANGES_FLOW_FIELDS.abandonOrClose,
       type: BitableFieldType.SingleSelect,
-      options: PAUSE_CANCEL_OPTIONS.map((name) => ({ name })),
+      options: ABANDON_CLOSE_OPTIONS.map((name) => ({ name })),
     },
     {
       fieldName: CHANGES_FLOW_FIELDS.oneClickRevert,
@@ -869,10 +868,7 @@ export function formatFlaggedDecisionSummary(task: BitableTaskState): string {
   return task.flaggedDecisions.map((item, idx) => `${idx + 1}. ${item}`).join("\n");
 }
 
-export function formatPauseCancelCell(stage: BitableTaskStage): string {
-  if (stage === "paused") {
-    return "Pause & Revise";
-  }
+export function formatAbandonCloseCell(stage: BitableTaskStage): string {
   if (stage === "abandoned") {
     return "Abandon & Close";
   }
@@ -911,7 +907,7 @@ export function taskStateToRow(task: BitableTaskState): BitableRecordFields {
     [CHANGES_FLOW_FIELDS.approvalRemark]: activeGate?.remark ?? "",
     [CHANGES_FLOW_FIELDS.coder]: task.coder ?? INHERIT_PROJECT_DEFAULT_OPTION,
     [CHANGES_FLOW_FIELDS.reviewer]: task.reviewer ?? INHERIT_PROJECT_DEFAULT_OPTION,
-    [CHANGES_FLOW_FIELDS.pauseOrCancel]: formatPauseCancelCell(task.stage),
+    [CHANGES_FLOW_FIELDS.abandonOrClose]: formatAbandonCloseCell(task.stage),
     [CHANGES_FLOW_FIELDS.oneClickRevert]: formatOneClickRevertCell(task.stage),
   };
 }
@@ -948,7 +944,7 @@ export type ChangesFlowEditEvaluation =
         riskTier: BitableRiskTier;
         checkedDecisions: string[];
       };
-      lifecycleAction?: "pause_and_revise" | "abandon_and_close";
+      lifecycleAction?: "abandon_and_close";
       triggerPairedRevert: boolean;
     }
   | {
@@ -965,7 +961,7 @@ export type ChangesFlowEditEvaluation =
 /**
  * Deterministically evaluates an inbound edit to a row in `Changes Flow Table`, enforcing:
  * 1. Read-only display column integrity (no manual forging of stage, risk tier, requester, etc.)
- * 2. Role & own-row authorization (`Maintainer` full control vs `Member` own-row `Pause / Cancel` only)
+ * 2. Role & own-row authorization (`Maintainer` full control vs `Member` own-row `Abandon / Close` only)
  * 3. `🟡` / `🔴` anti-rubber-stamp mandatory non-empty confirmation remark guard on `Approve`
  * 4. `typebox` schema & Tier-1 `agents` preset referential validation
  * 5. `Maintainer`-only `One-Click Revert` precondition verification on merged tasks
@@ -1005,7 +1001,7 @@ export function evaluateChangesFlowRowEdit(params: {
     }
   }
 
-  // Member strict dual-lock enforcement: only own-row `Pause / Cancel`
+  // Member strict dual-lock enforcement: only own-row `Abandon / Close`
   if (operatorRole === "member") {
     if (currentTask.requesterId !== operatorId) {
       return {
@@ -1015,13 +1011,13 @@ export function evaluateChangesFlowRowEdit(params: {
       };
     }
     const unauthorizedMemberFields = changedFields.filter(
-      (field) => field !== CHANGES_FLOW_FIELDS.pauseOrCancel,
+      (field) => field !== CHANGES_FLOW_FIELDS.abandonOrClose,
     );
     if (unauthorizedMemberFields.length > 0) {
       return {
         ok: false,
         kind: "permission_denied",
-        error: `Project Member "${operatorId}" is only authorized to edit "${CHANGES_FLOW_FIELDS.pauseOrCancel}" on own rows (attempted: ${unauthorizedMemberFields.join(", ")})`,
+        error: `Project Member "${operatorId}" is only authorized to edit "${CHANGES_FLOW_FIELDS.abandonOrClose}" on own rows (attempted: ${unauthorizedMemberFields.join(", ")})`,
       };
     }
   }
@@ -1058,7 +1054,7 @@ export function evaluateChangesFlowRowEdit(params: {
         checkedDecisions: string[];
       }
     | undefined;
-  let lifecycleAction: "pause_and_revise" | "abandon_and_close" | undefined;
+  let lifecycleAction: "abandon_and_close" | undefined;
   let triggerPairedRevert = false;
 
   // 1. Evaluate `Coder` and `Reviewer` override dropdowns
@@ -1212,9 +1208,9 @@ export function evaluateChangesFlowRowEdit(params: {
     }
   }
 
-  // 3. Evaluate `Pause / Cancel`
-  if (changedFields.includes(CHANGES_FLOW_FIELDS.pauseOrCancel)) {
-    const pauseAction = readCellString(mergedRow[CHANGES_FLOW_FIELDS.pauseOrCancel]);
+  // 3. Evaluate `Abandon / Close`
+  if (changedFields.includes(CHANGES_FLOW_FIELDS.abandonOrClose)) {
+    const abandonAction = readCellString(mergedRow[CHANGES_FLOW_FIELDS.abandonOrClose]);
     if (
       currentTask.stage === "merged" ||
       currentTask.stage === "reverted" ||
@@ -1223,20 +1219,17 @@ export function evaluateChangesFlowRowEdit(params: {
       return {
         ok: false,
         kind: "validation_error",
-        error: `Cannot pause or cancel task "${currentTask.slug}" in terminal stage "${currentTask.stage}"`,
+        error: `Cannot abandon or close task "${currentTask.slug}" in terminal stage "${currentTask.stage}"`,
       };
     }
-    if (pauseAction === "Pause & Revise") {
-      nextStage = "paused";
-      lifecycleAction = "pause_and_revise";
-    } else if (pauseAction === "Abandon & Close") {
+    if (abandonAction === "Abandon & Close") {
       nextStage = "abandoned";
       lifecycleAction = "abandon_and_close";
     } else {
       return {
         ok: false,
         kind: "validation_error",
-        error: `Invalid "${CHANGES_FLOW_FIELDS.pauseOrCancel}" value "${pauseAction}" (expected "Pause & Revise" or "Abandon & Close")`,
+        error: `Invalid "${CHANGES_FLOW_FIELDS.abandonOrClose}" value "${abandonAction}" (expected "Abandon & Close")`,
       };
     }
   }

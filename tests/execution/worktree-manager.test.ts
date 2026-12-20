@@ -219,7 +219,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     expect(await getSymbolicHeadBranch(targetRepoPath)).toBe('develop');
   });
 
-  it('performs whole-worktree transactional rollback on mid-coding requirement revision without leaving partial commits', async () => {
+  it('performs whole-worktree teardown on [ Abandon & Close ] without leaving partial commits on Target Code Repo', async () => {
     const baseHeadBefore = await getRefSha(targetRepoPath, 'refs/heads/develop');
     await manager.provisionSpecWorktree({ project, slug: 'export-csv' });
 
@@ -244,10 +244,8 @@ describe('DualWorktreeManager (Task 2.1)', () => {
 
     await fs.writeFile(path.join(codeWt.worktreePath, 'src', 'wip3.ts'), 'partial code', 'utf8');
 
-    // Requester triggers `[ Pause & Revise Requirement ]`
-    const rollback = await manager.rollbackCodeWorktree({ project, slug: 'export-csv' });
-    expect(rollback.removedWorktree).toBe(true);
-    expect(rollback.deletedBranch).toBe(true);
+    // Requester triggers `[ Abandon & Close ]` -> whole Code worktree + Spec worktree torn down cleanly
+    await manager.teardownTaskWorktrees({ project, slug: 'export-csv' });
 
     // Code worktree directory and `specovo/code/export-csv` branch are completely gone
     await expect(fs.access(codeWt.worktreePath)).rejects.toThrow();
@@ -257,11 +255,6 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     expect(await getRefSha(targetRepoPath, 'refs/heads/develop')).toBe(baseHeadBefore);
     const status = await runGit(targetRepoPath, ['status', '--porcelain']);
     expect(status.stdout.trim()).toBe('');
-
-    // Re-provisioning after re-passing Gate 1 starts cleanly from `develop` again
-    const reprovisioned = await manager.provisionCodeWorktree({ project, task: codingTask });
-    expect(reprovisioned.baseCommitSha).toBe(baseHeadBefore);
-    await expect(fs.access(path.join(reprovisioned.worktreePath, 'src', 'csv1.ts'))).rejects.toThrow();
   });
 
   it('rejects dirty primary checkouts, wrong primary branches, traversal slugs, and overlapping repo/home boundaries', async () => {

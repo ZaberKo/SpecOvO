@@ -279,7 +279,7 @@ function buildGroupPlainEvent(params: {
 
 describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () => {
   it(
-    'exercises multi-project isolation, pre-init Member block, empty & legacy Maintainer onboarding, Gate-1 inline comment Round-2 folding + yellow checker lock, Coder+Reviewer Must-Fix rework + mid-flight Q&A/pause rollback, concurrent Spec-first merge reconciliation, 3-tier Bitable sync + paired revert, and CLI/daemon restart recovery',
+    'exercises multi-project isolation, pre-init Member block, empty & legacy Maintainer onboarding, Gate-1 inline comment Round-2 folding + yellow checker lock, Coder+Reviewer Must-Fix rework + mid-flight Q&A + Bot-steered live Spec revision, concurrent Spec-first merge reconciliation, 3-tier Bitable sync + paired revert, and CLI/daemon restart recovery',
     async () => {
       const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-e2e-full-'));
       const specovoHome = path.join(tempRoot, 'specovo-home');
@@ -451,7 +451,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         },
       };
 
-      // Configurable bash executor driving mid-flight pause/Q&A, bounded Must-Fix rework, and Spec-first reconciliation.
+      // Configurable bash executor driving mid-flight Q&A + live steer_subagent, bounded Must-Fix rework, and Spec-first reconciliation.
       const recordedBashRequests: SandboxedBashRequest[] = [];
       const coderRoundBySlug = new Map<string, number>();
       const reviewerRoundBySlug = new Map<string, number>();
@@ -459,6 +459,10 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
       let taskAFirstCoderStartedResolve!: () => void;
       const taskAFirstCoderStarted = new Promise<void>((resolve) => {
         taskAFirstCoderStartedResolve = resolve;
+      });
+      let releaseTaskAFirstCoderResolve!: () => void;
+      const releaseTaskAFirstCoder = new Promise<void>((resolve) => {
+        releaseTaskAFirstCoderResolve = resolve;
       });
       let holdRestartTask = false;
       let restartTaskCoderStartedResolve!: () => void;
@@ -478,28 +482,11 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const isCoder = req.command.includes('Execute spec-apply for approved change');
 
         if (isCoder && req.codeWorktreePath && req.specWorktreePath) {
-          // Case A: Mid-flight Q&A + [ Pause & Revise Requirement ] rollback on Task A's initial post-Gate-1 run.
+          // Case A: Mid-flight Q&A + live `steer_subagent` Spec update on Task A's initial post-Gate-1 run.
           if (slug === 'task-a-bom' && holdFirstRunOfTaskA) {
             holdFirstRunOfTaskA = false;
-            // Commit partial progress (1 of 2 tasks) inside Code worktree to verify clean whole-worktree rollback!
-            await fs.writeFile(
-              path.join(req.codeWorktreePath, 'src', 'partial-wip.ts'),
-              'export const WIP = true;\n',
-              'utf8',
-            );
-            await runGit(req.codeWorktreePath, ['add', '-A']);
-            await runGit(req.codeWorktreePath, ['commit', '-m', 'Partial WIP before pause']);
             taskAFirstCoderStartedResolve();
-
-            return new Promise((resolve) => {
-              const onAbort = () =>
-                resolve({ exitCode: 130, stdout: '', stderr: 'cancelled', cancelled: true });
-              if (req.signal?.aborted) {
-                onAbort();
-                return;
-              }
-              req.signal?.addEventListener('abort', onAbort, { once: true });
-            });
+            await releaseTaskAFirstCoder;
           }
 
           // Case B: Hold background CLI run on `greenfield-flags` so daemon restart recovers active coding state.
@@ -554,10 +541,10 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           const exportTs = path.join(req.codeWorktreePath, 'src', 'export.ts');
 
           if (slug === 'task-a-bom') {
-            // Round 1 omits RangeError check (triggering Reviewer Must-Fix); Round 2 fixes it!
-            const code =
-              round === 1
-                ? [
+            // Initial + steered Coder passes omit RangeError check (triggering Reviewer Round-1 Must-Fix); auto-rework after Reviewer Round 1 fixes it!
+            const isMustFixRework = (reviewerRoundBySlug.get('task-a-bom') ?? 0) >= 1;
+            const code = !isMustFixRework
+              ? [
                     'export const UTF8_BOM = "\\uFEFF";',
                     'export function exportCsv(rows: string[][]): string {',
                     '  return `${UTF8_BOM}${rows.map((r) => r.join(",")).join("\\r\\n")}`;',
@@ -1432,14 +1419,15 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         );
 
         // =====================================================================
-        // 4. MID-FLIGHT CASUAL Q&A, SILENT HEARTBEATS & [ PAUSE & REVISE ]
-        //    TRANSACTIONAL CODE WORKTREE ROLLBACK, THEN MUST-FIX AUTO-REWORK
+        // 4. MID-FLIGHT CASUAL Q&A, SILENT HEARTBEATS & BOT-STEERED LIVE SPEC
+        //    REVISION (ZERO CODE WORKTREE ROLLBACK), THEN MUST-FIX AUTO-REWORK
         // =====================================================================
         await taskAFirstCoderStarted;
         expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
         const runningTaskA = store.readTaskState('legacy-export', 'task-a-bom');
         const firstCodeWorktreePath = runningTaskA.codeWorktreePath!;
         expect(firstCodeWorktreePath).toBeTruthy();
+        expect(runningTaskA.gate1ApprovedSpecCommitSha).toMatch(/^[0-9a-f]{40}$/);
 
         // Wait briefly to observe silent in-place progress-card heartbeat updates (zero chat message spam!).
         const progressControllerA = activeRuntime.gate.getProgressCard(
@@ -1477,79 +1465,69 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         );
         expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
 
-        // Unrelated Member (`ou_member_2`) tries `[ Pause & Revise Requirement ]` -> denied!
-        const unauthPause = await invokeGatewayCardAction(gateway1, 'legacy-export', {
+        // Unrelated Member (`ou_member_2`) tries `[ Abandon & Close ]` -> denied!
+        const unauthAbandon = await invokeGatewayCardAction(gateway1, 'legacy-export', {
           operator: { open_id: 'ou_member_2', name: 'Dev Two' },
           action: {
             value: {
               projectId: 'legacy-export',
               taskSlug: 'task-a-bom',
-              action: PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE,
+              action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
             },
           },
         });
-        expect(unauthPause?.toast?.type).toBe('error');
+        expect(unauthAbandon?.toast?.type).toBe('error');
         expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
 
-        // Requester (`ou_member_1`) clicks `[ Pause & Revise Requirement ]` -> cancels Subagent & rolls back Code worktree!
-        const requesterPause = await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_member_1', name: 'Dev One' },
-          action: {
-            value: {
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              action: PROGRESS_CARD_ACTIONS.PAUSE_AND_REVISE,
-            },
-          },
-        });
-        expect(requesterPause?.toast?.type).toBe('info');
-        await activeRuntime.gate.whenIdle();
-
-        expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(false);
-        await expect(fs.access(firstCodeWorktreePath)).rejects.toThrow();
-        expect(await branchExists(exportRepoPath, 'specovo/code/task-a-bom')).toBe(false);
-        expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('paused');
-
-        // Re-submit Gate 1 (Round 3) and approve -> runs Coder (Round 1) -> fresh Reviewer (1 Must Fix)
-        // -> bounded auto-rework Coder (Round 2) -> fresh Reviewer (0 Must Fix + 1 yellow implicit decision)!
-        const gate1Round3 = await activeRuntime.gate.submitGate1ForReview(
-          'legacy-export',
+        // Requester (`ou_member_1`) refines requirements mid-execution -> Bot updates `changes/task-a-bom/specs/audit/log.md`
+        // and calls `steer_subagent` in-place WITHOUT rolling back `Code worktree` or bouncing back to Gate 1!
+        const taskAAuditSpecPath = path.join(
+          runningTaskA.specWorktreePath!,
+          'changes',
           'task-a-bom',
+          'specs',
+          'audit',
+          'log.md',
         );
-        for (const decisionId of store.readTaskState('legacy-export', 'task-a-bom')
-          .flaggedDecisions) {
-          await invokeGatewayCardAction(gateway1, 'legacy-export', {
-            operator: { open_id: 'ou_maint_b', name: 'Maintainer Bob' },
-            action: {
-              checked: true,
-              value: {
-                approvalSessionId: gate1Round3.approvalSessionId,
-                projectId: 'legacy-export',
-                taskSlug: 'task-a-bom',
-                gate: 'gate_1',
-                revisionRound: gate1Round3.round,
-                action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-                decisionId,
-              },
-            },
-          });
-        }
-        await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_b', name: 'Maintainer Bob' },
-          action: {
-            value: {
-              approvalSessionId: gate1Round3.approvalSessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              gate: 'gate_1',
-              revisionRound: gate1Round3.round,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
+        const currentAuditSpec = await fs.readFile(taskAAuditSpecPath, 'utf8');
+        fauxOrch.setResponses([
+          fauxAssistantMessage(
+            [
+              fauxToolCall('write', {
+                path: taskAAuditSpecPath,
+                content: `${currentAuditSpec.trimEnd()}\n- Exported row count SHALL be recorded alongside the immutable operator timestamp entry.\n`,
+              }),
+              fauxToolCall('steer_subagent', {
+                guidance:
+                  'Record exported row count per updated changes/task-a-bom/specs/audit/log.md.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          ),
+          fauxAssistantMessage(
+            'Updated changes/task-a-bom/specs/audit/log.md and steered active Coder in-place.',
+          ),
+        ]);
+        await gateway1.router.handleIncomingMessage(
+          'legacy-export',
+          buildGroupPlainEvent({
+            eventId: 'evt_steer_midflight',
+            messageId: 'om_steer_midflight',
+            chatId: 'oc_export_group',
+            senderId: 'ou_member_1',
+            threadId: runningTaskA.threadId,
+            rootId: 'om_task_a_root',
+            text: 'Also record the exported row count in audit/log.md.',
+          }),
+        );
+        expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
+
+        releaseTaskAFirstCoderResolve();
         await activeRuntime.gate.whenIdle();
 
-        expect(coderRoundBySlug.get('task-a-bom')).toBe(2);
+        // Initial Coder pass (1) + Steered Coder pass (2) + Reviewer Round 1 (1 Must Fix)
+        // + Bounded auto-rework Coder pass (3) + Reviewer Round 2 (0 Must Fix + 1 yellow implicit decision)!
+        expect(coderRoundBySlug.get('task-a-bom')).toBe(3);
         expect(reviewerRoundBySlug.get('task-a-bom')).toBe(2);
         // Every Coder & Reviewer CLI run received a unique fresh session ID even though both slots use preset `cc`!
         const taskACliSessions = recordedBashRequests
@@ -1559,7 +1537,11 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
 
         const taskAAtGate2 = store.readTaskState('legacy-export', 'task-a-bom');
         expect(taskAAtGate2.stage).toBe('outcome_review');
-        expect(taskAAtGate2.riskTier).toBe('yellow'); // Implicit RangeError decision flagged!
+        expect(taskAAtGate2.codeWorktreePath).toBe(firstCodeWorktreePath);
+        expect(taskAAtGate2.riskTier).toBe('yellow'); // Implicit RangeError decision + post-Gate-1 Spec delta flagged!
+        const taskAGate2DocPlain = exportBot.feishu.extractDocPlainText(taskAAtGate2.gate2DocToken!);
+        expect(taskAGate2DocPlain).toContain('Spec Delta Since Gate 1');
+        expect(taskAGate2DocPlain).toContain('changes/task-a-bom/specs/audit/log.md');
 
         // =====================================================================
         // 5. CONCURRENT TWO-TASK SPEC-FIRST SERIALIZED MERGE & RECONCILIATION

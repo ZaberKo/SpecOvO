@@ -329,36 +329,11 @@ export function createSpecovoWorkflowRuntime(
         }),
     });
 
-    if (result.rolledBackCodeWorktree) {
-      const nowIso = nowFn().toISOString();
-      options.store.updateTaskState(project.id, task.slug, (current) => {
-        const { codeWorktreePath: _codePath, codeBranch: _codeBranch, ...rest } = current;
-        return {
-          ...rest,
-          stage: 'intake',
-          reworkRound: 0,
-          approvalState: {
-            ...current.approvalState,
-            ...(current.approvalState.gate1
-              ? {
-                  gate1: {
-                    ...current.approvalState.gate1,
-                    status: 'changes_requested',
-                    approved: false,
-                    remark:
-                      'Mid-execution requirement change: Code worktree rolled back for Gate-1 re-entry.',
-                  },
-                }
-              : {}),
-          },
-          updatedAt: nowIso,
-        };
-      });
+    if (result.steeredSubagent) {
       const progress = gate.getProgressCard(project.id, task.slug);
       await progress?.updateProgress({
-        stage: 'intake',
-        currentAction: 'Mid-execution requirement change: Code worktree rolled back; revising Spec',
-        reworkRound: undefined,
+        currentAction:
+          'Live steer delivered; Coder applying incremental updates in existing Code worktree',
       });
       await gate.syncTaskToBitable(project.id, task.slug);
       return;
@@ -376,7 +351,7 @@ export function createSpecovoWorkflowRuntime(
       const latestTask = options.store.readTaskState(project.id, task.slug);
       if (
         latestTask.specWorktreePath &&
-        (latestTask.stage === 'intake' || latestTask.stage === 'paused')
+        latestTask.stage === 'intake'
       ) {
         const proposalDigestAfter = await readProposalDigest(
           latestTask.specWorktreePath,

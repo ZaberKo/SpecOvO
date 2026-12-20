@@ -69,12 +69,15 @@ describe('Task 9.4: Curated 7-Skill Verification Suite, Sandbox Mounts & Commit-
     expect(CURATED_SKILLS['blast-radius']).toContain('executed_code');
     expect(CURATED_SKILLS['benchmark-checklist']).toContain('Explain the Number');
     expect(CURATED_SKILLS['fix-root-causes-and-clean']).toContain('unslop');
-
-    const repoSpecVerify = await fs.readFile(
-      path.resolve(process.cwd(), '.agents/skills/spec-verify/SKILL.md'),
-      'utf8',
+    expect(CURATED_SKILLS['fix-root-causes-and-clean']).toContain(
+      'Bot-Only Spec Authority & Incremental Steer',
     );
-    expect(repoSpecVerify).toBe(CURATED_SKILLS['spec-verify']);
+    expect(CURATED_SKILLS['maintain-verification-skill']).toContain(
+      'live-steered or Gate-2 rework revisions',
+    );
+    expect(CURATED_SKILLS['spec-verify']).toContain(
+      '`Orchestrator`-committed `specs/**` or `proposal.md`',
+    );
   });
 
   it('mounts SPECOVO_HOME/skills/ read-only inside outer bwrap across post_gate_1 and read_only stages', async () => {

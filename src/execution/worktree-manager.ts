@@ -653,9 +653,9 @@ export class DualWorktreeManager {
   }
 
   /**
-   * Whole-worktree transactional rollback for `[ Pause & Revise Requirement ]`, mid-task
-   * requirement pivots, or task cancellation: discards the task's `Code worktree` and
-   * `specovo/code/<slug>` branch as a single unit while leaving `Target Code Repo` untouched.
+   * Whole-worktree cleanup helper used during `[ Abandon & Close ]` task teardown:
+   * discards the task's `Code worktree` and `specovo/code/<slug>` branch as a single
+   * unit while leaving `Target Code Repo` untouched.
    */
   public async rollbackCodeWorktree(options: {
     project: ExecutionProjectConfig;

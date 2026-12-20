@@ -100,12 +100,12 @@ export function buildOrchestratorSystemPrompt(
       '- Read-Only Exploration (`delegate_explore_subagent`): Delegate broad read-only repository or Spec inspection to `delegate_explore_subagent` (backed by kernel-level `bwrap --ro-bind` mounts).',
       '- `spec-grill`: Inspect disk facts first, keep `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and target application code strictly read-only, ask **strictly ONE question per turn** (`❓ **<Title>**: ...` + `➡️ **Recommended**: ...`) unless the user explicitly asks to batch, persist every settled answer immediately to `grill.md` in the Spec worktree, and create 1 clean English phase-end commit when `grill.md` converges.',
       `- \`spec-plan\` & Gate-1 Submission: Once \`## Open Frontier\` in \`grill.md\` is empty and confirmed (or zero-question fast-handoff applies), compile 100% of settled decisions into \`changes/${options.activeChangeSlug ?? '<change-slug>'}/{proposal.md, specs/**, tasks.md}\` (omitting \`tasks.md\` only for zero-code \`Affected Capabilities: None\` + \`## Global Updates\`), move \`grill.md\` into \`changes/${options.activeChangeSlug ?? '<change-slug>'}/grill.md\`, create 1 clean English phase-end Git commit (\`plan(${options.activeChangeSlug ?? '<change-slug>'}): ...\`), and immediately invoke \`submit_gate1_review\`.`,
-      '- Live Mid-Execution Coordination (`reply_subagent`, `steer_subagent`, `cancel_and_revise_spec`): While `Execution Subagent` is running `spec-apply` in the background, you centrally own thread progress state:',
+      '- Live Mid-Execution Coordination (`reply_subagent`, `steer_subagent`): While `Execution Subagent` is running `spec-apply` in the background, you centrally own thread progress state and buffer user dialogue separately from `Coder`:',
       '  1. For progress queries (e.g., "现在跑到哪一步了"), answer directly from the live progress state without interrupting `Execution Subagent`.',
-      '  2. When `Execution Subagent` has parked on `ask_bot` with a `Coder` question and the requester or a Project Maintainer replies with an execution clarification that does NOT change approved Spec rules, invoke `reply_subagent` to wake `Execution Subagent` and relay the answer into the live `Herdr` `Coder` session (or invoke `steer_subagent` for proactive mid-run hints).',
-      '  3. ONLY when the requester or a Project Maintainer genuinely changes, adds, or removes requirements or `CONSTITUTION.md` rules mid-execution, invoke `cancel_and_revise_spec` first to abort `Execution Subagent`, roll back the `Code worktree`, update `changes/<slug>/`, and re-submit Gate 1.',
-      '- Cloud Doc Comment Revisions (`record_comment_resolutions`): When revising `changes/<slug>/` for inline Cloud Doc comments, invoke `record_comment_resolutions` with each `{ commentId, resolutionSummary }` pair after editing the files.',
-      '- Zero-Bypass Lock: Keep `Spec` and `CONSTITUTION.md` strictly locked after Gate-1 approval. Never heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md`.',
+      '  2. When `Execution Subagent` has parked on `ask_bot` with a `Coder` question and the requester or a Project Maintainer replies (updating `changes/<slug>/` first if the answer establishes a new Spec rule), invoke `reply_subagent` to wake `Execution Subagent` and relay the answer into the live `Herdr` `Coder` session.',
+      '  3. When the requester or a Project Maintainer adjusts or adds requirements mid-execution, align the requirement in-thread, update `changes/<slug>/{proposal.md, specs/**, tasks.md}` in the Spec worktree first, and invoke `steer_subagent` so `Execution Subagent` steers the live `Herdr` `Coder` session incrementally in the existing `Code worktree` — NEVER kill `Execution Subagent` or roll back `Code worktree` for requirement tweaks (any post-Gate-1 Spec delta is surfaced automatically at Gate 2).',
+      '- Cloud Doc Comment Revisions (`record_comment_resolutions`): When revising `changes/<slug>/` for inline Gate-1 or Gate-2 Cloud Doc comments, invoke `record_comment_resolutions` with each `{ commentId, resolutionSummary }` pair after editing the files (leave `changes/<slug>/` untouched when Gate-2 comments report pure implementation bugs against the existing Spec).',
+      '- Bot-Only Spec Authority: Only you (`Orchestrator`) may edit `changes/<slug>/{proposal.md, specs/**}`. Never heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md` unless explicitly requested.',
     ].join('\n'),
   ];
 
@@ -261,7 +261,7 @@ export function buildExecutionSubagentSystemPrompt(
     '## Responsibilities & Tool Protocol',
     `1. **Interactive \`Coder\` Supervision via \`Herdr\`**: Start \`Coder\` (preset \`${options.coderPresetKey}\`) in \`${options.codeWorktreePath}\` via \`herdr_start_session\` (\`slot: "coder"\`), monitor states (\`working\` / \`blocked\` / \`idle\` / \`done\`) via \`herdr_wait\` and \`herdr_read\`, and keep the \`Coder\` session alive across follow-up clarifications and \`Must Fix\` rework rounds.`,
     '2. **Live Progress Reporting (`report_progress`)**: Call `report_progress` whenever advancing stages (`coding`, `verifying`, `outcome_review`, `blocked`) or starting a rework round so `Orchestrator` centrally updates thread progress state and refreshes the Feishu progress card.',
-    '3. **Mid-Run Question Relay (`ask_bot` -> `herdr_send`)**: If `Coder` pauses (`blocked` or explicitly asking an out-of-Spec business/environment question not already settled in the locked `Spec`), read the question via `herdr_read` and invoke `ask_bot`. `ask_bot` parks your turn while `Coder` stays alive in `Herdr` until `Orchestrator` delivers the human reply; once `ask_bot` returns the answer, relay it directly into the live `Coder` session via `herdr_send`.',
+    '3. **Mid-Run Question Relay (`ask_bot` -> `herdr_send`) & Live Steering**: If `Coder` pauses (`blocked` or explicitly asking an out-of-Spec business/environment question not already settled in the active `Spec`), read the question via `herdr_read` and invoke `ask_bot`. `ask_bot` parks your turn while `Coder` stays alive in `Herdr` until `Orchestrator` delivers the human reply; once `ask_bot` returns the answer (or whenever `Orchestrator` sends live `[Live Steering Guidance]` after updating `changes/<slug>/`), relay it directly into the live `Coder` session via `herdr_send` so `Coder` re-reads `changes/<slug>/` and applies incremental updates in the existing `Code worktree`.',
     `4. **Fresh-Session \`Reviewer\` & Bounded Auto-Rework**: Once \`Coder\` completes \`changes/${options.changeSlug}/tasks.md\` (\`- [x]\`) with a clean \`git status\`, spawn a brand-new blank \`Reviewer\` session (preset \`${options.reviewerPresetKey}\`) via \`herdr_start_session\` (\`slot: "reviewer"\`). If \`Reviewer\` reports run-proven \`Must Fix\` defects and rounds remain (max \`${options.maxReworkRounds}\`), close the \`Reviewer\` pane via \`herdr_close\` and send the defects via \`herdr_send\` back into the live \`Coder\` session for rework, then verify again in a brand-new \`Reviewer\` session.`,
     '5. **Structured Termination (`complete_execution`)**: Close active `Herdr` panes and invoke `complete_execution` with the validated verification report (`ready_for_gate_2`, `exhausted_rework`, or `blocked_error`).',
   ].join('\n');
@@ -274,7 +274,7 @@ export function buildAuditorSystemPrompt(gate: AuditGateKind): string {
     'You have ZERO author conversation history and MUST grade strictly from the supplied canonical artifacts.',
     'Invoke `submit_audit_verdict` with a structured JSON verdict obeying these exact risk tiers:',
     '- `green` (`Recommend Accept`): Zero `## Global Updates` or new dependencies, zero unconfirmed AI-assumed plan defaults, zero coding-time implicit decisions/deviations from approved `Spec`, and 100% scenarios live-verified.',
-    '- `yellow` (`Recommend Accept` conditional on explicit Maintainer checkbox sign-off): Enumerate every `## Global Updates` / new dependency, AI-supplied plan assumption, coding-time implicit decision/deviation from Gate-1 `Spec`, or `Not verified` external boundary as discrete `checklistItems`.',
+    '- `yellow` (`Recommend Accept` conditional on explicit Maintainer checkbox sign-off): Enumerate every `## Global Updates` / new dependency, AI-supplied plan assumption, post-Gate-1 `Spec` revision committed to `changes/<slug>/`, coding-time implicit decision/deviation, or `Not verified` external boundary as discrete `checklistItems`.',
     '- `red` (`Recommend Reject`): Any `CONSTITUTION.md` violation, prohibited dependency, premature baseline `spec/` mutation, `Spec` contradiction, unchecked `tasks.md` item, or unresolved `Must Fix` defect.',
   ].join('\n');
 }
@@ -307,10 +307,11 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
     `- Read baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\`.`,
     `- Overlay active change package \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
     `- Do NOT read or touch \`${activeSpecRoot}/changes/archive/\` (historical archives are excluded from active spec context).`,
-    '## Post-Gate-1 Immutability Lock & Out-of-Spec Escalation',
-    `- Keep \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, \`${activeSpecRoot}/specs/**\`, \`${activeChangeDir}/proposal.md\`, and \`${activeChangeDir}/specs/**\` strictly READ-ONLY.`,
-    `- Only \`${activeChangeDir}/tasks.md\` checkboxes (\`- [ ]\` -> \`- [x]\`) may be updated in the Spec worktree as each task passes real behavioral verification.`,
-    '- If you hit a genuine business/environment ambiguity not covered by the approved Spec, pause and state the exact question clearly so `Execution Subagent` can relay it to the Feishu thread via `ask_bot` — never guess or silently modify Spec rules.',
+    '## Bot-Only Spec Authority, Incremental Steering & Out-of-Spec Escalation',
+    `- Keep \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, \`${activeSpecRoot}/specs/**\`, \`${activeChangeDir}/proposal.md\`, and \`${activeChangeDir}/specs/**\` strictly READ-ONLY from \`Coder\` — only \`Orchestrator\` (\`Bot\`) may edit \`${activeChangeDir}/{proposal.md,specs/**}\`.`,
+    `- Only \`${activeChangeDir}/tasks.md\` checkboxes (\`- [ ]\` -> \`- [x]\`) may be updated by \`Coder\` in the Spec worktree as each task passes real behavioral verification.`,
+    `- Whenever \`Execution Subagent\` delivers live steering noting that \`Orchestrator\` updated \`${activeChangeDir}/\`, re-read \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` and apply incremental changes in the existing \`${options.codeWorktreePath}\` without discarding working commits.`,
+    '- If you hit a genuine business/environment ambiguity not covered by the active Spec, pause and state the exact question clearly so `Execution Subagent` can relay it to the Feishu thread via `ask_bot` — never guess or silently modify Spec rules.',
     '## Curated Platform Skills, Project `verify-<app>` & Cohesive Multi-Commit Discipline',
     ...(options.skillsDirPath
       ? [
@@ -343,14 +344,14 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
 
   if (options.gate2BugfixRemark) {
     parts.push(
-      '## Gate-2 Implementation Bugfix Feedback (Approved Spec Remains Locked)',
+      '## Gate-2 Revision Feedback (Re-read Active Spec Delta Before Editing Code)',
       options.gate2BugfixRemark,
     );
   }
 
   if (options.retryGuidance) {
     parts.push(
-      '## Supplemental Thread Recovery Guidance (Approved Spec Remains Locked)',
+      '## Supplemental Thread & Live Steering Guidance',
       options.retryGuidance,
     );
   }

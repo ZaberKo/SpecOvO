@@ -627,7 +627,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     }
   });
 
-  it('routes Gate-2 implementation bug rejections to incremental Coder+Reviewer fixes (Spec locked), and routes Gate-2 requirement changes to transactional Code worktree rollback + Gate-1 re-entry without heuristic CONSTITUTION.md auto-promotion', async () => {
+  it('runs Gate-2 [ Request Changes ] uniformly in the existing Code worktree (keeping Spec untouched for bugfixes, updating changes/<slug>/ with Spec Delta Since Gate 1 surfacing for requirement tweaks, and never auto-promoting into CONSTITUTION.md)', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'export-svc',
       baseBranch: 'develop',
@@ -734,7 +734,10 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       expect(atGate2R1.stage).toBe('outcome_review');
       const codeWorktreeBeforeBugfix = atGate2R1.codeWorktreePath!;
 
-      // Part A: Gate-2 implementation bug rejection -> incremental Coder+Reviewer fix (Spec locked!)
+      // Part A: Gate-2 implementation bug rejection -> Bot leaves Spec untouched + incremental Coder+Reviewer fix!
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage('Pure implementation off-by-one bug; active Spec delta requires no edits.'),
+      ]);
       sb.feishu.seedDocComments(atGate2R1.gate2DocToken!, [
         {
           commentId: 'cmt_bug_1',
@@ -798,22 +801,12 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       );
 
       // Part B: Gate-2 requirement change rejection (in Chinese without English regex keywords!)
-      // -> structured `classify_gate2_feedback` triage + transactional Code worktree rollback + Spec revision + Gate-1 Round 2 re-entry!
-      sb.fauxAuditor.setResponses([
-        fauxAssistantMessage(
-          [
-            fauxToolCall('classify_gate2_feedback', {
-              kind: 'requirement_or_constitution_change',
-              explicitlyMentionsGlobalRule: false,
-              rationale: 'Maintainer requested switching pagination contract from page numbers to opaque cursors.',
-            }),
-          ],
-          { stopReason: 'toolUse' },
-        ),
-        ...Array.from({ length: 16 }, () =>
+      // -> Bot updates `changes/page-orders/` + runs incremental Coder + fresh Reviewer directly in the EXISTING Code worktree + publishes Gate-2 Round 3 with `Spec Delta Since Gate 1`!
+      sb.fauxAuditor.setResponses(
+        Array.from({ length: 16 }, () =>
           fauxAssistantMessage('Deterministic pre-review complete.'),
         ),
-      ]);
+      );
       sb.fauxOrch.setResponses([
         fauxAssistantMessage(
           [
@@ -835,7 +828,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
           ],
           { stopReason: 'toolUse' },
         ),
-        fauxAssistantMessage('Switched order pagination delta spec to opaque cursors for Gate-1 re-approval.'),
+        fauxAssistantMessage('Switched order pagination delta spec to opaque cursors for incremental Gate-2 rework.'),
       ]);
 
       const gate2R2Controller = runtime.gate.getActiveApprovalSession(
@@ -851,19 +844,24 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       });
       await runtime.gate.whenIdle();
 
-      // Code worktree & `specovo/code/page-orders` branch MUST be discarded cleanly as a whole!
-      await expect(fs.access(codeWorktreeBeforeBugfix)).rejects.toThrow();
-      expect(await branchExists(sb.targetRepoPath, 'specovo/code/page-orders')).toBe(false);
+      // Code worktree & `specovo/code/page-orders` branch remain intact for incremental rework!
+      await expect(fs.access(codeWorktreeBeforeBugfix)).resolves.toBeUndefined();
+      expect(await branchExists(sb.targetRepoPath, 'specovo/code/page-orders')).toBe(true);
 
       // Zero heuristic auto-promotion into CONSTITUTION.md!
       expect(await fs.readFile(constitutionPath, 'utf8')).toBe(constitutionBefore);
 
-      // Task routed strictly back into Gate-1 (`plan_review`, Round 2) with updated delta spec!
-      const backAtGate1 = sb.store.readTaskState('export-svc', 'page-orders');
-      expect(backAtGate1.stage).toBe('plan_review');
-      expect(backAtGate1.revisionRound).toBe(2);
-      expect(backAtGate1.codeWorktreePath).toBeUndefined();
+      // Incremental Coder + fresh Reviewer ran and published Gate-2 Round 3 (`outcome_review`) with `Spec Delta Since Gate 1`!
+      expect(coderPrompts).toHaveLength(3);
       expect(await fs.readFile(specPath, 'utf8')).toContain('opaque `cursor`');
+      const atGate2R3 = sb.store.readTaskState('export-svc', 'page-orders');
+      expect(atGate2R3.stage).toBe('outcome_review');
+      expect(atGate2R3.revisionRound).toBe(3);
+      expect(atGate2R3.codeWorktreePath).toBe(codeWorktreeBeforeBugfix);
+      expect(atGate2R3.riskTier).toBe('yellow');
+      const gate2R3Plain = sb.feishu.extractDocPlainText(atGate2R3.gate2DocToken!);
+      expect(gate2R3Plain).toContain('Spec Delta Since Gate 1');
+      expect(gate2R3Plain).toContain('changes/page-orders/specs/orders/pagination.md');
     } finally {
       await runtime.dispose();
     }
@@ -1107,7 +1105,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     }
   });
 
-  it('enforces requester/Maintainer permissions on [ Pause & Revise Requirement ] and [ Abandon & Close ], and blocks direct approval of red Blocking Issues without two-step override + reason', async () => {
+  it('enforces requester/Maintainer permissions on [ Abandon & Close ], and blocks direct approval of red Blocking Issues without two-step override + reason', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'export-svc',
       baseBranch: 'develop',

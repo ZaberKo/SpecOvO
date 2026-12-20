@@ -29,7 +29,6 @@ export type TaskLifecycleStage =
   | "outcome_review"
   | "merging"
   | "merged"
-  | "paused"
   | "abandoned"
   | "reverted"
   | "blocked";

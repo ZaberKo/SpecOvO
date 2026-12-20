@@ -37,10 +37,6 @@ import {
   type BuiltExternalCliInvocation,
 } from './slots.js';
 import {
-  runGate2RejectionTriageSubagent,
-  type Gate2RejectionTriage,
-} from './subagents.js';
-import {
   AgentRuntimeError,
   assertSafeSegment,
   assertWithinDirectoryBoundary,
@@ -50,7 +46,6 @@ import {
   type BlastRadiusProofLevel,
   type CodingImplicitDecision,
   type ExternalCliSlot,
-  type Gate2RejectionKind,
   type GlobalAgentConfig,
   type ProgressHeartbeatEvent,
   type ProjectAgentConfig,
@@ -124,10 +119,12 @@ export interface SpecApplyExecutionHandle {
     readonly replyText: string;
     readonly answeredBy: string;
     readonly questionId?: string;
+    readonly updatedSpecCommitSha?: string;
   }): Promise<boolean>;
   steerSubagent(input: {
     readonly guidance: string;
     readonly steeredBy: string;
+    readonly updatedSpecCommitSha?: string;
   }): Promise<boolean>;
   cancel(): Promise<void>;
   readonly result: Promise<SpecApplyExecutionResult>;
@@ -726,6 +723,7 @@ export async function startSpecApplySubagent(
   }
 
   let approvedGate1CommitSha: string | undefined;
+  const pendingSteeredGuidance: string[] = [];
 
   const reportProgressTool = defineTool({
     name: 'report_progress',
@@ -1230,7 +1228,11 @@ export async function startSpecApplySubagent(
     readonly replyText: string;
     readonly answeredBy: string;
     readonly questionId?: string;
+    readonly updatedSpecCommitSha?: string;
   }): Promise<boolean> => {
+    if (input.updatedSpecCommitSha) {
+      approvedGate1CommitSha = input.updatedSpecCommitSha;
+    }
     const pending = activePendingQuestion;
     if (
       !pending ||
@@ -1256,9 +1258,19 @@ export async function startSpecApplySubagent(
   const steerSubagent = async (input: {
     readonly guidance: string;
     readonly steeredBy: string;
+    readonly updatedSpecCommitSha?: string;
   }): Promise<boolean> => {
     if (!running || harnessClosed) {
       return false;
+    }
+    if (input.updatedSpecCommitSha) {
+      approvedGate1CommitSha = input.updatedSpecCommitSha;
+    }
+    if (!shouldUseHerdrSupervisor) {
+      pendingSteeredGuidance.push(
+        `[Live Steering Guidance from ${input.steeredBy}]: ${input.guidance}`,
+      );
+      return true;
     }
     try {
       await subagentConversation.submit(
@@ -1376,113 +1388,145 @@ export async function startSpecApplySubagent(
     const usedSessionIds = new Set<string>();
     let priorMustFix: readonly ReviewerFinding[] = [];
     let latestReviewerReport: ReviewerRunReport | undefined;
+    let effectiveMaxRounds = maxReworkRounds;
+    let activeSteerGuidance: string | undefined;
 
-    for (let round = 1; round <= maxReworkRounds; round += 1) {
+    for (let round = 1; round <= effectiveMaxRounds; round += 1) {
       if (abortController.signal.aborted) {
         throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Execution Subagent was cancelled');
       }
 
-      await subagentConversation.submit(
-        {
-          type: 'write',
-          entry: {
-            kind: 'specovo.spec-apply.round',
-            data: { round, slot: 'coder', preset: slots.coder.presetKey },
+      let lastCoderSessionId = '';
+      let isFollowupSteerPassInRound = false;
+      do {
+        if (abortController.signal.aborted) {
+          throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Execution Subagent was cancelled');
+        }
+
+        if (pendingSteeredGuidance.length > 0) {
+          activeSteerGuidance = pendingSteeredGuidance.splice(0).join('\n');
+        } else if (round > 1 || isFollowupSteerPassInRound) {
+          activeSteerGuidance = undefined;
+        }
+
+        await subagentConversation.submit(
+          {
+            type: 'write',
+            entry: {
+              kind: 'specovo.spec-apply.round',
+              data: { round, slot: 'coder', preset: slots.coder.presetKey },
+            },
           },
-        },
-        BACKGROUND_CONTEXT,
-      );
+          BACKGROUND_CONTEXT,
+        );
 
-      const coderPrompt = buildCoderCliPrompt({
-        changeSlug: options.taskState.slug,
-        specWorktreePath: options.specWorktreePath,
-        codeWorktreePath: options.codeWorktreePath,
-        ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
-        ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
-        reworkRound: round,
-        priorMustFix,
-        gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
-        retryGuidance: round === 1 ? options.retryGuidance : undefined,
-      });
+        const combinedGuidance = [
+          round === 1 && !isFollowupSteerPassInRound ? options.retryGuidance : undefined,
+          activeSteerGuidance,
+        ]
+          .filter((s): s is string => Boolean(s && s.trim().length > 0))
+          .join('\n\n');
 
-      const coderSessionId = crypto.randomUUID();
-      usedSessionIds.add(coderSessionId);
+        const coderPrompt = buildCoderCliPrompt({
+          changeSlug: options.taskState.slug,
+          specWorktreePath: options.specWorktreePath,
+          codeWorktreePath: options.codeWorktreePath,
+          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+          ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+          reworkRound: round,
+          priorMustFix: isFollowupSteerPassInRound ? [] : priorMustFix,
+          gate2BugfixRemark:
+            round === 1 && !isFollowupSteerPassInRound ? options.gate2BugfixRemark : undefined,
+          retryGuidance: combinedGuidance || undefined,
+        });
 
-      const coderInvocation: BuiltExternalCliInvocation = buildExternalCliInvocation({
-        resolvedSlot: slots.coder,
-        prompt: coderPrompt,
-        codeWorktreePath: options.codeWorktreePath,
-        specWorktreePath: options.specWorktreePath,
-        ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
-        ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
-        changeSlug: options.taskState.slug,
-        specovoHome: options.specovoHome,
-        projectId: options.projectConfig.id,
-        sessionId: coderSessionId,
-      });
+        let coderSessionId = crypto.randomUUID();
+        while (usedSessionIds.has(coderSessionId)) {
+          coderSessionId = crypto.randomUUID();
+        }
+        usedSessionIds.add(coderSessionId);
+        lastCoderSessionId = coderSessionId;
 
-      await emitProgressAndHeartbeat(
-        'coding',
-        round === 1
-          ? `Running Coder CLI (${slots.coder.presetKey})`
-          : `Auto-rework round ${round}/${maxReworkRounds}: running Coder CLI (${slots.coder.presetKey})`,
-        round,
-      );
+        const coderInvocation: BuiltExternalCliInvocation = buildExternalCliInvocation({
+          resolvedSlot: slots.coder,
+          prompt: coderPrompt,
+          codeWorktreePath: options.codeWorktreePath,
+          specWorktreePath: options.specWorktreePath,
+          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+          ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+          changeSlug: options.taskState.slug,
+          specovoHome: options.specovoHome,
+          projectId: options.projectConfig.id,
+          sessionId: coderSessionId,
+        });
 
-      const coderExecResult = await options.bashExecutor({
-        command: coderInvocation.command,
-        cwd: coderInvocation.cwd,
-        stage: 'post_gate_1',
-        projectId: options.projectConfig.id,
-        changeSlug: options.taskState.slug,
-        specWorktreePath: options.specWorktreePath,
-        codeWorktreePath: options.codeWorktreePath,
-        env: coderInvocation.env,
-        timeoutMs: slots.coder.preset.timeoutMs,
-        signal: abortController.signal,
-      });
-
-      if (abortController.signal.aborted || coderExecResult.cancelled) {
-        throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Execution Subagent was cancelled');
-      }
-
-      cliInvocations.push({
-        round,
-        slot: 'coder',
-        presetKey: coderInvocation.presetKey,
-        engine: coderInvocation.engine,
-        sessionId: coderInvocation.sessionId,
-        command: coderInvocation.command,
-        argv: coderInvocation.argv,
-        exitCode: coderExecResult.exitCode,
-      });
-
-      await assertLockedSpecUnchanged({
-        specWorktreePath: options.specWorktreePath,
-        changeSlug: options.taskState.slug,
-        projectId: options.projectConfig.id,
-        baseBranch: options.projectConfig.baseBranch,
-        approvedGate1CommitSha,
-        worktreePort: options.worktreePort,
-      });
-
-      if (coderExecResult.exitCode !== 0) {
         await emitProgressAndHeartbeat(
-          'blocked',
-          `Coder CLI (${slots.coder.presetKey}) failed with exit code ${coderExecResult.exitCode}`,
+          'coding',
+          isFollowupSteerPassInRound
+            ? `Applying live Bot-steered guidance via Coder CLI (${slots.coder.presetKey})`
+            : round === 1
+              ? `Running Coder CLI (${slots.coder.presetKey})`
+              : `Auto-rework round ${round}/${maxReworkRounds}: running Coder CLI (${slots.coder.presetKey})`,
           round,
         );
-        return {
-          status: 'blocked_error',
-          subagentConversationId: String(subagentConversation.id),
-          roundsUsed: round,
-          slots,
-          cliInvocations,
-          errorMessage:
-            coderExecResult.stderr.trim() ||
-            `Coder CLI exited with code ${coderExecResult.exitCode}`,
-        };
-      }
+
+        const coderExecResult = await options.bashExecutor({
+          command: coderInvocation.command,
+          cwd: coderInvocation.cwd,
+          stage: 'post_gate_1',
+          projectId: options.projectConfig.id,
+          changeSlug: options.taskState.slug,
+          specWorktreePath: options.specWorktreePath,
+          codeWorktreePath: options.codeWorktreePath,
+          env: coderInvocation.env,
+          timeoutMs: slots.coder.preset.timeoutMs,
+          signal: abortController.signal,
+        });
+
+        if (abortController.signal.aborted || coderExecResult.cancelled) {
+          throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Execution Subagent was cancelled');
+        }
+
+        cliInvocations.push({
+          round,
+          slot: 'coder',
+          presetKey: coderInvocation.presetKey,
+          engine: coderInvocation.engine,
+          sessionId: coderInvocation.sessionId,
+          command: coderInvocation.command,
+          argv: coderInvocation.argv,
+          exitCode: coderExecResult.exitCode,
+        });
+
+        await assertLockedSpecUnchanged({
+          specWorktreePath: options.specWorktreePath,
+          changeSlug: options.taskState.slug,
+          projectId: options.projectConfig.id,
+          baseBranch: options.projectConfig.baseBranch,
+          approvedGate1CommitSha,
+          worktreePort: options.worktreePort,
+        });
+
+        if (coderExecResult.exitCode !== 0) {
+          await emitProgressAndHeartbeat(
+            'blocked',
+            `Coder CLI (${slots.coder.presetKey}) failed with exit code ${coderExecResult.exitCode}`,
+            round,
+          );
+          return {
+            status: 'blocked_error',
+            subagentConversationId: String(subagentConversation.id),
+            roundsUsed: round,
+            slots,
+            cliInvocations,
+            errorMessage:
+              coderExecResult.stderr.trim() ||
+              `Coder CLI exited with code ${coderExecResult.exitCode}`,
+          };
+        }
+
+        isFollowupSteerPassInRound = true;
+      } while (pendingSteeredGuidance.length > 0);
 
       let reviewerSessionId = crypto.randomUUID();
       while (usedSessionIds.has(reviewerSessionId)) {
@@ -1491,7 +1535,7 @@ export async function startSpecApplySubagent(
       usedSessionIds.add(reviewerSessionId);
       assert.notEqual(
         reviewerSessionId,
-        coderSessionId,
+        lastCoderSessionId,
         'Reviewer CLI session must always use a fresh session ID distinct from Coder',
       );
 
@@ -1589,6 +1633,12 @@ export async function startSpecApplySubagent(
         round,
       });
 
+      if (pendingSteeredGuidance.length > 0) {
+        priorMustFix = latestReviewerReport.mustFix;
+        effectiveMaxRounds += 1;
+        continue;
+      }
+
       if (latestReviewerReport.passed && latestReviewerReport.mustFix.length === 0) {
         await emitProgressAndHeartbeat(
           'outcome_review',
@@ -1685,83 +1735,5 @@ export async function startSpecApplySubagent(
     steerSubagent,
     cancel,
     result: resultPromise,
-  };
-}
-
-export interface Gate2RejectionRoutingInput {
-  readonly projectConfig: ProjectAgentConfig;
-  readonly taskState: TaskAgentState;
-  readonly maintainerId: string;
-  readonly rejectionRemark: string;
-  readonly explicitKind?: Gate2RejectionKind;
-  readonly triage?: Gate2RejectionTriage;
-  readonly approvedProposalMarkdown?: string;
-  readonly approvedDeltaSpecs?: Readonly<Record<string, string>>;
-  readonly models?: Models;
-  readonly triageModel?: ModelRef;
-  readonly worktreePort: WorktreeLifecyclePort;
-}
-
-export interface Gate2RejectionRoutingDecision {
-  readonly kind: Gate2RejectionKind;
-  readonly action: 'incremental_code_bugfix' | 'rollback_to_gate_1';
-  readonly rolledBackCodeWorktree: boolean;
-  readonly autoPromotedToConstitution: false;
-  readonly explicitlyMentionsGlobalRule: boolean;
-  readonly nextStage: 'coding' | 'intake';
-}
-
-/**
- * Routes a Gate-2 rejection using structured `TypeBox`-validated LLM triage (`classify_gate2_feedback`)
- * or an explicit UI `kind` — zero English keyword regexes and zero heuristic auto-promotion into `CONSTITUTION.md`.
- */
-export async function routeGate2Rejection(
-  input: Gate2RejectionRoutingInput,
-): Promise<Gate2RejectionRoutingDecision> {
-  if (!input.projectConfig.maintainers.includes(input.maintainerId)) {
-    throw new AgentRuntimeError(
-      'UNAUTHORIZED_ROLE',
-      `Operator "${input.maintainerId}" is not an authorized Project Maintainer`,
-    );
-  }
-
-  let resolvedTriage: Gate2RejectionTriage | undefined = input.triage;
-  if (!input.explicitKind && !resolvedTriage && input.models && input.triageModel) {
-    resolvedTriage = await runGate2RejectionTriageSubagent({
-      changeSlug: input.taskState.slug,
-      rejectionFeedback: input.rejectionRemark,
-      approvedProposalMarkdown: input.approvedProposalMarkdown,
-      approvedDeltaSpecs: input.approvedDeltaSpecs,
-      models: input.models,
-      model: input.triageModel,
-    });
-  }
-
-  const effectiveKind: Gate2RejectionKind =
-    input.explicitKind ?? resolvedTriage?.kind ?? 'implementation_bug';
-  const explicitlyMentionsGlobalRule = resolvedTriage?.explicitlyMentionsGlobalRule ?? false;
-
-  if (effectiveKind === 'requirement_or_constitution_change') {
-    await input.worktreePort.rollbackCodeWorktree(
-      input.projectConfig.id,
-      input.taskState.slug,
-    );
-    return {
-      kind: 'requirement_or_constitution_change',
-      action: 'rollback_to_gate_1',
-      rolledBackCodeWorktree: true,
-      autoPromotedToConstitution: false,
-      explicitlyMentionsGlobalRule,
-      nextStage: 'intake',
-    };
-  }
-
-  return {
-    kind: 'implementation_bug',
-    action: 'incremental_code_bugfix',
-    rolledBackCodeWorktree: false,
-    autoPromotedToConstitution: false,
-    explicitlyMentionsGlobalRule: false,
-    nextStage: 'coding',
   };
 }

@@ -57,6 +57,11 @@ export interface ReviewDecisionItem {
   touchedInCurrentRound?: boolean;
 }
 
+export interface PostGate1SpecDeltaCalloutEntry {
+  filePath: string;
+  summary: string;
+}
+
 export interface SinglePageReviewDocInput {
   gate: GateKind;
   taskSlug: string;
@@ -70,6 +75,8 @@ export interface SinglePageReviewDocInput {
   removedOrBreaking: string[];
   /** Mandatory on `revisionRound >= 2`: maps prior comments/rejections to exact fixes. */
   revisionDeltas?: RevisionDeltaEntry[];
+  /** At Gate 2: Spec files under `changes/<slug>/` revised by `Bot` after initial Gate-1 approval. */
+  postGate1SpecDeltas?: PostGate1SpecDeltaCalloutEntry[];
   items: ReviewDecisionItem[];
 }
 
@@ -221,6 +228,67 @@ export function buildSinglePageReviewDocBlocks(
       },
     });
     blocks.push(...childBlocks);
+  }
+
+  // 1A-bis. At Gate 2, whenever `Bot` revised `changes/<slug>/` after Gate 1, pin an unfolded `Spec Delta Since Gate 1` callout.
+  if (
+    input.gate === "gate_2" &&
+    input.postGate1SpecDeltas &&
+    input.postGate1SpecDeltas.length > 0
+  ) {
+    const specDeltaCalloutId = nextId("callout_post_gate1_spec_delta");
+    const specDeltaChildIds: string[] = [];
+    const specDeltaTitleId = nextId("post_gate1_spec_delta_title");
+    specDeltaChildIds.push(specDeltaTitleId);
+    const specDeltaBlocks: DocxBlockNode[] = [
+      {
+        block_id: specDeltaTitleId,
+        parent_id: specDeltaCalloutId,
+        block_type: DocxBlockType.Text,
+        text: {
+          elements: textElements(
+            "Spec Delta Since Gate 1 (Requires 🟡 Maintainer Confirmation)",
+            true,
+          ),
+          style: { folded: false },
+        },
+      },
+    ];
+    for (const specDelta of input.postGate1SpecDeltas) {
+      const bulletId = nextId("post_gate1_spec_delta_item");
+      specDeltaChildIds.push(bulletId);
+      specDeltaBlocks.push({
+        block_id: bulletId,
+        parent_id: specDeltaCalloutId,
+        block_type: DocxBlockType.Bullet,
+        bullet: {
+          elements: [
+            {
+              text_run: {
+                content: `${specDelta.filePath.trim()}: `,
+                text_element_style: { bold: true },
+              },
+            },
+            {
+              text_run: {
+                content: specDelta.summary.trim(),
+              },
+            },
+          ],
+          style: { folded: false },
+        },
+      });
+    }
+    addRootBlock({
+      block_id: specDeltaCalloutId,
+      block_type: DocxBlockType.Callout,
+      children: specDeltaChildIds,
+      callout: {
+        background_color: 3,
+        border_color: 3,
+      },
+    });
+    blocks.push(...specDeltaBlocks);
   }
 
   // 1B. Pinned Top Boundary Callout (Unfolded): 1-sentence Goal, Out of Scope, Removed / Breaking Behaviors.

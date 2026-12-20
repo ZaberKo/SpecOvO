@@ -14,7 +14,6 @@ import {
   AgentRuntimeError,
   SandboxedDurableExecutionEnv,
   runExploreSubagent,
-  runGate2RejectionTriageSubagent,
   runPreApprovalAuditorSubagent,
   validatePreApprovalAuditVerdict,
   type ReviewerRunReport,
@@ -353,10 +352,13 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
       ),
       fauxAssistantMessage(
         [
-          fauxToolCall('classify_gate2_feedback', {
-            kind: 'requirement_or_constitution_change',
-            explicitlyMentionsGlobalRule: false,
-            rationale: 'Maintainer asked in Chinese to switch pagination from page numbers to cursors.',
+          fauxToolCall('submit_audit_verdict', {
+            gate: 'gate_2',
+            riskTier: 'green',
+            recommendation: 'Recommend Accept',
+            summary: 'All Reviewer scenarios passed.',
+            checklistItems: [],
+            blockingReasons: [],
           }),
         ],
         { stopReason: 'toolUse' },
@@ -451,16 +453,47 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
     });
     expect(gate2Red.verdict.riskTier).toBe('red');
 
-    // 3. Structured Gate-2 feedback triage classifies Chinese requirement change cleanly without regexes!
-    const cnTriage = await runGate2RejectionTriageSubagent({
-      changeSlug: 'page-orders',
-      rejectionFeedback: '把订单分页从页码改成游标 cursor 分页',
-      approvedProposalMarkdown: '# Order Pagination\n1-based page numbers.',
+    // 3. Gate 2 with Bot-steered post-Gate-1 Spec delta elevates deterministically to `yellow` with explicit confirmation item!
+    const gate2WithPostGate1SpecDelta = await runPreApprovalAuditorSubagent({
       models,
       model: modelRef,
+      artifacts: {
+        gate: 'gate_2',
+        changeSlug: 'page-orders',
+        approvedProposalMarkdown:
+          '# Proposal\n## Affected Capabilities\n- `orders/pagination.md`\n## Out of Scope\n- None',
+        approvedDeltaSpecs: {
+          'orders/pagination.md': '### Cursor Query\nSHALL accept cursor pagination.',
+        },
+        tasksMarkdown: '- [x] 1.1 Implement cursor pagination\n',
+        postGate1SpecDeltas: [
+          {
+            filePath: 'changes/page-orders/specs/orders/pagination.md',
+            summary: 'Modified since Gate 1 (plan(page-orders): switch to cursor pagination)',
+          },
+        ],
+        reviewerReport: {
+          sessionId: 'rev-3',
+          presetKey: 'cc',
+          engine: 'claude',
+          round: 1,
+          passed: true,
+          mustFix: [],
+          notes: [],
+          notVerifiedBoundaries: [],
+          implicitDecisions: [],
+          rawOutput: 'Passed',
+        },
+      },
     });
-    expect(cnTriage.kind).toBe('requirement_or_constitution_change');
-    expect(cnTriage.explicitlyMentionsGlobalRule).toBe(false);
+    expect(gate2WithPostGate1SpecDelta.verdict.riskTier).toBe('yellow');
+    expect(
+      gate2WithPostGate1SpecDelta.verdict.checklistItems.some(
+        (item) =>
+          item.category === 'post_gate_1_spec_delta' &&
+          item.headline.includes('changes/page-orders/specs/orders/pagination.md'),
+      ),
+    ).toBe(true);
 
     expect(gate2Red.verdict.riskTier).toBe('red');
     expect(gate2Red.verdict.recommendation).toBe('Recommend Reject');

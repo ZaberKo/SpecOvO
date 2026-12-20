@@ -48,7 +48,7 @@ An agent that wrote the code checks what it meant to build, not what it actually
 2. **Completeness & Boundary Guards** (any violation is **\`Must Fix\`**):
    - Every item in \`tasks.md\` is \`- [x]\`, \`git status\` is clean, and \`proposal.md\` \`Affected Capabilities\` matches \`changes/<change-slug>/specs/**\` 1:1.
    - Zero \`Out of Scope\` feature creep, zero third-party dependencies outside \`CONSTITUTION.md\` + \`proposal.md\` \`## Global Updates\`, and zero premature edits to baseline \`OVERVIEW.md\`, \`CONSTITUTION.md\`, \`specs/**\`, or \`changes/archive/\`.
-   - Every enforced business rule or mid-flight revision in the diff is recorded in \`specs/**\` or \`proposal.md\` (do not penalize unconstrained internal layout or visual styling within constitution bounds; record notable coding-time defaults such as retry intervals or buffer caps under **\`Implicit Decisions\`**).
+   - Every enforced business rule or mid-flight/Gate-2 steered revision in the diff is recorded in \`Orchestrator\`-committed \`specs/**\` or \`proposal.md\` (confirm \`Coder\` left zero unauthorized edits on \`proposal.md\` or \`specs/**\`; do not penalize unconstrained internal layout or visual styling within constitution bounds; record notable coding-time defaults such as retry intervals or buffer caps under **\`Implicit Decisions\`**).
 3. **Direction-Aware Requirement Checks**:
    - **\`ADDED\` / \`MODIFIED\`**: Locate real implementation and behavioral test coverage for every \`SHALL\`/\`MUST\` clause and \`WHEN ... -> THEN ...\` normal and error scenario.
    - **\`REMOVED\` (Inverted Check)**: Read the baseline requirement and scenarios in \`specs/<domain>/<capability>.md\` first (never search by title alone) and confirm no active code path still delivers the removed behavior.
@@ -186,7 +186,7 @@ Check \`<skills>/verify-<app>/\` during \`spec-apply\` before handing off to fre
 ## Rules
 
 1. **Never Paper Over Regressions**:
-   - Update \`<skills>/verify-<app>/\` **only** where the Gate-1 approved \`Spec\` intentionally changed observable behavior.
+   - Update \`<skills>/verify-<app>/\` **only** where the active \`Bot\`-authored \`Spec\` in \`changes/<change-slug>/\` (including live-steered or Gate-2 rework revisions) intentionally changed observable behavior.
    - If an existing \`verify-<app>\` recipe fails on a capability the active \`Spec\` did **not** change, you found a real regression — fix the application code instead of weakening or deleting the verification recipe.
 2. **Isolate & Protect Repo Cleanliness**:
    - Keep all servers bound strictly to \`127.0.0.1\` with disposable \`/tmp/<app>-verify-$RUN_ID\` state.
@@ -309,9 +309,9 @@ Ship durable root-cause engineering and human-grade clean diffs at every checkpo
 1. **Trace Backward to the Producer**:
    - When an invalid value, race condition, socket overflow, or state mismatch appears downstream, trace backward to where the invariant was first violated and enforce/fix it at the boundary.
    - Never mask root causes with silent \`try { ... } catch {}\`, arbitrary \`sleep()\` padding, regex string-scraping workarounds, or redundant late fallback branches.
-2. **Question Accreted Code Premises (Within Locked Spec Bounds)**:
+2. **Question Accreted Code Premises (Within Active Bot-Authored Spec Bounds)**:
    - If an internal abstraction or helper forces convoluted workarounds, simplify the internal design directly.
-   - **Spec Lock Respect**: Post-Gate-1 \`Spec\` and \`CONSTITUTION.md\` remain strictly locked. If root-cause investigation reveals a genuine Spec contradiction or an uncovered product question, pause and ask via \`ask_bot\` — never silently alter Spec requirements in code.
+   - **Bot-Only Spec Authority & Incremental Steer**: \`Coder\` must NEVER directly edit \`OVERVIEW.md\`, \`CONSTITUTION.md\`, \`specs/**\`, or \`changes/<change-slug>/{proposal.md,specs/**}\`. Only \`Orchestrator\` (\`Bot\`) updates \`changes/<change-slug>/\` upon user/Maintainer alignment and steers \`Coder\` to re-read \`changes/<change-slug>/\` and apply incremental changes in the existing \`Code worktree\`. If root-cause investigation reveals a genuine Spec contradiction or an uncovered product question, pause and ask via \`ask_bot\` — never silently alter Spec requirements in code.
 
 ## 2. Complete Internal Caller Migration (Zero Dead Shims)
 

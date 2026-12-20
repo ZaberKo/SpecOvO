@@ -297,7 +297,7 @@ export interface TaskLifecycleCallbackPayload {
   projectId: string;
   taskSlug: string;
   operatorId: string;
-  action: "pause_and_revise" | "abandon_and_close";
+  action: "abandon_and_close";
 }
 
 export interface DriveBitableRecordChangedEvent {
