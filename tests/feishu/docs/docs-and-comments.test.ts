@@ -354,9 +354,12 @@ describe("Task 3.3: 1:1 Cloud Docs Mirror, 3-Layer TextStyle.folded Review Rende
   });
 
   it("renders 5 multi-capability items in 1 single-page Cloud Doc with risk-asymmetric Round-1 TextStyle.folded defaults and Round-2 Revision Delta collapsing untouched sections", () => {
-    // Vague module-only headings MUST be rejected
-    expect(() => assertConcreteDecisionHeading("Auth Module")).toThrow(/vague module label/);
-    expect(() => assertConcreteDecisionHeading("User Service")).toThrow(/vague module label/);
+    // Empty / emoji-only headings MUST be rejected while Chinese and English headings pass without English suffix regexes
+    expect(() => assertConcreteDecisionHeading("   ")).toThrow(/must not be empty/);
+    expect(() => assertConcreteDecisionHeading("🟡   ")).toThrow(/must not be empty/);
+    expect(assertConcreteDecisionHeading("🟢 订单分页统一采用游标分页方案")).toBe(
+      "订单分页统一采用游标分页方案",
+    );
 
     const verbatimTimeoutClause = [
       "### Requirement: Webhook Delivery Retry Timeout",

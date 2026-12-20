@@ -3,11 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   AgentRuntimeError,
-  classifyGate2RejectionRemark,
   routeGate2Rejection,
   runPreApprovalAuditorSubagent,
   startSpecApplySubagent,
   type GlobalAgentConfig,
+  type PendingSubagentQuestion,
   type PreApprovalAuditArtifacts,
   type PreApprovalAuditVerdict,
   type ProgressHeartbeatEvent,
@@ -491,6 +491,18 @@ export class GateWorkflowEngine {
     });
     const pkg = await readChangePackage(specWorktreePath, slug);
 
+    let packageJsonContent: string | undefined;
+    if (task.codeWorktreePath) {
+      try {
+        packageJsonContent = await fs.readFile(
+          path.join(task.codeWorktreePath, 'package.json'),
+          'utf8',
+        );
+      } catch {
+        // Target repository may not have a root package.json.
+      }
+    }
+
     const verdict = await this.runAudit({
       gate: 'gate_2',
       changeSlug: slug,
@@ -502,6 +514,7 @@ export class GateWorkflowEngine {
         : {}),
       reviewerReport,
       preSyncGuard: guard,
+      ...(packageJsonContent !== undefined ? { packageJsonContent } : {}),
     });
 
     const reviewInput = buildGate2ReviewInput({
@@ -1119,6 +1132,7 @@ export class GateWorkflowEngine {
         codeWorktreePath: this.requireCodeWorktree(task),
         specWorktreePath: this.requireSpecWorktree(task),
         bashExecutor: this.bashExecutor,
+        useHerdrSupervisor: this.options.useHerdrSupervisor ?? false,
         worktreePort: this.worktreePort,
         models: this.options.models,
         ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
@@ -1126,6 +1140,29 @@ export class GateWorkflowEngine {
         ...(this.options.heartbeatIntervalMs !== undefined
           ? { heartbeatIntervalMs: this.options.heartbeatIntervalMs }
           : {}),
+        onProgressReport: async (progress) => {
+          await this.orchestrator
+            .recordSubagentProgress(project, task.threadId, progress)
+            .catch((err: unknown) => {
+              this.logger.warn('Failed to persist Subagent progress in Orchestrator state', {
+                error: errorMessage(err),
+              });
+            });
+        },
+        onAskBot: async (question: PendingSubagentQuestion) => {
+          await this.orchestrator
+            .recordSubagentQuestion(project, task.threadId, question)
+            .catch((err: unknown) => {
+              this.logger.warn('Failed to persist Subagent ask_bot question in Orchestrator state', {
+                error: errorMessage(err),
+              });
+            });
+          await this.replyToThread(
+            projectId,
+            slug,
+            `❓ **Clarification Needed During Coding (\`${slug}\`)**: ${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Herdr\` \`Coder\` session.`,
+          );
+        },
         onHeartbeat: (heartbeat) => this.onExecutionHeartbeat(projectId, slug, heartbeat, true),
         ...(launch.bugfixRemark ? { gate2BugfixRemark: launch.bugfixRemark } : {}),
         ...(launch.retryGuidance ? { retryGuidance: launch.retryGuidance } : {}),
@@ -1285,16 +1322,17 @@ export class GateWorkflowEngine {
     ];
     const joinedFeedback =
       feedbackParts.join('\n') || 'Maintainer rejected the Gate-2 outcome without remarks.';
-    const requiresSpecChange = feedbackParts.some(
-      (part) => classifyGate2RejectionRemark(part).kind === 'requirement_or_constitution_change',
-    );
 
     const routing = await routeGate2Rejection({
       projectConfig: project,
       taskState: task,
       maintainerId: event.operatorId,
       rejectionRemark: joinedFeedback,
-      explicitKind: requiresSpecChange ? 'requirement_or_constitution_change' : 'implementation_bug',
+      ...(event.rejectionKind ? { explicitKind: event.rejectionKind } : {}),
+      approvedProposalMarkdown: pkg.proposalMarkdown,
+      approvedDeltaSpecs: pkg.deltaSpecs,
+      models: this.options.models,
+      triageModel: this.options.auditorModel,
       worktreePort: this.worktreePort,
     });
 
@@ -1458,6 +1496,7 @@ export class GateWorkflowEngine {
       codeWorktreePath: context.codeWorktreePath,
       specWorktreePath: context.specWorktreePath,
       bashExecutor: this.bashExecutor,
+      useHerdrSupervisor: this.options.useHerdrSupervisor ?? false,
       models: this.options.models,
       ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
       ...(this.options.maxReworkRounds ? { maxReworkRounds: this.options.maxReworkRounds } : {}),

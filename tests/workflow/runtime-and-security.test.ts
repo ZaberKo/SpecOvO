@@ -42,6 +42,25 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
       fauxAssistantMessage('Captured contact CSV export request; ready to compile Gate-1 plan.'),
       fauxAssistantMessage('Coder CLI is currently running step 1.1 in the sandboxed Code worktree.'),
       fauxAssistantMessage(
+        [
+          fauxToolCall('cancel_and_revise_spec', {
+            reason: 'Unauthorized member requested adding home address column',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage(
+        'Only the task requester or a Project Maintainer may modify requirements while execution is running.',
+      ),
+      fauxAssistantMessage(
+        [
+          fauxToolCall('cancel_and_revise_spec', {
+            reason: 'Requester added phone number column to export',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage(
         'Cancelled active build and rolled back Code worktree. Updating Spec delta to add the phone number column before re-submitting Gate 1.',
       ),
     ]);
@@ -575,6 +594,13 @@ describe('Task 5.1 & 5.2: Mid-Execution Interruption, Retry Recovery & Security 
     const existing = new Set(['fix-csv-export', 'fix-csv-export-omt123']);
     const derived = deriveTaskSlugFromPrompt('Fix CSV export!', 'omt_123', existing);
     expect(derived).toBe('fix-csv-export-omt123-2');
+
+    // Pure Chinese @Bot prompts derive distinct thread-scoped safe slugs without colliding on generic "task"
+    const cnSlug1 = deriveTaskSlugFromPrompt('给导出接口增加手机号列', 'omt_cn_1', new Set());
+    const cnSlug2 = deriveTaskSlugFromPrompt('把订单分页改成游标模式', 'omt_cn_2', new Set([cnSlug1]));
+    expect(cnSlug1).toBe('req-omtcn1');
+    expect(cnSlug2).toBe('req-omtcn2');
+    expect(cnSlug1).not.toBe(cnSlug2);
 
     // Verify zero prohibited role identifiers exist anywhere in src/workflow/*.ts
     const workflowDir = path.resolve('src/workflow');

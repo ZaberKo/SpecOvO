@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import {
@@ -48,6 +49,7 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly merger?: SpecFirstMerger;
   readonly sandbox?: BwrapSandbox;
   readonly bashExecutor?: SandboxedBashExecutor;
+  readonly useHerdrSupervisor?: boolean;
   readonly chatLogPort?: ChatLogSearchPort;
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly bitableSync?: GateBitableSyncPort;
@@ -81,32 +83,66 @@ export interface SpecovoWorkflowRuntime {
   dispose(): Promise<void>;
 }
 
+function extractAsciiAlnumTokens(input: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  const lower = input.toLowerCase();
+  for (let i = 0; i < lower.length; i += 1) {
+    const code = lower.charCodeAt(i);
+    const isAlphaNum =
+      (code >= 97 && code <= 122) || // a-z
+      (code >= 48 && code <= 57); // 0-9
+    const isHyphenInsideToken = code === 45 && current.length > 0;
+    if (isAlphaNum || isHyphenInsideToken) {
+      current += lower[i]!;
+    } else if (current.length > 0) {
+      const trimmed = current.replace(/-+$/g, '');
+      if (trimmed.length >= 2 || /^[0-9]+$/.test(trimmed)) {
+        tokens.push(trimmed);
+      }
+      current = '';
+    }
+  }
+  if (current.length > 0) {
+    const trimmed = current.replace(/-+$/g, '');
+    if (trimmed.length >= 2 || /^[0-9]+$/.test(trimmed)) {
+      tokens.push(trimmed);
+    }
+  }
+  return tokens;
+}
+
 /**
- * Derives a deterministic, filesystem-safe task slug from the opening `@Bot` prompt
- * and `threadId`, avoiding collisions with any existing task slug in the project.
+ * Derives a deterministic, filesystem-safe ASCII `kebab-case` task slug for initial
+ * thread intake without ASCII-stripping regexes that collapse Chinese requests into
+ * colliding generic `"task"` slugs: uses readable identifier tokens when present and
+ * falls back cleanly to a deterministic thread-scoped `req-<8hex>` stem for pure CJK prompts.
  */
 export function deriveTaskSlugFromPrompt(
   promptText: string,
   threadId: string,
   existingSlugs: ReadonlySet<string>,
 ): string {
-  const words = promptText
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, ' ')
-    .split(/\s+/)
-    .filter((word) => word.length >= 2)
-    .slice(0, 5);
-  const stem = (words.join('-') || 'task').replace(/^-+|-+$/g, '').slice(0, 40) || 'task';
-  const safeStem = /^[a-z0-9]/.test(stem) ? stem : `t-${stem}`;
+  const tokens = extractAsciiAlnumTokens(promptText).slice(0, 5);
+  const cleanThreadChars = extractAsciiAlnumTokens(threadId).join('').replace(/-/g, '').slice(-8);
+  const threadDigest =
+    cleanThreadChars ||
+    crypto
+      .createHash('sha256')
+      .update(threadId || promptText)
+      .digest('hex')
+      .slice(0, 8);
+  const rawStem = tokens.length > 0 ? tokens.join('-').slice(0, 40).replace(/-+$/g, '') : '';
+  const firstCode = rawStem.charCodeAt(0);
+  const startsAlphaNum =
+    rawStem.length > 0 &&
+    ((firstCode >= 97 && firstCode <= 122) || (firstCode >= 48 && firstCode <= 57));
+  const safeStem = startsAlphaNum ? rawStem : `req-${threadDigest}`;
+
   if (!existingSlugs.has(safeStem)) {
     return safeStem;
   }
-  const threadSuffix =
-    threadId
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '')
-      .slice(-8) || '1';
-  const withThread = `${safeStem}-${threadSuffix}`;
+  const withThread = `${safeStem}-${threadDigest}`;
   if (!existingSlugs.has(withThread)) {
     return withThread;
   }
@@ -140,8 +176,11 @@ export function createSpecovoWorkflowRuntime(
   const merger =
     options.merger ?? new SpecFirstMerger({ store: options.store, worktreeManager });
   const sandbox = options.sandbox ?? new BwrapSandbox();
+  const hasInjectedBashExecutor = options.bashExecutor !== undefined;
   const bashExecutor =
     options.bashExecutor ?? sandbox.createStoreBackedBashExecutor(options.store);
+  const effectiveUseHerdrSupervisor =
+    options.useHerdrSupervisor ?? !hasInjectedBashExecutor;
   const worktreePort = new WorkflowWorktreePort({
     store: options.store,
     worktreeManager,
@@ -184,6 +223,7 @@ export function createSpecovoWorkflowRuntime(
     auditorModel: resolveAuditorModel(),
     ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
     bashExecutor,
+    useHerdrSupervisor: effectiveUseHerdrSupervisor,
     ...(options.bitableSync ? { bitableSync: options.bitableSync } : {}),
     ...(options.getMirror ? { getMirror: options.getMirror } : {}),
     ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),

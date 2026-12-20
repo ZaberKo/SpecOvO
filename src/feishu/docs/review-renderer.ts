@@ -85,24 +85,16 @@ export interface BuiltSinglePageReviewDoc {
   pendingUploads: PendingDocxImageUpload[];
 }
 
-const VAGUE_MODULE_ONLY_HEADING_RE =
-  /^(?:[🟢🟡🔴]\s*)?[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,2}\s+(?:module|service|component|layer|system|file|spec|changes?)$/i;
-
 /**
- * Enforce TextFold conclusion-first L1 heading quality:
- * rejects empty or vague module-noun headings like `"Auth Module"` or `"User Service"`
- * that fail to state a concrete decision or verified outcome.
+ * Enforce non-empty L1 review heading text (stripping leading tier emoji if present)
+ * without brittle English noun-suffix regex heuristics so Chinese and mixed-language
+ * conclusion-first decision headings render cleanly.
  */
 export function assertConcreteDecisionHeading(headline: string): string {
-  const cleaned = headline.replace(/^[🟢🟡🔴]\s*/, "").trim();
-  if (cleaned.length < 8) {
+  const cleaned = headline.replace(/^(?:🟢|🟡|🔴)\s*/u, "").trim();
+  if (cleaned.length === 0) {
     throw new Error(
-      `L1 review heading "${headline}" is too short; state a concrete decision or verified outcome`,
-    );
-  }
-  if (VAGUE_MODULE_ONLY_HEADING_RE.test(cleaned)) {
-    throw new Error(
-      `L1 review heading "${headline}" is a vague module label; state the concrete decision or verified outcome directly`,
+      `L1 review heading "${headline}" must not be empty; state a concrete decision or verified outcome`,
     );
   }
   return cleaned;

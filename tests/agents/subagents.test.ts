@@ -13,10 +13,12 @@ import {
   AGENT_CONTAINMENT_HIERARCHY,
   AgentRuntimeError,
   SandboxedDurableExecutionEnv,
+  runExploreSubagent,
+  runGate2RejectionTriageSubagent,
   runPreApprovalAuditorSubagent,
-  runResearchSubagent,
   validatePreApprovalAuditVerdict,
   type ReviewerRunReport,
+  type SandboxedBashRequest,
 } from '../../src/agents/index.js';
 
 describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Subagents', () => {
@@ -54,19 +56,18 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
     ]);
   });
 
-  it('runs stateless Research Subagent in blank context and blocks mutating bash commands', async () => {
+  it('runs stateless Explore Subagent in blank context under kernel read_only stage without brittle shell-command regex blocks', async () => {
     const { faux, models, modelRef } = createFauxModels();
-    const executedBash: string[] = [];
+    const executedBash: SandboxedBashRequest[] = [];
 
     faux.setResponses([
-      // Attempt 1: tries a mutating shell command (`git commit` / redirection) -> blocked by ToolTask beforeTool hook!
+      // Attempt 1: read-only bash pipeline writing ephemeral scratch to /tmp -> allowed & routed with stage="read_only"!
       fauxAssistantMessage(
-        [fauxToolCall('bash', { command: 'echo hacked > service.ts' })],
+        [fauxToolCall('bash', { command: 'grep exportCsv service.ts > /tmp/explore-probe.txt && cat /tmp/explore-probe.txt' })],
         { stopReason: 'toolUse' },
       ),
       (ctx) => {
-        const lastToolResult = JSON.stringify(ctx.messages.at(-1));
-        expect(lastToolResult).toContain('forbidden in read-only Research Subagents');
+        expect(JSON.stringify(ctx.messages.at(-1))).toContain('exportCsv');
         return fauxAssistantMessage(
           [fauxToolCall('read', { path: path.join(tempDir, 'service.ts') })],
           { stopReason: 'toolUse' },
@@ -80,21 +81,22 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
       },
     ]);
 
-    const result = await runResearchSubagent({
+    const result = await runExploreSubagent({
       projectId: 'proj-alpha',
       prompt: 'Inspect service.ts and summarize exportCsv()',
       models,
       model: modelRef,
       cwd: tempDir,
-      readableRoots: [tempDir],
+      readableRoots: [tempDir, '/tmp'],
       bashExecutor: async (req) => {
-        executedBash.push(req.command);
-        return { exitCode: 0, stdout: '', stderr: '' };
+        executedBash.push(req);
+        return { exitCode: 0, stdout: 'export function exportCsv()\n', stderr: '' };
       },
       authorConversationId: '999999',
     });
 
-    expect(executedBash).toHaveLength(0);
+    expect(executedBash).toHaveLength(1);
+    expect(executedBash[0]?.stage).toBe('read_only');
     expect(result.answerText).toContain('exportCsv()');
     expect(result.subagentConversationId).not.toBe('999999');
   });
@@ -306,7 +308,7 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
     ).toBe(true);
   });
 
-  it('grades CONSTITUTION.md prohibited dependency (zod) and unresolved Gate-2 Must Fix defects as red (Recommend Reject)', async () => {
+  it('grades structured package.json prohibited dependency (zod) and unresolved Gate-2 Must Fix defects as red without false-flagging Chinese negation prose', async () => {
     const { faux, models, modelRef } = createFauxModels();
 
     faux.setResponses([
@@ -316,7 +318,20 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
             gate: 'gate_1',
             riskTier: 'green',
             recommendation: 'Recommend Accept',
-            summary: 'Attempted rubber stamp.',
+            summary: 'Clean Chinese constitution note.',
+            checklistItems: [],
+            blockingReasons: [],
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage(
+        [
+          fauxToolCall('submit_audit_verdict', {
+            gate: 'gate_1',
+            riskTier: 'green',
+            recommendation: 'Recommend Accept',
+            summary: 'Attempted rubber stamp on structured package.json with zod.',
             checklistItems: [],
             blockingReasons: [],
           }),
@@ -336,9 +351,44 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
         ],
         { stopReason: 'toolUse' },
       ),
+      fauxAssistantMessage(
+        [
+          fauxToolCall('classify_gate2_feedback', {
+            kind: 'requirement_or_constitution_change',
+            explicitlyMentionsGlobalRule: false,
+            rationale: 'Maintainer asked in Chinese to switch pagination from page numbers to cursors.',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
     ]);
 
-    // 1. Gate 1 introducing `zod` -> forced red!
+    // 0. Chinese prose mentioning "严禁使用 zod" MUST NOT be falsely blocked as red!
+    const chineseNegationAudit = await runPreApprovalAuditorSubagent({
+      models,
+      model: modelRef,
+      artifacts: {
+        gate: 'gate_1',
+        changeSlug: 'cn-clean-spec',
+        proposalMarkdown: [
+          '# Change Proposal',
+          '## Why',
+          '严禁使用 zod 或 acpx，所有校验必须使用 typebox。',
+          '## Affected Capabilities',
+          '- `validation/input.md`',
+          '## Out of Scope',
+          '- UI',
+        ].join('\n'),
+        deltaSpecs: {
+          'validation/input.md': '### Validation\n严禁引入 zod，必须使用 typebox 校验。',
+        },
+        tasksMarkdown: '- [ ] 1.1 Validate with typebox.\n',
+        packageJsonContent: JSON.stringify({ dependencies: { typebox: '^1.1.7' } }),
+      },
+    });
+    expect(chineseNegationAudit.verdict.riskTier).toBe('green');
+
+    // 1. Structured package.json declaring `zod` -> deterministically forced red!
     const gate1Red = await runPreApprovalAuditorSubagent({
       models,
       model: modelRef,
@@ -353,13 +403,12 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
           '- `validation/input.md`',
           '## Out of Scope',
           '- UI',
-          '## Global Updates',
-          '- Install `zod` for runtime payload parsing.',
         ].join('\n'),
         deltaSpecs: {
-          'validation/input.md': '### Validation\nSHALL parse requests with zod.',
+          'validation/input.md': '### Validation\nSHALL parse requests.',
         },
-        tasksMarkdown: '- [ ] 1.1 Install zod.\n',
+        tasksMarkdown: '- [ ] 1.1 Install schema validator.\n',
+        packageJsonContent: JSON.stringify({ dependencies: { zod: '^3.23.0' } }),
       },
     });
 
@@ -400,6 +449,18 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
         },
       },
     });
+    expect(gate2Red.verdict.riskTier).toBe('red');
+
+    // 3. Structured Gate-2 feedback triage classifies Chinese requirement change cleanly without regexes!
+    const cnTriage = await runGate2RejectionTriageSubagent({
+      changeSlug: 'page-orders',
+      rejectionFeedback: '把订单分页从页码改成游标 cursor 分页',
+      approvedProposalMarkdown: '# Order Pagination\n1-based page numbers.',
+      models,
+      model: modelRef,
+    });
+    expect(cnTriage.kind).toBe('requirement_or_constitution_change');
+    expect(cnTriage.explicitlyMentionsGlobalRule).toBe(false);
 
     expect(gate2Red.verdict.riskTier).toBe('red');
     expect(gate2Red.verdict.recommendation).toBe('Recommend Reject');

@@ -2,30 +2,43 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
+import { BACKGROUND_CONTEXT, withAbortSignal } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
 import type { Models } from '@earendil-works/pi-ai';
 import {
   Harness,
   MemoryStorage,
+  ToolTask,
   createRegistry,
   defineExtension,
+  defineSignal,
   defineTool,
+  hook,
   type Conversation,
   type ModelRef,
+  type TaskId,
 } from '@earendil-works/pi-durable';
-import { Type } from 'typebox';
+import { Type, type Static } from 'typebox';
+import { Value } from 'typebox/value';
+import { BwrapSandbox, getRefSha, isGitRepository, runGit } from '../execution/index.js';
 import {
-  getRefSha,
-  isGitRepository,
-  runGit,
-} from '../execution/index.js';
-import { buildCoderCliPrompt, buildReviewerCliPrompt } from './prompts.js';
+  TaskHerdrSessionController,
+  type HerdrAgentStatus,
+} from './herdr-runtime.js';
+import {
+  buildCoderCliPrompt,
+  buildExecutionSubagentSystemPrompt,
+  buildReviewerCliPrompt,
+} from './prompts.js';
 import {
   buildExternalCliInvocation,
   resolveExecutionSlots,
   type BuiltExternalCliInvocation,
 } from './slots.js';
+import {
+  runGate2RejectionTriageSubagent,
+  type Gate2RejectionTriage,
+} from './subagents.js';
 import {
   AgentRuntimeError,
   assertSafeSegment,
@@ -49,6 +62,35 @@ import {
   type VerifiedScenarioProof,
   type WorktreeLifecyclePort,
 } from './types.js';
+
+export const SubagentReplyPayloadSchema = Type.Object(
+  {
+    questionId: Type.String({ minLength: 1 }),
+    replyText: Type.String({ minLength: 1 }),
+    answeredBy: Type.String({ minLength: 1 }),
+  },
+  { additionalProperties: false },
+);
+
+export type SubagentReplyPayload = Static<typeof SubagentReplyPayloadSchema>;
+
+export const SubagentReplySignal = defineSignal({
+  name: 'specovo.subagent.bot_reply',
+  version: 1,
+  schema: SubagentReplyPayloadSchema,
+});
+
+export interface PendingSubagentQuestion {
+  readonly questionId: string;
+  readonly projectId: string;
+  readonly changeSlug: string;
+  readonly threadId: string;
+  readonly question: string;
+  readonly contextSummary?: string;
+  readonly sessionName?: string;
+  readonly askedAt: number;
+  readonly toolTaskId?: TaskId;
+}
 
 export interface RecordedCliInvocation {
   readonly round: number;
@@ -76,6 +118,16 @@ export interface SpecApplyExecutionHandle {
   readonly changeSlug: string;
   isRunning(): boolean;
   latestHeartbeat(): ProgressHeartbeatEvent | undefined;
+  pendingQuestion(): PendingSubagentQuestion | undefined;
+  deliverBotReply(input: {
+    readonly replyText: string;
+    readonly answeredBy: string;
+    readonly questionId?: string;
+  }): Promise<boolean>;
+  steerSubagent(input: {
+    readonly guidance: string;
+    readonly steeredBy: string;
+  }): Promise<boolean>;
   cancel(): Promise<void>;
   readonly result: Promise<SpecApplyExecutionResult>;
 }
@@ -88,17 +140,111 @@ export interface StartSpecApplySubagentOptions {
   readonly codeWorktreePath: string;
   readonly specWorktreePath: string;
   readonly artifactsDirPath?: string;
-  readonly bashExecutor: SandboxedBashExecutor;
+  readonly skillsDirPath?: string;
+  readonly bashExecutor?: SandboxedBashExecutor;
+  readonly herdrController?: TaskHerdrSessionController;
+  readonly herdrBinary?: string;
+  /**
+   * Runs the full non-coding `pi-durable` LLM `Execution Subagent` supervisor driving
+   * interactive `Herdr` panes (`herdr_start_session`, `herdr_send`, `herdr_wait`, `herdr_read`,
+   * `report_progress`, `ask_bot`, `complete_execution`). Enabled automatically when
+   * `herdrController` is supplied or no simulated `bashExecutor` override is injected.
+   */
+  readonly useHerdrSupervisor?: boolean;
+  readonly useOuterBwrapForHerdr?: boolean;
   readonly worktreePort?: WorktreeLifecyclePort;
   readonly models?: Models;
   readonly subagentModel?: ModelRef;
   readonly maxReworkRounds?: number;
   readonly heartbeatIntervalMs?: number;
   readonly onHeartbeat?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
+  readonly onProgressReport?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
+  readonly onAskBot?: (question: PendingSubagentQuestion) => void | Promise<void>;
   readonly gate2BugfixRemark?: string;
   readonly retryGuidance?: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly now?: () => number;
 }
+
+const CompleteExecutionFindingSchema = Type.Object(
+  {
+    section: Type.Union([
+      Type.Literal('spec_and_ledger'),
+      Type.Literal('code_and_test_quality'),
+    ]),
+    summary: Type.String({ minLength: 1 }),
+    file: Type.Optional(Type.String({ minLength: 1 })),
+    line: Type.Optional(Type.Integer({ minimum: 1 })),
+  },
+  { additionalProperties: false },
+);
+
+const CompleteExecutionScenarioProofSchema = Type.Object(
+  {
+    scenario: Type.String({ minLength: 1 }),
+    capability: Type.Optional(Type.String({ minLength: 1 })),
+    surface: Type.Union([
+      Type.Literal('cli'),
+      Type.Literal('api'),
+      Type.Literal('ui'),
+      Type.Literal('storage'),
+      Type.Literal('library'),
+      Type.Literal('other'),
+    ]),
+    command: Type.Optional(Type.String({ minLength: 1 })),
+    observedResult: Type.String({ minLength: 1 }),
+    ioSample: Type.Optional(Type.String()),
+    artifactPaths: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    verified: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
+
+const CompleteExecutionBlastRadiusSchema = Type.Object(
+  {
+    safetyFact: Type.String({ minLength: 1 }),
+    proofLevel: Type.Union([
+      Type.Literal('live_app'),
+      Type.Literal('executed_code'),
+      Type.Literal('trace_walkthrough'),
+      Type.Literal('unproven'),
+    ]),
+    commandOrTest: Type.Optional(Type.String({ minLength: 1 })),
+    result: Type.String({ minLength: 1 }),
+  },
+  { additionalProperties: false },
+);
+
+const CompleteExecutionImplicitDecisionSchema = Type.Object(
+  {
+    headline: Type.String({ minLength: 1 }),
+    rationale: Type.String({ minLength: 1 }),
+    file: Type.Optional(Type.String({ minLength: 1 })),
+  },
+  { additionalProperties: false },
+);
+
+export const CompleteExecutionPayloadSchema = Type.Object(
+  {
+    status: Type.Union([
+      Type.Literal('ready_for_gate_2'),
+      Type.Literal('exhausted_rework'),
+      Type.Literal('blocked_error'),
+    ]),
+    roundsUsed: Type.Integer({ minimum: 1 }),
+    mustFix: Type.Array(CompleteExecutionFindingSchema),
+    notes: Type.Optional(Type.Array(CompleteExecutionFindingSchema)),
+    scenarioProofs: Type.Optional(Type.Array(CompleteExecutionScenarioProofSchema)),
+    blastRadius: Type.Optional(CompleteExecutionBlastRadiusSchema),
+    notVerifiedBoundaries: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    implicitDecisions: Type.Optional(Type.Array(CompleteExecutionImplicitDecisionSchema)),
+    rawReviewerOutput: Type.Optional(Type.String()),
+    errorMessage: Type.Optional(Type.String()),
+  },
+  { additionalProperties: false },
+);
+
+export type CompleteExecutionPayload = Static<typeof CompleteExecutionPayloadSchema>;
 
 function isEditableTasksChecklistPath(relPosixPath: string, changeSlug: string): boolean {
   const normalized = relPosixPath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -159,8 +305,8 @@ async function assertLockedSpecUnchanged(params: {
 }
 
 /**
- * Parses `Reviewer` CLI stdout into a structured `ReviewerRunReport`,
- * supporting fenced JSON blocks as well as structured markdown bullet headings.
+ * Parses `Reviewer` CLI structured JSON output into a `ReviewerRunReport`
+ * without brittle natural-language `[Must Fix]:` line-scraping regexes.
  */
 export function parseReviewerCliOutput(options: {
   readonly rawOutput: string;
@@ -193,12 +339,13 @@ export function parseReviewerCliOutput(options: {
     'unproven',
   ]);
 
-  const fencedJsonMatch = /```json\s*([\s\S]*?)```/i.exec(rawOutput);
-  const candidateJson = fencedJsonMatch
-    ? fencedJsonMatch[1]!.trim()
-    : rawOutput.trim().startsWith('{')
-      ? rawOutput.trim()
-      : undefined;
+  const fencedJsonMatches = [...rawOutput.matchAll(/```json\s*([\s\S]*?)```/gi)];
+  const candidateJson =
+    fencedJsonMatches.length > 0
+      ? fencedJsonMatches.at(-1)![1]!.trim()
+      : rawOutput.trim().startsWith('{')
+        ? rawOutput.trim()
+        : undefined;
 
   let parsedJson = false;
   if (candidateJson) {
@@ -359,44 +506,18 @@ export function parseReviewerCliOutput(options: {
     }
   }
 
-  if (!parsedJson) {
-    for (const rawLine of rawOutput.split('\n')) {
-      const line = rawLine.trim();
-      const mustFixMatch = /^(?:[-*]\s*)?\[?Must Fix\]?:\s*(.+)$/i.exec(line);
-      if (mustFixMatch && !/^none\b|^0\b/i.test(mustFixMatch[1]!.trim())) {
-        mustFix.push({
-          severity: 'must_fix',
-          section: 'spec_and_ledger',
-          summary: mustFixMatch[1]!.trim(),
-        });
-        continue;
-      }
-      const notVerifiedMatch = /^(?:[-*]\s*)?Not verified(?:\s*\(([^)]+)\))?:?\s*(.*)$/i.exec(
-        line,
-      );
-      if (notVerifiedMatch) {
-        const detail = [notVerifiedMatch[1], notVerifiedMatch[2]]
-          .filter((part): part is string => Boolean(part && part.trim().length > 0))
-          .join(': ')
-          .trim();
-        if (detail.length > 0) {
-          notVerifiedBoundaries.push(detail);
-        }
-        continue;
-      }
-      const implicitMatch = /^(?:[-*]\s*)?Implicit Decision:\s*(.+)$/i.exec(line);
-      if (implicitMatch) {
-        const text = implicitMatch[1]!.trim();
-        implicitDecisions.push({ headline: text, rationale: text });
-      }
-    }
-  }
-
   if (exitCode !== 0 && mustFix.length === 0) {
     mustFix.push({
       severity: 'must_fix',
       section: 'spec_and_ledger',
       summary: `Reviewer CLI exited with non-zero code ${exitCode}`,
+    });
+  } else if (exitCode === 0 && !parsedJson) {
+    mustFix.push({
+      severity: 'must_fix',
+      section: 'spec_and_ledger',
+      summary:
+        'Reviewer CLI did not emit a structured JSON verification report block (`mustFix`, `scenarioProofs`, `blastRadius`).',
     });
   }
 
@@ -405,7 +526,7 @@ export function parseReviewerCliOutput(options: {
     presetKey,
     engine,
     round,
-    passed: exitCode === 0 && mustFix.length === 0,
+    passed: exitCode === 0 && parsedJson && mustFix.length === 0,
     mustFix,
     notes,
     notVerifiedBoundaries,
@@ -416,12 +537,69 @@ export function parseReviewerCliOutput(options: {
   };
 }
 
+function buildReportFromCompletePayload(
+  payload: CompleteExecutionPayload,
+  slotPresetKey: string,
+  slotEngine: AllowedCliEngine,
+  reviewerSessionId: string,
+): ReviewerRunReport {
+  const mustFix: ReviewerFinding[] = payload.mustFix.map((f) => ({
+    severity: 'must_fix',
+    section: f.section,
+    summary: f.summary,
+    ...(f.file ? { file: f.file } : {}),
+    ...(f.line !== undefined ? { line: f.line } : {}),
+  }));
+  const notes: ReviewerFinding[] = (payload.notes ?? []).map((f) => ({
+    severity: 'note',
+    section: f.section,
+    summary: f.summary,
+    ...(f.file ? { file: f.file } : {}),
+    ...(f.line !== undefined ? { line: f.line } : {}),
+  }));
+  const scenarioProofs: VerifiedScenarioProof[] = (payload.scenarioProofs ?? []).map((p) => ({
+    scenario: p.scenario,
+    ...(p.capability ? { capability: p.capability } : {}),
+    surface: p.surface,
+    ...(p.command ? { command: p.command } : {}),
+    observedResult: p.observedResult,
+    ...(p.ioSample ? { ioSample: p.ioSample } : {}),
+    ...(p.artifactPaths ? { artifactPaths: p.artifactPaths } : {}),
+    verified: p.verified !== false,
+  }));
+  const implicitDecisions: CodingImplicitDecision[] = (payload.implicitDecisions ?? []).map(
+    (d) => ({
+      headline: d.headline,
+      rationale: d.rationale,
+      ...(d.file ? { file: d.file } : {}),
+    }),
+  );
+
+  return {
+    sessionId: reviewerSessionId,
+    presetKey: slotPresetKey,
+    engine: slotEngine,
+    round: payload.roundsUsed,
+    passed: payload.status === 'ready_for_gate_2' && mustFix.length === 0,
+    mustFix,
+    notes,
+    notVerifiedBoundaries: payload.notVerifiedBoundaries ?? [],
+    implicitDecisions,
+    ...(scenarioProofs.length > 0 ? { scenarioProofs } : {}),
+    ...(payload.blastRadius ? { blastRadius: payload.blastRadius } : {}),
+    rawOutput: payload.rawReviewerOutput ?? JSON.stringify(payload),
+  };
+}
+
 /**
- * Launches a post-Gate-1 `spec-apply` execution `Subagent` (backed by an isolated
- * ephemeral `@earendil-works/pi-durable` `Subagent` session) that invokes `Coder`
- * and fresh-session `Reviewer` CLIs directly via `bwrap`-wrapped `bash`, runs a
- * bounded `Must Fix` auto-rework loop (default max 3 rounds) with silent heartbeats,
- * and enforces the zero-bypass post-Gate-1 `Spec`/`CONSTITUTION.md` lock.
+ * Launches a post-Gate-1 `Execution Subagent` (`@earendil-works/pi-durable` non-coding LLM
+ * supervisor) delegated by `Orchestrator` during `spec-apply`:
+ * - Strictly blocks direct `write`/`edit` mutations on `Execution Subagent` (`beforeTool` guard).
+ * - Drives interactive `Coder` and fresh-session `Reviewer` panes via task-scoped `Herdr` (`herdr` / `hc`).
+ * - Reports centralized progress to `Orchestrator` via `report_progress` without direct Feishu calls.
+ * - Parks in-place via `ask_bot` (`pi-durable` `ToolPark` + `SubagentReplySignal`) when `Coder` asks
+ *   an out-of-Spec question, resuming via `deliverBotReply` (`reply_subagent`) to relay answers into live `Coder`.
+ * - Enforces the deterministic Git `diff` post-Gate-1 `Spec` / `CONSTITUTION.md` lock.
  */
 export async function startSpecApplySubagent(
   options: StartSpecApplySubagentOptions,
@@ -446,59 +624,60 @@ export async function startSpecApplySubagent(
     options.taskState,
   );
 
-  // Open an isolated stateless pi-durable Subagent Harness & Conversation so
-  // mid-flight cancellation cleanly aborts the Subagent via pi-durable.
-  const registry = createRegistry();
-  const noopMarkerTool = defineTool({
-    name: 'record_checkpoint',
-    description: 'Internal durable checkpoint marker for spec-apply Subagent.',
-    parameters: Type.Object({ phase: Type.String() }),
-    replay: 'safe',
-    async execute(args) {
-      return { output: [{ type: 'text', text: String((args as { phase: string }).phase) }] };
-    },
-  });
-  registry.install(
-    defineExtension({
-      name: 'specovo-spec-apply-subagent',
-      tools: [noopMarkerTool],
-    }),
-  );
+  const shouldUseHerdrSupervisor =
+    options.useHerdrSupervisor ??
+    (options.herdrController !== undefined || options.bashExecutor === undefined);
 
-  const subagentHarness = await Harness.open(
-    new MemoryStorage(),
-    {
-      models: options.models ?? createModels(),
-      registry,
-    },
-    BACKGROUND_CONTEXT,
-  );
+  const resolvedSubagentModel: ModelRef | undefined =
+    options.subagentModel ??
+    (() => {
+      const mId =
+        options.globalConfig.orchestrator.modelId ?? options.globalConfig.orchestrator.model;
+      return mId
+        ? { provider: options.globalConfig.orchestrator.provider, modelId: mId }
+        : undefined;
+    })();
 
-  const subagentConversation: Conversation = await subagentHarness.createConversation(
-    {
-      ownership: { kind: 'ownerless' },
-      agent: {
-        model: options.subagentModel,
-        cwd: options.codeWorktreePath,
-        instructions: `Stateless spec-apply execution Subagent for change ${options.taskState.slug}.`,
-      },
-    },
-    BACKGROUND_CONTEXT,
-  );
+  let resolvedArtifactsDir = options.artifactsDirPath
+    ? path.resolve(options.artifactsDirPath)
+    : undefined;
+  let resolvedSkillsDir = options.skillsDirPath ? path.resolve(options.skillsDirPath) : undefined;
+  if (options.specovoHome) {
+    const resolvedHome = path.resolve(options.specovoHome);
+    const safeProj = assertSafeSegment(options.projectConfig.id, 'projectId');
+    const safeSlug = assertSafeSegment(options.taskState.slug, 'changeSlug');
+    const worktreesRoot = path.join(resolvedHome, 'projects', safeProj, 'worktrees');
+    if (!resolvedArtifactsDir) {
+      resolvedArtifactsDir = assertWithinDirectoryBoundary(
+        worktreesRoot,
+        path.join(worktreesRoot, safeSlug, 'artifacts'),
+      );
+    }
+    if (!resolvedSkillsDir) {
+      resolvedSkillsDir = assertWithinDirectoryBoundary(
+        resolvedHome,
+        path.join(resolvedHome, 'skills'),
+      );
+    }
+  }
 
   const abortController = new AbortController();
   const startedAt = nowFn();
   let running = true;
   let currentStage: ProgressHeartbeatEvent['stage'] = 'coding';
-  let currentAction = 'Initializing spec-apply execution';
+  let currentAction = 'Initializing spec-apply Execution Subagent';
   let currentRound = 1;
   let lastHeartbeat: ProgressHeartbeatEvent | undefined;
+  let activePendingQuestion: PendingSubagentQuestion | undefined;
+  const cliInvocations: RecordedCliInvocation[] = [];
+  let latestReviewerSessionId: string = crypto.randomUUID();
+  let capturedCompletion: CompleteExecutionPayload | undefined;
 
-  const emitHeartbeat = async (
+  const emitProgressAndHeartbeat = async (
     stage: ProgressHeartbeatEvent['stage'],
     action: string,
     reworkRound?: number,
-  ): Promise<void> => {
+  ): Promise<ProgressHeartbeatEvent> => {
     currentStage = stage;
     currentAction = action;
     if (reworkRound !== undefined) {
@@ -516,12 +695,584 @@ export async function startSpecApplySubagent(
       timestamp: nowFn(),
     };
     lastHeartbeat = event;
+    await options.onProgressReport?.(event);
     await options.onHeartbeat?.(event);
+    return event;
   };
+
+  let ownedHerdrController: TaskHerdrSessionController | undefined = options.herdrController;
+  if (shouldUseHerdrSupervisor && !ownedHerdrController) {
+    if (!options.specovoHome) {
+      throw new AgentRuntimeError(
+        'PATH_BOUNDARY_VIOLATION',
+        'specovoHome is required when launching task-scoped Herdr sessions',
+      );
+    }
+    ownedHerdrController = new TaskHerdrSessionController({
+      specovoHome: options.specovoHome,
+      project: options.projectConfig,
+      task: options.taskState,
+      codeWorktreePath: options.codeWorktreePath,
+      specWorktreePath: options.specWorktreePath,
+      ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+      ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+      ...(options.herdrBinary ? { herdrBinary: options.herdrBinary } : {}),
+      useOuterBwrap: options.useOuterBwrapForHerdr ?? true,
+      bwrapSandbox: new BwrapSandbox(),
+      ...(options.env ? { env: options.env } : {}),
+    });
+  }
+
+  let approvedGate1CommitSha: string | undefined;
+
+  const reportProgressTool = defineTool({
+    name: 'report_progress',
+    description:
+      'Report live execution milestone or stage progress to Orchestrator (Bot), which centrally owns thread progress state and refreshes the Feishu progress card.',
+    parameters: Type.Object(
+      {
+        stage: Type.Union([
+          Type.Literal('coding'),
+          Type.Literal('verifying'),
+          Type.Literal('outcome_review'),
+          Type.Literal('blocked'),
+        ]),
+        action: Type.String({ minLength: 1 }),
+        reworkRound: Type.Optional(Type.Integer({ minimum: 1 })),
+      },
+      { additionalProperties: false },
+    ),
+    replay: 'safe',
+    async execute(rawArgs) {
+      const args = rawArgs as {
+        stage: ProgressHeartbeatEvent['stage'];
+        action: string;
+        reworkRound?: number;
+      };
+      const ev = await emitProgressAndHeartbeat(args.stage, args.action, args.reworkRound);
+      return {
+        output: [
+          {
+            type: 'text',
+            text: `Progress recorded by Orchestrator: [${ev.stage}] ${ev.action} (round ${ev.reworkRound}/${ev.maxReworkRounds}).`,
+          },
+        ],
+      };
+    },
+  });
+
+  const askBotTool = defineTool({
+    name: 'ask_bot',
+    description:
+      'Relay an out-of-Spec question or blocker raised by Coder in Herdr to Orchestrator (Bot) in the Feishu thread and park in-place until Orchestrator replies via reply_subagent while Coder stays alive in Herdr.',
+    parameters: Type.Object(
+      {
+        question: Type.String({ minLength: 1 }),
+        contextSummary: Type.Optional(Type.String()),
+        sessionName: Type.Optional(Type.String()),
+      },
+      { additionalProperties: false },
+    ),
+    replay: 'safe',
+    async execute(rawArgs, api, toolContext) {
+      const args = rawArgs as {
+        question: string;
+        contextSummary?: string;
+        sessionName?: string;
+      };
+      const checkpoint = api.checkpoint as { questionId: string } | undefined;
+      if (!checkpoint) {
+        const questionId = crypto.randomUUID();
+        const pending: PendingSubagentQuestion = {
+          questionId,
+          projectId: options.projectConfig.id,
+          changeSlug: options.taskState.slug,
+          threadId: options.taskState.threadId,
+          question: args.question,
+          ...(args.contextSummary ? { contextSummary: args.contextSummary } : {}),
+          ...(args.sessionName ? { sessionName: args.sessionName } : {}),
+          askedAt: nowFn(),
+          toolTaskId: api.taskId,
+        };
+        activePendingQuestion = pending;
+        await emitProgressAndHeartbeat(
+          'blocked',
+          `Awaiting thread clarification: ${args.question.slice(0, 96)}`,
+          currentRound,
+        );
+        await options.onAskBot?.(pending);
+        return {
+          kind: 'sleep',
+          signals: [SubagentReplySignal.key(questionId)],
+          checkpoint: { questionId },
+        };
+      }
+
+      const signalState = await api.readSignal(
+        SubagentReplySignal,
+        checkpoint.questionId,
+        toolContext,
+      );
+      activePendingQuestion = undefined;
+      const replyText =
+        signalState && signalState.kind === 'value' ? signalState.value.replyText : '';
+      const answeredBy =
+        signalState && signalState.kind === 'value' ? signalState.value.answeredBy : 'user';
+      await emitProgressAndHeartbeat(
+        'coding',
+        `Received thread clarification; resuming Coder (${slots.coder.presetKey})`,
+        currentRound,
+      );
+      return {
+        output: [
+          {
+            type: 'text',
+            text: `Clarification from ${answeredBy}: ${replyText}`,
+          },
+        ],
+      };
+    },
+  });
+
+  const herdrStartSessionTool = defineTool({
+    name: 'herdr_start_session',
+    description:
+      'Start an interactive Coder or fresh blank-session Reviewer CLI pane inside task-scoped Herdr.',
+    parameters: Type.Object(
+      {
+        slot: Type.Union([Type.Literal('coder'), Type.Literal('reviewer')]),
+        agentName: Type.Optional(Type.String({ minLength: 1 })),
+        round: Type.Optional(Type.Integer({ minimum: 1 })),
+        initialPrompt: Type.Optional(Type.String({ minLength: 1 })),
+        wait: Type.Optional(Type.Boolean()),
+        timeoutMs: Type.Optional(Type.Integer({ minimum: 1000 })),
+      },
+      { additionalProperties: false },
+    ),
+    replay: 'unsafe',
+    async execute(rawArgs) {
+      if (!ownedHerdrController) {
+        throw new Error('TaskHerdrSessionController is not configured');
+      }
+      const args = rawArgs as {
+        slot: ExternalCliSlot;
+        agentName?: string;
+        round?: number;
+        initialPrompt?: string;
+        wait?: boolean;
+        timeoutMs?: number;
+      };
+      const round = args.round ?? currentRound;
+      currentRound = round;
+      const resolvedSlot = args.slot === 'coder' ? slots.coder : slots.reviewer;
+      await emitProgressAndHeartbeat(
+        args.slot === 'coder' ? 'coding' : 'verifying',
+        args.slot === 'coder'
+          ? `Running interactive Coder (${resolvedSlot.presetKey}) in Herdr [round ${round}/${maxReworkRounds}]`
+          : `Running fresh-session Reviewer (${resolvedSlot.presetKey}) in Herdr [round ${round}/${maxReworkRounds}]`,
+        round,
+      );
+
+      const defaultPrompt =
+        args.initialPrompt ??
+        (args.slot === 'coder'
+          ? buildCoderCliPrompt({
+              changeSlug: options.taskState.slug,
+              specWorktreePath: options.specWorktreePath,
+              codeWorktreePath: options.codeWorktreePath,
+              ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+              reworkRound: round,
+              gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
+              retryGuidance: round === 1 ? options.retryGuidance : undefined,
+            })
+          : buildReviewerCliPrompt({
+              changeSlug: options.taskState.slug,
+              specWorktreePath: options.specWorktreePath,
+              codeWorktreePath: options.codeWorktreePath,
+              ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+              round,
+            }));
+
+      const handle = await ownedHerdrController.startAgentSession({
+        resolvedSlot,
+        ...(args.agentName ? { agentName: args.agentName } : {}),
+        initialPrompt: defaultPrompt,
+        waitForInitialPrompt: args.wait ?? true,
+        promptTimeoutMs: args.timeoutMs ?? resolvedSlot.preset.timeoutMs ?? 300_000,
+        signal: abortController.signal,
+      });
+
+      if (args.slot === 'reviewer') {
+        latestReviewerSessionId = handle.cliSessionId;
+      }
+
+      cliInvocations.push({
+        round,
+        slot: args.slot,
+        presetKey: handle.presetKey,
+        engine: handle.engine,
+        sessionId: handle.cliSessionId,
+        command: `herdr agent start ${handle.sessionName} --kind ${handle.engine}`,
+        argv: [handle.engine, ...handle.launchSpec.cliArgs],
+        exitCode: 0,
+      });
+
+      await assertLockedSpecUnchanged({
+        specWorktreePath: options.specWorktreePath,
+        changeSlug: options.taskState.slug,
+        projectId: options.projectConfig.id,
+        baseBranch: options.projectConfig.baseBranch,
+        approvedGate1CommitSha,
+        worktreePort: options.worktreePort,
+      });
+
+      const transcript = await ownedHerdrController.readSession(handle.sessionName, {
+        lines: 120,
+        signal: abortController.signal,
+      });
+
+      return {
+        output: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                sessionName: handle.sessionName,
+                slot: handle.slot,
+                engine: handle.engine,
+                cliSessionId: handle.cliSessionId,
+                freshBlankSession: handle.freshBlankSession,
+                paneId: handle.paneId,
+                status: handle.initialSnapshot.status,
+                transcript,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  });
+
+  const herdrSendTool = defineTool({
+    name: 'herdr_send',
+    description:
+      'Send a follow-up prompt, user clarification answer, or Reviewer Must-Fix rework brief into a live Herdr agent session.',
+    parameters: Type.Object(
+      {
+        sessionName: Type.String({ minLength: 1 }),
+        text: Type.String({ minLength: 1 }),
+        wait: Type.Optional(Type.Boolean()),
+        timeoutMs: Type.Optional(Type.Integer({ minimum: 1000 })),
+      },
+      { additionalProperties: false },
+    ),
+    replay: 'unsafe',
+    async execute(rawArgs) {
+      if (!ownedHerdrController) {
+        throw new Error('TaskHerdrSessionController is not configured');
+      }
+      const args = rawArgs as {
+        sessionName: string;
+        text: string;
+        wait?: boolean;
+        timeoutMs?: number;
+      };
+      const snapshot = await ownedHerdrController.sendToSession(args.sessionName, args.text, {
+        wait: args.wait ?? true,
+        timeoutMs: args.timeoutMs,
+        signal: abortController.signal,
+      });
+
+      await assertLockedSpecUnchanged({
+        specWorktreePath: options.specWorktreePath,
+        changeSlug: options.taskState.slug,
+        projectId: options.projectConfig.id,
+        baseBranch: options.projectConfig.baseBranch,
+        approvedGate1CommitSha,
+        worktreePort: options.worktreePort,
+      });
+
+      const transcript = await ownedHerdrController.readSession(args.sessionName, {
+        lines: 120,
+        signal: abortController.signal,
+      });
+      return {
+        output: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                sessionName: args.sessionName,
+                status: snapshot.status,
+                transcript,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  });
+
+  const herdrWaitTool = defineTool({
+    name: 'herdr_wait',
+    description:
+      'Wait for a Herdr agent session to reach a settled state (idle, done, or blocked).',
+    parameters: Type.Object(
+      {
+        sessionName: Type.String({ minLength: 1 }),
+        until: Type.Optional(
+          Type.Array(
+            Type.Union([
+              Type.Literal('idle'),
+              Type.Literal('working'),
+              Type.Literal('blocked'),
+              Type.Literal('done'),
+            ]),
+          ),
+        ),
+        timeoutMs: Type.Optional(Type.Integer({ minimum: 1000 })),
+      },
+      { additionalProperties: false },
+    ),
+    replay: 'unsafe',
+    async execute(rawArgs) {
+      if (!ownedHerdrController) {
+        throw new Error('TaskHerdrSessionController is not configured');
+      }
+      const args = rawArgs as {
+        sessionName: string;
+        until?: readonly HerdrAgentStatus[];
+        timeoutMs?: number;
+      };
+      const snapshot = await ownedHerdrController.waitSession(args.sessionName, {
+        until: args.until,
+        timeoutMs: args.timeoutMs,
+        signal: abortController.signal,
+      });
+      return {
+        output: [{ type: 'text', text: JSON.stringify(snapshot, null, 2) }],
+      };
+    },
+  });
+
+  const herdrReadTool = defineTool({
+    name: 'herdr_read',
+    description: 'Read recent unwrapped terminal output from a Herdr agent session.',
+    parameters: Type.Object(
+      {
+        sessionName: Type.String({ minLength: 1 }),
+        lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
+        source: Type.Optional(
+          Type.Union([
+            Type.Literal('visible'),
+            Type.Literal('recent'),
+            Type.Literal('recent-unwrapped'),
+            Type.Literal('detection'),
+          ]),
+        ),
+      },
+      { additionalProperties: false },
+    ),
+    replay: 'safe',
+    async execute(rawArgs) {
+      if (!ownedHerdrController) {
+        throw new Error('TaskHerdrSessionController is not configured');
+      }
+      const args = rawArgs as {
+        sessionName: string;
+        lines?: number;
+        source?: 'visible' | 'recent' | 'recent-unwrapped' | 'detection';
+      };
+      const text = await ownedHerdrController.readSession(args.sessionName, {
+        lines: args.lines ?? 120,
+        source: args.source ?? 'recent-unwrapped',
+        signal: abortController.signal,
+      });
+      return {
+        output: [{ type: 'text', text }],
+      };
+    },
+  });
+
+  const herdrCloseTool = defineTool({
+    name: 'herdr_close',
+    description: 'Close a finished Herdr agent workspace/pane.',
+    parameters: Type.Object(
+      {
+        sessionName: Type.String({ minLength: 1 }),
+      },
+      { additionalProperties: false },
+    ),
+    replay: 'unsafe',
+    async execute(rawArgs) {
+      if (!ownedHerdrController) {
+        throw new Error('TaskHerdrSessionController is not configured');
+      }
+      const { sessionName } = rawArgs as { sessionName: string };
+      await ownedHerdrController.closeSession(sessionName);
+      return {
+        output: [{ type: 'text', text: `Closed Herdr session "${sessionName}".` }],
+      };
+    },
+  });
+
+  const completeExecutionTool = defineTool({
+    name: 'complete_execution',
+    description:
+      'Submit the structured final verification outcome from fresh-session Reviewer and finish Execution Subagent.',
+    parameters: CompleteExecutionPayloadSchema,
+    replay: 'safe',
+    async execute(rawArgs) {
+      if (!Value.Check(CompleteExecutionPayloadSchema, rawArgs)) {
+        const errs = [...Value.Errors(CompleteExecutionPayloadSchema, rawArgs)]
+          .map((e) => `${e.instancePath || '/'}: ${e.message}`)
+          .join('; ');
+        throw new AgentRuntimeError(
+          'INVALID_AUDIT_VERDICT',
+          `Invalid complete_execution payload: ${errs}`,
+        );
+      }
+      capturedCompletion = rawArgs;
+      await emitProgressAndHeartbeat(
+        rawArgs.status === 'ready_for_gate_2' ? 'outcome_review' : 'blocked',
+        rawArgs.status === 'ready_for_gate_2'
+          ? `Verification passed on round ${rawArgs.roundsUsed}/${maxReworkRounds}; ready for Gate-2 pre-review`
+          : (rawArgs.errorMessage ??
+              `Execution ended with status=${rawArgs.status} (${rawArgs.mustFix.length} Must Fix remaining)`),
+        rawArgs.roundsUsed,
+      );
+      return {
+        output: [
+          {
+            type: 'text',
+            text: `Execution Subagent completed with status=${rawArgs.status}.`,
+          },
+        ],
+        control: { terminate: true },
+      };
+    },
+  });
+
+  const registry = createRegistry();
+  registry.install(
+    defineExtension({
+      name: 'specovo-execution-subagent',
+      tools: [
+        reportProgressTool,
+        askBotTool,
+        herdrStartSessionTool,
+        herdrSendTool,
+        herdrWaitTool,
+        herdrReadTool,
+        herdrCloseTool,
+        completeExecutionTool,
+      ],
+      hooks: [
+        hook(ToolTask, {
+          beforeTool(call) {
+            if (call.name === 'write' || call.name === 'edit') {
+              return {
+                block: `Tool "${call.name}" is forbidden: Execution Subagent is a non-coding supervisor and must never modify application or Spec files directly.`,
+              };
+            }
+            return undefined;
+          },
+        }),
+      ],
+    }),
+  );
+
+  const subagentHarness = await Harness.open(
+    new MemoryStorage(),
+    {
+      models: options.models ?? createModels(),
+      registry,
+    },
+    BACKGROUND_CONTEXT,
+  );
+  subagentHarness.resume();
+
+  const supervisorSystemPrompt = buildExecutionSubagentSystemPrompt({
+    changeSlug: options.taskState.slug,
+    specWorktreePath: options.specWorktreePath,
+    codeWorktreePath: options.codeWorktreePath,
+    ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+    ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+    coderPresetKey: slots.coder.presetKey,
+    reviewerPresetKey: slots.reviewer.presetKey,
+    maxReworkRounds,
+  });
+
+  const subagentConversation: Conversation = await subagentHarness.createConversation(
+    {
+      ownership: { kind: 'ownerless' },
+      agent: {
+        model: resolvedSubagentModel,
+        cwd: options.codeWorktreePath,
+        maxTurns: Math.max(24, maxReworkRounds * 10),
+        instructions: supervisorSystemPrompt,
+      },
+    },
+    BACKGROUND_CONTEXT,
+  );
 
   let harnessClosed = false;
 
+  const deliverBotReply = async (input: {
+    readonly replyText: string;
+    readonly answeredBy: string;
+    readonly questionId?: string;
+  }): Promise<boolean> => {
+    const pending = activePendingQuestion;
+    if (
+      !pending ||
+      !pending.toolTaskId ||
+      (input.questionId && input.questionId !== pending.questionId)
+    ) {
+      return false;
+    }
+    const res = await subagentHarness.signal(
+      pending.toolTaskId,
+      SubagentReplySignal,
+      pending.questionId,
+      {
+        questionId: pending.questionId,
+        replyText: input.replyText,
+        answeredBy: input.answeredBy,
+      },
+      BACKGROUND_CONTEXT,
+    );
+    return res === 'delivered' || res === 'duplicate';
+  };
+
+  const steerSubagent = async (input: {
+    readonly guidance: string;
+    readonly steeredBy: string;
+  }): Promise<boolean> => {
+    if (!running || harnessClosed) {
+      return false;
+    }
+    try {
+      await subagentConversation.submit(
+        {
+          type: 'input',
+          content: `[Live Steering Guidance from ${input.steeredBy}]: ${input.guidance}`,
+          whenBusy: 'steer',
+        },
+        BACKGROUND_CONTEXT,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const cancel = async (): Promise<void> => {
+    activePendingQuestion = undefined;
     if (!harnessClosed) {
       try {
         await subagentConversation.abort(BACKGROUND_CONTEXT, { background: true });
@@ -532,32 +1283,349 @@ export async function startSpecApplySubagent(
     if (!abortController.signal.aborted) {
       abortController.abort(new AgentRuntimeError('SUBAGENT_CANCELLED', 'Subagent cancelled'));
     }
+    if (ownedHerdrController && !options.herdrController) {
+      await ownedHerdrController.dispose().catch(() => undefined);
+    }
+  };
+
+  const runSupervisorLlmLoop = async (): Promise<SpecApplyExecutionResult> => {
+    if (!resolvedSubagentModel) {
+      throw new AgentRuntimeError(
+        'INVALID_IDENTIFIER',
+        'Execution Subagent requires an orchestrator/subagent model configuration',
+      );
+    }
+    const runCtx = withAbortSignal(abortController.signal, BACKGROUND_CONTEXT);
+    const kickoffPrompt = [
+      `Supervise spec-apply for approved change \`${options.taskState.slug}\` (max rework rounds: ${maxReworkRounds}).`,
+      `- Spec worktree: \`${options.specWorktreePath}\` (changes/\`${options.taskState.slug}\`/tasks.md)`,
+      `- Code worktree: \`${options.codeWorktreePath}\``,
+      `- Coder preset: \`${slots.coder.presetKey}\` (${slots.coder.preset.engine})`,
+      `- Reviewer preset: \`${slots.reviewer.presetKey}\` (${slots.reviewer.preset.engine}) — MUST launch in a fresh blank Herdr session every verification round.`,
+      ...(options.gate2BugfixRemark
+        ? [`- Gate-2 bugfix remark (Spec stays locked): ${options.gate2BugfixRemark}`]
+        : []),
+      ...(options.retryGuidance
+        ? [`- Supplemental retry guidance (Spec stays locked): ${options.retryGuidance}`]
+        : []),
+      'Drive Coder via `herdr_start_session`, relay any out-of-Spec Coder blocker via `ask_bot` -> `herdr_send`, verify in a fresh `Reviewer` session, rework any run-proven `Must Fix` defects up to `maxReworkRounds`, and finish via `complete_execution`.',
+    ].join('\n');
+
+    const submission = await subagentConversation.submit(
+      {
+        type: 'input',
+        content: kickoffPrompt,
+      },
+      runCtx,
+    );
+    const settled = await submission.wait(runCtx);
+
+    if (
+      abortController.signal.aborted ||
+      (settled.status === 'unanswered' && settled.reason === 'aborted')
+    ) {
+      throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Execution Subagent was cancelled');
+    }
+
+    await assertLockedSpecUnchanged({
+      specWorktreePath: options.specWorktreePath,
+      changeSlug: options.taskState.slug,
+      projectId: options.projectConfig.id,
+      baseBranch: options.projectConfig.baseBranch,
+      approvedGate1CommitSha,
+      worktreePort: options.worktreePort,
+    });
+
+    if (!capturedCompletion) {
+      return {
+        status: 'blocked_error',
+        subagentConversationId: String(subagentConversation.id),
+        roundsUsed: currentRound,
+        slots,
+        cliInvocations,
+        errorMessage: `Execution Subagent finished without calling complete_execution (status=${settled.status})`,
+      };
+    }
+
+    const reviewerReport = buildReportFromCompletePayload(
+      capturedCompletion,
+      slots.reviewer.presetKey,
+      slots.reviewer.preset.engine,
+      latestReviewerSessionId,
+    );
+
+    return {
+      status: capturedCompletion.status,
+      subagentConversationId: String(subagentConversation.id),
+      roundsUsed: capturedCompletion.roundsUsed,
+      slots,
+      reviewerReport,
+      cliInvocations,
+      ...(capturedCompletion.errorMessage
+        ? { errorMessage: capturedCompletion.errorMessage }
+        : {}),
+    };
+  };
+
+  const runSimulatedBashSlotLoop = async (): Promise<SpecApplyExecutionResult> => {
+    assert.ok(options.bashExecutor, 'bashExecutor is required in simulated slot mode');
+    const usedSessionIds = new Set<string>();
+    let priorMustFix: readonly ReviewerFinding[] = [];
+    let latestReviewerReport: ReviewerRunReport | undefined;
+
+    for (let round = 1; round <= maxReworkRounds; round += 1) {
+      if (abortController.signal.aborted) {
+        throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Execution Subagent was cancelled');
+      }
+
+      await subagentConversation.submit(
+        {
+          type: 'write',
+          entry: {
+            kind: 'specovo.spec-apply.round',
+            data: { round, slot: 'coder', preset: slots.coder.presetKey },
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      const coderPrompt = buildCoderCliPrompt({
+        changeSlug: options.taskState.slug,
+        specWorktreePath: options.specWorktreePath,
+        codeWorktreePath: options.codeWorktreePath,
+        ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+        reworkRound: round,
+        priorMustFix,
+        gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
+        retryGuidance: round === 1 ? options.retryGuidance : undefined,
+      });
+
+      const coderSessionId = crypto.randomUUID();
+      usedSessionIds.add(coderSessionId);
+
+      const coderInvocation: BuiltExternalCliInvocation = buildExternalCliInvocation({
+        resolvedSlot: slots.coder,
+        prompt: coderPrompt,
+        codeWorktreePath: options.codeWorktreePath,
+        specWorktreePath: options.specWorktreePath,
+        ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+        ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+        changeSlug: options.taskState.slug,
+        specovoHome: options.specovoHome,
+        projectId: options.projectConfig.id,
+        sessionId: coderSessionId,
+      });
+
+      await emitProgressAndHeartbeat(
+        'coding',
+        round === 1
+          ? `Running Coder CLI (${slots.coder.presetKey})`
+          : `Auto-rework round ${round}/${maxReworkRounds}: running Coder CLI (${slots.coder.presetKey})`,
+        round,
+      );
+
+      const coderExecResult = await options.bashExecutor({
+        command: coderInvocation.command,
+        cwd: coderInvocation.cwd,
+        stage: 'post_gate_1',
+        projectId: options.projectConfig.id,
+        changeSlug: options.taskState.slug,
+        specWorktreePath: options.specWorktreePath,
+        codeWorktreePath: options.codeWorktreePath,
+        env: coderInvocation.env,
+        timeoutMs: slots.coder.preset.timeoutMs,
+        signal: abortController.signal,
+      });
+
+      if (abortController.signal.aborted || coderExecResult.cancelled) {
+        throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Execution Subagent was cancelled');
+      }
+
+      cliInvocations.push({
+        round,
+        slot: 'coder',
+        presetKey: coderInvocation.presetKey,
+        engine: coderInvocation.engine,
+        sessionId: coderInvocation.sessionId,
+        command: coderInvocation.command,
+        argv: coderInvocation.argv,
+        exitCode: coderExecResult.exitCode,
+      });
+
+      await assertLockedSpecUnchanged({
+        specWorktreePath: options.specWorktreePath,
+        changeSlug: options.taskState.slug,
+        projectId: options.projectConfig.id,
+        baseBranch: options.projectConfig.baseBranch,
+        approvedGate1CommitSha,
+        worktreePort: options.worktreePort,
+      });
+
+      if (coderExecResult.exitCode !== 0) {
+        await emitProgressAndHeartbeat(
+          'blocked',
+          `Coder CLI (${slots.coder.presetKey}) failed with exit code ${coderExecResult.exitCode}`,
+          round,
+        );
+        return {
+          status: 'blocked_error',
+          subagentConversationId: String(subagentConversation.id),
+          roundsUsed: round,
+          slots,
+          cliInvocations,
+          errorMessage:
+            coderExecResult.stderr.trim() ||
+            `Coder CLI exited with code ${coderExecResult.exitCode}`,
+        };
+      }
+
+      let reviewerSessionId = crypto.randomUUID();
+      while (usedSessionIds.has(reviewerSessionId)) {
+        reviewerSessionId = crypto.randomUUID();
+      }
+      usedSessionIds.add(reviewerSessionId);
+      assert.notEqual(
+        reviewerSessionId,
+        coderSessionId,
+        'Reviewer CLI session must always use a fresh session ID distinct from Coder',
+      );
+
+      await subagentConversation.submit(
+        {
+          type: 'write',
+          entry: {
+            kind: 'specovo.spec-apply.round',
+            data: {
+              round,
+              slot: 'reviewer',
+              preset: slots.reviewer.presetKey,
+              freshSessionId: reviewerSessionId,
+            },
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      const reviewerPrompt = buildReviewerCliPrompt({
+        changeSlug: options.taskState.slug,
+        specWorktreePath: options.specWorktreePath,
+        codeWorktreePath: options.codeWorktreePath,
+        ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+        round,
+      });
+
+      const reviewerInvocation = buildExternalCliInvocation({
+        resolvedSlot: slots.reviewer,
+        prompt: reviewerPrompt,
+        codeWorktreePath: options.codeWorktreePath,
+        specWorktreePath: options.specWorktreePath,
+        ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+        ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+        changeSlug: options.taskState.slug,
+        specovoHome: options.specovoHome,
+        projectId: options.projectConfig.id,
+        sessionId: reviewerSessionId,
+      });
+
+      await emitProgressAndHeartbeat(
+        'verifying',
+        `Running fresh-session Reviewer CLI (${slots.reviewer.presetKey}) [round ${round}/${maxReworkRounds}]`,
+        round,
+      );
+
+      const reviewerExecResult = await options.bashExecutor({
+        command: reviewerInvocation.command,
+        cwd: reviewerInvocation.cwd,
+        stage: 'post_gate_1',
+        projectId: options.projectConfig.id,
+        changeSlug: options.taskState.slug,
+        specWorktreePath: options.specWorktreePath,
+        codeWorktreePath: options.codeWorktreePath,
+        env: reviewerInvocation.env,
+        timeoutMs: slots.reviewer.preset.timeoutMs,
+        signal: abortController.signal,
+      });
+
+      if (abortController.signal.aborted || reviewerExecResult.cancelled) {
+        throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Execution Subagent was cancelled');
+      }
+
+      cliInvocations.push({
+        round,
+        slot: 'reviewer',
+        presetKey: reviewerInvocation.presetKey,
+        engine: reviewerInvocation.engine,
+        sessionId: reviewerInvocation.sessionId,
+        command: reviewerInvocation.command,
+        argv: reviewerInvocation.argv,
+        exitCode: reviewerExecResult.exitCode,
+      });
+
+      await assertLockedSpecUnchanged({
+        specWorktreePath: options.specWorktreePath,
+        changeSlug: options.taskState.slug,
+        projectId: options.projectConfig.id,
+        baseBranch: options.projectConfig.baseBranch,
+        approvedGate1CommitSha,
+        worktreePort: options.worktreePort,
+      });
+
+      const combinedReviewerOut = [reviewerExecResult.stdout, reviewerExecResult.stderr]
+        .filter((part) => part.trim().length > 0)
+        .join('\n');
+
+      latestReviewerReport = parseReviewerCliOutput({
+        rawOutput: combinedReviewerOut,
+        exitCode: reviewerExecResult.exitCode,
+        sessionId: reviewerInvocation.sessionId,
+        presetKey: reviewerInvocation.presetKey,
+        engine: reviewerInvocation.engine,
+        round,
+      });
+
+      if (latestReviewerReport.passed && latestReviewerReport.mustFix.length === 0) {
+        await emitProgressAndHeartbeat(
+          'outcome_review',
+          `Verification passed on round ${round}/${maxReworkRounds}; ready for Gate-2 pre-review`,
+          round,
+        );
+        return {
+          status: 'ready_for_gate_2',
+          subagentConversationId: String(subagentConversation.id),
+          roundsUsed: round,
+          slots,
+          reviewerReport: latestReviewerReport,
+          cliInvocations,
+        };
+      }
+
+      priorMustFix = latestReviewerReport.mustFix;
+    }
+
+    await emitProgressAndHeartbeat(
+      'blocked',
+      `Exhausted ${maxReworkRounds} Reviewer auto-rework rounds with ${latestReviewerReport?.mustFix.length ?? 0} remaining Must Fix defect(s)`,
+      maxReworkRounds,
+    );
+
+    return {
+      status: 'exhausted_rework',
+      subagentConversationId: String(subagentConversation.id),
+      roundsUsed: maxReworkRounds,
+      slots,
+      reviewerReport: latestReviewerReport,
+      cliInvocations,
+    };
   };
 
   const runLoop = async (): Promise<SpecApplyExecutionResult> => {
-    const cliInvocations: RecordedCliInvocation[] = [];
-    const usedSessionIds = new Set<string>();
-    let resolvedArtifactsDir = options.artifactsDirPath
-      ? path.resolve(options.artifactsDirPath)
-      : undefined;
-    if (!resolvedArtifactsDir && options.specovoHome) {
-      const safeProj = assertSafeSegment(options.projectConfig.id, 'projectId');
-      const safeSlug = assertSafeSegment(options.taskState.slug, 'changeSlug');
-      const worktreesRoot = path.join(
-        path.resolve(options.specovoHome),
-        'projects',
-        safeProj,
-        'worktrees',
-      );
-      resolvedArtifactsDir = assertWithinDirectoryBoundary(
-        worktreesRoot,
-        path.join(worktreesRoot, safeSlug, 'artifacts'),
-      );
-    }
     if (resolvedArtifactsDir) {
       await fs.mkdir(resolvedArtifactsDir, { recursive: true });
     }
-    const approvedGate1CommitSha = (await isGitRepository(options.specWorktreePath))
+    if (resolvedSkillsDir) {
+      await fs.mkdir(resolvedSkillsDir, { recursive: true });
+    }
+    approvedGate1CommitSha = (await isGitRepository(options.specWorktreePath))
       ? ((await getRefSha(options.specWorktreePath, 'HEAD')) ?? undefined)
       : undefined;
 
@@ -565,264 +1633,35 @@ export async function startSpecApplySubagent(
       heartbeatIntervalMs > 0
         ? setInterval(() => {
             if (running && !abortController.signal.aborted) {
-              void emitHeartbeat(currentStage, currentAction, currentRound);
+              void options.onHeartbeat?.({
+                projectId: options.projectConfig.id,
+                changeSlug: options.taskState.slug,
+                threadId: options.taskState.threadId,
+                stage: currentStage,
+                action: currentAction,
+                elapsedMs: Math.max(0, nowFn() - startedAt),
+                reworkRound: currentRound,
+                maxReworkRounds,
+                timestamp: nowFn(),
+              });
             }
           }, heartbeatIntervalMs)
         : undefined;
     heartbeatTimer?.unref?.();
 
     try {
-      let priorMustFix: readonly ReviewerFinding[] = [];
-      let latestReviewerReport: ReviewerRunReport | undefined;
-
-      for (let round = 1; round <= maxReworkRounds; round += 1) {
-        if (abortController.signal.aborted) {
-          throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'spec-apply Subagent was cancelled');
-        }
-
-        // Record durable write entry on the pi-durable Subagent transcript.
-        await subagentConversation.submit(
-          {
-            type: 'write',
-            entry: {
-              kind: 'specovo.spec-apply.round',
-              data: { round, slot: 'coder', preset: slots.coder.presetKey },
-            },
-          },
-          BACKGROUND_CONTEXT,
-        );
-
-        const coderPrompt = buildCoderCliPrompt({
-          changeSlug: options.taskState.slug,
-          specWorktreePath: options.specWorktreePath,
-          codeWorktreePath: options.codeWorktreePath,
-          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
-          reworkRound: round,
-          priorMustFix,
-          gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
-          retryGuidance: round === 1 ? options.retryGuidance : undefined,
-        });
-
-        const coderSessionId = crypto.randomUUID();
-        usedSessionIds.add(coderSessionId);
-
-        const coderInvocation: BuiltExternalCliInvocation = buildExternalCliInvocation({
-          resolvedSlot: slots.coder,
-          prompt: coderPrompt,
-          codeWorktreePath: options.codeWorktreePath,
-          specWorktreePath: options.specWorktreePath,
-          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
-          changeSlug: options.taskState.slug,
-          specovoHome: options.specovoHome,
-          projectId: options.projectConfig.id,
-          sessionId: coderSessionId,
-        });
-
-        await emitHeartbeat(
-          'coding',
-          round === 1
-            ? `Running Coder CLI (${slots.coder.presetKey})`
-            : `Auto-rework round ${round}/${maxReworkRounds}: running Coder CLI (${slots.coder.presetKey})`,
-          round,
-        );
-
-        const coderExecResult = await options.bashExecutor({
-          command: coderInvocation.command,
-          cwd: coderInvocation.cwd,
-          stage: 'post_gate_1',
-          projectId: options.projectConfig.id,
-          changeSlug: options.taskState.slug,
-          specWorktreePath: options.specWorktreePath,
-          codeWorktreePath: options.codeWorktreePath,
-          env: coderInvocation.env,
-          timeoutMs: slots.coder.preset.timeoutMs,
-          signal: abortController.signal,
-        });
-
-        if (abortController.signal.aborted || coderExecResult.cancelled) {
-          throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'spec-apply Subagent was cancelled');
-        }
-
-        cliInvocations.push({
-          round,
-          slot: 'coder',
-          presetKey: coderInvocation.presetKey,
-          engine: coderInvocation.engine,
-          sessionId: coderInvocation.sessionId,
-          command: coderInvocation.command,
-          argv: coderInvocation.argv,
-          exitCode: coderExecResult.exitCode,
-        });
-
-        await assertLockedSpecUnchanged({
-          specWorktreePath: options.specWorktreePath,
-          changeSlug: options.taskState.slug,
-          projectId: options.projectConfig.id,
-          baseBranch: options.projectConfig.baseBranch,
-          approvedGate1CommitSha,
-          worktreePort: options.worktreePort,
-        });
-
-        if (coderExecResult.exitCode !== 0) {
-          await emitHeartbeat(
-            'blocked',
-            `Coder CLI (${slots.coder.presetKey}) failed with exit code ${coderExecResult.exitCode}`,
-            round,
-          );
-          return {
-            status: 'blocked_error',
-            subagentConversationId: String(subagentConversation.id),
-            roundsUsed: round,
-            slots,
-            cliInvocations,
-            errorMessage:
-              coderExecResult.stderr.trim() ||
-              `Coder CLI exited with code ${coderExecResult.exitCode}`,
-          };
-        }
-
-        // Launch a brand-new blank CLI session for Reviewer (even when coder & reviewer share a preset).
-        let reviewerSessionId = crypto.randomUUID();
-        while (usedSessionIds.has(reviewerSessionId)) {
-          reviewerSessionId = crypto.randomUUID();
-        }
-        usedSessionIds.add(reviewerSessionId);
-        assert.notEqual(
-          reviewerSessionId,
-          coderSessionId,
-          'Reviewer CLI session must always use a fresh session ID distinct from Coder',
-        );
-
-        await subagentConversation.submit(
-          {
-            type: 'write',
-            entry: {
-              kind: 'specovo.spec-apply.round',
-              data: {
-                round,
-                slot: 'reviewer',
-                preset: slots.reviewer.presetKey,
-                freshSessionId: reviewerSessionId,
-              },
-            },
-          },
-          BACKGROUND_CONTEXT,
-        );
-
-        const reviewerPrompt = buildReviewerCliPrompt({
-          changeSlug: options.taskState.slug,
-          specWorktreePath: options.specWorktreePath,
-          codeWorktreePath: options.codeWorktreePath,
-          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
-          round,
-        });
-
-        const reviewerInvocation = buildExternalCliInvocation({
-          resolvedSlot: slots.reviewer,
-          prompt: reviewerPrompt,
-          codeWorktreePath: options.codeWorktreePath,
-          specWorktreePath: options.specWorktreePath,
-          ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
-          changeSlug: options.taskState.slug,
-          specovoHome: options.specovoHome,
-          projectId: options.projectConfig.id,
-          sessionId: reviewerSessionId,
-        });
-
-        await emitHeartbeat(
-          'verifying',
-          `Running fresh-session Reviewer CLI (${slots.reviewer.presetKey}) [round ${round}/${maxReworkRounds}]`,
-          round,
-        );
-
-        const reviewerExecResult = await options.bashExecutor({
-          command: reviewerInvocation.command,
-          cwd: reviewerInvocation.cwd,
-          stage: 'post_gate_1',
-          projectId: options.projectConfig.id,
-          changeSlug: options.taskState.slug,
-          specWorktreePath: options.specWorktreePath,
-          codeWorktreePath: options.codeWorktreePath,
-          env: reviewerInvocation.env,
-          timeoutMs: slots.reviewer.preset.timeoutMs,
-          signal: abortController.signal,
-        });
-
-        if (abortController.signal.aborted || reviewerExecResult.cancelled) {
-          throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'spec-apply Subagent was cancelled');
-        }
-
-        cliInvocations.push({
-          round,
-          slot: 'reviewer',
-          presetKey: reviewerInvocation.presetKey,
-          engine: reviewerInvocation.engine,
-          sessionId: reviewerInvocation.sessionId,
-          command: reviewerInvocation.command,
-          argv: reviewerInvocation.argv,
-          exitCode: reviewerExecResult.exitCode,
-        });
-
-        await assertLockedSpecUnchanged({
-          specWorktreePath: options.specWorktreePath,
-          changeSlug: options.taskState.slug,
-          projectId: options.projectConfig.id,
-          baseBranch: options.projectConfig.baseBranch,
-          approvedGate1CommitSha,
-          worktreePort: options.worktreePort,
-        });
-
-        const combinedReviewerOut = [reviewerExecResult.stdout, reviewerExecResult.stderr]
-          .filter((part) => part.trim().length > 0)
-          .join('\n');
-
-        latestReviewerReport = parseReviewerCliOutput({
-          rawOutput: combinedReviewerOut,
-          exitCode: reviewerExecResult.exitCode,
-          sessionId: reviewerInvocation.sessionId,
-          presetKey: reviewerInvocation.presetKey,
-          engine: reviewerInvocation.engine,
-          round,
-        });
-
-        if (latestReviewerReport.passed && latestReviewerReport.mustFix.length === 0) {
-          await emitHeartbeat(
-            'outcome_review',
-            `Verification passed on round ${round}/${maxReworkRounds}; ready for Gate-2 pre-review`,
-            round,
-          );
-          return {
-            status: 'ready_for_gate_2',
-            subagentConversationId: String(subagentConversation.id),
-            roundsUsed: round,
-            slots,
-            reviewerReport: latestReviewerReport,
-            cliInvocations,
-          };
-        }
-
-        priorMustFix = latestReviewerReport.mustFix;
-      }
-
-      await emitHeartbeat(
-        'blocked',
-        `Exhausted ${maxReworkRounds} Reviewer auto-rework rounds with ${latestReviewerReport?.mustFix.length ?? 0} remaining Must Fix defect(s)`,
-        maxReworkRounds,
-      );
-
-      return {
-        status: 'exhausted_rework',
-        subagentConversationId: String(subagentConversation.id),
-        roundsUsed: maxReworkRounds,
-        slots,
-        reviewerReport: latestReviewerReport,
-        cliInvocations,
-      };
+      return shouldUseHerdrSupervisor
+        ? await runSupervisorLlmLoop()
+        : await runSimulatedBashSlotLoop();
     } finally {
       running = false;
       harnessClosed = true;
+      activePendingQuestion = undefined;
       if (heartbeatTimer !== undefined) {
         clearInterval(heartbeatTimer);
+      }
+      if (ownedHerdrController && !options.herdrController) {
+        await ownedHerdrController.dispose().catch(() => undefined);
       }
       await subagentHarness.close(BACKGROUND_CONTEXT);
     }
@@ -835,6 +1674,9 @@ export async function startSpecApplySubagent(
     changeSlug: options.taskState.slug,
     isRunning: () => running,
     latestHeartbeat: () => lastHeartbeat,
+    pendingQuestion: () => activePendingQuestion,
+    deliverBotReply,
+    steerSubagent,
     cancel,
     result: resultPromise,
   };
@@ -846,6 +1688,11 @@ export interface Gate2RejectionRoutingInput {
   readonly maintainerId: string;
   readonly rejectionRemark: string;
   readonly explicitKind?: Gate2RejectionKind;
+  readonly triage?: Gate2RejectionTriage;
+  readonly approvedProposalMarkdown?: string;
+  readonly approvedDeltaSpecs?: Readonly<Record<string, string>>;
+  readonly models?: Models;
+  readonly triageModel?: ModelRef;
   readonly worktreePort: WorktreeLifecyclePort;
 }
 
@@ -858,34 +1705,10 @@ export interface Gate2RejectionRoutingDecision {
   readonly nextStage: 'coding' | 'intake';
 }
 
-const REQUIREMENT_OR_CONSTITUTION_CHANGE_PATTERN =
-  /\b(change\s+(?:the\s+)?(?:requirement|spec|pagination|api|contract|schema|behavior|rule|workflow)|instead\s+of|switch\s+(?:from|to)|replace\s+.+\s+with|add\s+(?:a\s+)?(?:new\s+)?(?:feature|column|field|endpoint|capability|dependency|rule)|remove\s+(?:the\s+)?(?:feature|endpoint|capability)|constitution\.md|overview\.md|global\s+update)\b/i;
-
 /**
- * Classifies a Gate-2 rejection without ever heuristically auto-promoting
- * feedback into `CONSTITUTION.md`. Implementation bugs keep `Spec` locked and
- * run incremental `Coder` + `Reviewer` fixes on `Code worktree`; requirement or
- * `CONSTITUTION.md` rule changes roll back `Code worktree` and route back through Gate 1.
+ * Routes a Gate-2 rejection using structured `TypeBox`-validated LLM triage (`classify_gate2_feedback`)
+ * or an explicit UI `kind` — zero English keyword regexes and zero heuristic auto-promotion into `CONSTITUTION.md`.
  */
-export function classifyGate2RejectionRemark(remark: string): {
-  kind: Gate2RejectionKind;
-  explicitlyMentionsGlobalRule: boolean;
-} {
-  const explicitlyMentionsGlobalRule = /\b(constitution\.md|overview\.md|global\s+updates?)\b/i.test(
-    remark,
-  );
-  if (explicitlyMentionsGlobalRule || REQUIREMENT_OR_CONSTITUTION_CHANGE_PATTERN.test(remark)) {
-    return {
-      kind: 'requirement_or_constitution_change',
-      explicitlyMentionsGlobalRule,
-    };
-  }
-  return {
-    kind: 'implementation_bug',
-    explicitlyMentionsGlobalRule: false,
-  };
-}
-
 export async function routeGate2Rejection(
   input: Gate2RejectionRoutingInput,
 ): Promise<Gate2RejectionRoutingDecision> {
@@ -896,8 +1719,21 @@ export async function routeGate2Rejection(
     );
   }
 
-  const analyzed = classifyGate2RejectionRemark(input.rejectionRemark);
-  const effectiveKind = input.explicitKind ?? analyzed.kind;
+  let resolvedTriage: Gate2RejectionTriage | undefined = input.triage;
+  if (!input.explicitKind && !resolvedTriage && input.models && input.triageModel) {
+    resolvedTriage = await runGate2RejectionTriageSubagent({
+      changeSlug: input.taskState.slug,
+      rejectionFeedback: input.rejectionRemark,
+      approvedProposalMarkdown: input.approvedProposalMarkdown,
+      approvedDeltaSpecs: input.approvedDeltaSpecs,
+      models: input.models,
+      model: input.triageModel,
+    });
+  }
+
+  const effectiveKind: Gate2RejectionKind =
+    input.explicitKind ?? resolvedTriage?.kind ?? 'implementation_bug';
+  const explicitlyMentionsGlobalRule = resolvedTriage?.explicitlyMentionsGlobalRule ?? false;
 
   if (effectiveKind === 'requirement_or_constitution_change') {
     await input.worktreePort.rollbackCodeWorktree(
@@ -909,7 +1745,7 @@ export async function routeGate2Rejection(
       action: 'rollback_to_gate_1',
       rolledBackCodeWorktree: true,
       autoPromotedToConstitution: false,
-      explicitlyMentionsGlobalRule: analyzed.explicitlyMentionsGlobalRule,
+      explicitlyMentionsGlobalRule,
       nextStage: 'intake',
     };
   }

@@ -5,6 +5,21 @@ import type {
   ReviewerFinding,
 } from './types.js';
 
+export interface LiveProgressPromptSummary {
+  readonly stage: string;
+  readonly action: string;
+  readonly reworkRound?: number;
+  readonly maxReworkRounds?: number;
+  readonly elapsedMs?: number;
+}
+
+export interface PendingSubagentQuestionPromptSummary {
+  readonly questionId: string;
+  readonly question: string;
+  readonly contextSummary?: string;
+  readonly sessionName?: string;
+}
+
 export interface OrchestratorPromptOptions {
   readonly projectId: string;
   readonly threadId: string;
@@ -15,6 +30,8 @@ export interface OrchestratorPromptOptions {
   readonly legacyCustomSection?: string;
   readonly activeChangeSlug?: string;
   readonly specWorktreePath?: string;
+  readonly liveProgress?: LiveProgressPromptSummary;
+  readonly pendingSubagentQuestion?: PendingSubagentQuestionPromptSummary;
   readonly recentBotInvocations?: readonly RecentBotInvocationSummary[];
   readonly maxRecentInvocations?: number;
 }
@@ -79,10 +96,16 @@ export function buildOrchestratorSystemPrompt(
       'Whenever a user mentions prior group discussions, earlier bug reports, or historical context outside this thread, invoke the `search_chat_log` tool (`keyword`, `regex`, `senderId`, `since`, `until`, `onlyBotMentions`) to locate relevant messages on demand.',
     ].join('\n'),
     [
-      '## Spec-as-Source Workflow, Auto-Submission & Zero-Bypass Rule',
-      '- `spec-grill`: Inspect disk facts first, keep `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and target application code strictly read-only, ask **strictly ONE question per turn** (`❓ **<Title>**: ...` + `➡️ **Recommended**: ...`) unless the user explicitly asks to batch, and persist every settled answer immediately to `grill.md` in the Spec worktree.',
-      `- \`spec-plan\` & Gate-1 Submission: Once \`## Open Frontier\` in \`grill.md\` is empty and confirmed (or zero-question fast-handoff applies), compile 100% of settled decisions into \`changes/${options.activeChangeSlug ?? '<change-slug>'}/{proposal.md, specs/**, tasks.md}\` (omitting \`tasks.md\` only for zero-code \`Affected Capabilities: None\` + \`## Global Updates\`), move \`grill.md\` into \`changes/${options.activeChangeSlug ?? '<change-slug>'}/grill.md\`, create one clean English phase-end Git commit, and immediately invoke the \`submit_gate1_review\` tool so SpecOvO runs the independent Gate-1 auditor, publishes the folded Feishu Cloud Doc, and dispatches Maintainer DM approval cards.`,
-      '- Zero-Bypass Lock: Keep `Spec` and `CONSTITUTION.md` strictly locked after Gate-1 approval. Never heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md`; any requirement edit or `CONSTITUTION.md` rule change must cancel active coding, roll back the `Code worktree`, and re-pass Gate 1.',
+      '## Spec-as-Source Workflow, Live Subagent Tools & Zero-Bypass Rule',
+      '- Read-Only Exploration (`delegate_explore_subagent`): Delegate broad read-only repository or Spec inspection to `delegate_explore_subagent` (backed by kernel-level `bwrap --ro-bind` mounts).',
+      '- `spec-grill`: Inspect disk facts first, keep `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and target application code strictly read-only, ask **strictly ONE question per turn** (`❓ **<Title>**: ...` + `➡️ **Recommended**: ...`) unless the user explicitly asks to batch, persist every settled answer immediately to `grill.md` in the Spec worktree, and create 1 clean English phase-end commit when `grill.md` converges.',
+      `- \`spec-plan\` & Gate-1 Submission: Once \`## Open Frontier\` in \`grill.md\` is empty and confirmed (or zero-question fast-handoff applies), compile 100% of settled decisions into \`changes/${options.activeChangeSlug ?? '<change-slug>'}/{proposal.md, specs/**, tasks.md}\` (omitting \`tasks.md\` only for zero-code \`Affected Capabilities: None\` + \`## Global Updates\`), move \`grill.md\` into \`changes/${options.activeChangeSlug ?? '<change-slug>'}/grill.md\`, create 1 clean English phase-end Git commit (\`plan(${options.activeChangeSlug ?? '<change-slug>'}): ...\`), and immediately invoke \`submit_gate1_review\`.`,
+      '- Live Mid-Execution Coordination (`reply_subagent`, `steer_subagent`, `cancel_and_revise_spec`): While `Execution Subagent` is running `spec-apply` in the background, you centrally own thread progress state:',
+      '  1. For progress queries (e.g., "现在跑到哪一步了"), answer directly from the live progress state without interrupting `Execution Subagent`.',
+      '  2. When `Execution Subagent` has parked on `ask_bot` with a `Coder` question and the requester or a Project Maintainer replies with an execution clarification that does NOT change approved Spec rules, invoke `reply_subagent` to wake `Execution Subagent` and relay the answer into the live `Herdr` `Coder` session (or invoke `steer_subagent` for proactive mid-run hints).',
+      '  3. ONLY when the requester or a Project Maintainer genuinely changes, adds, or removes requirements or `CONSTITUTION.md` rules mid-execution, invoke `cancel_and_revise_spec` first to abort `Execution Subagent`, roll back the `Code worktree`, update `changes/<slug>/`, and re-submit Gate 1.',
+      '- Cloud Doc Comment Revisions (`record_comment_resolutions`): When revising `changes/<slug>/` for inline Cloud Doc comments, invoke `record_comment_resolutions` with each `{ commentId, resolutionSummary }` pair after editing the files.',
+      '- Zero-Bypass Lock: Keep `Spec` and `CONSTITUTION.md` strictly locked after Gate-1 approval. Never heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md`.',
     ].join('\n'),
   ];
 
@@ -126,6 +149,29 @@ export function buildOrchestratorSystemPrompt(
     sections.push(details.join('\n'));
   }
 
+  if (options.liveProgress || options.pendingSubagentQuestion) {
+    const liveLines: string[] = ['## Centralized Background Execution State (Owned by Orchestrator)'];
+    if (options.liveProgress) {
+      const roundTag =
+        options.liveProgress.reworkRound !== undefined &&
+        options.liveProgress.maxReworkRounds !== undefined
+          ? ` (round ${options.liveProgress.reworkRound}/${options.liveProgress.maxReworkRounds})`
+          : '';
+      liveLines.push(
+        `- Active stage: \`${options.liveProgress.stage}\`${roundTag} — ${options.liveProgress.action}`,
+      );
+    }
+    if (options.pendingSubagentQuestion) {
+      liveLines.push(
+        `- Pending \`ask_bot\` question from \`Execution Subagent\` (questionId=\`${options.pendingSubagentQuestion.questionId}\`${options.pendingSubagentQuestion.sessionName ? `, Herdr session=\`${options.pendingSubagentQuestion.sessionName}\`` : ''}): ${options.pendingSubagentQuestion.question}`,
+      );
+      if (options.pendingSubagentQuestion.contextSummary) {
+        liveLines.push(`  Context: ${options.pendingSubagentQuestion.contextSummary}`);
+      }
+    }
+    sections.push(liveLines.join('\n'));
+  }
+
   const compactRecent = formatCompactRecentBotInvocations(
     options.recentBotInvocations,
     options.maxRecentInvocations,
@@ -143,13 +189,9 @@ export interface ConclusionFirstInspection {
   readonly violations: readonly string[];
 }
 
-const PREAMBLE_FILLER_PATTERN =
-  /^(let me think|let's look at|first,?\s+i will|thinking through|i am going to search)/i;
-
 /**
- * Deterministically inspects a reply against the Conclusion-First contract:
- * 1. Non-empty opening standalone sentence without filler preamble.
- * 2. Every paragraph and list item begins with a complete sentence/clause.
+ * Structurally inspects a reply for non-empty conclusion-first paragraphs and list items
+ * without brittle English filler-phrase regex throws.
  */
 export function inspectConclusionFirstReply(replyText: string): ConclusionFirstInspection {
   const trimmed = replyText.trim();
@@ -163,24 +205,15 @@ export function inspectConclusionFirstReply(replyText: string): ConclusionFirstI
 
   const blocks = trimmed.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
   const firstBlockFirstLine = blocks[0]?.split('\n')[0]?.trim() ?? '';
-  const openingSentenceMatch = /^[^.!?\n]+[.!?]?/.exec(firstBlockFirstLine);
+  const openingSentenceMatch = /^[^.!?。！？\n]+[.!?。！？]?/.exec(firstBlockFirstLine);
   const openingSentence = openingSentenceMatch?.[0]?.trim() ?? firstBlockFirstLine;
 
   const violations: string[] = [];
-  if (PREAMBLE_FILLER_PATTERN.test(openingSentence)) {
-    violations.push('Opening sentence starts with thinking/filler preamble instead of the conclusion');
-  }
-
   for (let i = 0; i < blocks.length; i += 1) {
     const lines = blocks[i]!.split('\n').map((l) => l.trim()).filter(Boolean);
     for (const line of lines) {
-      if (/^([-*]|\d+\.)\s+/.test(line)) {
-        const itemBody = line.replace(/^([-*]|\d+\.)\s+/, '').trim();
-        if (itemBody.length === 0) {
-          violations.push(`Empty list item in block ${i + 1}`);
-        } else if (PREAMBLE_FILLER_PATTERN.test(itemBody)) {
-          violations.push(`List item opens with filler preamble: "${itemBody.slice(0, 40)}"`);
-        }
+      if (/^([-*]|\d+\.)\s*$/.test(line)) {
+        violations.push(`Empty list item in block ${i + 1}`);
       }
     }
   }
@@ -193,26 +226,45 @@ export function inspectConclusionFirstReply(replyText: string): ConclusionFirstI
 }
 
 /**
- * Counts distinct interview questions in a `spec-grill` reply to enforce the
- * 1-question-at-a-time rule unless batching was explicitly requested.
+ * Counts structured `❓ **` interview question blocks in a `spec-grill` / `spec-bootstrap`
+ * reply without fragile `?` punctuation heuristics.
  */
 export function countInterviewQuestions(replyText: string): number {
   const explicitQuestionMarkers = replyText.match(/❓\s*\*\*/g);
-  if (explicitQuestionMarkers && explicitQuestionMarkers.length > 0) {
-    return explicitQuestionMarkers.length;
-  }
-  const lines = replyText
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('>') && !line.startsWith('```'));
+  return explicitQuestionMarkers ? explicitQuestionMarkers.length : 0;
+}
 
-  let count = 0;
-  for (const line of lines) {
-    if (line.endsWith('?')) {
-      count += 1;
-    }
-  }
-  return count;
+export interface BuildExecutionSubagentPromptOptions {
+  readonly changeSlug: string;
+  readonly specWorktreePath: string;
+  readonly codeWorktreePath: string;
+  readonly artifactsDirPath?: string;
+  readonly skillsDirPath?: string;
+  readonly coderPresetKey: string;
+  readonly reviewerPresetKey: string;
+  readonly maxReworkRounds: number;
+}
+
+/**
+ * System prompt for the non-coding `Execution Subagent` (`pi-durable` LLM supervisor)
+ * delegated by `Orchestrator` during `spec-apply`.
+ */
+export function buildExecutionSubagentSystemPrompt(
+  options: BuildExecutionSubagentPromptOptions,
+): string {
+  return [
+    `You are SpecOvO's non-coding \`Execution Subagent\` supervising \`spec-apply\` for approved change \`${options.changeSlug}\`.`,
+    '## Strict Role & Non-Mutation Boundary',
+    '- You are an interactive CLI supervisor and communication bridge — NOT an application coder.',
+    '- You MUST NEVER directly write, edit, patch, or commit application source files or `Spec` files yourself (`write` and `edit` tools are forbidden).',
+    '- You MUST NEVER contact Feishu APIs directly. `Orchestrator` (`Bot`) centrally owns all Feishu cards, thread messages, and progress state.',
+    '## Responsibilities & Tool Protocol',
+    `1. **Interactive \`Coder\` Supervision via \`Herdr\`**: Start \`Coder\` (preset \`${options.coderPresetKey}\`) in \`${options.codeWorktreePath}\` via \`herdr_start_session\` (\`slot: "coder"\`), monitor states (\`working\` / \`blocked\` / \`idle\` / \`done\`) via \`herdr_wait\` and \`herdr_read\`, and keep the \`Coder\` session alive across follow-up clarifications and \`Must Fix\` rework rounds.`,
+    '2. **Live Progress Reporting (`report_progress`)**: Call `report_progress` whenever advancing stages (`coding`, `verifying`, `outcome_review`, `blocked`) or starting a rework round so `Orchestrator` centrally updates thread progress state and refreshes the Feishu progress card.',
+    '3. **Mid-Run Question Relay (`ask_bot` -> `herdr_send`)**: If `Coder` pauses (`blocked` or explicitly asking an out-of-Spec business/environment question not already settled in the locked `Spec`), read the question via `herdr_read` and invoke `ask_bot`. `ask_bot` parks your turn while `Coder` stays alive in `Herdr` until `Orchestrator` delivers the human reply; once `ask_bot` returns the answer, relay it directly into the live `Coder` session via `herdr_send`.',
+    `4. **Fresh-Session \`Reviewer\` & Bounded Auto-Rework**: Once \`Coder\` completes \`changes/${options.changeSlug}/tasks.md\` (\`- [x]\`) with a clean \`git status\`, spawn a brand-new blank \`Reviewer\` session (preset \`${options.reviewerPresetKey}\`) via \`herdr_start_session\` (\`slot: "reviewer"\`). If \`Reviewer\` reports run-proven \`Must Fix\` defects and rounds remain (max \`${options.maxReworkRounds}\`), close the \`Reviewer\` pane via \`herdr_close\` and send the defects via \`herdr_send\` back into the live \`Coder\` session for rework, then verify again in a brand-new \`Reviewer\` session.`,
+    '5. **Structured Termination (`complete_execution`)**: Close active `Herdr` panes and invoke `complete_execution` with the validated verification report (`ready_for_gate_2`, `exhausted_rework`, or `blocked_error`).',
+  ].join('\n');
 }
 
 export function buildAuditorSystemPrompt(gate: AuditGateKind): string {

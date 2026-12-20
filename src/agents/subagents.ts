@@ -17,6 +17,7 @@ import {
   type ModelRef,
 } from '@earendil-works/pi-durable';
 import { createReadTool } from '@earendil-works/pi-durable/tools';
+import { Type, type Static } from 'typebox';
 import { Value } from 'typebox/value';
 import {
   SandboxedDurableExecutionEnv,
@@ -31,13 +32,14 @@ import {
   type AuditGateKind,
   type CodingImplicitDecision,
   type DurableConversationRef,
+  type Gate2RejectionKind,
   type PreApprovalAuditVerdict,
   type PreSyncSpecGuardReport,
   type ReviewerRunReport,
   type SandboxedBashExecutor,
 } from './types.js';
 
-export interface ResearchSubagentOptions {
+export interface ExploreSubagentOptions {
   readonly projectId: string;
   readonly prompt: string;
   readonly models: Models;
@@ -45,29 +47,34 @@ export interface ResearchSubagentOptions {
   readonly cwd: string;
   readonly readableRoots: readonly string[];
   readonly bashExecutor: SandboxedBashExecutor;
+  readonly changeSlug?: string;
   readonly specWorktreePath?: string;
+  readonly codeWorktreePath?: string;
   readonly authorConversationId?: DurableConversationRef;
   readonly maxTurns?: number;
   readonly signal?: AbortSignal;
   readonly context?: Context;
 }
 
-export interface ResearchSubagentResult {
+export interface ExploreSubagentResult {
   readonly subagentConversationId: string;
   readonly answerText: string;
   readonly transcriptEntryCount: number;
 }
 
-const MUTATING_SHELL_COMMAND_PATTERN =
-  /\b(git\s+(commit|push|checkout|reset|clean|mv|rm|merge|rebase)|rm\s+|mv\s+|cp\s+|tee\s+|sed\s+-i|chmod\s+|chown\s+)\b|>>?/;
+export type ResearchSubagentOptions = ExploreSubagentOptions;
+export type ResearchSubagentResult = ExploreSubagentResult;
 
 /**
- * Spawns a stateless, blank-context `@earendil-works/pi-durable` `Subagent`
- * strictly scoped to read-only repository exploration during `spec-grill` / `spec-plan`.
+ * Spawns a stateless, blank-context `@earendil-works/pi-durable` `Explore Subagent`
+ * strictly scoped to read-only repository and `Spec` exploration during
+ * `spec-bootstrap` / `spec-grill` / `spec-plan`, enforced at the Linux kernel mount
+ * layer via `BwrapSandbox` `stage: "read_only"` (`--ro-bind`, writable `/tmp` only)
+ * rather than brittle shell-command string regexes.
  */
-export async function runResearchSubagent(
-  options: ResearchSubagentOptions,
-): Promise<ResearchSubagentResult> {
+export async function runExploreSubagent(
+  options: ExploreSubagentOptions,
+): Promise<ExploreSubagentResult> {
   const baseContext = options.context ?? BACKGROUND_CONTEXT;
   const runContext = options.signal
     ? withAbortSignal(options.signal, baseContext)
@@ -78,34 +85,22 @@ export async function runResearchSubagent(
     bashExecutor: options.bashExecutor,
     getExecutionTarget: () => ({
       projectId: options.projectId,
-      stage: 'pre_gate_1',
+      stage: 'read_only',
       cwd: options.cwd,
+      changeSlug: options.changeSlug,
       specWorktreePath: options.specWorktreePath,
+      codeWorktreePath: options.codeWorktreePath,
     }),
   });
 
-  const ReadOnlyResearchExtension = defineExtension({
-    name: 'specovo-research-subagent',
+  const ReadOnlyExploreExtension = defineExtension({
+    name: 'specovo-explore-subagent',
     tools: [readTool, readOnlyBashTool],
     hooks: [
       hook(ToolTask, {
         beforeTool(call) {
           if (call.name === 'write' || call.name === 'edit') {
-            return { block: `Tool "${call.name}" is forbidden in read-only Research Subagents.` };
-          }
-          if (call.name === 'bash') {
-            const cmd =
-              typeof call.arguments === 'object' &&
-              call.arguments !== null &&
-              'command' in call.arguments &&
-              typeof call.arguments.command === 'string'
-                ? call.arguments.command
-                : '';
-            if (MUTATING_SHELL_COMMAND_PATTERN.test(cmd)) {
-              return {
-                block: 'Mutating shell commands and output redirections are forbidden in read-only Research Subagents.',
-              };
-            }
+            return { block: `Tool "${call.name}" is forbidden in read-only Explore Subagents.` };
           }
           return undefined;
         },
@@ -114,7 +109,7 @@ export async function runResearchSubagent(
   });
 
   const registry = createRegistry();
-  registry.install(ReadOnlyResearchExtension);
+  registry.install(ReadOnlyExploreExtension);
 
   const harness = await Harness.open(
     new MemoryStorage(),
@@ -123,14 +118,16 @@ export async function runResearchSubagent(
       registry,
       env: ({ cwd }) =>
         new SandboxedDurableExecutionEnv({
-          envId: `research:${options.projectId}`,
+          envId: `explore:${options.projectId}`,
           cwd: cwd ?? options.cwd,
           projectId: options.projectId,
-          stage: 'pre_gate_1',
+          stage: 'read_only',
+          changeSlug: options.changeSlug,
           readableRoots: options.readableRoots,
           writableRoots: [],
           readOnlyMode: true,
           specWorktreePath: options.specWorktreePath,
+          codeWorktreePath: options.codeWorktreePath,
           bashExecutor: options.bashExecutor,
         }),
     },
@@ -146,7 +143,7 @@ export async function runResearchSubagent(
           cwd: options.cwd,
           maxTurns: options.maxTurns ?? 15,
           instructions:
-            'You are a stateless, read-only SpecOvO Research Subagent. Explore repository facts accurately and answer concisely without modifying any files.',
+            'You are a stateless, read-only SpecOvO Explore Subagent. Inspect repository and Spec facts accurately (using `/tmp` only if ephemeral scratch output is needed) and answer concisely without modifying any repository files.',
         },
       },
       BACKGROUND_CONTEXT,
@@ -166,7 +163,7 @@ export async function runResearchSubagent(
     assert.equal(
       initialContext.entries.length,
       0,
-      'Ephemeral Research Subagent must start with a blank transcript',
+      'Ephemeral Explore Subagent must start with a blank transcript',
     );
 
     const onAbort = (): void => {
@@ -182,11 +179,11 @@ export async function runResearchSubagent(
       const settled = await submission.wait(runContext);
 
       if (options.signal?.aborted || (settled.status === 'unanswered' && settled.reason === 'aborted')) {
-        throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Research Subagent was cancelled');
+        throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Explore Subagent was cancelled');
       }
       if (settled.status !== 'done' || settled.type !== 'input') {
         throw new Error(
-          `Research Subagent did not produce an answer (status=${settled.status})`,
+          `Explore Subagent did not produce an answer (status=${settled.status})`,
         );
       }
 
@@ -229,6 +226,7 @@ export interface Gate1AuditInput {
   readonly planAssumptions?: readonly PlanAssumptionNote[];
   readonly siblingOverlaps?: readonly string[];
   readonly preSyncGuard?: PreSyncSpecGuardReport;
+  readonly packageJsonContent?: string | Readonly<Record<string, unknown>>;
 }
 
 export interface Gate2AuditInput {
@@ -242,6 +240,7 @@ export interface Gate2AuditInput {
   readonly preSyncGuard?: PreSyncSpecGuardReport;
   readonly specMutatedPostGate1?: readonly string[];
   readonly addedDependencies?: readonly string[];
+  readonly packageJsonContent?: string | Readonly<Record<string, unknown>>;
 }
 
 export type PreApprovalAuditArtifacts = Gate1AuditInput | Gate2AuditInput;
@@ -261,16 +260,48 @@ export interface PreApprovalAuditorSubagentResult {
   readonly verdict: PreApprovalAuditVerdict;
 }
 
-const PROHIBITED_CONSTITUTION_PATTERNS: readonly { pattern: RegExp; reason: string }[] = [
-  {
-    pattern: /\bzod\b/i,
-    reason: 'Prohibited dependency "zod" referenced (CONSTITUTION.md mandates TypeBox + node:assert only).',
-  },
-  {
-    pattern: /\bacpx\b/i,
-    reason: 'Prohibited CLI wrapper "acpx" referenced (CONSTITUTION.md requires direct bash CLI invocation).',
-  },
-];
+const PROHIBITED_PACKAGE_NAMES: Readonly<Record<string, string>> = {
+  zod: 'Prohibited dependency "zod" declared in package.json (CONSTITUTION.md mandates TypeBox + node:assert only).',
+  acpx: 'Prohibited CLI wrapper "acpx" declared in package.json (CONSTITUTION.md requires direct Herdr/bash CLI invocation).',
+};
+
+function extractPackageNamesFromManifest(
+  packageJsonContent: string | Readonly<Record<string, unknown>> | undefined,
+): string[] {
+  if (!packageJsonContent) {
+    return [];
+  }
+  let parsed: Record<string, unknown>;
+  if (typeof packageJsonContent === 'string') {
+    try {
+      const candidate = JSON.parse(packageJsonContent) as unknown;
+      if (typeof candidate !== 'object' || candidate === null) {
+        return [];
+      }
+      parsed = candidate as Record<string, unknown>;
+    } catch {
+      return [];
+    }
+  } else {
+    parsed = packageJsonContent as Record<string, unknown>;
+  }
+
+  const names = new Set<string>();
+  for (const field of [
+    'dependencies',
+    'devDependencies',
+    'peerDependencies',
+    'optionalDependencies',
+  ] as const) {
+    const block = parsed[field];
+    if (typeof block === 'object' && block !== null) {
+      for (const pkgName of Object.keys(block)) {
+        names.add(pkgName.trim());
+      }
+    }
+  }
+  return [...names];
+}
 
 function extractMarkdownSection(markdown: string, headingName: string): string | undefined {
   const escaped = headingName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -370,31 +401,20 @@ function inspectDeterministicArtifactFindings(artifacts: PreApprovalAuditArtifac
     );
   }
 
+  const manifestPackages = extractPackageNamesFromManifest(artifacts.packageJsonContent);
+  for (const pkgName of manifestPackages) {
+    const prohibitedReason = PROHIBITED_PACKAGE_NAMES[pkgName.toLowerCase()];
+    if (prohibitedReason) {
+      blockingReasons.push(prohibitedReason);
+    }
+  }
+
   if (artifacts.gate === 'gate_1') {
     const globalUpdatesBody = extractMarkdownSection(
       artifacts.proposalMarkdown,
       'Global Updates',
     );
     const hasGlobalUpdates = Boolean(globalUpdatesBody && globalUpdatesBody.length > 0);
-
-    for (const rule of PROHIBITED_CONSTITUTION_PATTERNS) {
-      const proposalWithoutNegation = artifacts.proposalMarkdown
-        .split('\n')
-        .filter((line) => !/\b(prohibited|zero|never|not|without|forbid)\b/i.test(line))
-        .join('\n');
-      if (rule.pattern.test(proposalWithoutNegation)) {
-        blockingReasons.push(rule.reason);
-      }
-      for (const [specPath, specContent] of Object.entries(artifacts.deltaSpecs)) {
-        const activeLines = specContent
-          .split('\n')
-          .filter((line) => !/\b(prohibited|zero|never|not|without|forbid)\b/i.test(line))
-          .join('\n');
-        if (rule.pattern.test(activeLines)) {
-          blockingReasons.push(`${specPath}: ${rule.reason}`);
-        }
-      }
-    }
 
     const affected = parseAffectedCapabilities(artifacts.proposalMarkdown);
     const actualSpecPaths = Object.keys(artifacts.deltaSpecs)
@@ -488,8 +508,9 @@ function inspectDeterministicArtifactFindings(artifacts: PreApprovalAuditArtifac
       const constitution = artifacts.baselineConstitutionMarkdown ?? '';
 
       for (const dep of artifacts.addedDependencies) {
-        if (/\bzod\b/i.test(dep)) {
-          blockingReasons.push(`Prohibited dependency "${dep}" introduced in package dependencies.`);
+        const prohibitedReason = PROHIBITED_PACKAGE_NAMES[dep.trim().toLowerCase()];
+        if (prohibitedReason) {
+          blockingReasons.push(prohibitedReason);
           continue;
         }
         const approvedInSpec =
@@ -810,6 +831,152 @@ export async function runPreApprovalAuditorSubagent(
     } finally {
       options.signal?.removeEventListener('abort', onAbort);
     }
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+}
+
+export const Gate2RejectionTriageSchema = Type.Object(
+  {
+    kind: Type.Union([
+      Type.Literal('implementation_bug'),
+      Type.Literal('requirement_or_constitution_change'),
+    ]),
+    explicitlyMentionsGlobalRule: Type.Boolean(),
+    rationale: Type.String({ minLength: 1 }),
+  },
+  { additionalProperties: false },
+);
+
+export type Gate2RejectionTriage = Static<typeof Gate2RejectionTriageSchema>;
+
+export interface Gate2RejectionTriageSubagentOptions {
+  readonly changeSlug: string;
+  readonly rejectionFeedback: string;
+  readonly approvedProposalMarkdown?: string;
+  readonly approvedDeltaSpecs?: Readonly<Record<string, string>>;
+  readonly models: Models;
+  readonly model: ModelRef;
+  readonly signal?: AbortSignal;
+  readonly context?: Context;
+}
+
+/**
+ * Classifies a Gate-2 rejection into `implementation_bug` vs.
+ * `requirement_or_constitution_change` via a fresh-context `pi-durable` LLM tool call
+ * (`classify_gate2_feedback`, validated by `TypeBox`) comparing the Maintainer's feedback
+ * (in any language) against the locked Gate-1 approved `Spec` — zero natural-language keyword regexes.
+ */
+export async function runGate2RejectionTriageSubagent(
+  options: Gate2RejectionTriageSubagentOptions,
+): Promise<Gate2RejectionTriage> {
+  const baseContext = options.context ?? BACKGROUND_CONTEXT;
+  const runContext = options.signal ? withAbortSignal(options.signal, baseContext) : baseContext;
+
+  let captured: Gate2RejectionTriage | undefined;
+
+  const classifyTool = defineTool({
+    name: 'classify_gate2_feedback',
+    description:
+      'Classify Gate-2 Maintainer feedback against the approved Spec into implementation_bug (fix code while keeping Spec locked) vs requirement_or_constitution_change (roll back Code worktree and re-enter Gate-1 Spec approval).',
+    parameters: Gate2RejectionTriageSchema,
+    replay: 'safe',
+    async execute(rawArgs) {
+      if (!Value.Check(Gate2RejectionTriageSchema, rawArgs)) {
+        throw new AgentRuntimeError(
+          'INVALID_AUDIT_VERDICT',
+          'Invalid Gate-2 rejection triage payload',
+        );
+      }
+      captured = rawArgs;
+      return {
+        output: [{ type: 'text', text: `Classified Gate-2 feedback as ${rawArgs.kind}.` }],
+        control: { terminate: true },
+      };
+    },
+  });
+
+  const registry = createRegistry();
+  registry.install(
+    defineExtension({
+      name: 'specovo-gate2-triage-subagent',
+      tools: [classifyTool],
+    }),
+  );
+
+  const harness = await Harness.open(
+    new MemoryStorage(),
+    {
+      models: options.models,
+      registry,
+    },
+    BACKGROUND_CONTEXT,
+  );
+
+  try {
+    const conversation = await harness.createConversation(
+      {
+        ownership: { kind: 'ownerless' },
+        agent: {
+          model: options.model,
+          maxTurns: 3,
+          instructions: [
+            'You are a stateless SpecOvO Gate-2 Feedback Triage Subagent.',
+            'Compare the Maintainer feedback (which may be written in Chinese, English, or mixed language) against the Gate-1 approved Spec and invoke `classify_gate2_feedback`:',
+            '- Choose `implementation_bug` when the feedback reports a defect, crash, missing edge-case check, or test failure against the ALREADY approved Spec requirements without changing the Spec rules.',
+            '- Choose `requirement_or_constitution_change` when the feedback adds, removes, or alters product behavior, API contracts, schema fields, dependencies, `OVERVIEW.md`, or `CONSTITUTION.md` rules (set `explicitlyMentionsGlobalRule: true` only when the feedback explicitly asks for a project-wide `CONSTITUTION.md` / `OVERVIEW.md` / `Global Updates` rule).',
+          ].join('\n'),
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    const deltaSummary = options.approvedDeltaSpecs
+      ? Object.entries(options.approvedDeltaSpecs)
+          .map(([relPath, content]) => `### specs/${relPath}\n${content}`)
+          .join('\n\n')
+      : '(not provided)';
+
+    const submission = await conversation.submit(
+      {
+        type: 'input',
+        content: [
+          `Triage Gate-2 feedback for change \`${options.changeSlug}\` and call \`classify_gate2_feedback\`:`,
+          `## Maintainer Gate-2 Feedback\n${options.rejectionFeedback}`,
+          `## Approved proposal.md\n${options.approvedProposalMarkdown ?? '(not provided)'}`,
+          `## Approved Delta Specs\n${deltaSummary}`,
+        ].join('\n\n'),
+      },
+      runContext,
+    );
+    const settled = await submission.wait(runContext);
+    if (!captured && settled.status === 'done' && settled.type === 'input') {
+      const entry = await conversation.commit(
+        (tx) => tx.entry(AssistantEntry, settled.answer),
+        BACKGROUND_CONTEXT,
+      );
+      const text = entry?.model?.[0] ? contentText(entry.model[0].content).trim() : '';
+      const fenced = /```json\s*([\s\S]*?)```/i.exec(text);
+      const rawJson = fenced ? fenced[1]!.trim() : text;
+      if (rawJson.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawJson) as unknown;
+          if (Value.Check(Gate2RejectionTriageSchema, parsed)) {
+            captured = parsed;
+          }
+        } catch {
+          // Ignore non-JSON fallback text.
+        }
+      }
+    }
+
+    return (
+      captured ?? {
+        kind: 'implementation_bug',
+        explicitlyMentionsGlobalRule: false,
+        rationale: 'Defaulted to implementation bugfix against locked Spec (no requirement pivot classified).',
+      }
+    );
   } finally {
     await harness.close(BACKGROUND_CONTEXT);
   }

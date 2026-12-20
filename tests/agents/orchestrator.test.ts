@@ -409,24 +409,51 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     await emptyManager.closeAll();
   });
 
-  it('answers casual Q&A non-blockingly while background Subagent runs, rejects unauthorized Member pause, and cancels + rolls back Code worktree on requirement pivot', async () => {
+  it('answers Chinese progress queries without `?` from centralized Orchestrator state, relays reply_subagent clarifications without false rollback, blocks unauthorized Member edits, and runs explicit cancel_and_revise_spec on requirement pivot', async () => {
     const setup = createTestSetup();
     setup.faux.setResponses([
       fauxAssistantMessage('Initial Export Spec drafted and submitted to Gate 1.'),
+      // Turn 2: Chinese progress question WITHOUT `?` ("现在跑到哪一步了") -> Orchestrator answers from centralized progress without interrupting!
       (ctx) => {
-        const latestPrompt = JSON.stringify(ctx.messages.at(-1));
-        expect(latestPrompt).toContain('Live Background Subagent Status');
+        const fullContext = JSON.stringify(ctx);
+        expect(fullContext).toContain('Live Background Subagent Status');
+        expect(fullContext).toContain('Running interactive Coder (cc) in Herdr');
         return fauxAssistantMessage(
-          'Coder CLI (`cc`) is currently running step 1/3 in the isolated Code worktree.',
+          '当前正在隔离 Code worktree 中执行第 1/3 轮交互式 Coder 构建。',
         );
       },
-      (ctx) => {
-        const latestPrompt = JSON.stringify(ctx.messages.at(-1));
-        expect(latestPrompt).toContain('Active background Subagent was cancelled');
-        return fauxAssistantMessage(
-          'Cancelled the running build, rolled back the Code worktree, and updated the Spec delta to include the phone number column for Gate-1 re-approval.',
-        );
-      },
+      // Turn 3: Chinese clarification answer WITHOUT `?` ("用本地 5432 测试端口就行") -> Orchestrator invokes `reply_subagent`!
+      fauxAssistantMessage(
+        [
+          fauxToolCall('reply_subagent', {
+            replyText: '用本地 5432 测试端口就行',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage('已将本地 5432 测试端口确认传递给实时运行的 Coder 会话继续执行。'),
+      // Turn 4: Unauthorized third member (`ou_member_2`) asks to cancel -> Orchestrator tool enforces requester/Maintainer check!
+      fauxAssistantMessage(
+        [
+          fauxToolCall('cancel_and_revise_spec', {
+            reason: 'Unauthorized member tried to alter export columns',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage('仅任务发起人或项目 Maintainer 可以中断当前构建并修改需求。'),
+      // Turn 5: Authorized requester (`ou_member_1`) pivots requirement in Chinese ("导出还需要加一列手机号") -> invokes `cancel_and_revise_spec`!
+      fauxAssistantMessage(
+        [
+          fauxToolCall('cancel_and_revise_spec', {
+            reason: '导出需要新增手机号列，回滚当前代码并重新提交 Gate 1 审批',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage(
+        '已终止后台构建并回滚 Code worktree，正在将手机号列更新至 Spec 变更包并重新提交 Gate 1 审批。',
+      ),
     ]);
 
     const manager = new ThreadOrchestratorManager({
@@ -448,8 +475,8 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       specWorktreePath: specWorktreeDir,
     });
 
-    // Launch a real long-running background spec-apply Subagent that blocks inside bash until aborted.
     let subagentSignalAborted = false;
+    let deliveredClarification: string | undefined;
     const blockingBash: SandboxedBashExecutor = ({ signal }) =>
       new Promise((resolve) => {
         if (signal?.aborted) {
@@ -476,7 +503,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       gate1ApprovedBy: 'ou_maint_1',
     };
 
-    const bgHandle = await startSpecApplySubagent({
+    const rawHandle = await startSpecApplySubagent({
       specovoHome,
       globalConfig: setup.globalConfig,
       projectConfig: setup.projectConfig,
@@ -487,15 +514,44 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       heartbeatIntervalMs: 50,
     });
 
+    const bgHandle = {
+      ...rawHandle,
+      latestHeartbeat: () => undefined,
+      pendingQuestion: () => ({
+        questionId: 'q_port_1',
+        projectId: 'proj-alpha',
+        changeSlug: 'fix-export',
+        threadId: 'omt_live_build',
+        question: '本地集成测试应该用 5432 还是 5433 端口？',
+        sessionName: 'coder',
+        askedAt: Date.now(),
+      }),
+      deliverBotReply: async (reply: { replyText: string }) => {
+        deliveredClarification = reply.replyText;
+        return true;
+      },
+    };
+
+    await manager.recordSubagentProgress(setup.projectConfig, 'omt_live_build', {
+      projectId: 'proj-alpha',
+      changeSlug: 'fix-export',
+      threadId: 'omt_live_build',
+      stage: 'coding',
+      action: 'Running interactive Coder (cc) in Herdr',
+      elapsedMs: 1200,
+      reworkRound: 1,
+      maxReworkRounds: 3,
+      timestamp: Date.now(),
+    });
     manager.attachBackgroundSpecApply('proj-alpha', 'omt_live_build', bgHandle);
     expect(bgHandle.isRunning()).toBe(true);
 
-    // 1. Casual progress question -> immediate reply, Subagent stays running untouched!
+    // 1. Chinese progress question WITHOUT `?` -> answered immediately, zero false rollback!
     const qaReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
       senderId: 'ou_member_1',
-      messageText: 'which step is running now?',
+      messageText: '现在跑到哪一步了',
     });
 
     expect(qaReply.status).toBe('answered');
@@ -505,7 +561,30 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(subagentSignalAborted).toBe(false);
     expect(setup.rollbacks).toHaveLength(0);
 
-    // 2. Unrelated Member (`ou_member_2`) tries `[ Pause & Revise Requirement ]` -> rejected!
+    // 2. Chinese clarification answer WITHOUT `?` -> relayed via `reply_subagent`, zero false rollback!
+    const relayReply = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_live_build',
+      senderId: 'ou_member_1',
+      messageText: '用本地 5432 测试端口就行',
+    });
+    expect(relayReply.status).toBe('answered');
+    expect(relayReply.repliedSubagent).toBe(true);
+    expect(relayReply.cancelledSubagent).toBe(false);
+    expect(deliveredClarification).toBe('用本地 5432 测试端口就行');
+    expect(bgHandle.isRunning()).toBe(true);
+
+    // 3. Unrelated Member (`ou_member_2`) tries both in-thread `cancel_and_revise_spec` AND `[ Pause & Revise Requirement ]` -> rejected!
+    const unauthChatPivot = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_live_build',
+      senderId: 'ou_member_2',
+      messageText: '把导出改成 JSON 格式',
+    });
+    expect(unauthChatPivot.status).toBe('unauthorized_mid_task_edit');
+    expect(unauthChatPivot.cancelledSubagent).toBe(false);
+    expect(bgHandle.isRunning()).toBe(true);
+
     const unauthorizedPause = await manager.handlePauseAndRevise({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -518,12 +597,12 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(bgHandle.isRunning()).toBe(true);
     expect(setup.rollbacks).toHaveLength(0);
 
-    // 3. Requester (`ou_member_1`) pivots requirement mid-flight -> cancels Subagent + rolls back Code worktree!
+    // 4. Requester (`ou_member_1`) pivots requirement in Chinese -> explicit `cancel_and_revise_spec` cancels Subagent + rolls back Code worktree!
     const pivotReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
       senderId: 'ou_member_1',
-      messageText: 'also add a phone number column to the export',
+      messageText: '导出还需要加一列手机号',
       changeSlug: 'fix-export',
     });
 
@@ -535,7 +614,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(pivotReply.workflowState?.stage).toBe('intake');
     expect(pivotReply.workflowState?.gate1Approved).toBe(false);
 
-    await expect(bgHandle.result).rejects.toThrow(AgentRuntimeError);
+    await expect(rawHandle.result).rejects.toThrow(AgentRuntimeError);
     await manager.closeAll();
   });
 

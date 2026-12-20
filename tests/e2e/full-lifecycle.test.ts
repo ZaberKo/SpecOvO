@@ -1304,15 +1304,23 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
                 path: path.join(taskAChangeDir, 'specs', 'export', 'csv.md'),
                 content: revisedCsvDelta,
               }),
+              fauxToolCall('record_comment_resolutions', {
+                resolutions: [
+                  {
+                    commentId: 'cmt_e2e_1',
+                    resolutionSummary: 'Updated proposal.md batch cap to 10,000 rows.',
+                  },
+                  {
+                    commentId: 'cmt_e2e_2',
+                    resolutionSummary: 'Updated specs/export/csv.md clause to 10,000 rows.',
+                  },
+                ],
+              }),
             ],
             { stopReason: 'toolUse' },
           ),
           fauxAssistantMessage(
-            [
-              'Raised batch cap to 10,000 rows across proposal.md and specs/export/csv.md.',
-              'RESOLVED cmt_e2e_1: Updated proposal.md batch cap to 10,000 rows.',
-              'RESOLVED cmt_e2e_2: Updated specs/export/csv.md clause to 10,000 rows.',
-            ].join('\n'),
+            'Raised batch cap to 10,000 rows across proposal.md and specs/export/csv.md.',
           ),
         ]);
 

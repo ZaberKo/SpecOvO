@@ -1,6 +1,7 @@
 import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import type {
+  Gate2RejectionKind,
   LegacySpecBootstrapSkillHook,
   SandboxedBashExecutor,
   ThreadOrchestratorManager,
@@ -91,6 +92,7 @@ export interface GateDecisionEvent {
   readonly operatorId: string;
   readonly operatorName: string;
   readonly remark?: string;
+  readonly rejectionKind?: Gate2RejectionKind;
   readonly checkedDecisionIds?: readonly string[];
   readonly isRedOverride?: boolean;
   readonly source: 'dm_card' | 'bitable';
@@ -131,6 +133,8 @@ export interface GateWorkflowEngineOptions {
   readonly subagentModel?: ModelRef;
   /** `bwrap`-wrapped `bash` executor; defaults to `BwrapSandbox.createStoreBackedBashExecutor(store)`. */
   readonly bashExecutor?: SandboxedBashExecutor;
+  /** Runs the non-coding `pi-durable` LLM `Execution Subagent` supervisor driving task-scoped `Herdr` panes. */
+  readonly useHerdrSupervisor?: boolean;
   readonly revisionAuthor?: SpecRevisionAuthor;
   readonly bitableSync?: GateBitableSyncPort;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;

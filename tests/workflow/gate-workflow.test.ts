@@ -540,17 +540,28 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
                 path: path.join(changeDir, 'specs', 'export', 'csv.md'),
                 content: updatedCsvSpec,
               }),
+              fauxToolCall('record_comment_resolutions', {
+                resolutions: [
+                  {
+                    commentId: 'cmt_1',
+                    resolutionSummary: 'Raised proposal.md batch limit to 10,000 items.',
+                  },
+                  {
+                    commentId: 'cmt_2',
+                    resolutionSummary: 'Updated Batch Row Ceiling clause to 10,000 rows.',
+                  },
+                  {
+                    commentId: 'cmt_3',
+                    resolutionSummary: 'Added explicit RFC 4180 CRLF line-ending requirement.',
+                  },
+                ],
+              }),
             ],
             { stopReason: 'toolUse' },
           );
         },
         fauxAssistantMessage(
-          [
-            'Updated batch ceiling to 10,000 rows and specified RFC 4180 CRLF endings.',
-            'RESOLVED cmt_1: Raised proposal.md batch limit to 10,000 items.',
-            'RESOLVED cmt_2: Updated Batch Row Ceiling clause to 10,000 rows.',
-            'RESOLVED cmt_3: Added explicit RFC 4180 CRLF line-ending requirement.',
-          ].join('\n'),
+          'Updated batch ceiling to 10,000 rows and specified RFC 4180 CRLF endings.',
         ),
       ]);
 
@@ -786,8 +797,23 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         'Revision Delta vs. Last Review (Round 2)',
       );
 
-      // Part B: Gate-2 requirement change rejection ("change pagination from page numbers to cursors")
-      // -> transactional Code worktree rollback + Spec revision + Gate-1 Round 2 re-entry!
+      // Part B: Gate-2 requirement change rejection (in Chinese without English regex keywords!)
+      // -> structured `classify_gate2_feedback` triage + transactional Code worktree rollback + Spec revision + Gate-1 Round 2 re-entry!
+      sb.fauxAuditor.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall('classify_gate2_feedback', {
+              kind: 'requirement_or_constitution_change',
+              explicitlyMentionsGlobalRule: false,
+              rationale: 'Maintainer requested switching pagination contract from page numbers to opaque cursors.',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        ...Array.from({ length: 16 }, () =>
+          fauxAssistantMessage('Deterministic pre-review complete.'),
+        ),
+      ]);
       sb.fauxOrch.setResponses([
         fauxAssistantMessage(
           [
@@ -821,7 +847,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         maintainerId: 'ou_maint_a',
         maintainerName: 'Maintainer Alice',
         decision: 'Rejected',
-        remark: 'Please change pagination from page numbers to cursors instead of 1-based page numbers.',
+        remark: '把订单分页从 1-based 页码改成不透明游标 cursor 分页。',
       });
       await runtime.gate.whenIdle();
 
@@ -1108,7 +1134,25 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         requesterId: 'ou_member_1',
       });
 
-      // Introduce prohibited `zod` in proposal -> auditor deterministically grades `red`!
+      // Introduce prohibited `zod` in proposal -> auditor Subagent `submit_audit_verdict` grades `red`!
+      sb.fauxAuditor.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall('submit_audit_verdict', {
+              gate: 'gate_1',
+              riskTier: 'red',
+              recommendation: 'Recommend Reject',
+              summary: 'Recommend Reject: CONSTITUTION.md prohibits zod; use TypeBox + node:assert.',
+              checklistItems: [],
+              blockingReasons: ['Prohibited dependency "zod" proposed against CONSTITUTION.md allowlist.'],
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        ...Array.from({ length: 8 }, () =>
+          fauxAssistantMessage('Deterministic pre-review complete.'),
+        ),
+      ]);
       await writeChangeFilesInWorktree({
         specWorktreePath: task.specWorktreePath!,
         slug: 'bad-zod-dep',
