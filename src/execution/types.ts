@@ -70,6 +70,8 @@ export type ExecutionTaskState = Pick<TaskState, 'slug' | 'projectId' | 'stage'>
   approvalState?: ExecutionApprovalState | 'pending' | 'approved' | 'rejected' | 'gate1_approved' | 'gate2_approved';
   gate1ApprovedBy?: string;
   gate2ApprovedBy?: string;
+  gate1ApprovedSpecCommitSha?: string;
+  latestApprovedSpecCommitSha?: string;
   specCommitSha?: string;
   codeCommitSha?: string;
 };
@@ -210,6 +212,7 @@ export interface CodeReconciliationContext {
   baseBranchAdvanced: boolean;
   hasGitConflicts: boolean;
   conflictedFiles: string[];
+  archiveRelativePath?: string;
 }
 
 export interface CodeReconciliationResult {

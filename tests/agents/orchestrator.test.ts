@@ -417,7 +417,17 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
           '当前正在隔离 Code worktree 中执行第 1/3 轮交互式 Coder 构建。',
         );
       },
-      // Turn 3: Chinese clarification answer WITHOUT `?` ("用本地 5432 测试端口就行") -> Orchestrator invokes `reply_subagent`!
+      // Turn 3a: Unauthorized third member (`ou_member_2`) tries `reply_subagent` -> Orchestrator tool enforces requester/Maintainer check!
+      fauxAssistantMessage(
+        [
+          fauxToolCall('reply_subagent', {
+            replyText: '用外部 9999 端口',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage('仅任务发起人或项目 Maintainer 可以回复运行中的构建提问。'),
+      // Turn 3b: Authorized requester (`ou_member_1`) answers WITHOUT `?` ("用本地 5432 测试端口就行") -> Orchestrator invokes `reply_subagent`!
       fauxAssistantMessage(
         [
           fauxToolCall('reply_subagent', {
@@ -454,6 +464,19 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       fauxAssistantMessage(
         '已更新 changes/fix-export/ 规格并通过 steer 实时引导后台 Coder 在现有 Code worktree 中增量补齐手机号列。',
       ),
+      // Turn 6: Post-Gate-1 turn with `codeWorktreePath` -> `bash` runs in `post_gate_1` and `submit_gate1_review` is blocked!
+      fauxAssistantMessage(
+        [
+          fauxToolCall('bash', { command: 'pwd' }),
+          fauxToolCall('submit_gate1_review', { slug: 'fix-export' }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      (ctx) => {
+        const serialized = JSON.stringify(ctx.messages);
+        expect(serialized).toContain('Cannot submit Gate-1 review while task is in sandbox stage \\"post_gate_1\\"');
+        return fauxAssistantMessage('已在 post_gate_1 阶段完成只读检查。');
+      },
     ]);
 
     const manager = new ThreadOrchestratorManager({
@@ -563,7 +586,18 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(bgHandle.isRunning()).toBe(true);
     expect(subagentSignalAborted).toBe(false);
 
-    // 2. Chinese clarification answer WITHOUT `?` -> relayed via `reply_subagent`!
+    // 2a. Unrelated Member (`ou_member_2`) tries `reply_subagent` -> denied, clarification NOT delivered!
+    const unauthRelay = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_live_build',
+      senderId: 'ou_member_2',
+      messageText: '用外部 9999 端口',
+    });
+    expect(unauthRelay.status).toBe('unauthorized_mid_task_edit');
+    expect(unauthRelay.repliedSubagent).toBeFalsy();
+    expect(deliveredClarification).toBeUndefined();
+
+    // 2b. Authorized requester (`ou_member_1`) answers WITHOUT `?` -> relayed via `reply_subagent`!
     const relayReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -604,6 +638,32 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(
       await fs.readFile(path.join(specWorktreeDir, 'changes', 'fix-export', 'proposal.md'), 'utf8'),
     ).toContain('phone column');
+
+    // 5. Post-Gate-1 sandboxStage progression (`codeWorktreePath` present -> `post_gate_1`)
+    let observedBashStage: string | undefined;
+    const managerWithStageProbe = new ThreadOrchestratorManager({
+      specovoHome,
+      models: setup.models,
+      globalConfig: setup.globalConfig,
+      chatLogPort: setup.chatLogPort,
+      bashExecutor: async (req) => {
+        observedBashStage = req.stage;
+        return { exitCode: 0, stdout: `${req.cwd}\n`, stderr: '' };
+      },
+      worktreePort: setup.worktreePort,
+    });
+    const postGateTurn = await managerWithStageProbe.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_post_gate_probe',
+      senderId: 'ou_member_1',
+      messageText: 'Check code worktree',
+      changeSlug: 'fix-export',
+      specWorktreePath: specWorktreeDir,
+      codeWorktreePath: path.join(specovoHome, 'projects', 'proj-alpha', 'worktrees', 'fix-export', 'code'),
+    });
+    expect(postGateTurn.workflowState?.sandboxStage).toBe('post_gate_1');
+    expect(observedBashStage).toBe('post_gate_1');
+    await managerWithStageProbe.closeAll();
 
     await manager.closeAll();
     await expect(rawHandle.result).rejects.toThrow(AgentRuntimeError);

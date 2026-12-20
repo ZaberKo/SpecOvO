@@ -65,10 +65,11 @@ export interface TaskHerdrSessionControllerOptions {
   readonly herdrBinary?: string;
   readonly bwrapSandbox?: BwrapSandbox;
   /**
-   * Hosts `herdr server` inside a task-lifetime outer `bwrap` (`post_gate_1`, `--die-with-parent`)
-   * by default (`true`) so every spawned pane and coding CLI inherits the task sandbox ceiling.
+   * Hosts `herdr server` inside a task-lifetime outer `bwrap` (`post_gate_1` or `post_gate_2_sync`,
+   * `--die-with-parent`) by default (`true`) so every spawned pane and coding CLI inherits the task sandbox ceiling.
    */
   readonly useOuterBwrap?: boolean;
+  readonly sandboxStage?: 'post_gate_1' | 'post_gate_2_sync';
   readonly env?: NodeJS.ProcessEnv;
   readonly startupTimeoutMs?: number;
 }
@@ -272,6 +273,7 @@ export class TaskHerdrSessionController {
   private readonly skillsDirPath: string;
   private readonly bwrapSandbox: BwrapSandbox;
   private readonly useOuterBwrap: boolean;
+  private readonly sandboxStage: 'post_gate_1' | 'post_gate_2_sync';
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly startupTimeoutMs: number;
 
@@ -292,6 +294,7 @@ export class TaskHerdrSessionController {
     this.herdrBinary = resolveHerdrBinary(options.herdrBinary, this.baseEnv);
     this.bwrapSandbox = options.bwrapSandbox ?? new BwrapSandbox();
     this.useOuterBwrap = options.useOuterBwrap ?? true;
+    this.sandboxStage = options.sandboxStage ?? 'post_gate_1';
     this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
 
     const projectWorktreesRoot = path.join(
@@ -511,14 +514,17 @@ export class TaskHerdrSessionController {
         specWorktreePath: this.specWorktreePath,
         codeWorktreePath: this.codeWorktreePath,
         ...(this.task.riskTier ? { riskTier: this.task.riskTier } : {}),
+        ...(this.task.flaggedDecisions ? { flaggedDecisions: this.task.flaggedDecisions } : {}),
+        ...(this.task.checkedDecisions ? { checkedDecisions: this.task.checkedDecisions } : {}),
         ...(this.task.gate1ApprovedBy ? { gate1ApprovedBy: this.task.gate1ApprovedBy } : {}),
+        ...(this.task.gate2ApprovedBy ? { gate2ApprovedBy: this.task.gate2ApprovedBy } : {}),
         ...(this.task.approvalState ? { approvalState: this.task.approvalState as never } : {}),
       };
       const bwrapSpec = await this.bwrapSandbox.buildCommandSpec({
         specovoHome: this.specovoHome,
         project: execProject,
         task: execTask,
-        stage: 'post_gate_1',
+        stage: this.sandboxStage,
         cwd: this.codeWorktreePath,
         command: `exec ${shellQuote(this.herdrBinary)} server`,
         extraEnv: {
@@ -958,5 +964,7 @@ export class TaskHerdrSessionController {
         proc.kill('SIGTERM');
       });
     }
+
+    await fs.unlink(this.shortRuntimeDir).catch(() => undefined);
   }
 }

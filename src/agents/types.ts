@@ -183,17 +183,31 @@ export interface TaskAgentState {
   readonly codeWorktreePath?: string;
   readonly revisionRound?: number;
   readonly riskTier?: RiskTier;
+  readonly flaggedDecisions?: readonly string[];
+  readonly checkedDecisions?: readonly string[];
   readonly gate1ApprovedBy?: string;
   readonly gate2ApprovedBy?: string;
+  readonly gate1ApprovedSpecCommitSha?: string;
+  readonly latestApprovedSpecCommitSha?: string;
   readonly approvalState?:
     | {
         readonly status?: string;
         readonly approvedBy?: string;
         readonly gate1ApprovedBy?: string;
+        readonly gate2ApprovedBy?: string;
         readonly gate1?: {
           readonly status?: string;
           readonly approved?: boolean;
           readonly approvedBy?: string;
+          readonly remark?: string;
+          readonly overrideReason?: string;
+        };
+        readonly gate2?: {
+          readonly status?: string;
+          readonly approved?: boolean;
+          readonly approvedBy?: string;
+          readonly remark?: string;
+          readonly overrideReason?: string;
         };
       }
     | string;

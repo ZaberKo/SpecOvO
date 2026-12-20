@@ -273,6 +273,18 @@ export function createSpecovoWorkflowRuntime(
     };
   });
 
+  orchestrator.setApprovedSpecCommitRecorder(({ projectId, changeSlug, commitSha }) => {
+    try {
+      options.store.updateTaskState(projectId, changeSlug, (current) => ({
+        ...current,
+        latestApprovedSpecCommitSha: commitSha,
+        updatedAt: nowFn().toISOString(),
+      }));
+    } catch {
+      // Task may not be registered yet during early pre-Gate-1 intake.
+    }
+  });
+
   const handleRoutedTurn = async (turn: RoutedOrchestratorTurn): Promise<void> => {
     const project = options.store.readProjectConfig(turn.projectId);
     if (!project.initialized || turn.isInitialization) {
@@ -314,8 +326,16 @@ export function createSpecovoWorkflowRuntime(
         ? 'Processing recovery guidance...'
         : 'Analyzing request...',
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
-      runTurn: (onToolStep) =>
-        orchestrator.handleThreadMessage({
+      runTurn: (onToolStep) => {
+        const sandboxStage =
+          task.stage === 'merging'
+            ? ('post_gate_2_sync' as const)
+            : task.codeWorktreePath
+              ? ('post_gate_1' as const)
+              : ('pre_gate_1' as const);
+        const approvedSpecSha =
+          task.latestApprovedSpecCommitSha ?? task.gate1ApprovedSpecCommitSha;
+        return orchestrator.handleThreadMessage({
           projectConfig: project,
           threadId: turn.threadId,
           senderId: turn.senderId,
@@ -325,8 +345,11 @@ export function createSpecovoWorkflowRuntime(
           changeSlug: task.slug,
           ...(task.specWorktreePath ? { specWorktreePath: task.specWorktreePath } : {}),
           ...(task.codeWorktreePath ? { codeWorktreePath: task.codeWorktreePath } : {}),
+          sandboxStage,
+          ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
           onToolStep,
-        }),
+        });
+      },
     });
 
     if (result.steeredSubagent) {

@@ -228,6 +228,7 @@ interface ActiveOrchestratorSession {
   currentSpecWorktreePath?: string;
   currentCodeWorktreePath?: string;
   currentChangeSlug?: string;
+  currentApprovedSpecCommitSha?: string;
   currentTargetRepoPath: string;
   currentProjectConfig: ProjectAgentConfig;
   currentTurnSenderId?: string;
@@ -260,6 +261,12 @@ export type Gate1ReviewSubmitter = (
   input: Gate1ReviewToolSubmissionInput,
 ) => Promise<Gate1ReviewToolSubmissionOutcome>;
 
+export type ApprovedSpecCommitRecorder = (input: {
+  readonly projectId: string;
+  readonly changeSlug: string;
+  readonly commitSha: string;
+}) => void | Promise<void>;
+
 export interface ThreadOrchestratorManagerOptions {
   readonly specovoHome: string;
   readonly models: Models | (() => Models);
@@ -269,6 +276,7 @@ export interface ThreadOrchestratorManagerOptions {
   readonly worktreePort: WorktreeLifecyclePort;
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly onSubmitGate1Review?: Gate1ReviewSubmitter;
+  readonly onApprovedSpecCommit?: ApprovedSpecCommitRecorder;
   readonly idleHibernationMs?: number;
   readonly includeRecentBotInvocations?: boolean;
   readonly maxRecentBotInvocations?: number;
@@ -285,6 +293,8 @@ export interface HandleThreadMessageInput {
   readonly changeSlug?: string;
   readonly specWorktreePath?: string;
   readonly codeWorktreePath?: string;
+  readonly sandboxStage?: SandboxCeilingStage;
+  readonly approvedSpecCommitSha?: string;
   readonly allowBatchQuestions?: boolean;
   readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
   readonly signal?: AbortSignal;
@@ -326,6 +336,7 @@ export class ThreadOrchestratorManager {
   private readonly nowFn: () => number;
   private readonly legacyBootstrapSkill: LegacySpecBootstrapSkillHook;
   private gate1Submitter?: Gate1ReviewSubmitter;
+  private approvedSpecCommitRecorder?: ApprovedSpecCommitRecorder;
 
   public constructor(options: ThreadOrchestratorManagerOptions) {
     this.options = options;
@@ -333,10 +344,17 @@ export class ThreadOrchestratorManager {
     this.legacyBootstrapSkill =
       options.legacyBootstrapSkill ?? createDefaultLegacySpecBootstrapSkill();
     this.gate1Submitter = options.onSubmitGate1Review;
+    this.approvedSpecCommitRecorder = options.onApprovedSpecCommit;
   }
 
   public setGate1ReviewSubmitter(submitter: Gate1ReviewSubmitter | undefined): void {
     this.gate1Submitter = submitter;
+  }
+
+  public setApprovedSpecCommitRecorder(
+    recorder: ApprovedSpecCommitRecorder | undefined,
+  ): void {
+    this.approvedSpecCommitRecorder = recorder;
   }
 
   private sessionKey(projectId: string, threadId: string): string {
@@ -671,7 +689,16 @@ export class ThreadOrchestratorManager {
             ]);
           }
         }
-        return (await getRefSha(specWorktree, 'HEAD')) ?? undefined;
+        const headSha = (await getRefSha(specWorktree, 'HEAD')) ?? undefined;
+        if (headSha) {
+          active.currentApprovedSpecCommitSha = headSha;
+          await this.approvedSpecCommitRecorder?.({
+            projectId: active.currentProjectConfig.id,
+            changeSlug: slug,
+            commitSha: headSha,
+          });
+        }
+        return headSha;
       };
 
       const searchChatLogTool = createSearchChatLogTool(
@@ -1216,6 +1243,40 @@ export class ThreadOrchestratorManager {
     session.turnDeniedUnauthorizedEdit = false;
     session.turnRecordedCommentResolutions = new Map();
     session.currentTurnSenderId = senderId;
+    if (input.approvedSpecCommitSha) {
+      session.currentApprovedSpecCommitSha = input.approvedSpecCommitSha;
+    }
+
+    const resolvedSandboxStage: SandboxCeilingStage =
+      input.sandboxStage ??
+      (!projectConfig.initialized
+        ? 'pre_gate_1'
+        : session.currentCodeWorktreePath
+          ? 'post_gate_1'
+          : 'pre_gate_1');
+    session.currentSandboxStage = resolvedSandboxStage;
+
+    // Before Orchestrator executes any turn in `post_gate_1`, scrub any unauthorized
+    // dirty or committed Spec edits forged by an external CLI so `commitBotSpecRevisionIfDirty`
+    // can never sweep rogue Coder edits into an Orchestrator-authored Spec revision commit.
+    if (
+      resolvedSandboxStage === 'post_gate_1' &&
+      session.currentSpecWorktreePath &&
+      session.currentChangeSlug &&
+      (await isGitRepository(session.currentSpecWorktreePath))
+    ) {
+      await checkPreSyncSpecImmutability({
+        specWorktreePath: session.currentSpecWorktreePath,
+        baseBranch: projectConfig.baseBranch,
+        ...(session.currentApprovedSpecCommitSha
+          ? {
+              approvedGate1CommitSha: session.currentApprovedSpecCommitSha,
+              slug: session.currentChangeSlug,
+            }
+          : {}),
+        restoreOnViolation: true,
+      });
+    }
 
     try {
       const priorQueriesLen = session.searchQueries.length;
@@ -1314,6 +1375,10 @@ export class ThreadOrchestratorManager {
       }
       if (session.currentCodeWorktreePath) {
         doc.codeWorktreePath = session.currentCodeWorktreePath;
+      }
+      doc.sandboxStage = resolvedSandboxStage;
+      if (resolvedSandboxStage !== 'pre_gate_1') {
+        doc.gate1Approved = true;
       }
       if (!projectConfig.initialized) {
         doc.stage = 'initializing';

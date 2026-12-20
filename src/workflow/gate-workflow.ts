@@ -991,7 +991,12 @@ export class GateWorkflowEngine {
       stage: 'coding',
       codeBranch: provision.branch,
       codeWorktreePath: provision.worktreePath,
-      ...(gate1SpecSha ? { gate1ApprovedSpecCommitSha: gate1SpecSha } : {}),
+      ...(gate1SpecSha
+        ? {
+            gate1ApprovedSpecCommitSha: gate1SpecSha,
+            latestApprovedSpecCommitSha: gate1SpecSha,
+          }
+        : {}),
       reworkRound: 0,
       updatedAt: this.nowFn().toISOString(),
     }));
@@ -1139,6 +1144,8 @@ export class GateWorkflowEngine {
     const execution = (async () => {
       const project = this.store.readProjectConfig(projectId);
       const task = this.store.readTaskState(projectId, slug);
+      const approvedSpecCommitSha =
+        task.latestApprovedSpecCommitSha ?? task.gate1ApprovedSpecCommitSha;
       const handle = await startSpecApplySubagent({
         specovoHome: this.store.homeDir,
         globalConfig: this.globalAgentConfig(),
@@ -1148,6 +1155,8 @@ export class GateWorkflowEngine {
         specWorktreePath: this.requireSpecWorktree(task),
         bashExecutor: this.bashExecutor,
         useHerdrSupervisor: this.options.useHerdrSupervisor ?? false,
+        sandboxStage: 'post_gate_1',
+        ...(approvedSpecCommitSha ? { approvedSpecCommitSha } : {}),
         worktreePort: this.worktreePort,
         models: this.options.models,
         ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
@@ -1529,6 +1538,10 @@ export class GateWorkflowEngine {
       'Reconcile strictly against the newly synced authoritative spec/ in the Spec worktree plus the latest base-branch code, then re-run all tests until green.',
     ].join('\n');
 
+    const postSyncSpecHeadSha = (await isGitRepository(context.specWorktreePath))
+      ? ((await getRefSha(context.specWorktreePath, 'HEAD')) ?? undefined)
+      : undefined;
+
     const handle = await startSpecApplySubagent({
       specovoHome: this.store.homeDir,
       globalConfig: this.globalAgentConfig(),
@@ -1538,6 +1551,11 @@ export class GateWorkflowEngine {
       specWorktreePath: context.specWorktreePath,
       bashExecutor: this.bashExecutor,
       useHerdrSupervisor: this.options.useHerdrSupervisor ?? false,
+      sandboxStage: 'post_gate_2_sync',
+      ...(context.archiveRelativePath
+        ? { archivedChangeRelativePath: context.archiveRelativePath }
+        : {}),
+      ...(postSyncSpecHeadSha ? { approvedSpecCommitSha: postSyncSpecHeadSha } : {}),
       models: this.options.models,
       ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
       ...(this.options.maxReworkRounds ? { maxReworkRounds: this.options.maxReworkRounds } : {}),
@@ -1654,6 +1672,16 @@ export class GateWorkflowEngine {
       request.task.slug,
       `Revise change package ${request.task.slug} for review round ${request.nextRound}`,
     );
+    if (request.reason === 'gate2_request_changes' && (await isGitRepository(request.specWorktreePath))) {
+      const latestSha = await getRefSha(request.specWorktreePath, 'HEAD');
+      if (latestSha) {
+        this.store.updateTaskState(request.project.id, request.task.slug, (current) => ({
+          ...current,
+          latestApprovedSpecCommitSha: latestSha,
+          updatedAt: this.nowFn().toISOString(),
+        }));
+      }
+    }
 
     const resolutionById = new Map<string, string>();
     for (const comment of request.comments) {

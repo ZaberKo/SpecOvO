@@ -5,7 +5,7 @@ import {
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
-import { branchExists, runGit } from '../../src/execution/index.js';
+import { BwrapSandbox, branchExists, getRefSha, runGit } from '../../src/execution/index.js';
 import {
   APPROVAL_CARD_ACTIONS,
   PROGRESS_CARD_ACTIONS,
@@ -259,6 +259,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       expect(runtime.gate.isExecutionRunning('export-svc', 'export-contacts')).toBe(true);
 
       // 1b. Non-requester Member (`ou_member_2`) attempting mid-flight requirement steer is denied!
+      const streamedCountBeforeUnauth = sb.feishu.streamedElements.length;
       await runtime.handleRoutedTurn({
         projectId: 'export-svc',
         chatId: 'oc_export_group',
@@ -275,6 +276,11 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
         timestamp: new Date().toISOString(),
       });
       expect(runtime.gate.isExecutionRunning('export-svc', 'export-contacts')).toBe(true);
+      const unauthStreamedText = sb.feishu.streamedElements
+        .slice(streamedCountBeforeUnauth)
+        .map((e) => e.content)
+        .join('\n');
+      expect(unauthStreamedText).toContain('Only the task requester or a Project Maintainer');
 
       // 2. Requester (`ou_member_1`) modifies requirements mid-execution -> Bot commits Spec delta & steers active Coder in-place!
       await runtime.handleRoutedTurn({
@@ -297,6 +303,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       await runtime.gate.whenIdle();
 
       expect(coderPassCount).toBe(2);
+      expect(coderCommands.every((cmd) => !cmd.includes('home address'))).toBe(true);
       expect(coderCommands[1]).toContain('Live Steering Guidance');
       expect(coderCommands[1]).toContain('Include phone number column');
       await expect(fs.access(codeWt)).resolves.toBeUndefined();
@@ -879,4 +886,341 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       await runtime.dispose();
     }
   });
+
+  it('executes real BwrapSandbox across rogue Coder Spec tamper restoration + [ Retry ] immunity, post-Gate-1 Orchestrator bash inspection, and concurrent Spec-first Gate-2 merge reconciliation', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'bwrap-live',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1', 'ou_member_2'],
+    });
+
+    // Place a deterministic `claude` shim inside `SPECOVO_HOME/skills/.test-bin` (mounted `--ro-bind-try`
+    // inside all `bwrap` stages while `/tmp` is an isolated tmpfs inside `bwrap`) and prepend to PATH.
+    const shimDir = path.join(sb.store.paths.skillsDir, '.test-bin');
+    await fs.mkdir(shimDir, { recursive: true });
+    const flagMarkerPath = path.join(shimDir, 'tamper-once.flag');
+    await fs.writeFile(flagMarkerPath, 'armed\n', 'utf8');
+
+    const claudeShimPath = path.join(shimDir, 'claude');
+    const claudeShimSource = `#!${process.execPath}
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+const prompt = process.argv[process.argv.length - 1] ?? "";
+const isReviewer = prompt.includes("Perform an independent, fresh-context Gate-2 verification");
+const codeWt = process.cwd();
+const slug = path.basename(path.dirname(codeWt));
+
+const addDirs = [];
+for (let i = 2; i < process.argv.length - 1; i += 1) {
+  if (process.argv[i] === "--add-dir" && process.argv[i + 1]) {
+    addDirs.push(process.argv[i + 1]);
+    i += 1;
+  }
+}
+const specWt = addDirs[1];
+
+if (isReviewer) {
+  console.log("\\\`\\\`\\\`json\\n" + JSON.stringify({
+    mustFix: [],
+    notes: [],
+    implicitDecisions: [],
+    scenarioProofs: [{
+      scenario: "Real bwrap CLI verification for " + slug,
+      surface: "cli",
+      command: "node -e 'true'",
+      observedResult: "exit 0",
+      verified: true,
+    }],
+    blastRadius: {
+      safetyFact: "Isolated worktree commits verified inside real bwrap",
+      proofLevel: "executed_code",
+      commandOrTest: "git status --porcelain",
+      result: "clean",
+    },
+  }, null, 2) + "\\n\\\`\\\`\\\`");
+  process.exit(0);
+}
+
+// Coder mode:
+const markerFile = path.join(${JSON.stringify(shimDir)}, "tamper-once.flag");
+if (slug === "task-a" && !prompt.includes("Supplemental Thread & Live Steering Guidance") && fs.existsSync(markerFile)) {
+  // Attempt 1 on task-a: rogue Coder tries to forge & commit changes/task-a/proposal.md!
+  const proposalPath = path.join(specWt, "changes", slug, "proposal.md");
+  const cur = fs.readFileSync(proposalPath, "utf8");
+  fs.writeFileSync(proposalPath, cur + "\\nFORGED_BY_CODER_IN_BWRAP\\n", "utf8");
+  execFileSync("git", ["add", "changes/" + slug + "/proposal.md"], { cwd: specWt });
+  execFileSync("git", ["commit", "-m", "Rogue Coder forged proposal"], { cwd: specWt });
+  process.exit(0);
+}
+
+fs.mkdirSync(path.join(codeWt, "src"), { recursive: true });
+if (prompt.includes("newly synced living")) {
+  // Post-Gate-2 Spec-first reconciliation inside real post_gate_2_sync bwrap!
+  const syncedOverview = fs.readFileSync(path.join(specWt, "OVERVIEW.md"), "utf8");
+  if (!syncedOverview.includes("export/bom.md") || !syncedOverview.includes("export/quote.md")) {
+    console.error("Expected newly synced OVERVIEW.md to contain both capabilities!");
+    process.exit(1);
+  }
+  fs.writeFileSync(
+    path.join(codeWt, "src", "export.ts"),
+    'export function exportCsv(rows: string[][]): string {\\n  return "\\\\uFEFF" + rows.map((r) => r.map((c) => \`"\${c}"\`).join(",")).join("\\\\n");\\n}\\n',
+    "utf8",
+  );
+} else if (slug === "task-a") {
+  fs.writeFileSync(
+    path.join(codeWt, "src", "export.ts"),
+    'export function exportCsv(rows: string[][]): string {\\n  return "\\\\uFEFF" + rows.map((r) => r.join(",")).join("\\\\n");\\n}\\n',
+    "utf8",
+  );
+} else {
+  fs.writeFileSync(
+    path.join(codeWt, "src", "export.ts"),
+    'export function exportCsv(rows: string[][]): string {\\n  return rows.map((r) => r.map((c) => \`"\${c}"\`).join(",")).join("\\\\n");\\n}\\n',
+    "utf8",
+  );
+}
+
+execFileSync("git", ["add", "-A"], { cwd: codeWt });
+const st = execFileSync("git", ["status", "--porcelain"], { cwd: codeWt, encoding: "utf8" });
+if (st.trim().length > 0) {
+  execFileSync("git", ["commit", "-m", slug + ": implement in real bwrap"], { cwd: codeWt });
+}
+
+if (!prompt.includes("newly synced living")) {
+  const tasksFile = path.join(specWt, "changes", slug, "tasks.md");
+  if (fs.existsSync(tasksFile)) {
+    const raw = fs.readFileSync(tasksFile, "utf8");
+    fs.writeFileSync(tasksFile, raw.replace(/^-\\s*\\[\\s\\]\\s+/gm, "- [x] "), "utf8");
+  }
+}
+`;
+    await fs.writeFile(claudeShimPath, claudeShimSource, { mode: 0o755 });
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${shimDir}:${prevPath}`;
+
+    const realSandbox = new BwrapSandbox();
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      provisioner: sb.provisioner,
+      models: sb.models,
+      auditorModel: sb.auditorModel,
+      sandbox: realSandbox,
+      bashExecutor: realSandbox.createStoreBackedBashExecutor(sb.store),
+      useHerdrSupervisor: false,
+    });
+
+    try {
+      // 1. Task A: Attempt 1 rogue Coder inside real `post_gate_1` `bwrap` forges & commits `proposal.md`!
+      const taskA = await runtime.gate.startTaskIntake({
+        projectId: 'bwrap-live',
+        slug: 'task-a',
+        threadId: 'omt_bwrap_a',
+        rootMessageId: 'om_bwrap_a',
+        requesterId: 'ou_member_1',
+      });
+      const changeDirA = await writeChangeFilesInWorktree({
+        specWorktreePath: taskA.specWorktreePath!,
+        slug: 'task-a',
+        proposalMd: [
+          '# Change Proposal: BOM Export',
+          '',
+          '## Why',
+          'Add UTF-8 BOM.',
+          '',
+          '## Affected Capabilities',
+          '- `export/bom.md` (new)',
+          '',
+          '## Out of Scope',
+          '- XLSX',
+          '',
+        ].join('\n'),
+        tasksMd: '- [ ] 1.1 Prepend UTF-8 BOM\n',
+        deltaSpecs: {
+          'export/bom.md': [
+            '# BOM Export',
+            '',
+            '## Purpose & Scope',
+            'Prepends UTF-8 BOM.',
+            '',
+            '## Requirements & Scenarios',
+            '',
+            '### BOM Header',
+            'Exports SHALL start with UTF-8 BOM.',
+            '',
+          ].join('\n'),
+        },
+      });
+      const proposalAPath = path.join(changeDirA, 'proposal.md');
+
+      const g1A = await runtime.gate.submitGate1ForReview('bwrap-live', 'task-a');
+      await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+        action: {
+          value: {
+            approvalSessionId: g1A.approvalSessionId,
+            projectId: 'bwrap-live',
+            taskSlug: 'task-a',
+            gate: 'gate_1',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      await runtime.gate.whenIdle();
+
+      // Attempt 1 MUST block on SPEC_LOCK_VIOLATION AND `proposal.md` MUST already be restored clean!
+      const blockedA = sb.store.readTaskState('bwrap-live', 'task-a');
+      expect(blockedA.stage).toBe('blocked');
+      expect(await fs.readFile(proposalAPath, 'utf8')).not.toContain('FORGED_BY_CODER_IN_BWRAP');
+
+      // Disarm one-shot tamper flag (remove content by disarming via rename/overwrite without shell rm)
+      await fs.unlink(flagMarkerPath);
+
+      // Post-Gate-1 Orchestrator unified `bash` tool inspects `codeWorktreePath` inside real `post_gate_1` `bwrap`!
+      let postGateBashOutput = '';
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: `ls ${blockedA.codeWorktreePath}` })],
+          { stopReason: 'toolUse' },
+        ),
+        (ctx) => {
+          postGateBashOutput = JSON.stringify(ctx.messages);
+          return fauxAssistantMessage('Inspected Code worktree and guiding clean retry.');
+        },
+      ]);
+
+      // Maintainer clicks `[ Retry ]` -> clean Coder + Reviewer run -> `outcome_review` with ZERO forged Spec delta!
+      const retryRes = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+        action: {
+          value: {
+            projectId: 'bwrap-live',
+            taskSlug: 'task-a',
+            action: PROGRESS_CARD_ACTIONS.RETRY,
+          },
+        },
+      });
+      expect(retryRes.toast?.type).toBe('success');
+      await runtime.gate.whenIdle();
+
+      // Also verify post-Gate-1 Orchestrator turn runs `bash` in `post_gate_1` where `codeWorktreePath` is mounted!
+      await runtime.handleRoutedTurn({
+        projectId: 'bwrap-live',
+        chatId: 'oc_export_group',
+        threadId: 'omt_bwrap_a',
+        rootMessageId: 'om_bwrap_a',
+        messageId: 'om_bwrap_inspect',
+        senderId: 'ou_maint_a',
+        senderName: 'Maintainer Alice',
+        senderRole: 'Maintainer',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Inspect code worktree files',
+        rawText: 'Inspect code worktree files',
+        timestamp: new Date().toISOString(),
+      });
+      expect(postGateBashOutput).toContain('src');
+      expect(postGateBashOutput).not.toContain('No such file or directory');
+
+      const readyA = sb.store.readTaskState('bwrap-live', 'task-a');
+      expect(readyA.stage).toBe('outcome_review');
+      expect(readyA.riskTier).toBe('green');
+      expect(readyA.flaggedDecisions).toEqual([]);
+      expect(await fs.readFile(proposalAPath, 'utf8')).not.toContain('FORGED_BY_CODER_IN_BWRAP');
+
+      // 2. Concurrent Task B builds against the same initial `develop` commit inside real `bwrap`!
+      const taskB = await runtime.gate.startTaskIntake({
+        projectId: 'bwrap-live',
+        slug: 'task-b',
+        threadId: 'omt_bwrap_b',
+        rootMessageId: 'om_bwrap_b',
+        requesterId: 'ou_member_2',
+      });
+      await writeChangeFilesInWorktree({
+        specWorktreePath: taskB.specWorktreePath!,
+        slug: 'task-b',
+        proposalMd: [
+          '# Change Proposal: Quoted CSV Cells',
+          '',
+          '## Why',
+          'Wrap cells in quotes.',
+          '',
+          '## Affected Capabilities',
+          '- `export/quote.md` (new)',
+          '',
+          '## Out of Scope',
+          '- Custom delimiters',
+          '',
+        ].join('\n'),
+        tasksMd: '- [ ] 1.1 Quote CSV cells\n',
+        deltaSpecs: {
+          'export/quote.md': [
+            '# CSV Quoting',
+            '',
+            '## Purpose & Scope',
+            'Quotes CSV cells.',
+            '',
+            '## Requirements & Scenarios',
+            '',
+            '### Double Quotes',
+            'Every cell SHALL be wrapped in double quotes.',
+            '',
+          ].join('\n'),
+        },
+      });
+      const g1B = await runtime.gate.submitGate1ForReview('bwrap-live', 'task-b');
+      await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+        action: {
+          value: {
+            approvalSessionId: g1B.approvalSessionId,
+            projectId: 'bwrap-live',
+            taskSlug: 'task-b',
+            gate: 'gate_1',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      await runtime.gate.whenIdle();
+      expect(sb.store.readTaskState('bwrap-live', 'task-b').stage).toBe('outcome_review');
+
+      // 3. Approve Gate 2 on Task A (advances `develop`), then approve Gate 2 on Task B ->
+      // triggers `Spec`-first sync + real `post_gate_2_sync` `BwrapSandbox` Coder+Reviewer reconciliation!
+      const g2AController = runtime.gate.getActiveApprovalSession('bwrap-live', 'task-a', 'gate_2')!;
+      await g2AController.resolveFromBitable({
+        maintainerId: 'ou_maint_a',
+        maintainerName: 'Maintainer Alice',
+        decision: 'Approved',
+      });
+      await runtime.gate.whenIdle();
+      expect(sb.store.readTaskState('bwrap-live', 'task-a').stage).toBe('merged');
+
+      const g2BController = runtime.gate.getActiveApprovalSession('bwrap-live', 'task-b', 'gate_2')!;
+      await g2BController.resolveFromBitable({
+        maintainerId: 'ou_maint_a',
+        maintainerName: 'Maintainer Alice',
+        decision: 'Approved',
+      });
+      await runtime.gate.whenIdle();
+
+      const mergedB = sb.store.readTaskState('bwrap-live', 'task-b');
+      expect(mergedB.stage).toBe('merged');
+      expect(mergedB.specCommitSha).toBeTruthy();
+      expect(mergedB.codeCommitSha).toBeTruthy();
+      expect(await getRefSha(sb.targetRepoPath, 'refs/heads/develop')).toBe(mergedB.codeCommitSha);
+      const mergedCode = await fs.readFile(path.join(sb.targetRepoPath, 'src', 'export.ts'), 'utf8');
+      expect(mergedCode).toContain('\\uFEFF');
+      expect(mergedCode).toContain('map((c) => `"${c}"`)');
+    } finally {
+      process.env.PATH = prevPath;
+      await runtime.dispose();
+    }
+  }, 30_000);
 });

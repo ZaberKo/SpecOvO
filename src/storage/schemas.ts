@@ -234,6 +234,7 @@ export const TaskStateSchema = Type.Object(
     approvalState: TaskApprovalStateSchema,
     overlappingSlugs: Type.Optional(Type.Array(Type.String())),
     gate1ApprovedSpecCommitSha: Type.Optional(Type.String({ minLength: 1 })),
+    latestApprovedSpecCommitSha: Type.Optional(Type.String({ minLength: 1 })),
     specCommitSha: Type.Optional(Type.String({ minLength: 1 })),
     codeCommitSha: Type.Optional(Type.String({ minLength: 1 })),
     revertSpecCommitSha: Type.Optional(Type.String({ minLength: 1 })),

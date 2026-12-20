@@ -284,6 +284,9 @@ process.on("SIGTERM", () => {
       await controller.dispose();
     }
 
+    // Short `/tmp/spv-<hash>` socket symlink is unlinked on dispose (zero dangling `/tmp` symlinks).
+    await expect(fs.lstat(controller.shortRuntimeDir)).rejects.toThrow();
+
     // Tier-3 state ledger on host remains completely intact and untampered.
     expect(store.readTaskState('proj-herdr', 'feat-herdr').stage).toBe('coding');
   }, 30_000);

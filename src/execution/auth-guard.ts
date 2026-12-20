@@ -213,6 +213,7 @@ const POST_GATE_1_ALLOWED_STAGES = new Set<string>([
   'verifying',
   'outcome_review',
   'merging',
+  'blocked',
 ]);
 
 /**

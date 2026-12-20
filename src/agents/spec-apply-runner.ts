@@ -20,7 +20,13 @@ import {
 } from '@earendil-works/pi-durable';
 import { Type, type Static } from 'typebox';
 import { Value } from 'typebox/value';
-import { BwrapSandbox, getRefSha, isGitRepository, runGit } from '../execution/index.js';
+import {
+  BwrapSandbox,
+  getRefSha,
+  isGitRepository,
+  restoreSpecPathsFromRef,
+  runGit,
+} from '../execution/index.js';
 import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
 import {
   TaskHerdrSessionController,
@@ -47,6 +53,7 @@ import {
   type CodingImplicitDecision,
   type ExternalCliSlot,
   type GlobalAgentConfig,
+  type PreSyncSpecGuardReport,
   type ProgressHeartbeatEvent,
   type ProjectAgentConfig,
   type ResolvedExecutionSlots,
@@ -150,6 +157,9 @@ export interface StartSpecApplySubagentOptions {
    */
   readonly useHerdrSupervisor?: boolean;
   readonly useOuterBwrapForHerdr?: boolean;
+  readonly sandboxStage?: 'post_gate_1' | 'post_gate_2_sync';
+  readonly archivedChangeRelativePath?: string;
+  readonly approvedSpecCommitSha?: string;
   readonly worktreePort?: WorktreeLifecyclePort;
   readonly models?: Models;
   readonly subagentModel?: ModelRef;
@@ -261,37 +271,54 @@ async function assertLockedSpecUnchanged(params: {
   projectId: string;
   baseBranch: string;
   approvedGate1CommitSha?: string;
+  sandboxStage?: 'post_gate_1' | 'post_gate_2_sync';
+  preSyncGuard?: PreSyncSpecGuardReport;
   worktreePort?: WorktreeLifecyclePort;
 }): Promise<void> {
-  const { specWorktreePath, changeSlug, approvedGate1CommitSha } = params;
-  if (!approvedGate1CommitSha || !(await isGitRepository(specWorktreePath))) {
-    return;
-  }
+  const {
+    specWorktreePath,
+    changeSlug,
+    approvedGate1CommitSha,
+    sandboxStage = 'post_gate_1',
+    preSyncGuard,
+  } = params;
+  const allowTasksChecklistEdit = sandboxStage === 'post_gate_1';
+  const violatedSet = new Set<string>(preSyncGuard && !preSyncGuard.clean ? preSyncGuard.violatedPaths : []);
 
-  const [workingDiff, stagedDiff, committedDiff, untracked] = await Promise.all([
-    runGit(specWorktreePath, ['diff', '--name-only', approvedGate1CommitSha]),
-    runGit(specWorktreePath, ['diff', '--cached', '--name-only', approvedGate1CommitSha]),
-    runGit(specWorktreePath, ['diff', '--name-only', approvedGate1CommitSha, 'HEAD']),
-    runGit(specWorktreePath, ['ls-files', '--others', '--exclude-standard']),
-  ]);
+  if (approvedGate1CommitSha && (await isGitRepository(specWorktreePath))) {
+    const [workingDiff, stagedDiff, committedDiff, untracked] = await Promise.all([
+      runGit(specWorktreePath, ['diff', '--name-only', approvedGate1CommitSha]),
+      runGit(specWorktreePath, ['diff', '--cached', '--name-only', approvedGate1CommitSha]),
+      runGit(specWorktreePath, ['diff', '--name-only', approvedGate1CommitSha, 'HEAD']),
+      runGit(specWorktreePath, ['ls-files', '--others', '--exclude-standard']),
+    ]);
 
-  const mutated = new Set<string>();
-  for (const chunk of [
-    workingDiff.stdout,
-    stagedDiff.stdout,
-    committedDiff.stdout,
-    untracked.stdout,
-  ]) {
-    for (const rawLine of chunk.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (trimmed.length > 0 && !isEditableTasksChecklistPath(trimmed, changeSlug)) {
-        mutated.add(trimmed);
+    const toRestore = new Set<string>();
+    for (const chunk of [
+      workingDiff.stdout,
+      stagedDiff.stdout,
+      committedDiff.stdout,
+      untracked.stdout,
+    ]) {
+      for (const rawLine of chunk.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (
+          trimmed.length > 0 &&
+          !(allowTasksChecklistEdit && isEditableTasksChecklistPath(trimmed, changeSlug))
+        ) {
+          violatedSet.add(trimmed);
+          toRestore.add(trimmed);
+        }
       }
+    }
+
+    if (toRestore.size > 0) {
+      await restoreSpecPathsFromRef(specWorktreePath, approvedGate1CommitSha, [...toRestore].sort());
     }
   }
 
-  if (mutated.size > 0) {
-    const violated = [...mutated].sort();
+  if (violatedSet.size > 0) {
+    const violated = [...violatedSet].sort();
     throw new AgentRuntimeError(
       'SPEC_LOCK_VIOLATION',
       `Post-Gate-1 Spec/CONSTITUTION.md lock violated; unauthorized modifications in Spec worktree: ${violated.join(', ')}`,
@@ -699,6 +726,7 @@ export async function startSpecApplySubagent(
     return event;
   };
 
+  const sandboxStage = options.sandboxStage ?? 'post_gate_1';
   let ownedHerdrController: TaskHerdrSessionController | undefined = options.herdrController;
   if (shouldUseHerdrSupervisor && !ownedHerdrController) {
     if (!options.specovoHome) {
@@ -717,6 +745,7 @@ export async function startSpecApplySubagent(
       ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
       ...(options.herdrBinary ? { herdrBinary: options.herdrBinary } : {}),
       useOuterBwrap: options.useOuterBwrapForHerdr ?? true,
+      sandboxStage,
       bwrapSandbox: new BwrapSandbox(),
       ...(options.env ? { env: options.env } : {}),
     });
@@ -882,6 +911,9 @@ export async function startSpecApplySubagent(
               codeWorktreePath: options.codeWorktreePath,
               ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
               ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+              ...(options.archivedChangeRelativePath
+                ? { archivedChangeRelativePath: options.archivedChangeRelativePath }
+                : {}),
               reworkRound: round,
               gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
               retryGuidance: round === 1 ? options.retryGuidance : undefined,
@@ -892,6 +924,9 @@ export async function startSpecApplySubagent(
               codeWorktreePath: options.codeWorktreePath,
               ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
               ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+              ...(options.archivedChangeRelativePath
+                ? { archivedChangeRelativePath: options.archivedChangeRelativePath }
+                : {}),
               round,
             }));
 
@@ -925,6 +960,7 @@ export async function startSpecApplySubagent(
         projectId: options.projectConfig.id,
         baseBranch: options.projectConfig.baseBranch,
         approvedGate1CommitSha,
+        sandboxStage,
         worktreePort: options.worktreePort,
       });
 
@@ -993,6 +1029,7 @@ export async function startSpecApplySubagent(
         projectId: options.projectConfig.id,
         baseBranch: options.projectConfig.baseBranch,
         approvedGate1CommitSha,
+        sandboxStage,
         worktreePort: options.worktreePort,
       });
 
@@ -1204,6 +1241,9 @@ export async function startSpecApplySubagent(
     codeWorktreePath: options.codeWorktreePath,
     ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
     ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+    ...(options.archivedChangeRelativePath
+      ? { archivedChangeRelativePath: options.archivedChangeRelativePath }
+      : {}),
     coderPresetKey: slots.coder.presetKey,
     reviewerPresetKey: slots.reviewer.presetKey,
     maxReworkRounds,
@@ -1349,6 +1389,7 @@ export async function startSpecApplySubagent(
       projectId: options.projectConfig.id,
       baseBranch: options.projectConfig.baseBranch,
       approvedGate1CommitSha,
+      sandboxStage,
       worktreePort: options.worktreePort,
     });
 
@@ -1433,6 +1474,9 @@ export async function startSpecApplySubagent(
           codeWorktreePath: options.codeWorktreePath,
           ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
           ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+          ...(options.archivedChangeRelativePath
+            ? { archivedChangeRelativePath: options.archivedChangeRelativePath }
+            : {}),
           reworkRound: round,
           priorMustFix: isFollowupSteerPassInRound ? [] : priorMustFix,
           gate2BugfixRemark:
@@ -1473,7 +1517,7 @@ export async function startSpecApplySubagent(
         const coderExecResult = await options.bashExecutor({
           command: coderInvocation.command,
           cwd: coderInvocation.cwd,
-          stage: 'post_gate_1',
+          stage: sandboxStage,
           projectId: options.projectConfig.id,
           changeSlug: options.taskState.slug,
           specWorktreePath: options.specWorktreePath,
@@ -1504,6 +1548,8 @@ export async function startSpecApplySubagent(
           projectId: options.projectConfig.id,
           baseBranch: options.projectConfig.baseBranch,
           approvedGate1CommitSha,
+          sandboxStage,
+          preSyncGuard: coderExecResult.preSyncGuard,
           worktreePort: options.worktreePort,
         });
 
@@ -1561,6 +1607,9 @@ export async function startSpecApplySubagent(
         codeWorktreePath: options.codeWorktreePath,
         ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
         ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+        ...(options.archivedChangeRelativePath
+          ? { archivedChangeRelativePath: options.archivedChangeRelativePath }
+          : {}),
         round,
       });
 
@@ -1586,7 +1635,7 @@ export async function startSpecApplySubagent(
       const reviewerExecResult = await options.bashExecutor({
         command: reviewerInvocation.command,
         cwd: reviewerInvocation.cwd,
-        stage: 'post_gate_1',
+        stage: sandboxStage,
         projectId: options.projectConfig.id,
         changeSlug: options.taskState.slug,
         specWorktreePath: options.specWorktreePath,
@@ -1617,6 +1666,8 @@ export async function startSpecApplySubagent(
         projectId: options.projectConfig.id,
         baseBranch: options.projectConfig.baseBranch,
         approvedGate1CommitSha,
+        sandboxStage,
+        preSyncGuard: reviewerExecResult.preSyncGuard,
         worktreePort: options.worktreePort,
       });
 
@@ -1681,9 +1732,15 @@ export async function startSpecApplySubagent(
     if (resolvedSkillsDir) {
       await fs.mkdir(resolvedSkillsDir, { recursive: true });
     }
-    approvedGate1CommitSha = (await isGitRepository(options.specWorktreePath))
-      ? ((await getRefSha(options.specWorktreePath, 'HEAD')) ?? undefined)
-      : undefined;
+    approvedGate1CommitSha =
+      options.approvedSpecCommitSha ??
+      (sandboxStage === 'post_gate_1'
+        ? (options.taskState.latestApprovedSpecCommitSha ??
+            options.taskState.gate1ApprovedSpecCommitSha)
+        : undefined) ??
+      ((await isGitRepository(options.specWorktreePath))
+        ? ((await getRefSha(options.specWorktreePath, 'HEAD')) ?? undefined)
+        : undefined);
 
     const heartbeatTimer =
       heartbeatIntervalMs > 0

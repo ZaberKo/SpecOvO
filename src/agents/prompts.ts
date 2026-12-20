@@ -240,6 +240,7 @@ export interface BuildExecutionSubagentPromptOptions {
   readonly codeWorktreePath: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
+  readonly archivedChangeRelativePath?: string;
   readonly coderPresetKey: string;
   readonly reviewerPresetKey: string;
   readonly maxReworkRounds: number;
@@ -252,6 +253,9 @@ export interface BuildExecutionSubagentPromptOptions {
 export function buildExecutionSubagentSystemPrompt(
   options: BuildExecutionSubagentPromptOptions,
 ): string {
+  const tasksLedgerLabel = options.archivedChangeRelativePath
+    ? `newly synced living Spec (archived reference \`${options.archivedChangeRelativePath}\`)`
+    : `\`changes/${options.changeSlug}/tasks.md\` (\`- [x]\`)`;
   return [
     `You are SpecOvO's non-coding \`Execution Subagent\` supervising \`spec-apply\` for approved change \`${options.changeSlug}\`.`,
     '## Strict Role & Non-Mutation Boundary',
@@ -262,7 +266,7 @@ export function buildExecutionSubagentSystemPrompt(
     `1. **Interactive \`Coder\` Supervision via \`Herdr\`**: Start \`Coder\` (preset \`${options.coderPresetKey}\`) in \`${options.codeWorktreePath}\` via \`herdr_start_session\` (\`slot: "coder"\`), monitor states (\`working\` / \`blocked\` / \`idle\` / \`done\`) via \`herdr_wait\` and \`herdr_read\`, and keep the \`Coder\` session alive across follow-up clarifications and \`Must Fix\` rework rounds.`,
     '2. **Live Progress Reporting (`report_progress`)**: Call `report_progress` whenever advancing stages (`coding`, `verifying`, `outcome_review`, `blocked`) or starting a rework round so `Orchestrator` centrally updates thread progress state and refreshes the Feishu progress card.',
     '3. **Mid-Run Question Relay (`ask_bot` -> `herdr_send`) & Live Steering**: If `Coder` pauses (`blocked` or explicitly asking an out-of-Spec business/environment question not already settled in the active `Spec`), read the question via `herdr_read` and invoke `ask_bot`. `ask_bot` parks your turn while `Coder` stays alive in `Herdr` until `Orchestrator` delivers the human reply; once `ask_bot` returns the answer (or whenever `Orchestrator` sends live `[Live Steering Guidance]` after updating `changes/<slug>/`), relay it directly into the live `Coder` session via `herdr_send` so `Coder` re-reads `changes/<slug>/` and applies incremental updates in the existing `Code worktree`.',
-    `4. **Fresh-Session \`Reviewer\` & Bounded Auto-Rework**: Once \`Coder\` completes \`changes/${options.changeSlug}/tasks.md\` (\`- [x]\`) with a clean \`git status\`, spawn a brand-new blank \`Reviewer\` session (preset \`${options.reviewerPresetKey}\`) via \`herdr_start_session\` (\`slot: "reviewer"\`). If \`Reviewer\` reports run-proven \`Must Fix\` defects and rounds remain (max \`${options.maxReworkRounds}\`), close the \`Reviewer\` pane via \`herdr_close\` and send the defects via \`herdr_send\` back into the live \`Coder\` session for rework, then verify again in a brand-new \`Reviewer\` session.`,
+    `4. **Fresh-Session \`Reviewer\` & Bounded Auto-Rework**: Once \`Coder\` completes ${tasksLedgerLabel} with a clean \`git status\`, spawn a brand-new blank \`Reviewer\` session (preset \`${options.reviewerPresetKey}\`) via \`herdr_start_session\` (\`slot: "reviewer"\`). If \`Reviewer\` reports run-proven \`Must Fix\` defects and rounds remain (max \`${options.maxReworkRounds}\`), close the \`Reviewer\` pane via \`herdr_close\` and send the defects via \`herdr_send\` back into the live \`Coder\` session for rework, then verify again in a brand-new \`Reviewer\` session.`,
     '5. **Structured Termination (`complete_execution`)**: Close active `Herdr` panes and invoke `complete_execution` with the validated verification report (`ready_for_gate_2`, `exhausted_rework`, or `blocked_error`).',
   ].join('\n');
 }
@@ -285,6 +289,7 @@ export interface BuildCoderCliPromptOptions {
   readonly codeWorktreePath: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
+  readonly archivedChangeRelativePath?: string;
   readonly reworkRound: number;
   readonly priorMustFix?: readonly ReviewerFinding[];
   readonly gate2BugfixRemark?: string;
@@ -294,24 +299,40 @@ export interface BuildCoderCliPromptOptions {
 /**
  * Builds the prompt passed directly to the external `Coder` CLI (`codex`, `claude`, `agy`),
  * pointing it to the full active `Spec worktree` while explicitly excluding `changes/archive/`
- * and enforcing the post-Gate-1 `Spec` / `CONSTITUTION.md` lock, curated skills, and cohesive
- * multi-commit checkpoint discipline.
+ * (or, during post-`spec-sync` merge reconciliation, pointing directly to the newly synced
+ * living `OVERVIEW.md` / `CONSTITUTION.md` / `specs/**` plus the archived change ledger) and
+ * enforcing the `Spec` / `CONSTITUTION.md` lock, curated skills, and cohesive multi-commit discipline.
  */
 export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string {
   const activeSpecRoot = options.specWorktreePath;
-  const activeChangeDir = `${activeSpecRoot}/changes/${options.changeSlug}`;
+  const activeChangeDir = options.archivedChangeRelativePath
+    ? `${activeSpecRoot}/${options.archivedChangeRelativePath}`
+    : `${activeSpecRoot}/changes/${options.changeSlug}`;
+  const isPostSyncReconciliation = Boolean(options.archivedChangeRelativePath);
+
+  const specContextLines = isPostSyncReconciliation
+    ? [
+        '## Full Newly Synced Authoritative Spec Context (Post-`spec-sync` Merge Reconciliation)',
+        `- Read newly synced living \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` (which already incorporate \`${options.changeSlug}\` and latest base-branch Spec updates).`,
+        `- Reference archived change ledger \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\` strictly READ-ONLY if needed.`,
+        '## Post-`spec-sync` Spec Lock & Reconciliation Boundary',
+        `- Keep the entire \`${activeSpecRoot}\` directory 100% READ-ONLY during post-sync merge reconciliation — edit and commit ONLY inside \`${options.codeWorktreePath}\`.`,
+      ]
+    : [
+        '## Full Active Spec Context (External Spec Worktree)',
+        `- Read baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\`.`,
+        `- Overlay active change package \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
+        `- Do NOT read or touch \`${activeSpecRoot}/changes/archive/\` (historical archives are excluded from active spec context).`,
+        '## Bot-Only Spec Authority, Incremental Steering & Out-of-Spec Escalation',
+        `- Keep \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, \`${activeSpecRoot}/specs/**\`, \`${activeChangeDir}/proposal.md\`, and \`${activeChangeDir}/specs/**\` strictly READ-ONLY from \`Coder\` — only \`Orchestrator\` (\`Bot\`) may edit \`${activeChangeDir}/{proposal.md,specs/**}\`.`,
+        `- Only \`${activeChangeDir}/tasks.md\` checkboxes (\`- [ ]\` -> \`- [x]\`) may be updated by \`Coder\` in the Spec worktree as each task passes real behavioral verification.`,
+        `- Whenever \`Execution Subagent\` delivers live steering noting that \`Orchestrator\` updated \`${activeChangeDir}/\`, re-read \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` and apply incremental changes in the existing \`${options.codeWorktreePath}\` without discarding working commits.`,
+        '- If you hit a genuine business/environment ambiguity not covered by the active Spec, pause and state the exact question clearly so `Execution Subagent` can relay it to the Feishu thread via `ask_bot` — never guess or silently modify Spec rules.',
+      ];
 
   const parts: string[] = [
     `Execute spec-apply for approved change \`${options.changeSlug}\` inside isolated Code worktree \`${options.codeWorktreePath}\`.`,
-    '## Full Active Spec Context (External Spec Worktree)',
-    `- Read baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\`.`,
-    `- Overlay active change package \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
-    `- Do NOT read or touch \`${activeSpecRoot}/changes/archive/\` (historical archives are excluded from active spec context).`,
-    '## Bot-Only Spec Authority, Incremental Steering & Out-of-Spec Escalation',
-    `- Keep \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, \`${activeSpecRoot}/specs/**\`, \`${activeChangeDir}/proposal.md\`, and \`${activeChangeDir}/specs/**\` strictly READ-ONLY from \`Coder\` — only \`Orchestrator\` (\`Bot\`) may edit \`${activeChangeDir}/{proposal.md,specs/**}\`.`,
-    `- Only \`${activeChangeDir}/tasks.md\` checkboxes (\`- [ ]\` -> \`- [x]\`) may be updated by \`Coder\` in the Spec worktree as each task passes real behavioral verification.`,
-    `- Whenever \`Execution Subagent\` delivers live steering noting that \`Orchestrator\` updated \`${activeChangeDir}/\`, re-read \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` and apply incremental changes in the existing \`${options.codeWorktreePath}\` without discarding working commits.`,
-    '- If you hit a genuine business/environment ambiguity not covered by the active Spec, pause and state the exact question clearly so `Execution Subagent` can relay it to the Feishu thread via `ask_bot` — never guess or silently modify Spec rules.',
+    ...specContextLines,
     '## Curated Platform Skills, Project `verify-<app>` & Cohesive Multi-Commit Discipline',
     ...(options.skillsDirPath
       ? [
@@ -326,7 +347,9 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
           `- Keep ephemeral scratch probes strictly under \`/tmp\` and write any surviving proof screenshots/captures only under \`${options.artifactsDirPath}\` — never commit captures or logs into \`${options.codeWorktreePath}\`.`,
         ]
       : []),
-    `- **Cohesive Multi-Commit Checkpoint Discipline**: Organize work into multiple cohesive verified Git commits at natural checkpoints (\`${options.changeSlug}: <checkpoint summary>\`) rather than one giant end-of-run commit, clean narrating slop comments and dead fallback code before committing, update matching \`${activeChangeDir}/tasks.md\` \`- [x]\` checkboxes as checkpoints pass, and leave \`git status\` 100% clean before handing off to \`Reviewer\`.`,
+    isPostSyncReconciliation
+      ? `- **Clean Reconciliation Commit Discipline**: Reconcile code against the newly synced Spec in \`${options.codeWorktreePath}\`, clean narrating slop comments and dead fallback code before committing (\`${options.changeSlug}: reconcile post-advance merge\`), keep \`${activeSpecRoot}\` untouched, and leave \`git status\` 100% clean before handing off to \`Reviewer\`.`
+      : `- **Cohesive Multi-Commit Checkpoint Discipline**: Organize work into multiple cohesive verified Git commits at natural checkpoints (\`${options.changeSlug}: <checkpoint summary>\`) rather than one giant end-of-run commit, clean narrating slop comments and dead fallback code before committing, update matching \`${activeChangeDir}/tasks.md\` \`- [x]\` checkboxes as checkpoints pass, and leave \`git status\` 100% clean before handing off to \`Reviewer\`.`,
     '- Record any unconstrained coding-time edge-case assumption (such as default timeouts or retry intervals not explicitly stated in the approved Spec) clearly in your final summary under `Implicit Decisions:` so Gate-2 pre-review surfaces it.',
   ];
 
@@ -365,6 +388,7 @@ export interface BuildReviewerCliPromptOptions {
   readonly codeWorktreePath: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
+  readonly archivedChangeRelativePath?: string;
   readonly round: number;
 }
 
@@ -374,7 +398,12 @@ export interface BuildReviewerCliPromptOptions {
  */
 export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): string {
   const activeSpecRoot = options.specWorktreePath;
-  const activeChangeDir = `${activeSpecRoot}/changes/${options.changeSlug}`;
+  const activeChangeDir = options.archivedChangeRelativePath
+    ? `${activeSpecRoot}/${options.archivedChangeRelativePath}`
+    : `${activeSpecRoot}/changes/${options.changeSlug}`;
+  const specInputLine = options.archivedChangeRelativePath
+    ? `- Full newly synced living Spec (post-\`spec-sync\` reconciliation): \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` (with archived reference ledger at \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\`).`
+    : `- Full active Spec (excluding \`${activeSpecRoot}/changes/archive/\`): baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` overlaid with \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`;
   const artifactsLine = options.artifactsDirPath
     ? `- Surviving proof artifact directory (outside Git trees): \`${options.artifactsDirPath}\` (ephemeral scratch probes stay strictly under \`/tmp\`)`
     : '- Keep temporary probe scripts strictly under `/tmp`.';
@@ -386,7 +415,7 @@ export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): 
     `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}, \`spec-verify\` protocol).`,
     '## Authoritative Inputs (Zero Author Narrative)',
     `- Code worktree under verification: \`${options.codeWorktreePath}\``,
-    `- Full active Spec (excluding \`${activeSpecRoot}/changes/archive/\`): baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` overlaid with \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
+    specInputLine,
     artifactsLine,
     skillsLine,
     '## Strict Non-Mutation & 5-Rule `spec-verify` Protocol',

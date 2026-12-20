@@ -32,6 +32,18 @@ export function isProtectedBaselineSpecPath(relPath: string): boolean {
 }
 
 /**
+ * Returns true if a path inside `Spec worktree` is the active change's `tasks.md`
+ * checklist (`changes/<slug>/tasks.md`), which `Coder` is allowed to check off (`- [x]`).
+ */
+export function isEditableTasksChecklistPath(relPath: string, slug: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const stripped = normalized.startsWith('spec/')
+    ? normalized.slice('spec/'.length)
+    : normalized;
+  return stripped === `changes/${slug}/tasks.md`;
+}
+
+/**
  * Returns true if a path inside `changes/<slug>/` is a locked post-Gate-1 Spec definition
  * (`proposal.md`, `specs/**`, or `grill.md`) rather than `tasks.md` checkpoint tracking.
  */
@@ -44,8 +56,7 @@ export function isLockedPostGate1ChangeSpecPath(relPath: string, slug: string): 
   if (!stripped.startsWith(prefix)) {
     return false;
   }
-  const inner = stripped.slice(prefix.length);
-  return inner !== 'tasks.md';
+  return !isEditableTasksChecklistPath(stripped, slug);
 }
 
 export interface CheckPreSyncGuardOptions {
@@ -92,7 +103,7 @@ async function pruneEmptyParentsUpTo(filePath: string, stopAtDir: string): Promi
   }
 }
 
-async function restorePathsFromRef(
+export async function restoreSpecPathsFromRef(
   specWorktreePath: string,
   sourceRef: string,
   relPosixPaths: readonly string[],
@@ -209,26 +220,35 @@ export async function checkPreSyncSpecImmutability(
   const lockedChangeViolations: string[] = [];
   if (options.approvedGate1CommitSha && options.slug) {
     const slug = options.slug;
-    const postGateDiff = await runGit(specWorktreePath, [
-      'diff',
-      '--name-only',
-      options.approvedGate1CommitSha,
-    ]);
-    const postGateStaged = await runGit(specWorktreePath, [
-      'diff',
-      '--cached',
-      '--name-only',
-      options.approvedGate1CommitSha,
+    const [postGateDiff, postGateStaged, postGateCommitted] = await Promise.all([
+      runGit(specWorktreePath, ['diff', '--name-only', options.approvedGate1CommitSha]),
+      runGit(specWorktreePath, [
+        'diff',
+        '--cached',
+        '--name-only',
+        options.approvedGate1CommitSha,
+      ]),
+      runGit(specWorktreePath, [
+        'diff',
+        '--name-only',
+        options.approvedGate1CommitSha,
+        'HEAD',
+      ]),
     ]);
     const postGateCandidates = new Set<string>();
     for (const chunk of [
       postGateDiff.stdout,
       postGateStaged.stdout,
+      postGateCommitted.stdout,
       untrackedFiles.stdout,
     ]) {
       for (const line of chunk.split(/\r?\n/)) {
         const trimmed = line.trim();
-        if (trimmed.length > 0 && isLockedPostGate1ChangeSpecPath(trimmed, slug)) {
+        if (
+          trimmed.length > 0 &&
+          !isEditableTasksChecklistPath(trimmed, slug) &&
+          !isProtectedBaselineSpecPath(trimmed)
+        ) {
           postGateCandidates.add(trimmed);
         }
       }
@@ -248,7 +268,7 @@ export async function checkPreSyncSpecImmutability(
   const restoredPaths: string[] = [];
   if (restoreOnViolation) {
     if (baselineViolations.length > 0) {
-      const restoredBaseline = await restorePathsFromRef(
+      const restoredBaseline = await restoreSpecPathsFromRef(
         specWorktreePath,
         baseBranch,
         baselineViolations,
@@ -256,7 +276,7 @@ export async function checkPreSyncSpecImmutability(
       restoredPaths.push(...restoredBaseline);
     }
     if (lockedChangeViolations.length > 0 && options.approvedGate1CommitSha) {
-      const restoredLocked = await restorePathsFromRef(
+      const restoredLocked = await restoreSpecPathsFromRef(
         specWorktreePath,
         options.approvedGate1CommitSha,
         lockedChangeViolations,

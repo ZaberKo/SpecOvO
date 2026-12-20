@@ -334,6 +334,7 @@ export class SpecFirstMerger {
               baseBranchAdvanced,
               hasGitConflicts,
               conflictedFiles,
+              archiveRelativePath: syncResult.archiveRelativePath,
             });
           } catch (err) {
             await runGit(candidateCodeWorktreePath, ['merge', '--abort'], {

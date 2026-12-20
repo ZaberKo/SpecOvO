@@ -506,7 +506,7 @@ export class BwrapSandbox {
           src: taskArtifactsPath,
           dest: taskArtifactsPath,
         });
-        if (stage === 'post_gate_1') {
+        if (stage === 'post_gate_1' || stage === 'post_gate_2_sync') {
           taskRuntimePath = manager.getTaskRuntimePath(project.id, task.slug);
           await fs.mkdir(taskRuntimePath, { recursive: true });
           appendMount(mounts, args, {
@@ -677,15 +677,22 @@ export class BwrapSandbox {
       options.stage !== 'read_only';
 
     if (shouldEnforcePreSyncGuard) {
+      const postGateApprovedSha =
+        options.stage === 'post_gate_1'
+          ? (options.task.latestApprovedSpecCommitSha ?? options.task.gate1ApprovedSpecCommitSha)
+          : undefined;
+      const guardOptions = {
+        specWorktreePath,
+        baseBranch: options.project.baseBranch,
+        ...(postGateApprovedSha
+          ? { approvedGate1CommitSha: postGateApprovedSha, slug: options.task.slug }
+          : {}),
+      };
       if (options.throwOnPreSyncViolation ?? true) {
-        preSyncGuardResult = await enforcePreSyncSpecGuard({
-          specWorktreePath,
-          baseBranch: options.project.baseBranch,
-        });
+        preSyncGuardResult = await enforcePreSyncSpecGuard(guardOptions);
       } else {
         preSyncGuardResult = await checkPreSyncSpecImmutability({
-          specWorktreePath,
-          baseBranch: options.project.baseBranch,
+          ...guardOptions,
           restoreOnViolation: true,
         });
       }

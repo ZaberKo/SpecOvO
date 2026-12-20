@@ -68,6 +68,8 @@ export class OrchestratorSpecRevisionAuthor implements SpecRevisionAuthor {
   }
 
   public async reviseChangePackage(request: SpecRevisionRequest): Promise<SpecRevisionResult> {
+    const approvedSpecSha =
+      request.task.latestApprovedSpecCommitSha ?? request.task.gate1ApprovedSpecCommitSha;
     const turn = await this.orchestrator.handleThreadMessage({
       projectConfig: { ...request.project, initialized: true },
       threadId: request.task.threadId,
@@ -75,6 +77,9 @@ export class OrchestratorSpecRevisionAuthor implements SpecRevisionAuthor {
       messageText: buildBatchRevisionPrompt(request),
       changeSlug: request.task.slug,
       specWorktreePath: request.specWorktreePath,
+      ...(request.task.codeWorktreePath ? { codeWorktreePath: request.task.codeWorktreePath } : {}),
+      sandboxStage: request.reason === 'gate2_request_changes' ? 'post_gate_1' : 'pre_gate_1',
+      ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
       allowBatchQuestions: true,
     });
 
