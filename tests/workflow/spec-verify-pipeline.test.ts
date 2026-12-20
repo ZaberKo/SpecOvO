@@ -194,6 +194,8 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
           await fs.mkdir(artifactsDir!, { recursive: true });
           const validShotPath = path.join(artifactsDir!, 'csv-preview.png');
           await fs.writeFile(validShotPath, TINY_PNG_BYTES);
+          const symlinkEscapePath = path.join(artifactsDir!, 'symlink-escape.png');
+          await fs.symlink(outsidePngPath, symlinkEscapePath);
 
           const reportJson = {
             mustFix: [],
@@ -208,6 +210,7 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
                 ioSample: '$ node export-cli.js --input sample.json\nid,name\n1,Alice',
                 artifactPaths: [
                   'csv-preview.png',
+                  'symlink-escape.png',
                   outsidePngPath,
                   '../../../config.jsonc',
                 ],

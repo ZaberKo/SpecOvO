@@ -29,25 +29,32 @@ function resolveVerifiedScreenshots(
   if (!artifactPaths || artifactPaths.length === 0 || !artifactsDirPath) {
     return undefined;
   }
-  const resolvedRoot = path.resolve(artifactsDirPath);
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(path.resolve(artifactsDirPath));
+  } catch {
+    return undefined;
+  }
   const screenshots: Gate2ScreenshotInput[] = [];
   for (const rawCandidate of artifactPaths) {
     const candidate = path.isAbsolute(rawCandidate)
       ? rawCandidate
-      : path.join(resolvedRoot, rawCandidate);
+      : path.join(realRoot, rawCandidate);
     try {
-      const safePath = assertWithinDirectoryBoundary(resolvedRoot, candidate);
-      const ext = path.extname(safePath).toLowerCase();
+      const lexicalSafe = assertWithinDirectoryBoundary(realRoot, candidate);
+      const lstat = fs.lstatSync(lexicalSafe);
+      if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.size <= 0) {
+        continue;
+      }
+      const realSafe = assertWithinDirectoryBoundary(realRoot, fs.realpathSync(lexicalSafe));
+      const ext = path.extname(realSafe).toLowerCase();
       if (!SCREENSHOT_EXTENSIONS.has(ext)) {
         continue;
       }
-      const stat = fs.statSync(safePath);
-      if (stat.isFile() && stat.size > 0) {
-        screenshots.push({
-          filePath: safePath,
-          caption: `${scenarioLabel} (${path.basename(safePath)})`,
-        });
-      }
+      screenshots.push({
+        filePath: realSafe,
+        caption: `${scenarioLabel} (${path.basename(realSafe)})`,
+      });
     } catch {
       // Reject any out-of-boundary, symlinked, or missing artifact path (fail-closed).
     }

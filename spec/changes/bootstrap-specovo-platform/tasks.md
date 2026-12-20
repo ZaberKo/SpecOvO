@@ -1,6 +1,6 @@
 # Implementation Tasks: Bootstrap SpecOvO Platform
 
-> **Dependency Graph**: `Phase 1 (Storage & Schemas)` -> `{Phase 2 (Git Worktrees & bwrap Sandbox), Phase 3 (Feishu Gateway, Cards & Folded Docs)}` -> `Phase 4 (Pi Durable Agents & CLI Slots)` -> `Phase 5 (End-to-End Gates, Revisions & Onboarding)` -> `Phase 6 (3-Tier Bitable Sync & Dual-Lock Permissions)` -> `Phase 7 (Daemon CLI & E2E Verification)`.
+> **Dependency Graph**: `Phase 1 (Storage & Schemas)` -> `{Phase 2 (Git Worktrees & bwrap Sandbox), Phase 3 (Feishu Gateway, Cards & Folded Docs)}` -> `Phase 4 (Pi Durable Agents & CLI Slots)` -> `Phase 5 (End-to-End Gates, Revisions & Onboarding)` -> `Phase 6 (3-Tier Bitable Sync & Dual-Lock Permissions)` -> `Phase 7 (Daemon CLI & E2E Verification)` -> `Phase 8 (Live-Feishu Auto-Submission, spec-bootstrap & spec-verify Proofs)`.
 
 ## Phase 1: Project Scaffold, `.jsonc` Engine & 3-Tier Local State Store (`storage/config-and-state.md`)
 

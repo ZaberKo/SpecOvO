@@ -605,7 +605,19 @@ export class ThreadOrchestratorManager {
               ],
             };
           }
-          const targetSlug = (parsedArgs.slug?.trim() || active.currentChangeSlug || '').trim();
+          const activeSlug = (active.currentChangeSlug || '').trim();
+          const requestedSlug = (parsedArgs.slug?.trim() || '').trim();
+          if (activeSlug && requestedSlug && requestedSlug !== activeSlug) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: `Gate-1 submission blocked: requested slug "${requestedSlug}" does not match this thread's active change slug "${activeSlug}". Write the change package under spec/changes/${activeSlug}/ and call submit_gate1_review again.`,
+                },
+              ],
+            };
+          }
+          const targetSlug = activeSlug || requestedSlug;
           const specWorktree = active.currentSpecWorktreePath;
           if (!targetSlug || !specWorktree) {
             return {

@@ -136,8 +136,8 @@ function parseProposalCapabilities(proposalMarkdown: string): {
 }
 
 /**
- * Computes the SHA-256 hex digest of `<specWorktree>/spec/changes/<slug>/proposal.md`
- * (or `undefined` when `proposal.md` is absent) to detect whether a turn created/edited it.
+ * Computes a combined SHA-256 hex digest across `<specWorktree>/spec/changes/<slug>/{proposal.md, specs/**, tasks.md}`
+ * (or `undefined` when `proposal.md` is absent) to detect whether a turn authored or revised any change-package artifact.
  */
 export async function readProposalDigest(
   specWorktreePath: string,
@@ -147,11 +147,27 @@ export async function readProposalDigest(
   const specRoot = path.join(path.resolve(specWorktreePath), 'spec');
   const changesDir = path.join(specRoot, 'changes');
   const changeDir = assertWithinDirectoryBoundary(changesDir, path.join(changesDir, safeSlug));
-  const content = await readTextIfPresent(path.join(changeDir, 'proposal.md'));
-  if (content === undefined) {
+  const proposal = await readTextIfPresent(path.join(changeDir, 'proposal.md'));
+  if (proposal === undefined) {
     return undefined;
   }
-  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+  const hash = crypto.createHash('sha256');
+  hash.update('proposal.md\0', 'utf8');
+  hash.update(proposal, 'utf8');
+  const tasks = await readTextIfPresent(path.join(changeDir, 'tasks.md'));
+  if (tasks !== undefined) {
+    hash.update('\0tasks.md\0', 'utf8');
+    hash.update(tasks, 'utf8');
+  }
+  const specsDir = path.join(changeDir, 'specs');
+  for (const relSpec of await listRelativeMarkdownFiles(specsDir)) {
+    const specBody = await readTextIfPresent(path.join(specsDir, ...relSpec.split('/')));
+    if (specBody !== undefined) {
+      hash.update(`\0specs/${relSpec}\0`, 'utf8');
+      hash.update(specBody, 'utf8');
+    }
+  }
+  return hash.digest('hex');
 }
 
 /**

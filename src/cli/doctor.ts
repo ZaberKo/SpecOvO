@@ -543,7 +543,11 @@ async function checkOrchestratorSecret(
       message: present
         ? `Environment variable ${envVar} is set`
         : `Environment variable ${envVar} (orchestrator.apiKeyEnvVar) is not set`,
-      ...(present ? {} : { hint: `Export ${envVar} in the service environment before \`specovo start\`.` }),
+      ...(present
+        ? {}
+        : {
+            hint: `Export ${envVar} in the service environment before \`specovo start\` (or omit orchestrator.apiKeyEnvVar in config.jsonc to use ambient provider env vars / ~/.pi/agent/auth.json).`,
+          }),
     });
     return;
   }
