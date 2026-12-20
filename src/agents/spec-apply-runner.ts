@@ -21,6 +21,7 @@ import {
 import { Type, type Static } from 'typebox';
 import { Value } from 'typebox/value';
 import { BwrapSandbox, getRefSha, isGitRepository, runGit } from '../execution/index.js';
+import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
 import {
   TaskHerdrSessionController,
   type HerdrAgentStatus,
@@ -659,6 +660,10 @@ export async function startSpecApplySubagent(
         path.join(resolvedHome, 'skills'),
       );
     }
+    emitCuratedSkillsSync({
+      homeDir: resolvedHome,
+      skillsDir: resolvedSkillsDir,
+    });
   }
 
   const abortController = new AbortController();
@@ -881,6 +886,7 @@ export async function startSpecApplySubagent(
               specWorktreePath: options.specWorktreePath,
               codeWorktreePath: options.codeWorktreePath,
               ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+              ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
               reworkRound: round,
               gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
               retryGuidance: round === 1 ? options.retryGuidance : undefined,
@@ -890,6 +896,7 @@ export async function startSpecApplySubagent(
               specWorktreePath: options.specWorktreePath,
               codeWorktreePath: options.codeWorktreePath,
               ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+              ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
               round,
             }));
 
@@ -1394,6 +1401,7 @@ export async function startSpecApplySubagent(
         specWorktreePath: options.specWorktreePath,
         codeWorktreePath: options.codeWorktreePath,
         ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+        ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
         reworkRound: round,
         priorMustFix,
         gate2BugfixRemark: round === 1 ? options.gate2BugfixRemark : undefined,
@@ -1511,6 +1519,7 @@ export async function startSpecApplySubagent(
         specWorktreePath: options.specWorktreePath,
         codeWorktreePath: options.codeWorktreePath,
         ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
+        ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
         round,
       });
 

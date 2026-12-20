@@ -11,6 +11,10 @@ import {
   type ChatLogSearchResult,
 } from './chat-log.js';
 import {
+  emitCuratedSkills,
+  emitCuratedSkillsSync,
+} from './curated-skills.js';
+import {
   SchemaValidationError,
   UnknownPresetError,
 } from './errors.js';
@@ -189,6 +193,7 @@ export class SpecovoStore {
     fs.mkdirSync(this.paths.projectsDir, { recursive: true, mode: 0o700 });
 
     emitJsonSchemasSync(this.paths);
+    emitCuratedSkillsSync(this.paths);
 
     if (!fs.existsSync(this.paths.configPath)) {
       const seed = initialConfig ?? createDefaultGlobalConfig();
@@ -214,6 +219,7 @@ export class SpecovoStore {
     await fsp.mkdir(this.paths.projectsDir, { recursive: true, mode: 0o700 });
 
     await emitJsonSchemas(this.paths);
+    await emitCuratedSkills(this.paths);
 
     if (!fs.existsSync(this.paths.configPath)) {
       const seed = initialConfig ?? createDefaultGlobalConfig();
@@ -435,7 +441,7 @@ export class SpecovoStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Tier 3: Per-Task State (`projects/<project-id>/tasks/<slug>.jsonc`)
+  // Tier 3: Per-Task State (`projects/<project-id>/state/<slug>.jsonc`)
   // ---------------------------------------------------------------------------
 
   public readTaskState(projectId: string, slug: string): TaskState {

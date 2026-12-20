@@ -284,6 +284,7 @@ export interface BuildCoderCliPromptOptions {
   readonly specWorktreePath: string;
   readonly codeWorktreePath: string;
   readonly artifactsDirPath?: string;
+  readonly skillsDirPath?: string;
   readonly reworkRound: number;
   readonly priorMustFix?: readonly ReviewerFinding[];
   readonly gate2BugfixRemark?: string;
@@ -293,7 +294,8 @@ export interface BuildCoderCliPromptOptions {
 /**
  * Builds the prompt passed directly to the external `Coder` CLI (`codex`, `claude`, `agy`),
  * pointing it to the full active `Spec worktree` while explicitly excluding `changes/archive/`
- * and enforcing the post-Gate-1 `Spec` / `CONSTITUTION.md` lock and behavioral proof discipline.
+ * and enforcing the post-Gate-1 `Spec` / `CONSTITUTION.md` lock, curated skills, and cohesive
+ * multi-commit checkpoint discipline.
  */
 export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string {
   const activeSpecRoot = options.specWorktreePath;
@@ -305,18 +307,25 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
     `- Read baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\`.`,
     `- Overlay active change package \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
     `- Do NOT read or touch \`${activeSpecRoot}/changes/archive/\` (historical archives are excluded from active spec context).`,
-    '## Post-Gate-1 Immutability Lock',
+    '## Post-Gate-1 Immutability Lock & Out-of-Spec Escalation',
     `- Keep \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, \`${activeSpecRoot}/specs/**\`, \`${activeChangeDir}/proposal.md\`, and \`${activeChangeDir}/specs/**\` strictly READ-ONLY.`,
     `- Only \`${activeChangeDir}/tasks.md\` checkboxes (\`- [ ]\` -> \`- [x]\`) may be updated in the Spec worktree as each task passes real behavioral verification.`,
-    '## Build, Behavioral Proof & Diff-Hygiene Discipline',
-    '- For bug fixes, reproduce the discriminating broken symptom first (via a minimal failing behavioral test or real command) before authoring the fix.',
+    '- If you hit a genuine business/environment ambiguity not covered by the approved Spec, pause and state the exact question clearly so `Execution Subagent` can relay it to the Feishu thread via `ask_bot` — never guess or silently modify Spec rules.',
+    '## Curated Platform Skills, Project `verify-<app>` & Cohesive Multi-Commit Discipline',
+    ...(options.skillsDirPath
+      ? [
+          `- Curated platform skills are mounted read-only under \`${options.skillsDirPath}\`: \`create-verification-skill\` & \`maintain-verification-skill\` (keep the target repository's committed \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\` synchronized with surface changes), \`tdd\` (strictly reserved ONLY for localized bug fixes or small tweaks on mature codebases with fast existing test harnesses — NEVER enforce TDD on 0-to-1 greenfield feature builds), \`fix-root-causes-and-clean\`, \`blast-radius\`, \`benchmark-checklist\`, and \`spec-verify\`.`,
+        ]
+      : [
+          '- Scope `tdd` strictly to localized bug fixes or small tweaks on mature codebases with cheap existing test harnesses (never enforce TDD on 0-to-1 greenfield builds), and keep any committed `<skills>/verify-<app>/` inside the target repository synchronized with approved surface changes.',
+        ]),
     '- Test observable caller/user behavior (never brittle private helpers or tautological mocks), bind any local test server strictly to `127.0.0.1` with disposable `/tmp` state, and verify the real surface (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`) before checking off `- [x]` in `tasks.md`.',
     ...(options.artifactsDirPath
       ? [
-          `- Never commit captures, logs, or screenshots into \`${options.codeWorktreePath}\`; write any surviving proof artifacts only under \`${options.artifactsDirPath}\`.`,
+          `- Keep ephemeral scratch probes strictly under \`/tmp\` and write any surviving proof screenshots/captures only under \`${options.artifactsDirPath}\` — never commit captures or logs into \`${options.codeWorktreePath}\`.`,
         ]
       : []),
-    '- Clean the diff before committing: remove narrating slop comments, dead compatibility guards, and debug leftovers.',
+    `- **Cohesive Multi-Commit Checkpoint Discipline**: Organize work into multiple cohesive verified Git commits at natural checkpoints (\`${options.changeSlug}: <checkpoint summary>\`) rather than one giant end-of-run commit, clean narrating slop comments and dead fallback code before committing, update matching \`${activeChangeDir}/tasks.md\` \`- [x]\` checkboxes as checkpoints pass, and leave \`git status\` 100% clean before handing off to \`Reviewer\`.`,
     '- Record any unconstrained coding-time edge-case assumption (such as default timeouts or retry intervals not explicitly stated in the approved Spec) clearly in your final summary under `Implicit Decisions:` so Gate-2 pre-review surfaces it.',
   ];
 
@@ -354,6 +363,7 @@ export interface BuildReviewerCliPromptOptions {
   readonly specWorktreePath: string;
   readonly codeWorktreePath: string;
   readonly artifactsDirPath?: string;
+  readonly skillsDirPath?: string;
   readonly round: number;
 }
 
@@ -365,8 +375,11 @@ export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): 
   const activeSpecRoot = options.specWorktreePath;
   const activeChangeDir = `${activeSpecRoot}/changes/${options.changeSlug}`;
   const artifactsLine = options.artifactsDirPath
-    ? `- Surviving proof artifact directory (outside Git trees): \`${options.artifactsDirPath}\``
+    ? `- Surviving proof artifact directory (outside Git trees): \`${options.artifactsDirPath}\` (ephemeral scratch probes stay strictly under \`/tmp\`)`
     : '- Keep temporary probe scripts strictly under `/tmp`.';
+  const skillsLine = options.skillsDirPath
+    ? `- Curated verification skills directory (read-only): \`${options.skillsDirPath}\` (\`spec-verify\`, \`blast-radius\`, \`benchmark-checklist\`) plus any committed project-local \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\` inside \`${options.codeWorktreePath}\`.`
+    : `- Discover and execute any committed project-local \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\` inside \`${options.codeWorktreePath}\`.`;
 
   return [
     `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}, \`spec-verify\` protocol).`,
@@ -374,9 +387,10 @@ export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): 
     `- Code worktree under verification: \`${options.codeWorktreePath}\``,
     `- Full active Spec (excluding \`${activeSpecRoot}/changes/archive/\`): baseline \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` overlaid with \`${activeChangeDir}/proposal.md\`, \`${activeChangeDir}/specs/**\`, and \`${activeChangeDir}/tasks.md\`.`,
     artifactsLine,
+    skillsLine,
     '## Strict Non-Mutation & 5-Rule `spec-verify` Protocol',
-    '1. **Non-Mutation & Ledger Integrity**: Do NOT edit, stage, or commit any files in the Code worktree or Spec worktree; keep temporary probes under `/tmp`. Verify all `tasks.md` items are `- [x]`, zero `Out of Scope` creep or unapproved dependencies exist, and baseline `REMOVED` behaviors are genuinely gone while `RENAMED` behaviors hold.',
-    `2. **Surface-Matched Live Proof (\`Launch -> Doctor -> Drive -> Evidence -> Cleanup\`)**: "It compiles" or mocked tests are not proof. Bind any local server strictly to \`127.0.0.1\` with disposable \`/tmp\` state, health-check (\`Doctor\`) before driving, exercise the real changed CLI/API/storage/UI surface (verifying persisted mutations through a second read path), kill only child processes spawned by this run, and save any screenshots or proof captures under ${options.artifactsDirPath ? `\`${options.artifactsDirPath}\` (confirming they survive cleanup)` : '`/tmp`'}.`,
+    '1. **Non-Mutation & Ledger Integrity**: Do NOT edit, stage, or commit any files in the Code worktree or Spec worktree; keep temporary probes under `/tmp` and confirm `git status` is clean. Verify all `tasks.md` items are `- [x]`, zero `Out of Scope` creep or unapproved dependencies exist, and baseline `REMOVED` behaviors are genuinely gone while `RENAMED` behaviors hold.',
+    `2. **Surface-Matched Live Proof (\`Launch -> Doctor -> Drive -> Evidence -> Cleanup\`) & Run-Proven Findings**: "It compiles" or mocked tests are not proof, and unexecuted speculative nitpicks from passive diff reading are forbidden — every code-defect \`Must Fix\` MUST cite an executed failing command/probe output. Bind any local server strictly to \`127.0.0.1\` with disposable \`/tmp\` state, health-check (\`Doctor\`) before driving, exercise the real changed CLI/API/storage/UI surface (verifying persisted mutations through a second read path), kill only child PIDs spawned by this run, and save any Gate-2 screenshots or proof captures under ${options.artifactsDirPath ? `\`${options.artifactsDirPath}\` (confirming they survive cleanup)` : '`/tmp`'}.`,
     '3. **Two-Edit Behavioral Test & Anti-Slop Audit**: Reject tautological or over-mocked tests that stay green if observable behavior breaks, flag brittle tests pinned to private internals, and flag swallowed errors, resource leaks, narrating slop comments, or dead guards.',
     '4. **Executable Blast-Radius Proof**: Identify the core cross-caller/wire-format/state-ordering safety invariant beyond `grep` and prove it by executing real code (`proofLevel`: `"live_app"` | `"executed_code"` | `"trace_walkthrough"` | `"unproven"`).',
     '5. **Honest Boundary & Decision Accounting**: Report unreachable external systems as `notVerifiedBoundaries` (`"<attempted check>: <unmet prerequisite>"`) — never fake passes with mocks — and list coding-time defaults not stated in the approved Spec under `implicitDecisions`.',

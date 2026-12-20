@@ -10,6 +10,7 @@ import {
   resolveShortTaskRuntimeSocketDir,
 } from '../execution/bwrap-sandbox.js';
 import type { ExecutionProjectConfig, ExecutionTaskState } from '../execution/types.js';
+import { emitCuratedSkills } from '../storage/curated-skills.js';
 import { buildHerdrCliLaunchSpec, type HerdrCliLaunchSpec } from './slots.js';
 import {
   AgentRuntimeError,
@@ -460,7 +461,10 @@ export class TaskHerdrSessionController {
     await fs.mkdir(path.join(this.runtimeDir, 'dat'), { recursive: true });
     await fs.mkdir(path.join(this.runtimeDir, 'st'), { recursive: true });
     await fs.mkdir(this.artifactsDirPath, { recursive: true });
-    await fs.mkdir(this.skillsDirPath, { recursive: true });
+    await emitCuratedSkills({
+      homeDir: this.specovoHome,
+      skillsDir: this.skillsDirPath,
+    });
     const hostShellWrapper = path.join(this.runtimeDir, 'shell.sh');
     const shortShellWrapper = path.join(this.shortRuntimeDir, 'shell.sh');
     await fs.writeFile(

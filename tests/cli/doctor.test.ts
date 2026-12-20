@@ -54,6 +54,7 @@ describe('specovo doctor', () => {
       'home.directory',
       'config.global',
       'config.schemas',
+      'config.skills',
       'secrets.orchestrator',
       `config.project.${PROJECT_ID}`,
       `secrets.feishu.${PROJECT_ID}`,

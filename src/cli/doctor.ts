@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isHostNamespaceSeccompBlocked } from '../execution/bwrap-sandbox.js';
 import { validateBashBinary, validateBranchRefName, validateBwrapBinary } from '../execution/security.js';
+import {
+  CURATED_SKILL_NAMES,
+  resolveCuratedSkillFilePath,
+} from '../storage/curated-skills.js';
 import { assertSafeIdentifier, resolveSpecovoHome } from '../storage/paths.js';
 import {
   resolveSlotsFromConfigs,
@@ -553,6 +557,26 @@ function checkSchemaFiles(store: SpecovoStore, out: CheckCollector): void {
   });
 }
 
+function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
+  const missing = CURATED_SKILL_NAMES.filter(
+    (skillName) => !fs.existsSync(resolveCuratedSkillFilePath(store.paths, skillName)),
+  );
+  out.add({
+    id: 'config.skills',
+    category: 'config',
+    title: 'Curated verification & coding skills (skills/*/SKILL.md)',
+    status: missing.length === 0 ? 'pass' : 'warn',
+    message:
+      missing.length === 0
+        ? `All ${CURATED_SKILL_NAMES.length} curated platform skills are staged under skills/`
+        : `Missing curated skills: ${missing.join(', ')}`,
+    details: { skills: CURATED_SKILL_NAMES },
+    ...(missing.length === 0
+      ? {}
+      : { hint: 'Curated skills are synced automatically by `specovo start`.' }),
+  });
+}
+
 async function checkOrchestratorSecret(
   store: SpecovoStore,
   config: GlobalConfig,
@@ -1010,6 +1034,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     const store = new SpecovoStore({ homeDir: specovoHome, env });
     globalConfig = checkGlobalConfig(store, out);
     checkSchemaFiles(store, out);
+    checkCuratedSkills(store, out);
     if (globalConfig) {
       await checkOrchestratorSecret(store, globalConfig, env, options.piAuthPath, out);
     }
