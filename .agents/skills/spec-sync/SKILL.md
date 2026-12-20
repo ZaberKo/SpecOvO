@@ -4,8 +4,8 @@ description: >-
   Finalize an accepted change by merging spec/changes/<change-slug>/ deltas into
   spec/specs/, spec/OVERVIEW.md, and spec/CONSTITUTION.md, then archiving the
   change folder. Use ONLY when the user explicitly accepts or signs off on
-  completed implementation work, approves a completed spec-bootstrap baseline
-  package, or approves a zero-code global overview/constitution proposal.
+  completed implementation work, or approves a zero-code spec/constitution
+  proposal (such as Day-0 foundation or spec-bootstrap baseline capture).
 ---
 
 # Spec Sync
@@ -16,16 +16,16 @@ Atomically update the **Spec-as-Source** main ledger (`spec/OVERVIEW.md`, `spec/
 
 ### 1. Stateless Selection & Pre-Sync Checks
 
-1. **Select the change**: If not explicitly named, inspect active directories under `spec/changes/` (excluding `archive/`), auto-selecting if only one exists or asking if ambiguous. Confirm the user has explicitly accepted the change (after `spec-apply` completion, upon approving a completed `spec-bootstrap` baseline package, or upon approving a zero-code global proposal; never auto-chain into `spec-sync` without a user turn).
+1. **Select the change**: If not explicitly named, inspect active planned directories under `spec/changes/` (containing `proposal.md`, excluding `archive/` and any parked `grill.md`-only drafts), auto-selecting if only one exists or asking if ambiguous. Confirm the user has explicitly accepted the change (after `spec-apply` completion, or upon approving a zero-code spec-only proposal; never auto-chain into `spec-sync` without a user turn).
 2. **Verify disk readiness**:
-   - Confirm `proposal.md` `Affected Capabilities` matches `changes/<slug>/specs/**` 1:1.
+   - Confirm `proposal.md` `Affected Capabilities` matches `spec/changes/<change-slug>/specs/**` 1:1.
    - **Code-bearing change (`tasks.md` exists)**: If any `- [ ]` item remains unchecked, do not sync — read and follow [../spec-apply/SKILL.md](../spec-apply/SKILL.md) first. Otherwise confirm `tasks.md` contains `>= 1` `- [x]` items and **zero** `- [ ]` items.
-   - **Zero-code global change (`tasks.md` omitted)**: Confirm `Affected Capabilities` is `None`, `proposal.md` contains `## Global Updates`, and zero uncommitted production source edits are sitting dirty.
+   - **Zero-code spec-only change (`tasks.md` omitted)**: Confirm `proposal.md` contains `## Global Updates` and/or `spec/changes/<change-slug>/specs/**` deltas, and zero uncommitted source edits are sitting dirty.
    - Compute the archive destination `spec/changes/archive/<target-name>` (use `<change-slug>` as-is if already prefixed with `YYYY-MM-DD-`, otherwise `<YYYY-MM-DD>-<change-slug>`). If that destination directory already exists, append `-2` (or `-3`, etc.) so `git mv` / `mv` never silently nests directories.
 
 ### 2. Idempotent 1:1 Sync into `spec/specs/`
 
-If `proposal.md` declares `Affected Capabilities: None` (and `changes/<slug>/specs/` has zero files), skip Step 2. Otherwise, for every delta file at `spec/changes/<change-slug>/specs/<domain>/<capability>.md`, compare against `spec/specs/<domain>/<capability>.md` and merge idempotently in American English:
+If `proposal.md` declares `Affected Capabilities: None` (and `spec/changes/<change-slug>/specs/` has zero files), skip Step 2. Otherwise, for every delta file at `spec/changes/<change-slug>/specs/<domain>/<capability>.md`, compare against `spec/specs/<domain>/<capability>.md` and merge idempotently in American English:
 
 - **New capability (living file does not exist yet)**: Create `spec/specs/<domain>/<capability>.md` as a clean, present-tense specification (strip any delta-only labels so it reads as the authoritative current specification).
 - **Modified capability (living file exists)**: Read the living file in full, compare against the delta, and apply any not-yet-synced updates to `## Purpose & Scope`, `## Concepts & State`, `## UX & Taste Constraints`, and `ADDED`, `MODIFIED`, or `REMOVED` `### <Requirement Name>` blocks (honoring `Replaces:` renames) while preserving untouched rules and scenarios verbatim. Leave zero changelog clutter inside living specs.
@@ -37,7 +37,7 @@ If `proposal.md` declares `Affected Capabilities: None` (and `changes/<slug>/spe
 1. **Apply `## Global Updates` (when present in `proposal.md`)**:
    - Idempotently merge accepted updates into [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) (`## 1. Mission & Positioning`, `## 2. Glossary` — replacing `(Pending foundational setup)` placeholders and updating `> Status:` on initial bootstrap) and/or [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) (`## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, `## 3. Conventions & Taste`).
 2. **Update `## 3. Capability Map` in [spec/OVERVIEW.md](../../../spec/OVERVIEW.md)**:
-   - Whenever `specs/**` introduced, retired, or reshaped capabilities, replace `(No accepted capabilities yet)` on first capability sync and add, rename, or remove capability links and one-line summaries so `Capability Map` matches `spec/specs/**`.
+   - Whenever `spec/changes/<change-slug>/specs/**` introduced, retired, or reshaped capabilities, replace `(No accepted capabilities yet)` on first capability sync and add, rename, or remove capability links and one-line summaries so `Capability Map` matches `spec/specs/**`.
 
 ### 4. Non-Destructive Archive & Commit
 
