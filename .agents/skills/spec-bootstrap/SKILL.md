@@ -62,7 +62,7 @@ Inspect the repository silently first (using parallel read-only subagents for la
    - `## Settled Decisions` (prefixing `OVERVIEW.md` / `CONSTITUTION.md` rules with `[GLOBAL]`)
    - `## Open Frontier` (remaining open governance/domain questions — remove items as answered)
 
-Once `## Open Frontier` is empty, present a concise bulleted recap of settled baseline decisions in the user's conversation language and ask for confirmation to compile the baseline package (or proceed immediately when the user explicitly confirmed).
+Once `## Open Frontier` is empty, stage and create one clean English Git commit for `spec/grill.md`, present a concise bulleted recap of settled baseline decisions in the user's conversation language, and ask for confirmation to compile the baseline package (or proceed immediately when the user explicitly confirmed).
 
 ### 3. Compile Baseline Package (`spec/changes/initialize-baseline-spec/`)
 
@@ -85,4 +85,5 @@ Once confirmed, compile 100% of the census and settled decisions into `spec/chan
 ## Completion Criterion
 
 1. Verify `Affected Capabilities` matches `spec/changes/initialize-baseline-spec/specs/**` 1:1, `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and application code remain untouched, and every `[AI-Assumption]` is explicitly labeled.
-2. In SpecOvO runtime threads, invoke `submit_gate1_review` immediately to trigger the independent Gate-1 pre-approval auditor (`🟡` checkboxes for `Global Updates` and `[AI-Assumption]` items), folded Feishu Cloud Doc, and Maintainer DM approval cards. In interactive local CLI sessions, share clickable file links + a 3 to 5 line summary (calling out `Global Updates` and any `[AI-Assumption]` items) and **stop for explicit user acceptance** before running [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
+2. Stage `spec/changes/initialize-baseline-spec/` (and any moved `spec/grill.md`) and create **one clean English Git commit** recording the baseline spec package.
+3. In SpecOvO runtime threads, invoke `submit_gate1_review` immediately to trigger the independent Gate-1 pre-approval auditor (`🟡` checkboxes for `Global Updates` and `[AI-Assumption]` items), folded Feishu Cloud Doc, and Maintainer DM approval cards. In interactive local CLI sessions, share clickable file links + a 3 to 5 line summary (calling out `Global Updates` and any `[AI-Assumption]` items) and **stop for explicit user acceptance** before running [../spec-sync/SKILL.md](../spec-sync/SKILL.md).

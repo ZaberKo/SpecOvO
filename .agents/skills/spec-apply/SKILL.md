@@ -33,11 +33,11 @@ Implement an approved `spec/changes/<change-slug>/` package against baseline `sp
 
 ### 2. Execute `tasks.md` Checkpoints
 
-Loop through pending `- [ ]` tasks in `tasks.md` in order (when `0` `- [ ]` tasks remain out of `>= 1` `- [x]` items, proceed directly to Step 3):
+Work through pending `- [ ]` tasks in `tasks.md` in order (when `0` `- [ ]` tasks remain out of `>= 1` `- [x]` items and `git status` is clean, proceed directly to Step 3):
 
-1. **Implement & Verify**: Implement the task and write/update automated tests or checks covering its required behavior (implementation-first or test-first as appropriate for the task).
+1. **Implement & Verify**: Implement the work and write/update automated tests or checks covering its required behavior (implementation-first or test-first as appropriate).
 2. **Run Checks**: Run the relevant tests, typecheck, and linter to confirm passing status.
-3. **Checkbox & Commit Discipline**: Mark a task `- [x]` in `tasks.md` **ONLY** when its implementation and verification pass — never for partial or deferred work. Create a clean atomic Git commit after each completed task (`<change-slug>: <task summary>`) so any future stateless session resumes from a clean checkpoint.
+3. **Checkbox & Multi-Commit Discipline**: Mark a task `- [x]` in `tasks.md` **ONLY** when its implementation and verification pass — never for partial or deferred work. Organize `spec-apply` into **multiple cohesive Git commits at natural, verified checkpoints** (rather than one giant end-of-run commit or rigid micro-commits for trivial sub-steps): group tightly coupled small tasks when appropriate, give substantial tasks, mid-flight spec revisions, and post-verification fixes their own dedicated commits, and always stage the matching `tasks.md` `- [x]` updates in the same passing commit (`<change-slug>: <checkpoint summary>`) so disk checkboxes and Git history stay aligned for stateless handoffs. Ensure `git status` is clean before launching Step 3.
 
 ### 3. Independent Subagent Verification (`spec-verify`)
 

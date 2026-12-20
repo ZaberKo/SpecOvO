@@ -48,9 +48,10 @@ Maintain an exact **1:1 set match** between paths listed in `Affected Capabiliti
 - **For changes touching code, tests, or tooling**: Required. Break the work into ordered `- [ ]` checkboxes (`- [ ] 1.1 ...`) representing clear incremental implementation and verification steps so any stateless session can track progress cleanly from disk.
 - **For zero-code global updates** (`Affected Capabilities: None` and `## Global Updates` present with zero repository code changes, such as standalone Day-0 foundation setup): Omit `tasks.md` so plan approval routes straight to syncing `OVERVIEW.md`/`CONSTITUTION.md`.
 
-### 3. Self-Check Before Handoff
+### 3. Self-Check & Commit Before Handoff
 
-Verify on disk that: (a) `spec/grill.md` was moved into `spec/changes/<change-slug>/grill.md` (unless holding remaining split scope) and only `proposal.md`, `specs/**`, optional `tasks.md`, and optional `grill.md` exist in the change folder; (b) `Affected Capabilities` matches `specs/**` 1:1; (c) every settled decision in `grill.md` is compiled into `proposal.md` or `specs/**`; (d) `tasks.md` contains `>= 1` `- [ ]` items (or is omitted solely for a zero-code global update); and (e) all prose uses American English.
+1. Verify on disk that: (a) `spec/grill.md` was moved into `spec/changes/<change-slug>/grill.md` (unless holding remaining split scope) and only `proposal.md`, `specs/**`, optional `tasks.md`, and optional `grill.md` exist in the change folder; (b) `Affected Capabilities` matches `specs/**` 1:1; (c) every settled decision in `grill.md` is compiled into `proposal.md` or `specs/**`; (d) `tasks.md` contains `>= 1` `- [ ]` items (or is omitted solely for a zero-code global update); and (e) all prose uses American English.
+2. **Create a phase-end Git commit**: Stage only the planning artifacts (`spec/changes/<change-slug>/` and any moved/updated `spec/grill.md`) and create **one clean English Git commit** (e.g., `plan(<change-slug>): draft change package` or `plan(<change-slug>): revise change package`) so the approved plan baseline is cleanly separated in Git history from subsequent `spec-apply` code commits.
 
 ## Completion Criterion
 

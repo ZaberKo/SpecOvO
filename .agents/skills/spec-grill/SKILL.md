@@ -53,7 +53,7 @@ Inspect the repository silently before asking anything. Never ask the user to su
 
 ### 4. Persist Every Answer Immediately to `spec/grill.md` (Anti-Compression Memory)
 
-Long interviews get compacted or split across stateless sessions, and scope is not yet firm enough to pick a `<change-slug>`. **Upon asking the first question and after EVERY user answer, write the updated interview state to `spec/grill.md` in American English before asking the next question**:
+Long interviews get compacted or split across stateless sessions, and scope is not yet firm enough to pick a `<change-slug>`. **Upon asking the first question and after EVERY user answer, write the updated interview state to `spec/grill.md` in American English before asking the next question** (save to disk only during active Q&A turns — wait until the interview concludes to create a single Git commit):
 
 1. `## Seed Intent` (1 to 2 sentences capturing the goal)
 2. `## Settled Decisions` (append each confirmed decision cleanly as it is answered; update an entry if the user pivots; prefix decisions that initialize or amend `OVERVIEW.md` or `CONSTITUTION.md` with `[GLOBAL]` so planning compiles them into `proposal.md` `## Global Updates`)
@@ -63,5 +63,5 @@ Long interviews get compacted or split across stateless sessions, and scope is n
 
 Once `## Open Frontier` in `spec/grill.md` is empty:
 
-1. **Dropped or Already-Satisfied Idea**: If no `spec/grill.md` was created, stop cleanly with zero files written; if `spec/grill.md` exists and the user drops the idea, record `Status: Dropped (<reason>)` in `spec/grill.md` and move it to `spec/changes/archive/<YYYY-MM-DD>-<topic-slug>-dropped/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
-2. **Converged Scope**: Ensure the final answer is saved in `spec/grill.md`, present a tight bulleted recap of settled decisions in the user's conversation language (calling out any `[GLOBAL]` updates for `OVERVIEW.md` or `CONSTITUTION.md`), and ask the user to confirm so you can generate the change plan. Wait for confirmation in a new turn.
+1. **Dropped or Already-Satisfied Idea**: If no `spec/grill.md` was created, stop cleanly with zero files written; if `spec/grill.md` exists and the user drops the idea, record `Status: Dropped (<reason>)` in `spec/grill.md`, move it to `spec/changes/archive/<YYYY-MM-DD>-<topic-slug>-dropped/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`), and stage + commit only that archived record in English.
+2. **Converged Scope**: Ensure the final answer is saved in `spec/grill.md`, stage `spec/grill.md` alone and create **one clean English Git commit** recording the converged interview checkpoint, then present a tight bulleted recap of settled decisions in the user's conversation language (calling out any `[GLOBAL]` updates for `OVERVIEW.md` or `CONSTITUTION.md`) and ask the user to confirm so you can generate the change plan. Wait for confirmation in a new turn.
