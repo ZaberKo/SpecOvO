@@ -4,6 +4,10 @@
   "private": true,
   "description": "Feishu-native Spec-as-Source software factory",
   "type": "module",
+  "files": [
+    "dist",
+    "skills"
+  ],
   "bin": {
     "specovo": "./dist/cli/bin.js"
   },

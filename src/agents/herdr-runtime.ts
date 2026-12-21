@@ -323,7 +323,7 @@ export class TaskHerdrSessionController {
     );
     this.skillsDirPath = assertWithinDirectoryBoundary(
       this.specovoHome,
-      options.skillsDirPath ?? path.join(this.specovoHome, 'skills'),
+      options.skillsDirPath ?? path.join(this.specovoHome, 'skills', 'cli'),
     );
     this.shortRuntimeDir = resolveShortTaskRuntimeSocketDir(this.runtimeDir);
     this.socketPath = path.join(this.shortRuntimeDir, 'h.sock');
@@ -466,7 +466,7 @@ export class TaskHerdrSessionController {
     await fs.mkdir(this.artifactsDirPath, { recursive: true });
     await emitCuratedSkills({
       homeDir: this.specovoHome,
-      skillsDir: this.skillsDirPath,
+      skillsDir: path.join(this.specovoHome, 'skills'),
     });
     const hostShellWrapper = path.join(this.runtimeDir, 'shell.sh');
     const shortShellWrapper = path.join(this.shortRuntimeDir, 'shell.sh');

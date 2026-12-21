@@ -287,7 +287,7 @@ export function buildHerdrCliLaunchSpec(
     }
     assertWithinDirectoryBoundary(projectWorktreesRoot, resolvedArtifactsDir);
     if (!resolvedSkillsDir) {
-      resolvedSkillsDir = path.join(resolvedHome, 'skills');
+      resolvedSkillsDir = path.join(resolvedHome, 'skills', 'cli');
     }
     assertWithinDirectoryBoundary(resolvedHome, resolvedSkillsDir);
   }

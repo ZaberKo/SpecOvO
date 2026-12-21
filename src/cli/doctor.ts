@@ -3,8 +3,8 @@ import path from 'node:path';
 import { isHostNamespaceSeccompBlocked } from '../execution/bwrap-sandbox.js';
 import { validateBashBinary, validateBranchRefName, validateBwrapBinary } from '../execution/security.js';
 import {
-  CURATED_SKILL_NAMES,
-  resolveCuratedSkillFilePath,
+  ALL_PLATFORM_SKILLS,
+  resolvePlatformSkillFilePath,
 } from '../storage/curated-skills.js';
 import { assertSafeIdentifier, resolveSpecovoHome } from '../storage/paths.js';
 import {
@@ -558,22 +558,22 @@ function checkSchemaFiles(store: SpecovoStore, out: CheckCollector): void {
 }
 
 function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
-  const missing = CURATED_SKILL_NAMES.filter(
-    (skillName) => !fs.existsSync(resolveCuratedSkillFilePath(store.paths, skillName)),
-  );
+  const missing = ALL_PLATFORM_SKILLS.filter(
+    (skill) => !fs.existsSync(resolvePlatformSkillFilePath(store.paths, skill.namespace, skill.name)),
+  ).map((skill) => skill.key);
   out.add({
     id: 'config.skills',
     category: 'config',
-    title: 'Curated verification & coding skills (skills/*/SKILL.md)',
+    title: 'Platform skills (skills/{workflow,cli}/*/SKILL.md)',
     status: missing.length === 0 ? 'pass' : 'warn',
     message:
       missing.length === 0
-        ? `All ${CURATED_SKILL_NAMES.length} curated platform skills are staged under skills/`
-        : `Missing curated skills: ${missing.join(', ')}`,
-    details: { skills: CURATED_SKILL_NAMES },
+        ? `All ${ALL_PLATFORM_SKILLS.length} platform skills are staged under skills/{workflow,cli}/`
+        : `Missing platform skills: ${missing.join(', ')}`,
+    details: { skills: ALL_PLATFORM_SKILLS.map((s) => s.key) },
     ...(missing.length === 0
       ? {}
-      : { hint: 'Curated skills are synced automatically by `specovo start`.' }),
+      : { hint: 'Platform skills are synced automatically by `specovo start`.' }),
   });
 }
 

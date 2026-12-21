@@ -605,15 +605,12 @@ export function buildLegacyBootstrapPromptSection(summary: LegacyRepoModuleSumma
       : '  - None auto-flagged from static manifest scan; inspect domain files via `read` or `delegate_explore_subagent` before assuming hidden invariants.';
 
   return [
-    '### `spec-bootstrap` Execution Protocol (Evidence-First Reverse Engineering)',
+    '### Probed Repository Census Facts (`spec-bootstrap`)',
     `- Candidate capability map: ${candidates}`,
     `- Detected verification levers: ${verifyCmds}`,
     '- Auto-detected governance & ambiguity signals:',
     ambiguities,
-    '1. **Intent vs. Accidental Code Guardrail**: Never transcribe private helper names, file paths, or suspected bugs/workarounds into `SHALL`/`MUST` rules. Any inferred default not explicitly confirmed by the Maintainer MUST be tagged `[AI-Assumption]: <statement>` so Gate-1 review surfaces an explicit `🟡` confirmation checkbox.',
-    '2. **Turn-1 Evidence Brief + Strictly ONE Question per Turn**: On the opening turn, present a concise 5-8 line Evidence Census Brief (stack, candidate `<domain>/<capability>.md` map, verification commands, and any competing dependencies or legacy zones) so the Maintainer never repeats disk facts, followed by **strictly ONE** highest-leverage question (`❓ **<Title>**: ...` + `➡️ **Recommended**: ...`).',
-    '3. **High-Leverage Interview Frontier (`grill.md`)**: Persist every turn immediately to `grill.md` (`## Seed Intent`, `## Repository Census`, `## Settled Decisions`, `## Open Frontier`), asking only governance choices code cannot settle alone: (a) `[GLOBAL]` Mission + active Capability Map vs. frozen `Out of Scope` legacy zones; (b) `[GLOBAL]` Canonical dependency allowlist vs. deprecated libraries banned for new code; (c) `[GLOBAL]` Architectural/security boundaries + repeatable `Launch / Isolate / Doctor / Drive / Cleanup` verification commands and `Not verified` external boundaries; (d) genuine domain behavioral contradictions — and create 1 clean English phase-end commit when `grill.md` converges.',
-    '4. **Baseline Compilation, Phase-End Plan Commit & Automatic Gate-1 Submission**: Once `## Open Frontier` is empty and confirmed by the Maintainer, move `grill.md` into `changes/initialize-baseline-spec/grill.md`, compile `changes/initialize-baseline-spec/{proposal.md, specs/<domain>/<capability>.md, tasks.md}` (1:1 `Affected Capabilities` match + complete `## Global Updates` for `OVERVIEW.md` and `CONSTITUTION.md`), create 1 clean English phase-end commit (`plan(initialize-baseline-spec): ...`), and immediately invoke `submit_gate1_review`.',
+    'Read and execute the workflow skill `spec-bootstrap` (`SKILL.md`) in full using the probed census facts above.',
   ].join('\n');
 }
 

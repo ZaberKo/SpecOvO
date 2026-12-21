@@ -32,6 +32,7 @@ import {
   isGitRepository,
   runGit,
 } from '../execution/index.js';
+import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
 import {
   SandboxedDurableExecutionEnv,
   createSearchChatLogTool,
@@ -646,6 +647,14 @@ export class ThreadOrchestratorManager {
 
     const openPromise = (async (): Promise<ActiveOrchestratorSession> => {
       await fs.mkdir(durableDir, { recursive: true });
+      const resolvedHome = path.resolve(this.options.specovoHome);
+      const workflowSkillsDir = path.join(resolvedHome, 'skills', 'workflow');
+      emitCuratedSkillsSync({
+        homeDir: resolvedHome,
+        skillsDir: path.join(resolvedHome, 'skills'),
+        workflowSkillsDir,
+        cliSkillsDir: path.join(resolvedHome, 'skills', 'cli'),
+      });
       const searchQueries: ChatLogSearchQuery[] = [];
 
       const sessionBox: { ref?: ActiveOrchestratorSession } = {};
@@ -1113,6 +1122,7 @@ export class ThreadOrchestratorManager {
             const active = sessionBox.ref;
             const readableRoots = [
               projectConfig.repoPath,
+              workflowSkillsDir,
               active?.currentSpecWorktreePath,
               active?.currentCodeWorktreePath,
               '/tmp',
@@ -1501,11 +1511,17 @@ export class ThreadOrchestratorManager {
           : undefined;
     const pendingQ = activeRun?.pendingQuestion() ?? committedWorkflow.pendingSubagentQuestion ?? undefined;
 
+    const workflowSkillsDirPath = path.join(
+      path.resolve(this.options.specovoHome),
+      'skills',
+      'workflow',
+    );
     session.currentSystemPrompt = buildOrchestratorSystemPrompt({
       projectId: projectConfig.id,
       threadId,
       baseBranch: projectConfig.baseBranch,
       initialized: projectConfig.initialized,
+      workflowSkillsDirPath,
       onboardingMode: onboardingMode ?? undefined,
       legacyProbeSummary: legacyProbeSummary ?? undefined,
       legacyCustomSection,

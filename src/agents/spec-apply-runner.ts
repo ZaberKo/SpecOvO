@@ -18,6 +18,7 @@ import {
   type ModelRef,
   type TaskId,
 } from '@earendil-works/pi-durable';
+import { createReadTool } from '@earendil-works/pi-durable/tools';
 import { Type, type Static } from 'typebox';
 import { Value } from 'typebox/value';
 import {
@@ -27,6 +28,7 @@ import {
   isGitRepository,
 } from '../execution/index.js';
 import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
+import { SandboxedDurableExecutionEnv } from './durable-env.js';
 import {
   TaskHerdrSessionController,
   type HerdrAgentStatus,
@@ -639,6 +641,7 @@ export async function startSpecApplySubagent(
     ? path.resolve(options.artifactsDirPath)
     : undefined;
   let resolvedSkillsDir = options.skillsDirPath ? path.resolve(options.skillsDirPath) : undefined;
+  let resolvedWorkflowSkillsDir: string | undefined;
   if (options.specovoHome) {
     const resolvedHome = path.resolve(options.specovoHome);
     const safeProj = assertSafeSegment(options.projectConfig.id, 'projectId');
@@ -653,12 +656,18 @@ export async function startSpecApplySubagent(
     if (!resolvedSkillsDir) {
       resolvedSkillsDir = assertWithinDirectoryBoundary(
         resolvedHome,
-        path.join(resolvedHome, 'skills'),
+        path.join(resolvedHome, 'skills', 'cli'),
       );
     }
+    resolvedWorkflowSkillsDir = assertWithinDirectoryBoundary(
+      resolvedHome,
+      path.join(resolvedHome, 'skills', 'workflow'),
+    );
     emitCuratedSkillsSync({
       homeDir: resolvedHome,
-      skillsDir: resolvedSkillsDir,
+      skillsDir: path.join(resolvedHome, 'skills'),
+      workflowSkillsDir: resolvedWorkflowSkillsDir,
+      cliSkillsDir: resolvedSkillsDir,
     });
   }
 
@@ -1176,6 +1185,7 @@ export async function startSpecApplySubagent(
     defineExtension({
       name: 'specovo-execution-subagent',
       tools: [
+        createReadTool(),
         reportProgressTool,
         askBotTool,
         herdrStartSessionTool,
@@ -1200,11 +1210,37 @@ export async function startSpecApplySubagent(
     }),
   );
 
+  const subagentReadableRoots = [
+    resolvedWorkflowSkillsDir,
+    options.specWorktreePath,
+    options.codeWorktreePath,
+    '/tmp',
+  ].filter((p): p is string => Boolean(p));
+
   const subagentHarness = await Harness.open(
     new MemoryStorage(),
     {
       models: options.models ?? createModels(),
       registry,
+      env: ({ cwd }) =>
+        new SandboxedDurableExecutionEnv({
+          envId: `exec-subagent:${options.projectConfig.id}:${options.taskState.slug}`,
+          cwd: cwd ?? options.codeWorktreePath,
+          projectId: options.projectConfig.id,
+          stage: sandboxStage,
+          changeSlug: options.taskState.slug,
+          readableRoots: subagentReadableRoots,
+          writableRoots: [],
+          specWorktreePath: options.specWorktreePath,
+          codeWorktreePath: options.codeWorktreePath,
+          bashExecutor:
+            options.bashExecutor ??
+            (async () => ({
+              exitCode: 1,
+              stdout: '',
+              stderr: 'Direct bash tool is not enabled on Execution Subagent',
+            })),
+        }),
     },
     BACKGROUND_CONTEXT,
   );
@@ -1216,6 +1252,9 @@ export async function startSpecApplySubagent(
     codeWorktreePath: options.codeWorktreePath,
     ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
     ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
+    ...(resolvedWorkflowSkillsDir
+      ? { workflowSkillsDirPath: resolvedWorkflowSkillsDir }
+      : {}),
     ...(options.archivedChangeRelativePath
       ? { archivedChangeRelativePath: options.archivedChangeRelativePath }
       : {}),

@@ -107,8 +107,7 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
 
     const promptSection = buildLegacyBootstrapPromptSection(census);
     expect(promptSection).toContain('billing/invoice.md');
-    expect(promptSection).toContain('[AI-Assumption]');
-    expect(promptSection).toContain('submit_gate1_review');
+    expect(promptSection).toContain('Read and execute the workflow skill `spec-bootstrap` (`SKILL.md`)');
 
     // Also verify polyglot Python + Makefile census
     const pyRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-py-census-'));

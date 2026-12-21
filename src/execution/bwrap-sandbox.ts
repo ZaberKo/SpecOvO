@@ -429,12 +429,17 @@ export class BwrapSandbox {
     // Mask entire SPECOVO_HOME (`config.jsonc`, `projects/*/state/`, `durable/`, `chat-log/`, other projects, sibling worktrees).
     appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
 
-    // Expose curated platform skills (`SPECOVO_HOME/skills`) strictly read-only across all stages.
-    const skillsDirPath = manager.paths.skillsDir;
+  // Expose actor-scoped platform skills strictly read-only:
+    // `post_gate_1` / `post_gate_2_sync` bind ONLY `SPECOVO_HOME/skills/cli` so external coding CLIs
+    // inside Herdr never discover `skills/workflow/` (`spec-grill`, `spec-plan`, `spec-bootstrap`).
+    const skillsMountPath =
+      stage === 'post_gate_1' || stage === 'post_gate_2_sync'
+        ? manager.paths.cliSkillsDir
+        : manager.paths.skillsDir;
     appendMount(mounts, args, {
       kind: 'ro-bind-try',
-      src: skillsDirPath,
-      dest: skillsDirPath,
+      src: skillsMountPath,
+      dest: skillsMountPath,
     });
 
     // Restore primary checkouts strictly read-only when present.
@@ -537,7 +542,13 @@ export class BwrapSandbox {
           : targetCodeRepoPath;
     const effectiveCwd = options.cwd ? path.resolve(options.cwd) : defaultCwd;
 
-    const allowedCwdRoots = [specWorktreePath, targetCodeRepoPath, specRepoPath, skillsDirPath, '/tmp'];
+    const allowedCwdRoots = [
+      specWorktreePath,
+      targetCodeRepoPath,
+      specRepoPath,
+      skillsMountPath,
+      '/tmp',
+    ];
     if (codeWorktreePath) {
       allowedCwdRoots.push(codeWorktreePath);
     }

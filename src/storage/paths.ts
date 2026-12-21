@@ -134,6 +134,8 @@ export interface SpecovoPaths {
   readonly configPath: string;
   readonly schemasDir: string;
   readonly skillsDir: string;
+  readonly workflowSkillsDir: string;
+  readonly cliSkillsDir: string;
   readonly configSchemaPath: string;
   readonly projectSchemaPath: string;
   readonly taskSchemaPath: string;
@@ -158,6 +160,11 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
   const homeDir = path.resolve(specovoHome);
   const schemasDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'schemas'));
   const skillsDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'skills'));
+  const workflowSkillsDir = assertPathWithinBoundary(
+    skillsDir,
+    path.join(skillsDir, 'workflow'),
+  );
+  const cliSkillsDir = assertPathWithinBoundary(skillsDir, path.join(skillsDir, 'cli'));
   const projectsDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'projects'));
 
   const projectDir = (projectId: string): string => {
@@ -190,6 +197,8 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     configPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'config.jsonc')),
     schemasDir,
     skillsDir,
+    workflowSkillsDir,
+    cliSkillsDir,
     configSchemaPath: assertPathWithinBoundary(
       schemasDir,
       path.join(schemasDir, 'config.schema.json'),
