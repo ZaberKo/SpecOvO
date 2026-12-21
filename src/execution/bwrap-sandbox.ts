@@ -486,7 +486,7 @@ export class BwrapSandbox {
       appendMount(mounts, args, { kind: 'remount-ro', dest: resolvedMask });
     }
 
-    // Mask entire SPECOVO_HOME (`config.jsonc`, `projects/*/state/`, `durable/`, `chat-log/`, other projects, sibling worktrees).
+    // Mask entire SPECOVO_HOME (`config.jsonc`, `projects/*/state/`, `durable/`, other projects' `lark-home/`, sibling worktrees).
     appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
 
     // Fail-closed default: untrusted callers without explicit `callerRole` run with the strictest

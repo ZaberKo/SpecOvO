@@ -46,7 +46,7 @@ export const SPECOVO_USAGE = `Usage: specovo <command> [options]
 Commands:
   start     Start the SpecOvO service daemon (Feishu WSClients, Bitable sync, recovery)
   status    Show configured projects, active tasks, and daemon state (offline)
-  doctor    Validate host readiness (Node.js, git, bwrap, lark-cli, configs, CLIs)
+  doctor    Validate host readiness (Node.js, git, bwrap, herdr, lark-cli, configs, CLIs)
   help      Show this help
 
 Options:

@@ -370,7 +370,11 @@ export function createSpecovoWorkflowRuntime(
     // Post-turn canonical disk readiness check: if Orchestrator authored or completed a valid,
     // converged change package during this turn (with zero open questions), automatically
     // submit Gate 1 for Maintainer review without requiring a bespoke submission tool.
-    if (result.interviewQuestionCount === 0) {
+    if (
+      result.interviewQuestionCount === 0 &&
+      !result.spawnedAsyncSubagentId &&
+      !orchestrator.getActiveBackgroundSubagent(project.id, turn.threadId)
+    ) {
       const latestTask = options.store.readTaskState(project.id, task.slug);
       if (
         latestTask.specWorktreePath &&

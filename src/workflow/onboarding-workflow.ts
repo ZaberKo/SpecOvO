@@ -403,7 +403,11 @@ export class ProjectOnboardingWorkflow {
     // Post-turn canonical disk readiness check: if Orchestrator authored a complete
     // baseline change package during this turn (with zero open questions), submit it
     // for Maintainer Gate-1 approval automatically without a bespoke submission tool.
-    if (turn.interviewQuestionCount === 0) {
+    if (
+      turn.interviewQuestionCount === 0 &&
+      !turn.spawnedAsyncSubagentId &&
+      !this.options.orchestrator.getActiveBackgroundSubagent(project.id, input.threadId)
+    ) {
       const initTask = this.store
         .listTaskSlugs(project.id)
         .includes(INITIALIZATION_TASK_SLUG)

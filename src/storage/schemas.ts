@@ -252,30 +252,6 @@ export const TaskStateSchema = Type.Object(
 );
 export type TaskState = Static<typeof TaskStateSchema>;
 
-export const ChatLogEntrySchema = Type.Object(
-  {
-    messageId: Type.String({ minLength: 1 }),
-    threadId: Type.Optional(Type.String()),
-    senderId: Type.String({ minLength: 1 }),
-    senderName: Type.String(),
-    isBotMention: Type.Boolean(),
-    text: Type.String(),
-    timestamp: Type.String({ minLength: 1 }),
-  },
-  { additionalProperties: false },
-);
-export type ChatLogEntry = Static<typeof ChatLogEntrySchema>;
-
-export interface ChatLogEntryInput {
-  readonly messageId: string;
-  readonly threadId?: string | null;
-  readonly senderId: string;
-  readonly senderName?: string;
-  readonly isBotMention: boolean;
-  readonly text: string;
-  readonly timestamp: string;
-}
-
 function formatValidationErrors(
   rawErrors: readonly TLocalizedValidationError[],
 ): SchemaValidationIssue[] {
