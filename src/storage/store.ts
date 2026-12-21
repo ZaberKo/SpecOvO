@@ -2,15 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import {
-  appendChatLogEntry,
-  appendChatLogEntrySync,
-  queryChatLog,
-  queryChatLogSync,
-  type BotThreadSummary,
-  type ChatLogQueryOptions,
-  type ChatLogSearchResult,
-} from './chat-log.js';
-import {
   emitCuratedSkills,
   emitCuratedSkillsSync,
 } from './curated-skills.js';
@@ -38,12 +29,9 @@ import {
   ProjectConfigSchema,
   TaskStateSchema,
   validateWithSchema,
-  type ChatLogEntry,
-  type ChatLogEntryInput,
   type CliAgentPreset,
   type GlobalConfig,
   type ProjectConfig,
-  type TaskStage,
   type TaskState,
 } from './schemas.js';
 import {
@@ -381,6 +369,7 @@ export class SpecovoStore {
     });
     assertPathWithinBoundary(this.homeDir, filePath);
     atomicWriteFileSync(filePath, serialized, { mode: 0o600 });
+    fs.mkdirSync(this.paths.larkHomeDir(validated.id), { recursive: true, mode: 0o700 });
     return validated;
   }
 
@@ -640,74 +629,5 @@ export class SpecovoStore {
   public getOrchestratorApiKey(): string | undefined {
     const globalConfig = this.readGlobalConfig();
     return resolveOrchestratorApiKey(globalConfig, this.env);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Append-Only Group Chat Log & Local Agentic Search Helper
-  // ---------------------------------------------------------------------------
-
-  public appendChatLogSync(projectId: string, entry: ChatLogEntryInput): string {
-    return appendChatLogEntrySync(this.paths, projectId, entry);
-  }
-
-  public appendChatLog(projectId: string, entry: ChatLogEntryInput): Promise<string> {
-    return appendChatLogEntry(this.paths, projectId, entry);
-  }
-
-  public queryChatLogSync(
-    projectId: string,
-    options?: ChatLogQueryOptions,
-  ): ChatLogSearchResult {
-    return queryChatLogSync(this.paths, projectId, options);
-  }
-
-  public queryChatLog(
-    projectId: string,
-    options?: ChatLogQueryOptions,
-  ): Promise<ChatLogSearchResult> {
-    return queryChatLog(this.paths, projectId, options);
-  }
-
-  public search(
-    projectId: string,
-    query: ChatLogQueryOptions,
-  ): ChatLogEntry[] {
-    return this.queryChatLogSync(projectId, query).entries;
-  }
-
-  public listRecentBotThreadsSync(
-    projectId: string,
-    limit = 20,
-  ): BotThreadSummary[] {
-    return this.queryChatLogSync(projectId, {
-      onlyBotMentions: false,
-      threadSummaryLimit: limit,
-    }).recentBotThreads;
-  }
-
-  public listRecentBotInvocations(
-    projectId: string,
-    limit = 20,
-  ): Array<{
-    readonly threadId: string;
-    readonly senderName: string;
-    readonly summary: string;
-    readonly timestamp: string;
-    readonly stage?: TaskStage;
-  }> {
-    const threads = this.listRecentBotThreadsSync(projectId, limit);
-    const tasksByThread = new Map<string, TaskStage>();
-    for (const task of this.listTasks(projectId)) {
-      tasksByThread.set(task.threadId, task.stage);
-    }
-    return threads.map((thread) => ({
-      threadId: thread.threadId,
-      senderName: thread.initiatorName,
-      summary: thread.initialPrompt,
-      timestamp: thread.startedAt,
-      ...(tasksByThread.has(thread.threadId)
-        ? { stage: tasksByThread.get(thread.threadId)! }
-        : {}),
-    }));
   }
 }

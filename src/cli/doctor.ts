@@ -4,7 +4,12 @@ import { isHostNamespaceSeccompBlocked } from '../execution/bwrap-sandbox.js';
 import { validateBashBinary, validateBranchRefName, validateBwrapBinary } from '../execution/security.js';
 import {
   ALL_PLATFORM_SKILLS,
+  CLI_SKILL_NAMES,
+  OFFICIAL_HERDR_WORKFLOW_SKILL_NAME,
+  OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
+  WORKFLOW_SKILL_NAMES,
   resolvePlatformSkillFilePath,
+  resolveWorkflowSkillFilePath,
 } from '../storage/curated-skills.js';
 import { assertSafeIdentifier, resolveSpecovoHome } from '../storage/paths.js';
 import {
@@ -561,6 +566,20 @@ function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
   const missing = ALL_PLATFORM_SKILLS.filter(
     (skill) => !fs.existsSync(resolvePlatformSkillFilePath(store.paths, skill.namespace, skill.name)),
   ).map((skill) => skill.key);
+
+  const officialSkillNames = [
+    OFFICIAL_HERDR_WORKFLOW_SKILL_NAME,
+    ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
+  ] as const;
+  const extractedOfficialSkills = officialSkillNames
+    .filter((name) => fs.existsSync(resolveWorkflowSkillFilePath(store.paths, name)))
+    .map((name) => `workflow/${name}`);
+
+  const extractedSummary =
+    extractedOfficialSkills.length > 0
+      ? ` plus ${extractedOfficialSkills.length} extracted official workflow skill(s)`
+      : '';
+
   out.add({
     id: 'config.skills',
     category: 'config',
@@ -568,9 +587,14 @@ function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
     status: missing.length === 0 ? 'pass' : 'warn',
     message:
       missing.length === 0
-        ? `All ${ALL_PLATFORM_SKILLS.length} platform skills are staged under skills/{workflow,cli}/`
+        ? `All ${ALL_PLATFORM_SKILLS.length} bundled platform skills (${WORKFLOW_SKILL_NAMES.length} workflow + ${CLI_SKILL_NAMES.length} cli) are staged under skills/{workflow,cli}/${extractedSummary}`
         : `Missing platform skills: ${missing.join(', ')}`,
-    details: { skills: ALL_PLATFORM_SKILLS.map((s) => s.key) },
+    details: {
+      skills: ALL_PLATFORM_SKILLS.map((s) => s.key),
+      workflowSkills: WORKFLOW_SKILL_NAMES.map((name) => `workflow/${name}`),
+      cliSkills: CLI_SKILL_NAMES.map((name) => `cli/${name}`),
+      extractedOfficialSkills,
+    },
     ...(missing.length === 0
       ? {}
       : { hint: 'Platform skills are synced automatically by `specovo start`.' }),

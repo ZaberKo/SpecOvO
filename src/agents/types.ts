@@ -35,6 +35,7 @@ export type TaskLifecycleStage =
   | 'blocked';
 
 export type SandboxCeilingStage = 'read_only' | 'pre_gate_1' | 'post_gate_1' | 'post_gate_2_sync';
+export type SandboxCallerRole = 'orchestrator' | 'subagent_internal' | 'subagent_cli';
 
 export type AuditGateKind = 'gate_1' | 'gate_2';
 export type RiskTier = 'green' | 'yellow' | 'red';
@@ -228,43 +229,17 @@ export interface ResolvedExecutionSlots {
   readonly reviewer: ResolvedExecutionSlot;
 }
 
-export interface ChatLogEntry {
-  readonly messageId: string;
-  readonly threadId?: string;
-  readonly senderId: string;
-  readonly senderName?: string;
-  readonly isBotMention: boolean;
-  readonly text: string;
-  readonly timestamp: string;
-}
-
-export interface ChatLogSearchQuery {
-  readonly keyword?: string;
-  readonly regex?: string;
-  readonly senderId?: string;
-  readonly since?: string;
-  readonly until?: string;
-  readonly onlyBotMentions?: boolean;
-  readonly limit?: number;
-}
-
-export interface RecentBotInvocationSummary {
+export interface AsyncSubagentCompletionEvent {
+  readonly projectId: string;
   readonly threadId: string;
-  readonly senderName: string;
-  readonly summary: string;
-  readonly timestamp: string;
-  readonly stage?: TaskLifecycleStage;
-}
-
-export interface ChatLogSearchPort {
-  search(
-    projectId: string,
-    query: ChatLogSearchQuery,
-  ): Promise<readonly ChatLogEntry[]> | readonly ChatLogEntry[];
-  listRecentBotInvocations?(
-    projectId: string,
-    limit?: number,
-  ): Promise<readonly RecentBotInvocationSummary[]> | readonly RecentBotInvocationSummary[];
+  readonly changeSlug?: string;
+  readonly subagentId: string;
+  readonly label?: string;
+  readonly status: 'completed' | 'cancelled' | 'error';
+  readonly answerText: string;
+  readonly errorMessage?: string;
+  readonly transcriptEntryCount?: number;
+  readonly elapsedMs: number;
 }
 
 export interface PreSyncSpecGuardReport {
@@ -277,7 +252,7 @@ export interface SandboxedBashRequest {
   readonly command: string;
   readonly cwd: string;
   readonly stage: SandboxCeilingStage;
-  readonly callerRole?: 'orchestrator' | 'subagent_cli';
+  readonly callerRole?: SandboxCallerRole;
   readonly projectId: string;
   readonly changeSlug?: string;
   readonly specWorktreePath?: string;

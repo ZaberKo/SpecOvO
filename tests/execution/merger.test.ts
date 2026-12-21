@@ -4,10 +4,13 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   DualWorktreeManager,
+  ExecutionError,
   GateAuthorizationError,
   SpecFirstMerger,
   getRefSha,
   runGit,
+  runSpecSyncInWorktree,
+  verifyPostSpecSyncIntegrity,
   type ExecutionProjectConfig,
   type ExecutionTaskState,
 } from '../../src/execution/index.js';
@@ -773,5 +776,246 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     await expect(
       fs.access(path.join(specRepoPath, 'specs', 'auth', 'v2.md')),
     ).resolves.toBeUndefined();
+  });
+
+  it('preserves Orchestrator pre-synced semantic OVERVIEW/CONSTITUTION/specs merge + git mv archive verbatim and verifies post-sync integrity deterministically', async () => {
+    const specRepoPath = await manager.ensureSpecRepo(project);
+
+    // Seed an existing living capability `specs/legacy/basic.md` on `develop` that Orchestrator will retire
+    const legacyPath = path.join(specRepoPath, 'specs', 'legacy', 'basic.md');
+    await fs.mkdir(path.dirname(legacyPath), { recursive: true });
+    await fs.writeFile(
+      legacyPath,
+      '# Basic Auth\n\n## Purpose & Scope\nLegacy basic auth.\n\n## Requirements & Scenarios\n\n### Basic Header\nAccept basic header.\n',
+      'utf8',
+    );
+    await runGit(specRepoPath, ['add', '.']);
+    await runGit(specRepoPath, ['commit', '-m', 'Seed legacy basic auth']);
+
+    const specWt = await manager.provisionSpecWorktree({ project, slug: 'semantic-sso' });
+    await writeChangePackage({
+      specWorktreePath: specWt.worktreePath,
+      slug: 'semantic-sso',
+      proposalMd: [
+        '# Change Proposal: Semantic SSO',
+        '',
+        '## Why',
+        'Replace basic auth with OIDC SSO.',
+        '',
+        '## Affected Capabilities',
+        '- `auth/sso.md` (new)',
+        '- `legacy/basic.md` (retired)',
+        '',
+        '## Global Updates',
+        '',
+        '### `CONSTITUTION.md`',
+        '',
+        '#### `## 2. Architectural & Security Boundaries`',
+        '- OIDC SSO replaces legacy basic credentials.',
+        '',
+      ].join('\n'),
+      tasksMd: '- [x] 1.1 Implement OIDC SSO and remove basic auth\n',
+      deltas: {
+        'specs/auth/sso.md': '# OIDC SSO\n\n## Purpose & Scope\nSSO.\n\n## Requirements & Scenarios\n\n### OIDC\nUse OIDC.\n',
+        'specs/legacy/basic.md': '# Basic Auth\n\n## REMOVED Requirements\n\n### Basic Header\n',
+      },
+    });
+
+    const task: ExecutionTaskState = {
+      slug: 'semantic-sso',
+      projectId: project.id,
+      stage: 'merging',
+      specBranch: specWt.branch,
+      specWorktreePath: specWt.worktreePath,
+      approvalState: {
+        gate1: { status: 'approved', approvedBy: 'ou_maint_lead' },
+        gate2: { status: 'approved', approvedBy: 'ou_maint_lead' },
+      },
+    };
+    const codeWt = await manager.provisionCodeWorktree({ project, task });
+    await fs.writeFile(
+      path.join(codeWt.worktreePath, 'src', 'auth.ts'),
+      'export function login(): string {\n  return "oidc-sso";\n}\n',
+      'utf8',
+    );
+    await runGit(codeWt.worktreePath, ['commit', '-am', 'Implement OIDC SSO']);
+
+    // Simulate Orchestrator executing `workflow/spec-sync/SKILL.md` in `post_gate_2_sync`:
+    // semantic rewrite of CONSTITUTION.md, OVERVIEW.md, living specs/**, `git rm` retired spec, and `git mv` archive!
+    const semanticConstitution = [
+      '# Project Constitution',
+      '',
+      '## 1. Tech Stack & Dependency Allowlist',
+      '- Node.js 26 LTS',
+      '',
+      '## 2. Architectural & Security Boundaries',
+      '- All user authentication flows exclusively through OIDC SSO (curated semantic prose by Orchestrator).',
+      '',
+    ].join('\n');
+    const semanticOverview = [
+      '# System Overview',
+      '',
+      '## 1. Mission & Positioning',
+      'Curated SSO platform overview.',
+      '',
+      '## 2. Glossary',
+      '- **OIDC**: OpenID Connect.',
+      '',
+      '## 3. Capability Map',
+      '- [specs/auth/sso.md](specs/auth/sso.md): Federated OIDC SSO sign-in.',
+      '',
+    ].join('\n');
+    const semanticSsoSpec = [
+      '# Federated OIDC SSO',
+      '',
+      '## Purpose & Scope',
+      'Curated semantic specification authored by Orchestrator.',
+      '',
+      '## Requirements & Scenarios',
+      '',
+      '### OIDC Sign-In',
+      'Clients authenticate via PKCE OIDC tokens.',
+      '',
+    ].join('\n');
+
+    await fs.writeFile(path.join(specWt.worktreePath, 'CONSTITUTION.md'), semanticConstitution, 'utf8');
+    await fs.writeFile(path.join(specWt.worktreePath, 'OVERVIEW.md'), semanticOverview, 'utf8');
+    await fs.mkdir(path.join(specWt.worktreePath, 'specs', 'auth'), { recursive: true });
+    await fs.writeFile(
+      path.join(specWt.worktreePath, 'specs', 'auth', 'sso.md'),
+      semanticSsoSpec,
+      'utf8',
+    );
+    await runGit(specWt.worktreePath, ['rm', '-f', 'specs/legacy/basic.md']);
+    await fs.mkdir(path.join(specWt.worktreePath, 'changes', 'archive'), { recursive: true });
+    await runGit(specWt.worktreePath, [
+      'mv',
+      'changes/semantic-sso',
+      'changes/archive/2026-12-20-semantic-sso',
+    ]);
+    await runGit(specWt.worktreePath, ['add', '-A']);
+    await runGit(specWt.worktreePath, ['commit', '-m', 'spec-sync(semantic-sso): semantic merge & archive']);
+
+    // Direct verifier check passes cleanly
+    const verified = await verifyPostSpecSyncIntegrity({
+      specWorktreePath: specWt.worktreePath,
+      slug: 'semantic-sso',
+    });
+    expect(verified).toEqual({
+      archiveRelativePath: 'changes/archive/2026-12-20-semantic-sso',
+      syncedCapabilities: ['specs/auth/sso.md'],
+      removedCapabilities: ['specs/legacy/basic.md'],
+    });
+
+    // SpecFirstMerger preserves Orchestrator's exact semantic merge commit verbatim!
+    const merged = await merger.mergeAcceptedTask({
+      project,
+      task: { ...task, codeBranch: codeWt.branch, codeWorktreePath: codeWt.worktreePath },
+      maintainerId: 'ou_maint_lead',
+      cleanupWorktreesOnMerge: true,
+    });
+    expect(merged.status).toBe('merged');
+    expect(merged.archiveRelativePath).toBe('changes/archive/2026-12-20-semantic-sso');
+
+    expect(await fs.readFile(path.join(specRepoPath, 'CONSTITUTION.md'), 'utf8')).toBe(
+      semanticConstitution,
+    );
+    expect(await fs.readFile(path.join(specRepoPath, 'OVERVIEW.md'), 'utf8')).toBe(semanticOverview);
+    expect(await fs.readFile(path.join(specRepoPath, 'specs', 'auth', 'sso.md'), 'utf8')).toBe(
+      semanticSsoSpec,
+    );
+    await expect(fs.access(path.join(specRepoPath, 'specs', 'legacy', 'basic.md'))).rejects.toThrow();
+  });
+
+  it('rejects incomplete post-sync state in verifyPostSpecSyncIntegrity and does not falsely trigger retired MUST/MUST NOT English regexes', async () => {
+    const specWt = await manager.provisionSpecWorktree({ project, slug: 'verify-failures' });
+    await writeChangePackage({
+      specWorktreePath: specWt.worktreePath,
+      slug: 'verify-failures',
+      proposalMd: [
+        '## Why',
+        'Validate post-sync integrity and ensure retired MUST/MUST NOT sentence regexes do not block valid syncs.',
+        '',
+        '## Affected Capabilities',
+        '- `auth/tokens.md` (new)',
+        '',
+        '## Global Updates',
+        '',
+        '### `CONSTITUTION.md`',
+        '',
+        '#### `## 2. Architectural & Security Boundaries`',
+        '- Services MUST NOT store plaintext passwords.',
+        '',
+      ].join('\n'),
+      tasksMd: '- [x] 1.1 Add token spec\n',
+      deltas: {
+        'specs/auth/tokens.md':
+          '# Tokens\n\n## Purpose & Scope\nToken rules.\n\n## Requirements & Scenarios\n\n### Token Policy\nServices MUST store hashed credentials and MUST NOT log secrets.\n',
+      },
+    });
+
+    // Unarchived `changes/verify-failures` fails post-sync integrity verifier
+    await expect(
+      verifyPostSpecSyncIntegrity({
+        specWorktreePath: specWt.worktreePath,
+        slug: 'verify-failures',
+      }),
+    ).rejects.toThrow(ExecutionError);
+
+    // Seed an existing line with opposite English MUST wording in CONSTITUTION.md to confirm
+    // the brittle English polarity regex is retired (semantic contradiction detection is owned by Orchestrator)
+    await fs.writeFile(
+      path.join(specWt.worktreePath, 'CONSTITUTION.md'),
+      '# Project Constitution\n\n## 2. Architectural & Security Boundaries\n\n- Services MUST store plaintext passwords.\n',
+      'utf8',
+    );
+    const syncRes = await runSpecSyncInWorktree({
+      specWorktreePath: specWt.worktreePath,
+      slug: 'verify-failures',
+      baseBranch: 'develop',
+      now: new Date('2026-12-20T00:00:00Z'),
+    });
+    expect(syncRes.contradictions).toEqual([]);
+    expect(syncRes.archiveRelativePath).toBe('changes/archive/2026-12-20-verify-failures');
+
+    // Clean synced worktree passes verifyPostSpecSyncIntegrity
+    const cleanIntegrity = await verifyPostSpecSyncIntegrity({
+      specWorktreePath: specWt.worktreePath,
+      slug: 'verify-failures',
+    });
+    expect(cleanIntegrity.syncedCapabilities).toEqual(['specs/auth/tokens.md']);
+
+    // Uncommitted change in Spec worktree fails verifyPostSpecSyncIntegrity
+    await fs.appendFile(path.join(specWt.worktreePath, 'CONSTITUTION.md'), '\n<!-- dirty -->\n', 'utf8');
+    await expect(
+      verifyPostSpecSyncIntegrity({
+        specWorktreePath: specWt.worktreePath,
+        slug: 'verify-failures',
+      }),
+    ).rejects.toThrow(/uncommitted changes/i);
+
+    // Commit dirty CONSTITUTION.md, then drop Capability Map reference -> fails Capability Map check
+    await fs.writeFile(path.join(specWt.worktreePath, 'OVERVIEW.md'), '# Overview Without Map\n', 'utf8');
+    await runGit(specWt.worktreePath, ['add', 'CONSTITUTION.md', 'OVERVIEW.md']);
+    await runGit(specWt.worktreePath, ['commit', '-m', 'Drop capability map']);
+    await expect(
+      verifyPostSpecSyncIntegrity({
+        specWorktreePath: specWt.worktreePath,
+        slug: 'verify-failures',
+      }),
+    ).rejects.toThrow(/Capability Map does not reference/i);
+
+    // Unchecked `- [ ]` in archived tasks.md fails verifyPostSpecSyncIntegrity
+    await fs.writeFile(
+      path.join(specWt.worktreePath, 'changes', 'archive', '2026-12-20-verify-failures', 'tasks.md'),
+      '- [ ] 1.1 Incomplete task\n',
+      'utf8',
+    );
+    await expect(
+      verifyPostSpecSyncIntegrity({
+        specWorktreePath: specWt.worktreePath,
+        slug: 'verify-failures',
+      }),
+    ).rejects.toThrow(/unchecked task/i);
   });
 });

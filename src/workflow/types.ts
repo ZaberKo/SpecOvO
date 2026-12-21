@@ -131,8 +131,18 @@ export interface GateWorkflowEngineOptions {
   readonly subagentModel?: ModelRef;
   /** `bwrap`-wrapped `bash` executor; defaults to `BwrapSandbox.createStoreBackedBashExecutor(store)`. */
   readonly bashExecutor?: SandboxedBashExecutor;
-  /** Runs the non-coding `pi-durable` LLM `Execution Subagent` supervisor driving task-scoped `Herdr` panes. */
+  /** Runs the generic `pi-durable` `Subagent` driving task-scoped `Herdr` panes. */
   readonly useHerdrSupervisor?: boolean;
+  /**
+   * When true, `Orchestrator` (`Bot`) orchestrates the full post-Gate-1 (`spec-apply` ->
+   * async `Subagent` -> `spec-verify` -> Gate 2) and post-Gate-2 semantic `spec-sync` lifecycle.
+   */
+  readonly orchestrateLifecycleViaBot?: boolean;
+  /**
+   * Optional flag enabling `Orchestrator` semantic `spec-sync` in `post_gate_2_sync`
+   * independently of `orchestrateLifecycleViaBot`.
+   */
+  readonly enableOrchestratorSpecSync?: boolean;
   readonly revisionAuthor?: SpecRevisionAuthor;
   readonly bitableSync?: GateBitableSyncPort;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;

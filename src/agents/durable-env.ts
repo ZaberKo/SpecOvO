@@ -28,10 +28,10 @@ import { Value } from 'typebox/value';
 import {
   assertWithinDirectoryBoundary,
   shellQuote,
-  type ChatLogSearchPort,
-  type ChatLogSearchQuery,
+  type SandboxCallerRole,
   type SandboxCeilingStage,
   type SandboxedBashExecutor,
+  type SandboxedBashResult,
 } from './types.js';
 
 export interface SandboxedEnvPolicy {
@@ -39,7 +39,7 @@ export interface SandboxedEnvPolicy {
   readonly cwd: string;
   readonly projectId: string;
   readonly stage: SandboxCeilingStage;
-  readonly callerRole?: 'orchestrator' | 'subagent_cli';
+  readonly callerRole?: SandboxCallerRole;
   readonly changeSlug?: string;
   readonly readableRoots: readonly string[];
   readonly writableRoots: readonly string[];
@@ -466,112 +466,6 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
   }
 }
 
-export const SearchChatLogParametersSchema = Type.Object(
-  {
-    keyword: Type.Optional(
-      Type.String({
-        description: 'Case-insensitive keyword or phrase to match in project group chat logs.',
-      }),
-    ),
-    regex: Type.Optional(
-      Type.String({
-        description: 'Regular expression pattern to search across chat log entries.',
-      }),
-    ),
-    senderId: Type.Optional(
-      Type.String({
-        description: 'Filter messages sent by a specific Feishu user ID.',
-      }),
-    ),
-    since: Type.Optional(
-      Type.String({
-        description: 'Inclusive ISO-8601 lower timestamp bound.',
-      }),
-    ),
-    until: Type.Optional(
-      Type.String({
-        description: 'Inclusive ISO-8601 upper timestamp bound.',
-      }),
-    ),
-    onlyBotMentions: Type.Optional(
-      Type.Boolean({
-        description: 'When true, return only messages that mentioned @Bot.',
-      }),
-    ),
-    limit: Type.Optional(
-      Type.Integer({
-        minimum: 1,
-        maximum: 100,
-        description: 'Maximum matching messages to return (default 20).',
-      }),
-    ),
-  },
-  { additionalProperties: false },
-);
-
-export interface SearchChatLogToolTrackers {
-  readonly queriesExecuted: ChatLogSearchQuery[];
-  readonly onQuery?: (query: ChatLogSearchQuery) => void | Promise<void>;
-}
-
-/**
- * Creates the agentic `search_chat_log` tool for `Orchestrator` so it queries
- * `projects/<id>/chat-log/*.jsonl` on demand instead of flooding prompts with raw group chatter.
- */
-export function createSearchChatLogTool(
-  chatLogPort: ChatLogSearchPort,
-  projectId: string,
-  trackers?: SearchChatLogToolTrackers,
-): ToolRegistration<any> {
-  return defineTool({
-    name: 'search_chat_log',
-    description:
-      'Search the project group chat history (`chat-log/*.jsonl`) by keyword, regex, time window, sender, or @Bot mention status.',
-    parameters: SearchChatLogParametersSchema,
-    replay: 'safe',
-    async execute(rawArgs) {
-      assert.ok(
-        Value.Check(SearchChatLogParametersSchema, rawArgs),
-        'Invalid search_chat_log arguments',
-      );
-      const args = rawArgs as ChatLogSearchQuery;
-      const normalizedQuery: ChatLogSearchQuery = {
-        keyword: args.keyword,
-        regex: args.regex,
-        senderId: args.senderId,
-        since: args.since,
-        until: args.until,
-        onlyBotMentions: args.onlyBotMentions,
-        limit: args.limit ?? 20,
-      };
-      trackers?.queriesExecuted.push(normalizedQuery);
-      await trackers?.onQuery?.(normalizedQuery);
-
-      const entries = await chatLogPort.search(projectId, normalizedQuery);
-      if (entries.length === 0) {
-        return {
-          output: [{ type: 'text', text: 'No matching group chat log messages found.' }],
-          details: { count: 0 },
-        };
-      }
-
-      const formatted = entries
-        .map((entry) => {
-          const mentionBadge = entry.isBotMention ? ' [@Bot]' : '';
-          const threadBadge = entry.threadId ? ` [thread:${entry.threadId}]` : '';
-          const author = entry.senderName ?? entry.senderId;
-          return `[${entry.timestamp}]${mentionBadge}${threadBadge} ${author}: ${entry.text}`;
-        })
-        .join('\n');
-
-      return {
-        output: [{ type: 'text', text: formatted }],
-        details: { count: entries.length },
-      };
-    },
-  });
-}
-
 export const UnifiedBashParametersSchema = Type.Object(
   {
     command: Type.String({
@@ -592,19 +486,21 @@ export const UnifiedBashParametersSchema = Type.Object(
 export interface UnifiedBwrapBashToolOptions {
   readonly bashExecutor: SandboxedBashExecutor;
   readonly onStep?: (command: string) => void | Promise<void>;
+  readonly onAfterExec?: (result: SandboxedBashResult) => void | Promise<void>;
   readonly getExecutionTarget: () => {
     readonly projectId: string;
     readonly stage: SandboxCeilingStage;
-    readonly callerRole?: 'orchestrator' | 'subagent_cli';
+    readonly callerRole?: SandboxCallerRole;
     readonly cwd: string;
     readonly changeSlug?: string;
     readonly specWorktreePath?: string;
     readonly codeWorktreePath?: string;
+    readonly env?: Readonly<Record<string, string>>;
   };
 }
 
 /**
- * Unified outer-`bwrap`-wrapped `bash` tool shared by `Orchestrator` and `Subagent`s.
+ * Unified outer-`bwrap`-wrapped `bash` tool shared by `Orchestrator` and generic `Subagent`.
  */
 export function createUnifiedBwrapBashTool(
   options: UnifiedBwrapBashToolOptions,
@@ -629,12 +525,15 @@ export function createUnifiedBwrapBashTool(
         changeSlug: target.changeSlug,
         specWorktreePath: target.specWorktreePath,
         codeWorktreePath: target.codeWorktreePath,
+        ...(target.env ? { env: target.env } : {}),
         timeoutMs: args.timeoutMs,
         signal: context.abortSignal,
         onOutput: (chunk) => {
           api.output(chunk);
         },
       });
+
+      await options.onAfterExec?.(result);
 
       const combined = [result.stdout, result.stderr].filter((s) => s.length > 0).join('\n');
       if (result.preSyncGuard && !result.preSyncGuard.clean) {

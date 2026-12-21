@@ -2,7 +2,6 @@ import type * as Lark from '@larksuiteoapi/node-sdk';
 import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import type {
-  ChatLogSearchPort,
   LegacySpecBootstrapSkillHook,
   SandboxedBashExecutor,
 } from '../agents/index.js';
@@ -20,6 +19,7 @@ import {
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import type { DirectMessageEvent } from '../feishu/gateway/index.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
+import { ensureProjectLarkCliProfile } from '../storage/index.js';
 import {
   createSpecovoWorkflowRuntime,
   type ControlBaseProvisionerPort,
@@ -48,7 +48,8 @@ export interface DaemonWorkflowOptions {
   readonly merger?: SpecFirstMerger;
   readonly sandbox?: BwrapSandbox;
   readonly bashExecutor?: SandboxedBashExecutor;
-  readonly chatLogPort?: ChatLogSearchPort;
+  readonly useHerdrSupervisor?: boolean;
+  readonly orchestrateLifecycleViaBot?: boolean;
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
@@ -257,11 +258,29 @@ export function createDaemonWorkflowHandlers(
             },
           });
 
+    const effectiveEnv = options.env ?? process.env;
+    for (const project of ctx.store.listProjects()) {
+      const appSecret = effectiveEnv[project.appSecretEnvVar];
+      try {
+        await ensureProjectLarkCliProfile({
+          larkHomeDir: ctx.store.paths.larkHomeDir(project.id),
+          projectId: project.id,
+          appId: project.appId,
+          ...(appSecret ? { appSecret } : {}),
+          ...(project.domain ? { brand: project.domain } : {}),
+        });
+      } catch (error) {
+        ctx.logger.warn(
+          `Best-effort lark-cli profile initialization skipped for "${project.id}": ${describeError(error)}`,
+        );
+      }
+    }
+
     const models =
       options.models ??
       createConfiguredModels({
         store: ctx.store,
-        env: options.env ?? process.env,
+        env: effectiveEnv,
         ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
       });
 
@@ -276,7 +295,10 @@ export function createDaemonWorkflowHandlers(
       ...(options.merger ? { merger: options.merger } : {}),
       ...(options.sandbox ? { sandbox: options.sandbox } : {}),
       ...(options.bashExecutor ? { bashExecutor: options.bashExecutor } : {}),
-      ...(options.chatLogPort ? { chatLogPort: options.chatLogPort } : {}),
+      ...(options.useHerdrSupervisor !== undefined
+        ? { useHerdrSupervisor: options.useHerdrSupervisor }
+        : {}),
+      orchestrateLifecycleViaBot: options.orchestrateLifecycleViaBot ?? true,
       ...(options.legacyBootstrapSkill
         ? { legacyBootstrapSkill: options.legacyBootstrapSkill }
         : {}),

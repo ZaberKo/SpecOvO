@@ -4,7 +4,6 @@ import path from 'node:path';
 import { PathSecurityError } from './errors.js';
 
 export const SAFE_IDENTIFIER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-export const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 function expandLeadingTilde(inputPath: string, homeDir: string): string {
   if (inputPath === '~') {
@@ -52,15 +51,6 @@ export function assertSafeIdentifier(value: string, label: string): string {
   ) {
     throw new PathSecurityError(
       `Invalid ${label} "${String(value)}": must match ${SAFE_IDENTIFIER_PATTERN.source} without traversal segments`,
-    );
-  }
-  return value;
-}
-
-export function assertIsoDateString(value: string): string {
-  if (typeof value !== 'string' || !ISO_DATE_PATTERN.test(value)) {
-    throw new PathSecurityError(
-      `Invalid chat-log date "${String(value)}": expected YYYY-MM-DD`,
     );
   }
   return value;
@@ -151,8 +141,7 @@ export interface SpecovoPaths {
   codeWorktreeDir(projectId: string, slug: string): string;
   taskArtifactsDir(projectId: string, slug: string): string;
   taskRuntimeDir(projectId: string, slug: string): string;
-  chatLogDir(projectId: string): string;
-  chatLogFilePath(projectId: string, dateStr: string): string;
+  larkHomeDir(projectId: string): string;
   durableDir(projectId: string): string;
 }
 
@@ -188,8 +177,8 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     );
   };
 
-  const chatLogDir = (projectId: string): string => {
-    return assertPathWithinBoundary(homeDir, path.join(projectDir(projectId), 'chat-log'));
+  const larkHomeDir = (projectId: string): string => {
+    return assertPathWithinBoundary(homeDir, path.join(projectDir(projectId), 'lark-home'));
   };
 
   return {
@@ -259,14 +248,7 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
         path.join(taskWorktreeRootDir(projectId, slug), '.runtime'),
       );
     },
-    chatLogDir,
-    chatLogFilePath(projectId: string, dateStr: string): string {
-      const safeDate = assertIsoDateString(dateStr);
-      return assertPathWithinBoundary(
-        chatLogDir(projectId),
-        path.join(chatLogDir(projectId), `${safeDate}.jsonl`),
-      );
-    },
+    larkHomeDir,
     durableDir(projectId: string): string {
       return assertPathWithinBoundary(
         homeDir,

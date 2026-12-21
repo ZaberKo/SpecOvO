@@ -449,16 +449,6 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       members: ['ou_member_1', 'ou_member_2'],
     });
 
-    // Seed group chat log so `search_chat_log` executes a real tool step during the turn.
-    sb.store.appendChatLog('export-svc', {
-      messageId: 'om_hist_1',
-      senderId: 'ou_member_2',
-      senderName: 'Teammate',
-      isBotMention: false,
-      text: 'Empty CSV headers threw a parser error yesterday.',
-      timestamp: new Date().toISOString(),
-    });
-
     const registeredAliases: Array<{ projectId: string; aliasId: string; canonicalThreadId: string }> = [];
     let coderAttempt = 0;
     const coderPrompts: string[] = [];
@@ -474,6 +464,21 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
         registeredAliases.push({ projectId, aliasId, canonicalThreadId });
       },
       bashExecutor: async (req) => {
+        if (req.command.includes('lark-cli im +chat-messages-list')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              messages: [
+                {
+                  message_id: 'om_hist_1',
+                  sender_id: 'ou_member_2',
+                  text: 'Empty CSV headers threw a parser error yesterday.',
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        }
         if (req.command.includes('Execute spec-apply')) {
           coderAttempt += 1;
           coderPrompts.push(req.command);
@@ -503,7 +508,11 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
 
       sb.fauxOrch.setResponses([
         fauxAssistantMessage(
-          [fauxToolCall('search_chat_log', { keyword: 'Empty CSV' })],
+          [
+            fauxToolCall('bash', {
+              command: 'lark-cli im +chat-messages-list --chat-id oc_export_group --query "Empty CSV"',
+            }),
+          ],
           { stopReason: 'toolUse' },
         ),
         fauxAssistantMessage(verboseReplyWithDiffWall),
@@ -545,10 +554,10 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       const finalStreamCard = sb.feishu.cards.get(streamCardId!)!;
       expect(finalStreamCard.schema).toBe('2.0');
       const finalStreamCardJson = JSON.stringify(finalStreamCard);
-      // Tool step (`search_chat_log`) recorded & auto-collapsed into `thinking_panel` (`expanded: false`)
+      // Tool step (`bash`) recorded & auto-collapsed into `thinking_panel` (`expanded: false`)
       expect(finalStreamCardJson).toContain('"element_id":"thinking_panel","expanded":false');
       expect(finalStreamCardJson).toContain('Completed 2 steps');
-      expect(finalStreamCardJson).toContain('Searching group chat history');
+      expect(finalStreamCardJson).toContain('Running sandboxed bash command');
       // Raw diff wall stripped & extended details folded into `collapsible_panel`
       expect(finalStreamCardJson).not.toContain('+++ b/src/export.ts');
       expect(finalStreamCardJson).toContain('collapsible_panel');
@@ -696,7 +705,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     }
   });
 
-  it('auto-triggers Gate-1 review from live Feishu chat via submit_gate1_review (with in-turn self-correction) and post-turn readiness safeguard', async () => {
+  it('auto-triggers Gate-1 review from live Feishu chat purely via post-turn canonical disk readiness (with zero submit_gate1_review tool)', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'live-chat-proj',
       baseBranch: 'main',
@@ -709,7 +718,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     const slug2 = deriveTaskSlugFromPrompt('Add audit timestamp column', 'omt_live_2', new Set([slug1]));
 
     sb.fauxOrch.setResponses([
-      // Thread 1, Turn 1: writes converged grill.md + proposal.md + delta spec, omits tasks.md, and calls submit_gate1_review
+      // Thread 1, Turn 1: writes converged grill.md + proposal.md + delta spec WITHOUT tasks.md -> stays in `intake`
       fauxAssistantMessage([
         fauxToolCall('write', {
           path: 'grill.md',
@@ -756,31 +765,21 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
             '',
           ].join('\n'),
         }),
-        fauxToolCall('submit_gate1_review', {}),
       ], { stopReason: 'toolUse' }),
-      // Thread 1, Turn 1 continuation after submit_gate1_review diagnostic -> extracts the exact change directory from tool output (verifying flattened `changes/<slug>/`, never `spec/changes/`) and resubmits!
-      (ctx) => {
-        const serializedCtx = JSON.stringify(ctx);
-        expect(serializedCtx).toContain('Gate-1 submission blocked:');
-        expect(serializedCtx).not.toContain('spec/changes/');
-        expect(serializedCtx).not.toContain('spec/grill.md');
-        const dirMatch = /Complete the required files under ((?:spec\/)?changes\/[a-z0-9-]+\/)/.exec(
-          serializedCtx,
-        );
-        expect(dirMatch?.[1]).toBe(`changes/${slug1}/`);
-        const extractedChangeDir = dirMatch![1]!;
-        return fauxAssistantMessage([
-          fauxToolCall('write', {
-            path: `${extractedChangeDir}tasks.md`,
-            content: '- [ ] 1.1 Implement UTF-8 CSV webhook formatter\n',
-          }),
-          fauxToolCall('submit_gate1_review', { summary: 'Add UTF-8 CSV webhook export.' }),
-        ], { stopReason: 'toolUse' });
-      },
       fauxAssistantMessage(
-        'Compiled the CSV webhook export Spec package and submitted it for Gate-1 Maintainer approval.',
+        'Drafted proposal and delta spec; tasks checklist is still pending.',
       ),
-      // Thread 2, Turn 1: writes complete valid change package via `write` tools and replies with 0 questions WITHOUT calling submit_gate1_review
+      // Thread 1, Turn 2: writes missing `tasks.md` -> post-turn disk readiness auto-dispatches Gate 1!
+      fauxAssistantMessage([
+        fauxToolCall('write', {
+          path: `changes/${slug1}/tasks.md`,
+          content: '- [ ] 1.1 Implement UTF-8 CSV webhook formatter\n',
+        }),
+      ], { stopReason: 'toolUse' }),
+      fauxAssistantMessage(
+        'Compiled the CSV webhook export Spec package and checklist; ready for Gate-1 Maintainer approval.',
+      ),
+      // Thread 2, Turn 1: writes complete valid change package in one turn with 0 open questions -> auto-dispatches Gate 1!
       fauxAssistantMessage([
         fauxToolCall('write', {
           path: `changes/${slug2}/proposal.md`,
@@ -819,7 +818,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
         }),
       ], { stopReason: 'toolUse' }),
       fauxAssistantMessage(
-        'Compiled the audit timestamp plan and submitted it for Maintainer review.',
+        'Compiled the audit timestamp plan; ready for Maintainer review.',
       ),
     ]);
 
@@ -832,7 +831,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     });
 
     try {
-      // Thread 1: explicit `submit_gate1_review` tool (self-correcting missing tasks.md in-turn)
+      // Thread 1, Turn 1: incomplete package (missing tasks.md) stays in `intake`
       await runtime.handleRoutedTurn({
         projectId: 'live-chat-proj',
         chatId: 'oc_live_group',
@@ -848,6 +847,24 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
         rawText: '@Bot Add CSV webhook export',
         timestamp: new Date().toISOString(),
       });
+      expect(sb.store.readTaskState('live-chat-proj', slug1).stage).toBe('intake');
+
+      // Thread 1, Turn 2: completing `tasks.md` triggers post-turn canonical disk readiness -> Gate 1!
+      await runtime.handleRoutedTurn({
+        projectId: 'live-chat-proj',
+        chatId: 'oc_live_group',
+        threadId: 'omt_live_1',
+        rootMessageId: 'om_live_root_1',
+        messageId: 'om_live_root_1b',
+        senderId: 'ou_member_live',
+        senderName: 'Member Live',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Add the implementation checklist too',
+        rawText: 'Add the implementation checklist too',
+        timestamp: new Date().toISOString(),
+      });
 
       const task1 = sb.store.readTaskState('live-chat-proj', slug1);
       expect(task1.stage).toBe('plan_review');
@@ -861,7 +878,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       );
       expect(archivedGrill).toContain('Add CSV webhook export.');
 
-      // Thread 2: deterministic post-turn safeguard when complete plan was written with 0 open questions
+      // Thread 2: complete plan written in a single turn with 0 open questions -> auto-dispatches Gate 1!
       await runtime.handleRoutedTurn({
         projectId: 'live-chat-proj',
         chatId: 'oc_live_group',
@@ -1456,7 +1473,7 @@ if (fs.existsSync(tasksPath)) {
     }
   }, 30_000);
 
-  it('supports zero-code spec-bootstrap baseline packages (changes/initialize-baseline-spec/ with initial specs/** and omitted tasks.md) through submit_gate1_review, yellow audit, and spec-sync merge', async () => {
+  it('supports zero-code spec-bootstrap baseline packages (changes/initialize-baseline-spec/ with initial specs/** and omitted tasks.md) through post-turn readiness, yellow audit, and spec-sync merge', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'legacy-ledger',
       baseBranch: 'main',
@@ -1533,14 +1550,11 @@ if (fs.existsSync(tasksPath)) {
               '',
             ].join('\n'),
           }),
-          fauxToolCall('submit_gate1_review', {
-            slug: 'initialize-baseline-spec',
-          }),
         ],
         { stopReason: 'toolUse' },
       ),
       fauxAssistantMessage(
-        'Compiled zero-code baseline Spec package (`changes/initialize-baseline-spec/`, omitting `tasks.md`) and submitted Gate-1 review.',
+        'Compiled zero-code baseline Spec package (`changes/initialize-baseline-spec/`, omitting `tasks.md`) for Gate-1 review.',
       ),
     ]);
 
@@ -1595,4 +1609,582 @@ if (fs.existsSync(tasksPath)) {
       await runtime.dispose();
     }
   });
+
+  it('orchestrates full Phase-12 lifecycle via Bot (post-turn Gate-1 readiness -> async spec-apply -> async fresh spec-verify -> Gate-2 -> semantic in-place post_gate_2_sync merge & contradiction block)', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'bot-orch-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_lead'],
+      members: ['ou_member_1'],
+    });
+
+    // Seed baseline `Spec Repo` with an existing `CONSTITUTION.md` rule that will be semantically
+    // refined in-place by Orchestrator during `post_gate_2_sync` (proving zero duplicate paragraph appends).
+    const preSeedManager = new (await import('../../src/execution/index.js')).DualWorktreeManager({
+      store: sb.store,
+    });
+    const specRepoPath = await preSeedManager.ensureSpecRepo(
+      sb.store.readProjectConfig('bot-orch-proj'),
+    );
+    await fs.writeFile(
+      path.join(specRepoPath, 'CONSTITUTION.md'),
+      [
+        '# Project Constitution',
+        '',
+        '## 1. Tech Stack & Dependency Allowlist',
+        '',
+        '- Node.js 26 LTS and strict TypeScript.',
+        '',
+        '## 2. Architectural & Security Boundaries',
+        '',
+        '- Pagination MUST use legacy numeric page offsets capped at 50 rows per page.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await runGit(specRepoPath, ['add', 'CONSTITUTION.md']);
+    await runGit(specRepoPath, ['commit', '-m', 'Seed baseline pagination rule in CONSTITUTION.md']);
+
+    const observedAsyncLabels: string[] = [];
+    const slugOk = deriveTaskSlugFromPrompt('cursor-pagination', 'omt_p12_ok', new Set());
+    const slugConflict = deriveTaskSlugFromPrompt(
+      'conflicting-rule',
+      'omt_p12_conflict',
+      new Set([slugOk]),
+    );
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      provisioner: sb.provisioner,
+      models: sb.models,
+      auditorModel: sb.auditorModel,
+      useHerdrSupervisor: false,
+      orchestrateLifecycleViaBot: true,
+      bashExecutor: async (req) => {
+        // Execute real git commands in `Spec worktree` / `Code worktree`, and simulate coding/verify CLI runs.
+        if (req.command.startsWith('git ')) {
+          const parts = req.command.match(/(?:[^\s"]+|"[^"]*")+/g) ?? [];
+          const gitArgs = parts.slice(1).map((p) => p.replace(/^"|"$/g, ''));
+          const res = await runGit(req.cwd, gitArgs, { allowFailure: true });
+          return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+        }
+        if (req.command.includes('sim-coder')) {
+          if (req.codeWorktreePath && req.specWorktreePath && req.changeSlug) {
+            await fs.mkdir(path.join(req.codeWorktreePath, 'src'), { recursive: true });
+            await fs.writeFile(
+              path.join(req.codeWorktreePath, 'src', `${req.changeSlug}.ts`),
+              `export const cursorPaginationEnabled = true;\n`,
+              'utf8',
+            );
+            await runGit(req.codeWorktreePath, ['add', '-A']);
+            const st = await runGit(req.codeWorktreePath, ['status', '--porcelain']);
+            if (st.stdout.trim().length > 0) {
+              await runGit(req.codeWorktreePath, [
+                'commit',
+                '-m',
+                `feat(${req.changeSlug}): implement cursor pagination`,
+              ]);
+            }
+            const tasksFile = path.join(req.specWorktreePath, 'changes', req.changeSlug, 'tasks.md');
+            const raw = await fs.readFile(tasksFile, 'utf8');
+            await fs.writeFile(tasksFile, raw.replace(/^-\s*\[\s\]\s+/gm, '- [x] '), 'utf8');
+          }
+          return { exitCode: 0, stdout: 'sim-coder finished and checked off tasks.md\n', stderr: '' };
+        }
+        if (req.command.includes('sim-reviewer')) {
+          return {
+            exitCode: 0,
+            stdout: 'sim-reviewer verified all scenarios cleanly (0 Must Fix).\n',
+            stderr: '',
+          };
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+    });
+
+    // Dynamic responder routes cleanly across concurrent Orchestrator and generic Subagent turns.
+    const seenToolResults = (ctx: { messages: readonly unknown[] }): string =>
+      JSON.stringify(ctx.messages);
+    let task1SyncCommitted = false;
+
+    sb.fauxOrch.setResponses(
+      Array.from({ length: 48 }, () => (ctx) => {
+        const sysMsgs = ctx.messages.filter((m) => m.role === 'system');
+        const sys = JSON.stringify(sysMsgs);
+        const msgs = seenToolResults(ctx);
+        const lastMsg = ctx.messages[ctx.messages.length - 1] as
+          | { role?: string; content?: unknown }
+          | undefined;
+        const lastIsToolResult = lastMsg?.role === 'toolResult';
+
+        // 1. Generic Subagent turns (blank context!)
+        if (sys.includes('generic `Subagent`')) {
+          if (sys.includes('label=`spec-apply`')) {
+            if (!lastIsToolResult) {
+              observedAsyncLabels.push('spec-apply');
+              return fauxAssistantMessage(
+                [
+                  fauxToolCall('report_progress', {
+                    stage: 'coding',
+                    summary: 'Running Coder CLI inside isolated Code worktree',
+                  }),
+                  fauxToolCall('bash', { command: 'sim-coder --run' }),
+                ],
+                { stopReason: 'toolUse' },
+              );
+            }
+            return fauxAssistantMessage(
+              'Coding completed cleanly: all tasks.md items checked off and Code worktree git status is clean.',
+            );
+          }
+
+          if (sys.includes('label=`spec-verify`')) {
+            if (!lastIsToolResult) {
+              observedAsyncLabels.push('spec-verify');
+              return fauxAssistantMessage(
+                [
+                  fauxToolCall('report_progress', {
+                    stage: 'verifying',
+                    summary: 'Running fresh-context Reviewer verification',
+                  }),
+                  fauxToolCall('bash', { command: 'sim-reviewer --verify' }),
+                ],
+                { stopReason: 'toolUse' },
+              );
+            }
+            return fauxAssistantMessage(
+              [
+                'Independent verification passed with 0 Must Fix findings.',
+                '',
+                '```json',
+                JSON.stringify(
+                  {
+                    passed: true,
+                    mustFix: [],
+                    notes: [
+                      {
+                        section: 'code_and_test_quality',
+                        summary: 'Verified cursor pagination end-to-end.',
+                      },
+                    ],
+                    notVerifiedBoundaries: [],
+                    implicitDecisions: [],
+                    scenarioProofs: [
+                      {
+                        scenario: 'Cursor pagination returns opaque nextCursor token',
+                        capability: 'orders/pagination.md',
+                        surface: 'cli',
+                        command: 'sim-reviewer --verify',
+                        observedResult: 'Exited 0 with valid cursor tokens',
+                        verified: true,
+                      },
+                    ],
+                    blastRadius: {
+                      safetyFact: 'Isolated worktree stays clean with zero regression',
+                      proofLevel: 'executed_code',
+                      commandOrTest: 'sim-reviewer --verify',
+                      result: 'passed',
+                    },
+                  },
+                  null,
+                  2,
+                ),
+                '```',
+              ].join('\n'),
+            );
+          }
+        }
+
+        // 2. Orchestrator turns
+        // 2a. Post-Gate-2 semantic `spec-sync` for Task 1 (in-place CONSTITUTION.md refinement + archive)
+        if (
+          sys.includes('Sandbox ceiling stage: `post_gate_2_sync`') &&
+          sys.includes(`Active change slug: \`${slugOk}\``)
+        ) {
+          if (!lastIsToolResult) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('write', {
+                  path: 'CONSTITUTION.md',
+                  content: [
+                    '# Project Constitution',
+                    '',
+                    '## 1. Tech Stack & Dependency Allowlist',
+                    '',
+                    '- Node.js 26 LTS and strict TypeScript.',
+                    '',
+                    '## 2. Architectural & Security Boundaries',
+                    '',
+                    '- Pagination MUST use opaque base64url cursor tokens capped at 100 rows per page.',
+                    '',
+                  ].join('\n'),
+                }),
+                fauxToolCall('write', {
+                  path: 'specs/orders/pagination.md',
+                  content: [
+                    '# Order Cursor Pagination',
+                    '',
+                    '## Purpose & Scope',
+                    'Owns cursor-based order pagination.',
+                    '',
+                    '## Requirements & Scenarios',
+                    '',
+                    '### Opaque Cursor Pagination',
+                    'Order list queries MUST paginate using opaque base64url cursors capped at 100 rows.',
+                    '',
+                  ].join('\n'),
+                }),
+                fauxToolCall('write', {
+                  path: 'OVERVIEW.md',
+                  content: [
+                    '# Project Overview',
+                    '',
+                    '## 1. Mission & Positioning',
+                    'Export service.',
+                    '',
+                    '## 3. Capability Map',
+                    '',
+                    '- [specs/orders/pagination.md](specs/orders/pagination.md): Owns cursor-based order pagination.',
+                    '',
+                  ].join('\n'),
+                }),
+                fauxToolCall('bash', {
+                  command: `git mv changes/${slugOk} changes/archive/2026-12-21-${slugOk}`,
+                }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          if (!task1SyncCommitted) {
+            task1SyncCommitted = true;
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('bash', { command: 'git add -A' }),
+                fauxToolCall('bash', {
+                  command: `git commit -m "sync(${slugOk}): merge spec deltas and archive change"`,
+                }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          return fauxAssistantMessage(
+            `Completed semantic spec-sync for \`${slugOk}\`: refined CONSTITUTION.md pagination rule in-place, updated living specs/orders/pagination.md and OVERVIEW.md Capability Map, and archived to changes/archive/2026-12-21-${slugOk}.`,
+          );
+        }
+
+        // 2b. Post-Gate-2 semantic `spec-sync` for Task 2 (genuine concurrent contradiction -> pause without archiving!)
+        if (
+          sys.includes('Sandbox ceiling stage: `post_gate_2_sync`') &&
+          sys.includes(`Active change slug: \`${slugConflict}\``)
+        ) {
+          return fauxAssistantMessage(
+            [
+              'Paused spec-sync: concurrent change already standardized opaque base64url cursor pagination in CONSTITUTION.md, which contradicts this change attempting to mandate numeric page offsets.',
+              '',
+              '❓ **Maintainer Arbitration**: Keep opaque cursor pagination or override with numeric offsets?',
+              '',
+              '```json',
+              JSON.stringify({
+                contradiction: true,
+                reason:
+                  'Living CONSTITUTION.md mandates opaque cursor pagination while incoming change requires numeric page offsets.',
+              }),
+              '```',
+            ].join('\n'),
+          );
+        }
+
+        // 2c. Gate-1 Approved wakeup -> spawn async `spec-apply` Subagent
+        if (msgs.includes('Start `spec-apply`') && !msgs.includes('Async Subagent Completed')) {
+          if (!lastIsToolResult) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('spawn_subagent', {
+                  mode: 'async',
+                  readOnly: false,
+                  label: 'spec-apply',
+                  task: 'Follow workflow/spec-apply/SKILL.md and run sim-coder.',
+                }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          return fauxAssistantMessage(
+            'Launched background coding Subagent (`spec-apply`); thread remains open for questions.',
+          );
+        }
+
+        // 2d. Async `spec-apply` completion wakeup -> spawn fresh async `spec-verify` Subagent
+        if (
+          msgs.includes('label=spec-apply, status=completed') &&
+          !msgs.includes('label=spec-verify, status=completed')
+        ) {
+          if (!lastIsToolResult) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('spawn_subagent', {
+                  mode: 'async',
+                  readOnly: false,
+                  label: 'spec-verify',
+                  task: 'Follow workflow/spec-verify/SKILL.md and run fresh sim-reviewer.',
+                }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          return fauxAssistantMessage(
+            'Coding finished; launched fresh-context verification Subagent (`spec-verify`).',
+          );
+        }
+
+        // 2e. Async `spec-verify` completion wakeup -> conclude with 0 open questions for Gate-2 dispatch
+        if (msgs.includes('label=spec-verify, status=completed')) {
+          return fauxAssistantMessage(
+            'Fresh-context verification passed with 0 Must Fix; ready for Maintainer Gate-2 approval.',
+          );
+        }
+
+        // 2f. Initial intake for Task 1 (`slugOk`): write complete change package with ZERO `submit_gate1_review` tool!
+        if (sys.includes(`Active change slug: \`${slugOk}\``)) {
+          if (!lastIsToolResult) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('write', {
+                  path: `changes/${slugOk}/proposal.md`,
+                  content: [
+                    '# Change Proposal: Switch to Opaque Cursor Pagination',
+                    '',
+                    '## Why',
+                    'Replace legacy numeric offsets with opaque base64url cursor pagination capped at 100 rows.',
+                    '',
+                    '## Affected Capabilities',
+                    '- `orders/pagination.md` (new)',
+                    '',
+                    '## Out of Scope',
+                    '- GraphQL relay edges',
+                    '',
+                    '## Global Updates',
+                    '',
+                    '### `CONSTITUTION.md`',
+                    '',
+                    '#### `## 2. Architectural & Security Boundaries`',
+                    '- Pagination MUST use opaque base64url cursor tokens capped at 100 rows per page.',
+                    '',
+                  ].join('\n'),
+                }),
+                fauxToolCall('write', {
+                  path: `changes/${slugOk}/specs/orders/pagination.md`,
+                  content: [
+                    '# Order Cursor Pagination',
+                    '',
+                    '## Purpose & Scope',
+                    'Owns cursor-based order pagination.',
+                    '',
+                    '## Requirements & Scenarios',
+                    '',
+                    '### Opaque Cursor Pagination',
+                    'Order list queries MUST paginate using opaque base64url cursors capped at 100 rows.',
+                    '',
+                  ].join('\n'),
+                }),
+                fauxToolCall('write', {
+                  path: `changes/${slugOk}/tasks.md`,
+                  content: '- [ ] 1.1 Implement opaque cursor pagination\n',
+                }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          return fauxAssistantMessage(
+            'Compiled cursor pagination plan (`changes/cursor-pagination/`); ready for Gate-1 Maintainer approval.',
+          );
+        }
+
+        // 2g. Initial intake for Task 2 (`slugConflict`): write conflicting proposal
+        if (sys.includes(`Active change slug: \`${slugConflict}\``)) {
+          if (!lastIsToolResult) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('write', {
+                  path: `changes/${slugConflict}/proposal.md`,
+                  content: [
+                    '# Change Proposal: Numeric Offset Rule',
+                    '',
+                    '## Why',
+                    'Mandate numeric page offsets.',
+                    '',
+                    '## Affected Capabilities',
+                    '- `orders/offsets.md` (new)',
+                    '',
+                    '## Out of Scope',
+                    '- Cursor tokens',
+                    '',
+                  ].join('\n'),
+                }),
+                fauxToolCall('write', {
+                  path: `changes/${slugConflict}/specs/orders/offsets.md`,
+                  content: [
+                    '# Order Offsets',
+                    '',
+                    '## Purpose & Scope',
+                    'Numeric offsets.',
+                    '',
+                    '## Requirements & Scenarios',
+                    '',
+                    '### Offset Query',
+                    'Queries MUST use numeric page offsets.',
+                    '',
+                  ].join('\n'),
+                }),
+                fauxToolCall('write', {
+                  path: `changes/${slugConflict}/tasks.md`,
+                  content: '- [ ] 1.1 Implement numeric offsets\n',
+                }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          return fauxAssistantMessage(
+            'Compiled numeric offset change package; ready for Gate-1 review.',
+          );
+        }
+
+        return fauxAssistantMessage('Acknowledged.');
+      }),
+    );
+
+    try {
+      // 1. Intake Task 1 -> Post-turn canonical disk readiness auto-dispatches Gate 1 with zero `submit_gate1_review` tool!
+      await runtime.handleRoutedTurn({
+        projectId: 'bot-orch-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_p12_ok',
+        rootMessageId: 'om_p12_ok_root',
+        messageId: 'om_p12_ok_root',
+        senderId: 'ou_member_1',
+        senderName: 'Member 1',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'cursor-pagination',
+        rawText: '@Bot cursor-pagination',
+        timestamp: new Date().toISOString(),
+      });
+
+      const task1AtGate1 = sb.store.readTaskState('bot-orch-proj', slugOk);
+      expect(task1AtGate1.stage).toBe('plan_review');
+      expect(task1AtGate1.riskTier).toBe('yellow'); // Global Updates flagged!
+      expect(task1AtGate1.gate1DocToken).toBeTruthy();
+
+      // 2. Approve Gate 1 -> Orchestrator wakes -> async `spec-apply` -> completion wakes Orchestrator -> fresh async `spec-verify` -> Gate 2!
+      const g1Session = runtime.gate.getActiveApprovalSession('bot-orch-proj', slugOk, 'gate_1')!;
+      await g1Session.resolveFromBitable({
+        maintainerId: 'ou_maint_lead',
+        maintainerName: 'Lead Maintainer',
+        decision: 'Approved',
+        remark: 'Approved cursor pagination Global Update.',
+      });
+      await runtime.gate.whenIdle();
+
+      expect(observedAsyncLabels).toEqual(['spec-apply', 'spec-verify']);
+      const task1AtGate2 = sb.store.readTaskState('bot-orch-proj', slugOk);
+      expect(task1AtGate2.stage).toBe('outcome_review');
+      expect(task1AtGate2.gate2DocToken).toBeTruthy();
+
+      // 3. Approve Gate 2 -> Orchestrator wakes in `post_gate_2_sync`, semantically refines CONSTITUTION.md
+      //    in-place (zero stale duplicate paragraph!), updates OVERVIEW.md + specs/**, archives via `git mv`,
+      //    and SpecFirstMerger verifies `verifyPostSpecSyncIntegrity` and merges BOTH Spec and Code baseBranches!
+      const g2Session = runtime.gate.getActiveApprovalSession('bot-orch-proj', slugOk, 'gate_2')!;
+      await g2Session.resolveFromBitable({
+        maintainerId: 'ou_maint_lead',
+        maintainerName: 'Lead Maintainer',
+        decision: 'Approved',
+      });
+      await runtime.gate.whenIdle();
+
+      const task1Merged = sb.store.readTaskState('bot-orch-proj', slugOk);
+      expect(runtime.gate.getRecentFailures()).toEqual([]);
+      expect(task1Merged.stage).toBe('merged');
+      expect(task1Merged.specCommitSha).toBeTruthy();
+      expect(task1Merged.codeCommitSha).toBeTruthy();
+
+      const mergedConstitution = await fs.readFile(
+        path.join(specRepoPath, 'CONSTITUTION.md'),
+        'utf8',
+      );
+      expect(mergedConstitution).toContain('opaque base64url cursor tokens capped at 100 rows');
+      // Old reworded rule MUST be replaced cleanly in-place with ZERO duplicate paragraph append!
+      expect(mergedConstitution).not.toContain('legacy numeric page offsets capped at 50 rows');
+
+      const mergedOverview = await fs.readFile(path.join(specRepoPath, 'OVERVIEW.md'), 'utf8');
+      expect(mergedOverview).toContain('specs/orders/pagination.md');
+      const mergedCode = await fs.readFile(
+        path.join(sb.targetRepoPath, 'src', `${slugOk}.ts`),
+        'utf8',
+      );
+      expect(mergedCode).toContain('cursorPaginationEnabled = true');
+
+      // 4. Task 2: Semantic rule contradiction in `post_gate_2_sync` -> leaves `changes/<slug>` unarchived,
+      //    blocks merge into `blocked` state, and leaves BOTH `Spec` and `Code` `baseBranch` SHAs untouched!
+      await runtime.handleRoutedTurn({
+        projectId: 'bot-orch-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_p12_conflict',
+        rootMessageId: 'om_p12_conflict_root',
+        messageId: 'om_p12_conflict_root',
+        senderId: 'ou_member_1',
+        senderName: 'Member 1',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'conflicting-rule',
+        rawText: '@Bot conflicting-rule',
+        timestamp: new Date().toISOString(),
+      });
+      expect(sb.store.readTaskState('bot-orch-proj', slugConflict).stage).toBe('plan_review');
+
+      const g1Conflict = runtime.gate.getActiveApprovalSession(
+        'bot-orch-proj',
+        slugConflict,
+        'gate_1',
+      )!;
+      await g1Conflict.resolveFromBitable({
+        maintainerId: 'ou_maint_lead',
+        maintainerName: 'Lead Maintainer',
+        decision: 'Approved',
+      });
+      await runtime.gate.whenIdle();
+      expect(sb.store.readTaskState('bot-orch-proj', slugConflict).stage).toBe('outcome_review');
+
+      const specBaseShaBeforeConflict = await getRefSha(specRepoPath, 'refs/heads/develop');
+      const codeBaseShaBeforeConflict = await getRefSha(sb.targetRepoPath, 'refs/heads/develop');
+
+      const g2Conflict = runtime.gate.getActiveApprovalSession(
+        'bot-orch-proj',
+        slugConflict,
+        'gate_2',
+      )!;
+      await g2Conflict.resolveFromBitable({
+        maintainerId: 'ou_maint_lead',
+        maintainerName: 'Lead Maintainer',
+        decision: 'Approved',
+      });
+      await runtime.gate.whenIdle();
+
+      const blockedConflict = sb.store.readTaskState('bot-orch-proj', slugConflict);
+      expect(blockedConflict.stage).toBe('blocked');
+      // Active change folder remains unarchived on disk & base branches are 100% untouched!
+      await expect(
+        fs.access(path.join(blockedConflict.specWorktreePath!, 'changes', slugConflict, 'proposal.md')),
+      ).resolves.toBeUndefined();
+      expect(await getRefSha(specRepoPath, 'refs/heads/develop')).toBe(specBaseShaBeforeConflict);
+      expect(await getRefSha(sb.targetRepoPath, 'refs/heads/develop')).toBe(
+        codeBaseShaBeforeConflict,
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  }, 30_000);
 });

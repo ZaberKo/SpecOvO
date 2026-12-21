@@ -13,7 +13,11 @@ import {
 } from './git.js';
 import { enforcePreSyncSpecGuard } from './pre-sync-guard.js';
 import { assertWithinBoundary, validateBranchRefName, validateSafeIdentifier } from './security.js';
-import { runSpecSyncInWorktree } from './spec-sync.js';
+import {
+  findLatestArchivedChangeFolder,
+  runSpecSyncInWorktree,
+  verifyPostSpecSyncIntegrity,
+} from './spec-sync.js';
 import {
   ExecutionError,
   type MergeAcceptedTaskOptions,
@@ -21,7 +25,7 @@ import {
   type PairedRevertResult,
   type RevertMergedTaskOptions,
 } from './types.js';
-import { DualWorktreeManager } from './worktree-manager.js';
+import { DualWorktreeManager, resolveSpecTreeRoot } from './worktree-manager.js';
 
 /**
  * Per-key FIFO asynchronous mutex ensuring lock-free parallel task development
@@ -177,27 +181,57 @@ export class SpecFirstMerger {
         await assertPrimaryCheckoutPinned(targetRepoPath, baseBranch, 'Target Code Repo');
       }
 
-      // Guard against any pre-sync mutation to living `spec/` inside `Spec worktree` prior to sync.
-      await enforcePreSyncSpecGuard({
-        specWorktreePath,
-        baseBranch,
-      });
+      // Detect whether `Orchestrator` already completed semantic `workflow/spec-sync/SKILL.md`
+      // on `specovo/spec/<slug>` (archiving `changes/<slug>` into `changes/archive/*` and committing).
+      const { specRootPath } = await resolveSpecTreeRoot(specWorktreePath);
+      const activeChangeDir = assertWithinBoundary(
+        path.join(specRootPath, 'changes', task.slug),
+        path.join(specRootPath, 'changes'),
+        'changeDir',
+      );
+      let hasActiveChangeDir = false;
+      try {
+        await fsp.access(activeChangeDir);
+        hasActiveChangeDir = true;
+      } catch {
+        hasActiveChangeDir = false;
+      }
+      const existingArchivedFolder = !hasActiveChangeDir
+        ? await findLatestArchivedChangeFolder(specWorktreePath, task.slug)
+        : null;
+      const isPreSyncedByOrchestrator = !hasActiveChangeDir && existingArchivedFolder !== null;
 
-      // Commit any staged/unstaged changes inside `changes/<slug>/` on `specovo/spec/<slug>` before pulling `baseBranch`.
-      const preSyncStatus = await runGit(specWorktreePath, ['status', '--porcelain']);
-      if (preSyncStatus.stdout.trim().length > 0) {
-        await runGit(specWorktreePath, ['add', '-A']);
+      if (isPreSyncedByOrchestrator) {
+        const preSyncStatus = await runGit(specWorktreePath, ['status', '--porcelain']);
+        if (preSyncStatus.stdout.trim().length > 0) {
+          throw new ExecutionError(
+            'SPEC_SYNC_INVALID',
+            `Spec worktree "${specWorktreePath}" has uncommitted post-sync changes for "${task.slug}".`,
+          );
+        }
+      } else {
+        // Guard against any pre-sync mutation to living `spec/` inside `Spec worktree` prior to sync.
         await enforcePreSyncSpecGuard({
           specWorktreePath,
           baseBranch,
         });
-        const remainingStatus = await runGit(specWorktreePath, ['status', '--porcelain']);
-        if (remainingStatus.stdout.trim().length > 0) {
-          await runGit(specWorktreePath, [
-            'commit',
-            '-m',
-            `Finalize change package ${task.slug} prior to spec-sync`,
-          ]);
+
+        // Commit any staged/unstaged changes inside `changes/<slug>/` on `specovo/spec/<slug>` before pulling `baseBranch`.
+        const preSyncStatus = await runGit(specWorktreePath, ['status', '--porcelain']);
+        if (preSyncStatus.stdout.trim().length > 0) {
+          await runGit(specWorktreePath, ['add', '-A']);
+          await enforcePreSyncSpecGuard({
+            specWorktreePath,
+            baseBranch,
+          });
+          const remainingStatus = await runGit(specWorktreePath, ['status', '--porcelain']);
+          if (remainingStatus.stdout.trim().length > 0) {
+            await runGit(specWorktreePath, [
+              'commit',
+              '-m',
+              `Finalize change package ${task.slug} prior to spec-sync`,
+            ]);
+          }
         }
       }
 
@@ -209,7 +243,8 @@ export class SpecFirstMerger {
         );
       }
 
-      // Step 1: Pull latest `Spec` `baseBranch` into `Spec worktree` and run `spec-sync`.
+      // Step 1: Pull latest `Spec` `baseBranch` into `Spec worktree`, then either verify
+      // `Orchestrator`'s pre-synced semantic merge or run programmatic `spec-sync` + verification.
       const specMergeBaseSha = await getMergeBase(specWorktreePath, 'HEAD', baseBranch);
       const latestSpecBaseSha = await getRefSha(specRepoPath, `refs/heads/${baseBranch}`);
       if (!latestSpecBaseSha) {
@@ -245,22 +280,39 @@ export class SpecFirstMerger {
         }
       }
 
-      const syncResult = await runSpecSyncInWorktree({
-        specWorktreePath,
-        slug: task.slug,
-        baseBranch,
-        mergeBaseSha: specMergeBaseSha,
-        now: options.now,
-        requireAllTasksChecked: options.requireAllTasksChecked,
-      });
+      let archiveRelativePath: string;
+      if (isPreSyncedByOrchestrator) {
+        const integrity = await verifyPostSpecSyncIntegrity({
+          specWorktreePath,
+          slug: task.slug,
+          requireAllTasksChecked: options.requireAllTasksChecked,
+        });
+        archiveRelativePath = integrity.archiveRelativePath;
+      } else {
+        const syncResult = await runSpecSyncInWorktree({
+          specWorktreePath,
+          slug: task.slug,
+          baseBranch,
+          mergeBaseSha: specMergeBaseSha,
+          now: options.now,
+          requireAllTasksChecked: options.requireAllTasksChecked,
+        });
 
-      if (syncResult.contradictions.length > 0) {
-        await resetBranchAndWorktreeToSha(specWorktreePath, preSpecWorktreeSha);
-        return {
-          status: 'paused_for_arbitration',
-          reconciledCode: false,
-          contradictions: syncResult.contradictions,
-        };
+        if (syncResult.contradictions.length > 0) {
+          await resetBranchAndWorktreeToSha(specWorktreePath, preSpecWorktreeSha);
+          return {
+            status: 'paused_for_arbitration',
+            reconciledCode: false,
+            contradictions: syncResult.contradictions,
+          };
+        }
+
+        const integrity = await verifyPostSpecSyncIntegrity({
+          specWorktreePath,
+          slug: task.slug,
+          requireAllTasksChecked: options.requireAllTasksChecked,
+        });
+        archiveRelativePath = integrity.archiveRelativePath;
       }
 
       // Step 2: Merge latest `Code` `baseBranch` into `Code worktree` and reconcile if advanced or conflicted.
@@ -334,7 +386,7 @@ export class SpecFirstMerger {
               baseBranchAdvanced,
               hasGitConflicts,
               conflictedFiles,
-              archiveRelativePath: syncResult.archiveRelativePath,
+              archiveRelativePath,
             });
           } catch (err) {
             await runGit(candidateCodeWorktreePath, ['merge', '--abort'], {
@@ -521,7 +573,7 @@ export class SpecFirstMerger {
           slug: task.slug,
           specCommitSha,
           codeCommitSha,
-          archiveRelativePath: syncResult.archiveRelativePath,
+          archiveRelativePath,
         });
       }
 
@@ -537,7 +589,7 @@ export class SpecFirstMerger {
         status: 'merged',
         specCommitSha,
         codeCommitSha,
-        archiveRelativePath: syncResult.archiveRelativePath,
+        archiveRelativePath,
         reconciledCode,
       };
     });

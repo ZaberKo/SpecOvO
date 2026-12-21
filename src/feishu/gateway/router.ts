@@ -1,7 +1,5 @@
 import type {
-  ChatLogEntry,
   FeishuIncomingMessageEvent,
-  FeishuProjectBinding,
   FeishuProjectStoreAdapter,
   FeishuSdkClient,
   MessageRouteOutcome,
@@ -155,7 +153,8 @@ function toIsoTimestamp(createTime?: string): string {
 
 /**
  * Unified `@Bot` sub-thread (`thread_id`) intake & follow-up router.
- * - Logs all bound group messages passively to `chat-log/`.
+ * - Ignores unmentioned main-group chatter without writing local JSONL files
+ *   (agents query Feishu IM history on demand via `lark-cli`).
  * - Opens/routes `@Bot` sub-threads to persistent per-thread `Orchestrator` sessions.
  * - Routes subsequent replies inside active `thread_id`s without requiring `@Bot`.
  * - Politely blocks regular `Member` `@Bot` requests when `initialized === false`.
@@ -290,22 +289,9 @@ export class FeishuThreadRouter {
       (rawRootId ? aliases.get(rawRootId) : undefined);
 
     const senderName = this.roleSync.getKnownMemberName(projectId, senderId);
-    const logThreadId = existingCanonicalThreadId ?? rawThreadId ?? rawRootId;
 
-    // 1. Always append every human group message to `projects/<id>/chat-log/YYYY-MM-DD.jsonl`.
-    const logEntry: ChatLogEntry = {
-      messageId,
-      ...(logThreadId ? { threadId: logThreadId } : {}),
-      senderId,
-      ...(senderName ? { senderName } : {}),
-      isBotMention: parsed.isBotMention,
-      text: parsed.rawText,
-      timestamp,
-    };
-    await this.store.appendChatLog(projectId, logEntry);
-
-    // 2. If this message is neither inside an active SpecOvO thread nor mentions `@Bot`,
-    //    keep it as passive `chat-log/` history and do NOT trigger `Orchestrator`.
+    // 1. If this message is neither inside an active SpecOvO thread nor mentions `@Bot`,
+    //    ignore unmentioned main-group chatter without writing local JSONL files.
     if (!existingCanonicalThreadId && !parsed.isBotMention) {
       return { kind: "logged_main_group_chatter", messageId };
     }

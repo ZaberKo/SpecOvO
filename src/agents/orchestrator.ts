@@ -25,23 +25,17 @@ import {
   createWriteTool,
 } from '@earendil-works/pi-durable/tools';
 import { Type } from 'typebox';
-import { Value } from 'typebox/value';
 import {
   checkPreSyncSpecImmutability,
   getRefSha,
   isGitRepository,
   runGit,
 } from '../execution/index.js';
-import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
 import {
   SandboxedDurableExecutionEnv,
-  createSearchChatLogTool,
   createUnifiedBwrapBashTool,
 } from './durable-env.js';
-import {
-  archiveConvergedRootGrillToChange,
-  inspectGate1PackageReadiness,
-} from './gate1-readiness.js';
+import type { TaskHerdrSessionController } from './herdr-runtime.js';
 import { createDefaultLegacySpecBootstrapSkill } from './legacy-bootstrap-skill.js';
 import {
   buildOrchestratorSystemPrompt,
@@ -49,17 +43,25 @@ import {
   inspectConclusionFirstReply,
   type ConclusionFirstInspection,
 } from './prompts.js';
-import type {
-  PendingSubagentQuestion,
-  SpecApplyExecutionHandle,
-} from './spec-apply-runner.js';
-import { runExploreSubagent } from './subagents.js';
+import { createPiSkillsExtension } from './skills-extension.js';
+import {
+  buildHerdrCliLaunchSpec,
+  resolveExecutionSlots,
+} from './slots.js';
+import {
+  ensureWorkflowSkillsStaged,
+  runGenericSubagent,
+  startGenericSubagent,
+  type GenericSubagentHandle,
+  type GenericSubagentResult,
+  type PendingSubagentQuestion,
+} from './subagents.js';
 import {
   AgentRuntimeError,
   isMaintainer,
   resolveThreadDurableDirectory,
-  type ChatLogSearchPort,
-  type ChatLogSearchQuery,
+  shellQuote,
+  type AsyncSubagentCompletionEvent,
   type GlobalAgentConfig,
   type LegacyRepoModuleSummary,
   type LegacySpecBootstrapSkillHook,
@@ -201,20 +203,28 @@ function toJsonProbeSummary(summary: LegacyRepoModuleSummary): LegacyRepoModuleS
   };
 }
 
-const RecordCommentResolutionsToolSchema = Type.Object(
-  {
-    resolutions: Type.Array(
-      Type.Object(
-        {
-          commentId: Type.String({ minLength: 1 }),
-          resolutionSummary: Type.String({ minLength: 1 }),
-        },
-        { additionalProperties: false },
-      ),
-    ),
-  },
-  { additionalProperties: false },
-);
+export interface BackgroundSubagentHandle {
+  readonly subagentId?: string;
+  readonly subagentConversationId: string;
+  readonly changeSlug: string;
+  readonly label?: string;
+  isRunning(): boolean;
+  latestHeartbeat(): ProgressHeartbeatEvent | undefined;
+  pendingQuestion(): PendingSubagentQuestion | undefined;
+  deliverBotReply(input: {
+    readonly replyText: string;
+    readonly answeredBy: string;
+    readonly questionId?: string;
+    readonly updatedSpecCommitSha?: string;
+  }): Promise<boolean>;
+  steerSubagent(input: {
+    readonly guidance: string;
+    readonly steeredBy: string;
+    readonly updatedSpecCommitSha?: string;
+  }): Promise<boolean>;
+  cancel(): Promise<void>;
+  readonly result: Promise<unknown>;
+}
 
 interface ActiveOrchestratorSession {
   readonly key: string;
@@ -223,11 +233,11 @@ interface ActiveOrchestratorSession {
   readonly durableDir: string;
   readonly harness: Harness;
   readonly conversation: Conversation;
-  readonly searchQueries: ChatLogSearchQuery[];
   currentSystemPrompt: string;
   currentSandboxStage: SandboxCeilingStage;
   currentSpecWorktreePath?: string;
   currentCodeWorktreePath?: string;
+  currentArtifactsDirPath?: string;
   currentChangeSlug?: string;
   currentApprovedSpecCommitSha?: string;
   currentTargetRepoPath: string;
@@ -235,32 +245,14 @@ interface ActiveOrchestratorSession {
   currentTurnSenderId?: string;
   currentTurnSenderIsAuthorized: boolean;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
-  turnSubmittedGate1: boolean;
   turnRepliedSubagent: boolean;
   turnSteeredSubagent: boolean;
   turnDeniedUnauthorizedEdit: boolean;
-  turnRecordedCommentResolutions: Map<string, string>;
+  turnSpawnedAsyncSubagentId?: string;
+  turnUpdatedSpecCommitSha?: string;
   lastActiveAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
 }
-
-export interface Gate1ReviewToolSubmissionInput {
-  readonly projectId: string;
-  readonly threadId: string;
-  readonly changeSlug: string;
-  readonly specWorktreePath: string;
-  readonly summary?: string;
-}
-
-export interface Gate1ReviewToolSubmissionOutcome {
-  readonly reviewDocUrl?: string;
-  readonly riskTier?: 'green' | 'yellow' | 'red';
-  readonly round?: number;
-}
-
-export type Gate1ReviewSubmitter = (
-  input: Gate1ReviewToolSubmissionInput,
-) => Promise<Gate1ReviewToolSubmissionOutcome>;
 
 export type ApprovedSpecCommitRecorder = (input: {
   readonly projectId: string;
@@ -268,19 +260,22 @@ export type ApprovedSpecCommitRecorder = (input: {
   readonly commitSha: string;
 }) => void | Promise<void>;
 
+export type AsyncSubagentCompletionHandler = (
+  event: AsyncSubagentCompletionEvent,
+) => void | Promise<void>;
+
 export interface ThreadOrchestratorManagerOptions {
   readonly specovoHome: string;
   readonly models: Models | (() => Models);
   readonly globalConfig: GlobalAgentConfig | (() => GlobalAgentConfig);
-  readonly chatLogPort: ChatLogSearchPort;
   readonly bashExecutor: SandboxedBashExecutor;
   readonly worktreePort: WorktreeLifecyclePort;
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
-  readonly onSubmitGate1Review?: Gate1ReviewSubmitter;
   readonly onApprovedSpecCommit?: ApprovedSpecCommitRecorder;
+  readonly onAsyncSubagentCompleted?: AsyncSubagentCompletionHandler;
+  readonly onSubagentProgress?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
+  readonly onSubagentAskBot?: (question: PendingSubagentQuestion) => void | Promise<void>;
   readonly idleHibernationMs?: number;
-  readonly includeRecentBotInvocations?: boolean;
-  readonly maxRecentBotInvocations?: number;
   readonly now?: () => number;
 }
 
@@ -294,8 +289,12 @@ export interface HandleThreadMessageInput {
   readonly changeSlug?: string;
   readonly specWorktreePath?: string;
   readonly codeWorktreePath?: string;
+  readonly artifactsDirPath?: string;
   readonly sandboxStage?: SandboxCeilingStage;
   readonly approvedSpecCommitSha?: string;
+  readonly coderPresetOverride?: string;
+  readonly reviewerPresetOverride?: string;
+  readonly herdrController?: TaskHerdrSessionController;
   readonly allowBatchQuestions?: boolean;
   readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
   readonly signal?: AbortSignal;
@@ -312,50 +311,71 @@ export interface OrchestratorTurnResult {
   readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
   readonly repliedSubagent?: boolean;
   readonly steeredSubagent?: boolean;
+  readonly spawnedAsyncSubagentId?: string;
   readonly updatedSpecCommitSha?: string;
-  readonly recordedCommentResolutions?: Readonly<Record<string, string>>;
   readonly conclusionFirst: ConclusionFirstInspection;
   readonly interviewQuestionCount: number;
-  readonly chatLogQueriesExecuted: readonly ChatLogSearchQuery[];
-  readonly gate1Submitted?: boolean;
   readonly workflowState?: Readonly<DurableThreadWorkflowState>;
 }
 
 /**
  * Manages 1:1 persistent per-thread `@earendil-works/pi-durable` `Orchestrator`
- * sessions stored under `<SPECOVO_HOME>/projects/<id>/durable/`, supporting
- * idle disk hibernation, wake-on-event recovery, agentic `chat-log/` search,
- * Maintainer-only Day-0 / Legacy Spec Bootstrap onboarding, non-blocking Q&A,
- * and `Bot`-buffered incremental `changes/<slug>/` revision steering.
+ * sessions stored under `<SPECOVO_HOME>/projects/<id>/durable/`, installing
+ * `createPiSkillsExtension` (`<available_skills>`) and exposing strictly 3 custom
+ * inter-agent primitives (`spawn_subagent`, `reply_subagent`, `steer_subagent`)
+ * alongside built-in `read`, `write`, `edit`, and `bwrap`-wrapped `bash`.
  */
 export class ThreadOrchestratorManager {
   private readonly options: ThreadOrchestratorManagerOptions;
   private readonly activeSessions = new Map<string, ActiveOrchestratorSession>();
   private readonly sessionOpenLocks = new Map<string, Promise<ActiveOrchestratorSession>>();
-  private readonly backgroundRuns = new Map<string, SpecApplyExecutionHandle>();
+  private readonly backgroundRuns = new Map<string, BackgroundSubagentHandle>();
+  private readonly herdrControllers = new Map<string, TaskHerdrSessionController>();
   private readonly hibernatedThreads = new Set<string>();
   private readonly nowFn: () => number;
   private readonly legacyBootstrapSkill: LegacySpecBootstrapSkillHook;
-  private gate1Submitter?: Gate1ReviewSubmitter;
   private approvedSpecCommitRecorder?: ApprovedSpecCommitRecorder;
+  private asyncSubagentCompletionHandler?: AsyncSubagentCompletionHandler;
 
   public constructor(options: ThreadOrchestratorManagerOptions) {
     this.options = options;
     this.nowFn = options.now ?? Date.now;
     this.legacyBootstrapSkill =
       options.legacyBootstrapSkill ?? createDefaultLegacySpecBootstrapSkill();
-    this.gate1Submitter = options.onSubmitGate1Review;
     this.approvedSpecCommitRecorder = options.onApprovedSpecCommit;
-  }
-
-  public setGate1ReviewSubmitter(submitter: Gate1ReviewSubmitter | undefined): void {
-    this.gate1Submitter = submitter;
+    this.asyncSubagentCompletionHandler = options.onAsyncSubagentCompleted;
   }
 
   public setApprovedSpecCommitRecorder(
     recorder: ApprovedSpecCommitRecorder | undefined,
   ): void {
     this.approvedSpecCommitRecorder = recorder;
+  }
+
+  public setAsyncSubagentCompletionHandler(
+    handler: AsyncSubagentCompletionHandler | undefined,
+  ): void {
+    this.asyncSubagentCompletionHandler = handler;
+  }
+
+  public attachTaskHerdrController(
+    projectId: string,
+    threadId: string,
+    controller: TaskHerdrSessionController | undefined,
+  ): void {
+    const key = this.sessionKey(projectId, threadId);
+    if (controller) {
+      this.herdrControllers.set(key, controller);
+    } else {
+      this.herdrControllers.delete(key);
+    }
+  }
+
+  public getTaskHerdrController(
+    projectId: string,
+    threadId: string,
+  ): TaskHerdrSessionController | undefined {
+    return this.herdrControllers.get(this.sessionKey(projectId, threadId));
   }
 
   private sessionKey(projectId: string, threadId: string): string {
@@ -398,36 +418,103 @@ export class ThreadOrchestratorManager {
     return !this.activeSessions.has(key) && this.hibernatedThreads.has(key);
   }
 
-  public attachBackgroundSpecApply(
+  public attachBackgroundSubagent(
     projectId: string,
     threadId: string,
-    handle: SpecApplyExecutionHandle,
+    handle: BackgroundSubagentHandle,
+    options?: { readonly notifyOnCompletion?: boolean },
   ): void {
     const key = this.sessionKey(projectId, threadId);
     this.backgroundRuns.set(key, handle);
-    void handle.result
-      .finally(() => {
+    const attachedAt = this.nowFn();
+    const shouldNotify = options?.notifyOnCompletion === true;
+
+    void handle.result.then(
+      async (rawResult) => {
         if (this.backgroundRuns.get(key) === handle) {
           this.backgroundRuns.delete(key);
         }
-      })
-      .catch(() => {
-        // Result errors are handled by caller awaiting handle.result.
-      });
+        if (shouldNotify && this.asyncSubagentCompletionHandler) {
+          const genRes = rawResult as Partial<GenericSubagentResult> | undefined;
+          await this.asyncSubagentCompletionHandler({
+            projectId,
+            threadId,
+            changeSlug: handle.changeSlug,
+            subagentId: handle.subagentId ?? handle.subagentConversationId,
+            ...(handle.label ? { label: handle.label } : {}),
+            status: 'completed',
+            answerText: typeof genRes?.answerText === 'string' ? genRes.answerText : '',
+            ...(typeof genRes?.transcriptEntryCount === 'number'
+              ? { transcriptEntryCount: genRes.transcriptEntryCount }
+              : {}),
+            elapsedMs:
+              typeof genRes?.elapsedMs === 'number'
+                ? genRes.elapsedMs
+                : Math.max(0, this.nowFn() - attachedAt),
+          });
+        }
+      },
+      async (error: unknown) => {
+        if (this.backgroundRuns.get(key) === handle) {
+          this.backgroundRuns.delete(key);
+        }
+        if (shouldNotify && this.asyncSubagentCompletionHandler) {
+          const isCancelled =
+            error instanceof AgentRuntimeError && error.code === 'SUBAGENT_CANCELLED';
+          await this.asyncSubagentCompletionHandler({
+            projectId,
+            threadId,
+            changeSlug: handle.changeSlug,
+            subagentId: handle.subagentId ?? handle.subagentConversationId,
+            ...(handle.label ? { label: handle.label } : {}),
+            status: isCancelled ? 'cancelled' : 'error',
+            answerText: '',
+            errorMessage: error instanceof Error ? error.message : String(error),
+            elapsedMs: Math.max(0, this.nowFn() - attachedAt),
+          });
+        }
+      },
+    );
+  }
+
+  public attachBackgroundSpecApply(
+    projectId: string,
+    threadId: string,
+    handle: BackgroundSubagentHandle,
+  ): void {
+    this.attachBackgroundSubagent(projectId, threadId, handle, { notifyOnCompletion: false });
+  }
+
+  public getActiveBackgroundSubagent(
+    projectId: string,
+    threadId: string,
+    subagentId?: string,
+  ): BackgroundSubagentHandle | undefined {
+    const handle = this.backgroundRuns.get(this.sessionKey(projectId, threadId));
+    if (!handle || !handle.isRunning()) {
+      return undefined;
+    }
+    if (
+      subagentId &&
+      handle.subagentId !== subagentId &&
+      handle.subagentConversationId !== subagentId
+    ) {
+      return undefined;
+    }
+    return handle;
   }
 
   public getActiveBackgroundRun(
     projectId: string,
     threadId: string,
-  ): SpecApplyExecutionHandle | undefined {
-    const handle = this.backgroundRuns.get(this.sessionKey(projectId, threadId));
-    return handle?.isRunning() ? handle : undefined;
+  ): BackgroundSubagentHandle | undefined {
+    return this.getActiveBackgroundSubagent(projectId, threadId);
   }
 
   /**
-   * Centrally records a `report_progress` update from `Execution Subagent` into `Orchestrator`'s
-   * durable `ThreadWorkflowDoc` and passive transcript (`type: "write"`) without burning an
-   * extra `Orchestrator` LLM turn.
+   * Centrally records a `report_progress` update from a background `Subagent` into
+   * `Orchestrator`'s durable `ThreadWorkflowDoc` and passive transcript (`type: "write"`)
+   * without burning an extra `Orchestrator` LLM turn.
    */
   public async recordSubagentProgress(
     projectConfig: ProjectAgentConfig,
@@ -473,7 +560,7 @@ export class ThreadOrchestratorManager {
   }
 
   /**
-   * Centrally records a live `ask_bot` question parked by `Execution Subagent` into
+   * Centrally records a live `ask_bot` question parked by a background `Subagent` into
    * `Orchestrator`'s durable `ThreadWorkflowDoc` and passive transcript.
    */
   public async recordSubagentQuestion(
@@ -647,23 +734,15 @@ export class ThreadOrchestratorManager {
 
     const openPromise = (async (): Promise<ActiveOrchestratorSession> => {
       await fs.mkdir(durableDir, { recursive: true });
-      const resolvedHome = path.resolve(this.options.specovoHome);
-      const workflowSkillsDir = path.join(resolvedHome, 'skills', 'workflow');
-      emitCuratedSkillsSync({
-        homeDir: resolvedHome,
-        skillsDir: path.join(resolvedHome, 'skills'),
-        workflowSkillsDir,
-        cliSkillsDir: path.join(resolvedHome, 'skills', 'cli'),
-      });
-      const searchQueries: ChatLogSearchQuery[] = [];
+      const workflowSkillsDir = ensureWorkflowSkillsStaged(this.options.specovoHome);
+      const cliSkillsDir = path.join(path.resolve(this.options.specovoHome), 'skills', 'cli');
 
+      const manager = this;
       const sessionBox: { ref?: ActiveOrchestratorSession } = {};
       const optionsRef = this.options;
-      const modelRefFn = (): ModelRef => this.resolveOrchestratorModelRef();
-      const getGate1Submitter = (): Gate1ReviewSubmitter | undefined => this.gate1Submitter;
-
-      const getActiveRunFn = (): SpecApplyExecutionHandle | undefined =>
-        this.getActiveBackgroundRun(projectConfig.id, threadId);
+      const modelRefFn = (): ModelRef => manager.resolveOrchestratorModelRef();
+      const getActiveRunFn = (subagentId?: string): BackgroundSubagentHandle | undefined =>
+        manager.getActiveBackgroundSubagent(projectConfig.id, threadId, subagentId);
 
       const commitBotSpecRevisionIfDirty = async (
         active: ActiveOrchestratorSession,
@@ -701,6 +780,7 @@ export class ThreadOrchestratorManager {
         const headSha = (await getRefSha(specWorktree, 'HEAD')) ?? undefined;
         if (headSha) {
           active.currentApprovedSpecCommitSha = headSha;
+          active.turnUpdatedSpecCommitSha = headSha;
           await this.approvedSpecCommitRecorder?.({
             projectId: active.currentProjectConfig.id,
             changeSlug: slug,
@@ -710,24 +790,10 @@ export class ThreadOrchestratorManager {
         return headSha;
       };
 
-      const searchChatLogTool = createSearchChatLogTool(
-        this.options.chatLogPort,
-        projectConfig.id,
-        {
-          queriesExecuted: searchQueries,
-          onQuery: async (query) => {
-            const label = query.keyword
-              ? `Searching group chat history for "${query.keyword.slice(0, 48)}"...`
-              : 'Searching group chat history...';
-            await sessionBox.ref?.currentOnToolStep?.(label);
-          },
-        },
-      );
-
       const unifiedBashTool = createUnifiedBwrapBashTool({
         bashExecutor: this.options.bashExecutor,
         onStep: async () => {
-          await sessionBox.ref?.currentOnToolStep?.('Running sandboxed bash inspection...');
+          await sessionBox.ref?.currentOnToolStep?.('Running sandboxed bash command...');
         },
         getExecutionTarget: () => {
           const active = sessionBox.ref;
@@ -743,50 +809,211 @@ export class ThreadOrchestratorManager {
         },
       });
 
-      const delegateExploreTool = defineTool({
-        name: 'delegate_explore_subagent',
+      const spawnSubagentTool = defineTool({
+        name: 'spawn_subagent',
         description:
-          'Spawn a stateless, blank-context read-only Explore Subagent (enforced via kernel-level bwrap --ro-bind mounts) to inspect Target Code Repo or Spec Repo files.',
+          'Spawn a blank-context generic Subagent (read + bwrap bash + report_progress + ask_bot + <available_skills>). Use mode="sync" (default, readOnly=true) for read-only reconnaissance, Feishu Doc/IM reading, or Gate-1 pre-review; use mode="async" (readOnly=false in post_gate_1) for non-blocking background spec-apply/spec-verify CLI supervision.',
         parameters: Type.Object(
           {
-            question: Type.String({
+            task: Type.String({
               minLength: 1,
-              description: 'Focused read-only exploration question for the Explore Subagent.',
+              description:
+                'Focused task brief for the blank-context generic Subagent (include absolute workspace paths and expected output format).',
             }),
+            mode: Type.Optional(
+              Type.Union([Type.Literal('sync'), Type.Literal('async')], {
+                description:
+                  '"sync" (default) waits for answer; "async" starts in background and returns subagentId immediately.',
+              }),
+            ),
+            readOnly: Type.Optional(
+              Type.Boolean({
+                description:
+                  'Whether to confine Subagent to kernel read_only mounts (defaults to true in sync mode; forced true in pre_gate_1/read_only stages).',
+              }),
+            ),
+            label: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description: 'Optional short label (e.g. "explore", "gate1-review", "spec-apply", "spec-verify").',
+              }),
+            ),
           },
           { additionalProperties: false },
         ),
-        replay: 'safe',
+        replay: 'unsafe',
         async execute(rawArgs, _api, toolContext) {
-          const { question } = rawArgs as { question: string };
+          const args = rawArgs as {
+            task: string;
+            mode?: 'sync' | 'async';
+            readOnly?: boolean;
+            label?: string;
+          };
           const active = sessionBox.ref;
-          const activeProj = active?.currentProjectConfig ?? projectConfig;
-          await active?.currentOnToolStep?.('Delegating read-only Explore Subagent...');
+          if (!active) {
+            return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
+          }
+          const activeProj = active.currentProjectConfig;
+          const mode: 'sync' | 'async' = args.mode ?? 'sync';
+          const stageForcesReadOnly =
+            active.currentSandboxStage === 'pre_gate_1' ||
+            active.currentSandboxStage === 'read_only';
+          const effectiveReadOnly = stageForcesReadOnly
+            ? true
+            : (args.readOnly ?? mode !== 'async');
+
           const roots = [
             activeProj.repoPath,
-            active?.currentSpecWorktreePath,
-            active?.currentCodeWorktreePath,
+            workflowSkillsDir,
+            active.currentSpecWorktreePath,
+            active.currentCodeWorktreePath,
+            active.currentArtifactsDirPath,
             '/tmp',
           ].filter((p): p is string => Boolean(p));
 
-          const exploreResult = await runExploreSubagent({
+          const targetCwd =
+            !effectiveReadOnly && active.currentCodeWorktreePath
+              ? active.currentCodeWorktreePath
+              : active.currentSpecWorktreePath ?? activeProj.repoPath;
+
+          const activeHerdr = effectiveReadOnly
+            ? undefined
+            : manager.getTaskHerdrController(activeProj.id, threadId);
+
+          if (mode === 'sync') {
+            await active.currentOnToolStep?.(
+              args.label
+                ? `Running blank-context Subagent (${args.label})...`
+                : 'Running blank-context Subagent...',
+            );
+            const result = await runGenericSubagent({
+              projectId: activeProj.id,
+              threadId,
+              baseBranch: activeProj.baseBranch,
+              task: args.task,
+              mode: 'sync',
+              readOnly: effectiveReadOnly,
+              label: args.label,
+              models: manager.getModels(),
+              model: modelRefFn(),
+              cwd: targetCwd,
+              readableRoots: roots,
+              bashExecutor: optionsRef.bashExecutor,
+              specovoHome: optionsRef.specovoHome,
+              workflowSkillsDirPath: workflowSkillsDir,
+              cliSkillsDirPath: cliSkillsDir,
+              artifactsDirPath: active.currentArtifactsDirPath,
+              changeSlug: active.currentChangeSlug,
+              specWorktreePath: active.currentSpecWorktreePath,
+              codeWorktreePath: active.currentCodeWorktreePath,
+              sandboxStage: effectiveReadOnly ? 'read_only' : active.currentSandboxStage,
+              approvedSpecCommitSha: active.currentApprovedSpecCommitSha,
+              worktreePort: optionsRef.worktreePort,
+              herdrController: activeHerdr,
+              authorConversationId: active.conversation.id,
+              context: toolContext,
+              now: manager.nowFn,
+            });
+            assert.equal(
+              result.blankInitialTranscriptVerified,
+              true,
+              'Sync generic Subagent must start with a verified blank initial transcript',
+            );
+            return {
+              output: [{ type: 'text', text: result.answerText }],
+              details: {
+                subagentId: result.subagentConversationId,
+                mode: 'sync',
+                readOnly: effectiveReadOnly,
+                label: args.label ?? null,
+              },
+            };
+          }
+
+          // mode === 'async'
+          if (!active.currentTurnSenderIsAuthorized) {
+            active.turnDeniedUnauthorizedEdit = true;
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: 'Permission denied: only the task requester or a Project Maintainer may spawn background async Subagents.',
+                },
+              ],
+            };
+          }
+
+          const updatedSpecSha = await commitBotSpecRevisionIfDirty(
+            active,
+            'commit change package before spawning async subagent',
+          );
+
+          await active.currentOnToolStep?.(
+            args.label
+              ? `Launching background Subagent (${args.label})...`
+              : 'Launching background async Subagent...',
+          );
+
+          const handle: GenericSubagentHandle = await startGenericSubagent({
             projectId: activeProj.id,
-            prompt: question,
-            models:
-              typeof optionsRef.models === 'function' ? optionsRef.models() : optionsRef.models,
+            threadId,
+            baseBranch: activeProj.baseBranch,
+            task: args.task,
+            mode: 'async',
+            readOnly: effectiveReadOnly,
+            label: args.label,
+            models: manager.getModels(),
             model: modelRefFn(),
-            cwd: activeProj.repoPath,
+            cwd: targetCwd,
             readableRoots: roots,
             bashExecutor: optionsRef.bashExecutor,
-            changeSlug: active?.currentChangeSlug,
-            specWorktreePath: active?.currentSpecWorktreePath,
-            codeWorktreePath: active?.currentCodeWorktreePath,
-            authorConversationId: active?.conversation.id,
-            context: toolContext,
+            specovoHome: optionsRef.specovoHome,
+            workflowSkillsDirPath: workflowSkillsDir,
+            cliSkillsDirPath: cliSkillsDir,
+            artifactsDirPath: active.currentArtifactsDirPath,
+            changeSlug: active.currentChangeSlug,
+            specWorktreePath: active.currentSpecWorktreePath,
+            codeWorktreePath: active.currentCodeWorktreePath,
+            sandboxStage: effectiveReadOnly ? 'read_only' : active.currentSandboxStage,
+            approvedSpecCommitSha: updatedSpecSha ?? active.currentApprovedSpecCommitSha,
+            worktreePort: optionsRef.worktreePort,
+            herdrController: activeHerdr,
+            authorConversationId: active.conversation.id,
+            maxReworkRounds: manager.getGlobalConfig().orchestrator.maxReworkRounds ?? 3,
+            onProgressReport: async (ev) => {
+              await manager.recordSubagentProgress(activeProj, threadId, ev);
+              await optionsRef.onSubagentProgress?.(ev);
+            },
+            onAskBot: async (q) => {
+              await manager.recordSubagentQuestion(activeProj, threadId, q);
+              await optionsRef.onSubagentAskBot?.(q);
+            },
+            now: manager.nowFn,
           });
+
+          manager.attachBackgroundSubagent(activeProj.id, threadId, handle, {
+            notifyOnCompletion: true,
+          });
+          active.turnSpawnedAsyncSubagentId = handle.subagentId;
+
           return {
-            output: [{ type: 'text', text: exploreResult.answerText }],
-            details: { subagentConversationId: exploreResult.subagentConversationId },
+            output: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  subagentId: handle.subagentId,
+                  status: 'started',
+                  mode: 'async',
+                  label: args.label ?? null,
+                }),
+              },
+            ],
+            details: {
+              subagentId: handle.subagentId,
+              mode: 'async',
+              readOnly: effectiveReadOnly,
+              label: args.label ?? null,
+            },
           };
         },
       });
@@ -794,12 +1021,12 @@ export class ThreadOrchestratorManager {
       const replySubagentTool = defineTool({
         name: 'reply_subagent',
         description:
-          'Deliver the task requester or Project Maintainer execution clarification back to a parked Execution Subagent (`ask_bot`) so it wakes and relays the answer into the live Herdr Coder session without rolling back code or altering approved Spec rules.',
+          'Deliver the task requester or Project Maintainer clarification back to a parked background Subagent (`ask_bot`) so it resumes and relays the answer into the live Herdr session.',
         parameters: Type.Object(
           {
             replyText: Type.String({
               minLength: 1,
-              description: 'Clarification text to deliver to Execution Subagent and live Coder.',
+              description: 'Clarification text to deliver to the parked background Subagent.',
             }),
             questionId: Type.Optional(
               Type.String({
@@ -807,12 +1034,22 @@ export class ThreadOrchestratorManager {
                 description: 'Optional pending questionId from ask_bot.',
               }),
             ),
+            subagentId: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description: 'Optional target background subagentId.',
+              }),
+            ),
           },
           { additionalProperties: false },
         ),
         replay: 'unsafe',
         async execute(rawArgs, api, toolContext) {
-          const args = rawArgs as { replyText: string; questionId?: string };
+          const args = rawArgs as {
+            replyText: string;
+            questionId?: string;
+            subagentId?: string;
+          };
           const active = sessionBox.ref;
           if (!active) {
             return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
@@ -823,15 +1060,15 @@ export class ThreadOrchestratorManager {
               output: [
                 {
                   type: 'text',
-                  text: 'Permission denied: only the task requester or a Project Maintainer may answer Execution Subagent clarifications.',
+                  text: 'Permission denied: only the task requester or a Project Maintainer may answer background Subagent clarifications.',
                 },
               ],
             };
           }
-          const bgRun = getActiveRunFn();
+          const bgRun = getActiveRunFn(args.subagentId);
           if (!bgRun) {
             return {
-              output: [{ type: 'text', text: 'No active Execution Subagent is currently running.' }],
+              output: [{ type: 'text', text: 'No matching active background Subagent is currently running.' }],
             };
           }
           const updatedSpecSha = await commitBotSpecRevisionIfDirty(
@@ -849,7 +1086,7 @@ export class ThreadOrchestratorManager {
               output: [
                 {
                   type: 'text',
-                  text: 'Execution Subagent does not have a matching parked ask_bot question; use steer_subagent if sending proactive mid-run guidance.',
+                  text: 'Background Subagent does not have a matching parked ask_bot question; use steer_subagent if sending proactive mid-run guidance.',
                 },
               ],
             };
@@ -863,7 +1100,7 @@ export class ThreadOrchestratorManager {
             output: [
               {
                 type: 'text',
-                text: 'Delivered clarification signal to Execution Subagent; live Herdr Coder session resumed.',
+                text: 'Delivered clarification signal to background Subagent; live Herdr session resumed.',
               },
             ],
           };
@@ -873,20 +1110,29 @@ export class ThreadOrchestratorManager {
       const steerSubagentTool = defineTool({
         name: 'steer_subagent',
         description:
-          'Steer the running Execution Subagent (and its live Herdr Coder session) with incremental guidance or newly committed changes/<slug>/ requirement updates without killing the session or rolling back Code worktree.',
+          'Steer the running background Subagent (and its live Herdr session) with incremental guidance or newly committed changes/<slug>/ requirement updates without killing Herdr or rolling back Code worktree.',
         parameters: Type.Object(
           {
             guidance: Type.String({
               minLength: 1,
               description:
-                'Concise incremental guidance for Execution Subagent / live Coder (if requirements changed, update changes/<slug>/ files FIRST before calling steer_subagent).',
+                'Concise incremental guidance for the background Subagent / live Coder (if requirements changed, update changes/<slug>/ files FIRST before calling steer_subagent).',
             }),
+            subagentId: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description: 'Optional target background subagentId.',
+              }),
+            ),
           },
           { additionalProperties: false },
         ),
         replay: 'unsafe',
         async execute(rawArgs) {
-          const { guidance } = rawArgs as { guidance: string };
+          const { guidance, subagentId } = rawArgs as {
+            guidance: string;
+            subagentId?: string;
+          };
           const active = sessionBox.ref;
           if (!active) {
             return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
@@ -897,15 +1143,15 @@ export class ThreadOrchestratorManager {
               output: [
                 {
                   type: 'text',
-                  text: 'Permission denied: only the task requester or a Project Maintainer may steer Execution Subagent or modify requirements.',
+                  text: 'Permission denied: only the task requester or a Project Maintainer may steer the background Subagent or modify requirements.',
                 },
               ],
             };
           }
-          const bgRun = getActiveRunFn();
+          const bgRun = getActiveRunFn(subagentId);
           if (!bgRun) {
             return {
-              output: [{ type: 'text', text: 'No active Execution Subagent is currently running.' }],
+              output: [{ type: 'text', text: 'No matching active background Subagent is currently running.' }],
             };
           }
           const updatedSpecSha = await commitBotSpecRevisionIfDirty(
@@ -925,162 +1171,8 @@ export class ThreadOrchestratorManager {
               {
                 type: 'text',
                 text: ok
-                  ? 'Committed any changes/<slug>/ Spec revision and delivered live steering guidance to Execution Subagent.'
-                  : 'Could not steer Execution Subagent (run already finishing).',
-              },
-            ],
-          };
-        },
-      });
-
-      const recordCommentResolutionsTool = defineTool({
-        name: 'record_comment_resolutions',
-        description:
-          'Record structured per-comment resolution summaries (`{ commentId, resolutionSummary }`) after applying inline Cloud Doc review comments to changes/<slug>/.',
-        parameters: RecordCommentResolutionsToolSchema,
-        replay: 'safe',
-        async execute(rawArgs) {
-          if (!Value.Check(RecordCommentResolutionsToolSchema, rawArgs)) {
-            throw new AgentRuntimeError(
-              'INVALID_AUDIT_VERDICT',
-              'Invalid record_comment_resolutions payload',
-            );
-          }
-          const active = sessionBox.ref;
-          if (active) {
-            for (const item of rawArgs.resolutions) {
-              active.turnRecordedCommentResolutions.set(
-                item.commentId.trim(),
-                item.resolutionSummary.trim(),
-              );
-            }
-          }
-          return {
-            output: [
-              {
-                type: 'text',
-                text: `Recorded ${rawArgs.resolutions.length} comment resolution(s).`,
-              },
-            ],
-          };
-        },
-      });
-
-      const submitGate1ReviewTool = defineTool({
-        name: 'submit_gate1_review',
-        description:
-          'Validate the authored Spec change package under changes/<slug>/, archive converged grill.md, run the independent Gate-1 pre-approval auditor, publish the single-page folded Feishu review Cloud Doc, and dispatch Maintainer DM approval cards.',
-        parameters: Type.Object(
-          {
-            slug: Type.Optional(
-              Type.String({
-                minLength: 1,
-                description:
-                  'Target change slug under changes/<slug>/ (defaults to the active thread change slug).',
-              }),
-            ),
-            summary: Type.Optional(
-              Type.String({
-                description: 'Optional 1-sentence summary of the submitted change package.',
-              }),
-            ),
-          },
-          { additionalProperties: false },
-        ),
-        replay: 'safe',
-        async execute(rawArgs) {
-          const parsedArgs = rawArgs as { slug?: string; summary?: string };
-          const active = sessionBox.ref;
-          if (!active) {
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: 'Cannot submit Gate-1 review: Orchestrator session is not initialized.',
-                },
-              ],
-            };
-          }
-          if (active.currentSandboxStage !== 'pre_gate_1') {
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: `Cannot submit Gate-1 review while task is in sandbox stage "${active.currentSandboxStage}".`,
-                },
-              ],
-            };
-          }
-          const activeSlug = (active.currentChangeSlug || '').trim();
-          const requestedSlug = (parsedArgs.slug?.trim() || '').trim();
-          if (activeSlug && requestedSlug && requestedSlug !== activeSlug) {
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: `Gate-1 submission blocked: requested slug "${requestedSlug}" does not match this thread's active change slug "${activeSlug}". Write the change package under changes/${activeSlug}/ and call submit_gate1_review again.`,
-                },
-              ],
-            };
-          }
-          const targetSlug = activeSlug || requestedSlug;
-          const specWorktree = active.currentSpecWorktreePath;
-          if (!targetSlug || !specWorktree) {
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: 'Cannot submit Gate-1 review: active changeSlug or Spec worktree path is not available.',
-                },
-              ],
-            };
-          }
-
-          await active.currentOnToolStep?.(`Validating change package "${targetSlug}" for Gate-1 review...`);
-          const readiness = await inspectGate1PackageReadiness(specWorktree, targetSlug);
-          if (!readiness.ready) {
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: `Gate-1 submission blocked: ${readiness.reason ?? 'incomplete change package'} Complete the required files under changes/${targetSlug}/ and call submit_gate1_review again.`,
-                },
-              ],
-            };
-          }
-
-          await archiveConvergedRootGrillToChange(specWorktree, targetSlug);
-          const submitter = getGate1Submitter();
-          if (!submitter) {
-            active.turnSubmittedGate1 = true;
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: `Validated change package "${targetSlug}" for Gate-1 review.`,
-                },
-              ],
-            };
-          }
-
-          await active.currentOnToolStep?.(
-            `Running Gate-1 pre-review auditor & publishing review Cloud Doc for "${targetSlug}"...`,
-          );
-          const submitted = await submitter({
-            projectId: projectConfig.id,
-            threadId,
-            changeSlug: targetSlug,
-            specWorktreePath: specWorktree,
-            ...(parsedArgs.summary ? { summary: parsedArgs.summary } : {}),
-          });
-          active.turnSubmittedGate1 = true;
-          const docNote = submitted.reviewDocUrl ? ` Review Doc: ${submitted.reviewDocUrl}` : '';
-          const tierNote = submitted.riskTier ? ` (tier=${submitted.riskTier}, round=${submitted.round ?? 1})` : '';
-          return {
-            output: [
-              {
-                type: 'text',
-                text: `Submitted "${targetSlug}" for Gate-1 Maintainer approval${tierNote}.${docNote}`,
+                  ? 'Committed any changes/<slug>/ Spec revision and delivered live steering guidance to background Subagent.'
+                  : 'Could not steer background Subagent (run already finishing).',
               },
             ],
           };
@@ -1097,21 +1189,23 @@ export class ThreadOrchestratorManager {
           ),
         ],
         tools: [
-          searchChatLogTool,
           createReadTool(),
           createWriteTool(),
           createEditTool(),
           unifiedBashTool,
-          delegateExploreTool,
-          submitGate1ReviewTool,
+          spawnSubagentTool,
           replySubagentTool,
           steerSubagentTool,
-          recordCommentResolutionsTool,
         ],
       });
 
       const registry = createRegistry();
       registry.install(OrchestratorExtension);
+      registry.install(
+        createPiSkillsExtension({
+          getSkillDirs: () => [workflowSkillsDir],
+        }),
+      );
 
       const storage = await openNodeJsonlStorage(durableDir, BACKGROUND_CONTEXT);
       const harness = await Harness.open(
@@ -1127,6 +1221,7 @@ export class ThreadOrchestratorManager {
                 workflowSkillsDir,
                 active?.currentSpecWorktreePath,
                 active?.currentCodeWorktreePath,
+                active?.currentArtifactsDirPath,
                 '/tmp',
               ].filter((p): p is string => Boolean(p));
               const writableRoots =
@@ -1181,7 +1276,6 @@ export class ThreadOrchestratorManager {
         durableDir,
         harness,
         conversation,
-        searchQueries,
         currentSystemPrompt: '',
         currentSandboxStage: existingDoc?.sandboxStage ?? 'pre_gate_1',
         currentSpecWorktreePath:
@@ -1192,11 +1286,9 @@ export class ThreadOrchestratorManager {
         currentTargetRepoPath: projectConfig.repoPath,
         currentProjectConfig: projectConfig,
         currentTurnSenderIsAuthorized: true,
-        turnSubmittedGate1: false,
         turnRepliedSubagent: false,
         turnSteeredSubagent: false,
         turnDeniedUnauthorizedEdit: false,
-        turnRecordedCommentResolutions: new Map(),
         lastActiveAt: this.nowFn(),
       };
 
@@ -1215,8 +1307,54 @@ export class ThreadOrchestratorManager {
     }
   }
 
+  private resolveLaunchHintsForPrompt(input: {
+    projectConfig: ProjectAgentConfig;
+    changeSlug?: string;
+    specWorktreePath?: string;
+    codeWorktreePath?: string;
+    artifactsDirPath?: string;
+    cliSkillsDirPath: string;
+    coderPresetOverride?: string;
+    reviewerPresetOverride?: string;
+  }): { coderLaunchHint?: string; reviewerLaunchHint?: string } {
+    if (!input.changeSlug || !input.specWorktreePath || !input.codeWorktreePath) {
+      return {};
+    }
+    try {
+      const slots = resolveExecutionSlots(this.getGlobalConfig(), input.projectConfig, {
+        ...(input.coderPresetOverride ? { coder: input.coderPresetOverride } : {}),
+        ...(input.reviewerPresetOverride ? { reviewer: input.reviewerPresetOverride } : {}),
+      });
+      const coderSpec = buildHerdrCliLaunchSpec({
+        resolvedSlot: slots.coder,
+        codeWorktreePath: input.codeWorktreePath,
+        specWorktreePath: input.specWorktreePath,
+        changeSlug: input.changeSlug,
+        artifactsDirPath: input.artifactsDirPath,
+        skillsDirPath: input.cliSkillsDirPath,
+      });
+      const reviewerSpec = buildHerdrCliLaunchSpec({
+        resolvedSlot: slots.reviewer,
+        codeWorktreePath: input.codeWorktreePath,
+        specWorktreePath: input.specWorktreePath,
+        changeSlug: input.changeSlug,
+        artifactsDirPath: input.artifactsDirPath,
+        skillsDirPath: input.cliSkillsDirPath,
+      });
+      const quoteArgs = (args: readonly string[]): string =>
+        args.map((a) => shellQuote(a)).join(' ');
+      return {
+        coderLaunchHint: `herdr agent start coder --kind ${coderSpec.engine} --pane <pane_id> -- ${quoteArgs(coderSpec.cliArgs)}`,
+        reviewerLaunchHint: `herdr agent start reviewer-r<N> --kind ${reviewerSpec.engine} --pane <pane_id> -- ${quoteArgs(reviewerSpec.cliArgs)}`,
+      };
+    } catch {
+      return {};
+    }
+  }
+
   /**
-   * Handles an incoming `@Bot` thread intake or in-thread follow-up reply.
+   * Handles an incoming `@Bot` thread intake, follow-up reply, gate wakeup, or
+   * async `Subagent` completion wakeup.
    */
   public async handleThreadMessage(
     input: HandleThreadMessageInput,
@@ -1234,12 +1372,15 @@ export class ThreadOrchestratorManager {
         wokeFromHibernation: false,
         conclusionFirst: inspectConclusionFirstReply(politeReply),
         interviewQuestionCount: 0,
-        chatLogQueriesExecuted: [],
       };
     }
 
-    // 2. Check active background spec-apply Subagent for progress Q&A, ask_bot reply, or live steering.
-    const activeRun = this.getActiveBackgroundRun(projectConfig.id, threadId);
+    if (input.herdrController) {
+      this.attachTaskHerdrController(projectConfig.id, threadId, input.herdrController);
+    }
+
+    // 2. Check active background Subagent for progress Q&A, ask_bot reply, or live steering.
+    const activeRun = this.getActiveBackgroundSubagent(projectConfig.id, threadId);
     let activeRunStatusNote: string | undefined;
 
     const { session, wokeFromHibernation } = await this.acquireOrWakeSession(
@@ -1250,12 +1391,15 @@ export class ThreadOrchestratorManager {
       input.changeSlug,
     );
     session.currentOnToolStep = input.onToolStep;
-    session.turnSubmittedGate1 = false;
     session.turnRepliedSubagent = false;
     session.turnSteeredSubagent = false;
     session.turnDeniedUnauthorizedEdit = false;
-    session.turnRecordedCommentResolutions = new Map();
+    session.turnSpawnedAsyncSubagentId = undefined;
+    session.turnUpdatedSpecCommitSha = undefined;
     session.currentTurnSenderId = senderId;
+    if (input.artifactsDirPath) {
+      session.currentArtifactsDirPath = input.artifactsDirPath;
+    }
     if (input.approvedSpecCommitSha) {
       session.currentApprovedSpecCommitSha = input.approvedSpecCommitSha;
     }
@@ -1269,11 +1413,8 @@ export class ThreadOrchestratorManager {
           : 'pre_gate_1');
     session.currentSandboxStage = resolvedSandboxStage;
 
-    // Before Orchestrator executes a post_gate_1 turn, verify and scrub only baseline living
-    // `spec/` paths (`OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/**`) without
-    // passing `approvedGate1CommitSha`—preserving Orchestrator's own uncommitted `grill.md` and
-    // `changes/<slug>/` drafts across multi-turn mid-run clarifications (while external CLIs are
-    // scrubbed against `approvedGate1CommitSha` immediately upon CLI completion).
+    // Preserve Orchestrator's own uncommitted `grill.md` and `changes/<slug>/` drafts while
+    // scrubbing baseline living `spec/` paths before post_gate_1 turns.
     if (
       resolvedSandboxStage === 'post_gate_1' &&
       session.currentSpecWorktreePath &&
@@ -1287,8 +1428,6 @@ export class ThreadOrchestratorManager {
     }
 
     try {
-      const priorQueriesLen = session.searchQueries.length;
-
       let currentWorkflow = await session.harness.snapshot(
         ThreadWorkflowDoc,
         session.conversation.id,
@@ -1316,7 +1455,7 @@ export class ThreadOrchestratorManager {
           );
         } else {
           statusParts.push(
-            `[Live Background Subagent Status]: change="${activeRun.changeSlug}" is actively running.`,
+            `[Live Background Subagent Status]: change="${activeRun.changeSlug}" is actively running (subagentId=${activeRun.subagentId ?? activeRun.subagentConversationId}).`,
           );
         }
         if (pendingQ) {
@@ -1327,302 +1466,301 @@ export class ThreadOrchestratorManager {
         statusParts.push(
           senderAuthorizedForTaskEdits
             ? '[Sender Authorization]: Authorized task requester / Maintainer (may answer via reply_subagent, or update changes/<slug>/ and guide live Coder via steer_subagent without killing or rolling back Code worktree).'
-            : '[Sender Authorization]: Read-only group Member (may ask progress questions ONLY; do NOT modify files or call reply_subagent / steer_subagent).',
+            : '[Sender Authorization]: Read-only group Member (may ask progress questions ONLY; do NOT modify files or call reply_subagent / steer_subagent / async spawn_subagent).',
         );
         activeRunStatusNote = statusParts.join('\n');
       }
 
-    // 3. First-time Maintainer onboarding provisioning & empty-repo vs Legacy Spec Bootstrap branching.
-    let provisionedWorkspace: ProvisionedProjectWorkspace | undefined;
-    let onboardingMode: 'empty_repo_grill' | 'legacy_bootstrap' | null =
-      currentWorkflow?.onboardingMode ?? null;
-    let legacyProbeSummary: LegacyRepoModuleSummaryJson | null =
-      currentWorkflow?.legacyProbeSummary ?? null;
+      // 3. First-time Maintainer onboarding provisioning & empty-repo vs Legacy Spec Bootstrap branching.
+      let provisionedWorkspace: ProvisionedProjectWorkspace | undefined;
+      let onboardingMode: 'empty_repo_grill' | 'legacy_bootstrap' | null =
+        currentWorkflow?.onboardingMode ?? null;
+      let legacyProbeSummary: LegacyRepoModuleSummaryJson | null =
+        currentWorkflow?.legacyProbeSummary ?? null;
 
-    if (!projectConfig.initialized && senderIsMaintainer && !currentWorkflow?.workspaceProvisioned) {
-      if (this.options.worktreePort.provisionInitialWorkspace) {
-        provisionedWorkspace = await this.options.worktreePort.provisionInitialWorkspace(
-          projectConfig.id,
-        );
-        if (provisionedWorkspace.specWorktreePath && !session.currentSpecWorktreePath) {
-          session.currentSpecWorktreePath = provisionedWorkspace.specWorktreePath;
+      if (!projectConfig.initialized && senderIsMaintainer && !currentWorkflow?.workspaceProvisioned) {
+        if (this.options.worktreePort.provisionInitialWorkspace) {
+          provisionedWorkspace = await this.options.worktreePort.provisionInitialWorkspace(
+            projectConfig.id,
+          );
+          if (provisionedWorkspace.specWorktreePath && !session.currentSpecWorktreePath) {
+            session.currentSpecWorktreePath = provisionedWorkspace.specWorktreePath;
+          }
+        }
+
+        const repoEmpty = this.options.worktreePort.isTargetRepoEmpty
+          ? await this.options.worktreePort.isTargetRepoEmpty(projectConfig.repoPath)
+          : true;
+
+        if (repoEmpty) {
+          onboardingMode = 'empty_repo_grill';
+        } else {
+          onboardingMode = 'legacy_bootstrap';
+          await session.currentOnToolStep?.('Probing pre-existing repository modules...');
+          const probed = await this.legacyBootstrapSkill.probeRepository(
+            projectConfig.repoPath,
+            this.options.bashExecutor,
+            projectConfig.id,
+          );
+          legacyProbeSummary = toJsonProbeSummary(probed);
         }
       }
 
-      const repoEmpty = this.options.worktreePort.isTargetRepoEmpty
-        ? await this.options.worktreePort.isTargetRepoEmpty(projectConfig.repoPath)
-        : true;
+      // Commit durable workflow state update in pi-durable BEFORE running the turn.
+      const committedWorkflow = await session.conversation.commit(async (tx) => {
+        const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
+        doc.projectId = projectConfig.id;
+        doc.threadId = threadId;
+        if (!doc.requesterId) {
+          doc.requesterId = senderId;
+        }
+        if (input.changeSlug) {
+          doc.changeSlug = input.changeSlug;
+        }
+        if (session.currentSpecWorktreePath) {
+          doc.specWorktreePath = session.currentSpecWorktreePath;
+        }
+        if (session.currentCodeWorktreePath) {
+          doc.codeWorktreePath = session.currentCodeWorktreePath;
+        }
+        doc.sandboxStage = resolvedSandboxStage;
+        if (resolvedSandboxStage !== 'pre_gate_1') {
+          doc.gate1Approved = true;
+        }
+        if (!projectConfig.initialized) {
+          doc.stage = 'initializing';
+          doc.sandboxStage = 'pre_gate_1';
+        }
+        if (onboardingMode !== null) {
+          doc.onboardingMode = onboardingMode;
+        }
+        if (legacyProbeSummary !== null) {
+          doc.legacyProbeSummary = legacyProbeSummary;
+        }
+        if (provisionedWorkspace || !projectConfig.initialized) {
+          doc.workspaceProvisioned = true;
+        }
+        doc.turnCount += 1;
+        return cloneWorkflowDocState(doc);
+      }, BACKGROUND_CONTEXT);
+      currentWorkflow = committedWorkflow;
 
-      if (repoEmpty) {
-        onboardingMode = 'empty_repo_grill';
-      } else {
-        onboardingMode = 'legacy_bootstrap';
-        await session.currentOnToolStep?.('Probing pre-existing repository modules...');
-        const probed = await this.legacyBootstrapSkill.probeRepository(
-          projectConfig.repoPath,
-          this.options.bashExecutor,
-          projectConfig.id,
-        );
-        legacyProbeSummary = toJsonProbeSummary(probed);
-      }
-    }
+      // 4. If Legacy Spec Bootstrap Skill provides a custom handleInterviewTurn hook, invoke it and persist entries durably.
+      if (
+        !projectConfig.initialized &&
+        onboardingMode === 'legacy_bootstrap' &&
+        this.legacyBootstrapSkill.handleInterviewTurn &&
+        legacyProbeSummary !== null
+      ) {
+        const hookTurn = await this.legacyBootstrapSkill.handleInterviewTurn({
+          projectId: projectConfig.id,
+          threadId,
+          maintainerId: senderId,
+          repoPath: projectConfig.repoPath,
+          specWorktreePath: session.currentSpecWorktreePath,
+          messageText,
+          probeSummary: legacyProbeSummary,
+        });
 
-    // Commit durable workflow state update in pi-durable BEFORE running the turn.
-    const committedWorkflow = await session.conversation.commit(async (tx) => {
-      const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
-      doc.projectId = projectConfig.id;
-      doc.threadId = threadId;
-      if (!doc.requesterId) {
-        doc.requesterId = senderId;
-      }
-      if (input.changeSlug) {
-        doc.changeSlug = input.changeSlug;
-      }
-      if (session.currentSpecWorktreePath) {
-        doc.specWorktreePath = session.currentSpecWorktreePath;
-      }
-      if (session.currentCodeWorktreePath) {
-        doc.codeWorktreePath = session.currentCodeWorktreePath;
-      }
-      doc.sandboxStage = resolvedSandboxStage;
-      if (resolvedSandboxStage !== 'pre_gate_1') {
-        doc.gate1Approved = true;
-      }
-      if (!projectConfig.initialized) {
-        doc.stage = 'initializing';
-        doc.sandboxStage = 'pre_gate_1';
-      }
-      if (onboardingMode !== null) {
-        doc.onboardingMode = onboardingMode;
-      }
-      if (legacyProbeSummary !== null) {
-        doc.legacyProbeSummary = legacyProbeSummary;
-      }
-      if (provisionedWorkspace || !projectConfig.initialized) {
-        doc.workspaceProvisioned = true;
-      }
-      doc.turnCount += 1;
-      return cloneWorkflowDocState(doc);
-    }, BACKGROUND_CONTEXT);
-    currentWorkflow = committedWorkflow;
+        if (hookTurn.updatedGrillMarkdown && session.currentSpecWorktreePath) {
+          const grillPath = path.join(session.currentSpecWorktreePath, 'grill.md');
+          await fs.mkdir(path.dirname(grillPath), { recursive: true });
+          await fs.writeFile(grillPath, hookTurn.updatedGrillMarkdown, 'utf8');
+        }
 
-    // 4. If Legacy Spec Bootstrap Skill provides a custom handleInterviewTurn hook, invoke it and persist entries durably.
-    if (
-      !projectConfig.initialized &&
-      onboardingMode === 'legacy_bootstrap' &&
-      this.legacyBootstrapSkill.handleInterviewTurn &&
-      legacyProbeSummary !== null
-    ) {
-      const hookTurn = await this.legacyBootstrapSkill.handleInterviewTurn({
-        projectId: projectConfig.id,
-        threadId,
-        maintainerId: senderId,
-        repoPath: projectConfig.repoPath,
-        specWorktreePath: session.currentSpecWorktreePath,
-        messageText,
-        probeSummary: legacyProbeSummary,
-      });
-
-      if (hookTurn.updatedGrillMarkdown && session.currentSpecWorktreePath) {
-        const grillPath = path.join(session.currentSpecWorktreePath, 'grill.md');
-        await fs.mkdir(path.dirname(grillPath), { recursive: true });
-        await fs.writeFile(grillPath, hookTurn.updatedGrillMarkdown, 'utf8');
-      }
-
-      await session.conversation.submit(
-        {
-          type: 'write',
-          entry: {
-            kind: 'specovo.legacy-bootstrap.turn',
-            data: {
-              maintainerId: senderId,
-              messageText,
-              replyText: hookTurn.replyText,
-              converged: hookTurn.converged,
+        await session.conversation.submit(
+          {
+            type: 'write',
+            entry: {
+              kind: 'specovo.legacy-bootstrap.turn',
+              data: {
+                maintainerId: senderId,
+                messageText,
+                replyText: hookTurn.replyText,
+                converged: hookTurn.converged,
+              },
             },
           },
+          BACKGROUND_CONTEXT,
+        );
+
+        this.armIdleHibernationTimer(session);
+        const qCount = countInterviewQuestions(hookTurn.replyText);
+        if (!input.allowBatchQuestions && qCount > 1) {
+          throw new AgentRuntimeError(
+            'INVALID_AUDIT_VERDICT',
+            `Legacy Spec Bootstrap Skill reply emitted ${qCount} structured question blocks in one turn; must ask strictly 1 question at a time`,
+          );
+        }
+
+        return {
+          status: 'answered',
+          replyText: hookTurn.replyText,
+          conversationId: String(session.conversation.id),
+          durableDir: session.durableDir,
+          wokeFromHibernation,
+          provisionedWorkspace,
+          onboardingMode,
+          conclusionFirst: inspectConclusionFirstReply(hookTurn.replyText),
+          interviewQuestionCount: qCount,
+          workflowState: committedWorkflow,
+        };
+      }
+
+      // 5. Build lean system prompt (workflow skills come from `createPiSkillsExtension` `<available_skills>`).
+      const legacyCustomSection =
+        onboardingMode === 'legacy_bootstrap' &&
+        legacyProbeSummary !== null &&
+        this.legacyBootstrapSkill.buildSystemPromptSection
+          ? this.legacyBootstrapSkill.buildSystemPromptSection(legacyProbeSummary)
+          : undefined;
+
+      const liveHb = activeRun?.latestHeartbeat();
+      const docLp = committedWorkflow.liveProgress;
+      const preferDocLp = Boolean(docLp && (!liveHb || docLp.updatedAt >= liveHb.timestamp));
+      const liveProgressForPrompt =
+        preferDocLp && docLp
+          ? {
+              stage: docLp.stage,
+              action: docLp.action,
+              reworkRound: docLp.reworkRound,
+              maxReworkRounds: docLp.maxReworkRounds,
+              elapsedMs: docLp.elapsedMs,
+            }
+          : liveHb
+            ? {
+                stage: liveHb.stage,
+                action: liveHb.action,
+                reworkRound: liveHb.reworkRound,
+                maxReworkRounds: liveHb.maxReworkRounds,
+                elapsedMs: liveHb.elapsedMs,
+              }
+            : undefined;
+      const pendingQ =
+        activeRun?.pendingQuestion() ?? committedWorkflow.pendingSubagentQuestion ?? undefined;
+
+      const cliSkillsDirPath = path.join(path.resolve(this.options.specovoHome), 'skills', 'cli');
+      const launchHints =
+        resolvedSandboxStage === 'post_gate_1' || resolvedSandboxStage === 'post_gate_2_sync'
+          ? this.resolveLaunchHintsForPrompt({
+              projectConfig,
+              changeSlug: committedWorkflow.changeSlug ?? undefined,
+              specWorktreePath: session.currentSpecWorktreePath,
+              codeWorktreePath: session.currentCodeWorktreePath,
+              artifactsDirPath: session.currentArtifactsDirPath,
+              cliSkillsDirPath,
+              coderPresetOverride: input.coderPresetOverride,
+              reviewerPresetOverride: input.reviewerPresetOverride,
+            })
+          : {};
+
+      session.currentSystemPrompt = buildOrchestratorSystemPrompt({
+        projectId: projectConfig.id,
+        threadId,
+        baseBranch: projectConfig.baseBranch,
+        initialized: projectConfig.initialized,
+        onboardingMode: onboardingMode ?? undefined,
+        legacyProbeSummary: legacyProbeSummary ?? undefined,
+        legacyCustomSection,
+        activeChangeSlug: committedWorkflow.changeSlug ?? undefined,
+        specWorktreePath: session.currentSpecWorktreePath,
+        codeWorktreePath: session.currentCodeWorktreePath,
+        artifactsDirPath: session.currentArtifactsDirPath,
+        cliSkillsDirPath,
+        sandboxStage: resolvedSandboxStage,
+        ...launchHints,
+        maxReworkRounds: this.getGlobalConfig().orchestrator.maxReworkRounds ?? 3,
+        ...(liveProgressForPrompt ? { liveProgress: liveProgressForPrompt } : {}),
+        ...(pendingQ
+          ? {
+              pendingSubagentQuestion: {
+                questionId: pendingQ.questionId,
+                question: pendingQ.question,
+                ...(pendingQ.contextSummary ? { contextSummary: pendingQ.contextSummary } : {}),
+                ...(pendingQ.sessionName ? { sessionName: pendingQ.sessionName } : {}),
+              },
+            }
+          : {}),
+      });
+
+      await session.conversation.configure(
+        {
+          model: this.resolveOrchestratorModelRef(),
+          cwd: session.currentSpecWorktreePath ?? projectConfig.repoPath,
         },
         BACKGROUND_CONTEXT,
       );
 
-      this.armIdleHibernationTimer(session);
-      const qCount = countInterviewQuestions(hookTurn.replyText);
-      if (!input.allowBatchQuestions && qCount > 1) {
-        throw new AgentRuntimeError(
-          'INVALID_AUDIT_VERDICT',
-          `Legacy Spec Bootstrap Skill reply emitted ${qCount} structured question blocks in one turn; must ask strictly 1 question at a time`,
+      const effectiveContent = activeRunStatusNote
+        ? `${activeRunStatusNote}\n\n${messageText}`
+        : messageText;
+
+      const baseCtx = input.context ?? BACKGROUND_CONTEXT;
+      const turnCtx = input.signal ? withAbortSignal(input.signal, baseCtx) : baseCtx;
+
+      const submission = await session.conversation.submit(
+        {
+          type: 'input',
+          content: effectiveContent,
+          ...(input.messageId ? { requestId: input.messageId } : {}),
+          entry: {
+            kind: 'specovo.feishu.message',
+            data: {
+              senderId,
+              senderName: input.senderName ?? senderId,
+              threadId,
+            },
+          },
+        },
+        turnCtx,
+      );
+
+      const settled = await submission.wait(turnCtx);
+      if (settled.status !== 'done' || settled.type !== 'input') {
+        this.armIdleHibernationTimer(session);
+        throw new Error(
+          `Orchestrator turn settled without answer (settled=${JSON.stringify(settled)})`,
         );
       }
 
-      return {
-        status: 'answered',
-        replyText: hookTurn.replyText,
-        conversationId: String(session.conversation.id),
-        durableDir: session.durableDir,
-        wokeFromHibernation,
-        provisionedWorkspace,
-        onboardingMode,
-        conclusionFirst: inspectConclusionFirstReply(hookTurn.replyText),
-        interviewQuestionCount: qCount,
-        chatLogQueriesExecuted: [],
-        workflowState: committedWorkflow,
-      };
-    }
-
-    // 5. Build refreshed system prompt (zero raw group chat flooding; optional compact @Bot summary).
-    const recentBotInvocations =
-      this.options.includeRecentBotInvocations &&
-      this.options.chatLogPort.listRecentBotInvocations
-        ? await this.options.chatLogPort.listRecentBotInvocations(
-            projectConfig.id,
-            this.options.maxRecentBotInvocations ?? 5,
-          )
-        : undefined;
-
-    const legacyCustomSection =
-      onboardingMode === 'legacy_bootstrap' &&
-      legacyProbeSummary !== null &&
-      this.legacyBootstrapSkill.buildSystemPromptSection
-        ? this.legacyBootstrapSkill.buildSystemPromptSection(legacyProbeSummary)
-        : undefined;
-
-    const liveHb = activeRun?.latestHeartbeat();
-    const docLp = committedWorkflow.liveProgress;
-    const preferDocLp = Boolean(docLp && (!liveHb || docLp.updatedAt >= liveHb.timestamp));
-    const liveProgressForPrompt =
-      preferDocLp && docLp
-        ? {
-            stage: docLp.stage,
-            action: docLp.action,
-            reworkRound: docLp.reworkRound,
-            maxReworkRounds: docLp.maxReworkRounds,
-            elapsedMs: docLp.elapsedMs,
-          }
-        : liveHb
-          ? {
-              stage: liveHb.stage,
-              action: liveHb.action,
-              reworkRound: liveHb.reworkRound,
-              maxReworkRounds: liveHb.maxReworkRounds,
-              elapsedMs: liveHb.elapsedMs,
-            }
-          : undefined;
-    const pendingQ = activeRun?.pendingQuestion() ?? committedWorkflow.pendingSubagentQuestion ?? undefined;
-
-    const workflowSkillsDirPath = path.join(
-      path.resolve(this.options.specovoHome),
-      'skills',
-      'workflow',
-    );
-    session.currentSystemPrompt = buildOrchestratorSystemPrompt({
-      projectId: projectConfig.id,
-      threadId,
-      baseBranch: projectConfig.baseBranch,
-      initialized: projectConfig.initialized,
-      workflowSkillsDirPath,
-      onboardingMode: onboardingMode ?? undefined,
-      legacyProbeSummary: legacyProbeSummary ?? undefined,
-      legacyCustomSection,
-      activeChangeSlug: committedWorkflow.changeSlug ?? undefined,
-      specWorktreePath: session.currentSpecWorktreePath,
-      ...(liveProgressForPrompt ? { liveProgress: liveProgressForPrompt } : {}),
-      ...(pendingQ
-        ? {
-            pendingSubagentQuestion: {
-              questionId: pendingQ.questionId,
-              question: pendingQ.question,
-              ...(pendingQ.contextSummary ? { contextSummary: pendingQ.contextSummary } : {}),
-              ...(pendingQ.sessionName ? { sessionName: pendingQ.sessionName } : {}),
-            },
-          }
-        : {}),
-      recentBotInvocations,
-      maxRecentInvocations: this.options.maxRecentBotInvocations ?? 5,
-    });
-
-    await session.conversation.configure(
-      {
-        model: this.resolveOrchestratorModelRef(),
-        cwd: session.currentSpecWorktreePath ?? projectConfig.repoPath,
-      },
-      BACKGROUND_CONTEXT,
-    );
-
-    const effectiveContent = activeRunStatusNote
-      ? `${activeRunStatusNote}\n\n${messageText}`
-      : messageText;
-
-    const baseCtx = input.context ?? BACKGROUND_CONTEXT;
-    const turnCtx = input.signal ? withAbortSignal(input.signal, baseCtx) : baseCtx;
-
-    const submission = await session.conversation.submit(
-      {
-        type: 'input',
-        content: effectiveContent,
-        ...(input.messageId ? { requestId: input.messageId } : {}),
-        entry: {
-          kind: 'specovo.feishu.message',
-          data: {
-            senderId,
-            senderName: input.senderName ?? senderId,
-            threadId,
-          },
-        },
-      },
-      turnCtx,
-    );
-
-    const settled = await submission.wait(turnCtx);
-    if (settled.status !== 'done' || settled.type !== 'input') {
-      this.armIdleHibernationTimer(session);
-      throw new Error(
-        `Orchestrator turn settled without answer (settled=${JSON.stringify(settled)})`,
+      const assistantEntry = await session.conversation.commit(
+        (tx) => tx.entry(AssistantEntry, settled.answer),
+        BACKGROUND_CONTEXT,
       );
-    }
+      const assistantMsg = assistantEntry?.model?.[0];
+      const replyText = assistantMsg ? contentText(assistantMsg.content).trim() : '';
+      assert.ok(replyText.length >= 0);
 
-    const assistantEntry = await session.conversation.commit(
-      (tx) => tx.entry(AssistantEntry, settled.answer),
-      BACKGROUND_CONTEXT,
-    );
-    const assistantMsg = assistantEntry?.model?.[0];
-    const replyText = assistantMsg ? contentText(assistantMsg.content).trim() : '';
-    assert.ok(replyText.length >= 0);
+      const latestWorkflow = await session.harness.snapshot(
+        ThreadWorkflowDoc,
+        session.conversation.id,
+        BACKGROUND_CONTEXT,
+      );
 
-    const turnSearchQueries = session.searchQueries.slice(priorQueriesLen);
-    const latestWorkflow = await session.harness.snapshot(
-      ThreadWorkflowDoc,
-      session.conversation.id,
-      BACKGROUND_CONTEXT,
-    );
-
-    const recordedResolutionsObj =
-      session.turnRecordedCommentResolutions.size > 0
-        ? Object.fromEntries(session.turnRecordedCommentResolutions.entries())
-        : undefined;
-
-    if (
-      resolvedSandboxStage === 'post_gate_1' &&
-      session.currentSpecWorktreePath &&
-      session.currentChangeSlug &&
-      (await isGitRepository(session.currentSpecWorktreePath))
-    ) {
-      await checkPreSyncSpecImmutability({
-        specWorktreePath: session.currentSpecWorktreePath,
-        baseBranch: projectConfig.baseBranch,
-        restoreOnViolation: true,
-      });
-      const postTurnHead = (await getRefSha(session.currentSpecWorktreePath, 'HEAD')) ?? undefined;
-      if (postTurnHead && postTurnHead !== session.currentApprovedSpecCommitSha) {
-        session.currentApprovedSpecCommitSha = postTurnHead;
-        await this.approvedSpecCommitRecorder?.({
-          projectId: projectConfig.id,
-          changeSlug: session.currentChangeSlug,
-          commitSha: postTurnHead,
+      if (
+        resolvedSandboxStage === 'post_gate_1' &&
+        session.currentSpecWorktreePath &&
+        session.currentChangeSlug &&
+        (await isGitRepository(session.currentSpecWorktreePath))
+      ) {
+        await checkPreSyncSpecImmutability({
+          specWorktreePath: session.currentSpecWorktreePath,
+          baseBranch: projectConfig.baseBranch,
+          restoreOnViolation: true,
         });
+        const postTurnHead = (await getRefSha(session.currentSpecWorktreePath, 'HEAD')) ?? undefined;
+        if (postTurnHead && postTurnHead !== session.currentApprovedSpecCommitSha) {
+          session.currentApprovedSpecCommitSha = postTurnHead;
+          session.turnUpdatedSpecCommitSha = postTurnHead;
+          await this.approvedSpecCommitRecorder?.({
+            projectId: projectConfig.id,
+            changeSlug: session.currentChangeSlug,
+            commitSha: postTurnHead,
+          });
+        }
       }
-    }
 
-    this.armIdleHibernationTimer(session);
+      this.armIdleHibernationTimer(session);
 
       return {
         status: session.turnDeniedUnauthorizedEdit ? 'unauthorized_mid_task_edit' : 'answered',
@@ -1634,11 +1772,14 @@ export class ThreadOrchestratorManager {
         onboardingMode: onboardingMode ?? undefined,
         ...(session.turnRepliedSubagent ? { repliedSubagent: true } : {}),
         ...(session.turnSteeredSubagent ? { steeredSubagent: true } : {}),
-        ...(recordedResolutionsObj ? { recordedCommentResolutions: recordedResolutionsObj } : {}),
+        ...(session.turnSpawnedAsyncSubagentId
+          ? { spawnedAsyncSubagentId: session.turnSpawnedAsyncSubagentId }
+          : {}),
+        ...(session.turnUpdatedSpecCommitSha
+          ? { updatedSpecCommitSha: session.turnUpdatedSpecCommitSha }
+          : {}),
         conclusionFirst: inspectConclusionFirstReply(replyText),
         interviewQuestionCount: countInterviewQuestions(replyText),
-        chatLogQueriesExecuted: turnSearchQueries,
-        gate1Submitted: session.turnSubmittedGate1,
         workflowState: latestWorkflow,
       };
     } finally {

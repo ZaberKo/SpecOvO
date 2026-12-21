@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './skills-extension.js';
 export * from './gate1-readiness.js';
 export * from './legacy-bootstrap-skill.js';
 export * from './prompts.js';

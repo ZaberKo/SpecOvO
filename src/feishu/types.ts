@@ -67,19 +67,6 @@ export interface ProjectRoleRoster {
 }
 
 /**
- * Append-only group chat log record aligned with `projects/<project-id>/chat-log/YYYY-MM-DD.jsonl`.
- */
-export interface ChatLogEntry {
-  messageId: string;
-  threadId?: string;
-  senderId: string;
-  senderName?: string;
-  isBotMention: boolean;
-  text: string;
-  timestamp: string;
-}
-
-/**
  * Decoupled local storage adapter used by Feishu gateway and role sync.
  */
 export interface FeishuProjectStoreAdapter {
@@ -89,7 +76,6 @@ export interface FeishuProjectStoreAdapter {
     projectId: string,
     roles: { readonly maintainers: readonly string[]; readonly members: readonly string[] },
   ): unknown | Promise<unknown>;
-  appendChatLog(projectId: string, entry: ChatLogEntry): unknown | Promise<unknown>;
 }
 
 /**

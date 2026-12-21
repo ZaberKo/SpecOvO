@@ -4,6 +4,8 @@ import { getRefSha, runGit } from './git.js';
 import { assertWithinBoundary, validateBranchRefName, validateSafeIdentifier } from './security.js';
 import {
   ExecutionError,
+  type PostSpecSyncIntegrityOptions,
+  type PostSpecSyncIntegrityResult,
   type SpecRuleContradiction,
   type SpecSyncOptions,
   type SpecSyncResult,
@@ -294,73 +296,6 @@ function renderLivingCapabilityMarkdown(params: {
   }
 
   return `${parts.join('\n\n')}\n`;
-}
-
-interface NormativeClause {
-  polarity: 'positive' | 'negative';
-  stem: string;
-  rawLine: string;
-}
-
-function extractNormativeClauses(prose: string): NormativeClause[] {
-  const clauses: NormativeClause[] = [];
-  const sentences = prose
-    .replace(/\r\n/g, '\n')
-    .split(/(?<=[.!?])\s+|\n+/);
-
-  for (const raw of sentences) {
-    const line = raw.trim();
-    if (!line || line.startsWith('- **WHEN**') || line.startsWith('- **THEN**')) {
-      continue;
-    }
-    const negMatch = /^(.+?)\s+(?:MUST\s+NOT|SHALL\s+NOT)\s+(.+?)[.!]*$/i.exec(line);
-    if (negMatch?.[1] && negMatch[2]) {
-      const stem = `${negMatch[1]} :: ${negMatch[2]}`
-        .toLowerCase()
-        .replace(/[`*_"'()]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      clauses.push({ polarity: 'negative', stem, rawLine: line });
-      continue;
-    }
-    const posMatch = /^(.+?)\s+(?:MUST|SHALL)\s+(?!NOT\b)(.+?)[.!]*$/i.exec(line);
-    if (posMatch?.[1] && posMatch[2]) {
-      const stem = `${posMatch[1]} :: ${posMatch[2]}`
-        .toLowerCase()
-        .replace(/[`*_"'()]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      clauses.push({ polarity: 'positive', stem, rawLine: line });
-    }
-  }
-
-  return clauses;
-}
-
-function detectDirectPolarityConflict(
-  capabilityPath: string,
-  heading: string,
-  baselineText: string,
-  deltaText: string,
-): SpecRuleContradiction | null {
-  const baseClauses = extractNormativeClauses(baselineText);
-  const deltaClauses = extractNormativeClauses(deltaText);
-
-  for (const dc of deltaClauses) {
-    const opposite = baseClauses.find(
-      (bc) => bc.stem === dc.stem && bc.polarity !== dc.polarity,
-    );
-    if (opposite) {
-      return {
-        capabilityPath,
-        requirementHeading: heading,
-        reason: 'Direct normative MUST/SHALL polarity contradiction detected against baseline rule.',
-        baselineSummary: opposite.rawLine,
-        deltaSummary: dc.rawLine,
-      };
-    }
-  }
-  return null;
 }
 
 async function readGitBlobIfExists(
@@ -764,21 +699,11 @@ export async function runSpecSyncInWorktree(options: SpecSyncOptions): Promise<S
             baselineSummary: existing.body.split('\n')[0] ?? '',
             deltaSummary: req.body.split('\n')[0] ?? '',
           });
-        } else if (livingContent) {
-          const polarity = detectDirectPolarityConflict(
-            capRef.canonicalPath,
-            req.heading,
-            livingContent,
-            req.body,
-          );
-          if (polarity) {
-            contradictions.push(polarity);
-          }
         }
       }
     }
 
-    // 2. ADDED requirement conflicts with an existing requirement of the same name (non-idempotent) or opposite MUST/MUST NOT polarity.
+    // 2. ADDED requirement conflicts with an existing requirement of the same name (non-idempotent).
     for (const addedReq of parsedDelta.added) {
       const existing = livingMap.get(addedReq.heading);
       if (
@@ -792,16 +717,6 @@ export async function runSpecSyncInWorktree(options: SpecSyncOptions): Promise<S
           baselineSummary: existing.body.split('\n')[0] ?? '',
           deltaSummary: addedReq.body.split('\n')[0] ?? '',
         });
-      } else if (livingContent) {
-        const polarity = detectDirectPolarityConflict(
-          capRef.canonicalPath,
-          addedReq.heading,
-          livingContent,
-          addedReq.body,
-        );
-        if (polarity) {
-          contradictions.push(polarity);
-        }
       }
     }
 
@@ -867,27 +782,6 @@ export async function runSpecSyncInWorktree(options: SpecSyncOptions): Promise<S
             deltaSummary: 'REMOVED',
           });
         }
-      }
-    }
-  }
-
-  // 5. Global Updates polarity contradiction check against CONSTITUTION.md.
-  for (const update of parsedProposal.globalUpdates) {
-    if (update.targetFile === 'CONSTITUTION.md') {
-      const constPath = path.join(specRootPath, 'CONSTITUTION.md');
-      try {
-        const currentConst = await fs.readFile(constPath, 'utf8');
-        const polarity = detectDirectPolarityConflict(
-          'CONSTITUTION.md',
-          update.sectionHeading,
-          currentConst,
-          update.body,
-        );
-        if (polarity) {
-          contradictions.push(polarity);
-        }
-      } catch {
-        // CONSTITUTION.md will be created during sync.
       }
     }
   }
@@ -1111,5 +1005,301 @@ export async function runSpecSyncInWorktree(options: SpecSyncOptions): Promise<S
     archiveRelativePath,
     commitSha,
     contradictions: [],
+  };
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractOverviewCapabilityMapSection(overviewMarkdown: string): string | null {
+  const lines = overviewMarkdown.replace(/\r\n/g, '\n').split('\n');
+  let startIdx = -1;
+  let endIdx = lines.length;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (/^##\s+/.test(line)) {
+      if (startIdx === -1 && /^##\s+(?:3\.\s*)?capability map\s*$/i.test(line.trim())) {
+        startIdx = i;
+      } else if (startIdx !== -1) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (startIdx === -1) {
+    return null;
+  }
+  return lines.slice(startIdx + 1, endIdx).join('\n');
+}
+
+/**
+ * Locates the newest archived change directory under `changes/archive/` matching
+ * `<slug>`, `<slug>-<N>`, `<YYYY-MM-DD>-<slug>`, or `<YYYY-MM-DD>-<slug>-<N>`.
+ */
+export async function findLatestArchivedChangeFolder(
+  specWorktreePath: string,
+  rawSlug: string,
+): Promise<{
+  folderName: string;
+  archiveFullPath: string;
+  archiveRelativePath: string;
+} | null> {
+  const slug = validateSafeIdentifier(rawSlug, 'slug');
+  const { specRootPath, relPrefix } = await resolveSpecTreeRoot(path.resolve(specWorktreePath));
+  const archiveDir = path.join(specRootPath, 'changes', 'archive');
+
+  let entries;
+  try {
+    entries = await fs.readdir(archiveDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const pattern = new RegExp(`^(?:(\\d{4}-\\d{2}-\\d{2})-)?${escapeRegExp(slug)}(?:-(\\d+))?$`);
+  const matches: Array<{ folderName: string; dateKey: string; suffixNum: number }> = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const m = pattern.exec(entry.name);
+    if (!m) {
+      continue;
+    }
+    const dateKey = m[1] ?? '';
+    const suffixNum = m[2] ? Number.parseInt(m[2], 10) : 1;
+    matches.push({ folderName: entry.name, dateKey, suffixNum });
+  }
+
+  if (matches.length === 0) {
+    return null;
+  }
+
+  matches.sort((a, b) => {
+    const dateCmp = b.dateKey.localeCompare(a.dateKey);
+    if (dateCmp !== 0) {
+      return dateCmp;
+    }
+    if (b.suffixNum !== a.suffixNum) {
+      return b.suffixNum - a.suffixNum;
+    }
+    return b.folderName.localeCompare(a.folderName);
+  });
+
+  const newest = matches[0]!;
+  const archiveFullPath = assertWithinBoundary(
+    path.join(archiveDir, newest.folderName),
+    archiveDir,
+    'archiveDir',
+  );
+  const archiveRelativePath = relPrefix
+    ? `${relPrefix}/changes/archive/${newest.folderName}`
+    : `changes/archive/${newest.folderName}`;
+
+  return {
+    folderName: newest.folderName,
+    archiveFullPath,
+    archiveRelativePath,
+  };
+}
+
+/**
+ * Deterministic post-sync completeness & integrity verifier run after `Orchestrator` executes
+ * `workflow/spec-sync/SKILL.md` (or after `runSpecSyncInWorktree`):
+ * - `changes/<slug>` no longer exists unarchived in `Spec worktree`;
+ * - A matching archived folder exists under `changes/archive/` with valid `proposal.md`;
+ * - `tasks.md` has 0 unchecked `- [ ]` and `>= 1` checked `- [x]` (or honors zero-code `## Global Updates` / `initialize-baseline-spec` rule);
+ * - Every non-retired capability in `Affected Capabilities` exists under living `specs/**` and is referenced in `OVERVIEW.md` `## 3. Capability Map`;
+ * - Every `(retired)` capability no longer exists under living `specs/**`;
+ * - Living `OVERVIEW.md` and `CONSTITUTION.md` exist and are non-empty;
+ * - `git status --porcelain` in `specWorktreePath` is clean (all synced changes committed).
+ */
+export async function verifyPostSpecSyncIntegrity(
+  options: PostSpecSyncIntegrityOptions,
+): Promise<PostSpecSyncIntegrityResult> {
+  const specWorktreePath = path.resolve(options.specWorktreePath);
+  const slug = validateSafeIdentifier(options.slug, 'slug');
+  const requireAllTasksChecked = options.requireAllTasksChecked ?? true;
+
+  const { specRootPath } = await resolveSpecTreeRoot(specWorktreePath);
+
+  // 1. Verify `changes/<slug>` no longer exists unarchived in `Spec worktree`.
+  const activeChangeDir = assertWithinBoundary(
+    path.join(specRootPath, 'changes', slug),
+    path.join(specRootPath, 'changes'),
+    'changeDir',
+  );
+  let activeChangeStillExists = false;
+  try {
+    await fs.access(activeChangeDir);
+    activeChangeStillExists = true;
+  } catch {
+    activeChangeStillExists = false;
+  }
+  if (activeChangeStillExists) {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": unarchived directory "${activeChangeDir}" still exists in Spec worktree.`,
+    );
+  }
+
+  // 2. Locate newest matching archived folder under `changes/archive/`.
+  const archived = await findLatestArchivedChangeFolder(specWorktreePath, slug);
+  if (!archived) {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": no archived folder matching "${slug}" found under changes/archive/.`,
+    );
+  }
+
+  // 3. Read archived `proposal.md` (and `tasks.md` if present).
+  const archivedProposalPath = path.join(archived.archiveFullPath, 'proposal.md');
+  let proposalContent: string;
+  try {
+    proposalContent = await fs.readFile(archivedProposalPath, 'utf8');
+  } catch {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": archived proposal.md missing at "${archivedProposalPath}".`,
+    );
+  }
+  const parsedProposal = parseProposalForSync(proposalContent);
+
+  const archivedTasksPath = path.join(archived.archiveFullPath, 'tasks.md');
+  let hasTasksMd = false;
+  try {
+    const tasksContent = await fs.readFile(archivedTasksPath, 'utf8');
+    hasTasksMd = true;
+    if (requireAllTasksChecked) {
+      verifyTasksMdCompleted(tasksContent, slug);
+    }
+  } catch (err) {
+    if (err instanceof ExecutionError) {
+      throw err;
+    }
+    hasTasksMd = false;
+  }
+
+  const isTasklessBaselineBootstrap =
+    slug === 'initialize-baseline-spec' && !requireAllTasksChecked;
+  if (!hasTasksMd && parsedProposal.affectedCapabilities.length > 0 && !isTasklessBaselineBootstrap) {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": archived change modifies capabilities without a tasks.md checklist.`,
+    );
+  }
+  if (!hasTasksMd && parsedProposal.globalUpdates.length === 0 && !isTasklessBaselineBootstrap) {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": archived zero-code change omits tasks.md without defining ## Global Updates in proposal.md.`,
+    );
+  }
+
+  // 4. Verify living `OVERVIEW.md` and `CONSTITUTION.md` exist and are non-empty.
+  const overviewPath = path.join(specRootPath, 'OVERVIEW.md');
+  const constitutionPath = path.join(specRootPath, 'CONSTITUTION.md');
+
+  let overviewContent: string;
+  try {
+    overviewContent = await fs.readFile(overviewPath, 'utf8');
+  } catch {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": living OVERVIEW.md is missing.`,
+    );
+  }
+  if (overviewContent.trim().length === 0) {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": living OVERVIEW.md is empty.`,
+    );
+  }
+
+  let constitutionContent: string;
+  try {
+    constitutionContent = await fs.readFile(constitutionPath, 'utf8');
+  } catch {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": living CONSTITUTION.md is missing.`,
+    );
+  }
+  if (constitutionContent.trim().length === 0) {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": living CONSTITUTION.md is empty.`,
+    );
+  }
+
+  // 5. Verify every non-retired capability exists under living `specs/**` and is referenced in
+  //    living `OVERVIEW.md` `## 3. Capability Map`, and every `(retired)` capability is absent.
+  const capabilityMapSection = extractOverviewCapabilityMapSection(overviewContent);
+  const syncedCapabilities: string[] = [];
+  const removedCapabilities: string[] = [];
+
+  for (const capRef of parsedProposal.affectedCapabilities) {
+    const livingFullPath = assertWithinBoundary(
+      path.join(specRootPath, ...capRef.canonicalPath.split('/')),
+      path.join(specRootPath, 'specs'),
+      'livingCapabilityPath',
+    );
+
+    if (capRef.retired) {
+      let stillExists = false;
+      try {
+        await fs.access(livingFullPath);
+        stillExists = true;
+      } catch {
+        stillExists = false;
+      }
+      if (stillExists) {
+        throw new ExecutionError(
+          'SPEC_SYNC_INVALID',
+          `Post-sync verification failed for "${slug}": retired capability "${capRef.canonicalPath}" still exists under living specs/.`,
+        );
+      }
+      removedCapabilities.push(capRef.canonicalPath);
+    } else {
+      let capContent: string;
+      try {
+        capContent = await fs.readFile(livingFullPath, 'utf8');
+      } catch {
+        throw new ExecutionError(
+          'SPEC_SYNC_INVALID',
+          `Post-sync verification failed for "${slug}": living capability "${capRef.canonicalPath}" does not exist.`,
+        );
+      }
+      if (capContent.trim().length === 0) {
+        throw new ExecutionError(
+          'SPEC_SYNC_INVALID',
+          `Post-sync verification failed for "${slug}": living capability "${capRef.canonicalPath}" is empty.`,
+        );
+      }
+      if (capabilityMapSection === null || !capabilityMapSection.includes(capRef.canonicalPath)) {
+        throw new ExecutionError(
+          'SPEC_SYNC_INVALID',
+          `Post-sync verification failed for "${slug}": living OVERVIEW.md Capability Map does not reference "${capRef.canonicalPath}".`,
+        );
+      }
+      syncedCapabilities.push(capRef.canonicalPath);
+    }
+  }
+
+  // 6. Verify `git status --porcelain` in `specWorktreePath` is clean (all synced changes committed).
+  const statusRes = await runGit(specWorktreePath, ['status', '--porcelain']);
+  if (statusRes.stdout.trim().length > 0) {
+    throw new ExecutionError(
+      'SPEC_SYNC_INVALID',
+      `Post-sync verification failed for "${slug}": Spec worktree has uncommitted changes:\n${statusRes.stdout.trim()}`,
+    );
+  }
+
+  return {
+    archiveRelativePath: archived.archiveRelativePath,
+    syncedCapabilities,
+    removedCapabilities,
   };
 }

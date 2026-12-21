@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import type { SpecovoStore } from '../storage/index.js';
 import { assertStageCeilingAuthorized } from './auth-guard.js';
@@ -22,9 +24,59 @@ import {
   type BwrapExecResult,
   type BwrapMountEntry,
   type PathAccessEvaluation,
+  type SandboxCallerRole,
   WorktreeError,
 } from './types.js';
 import { DualWorktreeManager } from './worktree-manager.js';
+
+const requireFromExecution = createRequire(import.meta.url);
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolvePackagedLarkCliBinDir(): Promise<string | undefined> {
+  try {
+    const pkgJsonPath = requireFromExecution.resolve('@larksuite/cli/package.json');
+    const binDir = path.join(path.dirname(pkgJsonPath), 'bin');
+    return (await pathExists(binDir)) ? binDir : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveShortTaskLarkHomeDir(projectLarkHome: string): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(path.resolve(projectLarkHome))
+    .digest('hex')
+    .slice(0, 12);
+  return path.posix.join('/tmp', `spv-home-${digest}`);
+}
+
+function prependPathEntry(currentPath: string | undefined, dir: string): string {
+  const entries = (currentPath ?? '')
+    .split(path.delimiter)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0 && segment !== dir);
+  return [dir, ...entries].join(path.delimiter);
+}
+
+function appendPathEntry(currentPath: string | undefined, dir: string): string {
+  const entries = (currentPath ?? '')
+    .split(path.delimiter)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  if (entries.includes(dir)) {
+    return entries.join(path.delimiter);
+  }
+  return [...entries, dir].join(path.delimiter);
+}
 
 const HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS: readonly RegExp[] = [
   /bwrap:\s*Creating new namespace failed:\s*(?:Function not implemented|Operation not permitted|Permission denied)/i,
@@ -437,18 +489,107 @@ export class BwrapSandbox {
     // Mask entire SPECOVO_HOME (`config.jsonc`, `projects/*/state/`, `durable/`, `chat-log/`, other projects, sibling worktrees).
     appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
 
-  // Expose actor-scoped platform skills strictly read-only:
-    // `post_gate_1` / `post_gate_2_sync` bind ONLY `SPECOVO_HOME/skills/cli` so external coding CLIs
-    // inside Herdr never discover `skills/workflow/` (`spec-grill`, `spec-plan`, `spec-bootstrap`).
-    const skillsMountPath =
-      stage === 'post_gate_1' || stage === 'post_gate_2_sync'
-        ? manager.paths.cliSkillsDir
-        : manager.paths.skillsDir;
+    // Fail-closed default: untrusted callers without explicit `callerRole` run with the strictest
+    // external CLI ceiling (`subagent_cli`).
+    const callerRole: SandboxCallerRole = options.callerRole ?? 'subagent_cli';
+    const isInternalAgent = callerRole === 'orchestrator' || callerRole === 'subagent_internal';
+
+    // Expose actor-scoped platform skills strictly read-only:
+    // - Internal `pi-durable` agents (`orchestrator` | `subagent_internal`) see full `SPECOVO_HOME/skills`
+    //   across all stages (including `skills/workflow/` such as `herdr` and `lark-*`).
+    // - External CLIs (`subagent_cli`) see ONLY `SPECOVO_HOME/skills/cli` and never `skills/workflow/`.
+    const skillsMountPath = isInternalAgent
+      ? manager.paths.skillsDir
+      : manager.paths.cliSkillsDir;
     appendMount(mounts, args, {
       kind: 'ro-bind-try',
       src: skillsMountPath,
       dest: skillsMountPath,
     });
+
+    // Always mask the host user's personal `~/.lark-cli` and `~/.local/share/lark-cli` whenever those
+    // directories exist on the host so personal host `lark-cli` sessions never leak into any sandbox.
+    const hostHome = path.resolve(os.homedir());
+    const hostLarkCliDir = path.join(hostHome, '.lark-cli');
+    const hostLarkDataDir = path.join(hostHome, '.local', 'share', 'lark-cli');
+    const [hasHostLarkCliDir, hasHostLarkDataDir] = await Promise.all([
+      pathExists(hostLarkCliDir),
+      pathExists(hostLarkDataDir),
+    ]);
+
+    if (hasHostLarkCliDir) {
+      appendMount(mounts, args, { kind: 'tmpfs', dest: hostLarkCliDir });
+      appendMount(mounts, args, { kind: 'remount-ro', dest: hostLarkCliDir });
+    }
+    if (hasHostLarkDataDir) {
+      appendMount(mounts, args, { kind: 'tmpfs', dest: hostLarkDataDir });
+      appendMount(mounts, args, { kind: 'remount-ro', dest: hostLarkDataDir });
+    }
+
+    // Mount the per-project isolated `lark-cli` profile read-write (for refreshed `tenant_access_token`
+    // caching) strictly for internal `pi-durable` agents (`orchestrator` | `subagent_internal`).
+    let syntheticLarkHome: string | undefined;
+    if (isInternalAgent) {
+      const projectLarkHome = path.join(manager.paths.projectDir(project.id), 'lark-home');
+      const projectLarkCliDir = path.join(projectLarkHome, '.lark-cli');
+      const projectLarkDataDir = path.join(projectLarkHome, '.local', 'share', 'lark-cli');
+      const [hasProjectLarkCliDir, hasProjectLarkDataDir] = await Promise.all([
+        pathExists(projectLarkCliDir),
+        pathExists(projectLarkDataDir),
+      ]);
+
+      if (hasProjectLarkCliDir || hasProjectLarkDataDir) {
+        const canBindDirectlyOntoHostHome =
+          (!hasProjectLarkCliDir || hasHostLarkCliDir) &&
+          (!hasProjectLarkDataDir || hasHostLarkDataDir);
+
+        if (canBindDirectlyOntoHostHome) {
+          if (hasProjectLarkCliDir) {
+            appendMount(mounts, args, {
+              kind: 'bind',
+              src: projectLarkCliDir,
+              dest: hostLarkCliDir,
+            });
+          }
+          if (hasProjectLarkDataDir) {
+            appendMount(mounts, args, {
+              kind: 'bind',
+              src: projectLarkDataDir,
+              dest: hostLarkDataDir,
+            });
+          }
+        } else {
+          // Under `--ro-bind / /`, `bwrap` cannot mkdir new mountpoints directly in read-only `$HOME`
+          // when the host has no `~/.lark-cli` or `~/.local/share/lark-cli`. Bind them into a
+          // deterministic synthetic HOME beneath writable `/tmp` and preserve Git config read-only.
+          syntheticLarkHome = resolveShortTaskLarkHomeDir(projectLarkHome);
+          if (hasProjectLarkCliDir) {
+            appendMount(mounts, args, {
+              kind: 'bind',
+              src: projectLarkCliDir,
+              dest: path.posix.join(syntheticLarkHome, '.lark-cli'),
+            });
+          }
+          if (hasProjectLarkDataDir) {
+            appendMount(mounts, args, {
+              kind: 'bind',
+              src: projectLarkDataDir,
+              dest: path.posix.join(syntheticLarkHome, '.local', 'share', 'lark-cli'),
+            });
+          }
+          appendMount(mounts, args, {
+            kind: 'ro-bind-try',
+            src: path.join(hostHome, '.gitconfig'),
+            dest: path.posix.join(syntheticLarkHome, '.gitconfig'),
+          });
+          appendMount(mounts, args, {
+            kind: 'ro-bind-try',
+            src: path.join(hostHome, '.config', 'git'),
+            dest: path.posix.join(syntheticLarkHome, '.config', 'git'),
+          });
+        }
+      }
+    }
 
     // Restore primary checkouts strictly read-only when present.
     if (await isGitRepository(specRepoPath)) {
@@ -469,6 +610,7 @@ export class BwrapSandbox {
 
     let taskArtifactsPath: string | undefined;
     let taskRuntimePath: string | undefined;
+    let shortRuntimeMount: string | undefined;
 
     if (stage === 'read_only') {
       // Kernel-level read-only exploration ceiling: zero writable repo/worktree mounts; only `/tmp` is writable.
@@ -527,7 +669,7 @@ export class BwrapSandbox {
             src: taskRuntimePath,
             dest: taskRuntimePath,
           });
-          const shortRuntimeMount = resolveShortTaskRuntimeSocketDir(taskRuntimePath);
+          shortRuntimeMount = resolveShortTaskRuntimeSocketDir(taskRuntimePath);
           appendMount(mounts, args, {
             kind: 'bind',
             src: taskRuntimePath,
@@ -580,6 +722,42 @@ export class BwrapSandbox {
       blockedEnvVars: discoveredSecretEnvVars,
       extraEnv: options.extraEnv,
     });
+
+    if (isInternalAgent) {
+      if (syntheticLarkHome) {
+        if (options.extraEnv?.HOME === undefined) {
+          env.HOME = syntheticLarkHome;
+        }
+        if (options.extraEnv?.XDG_DATA_HOME === undefined) {
+          env.XDG_DATA_HOME = path.posix.join(syntheticLarkHome, '.local', 'share');
+        }
+      }
+      const larkCliBinDir = await resolvePackagedLarkCliBinDir();
+      if (larkCliBinDir) {
+        env.PATH = prependPathEntry(env.PATH, larkCliBinDir);
+      }
+    }
+
+    if (callerRole === 'subagent_internal' && shortRuntimeMount) {
+      const defaultHerdrSocket = path.posix.join(shortRuntimeMount, 'h.sock');
+      const defaultHerdrConfig = path.posix.join(shortRuntimeMount, 'c.toml');
+      if (options.extraEnv?.HERDR_ENV === undefined) {
+        env.HERDR_ENV = '1';
+      }
+      if (options.extraEnv?.HERDR_SOCKET_PATH === undefined) {
+        env.HERDR_SOCKET_PATH = defaultHerdrSocket;
+      }
+      if (options.extraEnv?.HC_SOCKET === undefined) {
+        env.HC_SOCKET = defaultHerdrSocket;
+      }
+      if (options.extraEnv?.HERDR_CONFIG_PATH === undefined) {
+        env.HERDR_CONFIG_PATH = defaultHerdrConfig;
+      }
+      const hostLocalBinDir = path.join(hostHome, '.local', 'bin');
+      if (await pathExists(hostLocalBinDir)) {
+        env.PATH = appendPathEntry(env.PATH, hostLocalBinDir);
+      }
+    }
 
     return {
       binary: bwrapBinary,
@@ -701,8 +879,9 @@ export class BwrapSandbox {
       // against `changes/<slug>/{proposal.md,specs/**}` post-Gate-1; `Orchestrator` (`Bot`) is
       // authorized to author and commit `changes/<slug>/` revisions while baseline living `spec/`
       // (`OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/**`) stays locked for all.
+      const effectiveCallerRole: SandboxCallerRole = options.callerRole ?? 'subagent_cli';
       const postGateApprovedSha =
-        options.stage === 'post_gate_1' && options.callerRole !== 'orchestrator'
+        options.stage === 'post_gate_1' && effectiveCallerRole !== 'orchestrator'
           ? (options.task.latestApprovedSpecCommitSha ?? options.task.gate1ApprovedSpecCommitSha)
           : undefined;
       const guardOptions = {

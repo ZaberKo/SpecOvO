@@ -682,6 +682,22 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           };
         }
 
+        if (req.command.includes('lark-cli im +chat-messages-list')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              messages: [
+                {
+                  message_id: 'om_chatter_1',
+                  sender_id: 'ou_member_2',
+                  text: 'Excel on Windows garbles UTF-8 CSV exports unless we prepend a UTF-8 BOM!',
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        }
+
         return { exitCode: 0, stdout: 'ok\n', stderr: '' };
       };
 
@@ -727,6 +743,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           auditorModel,
           provisioner,
           bashExecutor,
+          orchestrateLifecycleViaBot: false,
           legacyBootstrapSkill,
           resolveMemberName,
           heartbeatIntervalMs: 30,
@@ -1085,11 +1102,15 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(passiveOutcome.kind).toBe('logged_main_group_chatter');
         expect(exportBot.feishu.threadReplies.length).toBe(repliesBeforeChatter);
 
-        // Member `ou_member_1` opens Task A (`task-a-bom`) via `@Bot` and Orchestrator agentically queries `search_chat_log`!
+        // Member `ou_member_1` opens Task A (`task-a-bom`) via `@Bot` and Orchestrator queries group IM history via sandboxed `bash` (`lark-cli im`)!
         let capturedSearchToolOutput = '';
         fauxOrch.setResponses([
           fauxAssistantMessage(
-            [fauxToolCall('search_chat_log', { keyword: 'BOM' })],
+            [
+              fauxToolCall('bash', {
+                command: 'lark-cli im +chat-messages-list --chat-id oc_export_group --query BOM',
+              }),
+            ],
             { stopReason: 'toolUse' },
           ),
           (ctx) => {
@@ -1291,23 +1312,26 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
                 path: path.join(taskAChangeDir, 'specs', 'export', 'csv.md'),
                 content: revisedCsvDelta,
               }),
-              fauxToolCall('record_comment_resolutions', {
-                resolutions: [
-                  {
-                    commentId: 'cmt_e2e_1',
-                    resolutionSummary: 'Updated proposal.md batch cap to 10,000 rows.',
-                  },
-                  {
-                    commentId: 'cmt_e2e_2',
-                    resolutionSummary: 'Updated specs/export/csv.md clause to 10,000 rows.',
-                  },
-                ],
-              }),
             ],
             { stopReason: 'toolUse' },
           ),
           fauxAssistantMessage(
-            'Raised batch cap to 10,000 rows across proposal.md and specs/export/csv.md.',
+            [
+              'Raised batch cap to 10,000 rows across proposal.md and specs/export/csv.md.',
+              '',
+              '```json',
+              JSON.stringify(
+                {
+                  resolutions: {
+                    cmt_e2e_1: 'Updated proposal.md batch cap to 10,000 rows.',
+                    cmt_e2e_2: 'Updated specs/export/csv.md clause to 10,000 rows.',
+                  },
+                },
+                null,
+                2,
+              ),
+              '```',
+            ].join('\n'),
           ),
         ]);
 
@@ -2204,6 +2228,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           auditorModel,
           provisioner,
           bashExecutor,
+          orchestrateLifecycleViaBot: false,
           legacyBootstrapSkill,
           resolveMemberName,
           progressHeartbeatIntervalMs: 40,

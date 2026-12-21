@@ -5,7 +5,6 @@ import {
   ThreadOrchestratorManager,
   inspectGate1PackageReadiness,
   readProposalDigest,
-  type ChatLogSearchPort,
   type LegacySpecBootstrapSkillHook,
   type SandboxedBashExecutor,
 } from '../agents/index.js';
@@ -23,10 +22,7 @@ import type {
 } from '../feishu/types.js';
 import type { SpecovoStore, TaskState } from '../storage/index.js';
 import { GateWorkflowEngine } from './gate-workflow.js';
-import {
-  INITIALIZATION_TASK_SLUG,
-  ProjectOnboardingWorkflow,
-} from './onboarding-workflow.js';
+import { ProjectOnboardingWorkflow } from './onboarding-workflow.js';
 import {
   streamOrchestratorTurnInThread,
   type ThreadAliasRegistrar,
@@ -50,7 +46,8 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly sandbox?: BwrapSandbox;
   readonly bashExecutor?: SandboxedBashExecutor;
   readonly useHerdrSupervisor?: boolean;
-  readonly chatLogPort?: ChatLogSearchPort;
+  readonly orchestrateLifecycleViaBot?: boolean;
+  readonly enableOrchestratorSpecSync?: boolean;
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly bitableSync?: GateBitableSyncPort;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
@@ -181,6 +178,8 @@ export function createSpecovoWorkflowRuntime(
     options.bashExecutor ?? sandbox.createStoreBackedBashExecutor(options.store);
   const effectiveUseHerdrSupervisor =
     options.useHerdrSupervisor ?? !hasInjectedBashExecutor;
+  const effectiveOrchestrateLifecycleViaBot =
+    options.orchestrateLifecycleViaBot ?? Boolean(effectiveUseHerdrSupervisor);
   const worktreePort = new WorkflowWorktreePort({
     store: options.store,
     worktreeManager,
@@ -197,18 +196,24 @@ export function createSpecovoWorkflowRuntime(
     };
   };
 
+  let gateRef: GateWorkflowEngine | undefined;
+
   const orchestrator = new ThreadOrchestratorManager({
     specovoHome: options.store.homeDir,
     models: options.models,
     globalConfig: () => options.store.readGlobalConfig(),
-    chatLogPort: options.chatLogPort ?? options.store,
     bashExecutor,
     worktreePort,
     ...(options.legacyBootstrapSkill ? { legacyBootstrapSkill: options.legacyBootstrapSkill } : {}),
     ...(options.idleHibernationMs !== undefined
       ? { idleHibernationMs: options.idleHibernationMs }
       : {}),
-    includeRecentBotInvocations: true,
+    onSubagentProgress: (event) => {
+      gateRef?.handleSubagentProgressReport(event);
+    },
+    onSubagentAskBot: async (question) => {
+      await gateRef?.handleSubagentAskBot(question);
+    },
     now: () => nowFn().getTime(),
   });
 
@@ -224,6 +229,10 @@ export function createSpecovoWorkflowRuntime(
     ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
     bashExecutor,
     useHerdrSupervisor: effectiveUseHerdrSupervisor,
+    orchestrateLifecycleViaBot: effectiveOrchestrateLifecycleViaBot,
+    ...(options.enableOrchestratorSpecSync !== undefined
+      ? { enableOrchestratorSpecSync: options.enableOrchestratorSpecSync }
+      : {}),
     ...(options.bitableSync ? { bitableSync: options.bitableSync } : {}),
     ...(options.getMirror ? { getMirror: options.getMirror } : {}),
     ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
@@ -244,6 +253,7 @@ export function createSpecovoWorkflowRuntime(
     now: nowFn,
     ...(options.logger ? { logger: options.logger } : {}),
   });
+  gateRef = gate;
 
   const onboarding = new ProjectOnboardingWorkflow({
     store: options.store,
@@ -258,19 +268,6 @@ export function createSpecovoWorkflowRuntime(
     ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
     now: nowFn,
     ...(options.logger ? { logger: options.logger } : {}),
-  });
-
-  orchestrator.setGate1ReviewSubmitter(async ({ projectId, changeSlug }) => {
-    const project = options.store.readProjectConfig(projectId);
-    const submitted =
-      !project.initialized && changeSlug === INITIALIZATION_TASK_SLUG
-        ? await onboarding.submitBaselineForApproval(projectId)
-        : await gate.submitGate1ForReview(projectId, changeSlug);
-    return {
-      reviewDocUrl: submitted.reviewDocUrl,
-      riskTier: submitted.riskTier,
-      round: submitted.round,
-    };
   });
 
   orchestrator.setApprovedSpecCommitRecorder(({ projectId, changeSlug, commitSha }) => {
@@ -312,6 +309,9 @@ export function createSpecovoWorkflowRuntime(
     const wasBlockedBeforeTurn = task.stage === 'blocked';
     const proposalDigestBefore = task.specWorktreePath
       ? await readProposalDigest(task.specWorktreePath, task.slug)
+      : undefined;
+    const readinessBefore = task.specWorktreePath
+      ? await inspectGate1PackageReadiness(task.specWorktreePath, task.slug)
       : undefined;
     const effectiveMessageText = wasBlockedBeforeTurn
       ? `[System Notice: Task "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
@@ -367,10 +367,10 @@ export function createSpecovoWorkflowRuntime(
       return;
     }
 
-    // Post-turn deterministic safeguard: if Orchestrator authored or updated a valid,
-    // converged change package during this turn (with zero open questions) without invoking
-    // `submit_gate1_review`, automatically submit Gate 1 for Maintainer review.
-    if (!result.gate1Submitted && result.interviewQuestionCount === 0) {
+    // Post-turn canonical disk readiness check: if Orchestrator authored or completed a valid,
+    // converged change package during this turn (with zero open questions), automatically
+    // submit Gate 1 for Maintainer review without requiring a bespoke submission tool.
+    if (result.interviewQuestionCount === 0) {
       const latestTask = options.store.readTaskState(project.id, task.slug);
       if (
         latestTask.specWorktreePath &&
@@ -380,14 +380,16 @@ export function createSpecovoWorkflowRuntime(
           latestTask.specWorktreePath,
           latestTask.slug,
         );
-        if (proposalDigestAfter !== undefined && proposalDigestAfter !== proposalDigestBefore) {
-          const readiness = await inspectGate1PackageReadiness(
-            latestTask.specWorktreePath,
-            latestTask.slug,
-          );
-          if (readiness.ready) {
-            await gate.submitGate1ForReview(project.id, latestTask.slug);
-          }
+        const readiness = await inspectGate1PackageReadiness(
+          latestTask.specWorktreePath,
+          latestTask.slug,
+        );
+        if (
+          readiness.ready &&
+          proposalDigestAfter !== undefined &&
+          (proposalDigestAfter !== proposalDigestBefore || !readinessBefore?.ready)
+        ) {
+          await gate.submitGate1ForReview(project.id, latestTask.slug);
         }
       }
     }

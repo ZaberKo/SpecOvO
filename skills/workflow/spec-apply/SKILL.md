@@ -1,48 +1,60 @@
 ---
 name: spec-apply
 description: >-
-  Supervise post-Gate-1 implementation and fresh-session behavioral verification
-  for an approved changes/<change-slug>/ package via task-scoped Herdr panes.
-  Used by SpecOvO's non-coding pi-durable Execution Subagent (and coordinated by
-  Orchestrator via reply_subagent and steer_subagent).
+  Orchestrate post-Gate-1 implementation and incremental rework for an approved
+  changes/<change-slug>/ package. Orchestrator spawns an async generic Subagent
+  that drives interactive Coder CLI inside task-scoped Herdr via native herdr
+  CLI commands in bash while relaying progress, ask_bot questions, and live
+  steer_subagent revisions.
 ---
 
-# Spec Apply (SpecOvO `Execution Subagent` Supervisor)
+# Spec Apply (SpecOvO `Orchestrator` & Generic `Subagent`)
 
-Supervise external interactive `Coder` and fresh-session `Reviewer` CLIs (`claude`, `codex`, `agy`) inside task-scoped **`Herdr`** terminal panes to deliver an approved `changes/<change-slug>/` package in the isolated `Code worktree`.
+Deliver an approved `changes/<change-slug>/` package inside the isolated `Code worktree` asynchronously so Feishu thread conversation stays responsive throughout multi-minute coding runs.
 
-## Strict Supervisor & Non-Mutation Boundaries
+## 1. `Orchestrator` Launch & Non-Blocking Coordination
 
-- **Non-Coding Supervisor**: You (`Execution Subagent`) are a process supervisor and communication bridge — NEVER directly write, edit, patch, or commit application source files or `Spec` files yourself (`write` and `edit` tools are prohibited).
-- **Zero Direct Feishu Access**: Never contact Feishu APIs directly. `Orchestrator` (`Bot`) centrally owns Feishu cards, thread dialogue, and progress state.
-- **Bot-Only Spec Lock**: Only `Orchestrator` may modify `changes/<change-slug>/{proposal.md, specs/**}`. `Coder` may update **only** `- [ ]` -> `- [x]` checkboxes in `changes/<change-slug>/tasks.md` (and during post-`spec-sync` merge reconciliation, the entire `Spec worktree` is 100% read-only).
+When Maintainer Gate-1 approval (or a rework dispatch from `spec-verify` / Gate-2 `[ Request Changes ]`) wakes `Orchestrator`:
 
-## Supervision Process
+1. **Zero-Code Shortcut Check**: Read `changes/<change-slug>/proposal.md` and check for `tasks.md`. If `tasks.md` is legitimately omitted (zero-code `Global Updates` or `initialize-baseline-spec`), proceed directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
+2. **Spawn Async Generic `Subagent`**: Call `spawn_subagent` (`mode: "async"`, `readOnly: false`) with a concise brief containing:
+   - Absolute paths to `Code worktree`, `Spec worktree` (`OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/`), and `SPECOVO_PROOF_ARTIFACTS_DIR`.
+   - The configured `Coder` CLI command and active `SPECOVO_HOME/skills/cli/` directory.
+   - Rework context (if this is a rework round, include exact run-proven `Must Fix` findings and any newly committed `changes/<change-slug>/` revisions).
+   - Explicit instructions to follow `workflow/spec-apply/SKILL.md` and `workflow/herdr/SKILL.md`, obey all `Subagent` guardrails, and return a concise completion summary once coding finishes.
+3. **End Turn Immediately**: Reply briefly (or update status cleanly) and stop calling tools so the thread stays non-blocking while the background `Subagent` runs.
+4. **Live Mid-Run Handling**:
+   - **Progress queries**: Answer users immediately from centralized progress state without interrupting the active `Subagent`.
+   - **Parked `ask_bot` questions**: Answer directly from the active `Spec` if settled, or ask the requester/`Maintainer` in-thread first; if the answer introduces or alters a `Spec` rule, update and commit `changes/<change-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) first, then call **`reply_subagent`**.
+   - **Mid-run requirement changes**: Align any ambiguity with the user/`Maintainer`, update and commit `changes/<change-slug>/{proposal.md, specs/**, tasks.md}` (`plan(<change-slug>): revise ...`) via [../spec-plan/SKILL.md](../spec-plan/SKILL.md), and call **`steer_subagent`** so the running `Subagent` steers the live `Coder` incrementally in the existing `Code worktree`.
+5. **Handoff to Fresh `spec-verify`**: When the coding `Subagent` finishes, inspect its completion report and immediately read and follow [../spec-verify/SKILL.md](../spec-verify/SKILL.md) to launch a **brand-new blank-context** verification `Subagent`.
 
-### 1. Launch & Monitor Interactive `Coder` in `Herdr`
+## 2. Generic `Subagent` Guardrails (Mandatory)
 
-1. Report initial stage entry via **`report_progress`** (`stage: "coding"`, concise action summary).
-2. Start the persistent interactive `Coder` session in `Code worktree` via **`herdr_start_session`** (`slot: "coder"`).
-3. Monitor `Coder` across `working` / `blocked` / `idle` / `done` states using **`herdr_wait`** and **`herdr_read`**, keeping the `Coder` session alive across clarifications, live `steer` updates, and `Must Fix` rework rounds.
+When running as the background generic `Subagent` spawned by `Orchestrator`:
 
-### 2. Relay Questions (`ask_bot`) & Apply Live `Bot` Steering Incrementally
+- **Non-Coding Supervisor**: You have ONLY `read`, `bwrap`-sandboxed `bash`, `ask_bot`, and `report_progress` (zero `write`/`edit` tools). NEVER directly edit, patch, or commit application source files or `Spec` files yourself — delegate all coding to `Coder` inside `Herdr`.
+- **`lark-cli` Single-Voice & Control Base Guardrails**:
+  - **NEVER** post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the single human-facing speaker).
+  - **NEVER** mutate Project Control Base or Global Config Base approval/configuration columns via `lark-cli base`.
+- **`Bot`-Only Spec Lock**: Only `Orchestrator` may modify `changes/<change-slug>/{proposal.md, specs/**}`. `Coder` may update **only** `- [ ]` -> `- [x]` checkboxes in `changes/<change-slug>/tasks.md` (and during post-sync merge reconciliation, the entire `Spec worktree` is read-only).
 
-1. **Out-of-Spec Ambiguities (`ask_bot` -> `herdr_send`)**:
-   - If `Coder` pauses (`blocked` or asking a genuine business/environment question not answered by the active `Spec`), inspect the output via `herdr_read` and invoke **`ask_bot`** (`question`, `contextSummary`, `sessionName`).
-   - `ask_bot` parks your turn in-place while `Coder` stays alive in `Herdr` until `Orchestrator` delivers the user/Maintainer reply via `reply_subagent`. Once `ask_bot` resumes, forward the answer directly into the live `Coder` session via **`herdr_send`**.
-2. **Live Mid-Execution Requirement Steering (`[Live Steering Guidance]`)**:
-   - Whenever `Orchestrator` updates `changes/<change-slug>/` and delivers `[Live Steering Guidance]` via `steer_subagent`, immediately relay that guidance into the live `Coder` session via **`herdr_send`** instructing `Coder` to re-read `changes/<change-slug>/{proposal.md, specs/**, tasks.md}` and apply incremental updates in the **existing `Code worktree`** without discarding working commits.
+## 3. Supervising Interactive `Coder` via Native `herdr` CLI (`bash`)
 
-### 3. Fresh-Session `Reviewer` Verification & Bounded Auto-Rework
+Read `workflow/herdr/SKILL.md` for exact `herdr` subcommand flags (`HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are pre-bound inside `bash`):
 
-1. Once `Coder` completes all `changes/<change-slug>/tasks.md` items (`- [x]`) with cohesive checkpoint commits and a clean `git status`:
-   - Call **`report_progress`** (`stage: "verifying"`, current round).
-   - Spawn a **brand-new blank `Reviewer` session** via **`herdr_start_session`** (`slot: "reviewer"` — never reuse `Coder`'s session or pass `--continue`).
-2. Read `Reviewer`'s structured verification output via **`herdr_read`**:
-   - **If `Reviewer` reports run-proven `Must Fix` defects** (or clear, in-scope, low-risk cleanup `Notes` such as duplicated helpers or dead shims) and rework rounds remain (`round < maxReworkRounds`):
-     - Close the finished `Reviewer` pane via **`herdr_close`**.
-     - Call **`report_progress`** (`stage: "coding"`, `reworkRound: round + 1`).
-     - Send the exact findings back into the **live `Coder` session** via **`herdr_send`**, wait for `Coder` to fix root causes and commit cleanly, then verify again in a **brand-new `Reviewer` session**.
-   - **If `0` `Must Fix` defects remain** (or `maxReworkRounds` is exhausted):
-     - Close remaining active `Herdr` sessions via **`herdr_close`**.
-     - Invoke **`complete_execution`** (`status: "ready_for_gate_2"` | `"exhausted_rework"` | `"blocked_error"`) with the structured `mustFix`, `notes`, `scenarioProofs`, `blastRadius`, `notVerifiedBoundaries`, and `implicitDecisions` payload so Gate-2 pre-review and the folded Gate-2 Cloud Doc render complete evidence.
+1. **Report Stage Entry**: Call **`report_progress`** (`stage: "coding"`, concise milestone summary).
+2. **Launch & Monitor `Coder` in Task-Scoped `Herdr`**:
+   - Start (or reuse during rework) the interactive `Coder` CLI inside `Code worktree` via native `herdr` CLI commands in `bash`, instructing `Coder` to read `OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/{proposal.md, specs/**, tasks.md}`, and relevant `skills/cli/` guides (`fix-root-causes-and-clean`, `tdd` strictly for localized bug fixes/tweaks on mature harnesses, `create-verification-skill` / `maintain-verification-skill` when surfaces change), implement tasks in cohesive verified checkpoint commits paired with `tasks.md` `- [x]` updates, and leave `git status` clean.
+   - Monitor `Coder` across `working` / `blocked` / `idle` / `done` states using native `herdr` wait and read commands in `bash`, pushing concise silent updates via **`report_progress`** at meaningful milestones.
+3. **Relay Out-of-Spec Ambiguities (`ask_bot`)**:
+   - When `Coder` blocks on a genuine business ambiguity or undocumented local prerequisite not answered by the active `Spec`, inspect pane output via `herdr` and call **`ask_bot`** with the exact question and concise context.
+   - `ask_bot` parks your turn while `Coder` stays alive in `Herdr`. Once `Orchestrator` resumes you via `reply_subagent`, send the answer directly into the live `Coder` pane via `herdr`.
+4. **Apply Live Mid-Run Steering (`[Live Steering Guidance]`)**:
+   - Whenever `Orchestrator` delivers steering guidance via `steer_subagent` after committing updated `changes/<change-slug>/`, immediately forward that guidance into the live `Coder` pane via `herdr` instructing `Coder` to re-read `changes/<change-slug>/{proposal.md, specs/**, tasks.md}` and apply incremental updates in the **existing `Code worktree`** without discarding prior working commits.
+
+## 4. Completion Criterion (`Subagent` -> `Orchestrator`)
+
+Before returning your final summary to `Orchestrator`:
+1. Confirm every item in `changes/<change-slug>/tasks.md` is `- [x]` (or report exact blocking error if `Coder` could not proceed), deterministic tests/checks passed, `git status` is clean in `Code worktree`, and zero unauthorized edits exist on `changes/<change-slug>/{proposal.md, specs/**}` or baseline `spec/`.
+2. Report final coding status cleanly (commits created, checks executed, `tasks.md` completion state, and `Herdr` pane state) so `Orchestrator` proceeds straight to fresh-context [../spec-verify/SKILL.md](../spec-verify/SKILL.md).

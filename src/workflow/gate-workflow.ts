@@ -3,8 +3,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   AgentRuntimeError,
-  runPreApprovalAuditorSubagent,
+  TaskHerdrSessionController,
+  extractLastJsonFence,
+  parseReviewerCliOutput,
+  resolveExecutionSlots,
+  runFreshGateReviewSubagent,
   startSpecApplySubagent,
+  type AsyncSubagentCompletionEvent,
   type GlobalAgentConfig,
   type PendingSubagentQuestion,
   type PostGate1SpecDeltaItem,
@@ -20,6 +25,7 @@ import {
 } from '../agents/index.js';
 import {
   BwrapSandbox,
+  KeyedAsyncMutex,
   checkPreSyncSpecImmutability,
   getRefSha,
   isGitRepository,
@@ -204,8 +210,14 @@ export class GateWorkflowEngine {
   private readonly activeSessionByGate = new Map<string, string>();
   private readonly lastRoundByGate = new Map<string, number>();
   private readonly taskQueues = new Map<string, Promise<void>>();
+  private readonly projectMergeMutex = new KeyedAsyncMutex();
   private readonly inflight = new Set<Promise<unknown>>();
   private readonly executions = new Map<string, SpecApplyExecutionHandle>();
+  private readonly taskHerdrControllers = new Map<string, TaskHerdrSessionController>();
+  private readonly pendingBotExecutionLaunch = new Map<string, ExecutionLaunchOptions>();
+  private readonly botVerificationRounds = new Map<string, number>();
+  private readonly pendingAsyncSubagentResolvers = new Map<string, () => void>();
+  private readonly completedAsyncSubagentIds = new Set<string>();
   private readonly failures: WorkflowJobFailure[] = [];
 
   public constructor(options: GateWorkflowEngineOptions) {
@@ -222,6 +234,10 @@ export class GateWorkflowEngine {
     this.logger = options.logger ?? SILENT_WORKFLOW_LOGGER;
     this.nowFn = options.now ?? (() => new Date());
     this.bitableSync = options.bitableSync;
+
+    this.orchestrator.setAsyncSubagentCompletionHandler((event) =>
+      this.handleAsyncSubagentCompleted(event),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -300,7 +316,27 @@ export class GateWorkflowEngine {
   }
 
   public isExecutionRunning(projectId: string, slug: string): boolean {
-    return this.executions.get(this.taskKey(projectId, slug))?.isRunning() ?? false;
+    if (this.executions.get(this.taskKey(projectId, slug))?.isRunning()) {
+      return true;
+    }
+    try {
+      const task = this.store.readTaskState(projectId, slug);
+      return Boolean(this.orchestrator.getActiveBackgroundSubagent(projectId, task.threadId));
+    } catch {
+      return false;
+    }
+  }
+
+  public handleSubagentProgressReport(event: ProgressHeartbeatEvent): void {
+    this.onExecutionHeartbeat(event.projectId, event.changeSlug, event, true);
+  }
+
+  public async handleSubagentAskBot(question: PendingSubagentQuestion): Promise<void> {
+    await this.replyToThread(
+      question.projectId,
+      question.changeSlug,
+      `❓ **Clarification Needed During Coding (\`${question.changeSlug}\`)**: ${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Subagent\` session.`,
+    );
   }
 
   /**
@@ -321,6 +357,13 @@ export class GateWorkflowEngine {
         await handle.cancel();
       }
     }
+    for (const resolver of this.pendingAsyncSubagentResolvers.values()) {
+      resolver();
+    }
+    this.pendingAsyncSubagentResolvers.clear();
+    const controllers = [...this.taskHerdrControllers.values()];
+    this.taskHerdrControllers.clear();
+    await Promise.allSettled(controllers.map((ctrl) => ctrl.dispose()));
     for (const card of this.progressCards.values()) {
       card.dispose();
     }
@@ -553,10 +596,11 @@ export class GateWorkflowEngine {
   }
 
   private async runAudit(artifacts: PreApprovalAuditArtifacts): Promise<PreApprovalAuditVerdict> {
-    const result = await runPreApprovalAuditorSubagent({
+    const result = await runFreshGateReviewSubagent({
       artifacts,
       models: this.options.models,
       model: this.options.auditorModel,
+      specovoHome: this.store.homeDir,
     });
     return result.verdict;
   }
@@ -1002,9 +1046,19 @@ export class GateWorkflowEngine {
     }));
     await this.updateProgressCard(project.id, task.slug, {
       stage: 'coding',
-      currentAction: `Gate-1 approved by ${event.operatorName}; running Coder CLI`,
+      currentAction: this.options.orchestrateLifecycleViaBot
+        ? `Gate-1 approved by ${event.operatorName}; waking Orchestrator for spec-apply`
+        : `Gate-1 approved by ${event.operatorName}; running Coder CLI`,
     });
     await this.syncTaskOutbound(project.id, task.slug);
+    if (this.options.orchestrateLifecycleViaBot) {
+      const updatedTask = this.store.readTaskState(project.id, task.slug);
+      const key = this.taskKey(project.id, task.slug);
+      this.botVerificationRounds.delete(key);
+      this.pendingBotExecutionLaunch.delete(key);
+      await this.wakeOrchestratorForSpecApply(project, updatedTask, event.operatorId, {});
+      return;
+    }
     this.launchExecution(project.id, task.slug, {});
   }
 
@@ -1449,7 +1503,7 @@ export class GateWorkflowEngine {
           : `Incremental Coder + fresh Reviewer rework for ${Math.max(comments.length, 1)} Gate-2 finding(s)`,
     });
     await this.syncTaskOutbound(project.id, task.slug);
-    this.launchExecution(project.id, task.slug, {
+    const launchOptions: ExecutionLaunchOptions = {
       bugfixRemark: joinedFeedback,
       gate2Bugfix: {
         round: nextGate2Round,
@@ -1460,7 +1514,373 @@ export class GateWorkflowEngine {
         specResolutionById: applied.resolutionById,
         touchedSpecPaths: applied.touchedPaths,
       },
+    };
+    if (this.options.orchestrateLifecycleViaBot) {
+      const updatedTask = this.store.readTaskState(project.id, task.slug);
+      this.pendingBotExecutionLaunch.set(this.taskKey(project.id, task.slug), launchOptions);
+      await this.wakeOrchestratorForSpecApply(project, updatedTask, event.operatorId, launchOptions);
+      return;
+    }
+    this.launchExecution(project.id, task.slug, launchOptions);
+  }
+
+  private async ensureTaskHerdrController(
+    project: ProjectConfig,
+    task: TaskState,
+  ): Promise<TaskHerdrSessionController | undefined> {
+    if (!this.options.useHerdrSupervisor) {
+      return undefined;
+    }
+    const key = this.taskKey(project.id, task.slug);
+    const existing = this.taskHerdrControllers.get(key);
+    if (existing) {
+      this.orchestrator.attachTaskHerdrController(project.id, task.threadId, existing);
+      return existing;
+    }
+    const controller = new TaskHerdrSessionController({
+      specovoHome: this.store.homeDir,
+      project,
+      task,
+      codeWorktreePath: this.requireCodeWorktree(task),
+      specWorktreePath: this.requireSpecWorktree(task),
+      artifactsDirPath: this.worktreeManager.getTaskArtifactsPath(project.id, task.slug),
+      skillsDirPath: this.store.paths.cliSkillsDir,
+      sandboxStage: 'post_gate_1',
     });
+    await controller.ensureStarted();
+    this.taskHerdrControllers.set(key, controller);
+    this.orchestrator.attachTaskHerdrController(project.id, task.threadId, controller);
+    return controller;
+  }
+
+  private async stopTaskHerdrController(
+    projectId: string,
+    slug: string,
+    threadId?: string,
+  ): Promise<void> {
+    const key = this.taskKey(projectId, slug);
+    const existing = this.taskHerdrControllers.get(key);
+    if (existing) {
+      this.taskHerdrControllers.delete(key);
+      try {
+        await existing.dispose();
+      } catch (error) {
+        this.logger.warn('Failed to stop task Herdr controller cleanly', {
+          projectId,
+          slug,
+          error: errorMessage(error),
+        });
+      }
+    }
+    if (threadId) {
+      this.orchestrator.attachTaskHerdrController(projectId, threadId, undefined);
+    }
+  }
+
+  private trackAsyncSubagent(projectId: string, threadId: string, subagentId: string): void {
+    if (this.completedAsyncSubagentIds.has(subagentId)) {
+      return;
+    }
+    const activeBg = this.orchestrator.getActiveBackgroundSubagent(projectId, threadId, subagentId);
+    if (!activeBg) {
+      return;
+    }
+    if (this.pendingAsyncSubagentResolvers.has(subagentId)) {
+      return;
+    }
+    const waitPromise = new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        this.pendingAsyncSubagentResolvers.delete(subagentId);
+        resolve();
+      };
+      this.pendingAsyncSubagentResolvers.set(subagentId, done);
+      void activeBg.result.then(
+        () => {
+          setTimeout(done, 25).unref?.();
+        },
+        () => {
+          setTimeout(done, 25).unref?.();
+        },
+      );
+    });
+    this.track(waitPromise);
+  }
+
+  private async wakeOrchestratorForSpecApply(
+    project: ProjectConfig,
+    task: TaskState,
+    operatorId: string,
+    launch: ExecutionLaunchOptions,
+  ): Promise<void> {
+    const specWorktreePath = this.requireSpecWorktree(task);
+    const codeWorktreePath = this.requireCodeWorktree(task);
+    const artifactsDirPath = this.worktreeManager.getTaskArtifactsPath(project.id, task.slug);
+    await fs.mkdir(artifactsDirPath, { recursive: true });
+    const herdrController = await this.ensureTaskHerdrController(project, task);
+    const approvedSpecSha =
+      task.latestApprovedSpecCommitSha ?? task.gate1ApprovedSpecCommitSha;
+
+    const extraContext: string[] = [];
+    if (launch.bugfixRemark) {
+      extraContext.push(`Gate-2 Requested Changes / Rework Feedback:\n${launch.bugfixRemark}`);
+    }
+    if (launch.retryGuidance) {
+      extraContext.push(`Supplemental Thread Recovery Guidance:\n${launch.retryGuidance}`);
+    }
+
+    const wakePrompt = [
+      `[System Event: Maintainer Gate-1 Approved — Start \`spec-apply\` for \`${task.slug}\`]`,
+      `Code worktree: ${codeWorktreePath}`,
+      `Spec worktree: ${specWorktreePath}`,
+      `Proof artifacts directory: ${artifactsDirPath}`,
+      ...extraContext,
+      'Read `workflow/spec-apply/SKILL.md` and launch coding asynchronously via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", task: ... })`, then end your turn immediately so this Feishu thread remains non-blocking.',
+    ].join('\n\n');
+
+    const turn = await this.orchestrator.handleThreadMessage({
+      projectConfig: project,
+      threadId: task.threadId,
+      senderId: operatorId,
+      messageText: wakePrompt,
+      changeSlug: task.slug,
+      specWorktreePath,
+      codeWorktreePath,
+      artifactsDirPath,
+      sandboxStage: 'post_gate_1',
+      ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
+      ...(task.coder ? { coderPresetOverride: task.coder } : {}),
+      ...(task.reviewer ? { reviewerPresetOverride: task.reviewer } : {}),
+      ...(herdrController ? { herdrController } : {}),
+      allowBatchQuestions: true,
+    });
+
+    if (turn.spawnedAsyncSubagentId) {
+      this.trackAsyncSubagent(project.id, task.threadId, turn.spawnedAsyncSubagentId);
+    }
+  }
+
+  public handleAsyncSubagentCompleted(event: AsyncSubagentCompletionEvent): void {
+    this.completedAsyncSubagentIds.add(event.subagentId);
+    const releaseTracker = (): void => {
+      const done = this.pendingAsyncSubagentResolvers.get(event.subagentId);
+      if (done) {
+        this.pendingAsyncSubagentResolvers.delete(event.subagentId);
+        done();
+      }
+    };
+
+    let slug = event.changeSlug;
+    try {
+      const slugs = this.store.listTaskSlugs(event.projectId);
+      if (!slug || !slugs.includes(slug)) {
+        const matched = this.store
+          .listTasks(event.projectId)
+          .find(
+            (t) =>
+              t.threadId === event.threadId &&
+              (t.stage === 'coding' || t.stage === 'verifying'),
+          );
+        slug = matched?.slug;
+      }
+    } catch {
+      slug = undefined;
+    }
+
+    if (!slug) {
+      releaseTracker();
+      return;
+    }
+
+    const resolvedSlug = slug;
+    this.deferTaskJob(event.projectId, resolvedSlug, 'async-subagent-complete', () =>
+      this.processAsyncSubagentCompleted(event, resolvedSlug),
+    );
+    releaseTracker();
+  }
+
+  private async processAsyncSubagentCompleted(
+    event: AsyncSubagentCompletionEvent,
+    slug: string,
+  ): Promise<void> {
+    const project = this.store.readProjectConfig(event.projectId);
+    const task = this.store.readTaskState(event.projectId, slug);
+    if (task.stage !== 'coding' && task.stage !== 'verifying') {
+      this.logger.info('Ignored async Subagent completion for task no longer coding/verifying', {
+        projectId: event.projectId,
+        slug,
+        stage: task.stage,
+        subagentId: event.subagentId,
+      });
+      return;
+    }
+    if (event.status === 'cancelled') {
+      this.logger.info('Async Subagent was cancelled', {
+        projectId: event.projectId,
+        slug,
+        subagentId: event.subagentId,
+      });
+      return;
+    }
+
+    const key = this.taskKey(event.projectId, slug);
+    const rawJson = extractLastJsonFence(event.answerText);
+    const hasStructuredReviewerJson =
+      typeof rawJson === 'object' &&
+      rawJson !== null &&
+      !Array.isArray(rawJson) &&
+      ('mustFix' in rawJson || 'passed' in rawJson || 'scenarioProofs' in rawJson);
+    const isVerifySubagent =
+      Boolean(event.label && /verify|review/i.test(event.label)) ||
+      task.stage === 'verifying' ||
+      hasStructuredReviewerJson;
+
+    const maxReworkRounds = this.globalAgentConfig().orchestrator.maxReworkRounds ?? 3;
+    const verifyRound = isVerifySubagent
+      ? (this.botVerificationRounds.get(key) ?? 0) + 1
+      : (this.botVerificationRounds.get(key) ?? 0);
+    if (isVerifySubagent) {
+      this.botVerificationRounds.set(key, verifyRound);
+    }
+
+    const specWorktreePath = this.requireSpecWorktree(task);
+    const codeWorktreePath = this.requireCodeWorktree(task);
+    const artifactsDirPath = this.worktreeManager.getTaskArtifactsPath(project.id, slug);
+    const approvedSpecSha =
+      task.latestApprovedSpecCommitSha ?? task.gate1ApprovedSpecCommitSha;
+    const herdrController = this.taskHerdrControllers.get(key);
+
+    const outputText = event.answerText.trim() || event.errorMessage?.trim() || '(no output)';
+    const phaseGuidance = isVerifySubagent
+      ? `Verification Subagent finished (round ${verifyRound}/${maxReworkRounds}). If run-proven Must Fix defects remain and round < ${maxReworkRounds}, dispatch rework via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", ... })\` (or ask 1 clarifying question in-thread if a Spec ambiguity surfaced). If 0 Must Fix remain, reply concisely summarizing verified outcomes with 0 open questions so SpecOvO dispatches Gate-2 Maintainer approval cards.`
+      : 'Coding Subagent finished. Read `workflow/spec-verify/SKILL.md` and spawn a brand-new blank-context verification Subagent via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-verify", ... })` passing only objective disk pointers (zero author narrative).';
+
+    const wakeMessage = [
+      `[System Event: Async Subagent Completed (subagentId=${event.subagentId}, label=${event.label ?? 'background'}, status=${event.status})]`,
+      '',
+      outputText,
+      '',
+      phaseGuidance,
+    ].join('\n');
+
+    const wakeSenderId =
+      task.approvalState.gate1?.approvedBy ?? project.maintainers[0] ?? task.requesterId;
+
+    const turn = await this.orchestrator.handleThreadMessage({
+      projectConfig: project,
+      threadId: task.threadId,
+      senderId: wakeSenderId,
+      messageText: wakeMessage,
+      changeSlug: slug,
+      specWorktreePath,
+      codeWorktreePath,
+      artifactsDirPath,
+      sandboxStage: 'post_gate_1',
+      ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
+      ...(task.coder ? { coderPresetOverride: task.coder } : {}),
+      ...(task.reviewer ? { reviewerPresetOverride: task.reviewer } : {}),
+      ...(herdrController ? { herdrController } : {}),
+      allowBatchQuestions: true,
+    });
+
+    if (turn.spawnedAsyncSubagentId) {
+      const nextStage: TaskStage = isVerifySubagent ? 'coding' : 'verifying';
+      const nextRound = isVerifySubagent ? verifyRound + 1 : Math.max(verifyRound, 1);
+      this.store.updateTaskState(project.id, slug, (current) => ({
+        ...current,
+        stage: nextStage,
+        reworkRound: nextRound,
+        updatedAt: this.nowFn().toISOString(),
+      }));
+      await this.updateProgressCard(project.id, slug, {
+        stage: nextStage,
+        currentAction:
+          nextStage === 'verifying'
+            ? `Launched fresh-context verification Subagent (round ${nextRound}/${maxReworkRounds})`
+            : `Launched Coder rework Subagent (round ${nextRound}/${maxReworkRounds})`,
+        reworkRound: { current: nextRound, max: maxReworkRounds },
+      });
+      await this.syncTaskOutbound(project.id, slug);
+      this.trackAsyncSubagent(project.id, task.threadId, turn.spawnedAsyncSubagentId);
+      return;
+    }
+
+    if (event.status === 'error') {
+      await this.markTaskBlocked(
+        project.id,
+        slug,
+        `Async Subagent (${event.label ?? 'background'}) failed: ${event.errorMessage ?? outputText}`,
+      );
+      return;
+    }
+
+    if (turn.interviewQuestionCount > 0) {
+      if (turn.replyText.trim().length > 0) {
+        await this.replyToThread(project.id, slug, turn.replyText);
+      }
+      return;
+    }
+
+    const replyJson = extractLastJsonFence(turn.replyText);
+    const replyHasReviewerJson =
+      typeof replyJson === 'object' &&
+      replyJson !== null &&
+      !Array.isArray(replyJson) &&
+      ('mustFix' in replyJson || 'passed' in replyJson || 'scenarioProofs' in replyJson);
+
+    if (isVerifySubagent || replyHasReviewerJson) {
+      const slots = resolveExecutionSlots(this.globalAgentConfig(), project, task);
+      const reportSource = hasStructuredReviewerJson ? event.answerText : turn.replyText;
+      const reviewerReport = parseReviewerCliOutput({
+        rawOutput: reportSource,
+        exitCode: 0,
+        sessionId: event.subagentId,
+        presetKey: slots.reviewer.presetKey,
+        engine: slots.reviewer.preset.engine,
+        round: Math.max(verifyRound, 1),
+      });
+
+      if (reviewerReport.mustFix.length > 0 || !reviewerReport.passed) {
+        if (turn.replyText.trim().length > 0) {
+          await this.replyToThread(project.id, slug, turn.replyText);
+        }
+        await this.markTaskBlocked(
+          project.id,
+          slug,
+          `Verification blocked after ${Math.max(verifyRound, 1)} round(s) with ${reviewerReport.mustFix.length} Must Fix remaining`,
+        );
+        return;
+      }
+
+      const pendingLaunch = this.pendingBotExecutionLaunch.get(key) ?? {};
+      this.pendingBotExecutionLaunch.delete(key);
+
+      await this.onExecutionFinished(
+        project.id,
+        slug,
+        {
+          status: 'ready_for_gate_2',
+          subagentConversationId: event.subagentId,
+          roundsUsed: Math.max(verifyRound, 1),
+          slots,
+          reviewerReport,
+          cliInvocations: [],
+        },
+        pendingLaunch,
+      );
+      if (turn.replyText.trim().length > 0) {
+        await this.replyToThread(project.id, slug, turn.replyText);
+      }
+      return;
+    }
+
+    await this.markTaskBlocked(
+      project.id,
+      slug,
+      `Orchestrator finished coding wakeup without launching spec-verify for "${slug}".`,
+    );
   }
 
   private async onGate2Approved(
@@ -1481,37 +1901,197 @@ export class GateWorkflowEngine {
     await this.runSpecFirstMerge(project, task.slug, event.operatorId);
   }
 
+  private async runOrchestratorSemanticSpecSync(
+    project: ProjectConfig,
+    slug: string,
+    maintainerId: string,
+  ): Promise<'proceed' | 'paused'> {
+    const task = this.store.readTaskState(project.id, slug);
+    if (!task.specWorktreePath || !(await isGitRepository(task.specWorktreePath))) {
+      return 'proceed';
+    }
+    const specWorktreePath = task.specWorktreePath;
+    const { specRootPath } = await resolveSpecTreeRoot(specWorktreePath);
+    const activeChangeDir = path.join(specRootPath, 'changes', slug);
+
+    try {
+      await fs.access(activeChangeDir);
+    } catch {
+      // Already archived (e.g. retrying after a downstream code-merge issue).
+      return 'proceed';
+    }
+
+    await checkPreSyncSpecImmutability({
+      specWorktreePath,
+      baseBranch: project.baseBranch,
+      restoreOnViolation: true,
+    });
+    await commitChangePackage(
+      specWorktreePath,
+      slug,
+      `Finalize change package ${slug} prior to semantic spec-sync`,
+    );
+
+    const prePullSha = await getRefSha(specWorktreePath, 'HEAD');
+    const mergeRes = await runGit(
+      specWorktreePath,
+      ['merge', '--no-edit', `refs/heads/${project.baseBranch}`],
+      { allowFailure: true },
+    );
+    if (mergeRes.exitCode !== 0) {
+      await runGit(specWorktreePath, ['merge', '--abort'], { allowFailure: true });
+      if (prePullSha) {
+        await runGit(specWorktreePath, ['update-ref', 'HEAD', prePullSha], { allowFailure: true });
+        await runGit(specWorktreePath, ['read-tree', '--reset', '-u', 'HEAD'], {
+          allowFailure: true,
+        });
+      }
+      await this.markTaskBlocked(
+        project.id,
+        slug,
+        `Spec-first merge paused for Maintainer arbitration: Git merge conflict pulling latest Spec "${project.baseBranch}" into Spec worktree.`,
+      );
+      return 'paused';
+    }
+
+    const nowDate = this.nowFn();
+    const yyyy = nowDate.getUTCFullYear();
+    const mm = String(nowDate.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(nowDate.getUTCDate()).padStart(2, '0');
+    const suggestedArchiveName = /^\d{4}-\d{2}-\d{2}-/.test(slug)
+      ? slug
+      : `${yyyy}-${mm}-${dd}-${slug}`;
+
+    await fs.mkdir(path.join(specRootPath, 'changes', 'archive'), { recursive: true });
+
+    const syncPrompt = [
+      `[System Event: Maintainer Gate-2 Approved — Execute Semantic \`spec-sync\` for \`${slug}\`]`,
+      `Latest Spec \`${project.baseBranch}\` has been merged into Spec worktree (\`${specWorktreePath}\`), and \`post_gate_2_sync\` write ceiling is now unlocked.`,
+      'Read and execute `workflow/spec-sync/SKILL.md`:',
+      `1. Compare \`changes/${slug}/\` (\`## Global Updates\` and capability deltas under \`changes/${slug}/specs/**\`) semantically against current living \`OVERVIEW.md\`, \`CONSTITUTION.md\`, and \`specs/**\`.`,
+      `2. If a concurrently merged sibling change introduced a genuine business-rule contradiction requiring Project Maintainer arbitration, DO NOT archive \`changes/${slug}/\` — leave it unarchived, explain the conflicting rules concisely, ask one Maintainer arbitration question, and optionally emit a fenced \`\`\`json { "contradiction": true, "reason": "..." } \`\`\` block.`,
+      `3. Otherwise, semantically merge accepted updates in-place into \`OVERVIEW.md\` (updating \`## 3. Capability Map\`), \`CONSTITUTION.md\`, and living \`specs/**\` with zero stale duplicate paragraphs, move \`changes/${slug}\` to \`changes/archive/${suggestedArchiveName}\` via \`git mv\`, and commit \`sync(${slug}): merge spec deltas and archive change\`.`,
+    ].join('\n\n');
+
+    const turn = await this.orchestrator.handleThreadMessage({
+      projectConfig: project,
+      threadId: task.threadId,
+      senderId: maintainerId,
+      messageText: syncPrompt,
+      changeSlug: slug,
+      specWorktreePath,
+      ...(task.codeWorktreePath ? { codeWorktreePath: task.codeWorktreePath } : {}),
+      sandboxStage: 'post_gate_2_sync',
+      allowBatchQuestions: true,
+    });
+
+    let stillUnarchived = false;
+    try {
+      await fs.access(activeChangeDir);
+      stillUnarchived = true;
+    } catch {
+      stillUnarchived = false;
+    }
+
+    const parsedJson = extractLastJsonFence(turn.replyText);
+    const jsonObj =
+      typeof parsedJson === 'object' && parsedJson !== null && !Array.isArray(parsedJson)
+        ? (parsedJson as Record<string, unknown>)
+        : undefined;
+    const reportedContradiction =
+      jsonObj?.contradiction === true ||
+      (Array.isArray(jsonObj?.contradictions) && jsonObj.contradictions.length > 0);
+
+    if (stillUnarchived && (turn.interviewQuestionCount > 0 || reportedContradiction)) {
+      let reason = '';
+      if (typeof jsonObj?.reason === 'string' && jsonObj.reason.trim().length > 0) {
+        reason = jsonObj.reason.trim();
+      } else if (Array.isArray(jsonObj?.contradictions)) {
+        reason = jsonObj.contradictions
+          .map((item) => {
+            if (typeof item === 'string') return item.trim();
+            if (typeof item === 'object' && item !== null && 'reason' in item) {
+              return String((item as { reason?: unknown }).reason ?? '').trim();
+            }
+            return '';
+          })
+          .filter(Boolean)
+          .join('; ');
+      }
+      if (!reason) {
+        reason = firstSentence(
+          turn.replyText,
+          'Concurrent Spec rule contradiction requires Maintainer arbitration.',
+        );
+      }
+      if (turn.replyText.trim().length > 0) {
+        await this.replyToThread(project.id, slug, turn.replyText);
+      }
+      await this.markTaskBlocked(
+        project.id,
+        slug,
+        `Spec-first merge paused for Maintainer arbitration: ${reason}`,
+      );
+      return 'paused';
+    }
+
+    return 'proceed';
+  }
+
   private async runSpecFirstMerge(
     project: ProjectConfig,
     slug: string,
     maintainerId: string,
   ): Promise<void> {
-    const specRepoPath = this.worktreeManager.getSpecRepoPath(project.id);
-    const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${project.baseBranch}`);
-    let result: PairedMergeResult;
-    try {
-      result = await this.merger.mergeAcceptedTask({
-        project,
-        task: this.store.readTaskState(project.id, slug),
-        maintainerId,
-        reconcileCode: (context) => this.reconcileWithCoderAndReviewer(project.id, slug, context),
-        cleanupWorktreesOnMerge: true,
-        now: this.nowFn(),
-      });
-    } catch (error) {
-      this.recordFailure(project.id, slug, 'spec-first-merge', error);
-      await this.markTaskBlocked(project.id, slug, `Spec-first merge failed: ${errorMessage(error)}`);
-      return;
-    }
-    if (result.status !== 'merged') {
-      await this.markTaskBlocked(
-        project.id,
-        slug,
-        `Spec-first merge paused for Maintainer arbitration: ${(result.contradictions ?? []).map((c) => c.reason).join('; ')}`,
-      );
-      return;
-    }
-    await this.finalizeMerged(project.id, slug, preSpecSha, result);
+    await this.projectMergeMutex.runExclusive(project.id, async () => {
+      if (this.options.orchestrateLifecycleViaBot || this.options.enableOrchestratorSpecSync) {
+        try {
+          const syncOutcome = await this.runOrchestratorSemanticSpecSync(
+            project,
+            slug,
+            maintainerId,
+          );
+          if (syncOutcome === 'paused') {
+            return;
+          }
+        } catch (error) {
+          this.recordFailure(project.id, slug, 'semantic-spec-sync', error);
+          await this.markTaskBlocked(
+            project.id,
+            slug,
+            `Spec-first semantic sync failed: ${errorMessage(error)}`,
+          );
+          return;
+        }
+      }
+
+      const specRepoPath = this.worktreeManager.getSpecRepoPath(project.id);
+      const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${project.baseBranch}`);
+      let result: PairedMergeResult;
+      try {
+        result = await this.merger.mergeAcceptedTask({
+          project,
+          task: this.store.readTaskState(project.id, slug),
+          maintainerId,
+          reconcileCode: (context) => this.reconcileWithCoderAndReviewer(project.id, slug, context),
+          cleanupWorktreesOnMerge: true,
+          now: this.nowFn(),
+        });
+      } catch (error) {
+        this.recordFailure(project.id, slug, 'spec-first-merge', error);
+        await this.markTaskBlocked(project.id, slug, `Spec-first merge failed: ${errorMessage(error)}`);
+        return;
+      }
+      if (result.status !== 'merged') {
+        await this.markTaskBlocked(
+          project.id,
+          slug,
+          `Spec-first merge paused for Maintainer arbitration: ${(result.contradictions ?? []).map((c) => c.reason).join('; ')}`,
+        );
+        return;
+      }
+      await this.finalizeMerged(project.id, slug, preSpecSha, result);
+    });
   }
 
   /**
@@ -1606,20 +2186,24 @@ export class GateWorkflowEngine {
       this.recordFailure(projectId, slug, 'cloud-docs-archive', error);
     }
 
-    this.store.updateTaskState(projectId, slug, (current) => ({
+    const mergedTask = this.store.updateTaskState(projectId, slug, (current) => ({
       ...current,
       stage: 'merged',
       ...(result.specCommitSha ? { specCommitSha: result.specCommitSha } : {}),
       ...(result.codeCommitSha ? { codeCommitSha: result.codeCommitSha } : {}),
       updatedAt: this.nowFn().toISOString(),
     }));
+    await this.stopTaskHerdrController(projectId, slug, mergedTask.threadId);
+    const key = this.taskKey(projectId, slug);
+    this.pendingBotExecutionLaunch.delete(key);
+    this.botVerificationRounds.delete(key);
     await this.updateProgressCard(projectId, slug, {
       stage: 'merged',
       currentAction: undefined,
       reworkRound: undefined,
       ...(specDocUrl ? { specDocUrl } : {}),
     });
-    this.progressCards.get(this.taskKey(projectId, slug))?.stopHeartbeat();
+    this.progressCards.get(key)?.stopHeartbeat();
     await this.syncTaskOutbound(projectId, slug);
   }
 
@@ -1849,6 +2433,13 @@ export class GateWorkflowEngine {
     if (running?.isRunning()) {
       await running.cancel();
     }
+    const activeBg = this.orchestrator.getActiveBackgroundSubagent(projectId, task.threadId);
+    if (activeBg?.isRunning()) {
+      await activeBg.cancel();
+    }
+    await this.stopTaskHerdrController(projectId, slug, task.threadId);
+    this.pendingBotExecutionLaunch.delete(this.taskKey(projectId, slug));
+    this.botVerificationRounds.delete(this.taskKey(projectId, slug));
     await this.worktreeManager.teardownTaskWorktrees({ project, slug, deleteBranches: true });
     this.dropApprovalSessions(projectId, slug);
     this.store.updateTaskState(projectId, slug, (current) => ({
@@ -1928,6 +2519,13 @@ export class GateWorkflowEngine {
           : 'Retrying Coder + fresh Reviewer execution',
       });
       await this.syncTaskOutbound(projectId, slug);
+      if (this.options.orchestrateLifecycleViaBot) {
+        const updatedTask = this.store.readTaskState(projectId, slug);
+        await this.wakeOrchestratorForSpecApply(project, updatedTask, operatorId, {
+          ...(cleanGuidance ? { retryGuidance: cleanGuidance } : {}),
+        });
+        return;
+      }
       this.launchExecution(projectId, slug, {
         ...(cleanGuidance ? { retryGuidance: cleanGuidance } : {}),
       });

@@ -602,7 +602,7 @@ export function buildLegacyBootstrapPromptSection(summary: LegacyRepoModuleSumma
   const ambiguities =
     summary.ambiguitySignals && summary.ambiguitySignals.length > 0
       ? summary.ambiguitySignals.map((item) => `  - ${item}`).join('\n')
-      : '  - None auto-flagged from static manifest scan; inspect domain files via `read` or `delegate_explore_subagent` before assuming hidden invariants.';
+      : '  - None auto-flagged from static manifest scan; inspect domain files via `read` or `spawn_subagent` before assuming hidden invariants.';
 
   return [
     '### Probed Repository Census Facts (`spec-bootstrap`)',

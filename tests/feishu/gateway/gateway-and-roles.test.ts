@@ -345,7 +345,7 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
     expect(mockEnv.wsClient.closed).toBe(true);
   });
 
-  it("routes main-group @Bot and in-thread follow-ups (without @Bot) to the same threadId while logging casual main-group chatter silently", async () => {
+  it("routes main-group @Bot and in-thread follow-ups (without @Bot) to the same threadId while ignoring unmentioned main-group chatter without local chat-log files", async () => {
     store.writeProjectConfig({
       id: "order-svc",
       repoPath: repoA,
@@ -485,19 +485,9 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
     expect(turns[0]?.threadId).toBe(turns[1]?.threadId);
     expect(turns[1]?.threadId).toBe(turns[2]?.threadId);
 
-    // Verify ALL 4 messages (including User B's casual main-group message) were logged to `chat-log/*.jsonl`
-    const allLogs = store.queryChatLogSync("order-svc");
-    expect(allLogs.entries).toHaveLength(4);
-    expect(allLogs.entries.map((e) => e.messageId)).toEqual([
-      "om_msg_100",
-      "om_msg_101",
-      "om_msg_102",
-      "om_msg_103",
-    ]);
-
-    const lunchMatches = store.search("order-svc", { keyword: "lunch" });
-    expect(lunchMatches).toHaveLength(1);
-    expect(lunchMatches[0]?.isBotMention).toBe(false);
+    // Verify zero local `chat-log/` directory or JSONL files were created (chat history lives in Feishu via lark-cli)
+    const chatLogDir = path.join(store.paths.projectDir("order-svc"), "chat-log");
+    await expect(fs.stat(chatLogDir)).rejects.toThrow();
 
     gateway.stopAll();
   });

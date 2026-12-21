@@ -6,7 +6,6 @@ import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai/provid
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ThreadOrchestratorManager,
-  type ChatLogSearchPort,
   type GlobalAgentConfig,
   type ProjectAgentConfig,
   type WorktreeLifecyclePort,
@@ -301,10 +300,6 @@ describe('SpecovoDaemon', () => {
       orchestrator: { provider: 'faux-test', model: 'faux-orchestrator-v1', maxReworkRounds: 3 },
       agents: { cc: { cli: 'claude', args: [] }, codex: { cli: 'codex', args: [] } },
     };
-    const chatLogPort: ChatLogSearchPort = {
-      search: () => [],
-      listRecentBotInvocations: () => [],
-    };
     const worktreePort: WorktreeLifecyclePort = {
       provisionInitialWorkspace: async () => {
         throw new Error('not used');
@@ -316,7 +311,6 @@ describe('SpecovoDaemon', () => {
         specovoHome: seeded.home,
         models,
         globalConfig: globalAgentConfig,
-        chatLogPort,
         bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
         worktreePort,
       });

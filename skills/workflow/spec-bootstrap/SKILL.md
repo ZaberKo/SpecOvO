@@ -23,11 +23,11 @@ Existing codebases mix intentional product contracts with historical workarounds
 
 ### 1. Silent Read-Only Repository Census (Zero Questions Before Disk Proof)
 
-Inspect the Target Code Repository silently first using `delegate_explore_subagent` (kernel-enforced `bwrap --ro-bind`), `read`, and `bash` (plus `search_chat_log` if the Maintainer references prior group messages; always cross-check `README` claims against actual source files):
+Inspect the `Target Code Repo` silently first using `read`, `bash`, and read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`, kernel-enforced `bwrap --ro-bind`). Whenever the `Maintainer` references prior group discussions or external Feishu Docs, Wiki pages, or Sheets, query them on demand via `lark-cli` (`lark-im`, `lark-doc`, `lark-wiki`, `lark-sheets`) directly or inside a read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`) so raw content does not bloat your main conversation. Always cross-check `README` claims against actual source files:
 
 1. **Precondition & Resume Check**:
    - Read `OVERVIEW.md` and `CONSTITUTION.md` in the `Spec worktree`. If the project is already initialized and `specs/` is populated, hand off to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) for normal incremental changes.
-   - If `grill.md` already holds an active `spec-bootstrap` session, restore its `## Repository Census` and `## Settled Decisions` and resume directly at the next `## Open Frontier` question (or proceed to Step 3 if `## Open Frontier` is empty and the Maintainer just confirmed).
+   - If `grill.md` already holds an active `spec-bootstrap` session, restore its `## Repository Census` and `## Settled Decisions` and resume directly at the next `## Open Frontier` question (or proceed to Step 3 if `## Open Frontier` is empty and the `Maintainer` just confirmed).
 2. **Stack, Manifests & Competing Dependencies**:
    - Read build/dependency manifests (`package.json`, `pnpm-workspace.yaml`, `tsconfig.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, `Dockerfile`, CI workflows).
    - Flag **competing or overlapping dependencies** (e.g., duplicate validators, HTTP clients, ORMs, or test runners) requiring allowlist vs. legacy-only clarification in `CONSTITUTION.md`.
@@ -57,12 +57,12 @@ Inspect the Target Code Repository silently first using `delegate_explore_subage
 3. **Persist Every Turn Immediately to `grill.md`** in American English (saving to disk without per-turn commits until `## Open Frontier` is empty):
    - `## Seed Intent`
    - `## Repository Census`
-   - `## Settled Decisions` (append **only Maintainer-confirmed decisions**, prefixing `OVERVIEW.md` / `CONSTITUTION.md` rules with `[GLOBAL]`)
+   - `## Settled Decisions` (append **only `Maintainer`-confirmed decisions**, prefixing `OVERVIEW.md` / `CONSTITUTION.md` rules with `[GLOBAL]`)
    - `## Open Frontier` (remove items as answered)
 
-Once `## Open Frontier` is empty, stage `grill.md` and create **one clean English phase-end Git commit** in the `Spec worktree`, present a concise recap of settled baseline decisions in the user's conversation language, and ask the Maintainer to confirm compiling the Gate-1 baseline package (or proceed immediately when just confirmed).
+Once `## Open Frontier` is empty, stage `grill.md` and create **one clean English phase-end Git commit** in the `Spec worktree`, present a concise recap of settled baseline decisions in the user's conversation language, and ask the `Maintainer` to confirm compiling the Gate-1 baseline package (or proceed immediately when just confirmed).
 
-### 3. Compile Zero-Code Baseline Package (`changes/initialize-baseline-spec/`) & Submit Gate 1
+### 3. Compile Zero-Code Baseline Package (`changes/initialize-baseline-spec/`) & Gate-1 Pre-Review
 
 Once confirmed, compile 100% of the settled baseline under `changes/initialize-baseline-spec/` in American English:
 
@@ -73,11 +73,13 @@ Once confirmed, compile 100% of the settled baseline under `changes/initialize-b
    - `## Out of Scope`: Excluded/deprecated legacy modules, any application source code modifications during baseline capture, and explicit non-goals.
    - `## Global Updates`: Complete initial text for `OVERVIEW.md` (`## 1. Mission & Positioning`, `## 2. Glossary`) and `CONSTITUTION.md` (`## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, `## 3. Conventions & Taste`).
 3. **`specs/<domain>/<capability>.md` (1:1 Match with `Affected Capabilities`)**:
-   - Extract each approved capability from real code and tests (`delegate_explore_subagent` per domain on large repos) with `## Purpose & Scope`, optional `## Concepts & State`, `## Requirements & Scenarios` (`### <Requirement Name>` with `SHALL`/`MUST` rules and observable `WHEN ... -> THEN ...` normal and error scenarios, tagging unconfirmed inferred defaults with `[AI-Assumption]: ...`), and optional `## UX & Taste Constraints`.
-4. **Omit `tasks.md`**: Baseline capture makes zero application code edits, so omit `tasks.md` so Maintainer Gate-1 approval merges the baseline directly via `spec-sync` and unlocks `initialized=true`.
+   - Extract each approved capability from real code and tests (spawning read-only `spawn_subagent` with `mode: "sync"`, `readOnly: true` per domain on large repos) with `## Purpose & Scope`, optional `## Concepts & State`, `## Requirements & Scenarios` (`### <Requirement Name>` with `SHALL`/`MUST` rules and observable `WHEN ... -> THEN ...` normal and error scenarios, tagging unconfirmed inferred defaults with `[AI-Assumption]: ...`), and optional `## UX & Taste Constraints`.
+4. **Omit `tasks.md`**: Baseline capture makes zero application code edits, so omit `tasks.md` so `Maintainer` Gate-1 approval routes straight to [../spec-sync/SKILL.md](../spec-sync/SKILL.md) and unlocks `initialized=true`.
+5. **Fresh-Context Gate-1 Pre-Review & Folded Review Cloud Doc**:
+   - Spawn a fresh-context `Subagent` via `spawn_subagent` (`mode: "sync"`, `readOnly: true`) to independently audit `changes/initialize-baseline-spec/`, grade the risk tier (`green`/`yellow`/`red` with explicit `🟡` checklist items for `## Global Updates` and every `[AI-Assumption]` clause), and create/update the single-page folded Gate-1 review Cloud Doc via `lark-cli docs` (`<callout>` summary + L2/L3 risk-asymmetric folded headings).
 
 ## Completion Criterion
 
 1. Verify `Affected Capabilities` matches `changes/initialize-baseline-spec/specs/**` 1:1, `tasks.md` is omitted, and `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `Target Code Repo` remain untouched.
 2. Stage `changes/initialize-baseline-spec/` (and the moved `grill.md`) and create **one clean English phase-end Git commit** (`plan(initialize-baseline-spec): draft baseline spec package`).
-3. Invoke **`submit_gate1_review`** immediately (`slug: "initialize-baseline-spec"`) to run the independent Gate-1 pre-approval auditor, publish the folded review Cloud Doc, and dispatch Maintainer DM approval cards, then summarize the submitted baseline concisely.
+3. Reply concisely in the user's conversation language summarizing the baseline package, risk tier, and Gate-1 review Cloud Doc link with **zero open questions** so SpecOvO's host post-turn readiness inspection automatically dispatches `Maintainer` Gate-1 DM approval cards.

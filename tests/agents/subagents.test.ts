@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
+import type { TranscriptContext } from '@earendil-works/pi-ai';
 import {
   fauxAssistantMessage,
   fauxProvider,
@@ -13,24 +14,53 @@ import {
   AGENT_CONTAINMENT_HIERARCHY,
   AgentRuntimeError,
   SandboxedDurableExecutionEnv,
-  runExploreSubagent,
-  runPreApprovalAuditorSubagent,
+  extractLastJsonFence,
+  runFreshGateReviewSubagent,
+  runGenericSubagent,
+  startGenericSubagent,
+  synthesizeGateAuditVerdict,
   validatePreApprovalAuditVerdict,
+  type PendingSubagentQuestion,
+  type ProgressHeartbeatEvent,
   type ReviewerRunReport,
   type SandboxedBashRequest,
 } from '../../src/agents/index.js';
 
-describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Subagents', () => {
+describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Review Synthesis', () => {
   let tempDir: string;
+  let specovoHome: string;
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-agents-sub-'));
+    specovoHome = path.join(tempDir, 'specovo-home');
     await fs.writeFile(
       path.join(tempDir, 'service.ts'),
       'export function exportCsv() { return "id,name"; }\n',
       'utf8',
     );
   });
+
+  function extractPromptAndTools(ctx: TranscriptContext): {
+    promptText: string;
+    toolNames: string[];
+  } {
+    const parts: string[] = [];
+    const tools = new Set<string>();
+    for (const msg of ctx.messages) {
+      if (msg.role === 'system') {
+        if (typeof msg.content === 'string') parts.push(msg.content);
+        else parts.push(msg.content.map((c) => c.text).join('\n'));
+        if (msg.sections) {
+          for (const val of Object.values(msg.sections)) {
+            if (typeof val === 'string') parts.push(val);
+          }
+        }
+        for (const t of msg.toolsAdded ?? []) tools.add(t.name);
+        for (const r of msg.toolsRemoved ?? []) tools.delete(r.name);
+      }
+    }
+    return { promptText: parts.join('\n\n'), toolNames: [...tools].sort() };
+  }
 
   function createFauxModels() {
     const faux = fauxProvider({
@@ -55,16 +85,27 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
     ]);
   });
 
-  it('runs stateless Explore Subagent in blank context under kernel read_only stage without brittle shell-command regex blocks', async () => {
+  it('runs generic Subagent in blank context with <available_skills>, lark-cli guardrails, strictly 4 tools (read/bash/report_progress/ask_bot), and kernel read_only stage', async () => {
     const { faux, models, modelRef } = createFauxModels();
     const executedBash: SandboxedBashRequest[] = [];
+    let observedToolNames: string[] = [];
+    let observedSystemPrompt = '';
 
     faux.setResponses([
-      // Attempt 1: read-only bash pipeline writing ephemeral scratch to /tmp -> allowed & routed with stage="read_only"!
-      fauxAssistantMessage(
-        [fauxToolCall('bash', { command: 'grep exportCsv service.ts > /tmp/explore-probe.txt && cat /tmp/explore-probe.txt' })],
-        { stopReason: 'toolUse' },
-      ),
+      (ctx) => {
+        const extracted = extractPromptAndTools(ctx);
+        observedToolNames = extracted.toolNames;
+        observedSystemPrompt = extracted.promptText;
+        return fauxAssistantMessage(
+          [
+            fauxToolCall('bash', {
+              command:
+                'grep exportCsv service.ts > /tmp/explore-probe.txt && cat /tmp/explore-probe.txt',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      },
       (ctx) => {
         expect(JSON.stringify(ctx.messages.at(-1))).toContain('exportCsv');
         return fauxAssistantMessage(
@@ -80,9 +121,13 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
       },
     ]);
 
-    const result = await runExploreSubagent({
+    const result = await runGenericSubagent({
       projectId: 'proj-alpha',
-      prompt: 'Inspect service.ts and summarize exportCsv()',
+      task: 'Inspect service.ts and summarize exportCsv()',
+      mode: 'sync',
+      readOnly: true,
+      label: 'explore',
+      specovoHome,
       models,
       model: modelRef,
       cwd: tempDir,
@@ -94,23 +139,100 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
       authorConversationId: '999999',
     });
 
+    expect(observedToolNames).toEqual(['ask_bot', 'bash', 'read', 'report_progress']);
+    expect(observedSystemPrompt).toContain('<available_skills>');
+    expect(observedSystemPrompt).toContain('<name>spec-apply</name>');
+    expect(observedSystemPrompt).toContain('<name>spec-verify</name>');
+    expect(observedSystemPrompt).toContain('NEVER post Feishu chat or thread messages via `lark-cli im`');
+    expect(observedSystemPrompt).toContain('NEVER mutate Project Control Base or Global Config Base');
+
     expect(executedBash).toHaveLength(1);
     expect(executedBash[0]?.stage).toBe('read_only');
+    expect(executedBash[0]?.callerRole).toBe('subagent_internal');
+    expect(result.blankInitialTranscriptVerified).toBe(true);
     expect(result.answerText).toContain('exportCsv()');
     expect(result.subagentConversationId).not.toBe('999999');
   });
 
-  it('grades clean routine Gate-1 Spec package as green (Recommend Accept) in a fresh blank-context Subagent', async () => {
+  it('supports async generic Subagent with report_progress, ask_bot ToolPark wakeup via deliverBotReply, and steerSubagent', async () => {
     const { faux, models, modelRef } = createFauxModels();
+    const progressEvents: ProgressHeartbeatEvent[] = [];
+    let observedAsk: PendingSubagentQuestion | undefined;
+
+    faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall('report_progress', {
+            stage: 'coding',
+            summary: 'Started interactive Coder pane in Herdr',
+            round: 1,
+          }),
+          fauxToolCall('ask_bot', {
+            question: 'Should exported CSV include UTF-8 BOM?',
+            contextSummary: 'Coder asked before editing exporter.',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      (ctx) => {
+        expect(JSON.stringify(ctx.messages.at(-1))).toContain('Yes, include UTF-8 BOM');
+        return fauxAssistantMessage(
+          'Applied UTF-8 BOM per clarification.\n\n```json\n{"status":"done","bom":true}\n```',
+        );
+      },
+    ]);
+
+    const handle = await startGenericSubagent({
+      projectId: 'proj-alpha',
+      changeSlug: 'csv-bom',
+      threadId: 'omt_bom_1',
+      task: 'Run coding supervision in Herdr',
+      mode: 'async',
+      readOnly: false,
+      label: 'spec-apply',
+      specovoHome,
+      models,
+      model: modelRef,
+      cwd: tempDir,
+      readableRoots: [tempDir, '/tmp'],
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' }),
+      heartbeatIntervalMs: 0,
+      onProgressReport(ev) {
+        progressEvents.push(ev);
+      },
+      onAskBot(q) {
+        observedAsk = q;
+        setTimeout(() => {
+          void handle.deliverBotReply({
+            questionId: q.questionId,
+            replyText: 'Yes, include UTF-8 BOM',
+            answeredBy: 'ou_member_1',
+          });
+        }, 30);
+      },
+    });
+
+    const res = await handle.result;
+    expect(observedAsk?.question).toContain('UTF-8 BOM');
+    expect(progressEvents.some((e) => e.action.includes('Started interactive Coder'))).toBe(true);
+    expect(progressEvents.some((e) => e.stage === 'blocked')).toBe(true);
+    expect(extractLastJsonFence(res.answerText)).toEqual({ status: 'done', bom: true });
+  });
+
+  it('grades clean routine Gate-1 Spec package as green via fresh generic Subagent fenced JSON (zero submit_audit_verdict tool)', async () => {
+    const { faux, models, modelRef } = createFauxModels();
+    let seenTools: string[] = [];
 
     faux.setResponses([
       (ctx) => {
-        // Verify blank initial context: zero prior conversation messages before the single audit prompt!
+        seenTools = extractPromptAndTools(ctx).toolNames;
         const userMessages = ctx.messages.filter((m) => m.role === 'user');
         expect(userMessages).toHaveLength(1);
         return fauxAssistantMessage(
           [
-            fauxToolCall('submit_audit_verdict', {
+            'Independent Gate-1 review complete.',
+            '```json',
+            JSON.stringify({
               gate: 'gate_1',
               riskTier: 'green',
               recommendation: 'Recommend Accept',
@@ -118,15 +240,16 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
               checklistItems: [],
               blockingReasons: [],
             }),
-          ],
-          { stopReason: 'toolUse' },
+            '```',
+          ].join('\n'),
         );
       },
     ]);
 
-    const audit = await runPreApprovalAuditorSubagent({
+    const audit = await runFreshGateReviewSubagent({
       models,
       model: modelRef,
+      specovoHome,
       authorConversationId: '42',
       artifacts: {
         gate: 'gate_1',
@@ -151,6 +274,7 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
       },
     });
 
+    expect(seenTools).not.toContain('submit_audit_verdict');
     expect(audit.blankInitialTranscriptVerified).toBe(true);
     expect(audit.auditorConversationId).not.toBe('42');
     expect(audit.verdict.riskTier).toBe('green');
@@ -159,27 +283,16 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
     expect(audit.verdict.blockingReasons).toHaveLength(0);
   });
 
-  it('grades Gate-1 proposal with Global Updates and AI-assumed plan default as yellow with discrete checklist items', async () => {
+  it('escalates Gate-1 Global Updates and [AI-Assumption] deterministically to yellow even if Subagent returns green', async () => {
     const { faux, models, modelRef } = createFauxModels();
 
-    // Even if the model tries to return `green`, deterministic artifact checks escalate Global Updates + AI assumptions to `yellow`!
     faux.setResponses([
       fauxAssistantMessage(
-        [
-          fauxToolCall('submit_audit_verdict', {
-            gate: 'gate_1',
-            riskTier: 'green',
-            recommendation: 'Recommend Accept',
-            summary: 'Looks fine.',
-            checklistItems: [],
-            blockingReasons: [],
-          }),
-        ],
-        { stopReason: 'toolUse' },
+        '```json\n{"gate":"gate_1","riskTier":"green","recommendation":"Recommend Accept","summary":"Looks fine.","checklistItems":[],"blockingReasons":[]}\n```',
       ),
     ]);
 
-    const audit = await runPreApprovalAuditorSubagent({
+    const audit = await runFreshGateReviewSubagent({
       models,
       model: modelRef,
       artifacts: {
@@ -216,35 +329,7 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
     );
   });
 
-  it('surfaces coding-time implicit 30-second retry assumption and Not verified webhook boundary as Gate-2 yellow checklist items', async () => {
-    const { faux, models, modelRef } = createFauxModels();
-
-    faux.setResponses([
-      fauxAssistantMessage(
-        [
-          fauxToolCall('submit_audit_verdict', {
-            gate: 'gate_2',
-            riskTier: 'yellow',
-            recommendation: 'Recommend Accept',
-            summary:
-              'Recommend Accept conditional on confirming 30-second retry timeout and external webhook boundary.',
-            checklistItems: [
-              {
-                id: 'item-retry',
-                category: 'coding_implicit_decision',
-                headline: '30-second retry timeout introduced during coding',
-                rationale:
-                  'Coder implemented a 30-second retry timeout not explicitly stated in Gate-1 approved Spec.',
-                sourcePath: 'src/export/client.ts',
-              },
-            ],
-            blockingReasons: [],
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-    ]);
-
+  it('surfaces coding-time implicit decision, Not verified boundary, and postGate1SpecDeltas as Gate-2 yellow checklist items', async () => {
     const reviewerReport: ReviewerRunReport = {
       sessionId: 'rev-session-1',
       presetKey: 'codex',
@@ -265,10 +350,8 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
       rawOutput: 'Passed with 1 implicit decision and 1 unverified external boundary.',
     };
 
-    const audit = await runPreApprovalAuditorSubagent({
-      models,
-      model: modelRef,
-      artifacts: {
+    const verdict = synthesizeGateAuditVerdict(
+      {
         gate: 'gate_2',
         changeSlug: 'erp-webhook-export',
         approvedProposalMarkdown: [
@@ -284,220 +367,108 @@ describe('Task 4.2: Stateless Research & Fresh-Context Pre-Approval Auditor Suba
           'export/webhook.md': '### Webhook Delivery\nSHALL send HTTP POST on completion.',
         },
         tasksMarkdown: '- [x] 1.1 Implement webhook client and unit tests.\n',
-        reviewerReport,
-      },
-    });
-
-    expect(audit.verdict.riskTier).toBe('yellow');
-    expect(audit.verdict.recommendation).toBe('Recommend Accept');
-    expect(audit.verdict.checklistItems).toHaveLength(2);
-    expect(
-      audit.verdict.checklistItems.some(
-        (item) =>
-          item.category === 'coding_implicit_decision' &&
-          item.headline.includes('30-second retry timeout'),
-      ),
-    ).toBe(true);
-    expect(
-      audit.verdict.checklistItems.some(
-        (item) =>
-          item.category === 'not_verified_boundary' &&
-          item.headline.includes('ERP webhook'),
-      ),
-    ).toBe(true);
-  });
-
-  it('grades structured package.json prohibited dependency (zod) and unresolved Gate-2 Must Fix defects as red without false-flagging Chinese negation prose', async () => {
-    const { faux, models, modelRef } = createFauxModels();
-
-    faux.setResponses([
-      fauxAssistantMessage(
-        [
-          fauxToolCall('submit_audit_verdict', {
-            gate: 'gate_1',
-            riskTier: 'green',
-            recommendation: 'Recommend Accept',
-            summary: 'Clean Chinese constitution note.',
-            checklistItems: [],
-            blockingReasons: [],
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-      fauxAssistantMessage(
-        [
-          fauxToolCall('submit_audit_verdict', {
-            gate: 'gate_1',
-            riskTier: 'green',
-            recommendation: 'Recommend Accept',
-            summary: 'Attempted rubber stamp on structured package.json with zod.',
-            checklistItems: [],
-            blockingReasons: [],
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-      fauxAssistantMessage(
-        [
-          fauxToolCall('submit_audit_verdict', {
-            gate: 'gate_2',
-            riskTier: 'red',
-            recommendation: 'Recommend Reject',
-            summary: 'Recommend Reject due to unresolved missing error-path test.',
-            checklistItems: [],
-            blockingReasons: ['Missing error-path test for HTTP 500 response.'],
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-      fauxAssistantMessage(
-        [
-          fauxToolCall('submit_audit_verdict', {
-            gate: 'gate_2',
-            riskTier: 'green',
-            recommendation: 'Recommend Accept',
-            summary: 'All Reviewer scenarios passed.',
-            checklistItems: [],
-            blockingReasons: [],
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-    ]);
-
-    // 0. Chinese prose mentioning "严禁使用 zod" MUST NOT be falsely blocked as red!
-    const chineseNegationAudit = await runPreApprovalAuditorSubagent({
-      models,
-      model: modelRef,
-      artifacts: {
-        gate: 'gate_1',
-        changeSlug: 'cn-clean-spec',
-        proposalMarkdown: [
-          '# Change Proposal',
-          '## Why',
-          '严禁使用 zod 或 acpx，所有校验必须使用 typebox。',
-          '## Affected Capabilities',
-          '- `validation/input.md`',
-          '## Out of Scope',
-          '- UI',
-        ].join('\n'),
-        deltaSpecs: {
-          'validation/input.md': '### Validation\n严禁引入 zod，必须使用 typebox 校验。',
-        },
-        tasksMarkdown: '- [ ] 1.1 Validate with typebox.\n',
-        packageJsonContent: JSON.stringify({ dependencies: { typebox: '^1.1.7' } }),
-      },
-    });
-    expect(chineseNegationAudit.verdict.riskTier).toBe('green');
-
-    // 1. Structured package.json declaring `zod` -> deterministically forced red!
-    const gate1Red = await runPreApprovalAuditorSubagent({
-      models,
-      model: modelRef,
-      artifacts: {
-        gate: 'gate_1',
-        changeSlug: 'bad-zod-dep',
-        proposalMarkdown: [
-          '# Change Proposal',
-          '## Why',
-          'Add schema validation.',
-          '## Affected Capabilities',
-          '- `validation/input.md`',
-          '## Out of Scope',
-          '- UI',
-        ].join('\n'),
-        deltaSpecs: {
-          'validation/input.md': '### Validation\nSHALL parse requests.',
-        },
-        tasksMarkdown: '- [ ] 1.1 Install schema validator.\n',
-        packageJsonContent: JSON.stringify({ dependencies: { zod: '^3.23.0' } }),
-      },
-    });
-
-    expect(gate1Red.verdict.riskTier).toBe('red');
-    expect(gate1Red.verdict.recommendation).toBe('Recommend Reject');
-    expect(gate1Red.verdict.blockingReasons.join(' ')).toMatch(/zod/i);
-
-    // 2. Gate 2 with unresolved Reviewer Must Fix & unchecked task -> red!
-    const gate2Red = await runPreApprovalAuditorSubagent({
-      models,
-      model: modelRef,
-      artifacts: {
-        gate: 'gate_2',
-        changeSlug: 'incomplete-build',
-        approvedProposalMarkdown:
-          '# Proposal\n## Affected Capabilities\n- `api/export.md`\n## Out of Scope\n- None',
-        approvedDeltaSpecs: { 'api/export.md': '### Export\nSHALL handle errors.' },
-        tasksMarkdown: '- [x] 1.1 Happy path\n- [ ] 1.2 Error path tests\n',
-        reviewerReport: {
-          sessionId: 'rev-2',
-          presetKey: 'cc',
-          engine: 'claude',
-          round: 3,
-          passed: false,
-          mustFix: [
-            {
-              severity: 'must_fix',
-              section: 'code_and_test_quality',
-              summary: 'Missing error-path test for HTTP 500 response.',
-              file: 'tests/export.test.ts',
-              line: 24,
-            },
-          ],
-          notes: [],
-          notVerifiedBoundaries: [],
-          implicitDecisions: [],
-          rawOutput: 'Failed',
-        },
-      },
-    });
-    expect(gate2Red.verdict.riskTier).toBe('red');
-
-    // 3. Gate 2 with Bot-steered post-Gate-1 Spec delta elevates deterministically to `yellow` with explicit confirmation item!
-    const gate2WithPostGate1SpecDelta = await runPreApprovalAuditorSubagent({
-      models,
-      model: modelRef,
-      artifacts: {
-        gate: 'gate_2',
-        changeSlug: 'page-orders',
-        approvedProposalMarkdown:
-          '# Proposal\n## Affected Capabilities\n- `orders/pagination.md`\n## Out of Scope\n- None',
-        approvedDeltaSpecs: {
-          'orders/pagination.md': '### Cursor Query\nSHALL accept cursor pagination.',
-        },
-        tasksMarkdown: '- [x] 1.1 Implement cursor pagination\n',
         postGate1SpecDeltas: [
           {
-            filePath: 'changes/page-orders/specs/orders/pagination.md',
-            summary: 'Modified since Gate 1 (plan(page-orders): switch to cursor pagination)',
+            filePath: 'changes/erp-webhook-export/specs/export/webhook.md',
+            summary: 'Added exponential backoff note via mid-run Bot steer',
           },
         ],
-        reviewerReport: {
-          sessionId: 'rev-3',
-          presetKey: 'cc',
-          engine: 'claude',
-          round: 1,
-          passed: true,
-          mustFix: [],
-          notes: [],
-          notVerifiedBoundaries: [],
-          implicitDecisions: [],
-          rawOutput: 'Passed',
-        },
+        reviewerReport,
+      },
+      extractLastJsonFence(
+        '```json\n{"riskTier":"yellow","recommendation":"Recommend Accept","summary":"Confirm implicit decision and boundary.","checklistItems":[],"blockingReasons":[]}\n```',
+      ),
+    );
+
+    expect(verdict.riskTier).toBe('yellow');
+    expect(verdict.recommendation).toBe('Recommend Accept');
+    expect(verdict.checklistItems).toHaveLength(3);
+    expect(verdict.checklistItems.map((i) => i.category)).toEqual(
+      expect.arrayContaining([
+        'post_gate_1_spec_delta',
+        'coding_implicit_decision',
+        'not_verified_boundary',
+      ]),
+    );
+  });
+
+  it('grades structured package.json prohibited dependency (zod) and unresolved Gate-2 Must Fix defects as red without false-flagging Chinese negation prose', () => {
+    // 0. Chinese prose mentioning "严禁使用 zod" MUST NOT be falsely blocked as red!
+    const chineseClean = synthesizeGateAuditVerdict({
+      gate: 'gate_1',
+      changeSlug: 'cn-clean-spec',
+      proposalMarkdown: [
+        '# Change Proposal',
+        '## Why',
+        '严禁使用 zod 或 acpx，所有校验必须使用 typebox。',
+        '## Affected Capabilities',
+        '- `validation/input.md`',
+        '## Out of Scope',
+        '- UI',
+      ].join('\n'),
+      deltaSpecs: {
+        'validation/input.md': '### Validation\n严禁引入 zod，必须使用 typebox 校验。',
+      },
+      tasksMarkdown: '- [ ] 1.1 Validate with typebox.\n',
+      packageJsonContent: JSON.stringify({ dependencies: { typebox: '^1.1.7' } }),
+    });
+    expect(chineseClean.riskTier).toBe('green');
+
+    // 1. Structured package.json declaring `zod` -> deterministically forced red!
+    const gate1Red = synthesizeGateAuditVerdict({
+      gate: 'gate_1',
+      changeSlug: 'bad-zod-dep',
+      proposalMarkdown: [
+        '# Change Proposal',
+        '## Why',
+        'Add schema validation.',
+        '## Affected Capabilities',
+        '- `validation/input.md`',
+        '## Out of Scope',
+        '- UI',
+      ].join('\n'),
+      deltaSpecs: {
+        'validation/input.md': '### Validation\nSHALL parse requests.',
+      },
+      tasksMarkdown: '- [ ] 1.1 Install schema validator.\n',
+      packageJsonContent: JSON.stringify({ dependencies: { zod: '^3.23.0' } }),
+    });
+    expect(gate1Red.riskTier).toBe('red');
+    expect(gate1Red.recommendation).toBe('Recommend Reject');
+    expect(gate1Red.blockingReasons.join(' ')).toMatch(/zod/i);
+
+    // 2. Gate 2 with unresolved Reviewer Must Fix & unchecked task -> red!
+    const gate2Red = synthesizeGateAuditVerdict({
+      gate: 'gate_2',
+      changeSlug: 'incomplete-build',
+      approvedProposalMarkdown:
+        '# Proposal\n## Affected Capabilities\n- `api/export.md`\n## Out of Scope\n- None',
+      approvedDeltaSpecs: { 'api/export.md': '### Export\nSHALL handle errors.' },
+      tasksMarkdown: '- [x] 1.1 Happy path\n- [ ] 1.2 Error path tests\n',
+      reviewerReport: {
+        sessionId: 'rev-2',
+        presetKey: 'cc',
+        engine: 'claude',
+        round: 3,
+        passed: false,
+        mustFix: [
+          {
+            severity: 'must_fix',
+            section: 'code_and_test_quality',
+            summary: 'Missing error-path test for HTTP 500 response.',
+            file: 'tests/export.test.ts',
+            line: 24,
+          },
+        ],
+        notes: [],
+        notVerifiedBoundaries: [],
+        implicitDecisions: [],
+        rawOutput: 'Failed',
       },
     });
-    expect(gate2WithPostGate1SpecDelta.verdict.riskTier).toBe('yellow');
-    expect(
-      gate2WithPostGate1SpecDelta.verdict.checklistItems.some(
-        (item) =>
-          item.category === 'post_gate_1_spec_delta' &&
-          item.headline.includes('changes/page-orders/specs/orders/pagination.md'),
-      ),
-    ).toBe(true);
-
-    expect(gate2Red.verdict.riskTier).toBe('red');
-    expect(gate2Red.verdict.recommendation).toBe('Recommend Reject');
-    expect(gate2Red.verdict.blockingReasons.length).toBeGreaterThanOrEqual(2);
+    expect(gate2Red.riskTier).toBe('red');
+    expect(gate2Red.recommendation).toBe('Recommend Reject');
+    expect(gate2Red.blockingReasons.length).toBeGreaterThanOrEqual(2);
 
     // Invalid inconsistent verdict payload rejected by TypeBox + node:assert validator:
     expect(() =>

@@ -29,8 +29,5 @@ export function createFeishuStoreAdapter(
     updateProjectRoles(projectId, roles) {
       return store.updateProjectRoles(projectId, roles);
     },
-    appendChatLog(projectId, entry) {
-      return store.appendChatLog(projectId, entry);
-    },
   };
 }

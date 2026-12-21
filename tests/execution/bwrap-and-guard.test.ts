@@ -12,6 +12,7 @@ import {
   enforcePreSyncSpecGuard,
   evaluateMountTableAccess,
   getRefSha,
+  resolveShortTaskRuntimeSocketDir,
   runGit,
   type ExecutionProjectConfig,
   type ExecutionTaskState,
@@ -565,5 +566,333 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     expect(
       await fs.readFile(path.join(specWt.worktreePath, 'OVERVIEW.md'), 'utf8'),
     ).toContain('# System Overview');
+  });
+
+  it('enforces 3-role callerRole isolation (orchestrator, subagent_internal, subagent_cli) for lark-cli profiles, platform skills, Herdr env, secrets, and post-Gate-1 Spec lock', async () => {
+    const specWt = await manager.provisionSpecWorktree({ project: projectA, slug: 'roles-iso' });
+    const changeDir = path.join(specWt.worktreePath, 'changes', 'roles-iso');
+    await fs.mkdir(changeDir, { recursive: true });
+    await fs.writeFile(path.join(changeDir, 'proposal.md'), '# Approved Proposal\n', 'utf8');
+    await fs.writeFile(path.join(changeDir, 'tasks.md'), '- [ ] 1.1 Do work\n', 'utf8');
+    await runGit(specWt.worktreePath, ['add', 'changes/roles-iso']);
+    await runGit(specWt.worktreePath, ['commit', '-m', 'plan(roles-iso): approved gate 1']);
+    const gate1Sha = (await getRefSha(specWt.worktreePath, 'HEAD'))!;
+
+    const task: ExecutionTaskState = {
+      slug: 'roles-iso',
+      projectId: 'project-a',
+      stage: 'coding',
+      specBranch: specWt.branch,
+      specWorktreePath: specWt.worktreePath,
+      gate1ApprovedSpecCommitSha: gate1Sha,
+      latestApprovedSpecCommitSha: gate1Sha,
+      approvalState: {
+        gate1: { status: 'approved', approvedBy: 'ou_maint_1' },
+      },
+    };
+    const codeWt = await manager.provisionCodeWorktree({ project: projectA, task });
+    task.codeWorktreePath = codeWt.worktreePath;
+
+    // Seed platform skills under SPECOVO_HOME/skills/{workflow,cli}
+    const workflowSkillPath = path.join(store.paths.workflowSkillsDir, 'herdr', 'SKILL.md');
+    const cliSkillPath = path.join(store.paths.cliSkillsDir, 'tdd', 'SKILL.md');
+    await fs.mkdir(path.dirname(workflowSkillPath), { recursive: true });
+    await fs.mkdir(path.dirname(cliSkillPath), { recursive: true });
+    await fs.writeFile(workflowSkillPath, '# Herdr Workflow Skill\n', 'utf8');
+    await fs.writeFile(cliSkillPath, '# TDD CLI Skill\n', 'utf8');
+
+    // Seed project-a isolated lark-home profile
+    const projectLarkHome = path.join(manager.paths.projectDir('project-a'), 'lark-home');
+    await fs.mkdir(path.join(projectLarkHome, '.lark-cli'), { recursive: true });
+    await fs.mkdir(path.join(projectLarkHome, '.local', 'share', 'lark-cli'), { recursive: true });
+    await fs.writeFile(
+      path.join(projectLarkHome, '.lark-cli', 'config.json'),
+      JSON.stringify({ appId: 'cli_project_a' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(projectLarkHome, '.local', 'share', 'lark-cli', 'project.key'),
+      'proj-a-key',
+      'utf8',
+    );
+
+    // Prepare a fake host HOME WITH personal host lark-cli credentials that MUST NEVER leak
+    const fakeHostHome = path.join(tempRoot, 'fake-host-home');
+    await fs.mkdir(path.join(fakeHostHome, '.lark-cli'), { recursive: true });
+    await fs.mkdir(path.join(fakeHostHome, '.local', 'share', 'lark-cli'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHostHome, '.lark-cli', 'config.json'),
+      JSON.stringify({ appId: 'cli_personal_host_leak' }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(fakeHostHome, '.local', 'share', 'lark-cli', 'personal.key'),
+      'personal-host-secret',
+      'utf8',
+    );
+
+    const prevHome = process.env.HOME;
+    const prevSecretA = process.env.FEISHU_SECRET_PROJECT_A;
+    const prevSecretB = process.env.FEISHU_SECRET_PROJECT_B;
+    process.env.HOME = fakeHostHome;
+    process.env.FEISHU_SECRET_PROJECT_A = 'secret-a-val';
+    process.env.FEISHU_SECRET_PROJECT_B = 'secret-b-val';
+
+    try {
+      const expectedRuntimeDir = manager.getTaskRuntimePath('project-a', 'roles-iso');
+      const expectedShortRuntime = resolveShortTaskRuntimeSocketDir(expectedRuntimeDir);
+      const expectedSocket = path.posix.join(expectedShortRuntime, 'h.sock');
+      const expectedConfig = path.posix.join(expectedShortRuntime, 'c.toml');
+
+      // 1. Mount-table & env assertions across all 3 callerRoles
+      const orchSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        stage: 'post_gate_1',
+        callerRole: 'orchestrator',
+        command: 'true',
+      });
+      const internalSubSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        stage: 'post_gate_1',
+        callerRole: 'subagent_internal',
+        command: 'true',
+      });
+      const cliSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        stage: 'post_gate_1',
+        callerRole: 'subagent_cli',
+        command: 'true',
+      });
+      const defaultFailClosedSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        stage: 'pre_gate_1',
+        command: 'true',
+      });
+
+      // Skills isolation: orchestrator & subagent_internal see full SPECOVO_HOME/skills (including workflow/),
+      // while subagent_cli & omitted callerRole see ONLY SPECOVO_HOME/skills/cli.
+      expect(evaluateMountTableAccess(orchSpec, workflowSkillPath)).toMatchObject({
+        visible: true,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(internalSubSpec, workflowSkillPath)).toMatchObject({
+        visible: true,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(cliSpec, workflowSkillPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(cliSpec, cliSkillPath)).toMatchObject({
+        visible: true,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(defaultFailClosedSpec, workflowSkillPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(defaultFailClosedSpec, cliSkillPath)).toMatchObject({
+        visible: true,
+        writable: false,
+      });
+
+      // lark-cli mount table isolation: orchestrator & subagent_internal bind project lark-home RW onto $HOME/.lark-cli,
+      // while subagent_cli masks host ~/.lark-cli and ~/.local/share/lark-cli read-only & empty.
+      const hostConfigDest = path.join(fakeHostHome, '.lark-cli', 'config.json');
+      const hostDataDest = path.join(fakeHostHome, '.local', 'share', 'lark-cli', 'personal.key');
+      expect(evaluateMountTableAccess(orchSpec, hostConfigDest)).toMatchObject({
+        visible: true,
+        writable: true,
+        effectiveKind: 'bind',
+      });
+      expect(evaluateMountTableAccess(internalSubSpec, hostConfigDest)).toMatchObject({
+        visible: true,
+        writable: true,
+        effectiveKind: 'bind',
+      });
+      expect(evaluateMountTableAccess(cliSpec, hostConfigDest)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(cliSpec, hostDataDest)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+
+      // Env & PATH assertions:
+      // - Packaged @larksuite/cli/bin is prepended for orchestrator & subagent_internal, NOT subagent_cli
+      expect(orchSpec.env.PATH).toContain('@larksuite');
+      expect(internalSubSpec.env.PATH).toContain('@larksuite');
+      expect(cliSpec.env.PATH ?? '').not.toContain('@larksuite');
+
+      // - Herdr socket & HERDR_ENV=1 are injected for subagent_internal in post_gate_1 (not subagent_cli or orchestrator)
+      expect(internalSubSpec.env.HERDR_ENV).toBe('1');
+      expect(internalSubSpec.env.HERDR_SOCKET_PATH).toBe(expectedSocket);
+      expect(internalSubSpec.env.HC_SOCKET).toBe(expectedSocket);
+      expect(internalSubSpec.env.HERDR_CONFIG_PATH).toBe(expectedConfig);
+      expect(cliSpec.env.HERDR_ENV).toBeUndefined();
+      expect(cliSpec.env.HERDR_SOCKET_PATH).toBeUndefined();
+      expect(orchSpec.env.HERDR_ENV).toBeUndefined();
+
+      // - All projects' appSecretEnvVars are stripped across all 3 roles
+      for (const spec of [orchSpec, internalSubSpec, cliSpec]) {
+        expect(spec.env.FEISHU_SECRET_PROJECT_A).toBeUndefined();
+        expect(spec.env.FEISHU_SECRET_PROJECT_B).toBeUndefined();
+      }
+
+      // 2. Live bwrap execution verifying kernel visibility for all 3 callerRoles
+      const orchLive = await sandbox.executeBash({
+        specovoHome,
+        project: projectA,
+        task,
+        stage: 'post_gate_1',
+        callerRole: 'orchestrator',
+        command: [
+          'cat "$HOME/.lark-cli/config.json"',
+          `cat "${workflowSkillPath}"`,
+          'command -v lark-cli',
+          'echo "refreshed" > "$HOME/.lark-cli/token.tmp"',
+        ].join(' && '),
+      });
+
+      if (!orchLive.namespaceBlockedByHostSeccomp) {
+        expect(orchLive.exitCode).toBe(0);
+        expect(orchLive.stdout).toContain('cli_project_a');
+        expect(orchLive.stdout).not.toContain('cli_personal_host_leak');
+        expect(orchLive.stdout).toContain('Herdr Workflow Skill');
+        expect(orchLive.stdout).toContain('lark-cli');
+        expect(
+          await fs.readFile(path.join(projectLarkHome, '.lark-cli', 'token.tmp'), 'utf8'),
+        ).toBe('refreshed\n');
+
+        const subInternalLive = await sandbox.executeBash({
+          specovoHome,
+          project: projectA,
+          task,
+          stage: 'post_gate_1',
+          callerRole: 'subagent_internal',
+          command: [
+            'cat "$HOME/.lark-cli/config.json"',
+            `cat "${workflowSkillPath}"`,
+            'test "${HERDR_ENV:-}" = 1',
+            'echo "SOCK=$HERDR_SOCKET_PATH HC=$HC_SOCKET CFG=$HERDR_CONFIG_PATH"',
+          ].join(' && '),
+        });
+        expect(subInternalLive.exitCode).toBe(0);
+        expect(subInternalLive.stdout).toContain('cli_project_a');
+        expect(subInternalLive.stdout).toContain('Herdr Workflow Skill');
+        expect(subInternalLive.stdout).toContain(`SOCK=${expectedSocket}`);
+        expect(subInternalLive.stdout).toContain(`HC=${expectedSocket}`);
+        expect(subInternalLive.stdout).toContain(`CFG=${expectedConfig}`);
+
+        const cliLive = await sandbox.executeBash({
+          specovoHome,
+          project: projectA,
+          task,
+          stage: 'post_gate_1',
+          callerRole: 'subagent_cli',
+          command: [
+            'test ! -e "$HOME/.lark-cli/config.json"',
+            'test ! -e "$HOME/.local/share/lark-cli/personal.key"',
+            `test ! -e "${workflowSkillPath}"`,
+            `cat "${cliSkillPath}"`,
+            'test -z "${FEISHU_SECRET_PROJECT_A:-}"',
+            'test -z "${FEISHU_SECRET_PROJECT_B:-}"',
+            'echo "CLI_ISOLATED_OK"',
+          ].join(' && '),
+        });
+        expect(cliLive.exitCode).toBe(0);
+        expect(cliLive.stdout).toContain('TDD CLI Skill');
+        expect(cliLive.stdout).toContain('CLI_ISOLATED_OK');
+
+        // Also verify synthetic HOME fallback when host HOME has NO ~/.lark-cli directory at all!
+        const emptyHostHome = path.join(tempRoot, 'empty-host-home');
+        await fs.mkdir(emptyHostHome, { recursive: true });
+        process.env.HOME = emptyHostHome;
+
+        const fallbackLive = await sandbox.executeBash({
+          specovoHome,
+          project: projectA,
+          task,
+          stage: 'post_gate_1',
+          callerRole: 'subagent_internal',
+          command: 'cat "$HOME/.lark-cli/config.json" && cat "$HOME/.local/share/lark-cli/project.key"',
+        });
+        expect(fallbackLive.exitCode).toBe(0);
+        expect(fallbackLive.stdout).toContain('cli_project_a');
+        expect(fallbackLive.stdout).toContain('proj-a-key');
+
+        const fallbackCliLive = await sandbox.executeBash({
+          specovoHome,
+          project: projectA,
+          task,
+          stage: 'post_gate_1',
+          callerRole: 'subagent_cli',
+          command: 'test ! -e "$HOME/.lark-cli/config.json" && echo "EMPTY_HOST_CLI_OK"',
+        });
+        expect(fallbackCliLive.exitCode).toBe(0);
+        expect(fallbackCliLive.stdout).toContain('EMPTY_HOST_CLI_OK');
+      }
+
+      // 3. Post-Gate-1 Spec lock: subagent_internal and subagent_cli cannot tamper with changes/<slug>/proposal.md,
+      //    while orchestrator CAN edit/commit changes/<slug>/proposal.md.
+      process.env.HOME = fakeHostHome;
+      const subTamper = await sandbox.executeBash({
+        specovoHome,
+        project: projectA,
+        task,
+        stage: 'post_gate_1',
+        callerRole: 'subagent_internal',
+        throwOnPreSyncViolation: false,
+        command: `echo "# Tampered by subagent_internal" > "${path.join(changeDir, 'proposal.md')}"`,
+      });
+      if (!subTamper.namespaceBlockedByHostSeccomp) {
+        expect(subTamper.preSyncGuard?.clean).toBe(false);
+        expect(subTamper.preSyncGuard?.violatedPaths).toContain('changes/roles-iso/proposal.md');
+        expect(await fs.readFile(path.join(changeDir, 'proposal.md'), 'utf8')).toBe(
+          '# Approved Proposal\n',
+        );
+      }
+
+      const orchEdit = await sandbox.executeBash({
+        specovoHome,
+        project: projectA,
+        task,
+        stage: 'post_gate_1',
+        callerRole: 'orchestrator',
+        throwOnPreSyncViolation: false,
+        command: `echo "# Revised by Orchestrator" > "${path.join(changeDir, 'proposal.md')}"`,
+      });
+      if (!orchEdit.namespaceBlockedByHostSeccomp) {
+        expect(orchEdit.preSyncGuard?.clean).toBe(true);
+        expect(await fs.readFile(path.join(changeDir, 'proposal.md'), 'utf8')).toBe(
+          '# Revised by Orchestrator\n',
+        );
+      }
+    } finally {
+      if (prevHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = prevHome;
+      }
+      if (prevSecretA === undefined) {
+        delete process.env.FEISHU_SECRET_PROJECT_A;
+      } else {
+        process.env.FEISHU_SECRET_PROJECT_A = prevSecretA;
+      }
+      if (prevSecretB === undefined) {
+        delete process.env.FEISHU_SECRET_PROJECT_B;
+      } else {
+        process.env.FEISHU_SECRET_PROJECT_B = prevSecretB;
+      }
+    }
   });
 });

@@ -6,15 +6,16 @@ import {
   assertPathWithinBoundary,
   assertSafeIdentifier,
   assertTargetRepoIsolated,
+  ensureProjectLarkCliProfile,
   GLOBAL_CONFIG_SCHEMA_REF,
   MissingSecretEnvError,
   PathSecurityError,
   PROJECT_CONFIG_SCHEMA_REF,
+  resolvePackagedLarkCliBinary,
   resolveSpecovoHome,
   SchemaValidationError,
   SecretIsolationError,
   SpecovoStore,
-  StorageError,
   TASK_STATE_SCHEMA_REF,
   UnknownPresetError,
   type GlobalConfig,
@@ -37,7 +38,7 @@ function cleanDirectoryRecursive(dirPath: string): void {
   fs.rmdirSync(dirPath);
 }
 
-describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, and chat-log search', () => {
+describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, and per-project lark-cli profile', () => {
   let sandboxRoot: string;
   let specovoHome: string;
   let targetRepoDir: string;
@@ -54,7 +55,7 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     cleanDirectoryRecursive(sandboxRoot);
   });
 
-  it('resolves SPECOVO_HOME defaulting to ~/.specovo/ or custom env override and creates zero files in target repo', async () => {
+  it('resolves SPECOVO_HOME defaulting to ~/.specovo/ or custom env override, creates lark-home (0700) without chat-log/, and writes zero files in target repo', async () => {
     // Default when SPECOVO_HOME is unset
     expect(resolveSpecovoHome(undefined, {})).toBe(path.join(os.homedir(), '.specovo'));
 
@@ -118,7 +119,7 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       updatedAt: '2026-12-19T10:00:00.000Z',
     });
 
-    // Flattened layout assertions: `projects/<id>/spec`, `projects/<id>/state/<slug>.jsonc`, and `skills/`
+    // Flattened layout assertions: `projects/<id>/spec`, `projects/<id>/state/<slug>.jsonc`, `projects/<id>/lark-home`, and `skills/`
     expect(fs.existsSync(store.paths.skillsDir)).toBe(true);
     expect(store.paths.specRepoDir('order-svc')).toBe(
       path.join(specovoHome, 'projects', 'order-svc', 'spec'),
@@ -128,6 +129,21 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     );
     expect(fs.existsSync(store.paths.taskStatePath('order-svc', 'bootstrap-auth'))).toBe(true);
 
+    // Per-project `lark-home` created with mode 0700, and retired `chat-log/` is NEVER created
+    const larkHome = store.paths.larkHomeDir('order-svc');
+    expect(larkHome).toBe(path.join(specovoHome, 'projects', 'order-svc', 'lark-home'));
+    expect(fs.existsSync(larkHome)).toBe(true);
+    expect(fs.statSync(larkHome).mode & 0o777).toBe(0o700);
+    expect(fs.existsSync(path.join(store.paths.projectDir('order-svc'), 'chat-log'))).toBe(false);
+
+    // Update project roles helper (FeishuProjectStoreAdapter compatibility)
+    store.updateProjectRoles('order-svc', {
+      maintainers: ['ou_owner_1', 'ou_admin_2'],
+      members: ['ou_member_1'],
+    });
+    expect(store.getProject('order-svc')?.maintainers).toEqual(['ou_owner_1', 'ou_admin_2']);
+    expect(store.getProject('nonexistent')).toBeUndefined();
+
     // Zero Target-Repository Pollution check: targetRepoDir has ONLY README.md!
     expect(fs.readdirSync(targetRepoDir)).toEqual(['README.md']);
   });
@@ -136,7 +152,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     const store = new SpecovoStore({ homeDir: specovoHome });
     store.initializeSync();
 
-    // Write valid comment-annotated config.jsonc on disk
     const customRawJsonc = `// Preserved user comment
 {
   "$schema": "./schemas/config.schema.json",
@@ -161,7 +176,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     fs.writeFileSync(store.paths.configPath, customRawJsonc, 'utf8');
     expect(store.readGlobalConfig().orchestrator.baseUrl).toBe('https://open.feishu.cn');
 
-    // Attempt to overwrite config.jsonc with an unknown CLI engine
     const badGlobal = {
       globalAdmins: ['ou_global_admin'],
       orchestrator: {
@@ -176,8 +190,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     } satisfies GlobalConfig;
 
     expect(() => store.writeGlobalConfig(badGlobal)).toThrowError(SchemaValidationError);
-
-    // Existing file on disk MUST remain byte-for-byte untouched!
     expect(fs.readFileSync(store.paths.configPath, 'utf8')).toBe(customRawJsonc);
   });
 
@@ -224,7 +236,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       },
     });
 
-    // Task overrides coder -> "cc-opus", omits reviewer -> inherits "codex"
     store.writeTaskState('order-svc', 'fix-auth', {
       slug: 'fix-auth',
       projectId: 'order-svc',
@@ -255,13 +266,11 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     expect(resolved.reviewer.source).toBe('project');
     expect(resolved.reviewer.preset.cli).toBe('codex');
 
-    // Verify $schema pointers in persisted project.jsonc and task.jsonc
     expect(store.readProjectConfig('order-svc').$schema).toBe(PROJECT_CONFIG_SCHEMA_REF);
     expect(store.readTaskState('order-svc', 'fix-auth').$schema).toBe(
       TASK_STATE_SCHEMA_REF,
     );
 
-    // Dangling preset reference rejected on writeProjectConfig
     expect(() =>
       store.writeProjectConfig({
         id: 'billing-svc',
@@ -305,8 +314,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       expect(presetErr.message).toContain('cc, cc-opus, codex');
     }
 
-    // Even if a user manually edits task.jsonc on disk to a dangling preset,
-    // resolveExecutionSlots catches and rejects it naming the allowed keys.
     const manualDangling = fs
       .readFileSync(store.paths.taskStatePath('order-svc', 'fix-auth'), 'utf8')
       .replace('"cc-opus"', '"unknown-agent"');
@@ -349,14 +356,12 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       },
     });
 
-    // Resolve credentials from startup env
     expect(store.getProjectBotCredentials('order-svc')).toEqual({
       appId: 'cli_a1b2c3',
       appSecret: rawAppSecret,
     });
     expect(store.getOrchestratorApiKey()).toBe(rawLlmApiKey);
 
-    // Verify zero raw secret values ever touch disk
     const serializedGlobal = fs.readFileSync(store.paths.configPath, 'utf8');
     const serializedProject = fs.readFileSync(
       store.paths.projectConfigPath('order-svc'),
@@ -368,7 +373,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     expect(serializedProject).not.toContain(rawLlmApiKey);
     expect(serializedProject).toContain('"appSecretEnvVar": "FEISHU_APP_SECRET_ORDER"');
 
-    // Reject payloads attempting to embed forbidden secret keys or raw secret values
     expect(() =>
       store.writeProjectConfig({
         id: 'order-svc',
@@ -385,7 +389,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       } as unknown as ProjectConfig),
     ).toThrowError(SecretIsolationError);
 
-    // Reject stuffing a raw secret into appSecretEnvVar
     expect(() =>
       store.writeProjectConfig({
         id: 'order-svc',
@@ -401,7 +404,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       }),
     ).toThrowError(SecretIsolationError);
 
-    // Missing secret env throws MissingSecretEnvError without leaking other env values
     const storeWithoutSecrets = new SpecovoStore({
       homeDir: specovoHome,
       env: { OTHER_SECRET: 'do-not-leak-me' },
@@ -418,146 +420,129 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     }
   });
 
-  it('appends group chat logs into daily YYYY-MM-DD.jsonl files and queries by keyword, regex, time window, sender, and onlyBotMentions', async () => {
+  it('provisions isolated per-project lark-cli profiles with 0700 home, SHA-256 stamp no-op caching, and zero raw secrets in stamp', async () => {
     const store = new SpecovoStore({ homeDir: specovoHome });
     store.initializeSync();
-    store.writeProjectConfig({
-      id: 'order-svc',
-      repoPath: targetRepoDir,
-      baseBranch: 'main',
-      appId: 'cli_order',
-      appSecretEnvVar: 'FEISHU_SECRET_ORDER',
-      chatId: 'oc_order',
-      maintainers: ['ou_alice'],
-      members: ['ou_bob', 'ou_carol'],
-      initialized: true,
-      defaults: { coder: 'cc', reviewer: 'codex' },
-    });
+    const larkHome = store.paths.larkHomeDir('order-svc');
 
-    // Day 1: main-group casual discussion + first @Bot thread
-    store.appendChatLogSync('order-svc', {
-      messageId: 'om_1',
-      senderId: 'ou_bob',
-      senderName: 'Bob',
-      isBotMention: false,
-      text: 'The CSV export drops UTF-8 BOM headers for Excel users.',
-      timestamp: '2026-12-18T09:15:00.000Z',
-    });
-    store.appendChatLogSync('order-svc', {
-      messageId: 'om_2',
-      threadId: 'omt_csv',
-      senderId: 'ou_bob',
-      senderName: 'Bob',
-      isBotMention: true,
-      text: '@Bot fix CSV export UTF-8 BOM issue discussed earlier',
-      timestamp: '2026-12-18T09:20:00.000Z',
-    });
-    await store.appendChatLog('order-svc', {
-      messageId: 'om_3',
-      threadId: 'omt_csv',
-      senderId: 'ou_alice',
-      senderName: 'Alice',
-      isBotMention: false,
-      text: 'Make sure timestamps stay in ISO-8601 UTC.',
-      timestamp: '2026-12-18T09:25:00.000Z',
-    });
-
-    // Day 2: second @Bot thread + main-group chatter
-    await store.appendChatLog('order-svc', {
-      messageId: 'om_4',
-      threadId: 'omt_refund',
-      senderId: 'ou_carol',
-      senderName: 'Carol',
-      isBotMention: true,
-      text: '@Bot add batch refund endpoint with idempotency key',
-      timestamp: '2026-12-19T14:00:00.000Z',
-    });
-    await store.appendChatLog('order-svc', {
-      messageId: 'om_5',
-      senderId: 'ou_alice',
-      isBotMention: false,
-      text: 'Lunch anyone?',
-      timestamp: '2026-12-19T15:00:00.000Z',
-    });
-
-    // Verify daily .jsonl files exist
-    expect(fs.existsSync(store.paths.chatLogFilePath('order-svc', '2026-12-18'))).toBe(
-      true,
-    );
-    expect(fs.existsSync(store.paths.chatLogFilePath('order-svc', '2026-12-19'))).toBe(
-      true,
-    );
-
-    // Link a task to omt_refund to test listRecentBotInvocations stage enrichment
-    store.writeTaskState({
-      slug: 'batch-refund',
+    // 1. Offline / missing appSecret fallback returns configured: false without throwing
+    const offlineResult = await ensureProjectLarkCliProfile({
+      larkHomeDir: larkHome,
       projectId: 'order-svc',
-      threadId: 'omt_refund',
-      requesterId: 'ou_carol',
-      stage: 'plan_review',
-      revisionRound: 1,
-      flaggedDecisions: [],
-      checkedDecisions: [],
-      approvalState: {},
-      createdAt: '2026-12-19T14:00:00.000Z',
-      updatedAt: '2026-12-19T14:10:00.000Z',
+      appId: 'cli_offline',
+    });
+    expect(offlineResult.configured).toBe(false);
+    expect(offlineResult.larkHomeDir).toBe(larkHome);
+    expect(fs.statSync(larkHome).mode & 0o777).toBe(0o700);
+    expect(fs.existsSync(path.join(larkHome, '.lark-cli'))).toBe(true);
+    expect(fs.statSync(path.join(larkHome, '.lark-cli')).mode & 0o777).toBe(0o700);
+
+    // 2. Deterministic stub binary verifies stdin secret, isolated env, default-as bot, and stamp caching
+    const stubLog = path.join(sandboxRoot, 'lark-stub.log');
+    const stubBin = path.join(sandboxRoot, 'fake-lark-cli');
+    fs.writeFileSync(
+      stubBin,
+      `#!/bin/sh
+if [ "$1" = "config" ] && [ "$2" = "init" ]; then
+  read -r SECRET_LINE
+  printf 'INIT|HOME=%s|XDG_DATA=%s|ARGS=%s|SECRET_LEN=%s\\n' "$HOME" "$XDG_DATA_HOME" "$*" "\${#SECRET_LINE}" >> "${stubLog}"
+  mkdir -p "$HOME/.lark-cli"
+  printf '{"apps":[{"appId":"cli_stub"}]}\\n' > "$HOME/.lark-cli/config.json"
+  # Simulate non-zero online verification exit code after writing config.json
+  exit 3
+fi
+if [ "$1" = "config" ] && [ "$2" = "default-as" ]; then
+  printf 'DEFAULT_AS|%s\\n' "$3" >> "${stubLog}"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const stubLarkHome = store.paths.larkHomeDir('stub-proj');
+    const rawSecret = 'super-secret-lark-app-key-999';
+    const first = await ensureProjectLarkCliProfile({
+      larkHomeDir: stubLarkHome,
+      projectId: 'stub-proj',
+      appId: 'cli_stub',
+      appSecret: rawSecret,
+      brand: 'feishu',
+      larkCliBinary: stubBin,
+    });
+    expect(first).toEqual({
+      configured: true,
+      larkHomeDir: stubLarkHome,
+      binaryPath: stubBin,
     });
 
-    // Query 1: keyword search across days ("csv")
-    const csvQuery = store.queryChatLogSync('order-svc', { keyword: 'csv' });
-    expect(csvQuery.entries.map((e) => e.messageId)).toEqual(['om_1', 'om_2']);
-    expect(csvQuery.recentBotThreads).toHaveLength(2);
-    expect(csvQuery.recentBotThreads[0]?.threadId).toBe('omt_refund');
-    expect(csvQuery.recentBotThreads[1]?.threadId).toBe('omt_csv');
-    expect(csvQuery.recentBotThreads[1]?.messageCount).toBe(2);
+    const stampPath = path.join(stubLarkHome, '.specovo-profile-stamp');
+    expect(fs.existsSync(stampPath)).toBe(true);
+    expect(fs.statSync(stampPath).mode & 0o777).toBe(0o600);
+    const stampContent = fs.readFileSync(stampPath, 'utf8').trim();
+    expect(stampContent).toMatch(/^[0-9a-f]{64}$/);
+    expect(stampContent).not.toContain(rawSecret);
 
-    // Query 2: onlyBotMentions: true
-    const botMentions = await store.queryChatLog('order-svc', {
-      onlyBotMentions: true,
+    const logAfterFirst = fs.readFileSync(stubLog, 'utf8').trim().split('\n');
+    expect(logAfterFirst).toHaveLength(2);
+    expect(logAfterFirst[0]).toContain(`HOME=${stubLarkHome}`);
+    expect(logAfterFirst[0]).toContain(`XDG_DATA=${path.join(stubLarkHome, '.local', 'share')}`);
+    expect(logAfterFirst[0]).toContain('ARGS=config init --app-id cli_stub --app-secret-stdin --brand feishu');
+    expect(logAfterFirst[0]).toContain(`SECRET_LEN=${rawSecret.length}`);
+    expect(logAfterFirst[1]).toBe('DEFAULT_AS|bot');
+
+    // Second call with identical credentials is an instant no-op (zero extra binary spawns)
+    const second = await ensureProjectLarkCliProfile({
+      larkHomeDir: stubLarkHome,
+      projectId: 'stub-proj',
+      appId: 'cli_stub',
+      appSecret: rawSecret,
+      brand: 'feishu',
+      larkCliBinary: stubBin,
     });
-    expect(botMentions.entries.map((e) => e.messageId)).toEqual(['om_2', 'om_4']);
+    expect(second.configured).toBe(true);
+    expect(fs.readFileSync(stubLog, 'utf8').trim().split('\n')).toHaveLength(2);
 
-    // Query 3: regex + time-window (`since`/`until`) + sender filter
-    const regexQuery = store.queryChatLogSync('order-svc', {
-      regex: 'ISO-\\d{4}',
-      since: '2026-12-18T09:21:00.000Z',
-      until: '2026-12-18T10:00:00.000Z',
-      senderId: 'ou_alice',
+    // Changing secret invalidates stamp and re-initializes cleanly
+    const rotated = await ensureProjectLarkCliProfile({
+      larkHomeDir: stubLarkHome,
+      projectId: 'stub-proj',
+      appId: 'cli_stub',
+      appSecret: 'rotated-secret-value-456',
+      brand: 'feishu',
+      larkCliBinary: stubBin,
     });
-    expect(regexQuery.entries.map((e) => e.messageId)).toEqual(['om_3']);
+    expect(rotated.configured).toBe(true);
+    expect(fs.readFileSync(stubLog, 'utf8').trim().split('\n')).toHaveLength(4);
 
-    // Query 4: ChatLogSearchPort compatibility (`search` + `listRecentBotInvocations`)
-    expect(store.search('order-svc', { keyword: 'refund' }).map((e) => e.messageId)).toEqual([
-      'om_4',
-    ]);
-    const invocations = store.listRecentBotInvocations('order-svc');
-    expect(invocations[0]).toEqual({
-      threadId: 'omt_refund',
-      senderName: 'Carol',
-      summary: '@Bot add batch refund endpoint with idempotency key',
-      timestamp: '2026-12-19T14:00:00.000Z',
-      stage: 'plan_review',
-    });
-
-    // Update project roles helper (FeishuProjectStoreAdapter compatibility)
-    store.updateProjectRoles('order-svc', {
-      maintainers: ['ou_alice', 'ou_bob'],
-      members: ['ou_carol'],
-    });
-    expect(store.getProject('order-svc')?.maintainers).toEqual(['ou_alice', 'ou_bob']);
-    expect(store.getProject('nonexistent')).toBeUndefined();
-
-    // Reject invalid regex syntax cleanly
-    expect(() =>
-      store.queryChatLogSync('order-svc', { regex: '[unclosed-group' }),
-    ).toThrowError(StorageError);
+    // 3. Real packaged `@larksuite/cli/bin/lark-cli` binary integration check (when installed on host)
+    const realLarkBin = resolvePackagedLarkCliBinary();
+    if (realLarkBin) {
+      const realHome = store.paths.larkHomeDir('real-lark-proj');
+      const realRes = await ensureProjectLarkCliProfile({
+        larkHomeDir: realHome,
+        projectId: 'real-lark-proj',
+        appId: 'cli_real_test_offline',
+        appSecret: 'offline-test-secret-never-stored-plain',
+        brand: 'feishu',
+        larkCliBinary: realLarkBin,
+      });
+      expect(realRes.configured).toBe(true);
+      const configJson = JSON.parse(
+        fs.readFileSync(path.join(realHome, '.lark-cli', 'config.json'), 'utf8'),
+      ) as { apps?: Array<{ appId?: string; defaultAs?: string }> };
+      expect(configJson.apps?.[0]?.appId).toBe('cli_real_test_offline');
+      expect(configJson.apps?.[0]?.defaultAs).toBe('bot');
+      expect(
+        fs.readFileSync(path.join(realHome, '.lark-cli', 'config.json'), 'utf8'),
+      ).not.toContain('offline-test-secret-never-stored-plain');
+    }
   });
 
   it('enforces strict path traversal, partial-prefix boundary, and target-repo isolation guards', () => {
     const store = new SpecovoStore({ homeDir: specovoHome });
     store.initializeSync();
 
-    // Traversal sequences and hidden dot-segments rejected
     for (const badId of ['../escape', '..', 'a/b', 'a\\b', '.hidden', '']) {
       expect(() => assertSafeIdentifier(badId, 'projectId')).toThrowError(
         PathSecurityError,
@@ -565,13 +550,11 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       expect(() => store.paths.projectDir(badId)).toThrowError(PathSecurityError);
     }
 
-    // Partial-prefix sibling directory bypass (`/tmp/foo-evil` vs `/tmp/foo`) rejected!
     const siblingMalicious = `${specovoHome}-malicious/config.jsonc`;
     expect(() => assertPathWithinBoundary(specovoHome, siblingMalicious)).toThrowError(
       PathSecurityError,
     );
 
-    // Target repo overlapping SPECOVO_HOME rejected in both directions
     expect(() => assertTargetRepoIsolated(specovoHome, specovoHome)).toThrowError(
       PathSecurityError,
     );
@@ -582,7 +565,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       assertTargetRepoIsolated(path.join(targetRepoDir, '.specovo'), targetRepoDir),
     ).toThrowError(PathSecurityError);
 
-    // Task worktree path pointing inside targetRepoDir (outside SPECOVO_HOME) rejected!
     store.writeProjectConfig({
       id: 'order-svc',
       repoPath: targetRepoDir,

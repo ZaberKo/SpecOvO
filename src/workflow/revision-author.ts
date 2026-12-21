@@ -1,4 +1,4 @@
-import type { ThreadOrchestratorManager } from '../agents/index.js';
+import { extractLastJsonFence, type ThreadOrchestratorManager } from '../agents/index.js';
 import type {
   SpecRevisionAuthor,
   SpecRevisionCommentResolution,
@@ -16,8 +16,9 @@ function clip(text: string, max = MAX_FEEDBACK_CHARS): string {
 /**
  * Builds the deterministic batch-revision instruction handed to the thread's persistent
  * `Orchestrator`, pairing each inline `quote` + `reply_list` feedback with its canonical
- * Git source file and line range and instructing `Orchestrator` to call the typed
- * `record_comment_resolutions` tool rather than emitting brittle regex-scraped text lines.
+ * Git source file and line range and instructing `Orchestrator` to apply edits to
+ * `changes/<slug>/` (using `lark-cli drive` when connected and optionally returning a
+ * fenced JSON `{ "resolutions": { "<commentId>": "<summary>" } }` map).
  */
 export function buildBatchRevisionPrompt(request: SpecRevisionRequest): string {
   const header =
@@ -49,16 +50,54 @@ export function buildBatchRevisionPrompt(request: SpecRevisionRequest): string {
       ? `Inline comments (${commentLines.length}):\n${commentLines.join('\n')}`
       : 'No inline comments were left.',
     remarkLine,
-    'After editing the canonical files, invoke the `record_comment_resolutions` tool with one `{ commentId, resolutionSummary }` entry per comment.',
+    'After editing the canonical files under changes/<slug>/, you may use `lark-cli drive +list-comments / +add-reply / +resolve-comment` when connected to Feishu Drive, and optionally include a fenced ```json { "resolutions": { "<commentId>": "<summary>" } } ``` block in your reply summarizing each addressed comment.',
   ]
     .filter((part) => part.length > 0)
     .join('\n\n');
 }
 
+function parseResolutionsFromReply(replyText: string): Record<string, string> {
+  const parsed = extractLastJsonFence(replyText);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return {};
+  }
+  const obj = parsed as Record<string, unknown>;
+  const out: Record<string, string> = {};
+
+  const source = 'resolutions' in obj ? obj.resolutions : obj;
+  if (Array.isArray(source)) {
+    for (const item of source) {
+      if (typeof item === 'object' && item !== null) {
+        const rec = item as Record<string, unknown>;
+        const id = typeof rec.commentId === 'string' ? rec.commentId.trim() : '';
+        const summary =
+          typeof rec.resolutionSummary === 'string'
+            ? rec.resolutionSummary.trim()
+            : typeof rec.summary === 'string'
+              ? rec.summary.trim()
+              : '';
+        if (id && summary) {
+          out[id] = summary;
+        }
+      }
+    }
+    return out;
+  }
+
+  if (typeof source === 'object' && source !== null) {
+    for (const [id, value] of Object.entries(source as Record<string, unknown>)) {
+      if (typeof value === 'string' && id.trim().length > 0 && value.trim().length > 0) {
+        out[id.trim()] = value.trim();
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Default `SpecRevisionAuthor`: routes the batch revision into the thread's persistent
- * `Orchestrator` (which edits files inside the `Spec worktree` and records structured
- * per-comment resolutions via the `TypeBox`-validated `record_comment_resolutions` tool).
+ * `Orchestrator` (which edits files inside the `Spec worktree` and optionally emits a
+ * fenced JSON `resolutions` map in its reply, falling back cleanly to per-file summaries).
  */
 export class OrchestratorSpecRevisionAuthor implements SpecRevisionAuthor {
   private readonly orchestrator: ThreadOrchestratorManager;
@@ -83,14 +122,14 @@ export class OrchestratorSpecRevisionAuthor implements SpecRevisionAuthor {
       allowBatchQuestions: true,
     });
 
-    const recorded = turn.recordedCommentResolutions ?? {};
+    const recorded = parseResolutionsFromReply(turn.replyText);
     const resolutions: SpecRevisionCommentResolution[] = request.comments.map((comment) => {
-      const fromTool = recorded[comment.commentId];
+      const fromReply = recorded[comment.commentId];
       const target = comment.sourceMatches[0]?.relativePath;
       return {
         commentId: comment.commentId,
-        resolutionSummary: fromTool
-          ? clip(fromTool, 500)
+        resolutionSummary: fromReply
+          ? clip(fromReply, 500)
           : target
             ? `Revised ${target} for Round ${request.nextRound}.`
             : `Addressed in Round ${request.nextRound}.`,

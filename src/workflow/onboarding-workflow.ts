@@ -8,7 +8,12 @@ import {
 import { isVerifiedMaintainer, type DualWorktreeManager } from '../execution/index.js';
 import { DEFAULT_PRE_INIT_BLOCK_REPLY } from '../feishu/gateway/index.js';
 import type { RoutedOrchestratorTurn } from '../feishu/types.js';
-import { assertSafeIdentifier, type ProjectConfig, type SpecovoStore } from '../storage/index.js';
+import {
+  assertSafeIdentifier,
+  ensureProjectLarkCliProfile,
+  type ProjectConfig,
+  type SpecovoStore,
+} from '../storage/index.js';
 import { commitChangePackage, resolveChangeDir } from './change-package.js';
 import { WorkflowError } from './errors.js';
 import type { GateWorkflowEngine } from './gate-workflow.js';
@@ -362,6 +367,9 @@ export class ProjectOnboardingWorkflow {
     const proposalDigestBefore = existingSpecWorktree
       ? await readProposalDigest(existingSpecWorktree, INITIALIZATION_TASK_SLUG)
       : undefined;
+    const readinessBefore = existingSpecWorktree
+      ? await inspectGate1PackageReadiness(existingSpecWorktree, INITIALIZATION_TASK_SLUG)
+      : undefined;
 
     // 3. Delegate to ThreadOrchestratorManager inside a CardKit 2.0 StreamingReplyCardSession.
     const turn = await streamOrchestratorTurnInThread({
@@ -392,10 +400,10 @@ export class ProjectOnboardingWorkflow {
       await this.provisionInitialWorkspace(project.id);
     }
 
-    // Post-turn deterministic safeguard: if Orchestrator authored a complete baseline
-    // change package during this turn (with zero open questions) without calling
-    // `submit_gate1_review`, submit it for Maintainer Gate-1 approval automatically.
-    if (!turn.gate1Submitted && turn.interviewQuestionCount === 0) {
+    // Post-turn canonical disk readiness check: if Orchestrator authored a complete
+    // baseline change package during this turn (with zero open questions), submit it
+    // for Maintainer Gate-1 approval automatically without a bespoke submission tool.
+    if (turn.interviewQuestionCount === 0) {
       const initTask = this.store
         .listTaskSlugs(project.id)
         .includes(INITIALIZATION_TASK_SLUG)
@@ -409,14 +417,16 @@ export class ProjectOnboardingWorkflow {
           initTask.specWorktreePath,
           INITIALIZATION_TASK_SLUG,
         );
-        if (proposalDigestAfter !== undefined && proposalDigestAfter !== proposalDigestBefore) {
-          const readiness = await inspectGate1PackageReadiness(
-            initTask.specWorktreePath,
-            INITIALIZATION_TASK_SLUG,
-          );
-          if (readiness.ready) {
-            await this.submitBaselineForApproval(project.id);
-          }
+        const readiness = await inspectGate1PackageReadiness(
+          initTask.specWorktreePath,
+          INITIALIZATION_TASK_SLUG,
+        );
+        if (
+          readiness.ready &&
+          proposalDigestAfter !== undefined &&
+          (proposalDigestAfter !== proposalDigestBefore || !readinessBefore?.ready)
+        ) {
+          await this.submitBaselineForApproval(project.id);
         }
       }
     }
@@ -463,6 +473,23 @@ export class ProjectOnboardingWorkflow {
 
     // 1. Flattened standalone Spec Repo under SPECOVO_HOME/projects/<id>/spec/
     const specRepoPath = await this.worktreeManager.ensureSpecRepo(project);
+
+    // 1b. Best-effort per-project isolated lark-cli profile under SPECOVO_HOME/projects/<id>/lark-home/
+    try {
+      const appSecret = process.env[project.appSecretEnvVar];
+      await ensureProjectLarkCliProfile({
+        larkHomeDir: this.store.paths.larkHomeDir(project.id),
+        projectId: project.id,
+        appId: project.appId,
+        ...(appSecret ? { appSecret } : {}),
+        ...(project.domain ? { brand: project.domain } : {}),
+      });
+    } catch (error) {
+      this.logger.warn('Best-effort lark-cli profile initialization skipped during onboarding', {
+        projectId: project.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
 
     // 2. 1:1 spec/ Feishu Cloud Docs tree (root + specs/ + changes/ + changes/archive/ + living skeleton)
     const mirror = this.gate.getMirror(projectId);

@@ -1,8 +1,7 @@
 import type {
-  AuditGateKind,
   LegacyRepoModuleSummary,
-  RecentBotInvocationSummary,
   ReviewerFinding,
+  SandboxCeilingStage,
 } from './types.js';
 
 export interface LiveProgressPromptSummary {
@@ -25,67 +24,35 @@ export interface OrchestratorPromptOptions {
   readonly threadId: string;
   readonly baseBranch: string;
   readonly initialized: boolean;
-  readonly workflowSkillsDirPath?: string;
   readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
   readonly legacyProbeSummary?: LegacyRepoModuleSummary;
   readonly legacyCustomSection?: string;
   readonly activeChangeSlug?: string;
   readonly specWorktreePath?: string;
+  readonly codeWorktreePath?: string;
+  readonly artifactsDirPath?: string;
+  readonly cliSkillsDirPath?: string;
+  readonly sandboxStage?: SandboxCeilingStage;
+  readonly coderLaunchHint?: string;
+  readonly reviewerLaunchHint?: string;
+  readonly maxReworkRounds?: number;
   readonly liveProgress?: LiveProgressPromptSummary;
   readonly pendingSubagentQuestion?: PendingSubagentQuestionPromptSummary;
-  readonly recentBotInvocations?: readonly RecentBotInvocationSummary[];
-  readonly maxRecentInvocations?: number;
-}
-
-const DEFAULT_MAX_RECENT_INVOCATIONS = 5;
-const MAX_SUMMARY_LINE_CHARS = 140;
-
-function sanitizeCompactLine(value: string): string {
-  const collapsed = value.replace(/\s+/g, ' ').trim();
-  if (collapsed.length <= MAX_SUMMARY_LINE_CHARS) {
-    return collapsed;
-  }
-  return `${collapsed.slice(0, MAX_SUMMARY_LINE_CHARS - 3)}...`;
 }
 
 /**
- * Formats an optional compact list of recent `@Bot` task summaries without
- * ever injecting raw group chat chatter into the prompt.
- */
-export function formatCompactRecentBotInvocations(
-  invocations: readonly RecentBotInvocationSummary[] | undefined,
-  maxItems = DEFAULT_MAX_RECENT_INVOCATIONS,
-): string | undefined {
-  if (!invocations || invocations.length === 0 || maxItems <= 0) {
-    return undefined;
-  }
-  const bounded = invocations.slice(0, maxItems);
-  const lines = bounded.map((item) => {
-    const stageTag = item.stage ? ` [${sanitizeCompactLine(item.stage)}]` : '';
-    const who = sanitizeCompactLine(item.senderName || 'user');
-    const summary = sanitizeCompactLine(item.summary);
-    return `- (${sanitizeCompactLine(item.timestamp)}) thread=${sanitizeCompactLine(item.threadId)} by ${who}${stageTag}: ${summary}`;
-  });
-  return [
-    'Recent @Bot Task Summaries (compact index only; use `search_chat_log` for full messages):',
-    ...lines,
-  ].join('\n');
-}
-
-/**
- * Builds the lean modular system prompt for a per-thread persistent `Orchestrator`
- * conversation in `@earendil-works/pi-durable`, exposing workflow skills via
- * progressive disclosure (`read` on demand) instead of stuffing manuals into the prompt.
+ * Builds the ultra-lean modular system prompt for a per-thread persistent `Orchestrator`
+ * conversation in `@earendil-works/pi-durable`. Workflow skills (`spec-*`, `herdr`, `lark-*`)
+ * are injected dynamically by `createPiSkillsExtension` (`<available_skills>` XML).
  */
 export function buildOrchestratorSystemPrompt(
   options: OrchestratorPromptOptions,
 ): string {
-  const wfSkillsDir = options.workflowSkillsDirPath ?? '~/.specovo/skills/workflow';
   const sections: string[] = [
     [
       '## Role & Hierarchy',
       `You are the persistent SpecOvO \`Orchestrator\` (\`Bot\`) bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\` (base branch: \`${options.baseBranch}\`).`,
-      'Follow `SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`; never self-grade Gate-1 or Gate-2 deliverables.',
+      'Follow `SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`; never self-grade Gate-1 or Gate-2 deliverables. Consult `<available_skills>` and `read` the matching `SKILL.md` before executing any lifecycle phase.',
     ].join('\n'),
     [
       '## Conclusion-First Reply Contract',
@@ -94,19 +61,10 @@ export function buildOrchestratorSystemPrompt(
     ].join('\n'),
     [
       '## Tools & Authority Boundaries',
-      '- `search_chat_log`: Query local group chat history on demand whenever prior group discussions or bug reports are referenced.',
-      '- `delegate_explore_subagent`: Delegate read-only codebase or `Spec` reconnaissance (`bwrap --ro-bind`).',
-      '- `submit_gate1_review` / `record_comment_resolutions`: Submit converged `changes/<slug>/` packages for Gate 1 and record structured Cloud Doc comment resolutions.',
-      '- `reply_subagent` / `steer_subagent`: Answer parked `ask_bot` questions or steer live `Coder` incrementally after updating `changes/<slug>/` (answer progress queries directly from live progress state without interrupting `Execution Subagent`).',
-      '- Bot-Only Spec Authority: Only you (`Orchestrator`) may edit `changes/<slug>/{proposal.md, specs/**}`; keep living `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `Target Code Repo` read-only.',
-    ].join('\n'),
-    [
-      '## Available Workflow Skills (Progressive Disclosure — `read` Before Executing Phase)',
-      'Before starting or resuming a workflow phase, `read` its `SKILL.md` file for full format, phase-end commit, and handoff rules:',
-      `- \`spec-bootstrap\` (\`${wfSkillsDir}/spec-bootstrap/SKILL.md\`): Reverse-engineer an existing non-empty repository (\`initialized=false\`) via read-only census and 1-question-at-a-time Maintainer interview.`,
-      `- \`spec-grill\` (\`${wfSkillsDir}/spec-grill/SKILL.md\`): Align new requests or Day-0 empty-repo foundation strictly 1 question per turn and persist settled decisions to \`grill.md\`.`,
-      `- \`spec-plan\` (\`${wfSkillsDir}/spec-plan/SKILL.md\`): Compile or revise \`changes/<slug>/{proposal.md, specs/**, tasks.md}\` for Gate 1, inline Cloud Doc comment revisions, or live \`steer_subagent\` updates.`,
-      `- \`spec-apply\` (\`${wfSkillsDir}/spec-apply/SKILL.md\`): Reference supervision protocol for active background \`Execution Subagent\` runs.`,
+      '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`): Spawn a blank-context generic `Subagent` for read-only repository/Feishu-doc reconnaissance and Gate-1 pre-review (`sync`, `readOnly: true`), or non-blocking background `spec-apply` / `spec-verify` CLI supervision (`async`, `readOnly: false`).',
+      '- `reply_subagent` / `steer_subagent`: Answer parked `ask_bot` questions or steer the running background `Subagent` incrementally after updating and committing `changes/<slug>/` (answer progress queries directly from live progress state without interrupting the active `Subagent`).',
+      '- `bash` (`bwrap`-sandboxed with per-project `lark-cli` profile): Query Feishu group/thread messages (`lark-cli im`), read or comment on Feishu Docs/Wiki/Sheets (`lark-cli docs` / `drive` / `wiki` / `sheets`), and run `git` inside `Spec worktree`.',
+      '- Bot-Only Spec Authority: Only you (`Orchestrator`) may edit `changes/<slug>/{proposal.md, specs/**}`; keep living `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/`, and `Target Code Repo` read-only until `post_gate_2_sync`.',
     ].join('\n'),
   ];
 
@@ -124,32 +82,63 @@ export function buildOrchestratorSystemPrompt(
           '## Legacy Spec Bootstrap Onboarding (Maintainer-Only)',
           modulesText,
           options.legacyCustomSection ??
-            `Read \`${wfSkillsDir}/spec-bootstrap/SKILL.md\` and interview the Project Maintainer 1 question per turn.`,
+            'Read `spec-bootstrap` from `<available_skills>` and interview the Project Maintainer 1 question per turn.',
         ].join('\n'),
       );
     } else {
       sections.push(
         [
           '## Foundational Day-0 Onboarding (Maintainer-Only)',
-          `Target Code Repository is empty (\`initialized: false\`); read \`${wfSkillsDir}/spec-grill/SKILL.md\` and \`${wfSkillsDir}/spec-plan/SKILL.md\` to establish \`OVERVIEW.md\` and \`CONSTITUTION.md\` via \`changes/initialize-baseline-spec/proposal.md\`.`,
+          'Target Code Repository is empty (`initialized: false`); read `spec-grill` and `spec-plan` from `<available_skills>` to establish `OVERVIEW.md` and `CONSTITUTION.md` via `changes/initialize-baseline-spec/proposal.md` (omitting `tasks.md`).',
         ].join('\n'),
       );
     }
   }
 
-  if (options.activeChangeSlug || options.specWorktreePath) {
+  if (
+    options.activeChangeSlug ||
+    options.specWorktreePath ||
+    options.codeWorktreePath ||
+    options.sandboxStage
+  ) {
     const details: string[] = ['## Active Thread Workspace'];
     if (options.activeChangeSlug) {
-      details.push(`Active change slug: \`${options.activeChangeSlug}\``);
+      details.push(`- Active change slug: \`${options.activeChangeSlug}\``);
+    }
+    if (options.sandboxStage) {
+      details.push(`- Sandbox ceiling stage: \`${options.sandboxStage}\``);
     }
     if (options.specWorktreePath) {
-      details.push(`Isolated Spec worktree: \`${options.specWorktreePath}\``);
+      details.push(`- Isolated Spec worktree: \`${options.specWorktreePath}\``);
+    }
+    if (options.codeWorktreePath) {
+      details.push(`- Isolated Code worktree: \`${options.codeWorktreePath}\``);
+    }
+    if (options.artifactsDirPath) {
+      details.push(`- Proof artifacts directory: \`${options.artifactsDirPath}\``);
+    }
+    if (options.cliSkillsDirPath) {
+      details.push(`- Mounted external CLI skills: \`${options.cliSkillsDirPath}\``);
+    }
+    if (
+      options.sandboxStage === 'post_gate_1' ||
+      options.sandboxStage === 'post_gate_2_sync'
+    ) {
+      if (options.coderLaunchHint) {
+        details.push(`- Resolved Coder CLI launch: \`${options.coderLaunchHint}\``);
+      }
+      if (options.reviewerLaunchHint) {
+        details.push(`- Resolved Reviewer CLI launch (fresh blank pane): \`${options.reviewerLaunchHint}\``);
+      }
+      if (options.maxReworkRounds !== undefined) {
+        details.push(`- Max verification rework rounds: \`${options.maxReworkRounds}\``);
+      }
     }
     sections.push(details.join('\n'));
   }
 
   if (options.liveProgress || options.pendingSubagentQuestion) {
-    const liveLines: string[] = ['## Centralized Background Execution State (Owned by Orchestrator)'];
+    const liveLines: string[] = ['## Centralized Background Subagent State (Owned by Orchestrator)'];
     if (options.liveProgress) {
       const roundTag =
         options.liveProgress.reworkRound !== undefined &&
@@ -162,7 +151,7 @@ export function buildOrchestratorSystemPrompt(
     }
     if (options.pendingSubagentQuestion) {
       liveLines.push(
-        `- Pending \`ask_bot\` question from \`Execution Subagent\` (questionId=\`${options.pendingSubagentQuestion.questionId}\`${options.pendingSubagentQuestion.sessionName ? `, Herdr session=\`${options.pendingSubagentQuestion.sessionName}\`` : ''}): ${options.pendingSubagentQuestion.question}`,
+        `- Pending \`ask_bot\` question from background \`Subagent\` (questionId=\`${options.pendingSubagentQuestion.questionId}\`${options.pendingSubagentQuestion.sessionName ? `, Herdr session=\`${options.pendingSubagentQuestion.sessionName}\`` : ''}): ${options.pendingSubagentQuestion.question}`,
       );
       if (options.pendingSubagentQuestion.contextSummary) {
         liveLines.push(`  Context: ${options.pendingSubagentQuestion.contextSummary}`);
@@ -171,15 +160,66 @@ export function buildOrchestratorSystemPrompt(
     sections.push(liveLines.join('\n'));
   }
 
-  const compactRecent = formatCompactRecentBotInvocations(
-    options.recentBotInvocations,
-    options.maxRecentInvocations,
-  );
-  if (compactRecent) {
-    sections.push(compactRecent);
+  return sections.join('\n\n');
+}
+
+export interface BuildGenericSubagentPromptOptions {
+  readonly projectId: string;
+  readonly mode: 'sync' | 'async';
+  readonly readOnly: boolean;
+  readonly changeSlug?: string;
+  readonly specWorktreePath?: string;
+  readonly codeWorktreePath?: string;
+  readonly artifactsDirPath?: string;
+  readonly cliSkillsDirPath?: string;
+  readonly herdrEnabled?: boolean;
+  readonly label?: string;
+}
+
+/**
+ * Builds the system prompt for SpecOvO's single generic blank-context `Subagent`
+ * (`read` + `bwrap`-sandboxed `bash` + `ask_bot` + `report_progress` + `<available_skills>`).
+ */
+export function buildGenericSubagentSystemPrompt(
+  options: BuildGenericSubagentPromptOptions,
+): string {
+  const header = options.label
+    ? `You are a blank-context SpecOvO generic \`Subagent\` (project=\`${options.projectId}\`, mode=\`${options.mode}\`, label=\`${options.label}\`).`
+    : `You are a blank-context SpecOvO generic \`Subagent\` (project=\`${options.projectId}\`, mode=\`${options.mode}\`).`;
+
+  const lines: string[] = [
+    header,
+    '- Tool Boundary (Non-Mutating Supervisor): You have ONLY `read`, `bwrap`-sandboxed `bash`, `ask_bot`, and `report_progress` (zero `write` or `edit` tools). Never directly write, patch, or commit application source files or `Spec` files yourself.',
+    '- Mandatory `lark-cli` Guardrails:',
+    '  1. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the sole human-facing speaker in chat).',
+    '  2. NEVER mutate Project Control Base or Global Config Base approval or configuration columns via `lark-cli base`.',
+  ];
+
+  if (options.readOnly) {
+    lines.push(
+      '- Read-Only Kernel Mode (`bwrap --ro-bind`): Inspect code, `Spec`, or linked Feishu Docs/IM context strictly read-only (using `/tmp` only for ephemeral scratch if needed) and return a concise factual conclusion or the exact fenced ```json ... ``` payload requested.',
+    );
+  } else {
+    lines.push(
+      '- Interactive CLI Supervision via Native `herdr` (`bash`): `HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are active in `bash`. Consult `<available_skills>` (`herdr`, `spec-apply`, `spec-verify`, `lark-doc`) and drive `Coder` or a brand-new blank-pane `Reviewer` via native `herdr` CLI commands in `bash`.',
+      '- Bot-Only Spec Lock: Keep `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `changes/<slug>/{proposal.md, specs/**}` locked (`Coder` updates only `changes/<slug>/tasks.md` `- [x]` checkboxes; during post-sync reconciliation the entire `Spec worktree` is read-only).',
+      '- Live Coordination: Push concise silent milestones via `report_progress`, and park cleanly on out-of-Spec ambiguities via `ask_bot` until `Orchestrator` resumes you via `reply_subagent`. Forward any `[Live Steering Guidance]` into the live `Coder` pane via `herdr`.',
+    );
   }
 
-  return sections.join('\n\n');
+  const workspaceLines: string[] = [];
+  if (options.changeSlug) workspaceLines.push(`  - Change slug: \`${options.changeSlug}\``);
+  if (options.specWorktreePath) workspaceLines.push(`  - Spec worktree: \`${options.specWorktreePath}\``);
+  if (options.codeWorktreePath) workspaceLines.push(`  - Code worktree: \`${options.codeWorktreePath}\``);
+  if (options.artifactsDirPath) workspaceLines.push(`  - Proof artifacts dir: \`${options.artifactsDirPath}\``);
+  if (options.cliSkillsDirPath) workspaceLines.push(`  - External CLI skills dir: \`${options.cliSkillsDirPath}\``);
+  if (options.herdrEnabled) workspaceLines.push('  - Task-scoped Herdr server: active (`HERDR_ENV=1`)');
+
+  if (workspaceLines.length > 0) {
+    lines.push('- Workspace Context:', ...workspaceLines);
+  }
+
+  return lines.join('\n');
 }
 
 export interface ConclusionFirstInspection {
@@ -235,57 +275,6 @@ export function countInterviewQuestions(replyText: string): number {
   const withoutCodeFences = replyText.replace(/```[\s\S]*?```/g, '');
   const structuredMatches = withoutCodeFences.match(/(?:^|\n)\s*❓\s+\*\*[^*\n]+\*\*/g);
   return structuredMatches ? structuredMatches.length : 0;
-}
-
-export function buildExploreSubagentSystemPrompt(projectId: string): string {
-  return [
-    `You are an ephemeral, stateless SpecOvO \`Explore Subagent\` inspecting project \`${projectId}\`.`,
-    'Operate strictly read-only (enforced by outer `bwrap --ro-bind` mounts): inspect code and `Spec` files via `read` and `bash`, never attempt to mutate repository files, and return a concise factual summary with exact file paths.',
-  ].join('\n');
-}
-
-export interface BuildExecutionSubagentPromptOptions {
-  readonly changeSlug: string;
-  readonly specWorktreePath: string;
-  readonly codeWorktreePath: string;
-  readonly artifactsDirPath?: string;
-  readonly skillsDirPath?: string;
-  readonly workflowSkillsDirPath?: string;
-  readonly archivedChangeRelativePath?: string;
-  readonly coderPresetKey: string;
-  readonly reviewerPresetKey: string;
-  readonly maxReworkRounds: number;
-}
-
-/**
- * Lean system prompt for the non-coding `Execution Subagent` (`pi-durable` LLM supervisor)
- * delegated by `Orchestrator` during `spec-apply`, loading `workflow/spec-apply/SKILL.md` on demand.
- */
-export function buildExecutionSubagentSystemPrompt(
-  options: BuildExecutionSubagentPromptOptions,
-): string {
-  const specApplySkillPath = `${options.workflowSkillsDirPath ?? '~/.specovo/skills/workflow'}/spec-apply/SKILL.md`;
-  const ledgerNote = options.archivedChangeRelativePath
-    ? `Post-\`spec-sync\` merge reconciliation mode (archived reference: \`${options.archivedChangeRelativePath}\`; entire \`${options.specWorktreePath}\` is read-only).`
-    : `Active change ledger: \`${options.specWorktreePath}/changes/${options.changeSlug}/tasks.md\`.`;
-  return [
-    `You are SpecOvO's non-coding \`Execution Subagent\` supervising \`spec-apply\` for change \`${options.changeSlug}\` (Coder=\`${options.coderPresetKey}\`, Reviewer=\`${options.reviewerPresetKey}\`, maxReworkRounds=\`${options.maxReworkRounds}\`, Code worktree=\`${options.codeWorktreePath}\`).`,
-    ledgerNote,
-    '- Non-Mutation Boundary: NEVER write, edit, or commit application or `Spec` files yourself (`write`/`edit` forbidden), and NEVER call Feishu APIs directly.',
-    `- Workflow Skill (Progressive Disclosure): Read \`${specApplySkillPath}\` via \`read\` for the full \`Herdr\` supervision (\`herdr_start_session\`, \`herdr_wait\`, \`herdr_read\`, \`herdr_send\`, \`herdr_close\`), \`report_progress\`, \`ask_bot\`, live \`steer\`, fresh-session \`Reviewer\` rework, and \`complete_execution\` protocol.`,
-  ].join('\n');
-}
-
-export function buildAuditorSystemPrompt(gate: AuditGateKind): string {
-  const gateLabel = gate === 'gate_1' ? 'Gate 1 (Pre-Coding Spec Plan)' : 'Gate 2 (Pre-Merge Outcome Verification)';
-  return [
-    `You are an independent, fresh-context SpecOvO Pre-Approval Auditor \`Subagent\` evaluating ${gateLabel}.`,
-    'You have ZERO author conversation history and MUST grade strictly from the supplied canonical artifacts.',
-    'Invoke `submit_audit_verdict` with a structured JSON verdict obeying these exact risk tiers:',
-    '- `green` (`Recommend Accept`): Zero `## Global Updates` or new dependencies, zero unconfirmed AI-assumed plan defaults, zero coding-time implicit decisions/deviations from approved `Spec`, and 100% scenarios live-verified.',
-    '- `yellow` (`Recommend Accept` conditional on explicit Maintainer checkbox sign-off): Enumerate every `## Global Updates` / new dependency, AI-supplied plan assumption, post-Gate-1 `Spec` revision committed to `changes/<slug>/`, coding-time implicit decision/deviation, or `Not verified` external boundary as discrete `checklistItems`.',
-    '- `red` (`Recommend Reject`): Any `CONSTITUTION.md` violation, prohibited dependency, premature baseline `spec/` mutation, `Spec` contradiction, unchecked `tasks.md` item, or unresolved `Must Fix` defect.',
-  ].join('\n');
 }
 
 export interface BuildCoderCliPromptOptions {
@@ -381,7 +370,7 @@ export interface BuildReviewerCliPromptOptions {
 
 /**
  * Builds the concise fresh-session behavioral verification prompt passed to the
- * external `Reviewer` CLI, delegating the verification manual to `skills/cli/spec-verify/SKILL.md`.
+ * external `Reviewer` CLI, delegating the verification manual to `skills/cli/live-verify/SKILL.md`.
  */
 export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): string {
   const activeSpecRoot = options.specWorktreePath;
@@ -392,14 +381,14 @@ export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): 
     ? `- Newly synced living Spec (post-\`spec-sync\` reconciliation): \`${activeSpecRoot}/{OVERVIEW.md,CONSTITUTION.md,specs/**}\` (archived reference: \`${activeChangeDir}/\`).`
     : `- Active Spec (excluding \`${activeSpecRoot}/changes/archive/\`): \`${activeSpecRoot}/{OVERVIEW.md,CONSTITUTION.md,specs/**}\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\`.`;
   const skillsLine = options.skillsDirPath
-    ? `- Read and execute \`${options.skillsDirPath}/spec-verify/SKILL.md\` (plus \`blast-radius\`, \`benchmark-checklist\`, and any project \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\` in \`${options.codeWorktreePath}\`).`
-    : `- Execute the \`spec-verify\` protocol (Run-Proven Findings, \`Launch -> Doctor -> Drive -> Evidence -> Cleanup\`, Two-Edit test audit, and Blast-Radius proof) plus any project \`.agents/skills/verify-<app>/\`.`;
+    ? `- Read and execute \`${options.skillsDirPath}/live-verify/SKILL.md\` (plus \`blast-radius\`, \`benchmark-checklist\`, and any project \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\` in \`${options.codeWorktreePath}\`).`
+    : `- Execute the \`live-verify\` protocol (Run-Proven Findings, \`Launch -> Doctor -> Drive -> Evidence -> Cleanup\`, Two-Edit test audit, and Blast-Radius proof) plus any project \`.agents/skills/verify-<app>/\`.`;
   const artifactsLine = options.artifactsDirPath
     ? `- Keep scratch probes under \`/tmp\`, save surviving screenshots/proofs under \`${options.artifactsDirPath}\`, and leave \`git status\` 100% clean (zero workspace edits).`
     : '- Keep scratch probes under `/tmp` and leave `git status` 100% clean (zero workspace edits).';
 
   return [
-    `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}, \`spec-verify\` protocol).`,
+    `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}, \`live-verify\` protocol).`,
     `- Code worktree: \`${options.codeWorktreePath}\``,
     specInputLine,
     skillsLine,

@@ -1,32 +1,32 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
+import type { TranscriptContext } from '@earendil-works/pi-ai';
 import {
   fauxAssistantMessage,
   fauxProvider,
-  fauxText,
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   AgentRuntimeError,
   SandboxedDurableExecutionEnv,
   ThreadOrchestratorManager,
   startSpecApplySubagent,
-  type ChatLogEntry,
-  type ChatLogSearchPort,
+  type AsyncSubagentCompletionEvent,
   type GlobalAgentConfig,
   type LegacySpecBootstrapSkillHook,
   type ProjectAgentConfig,
   type SandboxedBashExecutor,
+  type SandboxedBashRequest,
   type TaskAgentState,
   type WorktreeLifecyclePort,
 } from '../../src/agents/index.js';
-import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { SpecovoStore } from '../../src/storage/index.js';
 
-describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
+describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Agent Tools & <available_skills>', () => {
   let tempRoot: string;
   let specovoHome: string;
   let targetRepoDir: string;
@@ -73,13 +73,29 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     );
   });
 
-  afterEach(async () => {
-    // Move temp directories out of active handle scope only via non-rm test teardown?
-    // Note: Global rule forbids executing `rm` shell commands; keep temp dirs under os.tmpdir() untouched!
-  });
+  function extractPromptAndTools(ctx: TranscriptContext): {
+    promptText: string;
+    toolNames: string[];
+  } {
+    const parts: string[] = [];
+    const tools = new Set<string>();
+    for (const msg of ctx.messages) {
+      if (msg.role === 'system') {
+        if (typeof msg.content === 'string') parts.push(msg.content);
+        else parts.push(msg.content.map((c) => c.text).join('\n'));
+        if (msg.sections) {
+          for (const val of Object.values(msg.sections)) {
+            if (typeof val === 'string') parts.push(val);
+          }
+        }
+        for (const t of msg.toolsAdded ?? []) tools.add(t.name);
+        for (const r of msg.toolsRemoved ?? []) tools.delete(r.name);
+      }
+    }
+    return { promptText: parts.join('\n\n'), toolNames: [...tools].sort() };
+  }
 
   function createTestSetup(overrides?: {
-    chatEntries?: ChatLogEntry[];
     repoEmpty?: boolean;
     legacyHook?: LegacySpecBootstrapSkillHook;
   }) {
@@ -113,55 +129,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       defaults: { coder: 'cc', reviewer: 'codex' },
     };
 
-    const chatEntries: ChatLogEntry[] = overrides?.chatEntries ?? [
-      {
-        messageId: 'om_group_1',
-        senderId: 'ou_member_2',
-        senderName: 'Alice',
-        isBotMention: false,
-        text: 'Raw casual chatter about lunch that must never flood Orchestrator prompt.',
-        timestamp: '2026-12-19T08:00:00.000Z',
-      },
-      {
-        messageId: 'om_group_2',
-        senderId: 'ou_member_1',
-        senderName: 'Bob',
-        isBotMention: false,
-        text: 'CSV export drops leading zeros on postal codes when UTF-8 BOM is enabled.',
-        timestamp: '2026-12-19T09:15:00.000Z',
-      },
-    ];
-
-    const chatLogPort: ChatLogSearchPort = {
-      search(_projectId, query) {
-        return chatEntries.filter((entry) => {
-          if (query.onlyBotMentions && !entry.isBotMention) return false;
-          if (query.senderId && entry.senderId !== query.senderId) return false;
-          if (
-            query.keyword &&
-            !entry.text.toLowerCase().includes(query.keyword.toLowerCase())
-          ) {
-            return false;
-          }
-          if (query.regex && !new RegExp(query.regex, 'i').test(entry.text)) {
-            return false;
-          }
-          return true;
-        });
-      },
-      listRecentBotInvocations() {
-        return [
-          {
-            threadId: 'omt_prev_1',
-            senderName: 'Alice',
-            summary: 'Add audit log pagination',
-            timestamp: '2026-12-18T18:00:00.000Z',
-            stage: 'merged',
-          },
-        ];
-      },
-    };
-
     const provisions: string[] = [];
 
     const worktreePort: WorktreeLifecyclePort = {
@@ -179,9 +146,16 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       },
     };
 
-    const bashCalls: string[] = [];
+    const bashCalls: SandboxedBashRequest[] = [];
     const bashExecutor: SandboxedBashExecutor = async (req) => {
-      bashCalls.push(req.command);
+      bashCalls.push(req);
+      if (req.command.includes('lark-cli im')) {
+        return {
+          exitCode: 0,
+          stdout: 'Bob: CSV export drops leading zeros on postal codes when UTF-8 BOM is enabled.\n',
+          stderr: '',
+        };
+      }
       return { exitCode: 0, stdout: 'ok\n', stderr: '' };
     };
 
@@ -190,7 +164,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       models,
       globalConfig,
       projectConfig,
-      chatLogPort,
       worktreePort,
       bashExecutor,
       provisions,
@@ -198,33 +171,55 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     };
   }
 
-  it('queries chat-log agentically without upfront raw chat flooding, hibernates to disk, and resumes full durable state on wake', async () => {
+  it('installs <available_skills> + strictly 3 custom inter-agent tools, delegates read-only sync spawn_subagent, hibernates to disk, and resumes full durable state on wake', async () => {
     const setup = createTestSetup();
-    const seenSystemTexts: string[] = [];
+    let observedOrchTools: string[] = [];
+    let observedOrchSystemPrompt = '';
 
     setup.faux.setResponses([
+      // Orchestrator Turn 1: spawns sync read-only Subagent to inspect Feishu group history via lark-cli
       (ctx) => {
-        seenSystemTexts.push(JSON.stringify(ctx.messages));
+        const extracted = extractPromptAndTools(ctx);
+        observedOrchTools = extracted.toolNames;
+        observedOrchSystemPrompt = extracted.promptText;
         return fauxAssistantMessage(
-          [fauxToolCall('search_chat_log', { keyword: 'export' })],
+          [
+            fauxToolCall('spawn_subagent', {
+              task: 'Use lark-cli im to fetch the earlier CSV export postal-code discussion and summarize it.',
+              mode: 'sync',
+              readOnly: true,
+              label: 'lark-im-lookup',
+            }),
+          ],
           { stopReason: 'toolUse' },
         );
       },
+      // Generic Subagent Turn 1: invokes bash with lark-cli im
+      fauxAssistantMessage(
+        [fauxToolCall('bash', { command: 'lark-cli im +messages-list --chat-id oc_test' })],
+        { stopReason: 'toolUse' },
+      ),
+      // Generic Subagent Turn 2: returns concise factual summary
       (ctx) => {
-        const serializedMessages = JSON.stringify(ctx.messages);
-        expect(serializedMessages).toContain('postal codes');
-        expect(serializedMessages).not.toContain('lunch');
+        expect(JSON.stringify(ctx.messages.at(-1))).toContain('postal codes');
         return fauxAssistantMessage(
-          'Found the earlier CSV export postal-code leading-zero discussion in group history.\n\n❓ **Preserve Leading Zeros Formatting**: Should postal codes be quoted as strings in CSV output or prefixed with a tab formula?\n\n➡️ **Recommended**: Quote string-typed columns strictly in RFC 4180 double quotes so spreadsheets and parsers preserve raw values safely.',
+          'Earlier group discussion noted that CSV export drops leading zeros on postal codes when UTF-8 BOM is enabled.',
         );
       },
+      // Orchestrator Turn 1 final reply after receiving sync Subagent answer
       (ctx) => {
-        // After hibernation and reopen in a new manager instance, prior turn history MUST still be present!
+        expect(JSON.stringify(ctx.messages.at(-1))).toContain('postal codes');
+        return fauxAssistantMessage(
+          'Found the earlier CSV export postal-code leading-zero discussion via read-only Subagent.\n\n❓ **Preserve Leading Zeros Formatting**: Should postal codes be quoted as strings in CSV output or prefixed with a tab formula?\n\n➡️ **Recommended**: Quote string-typed columns strictly in RFC 4180 double quotes so spreadsheets and parsers preserve raw values safely.',
+        );
+      },
+      // Orchestrator Turn 2 after hibernation and reopen in fresh manager
+      (ctx) => {
         const fullHistory = JSON.stringify(ctx.messages);
         expect(fullHistory).toContain('fix the export issue discussed in the group earlier');
         expect(fullHistory).toContain('Preserve Leading Zeros Formatting');
         return fauxAssistantMessage(
-          'Confirmed RFC 4180 double-quoted string columns for CSV export.\n\n- Scope is now converged with zero open frontier questions; confirm to compile the Gate-1 change plan.',
+          'Confirmed RFC 4180 double-quoted string columns for CSV export.\n\n- Scope is now converged with zero open frontier questions; ready to compile the Gate-1 change plan.',
         );
       },
     ]);
@@ -233,10 +228,8 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       specovoHome,
       models: setup.models,
       globalConfig: setup.globalConfig,
-      chatLogPort: setup.chatLogPort,
       bashExecutor: setup.bashExecutor,
       worktreePort: setup.worktreePort,
-      includeRecentBotInvocations: true,
     });
 
     const turn1 = await manager1.handleThreadMessage({
@@ -251,16 +244,30 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
 
     expect(turn1.status).toBe('answered');
     expect(turn1.wokeFromHibernation).toBe(false);
-    expect(turn1.chatLogQueriesExecuted).toHaveLength(1);
-    expect(turn1.chatLogQueriesExecuted[0]?.keyword).toBe('export');
     expect(turn1.conclusionFirst.valid).toBe(true);
     expect(turn1.interviewQuestionCount).toBe(1);
 
-    // System prompt must never contain raw group chat messages, only search instructions + compact @Bot summary.
-    expect(seenSystemTexts[0]).toContain('search_chat_log');
-    expect(seenSystemTexts[0]).toContain('Add audit log pagination');
-    expect(seenSystemTexts[0]).not.toContain('lunch');
-    expect(seenSystemTexts[0]).not.toContain('postal codes');
+    // Strictly 4 built-in tools (read, write, edit, bash) + 3 custom tools (spawn_subagent, reply_subagent, steer_subagent):
+    expect(observedOrchTools).toEqual([
+      'bash',
+      'edit',
+      'read',
+      'reply_subagent',
+      'spawn_subagent',
+      'steer_subagent',
+      'write',
+    ]);
+    expect(observedOrchSystemPrompt).toContain('<available_skills>');
+    expect(observedOrchSystemPrompt).toContain('<name>spec-grill</name>');
+    expect(observedOrchSystemPrompt).toContain('<name>spec-sync</name>');
+    expect(observedOrchSystemPrompt).not.toContain('search_chat_log');
+    expect(observedOrchSystemPrompt).not.toContain('delegate_explore_subagent');
+    expect(observedOrchSystemPrompt).not.toContain('submit_gate1_review');
+
+    // Sync Subagent ran bash under kernel read_only + subagent_internal callerRole!
+    expect(setup.bashCalls).toHaveLength(1);
+    expect(setup.bashCalls[0]?.stage).toBe('read_only');
+    expect(setup.bashCalls[0]?.callerRole).toBe('subagent_internal');
 
     // Hibernate thread to disk and verify memory release.
     expect(manager1.isThreadActiveInMemory('proj-alpha', 'omt_export_thread_1')).toBe(true);
@@ -269,19 +276,17 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(manager1.isThreadActiveInMemory('proj-alpha', 'omt_export_thread_1')).toBe(false);
     expect(manager1.isThreadHibernated('proj-alpha', 'omt_export_thread_1')).toBe(true);
 
-    // Verify JSONL durable files actually exist on disk under projects/<id>/durable/.
     expect(turn1.durableDir).toBeDefined();
     const mainJsonlStat = await fs.stat(path.join(turn1.durableDir!, 'main.jsonl'));
     expect(mainJsonlStat.isFile()).toBe(true);
 
     await manager1.closeAll();
 
-    // Open a completely fresh manager instance (simulating hours of idle hibernation / restart) and reply in thread.
+    // Reopen fresh manager instance and reply in thread.
     const manager2 = new ThreadOrchestratorManager({
       specovoHome,
       models: setup.models,
       globalConfig: setup.globalConfig,
-      chatLogPort: setup.chatLogPort,
       bashExecutor: setup.bashExecutor,
       worktreePort: setup.worktreePort,
     });
@@ -301,6 +306,112 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(turn2.conclusionFirst.valid).toBe(true);
 
     await manager2.closeAll();
+  });
+
+  it('spawns non-blocking async Subagent via spawn_subagent in post_gate_1, returns immediately, and invokes onAsyncSubagentCompleted when settled', async () => {
+    const setup = createTestSetup();
+    const completionEvents: AsyncSubagentCompletionEvent[] = [];
+    let releaseBackgroundSubagent!: () => void;
+    const backgroundGate = new Promise<void>((resolve) => {
+      releaseBackgroundSubagent = resolve;
+    });
+    let completionResolved!: () => void;
+    const completionDone = new Promise<void>((resolve) => {
+      completionResolved = resolve;
+    });
+
+    const gatedBash: SandboxedBashExecutor = async (req) => {
+      if (req.command.includes('herdr agent start')) {
+        await backgroundGate;
+        return { exitCode: 0, stdout: 'CODER_DONE\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+    };
+
+    let observedPostGatePrompt = '';
+    let orchStep = 0;
+    let subagentStep = 0;
+    const asyncRouter = (ctx: TranscriptContext) => {
+      const { promptText } = extractPromptAndTools(ctx);
+      const isSubagent = promptText.includes('You are a blank-context SpecOvO generic');
+      if (!isSubagent) {
+        orchStep += 1;
+        if (orchStep === 1) {
+          observedPostGatePrompt = promptText;
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('spawn_subagent', {
+                task: 'Launch Coder in Herdr via bash and report completion.',
+                mode: 'async',
+                readOnly: false,
+                label: 'spec-apply',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        const toolResultText = JSON.stringify(ctx.messages.at(-1));
+        expect(toolResultText).toContain('started');
+        expect(toolResultText).toContain('spec-apply');
+        return fauxAssistantMessage(
+          'Started background coding Subagent in isolated Code worktree; thread stays responsive.',
+        );
+      }
+
+      subagentStep += 1;
+      if (subagentStep === 1) {
+        return fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'herdr agent start coder --kind claude' })],
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage('Coding completed cleanly with all tasks checked off.');
+    };
+
+    setup.faux.setResponses([asyncRouter, asyncRouter, asyncRouter, asyncRouter]);
+
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models: setup.models,
+      globalConfig: setup.globalConfig,
+      bashExecutor: gatedBash,
+      worktreePort: setup.worktreePort,
+      onAsyncSubagentCompleted(ev) {
+        completionEvents.push(ev);
+        completionResolved();
+      },
+    });
+
+    const turn = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_async_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Gate 1 approved; begin spec-apply.',
+      changeSlug: 'fix-export',
+      specWorktreePath: specWorktreeDir,
+      codeWorktreePath: codeWorktreeDir,
+      sandboxStage: 'post_gate_1',
+    });
+
+    expect(turn.status).toBe('answered');
+    expect(turn.spawnedAsyncSubagentId).toBeTruthy();
+    expect(observedPostGatePrompt).toContain('Resolved Coder CLI launch');
+    expect(observedPostGatePrompt).toContain('Resolved Reviewer CLI launch');
+    // Background Subagent is STILL running after Orchestrator returned!
+    expect(manager.getActiveBackgroundSubagent('proj-alpha', 'omt_async_1')).toBeTruthy();
+    expect(completionEvents).toHaveLength(0);
+
+    // Release background Subagent and await completion callback!
+    releaseBackgroundSubagent();
+    await completionDone;
+
+    expect(completionEvents).toHaveLength(1);
+    expect(completionEvents[0]?.status).toBe('completed');
+    expect(completionEvents[0]?.label).toBe('spec-apply');
+    expect(completionEvents[0]?.subagentId).toBe(turn.spawnedAsyncSubagentId);
+    expect(completionEvents[0]?.answerText).toContain('Coding completed cleanly');
+
+    await manager.closeAll();
   });
 
   it('blocks regular Members before initialization and dispatches Maintainers to empty-repo grill vs Legacy Spec Bootstrap Skill hook', async () => {
@@ -334,13 +445,11 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       specovoHome,
       models: setup.models,
       globalConfig: setup.globalConfig,
-      chatLogPort: setup.chatLogPort,
       bashExecutor: setup.bashExecutor,
       worktreePort: setup.worktreePort,
       legacyBootstrapSkill: legacyHook,
     });
 
-    // 1. Non-Maintainer Member @Bot attempt before initialization -> blocked politely with zero provisioning!
     const memberBlocked = await manager.handleThreadMessage({
       projectConfig: uninitializedProject,
       threadId: 'omt_member_try',
@@ -353,7 +462,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(setup.provisions).toHaveLength(0);
     expect(manager.isThreadActiveInMemory('proj-alpha', 'omt_member_try')).toBe(false);
 
-    // 2. Maintainer @Bot on non-empty repo -> provisions workspace & runs Legacy Spec Bootstrap Skill 1-question interview!
     const maintLegacy = await manager.handleThreadMessage({
       projectConfig: uninitializedProject,
       threadId: 'omt_maint_init_legacy',
@@ -366,15 +474,11 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(setup.provisions).toEqual(['proj-alpha']);
     expect(legacyProbes).toEqual([targetRepoDir]);
     expect(maintLegacy.interviewQuestionCount).toBe(1);
-    const persistedGrill = await fs.readFile(
-      path.join(specWorktreeDir, 'grill.md'),
-      'utf8',
-    );
+    const persistedGrill = await fs.readFile(path.join(specWorktreeDir, 'grill.md'), 'utf8');
     expect(persistedGrill).toContain('Bootstrap legacy repo');
 
     await manager.closeAll();
 
-    // 3. Maintainer @Bot on empty repo -> foundational Day-0 spec-grill!
     const emptySetup = createTestSetup({ repoEmpty: true });
     emptySetup.faux.setResponses([
       fauxAssistantMessage(
@@ -385,7 +489,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       specovoHome,
       models: emptySetup.models,
       globalConfig: emptySetup.globalConfig,
-      chatLogPort: emptySetup.chatLogPort,
       bashExecutor: emptySetup.bashExecutor,
       worktreePort: emptySetup.worktreePort,
     });
@@ -404,11 +507,11 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     await emptyManager.closeAll();
   });
 
-  it('answers Chinese progress queries without `?` from centralized Orchestrator state, relays reply_subagent clarifications without false disruption, blocks unauthorized Member edits, and commits Spec delta + steers active Execution Subagent via steer_subagent on requirement pivot', async () => {
+  it('answers Chinese progress queries without `?` from centralized state, relays reply_subagent clarifications, blocks unauthorized Member edits, and steers active Subagent via steer_subagent', async () => {
     const setup = createTestSetup();
     setup.faux.setResponses([
-      fauxAssistantMessage('Initial Export Spec drafted and submitted to Gate 1.'),
-      // Turn 2: Chinese progress question WITHOUT `?` ("现在跑到哪一步了") -> Orchestrator answers from centralized progress without interrupting!
+      fauxAssistantMessage('Initial Export Spec drafted for Gate 1.'),
+      // Turn 2: Chinese progress question WITHOUT `?` ("现在跑到哪一步了")
       (ctx) => {
         const fullContext = JSON.stringify(ctx);
         expect(fullContext).toContain('Live Background Subagent Status');
@@ -417,27 +520,19 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
           '当前正在隔离 Code worktree 中执行第 1/3 轮交互式 Coder 构建。',
         );
       },
-      // Turn 3a: Unauthorized third member (`ou_member_2`) tries `reply_subagent` -> Orchestrator tool enforces requester/Maintainer check!
+      // Turn 3a: Unauthorized third member tries `reply_subagent`
       fauxAssistantMessage(
-        [
-          fauxToolCall('reply_subagent', {
-            replyText: '用外部 9999 端口',
-          }),
-        ],
+        [fauxToolCall('reply_subagent', { replyText: '用外部 9999 端口' })],
         { stopReason: 'toolUse' },
       ),
       fauxAssistantMessage('仅任务发起人或项目 Maintainer 可以回复运行中的构建提问。'),
-      // Turn 3b: Authorized requester (`ou_member_1`) answers WITHOUT `?` ("用本地 5432 测试端口就行") -> Orchestrator invokes `reply_subagent`!
+      // Turn 3b: Authorized requester answers WITHOUT `?`
       fauxAssistantMessage(
-        [
-          fauxToolCall('reply_subagent', {
-            replyText: '用本地 5432 测试端口就行',
-          }),
-        ],
+        [fauxToolCall('reply_subagent', { replyText: '用本地 5432 测试端口就行' })],
         { stopReason: 'toolUse' },
       ),
       fauxAssistantMessage('已将本地 5432 测试端口确认传递给实时运行的 Coder 会话继续执行。'),
-      // Turn 4: Unauthorized third member (`ou_member_2`) tries `steer_subagent` -> Orchestrator tool enforces requester/Maintainer check!
+      // Turn 4: Unauthorized third member tries `steer_subagent`
       fauxAssistantMessage(
         [
           fauxToolCall('steer_subagent', {
@@ -447,7 +542,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
         { stopReason: 'toolUse' },
       ),
       fauxAssistantMessage('仅任务发起人或项目 Maintainer 可以修改当前需求或引导构建。'),
-      // Turn 5: Authorized requester (`ou_member_1`) adds requirement in Chinese ("导出还需要加一列手机号") -> updates `changes/fix-export/` and invokes `steer_subagent` WITHOUT killing Subagent or rolling back Code worktree!
+      // Turn 5: Authorized requester adds requirement in Chinese -> updates `changes/fix-export/` and steers
       fauxAssistantMessage(
         [
           fauxToolCall('write', {
@@ -456,7 +551,8 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
               '# Change Proposal: CSV User Export\n\n## Why\nExport users including phone column.\n\n## Affected Capabilities\n- `export/users.md` (new)\n\n## Out of Scope\n- XLSX\n',
           }),
           fauxToolCall('steer_subagent', {
-            guidance: '已将手机号列写入 changes/fix-export/proposal.md，请在现有 Code worktree 中增量补齐手机号列导出。',
+            guidance:
+              '已将手机号列写入 changes/fix-export/proposal.md，请在现有 Code worktree 中增量补齐手机号列导出。',
           }),
         ],
         { stopReason: 'toolUse' },
@@ -464,31 +560,19 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       fauxAssistantMessage(
         '已更新 changes/fix-export/ 规格并通过 steer 实时引导后台 Coder 在现有 Code worktree 中增量补齐手机号列。',
       ),
-      // Turn 6: Post-Gate-1 turn with `codeWorktreePath` -> `bash` runs in `post_gate_1` and `submit_gate1_review` is blocked!
-      fauxAssistantMessage(
-        [
-          fauxToolCall('bash', { command: 'pwd' }),
-          fauxToolCall('submit_gate1_review', { slug: 'fix-export' }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-      (ctx) => {
-        const serialized = JSON.stringify(ctx.messages);
-        expect(serialized).toContain('Cannot submit Gate-1 review while task is in sandbox stage \\"post_gate_1\\"');
-        return fauxAssistantMessage('已在 post_gate_1 阶段完成只读检查。');
-      },
+      // Turn 6: Post-Gate-1 turn with `codeWorktreePath` -> `bash` runs in `post_gate_1`
+      fauxAssistantMessage([fauxToolCall('bash', { command: 'pwd' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage('已在 post_gate_1 阶段完成只读检查。'),
     ]);
 
     const manager = new ThreadOrchestratorManager({
       specovoHome,
       models: setup.models,
       globalConfig: setup.globalConfig,
-      chatLogPort: setup.chatLogPort,
       bashExecutor: setup.bashExecutor,
       worktreePort: setup.worktreePort,
     });
 
-    // Establish thread ownership by requester `ou_member_1`.
     await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -571,22 +655,19 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       maxReworkRounds: 3,
       timestamp: Date.now(),
     });
-    manager.attachBackgroundSpecApply('proj-alpha', 'omt_live_build', bgHandle);
+    manager.attachBackgroundSubagent('proj-alpha', 'omt_live_build', bgHandle);
     expect(bgHandle.isRunning()).toBe(true);
 
-    // 1. Chinese progress question WITHOUT `?` -> answered immediately from centralized progress!
     const qaReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
       senderId: 'ou_member_1',
       messageText: '现在跑到哪一步了',
     });
-
     expect(qaReply.status).toBe('answered');
     expect(bgHandle.isRunning()).toBe(true);
     expect(subagentSignalAborted).toBe(false);
 
-    // 2a. Unrelated Member (`ou_member_2`) tries `reply_subagent` -> denied, clarification NOT delivered!
     const unauthRelay = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -597,7 +678,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(unauthRelay.repliedSubagent).toBeFalsy();
     expect(deliveredClarification).toBeUndefined();
 
-    // 2b. Authorized requester (`ou_member_1`) answers WITHOUT `?` -> relayed via `reply_subagent`!
     const relayReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -609,7 +689,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(deliveredClarification).toBe('用本地 5432 测试端口就行');
     expect(bgHandle.isRunning()).toBe(true);
 
-    // 3. Unrelated Member (`ou_member_2`) tries in-thread `steer_subagent` -> rejected, run stays untouched!
     const unauthChatPivot = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -620,7 +699,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(deliveredSteerGuidance).toBeUndefined();
     expect(bgHandle.isRunning()).toBe(true);
 
-    // 4. Requester (`ou_member_1`) adds requirement in Chinese -> updates `changes/fix-export/` and steers live Subagent WITHOUT killing or rolling back!
     const steerReply = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
       threadId: 'omt_live_build',
@@ -629,7 +707,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       changeSlug: 'fix-export',
       specWorktreePath: specWorktreeDir,
     });
-
     expect(steerReply.status).toBe('answered');
     expect(steerReply.steeredSubagent).toBe(true);
     expect(subagentSignalAborted).toBe(false);
@@ -639,13 +716,11 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       await fs.readFile(path.join(specWorktreeDir, 'changes', 'fix-export', 'proposal.md'), 'utf8'),
     ).toContain('phone column');
 
-    // 5. Post-Gate-1 sandboxStage progression (`codeWorktreePath` present -> `post_gate_1`)
     let observedBashStage: string | undefined;
     const managerWithStageProbe = new ThreadOrchestratorManager({
       specovoHome,
       models: setup.models,
       globalConfig: setup.globalConfig,
-      chatLogPort: setup.chatLogPort,
       bashExecutor: async (req) => {
         observedBashStage = req.stage;
         return { exitCode: 0, stdout: `${req.cwd}\n`, stderr: '' };
@@ -659,7 +734,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       messageText: 'Check code worktree',
       changeSlug: 'fix-export',
       specWorktreePath: specWorktreeDir,
-      codeWorktreePath: path.join(specovoHome, 'projects', 'proj-alpha', 'worktrees', 'fix-export', 'code'),
+      codeWorktreePath: codeWorktreeDir,
     });
     expect(postGateTurn.workflowState?.sandboxStage).toBe('post_gate_1');
     expect(observedBashStage).toBe('post_gate_1');
@@ -681,7 +756,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     });
 
-    // Allowed write to grill.md inside Spec worktree during pre_gate_1:
     const allowedWrite = await env.writeFile(
       path.join(specWorktreeDir, 'grill.md'),
       '# Grill\n',
@@ -689,7 +763,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     );
     expect(allowedWrite.ok).toBe(true);
 
-    // Blocked write to baseline CONSTITUTION.md prior to post_gate_2_sync:
     const blockedBaselineWrite = await env.writeFile(
       path.join(specWorktreeDir, 'CONSTITUTION.md'),
       'tampered',
@@ -700,7 +773,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       expect(blockedBaselineWrite.error.code).toBe('permission_denied');
     }
 
-    // Blocked write to Target Code Repo during pre_gate_1:
     const blockedCodeWrite = await env.writeFile(
       path.join(targetRepoDir, 'hacked.ts'),
       'export const x = 1;',
@@ -708,7 +780,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     );
     expect(blockedCodeWrite.ok).toBe(false);
 
-    // Blocked traversal read outside allowed roots (e.g. SPECOVO_HOME/config.jsonc):
     const blockedConfigRead = await env.readTextFile(
       path.join(specovoHome, 'config.jsonc'),
       BACKGROUND_CONTEXT,
@@ -716,7 +787,7 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     expect(blockedConfigRead.ok).toBe(false);
   });
 
-  it('integrates seamlessly with SpecovoStore (.jsonc configs and JSONL chat-log search)', async () => {
+  it('integrates seamlessly with SpecovoStore (.jsonc configs + staged <available_skills> workflow skills)', async () => {
     const storeHome = path.join(tempRoot, 'real-specovo-store');
     const store = new SpecovoStore({ homeDir: storeHome });
     store.initializeSync({
@@ -745,15 +816,6 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       defaults: { coder: 'cc', reviewer: 'codex' },
     });
 
-    store.appendChatLogSync('proj-store', {
-      messageId: 'om_real_1',
-      senderId: 'ou_member_1',
-      senderName: 'Charlie',
-      isBotMention: false,
-      text: 'Timezone header in CSV export fails for UTC+8 offsets.',
-      timestamp: '2026-12-19T10:30:00.000Z',
-    });
-
     const faux = fauxProvider({
       provider: 'faux-store-test',
       models: [{ id: 'faux-store-model' }],
@@ -761,15 +823,19 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     const models = createModels();
     models.setProvider(faux.provider);
 
+    let capturedPrompt = '';
     faux.setResponses([
-      fauxAssistantMessage(
-        [fauxToolCall('search_chat_log', { keyword: 'UTC+8' })],
-        { stopReason: 'toolUse' },
-      ),
+      (ctx) => {
+        capturedPrompt = extractPromptAndTools(ctx).promptText;
+        return fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'lark-cli im +messages-list --keyword UTC+8' })],
+          { stopReason: 'toolUse' },
+        );
+      },
       (ctx) => {
         expect(JSON.stringify(ctx.messages)).toContain('Timezone header in CSV export');
         return fauxAssistantMessage(
-          'Located Charlie’s UTC+8 timezone report in the local JSONL chat log.',
+          'Located Charlie’s UTC+8 timezone report via lark-cli.',
         );
       },
     ]);
@@ -778,10 +844,12 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
       specovoHome: store.homeDir,
       models,
       globalConfig: () => store.readGlobalConfig(),
-      chatLogPort: store,
-      bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      bashExecutor: async () => ({
+        exitCode: 0,
+        stdout: 'Charlie: Timezone header in CSV export fails for UTC+8 offsets.\n',
+        stderr: '',
+      }),
       worktreePort: {},
-      includeRecentBotInvocations: true,
     });
 
     const turn = await manager.handleThreadMessage({
@@ -792,8 +860,9 @@ describe('Task 4.1: Persistent Per-Thread Pi Durable Orchestrator', () => {
     });
 
     expect(turn.status).toBe('answered');
-    expect(turn.chatLogQueriesExecuted[0]?.keyword).toBe('UTC+8');
     expect(turn.replyText).toContain('UTC+8');
+    expect(capturedPrompt).toContain('<available_skills>');
+    expect(capturedPrompt).toContain('<name>spec-plan</name>');
 
     await manager.closeAll();
   });

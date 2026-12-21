@@ -1,28 +1,37 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createModels } from '@earendil-works/pi-ai/models';
+import type { TranscriptContext } from '@earendil-works/pi-ai';
 import {
   fauxAssistantMessage,
+  fauxProvider,
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
 import {
+  ThreadOrchestratorManager,
+  archiveConvergedRootGrillToChange,
   buildLegacyBootstrapPromptSection,
+  inspectGate1PackageReadiness,
   probePreExistingRepository,
+  runFreshGateReviewSubagent,
+  type GlobalAgentConfig,
+  type ProjectAgentConfig,
 } from '../../src/agents/index.js';
 import { runGit } from '../../src/execution/index.js';
-import { APPROVAL_CARD_ACTIONS } from '../../src/feishu/cards/index.js';
-import {
-  INITIALIZATION_TASK_SLUG,
-  createSpecovoWorkflowRuntime,
-} from '../../src/workflow/index.js';
-import { createWorkflowTestSandbox } from '../workflow/helpers.js';
 
-describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboarding', () => {
+const INITIALIZATION_SLUG = 'initialize-baseline-spec';
+
+describe('Task 8.2 / 12.3: Built-In spec-bootstrap Legacy Repository Census & Disk-Readiness Onboarding', () => {
   it('detects stack, domains, candidate capabilities, verification levers, competing dependencies, legacy folders, and debt markers without mutating repoPath', async () => {
     const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-legacy-census-'));
     await fs.writeFile(path.join(repoRoot, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
-    await fs.writeFile(path.join(repoRoot, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n', 'utf8');
+    await fs.writeFile(
+      path.join(repoRoot, 'tsconfig.json'),
+      '{"compilerOptions":{"strict":true}}\n',
+      'utf8',
+    );
     await fs.writeFile(
       path.join(repoRoot, 'package.json'),
       JSON.stringify(
@@ -91,7 +100,6 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
     expect(census.candidateCapabilities).toEqual(
       expect.arrayContaining(['billing/invoice.md', 'orders/checkout.md']),
     );
-    // Legacy directory is excluded from active candidateCapabilities and surfaced as an ambiguity signal
     expect(census.candidateCapabilities?.some((c) => c.startsWith('legacy-v1/'))).toBe(false);
     expect(census.verificationCommands).toEqual(
       expect.arrayContaining(['pnpm build', 'pnpm typecheck', 'pnpm test', 'pnpm dev']),
@@ -108,6 +116,15 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
     const promptSection = buildLegacyBootstrapPromptSection(census);
     expect(promptSection).toContain('billing/invoice.md');
     expect(promptSection).toContain('Read and execute the workflow skill `spec-bootstrap` (`SKILL.md`)');
+    expect(promptSection).not.toContain('delegate_explore_subagent');
+
+    // Also verify empty-signals fallback references `spawn_subagent`
+    const minimalPromptSection = buildLegacyBootstrapPromptSection({
+      modules: ['src/core'],
+      detectedStack: ['TypeScript'],
+      entrypoints: ['src/index.ts'],
+    });
+    expect(minimalPromptSection).toContain('spawn_subagent');
 
     // Also verify polyglot Python + Makefile census
     const pyRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-py-census-'));
@@ -116,7 +133,11 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
       '[project]\nname = "analytics"\ndependencies = ["fastapi", "pytest", "ruff"]\n',
       'utf8',
     );
-    await fs.writeFile(path.join(pyRepo, 'Makefile'), 'test:\n\tpytest\nverify:\n\truff check .\n', 'utf8');
+    await fs.writeFile(
+      path.join(pyRepo, 'Makefile'),
+      'test:\n\tpytest\nverify:\n\truff check .\n',
+      'utf8',
+    );
     await fs.mkdir(path.join(pyRepo, 'src', 'ingest'), { recursive: true });
     await fs.writeFile(path.join(pyRepo, 'src', 'ingest', 'events.py'), 'def ingest(): pass\n', 'utf8');
 
@@ -128,18 +149,27 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
     expect(pyCensus.candidateCapabilities).toContain('ingest/events.md');
   });
 
-  it('runs built-in DefaultLegacySpecBootstrapSkill end-to-end when no custom hook is passed, surfacing [AI-Assumption] items as yellow Gate-1 checkboxes and unlocking the project on merge', async () => {
-    const sb = await createWorkflowTestSandbox({
-      projectId: 'builtin-legacy-proj',
-      baseBranch: 'release',
-      initialized: false,
-      maintainers: ['ou_maint_lead'],
-      members: ['ou_member_dev'],
-    });
+  it('runs built-in DefaultLegacySpecBootstrapSkill via ThreadOrchestratorManager without submit_gate1_review, compiling taskless initialize-baseline-spec and surfacing Global Updates + [AI-Assumption] as yellow Gate-1 checkboxes', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-builtin-legacy-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const targetRepoPath = path.join(tempRoot, 'target-repo');
+    const specWorktreePath = path.join(
+      specovoHome,
+      'projects',
+      'builtin-legacy-proj',
+      'worktrees',
+      INITIALIZATION_SLUG,
+      'spec',
+    );
 
-    // Populate non-empty pre-existing Target Code Repo on `release` branch
+    await fs.mkdir(targetRepoPath, { recursive: true });
+    await fs.mkdir(specWorktreePath, { recursive: true });
+
+    await runGit(targetRepoPath, ['init', '--initial-branch=release']);
+    await runGit(targetRepoPath, ['config', 'user.email', 'test@specovo.local']);
+    await runGit(targetRepoPath, ['config', 'user.name', 'SpecOvO Test']);
     await fs.writeFile(
-      path.join(sb.targetRepoPath, 'package.json'),
+      path.join(targetRepoPath, 'package.json'),
       JSON.stringify({
         name: 'legacy-ledger',
         scripts: { test: 'vitest run', typecheck: 'tsc --noEmit' },
@@ -148,26 +178,108 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
       }),
       'utf8',
     );
-    await fs.mkdir(path.join(sb.targetRepoPath, 'src', 'ledger'), { recursive: true });
-    await fs.mkdir(path.join(sb.targetRepoPath, 'src', 'legacy'), { recursive: true });
+    await fs.mkdir(path.join(targetRepoPath, 'src', 'ledger'), { recursive: true });
+    await fs.mkdir(path.join(targetRepoPath, 'src', 'legacy'), { recursive: true });
     await fs.writeFile(
-      path.join(sb.targetRepoPath, 'src', 'ledger', 'posting.ts'),
+      path.join(targetRepoPath, 'src', 'ledger', 'posting.ts'),
       'export function postEntry(amountCents: number): number { return amountCents; }\n',
       'utf8',
     );
     await fs.writeFile(
-      path.join(sb.targetRepoPath, 'src', 'legacy', 'csv-v1.ts'),
+      path.join(targetRepoPath, 'src', 'legacy', 'csv-v1.ts'),
       'export function oldCsv() { return ""; }\n',
       'utf8',
     );
-    await runGit(sb.targetRepoPath, ['add', '.']);
-    await runGit(sb.targetRepoPath, ['commit', '-m', 'Pre-existing ledger codebase']);
+    await runGit(targetRepoPath, ['add', '.']);
+    await runGit(targetRepoPath, ['commit', '-m', 'Pre-existing ledger codebase']);
+
+    const faux = fauxProvider({
+      provider: 'faux-bootstrap',
+      models: [{ id: 'faux-bootstrap-v1' }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const globalConfig: GlobalAgentConfig = {
+      globalAdmins: ['ou_admin_1'],
+      orchestrator: { provider: 'faux-bootstrap', model: 'faux-bootstrap-v1' },
+      agents: { cc: { cli: 'claude', args: [] } },
+    };
+    const projectConfig: ProjectAgentConfig = {
+      id: 'builtin-legacy-proj',
+      repoPath: targetRepoPath,
+      baseBranch: 'release',
+      initialized: false,
+      maintainers: ['ou_maint_lead'],
+      members: ['ou_member_dev'],
+      defaults: { coder: 'cc', reviewer: 'cc' },
+    };
 
     let capturedSystemPrompt = '';
-    sb.fauxOrch.setResponses([
-      // Turn 1: Inspects injected built-in census and asks strictly 1 governance question while persisting grill.md
+    const proposalContent = [
+      '# Change Proposal: Initialize Baseline Spec for legacy-ledger',
+      '',
+      '## Why',
+      'Establish authoritative OVERVIEW.md, CONSTITUTION.md, and ledger posting capability baseline.',
+      '',
+      '## Affected Capabilities',
+      '- `ledger/posting.md` (new)',
+      '',
+      '## Out of Scope',
+      '- Frozen legacy CSV module (`src/legacy/`)',
+      '- Application source edits during baseline capture',
+      '',
+      '## Global Updates',
+      '',
+      '### `spec/OVERVIEW.md`',
+      '',
+      '#### `## 1. Mission & Positioning`',
+      'Internal integer-cent double-entry ledger posting service.',
+      '',
+      '### `spec/CONSTITUTION.md`',
+      '',
+      '#### `## 1. Tech Stack & Dependency Allowlist`',
+      '- TypeScript, `typebox`, and `vitest` (new code MUST NOT add `zod` schemas).',
+      '',
+    ].join('\n');
+
+    const postingSpecContent = [
+      '# Ledger Posting',
+      '',
+      '## Purpose & Scope',
+      'Owns integer-cent ledger entry posting.',
+      '',
+      '## Requirements & Scenarios',
+      '',
+      '### Integer-Cent Posting Amounts',
+      'Posting entries MUST be integer minor units (`amountCents`). [AI-Assumption]: Zero-cent (`0`) adjustment postings remain valid unless explicitly rejected.',
+      '',
+      '- **Scenario: Valid positive posting**',
+      '  - **WHEN** `postEntry(500)` is invoked',
+      '  - **THEN** it records 500 minor units.',
+      '',
+    ].join('\n');
+
+    const extractPromptText = (ctx: TranscriptContext): string => {
+      const parts: string[] = [];
+      for (const msg of ctx.messages) {
+        if (msg.role === 'system') {
+          if (typeof msg.content === 'string') parts.push(msg.content);
+          else parts.push(msg.content.map((c) => c.text).join('\n'));
+          if (msg.sections) {
+            for (const val of Object.values(msg.sections)) {
+              if (typeof val === 'string') parts.push(val);
+            }
+          }
+        }
+      }
+      return parts.join('\n\n');
+    };
+
+    faux.setResponses([
+      // Turn 1: Writes grill.md and asks strictly 1 question
       (ctx) => {
-        capturedSystemPrompt = JSON.stringify(ctx);
+        capturedSystemPrompt = extractPromptText(ctx);
         return fauxAssistantMessage(
           [
             fauxToolCall('write', {
@@ -176,14 +288,10 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
                 '## Seed Intent',
                 'Bootstrap Spec-as-Source baseline for legacy-ledger.',
                 '',
-                '## Repository Census',
-                '- Candidate capability: `ledger/posting.md` (freeze `src/legacy/` Out of Scope).',
-                '- Competing validators: `typebox` vs. `zod`.',
-                '',
                 '## Settled Decisions',
                 '',
                 '## Open Frontier',
-                '- Confirm freezing `src/legacy/` Out of Scope and standardizing on `typebox` over `zod` for new code.',
+                '- Confirm freezing `src/legacy/` Out of Scope and standardizing on `typebox`.',
                 '',
               ].join('\n'),
             }),
@@ -193,14 +301,14 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
       },
       fauxAssistantMessage(
         [
-          'Completed read-only repository census: detected TypeScript + `vitest` (`pnpm test` / `npm test`), active module `src/ledger` (`ledger/posting.md`), legacy path `src/legacy/`, and competing validators `zod` vs. `typebox`.',
+          'Completed read-only repository census for `legacy-ledger`.',
           '',
-          '❓ **Canonical Validator & Legacy Scope**: Should we freeze `src/legacy/` as `Out of Scope` and allowlist only `typebox` (banning new `zod` usage) in `CONSTITUTION.md`?',
+          '❓ **Canonical Validator & Legacy Scope**: Should we freeze `src/legacy/` as `Out of Scope` and allowlist only `typebox` in `CONSTITUTION.md`?',
           '',
-          '➡️ **Recommended**: Freeze `src/legacy/` Out of Scope and standardize exclusively on `typebox` for all new validation.',
+          '➡️ **Recommended**: Freeze `src/legacy/` Out of Scope and standardize on `typebox`.',
         ].join('\n'),
       ),
-      // Turn 2: Maintainer confirms -> Orchestrator clears Open Frontier, compiles initialize-baseline-spec (with 1 [AI-Assumption]), and calls submit_gate1_review!
+      // Turn 2: Clears Open Frontier and writes taskless initialize-baseline-spec package (zero submit_gate1_review tool!)
       fauxAssistantMessage(
         [
           fauxToolCall('write', {
@@ -210,7 +318,7 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
               'Bootstrap Spec-as-Source baseline for legacy-ledger.',
               '',
               '## Settled Decisions',
-              '- [GLOBAL] Freeze `src/legacy/` Out of Scope and standardize on `typebox` + `vitest` in `CONSTITUTION.md`.',
+              '- [GLOBAL] Freeze `src/legacy/` Out of Scope and standardize on `typebox` + `vitest`.',
               '',
               '## Open Frontier',
               '- None',
@@ -218,166 +326,102 @@ describe('Task 8.2: Built-In spec-bootstrap Legacy Repository Census & Onboardin
             ].join('\n'),
           }),
           fauxToolCall('write', {
-            path: `changes/${INITIALIZATION_TASK_SLUG}/proposal.md`,
-            content: [
-              '# Change Proposal: Initialize Baseline Spec for legacy-ledger',
-              '',
-              '## Why',
-              'Establish authoritative OVERVIEW.md, CONSTITUTION.md, and ledger posting capability baseline.',
-              '',
-              '## Affected Capabilities',
-              '- `ledger/posting.md` (new)',
-              '',
-              '## Out of Scope',
-              '- Frozen legacy CSV module (`src/legacy/`)',
-              '- Application source edits during baseline capture',
-              '',
-              '## Global Updates',
-              '',
-              '### `spec/OVERVIEW.md`',
-              '',
-              '#### `## 1. Mission & Positioning`',
-              'Internal integer-cent double-entry ledger posting service.',
-              '',
-              '#### `## 2. Glossary`',
-              '- **Posting Entry**: Immutable integer-cent ledger mutation.',
-              '',
-              '### `spec/CONSTITUTION.md`',
-              '',
-              '#### `## 1. Tech Stack & Dependency Allowlist`',
-              '- TypeScript, `typebox`, and `vitest` (`new` code MUST NOT add `zod` schemas).',
-              '',
-              '#### `## 2. Architectural & Security Boundaries`',
-              '- `src/legacy/` is frozen read-only legacy debt.',
-              '',
-              '#### `## 3. Conventions & Taste`',
-              '- Verification lever: `npm run typecheck && npm test`.',
-              '',
-            ].join('\n'),
+            path: `changes/${INITIALIZATION_SLUG}/proposal.md`,
+            content: proposalContent,
           }),
           fauxToolCall('write', {
-            path: `changes/${INITIALIZATION_TASK_SLUG}/specs/ledger/posting.md`,
-            content: [
-              '# Ledger Posting',
-              '',
-              '## Purpose & Scope',
-              'Owns integer-cent ledger entry posting.',
-              '',
-              '## Requirements & Scenarios',
-              '',
-              '### Integer-Cent Posting Amounts',
-              'Posting entries MUST be integer minor units (`amountCents`). [AI-Assumption]: Zero-cent (`0`) adjustment postings remain valid unless explicitly rejected.',
-              '',
-              '- **Scenario: Valid positive posting**',
-              '  - **WHEN** `postEntry(500)` is invoked',
-              '  - **THEN** it records 500 minor units.',
-              '',
-            ].join('\n'),
-          }),
-          fauxToolCall('write', {
-            path: `changes/${INITIALIZATION_TASK_SLUG}/tasks.md`,
-            content: '- [x] 1.1 Capture baseline capability specification (`ledger/posting.md`)\n',
-          }),
-          fauxToolCall('submit_gate1_review', {
-            summary: 'Submit baseline Spec for legacy-ledger.',
+            path: `changes/${INITIALIZATION_SLUG}/specs/ledger/posting.md`,
+            content: postingSpecContent,
           }),
         ],
         { stopReason: 'toolUse' },
       ),
       fauxAssistantMessage(
-        'Compiled the baseline Spec package for `legacy-ledger` and submitted it for Maintainer Gate-1 approval.',
+        'Compiled the baseline Spec package for `legacy-ledger` without `tasks.md`; ready for Maintainer Gate-1 approval.',
+      ),
+      // Fresh Gate-1 review generic Subagent response
+      fauxAssistantMessage(
+        '```json\n{"gate":"gate_1","riskTier":"yellow","recommendation":"Recommend Accept","summary":"Confirm baseline Global Updates and AI assumption.","checklistItems":[],"blockingReasons":[]}\n```',
       ),
     ]);
 
-    // Notice: NO custom `legacyBootstrapSkill` passed — exercises built-in DefaultLegacySpecBootstrapSkill!
-    const runtime = createSpecovoWorkflowRuntime({
-      store: sb.store,
-      getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
-      models: sb.models,
-      auditorModel: sb.auditorModel,
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models,
+      globalConfig,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' }),
+      worktreePort: {
+        async provisionInitialWorkspace(projectId) {
+          return {
+            specRepoPath: path.join(specovoHome, 'projects', projectId, 'spec'),
+            specWorktreePath,
+          };
+        },
+        async isTargetRepoEmpty() {
+          return false;
+        },
+      },
     });
 
     try {
-      const turn1 = await runtime.onboarding.handleMention({
-        projectId: 'builtin-legacy-proj',
+      const turn1 = await manager.handleThreadMessage({
+        projectConfig,
         threadId: 'omt_builtin_legacy',
-        rootMessageId: 'om_builtin_root',
-        messageId: 'om_builtin_root',
         senderId: 'ou_maint_lead',
         senderName: 'Lead Maintainer',
-        text: 'Initialize SpecOvO on this existing ledger repository',
+        messageText: 'Initialize SpecOvO on this existing ledger repository',
+        changeSlug: INITIALIZATION_SLUG,
       });
+
       expect(turn1.onboardingMode).toBe('legacy_bootstrap');
       expect(turn1.interviewQuestionCount).toBe(1);
+      expect(capturedSystemPrompt).toContain('<available_skills>');
+      expect(capturedSystemPrompt).toContain('<name>spec-bootstrap</name>');
       expect(capturedSystemPrompt).toContain('ledger/posting.md');
       expect(capturedSystemPrompt).toContain('Competing schema validators');
       expect(capturedSystemPrompt).toContain('src/legacy/');
 
-      await runtime.onboarding.handleMention({
-        projectId: 'builtin-legacy-proj',
+      const turn2 = await manager.handleThreadMessage({
+        projectConfig,
         threadId: 'omt_builtin_legacy',
-        rootMessageId: 'om_builtin_root',
-        messageId: 'om_builtin_confirm',
         senderId: 'ou_maint_lead',
         senderName: 'Lead Maintainer',
-        text: 'Agreed — freeze src/legacy Out of Scope, standardize on typebox, and compile the baseline.',
+        messageText: 'Agreed — freeze src/legacy Out of Scope and standardize on typebox.',
+        changeSlug: INITIALIZATION_SLUG,
       });
 
-      const initTask = sb.store.readTaskState('builtin-legacy-proj', INITIALIZATION_TASK_SLUG);
-      expect(initTask.stage).toBe('plan_review');
-      expect(initTask.riskTier).toBe('yellow');
-      // Both `Global Updates` AND `[AI-Assumption]` were surfaced as explicit yellow checkboxes!
-      expect(initTask.flaggedDecisions.length).toBeGreaterThanOrEqual(2);
+      expect(turn2.interviewQuestionCount).toBe(0);
 
-      const dmRecord = sb.feishu.dmMessages.find((m) => m.receiveId === 'ou_maint_lead')!;
-      expect(dmRecord).toBeTruthy();
-      const dmCardJson = JSON.stringify(sb.feishu.cards.get(dmRecord.cardId));
-      const sessionMatch = /"approvalSessionId"\s*:\s*"([^"]+)"/.exec(dmCardJson);
-      expect(sessionMatch?.[1]).toBeTruthy();
-      const approvalSessionId = sessionMatch![1]!;
+      // Post-turn disk readiness succeeds cleanly for taskless initialize-baseline-spec!
+      const readiness = await inspectGate1PackageReadiness(specWorktreePath, INITIALIZATION_SLUG);
+      expect(readiness.ready).toBe(true);
+      expect(readiness.grillAtRoot).toBe(true);
 
-      for (const decisionId of initTask.flaggedDecisions) {
-        await runtime.handleCardAction({
-          operator: { open_id: 'ou_maint_lead', name: 'Lead Maintainer' },
-          action: {
-            checked: true,
-            value: {
-              approvalSessionId,
-              projectId: 'builtin-legacy-proj',
-              taskSlug: INITIALIZATION_TASK_SLUG,
-              gate: 'gate_1',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-              decisionId,
-            },
-          },
-        });
-      }
-      await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_lead', name: 'Lead Maintainer' },
-        action: {
-          value: {
-            approvalSessionId,
-            projectId: 'builtin-legacy-proj',
-            taskSlug: INITIALIZATION_TASK_SLUG,
-            gate: 'gate_1',
-            revisionRound: 1,
-            action: APPROVAL_CARD_ACTIONS.APPROVE,
-          },
+      const archived = await archiveConvergedRootGrillToChange(
+        specWorktreePath,
+        INITIALIZATION_SLUG,
+      );
+      expect(archived).toBe(true);
+
+      // Fresh generic Subagent Gate-1 review surfaces both Global Updates AND [AI-Assumption] as yellow checkboxes!
+      const gate1Review = await runFreshGateReviewSubagent({
+        projectId: projectConfig.id,
+        models,
+        model: { provider: 'faux-bootstrap', modelId: 'faux-bootstrap-v1' },
+        specovoHome,
+        artifacts: {
+          gate: 'gate_1',
+          changeSlug: INITIALIZATION_SLUG,
+          proposalMarkdown: proposalContent,
+          deltaSpecs: { 'ledger/posting.md': postingSpecContent },
         },
       });
-      await runtime.gate.whenIdle();
-
-      expect(sb.store.readProjectConfig('builtin-legacy-proj').initialized).toBe(true);
-      const specRepoPath = runtime.worktreeManager.getSpecRepoPath('builtin-legacy-proj');
-      const livingSpec = await fs.readFile(
-        path.join(specRepoPath, 'specs', 'ledger', 'posting.md'),
-        'utf8',
+      expect(gate1Review.verdict.riskTier).toBe('yellow');
+      expect(gate1Review.verdict.checklistItems.map((i) => i.category)).toEqual(
+        expect.arrayContaining(['global_update_or_dependency', 'plan_ai_assumption']),
       );
-      expect(livingSpec).toContain('Integer-Cent Posting Amounts');
     } finally {
-      await runtime.dispose();
+      await manager.closeAll();
     }
   });
 });

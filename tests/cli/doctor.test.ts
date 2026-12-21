@@ -68,6 +68,26 @@ describe('specovo doctor', () => {
     }
     expect(check(report, 'agents.claude').details?.presets).toEqual(['cc', 'cc-opus']);
     expect(check(report, `config.tasks.${PROJECT_ID}`).message).toContain('1 task state file(s) valid');
+    const skillsCheck = check(report, 'config.skills');
+    expect(skillsCheck.message).toContain('13 bundled platform skills (6 workflow + 7 cli)');
+    expect(skillsCheck.details?.workflowSkills).toEqual([
+      'workflow/spec-bootstrap',
+      'workflow/spec-grill',
+      'workflow/spec-plan',
+      'workflow/spec-apply',
+      'workflow/spec-verify',
+      'workflow/spec-sync',
+    ]);
+    expect(skillsCheck.details?.cliSkills).toEqual([
+      'cli/live-verify',
+      'cli/create-verification-skill',
+      'cli/maintain-verification-skill',
+      'cli/blast-radius',
+      'cli/benchmark-checklist',
+      'cli/tdd',
+      'cli/fix-root-causes-and-clean',
+    ]);
+    expect(Array.isArray(skillsCheck.details?.extractedOfficialSkills)).toBe(true);
 
     // The real git binary verified the configured baseBranch in the fixture repository.
     expect(

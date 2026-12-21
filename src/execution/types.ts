@@ -141,6 +141,8 @@ export interface PathAccessEvaluation {
   effectiveKind: BwrapMountKind | 'masked-child';
 }
 
+export type SandboxCallerRole = 'orchestrator' | 'subagent_internal' | 'subagent_cli';
+
 export interface BwrapBuildOptions {
   specovoHome: string;
   project: ExecutionProjectConfig;
@@ -149,13 +151,12 @@ export interface BwrapBuildOptions {
   command: string;
   cwd?: string;
   maintainerId?: string;
+  callerRole?: SandboxCallerRole;
   extraEnv?: Readonly<Record<string, string>>;
   additionalMaskedPaths?: readonly string[];
   bwrapBinary?: string;
   bashBinary?: string;
 }
-
-export type SandboxCallerRole = 'orchestrator' | 'subagent_cli';
 
 export interface BwrapExecOptions extends BwrapBuildOptions {
   timeoutMs?: number;
@@ -202,6 +203,18 @@ export interface SpecSyncResult {
   archiveRelativePath: string;
   commitSha?: string;
   contradictions: SpecRuleContradiction[];
+}
+
+export interface PostSpecSyncIntegrityOptions {
+  specWorktreePath: string;
+  slug: string;
+  requireAllTasksChecked?: boolean;
+}
+
+export interface PostSpecSyncIntegrityResult {
+  archiveRelativePath: string;
+  syncedCapabilities: string[];
+  removedCapabilities: string[];
 }
 
 export interface CodeReconciliationContext {

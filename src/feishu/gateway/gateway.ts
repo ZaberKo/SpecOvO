@@ -17,7 +17,10 @@ import {
   type FeishuChatEventPayload,
   type RoleSyncUpdateListener,
 } from "./role-sync.js";
-import { FeishuThreadRouter, type DirectMessageEvent } from "./router.js";
+import {
+  FeishuThreadRouter,
+  type DirectMessageEvent,
+} from "./router.js";
 
 export interface FeishuWsClientLike {
   start(params: { eventDispatcher: Lark.EventDispatcher }): Promise<void>;
@@ -144,7 +147,7 @@ export class MultiProjectFeishuGateway {
         }));
 
     this.roleSync = new GroupRoleSynchronizer({
-      store: this.store,
+      store: this.store as FeishuProjectStoreAdapter,
       getClient: (projectId) => this.connections.get(projectId)?.client,
       onRolesUpdated: options.onRolesUpdated,
     });
