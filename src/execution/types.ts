@@ -155,9 +155,12 @@ export interface BwrapBuildOptions {
   bashBinary?: string;
 }
 
+export type SandboxCallerRole = 'orchestrator' | 'subagent_cli';
+
 export interface BwrapExecOptions extends BwrapBuildOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
+  callerRole?: SandboxCallerRole;
   enforcePreSyncGuard?: boolean;
   throwOnPreSyncViolation?: boolean;
   onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;

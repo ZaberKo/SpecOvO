@@ -1228,6 +1228,7 @@ export async function startSpecApplySubagent(
           cwd: cwd ?? options.codeWorktreePath,
           projectId: options.projectConfig.id,
           stage: sandboxStage,
+          callerRole: 'subagent_cli',
           changeSlug: options.taskState.slug,
           readableRoots: subagentReadableRoots,
           writableRoots: [],
@@ -1373,10 +1374,12 @@ export async function startSpecApplySubagent(
       `- Coder preset: \`${slots.coder.presetKey}\` (${slots.coder.preset.engine})`,
       `- Reviewer preset: \`${slots.reviewer.presetKey}\` (${slots.reviewer.preset.engine}) — MUST launch in a fresh blank Herdr session every verification round.`,
       ...(options.gate2BugfixRemark
-        ? [`- Gate-2 bugfix remark (Spec stays locked): ${options.gate2BugfixRemark}`]
+        ? [
+            `- Gate-2 revision feedback (re-read active Spec delta in changes/${options.taskState.slug}/ before editing code): ${options.gate2BugfixRemark}`,
+          ]
         : []),
       ...(options.retryGuidance
-        ? [`- Supplemental retry guidance (Spec stays locked): ${options.retryGuidance}`]
+        ? [`- Supplemental thread & live steering guidance: ${options.retryGuidance}`]
         : []),
       'Drive Coder via `herdr_start_session`, relay any out-of-Spec Coder blocker via `ask_bot` -> `herdr_send`, verify in a fresh `Reviewer` session, rework any run-proven `Must Fix` defects up to `maxReworkRounds`, and finish via `complete_execution`.',
     ].join('\n');
@@ -1532,6 +1535,7 @@ export async function startSpecApplySubagent(
           command: coderInvocation.command,
           cwd: coderInvocation.cwd,
           stage: sandboxStage,
+          callerRole: 'subagent_cli',
           projectId: options.projectConfig.id,
           changeSlug: options.taskState.slug,
           specWorktreePath: options.specWorktreePath,
@@ -1650,6 +1654,7 @@ export async function startSpecApplySubagent(
         command: reviewerInvocation.command,
         cwd: reviewerInvocation.cwd,
         stage: sandboxStage,
+        callerRole: 'subagent_cli',
         projectId: options.projectConfig.id,
         changeSlug: options.taskState.slug,
         specWorktreePath: options.specWorktreePath,

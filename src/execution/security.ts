@@ -206,13 +206,21 @@ export function buildSanitizedSandboxEnv(
   baseEnv: NodeJS.ProcessEnv,
   options: {
     projectAppSecretEnvVar?: string;
+    blockedEnvVars?: Iterable<string | undefined>;
     extraEnv?: Readonly<Record<string, string>>;
   },
 ): Record<string, string> {
   const env: Record<string, string> = {};
   const blockedExact = new Set<string>();
-  if (options.projectAppSecretEnvVar) {
-    blockedExact.add(options.projectAppSecretEnvVar);
+  if (options.projectAppSecretEnvVar && options.projectAppSecretEnvVar.trim().length > 0) {
+    blockedExact.add(options.projectAppSecretEnvVar.trim());
+  }
+  if (options.blockedEnvVars) {
+    for (const key of options.blockedEnvVars) {
+      if (typeof key === 'string' && key.trim().length > 0) {
+        blockedExact.add(key.trim());
+      }
+    }
   }
 
   for (const [key, value] of Object.entries(baseEnv)) {

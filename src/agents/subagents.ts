@@ -442,11 +442,18 @@ function inspectDeterministicArtifactFindings(artifacts: PreApprovalAuditArtifac
           `1:1 mismatch between proposal.md Affected Capabilities [${declaredPaths.join(', ')}] and delta specs [${actualSpecPaths.join(', ')}].`,
         );
       }
-      const checkedOrUncheckedTasks = artifacts.tasksMarkdown?.match(/^-\s*\[[ xX]\]\s+/gm) ?? [];
-      if (checkedOrUncheckedTasks.length === 0) {
-        blockingReasons.push(
-          'Code-bearing change package is missing tasks.md or contains zero checklist items.',
-        );
+      const isTasklessBaselineBootstrap =
+        artifacts.tasksMarkdown === undefined &&
+        artifacts.changeSlug === 'initialize-baseline-spec' &&
+        hasGlobalUpdates;
+      if (!isTasklessBaselineBootstrap) {
+        const checkedOrUncheckedTasks =
+          artifacts.tasksMarkdown?.match(/^-\s*\[[ xX]\]\s+/gm) ?? [];
+        if (checkedOrUncheckedTasks.length === 0) {
+          blockingReasons.push(
+            'Code-bearing change package is missing tasks.md or contains zero checklist items.',
+          );
+        }
       }
     }
 

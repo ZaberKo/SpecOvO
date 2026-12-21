@@ -1223,4 +1223,376 @@ if (!prompt.includes("newly synced living")) {
       await runtime.dispose();
     }
   }, 30_000);
+
+  it('preserves post-Gate-1 Orchestrator changes/<slug>/ Spec edits across real BwrapSandbox bash calls and multi-turn clarifications while blocking living baseline mutations', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'bwrap-bot-spec',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_1'],
+      members: ['ou_member_1'],
+    });
+
+    const shimDir = path.join(sb.store.paths.cliSkillsDir, '.test-bin');
+    await fs.mkdir(shimDir, { recursive: true });
+    const claudeShim = path.join(shimDir, 'claude');
+    await fs.writeFile(
+      claudeShim,
+      `#!${process.execPath}
+import fs from "node:fs";
+import path from "node:path";
+const prompt = process.argv[process.argv.length - 1] ?? "";
+const isReviewer = prompt.includes("Perform an independent, fresh-context Gate-2 verification");
+const slot = isReviewer ? "reviewer" : (process.env.SPECOVO_CLI_SLOT ?? "coder");
+const codeWt = process.cwd();
+const slug = path.basename(path.dirname(codeWt));
+const addDirs = [];
+for (let i = 2; i < process.argv.length - 1; i += 1) {
+  if (process.argv[i] === "--add-dir" && process.argv[i + 1]) {
+    addDirs.push(process.argv[i + 1]);
+    i += 1;
+  }
+}
+const specWt = addDirs[1] ?? process.env.SPECOVO_SPEC_WORKTREE;
+if (slot === "reviewer") {
+  console.log("\\\`\\\`\\\`json\\n" + JSON.stringify({
+    mustFix: [],
+    notes: [],
+    implicitDecisions: [],
+    scenarioProofs: [{
+      scenario: "Verify order pagination",
+      surface: "cli",
+      command: "node -e 'true'",
+      observedResult: "exit 0",
+      verified: true,
+    }],
+    blastRadius: {
+      safetyFact: "Isolated worktree clean",
+      proofLevel: "executed_code",
+      commandOrTest: "git status --porcelain",
+      result: "clean",
+    },
+  }, null, 2) + "\\n\\\`\\\`\\\`");
+  process.exit(0);
+}
+const tasksPath = path.join(specWt, "changes", slug, "tasks.md");
+if (fs.existsSync(tasksPath)) {
+  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, "utf8").replace(/^-\\s*\\[\\s\\]\\s+/gm, "- [x] "), "utf8");
+}
+`,
+      { mode: 0o755 },
+    );
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${shimDir}:${prevPath}`;
+
+    const realSandbox = new BwrapSandbox();
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      provisioner: sb.provisioner,
+      models: sb.models,
+      auditorModel: sb.auditorModel,
+      sandbox: realSandbox,
+      bashExecutor: realSandbox.createStoreBackedBashExecutor(sb.store),
+      useHerdrSupervisor: false,
+    });
+
+    try {
+      const task = await runtime.gate.startTaskIntake({
+        projectId: 'bwrap-bot-spec',
+        slug: 'add-pagination',
+        threadId: 'omt_pag_1',
+        rootMessageId: 'om_pag_1',
+        requesterId: 'ou_member_1',
+      });
+      const changeDir = await writeChangeFilesInWorktree({
+        specWorktreePath: task.specWorktreePath!,
+        slug: 'add-pagination',
+        proposalMd: [
+          '# Change Proposal: Orders Pagination',
+          '',
+          '## Why',
+          'Paginate order list responses.',
+          '',
+          '## Affected Capabilities',
+          '- `orders/list.md` (new)',
+          '',
+          '## Out of Scope',
+          '- GraphQL cursors',
+          '',
+        ].join('\n'),
+        tasksMd: '- [ ] 1.1 Add order pagination\n',
+        deltaSpecs: {
+          'orders/list.md': [
+            '# Orders List',
+            '',
+            '## Purpose & Scope',
+            'Lists orders.',
+            '',
+            '## Requirements & Scenarios',
+            '',
+            '### Pagination',
+            'The system SHALL paginate using numeric page numbers.',
+            '',
+          ].join('\n'),
+        },
+      });
+      const g1 = await runtime.gate.submitGate1ForReview('bwrap-bot-spec', 'add-pagination');
+      await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_1', name: 'Maintainer' },
+        action: {
+          value: {
+            approvalSessionId: g1.approvalSessionId,
+            projectId: 'bwrap-bot-spec',
+            taskSlug: 'add-pagination',
+            gate: 'gate_1',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      await runtime.gate.whenIdle();
+
+      const afterG1 = sb.store.readTaskState('bwrap-bot-spec', 'add-pagination');
+      expect(afterG1.stage).toBe('outcome_review');
+      const initialApprovedSha = afterG1.gate1ApprovedSpecCommitSha!;
+      const deltaSpecFile = path.join(changeDir, 'specs', 'orders', 'list.md');
+      const updatedSpecMarkdown = [
+        '# Orders List',
+        '',
+        '## Purpose & Scope',
+        'Lists orders.',
+        '',
+        '## Requirements & Scenarios',
+        '',
+        '### Pagination',
+        'The system SHALL paginate using opaque cursor tokens.',
+        '',
+      ].join('\n');
+
+      let turn1ToolMessages = '';
+      let turn2ToolMessages = '';
+      sb.fauxOrch.setResponses([
+        // Turn 1: Orchestrator edits `changes/add-pagination/specs/orders/list.md` via `write`
+        // AND executes a real `BwrapSandbox` `bash` call (`ls <codeWorktreePath>`), leaving the draft uncommitted!
+        fauxAssistantMessage(
+          [
+            fauxToolCall('write', {
+              path: 'changes/add-pagination/specs/orders/list.md',
+              content: updatedSpecMarkdown,
+            }),
+            fauxToolCall('bash', {
+              command: `ls ${JSON.stringify(afterG1.codeWorktreePath!)}`,
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        (ctx) => {
+          turn1ToolMessages = JSON.stringify(ctx.messages);
+          return fauxAssistantMessage(
+            'Drafted cursor pagination in `changes/add-pagination/specs/orders/list.md`.\n\n❓ **Cursor Encoding**: Confirm base64url cursor format before committing?',
+          );
+        },
+        // Turn 2: Multi-turn follow-up MUST NOT scrub Turn 1's uncommitted `changes/add-pagination/` draft,
+        // and `Orchestrator` running `git commit` via `bash` advances `latestApprovedSpecCommitSha`!
+        fauxAssistantMessage(
+          [
+            fauxToolCall('bash', {
+              command:
+                'git add changes/add-pagination/specs/orders/list.md && git commit -m "plan(add-pagination): switch to cursor pagination"',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        (ctx) => {
+          turn2ToolMessages = JSON.stringify(ctx.messages);
+          return fauxAssistantMessage('Committed cursor pagination Spec revision.');
+        },
+      ]);
+
+      await runtime.handleRoutedTurn({
+        projectId: 'bwrap-bot-spec',
+        chatId: 'oc_export_group',
+        threadId: 'omt_pag_1',
+        rootMessageId: 'om_pag_1',
+        messageId: 'om_pag_turn_1',
+        senderId: 'ou_member_1',
+        senderName: 'Requester',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Switch pagination to opaque cursors',
+        rawText: 'Switch pagination to opaque cursors',
+        timestamp: new Date().toISOString(),
+      });
+
+      expect(turn1ToolMessages).not.toContain('Blocked pre-sync mutation');
+      expect(await fs.readFile(deltaSpecFile, 'utf8')).toContain('opaque cursor tokens');
+
+      await runtime.handleRoutedTurn({
+        projectId: 'bwrap-bot-spec',
+        chatId: 'oc_export_group',
+        threadId: 'omt_pag_1',
+        rootMessageId: 'om_pag_1',
+        messageId: 'om_pag_turn_2',
+        senderId: 'ou_member_1',
+        senderName: 'Requester',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Yes, confirm base64url cursor format.',
+        rawText: 'Yes, confirm base64url cursor format.',
+        timestamp: new Date().toISOString(),
+      });
+
+      expect(turn2ToolMessages).not.toContain('Blocked pre-sync mutation');
+      expect(await fs.readFile(deltaSpecFile, 'utf8')).toContain('opaque cursor tokens');
+      const afterCommitState = sb.store.readTaskState('bwrap-bot-spec', 'add-pagination');
+      expect(afterCommitState.latestApprovedSpecCommitSha).toBeTruthy();
+      expect(afterCommitState.latestApprovedSpecCommitSha).not.toBe(initialApprovedSha);
+    } finally {
+      process.env.PATH = prevPath;
+      await runtime.dispose();
+    }
+  }, 30_000);
+
+  it('supports zero-code spec-bootstrap baseline packages (changes/initialize-baseline-spec/ with initial specs/** and omitted tasks.md) through submit_gate1_review, yellow audit, and spec-sync merge', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'legacy-ledger',
+      baseBranch: 'main',
+      initialized: false,
+      emptyTargetRepo: false,
+      maintainers: ['ou_maint_lead'],
+      members: ['ou_member_1'],
+    });
+
+    sb.fauxOrch.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall('write', {
+            path: 'grill.md',
+            content: [
+              '# Spec Grill State',
+              '',
+              '## Seed Intent',
+              'Reverse-engineer baseline Spec for legacy-ledger.',
+              '',
+              '## Settled Decisions',
+              '- **[GLOBAL] Stack**: Strict TypeScript ESM on Node.js 26.',
+              '- **[ledger/posting.md] Posting**: Double-entry postings must balance to zero.',
+              '',
+              '## Open Frontier',
+              '- None (converged).',
+              '',
+            ].join('\n'),
+          }),
+          fauxToolCall('write', {
+            path: 'changes/initialize-baseline-spec/proposal.md',
+            content: [
+              '# Change Proposal: Initialize Baseline Spec for Legacy Ledger',
+              '',
+              '## Why',
+              'Capture foundational OVERVIEW, CONSTITUTION, and initial ledger posting capability from existing code with zero application edits.',
+              '',
+              '## Affected Capabilities',
+              '- `ledger/posting.md` (new)',
+              '',
+              '## Out of Scope',
+              '- Application code modifications',
+              '',
+              '## Global Updates',
+              '',
+              '### `OVERVIEW.md`',
+              '',
+              '#### `## 1. Mission & Positioning`',
+              'Internal double-entry ledger posting service.',
+              '',
+              '### `CONSTITUTION.md`',
+              '',
+              '#### `## 1. Tech Stack & Dependency Allowlist`',
+              '- Node.js 26 LTS and strict TypeScript.',
+              '',
+            ].join('\n'),
+          }),
+          fauxToolCall('write', {
+            path: 'changes/initialize-baseline-spec/specs/ledger/posting.md',
+            content: [
+              '# Double-Entry Ledger Posting',
+              '',
+              '## Purpose & Scope',
+              'Owns balanced debit/credit journal entry posting.',
+              '',
+              '## Requirements & Scenarios',
+              '',
+              '### Zero-Sum Journal Invariant',
+              'Every posted journal batch MUST sum debits and credits to zero.',
+              '',
+              '- **Scenario: Balanced posting succeeds**',
+              '  - **WHEN** a batch with matching debit and credit cents is submitted',
+              '  - **THEN** the batch is persisted atomically.',
+              '',
+            ].join('\n'),
+          }),
+          fauxToolCall('submit_gate1_review', {
+            slug: 'initialize-baseline-spec',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage(
+        'Compiled zero-code baseline Spec package (`changes/initialize-baseline-spec/`, omitting `tasks.md`) and submitted Gate-1 review.',
+      ),
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      provisioner: sb.provisioner,
+      models: sb.models,
+      auditorModel: sb.auditorModel,
+      bashExecutor: createSimulatedCliBashExecutor().bashExecutor,
+    });
+
+    try {
+      const turn = await runtime.onboarding.handleMention({
+        projectId: 'legacy-ledger',
+        threadId: 'omt_boot_taskless',
+        rootMessageId: 'om_boot_taskless',
+        messageId: 'om_boot_taskless',
+        senderId: 'ou_maint_lead',
+        senderName: 'Lead Maintainer',
+        text: 'Bootstrap baseline Spec directly from converged decisions',
+      });
+
+      expect(turn.status).toBe('interviewing');
+      const initTask = sb.store.readTaskState('legacy-ledger', 'initialize-baseline-spec');
+      expect(initTask.stage).toBe('plan_review');
+      expect(initTask.riskTier).toBe('yellow');
+
+      const session = runtime.gate.getActiveApprovalSession(
+        'legacy-ledger',
+        'initialize-baseline-spec',
+        'gate_1',
+      )!;
+      await session.resolveFromBitable({
+        maintainerId: 'ou_maint_lead',
+        maintainerName: 'Lead Maintainer',
+        decision: 'Approved',
+        remark: 'Confirmed baseline OVERVIEW, CONSTITUTION, and ledger/posting.md.',
+      });
+      await runtime.gate.whenIdle();
+
+      expect(sb.store.readProjectConfig('legacy-ledger').initialized).toBe(true);
+      expect(sb.store.readTaskState('legacy-ledger', 'initialize-baseline-spec').stage).toBe('merged');
+
+      const specRepoPath = runtime.worktreeManager.getSpecRepoPath('legacy-ledger');
+      const syncedSpec = await fs.readFile(
+        path.join(specRepoPath, 'specs', 'ledger', 'posting.md'),
+        'utf8',
+      );
+      expect(syncedSpec).toContain('Zero-Sum Journal Invariant');
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });

@@ -118,6 +118,8 @@ rl.on("line", async (line) => {
     }
 
     console.log("ISOLATION_STATE_BLOCKED=" + String(stateBlocked));
+    console.log("ORDERS_CRED_STRIPPED=" + String(process.env.ORDERS_BOT_CREDENTIAL === undefined));
+    console.log("SIBLING_CRED_STRIPPED=" + String(process.env.SIBLING_BOT_CREDENTIAL === undefined));
     console.log("BLOCKED_QUESTION: Should CSV delimiter default to comma or semicolon?");
     await report("blocked", "Awaiting delimiter clarification");
     return;
@@ -154,7 +156,7 @@ process.on("SIGTERM", () => {
       repoPath: targetRepo,
       baseBranch: 'develop',
       appId: 'cli_herdr_app',
-      appSecretEnvVar: 'SPECOVO_HERDR_TEST_SECRET',
+      appSecretEnvVar: 'ORDERS_BOT_CREDENTIAL',
       chatId: 'oc_herdr_chat',
       initialized: true,
       maintainers: ['ou_maint_1'],
@@ -162,6 +164,19 @@ process.on("SIGTERM", () => {
       defaults: { coder: 'cc', reviewer: 'cc' },
     };
     store.writeProjectConfig(projectConfig);
+    store.writeProjectConfig({
+      id: 'proj-sibling',
+      name: 'Sibling Project',
+      repoPath: path.join(tempRoot, 'sibling-repo'),
+      baseBranch: 'main',
+      appId: 'cli_sibling_app',
+      appSecretEnvVar: 'SIBLING_BOT_CREDENTIAL',
+      chatId: 'oc_sibling_chat',
+      initialized: true,
+      maintainers: ['ou_maint_2'],
+      members: [],
+      defaults: { coder: 'cc', reviewer: 'cc' },
+    });
 
     const worktrees = new DualWorktreeManager({ store });
     const specWt = await worktrees.provisionSpecWorktree({
@@ -206,6 +221,11 @@ process.on("SIGTERM", () => {
       updatedAt: '2026-12-20T06:00:00.000Z',
     });
 
+    const prevOrdersCred = process.env.ORDERS_BOT_CREDENTIAL;
+    const prevSiblingCred = process.env.SIBLING_BOT_CREDENTIAL;
+    process.env.ORDERS_BOT_CREDENTIAL = 'TOP_SECRET_ORDERS_BOT_CREDENTIAL';
+    process.env.SIBLING_BOT_CREDENTIAL = 'TOP_SECRET_SIBLING_BOT_CREDENTIAL';
+
     const slots = resolveExecutionSlots(globalConfig, projectConfig, taskWithWorktrees);
     const controller = new TaskHerdrSessionController({
       specovoHome,
@@ -217,6 +237,8 @@ process.on("SIGTERM", () => {
       useOuterBwrap: true,
       env: {
         ...process.env,
+        ORDERS_BOT_CREDENTIAL: 'TOP_SECRET_ORDERS_BOT_CREDENTIAL',
+        SIBLING_BOT_CREDENTIAL: 'TOP_SECRET_SIBLING_BOT_CREDENTIAL',
         PATH: `${mockBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
       },
     });
@@ -239,6 +261,10 @@ process.on("SIGTERM", () => {
       expect(blockedSnap.status).toBe('blocked');
       const blockedTranscript = await controller.readSession('coder', { lines: 40 });
       expect(blockedTranscript).toContain('ISOLATION_STATE_BLOCKED=true');
+      expect(blockedTranscript).toContain('ORDERS_CRED_STRIPPED=true');
+      expect(blockedTranscript).toContain('SIBLING_CRED_STRIPPED=true');
+      expect(blockedTranscript).not.toContain('TOP_SECRET_ORDERS_BOT_CREDENTIAL');
+      expect(blockedTranscript).not.toContain('TOP_SECRET_SIBLING_BOT_CREDENTIAL');
       expect(blockedTranscript).toContain(
         'BLOCKED_QUESTION: Should CSV delimiter default to comma or semicolon?',
       );
@@ -281,6 +307,16 @@ process.on("SIGTERM", () => {
       expect(reviewer2.sessionName).not.toBe(reviewer1.sessionName);
       expect(reviewer2.cliSessionId).not.toBe(reviewer1.cliSessionId);
     } finally {
+      if (prevOrdersCred === undefined) {
+        delete process.env.ORDERS_BOT_CREDENTIAL;
+      } else {
+        process.env.ORDERS_BOT_CREDENTIAL = prevOrdersCred;
+      }
+      if (prevSiblingCred === undefined) {
+        delete process.env.SIBLING_BOT_CREDENTIAL;
+      } else {
+        process.env.SIBLING_BOT_CREDENTIAL = prevSiblingCred;
+      }
       await controller.dispose();
     }
 
@@ -309,7 +345,7 @@ process.on("SIGTERM", () => {
       repoPath: targetRepo,
       baseBranch: 'main',
       appId: 'cli_ro',
-      appSecretEnvVar: 'RO_SECRET',
+      appSecretEnvVar: 'PROJA_BOT_CREDENTIAL',
       chatId: 'oc_ro',
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
@@ -317,6 +353,24 @@ process.on("SIGTERM", () => {
       defaults: { coder: 'cc', reviewer: 'cc' },
     };
     store.writeProjectConfig(project);
+    store.writeProjectConfig({
+      id: 'proj-b',
+      name: 'Sibling B Project',
+      repoPath: path.join(tempRoot, 'target-repo-b'),
+      baseBranch: 'main',
+      appId: 'cli_b',
+      appSecretEnvVar: 'PROJB_BOT_CREDENTIAL',
+      chatId: 'oc_b',
+      maintainers: ['ou_maint_2'],
+      members: [],
+      initialized: true,
+      defaults: { coder: 'cc', reviewer: 'cc' },
+    });
+
+    const prevA = process.env.PROJA_BOT_CREDENTIAL;
+    const prevB = process.env.PROJB_BOT_CREDENTIAL;
+    process.env.PROJA_BOT_CREDENTIAL = 'SECRET_A_VAL';
+    process.env.PROJB_BOT_CREDENTIAL = 'SECRET_B_VAL';
 
     const worktrees = new DualWorktreeManager({ store });
     const specWt = await worktrees.provisionSpecWorktree({
@@ -325,28 +379,47 @@ process.on("SIGTERM", () => {
     });
     const sandbox = new BwrapSandbox();
 
-    const res = await sandbox.executeBash({
-      specovoHome,
-      project,
-      task: {
-        slug: 'explore-task',
-        projectId: 'proj-ro',
-        stage: 'intake',
-        specWorktreePath: specWt.worktreePath,
-      },
-      stage: 'read_only',
-      cwd: targetRepo,
-      command: [
-        'echo ok > /tmp/probe.txt',
-        `if touch ${JSON.stringify(path.join(targetRepo, 'hacked.txt'))} 2>/dev/null; then echo CODE_WRITABLE; else echo CODE_RO; fi`,
-        `if touch ${JSON.stringify(path.join(specWt.worktreePath, 'hacked-spec.md'))} 2>/dev/null; then echo SPEC_WRITABLE; else echo SPEC_RO; fi`,
-        'cat /tmp/probe.txt',
-      ].join(' && '),
-    });
+    try {
+      const res = await sandbox.executeBash({
+        specovoHome,
+        project,
+        task: {
+          slug: 'explore-task',
+          projectId: 'proj-ro',
+          stage: 'intake',
+          specWorktreePath: specWt.worktreePath,
+        },
+        stage: 'read_only',
+        cwd: targetRepo,
+        command: [
+          'echo ok > /tmp/probe.txt',
+          `if touch ${JSON.stringify(path.join(targetRepo, 'hacked.txt'))} 2>/dev/null; then echo CODE_WRITABLE; else echo CODE_RO; fi`,
+          `if touch ${JSON.stringify(path.join(specWt.worktreePath, 'hacked-spec.md'))} 2>/dev/null; then echo SPEC_WRITABLE; else echo SPEC_RO; fi`,
+          'echo "PROJA=${PROJA_BOT_CREDENTIAL:-STRIPPED}"',
+          'echo "PROJB=${PROJB_BOT_CREDENTIAL:-STRIPPED}"',
+          'cat /tmp/probe.txt',
+        ].join(' && '),
+      });
 
-    expect(res.exitCode).toBe(0);
-    expect(res.stdout).toContain('CODE_RO');
-    expect(res.stdout).toContain('SPEC_RO');
-    expect(res.stdout).toContain('ok');
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toContain('CODE_RO');
+      expect(res.stdout).toContain('SPEC_RO');
+      expect(res.stdout).toContain('PROJA=STRIPPED');
+      expect(res.stdout).toContain('PROJB=STRIPPED');
+      expect(res.stdout).not.toContain('SECRET_A_VAL');
+      expect(res.stdout).not.toContain('SECRET_B_VAL');
+      expect(res.stdout).toContain('ok');
+    } finally {
+      if (prevA === undefined) {
+        delete process.env.PROJA_BOT_CREDENTIAL;
+      } else {
+        process.env.PROJA_BOT_CREDENTIAL = prevA;
+      }
+      if (prevB === undefined) {
+        delete process.env.PROJB_BOT_CREDENTIAL;
+      } else {
+        process.env.PROJB_BOT_CREDENTIAL = prevB;
+      }
+    }
   });
 });

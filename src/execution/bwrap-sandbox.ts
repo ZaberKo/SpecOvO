@@ -394,12 +394,20 @@ export class BwrapSandbox {
     appendMount(mounts, args, { kind: 'tmpfs', dest: '/tmp' });
 
     // Mask any unrelated project directories outside SPECOVO_HOME and remount them read-only
-    // so reads see an empty directory (`ENOENT`) and writes fail immediately with `EROFS`.
+    // so reads see an empty directory (`ENOENT`) and writes fail immediately with `EROFS`,
+    // while also collecting all configured secret env-var names across every registered project.
     const discoveredSiblingProjectRepos: string[] = [];
+    const discoveredSecretEnvVars = new Set<string>();
+    if (project.appSecretEnvVar) {
+      discoveredSecretEnvVars.add(project.appSecretEnvVar);
+    }
     try {
       for (const otherId of manager.store.listProjectIds()) {
+        const otherCfg = manager.store.readProjectConfig(otherId);
+        if (otherCfg.appSecretEnvVar) {
+          discoveredSecretEnvVars.add(otherCfg.appSecretEnvVar);
+        }
         if (otherId !== project.id) {
-          const otherCfg = manager.store.readProjectConfig(otherId);
           discoveredSiblingProjectRepos.push(otherCfg.repoPath);
         }
       }
@@ -569,6 +577,7 @@ export class BwrapSandbox {
 
     const env = buildSanitizedSandboxEnv(process.env, {
       projectAppSecretEnvVar: project.appSecretEnvVar,
+      blockedEnvVars: discoveredSecretEnvVars,
       extraEnv: options.extraEnv,
     });
 
@@ -688,8 +697,12 @@ export class BwrapSandbox {
       options.stage !== 'read_only';
 
     if (shouldEnforcePreSyncGuard) {
+      // Only untrusted external CLI / Subagent runs (`callerRole !== 'orchestrator'`) are locked
+      // against `changes/<slug>/{proposal.md,specs/**}` post-Gate-1; `Orchestrator` (`Bot`) is
+      // authorized to author and commit `changes/<slug>/` revisions while baseline living `spec/`
+      // (`OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/**`) stays locked for all.
       const postGateApprovedSha =
-        options.stage === 'post_gate_1'
+        options.stage === 'post_gate_1' && options.callerRole !== 'orchestrator'
           ? (options.task.latestApprovedSpecCommitSha ?? options.task.gate1ApprovedSpecCommitSha)
           : undefined;
       const guardOptions = {
@@ -725,6 +738,7 @@ export class BwrapSandbox {
       readonly command: string;
       readonly cwd: string;
       readonly stage: BwrapBuildOptions['stage'];
+      readonly callerRole?: BwrapExecOptions['callerRole'];
       readonly projectId: string;
       readonly changeSlug?: string;
       readonly specWorktreePath?: string;
@@ -771,6 +785,7 @@ export class BwrapSandbox {
           ...(request.codeWorktreePath ? { codeWorktreePath: request.codeWorktreePath } : {}),
         },
         stage: request.stage,
+        callerRole: request.callerRole,
         command: request.command,
         cwd: request.cwd,
         extraEnv: request.env,

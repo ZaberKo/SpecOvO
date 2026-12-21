@@ -734,6 +734,7 @@ export class ThreadOrchestratorManager {
           return {
             projectId: projectConfig.id,
             stage: active?.currentSandboxStage ?? 'pre_gate_1',
+            callerRole: 'orchestrator',
             cwd: active?.currentSpecWorktreePath ?? projectConfig.repoPath,
             changeSlug: active?.currentChangeSlug,
             specWorktreePath: active?.currentSpecWorktreePath,
@@ -1118,37 +1119,39 @@ export class ThreadOrchestratorManager {
         {
           models: () => this.getModels(),
           registry,
-          env: ({ cwd }) => {
-            const active = sessionBox.ref;
-            const readableRoots = [
-              projectConfig.repoPath,
-              workflowSkillsDir,
-              active?.currentSpecWorktreePath,
-              active?.currentCodeWorktreePath,
-              '/tmp',
-            ].filter((p): p is string => Boolean(p));
-            const writableRoots =
-              active && !active.currentTurnSenderIsAuthorized
-                ? []
-                : active?.currentSandboxStage === 'post_gate_2_sync'
-                  ? [active.currentSpecWorktreePath, active.currentCodeWorktreePath].filter(
-                      (p): p is string => Boolean(p),
-                    )
-                  : [active?.currentSpecWorktreePath].filter((p): p is string => Boolean(p));
+          env: ({ cwd }) =>
+            new SandboxedDurableExecutionEnv(() => {
+              const active = sessionBox.ref;
+              const readableRoots = [
+                projectConfig.repoPath,
+                workflowSkillsDir,
+                active?.currentSpecWorktreePath,
+                active?.currentCodeWorktreePath,
+                '/tmp',
+              ].filter((p): p is string => Boolean(p));
+              const writableRoots =
+                active && !active.currentTurnSenderIsAuthorized
+                  ? []
+                  : active?.currentSandboxStage === 'post_gate_2_sync'
+                    ? [active.currentSpecWorktreePath, active.currentCodeWorktreePath].filter(
+                        (p): p is string => Boolean(p),
+                      )
+                    : [active?.currentSpecWorktreePath].filter((p): p is string => Boolean(p));
 
-            return new SandboxedDurableExecutionEnv({
-              envId: `orchestrator:${projectConfig.id}:${threadId}`,
-              cwd: cwd ?? active?.currentSpecWorktreePath ?? projectConfig.repoPath,
-              projectId: projectConfig.id,
-              stage: active?.currentSandboxStage ?? 'pre_gate_1',
-              changeSlug: active?.currentChangeSlug,
-              readableRoots,
-              writableRoots,
-              specWorktreePath: active?.currentSpecWorktreePath,
-              codeWorktreePath: active?.currentCodeWorktreePath,
-              bashExecutor: this.options.bashExecutor,
-            });
-          },
+              return {
+                envId: `orchestrator:${projectConfig.id}:${threadId}`,
+                cwd: active?.currentSpecWorktreePath ?? cwd ?? projectConfig.repoPath,
+                projectId: projectConfig.id,
+                stage: active?.currentSandboxStage ?? 'pre_gate_1',
+                callerRole: 'orchestrator',
+                changeSlug: active?.currentChangeSlug,
+                readableRoots,
+                writableRoots,
+                specWorktreePath: active?.currentSpecWorktreePath,
+                codeWorktreePath: active?.currentCodeWorktreePath,
+                bashExecutor: this.options.bashExecutor,
+              };
+            }),
         },
         BACKGROUND_CONTEXT,
       );
@@ -1266,24 +1269,19 @@ export class ThreadOrchestratorManager {
           : 'pre_gate_1');
     session.currentSandboxStage = resolvedSandboxStage;
 
-    // Before Orchestrator executes any turn in `post_gate_1`, scrub any unauthorized
-    // dirty or committed Spec edits forged by an external CLI so `commitBotSpecRevisionIfDirty`
-    // can never sweep rogue Coder edits into an Orchestrator-authored Spec revision commit.
+    // Before Orchestrator executes a post_gate_1 turn, verify and scrub only baseline living
+    // `spec/` paths (`OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/**`) without
+    // passing `approvedGate1CommitSha`—preserving Orchestrator's own uncommitted `grill.md` and
+    // `changes/<slug>/` drafts across multi-turn mid-run clarifications (while external CLIs are
+    // scrubbed against `approvedGate1CommitSha` immediately upon CLI completion).
     if (
       resolvedSandboxStage === 'post_gate_1' &&
       session.currentSpecWorktreePath &&
-      session.currentChangeSlug &&
       (await isGitRepository(session.currentSpecWorktreePath))
     ) {
       await checkPreSyncSpecImmutability({
         specWorktreePath: session.currentSpecWorktreePath,
         baseBranch: projectConfig.baseBranch,
-        ...(session.currentApprovedSpecCommitSha
-          ? {
-              approvedGate1CommitSha: session.currentApprovedSpecCommitSha,
-              slug: session.currentChangeSlug,
-            }
-          : {}),
         restoreOnViolation: true,
       });
     }
@@ -1601,6 +1599,28 @@ export class ThreadOrchestratorManager {
       session.turnRecordedCommentResolutions.size > 0
         ? Object.fromEntries(session.turnRecordedCommentResolutions.entries())
         : undefined;
+
+    if (
+      resolvedSandboxStage === 'post_gate_1' &&
+      session.currentSpecWorktreePath &&
+      session.currentChangeSlug &&
+      (await isGitRepository(session.currentSpecWorktreePath))
+    ) {
+      await checkPreSyncSpecImmutability({
+        specWorktreePath: session.currentSpecWorktreePath,
+        baseBranch: projectConfig.baseBranch,
+        restoreOnViolation: true,
+      });
+      const postTurnHead = (await getRefSha(session.currentSpecWorktreePath, 'HEAD')) ?? undefined;
+      if (postTurnHead && postTurnHead !== session.currentApprovedSpecCommitSha) {
+        session.currentApprovedSpecCommitSha = postTurnHead;
+        await this.approvedSpecCommitRecorder?.({
+          projectId: projectConfig.id,
+          changeSlug: session.currentChangeSlug,
+          commitSha: postTurnHead,
+        });
+      }
+    }
 
     this.armIdleHibernationTimer(session);
 

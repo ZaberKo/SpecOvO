@@ -160,6 +160,7 @@ export interface ProjectAgentConfig {
   readonly repoPath: string;
   readonly baseBranch: string;
   readonly initialized: boolean;
+  readonly appSecretEnvVar?: string;
   readonly maintainers: readonly string[];
   readonly members?: readonly string[];
   readonly defaults?: ProjectSlotDefaults;
@@ -276,6 +277,7 @@ export interface SandboxedBashRequest {
   readonly command: string;
   readonly cwd: string;
   readonly stage: SandboxCeilingStage;
+  readonly callerRole?: 'orchestrator' | 'subagent_cli';
   readonly projectId: string;
   readonly changeSlug?: string;
   readonly specWorktreePath?: string;

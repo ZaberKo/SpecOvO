@@ -693,7 +693,9 @@ export async function runSpecSyncInWorktree(options: SpecSyncOptions): Promise<S
     hasTasksMd = false;
   }
 
-  if (!hasTasksMd && declaredSet.size > 0) {
+  const isTasklessBaselineBootstrap =
+    slug === 'initialize-baseline-spec' && !requireAllTasksChecked;
+  if (!hasTasksMd && declaredSet.size > 0 && !isTasklessBaselineBootstrap) {
     throw new ExecutionError(
       'SPEC_SYNC_INVALID',
       `Change "${slug}" modifies capabilities (${[...declaredSet].join(', ')}) without a tasks.md checklist.`,

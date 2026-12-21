@@ -1645,6 +1645,10 @@ export class GateWorkflowEngine {
       feedback: c.combinedFeedback,
       sourceMatches: c.sourceMatches,
     }));
+    const hasSpecGit = await isGitRepository(request.specWorktreePath);
+    const preRevisionHead = hasSpecGit
+      ? await getRefSha(request.specWorktreePath, 'HEAD')
+      : null;
     const result = await this.revisionAuthor.reviseChangePackage({
       project: request.project,
       task: request.task,
@@ -1667,20 +1671,39 @@ export class GateWorkflowEngine {
         violatedPaths: guard.violatedPaths,
       });
     }
-    const touchedPaths = await commitChangePackage(
-      request.specWorktreePath,
-      request.task.slug,
-      `Revise change package ${request.task.slug} for review round ${request.nextRound}`,
+    const touchedSet = new Set(
+      await commitChangePackage(
+        request.specWorktreePath,
+        request.task.slug,
+        `Revise change package ${request.task.slug} for review round ${request.nextRound}`,
+      ),
     );
-    if (request.reason === 'gate2_request_changes' && (await isGitRepository(request.specWorktreePath))) {
-      const latestSha = await getRefSha(request.specWorktreePath, 'HEAD');
-      if (latestSha) {
-        this.store.updateTaskState(request.project.id, request.task.slug, (current) => ({
-          ...current,
-          latestApprovedSpecCommitSha: latestSha,
-          updatedAt: this.nowFn().toISOString(),
-        }));
+    const postRevisionHead = hasSpecGit
+      ? await getRefSha(request.specWorktreePath, 'HEAD')
+      : null;
+    if (preRevisionHead && postRevisionHead && preRevisionHead !== postRevisionHead) {
+      const changePrefix = `changes/${request.task.slug}/`;
+      const diffRes = await runGit(
+        request.specWorktreePath,
+        ['diff', '--name-only', preRevisionHead, postRevisionHead, '--', `changes/${request.task.slug}`],
+        { allowFailure: true },
+      );
+      if (diffRes.exitCode === 0) {
+        for (const rawLine of diffRes.stdout.split(/\r?\n/)) {
+          const trimmed = rawLine.trim();
+          if (trimmed.startsWith(changePrefix)) {
+            touchedSet.add(trimmed.slice(changePrefix.length));
+          }
+        }
       }
+    }
+    const touchedPaths = [...touchedSet].sort();
+    if (request.reason === 'gate2_request_changes' && postRevisionHead) {
+      this.store.updateTaskState(request.project.id, request.task.slug, (current) => ({
+        ...current,
+        latestApprovedSpecCommitSha: postRevisionHead,
+        updatedAt: this.nowFn().toISOString(),
+      }));
     }
 
     const resolutionById = new Map<string, string>();
@@ -1877,9 +1900,24 @@ export class GateWorkflowEngine {
       return;
     }
     if (task.approvalState.gate1?.status === 'approved' && task.codeWorktreePath) {
+      let latestSpecSha: string | undefined;
+      if (task.specWorktreePath && (await isGitRepository(task.specWorktreePath))) {
+        await checkPreSyncSpecImmutability({
+          specWorktreePath: task.specWorktreePath,
+          baseBranch: project.baseBranch,
+          restoreOnViolation: true,
+        });
+        await commitChangePackage(
+          task.specWorktreePath,
+          slug,
+          `plan(${slug}): commit pre-retry Spec clarification`,
+        );
+        latestSpecSha = (await getRefSha(task.specWorktreePath, 'HEAD')) ?? undefined;
+      }
       this.store.updateTaskState(projectId, slug, (current) => ({
         ...current,
         stage: 'coding',
+        ...(latestSpecSha ? { latestApprovedSpecCommitSha: latestSpecSha } : {}),
         updatedAt: this.nowFn().toISOString(),
       }));
       await this.updateProgressCard(projectId, slug, {

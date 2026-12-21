@@ -213,14 +213,9 @@ export function buildBaselineChangeFiles(
   }
 
   const proposalMarkdown = `${proposalParts.join('\n').trimEnd()}\n`;
-  const tasksMarkdown =
-    capabilityKeys.length > 0
-      ? `- [x] 1.1 Capture baseline capability specifications (${capabilityKeys.join(', ')})\n`
-      : undefined;
 
   return {
     proposalMarkdown,
-    ...(tasksMarkdown !== undefined ? { tasksMarkdown } : {}),
     deltaSpecs,
   };
 }

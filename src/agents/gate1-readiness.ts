@@ -84,7 +84,7 @@ export function hasUnresolvedOpenFrontier(grillMarkdown: string): boolean {
     if (!cleaned) {
       continue;
     }
-    if (/^(?:\(?\s*(?:none|empty|converged|n\/a|0)\s*\)?\.?)$/i.test(cleaned)) {
+    if (/^(?:\(?\s*(?:none|empty|converged|n\/a|0)\b.*)$/i.test(cleaned)) {
       continue;
     }
     if (/^-x-|^\s*\[[xX]\]/.test(rawLine.trim())) {
@@ -324,18 +324,22 @@ export async function inspectGate1PackageReadiness(
   }
 
   const tasksMarkdown = await readTextIfPresent(path.join(changeDir, 'tasks.md'));
-  const checklistMatches = tasksMarkdown?.match(/^-\s*\[[ xX]\]\s+.+$/gm) ?? [];
-  if (checklistMatches.length === 0) {
-    return {
-      ready: false,
-      reason: `Code-bearing change package changes/${safeSlug}/tasks.md is missing or has zero "- [ ]" checklist items.`,
-      hasOpenGrillFrontier: false,
-      grillAtRoot,
-      proposalDigest,
-      declaredCapabilities: parsedCaps.paths,
-      actualSpecFiles,
-      isZeroCapabilityGlobalUpdate: false,
-    };
+  const isTasklessBaselineBootstrap =
+    tasksMarkdown === undefined && safeSlug === 'initialize-baseline-spec' && hasGlobalUpdates;
+  if (!isTasklessBaselineBootstrap) {
+    const checklistMatches = tasksMarkdown?.match(/^-\s*\[[ xX]\]\s+.+$/gm) ?? [];
+    if (checklistMatches.length === 0) {
+      return {
+        ready: false,
+        reason: `Code-bearing change package changes/${safeSlug}/tasks.md is missing or has zero "- [ ]" checklist items.`,
+        hasOpenGrillFrontier: false,
+        grillAtRoot,
+        proposalDigest,
+        declaredCapabilities: parsedCaps.paths,
+        actualSpecFiles,
+        isZeroCapabilityGlobalUpdate: false,
+      };
+    }
   }
 
   return {

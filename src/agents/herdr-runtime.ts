@@ -9,8 +9,10 @@ import {
   BwrapSandbox,
   resolveShortTaskRuntimeSocketDir,
 } from '../execution/bwrap-sandbox.js';
+import { buildSanitizedSandboxEnv } from '../execution/security.js';
 import type { ExecutionProjectConfig, ExecutionTaskState } from '../execution/types.js';
 import { emitCuratedSkills } from '../storage/curated-skills.js';
+import { SpecovoStore } from '../storage/store.js';
 import { buildHerdrCliLaunchSpec, type HerdrCliLaunchSpec } from './slots.js';
 import {
   AgentRuntimeError,
@@ -346,6 +348,25 @@ export class TaskHerdrSessionController {
     };
   }
 
+  private collectBlockedSecretEnvVars(): Set<string> {
+    const blocked = new Set<string>();
+    if (this.project.appSecretEnvVar) {
+      blocked.add(this.project.appSecretEnvVar);
+    }
+    try {
+      const store = new SpecovoStore({ homeDir: this.specovoHome });
+      for (const projectId of store.listProjectIds()) {
+        const cfg = store.readProjectConfig(projectId);
+        if (cfg.appSecretEnvVar) {
+          blocked.add(cfg.appSecretEnvVar);
+        }
+      }
+    } catch {
+      // Optional SPECOVO_HOME store lookup when standalone unit fixtures omit project.jsonc.
+    }
+    return blocked;
+  }
+
   private buildExecEnv(extraEnv?: Readonly<Record<string, string>>): NodeJS.ProcessEnv {
     const herdrDir = path.dirname(this.herdrBinary);
     const currentPath = this.baseEnv.PATH ?? process.env.PATH ?? '/usr/bin:/bin';
@@ -353,12 +374,15 @@ export class TaskHerdrSessionController {
     if (!pathEntries.includes(herdrDir)) {
       pathEntries.unshift(herdrDir);
     }
-    return {
-      ...this.baseEnv,
-      PATH: pathEntries.join(path.delimiter),
-      ...this.getClientEnv(),
-      ...(extraEnv ?? {}),
-    };
+    return buildSanitizedSandboxEnv(this.baseEnv, {
+      projectAppSecretEnvVar: this.project.appSecretEnvVar,
+      blockedEnvVars: this.collectBlockedSecretEnvVars(),
+      extraEnv: {
+        PATH: pathEntries.join(path.delimiter),
+        ...this.getClientEnv(),
+        ...(extraEnv ?? {}),
+      },
+    });
   }
 
   private async runHerdrCommand(
@@ -501,6 +525,7 @@ export class TaskHerdrSessionController {
         id: this.project.id,
         repoPath: this.project.repoPath,
         baseBranch: this.project.baseBranch,
+        ...(this.project.appSecretEnvVar ? { appSecretEnvVar: this.project.appSecretEnvVar } : {}),
         maintainers: this.project.maintainers,
         ...(this.project.members ? { members: this.project.members } : {}),
         initialized: this.project.initialized,

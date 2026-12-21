@@ -39,6 +39,7 @@ export interface SandboxedEnvPolicy {
   readonly cwd: string;
   readonly projectId: string;
   readonly stage: SandboxCeilingStage;
+  readonly callerRole?: 'orchestrator' | 'subagent_cli';
   readonly changeSlug?: string;
   readonly readableRoots: readonly string[];
   readonly writableRoots: readonly string[];
@@ -103,15 +104,30 @@ function violatesPreSyncBaselineSpecLock(
  */
 export class SandboxedDurableExecutionEnv implements ExecutionEnv {
   public readonly id: string;
-  public cwd: string;
+  private customCwd?: string;
   private readonly delegate: NodeExecutionEnv;
-  private readonly policy: SandboxedEnvPolicy;
+  private readonly policySource: SandboxedEnvPolicy | (() => SandboxedEnvPolicy);
 
-  public constructor(policy: SandboxedEnvPolicy) {
-    this.id = policy.envId;
-    this.cwd = path.resolve(policy.cwd);
-    this.policy = policy;
-    this.delegate = new NodeExecutionEnv({ cwd: this.cwd });
+  public constructor(policy: SandboxedEnvPolicy | (() => SandboxedEnvPolicy)) {
+    const initial = typeof policy === 'function' ? policy() : policy;
+    this.id = initial.envId;
+    this.policySource = policy;
+    this.delegate = new NodeExecutionEnv({ cwd: path.resolve(initial.cwd) });
+  }
+
+  private get policy(): SandboxedEnvPolicy {
+    return typeof this.policySource === 'function' ? this.policySource() : this.policySource;
+  }
+
+  public get cwd(): string {
+    if (typeof this.policySource === 'function') {
+      return path.resolve(this.policySource().cwd);
+    }
+    return this.customCwd ?? path.resolve(this.policySource.cwd);
+  }
+
+  public set cwd(next: string) {
+    this.customCwd = path.resolve(next);
   }
 
   private resolveTarget(inputPath: string): string {
@@ -204,6 +220,7 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         command: commandString,
         cwd: effectiveCwd,
         stage: this.policy.stage,
+        callerRole: this.policy.callerRole,
         projectId: this.policy.projectId,
         changeSlug: this.policy.changeSlug,
         specWorktreePath: this.policy.specWorktreePath,
@@ -578,6 +595,7 @@ export interface UnifiedBwrapBashToolOptions {
   readonly getExecutionTarget: () => {
     readonly projectId: string;
     readonly stage: SandboxCeilingStage;
+    readonly callerRole?: 'orchestrator' | 'subagent_cli';
     readonly cwd: string;
     readonly changeSlug?: string;
     readonly specWorktreePath?: string;
@@ -606,6 +624,7 @@ export function createUnifiedBwrapBashTool(
         command: args.command,
         cwd: target.cwd,
         stage: target.stage,
+        callerRole: target.callerRole,
         projectId: target.projectId,
         changeSlug: target.changeSlug,
         specWorktreePath: target.specWorktreePath,
