@@ -1367,15 +1367,17 @@ export async function startSpecApplySubagent(
       );
     }
     const runCtx = withAbortSignal(abortController.signal, BACKGROUND_CONTEXT);
+    const activeChangeRelDir =
+      options.archivedChangeRelativePath ?? `changes/${options.taskState.slug}`;
     const kickoffPrompt = [
       `Supervise spec-apply for approved change \`${options.taskState.slug}\` (max rework rounds: ${maxReworkRounds}).`,
-      `- Spec worktree: \`${options.specWorktreePath}\` (changes/\`${options.taskState.slug}\`/tasks.md)`,
+      `- Spec worktree: \`${options.specWorktreePath}\` (\`${activeChangeRelDir}/tasks.md\`)`,
       `- Code worktree: \`${options.codeWorktreePath}\``,
       `- Coder preset: \`${slots.coder.presetKey}\` (${slots.coder.preset.engine})`,
       `- Reviewer preset: \`${slots.reviewer.presetKey}\` (${slots.reviewer.preset.engine}) — MUST launch in a fresh blank Herdr session every verification round.`,
       ...(options.gate2BugfixRemark
         ? [
-            `- Gate-2 revision feedback (re-read active Spec delta in changes/${options.taskState.slug}/ before editing code): ${options.gate2BugfixRemark}`,
+            `- Gate-2 revision feedback (re-read active Spec delta in ${activeChangeRelDir}/ before editing code): ${options.gate2BugfixRemark}`,
           ]
         : []),
       ...(options.retryGuidance
