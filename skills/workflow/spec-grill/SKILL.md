@@ -57,7 +57,7 @@ Upon asking the first question and after EVERY user answer, write the updated in
 
 1. `## Seed Intent` (1 to 2 sentences capturing the goal)
 2. `## Settled Decisions` (append **only user-confirmed decisions** — never sneak unasked assumptions here; update an entry if the user pivots; prefix decisions that initialize or amend `OVERVIEW.md` or `CONSTITUTION.md` with `[GLOBAL]`)
-3. `## Open Frontier` (remaining open decision branches — remove items as answered)
+3. `## Open Frontier` (remaining open decision branches — remove items as answered; leave empty or write `- None (converged).` once converged)
 
 ## Completion Criterion
 

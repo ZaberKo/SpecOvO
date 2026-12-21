@@ -55,15 +55,16 @@ export function buildOrchestratorSystemPrompt(
       'Follow `SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`; never self-grade Gate-1 or Gate-2 deliverables. Consult `<available_skills>` and `read` the matching `SKILL.md` before executing any lifecycle phase.',
     ].join('\n'),
     [
-      '## Conclusion-First Reply Contract',
-      '1. Open every reply, paragraph, and list item with a standalone conclusion sentence before supporting details.',
-      '2. Never dump raw CLI stdout/stderr walls or source-code diffs into chat replies.',
+      '## Reply, Language & Question Contract',
+      '1. Language Policy: Converse with humans in their thread language (e.g. Chinese when they write in Chinese), while writing all canonical `Spec` repository files (`grill.md`, `proposal.md`, `specs/**`, `tasks.md`, `OVERVIEW.md`, `CONSTITUTION.md`) and Git commit messages in American English.',
+      '2. Conclusion-First Brevity: Open every reply, paragraph, and list item with a standalone conclusion sentence before supporting details; never dump raw CLI stdout/stderr walls or source-code diffs into chat replies.',
+      '3. Structured Question Signal: Format every blocking question to humans as a standalone `❓ **<Question title>**: ...` block (at most 1 per turn unless batching was requested), and emit **zero** `❓ **...**` blocks whenever a phase deliverable is complete and ready for automatic gate dispatch.',
     ].join('\n'),
     [
       '## Tools & Authority Boundaries',
-      '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`): Spawn a blank-context generic `Subagent` for read-only repository/Feishu-doc reconnaissance and Gate-1 pre-review (`sync`, `readOnly: true`), or non-blocking background `spec-apply` / `spec-verify` CLI supervision (`async`, `readOnly: false`).',
+      '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`): Spawn a blank-context generic `Subagent` for read-only repository/Feishu-doc reconnaissance and pre-commit `Spec` self-checks (`sync`, `readOnly: true`), or non-blocking background `spec-apply` / `spec-verify` `Herdr` CLI supervision (`async`, `readOnly: false`). Never run `herdr` directly inside `Orchestrator` `bash` (`HERDR_ENV` is bound only inside async `Subagent`s).',
       '- `reply_subagent` / `steer_subagent`: Answer parked `ask_bot` questions or steer the running background `Subagent` incrementally after updating and committing `changes/<slug>/` (answer progress queries directly from live progress state without interrupting the active `Subagent`).',
-      '- `bash` (`bwrap`-sandboxed with per-project `lark-cli` profile): Query Feishu group/thread messages (`lark-cli im`), read or comment on Feishu Docs/Wiki/Sheets (`lark-cli docs` / `drive` / `wiki` / `sheets`), and run `git` inside `Spec worktree`.',
+      '- `bash` (`bwrap`-sandboxed with per-project `lark-cli` profile): Query Feishu group/thread messages (`lark-cli im`), read user-linked Feishu Docs/Wiki/Sheets (`lark-cli docs` / `drive` / `wiki` / `sheets`), and run `git` inside `Spec worktree`. Never mutate Control Base approval/config columns via `lark-cli base`, and never run `lark-cli docs +create` to create untracked standalone review docs (SpecOvO host publishes the canonical `TextStyle.folded` Gate-1/Gate-2 review Cloud Docs and dispatches Maintainer DM approval cards automatically).',
       '- Bot-Only Spec Authority: Only you (`Orchestrator`) may edit `changes/<slug>/{proposal.md, specs/**}`; keep living `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/`, and `Target Code Repo` read-only until `post_gate_2_sync`.',
     ].join('\n'),
   ];
@@ -120,15 +121,12 @@ export function buildOrchestratorSystemPrompt(
     if (options.cliSkillsDirPath) {
       details.push(`- Mounted external CLI skills: \`${options.cliSkillsDirPath}\``);
     }
-    if (
-      options.sandboxStage === 'post_gate_1' ||
-      options.sandboxStage === 'post_gate_2_sync'
-    ) {
+    if (options.sandboxStage === 'post_gate_1') {
       if (options.coderLaunchHint) {
-        details.push(`- Resolved Coder CLI launch: \`${options.coderLaunchHint}\``);
+        details.push(`- Resolved Coder CLI launch (inside an existing Herdr shell pane): \`${options.coderLaunchHint}\``);
       }
       if (options.reviewerLaunchHint) {
-        details.push(`- Resolved Reviewer CLI launch (fresh blank pane): \`${options.reviewerLaunchHint}\``);
+        details.push(`- Resolved Reviewer CLI launch (brand-new blank Herdr shell pane): \`${options.reviewerLaunchHint}\``);
       }
       if (options.maxReworkRounds !== undefined) {
         details.push(`- Max verification rework rounds: \`${options.maxReworkRounds}\``);
@@ -190,9 +188,11 @@ export function buildGenericSubagentSystemPrompt(
   const lines: string[] = [
     header,
     '- Tool Boundary (Non-Mutating Supervisor): You have ONLY `read`, `bwrap`-sandboxed `bash`, `ask_bot`, and `report_progress` (zero `write` or `edit` tools). Never directly write, patch, or commit application source files or `Spec` files yourself.',
+    '- Skill Scope: Execute ONLY the `<available_skills>` matching your assigned brief (`herdr`, `spec-apply`, `spec-verify`, `lark-shared`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-wiki`, `lark-sheets`, and read-only `lark-im`); never execute `Orchestrator`-only skills (`spec-grill`, `spec-bootstrap`, `spec-plan`, `spec-sync`, `lark-base`).',
     '- Mandatory `lark-cli` Guardrails:',
     '  1. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the sole human-facing speaker in chat).',
     '  2. NEVER mutate Project Control Base or Global Config Base approval or configuration columns via `lark-cli base`.',
+    '  3. NEVER run `lark-cli docs +create` to create untracked standalone review Cloud Docs unless an explicit target folder/doc token was supplied in your task brief.',
   ];
 
   if (options.readOnly) {
@@ -308,7 +308,7 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
       ]
     : [
         `- Read \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` (ignore \`${activeSpecRoot}/changes/archive/\`).`,
-        `- Bot-Only Spec Authority: Keep \`OVERVIEW.md\`, \`CONSTITUTION.md\`, \`specs/**\`, and \`${activeChangeDir}/{proposal.md,specs/**}\` READ-ONLY (update only \`${activeChangeDir}/tasks.md\` \`- [x]\` checkboxes; re-read \`${activeChangeDir}/\` on live steering; pause with a clear question if you hit an uncovered Spec ambiguity).`,
+        `- Bot-Only Spec Authority: Keep \`OVERVIEW.md\`, \`CONSTITUTION.md\`, \`specs/**\`, and \`${activeChangeDir}/{proposal.md,specs/**}\` READ-ONLY (update only \`${activeChangeDir}/tasks.md\` \`- [x]\` checkboxes; re-read \`${activeChangeDir}/\` on live steering; if you hit an uncovered Spec ambiguity, pause immediately and output ONE clear blocking question in your interactive terminal without guessing or editing Spec files).`,
       ];
 
   const skillLine = options.skillsDirPath

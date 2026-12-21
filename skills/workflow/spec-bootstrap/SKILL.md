@@ -58,7 +58,7 @@ Inspect the `Target Code Repo` silently first using `read`, `bash`, and read-onl
    - `## Seed Intent`
    - `## Repository Census`
    - `## Settled Decisions` (append **only `Maintainer`-confirmed decisions**, prefixing `OVERVIEW.md` / `CONSTITUTION.md` rules with `[GLOBAL]`)
-   - `## Open Frontier` (remove items as answered)
+   - `## Open Frontier` (remove items as answered; leave empty or write `- None (converged).` once converged)
 
 Once `## Open Frontier` is empty, stage `grill.md` and create **one clean English phase-end Git commit** in the `Spec worktree`, present a concise recap of settled baseline decisions in the user's conversation language, and ask the `Maintainer` to confirm compiling the Gate-1 baseline package (or proceed immediately when just confirmed).
 
@@ -75,11 +75,11 @@ Once confirmed, compile 100% of the settled baseline under `changes/initialize-b
 3. **`specs/<domain>/<capability>.md` (1:1 Match with `Affected Capabilities`)**:
    - Extract each approved capability from real code and tests (spawning read-only `spawn_subagent` with `mode: "sync"`, `readOnly: true` per domain on large repos) with `## Purpose & Scope`, optional `## Concepts & State`, `## Requirements & Scenarios` (`### <Requirement Name>` with `SHALL`/`MUST` rules and observable `WHEN ... -> THEN ...` normal and error scenarios, tagging unconfirmed inferred defaults with `[AI-Assumption]: ...`), and optional `## UX & Taste Constraints`.
 4. **Omit `tasks.md`**: Baseline capture makes zero application code edits, so omit `tasks.md` so `Maintainer` Gate-1 approval routes straight to [../spec-sync/SKILL.md](../spec-sync/SKILL.md) and unlocks `initialized=true`.
-5. **Fresh-Context Gate-1 Pre-Review & Folded Review Cloud Doc**:
-   - Spawn a fresh-context `Subagent` via `spawn_subagent` (`mode: "sync"`, `readOnly: true`) to independently audit `changes/initialize-baseline-spec/`, grade the risk tier (`green`/`yellow`/`red` with explicit `🟡` checklist items for `## Global Updates` and every `[AI-Assumption]` clause), and create/update the single-page folded Gate-1 review Cloud Doc via `lark-cli docs` (`<callout>` summary + L2/L3 risk-asymmetric folded headings).
+5. **Blank-Context Gate-1 Pre-Check (Zero Untracked Cloud Docs)**:
+   - Optionally spawn a blank-context read-only `Subagent` via `spawn_subagent` (`mode: "sync"`, `readOnly: true`, `label: "gate1-precheck"`) to verify 1:1 `Affected Capabilities` <-> `specs/**` alignment, observable `WHEN ... -> THEN ...` coverage, and explicit `[AI-Assumption]` tagging before committing. Never run `lark-cli docs +create` to create untracked standalone review Cloud Docs (SpecOvO host automatically runs independent Gate-1 pre-review, publishes the canonical 3-layer `TextStyle.folded` Gate-1 review Cloud Doc, and dispatches `Maintainer` DM approval cards).
 
 ## Completion Criterion
 
 1. Verify `Affected Capabilities` matches `changes/initialize-baseline-spec/specs/**` 1:1, `tasks.md` is omitted, and `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `Target Code Repo` remain untouched.
 2. Stage `changes/initialize-baseline-spec/` (and the moved `grill.md`) and create **one clean English phase-end Git commit** (`plan(initialize-baseline-spec): draft baseline spec package`).
-3. Reply concisely in the user's conversation language summarizing the baseline package, risk tier, and Gate-1 review Cloud Doc link with **zero open questions** so SpecOvO's host post-turn readiness inspection automatically dispatches `Maintainer` Gate-1 DM approval cards.
+3. Reply concisely in the user's conversation language summarizing the baseline capability map, key `## Global Updates`, and any `[AI-Assumption]` items with **zero `❓ **...**` question blocks** so SpecOvO's post-turn disk readiness check automatically publishes the Gate-1 review Cloud Doc and dispatches `Maintainer` DM approval cards.

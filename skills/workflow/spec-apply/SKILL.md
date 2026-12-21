@@ -17,12 +17,11 @@ Deliver an approved `changes/<change-slug>/` package inside the isolated `Code w
 When Maintainer Gate-1 approval (or a rework dispatch from `spec-verify` / Gate-2 `[ Request Changes ]`) wakes `Orchestrator`:
 
 1. **Zero-Code Shortcut Check**: Read `changes/<change-slug>/proposal.md` and check for `tasks.md`. If `tasks.md` is legitimately omitted (zero-code `Global Updates` or `initialize-baseline-spec`), proceed directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
-2. **Spawn Async Generic `Subagent`**: Call `spawn_subagent` (`mode: "async"`, `readOnly: false`) with a concise brief containing:
-   - Absolute paths to `Code worktree`, `Spec worktree` (`OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/`), and `SPECOVO_PROOF_ARTIFACTS_DIR`.
-   - The configured `Coder` CLI command and active `SPECOVO_HOME/skills/cli/` directory.
-   - Rework context (if this is a rework round, include exact run-proven `Must Fix` findings and any newly committed `changes/<change-slug>/` revisions).
-   - Explicit instructions to follow `workflow/spec-apply/SKILL.md` and `workflow/herdr/SKILL.md`, obey all `Subagent` guardrails, and return a concise completion summary once coding finishes.
-3. **End Turn Immediately**: Reply briefly (or update status cleanly) and stop calling tools so the thread stays non-blocking while the background `Subagent` runs.
+2. **Spawn Async Generic `Subagent`**: Call `spawn_subagent` (`mode: "async"`, `readOnly: false`, `label: "spec-apply"`) with a concise brief containing:
+   - Absolute paths to `Code worktree`, `Spec worktree` (`OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/`), `SPECOVO_PROOF_ARTIFACTS_DIR`, and `SPECOVO_HOME/skills/cli/`.
+   - The resolved `Herdr` `Coder` CLI launch command from `Active Thread Workspace` (plus exact run-proven `Must Fix` findings or Gate-2 rework feedback if this is an incremental rework round).
+   - Explicit instructions to use `Herdr` (`workflow/herdr/SKILL.md` and `workflow/spec-apply/SKILL.md`), obey all `Subagent` guardrails, and return a concise completion summary once coding finishes.
+3. **End Turn Immediately**: Reply briefly with **zero `❓ **...**` question blocks** and stop calling tools so the thread stays non-blocking while the background `Subagent` runs.
 4. **Live Mid-Run Handling**:
    - **Progress queries**: Answer users immediately from centralized progress state without interrupting the active `Subagent`.
    - **Parked `ask_bot` questions**: Answer directly from the active `Spec` if settled, or ask the requester/`Maintainer` in-thread first; if the answer introduces or alters a `Spec` rule, update and commit `changes/<change-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) first, then call **`reply_subagent`**.
@@ -44,9 +43,11 @@ When running as the background generic `Subagent` spawned by `Orchestrator`:
 Read `workflow/herdr/SKILL.md` for exact `herdr` subcommand flags (`HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are pre-bound inside `bash`):
 
 1. **Report Stage Entry**: Call **`report_progress`** (`stage: "coding"`, concise milestone summary).
-2. **Launch & Monitor `Coder` in Task-Scoped `Herdr`**:
-   - Start (or reuse during rework) the interactive `Coder` CLI inside `Code worktree` via native `herdr` CLI commands in `bash`, instructing `Coder` to read `OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/{proposal.md, specs/**, tasks.md}`, and relevant `skills/cli/` guides (`fix-root-causes-and-clean`, `tdd` strictly for localized bug fixes/tweaks on mature harnesses, `create-verification-skill` / `maintain-verification-skill` when surfaces change), implement tasks in cohesive verified checkpoint commits paired with `tasks.md` `- [x]` updates, and leave `git status` clean.
-   - Monitor `Coder` across `working` / `blocked` / `idle` / `done` states using native `herdr` wait and read commands in `bash`, pushing concise silent updates via **`report_progress`** at meaningful milestones.
+2. **Launch & Monitor `Coder` in Task-Scoped `Herdr` (`3-Step Pane -> Start -> Prompt Flow`)**:
+   - **Step A — Ensure an Available Shell Pane**: `herdr agent start` requires an existing available shell pane (`herdr agent list` to check if `coder` is already live during rework; otherwise `herdr workspace create --name coder-ws --cwd "<codeWorktree>" --no-focus` and read `pane_id` from the JSON output).
+   - **Step B — Start `Coder` Agent**: Run the resolved `herdr agent start coder --kind <engine> --pane <pane_id> -- <cliArgs>` command.
+   - **Step C — Deliver Task Prompt & Monitor**: Send the coding brief via `herdr agent prompt coder "<prompt>" --wait --timeout 300000` (instructing `Coder` to read `OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/{proposal.md, specs/**, tasks.md}`, and mounted `skills/cli/` guides — `fix-root-causes-and-clean`, `tdd` strictly for localized bug fixes/tweaks on mature harnesses, `create-verification-skill` / `maintain-verification-skill` when surfaces change — commit cohesive verified checkpoints paired with `tasks.md` `- [x]` updates, list any coding-time defaults under `Implicit Decisions:`, and leave `git status` clean).
+   - Inspect state and output via `herdr agent get coder` and `herdr agent read coder --source recent-unwrapped --lines 160` across `working` / `blocked` / `idle` / `done` transitions, pushing concise silent milestones via **`report_progress`**.
 3. **Relay Out-of-Spec Ambiguities (`ask_bot`)**:
    - When `Coder` blocks on a genuine business ambiguity or undocumented local prerequisite not answered by the active `Spec`, inspect pane output via `herdr` and call **`ask_bot`** with the exact question and concise context.
    - `ask_bot` parks your turn while `Coder` stays alive in `Herdr`. Once `Orchestrator` resumes you via `reply_subagent`, send the answer directly into the live `Coder` pane via `herdr`.

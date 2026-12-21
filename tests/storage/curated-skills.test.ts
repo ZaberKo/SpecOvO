@@ -353,4 +353,53 @@ exit 1
     });
     expect(writeRes.exitCode).not.toBe(0);
   });
+
+  it('enforces strict actor-role tool & Cloud Doc guardrails across all 13 bundled workflow and CLI SKILL.md prompts', async () => {
+    // 1. External CLI skills (`skills/cli/`) must NEVER reference internal pi-durable custom tools or lark-cli!
+    const internalOnlyTokens = [
+      'ask_bot',
+      'report_progress',
+      'spawn_subagent',
+      'reply_subagent',
+      'steer_subagent',
+      'lark-cli',
+    ];
+    for (const cliName of CLI_SKILL_NAMES) {
+      const md = await fs.readFile(
+        path.resolve(process.cwd(), 'skills', 'cli', cliName, 'SKILL.md'),
+        'utf8',
+      );
+      for (const forbidden of internalOnlyTokens) {
+        expect(md, `skills/cli/${cliName}/SKILL.md leaked internal token "${forbidden}"`).not.toContain(
+          forbidden,
+        );
+      }
+    }
+
+    // 2. Workflow skills (`spec-apply`, `spec-verify`) spell out the 3-step Herdr pane -> start -> prompt flow
+    //    and `spec-verify` mandates returning the fenced JSON verification report block.
+    const specApplyMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/workflow/spec-apply/SKILL.md'),
+      'utf8',
+    );
+    expect(specApplyMd).toContain('herdr workspace create');
+    expect(specApplyMd).toContain('herdr agent start coder');
+    expect(specApplyMd).toContain('herdr agent prompt coder');
+
+    const specVerifyMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/workflow/spec-verify/SKILL.md'),
+      'utf8',
+    );
+    expect(specVerifyMd).toContain('herdr workspace create');
+    expect(specVerifyMd).toContain('herdr agent start reviewer-r<N>');
+    expect(specVerifyMd).toContain('"scenarioProofs"');
+    expect(specVerifyMd).toContain('NEVER** run `lark-cli docs +create`');
+
+    const specSyncMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/workflow/spec-sync/SKILL.md'),
+      'utf8',
+    );
+    expect(specSyncMd).toContain('❓ **<Conflict Title>**:');
+    expect(specSyncMd).toContain('"contradiction": true');
+  });
 });

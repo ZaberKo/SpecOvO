@@ -56,6 +56,8 @@ export interface SpecRevisionRequest {
   readonly specWorktreePath: string;
   /** Absolute path of `changes/<slug>/` inside the task's `Spec worktree`. */
   readonly changeDir: string;
+  /** Token of the active Gate-1 or Gate-2 review Cloud Doc receiving inline comments. */
+  readonly docToken?: string;
   readonly comments: readonly RevisionCommentInput[];
   readonly remark?: string;
   readonly nextRound: number;

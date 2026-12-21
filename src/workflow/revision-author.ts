@@ -43,14 +43,19 @@ export function buildBatchRevisionPrompt(request: SpecRevisionRequest): string {
     ? `\nOverall Maintainer remark: ${clip(request.remark)}`
     : '';
 
+  const docTokenLine = request.docToken?.trim()
+    ? `Review Cloud Doc token: ${request.docToken.trim()}`
+    : '';
+
   return [
     header,
     `Change directory: ${request.changeDir}`,
+    docTokenLine,
     commentLines.length > 0
       ? `Inline comments (${commentLines.length}):\n${commentLines.join('\n')}`
       : 'No inline comments were left.',
     remarkLine,
-    'After editing the canonical files under changes/<slug>/, you may use `lark-cli drive +list-comments / +add-reply / +resolve-comment` when connected to Feishu Drive, and optionally include a fenced ```json { "resolutions": { "<commentId>": "<summary>" } } ``` block in your reply summarizing each addressed comment.',
+    'Unresolved inline comments have already been fetched and line-mapped above, and SpecOvO host will post your resolution replies and mark each comment thread resolved after your turn. Focus strictly on editing the canonical files under `changes/<slug>/` (you may inspect extra comment context via `lark-cli drive +list-comments` when `docToken` is present, do NOT call `+resolve-comment` manually), and include a fenced ```json { "resolutions": { "<commentId>": "<one-sentence fix summary>" } } ``` block in your reply.',
   ]
     .filter((part) => part.length > 0)
     .join('\n\n');

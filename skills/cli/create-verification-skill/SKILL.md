@@ -32,7 +32,7 @@ Directory layout:
 Before writing anything, inspect the repository and active Spec:
 1. Read `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, package manifests (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`), and existing startup/test scripts.
 2. Identify every user- or caller-facing surface (CLI binaries, HTTP/RPC servers, background workers, storage/migration layers, Web/TUI flows) plus required environment variables, seed steps, and external dependencies that cannot run offline.
-3. Reuse real entrypoints and scripts — never invent a parallel mock entrypoint that diverges from production startup. If a required local startup secret/prerequisite is genuinely ambiguous and undocumented, pause and ask via `ask_bot` rather than guessing destructive defaults.
+3. Reuse real entrypoints and scripts — never invent a parallel mock entrypoint that diverges from production startup. If a required local startup secret/prerequisite is genuinely ambiguous and undocumented, pause immediately and output **one** clear blocking question directly in your interactive terminal (so the supervising `Subagent` watching `Herdr` relays it to the thread) rather than guessing destructive defaults.
 
 ### 2. Author `<skills>/verify-<app>/SKILL.md` & `features/*.md`
 

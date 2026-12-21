@@ -1314,8 +1314,13 @@ export function synthesizeGateAuditVerdict(
 }
 
 function buildGateReviewTaskPrompt(artifacts: PreApprovalAuditArtifacts): string {
-  const schemaHint = [
-    'Return a structured JSON block fenced as ```json ... ``` with exact shape:',
+  const schemaAndRubric = [
+    'All artifacts are provided inline below; do NOT call `bash` or `ask_bot` — analyze directly and return ONLY a fenced ```json ... ``` verdict block.',
+    'Tier & invariant rules:',
+    '- `"red"` (`"Recommend Reject"`): `blockingReasons` MUST be non-empty (e.g. 1:1 `Affected Capabilities` <-> `specs/**` mismatch, missing `tasks.md` on code-bearing changes, constitutional/security boundary violation, prohibited dependency, post-Gate-1 Spec lock violation, or remaining `Must Fix` defects).',
+    '- `"yellow"` (`"Recommend Accept"`): `blockingReasons` MUST be `[]` and `checklistItems` MUST have `>= 1` explicit Maintainer confirmation items (`Global Updates` / new dependencies, `[AI-Assumption]` defaults, `postGate1SpecDeltas`, coding-time `implicitDecisions`, `unproven` blast radius, `Not verified` external boundaries, or active sibling capability overlaps).',
+    '- `"green"` (`"Recommend Accept"`): routine change with `blockingReasons: []` and `checklistItems: []`.',
+    'Exact JSON shape:',
     '{"gate": "' +
       artifacts.gate +
       '", "riskTier": "green"|"yellow"|"red", "recommendation": "Recommend Accept"|"Recommend Reject", "summary": "...", "checklistItems": [{"id": "...", "category": "global_update_or_dependency"|"plan_ai_assumption"|"post_gate_1_spec_delta"|"coding_implicit_decision"|"not_verified_boundary", "headline": "...", "rationale": "...", "sourcePath": "..."}], "blockingReasons": ["..."]}',
@@ -1327,10 +1332,19 @@ function buildGateReviewTaskPrompt(artifacts: PreApprovalAuditArtifacts): string
       .join('\n\n');
     return [
       `Independently pre-review Gate-1 Spec change package \`${artifacts.changeSlug}\` with zero author conversation history.`,
-      schemaHint,
+      schemaAndRubric,
+      artifacts.baselineOverviewMarkdown
+        ? `## Baseline OVERVIEW.md\n${artifacts.baselineOverviewMarkdown}`
+        : '',
+      artifacts.baselineConstitutionMarkdown
+        ? `## Baseline CONSTITUTION.md\n${artifacts.baselineConstitutionMarkdown}`
+        : '',
       `## proposal.md\n${artifacts.proposalMarkdown}`,
       `## Delta Specs\n${deltaBlocks || '(none)'}`,
       `## tasks.md\n${artifacts.tasksMarkdown ?? '(omitted)'}`,
+      artifacts.siblingOverlaps && artifacts.siblingOverlaps.length > 0
+        ? `## Overlapping Active Sibling Slugs\n${artifacts.siblingOverlaps.join(', ')}`
+        : '',
       artifacts.planAssumptions && artifacts.planAssumptions.length > 0
         ? `## Declared Plan Assumptions\n${JSON.stringify(artifacts.planAssumptions, null, 2)}`
         : '',
@@ -1339,23 +1353,41 @@ function buildGateReviewTaskPrompt(artifacts: PreApprovalAuditArtifacts): string
       .join('\n\n');
   }
 
+  const approvedDeltaBlocks = Object.entries(artifacts.approvedDeltaSpecs)
+    .map(([specPath, body]) => `### specs/${specPath}\n${body}`)
+    .join('\n\n');
+
   return [
     `Independently pre-review Gate-2 verification outcome for \`${artifacts.changeSlug}\` with zero author conversation history.`,
-    schemaHint,
+    schemaAndRubric,
+    artifacts.baselineConstitutionMarkdown
+      ? `## Baseline CONSTITUTION.md\n${artifacts.baselineConstitutionMarkdown}`
+      : '',
     `## Approved proposal.md\n${artifacts.approvedProposalMarkdown}`,
+    `## Approved Delta Specs\n${approvedDeltaBlocks || '(none)'}`,
     `## tasks.md\n${artifacts.tasksMarkdown ?? '(omitted)'}`,
+    artifacts.postGate1SpecDeltas && artifacts.postGate1SpecDeltas.length > 0
+      ? `## Spec Delta Since Gate 1\n${JSON.stringify(artifacts.postGate1SpecDeltas, null, 2)}`
+      : '',
+    artifacts.packageJsonContent
+      ? `## Code Worktree package.json\n${typeof artifacts.packageJsonContent === 'string' ? artifacts.packageJsonContent : JSON.stringify(artifacts.packageJsonContent, null, 2)}`
+      : '',
     `## Independent Reviewer Report (session=${artifacts.reviewerReport.sessionId}, round=${artifacts.reviewerReport.round})\n${JSON.stringify(
       {
         passed: artifacts.reviewerReport.passed,
         mustFix: artifacts.reviewerReport.mustFix,
         notes: artifacts.reviewerReport.notes,
+        scenarioProofs: artifacts.reviewerReport.scenarioProofs ?? [],
+        blastRadius: artifacts.reviewerReport.blastRadius ?? null,
         notVerifiedBoundaries: artifacts.reviewerReport.notVerifiedBoundaries,
         implicitDecisions: artifacts.reviewerReport.implicitDecisions,
       },
       null,
       2,
     )}`,
-  ].join('\n\n');
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 /**

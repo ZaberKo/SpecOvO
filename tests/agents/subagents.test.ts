@@ -546,4 +546,123 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     expect(streamingRes.ok).toBe(true);
     expect(collectedStreaming).toEqual(['LIVE_CHUNK_1\n']);
   });
+
+  it('enforces language, structured ❓ question signal, Herdr env propagation, and stage-scoped launch hints in runtime prompts', async () => {
+    const {
+      buildOrchestratorSystemPrompt,
+      buildGenericSubagentSystemPrompt,
+      TaskHerdrSessionController,
+    } = await import('../../src/agents/index.js');
+    const { buildBatchRevisionPrompt } = await import('../../src/workflow/revision-author.js');
+
+    const postGate1Prompt = buildOrchestratorSystemPrompt({
+      projectId: 'proj-alpha',
+      threadId: 'th-1',
+      baseBranch: 'main',
+      initialized: true,
+      activeChangeSlug: 'fix-csv',
+      sandboxStage: 'post_gate_1',
+      coderLaunchHint: 'herdr agent start coder --kind claude --pane <pane_id> -- ...',
+      reviewerLaunchHint: 'herdr agent start reviewer-r<N> --kind codex --pane <pane_id> -- ...',
+      maxReworkRounds: 3,
+    });
+    expect(postGate1Prompt).toContain('Language Policy: Converse with humans in their thread language');
+    expect(postGate1Prompt).toContain('❓ **<Question title>**:');
+    expect(postGate1Prompt).toContain('Never run `herdr` directly inside `Orchestrator` `bash`');
+    expect(postGate1Prompt).toContain('never run `lark-cli docs +create`');
+    expect(postGate1Prompt).toContain('Resolved Coder CLI launch');
+
+    const postGate2Prompt = buildOrchestratorSystemPrompt({
+      projectId: 'proj-alpha',
+      threadId: 'th-1',
+      baseBranch: 'main',
+      initialized: true,
+      activeChangeSlug: 'fix-csv',
+      sandboxStage: 'post_gate_2_sync',
+      coderLaunchHint: 'herdr agent start coder --kind claude --pane <pane_id> -- ...',
+      reviewerLaunchHint: 'herdr agent start reviewer-r<N> --kind codex --pane <pane_id> -- ...',
+      maxReworkRounds: 3,
+    });
+    // `post_gate_2_sync` runs `spec-sync`, so Coder/Reviewer launch hints are omitted to prevent distraction.
+    expect(postGate2Prompt).not.toContain('Resolved Coder CLI launch');
+
+    const subPrompt = buildGenericSubagentSystemPrompt({
+      projectId: 'proj-alpha',
+      mode: 'async',
+      readOnly: false,
+    });
+    expect(subPrompt).toContain('never execute `Orchestrator`-only skills');
+    expect(subPrompt).toContain('NEVER run `lark-cli docs +create`');
+
+    const worktreeRoot = path.join(tempDir, 'projects', 'proj-alpha', 'worktrees', 'fix-csv');
+    const codeWt = path.join(worktreeRoot, 'code');
+    const specWt = path.join(worktreeRoot, 'spec');
+    const artifactsDir = path.join(worktreeRoot, 'artifacts');
+    const cliSkillsDir = path.join(tempDir, 'skills', 'cli');
+    await fs.mkdir(codeWt, { recursive: true });
+    await fs.mkdir(specWt, { recursive: true });
+    const herdrCtrl = new TaskHerdrSessionController({
+      specovoHome: tempDir,
+      project: {
+        id: 'proj-alpha',
+        repoPath: tempDir,
+        baseBranch: 'main',
+        maintainers: ['ou_m1'],
+        initialized: true,
+      },
+      task: {
+        slug: 'fix-csv',
+        projectId: 'proj-alpha',
+        stage: 'coding',
+        threadId: 'th-1',
+        requesterId: 'ou_m1',
+      },
+      codeWorktreePath: codeWt,
+      specWorktreePath: specWt,
+      artifactsDirPath: artifactsDir,
+      skillsDirPath: cliSkillsDir,
+    });
+    expect(herdrCtrl.getClientEnv()).toMatchObject({
+      SPECOVO_ACTIVE_SPEC_ROOT: specWt,
+      SPECOVO_PROOF_ARTIFACTS_DIR: artifactsDir,
+      SPECOVO_SKILLS_DIR: cliSkillsDir,
+    });
+
+    const revPrompt = buildBatchRevisionPrompt({
+      project: {
+        id: 'proj-alpha',
+        repoPath: tempDir,
+        baseBranch: 'main',
+        appId: 'cli_a',
+        appSecretEnvVar: 'SEC_A',
+        chatId: 'oc_1',
+        maintainers: ['ou_m1'],
+        members: [],
+        initialized: true,
+        defaults: { coder: 'cc', reviewer: 'codex' },
+      },
+      task: {
+        slug: 'fix-csv',
+        projectId: 'proj-alpha',
+        threadId: 'th-1',
+        requesterId: 'ou_m1',
+        stage: 'intake',
+        revisionRound: 1,
+        flaggedDecisions: [],
+        checkedDecisions: [],
+        approvalState: {},
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      reason: 'gate1_request_changes',
+      operatorId: 'ou_m1',
+      specWorktreePath: specWt,
+      changeDir: path.join(specWt, 'changes', 'fix-csv'),
+      docToken: 'doxcn_gate1_test',
+      comments: [],
+      nextRound: 2,
+    });
+    expect(revPrompt).toContain('Review Cloud Doc token: doxcn_gate1_test');
+    expect(revPrompt).toContain('do NOT call `+resolve-comment` manually');
+  });
 });

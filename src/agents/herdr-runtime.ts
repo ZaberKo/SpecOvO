@@ -344,6 +344,9 @@ export class TaskHerdrSessionController {
       XDG_CONFIG_HOME: path.join(this.shortRuntimeDir, 'cfg'),
       XDG_DATA_HOME: path.join(this.shortRuntimeDir, 'dat'),
       XDG_STATE_HOME: path.join(this.shortRuntimeDir, 'st'),
+      SPECOVO_ACTIVE_SPEC_ROOT: this.specWorktreePath,
+      SPECOVO_PROOF_ARTIFACTS_DIR: this.artifactsDirPath,
+      SPECOVO_SKILLS_DIR: this.skillsDirPath,
       SHELL: '/bin/bash',
     };
   }

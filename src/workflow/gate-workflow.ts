@@ -1097,6 +1097,7 @@ export class GateWorkflowEngine {
       operatorId: event.operatorId,
       specWorktreePath,
       changeDir: pkg.changeDir,
+      docToken,
       comments,
       ...(event.remark ? { remark: event.remark } : {}),
       nextRound,
@@ -1485,6 +1486,7 @@ export class GateWorkflowEngine {
       operatorId: event.operatorId,
       specWorktreePath,
       changeDir: pkg.changeDir,
+      docToken,
       comments,
       ...(event.remark ? { remark: event.remark } : {}),
       nextRound: nextGate2Round,
@@ -1631,13 +1633,19 @@ export class GateWorkflowEngine {
       extraContext.push(`Supplemental Thread Recovery Guidance:\n${launch.retryGuidance}`);
     }
 
+    const wakeEventHeader = launch.gate2Bugfix
+      ? `[System Event: Maintainer Requested Changes at Gate 2 — Incremental Rework for \`${task.slug}\` (Existing Code Worktree Preserved)]`
+      : launch.retryGuidance
+        ? `[System Event: Blocked Task Retry Triggered — Resume \`spec-apply\` for \`${task.slug}\`]`
+        : `[System Event: Maintainer Gate-1 Approved — Start \`spec-apply\` for \`${task.slug}\`]`;
+
     const wakePrompt = [
-      `[System Event: Maintainer Gate-1 Approved — Start \`spec-apply\` for \`${task.slug}\`]`,
+      wakeEventHeader,
       `Code worktree: ${codeWorktreePath}`,
       `Spec worktree: ${specWorktreePath}`,
       `Proof artifacts directory: ${artifactsDirPath}`,
       ...extraContext,
-      'Read `workflow/spec-apply/SKILL.md` and launch coding asynchronously via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", task: ... })`, then end your turn immediately so this Feishu thread remains non-blocking.',
+      'Read `workflow/spec-apply/SKILL.md` and launch interactive Herdr coding asynchronously via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", task: ... })` (passing workspace paths, the resolved Herdr Coder launch command, and any rework/retry feedback), then end your turn immediately with 0 `❓ **...**` question blocks so this Feishu thread remains non-blocking.',
     ].join('\n\n');
 
     const turn = await this.orchestrator.handleThreadMessage({
@@ -1754,8 +1762,8 @@ export class GateWorkflowEngine {
 
     const outputText = event.answerText.trim() || event.errorMessage?.trim() || '(no output)';
     const phaseGuidance = isVerifySubagent
-      ? `Verification Subagent finished (round ${verifyRound}/${maxReworkRounds}). If run-proven Must Fix defects remain and round < ${maxReworkRounds}, dispatch rework via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", ... })\` (or ask 1 clarifying question in-thread if a Spec ambiguity surfaced). If 0 Must Fix remain, reply concisely summarizing verified outcomes with 0 open questions so SpecOvO dispatches Gate-2 Maintainer approval cards.`
-      : 'Coding Subagent finished. Read `workflow/spec-verify/SKILL.md` and spawn a brand-new blank-context verification Subagent via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-verify", ... })` passing only objective disk pointers (zero author narrative).';
+      ? `Verification Subagent finished (round ${verifyRound}/${maxReworkRounds}).\n- If run-proven Must Fix defects remain and round < ${maxReworkRounds}: if a finding exposed an uncovered Spec ambiguity requiring human alignment, ask 1 structured \`❓ **<Question title>**:\` question in-thread without spawning rework yet; otherwise dispatch incremental Herdr rework via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", ... })\`.\n- If run-proven Must Fix defects remain and round >= ${maxReworkRounds}: do NOT spawn another Subagent; summarize the remaining blockers concisely with 0 \`❓ **...**\` blocks so SpecOvO marks the task blocked for Maintainer direction.\n- If 0 Must Fix remain: reply concisely in the thread's conversation language summarizing verified outcomes, any \`Spec Delta Since Gate 1\`, and any \`Not verified\` boundaries with 0 \`❓ **...**\` blocks so SpecOvO publishes the Gate-2 review Cloud Doc and dispatches Maintainer DM approval cards.`
+      : `Coding Subagent finished (Code worktree: \`${codeWorktreePath}\`, Spec worktree: \`${specWorktreePath}\`, Proof artifacts: \`${artifactsDirPath}\`). Read \`workflow/spec-verify/SKILL.md\` and spawn a brand-new blank-context Herdr verification Subagent via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-verify", ... })\` passing ONLY objective disk pointers (zero author implementation narrative) and requiring the Subagent to return the fenced \`\`\`json ... \`\`\` verification report block (\`mustFix\`, \`notes\`, \`scenarioProofs\`, \`blastRadius\`, \`notVerifiedBoundaries\`, \`implicitDecisions\`) verbatim.`;
 
     const wakeMessage = [
       `[System Event: Async Subagent Completed (subagentId=${event.subagentId}, label=${event.label ?? 'background'}, status=${event.status})]`,
@@ -1969,8 +1977,8 @@ export class GateWorkflowEngine {
       `Latest Spec \`${project.baseBranch}\` has been merged into Spec worktree (\`${specWorktreePath}\`), and \`post_gate_2_sync\` write ceiling is now unlocked.`,
       'Read and execute `workflow/spec-sync/SKILL.md`:',
       `1. Compare \`changes/${slug}/\` (\`## Global Updates\` and capability deltas under \`changes/${slug}/specs/**\`) semantically against current living \`OVERVIEW.md\`, \`CONSTITUTION.md\`, and \`specs/**\`.`,
-      `2. If a concurrently merged sibling change introduced a genuine business-rule contradiction requiring Project Maintainer arbitration, DO NOT archive \`changes/${slug}/\` — leave it unarchived, explain the conflicting rules concisely, ask one Maintainer arbitration question, and optionally emit a fenced \`\`\`json { "contradiction": true, "reason": "..." } \`\`\` block.`,
-      `3. Otherwise, semantically merge accepted updates in-place into \`OVERVIEW.md\` (updating \`## 3. Capability Map\`), \`CONSTITUTION.md\`, and living \`specs/**\` with zero stale duplicate paragraphs, move \`changes/${slug}\` to \`changes/archive/${suggestedArchiveName}\` via \`git mv\`, and commit \`sync(${slug}): merge spec deltas and archive change\`.`,
+      `2. If a concurrently merged sibling change introduced a genuine business-rule contradiction requiring Project Maintainer arbitration, DO NOT archive \`changes/${slug}/\` — leave it unarchived, explain the conflicting living vs. incoming rules concisely, ask 1 structured \`❓ **<Conflict Title>**:\` Maintainer arbitration question, and include a fenced \`\`\`json { "contradiction": true, "reason": "<one-sentence summary>" } \`\`\` block.`,
+      `3. Otherwise, semantically merge accepted updates in-place into \`OVERVIEW.md\` (updating \`## 3. Capability Map\`), \`CONSTITUTION.md\`, and living \`specs/**\` with zero stale duplicate paragraphs, move \`changes/${slug}\` to \`changes/archive/${suggestedArchiveName}\` via \`git mv\`, commit \`sync(${slug}): merge spec deltas and archive change\`, and reply concisely with 0 \`❓ **...**\` question blocks so SpecOvO verifies post-sync integrity, merges \`${project.baseBranch}\` atomically, and updates the 1:1 Feishu Cloud Docs tree.`,
     ].join('\n\n');
 
     const turn = await this.orchestrator.handleThreadMessage({
@@ -2218,6 +2226,7 @@ export class GateWorkflowEngine {
     operatorId: string;
     specWorktreePath: string;
     changeDir: string;
+    docToken?: string;
     comments: readonly MappedBatchDocumentComment[];
     remark?: string;
     nextRound: number;
@@ -2240,6 +2249,7 @@ export class GateWorkflowEngine {
       operatorId: request.operatorId,
       specWorktreePath: request.specWorktreePath,
       changeDir: request.changeDir,
+      ...(request.docToken ? { docToken: request.docToken } : {}),
       comments: revisionComments,
       ...(request.remark ? { remark: request.remark } : {}),
       nextRound: request.nextRound,

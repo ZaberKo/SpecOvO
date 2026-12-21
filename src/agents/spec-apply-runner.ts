@@ -698,20 +698,20 @@ export async function startSpecApplySubagent(
       args.map((a) => shellQuote(a)).join(' ');
 
     const kickoffPrompt = [
-      `Supervise spec-apply and fresh-session spec-verify for approved change \`${options.taskState.slug}\` (max rework rounds: ${maxReworkRounds}).`,
+      `Supervise interactive \`spec-apply\` and fresh-pane \`spec-verify\` via Herdr for approved change \`${options.taskState.slug}\` (max rework rounds: ${maxReworkRounds}).`,
       `- Spec worktree: \`${options.specWorktreePath}\` (\`${activeChangeRelDir}/tasks.md\`)`,
       `- Code worktree: \`${options.codeWorktreePath}\``,
-      ...(resolvedArtifactsDir ? [`- Proof artifacts dir: \`${resolvedArtifactsDir}\``] : []),
-      ...(resolvedSkillsDir ? [`- External CLI skills dir: \`${resolvedSkillsDir}\``] : []),
-      `- Coder CLI launch via Herdr: \`herdr agent start coder --kind ${coderLaunchSpec.engine} --pane <pane_id> -- ${formatArgs(coderLaunchSpec.cliArgs)}\``,
-      `- Reviewer CLI launch via Herdr (brand-new blank pane every round): \`herdr agent start reviewer-r<N> --kind ${reviewerLaunchSpec.engine} --pane <pane_id> -- ${formatArgs(reviewerLaunchSpec.cliArgs)}\``,
+      ...(resolvedArtifactsDir ? [`- Proof artifacts dir (\`$SPECOVO_PROOF_ARTIFACTS_DIR\`): \`${resolvedArtifactsDir}\``] : []),
+      ...(resolvedSkillsDir ? [`- External CLI skills dir (\`$SPECOVO_SKILLS_DIR\`): \`${resolvedSkillsDir}\``] : []),
+      `- Herdr Coder workflow: (1) create a blank shell pane in \`${options.codeWorktreePath}\` via \`herdr workspace create --name coder-ws --cwd ${shellQuote(options.codeWorktreePath)} --no-focus\` and read \`pane_id\` from JSON -> (2) \`herdr agent start coder --kind ${coderLaunchSpec.engine} --pane <pane_id> -- ${formatArgs(coderLaunchSpec.cliArgs)}\` -> (3) send prompt via \`herdr agent prompt coder <prompt> --wait --timeout 300000\` and inspect output via \`herdr agent read coder --source recent-unwrapped --lines 160\`.`,
+      `- Herdr Reviewer workflow (brand-new blank shell pane every round — never reuse Coder's pane): (1) \`herdr workspace create --name reviewer-r<N>-ws --cwd ${shellQuote(options.codeWorktreePath)} --no-focus\` -> (2) \`herdr agent start reviewer-r<N> --kind ${reviewerLaunchSpec.engine} --pane <new_pane_id> -- ${formatArgs(reviewerLaunchSpec.cliArgs)}\` -> (3) send \`live-verify\` prompt via \`herdr agent prompt reviewer-r<N> <prompt> --wait --timeout 300000\`, read full output, and close the Reviewer pane when done.`,
       ...(options.gate2BugfixRemark
         ? [`- Gate-2 revision feedback: ${options.gate2BugfixRemark}`]
         : []),
       ...(options.retryGuidance
         ? [`- Supplemental thread & live steering guidance: ${options.retryGuidance}`]
         : []),
-      'Use `bash` (`herdr` CLI commands), `report_progress`, and `ask_bot` as documented in `spec-apply`, `spec-verify`, and `herdr` from `<available_skills>`. When finished, return a fenced ```json ... ``` summary block with shape: `{"status": "ready_for_gate_2"|"exhausted_rework"|"blocked_error", "roundsUsed": 1, "mustFix": [], "notes": [], "scenarioProofs": [], "blastRadius": {...}, "notVerifiedBoundaries": [], "implicitDecisions": []}`.',
+      'Consult `herdr`, `spec-apply`, and `spec-verify` from `<available_skills>`, push milestones via `report_progress`, and relay any out-of-Spec Coder blocker via `ask_bot`. When finished, return a fenced ```json ... ``` summary block with shape: `{"status": "ready_for_gate_2"|"exhausted_rework"|"blocked_error", "roundsUsed": 1, "mustFix": [], "notes": [], "scenarioProofs": [], "blastRadius": {...}, "notVerifiedBoundaries": [], "implicitDecisions": []}`.',
     ].join('\n');
 
     const bashExec =
