@@ -26,11 +26,11 @@ SpecOvO MUST connect each configured project's dedicated Feishu Bot via `@larksu
 
 ### Unified `@Bot` Entry & Sub-Thread Routing
 
-All user operations in a project group MUST enter via `@Bot` (with zero special `/init` slash commands). An `@Bot` message in the main group MUST open a dedicated Feishu sub-thread (`thread_id`) routed to that thread's `Orchestrator` session; subsequent replies inside that `thread_id` MUST route automatically without requiring `@Bot`, while unmentioned messages in the main group MUST only be appended to `chat-log/` and MUST NOT trigger `Orchestrator` replies.
+All user operations in a project group MUST enter via `@Bot` (with zero special `/init` slash commands). An `@Bot` message in the main group MUST open a dedicated Feishu sub-thread (`thread_id`) routed to that thread's `Orchestrator` session; subsequent replies inside that `thread_id` MUST route automatically without requiring `@Bot`, while unmentioned messages in the main group MUST be ignored by the router without triggering `Orchestrator` replies or redundant local `chat-log/` writes (prior main-group discussions remain queryable on demand via `lark-cli im`).
 
 - **Scenario: Main-group `@Bot` vs. in-thread follow-up vs. main-group chatter**
   - **WHEN** user A posts `@Bot add CSV export` in the main group, replies `include header timestamps` inside the created thread without `@Bot`, and user B chats casually in the main group without `@Bot`
-  - **THEN** the first two messages route to the same `thread_id` `Orchestrator` session while user B's main-group message is logged silently to `chat-log/`.
+  - **THEN** the first two messages route to the same `thread_id` `Orchestrator` session while user B's main-group message is ignored without opening a session or writing local chat-log files.
 
 ### Streaming Reply Cards with Auto-Collapsing Status & Conclusion-First Folding
 

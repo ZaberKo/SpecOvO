@@ -2,7 +2,7 @@
 
 ## Purpose & Scope
 
-Owns per-project Feishu Cloud Docs (`docx`) 1:1 directory mirroring of the Git `spec/` tree, single-page Gate-1 and Gate-2 review Cloud Docs rendered with TextFold-inspired conclusion-first headings and 3-layer risk-asymmetric `TextStyle.folded` collapsing, 3-tier anti-rubber-stamp `Maintainer` DM approval cards, and explicit batch revision via native Feishu Cloud Docs inline selection comments (`quote` + `reply_list`). Excludes hosted live-preview web servers for target applications.
+Owns per-project Feishu Cloud Docs (`docx`) synchronization of the Git `spec/` tree, single-page Gate-1 and Gate-2 review Cloud Docs authored/updated via `lark-cli docs` / `lark-cli drive` (with host SDK fallback when offline) using TextFold-inspired conclusion-first headings, `<callout>` summaries, `<img path="..."/>` `artifacts/` proof uploads, and 3-layer risk-asymmetric `TextStyle.folded` collapsing, 3-tier anti-rubber-stamp `Maintainer` DM approval card shells enforced by deterministic host `open_id` locks, and batch inline comment revisions via `lark-cli drive` (`+list-comments`, `+add-reply`, `+resolve-comment`). Excludes hosted live-preview web servers for target applications.
 
 ## Concepts & State
 
@@ -54,7 +54,7 @@ Once any verified `Maintainer` completes an approval or rejection (via DM card o
 
 ### Explicit Batch Revision via Native Cloud Docs Inline Selection Comments
 
-SpecOvO MUST NOT auto-refresh or rewrite a review Cloud Doc while `Maintainer`s are actively adding comments. Only when a verified `Maintainer` triggers **`[ Request Changes ]`** (from DM card or `Changes Flow Table`, with optional remark text) SHALL `Orchestrator` fetch all unresolved document comments via `GET /open-apis/drive/v1/files/:file_token/comments?file_type=docx&is_solved=false`, pair each inline selection's verbatim `quote` with its `reply_list` feedback, map edits back to canonical Git `changes/<slug>/` files (updating `changes/<slug>/` directly at Gate 1; at Gate 2, updating `changes/<slug>/` if requirements changed and running incremental `Coder`+`Reviewer` rework in the existing `Code worktree`), post a resolution reply in each comment thread, mark `is_solved=true`, update the group sub-thread progress card, and push the next review round.
+SpecOvO MUST NOT auto-refresh or rewrite a review Cloud Doc while `Maintainer`s are actively adding comments. Only when a verified `Maintainer` triggers **`[ Request Changes ]`** (from DM card or `Changes Flow Table`, with optional remark text) SHALL `Orchestrator` read unresolved document comments via `lark-cli drive +list-comments` (or Drive comments API fallback), map each inline selection's `quote` + replies back to canonical Git `changes/<slug>/` files (updating `changes/<slug>/` directly at Gate 1; at Gate 2, updating `changes/<slug>/` if requirements changed and running incremental `Coder`+`Reviewer` rework in the existing `Code worktree`), reply in each comment thread and mark it solved via `lark-cli drive +add-reply` / `+resolve-comment`, update the group sub-thread progress card, and push the next review round.
 
 - **Scenario: Multiple inline selection comments processed in one batch**
   - **WHEN** a `Maintainer` highlights 3 passages in the Gate-1 Cloud Doc to leave inline comments and then clicks `[ Request Changes ]`
