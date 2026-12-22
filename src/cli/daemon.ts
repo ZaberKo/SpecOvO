@@ -86,6 +86,7 @@ export interface DaemonGateway {
   startProject(projectId: string): Promise<unknown>;
   stopAll(): void;
   getClient(projectId?: string): FeishuSdkClient | undefined;
+  getBotName?(): string | undefined;
   listActiveProjectIds(): string[];
 }
 
@@ -598,10 +599,13 @@ export class SpecovoDaemon {
     const baseUrl = baseToken
       ? `${resolveFeishuWebOrigin(latestFeishu)}/base/${baseToken}`
       : undefined;
+    const botMention = this.gateway?.getBotName?.()?.trim()
+      ? `@${this.gateway.getBotName()!.trim()}`
+      : '@<bot-name>';
     const successLines = [
       `✓ You are now a SpecOvO Global Admin (${dm.senderId}).`,
       ...(baseUrl ? [`SpecOvO Global Config: ${baseUrl}`] : []),
-      'Invite the Bot to a project group and post `@Bot bind <project-name>` or `@Bot bind <git-url>` to register a repository.',
+      `Invite the bot to a project group and post \`${botMention} bind <project-name>\` or \`${botMention} bind <git-url>\` to register a repository.`,
     ];
     await this.sendDirectTextReply(dm.senderId, successLines.join('\n'));
     return true;

@@ -718,7 +718,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
 
     const defaultReposDisplay = currentFeishu.reposDir ?? `~/${DEFAULT_REPOS_DIR_NAME}`;
     const rawReposDir = await promptWithDefault(
-      '  Workspace root directory (where Feishu/Lark `@Bot bind` creates/clones repos)',
+      '  Workspace root directory (where Feishu/Lark `@<bot-name> bind` creates/clones repos)',
       defaultReposDisplay,
       options.reposDir,
     );
@@ -1105,7 +1105,7 @@ export function formatSetupReport(report: SetupReport): string {
     `Ensure your coding harness (\`${report.coderHarness}\`) is signed in on this host.`,
   );
   nextSteps.push(
-    'Run `pnpm specovo doctor`, then `pnpm specovo start` (in a Feishu/Lark group run `@Bot bind my-app` or `@Bot bind <git-url>`, or locally run `pnpm specovo init --repo /path/to/repo`).',
+    'Run `pnpm specovo doctor`, then `pnpm specovo start` (in a Feishu/Lark group run `@<bot-name> bind my-app` or `@<bot-name> bind <git-url>`, or locally run `pnpm specovo init --repo /path/to/repo`).',
   );
 
   const lines: string[] = [

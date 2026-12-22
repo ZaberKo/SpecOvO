@@ -2,14 +2,17 @@ import type { SpecovoStore } from "../../storage/index.js";
 import { resolveFeishuWebOrigin } from "../types.js";
 import {
   CHANGES_FLOW_TABLE_NAME,
+  CONFIG_TABLE_FIELDS,
   GLOBAL_AGENT_CONFIG_TABLE_NAME,
   GLOBAL_CONFIG_BASE_NAME,
   LEGACY_GLOBAL_AGENT_CONFIG_TABLE_NAME,
   PROJECT_CONFIG_TABLE_NAME,
   PROJECT_CONTROL_BASE_PREFIX,
   buildChangesFlowFieldSchemas,
+  buildModelSelectOptions,
   buildProjectConfigFieldSchemas,
   buildRoleConfigFieldSchemas,
+  extractConfigActiveProvidersAndModels,
 } from "./mappers.js";
 import {
   applyGlobalBasePermissions,
@@ -17,12 +20,14 @@ import {
   resolveGlobalConfigDmAccess,
 } from "./permissions.js";
 import { normalizeBitableStore } from "./store-adapter.js";
-import type {
-  BitableApiClient,
-  BitableFieldSchema,
-  BitableStateStore,
-  GlobalBaseBinding,
-  ProjectBaseBinding,
+import {
+  BitableFieldType,
+  type BitableApiClient,
+  type BitableConfig,
+  type BitableFieldSchema,
+  type BitableStateStore,
+  type GlobalBaseBinding,
+  type ProjectBaseBinding,
 } from "./types.js";
 
 export interface BitableProvisionerOptions {
@@ -113,11 +118,12 @@ export class BitableProvisioner {
     }
 
     const globalConfig = await this.store.readGlobalConfig();
-    const extraProviders = [
-      globalConfig.workflow?.orchestrator?.provider,
-      globalConfig.workflow?.subagent?.provider,
-    ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
-    const desiredFields = buildRoleConfigFieldSchemas(extraProviders);
+    const { activeProviders, extraModels } = extractConfigActiveProvidersAndModels(globalConfig);
+    const desiredFields = buildRoleConfigFieldSchemas({
+      extraProviders: activeProviders,
+      activeProviders,
+      extraModels,
+    });
     const existingTables = await this.api.listTables(appToken);
     let targetTable = existingTables.find(
       (tbl) =>
@@ -224,13 +230,16 @@ export class BitableProvisioner {
       );
     }
 
+    const globalConfig = await this.store.readGlobalConfig();
     const projectOverrideConfig = await this.store.readProjectOverrideConfig(projectId);
-    const extraProjectProviders = [
-      projectOverrideConfig?.workflow?.orchestrator?.provider,
-      projectOverrideConfig?.workflow?.subagent?.provider,
-    ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+    const { activeProviders: activeProjectProviders, extraModels: projectExtraModels } =
+      extractConfigActiveProvidersAndModels(projectOverrideConfig, globalConfig);
     const changesFlowFields = buildChangesFlowFieldSchemas();
-    const projectConfigFields = buildProjectConfigFieldSchemas(extraProjectProviders);
+    const projectConfigFields = buildProjectConfigFieldSchemas({
+      extraProviders: activeProjectProviders,
+      activeProviders: activeProjectProviders,
+      extraModels: projectExtraModels,
+    });
 
     const existingTables = await this.api.listTables(appToken);
     let changesFlowTable = existingTables.find(
@@ -366,6 +375,55 @@ export class BitableProvisioner {
       this.globalBinding,
       feishuConfig.globalAdmins,
     );
+  }
+
+  /**
+   * Dynamically syncs the `Model` column's `SingleSelect` options on a Global or Project
+   * Config Table to `"auto"` plus the `@earendil-works/pi-ai` models of the currently
+   * active provider(s) and configured models, preserving existing Feishu option IDs so
+   * selected cells remain intact while pruning models from no-longer-selected providers.
+   */
+  public async refreshConfigModelOptions(
+    appToken: string,
+    tableId: string,
+    configs: ReadonlyArray<BitableConfig | undefined>,
+  ): Promise<void> {
+    const existingFields = await this.api.listFields(appToken, tableId);
+    const modelField = existingFields.find(
+      (fld) => fld.fieldName === CONFIG_TABLE_FIELDS.model,
+    );
+    if (!modelField?.fieldId) {
+      return;
+    }
+
+    const { activeProviders, extraModels } = extractConfigActiveProvidersAndModels(...configs);
+    const desiredNames = buildModelSelectOptions(activeProviders, extraModels);
+    const existingOptions = modelField.options ?? [];
+    const existingByName = new Map(existingOptions.map((opt) => [opt.name, opt]));
+
+    const typeChanged = modelField.type !== BitableFieldType.SingleSelect;
+    const desiredNameSet = new Set(desiredNames);
+    const optionsChanged =
+      typeChanged ||
+      existingOptions.length !== desiredNames.length ||
+      existingOptions.some((opt) => !desiredNameSet.has(opt.name)) ||
+      desiredNames.some((name) => !existingByName.has(name));
+
+    if (!optionsChanged) {
+      return;
+    }
+
+    const nextOptions = desiredNames.map((name) => {
+      const existingOpt = typeChanged ? undefined : existingByName.get(name);
+      return existingOpt ? { ...existingOpt } : { name };
+    });
+
+    await this.api.updateField(appToken, tableId, modelField.fieldId, {
+      fieldId: modelField.fieldId,
+      fieldName: CONFIG_TABLE_FIELDS.model,
+      type: BitableFieldType.SingleSelect,
+      options: nextOptions,
+    });
   }
 
   private async reconcileTableFields(

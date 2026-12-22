@@ -1,6 +1,6 @@
 # SpecOvO
 
-**SpecOvO** is a Linux-hosted, Feishu/Lark-native **Spec-as-Source** software factory. One global Feishu Bot connects outbound via WebSocket (`WSClient`) and routes each dedicated Feishu project group (`chatId`) 1:1 to an isolated Target Repository: Members submit requests via `@Bot`, `pi-durable` `Orchestrator` and `Subagent` sessions drive local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) inside `Herdr` + `bwrap` sandboxes, and Maintainers approve **Specs (Gate 1)** and **verified live outcomes (Gate 2)** without reviewing raw code diffs.
+**SpecOvO** is a Linux-hosted, Feishu/Lark-native **Spec-as-Source** software factory. One global Feishu Bot connects outbound via WebSocket (`WSClient`) and routes each dedicated Feishu project group (`chatId`) 1:1 to an isolated Target Repository: Members submit requests by mentioning the bot (`@<bot-name>`), `pi-durable` `Orchestrator` and `Subagent` sessions drive local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) inside `Herdr` + `bwrap` sandboxes, and Maintainers approve **Specs (Gate 1)** and **verified live outcomes (Gate 2)** without reviewing raw code diffs.
 
 ## Architecture
 
@@ -95,16 +95,16 @@ pnpm specovo start    # auto-runs `specovo setup` if unconfigured; prints a 15-m
 
 - **From Feishu/Lark (zero server paths required)**: Create a dedicated group, invite the global Bot, and have a **Global Admin** (`feishu.jsonc` `globalAdmins`) post a project name or Git URL (created/cloned strictly inside the host's configured `reposDir`, default `~/specovo-repos`):
   ```text
-  @Bot bind my-app
+  @<bot-name> bind my-app
   # or clone an existing repo:
-  @Bot bind https://github.com/org/my-app.git
+  @<bot-name> bind https://github.com/org/my-app.git
   ```
 - **From the Linux CLI (for custom host paths outside `reposDir`)**:
   ```bash
   pnpm specovo init --project my-app --repo /srv/repos/my-app --base-branch main --chat-id oc_xxxxxxxx --with-config
   ```
 
-Once registered, a Project **Maintainer** (Feishu Group Owner or Group Admin) `@Bot`s in the group to complete first-time Spec initialization (`spec-grill` for an empty repo, or `spec-bootstrap` for an existing codebase).
+Once registered, a Project **Maintainer** (Feishu Group Owner or Group Admin) mentions `@<bot-name>` in the group to complete first-time Spec initialization (`spec-grill` for an empty repo, or `spec-bootstrap` for an existing codebase).
 
 ---
 
@@ -121,6 +121,6 @@ Once registered, a Project **Maintainer** (Feishu Group Owner or Group Admin) `@
 
 ## Docs
 
-- [Feishu / Lark Setup Guide](docs/feishu-setup.md) — Single global Bot scopes, Long Connection events, in-chat `@Bot` repo registration, and symmetric 4-row Bitable tables.
+- [Feishu / Lark Setup Guide](docs/feishu-setup.md) — Single global Bot scopes, Long Connection events, in-chat `@<bot-name>` repo registration, and symmetric 4-row Bitable tables.
 - [Models & Coding Harnesses Guide](docs/models-and-agents.md) — `workflow.{orchestrator,subagent}`, `specovo login`, `development.{coder,reviewer}` (`claude`/`codex`/`agy`/`pi`), 3-actor skill scoping, and natural-language overrides.
 - [Architecture, Sandbox & Operations Guide](docs/architecture.md) — Decoupled `~/.specovo/` layout, dual worktrees, `bwrap` mount matrix, `systemd`, and troubleshooting.

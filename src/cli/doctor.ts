@@ -1150,7 +1150,7 @@ async function checkProjects(
       title: 'Projects (Tier 2)',
       status: 'warn',
       message: 'No projects are configured under projects/<id>/project.jsonc',
-      hint: 'Bind a repository in Feishu/Lark via `@Bot bind my-app` or `@Bot bind <git-url>` (as Global Admin) or run `pnpm specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
+      hint: 'Bind a repository in Feishu/Lark via `@<bot-name> bind my-app` or `@<bot-name> bind <git-url>` (as Global Admin) or run `pnpm specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
     });
     return;
   }

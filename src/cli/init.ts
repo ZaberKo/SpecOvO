@@ -250,11 +250,11 @@ export function formatInitReport(report: InitReport): string {
   lines.push('  1. Run `specovo setup` if the global Feishu Bot and ~/.specovo/.env are not configured yet.');
   if (report.projectPath) {
     lines.push(
-      `  2. Ensure repoPath and chatId are set in ${s(report.projectPath)} (or bind directly from Feishu via @Bot).`,
+      `  2. Ensure repoPath and chatId are set in ${s(report.projectPath)} (or bind directly from Feishu by mentioning the bot).`,
     );
   } else {
     lines.push(
-      '  2. Register a project via `@Bot bind my-app` or `@Bot bind <git-url>` in a Feishu/Lark group (as Global Admin) or `pnpm specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
+      '  2. Register a project via `@<bot-name> bind my-app` or `@<bot-name> bind <git-url>` in a Feishu/Lark group (as Global Admin) or `pnpm specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
     );
   }
   lines.push('  3. Run `specovo doctor` to verify readiness, then `specovo start`.');

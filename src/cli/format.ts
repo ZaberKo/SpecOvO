@@ -84,7 +84,7 @@ export function formatStatusReport(report: StatusReport): string {
     }
     const name = project.name ? ` (${s(project.name)})` : '';
     lines.push(`Project ${s(project.id)}${name}`);
-    lines.push(`  initialized: ${project.initialized ? 'yes' : 'no (awaiting Maintainer @Bot onboarding)'}`);
+    lines.push(`  initialized: ${project.initialized ? 'yes' : 'no (awaiting Maintainer onboarding mention)'}`);
     lines.push(`  repo: ${s(project.repoPath ?? '?')} @ ${s(project.baseBranch ?? '?')} (chatId=${s(project.chatId ?? '?')})`);
     if (project.overrideConfigError) {
       lines.push(`  config.jsonc: INVALID — ${s(project.overrideConfigError)}`);

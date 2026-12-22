@@ -1196,6 +1196,39 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(parseUnboundBindArguments("--upload-pack=evil core").ok).toBe(false);
     expect(parseUnboundBindArguments("relative/path").ok).toBe(false);
 
+    // Dynamic bot display name (`app_name` from `/open-apis/bot/v3/info`) renders `@SpecOvO` instead of hardcoded `@Bot`
+    const namedEnv = createMockGlobalFeishuEnv({ botOpenId: "ou_global_bot" });
+    (namedEnv.client as unknown as { request: (opts: { url: string }) => Promise<unknown> }).request = async (opts) => {
+      if (opts.url === "/open-apis/bot/v3/info") {
+        return { code: 0, bot: { open_id: "ou_global_bot", app_name: "SpecOvO" } };
+      }
+      return { code: 0, data: {} };
+    };
+    const namedGateway = new GlobalFeishuGateway({
+      store,
+      onOrchestratorTurn: () => {},
+      createSdkClient: () => namedEnv.client,
+      createWsClient: () => namedEnv.wsClient,
+    });
+    await namedGateway.startAll();
+    expect(namedGateway.getBotName()).toBe("SpecOvO");
+    const invalidBindOutcome = await namedGateway.router.handleIncomingEvent({
+      event_id: "evt_named_bot_prompt",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      message: {
+        message_id: "om_named_bot_1",
+        chat_id: "oc_named_unbound",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "@_user_1 bind /etc/secret" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
+      },
+    });
+    expect(invalidBindOutcome.kind).toBe("prompted_unbound_repo_path");
+    expect(namedEnv.repliesSent.at(-1)?.content).toContain("@SpecOvO bind my-app");
+    expect(namedEnv.repliesSent.at(-1)?.content).not.toContain("@Bot");
+    namedGateway.stopAll();
+
     const mockEnv = createMockGlobalFeishuEnv({ botOpenId: "ou_global_bot" });
 
     // 1. Missing `FEISHU_APP_SECRET` fails closed without starting WSClient

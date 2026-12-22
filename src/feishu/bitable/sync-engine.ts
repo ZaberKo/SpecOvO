@@ -1218,6 +1218,12 @@ export class BitableSyncEngine {
     }
     assertGlobalBaselineConfig(config);
 
+    await this.provisioner.refreshConfigModelOptions(
+      binding.appToken,
+      binding.globalAgentConfigTableId,
+      [config],
+    );
+
     const desiredRows = configToRoleRows(config);
     await this.reconcileOrderedTableRows(
       binding.appToken,
@@ -1310,6 +1316,12 @@ export class BitableSyncEngine {
         : preloaded !== undefined
           ? preloaded
           : await this.store.readProjectOverrideConfig(projectId);
+
+    await this.provisioner.refreshConfigModelOptions(
+      binding.appToken,
+      binding.projectConfigTableId,
+      [overrideConfig, globalConfig],
+    );
 
     if (overrideConfig !== undefined) {
       if (!Value.Check(BitableConfigSchema, overrideConfig)) {
@@ -1607,6 +1619,12 @@ export class BitableSyncEngine {
       parsed.config,
     );
 
+    await this.provisioner.refreshConfigModelOptions(
+      appToken,
+      tableId,
+      [persistedGlobal],
+    );
+
     const canonicalRows = configToRoleRows(persistedGlobal);
     if (computeTableRowsHash(effectiveRows) !== computeTableRowsHash(canonicalRows)) {
       await this.reconcileOrderedTableRows(appToken, tableId, canonicalRows);
@@ -1719,6 +1737,12 @@ export class BitableSyncEngine {
     const persistedOverride = await this.writeProjectOverrideAndRecordLocalHash(
       binding.projectId,
       parsed.config,
+    );
+
+    await this.provisioner.refreshConfigModelOptions(
+      binding.appToken,
+      binding.projectConfigTableId,
+      [persistedOverride, globalConfig],
     );
 
     const canonicalRows = configToRoleRows(persistedOverride);

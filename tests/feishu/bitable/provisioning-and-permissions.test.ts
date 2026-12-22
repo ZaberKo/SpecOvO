@@ -211,7 +211,7 @@ ${fs.readFileSync(store.paths.configPath, "utf8")}`;
     expect(globalFields.map((f) => [f.fieldName, f.type])).toEqual([
       [CONFIG_TABLE_FIELDS.role, BitableFieldType.Text],
       [CONFIG_TABLE_FIELDS.providerOrHarness, BitableFieldType.SingleSelect],
-      [CONFIG_TABLE_FIELDS.model, BitableFieldType.Text],
+      [CONFIG_TABLE_FIELDS.model, BitableFieldType.SingleSelect],
       [CONFIG_TABLE_FIELDS.thinkingLevel, BitableFieldType.SingleSelect],
       [CONFIG_TABLE_FIELDS.permission, BitableFieldType.SingleSelect],
       [CONFIG_TABLE_FIELDS.extra, BitableFieldType.Text],
@@ -221,6 +221,12 @@ ${fs.readFileSync(store.paths.configPath, "utf8")}`;
     );
     expect(providerField?.options?.map((o) => o.name)).toEqual(
       expect.arrayContaining(["claude", "codex", "agy", "pi", "anthropic", "deepseek", "openai"]),
+    );
+    const modelField = globalFields.find(
+      (f) => f.fieldName === CONFIG_TABLE_FIELDS.model,
+    );
+    expect(modelField?.options?.map((o) => o.name)).toEqual(
+      expect.arrayContaining(["auto", "claude-opus-4-6", "claude-sonnet-4-6"]),
     );
     const thinkingField = globalFields.find(
       (f) => f.fieldName === CONFIG_TABLE_FIELDS.thinkingLevel,

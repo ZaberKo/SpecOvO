@@ -36,6 +36,7 @@ export interface FeishuWsClientLike {
 export interface GlobalGatewayConnection {
   appId: string;
   botOpenId?: string;
+  botName?: string;
   domain?: FeishuDomainKind;
   feishuDomain?: string;
   client: FeishuSdkClient;
@@ -228,6 +229,7 @@ export class GlobalFeishuGateway {
       roleSync: this.roleSync,
       getClient: () => this.globalConnection?.client,
       getBotOpenId: () => this.globalConnection?.botOpenId,
+      getBotName: () => this.globalConnection?.botName,
       onOrchestratorTurn: options.onOrchestratorTurn,
       onDirectMessage: options.onDirectMessage,
       onProjectRegistered: async (project) => {
@@ -363,6 +365,10 @@ export class GlobalFeishuGateway {
     return this.globalConnection;
   }
 
+  getBotName(): string | undefined {
+    return this.globalConnection?.botName;
+  }
+
   listActiveProjectIds(): string[] {
     return [...this.activeProjectIds];
   }
@@ -399,14 +405,14 @@ export class GlobalFeishuGateway {
       });
       const eventDispatcher = this.createEventDispatcherFactory();
 
-      let botOpenId = feishuConfig.botOpenId?.trim();
-      if (!botOpenId) {
-        botOpenId = await this.tryFetchBotOpenId(client);
-      }
+      const fetchedIdentity = await this.tryFetchBotIdentity(client);
+      const botOpenId = feishuConfig.botOpenId?.trim() || fetchedIdentity.botOpenId;
+      const botName = fetchedIdentity.botName;
 
       const connection: GlobalGatewayConnection = {
         appId: credentials.appId,
         ...(botOpenId ? { botOpenId } : {}),
+        ...(botName ? { botName } : {}),
         ...(feishuConfig.domain ? { domain: feishuConfig.domain } : {}),
         ...(feishuConfig.feishuDomain ? { feishuDomain: feishuConfig.feishuDomain } : {}),
         client,
@@ -594,23 +600,31 @@ export class GlobalFeishuGateway {
     return "";
   }
 
-  private async tryFetchBotOpenId(client: FeishuSdkClient): Promise<string | undefined> {
+  private async tryFetchBotIdentity(
+    client: FeishuSdkClient,
+  ): Promise<{ botOpenId?: string; botName?: string }> {
     try {
       const response = await client.request<{
         code?: number;
-        bot?: { open_id?: string };
-        data?: { bot?: { open_id?: string } };
+        bot?: { open_id?: string; app_name?: string };
+        data?: { bot?: { open_id?: string; app_name?: string } };
       }>({
         method: "GET",
         url: "/open-apis/bot/v3/info",
       });
       if (response?.code === 0) {
-        return (response.bot?.open_id ?? response.data?.bot?.open_id)?.trim() || undefined;
+        const botObj = response.bot ?? response.data?.bot;
+        const botOpenId = botObj?.open_id?.trim() || undefined;
+        const botName = botObj?.app_name?.trim() || undefined;
+        return {
+          ...(botOpenId ? { botOpenId } : {}),
+          ...(botName ? { botName } : {}),
+        };
       }
     } catch {
       // Optional probe: tests or restricted bot scopes may omit `/bot/v3/info`.
     }
-    return undefined;
+    return {};
   }
 
   private reportError(projectId: string, error: unknown): void {

@@ -1394,5 +1394,38 @@ describe("Deterministic Bidirectional .jsonc <-> Feishu Base Sync Engine", () =>
         },
       },
     });
+
+    // Dynamically switching Provider / Harness from anthropic -> deepseek refreshes Model SingleSelect options
+    const preSwitchModelOpts = (
+      await api.listFields(globalBinding.appToken, globalBinding.globalConfigTableId)
+    )
+      .find((f) => f.fieldName === CONFIG_TABLE_FIELDS.model)!
+      .options!.map((o) => o.name);
+    expect(preSwitchModelOpts).toContain("auto");
+    expect(preSwitchModelOpts).toContain("claude-opus-4-6");
+    expect(preSwitchModelOpts).not.toContain("deepseek-flash");
+
+    const switchRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalConfigTableId,
+      recordId: orchRowId,
+      operatorId: "ou_global_admin",
+      fields: {
+        [CONFIG_TABLE_FIELDS.providerOrHarness]: "deepseek",
+        [CONFIG_TABLE_FIELDS.model]: "deepseek-flash",
+      },
+    });
+    expect(switchRes.status).toBe("applied");
+
+    const postSwitchModelOpts = (
+      await api.listFields(globalBinding.appToken, globalBinding.globalConfigTableId)
+    )
+      .find((f) => f.fieldName === CONFIG_TABLE_FIELDS.model)!
+      .options!.map((o) => o.name);
+    expect(postSwitchModelOpts).toContain("auto");
+    expect(postSwitchModelOpts).toContain("deepseek-flash");
+    expect(postSwitchModelOpts).toContain("deepseek-v4-pro");
+    expect(postSwitchModelOpts).not.toContain("claude-haiku-4-5");
   });
 });

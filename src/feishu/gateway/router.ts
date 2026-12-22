@@ -25,14 +25,26 @@ import type { GroupRoleSynchronizer } from "./role-sync.js";
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PRE_INIT_BLOCK_REPLY =
-  "This project is awaiting initial Spec setup by a Project Maintainer. Once baseline specifications are initialized and approved, team members can submit requests via @Bot.";
+export function formatBotMention(botName?: string): string {
+  const trimmed = botName?.trim();
+  return trimmed ? `@${trimmed}` : "@<bot-name>";
+}
+
+export function buildPreInitBlockReply(botName?: string): string {
+  return `This project is awaiting initial Spec setup by a Project Maintainer. Once baseline specifications are initialized and approved, team members can submit requests by mentioning ${formatBotMention(botName)}.`;
+}
+
+export function buildUnboundRepoPathPrompt(botName?: string): string {
+  const mention = formatBotMention(botName);
+  return `To bind this Feishu/Lark group to a project, pass a project name or Git URL (for example \`${mention} bind my-app\` or \`${mention} bind https://github.com/org/my-app.git\`). Optional flags: \`--id <project-id>\`, \`--branch <base-branch>\`. To bind an existing directory outside the host workspace root, run \`pnpm specovo init --repo <path>\` on the server.`;
+}
+
+export const DEFAULT_PRE_INIT_BLOCK_REPLY = buildPreInitBlockReply();
 
 export const DEFAULT_UNBOUND_NON_ADMIN_REPLY =
   "This Feishu group is not bound to a SpecOvO project yet. Binding a new repository requires a Global Admin (configured in feishu.jsonc globalAdmins) or running `specovo init` on the host.";
 
-export const DEFAULT_UNBOUND_REPO_PATH_PROMPT =
-  "To bind this Feishu/Lark group to a project, pass a project name or Git URL (for example `@Bot bind my-app` or `@Bot bind https://github.com/org/my-app.git`). Optional flags: `--id <project-id>`, `--branch <base-branch>`. To bind an existing directory outside the host workspace root, run `pnpm specovo init --repo <path>` on the server.";
+export const DEFAULT_UNBOUND_REPO_PATH_PROMPT = buildUnboundRepoPathPrompt();
 
 const GIT_URL_PREFIXES = ["https://", "http://", "ssh://", "git@"] as const;
 const FORMAL_BRANCH_NAME_PATTERN = /^[a-zA-Z0-9._/-]+$/;
@@ -51,6 +63,7 @@ export interface FeishuThreadRouterOptions {
   roleSync: GroupRoleSynchronizer;
   getClient: (projectId?: string) => FeishuSdkClient | undefined;
   getBotOpenId?: () => string | undefined | Promise<string | undefined>;
+  getBotName?: () => string | undefined | Promise<string | undefined>;
   onOrchestratorTurn: (turn: RoutedOrchestratorTurn) => void | Promise<void>;
   onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
   onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
@@ -504,10 +517,11 @@ export class FeishuThreadRouter {
   private readonly roleSync: GroupRoleSynchronizer;
   private readonly getClient: (projectId?: string) => FeishuSdkClient | undefined;
   private readonly getBotOpenId?: () => string | undefined | Promise<string | undefined>;
+  private readonly getBotName?: () => string | undefined | Promise<string | undefined>;
   private readonly onOrchestratorTurn: (turn: RoutedOrchestratorTurn) => void | Promise<void>;
   private readonly onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
   private readonly onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
-  private readonly preInitBlockMessage: string;
+  private readonly preInitBlockMessage?: string;
   private readonly unboundNonAdminReplyMessage: string;
   private readonly dedupMaxEntries: number;
 
@@ -522,10 +536,11 @@ export class FeishuThreadRouter {
     this.roleSync = options.roleSync;
     this.getClient = options.getClient;
     this.getBotOpenId = options.getBotOpenId;
+    this.getBotName = options.getBotName;
     this.onOrchestratorTurn = options.onOrchestratorTurn;
     this.onDirectMessage = options.onDirectMessage;
     this.onProjectRegistered = options.onProjectRegistered;
-    this.preInitBlockMessage = options.preInitBlockMessage ?? DEFAULT_PRE_INIT_BLOCK_REPLY;
+    this.preInitBlockMessage = options.preInitBlockMessage;
     this.unboundNonAdminReplyMessage =
       options.unboundNonAdminReplyMessage ?? DEFAULT_UNBOUND_NON_ADMIN_REPLY;
     this.dedupMaxEntries = options.dedupMaxEntries ?? 5_000;
@@ -745,10 +760,11 @@ export class FeishuThreadRouter {
     if (!project.initialized && senderRole !== "Maintainer") {
       if (parsed.isBotMention) {
         const replyTargetId = rawRootId ?? messageId;
+        const botName = await this.getBotName?.();
         const replyRes = await this.sendThreadTextReply(
           projectId,
           replyTargetId,
-          this.preInitBlockMessage,
+          this.preInitBlockMessage ?? buildPreInitBlockReply(botName),
         );
         return {
           kind: "blocked_pre_init_member",
@@ -814,7 +830,8 @@ export class FeishuThreadRouter {
     const { event, parsed, chatId, messageId, replyTargetId, senderId, timestamp } = params;
 
     const promptInvalid = async (reason: string): Promise<MessageRouteOutcome> => {
-      const replyText = `${reason}.\n${DEFAULT_UNBOUND_REPO_PATH_PROMPT}`;
+      const botName = await this.getBotName?.();
+      const replyText = `${reason}.\n${buildUnboundRepoPathPrompt(botName)}`;
       const replyRes = await this.sendThreadTextReply(undefined, replyTargetId, replyText);
       return {
         kind: "prompted_unbound_repo_path",

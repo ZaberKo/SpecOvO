@@ -140,8 +140,12 @@ export const ONE_CLICK_REVERT_OPTIONS = [
 
 export const TASK_STAGE_OPTIONS: readonly BitableTaskStage[] = TASK_STAGES;
 
+export const DEFAULT_MAX_MODELS_PER_PROVIDER = 50;
+
+const BUILTIN_MODEL_CATALOG = builtinModels();
+
 export const BUILTIN_WORKFLOW_PROVIDER_IDS: readonly string[] = Object.freeze(
-  [...new Set(builtinModels().getProviders().map((provider) => provider.id))].sort(),
+  [...new Set(BUILTIN_MODEL_CATALOG.getProviders().map((provider) => provider.id))].sort(),
 );
 
 export const PROVIDER_AND_HARNESS_OPTIONS: readonly string[] = Object.freeze([
@@ -150,6 +154,93 @@ export const PROVIDER_AND_HARNESS_OPTIONS: readonly string[] = Object.freeze([
     (providerId) => !(CODING_HARNESS_VALUES as readonly string[]).includes(providerId),
   ),
 ]);
+
+/**
+ * Collects active workflow provider IDs and configured model IDs across one or more
+ * `Config` layers so the `Model` `SingleSelect` dropdown stays scoped to the providers
+ * actually in use on that table.
+ */
+export function extractConfigActiveProvidersAndModels(
+  ...configs: Array<BitableConfig | undefined>
+): { activeProviders: string[]; extraModels: string[] } {
+  const providers: string[] = [];
+  const seenProviders = new Set<string>();
+  const models: string[] = [];
+  const seenModels = new Set<string>();
+
+  const addProvider = (raw?: string) => {
+    const trimmed = raw?.trim();
+    if (trimmed && !seenProviders.has(trimmed)) {
+      seenProviders.add(trimmed);
+      providers.push(trimmed);
+    }
+  };
+  const addModel = (raw?: string) => {
+    const trimmed = raw?.trim();
+    if (trimmed && !seenModels.has(trimmed)) {
+      seenModels.add(trimmed);
+      models.push(trimmed);
+    }
+  };
+
+  for (const cfg of configs) {
+    if (!cfg) {
+      continue;
+    }
+    addProvider(cfg.workflow?.orchestrator?.provider);
+    addProvider(cfg.workflow?.subagent?.provider);
+    addModel(cfg.workflow?.orchestrator?.model);
+    addModel(cfg.workflow?.subagent?.model);
+    addModel(cfg.development?.coder?.model);
+    addModel(cfg.development?.reviewer?.model);
+  }
+
+  return { activeProviders: providers, extraModels: models };
+}
+
+/**
+ * Builds the curated `SingleSelect` option list for the `Model` column scoped to the
+ * currently selected `activeProviders` (`"auto"` + `@earendil-works/pi-ai` models per
+ * active provider, capped at `maxPerProvider`, plus any currently configured `extraModels`).
+ */
+export function buildModelSelectOptions(
+  activeProviders?: Iterable<string>,
+  extraModels?: Iterable<string>,
+  maxPerProvider = DEFAULT_MAX_MODELS_PER_PROVIDER,
+): string[] {
+  const options: string[] = ["auto"];
+  const seen = new Set<string>(options);
+
+  const pushUnique = (raw?: string) => {
+    const trimmed = raw?.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      options.push(trimmed);
+    }
+  };
+
+  if (activeProviders) {
+    for (const rawProvider of activeProviders) {
+      const providerId = rawProvider.trim();
+      if (!providerId) {
+        continue;
+      }
+      const providerModels = BUILTIN_MODEL_CATALOG.getModels(providerId);
+      const limit = Math.max(0, maxPerProvider);
+      for (let idx = 0; idx < providerModels.length && idx < limit; idx += 1) {
+        pushUnique(providerModels[idx]?.id);
+      }
+    }
+  }
+
+  if (extraModels) {
+    for (const rawModel of extraModels) {
+      pushUnique(rawModel);
+    }
+  }
+
+  return options;
+}
 
 const SAFE_PROVIDER_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 const SAFE_MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$/;
@@ -340,26 +431,43 @@ export function formatCliArgsArray(args: readonly string[] | undefined): string 
     .join(" ");
 }
 
+export interface RoleConfigFieldSchemaOptions {
+  readonly extraProviders?: Iterable<string>;
+  readonly activeProviders?: Iterable<string>;
+  readonly extraModels?: Iterable<string>;
+}
+
 /**
  * Builds the 6 symmetric field schemas shared identically by `SpecOvO Global Config`
  * (`Global Config`) and every project's `Project Config Table` (Sheet B).
  *
  * - `Role` remains `Text` because Feishu Bitable requires the primary index column to be a
  *   primary-capable field type (and backend TypeScript enforces the 4 pinned role rows).
- * - `Provider / Harness`, `Thinking Level`, and `Permission` use `SingleSelect` dropdowns
- *   pre-populated with canonical schema options (coding harnesses + `@earendil-works/pi-ai`
- *   providers + any configured custom providers, `THINKING_LEVEL_VALUES`, and
- *   `DEVELOPMENT_PERMISSION_VALUES`).
- * - `Model` and `Extra (Args / Options)` remain `Text` for provider-specific model IDs,
- *   JSON options, and CLI flag lists.
+ * - `Provider / Harness`, `Model`, `Thinking Level`, and `Permission` use `SingleSelect`
+ *   dropdowns pre-populated from canonical schemas (`Provider / Harness` from coding
+ *   harnesses + `@earendil-works/pi-ai` providers, `Model` dynamically scoped to `"auto"` +
+ *   the active providers' `@earendil-works/pi-ai` models + configured models, `Thinking Level`
+ *   from `THINKING_LEVEL_VALUES`, and `Permission` from `DEVELOPMENT_PERMISSION_VALUES`).
+ * - `Extra (Args / Options)` remains `Text` for JSON options and CLI flag lists.
  */
 export function buildRoleConfigFieldSchemas(
-  extraProviderOrHarnessNames?: Iterable<string>,
+  options?: Iterable<string> | RoleConfigFieldSchemaOptions,
 ): BitableFieldSchema[] {
+  const normalized: RoleConfigFieldSchemaOptions =
+    options && Symbol.iterator in Object(options)
+      ? {
+          extraProviders: options as Iterable<string>,
+          activeProviders: options as Iterable<string>,
+        }
+      : ((options as RoleConfigFieldSchemaOptions | undefined) ?? {});
+
   const providerOptions: string[] = [...PROVIDER_AND_HARNESS_OPTIONS];
   const seenProviders = new Set(providerOptions);
-  if (extraProviderOrHarnessNames) {
-    for (const raw of extraProviderOrHarnessNames) {
+  for (const source of [normalized.extraProviders, normalized.activeProviders]) {
+    if (!source) {
+      continue;
+    }
+    for (const raw of source) {
       const trimmed = raw.trim();
       if (trimmed.length > 0 && !seenProviders.has(trimmed)) {
         seenProviders.add(trimmed);
@@ -368,6 +476,11 @@ export function buildRoleConfigFieldSchemas(
     }
   }
 
+  const modelOptions = buildModelSelectOptions(
+    normalized.activeProviders,
+    normalized.extraModels,
+  );
+
   return [
     { fieldName: CONFIG_TABLE_FIELDS.role, type: BitableFieldType.Text },
     {
@@ -375,7 +488,11 @@ export function buildRoleConfigFieldSchemas(
       type: BitableFieldType.SingleSelect,
       options: providerOptions.map((name) => ({ name })),
     },
-    { fieldName: CONFIG_TABLE_FIELDS.model, type: BitableFieldType.Text },
+    {
+      fieldName: CONFIG_TABLE_FIELDS.model,
+      type: BitableFieldType.SingleSelect,
+      options: modelOptions.map((name) => ({ name })),
+    },
     {
       fieldName: CONFIG_TABLE_FIELDS.thinkingLevel,
       type: BitableFieldType.SingleSelect,

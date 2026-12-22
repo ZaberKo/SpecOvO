@@ -53,7 +53,7 @@ Under **Permissions & Scopes -> Batch import/export permissions -> Import Permis
 
 | Feature Area | Required Scopes (Tenant / App) | Used By |
 | --- | --- | --- |
-| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@Bot` turns, CardKit v1 streaming reply cards, thread progress cards, Maintainer DM approval cards, Bot DM `/config`. |
+| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@<bot-name>` turns, CardKit v1 streaming reply cards, thread progress cards, Maintainer DM approval cards, Bot DM `/config`. |
 | **Group Roster & Roles** | `im:chat:readonly`, `im:chat.members:read`, `im:chat.members:bot_access` | Live 1:1 `Owner` + `Group Admins` -> `Maintainer` and regular member -> `Member` sync (`im.chat.get`, `im.chatMembers.get`). |
 | **Cloud Docs (`docx`)** | `docx:document` (`docx:document:create`, `docx:document:readonly`) | 1:1 `spec/` Cloud Docs mirror and single-page Gate-1 / Gate-2 folded review documents. |
 | **Drive, Media, Events & Comments** | `drive:drive`, `docs:document.comment:read`, `docs:document.comment:create`, `docs:document.comment:update`, `docs:event:subscribe`, `docs:permission.member`, `docs:permission.setting` | Creating `specs/` / `changes/` / `archive/` folders, uploading verification proofs, batch inline review comments, locking link sharing, and subscribing to Bitable events (`drive.file.subscribe`). |
@@ -68,7 +68,7 @@ Under **Events & Callbacks**:
 1. Set **Subscription Mode** to **Receive events through persistent connection (WebSocket / Long Connection)**.
    - Note: Feishu requires a live WebSocket client once when saving Long Connection mode. Run `specovo setup` and start `specovo start` while clicking Save in the console.
 2. Add these **Events**:
-   - `im.message.receive_v1` — Group `@Bot` turns (including new-project binding), active thread follow-ups, and Bot DMs.
+   - `im.message.receive_v1` — Group `@<bot-name>` turns (including new-project binding), active thread follow-ups, and Bot DMs.
    - `im.chat.updated_v1` — Group owner transfer and group admin changes.
    - `im.chat.member.user.added_v1` — Member joined a project group.
    - `im.chat.member.user.deleted_v1` — Member removed from a project group.
@@ -97,7 +97,7 @@ This writes non-secret Bot metadata to `~/.specovo/feishu.jsonc` and saves `FEIS
   "appId": "cli_xxxxxxxxxxxx",
   "appSecretEnvVar": "FEISHU_APP_SECRET",
   "domain": "feishu",
-  // Managed workspace root for zero-path Feishu `@Bot bind` (defaults to ~/specovo-repos):
+  // Managed workspace root for zero-path Feishu `@<bot-name> bind` (defaults to ~/specovo-repos):
   "reposDir": "/home/you/specovo-repos",
   // Optional custom enterprise subdomain for Cloud Docs & Bitable links:
   // "feishuDomain": "https://acme.feishu.cn",
@@ -136,10 +136,10 @@ Create one dedicated Feishu group per Target Repository and invite the global Bo
 With `pnpm specovo start` running, invite the Bot to a new unbound group and have a user listed in `feishu.jsonc` `globalAdmins` post a project name or Git URL (never a server filesystem path):
 
 ```text
-@Bot bind my-app
+@<bot-name> bind my-app
 ```
 
-(Or `@Bot bind https://github.com/org/my-app.git` to clone a remote repository; optional `--id <project-id>` and `--branch <branch>` flags are supported.) SpecOvO creates or clones `<reposDir>/my-app` strictly inside the host-configured `reposDir` (default `~/specovo-repos`, rejecting any arbitrary host paths from chat), writes `~/.specovo/projects/my-app/project.jsonc` bound to that group's `chatId`, syncs the group's `Maintainer`/`Member` roster, and begins first-time project initialization in the thread. Non-`globalAdmins` mentioning `@Bot` in an unbound group receive a concise authorization notice without touching disk.
+(Or `@<bot-name> bind https://github.com/org/my-app.git` to clone a remote repository; optional `--id <project-id>` and `--branch <branch>` flags are supported.) SpecOvO creates or clones `<reposDir>/my-app` strictly inside the host-configured `reposDir` (default `~/specovo-repos`, rejecting any arbitrary host paths from chat), writes `~/.specovo/projects/my-app/project.jsonc` bound to that group's `chatId`, syncs the group's `Maintainer`/`Member` roster, and begins first-time project initialization in the thread. Non-`globalAdmins` mentioning `@<bot-name>` in an unbound group receive a concise authorization notice without touching disk.
 
 ### Path B: Register Locally via `pnpm specovo init` (Custom Host Paths)
 

@@ -1216,7 +1216,7 @@ export class GateWorkflowEngine {
     await this.replyToThread(
       project.id,
       task.slug,
-      `Baseline Spec approved by ${event.operatorName} and merged into \`${project.baseBranch}\`. Project initialization is complete: Project Members can now @Bot to submit requests.`,
+      `Baseline Spec approved by ${event.operatorName} and merged into \`${project.baseBranch}\`. Project initialization is complete: Project Members can now mention the bot to submit requests.`,
     );
     await this.options.onProjectInitialized?.(project.id);
   }
