@@ -87,6 +87,32 @@ function bootstrapFallbackSkeleton(specovoHome) {
   }
   copyBundledSkillsFallback(specovoHome);
 
+  const schemaStubs = {
+    'feishu.schema.json': 'SpecOvO Global Feishu Bot Configuration',
+    'config.schema.json': 'SpecOvO Symmetric Runtime Configuration',
+    'project.schema.json': 'SpecOvO Per-Project Repository & Feishu Group Binding',
+    'task.schema.json': 'SpecOvO Tier-3 Task State',
+  };
+  for (const [fileName, title] of Object.entries(schemaStubs)) {
+    const schemaPath = path.join(specovoHome, 'schemas', fileName);
+    if (!fs.existsSync(schemaPath)) {
+      fs.writeFileSync(
+        schemaPath,
+        `${JSON.stringify(
+          {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $id: `https://specovo.internal/schemas/${fileName}`,
+            title,
+            type: 'object',
+          },
+          null,
+          2,
+        )}\n`,
+        { encoding: 'utf8', mode: 0o644 },
+      );
+    }
+  }
+
   const feishuPath = path.join(specovoHome, 'feishu.jsonc');
   if (!fs.existsSync(feishuPath)) {
     const feishuContent = [

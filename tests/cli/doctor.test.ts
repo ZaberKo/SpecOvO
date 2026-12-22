@@ -1,9 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { describe, expect, it } from 'vitest';
-import { resolveOrchestratorRuntimeOptions } from '../../src/agents/orchestrator.js';
+import {
+  resolveOrchestratorRuntimeOptions,
+  withRoleBaseUrlModels,
+} from '../../src/agents/orchestrator.js';
 import {
   classifyBwrapNamespaceFailure,
   runDoctor,
@@ -781,5 +786,294 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(resolveFeishuWebOrigin({ domain: 'feishu', feishuDomain: 'acme.feishu.cn' })).toBe(
       'https://acme.feishu.cn',
     );
+  });
+
+  it('isolates baseUrl, apiKeyEnvVar, and wire api across roles and projects sharing the same provider via live 127.0.0.1 HTTP probes', async () => {
+    const startMockLlmServer = (label: string) => {
+      const hits: Array<{
+        url: string;
+        authorization?: string;
+        xApiKey?: string;
+      }> = [];
+      const server = http.createServer((req, res) => {
+        hits.push({
+          url: req.url ?? '',
+          authorization: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+          xApiKey: typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined,
+        });
+        req.resume();
+        req.on('end', () => {
+          if ((req.url ?? '').includes('/messages')) {
+            // Anthropic Messages SSE response
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write(
+              `event: message_start\ndata: ${JSON.stringify({
+                type: 'message_start',
+                message: {
+                  id: `msg_${label}`,
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-sonnet-4-6',
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 5, output_tokens: 1 },
+                },
+              })}\n\n`,
+            );
+            res.write(
+              `event: content_block_start\ndata: ${JSON.stringify({
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'text', text: '' },
+              })}\n\n`,
+            );
+            res.write(
+              `event: content_block_delta\ndata: ${JSON.stringify({
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'text_delta', text: `anthropic-${label}` },
+              })}\n\n`,
+            );
+            res.write(
+              `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+            );
+            res.write(
+              `event: message_delta\ndata: ${JSON.stringify({
+                type: 'message_delta',
+                delta: { stop_reason: 'end_turn', stop_sequence: null },
+                usage: { output_tokens: 3 },
+              })}\n\n`,
+            );
+            res.end(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+            return;
+          }
+
+          // OpenAI Chat Completions SSE response
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({
+              id: `chatcmpl_${label}`,
+              object: 'chat.completion.chunk',
+              created: 1700000000,
+              model: 'vllm-model',
+              choices: [{ index: 0, delta: { role: 'assistant', content: `openai-${label}` }, finish_reason: null }],
+            })}\n\n`,
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              id: `chatcmpl_${label}`,
+              object: 'chat.completion.chunk',
+              created: 1700000000,
+              model: 'vllm-model',
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+            })}\n\n`,
+          );
+          res.end('data: [DONE]\n\n');
+        });
+      });
+
+      return new Promise<{
+        url: string;
+        hits: typeof hits;
+        close: () => Promise<void>;
+      }>((resolve) => {
+        server.listen(0, '127.0.0.1', () => {
+          const port = (server.address() as AddressInfo).port;
+          resolve({
+            url: `http://127.0.0.1:${port}`,
+            hits,
+            close: () => new Promise<void>((done) => server.close(() => done())),
+          });
+        });
+      });
+    };
+
+    const serverA = await startMockLlmServer('serverA');
+    const serverB = await startMockLlmServer('serverB');
+    try {
+      const seeded = seedHealthyHome('doctor-multi-baseurl-isolation');
+      const betaRepo = path.join(seeded.root, 'beta-repo');
+      initGitRepo(betaRepo);
+      seeded.store.writeProjectConfig(
+        buildProjectConfig(betaRepo, { id: 'proj-beta', chatId: 'oc_beta_group' }),
+      );
+
+      // Scenario A: Global / proj-alpha uses built-in `anthropic` WITHOUT `baseUrl`, while `proj-beta`
+      // overrides `anthropic` to `serverB.url` with its own `PROJ_BETA_KEY`.
+      seeded.store.writeGlobalConfig({
+        workflow: {
+          orchestrator: {
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+          },
+        },
+        development: {
+          coder: { harness: 'claude', permission: 'auto' },
+        },
+      });
+      seeded.store.writeProjectOverrideConfig('proj-beta', {
+        workflow: {
+          orchestrator: {
+            baseUrl: serverB.url,
+            apiKeyEnvVar: 'PROJ_BETA_KEY',
+          },
+        },
+      });
+
+      const testEnv: NodeJS.ProcessEnv = {
+        ...seeded.env,
+        ANTHROPIC_API_KEY: 'ambient-global-anthropic-key',
+        PROJ_BETA_KEY: 'proj-beta-scoped-key',
+        ORCH_KEY: 'orch-scoped-key',
+        SUB_KEY: 'sub-scoped-key',
+        ORCH_VLLM_KEY: 'orch-vllm-secret',
+        SUB_VLLM_KEY: 'sub-vllm-secret',
+      };
+      const sharedModels = createConfiguredModels({
+        store: seeded.store,
+        env: testEnv,
+        piAuthPath: null,
+      });
+      syncConfiguredWorkflowModels(
+        sharedModels,
+        seeded.store.readGlobalConfig(),
+        [seeded.store.readProjectOverrideConfig('proj-beta')!],
+      );
+
+      // Un-overridden `proj-alpha` MUST retain native `https://api.anthropic.com` and ambient key!
+      const alphaEff = seeded.store.resolveEffectiveConfig(PROJECT_ID);
+      const alphaModels = withRoleBaseUrlModels(sharedModels, alphaEff.workflow.orchestrator, testEnv);
+      expect(alphaModels.getModel('anthropic', 'claude-sonnet-4-6')?.baseUrl).toBe(
+        'https://api.anthropic.com',
+      );
+      expect((await alphaModels.getAuth('anthropic'))?.auth.apiKey).toBe(
+        'ambient-global-anthropic-key',
+      );
+
+      // `proj-beta` hits `serverB` with `proj-beta-scoped-key`!
+      const betaEff = seeded.store.resolveEffectiveConfig('proj-beta');
+      const betaModels = withRoleBaseUrlModels(sharedModels, betaEff.workflow.orchestrator, testEnv);
+      const betaModel = betaModels.getModel('anthropic', 'claude-sonnet-4-6')!;
+      expect(betaModel.baseUrl).toBe(serverB.url);
+      const betaReply = await betaModels.completeSimple(betaModel, {
+        messages: [{ role: 'user', content: 'ping', timestamp: Date.now() }],
+      });
+      expect(betaReply.content).toEqual([{ type: 'text', text: 'anthropic-serverB' }]);
+      expect(serverB.hits).toHaveLength(1);
+      expect(serverB.hits[0]?.xApiKey).toBe('proj-beta-scoped-key');
+      expect(serverA.hits).toHaveLength(0);
+
+      // Scenario B: Same built-in provider (`anthropic`) with two distinct `baseUrl`s (`serverA` vs `serverB`)
+      // and two distinct `apiKeyEnvVar`s (`ORCH_KEY` vs `SUB_KEY`) across `orchestrator` and `subagent`!
+      serverA.hits.length = 0;
+      serverB.hits.length = 0;
+      seeded.store.writeGlobalConfig({
+        workflow: {
+          orchestrator: {
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            baseUrl: serverA.url,
+            apiKeyEnvVar: 'ORCH_KEY',
+          },
+          subagent: {
+            model: 'claude-haiku-4-5',
+            baseUrl: serverB.url,
+            apiKeyEnvVar: 'SUB_KEY',
+          },
+        },
+        development: {
+          coder: { harness: 'claude', permission: 'auto' },
+        },
+      });
+      syncConfiguredWorkflowModels(sharedModels, seeded.store.readGlobalConfig());
+
+      const sameBuiltinEff = seeded.store.resolveEffectiveConfig();
+      const orchBuiltinModels = withRoleBaseUrlModels(
+        sharedModels,
+        sameBuiltinEff.workflow.orchestrator,
+        testEnv,
+      );
+      const subBuiltinModels = withRoleBaseUrlModels(
+        sharedModels,
+        sameBuiltinEff.workflow.subagent,
+        testEnv,
+      );
+
+      const orchBuiltinReply = await orchBuiltinModels.completeSimple(
+        orchBuiltinModels.getModel('anthropic', 'claude-sonnet-4-6')!,
+        { messages: [{ role: 'user', content: 'from orch', timestamp: Date.now() }] },
+      );
+      const subBuiltinReply = await subBuiltinModels.completeSimple(
+        subBuiltinModels.getModel('anthropic', 'claude-haiku-4-5')!,
+        { messages: [{ role: 'user', content: 'from sub', timestamp: Date.now() }] },
+      );
+
+      expect(orchBuiltinReply.content).toEqual([{ type: 'text', text: 'anthropic-serverA' }]);
+      expect(subBuiltinReply.content).toEqual([{ type: 'text', text: 'anthropic-serverB' }]);
+      expect(serverA.hits).toHaveLength(1);
+      expect(serverA.hits[0]?.xApiKey).toBe('orch-scoped-key');
+      expect(serverB.hits).toHaveLength(1);
+      expect(serverB.hits[0]?.xApiKey).toBe('sub-scoped-key');
+
+      // Scenario C: Same custom provider (`vllm`) with distinct `baseUrl`s, distinct `apiKeyEnvVar`s,
+      // AND distinct wire protocols (`openai-completions` vs `anthropic-messages`)!
+      serverA.hits.length = 0;
+      serverB.hits.length = 0;
+      seeded.store.writeGlobalConfig({
+        workflow: {
+          orchestrator: {
+            provider: 'vllm',
+            model: 'vllm-orch-model',
+            baseUrl: `${serverA.url}/v1`,
+            apiKeyEnvVar: 'ORCH_VLLM_KEY',
+            parameters: { api: 'openai-completions' },
+          },
+          subagent: {
+            provider: 'vllm',
+            model: 'vllm-sub-model',
+            baseUrl: serverB.url,
+            apiKeyEnvVar: 'SUB_VLLM_KEY',
+            parameters: { api: 'anthropic-messages' },
+          },
+        },
+        development: {
+          coder: { harness: 'claude', permission: 'auto' },
+        },
+      });
+      syncConfiguredWorkflowModels(sharedModels, seeded.store.readGlobalConfig());
+
+      const customEff = seeded.store.resolveEffectiveConfig();
+      const orchCustomModels = withRoleBaseUrlModels(
+        sharedModels,
+        customEff.workflow.orchestrator,
+        testEnv,
+      );
+      const subCustomModels = withRoleBaseUrlModels(
+        sharedModels,
+        customEff.workflow.subagent,
+        testEnv,
+      );
+
+      const orchCustomReply = await orchCustomModels.completeSimple(
+        orchCustomModels.getModel('vllm', 'vllm-orch-model')!,
+        { messages: [{ role: 'user', content: 'orch vllm', timestamp: Date.now() }] },
+      );
+      const subCustomReply = await subCustomModels.completeSimple(
+        subCustomModels.getModel('vllm', 'vllm-sub-model')!,
+        { messages: [{ role: 'user', content: 'sub vllm', timestamp: Date.now() }] },
+      );
+
+      expect(orchCustomReply.content).toEqual([{ type: 'text', text: 'openai-serverA' }]);
+      expect(subCustomReply.content).toEqual([{ type: 'text', text: 'anthropic-serverB' }]);
+      expect(serverA.hits).toHaveLength(1);
+      expect(serverA.hits[0]?.authorization).toBe('Bearer orch-vllm-secret');
+      expect(serverB.hits).toHaveLength(1);
+      expect(serverB.hits[0]?.xApiKey).toBe('sub-vllm-secret');
+    } finally {
+      await serverA.close();
+      await serverB.close();
+    }
   });
 });

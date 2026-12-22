@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Models } from '@earendil-works/pi-ai';
+import { withRoleBaseUrlModels } from '../agents/orchestrator.js';
 import { isHostNamespaceSeccompBlocked } from '../execution/bwrap-sandbox.js';
 import { validateBashBinary, validateBranchRefName, validateBwrapBinary } from '../execution/security.js';
 import {
@@ -805,8 +806,9 @@ async function checkWorkflowRoleModelAndSecret(params: {
     }
   }
 
-  const provider = models.getProvider(providerId);
-  const resolvedModel = provider ? models.getModel(providerId, modelId) : undefined;
+  const roleModels = withRoleBaseUrlModels(models, roleConfig, effectiveEnv);
+  const provider = roleModels.getProvider(providerId);
+  const resolvedModel = provider ? roleModels.getModel(providerId, modelId) : undefined;
   if (!provider) {
     out.add({
       id: modelCheckId,
@@ -873,7 +875,7 @@ async function checkWorkflowRoleModelAndSecret(params: {
     return;
   }
 
-  const authCheck = await models.checkAuth(providerId);
+  const authCheck = await roleModels.checkAuth(providerId);
   if (authCheck) {
     out.add({
       id: secretCheckId,

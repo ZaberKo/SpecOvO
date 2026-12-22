@@ -616,7 +616,7 @@ export class GateWorkflowEngine {
     const subagentRole = effective?.workflow.subagent;
     const runtimeOpts = subagentRole ? resolveWorkflowRoleRuntimeOptions(subagentRole) : undefined;
     const effectiveModels = subagentRole
-      ? withRoleBaseUrlModels(this.options.models, subagentRole)
+      ? withRoleBaseUrlModels(this.options.models, subagentRole, () => this.store.getEffectiveEnv())
       : this.options.models;
     const effectiveModel =
       this.options.auditorModel ??
@@ -1252,7 +1252,9 @@ export class GateWorkflowEngine {
         sandboxStage: 'post_gate_1',
         ...(approvedSpecCommitSha ? { approvedSpecCommitSha } : {}),
         worktreePort: this.worktreePort,
-        models: withRoleBaseUrlModels(this.options.models, effective.workflow.subagent),
+        models: withRoleBaseUrlModels(this.options.models, effective.workflow.subagent, () =>
+          this.store.getEffectiveEnv(),
+        ),
         ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
         ...(this.options.safetyMaxRounds ? { safetyMaxRounds: this.options.safetyMaxRounds } : {}),
         ...(this.options.heartbeatIntervalMs !== undefined
@@ -2217,7 +2219,9 @@ export class GateWorkflowEngine {
         ? { archivedChangeRelativePath: context.archiveRelativePath }
         : {}),
       ...(postSyncSpecHeadSha ? { approvedSpecCommitSha: postSyncSpecHeadSha } : {}),
-      models: withRoleBaseUrlModels(this.options.models, effective.workflow.subagent),
+      models: withRoleBaseUrlModels(this.options.models, effective.workflow.subagent, () =>
+        this.store.getEffectiveEnv(),
+      ),
       ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
       ...(this.options.safetyMaxRounds ? { safetyMaxRounds: this.options.safetyMaxRounds } : {}),
       ...(this.options.heartbeatIntervalMs !== undefined

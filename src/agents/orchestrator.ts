@@ -9,11 +9,15 @@ import {
 } from '@earendil-works/chord/context';
 import {
   contentText,
+  ModelsError,
+  type AnyModel,
   type Api,
+  type AuthOperationOptions,
   type Context as AiContext,
   type Model,
   type Models,
   type ModelsApiStreamOptions,
+  type Provider,
 } from '@earendil-works/pi-ai';
 import {
   AssistantEntry,
@@ -46,6 +50,7 @@ import {
   DevelopmentRoleConfigSchema,
   ORCHESTRATOR_VISIBLE_SKILL_NAMES,
   SpecovoStore,
+  loadSpecovoDotEnv,
   resolveEffectiveConfigFromLayers,
   type Config,
   type DevelopmentRoleConfig,
@@ -207,81 +212,279 @@ export function resolveWorkflowRoleRuntimeOptions(
 
 export const resolveOrchestratorRuntimeOptions = resolveWorkflowRoleRuntimeOptions;
 
+const SPECOVO_MODELS_META = Symbol.for('specovo.models.meta');
+
+interface AttachedModelsMeta {
+  readonly baseProviders?: ReadonlyMap<string, Provider<Api>>;
+  readonly resolveEffectiveEnv?: () => NodeJS.ProcessEnv;
+}
+
+function resolveRoleWireApi(
+  parameters: ResolvedWorkflowRoleConfig['parameters'],
+  fallback: Api,
+): Api {
+  const rawApi = typeof parameters?.api === 'string' ? parameters.api.trim().toLowerCase() : '';
+  if (rawApi === 'anthropic-messages') {
+    return 'anthropic-messages';
+  }
+  if (rawApi === 'openai-responses') {
+    return 'openai-responses';
+  }
+  if (rawApi === 'openai-completions') {
+    return 'openai-completions';
+  }
+  return fallback;
+}
+
 /**
- * Wraps a `Models` catalog with a non-mutating per-role `baseUrl` override when `role.baseUrl`
- * is configured, allowing `workflow.orchestrator` and `workflow.subagent` (or different projects)
- * to target distinct custom endpoints simultaneously without mutating global provider state.
+ * Wraps a shared `Models` catalog in a non-mutating per-role view enforcing exact
+ * `role.baseUrl` (restoring native built-in provider `baseUrl` when `role.baseUrl`
+ * is unset so sibling project/role proxies never hijack un-overridden traffic),
+ * per-role `role.apiKeyEnvVar` isolation (preventing same-provider credential bleed),
+ * and per-role custom endpoint `parameters` (`api`, `contextWindow`, `maxTokens`, `reasoning`).
  */
 export function withRoleBaseUrlModels(
   baseModels: Models,
-  role: Pick<ResolvedWorkflowRoleConfig, 'provider' | 'model' | 'baseUrl'>,
+  role: Pick<
+    ResolvedWorkflowRoleConfig,
+    'provider' | 'model' | 'baseUrl' | 'apiKeyEnvVar' | 'parameters'
+  >,
+  envOrResolver?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv),
 ): Models {
-  const customBaseUrl = role.baseUrl?.trim().replace(/\/+$/, '');
-  if (!customBaseUrl) {
-    return baseModels;
-  }
+  const customBaseUrl = role.baseUrl?.trim().replace(/\/+$/, '') || undefined;
+  const meta = (baseModels as unknown as Record<symbol, AttachedModelsMeta | undefined>)[
+    SPECOVO_MODELS_META
+  ];
+  const nativeProvider = meta?.baseProviders?.get(role.provider);
 
-  const rewriteIfTarget = <TApi extends Api>(model: Model<TApi>): Model<TApi> =>
-    model.provider === role.provider ? { ...model, baseUrl: customBaseUrl } : model;
+  const resolveEnv = (): NodeJS.ProcessEnv => {
+    if (envOrResolver !== undefined && typeof envOrResolver !== 'function') {
+      return envOrResolver;
+    }
+    if (meta?.resolveEffectiveEnv) {
+      return meta.resolveEffectiveEnv();
+    }
+    if (typeof envOrResolver === 'function') {
+      return envOrResolver();
+    }
+    return process.env;
+  };
+
+  const resolveNativeBaseUrlForModel = (modelId: string, fallback: string): string => {
+    if (!nativeProvider) {
+      return fallback;
+    }
+    const nativeMatch = nativeProvider.getModels().find((m) => m.id === modelId);
+    return nativeMatch?.baseUrl ?? nativeProvider.baseUrl ?? fallback;
+  };
+
+  const applyRoleParameters = <TApi extends Api>(
+    model: Model<TApi>,
+    effectiveBaseUrl: string,
+  ): Model<TApi> => {
+    const isCustomProvider = !nativeProvider && customBaseUrl !== undefined;
+    const ctxParam = role.parameters?.contextWindow;
+    const maxTokensParam = role.parameters?.maxTokens;
+    const reasoningParam = role.parameters?.reasoning;
+    const nextApi = isCustomProvider
+      ? (resolveRoleWireApi(role.parameters, model.api) as TApi)
+      : model.api;
+    return {
+      ...model,
+      api: nextApi,
+      baseUrl: effectiveBaseUrl,
+      ...(typeof ctxParam === 'number' && Number.isInteger(ctxParam) && ctxParam >= 1024
+        ? { contextWindow: ctxParam }
+        : {}),
+      ...(typeof maxTokensParam === 'number' &&
+      Number.isInteger(maxTokensParam) &&
+      maxTokensParam >= 256
+        ? { maxTokens: maxTokensParam }
+        : {}),
+      ...(typeof reasoningParam === 'boolean' ? { reasoning: reasoningParam } : {}),
+    };
+  };
+
+  const rewriteIfTarget = <TApi extends Api>(model: Model<TApi>): Model<TApi> => {
+    if (model.provider !== role.provider) {
+      return model;
+    }
+    const effectiveBaseUrl =
+      customBaseUrl ?? resolveNativeBaseUrlForModel(model.id, model.baseUrl);
+    return applyRoleParameters(model, effectiveBaseUrl);
+  };
+
+  const resolveRoleApiKeyOverride = (): string | undefined => {
+    const envVar = role.apiKeyEnvVar?.trim();
+    if (envVar) {
+      const env = resolveEnv();
+      const raw = env[envVar];
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        return raw.trim();
+      }
+      if (meta) {
+        throw new ModelsError(
+          'auth',
+          `Required secret environment variable "${envVar}" for provider "${role.provider}" is not set`,
+        );
+      }
+      return undefined;
+    }
+    // For custom non-built-in providers where `role.apiKeyEnvVar` is omitted, ensure keyless
+    // empty apiKey so another role's global `apiKeyEnvVar` never bleeds across endpoints.
+    if (meta && !nativeProvider && customBaseUrl !== undefined) {
+      return '';
+    }
+    return undefined;
+  };
+
+  const withScopedOptions = <TOpts extends { apiKey?: string } | undefined>(
+    providerId: string,
+    options: TOpts,
+  ): TOpts => {
+    if (providerId !== role.provider || options?.apiKey !== undefined) {
+      return options;
+    }
+    const scopedKey = resolveRoleApiKeyOverride();
+    if (scopedKey === undefined) {
+      return options;
+    }
+    return {
+      ...(options ?? {}),
+      apiKey: scopedKey,
+    } as TOpts;
+  };
 
   const proxy = Object.create(baseModels) as Models;
   return Object.assign(proxy, {
+    getProvider(id: string): Provider<Api> | undefined {
+      const found = baseModels.getProvider(id);
+      if (!found || id !== role.provider) {
+        return found;
+      }
+      const targetUrl = customBaseUrl ?? nativeProvider?.baseUrl ?? found.baseUrl;
+      return targetUrl !== undefined ? { ...found, baseUrl: targetUrl } : found;
+    },
     getModel(provider: string, id: string): Model<Api> | undefined {
       const found = baseModels.getModel(provider, id);
       if (found) {
-        return provider === role.provider ? { ...found, baseUrl: customBaseUrl } : found;
+        return provider === role.provider ? rewriteIfTarget(found) : found;
       }
-      if (provider === role.provider && id === role.model) {
-        const template = baseModels.getModels(provider)[0];
-        return {
-          ...(template ? { ...template } : {}),
-          id: role.model,
-          name: role.model,
-          api: template?.api ?? 'openai-completions',
-          provider: role.provider,
-          baseUrl: customBaseUrl,
-          reasoning: template?.reasoning ?? false,
-          input: template?.input ?? ['text', 'image'],
-          cost: template?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: template?.contextWindow ?? 128_000,
-          maxTokens: template?.maxTokens ?? 16_384,
-          type: 'chat',
-        };
+      if (provider === role.provider && id === role.model && customBaseUrl) {
+        const template =
+          nativeProvider?.getModels()[0] ?? baseModels.getModels(provider)[0];
+        const fallbackApi = template?.api ?? 'openai-completions';
+        const api = nativeProvider
+          ? fallbackApi
+          : resolveRoleWireApi(role.parameters, fallbackApi);
+        return applyRoleParameters(
+          {
+            ...(template ? { ...template } : {}),
+            id: role.model,
+            name: role.model,
+            api,
+            provider: role.provider,
+            baseUrl: customBaseUrl,
+            reasoning: template?.reasoning ?? false,
+            input: template?.input ?? ['text', 'image'],
+            cost: template?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: template?.contextWindow ?? 128_000,
+            maxTokens: template?.maxTokens ?? 16_384,
+            type: 'chat',
+          },
+          customBaseUrl,
+        );
       }
       return undefined;
     },
     getModels(provider?: string): readonly Model<Api>[] {
-      return baseModels
-        .getModels(provider)
-        .map((m) => (m.provider === role.provider ? { ...m, baseUrl: customBaseUrl } : m));
+      const list = baseModels.getModels(provider).map((m) => rewriteIfTarget(m));
+      if (
+        (provider === undefined || provider === role.provider) &&
+        customBaseUrl &&
+        !list.some((m) => m.provider === role.provider && m.id === role.model) &&
+        baseModels.getProvider(role.provider)
+      ) {
+        const synth = proxy.getModel(role.provider, role.model);
+        if (synth) {
+          list.push(synth);
+        }
+      }
+      return list;
+    },
+    async checkAuth(providerId: string, options?: AuthOperationOptions) {
+      if (providerId === role.provider && role.apiKeyEnvVar?.trim()) {
+        options?.signal?.throwIfAborted();
+        const envVar = role.apiKeyEnvVar.trim();
+        const raw = resolveEnv()[envVar];
+        if (typeof raw === 'string' && raw.trim().length > 0) {
+          return { source: envVar, type: 'api_key' as const };
+        }
+        return undefined;
+      }
+      return baseModels.checkAuth(providerId, options);
+    },
+    async getAuth(
+      providerOrModel: string | AnyModel,
+      overrides?: Parameters<Models['getAuth']>[1],
+    ) {
+      const providerId =
+        typeof providerOrModel === 'string' ? providerOrModel : providerOrModel.provider;
+      if (providerId !== role.provider || overrides?.apiKey !== undefined) {
+        return baseModels.getAuth(providerOrModel as never, overrides);
+      }
+      const scopedKey = resolveRoleApiKeyOverride();
+      if (scopedKey === undefined) {
+        return baseModels.getAuth(providerOrModel as never, overrides);
+      }
+      return baseModels.getAuth(providerOrModel as never, {
+        ...overrides,
+        apiKey: scopedKey,
+      });
     },
     stream<TApi extends Api>(
       model: Model<TApi>,
       context: AiContext,
       options?: ModelsApiStreamOptions<TApi>,
     ) {
-      return baseModels.stream(rewriteIfTarget(model), context, options);
+      return baseModels.stream(
+        rewriteIfTarget(model),
+        context,
+        withScopedOptions(model.provider, options),
+      );
     },
     complete<TApi extends Api>(
       model: Model<TApi>,
       context: AiContext,
       options?: ModelsApiStreamOptions<TApi>,
     ) {
-      return baseModels.complete(rewriteIfTarget(model), context, options);
+      return baseModels.complete(
+        rewriteIfTarget(model),
+        context,
+        withScopedOptions(model.provider, options),
+      );
     },
     streamSimple(
       model: Model<Api>,
       context: Parameters<Models['streamSimple']>[1],
       options?: Parameters<Models['streamSimple']>[2],
     ) {
-      return baseModels.streamSimple(rewriteIfTarget(model), context, options);
+      return baseModels.streamSimple(
+        rewriteIfTarget(model),
+        context,
+        withScopedOptions(model.provider, options),
+      );
     },
     completeSimple(
       model: Model<Api>,
       context: Parameters<Models['completeSimple']>[1],
       options?: Parameters<Models['completeSimple']>[2],
     ) {
-      return baseModels.completeSimple(rewriteIfTarget(model), context, options);
+      return baseModels.completeSimple(
+        rewriteIfTarget(model),
+        context,
+        withScopedOptions(model.provider, options),
+      );
     },
   });
 }
@@ -1304,7 +1507,15 @@ export class ThreadOrchestratorManager {
             provider: subagentRole.provider,
             modelId: subagentRole.model,
           };
-          const subagentModels = withRoleBaseUrlModels(manager.getModels(), subagentRole);
+          const subagentModels = withRoleBaseUrlModels(
+            manager.getModels(),
+            subagentRole,
+            () =>
+              loadSpecovoDotEnv(
+                path.join(path.resolve(manager.options.specovoHome), '.env'),
+                process.env,
+              ),
+          );
 
           const roots = [
             activeProj.repoPath,
@@ -1692,7 +1903,12 @@ export class ThreadOrchestratorManager {
             const activeProjId = sessionBox.ref?.currentProjectConfig.id ?? projectConfig.id;
             const activeSlug = sessionBox.ref?.currentChangeSlug ?? changeSlug;
             const eff = this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
-            return withRoleBaseUrlModels(this.getModels(), eff.workflow.orchestrator);
+            return withRoleBaseUrlModels(this.getModels(), eff.workflow.orchestrator, () =>
+              loadSpecovoDotEnv(
+                path.join(path.resolve(this.options.specovoHome), '.env'),
+                process.env,
+              ),
+            );
           },
           registry,
           settings: () => {
