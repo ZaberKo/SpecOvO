@@ -167,13 +167,20 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
   const effectiveEnvBefore = store.getEffectiveEnv();
 
   const interactive = !options.nonInteractive;
+  const out = options.stdout ?? process.stdout;
   const ownedPrompter =
     interactive && !options.prompter
-      ? createReadlineSetupPrompter(options.stdin, options.stdout)
+      ? createReadlineSetupPrompter(options.stdin, out)
       : undefined;
   const prompter = options.prompter ?? ownedPrompter;
 
   try {
+    const writeInfo = (line: string): void => {
+      if (prompter) {
+        out.write(`${line}\n`);
+      }
+    };
+
     const promptWithDefault = async (
       label: string,
       fallback: string,
@@ -190,33 +197,18 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       return raw.length > 0 ? raw : fallback;
     };
 
+    writeInfo(`SpecOvO Global Setup (${sanitizeTerminalText(store.homeDir)})`);
+    writeInfo('Secrets are saved locally in .env (chmod 0600) and are never synced to Feishu.');
+
+    writeInfo('\n[1/3] Feishu / Lark Bot');
     const appId = await promptWithDefault(
-      'Feishu/Lark Bot App ID (cli_...)',
+      '  App ID (cli_...)',
       currentFeishu.appId,
       options.appId,
     );
     if (!appId) {
       throw new Error('Feishu Bot App ID is required (pass --app-id <cli_...> or enter interactively)');
     }
-
-    const rawDomain = (
-      await promptWithDefault(
-        'Feishu platform domain (feishu | lark)',
-        currentFeishu.domain ?? 'feishu',
-        options.domain,
-      )
-    ).toLowerCase();
-    if (rawDomain !== 'feishu' && rawDomain !== 'lark') {
-      throw new Error(`Invalid Feishu domain "${rawDomain}": expected "feishu" or "lark"`);
-    }
-    const domain: FeishuDomainKind = rawDomain;
-
-    const feishuDomainInput = await promptWithDefault(
-      'Optional enterprise web domain (e.g. https://acme.feishu.cn, Enter to skip)',
-      currentFeishu.feishuDomain ?? '',
-      options.feishuDomain,
-    );
-    const feishuDomain = feishuDomainInput.length > 0 ? feishuDomainInput : undefined;
 
     const appSecretEnvVar = (
       options.appSecretEnvVar ??
@@ -235,21 +227,43 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       enteredAppSecret = options.appSecret.trim();
     } else if (prompter) {
       const secretPrompt = existingAppSecret
-        ? `Feishu Bot App Secret -> ${store.paths.dotEnvPath} (${appSecretEnvVar}) [press Enter to keep existing]: `
-        : `Feishu Bot App Secret -> ${store.paths.dotEnvPath} (${appSecretEnvVar}): `;
+        ? '  App Secret (masked; Enter to keep existing): '
+        : '  App Secret (masked): ';
       const raw = (await prompter.ask(secretPrompt, { secret: true })).trim();
       if (raw.length > 0) {
         enteredAppSecret = raw;
       }
     }
 
+    const rawDomain = (
+      await promptWithDefault(
+        '  Platform (feishu | lark)',
+        currentFeishu.domain ?? 'feishu',
+        options.domain,
+      )
+    ).toLowerCase();
+    if (rawDomain !== 'feishu' && rawDomain !== 'lark') {
+      throw new Error(`Invalid Feishu domain "${rawDomain}": expected "feishu" or "lark"`);
+    }
+    const domain: FeishuDomainKind = rawDomain;
+
+    const feishuDomainInput = await promptWithDefault(
+      '  Custom enterprise domain (optional, e.g. https://acme.feishu.cn; Enter to skip)',
+      currentFeishu.feishuDomain ?? '',
+      options.feishuDomain,
+    );
+    const feishuDomain = feishuDomainInput.length > 0 ? feishuDomainInput : undefined;
+
     let globalAdmins: string[];
     if (options.globalAdmins !== undefined) {
       globalAdmins = [...new Set(options.globalAdmins.map((a) => a.trim()).filter(Boolean))];
     } else if (prompter) {
+      writeInfo(
+        '  Global Admins can bind new repos in Feishu (`@Bot bind`) and edit the global config board.',
+      );
       const existingAdmins = currentFeishu.globalAdmins.join(', ');
       const rawAdmins = await promptWithDefault(
-        'Global Admin Feishu open_id(s) (comma-separated ou_..., optional)',
+        '  Global Admin open_id(s) (comma-separated ou_...; optional, Enter to skip for now)',
         existingAdmins,
       );
       globalAdmins = parseAdminList(rawAdmins);
@@ -257,9 +271,10 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       globalAdmins = [...currentFeishu.globalAdmins];
     }
 
+    writeInfo('\n[2/3] Workflow Model (Bot Orchestrator; Subagent inherits by default)');
     const currentOrch = currentConfig.workflow?.orchestrator;
     const orchestratorProvider = await promptWithDefault(
-      'Default workflow.orchestrator provider (e.g. anthropic, openai, openai-codex, openrouter)',
+      '  Provider (e.g. anthropic, openai, openai-codex, deepseek, openrouter)',
       currentOrch?.provider ?? 'anthropic',
       options.provider,
     );
@@ -278,8 +293,12 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
         providerCatalogModels.some((m) => m.id === currentOrch.model))
         ? currentOrch.model
         : catalogDefaultModel;
+    const modelHint =
+      providerCatalogModels.length > 0 && providerCatalogModels.length <= 6
+        ? ` (${providerCatalogModels.map((m) => m.id).join(', ')})`
+        : '';
     const orchestratorModel = await promptWithDefault(
-      'Default workflow.orchestrator model',
+      `  Model${modelHint}`,
       defaultModelForProvider,
       options.model,
     );
@@ -298,22 +317,10 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     } else if (options.apiKey !== undefined && options.apiKey.trim().length > 0) {
       apiKeyEnvVar = suggestedKeyEnv || 'SPECOVO_WORKFLOW_API_KEY';
     } else if (prompter && existingAuthCheck) {
-      const out = options.stdout ?? process.stdout;
-      out.write(
-        `Using existing ${sanitizeTerminalText(orchestratorProvider)} authentication (${sanitizeTerminalText(existingAuthCheck.source ?? existingAuthCheck.type)}).\n`,
+      writeInfo(
+        `  ✓ Using existing ${sanitizeTerminalText(orchestratorProvider)} authentication (${sanitizeTerminalText(existingAuthCheck.source ?? existingAuthCheck.type)}).`,
       );
       apiKeyEnvVar = preservedCurrentKeyEnv;
-    } else if (prompter) {
-      const rawKeyVar = (
-        await prompter.ask(
-          `Optional API key env var for ${orchestratorProvider} (Enter to use OAuth \`specovo login\` or [${suggestedKeyEnv || 'skip'}]): `,
-        )
-      ).trim();
-      if (rawKeyVar.length > 0) {
-        apiKeyEnvVar = rawKeyVar;
-      } else if (preservedCurrentKeyEnv) {
-        apiKeyEnvVar = preservedCurrentKeyEnv;
-      }
     } else {
       apiKeyEnvVar = preservedCurrentKeyEnv;
     }
@@ -329,26 +336,25 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       if (trimmedKey.length > 0) {
         enteredApiKey = trimmedKey;
       }
-    } else if (prompter && !(existingAuthCheck && apiKeyEnvVar === undefined)) {
-      const targetKeyEnv = apiKeyEnvVar ?? suggestedKeyEnv;
-      if (targetKeyEnv) {
-        const hasExistingKey = Boolean(effectiveEnvBefore[targetKeyEnv]?.trim());
-        const rawKey = (
-          await prompter.ask(
-            `Optional ${targetKeyEnv} secret -> ${store.paths.dotEnvPath} [${hasExistingKey ? 'Enter to keep existing' : 'Enter to skip / use specovo login'}]: `,
-            { secret: true },
-          )
-        ).trim();
-        if (rawKey.length > 0) {
-          enteredApiKey = rawKey;
-          apiKeyEnvVar = targetKeyEnv;
-        }
+    } else if (prompter && !existingAuthCheck) {
+      const targetKeyEnv = apiKeyEnvVar ?? (suggestedKeyEnv || 'SPECOVO_WORKFLOW_API_KEY');
+      const hasExistingKey = Boolean(effectiveEnvBefore[targetKeyEnv]?.trim());
+      const hint = hasExistingKey
+        ? 'masked; Enter to keep existing'
+        : 'masked; Enter to skip and use `pnpm specovo login`';
+      const rawKey = (
+        await prompter.ask(`  API Key for ${orchestratorProvider} (${hint}): `, { secret: true })
+      ).trim();
+      if (rawKey.length > 0) {
+        enteredApiKey = rawKey;
+        apiKeyEnvVar = targetKeyEnv;
       }
     }
 
+    writeInfo('\n[3/3] Coding Harness (Default Coder CLI; Reviewer inherits by default)');
     const rawHarness = (
       await promptWithDefault(
-        'Default development.coder harness (claude | codex | agy | pi)',
+        '  Harness (claude | codex | agy | pi)',
         currentConfig.development?.coder?.harness ?? 'claude',
         options.coderHarness,
       )
@@ -466,9 +472,9 @@ export function formatSetupReport(report: SetupReport): string {
     `  .env (0600)  : ${s(report.dotEnvPath)} (${s(report.appSecretEnvVar)}=${report.appSecretConfigured ? 'set' : 'missing'}${report.apiKeyEnvVar ? `, ${s(report.apiKeyEnvVar)}=${report.apiKeyConfigured ? 'set' : 'not set'}` : ''})`,
     '',
     'Next steps:',
-    '  1. Optional OAuth model login: `specovo login` (for Claude / OpenAI Codex / GitHub Copilot plans).',
+    '  1. Optional OAuth model login: `pnpm specovo login` (for Claude / OpenAI / GitHub Copilot plans).',
     '  2. Pre-authenticate your local coding harnesses (`claude`, `codex`, `agy`, `pi`).',
-    '  3. Run `specovo doctor`, then `specovo start` (bind repos in Feishu via `@Bot /path/to/repo` or locally via `specovo init`).',
+    '  3. Run `pnpm specovo doctor`, then `pnpm specovo start` (bind repos in Feishu via `@Bot bind /path/to/repo` or locally via `pnpm specovo init`).',
   ];
   return `${lines.join('\n')}\n`;
 }
