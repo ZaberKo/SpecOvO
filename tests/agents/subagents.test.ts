@@ -583,7 +583,11 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
         },
       },
     });
-    expect(postGate1Prompt).toContain('Language Policy: Converse with humans in their thread language');
+    expect(postGate1Prompt).toContain(
+      'Language Policy: Default strictly to English for ALL Spec files',
+    );
+    expect(postGate1Prompt).toContain('ALL internal agent-to-agent communication');
+    expect(postGate1Prompt).toContain('match the user\'s thread language');
     expect(postGate1Prompt).toContain('Zero-Emoji, Airy Brevity');
     expect(postGate1Prompt).not.toContain('❓');
     expect(postGate1Prompt).toContain('never run `herdr` directly inside `Orchestrator` `bash`');

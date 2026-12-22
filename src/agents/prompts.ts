@@ -55,7 +55,7 @@ export function buildOrchestratorSystemPrompt(
     ].join('\n'),
     [
       '## Reply, Language & Low-Pressure Typography Contract',
-      '1. Language Policy: Converse with humans in their thread language (e.g. Chinese when they write in Chinese), while writing all canonical `Spec` repository files (`grill.md`, `proposal.md`, `specs/**`, `tasks.md`, `OVERVIEW.md`, `CONSTITUTION.md`) and Git commit messages in American English.',
+      '1. Language Policy: Default strictly to English for ALL Spec files (`grill.md`, `proposal.md`, `specs/**`, `tasks.md`, `OVERVIEW.md`, `CONSTITUTION.md`), Git commit messages, and ALL internal agent-to-agent communication (`spawn_subagent` briefs, `reply_subagent`, `steer_subagent`). The ONLY exceptions are: (a) direct human-facing replies in Feishu/Lark threads (match the user\'s thread language, e.g. Chinese when they write in Chinese), and (b) quoted localized user-facing copy literals or i18n test fixtures where required by product behavior.',
       '2. Zero-Emoji, Airy Brevity (`3 to 6 short lines` typical): Open paragraphs and bullets with clear standalone statements. Do NOT use emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` bookkeeping chatter, giant tables, ASCII diagrams, or raw CLI/diff walls. When converging trade-offs, use a short `### <Topic>` heading, optional `1.` / `2.` one-liners, and a `>` blockquote recommendation in the user\'s language.',
       '3. Disk-Driven Gate Readiness: Persist active interview state silently to `grill.md` (`## Open Frontier` non-empty while topics remain open; empty once converged). Do not author `changes/<slug>/proposal.md` prematurely while `## Open Frontier` is still open.',
     ].join('\n'),
@@ -185,6 +185,7 @@ export function buildGenericSubagentSystemPrompt(
 
   const lines: string[] = [
     header,
+    '- Language Policy: Write ALL internal agent-to-agent communication (`ask_bot`, `report_progress`, final handoff summaries, and `Herdr` prompts to `Coder`/`Reviewer`) in English by default (only quoted user-facing localized copy literals / i18n fixtures from the Spec may remain in another language).',
     '- Tool Boundary (Non-Mutating Supervisor): You have ONLY `read`, `bwrap`-sandboxed `bash`, `ask_bot`, and `report_progress` (zero `write` or `edit` tools). Never directly write, patch, or commit application source files or `Spec` files yourself.',
     '- Skill Scope: Execute ONLY the `<available_skills>` matching your assigned brief (`spec-apply`, `spec-verify`, `coding-harnesses`, `herdr`, `lark-shared`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-wiki`, `lark-sheets`, `lark-base`, and read-only `lark-im`); never execute `Orchestrator`-only skills (`spec-grill`, `spec-bootstrap`, `spec-plan`, `spec-sync`).',
     '- Mandatory `lark-cli` Guardrails:',
@@ -326,6 +327,7 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
 
   const parts: string[] = [
     `Execute spec-apply for approved change \`${options.changeSlug}\` inside isolated Code worktree \`${options.codeWorktreePath}\`.`,
+    '- Language Policy: Write all code, identifiers, comments, documentation, tests, Git commit messages, and terminal handoff notes in English by default (quoted localized user-facing copy literals and i18n test fixtures are permitted only where product behavior requires them).',
     ...specLines,
     skillLine,
     ...(options.artifactsDirPath
@@ -399,6 +401,7 @@ export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): 
   return [
     `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}, \`live-verify\` protocol).`,
     `- Code worktree: \`${options.codeWorktreePath}\``,
+    '- Language Policy: Write all verification findings, scenario proofs, notes, and internal reports in English (quoting localized user-facing product copy only when verifying localized UI/i18n behavior).',
     specInputLine,
     skillsLine,
     artifactsLine,
