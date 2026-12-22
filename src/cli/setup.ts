@@ -10,6 +10,7 @@ import {
   type FeishuDomainKind,
 } from '../storage/index.js';
 import { sanitizeTerminalText } from './format.js';
+import { createConfiguredModels } from './models-auth.js';
 
 export interface SetupPrompter {
   ask(question: string, options?: { readonly secret?: boolean }): Promise<string>;
@@ -253,24 +254,36 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
 
     const currentOrch = currentConfig.workflow?.orchestrator;
     const orchestratorProvider = await promptWithDefault(
-      'Default workflow.orchestrator provider (e.g. anthropic, openai-codex, openai, openrouter)',
+      'Default workflow.orchestrator provider (e.g. anthropic, openai, openai-codex, openrouter)',
       currentOrch?.provider ?? 'anthropic',
       options.provider,
     );
+
+    const catalogModels = createConfiguredModels({ store, env: options.env });
+    const providerCatalogModels = catalogModels.getModels(orchestratorProvider);
+    const catalogDefaultModel =
+      providerCatalogModels.find((m) => m.id === 'claude-sonnet-4-6')?.id ??
+      providerCatalogModels.find((m) => m.id === 'gpt-5')?.id ??
+      providerCatalogModels[providerCatalogModels.length - 1]?.id ??
+      'claude-sonnet-4-6';
     const defaultModelForProvider =
-      orchestratorProvider === (currentOrch?.provider ?? 'anthropic')
-        ? (currentOrch?.model ?? 'claude-sonnet-4-6')
-        : orchestratorProvider === 'openai' || orchestratorProvider === 'openai-codex'
-          ? 'gpt-5'
-          : 'claude-sonnet-4-6';
+      orchestratorProvider === (currentOrch?.provider ?? 'anthropic') &&
+      currentOrch?.model &&
+      (providerCatalogModels.length === 0 ||
+        providerCatalogModels.some((m) => m.id === currentOrch.model))
+        ? currentOrch.model
+        : catalogDefaultModel;
     const orchestratorModel = await promptWithDefault(
       'Default workflow.orchestrator model',
       defaultModelForProvider,
       options.model,
     );
 
+    const existingAuthCheck = await catalogModels.checkAuth(orchestratorProvider).catch(() => null);
+    const providerChanged = orchestratorProvider !== currentOrch?.provider;
+    const preservedCurrentKeyEnv = !providerChanged ? currentOrch?.apiKeyEnvVar : undefined;
     const suggestedKeyEnv =
-      currentOrch?.apiKeyEnvVar ?? inferDefaultApiKeyEnvVar(orchestratorProvider) ?? '';
+      preservedCurrentKeyEnv ?? inferDefaultApiKeyEnvVar(orchestratorProvider) ?? '';
     let apiKeyEnvVar: string | undefined;
     let enteredApiKey: string | undefined;
 
@@ -280,18 +293,21 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     } else if (options.apiKey !== undefined && options.apiKey.trim().length > 0) {
       apiKeyEnvVar = suggestedKeyEnv || 'SPECOVO_WORKFLOW_API_KEY';
     } else if (prompter) {
+      const oauthHint = existingAuthCheck
+        ? 'already authenticated — press Enter to use existing login'
+        : `Enter to use OAuth \`specovo login\` or [${suggestedKeyEnv || 'skip'}]`;
       const rawKeyVar = (
         await prompter.ask(
-          `Optional API key env var for ${orchestratorProvider} (Enter to use OAuth \`specovo login\` or [${suggestedKeyEnv || 'skip'}]): `,
+          `Optional API key env var for ${orchestratorProvider} (${oauthHint}): `,
         )
       ).trim();
       if (rawKeyVar.length > 0) {
         apiKeyEnvVar = rawKeyVar;
-      } else if (currentOrch?.apiKeyEnvVar) {
-        apiKeyEnvVar = currentOrch.apiKeyEnvVar;
+      } else if (preservedCurrentKeyEnv) {
+        apiKeyEnvVar = preservedCurrentKeyEnv;
       }
     } else {
-      apiKeyEnvVar = currentOrch?.apiKeyEnvVar;
+      apiKeyEnvVar = preservedCurrentKeyEnv;
     }
 
     if (apiKeyEnvVar !== undefined && !ENV_VAR_NAME_PATTERN.test(apiKeyEnvVar)) {
@@ -305,7 +321,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       if (trimmedKey.length > 0) {
         enteredApiKey = trimmedKey;
       }
-    } else if (prompter) {
+    } else if (prompter && !(existingAuthCheck && apiKeyEnvVar === undefined)) {
       const targetKeyEnv = apiKeyEnvVar ?? suggestedKeyEnv;
       if (targetKeyEnv) {
         const hasExistingKey = Boolean(effectiveEnvBefore[targetKeyEnv]?.trim());

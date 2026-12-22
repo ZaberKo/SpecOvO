@@ -19,18 +19,45 @@ All Feishu events and card callbacks arrive over **Feishu WebSocket Long Connect
 
 ## 2. Configure API Permissions (Scopes)
 
-Under **Permissions & Scopes** (Tenant / App Identity permissions), enable the scopes below:
+Under **Permissions & Scopes -> Batch import/export permissions -> Import Permissions**, paste the JSON below to enable all required **Tenant (App)** scopes in one step:
+
+```json
+{
+  "scopes": {
+    "tenant": [
+      "im:message",
+      "im:message:send_as_bot",
+      "im:message.group_at_msg:readonly",
+      "im:message.p2p_msg:readonly",
+      "im:message.group_msg",
+      "im:resource",
+      "im:chat:readonly",
+      "im:chat.members:read",
+      "im:chat.members:bot_access",
+      "cardkit:card:write",
+      "cardkit:card:read",
+      "docx:document",
+      "drive:drive",
+      "docs:document.comment:read",
+      "docs:document.comment:create",
+      "docs:document.comment:update",
+      "docs:event:subscribe",
+      "docs:permission.member",
+      "docs:permission.setting",
+      "bitable:app"
+    ],
+    "user": []
+  }
+}
+```
 
 | Feature Area | Required Scopes (Tenant / App) | Used By |
 | --- | --- | --- |
-| **Messaging & Cards** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource` | Group `@Bot` turns, streaming reply cards, thread progress cards, Maintainer DM approval cards, Bot DM `/config`. |
-| **Group Roster & Roles** | `im:chat:readonly`, `im:chat.members:read` | Live 1:1 `Owner` + `Group Admins` -> `Maintainer` and regular member -> `Member` sync (`im.chat.get`, `im.chatMembers.get`). |
-| **Bot Identity** | `application:application:self_manage` (or `/open-apis/bot/v3/info` access) | Automatic `botOpenId` detection so the Bot is excluded from human rosters. |
-| **Cloud Docs (`docx`)** | `docx:document`, `docx:document:create`, `docx:document:readonly` | 1:1 `spec/` Cloud Docs mirror and single-page Gate-1 / Gate-2 folded review documents. |
-| **Drive, Media & Comments** | `drive:drive`, `drive:file`, `drive:file:upload`, `docs:document.comment:read`, `docs:document.comment:write`, `docs:permission.member`, `docs:permission.setting` | Creating `specs/` / `changes/` / `archive/` folders, uploading verification proofs, batch inline review comments, locking link sharing, and subscribing to Bitable events (`drive.file.subscribe`). |
-| **Bitable (Base)** | `bitable:app`, `bitable:app:readonly`, `base:app:create`, `base:table:create`, `base:table:delete`, `base:field:read`, `base:field:create`, `base:field:update`, `base:record:read`, `base:record:create`, `base:record:update`, `base:record:delete`, `base:role:read`, `base:role:create`, `base:role:update` | Auto-provisioning `SpecOvO Global Config` and per-project `Project Control Base`, syncing 4-row role tables, and enforcing Dual-Lock Layer-1 custom roles. |
-
-> If your tenant offers umbrella scopes (`bitable:app`, `drive:drive`, `docx:document`), enabling them covers the granular sub-operations above.
+| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@Bot` turns, CardKit v1 streaming reply cards, thread progress cards, Maintainer DM approval cards, Bot DM `/config`. |
+| **Group Roster & Roles** | `im:chat:readonly`, `im:chat.members:read`, `im:chat.members:bot_access` | Live 1:1 `Owner` + `Group Admins` -> `Maintainer` and regular member -> `Member` sync (`im.chat.get`, `im.chatMembers.get`). |
+| **Cloud Docs (`docx`)** | `docx:document` (`docx:document:create`, `docx:document:readonly`) | 1:1 `spec/` Cloud Docs mirror and single-page Gate-1 / Gate-2 folded review documents. |
+| **Drive, Media, Events & Comments** | `drive:drive`, `docs:document.comment:read`, `docs:document.comment:create`, `docs:document.comment:update`, `docs:event:subscribe`, `docs:permission.member`, `docs:permission.setting` | Creating `specs/` / `changes/` / `archive/` folders, uploading verification proofs, batch inline review comments, locking link sharing, and subscribing to Bitable events (`drive.file.subscribe`). |
+| **Bitable (Base)** | `bitable:app` | Auto-provisioning `SpecOvO Global Config` and per-project `Project Control Base`, syncing 4-row role tables, and enforcing Dual-Lock Layer-1 custom roles. |
 
 ---
 
