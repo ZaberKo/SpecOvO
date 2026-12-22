@@ -838,6 +838,66 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     }
   });
 
+  it('supports interactive search, Tab autocomplete, arrow navigation, and custom fallback in createReadlineSetupPrompter.select', async () => {
+    const { PassThrough } = await import('node:stream');
+    const { createReadlineSetupPrompter, filterSelectOptions } = await import('../../src/cli/setup.js');
+
+    const ranked = filterSelectOptions(
+      [
+        { value: 'anthropic', label: 'anthropic', description: 'Anthropic' },
+        { value: 'deepseek', label: 'deepseek', description: 'DeepSeek' },
+        { value: 'openai', label: 'openai', description: 'OpenAI' },
+      ],
+      'deep',
+      true,
+    );
+    expect(ranked[0]?.value).toBe('deepseek');
+    expect(ranked[ranked.length - 1]?.value).toBe('deep');
+
+    const prevTerm = process.env.TERM;
+    process.env.TERM = 'xterm-256color';
+    const fakeTtyIn = new PassThrough() as InstanceType<typeof PassThrough> & {
+      isTTY?: boolean;
+      setRawMode?: (mode: boolean) => typeof fakeTtyIn;
+    };
+    fakeTtyIn.isTTY = true;
+    fakeTtyIn.setRawMode = () => fakeTtyIn;
+    const out = new MemoryStream();
+    const prompter = createReadlineSetupPrompter(fakeTtyIn, out);
+
+    try {
+      const providerPick = prompter.select!({
+        title: 'Provider',
+        options: [
+          { value: 'anthropic', label: 'anthropic', description: 'Anthropic' },
+          { value: 'deepseek', label: 'deepseek', description: 'DeepSeek', badge: '[authenticated]' },
+          { value: 'openai', label: 'openai', description: 'OpenAI' },
+        ],
+        allowCustom: true,
+      });
+      fakeTtyIn.write('deep\t\r');
+      expect(await providerPick).toBe('deepseek');
+
+      const modelPick = prompter.select!({
+        title: 'Model (deepseek)',
+        options: [
+          { value: 'deepseek-flash', label: 'deepseek-flash', description: 'DeepSeek V4.1 Flash' },
+          { value: 'deepseek-v4-pro', label: 'deepseek-v4-pro', description: 'DeepSeek V4 Pro' },
+        ],
+        initialValue: 'deepseek-v4-pro',
+      });
+      fakeTtyIn.write('\x1b[A\r'); // ArrowUp from deepseek-v4-pro -> deepseek-flash
+      expect(await modelPick).toBe('deepseek-flash');
+    } finally {
+      prompter.close?.();
+      if (prevTerm === undefined) {
+        delete process.env.TERM;
+      } else {
+        process.env.TERM = prevTerm;
+      }
+    }
+  });
+
   it('isolates baseUrl, apiKeyEnvVar, and wire api across roles and projects sharing the same provider via live 127.0.0.1 HTTP probes', async () => {
     const startMockLlmServer = (label: string) => {
       const hits: Array<{

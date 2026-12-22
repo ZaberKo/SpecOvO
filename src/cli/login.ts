@@ -103,6 +103,16 @@ export function createTerminalAuthInteraction(params: {
     async prompt(prompt: AuthPrompt): Promise<string> {
       prompt.signal?.throwIfAborted();
       if (prompt.type === 'select') {
+        if (params.prompter.select) {
+          return params.prompter.select({
+            title: s(prompt.message),
+            options: prompt.options.map((opt) => ({
+              value: opt.id,
+              label: s(opt.label),
+              ...(opt.description ? { description: s(opt.description) } : {}),
+            })),
+          });
+        }
         params.stdout.write(`${s(prompt.message)}\n`);
         prompt.options.forEach((opt, idx) => {
           const desc = opt.description ? ` — ${s(opt.description)}` : '';
@@ -222,18 +232,37 @@ export async function runLogin(options: RunLoginOptions = {}): Promise<LoginRepo
           providers: available,
         };
       }
-      stdout.write('Available pi-ai login providers:\n');
-      candidates.forEach((p, idx) => {
-        const label = p.oauthLabel ? ` — ${sanitizeTerminalText(p.oauthLabel)}` : '';
-        const status = p.authenticated ? ' [authenticated]' : '';
-        stdout.write(`  ${idx + 1}) ${sanitizeTerminalText(p.id)} (${sanitizeTerminalText(p.name)})${label}${status}\n`);
-      });
-      const rawChoice = (await prompter.ask('Select provider number or ID: ')).trim();
-      const idx = Number.parseInt(rawChoice, 10);
-      if (!Number.isNaN(idx) && idx >= 1 && idx <= candidates.length) {
-        providerId = candidates[idx - 1]!.id;
+      if (prompter.select) {
+        providerId = await prompter.select({
+          title: 'Login provider',
+          options: candidates.map((p) => {
+            const desc = p.oauthLabel
+              ? `${sanitizeTerminalText(p.name)} — ${sanitizeTerminalText(p.oauthLabel)}`
+              : sanitizeTerminalText(p.name);
+            return {
+              value: p.id,
+              label: sanitizeTerminalText(p.id),
+              description: desc,
+              ...(p.authenticated ? { badge: '[authenticated]' } : {}),
+            };
+          }),
+          placeholder: 'type provider name (e.g. anthropic, openai, github-copilot)...',
+          maxVisible: 10,
+        });
       } else {
-        providerId = rawChoice;
+        stdout.write('Available pi-ai login providers:\n');
+        candidates.forEach((p, idx) => {
+          const label = p.oauthLabel ? ` — ${sanitizeTerminalText(p.oauthLabel)}` : '';
+          const status = p.authenticated ? ' [authenticated]' : '';
+          stdout.write(`  ${idx + 1}) ${sanitizeTerminalText(p.id)} (${sanitizeTerminalText(p.name)})${label}${status}\n`);
+        });
+        const rawChoice = (await prompter.ask('Select provider number or ID: ')).trim();
+        const idx = Number.parseInt(rawChoice, 10);
+        if (!Number.isNaN(idx) && idx >= 1 && idx <= candidates.length) {
+          providerId = candidates[idx - 1]!.id;
+        } else {
+          providerId = rawChoice;
+        }
       }
     }
 

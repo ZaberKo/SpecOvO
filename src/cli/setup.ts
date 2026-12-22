@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { Writable } from 'node:stream';
 import {
@@ -12,8 +14,25 @@ import {
 import { sanitizeTerminalText } from './format.js';
 import { createConfiguredModels } from './models-auth.js';
 
+export interface SelectOption {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly badge?: string;
+}
+
+export interface SelectPromptOptions {
+  readonly title: string;
+  readonly options: readonly SelectOption[];
+  readonly initialValue?: string;
+  readonly allowCustom?: boolean;
+  readonly placeholder?: string;
+  readonly maxVisible?: number;
+}
+
 export interface SetupPrompter {
   ask(question: string, options?: { readonly secret?: boolean }): Promise<string>;
+  select?(options: SelectPromptOptions): Promise<string>;
   close?(): void;
 }
 
@@ -58,57 +77,445 @@ export interface SetupReport {
   readonly larkProfileConfigured: boolean;
 }
 
+const KEYPRESS_INITIALIZED = new WeakSet<NodeJS.ReadableStream>();
+
+const POPULAR_PROVIDER_ORDER = [
+  'anthropic',
+  'openai',
+  'openai-codex',
+  'deepseek',
+  'google',
+  'openrouter',
+  'github-copilot',
+  'kimi-coding',
+  'xai',
+  'zai',
+] as const;
+
+function isSubsequence(needle: string, haystack: string): boolean {
+  let ni = 0;
+  for (let hi = 0; hi < haystack.length && ni < needle.length; hi += 1) {
+    if (haystack[hi] === needle[ni]) {
+      ni += 1;
+    }
+  }
+  return ni === needle.length;
+}
+
+export function filterSelectOptions(
+  options: readonly SelectOption[],
+  rawQuery: string,
+  allowCustom = false,
+): SelectOption[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (query.length === 0) {
+    return [...options];
+  }
+  const scored: Array<{ option: SelectOption; score: number; index: number }> = [];
+  let hasExactValue = false;
+  options.forEach((option, index) => {
+    const val = option.value.toLowerCase();
+    const label = option.label.toLowerCase();
+    const desc = (option.description ?? '').toLowerCase();
+    const badge = (option.badge ?? '').toLowerCase();
+    if (val === query) {
+      hasExactValue = true;
+      scored.push({ option, score: 0, index });
+    } else if (val.startsWith(query)) {
+      scored.push({ option, score: 1, index });
+    } else if (label.startsWith(query)) {
+      scored.push({ option, score: 2, index });
+    } else if (
+      val.includes(query) ||
+      label.includes(query) ||
+      desc.includes(query) ||
+      badge.includes(query)
+    ) {
+      scored.push({ option, score: 3, index });
+    } else if (isSubsequence(query, val) || isSubsequence(query, label)) {
+      scored.push({ option, score: 4, index });
+    }
+  });
+  scored.sort((a, b) => a.score - b.score || a.index - b.index);
+  const result = scored.map((entry) => entry.option);
+  if (allowCustom && !hasExactValue) {
+    const trimmed = rawQuery.trim();
+    result.push({
+      value: trimmed,
+      label: trimmed,
+      description: 'use custom value',
+    });
+  }
+  return result;
+}
+
+function truncateTerminalLine(line: string, maxCols: number): string {
+  if (line.length <= maxCols) {
+    return line;
+  }
+  return `${line.slice(0, Math.max(1, maxCols - 1))}…`;
+}
+
+function formatContextWindow(tokens: number | undefined): string | undefined {
+  if (!tokens || tokens <= 0) {
+    return undefined;
+  }
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M ctx`;
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}k ctx`;
+  }
+  return `${tokens} ctx`;
+}
+
+function isBinaryOnPath(binaryName: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const pathVal = env.PATH ?? '';
+  for (const dir of pathVal.split(path.delimiter)) {
+    if (!dir) {
+      continue;
+    }
+    try {
+      fs.accessSync(path.join(dir, binaryName), fs.constants.X_OK);
+      return true;
+    } catch {
+      // Try next PATH entry.
+    }
+  }
+  return false;
+}
+
 export function createReadlineSetupPrompter(
   stdin: NodeJS.ReadableStream = process.stdin,
-  stdout: { write(chunk: string): unknown } = process.stdout,
+  stdout: { write(chunk: string): unknown; columns?: number } = process.stdout,
 ): SetupPrompter {
-  let maskPrompt: string | undefined;
-  let rl: readline.Interface | undefined;
-  const mutableOutput = new Writable({
-    write(chunk: Buffer | string, _encoding, callback) {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      if (maskPrompt === undefined) {
-        stdout.write(text);
-      } else if (text !== '\r\n' && text !== '\n' && text !== '\r') {
-        const maskedLen = rl?.line.length ?? 0;
-        stdout.write(`\r\x1b[2K${maskPrompt}${'*'.repeat(maskedLen)}`);
-      }
-      callback();
-    },
-  });
+  const ttyStdin = stdin as NodeJS.ReadableStream & {
+    isTTY?: boolean;
+    setRawMode?: (mode: boolean) => unknown;
+    isRaw?: boolean;
+  };
+  const isTty = Boolean(ttyStdin.isTTY);
+  const canUseRawSelect = Boolean(isTty && typeof ttyStdin.setRawMode === 'function');
+  let activeCleanup: (() => void) | undefined;
 
-  const isTty = Boolean((stdin as { isTTY?: boolean }).isTTY);
-  rl = readline.createInterface({
-    input: stdin,
-    output: mutableOutput,
-    terminal: isTty,
-  });
+  const ask = (question: string, options?: { readonly secret?: boolean }): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      let maskPrompt: string | undefined;
+      let rl: readline.Interface | undefined;
+      let settled = false;
 
-  return {
-    ask(question: string, options?: { readonly secret?: boolean }): Promise<string> {
-      return new Promise((resolve, reject) => {
-        const maskSecret = Boolean(options?.secret && isTty);
-        const onClose = () => {
+      const mutableOutput = new Writable({
+        write(chunk: Buffer | string, _encoding, callback) {
+          const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+          if (maskPrompt === undefined) {
+            stdout.write(text);
+          } else if (text !== '\r\n' && text !== '\n' && text !== '\r') {
+            const maskedLen = rl?.line.length ?? 0;
+            stdout.write(`\r\x1b[2K${maskPrompt}${'*'.repeat(maskedLen)}`);
+          }
+          callback();
+        },
+      });
+
+      rl = readline.createInterface({
+        input: stdin,
+        output: mutableOutput,
+        terminal: isTty,
+      });
+
+      const finish = (fn: () => void) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        activeCleanup = undefined;
+        fn();
+      };
+
+      const maskSecret = Boolean(options?.secret && isTty);
+      const onClose = () => {
+        finish(() => {
           maskPrompt = undefined;
           reject(new Error('Interactive setup cancelled (EOF on input)'));
-        };
-        rl!.once('close', onClose);
-        if (maskSecret) {
-          stdout.write(question);
-          maskPrompt = question;
-        }
-        rl!.question(maskSecret ? '' : question, (answer) => {
-          rl!.off('close', onClose);
-          if (maskSecret) {
-            maskPrompt = undefined;
-            stdout.write('\n');
-          }
-          resolve(answer);
         });
+      };
+      activeCleanup = () => {
+        rl?.close();
+      };
+      rl.once('close', onClose);
+      if (maskSecret) {
+        stdout.write(question);
+        maskPrompt = question;
+      }
+      rl.question(maskSecret ? '' : question, (answer) => {
+        rl!.off('close', onClose);
+        rl!.close();
+        if (maskSecret) {
+          maskPrompt = undefined;
+          stdout.write('\n');
+        }
+        finish(() => resolve(answer));
       });
-    },
+    });
+  };
+
+  const select = async (selectOpts: SelectPromptOptions): Promise<string> => {
+    const items = selectOpts.options;
+    if (items.length === 0) {
+      if (selectOpts.allowCustom) {
+        const suffix = selectOpts.initialValue ? ` [${selectOpts.initialValue}]` : '';
+        const raw = (await ask(`${selectOpts.title}${suffix}: `)).trim();
+        return raw.length > 0 ? raw : (selectOpts.initialValue ?? '');
+      }
+      throw new Error(`No selectable options available for "${selectOpts.title}"`);
+    }
+
+    if (!canUseRawSelect) {
+      stdout.write(`${selectOpts.title}:\n`);
+      items.forEach((opt, idx) => {
+        const desc = opt.description ? ` — ${opt.description}` : '';
+        const badge = opt.badge ? ` ${opt.badge}` : '';
+        stdout.write(`  ${idx + 1}) ${opt.label}${desc}${badge}\n`);
+      });
+      const fallbackSuffix = selectOpts.initialValue ? ` [${selectOpts.initialValue}]` : '';
+      const raw = (await ask(`  Select number or ID${fallbackSuffix}: `)).trim();
+      if (!raw && selectOpts.initialValue) {
+        return selectOpts.initialValue;
+      }
+      const asNum = Number.parseInt(raw, 10);
+      if (!Number.isNaN(asNum) && asNum >= 1 && asNum <= items.length) {
+        return items[asNum - 1]!.value;
+      }
+      const exact = items.find((opt) => opt.value.toLowerCase() === raw.toLowerCase());
+      if (exact) {
+        return exact.value;
+      }
+      if (selectOpts.allowCustom && raw.length > 0) {
+        return raw;
+      }
+      throw new Error(`Invalid selection "${raw}"`);
+    }
+
+    return new Promise<string>((resolve, reject) => {
+      if (!KEYPRESS_INITIALIZED.has(stdin)) {
+        readline.emitKeypressEvents(stdin);
+        KEYPRESS_INITIALIZED.add(stdin);
+      }
+
+      const maxVisible = Math.max(3, selectOpts.maxVisible ?? 10);
+      let query = '';
+      let filtered = filterSelectOptions(items, query, selectOpts.allowCustom);
+      let selectedIndex = Math.max(
+        0,
+        selectOpts.initialValue
+          ? filtered.findIndex((opt) => opt.value === selectOpts.initialValue)
+          : 0,
+      );
+      let renderedLineCount = 0;
+      let settled = false;
+
+      const clearMenu = () => {
+        if (renderedLineCount > 1) {
+          stdout.write(`\x1b[${renderedLineCount - 1}A`);
+        }
+        stdout.write('\r\x1b[J');
+        renderedLineCount = 0;
+      };
+
+      const render = () => {
+        clearMenu();
+        const cols = Math.max(40, (stdout.columns ?? 80) - 2);
+        const lines: string[] = [];
+
+        lines.push(
+          truncateTerminalLine(
+            `${selectOpts.title} (type to search, ↑/↓ move, Tab complete, Enter select)`,
+            cols,
+          ),
+        );
+        const queryDisplay =
+          query.length > 0
+            ? query
+            : (selectOpts.placeholder ?? 'start typing to filter...');
+        lines.push(truncateTerminalLine(`  > ${queryDisplay}`, cols));
+
+        if (filtered.length === 0) {
+          lines.push('    (no matching entries)');
+        } else {
+          if (selectedIndex >= filtered.length) {
+            selectedIndex = filtered.length - 1;
+          }
+          if (selectedIndex < 0) {
+            selectedIndex = 0;
+          }
+          let windowStart = 0;
+          if (filtered.length > maxVisible) {
+            windowStart = Math.max(
+              0,
+              Math.min(
+                selectedIndex - Math.floor(maxVisible / 2),
+                filtered.length - maxVisible,
+              ),
+            );
+          }
+          const windowEnd = Math.min(filtered.length, windowStart + maxVisible);
+          if (windowStart > 0) {
+            lines.push(`    ↑ ${windowStart} more above`);
+          }
+          for (let i = windowStart; i < windowEnd; i += 1) {
+            const opt = filtered[i]!;
+            const prefix = i === selectedIndex ? '  ❯ ' : '    ';
+            const desc = opt.description ? ` — ${opt.description}` : '';
+            const badge = opt.badge ? ` ${opt.badge}` : '';
+            lines.push(truncateTerminalLine(`${prefix}${opt.label}${desc}${badge}`, cols));
+          }
+          const remainingBelow = filtered.length - windowEnd;
+          if (remainingBelow > 0) {
+            lines.push(`    ↓ ${remainingBelow} more below`);
+          }
+        }
+
+        stdout.write(lines.join('\n'));
+        renderedLineCount = lines.length;
+      };
+
+      const prevRaw = Boolean(ttyStdin.isRaw);
+      const cleanup = () => {
+        stdin.off('keypress', onKeypress);
+        stdin.off('end', onEnd);
+        try {
+          ttyStdin.setRawMode?.(prevRaw);
+        } catch {
+          // Ignore raw mode restore errors on closed TTY.
+        }
+        stdin.pause();
+        activeCleanup = undefined;
+      };
+
+      const finishResolve = (chosen: SelectOption) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearMenu();
+        cleanup();
+        const desc = chosen.description ? ` (${chosen.description})` : '';
+        stdout.write(`${selectOpts.title}: ${chosen.label}${desc}\n`);
+        resolve(chosen.value);
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearMenu();
+        cleanup();
+        reject(err);
+      };
+
+      const onEnd = () => {
+        finishReject(new Error('Interactive setup cancelled (EOF on input)'));
+      };
+
+      const onKeypress = (
+        str: string | undefined,
+        key: { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean } | undefined,
+      ) => {
+        if (settled) {
+          return;
+        }
+        const keyName = key?.name;
+        if (key?.ctrl && keyName === 'c') {
+          finishReject(new Error('Interactive setup cancelled'));
+          return;
+        }
+        if (keyName === 'escape') {
+          if (query.length > 0) {
+            query = '';
+            filtered = filterSelectOptions(items, query, selectOpts.allowCustom);
+            selectedIndex = 0;
+            render();
+          } else {
+            finishReject(new Error('Interactive setup cancelled'));
+          }
+          return;
+        }
+        if (keyName === 'return' || keyName === 'enter') {
+          const chosen = filtered[selectedIndex];
+          if (chosen) {
+            finishResolve(chosen);
+          } else if (selectOpts.allowCustom && query.trim().length > 0) {
+            const val = query.trim();
+            finishResolve({ value: val, label: val });
+          }
+          return;
+        }
+        if (keyName === 'up' || (key?.ctrl && keyName === 'p')) {
+          if (filtered.length > 0) {
+            selectedIndex = (selectedIndex - 1 + filtered.length) % filtered.length;
+            render();
+          }
+          return;
+        }
+        if (keyName === 'down' || (key?.ctrl && keyName === 'n')) {
+          if (filtered.length > 0) {
+            selectedIndex = (selectedIndex + 1) % filtered.length;
+            render();
+          }
+          return;
+        }
+        if (keyName === 'tab') {
+          const current = filtered[selectedIndex];
+          if (current) {
+            query = current.value;
+            filtered = filterSelectOptions(items, query, selectOpts.allowCustom);
+            selectedIndex = 0;
+            render();
+          }
+          return;
+        }
+        if (keyName === 'backspace') {
+          if (query.length > 0) {
+            query = query.slice(0, -1);
+            filtered = filterSelectOptions(items, query, selectOpts.allowCustom);
+            selectedIndex = 0;
+            render();
+          }
+          return;
+        }
+        if (key?.ctrl && (keyName === 'u' || keyName === 'w')) {
+          if (query.length > 0) {
+            query = '';
+            filtered = filterSelectOptions(items, query, selectOpts.allowCustom);
+            selectedIndex = 0;
+            render();
+          }
+          return;
+        }
+        if (str && !key?.ctrl && !key?.meta && str >= ' ' && str !== '\x7f') {
+          query += str;
+          filtered = filterSelectOptions(items, query, selectOpts.allowCustom);
+          selectedIndex = 0;
+          render();
+        }
+      };
+
+      activeCleanup = () => finishReject(new Error('Interactive setup cancelled'));
+      ttyStdin.setRawMode?.(true);
+      stdin.resume();
+      stdin.on('keypress', onKeypress);
+      stdin.once('end', onEnd);
+      render();
+    });
+  };
+
+  return {
+    ask,
+    select,
     close(): void {
-      rl!.close();
+      activeCleanup?.();
     },
   };
 }
@@ -197,6 +604,23 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       return raw.length > 0 ? raw : fallback;
     };
 
+    const selectOrFallback = async (
+      selectOpts: SelectPromptOptions,
+      explicit: string | undefined,
+      fallback: string,
+    ): Promise<string> => {
+      if (explicit !== undefined) {
+        return explicit.trim();
+      }
+      if (!prompter) {
+        return fallback;
+      }
+      if (prompter.select) {
+        return (await prompter.select(selectOpts)).trim();
+      }
+      return promptWithDefault(selectOpts.title, fallback);
+    };
+
     writeInfo(`SpecOvO Global Setup (${sanitizeTerminalText(store.homeDir)})`);
     writeInfo('Secrets are saved locally in .env (chmod 0600) and are never synced to Feishu.');
 
@@ -236,10 +660,18 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     }
 
     const rawDomain = (
-      await promptWithDefault(
-        '  Platform (feishu | lark)',
-        currentFeishu.domain ?? 'feishu',
+      await selectOrFallback(
+        {
+          title: '  Platform',
+          options: [
+            { value: 'feishu', label: 'feishu', description: 'Feishu China (open.feishu.cn)' },
+            { value: 'lark', label: 'lark', description: 'Lark International (open.larksuite.com)' },
+          ],
+          initialValue: currentFeishu.domain ?? 'feishu',
+          placeholder: 'feishu or lark',
+        },
         options.domain,
+        currentFeishu.domain ?? 'feishu',
       )
     ).toLowerCase();
     if (rawDomain !== 'feishu' && rawDomain !== 'lark') {
@@ -273,13 +705,78 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
 
     writeInfo('\n[2/3] Workflow Model (Bot Orchestrator; Subagent inherits by default)');
     const currentOrch = currentConfig.workflow?.orchestrator;
-    const orchestratorProvider = await promptWithDefault(
-      '  Provider (e.g. anthropic, openai, openai-codex, deepseek, openrouter)',
-      currentOrch?.provider ?? 'anthropic',
-      options.provider,
-    );
-
     const catalogModels = createConfiguredModels({ store, env: options.env });
+
+    let orchestratorProvider: string;
+    if (options.provider !== undefined) {
+      orchestratorProvider = options.provider.trim();
+    } else if (!prompter) {
+      orchestratorProvider = currentOrch?.provider ?? 'anthropic';
+    } else {
+      const providers = catalogModels.getProviders();
+      const authChecks = await Promise.all(
+        providers.map(async (p) => ({
+          provider: p,
+          auth: await catalogModels.checkAuth(p.id).catch(() => null),
+        })),
+      );
+      authChecks.sort((a, b) => {
+        const aAuth = a.auth ? 0 : 1;
+        const bAuth = b.auth ? 0 : 1;
+        if (aAuth !== bAuth) {
+          return aAuth - bAuth;
+        }
+        const aPop = POPULAR_PROVIDER_ORDER.indexOf(
+          a.provider.id as (typeof POPULAR_PROVIDER_ORDER)[number],
+        );
+        const bPop = POPULAR_PROVIDER_ORDER.indexOf(
+          b.provider.id as (typeof POPULAR_PROVIDER_ORDER)[number],
+        );
+        if (aPop !== -1 || bPop !== -1) {
+          return (aPop === -1 ? 999 : aPop) - (bPop === -1 ? 999 : bPop);
+        }
+        return a.provider.id.localeCompare(b.provider.id);
+      });
+
+      const providerSelectOptions: SelectOption[] = authChecks.map(({ provider, auth }) => {
+        const modes = [
+          ...(provider.auth.oauth ? ['oauth'] : []),
+          ...(provider.auth.apiKey ? ['api_key'] : []),
+        ].join('/');
+        const badge = auth
+          ? `[authenticated: ${auth.type === 'oauth' ? 'OAuth' : auth.source ?? 'key'}]`
+          : modes
+            ? `[${modes}]`
+            : undefined;
+        return {
+          value: provider.id,
+          label: provider.id,
+          description: provider.name !== provider.id ? provider.name : undefined,
+          ...(badge ? { badge } : {}),
+        };
+      });
+
+      const firstAuthenticatedId = authChecks.find((entry) => Boolean(entry.auth))?.provider.id;
+      const initialProvider =
+        currentOrch?.provider &&
+        (currentOrch.provider !== 'anthropic' || !firstAuthenticatedId)
+          ? currentOrch.provider
+          : (firstAuthenticatedId ?? currentOrch?.provider ?? 'anthropic');
+
+      orchestratorProvider = await selectOrFallback(
+        {
+          title: '  Provider',
+          options: providerSelectOptions,
+          initialValue: initialProvider,
+          allowCustom: true,
+          placeholder: 'type provider name (e.g. deepseek, openai, anthropic)...',
+          maxVisible: 10,
+        },
+        options.provider,
+        initialProvider,
+      );
+    }
+
     const providerCatalogModels = catalogModels.getModels(orchestratorProvider);
     const catalogDefaultModel =
       providerCatalogModels.find((m) => m.id === 'claude-sonnet-4-6')?.id ??
@@ -293,15 +790,51 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
         providerCatalogModels.some((m) => m.id === currentOrch.model))
         ? currentOrch.model
         : catalogDefaultModel;
-    const modelHint =
-      providerCatalogModels.length > 0 && providerCatalogModels.length <= 6
-        ? ` (${providerCatalogModels.map((m) => m.id).join(', ')})`
-        : '';
-    const orchestratorModel = await promptWithDefault(
-      `  Model${modelHint}`,
-      defaultModelForProvider,
-      options.model,
-    );
+
+    let orchestratorModel: string;
+    if (options.model !== undefined) {
+      orchestratorModel = options.model.trim();
+    } else if (!prompter) {
+      orchestratorModel = defaultModelForProvider;
+    } else if (providerCatalogModels.length > 0) {
+      const modelOptions: SelectOption[] = providerCatalogModels.map((m) => {
+        const metaParts: string[] = [];
+        const ctx = formatContextWindow(m.contextWindow);
+        if (ctx) {
+          metaParts.push(ctx);
+        }
+        if (m.reasoning) {
+          metaParts.push('reasoning');
+        }
+        if (m.input?.includes('image')) {
+          metaParts.push('vision');
+        }
+        return {
+          value: m.id,
+          label: m.id,
+          description: m.name && m.name !== m.id ? m.name : undefined,
+          ...(metaParts.length > 0 ? { badge: `[${metaParts.join(', ')}]` } : {}),
+        };
+      });
+      orchestratorModel = await selectOrFallback(
+        {
+          title: `  Model (${orchestratorProvider})`,
+          options: modelOptions,
+          initialValue: defaultModelForProvider,
+          allowCustom: true,
+          placeholder: 'type to filter models...',
+          maxVisible: 12,
+        },
+        options.model,
+        defaultModelForProvider,
+      );
+    } else {
+      orchestratorModel = await promptWithDefault(
+        `  Model (${orchestratorProvider})`,
+        defaultModelForProvider,
+        options.model,
+      );
+    }
 
     const existingAuthCheck = await catalogModels.checkAuth(orchestratorProvider).catch(() => null);
     const providerChanged = orchestratorProvider !== currentOrch?.provider;
@@ -352,11 +885,28 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     }
 
     writeInfo('\n[3/3] Coding Harness (Default Coder CLI; Reviewer inherits by default)');
+    const harnessDescriptions: Record<CodingHarness, string> = {
+      claude: 'Anthropic Claude Code CLI',
+      codex: 'OpenAI Codex CLI',
+      agy: 'Antigravity CLI',
+      pi: 'pi-coding-agent CLI',
+    };
+    const harnessOptions: SelectOption[] = CODING_HARNESS_VALUES.map((h) => ({
+      value: h,
+      label: h,
+      description: harnessDescriptions[h],
+      badge: isBinaryOnPath(h, options.env ?? process.env) ? '[installed]' : '[not on PATH]',
+    }));
     const rawHarness = (
-      await promptWithDefault(
-        '  Harness (claude | codex | agy | pi)',
-        currentConfig.development?.coder?.harness ?? 'claude',
+      await selectOrFallback(
+        {
+          title: '  Harness',
+          options: harnessOptions,
+          initialValue: currentConfig.development?.coder?.harness ?? 'claude',
+          placeholder: 'claude, codex, agy, or pi',
+        },
         options.coderHarness,
+        currentConfig.development?.coder?.harness ?? 'claude',
       )
     ).toLowerCase();
     if (!isCodingHarness(rawHarness)) {
