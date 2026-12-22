@@ -1,0 +1,42 @@
+# Delta: `workflow.{orchestrator,subagent}` Runtime, Soft `coding-harnesses` Skill & Natural-Language Overrides
+
+## MODIFIED Requirements
+
+### Maintainer-Only First-Time `@Bot` Project Initialization
+
+When the global Feishu Bot is mentioned (`@Bot`) in a Feishu group not yet bound to any `projects/<id>/project.jsonc`, SpecOvO MUST verify that the sender is in `feishu.jsonc` `globalAdmins`: non-admins receive a concise permission notice, while a `globalAdmin` providing a valid local Git repository path (or clonable Git URL + target path) registers `projects/<id>/project.jsonc` bound to that group's `chatId` (alongside local `specovo init` CLI registration) and immediately transitions into project initialization. While `initialized: false`, `@Bot` turns in that group remain restricted to Project `Maintainer`s (`owner_id` + `chat_managers` or `globalAdmins`), running `spec-grill` -> `spec-plan` on empty repositories or `spec-bootstrap` on existing codebases via `changes/initialize-baseline-spec/` (omitting `tasks.md`) before flipping `initialized: true`.
+
+- **Scenario: `globalAdmin` registers a new repository directly from an unbound Feishu group**
+  - **WHEN** the global Feishu Bot is invited into a new Feishu group `oc_new_proj` and a `globalAdmin` posts `@Bot bind /srv/repos/billing` (while a non-admin attempt in another unbound group is rejected)
+  - **THEN** SpecOvO validates `/srv/repos/billing`, creates `projects/billing/project.jsonc` bound to `oc_new_proj`, syncs the group's `Maintainer`/`Member` roster, and begins the first-time initialization flow without requiring SSH CLI commands.
+
+### Post-Turn Disk Readiness Gate Dispatch, Full `workflow.{orchestrator,subagent}` Settings & `specovo login` Auth
+Replaces: ### Post-Turn Disk Readiness Gate Dispatch & Multi-Source `Orchestrator` Model Auth
+
+SpecOvO SHALL preserve post-turn disk readiness Gate-1 dispatch (with zero bespoke `submit_gate*` tools) while resolving independent `pi-durable` model and harness configurations for `workflow.orchestrator` and `workflow.subagent` (merged across `~/.specovo/config.jsonc` and `projects/<id>/config.jsonc`, with `subagent` inheriting unset fields from effective `orchestrator`). Both roles MUST support the full `pi-durable` / `pi-ai` option set (`provider`, `model`, `thinkingLevel`, `baseUrl`, `apiKeyEnvVar`, `maxTurns`, `stream`, `retry`, `compaction`), resolving credentials from `apiKeyEnvVar` / `~/.specovo/.env` / ambient env vars, `~/.specovo/auth.json` (`specovo login`), and `~/.pi/agent/auth.json`. `specovo doctor` MUST validate both effective `orchestrator` and `subagent` `(provider, model)` + auth readiness as well as configured `development` harness binaries (`claude`, `codex`, `agy`, `pi`) with pre-login hints.
+
+- **Scenario: Project overrides `orchestrator` to Opus while `subagent` uses a fast Haiku model with distinct `thinkingLevel` and `compaction`**
+  - **WHEN** global `config.jsonc` configures `workflow.orchestrator` (`anthropic/claude-sonnet-4-6`, `compaction: { enabled: true, reserveTokens: 24000 }`) and `workflow.subagent` (`model: "claude-haiku-4-5"`, `thinkingLevel: "low"`), and `projects/core/config.jsonc` overrides `workflow.orchestrator.model` to `"claude-opus-4-6"`
+  - **THEN** `Orchestrator` threads in `core` run on `anthropic/claude-opus-4-6` with the configured `compaction` policy while spawned `Subagent`s run on `anthropic/claude-haiku-4-5` (`thinkingLevel: "low"`).
+
+### Non-Blocking `Orchestrator` Lifecycle Orchestration (`spec-apply` -> `spec-verify` -> `spec-sync`) & Live Paired `Subagent` Communication
+
+`Orchestrator` (`Bot`) MUST orchestrate `spec-apply`, fresh-context `spec-verify`, live `report_progress` / `ask_bot` / `reply_subagent` / `steer_subagent` communication, and post-Gate-2 semantic `spec-sync` asynchronously, with two updated rules:
+1. **Merged `development` Config Injection & Highest-Priority Natural-Language Override (`User Request > Project > Global`)**: Backend TypeScript merges `global -> project -> task` `development.{coder,reviewer}` JSON and injects a concise summary into `Orchestrator` and the full merged JSON into `Subagent`. Whenever a user specifies `coder` and/or `reviewer` (`harness`, `model`, `thinkingLevel`, `permission`, or `args`) in natural language in the Feishu thread, `Orchestrator` understands it semantically (zero regex heuristics), includes the override in its `spawn_subagent` brief (and structured override metadata persisted to `state/<slug>.jsonc` / `Changes Flow Table`), and `Subagent` launches the requested harness at highest priority over `config.jsonc` defaults.
+2. **Semantic Rework Evaluation (Zero `maxReworkRounds` Config Knob)**: After each fresh-context `spec-verify` round returns `Must Fix` findings, `Orchestrator` evaluates progress semantically—pausing in-thread if an uncovered `Spec` ambiguity surfaced, escalating to `blocked` for human intervention if identical `Must Fix` defects repeat across rounds without progress (backed by an internal non-user-facing safety ceiling so infinite runaway loops cannot occur), or dispatching incremental rework to `Coder`.
+
+- **Scenario: User overrides `coder` and `reviewer` in natural language inside a Feishu thread**
+  - **WHEN** `config.jsonc` defaults `coder` to `claude` and a user says in-thread `"这个模块用 pi 跑 openai-codex/gpt-5 high 来写，reviewer 用 codex"`
+  - **THEN** `Orchestrator` passes the `coder` (`harness: "pi"`, `model: "openai-codex/gpt-5"`, `thinkingLevel: "high"`) and `reviewer` (`harness: "codex"`) overrides when spawning the `spec-apply` and `spec-verify` `Subagent`s, `state/<slug>.jsonc` and `Changes Flow Table` reflect the active task overrides, and global/project `config.jsonc` files remain unchanged.
+
+### 3-Actor Skill Visibility (`Orchestrator` 14, `Subagent` 12, `development` 7) & Soft `coding-harnesses` Translation
+Replaces: ### Pi `agentskills.io` `<available_skills>` Extension, Official `herdr`/`lark-cli` Skills & Actor-Isolated CLI Skills
+
+SpecOvO MUST retire hardcoded TypeScript CLI flag builders (`src/agents/slots.ts`) and enforce strict 3-actor skill scoping:
+1. **`Orchestrator` (`14` `<available_skills>`)**: All **6** `spec-*` workflow skills (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`) + **8** curated `lark-*` skills (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`). `Orchestrator` MUST NOT see `herdr`, `coding-harnesses`, or `skills/development/*`.
+2. **`Subagent` (`12` `<available_skills>`)**: **2** supervision workflow skills (`spec-apply`, `spec-verify` — excluding `spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-sync`), **2** `skills/subagent/` skills (`herdr` and `coding-harnesses` containing `SKILL.md` + `references/{claude,codex,agy,pi}.md`), and the **8** `lark-*` skills. `Subagent` reads `coding-harnesses` and only the target `references/<harness>.md` to translate `{ harness, model, thinkingLevel, permission, args }` into interactive `herdr agent start <name> --kind <harness> --pane <paneId> -- ...` arguments (mounting `SPECOVO_HOME/skills/development`, enforcing a brand-new blank session/pane for `Reviewer`, and appending `args` last so explicit `args` win whenever conflicting with translated flags).
+3. **External `Coder` & `Reviewer` Harnesses (`SPECOVO_HOME/skills/development/`, `7` skills)**: `live-verify`, `create-verification-skill`, `maintain-verification-skill`, `blast-radius`, `benchmark-checklist`, `tdd`, and `fix-root-causes-and-clean`.
+
+- **Scenario: `Orchestrator` and `Subagent` receive strictly scoped `<available_skills>` and `args` overrides conflicting translated flags**
+  - **WHEN** `Orchestrator` spawns a `spec-apply` `Subagent` with effective `coder: { harness: "claude", model: "claude-sonnet-4-6", permission: "auto", args: ["--permission-mode", "acceptEdits"] }`
+  - **THEN** `Orchestrator`'s `<available_skills>` lists exactly the 14 `spec-*` + `lark-*` skills (without `herdr` or `coding-harnesses`), `Subagent`'s `<available_skills>` lists exactly the 12 `spec-apply`/`spec-verify` + `herdr`/`coding-harnesses` + `lark-*` skills (without `spec-grill`/`spec-plan`/`spec-bootstrap`/`spec-sync`), and `coding-harnesses` (`references/claude.md`) instructs `Subagent` to let `args` (`--permission-mode acceptEdits`) take precedence over the default translated `permission: "auto"` flag.
