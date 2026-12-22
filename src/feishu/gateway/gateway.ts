@@ -84,6 +84,14 @@ export interface GlobalFeishuGatewayOptions {
 
 export type MultiProjectFeishuGatewayOptions = GlobalFeishuGatewayOptions;
 
+const SILENT_LARK_CLIENT_LOGGER: Lark.Logger = {
+  error: () => {},
+  warn: () => {},
+  info: () => {},
+  debug: () => {},
+  trace: () => {},
+};
+
 function resolveLarkDomain(domain?: FeishuDomainKind): Lark.Domain {
   return domain === "lark" ? Lark.Domain.Lark : Lark.Domain.Feishu;
 }
@@ -184,7 +192,8 @@ export class GlobalFeishuGateway {
           appSecret,
           appType: Lark.AppType.SelfBuild,
           domain: resolveLarkDomain(domain),
-          loggerLevel: Lark.LoggerLevel.fatal,
+          logger: SILENT_LARK_CLIENT_LOGGER,
+          loggerLevel: Lark.LoggerLevel.error,
         }));
 
     this.createWsClientFactory =

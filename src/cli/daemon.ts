@@ -697,7 +697,14 @@ export class SpecovoDaemon {
               appSecret: creds.appSecret,
               appType: Lark.AppType.SelfBuild,
               domain: feishuConfig.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
-              loggerLevel: Lark.LoggerLevel.fatal,
+              logger: {
+                error: () => {},
+                warn: () => {},
+                info: () => {},
+                debug: () => {},
+                trace: () => {},
+              },
+              loggerLevel: Lark.LoggerLevel.error,
             });
       return new LarkSdkBitableApiClient(larkClient, { webOrigin });
     } catch {
