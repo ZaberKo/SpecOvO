@@ -107,6 +107,16 @@ This writes non-secret Bot metadata to `~/.specovo/feishu.jsonc` and saves `FEIS
 
 Because SpecOvO uses a single global Feishu App, each user has **one consistent `open_id` (`ou_...`)** across every project group and `SpecOvO Global Config`.
 
+### Claiming the First Global Admin (`/claim <token>`)
+
+If you left `globalAdmins` empty during `pnpm setup`, starting `pnpm specovo start` prints a single-use 128-bit pairing token (32 lowercase hex chars, valid for 15 minutes, locked after 5 invalid attempts) in the host terminal:
+
+```text
+No Global Admin configured yet. DM the bot in Feishu/Lark within 15 minutes: /claim <32-hex-token>
+```
+
+DM `/claim <32-hex-token>` to the Bot in Feishu/Lark. SpecOvO verifies the token in constant time, saves your `open_id` into `~/.specovo/feishu.jsonc` `globalAdmins`, permanently closes `/claim`, syncs `SpecOvO Global Config` Base collaborator permissions, and replies with the board link.
+
 ### International Lark & Custom Enterprise Subdomains
 
 | Tenant Setup | `domain` | `feishuDomain` | Resulting API Endpoint & Web Links |

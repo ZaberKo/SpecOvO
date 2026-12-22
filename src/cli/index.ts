@@ -10,6 +10,7 @@ export * from './init.js';
 export * from './doctor.js';
 export * from './status.js';
 export * from './format.js';
+export * from './admin-claim.js';
 export * from './daemon.js';
 export * from './workflow-bridge.js';
 export * from './run-cli.js';

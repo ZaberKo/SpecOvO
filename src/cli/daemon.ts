@@ -30,6 +30,10 @@ import {
 import type { TaskStage, TaskState } from '../storage/schemas.js';
 import { SpecovoStore } from '../storage/store.js';
 import { describeError } from './errors.js';
+import {
+  AdminClaimTokenManager,
+  parseAdminClaimCommand,
+} from './admin-claim.js';
 import { assessNodeRuntime } from './node-runtime.js';
 import {
   DaemonPidLock,
@@ -281,6 +285,7 @@ export class SpecovoDaemon {
   private readonly options: SpecovoDaemonOptions;
   private readonly logger: DaemonLogger;
   private readonly now: () => Date;
+  private readonly adminClaimManager: AdminClaimTokenManager;
   private readonly lock: DaemonPidLock;
   private readonly pid: number;
 
@@ -312,6 +317,9 @@ export class SpecovoDaemon {
     this.runtimePaths = resolveDaemonRuntimePaths(this.specovoHome);
     this.logger = options.logger ?? createStreamLogger(process.stderr);
     this.now = options.now ?? (() => new Date());
+    this.adminClaimManager = new AdminClaimTokenManager({
+      now: () => this.now().getTime(),
+    });
     this.pid = options.pid ?? process.pid;
     this.lock = new DaemonPidLock(this.runtimePaths, this.pid, options.isAlive);
     this.stoppedPromise = new Promise((resolve) => {
@@ -383,6 +391,13 @@ export class SpecovoDaemon {
       this.logger.info(
         `SpecOvO daemon running (pid ${this.pid}, home ${this.specovoHome}, ${this.gateway.listActiveProjectIds().length} bound project(s))`,
       );
+      const currentFeishu = this.store.readFeishuConfig();
+      const claimToken = this.adminClaimManager.issueIfNeeded(currentFeishu.globalAdmins);
+      if (claimToken) {
+        this.logger.info(
+          `No Global Admin configured yet. DM the bot in Feishu/Lark within 15 minutes: /claim ${claimToken}`,
+        );
+      }
     } catch (error) {
       this.lastError = describeError(error);
       this.logger.error(`Daemon startup failed: ${this.lastError}`);
@@ -445,6 +460,10 @@ export class SpecovoDaemon {
         this.logger.info(
           `Received Feishu DM from ${dm.senderId} (chatId=${dm.chatId})`,
         );
+        const handledClaim = await this.handleAdminClaimDm(dm);
+        if (handledClaim) {
+          return;
+        }
         if (this.handlers.onDirectMessage && this.context) {
           await this.handlers.onDirectMessage(dm, this.context);
         }
@@ -498,6 +517,94 @@ export class SpecovoDaemon {
     return this.options.createGateway
       ? this.options.createGateway(gatewayOptions)
       : new MultiProjectFeishuGateway(gatewayOptions);
+  }
+
+  private async sendDirectTextReply(recipientOpenId: string, text: string): Promise<void> {
+    const client = this.gateway?.getClient();
+    if (!client) {
+      return;
+    }
+    try {
+      await client.im.message.create({
+        params: { receive_id_type: 'open_id' },
+        data: {
+          receive_id: recipientOpenId,
+          msg_type: 'text',
+          content: JSON.stringify({ text }),
+        },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Failed to send Feishu DM reply to "${recipientOpenId}": ${describeError(error)}`,
+      );
+    }
+  }
+
+  private async handleAdminClaimDm(dm: DirectMessageEvent): Promise<boolean> {
+    const feishu = this.store.readFeishuConfig();
+    const parsedClaim = parseAdminClaimCommand(dm.text);
+    const hasAdmins = feishu.globalAdmins.some((id) => id.trim().length > 0);
+
+    if (hasAdmins) {
+      if (!parsedClaim.isClaimCommand) {
+        return false;
+      }
+      this.adminClaimManager.invalidate();
+      await this.sendDirectTextReply(
+        dm.senderId,
+        'Global Admin is already configured. `/claim` is permanently closed.',
+      );
+      return true;
+    }
+
+    if (!parsedClaim.isClaimCommand) {
+      await this.sendDirectTextReply(
+        dm.senderId,
+        'No Global Admin is configured yet. Check your SpecOvO host startup log and DM `/claim <token>` to claim Global Admin.',
+      );
+      return true;
+    }
+
+    const result = this.adminClaimManager.verifyAndConsume(parsedClaim.token);
+    if (!result.ok) {
+      const reply =
+        result.reason === 'invalid'
+          ? 'Invalid claim token.'
+          : 'Claim token is expired or locked. Restart `pnpm specovo start` on the host to generate a fresh one-time token.';
+      await this.sendDirectTextReply(dm.senderId, reply);
+      return true;
+    }
+
+    const updatedFeishu = this.store.updateFeishuConfig((current) => ({
+      ...current,
+      globalAdmins: [...new Set([...current.globalAdmins, dm.senderId])],
+    }));
+    this.logger.info(`Global Admin claimed by ${dm.senderId} via one-time pairing token`);
+
+    if (this.syncEngine?.reconcileAll) {
+      try {
+        await this.syncEngine.reconcileAll();
+      } catch (error) {
+        this.logger.warn(
+          `Failed to reconcile Bitable permissions after Global Admin claim: ${describeError(error)}`,
+        );
+      }
+    }
+
+    const latestFeishu = this.store.hasFeishuConfig()
+      ? this.store.readFeishuConfig()
+      : updatedFeishu;
+    const baseToken = latestFeishu.globalConfigBaseToken?.trim();
+    const baseUrl = baseToken
+      ? `${resolveFeishuWebOrigin(latestFeishu)}/base/${baseToken}`
+      : undefined;
+    const successLines = [
+      `✓ You are now a SpecOvO Global Admin (${dm.senderId}).`,
+      ...(baseUrl ? [`SpecOvO Global Config: ${baseUrl}`] : []),
+      'Invite the Bot to a project group and post `@Bot bind <project-name>` or `@Bot bind <git-url>` to register a repository.',
+    ];
+    await this.sendDirectTextReply(dm.senderId, successLines.join('\n'));
+    return true;
   }
 
   private buildContext(gateway: DaemonGateway): DaemonContext {

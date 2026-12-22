@@ -88,7 +88,7 @@ In any Feishu thread, users can override defaults in plain natural language (for
 
 ```bash
 pnpm specovo doctor   # offline readiness check (orchestrator + subagent + harnesses; never prints secrets)
-pnpm specovo start    # auto-runs `specovo setup` if started in an unconfigured TTY
+pnpm specovo start    # auto-runs `specovo setup` if unconfigured; prints a 15-min `/claim <token>` if `globalAdmins` is empty
 ```
 
 ### 5. Register a Project Repository (Two Ways)

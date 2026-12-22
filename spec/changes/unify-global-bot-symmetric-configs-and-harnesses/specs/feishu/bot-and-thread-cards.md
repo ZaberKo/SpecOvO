@@ -38,3 +38,14 @@ All operations in bound project groups MUST enter via `@Bot` sub-threads (`threa
 - **Scenario: Host absolute path rejected from Feishu chat**
   - **WHEN** a `globalAdmin` posts `@Bot bind /etc/secret` or `@Bot bind ~/other/repo` in an unbound group
   - **THEN** SpecOvO rejects the request without probing that path and instructs the operator to use a project name / Git URL under `reposDir` or run `specovo init --repo <path>` locally on the host.
+
+### Initial Global Admin Pairing via One-Time `/claim <token>` DM
+
+When `specovo start` boots with an empty `feishu.jsonc` `globalAdmins` list (`[]`), the daemon SHALL generate an in-memory 128-bit CSPRNG one-time pairing token (`crypto.randomBytes(16).toString("hex")`, 32 lowercase hex characters, no prefix, never persisted to disk) with a 15-minute TTL and a 5-failed-attempt lockout, printing `/claim <token>` to the host startup log. When a user DMs `/claim <token>` to the Bot, SpecOvO MUST compare the `SHA-256` digest in constant time (`crypto.timingSafeEqual`); on match, it SHALL persist the sender's `open_id` to `feishu.jsonc` `globalAdmins`, invalidate the token immediately, refresh `SpecOvO Global Config` Base collaborator permissions, and reply in DM with the Global Config board URL. Once `globalAdmins` contains at least one entry, `/claim` MUST remain permanently disabled and no pairing token SHALL be generated on subsequent restarts.
+
+- **Scenario: Operator claims first Global Admin via one-time DM token**
+  - **WHEN** `specovo start` runs with `globalAdmins: []` and the host operator DMs `/claim <32-hex-token>` within 15 minutes
+  - **THEN** SpecOvO records the sender's `open_id` in `~/.specovo/feishu.jsonc` `globalAdmins`, invalidates the token, grants collaborator access on `SpecOvO Global Config`, and replies in DM with the board URL; any later `/claim` attempt is rejected.
+- **Scenario: Expired or brute-forced claim token fails closed**
+  - **WHEN** 5 invalid `/claim` attempts occur or 15 minutes elapse before claiming
+  - **THEN** the in-memory pairing token is invalidated immediately and subsequent `/claim` attempts (even with the original token) fail closed without modifying `feishu.jsonc`.

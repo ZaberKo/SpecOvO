@@ -680,4 +680,165 @@ describe('SpecovoDaemon', () => {
     ttySignals.emit('SIGTERM', 'SIGTERM');
     await expect(ttyStartPromise).resolves.toBe(0);
   });
+
+  it('issues a 128-bit hex one-time /claim token when globalAdmins is empty, enforces 15-min TTL & 5-attempt lockout, and persists claimed admin + syncs Bitable', async () => {
+    const {
+      ADMIN_CLAIM_MAX_ATTEMPTS,
+      ADMIN_CLAIM_TTL_MS,
+      AdminClaimTokenManager,
+      parseAdminClaimCommand,
+    } = await import('../../src/cli/admin-claim.js');
+
+    // 1. Unit tests: token format (32 lowercase hex chars, 128-bit), TTL expiration, and 5-attempt lockout
+    let fakeNow = 1_700_000_000_000;
+    const mgr = new AdminClaimTokenManager({ now: () => fakeNow });
+    expect(mgr.issueIfNeeded(['ou_existing'])).toBeUndefined();
+
+    const expiredToken = mgr.issueIfNeeded([]);
+    expect(expiredToken).toMatch(/^[0-9a-f]{32}$/);
+    fakeNow += ADMIN_CLAIM_TTL_MS;
+    expect(mgr.verifyAndConsume(expiredToken!)).toEqual({ ok: false, reason: 'expired' });
+    expect(mgr.isActive()).toBe(false);
+
+    const lockedToken = mgr.issueIfNeeded([]);
+    expect(lockedToken).toMatch(/^[0-9a-f]{32}$/);
+    for (let i = 0; i < ADMIN_CLAIM_MAX_ATTEMPTS - 1; i += 1) {
+      expect(mgr.verifyAndConsume('0'.repeat(32))).toEqual({ ok: false, reason: 'invalid' });
+    }
+    expect(mgr.verifyAndConsume('0'.repeat(32))).toEqual({ ok: false, reason: 'locked' });
+    // Even the genuine token fails closed after lockout!
+    expect(mgr.verifyAndConsume(lockedToken!)).toEqual({ ok: false, reason: 'inactive' });
+
+    expect(parseAdminClaimCommand('/claim abc')).toEqual({ isClaimCommand: true, token: 'abc' });
+    expect(parseAdminClaimCommand('hi')).toEqual({ isClaimCommand: false });
+
+    // 2. End-to-end SpecovoDaemon DM pairing flow
+    const root = makeTempRoot('daemon-admin-claim');
+    const home = path.join(root, 'specovo-home');
+    const store = new SpecovoStore({ homeDir: home, env: { PATH: process.env.PATH, HOME: root } });
+    store.initializeSync(buildGlobalConfig(), {
+      ...buildFeishuConfig(),
+      globalAdmins: [],
+      globalConfigBaseToken: 'bascn_global_claim_test',
+      globalConfigTableId: 'tbl_global_claim_test',
+    });
+    store.upsertDotEnv({
+      [APP_SECRET_ENV]: FAKE_SECRET_VALUE,
+      ANTHROPIC_API_KEY: 'dotenv-anthropic-secret',
+    });
+
+    const sentDms: Array<{ to: string; text: string }> = [];
+    const dmSdkClient = {
+      im: {
+        chat: { get: async () => ({ data: { owner_id: '' } }) },
+        chatMembers: { get: async () => ({ data: { items: [], has_more: false } }) },
+        message: {
+          create: async (req: { data: { receive_id: string; content: string } }) => {
+            sentDms.push({
+              to: req.data.receive_id,
+              text: (JSON.parse(req.data.content) as { text: string }).text,
+            });
+            return { data: { message_id: `om_dm_${sentDms.length}` } };
+          },
+          reply: async () => ({ data: { message_id: 'om_reply' } }),
+        },
+      },
+      request: async () => ({ bot: { open_id: 'ou_global_bot' } }),
+    } as unknown as FeishuSdkClient;
+
+    const seeded: SeededHome = {
+      root,
+      home,
+      repo: path.join(root, 'unused'),
+      store,
+      env: { PATH: process.env.PATH, HOME: root },
+    };
+    const harness = createHarness(seeded);
+    const daemon = new SpecovoDaemon(
+      harness.options({
+        gatewayOverrides: {
+          syncRolesOnStart: false,
+          createSdkClient: () => dmSdkClient,
+          createWsClient: ({ appId }) => {
+            const client = new FakeWsClient(appId);
+            harness.wsClients.push(client);
+            return client;
+          },
+        },
+      }),
+    );
+    await daemon.start();
+
+    const claimLogLine = harness.logger.lines.find((line) => line.includes('/claim '));
+    expect(claimLogLine).toBeDefined();
+    const tokenMatch = /\/claim ([0-9a-f]{32})/.exec(claimLogLine!);
+    expect(tokenMatch).not.toBeNull();
+    const issuedToken = tokenMatch![1]!;
+
+    const gateway = daemon.getGateway() as unknown as MultiProjectFeishuGateway;
+
+    // Plain DM ("hi") before claim guides operator to host startup log without leaking token!
+    await gateway.router.handleIncomingEvent({
+      event_id: 'evt_dm_hi',
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_first_owner' } },
+      message: {
+        message_id: 'om_dm_hi',
+        chat_id: 'oc_p2p_1',
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: 'hi' }),
+      },
+    });
+    expect(sentDms[0]?.text).toContain('/claim <token>');
+    expect(sentDms[0]?.text).not.toContain(issuedToken);
+
+    // Wrong token fails closed without updating feishu.jsonc
+    await gateway.router.handleIncomingEvent({
+      event_id: 'evt_dm_bad_claim',
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_attacker' } },
+      message: {
+        message_id: 'om_dm_bad',
+        chat_id: 'oc_p2p_2',
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: `/claim ${'f'.repeat(32)}` }),
+      },
+    });
+    expect(sentDms[1]?.text).toContain('Invalid claim token');
+    expect(store.readFeishuConfig().globalAdmins).toEqual([]);
+
+    // Genuine `/claim <32-hex-token>` succeeds, persists `globalAdmins`, reconciles Bitable, and sends Global Config URL!
+    await gateway.router.handleIncomingEvent({
+      event_id: 'evt_dm_good_claim',
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_first_owner' } },
+      message: {
+        message_id: 'om_dm_good',
+        chat_id: 'oc_p2p_1',
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: `/claim ${issuedToken}` }),
+      },
+    });
+    expect(store.readFeishuConfig().globalAdmins).toEqual(['ou_first_owner']);
+    expect(harness.syncEngine.reconciled).toBe(1);
+    expect(sentDms[2]?.text).toContain('ou_first_owner');
+    expect(sentDms[2]?.text).toContain('https://feishu.cn/base/bascn_global_claim_test');
+
+    // Subsequent `/claim` attempt is permanently closed!
+    await gateway.router.handleIncomingEvent({
+      event_id: 'evt_dm_replay_claim',
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_attacker' } },
+      message: {
+        message_id: 'om_dm_replay',
+        chat_id: 'oc_p2p_2',
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: `/claim ${issuedToken}` }),
+      },
+    });
+    expect(sentDms[3]?.text).toContain('permanently closed');
+    expect(store.readFeishuConfig().globalAdmins).toEqual(['ou_first_owner']);
+
+    await daemon.stop();
+  });
 });
