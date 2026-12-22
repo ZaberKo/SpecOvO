@@ -442,4 +442,65 @@ exit 1
       expect(md).not.toContain('➡️');
     }
   });
+
+  it('prunes legacy SPECOVO_HOME/skills/cli/ and pre-upgrade skills/workflow/herdr/ during in-place store initialization and postinstall', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-legacy-skills-upgrade-'));
+    const homeDir = path.join(tmpRoot, 'specovo-home');
+
+    // Seed pre-upgrade layout containing legacy `skills/cli/`, migrated `skills/workflow/herdr/`,
+    // and obsolete subdirectories under `subagent/` and `development/`.
+    const staleDirs = [
+      path.join(homeDir, 'skills', 'cli', 'live-verify'),
+      path.join(homeDir, 'skills', 'workflow', 'herdr'),
+      path.join(homeDir, 'skills', 'subagent', 'obsolete-runner'),
+      path.join(homeDir, 'skills', 'development', 'obsolete-check'),
+    ];
+    for (const dir of staleDirs) {
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'SKILL.md'), '---\nname: legacy\n---\n', 'utf8');
+    }
+
+    const store = new SpecovoStore({ homeDir });
+    await store.initialize();
+
+    await expect(fs.access(path.join(homeDir, 'skills', 'cli'))).rejects.toThrow();
+    await expect(fs.access(path.join(homeDir, 'skills', 'workflow', 'herdr'))).rejects.toThrow();
+    await expect(
+      fs.access(path.join(homeDir, 'skills', 'subagent', 'obsolete-runner')),
+    ).rejects.toThrow();
+    await expect(
+      fs.access(path.join(homeDir, 'skills', 'development', 'obsolete-check')),
+    ).rejects.toThrow();
+
+    const topNamespaces = (await fs.readdir(path.join(homeDir, 'skills'))).sort();
+    expect(topNamespaces).toEqual(['development', 'subagent', 'workflow']);
+
+    // Re-seed legacy dirs on a second home and exercise `scripts/postinstall.mjs`
+    const postinstallHome = path.join(tmpRoot, 'postinstall-upgrade-home');
+    await fs.mkdir(path.join(postinstallHome, 'skills', 'cli', 'tdd'), { recursive: true });
+    await fs.writeFile(
+      path.join(postinstallHome, 'skills', 'cli', 'tdd', 'SKILL.md'),
+      '# legacy\n',
+      'utf8',
+    );
+    await fs.mkdir(path.join(postinstallHome, 'skills', 'workflow', 'herdr'), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      path.join(postinstallHome, 'skills', 'workflow', 'herdr', 'SKILL.md'),
+      '# legacy herdr in workflow\n',
+      'utf8',
+    );
+
+    execFileSync(process.execPath, [path.resolve(process.cwd(), 'scripts', 'postinstall.mjs')], {
+      env: { ...process.env, SPECOVO_HOME: postinstallHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    await expect(fs.access(path.join(postinstallHome, 'skills', 'cli'))).rejects.toThrow();
+    await expect(
+      fs.access(path.join(postinstallHome, 'skills', 'workflow', 'herdr')),
+    ).rejects.toThrow();
+  });
 });

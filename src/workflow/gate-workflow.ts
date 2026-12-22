@@ -1349,7 +1349,6 @@ export class GateWorkflowEngine {
       currentAction: heartbeat.action,
       reworkRound: {
         current: heartbeat.reworkRound ?? 1,
-        ...(heartbeat.maxReworkRounds !== undefined ? { max: heartbeat.maxReworkRounds } : {}),
       },
       ...(persistStage && cardStage ? { stage: cardStage } : {}),
     };

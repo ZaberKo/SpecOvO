@@ -282,6 +282,132 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     expect(afterClear.development.coder.thinkingLevel).toBeUndefined();
   });
 
+  it('preserves distinct global workflow.subagent.provider and development.reviewer.harness under sparse per-project partial overrides', () => {
+    const store = new SpecovoStore({ homeDir: specovoHome, env: {} });
+    store.initializeSync({
+      workflow: {
+        orchestrator: {
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+        },
+        subagent: {
+          provider: 'openai',
+          model: 'gpt-4.1-mini',
+          baseUrl: 'https://api.openai.com/v1',
+          apiKeyEnvVar: 'OPENAI_API_KEY',
+        },
+      },
+      development: {
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          permission: 'auto',
+        },
+        reviewer: {
+          harness: 'codex',
+        },
+      },
+    });
+
+    store.writeProjectConfig('order-svc', {
+      id: 'order-svc',
+      repoPath: targetRepoDir,
+      baseBranch: 'main',
+      chatId: 'oc_order_svc',
+      maintainers: ['ou_m1'],
+      members: ['ou_u1'],
+      initialized: true,
+    });
+
+    // Sparse project override sets ONLY subagent.model and reviewer.model (omitting provider & harness)
+    store.writeProjectOverrideConfig('order-svc', {
+      workflow: {
+        subagent: {
+          model: 'gpt-5',
+        },
+      },
+      development: {
+        reviewer: {
+          model: 'gpt-5-codex',
+        },
+      },
+    });
+
+    const effective = store.resolveEffectiveConfig('order-svc');
+    expect(effective.workflow.subagent).toEqual({
+      provider: 'openai',
+      model: 'gpt-5',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKeyEnvVar: 'OPENAI_API_KEY',
+    });
+    expect(effective.development.reviewer).toEqual({
+      harness: 'codex',
+      model: 'gpt-5-codex',
+      permission: 'auto',
+      args: [],
+    });
+
+    // Also verify implicit global subagent/reviewer bindings stay tied to global parent credentials
+    // when a project switches project.workflow.orchestrator.provider / project.development.coder.harness
+    store.writeGlobalConfig({
+      workflow: {
+        orchestrator: {
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+          baseUrl: 'https://proxy.corp.internal/v1',
+          apiKeyEnvVar: 'CORP_ANTHROPIC_KEY',
+        },
+        subagent: {
+          model: 'claude-haiku-4-5',
+        },
+      },
+      development: {
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          args: ['--mcp-strict'],
+        },
+        reviewer: {
+          model: 'claude-opus-4-6',
+        },
+      },
+    });
+    store.writeProjectOverrideConfig('order-svc', {
+      workflow: {
+        orchestrator: {
+          provider: 'openai',
+          model: 'gpt-5',
+          apiKeyEnvVar: 'OPENAI_API_KEY',
+        },
+      },
+      development: {
+        coder: {
+          harness: 'codex',
+          model: 'gpt-5-codex',
+        },
+      },
+    });
+
+    const switchedParentEffective = store.resolveEffectiveConfig('order-svc');
+    expect(switchedParentEffective.workflow.orchestrator).toEqual({
+      provider: 'openai',
+      model: 'gpt-5',
+      apiKeyEnvVar: 'OPENAI_API_KEY',
+    });
+    expect(switchedParentEffective.workflow.subagent).toEqual({
+      provider: 'anthropic',
+      model: 'claude-haiku-4-5',
+      baseUrl: 'https://proxy.corp.internal/v1',
+      apiKeyEnvVar: 'CORP_ANTHROPIC_KEY',
+    });
+    expect(switchedParentEffective.development.reviewer).toEqual({
+      harness: 'claude',
+      model: 'claude-opus-4-6',
+      permission: 'auto',
+      args: ['--mcp-strict'],
+    });
+  });
+
   it('rejects invalid schema payloads before disk mutation leaving existing .jsonc files untouched', () => {
     const store = new SpecovoStore({ homeDir: specovoHome });
     store.initializeSync();

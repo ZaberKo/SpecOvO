@@ -913,7 +913,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       members: ['ou_member_1', 'ou_member_2'],
     });
 
-    // Place a deterministic `claude` shim inside `SPECOVO_HOME/skills/cli/.test-bin` (mounted `--ro-bind-try`
+    // Place a deterministic `claude` shim inside `SPECOVO_HOME/skills/development/.test-bin` (mounted `--ro-bind-try`
     // inside `post_gate_1` and `post_gate_2_sync` `bwrap` while `skills/workflow/` stays masked from external CLIs).
     const shimDir = path.join(sb.store.paths.developmentSkillsDir, '.test-bin');
     await fs.mkdir(shimDir, { recursive: true });

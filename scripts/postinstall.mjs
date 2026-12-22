@@ -31,17 +31,83 @@ function resolveHomeDir(env) {
   return path.resolve(expanded);
 }
 
+const OFFICIAL_EXTRACTED_ALLOWLIST = {
+  workflow: new Set([
+    'lark-shared',
+    'lark-im',
+    'lark-doc',
+    'lark-drive',
+    'lark-markdown',
+    'lark-base',
+    'lark-wiki',
+    'lark-sheets',
+  ]),
+  subagent: new Set(['herdr']),
+  development: new Set(),
+};
+
+function removeManagedSkillEntrySync(boundaryDir, targetPath) {
+  const resolvedBoundary = path.resolve(boundaryDir);
+  const resolvedTarget = path.resolve(targetPath);
+  if (
+    resolvedTarget === resolvedBoundary ||
+    !resolvedTarget.startsWith(`${resolvedBoundary}${path.sep}`)
+  ) {
+    return;
+  }
+  let stat;
+  try {
+    stat = fs.lstatSync(resolvedTarget);
+  } catch {
+    return;
+  }
+  if (stat.isDirectory() && !stat.isSymbolicLink()) {
+    for (const child of fs.readdirSync(resolvedTarget)) {
+      removeManagedSkillEntrySync(resolvedTarget, path.join(resolvedTarget, child));
+    }
+    fs.rmdirSync(resolvedTarget);
+    return;
+  }
+  fs.unlinkSync(resolvedTarget);
+}
+
+function pruneDirAgainstAllowlist(dirPath, allowedNames) {
+  if (!fs.existsSync(dirPath)) {
+    return;
+  }
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) {
+      continue;
+    }
+    if (!allowedNames.has(entry.name)) {
+      removeManagedSkillEntrySync(dirPath, path.join(dirPath, entry.name));
+    }
+  }
+}
+
 function copyBundledSkillsFallback(specovoHome) {
   const bundledRoot = path.join(repoRoot, 'skills');
   const targetRoot = path.join(specovoHome, 'skills');
-  for (const namespace of ['workflow', 'subagent', 'development']) {
+  const namespaces = ['workflow', 'subagent', 'development'];
+  pruneDirAgainstAllowlist(targetRoot, new Set(namespaces));
+
+  for (const namespace of namespaces) {
     const srcNamespaceDir = path.join(bundledRoot, namespace);
     const dstNamespaceDir = path.join(targetRoot, namespace);
     fs.mkdirSync(dstNamespaceDir, { recursive: true, mode: 0o700 });
     if (!fs.existsSync(srcNamespaceDir)) {
       continue;
     }
-    for (const entry of fs.readdirSync(srcNamespaceDir, { withFileTypes: true })) {
+    const allowedInNamespace = new Set(OFFICIAL_EXTRACTED_ALLOWLIST[namespace]);
+    const bundledEntries = fs.readdirSync(srcNamespaceDir, { withFileTypes: true });
+    for (const entry of bundledEntries) {
+      if (entry.isDirectory()) {
+        allowedInNamespace.add(entry.name);
+      }
+    }
+    pruneDirAgainstAllowlist(dstNamespaceDir, allowedInNamespace);
+
+    for (const entry of bundledEntries) {
       if (!entry.isDirectory()) {
         continue;
       }

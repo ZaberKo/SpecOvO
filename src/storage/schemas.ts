@@ -302,6 +302,8 @@ export const ProjectConfigSchema = Type.Object(
   },
 );
 export type ProjectConfig = Static<typeof ProjectConfigSchema>;
+export const ProjectBindingSchema = ProjectConfigSchema;
+export type ProjectBinding = ProjectConfig;
 
 export const TASK_STAGES = [
   'initializing',

@@ -736,6 +736,62 @@ function stageBundledSkillsSync(paths: PlatformSkillPathsInput): void {
   }
 }
 
+const ALLOWED_SKILL_NAMESPACE_DIRS = new Set<string>(['workflow', 'subagent', 'development']);
+const ALLOWED_WORKFLOW_SKILL_DIRS = new Set<string>(ORCHESTRATOR_VISIBLE_SKILL_NAMES);
+const ALLOWED_SUBAGENT_SKILL_DIRS = new Set<string>([
+  ...SUBAGENT_SKILL_NAMES,
+  OFFICIAL_HERDR_SKILL_NAME,
+]);
+const ALLOWED_DEVELOPMENT_SKILL_DIRS = new Set<string>(DEVELOPMENT_SKILL_NAMES);
+
+function removeManagedSkillEntrySync(boundaryDir: string, targetPath: string): void {
+  const safeTarget = assertPathWithinBoundary(boundaryDir, targetPath);
+  if (safeTarget === path.resolve(boundaryDir)) {
+    return;
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(safeTarget);
+  } catch {
+    return;
+  }
+  if (stat.isDirectory() && !stat.isSymbolicLink()) {
+    for (const child of fs.readdirSync(safeTarget)) {
+      removeManagedSkillEntrySync(safeTarget, path.join(safeTarget, child));
+    }
+    fs.rmdirSync(safeTarget);
+    return;
+  }
+  fs.unlinkSync(safeTarget);
+}
+
+function pruneDirectoryAgainstAllowlistSync(dirPath: string, allowlist: ReadonlySet<string>): void {
+  if (!fs.existsSync(dirPath)) {
+    return;
+  }
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) {
+      continue;
+    }
+    if (!allowlist.has(entry.name)) {
+      removeManagedSkillEntrySync(dirPath, path.join(dirPath, entry.name));
+    }
+  }
+}
+
+function pruneLegacyAndStaleSkillDirectoriesSync(paths: PlatformSkillPathsInput): void {
+  const {
+    rootSkillsDir,
+    workflowSkillsDir,
+    subagentSkillsDir,
+    developmentSkillsDir,
+  } = normalizePlatformSkillDirs(paths);
+  pruneDirectoryAgainstAllowlistSync(rootSkillsDir, ALLOWED_SKILL_NAMESPACE_DIRS);
+  pruneDirectoryAgainstAllowlistSync(workflowSkillsDir, ALLOWED_WORKFLOW_SKILL_DIRS);
+  pruneDirectoryAgainstAllowlistSync(subagentSkillsDir, ALLOWED_SUBAGENT_SKILL_DIRS);
+  pruneDirectoryAgainstAllowlistSync(developmentSkillsDir, ALLOWED_DEVELOPMENT_SKILL_DIRS);
+}
+
 /**
  * Synchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
  * 1. `skills/workflow/`: 6 `spec-*` workflow skills + 8 curated `lark-*` skills
@@ -757,6 +813,7 @@ export function emitCuratedSkillsSync(
   fs.mkdirSync(subagentSkillsDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(developmentSkillsDir, { recursive: true, mode: 0o700 });
 
+  pruneLegacyAndStaleSkillDirectoriesSync(paths);
   stageBundledSkillsSync(paths);
   stageOfficialBinarySkillsSync(paths, options);
 }
@@ -780,6 +837,7 @@ export async function emitCuratedSkills(
   await fsp.mkdir(subagentSkillsDir, { recursive: true, mode: 0o700 });
   await fsp.mkdir(developmentSkillsDir, { recursive: true, mode: 0o700 });
 
+  pruneLegacyAndStaleSkillDirectoriesSync(paths);
   stageBundledSkillsSync(paths);
   stageOfficialBinarySkillsSync(paths, options);
 }

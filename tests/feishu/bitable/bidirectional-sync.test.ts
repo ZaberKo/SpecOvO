@@ -371,6 +371,84 @@ describe("Deterministic Bidirectional .jsonc <-> Feishu Base Sync Engine", () =>
     expect(store.readProjectOverrideConfig("order-svc")).toEqual({
       $schema: "../../schemas/config.schema.json",
     });
+
+    // Scenario 2: Distinct global subagent (`openai`) & reviewer (`codex`) with sparse per-project Model-only overrides
+    store.writeGlobalConfig({
+      workflow: {
+        orchestrator: {
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+        },
+        subagent: {
+          provider: "openai",
+          model: "gpt-4.1-mini",
+          apiKeyEnvVar: "OPENAI_API_KEY",
+        },
+      },
+      development: {
+        coder: {
+          harness: "claude",
+          model: "claude-sonnet-4-6",
+          permission: "auto",
+        },
+        reviewer: {
+          harness: "codex",
+        },
+      },
+    });
+    await engine.reconcileAll();
+
+    const reviewerRec = initialRows[3]!;
+    const editedSubModelOnly = api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: subagentRec.recordId,
+      fields: {
+        [CONFIG_TABLE_FIELDS.providerOrHarness]: "",
+        [CONFIG_TABLE_FIELDS.model]: "gpt-5",
+      },
+    });
+    const subModelOnlyRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: subagentRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: editedSubModelOnly.fields,
+    });
+    expect(subModelOnlyRes.status).toBe("applied");
+
+    const editedReviewerModelOnly = api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: reviewerRec.recordId,
+      fields: {
+        [CONFIG_TABLE_FIELDS.providerOrHarness]: "",
+        [CONFIG_TABLE_FIELDS.model]: "gpt-5-codex",
+      },
+    });
+    const revModelOnlyRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: reviewerRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: editedReviewerModelOnly.fields,
+    });
+    expect(revModelOnlyRes.status).toBe("applied");
+
+    const effectiveSparse = store.resolveEffectiveConfig("order-svc");
+    expect(effectiveSparse.workflow.subagent).toEqual({
+      provider: "openai",
+      model: "gpt-5",
+      apiKeyEnvVar: "OPENAI_API_KEY",
+    });
+    expect(effectiveSparse.development.reviewer).toEqual({
+      harness: "codex",
+      model: "gpt-5-codex",
+      permission: "auto",
+      args: [],
+    });
   });
 
   it("round-trips full Global Config pi-durable workflow options and development harnesses losslessly", async () => {

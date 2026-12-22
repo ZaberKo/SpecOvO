@@ -383,7 +383,6 @@ export interface ProgressHeartbeatEvent {
   readonly action: string;
   readonly elapsedMs: number;
   readonly reworkRound?: number;
-  readonly maxReworkRounds?: number;
   readonly timestamp: number;
 }
 

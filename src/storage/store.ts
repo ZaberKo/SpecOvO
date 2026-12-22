@@ -271,39 +271,63 @@ function mergeDevelopmentRoleLayer(
   };
 }
 
-function normalizeRoleWithImplicitParentProvider(
-  role: WorkflowRoleConfig | undefined,
-  parentProvider: string,
+function normalizeGlobalSubagentWithImplicitProvider(
+  globalSubagent: WorkflowRoleConfig | undefined,
+  baseOrch: ResolvedWorkflowRoleConfig,
+  effectiveOrchestrator: ResolvedWorkflowRoleConfig,
 ): WorkflowRoleConfig | undefined {
-  if (!role) {
+  if (!globalSubagent) {
     return undefined;
   }
   if (
-    role.provider === undefined &&
-    (role.model !== undefined || role.baseUrl !== undefined || role.apiKeyEnvVar !== undefined)
+    globalSubagent.provider === undefined &&
+    (globalSubagent.model !== undefined ||
+      globalSubagent.baseUrl !== undefined ||
+      globalSubagent.apiKeyEnvVar !== undefined)
   ) {
+    const projectSwitchedOrchProvider = effectiveOrchestrator.provider !== baseOrch.provider;
     return {
-      ...role,
-      provider: parentProvider,
+      ...globalSubagent,
+      provider: baseOrch.provider,
+      ...(projectSwitchedOrchProvider &&
+      globalSubagent.baseUrl === undefined &&
+      baseOrch.baseUrl !== undefined
+        ? { baseUrl: baseOrch.baseUrl }
+        : {}),
+      ...(projectSwitchedOrchProvider &&
+      globalSubagent.apiKeyEnvVar === undefined &&
+      baseOrch.apiKeyEnvVar !== undefined
+        ? { apiKeyEnvVar: baseOrch.apiKeyEnvVar }
+        : {}),
     };
   }
-  return role;
+  return globalSubagent;
 }
 
-function normalizeRoleWithImplicitParentHarness(
-  role: DevelopmentRoleConfig | undefined,
-  parentHarness: CodingHarness | undefined,
+function normalizeGlobalReviewerWithImplicitHarness(
+  globalReviewer: DevelopmentRoleConfig | undefined,
+  baseGlobalCoder: ResolvedDevelopmentRoleConfig,
+  defaultCoder: ResolvedDevelopmentRoleConfig,
 ): DevelopmentRoleConfig | undefined {
-  if (!role || !parentHarness) {
-    return role;
+  if (!globalReviewer) {
+    return undefined;
   }
-  if (role.harness === undefined && (role.model !== undefined || role.args !== undefined)) {
+  if (
+    globalReviewer.harness === undefined &&
+    (globalReviewer.model !== undefined || globalReviewer.args !== undefined)
+  ) {
+    const projectSwitchedCoderHarness = defaultCoder.harness !== baseGlobalCoder.harness;
     return {
-      ...role,
-      harness: parentHarness,
+      ...globalReviewer,
+      harness: baseGlobalCoder.harness,
+      ...(projectSwitchedCoderHarness &&
+      globalReviewer.args === undefined &&
+      baseGlobalCoder.args.length > 0
+        ? { args: [...baseGlobalCoder.args] }
+        : {}),
     };
   }
-  return role;
+  return globalReviewer;
 }
 
 /**
@@ -343,13 +367,10 @@ export function resolveEffectiveConfigFromLayers(input: {
     '/workflow/orchestrator',
   );
 
-  const normalizedGlobalSubagent = normalizeRoleWithImplicitParentProvider(
+  const normalizedGlobalSubagent = normalizeGlobalSubagentWithImplicitProvider(
     input.globalConfig.workflow?.subagent,
-    baseOrch.provider,
-  );
-  const normalizedProjectSubagent = normalizeRoleWithImplicitParentProvider(
-    input.projectOverrideConfig?.workflow?.subagent,
-    input.projectOverrideConfig?.workflow?.orchestrator?.provider ?? effectiveOrchestrator.provider,
+    baseOrch,
+    effectiveOrchestrator,
   );
 
   const afterGlobalSubagent = mergeWorkflowRoleLayer(
@@ -359,7 +380,7 @@ export function resolveEffectiveConfigFromLayers(input: {
   );
   const effectiveSubagent = mergeWorkflowRoleLayer(
     afterGlobalSubagent,
-    normalizedProjectSubagent,
+    input.projectOverrideConfig?.workflow?.subagent,
     '/workflow/subagent',
   );
 
@@ -384,13 +405,10 @@ export function resolveEffectiveConfigFromLayers(input: {
     input.runtimeOverrides?.coder,
   );
 
-  const normalizedGlobalReviewer = normalizeRoleWithImplicitParentHarness(
+  const normalizedGlobalReviewer = normalizeGlobalReviewerWithImplicitHarness(
     input.globalConfig.development?.reviewer,
-    baseGlobalCoder.harness,
-  );
-  const normalizedProjectReviewer = normalizeRoleWithImplicitParentHarness(
-    input.projectOverrideConfig?.development?.reviewer,
-    input.projectOverrideConfig?.development?.coder?.harness ?? defaultCoder.harness,
+    baseGlobalCoder,
+    defaultCoder,
   );
 
   const afterGlobalReviewer = mergeDevelopmentRoleLayer(
@@ -399,7 +417,7 @@ export function resolveEffectiveConfigFromLayers(input: {
   );
   const afterProjectReviewer = mergeDevelopmentRoleLayer(
     afterGlobalReviewer,
-    normalizedProjectReviewer,
+    input.projectOverrideConfig?.development?.reviewer,
   );
   const afterTaskReviewer = mergeDevelopmentRoleLayer(
     afterProjectReviewer,
