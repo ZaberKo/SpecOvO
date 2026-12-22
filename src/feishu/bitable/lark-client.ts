@@ -34,6 +34,7 @@ function isFeishuEnterpriseOnlyError(error: unknown): boolean {
 export class LarkSdkBitableApiClient implements BitableApiClient {
   private readonly client: lark.Client;
   private readonly webOrigin: string;
+  private advancedRolesUnsupported = false;
 
   constructor(client: lark.Client, options?: { webOrigin?: string }) {
     this.client = client;
@@ -79,6 +80,9 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
   }
 
   public async setAdvancedPermission(appToken: string, enabled: boolean): Promise<void> {
+    if (this.advancedRolesUnsupported) {
+      return;
+    }
     try {
       await this.client.bitable.app.update({
         path: { app_token: appToken },
@@ -86,8 +90,7 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
       });
     } catch (error) {
       if (isFeishuEnterpriseOnlyError(error)) {
-        // Free/Standard Feishu editions do not support Bitable Advanced Custom Roles;
-        // collaborator ACLs + SpecOvO Lock-2 backend fail-closed validation still enforce permissions.
+        this.advancedRolesUnsupported = true;
         return;
       }
       throw error;
@@ -382,11 +385,14 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
     appToken: string,
     roles: BitableCustomRoleSpec[],
   ): Promise<void> {
+    if (this.advancedRolesUnsupported) {
+      return;
+    }
     try {
       await this.syncCustomRolesInternal(appToken, roles);
     } catch (error) {
       if (isFeishuEnterpriseOnlyError(error)) {
-        // Graceful fallback on Free/Standard Feishu editions: Lock-2 backend validation remains active.
+        this.advancedRolesUnsupported = true;
         return;
       }
       throw error;
@@ -822,21 +828,6 @@ export class InMemoryBitableApiClient implements BitableApiClient {
   }
 
   public async syncCustomRoles(
-    appToken: string,
-    roles: BitableCustomRoleSpec[],
-  ): Promise<void> {
-    try {
-      await this.syncCustomRolesInternal(appToken, roles);
-    } catch (error) {
-      if (isFeishuEnterpriseOnlyError(error)) {
-        // Graceful fallback on Free/Standard Feishu editions: Lock-2 backend validation remains active.
-        return;
-      }
-      throw error;
-    }
-  }
-
-  private async syncCustomRolesInternal(
     appToken: string,
     roles: BitableCustomRoleSpec[],
   ): Promise<void> {

@@ -184,7 +184,7 @@ export class GlobalFeishuGateway {
           appSecret,
           appType: Lark.AppType.SelfBuild,
           domain: resolveLarkDomain(domain),
-          loggerLevel: Lark.LoggerLevel.warn,
+          loggerLevel: Lark.LoggerLevel.fatal,
         }));
 
     this.createWsClientFactory =

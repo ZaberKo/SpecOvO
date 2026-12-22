@@ -442,6 +442,9 @@ export class SpecovoDaemon {
         return handler.call(this.handlers, projectId, event, this.context);
       },
       onDirectMessage: async (dm) => {
+        this.logger.info(
+          `Received Feishu DM from ${dm.senderId} (chatId=${dm.chatId})`,
+        );
         if (this.handlers.onDirectMessage && this.context) {
           await this.handlers.onDirectMessage(dm, this.context);
         }
@@ -694,7 +697,7 @@ export class SpecovoDaemon {
               appSecret: creds.appSecret,
               appType: Lark.AppType.SelfBuild,
               domain: feishuConfig.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
-              loggerLevel: Lark.LoggerLevel.warn,
+              loggerLevel: Lark.LoggerLevel.fatal,
             });
       return new LarkSdkBitableApiClient(larkClient, { webOrigin });
     } catch {
