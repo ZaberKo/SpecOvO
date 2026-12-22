@@ -62,18 +62,23 @@ export function createReadlineSetupPrompter(
   stdin: NodeJS.ReadableStream = process.stdin,
   stdout: { write(chunk: string): unknown } = process.stdout,
 ): SetupPrompter {
-  let muted = false;
+  let maskPrompt: string | undefined;
+  let rl: readline.Interface | undefined;
   const mutableOutput = new Writable({
     write(chunk: Buffer | string, _encoding, callback) {
-      if (!muted) {
-        stdout.write(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (maskPrompt === undefined) {
+        stdout.write(text);
+      } else if (text !== '\r\n' && text !== '\n' && text !== '\r') {
+        const maskedLen = rl?.line.length ?? 0;
+        stdout.write(`\r\x1b[2K${maskPrompt}${'*'.repeat(maskedLen)}`);
       }
       callback();
     },
   });
 
   const isTty = Boolean((stdin as { isTTY?: boolean }).isTTY);
-  const rl = readline.createInterface({
+  rl = readline.createInterface({
     input: stdin,
     output: mutableOutput,
     terminal: isTty,
@@ -84,18 +89,18 @@ export function createReadlineSetupPrompter(
       return new Promise((resolve, reject) => {
         const maskSecret = Boolean(options?.secret && isTty);
         const onClose = () => {
-          muted = false;
+          maskPrompt = undefined;
           reject(new Error('Interactive setup cancelled (EOF on input)'));
         };
-        rl.once('close', onClose);
+        rl!.once('close', onClose);
         if (maskSecret) {
           stdout.write(question);
-          muted = true;
+          maskPrompt = question;
         }
-        rl.question(maskSecret ? '' : question, (answer) => {
-          rl.off('close', onClose);
+        rl!.question(maskSecret ? '' : question, (answer) => {
+          rl!.off('close', onClose);
           if (maskSecret) {
-            muted = false;
+            maskPrompt = undefined;
             stdout.write('\n');
           }
           resolve(answer);
@@ -103,7 +108,7 @@ export function createReadlineSetupPrompter(
       });
     },
     close(): void {
-      rl.close();
+      rl!.close();
     },
   };
 }
@@ -214,7 +219,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     const feishuDomain = feishuDomainInput.length > 0 ? feishuDomainInput : undefined;
 
     const appSecretEnvVar = await promptWithDefault(
-      'Environment variable name for Bot App Secret',
+      'Env var name for Bot App Secret (name only, NOT the secret value)',
       currentFeishu.appSecretEnvVar ?? DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
       options.appSecretEnvVar,
     );

@@ -804,6 +804,40 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     );
   });
 
+  it('masks secret inputs with asterisks (*) in createReadlineSetupPrompter without echoing raw secret bytes', async () => {
+    const { PassThrough } = await import('node:stream');
+    const { createReadlineSetupPrompter } = await import('../../src/cli/setup.js');
+    const prevTerm = process.env.TERM;
+    process.env.TERM = 'xterm-256color';
+    const fakeTtyIn = new PassThrough() as InstanceType<typeof PassThrough> & {
+      isTTY?: boolean;
+      setRawMode?: (mode: boolean) => typeof fakeTtyIn;
+    };
+    fakeTtyIn.isTTY = true;
+    fakeTtyIn.setRawMode = () => fakeTtyIn;
+    const out = new MemoryStream();
+    const prompter = createReadlineSetupPrompter(fakeTtyIn, out);
+
+    try {
+      const answerPromise = prompter.ask('Secret: ', { secret: true });
+      fakeTtyIn.write('s3cr');
+      fakeTtyIn.write('\x7f'); // backspace deletes 'r'
+      fakeTtyIn.write('et\r');
+      const answer = await answerPromise;
+      expect(answer).toBe('s3cet');
+      expect(out.text).not.toContain('s3cr');
+      expect(out.text).not.toContain('s3cet');
+      expect(out.text).toContain('Secret: *****');
+    } finally {
+      prompter.close?.();
+      if (prevTerm === undefined) {
+        delete process.env.TERM;
+      } else {
+        process.env.TERM = prevTerm;
+      }
+    }
+  });
+
   it('isolates baseUrl, apiKeyEnvVar, and wire api across roles and projects sharing the same provider via live 127.0.0.1 HTTP probes', async () => {
     const startMockLlmServer = (label: string) => {
       const hits: Array<{
