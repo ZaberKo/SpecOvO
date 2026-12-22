@@ -691,7 +691,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     const domain: FeishuDomainKind = rawDomain;
 
     const feishuDomainInput = await promptWithDefault(
-      '  Custom enterprise domain (optional, e.g. https://acme.feishu.cn; Enter to skip)',
+      '  Enterprise domain (optional, e.g. https://acme.feishu.cn — Enter to skip)',
       currentFeishu.feishuDomain ?? '',
       options.feishuDomain,
     );
@@ -701,12 +701,9 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     if (options.globalAdmins !== undefined) {
       globalAdmins = [...new Set(options.globalAdmins.map((a) => a.trim()).filter(Boolean))];
     } else if (prompter) {
-      writeInfo(
-        '  Global Admins can bind new repos in Feishu (`@Bot bind`) and edit the global config board.',
-      );
       const existingAdmins = currentFeishu.globalAdmins.join(', ');
       const rawAdmins = await promptWithDefault(
-        '  Global Admin open_id(s) (comma-separated ou_...; optional, Enter to skip for now)',
+        '  Admin Feishu open_id(s) (ou_..., for @Bot bind & /config — Enter to skip)',
         existingAdmins,
       );
       globalAdmins = parseAdminList(rawAdmins);
