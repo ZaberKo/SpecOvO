@@ -48,6 +48,8 @@ export function sanitizeCardUrl(rawUrl: string | undefined): string | undefined 
   }
 }
 
+const CARDKIT_ELEMENT_ID_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,19}$/;
+
 function inspectElementTree(
   elements: unknown[],
   ancestors: { insideCollapsiblePanel: boolean; insideForm: boolean },
@@ -63,6 +65,16 @@ function inspectElementTree(
     const tag = record.tag;
     if (typeof tag !== "string" || !tag.trim()) {
       throw new CardSchemaViolationError(`Missing element tag at ${currentPath}`);
+    }
+    if (record.element_id !== undefined) {
+      if (
+        typeof record.element_id !== "string" ||
+        !CARDKIT_ELEMENT_ID_RE.test(record.element_id)
+      ) {
+        throw new CardSchemaViolationError(
+          `Invalid CardKit 2.0 element_id ${JSON.stringify(record.element_id)} at ${currentPath}: must match ^[a-zA-Z][a-zA-Z0-9_]{0,19}$ (max 20 chars)`,
+        );
+      }
     }
 
     if (tag === "form") {

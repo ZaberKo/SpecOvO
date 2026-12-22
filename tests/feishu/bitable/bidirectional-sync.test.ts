@@ -1256,4 +1256,143 @@ describe("Deterministic Bidirectional .jsonc <-> Feishu Base Sync Engine", () =>
       ),
     ).toHaveLength(4);
   });
+
+  it("resolves Feishu SingleSelect option IDs in drive.file.bitable_record_changed_v1 and normalizes SingleSelect writes in LarkSdkBitableApiClient", async () => {
+    await engine.reconcileAll();
+    const globalBinding = engine.provisioner.getGlobalBinding()!;
+    const globalFields = await api.listFields(
+      globalBinding.appToken,
+      globalBinding.globalConfigTableId,
+    );
+    const thinkingField = globalFields.find(
+      (f) => f.fieldName === CONFIG_TABLE_FIELDS.thinkingLevel,
+    )!;
+    // Assign realistic Feishu SingleSelect option IDs (`opt...`) to verify option-ID translation.
+    await api.updateField(
+      globalBinding.appToken,
+      globalBinding.globalConfigTableId,
+      thinkingField.fieldId!,
+      {
+        ...thinkingField,
+        options: (thinkingField.options ?? []).map((opt, idx) => ({
+          ...opt,
+          id: `opt_think_${idx}`,
+        })),
+      },
+    );
+    const updatedFields = await api.listFields(
+      globalBinding.appToken,
+      globalBinding.globalConfigTableId,
+    );
+    const updatedThinking = updatedFields.find(
+      (f) => f.fieldName === CONFIG_TABLE_FIELDS.thinkingLevel,
+    )!;
+    const highOptId = updatedThinking.options!.find((o) => o.name === "high")!.id!;
+
+    const globalRows = await api.listRecords(
+      globalBinding.appToken,
+      globalBinding.globalConfigTableId,
+    );
+    const orchRowId = globalRows[0]!.recordId;
+
+    const results = await engine.handleDriveBitableRecordChanged({
+      event_id: "evt_drive_select_opt_id_1",
+      file_type: "bitable",
+      file_token: globalBinding.appToken,
+      table_id: globalBinding.globalConfigTableId,
+      operator_id: { open_id: "ou_global_admin" },
+      action_list: [
+        {
+          record_id: orchRowId,
+          action: "record_edited",
+          after_value: [
+            {
+              field_id: updatedThinking.fieldId!,
+              field_value: JSON.stringify(highOptId),
+            },
+          ],
+        },
+      ],
+    });
+    expect(results).toEqual([{ status: "applied" }]);
+    expect(store.readGlobalConfig().workflow?.orchestrator?.thinkingLevel).toBe("high");
+
+    // Verify LarkSdkBitableApiClient normalizes empty SingleSelect strings (`""` -> omitted on create, `null` on update)
+    // and auto-appends unknown custom provider options via `appTableField.update`.
+    const { LarkSdkBitableApiClient } = await import("../../../src/feishu/bitable/lark-client.js");
+    const sdkCalls: Array<{ op: string; data: unknown }> = [];
+    const fakeSdkClient = {
+      bitable: {
+        appTableField: {
+          list: async () => ({
+            code: 0,
+            data: {
+              items: [
+                { field_id: "fld_role", field_name: "Role", type: 1 },
+                {
+                  field_id: "fld_prov",
+                  field_name: "Provider / Harness",
+                  type: 3,
+                  property: { options: [{ id: "opt_1", name: "deepseek" }] },
+                },
+                {
+                  field_id: "fld_perm",
+                  field_name: "Permission",
+                  type: 3,
+                  property: { options: [{ id: "opt_a", name: "auto" }] },
+                },
+              ],
+            },
+          }),
+          update: async (req: { data: unknown }) => {
+            sdkCalls.push({ op: "updateField", data: req.data });
+            return { code: 0, data: {} };
+          },
+        },
+        appTableRecord: {
+          create: async (req: { data: unknown }) => {
+            sdkCalls.push({ op: "createRecord", data: req.data });
+            return { code: 0, data: { record: { record_id: "rec_1", fields: {} } } };
+          },
+          update: async (req: { data: unknown }) => {
+            sdkCalls.push({ op: "updateRecord", data: req.data });
+            return { code: 0, data: { record: { record_id: "rec_1", fields: {} } } };
+          },
+        },
+      },
+    };
+
+    const sdkAdapter = new LarkSdkBitableApiClient(fakeSdkClient as never);
+    await sdkAdapter.createRecord("app_1", "tbl_1", {
+      Role: "orchestrator",
+      "Provider / Harness": "my-custom-gateway",
+      Permission: "",
+    });
+    expect(sdkCalls[0]?.op).toBe("updateField");
+    expect(sdkCalls[1]).toEqual({
+      op: "createRecord",
+      data: {
+        fields: {
+          Role: "orchestrator",
+          "Provider / Harness": "my-custom-gateway",
+        },
+      },
+    });
+
+    await sdkAdapter.updateRecord("app_1", "tbl_1", "rec_1", {
+      Role: "orchestrator",
+      "Provider / Harness": "deepseek",
+      Permission: "",
+    });
+    expect(sdkCalls.at(-1)).toEqual({
+      op: "updateRecord",
+      data: {
+        fields: {
+          Role: "orchestrator",
+          "Provider / Harness": "deepseek",
+          Permission: null,
+        },
+      },
+    });
+  });
 });

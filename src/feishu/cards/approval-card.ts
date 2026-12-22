@@ -143,12 +143,12 @@ export function buildMaintainerApprovalCard(
     elements.push({ tag: "hr" });
     elements.push({
       tag: "markdown",
-      element_id: "approval_locked_banner",
+      element_id: "approval_locked_msg",
       content: `${lockLine}${remarkLine}`,
     });
     elements.push({
       tag: "column_set",
-      element_id: "approval_locked_buttons",
+      element_id: "approval_locked_row",
       flex_mode: "none",
       horizontal_spacing: "small",
       columns: [
@@ -210,7 +210,7 @@ export function buildMaintainerApprovalCard(
         .join("\n");
       elements.push({
         tag: "markdown",
-        element_id: "red_blocking_findings",
+        element_id: "red_block_findings",
         content: `**Blocking Findings:**\n${findingBullets}`,
       });
     }
@@ -227,11 +227,14 @@ export function buildMaintainerApprovalCard(
     });
 
     // Uncollapsed Card 2.0 `checker` elements directly in `body.elements` (NOT collapsed!).
-    for (const item of flagged) {
+    for (let idx = 0; idx < flagged.length; idx += 1) {
+      const item = flagged[idx]!;
+      const safeSuffix = item.id.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 12);
+      const checkerElementId = `chk_${idx}_${safeSuffix || "item"}`.slice(0, 20);
       const checker: CardKitV2Checker = {
         tag: "checker",
-        element_id: `checker_${item.id}`,
-        name: `checker_${item.id}`,
+        element_id: checkerElementId,
+        name: checkerElementId,
         checked: checkedSet.has(item.id),
         overall_checkable: true,
         text: {
@@ -295,7 +298,7 @@ export function buildMaintainerApprovalCard(
         elements: [
           {
             tag: "input",
-            element_id: "input_override_reason",
+            element_id: "in_override_reason",
             name: "override_reason",
             required: true,
             label: { tag: "plain_text", content: "Mandatory Override Reason" },
@@ -367,7 +370,7 @@ export function buildMaintainerApprovalCard(
         elements: [
           {
             tag: "input",
-            element_id: "input_rejection_reason",
+            element_id: "in_reject_reason",
             name: "remark",
             placeholder: {
               tag: "plain_text",
@@ -385,8 +388,8 @@ export function buildMaintainerApprovalCard(
                 elements: [
                   {
                     tag: "button",
-                    element_id: "btn_reject_with_reason",
-                    name: "btn_reject_with_reason",
+                    element_id: "btn_reject_reason",
+                    name: "btn_reject_reason",
                     type: "danger",
                     size: "small",
                     form_action_type: "submit",

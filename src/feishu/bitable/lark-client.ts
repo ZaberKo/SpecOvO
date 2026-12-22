@@ -1,15 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type * as lark from "@larksuiteoapi/node-sdk";
-import type {
-  BitableApiClient,
-  BitableAppMeta,
-  BitableCollaboratorEntry,
-  BitableCustomRoleSpec,
-  BitableFieldSchema,
+import {
   BitableFieldType,
-  BitableRecord,
-  BitableRecordFields,
-  BitableTableMeta,
+  type BitableApiClient,
+  type BitableAppMeta,
+  type BitableCollaboratorEntry,
+  type BitableCustomRoleSpec,
+  type BitableFieldSchema,
+  type BitableRecord,
+  type BitableRecordFields,
+  type BitableTableMeta,
 } from "./types.js";
 
 function isFeishuEnterpriseOnlyError(error: unknown): boolean {
@@ -35,6 +35,7 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
   private readonly client: lark.Client;
   private readonly webOrigin: string;
   private advancedRolesUnsupported = false;
+  private readonly tableFieldsCache = new Map<string, Map<string, BitableFieldSchema>>();
 
   constructor(client: lark.Client, options?: { webOrigin?: string }) {
     this.client = client;
@@ -167,6 +168,7 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
     await this.client.bitable.appTable.delete({
       path: { app_token: appToken, table_id: tableId },
     });
+    this.tableFieldsCache.delete(`${appToken}:${tableId}`);
   }
 
   public async listFields(appToken: string, tableId: string): Promise<BitableFieldSchema[]> {
@@ -175,7 +177,7 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
       params: { page_size: 100 },
     });
     const items = res.data?.items ?? [];
-    return items
+    const mapped = items
       .filter((item): item is NonNullable<typeof item> & { field_name: string; type: number } =>
         Boolean(item?.field_name && typeof item.type === "number"),
       )
@@ -202,6 +204,8 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
             : {}),
         };
       });
+    this.cacheTableFields(appToken, tableId, mapped);
+    return mapped;
   }
 
   public async createField(
@@ -227,10 +231,12 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
       },
     });
     const created = res.data?.field;
-    return {
+    const result: BitableFieldSchema = {
       ...field,
       fieldId: created?.field_id ?? field.fieldId,
     };
+    this.tableFieldsCache.delete(`${appToken}:${tableId}`);
+    return result;
   }
 
   public async updateField(
@@ -257,10 +263,93 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
           : {}),
       },
     });
+    this.tableFieldsCache.delete(`${appToken}:${tableId}`);
     return {
       ...field,
       fieldId,
     };
+  }
+
+  private cacheTableFields(
+    appToken: string,
+    tableId: string,
+    fields: readonly BitableFieldSchema[],
+  ): Map<string, BitableFieldSchema> {
+    const byName = new Map<string, BitableFieldSchema>();
+    for (const fld of fields) {
+      byName.set(fld.fieldName, fld);
+    }
+    this.tableFieldsCache.set(`${appToken}:${tableId}`, byName);
+    return byName;
+  }
+
+  private async getTableFieldsByName(
+    appToken: string,
+    tableId: string,
+  ): Promise<Map<string, BitableFieldSchema>> {
+    const cacheKey = `${appToken}:${tableId}`;
+    const cached = this.tableFieldsCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+    await this.listFields(appToken, tableId);
+    return this.tableFieldsCache.get(cacheKey) ?? new Map();
+  }
+
+  /**
+   * Normalizes record cells for Feishu Bitable OpenAPI `SingleSelect` constraints:
+   * - Empty `SingleSelect` cells are omitted on `createRecord` and sent as `null` on `updateRecord`
+   *   (Feishu rejects `""` for `SingleSelect` fields).
+   * - Non-empty `SingleSelect` values not yet registered in the column's options (for example,
+   *   a custom OpenAI-compatible provider configured locally in `config.jsonc`) are appended
+   *   via `updateField` while preserving existing Feishu option IDs before writing the row.
+   */
+  private async prepareFieldsForWrite(
+    appToken: string,
+    tableId: string,
+    fields: BitableRecordFields,
+    mode: "create" | "update",
+  ): Promise<Record<string, unknown>> {
+    const fieldMap = await this.getTableFieldsByName(appToken, tableId);
+    const prepared: Record<string, unknown> = {};
+
+    for (const [fieldName, rawValue] of Object.entries(fields)) {
+      const schema = fieldMap.get(fieldName);
+      if (schema?.type === BitableFieldType.SingleSelect) {
+        if (rawValue === null || rawValue === undefined || rawValue === "") {
+          if (mode === "update") {
+            prepared[fieldName] = null;
+          }
+          continue;
+        }
+        if (typeof rawValue === "string") {
+          const trimmed = rawValue.trim();
+          if (trimmed.length === 0) {
+            if (mode === "update") {
+              prepared[fieldName] = null;
+            }
+            continue;
+          }
+          const existingOptions = schema.options ?? [];
+          if (
+            schema.fieldId &&
+            !existingOptions.some((opt) => opt.name === trimmed)
+          ) {
+            const nextOptions = [...existingOptions, { name: trimmed }];
+            await this.updateField(appToken, tableId, schema.fieldId, {
+              ...schema,
+              options: nextOptions,
+            });
+            await this.listFields(appToken, tableId);
+          }
+          prepared[fieldName] = trimmed;
+          continue;
+        }
+      }
+      prepared[fieldName] = rawValue;
+    }
+
+    return prepared;
   }
 
   public async listRecords(appToken: string, tableId: string): Promise<BitableRecord[]> {
@@ -294,10 +383,16 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
     tableId: string,
     fields: BitableRecordFields,
   ): Promise<BitableRecord> {
+    const normalizedFields = await this.prepareFieldsForWrite(
+      appToken,
+      tableId,
+      fields,
+      "create",
+    );
     const res = await this.client.bitable.appTableRecord.create({
       path: { app_token: appToken, table_id: tableId },
       data: {
-        fields: fields as Record<string, any>,
+        fields: normalizedFields as Record<string, any>,
       },
     });
     const recordId = res.data?.record?.record_id;
@@ -318,10 +413,16 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
     recordId: string,
     fields: BitableRecordFields,
   ): Promise<BitableRecord> {
+    const normalizedFields = await this.prepareFieldsForWrite(
+      appToken,
+      tableId,
+      fields,
+      "update",
+    );
     const res = await this.client.bitable.appTableRecord.update({
       path: { app_token: appToken, table_id: tableId, record_id: recordId },
       data: {
-        fields: fields as Record<string, any>,
+        fields: normalizedFields as Record<string, any>,
       },
     });
     return {

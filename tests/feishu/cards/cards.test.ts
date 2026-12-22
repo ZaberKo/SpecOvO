@@ -152,6 +152,22 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         }),
       ).toThrow(/update_multi=false/);
 
+      // CardKit 2.0 rejects element_id exceeding 20 chars or invalid characters
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          body: {
+            elements: [
+              {
+                tag: "markdown",
+                element_id: "this_element_id_is_21",
+                content: "hi",
+              },
+            ],
+          },
+        }),
+      ).toThrow(/element_id/);
+
       // Direct form inside collapsible_panel -> strictly rejected
       expect(() =>
         assertValidCardV2Schema({
@@ -347,7 +363,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         expect(summaryEl.content).toContain("Reviewer auto-rework 1/3");
       }
       const checklistPanel = initialCard.body.elements.find(
-        (el) => el.tag === "collapsible_panel" && el.element_id === "tasks_checklist_panel",
+        (el) => el.tag === "collapsible_panel" && el.element_id === "tasks_check_panel",
       ) as CardKitV2CollapsiblePanel;
       expect(checklistPanel.expanded).toBe(false);
       expect(checklistPanel.header.title.content).toBe("Tasks Checklist (1/3 completed)");

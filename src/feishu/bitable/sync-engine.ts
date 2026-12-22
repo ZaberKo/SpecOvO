@@ -36,26 +36,28 @@ import {
 } from "./permissions.js";
 import { BitableProvisioner } from "./provisioner.js";
 import { normalizeBitableStore } from "./store-adapter.js";
-import type {
-  BitableApiClient,
-  BitableConfig,
-  BitableFeishuConfig,
-  BitableGateKey,
-  BitableInboundEvent,
-  BitableInboundEventAction,
-  BitableNotification,
-  BitableNotifier,
-  BitableProjectConfig,
-  BitableRecord,
-  BitableRecordFields,
-  BitableRiskTier,
-  BitableStateStore,
-  BitableSyncCallbacks,
-  BitableTaskState,
-  DmCardApprovalSyncInput,
-  DriveBitableRecordChangedEvent,
-  InboundEventResult,
-  ProjectBaseBinding,
+import {
+  BitableFieldType,
+  type BitableApiClient,
+  type BitableConfig,
+  type BitableFeishuConfig,
+  type BitableFieldSchema,
+  type BitableGateKey,
+  type BitableInboundEvent,
+  type BitableInboundEventAction,
+  type BitableNotification,
+  type BitableNotifier,
+  type BitableProjectConfig,
+  type BitableRecord,
+  type BitableRecordFields,
+  type BitableRiskTier,
+  type BitableStateStore,
+  type BitableSyncCallbacks,
+  type BitableTaskState,
+  type DmCardApprovalSyncInput,
+  type DriveBitableRecordChangedEvent,
+  type InboundEventResult,
+  type ProjectBaseBinding,
 } from "./types.js";
 
 export interface BitableSyncEngineOptions {
@@ -509,7 +511,7 @@ export class BitableSyncEngine {
   }
 
   private static decodeDriveFieldValue(rawValue: string | undefined): unknown {
-    if (rawValue === undefined) {
+    if (rawValue === undefined || rawValue === "" || rawValue === "null") {
       return "";
     }
     const trimmed = rawValue.trim();
@@ -525,6 +527,41 @@ export class BitableSyncEngine {
       }
     }
     return rawValue;
+  }
+
+  /**
+   * Translates Feishu `SingleSelect` / `MultiSelect` option IDs (`"opt..."`) emitted inside
+   * `drive.file.bitable_record_changed_v1` `action_list[].after_value` payloads back into
+   * canonical option display names using the live table field schema.
+   */
+  private static resolveDriveSelectOptionValue(
+    field: BitableFieldSchema,
+    decoded: unknown,
+  ): unknown {
+    if (decoded === null || decoded === undefined || decoded === "") {
+      return "";
+    }
+    if (
+      field.type !== BitableFieldType.SingleSelect &&
+      field.type !== BitableFieldType.MultiSelect
+    ) {
+      return decoded;
+    }
+    const optionIdToName = new Map<string, string>();
+    for (const opt of field.options ?? []) {
+      if (opt.id) {
+        optionIdToName.set(opt.id, opt.name);
+      }
+    }
+    if (typeof decoded === "string") {
+      return optionIdToName.get(decoded) ?? decoded;
+    }
+    if (Array.isArray(decoded)) {
+      return decoded.map((entry) =>
+        typeof entry === "string" ? (optionIdToName.get(entry) ?? entry) : entry,
+      );
+    }
+    return decoded;
   }
 
   /**
@@ -612,19 +649,24 @@ export class BitableSyncEngine {
 
       if (item.after_value && item.after_value.length > 0) {
         const schemaFields = await this.api.listFields(appToken, targetTableId);
-        const fieldIdToName = new Map<string, string>();
+        const fieldByIdOrName = new Map<string, BitableFieldSchema>();
         for (const f of schemaFields) {
           if (f.fieldId) {
-            fieldIdToName.set(f.fieldId, f.fieldName);
+            fieldByIdOrName.set(f.fieldId, f);
           }
-          fieldIdToName.set(f.fieldName, f.fieldName);
+          fieldByIdOrName.set(f.fieldName, f);
         }
         for (const afterEntry of item.after_value) {
-          const fieldName = fieldIdToName.get(afterEntry.field_id);
-          if (fieldName) {
-            mergedFields[fieldName] = BitableSyncEngine.decodeDriveFieldValue(
+          const schemaField = fieldByIdOrName.get(afterEntry.field_id);
+          if (schemaField) {
+            const decoded = BitableSyncEngine.decodeDriveFieldValue(
               afterEntry.field_value,
-            ) as BitableRecordFields[string];
+            );
+            mergedFields[schemaField.fieldName] =
+              BitableSyncEngine.resolveDriveSelectOptionValue(
+                schemaField,
+                decoded,
+              ) as BitableRecordFields[string];
           }
         }
       }

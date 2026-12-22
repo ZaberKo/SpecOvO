@@ -210,12 +210,34 @@ ${fs.readFileSync(store.paths.configPath, "utf8")}`;
     );
     expect(globalFields.map((f) => [f.fieldName, f.type])).toEqual([
       [CONFIG_TABLE_FIELDS.role, BitableFieldType.Text],
-      [CONFIG_TABLE_FIELDS.providerOrHarness, BitableFieldType.Text],
+      [CONFIG_TABLE_FIELDS.providerOrHarness, BitableFieldType.SingleSelect],
       [CONFIG_TABLE_FIELDS.model, BitableFieldType.Text],
-      [CONFIG_TABLE_FIELDS.thinkingLevel, BitableFieldType.Text],
-      [CONFIG_TABLE_FIELDS.permission, BitableFieldType.Text],
+      [CONFIG_TABLE_FIELDS.thinkingLevel, BitableFieldType.SingleSelect],
+      [CONFIG_TABLE_FIELDS.permission, BitableFieldType.SingleSelect],
       [CONFIG_TABLE_FIELDS.extra, BitableFieldType.Text],
     ]);
+    const providerField = globalFields.find(
+      (f) => f.fieldName === CONFIG_TABLE_FIELDS.providerOrHarness,
+    );
+    expect(providerField?.options?.map((o) => o.name)).toEqual(
+      expect.arrayContaining(["claude", "codex", "agy", "pi", "anthropic", "deepseek", "openai"]),
+    );
+    const thinkingField = globalFields.find(
+      (f) => f.fieldName === CONFIG_TABLE_FIELDS.thinkingLevel,
+    );
+    expect(thinkingField?.options?.map((o) => o.name)).toEqual([
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    const permissionField = globalFields.find(
+      (f) => f.fieldName === CONFIG_TABLE_FIELDS.permission,
+    );
+    expect(permissionField?.options?.map((o) => o.name)).toEqual(["auto", "ask", "bypass"]);
 
     // Fixed 4 pinned rows in exact order: orchestrator, subagent, coder, reviewer
     const globalRows = await api.listRecords(

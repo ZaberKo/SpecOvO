@@ -112,7 +112,12 @@ export class BitableProvisioner {
       appUrl = createdApp.url;
     }
 
-    const desiredFields = buildRoleConfigFieldSchemas();
+    const globalConfig = await this.store.readGlobalConfig();
+    const extraProviders = [
+      globalConfig.workflow?.orchestrator?.provider,
+      globalConfig.workflow?.subagent?.provider,
+    ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+    const desiredFields = buildRoleConfigFieldSchemas(extraProviders);
     const existingTables = await this.api.listTables(appToken);
     let targetTable = existingTables.find(
       (tbl) =>
@@ -219,8 +224,13 @@ export class BitableProvisioner {
       );
     }
 
+    const projectOverrideConfig = await this.store.readProjectOverrideConfig(projectId);
+    const extraProjectProviders = [
+      projectOverrideConfig?.workflow?.orchestrator?.provider,
+      projectOverrideConfig?.workflow?.subagent?.provider,
+    ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
     const changesFlowFields = buildChangesFlowFieldSchemas();
-    const projectConfigFields = buildProjectConfigFieldSchemas();
+    const projectConfigFields = buildProjectConfigFieldSchemas(extraProjectProviders);
 
     const existingTables = await this.api.listTables(appToken);
     let changesFlowTable = existingTables.find(
@@ -376,22 +386,37 @@ export class BitableProvisioner {
       }
       if (existing.fieldId) {
         const typeChanged = existing.type !== desired.type;
-        const currentNames = (existing.options ?? [])
-          .map((opt) => opt.name)
-          .join("\0");
-        const desiredNames = (desired.options ?? [])
-          .map((opt) => opt.name)
-          .join("\0");
-        const optionsChanged =
-          Boolean(desired.options || existing.options) &&
-          currentNames !== desiredNames;
+        const existingOptions = existing.options ?? [];
+        const desiredOptions = desired.options ?? [];
+        const existingOptionNameSet = new Set(existingOptions.map((opt) => opt.name));
+        const missingDesiredOptions = desiredOptions.filter(
+          (opt) => !existingOptionNameSet.has(opt.name),
+        );
+        const optionsNeedUpdate =
+          desired.options !== undefined &&
+          (typeChanged || missingDesiredOptions.length > 0);
 
-        if (typeChanged || optionsChanged) {
+        if (typeChanged || optionsNeedUpdate) {
+          const mergedOptions =
+            desired.options !== undefined
+              ? [
+                  ...(typeChanged ? [] : existingOptions),
+                  ...missingDesiredOptions.filter(
+                    (opt) =>
+                      typeChanged || !existingOptionNameSet.has(opt.name),
+                  ),
+                ]
+              : undefined;
+
           await this.api.updateField(appToken, tableId, existing.fieldId, {
             fieldId: existing.fieldId,
             fieldName: desired.fieldName,
             type: desired.type,
-            ...(desired.options ? { options: desired.options } : {}),
+            ...(mergedOptions
+              ? {
+                  options: typeChanged ? desiredOptions : mergedOptions,
+                }
+              : {}),
           });
         }
       }

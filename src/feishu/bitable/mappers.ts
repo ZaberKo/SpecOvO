@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import {
@@ -138,6 +139,17 @@ export const ONE_CLICK_REVERT_OPTIONS = [
 ] as const;
 
 export const TASK_STAGE_OPTIONS: readonly BitableTaskStage[] = TASK_STAGES;
+
+export const BUILTIN_WORKFLOW_PROVIDER_IDS: readonly string[] = Object.freeze(
+  [...new Set(builtinModels().getProviders().map((provider) => provider.id))].sort(),
+);
+
+export const PROVIDER_AND_HARNESS_OPTIONS: readonly string[] = Object.freeze([
+  ...CODING_HARNESS_VALUES,
+  ...BUILTIN_WORKFLOW_PROVIDER_IDS.filter(
+    (providerId) => !(CODING_HARNESS_VALUES as readonly string[]).includes(providerId),
+  ),
+]);
 
 const SAFE_PROVIDER_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 const SAFE_MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$/;
@@ -331,14 +343,49 @@ export function formatCliArgsArray(args: readonly string[] | undefined): string 
 /**
  * Builds the 6 symmetric field schemas shared identically by `SpecOvO Global Config`
  * (`Global Config`) and every project's `Project Config Table` (Sheet B).
+ *
+ * - `Role` remains `Text` because Feishu Bitable requires the primary index column to be a
+ *   primary-capable field type (and backend TypeScript enforces the 4 pinned role rows).
+ * - `Provider / Harness`, `Thinking Level`, and `Permission` use `SingleSelect` dropdowns
+ *   pre-populated with canonical schema options (coding harnesses + `@earendil-works/pi-ai`
+ *   providers + any configured custom providers, `THINKING_LEVEL_VALUES`, and
+ *   `DEVELOPMENT_PERMISSION_VALUES`).
+ * - `Model` and `Extra (Args / Options)` remain `Text` for provider-specific model IDs,
+ *   JSON options, and CLI flag lists.
  */
-export function buildRoleConfigFieldSchemas(): BitableFieldSchema[] {
+export function buildRoleConfigFieldSchemas(
+  extraProviderOrHarnessNames?: Iterable<string>,
+): BitableFieldSchema[] {
+  const providerOptions: string[] = [...PROVIDER_AND_HARNESS_OPTIONS];
+  const seenProviders = new Set(providerOptions);
+  if (extraProviderOrHarnessNames) {
+    for (const raw of extraProviderOrHarnessNames) {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && !seenProviders.has(trimmed)) {
+        seenProviders.add(trimmed);
+        providerOptions.push(trimmed);
+      }
+    }
+  }
+
   return [
     { fieldName: CONFIG_TABLE_FIELDS.role, type: BitableFieldType.Text },
-    { fieldName: CONFIG_TABLE_FIELDS.providerOrHarness, type: BitableFieldType.Text },
+    {
+      fieldName: CONFIG_TABLE_FIELDS.providerOrHarness,
+      type: BitableFieldType.SingleSelect,
+      options: providerOptions.map((name) => ({ name })),
+    },
     { fieldName: CONFIG_TABLE_FIELDS.model, type: BitableFieldType.Text },
-    { fieldName: CONFIG_TABLE_FIELDS.thinkingLevel, type: BitableFieldType.Text },
-    { fieldName: CONFIG_TABLE_FIELDS.permission, type: BitableFieldType.Text },
+    {
+      fieldName: CONFIG_TABLE_FIELDS.thinkingLevel,
+      type: BitableFieldType.SingleSelect,
+      options: THINKING_LEVEL_VALUES.map((name) => ({ name })),
+    },
+    {
+      fieldName: CONFIG_TABLE_FIELDS.permission,
+      type: BitableFieldType.SingleSelect,
+      options: DEVELOPMENT_PERMISSION_VALUES.map((name) => ({ name })),
+    },
     { fieldName: CONFIG_TABLE_FIELDS.extra, type: BitableFieldType.Text },
   ];
 }

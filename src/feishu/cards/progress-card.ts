@@ -255,7 +255,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
 
     elements.push({
       tag: "collapsible_panel",
-      element_id: "tasks_checklist_panel",
+      element_id: "tasks_check_panel",
       expanded: false,
       header: {
         title: {
@@ -351,7 +351,7 @@ function buildStageButtons(state: ThreadProgressCardState): CardKitV2Button[] {
   if (state.stage === "plan_review" || state.stage === "outcome_review") {
     buttons.push({
       tag: "button",
-      element_id: "btn_remind_maintainer",
+      element_id: "btn_remind_maint",
       type: "default",
       size: "small",
       text: { tag: "plain_text", content: "Remind Maintainer" },
