@@ -781,6 +781,22 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(secondInit.projectCreated).toBe(false);
     expect(secondInit.projectUpdated).toBe(false);
 
+    // Re-running setup with a different Feishu appId clears stale cached botOpenId
+    store.updateFeishuConfig((cur) => ({ ...cur, botOpenId: 'ou_old_bot' }));
+    await runSpecovoCli(
+      [
+        'setup',
+        '--home',
+        postinstallHome,
+        '--non-interactive',
+        '--app-id',
+        'cli_switched_app',
+      ],
+      { stdout: new MemoryStream(), stderr: new MemoryStream() },
+    );
+    expect(store.readFeishuConfig().appId).toBe('cli_switched_app');
+    expect(store.readFeishuConfig().botOpenId).toBeUndefined();
+
     expect(resolveFeishuWebOrigin({ domain: 'feishu' })).toBe('https://feishu.cn');
     expect(resolveFeishuWebOrigin({ domain: 'lark' })).toBe('https://larksuite.com');
     expect(resolveFeishuWebOrigin({ domain: 'feishu', feishuDomain: 'acme.feishu.cn' })).toBe(

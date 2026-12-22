@@ -336,14 +336,19 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     }
     const coderHarness: CodingHarness = rawHarness;
 
-    // 1. Persist non-secret Bot metadata to `~/.specovo/feishu.jsonc`.
-    const { feishuDomain: _prevFeishuDomain, ...restFeishu } = currentFeishu;
+    // 1. Persist non-secret Bot metadata to `~/.specovo/feishu.jsonc` (clearing cached `botOpenId` if `appId` changed).
+    const {
+      feishuDomain: _prevFeishuDomain,
+      botOpenId: prevBotOpenId,
+      ...restFeishu
+    } = currentFeishu;
     store.writeFeishuConfig({
       ...restFeishu,
       appId,
       appSecretEnvVar,
       domain,
       ...(feishuDomain ? { feishuDomain } : {}),
+      ...(prevBotOpenId && appId === currentFeishu.appId ? { botOpenId: prevBotOpenId } : {}),
       globalAdmins,
     });
 
