@@ -218,11 +218,11 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     );
     const feishuDomain = feishuDomainInput.length > 0 ? feishuDomainInput : undefined;
 
-    const appSecretEnvVar = await promptWithDefault(
-      'Env var name for Bot App Secret (name only, NOT the secret value)',
-      currentFeishu.appSecretEnvVar ?? DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
-      options.appSecretEnvVar,
-    );
+    const appSecretEnvVar = (
+      options.appSecretEnvVar ??
+      currentFeishu.appSecretEnvVar ??
+      DEFAULT_FEISHU_APP_SECRET_ENV_VAR
+    ).trim();
     if (!ENV_VAR_NAME_PATTERN.test(appSecretEnvVar)) {
       throw new Error(
         `Invalid appSecretEnvVar "${appSecretEnvVar}": must match ${ENV_VAR_NAME_PATTERN.source}`,
@@ -297,13 +297,16 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       apiKeyEnvVar = trimmed.length > 0 ? trimmed : undefined;
     } else if (options.apiKey !== undefined && options.apiKey.trim().length > 0) {
       apiKeyEnvVar = suggestedKeyEnv || 'SPECOVO_WORKFLOW_API_KEY';
+    } else if (prompter && existingAuthCheck) {
+      const out = options.stdout ?? process.stdout;
+      out.write(
+        `Using existing ${sanitizeTerminalText(orchestratorProvider)} authentication (${sanitizeTerminalText(existingAuthCheck.source ?? existingAuthCheck.type)}).\n`,
+      );
+      apiKeyEnvVar = preservedCurrentKeyEnv;
     } else if (prompter) {
-      const oauthHint = existingAuthCheck
-        ? 'already authenticated — press Enter to use existing login'
-        : `Enter to use OAuth \`specovo login\` or [${suggestedKeyEnv || 'skip'}]`;
       const rawKeyVar = (
         await prompter.ask(
-          `Optional API key env var for ${orchestratorProvider} (${oauthHint}): `,
+          `Optional API key env var for ${orchestratorProvider} (Enter to use OAuth \`specovo login\` or [${suggestedKeyEnv || 'skip'}]): `,
         )
       ).trim();
       if (rawKeyVar.length > 0) {
