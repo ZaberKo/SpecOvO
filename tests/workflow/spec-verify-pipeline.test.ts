@@ -2,10 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import {
-  buildExternalCliInvocation,
-  resolveExecutionSlots,
-} from '../../src/agents/index.js';
+import { TaskHerdrSessionController } from '../../src/agents/index.js';
 import {
   BwrapSandbox,
   DualWorktreeManager,
@@ -131,22 +128,18 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
     );
     expect(siblingArtifactAccess.visible).toBe(false);
 
-    // 3. CLI slot invocations pass `--add-dir <artifactsDir>` and `SPECOVO_PROOF_ARTIFACTS_DIR`
-    const slots = resolveExecutionSlots(
-      sb.store.readGlobalConfig(),
-      sb.store.readProjectConfig('sandbox-proof-proj'),
-    );
-    const reviewerCli = buildExternalCliInvocation({
-      resolvedSlot: slots.reviewer,
-      prompt: 'Run spec-verify',
+    // 3. TaskHerdrSessionController propagates SPECOVO_PROOF_ARTIFACTS_DIR and SPECOVO_SKILLS_DIR (= skills/development)
+    const controller = new TaskHerdrSessionController({
+      specovoHome: sb.store.homeDir,
+      project: sb.store.readProjectConfig('sandbox-proof-proj'),
+      task: postGateTask,
       codeWorktreePath: codeProv.worktreePath,
       specWorktreePath: specProv.worktreePath,
-      changeSlug: 'verify-export',
-      specovoHome: sb.store.homeDir,
-      projectId: 'sandbox-proof-proj',
     });
-    expect(reviewerCli.argv).toContain(taskArtifactsDir);
-    expect(reviewerCli.env.SPECOVO_PROOF_ARTIFACTS_DIR).toBe(taskArtifactsDir);
+    expect(controller.getClientEnv().SPECOVO_PROOF_ARTIFACTS_DIR).toBe(taskArtifactsDir);
+    expect(controller.getClientEnv().SPECOVO_SKILLS_DIR).toBe(
+      sb.store.paths.developmentSkillsDir,
+    );
   });
 
   it('renders structured scenarioProofs, surviving screenshots (rejecting out-of-boundary traversal paths), and unproven blastRadius yellow checkboxes in Gate-2 review', async () => {

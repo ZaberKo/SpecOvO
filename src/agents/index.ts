@@ -4,7 +4,6 @@ export * from './gate1-readiness.js';
 export * from './legacy-bootstrap-skill.js';
 export * from './prompts.js';
 export * from './durable-env.js';
-export * from './slots.js';
 export * from './herdr-runtime.js';
 export * from './subagents.js';
 export * from './spec-apply-runner.js';

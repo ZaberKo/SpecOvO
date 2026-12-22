@@ -523,13 +523,19 @@ export class SpecovoStore {
    * `schemas/*.schema.json`, `skills/{workflow,subagent,development}/`, `lark-home/`,
    * and `projects/`), writing zero files outside `SPECOVO_HOME`.
    */
-  public initializeSync(initialConfigOrOptions?: Config | InitializeStoreOptions): Config {
+  public initializeSync(
+    initialConfigOrOptions?: Config | InitializeStoreOptions,
+    initialFeishuConfig?: FeishuConfig,
+  ): Config {
     const opts: InitializeStoreOptions =
       initialConfigOrOptions &&
       ('initialConfig' in initialConfigOrOptions ||
         'initialFeishuConfig' in initialConfigOrOptions)
         ? (initialConfigOrOptions as InitializeStoreOptions)
-        : { initialConfig: initialConfigOrOptions as Config | undefined };
+        : {
+            initialConfig: initialConfigOrOptions as Config | undefined,
+            ...(initialFeishuConfig ? { initialFeishuConfig } : {}),
+          };
 
     fs.mkdirSync(this.paths.homeDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.schemasDir, { recursive: true, mode: 0o700 });
@@ -570,13 +576,17 @@ export class SpecovoStore {
    */
   public async initialize(
     initialConfigOrOptions?: Config | InitializeStoreOptions,
+    initialFeishuConfig?: FeishuConfig,
   ): Promise<Config> {
     const opts: InitializeStoreOptions =
       initialConfigOrOptions &&
       ('initialConfig' in initialConfigOrOptions ||
         'initialFeishuConfig' in initialConfigOrOptions)
         ? (initialConfigOrOptions as InitializeStoreOptions)
-        : { initialConfig: initialConfigOrOptions as Config | undefined };
+        : {
+            initialConfig: initialConfigOrOptions as Config | undefined,
+            ...(initialFeishuConfig ? { initialFeishuConfig } : {}),
+          };
 
     await fsp.mkdir(this.paths.homeDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.schemasDir, { recursive: true, mode: 0o700 });

@@ -201,9 +201,12 @@ describe('Task 8.2 / 12.3: Built-In spec-bootstrap Legacy Repository Census & Di
     models.setProvider(faux.provider);
 
     const globalConfig: GlobalAgentConfig = {
-      globalAdmins: ['ou_admin_1'],
-      orchestrator: { provider: 'faux-bootstrap', model: 'faux-bootstrap-v1' },
-      agents: { cc: { cli: 'claude', args: [] } },
+      workflow: {
+        orchestrator: { provider: 'faux-bootstrap', model: 'faux-bootstrap-v1' },
+      },
+      development: {
+        coder: { harness: 'claude', permission: 'auto' },
+      },
     };
     const projectConfig: ProjectAgentConfig = {
       id: 'builtin-legacy-proj',
@@ -212,7 +215,6 @@ describe('Task 8.2 / 12.3: Built-In spec-bootstrap Legacy Repository Census & Di
       initialized: false,
       maintainers: ['ou_maint_lead'],
       members: ['ou_member_dev'],
-      defaults: { coder: 'cc', reviewer: 'cc' },
     };
 
     let capturedSystemPrompt = '';

@@ -9,8 +9,9 @@ import { isVerifiedMaintainer, type DualWorktreeManager } from '../execution/ind
 import { DEFAULT_PRE_INIT_BLOCK_REPLY } from '../feishu/gateway/index.js';
 import type { RoutedOrchestratorTurn } from '../feishu/types.js';
 import {
+  DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
   assertSafeIdentifier,
-  ensureProjectLarkCliProfile,
+  ensureGlobalLarkCliProfile,
   type ProjectConfig,
   type SpecovoStore,
 } from '../storage/index.js';
@@ -309,7 +310,11 @@ export class ProjectOnboardingWorkflow {
     const client = this.options.getClient(project.id);
 
     // 1. Politely block regular Member @Bot invocations before initialization (zero provisioning, zero session).
-    if (!isVerifiedMaintainer(project, input.senderId)) {
+    const globalAdmins = this.store.readFeishuConfig().globalAdmins;
+    if (
+      !isVerifiedMaintainer(project, input.senderId) &&
+      !globalAdmins.includes(input.senderId)
+    ) {
       await replyInThread(client, input.messageId, this.preInitBlockMessage);
       return {
         status: 'blocked_member',
@@ -478,18 +483,22 @@ export class ProjectOnboardingWorkflow {
     // 1. Flattened standalone Spec Repo under SPECOVO_HOME/projects/<id>/spec/
     const specRepoPath = await this.worktreeManager.ensureSpecRepo(project);
 
-    // 1b. Best-effort per-project isolated lark-cli profile under SPECOVO_HOME/projects/<id>/lark-home/
+    // 1b. Best-effort global lark-cli profile under SPECOVO_HOME/lark-home/
     try {
-      const appSecret = process.env[project.appSecretEnvVar];
-      await ensureProjectLarkCliProfile({
-        larkHomeDir: this.store.paths.larkHomeDir(project.id),
-        projectId: project.id,
-        appId: project.appId,
-        ...(appSecret ? { appSecret } : {}),
-        ...(project.domain ? { brand: project.domain } : {}),
-      });
+      const feishuCfg = this.store.readFeishuConfig();
+      const effectiveEnv = this.store.getEffectiveEnv();
+      const secretEnvVar = feishuCfg.appSecretEnvVar ?? DEFAULT_FEISHU_APP_SECRET_ENV_VAR;
+      const appSecret = effectiveEnv[secretEnvVar];
+      if (feishuCfg.appId) {
+        await ensureGlobalLarkCliProfile({
+          larkHomeDir: this.store.paths.larkHomeDir,
+          appId: feishuCfg.appId,
+          ...(appSecret ? { appSecret } : {}),
+          ...(feishuCfg.domain ? { brand: feishuCfg.domain } : {}),
+        });
+      }
     } catch (error) {
-      this.logger.warn('Best-effort lark-cli profile initialization skipped during onboarding', {
+      this.logger.warn('Best-effort global lark-cli profile initialization skipped during onboarding', {
         projectId: project.id,
         error: error instanceof Error ? error.message : String(error),
       });

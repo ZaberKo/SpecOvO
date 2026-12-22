@@ -915,7 +915,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
 
     // Place a deterministic `claude` shim inside `SPECOVO_HOME/skills/cli/.test-bin` (mounted `--ro-bind-try`
     // inside `post_gate_1` and `post_gate_2_sync` `bwrap` while `skills/workflow/` stays masked from external CLIs).
-    const shimDir = path.join(sb.store.paths.cliSkillsDir, '.test-bin');
+    const shimDir = path.join(sb.store.paths.developmentSkillsDir, '.test-bin');
     await fs.mkdir(shimDir, { recursive: true });
     const flagMarkerPath = path.join(shimDir, 'tamper-once.flag');
     await fs.writeFile(flagMarkerPath, 'armed\n', 'utf8');
@@ -938,7 +938,7 @@ for (let i = 2; i < process.argv.length - 1; i += 1) {
     i += 1;
   }
 }
-const specWt = addDirs[1];
+const specWt = process.env.SPECOVO_ACTIVE_SPEC_ROOT ?? addDirs[1];
 
 if (isReviewer) {
   console.log("\\\`\\\`\\\`json\\n" + JSON.stringify({
@@ -1250,7 +1250,7 @@ if (!prompt.includes("newly synced living")) {
       members: ['ou_member_1'],
     });
 
-    const shimDir = path.join(sb.store.paths.cliSkillsDir, '.test-bin');
+    const shimDir = path.join(sb.store.paths.developmentSkillsDir, '.test-bin');
     await fs.mkdir(shimDir, { recursive: true });
     const claudeShim = path.join(shimDir, 'claude');
     await fs.writeFile(
@@ -1270,7 +1270,7 @@ for (let i = 2; i < process.argv.length - 1; i += 1) {
     i += 1;
   }
 }
-const specWt = addDirs[1] ?? process.env.SPECOVO_SPEC_WORKTREE;
+const specWt = process.env.SPECOVO_ACTIVE_SPEC_ROOT ?? addDirs[1] ?? process.env.SPECOVO_SPEC_WORKTREE;
 if (slot === "reviewer") {
   console.log("\\\`\\\`\\\`json\\n" + JSON.stringify({
     mustFix: [],

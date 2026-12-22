@@ -12,17 +12,18 @@ import {
 import { buildSanitizedSandboxEnv } from '../execution/security.js';
 import type { ExecutionProjectConfig, ExecutionTaskState } from '../execution/types.js';
 import { emitCuratedSkills } from '../storage/curated-skills.js';
+import { DEFAULT_FEISHU_APP_SECRET_ENV_VAR } from '../storage/secrets.js';
 import { SpecovoStore } from '../storage/store.js';
-import { buildHerdrCliLaunchSpec, type HerdrCliLaunchSpec } from './slots.js';
 import {
+  ALLOWED_CODING_HARNESSES,
   AgentRuntimeError,
   assertSafeSegment,
   assertWithinDirectoryBoundary,
   shellQuote,
-  type AllowedCliEngine,
+  type AllowedCodingHarness,
   type ExternalCliSlot,
   type ProjectAgentConfig,
-  type ResolvedExecutionSlot,
+  type ResolvedDevelopmentRoleConfig,
   type TaskAgentState,
 } from './types.js';
 
@@ -45,13 +46,13 @@ export interface HerdrAgentSnapshot {
 export interface HerdrAgentSessionHandle {
   readonly sessionName: string;
   readonly slot: ExternalCliSlot;
-  readonly presetKey: string;
-  readonly engine: AllowedCliEngine;
+  readonly harness: AllowedCodingHarness;
+  readonly engine: AllowedCodingHarness;
   readonly cliSessionId: string;
   readonly freshBlankSession: boolean;
   readonly workspaceId: string;
   readonly paneId: string;
-  readonly launchSpec: HerdrCliLaunchSpec;
+  readonly cliArgs: readonly string[];
   readonly initialSnapshot: HerdrAgentSnapshot;
 }
 
@@ -68,7 +69,7 @@ export interface TaskHerdrSessionControllerOptions {
   readonly bwrapSandbox?: BwrapSandbox;
   /**
    * Hosts `herdr server` inside a task-lifetime outer `bwrap` (`post_gate_1` or `post_gate_2_sync`,
-   * `--die-with-parent`) by default (`true`) so every spawned pane and coding CLI inherits the task sandbox ceiling.
+   * `--die-with-parent`) by default (`true`) so every spawned pane and coding harness inherits the task sandbox ceiling.
    */
   readonly useOuterBwrap?: boolean;
   readonly sandboxStage?: 'post_gate_1' | 'post_gate_2_sync';
@@ -77,7 +78,10 @@ export interface TaskHerdrSessionControllerOptions {
 }
 
 export interface StartHerdrAgentSessionOptions {
-  readonly resolvedSlot: ResolvedExecutionSlot;
+  readonly slot: ExternalCliSlot;
+  readonly harness?: AllowedCodingHarness;
+  readonly roleConfig?: ResolvedDevelopmentRoleConfig;
+  readonly cliArgs?: readonly string[];
   readonly agentName?: string;
   readonly cliSessionId?: string;
   readonly startupTimeoutMs?: number;
@@ -89,6 +93,79 @@ export interface StartHerdrAgentSessionOptions {
 }
 
 const HERDR_AGENT_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+
+const SESSION_CONTINUATION_FLAG_PREFIXES = [
+  '--continue',
+  '-c',
+  '--resume',
+  '-r',
+  '--session-id',
+  '--fork-session',
+  '--conversation',
+  '--session',
+] as const;
+
+const NON_INTERACTIVE_FLAG_TOKENS = new Set(['-p', '--print', 'exec']);
+
+/**
+ * Strips one-shot flags (`-p`, `--print`, `exec`) on interactive Herdr launches and
+ * strips session-continuation flags (`--continue`, `--resume`, `-c`, `-r`, `--session-id`, etc.)
+ * whenever `slot === 'reviewer'` so `Reviewer` sessions always start completely blank.
+ */
+export function sanitizeInteractiveHarnessArgs(
+  rawArgs: readonly string[] | undefined,
+  slot: ExternalCliSlot,
+): string[] {
+  if (!rawArgs || rawArgs.length === 0) {
+    return [];
+  }
+  const sanitized: string[] = [];
+  let skipNextValue = false;
+
+  for (const token of rawArgs) {
+    if (typeof token !== 'string' || token.length === 0 || /[\0\r\n]/.test(token)) {
+      throw new AgentRuntimeError(
+        'UNSAFE_CLI_ARGUMENT',
+        'Harness argument must be a non-empty single-line string without null bytes',
+      );
+    }
+    if (skipNextValue) {
+      skipNextValue = false;
+      continue;
+    }
+
+    const normalized = token.trim().toLowerCase();
+    if (NON_INTERACTIVE_FLAG_TOKENS.has(normalized)) {
+      continue;
+    }
+
+    if (slot === 'reviewer') {
+      if (normalized === 'resume') {
+        continue;
+      }
+      const matchesContinuation = SESSION_CONTINUATION_FLAG_PREFIXES.some(
+        (prefix) => normalized === prefix || normalized.startsWith(`${prefix}=`),
+      );
+      if (matchesContinuation) {
+        if (
+          !normalized.includes('=') &&
+          (normalized === '--resume' ||
+            normalized === '-r' ||
+            normalized === '--session-id' ||
+            normalized === '--conversation' ||
+            normalized === '--session')
+        ) {
+          skipNextValue = true;
+        }
+        continue;
+      }
+    }
+
+    sanitized.push(token);
+  }
+
+  return sanitized;
+}
 
 function buildHerdrServerConfigToml(shellScriptPath: string): string {
   return [
@@ -325,7 +402,7 @@ export class TaskHerdrSessionController {
     );
     this.skillsDirPath = assertWithinDirectoryBoundary(
       this.specovoHome,
-      options.skillsDirPath ?? path.join(this.specovoHome, 'skills', 'cli'),
+      options.skillsDirPath ?? path.join(this.specovoHome, 'skills', 'development'),
     );
     this.shortRuntimeDir = resolveShortTaskRuntimeSocketDir(this.runtimeDir);
     this.socketPath = path.join(this.shortRuntimeDir, 'h.sock');
@@ -333,7 +410,7 @@ export class TaskHerdrSessionController {
   }
 
   /**
-   * Environment variables propagated to both `Herdr` client calls and `Execution Subagent`'s
+   * Environment variables propagated to both `Herdr` client calls and `Subagent`'s
    * sandboxed `bash` tool so `herdr` resolves the short task-isolated `AF_UNIX` socket and XDG paths.
    */
   public getClientEnv(): Readonly<Record<string, string>> {
@@ -352,20 +429,15 @@ export class TaskHerdrSessionController {
   }
 
   private collectBlockedSecretEnvVars(): Set<string> {
-    const blocked = new Set<string>();
-    if (this.project.appSecretEnvVar) {
-      blocked.add(this.project.appSecretEnvVar);
-    }
+    const blocked = new Set<string>([DEFAULT_FEISHU_APP_SECRET_ENV_VAR]);
     try {
       const store = new SpecovoStore({ homeDir: this.specovoHome });
-      for (const projectId of store.listProjectIds()) {
-        const cfg = store.readProjectConfig(projectId);
-        if (cfg.appSecretEnvVar) {
-          blocked.add(cfg.appSecretEnvVar);
-        }
+      const feishuCfg = store.readFeishuConfig();
+      if (feishuCfg.appSecretEnvVar) {
+        blocked.add(feishuCfg.appSecretEnvVar);
       }
     } catch {
-      // Optional SPECOVO_HOME store lookup when standalone unit fixtures omit project.jsonc.
+      // Optional SPECOVO_HOME store lookup when standalone unit fixtures omit feishu.jsonc.
     }
     return blocked;
   }
@@ -378,7 +450,6 @@ export class TaskHerdrSessionController {
       pathEntries.unshift(herdrDir);
     }
     return buildSanitizedSandboxEnv(this.baseEnv, {
-      projectAppSecretEnvVar: this.project.appSecretEnvVar,
       blockedEnvVars: this.collectBlockedSecretEnvVars(),
       extraEnv: {
         PATH: pathEntries.join(path.delimiter),
@@ -524,11 +595,17 @@ export class TaskHerdrSessionController {
 
     let child: ChildProcess;
     if (this.useOuterBwrap) {
+      let globalAppSecretEnvVar: string | undefined;
+      try {
+        const store = new SpecovoStore({ homeDir: this.specovoHome });
+        globalAppSecretEnvVar = store.readFeishuConfig().appSecretEnvVar;
+      } catch {
+        // Optional when running standalone unit tests without feishu.jsonc.
+      }
       const execProject: ExecutionProjectConfig = {
         id: this.project.id,
         repoPath: this.project.repoPath,
         baseBranch: this.project.baseBranch,
-        ...(this.project.appSecretEnvVar ? { appSecretEnvVar: this.project.appSecretEnvVar } : {}),
         maintainers: this.project.maintainers,
         ...(this.project.members ? { members: this.project.members } : {}),
         initialized: this.project.initialized,
@@ -553,6 +630,8 @@ export class TaskHerdrSessionController {
         project: execProject,
         task: execTask,
         stage: this.sandboxStage,
+        callerRole: 'subagent_cli',
+        ...(globalAppSecretEnvVar ? { globalAppSecretEnvVar } : {}),
         cwd: this.codeWorktreePath,
         command: `exec ${shellQuote(this.herdrBinary)} server`,
         extraEnv: {
@@ -639,16 +718,24 @@ export class TaskHerdrSessionController {
   }
 
   /**
-   * Spawns a new interactive `Coder` or fresh-session `Reviewer` CLI pane inside `Herdr`.
+   * Spawns a new interactive `Coder` or fresh-session `Reviewer` harness pane inside `Herdr`.
    * Enforces that every `Reviewer` run receives a brand-new unique pane, workspace, and
-   * blank CLI session even when `Coder` and `Reviewer` share the same preset.
+   * blank CLI session even when `Coder` and `Reviewer` share the same harness configuration.
    */
   public async startAgentSession(
     options: StartHerdrAgentSessionOptions,
   ): Promise<HerdrAgentSessionHandle> {
     await this.ensureStarted(options.signal);
 
-    const slot = options.resolvedSlot.slot;
+    const slot = options.slot;
+    const harness = options.harness ?? options.roleConfig?.harness;
+    if (!harness || !ALLOWED_CODING_HARNESSES.includes(harness)) {
+      throw new AgentRuntimeError(
+        'DISALLOWED_CLI_ENGINE',
+        `Unsupported coding harness "${String(harness)}"; allowed harnesses: ${ALLOWED_CODING_HARNESSES.join(', ')}`,
+      );
+    }
+
     let sessionName: string;
     if (slot === 'reviewer') {
       this.reviewerSequence += 1;
@@ -671,32 +758,25 @@ export class TaskHerdrSessionController {
       }
     }
 
-    const launchSpec = buildHerdrCliLaunchSpec({
-      resolvedSlot: options.resolvedSlot,
-      codeWorktreePath: this.codeWorktreePath,
-      specWorktreePath: this.specWorktreePath,
-      changeSlug: this.changeSlug,
-      artifactsDirPath: this.artifactsDirPath,
-      skillsDirPath: this.skillsDirPath,
-      specovoHome: this.specovoHome,
-      projectId: this.projectId,
-      ...(slot === 'coder' && options.cliSessionId ? { sessionId: options.cliSessionId } : {}),
-    });
+    const cliSessionId =
+      slot === 'reviewer' || options.cliSessionId === undefined
+        ? crypto.randomUUID()
+        : assertSafeSegment(options.cliSessionId, 'cliSessionId');
+    const freshBlankSession = slot === 'reviewer' || options.cliSessionId === undefined;
+    const cliArgs = sanitizeInteractiveHarnessArgs(
+      options.cliArgs ?? options.roleConfig?.args,
+      slot,
+    );
 
     const execEnv = this.buildExecEnv();
-    let workspacePathEnv = execEnv.PATH ?? '/usr/bin:/bin';
-    if (path.isAbsolute(launchSpec.binary)) {
-      const customDir = path.dirname(launchSpec.binary);
-      const segments = workspacePathEnv.split(path.delimiter).filter(Boolean);
-      workspacePathEnv = [customDir, ...segments.filter((s) => s !== customDir)].join(
-        path.delimiter,
-      );
-    }
+    const workspacePathEnv = execEnv.PATH ?? '/usr/bin:/bin';
 
     const combinedWorkspaceEnv: Record<string, string> = {
       ...this.getClientEnv(),
       PATH: workspacePathEnv,
-      ...launchSpec.env,
+      SPECOVO_CLI_SLOT: slot,
+      SPECOVO_CLI_HARNESS: harness,
+      SPECOVO_CLI_SESSION_ID: cliSessionId,
       ...(options.extraEnv ?? {}),
     };
 
@@ -704,7 +784,7 @@ export class TaskHerdrSessionController {
       'workspace',
       'create',
       '--cwd',
-      launchSpec.cwd,
+      this.codeWorktreePath,
       '--label',
       sessionName,
       '--no-focus',
@@ -731,12 +811,12 @@ export class TaskHerdrSessionController {
       'start',
       sessionName,
       '--kind',
-      launchSpec.engine,
+      harness,
       '--pane',
       paneId,
       '--timeout',
       String(options.startupTimeoutMs ?? 30_000),
-      ...(launchSpec.cliArgs.length > 0 ? ['--', ...launchSpec.cliArgs] : []),
+      ...(cliArgs.length > 0 ? ['--', ...cliArgs] : []),
     ];
 
     let snapshot: HerdrAgentSnapshot;
@@ -772,13 +852,13 @@ export class TaskHerdrSessionController {
     const handle: HerdrAgentSessionHandle = {
       sessionName,
       slot,
-      presetKey: launchSpec.presetKey,
-      engine: launchSpec.engine,
-      cliSessionId: launchSpec.sessionId,
-      freshBlankSession: launchSpec.freshBlankSession,
+      harness,
+      engine: harness,
+      cliSessionId,
+      freshBlankSession,
       workspaceId,
       paneId,
-      launchSpec,
+      cliArgs,
       initialSnapshot: snapshot,
     };
     this.sessionHandles.set(sessionName, handle);

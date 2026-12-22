@@ -17,8 +17,10 @@ import {
   parseSkillFrontmatter,
 } from '../../src/agents/skills-extension.js';
 import {
-  CLI_SKILL_NAMES,
+  DEVELOPMENT_SKILL_NAMES,
   OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
+  ORCHESTRATOR_VISIBLE_SKILL_NAMES,
+  SUBAGENT_VISIBLE_SKILL_NAMES,
   SpecovoStore,
   WORKFLOW_SKILL_NAMES,
   resolveHerdrBinary,
@@ -82,7 +84,7 @@ Body`;
     });
   });
 
-  it('discovers staged workflow & cli skills cleanly without recursing into references/*.md', async () => {
+  it('discovers staged workflow, subagent & development skills cleanly without recursing into references/*.md', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-skills-ext-'));
     const homeDir = path.join(tmpRoot, 'specovo-home');
     const store = new SpecovoStore({ homeDir });
@@ -103,8 +105,18 @@ Body`;
       expect(found!.baseDir).toBe(path.join(store.paths.workflowSkillsDir, wfName));
     }
 
+    // `herdr` and `coding-harnesses` MUST stage in `skills/subagent/` (never in `skills/workflow/`!)
+    expect(workflowNames).not.toContain('herdr');
+    expect(workflowNames).not.toContain('coding-harnesses');
+
+    const subagentSkills = loadSkillsFromDir(store.paths.subagentSkillsDir);
+    const subagentNames = subagentSkills.map((s) => s.name);
+    expect(subagentNames).toContain('coding-harnesses');
+    expect(
+      subagentSkills.some((s) => s.filePath.includes(`${path.sep}references${path.sep}`)),
+    ).toBe(false);
     if (resolveHerdrBinary()) {
-      expect(workflowNames).toContain('herdr');
+      expect(subagentNames).toContain('herdr');
     }
 
     if (resolvePackagedLarkCliBinary()) {
@@ -116,12 +128,15 @@ Body`;
         false,
       );
       expect(workflowNames).not.toContain('lark-apps');
+      // Exact 14 Orchestrator skills and 12 Subagent skills when both binaries are present
+      expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(14);
+      expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(12);
     }
 
-    // All 7 external CLI skills discovered cleanly with zero spec-* skills
-    const cliSkills = loadSkillsFromDir(store.paths.cliSkillsDir);
-    expect(cliSkills.map((s) => s.name)).toEqual(
-      [...CLI_SKILL_NAMES].sort((a, b) => a.localeCompare(b)),
+    // All 7 external development skills discovered cleanly with zero spec-* skills
+    const devSkills = loadSkillsFromDir(store.paths.developmentSkillsDir);
+    expect(devSkills.map((s) => s.name)).toEqual(
+      [...DEVELOPMENT_SKILL_NAMES].sort((a, b) => a.localeCompare(b)),
     );
   });
 

@@ -1,14 +1,15 @@
-import type {
-  LegacyRepoModuleSummary,
-  ReviewerFinding,
-  SandboxCeilingStage,
+import {
+  formatDevelopmentRoleSummary,
+  type LegacyRepoModuleSummary,
+  type ResolvedDevelopmentRoles,
+  type ReviewerFinding,
+  type SandboxCeilingStage,
 } from './types.js';
 
 export interface LiveProgressPromptSummary {
   readonly stage: string;
   readonly action: string;
   readonly reworkRound?: number;
-  readonly maxReworkRounds?: number;
   readonly elapsedMs?: number;
 }
 
@@ -31,18 +32,16 @@ export interface OrchestratorPromptOptions {
   readonly specWorktreePath?: string;
   readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
-  readonly cliSkillsDirPath?: string;
+  readonly developmentSkillsDirPath?: string;
   readonly sandboxStage?: SandboxCeilingStage;
-  readonly coderLaunchHint?: string;
-  readonly reviewerLaunchHint?: string;
-  readonly maxReworkRounds?: number;
+  readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
   readonly liveProgress?: LiveProgressPromptSummary;
   readonly pendingSubagentQuestion?: PendingSubagentQuestionPromptSummary;
 }
 
 /**
  * Builds the ultra-lean modular system prompt for a per-thread persistent `Orchestrator`
- * conversation in `@earendil-works/pi-durable`. Workflow skills (`spec-*`, `herdr`, `lark-*`)
+ * conversation in `@earendil-works/pi-durable`. Workflow skills (`spec-*` + `lark-*`, 14 total)
  * are injected dynamically by `createPiSkillsExtension` (`<available_skills>` XML).
  */
 export function buildOrchestratorSystemPrompt(
@@ -62,9 +61,10 @@ export function buildOrchestratorSystemPrompt(
     ].join('\n'),
     [
       '## Tools & Authority Boundaries',
-      '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`): Spawn a blank-context generic `Subagent` for read-only repository/Feishu-doc reconnaissance and pre-commit `Spec` self-checks (`sync`, `readOnly: true`), or non-blocking background `spec-apply` / `spec-verify` `Herdr` CLI supervision (`async`, `readOnly: false`). Never run `herdr` directly inside `Orchestrator` `bash` (`HERDR_ENV` is bound only inside async `Subagent`s).',
+      '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`, `coderOverride?: { harness?, model?, thinkingLevel?, permission?, args? }`, `reviewerOverride?: { harness?, model?, thinkingLevel?, permission?, args? }`): Spawn a blank-context generic `Subagent` for read-only repository/Feishu-doc reconnaissance (`sync`, `readOnly: true`), or non-blocking background `spec-apply` / `spec-verify` `Herdr` supervision (`async`, `readOnly: false`). `Subagent` owns `Herdr` and `coding-harnesses` CLI flag translation — never run `herdr` directly inside `Orchestrator` `bash`.',
+      '- Highest-Priority Natural-Language Harness Overrides (`User Request > Task Override > Project > Global`): Whenever the user specifies `coder` and/or `reviewer` preferences (`harness: "claude" | "codex" | "agy" | "pi"`, `model`, `thinkingLevel`, `permission: "auto" | "ask" | "bypass"`, or `args`) in natural language in chat, understand it semantically (zero regex) and pass `coderOverride` / `reviewerOverride` on `spawn_subagent` (or emit a fenced ```json { "developmentOverrides": { "coder": {...}, "reviewer": {...} } } ``` block during intake so SpecOvO persists it to `state/<slug>.jsonc`).',
       '- `reply_subagent` / `steer_subagent`: Answer parked `ask_bot` questions or steer the running background `Subagent` incrementally after updating and committing `changes/<slug>/` (answer progress queries directly from live progress state without interrupting the active `Subagent`).',
-      '- `bash` (`bwrap`-sandboxed with per-project `lark-cli` profile): Query Feishu group/thread messages (`lark-cli im`), read user-linked Feishu Docs/Wiki/Sheets (`lark-cli docs` / `drive` / `wiki` / `sheets`), and run `git` inside `Spec worktree`. Never mutate Control Base approval/config columns via `lark-cli base`, and never run `lark-cli docs +create` to create untracked standalone review docs (SpecOvO host publishes the canonical `TextStyle.folded` Gate-1/Gate-2 review Cloud Docs and dispatches Maintainer DM approval cards automatically).',
+      '- `bash` (`bwrap`-sandboxed with global `lark-cli` profile): Query Feishu group/thread messages (`lark-cli im`), read user-linked Feishu Docs/Wiki/Sheets (`lark-cli docs` / `drive` / `wiki` / `sheets`), and run `git` inside `Spec worktree`. Never mutate Control Base or Global Config Base approval/config columns via `lark-cli base`, and never run `lark-cli docs +create` to create untracked standalone review docs.',
       '- Bot-Only Spec Authority: Only you (`Orchestrator`) may edit `changes/<slug>/{proposal.md, specs/**}`; keep living `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/`, and `Target Code Repo` read-only until `post_gate_2_sync`.',
     ].join('\n'),
   ];
@@ -100,9 +100,10 @@ export function buildOrchestratorSystemPrompt(
     options.activeChangeSlug ||
     options.specWorktreePath ||
     options.codeWorktreePath ||
-    options.sandboxStage
+    options.sandboxStage ||
+    options.effectiveDevelopment
   ) {
-    const details: string[] = ['## Active Thread Workspace'];
+    const details: string[] = ['## Active Thread Workspace & Harness Defaults'];
     if (options.activeChangeSlug) {
       details.push(`- Active change slug: \`${options.activeChangeSlug}\``);
     }
@@ -118,19 +119,16 @@ export function buildOrchestratorSystemPrompt(
     if (options.artifactsDirPath) {
       details.push(`- Proof artifacts directory: \`${options.artifactsDirPath}\``);
     }
-    if (options.cliSkillsDirPath) {
-      details.push(`- Mounted external CLI skills: \`${options.cliSkillsDirPath}\``);
+    if (options.developmentSkillsDirPath) {
+      details.push(`- Mounted development skills directory: \`${options.developmentSkillsDirPath}\``);
     }
-    if (options.sandboxStage === 'post_gate_1') {
-      if (options.coderLaunchHint) {
-        details.push(`- Resolved Coder CLI launch (inside an existing Herdr shell pane): \`${options.coderLaunchHint}\``);
-      }
-      if (options.reviewerLaunchHint) {
-        details.push(`- Resolved Reviewer CLI launch (brand-new blank Herdr shell pane): \`${options.reviewerLaunchHint}\``);
-      }
-      if (options.maxReworkRounds !== undefined) {
-        details.push(`- Max verification rework rounds: \`${options.maxReworkRounds}\``);
-      }
+    if (options.effectiveDevelopment && options.sandboxStage !== 'post_gate_2_sync') {
+      details.push(
+        `- Effective Coder harness: \`${formatDevelopmentRoleSummary(options.effectiveDevelopment.coder)}\``,
+      );
+      details.push(
+        `- Effective Reviewer harness (fresh blank session): \`${formatDevelopmentRoleSummary(options.effectiveDevelopment.reviewer)}\``,
+      );
     }
     sections.push(details.join('\n'));
   }
@@ -139,9 +137,8 @@ export function buildOrchestratorSystemPrompt(
     const liveLines: string[] = ['## Centralized Background Subagent State (Owned by Orchestrator)'];
     if (options.liveProgress) {
       const roundTag =
-        options.liveProgress.reworkRound !== undefined &&
-        options.liveProgress.maxReworkRounds !== undefined
-          ? ` (round ${options.liveProgress.reworkRound}/${options.liveProgress.maxReworkRounds})`
+        options.liveProgress.reworkRound !== undefined
+          ? ` (round ${options.liveProgress.reworkRound})`
           : '';
       liveLines.push(
         `- Active stage: \`${options.liveProgress.stage}\`${roundTag} — ${options.liveProgress.action}`,
@@ -169,14 +166,15 @@ export interface BuildGenericSubagentPromptOptions {
   readonly specWorktreePath?: string;
   readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
-  readonly cliSkillsDirPath?: string;
+  readonly developmentSkillsDirPath?: string;
+  readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
   readonly herdrEnabled?: boolean;
   readonly label?: string;
 }
 
 /**
  * Builds the system prompt for SpecOvO's single generic blank-context `Subagent`
- * (`read` + `bwrap`-sandboxed `bash` + `ask_bot` + `report_progress` + `<available_skills>`).
+ * (`read` + `bwrap`-sandboxed `bash` + `ask_bot` + `report_progress` + 12 scoped `<available_skills>`).
  */
 export function buildGenericSubagentSystemPrompt(
   options: BuildGenericSubagentPromptOptions,
@@ -188,7 +186,7 @@ export function buildGenericSubagentSystemPrompt(
   const lines: string[] = [
     header,
     '- Tool Boundary (Non-Mutating Supervisor): You have ONLY `read`, `bwrap`-sandboxed `bash`, `ask_bot`, and `report_progress` (zero `write` or `edit` tools). Never directly write, patch, or commit application source files or `Spec` files yourself.',
-    '- Skill Scope: Execute ONLY the `<available_skills>` matching your assigned brief (`herdr`, `spec-apply`, `spec-verify`, `lark-shared`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-wiki`, `lark-sheets`, and read-only `lark-im`); never execute `Orchestrator`-only skills (`spec-grill`, `spec-bootstrap`, `spec-plan`, `spec-sync`, `lark-base`).',
+    '- Skill Scope: Execute ONLY the `<available_skills>` matching your assigned brief (`spec-apply`, `spec-verify`, `coding-harnesses`, `herdr`, `lark-shared`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-wiki`, `lark-sheets`, `lark-base`, and read-only `lark-im`); never execute `Orchestrator`-only skills (`spec-grill`, `spec-bootstrap`, `spec-plan`, `spec-sync`).',
     '- Mandatory `lark-cli` Guardrails:',
     '  1. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the sole human-facing speaker in chat).',
     '  2. NEVER mutate Project Control Base or Global Config Base approval or configuration columns via `lark-cli base`.',
@@ -201,7 +199,7 @@ export function buildGenericSubagentSystemPrompt(
     );
   } else {
     lines.push(
-      '- Interactive CLI Supervision via Native `herdr` (`bash`): `HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are active in `bash`. Consult `<available_skills>` (`herdr`, `spec-apply`, `spec-verify`, `lark-doc`) and drive `Coder` or a brand-new blank-pane `Reviewer` via native `herdr` CLI commands in `bash`.',
+      '- Interactive Harness Supervision via `coding-harnesses` + `herdr` (`bash`): `HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are active in `bash`. Read `coding-harnesses` (`SKILL.md` and ONLY the target `references/<harness>.md`), `herdr`, and `spec-apply` / `spec-verify` from `<available_skills>` to translate the merged `development.{coder,reviewer}` JSON into interactive `herdr agent start` arguments (never one-shot `-p` / `exec`; append `args` last so `args` wins on any flag conflict; always allocate a brand-new blank `Herdr` workspace/pane and blank CLI session for every `Reviewer` run).',
       '- Bot-Only Spec Lock: Keep `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `changes/<slug>/{proposal.md, specs/**}` locked (`Coder` updates only `changes/<slug>/tasks.md` `- [x]` checkboxes; during post-sync reconciliation the entire `Spec worktree` is read-only).',
       '- Live Coordination: Push concise silent milestones via `report_progress`, and park cleanly on out-of-Spec ambiguities via `ask_bot` until `Orchestrator` resumes you via `reply_subagent`. Forward any `[Live Steering Guidance]` into the live `Coder` pane via `herdr`.',
     );
@@ -212,11 +210,22 @@ export function buildGenericSubagentSystemPrompt(
   if (options.specWorktreePath) workspaceLines.push(`  - Spec worktree: \`${options.specWorktreePath}\``);
   if (options.codeWorktreePath) workspaceLines.push(`  - Code worktree: \`${options.codeWorktreePath}\``);
   if (options.artifactsDirPath) workspaceLines.push(`  - Proof artifacts dir: \`${options.artifactsDirPath}\``);
-  if (options.cliSkillsDirPath) workspaceLines.push(`  - External CLI skills dir: \`${options.cliSkillsDirPath}\``);
+  if (options.developmentSkillsDirPath) {
+    workspaceLines.push(`  - External development skills dir (\`$SPECOVO_SKILLS_DIR\`): \`${options.developmentSkillsDirPath}\``);
+  }
   if (options.herdrEnabled) workspaceLines.push('  - Task-scoped Herdr server: active (`HERDR_ENV=1`)');
 
   if (workspaceLines.length > 0) {
     lines.push('- Workspace Context:', ...workspaceLines);
+  }
+
+  if (options.effectiveDevelopment && !options.readOnly) {
+    lines.push(
+      '- Merged Effective `development` Harness Configuration (highest-priority user/task overrides already applied):',
+      '```json',
+      JSON.stringify(options.effectiveDevelopment, null, 2),
+      '```',
+    );
   }
 
   return lines.join('\n');
@@ -268,8 +277,8 @@ export function inspectConclusionFirstReply(replyText: string): ConclusionFirstI
 }
 
 /**
- * Counts structured `❓ **...**:` interview question blocks in a reply so
- * 1-question-at-a-time discipline never falsely rejects ordinary sentences containing `?`.
+ * Counts structured interview question blocks (`❓ **...**:` or zero-emoji `### <Topic>` headings
+ * followed by a `>` blockquote recommendation / open prompt) without falsely rejecting ordinary `?` sentences.
  */
 export function countInterviewQuestions(replyText: string): number {
   const withoutCodeFences = replyText.replace(/```[\s\S]*?```/g, '');
@@ -291,9 +300,9 @@ export interface BuildCoderCliPromptOptions {
 }
 
 /**
- * Builds the concise prompt passed to the external `Coder` CLI (`codex`, `claude`, `agy`),
- * pointing it to the isolated `Spec worktree` and mounted CLI skills (`SPECOVO_HOME/skills/cli/`)
- * without leaking `pi-durable` workflow skills.
+ * Builds the concise prompt passed to the external `Coder` harness (`claude`, `codex`, `agy`, `pi`),
+ * pointing it to the isolated `Spec worktree` and mounted development skills (`SPECOVO_HOME/skills/development/`)
+ * without leaking `pi-durable` workflow or subagent skills.
  */
 export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string {
   const activeSpecRoot = options.specWorktreePath;
@@ -312,7 +321,7 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
       ];
 
   const skillLine = options.skillsDirPath
-    ? `- Mounted CLI skills (\`${options.skillsDirPath}\`, read \`SKILL.md\` on demand): \`fix-root-causes-and-clean\`, \`tdd\` (localized bug fixes/small tweaks on mature test harnesses only — never 0-to-1 greenfield builds), \`create-verification-skill\` & \`maintain-verification-skill\` (for project \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\`), \`blast-radius\`, and \`benchmark-checklist\`.`
+    ? `- Mounted development skills (\`${options.skillsDirPath}\`, read \`SKILL.md\` on demand): \`fix-root-causes-and-clean\`, \`tdd\` (localized bug fixes/small tweaks on mature test harnesses only — never 0-to-1 greenfield builds), \`create-verification-skill\` & \`maintain-verification-skill\` (for project \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\`), \`blast-radius\`, and \`benchmark-checklist\`.`
     : '- Apply `fix-root-causes-and-clean` and keep any project `<skills>/verify-<app>/` in sync (reserve `tdd` strictly for localized bug fixes/small tweaks, never 0-to-1 greenfield builds).';
 
   const parts: string[] = [
@@ -370,7 +379,7 @@ export interface BuildReviewerCliPromptOptions {
 
 /**
  * Builds the concise fresh-session behavioral verification prompt passed to the
- * external `Reviewer` CLI, delegating the verification manual to `skills/cli/live-verify/SKILL.md`.
+ * external `Reviewer` harness, delegating the verification manual to `skills/development/live-verify/SKILL.md`.
  */
 export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): string {
   const activeSpecRoot = options.specWorktreePath;

@@ -3,13 +3,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   AgentRuntimeError,
+  INTERNAL_REWORK_SAFETY_CEILING,
   TaskHerdrSessionController,
   extractLastJsonFence,
   inspectGate1PackageReadiness,
   parseReviewerCliOutput,
-  resolveExecutionSlots,
+  resolveWorkflowRoleRuntimeOptions,
   runFreshGateReviewSubagent,
   startSpecApplySubagent,
+  withRoleBaseUrlModels,
   type AsyncSubagentCompletionEvent,
   type GlobalAgentConfig,
   type PendingSubagentQuestion,
@@ -275,7 +277,8 @@ export class GateWorkflowEngine {
     if (!mirror) {
       const project = this.store.readProjectConfig(projectId);
       const effectiveOrigin =
-        this.options.cloudDocsDomainOrigin ?? resolveFeishuWebOrigin(project);
+        this.options.cloudDocsDomainOrigin ??
+        resolveFeishuWebOrigin(this.store.readFeishuConfig());
       mirror = new SpecCloudDocsMirror({
         client: this.options.getClient(projectId),
         projectId,
@@ -476,21 +479,24 @@ export class GateWorkflowEngine {
     );
     const pkg = await readChangePackage(specWorktreePath, slug);
 
-    const verdict = await this.runAudit({
-      gate: 'gate_1',
-      changeSlug: slug,
-      proposalMarkdown: pkg.proposalMarkdown,
-      deltaSpecs: pkg.deltaSpecs,
-      ...(pkg.tasksMarkdown !== undefined ? { tasksMarkdown: pkg.tasksMarkdown } : {}),
-      ...(pkg.baselineOverviewMarkdown !== undefined
-        ? { baselineOverviewMarkdown: pkg.baselineOverviewMarkdown }
-        : {}),
-      ...(pkg.baselineConstitutionMarkdown !== undefined
-        ? { baselineConstitutionMarkdown: pkg.baselineConstitutionMarkdown }
-        : {}),
-      ...(task.overlappingSlugs ? { siblingOverlaps: task.overlappingSlugs } : {}),
-      preSyncGuard: guard,
-    });
+    const verdict = await this.runAudit(
+      {
+        gate: 'gate_1',
+        changeSlug: slug,
+        proposalMarkdown: pkg.proposalMarkdown,
+        deltaSpecs: pkg.deltaSpecs,
+        ...(pkg.tasksMarkdown !== undefined ? { tasksMarkdown: pkg.tasksMarkdown } : {}),
+        ...(pkg.baselineOverviewMarkdown !== undefined
+          ? { baselineOverviewMarkdown: pkg.baselineOverviewMarkdown }
+          : {}),
+        ...(pkg.baselineConstitutionMarkdown !== undefined
+          ? { baselineConstitutionMarkdown: pkg.baselineConstitutionMarkdown }
+          : {}),
+        ...(task.overlappingSlugs ? { siblingOverlaps: task.overlappingSlugs } : {}),
+        preSyncGuard: guard,
+      },
+      projectId,
+    );
 
     const baseInput = buildGate1ReviewInputFromChangeFiles({
       taskSlug: slug,
@@ -559,20 +565,23 @@ export class GateWorkflowEngine {
       task.gate1ApprovedSpecCommitSha,
     );
 
-    const verdict = await this.runAudit({
-      gate: 'gate_2',
-      changeSlug: slug,
-      approvedProposalMarkdown: pkg.proposalMarkdown,
-      approvedDeltaSpecs: pkg.deltaSpecs,
-      ...(pkg.tasksMarkdown !== undefined ? { tasksMarkdown: pkg.tasksMarkdown } : {}),
-      ...(pkg.baselineConstitutionMarkdown !== undefined
-        ? { baselineConstitutionMarkdown: pkg.baselineConstitutionMarkdown }
-        : {}),
-      reviewerReport,
-      preSyncGuard: guard,
-      ...(postGate1SpecDeltas.length > 0 ? { postGate1SpecDeltas } : {}),
-      ...(packageJsonContent !== undefined ? { packageJsonContent } : {}),
-    });
+    const verdict = await this.runAudit(
+      {
+        gate: 'gate_2',
+        changeSlug: slug,
+        approvedProposalMarkdown: pkg.proposalMarkdown,
+        approvedDeltaSpecs: pkg.deltaSpecs,
+        ...(pkg.tasksMarkdown !== undefined ? { tasksMarkdown: pkg.tasksMarkdown } : {}),
+        ...(pkg.baselineConstitutionMarkdown !== undefined
+          ? { baselineConstitutionMarkdown: pkg.baselineConstitutionMarkdown }
+          : {}),
+        reviewerReport,
+        preSyncGuard: guard,
+        ...(postGate1SpecDeltas.length > 0 ? { postGate1SpecDeltas } : {}),
+        ...(packageJsonContent !== undefined ? { packageJsonContent } : {}),
+      },
+      projectId,
+    );
 
     const reviewInput = buildGate2ReviewInput({
       slug,
@@ -597,11 +606,35 @@ export class GateWorkflowEngine {
     });
   }
 
-  private async runAudit(artifacts: PreApprovalAuditArtifacts): Promise<PreApprovalAuditVerdict> {
+  private async runAudit(
+    artifacts: PreApprovalAuditArtifacts,
+    projectId?: string,
+  ): Promise<PreApprovalAuditVerdict> {
+    const effective = projectId
+      ? this.store.resolveEffectiveConfig(projectId, artifacts.changeSlug)
+      : undefined;
+    const subagentRole = effective?.workflow.subagent;
+    const runtimeOpts = subagentRole ? resolveWorkflowRoleRuntimeOptions(subagentRole) : undefined;
+    const effectiveModels = subagentRole
+      ? withRoleBaseUrlModels(this.options.models, subagentRole)
+      : this.options.models;
+    const effectiveModel =
+      this.options.auditorModel ??
+      (subagentRole
+        ? { provider: subagentRole.provider, modelId: subagentRole.model }
+        : {
+            provider: this.store.readGlobalConfig().workflow!.orchestrator!.provider!,
+            modelId: this.store.readGlobalConfig().workflow!.orchestrator!.model!,
+          });
+
     const result = await runFreshGateReviewSubagent({
+      ...(projectId ? { projectId } : {}),
       artifacts,
-      models: this.options.models,
-      model: this.options.auditorModel,
+      models: effectiveModels,
+      model: effectiveModel,
+      ...(runtimeOpts?.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
+      ...(runtimeOpts?.compaction ? { compaction: runtimeOpts.compaction } : {}),
+      ...(runtimeOpts?.harnessSettings ? { harnessSettings: runtimeOpts.harnessSettings } : {}),
       specovoHome: this.store.homeDir,
     });
     return result.verdict;
@@ -773,7 +806,7 @@ export class GateWorkflowEngine {
 
     const operatorId = event.operator?.open_id?.trim() ?? '';
     const project = this.store.readProjectConfig(session.projectId);
-    if (!isVerifiedMaintainer(project, operatorId)) {
+    if (!this.isAuthorizedMaintainer(project, operatorId)) {
       return {
         toast: {
           type: 'error',
@@ -820,7 +853,7 @@ export class GateWorkflowEngine {
     payload: ApprovalDecisionCallbackPayload,
   ): Promise<void> {
     const project = this.store.readProjectConfig(payload.projectId);
-    if (!isVerifiedMaintainer(project, payload.operatorId)) {
+    if (!this.isAuthorizedMaintainer(project, payload.operatorId)) {
       this.logger.warn('Ignored Changes Flow Table decision from non-Maintainer', {
         projectId: payload.projectId,
         slug: payload.taskSlug,
@@ -915,7 +948,7 @@ export class GateWorkflowEngine {
 
   private async processGateDecision(event: GateDecisionEvent): Promise<void> {
     const project = this.store.readProjectConfig(event.projectId);
-    if (!isVerifiedMaintainer(project, event.operatorId)) {
+    if (!this.isAuthorizedMaintainer(project, event.operatorId)) {
       throw new WorkflowError(
         'UNAUTHORIZED_MAINTAINER',
         `Operator "${event.operatorId}" is not a verified Maintainer of "${project.id}".`,
@@ -1201,13 +1234,17 @@ export class GateWorkflowEngine {
     const execution = (async () => {
       const project = this.store.readProjectConfig(projectId);
       const task = this.store.readTaskState(projectId, slug);
+      const projectOverrideConfig = this.store.readProjectOverrideConfig(projectId);
+      const effective = this.store.resolveEffectiveConfig(projectId, slug);
       const approvedSpecCommitSha =
         task.latestApprovedSpecCommitSha ?? task.gate1ApprovedSpecCommitSha;
       const handle = await startSpecApplySubagent({
         specovoHome: this.store.homeDir,
         globalConfig: this.globalAgentConfig(),
+        ...(projectOverrideConfig ? { projectOverrideConfig } : {}),
         projectConfig: project,
         taskState: task,
+        globalAdmins: this.store.readFeishuConfig().globalAdmins,
         codeWorktreePath: this.requireCodeWorktree(task),
         specWorktreePath: this.requireSpecWorktree(task),
         bashExecutor: this.bashExecutor,
@@ -1215,9 +1252,9 @@ export class GateWorkflowEngine {
         sandboxStage: 'post_gate_1',
         ...(approvedSpecCommitSha ? { approvedSpecCommitSha } : {}),
         worktreePort: this.worktreePort,
-        models: this.options.models,
+        models: withRoleBaseUrlModels(this.options.models, effective.workflow.subagent),
         ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
-        ...(this.options.maxReworkRounds ? { maxReworkRounds: this.options.maxReworkRounds } : {}),
+        ...(this.options.safetyMaxRounds ? { safetyMaxRounds: this.options.safetyMaxRounds } : {}),
         ...(this.options.heartbeatIntervalMs !== undefined
           ? { heartbeatIntervalMs: this.options.heartbeatIntervalMs }
           : {}),
@@ -1308,7 +1345,10 @@ export class GateWorkflowEngine {
     }
     const patch: Partial<ThreadProgressCardState> = {
       currentAction: heartbeat.action,
-      reworkRound: { current: heartbeat.reworkRound ?? 1, max: heartbeat.maxReworkRounds },
+      reworkRound: {
+        current: heartbeat.reworkRound ?? 1,
+        ...(heartbeat.maxReworkRounds !== undefined ? { max: heartbeat.maxReworkRounds } : {}),
+      },
       ...(persistStage && cardStage ? { stage: cardStage } : {}),
     };
     void card.updateProgress(patch).catch((error: unknown) => {
@@ -1548,7 +1588,7 @@ export class GateWorkflowEngine {
       codeWorktreePath: this.requireCodeWorktree(task),
       specWorktreePath: this.requireSpecWorktree(task),
       artifactsDirPath: this.worktreeManager.getTaskArtifactsPath(project.id, task.slug),
-      skillsDirPath: this.store.paths.cliSkillsDir,
+      skillsDirPath: this.store.paths.developmentSkillsDir,
       sandboxStage: 'post_gate_1',
     });
     await controller.ensureStarted();
@@ -1647,7 +1687,7 @@ export class GateWorkflowEngine {
       `Spec worktree: ${specWorktreePath}`,
       `Proof artifacts directory: ${artifactsDirPath}`,
       ...extraContext,
-      'Read `workflow/spec-apply/SKILL.md` and launch interactive Herdr coding asynchronously via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", task: ... })` (passing workspace paths, the resolved Herdr Coder launch command, and any rework/retry feedback), then end your turn immediately so this Feishu thread remains non-blocking.',
+      'Read `workflow/spec-apply/SKILL.md` and launch interactive Herdr coding asynchronously via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", task: ... })` (passing workspace paths, any user-requested `coderOverride` / `reviewerOverride`, and any rework/retry feedback — `Subagent` translates the merged `development` JSON via `coding-harnesses`), then end your turn immediately so this Feishu thread remains non-blocking.',
     ].join('\n\n');
 
     const turn = await this.orchestrator.handleThreadMessage({
@@ -1661,8 +1701,8 @@ export class GateWorkflowEngine {
       artifactsDirPath,
       sandboxStage: 'post_gate_1',
       ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
-      ...(task.coder ? { coderPresetOverride: task.coder } : {}),
-      ...(task.reviewer ? { reviewerPresetOverride: task.reviewer } : {}),
+      ...(task.coder ? { coderOverride: task.coder } : {}),
+      ...(task.reviewer ? { reviewerOverride: task.reviewer } : {}),
       ...(herdrController ? { herdrController } : {}),
       allowBatchQuestions: true,
     });
@@ -1747,7 +1787,7 @@ export class GateWorkflowEngine {
       task.stage === 'verifying' ||
       hasStructuredReviewerJson;
 
-    const maxReworkRounds = this.globalAgentConfig().orchestrator.maxReworkRounds ?? 3;
+    const safetyCeiling = this.options.safetyMaxRounds ?? INTERNAL_REWORK_SAFETY_CEILING;
     const verifyRound = isVerifySubagent
       ? (this.botVerificationRounds.get(key) ?? 0) + 1
       : (this.botVerificationRounds.get(key) ?? 0);
@@ -1764,7 +1804,7 @@ export class GateWorkflowEngine {
 
     const outputText = event.answerText.trim() || event.errorMessage?.trim() || '(no output)';
     const phaseGuidance = isVerifySubagent
-      ? `Verification Subagent finished (round ${verifyRound}/${maxReworkRounds}).\n- If run-proven Must Fix defects remain and round < ${maxReworkRounds}: if a finding exposed an uncovered Spec ambiguity requiring human alignment, record the open question in \`changes/${slug}/grill.md\` \`## Open Frontier\` (or include \`\`\`json { "awaitingHumanInput": true } \`\`\`), and ask 1 concise zero-emoji question in-thread (\`### <Topic>\` + 1-2 sentences + \`>\` blockquote recommendation when grounded) without spawning rework yet; otherwise dispatch incremental Herdr rework via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", ... })\`.\n- If run-proven Must Fix defects remain and round >= ${maxReworkRounds}: do NOT spawn another Subagent; summarize the remaining blockers concisely so SpecOvO marks the task blocked for Maintainer direction.\n- If 0 Must Fix remain: reply concisely in the thread's conversation language summarizing verified outcomes, any \`Spec Delta Since Gate 1\`, and any \`Not verified\` boundaries with zero open questions so SpecOvO publishes the Gate-2 review Cloud Doc and dispatches Maintainer DM approval cards.`
+      ? `Verification Subagent finished (round ${verifyRound}). Evaluate findings semantically (zero fixed maxReworkRounds config):\n- If 0 Must Fix remain: reply concisely in the thread's conversation language summarizing verified outcomes, any \`Spec Delta Since Gate 1\`, and any \`Not verified\` boundaries with zero open questions so SpecOvO publishes the Gate-2 review Cloud Doc and dispatches Maintainer DM approval cards.\n- If a finding exposed an uncovered Spec ambiguity requiring human alignment: record the open question in \`changes/${slug}/grill.md\` \`## Open Frontier\` (or include \`\`\`json { "awaitingHumanInput": true } \`\`\`), and ask 1 concise zero-emoji question in-thread (\`### <Topic>\` + 1-2 sentences + \`>\` blockquote recommendation when grounded) without spawning rework yet.\n- If identical Must Fix defects repeated from the previous round without meaningful progress${verifyRound >= safetyCeiling ? ` (or because internal safety ceiling ${safetyCeiling} was reached)` : ''}: do NOT spawn another Subagent (and optionally include \`\`\`json { "escalateBlocked": true, "reason": "..." } \`\`\`); summarize the remaining blockers concisely so SpecOvO transitions the task to \`blocked\` for human intervention.\n- Otherwise${verifyRound >= safetyCeiling ? ' (safety ceiling reached — do NOT spawn another Subagent)' : ''}: dispatch incremental Herdr rework via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", ... })\`.`
       : `Coding Subagent finished (Code worktree: \`${codeWorktreePath}\`, Spec worktree: \`${specWorktreePath}\`, Proof artifacts: \`${artifactsDirPath}\`). Read \`workflow/spec-verify/SKILL.md\` and spawn a brand-new blank-context Herdr verification Subagent via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-verify", ... })\` passing ONLY objective disk pointers (zero author implementation narrative) and requiring the Subagent to return the fenced \`\`\`json ... \`\`\` verification report block (\`mustFix\`, \`notes\`, \`scenarioProofs\`, \`blastRadius\`, \`notVerifiedBoundaries\`, \`implicitDecisions\`) verbatim.`;
 
     const wakeMessage = [
@@ -1789,13 +1829,27 @@ export class GateWorkflowEngine {
       artifactsDirPath,
       sandboxStage: 'post_gate_1',
       ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
-      ...(task.coder ? { coderPresetOverride: task.coder } : {}),
-      ...(task.reviewer ? { reviewerPresetOverride: task.reviewer } : {}),
+      ...(task.coder ? { coderOverride: task.coder } : {}),
+      ...(task.reviewer ? { reviewerOverride: task.reviewer } : {}),
       ...(herdrController ? { herdrController } : {}),
       allowBatchQuestions: true,
     });
 
     if (turn.spawnedAsyncSubagentId) {
+      if (isVerifySubagent && verifyRound >= safetyCeiling) {
+        const runaway = this.orchestrator.getActiveBackgroundSubagent(
+          project.id,
+          task.threadId,
+          turn.spawnedAsyncSubagentId,
+        );
+        await runaway?.cancel();
+        await this.markTaskBlocked(
+          project.id,
+          slug,
+          `Verification escalated to blocked after reaching internal safety ceiling (${safetyCeiling} rounds).`,
+        );
+        return;
+      }
       const nextStage: TaskStage = isVerifySubagent ? 'coding' : 'verifying';
       const nextRound = isVerifySubagent ? verifyRound + 1 : Math.max(verifyRound, 1);
       this.store.updateTaskState(project.id, slug, (current) => ({
@@ -1808,9 +1862,9 @@ export class GateWorkflowEngine {
         stage: nextStage,
         currentAction:
           nextStage === 'verifying'
-            ? `Launched fresh-context verification Subagent (round ${nextRound}/${maxReworkRounds})`
-            : `Launched Coder rework Subagent (round ${nextRound}/${maxReworkRounds})`,
-        reworkRound: { current: nextRound, max: maxReworkRounds },
+            ? `Launched fresh-context verification Subagent (round ${nextRound})`
+            : `Launched Coder rework Subagent (round ${nextRound})`,
+        reworkRound: { current: nextRound },
       });
       await this.syncTaskOutbound(project.id, slug);
       this.trackAsyncSubagent(project.id, task.threadId, turn.spawnedAsyncSubagentId);
@@ -1851,26 +1905,29 @@ export class GateWorkflowEngine {
       ('mustFix' in replyJsonObj || 'passed' in replyJsonObj || 'scenarioProofs' in replyJsonObj);
 
     if (isVerifySubagent || replyHasReviewerJson) {
-      const slots = resolveExecutionSlots(this.globalAgentConfig(), project, task);
+      const effective = this.store.resolveEffectiveConfig(project.id, slug);
       const reportSource = hasStructuredReviewerJson ? event.answerText : turn.replyText;
       const reviewerReport = parseReviewerCliOutput({
         rawOutput: reportSource,
         exitCode: 0,
         sessionId: event.subagentId,
-        presetKey: slots.reviewer.presetKey,
-        engine: slots.reviewer.preset.engine,
+        harness: effective.development.reviewer.harness,
         round: Math.max(verifyRound, 1),
       });
 
-      if (reviewerReport.mustFix.length > 0 || !reviewerReport.passed) {
+      if (
+        replyJsonObj?.escalateBlocked === true ||
+        reviewerReport.mustFix.length > 0 ||
+        !reviewerReport.passed
+      ) {
         if (turn.replyText.trim().length > 0) {
           await this.replyToThread(project.id, slug, turn.replyText);
         }
-        await this.markTaskBlocked(
-          project.id,
-          slug,
-          `Verification blocked after ${Math.max(verifyRound, 1)} round(s) with ${reviewerReport.mustFix.length} Must Fix remaining`,
-        );
+        const customReason =
+          typeof replyJsonObj?.reason === 'string' && replyJsonObj.reason.trim().length > 0
+            ? replyJsonObj.reason.trim()
+            : `Verification blocked after ${Math.max(verifyRound, 1)} round(s) with ${reviewerReport.mustFix.length} Must Fix remaining`;
+        await this.markTaskBlocked(project.id, slug, customReason);
         return;
       }
 
@@ -1884,7 +1941,7 @@ export class GateWorkflowEngine {
           status: 'ready_for_gate_2',
           subagentConversationId: event.subagentId,
           roundsUsed: Math.max(verifyRound, 1),
-          slots,
+          development: effective.development,
           reviewerReport,
           cliInvocations: [],
         },
@@ -2142,11 +2199,15 @@ export class GateWorkflowEngine {
       ? ((await getRefSha(context.specWorktreePath, 'HEAD')) ?? undefined)
       : undefined;
 
+    const projectOverrideConfig = this.store.readProjectOverrideConfig(projectId);
+    const effective = this.store.resolveEffectiveConfig(projectId, slug);
     const handle = await startSpecApplySubagent({
       specovoHome: this.store.homeDir,
       globalConfig: this.globalAgentConfig(),
+      ...(projectOverrideConfig ? { projectOverrideConfig } : {}),
       projectConfig: project,
       taskState: task,
+      globalAdmins: this.store.readFeishuConfig().globalAdmins,
       codeWorktreePath: context.codeWorktreePath,
       specWorktreePath: context.specWorktreePath,
       bashExecutor: this.bashExecutor,
@@ -2156,9 +2217,9 @@ export class GateWorkflowEngine {
         ? { archivedChangeRelativePath: context.archiveRelativePath }
         : {}),
       ...(postSyncSpecHeadSha ? { approvedSpecCommitSha: postSyncSpecHeadSha } : {}),
-      models: this.options.models,
+      models: withRoleBaseUrlModels(this.options.models, effective.workflow.subagent),
       ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
-      ...(this.options.maxReworkRounds ? { maxReworkRounds: this.options.maxReworkRounds } : {}),
+      ...(this.options.safetyMaxRounds ? { safetyMaxRounds: this.options.safetyMaxRounds } : {}),
       ...(this.options.heartbeatIntervalMs !== undefined
         ? { heartbeatIntervalMs: this.options.heartbeatIntervalMs }
         : {}),
@@ -2719,10 +2780,27 @@ export class GateWorkflowEngine {
     await this.syncTaskOutbound(projectId, slug);
   }
 
+  private isAuthorizedMaintainer(project: ProjectConfig, operatorId: string): boolean {
+    if (isVerifiedMaintainer(project, operatorId)) {
+      return true;
+    }
+    if (!project.initialized) {
+      const clean = operatorId.trim();
+      return clean.length > 0 && this.store.readFeishuConfig().globalAdmins.includes(clean);
+    }
+    return false;
+  }
+
   private async listMaintainerRecipients(projectId: string): Promise<MaintainerRecipient[]> {
     const project = this.store.readProjectConfig(projectId);
+    const openIds =
+      project.maintainers.length > 0
+        ? project.maintainers
+        : !project.initialized
+          ? this.store.readFeishuConfig().globalAdmins
+          : [];
     return Promise.all(
-      project.maintainers.map(async (openId) => ({
+      openIds.map(async (openId) => ({
         openId,
         name: await this.resolveName(projectId, openId),
       })),

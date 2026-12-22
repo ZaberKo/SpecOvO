@@ -152,6 +152,7 @@ export interface BwrapBuildOptions {
   cwd?: string;
   maintainerId?: string;
   callerRole?: SandboxCallerRole;
+  globalAppSecretEnvVar?: string;
   extraEnv?: Readonly<Record<string, string>>;
   additionalMaskedPaths?: readonly string[];
   bwrapBinary?: string;

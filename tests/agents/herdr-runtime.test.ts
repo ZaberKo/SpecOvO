@@ -4,9 +4,8 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   TaskHerdrSessionController,
-  resolveExecutionSlots,
   resolveHerdrBinary,
-  type GlobalAgentConfig,
+  type Config,
   type ProjectAgentConfig,
   type TaskAgentState,
 } from '../../src/agents/index.js';
@@ -33,24 +32,29 @@ describe('Task 9.2: Task-Scoped Herdr Interactive CLI Runtime & Kernel read_only
     const herdrBin = resolveHerdrBinary();
     const nodeBin = process.execPath;
 
-    const globalConfig = {
-      globalAdmins: ['ou_admin_1'],
-      orchestrator: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-6',
-        maxReworkRounds: 3,
-      },
-      agents: {
-        cc: {
-          cli: 'claude' as const,
+    const globalConfig: Config = {
+      workflow: {
+        orchestrator: {
+          provider: 'anthropic',
           model: 'claude-sonnet-4-6',
+        },
+      },
+      development: {
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          permission: 'auto',
           args: ['--continue'],
         },
       },
     };
 
     const store = new SpecovoStore({ homeDir: specovoHome });
-    await store.initialize(globalConfig);
+    await store.initialize(globalConfig, {
+      appId: 'cli_herdr_global_bot',
+      appSecretEnvVar: 'ORDERS_BOT_CREDENTIAL',
+      globalAdmins: ['ou_admin_1'],
+    });
 
     // Place the mock interactive `claude` CLI inside task `artifacts/mock-bin` so it is visible inside `post_gate_1` `bwrap` (since `/tmp` is mounted as a fresh tmpfs inside `bwrap`).
     const mockBinDir = path.join(
@@ -119,7 +123,7 @@ rl.on("line", async (line) => {
 
     console.log("ISOLATION_STATE_BLOCKED=" + String(stateBlocked));
     console.log("ORDERS_CRED_STRIPPED=" + String(process.env.ORDERS_BOT_CREDENTIAL === undefined));
-    console.log("SIBLING_CRED_STRIPPED=" + String(process.env.SIBLING_BOT_CREDENTIAL === undefined));
+    console.log("FEISHU_SECRET_STRIPPED=" + String(process.env.FEISHU_APP_SECRET === undefined));
     console.log("BLOCKED_QUESTION: Should CSV delimiter default to comma or semicolon?");
     await report("blocked", "Awaiting delimiter clarification");
     return;
@@ -150,18 +154,15 @@ process.on("SIGTERM", () => {
 `;
     await fs.writeFile(mockClaudePath, mockClaudeSource, { mode: 0o755 });
 
-    const projectConfig = {
+    const projectConfig: ProjectAgentConfig & { chatId: string; members: string[] } = {
       id: 'proj-herdr',
       name: 'Herdr Test Project',
       repoPath: targetRepo,
       baseBranch: 'develop',
-      appId: 'cli_herdr_app',
-      appSecretEnvVar: 'ORDERS_BOT_CREDENTIAL',
       chatId: 'oc_herdr_chat',
       initialized: true,
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
-      defaults: { coder: 'cc', reviewer: 'cc' },
     };
     store.writeProjectConfig(projectConfig);
     store.writeProjectConfig({
@@ -169,13 +170,10 @@ process.on("SIGTERM", () => {
       name: 'Sibling Project',
       repoPath: path.join(tempRoot, 'sibling-repo'),
       baseBranch: 'main',
-      appId: 'cli_sibling_app',
-      appSecretEnvVar: 'SIBLING_BOT_CREDENTIAL',
       chatId: 'oc_sibling_chat',
       initialized: true,
       maintainers: ['ou_maint_2'],
       members: [],
-      defaults: { coder: 'cc', reviewer: 'cc' },
     });
 
     const worktrees = new DualWorktreeManager({ store });
@@ -222,11 +220,11 @@ process.on("SIGTERM", () => {
     });
 
     const prevOrdersCred = process.env.ORDERS_BOT_CREDENTIAL;
-    const prevSiblingCred = process.env.SIBLING_BOT_CREDENTIAL;
+    const prevFeishuSecret = process.env.FEISHU_APP_SECRET;
     process.env.ORDERS_BOT_CREDENTIAL = 'TOP_SECRET_ORDERS_BOT_CREDENTIAL';
-    process.env.SIBLING_BOT_CREDENTIAL = 'TOP_SECRET_SIBLING_BOT_CREDENTIAL';
+    process.env.FEISHU_APP_SECRET = 'TOP_SECRET_GLOBAL_FEISHU_SECRET';
 
-    const slots = resolveExecutionSlots(globalConfig, projectConfig, taskWithWorktrees);
+    const effective = store.resolveEffectiveConfig('proj-herdr', 'feat-herdr');
     const controller = new TaskHerdrSessionController({
       specovoHome,
       project: projectConfig,
@@ -238,14 +236,15 @@ process.on("SIGTERM", () => {
       env: {
         ...process.env,
         ORDERS_BOT_CREDENTIAL: 'TOP_SECRET_ORDERS_BOT_CREDENTIAL',
-        SIBLING_BOT_CREDENTIAL: 'TOP_SECRET_SIBLING_BOT_CREDENTIAL',
+        FEISHU_APP_SECRET: 'TOP_SECRET_GLOBAL_FEISHU_SECRET',
         PATH: `${mockBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
       },
     });
 
     try {
       const coderHandle = await controller.startAgentSession({
-        resolvedSlot: slots.coder,
+        slot: 'coder',
+        roleConfig: effective.development.coder,
         agentName: 'coder',
         startupTimeoutMs: 10_000,
       });
@@ -262,9 +261,9 @@ process.on("SIGTERM", () => {
       const blockedTranscript = await controller.readSession('coder', { lines: 40 });
       expect(blockedTranscript).toContain('ISOLATION_STATE_BLOCKED=true');
       expect(blockedTranscript).toContain('ORDERS_CRED_STRIPPED=true');
-      expect(blockedTranscript).toContain('SIBLING_CRED_STRIPPED=true');
+      expect(blockedTranscript).toContain('FEISHU_SECRET_STRIPPED=true');
       expect(blockedTranscript).not.toContain('TOP_SECRET_ORDERS_BOT_CREDENTIAL');
-      expect(blockedTranscript).not.toContain('TOP_SECRET_SIBLING_BOT_CREDENTIAL');
+      expect(blockedTranscript).not.toContain('TOP_SECRET_GLOBAL_FEISHU_SECRET');
       expect(blockedTranscript).toContain(
         'BLOCKED_QUESTION: Should CSV delimiter default to comma or semicolon?',
       );
@@ -281,16 +280,17 @@ process.on("SIGTERM", () => {
       expect(exportedCsv).toBe('id,name\n1,Alice\n');
 
       // Reviewer Round 1 & Round 2 MUST each spawn brand-new blank Herdr sessions & CLI session IDs
-      // even though Coder and Reviewer share the exact same `cc` preset (with `--continue` stripped!).
+      // even though Reviewer inherited Coder's `claude` configuration (with `--continue` stripped!).
       const reviewer1 = await controller.startAgentSession({
-        resolvedSlot: slots.reviewer,
+        slot: 'reviewer',
+        roleConfig: effective.development.reviewer,
         agentName: 'coder', // Attempting to collide with `coder` MUST still isolate into a fresh reviewer session!
         startupTimeoutMs: 10_000,
       });
       expect(reviewer1.sessionName).not.toBe('coder');
       expect(reviewer1.paneId).not.toBe(coderHandle.paneId);
       expect(reviewer1.cliSessionId).not.toBe(coderHandle.cliSessionId);
-      expect(reviewer1.launchSpec.cliArgs).not.toContain('--continue');
+      expect(reviewer1.cliArgs).not.toContain('--continue');
 
       await controller.promptSession(reviewer1.sessionName, 'RUN_FRESH_REVIEW', {
         wait: true,
@@ -301,7 +301,8 @@ process.on("SIGTERM", () => {
       expect(rev1Read).not.toContain('BLOCKED_QUESTION');
 
       const reviewer2 = await controller.startAgentSession({
-        resolvedSlot: slots.reviewer,
+        slot: 'reviewer',
+        roleConfig: effective.development.reviewer,
         startupTimeoutMs: 10_000,
       });
       expect(reviewer2.sessionName).not.toBe(reviewer1.sessionName);
@@ -312,10 +313,10 @@ process.on("SIGTERM", () => {
       } else {
         process.env.ORDERS_BOT_CREDENTIAL = prevOrdersCred;
       }
-      if (prevSiblingCred === undefined) {
-        delete process.env.SIBLING_BOT_CREDENTIAL;
+      if (prevFeishuSecret === undefined) {
+        delete process.env.FEISHU_APP_SECRET;
       } else {
-        process.env.SIBLING_BOT_CREDENTIAL = prevSiblingCred;
+        process.env.FEISHU_APP_SECRET = prevFeishuSecret;
       }
       await controller.dispose();
     }
@@ -334,23 +335,30 @@ process.on("SIGTERM", () => {
     await initFixtureCodeRepo(targetRepo, 'main');
 
     const store = new SpecovoStore({ homeDir: specovoHome });
-    await store.initialize({
-      globalAdmins: ['ou_admin_1'],
-      orchestrator: { provider: 'anthropic', model: 'claude-sonnet-4-6', maxReworkRounds: 3 },
-      agents: { cc: { cli: 'claude', args: [] } },
-    });
+    await store.initialize(
+      {
+        workflow: {
+          orchestrator: { provider: 'anthropic', model: 'claude-sonnet-4-6' },
+        },
+        development: {
+          coder: { harness: 'claude', permission: 'auto' },
+        },
+      },
+      {
+        appId: 'cli_global_ro',
+        appSecretEnvVar: 'PROJA_BOT_CREDENTIAL',
+        globalAdmins: ['ou_admin_1'],
+      },
+    );
     const project = {
       id: 'proj-ro',
       name: 'RO Project',
       repoPath: targetRepo,
       baseBranch: 'main',
-      appId: 'cli_ro',
-      appSecretEnvVar: 'PROJA_BOT_CREDENTIAL',
       chatId: 'oc_ro',
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
       initialized: true,
-      defaults: { coder: 'cc', reviewer: 'cc' },
     };
     store.writeProjectConfig(project);
     store.writeProjectConfig({
@@ -358,19 +366,16 @@ process.on("SIGTERM", () => {
       name: 'Sibling B Project',
       repoPath: path.join(tempRoot, 'target-repo-b'),
       baseBranch: 'main',
-      appId: 'cli_b',
-      appSecretEnvVar: 'PROJB_BOT_CREDENTIAL',
       chatId: 'oc_b',
       maintainers: ['ou_maint_2'],
       members: [],
       initialized: true,
-      defaults: { coder: 'cc', reviewer: 'cc' },
     });
 
     const prevA = process.env.PROJA_BOT_CREDENTIAL;
-    const prevB = process.env.PROJB_BOT_CREDENTIAL;
+    const prevB = process.env.FEISHU_APP_SECRET;
     process.env.PROJA_BOT_CREDENTIAL = 'SECRET_A_VAL';
-    process.env.PROJB_BOT_CREDENTIAL = 'SECRET_B_VAL';
+    process.env.FEISHU_APP_SECRET = 'SECRET_B_VAL';
 
     const worktrees = new DualWorktreeManager({ store });
     const specWt = await worktrees.provisionSpecWorktree({
@@ -383,6 +388,7 @@ process.on("SIGTERM", () => {
       const res = await sandbox.executeBash({
         specovoHome,
         project,
+        globalAppSecretEnvVar: 'PROJA_BOT_CREDENTIAL',
         task: {
           slug: 'explore-task',
           projectId: 'proj-ro',
@@ -396,7 +402,7 @@ process.on("SIGTERM", () => {
           `if touch ${JSON.stringify(path.join(targetRepo, 'hacked.txt'))} 2>/dev/null; then echo CODE_WRITABLE; else echo CODE_RO; fi`,
           `if touch ${JSON.stringify(path.join(specWt.worktreePath, 'hacked-spec.md'))} 2>/dev/null; then echo SPEC_WRITABLE; else echo SPEC_RO; fi`,
           'echo "PROJA=${PROJA_BOT_CREDENTIAL:-STRIPPED}"',
-          'echo "PROJB=${PROJB_BOT_CREDENTIAL:-STRIPPED}"',
+          'echo "PROJB=${FEISHU_APP_SECRET:-STRIPPED}"',
           'cat /tmp/probe.txt',
         ].join(' && '),
       });
@@ -416,9 +422,9 @@ process.on("SIGTERM", () => {
         process.env.PROJA_BOT_CREDENTIAL = prevA;
       }
       if (prevB === undefined) {
-        delete process.env.PROJB_BOT_CREDENTIAL;
+        delete process.env.FEISHU_APP_SECRET;
       } else {
-        process.env.PROJB_BOT_CREDENTIAL = prevB;
+        process.env.FEISHU_APP_SECRET = prevB;
       }
     }
   });

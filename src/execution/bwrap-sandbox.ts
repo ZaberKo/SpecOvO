@@ -450,6 +450,9 @@ export class BwrapSandbox {
     // while also collecting configured Feishu secret env-var names.
     const discoveredSiblingProjectRepos: string[] = [];
     const discoveredSecretEnvVars = new Set<string>(['FEISHU_APP_SECRET']);
+    if (options.globalAppSecretEnvVar) {
+      discoveredSecretEnvVars.add(options.globalAppSecretEnvVar);
+    }
     if (project.appSecretEnvVar) {
       discoveredSecretEnvVars.add(project.appSecretEnvVar);
     }

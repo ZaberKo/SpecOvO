@@ -39,7 +39,7 @@ export interface ThreadProgressCardState {
   elapsedSeconds?: number;
   reworkRound?: {
     current: number;
-    max: number;
+    max?: number;
   };
   reviewDocUrl?: string;
   specDocUrl?: string;
@@ -183,7 +183,11 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     statusSegments.push(`Elapsed: ${formatElapsedDuration(state.elapsedSeconds)}`);
   }
   if (state.reworkRound && state.reworkRound.current > 0) {
-    statusSegments.push(`Reviewer auto-rework ${state.reworkRound.current}/${state.reworkRound.max}`);
+    statusSegments.push(
+      state.reworkRound.max !== undefined
+        ? `Reviewer auto-rework ${state.reworkRound.current}/${state.reworkRound.max}`
+        : `Verification round ${state.reworkRound.current}`,
+    );
   }
   if (state.stage === "blocked" && state.errorSummary?.trim()) {
     statusSegments.push(escapeCardMarkdownText(state.errorSummary.trim()));

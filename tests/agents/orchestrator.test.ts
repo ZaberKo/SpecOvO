@@ -107,15 +107,15 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
     models.setProvider(faux.provider);
 
     const globalConfig: GlobalAgentConfig = {
-      globalAdmins: ['ou_admin_1'],
-      orchestrator: {
-        provider: 'faux-test',
-        model: 'faux-orchestrator-v1',
-        maxReworkRounds: 3,
+      workflow: {
+        orchestrator: {
+          provider: 'faux-test',
+          model: 'faux-orchestrator-v1',
+        },
       },
-      agents: {
-        cc: { cli: 'claude', model: 'claude-sonnet-4-6', args: [] },
-        codex: { cli: 'codex', args: [] },
+      development: {
+        coder: { harness: 'claude', model: 'claude-sonnet-4-6', permission: 'auto' },
+        reviewer: { harness: 'codex', permission: 'auto' },
       },
     };
 
@@ -126,7 +126,6 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
       initialized: true,
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1', 'ou_member_2'],
-      defaults: { coder: 'cc', reviewer: 'codex' },
     };
 
     const provisions: string[] = [];
@@ -260,6 +259,9 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
     expect(observedOrchSystemPrompt).toContain('<available_skills>');
     expect(observedOrchSystemPrompt).toContain('<name>spec-grill</name>');
     expect(observedOrchSystemPrompt).toContain('<name>spec-sync</name>');
+    // Subagent-only skills (`herdr`, `coding-harnesses`) MUST NOT leak into Orchestrator <available_skills>!
+    expect(observedOrchSystemPrompt).not.toContain('<name>herdr</name>');
+    expect(observedOrchSystemPrompt).not.toContain('<name>coding-harnesses</name>');
     expect(observedOrchSystemPrompt).not.toContain('search_chat_log');
     expect(observedOrchSystemPrompt).not.toContain('delegate_explore_subagent');
     expect(observedOrchSystemPrompt).not.toContain('submit_gate1_review');
@@ -395,8 +397,8 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
 
     expect(turn.status).toBe('answered');
     expect(turn.spawnedAsyncSubagentId).toBeTruthy();
-    expect(observedPostGatePrompt).toContain('Resolved Coder CLI launch');
-    expect(observedPostGatePrompt).toContain('Resolved Reviewer CLI launch');
+    expect(observedPostGatePrompt).toContain('Effective Coder harness: `claude / claude-sonnet-4-6 (permission=auto)`');
+    expect(observedPostGatePrompt).toContain('Effective Reviewer harness (fresh blank session): `codex (permission=auto)`');
     // Background Subagent is STILL running after Orchestrator returned!
     expect(manager.getActiveBackgroundSubagent('proj-alpha', 'omt_async_1')).toBeTruthy();
     expect(completionEvents).toHaveLength(0);
@@ -652,7 +654,6 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
       action: 'Running interactive Coder (cc) in Herdr',
       elapsedMs: 1200,
       reworkRound: 1,
-      maxReworkRounds: 3,
       timestamp: Date.now(),
     });
     manager.attachBackgroundSubagent('proj-alpha', 'omt_live_build', bgHandle);
@@ -787,82 +788,192 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
     expect(blockedConfigRead.ok).toBe(false);
   });
 
-  it('integrates seamlessly with SpecovoStore (.jsonc configs + staged <available_skills> workflow skills)', async () => {
+  it('integrates seamlessly with SpecovoStore (.jsonc configs, independent orchestrator/subagent models, and natural-language coderOverride/reviewerOverride persistence)', async () => {
     const storeHome = path.join(tempRoot, 'real-specovo-store');
     const store = new SpecovoStore({ homeDir: storeHome });
-    store.initializeSync({
-      globalAdmins: ['ou_admin_1'],
-      orchestrator: {
-        provider: 'faux-store-test',
-        model: 'faux-store-model',
-        maxReworkRounds: 3,
+    store.initializeSync(
+      {
+        workflow: {
+          orchestrator: {
+            provider: 'faux-store-test',
+            model: 'faux-sonnet',
+            compaction: { enabled: true, reserveTokens: 24000 },
+          },
+          subagent: {
+            model: 'faux-haiku',
+            thinkingLevel: 'low',
+          },
+        },
+        development: {
+          coder: { harness: 'claude', model: 'claude-sonnet-4-6', permission: 'auto' },
+        },
       },
-      agents: {
-        cc: { cli: 'claude', model: 'claude-sonnet-4-6', args: [] },
-        codex: { cli: 'codex', args: [] },
+      {
+        appId: 'cli_global_bot',
+        appSecretEnvVar: 'FEISHU_APP_SECRET',
+        globalAdmins: ['ou_admin_1'],
       },
-    });
+    );
 
     const project = store.writeProjectConfig({
       id: 'proj-store',
       repoPath: targetRepoDir,
       baseBranch: 'develop',
-      appId: 'cli_a1b2c3',
-      appSecretEnvVar: 'FEISHU_SECRET_PROJ_STORE',
       chatId: 'oc_chat_store',
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
       initialized: true,
-      defaults: { coder: 'cc', reviewer: 'codex' },
+    });
+    // Project overrides Orchestrator model to `faux-opus` while inheriting global `subagent` (`faux-haiku`)!
+    store.writeProjectOverrideConfig('proj-store', {
+      workflow: {
+        orchestrator: { model: 'faux-opus' },
+      },
+    });
+    const nowIso = new Date().toISOString();
+    store.writeTaskState({
+      slug: 'fix-export',
+      projectId: 'proj-store',
+      threadId: 'omt_store_1',
+      requesterId: 'ou_member_1',
+      stage: 'coding',
+      revisionRound: 1,
+      flaggedDecisions: [],
+      checkedDecisions: [],
+      approvalState: { gate1: { status: 'approved', approved: true, approvedBy: 'ou_maint_1' } },
+      createdAt: nowIso,
+      updatedAt: nowIso,
     });
 
+    const seenModelIds: Array<{
+      role: 'orch' | 'subagent';
+      modelId: string;
+      reasoning?: string;
+      prompt: string;
+    }> = [];
     const faux = fauxProvider({
       provider: 'faux-store-test',
-      models: [{ id: 'faux-store-model' }],
+      models: [
+        { id: 'faux-sonnet', reasoning: true },
+        { id: 'faux-opus', reasoning: true },
+        { id: 'faux-haiku', reasoning: true },
+      ],
     });
     const models = createModels();
     models.setProvider(faux.provider);
 
-    let capturedPrompt = '';
-    faux.setResponses([
-      (ctx) => {
-        capturedPrompt = extractPromptAndTools(ctx).promptText;
-        return fauxAssistantMessage(
-          [fauxToolCall('bash', { command: 'lark-cli im +messages-list --keyword UTC+8' })],
-          { stopReason: 'toolUse' },
-        );
-      },
-      (ctx) => {
-        expect(JSON.stringify(ctx.messages)).toContain('Timezone header in CSV export');
-        return fauxAssistantMessage(
-          'Located Charlie’s UTC+8 timezone report via lark-cli.',
-        );
-      },
-    ]);
+    let orchTurnStep = 0;
+    const storeRouter = (
+      ctx: TranscriptContext,
+      options: { reasoning?: string } | undefined,
+      _state: unknown,
+      model: { id: string },
+    ) => {
+      const { promptText } = extractPromptAndTools(ctx);
+      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      seenModelIds.push({
+        role: isSub ? 'subagent' : 'orch',
+        modelId: model.id,
+        ...(options?.reasoning ? { reasoning: options.reasoning } : {}),
+        prompt: promptText,
+      });
+      if (!isSub) {
+        orchTurnStep += 1;
+        if (orchTurnStep === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('spawn_subagent', {
+                task: 'Run spec-apply using user-requested pi + codex overrides.',
+                mode: 'async',
+                readOnly: false,
+                label: 'spec-apply',
+                coderOverride: {
+                  harness: 'pi',
+                  model: 'openai-codex/gpt-5',
+                  thinkingLevel: 'high',
+                },
+                reviewerOverride: {
+                  harness: 'codex',
+                },
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        return fauxAssistantMessage('已按指定使用 pi (openai-codex/gpt-5, high) 启动构建，reviewer 使用 codex。');
+      }
+      return fauxAssistantMessage('Subagent completed with injected pi/codex configuration.');
+    };
+    faux.setResponses([storeRouter, storeRouter, storeRouter]);
+
+    let doneResolve!: () => void;
+    const asyncDone = new Promise<void>((r) => {
+      doneResolve = r;
+    });
+
+    const globalRawBefore = await fs.readFile(store.paths.configPath, 'utf8');
+    const projectOverrideRawBefore = await fs.readFile(
+      store.paths.projectOverrideConfigPath('proj-store'),
+      'utf8',
+    );
 
     const manager = new ThreadOrchestratorManager({
       specovoHome: store.homeDir,
       models,
       globalConfig: () => store.readGlobalConfig(),
+      projectOverrideConfig: (pid) => store.readProjectOverrideConfig(pid),
       bashExecutor: async () => ({
         exitCode: 0,
-        stdout: 'Charlie: Timezone header in CSV export fails for UTC+8 offsets.\n',
+        stdout: 'ok\n',
         stderr: '',
       }),
       worktreePort: {},
+      onAsyncSubagentCompleted: () => {
+        doneResolve();
+      },
     });
 
     const turn = await manager.handleThreadMessage({
       projectConfig: project,
       threadId: 'omt_store_1',
       senderId: 'ou_member_1',
-      messageText: 'Check the UTC+8 export issue mentioned earlier',
+      messageText: '这个模块用 pi 跑 openai-codex/gpt-5 high 来写，reviewer 用 codex',
+      changeSlug: 'fix-export',
+      specWorktreePath: specWorktreeDir,
+      codeWorktreePath: codeWorktreeDir,
+      sandboxStage: 'post_gate_1',
     });
 
     expect(turn.status).toBe('answered');
-    expect(turn.replyText).toContain('UTC+8');
-    expect(capturedPrompt).toContain('<available_skills>');
-    expect(capturedPrompt).toContain('<name>spec-plan</name>');
+    await asyncDone;
+
+    // 1. Orchestrator ran on project-overridden `faux-opus`, while Subagent ran on `faux-haiku` (thinkingLevel: low)!
+    const orchCalls = seenModelIds.filter((s) => s.role === 'orch');
+    const subCalls = seenModelIds.filter((s) => s.role === 'subagent');
+    expect(orchCalls.map((c) => c.modelId)).toEqual(['faux-opus', 'faux-opus']);
+    expect(subCalls.map((c) => c.modelId)).toEqual(['faux-haiku']);
+    expect(subCalls[0]!.reasoning).toBe('low');
+
+    // 2. Subagent received the highest-priority merged `development` JSON (`pi` + `codex`)!
+    expect(subCalls[0]!.prompt).toContain('"harness": "pi"');
+    expect(subCalls[0]!.prompt).toContain('"model": "openai-codex/gpt-5"');
+    expect(subCalls[0]!.prompt).toContain('"thinkingLevel": "high"');
+    expect(subCalls[0]!.prompt).toContain('"harness": "codex"');
+
+    // 3. Task state persisted `coder` & `reviewer` overrides while global & project `config.jsonc` stayed untouched!
+    const persistedTask = store.readTaskState('proj-store', 'fix-export');
+    expect(persistedTask.coder).toEqual({
+      harness: 'pi',
+      model: 'openai-codex/gpt-5',
+      thinkingLevel: 'high',
+    });
+    expect(persistedTask.reviewer).toEqual({
+      harness: 'codex',
+    });
+    expect(await fs.readFile(store.paths.configPath, 'utf8')).toBe(globalRawBefore);
+    expect(await fs.readFile(store.paths.projectOverrideConfigPath('proj-store'), 'utf8')).toBe(
+      projectOverrideRawBefore,
+    );
 
     await manager.closeAll();
   });

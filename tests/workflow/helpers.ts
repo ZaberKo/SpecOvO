@@ -520,32 +520,39 @@ export async function createWorkflowTestSandbox(options?: {
     },
   });
   const defaultGlobal = createDefaultGlobalConfig();
-  store.initializeSync({
-    ...defaultGlobal,
-    globalAdmins: ['ou_admin_root'],
-    orchestrator: {
-      provider: 'faux-orch',
-      model: 'faux-orch-model',
-      apiKeyEnvVar: 'FAUX_API_KEY',
-      maxReworkRounds: 3,
+  store.initializeSync(
+    {
+      ...defaultGlobal,
+      workflow: {
+        orchestrator: {
+          provider: 'faux-orch',
+          model: 'faux-orch-model',
+          apiKeyEnvVar: 'FAUX_API_KEY',
+        },
+      },
+      development: {
+        coder: {
+          harness: 'claude',
+          permission: 'auto',
+        },
+      },
     },
-  });
+    {
+      appId: 'cli_export_bot',
+      appSecretEnvVar: 'FEISHU_EXPORT_SECRET',
+      globalAdmins: ['ou_admin_root'],
+    },
+  );
 
   store.writeProjectConfig({
     id: projectId,
     name: 'Export Service',
     repoPath: targetRepoPath,
     baseBranch,
-    appId: 'cli_export_bot',
-    appSecretEnvVar: 'FEISHU_EXPORT_SECRET',
     chatId: 'oc_export_group',
     maintainers,
     members,
     initialized,
-    defaults: {
-      coder: 'cc',
-      reviewer: 'cc',
-    },
   });
 
   const feishu = createFakeFeishuEnvironment();

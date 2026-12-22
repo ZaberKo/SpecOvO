@@ -3,6 +3,37 @@ import path from 'node:path';
 import type { ConversationId } from '@earendil-works/pi-durable';
 import { Type, type Static } from 'typebox';
 import { Value } from 'typebox/value';
+import type {
+  CodingHarness,
+  Config,
+  DevelopmentPermission,
+  DevelopmentRoleConfig,
+  ResolvedDevelopmentRoleConfig,
+  ResolvedEffectiveConfig,
+  ResolvedWorkflowRoleConfig,
+  RuntimeDevelopmentOverrides,
+  ThinkingLevel,
+  WorkflowCompactionSettings,
+  WorkflowRetryPolicy,
+  WorkflowRoleConfig,
+  WorkflowStreamOptions,
+} from '../storage/index.js';
+
+export type {
+  CodingHarness,
+  Config,
+  DevelopmentPermission,
+  DevelopmentRoleConfig,
+  ResolvedDevelopmentRoleConfig,
+  ResolvedEffectiveConfig,
+  ResolvedWorkflowRoleConfig,
+  RuntimeDevelopmentOverrides,
+  ThinkingLevel,
+  WorkflowCompactionSettings,
+  WorkflowRetryPolicy,
+  WorkflowRoleConfig,
+  WorkflowStreamOptions,
+};
 
 /**
  * Strict 3-layer containment hierarchy under the SpecOvO service.
@@ -18,8 +49,17 @@ export const AGENT_CONTAINMENT_HIERARCHY = [
 export type InternalAgentRole = 'orchestrator' | 'subagent';
 export type ExternalCliSlot = 'coder' | 'reviewer';
 
-export const ALLOWED_CLI_ENGINES = ['codex', 'claude', 'agy'] as const;
-export type AllowedCliEngine = (typeof ALLOWED_CLI_ENGINES)[number];
+export const ALLOWED_CODING_HARNESSES = ['claude', 'codex', 'agy', 'pi'] as const;
+export type AllowedCodingHarness = (typeof ALLOWED_CODING_HARNESSES)[number];
+
+export const ALLOWED_CLI_ENGINES = ALLOWED_CODING_HARNESSES;
+export type AllowedCliEngine = AllowedCodingHarness;
+
+/**
+ * Internal non-user-facing safety ceiling preventing infinite runaway rework loops
+ * (`config.jsonc` exposes zero `maxReworkRounds` knob).
+ */
+export const INTERNAL_REWORK_SAFETY_CEILING = 6;
 
 export type TaskLifecycleStage =
   | 'initializing'
@@ -88,98 +128,36 @@ export const PreApprovalAuditVerdictSchema = Type.Object(
 
 export type PreApprovalAuditVerdict = Static<typeof PreApprovalAuditVerdictSchema>;
 
-export const CliPresetInputSchema = Type.Object(
-  {
-    engine: Type.Optional(
-      Type.Union([
-        Type.Literal('codex'),
-        Type.Literal('claude'),
-        Type.Literal('agy'),
-      ]),
-    ),
-    cli: Type.Optional(
-      Type.Union([
-        Type.Literal('codex'),
-        Type.Literal('claude'),
-        Type.Literal('agy'),
-      ]),
-    ),
-    binary: Type.Optional(Type.String({ minLength: 1 })),
-    model: Type.Optional(Type.String({ minLength: 1 })),
-    flags: Type.Optional(Type.Array(Type.String())),
-    args: Type.Optional(Type.Array(Type.String())),
-    description: Type.Optional(Type.String()),
-    envVars: Type.Optional(Type.Array(Type.String())),
-    timeoutMs: Type.Optional(Type.Integer({ minimum: 1000 })),
-  },
-  { additionalProperties: true },
-);
-
-export type CliPresetInput = {
-  readonly engine?: AllowedCliEngine;
-  readonly cli?: AllowedCliEngine;
-  readonly binary?: string;
-  readonly model?: string;
-  readonly flags?: readonly string[];
-  readonly args?: readonly string[];
-  readonly description?: string;
-  readonly envVars?: readonly string[];
-  readonly timeoutMs?: number;
-};
-
-export interface NormalizedCliPreset {
-  readonly engine: AllowedCliEngine;
-  readonly binary?: string;
-  readonly model?: string;
-  readonly flags: readonly string[];
-  readonly envVars?: readonly string[];
-  readonly timeoutMs?: number;
-}
-
-export type CliPreset = CliPresetInput;
-
-export type OrchestratorThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max';
+export type OrchestratorThinkingLevel = ThinkingLevel;
 
 export interface OrchestratorModelConfig {
   readonly provider: string;
   readonly modelId?: string;
   readonly model?: string;
   readonly baseUrl?: string;
-  readonly maxReworkRounds?: number;
+  readonly apiKeyEnvVar?: string;
   readonly thinkingLevel?: OrchestratorThinkingLevel;
+  readonly maxTurns?: number;
+  readonly stream?: WorkflowStreamOptions;
+  readonly retry?: WorkflowRetryPolicy;
+  readonly compaction?: WorkflowCompactionSettings;
   readonly parameters?: Readonly<Record<string, string | number | boolean>>;
 }
 
-export interface GlobalAgentConfig {
-  readonly globalAdmins?: readonly string[];
-  readonly orchestrator: OrchestratorModelConfig;
-  readonly agents: Readonly<Record<string, CliPresetInput>>;
-}
-
-export interface ProjectSlotDefaults {
-  readonly coder: string;
-  readonly reviewer: string;
-}
+export type GlobalAgentConfig = Config;
 
 export interface ProjectAgentConfig {
   readonly id: string;
+  readonly name?: string;
   readonly repoPath: string;
   readonly baseBranch: string;
+  readonly chatId?: string;
   readonly initialized: boolean;
-  readonly appSecretEnvVar?: string;
   readonly maintainers: readonly string[];
   readonly members?: readonly string[];
-  readonly defaults?: ProjectSlotDefaults;
-  readonly coder?: string;
-  readonly reviewer?: string;
   readonly controlBaseToken?: string;
+  readonly changesFlowTableId?: string;
+  readonly projectConfigTableId?: string;
   readonly cloudDocsRootToken?: string;
 }
 
@@ -189,13 +167,14 @@ export interface TaskAgentState {
   readonly threadId: string;
   readonly requesterId: string;
   readonly stage: TaskLifecycleStage;
-  readonly coder?: string;
-  readonly reviewer?: string;
+  readonly coder?: DevelopmentRoleConfig;
+  readonly reviewer?: DevelopmentRoleConfig;
   readonly specBranch?: string;
   readonly codeBranch?: string;
   readonly specWorktreePath?: string;
   readonly codeWorktreePath?: string;
   readonly revisionRound?: number;
+  readonly reworkRound?: number;
   readonly riskTier?: RiskTier;
   readonly flaggedDecisions?: readonly string[];
   readonly checkedDecisions?: readonly string[];
@@ -227,19 +206,12 @@ export interface TaskAgentState {
     | string;
 }
 
-export interface ResolvedExecutionSlot {
-  readonly slot: ExternalCliSlot;
-  readonly presetKey: string;
-  readonly source: 'task_override' | 'project_default';
-  readonly preset: NormalizedCliPreset;
+export interface ResolvedDevelopmentRoles {
+  readonly coder: ResolvedDevelopmentRoleConfig;
+  readonly reviewer: ResolvedDevelopmentRoleConfig;
 }
 
 export type DurableConversationRef = ConversationId | string;
-
-export interface ResolvedExecutionSlots {
-  readonly coder: ResolvedExecutionSlot;
-  readonly reviewer: ResolvedExecutionSlot;
-}
 
 export interface AsyncSubagentCompletionEvent {
   readonly projectId: string;
@@ -389,8 +361,9 @@ export interface BlastRadiusProof {
 
 export interface ReviewerRunReport {
   readonly sessionId: string;
-  readonly presetKey: string;
-  readonly engine: AllowedCliEngine;
+  readonly harness: AllowedCodingHarness;
+  readonly engine: AllowedCodingHarness;
+  readonly presetKey?: string;
   readonly round: number;
   readonly passed: boolean;
   readonly mustFix: readonly ReviewerFinding[];
@@ -410,7 +383,7 @@ export interface ProgressHeartbeatEvent {
   readonly action: string;
   readonly elapsedMs: number;
   readonly reworkRound?: number;
-  readonly maxReworkRounds: number;
+  readonly maxReworkRounds?: number;
   readonly timestamp: number;
 }
 
@@ -422,7 +395,6 @@ export interface PostGate1SpecDeltaItem {
 export type AgentErrorCode =
   | 'INVALID_IDENTIFIER'
   | 'PATH_BOUNDARY_VIOLATION'
-  | 'UNKNOWN_AGENT_PRESET'
   | 'DISALLOWED_CLI_ENGINE'
   | 'UNSAFE_CLI_ARGUMENT'
   | 'UNAUTHORIZED_ROLE'
@@ -460,6 +432,25 @@ export function assertSafeSegment(value: string, label: string): string {
     );
   }
   return value;
+}
+
+/**
+ * Formats a concise human-readable summary of a resolved `coder` or `reviewer` harness
+ * configuration (`pi / openai-codex/gpt-5 / high (permission=auto)`) for prompt injection.
+ */
+export function formatDevelopmentRoleSummary(role: ResolvedDevelopmentRoleConfig): string {
+  const segments: string[] = [role.harness];
+  if (role.model) {
+    segments.push(role.model);
+  }
+  if (role.thinkingLevel) {
+    segments.push(role.thinkingLevel);
+  }
+  const metaParts: string[] = [`permission=${role.permission}`];
+  if (role.args.length > 0) {
+    metaParts.push(`args=${JSON.stringify(role.args)}`);
+  }
+  return `${segments.join(' / ')} (${metaParts.join(', ')})`;
 }
 
 /**
@@ -597,40 +588,54 @@ export function validatePreApprovalAuditVerdict(
   return verdict;
 }
 
-export function isMaintainer(project: ProjectAgentConfig, operatorId: string): boolean {
-  return typeof operatorId === 'string' && operatorId.length > 0 && project.maintainers.includes(operatorId);
+export function isMaintainer(
+  project: ProjectAgentConfig,
+  operatorId: string,
+  globalAdmins?: readonly string[],
+): boolean {
+  if (typeof operatorId !== 'string' || operatorId.length === 0) {
+    return false;
+  }
+  return (
+    project.maintainers.includes(operatorId) ||
+    Boolean(globalAdmins && globalAdmins.includes(operatorId))
+  );
 }
 
 export function isTaskGate1Approved(
   project: ProjectAgentConfig,
   task: TaskAgentState,
+  globalAdmins?: readonly string[],
 ): boolean {
-  if (task.gate1ApprovedBy && isMaintainer(project, task.gate1ApprovedBy)) {
+  if (task.gate1ApprovedBy && isMaintainer(project, task.gate1ApprovedBy, globalAdmins)) {
     return true;
   }
   const approval = task.approvalState;
   if (typeof approval === 'object' && approval !== null) {
-    if (approval.gate1ApprovedBy && isMaintainer(project, approval.gate1ApprovedBy)) {
+    if (
+      approval.gate1ApprovedBy &&
+      isMaintainer(project, approval.gate1ApprovedBy, globalAdmins)
+    ) {
       return true;
     }
     if (
       approval.gate1?.approved === true &&
       approval.gate1.approvedBy &&
-      isMaintainer(project, approval.gate1.approvedBy)
+      isMaintainer(project, approval.gate1.approvedBy, globalAdmins)
     ) {
       return true;
     }
     if (
       approval.gate1?.status === 'approved' &&
       approval.gate1.approvedBy &&
-      isMaintainer(project, approval.gate1.approvedBy)
+      isMaintainer(project, approval.gate1.approvedBy, globalAdmins)
     ) {
       return true;
     }
     if (
       (approval.status === 'gate1_approved' || approval.status === 'approved') &&
       approval.approvedBy &&
-      isMaintainer(project, approval.approvedBy)
+      isMaintainer(project, approval.approvedBy, globalAdmins)
     ) {
       return true;
     }

@@ -124,12 +124,12 @@ export interface GateWorkflowEngineOptions {
   readonly merger: SpecFirstMerger;
   readonly orchestrator: ThreadOrchestratorManager;
   readonly worktreePort: WorktreeLifecyclePort;
-  /** Mode B: each project binds 1:1 to its own Feishu Bot client. */
-  readonly getClient: (projectId: string) => FeishuSdkClient;
+  /** Single global Feishu Bot client (projectId accepted for call-site compatibility). */
+  readonly getClient: (projectId?: string) => FeishuSdkClient;
   readonly models: Models;
-  /** Model used by the independent fresh-context pre-approval auditor `Subagent`. */
-  readonly auditorModel: ModelRef;
-  /** Optional model reference recorded on the stateless `spec-apply` `Subagent`. */
+  /** Optional model override used by the independent fresh-context pre-approval review `Subagent` (defaults to effective `workflow.subagent`). */
+  readonly auditorModel?: ModelRef;
+  /** Optional model override recorded on the `spec-apply` `Subagent` (defaults to effective `workflow.subagent`). */
   readonly subagentModel?: ModelRef;
   /** `bwrap`-wrapped `bash` executor; defaults to `BwrapSandbox.createStoreBackedBashExecutor(store)`. */
   readonly bashExecutor?: SandboxedBashExecutor;
@@ -150,7 +150,7 @@ export interface GateWorkflowEngineOptions {
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
   readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
-  readonly maxReworkRounds?: number;
+  readonly safetyMaxRounds?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
   readonly remindCooldownMs?: number;
@@ -210,7 +210,7 @@ export interface ProjectOnboardingWorkflowOptions {
   readonly gate: import('./gate-workflow.js').GateWorkflowEngine;
   readonly provisioner: ControlBaseProvisionerPort;
   readonly worktreePort?: import('./worktree-port.js').WorkflowWorktreePort;
-  readonly getClient: (projectId: string) => FeishuSdkClient;
+  readonly getClient: (projectId?: string) => FeishuSdkClient;
   /** Informational only: the hook itself is installed on `ThreadOrchestratorManager`. */
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly preInitBlockMessage?: string;

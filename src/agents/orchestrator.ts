@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -6,7 +7,7 @@ import {
   withAbortSignal,
   type Context,
 } from '@earendil-works/chord/context';
-import { contentText, type Models } from '@earendil-works/pi-ai';
+import { contentText, type Api, type Model, type Models } from '@earendil-works/pi-ai';
 import {
   AssistantEntry,
   Harness,
@@ -27,12 +28,26 @@ import {
   createWriteTool,
 } from '@earendil-works/pi-durable/tools';
 import { Type } from 'typebox';
+import { Value } from 'typebox/value';
 import {
   checkPreSyncSpecImmutability,
   getRefSha,
   isGitRepository,
   runGit,
 } from '../execution/index.js';
+import {
+  DevelopmentRoleConfigSchema,
+  ORCHESTRATOR_VISIBLE_SKILL_NAMES,
+  SpecovoStore,
+  resolveEffectiveConfigFromLayers,
+  type Config,
+  type DevelopmentRoleConfig,
+  type ResolvedEffectiveConfig,
+  type ResolvedWorkflowRoleConfig,
+  type RuntimeDevelopmentOverrides,
+  type TaskState,
+  type WorkflowCompactionSettings,
+} from '../storage/index.js';
 import {
   SandboxedDurableExecutionEnv,
   createUnifiedBwrapBashTool,
@@ -47,11 +62,8 @@ import {
 } from './prompts.js';
 import { createPiSkillsExtension } from './skills-extension.js';
 import {
-  buildHerdrCliLaunchSpec,
-  resolveExecutionSlots,
-} from './slots.js';
-import {
-  ensureWorkflowSkillsStaged,
+  ensurePlatformSkillsStaged,
+  extractLastJsonFence,
   runGenericSubagent,
   startGenericSubagent,
   type GenericSubagentHandle,
@@ -62,7 +74,6 @@ import {
   AgentRuntimeError,
   isMaintainer,
   resolveThreadDurableDirectory,
-  shellQuote,
   type AsyncSubagentCompletionEvent,
   type GlobalAgentConfig,
   type LegacyRepoModuleSummary,
@@ -77,6 +88,10 @@ import {
   type TaskLifecycleStage,
   type WorktreeLifecyclePort,
 } from './types.js';
+
+const ORCHESTRATOR_ALLOWED_SKILL_SET: ReadonlySet<string> = new Set(
+  ORCHESTRATOR_VISIBLE_SKILL_NAMES,
+);
 
 const VALID_THINKING_LEVELS: ReadonlySet<OrchestratorThinkingLevel> = new Set([
   'off',
@@ -94,15 +109,17 @@ const VALID_TRANSPORTS = new Set(['sse', 'websocket', 'websocket-cached', 'auto'
 export interface ResolvedOrchestratorRuntimeOptions {
   readonly thinkingLevel?: OrchestratorThinkingLevel;
   readonly maxTurns?: number;
+  readonly compaction?: WorkflowCompactionSettings;
   readonly harnessSettings?: HarnessSettings;
 }
 
 /**
- * Resolves `config.jsonc` `orchestrator.thinkingLevel` and `orchestrator.parameters`
- * into concrete `pi-durable` conversation & `HarnessSettings.stream` options.
+ * Resolves `workflow.{orchestrator,subagent}` (`thinkingLevel`, `maxTurns`, `stream`,
+ * `retry`, `compaction`, plus optional legacy `parameters`) into concrete `pi-durable`
+ * conversation & `HarnessSettings` options.
  */
-export function resolveOrchestratorRuntimeOptions(
-  cfg: OrchestratorModelConfig,
+export function resolveWorkflowRoleRuntimeOptions(
+  cfg: OrchestratorModelConfig | ResolvedWorkflowRoleConfig,
 ): ResolvedOrchestratorRuntimeOptions {
   const params = cfg.parameters;
   let thinkingLevel: OrchestratorThinkingLevel | undefined = cfg.thinkingLevel;
@@ -113,8 +130,9 @@ export function resolveOrchestratorRuntimeOptions(
     }
   }
 
-  let maxTurns: number | undefined;
+  let maxTurns: number | undefined = cfg.maxTurns;
   if (
+    maxTurns === undefined &&
     typeof params?.maxTurns === 'number' &&
     Number.isInteger(params.maxTurns) &&
     params.maxTurns >= 1
@@ -122,8 +140,9 @@ export function resolveOrchestratorRuntimeOptions(
     maxTurns = params.maxTurns;
   }
 
-  const stream: ConversationStreamOptions = {};
+  const stream: ConversationStreamOptions = cfg.stream ? { ...cfg.stream } : {};
   if (
+    stream.timeoutMs === undefined &&
     typeof params?.timeoutMs === 'number' &&
     Number.isFinite(params.timeoutMs) &&
     params.timeoutMs > 0
@@ -131,6 +150,7 @@ export function resolveOrchestratorRuntimeOptions(
     stream.timeoutMs = Math.floor(params.timeoutMs);
   }
   if (
+    stream.maxRetries === undefined &&
     typeof params?.maxRetries === 'number' &&
     Number.isInteger(params.maxRetries) &&
     params.maxRetries >= 0
@@ -138,6 +158,7 @@ export function resolveOrchestratorRuntimeOptions(
     stream.maxRetries = params.maxRetries;
   }
   if (
+    stream.maxRetryDelayMs === undefined &&
     typeof params?.maxRetryDelayMs === 'number' &&
     Number.isFinite(params.maxRetryDelayMs) &&
     params.maxRetryDelayMs > 0
@@ -145,12 +166,14 @@ export function resolveOrchestratorRuntimeOptions(
     stream.maxRetryDelayMs = Math.floor(params.maxRetryDelayMs);
   }
   if (
+    stream.cacheRetention === undefined &&
     typeof params?.cacheRetention === 'string' &&
     VALID_CACHE_RETENTIONS.has(params.cacheRetention as 'none' | 'short' | 'long')
   ) {
     stream.cacheRetention = params.cacheRetention as 'none' | 'short' | 'long';
   }
   if (
+    stream.transport === undefined &&
     typeof params?.transport === 'string' &&
     VALID_TRANSPORTS.has(
       params.transport as 'sse' | 'websocket' | 'websocket-cached' | 'auto',
@@ -160,11 +183,100 @@ export function resolveOrchestratorRuntimeOptions(
   }
 
   const hasStreamOptions = Object.keys(stream).length > 0;
+  const harnessSettings: HarnessSettings = {
+    ...(hasStreamOptions ? { stream } : {}),
+    ...(cfg.retry ? { retry: cfg.retry } : {}),
+    ...(cfg.compaction ? { compaction: cfg.compaction } : {}),
+  };
+  const hasHarnessSettings = Object.keys(harnessSettings).length > 0;
+
   return {
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(maxTurns !== undefined ? { maxTurns } : {}),
-    ...(hasStreamOptions ? { harnessSettings: { stream } } : {}),
+    ...(cfg.compaction ? { compaction: cfg.compaction } : {}),
+    ...(hasHarnessSettings ? { harnessSettings } : {}),
   };
+}
+
+export const resolveOrchestratorRuntimeOptions = resolveWorkflowRoleRuntimeOptions;
+
+/**
+ * Wraps a `Models` catalog with a non-mutating per-role `baseUrl` override when `role.baseUrl`
+ * is configured, allowing `workflow.orchestrator` and `workflow.subagent` (or different projects)
+ * to target distinct custom endpoints simultaneously without mutating global provider state.
+ */
+export function withRoleBaseUrlModels(
+  baseModels: Models,
+  role: Pick<ResolvedWorkflowRoleConfig, 'provider' | 'model' | 'baseUrl'>,
+): Models {
+  const customBaseUrl = role.baseUrl?.trim().replace(/\/+$/, '');
+  if (!customBaseUrl) {
+    return baseModels;
+  }
+
+  const rewriteIfTarget = <TApi extends Api>(model: Model<TApi>): Model<TApi> =>
+    model.provider === role.provider ? { ...model, baseUrl: customBaseUrl } : model;
+
+  const proxy = Object.create(baseModels) as Models;
+  return Object.assign(proxy, {
+    getModel(provider: string, id: string): Model<Api> | undefined {
+      const found = baseModels.getModel(provider, id);
+      if (found) {
+        return provider === role.provider ? { ...found, baseUrl: customBaseUrl } : found;
+      }
+      if (provider === role.provider && id === role.model) {
+        const template = baseModels.getModels(provider)[0];
+        return {
+          ...(template ? { ...template } : {}),
+          id: role.model,
+          name: role.model,
+          api: template?.api ?? 'openai-completions',
+          provider: role.provider,
+          baseUrl: customBaseUrl,
+          reasoning: template?.reasoning ?? false,
+          input: template?.input ?? ['text', 'image'],
+          cost: template?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: template?.contextWindow ?? 128_000,
+          maxTokens: template?.maxTokens ?? 16_384,
+          type: 'chat',
+        };
+      }
+      return undefined;
+    },
+    getModels(provider?: string): readonly Model<Api>[] {
+      return baseModels
+        .getModels(provider)
+        .map((m) => (m.provider === role.provider ? { ...m, baseUrl: customBaseUrl } : m));
+    },
+    stream<TApi extends Api>(
+      model: Model<TApi>,
+      context: Parameters<Models['stream']>[1],
+      options?: Parameters<Models['stream']>[2],
+    ) {
+      return baseModels.stream(rewriteIfTarget(model), context, options);
+    },
+    complete<TApi extends Api>(
+      model: Model<TApi>,
+      context: Parameters<Models['complete']>[1],
+      options?: Parameters<Models['complete']>[2],
+    ) {
+      return baseModels.complete(rewriteIfTarget(model), context, options);
+    },
+    streamSimple(
+      model: Model<Api>,
+      context: Parameters<Models['streamSimple']>[1],
+      options?: Parameters<Models['streamSimple']>[2],
+    ) {
+      return baseModels.streamSimple(rewriteIfTarget(model), context, options);
+    },
+    completeSimple(
+      model: Model<Api>,
+      context: Parameters<Models['completeSimple']>[1],
+      options?: Parameters<Models['completeSimple']>[2],
+    ) {
+      return baseModels.completeSimple(rewriteIfTarget(model), context, options);
+    },
+  });
 }
 
 export type LegacyRepoModuleSummaryJson = {
@@ -182,7 +294,6 @@ export type LiveThreadProgressJson = {
   action: string;
   elapsedMs: number;
   reworkRound: number;
-  maxReworkRounds: number;
   updatedAt: number;
 };
 
@@ -335,6 +446,7 @@ interface ActiveOrchestratorSession {
   currentApprovedSpecCommitSha?: string;
   currentTargetRepoPath: string;
   currentProjectConfig: ProjectAgentConfig;
+  currentRuntimeOverrides?: RuntimeDevelopmentOverrides;
   currentTurnSenderId?: string;
   currentTurnSenderIsAuthorized: boolean;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
@@ -357,14 +469,29 @@ export type AsyncSubagentCompletionHandler = (
   event: AsyncSubagentCompletionEvent,
 ) => void | Promise<void>;
 
+export type TaskDevelopmentOverrideRecorder = (input: {
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly changeSlug?: string;
+  readonly coder?: DevelopmentRoleConfig;
+  readonly reviewer?: DevelopmentRoleConfig;
+}) => void | Promise<void>;
+
 export interface ThreadOrchestratorManagerOptions {
   readonly specovoHome: string;
   readonly models: Models | (() => Models);
   readonly globalConfig: GlobalAgentConfig | (() => GlobalAgentConfig);
+  readonly projectOverrideConfig?: (projectId: string) => Config | undefined;
+  readonly taskDevelopmentOverrides?: (
+    projectId: string,
+    changeSlug: string,
+  ) => Pick<TaskState, 'coder' | 'reviewer'> | undefined;
+  readonly globalAdmins?: readonly string[] | (() => readonly string[]);
   readonly bashExecutor: SandboxedBashExecutor;
   readonly worktreePort: WorktreeLifecyclePort;
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly onApprovedSpecCommit?: ApprovedSpecCommitRecorder;
+  readonly onTaskDevelopmentOverride?: TaskDevelopmentOverrideRecorder;
   readonly onAsyncSubagentCompleted?: AsyncSubagentCompletionHandler;
   readonly onSubagentProgress?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
   readonly onSubagentAskBot?: (question: PendingSubagentQuestion) => void | Promise<void>;
@@ -385,8 +512,8 @@ export interface HandleThreadMessageInput {
   readonly artifactsDirPath?: string;
   readonly sandboxStage?: SandboxCeilingStage;
   readonly approvedSpecCommitSha?: string;
-  readonly coderPresetOverride?: string;
-  readonly reviewerPresetOverride?: string;
+  readonly coderOverride?: DevelopmentRoleConfig;
+  readonly reviewerOverride?: DevelopmentRoleConfig;
   readonly herdrController?: TaskHerdrSessionController;
   readonly allowBatchQuestions?: boolean;
   readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
@@ -406,16 +533,30 @@ export interface OrchestratorTurnResult {
   readonly steeredSubagent?: boolean;
   readonly spawnedAsyncSubagentId?: string;
   readonly updatedSpecCommitSha?: string;
+  readonly recordedDevelopmentOverrides?: RuntimeDevelopmentOverrides;
   readonly conclusionFirst: ConclusionFirstInspection;
   readonly interviewQuestionCount: number;
   readonly workflowState?: Readonly<DurableThreadWorkflowState>;
 }
 
+function hasNonEmptyDevelopmentRoleOverride(
+  role: DevelopmentRoleConfig | undefined,
+): role is DevelopmentRoleConfig {
+  return Boolean(
+    role &&
+      (role.harness !== undefined ||
+        role.model !== undefined ||
+        role.thinkingLevel !== undefined ||
+        role.permission !== undefined ||
+        role.args !== undefined),
+  );
+}
+
 /**
  * Manages 1:1 persistent per-thread `@earendil-works/pi-durable` `Orchestrator`
  * sessions stored under `<SPECOVO_HOME>/projects/<id>/durable/`, installing
- * `createPiSkillsExtension` (`<available_skills>`) and exposing strictly 3 custom
- * inter-agent primitives (`spawn_subagent`, `reply_subagent`, `steer_subagent`)
+ * 14-skill scoped `createPiSkillsExtension` (`<available_skills>`) and exposing strictly
+ * 3 custom inter-agent primitives (`spawn_subagent`, `reply_subagent`, `steer_subagent`)
  * alongside built-in `read`, `write`, `edit`, and `bwrap`-wrapped `bash`.
  */
 export class ThreadOrchestratorManager {
@@ -424,10 +565,12 @@ export class ThreadOrchestratorManager {
   private readonly sessionOpenLocks = new Map<string, Promise<ActiveOrchestratorSession>>();
   private readonly backgroundRuns = new Map<string, BackgroundSubagentHandle>();
   private readonly herdrControllers = new Map<string, TaskHerdrSessionController>();
+  private readonly threadDevelopmentOverrides = new Map<string, RuntimeDevelopmentOverrides>();
   private readonly hibernatedThreads = new Set<string>();
   private readonly nowFn: () => number;
   private readonly legacyBootstrapSkill: LegacySpecBootstrapSkillHook;
   private approvedSpecCommitRecorder?: ApprovedSpecCommitRecorder;
+  private taskDevelopmentOverrideRecorder?: TaskDevelopmentOverrideRecorder;
   private asyncSubagentCompletionHandler?: AsyncSubagentCompletionHandler;
 
   public constructor(options: ThreadOrchestratorManagerOptions) {
@@ -436,6 +579,7 @@ export class ThreadOrchestratorManager {
     this.legacyBootstrapSkill =
       options.legacyBootstrapSkill ?? createDefaultLegacySpecBootstrapSkill();
     this.approvedSpecCommitRecorder = options.onApprovedSpecCommit;
+    this.taskDevelopmentOverrideRecorder = options.onTaskDevelopmentOverride;
     this.asyncSubagentCompletionHandler = options.onAsyncSubagentCompleted;
   }
 
@@ -443,6 +587,12 @@ export class ThreadOrchestratorManager {
     recorder: ApprovedSpecCommitRecorder | undefined,
   ): void {
     this.approvedSpecCommitRecorder = recorder;
+  }
+
+  public setTaskDevelopmentOverrideRecorder(
+    recorder: TaskDevelopmentOverrideRecorder | undefined,
+  ): void {
+    this.taskDevelopmentOverrideRecorder = recorder;
   }
 
   public setAsyncSubagentCompletionHandler(
@@ -481,25 +631,185 @@ export class ThreadOrchestratorManager {
       : this.options.globalConfig;
   }
 
+  private getGlobalAdmins(): readonly string[] {
+    if (this.options.globalAdmins) {
+      return typeof this.options.globalAdmins === 'function'
+        ? this.options.globalAdmins()
+        : this.options.globalAdmins;
+    }
+    try {
+      const feishuPath = path.join(path.resolve(this.options.specovoHome), 'feishu.jsonc');
+      if (fsSync.existsSync(feishuPath)) {
+        const store = new SpecovoStore({ homeDir: this.options.specovoHome });
+        return store.readFeishuConfig().globalAdmins;
+      }
+    } catch {
+      // Optional in standalone unit fixtures without feishu.jsonc.
+    }
+    return [];
+  }
+
   private getModels(): Models {
     return typeof this.options.models === 'function'
       ? this.options.models()
       : this.options.models;
   }
 
-  private resolveOrchestratorModelRef(): ModelRef {
-    const cfg = this.getGlobalConfig().orchestrator;
-    const modelId = cfg.modelId ?? cfg.model;
-    if (!modelId || modelId.trim().length === 0) {
-      throw new AgentRuntimeError(
-        'INVALID_IDENTIFIER',
-        'orchestrator.model (or orchestrator.modelId) must be configured in config.jsonc',
+  private readProjectOverrideConfig(projectId: string): Config | undefined {
+    if (this.options.projectOverrideConfig) {
+      return this.options.projectOverrideConfig(projectId);
+    }
+    try {
+      const overridePath = path.join(
+        path.resolve(this.options.specovoHome),
+        'projects',
+        projectId,
+        'config.jsonc',
       );
+      if (fsSync.existsSync(overridePath)) {
+        const store = new SpecovoStore({ homeDir: this.options.specovoHome });
+        return store.readProjectOverrideConfig(projectId);
+      }
+    } catch {
+      // Optional when standalone tests omit projects/<id>/config.jsonc.
+    }
+    return undefined;
+  }
+
+  private readTaskDevelopmentOverrides(
+    projectId: string,
+    changeSlug?: string,
+  ): Pick<TaskState, 'coder' | 'reviewer'> | undefined {
+    if (!changeSlug) {
+      return undefined;
+    }
+    if (this.options.taskDevelopmentOverrides) {
+      return this.options.taskDevelopmentOverrides(projectId, changeSlug);
+    }
+    try {
+      const statePath = path.join(
+        path.resolve(this.options.specovoHome),
+        'projects',
+        projectId,
+        'state',
+        `${changeSlug}.jsonc`,
+      );
+      if (fsSync.existsSync(statePath)) {
+        const store = new SpecovoStore({ homeDir: this.options.specovoHome });
+        const task = store.readTaskState(projectId, changeSlug);
+        return {
+          ...(task.coder ? { coder: task.coder } : {}),
+          ...(task.reviewer ? { reviewer: task.reviewer } : {}),
+        };
+      }
+    } catch {
+      // Optional when standalone tests omit state/<slug>.jsonc.
+    }
+    return undefined;
+  }
+
+  private mergeRuntimeOverrides(
+    base: RuntimeDevelopmentOverrides | undefined,
+    incoming: RuntimeDevelopmentOverrides | undefined,
+  ): RuntimeDevelopmentOverrides | undefined {
+    if (!base && !incoming) {
+      return undefined;
+    }
+    const coder =
+      base?.coder || incoming?.coder
+        ? { ...(base?.coder ?? {}), ...(incoming?.coder ?? {}) }
+        : undefined;
+    const reviewer =
+      base?.reviewer || incoming?.reviewer
+        ? { ...(base?.reviewer ?? {}), ...(incoming?.reviewer ?? {}) }
+        : undefined;
+    if (!coder && !reviewer) {
+      return undefined;
     }
     return {
-      provider: cfg.provider,
-      modelId: modelId.trim(),
+      ...(coder ? { coder } : {}),
+      ...(reviewer ? { reviewer } : {}),
     };
+  }
+
+  public resolveEffectiveConfigForThread(
+    projectId: string,
+    threadId: string,
+    changeSlug?: string,
+    extraOverrides?: RuntimeDevelopmentOverrides,
+  ): ResolvedEffectiveConfig {
+    const globalConfig = this.getGlobalConfig();
+    const projectOverrideConfig = this.readProjectOverrideConfig(projectId);
+    const taskState = this.readTaskDevelopmentOverrides(projectId, changeSlug);
+    const threadOverrides = this.threadDevelopmentOverrides.get(
+      this.sessionKey(projectId, threadId),
+    );
+    const runtimeOverrides = this.mergeRuntimeOverrides(threadOverrides, extraOverrides);
+
+    return resolveEffectiveConfigFromLayers({
+      globalConfig,
+      ...(projectOverrideConfig ? { projectOverrideConfig } : {}),
+      ...(taskState ? { taskState } : {}),
+      ...(runtimeOverrides ? { runtimeOverrides } : {}),
+    });
+  }
+
+  private async persistThreadDevelopmentOverrides(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly changeSlug?: string;
+    readonly coder?: DevelopmentRoleConfig;
+    readonly reviewer?: DevelopmentRoleConfig;
+  }): Promise<RuntimeDevelopmentOverrides | undefined> {
+    const cleanCoder = hasNonEmptyDevelopmentRoleOverride(input.coder) ? input.coder : undefined;
+    const cleanReviewer = hasNonEmptyDevelopmentRoleOverride(input.reviewer)
+      ? input.reviewer
+      : undefined;
+    if (!cleanCoder && !cleanReviewer) {
+      return undefined;
+    }
+    const key = this.sessionKey(input.projectId, input.threadId);
+    const merged = this.mergeRuntimeOverrides(this.threadDevelopmentOverrides.get(key), {
+      ...(cleanCoder ? { coder: cleanCoder } : {}),
+      ...(cleanReviewer ? { reviewer: cleanReviewer } : {}),
+    });
+    if (merged) {
+      this.threadDevelopmentOverrides.set(key, merged);
+    }
+
+    if (this.taskDevelopmentOverrideRecorder) {
+      await this.taskDevelopmentOverrideRecorder({
+        projectId: input.projectId,
+        threadId: input.threadId,
+        ...(input.changeSlug ? { changeSlug: input.changeSlug } : {}),
+        ...(merged?.coder ? { coder: merged.coder } : {}),
+        ...(merged?.reviewer ? { reviewer: merged.reviewer } : {}),
+      });
+    } else if (input.changeSlug) {
+      try {
+        const statePath = path.join(
+          path.resolve(this.options.specovoHome),
+          'projects',
+          input.projectId,
+          'state',
+          `${input.changeSlug}.jsonc`,
+        );
+        if (fsSync.existsSync(statePath)) {
+          const store = new SpecovoStore({ homeDir: this.options.specovoHome });
+          store.updateTaskState(input.projectId, input.changeSlug, (current) => ({
+            ...current,
+            ...(merged?.coder ? { coder: { ...(current.coder ?? {}), ...merged.coder } } : {}),
+            ...(merged?.reviewer
+              ? { reviewer: { ...(current.reviewer ?? {}), ...merged.reviewer } }
+              : {}),
+            updatedAt: new Date(this.nowFn()).toISOString(),
+          }));
+        }
+      } catch {
+        // Non-fatal in standalone unit tests without state/<slug>.jsonc.
+      }
+    }
+    return merged;
   }
 
   public isThreadActiveInMemory(projectId: string, threadId: string): boolean {
@@ -628,7 +938,6 @@ export class ThreadOrchestratorManager {
         action: event.action,
         elapsedMs: event.elapsedMs,
         reworkRound: event.reworkRound ?? 1,
-        maxReworkRounds: event.maxReworkRounds,
         updatedAt: event.timestamp,
       };
     }, BACKGROUND_CONTEXT);
@@ -642,7 +951,6 @@ export class ThreadOrchestratorManager {
             stage: event.stage,
             action: event.action,
             reworkRound: event.reworkRound ?? 1,
-            maxReworkRounds: event.maxReworkRounds,
             elapsedMs: event.elapsedMs,
           },
         },
@@ -827,13 +1135,12 @@ export class ThreadOrchestratorManager {
 
     const openPromise = (async (): Promise<ActiveOrchestratorSession> => {
       await fs.mkdir(durableDir, { recursive: true });
-      const workflowSkillsDir = ensureWorkflowSkillsStaged(this.options.specovoHome);
-      const cliSkillsDir = path.join(path.resolve(this.options.specovoHome), 'skills', 'cli');
+      const stagedDirs = ensurePlatformSkillsStaged(this.options.specovoHome);
+      const { workflowSkillsDir, subagentSkillsDir, developmentSkillsDir } = stagedDirs;
 
       const manager = this;
       const sessionBox: { ref?: ActiveOrchestratorSession } = {};
       const optionsRef = this.options;
-      const modelRefFn = (): ModelRef => manager.resolveOrchestratorModelRef();
       const getActiveRunFn = (subagentId?: string): BackgroundSubagentHandle | undefined =>
         manager.getActiveBackgroundSubagent(projectConfig.id, threadId, subagentId);
 
@@ -905,7 +1212,7 @@ export class ThreadOrchestratorManager {
       const spawnSubagentTool = defineTool({
         name: 'spawn_subagent',
         description:
-          'Spawn a blank-context generic Subagent (read + bwrap bash + report_progress + ask_bot + <available_skills>). Use mode="sync" (default, readOnly=true) for read-only reconnaissance, Feishu Doc/IM reading, or Gate-1 pre-review; use mode="async" (readOnly=false in post_gate_1) for non-blocking background spec-apply/spec-verify CLI supervision.',
+          'Spawn a blank-context generic Subagent (read + bwrap bash + report_progress + ask_bot + 12 scoped <available_skills>). Use mode="sync" (default, readOnly=true) for read-only reconnaissance or Feishu Doc/IM reading; use mode="async" (readOnly=false in post_gate_1) for non-blocking background spec-apply/spec-verify Herdr supervision. Pass coderOverride / reviewerOverride whenever the user requested specific coding/review harnesses or models in chat.',
         parameters: Type.Object(
           {
             task: Type.String({
@@ -928,9 +1235,12 @@ export class ThreadOrchestratorManager {
             label: Type.Optional(
               Type.String({
                 minLength: 1,
-                description: 'Optional short label (e.g. "explore", "gate1-review", "spec-apply", "spec-verify").',
+                description:
+                  'Optional short label (e.g. "explore", "gate1-review", "spec-apply", "spec-verify").',
               }),
             ),
+            coderOverride: Type.Optional(DevelopmentRoleConfigSchema),
+            reviewerOverride: Type.Optional(DevelopmentRoleConfigSchema),
           },
           { additionalProperties: false },
         ),
@@ -941,6 +1251,8 @@ export class ThreadOrchestratorManager {
             mode?: 'sync' | 'async';
             readOnly?: boolean;
             label?: string;
+            coderOverride?: DevelopmentRoleConfig;
+            reviewerOverride?: DevelopmentRoleConfig;
           };
           const active = sessionBox.ref;
           if (!active) {
@@ -955,9 +1267,42 @@ export class ThreadOrchestratorManager {
             ? true
             : (args.readOnly ?? mode !== 'async');
 
+          if (
+            active.currentTurnSenderIsAuthorized &&
+            (hasNonEmptyDevelopmentRoleOverride(args.coderOverride) ||
+              hasNonEmptyDevelopmentRoleOverride(args.reviewerOverride))
+          ) {
+            await manager.persistThreadDevelopmentOverrides({
+              projectId: activeProj.id,
+              threadId,
+              ...(active.currentChangeSlug ? { changeSlug: active.currentChangeSlug } : {}),
+              ...(args.coderOverride ? { coder: args.coderOverride } : {}),
+              ...(args.reviewerOverride ? { reviewer: args.reviewerOverride } : {}),
+            });
+          }
+
+          const effectiveCfg = manager.resolveEffectiveConfigForThread(
+            activeProj.id,
+            threadId,
+            active.currentChangeSlug,
+            {
+              ...(active.currentRuntimeOverrides ?? {}),
+              ...(args.coderOverride ? { coder: args.coderOverride } : {}),
+              ...(args.reviewerOverride ? { reviewer: args.reviewerOverride } : {}),
+            },
+          );
+          const subagentRole = effectiveCfg.workflow.subagent;
+          const subagentRuntimeOpts = resolveWorkflowRoleRuntimeOptions(subagentRole);
+          const subagentModelRef: ModelRef = {
+            provider: subagentRole.provider,
+            modelId: subagentRole.model,
+          };
+          const subagentModels = withRoleBaseUrlModels(manager.getModels(), subagentRole);
+
           const roots = [
             activeProj.repoPath,
             workflowSkillsDir,
+            subagentSkillsDir,
             active.currentSpecWorktreePath,
             active.currentCodeWorktreePath,
             active.currentArtifactsDirPath,
@@ -979,9 +1324,6 @@ export class ThreadOrchestratorManager {
                 ? `Running blank-context Subagent (${args.label})...`
                 : 'Running blank-context Subagent...',
             );
-            const runtimeOpts = resolveOrchestratorRuntimeOptions(
-              manager.getGlobalConfig().orchestrator,
-            );
             const result = await runGenericSubagent({
               projectId: activeProj.id,
               threadId,
@@ -990,18 +1332,28 @@ export class ThreadOrchestratorManager {
               mode: 'sync',
               readOnly: effectiveReadOnly,
               label: args.label,
-              models: manager.getModels(),
-              model: modelRefFn(),
-              ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
-              ...(runtimeOpts.harnessSettings
-                ? { harnessSettings: runtimeOpts.harnessSettings }
+              models: subagentModels,
+              model: subagentModelRef,
+              ...(subagentRuntimeOpts.thinkingLevel
+                ? { thinkingLevel: subagentRuntimeOpts.thinkingLevel }
+                : {}),
+              ...(subagentRuntimeOpts.compaction
+                ? { compaction: subagentRuntimeOpts.compaction }
+                : {}),
+              ...(subagentRuntimeOpts.harnessSettings
+                ? { harnessSettings: subagentRuntimeOpts.harnessSettings }
+                : {}),
+              ...(subagentRuntimeOpts.maxTurns !== undefined
+                ? { maxTurns: subagentRuntimeOpts.maxTurns }
                 : {}),
               cwd: targetCwd,
               readableRoots: roots,
               bashExecutor: optionsRef.bashExecutor,
               specovoHome: optionsRef.specovoHome,
               workflowSkillsDirPath: workflowSkillsDir,
-              cliSkillsDirPath: cliSkillsDir,
+              subagentSkillsDirPath: subagentSkillsDir,
+              developmentSkillsDirPath: developmentSkillsDir,
+              effectiveDevelopment: effectiveCfg.development,
               artifactsDirPath: active.currentArtifactsDirPath,
               changeSlug: active.currentChangeSlug,
               specWorktreePath: active.currentSpecWorktreePath,
@@ -1054,9 +1406,6 @@ export class ThreadOrchestratorManager {
               : 'Launching background async Subagent...',
           );
 
-          const asyncRuntimeOpts = resolveOrchestratorRuntimeOptions(
-            manager.getGlobalConfig().orchestrator,
-          );
           const handle: GenericSubagentHandle = await startGenericSubagent({
             projectId: activeProj.id,
             threadId,
@@ -1065,20 +1414,28 @@ export class ThreadOrchestratorManager {
             mode: 'async',
             readOnly: effectiveReadOnly,
             label: args.label,
-            models: manager.getModels(),
-            model: modelRefFn(),
-            ...(asyncRuntimeOpts.thinkingLevel
-              ? { thinkingLevel: asyncRuntimeOpts.thinkingLevel }
+            models: subagentModels,
+            model: subagentModelRef,
+            ...(subagentRuntimeOpts.thinkingLevel
+              ? { thinkingLevel: subagentRuntimeOpts.thinkingLevel }
               : {}),
-            ...(asyncRuntimeOpts.harnessSettings
-              ? { harnessSettings: asyncRuntimeOpts.harnessSettings }
+            ...(subagentRuntimeOpts.compaction
+              ? { compaction: subagentRuntimeOpts.compaction }
+              : {}),
+            ...(subagentRuntimeOpts.harnessSettings
+              ? { harnessSettings: subagentRuntimeOpts.harnessSettings }
+              : {}),
+            ...(subagentRuntimeOpts.maxTurns !== undefined
+              ? { maxTurns: subagentRuntimeOpts.maxTurns }
               : {}),
             cwd: targetCwd,
             readableRoots: roots,
             bashExecutor: optionsRef.bashExecutor,
             specovoHome: optionsRef.specovoHome,
             workflowSkillsDirPath: workflowSkillsDir,
-            cliSkillsDirPath: cliSkillsDir,
+            subagentSkillsDirPath: subagentSkillsDir,
+            developmentSkillsDirPath: developmentSkillsDir,
+            effectiveDevelopment: effectiveCfg.development,
             artifactsDirPath: active.currentArtifactsDirPath,
             changeSlug: active.currentChangeSlug,
             specWorktreePath: active.currentSpecWorktreePath,
@@ -1088,7 +1445,6 @@ export class ThreadOrchestratorManager {
             worktreePort: optionsRef.worktreePort,
             herdrController: activeHerdr,
             authorConversationId: active.conversation.id,
-            maxReworkRounds: manager.getGlobalConfig().orchestrator.maxReworkRounds ?? 3,
             onProgressReport: async (ev) => {
               await manager.recordSubagentProgress(activeProj, threadId, ev);
               await optionsRef.onSubagentProgress?.(ev);
@@ -1177,7 +1533,9 @@ export class ThreadOrchestratorManager {
           const bgRun = getActiveRunFn(args.subagentId);
           if (!bgRun) {
             return {
-              output: [{ type: 'text', text: 'No matching active background Subagent is currently running.' }],
+              output: [
+                { type: 'text', text: 'No matching active background Subagent is currently running.' },
+              ],
             };
           }
           const updatedSpecSha = await commitBotSpecRevisionIfDirty(
@@ -1260,7 +1618,9 @@ export class ThreadOrchestratorManager {
           const bgRun = getActiveRunFn(subagentId);
           if (!bgRun) {
             return {
-              output: [{ type: 'text', text: 'No matching active background Subagent is currently running.' }],
+              output: [
+                { type: 'text', text: 'No matching active background Subagent is currently running.' },
+              ],
             };
           }
           const updatedSpecSha = await commitBotSpecRevisionIfDirty(
@@ -1313,6 +1673,7 @@ export class ThreadOrchestratorManager {
       registry.install(
         createPiSkillsExtension({
           getSkillDirs: () => [workflowSkillsDir],
+          filterSkill: (skill) => ORCHESTRATOR_ALLOWED_SKILL_SET.has(skill.name),
         }),
       );
 
@@ -1320,10 +1681,19 @@ export class ThreadOrchestratorManager {
       const harness = await Harness.open(
         storage,
         {
-          models: () => this.getModels(),
+          models: () => {
+            const activeProjId = sessionBox.ref?.currentProjectConfig.id ?? projectConfig.id;
+            const activeSlug = sessionBox.ref?.currentChangeSlug ?? changeSlug;
+            const eff = this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
+            return withRoleBaseUrlModels(this.getModels(), eff.workflow.orchestrator);
+          },
           registry,
-          settings: () =>
-            resolveOrchestratorRuntimeOptions(this.getGlobalConfig().orchestrator).harnessSettings,
+          settings: () => {
+            const activeProjId = sessionBox.ref?.currentProjectConfig.id ?? projectConfig.id;
+            const activeSlug = sessionBox.ref?.currentChangeSlug ?? changeSlug;
+            const eff = this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
+            return resolveWorkflowRoleRuntimeOptions(eff.workflow.orchestrator).harnessSettings;
+          },
           env: ({ cwd }) =>
             new SandboxedDurableExecutionEnv(() => {
               const active = sessionBox.ref;
@@ -1362,14 +1732,20 @@ export class ThreadOrchestratorManager {
         BACKGROUND_CONTEXT,
       );
 
-      const modelRef = this.resolveOrchestratorModelRef();
-      const runtimeOpts = resolveOrchestratorRuntimeOptions(this.getGlobalConfig().orchestrator);
+      const initialEffective = this.resolveEffectiveConfigForThread(
+        projectConfig.id,
+        threadId,
+        changeSlug,
+      );
+      const initialOrch = initialEffective.workflow.orchestrator;
+      const runtimeOpts = resolveWorkflowRoleRuntimeOptions(initialOrch);
 
       const conversation = await harness.root(BACKGROUND_CONTEXT, {
         agent: {
-          model: modelRef,
+          model: { provider: initialOrch.provider, modelId: initialOrch.model },
           ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
           ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
+          ...(runtimeOpts.compaction ? { compaction: runtimeOpts.compaction } : {}),
           cwd: specWorktreePath ?? projectConfig.repoPath,
         },
       });
@@ -1419,51 +1795,6 @@ export class ThreadOrchestratorManager {
     }
   }
 
-  private resolveLaunchHintsForPrompt(input: {
-    projectConfig: ProjectAgentConfig;
-    changeSlug?: string;
-    specWorktreePath?: string;
-    codeWorktreePath?: string;
-    artifactsDirPath?: string;
-    cliSkillsDirPath: string;
-    coderPresetOverride?: string;
-    reviewerPresetOverride?: string;
-  }): { coderLaunchHint?: string; reviewerLaunchHint?: string } {
-    if (!input.changeSlug || !input.specWorktreePath || !input.codeWorktreePath) {
-      return {};
-    }
-    try {
-      const slots = resolveExecutionSlots(this.getGlobalConfig(), input.projectConfig, {
-        ...(input.coderPresetOverride ? { coder: input.coderPresetOverride } : {}),
-        ...(input.reviewerPresetOverride ? { reviewer: input.reviewerPresetOverride } : {}),
-      });
-      const coderSpec = buildHerdrCliLaunchSpec({
-        resolvedSlot: slots.coder,
-        codeWorktreePath: input.codeWorktreePath,
-        specWorktreePath: input.specWorktreePath,
-        changeSlug: input.changeSlug,
-        artifactsDirPath: input.artifactsDirPath,
-        skillsDirPath: input.cliSkillsDirPath,
-      });
-      const reviewerSpec = buildHerdrCliLaunchSpec({
-        resolvedSlot: slots.reviewer,
-        codeWorktreePath: input.codeWorktreePath,
-        specWorktreePath: input.specWorktreePath,
-        changeSlug: input.changeSlug,
-        artifactsDirPath: input.artifactsDirPath,
-        skillsDirPath: input.cliSkillsDirPath,
-      });
-      const quoteArgs = (args: readonly string[]): string =>
-        args.map((a) => shellQuote(a)).join(' ');
-      return {
-        coderLaunchHint: `herdr agent start coder --kind ${coderSpec.engine} --pane <pane_id> -- ${quoteArgs(coderSpec.cliArgs)}`,
-        reviewerLaunchHint: `herdr agent start reviewer-r<N> --kind ${reviewerSpec.engine} --pane <pane_id> -- ${quoteArgs(reviewerSpec.cliArgs)}`,
-      };
-    } catch {
-      return {};
-    }
-  }
-
   /**
    * Handles an incoming `@Bot` thread intake, follow-up reply, gate wakeup, or
    * async `Subagent` completion wakeup.
@@ -1472,7 +1803,8 @@ export class ThreadOrchestratorManager {
     input: HandleThreadMessageInput,
   ): Promise<OrchestratorTurnResult> {
     const { projectConfig, threadId, senderId, messageText } = input;
-    const senderIsMaintainer = isMaintainer(projectConfig, senderId);
+    const globalAdmins = this.getGlobalAdmins();
+    const senderIsMaintainer = isMaintainer(projectConfig, senderId, globalAdmins);
 
     // 1. Pre-initialization regular Member @Bot polite blocker (zero session creation).
     if (!projectConfig.initialized && !senderIsMaintainer) {
@@ -1509,6 +1841,13 @@ export class ThreadOrchestratorManager {
     session.turnSpawnedAsyncSubagentId = undefined;
     session.turnUpdatedSpecCommitSha = undefined;
     session.currentTurnSenderId = senderId;
+    session.currentRuntimeOverrides =
+      input.coderOverride || input.reviewerOverride
+        ? {
+            ...(input.coderOverride ? { coder: input.coderOverride } : {}),
+            ...(input.reviewerOverride ? { reviewer: input.reviewerOverride } : {}),
+          }
+        : undefined;
     if (input.artifactsDirPath) {
       session.currentArtifactsDirPath = input.artifactsDirPath;
     }
@@ -1559,11 +1898,11 @@ export class ThreadOrchestratorManager {
         const statusParts: string[] = [];
         if (useDocProgress && lp) {
           statusParts.push(
-            `[Live Background Subagent Status]: stage=${lp.stage}, action="${lp.action}", round=${lp.reworkRound}/${lp.maxReworkRounds}, elapsedMs=${lp.elapsedMs}.`,
+            `[Live Background Subagent Status]: stage=${lp.stage}, action="${lp.action}", round=${lp.reworkRound}, elapsedMs=${lp.elapsedMs}.`,
           );
         } else if (hb) {
           statusParts.push(
-            `[Live Background Subagent Status]: stage=${hb.stage}, action="${hb.action}", round=${hb.reworkRound ?? 1}/${hb.maxReworkRounds}, elapsedMs=${hb.elapsedMs}.`,
+            `[Live Background Subagent Status]: stage=${hb.stage}, action="${hb.action}", round=${hb.reworkRound ?? 1}, elapsedMs=${hb.elapsedMs}.`,
           );
         } else {
           statusParts.push(
@@ -1719,7 +2058,7 @@ export class ThreadOrchestratorManager {
         };
       }
 
-      // 5. Build lean system prompt (workflow skills come from `createPiSkillsExtension` `<available_skills>`).
+      // 5. Build lean system prompt (14 workflow + lark skills come from `createPiSkillsExtension` `<available_skills>`).
       const legacyCustomSection =
         onboardingMode === 'legacy_bootstrap' &&
         legacyProbeSummary !== null &&
@@ -1736,7 +2075,6 @@ export class ThreadOrchestratorManager {
               stage: docLp.stage,
               action: docLp.action,
               reworkRound: docLp.reworkRound,
-              maxReworkRounds: docLp.maxReworkRounds,
               elapsedMs: docLp.elapsedMs,
             }
           : liveHb
@@ -1744,27 +2082,24 @@ export class ThreadOrchestratorManager {
                 stage: liveHb.stage,
                 action: liveHb.action,
                 reworkRound: liveHb.reworkRound,
-                maxReworkRounds: liveHb.maxReworkRounds,
                 elapsedMs: liveHb.elapsedMs,
               }
             : undefined;
       const pendingQ =
         activeRun?.pendingQuestion() ?? committedWorkflow.pendingSubagentQuestion ?? undefined;
 
-      const cliSkillsDirPath = path.join(path.resolve(this.options.specovoHome), 'skills', 'cli');
-      const launchHints =
-        resolvedSandboxStage === 'post_gate_1' || resolvedSandboxStage === 'post_gate_2_sync'
-          ? this.resolveLaunchHintsForPrompt({
-              projectConfig,
-              changeSlug: committedWorkflow.changeSlug ?? undefined,
-              specWorktreePath: session.currentSpecWorktreePath,
-              codeWorktreePath: session.currentCodeWorktreePath,
-              artifactsDirPath: session.currentArtifactsDirPath,
-              cliSkillsDirPath,
-              coderPresetOverride: input.coderPresetOverride,
-              reviewerPresetOverride: input.reviewerPresetOverride,
-            })
-          : {};
+      const activeChangeSlug = committedWorkflow.changeSlug ?? undefined;
+      const effectiveConfig = this.resolveEffectiveConfigForThread(
+        projectConfig.id,
+        threadId,
+        activeChangeSlug,
+        session.currentRuntimeOverrides,
+      );
+      const developmentSkillsDirPath = path.join(
+        path.resolve(this.options.specovoHome),
+        'skills',
+        'development',
+      );
 
       session.currentSystemPrompt = buildOrchestratorSystemPrompt({
         projectId: projectConfig.id,
@@ -1774,14 +2109,13 @@ export class ThreadOrchestratorManager {
         onboardingMode: onboardingMode ?? undefined,
         legacyProbeSummary: legacyProbeSummary ?? undefined,
         legacyCustomSection,
-        activeChangeSlug: committedWorkflow.changeSlug ?? undefined,
+        activeChangeSlug,
         specWorktreePath: session.currentSpecWorktreePath,
         codeWorktreePath: session.currentCodeWorktreePath,
         artifactsDirPath: session.currentArtifactsDirPath,
-        cliSkillsDirPath,
+        developmentSkillsDirPath,
         sandboxStage: resolvedSandboxStage,
-        ...launchHints,
-        maxReworkRounds: this.getGlobalConfig().orchestrator.maxReworkRounds ?? 3,
+        effectiveDevelopment: effectiveConfig.development,
         ...(liveProgressForPrompt ? { liveProgress: liveProgressForPrompt } : {}),
         ...(pendingQ
           ? {
@@ -1795,14 +2129,14 @@ export class ThreadOrchestratorManager {
           : {}),
       });
 
-      const turnRuntimeOpts = resolveOrchestratorRuntimeOptions(
-        this.getGlobalConfig().orchestrator,
-      );
+      const orchRole = effectiveConfig.workflow.orchestrator;
+      const turnRuntimeOpts = resolveWorkflowRoleRuntimeOptions(orchRole);
       await session.conversation.configure(
         {
-          model: this.resolveOrchestratorModelRef(),
+          model: { provider: orchRole.provider, modelId: orchRole.model },
           thinkingLevel: turnRuntimeOpts.thinkingLevel ?? null,
           ...(turnRuntimeOpts.maxTurns !== undefined ? { maxTurns: turnRuntimeOpts.maxTurns } : {}),
+          compaction: turnRuntimeOpts.compaction ?? null,
           cwd: session.currentSpecWorktreePath ?? projectConfig.repoPath,
         },
         BACKGROUND_CONTEXT,
@@ -1847,6 +2181,46 @@ export class ThreadOrchestratorManager {
       const assistantMsg = assistantEntry?.model?.[0];
       const replyText = assistantMsg ? contentText(assistantMsg.content).trim() : '';
       assert.ok(replyText.length >= 0);
+
+      // Check for optional structured fenced JSON `developmentOverrides` emitted during intake turns.
+      let recordedDevelopmentOverrides = this.threadDevelopmentOverrides.get(
+        this.sessionKey(projectConfig.id, threadId),
+      );
+      if (senderAuthorizedForTaskEdits) {
+        const parsedFence = extractLastJsonFence(replyText);
+        if (typeof parsedFence === 'object' && parsedFence !== null && !Array.isArray(parsedFence)) {
+          const rawDevOverrides = (parsedFence as { developmentOverrides?: unknown })
+            .developmentOverrides;
+          if (
+            typeof rawDevOverrides === 'object' &&
+            rawDevOverrides !== null &&
+            !Array.isArray(rawDevOverrides)
+          ) {
+            const devObj = rawDevOverrides as { coder?: unknown; reviewer?: unknown };
+            const validCoder =
+              devObj.coder !== undefined && Value.Check(DevelopmentRoleConfigSchema, devObj.coder)
+                ? devObj.coder
+                : undefined;
+            const validReviewer =
+              devObj.reviewer !== undefined &&
+              Value.Check(DevelopmentRoleConfigSchema, devObj.reviewer)
+                ? devObj.reviewer
+                : undefined;
+            if (validCoder || validReviewer) {
+              const persisted = await this.persistThreadDevelopmentOverrides({
+                projectId: projectConfig.id,
+                threadId,
+                ...(activeChangeSlug ? { changeSlug: activeChangeSlug } : {}),
+                ...(validCoder ? { coder: validCoder } : {}),
+                ...(validReviewer ? { reviewer: validReviewer } : {}),
+              });
+              if (persisted) {
+                recordedDevelopmentOverrides = persisted;
+              }
+            }
+          }
+        }
+      }
 
       const latestWorkflow = await session.harness.snapshot(
         ThreadWorkflowDoc,
@@ -1894,6 +2268,9 @@ export class ThreadOrchestratorManager {
           : {}),
         ...(session.turnUpdatedSpecCommitSha
           ? { updatedSpecCommitSha: session.turnUpdatedSpecCommitSha }
+          : {}),
+        ...(recordedDevelopmentOverrides
+          ? { recordedDevelopmentOverrides }
           : {}),
         conclusionFirst: inspectConclusionFirstReply(replyText),
         interviewQuestionCount: countInterviewQuestions(replyText),

@@ -36,7 +36,7 @@ import { WorkflowWorktreePort } from './worktree-port.js';
 
 export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly store: SpecovoStore;
-  readonly getClient: (projectId: string) => FeishuSdkClient;
+  readonly getClient: (projectId?: string) => FeishuSdkClient;
   readonly provisioner: ControlBaseProvisionerPort;
   readonly models: Models;
   readonly auditorModel?: ModelRef;
@@ -54,7 +54,7 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
   readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
   readonly idleHibernationMs?: number;
-  readonly maxReworkRounds?: number;
+  readonly safetyMaxRounds?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
   readonly remindCooldownMs?: number;
@@ -185,29 +185,54 @@ export function createSpecovoWorkflowRuntime(
     worktreeManager,
   });
 
-  const resolveAuditorModel = (): ModelRef => {
-    if (options.auditorModel) {
-      return options.auditorModel;
-    }
-    const cfg = options.store.readGlobalConfig().orchestrator;
-    return {
-      provider: cfg.provider,
-      modelId: cfg.model,
-    };
-  };
-
   let gateRef: GateWorkflowEngine | undefined;
 
   const orchestrator = new ThreadOrchestratorManager({
     specovoHome: options.store.homeDir,
     models: options.models,
     globalConfig: () => options.store.readGlobalConfig(),
+    projectOverrideConfig: (projectId) => options.store.readProjectOverrideConfig(projectId),
+    taskDevelopmentOverrides: (projectId, changeSlug) => {
+      try {
+        if (!options.store.listTaskSlugs(projectId).includes(changeSlug)) {
+          return undefined;
+        }
+        const t = options.store.readTaskState(projectId, changeSlug);
+        return {
+          ...(t.coder ? { coder: t.coder } : {}),
+          ...(t.reviewer ? { reviewer: t.reviewer } : {}),
+        };
+      } catch {
+        return undefined;
+      }
+    },
+    globalAdmins: () => options.store.readFeishuConfig().globalAdmins,
     bashExecutor,
     worktreePort,
     ...(options.legacyBootstrapSkill ? { legacyBootstrapSkill: options.legacyBootstrapSkill } : {}),
     ...(options.idleHibernationMs !== undefined
       ? { idleHibernationMs: options.idleHibernationMs }
       : {}),
+    onTaskDevelopmentOverride: async ({ projectId, threadId, changeSlug, coder, reviewer }) => {
+      try {
+        const matched =
+          changeSlug && options.store.listTaskSlugs(projectId).includes(changeSlug)
+            ? options.store.readTaskState(projectId, changeSlug)
+            : findActiveTaskByThread(options.store.listTasks(projectId), threadId);
+        if (!matched) {
+          return;
+        }
+        options.store.updateTaskState(projectId, matched.slug, (current) => ({
+          ...current,
+          ...(coder ? { coder: { ...(current.coder ?? {}), ...coder } } : {}),
+          ...(reviewer ? { reviewer: { ...(current.reviewer ?? {}), ...reviewer } } : {}),
+          updatedAt: nowFn().toISOString(),
+        }));
+        await gateRef?.syncTaskToBitable(projectId, matched.slug);
+      } catch {
+        // Non-fatal if task state is not registered yet.
+      }
+    },
     onSubagentProgress: (event) => {
       gateRef?.handleSubagentProgressReport(event);
     },
@@ -225,7 +250,7 @@ export function createSpecovoWorkflowRuntime(
     worktreePort,
     getClient: options.getClient,
     models: options.models,
-    auditorModel: resolveAuditorModel(),
+    ...(options.auditorModel ? { auditorModel: options.auditorModel } : {}),
     ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
     bashExecutor,
     useHerdrSupervisor: effectiveUseHerdrSupervisor,
@@ -237,7 +262,7 @@ export function createSpecovoWorkflowRuntime(
     ...(options.getMirror ? { getMirror: options.getMirror } : {}),
     ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
     ...(options.onProjectInitialized ? { onProjectInitialized: options.onProjectInitialized } : {}),
-    ...(options.maxReworkRounds !== undefined ? { maxReworkRounds: options.maxReworkRounds } : {}),
+    ...(options.safetyMaxRounds !== undefined ? { safetyMaxRounds: options.safetyMaxRounds } : {}),
     ...(options.heartbeatIntervalMs !== undefined
       ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
       : {}),

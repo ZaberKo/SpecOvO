@@ -30,7 +30,10 @@ import {
   checkLockedCommitSpecImmutability,
   isGitRepository,
 } from '../execution/index.js';
-import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
+import {
+  SUBAGENT_VISIBLE_SKILL_NAMES,
+  emitCuratedSkillsSync,
+} from '../storage/curated-skills.js';
 import {
   SandboxedDurableExecutionEnv,
   createUnifiedBwrapBashTool,
@@ -51,32 +54,66 @@ import {
   type PreApprovalAuditVerdict,
   type PreSyncSpecGuardReport,
   type ProgressHeartbeatEvent,
+  type ResolvedDevelopmentRoles,
   type ReviewerRunReport,
   type SandboxCeilingStage,
   type SandboxedBashExecutor,
+  type WorkflowCompactionSettings,
   type WorktreeLifecyclePort,
 } from './types.js';
 
 const emittedHomesCache = new Set<string>();
+const SUBAGENT_ALLOWED_SKILL_SET: ReadonlySet<string> = new Set(SUBAGENT_VISIBLE_SKILL_NAMES);
+
+export interface StagedPlatformSkillDirs {
+  readonly workflowSkillsDir: string;
+  readonly subagentSkillsDir: string;
+  readonly developmentSkillsDir: string;
+}
 
 /**
- * Ensures `SPECOVO_HOME/skills/workflow/` is populated at least once before opening
- * `pi-durable` sessions with `createPiSkillsExtension`.
+ * Ensures all 3 actor-isolated skill namespaces (`skills/{workflow,subagent,development}/`)
+ * are populated under `SPECOVO_HOME` before opening `pi-durable` sessions.
  */
-export function ensureWorkflowSkillsStaged(specovoHome: string): string {
+export function ensurePlatformSkillsStaged(specovoHome: string): StagedPlatformSkillDirs {
   const resolvedHome = path.resolve(specovoHome);
-  const workflowSkillsDir = path.join(resolvedHome, 'skills', 'workflow');
-  const sentinel = path.join(workflowSkillsDir, 'spec-grill', 'SKILL.md');
-  if (!emittedHomesCache.has(resolvedHome) || !fsSync.existsSync(sentinel)) {
+  const skillsDir = path.join(resolvedHome, 'skills');
+  const workflowSkillsDir = path.join(skillsDir, 'workflow');
+  const subagentSkillsDir = path.join(skillsDir, 'subagent');
+  const developmentSkillsDir = path.join(skillsDir, 'development');
+  const workflowSentinel = path.join(workflowSkillsDir, 'spec-grill', 'SKILL.md');
+  const subagentSentinel = path.join(subagentSkillsDir, 'coding-harnesses', 'SKILL.md');
+  const developmentSentinel = path.join(developmentSkillsDir, 'live-verify', 'SKILL.md');
+
+  if (
+    !emittedHomesCache.has(resolvedHome) ||
+    !fsSync.existsSync(workflowSentinel) ||
+    !fsSync.existsSync(subagentSentinel) ||
+    !fsSync.existsSync(developmentSentinel)
+  ) {
     emitCuratedSkillsSync({
       homeDir: resolvedHome,
-      skillsDir: path.join(resolvedHome, 'skills'),
+      skillsDir,
       workflowSkillsDir,
-      cliSkillsDir: path.join(resolvedHome, 'skills', 'cli'),
+      subagentSkillsDir,
+      developmentSkillsDir,
     });
     emittedHomesCache.add(resolvedHome);
   }
-  return workflowSkillsDir;
+
+  return {
+    workflowSkillsDir,
+    subagentSkillsDir,
+    developmentSkillsDir,
+  };
+}
+
+/**
+ * Ensures `SPECOVO_HOME/skills/{workflow,subagent,development}/` are populated and
+ * returns `workflowSkillsDir`.
+ */
+export function ensureWorkflowSkillsStaged(specovoHome: string): string {
+  return ensurePlatformSkillsStaged(specovoHome).workflowSkillsDir;
 }
 
 export const SubagentReplyPayloadSchema = Type.Object(
@@ -165,13 +202,16 @@ export interface GenericSubagentOptions {
   readonly models: Models;
   readonly model: ModelRef;
   readonly thinkingLevel?: OrchestratorThinkingLevel;
+  readonly compaction?: WorkflowCompactionSettings;
   readonly harnessSettings?: HarnessSettings;
   readonly cwd: string;
   readonly readableRoots: readonly string[];
   readonly bashExecutor: SandboxedBashExecutor;
   readonly specovoHome?: string;
   readonly workflowSkillsDirPath?: string;
-  readonly cliSkillsDirPath?: string;
+  readonly subagentSkillsDirPath?: string;
+  readonly developmentSkillsDirPath?: string;
+  readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
   readonly artifactsDirPath?: string;
   readonly changeSlug?: string;
   readonly threadId?: string;
@@ -185,7 +225,6 @@ export interface GenericSubagentOptions {
   readonly extraBashEnv?: Readonly<Record<string, string>>;
   readonly authorConversationId?: DurableConversationRef;
   readonly maxTurns?: number;
-  readonly maxReworkRounds?: number;
   readonly heartbeatIntervalMs?: number;
   readonly onProgressReport?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
   readonly onHeartbeat?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
@@ -264,7 +303,7 @@ const AskBotParametersSchema = Type.Object(
  * - Built-in `read` + unified outer-`bwrap` `bash` (`callerRole: 'subagent_internal'`)
  * - Strictly 2 custom inter-agent tools: `report_progress` and `ask_bot` (`pi-durable` `ToolPark`/`Signal`)
  * - Zero `write`/`edit` tools (`beforeTool` hook also blocks `write` and `edit`)
- * - Dynamic `createPiSkillsExtension` (`<available_skills>`) scanning `SPECOVO_HOME/skills/workflow/`
+ * - Scoped 12-skill `createPiSkillsExtension` (`spec-apply`, `spec-verify`, `coding-harnesses`, `herdr`, + 8 `lark-*`)
  * - Optional task-scoped `Herdr` environment (`HERDR_ENV=1`, `HERDR_SOCKET_PATH`, `HC_SOCKET`) in `bash`
  * - Supports live `deliverBotReply` (`ask_bot` wakeup), `steerSubagent` (`whenBusy: 'steer'`), and `cancel()`
  */
@@ -278,24 +317,22 @@ export async function startGenericSubagent(
     : (options.sandboxStage ?? 'post_gate_1');
   const nowFn = options.now ?? Date.now;
   const startedAt = nowFn();
-  const maxReworkRounds = options.maxReworkRounds ?? 3;
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? (mode === 'async' ? 30_000 : 0);
   const changeSlug = options.changeSlug ?? 'generic';
   const threadId = options.threadId ?? 'thread';
 
-  const resolvedWorkflowSkillsDir =
-    options.workflowSkillsDirPath ??
-    (options.specovoHome ? ensureWorkflowSkillsStaged(options.specovoHome) : undefined);
-
-  const resolvedCliSkillsDir =
-    options.cliSkillsDirPath ??
-    (options.specovoHome ? path.join(path.resolve(options.specovoHome), 'skills', 'cli') : undefined);
+  const stagedDirs = options.specovoHome ? ensurePlatformSkillsStaged(options.specovoHome) : undefined;
+  const resolvedWorkflowSkillsDir = options.workflowSkillsDirPath ?? stagedDirs?.workflowSkillsDir;
+  const resolvedSubagentSkillsDir = options.subagentSkillsDirPath ?? stagedDirs?.subagentSkillsDir;
+  const resolvedDevelopmentSkillsDir =
+    options.developmentSkillsDirPath ?? stagedDirs?.developmentSkillsDir;
 
   const readableRootsSet = new Set<string>();
   for (const r of [
     ...options.readableRoots,
     options.cwd,
     resolvedWorkflowSkillsDir,
+    resolvedSubagentSkillsDir,
     options.specWorktreePath,
     options.codeWorktreePath,
     options.artifactsDirPath,
@@ -350,7 +387,6 @@ export async function startGenericSubagent(
       action,
       elapsedMs: Math.max(0, nowFn() - startedAt),
       reworkRound: round ?? currentRound,
-      maxReworkRounds,
       timestamp: nowFn(),
     };
     lastHeartbeat = event;
@@ -429,7 +465,7 @@ export async function startGenericSubagent(
         output: [
           {
             type: 'text',
-            text: `Progress recorded by Orchestrator: [${ev.stage}] ${ev.action} (round ${ev.reworkRound}/${ev.maxReworkRounds}).`,
+            text: `Progress recorded by Orchestrator: [${ev.stage}] ${ev.action} (round ${ev.reworkRound ?? 1}).`,
           },
         ],
       };
@@ -520,16 +556,27 @@ export async function startGenericSubagent(
   registry.install(GenericSubagentExtension);
   registry.install(
     createPiSkillsExtension({
-      getSkillDirs: () => [resolvedWorkflowSkillsDir],
+      getSkillDirs: () => [resolvedWorkflowSkillsDir, resolvedSubagentSkillsDir],
+      filterSkill: (skill) => SUBAGENT_ALLOWED_SKILL_SET.has(skill.name),
     }),
   );
+
+  const effectiveHarnessSettings: HarnessSettings | undefined =
+    options.harnessSettings || options.compaction
+      ? {
+          ...(options.harnessSettings ?? {}),
+          ...(options.compaction && !options.harnessSettings?.compaction
+            ? { compaction: options.compaction }
+            : {}),
+        }
+      : undefined;
 
   const harness = await Harness.open(
     new MemoryStorage(),
     {
       models: options.models,
       registry,
-      ...(options.harnessSettings ? { settings: options.harnessSettings } : {}),
+      ...(effectiveHarnessSettings ? { settings: effectiveHarnessSettings } : {}),
       env: ({ cwd }) =>
         new SandboxedDurableExecutionEnv({
           envId: `subagent:${options.projectId}:${changeSlug}`,
@@ -558,6 +605,7 @@ export async function startGenericSubagent(
         agent: {
           model: options.model,
           ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
+          ...(options.compaction ? { compaction: options.compaction } : {}),
           cwd: options.cwd,
           maxTurns: options.maxTurns ?? (mode === 'async' ? 32 : 16),
           instructions: buildGenericSubagentSystemPrompt({
@@ -568,7 +616,10 @@ export async function startGenericSubagent(
             specWorktreePath: options.specWorktreePath,
             codeWorktreePath: options.codeWorktreePath,
             artifactsDirPath: options.artifactsDirPath,
-            cliSkillsDirPath: resolvedCliSkillsDir,
+            developmentSkillsDirPath: resolvedDevelopmentSkillsDir,
+            ...(options.effectiveDevelopment
+              ? { effectiveDevelopment: options.effectiveDevelopment }
+              : {}),
             herdrEnabled: Boolean(options.herdrController),
             label: options.label,
           }),
@@ -697,7 +748,6 @@ export async function startGenericSubagent(
                 action: currentAction,
                 elapsedMs: Math.max(0, nowFn() - startedAt),
                 reworkRound: currentRound,
-                maxReworkRounds,
                 timestamp: nowFn(),
               });
             }
@@ -880,6 +930,10 @@ export interface FreshGateReviewSubagentOptions {
   readonly artifacts: PreApprovalAuditArtifacts;
   readonly models: Models;
   readonly model: ModelRef;
+  readonly thinkingLevel?: OrchestratorThinkingLevel;
+  readonly compaction?: WorkflowCompactionSettings;
+  readonly harnessSettings?: HarnessSettings;
+  readonly maxTurns?: number;
   readonly cwd?: string;
   readonly readableRoots?: readonly string[];
   readonly bashExecutor?: SandboxedBashExecutor;
@@ -1415,6 +1469,9 @@ export async function runFreshGateReviewSubagent(
     label: options.artifacts.gate === 'gate_1' ? 'gate1-review' : 'gate2-review',
     models: options.models,
     model: options.model,
+    ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
+    ...(options.compaction ? { compaction: options.compaction } : {}),
+    ...(options.harnessSettings ? { harnessSettings: options.harnessSettings } : {}),
     cwd,
     readableRoots: options.readableRoots ?? [cwd, '/tmp'],
     specovoHome: options.specovoHome,
@@ -1426,7 +1483,7 @@ export async function runFreshGateReviewSubagent(
         stderr: 'No bash executor supplied for standalone artifact review.',
       })),
     authorConversationId: options.authorConversationId,
-    maxTurns: 4,
+    maxTurns: options.maxTurns ?? 4,
     signal: options.signal,
     context: options.context,
   });

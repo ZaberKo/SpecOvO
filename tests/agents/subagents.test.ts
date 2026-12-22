@@ -143,6 +143,12 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     expect(observedSystemPrompt).toContain('<available_skills>');
     expect(observedSystemPrompt).toContain('<name>spec-apply</name>');
     expect(observedSystemPrompt).toContain('<name>spec-verify</name>');
+    expect(observedSystemPrompt).toContain('<name>coding-harnesses</name>');
+    // Orchestrator-only spec skills MUST be hidden from Subagent <available_skills>!
+    expect(observedSystemPrompt).not.toContain('<name>spec-grill</name>');
+    expect(observedSystemPrompt).not.toContain('<name>spec-plan</name>');
+    expect(observedSystemPrompt).not.toContain('<name>spec-bootstrap</name>');
+    expect(observedSystemPrompt).not.toContain('<name>spec-sync</name>');
     expect(observedSystemPrompt).toContain('NEVER post Feishu chat or thread messages via `lark-cli im`');
     expect(observedSystemPrompt).toContain('NEVER mutate Project Control Base or Global Config Base');
 
@@ -332,7 +338,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
   it('surfaces coding-time implicit decision, Not verified boundary, and postGate1SpecDeltas as Gate-2 yellow checklist items', async () => {
     const reviewerReport: ReviewerRunReport = {
       sessionId: 'rev-session-1',
-      presetKey: 'codex',
+      harness: 'codex',
       engine: 'codex',
       round: 1,
       passed: true,
@@ -447,7 +453,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
       tasksMarkdown: '- [x] 1.1 Happy path\n- [ ] 1.2 Error path tests\n',
       reviewerReport: {
         sessionId: 'rev-2',
-        presetKey: 'cc',
+        harness: 'claude',
         engine: 'claude',
         round: 3,
         passed: false,
@@ -562,16 +568,28 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
       initialized: true,
       activeChangeSlug: 'fix-csv',
       sandboxStage: 'post_gate_1',
-      coderLaunchHint: 'herdr agent start coder --kind claude --pane <pane_id> -- ...',
-      reviewerLaunchHint: 'herdr agent start reviewer-r<N> --kind codex --pane <pane_id> -- ...',
-      maxReworkRounds: 3,
+      effectiveDevelopment: {
+        coder: {
+          harness: 'pi',
+          model: 'openai-codex/gpt-5',
+          thinkingLevel: 'high',
+          permission: 'auto',
+          args: [],
+        },
+        reviewer: {
+          harness: 'codex',
+          permission: 'auto',
+          args: [],
+        },
+      },
     });
     expect(postGate1Prompt).toContain('Language Policy: Converse with humans in their thread language');
     expect(postGate1Prompt).toContain('Zero-Emoji, Airy Brevity');
     expect(postGate1Prompt).not.toContain('❓');
-    expect(postGate1Prompt).toContain('Never run `herdr` directly inside `Orchestrator` `bash`');
+    expect(postGate1Prompt).toContain('never run `herdr` directly inside `Orchestrator` `bash`');
     expect(postGate1Prompt).toContain('never run `lark-cli docs +create`');
-    expect(postGate1Prompt).toContain('Resolved Coder CLI launch');
+    expect(postGate1Prompt).toContain('Effective Coder harness: `pi / openai-codex/gpt-5 / high (permission=auto)`');
+    expect(postGate1Prompt).toContain('Effective Reviewer harness (fresh blank session): `codex (permission=auto)`');
 
     const postGate2Prompt = buildOrchestratorSystemPrompt({
       projectId: 'proj-alpha',
@@ -580,26 +598,43 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
       initialized: true,
       activeChangeSlug: 'fix-csv',
       sandboxStage: 'post_gate_2_sync',
-      coderLaunchHint: 'herdr agent start coder --kind claude --pane <pane_id> -- ...',
-      reviewerLaunchHint: 'herdr agent start reviewer-r<N> --kind codex --pane <pane_id> -- ...',
-      maxReworkRounds: 3,
+      effectiveDevelopment: {
+        coder: { harness: 'claude', permission: 'auto', args: [] },
+        reviewer: { harness: 'codex', permission: 'auto', args: [] },
+      },
     });
-    // `post_gate_2_sync` runs `spec-sync`, so Coder/Reviewer launch hints are omitted to prevent distraction.
-    expect(postGate2Prompt).not.toContain('Resolved Coder CLI launch');
+    // `post_gate_2_sync` runs `spec-sync`, so Coder/Reviewer summaries are omitted to prevent distraction.
+    expect(postGate2Prompt).not.toContain('Effective Coder harness');
 
     const subPrompt = buildGenericSubagentSystemPrompt({
       projectId: 'proj-alpha',
       mode: 'async',
       readOnly: false,
+      effectiveDevelopment: {
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          permission: 'auto',
+          args: ['--permission-mode', 'acceptEdits'],
+        },
+        reviewer: {
+          harness: 'codex',
+          permission: 'auto',
+          args: [],
+        },
+      },
     });
     expect(subPrompt).toContain('never execute `Orchestrator`-only skills');
     expect(subPrompt).toContain('NEVER run `lark-cli docs +create`');
+    expect(subPrompt).toContain('coding-harnesses');
+    expect(subPrompt).toContain('"--permission-mode"');
+    expect(subPrompt).toContain('"acceptEdits"');
 
     const worktreeRoot = path.join(tempDir, 'projects', 'proj-alpha', 'worktrees', 'fix-csv');
     const codeWt = path.join(worktreeRoot, 'code');
     const specWt = path.join(worktreeRoot, 'spec');
     const artifactsDir = path.join(worktreeRoot, 'artifacts');
-    const cliSkillsDir = path.join(tempDir, 'skills', 'cli');
+    const devSkillsDir = path.join(tempDir, 'skills', 'development');
     await fs.mkdir(codeWt, { recursive: true });
     await fs.mkdir(specWt, { recursive: true });
     const herdrCtrl = new TaskHerdrSessionController({
@@ -621,12 +656,12 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
       codeWorktreePath: codeWt,
       specWorktreePath: specWt,
       artifactsDirPath: artifactsDir,
-      skillsDirPath: cliSkillsDir,
+      skillsDirPath: devSkillsDir,
     });
     expect(herdrCtrl.getClientEnv()).toMatchObject({
       SPECOVO_ACTIVE_SPEC_ROOT: specWt,
       SPECOVO_PROOF_ARTIFACTS_DIR: artifactsDir,
-      SPECOVO_SKILLS_DIR: cliSkillsDir,
+      SPECOVO_SKILLS_DIR: devSkillsDir,
     });
 
     const revPrompt = buildBatchRevisionPrompt({
@@ -634,13 +669,10 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
         id: 'proj-alpha',
         repoPath: tempDir,
         baseBranch: 'main',
-        appId: 'cli_a',
-        appSecretEnvVar: 'SEC_A',
         chatId: 'oc_1',
         maintainers: ['ou_m1'],
         members: [],
         initialized: true,
-        defaults: { coder: 'cc', reviewer: 'codex' },
       },
       task: {
         slug: 'fix-csv',
