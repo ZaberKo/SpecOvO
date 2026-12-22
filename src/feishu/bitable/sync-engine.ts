@@ -2,29 +2,31 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { Value } from "typebox/value";
-import type { SpecovoStore } from "../../storage/index.js";
+import {
+  assertGlobalBaselineConfig,
+  resolveEffectiveConfigFromLayers,
+  type SpecovoStore,
+} from "../../storage/index.js";
 import {
   SyncFingerprintRegistry,
   computeRecordFieldsHash,
   computeTableRowsHash,
 } from "./fingerprint.js";
 import {
-  BitableGlobalConfigSchema,
+  BitableConfigSchema,
+  BitableFeishuConfigSchema,
   BitableProjectConfigSchema,
   BitableTaskStateSchema,
   CHANGES_FLOW_FIELDS,
   CHANGES_FLOW_TABLE_NAME,
-  PROJECT_CONFIG_TABLE_NAME,
   RISK_TIER_LABELS,
-  applyRowToProjectConfig,
+  configToRoleRows,
   diffChangedFieldNames,
   evaluateChangesFlowRowEdit,
   formatTypeboxErrors,
-  globalConfigToRows,
-  projectConfigToRow,
   readCellString,
   resolveActiveGateKey,
-  rowsToGlobalConfig,
+  roleRowsToConfig,
   taskStateToRow,
 } from "./mappers.js";
 import {
@@ -36,8 +38,9 @@ import { BitableProvisioner } from "./provisioner.js";
 import { normalizeBitableStore } from "./store-adapter.js";
 import type {
   BitableApiClient,
+  BitableConfig,
+  BitableFeishuConfig,
   BitableGateKey,
-  BitableGlobalConfig,
   BitableInboundEvent,
   BitableInboundEventAction,
   BitableNotification,
@@ -71,6 +74,7 @@ function isTemporaryOrHiddenFilename(filename: string): boolean {
   const base = path.basename(filename);
   return (
     base.startsWith(".") ||
+    base === "auth.json" ||
     base.endsWith(".tmp") ||
     base.endsWith("~") ||
     base.includes(".tmp-")
@@ -95,13 +99,25 @@ function assertInsideDirectoryBoundary(rootDir: string, candidatePath: string): 
   return resolvedCandidate;
 }
 
+function computeRolesSignature(roles: {
+  readonly maintainers: readonly string[];
+  readonly members: readonly string[];
+}): string {
+  const maint = [...new Set(roles.maintainers.map((id) => id.trim()))].sort().join(",");
+  const mem = [...new Set(roles.members.map((id) => id.trim()))].sort().join(",");
+  return `${maint}|${mem}`;
+}
+
 /**
- * Owns Task 6.2: Deterministic TypeScript bidirectional `.jsonc` <-> Feishu Base
- * synchronization engine with zero LLM involvement:
- * - Startup reconciliation & debounced `fs.watch` across Tier 1, Tier 2, and Tier 3 `.jsonc` files
- * - Automatic propagation of Tier-1 `agents` preset keys into all project `Coder`/`Reviewer` dropdowns
+ * Deterministic TypeScript bidirectional `.jsonc` <-> Feishu Base synchronization engine
+ * with zero LLM involvement:
+ * - Startup reconciliation & debounced `fs.watch` across `feishu.jsonc`, `config.jsonc`,
+ *   `projects/<id>/config.jsonc`, `projects/<id>/project.jsonc`, and `projects/<id>/state/*.jsonc`
+ *   (keeping `.env` and `auth.json` completely invisible to Feishu)
+ * - Symmetric 4-pinned-row role config sync (`orchestrator`, `subagent`, `coder`, `reviewer`)
+ *   for both `SpecOvO Global Config` and per-project `Project Config Table` (blank cells inherit global)
+ * - Compact per-task `Coder` / `Reviewer` override sync (`Changes Flow Table` <-> `state/<slug>.jsonc`)
  * - Dual-Lock Layer-2 backend TypeScript operator ID verification + immediate unauthorized cell reversion
- * - Pinned row 1 (`orchestrator`) protection in `SpecOvO Global Config`
  * - Anti-rubber-stamp mandatory non-empty confirmation remark guard for `🟡` and `🔴` Bitable approvals
  * - Content-hash & revision fingerprinting suppressing outbound-to-inbound and inbound-to-outbound echo loops
  * - Bidirectional DM-card <-> `Changes Flow Table` approval sync and `Maintainer`-only paired `git revert`
@@ -117,11 +133,11 @@ export class BitableSyncEngine {
   private readonly onWatchError?: (error: Error, filePath: string) => void;
 
   private readonly taskRecordIds = new Map<string, string>();
-  private readonly projectConfigRecordIds = new Map<string, string>();
+  private readonly projectConfigRecordIds = new Map<string, Set<string>>();
   private readonly inFlightCreateHashes = new Set<string>();
 
-  private lastPropagatedAgentKeysSignature = "";
   private lastGlobalAdminsSignature = "";
+  private readonly lastProjectRolesSignatures = new Map<string, string>();
 
   private readonly watchers = new Map<string, fs.FSWatcher>();
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
@@ -145,12 +161,20 @@ export class BitableSyncEngine {
     this.onWatchError = options.onWatchError;
   }
 
+  private static localFeishuTargetKey(): string {
+    return "global:feishu";
+  }
+
   private static localGlobalTargetKey(): string {
     return "global:config";
   }
 
-  private static localProjectTargetKey(projectId: string): string {
-    return `project:${projectId}:config`;
+  private static localProjectOverrideTargetKey(projectId: string): string {
+    return `project:${projectId}:override-config`;
+  }
+
+  private static localProjectBindingTargetKey(projectId: string): string {
+    return `project:${projectId}:binding`;
   }
 
   private static localTaskTargetKey(projectId: string, slug: string): string {
@@ -197,10 +221,31 @@ export class BitableSyncEngine {
   public async reconcileAll(): Promise<void> {
     await this.enqueue(async () => {
       await this.provisioner.ensureAllBases();
+
+      const feishuConfig = await this.store.readFeishuConfig();
+      this.fingerprints.recordLocalStateHash(
+        BitableSyncEngine.localFeishuTargetKey(),
+        feishuConfig,
+      );
+      this.lastGlobalAdminsSignature = [...new Set(feishuConfig.globalAdmins.map((a) => a.trim()))]
+        .sort()
+        .join("\0");
+
       await this.pushGlobalConfigInternal();
+
       const projectIds = await this.store.listProjectIds();
       for (const projectId of projectIds) {
-        await this.pushProjectInternal(projectId);
+        const projectBindingCfg = await this.store.readProjectConfig(projectId);
+        this.fingerprints.recordLocalStateHash(
+          BitableSyncEngine.localProjectBindingTargetKey(projectId),
+          projectBindingCfg,
+        );
+        this.lastProjectRolesSignatures.set(
+          projectId,
+          computeRolesSignature(projectBindingCfg),
+        );
+
+        await this.pushProjectOverrideConfigInternal(projectId);
         const taskSlugs = await this.store.listTaskSlugs(projectId);
         await this.reconcileProjectTasksInternal(projectId, taskSlugs);
       }
@@ -215,7 +260,7 @@ export class BitableSyncEngine {
 
   public async syncProjectConfigOutbound(projectId: string): Promise<void> {
     await this.enqueue(async () => {
-      await this.pushProjectInternal(projectId);
+      await this.pushProjectOverrideConfigInternal(projectId);
     });
   }
 
@@ -227,6 +272,7 @@ export class BitableSyncEngine {
 
   /**
    * Refreshes Dual-Lock Layer-1 Feishu Base permissions when Feishu group role events fire.
+   * Mutates ONLY `projects/<id>/project.jsonc`, leaving `projects/<id>/config.jsonc` untouched.
    */
   public async handleGroupRoleChanged(
     projectId: string,
@@ -237,13 +283,15 @@ export class BitableSyncEngine {
         projectId,
         updatedRoles,
       );
-      if (updatedRoles) {
-        const updatedProject = await this.store.readProjectConfig(projectId);
-        this.fingerprints.recordLocalStateHash(
-          BitableSyncEngine.localProjectTargetKey(projectId),
-          updatedProject,
-        );
-      }
+      const updatedProject = await this.store.readProjectConfig(projectId);
+      this.fingerprints.recordLocalStateHash(
+        BitableSyncEngine.localProjectBindingTargetKey(projectId),
+        updatedProject,
+      );
+      this.lastProjectRolesSignatures.set(
+        projectId,
+        computeRolesSignature(updatedProject),
+      );
     });
   }
 
@@ -449,7 +497,7 @@ export class BitableSyncEngine {
         ? globalBinding.globalAgentConfigTableId
         : undefined;
     }
-    if (this.projectConfigRecordIds.get(projectBinding.projectId) === recordId) {
+    if (this.projectConfigRecordIds.get(projectBinding.projectId)?.has(recordId)) {
       return projectBinding.projectConfigTableId;
     }
     for (const [key, trackedId] of this.taskRecordIds.entries()) {
@@ -600,7 +648,7 @@ export class BitableSyncEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Debounced `fs.watch` Lifecycle
+  // Debounced `fs.watch` Lifecycle (`.env` & `auth.json` strictly ignored)
   // ---------------------------------------------------------------------------
 
   public startWatching(): void {
@@ -645,7 +693,11 @@ export class BitableSyncEngine {
       if (isTemporaryOrHiddenFilename(name)) {
         return;
       }
-      if (name === "config.jsonc") {
+      if (name === "feishu.jsonc") {
+        this.scheduleDebouncedFileSync(path.join(homeDir, "feishu.jsonc"), () =>
+          this.handleWatchedFeishuConfigChange(),
+        );
+      } else if (name === "config.jsonc") {
         this.scheduleDebouncedFileSync(path.join(homeDir, "config.jsonc"), () =>
           this.handleWatchedGlobalConfigChange(),
         );
@@ -683,10 +735,18 @@ export class BitableSyncEngine {
       );
       if (fs.existsSync(projectDir)) {
         this.attachSingleProjectWatchers(homeDir, projectId, projectDir);
-        this.scheduleDebouncedFileSync(
-          path.join(projectDir, "project.jsonc"),
-          () => this.handleWatchedProjectConfigChange(projectId),
-        );
+        const projectFile = path.join(projectDir, "project.jsonc");
+        if (fs.existsSync(projectFile)) {
+          this.scheduleDebouncedFileSync(projectFile, () =>
+            this.handleWatchedProjectBindingChange(projectId),
+          );
+        }
+        const overrideFile = path.join(projectDir, "config.jsonc");
+        if (fs.existsSync(overrideFile)) {
+          this.scheduleDebouncedFileSync(overrideFile, () =>
+            this.handleWatchedProjectOverrideConfigChange(projectId),
+          );
+        }
       }
     });
 
@@ -720,23 +780,29 @@ export class BitableSyncEngine {
       if (isTemporaryOrHiddenFilename(name)) {
         return;
       }
-      if (name === "project.jsonc") {
+      if (name === "config.jsonc") {
+        this.scheduleDebouncedFileSync(
+          path.join(projectDir, "config.jsonc"),
+          () => this.handleWatchedProjectOverrideConfigChange(projectId),
+        );
+      } else if (name === "project.jsonc") {
         this.scheduleDebouncedFileSync(
           path.join(projectDir, "project.jsonc"),
-          () => this.handleWatchedProjectConfigChange(projectId),
+          () => this.handleWatchedProjectBindingChange(projectId),
         );
       } else if (name === "state") {
-        this.attachProjectTasksWatcher(homeDir, projectId, projectDir);
+        this.attachProjectTasksWatcher(homeDir, projectId, projectDir, true);
       }
     });
 
-    this.attachProjectTasksWatcher(homeDir, projectId, projectDir);
+    this.attachProjectTasksWatcher(homeDir, projectId, projectDir, false);
   }
 
   private attachProjectTasksWatcher(
     homeDir: string,
     projectId: string,
     projectDir: string,
+    scheduleExisting: boolean,
   ): void {
     if (!this.watching) {
       return;
@@ -748,6 +814,8 @@ export class BitableSyncEngine {
     if (!fs.existsSync(stateDir)) {
       return;
     }
+
+    const hadWatcher = this.watchers.has(path.resolve(stateDir));
 
     this.ensureWatcher(stateDir, (_eventType, filename) => {
       if (!filename) {
@@ -769,6 +837,25 @@ export class BitableSyncEngine {
         this.handleWatchedTaskFileChange(projectId, slug, taskFilePath),
       );
     });
+
+    if (scheduleExisting && !hadWatcher) {
+      for (const entry of fs.readdirSync(stateDir, { withFileTypes: true })) {
+        if (!entry.isFile() || isTemporaryOrHiddenFilename(entry.name) || !entry.name.endsWith(".jsonc")) {
+          continue;
+        }
+        const slug = entry.name.slice(0, -".jsonc".length);
+        if (!SAFE_SEGMENT_REGEX.test(slug)) {
+          continue;
+        }
+        const taskFilePath = assertInsideDirectoryBoundary(
+          stateDir,
+          path.join(stateDir, entry.name),
+        );
+        this.scheduleDebouncedFileSync(taskFilePath, () =>
+          this.handleWatchedTaskFileChange(projectId, slug, taskFilePath),
+        );
+      }
+    }
   }
 
   private ensureWatcher(
@@ -826,6 +913,42 @@ export class BitableSyncEngine {
     this.debounceTimers.set(filePath, timer);
   }
 
+  private async handleWatchedFeishuConfigChange(): Promise<void> {
+    const feishuPath = assertInsideDirectoryBoundary(
+      this.store.specovoHome,
+      path.join(this.store.specovoHome, "feishu.jsonc"),
+    );
+    if (!fs.existsSync(feishuPath)) {
+      return;
+    }
+    const feishuConfig: BitableFeishuConfig = await this.store.readFeishuConfig();
+    if (!Value.Check(BitableFeishuConfigSchema, feishuConfig)) {
+      throw new Error(
+        `Local feishu.jsonc failed typebox validation: ${formatTypeboxErrors(BitableFeishuConfigSchema, feishuConfig)}`,
+      );
+    }
+    if (
+      this.fingerprints.matchesLocalStateHash(
+        BitableSyncEngine.localFeishuTargetKey(),
+        feishuConfig,
+      )
+    ) {
+      return;
+    }
+    this.fingerprints.recordLocalStateHash(
+      BitableSyncEngine.localFeishuTargetKey(),
+      feishuConfig,
+    );
+
+    const adminsSig = [...new Set(feishuConfig.globalAdmins.map((a) => a.trim()))]
+      .sort()
+      .join("\0");
+    if (this.lastGlobalAdminsSignature !== adminsSig) {
+      this.lastGlobalAdminsSignature = adminsSig;
+      await this.provisioner.refreshGlobalBasePermissions();
+    }
+  }
+
   private async handleWatchedGlobalConfigChange(): Promise<void> {
     const configPath = assertInsideDirectoryBoundary(
       this.store.specovoHome,
@@ -846,7 +969,7 @@ export class BitableSyncEngine {
     await this.pushGlobalConfigInternal(config);
   }
 
-  private async handleWatchedProjectConfigChange(projectId: string): Promise<void> {
+  private async handleWatchedProjectOverrideConfigChange(projectId: string): Promise<void> {
     const projectFile = assertInsideDirectoryBoundary(
       this.store.specovoHome,
       path.join(this.store.specovoHome, "projects", projectId, "project.jsonc"),
@@ -854,16 +977,67 @@ export class BitableSyncEngine {
     if (!fs.existsSync(projectFile)) {
       return;
     }
-    const project = await this.store.readProjectConfig(projectId);
+    const overrideConfig = await this.store.readProjectOverrideConfig(projectId);
+    const hashTarget = overrideConfig ?? null;
     if (
       this.fingerprints.matchesLocalStateHash(
-        BitableSyncEngine.localProjectTargetKey(projectId),
+        BitableSyncEngine.localProjectOverrideTargetKey(projectId),
+        hashTarget,
+      )
+    ) {
+      return;
+    }
+    await this.pushProjectOverrideConfigInternal(projectId, overrideConfig);
+  }
+
+  private async handleWatchedProjectBindingChange(projectId: string): Promise<void> {
+    const projectFile = assertInsideDirectoryBoundary(
+      this.store.specovoHome,
+      path.join(this.store.specovoHome, "projects", projectId, "project.jsonc"),
+    );
+    if (!fs.existsSync(projectFile)) {
+      return;
+    }
+    const project: BitableProjectConfig = await this.store.readProjectConfig(projectId);
+    if (!Value.Check(BitableProjectConfigSchema, project)) {
+      throw new Error(
+        `Local projects/${projectId}/project.jsonc failed typebox validation: ${formatTypeboxErrors(BitableProjectConfigSchema, project)}`,
+      );
+    }
+    if (
+      this.fingerprints.matchesLocalStateHash(
+        BitableSyncEngine.localProjectBindingTargetKey(projectId),
         project,
       )
     ) {
       return;
     }
-    await this.pushProjectInternal(projectId, project);
+    this.fingerprints.recordLocalStateHash(
+      BitableSyncEngine.localProjectBindingTargetKey(projectId),
+      project,
+    );
+
+    const existingBinding = this.provisioner.getProjectBinding(projectId);
+    const nextRolesSig = computeRolesSignature(project);
+
+    if (!existingBinding) {
+      await this.provisioner.ensureProjectControlBase(projectId);
+      const persistedAfterEnsure = await this.store.readProjectConfig(projectId);
+      this.fingerprints.recordLocalStateHash(
+        BitableSyncEngine.localProjectBindingTargetKey(projectId),
+        persistedAfterEnsure,
+      );
+      this.lastProjectRolesSignatures.set(projectId, nextRolesSig);
+      await this.pushProjectOverrideConfigInternal(projectId);
+      const taskSlugs = await this.store.listTaskSlugs(projectId);
+      await this.reconcileProjectTasksInternal(projectId, taskSlugs);
+      return;
+    }
+
+    if (this.lastProjectRolesSignatures.get(projectId) !== nextRolesSig) {
+      this.lastProjectRolesSignatures.set(projectId, nextRolesSig);
+      await this.provisioner.refreshProjectPermissionsOnRoleChange(projectId);
+    }
   }
 
   private async handleWatchedTaskFileChange(
@@ -893,8 +1067,8 @@ export class BitableSyncEngine {
   // ---------------------------------------------------------------------------
 
   private async writeGlobalAndRecordLocalHash(
-    config: BitableGlobalConfig,
-  ): Promise<BitableGlobalConfig> {
+    config: BitableConfig,
+  ): Promise<BitableConfig> {
     const key = BitableSyncEngine.localGlobalTargetKey();
     this.fingerprints.recordLocalStateHash(key, config);
     await this.store.writeGlobalConfig(config);
@@ -903,16 +1077,17 @@ export class BitableSyncEngine {
     return persisted;
   }
 
-  private async writeProjectAndRecordLocalHash(
+  private async writeProjectOverrideAndRecordLocalHash(
     projectId: string,
-    project: BitableProjectConfig,
-  ): Promise<BitableProjectConfig> {
-    const key = BitableSyncEngine.localProjectTargetKey(projectId);
-    this.fingerprints.recordLocalStateHash(key, project);
-    await this.store.writeProjectConfig(projectId, project);
-    const persisted = await this.store.readProjectConfig(projectId);
-    this.fingerprints.recordLocalStateHash(key, persisted);
-    return persisted;
+    config: BitableConfig,
+  ): Promise<BitableConfig> {
+    const key = BitableSyncEngine.localProjectOverrideTargetKey(projectId);
+    this.fingerprints.recordLocalStateHash(key, config);
+    await this.store.writeProjectOverrideConfig(projectId, config);
+    const persisted = await this.store.readProjectOverrideConfig(projectId);
+    const resolved = persisted ?? config;
+    this.fingerprints.recordLocalStateHash(key, persisted ?? null);
+    return resolved;
   }
 
   private async writeTaskAndRecordLocalHash(
@@ -978,22 +1153,30 @@ export class BitableSyncEngine {
   }
 
   private async pushGlobalConfigInternal(
-    preloaded?: BitableGlobalConfig,
+    preloaded?: BitableConfig,
   ): Promise<void> {
     let binding = this.provisioner.getGlobalBinding();
     if (!binding) {
       binding = await this.provisioner.ensureGlobalConfigBase();
-      preloaded = undefined;
+      const feishuConfig = await this.store.readFeishuConfig();
+      this.fingerprints.recordLocalStateHash(
+        BitableSyncEngine.localFeishuTargetKey(),
+        feishuConfig,
+      );
+      this.lastGlobalAdminsSignature = [...new Set(feishuConfig.globalAdmins.map((a) => a.trim()))]
+        .sort()
+        .join("\0");
     }
 
     const config = preloaded ?? (await this.store.readGlobalConfig());
-    if (!Value.Check(BitableGlobalConfigSchema, config)) {
+    if (!Value.Check(BitableConfigSchema, config)) {
       throw new Error(
-        `Local config.jsonc failed typebox validation: ${formatTypeboxErrors(BitableGlobalConfigSchema, config)}`,
+        `Local config.jsonc failed typebox validation: ${formatTypeboxErrors(BitableConfigSchema, config)}`,
       );
     }
+    assertGlobalBaselineConfig(config);
 
-    const desiredRows = globalConfigToRows(config);
+    const desiredRows = configToRoleRows(config);
     await this.reconcileOrderedTableRows(
       binding.appToken,
       binding.globalAgentConfigTableId,
@@ -1004,28 +1187,16 @@ export class BitableSyncEngine {
       BitableSyncEngine.localGlobalTargetKey(),
       config,
     );
-
-    const adminsSig = [...config.globalAdmins].sort().join("\0");
-    if (this.lastGlobalAdminsSignature !== adminsSig) {
-      this.lastGlobalAdminsSignature = adminsSig;
-      await this.provisioner.refreshGlobalBasePermissions();
-    }
-
-    const agentKeys = Object.keys(config.agents);
-    const agentKeysSig = agentKeys.join("\0");
-    if (this.lastPropagatedAgentKeysSignature !== agentKeysSig) {
-      this.lastPropagatedAgentKeysSignature = agentKeysSig;
-      await this.provisioner.propagateAgentPresetDropdowns(agentKeys);
-    }
   }
 
   private async reconcileOrderedTableRows(
     appToken: string,
     tableId: string,
     desiredRows: readonly BitableRecordFields[],
-  ): Promise<void> {
+  ): Promise<string[]> {
     const existingRecords = await this.api.listRecords(appToken, tableId);
     const sharedCount = Math.min(existingRecords.length, desiredRows.length);
+    const activeRecordIds: string[] = [];
 
     for (let idx = 0; idx < sharedCount; idx += 1) {
       const existing = existingRecords[idx]!;
@@ -1034,12 +1205,13 @@ export class BitableSyncEngine {
         computeRecordFieldsHash(existing.fields) !==
         computeRecordFieldsHash(desired)
       ) {
-        await this.updateRecordTracked(
+        const updated = await this.updateRecordTracked(
           appToken,
           tableId,
           existing.recordId,
           desired,
         );
+        activeRecordIds.push(updated.recordId);
       } else {
         this.fingerprints.recordRemotePush(
           appToken,
@@ -1048,11 +1220,17 @@ export class BitableSyncEngine {
           desired,
           existing.revision,
         );
+        activeRecordIds.push(existing.recordId);
       }
     }
 
     for (let idx = sharedCount; idx < desiredRows.length; idx += 1) {
-      await this.createRecordTracked(appToken, tableId, desiredRows[idx]!);
+      const created = await this.createRecordTracked(
+        appToken,
+        tableId,
+        desiredRows[idx]!,
+      );
+      activeRecordIds.push(created.recordId);
     }
 
     for (let idx = existingRecords.length - 1; idx >= desiredRows.length; idx -= 1) {
@@ -1062,90 +1240,58 @@ export class BitableSyncEngine {
     }
 
     this.fingerprints.recordRemoteTableSnapshot(appToken, tableId, desiredRows);
+    return activeRecordIds;
   }
 
-  private async pushProjectInternal(
+  private async pushProjectOverrideConfigInternal(
     projectId: string,
-    preloaded?: BitableProjectConfig,
+    preloaded?: BitableConfig | null,
   ): Promise<void> {
     let binding = this.provisioner.getProjectBinding(projectId);
     if (!binding) {
       binding = await this.provisioner.ensureProjectControlBase(projectId);
-      preloaded = undefined;
+      const persistedBinding = await this.store.readProjectConfig(projectId);
+      this.fingerprints.recordLocalStateHash(
+        BitableSyncEngine.localProjectBindingTargetKey(projectId),
+        persistedBinding,
+      );
+      this.lastProjectRolesSignatures.set(
+        projectId,
+        computeRolesSignature(persistedBinding),
+      );
     }
 
     const globalConfig = await this.store.readGlobalConfig();
-    const project = preloaded ?? (await this.store.readProjectConfig(projectId));
-    if (!Value.Check(BitableProjectConfigSchema, project)) {
-      throw new Error(
-        `Local projects/${projectId}/project.jsonc failed typebox validation: ${formatTypeboxErrors(BitableProjectConfigSchema, project)}`,
-      );
-    }
-    const allowedAgents = new Set(Object.keys(globalConfig.agents));
-    if (!allowedAgents.has(project.defaults.coder)) {
-      throw new Error(
-        `Project "${projectId}" defaults.coder references unknown preset "${project.defaults.coder}"`,
-      );
-    }
-    if (!allowedAgents.has(project.defaults.reviewer)) {
-      throw new Error(
-        `Project "${projectId}" defaults.reviewer references unknown preset "${project.defaults.reviewer}"`,
-      );
+    const overrideConfig =
+      preloaded === null
+        ? undefined
+        : preloaded !== undefined
+          ? preloaded
+          : await this.store.readProjectOverrideConfig(projectId);
+
+    if (overrideConfig !== undefined) {
+      if (!Value.Check(BitableConfigSchema, overrideConfig)) {
+        throw new Error(
+          `Local projects/${projectId}/config.jsonc failed typebox validation: ${formatTypeboxErrors(BitableConfigSchema, overrideConfig)}`,
+        );
+      }
+      resolveEffectiveConfigFromLayers({
+        globalConfig,
+        projectOverrideConfig: overrideConfig,
+      });
     }
 
-    const desiredRow = projectConfigToRow(project);
-    const existingRecords = await this.api.listRecords(
+    const desiredRows = configToRoleRows(overrideConfig);
+    const recordIds = await this.reconcileOrderedTableRows(
       binding.appToken,
       binding.projectConfigTableId,
+      desiredRows,
     );
-
-    if (existingRecords.length === 0) {
-      const created = await this.createRecordTracked(
-        binding.appToken,
-        binding.projectConfigTableId,
-        desiredRow,
-      );
-      this.projectConfigRecordIds.set(projectId, created.recordId);
-    } else {
-      const primary = existingRecords[0]!;
-      this.projectConfigRecordIds.set(projectId, primary.recordId);
-      if (
-        computeRecordFieldsHash(primary.fields) !==
-        computeRecordFieldsHash(desiredRow)
-      ) {
-        await this.updateRecordTracked(
-          binding.appToken,
-          binding.projectConfigTableId,
-          primary.recordId,
-          desiredRow,
-        );
-      } else {
-        this.fingerprints.recordRemotePush(
-          binding.appToken,
-          binding.projectConfigTableId,
-          primary.recordId,
-          desiredRow,
-          primary.revision,
-        );
-      }
-      for (let idx = 1; idx < existingRecords.length; idx += 1) {
-        const extra = existingRecords[idx]!;
-        this.fingerprints.clearRemoteRecord(
-          binding.appToken,
-          binding.projectConfigTableId,
-          extra.recordId,
-        );
-        await this.api.deleteRecord(
-          binding.appToken,
-          binding.projectConfigTableId,
-          extra.recordId,
-        );
-      }
-    }
+    this.projectConfigRecordIds.set(projectId, new Set(recordIds));
 
     this.fingerprints.recordLocalStateHash(
-      BitableSyncEngine.localProjectTargetKey(projectId),
-      project,
+      BitableSyncEngine.localProjectOverrideTargetKey(projectId),
+      overrideConfig ?? null,
     );
   }
 
@@ -1249,16 +1395,10 @@ export class BitableSyncEngine {
     task: BitableTaskState,
     existingBySlug: ReadonlyMap<string, BitableRecord>,
   ): Promise<void> {
-    const globalConfig = await this.store.readGlobalConfig();
-    const allowedAgents = new Set(Object.keys(globalConfig.agents));
-    if (task.coder !== undefined && !allowedAgents.has(task.coder)) {
+    const taskSlug = task.slug;
+    if (!Value.Check(BitableTaskStateSchema, task)) {
       throw new Error(
-        `Task "${task.slug}" coder override references unknown preset "${task.coder}"`,
-      );
-    }
-    if (task.reviewer !== undefined && !allowedAgents.has(task.reviewer)) {
-      throw new Error(
-        `Task "${task.slug}" reviewer override references unknown preset "${task.reviewer}"`,
+        `Local state/${taskSlug}.jsonc failed typebox validation: ${formatTypeboxErrors(BitableTaskStateSchema, task)}`,
       );
     }
 
@@ -1317,15 +1457,16 @@ export class BitableSyncEngine {
     appToken: string,
     tableId: string,
   ): Promise<InboundEventResult> {
+    const feishuConfig = await this.store.readFeishuConfig();
     const currentGlobal = await this.store.readGlobalConfig();
 
-    // 1. Dual-Lock Layer 2: Verify `operatorId` is in `config.jsonc` `globalAdmins`
-    const opCheck = verifyGlobalBaseOperator(event.operatorId, currentGlobal);
+    // 1. Dual-Lock Layer 2: Verify `operatorId` is in `feishu.jsonc` `globalAdmins`
+    const opCheck = verifyGlobalBaseOperator(event.operatorId, feishuConfig);
     if (!opCheck.allowed) {
       await this.reconcileOrderedTableRows(
         appToken,
         tableId,
-        globalConfigToRows(currentGlobal),
+        configToRoleRows(currentGlobal),
       );
       await this.notify({
         recipientId: event.operatorId || "unknown",
@@ -1353,19 +1494,22 @@ export class BitableSyncEngine {
       };
     }
 
-    // 3. Parse & validate rows (including pinned row 1 `orchestrator` guard + `typebox`)
-    const parsed = rowsToGlobalConfig(effectiveRows, currentGlobal);
+    // 3. Parse & validate 4 pinned role rows against `ConfigSchema` + `assertGlobalBaselineConfig`
+    const parsed = roleRowsToConfig(effectiveRows, {
+      isGlobal: true,
+      baseConfig: currentGlobal,
+    });
     if (!parsed.ok) {
       await this.reconcileOrderedTableRows(
         appToken,
         tableId,
-        globalConfigToRows(currentGlobal),
+        configToRoleRows(currentGlobal),
       );
       if (parsed.kind === "pinned_row_violation") {
         await this.notify({
           recipientId: event.operatorId,
           kind: "pinned_row_protected",
-          title: "Pinned Orchestrator Row Restored",
+          title: "Pinned Global Config Rows Restored",
           message: parsed.error,
         });
         return {
@@ -1376,7 +1520,7 @@ export class BitableSyncEngine {
       await this.notify({
         recipientId: event.operatorId,
         kind: "validation_error",
-        title: "Invalid Global Agent Config Reverted",
+        title: "Invalid Global Config Reverted",
         message: parsed.error,
       });
       return {
@@ -1385,36 +1529,43 @@ export class BitableSyncEngine {
       };
     }
 
-    // 4. Verify referential integrity if any presets were removed
-    if (parsed.removedPresets.length > 0) {
-      const danglingRefError = await this.checkDanglingPresetReferences(
-        new Set(Object.keys(parsed.config.agents)),
-      );
-      if (danglingRefError) {
-        await this.reconcileOrderedTableRows(
-          appToken,
-          tableId,
-          globalConfigToRows(currentGlobal),
-        );
-        await this.notify({
-          recipientId: event.operatorId,
-          kind: "validation_error",
-          title: "Cannot Delete Referenced Agent Preset",
-          message: danglingRefError,
-        });
-        return {
-          status: "rejected_validation",
-          reason: danglingRefError,
-        };
+    // 4. Cross-check against existing per-project overrides so global provider edits cannot break a project
+    const projectIds = await this.store.listProjectIds();
+    for (const projectId of projectIds) {
+      const projectOverride = await this.store.readProjectOverrideConfig(projectId);
+      if (projectOverride) {
+        try {
+          resolveEffectiveConfigFromLayers({
+            globalConfig: parsed.config,
+            projectOverrideConfig: projectOverride,
+          });
+        } catch (err) {
+          const reason = `Global config change conflicts with projects/${projectId}/config.jsonc: ${err instanceof Error ? err.message : String(err)}`;
+          await this.reconcileOrderedTableRows(
+            appToken,
+            tableId,
+            configToRoleRows(currentGlobal),
+          );
+          await this.notify({
+            recipientId: event.operatorId,
+            kind: "validation_error",
+            title: "Incompatible Global Config Change Reverted",
+            message: reason,
+          });
+          return {
+            status: "rejected_validation",
+            reason,
+          };
+        }
       }
     }
 
-    // 5. Persist atomically to `config.jsonc` with inbound->outbound hash pre-recording
+    // 5. Persist atomically to `config.jsonc` (leaving `feishu.jsonc` untouched)
     const persistedGlobal = await this.writeGlobalAndRecordLocalHash(
       parsed.config,
     );
 
-    const canonicalRows = globalConfigToRows(persistedGlobal);
+    const canonicalRows = configToRoleRows(persistedGlobal);
     if (computeTableRowsHash(effectiveRows) !== computeTableRowsHash(canonicalRows)) {
       await this.reconcileOrderedTableRows(appToken, tableId, canonicalRows);
     } else {
@@ -1431,14 +1582,6 @@ export class BitableSyncEngine {
       this.fingerprints.recordRemoteTableSnapshot(appToken, tableId, canonicalRows);
     }
 
-    // 6. Refresh `Coder` and `Reviewer` dropdown options across every project Base
-    const nextAgentKeys = Object.keys(persistedGlobal.agents);
-    const nextAgentSig = nextAgentKeys.join("\0");
-    if (this.lastPropagatedAgentKeysSignature !== nextAgentSig) {
-      this.lastPropagatedAgentKeysSignature = nextAgentSig;
-      await this.provisioner.propagateAgentPresetDropdowns(nextAgentKeys);
-    }
-
     await this.callbacks.onGlobalConfigUpdated?.(persistedGlobal);
     return { status: "applied" };
   }
@@ -1448,11 +1591,15 @@ export class BitableSyncEngine {
     binding: ProjectBaseBinding,
   ): Promise<InboundEventResult> {
     const currentProject = await this.store.readProjectConfig(binding.projectId);
+    const currentOverride = await this.store.readProjectOverrideConfig(binding.projectId);
 
     // 1. Dual-Lock Layer 2: Only Project Maintainers may edit `Project Config Table`
     const opCheck = verifyProjectConfigOperator(event.operatorId, currentProject);
     if (!opCheck.allowed) {
-      await this.pushProjectInternal(binding.projectId, currentProject);
+      await this.pushProjectOverrideConfigInternal(
+        binding.projectId,
+        currentOverride ?? null,
+      );
       await this.notify({
         recipientId: event.operatorId || "unknown",
         kind: "permission_denied",
@@ -1466,61 +1613,112 @@ export class BitableSyncEngine {
       };
     }
 
-    if (event.action === "record_created" || event.action === "record_deleted") {
-      const reason = `${PROJECT_CONFIG_TABLE_NAME} has a fixed 1:1 row for project "${binding.projectId}"; row creation and deletion are prohibited`;
-      await this.pushProjectInternal(binding.projectId, currentProject);
-      await this.notify({
-        recipientId: event.operatorId,
-        kind: "validation_error",
-        projectId: binding.projectId,
-        title: "Project Config Row Restored",
-        message: reason,
-      });
-      return {
-        status: "rejected_validation",
-        reason,
-      };
-    }
-
-    const effectiveFields = await this.resolveSingleRecordIncomingFields(
+    // 2. Materialize effective 4-row table snapshot after applying `event`
+    const effectiveRows = await this.materializeEffectiveTableRows(
       binding.appToken,
       binding.projectConfigTableId,
       event,
-      projectConfigToRow(currentProject),
     );
+
+    if (
+      this.fingerprints.isInboundTableEcho(
+        binding.appToken,
+        binding.projectConfigTableId,
+        effectiveRows,
+      )
+    ) {
+      return {
+        status: "suppressed_echo",
+        reason: "Project Config Table snapshot matches last outbound push",
+      };
+    }
 
     const globalConfig = await this.store.readGlobalConfig();
-    const allowedAgentKeys = new Set(Object.keys(globalConfig.agents));
-    const applied = applyRowToProjectConfig(
-      effectiveFields,
-      currentProject,
-      allowedAgentKeys,
-    );
 
-    if (!applied.ok) {
-      await this.pushProjectInternal(binding.projectId, currentProject);
+    // 3. Parse & validate 4 pinned role rows against `ConfigSchema` + `resolveEffectiveConfigFromLayers`
+    const parsed = roleRowsToConfig(effectiveRows, {
+      isGlobal: false,
+      baseConfig: currentOverride,
+      globalConfig,
+    });
+
+    if (!parsed.ok) {
+      await this.pushProjectOverrideConfigInternal(
+        binding.projectId,
+        currentOverride ?? null,
+      );
+      if (parsed.kind === "pinned_row_violation") {
+        await this.notify({
+          recipientId: event.operatorId,
+          kind: "pinned_row_protected",
+          projectId: binding.projectId,
+          title: "Pinned Project Config Rows Restored",
+          message: parsed.error,
+        });
+        return {
+          status: "rejected_pinned_row",
+          reason: parsed.error,
+        };
+      }
       await this.notify({
         recipientId: event.operatorId,
         kind: "validation_error",
         projectId: binding.projectId,
         title: "Invalid Project Config Value Reverted",
-        message: applied.error,
+        message: parsed.error,
       });
       return {
         status: "rejected_validation",
-        reason: applied.error,
+        reason: parsed.error,
       };
     }
 
-    const persistedProject = await this.writeProjectAndRecordLocalHash(
+    // 4. Persist atomically to `projects/<id>/config.jsonc` (leaving `project.jsonc` untouched!)
+    const persistedOverride = await this.writeProjectOverrideAndRecordLocalHash(
       binding.projectId,
-      applied.project,
+      parsed.config,
     );
-    await this.pushProjectInternal(binding.projectId, persistedProject);
 
+    const canonicalRows = configToRoleRows(persistedOverride);
+    if (computeTableRowsHash(effectiveRows) !== computeTableRowsHash(canonicalRows)) {
+      const recordIds = await this.reconcileOrderedTableRows(
+        binding.appToken,
+        binding.projectConfigTableId,
+        canonicalRows,
+      );
+      this.projectConfigRecordIds.set(binding.projectId, new Set(recordIds));
+    } else {
+      const liveRecords = await this.api.listRecords(
+        binding.appToken,
+        binding.projectConfigTableId,
+      );
+      const trackedIds = new Set<string>();
+      for (let idx = 0; idx < liveRecords.length && idx < canonicalRows.length; idx += 1) {
+        const rec = liveRecords[idx]!;
+        trackedIds.add(rec.recordId);
+        this.fingerprints.recordRemotePush(
+          binding.appToken,
+          binding.projectConfigTableId,
+          rec.recordId,
+          canonicalRows[idx]!,
+          rec.revision,
+        );
+      }
+      this.projectConfigRecordIds.set(binding.projectId, trackedIds);
+      this.fingerprints.recordRemoteTableSnapshot(
+        binding.appToken,
+        binding.projectConfigTableId,
+        canonicalRows,
+      );
+    }
+
+    await this.callbacks.onProjectOverrideConfigUpdated?.(
+      binding.projectId,
+      persistedOverride,
+    );
     await this.callbacks.onProjectConfigUpdated?.(
       binding.projectId,
-      persistedProject,
+      persistedOverride,
     );
     return { status: "applied" };
   }
@@ -1619,16 +1817,12 @@ export class BitableSyncEngine {
       return { status: "suppressed_echo", reason: "No effective field changes" };
     }
 
-    const globalConfig = await this.store.readGlobalConfig();
-    const allowedAgentKeys = new Set(Object.keys(globalConfig.agents));
-
-    // 2. Evaluate row edit (display-column lock, anti-rubber-stamp `🟡`/`🔴` guard, `typebox`)
+    // 2. Evaluate row edit (display-column lock, compact Coder/Reviewer overrides, anti-rubber-stamp `🟡`/`🔴` guard, `typebox`)
     const evaluation = evaluateChangesFlowRowEdit({
       incomingFields: effectiveFields,
       currentTask,
       operatorId: event.operatorId,
       operatorRole: opCheck.role === "maintainer" ? "maintainer" : "member",
-      allowedAgentKeys,
     });
 
     if (!evaluation.ok) {
@@ -1889,32 +2083,6 @@ export class BitableSyncEngine {
       }
     }
 
-    return null;
-  }
-
-  private async checkDanglingPresetReferences(
-    nextAllowedAgents: ReadonlySet<string>,
-  ): Promise<string | null> {
-    const projectIds = await this.store.listProjectIds();
-    for (const projectId of projectIds) {
-      const project = await this.store.readProjectConfig(projectId);
-      if (!nextAllowedAgents.has(project.defaults.coder)) {
-        return `Preset "${project.defaults.coder}" is still referenced by projects/${projectId}/project.jsonc defaults.coder`;
-      }
-      if (!nextAllowedAgents.has(project.defaults.reviewer)) {
-        return `Preset "${project.defaults.reviewer}" is still referenced by projects/${projectId}/project.jsonc defaults.reviewer`;
-      }
-      const taskSlugs = await this.store.listTaskSlugs(projectId);
-      for (const slug of taskSlugs) {
-        const task = await this.store.readTaskState(projectId, slug);
-        if (task.coder && !nextAllowedAgents.has(task.coder)) {
-          return `Preset "${task.coder}" is still referenced by projects/${projectId}/state/${slug}.jsonc coder`;
-        }
-        if (task.reviewer && !nextAllowedAgents.has(task.reviewer)) {
-          return `Preset "${task.reviewer}" is still referenced by projects/${projectId}/state/${slug}.jsonc reviewer`;
-        }
-      }
-    }
     return null;
   }
 }

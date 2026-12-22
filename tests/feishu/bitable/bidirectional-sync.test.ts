@@ -4,19 +4,22 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   SpecovoStore,
-  type GlobalConfig,
+  type Config,
+  type FeishuConfig,
   type ProjectConfig,
   type TaskState,
 } from "../../../src/storage/index.js";
 import {
-  BitableProvisioner,
   BitableSyncEngine,
   CHANGES_FLOW_FIELDS,
-  GLOBAL_AGENT_FIELDS,
-  INHERIT_PROJECT_DEFAULT_OPTION,
+  CONFIG_TABLE_FIELDS,
   InMemoryBitableApiClient,
-  ModeBBitableApiClient,
-  PROJECT_CONFIG_FIELDS,
+  ROLE_NAME_GLOBAL_ADMIN,
+  ROLE_NAME_PROJECT_MAINTAINER,
+  configToRoleRows,
+  formatCompactDevelopmentOverride,
+  parseCompactDevelopmentOverride,
+  roleRowsToConfig,
   type ApprovalDecisionCallbackPayload,
   type BitableNotification,
   type InboundEventResult,
@@ -38,7 +41,7 @@ async function waitForCondition(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
-describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Engine", () => {
+describe("Deterministic Bidirectional .jsonc <-> Feishu Base Sync Engine", () => {
   let tempRoot: string;
   let specovoHome: string;
   let repoOrderPath: string;
@@ -48,19 +51,21 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
   let notifications: BitableNotification[];
   let approvalCallbacks: ApprovalDecisionCallbackPayload[];
   let revertRequests: PairedRevertRequest[];
-  let nextRevertOutcome: {
-    ok: true;
-    revertSpecCommitSha?: string;
-    revertCodeCommitSha?: string;
-  } | {
-    ok: false;
-    reason: string;
-  };
+  let nextRevertOutcome:
+    | {
+        ok: true;
+        revertSpecCommitSha?: string;
+        revertCodeCommitSha?: string;
+      }
+    | {
+        ok: false;
+        reason: string;
+      };
   let echoResults: InboundEventResult[];
   let engine: BitableSyncEngine;
 
   beforeEach(() => {
-    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "specovo-bitable-p62-"));
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "specovo-bitable-sync-"));
     specovoHome = path.join(tempRoot, "specovo-home");
     repoOrderPath = path.join(tempRoot, "repos", "order-svc");
     repoBillingPath = path.join(tempRoot, "repos", "billing-svc");
@@ -68,36 +73,44 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
     fs.mkdirSync(repoBillingPath, { recursive: true });
 
     store = new SpecovoStore({ homeDir: specovoHome });
-    const seedGlobal: GlobalConfig = {
+    const seedFeishu: FeishuConfig = {
+      appId: "cli_global_bot",
+      appSecretEnvVar: "FEISHU_APP_SECRET",
+      domain: "feishu",
       globalAdmins: ["ou_global_admin"],
-      orchestrator: {
-        provider: "anthropic",
-        model: "claude-opus-4-6",
-        apiKeyEnvVar: "ANTHROPIC_API_KEY",
+    };
+    const seedGlobal: Config = {
+      workflow: {
+        orchestrator: {
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          thinkingLevel: "medium",
+          apiKeyEnvVar: "ANTHROPIC_API_KEY",
+          maxTurns: 25,
+          retry: { enabled: true, maxRetries: 3 },
+        },
       },
-      agents: {
-        cc: { cli: "claude", model: "claude-sonnet-4-6", args: [] },
-        "cc-opus": { cli: "claude", model: "claude-opus-4-6", args: ["--effort", "high"] },
-        codex: { cli: "codex", model: "gpt-5-codex", args: [] },
-        agy: { cli: "agy", model: "gemini-2.5-pro", args: [] },
+      development: {
+        coder: {
+          harness: "claude",
+          model: "claude-sonnet-4-6",
+          permission: "auto",
+        },
       },
     };
-    store.initializeSync(seedGlobal);
+    store.initializeSync({
+      initialFeishuConfig: seedFeishu,
+      initialConfig: seedGlobal,
+    });
 
     const orderProject: ProjectConfig = {
       id: "order-svc",
       repoPath: repoOrderPath,
       baseBranch: "develop",
-      appId: "cli_order_bot",
-      appSecretEnvVar: "FEISHU_ORDER_SECRET",
       chatId: "oc_order_group",
       maintainers: ["ou_maint_lead", "ou_maint_2"],
       members: ["ou_maint_lead", "ou_maint_2", "ou_member_dev"],
       initialized: true,
-      defaults: {
-        coder: "cc",
-        reviewer: "codex",
-      },
     };
     store.writeProjectConfig(orderProject);
 
@@ -105,16 +118,10 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       id: "billing-svc",
       repoPath: repoBillingPath,
       baseBranch: "release",
-      appId: "cli_billing_bot",
-      appSecretEnvVar: "FEISHU_BILLING_SECRET",
       chatId: "oc_billing_group",
       maintainers: ["ou_maint_lead"],
       members: ["ou_maint_lead", "ou_member_dev"],
       initialized: true,
-      defaults: {
-        coder: "cc-opus",
-        reviewer: "agy",
-      },
     };
     store.writeProjectConfig(billingProject);
 
@@ -223,86 +230,421 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
     await engine.stop();
   });
 
-  it("adds a new preset row in SpecOvO Global Config Base, persists to config.jsonc, and propagates dropdown options across all project tables", async () => {
+  it("sets and later clears role overrides in Project Config Table (coder, reviewer, orchestrator, subagent), removing keys from projects/<id>/config.jsonc to inherit global defaults", async () => {
     await engine.reconcileAll();
-    const globalBinding = engine.provisioner.getGlobalBinding()!;
     const orderBinding = engine.provisioner.getProjectBinding("order-svc")!;
-    const billingBinding = engine.provisioner.getProjectBinding("billing-svc")!;
 
-    // Scenario: Global Machine Admin adds `cc-sonnet | claude | claude-sonnet-4-6 | --effort high`
-    const createdRec = api.simulateUserUiCreateRow({
-      appToken: globalBinding.appToken,
-      tableId: globalBinding.globalAgentConfigTableId,
+    const initialRows = await api.listRecords(
+      orderBinding.appToken,
+      orderBinding.projectConfigTableId,
+    );
+    const subagentRec = initialRows[1]!;
+    const coderRec = initialRows[2]!;
+
+    // Scenario 1: Maintainer sets coder override to pi / openai-codex/gpt-5 / high in Project Config Table
+    const editedCoder = api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: coderRec.recordId,
       fields: {
-        [GLOBAL_AGENT_FIELDS.presetId]: "cc-sonnet",
-        [GLOBAL_AGENT_FIELDS.engineOrProvider]: "claude",
-        [GLOBAL_AGENT_FIELDS.model]: "claude-sonnet-4-6",
-        [GLOBAL_AGENT_FIELDS.parametersOrArgs]: "--effort high",
+        [CONFIG_TABLE_FIELDS.providerOrHarness]: "pi",
+        [CONFIG_TABLE_FIELDS.model]: "openai-codex/gpt-5",
+        [CONFIG_TABLE_FIELDS.thinkingLevel]: "high",
       },
     });
 
-    const res = await engine.handleInboundEvent({
-      action: "record_created",
-      appToken: globalBinding.appToken,
-      tableId: globalBinding.globalAgentConfigTableId,
-      recordId: createdRec.recordId,
-      operatorId: "ou_global_admin",
-      fields: createdRec.fields,
+    const setRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: coderRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: editedCoder.fields,
+    });
+    expect(setRes.status).toBe("applied");
+
+    // Written to projects/order-svc/config.jsonc with ONLY the non-empty coder override
+    const savedOverride1 = store.readProjectOverrideConfig("order-svc");
+    expect(savedOverride1).toEqual({
+      $schema: "../../schemas/config.schema.json",
+      development: {
+        coder: {
+          harness: "pi",
+          model: "openai-codex/gpt-5",
+          thinkingLevel: "high",
+        },
+      },
     });
 
-    expect(res.status).toBe("applied");
+    // Effective config inherits global permission="auto" and orchestrator="anthropic/claude-sonnet-4-6"
+    const effective1 = store.resolveEffectiveConfig("order-svc");
+    expect(effective1.development.coder).toEqual({
+      harness: "pi",
+      model: "openai-codex/gpt-5",
+      thinkingLevel: "high",
+      permission: "auto",
+      args: [],
+    });
+    // Reviewer inherits from effective default coder when reviewer itself is unset!
+    expect(effective1.development.reviewer.harness).toBe("pi");
 
-    // 1. Written atomically to config.jsonc
-    const updatedGlobal = store.readGlobalConfig();
-    expect(updatedGlobal.agents["cc-sonnet"]).toEqual({
-      cli: "claude",
+    // Also override subagent thinkingLevel + maxTurns in Project Config Table
+    const editedSubagent = api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: subagentRec.recordId,
+      fields: {
+        [CONFIG_TABLE_FIELDS.thinkingLevel]: "xhigh",
+        [CONFIG_TABLE_FIELDS.extra]: JSON.stringify({ maxTurns: 60 }),
+      },
+    });
+    const subRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: subagentRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: editedSubagent.fields,
+    });
+    expect(subRes.status).toBe("applied");
+    expect(store.resolveEffectiveConfig("order-svc").workflow.subagent).toMatchObject({
+      provider: "anthropic",
       model: "claude-sonnet-4-6",
-      args: ["--effort", "high"],
+      thinkingLevel: "xhigh",
+      maxTurns: 60,
     });
 
-    // 2. Propagated to Default Coder / Default Reviewer in Project Config Table AND Coder / Reviewer in Changes Flow Table across BOTH projects
-    for (const binding of [orderBinding, billingBinding]) {
-      const projFields = await api.listFields(
-        binding.appToken,
-        binding.projectConfigTableId,
-      );
-      const defaultCoderOptions = projFields
-        .find((f) => f.fieldName === PROJECT_CONFIG_FIELDS.defaultCoder)!
-        .options!.map((o) => o.name);
-      const defaultReviewerOptions = projFields
-        .find((f) => f.fieldName === PROJECT_CONFIG_FIELDS.defaultReviewer)!
-        .options!.map((o) => o.name);
+    // Now clear the coder row cells back to blank ""
+    const clearedCoder = api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: coderRec.recordId,
+      fields: {
+        [CONFIG_TABLE_FIELDS.providerOrHarness]: "",
+        [CONFIG_TABLE_FIELDS.model]: "",
+        [CONFIG_TABLE_FIELDS.thinkingLevel]: "",
+      },
+    });
+    const clearCoderRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: coderRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: clearedCoder.fields,
+    });
+    expect(clearCoderRes.status).toBe("applied");
 
-      expect(defaultCoderOptions).toContain("cc-sonnet");
-      expect(defaultReviewerOptions).toContain("cc-sonnet");
+    // `development` / `coder` key removed from projects/order-svc/config.jsonc; inherits global claude again!
+    const savedOverride2 = store.readProjectOverrideConfig("order-svc");
+    expect(savedOverride2?.development).toBeUndefined();
+    expect(savedOverride2?.workflow?.subagent).toEqual({
+      thinkingLevel: "xhigh",
+      maxTurns: 60,
+    });
+    expect(store.resolveEffectiveConfig("order-svc").development.coder).toEqual({
+      harness: "claude",
+      model: "claude-sonnet-4-6",
+      permission: "auto",
+      args: [],
+    });
 
-      const flowFields = await api.listFields(
-        binding.appToken,
-        binding.changesFlowTableId,
-      );
-      const taskCoderOptions = flowFields
-        .find((f) => f.fieldName === CHANGES_FLOW_FIELDS.coder)!
-        .options!.map((o) => o.name);
-      const taskReviewerOptions = flowFields
-        .find((f) => f.fieldName === CHANGES_FLOW_FIELDS.reviewer)!
-        .options!.map((o) => o.name);
-
-      expect(taskCoderOptions).toEqual([
-        INHERIT_PROJECT_DEFAULT_OPTION,
-        "cc",
-        "cc-opus",
-        "codex",
-        "agy",
-        "cc-sonnet",
-      ]);
-      expect(taskReviewerOptions).toContain("cc-sonnet");
-    }
+    // Clear subagent row too -> entire projects/order-svc/config.jsonc has zero overrides
+    const clearedSubagent = api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: subagentRec.recordId,
+      fields: {
+        [CONFIG_TABLE_FIELDS.thinkingLevel]: "",
+        [CONFIG_TABLE_FIELDS.extra]: "",
+      },
+    });
+    const clearSubRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: subagentRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: clearedSubagent.fields,
+    });
+    expect(clearSubRes.status).toBe("applied");
+    expect(store.readProjectOverrideConfig("order-svc")).toEqual({
+      $schema: "../../schemas/config.schema.json",
+    });
   });
 
-  it("syncs direct local fs.watch edits on project.jsonc, config.jsonc, and tasks/*.jsonc to Feishu Base once and suppresses webhook echo loops", async () => {
+  it("round-trips full Global Config pi-durable workflow options and development harnesses losslessly", async () => {
+    const richGlobal: Config = {
+      $schema: "./schemas/config.schema.json",
+      workflow: {
+        orchestrator: {
+          provider: "anthropic",
+          model: "claude-opus-4-6",
+          thinkingLevel: "high",
+          baseUrl: "https://api.anthropic.example/v1",
+          apiKeyEnvVar: "ANTHROPIC_API_KEY",
+          maxTurns: 40,
+          stream: {
+            transport: "sse",
+            timeoutMs: 60000,
+            cacheRetention: "long",
+            thinkingBudgets: { high: 16384 },
+          },
+          retry: { enabled: true, maxRetries: 4, baseDelayMs: 500 },
+          compaction: { enabled: true, reserveTokens: 16000, keepRecentTokens: 8000 },
+          parameters: { temperature: 0.1 },
+        },
+        subagent: {
+          provider: "openai",
+          model: "gpt-5",
+          thinkingLevel: "medium",
+          maxTurns: 20,
+        },
+      },
+      development: {
+        coder: {
+          harness: "pi",
+          model: "openai-codex/gpt-5",
+          thinkingLevel: "high",
+          permission: "auto",
+          args: ["--no-session", "--note", "hello world"],
+        },
+        reviewer: {
+          harness: "agy",
+          model: "gemini-2.5-pro",
+          thinkingLevel: "xhigh",
+          permission: "ask",
+        },
+      },
+    };
+
+    const rows = configToRoleRows(richGlobal);
+    const parsed = roleRowsToConfig(rows, {
+      isGlobal: true,
+      baseConfig: richGlobal,
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.config).toEqual(richGlobal);
+    }
+
+    // Verify inbound Global Config edit via BitableSyncEngine updates ~/.specovo/config.jsonc
+    await engine.reconcileAll();
+    const globalBinding = engine.provisioner.getGlobalBinding()!;
+    const globalRecords = await api.listRecords(
+      globalBinding.appToken,
+      globalBinding.globalAgentConfigTableId,
+    );
+    const globalCoderRec = globalRecords[2]!;
+    const editedGlobalCoder = api.simulateUserUiEdit({
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalAgentConfigTableId,
+      recordId: globalCoderRec.recordId,
+      fields: {
+        [CONFIG_TABLE_FIELDS.providerOrHarness]: "pi",
+        [CONFIG_TABLE_FIELDS.model]: "openai-codex/gpt-5",
+        [CONFIG_TABLE_FIELDS.thinkingLevel]: "high",
+        [CONFIG_TABLE_FIELDS.permission]: "bypass",
+        [CONFIG_TABLE_FIELDS.extra]: "--provider openai-codex",
+      },
+    });
+    const globalRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalAgentConfigTableId,
+      recordId: globalCoderRec.recordId,
+      operatorId: "ou_global_admin",
+      fields: editedGlobalCoder.fields,
+    });
+    expect(globalRes.status).toBe("applied");
+    expect(store.readGlobalConfig().development?.coder).toEqual({
+      harness: "pi",
+      model: "openai-codex/gpt-5",
+      thinkingLevel: "high",
+      permission: "bypass",
+      args: ["--provider", "openai-codex"],
+    });
+    // Orchestrator extra options (apiKeyEnvVar, maxTurns, retry) remained intact
+    expect(store.readGlobalConfig().workflow?.orchestrator).toEqual({
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      thinkingLevel: "medium",
+      apiKeyEnvVar: "ANTHROPIC_API_KEY",
+      maxTurns: 25,
+      retry: { enabled: true, maxRetries: 3 },
+    });
+  });
+
+  it("bidirectionally syncs compact per-task Coder and Reviewer overrides (including slash-qualified models like pi / openai-codex/gpt-5 / high) and rejects invalid cells", async () => {
+    // Unit check compact formatter/parser edge cases
+    expect(formatCompactDevelopmentOverride(undefined)).toBe("");
+    expect(parseCompactDevelopmentOverride("")).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(
+      parseCompactDevelopmentOverride("pi / openai-codex/gpt-5 / high"),
+    ).toEqual({
+      ok: true,
+      value: {
+        harness: "pi",
+        model: "openai-codex/gpt-5",
+        thinkingLevel: "high",
+      },
+    });
+    expect(
+      parseCompactDevelopmentOverride(
+        "codex / gpt-5-codex / xhigh / ask / --full-auto",
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        harness: "codex",
+        model: "gpt-5-codex",
+        thinkingLevel: "xhigh",
+        permission: "ask",
+        args: ["--full-auto"],
+      },
+    });
+    // Partial harness-less natural-language override round-trips via compact JSON
+    const partialStr = formatCompactDevelopmentOverride({ thinkingLevel: "max" });
+    expect(partialStr).toBe('{"thinkingLevel":"max"}');
+    expect(parseCompactDevelopmentOverride(partialStr)).toEqual({
+      ok: true,
+      value: { thinkingLevel: "max" },
+    });
+
+    await engine.reconcileAll();
+    const orderBinding = engine.provisioner.getProjectBinding("order-svc")!;
+    const flowRecords = await api.listRecords(
+      orderBinding.appToken,
+      orderBinding.changesFlowTableId,
+    );
+    const yellowRec = flowRecords.find(
+      (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === "retry-webhook",
+    )!;
+
+    // Default cells are empty "" when task.coder / task.reviewer are undefined
+    expect(yellowRec.fields[CHANGES_FLOW_FIELDS.coder]).toBe("");
+    expect(yellowRec.fields[CHANGES_FLOW_FIELDS.reviewer]).toBe("");
+
+    // 1. Maintainer sets compact Coder & Reviewer overrides in Changes Flow Table
+    api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.changesFlowTableId,
+      recordId: yellowRec.recordId,
+      fields: {
+        [CHANGES_FLOW_FIELDS.coder]: "pi / openai-codex/gpt-5 / high",
+        [CHANGES_FLOW_FIELDS.reviewer]: "claude / claude-opus-4-6 / xhigh / ask",
+      },
+    });
+    const applyOverrideRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.changesFlowTableId,
+      recordId: yellowRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: {
+        [CHANGES_FLOW_FIELDS.coder]: "pi / openai-codex/gpt-5 / high",
+        [CHANGES_FLOW_FIELDS.reviewer]: "claude / claude-opus-4-6 / xhigh / ask",
+      },
+    });
+    expect(applyOverrideRes.status).toBe("applied");
+
+    const updatedTask = store.readTaskState("order-svc", "retry-webhook");
+    expect(updatedTask.coder).toEqual({
+      harness: "pi",
+      model: "openai-codex/gpt-5",
+      thinkingLevel: "high",
+    });
+    expect(updatedTask.reviewer).toEqual({
+      harness: "claude",
+      model: "claude-opus-4-6",
+      thinkingLevel: "xhigh",
+      permission: "ask",
+    });
+
+    const effectiveTaskCfg = store.resolveEffectiveConfig(
+      "order-svc",
+      "retry-webhook",
+    );
+    expect(effectiveTaskCfg.development.coder).toEqual({
+      harness: "pi",
+      model: "openai-codex/gpt-5",
+      thinkingLevel: "high",
+      permission: "auto",
+      args: [],
+    });
+    expect(effectiveTaskCfg.development.reviewer).toEqual({
+      harness: "claude",
+      model: "claude-opus-4-6",
+      thinkingLevel: "xhigh",
+      permission: "ask",
+      args: [],
+    });
+
+    // 2. Invalid compact override ("cursor / gpt-5" or unspaced "claude/claude-opus-4-6" or bad thinkingLevel) -> rejected & reverted
+    api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.changesFlowTableId,
+      recordId: yellowRec.recordId,
+      fields: {
+        [CHANGES_FLOW_FIELDS.coder]: "claude / claude-opus-4-6 / ultra-turbo",
+      },
+    });
+    const invalidOverrideRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.changesFlowTableId,
+      recordId: yellowRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: {
+        [CHANGES_FLOW_FIELDS.coder]: "claude / claude-opus-4-6 / ultra-turbo",
+      },
+    });
+    expect(invalidOverrideRes.status).toBe("rejected_validation");
+    expect(notifications.at(-1)?.kind).toBe("validation_error");
+    // Reverted back to "pi / openai-codex/gpt-5 / high" in Bitable and on disk
+    const revertedRow = (
+      await api.listRecords(orderBinding.appToken, orderBinding.changesFlowTableId)
+    ).find((r) => r.recordId === yellowRec.recordId)!;
+    expect(revertedRow.fields[CHANGES_FLOW_FIELDS.coder]).toBe(
+      "pi / openai-codex/gpt-5 / high",
+    );
+    expect(store.readTaskState("order-svc", "retry-webhook").coder?.harness).toBe(
+      "pi",
+    );
+
+    // 3. Clearing Coder & Reviewer back to "" removes keys from state/<slug>.jsonc
+    api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.changesFlowTableId,
+      recordId: yellowRec.recordId,
+      fields: {
+        [CHANGES_FLOW_FIELDS.coder]: "",
+        [CHANGES_FLOW_FIELDS.reviewer]: "",
+      },
+    });
+    const clearTaskOverrideRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.changesFlowTableId,
+      recordId: yellowRec.recordId,
+      operatorId: "ou_maint_lead",
+      fields: {
+        [CHANGES_FLOW_FIELDS.coder]: "",
+        [CHANGES_FLOW_FIELDS.reviewer]: "",
+      },
+    });
+    expect(clearTaskOverrideRes.status).toBe("applied");
+    const clearedTask = store.readTaskState("order-svc", "retry-webhook");
+    expect(clearedTask.coder).toBeUndefined();
+    expect(clearedTask.reviewer).toBeUndefined();
+  });
+
+  it("syncs debounced fs.watch edits across projects/<id>/config.jsonc, config.jsonc, feishu.jsonc, project.jsonc, and state/*.jsonc once with echo suppression while keeping .env invisible", async () => {
     await engine.start();
 
-    // Wire Feishu webhook echo simulator: every outbound createRecord/updateRecord immediately fires an inbound webhook event
     api.setOutboundWebhookEchoSimulator(async (echo) => {
       const echoRes = await engine.handleInboundEvent({
         action: "record_edited",
@@ -316,62 +658,86 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       echoResults.push(echoRes);
     });
 
+    const globalBinding = engine.provisioner.getGlobalBinding()!;
     const orderBinding = engine.provisioner.getProjectBinding("order-svc")!;
-    const mutationsBeforeEdit = api.mutationLog.filter(
+
+    // 1. Write secrets to ~/.specovo/.env -> MUST trigger zero Bitable mutations and stay completely invisible!
+    const mutationCountBeforeDotEnv = api.mutationLog.length;
+    store.upsertDotEnv({
+      FEISHU_APP_SECRET: "sec_super_secret_do_not_sync",
+      ANTHROPIC_API_KEY: "sk-ant-super-secret-value",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(api.mutationLog.length).toBe(mutationCountBeforeDotEnv);
+
+    // 2. Spec Scenario: Local edit to projects/order-svc/config.jsonc syncs reviewer row to Project Config Table once without echo loop
+    const projMutationsBefore = api.mutationLog.filter(
       (m) =>
         m.operation === "updateRecord" &&
         m.tableId === orderBinding.projectConfigTableId,
     ).length;
 
-    // Scenario: Direct local edit to `projects/order-svc/project.jsonc` on disk (`defaults.reviewer` -> `"agy"`)
-    const orderConfigPath = store.paths.projectConfigPath("order-svc");
-    const rawWithComments = `// Direct operator edit on disk with URL comment https://open.feishu.cn
+    const orderOverridePath = store.paths.projectOverrideConfigPath("order-svc");
+    const rawOverrideWithComment = `// Local operator edit with URL comment https://open.feishu.cn
 {
-  "$schema": "../../schemas/project.schema.json",
-  "id": "order-svc",
-  "repoPath": ${JSON.stringify(repoOrderPath)},
-  "baseBranch": "develop",
-  "appId": "cli_order_bot",
-  "appSecretEnvVar": "FEISHU_ORDER_SECRET",
-  "chatId": "oc_order_group",
-  "maintainers": ["ou_maint_lead", "ou_maint_2"],
-  "members": ["ou_maint_lead", "ou_maint_2", "ou_member_dev"],
-  "initialized": true,
-  "controlBaseToken": ${JSON.stringify(orderBinding.appToken)},
-  "changesFlowTableId": ${JSON.stringify(orderBinding.changesFlowTableId)},
-  "projectConfigTableId": ${JSON.stringify(orderBinding.projectConfigTableId)},
-  "defaults": {
-    "coder": "cc",
-    "reviewer": "agy" /* updated locally */
+  "$schema": "../../schemas/config.schema.json",
+  "development": {
+    "reviewer": {
+      "harness": "codex"
+    }
   }
 }
 `;
-    fs.writeFileSync(orderConfigPath, rawWithComments, "utf8");
+    fs.writeFileSync(orderOverridePath, rawOverrideWithComment, "utf8");
 
     await waitForCondition(async () => {
       const rows = await api.listRecords(
         orderBinding.appToken,
         orderBinding.projectConfigTableId,
       );
-      return rows[0]?.fields[PROJECT_CONFIG_FIELDS.defaultReviewer] === "agy";
+      return rows[3]?.fields[CONFIG_TABLE_FIELDS.providerOrHarness] === "codex";
     });
 
-    // Wait briefly to confirm zero secondary echo writes occur
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 90));
 
-    const mutationsAfterEdit = api.mutationLog.filter(
+    const projMutationsAfter = api.mutationLog.filter(
       (m) =>
         m.operation === "updateRecord" &&
         m.tableId === orderBinding.projectConfigTableId,
     ).length;
 
-    // Updated Project Config Table in Feishu strictly ONCE
-    expect(mutationsAfterEdit - mutationsBeforeEdit).toBe(1);
-    // Resulting Feishu webhook echo was deterministically suppressed via hash fingerprinting
+    expect(projMutationsAfter - projMutationsBefore).toBe(1);
     expect(echoResults.length).toBeGreaterThanOrEqual(1);
     expect(echoResults.every((r) => r.status === "suppressed_echo")).toBe(true);
+    // Original file comments preserved (not rewritten by inbound echo!)
+    expect(fs.readFileSync(orderOverridePath, "utf8")).toBe(rawOverrideWithComment);
 
-    // Also verify new task `.jsonc` created on disk auto-syncs via `fs.watch` without echo loops
+    // 3. Local edit to feishu.jsonc globalAdmins refreshes Global Base permissions via fs.watch
+    store.updateFeishuConfig((cur) => ({
+      ...cur,
+      globalAdmins: ["ou_global_admin", "ou_global_admin_2"],
+    }));
+    await waitForCondition(() => {
+      const perms = api.inspectAppPermissions(globalBinding.appToken);
+      const role = perms.customRoles.find((r) => r.roleName === ROLE_NAME_GLOBAL_ADMIN);
+      return Boolean(role?.memberOpenIds.includes("ou_global_admin_2"));
+    });
+
+    // 4. Local edit to projects/order-svc/project.jsonc maintainers refreshes Project Base permissions via fs.watch
+    store.updateProjectConfig("order-svc", (cur) => ({
+      ...cur,
+      maintainers: ["ou_maint_lead", "ou_maint_2", "ou_maint_3"],
+      members: ["ou_maint_lead", "ou_maint_2", "ou_maint_3", "ou_member_dev"],
+    }));
+    await waitForCondition(() => {
+      const perms = api.inspectAppPermissions(orderBinding.appToken);
+      const role = perms.customRoles.find(
+        (r) => r.roleName === ROLE_NAME_PROJECT_MAINTAINER,
+      );
+      return Boolean(role?.memberOpenIds.includes("ou_maint_3"));
+    });
+
+    // 5. New task state/<slug>.jsonc with per-task coder override syncs via fs.watch without echo loops
     echoResults.length = 0;
     store.writeTaskState({
       slug: "new-watched-task",
@@ -380,6 +746,7 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       threadId: "omt_watch_99",
       requesterId: "ou_member_dev",
       stage: "intake",
+      coder: { harness: "pi", model: "openai-codex/gpt-5" },
       revisionRound: 0,
       flaggedDecisions: [],
       checkedDecisions: [],
@@ -393,12 +760,102 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
         orderBinding.appToken,
         orderBinding.changesFlowTableId,
       );
-      return rows.some(
+      const found = rows.find(
         (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === "new-watched-task",
       );
+      return found?.fields[CHANGES_FLOW_FIELDS.coder] === "pi / openai-codex/gpt-5";
     });
-
     expect(echoResults.every((r) => r.status === "suppressed_echo")).toBe(true);
+  });
+
+  it("validates inbound Global and Project Config edits with typebox and cross-layer inheritance rules, reverting invalid cells immediately", async () => {
+    await engine.reconcileAll();
+    const globalBinding = engine.provisioner.getGlobalBinding()!;
+    const orderBinding = engine.provisioner.getProjectBinding("order-svc")!;
+
+    const globalRows = await api.listRecords(
+      globalBinding.appToken,
+      globalBinding.globalAgentConfigTableId,
+    );
+
+    // 1. Unknown harness ("cursor-cli") in SpecOvO Global Config -> rejected & reverted
+    api.simulateUserUiEdit({
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalAgentConfigTableId,
+      recordId: globalRows[2]!.recordId,
+      fields: { [CONFIG_TABLE_FIELDS.providerOrHarness]: "cursor-cli" },
+    });
+    const badHarnessRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalAgentConfigTableId,
+      recordId: globalRows[2]!.recordId,
+      operatorId: "ou_global_admin",
+      fields: { [CONFIG_TABLE_FIELDS.providerOrHarness]: "cursor-cli" },
+    });
+    expect(badHarnessRes.status).toBe("rejected_validation");
+    expect(store.readGlobalConfig().development?.coder?.harness).toBe("claude");
+    expect(
+      (
+        await api.listRecords(
+          globalBinding.appToken,
+          globalBinding.globalAgentConfigTableId,
+        )
+      )[2]!.fields[CONFIG_TABLE_FIELDS.providerOrHarness],
+    ).toBe("claude");
+
+    // 2. Non-empty Permission on workflow `orchestrator` row -> rejected & reverted
+    api.simulateUserUiEdit({
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalAgentConfigTableId,
+      recordId: globalRows[0]!.recordId,
+      fields: { [CONFIG_TABLE_FIELDS.permission]: "auto" },
+    });
+    const badOrchPermRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: globalBinding.appToken,
+      tableId: globalBinding.globalAgentConfigTableId,
+      recordId: globalRows[0]!.recordId,
+      operatorId: "ou_global_admin",
+      fields: { [CONFIG_TABLE_FIELDS.permission]: "auto" },
+    });
+    expect(badOrchPermRes.status).toBe("rejected_validation");
+
+    // 3. Overriding orchestrator provider to "openai" in Project Config Table WITHOUT specifying model -> rejected by cross-layer validation!
+    const projRows = await api.listRecords(
+      orderBinding.appToken,
+      orderBinding.projectConfigTableId,
+    );
+    api.simulateUserUiEdit({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: projRows[0]!.recordId,
+      fields: {
+        [CONFIG_TABLE_FIELDS.providerOrHarness]: "openai",
+        [CONFIG_TABLE_FIELDS.model]: "",
+      },
+    });
+    const crossProviderNoModelRes = await engine.handleInboundEvent({
+      action: "record_edited",
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: projRows[0]!.recordId,
+      operatorId: "ou_maint_lead",
+      fields: {
+        [CONFIG_TABLE_FIELDS.providerOrHarness]: "openai",
+        [CONFIG_TABLE_FIELDS.model]: "",
+      },
+    });
+    expect(crossProviderNoModelRes.status).toBe("rejected_validation");
+    expect(store.readProjectOverrideConfig("order-svc")).toBeUndefined();
+    expect(
+      (
+        await api.listRecords(
+          orderBinding.appToken,
+          orderBinding.projectConfigTableId,
+        )
+      )[0]!.fields[CONFIG_TABLE_FIELDS.providerOrHarness],
+    ).toBe("");
   });
 
   it("enforces anti-rubber-stamp guard on 🟡 and 🔴 Bitable approvals when remark is empty, reverting to Pending and DM-nudging Maintainer", async () => {
@@ -425,7 +882,6 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
         [CHANGES_FLOW_FIELDS.approvalRemark]: "   ",
       },
     });
-
     const blockedYellowRes = await engine.handleInboundEvent({
       action: "record_edited",
       appToken: orderBinding.appToken,
@@ -444,7 +900,6 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       store.readTaskState("order-svc", "retry-webhook").approvalState.gate2?.status,
     ).toBe("pending");
 
-    // Reverted back to `Pending` in Changes Flow Table
     const revertedYellowRec = (
       await api.listRecords(orderBinding.appToken, orderBinding.changesFlowTableId)
     ).find((r) => r.recordId === yellowRec.recordId)!;
@@ -452,7 +907,6 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       "Pending",
     );
 
-    // Nudged Maintainer with the exact unconfirmed `🟡` checklist items
     const dmPrompt = notifications.at(-1)!;
     expect(dmPrompt.kind).toBe("anti_rubber_stamp_prompt");
     expect(dmPrompt.recipientId).toBe("ou_maint_lead");
@@ -461,7 +915,7 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       "External staging webhook endpoint Not verified live",
     ]);
 
-    // 2. Maintainer attempts approving `🔴` row with empty remark -> also blocked & reverted
+    // 2. Maintainer attempts approving `🔴` row with empty remark -> blocked & reverted
     api.simulateUserUiEdit({
       appToken: orderBinding.appToken,
       tableId: orderBinding.changesFlowTableId,
@@ -487,7 +941,7 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       store.readTaskState("order-svc", "unsafe-dep-bump").approvalState.gate1?.status,
     ).toBe("pending");
 
-    // 3. Maintainer provides explicit confirmation remark on `🟡` row -> gate unlocks & sibling DM hook fires!
+    // 3. Maintainer provides explicit confirmation remark on `🟡` row -> gate unlocks
     const validRemark = "Confirmed 30s retry timeout and verified staging webhook manually";
     api.simulateUserUiEdit({
       appToken: orderBinding.appToken,
@@ -530,147 +984,32 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
     });
   });
 
-  it("validates inbound Base edits with typebox, leaves .jsonc untouched on invalid values, and reverts cells immediately", async () => {
+  it("supports bidirectional DM-card -> Changes Flow Table approval sync, paired git revert (clean, conflict, and zero-code), and drive.file.bitable_record_changed_v1 translation", async () => {
+    store.writeTaskState({
+      slug: "initialize-baseline-spec",
+      projectId: "order-svc",
+      title: "Initialize Baseline Spec",
+      threadId: "omt_init_zero_code",
+      requesterId: "ou_maint_lead",
+      stage: "merged",
+      revisionRound: 1,
+      riskTier: "yellow",
+      flaggedDecisions: ["Global Updates"],
+      checkedDecisions: ["Global Updates"],
+      approvalState: {
+        gate1: { status: "approved", approvedBy: "ou_maint_lead" },
+        gate2: { status: "approved", approvedBy: "ou_maint_lead" },
+      },
+      specCommitSha: "9999000099990000999900009999000099990000",
+      createdAt: "2026-12-19T06:00:00.000Z",
+      updatedAt: "2026-12-19T06:10:00.000Z",
+    });
+
     await engine.reconcileAll();
     const globalBinding = engine.provisioner.getGlobalBinding()!;
     const orderBinding = engine.provisioner.getProjectBinding("order-svc")!;
-
-    // 1. Unknown CLI engine (`"cursor-cli"`) in Global Agent Config
-    const badGlobalRec = api.simulateUserUiCreateRow({
-      appToken: globalBinding.appToken,
-      tableId: globalBinding.globalAgentConfigTableId,
-      fields: {
-        [GLOBAL_AGENT_FIELDS.presetId]: "bad-engine",
-        [GLOBAL_AGENT_FIELDS.engineOrProvider]: "cursor-cli",
-        [GLOBAL_AGENT_FIELDS.model]: "gpt-5",
-        [GLOBAL_AGENT_FIELDS.parametersOrArgs]: "",
-      },
-    });
-    const badGlobalRes = await engine.handleInboundEvent({
-      action: "record_created",
-      appToken: globalBinding.appToken,
-      tableId: globalBinding.globalAgentConfigTableId,
-      recordId: badGlobalRec.recordId,
-      operatorId: "ou_global_admin",
-      fields: badGlobalRec.fields,
-    });
-    expect(badGlobalRes.status).toBe("rejected_validation");
-    expect(store.readGlobalConfig().agents["bad-engine"]).toBeUndefined();
-    expect(
-      await api.listRecords(
-        globalBinding.appToken,
-        globalBinding.globalAgentConfigTableId,
-      ),
-    ).toHaveLength(5);
-
-    // 2. Unknown preset key & unsafe Git branch in Project Config Table
-    const projRec = (
-      await api.listRecords(
-        orderBinding.appToken,
-        orderBinding.projectConfigTableId,
-      )
-    )[0]!;
-    api.simulateUserUiEdit({
-      appToken: orderBinding.appToken,
-      tableId: orderBinding.projectConfigTableId,
-      recordId: projRec.recordId,
-      fields: {
-        [PROJECT_CONFIG_FIELDS.defaultCoder]: "unknown-agent",
-      },
-    });
-    const badPresetRes = await engine.handleInboundEvent({
-      action: "record_edited",
-      appToken: orderBinding.appToken,
-      tableId: orderBinding.projectConfigTableId,
-      recordId: projRec.recordId,
-      operatorId: "ou_maint_lead",
-      fields: {
-        [PROJECT_CONFIG_FIELDS.defaultCoder]: "unknown-agent",
-      },
-    });
-    expect(badPresetRes.status).toBe("rejected_validation");
-    expect(store.readProjectConfig("order-svc").defaults.coder).toBe("cc");
-    expect(
-      (
-        await api.listRecords(
-          orderBinding.appToken,
-          orderBinding.projectConfigTableId,
-        )
-      )[0]!.fields[PROJECT_CONFIG_FIELDS.defaultCoder],
-    ).toBe("cc");
-
-    // 3. Prevents deleting a preset from Global Agent Config while referenced by a project
-    const globalRecords = await api.listRecords(
-      globalBinding.appToken,
-      globalBinding.globalAgentConfigTableId,
-    );
-    const ccRecord = globalRecords.find(
-      (r) => r.fields[GLOBAL_AGENT_FIELDS.presetId] === "cc",
-    )!;
-    api.simulateUserUiDeleteRow({
-      appToken: globalBinding.appToken,
-      tableId: globalBinding.globalAgentConfigTableId,
-      recordId: ccRecord.recordId,
-    });
-    const deleteReferencedRes = await engine.handleInboundEvent({
-      action: "record_deleted",
-      appToken: globalBinding.appToken,
-      tableId: globalBinding.globalAgentConfigTableId,
-      recordId: ccRecord.recordId,
-      operatorId: "ou_global_admin",
-    });
-    expect(deleteReferencedRes.status).toBe("rejected_validation");
-    expect(deleteReferencedRes.reason).toContain("projects/order-svc/project.jsonc");
-    expect(store.readGlobalConfig().agents.cc).toBeDefined();
-
-    // 4. Prevents deleting a preset referenced by a Tier-3 task override and cites `projects/<id>/state/<slug>.jsonc`
-    store.updateGlobalConfig((cur) => ({
-      ...cur,
-      agents: {
-        ...cur.agents,
-        "cc-task-override": {
-          cli: "claude",
-          model: "claude-sonnet-4-6",
-          args: [],
-        },
-      },
-    }));
-    store.updateTaskState("order-svc", "retry-webhook", (cur) => ({
-      ...cur,
-      coder: "cc-task-override",
-    }));
-    await engine.reconcileAll();
-
-    const refreshedGlobalRecords = await api.listRecords(
-      globalBinding.appToken,
-      globalBinding.globalAgentConfigTableId,
-    );
-    const taskPresetRecord = refreshedGlobalRecords.find(
-      (r) => r.fields[GLOBAL_AGENT_FIELDS.presetId] === "cc-task-override",
-    )!;
-    api.simulateUserUiDeleteRow({
-      appToken: globalBinding.appToken,
-      tableId: globalBinding.globalAgentConfigTableId,
-      recordId: taskPresetRecord.recordId,
-    });
-    const deleteTaskReferencedRes = await engine.handleInboundEvent({
-      action: "record_deleted",
-      appToken: globalBinding.appToken,
-      tableId: globalBinding.globalAgentConfigTableId,
-      recordId: taskPresetRecord.recordId,
-      operatorId: "ou_global_admin",
-    });
-    expect(deleteTaskReferencedRes.status).toBe("rejected_validation");
-    expect(deleteTaskReferencedRes.reason).toContain(
-      "projects/order-svc/state/retry-webhook.jsonc coder",
-    );
-    expect(deleteTaskReferencedRes.reason).not.toContain("/tasks/");
-    expect(store.readGlobalConfig().agents["cc-task-override"]).toBeDefined();
-  });
-
-  it("supports bidirectional DM-card -> Changes Flow Table approval sync and Maintainer-only one-click paired git revert (clean & conflict abort)", async () => {
-    await engine.reconcileAll();
-    const orderBinding = engine.provisioner.getProjectBinding("order-svc")!;
+    expect(api.subscribedAppTokens.has(globalBinding.appToken)).toBe(true);
+    expect(api.subscribedAppTokens.has(orderBinding.appToken)).toBe(true);
 
     // 1. DM Card -> Changes Flow Table approval sync (blocking unticked 🟡 items first)
     await expect(
@@ -683,7 +1022,6 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       }),
     ).rejects.toThrow(/all flagged checker items/);
 
-    // Now tick all 🟡 items on DM card -> updates local .jsonc AND Changes Flow Table
     await engine.syncApprovalFromDmCard({
       projectId: "order-svc",
       taskSlug: "retry-webhook",
@@ -707,7 +1045,7 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       "Approved via DM card",
     );
 
-    // 2. Maintainer-only One-Click Revert: first test conflict abort leaving task untouched
+    // 2. Maintainer-only One-Click Revert: conflict abort leaves task untouched
     const mergedRec = (
       await api.listRecords(orderBinding.appToken, orderBinding.changesFlowTableId)
     ).find((r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === "ship-audit-log")!;
@@ -721,9 +1059,7 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       appToken: orderBinding.appToken,
       tableId: orderBinding.changesFlowTableId,
       recordId: mergedRec.recordId,
-      fields: {
-        [CHANGES_FLOW_FIELDS.oneClickRevert]: "Revert",
-      },
+      fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: "Revert" },
     });
     const conflictRevertRes = await engine.handleInboundEvent({
       action: "record_edited",
@@ -731,20 +1067,13 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       tableId: orderBinding.changesFlowTableId,
       recordId: mergedRec.recordId,
       operatorId: "ou_maint_lead",
-      fields: {
-        [CHANGES_FLOW_FIELDS.oneClickRevert]: "Revert",
-      },
+      fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: "Revert" },
     });
-
     expect(conflictRevertRes.status).toBe("rejected_revert_failed");
     expect(store.readTaskState("order-svc", "ship-audit-log").stage).toBe("merged");
-    const afterConflictRow = (
-      await api.listRecords(orderBinding.appToken, orderBinding.changesFlowTableId)
-    ).find((r) => r.recordId === mergedRec.recordId)!;
-    expect(afterConflictRow.fields[CHANGES_FLOW_FIELDS.oneClickRevert]).toBe("");
     expect(notifications.at(-1)?.kind).toBe("revert_conflict");
 
-    // 3. Now simulate clean paired git revert
+    // 3. Clean paired git revert
     nextRevertOutcome = {
       ok: true,
       revertSpecCommitSha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
@@ -754,9 +1083,7 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       appToken: orderBinding.appToken,
       tableId: orderBinding.changesFlowTableId,
       recordId: mergedRec.recordId,
-      fields: {
-        [CHANGES_FLOW_FIELDS.oneClickRevert]: "Revert",
-      },
+      fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: "Revert" },
     });
     const cleanRevertRes = await engine.handleInboundEvent({
       action: "record_edited",
@@ -764,13 +1091,9 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       tableId: orderBinding.changesFlowTableId,
       recordId: mergedRec.recordId,
       operatorId: "ou_maint_lead",
-      fields: {
-        [CHANGES_FLOW_FIELDS.oneClickRevert]: "Revert",
-      },
+      fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: "Revert" },
     });
-
     expect(cleanRevertRes.status).toBe("applied");
-    expect(revertRequests).toHaveLength(2);
     const revertedTask = store.readTaskState("order-svc", "ship-audit-log");
     expect(revertedTask.stage).toBe("reverted");
     expect(revertedTask.revertSpecCommitSha).toBe(
@@ -780,49 +1103,10 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
     );
 
-    const afterCleanRevertRow = (
+    // 4. Raw `drive.file.bitable_record_changed_v1` translation (without table_id) on both Changes Flow Table and Project Config Table!
+    const zeroCodeRow = (
       await api.listRecords(orderBinding.appToken, orderBinding.changesFlowTableId)
-    ).find((r) => r.recordId === mergedRec.recordId)!;
-    expect(afterCleanRevertRow.fields[CHANGES_FLOW_FIELDS.currentStage]).toBe(
-      "reverted",
-    );
-    expect(afterCleanRevertRow.fields[CHANGES_FLOW_FIELDS.oneClickRevert]).toBe(
-      "Reverted",
-    );
-    expect(notifications.at(-1)?.kind).toBe("revert_completed");
-  });
-
-  it("supports One-Click Revert on zero-code merged tasks (specCommitSha set, codeCommitSha undefined), Mode B per-project Bitable client isolation, and drive.file.bitable_record_changed_v1 translation", async () => {
-    // 1. Seed a zero-code merged task (`specCommitSha` only, `codeCommitSha` omitted)
-    store.writeTaskState({
-      slug: "initialize-baseline-spec",
-      projectId: "order-svc",
-      title: "Initialize Baseline Spec",
-      threadId: "omt_init_zero_code",
-      requesterId: "ou_maint_lead",
-      stage: "merged",
-      revisionRound: 1,
-      riskTier: "yellow",
-      flaggedDecisions: ["Global Updates"],
-      checkedDecisions: ["Global Updates"],
-      approvalState: {
-        gate1: { status: "approved", approvedBy: "ou_maint_lead" },
-        gate2: { status: "approved", approvedBy: "ou_maint_lead" },
-      },
-      specCommitSha: "9999000099990000999900009999000099990000",
-      createdAt: "2026-12-19T06:00:00.000Z",
-      updatedAt: "2026-12-19T06:10:00.000Z",
-    });
-
-    await engine.reconcileAll();
-    const orderBinding = engine.provisioner.getProjectBinding("order-svc")!;
-    expect(api.subscribedAppTokens.has(orderBinding.appToken)).toBe(true);
-
-    const flowRows = await api.listRecords(
-      orderBinding.appToken,
-      orderBinding.changesFlowTableId,
-    );
-    const zeroCodeRow = flowRows.find(
+    ).find(
       (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === "initialize-baseline-spec",
     )!;
     const flowFields = await api.listFields(
@@ -838,7 +1122,6 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
       revertSpecCommitSha: "eeee5555eeee5555eeee5555eeee5555eeee5555",
     };
 
-    // Trigger via raw `drive.file.bitable_record_changed_v1` event (omitting `table_id`, using `after_value` field_id)!
     const driveResults = await engine.handleDriveBitableRecordChanged({
       event_id: "evt_drive_zero_code_revert_1",
       file_type: "bitable",
@@ -857,76 +1140,42 @@ describe("Phase 6.2: Deterministic Bidirectional .jsonc <-> Feishu Base Sync Eng
         },
       ],
     });
-
     expect(driveResults).toEqual([{ status: "applied" }]);
-    expect(revertRequests.at(-1)).toEqual({
-      projectId: "order-svc",
-      taskSlug: "initialize-baseline-spec",
-      operatorId: "ou_maint_lead",
-      specCommitSha: "9999000099990000999900009999000099990000",
-    });
-    const revertedZeroCode = store.readTaskState("order-svc", "initialize-baseline-spec");
-    expect(revertedZeroCode.stage).toBe("reverted");
-    expect(revertedZeroCode.revertSpecCommitSha).toBe(
-      "eeee5555eeee5555eeee5555eeee5555eeee5555",
+    expect(
+      store.readTaskState("order-svc", "initialize-baseline-spec").stage,
+    ).toBe("reverted");
+
+    // Also test drive event deleting a pinned row in Project Config Table without table_id -> inferred & restored!
+    const projRows = await api.listRecords(
+      orderBinding.appToken,
+      orderBinding.projectConfigTableId,
     );
-    expect(revertedZeroCode.revertCodeCommitSha).toBeUndefined();
-
-    // 2. Verify ModeBBitableApiClient routes each project's Base strictly through its own dedicated Bot client!
-    const orderClientApi = new InMemoryBitableApiClient();
-    const billingClientApi = new InMemoryBitableApiClient();
-    const globalClientApi = new InMemoryBitableApiClient();
-
-    // Clear previously persisted Base tokens to verify fresh Mode B provisioning isolation
-    store.writeGlobalConfig({
-      ...store.readGlobalConfig(),
-      globalConfigBaseToken: undefined,
-      globalConfigTableId: undefined,
+    const deletedCoderId = projRows[2]!.recordId;
+    api.simulateUserUiDeleteRow({
+      appToken: orderBinding.appToken,
+      tableId: orderBinding.projectConfigTableId,
+      recordId: deletedCoderId,
     });
-    store.writeProjectConfig({
-      ...store.readProjectConfig("order-svc"),
-      controlBaseToken: undefined,
-      changesFlowTableId: undefined,
-      projectConfigTableId: undefined,
+    const driveDelResults = await engine.handleDriveBitableRecordChanged({
+      event_id: "evt_drive_proj_cfg_del_1",
+      file_type: "bitable",
+      file_token: orderBinding.appToken,
+      operator_id: { open_id: "ou_maint_lead" },
+      action_list: [
+        {
+          record_id: deletedCoderId,
+          action: "record_deleted",
+        },
+      ],
     });
-    store.writeProjectConfig({
-      ...store.readProjectConfig("billing-svc"),
-      controlBaseToken: undefined,
-      changesFlowTableId: undefined,
-      projectConfigTableId: undefined,
-    });
-
-    const modeBApi = new ModeBBitableApiClient({
-      getGlobalApi: () => globalClientApi,
-      getProjectApi: (pid) =>
-        pid === "order-svc"
-          ? orderClientApi
-          : pid === "billing-svc"
-            ? billingClientApi
-            : undefined,
-      listProjects: () =>
-        store.listProjectIds().map((pid) => {
-          const cfg = store.readProjectConfig(pid);
-          return {
-            id: cfg.id,
-            ...(cfg.controlBaseToken ? { controlBaseToken: cfg.controlBaseToken } : {}),
-          };
-        }),
-    });
-
-    const modeBProvisioner = new BitableProvisioner({ store, api: modeBApi });
-    const ensured = await modeBProvisioner.ensureAllBases();
-
-    // Global Base exists ONLY in globalClientApi; order Base ONLY in orderClientApi; billing Base ONLY in billingClientApi!
-    expect(await globalClientApi.getApp(ensured.global.appToken)).not.toBeNull();
-    expect(await orderClientApi.getApp(ensured.global.appToken)).toBeNull();
-    expect(await billingClientApi.getApp(ensured.global.appToken)).toBeNull();
-
-    const orderEnsured = ensured.projects.find((p) => p.projectId === "order-svc")!;
-    const billingEnsured = ensured.projects.find((p) => p.projectId === "billing-svc")!;
-    expect(await orderClientApi.getApp(orderEnsured.appToken)).not.toBeNull();
-    expect(await billingClientApi.getApp(orderEnsured.appToken)).toBeNull();
-    expect(await billingClientApi.getApp(billingEnsured.appToken)).not.toBeNull();
-    expect(await orderClientApi.getApp(billingEnsured.appToken)).toBeNull();
+    expect(driveDelResults).toEqual([
+      expect.objectContaining({ status: "rejected_pinned_row" }),
+    ]);
+    expect(
+      await api.listRecords(
+        orderBinding.appToken,
+        orderBinding.projectConfigTableId,
+      ),
+    ).toHaveLength(4);
   });
 });

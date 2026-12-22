@@ -63,9 +63,18 @@ export interface RoleSyncUpdateListener {
   (projectId: string, roster: ProjectRoleRoster): void | Promise<void>;
 }
 
+export interface SyncProjectRolesOptions {
+  /**
+   * Optional fallback maintainer IDs preserved when Feishu chat metadata returns
+   * an empty maintainer set (e.g. immediately after unbound-group registration).
+   */
+  readonly fallbackMaintainers?: readonly string[];
+}
+
 export interface GroupRoleSynchronizerOptions {
   store: FeishuProjectStoreAdapter;
-  getClient: (projectId: string) => FeishuSdkClient | undefined;
+  getClient: (projectId?: string) => FeishuSdkClient | undefined;
+  getBotOpenId?: () => string | undefined | Promise<string | undefined>;
   onRolesUpdated?: RoleSyncUpdateListener;
 }
 
@@ -105,21 +114,45 @@ function buildRoster(params: {
     (id) => id !== botId && !maintainerSet.has(id),
   );
   return {
-    ownerId,
+    ownerId: ownerId === botId ? "" : ownerId,
     chatManagers,
     maintainers,
     members,
   };
 }
 
+function applyFallbackMaintainers(
+  roster: ProjectRoleRoster,
+  fallbackMaintainers: readonly string[] | undefined,
+  botOpenId?: string,
+): ProjectRoleRoster {
+  if (roster.maintainers.length > 0 || !fallbackMaintainers || fallbackMaintainers.length === 0) {
+    return roster;
+  }
+  const botId = botOpenId?.trim();
+  const preserved = normalizeIdList(fallbackMaintainers).filter((id) => id !== botId);
+  if (preserved.length === 0) {
+    return roster;
+  }
+  const preservedSet = new Set(preserved);
+  return {
+    ownerId: roster.ownerId,
+    chatManagers: roster.chatManagers,
+    maintainers: preserved,
+    members: roster.members.filter((id) => !preservedSet.has(id)),
+  };
+}
+
 /**
- * Live 1:1 Feishu group role synchronizer (`Mode B`).
+ * Live 1:1 Feishu group role synchronizer using the single global Feishu Bot client.
  * Maps `owner_id` union `chat_managers` (`user_manager_id_list`) -> `Maintainer`,
- * and all other human group members -> `Member`.
+ * and all other human group members -> `Member`, persisting exclusively to
+ * `projects/<id>/project.jsonc` without touching `config.jsonc`.
  */
 export class GroupRoleSynchronizer {
   private readonly store: FeishuProjectStoreAdapter;
-  private readonly getClient: (projectId: string) => FeishuSdkClient | undefined;
+  private readonly getClient: (projectId?: string) => FeishuSdkClient | undefined;
+  private readonly getBotOpenId?: () => string | undefined | Promise<string | undefined>;
   private readonly onRolesUpdated?: RoleSyncUpdateListener;
   private readonly rosters = new Map<string, ProjectRoleRoster>();
   private readonly lastApiFingerprints = new Map<string, string>();
@@ -128,21 +161,31 @@ export class GroupRoleSynchronizer {
   constructor(options: GroupRoleSynchronizerOptions) {
     this.store = options.store;
     this.getClient = options.getClient;
+    this.getBotOpenId = options.getBotOpenId;
     this.onRolesUpdated = options.onRolesUpdated;
   }
 
   /**
    * Fetch authoritative group metadata and full paginated member roster from Feishu OpenAPI,
-   * persist to `project.jsonc`, and trigger `Project Control Base` permission refresh.
+   * persist to `projects/<id>/project.jsonc`, and trigger `Project Control Base` permission refresh.
    */
-  async syncProjectRoles(projectId: string): Promise<ProjectRoleRoster> {
+  async syncProjectRoles(
+    projectId: string,
+    options?: SyncProjectRolesOptions,
+  ): Promise<ProjectRoleRoster> {
     const project = await this.requireProject(projectId);
     const client = this.requireClient(projectId);
-    const fetched = await this.fetchFromFeishuApi(client, project);
+    const botOpenId = await this.resolveBotOpenId();
+    const fetched = await this.fetchFromFeishuApi(client, project, botOpenId);
+    const effectiveRoster = applyFallbackMaintainers(
+      fetched.roster,
+      options?.fallbackMaintainers,
+      botOpenId,
+    );
 
     this.lastApiFingerprints.set(projectId, fetched.fingerprint);
-    await this.commitRoster(projectId, fetched.roster);
-    return fetched.roster;
+    await this.commitRoster(projectId, effectiveRoster);
+    return effectiveRoster;
   }
 
   /**
@@ -159,10 +202,11 @@ export class GroupRoleSynchronizer {
     payload: FeishuChatEventPayload,
   ): Promise<ProjectRoleRoster | null> {
     const project = await this.requireProject(projectId);
-    if (payload.chat_id && payload.chat_id.trim() !== project.chatId) {
+    if (payload.chat_id && payload.chat_id.trim() !== project.chatId.trim()) {
       return null;
     }
 
+    const botOpenId = await this.resolveBotOpenId();
     const client = this.getClient(projectId);
     let baseOwnerId = this.rosters.get(projectId)?.ownerId ?? project.maintainers[0] ?? "";
     let baseManagers = new Set<string>(
@@ -175,7 +219,7 @@ export class GroupRoleSynchronizer {
 
     if (client) {
       try {
-        const fetched = await this.fetchFromFeishuApi(client, project);
+        const fetched = await this.fetchFromFeishuApi(client, project, botOpenId);
         const previousFingerprint = this.lastApiFingerprints.get(projectId);
         if (previousFingerprint === undefined || fetched.fingerprint !== previousFingerprint) {
           this.lastApiFingerprints.set(projectId, fetched.fingerprint);
@@ -254,7 +298,7 @@ export class GroupRoleSynchronizer {
       ownerId: baseOwnerId,
       chatManagers: baseManagers,
       allMemberIds: baseAllMembers,
-      botOpenId: project.botOpenId,
+      botOpenId,
     });
 
     await this.commitRoster(projectId, nextRoster);
@@ -327,6 +371,19 @@ export class GroupRoleSynchronizer {
     return this.memberNames.get(projectId)?.get(userOpenId.trim());
   }
 
+  private async resolveBotOpenId(): Promise<string | undefined> {
+    const fromCallback = (await this.getBotOpenId?.())?.trim();
+    if (fromCallback) {
+      return fromCallback;
+    }
+    try {
+      const feishuConfig = await this.store.readFeishuConfig();
+      return feishuConfig.botOpenId?.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private getOrCreateNameMap(projectId: string): Map<string, string> {
     let map = this.memberNames.get(projectId);
     if (!map) {
@@ -350,6 +407,7 @@ export class GroupRoleSynchronizer {
   private async fetchFromFeishuApi(
     client: FeishuSdkClient,
     project: FeishuProjectBinding,
+    botOpenId?: string,
   ): Promise<{ roster: ProjectRoleRoster; fingerprint: string }> {
     const chatRes = (await client.im.chat.get({
       path: { chat_id: project.chatId },
@@ -425,7 +483,7 @@ export class GroupRoleSynchronizer {
       ownerId,
       chatManagers: managers,
       allMemberIds,
-      botOpenId: project.botOpenId,
+      botOpenId,
     });
 
     return {

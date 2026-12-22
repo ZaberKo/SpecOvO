@@ -2,46 +2,64 @@
  * Types and interfaces for SpecOvO's 3-tier Feishu Base (Bitable) control surfaces,
  * dual-lock role permission enforcement, and deterministic bidirectional `.jsonc` sync.
  *
- * Directly aligned with `src/storage/schemas.ts` (`GlobalConfig`, `ProjectConfig`, `TaskState`).
+ * Directly aligned with `src/storage/schemas.ts` (`FeishuConfig`, `Config`, `ProjectConfig`, `TaskState`).
  */
 
 import type {
-  CliAgentPreset,
-  CliEngine,
+  CodingHarness,
+  Config,
+  DevelopmentPermission,
+  DevelopmentRoleConfig,
+  FeishuConfig,
   GateApprovalRecord,
   GateApprovalStatus,
-  GlobalConfig,
-  OrchestratorConfig,
   ProjectConfig,
-  ProjectDefaults,
   RiskTier,
   TaskApprovalState,
   TaskStage,
   TaskState,
+  ThinkingLevel,
+  WorkflowRoleConfig,
 } from "../../storage/schemas.js";
 
-export type AllowedCliEngine = CliEngine;
+export type PinnedConfigRole = "orchestrator" | "subagent" | "coder" | "reviewer";
+export type AllowedCodingHarness = CodingHarness;
+export type BitableThinkingLevel = ThinkingLevel;
+export type BitableDevelopmentPermission = DevelopmentPermission;
+export type BitableWorkflowRoleConfig = WorkflowRoleConfig;
+export type BitableDevelopmentRoleConfig = DevelopmentRoleConfig;
+export type BitableFeishuConfig = FeishuConfig;
+export type BitableConfig = Config;
+export type BitableGlobalConfig = Config;
+export type BitableProjectOverrideConfig = Config;
+export type BitableProjectConfig = ProjectConfig;
 export type BitableTaskStage = TaskStage;
 export type BitableRiskTier = RiskTier;
 export type BitableGateKey = "gate1" | "gate2";
 export type BitableGateApprovalStatus = GateApprovalStatus;
 export type BitableGateApprovalRecord = GateApprovalRecord;
 export type BitableTaskApprovalState = TaskApprovalState;
-export type BitableOrchestratorConfig = OrchestratorConfig;
-export type BitableCliPreset = CliAgentPreset;
-export type BitableGlobalConfig = GlobalConfig;
-export type BitableProjectDefaults = ProjectDefaults;
-export type BitableProjectConfig = ProjectConfig;
 export type BitableTaskState = TaskState;
 
 /**
  * Local `.jsonc` store adapter interface decoupled from Feishu transport so both
- * `FileSystemBitableStateStore` / `src/storage` and test harnesses plug in cleanly.
+ * `SpecovoStore` (`src/storage`) and test harnesses plug in cleanly while keeping
+ * machine-managed binding files (`feishu.jsonc`, `projects/<id>/project.jsonc`)
+ * strictly separated from symmetric runtime config files (`config.jsonc`, `projects/<id>/config.jsonc`).
  */
 export interface BitableStateStore {
   readonly specovoHome: string;
-  readGlobalConfig(): Promise<BitableGlobalConfig> | BitableGlobalConfig;
-  writeGlobalConfig(config: BitableGlobalConfig): Promise<void> | void;
+  readFeishuConfig(): Promise<BitableFeishuConfig> | BitableFeishuConfig;
+  writeFeishuConfig(config: BitableFeishuConfig): Promise<void> | void;
+  readGlobalConfig(): Promise<BitableConfig> | BitableConfig;
+  writeGlobalConfig(config: BitableConfig): Promise<void> | void;
+  readProjectOverrideConfig(
+    projectId: string,
+  ): Promise<BitableConfig | undefined> | BitableConfig | undefined;
+  writeProjectOverrideConfig(
+    projectId: string,
+    config: BitableConfig,
+  ): Promise<void> | void;
   listProjectIds(): Promise<string[]> | string[];
   readProjectConfig(
     projectId: string,
@@ -163,7 +181,7 @@ export interface BitableCollaboratorEntry {
 }
 
 /**
- * Abstracted Feishu Bitable & Drive Permission OpenAPI client.
+ * Abstracted Feishu Bitable & Drive Permission OpenAPI client backed by the single global Feishu Bot.
  */
 export interface BitableApiClient {
   createApp(params: { name: string; folderToken?: string }): Promise<BitableAppMeta>;
@@ -229,6 +247,7 @@ export interface GlobalBaseBinding {
   appToken: string;
   url: string;
   globalAgentConfigTableId: string;
+  globalConfigTableId: string;
 }
 
 export interface ProjectBaseBinding {
@@ -349,11 +368,15 @@ export interface BitableSyncCallbacks {
     request: PairedRevertRequest,
   ) => Promise<PairedRevertResult> | PairedRevertResult;
   onGlobalConfigUpdated?: (
-    config: BitableGlobalConfig,
+    config: BitableConfig,
+  ) => Promise<void> | void;
+  onProjectOverrideConfigUpdated?: (
+    projectId: string,
+    config: BitableConfig,
   ) => Promise<void> | void;
   onProjectConfigUpdated?: (
     projectId: string,
-    config: BitableProjectConfig,
+    config: BitableConfig,
   ) => Promise<void> | void;
 }
 

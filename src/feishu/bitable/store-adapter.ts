@@ -1,24 +1,42 @@
 import { SpecovoStore } from "../../storage/index.js";
 import type {
-  BitableGlobalConfig,
+  BitableConfig,
+  BitableFeishuConfig,
   BitableProjectConfig,
   BitableStateStore,
   BitableTaskState,
 } from "./types.js";
 
 /**
- * Adapts a `SpecovoStore` instance from `src/storage` into `BitableStateStore`.
+ * Adapts a `SpecovoStore` instance from `src/storage` into `BitableStateStore`,
+ * strictly isolating `feishu.jsonc` / `projects/<id>/project.jsonc` binding writes
+ * from `config.jsonc` / `projects/<id>/config.jsonc` runtime configuration writes.
  */
 export function createBitableStoreAdapter(store: SpecovoStore): BitableStateStore {
   return {
     get specovoHome(): string {
       return store.homeDir;
     },
-    readGlobalConfig(): BitableGlobalConfig {
+    readFeishuConfig(): BitableFeishuConfig {
+      return store.readFeishuConfig();
+    },
+    writeFeishuConfig(config: BitableFeishuConfig): void {
+      store.writeFeishuConfig(config);
+    },
+    readGlobalConfig(): BitableConfig {
       return store.readGlobalConfig();
     },
-    writeGlobalConfig(config: BitableGlobalConfig): void {
+    writeGlobalConfig(config: BitableConfig): void {
       store.writeGlobalConfig(config);
+    },
+    readProjectOverrideConfig(projectId: string): BitableConfig | undefined {
+      return store.readProjectOverrideConfig(projectId);
+    },
+    writeProjectOverrideConfig(
+      projectId: string,
+      config: BitableConfig,
+    ): void {
+      store.writeProjectOverrideConfig(projectId, config);
     },
     listProjectIds(): string[] {
       return store.listProjectIds();
@@ -35,7 +53,7 @@ export function createBitableStoreAdapter(store: SpecovoStore): BitableStateStor
           `Project ID mismatch: cannot write id "${config.id}" to project "${projectId}"`,
         );
       }
-      store.writeProjectConfig(config);
+      store.writeProjectConfig(projectId, config);
     },
     listTaskSlugs(projectId: string): string[] {
       return store.listTaskSlugs(projectId);
@@ -53,7 +71,7 @@ export function createBitableStoreAdapter(store: SpecovoStore): BitableStateStor
           `Task identity mismatch: cannot write "${task.projectId}/${task.slug}" to "${projectId}/${slug}"`,
         );
       }
-      store.writeTaskState(task);
+      store.writeTaskState(projectId, slug, task);
     },
   };
 }

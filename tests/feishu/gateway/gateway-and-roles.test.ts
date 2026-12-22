@@ -1,28 +1,44 @@
-import * as fs from "node:fs/promises";
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalCardsController, APPROVAL_CARD_ACTIONS } from "../../../src/feishu/cards/index.js";
 import {
   DEFAULT_PRE_INIT_BLOCK_REPLY,
+  GlobalFeishuGateway,
   MultiProjectFeishuGateway,
+  parseUnboundBindArguments,
+  type DirectMessageEvent,
   type FeishuWsClientLike,
 } from "../../../src/feishu/gateway/index.js";
 import type {
+  FeishuBitableRecordChangedEvent,
   FeishuIncomingMessageEvent,
+  FeishuProjectBinding,
   FeishuSdkClient,
   ProjectRoleRoster,
   RoutedOrchestratorTurn,
 } from "../../../src/feishu/types.js";
-import { MissingSecretEnvError, SpecovoStore } from "../../../src/storage/index.js";
+import { MissingSecretEnvError, SpecovoStore, StorageError } from "../../../src/storage/index.js";
 
-interface MockFeishuEnvironment {
+const execFileAsync = promisify(execFile);
+
+interface MockChatGroupState {
+  ownerId: string;
+  managers: string[];
+  members: Array<{ member_id: string; name: string }>;
+}
+
+interface MockGlobalFeishuEnvironment {
   client: FeishuSdkClient;
-  wsClient: FeishuWsClientLike & { started: boolean; closed: boolean };
-  chatOwnerId: string;
-  chatManagers: string[];
-  chatMembers: Array<{ member_id: string; name: string }>;
+  wsClient: FeishuWsClientLike & { startedCount: number; started: boolean; closed: boolean };
+  sdkClientCreateCount: number;
+  wsClientCreateCount: number;
+  botOpenId: string;
+  chats: Map<string, MockChatGroupState>;
   repliesSent: Array<{
     replyToMessageId: string;
     msgType: string;
@@ -37,26 +53,36 @@ interface MockFeishuEnvironment {
   cardsUpdated: Array<{ cardId: string; cardJson: string }>;
 }
 
-function createMockFeishuEnv(init: {
-  ownerId: string;
-  managers: string[];
-  members: Array<{ member_id: string; name: string }>;
+function createMockGlobalFeishuEnv(init: {
   botOpenId?: string;
-}): MockFeishuEnvironment {
+  chats?: Record<string, MockChatGroupState>;
+}): MockGlobalFeishuEnvironment {
   let cardCounter = 0;
   let replyCounter = 0;
 
-  const envObj: MockFeishuEnvironment = {
-    chatOwnerId: init.ownerId,
-    chatManagers: [...init.managers],
-    chatMembers: [...init.members],
+  const chats = new Map<string, MockChatGroupState>();
+  for (const [chatId, state] of Object.entries(init.chats ?? {})) {
+    chats.set(chatId, {
+      ownerId: state.ownerId,
+      managers: [...state.managers],
+      members: state.members.map((m) => ({ ...m })),
+    });
+  }
+
+  const envObj: MockGlobalFeishuEnvironment = {
+    botOpenId: init.botOpenId ?? "ou_global_bot",
+    chats,
+    sdkClientCreateCount: 0,
+    wsClientCreateCount: 0,
     repliesSent: [],
     dmsSent: [],
     cardsUpdated: [],
     wsClient: {
+      startedCount: 0,
       started: false,
       closed: false,
       async start() {
+        this.startedCount += 1;
         this.started = true;
       },
       close() {
@@ -71,44 +97,54 @@ function createMockFeishuEnv(init: {
       if (opts.url === "/open-apis/bot/v3/info") {
         return {
           code: 0,
-          bot: { open_id: init.botOpenId ?? "ou_bot_default" },
+          bot: { open_id: envObj.botOpenId },
         };
       }
       return { code: 0, data: {} };
     }) as unknown as FeishuSdkClient["request"],
     im: {
       chat: {
-        get: vi.fn(async () => ({
-          code: 0,
-          data: {
-            owner_id: envObj.chatOwnerId,
-            user_manager_id_list: [...envObj.chatManagers],
-          },
-        })),
-      },
-      chatMembers: {
-        get: vi.fn(async (payload?: { params?: { page_token?: string } }) => {
-          const pageToken = payload?.params?.page_token;
-          if (!pageToken) {
-            const firstHalf = envObj.chatMembers.slice(0, 2);
-            const hasMore = envObj.chatMembers.length > 2;
-            return {
-              code: 0,
-              data: {
-                items: firstHalf,
-                has_more: hasMore,
-                ...(hasMore ? { page_token: "page_2" } : {}),
-              },
-            };
-          }
+        get: vi.fn(async (payload: { path: { chat_id: string } }) => {
+          const group = envObj.chats.get(payload.path.chat_id);
           return {
             code: 0,
             data: {
-              items: envObj.chatMembers.slice(2),
-              has_more: false,
+              owner_id: group?.ownerId ?? "",
+              user_manager_id_list: [...(group?.managers ?? [])],
             },
           };
         }),
+      },
+      chatMembers: {
+        get: vi.fn(
+          async (payload: {
+            path: { chat_id: string };
+            params?: { page_token?: string };
+          }) => {
+            const group = envObj.chats.get(payload.path.chat_id);
+            const allItems = group?.members ?? [];
+            const pageToken = payload?.params?.page_token;
+            if (!pageToken) {
+              const firstHalf = allItems.slice(0, 2);
+              const hasMore = allItems.length > 2;
+              return {
+                code: 0,
+                data: {
+                  items: firstHalf,
+                  has_more: hasMore,
+                  ...(hasMore ? { page_token: "page_2" } : {}),
+                },
+              };
+            }
+            return {
+              code: 0,
+              data: {
+                items: allItems.slice(2),
+                has_more: false,
+              },
+            };
+          },
+        ),
       },
       message: {
         reply: vi.fn(
@@ -183,67 +219,339 @@ function createMockFeishuEnv(init: {
   return envObj;
 }
 
-describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thread Router", () => {
+async function initTempGitRepo(repoDir: string, branch = "main"): Promise<void> {
+  await fs.mkdir(repoDir, { recursive: true });
+  await execFileAsync("git", ["init", "-b", branch, repoDir]);
+  await execFileAsync("git", ["-C", repoDir, "config", "user.email", "test@specovo.local"]);
+  await execFileAsync("git", ["-C", repoDir, "config", "user.name", "SpecOvO Test"]);
+  await fs.writeFile(path.join(repoDir, "README.md"), "# Test Repo\n", "utf8");
+  await execFileAsync("git", ["-C", repoDir, "add", "README.md"]);
+  await execFileAsync("git", ["-C", repoDir, "commit", "-m", "chore: initial commit"]);
+}
+
+describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Unbound Repo Registration", () => {
   let tempRoot: string;
   let specovoHome: string;
-  let repoA: string;
-  let repoB: string;
+  let repoAlpha: string;
+  let repoBeta: string;
   let store: SpecovoStore;
 
   beforeEach(async () => {
     tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "specovo-feishu-gw-"));
     specovoHome = path.join(tempRoot, "home");
-    repoA = path.join(tempRoot, "repo-order");
-    repoB = path.join(tempRoot, "repo-billing");
-    await fs.mkdir(repoA, { recursive: true });
-    await fs.mkdir(repoB, { recursive: true });
+    repoAlpha = path.join(tempRoot, "repo-alpha");
+    repoBeta = path.join(tempRoot, "repo-beta");
+    await fs.mkdir(repoAlpha, { recursive: true });
+    await fs.mkdir(repoBeta, { recursive: true });
 
     store = new SpecovoStore({
       homeDir: specovoHome,
-      env: {
-        FEISHU_ORDER_SECRET: "order-test-secret-val",
-        FEISHU_BILLING_SECRET: "billing-test-secret-val",
+      env: {},
+    });
+    store.initializeSync({
+      initialFeishuConfig: {
+        appId: "cli_global_specovo_bot",
+        appSecretEnvVar: "FEISHU_APP_SECRET",
+        domain: "feishu",
+        globalAdmins: ["ou_global_admin"],
+        globalConfigBaseToken: "bascn_global_cfg",
       },
     });
-    store.initializeSync();
+    store.upsertDotEnv({
+      FEISHU_APP_SECRET: "dot-env-global-bot-secret",
+    });
   });
 
   afterEach(async () => {
-    // Leave zero dangling connections; temp dirs reside in /tmp and clean up via fs without `rm` shell commands.
+    // Ephemeral directories reside under os.tmpdir(); zero `rm` commands executed.
   });
 
-  it("syncs group roles on startup and immediately promotes chat_managers to Maintainer on chat events", async () => {
+  it("connects ONE global Bot from feishu.jsonc + .env, routes concurrent @Bot turns across isolated project groups (oc_alpha, oc_beta), and never touches projects/<id>/config.jsonc comments", async () => {
+    expect(MultiProjectFeishuGateway).toBe(GlobalFeishuGateway);
+
+    store.writeProjectConfig({
+      id: "alpha",
+      repoPath: repoAlpha,
+      baseBranch: "main",
+      chatId: "oc_alpha",
+      maintainers: [],
+      members: [],
+      initialized: true,
+      controlBaseToken: "bascn_alpha_ctrl",
+    });
+    store.writeProjectConfig({
+      id: "beta",
+      repoPath: repoBeta,
+      baseBranch: "develop",
+      chatId: "oc_beta",
+      maintainers: [],
+      members: [],
+      initialized: true,
+      controlBaseToken: "bascn_beta_ctrl",
+    });
+
+    // Write custom JSONC with comments into `projects/alpha/config.jsonc` and `projects/beta/config.jsonc`
+    const alphaOverridePath = store.paths.projectOverrideConfigPath("alpha");
+    const alphaRawWithComments = [
+      "// Custom hand-authored comment in projects/alpha/config.jsonc",
+      "{",
+      '  "$schema": "../../schemas/config.schema.json",',
+      "  // Alpha prefers opus for orchestrator",
+      '  "workflow": {',
+      '    "orchestrator": {',
+      '      "model": "claude-opus-4-6"',
+      "    }",
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    await fs.writeFile(alphaOverridePath, alphaRawWithComments, "utf8");
+
+    // Notice `ou_shared_person` is Group Owner (`Maintainer`) in `oc_alpha`,
+    // but only a regular `Member` in `oc_beta`! Also omit `botOpenId` in `feishu.jsonc`
+    // so `/open-apis/bot/v3/info` probe discovers `ou_global_bot` and excludes it from human rosters.
+    const mockEnv = createMockGlobalFeishuEnv({
+      botOpenId: "ou_global_bot",
+      chats: {
+        oc_alpha: {
+          ownerId: "ou_shared_person",
+          managers: ["ou_alpha_mgr"],
+          members: [
+            { member_id: "ou_shared_person", name: "Shared Lead" },
+            { member_id: "ou_alpha_mgr", name: "Alpha Manager" },
+            { member_id: "ou_alpha_dev", name: "Alpha Dev" },
+            { member_id: "ou_global_bot", name: "SpecOvO Bot" },
+          ],
+        },
+        oc_beta: {
+          ownerId: "ou_beta_owner",
+          managers: [],
+          members: [
+            { member_id: "ou_beta_owner", name: "Beta Owner" },
+            { member_id: "ou_shared_person", name: "Shared Lead" },
+            { member_id: "ou_global_bot", name: "SpecOvO Bot" },
+          ],
+        },
+      },
+    });
+
+    const turns: RoutedOrchestratorTurn[] = [];
+    const bitableEvents: Array<{ projectId: string; token?: string }> = [];
+    const cardEvents: Array<{ projectId: string; actionName?: string }> = [];
+    const dmEvents: DirectMessageEvent[] = [];
+
+    const gateway = new GlobalFeishuGateway({
+      store,
+      onOrchestratorTurn: async (turn) => {
+        turns.push(turn);
+      },
+      onBitableRecordChanged: (projectId, evt: FeishuBitableRecordChangedEvent) => {
+        bitableEvents.push({ projectId, token: evt.file_token });
+      },
+      onCardAction: (projectId, evt) => {
+        cardEvents.push({
+          projectId,
+          actionName: String(evt.action?.value?.action ?? ""),
+        });
+        return { toast: { type: "info", content: `handled:${projectId}` } };
+      },
+      onDirectMessage: (dm) => {
+        dmEvents.push(dm);
+      },
+      createSdkClient: () => {
+        mockEnv.sdkClientCreateCount += 1;
+        return mockEnv.client;
+      },
+      createWsClient: () => {
+        mockEnv.wsClientCreateCount += 1;
+        return mockEnv.wsClient;
+      },
+      createEventDispatcher: () =>
+        new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
+    });
+
+    const globalConn = await gateway.startAll();
+
+    // Strictly ONE global SDK client and ONE global WSClient started across both projects
+    expect(mockEnv.sdkClientCreateCount).toBe(1);
+    expect(mockEnv.wsClientCreateCount).toBe(1);
+    expect(mockEnv.wsClient.startedCount).toBe(1);
+    expect(globalConn.botOpenId).toBe("ou_global_bot");
+    expect(gateway.getGlobalConnection()).toBe(globalConn);
+    expect(gateway.getClient()).toBe(mockEnv.client);
+    expect(gateway.getClient("alpha")).toBe(mockEnv.client);
+    expect(gateway.getClient("beta")).toBe(mockEnv.client);
+    expect(gateway.listActiveProjectIds().sort()).toEqual(["alpha", "beta"]);
+
+    // Bot is excluded from both projects' maintainers & members
+    const alphaCfg = store.readProjectConfig("alpha");
+    const betaCfg = store.readProjectConfig("beta");
+    expect(alphaCfg.maintainers).toEqual(["ou_alpha_mgr", "ou_shared_person"]);
+    expect(alphaCfg.members).toEqual(["ou_alpha_dev"]);
+    expect(betaCfg.maintainers).toEqual(["ou_beta_owner"]);
+    expect(betaCfg.members).toEqual(["ou_shared_person"]);
+
+    // Dispatch concurrent `@Bot` turns from `ou_shared_person` in `oc_alpha` and `oc_beta` simultaneously
+    await Promise.all([
+      globalConn.eventDispatcher.invoke(
+        {
+          schema: "2.0",
+          header: { event_id: "evt_alpha_1", event_type: "im.message.receive_v1" },
+          event: {
+            sender: { sender_type: "user", sender_id: { open_id: "ou_shared_person" } },
+            message: {
+              message_id: "om_alpha_1",
+              chat_id: "oc_alpha",
+              chat_type: "group",
+              message_type: "text",
+              content: JSON.stringify({ text: "@_user_1 implement alpha rate limit" }),
+              mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
+            },
+          },
+        },
+        { needCheck: false },
+      ),
+      globalConn.eventDispatcher.invoke(
+        {
+          schema: "2.0",
+          header: { event_id: "evt_beta_1", event_type: "im.message.receive_v1" },
+          event: {
+            sender: { sender_type: "user", sender_id: { open_id: "ou_shared_person" } },
+            message: {
+              message_id: "om_beta_1",
+              chat_id: "oc_beta",
+              chat_type: "group",
+              message_type: "text",
+              content: JSON.stringify({ text: "@_user_1 implement beta invoice hook" }),
+              mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
+            },
+          },
+        },
+        { needCheck: false },
+      ),
+    ]);
+
+    expect(turns).toHaveLength(2);
+    const alphaTurn = turns.find((t) => t.projectId === "alpha");
+    const betaTurn = turns.find((t) => t.projectId === "beta");
+    expect(alphaTurn?.chatId).toBe("oc_alpha");
+    expect(alphaTurn?.senderRole).toBe("Maintainer");
+    expect(alphaTurn?.text).toBe("implement alpha rate limit");
+    expect(betaTurn?.chatId).toBe("oc_beta");
+    expect(betaTurn?.senderRole).toBe("Member");
+    expect(betaTurn?.text).toBe("implement beta invoice hook");
+
+    // Verify Bitable record events route by `controlBaseToken` vs `globalConfigBaseToken`
+    await globalConn.eventDispatcher.invoke(
+      {
+        schema: "2.0",
+        header: { event_id: "evt_bitable_1", event_type: "drive.file.bitable_record_changed_v1" },
+        event: { file_token: "bascn_beta_ctrl", table_id: "tbl_1", action_list: [] },
+      },
+      { needCheck: false },
+    );
+    await globalConn.eventDispatcher.invoke(
+      {
+        schema: "2.0",
+        header: { event_id: "evt_bitable_2", event_type: "drive.file.bitable_record_changed_v1" },
+        event: { file_token: "bascn_global_cfg", table_id: "tbl_g", action_list: [] },
+      },
+      { needCheck: false },
+    );
+    expect(bitableEvents).toEqual([
+      { projectId: "beta", token: "bascn_beta_ctrl" },
+      { projectId: "global", token: "bascn_global_cfg" },
+    ]);
+
+    // Verify Card action trigger routing by `action.value.projectId` and fallback `context.open_chat_id`
+    await globalConn.eventDispatcher.invoke(
+      {
+        schema: "2.0",
+        header: { event_id: "evt_card_1", event_type: "card.action.trigger" },
+        event: {
+          operator: { open_id: "ou_shared_person" },
+          action: { value: { projectId: "alpha", action: "approve" } },
+        },
+      },
+      { needCheck: false },
+    );
+    await globalConn.eventDispatcher.invoke(
+      {
+        schema: "2.0",
+        header: { event_id: "evt_card_2", event_type: "card.action.trigger" },
+        event: {
+          operator: { open_id: "ou_beta_owner" },
+          action: { value: { action: "remind" } },
+          context: { open_chat_id: "oc_beta" },
+        },
+      },
+      { needCheck: false },
+    );
+    expect(cardEvents).toEqual([
+      { projectId: "alpha", actionName: "approve" },
+      { projectId: "beta", actionName: "remind" },
+    ]);
+
+    // Verify P2P DM routing on `handleIncomingEvent` passes `projectId: ""`
+    const p2pOutcome = await gateway.router.handleIncomingEvent({
+      event_id: "evt_dm_1",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      message: {
+        message_id: "om_dm_msg_1",
+        chat_id: "oc_p2p_admin",
+        chat_type: "p2p",
+        message_type: "text",
+        content: JSON.stringify({ text: "/config" }),
+      },
+    });
+    expect(p2pOutcome).toEqual({
+      kind: "ignored_unbound_chat",
+      messageId: "om_dm_msg_1",
+      chatId: "oc_p2p_admin",
+    });
+    expect(dmEvents).toHaveLength(1);
+    expect(dmEvents[0]?.projectId).toBe("");
+    expect(dmEvents[0]?.text).toBe("/config");
+
+    // Verify `projects/alpha/config.jsonc` comments remained 100% untouched!
+    const alphaRawAfter = await fs.readFile(alphaOverridePath, "utf8");
+    expect(alphaRawAfter).toBe(alphaRawWithComments);
+
+    gateway.stop();
+    expect(mockEnv.wsClient.closed).toBe(true);
+  });
+
+  it("syncs group roles on startup and immediately promotes chat_managers to Maintainer on chat events for approval cards", async () => {
     store.writeProjectConfig({
       id: "order-svc",
-      repoPath: repoA,
+      repoPath: repoAlpha,
       baseBranch: "develop",
-      appId: "cli_order_app",
-      appSecretEnvVar: "FEISHU_ORDER_SECRET",
-      botOpenId: "ou_order_bot",
       chatId: "oc_order_group",
       maintainers: [],
       members: [],
       initialized: true,
-      defaults: { coder: "cc", reviewer: "codex" },
     });
 
-    const mockEnv = createMockFeishuEnv({
-      ownerId: "ou_owner",
-      managers: ["ou_admin_initial"],
-      members: [
-        { member_id: "ou_owner", name: "Alice Owner" },
-        { member_id: "ou_admin_initial", name: "Bob Admin" },
-        { member_id: "ou_123", name: "Charlie Dev" },
-        { member_id: "ou_456", name: "Dana Member" },
-        { member_id: "ou_order_bot", name: "Order Bot" },
-      ],
-      botOpenId: "ou_order_bot",
+    const mockEnv = createMockGlobalFeishuEnv({
+      botOpenId: "ou_global_bot",
+      chats: {
+        oc_order_group: {
+          ownerId: "ou_owner",
+          managers: ["ou_admin_initial"],
+          members: [
+            { member_id: "ou_owner", name: "Alice Owner" },
+            { member_id: "ou_admin_initial", name: "Bob Admin" },
+            { member_id: "ou_123", name: "Charlie Dev" },
+            { member_id: "ou_456", name: "Dana Member" },
+            { member_id: "ou_global_bot", name: "SpecOvO Bot" },
+          ],
+        },
+      },
     });
 
     const roleRefreshCallbacks: Array<{ projectId: string; roster: ProjectRoleRoster }> = [];
-    const gateway = new MultiProjectFeishuGateway({
+    const gateway = new GlobalFeishuGateway({
       store,
-      env: { FEISHU_ORDER_SECRET: "order-test-secret-val" },
       onOrchestratorTurn: () => {},
       onRolesUpdated: (projectId, roster) => {
         roleRefreshCallbacks.push({ projectId, roster });
@@ -254,16 +562,14 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
     });
 
-    const conn = await gateway.startProject("order-svc");
+    const conn = await gateway.registerProject("order-svc");
     expect(mockEnv.wsClient.started).toBe(true);
 
-    // Startup paginated role sync persisted directly to `projects/order-svc/project.jsonc`
     const afterStart = store.readProjectConfig("order-svc");
     expect(afterStart.maintainers).toEqual(["ou_admin_initial", "ou_owner"]);
     expect(afterStart.members).toEqual(["ou_123", "ou_456"]);
     expect(roleRefreshCallbacks).toHaveLength(1);
 
-    // Before promotion, `ou_123` is rejected when trying to approve Gate 1
     const approvalController = new ApprovalCardsController({
       client: mockEnv.client,
       approvalSessionId: "sess_1",
@@ -274,7 +580,7 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
       riskTier: "green",
       verdictSummary: "Routine CSV export addition.",
       reviewDocUrl: "https://feishu.cn/docx/doc_123",
-      l1DecisionHeadlines: ["🟢 Add UTF-8 CSV export endpoint"],
+      l1DecisionHeadlines: ["Add UTF-8 CSV export endpoint"],
       getMaintainers: () =>
         store.readProjectConfig("order-svc").maintainers.map((id) => ({
           openId: id,
@@ -289,7 +595,7 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
     expect(deniedAttempt.toast?.type).toBe("error");
     expect(approvalController.isLocked()).toBe(false);
 
-    // WHEN Feishu Group Owner promotes `ou_123` to Group Admin (`chat_managers`)
+    // Promote `ou_123` to Group Admin (`chat_managers`) via the single global EventDispatcher
     await conn.eventDispatcher.invoke(
       {
         schema: "2.0",
@@ -307,13 +613,10 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
       { needCheck: false },
     );
 
-    // THEN SpecOvO updates `project.jsonc` `maintainers`, refreshes `Project Control Base` permissions,
-    // and accepts `ou_123` on Gate-1/Gate-2 approvals!
     const afterPromotion = store.readProjectConfig("order-svc");
     expect(afterPromotion.maintainers).toEqual(["ou_123", "ou_admin_initial", "ou_owner"]);
     expect(afterPromotion.members).toEqual(["ou_456"]);
     expect(roleRefreshCallbacks).toHaveLength(2);
-    expect(roleRefreshCallbacks[1]?.roster.maintainers).toContain("ou_123");
 
     const acceptedAttempt = await approvalController.handleCardAction({
       operator: { open_id: "ou_123" },
@@ -324,7 +627,7 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
     expect(approvalController.getResolution()?.handledById).toBe("ou_123");
     expect(approvalController.getResolution()?.handledByName).toBe("Charlie Dev");
 
-    // Also verify member withdrawal removes them from project roster
+    // Member withdrawal removes `ou_456` from `project.jsonc`
     await conn.eventDispatcher.invoke(
       {
         schema: "2.0",
@@ -340,41 +643,41 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
       { needCheck: false },
     );
     expect(store.readProjectConfig("order-svc").members).toEqual([]);
+    expect(store.hasProjectOverrideConfig("order-svc")).toBe(false);
 
     gateway.stopAll();
-    expect(mockEnv.wsClient.closed).toBe(true);
   });
 
-  it("routes main-group @Bot and in-thread follow-ups (without @Bot) to the same threadId while ignoring unmentioned main-group chatter without local chat-log files", async () => {
+  it("routes main-group @Bot and in-thread follow-ups (without @Bot) to the same threadId while ignoring unmentioned main-group chatter", async () => {
+    store.updateFeishuConfig((curr) => ({ ...curr, botOpenId: "ou_global_bot" }));
     store.writeProjectConfig({
       id: "order-svc",
-      repoPath: repoA,
+      repoPath: repoAlpha,
       baseBranch: "main",
-      appId: "cli_order_app",
-      appSecretEnvVar: "FEISHU_ORDER_SECRET",
-      botOpenId: "ou_order_bot",
       chatId: "oc_order_group",
       maintainers: ["ou_owner"],
       members: ["ou_user_a", "ou_user_b"],
       initialized: true,
-      defaults: { coder: "cc", reviewer: "codex" },
     });
 
-    const mockEnv = createMockFeishuEnv({
-      ownerId: "ou_owner",
-      managers: [],
-      members: [
-        { member_id: "ou_owner", name: "Owner" },
-        { member_id: "ou_user_a", name: "User A" },
-        { member_id: "ou_user_b", name: "User B" },
-      ],
-      botOpenId: "ou_order_bot",
+    const mockEnv = createMockGlobalFeishuEnv({
+      botOpenId: "ou_global_bot",
+      chats: {
+        oc_order_group: {
+          ownerId: "ou_owner",
+          managers: [],
+          members: [
+            { member_id: "ou_owner", name: "Owner" },
+            { member_id: "ou_user_a", name: "User A" },
+            { member_id: "ou_user_b", name: "User B" },
+          ],
+        },
+      },
     });
 
     const turns: RoutedOrchestratorTurn[] = [];
-    const gateway = new MultiProjectFeishuGateway({
+    const gateway = new GlobalFeishuGateway({
       store,
-      env: { FEISHU_ORDER_SECRET: "order-test-secret-val" },
       onOrchestratorTurn: (turn) => {
         turns.push(turn);
       },
@@ -384,15 +687,11 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
     });
 
-    await gateway.startProject("order-svc");
+    await gateway.startAll();
 
-    // 1. User A posts `@Bot add CSV export` in the main group
     const msg1: FeishuIncomingMessageEvent = {
       event_id: "evt_1",
-      sender: {
-        sender_type: "user",
-        sender_id: { open_id: "ou_user_a" },
-      },
+      sender: { sender_type: "user", sender_id: { open_id: "ou_user_a" } },
       message: {
         message_id: "om_msg_100",
         chat_id: "oc_order_group",
@@ -400,25 +699,15 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         message_type: "text",
         create_time: "1734600000000",
         content: JSON.stringify({ text: "@_user_1 add CSV export" }),
-        mentions: [
-          {
-            key: "@_user_1",
-            id: { open_id: "ou_order_bot" },
-            name: "SpecOvO",
-          },
-        ],
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" }, name: "SpecOvO" }],
       },
     };
-    const outcome1 = await gateway.router.handleIncomingMessage("order-svc", msg1);
+    const outcome1 = await gateway.router.handleIncomingEvent(msg1);
     expect(outcome1.kind).toBe("routed_to_orchestrator");
 
-    // 2. User A replies `include header timestamps` inside the created thread WITHOUT `@Bot`
     const msg2: FeishuIncomingMessageEvent = {
       event_id: "evt_2",
-      sender: {
-        sender_type: "user",
-        sender_id: { open_id: "ou_user_a" },
-      },
+      sender: { sender_type: "user", sender_id: { open_id: "ou_user_a" } },
       message: {
         message_id: "om_msg_101",
         root_id: "om_msg_100",
@@ -431,16 +720,12 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         content: JSON.stringify({ text: "include header timestamps" }),
       },
     };
-    const outcome2 = await gateway.router.handleIncomingMessage("order-svc", msg2);
+    const outcome2 = await gateway.router.handleIncomingEvent(msg2);
     expect(outcome2.kind).toBe("routed_to_orchestrator");
 
-    // 3. Another in-thread follow-up carrying only `thread_id: "omt_feishu_thread_1"` also routes to the same threadId!
     const msg2b: FeishuIncomingMessageEvent = {
       event_id: "evt_2b",
-      sender: {
-        sender_type: "user",
-        sender_id: { open_id: "ou_user_b" },
-      },
+      sender: { sender_type: "user", sender_id: { open_id: "ou_user_b" } },
       message: {
         message_id: "om_msg_102",
         thread_id: "omt_feishu_thread_1",
@@ -451,16 +736,12 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         content: JSON.stringify({ text: "make timestamps UTC ISO-8601" }),
       },
     };
-    const outcome2b = await gateway.router.handleIncomingMessage("order-svc", msg2b);
+    const outcome2b = await gateway.router.handleIncomingEvent(msg2b);
     expect(outcome2b.kind).toBe("routed_to_orchestrator");
 
-    // 4. User B chats casually in the main group WITHOUT `@Bot`
     const msg3: FeishuIncomingMessageEvent = {
       event_id: "evt_3",
-      sender: {
-        sender_type: "user",
-        sender_id: { open_id: "ou_user_b" },
-      },
+      sender: { sender_type: "user", sender_id: { open_id: "ou_user_b" } },
       message: {
         message_id: "om_msg_103",
         chat_id: "oc_order_group",
@@ -470,14 +751,12 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         content: JSON.stringify({ text: "anyone up for lunch at noon?" }),
       },
     };
-    const outcome3 = await gateway.router.handleIncomingMessage("order-svc", msg3);
+    const outcome3 = await gateway.router.handleIncomingEvent(msg3);
     expect(outcome3.kind).toBe("logged_main_group_chatter");
 
-    // 5. Duplicate delivery of msg1 is ignored
-    const dupOutcome = await gateway.router.handleIncomingMessage("order-svc", msg1);
+    const dupOutcome = await gateway.router.handleIncomingEvent(msg1);
     expect(dupOutcome.kind).toBe("ignored_duplicate");
 
-    // Verify Orchestrator received strictly the 3 thread messages under the exact same `threadId`
     expect(turns).toHaveLength(3);
     expect(turns[0]?.text).toBe("add CSV export");
     expect(turns[1]?.text).toBe("include header timestamps");
@@ -485,42 +764,46 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
     expect(turns[0]?.threadId).toBe(turns[1]?.threadId);
     expect(turns[1]?.threadId).toBe(turns[2]?.threadId);
 
-    // Verify zero local `chat-log/` directory or JSONL files were created (chat history lives in Feishu via lark-cli)
     const chatLogDir = path.join(store.paths.projectDir("order-svc"), "chat-log");
     await expect(fs.stat(chatLogDir)).rejects.toThrow();
 
     gateway.stopAll();
   });
 
-  it("politely blocks regular Member @Bot before project initialization while allowing Maintainer @Bot onboarding", async () => {
+  it("politely blocks regular Member @Bot before project initialization while allowing both group Maintainer and globalAdmin onboarding", async () => {
+    store.updateFeishuConfig((curr) => ({
+      ...curr,
+      botOpenId: "ou_global_bot",
+      globalAdmins: ["ou_global_admin"],
+    }));
     store.writeProjectConfig({
       id: "billing-svc",
-      repoPath: repoB,
+      repoPath: repoBeta,
       baseBranch: "main",
-      appId: "cli_billing_app",
-      appSecretEnvVar: "FEISHU_BILLING_SECRET",
-      botOpenId: "ou_billing_bot",
       chatId: "oc_billing_group",
       maintainers: ["ou_maintainer"],
-      members: ["ou_regular_member"],
+      members: ["ou_regular_member", "ou_global_admin"],
       initialized: false,
-      defaults: { coder: "cc", reviewer: "codex" },
     });
 
-    const mockEnv = createMockFeishuEnv({
-      ownerId: "ou_maintainer",
-      managers: [],
-      members: [
-        { member_id: "ou_maintainer", name: "Maintainer" },
-        { member_id: "ou_regular_member", name: "Regular Member" },
-      ],
-      botOpenId: "ou_billing_bot",
+    const mockEnv = createMockGlobalFeishuEnv({
+      botOpenId: "ou_global_bot",
+      chats: {
+        oc_billing_group: {
+          ownerId: "ou_maintainer",
+          managers: [],
+          members: [
+            { member_id: "ou_maintainer", name: "Maintainer" },
+            { member_id: "ou_regular_member", name: "Regular Member" },
+            { member_id: "ou_global_admin", name: "Machine Admin" },
+          ],
+        },
+      },
     });
 
     const turns: RoutedOrchestratorTurn[] = [];
-    const gateway = new MultiProjectFeishuGateway({
+    const gateway = new GlobalFeishuGateway({
       store,
-      env: { FEISHU_BILLING_SECRET: "billing-test-secret-val" },
       onOrchestratorTurn: (t) => {
         turns.push(t);
       },
@@ -530,10 +813,10 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
     });
 
-    await gateway.startProject("billing-svc");
+    await gateway.startAll();
 
-    // Regular Member mentions `@Bot` while `initialized === false`
-    const memberOutcome = await gateway.router.handleIncomingMessage("billing-svc", {
+    // Regular Member is politely blocked while `initialized === false`
+    const memberOutcome = await gateway.router.handleIncomingEvent({
       event_id: "evt_preinit_member",
       sender: { sender_type: "user", sender_id: { open_id: "ou_regular_member" } },
       message: {
@@ -542,18 +825,17 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         chat_type: "group",
         message_type: "text",
         content: JSON.stringify({ text: "@_user_1 build invoice export" }),
-        mentions: [{ key: "@_user_1", id: { open_id: "ou_billing_bot" } }],
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
       },
     });
-
     expect(memberOutcome.kind).toBe("blocked_pre_init_member");
     expect(turns).toHaveLength(0);
     expect(mockEnv.repliesSent).toHaveLength(1);
     expect(mockEnv.repliesSent[0]?.replyInThread).toBe(true);
     expect(JSON.parse(mockEnv.repliesSent[0]!.content).text).toBe(DEFAULT_PRE_INIT_BLOCK_REPLY);
 
-    // Follow-up in that blocked thread must NOT route to Orchestrator
-    const memberFollowUp = await gateway.router.handleIncomingMessage("billing-svc", {
+    // Follow-up in blocked thread is ignored
+    const memberFollowUp = await gateway.router.handleIncomingEvent({
       event_id: "evt_preinit_followup",
       sender: { sender_type: "user", sender_id: { open_id: "ou_regular_member" } },
       message: {
@@ -569,8 +851,8 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
     expect(memberFollowUp.kind).toBe("logged_main_group_chatter");
     expect(turns).toHaveLength(0);
 
-    // Maintainer mentions `@Bot` while `initialized === false` -> opens initialization thread!
-    const maintainerOutcome = await gateway.router.handleIncomingMessage("billing-svc", {
+    // Group Maintainer can drive onboarding
+    const maintainerOutcome = await gateway.router.handleIncomingEvent({
       event_id: "evt_preinit_maint",
       sender: { sender_type: "user", sender_id: { open_id: "ou_maintainer" } },
       message: {
@@ -579,74 +861,355 @@ describe("Task 3.1: Multi-Project Feishu Gateway, Live Group Role Sync & Sub-Thr
         chat_type: "group",
         message_type: "text",
         content: JSON.stringify({ text: "@_user_1 let's initialize this project" }),
-        mentions: [{ key: "@_user_1", id: { open_id: "ou_billing_bot" } }],
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
       },
     });
-
     expect(maintainerOutcome.kind).toBe("routed_to_orchestrator");
     expect(turns).toHaveLength(1);
     expect(turns[0]?.isInitialization).toBe(true);
     expect(turns[0]?.senderRole).toBe("Maintainer");
 
+    // `globalAdmin` (even when listed only as regular group member) is treated as `Maintainer` during onboarding
+    const globalAdminOutcome = await gateway.router.handleIncomingEvent({
+      event_id: "evt_preinit_gadmin",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      message: {
+        message_id: "om_init_2",
+        root_id: "om_init_1",
+        thread_id: "thread_om_init_1",
+        chat_id: "oc_billing_group",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "confirm baseline architecture" }),
+      },
+    });
+    expect(globalAdminOutcome.kind).toBe("routed_to_orchestrator");
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.isInitialization).toBe(true);
+    expect(turns[1]?.senderRole).toBe("Maintainer");
+
     gateway.stopAll();
   });
 
-  it("enforces Mode B 1:1 bot/chat isolation and fails closed when appSecret env var is missing", async () => {
-    store.writeProjectConfig({
-      id: "order-svc",
-      repoPath: repoA,
-      baseBranch: "main",
-      appId: "cli_shared_app",
-      appSecretEnvVar: "FEISHU_ORDER_SECRET",
-      chatId: "oc_order_group",
-      maintainers: ["ou_owner"],
-      members: [],
-      initialized: true,
-      defaults: { coder: "cc", reviewer: "codex" },
-    });
-    store.writeProjectConfig({
-      id: "billing-svc",
-      repoPath: repoB,
-      baseBranch: "main",
-      appId: "cli_shared_app", // Duplicate appId violates Mode B 1:1
-      appSecretEnvVar: "FEISHU_BILLING_SECRET",
-      chatId: "oc_billing_group",
-      maintainers: ["ou_owner"],
-      members: [],
-      initialized: true,
-      defaults: { coder: "cc", reviewer: "codex" },
+  it("rejects non-globalAdmin @Bot in unbound groups without touching disk, and lets globalAdmin register local or cloned Git repos directly into initialization", async () => {
+    store.updateFeishuConfig((curr) => ({
+      ...curr,
+      botOpenId: "ou_global_bot",
+      globalAdmins: ["ou_global_admin"],
+    }));
+
+    const billingRepoPath = path.join(tempRoot, "billing");
+    await initTempGitRepo(billingRepoPath, "develop");
+
+    const mockEnv = createMockGlobalFeishuEnv({
+      botOpenId: "ou_global_bot",
+      chats: {
+        oc_new_billing: {
+          ownerId: "ou_billing_lead",
+          managers: [],
+          members: [
+            { member_id: "ou_billing_lead", name: "Billing Lead" },
+            { member_id: "ou_global_admin", name: "Global Admin" },
+            { member_id: "ou_dev_member", name: "Billing Dev" },
+            { member_id: "ou_global_bot", name: "SpecOvO Bot" },
+          ],
+        },
+        oc_cloned_group: {
+          ownerId: "",
+          managers: [],
+          members: [{ member_id: "ou_global_admin", name: "Global Admin" }],
+        },
+      },
     });
 
-    const mockA = createMockFeishuEnv({ ownerId: "ou_owner", managers: [], members: [] });
-    const mockB = createMockFeishuEnv({ ownerId: "ou_owner", managers: [], members: [] });
+    const turns: RoutedOrchestratorTurn[] = [];
+    const registeredProjects: FeishuProjectBinding[] = [];
 
-    // Missing secret env fails closed
-    const missingEnvGateway = new MultiProjectFeishuGateway({
+    const gateway = new GlobalFeishuGateway({
       store,
-      env: {},
-      onOrchestratorTurn: () => {},
-      createSdkClient: () => mockA.client,
-      createWsClient: () => mockA.wsClient,
+      onOrchestratorTurn: (turn) => {
+        turns.push(turn);
+      },
+      onProjectRegistered: (project) => {
+        registeredProjects.push(project);
+      },
+      createSdkClient: () => mockEnv.client,
+      createWsClient: () => mockEnv.wsClient,
+      createEventDispatcher: () =>
+        new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
     });
-    await expect(missingEnvGateway.startProject("order-svc")).rejects.toBeInstanceOf(
-      MissingSecretEnvError,
+
+    // Global connection starts cleanly even with zero pre-existing projects!
+    const globalConn = await gateway.startAll();
+    expect(mockEnv.wsClient.started).toBe(true);
+    expect(store.listProjects()).toHaveLength(0);
+
+    // 1. Unmentioned chatter in unbound group is ignored silently
+    const unboundChatter = await gateway.router.handleIncomingEvent({
+      event_id: "evt_unbound_chatter",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_dev_member" } },
+      message: {
+        message_id: "om_unbound_0",
+        chat_id: "oc_new_billing",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "welcome everyone" }),
+      },
+    });
+    expect(unboundChatter).toEqual({
+      kind: "ignored_unbound_chat",
+      messageId: "om_unbound_0",
+      chatId: "oc_new_billing",
+    });
+    expect(mockEnv.repliesSent).toHaveLength(0);
+
+    // 2. Non-`globalAdmin` attempts `@Bot bind <path>` (and clone target) -> rejected immediately WITHOUT touching disk!
+    const secretProbePath = path.join(tempRoot, "secret-probe-never-stat");
+    const statSpy = vi.spyOn(fs, "stat");
+    const writeCfgSpy = vi.spyOn(store, "writeProjectConfig");
+    try {
+      const deniedOutcome = await gateway.router.handleIncomingEvent({
+        event_id: "evt_unbound_denied",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_dev_member" } },
+        message: {
+          message_id: "om_unbound_denied_1",
+          chat_id: "oc_rogue_group",
+          chat_type: "group",
+          message_type: "text",
+          content: JSON.stringify({
+            text: `@_user_1 bind file://${billingRepoPath} ${secretProbePath}`,
+          }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
+        },
+      });
+
+      expect(deniedOutcome.kind).toBe("denied_unbound_non_admin");
+      if (deniedOutcome.kind === "denied_unbound_non_admin") {
+        expect(deniedOutcome.senderId).toBe("ou_dev_member");
+        expect(deniedOutcome.chatId).toBe("oc_rogue_group");
+        expect(deniedOutcome.replyMessageId).toBe("om_reply_1");
+      }
+      expect(statSpy).not.toHaveBeenCalled();
+      expect(writeCfgSpy).not.toHaveBeenCalled();
+      expect(store.listProjects()).toHaveLength(0);
+      expect(turns).toHaveLength(0);
+      expect(mockEnv.repliesSent).toHaveLength(1);
+      expect(mockEnv.repliesSent[0]?.replyInThread).toBe(true);
+      expect(JSON.parse(mockEnv.repliesSent[0]!.content).text).toContain("Global Admin");
+    } finally {
+      statSpy.mockRestore();
+      writeCfgSpy.mockRestore();
+    }
+    await expect(fs.stat(secretProbePath)).rejects.toThrow();
+
+    // 3. `globalAdmin` mentions `@Bot` with invalid/non-git directory -> `prompted_unbound_repo_path`
+    const nonGitDir = path.join(tempRoot, "plain-folder");
+    await fs.mkdir(nonGitDir, { recursive: true });
+    const promptedOutcome = await gateway.router.handleIncomingEvent({
+      event_id: "evt_unbound_prompt",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      message: {
+        message_id: "om_unbound_prompt_1",
+        chat_id: "oc_new_billing",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: `@_user_1 bind ${nonGitDir}` }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
+      },
+    });
+    expect(promptedOutcome.kind).toBe("prompted_unbound_repo_path");
+    expect(store.listProjects()).toHaveLength(0);
+    expect(mockEnv.repliesSent).toHaveLength(2);
+
+    // 4. `globalAdmin` registers `/tmp/.../billing` via `@Bot bind <billingRepoPath>` over global EventDispatcher!
+    await globalConn.eventDispatcher.invoke(
+      {
+        schema: "2.0",
+        header: { event_id: "evt_unbound_register_1", event_type: "im.message.receive_v1" },
+        event: {
+          sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+          message: {
+            message_id: "om_reg_billing_1",
+            chat_id: "oc_new_billing",
+            chat_type: "group",
+            message_type: "text",
+            content: JSON.stringify({ text: `@_user_1 bind ${billingRepoPath}` }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
+          },
+        },
+      },
+      { needCheck: false },
     );
 
-    // Duplicate appId across projects fails closed
-    const gateway = new MultiProjectFeishuGateway({
-      store,
-      env: {
-        FEISHU_ORDER_SECRET: "order-secret",
-        FEISHU_BILLING_SECRET: "billing-secret",
-      },
-      onOrchestratorTurn: () => {},
-      createSdkClient: ({ projectId }) => (projectId === "order-svc" ? mockA.client : mockB.client),
-      createWsClient: ({ projectId }) =>
-        projectId === "order-svc" ? mockA.wsClient : mockB.wsClient,
+    // Verify `projects/billing/project.jsonc` was created, roles synced, and onboarding turn fired!
+    const createdBilling = store.readProjectConfig("billing");
+    expect(createdBilling).toMatchObject({
+      id: "billing",
+      repoPath: billingRepoPath,
+      baseBranch: "develop",
+      chatId: "oc_new_billing",
+      maintainers: ["ou_billing_lead"],
+      members: ["ou_dev_member", "ou_global_admin"],
+      initialized: false,
+    });
+    expect(registeredProjects).toHaveLength(1);
+    expect(registeredProjects[0]?.id).toBe("billing");
+    expect(gateway.listActiveProjectIds()).toContain("billing");
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]).toMatchObject({
+      projectId: "billing",
+      chatId: "oc_new_billing",
+      senderId: "ou_global_admin",
+      senderRole: "Maintainer",
+      isInitialization: true,
     });
 
-    await gateway.startProject("order-svc");
-    await expect(gateway.startProject("billing-svc")).rejects.toThrow(/Mode B violation/);
+    // Follow-up reply in the registration thread without `@Bot` continues onboarding under the exact same `threadId`!
+    const followUpOutcome = await gateway.router.handleIncomingEvent({
+      event_id: "evt_reg_followup",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      message: {
+        message_id: "om_reg_billing_2",
+        root_id: "om_reg_billing_1",
+        thread_id: "omt_reg_thread_1",
+        chat_id: "oc_new_billing",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "let's capture the baseline spec" }),
+      },
+    });
+    expect(followUpOutcome.kind).toBe("routed_to_orchestrator");
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.threadId).toBe(turns[0]?.threadId);
+    expect(turns[1]?.isInitialization).toBe(true);
+
+    // 5. `globalAdmin` clones a repository via `file://` URL into `/tmp/.../cloned/billing` in a second unbound group:
+    //    verifies `git clone`, automatic ID suffix `billing-2`, and fallback maintainer preservation when chat API owner is empty!
+    const cloneTargetDir = path.join(tempRoot, "clones", "billing");
+    const cloneOutcome = await gateway.router.handleIncomingEvent({
+      event_id: "evt_clone_register",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      message: {
+        message_id: "om_clone_reg_1",
+        chat_id: "oc_cloned_group",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({
+          text: `@_user_1 init file://${billingRepoPath} ${cloneTargetDir}`,
+        }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
+      },
+    });
+
+    expect(cloneOutcome.kind).toBe("registered_new_project");
+    if (cloneOutcome.kind === "registered_new_project") {
+      expect(cloneOutcome.projectId).toBe("billing-2");
+    }
+    const clonedProject = store.readProjectConfig("billing-2");
+    expect(clonedProject.repoPath).toBe(cloneTargetDir);
+    expect(clonedProject.baseBranch).toBe("develop");
+    expect(clonedProject.maintainers).toEqual(["ou_global_admin"]);
+
     gateway.stopAll();
+  });
+
+  it("parses formal bind arguments deterministically and fails closed on missing FEISHU_APP_SECRET, unconfigured appId, duplicate chatId, or overlapping repoPath", async () => {
+    expect(parseUnboundBindArguments("bind --id core --branch main /srv/repos/core")).toEqual({
+      ok: true,
+      localPath: "/srv/repos/core",
+      explicitId: "core",
+      explicitBranch: "main",
+    });
+    expect(
+      parseUnboundBindArguments("https://github.com/acme/svc.git ~/repos/svc --branch=develop"),
+    ).toEqual({
+      ok: true,
+      gitUrl: "https://github.com/acme/svc.git",
+      localPath: "~/repos/svc",
+      explicitBranch: "develop",
+    });
+    expect(parseUnboundBindArguments("--upload-pack=evil /srv/repos/core").ok).toBe(false);
+    expect(parseUnboundBindArguments("relative/path").ok).toBe(false);
+
+    const mockEnv = createMockGlobalFeishuEnv({ botOpenId: "ou_global_bot" });
+
+    // 1. Missing `FEISHU_APP_SECRET` fails closed without starting WSClient
+    const missingSecretGateway = new GlobalFeishuGateway({
+      store,
+      env: {}, // Explicit empty env overrides store's `.env`
+      onOrchestratorTurn: () => {},
+      createSdkClient: () => mockEnv.client,
+      createWsClient: () => mockEnv.wsClient,
+    });
+    await expect(missingSecretGateway.startAll()).rejects.toBeInstanceOf(MissingSecretEnvError);
+    expect(mockEnv.wsClient.started).toBe(false);
+
+    // 2. Empty `appId` in `feishu.jsonc` fails closed
+    const unconfiguredHome = path.join(tempRoot, "unconfigured-home");
+    const unconfiguredStore = new SpecovoStore({
+      homeDir: unconfiguredHome,
+      env: { FEISHU_APP_SECRET: "secret-val" },
+    });
+    unconfiguredStore.initializeSync();
+    const unconfiguredGateway = new GlobalFeishuGateway({
+      store: unconfiguredStore,
+      onOrchestratorTurn: () => {},
+      createSdkClient: () => mockEnv.client,
+      createWsClient: () => mockEnv.wsClient,
+    });
+    await expect(unconfiguredGateway.startAll()).rejects.toBeInstanceOf(StorageError);
+    expect(mockEnv.wsClient.started).toBe(false);
+
+    // 3. Duplicate `chatId` across projects fails closed
+    store.writeProjectConfig({
+      id: "alpha",
+      repoPath: repoAlpha,
+      baseBranch: "main",
+      chatId: "oc_duplicate_group",
+      maintainers: ["ou_owner"],
+      members: [],
+      initialized: true,
+    });
+    store.writeProjectConfig({
+      id: "beta",
+      repoPath: repoBeta,
+      baseBranch: "main",
+      chatId: "oc_duplicate_group",
+      maintainers: ["ou_owner"],
+      members: [],
+      initialized: true,
+    });
+
+    const dupChatGateway = new GlobalFeishuGateway({
+      store,
+      onOrchestratorTurn: () => {},
+      createSdkClient: () => mockEnv.client,
+      createWsClient: () => mockEnv.wsClient,
+    });
+    await expect(dupChatGateway.startAll()).rejects.toThrow(/Duplicate Feishu chatId/);
+    expect(mockEnv.wsClient.started).toBe(false);
+
+    // 4. Overlapping `repoPath` (nested subdirectory) across projects fails closed
+    const nestedRepo = path.join(repoAlpha, "packages", "sub-app");
+    await fs.mkdir(nestedRepo, { recursive: true });
+    store.writeProjectConfig({
+      id: "beta",
+      repoPath: nestedRepo,
+      baseBranch: "main",
+      chatId: "oc_unique_beta",
+      maintainers: ["ou_owner"],
+      members: [],
+      initialized: true,
+    });
+
+    const overlapGateway = new GlobalFeishuGateway({
+      store,
+      onOrchestratorTurn: () => {},
+      createSdkClient: () => mockEnv.client,
+      createWsClient: () => mockEnv.wsClient,
+    });
+    await expect(overlapGateway.startAll()).rejects.toThrow(/Overlapping repoPath/);
+    expect(mockEnv.wsClient.started).toBe(false);
   });
 });

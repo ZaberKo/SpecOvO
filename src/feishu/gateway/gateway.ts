@@ -1,5 +1,10 @@
 import * as Lark from "@larksuiteoapi/node-sdk";
-import { resolveSecretFromEnv } from "../../storage/secrets.js";
+import { assertTargetRepoIsolated } from "../../storage/paths.js";
+import {
+  DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
+  resolveGlobalBotCredentials,
+  resolveSecretFromEnv,
+} from "../../storage/secrets.js";
 import type {
   FeishuBitableRecordChangedEvent,
   FeishuCardActionResponse,
@@ -18,6 +23,7 @@ import {
   type RoleSyncUpdateListener,
 } from "./role-sync.js";
 import {
+  doRepoPathsOverlap,
   FeishuThreadRouter,
   type DirectMessageEvent,
 } from "./router.js";
@@ -27,17 +33,22 @@ export interface FeishuWsClientLike {
   close(params?: { force?: boolean }): void;
 }
 
-export interface ProjectGatewayConnection {
-  projectId: string;
+export interface GlobalGatewayConnection {
   appId: string;
-  chatId: string;
   botOpenId?: string;
+  domain?: FeishuDomainKind;
+  feishuDomain?: string;
   client: FeishuSdkClient;
   wsClient: FeishuWsClientLike;
   eventDispatcher: Lark.EventDispatcher;
 }
 
-export interface MultiProjectFeishuGatewayOptions {
+export interface ProjectGatewayConnection extends GlobalGatewayConnection {
+  projectId: string;
+  chatId: string;
+}
+
+export interface GlobalFeishuGatewayOptions {
   store: FeishuProjectStoreAdapter;
   onOrchestratorTurn: (turn: RoutedOrchestratorTurn) => void | Promise<void>;
   onCardAction?: (
@@ -50,72 +61,119 @@ export interface MultiProjectFeishuGatewayOptions {
     projectId: string,
     event: FeishuBitableRecordChangedEvent,
   ) => void | Promise<void>;
+  onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
   onError?: (projectId: string, error: unknown) => void;
   env?: NodeJS.ProcessEnv;
   syncRolesOnStart?: boolean;
   preInitBlockMessage?: string;
+  unboundNonAdminReplyMessage?: string;
   createSdkClient?: (params: {
-    projectId: string;
+    projectId?: string;
     appId: string;
     appSecret: string;
     domain?: FeishuDomainKind;
   }) => FeishuSdkClient;
   createWsClient?: (params: {
-    projectId: string;
+    projectId?: string;
     appId: string;
     appSecret: string;
     domain?: FeishuDomainKind;
   }) => FeishuWsClientLike;
-  createEventDispatcher?: (projectId: string) => Lark.EventDispatcher;
+  createEventDispatcher?: (projectId?: string) => Lark.EventDispatcher;
 }
+
+export type MultiProjectFeishuGatewayOptions = GlobalFeishuGatewayOptions;
 
 function resolveLarkDomain(domain?: FeishuDomainKind): Lark.Domain {
   return domain === "lark" ? Lark.Domain.Lark : Lark.Domain.Feishu;
 }
 
 /**
- * Resolve Feishu Bot `appSecret` strictly from process environment variables.
+ * Resolve Feishu Bot `appSecret` strictly from process / `.env` environment variables.
  * Never logs or echoes raw secret values.
  */
 export function resolveEnvAppSecret(
-  project: Pick<FeishuProjectBinding, "id" | "appSecretEnvVar">,
+  config: { readonly appSecretEnvVar?: string },
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  return resolveSecretFromEnv(project.appSecretEnvVar?.trim() ?? "", env);
+  const envVar = config.appSecretEnvVar?.trim() || DEFAULT_FEISHU_APP_SECRET_ENV_VAR;
+  return resolveSecretFromEnv(envVar, env);
+}
+
+function validateProjectBindingFields(
+  project: FeishuProjectBinding,
+  specovoHome?: string,
+): void {
+  if (!project.chatId?.trim()) {
+    throw new Error(
+      `Project "${project.id}" requires a non-empty Feishu chatId in project.jsonc`,
+    );
+  }
+  if (!project.repoPath?.trim()) {
+    throw new Error(
+      `Project "${project.id}" requires a non-empty repoPath in project.jsonc`,
+    );
+  }
+  if (specovoHome) {
+    assertTargetRepoIsolated(specovoHome, project.repoPath);
+  }
+}
+
+function validateProjectPairIsolation(
+  projectA: FeishuProjectBinding,
+  projectB: FeishuProjectBinding,
+): void {
+  if (projectA.id === projectB.id) {
+    return;
+  }
+  if (projectA.chatId.trim() === projectB.chatId.trim()) {
+    throw new Error(
+      `Duplicate Feishu chatId "${projectA.chatId.trim()}" across projects "${projectA.id}" and "${projectB.id}": each Feishu group must bind 1:1 to a single project`,
+    );
+  }
+  if (doRepoPathsOverlap(projectA.repoPath, projectB.repoPath)) {
+    throw new Error(
+      `Overlapping repoPath across projects "${projectA.id}" (${projectA.repoPath}) and "${projectB.id}" (${projectB.repoPath})`,
+    );
+  }
 }
 
 /**
- * Multi-project Feishu Bot gateway (`Mode B` 1:1 Target-Repo-to-Bot-and-Group topology).
- * Manages one dedicated `WSClient` long connection per configured project without any public HTTP server.
+ * Single Global Feishu Bot gateway connecting ONE `WSClient` and OpenAPI `Client`
+ * (`~/.specovo/feishu.jsonc` + `~/.specovo/.env` / `process.env`) and routing events
+ * 1:1 across bound per-project Feishu groups (`projects/<id>/project.jsonc` `chatId`)
+ * as well as `globalAdmins`-authorized repository registration in unbound groups.
  */
-export class MultiProjectFeishuGateway {
+export class GlobalFeishuGateway {
   public readonly roleSync: GroupRoleSynchronizer;
   public readonly router: FeishuThreadRouter;
 
   private readonly store: FeishuProjectStoreAdapter;
-  private readonly onCardAction?: MultiProjectFeishuGatewayOptions["onCardAction"];
-  private readonly onBitableRecordChanged?: MultiProjectFeishuGatewayOptions["onBitableRecordChanged"];
+  private readonly onCardAction?: GlobalFeishuGatewayOptions["onCardAction"];
+  private readonly onBitableRecordChanged?: GlobalFeishuGatewayOptions["onBitableRecordChanged"];
   private readonly onError?: (projectId: string, error: unknown) => void;
-  private readonly env: NodeJS.ProcessEnv;
+  private readonly explicitEnv?: NodeJS.ProcessEnv;
   private readonly syncRolesOnStart: boolean;
   private readonly createSdkClientFactory: NonNullable<
-    MultiProjectFeishuGatewayOptions["createSdkClient"]
+    GlobalFeishuGatewayOptions["createSdkClient"]
   >;
   private readonly createWsClientFactory: NonNullable<
-    MultiProjectFeishuGatewayOptions["createWsClient"]
+    GlobalFeishuGatewayOptions["createWsClient"]
   >;
   private readonly createEventDispatcherFactory: NonNullable<
-    MultiProjectFeishuGatewayOptions["createEventDispatcher"]
+    GlobalFeishuGatewayOptions["createEventDispatcher"]
   >;
 
-  private readonly connections = new Map<string, ProjectGatewayConnection>();
+  private globalConnection?: GlobalGatewayConnection;
+  private globalConnectPromise?: Promise<GlobalGatewayConnection>;
+  private readonly activeProjectIds = new Set<string>();
 
-  constructor(options: MultiProjectFeishuGatewayOptions) {
+  constructor(options: GlobalFeishuGatewayOptions) {
     this.store = options.store;
     this.onCardAction = options.onCardAction;
     this.onBitableRecordChanged = options.onBitableRecordChanged;
     this.onError = options.onError;
-    this.env = options.env ?? process.env;
+    this.explicitEnv = options.env;
     this.syncRolesOnStart = options.syncRolesOnStart ?? true;
 
     this.createSdkClientFactory =
@@ -147,150 +205,251 @@ export class MultiProjectFeishuGateway {
         }));
 
     this.roleSync = new GroupRoleSynchronizer({
-      store: this.store as FeishuProjectStoreAdapter,
-      getClient: (projectId) => this.connections.get(projectId)?.client,
+      store: this.store,
+      getClient: () => this.globalConnection?.client,
+      getBotOpenId: () => this.globalConnection?.botOpenId,
       onRolesUpdated: options.onRolesUpdated,
     });
 
     this.router = new FeishuThreadRouter({
       store: this.store,
       roleSync: this.roleSync,
-      getClient: (projectId) => this.connections.get(projectId)?.client,
+      getClient: () => this.globalConnection?.client,
+      getBotOpenId: () => this.globalConnection?.botOpenId,
       onOrchestratorTurn: options.onOrchestratorTurn,
       onDirectMessage: options.onDirectMessage,
+      onProjectRegistered: async (project) => {
+        this.activeProjectIds.add(project.id);
+        await options.onProjectRegistered?.(project);
+      },
       preInitBlockMessage: options.preInitBlockMessage,
+      unboundNonAdminReplyMessage: options.unboundNonAdminReplyMessage,
     });
   }
 
   /**
-   * Start dedicated `WSClient` bridges for every configured project in `store.listProjects()`.
+   * Connect the single global Feishu `WSClient` + `Client`, validate `chatId` uniqueness
+   * and non-overlapping `repoPath` across all registered projects, and sync group roles.
    */
-  async startAll(): Promise<void> {
+  async startAll(): Promise<GlobalGatewayConnection> {
+    const feishuConfig = await this.store.readFeishuConfig();
+    // Fail closed prior to opening WSClient if appId or secret env var is missing.
+    resolveGlobalBotCredentials(feishuConfig, this.resolveEffectiveEnv());
+
     const projects = await this.store.listProjects();
-    for (const project of projects) {
-      await this.startProject(project.id);
+    for (let i = 0; i < projects.length; i += 1) {
+      const current = projects[i]!;
+      validateProjectBindingFields(current, this.store.homeDir);
+      for (let j = i + 1; j < projects.length; j += 1) {
+        validateProjectPairIsolation(current, projects[j]!);
+      }
     }
+
+    const conn = await this.ensureGlobalConnectionStarted();
+
+    for (const project of projects) {
+      this.activeProjectIds.add(project.id);
+      if (this.syncRolesOnStart) {
+        await this.roleSync.syncProjectRoles(project.id);
+      }
+    }
+
+    return conn;
   }
 
   /**
-   * Start or restart a single project's dedicated Feishu `WSClient` connection.
+   * Alias for `startAll()`.
    */
-  async startProject(projectId: string): Promise<ProjectGatewayConnection> {
-    if (this.connections.has(projectId)) {
-      this.stopProject(projectId);
-    }
+  async start(): Promise<GlobalGatewayConnection> {
+    return this.startAll();
+  }
+
+  /**
+   * Ensure the single global Feishu `WSClient` is connected, validate `projectId`'s
+   * `chatId` uniqueness and non-overlapping `repoPath` against all other projects,
+   * and synchronize group roles for `projectId`.
+   */
+  async registerProject(projectId: string): Promise<ProjectGatewayConnection> {
+    const feishuConfig = await this.store.readFeishuConfig();
+    resolveGlobalBotCredentials(feishuConfig, this.resolveEffectiveEnv());
 
     const project = await this.store.getProject(projectId);
     if (!project) {
-      throw new Error(`Cannot start Feishu gateway: project "${projectId}" not found`);
+      throw new Error(`Cannot register Feishu project: project "${projectId}" not found`);
     }
+    validateProjectBindingFields(project, this.store.homeDir);
 
-    if (!project.appId?.trim() || !project.chatId?.trim()) {
-      throw new Error(
-        `Project "${projectId}" requires non-empty Feishu appId and chatId in project.jsonc`,
-      );
-    }
-
-    // Reject duplicate `appId` or `chatId` across projects to enforce strict Mode B 1:1 isolation.
-    for (const [otherId, conn] of this.connections.entries()) {
-      if (otherId !== projectId && conn.appId === project.appId.trim()) {
-        throw new Error(
-          `Mode B violation: Feishu appId "${project.appId}" is already bound to project "${otherId}"`,
-        );
-      }
-      if (otherId !== projectId && conn.chatId === project.chatId.trim()) {
-        throw new Error(
-          `Mode B violation: Feishu chatId "${project.chatId}" is already bound to project "${otherId}"`,
-        );
+    const allProjects = await this.store.listProjects();
+    for (const other of allProjects) {
+      if (other.id !== project.id) {
+        validateProjectPairIsolation(project, other);
       }
     }
 
-    const appSecret = resolveEnvAppSecret(project, this.env);
-    const client = this.createSdkClientFactory({
-      projectId,
-      appId: project.appId.trim(),
-      appSecret,
-      domain: project.domain,
-    });
-    const wsClient = this.createWsClientFactory({
-      projectId,
-      appId: project.appId.trim(),
-      appSecret,
-      domain: project.domain,
-    });
-    const eventDispatcher = this.createEventDispatcherFactory(projectId);
-
-    let botOpenId = project.botOpenId?.trim();
-    if (!botOpenId) {
-      botOpenId = await this.tryFetchBotOpenId(client);
-    }
-
-    const connection: ProjectGatewayConnection = {
-      projectId,
-      appId: project.appId.trim(),
-      chatId: project.chatId.trim(),
-      ...(botOpenId ? { botOpenId } : {}),
-      client,
-      wsClient,
-      eventDispatcher,
-    };
-    this.connections.set(projectId, connection);
-
-    this.registerDispatcherHandlers(projectId, eventDispatcher);
+    const conn = await this.ensureGlobalConnectionStarted();
+    this.activeProjectIds.add(project.id);
 
     if (this.syncRolesOnStart) {
-      await this.roleSync.syncProjectRoles(projectId);
+      await this.roleSync.syncProjectRoles(project.id);
     }
 
-    await wsClient.start({ eventDispatcher });
-    return connection;
+    return {
+      ...conn,
+      projectId: project.id,
+      chatId: project.chatId.trim(),
+    };
   }
 
   /**
-   * Close a single project's `WSClient` long connection cleanly.
+   * Compatibility alias for `registerProject(projectId)`.
+   */
+  async startProject(projectId: string): Promise<ProjectGatewayConnection> {
+    return this.registerProject(projectId);
+  }
+
+  /**
+   * Unregister a single project from active tracking without closing the shared global `WSClient`.
    */
   stopProject(projectId: string): void {
-    const existing = this.connections.get(projectId);
+    this.activeProjectIds.delete(projectId);
+  }
+
+  /**
+   * Close the single global `WSClient` long connection cleanly (e.g. on `SIGINT` / `SIGTERM`).
+   */
+  stopAll(): void {
+    this.activeProjectIds.clear();
+    this.globalConnectPromise = undefined;
+    const existing = this.globalConnection;
     if (!existing) {
       return;
     }
-    this.connections.delete(projectId);
+    this.globalConnection = undefined;
     try {
       existing.wsClient.close({ force: true });
     } catch (error) {
-      this.reportError(projectId, error);
+      this.reportError("global", error);
     }
   }
 
   /**
-   * Tear down all active `WSClient` long connections (e.g. on `SIGINT` / `SIGTERM`).
+   * Alias for `stopAll()`.
    */
-  stopAll(): void {
-    for (const projectId of [...this.connections.keys()]) {
-      this.stopProject(projectId);
-    }
+  stop(): void {
+    this.stopAll();
   }
 
-  getClient(projectId: string): FeishuSdkClient | undefined {
-    return this.connections.get(projectId)?.client;
+  getClient(_projectId?: string): FeishuSdkClient | undefined {
+    return this.globalConnection?.client;
   }
 
-  getConnection(projectId: string): ProjectGatewayConnection | undefined {
-    return this.connections.get(projectId);
+  getGlobalConnection(): GlobalGatewayConnection | undefined {
+    return this.globalConnection;
+  }
+
+  getConnection(_projectId?: string): GlobalGatewayConnection | undefined {
+    return this.globalConnection;
   }
 
   listActiveProjectIds(): string[] {
-    return [...this.connections.keys()];
+    return [...this.activeProjectIds];
   }
 
   async syncRoles(projectId: string): Promise<ProjectRoleRoster> {
     return this.roleSync.syncProjectRoles(projectId);
   }
 
-  private registerDispatcherHandlers(
-    projectId: string,
-    dispatcher: Lark.EventDispatcher,
-  ): void {
+  private resolveEffectiveEnv(): NodeJS.ProcessEnv {
+    return this.explicitEnv ?? this.store.getEffectiveEnv?.() ?? process.env;
+  }
+
+  private async ensureGlobalConnectionStarted(): Promise<GlobalGatewayConnection> {
+    if (this.globalConnection) {
+      return this.globalConnection;
+    }
+    if (this.globalConnectPromise) {
+      return this.globalConnectPromise;
+    }
+
+    const connectTask = (async (): Promise<GlobalGatewayConnection> => {
+      const feishuConfig = await this.store.readFeishuConfig();
+      const credentials = resolveGlobalBotCredentials(feishuConfig, this.resolveEffectiveEnv());
+
+      const client = this.createSdkClientFactory({
+        appId: credentials.appId,
+        appSecret: credentials.appSecret,
+        domain: feishuConfig.domain,
+      });
+      const wsClient = this.createWsClientFactory({
+        appId: credentials.appId,
+        appSecret: credentials.appSecret,
+        domain: feishuConfig.domain,
+      });
+      const eventDispatcher = this.createEventDispatcherFactory();
+
+      let botOpenId = feishuConfig.botOpenId?.trim();
+      if (!botOpenId) {
+        botOpenId = await this.tryFetchBotOpenId(client);
+      }
+
+      const connection: GlobalGatewayConnection = {
+        appId: credentials.appId,
+        ...(botOpenId ? { botOpenId } : {}),
+        ...(feishuConfig.domain ? { domain: feishuConfig.domain } : {}),
+        ...(feishuConfig.feishuDomain ? { feishuDomain: feishuConfig.feishuDomain } : {}),
+        client,
+        wsClient,
+        eventDispatcher,
+      };
+
+      this.registerDispatcherHandlers(eventDispatcher);
+      this.globalConnection = connection;
+
+      try {
+        await wsClient.start({ eventDispatcher });
+      } catch (err) {
+        this.globalConnection = undefined;
+        throw err;
+      }
+
+      return connection;
+    })();
+
+    this.globalConnectPromise = connectTask;
+    try {
+      return await connectTask;
+    } finally {
+      this.globalConnectPromise = undefined;
+    }
+  }
+
+  private registerDispatcherHandlers(dispatcher: Lark.EventDispatcher): void {
+    const dispatchChatRoleEvent = async (
+      eventType:
+        | "im.chat.updated_v1"
+        | "im.chat.member.user.added_v1"
+        | "im.chat.member.user.deleted_v1"
+        | "im.chat.member.user.withdrawn_v1"
+        | "im.chat.managers.updated",
+      payload: FeishuChatEventPayload,
+    ): Promise<void> => {
+      const chatId = payload?.chat_id?.trim();
+      if (!chatId) {
+        return;
+      }
+      let matchedProjectId = "global";
+      try {
+        const project = await this.findProjectByChatId(chatId);
+        if (!project) {
+          return;
+        }
+        matchedProjectId = project.id;
+        await this.roleSync.handleChatEvent(project.id, eventType, payload);
+      } catch (error) {
+        this.reportError(matchedProjectId, error);
+      }
+    };
+
     dispatcher.register<{
       "card.action.trigger"?: (
         data: FeishuCardActionTriggerEvent,
@@ -298,87 +457,65 @@ export class MultiProjectFeishuGateway {
       "im.chat.managers.updated"?: (data: FeishuChatEventPayload) => Promise<void>;
     }>({
       "im.message.receive_v1": async (raw) => {
+        const event = raw as unknown as FeishuIncomingMessageEvent;
         try {
-          await this.router.handleIncomingMessage(
-            projectId,
-            raw as unknown as FeishuIncomingMessageEvent,
-          );
+          await this.router.handleIncomingEvent(event);
         } catch (error) {
-          this.reportError(projectId, error);
+          const chatId = event?.message?.chat_id?.trim() ?? "";
+          const project = chatId ? await this.safeFindProjectByChatId(chatId) : undefined;
+          this.reportError(project?.id ?? "global", error);
         }
       },
       "im.chat.updated_v1": async (raw) => {
-        try {
-          await this.roleSync.handleChatEvent(
-            projectId,
-            "im.chat.updated_v1",
-            raw as unknown as FeishuChatEventPayload,
-          );
-        } catch (error) {
-          this.reportError(projectId, error);
-        }
+        await dispatchChatRoleEvent(
+          "im.chat.updated_v1",
+          raw as unknown as FeishuChatEventPayload,
+        );
       },
       "im.chat.member.user.added_v1": async (raw) => {
-        try {
-          await this.roleSync.handleChatEvent(
-            projectId,
-            "im.chat.member.user.added_v1",
-            raw as unknown as FeishuChatEventPayload,
-          );
-        } catch (error) {
-          this.reportError(projectId, error);
-        }
+        await dispatchChatRoleEvent(
+          "im.chat.member.user.added_v1",
+          raw as unknown as FeishuChatEventPayload,
+        );
       },
       "im.chat.member.user.deleted_v1": async (raw) => {
-        try {
-          await this.roleSync.handleChatEvent(
-            projectId,
-            "im.chat.member.user.deleted_v1",
-            raw as unknown as FeishuChatEventPayload,
-          );
-        } catch (error) {
-          this.reportError(projectId, error);
-        }
+        await dispatchChatRoleEvent(
+          "im.chat.member.user.deleted_v1",
+          raw as unknown as FeishuChatEventPayload,
+        );
       },
       "im.chat.member.user.withdrawn_v1": async (raw) => {
-        try {
-          await this.roleSync.handleChatEvent(
-            projectId,
-            "im.chat.member.user.withdrawn_v1",
-            raw as unknown as FeishuChatEventPayload,
-          );
-        } catch (error) {
-          this.reportError(projectId, error);
-        }
+        await dispatchChatRoleEvent(
+          "im.chat.member.user.withdrawn_v1",
+          raw as unknown as FeishuChatEventPayload,
+        );
       },
       "im.chat.managers.updated": async (raw) => {
-        try {
-          await this.roleSync.handleChatEvent(projectId, "im.chat.managers.updated", raw);
-        } catch (error) {
-          this.reportError(projectId, error);
-        }
+        await dispatchChatRoleEvent("im.chat.managers.updated", raw);
       },
       "drive.file.bitable_record_changed_v1": async (raw) => {
         if (!this.onBitableRecordChanged) {
           return;
         }
+        const event = raw as unknown as FeishuBitableRecordChangedEvent;
+        let matchedProjectId = "global";
         try {
-          await this.onBitableRecordChanged(
-            projectId,
-            raw as unknown as FeishuBitableRecordChangedEvent,
-          );
+          matchedProjectId = await this.resolveBitableEventProjectId(event.file_token);
+          await this.onBitableRecordChanged(matchedProjectId, event);
         } catch (error) {
-          this.reportError(projectId, error);
+          this.reportError(matchedProjectId, error);
         }
       },
       "card.action.trigger": async (event) => {
         if (!this.onCardAction) {
           return undefined;
         }
+        let resolvedProjectId = "";
         try {
-          return await this.onCardAction(projectId, event);
+          resolvedProjectId = await this.resolveCardActionProjectId(event);
+          return await this.onCardAction(resolvedProjectId, event);
         } catch (error) {
-          this.reportError(projectId, error);
+          this.reportError(resolvedProjectId || "global", error);
           return {
             toast: {
               type: "error",
@@ -388,6 +525,60 @@ export class MultiProjectFeishuGateway {
         }
       },
     });
+  }
+
+  private async findProjectByChatId(chatId: string): Promise<FeishuProjectBinding | undefined> {
+    const trimmed = chatId.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    if (this.store.findProjectByChatId) {
+      return await this.store.findProjectByChatId(trimmed);
+    }
+    const projects = await this.store.listProjects();
+    return projects.find((project) => project.chatId.trim() === trimmed);
+  }
+
+  private async safeFindProjectByChatId(chatId: string): Promise<FeishuProjectBinding | undefined> {
+    try {
+      return await this.findProjectByChatId(chatId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async resolveBitableEventProjectId(fileToken?: string): Promise<string> {
+    const trimmed = fileToken?.trim();
+    if (!trimmed) {
+      return "global";
+    }
+    const projects = await this.store.listProjects();
+    const matchedProject = projects.find(
+      (project) => project.controlBaseToken?.trim() === trimmed,
+    );
+    if (matchedProject) {
+      return matchedProject.id;
+    }
+    const feishuConfig = await this.store.readFeishuConfig();
+    if (feishuConfig.globalConfigBaseToken?.trim() === trimmed) {
+      return "global";
+    }
+    return "global";
+  }
+
+  private async resolveCardActionProjectId(event: FeishuCardActionTriggerEvent): Promise<string> {
+    const rawValueProjectId = event.action?.value?.projectId;
+    if (typeof rawValueProjectId === "string" && rawValueProjectId.trim().length > 0) {
+      return rawValueProjectId.trim();
+    }
+    const openChatId = event.context?.open_chat_id?.trim();
+    if (openChatId) {
+      const project = await this.findProjectByChatId(openChatId);
+      if (project) {
+        return project.id;
+      }
+    }
+    return "";
   }
 
   private async tryFetchBotOpenId(client: FeishuSdkClient): Promise<string | undefined> {
@@ -415,3 +606,5 @@ export class MultiProjectFeishuGateway {
     }
   }
 }
+
+export { GlobalFeishuGateway as MultiProjectFeishuGateway };

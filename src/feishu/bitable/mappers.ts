@@ -2,62 +2,92 @@ import assert from "node:assert/strict";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import {
-  CliAgentPresetSchema,
-  CliEngineSchema,
-  GlobalConfigSchema,
-  OrchestratorConfigSchema,
+  assertGlobalBaselineConfig,
+  assertNoEmbeddedSecrets,
+  CODING_HARNESS_VALUES,
+  CodingHarnessSchema,
+  ConfigSchema,
+  DEVELOPMENT_PERMISSION_VALUES,
+  DevelopmentRoleConfigSchema,
+  FeishuConfigSchema,
+  normalizeConfigOverrides,
   ProjectConfigSchema,
+  resolveEffectiveConfigFromLayers,
+  SchemaValidationError,
+  SecretIsolationError,
   TASK_STAGES,
   TaskStateSchema,
-} from "../../storage/schemas.js";
+  THINKING_LEVEL_VALUES,
+  WorkflowRoleConfigSchema,
+} from "../../storage/index.js";
 import {
   BitableFieldType,
-  type AllowedCliEngine,
+  type AllowedCodingHarness,
   type BitableCellValue,
-  type BitableCliPreset,
+  type BitableConfig,
+  type BitableDevelopmentPermission,
+  type BitableDevelopmentRoleConfig,
   type BitableFieldSchema,
   type BitableGateApprovalRecord,
   type BitableGateApprovalStatus,
   type BitableGateKey,
-  type BitableGlobalConfig,
-  type BitableOrchestratorConfig,
-  type BitableProjectConfig,
   type BitableRecordFields,
   type BitableRiskTier,
   type BitableTaskStage,
   type BitableTaskState,
+  type BitableThinkingLevel,
+  type BitableWorkflowRoleConfig,
+  type PinnedConfigRole,
 } from "./types.js";
 
 export {
-  GlobalConfigSchema as BitableGlobalConfigSchema,
+  ConfigSchema as BitableConfigSchema,
+  ConfigSchema as BitableGlobalConfigSchema,
+  FeishuConfigSchema as BitableFeishuConfigSchema,
   ProjectConfigSchema as BitableProjectConfigSchema,
   TaskStateSchema as BitableTaskStateSchema,
-  CliAgentPresetSchema as BitableCliPresetSchema,
-  OrchestratorConfigSchema as BitableOrchestratorSchema,
-  CliEngineSchema as AllowedCliEngineSchema,
+  WorkflowRoleConfigSchema as BitableWorkflowRoleConfigSchema,
+  DevelopmentRoleConfigSchema as BitableDevelopmentRoleConfigSchema,
+  CodingHarnessSchema as AllowedCodingHarnessSchema,
 };
 
 export const GLOBAL_CONFIG_BASE_NAME = "SpecOvO Global Config";
-export const GLOBAL_AGENT_CONFIG_TABLE_NAME = "Global Agent Config";
+export const GLOBAL_CONFIG_TABLE_NAME = "Global Config";
+export const GLOBAL_AGENT_CONFIG_TABLE_NAME = GLOBAL_CONFIG_TABLE_NAME;
+export const LEGACY_GLOBAL_AGENT_CONFIG_TABLE_NAME = "Global Agent Config";
 export const PROJECT_CONTROL_BASE_PREFIX = "SpecOvO Project Control - ";
 export const CHANGES_FLOW_TABLE_NAME = "Changes Flow Table";
 export const PROJECT_CONFIG_TABLE_NAME = "Project Config Table";
+
+/**
+ * Fixed 4 pinned role rows shared symmetrically by `SpecOvO Global Config`
+ * (`~/.specovo/config.jsonc`) and every project's `Project Config Table`
+ * (`~/.specovo/projects/<id>/config.jsonc`).
+ */
+export const PINNED_CONFIG_ROLES = [
+  "orchestrator",
+  "subagent",
+  "coder",
+  "reviewer",
+] as const;
+
 export const PINNED_ORCHESTRATOR_ID = "orchestrator";
-export const INHERIT_PROJECT_DEFAULT_OPTION = "(Inherit Default)";
 
-export const GLOBAL_AGENT_FIELDS = {
-  presetId: "Preset ID",
-  engineOrProvider: "Engine / Provider",
+/**
+ * 6 symmetric columns shared identically by `SpecOvO Global Config` and `Project Config Table`.
+ */
+export const CONFIG_TABLE_FIELDS = {
+  role: "Role",
+  providerOrHarness: "Provider / Harness",
   model: "Model",
-  parametersOrArgs: "Parameters / Args",
+  thinkingLevel: "Thinking Level",
+  permission: "Permission",
+  extra: "Extra (Args / Options)",
 } as const;
 
-export const PROJECT_CONFIG_FIELDS = {
-  projectId: "Project ID",
-  baseBranch: "Base Branch",
-  defaultCoder: "Default Coder",
-  defaultReviewer: "Default Reviewer",
-} as const;
+export const CONFIG_ROLE_FIELDS = CONFIG_TABLE_FIELDS;
+export const GLOBAL_AGENT_FIELDS = CONFIG_TABLE_FIELDS;
+export const PROJECT_CONFIG_FIELDS = CONFIG_TABLE_FIELDS;
 
 export const CHANGES_FLOW_FIELDS = {
   changeSlug: "Change Slug",
@@ -109,8 +139,23 @@ export const ONE_CLICK_REVERT_OPTIONS = [
 
 export const TASK_STAGE_OPTIONS: readonly BitableTaskStage[] = TASK_STAGES;
 
-const SAFE_PRESET_KEY_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const SAFE_PROVIDER_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 const SAFE_MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$/;
+
+const CODING_HARNESS_SET = new Set<string>(CODING_HARNESS_VALUES);
+const THINKING_LEVEL_SET = new Set<string>(THINKING_LEVEL_VALUES);
+const DEVELOPMENT_PERMISSION_SET = new Set<string>(DEVELOPMENT_PERMISSION_VALUES);
+
+const WORKFLOW_EXTRA_KEYS = [
+  "baseUrl",
+  "apiKeyEnvVar",
+  "maxTurns",
+  "stream",
+  "retry",
+  "compaction",
+  "parameters",
+] as const;
+const WORKFLOW_EXTRA_KEY_SET = new Set<string>(WORKFLOW_EXTRA_KEYS);
 
 /**
  * Formats structured `typebox` schema diagnostics with field paths.
@@ -284,52 +329,28 @@ export function formatCliArgsArray(args: readonly string[] | undefined): string 
 }
 
 /**
- * Builds the canonical field schemas for the standalone single-sheet `Global Agent Config` table.
+ * Builds the 6 symmetric field schemas shared identically by `SpecOvO Global Config`
+ * (`Global Config`) and every project's `Project Config Table` (Sheet B).
  */
-export function buildGlobalAgentConfigFieldSchemas(): BitableFieldSchema[] {
+export function buildRoleConfigFieldSchemas(): BitableFieldSchema[] {
   return [
-    { fieldName: GLOBAL_AGENT_FIELDS.presetId, type: BitableFieldType.Text },
-    { fieldName: GLOBAL_AGENT_FIELDS.engineOrProvider, type: BitableFieldType.Text },
-    { fieldName: GLOBAL_AGENT_FIELDS.model, type: BitableFieldType.Text },
-    { fieldName: GLOBAL_AGENT_FIELDS.parametersOrArgs, type: BitableFieldType.Text },
+    { fieldName: CONFIG_TABLE_FIELDS.role, type: BitableFieldType.Text },
+    { fieldName: CONFIG_TABLE_FIELDS.providerOrHarness, type: BitableFieldType.Text },
+    { fieldName: CONFIG_TABLE_FIELDS.model, type: BitableFieldType.Text },
+    { fieldName: CONFIG_TABLE_FIELDS.thinkingLevel, type: BitableFieldType.Text },
+    { fieldName: CONFIG_TABLE_FIELDS.permission, type: BitableFieldType.Text },
+    { fieldName: CONFIG_TABLE_FIELDS.extra, type: BitableFieldType.Text },
   ];
 }
 
-/**
- * Builds the canonical field schemas for a project's `Project Config Table` (Sheet B),
- * wiring `Default Coder` and `Default Reviewer` single-select options from Tier-1 `agents`.
- */
-export function buildProjectConfigFieldSchemas(
-  agentPresetKeys: readonly string[],
-): BitableFieldSchema[] {
-  const presetOptions = [...agentPresetKeys].map((name) => ({ name }));
-  return [
-    { fieldName: PROJECT_CONFIG_FIELDS.projectId, type: BitableFieldType.Text },
-    { fieldName: PROJECT_CONFIG_FIELDS.baseBranch, type: BitableFieldType.Text },
-    {
-      fieldName: PROJECT_CONFIG_FIELDS.defaultCoder,
-      type: BitableFieldType.SingleSelect,
-      options: presetOptions,
-    },
-    {
-      fieldName: PROJECT_CONFIG_FIELDS.defaultReviewer,
-      type: BitableFieldType.SingleSelect,
-      options: presetOptions,
-    },
-  ];
-}
+export const buildGlobalAgentConfigFieldSchemas = buildRoleConfigFieldSchemas;
+export const buildProjectConfigFieldSchemas = buildRoleConfigFieldSchemas;
 
 /**
  * Builds the canonical field schemas for a project's `Changes Flow Table` (Sheet A),
- * wiring per-task `Coder` and `Reviewer` override single-select options from Tier-1 `agents`.
+ * using compact `BitableFieldType.Text` columns for per-task `Coder` and `Reviewer` overrides.
  */
-export function buildChangesFlowFieldSchemas(
-  agentPresetKeys: readonly string[],
-): BitableFieldSchema[] {
-  const overrideOptions = [
-    { name: INHERIT_PROJECT_DEFAULT_OPTION },
-    ...[...agentPresetKeys].map((name) => ({ name })),
-  ];
+export function buildChangesFlowFieldSchemas(): BitableFieldSchema[] {
   return [
     { fieldName: CHANGES_FLOW_FIELDS.changeSlug, type: BitableFieldType.Text },
     { fieldName: CHANGES_FLOW_FIELDS.changeTitleOrThread, type: BitableFieldType.Text },
@@ -352,16 +373,8 @@ export function buildChangesFlowFieldSchemas(
       options: APPROVAL_ACTION_OPTIONS.map((name) => ({ name })),
     },
     { fieldName: CHANGES_FLOW_FIELDS.approvalRemark, type: BitableFieldType.Text },
-    {
-      fieldName: CHANGES_FLOW_FIELDS.coder,
-      type: BitableFieldType.SingleSelect,
-      options: overrideOptions,
-    },
-    {
-      fieldName: CHANGES_FLOW_FIELDS.reviewer,
-      type: BitableFieldType.SingleSelect,
-      options: overrideOptions,
-    },
+    { fieldName: CHANGES_FLOW_FIELDS.coder, type: BitableFieldType.Text },
+    { fieldName: CHANGES_FLOW_FIELDS.reviewer, type: BitableFieldType.Text },
     {
       fieldName: CHANGES_FLOW_FIELDS.abandonOrClose,
       type: BitableFieldType.SingleSelect,
@@ -375,162 +388,139 @@ export function buildChangesFlowFieldSchemas(
   ];
 }
 
-function serializeOrchestratorParameters(
-  params: BitableOrchestratorConfig["parameters"],
+// -----------------------------------------------------------------------------
+// Symmetric 4-Row `Config` (`config.jsonc` & `projects/<id>/config.jsonc`) Mapping
+// -----------------------------------------------------------------------------
+
+type WorkflowExtraOptions = Omit<
+  BitableWorkflowRoleConfig,
+  "provider" | "model" | "thinkingLevel"
+>;
+
+export function serializeWorkflowExtraOptions(
+  roleConfig: BitableWorkflowRoleConfig | undefined,
 ): string {
-  if (!params || Object.keys(params).length === 0) {
+  if (!roleConfig) {
     return "";
   }
-  return JSON.stringify(params);
-}
-
-function parsePrimitiveScalar(rawVal: string): string | number | boolean {
-  if (rawVal === "true") {
-    return true;
-  }
-  if (rawVal === "false") {
-    return false;
-  }
-  if (/^-?\d+(\.\d+)?$/.test(rawVal)) {
-    const num = Number(rawVal);
-    if (Number.isFinite(num)) {
-      return num;
+  const extra: Record<string, unknown> = {};
+  for (const key of WORKFLOW_EXTRA_KEYS) {
+    const val = roleConfig[key];
+    if (val === undefined) {
+      continue;
     }
+    if (typeof val === "object" && val !== null && !Array.isArray(val)) {
+      if (Object.keys(val).length === 0) {
+        continue;
+      }
+    }
+    extra[key] = val;
   }
-  return rawVal;
+  return Object.keys(extra).length > 0 ? JSON.stringify(extra) : "";
 }
 
-function parseOrchestratorParameters(
+export function parseWorkflowExtraOptions(
   raw: string,
 ):
-  | { ok: true; value: Record<string, string | number | boolean> | undefined }
+  | { ok: true; extra: WorkflowExtraOptions }
   | { ok: false; error: string } {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { ok: true, value: undefined };
+    return { ok: true, extra: {} };
   }
   if (/[\x00]/.test(trimmed)) {
     return {
       ok: false,
-      error: "Orchestrator parameters must not contain NUL characters",
+      error: "Workflow extra options must not contain NUL characters",
     };
   }
-
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        return {
-          ok: false,
-          error: "Orchestrator JSON parameters must be a flat JSON object",
-        };
-      }
-      const record: Record<string, string | number | boolean> = {};
-      for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
-        if (
-          typeof val !== "string" &&
-          typeof val !== "number" &&
-          typeof val !== "boolean"
-        ) {
-          return {
-            ok: false,
-            error: `Orchestrator parameter "${key}" must be a string, number, or boolean`,
-          };
-        }
-        record[key] = val;
-      }
-      return {
-        ok: true,
-        value: Object.keys(record).length > 0 ? record : undefined,
-      };
-    } catch {
+  if (!trimmed.startsWith("{")) {
+    return {
+      ok: false,
+      error:
+        'Workflow "Extra (Args / Options)" must be a JSON object (e.g. {"maxTurns":25,"apiKeyEnvVar":"ANTHROPIC_API_KEY"})',
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: 'Malformed JSON in workflow "Extra (Args / Options)" cell',
+    };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: 'Workflow "Extra (Args / Options)" JSON must be an object',
+    };
+  }
+  const record = parsed as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!WORKFLOW_EXTRA_KEY_SET.has(key)) {
       return {
         ok: false,
-        error: "Malformed JSON in orchestrator Parameters / Args cell",
+        error: `Unsupported workflow extra option "${key}" (allowed: ${WORKFLOW_EXTRA_KEYS.join(", ")})`,
       };
     }
   }
+  return { ok: true, extra: record as WorkflowExtraOptions };
+}
 
-  // Also support `--key value` or `key=value` tokens cleanly
-  const tokenized = parseCliArgsString(trimmed);
-  if (!tokenized.ok) {
-    return { ok: false, error: tokenized.error };
-  }
-  const record: Record<string, string | number | boolean> = {};
-  for (let idx = 0; idx < tokenized.args.length; idx += 1) {
-    const tok = tokenized.args[idx]!;
-    if (tok.includes("=")) {
-      const eqPos = tok.indexOf("=");
-      const rawKey = tok.slice(0, eqPos).replace(/^--?/, "");
-      const rawVal = tok.slice(eqPos + 1);
-      if (!rawKey) {
-        return { ok: false, error: `Invalid parameter token "${tok}"` };
-      }
-      record[rawKey] = parsePrimitiveScalar(rawVal);
-    } else if (tok.startsWith("-")) {
-      const rawKey = tok.replace(/^--?/, "");
-      if (!rawKey) {
-        return { ok: false, error: `Invalid flag "${tok}"` };
-      }
-      const nextTok = tokenized.args[idx + 1];
-      if (nextTok !== undefined && !nextTok.startsWith("-")) {
-        record[rawKey] = parsePrimitiveScalar(nextTok);
-        idx += 1;
-      } else {
-        record[rawKey] = true;
-      }
-    } else {
-      return {
-        ok: false,
-        error: `Invalid orchestrator parameter "${tok}" (use JSON object or --key value pairs)`,
-      };
-    }
-  }
-
+function workflowRoleToRow(
+  role: "orchestrator" | "subagent",
+  cfg: BitableWorkflowRoleConfig | undefined,
+): BitableRecordFields {
   return {
-    ok: true,
-    value: Object.keys(record).length > 0 ? record : undefined,
+    [CONFIG_TABLE_FIELDS.role]: role,
+    [CONFIG_TABLE_FIELDS.providerOrHarness]: cfg?.provider ?? "",
+    [CONFIG_TABLE_FIELDS.model]: cfg?.model ?? "",
+    [CONFIG_TABLE_FIELDS.thinkingLevel]: cfg?.thinkingLevel ?? "",
+    [CONFIG_TABLE_FIELDS.permission]: "",
+    [CONFIG_TABLE_FIELDS.extra]: serializeWorkflowExtraOptions(cfg),
+  };
+}
+
+function developmentRoleToRow(
+  role: "coder" | "reviewer",
+  cfg: BitableDevelopmentRoleConfig | undefined,
+): BitableRecordFields {
+  return {
+    [CONFIG_TABLE_FIELDS.role]: role,
+    [CONFIG_TABLE_FIELDS.providerOrHarness]: cfg?.harness ?? "",
+    [CONFIG_TABLE_FIELDS.model]: cfg?.model ?? "",
+    [CONFIG_TABLE_FIELDS.thinkingLevel]: cfg?.thinkingLevel ?? "",
+    [CONFIG_TABLE_FIELDS.permission]: cfg?.permission ?? "",
+    [CONFIG_TABLE_FIELDS.extra]: formatCliArgsArray(cfg?.args),
   };
 }
 
 /**
- * Serializes Tier-1 `config.jsonc` into ordered Bitable rows for `Global Agent Config`:
- * - Row 1 (index 0) is ALWAYS the pinned `orchestrator` row.
- * - Rows 2..N are downstream CLI presets.
+ * Serializes a global or per-project `Config` into the exact 4 pinned role rows
+ * (`orchestrator`, `subagent`, `coder`, `reviewer`) across the 6 symmetric columns.
+ * Empty / unset fields serialize as `""` so project tables display blank cells when
+ * inheriting from global `~/.specovo/config.jsonc`.
  */
-export function globalConfigToRows(config: BitableGlobalConfig): BitableRecordFields[] {
-  assert(
-    Value.Check(GlobalConfigSchema, config),
-    `Invalid GlobalConfig: ${formatTypeboxErrors(GlobalConfigSchema, config)}`,
-  );
-
-  const orchestratorRow: BitableRecordFields = {
-    [GLOBAL_AGENT_FIELDS.presetId]: PINNED_ORCHESTRATOR_ID,
-    [GLOBAL_AGENT_FIELDS.engineOrProvider]: config.orchestrator.provider,
-    [GLOBAL_AGENT_FIELDS.model]: config.orchestrator.model,
-    [GLOBAL_AGENT_FIELDS.parametersOrArgs]: serializeOrchestratorParameters(
-      config.orchestrator.parameters,
-    ),
-  };
-
-  const presetRows: BitableRecordFields[] = Object.entries(config.agents).map(
-    ([presetKey, preset]) => ({
-      [GLOBAL_AGENT_FIELDS.presetId]: presetKey,
-      [GLOBAL_AGENT_FIELDS.engineOrProvider]: preset.cli,
-      [GLOBAL_AGENT_FIELDS.model]: preset.model ?? "",
-      [GLOBAL_AGENT_FIELDS.parametersOrArgs]: formatCliArgsArray(preset.args),
-    }),
-  );
-
-  return [orchestratorRow, ...presetRows];
+export function configToRoleRows(config?: BitableConfig): BitableRecordFields[] {
+  if (config !== undefined) {
+    assert(
+      Value.Check(ConfigSchema, config),
+      `Invalid Config: ${formatTypeboxErrors(ConfigSchema, config)}`,
+    );
+  }
+  return [
+    workflowRoleToRow("orchestrator", config?.workflow?.orchestrator),
+    workflowRoleToRow("subagent", config?.workflow?.subagent),
+    developmentRoleToRow("coder", config?.development?.coder),
+    developmentRoleToRow("reviewer", config?.development?.reviewer),
+  ];
 }
 
-export type RowsToGlobalConfigResult =
+export type RoleRowsToConfigResult =
   | {
       ok: true;
-      config: BitableGlobalConfig;
-      addedPresets: string[];
-      removedPresets: string[];
+      config: BitableConfig;
     }
   | {
       ok: false;
@@ -538,268 +528,566 @@ export type RowsToGlobalConfigResult =
       error: string;
     };
 
-/**
- * Parses and validates ordered Bitable rows from `Global Agent Config` back into Tier-1 `config.jsonc`.
- * Strictly enforces that Row 1 is the pinned `orchestrator` row (neither deleted, renamed, nor duplicated).
- */
-export function rowsToGlobalConfig(
-  rows: readonly BitableRecordFields[],
-  baseConfig: BitableGlobalConfig,
-): RowsToGlobalConfigResult {
-  if (rows.length === 0) {
+export interface RoleRowsToConfigOptions {
+  readonly isGlobal: boolean;
+  readonly baseConfig?: BitableConfig;
+  /**
+   * Required when `isGlobal: false` to cross-check cross-provider override constraints
+   * via `resolveEffectiveConfigFromLayers({ globalConfig, projectOverrideConfig })`.
+   */
+  readonly globalConfig?: BitableConfig;
+}
+
+function parseWorkflowRow(
+  role: "orchestrator" | "subagent",
+  row: BitableRecordFields,
+):
+  | { ok: true; value: BitableWorkflowRoleConfig | undefined }
+  | { ok: false; error: string } {
+  const prefix = `/workflow/${role}`;
+  const provider = readCellString(row[CONFIG_TABLE_FIELDS.providerOrHarness]);
+  const model = readCellString(row[CONFIG_TABLE_FIELDS.model]);
+  const thinkingRaw = readCellString(row[CONFIG_TABLE_FIELDS.thinkingLevel]);
+  const permissionRaw = readCellString(row[CONFIG_TABLE_FIELDS.permission]);
+  const extraRaw = readCellString(row[CONFIG_TABLE_FIELDS.extra]);
+
+  if (permissionRaw.length > 0) {
     return {
       ok: false,
-      kind: "pinned_row_violation",
-      error: `Row 1 ("${PINNED_ORCHESTRATOR_ID}") cannot be deleted from ${GLOBAL_AGENT_CONFIG_TABLE_NAME}`,
+      error: `${prefix}/permission: "${CONFIG_TABLE_FIELDS.permission}" must be empty for workflow role "${role}"`,
+    };
+  }
+  if (provider.length > 0 && !SAFE_PROVIDER_ID_REGEX.test(provider)) {
+    return {
+      ok: false,
+      error: `${prefix}/provider: Invalid provider identifier "${provider}"`,
+    };
+  }
+  if (model.length > 0 && !SAFE_MODEL_ID_REGEX.test(model)) {
+    return {
+      ok: false,
+      error: `${prefix}/model: Invalid model identifier "${model}"`,
+    };
+  }
+  if (thinkingRaw.length > 0 && !THINKING_LEVEL_SET.has(thinkingRaw)) {
+    return {
+      ok: false,
+      error: `${prefix}/thinkingLevel: Invalid thinking level "${thinkingRaw}" (expected one of: ${THINKING_LEVEL_VALUES.join(", ")})`,
     };
   }
 
-  const row1 = rows[0]!;
-  const row1Id = readCellString(row1[GLOBAL_AGENT_FIELDS.presetId]);
-  if (row1Id !== PINNED_ORCHESTRATOR_ID) {
+  const parsedExtra = parseWorkflowExtraOptions(extraRaw);
+  if (!parsedExtra.ok) {
     return {
       ok: false,
-      kind: "pinned_row_violation",
-      error: `Row 1 Preset ID must remain "${PINNED_ORCHESTRATOR_ID}" (received "${row1Id || "<empty>"}")`,
+      error: `${prefix}/extra: ${parsedExtra.error}`,
     };
   }
 
-  const orchProvider = readCellString(row1[GLOBAL_AGENT_FIELDS.engineOrProvider]);
-  const orchModel = readCellString(row1[GLOBAL_AGENT_FIELDS.model]);
-  const orchParamsRaw = readCellString(row1[GLOBAL_AGENT_FIELDS.parametersOrArgs]);
-
-  if (!orchProvider || !SAFE_PRESET_KEY_REGEX.test(orchProvider)) {
-    return {
-      ok: false,
-      kind: "validation_error",
-      error: `/orchestrator/provider: Invalid or empty provider "${orchProvider}"`,
-    };
-  }
-  if (!orchModel || !SAFE_MODEL_ID_REGEX.test(orchModel)) {
-    return {
-      ok: false,
-      kind: "validation_error",
-      error: `/orchestrator/model: Invalid or empty model "${orchModel}"`,
-    };
-  }
-
-  const parsedOrchParams = parseOrchestratorParameters(orchParamsRaw);
-  if (!parsedOrchParams.ok) {
-    return {
-      ok: false,
-      kind: "validation_error",
-      error: `/orchestrator/parameters: ${parsedOrchParams.error}`,
-    };
-  }
-
-  const orchestrator: BitableOrchestratorConfig = {
-    ...baseConfig.orchestrator,
-    provider: orchProvider,
-    model: orchModel,
+  const candidate: BitableWorkflowRoleConfig = {
+    ...parsedExtra.extra,
+    ...(provider.length > 0 ? { provider } : {}),
+    ...(model.length > 0 ? { model } : {}),
+    ...(thinkingRaw.length > 0
+      ? { thinkingLevel: thinkingRaw as BitableThinkingLevel }
+      : {}),
   };
-  if (parsedOrchParams.value !== undefined) {
-    orchestrator.parameters = parsedOrchParams.value;
-  } else {
-    delete orchestrator.parameters;
+
+  if (Object.keys(candidate).length === 0) {
+    return { ok: true, value: undefined };
   }
 
-  if (!Value.Check(OrchestratorConfigSchema, orchestrator)) {
+  if (!Value.Check(WorkflowRoleConfigSchema, candidate)) {
     return {
       ok: false,
-      kind: "validation_error",
-      error: `/orchestrator: ${formatTypeboxErrors(OrchestratorConfigSchema, orchestrator)}`,
+      error: `${prefix}: ${formatTypeboxErrors(WorkflowRoleConfigSchema, candidate)}`,
     };
   }
 
-  const agents: Record<string, BitableCliPreset> = {};
-  for (let idx = 1; idx < rows.length; idx += 1) {
-    const row = rows[idx]!;
-    const presetId = readCellString(row[GLOBAL_AGENT_FIELDS.presetId]);
-    const cliRaw = readCellString(row[GLOBAL_AGENT_FIELDS.engineOrProvider]);
-    const model = readCellString(row[GLOBAL_AGENT_FIELDS.model]);
-    const argsRaw = readCellString(row[GLOBAL_AGENT_FIELDS.parametersOrArgs]);
+  return { ok: true, value: candidate };
+}
 
-    if (presetId === PINNED_ORCHESTRATOR_ID) {
+function parseDevelopmentRow(
+  role: "coder" | "reviewer",
+  row: BitableRecordFields,
+):
+  | { ok: true; value: BitableDevelopmentRoleConfig | undefined }
+  | { ok: false; error: string } {
+  const prefix = `/development/${role}`;
+  const harnessRaw = readCellString(row[CONFIG_TABLE_FIELDS.providerOrHarness]);
+  const model = readCellString(row[CONFIG_TABLE_FIELDS.model]);
+  const thinkingRaw = readCellString(row[CONFIG_TABLE_FIELDS.thinkingLevel]);
+  const permissionRaw = readCellString(row[CONFIG_TABLE_FIELDS.permission]);
+  const extraRaw = readCellString(row[CONFIG_TABLE_FIELDS.extra]);
+
+  if (harnessRaw.length > 0 && !CODING_HARNESS_SET.has(harnessRaw)) {
+    return {
+      ok: false,
+      error: `${prefix}/harness: Invalid coding harness "${harnessRaw}" (expected one of: ${CODING_HARNESS_VALUES.join(", ")})`,
+    };
+  }
+  if (model.length > 0 && !SAFE_MODEL_ID_REGEX.test(model)) {
+    return {
+      ok: false,
+      error: `${prefix}/model: Invalid model identifier "${model}"`,
+    };
+  }
+  if (thinkingRaw.length > 0 && !THINKING_LEVEL_SET.has(thinkingRaw)) {
+    return {
+      ok: false,
+      error: `${prefix}/thinkingLevel: Invalid thinking level "${thinkingRaw}" (expected one of: ${THINKING_LEVEL_VALUES.join(", ")})`,
+    };
+  }
+  if (permissionRaw.length > 0 && !DEVELOPMENT_PERMISSION_SET.has(permissionRaw)) {
+    return {
+      ok: false,
+      error: `${prefix}/permission: Invalid permission "${permissionRaw}" (expected one of: ${DEVELOPMENT_PERMISSION_VALUES.join(", ")})`,
+    };
+  }
+
+  const parsedArgs = parseCliArgsString(extraRaw);
+  if (!parsedArgs.ok) {
+    return {
+      ok: false,
+      error: `${prefix}/args: ${parsedArgs.error}`,
+    };
+  }
+
+  const candidate: BitableDevelopmentRoleConfig = {
+    ...(harnessRaw.length > 0 ? { harness: harnessRaw as AllowedCodingHarness } : {}),
+    ...(model.length > 0 ? { model } : {}),
+    ...(thinkingRaw.length > 0
+      ? { thinkingLevel: thinkingRaw as BitableThinkingLevel }
+      : {}),
+    ...(permissionRaw.length > 0
+      ? { permission: permissionRaw as BitableDevelopmentPermission }
+      : {}),
+    ...(parsedArgs.args.length > 0 ? { args: parsedArgs.args } : {}),
+  };
+
+  if (Object.keys(candidate).length === 0) {
+    return { ok: true, value: undefined };
+  }
+
+  if (!Value.Check(DevelopmentRoleConfigSchema, candidate)) {
+    return {
+      ok: false,
+      error: `${prefix}: ${formatTypeboxErrors(DevelopmentRoleConfigSchema, candidate)}`,
+    };
+  }
+
+  return { ok: true, value: candidate };
+}
+
+/**
+ * Parses and validates the 4 ordered symmetric role rows (`orchestrator`, `subagent`,
+ * `coder`, `reviewer`) from `SpecOvO Global Config` or a project's `Project Config Table`.
+ *
+ * - Rejects any row deletion, renaming, reordering, duplication, or 5th row addition with
+ *   `kind: "pinned_row_violation"`.
+ * - Enforces `ConfigSchema` + `assertNoEmbeddedSecrets`, plus `assertGlobalBaselineConfig`
+ *   for global configs (`isGlobal: true`) and `resolveEffectiveConfigFromLayers` for
+ *   per-project override configs (`isGlobal: false`).
+ */
+export function roleRowsToConfig(
+  rows: readonly BitableRecordFields[],
+  options: RoleRowsToConfigOptions,
+): RoleRowsToConfigResult {
+  const tableLabel = options.isGlobal
+    ? GLOBAL_AGENT_CONFIG_TABLE_NAME
+    : PROJECT_CONFIG_TABLE_NAME;
+
+  if (rows.length !== PINNED_CONFIG_ROLES.length) {
+    const actualRoles = rows
+      .map((r) => readCellString(r[CONFIG_TABLE_FIELDS.role]) || "<empty>")
+      .join(", ");
+    return {
+      ok: false,
+      kind: "pinned_row_violation",
+      error: `${tableLabel} must contain strictly the 4 pinned role rows (${PINNED_CONFIG_ROLES.join(", ")}); received ${rows.length} row(s) [${actualRoles}]`,
+    };
+  }
+
+  for (let idx = 0; idx < PINNED_CONFIG_ROLES.length; idx += 1) {
+    const expectedRole: PinnedConfigRole = PINNED_CONFIG_ROLES[idx]!;
+    const actualRole = readCellString(rows[idx]![CONFIG_TABLE_FIELDS.role]);
+    if (actualRole !== expectedRole) {
       return {
         ok: false,
         kind: "pinned_row_violation",
-        error: `Duplicate "${PINNED_ORCHESTRATOR_ID}" row at position ${idx + 1} is prohibited`,
+        error: `Pinned row ${idx + 1} Role in ${tableLabel} must remain "${expectedRole}" (received "${actualRole || "<empty>"}")`,
       };
     }
-    if (!presetId || !SAFE_PRESET_KEY_REGEX.test(presetId)) {
-      return {
-        ok: false,
-        kind: "validation_error",
-        error: `/agents[${idx + 1}]/presetId: Invalid or empty Preset ID "${presetId}"`,
-      };
-    }
-    if (Object.prototype.hasOwnProperty.call(agents, presetId)) {
-      return {
-        ok: false,
-        kind: "validation_error",
-        error: `/agents/${presetId}: Duplicate preset ID "${presetId}" at row ${idx + 1}`,
-      };
-    }
-    if (model.length > 0 && !SAFE_MODEL_ID_REGEX.test(model)) {
-      return {
-        ok: false,
-        kind: "validation_error",
-        error: `/agents/${presetId}/model: Invalid model identifier "${model}"`,
-      };
-    }
-
-    const parsedArgs = parseCliArgsString(argsRaw);
-    if (!parsedArgs.ok) {
-      return {
-        ok: false,
-        kind: "validation_error",
-        error: `/agents/${presetId}/args: ${parsedArgs.error}`,
-      };
-    }
-
-    const prevPreset = baseConfig.agents[presetId];
-    const candidatePreset: BitableCliPreset = {
-      ...(prevPreset ?? {}),
-      cli: cliRaw as AllowedCliEngine,
-      args: parsedArgs.args,
-    };
-    if (model.length > 0) {
-      candidatePreset.model = model;
-    } else {
-      delete candidatePreset.model;
-    }
-
-    if (!Value.Check(CliAgentPresetSchema, candidatePreset)) {
-      return {
-        ok: false,
-        kind: "validation_error",
-        error: `/agents/${presetId}: ${formatTypeboxErrors(CliAgentPresetSchema, candidatePreset)}`,
-      };
-    }
-
-    agents[presetId] = candidatePreset;
   }
 
-  const nextConfig: BitableGlobalConfig = {
-    ...baseConfig,
-    orchestrator,
-    agents,
-  };
+  const orchParsed = parseWorkflowRow("orchestrator", rows[0]!);
+  if (!orchParsed.ok) {
+    return { ok: false, kind: "validation_error", error: orchParsed.error };
+  }
+  const subParsed = parseWorkflowRow("subagent", rows[1]!);
+  if (!subParsed.ok) {
+    return { ok: false, kind: "validation_error", error: subParsed.error };
+  }
+  const coderParsed = parseDevelopmentRow("coder", rows[2]!);
+  if (!coderParsed.ok) {
+    return { ok: false, kind: "validation_error", error: coderParsed.error };
+  }
+  const reviewerParsed = parseDevelopmentRow("reviewer", rows[3]!);
+  if (!reviewerParsed.ok) {
+    return { ok: false, kind: "validation_error", error: reviewerParsed.error };
+  }
 
-  if (!Value.Check(GlobalConfigSchema, nextConfig)) {
+  const candidateConfig = normalizeConfigOverrides({
+    ...(options.baseConfig?.$schema ? { $schema: options.baseConfig.$schema } : {}),
+    workflow: {
+      ...(orchParsed.value ? { orchestrator: orchParsed.value } : {}),
+      ...(subParsed.value ? { subagent: subParsed.value } : {}),
+    },
+    development: {
+      ...(coderParsed.value ? { coder: coderParsed.value } : {}),
+      ...(reviewerParsed.value ? { reviewer: reviewerParsed.value } : {}),
+    },
+  });
+
+  try {
+    assertNoEmbeddedSecrets(candidateConfig);
+  } catch (err) {
+    if (err instanceof SecretIsolationError) {
+      return { ok: false, kind: "validation_error", error: err.message };
+    }
+    throw err;
+  }
+
+  if (!Value.Check(ConfigSchema, candidateConfig)) {
     return {
       ok: false,
       kind: "validation_error",
-      error: formatTypeboxErrors(GlobalConfigSchema, nextConfig),
+      error: formatTypeboxErrors(ConfigSchema, candidateConfig),
     };
   }
 
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(nextConfig.agents, PINNED_ORCHESTRATOR_ID),
-    false,
-    "Pinned orchestrator ID must never enter downstream CLI agents dictionary",
-  );
-
-  const prevKeys = new Set(Object.keys(baseConfig.agents));
-  const nextKeys = new Set(Object.keys(agents));
-  const addedPresets = [...nextKeys].filter((key) => !prevKeys.has(key));
-  const removedPresets = [...prevKeys].filter((key) => !nextKeys.has(key));
-
-  return {
-    ok: true,
-    config: nextConfig,
-    addedPresets,
-    removedPresets,
-  };
-}
-
-/**
- * Serializes Tier-2 `projects/<id>/project.jsonc` into its single `Project Config Table` row.
- */
-export function projectConfigToRow(project: BitableProjectConfig): BitableRecordFields {
-  assert(
-    Value.Check(ProjectConfigSchema, project),
-    `Invalid ProjectConfig: ${formatTypeboxErrors(ProjectConfigSchema, project)}`,
-  );
-  return {
-    [PROJECT_CONFIG_FIELDS.projectId]: project.id,
-    [PROJECT_CONFIG_FIELDS.baseBranch]: project.baseBranch,
-    [PROJECT_CONFIG_FIELDS.defaultCoder]: project.defaults.coder,
-    [PROJECT_CONFIG_FIELDS.defaultReviewer]: project.defaults.reviewer,
-  };
-}
-
-export type ApplyProjectRowResult =
-  | {
-      ok: true;
-      project: BitableProjectConfig;
+  if (options.isGlobal) {
+    try {
+      assertGlobalBaselineConfig(candidateConfig);
+      resolveEffectiveConfigFromLayers({ globalConfig: candidateConfig });
+    } catch (err) {
+      if (err instanceof SchemaValidationError) {
+        return { ok: false, kind: "validation_error", error: err.message };
+      }
+      throw err;
     }
-  | {
-      ok: false;
-      error: string;
-    };
-
-/**
- * Validates and applies an inbound `Project Config Table` row edit onto `project.jsonc`.
- */
-export function applyRowToProjectConfig(
-  row: BitableRecordFields,
-  currentProject: BitableProjectConfig,
-  allowedAgentKeys: ReadonlySet<string>,
-): ApplyProjectRowResult {
-  const rowProjectId = readCellString(row[PROJECT_CONFIG_FIELDS.projectId]);
-  if (rowProjectId !== currentProject.id) {
-    return {
-      ok: false,
-      error: `/id: Read-only Project ID "${currentProject.id}" cannot be changed to "${rowProjectId}"`,
-    };
-  }
-
-  const baseBranch = readCellString(row[PROJECT_CONFIG_FIELDS.baseBranch]);
-  if (!isValidGitBranchName(baseBranch)) {
-    return {
-      ok: false,
-      error: `/baseBranch: Invalid Git branch name "${baseBranch}"`,
-    };
-  }
-
-  const defaultCoder = readCellString(row[PROJECT_CONFIG_FIELDS.defaultCoder]);
-  const defaultReviewer = readCellString(row[PROJECT_CONFIG_FIELDS.defaultReviewer]);
-
-  if (!allowedAgentKeys.has(defaultCoder)) {
-    return {
-      ok: false,
-      error: `/defaults/coder: Unknown agent preset "${defaultCoder}" (allowed: ${[...allowedAgentKeys].join(", ") || "<none>"})`,
-    };
-  }
-  if (!allowedAgentKeys.has(defaultReviewer)) {
-    return {
-      ok: false,
-      error: `/defaults/reviewer: Unknown agent preset "${defaultReviewer}" (allowed: ${[...allowedAgentKeys].join(", ") || "<none>"})`,
-    };
-  }
-
-  const nextProject: BitableProjectConfig = {
-    ...currentProject,
-    baseBranch,
-    defaults: {
-      coder: defaultCoder,
-      reviewer: defaultReviewer,
-    },
-  };
-
-  if (!Value.Check(ProjectConfigSchema, nextProject)) {
-    return {
-      ok: false,
-      error: formatTypeboxErrors(ProjectConfigSchema, nextProject),
-    };
+  } else if (options.globalConfig) {
+    try {
+      resolveEffectiveConfigFromLayers({
+        globalConfig: options.globalConfig,
+        projectOverrideConfig: candidateConfig,
+      });
+    } catch (err) {
+      if (err instanceof SchemaValidationError) {
+        return { ok: false, kind: "validation_error", error: err.message };
+      }
+      throw err;
+    }
   }
 
   return {
     ok: true,
-    project: nextProject,
+    config: candidateConfig,
   };
 }
+
+/**
+ * Convenience wrapper for Tier-1 `SpecOvO Global Config` serialization.
+ */
+export function globalConfigToRows(config: BitableConfig): BitableRecordFields[] {
+  assertGlobalBaselineConfig(config);
+  return configToRoleRows(config);
+}
+
+/**
+ * Convenience wrapper for Tier-1 `SpecOvO Global Config` parsing.
+ */
+export function rowsToGlobalConfig(
+  rows: readonly BitableRecordFields[],
+  baseConfig?: BitableConfig,
+): RoleRowsToConfigResult {
+  return roleRowsToConfig(rows, { isGlobal: true, baseConfig });
+}
+
+// -----------------------------------------------------------------------------
+// Compact Per-Task `Coder` & `Reviewer` Override Formatting & Parsing
+// -----------------------------------------------------------------------------
+
+function splitSpacedSlashSegments(
+  input: string,
+): { ok: true; segments: string[] } | { ok: false; error: string } {
+  const segments: string[] = [];
+  let current = "";
+  let inQuote: "'" | '"' | null = null;
+
+  for (let idx = 0; idx < input.length; idx += 1) {
+    const ch = input[idx]!;
+    if (inQuote !== null) {
+      current += ch;
+      if (ch === "\\" && inQuote === '"' && idx + 1 < input.length) {
+        idx += 1;
+        current += input[idx]!;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      current += ch;
+      continue;
+    }
+
+    if (input.slice(idx, idx + 3) === " / ") {
+      segments.push(current.trim());
+      current = "";
+      idx += 2;
+      continue;
+    }
+
+    current += ch;
+  }
+
+  if (inQuote !== null) {
+    return { ok: false, error: `Unclosed quote (${inQuote}) in compact override` };
+  }
+  segments.push(current.trim());
+
+  if (segments.some((seg) => seg.length === 0)) {
+    return {
+      ok: false,
+      error:
+        'Empty segment in compact override (expected "harness" or "harness / model / thinkingLevel / permission / args")',
+    };
+  }
+
+  return { ok: true, segments };
+}
+
+/**
+ * Formats a per-task `DevelopmentRoleConfig` override into a compact single-cell string
+ * for `Changes Flow Table` `Coder` / `Reviewer` columns using spaced `" / "` separators
+ * so slash-qualified model IDs like `"openai-codex/gpt-5"` remain intact.
+ *
+ * - `undefined` -> `""`
+ * - `{ harness: "pi" }` -> `"pi"`
+ * - `{ harness: "pi", model: "openai-codex/gpt-5" }` -> `"pi / openai-codex/gpt-5"`
+ * - `{ harness: "claude", model: "claude-opus-4-6", thinkingLevel: "high" }` -> `"claude / claude-opus-4-6 / high"`
+ * - `{ harness: "codex", model: "gpt-5-codex", thinkingLevel: "high", permission: "ask" }` -> `"codex / gpt-5-codex / high / ask"`
+ * - Partial overrides without `harness` (e.g. `{ thinkingLevel: "high" }` from chat) serialize
+ *   losslessly as compact JSON `{"thinkingLevel":"high"}`.
+ */
+export function formatCompactDevelopmentOverride(
+  override: BitableDevelopmentRoleConfig | undefined,
+): string {
+  if (!override) {
+    return "";
+  }
+  const hasHarness = override.harness !== undefined;
+  const hasModel = override.model !== undefined && override.model.length > 0;
+  const hasThinking = override.thinkingLevel !== undefined;
+  const hasPermission = override.permission !== undefined;
+  const hasArgs = override.args !== undefined && override.args.length > 0;
+  const hasExplicitEmptyArgs = override.args !== undefined && override.args.length === 0;
+
+  if (!hasHarness && !hasModel && !hasThinking && !hasPermission && !hasArgs) {
+    return "";
+  }
+
+  // Fallback to lossless JSON if harness is omitted (partial chat override) or if positional args
+  // do not begin with a CLI `-` flag or explicitly carry empty `args: []`.
+  if (
+    !hasHarness ||
+    hasExplicitEmptyArgs ||
+    (hasArgs && !override.args![0]!.startsWith("-"))
+  ) {
+    return JSON.stringify(override);
+  }
+
+  const segments: string[] = [override.harness!];
+  if (hasModel) {
+    segments.push(override.model!);
+  }
+  if (hasThinking) {
+    segments.push(override.thinkingLevel!);
+  }
+  if (hasPermission) {
+    segments.push(override.permission!);
+  }
+  if (hasArgs) {
+    segments.push(formatCliArgsArray(override.args));
+  }
+  return segments.join(" / ");
+}
+
+/**
+ * Parses and validates a compact `Changes Flow Table` `Coder` / `Reviewer` cell value
+ * against `DevelopmentRoleConfigSchema`.
+ */
+export function parseCompactDevelopmentOverride(
+  raw: string,
+):
+  | { ok: true; value: BitableDevelopmentRoleConfig | undefined }
+  | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, value: undefined };
+  }
+  if (/[\x00\r\n]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Compact development override must not contain control or newline characters",
+    };
+  }
+
+  if (trimmed.startsWith("{")) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, error: "Malformed JSON in compact development override" };
+    }
+    if (typeof parsedJson !== "object" || parsedJson === null || Array.isArray(parsedJson)) {
+      return { ok: false, error: "JSON development override must be an object" };
+    }
+    try {
+      assertNoEmbeddedSecrets(parsedJson);
+    } catch (err) {
+      if (err instanceof SecretIsolationError) {
+        return { ok: false, error: err.message };
+      }
+      throw err;
+    }
+    if (!Value.Check(DevelopmentRoleConfigSchema, parsedJson)) {
+      return {
+        ok: false,
+        error: formatTypeboxErrors(DevelopmentRoleConfigSchema, parsedJson),
+      };
+    }
+    const candidate = parsedJson as BitableDevelopmentRoleConfig;
+    if (candidate.model !== undefined && !SAFE_MODEL_ID_REGEX.test(candidate.model)) {
+      return { ok: false, error: `Invalid model identifier "${candidate.model}"` };
+    }
+    if (
+      candidate.args !== undefined &&
+      candidate.args.some((arg) => /[\x00\r\n]/.test(arg))
+    ) {
+      return {
+        ok: false,
+        error: "CLI arguments must not contain control or newline characters",
+      };
+    }
+    if (Object.keys(candidate).length === 0) {
+      return { ok: true, value: undefined };
+    }
+    return { ok: true, value: candidate };
+  }
+
+  const split = splitSpacedSlashSegments(trimmed);
+  if (!split.ok) {
+    return { ok: false, error: split.error };
+  }
+
+  const [harnessRaw, ...restSegments] = split.segments;
+  if (!harnessRaw || !CODING_HARNESS_SET.has(harnessRaw)) {
+    return {
+      ok: false,
+      error: `Invalid coding harness "${harnessRaw ?? ""}" (expected one of: ${CODING_HARNESS_VALUES.join(", ")}; separate segments with spaced " / ")`,
+    };
+  }
+
+  const candidate: BitableDevelopmentRoleConfig = {
+    harness: harnessRaw as AllowedCodingHarness,
+  };
+
+  // Ordered slots after harness (0): 1=model, 2=thinkingLevel, 3=permission, 4=args
+  let cursorSlot = 1;
+  for (let idx = 0; idx < restSegments.length; idx += 1) {
+    const seg = restSegments[idx]!;
+    const isLast = idx === restSegments.length - 1;
+
+    if (cursorSlot <= 2 && THINKING_LEVEL_SET.has(seg)) {
+      candidate.thinkingLevel = seg as BitableThinkingLevel;
+      cursorSlot = 3;
+      continue;
+    }
+
+    if (cursorSlot <= 3 && DEVELOPMENT_PERMISSION_SET.has(seg)) {
+      candidate.permission = seg as BitableDevelopmentPermission;
+      cursorSlot = 4;
+      continue;
+    }
+
+    if (cursorSlot === 1 && !seg.startsWith("-") && !seg.startsWith('"') && !seg.startsWith("'")) {
+      if (!SAFE_MODEL_ID_REGEX.test(seg)) {
+        return {
+          ok: false,
+          error: `Invalid model identifier "${seg}"`,
+        };
+      }
+      candidate.model = seg;
+      cursorSlot = 2;
+      continue;
+    }
+
+    if (cursorSlot <= 4 && isLast) {
+      const parsedArgs = parseCliArgsString(seg);
+      if (!parsedArgs.ok) {
+        return { ok: false, error: parsedArgs.error };
+      }
+      if (parsedArgs.args.length > 0 && parsedArgs.args[0]!.startsWith("-")) {
+        candidate.args = parsedArgs.args;
+        cursorSlot = 5;
+        continue;
+      }
+    }
+
+    if (cursorSlot === 2) {
+      return {
+        ok: false,
+        error: `Invalid thinking level or permission "${seg}" (expected thinkingLevel in ${THINKING_LEVEL_VALUES.join("|")}, permission in ${DEVELOPMENT_PERMISSION_VALUES.join("|")}, or CLI flags starting with "-")`,
+      };
+    }
+    if (cursorSlot === 3) {
+      return {
+        ok: false,
+        error: `Invalid permission "${seg}" (expected one of: ${DEVELOPMENT_PERMISSION_VALUES.join(", ")}, or CLI flags starting with "-")`,
+      };
+    }
+    return {
+      ok: false,
+      error: `Invalid CLI arguments segment "${seg}" (CLI flag arguments must start with "-")`,
+    };
+  }
+
+  try {
+    assertNoEmbeddedSecrets(candidate);
+  } catch (err) {
+    if (err instanceof SecretIsolationError) {
+      return { ok: false, error: err.message };
+    }
+    throw err;
+  }
+
+  if (!Value.Check(DevelopmentRoleConfigSchema, candidate)) {
+    return {
+      ok: false,
+      error: formatTypeboxErrors(DevelopmentRoleConfigSchema, candidate),
+    };
+  }
+
+  return { ok: true, value: candidate };
+}
+
+// -----------------------------------------------------------------------------
+// Tier-3 `Changes Flow Table` (`projects/<id>/state/<slug>.jsonc`) Mapping
+// -----------------------------------------------------------------------------
 
 /**
  * Determines which Gate checkpoint (`gate1` vs `gate2`) is currently displayed/controlled
@@ -905,8 +1193,8 @@ export function taskStateToRow(task: BitableTaskState): BitableRecordFields {
       activeGate?.status,
     ),
     [CHANGES_FLOW_FIELDS.approvalRemark]: activeGate?.remark ?? "",
-    [CHANGES_FLOW_FIELDS.coder]: task.coder ?? INHERIT_PROJECT_DEFAULT_OPTION,
-    [CHANGES_FLOW_FIELDS.reviewer]: task.reviewer ?? INHERIT_PROJECT_DEFAULT_OPTION,
+    [CHANGES_FLOW_FIELDS.coder]: formatCompactDevelopmentOverride(task.coder),
+    [CHANGES_FLOW_FIELDS.reviewer]: formatCompactDevelopmentOverride(task.reviewer),
     [CHANGES_FLOW_FIELDS.abandonOrClose]: formatAbandonCloseCell(task.stage),
     [CHANGES_FLOW_FIELDS.oneClickRevert]: formatOneClickRevertCell(task.stage),
   };
@@ -963,7 +1251,7 @@ export type ChangesFlowEditEvaluation =
  * 1. Read-only display column integrity (no manual forging of stage, risk tier, requester, etc.)
  * 2. Role & own-row authorization (`Maintainer` full control vs `Member` own-row `Abandon / Close` only)
  * 3. `🟡` / `🔴` anti-rubber-stamp mandatory non-empty confirmation remark guard on `Approve`
- * 4. `typebox` schema & Tier-1 `agents` preset referential validation
+ * 4. Compact `Coder` / `Reviewer` per-task override parsing & `DevelopmentRoleConfigSchema` validation
  * 5. `Maintainer`-only `One-Click Revert` precondition verification on merged tasks
  */
 export function evaluateChangesFlowRowEdit(params: {
@@ -971,7 +1259,6 @@ export function evaluateChangesFlowRowEdit(params: {
   currentTask: BitableTaskState;
   operatorId: string;
   operatorRole: "maintainer" | "member";
-  allowedAgentKeys: ReadonlySet<string>;
   nowIso?: string;
 }): ChangesFlowEditEvaluation {
   const {
@@ -979,7 +1266,6 @@ export function evaluateChangesFlowRowEdit(params: {
     currentTask,
     operatorId,
     operatorRole,
-    allowedAgentKeys,
     nowIso = new Date().toISOString(),
   } = params;
 
@@ -1038,8 +1324,8 @@ export function evaluateChangesFlowRowEdit(params: {
   const prevGateRecord = currentTask.approvalState[gateKey];
 
   let nextStage: BitableTaskStage = currentTask.stage;
-  let nextCoder: string | undefined = currentTask.coder;
-  let nextReviewer: string | undefined = currentTask.reviewer;
+  let nextCoder: BitableDevelopmentRoleConfig | undefined = currentTask.coder;
+  let nextReviewer: BitableDevelopmentRoleConfig | undefined = currentTask.reviewer;
   let nextGateRecord: BitableGateApprovalRecord | undefined = prevGateRecord
     ? { ...prevGateRecord }
     : undefined;
@@ -1057,35 +1343,31 @@ export function evaluateChangesFlowRowEdit(params: {
   let lifecycleAction: "abandon_and_close" | undefined;
   let triggerPairedRevert = false;
 
-  // 1. Evaluate `Coder` and `Reviewer` override dropdowns
+  // 1. Evaluate compact `Coder` and `Reviewer` per-task overrides
   if (changedFields.includes(CHANGES_FLOW_FIELDS.coder)) {
     const rawCoder = readCellString(mergedRow[CHANGES_FLOW_FIELDS.coder]);
-    if (rawCoder === "" || rawCoder === INHERIT_PROJECT_DEFAULT_OPTION) {
-      nextCoder = undefined;
-    } else if (!allowedAgentKeys.has(rawCoder)) {
+    const parsedCoder = parseCompactDevelopmentOverride(rawCoder);
+    if (!parsedCoder.ok) {
       return {
         ok: false,
         kind: "validation_error",
-        error: `/coder: Unknown agent preset "${rawCoder}" (allowed: ${[...allowedAgentKeys].join(", ") || "<none>"})`,
+        error: `/coder: ${parsedCoder.error}`,
       };
-    } else {
-      nextCoder = rawCoder;
     }
+    nextCoder = parsedCoder.value;
   }
 
   if (changedFields.includes(CHANGES_FLOW_FIELDS.reviewer)) {
     const rawReviewer = readCellString(mergedRow[CHANGES_FLOW_FIELDS.reviewer]);
-    if (rawReviewer === "" || rawReviewer === INHERIT_PROJECT_DEFAULT_OPTION) {
-      nextReviewer = undefined;
-    } else if (!allowedAgentKeys.has(rawReviewer)) {
+    const parsedReviewer = parseCompactDevelopmentOverride(rawReviewer);
+    if (!parsedReviewer.ok) {
       return {
         ok: false,
         kind: "validation_error",
-        error: `/reviewer: Unknown agent preset "${rawReviewer}" (allowed: ${[...allowedAgentKeys].join(", ") || "<none>"})`,
+        error: `/reviewer: ${parsedReviewer.error}`,
       };
-    } else {
-      nextReviewer = rawReviewer;
     }
+    nextReviewer = parsedReviewer.value;
   }
 
   // 2. Evaluate `Approval Confirmation / Rejection Remark` & `Approval Action`

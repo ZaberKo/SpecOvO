@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import type * as lark from "@larksuiteoapi/node-sdk";
-import { PROJECT_CONTROL_BASE_PREFIX } from "./mappers.js";
 import type {
   BitableApiClient,
   BitableAppMeta,
@@ -14,8 +13,8 @@ import type {
 } from "./types.js";
 
 /**
- * Production Feishu OpenAPI adapter wrapping `@larksuiteoapi/node-sdk` `Client`
- * (`client.bitable.*` and `client.drive.*`) for Base provisioning, schema sync,
+ * Production Feishu OpenAPI adapter wrapping the single global `@larksuiteoapi/node-sdk`
+ * `Client` (`client.bitable.*` and `client.drive.*`) for Base provisioning, schema sync,
  * record CRUD, and Dual-Lock Layer-1 custom role/collaborator permissions.
  */
 export class LarkSdkBitableApiClient implements BitableApiClient {
@@ -460,195 +459,6 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
   }
 }
 
-export interface ModeBBitableProjectRef {
-  readonly id: string;
-  readonly controlBaseToken?: string;
-}
-
-export interface ModeBBitableApiClientOptions {
-  /** Resolves the dedicated Mode B `BitableApiClient` bound 1:1 to `projectId`. */
-  readonly getProjectApi: (projectId: string) => BitableApiClient | undefined;
-  /** Lists currently configured projects and their persisted `controlBaseToken`s. */
-  readonly listProjects: () => readonly ModeBBitableProjectRef[];
-  /** Optional dedicated client for Tier-1 `SpecOvO Global Config` Base. */
-  readonly getGlobalApi?: () => BitableApiClient | undefined;
-}
-
-/**
- * Mode B multi-project `BitableApiClient` router: routes every `Project Control Base`
- * operation strictly through that project's own dedicated Feishu Bot client (never
- * sharing a single project's Bot credentials across other projects' Bases).
- */
-export class ModeBBitableApiClient implements BitableApiClient {
-  private readonly options: ModeBBitableApiClientOptions;
-  private readonly appTokenToProject = new Map<string, string>();
-
-  public constructor(options: ModeBBitableApiClientOptions) {
-    this.options = options;
-  }
-
-  public bindProjectAppToken(projectId: string, appToken: string): void {
-    this.appTokenToProject.set(appToken, projectId);
-  }
-
-  private resolveProjectIdForAppToken(appToken: string): string | undefined {
-    const cached = this.appTokenToProject.get(appToken);
-    if (cached) {
-      return cached;
-    }
-    for (const proj of this.options.listProjects()) {
-      if (proj.controlBaseToken && proj.controlBaseToken === appToken) {
-        this.appTokenToProject.set(appToken, proj.id);
-        return proj.id;
-      }
-    }
-    return undefined;
-  }
-
-  private resolveGlobalClient(): BitableApiClient {
-    const explicit = this.options.getGlobalApi?.();
-    if (explicit) {
-      return explicit;
-    }
-    for (const proj of this.options.listProjects()) {
-      const candidate = this.options.getProjectApi(proj.id);
-      if (candidate) {
-        return candidate;
-      }
-    }
-    throw new Error("No Feishu Bot credentials available for SpecOvO Global Config Base");
-  }
-
-  private resolveClientForAppToken(appToken: string): BitableApiClient {
-    const projectId = this.resolveProjectIdForAppToken(appToken);
-    if (projectId !== undefined) {
-      const client = this.options.getProjectApi(projectId);
-      if (!client) {
-        throw new Error(
-          `Mode B Bitable client unavailable for project "${projectId}" (Base "${appToken}")`,
-        );
-      }
-      return client;
-    }
-    return this.resolveGlobalClient();
-  }
-
-  public async createApp(params: {
-    name: string;
-    folderToken?: string;
-  }): Promise<BitableAppMeta> {
-    if (params.name.startsWith(PROJECT_CONTROL_BASE_PREFIX)) {
-      const projectId = params.name.slice(PROJECT_CONTROL_BASE_PREFIX.length).trim();
-      const projectApi = this.options.getProjectApi(projectId);
-      if (!projectApi) {
-        throw new Error(
-          `Mode B Bitable client unavailable to create Project Control Base for "${projectId}"`,
-        );
-      }
-      const created = await projectApi.createApp(params);
-      this.appTokenToProject.set(created.appToken, projectId);
-      return created;
-    }
-    return this.resolveGlobalClient().createApp(params);
-  }
-
-  public getApp(appToken: string): Promise<BitableAppMeta | null> {
-    return this.resolveClientForAppToken(appToken).getApp(appToken);
-  }
-
-  public setAdvancedPermission(appToken: string, enabled: boolean): Promise<void> {
-    return this.resolveClientForAppToken(appToken).setAdvancedPermission(appToken, enabled);
-  }
-
-  public disablePublicLinkSharing(appToken: string): Promise<void> {
-    return this.resolveClientForAppToken(appToken).disablePublicLinkSharing(appToken);
-  }
-
-  public listTables(appToken: string): Promise<BitableTableMeta[]> {
-    return this.resolveClientForAppToken(appToken).listTables(appToken);
-  }
-
-  public createTable(
-    appToken: string,
-    params: { name: string; fields: BitableFieldSchema[] },
-  ): Promise<BitableTableMeta> {
-    return this.resolveClientForAppToken(appToken).createTable(appToken, params);
-  }
-
-  public deleteTable(appToken: string, tableId: string): Promise<void> {
-    return this.resolveClientForAppToken(appToken).deleteTable(appToken, tableId);
-  }
-
-  public listFields(appToken: string, tableId: string): Promise<BitableFieldSchema[]> {
-    return this.resolveClientForAppToken(appToken).listFields(appToken, tableId);
-  }
-
-  public createField(
-    appToken: string,
-    tableId: string,
-    field: BitableFieldSchema,
-  ): Promise<BitableFieldSchema> {
-    return this.resolveClientForAppToken(appToken).createField(appToken, tableId, field);
-  }
-
-  public updateField(
-    appToken: string,
-    tableId: string,
-    fieldId: string,
-    field: BitableFieldSchema,
-  ): Promise<BitableFieldSchema> {
-    return this.resolveClientForAppToken(appToken).updateField(appToken, tableId, fieldId, field);
-  }
-
-  public listRecords(appToken: string, tableId: string): Promise<BitableRecord[]> {
-    return this.resolveClientForAppToken(appToken).listRecords(appToken, tableId);
-  }
-
-  public createRecord(
-    appToken: string,
-    tableId: string,
-    fields: BitableRecordFields,
-  ): Promise<BitableRecord> {
-    return this.resolveClientForAppToken(appToken).createRecord(appToken, tableId, fields);
-  }
-
-  public updateRecord(
-    appToken: string,
-    tableId: string,
-    recordId: string,
-    fields: BitableRecordFields,
-  ): Promise<BitableRecord> {
-    return this.resolveClientForAppToken(appToken).updateRecord(
-      appToken,
-      tableId,
-      recordId,
-      fields,
-    );
-  }
-
-  public deleteRecord(appToken: string, tableId: string, recordId: string): Promise<void> {
-    return this.resolveClientForAppToken(appToken).deleteRecord(appToken, tableId, recordId);
-  }
-
-  public syncCollaborators(
-    appToken: string,
-    collaborators: BitableCollaboratorEntry[],
-  ): Promise<void> {
-    return this.resolveClientForAppToken(appToken).syncCollaborators(appToken, collaborators);
-  }
-
-  public syncCustomRoles(appToken: string, roles: BitableCustomRoleSpec[]): Promise<void> {
-    return this.resolveClientForAppToken(appToken).syncCustomRoles(appToken, roles);
-  }
-
-  public async subscribeFileEvents(appToken: string): Promise<void> {
-    const client = this.resolveClientForAppToken(appToken);
-    if (client.subscribeFileEvents) {
-      await client.subscribeFileEvents(appToken);
-    }
-  }
-}
-
 interface InMemoryTableState {
   meta: BitableTableMeta;
   fields: BitableFieldSchema[];
@@ -682,8 +492,8 @@ export interface OutboundMutationLogEntry {
 
 /**
  * Full-fidelity stateful in-memory `BitableApiClient` supporting real end-to-end
- * verification of Base provisioning, single/dual-sheet invariants, dropdown propagation,
- * record ordering, Dual-Lock role updates, cell reversions, and simulated webhook echoes.
+ * verification of Base provisioning, single/dual-sheet invariants, symmetric 4-row
+ * role tables, Dual-Lock role updates, cell reversions, and simulated webhook echoes.
  */
 export class InMemoryBitableApiClient implements BitableApiClient {
   private readonly apps = new Map<string, InMemoryAppState>();

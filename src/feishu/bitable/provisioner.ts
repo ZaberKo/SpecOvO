@@ -1,17 +1,15 @@
 import type { SpecovoStore } from "../../storage/index.js";
 import { resolveFeishuWebOrigin } from "../types.js";
 import {
-  CHANGES_FLOW_FIELDS,
   CHANGES_FLOW_TABLE_NAME,
   GLOBAL_AGENT_CONFIG_TABLE_NAME,
   GLOBAL_CONFIG_BASE_NAME,
-  INHERIT_PROJECT_DEFAULT_OPTION,
-  PROJECT_CONFIG_FIELDS,
+  LEGACY_GLOBAL_AGENT_CONFIG_TABLE_NAME,
   PROJECT_CONFIG_TABLE_NAME,
   PROJECT_CONTROL_BASE_PREFIX,
   buildChangesFlowFieldSchemas,
-  buildGlobalAgentConfigFieldSchemas,
   buildProjectConfigFieldSchemas,
+  buildRoleConfigFieldSchemas,
 } from "./mappers.js";
 import {
   applyGlobalBasePermissions,
@@ -34,9 +32,12 @@ export interface BitableProvisionerOptions {
 }
 
 /**
- * Owns Task 6.1: Provisioning, schema synchronization, strict per-project Base isolation,
- * dropdown option propagation, and Dual-Lock Layer-1 Feishu Base permission synchronization
- * for Tier-1 `SpecOvO Global Config` and per-project 2-sheet `Project Control Base`s.
+ * Provisions and reconciles SpecOvO's Feishu Base surfaces using the single global Bot client:
+ * 1. Standalone single-sheet `SpecOvO Global Config` Base (`globalAdmins`-only; token persisted
+ *    exclusively in `~/.specovo/feishu.jsonc`, never touching `config.jsonc`).
+ * 2. Isolated 2-sheet `Project Control Base` per project (`Changes Flow Table` + symmetric 4-row
+ *    `Project Config Table`; tokens persisted exclusively in `projects/<id>/project.jsonc`,
+ *    never touching `projects/<id>/config.jsonc`).
  */
 export class BitableProvisioner {
   private readonly store: BitableStateStore;
@@ -67,47 +68,31 @@ export class BitableProvisioner {
 
   /**
    * Resolves the Bot DM menu / command shortcut link for `SpecOvO Global Config` Base,
-   * strictly enforcing `config.jsonc` `globalAdmins` authorization.
+   * strictly enforcing `feishu.jsonc` `globalAdmins` authorization.
    */
   public async getGlobalConfigDmShortcut(operatorId: string | undefined): Promise<
     | { allowed: true; title: string; url: string; appToken: string }
     | { allowed: false; reason: string }
   > {
-    const globalConfig = await this.store.readGlobalConfig();
+    const feishuConfig = await this.store.readFeishuConfig();
     return resolveGlobalConfigDmAccess({
       operatorId,
-      globalConfig,
+      feishuConfig,
       binding: this.globalBinding,
     });
   }
 
-  private async resolveDefaultWebOrigin(): Promise<string> {
-    try {
-      const projectIds = await this.store.listProjectIds();
-      for (const projectId of projectIds) {
-        try {
-          const project = await this.store.readProjectConfig(projectId);
-          return resolveFeishuWebOrigin(project);
-        } catch {
-          // Skip invalid project configs.
-        }
-      }
-    } catch {
-      // Fall back to default Feishu origin.
-    }
-    return "https://feishu.cn";
-  }
-
   /**
    * Provisions or attaches to the standalone single-sheet `SpecOvO Global Config` Base:
-   * - Contains strictly 1 sheet (`Global Agent Config`).
-   * - Restricted exclusively to `config.jsonc` `globalAdmins`.
+   * - Contains strictly 1 sheet (`Global Config`) with the 6 symmetric role columns.
+   * - Restricted exclusively to `feishu.jsonc` `globalAdmins`.
+   * - Persists `globalConfigBaseToken` and `globalConfigTableId` ONLY to `feishu.jsonc`.
    */
   public async ensureGlobalConfigBase(): Promise<GlobalBaseBinding> {
-    const globalConfig = await this.store.readGlobalConfig();
-    const defaultOrigin = await this.resolveDefaultWebOrigin();
-    let appToken = globalConfig.globalConfigBaseToken;
-    let appUrl = appToken ? `${defaultOrigin}/base/${appToken}` : "";
+    const feishuConfig = await this.store.readFeishuConfig();
+    const webOrigin = resolveFeishuWebOrigin(feishuConfig);
+    let appToken = feishuConfig.globalConfigBaseToken;
+    let appUrl = appToken ? `${webOrigin}/base/${appToken}` : "";
 
     if (appToken) {
       const existingApp = await this.api.getApp(appToken);
@@ -127,13 +112,14 @@ export class BitableProvisioner {
       appUrl = createdApp.url;
     }
 
-    const desiredFields = buildGlobalAgentConfigFieldSchemas();
+    const desiredFields = buildRoleConfigFieldSchemas();
     const existingTables = await this.api.listTables(appToken);
     let targetTable = existingTables.find(
       (tbl) =>
-        (globalConfig.globalConfigTableId &&
-          tbl.tableId === globalConfig.globalConfigTableId) ||
-        tbl.name === GLOBAL_AGENT_CONFIG_TABLE_NAME,
+        (feishuConfig.globalConfigTableId &&
+          tbl.tableId === feishuConfig.globalConfigTableId) ||
+        tbl.name === GLOBAL_AGENT_CONFIG_TABLE_NAME ||
+        tbl.name === LEGACY_GLOBAL_AGENT_CONFIG_TABLE_NAME,
     );
 
     if (!targetTable) {
@@ -154,11 +140,11 @@ export class BitableProvisioner {
     }
 
     if (
-      globalConfig.globalConfigBaseToken !== appToken ||
-      globalConfig.globalConfigTableId !== targetTable.tableId
+      feishuConfig.globalConfigBaseToken !== appToken ||
+      feishuConfig.globalConfigTableId !== targetTable.tableId
     ) {
-      await this.store.writeGlobalConfig({
-        ...globalConfig,
+      await this.store.writeFeishuConfig({
+        ...feishuConfig,
         globalConfigBaseToken: appToken,
         globalConfigTableId: targetTable.tableId,
       });
@@ -168,10 +154,11 @@ export class BitableProvisioner {
       appToken,
       url: appUrl,
       globalAgentConfigTableId: targetTable.tableId,
+      globalConfigTableId: targetTable.tableId,
     };
     this.globalBinding = binding;
 
-    await applyGlobalBasePermissions(this.api, binding, globalConfig.globalAdmins);
+    await applyGlobalBasePermissions(this.api, binding, feishuConfig.globalAdmins);
     await this.trySubscribeFileEvents(appToken);
     return { ...binding };
   }
@@ -189,25 +176,25 @@ export class BitableProvisioner {
 
   /**
    * Provisions or attaches to an isolated 2-sheet `Project Control Base` for `projectId`:
-   * - Sheet A: `Changes Flow Table`
-   * - Sheet B: `Project Config Table`
+   * - Sheet A: `Changes Flow Table` (compact Text `Coder` / `Reviewer` override columns)
+   * - Sheet B: `Project Config Table` (symmetric 4-row role override table)
    * - Guarantees zero cross-project mixed table sharing.
+   * - Persists tokens ONLY to `projects/<id>/project.jsonc`, leaving `projects/<id>/config.jsonc` untouched.
    * - Applies Dual-Lock Layer-1 Feishu Base permission rules for `Maintainer`s and `Member`s.
    */
   public async ensureProjectControlBase(projectId: string): Promise<ProjectBaseBinding> {
-    const globalConfig = await this.store.readGlobalConfig();
+    const feishuConfig = await this.store.readFeishuConfig();
     const project = await this.store.readProjectConfig(projectId);
-    const agentKeys = Object.keys(globalConfig.agents);
 
     await this.assertIsolatedControlBaseToken(
       projectId,
       project.controlBaseToken,
-      globalConfig.globalConfigBaseToken,
+      feishuConfig.globalConfigBaseToken,
     );
 
-    const projectOrigin = resolveFeishuWebOrigin(project);
+    const webOrigin = resolveFeishuWebOrigin(feishuConfig);
     let appToken = project.controlBaseToken;
-    let appUrl = appToken ? `${projectOrigin}/base/${appToken}` : "";
+    let appUrl = appToken ? `${webOrigin}/base/${appToken}` : "";
 
     if (appToken) {
       const existingApp = await this.api.getApp(appToken);
@@ -228,12 +215,12 @@ export class BitableProvisioner {
       await this.assertIsolatedControlBaseToken(
         projectId,
         appToken,
-        globalConfig.globalConfigBaseToken,
+        feishuConfig.globalConfigBaseToken,
       );
     }
 
-    const changesFlowFields = buildChangesFlowFieldSchemas(agentKeys);
-    const projectConfigFields = buildProjectConfigFieldSchemas(agentKeys);
+    const changesFlowFields = buildChangesFlowFieldSchemas();
+    const projectConfigFields = buildProjectConfigFieldSchemas();
 
     const existingTables = await this.api.listTables(appToken);
     let changesFlowTable = existingTables.find(
@@ -331,6 +318,7 @@ export class BitableProvisioner {
   /**
    * Refreshes Feishu Base permission rules for `projectId` when Feishu group
    * owner/admin/member role change events fire (`owner_id` + `chat_managers` = `Maintainer`).
+   * Writes ONLY to `projects/<id>/project.jsonc` when `updatedRoles` is supplied.
    */
   public async refreshProjectPermissionsOnRoleChange(
     projectId: string,
@@ -346,19 +334,19 @@ export class BitableProvisioner {
       await this.store.writeProjectConfig(projectId, project);
     }
 
-    let binding = this.projectBindings.get(projectId);
+    const binding = this.projectBindings.get(projectId);
     if (!binding) {
-      binding = await this.ensureProjectControlBase(projectId);
+      await this.ensureProjectControlBase(projectId);
     } else {
       await applyProjectBasePermissions(this.api, binding, project);
     }
   }
 
   /**
-   * Refreshes `SpecOvO Global Config` Base permissions whenever `config.jsonc` `globalAdmins` changes.
+   * Refreshes `SpecOvO Global Config` Base permissions whenever `feishu.jsonc` `globalAdmins` changes.
    */
   public async refreshGlobalBasePermissions(): Promise<void> {
-    const globalConfig = await this.store.readGlobalConfig();
+    const feishuConfig = await this.store.readFeishuConfig();
     if (!this.globalBinding) {
       await this.ensureGlobalConfigBase();
       return;
@@ -366,72 +354,8 @@ export class BitableProvisioner {
     await applyGlobalBasePermissions(
       this.api,
       this.globalBinding,
-      globalConfig.globalAdmins,
+      feishuConfig.globalAdmins,
     );
-  }
-
-  /**
-   * Propagates Tier-1 `config.jsonc` `agents` preset keys into single-select dropdown options
-   * for `Default Coder`/`Default Reviewer` (`Project Config Table`) and `Coder`/`Reviewer`
-   * (`Changes Flow Table`) across every provisioned `Project Control Base`.
-   */
-  public async propagateAgentPresetDropdowns(
-    agentPresetKeys: readonly string[],
-  ): Promise<void> {
-    const projectPresetOptions = [...agentPresetKeys].map((name) => ({ name }));
-    const taskOverrideOptions = [
-      { name: INHERIT_PROJECT_DEFAULT_OPTION },
-      ...projectPresetOptions,
-    ];
-
-    for (const binding of this.projectBindings.values()) {
-      await this.updateDropdownFieldOptions(
-        binding.appToken,
-        binding.projectConfigTableId,
-        [PROJECT_CONFIG_FIELDS.defaultCoder, PROJECT_CONFIG_FIELDS.defaultReviewer],
-        projectPresetOptions,
-      );
-      await this.updateDropdownFieldOptions(
-        binding.appToken,
-        binding.changesFlowTableId,
-        [CHANGES_FLOW_FIELDS.coder, CHANGES_FLOW_FIELDS.reviewer],
-        taskOverrideOptions,
-      );
-    }
-  }
-
-  private async updateDropdownFieldOptions(
-    appToken: string,
-    tableId: string,
-    targetFieldNames: readonly string[],
-    desiredOptions: Array<{ name: string }>,
-  ): Promise<void> {
-    const currentFields = await this.api.listFields(appToken, tableId);
-    const desiredNamesKey = desiredOptions.map((opt) => opt.name).join("\0");
-
-    for (const fieldName of targetFieldNames) {
-      const existing = currentFields.find((fld) => fld.fieldName === fieldName);
-      if (!existing?.fieldId) {
-        continue;
-      }
-      const existingNamesKey = (existing.options ?? [])
-        .map((opt) => opt.name)
-        .join("\0");
-      if (existingNamesKey === desiredNamesKey) {
-        continue;
-      }
-      const existingOptionByName = new Map(
-        (existing.options ?? []).map((opt) => [opt.name, opt]),
-      );
-      const mergedOptions = desiredOptions.map((opt) => {
-        const prev = existingOptionByName.get(opt.name);
-        return prev ? { ...prev, name: opt.name } : { name: opt.name };
-      });
-      await this.api.updateField(appToken, tableId, existing.fieldId, {
-        ...existing,
-        options: mergedOptions,
-      });
-    }
   }
 
   private async reconcileTableFields(
@@ -450,16 +374,24 @@ export class BitableProvisioner {
         await this.api.createField(appToken, tableId, desired);
         continue;
       }
-      if (desired.options && existing.fieldId) {
+      if (existing.fieldId) {
+        const typeChanged = existing.type !== desired.type;
         const currentNames = (existing.options ?? [])
           .map((opt) => opt.name)
           .join("\0");
-        const desiredNames = desired.options.map((opt) => opt.name).join("\0");
-        if (currentNames !== desiredNames) {
+        const desiredNames = (desired.options ?? [])
+          .map((opt) => opt.name)
+          .join("\0");
+        const optionsChanged =
+          Boolean(desired.options || existing.options) &&
+          currentNames !== desiredNames;
+
+        if (typeChanged || optionsChanged) {
           await this.api.updateField(appToken, tableId, existing.fieldId, {
-            ...existing,
+            fieldId: existing.fieldId,
+            fieldName: desired.fieldName,
             type: desired.type,
-            options: desired.options,
+            ...(desired.options ? { options: desired.options } : {}),
           });
         }
       }

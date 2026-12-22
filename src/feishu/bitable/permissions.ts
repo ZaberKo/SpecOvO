@@ -1,13 +1,14 @@
 import {
   CHANGES_FLOW_FIELDS,
   CHANGES_FLOW_TABLE_NAME,
+  GLOBAL_AGENT_CONFIG_TABLE_NAME,
   PROJECT_CONFIG_TABLE_NAME,
 } from "./mappers.js";
 import type {
   BitableApiClient,
   BitableCollaboratorEntry,
   BitableCustomRoleSpec,
-  BitableGlobalConfig,
+  BitableFeishuConfig,
   BitableProjectConfig,
   BitableTaskState,
   GlobalBaseBinding,
@@ -41,11 +42,11 @@ function normalizeNonEmptyUserId(operatorId: string | undefined): string | null 
 
 /**
  * Lock 2 (Backend TypeScript): Fail-closed verification that `operatorId` is in
- * `config.jsonc` `globalAdmins` before allowing any `SpecOvO Global Config` mutation or DM access.
+ * `feishu.jsonc` `globalAdmins` before allowing any `SpecOvO Global Config` mutation or DM access.
  */
 export function verifyGlobalBaseOperator(
   operatorId: string | undefined,
-  globalConfig: BitableGlobalConfig,
+  feishuConfigOrAdmins: Pick<BitableFeishuConfig, "globalAdmins"> | readonly string[],
 ): OperatorVerificationResult {
   const cleanId = normalizeNonEmptyUserId(operatorId);
   if (!cleanId) {
@@ -54,11 +55,15 @@ export function verifyGlobalBaseOperator(
       reason: "Missing or malformed operator Feishu ID",
     };
   }
-  const adminSet = new Set(globalConfig.globalAdmins.map((id) => id.trim()));
+  const rawAdmins: readonly string[] =
+    "globalAdmins" in feishuConfigOrAdmins
+      ? feishuConfigOrAdmins.globalAdmins
+      : feishuConfigOrAdmins;
+  const adminSet = new Set(rawAdmins.map((id: string) => id.trim()));
   if (!adminSet.has(cleanId)) {
     return {
       allowed: false,
-      reason: `Operator "${cleanId}" is not listed in config.jsonc globalAdmins`,
+      reason: `Operator "${cleanId}" is not listed in feishu.jsonc globalAdmins`,
     };
   }
   return {
@@ -69,11 +74,11 @@ export function verifyGlobalBaseOperator(
 
 /**
  * Resolves the Bot DM menu / command shortcut link for `SpecOvO Global Config` Base,
- * strictly restricting visibility and access to `config.jsonc` `globalAdmins`.
+ * strictly restricting visibility and access to `feishu.jsonc` `globalAdmins`.
  */
 export function resolveGlobalConfigDmAccess(params: {
   operatorId: string | undefined;
-  globalConfig: BitableGlobalConfig;
+  feishuConfig: Pick<BitableFeishuConfig, "globalAdmins">;
   binding: GlobalBaseBinding | null;
 }):
   | {
@@ -86,7 +91,7 @@ export function resolveGlobalConfigDmAccess(params: {
       allowed: false;
       reason: string;
     } {
-  const check = verifyGlobalBaseOperator(params.operatorId, params.globalConfig);
+  const check = verifyGlobalBaseOperator(params.operatorId, params.feishuConfig);
   if (!check.allowed) {
     return {
       allowed: false,
@@ -198,6 +203,7 @@ export function verifyChangesFlowOperator(params: {
 
 /**
  * Builds the deterministic Feishu Base custom role specification for `SpecOvO Global Config`.
+ * Enforces `allowAddRecord: false` and `allowDeleteRecord: false` to protect the 4 pinned role rows.
  */
 export function buildGlobalBaseRoleSpecs(
   binding: GlobalBaseBinding,
@@ -219,11 +225,11 @@ export function buildGlobalBaseRoleSpecs(
       memberOpenIds: dedupedAdmins,
       tableRoles: [
         {
-          tableName: "Global Agent Config",
+          tableName: GLOBAL_AGENT_CONFIG_TABLE_NAME,
           tableId: binding.globalAgentConfigTableId,
-          tablePerm: 4,
-          allowAddRecord: true,
-          allowDeleteRecord: true,
+          tablePerm: 2,
+          allowAddRecord: false,
+          allowDeleteRecord: false,
         },
       ],
     },
@@ -235,7 +241,8 @@ export function buildGlobalBaseRoleSpecs(
 /**
  * Builds the deterministic Feishu Base Dual-Lock Layer-1 permission rules for a project's
  * isolated 2-sheet `Project Control Base`:
- * - `Project Config Table`: Full edit for `Maintainer`s (`owner_id` + `chat_managers`), read-only for `Member`s.
+ * - `Project Config Table`: 4 pinned role rows; edit for `Maintainer`s (`allowAddRecord: false`,
+ *   `allowDeleteRecord: false`), read-only for `Member`s.
  * - `Changes Flow Table`: Readable by all group members; full edit for `Maintainer`s;
  *   `Member`s restricted strictly to editing `Abandon / Close` on rows where `Requester` matches their own ID.
  */

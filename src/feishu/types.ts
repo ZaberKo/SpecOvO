@@ -63,22 +63,36 @@ export function resolveFeishuWebOrigin(
 }
 
 /**
- * Tier-2 project Feishu binding slice aligned with `projects/<project-id>/project.jsonc`.
- * Note: `appSecret` is NEVER stored here; only `appSecretEnvVar` is persisted.
+ * Global Feishu Bot configuration aligned with `~/.specovo/feishu.jsonc`.
+ * Raw `appSecret` is NEVER stored here; only `appSecretEnvVar` is persisted.
+ */
+export interface FeishuBotConfig {
+  appId: string;
+  appSecretEnvVar?: string;
+  botOpenId?: string;
+  domain?: FeishuDomainKind;
+  feishuDomain?: string;
+  globalAdmins: string[];
+  globalConfigBaseToken?: string;
+  globalConfigTableId?: string;
+}
+
+/**
+ * Tier-2 project Feishu binding aligned with `projects/<project-id>/project.jsonc`.
  */
 export interface FeishuProjectBinding {
   id: string;
-  appId: string;
-  appSecretEnvVar: string;
+  name?: string;
+  repoPath: string;
+  baseBranch: string;
   chatId: string;
-  botOpenId?: string;
   maintainers: string[];
   members: string[];
   initialized: boolean;
   controlBaseToken?: string;
+  changesFlowTableId?: string;
+  projectConfigTableId?: string;
   cloudDocsRootToken?: string;
-  domain?: FeishuDomainKind;
-  feishuDomain?: string;
 }
 
 /**
@@ -92,11 +106,17 @@ export interface ProjectRoleRoster {
 }
 
 /**
- * Decoupled local storage adapter used by Feishu gateway and role sync.
+ * Decoupled local storage adapter used by the single global Feishu Bot gateway and role sync.
  */
 export interface FeishuProjectStoreAdapter {
+  readonly homeDir?: string;
+  readFeishuConfig(): FeishuBotConfig | Promise<FeishuBotConfig>;
+  writeFeishuConfig?(config: FeishuBotConfig): FeishuBotConfig | Promise<FeishuBotConfig>;
+  getEffectiveEnv?(): NodeJS.ProcessEnv;
   getProject(projectId: string): FeishuProjectBinding | undefined | Promise<FeishuProjectBinding | undefined>;
+  findProjectByChatId?(chatId: string): FeishuProjectBinding | undefined | Promise<FeishuProjectBinding | undefined>;
   listProjects(): FeishuProjectBinding[] | Promise<FeishuProjectBinding[]>;
+  writeProjectConfig?(project: FeishuProjectBinding): FeishuProjectBinding | Promise<FeishuProjectBinding>;
   updateProjectRoles(
     projectId: string,
     roles: { readonly maintainers: readonly string[]; readonly members: readonly string[] },
@@ -129,6 +149,28 @@ export type MessageRouteOutcome =
   | { kind: "ignored_duplicate"; messageId: string }
   | { kind: "ignored_self_or_bot"; messageId: string }
   | { kind: "ignored_unbound_chat"; messageId: string; chatId: string }
+  | {
+      kind: "denied_unbound_non_admin";
+      messageId: string;
+      chatId: string;
+      senderId: string;
+      replyMessageId?: string;
+    }
+  | {
+      kind: "prompted_unbound_repo_path";
+      messageId: string;
+      chatId: string;
+      senderId: string;
+      reason: string;
+      replyMessageId?: string;
+    }
+  | {
+      kind: "registered_new_project";
+      messageId: string;
+      chatId: string;
+      projectId: string;
+      turn: RoutedOrchestratorTurn;
+    }
   | { kind: "logged_main_group_chatter"; messageId: string }
   | { kind: "blocked_pre_init_member"; messageId: string; threadId: string; replyMessageId?: string }
   | { kind: "ignored_non_member"; messageId: string; senderId: string }
