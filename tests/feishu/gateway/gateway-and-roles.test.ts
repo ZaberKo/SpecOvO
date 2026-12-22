@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -1109,30 +1110,58 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(greenfieldProject.baseBranch).toBe("main");
     await expect(fs.stat(path.join(managedReposDir, "new-payments", ".git"))).resolves.toBeTruthy();
 
-    // 6. `globalAdmin` clones a repository via `file://` URL without specifying a server path!
-    const cloneOutcome = await gateway.router.handleIncomingEvent({
-      event_id: "evt_clone_register",
-      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
-      message: {
-        message_id: "om_clone_reg_1",
-        chat_id: "oc_cloned_group",
-        chat_type: "group",
-        message_type: "text",
-        content: JSON.stringify({
-          text: `@_user_1 init file://${billingRepoPath} --id billing-clone`,
-        }),
-        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
-      },
+    // 6. `globalAdmin` clones a remote repository via `http://127.0.0.1` without specifying a server path (`file://` is rejected)!
+    const bareBillingPath = path.join(tempRoot, "billing-remote.git");
+    await execFileAsync("git", ["clone", "--bare", billingRepoPath, bareBillingPath]);
+    await execFileAsync("git", ["-C", bareBillingPath, "update-server-info"]);
+    const gitHttpServer = http.createServer(async (req, res) => {
+      const reqPath = (req.url ?? "/").split("?")[0] ?? "/";
+      const rel = reqPath.replace(/^\/billing\.git\/?/, "");
+      const filePath = path.resolve(bareBillingPath, rel);
+      if (!filePath.startsWith(path.resolve(bareBillingPath) + path.sep)) {
+        res.statusCode = 403;
+        res.end();
+        return;
+      }
+      try {
+        const data = await fs.readFile(filePath);
+        res.statusCode = 200;
+        res.end(data);
+      } catch {
+        res.statusCode = 404;
+        res.end();
+      }
     });
+    await new Promise<void>((resolve) => gitHttpServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = gitHttpServer.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    try {
+      const cloneOutcome = await gateway.router.handleIncomingEvent({
+        event_id: "evt_clone_register",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+        message: {
+          message_id: "om_clone_reg_1",
+          chat_id: "oc_cloned_group",
+          chat_type: "group",
+          message_type: "text",
+          content: JSON.stringify({
+            text: `@_user_1 init http://127.0.0.1:${port}/billing.git --id billing-clone`,
+          }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
+        },
+      });
 
-    expect(cloneOutcome.kind).toBe("registered_new_project");
-    if (cloneOutcome.kind === "registered_new_project") {
-      expect(cloneOutcome.projectId).toBe("billing-clone");
+      expect(cloneOutcome.kind).toBe("registered_new_project");
+      if (cloneOutcome.kind === "registered_new_project") {
+        expect(cloneOutcome.projectId).toBe("billing-clone");
+      }
+      const clonedProject = store.readProjectConfig("billing-clone");
+      expect(clonedProject.repoPath).toBe(path.join(managedReposDir, "billing-clone"));
+      expect(clonedProject.baseBranch).toBe("develop");
+      expect(clonedProject.maintainers).toEqual(["ou_global_admin"]);
+    } finally {
+      await new Promise<void>((resolve) => gitHttpServer.close(() => resolve()));
     }
-    const clonedProject = store.readProjectConfig("billing-clone");
-    expect(clonedProject.repoPath).toBe(path.join(managedReposDir, "billing-clone"));
-    expect(clonedProject.baseBranch).toBe("develop");
-    expect(clonedProject.maintainers).toEqual(["ou_global_admin"]);
 
     gateway.stopAll();
   });
@@ -1162,6 +1191,8 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(parseUnboundBindArguments("bind /srv/repos/core").ok).toBe(false);
     expect(parseUnboundBindArguments("bind ~/repos/core").ok).toBe(false);
     expect(parseUnboundBindArguments("bind ../escape").ok).toBe(false);
+    expect(parseUnboundBindArguments("bind file:///etc/passwd").ok).toBe(false);
+    expect(parseUnboundBindArguments("bind file:///srv/repos/core").ok).toBe(false);
     expect(parseUnboundBindArguments("--upload-pack=evil core").ok).toBe(false);
     expect(parseUnboundBindArguments("relative/path").ok).toBe(false);
 

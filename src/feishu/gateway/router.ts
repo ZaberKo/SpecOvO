@@ -34,7 +34,7 @@ export const DEFAULT_UNBOUND_NON_ADMIN_REPLY =
 export const DEFAULT_UNBOUND_REPO_PATH_PROMPT =
   "To bind this Feishu/Lark group to a project, pass a project name or Git URL (for example `@Bot bind my-app` or `@Bot bind https://github.com/org/my-app.git`). Optional flags: `--id <project-id>`, `--branch <base-branch>`. To bind an existing directory outside the host workspace root, run `pnpm specovo init --repo <path>` on the server.";
 
-const GIT_URL_PREFIXES = ["https://", "http://", "ssh://", "git@", "file://"] as const;
+const GIT_URL_PREFIXES = ["https://", "http://", "ssh://", "git@"] as const;
 const FORMAL_BRANCH_NAME_PATTERN = /^[a-zA-Z0-9._/-]+$/;
 
 export interface DirectMessageEvent {

@@ -84,6 +84,7 @@ Options:
   --app-secret-env <name>   Env var name for Bot App Secret (setup, default: FEISHU_APP_SECRET)
   --domain <kind>           Feishu platform domain: feishu | lark (setup)
   --feishu-domain <url>     Custom enterprise web domain, e.g. https://acme.feishu.cn (setup)
+  --repos-dir <path>        Managed workspace root for Feishu @Bot bind repos (setup, default: ~/specovo-repos)
   --global-admin <open_id>  Comma-separated Global Admin Feishu open_id(s) (setup)
   --provider <id>           Default workflow.orchestrator provider (setup)
   --model <id>              Default workflow.orchestrator model (setup)
@@ -279,6 +280,7 @@ function parseCli(argv: readonly string[]): ParsedCli {
     if (values['app-secret-env'] !== undefined) used.push('app-secret-env');
     if (values.domain !== undefined) used.push('domain');
     if (values['feishu-domain'] !== undefined) used.push('feishu-domain');
+    if (values['repos-dir'] !== undefined) used.push('repos-dir');
     if (values['global-admin'] !== undefined) used.push('global-admin');
     if (values.provider !== undefined) used.push('provider');
     if (values.model !== undefined) used.push('model');

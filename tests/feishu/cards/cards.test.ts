@@ -613,6 +613,53 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         handledById: "ou_maint_a",
         checkedDecisionIds: ["dec_retry_30s", "dec_webhook_unverified"],
       });
+
+      // Also verify yellow Gate-2 approval when checkers are submitted directly via `form_value`
+      // using the rendered CardKit <=20-char `chk_*` element_id / name keys.
+      const mock2 = createMockCardKitClient();
+      const formResolved = vi.fn();
+      const formController = new ApprovalCardsController({
+        client: mock2.client,
+        approvalSessionId: "appr_yellow_form",
+        projectId: "order-svc",
+        taskSlug: "retry-webhook-form",
+        gate: "gate_2",
+        revisionRound: 1,
+        riskTier: "yellow",
+        verdictSummary: "2 flagged items",
+        reviewDocUrl: "https://feishu.cn/docx/doxcnReviewForm",
+        l1DecisionHeadlines: ["Add retry"],
+        flaggedDecisions: [
+          { id: "dec_retry_30s", label: "Retry 30s" },
+          { id: "dec_webhook_unverified", label: "Webhook unverified" },
+        ],
+        getMaintainers: () => [{ openId: "ou_maint_a", name: "Alice" }],
+        onGateResolved: formResolved,
+      });
+      await formController.dispatchToMaintainers();
+      const renderedCard = [...mock2.createdCards.values()][0]!;
+      const checkerNames = renderedCard.body.elements
+        .filter((el) => el.tag === "checker")
+        .map((el) => (el as { name?: string }).name!);
+      expect(checkerNames).toHaveLength(2);
+      for (const name of checkerNames) {
+        expect(name.length).toBeLessThanOrEqual(20);
+      }
+
+      const formApprove = await formController.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          value: { action: APPROVAL_CARD_ACTIONS.APPROVE },
+          form_value: {
+            [checkerNames[0]!]: true,
+            [checkerNames[1]!]: true,
+            remark: "Confirmed via form_value",
+          },
+        },
+      });
+      expect(formApprove.toast?.type).toBe("success");
+      expect(formController.isLocked()).toBe(true);
+      expect(formResolved).toHaveBeenCalledOnce();
     });
 
     it("enforces red-tier primary rejection and blocks override without secondary confirmation + non-empty reason", async () => {

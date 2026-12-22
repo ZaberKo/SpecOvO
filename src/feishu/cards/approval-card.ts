@@ -107,6 +107,15 @@ function tierHeader(
 }
 
 /**
+ * Builds a deterministic CardKit 2.0 `element_id` / `name` for a flagged-decision `checker`
+ * strictly conforming to Feishu's `^[a-zA-Z][a-zA-Z0-9_]{0,19}$` (max 20 chars) constraint.
+ */
+export function buildCheckerElementId(index: number, decisionId: string): string {
+  const safeSuffix = decisionId.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 12);
+  return `chk_${index}_${safeSuffix || "item"}`.slice(0, 20);
+}
+
+/**
  * Build a 3-tier anti-rubber-stamp Maintainer DM approval card (`"schema": "2.0"`).
  * Strictly preserves the Feishu Card 2.0 rule: `form` is NEVER nested inside `collapsible_panel`.
  */
@@ -229,8 +238,7 @@ export function buildMaintainerApprovalCard(
     // Uncollapsed Card 2.0 `checker` elements directly in `body.elements` (NOT collapsed!).
     for (let idx = 0; idx < flagged.length; idx += 1) {
       const item = flagged[idx]!;
-      const safeSuffix = item.id.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 12);
-      const checkerElementId = `chk_${idx}_${safeSuffix || "item"}`.slice(0, 20);
+      const checkerElementId = buildCheckerElementId(idx, item.id);
       const checker: CardKitV2Checker = {
         tag: "checker",
         element_id: checkerElementId,
@@ -726,8 +734,11 @@ export class ApprovalCardsController {
     // Sync any boolean checker states included in `form_value`.
     const checkedSet = this.getOrCreateCheckedSet(operatorId);
     if (formValue) {
-      for (const item of this.options.flaggedDecisions ?? []) {
-        const formVal = formValue[`checker_${item.id}`];
+      const flagged = this.options.flaggedDecisions ?? [];
+      for (let idx = 0; idx < flagged.length; idx += 1) {
+        const item = flagged[idx]!;
+        const elementId = buildCheckerElementId(idx, item.id);
+        const formVal = formValue[elementId] ?? formValue[`checker_${item.id}`];
         if (typeof formVal === "boolean") {
           if (formVal) {
             checkedSet.add(item.id);

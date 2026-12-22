@@ -25,8 +25,8 @@ All operations in bound project groups MUST enter via `@Bot` sub-threads (`threa
 - If the sender is **not** listed in `feishu.jsonc` `globalAdmins`, SpecOvO MUST reply concisely in-thread that binding a new project repository requires a Global Admin (or host `specovo init`).
 - If the sender **is** in `globalAdmins`, Feishu chat MUST stay **host-path-free** — all repositories bound from Feishu SHALL resolve strictly inside the host-configured `reposDir` (`feishu.jsonc` `reposDir`, defaulting to `~/specovo-repos`, strictly isolated outside `SPECOVO_HOME`):
   - `@Bot bind <project-id> [--branch <branch>]`: Creates `<reposDir>/<project-id>` and runs `git init -b <branch>` (default `main`) if absent, or attaches directly if `<reposDir>/<project-id>` is already a valid Git repository (or empty directory).
-  - `@Bot bind <git-url> [--id <project-id>] [--branch <branch>]`: Derives `<project-id>` from the repository URL (or uses `--id`) and clones into `<reposDir>/<project-id>` (refusing to overwrite an existing non-empty directory).
-  - Arbitrary host filesystem paths (`/...`, `~/...`, or path-traversal segments such as `..`) MUST be rejected in Feishu chat with a concise notice directing operators to pass a project name / Git URL (or use local host CLI `specovo init --repo <path>` for repositories outside `reposDir`).
+  - `@Bot bind <git-url> [--id <project-id>] [--branch <branch>]`: Derives `<project-id>` from the remote repository URL (`https://`, `http://`, `ssh://`, or `git@`) (or uses `--id`) and clones into `<reposDir>/<project-id>` (refusing to overwrite an existing non-empty directory).
+  - Arbitrary host filesystem paths (`/...`, `~/...`, `file://...`, or path-traversal segments such as `..`) MUST be rejected in Feishu chat with a concise notice directing operators to pass a project name / remote Git URL (or use local host CLI `specovo init --repo <path>` for repositories outside `reposDir`).
 - Once `<reposDir>/<project-id>` is validated, SpecOvO SHALL register `projects/<id>/project.jsonc` bound to that group's `chatId`, sync group roles, and transition the thread directly into first-time project initialization (`spec-grill` / `spec-bootstrap`).
 
 - **Scenario: Unauthorized user attempts to bind a repository in an unbound group**
@@ -35,9 +35,13 @@ All operations in bound project groups MUST enter via `@Bot` sub-threads (`threa
 - **Scenario: Global Admin binds a new greenfield project or Git URL without knowing host paths**
   - **WHEN** a `globalAdmin` posts `@Bot bind billing-svc` (or `@Bot bind https://github.com/org/billing-svc.git`) in an unbound group
   - **THEN** SpecOvO initializes (or clones) `<reposDir>/billing-svc`, registers `projects/billing-svc/project.jsonc` bound to that group's `chatId`, syncs group roles, and starts onboarding in-thread.
-- **Scenario: Host absolute path rejected from Feishu chat**
-  - **WHEN** a `globalAdmin` posts `@Bot bind /etc/secret` or `@Bot bind ~/other/repo` in an unbound group
-  - **THEN** SpecOvO rejects the request without probing that path and instructs the operator to use a project name / Git URL under `reposDir` or run `specovo init --repo <path>` locally on the host.
+- **Scenario: Host absolute path or `file://` URL rejected from Feishu chat**
+  - **WHEN** a `globalAdmin` posts `@Bot bind /etc/secret`, `@Bot bind ~/other/repo`, or `@Bot bind file:///etc/passwd` in an unbound group
+  - **THEN** SpecOvO rejects the request without probing that path and instructs the operator to use a project name / remote Git URL under `reposDir` or run `specovo init --repo <path>` locally on the host.
+
+### CardKit 2.0 Wire-Format `element_id` Enforcement
+
+All Feishu CardKit JSON 2.0 cards (`StreamingReplyCard`, `ThreadProgressCard`, `MaintainerApprovalCard`) MUST enforce Feishu's CardKit v1 wire constraint that every `element_id` matches `^[a-zA-Z][a-zA-Z0-9_]{0,19}$` (maximum 20 characters), validated at runtime by `assertValidCardV2Schema`, with interactive `checker` elements using the identical `element_id` / `name` identifier when synchronizing `form_value` submissions in `ApprovalCardsController`.
 
 ### Initial Global Admin Pairing via One-Time `/claim <token>` DM
 
