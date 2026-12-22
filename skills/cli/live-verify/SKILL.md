@@ -35,6 +35,7 @@ An agent that wrote the code checks what it meant to build, not what it actually
    - **`ADDED` / `MODIFIED`**: Locate real implementation and behavioral test coverage for every `SHALL`/`MUST` clause and `WHEN ... -> THEN ...` normal and error scenario.
    - **`REMOVED` (Inverted Check)**: Read the baseline requirement and scenarios in `specs/<domain>/<capability>.md` first (never search by title alone) and confirm no active code path still delivers the removed behavior.
    - **`RENAMED` (`Replaces:`)**: Confirm observable behavior from the baseline rule still holds under the renamed heading without requiring gratuitous internal identifier renames.
+   - **`Affected Capabilities: None` (internal refactor / tooling)**: Verify the stated `proposal.md` outcome works and existing `specs/**` behaviors show zero regressions.
 
 ### 2. Surface-Matched Live Execution (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`)
 

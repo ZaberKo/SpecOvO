@@ -36,7 +36,7 @@ describe('Phase 12.1: Zero-Dependency Pi agentskills.io <available_skills> Exten
     expect(parsedGrill.frontmatter.name).toBe('spec-grill');
     expect(typeof parsedGrill.frontmatter.description).toBe('string');
     expect(parsedGrill.frontmatter.description as string).toContain('Use FIRST before planning');
-    expect(parsedGrill.frontmatter.description as string).toContain('one question at a time.');
+    expect(parsedGrill.frontmatter.description as string).toContain('one focused topic at a time.');
     expect(parsedGrill.frontmatter.description as string).not.toContain('\n');
     expect(parsedGrill.body).toContain('# Spec Grill');
 

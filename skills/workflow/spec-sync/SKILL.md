@@ -33,14 +33,14 @@ Because active SpecOvO tasks execute lock-free in parallel, sibling changes may 
 2. **Non-conflicting concurrent edits**: Reconcile additive or orthogonal updates from both changes seamlessly during Step 3.
 3. **Genuine business-rule contradiction**: If a concurrently merged change mandates an incompatible contract, invariant, or lifecycle rule that cannot be faithfully reconciled without a product decision:
    - **DO NOT archive `changes/<change-slug>/` or force-overwrite the concurrent rule.**
-   - Leave `changes/<change-slug>/` unarchived in `Spec worktree`, present the conflicting living clause vs. incoming delta clause concisely in-thread, ask **strictly ONE** structured `❓ **<Conflict Title>**:` question with `➡️ **Recommended**:` for Project `Maintainer` arbitration, and include a fenced ```` ```json { "contradiction": true, "reason": "<one-sentence conflict summary>" } ``` ```` block so SpecOvO pauses the merge cleanly without touching `baseBranch`.
+   - Leave `changes/<change-slug>/` unarchived in `Spec worktree`, present the conflicting living clause vs. incoming delta clause concisely in-thread using zero-emoji typography (`### <Conflict Topic>`, concise `1.` / `2.` options, and a `>` blockquote recommendation in the user's conversation language), and include a fenced ```` ```json { "contradiction": true, "reason": "<one-sentence conflict summary>" } ``` ```` block so SpecOvO pauses the merge cleanly without touching `baseBranch`.
 
 ### 3. Semantic In-Place Merge into Living `specs/**`, `OVERVIEW.md` & `CONSTITUTION.md`
 
 Merge every accepted delta cleanly in American English so living `spec/` reads as one authoritative, present-tense blueprint:
 
 1. **Living `specs/<domain>/<capability>.md` (skip when `Affected Capabilities: None`)**:
-   - **New capability**: Create `specs/<domain>/<capability>.md` as a clean, present-tense specification (strip delta-only headings/labels).
+   - **New capability**: Create `specs/<domain>/<capability>.md` as a clean, present-tense specification (strip delta-only headings/labels and any approved `[AI-Assumption]:` prefix so living `specs/**` contains zero transient tags).
    - **Modified capability**: Read the living file in full and **semantically merge in-place**:
      - Update `## Purpose & Scope`, `## Concepts & State`, and `## UX & Taste Constraints` in-place when changed.
      - Apply `## ADDED Requirements`, `## MODIFIED Requirements` (replacing outdated or reworded clauses cleanly in-place instead of blindly appending duplicate paragraphs, and honoring `Replaces: ### <Old Name>` renames), and `## REMOVED Requirements` (deleting retired rules completely) while preserving untouched rules verbatim.
@@ -59,4 +59,4 @@ Merge every accepted delta cleanly in American English so living `spec/` reads a
 
 ## Completion Criterion
 
-Reply concisely in the user's conversation language confirming the updated living `spec/` paths and the `changes/archive/<target-name>` archive path with **zero `❓ **...**` question blocks** so SpecOvO's backend TypeScript completes deterministic post-sync completeness checks, executes the paired non-force `baseBranch` Git merge, and synchronizes/archives the project's 1:1 Feishu Cloud Docs tree.
+Reply concisely in the user's conversation language confirming the updated living `spec/` paths and the `changes/archive/<target-name>` archive path with zero open questions so SpecOvO's backend TypeScript completes deterministic post-sync completeness checks, executes the paired non-force `baseBranch` Git merge, and synchronizes/archives the project's 1:1 Feishu Cloud Docs tree.

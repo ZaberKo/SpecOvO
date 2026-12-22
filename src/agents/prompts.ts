@@ -55,10 +55,10 @@ export function buildOrchestratorSystemPrompt(
       'Follow `SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`; never self-grade Gate-1 or Gate-2 deliverables. Consult `<available_skills>` and `read` the matching `SKILL.md` before executing any lifecycle phase.',
     ].join('\n'),
     [
-      '## Reply, Language & Question Contract',
+      '## Reply, Language & Low-Pressure Typography Contract',
       '1. Language Policy: Converse with humans in their thread language (e.g. Chinese when they write in Chinese), while writing all canonical `Spec` repository files (`grill.md`, `proposal.md`, `specs/**`, `tasks.md`, `OVERVIEW.md`, `CONSTITUTION.md`) and Git commit messages in American English.',
-      '2. Conclusion-First Brevity: Open every reply, paragraph, and list item with a standalone conclusion sentence before supporting details; never dump raw CLI stdout/stderr walls or source-code diffs into chat replies.',
-      '3. Structured Question Signal: Format every blocking question to humans as a standalone `❓ **<Question title>**: ...` block (at most 1 per turn unless batching was requested), and emit **zero** `❓ **...**` blocks whenever a phase deliverable is complete and ready for automatic gate dispatch.',
+      '2. Zero-Emoji, Airy Brevity (`3 to 6 short lines` typical): Open paragraphs and bullets with clear standalone statements. Do NOT use emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` bookkeeping chatter, giant tables, ASCII diagrams, or raw CLI/diff walls. When converging trade-offs, use a short `### <Topic>` heading, optional `1.` / `2.` one-liners, and a `>` blockquote recommendation in the user\'s language.',
+      '3. Disk-Driven Gate Readiness: Persist active interview state silently to `grill.md` (`## Open Frontier` non-empty while topics remain open; empty once converged). Do not author `changes/<slug>/proposal.md` prematurely while `## Open Frontier` is still open.',
     ].join('\n'),
     [
       '## Tools & Authority Boundaries',

@@ -21,7 +21,7 @@ When Maintainer Gate-1 approval (or a rework dispatch from `spec-verify` / Gate-
    - Absolute paths to `Code worktree`, `Spec worktree` (`OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/`), `SPECOVO_PROOF_ARTIFACTS_DIR`, and `SPECOVO_HOME/skills/cli/`.
    - The resolved `Herdr` `Coder` CLI launch command from `Active Thread Workspace` (plus exact run-proven `Must Fix` findings or Gate-2 rework feedback if this is an incremental rework round).
    - Explicit instructions to use `Herdr` (`workflow/herdr/SKILL.md` and `workflow/spec-apply/SKILL.md`), obey all `Subagent` guardrails, and return a concise completion summary once coding finishes.
-3. **End Turn Immediately**: Reply briefly with **zero `❓ **...**` question blocks** and stop calling tools so the thread stays non-blocking while the background `Subagent` runs.
+3. **End Turn Immediately**: Reply briefly in 1 to 2 lines and stop calling tools so the thread stays non-blocking while the background `Subagent` runs.
 4. **Live Mid-Run Handling**:
    - **Progress queries**: Answer users immediately from centralized progress state without interrupting the active `Subagent`.
    - **Parked `ask_bot` questions**: Answer directly from the active `Spec` if settled, or ask the requester/`Maintainer` in-thread first; if the answer introduces or alters a `Spec` rule, update and commit `changes/<change-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) first, then call **`reply_subagent`**.

@@ -5,6 +5,7 @@ import {
   AgentRuntimeError,
   TaskHerdrSessionController,
   extractLastJsonFence,
+  inspectGate1PackageReadiness,
   parseReviewerCliOutput,
   resolveExecutionSlots,
   runFreshGateReviewSubagent,
@@ -335,7 +336,7 @@ export class GateWorkflowEngine {
     await this.replyToThread(
       question.projectId,
       question.changeSlug,
-      `❓ **Clarification Needed During Coding (\`${question.changeSlug}\`)**: ${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Subagent\` session.`,
+      `### Clarification Needed During Coding (\`${question.changeSlug}\`)\n${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Subagent\` session.`,
     );
   }
 
@@ -1239,7 +1240,7 @@ export class GateWorkflowEngine {
           await this.replyToThread(
             projectId,
             slug,
-            `❓ **Clarification Needed During Coding (\`${slug}\`)**: ${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Herdr\` \`Coder\` session.`,
+            `### Clarification Needed During Coding (\`${slug}\`)\n${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Herdr\` \`Coder\` session.`,
           );
         },
         onHeartbeat: (heartbeat) => this.onExecutionHeartbeat(projectId, slug, heartbeat, true),
@@ -1645,7 +1646,7 @@ export class GateWorkflowEngine {
       `Spec worktree: ${specWorktreePath}`,
       `Proof artifacts directory: ${artifactsDirPath}`,
       ...extraContext,
-      'Read `workflow/spec-apply/SKILL.md` and launch interactive Herdr coding asynchronously via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", task: ... })` (passing workspace paths, the resolved Herdr Coder launch command, and any rework/retry feedback), then end your turn immediately with 0 `❓ **...**` question blocks so this Feishu thread remains non-blocking.',
+      'Read `workflow/spec-apply/SKILL.md` and launch interactive Herdr coding asynchronously via `spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", task: ... })` (passing workspace paths, the resolved Herdr Coder launch command, and any rework/retry feedback), then end your turn immediately so this Feishu thread remains non-blocking.',
     ].join('\n\n');
 
     const turn = await this.orchestrator.handleThreadMessage({
@@ -1762,7 +1763,7 @@ export class GateWorkflowEngine {
 
     const outputText = event.answerText.trim() || event.errorMessage?.trim() || '(no output)';
     const phaseGuidance = isVerifySubagent
-      ? `Verification Subagent finished (round ${verifyRound}/${maxReworkRounds}).\n- If run-proven Must Fix defects remain and round < ${maxReworkRounds}: if a finding exposed an uncovered Spec ambiguity requiring human alignment, ask 1 structured \`❓ **<Question title>**:\` question in-thread without spawning rework yet; otherwise dispatch incremental Herdr rework via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", ... })\`.\n- If run-proven Must Fix defects remain and round >= ${maxReworkRounds}: do NOT spawn another Subagent; summarize the remaining blockers concisely with 0 \`❓ **...**\` blocks so SpecOvO marks the task blocked for Maintainer direction.\n- If 0 Must Fix remain: reply concisely in the thread's conversation language summarizing verified outcomes, any \`Spec Delta Since Gate 1\`, and any \`Not verified\` boundaries with 0 \`❓ **...**\` blocks so SpecOvO publishes the Gate-2 review Cloud Doc and dispatches Maintainer DM approval cards.`
+      ? `Verification Subagent finished (round ${verifyRound}/${maxReworkRounds}).\n- If run-proven Must Fix defects remain and round < ${maxReworkRounds}: if a finding exposed an uncovered Spec ambiguity requiring human alignment, record the open question in \`changes/${slug}/grill.md\` \`## Open Frontier\` (or include \`\`\`json { "awaitingHumanInput": true } \`\`\`), and ask 1 concise zero-emoji question in-thread (\`### <Topic>\` + 1-2 sentences + \`>\` blockquote recommendation when grounded) without spawning rework yet; otherwise dispatch incremental Herdr rework via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-apply", ... })\`.\n- If run-proven Must Fix defects remain and round >= ${maxReworkRounds}: do NOT spawn another Subagent; summarize the remaining blockers concisely so SpecOvO marks the task blocked for Maintainer direction.\n- If 0 Must Fix remain: reply concisely in the thread's conversation language summarizing verified outcomes, any \`Spec Delta Since Gate 1\`, and any \`Not verified\` boundaries with zero open questions so SpecOvO publishes the Gate-2 review Cloud Doc and dispatches Maintainer DM approval cards.`
       : `Coding Subagent finished (Code worktree: \`${codeWorktreePath}\`, Spec worktree: \`${specWorktreePath}\`, Proof artifacts: \`${artifactsDirPath}\`). Read \`workflow/spec-verify/SKILL.md\` and spawn a brand-new blank-context Herdr verification Subagent via \`spawn_subagent({ mode: "async", readOnly: false, label: "spec-verify", ... })\` passing ONLY objective disk pointers (zero author implementation narrative) and requiring the Subagent to return the fenced \`\`\`json ... \`\`\` verification report block (\`mustFix\`, \`notes\`, \`scenarioProofs\`, \`blastRadius\`, \`notVerifiedBoundaries\`, \`implicitDecisions\`) verbatim.`;
 
     const wakeMessage = [
@@ -1824,19 +1825,29 @@ export class GateWorkflowEngine {
       return;
     }
 
-    if (turn.interviewQuestionCount > 0) {
+    const replyJson = extractLastJsonFence(turn.replyText);
+    const replyJsonObj =
+      typeof replyJson === 'object' && replyJson !== null && !Array.isArray(replyJson)
+        ? (replyJson as Record<string, unknown>)
+        : undefined;
+    const diskReadiness = await inspectGate1PackageReadiness(specWorktreePath, slug).catch(
+      () => undefined,
+    );
+    const awaitingHumanClarification =
+      turn.interviewQuestionCount > 0 ||
+      replyJsonObj?.awaitingHumanInput === true ||
+      Boolean(diskReadiness?.hasOpenGrillFrontier);
+
+    if (awaitingHumanClarification) {
       if (turn.replyText.trim().length > 0) {
         await this.replyToThread(project.id, slug, turn.replyText);
       }
       return;
     }
 
-    const replyJson = extractLastJsonFence(turn.replyText);
     const replyHasReviewerJson =
-      typeof replyJson === 'object' &&
-      replyJson !== null &&
-      !Array.isArray(replyJson) &&
-      ('mustFix' in replyJson || 'passed' in replyJson || 'scenarioProofs' in replyJson);
+      replyJsonObj !== undefined &&
+      ('mustFix' in replyJsonObj || 'passed' in replyJsonObj || 'scenarioProofs' in replyJsonObj);
 
     if (isVerifySubagent || replyHasReviewerJson) {
       const slots = resolveExecutionSlots(this.globalAgentConfig(), project, task);
@@ -1977,8 +1988,8 @@ export class GateWorkflowEngine {
       `Latest Spec \`${project.baseBranch}\` has been merged into Spec worktree (\`${specWorktreePath}\`), and \`post_gate_2_sync\` write ceiling is now unlocked.`,
       'Read and execute `workflow/spec-sync/SKILL.md`:',
       `1. Compare \`changes/${slug}/\` (\`## Global Updates\` and capability deltas under \`changes/${slug}/specs/**\`) semantically against current living \`OVERVIEW.md\`, \`CONSTITUTION.md\`, and \`specs/**\`.`,
-      `2. If a concurrently merged sibling change introduced a genuine business-rule contradiction requiring Project Maintainer arbitration, DO NOT archive \`changes/${slug}/\` — leave it unarchived, explain the conflicting living vs. incoming rules concisely, ask 1 structured \`❓ **<Conflict Title>**:\` Maintainer arbitration question, and include a fenced \`\`\`json { "contradiction": true, "reason": "<one-sentence summary>" } \`\`\` block.`,
-      `3. Otherwise, semantically merge accepted updates in-place into \`OVERVIEW.md\` (updating \`## 3. Capability Map\`), \`CONSTITUTION.md\`, and living \`specs/**\` with zero stale duplicate paragraphs, move \`changes/${slug}\` to \`changes/archive/${suggestedArchiveName}\` via \`git mv\`, commit \`sync(${slug}): merge spec deltas and archive change\`, and reply concisely with 0 \`❓ **...**\` question blocks so SpecOvO verifies post-sync integrity, merges \`${project.baseBranch}\` atomically, and updates the 1:1 Feishu Cloud Docs tree.`,
+      `2. If a concurrently merged sibling change introduced a genuine business-rule contradiction requiring Project Maintainer arbitration, DO NOT archive \`changes/${slug}/\` — leave it unarchived, explain the conflicting living vs. incoming rules concisely using zero-emoji typography (\`### <Topic>\`, \`1.\` / \`2.\` options, and a \`>\` blockquote recommendation), and include a fenced \`\`\`json { "contradiction": true, "reason": "<one-sentence summary>" } \`\`\` block.`,
+      `3. Otherwise, semantically merge accepted updates in-place into \`OVERVIEW.md\` (updating \`## 3. Capability Map\`), \`CONSTITUTION.md\`, and living \`specs/**\` with zero stale duplicate paragraphs, move \`changes/${slug}\` to \`changes/archive/${suggestedArchiveName}\` via \`git mv\`, commit \`sync(${slug}): merge spec deltas and archive change\`, and reply concisely with zero open questions so SpecOvO verifies post-sync integrity, merges \`${project.baseBranch}\` atomically, and updates the 1:1 Feishu Cloud Docs tree.`,
     ].join('\n\n');
 
     const turn = await this.orchestrator.handleThreadMessage({

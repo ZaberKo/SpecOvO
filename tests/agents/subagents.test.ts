@@ -547,7 +547,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     expect(collectedStreaming).toEqual(['LIVE_CHUNK_1\n']);
   });
 
-  it('enforces language, structured ❓ question signal, Herdr env propagation, and stage-scoped launch hints in runtime prompts', async () => {
+  it('enforces language, zero-emoji low-pressure typography, Herdr env propagation, and stage-scoped launch hints in runtime prompts', async () => {
     const {
       buildOrchestratorSystemPrompt,
       buildGenericSubagentSystemPrompt,
@@ -567,7 +567,8 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
       maxReworkRounds: 3,
     });
     expect(postGate1Prompt).toContain('Language Policy: Converse with humans in their thread language');
-    expect(postGate1Prompt).toContain('❓ **<Question title>**:');
+    expect(postGate1Prompt).toContain('Zero-Emoji, Airy Brevity');
+    expect(postGate1Prompt).not.toContain('❓');
     expect(postGate1Prompt).toContain('Never run `herdr` directly inside `Orchestrator` `bash`');
     expect(postGate1Prompt).toContain('never run `lark-cli docs +create`');
     expect(postGate1Prompt).toContain('Resolved Coder CLI launch');

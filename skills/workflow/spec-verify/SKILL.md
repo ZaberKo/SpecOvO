@@ -20,7 +20,7 @@ Once the coding `Subagent` finishes (or after an incremental rework round):
    - Absolute paths to `Spec worktree` (`OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/`, affected `specs/**`), `Code worktree`, `SPECOVO_PROOF_ARTIFACTS_DIR`, and `SPECOVO_HOME/skills/cli/`.
    - Any post-Gate-1 `Spec` commit range (if `Orchestrator` committed revisions to `changes/<change-slug>/` after Gate-1 approval) and current verification round number.
    - The resolved `Herdr` `Reviewer` CLI launch command from `Active Thread Workspace`, plus explicit instructions to use `Herdr` (`workflow/herdr/SKILL.md` and `workflow/spec-verify/SKILL.md`) and return the fenced ```` ```json ... ``` ```` verification report block verbatim.
-2. **End Turn Immediately**: Emit **zero `❓ **...**` question blocks** and stop calling tools so thread dialogue stays responsive while `Reviewer` executes live verification.
+2. **End Turn Immediately**: Stop calling tools immediately so thread dialogue stays responsive while `Reviewer` executes live verification.
 
 ## 2. Fresh-Context Generic `Subagent` Execution & Guardrails
 
@@ -56,9 +56,9 @@ When running as the fresh verification `Subagent`:
 When the verification `Subagent` completes and wakes `Orchestrator`:
 
 1. **Run-Proven `Must Fix` Defects Remain (`round < maxReworkRounds`)**:
-   - If a finding exposes an uncovered `Spec` ambiguity or product trade-off requiring human alignment, ask **strictly ONE** structured `❓ **<Question title>**:` question in-thread without spawning rework yet; once answered, update and commit `changes/<change-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) before dispatching rework.
+   - If a finding exposes an uncovered `Spec` ambiguity or product trade-off requiring human alignment, record the open question in `changes/<change-slug>/grill.md` under `## Open Frontier` (or include ```` ```json { "awaitingHumanInput": true } ``` ````), and ask **one** low-pressure, zero-emoji question in-thread (`### <Topic>` + 1 to 2 plain sentences + a `>` blockquote recommendation when grounded) without spawning rework yet; once answered, update and commit `changes/<change-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) before dispatching rework.
    - Otherwise immediately dispatch incremental `Herdr` rework back to `Coder` via [../spec-apply/SKILL.md](../spec-apply/SKILL.md) (`label: "spec-apply"`) with the exact run-proven `Must Fix` findings (plus any clear, in-scope, low-risk cleanup `Notes`), then verify again in a **new fresh-context** `spec-verify` round.
 2. **Rework Budget Exhausted (`round >= maxReworkRounds` with `Must Fix` > 0)**:
-   - Do **NOT** spawn another `Subagent`; report the remaining run-proven `Must Fix` blockers transparently in-thread with **zero `❓ **...**` question blocks** so SpecOvO marks the task `blocked` for `Maintainer` direction.
+   - Do **NOT** spawn another `Subagent`; report the remaining run-proven `Must Fix` blockers transparently in-thread so SpecOvO marks the task `blocked` for `Maintainer` direction.
 3. **Zero `Must Fix` Remain (Ready for Gate-2 Acceptance)**:
-   - Reply concisely in the user's conversation language summarizing the verified outcomes, any `Spec Delta Since Gate 1`, and any `Not verified` external boundaries with **zero `❓ **...**` question blocks** so SpecOvO host automatically publishes the canonical 3-layer `TextStyle.folded` Gate-2 review Cloud Doc (uploading `SPECOVO_PROOF_ARTIFACTS_DIR` screenshots) and dispatches `Maintainer` Gate-2 DM approval cards.
+   - Reply concisely in the user's conversation language summarizing the verified outcomes, any `Spec Delta Since Gate 1`, and any `Not verified` external boundaries with zero open questions so SpecOvO host automatically publishes the canonical 3-layer `TextStyle.folded` Gate-2 review Cloud Doc (uploading `SPECOVO_PROOF_ARTIFACTS_DIR` screenshots) and dispatches `Maintainer` Gate-2 DM approval cards.

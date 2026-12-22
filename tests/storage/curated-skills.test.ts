@@ -399,7 +399,32 @@ exit 1
       path.resolve(process.cwd(), 'skills/workflow/spec-sync/SKILL.md'),
       'utf8',
     );
-    expect(specSyncMd).toContain('❓ **<Conflict Title>**:');
     expect(specSyncMd).toContain('"contradiction": true');
+
+    // 3. All 6 Bot `spec-*` workflow skills use the 3-layer adaptive, zero-emoji interview/reply style (zero ❓ / ➡️ boilerplate).
+    for (const wfName of WORKFLOW_SKILL_NAMES) {
+      const md = await fs.readFile(
+        path.resolve(process.cwd(), 'skills', 'workflow', wfName, 'SKILL.md'),
+        'utf8',
+      );
+      expect(md, `skills/workflow/${wfName}/SKILL.md contains ❓ emoji boilerplate`).not.toContain('❓');
+      expect(md, `skills/workflow/${wfName}/SKILL.md contains ➡️ emoji boilerplate`).not.toContain('➡️');
+    }
+    const specGrillMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/workflow/spec-grill/SKILL.md'),
+      'utf8',
+    );
+    expect(specGrillMd).toContain('Layer 1 — Top-Level Intent, Roles & User Flow');
+    expect(specGrillMd).toContain('Layer 2 — Key Product Branches & Conflict Resolution');
+    expect(specGrillMd).toContain('Layer 3 — Technical Architecture & Key Implementation Choices (Opt-In Gate)');
+    expect(specGrillMd).toContain('Low-Pressure, Zero-Emoji Turn Ergonomics');
+
+    const specBootstrapMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/workflow/spec-bootstrap/SKILL.md'),
+      'utf8',
+    );
+    expect(specBootstrapMd).toContain('Top-Down Low-Pressure Interview');
+    expect(specBootstrapMd).toContain('Layer 1 First — Overall Positioning & Capability Scope');
+    expect(specBootstrapMd).toContain('Layer 3 — Stack Allowlist & Architectural Boundaries (Adaptive Depth)');
   });
 });
