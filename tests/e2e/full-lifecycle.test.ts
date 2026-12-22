@@ -357,6 +357,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           appSecretEnvVar: 'FEISHU_APP_SECRET',
           botOpenId: GLOBAL_BOT_OPEN_ID,
           domain: 'feishu',
+          reposDir: path.join(tempRoot, 'repos'),
           globalAdmins: ['ou_global_admin'],
         },
       );
@@ -801,13 +802,13 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
             chatId: 'oc_billing_group',
             senderId: 'ou_member_1',
             botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: `bind ${billingRepoPath}`,
+            text: 'bind billing-svc',
           }),
         );
         expect(nonAdminBind.kind).toBe('denied_unbound_non_admin');
         expect(store.getProject('billing-svc')).toBeUndefined();
 
-        // 1B. Global Admin (`ou_global_admin`) posts `@Bot bind <billingRepoPath>` -> registers `billing-svc` live!
+        // 1B. Global Admin (`ou_global_admin`) posts zero-path `@Bot bind billing-svc` -> registers `billing-svc` under `reposDir`!
         fauxOrch.setResponses([
           fauxAssistantMessage(
             'Registered `billing-svc` and started foundational Spec interview.\n\n❓ **Billing Currency**: Will invoices be denominated strictly in integer cents?',
@@ -820,7 +821,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
             chatId: 'oc_billing_group',
             senderId: 'ou_global_admin',
             botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: `bind ${billingRepoPath}`,
+            text: 'bind billing-svc',
           }),
         );
         expect(adminBind.kind).toBe('registered_new_project');

@@ -5,8 +5,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import {
+  assertPathWithinBoundary,
   assertSafeIdentifier,
   assertTargetRepoIsolated,
+  resolveReposDir,
   SAFE_IDENTIFIER_PATTERN,
 } from "../../storage/paths.js";
 import type {
@@ -30,7 +32,7 @@ export const DEFAULT_UNBOUND_NON_ADMIN_REPLY =
   "This Feishu group is not bound to a SpecOvO project yet. Binding a new repository requires a Global Admin (configured in feishu.jsonc globalAdmins) or running `specovo init` on the host.";
 
 export const DEFAULT_UNBOUND_REPO_PATH_PROMPT =
-  "To bind this Feishu group to a Git repository, supply a valid local repository path (for example `@Bot bind /abs/path/to/repo`) or a Git clone URL with a target path (`@Bot bind <git-url> /abs/target/path`). Optional flags: `--id <project-id>`, `--branch <base-branch>`.";
+  "To bind this Feishu/Lark group to a project, pass a project name or Git URL (for example `@Bot bind my-app` or `@Bot bind https://github.com/org/my-app.git`). Optional flags: `--id <project-id>`, `--branch <base-branch>`. To bind an existing directory outside the host workspace root, run `pnpm specovo init --repo <path>` on the server.";
 
 const GIT_URL_PREFIXES = ["https://", "http://", "ssh://", "git@", "file://"] as const;
 const FORMAL_BRANCH_NAME_PATTERN = /^[a-zA-Z0-9._/-]+$/;
@@ -60,7 +62,7 @@ export interface FeishuThreadRouterOptions {
 export type ParsedUnboundBindArgs =
   | {
       readonly ok: true;
-      readonly localPath: string;
+      readonly projectId: string;
       readonly gitUrl?: string;
       readonly explicitId?: string;
       readonly explicitBranch?: string;
@@ -96,8 +98,23 @@ export function doRepoPathsOverlap(repoPathA: string, repoPathB: string): boolea
   return normA.startsWith(prefixB) || normB.startsWith(prefixA);
 }
 
-function isFormalLocalPathToken(token: string): boolean {
-  return token.startsWith("/") || token.startsWith("~/");
+function looksLikeHostFilesystemPath(token: string): boolean {
+  return (
+    token.startsWith("/") ||
+    token.startsWith("~/") ||
+    token === "~" ||
+    token.startsWith("./") ||
+    token.startsWith("../") ||
+    token.includes("/") ||
+    token.includes("\\") ||
+    token.includes("..")
+  );
+}
+
+function deriveProjectIdFromGitUrl(gitUrl: string): string {
+  const cleaned = gitUrl.trim().replace(/[/?#]+$/, "");
+  const lastSegment = cleaned.split(/[/:]/).filter(Boolean).pop() ?? "project";
+  return sanitizeDerivedProjectId(lastSegment);
 }
 
 function isFormalGitUrlToken(token: string): boolean {
@@ -185,12 +202,12 @@ function tokenizeWhitespaceArgs(input: string): { ok: true; tokens: string[] } |
 }
 
 /**
- * Deterministically parses formal path/URL bind arguments from `cleanText` via
- * whitespace tokenization (zero natural-language regex heuristics):
+ * Deterministically parses zero-path Feishu/Lark bind arguments from `cleanText` via
+ * whitespace tokenization (zero natural-language regex heuristics, zero host filesystem paths):
  * - optional leading token `bind` or `init`
  * - optional `--id <id>` / `--id=<id>`
  * - optional `--branch <branch>` / `--branch=<branch>`
- * - `<localPath>` (`/...` or `~/...`) OR `<gitUrl> <targetLocalPath>`
+ * - `<project-id>` (creates/attaches `<reposDir>/<project-id>`) OR `<git-url>` (clones into `<reposDir>/<project-id>`)
  */
 export function parseUnboundBindArguments(cleanText: string): ParsedUnboundBindArgs {
   const tokenized = tokenizeWhitespaceArgs(cleanText);
@@ -200,7 +217,7 @@ export function parseUnboundBindArguments(cleanText: string): ParsedUnboundBindA
 
   const tokens = tokenized.tokens;
   if (tokens.length === 0) {
-    return { ok: false, reason: "Missing repository path" };
+    return { ok: false, reason: "Missing project name or Git URL" };
   }
 
   let index = 0;
@@ -276,52 +293,52 @@ export function parseUnboundBindArguments(cleanText: string): ParsedUnboundBindA
   }
 
   if (positional.length === 0) {
-    return { ok: false, reason: "Missing repository path" };
+    return { ok: false, reason: "Missing project name or Git URL" };
   }
 
-  if (positional.length === 1) {
-    const localPath = positional[0]!;
-    if (!isFormalLocalPathToken(localPath)) {
-      return {
-        ok: false,
-        reason: "Repository path must start with `/` or `~/` (or supply `<git-url> /abs/target/path`)",
-      };
-    }
+  if (positional.length > 1) {
+    return {
+      ok: false,
+      reason:
+        "Feishu/Lark chat commands do not accept host filesystem paths or extra positional arguments; supply only `<project-name>` or `<git-url>`",
+    };
+  }
+
+  const target = positional[0]!;
+  if (isFormalGitUrlToken(target)) {
+    const projectId = explicitId ?? deriveProjectIdFromGitUrl(target);
     return {
       ok: true,
-      localPath,
+      projectId,
+      gitUrl: target,
       ...(explicitId !== undefined ? { explicitId } : {}),
       ...(explicitBranch !== undefined ? { explicitBranch } : {}),
     };
   }
 
-  if (positional.length === 2) {
-    const [gitUrl, targetLocalPath] = positional as [string, string];
-    if (!isFormalGitUrlToken(gitUrl)) {
-      return {
-        ok: false,
-        reason: "Git clone URL must start with https://, http://, ssh://, git@, or file://",
-      };
-    }
-    if (!isFormalLocalPathToken(targetLocalPath)) {
-      return {
-        ok: false,
-        reason: "Target clone directory must start with `/` or `~/`",
-      };
-    }
+  if (looksLikeHostFilesystemPath(target)) {
     return {
-      ok: true,
-      gitUrl,
-      localPath: targetLocalPath,
-      ...(explicitId !== undefined ? { explicitId } : {}),
-      ...(explicitBranch !== undefined ? { explicitBranch } : {}),
+      ok: false,
+      reason:
+        "Server filesystem paths cannot be specified from Feishu/Lark chat; pass a project name or Git URL instead, or run `pnpm specovo init --repo <path>` locally on the host",
     };
   }
 
-  return {
-    ok: false,
-    reason: "Unexpected extra positional arguments; supply `<local-path>` or `<git-url> <target-local-path>`",
-  };
+  try {
+    const validatedName = assertSafeIdentifier(target, "projectId");
+    const projectId = explicitId ?? validatedName;
+    return {
+      ok: true,
+      projectId,
+      ...(explicitId !== undefined ? { explicitId } : {}),
+      ...(explicitBranch !== undefined ? { explicitBranch } : {}),
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: `Invalid project name "${target}": must match ${SAFE_IDENTIFIER_PATTERN.source} (or provide a Git URL starting with https://, ssh://, or git@)`,
+    };
+  }
 }
 
 function resolveTildeLocalPath(rawLocalPath: string): string {
@@ -814,73 +831,106 @@ export class FeishuThreadRouter {
       return promptInvalid(parsedArgs.reason);
     }
 
-    const resolvedRepoPath = resolveTildeLocalPath(parsedArgs.localPath);
-    if (resolvedRepoPath === path.parse(resolvedRepoPath).root) {
-      return promptInvalid("Repository path must not point to filesystem root");
-    }
-
-    // Pre-validate SPECOVO_HOME boundary and existing repo overlaps BEFORE any git clone or disk write.
-    if (this.store.homeDir) {
-      try {
-        assertTargetRepoIsolated(this.store.homeDir, resolvedRepoPath);
-      } catch (err) {
-        return promptInvalid(
-          err instanceof Error ? err.message : "Target repository overlaps SPECOVO_HOME",
-        );
-      }
+    const feishuConfig = this.store.readFeishuConfig
+      ? await this.store.readFeishuConfig()
+      : undefined;
+    let reposDir: string;
+    let resolvedRepoPath: string;
+    try {
+      reposDir = resolveReposDir(feishuConfig?.reposDir, this.store.homeDir);
+      resolvedRepoPath = assertPathWithinBoundary(
+        reposDir,
+        path.join(reposDir, parsedArgs.projectId),
+      );
+    } catch (err) {
+      return promptInvalid(
+        err instanceof Error ? err.message : "Managed workspace root configuration is invalid",
+      );
     }
 
     const existingProjects = await this.store.listProjects();
+    if (existingProjects.some((existing) => existing.id === parsedArgs.projectId)) {
+      return promptInvalid(
+        `Project "${parsedArgs.projectId}" is already registered to another group; pick a different name or --id`,
+      );
+    }
     for (const existing of existingProjects) {
       if (doRepoPathsOverlap(resolvedRepoPath, existing.repoPath)) {
         return promptInvalid(
-          `Repository path "${resolvedRepoPath}" overlaps existing project "${existing.id}" (${existing.repoPath})`,
+          `Project "${parsedArgs.projectId}" overlaps existing project "${existing.id}"`,
         );
       }
     }
 
-    // Optional `git clone <gitUrl> <resolvedTarget>` when target directory does not exist yet.
+    // Resolve or provision `<reposDir>/<projectId>` strictly inside the managed workspace root.
     let targetExists = false;
     try {
       const st = await fsp.stat(resolvedRepoPath);
       if (!st.isDirectory()) {
-        return promptInvalid(`Path "${resolvedRepoPath}" exists and is not a directory`);
+        return promptInvalid(`Managed entry for "${parsedArgs.projectId}" exists and is not a directory`);
       }
       targetExists = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        return promptInvalid(`Unable to access repository path "${resolvedRepoPath}"`);
+        return promptInvalid(`Unable to access managed workspace for "${parsedArgs.projectId}"`);
       }
     }
 
+    const initBranch = parsedArgs.explicitBranch ?? "main";
     if (!targetExists) {
-      if (!parsedArgs.gitUrl) {
-        return promptInvalid(`Directory "${resolvedRepoPath}" does not exist`);
+      await fsp.mkdir(reposDir, { recursive: true });
+      if (parsedArgs.gitUrl) {
+        try {
+          await execFileAsync("git", ["clone", parsedArgs.gitUrl, resolvedRepoPath]);
+        } catch {
+          return promptInvalid(
+            `Failed to clone Git repository for project "${parsedArgs.projectId}"`,
+          );
+        }
+      } else {
+        await fsp.mkdir(resolvedRepoPath, { recursive: true });
+        try {
+          await execFileAsync("git", ["-C", resolvedRepoPath, "init", "-b", initBranch]);
+        } catch {
+          return promptInvalid(
+            `Failed to initialize Git repository for project "${parsedArgs.projectId}"`,
+          );
+        }
       }
-      try {
-        await execFileAsync("git", ["clone", parsedArgs.gitUrl, resolvedRepoPath]);
-      } catch {
-        return promptInvalid(
-          `Failed to clone Git repository into "${resolvedRepoPath}"`,
-        );
+    } else if (parsedArgs.gitUrl) {
+      return promptInvalid(
+        `Managed workspace directory for "${parsedArgs.projectId}" already exists; omit the Git URL to bind the existing repository or choose a different --id`,
+      );
+    } else {
+      const entries = await fsp.readdir(resolvedRepoPath);
+      if (entries.length === 0) {
+        try {
+          await execFileAsync("git", ["-C", resolvedRepoPath, "init", "-b", initBranch]);
+        } catch {
+          return promptInvalid(
+            `Failed to initialize Git repository for project "${parsedArgs.projectId}"`,
+          );
+        }
       }
     }
 
-    // Re-verify isolation after resolving symlinks on the existing directory.
+    // Re-verify isolation after resolving symlinks on the target directory.
     if (this.store.homeDir) {
       try {
         const realTarget = await fsp.realpath(resolvedRepoPath);
         assertTargetRepoIsolated(this.store.homeDir, realTarget);
+        const realReposDir = await fsp.realpath(reposDir);
+        assertPathWithinBoundary(realReposDir, realTarget);
       } catch (err) {
         return promptInvalid(
-          err instanceof Error ? err.message : "Target repository overlaps SPECOVO_HOME",
+          err instanceof Error ? err.message : "Target repository escapes managed workspace boundary",
         );
       }
     }
     for (const existing of existingProjects) {
       if (doRepoPathsOverlap(resolvedRepoPath, existing.repoPath)) {
         return promptInvalid(
-          `Repository path "${resolvedRepoPath}" overlaps existing project "${existing.id}" (${existing.repoPath})`,
+          `Project "${parsedArgs.projectId}" overlaps existing project "${existing.id}"`,
         );
       }
     }
@@ -894,10 +944,10 @@ export class FeishuThreadRouter {
         "--is-inside-work-tree",
       ]);
       if (stdout.trim() !== "true") {
-        return promptInvalid(`Directory "${resolvedRepoPath}" is not a Git worktree`);
+        return promptInvalid(`Managed workspace for "${parsedArgs.projectId}" is not a Git worktree`);
       }
     } catch {
-      return promptInvalid(`Directory "${resolvedRepoPath}" is not a valid Git repository`);
+      return promptInvalid(`Managed workspace for "${parsedArgs.projectId}" is not a valid Git repository`);
     }
 
     // Detect `baseBranch` (`--branch` or `git -C <path> symbolic-ref --short HEAD` fallback `"main"`).
@@ -918,9 +968,7 @@ export class FeishuThreadRouter {
       }
     }
 
-    const existingIds = new Set(existingProjects.map((p) => p.id));
-    const baseProjectId = parsedArgs.explicitId ?? sanitizeDerivedProjectId(resolvedRepoPath);
-    const projectId = allocateUniqueProjectId(baseProjectId, existingIds);
+    const projectId = parsedArgs.projectId;
 
     if (!this.store.writeProjectConfig) {
       throw new Error("FeishuProjectStoreAdapter does not implement writeProjectConfig");

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { PathSecurityError } from './errors.js';
 
 export const SAFE_IDENTIFIER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+export const DEFAULT_REPOS_DIR_NAME = 'specovo-repos';
 
 function expandLeadingTilde(inputPath: string, homeDir: string): string {
   if (inputPath === '~') {
@@ -13,6 +14,32 @@ function expandLeadingTilde(inputPath: string, homeDir: string): string {
     return path.join(homeDir, inputPath.slice(2));
   }
   return inputPath;
+}
+
+/**
+ * Resolves the host-managed workspace root (`reposDir`) where Feishu/Lark `@Bot bind`
+ * creates or clones project repositories without exposing server filesystem paths in chat.
+ * Defaults to `~/specovo-repos` and MUST remain strictly isolated from `SPECOVO_HOME`.
+ */
+export function resolveReposDir(
+  configuredReposDir?: string,
+  specovoHome?: string,
+): string {
+  const homeDir = os.homedir();
+  const raw =
+    configuredReposDir !== undefined && configuredReposDir.trim().length > 0
+      ? configuredReposDir.trim()
+      : path.join(homeDir, DEFAULT_REPOS_DIR_NAME);
+  const expanded = expandLeadingTilde(raw, homeDir);
+  const resolved = path.resolve(expanded);
+  assert.ok(path.isAbsolute(resolved), 'Resolved reposDir must be absolute');
+  if (resolved === path.parse(resolved).root) {
+    throw new PathSecurityError('reposDir must not resolve to filesystem root');
+  }
+  if (specovoHome) {
+    assertTargetRepoIsolated(specovoHome, resolved);
+  }
+  return resolved;
 }
 
 /**

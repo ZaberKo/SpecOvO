@@ -235,11 +235,11 @@ describe('SpecovoDaemon', () => {
   it('connects the global WSClient with zero registered projects and updates daemon status on live Global Admin @Bot registration', async () => {
     const root = makeTempRoot('daemon-zero-projects');
     const home = path.join(root, 'specovo-home');
-    const newRepo = path.join(root, 'billing-svc');
-    initGitRepo(newRepo, 'main');
+    const reposRoot = path.join(root, 'repos');
+    const newRepo = path.join(reposRoot, 'billing-svc');
 
     const store = new SpecovoStore({ homeDir: home, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
-    store.initializeSync(buildGlobalConfig(), buildFeishuConfig());
+    store.initializeSync(buildGlobalConfig(), { ...buildFeishuConfig(), reposDir: reposRoot });
     // Store secrets exclusively in 0600 ~/.specovo/.env (zero process.env secrets)!
     store.upsertDotEnv({
       [APP_SECRET_ENV]: FAKE_SECRET_VALUE,
@@ -283,7 +283,7 @@ describe('SpecovoDaemon', () => {
         chat_id: 'oc_billing_group',
         chat_type: 'group',
         message_type: 'text',
-        content: JSON.stringify({ text: `@_user_1 bind ${newRepo}` }),
+        content: JSON.stringify({ text: `@_user_1 bind billing-svc` }),
         mentions: [{ key: '@_user_1', id: { open_id: 'ou_global_bot' }, name: 'SpecOvO' }],
       },
     });
@@ -619,17 +619,19 @@ describe('SpecovoDaemon', () => {
     expect(unconfiguredErr.text).toContain('specovo setup');
 
     // Unconfigured interactive TTY `specovo start` auto-triggers `specovo setup` wizard before booting!
-    const ttyHome = path.join(makeTempRoot('daemon-unconfigured-tty'), 'home');
+    const ttyRoot = makeTempRoot('daemon-unconfigured-tty');
+    const ttyHome = path.join(ttyRoot, 'home');
+    const ttyReposDir = path.join(ttyRoot, 'repos');
     const ttyAnswers = [
       'cli_tty_wizard_app',
+      'tty-wizard-feishu-secret',
       'feishu',
       '',
-      'FEISHU_APP_SECRET',
-      'tty-wizard-feishu-secret',
       'ou_tty_admin',
+      ttyReposDir,
       'anthropic',
       'claude-sonnet-4-6',
-      'ANTHROPIC_API_KEY',
+      'api_key',
       'tty-wizard-anthropic-key',
       'pi',
     ];
@@ -639,7 +641,7 @@ describe('SpecovoDaemon', () => {
     const ttySignals = new EventEmitter() as EventEmitter & SignalTarget;
     const ttyWs: FakeWsClient[] = [];
     const ttyStartPromise = runSpecovoCli(['start', '--home', ttyHome, '--allow-node24'], {
-      env: { PATH: process.env.PATH, HOME: process.env.HOME },
+      env: { PATH: process.env.PATH, HOME: ttyRoot },
       isInteractiveTty: true,
       larkCliBinary: null,
       prompter: {
@@ -668,8 +670,10 @@ describe('SpecovoDaemon', () => {
     expect(ttyWs[0]!.appId).toBe('cli_tty_wizard_app');
     const ttyStore = new SpecovoStore({ homeDir: ttyHome, env: {} });
     expect(ttyStore.readFeishuConfig().appId).toBe('cli_tty_wizard_app');
+    expect(ttyStore.readFeishuConfig().reposDir).toBe(ttyReposDir);
     expect(ttyStore.readGlobalConfig().development?.coder?.harness).toBe('pi');
     expect(ttyStore.readDotEnv().FEISHU_APP_SECRET).toBe('tty-wizard-feishu-secret');
+    expect(ttyStore.readDotEnv().ANTHROPIC_API_KEY).toBe('tty-wizard-anthropic-key');
     expect(ttyOut.text).not.toContain('tty-wizard-feishu-secret');
     expect(ttyOut.text).not.toContain('tty-wizard-anthropic-key');
 

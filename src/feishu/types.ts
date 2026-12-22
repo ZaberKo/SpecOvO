@@ -72,6 +72,7 @@ export interface FeishuBotConfig {
   botOpenId?: string;
   domain?: FeishuDomainKind;
   feishuDomain?: string;
+  reposDir?: string;
   globalAdmins: string[];
   globalConfigBaseToken?: string;
   globalConfigTableId?: string;

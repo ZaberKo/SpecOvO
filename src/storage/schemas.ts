@@ -263,6 +263,7 @@ export const FeishuConfigSchema = Type.Object(
     botOpenId: Type.Optional(Type.String({ minLength: 1 })),
     domain: Type.Optional(FeishuDomainKindSchema),
     feishuDomain: Type.Optional(Type.String({ minLength: 1 })),
+    reposDir: Type.Optional(Type.String({ minLength: 1 })),
     globalAdmins: Type.Array(Type.String({ minLength: 1 })),
     globalConfigBaseToken: Type.Optional(Type.String({ minLength: 1 })),
     globalConfigTableId: Type.Optional(Type.String({ minLength: 1 })),

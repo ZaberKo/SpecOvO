@@ -254,7 +254,7 @@ export function formatInitReport(report: InitReport): string {
     );
   } else {
     lines.push(
-      '  2. Register a project via `@Bot bind /abs/path/to/repo` in a Feishu group (as Global Admin) or `pnpm specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
+      '  2. Register a project via `@Bot bind my-app` or `@Bot bind <git-url>` in a Feishu/Lark group (as Global Admin) or `pnpm specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
     );
   }
   lines.push('  3. Run `specovo doctor` to verify readiness, then `specovo start`.');

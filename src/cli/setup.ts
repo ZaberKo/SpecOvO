@@ -5,9 +5,11 @@ import { Writable } from 'node:stream';
 import {
   CODING_HARNESS_VALUES,
   DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
+  DEFAULT_REPOS_DIR_NAME,
   ENV_VAR_NAME_PATTERN,
   SpecovoStore,
   ensureGlobalLarkCliProfile,
+  resolveReposDir,
   type CodingHarness,
   type FeishuDomainKind,
 } from '../storage/index.js';
@@ -49,6 +51,7 @@ export interface RunSetupOptions {
   readonly appSecretEnvVar?: string;
   readonly domain?: FeishuDomainKind;
   readonly feishuDomain?: string;
+  readonly reposDir?: string;
   readonly globalAdmins?: readonly string[];
   readonly provider?: string;
   readonly model?: string;
@@ -69,6 +72,7 @@ export interface SetupReport {
   readonly appSecretConfigured: boolean;
   readonly domain: FeishuDomainKind;
   readonly feishuDomain?: string;
+  readonly reposDir: string;
   readonly globalAdmins: readonly string[];
   readonly orchestratorProvider: string;
   readonly orchestratorModel: string;
@@ -712,6 +716,14 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       globalAdmins = [...currentFeishu.globalAdmins];
     }
 
+    const defaultReposDisplay = currentFeishu.reposDir ?? `~/${DEFAULT_REPOS_DIR_NAME}`;
+    const rawReposDir = await promptWithDefault(
+      '  Workspace root directory (where Feishu/Lark `@Bot bind` creates/clones repos)',
+      defaultReposDisplay,
+      options.reposDir,
+    );
+    const resolvedReposDir = resolveReposDir(rawReposDir, store.homeDir);
+
     writeInfo('\n[2/3] Workflow Model (Bot Orchestrator; Subagent inherits by default)');
     const currentOrch = currentConfig.workflow?.orchestrator;
     const catalogModels = createConfiguredModels({ store, env: options.env });
@@ -990,6 +1002,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       appSecretEnvVar,
       domain,
       ...(feishuDomain ? { feishuDomain } : {}),
+      reposDir: resolvedReposDir,
       ...(prevBotOpenId && appId === currentFeishu.appId ? { botOpenId: prevBotOpenId } : {}),
       globalAdmins,
     });
@@ -1065,6 +1078,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       appSecretConfigured,
       domain,
       ...(feishuDomain ? { feishuDomain } : {}),
+      reposDir: resolvedReposDir,
       globalAdmins,
       orchestratorProvider,
       orchestratorModel,
@@ -1091,12 +1105,12 @@ export function formatSetupReport(report: SetupReport): string {
     `Ensure your coding harness (\`${report.coderHarness}\`) is signed in on this host.`,
   );
   nextSteps.push(
-    'Run `pnpm specovo doctor`, then `pnpm specovo start` (bind repos in Feishu/Lark via `@Bot bind /path/to/repo` or locally via `pnpm specovo init`).',
+    'Run `pnpm specovo doctor`, then `pnpm specovo start` (in a Feishu/Lark group run `@Bot bind my-app` or `@Bot bind <git-url>`, or locally run `pnpm specovo init --repo /path/to/repo`).',
   );
 
   const lines: string[] = [
     `SpecOvO global setup saved under ${s(report.specovoHome)}`,
-    `  feishu.jsonc : ${s(report.feishuConfigPath)} (appId=${s(report.appId)}, domain=${report.domain}, globalAdmins=${report.globalAdmins.length})`,
+    `  feishu.jsonc : ${s(report.feishuConfigPath)} (appId=${s(report.appId)}, domain=${report.domain}, reposDir=${s(report.reposDir)}, globalAdmins=${report.globalAdmins.length})`,
     `  config.jsonc : ${s(report.configPath)} (orchestrator=${s(report.orchestratorProvider)}/${s(report.orchestratorModel)}, coder=${report.coderHarness})`,
     `  .env (0600)  : ${s(report.dotEnvPath)} (${s(report.appSecretEnvVar)}=${report.appSecretConfigured ? 'set' : 'missing'}${report.apiKeyEnvVar ? `, ${s(report.apiKeyEnvVar)}=${report.apiKeyConfigured ? 'set' : 'not set'}` : ''})`,
     '',

@@ -106,6 +106,7 @@ const COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
     'app-secret-env',
     'domain',
     'feishu-domain',
+    'repos-dir',
     'global-admin',
     'provider',
     'model',
@@ -170,6 +171,7 @@ interface ParsedCli {
   readonly appSecretEnv?: string;
   readonly domain?: FeishuDomainKind;
   readonly feishuDomain?: string;
+  readonly reposDir?: string;
   readonly globalAdmins?: readonly string[];
   readonly provider?: string;
   readonly model?: string;
@@ -206,6 +208,7 @@ function parseCli(argv: readonly string[]): ParsedCli {
         'app-secret-env': { type: 'string' },
         domain: { type: 'string' },
         'feishu-domain': { type: 'string' },
+        'repos-dir': { type: 'string' },
         'global-admin': { type: 'string' },
         provider: { type: 'string' },
         model: { type: 'string' },
@@ -320,6 +323,7 @@ function parseCli(argv: readonly string[]): ParsedCli {
     ...(values['app-secret-env'] !== undefined ? { appSecretEnv: values['app-secret-env'] } : {}),
     ...(values.domain === 'feishu' || values.domain === 'lark' ? { domain: values.domain } : {}),
     ...(values['feishu-domain'] !== undefined ? { feishuDomain: values['feishu-domain'] } : {}),
+    ...(values['repos-dir'] !== undefined ? { reposDir: values['repos-dir'] } : {}),
     ...(globalAdmins !== undefined ? { globalAdmins } : {}),
     ...(values.provider !== undefined ? { provider: values.provider } : {}),
     ...(values.model !== undefined ? { model: values.model } : {}),
@@ -447,6 +451,7 @@ export async function runSpecovoCli(argv: readonly string[], deps: SpecovoCliDep
           ...(parsed.appSecretEnv !== undefined ? { appSecretEnvVar: parsed.appSecretEnv } : {}),
           ...(parsed.domain !== undefined ? { domain: parsed.domain } : {}),
           ...(parsed.feishuDomain !== undefined ? { feishuDomain: parsed.feishuDomain } : {}),
+          ...(parsed.reposDir !== undefined ? { reposDir: parsed.reposDir } : {}),
           ...(parsed.globalAdmins !== undefined ? { globalAdmins: parsed.globalAdmins } : {}),
           ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
           ...(parsed.model !== undefined ? { model: parsed.model } : {}),

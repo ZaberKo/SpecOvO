@@ -16,6 +16,7 @@ import {
   assertSafeIdentifier,
   assertTargetRepoIsolated,
   createSpecovoPaths,
+  resolveReposDir,
   resolveSpecovoHome,
   type SpecovoPaths,
 } from './paths.js';
@@ -670,6 +671,9 @@ export class SpecovoStore {
       'FeishuConfig',
       this.paths.feishuConfigPath,
     );
+    if (validated.reposDir !== undefined) {
+      resolveReposDir(validated.reposDir, this.homeDir);
+    }
     const serialized = serializeJsonc(validated, {
       schemaRef: validated.$schema ?? FEISHU_CONFIG_SCHEMA_REF,
       headerComments: options.headerComments,

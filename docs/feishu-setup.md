@@ -97,6 +97,8 @@ This writes non-secret Bot metadata to `~/.specovo/feishu.jsonc` and saves `FEIS
   "appId": "cli_xxxxxxxxxxxx",
   "appSecretEnvVar": "FEISHU_APP_SECRET",
   "domain": "feishu",
+  // Managed workspace root for zero-path Feishu `@Bot bind` (defaults to ~/specovo-repos):
+  "reposDir": "/home/you/specovo-repos",
   // Optional custom enterprise subdomain for Cloud Docs & Bitable links:
   // "feishuDomain": "https://acme.feishu.cn",
   "globalAdmins": ["ou_your_admin_open_id"]
@@ -119,17 +121,17 @@ Because SpecOvO uses a single global Feishu App, each user has **one consistent 
 
 Create one dedicated Feishu group per Target Repository and invite the global Bot. **Group Owner + Group Admins** automatically map to SpecOvO **`Maintainer`s**; all other members map to **`Member`s**.
 
-### Path A: Register Directly from Feishu Chat (Global Admin)
+### Path A: Register Directly from Feishu/Lark Chat (Global Admin, Zero Host Paths)
 
-With `specovo start` running, invite the Bot to a new unbound Feishu group and have a user listed in `feishu.jsonc` `globalAdmins` post:
+With `pnpm specovo start` running, invite the Bot to a new unbound group and have a user listed in `feishu.jsonc` `globalAdmins` post a project name or Git URL (never a server filesystem path):
 
 ```text
-@Bot bind /srv/repos/my-app
+@Bot bind my-app
 ```
 
-(Or `@Bot bind git@github.com:org/my-app.git /srv/repos/my-app` to clone first.) SpecOvO validates the path, writes `~/.specovo/projects/my-app/project.jsonc` bound to that group's `chatId`, syncs the group's `Maintainer`/`Member` roster, and begins first-time project initialization in the thread. Non-`globalAdmins` mentioning `@Bot` in an unbound group receive a concise authorization notice without touching disk.
+(Or `@Bot bind https://github.com/org/my-app.git` to clone a remote repository; optional `--id <project-id>` and `--branch <branch>` flags are supported.) SpecOvO creates or clones `<reposDir>/my-app` strictly inside the host-configured `reposDir` (default `~/specovo-repos`, rejecting any arbitrary host paths from chat), writes `~/.specovo/projects/my-app/project.jsonc` bound to that group's `chatId`, syncs the group's `Maintainer`/`Member` roster, and begins first-time project initialization in the thread. Non-`globalAdmins` mentioning `@Bot` in an unbound group receive a concise authorization notice without touching disk.
 
-### Path B: Register Locally via `specovo init`
+### Path B: Register Locally via `pnpm specovo init` (Custom Host Paths)
 
 ```bash
 pnpm specovo init \

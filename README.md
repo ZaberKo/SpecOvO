@@ -93,11 +93,13 @@ pnpm specovo start    # auto-runs `specovo setup` if started in an unconfigured 
 
 ### 5. Register a Project Repository (Two Ways)
 
-- **From Feishu (zero SSH required)**: Create a dedicated Feishu group, invite the global Bot, and have a **Global Admin** (`feishu.jsonc` `globalAdmins`) post:
+- **From Feishu/Lark (zero server paths required)**: Create a dedicated group, invite the global Bot, and have a **Global Admin** (`feishu.jsonc` `globalAdmins`) post a project name or Git URL (created/cloned strictly inside the host's configured `reposDir`, default `~/specovo-repos`):
   ```text
-  @Bot bind /srv/repos/my-app
+  @Bot bind my-app
+  # or clone an existing repo:
+  @Bot bind https://github.com/org/my-app.git
   ```
-- **From the Linux CLI**:
+- **From the Linux CLI (for custom host paths outside `reposDir`)**:
   ```bash
   pnpm specovo init --project my-app --repo /srv/repos/my-app --base-branch main --chat-id oc_xxxxxxxx --with-config
   ```
