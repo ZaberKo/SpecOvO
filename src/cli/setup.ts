@@ -26,6 +26,7 @@ export interface SelectPromptOptions {
   readonly options: readonly SelectOption[];
   readonly initialValue?: string;
   readonly allowCustom?: boolean;
+  readonly searchable?: boolean;
   readonly placeholder?: string;
   readonly maxVisible?: number;
 }
@@ -304,6 +305,8 @@ export function createReadlineSetupPrompter(
       }
 
       const maxVisible = Math.max(3, selectOpts.maxVisible ?? 10);
+      const isSearchable =
+        selectOpts.searchable ?? (items.length > 6 || Boolean(selectOpts.allowCustom));
       let query = '';
       let filtered = filterSelectOptions(items, query, selectOpts.allowCustom);
       let selectedIndex = Math.max(
@@ -328,17 +331,22 @@ export function createReadlineSetupPrompter(
         const cols = Math.max(40, (stdout.columns ?? 80) - 2);
         const lines: string[] = [];
 
-        lines.push(
-          truncateTerminalLine(
-            `${selectOpts.title} (type to search, ↑/↓ move, Tab complete, Enter select)`,
-            cols,
-          ),
-        );
-        const queryDisplay =
-          query.length > 0
-            ? query
-            : (selectOpts.placeholder ?? 'start typing to filter...');
-        lines.push(truncateTerminalLine(`  > ${queryDisplay}`, cols));
+        const controlsHint = isSearchable
+          ? '(type to search, ↑/↓ move, Tab complete, Enter select)'
+          : '(↑/↓ move, Enter select)';
+        lines.push(truncateTerminalLine(`${selectOpts.title} ${controlsHint}`, cols));
+
+        if (isSearchable) {
+          if (query.length > 0) {
+            lines.push(truncateTerminalLine(`  > ${query}`, cols));
+          } else {
+            const ph = truncateTerminalLine(
+              selectOpts.placeholder ?? 'filter...',
+              Math.max(10, cols - 4),
+            );
+            lines.push(`  > \x1b[2m${ph}\x1b[22m`);
+          }
+        }
 
         if (filtered.length === 0) {
           lines.push('    (no matching entries)');
@@ -464,6 +472,9 @@ export function createReadlineSetupPrompter(
             selectedIndex = (selectedIndex + 1) % filtered.length;
             render();
           }
+          return;
+        }
+        if (!isSearchable) {
           return;
         }
         if (keyName === 'tab') {
