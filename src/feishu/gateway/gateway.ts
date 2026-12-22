@@ -62,6 +62,7 @@ export interface GlobalFeishuGatewayOptions {
     event: FeishuBitableRecordChangedEvent,
   ) => void | Promise<void>;
   onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
+  onMessageOutcome?: (outcome: { kind: string }, event: FeishuIncomingMessageEvent) => void;
   onError?: (projectId: string, error: unknown) => void;
   env?: NodeJS.ProcessEnv;
   syncRolesOnStart?: boolean;
@@ -159,6 +160,7 @@ export class GlobalFeishuGateway {
   private readonly store: FeishuProjectStoreAdapter;
   private readonly onCardAction?: GlobalFeishuGatewayOptions["onCardAction"];
   private readonly onBitableRecordChanged?: GlobalFeishuGatewayOptions["onBitableRecordChanged"];
+  private readonly onMessageOutcome?: GlobalFeishuGatewayOptions["onMessageOutcome"];
   private readonly onError?: (projectId: string, error: unknown) => void;
   private readonly explicitEnv?: NodeJS.ProcessEnv;
   private readonly syncRolesOnStart: boolean;
@@ -180,6 +182,7 @@ export class GlobalFeishuGateway {
     this.store = options.store;
     this.onCardAction = options.onCardAction;
     this.onBitableRecordChanged = options.onBitableRecordChanged;
+    this.onMessageOutcome = options.onMessageOutcome;
     this.onError = options.onError;
     this.explicitEnv = options.env;
     this.syncRolesOnStart = options.syncRolesOnStart ?? true;
@@ -468,7 +471,8 @@ export class GlobalFeishuGateway {
       "im.message.receive_v1": async (raw) => {
         const event = raw as unknown as FeishuIncomingMessageEvent;
         try {
-          await this.router.handleIncomingEvent(event);
+          const outcome = await this.router.handleIncomingEvent(event);
+          this.onMessageOutcome?.(outcome, event);
         } catch (error) {
           const chatId = event?.message?.chat_id?.trim() ?? "";
           const project = chatId ? await this.safeFindProjectByChatId(chatId) : undefined;

@@ -483,6 +483,14 @@ export class SpecovoDaemon {
           await this.syncEngine.handleDriveBitableRecordChanged(event);
         }
       },
+      onMessageOutcome: (outcome, event) => {
+        const sender = event.sender?.sender_id?.open_id ?? 'unknown';
+        const chatType = event.message?.chat_type ?? 'unknown';
+        const chatId = event.message?.chat_id ?? 'unknown';
+        this.logger.info(
+          `Inbound Feishu message (${chatType}, chat=${chatId}, sender=${sender}) -> ${outcome.kind}`,
+        );
+      },
       onError: (projectId, error) => {
         this.logger.error(`Feishu gateway error in project "${projectId}": ${describeError(error)}`);
       },
