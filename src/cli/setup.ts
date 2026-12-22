@@ -703,7 +703,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     } else if (prompter) {
       const existingAdmins = currentFeishu.globalAdmins.join(', ');
       const rawAdmins = await promptWithDefault(
-        '  Admin Feishu open_id(s) (ou_..., for @Bot bind & /config — Enter to skip)',
+        '  Admin Feishu open_id(s) (optional, Enter to skip — can be set later in Feishu)',
         existingAdmins,
       );
       globalAdmins = parseAdminList(rawAdmins);
