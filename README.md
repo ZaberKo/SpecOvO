@@ -40,9 +40,9 @@ pnpm setup               # writes feishu.jsonc, config.jsonc, and 0600 ~/.specov
 - Raw secrets (`FEISHU_APP_SECRET` and optional LLM API keys) are stored **only** in `0600` `~/.specovo/.env` (auto-loaded at startup without overriding explicit `process.env`, masked inside `bwrap`, and never synced to Feishu).
 - Full Feishu Open Platform scopes & Long Connection event setup: [docs/feishu-setup.md](docs/feishu-setup.md).
 
-### 2. Optional: Sign In to `pi-ai` OAuth Providers (`specovo login`)
+### 2. Optional: Standalone Provider Login (`pnpm specovo login`)
 
-For `workflow.orchestrator` and `workflow.subagent`, you can either store an API key in `~/.specovo/.env` or authenticate via `@earendil-works/pi-ai` OAuth (e.g., Anthropic Claude Pro/Max, OpenAI Codex, GitHub Copilot):
+`pnpm setup` already detects existing credentials (including `~/.pi/agent/auth.json`) and can launch OAuth sign-in inline for your chosen provider. Use `pnpm specovo login` whenever you want to add, switch, or sign out of `@earendil-works/pi-ai` OAuth providers later (e.g., for `workflow.subagent` or per-project overrides):
 
 ```bash
 pnpm specovo login --list

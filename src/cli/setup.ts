@@ -74,6 +74,7 @@ export interface SetupReport {
   readonly orchestratorModel: string;
   readonly apiKeyEnvVar?: string;
   readonly apiKeyConfigured: boolean;
+  readonly workflowAuthenticated: boolean;
   readonly coderHarness: CodingHarness;
   readonly larkProfileConfigured: boolean;
 }
@@ -851,6 +852,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       preservedCurrentKeyEnv ?? inferDefaultApiKeyEnvVar(orchestratorProvider) ?? '';
     let apiKeyEnvVar: string | undefined;
     let enteredApiKey: string | undefined;
+    let oauthLoggedInDuringSetup = false;
 
     if (options.apiKeyEnvVar !== undefined) {
       const trimmed = options.apiKeyEnvVar.trim();
@@ -878,17 +880,69 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
         enteredApiKey = trimmedKey;
       }
     } else if (prompter && !existingAuthCheck) {
-      const targetKeyEnv = apiKeyEnvVar ?? (suggestedKeyEnv || 'SPECOVO_WORKFLOW_API_KEY');
-      const hasExistingKey = Boolean(effectiveEnvBefore[targetKeyEnv]?.trim());
-      const hint = hasExistingKey
-        ? 'masked; Enter to keep existing'
-        : 'masked; Enter to skip and use `pnpm specovo login`';
-      const rawKey = (
-        await prompter.ask(`  API Key for ${orchestratorProvider} (${hint}): `, { secret: true })
-      ).trim();
-      if (rawKey.length > 0) {
-        enteredApiKey = rawKey;
-        apiKeyEnvVar = targetKeyEnv;
+      const providerMeta = catalogModels.getProvider(orchestratorProvider);
+      const supportsOAuth = Boolean(providerMeta?.auth.oauth);
+      let authMethod: 'oauth' | 'api_key' | 'skip' = 'api_key';
+
+      if (supportsOAuth) {
+        const oauthLabel = providerMeta?.auth.oauth?.loginLabel ?? `OAuth (${orchestratorProvider})`;
+        const methodChoice = await selectOrFallback(
+          {
+            title: `  Authentication (${orchestratorProvider})`,
+            options: [
+              {
+                value: 'oauth',
+                label: 'Sign in with OAuth now',
+                description: oauthLabel,
+              },
+              {
+                value: 'api_key',
+                label: 'Enter API key',
+                description: 'saved locally to 0600 .env',
+              },
+              {
+                value: 'skip',
+                label: 'Skip for now',
+                description: 'configure later via `pnpm specovo login` or .env',
+              },
+            ],
+            initialValue: 'oauth',
+            searchable: false,
+          },
+          undefined,
+          'oauth',
+        );
+        authMethod =
+          methodChoice === 'oauth' || methodChoice === 'api_key' || methodChoice === 'skip'
+            ? methodChoice
+            : 'skip';
+      }
+
+      if (authMethod === 'oauth') {
+        const { runLogin } = await import('./login.js');
+        await runLogin({
+          homeDir: store.homeDir,
+          env: options.env,
+          providerId: orchestratorProvider,
+          authType: 'oauth',
+          prompter,
+          stdout: out,
+        });
+        oauthLoggedInDuringSetup = true;
+        writeInfo(`  ✓ Signed in to ${sanitizeTerminalText(orchestratorProvider)} via OAuth.`);
+      } else if (authMethod === 'api_key') {
+        const targetKeyEnv = apiKeyEnvVar ?? (suggestedKeyEnv || 'SPECOVO_WORKFLOW_API_KEY');
+        const hasExistingKey = Boolean(effectiveEnvBefore[targetKeyEnv]?.trim());
+        const hint = hasExistingKey
+          ? 'masked; Enter to keep existing'
+          : 'masked; Enter to skip';
+        const rawKey = (
+          await prompter.ask(`  API Key for ${orchestratorProvider} (${hint}): `, { secret: true })
+        ).trim();
+        if (rawKey.length > 0) {
+          enteredApiKey = rawKey;
+          apiKeyEnvVar = targetKeyEnv;
+        }
       }
     }
 
@@ -980,6 +1034,9 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
     const appSecretConfigured = Boolean(resolvedAppSecret);
     const keyEnvForCheck = apiKeyEnvVar ?? inferDefaultApiKeyEnvVar(orchestratorProvider);
     const apiKeyConfigured = Boolean(keyEnvForCheck && effectiveEnvAfter[keyEnvForCheck]?.trim());
+    const workflowAuthenticated = Boolean(
+      existingAuthCheck || oauthLoggedInDuringSetup || apiKeyConfigured,
+    );
 
     let larkProfileConfigured = false;
     if (options.larkCliBinary !== null && appSecretConfigured) {
@@ -1013,6 +1070,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       orchestratorModel,
       ...(apiKeyEnvVar ? { apiKeyEnvVar } : {}),
       apiKeyConfigured,
+      workflowAuthenticated,
       coderHarness,
       larkProfileConfigured,
     };
@@ -1023,6 +1081,19 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
 
 export function formatSetupReport(report: SetupReport): string {
   const s = sanitizeTerminalText;
+  const nextSteps: string[] = [];
+  if (!report.workflowAuthenticated) {
+    nextSteps.push(
+      `Authenticate \`${s(report.orchestratorProvider)}\`: run \`pnpm specovo login ${s(report.orchestratorProvider)}\` or add its API key to \`${s(report.dotEnvPath)}\`.`,
+    );
+  }
+  nextSteps.push(
+    `Ensure your coding harness (\`${report.coderHarness}\`) is signed in on this host.`,
+  );
+  nextSteps.push(
+    'Run `pnpm specovo doctor`, then `pnpm specovo start` (bind repos in Feishu/Lark via `@Bot bind /path/to/repo` or locally via `pnpm specovo init`).',
+  );
+
   const lines: string[] = [
     `SpecOvO global setup saved under ${s(report.specovoHome)}`,
     `  feishu.jsonc : ${s(report.feishuConfigPath)} (appId=${s(report.appId)}, domain=${report.domain}, globalAdmins=${report.globalAdmins.length})`,
@@ -1030,9 +1101,7 @@ export function formatSetupReport(report: SetupReport): string {
     `  .env (0600)  : ${s(report.dotEnvPath)} (${s(report.appSecretEnvVar)}=${report.appSecretConfigured ? 'set' : 'missing'}${report.apiKeyEnvVar ? `, ${s(report.apiKeyEnvVar)}=${report.apiKeyConfigured ? 'set' : 'not set'}` : ''})`,
     '',
     'Next steps:',
-    '  1. Optional OAuth model login: `pnpm specovo login` (for Claude / OpenAI / GitHub Copilot plans).',
-    '  2. Pre-authenticate your local coding harnesses (`claude`, `codex`, `agy`, `pi`).',
-    '  3. Run `pnpm specovo doctor`, then `pnpm specovo start` (bind repos in Feishu via `@Bot bind /path/to/repo` or locally via `pnpm specovo init`).',
+    ...nextSteps.map((step, idx) => `  ${idx + 1}. ${step}`),
   ];
   return `${lines.join('\n')}\n`;
 }
