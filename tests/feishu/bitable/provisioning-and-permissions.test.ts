@@ -821,5 +821,46 @@ ${fs.readFileSync(store.paths.configPath, "utf8")}`;
       path: { file_token: "bascn_sdk_1" },
       params: { file_type: "bitable" },
     });
+
+    // Preserves bot appid owner entry (never deleting member_type === "appid"), uses page_size <= 30,
+    // and degrades gracefully when Free/Standard Feishu tenants return code 1254304 on custom roles.
+    mockSdkClient.drive.permissionMember.list.mockResolvedValueOnce({
+      code: 0,
+      data: {
+        items: [
+          { member_id: "cli_bot_self", member_type: "appid", perm: "full_access" },
+          { member_id: "ou_stale_user", member_type: "openid", perm: "edit" },
+        ],
+      },
+    });
+    await sdkAdapter.syncCollaborators("bascn_sdk_1", [
+      { memberId: "ou_maint_1", memberType: "openid", perm: "full_access" },
+    ]);
+    expect(mockSdkClient.drive.permissionMember.delete).toHaveBeenCalledTimes(1);
+    expect(mockSdkClient.drive.permissionMember.delete).toHaveBeenCalledWith({
+      path: { token: "bascn_sdk_1", member_id: "ou_stale_user" },
+      params: { type: "bitable", member_type: "openid" },
+    });
+
+    expect(mockSdkClient.bitable.appRole.list).toHaveBeenCalledWith({
+      path: { app_token: "bascn_sdk_1" },
+      params: { page_size: 30 },
+    });
+
+    mockSdkClient.bitable.appRole.create.mockRejectedValueOnce({
+      response: {
+        status: 403,
+        data: { code: 1254304, msg: "Only Available For Business and Enterprise Editions" },
+      },
+    });
+    await expect(
+      sdkAdapter.syncCustomRoles("bascn_sdk_1", [
+        {
+          roleName: ROLE_NAME_PROJECT_MAINTAINER,
+          memberOpenIds: ["ou_maint_1"],
+          tableRoles: [{ tableName: PROJECT_CONFIG_TABLE_NAME, tablePerm: 2 }],
+        },
+      ]),
+    ).resolves.toBeUndefined();
   });
 });

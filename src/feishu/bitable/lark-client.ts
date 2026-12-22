@@ -12,6 +12,20 @@ import type {
   BitableTableMeta,
 } from "./types.js";
 
+function isFeishuEnterpriseOnlyError(error: unknown): boolean {
+  const err = error as {
+    code?: unknown;
+    response?: { data?: { code?: unknown; msg?: unknown } };
+    message?: unknown;
+  };
+  const code = err?.response?.data?.code ?? err?.code;
+  if (Number(code) === 1254304) {
+    return true;
+  }
+  const msg = String(err?.response?.data?.msg ?? err?.message ?? "");
+  return msg.includes("Only Available For Business and Enterprise Editions");
+}
+
 /**
  * Production Feishu OpenAPI adapter wrapping the single global `@larksuiteoapi/node-sdk`
  * `Client` (`client.bitable.*` and `client.drive.*`) for Base provisioning, schema sync,
@@ -65,10 +79,19 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
   }
 
   public async setAdvancedPermission(appToken: string, enabled: boolean): Promise<void> {
-    await this.client.bitable.app.update({
-      path: { app_token: appToken },
-      data: { is_advanced: enabled },
-    });
+    try {
+      await this.client.bitable.app.update({
+        path: { app_token: appToken },
+        data: { is_advanced: enabled },
+      });
+    } catch (error) {
+      if (isFeishuEnterpriseOnlyError(error)) {
+        // Free/Standard Feishu editions do not support Bitable Advanced Custom Roles;
+        // collaborator ACLs + SpecOvO Lock-2 backend fail-closed validation still enforce permissions.
+        return;
+      }
+      throw error;
+    }
   }
 
   public async disablePublicLinkSharing(appToken: string): Promise<void> {
@@ -327,10 +350,12 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
 
     for (const existing of existingItems) {
       const memberId = existing.member_id;
-      const memberType = (existing.member_type ?? "openid") as "openid" | "userid";
-      if (!memberId) {
+      const rawMemberType = String(existing.member_type ?? "openid");
+      if (!memberId || (rawMemberType !== "openid" && rawMemberType !== "userid")) {
+        // Never remove non-user principals such as the Bot's own `appid` owner entry.
         continue;
       }
+      const memberType = rawMemberType as "openid" | "userid";
       const rawPerm = String(existing.perm ?? "");
       if (!desiredMap.has(memberId) && rawPerm !== "full_access_owner") {
         await this.client.drive.permissionMember.delete({
@@ -357,16 +382,38 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
     appToken: string,
     roles: BitableCustomRoleSpec[],
   ): Promise<void> {
-    const existingRes = await this.client.bitable.appRole.list({
-      path: { app_token: appToken },
-      params: { page_size: 100 },
-    });
-    const existingByName = new Map<string, string>();
-    for (const item of existingRes.data?.items ?? []) {
-      if (item?.role_name && item.role_id) {
-        existingByName.set(item.role_name, item.role_id);
+    try {
+      await this.syncCustomRolesInternal(appToken, roles);
+    } catch (error) {
+      if (isFeishuEnterpriseOnlyError(error)) {
+        // Graceful fallback on Free/Standard Feishu editions: Lock-2 backend validation remains active.
+        return;
       }
+      throw error;
     }
+  }
+
+  private async syncCustomRolesInternal(
+    appToken: string,
+    roles: BitableCustomRoleSpec[],
+  ): Promise<void> {
+    const existingByName = new Map<string, string>();
+    let rolePageToken: string | undefined;
+    do {
+      const existingRes = await this.client.bitable.appRole.list({
+        path: { app_token: appToken },
+        params: {
+          page_size: 30,
+          ...(rolePageToken ? { page_token: rolePageToken } : {}),
+        },
+      });
+      for (const item of existingRes.data?.items ?? []) {
+        if (item?.role_name && item.role_id) {
+          existingByName.set(item.role_name, item.role_id);
+        }
+      }
+      rolePageToken = existingRes.data?.has_more ? existingRes.data.page_token : undefined;
+    } while (rolePageToken);
 
     for (const role of roles) {
       const tableRolesPayload = role.tableRoles.map((tr) => ({
@@ -775,6 +822,21 @@ export class InMemoryBitableApiClient implements BitableApiClient {
   }
 
   public async syncCustomRoles(
+    appToken: string,
+    roles: BitableCustomRoleSpec[],
+  ): Promise<void> {
+    try {
+      await this.syncCustomRolesInternal(appToken, roles);
+    } catch (error) {
+      if (isFeishuEnterpriseOnlyError(error)) {
+        // Graceful fallback on Free/Standard Feishu editions: Lock-2 backend validation remains active.
+        return;
+      }
+      throw error;
+    }
+  }
+
+  private async syncCustomRolesInternal(
     appToken: string,
     roles: BitableCustomRoleSpec[],
   ): Promise<void> {
