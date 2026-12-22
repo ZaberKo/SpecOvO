@@ -85,7 +85,7 @@ Under **Events & Callbacks**:
 Run the interactive setup wizard:
 
 ```bash
-specovo setup
+pnpm setup
 ```
 
 This writes non-secret Bot metadata to `~/.specovo/feishu.jsonc` and saves `FEISHU_APP_SECRET` exclusively to `0600` `~/.specovo/.env`:
@@ -132,7 +132,7 @@ With `specovo start` running, invite the Bot to a new unbound Feishu group and h
 ### Path B: Register Locally via `specovo init`
 
 ```bash
-specovo init \
+pnpm specovo init \
   --project my-app \
   --repo /srv/repos/my-app \
   --base-branch main \

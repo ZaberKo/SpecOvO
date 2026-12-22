@@ -59,11 +59,11 @@ SpecOvO embeds `@earendil-works/pi-ai`'s catalog (**43 built-in providers**, inc
 Credentials resolve in strict order (raw secrets are **never** stored in `.jsonc`):
 
 1. **Explicit `apiKeyEnvVar`** resolved from `process.env` -> `0600` `~/.specovo/.env` (for example `"apiKeyEnvVar": "ANTHROPIC_API_KEY"`).
-2. **`specovo login [provider]` OAuth / API credentials** saved in `0600` `~/.specovo/auth.json`:
+2. **`pnpm specovo login [provider]` OAuth / API credentials** saved in `0600` `~/.specovo/auth.json`:
    ```bash
-   specovo login --list
-   specovo login anthropic
-   specovo login openai-codex
+   pnpm specovo login --list
+   pnpm specovo login anthropic
+   pnpm specovo login openai-codex
    ```
 3. **Host `pi` CLI fallback** (`~/.pi/agent/auth.json` or `$PI_CODING_AGENT_DIR/auth.json`).
 4. **Ambient provider environment variables** (e.g., `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) in `process.env` or `~/.specovo/.env`.

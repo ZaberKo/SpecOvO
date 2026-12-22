@@ -16,7 +16,7 @@
 
 | Category | Requirement |
 | --- | --- |
-| **System & Runtime** | Linux with unprivileged user namespaces, **Node.js `>= 26.0.0`** (e.g., `fnm install 26`), **pnpm `>= 9`**, **git `>= 2.25`** |
+| **System & Runtime** | Linux with unprivileged user namespaces, **pnpm `>= 12`** (automatically manages **Node.js `>= 26.0.0`** via `engines.runtime`; or Node.js `>= 26.0.0` on `PATH`), **git `>= 2.25`** |
 | **Sandbox & Terminal** | **`bubblewrap` (`bwrap`)** (`/usr/bin/bwrap`), **`herdr`** (`curl -fsSL https://releases.herdr.dev/app/install.sh \| sh`, on `PATH`), **`@larksuite/cli`** (installed automatically via `pnpm install`) |
 | **Coding Harnesses (Pre-Login Required)** | Install and **sign in ahead of time** to at least one supported harness on `PATH`: **`claude`** (`claude login`), **`codex`** (`codex login`), **`agy`** (`agy` account sign-in), or **`pi`** (`pi` -> `/login`) |
 | **Target Project Toolchains** | Pre-install the build, runtime, and test tools required by your target repositories (e.g., `uv` / Python, `cargo` / Rust, Go, JDK, Playwright browsers) on the host—`bwrap` mounts host `/` read-only so `Coder` and `Reviewer` run host toolchains directly |
@@ -27,14 +27,14 @@
 
 ### 1. Install, Build & Run Interactive Global Setup
 
-`pnpm install` runs a silent non-TTY `postinstall` to scaffold `~/.specovo/` (`0700`). Then run `pnpm setup` (or `specovo setup`) to configure the global Feishu Bot and default models interactively:
+`pnpm install` runs a silent non-TTY `postinstall` to scaffold `~/.specovo/` (`0700`) and provisions the pinned Node.js 26 runtime via `engines.runtime`. Then run `pnpm setup` to configure the global Feishu Bot and default models interactively:
 
 ```bash
 git clone <your-specovo-repo-url> SpecOvO
 cd SpecOvO
 pnpm install && pnpm build
-npm link          # optional: exposes `specovo` on PATH (otherwise use `node dist/cli/bin.js`)
-specovo setup     # writes feishu.jsonc, config.jsonc, and 0600 ~/.specovo/.env
+pnpm setup               # writes feishu.jsonc, config.jsonc, and 0600 ~/.specovo/.env
+# Optional: expose `specovo` globally on PATH via `pnpm link --global` (otherwise run `pnpm specovo <cmd>`)
 ```
 
 - Raw secrets (`FEISHU_APP_SECRET` and optional LLM API keys) are stored **only** in `0600` `~/.specovo/.env` (auto-loaded at startup without overriding explicit `process.env`, masked inside `bwrap`, and never synced to Feishu).
@@ -45,8 +45,8 @@ specovo setup     # writes feishu.jsonc, config.jsonc, and 0600 ~/.specovo/.env
 For `workflow.orchestrator` and `workflow.subagent`, you can either store an API key in `~/.specovo/.env` or authenticate via `@earendil-works/pi-ai` OAuth (e.g., Anthropic Claude Pro/Max, OpenAI Codex, GitHub Copilot):
 
 ```bash
-specovo login --list
-specovo login anthropic     # saves OAuth tokens to 0600 ~/.specovo/auth.json (also reads ~/.pi/agent/auth.json)
+pnpm specovo login --list
+pnpm specovo login anthropic   # saves OAuth tokens to 0600 ~/.specovo/auth.json (also reads ~/.pi/agent/auth.json)
 ```
 
 > Note: SpecOvO intentionally does not bundle a custom Google AI Ultra OAuth client. Use `GEMINI_API_KEY` in `~/.specovo/.env` for `workflow` models, or select the `pi` harness for Gemini subscription coding.
@@ -87,8 +87,8 @@ In any Feishu thread, users can override defaults in plain natural language (for
 ### 4. Verify & Start the Daemon
 
 ```bash
-specovo doctor    # offline readiness check (orchestrator + subagent + harnesses; never prints secrets)
-specovo start     # auto-runs `specovo setup` if started in an unconfigured TTY
+pnpm specovo doctor   # offline readiness check (orchestrator + subagent + harnesses; never prints secrets)
+pnpm specovo start    # auto-runs `specovo setup` if started in an unconfigured TTY
 ```
 
 ### 5. Register a Project Repository (Two Ways)
@@ -99,7 +99,7 @@ specovo start     # auto-runs `specovo setup` if started in an unconfigured TTY
   ```
 - **From the Linux CLI**:
   ```bash
-  specovo init --project my-app --repo /srv/repos/my-app --base-branch main --chat-id oc_xxxxxxxx --with-config
+  pnpm specovo init --project my-app --repo /srv/repos/my-app --base-branch main --chat-id oc_xxxxxxxx --with-config
   ```
 
 Once registered, a Project **Maintainer** (Feishu Group Owner or Group Admin) `@Bot`s in the group to complete first-time Spec initialization (`spec-grill` for an empty repo, or `spec-bootstrap` for an existing codebase).
