@@ -26,7 +26,7 @@ Existing codebases mix intentional product contracts with historical workarounds
 Inspect the `Target Code Repo` silently first using `read`, `bash`, and read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`, kernel-enforced `bwrap --ro-bind`; cross-check `README` claims against actual source files). Whenever the `Maintainer` references prior group discussions or external Feishu Docs, Wiki pages, or Sheets, query them on demand via `lark-cli` (`lark-im`, `lark-doc`, `lark-wiki`, `lark-sheets`) directly or inside a read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`) so raw content does not bloat your main conversation:
 
 1. **Precondition & Resume Check**:
-   - Read `OVERVIEW.md` and `CONSTITUTION.md` in the `Spec worktree`. If both are already initialized and `specs/` is populated, hand off to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) for normal incremental changes.
+   - Check `OVERVIEW.md` and `CONSTITUTION.md` (if present) in the `Spec worktree`. If both already exist, are initialized, and `specs/` is populated, hand off to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) for normal incremental changes.
    - If `grill.md` already holds an active `spec-bootstrap` session, restore its `## Repository Census` and `## Settled Decisions` and resume naturally at the next open topic (or proceed to Step 3 if `## Open Frontier` is empty and the `Maintainer` just confirmed).
 2. **Stack, Dependencies & Tooling**:
    - Read project build/dependency manifests, configuration, test/check scripts, and CI definitions.

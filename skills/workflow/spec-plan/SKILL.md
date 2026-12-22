@@ -16,8 +16,8 @@ Compile or revise settled decisions into a self-contained **Spec-as-Source** cha
 
 ### 1. Verify Readiness & Consume `grill.md`
 
-1. Read `OVERVIEW.md` and `CONSTITUTION.md` fresh from disk, plus `grill.md` (when present) or existing `changes/<change-slug>/{grill.md, proposal.md, specs/**, tasks.md}`.
-   - If `grill.md` still has unresolved `## Open Frontier` items (and batching was not requested), return to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) first.
+1. Read `OVERVIEW.md` and `CONSTITUTION.md` fresh from disk (when present), plus `grill.md` (when present) or existing `changes/<change-slug>/{grill.md, proposal.md, specs/**, tasks.md}`.
+   - If (a) `grill.md` still has unresolved `## Open Frontier` items (and batching was not requested), (b) the request carries unresolved conflicts or unstated assumptions without a completed `grill.md`, or (c) `CONSTITUTION.md` is missing or still has `(Pending foundational setup)` placeholders and is not being initialized in `grill.md`, return to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) first.
 2. Use the thread's active `<change-slug>` (`initialize-baseline-spec` during Day-0 / `spec-bootstrap` initialization) and move any converged root `grill.md` into `changes/<change-slug>/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
 
 ### 2. Author or Update `changes/<change-slug>/` Artifacts (American English Only)

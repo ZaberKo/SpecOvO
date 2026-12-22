@@ -16,7 +16,7 @@ Finalize an accepted change inside `Spec worktree` after verified `Maintainer` G
 
 ### 1. Orient Fresh on Latest `Spec` `baseBranch` & Verify Readiness
 
-1. Read `OVERVIEW.md`, `CONSTITUTION.md`, affected living `specs/<domain>/<capability>.md` files, and `changes/<change-slug>/{proposal.md, specs/**, tasks.md}` directly from disk in `Spec worktree`.
+1. Read `OVERVIEW.md` and `CONSTITUTION.md` (when present), affected living `specs/<domain>/<capability>.md` files, and `changes/<change-slug>/{proposal.md, specs/**, tasks.md}` directly from disk in `Spec worktree`.
 2. Verify pre-sync invariants:
    - `proposal.md` `Affected Capabilities` matches `changes/<change-slug>/specs/**` 1:1.
    - **Code-bearing change (`tasks.md` exists)**: Confirm `>= 1` `- [x]` items and **zero** unchecked `- [ ]` items.
@@ -48,8 +48,8 @@ Merge every accepted delta cleanly in American English so living `spec/` reads a
    - **Retired capability**: When `proposal.md` marks `<domain>/<capability>.md (retired)` and zero requirements remain, remove the living file with **`git rm`** (never bare `rm`).
 
 2. **`OVERVIEW.md` & `CONSTITUTION.md`**:
-   - **`## Global Updates` (when present in `proposal.md`)**: Semantically merge accepted updates in-place into `OVERVIEW.md` (`## 1. Mission & Positioning`, `## 2. Glossary`, replacing `(Pending foundational setup)` placeholders and updating `> Status:` on initial bootstrap) and/or `CONSTITUTION.md` (`## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, `## 3. Conventions & Taste`) — updating refined rules in-place with zero stale duplicate paragraphs.
-   - **`OVERVIEW.md` `## 3. Capability Map`**: Whenever capabilities were added, reshaped, or retired, replace `(No accepted capabilities yet)` on first sync and add, update, or remove capability links and one-line summaries so `Capability Map` matches `specs/**` 1:1.
+   - **`## Global Updates` (when present in `proposal.md`)**: Create `OVERVIEW.md` (`# System Overview` with `## 1. Mission & Positioning`, `## 2. Glossary`, and `## 3. Capability Map`) and/or `CONSTITUTION.md` (`# Project Constitution` with `## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, and `## 3. Conventions & Taste`) if they do not exist yet, or semantically merge accepted updates in-place into the existing files (replacing any `(Pending foundational setup)` placeholders and updating `> Status:` on initial bootstrap) — updating refined rules in-place with zero stale duplicate paragraphs.
+   - **`OVERVIEW.md` `## 3. Capability Map`**: Whenever capabilities were added, reshaped, or retired, add, update, or remove capability links and one-line summaries so `## 3. Capability Map` matches `specs/**` 1:1 (or state `(No accepted capabilities yet)` if `specs/` is still empty).
 
 ### 4. Non-Destructive Archive (`git mv`) & Clean Commit
 

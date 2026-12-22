@@ -176,6 +176,7 @@ Non-interactive tokens (`-p`, `--print`, `exec`) are stripped automatically from
 ```
 
 - **`envVars` (optional)**: Lists environment variable names required by that preset (for example `["OPENAI_API_KEY"]` or `["CLAUDE_CODE_USE_BEDROCK", "AWS_REGION"]`). `specovo doctor` verifies every declared `envVar` is set in the service environment without ever printing its value (`FAIL` if the preset is used by a project, `WARN` if unused).
+- **Target project toolchains**: Because `bwrap` mounts the host filesystem `/` read-only, pre-install any language runtimes, package managers, or test binaries your target repositories need (`uv` / Python, `cargo` / Rust, Go, JDK, Playwright browsers, etc.) on the Linux host so `Coder` and `Reviewer` can run builds and live verifications inside `Herdr`.
 - **Sandbox env sanitization**: `bwrap` strips Feishu secrets (`APP_SECRET`, `FEISHU_SECRET`, `LARK_SECRET`, `ENCRYPT_KEY`, `VERIFICATION_TOKEN`, and all configured `project.appSecretEnvVar`s) before spawning coding CLIs while preserving CLI login credentials and model API keys.
 
 ### 2.3 Three-Tier `Coder` & `Reviewer` Slot Inheritance

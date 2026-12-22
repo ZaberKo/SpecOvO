@@ -18,8 +18,8 @@ Act as the single entry point for new unplanned requests inside this thread's is
 
 Inspect facts silently before asking anything using `read`, `bash`, and read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`). Never ask the user to supply facts you can verify yourself. Whenever the user references prior group/thread discussions or links Feishu Docs, Wiki nodes, or Sheets, query them on demand via `lark-cli` (`lark-im`, `lark-doc`, `lark-wiki`, `lark-sheets`) directly or inside a read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`) so raw document text does not bloat your main conversation:
 
-1. Read `OVERVIEW.md` and `CONSTITUTION.md` at the `Spec worktree` root for project mission, glossary, dependency allowlist, architectural boundaries, and capability map.
-   - **Day-0 vs. Existing-Codebase check (`initialized=false` or `(Pending foundational setup)` placeholders)**:
+1. Read `OVERVIEW.md` and `CONSTITUTION.md` (if present) at the `Spec worktree` root for project mission, glossary, dependency allowlist, architectural boundaries, and capability map.
+   - **Day-0 vs. Existing-Codebase check (`initialized=false`, missing files, or `(Pending foundational setup)` placeholders)**:
      - When `Target Code Repo` already contains existing source files (including resuming an active `grill.md` bootstrap session), read and follow [../spec-bootstrap/SKILL.md](../spec-bootstrap/SKILL.md) immediately.
      - When `Target Code Repo` is empty (Day-0 greenfield), start from top-level mission and user workflow first, then establish core glossary terms, tech stack/dependency allowlist, and architectural boundaries so downstream work never runs against an uninitialized constitution.
 2. Check `grill.md`, active directories under `changes/` (excluding `archive/`), and any live background `Subagent` execution status:
@@ -53,7 +53,7 @@ Follow dependencies top-down, while treating the user's live train of thought as
 
 Keep every message effortless to read in Feishu threads (batch multiple questions ONLY if the user explicitly asks to batch):
 
-- **Zero-question fast handoff**: If `grill.md` was not started yet, `CONSTITUTION.md` has no `(Pending foundational setup)` placeholders, **zero** conflicts exist, and **zero** unstated product, UX, boundary, or dependency assumptions are required, skip filler questions — read and execute [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately to compile `changes/<change-slug>/`, commit `plan(<change-slug>): ...`, and let host readiness dispatch Gate-1 approval.
+- **Zero-question fast handoff**: If `grill.md` was not started yet, `OVERVIEW.md` and `CONSTITUTION.md` already exist and have no `(Pending foundational setup)` placeholders, **zero** conflicts exist, and **zero** unstated product, UX, boundary, or dependency assumptions are required, skip filler questions — read and execute [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately to compile `changes/<change-slug>/`, commit `plan(<change-slug>): ...`, and let host readiness dispatch Gate-1 approval.
 - **No emoji boilerplate or bookkeeping chatter**: Do **NOT** use emoji question/arrow prefixes or hardcoded English labels like `Recommended:` inside non-English chats. Save to `grill.md` silently — do **NOT** repeat the user's last answer or announce `"saved to grill.md"` on every turn.
 - **Short, airy typography (`3 to 6 short lines` typical)**:
   - Avoid unrequested walls of text, giant tables, nested parenthetical jargon, or ASCII diagrams.

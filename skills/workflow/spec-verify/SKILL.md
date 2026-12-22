@@ -17,7 +17,7 @@ Independently verify a completed `Code worktree` implementation against the auth
 Once the coding `Subagent` finishes (or after an incremental rework round):
 
 1. **Spawn Fresh Blank-Context Async `Subagent`**: Call `spawn_subagent` (`mode: "async"`, `readOnly: false`, `label: "spec-verify"`) passing **only** objective disk pointers — **zero author implementation narrative**:
-   - Absolute paths to `Spec worktree` (`OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/`, affected `specs/**`), `Code worktree`, `SPECOVO_PROOF_ARTIFACTS_DIR`, and `SPECOVO_HOME/skills/cli/`.
+   - Absolute paths to `Spec worktree` (`OVERVIEW.md` and `CONSTITUTION.md` when present, `changes/<change-slug>/`, affected `specs/**`), `Code worktree`, `SPECOVO_PROOF_ARTIFACTS_DIR`, and `SPECOVO_HOME/skills/cli/`.
    - Any post-Gate-1 `Spec` commit range (if `Orchestrator` committed revisions to `changes/<change-slug>/` after Gate-1 approval) and current verification round number.
    - The resolved `Herdr` `Reviewer` CLI launch command from `Active Thread Workspace`, plus explicit instructions to use `Herdr` (`workflow/herdr/SKILL.md` and `workflow/spec-verify/SKILL.md`) and return the fenced ```` ```json ... ``` ```` verification report block verbatim.
 2. **End Turn Immediately**: Stop calling tools immediately so thread dialogue stays responsive while `Reviewer` executes live verification.

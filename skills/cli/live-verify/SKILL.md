@@ -26,7 +26,7 @@ An agent that wrote the code checks what it meant to build, not what it actually
 
 ### 1. Spec Ledger, Lock & Delta Coverage Check
 
-1. Read `OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/proposal.md` (treating approved `## Global Updates` as active rules), `changes/<change-slug>/specs/**`, and `changes/<change-slug>/tasks.md` (during post-sync merge reconciliation, read the newly synced living `OVERVIEW.md`, `CONSTITUTION.md`, and `specs/**` plus the archived reference ledger).
+1. Read `OVERVIEW.md` and `CONSTITUTION.md` (when present), `changes/<change-slug>/proposal.md` (treating approved `## Global Updates` as active rules), `changes/<change-slug>/specs/**`, and `changes/<change-slug>/tasks.md` (during post-sync merge reconciliation, read the newly synced living `OVERVIEW.md`, `CONSTITUTION.md`, and `specs/**` plus the archived reference ledger).
 2. **Completeness & Boundary Guards** (any violation is **`Must Fix`**):
    - Every item in `tasks.md` is `- [x]`, `git status` is clean, and `proposal.md` `Affected Capabilities` matches `changes/<change-slug>/specs/**` 1:1.
    - Zero `Out of Scope` feature creep, zero third-party dependencies outside `CONSTITUTION.md` + `proposal.md` `## Global Updates`, and zero premature edits to baseline `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, or `changes/archive/`.
