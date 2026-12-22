@@ -11,12 +11,12 @@ description: >-
 
 # Spec Bootstrap
 
-Establish a clean **Spec-as-Source** baseline for an existing codebase without freezing accidental bugs, migration residue, or legacy tech debt as permanent rules. Derive observable facts from disk first, interview the user **strictly one question at a time** on governance and scope choices code alone cannot settle, and compile a zero-code baseline change package under `spec/changes/<change-slug>/` for review before touching living `spec/` files. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and project source code strictly read-only throughout bootstrapping.**
+Establish a clean **Spec-as-Source** baseline for an existing codebase without freezing accidental bugs, migration residue, or legacy tech debt as permanent rules. Derive observable facts from disk first, align with the user **one focused topic at a time** on top-level scope and governance choices code alone cannot settle, and compile a zero-code baseline change package under `spec/changes/<change-slug>/` for review before touching living `spec/` files. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and project source code strictly read-only throughout bootstrapping.**
 
 ## Core Guardrail: Intent vs. Accidental Implementation
 
 Existing codebases mix intentional product contracts with historical workarounds, half-finished migrations, and latent bugs:
-- **Model durable capabilities, not internal code structure**: Organize specs around observable business capabilities (`<domain>/<capability>.md`) and external user/caller contracts — never transcribe private helpers, file layouts, or internal implementation details into `SHALL`/`MUST` rules.
+- **Model durable capabilities, not internal code structure**: Organize specs around observable business capabilities (`<domain>/<capability>.md`) and external user/caller contracts — never transcribe private helpers, file layouts, or unrequested internal mechanics into `SHALL`/`MUST` rules.
 - **Never silently bless suspected bugs or ambiguous quirks**: Surface genuine code contradictions or questionable behaviors during the interview (or explicitly exclude legacy/deprecated areas into `Out of Scope`) rather than encoding accidental bugs as required behavior.
 
 ## Process
@@ -27,7 +27,7 @@ Inspect the repository silently first (using parallel read-only `research` subag
 
 1. **Precondition & Resume Check**:
    - Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md). If both are already initialized and `spec/specs/` is populated, hand off to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) for normal incremental changes.
-   - If `spec/grill.md` already holds an active `spec-bootstrap` session, restore its `## Repository Census` and `## Settled Decisions` and resume directly at the next `## Open Frontier` question (or proceed to Step 3 if `## Open Frontier` is empty and the user just confirmed).
+   - If `spec/grill.md` already holds an active `spec-bootstrap` session, restore its `## Repository Census` and `## Settled Decisions` and resume naturally at the next open topic (or proceed to Step 3 if `## Open Frontier` is empty and the user just confirmed).
 2. **Stack, Dependencies & Tooling**:
    - Read project build/dependency manifests, configuration, test/check scripts, and CI definitions.
    - Flag **competing or overlapping dependencies** (e.g., duplicate libraries serving the same role) that require allowlist vs. legacy-only clarification for `CONSTITUTION.md`.
@@ -37,27 +37,21 @@ Inspect the repository silently first (using parallel read-only `research` subag
 4. **Contradictions & Risk Hotspots**:
    - Note high-impact `TODO`/`FIXME` workarounds, doc-vs-code contradictions, or inconsistent auth/error handling that need user clarification.
 
-### 2. Compact Census Brief + One-Question-at-a-Time Interview (`spec/grill.md`)
+### 2. Top-Down Low-Pressure Interview (`spec/grill.md`)
 
-1. **Turn-1 Census Brief + First Question**: On the first turn, present a tight 5 to 8 line census summary (detected stack, proposed `<domain>/<capability>.md` capability map, detected test/check commands, and any competing dependencies or legacy zones) — proving you read the repo so the user never repeats disk facts — followed immediately by **strictly ONE** highest-leverage question:
+Follow the same low-pressure, zero-emoji, interrupt-friendly style as [../spec-grill/SKILL.md](../spec-grill/SKILL.md) (3 to 6 short lines per turn, silent disk persistence without repeating the last answer or announcing file saves, following user tangents/interruptions immediately):
 
-```markdown
-❓ **<Question title>**: <Concise trade-off or code ambiguity citing real paths/modules>
-
-➡️ **Recommended**: <Clear recommended choice and one-sentence rationale>
-```
-
-2. **High-Leverage Interview Frontier (Ask Only What Code Cannot Settle)**:
-   - `[GLOBAL]` **Mission, Active Capability Scope & Excluded Legacy Areas (`OVERVIEW.md`)**: Confirm the 1 to 2 sentence positioning and which capabilities enter `spec/specs/<domain>/<capability>.md` vs. `Out of Scope`.
-   - `[GLOBAL]` **Allowlisted Stack vs. Deprecated Dependencies (`CONSTITUTION.md`)**: Confirm which libraries are approved for ongoing work vs. legacy debt not to expand.
-   - `[GLOBAL]` **Architectural Boundaries & Conventions (`CONSTITUTION.md`)**: Confirm non-negotiable module, security, data, and taste rules.
-   - **High-Impact Behavioral Ambiguities**: Resolve genuine code contradictions (intended contract vs. bug to leave out of the baseline spec).
-
-3. **Persist Every Turn Immediately to `spec/grill.md`** in American English (saving to disk without per-turn commits until `## Open Frontier` is empty):
+1. **Layer 1 First — Overall Positioning & Capability Scope**:
+   - On Turn 1, present a compact 3 to 5 line census snapshot (detected stack, proposed `<domain>/<capability>.md` map, and any spotted legacy zones or competing dependencies) so the user never repeats disk facts, then ask **one** top-level question first to align on **project mission/positioning and which capability areas belong in active `spec/specs/` vs. `Out of Scope`**. Welcome open discussion if the user wants to rethink or reshape the project's direction.
+2. **Layer 2 — Product Contradictions & Behavioral Boundaries**:
+   - Resolve high-impact code-vs-doc contradictions or questionable behaviors (intended contract vs. bug/legacy quirk to exclude), presenting concise `1.` / `2.` options + a `>` blockquote recommendation in the user's language when disk evidence supports one.
+3. **Layer 3 — Stack Allowlist & Architectural Boundaries (Adaptive Depth)**:
+   - Confirm `[GLOBAL]` `CONSTITUTION.md` baseline rules (approved vs. deprecated dependencies, core architectural/security boundaries, and project conventions) — keeping it brief with a clear `>` blockquote recommendation if the user prefers high-level defaults, or diving deeper into technical trade-offs if the user wants to discuss architecture.
+4. **Persist Every Turn Immediately to `spec/grill.md`** in American English (saving to disk without per-turn commits until `## Open Frontier` is empty):
    - `## Seed Intent`
    - `## Repository Census` (stack, candidate `<domain>/<capability>.md` map, check commands, competing deps/ambiguities)
    - `## Settled Decisions` (append **only user-confirmed decisions**, prefixing `OVERVIEW.md` / `CONSTITUTION.md` rules with `[GLOBAL]`)
-   - `## Open Frontier` (remaining open governance/domain questions — remove items as answered)
+   - `## Open Frontier` (remaining open topics — prune or reshape dynamically as answered)
 
 Once `## Open Frontier` is empty, stage and create **one clean English Git commit** for `spec/grill.md`, present a concise bulleted recap of settled baseline decisions in the user's conversation language, and ask for confirmation to compile the baseline spec package.
 

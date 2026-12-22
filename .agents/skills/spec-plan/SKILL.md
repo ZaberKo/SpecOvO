@@ -42,7 +42,7 @@ Maintain an exact **1:1 set match** between paths listed in `Affected Capabiliti
   4. `## UX & Taste Constraints` (optional: required copy, interaction constraints)
 - **Modified capability**: Read `spec/specs/<domain>/<capability>.md` in full first. Include any updated `## Purpose & Scope`, `## Concepts & State`, or `## UX & Taste Constraints` sections if changed, plus `## ADDED Requirements`, `## MODIFIED Requirements`, and/or `## REMOVED Requirements` matching existing `### <Requirement Name>` headings verbatim (note `Replaces: ### <Old Name>` when renaming). Omit untouched rules.
 - **Retired capability**: Mark `(retired)` in `proposal.md` and list all retired rules under `## REMOVED Requirements` so verification confirms their removal.
-- **Intent vs. Freedom Boundary**: Capture all required logic, external contracts, and bug-fix expectations completely while leaving unconstrained visual design, UI layout, file paths, and internal implementation choices free within `CONSTITUTION.md` bounds.
+- **Intent vs. Freedom Boundary**: Capture all required logic, external contracts, user-confirmed technical constraints, and bug-fix expectations completely while leaving unconstrained visual design, UI layout, file paths, and internal implementation choices free within `CONSTITUTION.md` bounds.
 
 #### (3) `tasks.md` — Implementation Checklist
 - **For changes touching code, tests, or tooling**: Required. Break the work into ordered `- [ ]` checkboxes (`- [ ] 1.1 ...`) representing clear incremental implementation and verification steps so any stateless session can track progress cleanly from disk.
