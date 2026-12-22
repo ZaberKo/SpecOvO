@@ -54,26 +54,20 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       id: 'project-a',
       repoPath: targetRepoA,
       baseBranch: 'develop',
-      appId: 'cli_a',
-      appSecretEnvVar: 'FEISHU_SECRET_PROJECT_A',
       chatId: 'oc_chat_a',
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
       initialized: true,
-      defaults: { coder: 'cc', reviewer: 'codex' },
     });
 
     store.writeProjectConfig({
       id: 'project-b',
       repoPath: targetRepoB,
       baseBranch: 'develop',
-      appId: 'cli_b',
-      appSecretEnvVar: 'FEISHU_SECRET_PROJECT_B',
       chatId: 'oc_chat_b',
       maintainers: ['ou_maint_2'],
       members: [],
       initialized: true,
-      defaults: { coder: 'cc', reviewer: 'codex' },
     });
 
     projectA = store.readProjectConfig('project-a');
@@ -593,26 +587,30 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     const codeWt = await manager.provisionCodeWorktree({ project: projectA, task });
     task.codeWorktreePath = codeWt.worktreePath;
 
-    // Seed platform skills under SPECOVO_HOME/skills/{workflow,cli}
-    const workflowSkillPath = path.join(store.paths.workflowSkillsDir, 'herdr', 'SKILL.md');
-    const cliSkillPath = path.join(store.paths.cliSkillsDir, 'tdd', 'SKILL.md');
+    // Seed platform skills under SPECOVO_HOME/skills/{workflow,subagent,development}
+    const workflowSkillPath = path.join(store.paths.workflowSkillsDir, 'spec-apply', 'SKILL.md');
+    const subagentSkillPath = path.join(store.paths.subagentSkillsDir, 'herdr', 'SKILL.md');
+    const devSkillPath = path.join(store.paths.developmentSkillsDir, 'tdd', 'SKILL.md');
     await fs.mkdir(path.dirname(workflowSkillPath), { recursive: true });
-    await fs.mkdir(path.dirname(cliSkillPath), { recursive: true });
-    await fs.writeFile(workflowSkillPath, '# Herdr Workflow Skill\n', 'utf8');
-    await fs.writeFile(cliSkillPath, '# TDD CLI Skill\n', 'utf8');
+    await fs.mkdir(path.dirname(subagentSkillPath), { recursive: true });
+    await fs.mkdir(path.dirname(devSkillPath), { recursive: true });
+    await fs.writeFile(workflowSkillPath, '# Spec Apply Workflow Skill\n', 'utf8');
+    await fs.writeFile(subagentSkillPath, '# Herdr Subagent Skill\n', 'utf8');
+    await fs.writeFile(devSkillPath, '# TDD Development Skill\n', 'utf8');
 
-    // Seed project-a isolated lark-home profile
-    const projectLarkHome = path.join(manager.paths.projectDir('project-a'), 'lark-home');
-    await fs.mkdir(path.join(projectLarkHome, '.lark-cli'), { recursive: true });
-    await fs.mkdir(path.join(projectLarkHome, '.local', 'share', 'lark-cli'), { recursive: true });
+    // Seed global isolated lark-home profile + .env secret
+    store.upsertDotEnv({ FEISHU_APP_SECRET: 'global-feishu-secret-val' });
+    const globalLarkHome = manager.paths.larkHomeDir;
+    await fs.mkdir(path.join(globalLarkHome, '.lark-cli'), { recursive: true });
+    await fs.mkdir(path.join(globalLarkHome, '.local', 'share', 'lark-cli'), { recursive: true });
     await fs.writeFile(
-      path.join(projectLarkHome, '.lark-cli', 'config.json'),
-      JSON.stringify({ appId: 'cli_project_a' }),
+      path.join(globalLarkHome, '.lark-cli', 'config.json'),
+      JSON.stringify({ appId: 'cli_global_bot' }),
       'utf8',
     );
     await fs.writeFile(
-      path.join(projectLarkHome, '.local', 'share', 'lark-cli', 'project.key'),
-      'proj-a-key',
+      path.join(globalLarkHome, '.local', 'share', 'lark-cli', 'global.key'),
+      'global-bot-key',
       'utf8',
     );
 
@@ -632,11 +630,9 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     );
 
     const prevHome = process.env.HOME;
-    const prevSecretA = process.env.FEISHU_SECRET_PROJECT_A;
-    const prevSecretB = process.env.FEISHU_SECRET_PROJECT_B;
+    const prevSecretGlobal = process.env.FEISHU_APP_SECRET;
     process.env.HOME = fakeHostHome;
-    process.env.FEISHU_SECRET_PROJECT_A = 'secret-a-val';
-    process.env.FEISHU_SECRET_PROJECT_B = 'secret-b-val';
+    process.env.FEISHU_APP_SECRET = 'global-feishu-secret-val';
 
     try {
       const expectedRuntimeDir = manager.getTaskRuntimePath('project-a', 'roles-iso');
@@ -677,21 +673,45 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
         command: 'true',
       });
 
-      // Skills isolation: orchestrator & subagent_internal see full SPECOVO_HOME/skills (including workflow/),
-      // while subagent_cli & omitted callerRole see ONLY SPECOVO_HOME/skills/cli.
+      // Skills isolation:
+      // - orchestrator sees ONLY skills/workflow (NOT skills/subagent or skills/development)
+      // - subagent_internal sees skills/workflow + skills/subagent (NOT skills/development)
+      // - subagent_cli & omitted callerRole see ONLY skills/development
       expect(evaluateMountTableAccess(orchSpec, workflowSkillPath)).toMatchObject({
         visible: true,
         writable: false,
       });
+      expect(evaluateMountTableAccess(orchSpec, subagentSkillPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(orchSpec, devSkillPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+
       expect(evaluateMountTableAccess(internalSubSpec, workflowSkillPath)).toMatchObject({
         visible: true,
         writable: false,
       });
+      expect(evaluateMountTableAccess(internalSubSpec, subagentSkillPath)).toMatchObject({
+        visible: true,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(internalSubSpec, devSkillPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+
       expect(evaluateMountTableAccess(cliSpec, workflowSkillPath)).toMatchObject({
         visible: false,
         writable: false,
       });
-      expect(evaluateMountTableAccess(cliSpec, cliSkillPath)).toMatchObject({
+      expect(evaluateMountTableAccess(cliSpec, subagentSkillPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(cliSpec, devSkillPath)).toMatchObject({
         visible: true,
         writable: false,
       });
@@ -699,10 +719,30 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
         visible: false,
         writable: false,
       });
-      expect(evaluateMountTableAccess(defaultFailClosedSpec, cliSkillPath)).toMatchObject({
+      expect(evaluateMountTableAccess(defaultFailClosedSpec, devSkillPath)).toMatchObject({
         visible: true,
         writable: false,
       });
+
+      // .env, auth.json, feishu.jsonc, and config.jsonc are masked across ALL callerRoles!
+      for (const spec of [orchSpec, internalSubSpec, cliSpec]) {
+        expect(evaluateMountTableAccess(spec, store.paths.dotEnvPath)).toMatchObject({
+          visible: false,
+          writable: false,
+        });
+        expect(evaluateMountTableAccess(spec, store.paths.authPath)).toMatchObject({
+          visible: false,
+          writable: false,
+        });
+        expect(evaluateMountTableAccess(spec, store.paths.feishuConfigPath)).toMatchObject({
+          visible: false,
+          writable: false,
+        });
+        expect(evaluateMountTableAccess(spec, store.paths.configPath)).toMatchObject({
+          visible: false,
+          writable: false,
+        });
+      }
 
       // lark-cli mount table isolation: orchestrator & subagent_internal bind project lark-home RW onto $HOME/.lark-cli,
       // while subagent_cli masks host ~/.lark-cli and ~/.local/share/lark-cli read-only & empty.
@@ -742,11 +782,12 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       expect(cliSpec.env.HERDR_SOCKET_PATH).toBeUndefined();
       expect(orchSpec.env.HERDR_ENV).toBeUndefined();
 
-      // - All projects' appSecretEnvVars are stripped across all 3 roles
+      // - FEISHU_APP_SECRET is stripped across all 3 roles; SPECOVO_SKILLS_DIR points to skills/development
       for (const spec of [orchSpec, internalSubSpec, cliSpec]) {
-        expect(spec.env.FEISHU_SECRET_PROJECT_A).toBeUndefined();
-        expect(spec.env.FEISHU_SECRET_PROJECT_B).toBeUndefined();
+        expect(spec.env.FEISHU_APP_SECRET).toBeUndefined();
       }
+      expect(internalSubSpec.env.SPECOVO_SKILLS_DIR).toBe(store.paths.developmentSkillsDir);
+      expect(cliSpec.env.SPECOVO_SKILLS_DIR).toBe(store.paths.developmentSkillsDir);
 
       // 2. Live bwrap execution verifying kernel visibility for all 3 callerRoles
       const orchLive = await sandbox.executeBash({
@@ -758,6 +799,8 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
         command: [
           'cat "$HOME/.lark-cli/config.json"',
           `cat "${workflowSkillPath}"`,
+          `test ! -e "${subagentSkillPath}"`,
+          `test ! -e "${store.paths.dotEnvPath}"`,
           'command -v lark-cli',
           'echo "refreshed" > "$HOME/.lark-cli/token.tmp"',
         ].join(' && '),
@@ -765,12 +808,12 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
       if (!orchLive.namespaceBlockedByHostSeccomp) {
         expect(orchLive.exitCode).toBe(0);
-        expect(orchLive.stdout).toContain('cli_project_a');
+        expect(orchLive.stdout).toContain('cli_global_bot');
         expect(orchLive.stdout).not.toContain('cli_personal_host_leak');
-        expect(orchLive.stdout).toContain('Herdr Workflow Skill');
+        expect(orchLive.stdout).toContain('Spec Apply Workflow Skill');
         expect(orchLive.stdout).toContain('lark-cli');
         expect(
-          await fs.readFile(path.join(projectLarkHome, '.lark-cli', 'token.tmp'), 'utf8'),
+          await fs.readFile(path.join(globalLarkHome, '.lark-cli', 'token.tmp'), 'utf8'),
         ).toBe('refreshed\n');
 
         const subInternalLive = await sandbox.executeBash({
@@ -782,13 +825,16 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
           command: [
             'cat "$HOME/.lark-cli/config.json"',
             `cat "${workflowSkillPath}"`,
+            `cat "${subagentSkillPath}"`,
+            `test ! -e "${store.paths.dotEnvPath}"`,
             'test "${HERDR_ENV:-}" = 1',
             'echo "SOCK=$HERDR_SOCKET_PATH HC=$HC_SOCKET CFG=$HERDR_CONFIG_PATH"',
           ].join(' && '),
         });
         expect(subInternalLive.exitCode).toBe(0);
-        expect(subInternalLive.stdout).toContain('cli_project_a');
-        expect(subInternalLive.stdout).toContain('Herdr Workflow Skill');
+        expect(subInternalLive.stdout).toContain('cli_global_bot');
+        expect(subInternalLive.stdout).toContain('Spec Apply Workflow Skill');
+        expect(subInternalLive.stdout).toContain('Herdr Subagent Skill');
         expect(subInternalLive.stdout).toContain(`SOCK=${expectedSocket}`);
         expect(subInternalLive.stdout).toContain(`HC=${expectedSocket}`);
         expect(subInternalLive.stdout).toContain(`CFG=${expectedConfig}`);
@@ -803,14 +849,15 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
             'test ! -e "$HOME/.lark-cli/config.json"',
             'test ! -e "$HOME/.local/share/lark-cli/personal.key"',
             `test ! -e "${workflowSkillPath}"`,
-            `cat "${cliSkillPath}"`,
-            'test -z "${FEISHU_SECRET_PROJECT_A:-}"',
-            'test -z "${FEISHU_SECRET_PROJECT_B:-}"',
+            `test ! -e "${subagentSkillPath}"`,
+            `test ! -e "${store.paths.dotEnvPath}"`,
+            `cat "${devSkillPath}"`,
+            'test -z "${FEISHU_APP_SECRET:-}"',
             'echo "CLI_ISOLATED_OK"',
           ].join(' && '),
         });
         expect(cliLive.exitCode).toBe(0);
-        expect(cliLive.stdout).toContain('TDD CLI Skill');
+        expect(cliLive.stdout).toContain('TDD Development Skill');
         expect(cliLive.stdout).toContain('CLI_ISOLATED_OK');
 
         // Also verify synthetic HOME fallback when host HOME has NO ~/.lark-cli directory at all!
@@ -824,11 +871,11 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
           task,
           stage: 'post_gate_1',
           callerRole: 'subagent_internal',
-          command: 'cat "$HOME/.lark-cli/config.json" && cat "$HOME/.local/share/lark-cli/project.key"',
+          command: 'cat "$HOME/.lark-cli/config.json" && cat "$HOME/.local/share/lark-cli/global.key"',
         });
         expect(fallbackLive.exitCode).toBe(0);
-        expect(fallbackLive.stdout).toContain('cli_project_a');
-        expect(fallbackLive.stdout).toContain('proj-a-key');
+        expect(fallbackLive.stdout).toContain('cli_global_bot');
+        expect(fallbackLive.stdout).toContain('global-bot-key');
 
         const fallbackCliLive = await sandbox.executeBash({
           specovoHome,
@@ -883,15 +930,10 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       } else {
         process.env.HOME = prevHome;
       }
-      if (prevSecretA === undefined) {
-        delete process.env.FEISHU_SECRET_PROJECT_A;
+      if (prevSecretGlobal === undefined) {
+        delete process.env.FEISHU_APP_SECRET;
       } else {
-        process.env.FEISHU_SECRET_PROJECT_A = prevSecretA;
-      }
-      if (prevSecretB === undefined) {
-        delete process.env.FEISHU_SECRET_PROJECT_B;
-      } else {
-        process.env.FEISHU_SECRET_PROJECT_B = prevSecretB;
+        process.env.FEISHU_APP_SECRET = prevSecretGlobal;
       }
     }
   });

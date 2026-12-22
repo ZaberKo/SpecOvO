@@ -75,13 +75,10 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       id: 'core-api',
       repoPath: targetRepoPath,
       baseBranch: 'develop',
-      appId: 'cli_core',
-      appSecretEnvVar: 'FEISHU_CORE_SECRET',
       chatId: 'oc_core',
       maintainers: ['ou_maint_lead'],
       members: ['ou_member_dev'],
       initialized: true,
-      defaults: { coder: 'cc', reviewer: 'codex' },
     });
 
     project = store.readProjectConfig('core-api');

@@ -64,16 +64,15 @@ export function resolvePackagedLarkCliBinary(
   return undefined;
 }
 
-export interface EnsureProjectLarkCliProfileOptions {
+export interface EnsureGlobalLarkCliProfileOptions {
   readonly larkHomeDir: string;
-  readonly projectId: string;
   readonly appId: string;
   readonly appSecret?: string;
   readonly brand?: 'feishu' | 'lark';
   readonly larkCliBinary?: string;
 }
 
-export interface EnsureProjectLarkCliProfileResult {
+export interface EnsureGlobalLarkCliProfileResult {
   readonly configured: boolean;
   readonly larkHomeDir: string;
   readonly binaryPath?: string;
@@ -166,15 +165,15 @@ function buildIsolatedLarkEnv(larkHomeDir: string): NodeJS.ProcessEnv {
 }
 
 /**
- * Initializes or refreshes a per-project `0700` isolated `lark-cli` profile under
- * `SPECOVO_HOME/projects/<projectId>/lark-home/`.
+ * Initializes or refreshes the single global `0700` isolated `lark-cli` profile
+ * under `SPECOVO_HOME/lark-home/`.
  *
- * Uses a SHA-256 stamp (never persisting any raw secret) so repeated calls are instant
- * no-ops when `(appId, appSecret, brand)` has not changed.
+ * Uses a SHA-256 stamp (never persisting any raw secret) so repeated calls are
+ * instant no-ops when `(appId, appSecret, brand)` has not changed.
  */
-export async function ensureProjectLarkCliProfile(
-  options: EnsureProjectLarkCliProfileOptions,
-): Promise<EnsureProjectLarkCliProfileResult> {
+export async function ensureGlobalLarkCliProfile(
+  options: EnsureGlobalLarkCliProfileOptions,
+): Promise<EnsureGlobalLarkCliProfileResult> {
   const larkHomeDir = path.resolve(options.larkHomeDir);
   await fsp.mkdir(larkHomeDir, { recursive: true, mode: 0o700 });
   await fsp.chmod(larkHomeDir, 0o700);
@@ -185,8 +184,9 @@ export async function ensureProjectLarkCliProfile(
   const configJsonPath = path.join(larkCliDir, 'config.json');
   const stampPath = path.join(larkHomeDir, LARK_PROFILE_STAMP_FILE);
 
+  const trimmedAppId = options.appId.trim();
   const trimmedSecret = options.appSecret?.trim();
-  if (!trimmedSecret || !binaryPath || !isExecutableFileSync(binaryPath)) {
+  if (!trimmedAppId || !trimmedSecret || !binaryPath || !isExecutableFileSync(binaryPath)) {
     await fsp.mkdir(larkCliDir, { recursive: true, mode: 0o700 });
     await fsp.chmod(larkCliDir, 0o700);
     return {
@@ -196,7 +196,7 @@ export async function ensureProjectLarkCliProfile(
     };
   }
 
-  const expectedStamp = computeProfileStamp(options.appId, trimmedSecret, brand);
+  const expectedStamp = computeProfileStamp(trimmedAppId, trimmedSecret, brand);
   if (fs.existsSync(configJsonPath) && fs.existsSync(stampPath)) {
     try {
       const currentStamp = (await fsp.readFile(stampPath, 'utf8')).trim();
@@ -215,7 +215,7 @@ export async function ensureProjectLarkCliProfile(
   const isolatedEnv = buildIsolatedLarkEnv(larkHomeDir);
   await runLarkCliCommand(
     binaryPath,
-    ['config', 'init', '--app-id', options.appId, '--app-secret-stdin', '--brand', brand],
+    ['config', 'init', '--app-id', trimmedAppId, '--app-secret-stdin', '--brand', brand],
     {
       env: isolatedEnv,
       stdinText: `${trimmedSecret}\n`,

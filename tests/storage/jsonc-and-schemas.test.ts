@@ -3,12 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  assertGlobalBaselineConfig,
   atomicWriteFile,
   atomicWriteFileSync,
   buildJsonSchemaDocument,
+  ConfigSchema,
   createSpecovoPaths,
   emitJsonSchemasSync,
-  GlobalConfigSchema,
+  FeishuConfigSchema,
   JsoncParseError,
   parseJsonc,
   ProjectConfigSchema,
@@ -18,7 +20,8 @@ import {
   TASK_STAGES,
   TaskStateSchema,
   validateWithSchema,
-  type GlobalConfig,
+  type Config,
+  type FeishuConfig,
   type ProjectConfig,
   type TaskState,
 } from '../../src/storage/index.js';
@@ -31,7 +34,6 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
   });
 
   afterEach(() => {
-    // Clean up files via fs.unlinkSync/rmdirSync without invoking shell rm
     const cleanDir = (dirPath: string): void => {
       if (!fs.existsSync(dirPath)) return;
       for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
@@ -54,40 +56,45 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
    * mentioning /* nested markers and // slashes
    */
   "$schema": "./schemas/config.schema.json",
-  "globalAdmins": [
-    "ou_admin_1", // inline comment after item
-  ],
-  "orchestrator": {
-    "provider": "anthropic",
-    "model": "claude-sonnet-4-6",
-    "apiKeyEnvVar": "ANTHROPIC_API_KEY",
-    "baseUrl": "https://open.feishu.cn/open-apis/*v1*//keep-me?list=[1, ]"
-  },
-  "agents": {
-    "cc": {
-      "cli": "claude",
+  "workflow": {
+    "orchestrator": {
+      "provider": "anthropic",
       "model": "claude-sonnet-4-6",
+      "apiKeyEnvVar": "ANTHROPIC_API_KEY",
+      "baseUrl": "https://open.feishu.cn/open-apis/*v1*//keep-me?list=[1, ]",
+    },
+    "subagent": {
+      "thinkingLevel": "low",
+      "maxTurns": 20,
+      "compaction": {
+        "enabled": true,
+        "reserveTokens": 24000,
+      },
+    },
+  },
+  "development": {
+    "coder": {
+      "harness": "claude",
+      "model": "claude-sonnet-4-6",
+      "permission": "auto",
       "args": ["--append-system-prompt", "Keep // and /* literal */ and \\"//escaped\\" intact\\\\"], // trailing comma
-      "description": "Path ending in escaped backslash \\\\" // comment right after escaped backslash
-    }
+    },
   },
 }
 `;
 
-    const parsed = parseJsonc<GlobalConfig>(rawJsonc, 'config.jsonc');
-    const validated = validateWithSchema(GlobalConfigSchema, parsed, 'GlobalConfig');
+    const parsed = parseJsonc<Config>(rawJsonc, 'config.jsonc');
+    const validated = validateWithSchema(ConfigSchema, parsed, 'Config');
+    assertGlobalBaselineConfig(validated, 'config.jsonc');
 
-    expect(validated.globalAdmins).toEqual(['ou_admin_1']);
-    expect(validated.orchestrator.baseUrl).toBe(
+    expect(validated.workflow?.orchestrator?.baseUrl).toBe(
       'https://open.feishu.cn/open-apis/*v1*//keep-me?list=[1, ]',
     );
-    expect(validated.agents.cc?.args).toEqual([
+    expect(validated.workflow?.subagent?.compaction?.reserveTokens).toBe(24000);
+    expect(validated.development?.coder?.args).toEqual([
       '--append-system-prompt',
       'Keep // and /* literal */ and "//escaped" intact\\',
     ]);
-    expect(validated.agents.cc?.description).toBe(
-      'Path ending in escaped backslash \\',
-    );
   });
 
   it('preserves line numbers when comments are stripped and rejects unterminated block comments', () => {
@@ -123,20 +130,23 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       },
     );
 
-    expect(serialized.startsWith('// Line 1\n// Line 2\n{\n  "$schema": "../../schemas/project.schema.json"')).toBe(
-      true,
-    );
+    expect(
+      serialized.startsWith(
+        '// Line 1\n// Line 2\n{\n  "$schema": "../../schemas/project.schema.json"',
+      ),
+    ).toBe(true);
     expect(parseJsonc(serialized)).toEqual({
       $schema: '../../schemas/project.schema.json',
       id: 'order-svc',
     });
   });
 
-  it('emits pure JSON Schema Draft 2020-12 files without internal TypeBox ~kind metadata', () => {
+  it('emits pure JSON Schema Draft 2020-12 files for feishu, config, project, and task without ~kind metadata', () => {
     const paths = createSpecovoPaths(tempDir);
     const emitted = emitJsonSchemasSync(paths);
 
     for (const schemaPath of [
+      emitted.feishuSchemaPath,
       emitted.configSchemaPath,
       emitted.projectSchemaPath,
       emitted.taskSchemaPath,
@@ -154,52 +164,91 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
     expect(taskSchemaDoc.$id).toBe('https://specovo.internal/schemas/task.schema.json');
   });
 
-  it('validates all 3 tiers including all 12 task stages and reports structured field-path diagnostics on errors', () => {
-    // Reject unknown CLI engine in Tier 1
-    const invalidGlobal = {
-      globalAdmins: ['ou_admin'],
-      orchestrator: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-6',
+  it('validates feishu.jsonc, symmetric config.jsonc (rejecting unknown harness & maxReworkRounds), decoupled project.jsonc, and task.jsonc', () => {
+    // 1. FeishuConfigSchema
+    const validFeishu: FeishuConfig = {
+      appId: 'cli_global_bot',
+      appSecretEnvVar: 'FEISHU_APP_SECRET',
+      domain: 'feishu',
+      globalAdmins: ['ou_global_admin_1'],
+    };
+    expect(
+      validateWithSchema(FeishuConfigSchema, validFeishu, 'FeishuConfig').appId,
+    ).toBe('cli_global_bot');
+
+    // 2. Reject unknown harness in symmetric ConfigSchema (claude | codex | agy | pi only)
+    const invalidHarnessCfg = {
+      workflow: {
+        orchestrator: {
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+        },
       },
-      agents: {
-        invalidPreset: {
-          cli: 'cursor-cli',
+      development: {
+        coder: {
+          harness: 'unknown-cli',
         },
       },
     };
-
     expect(() =>
-      validateWithSchema(GlobalConfigSchema, invalidGlobal, 'GlobalConfig'),
+      validateWithSchema(ConfigSchema, invalidHarnessCfg, 'Config'),
     ).toThrowError(SchemaValidationError);
 
-    try {
-      validateWithSchema(GlobalConfigSchema, invalidGlobal, 'GlobalConfig');
-    } catch (error) {
-      const validationErr = error as SchemaValidationError;
-      expect(validationErr.schemaName).toBe('GlobalConfig');
-      expect(
-        validationErr.issues.some((issue) =>
-          issue.path.startsWith('/agents/invalidPreset/cli'),
-        ),
-      ).toBe(true);
-    }
+    // 3. Reject legacy `maxReworkRounds` or legacy `agents`/`orchestrator` keys
+    expect(() =>
+      validateWithSchema(
+        ConfigSchema,
+        {
+          workflow: {
+            orchestrator: {
+              provider: 'anthropic',
+              model: 'claude-sonnet-4-6',
+              maxReworkRounds: 3,
+            },
+          },
+        },
+        'Config',
+      ),
+    ).toThrowError(SchemaValidationError);
 
-    // Reject missing required field in Tier 2
+    expect(() =>
+      validateWithSchema(
+        ConfigSchema,
+        {
+          agents: { cc: { cli: 'claude' } },
+        },
+        'Config',
+      ),
+    ).toThrowError(SchemaValidationError);
+
+    // 4. Both global config and partial project override config validate against the exact same ConfigSchema!
+    const projectOverrideOnly: Config = {
+      development: {
+        coder: {
+          harness: 'pi',
+          model: 'openai-codex/gpt-5',
+          thinkingLevel: 'high',
+        },
+      },
+    };
+    expect(
+      validateWithSchema(ConfigSchema, projectOverrideOnly, 'Config').development?.coder
+        ?.harness,
+    ).toBe('pi');
+    // While assertGlobalBaselineConfig rejects incomplete global config missing workflow.orchestrator
+    expect(() => assertGlobalBaselineConfig(projectOverrideOnly)).toThrowError(
+      SchemaValidationError,
+    );
+
+    // 5. Decoupled ProjectConfigSchema rejects legacy per-project appId/appSecretEnvVar/defaults
     const missingBaseBranchProject = {
       id: 'order-svc',
       repoPath: '/srv/repos/order-svc',
-      appId: 'cli_123',
-      appSecretEnvVar: 'FEISHU_SECRET_ORDER',
       chatId: 'oc_chat_1',
       maintainers: ['ou_m1'],
       members: ['ou_u1'],
       initialized: true,
-      defaults: {
-        coder: 'cc',
-      },
     };
-
     try {
       validateWithSchema(
         ProjectConfigSchema,
@@ -209,32 +258,40 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       expect.unreachable('Should have failed ProjectConfig validation');
     } catch (error) {
       const validationErr = error as SchemaValidationError;
-      const paths = validationErr.issues.map((i) => i.path);
-      expect(paths).toContain('/baseBranch');
-      expect(paths).toContain('/defaults/reviewer');
+      expect(validationErr.issues.map((i) => i.path)).toContain('/baseBranch');
     }
 
-    // Accept valid Tier 2 and Tier 3 across all 12 canonical stages
+    expect(() =>
+      validateWithSchema(
+        ProjectConfigSchema,
+        {
+          id: 'order-svc',
+          repoPath: '/srv/repos/order-svc',
+          baseBranch: 'develop',
+          appId: 'cli_legacy_mode_b',
+          chatId: 'oc_chat_1',
+          maintainers: ['ou_m1'],
+          members: ['ou_u1'],
+          initialized: true,
+        },
+        'ProjectConfig',
+      ),
+    ).toThrowError(SchemaValidationError);
+
     const validProject: ProjectConfig = {
       id: 'order-svc',
       repoPath: '/srv/repos/order-svc',
       baseBranch: 'develop',
-      appId: 'cli_123',
-      appSecretEnvVar: 'FEISHU_SECRET_ORDER',
-      feishuDomain: 'https://open.feishu.cn',
       chatId: 'oc_chat_1',
       maintainers: ['ou_m1'],
       members: ['ou_u1'],
       initialized: true,
-      defaults: {
-        coder: 'cc',
-        reviewer: 'codex',
-      },
     };
     expect(
       validateWithSchema(ProjectConfigSchema, validProject, 'ProjectConfig').baseBranch,
     ).toBe('develop');
 
+    // 6. TaskStateSchema supports structured coder/reviewer partial overrides across all 11 stages
     expect(TASK_STAGES).toHaveLength(11);
     for (const stage of TASK_STAGES) {
       const taskCandidate: TaskState = {
@@ -243,6 +300,14 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
         threadId: 'omt_thread_1',
         requesterId: 'ou_u1',
         stage,
+        coder: {
+          harness: 'pi',
+          model: 'openai-codex/gpt-5',
+          thinkingLevel: 'high',
+        },
+        reviewer: {
+          harness: 'codex',
+        },
         revisionRound: 1,
         riskTier: 'yellow',
         flaggedDecisions: ['30s export timeout default'],
@@ -261,6 +326,7 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
         'TaskState',
       );
       expect(validatedTask.stage).toBe(stage);
+      expect(validatedTask.coder?.harness).toBe('pi');
     }
   });
 
@@ -273,16 +339,12 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
     await atomicWriteFile(targetFile, '{"version": 2}\n');
     expect(fs.readFileSync(targetFile, 'utf8')).toBe('{"version": 2}\n');
 
-    // Verify no leftover temporary files remain in the same directory
     const nestedEntries = fs.readdirSync(path.dirname(targetFile));
     expect(nestedEntries).toEqual(['state.jsonc']);
 
-    // Verify POSIX file mode is owner-only 0o600
     const stat = fs.statSync(targetFile);
     expect(stat.mode & 0o777).toBe(0o600);
 
-    // Attempting to rename a temp file onto an existing directory fails on POSIX rename;
-    // verify temp file cleanup leaves zero .tmp-* files behind.
     const conflictDirTarget = path.join(tempDir, 'dir-conflict');
     fs.mkdirSync(conflictDirTarget);
     expect(() => atomicWriteFileSync(conflictDirTarget, '{"bad": true}\n')).toThrow();

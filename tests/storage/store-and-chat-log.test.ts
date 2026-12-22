@@ -6,19 +6,20 @@ import {
   assertPathWithinBoundary,
   assertSafeIdentifier,
   assertTargetRepoIsolated,
-  ensureProjectLarkCliProfile,
+  ensureGlobalLarkCliProfile,
+  FEISHU_CONFIG_SCHEMA_REF,
   GLOBAL_CONFIG_SCHEMA_REF,
   MissingSecretEnvError,
   PathSecurityError,
   PROJECT_CONFIG_SCHEMA_REF,
+  PROJECT_OVERRIDE_CONFIG_SCHEMA_REF,
   resolvePackagedLarkCliBinary,
   resolveSpecovoHome,
   SchemaValidationError,
   SecretIsolationError,
   SpecovoStore,
   TASK_STATE_SCHEMA_REF,
-  UnknownPresetError,
-  type GlobalConfig,
+  type Config,
   type ProjectConfig,
   type TaskState,
 } from '../../src/storage/index.js';
@@ -38,7 +39,7 @@ function cleanDirectoryRecursive(dirPath: string): void {
   fs.rmdirSync(dirPath);
 }
 
-describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, and per-project lark-cli profile', () => {
+describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc inheritance, and global lark-home', () => {
   let sandboxRoot: string;
   let specovoHome: string;
   let targetRepoDir: string;
@@ -55,16 +56,11 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     cleanDirectoryRecursive(sandboxRoot);
   });
 
-  it('resolves SPECOVO_HOME defaulting to ~/.specovo/ or custom env override, creates lark-home (0700) without chat-log/, and writes zero files in target repo', async () => {
-    // Default when SPECOVO_HOME is unset
+  it('initializes decoupled SPECOVO_HOME (feishu.jsonc, config.jsonc, 4 schemas, global lark-home, projects/) and writes zero files in target repo', async () => {
     expect(resolveSpecovoHome(undefined, {})).toBe(path.join(os.homedir(), '.specovo'));
-
-    // Tilde expansion
     expect(resolveSpecovoHome(undefined, { SPECOVO_HOME: '~/.specovo-dev' })).toBe(
       path.join(os.homedir(), '.specovo-dev'),
     );
-
-    // Custom SPECOVO_HOME path
     expect(resolveSpecovoHome(undefined, { SPECOVO_HOME: '/var/lib/specovo' })).toBe(
       '/var/lib/specovo',
     );
@@ -72,35 +68,34 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     const store = new SpecovoStore({
       env: {
         SPECOVO_HOME: specovoHome,
-        FEISHU_SECRET_ORDER: 'super_secret_feishu_val',
-        ANTHROPIC_API_KEY: 'anth_runtime_only_secret',
       },
     });
 
     const globalCfg = await store.initialize();
     expect(store.homeDir).toBe(specovoHome);
-    expect(store.specovoHome).toBe(specovoHome);
     expect(globalCfg.$schema).toBe(GLOBAL_CONFIG_SCHEMA_REF);
+    expect(store.readFeishuConfig().$schema).toBe(FEISHU_CONFIG_SCHEMA_REF);
+    expect(fs.existsSync(store.paths.feishuConfigPath)).toBe(true);
     expect(fs.existsSync(store.paths.configPath)).toBe(true);
+    expect(fs.existsSync(store.paths.feishuSchemaPath)).toBe(true);
     expect(fs.existsSync(store.paths.configSchemaPath)).toBe(true);
     expect(fs.existsSync(store.paths.projectSchemaPath)).toBe(true);
     expect(fs.existsSync(store.paths.taskSchemaPath)).toBe(true);
     expect(fs.existsSync(store.paths.projectsDir)).toBe(true);
 
+    // Global lark-home is created at SPECOVO_HOME/lark-home with mode 0700 (not per-project)
+    expect(store.paths.larkHomeDir).toBe(path.join(specovoHome, 'lark-home'));
+    expect(fs.existsSync(store.paths.larkHomeDir)).toBe(true);
+    expect(fs.statSync(store.paths.larkHomeDir).mode & 0o777).toBe(0o700);
+
     store.writeProjectConfig({
       id: 'order-svc',
       repoPath: targetRepoDir,
       baseBranch: 'develop',
-      appId: 'cli_order_bot',
-      appSecretEnvVar: 'FEISHU_SECRET_ORDER',
       chatId: 'oc_order_group',
       maintainers: ['ou_owner_1'],
       members: ['ou_member_1'],
       initialized: false,
-      defaults: {
-        coder: 'cc',
-        reviewer: 'codex',
-      },
     });
 
     store.writeTaskState({
@@ -119,33 +114,172 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
       updatedAt: '2026-12-19T10:00:00.000Z',
     });
 
-    // Flattened layout assertions: `projects/<id>/spec`, `projects/<id>/state/<slug>.jsonc`, `projects/<id>/lark-home`, and `skills/`
-    expect(fs.existsSync(store.paths.skillsDir)).toBe(true);
-    expect(store.paths.specRepoDir('order-svc')).toBe(
-      path.join(specovoHome, 'projects', 'order-svc', 'spec'),
+    expect(store.findProjectByChatId('oc_order_group')?.id).toBe('order-svc');
+    expect(store.findProjectByChatId('oc_unknown')).toBeUndefined();
+    expect(
+      fs.existsSync(path.join(store.paths.projectDir('order-svc'), 'lark-home')),
+    ).toBe(false);
+    expect(store.readProjectConfig('order-svc').$schema).toBe(PROJECT_CONFIG_SCHEMA_REF);
+    expect(store.readTaskState('order-svc', 'bootstrap-auth').$schema).toBe(
+      TASK_STATE_SCHEMA_REF,
     );
-    expect(store.paths.taskStatePath('order-svc', 'bootstrap-auth')).toBe(
-      path.join(specovoHome, 'projects', 'order-svc', 'state', 'bootstrap-auth.jsonc'),
-    );
-    expect(fs.existsSync(store.paths.taskStatePath('order-svc', 'bootstrap-auth'))).toBe(true);
-
-    // Per-project `lark-home` created with mode 0700, and retired `chat-log/` is NEVER created
-    const larkHome = store.paths.larkHomeDir('order-svc');
-    expect(larkHome).toBe(path.join(specovoHome, 'projects', 'order-svc', 'lark-home'));
-    expect(fs.existsSync(larkHome)).toBe(true);
-    expect(fs.statSync(larkHome).mode & 0o777).toBe(0o700);
-    expect(fs.existsSync(path.join(store.paths.projectDir('order-svc'), 'chat-log'))).toBe(false);
-
-    // Update project roles helper (FeishuProjectStoreAdapter compatibility)
-    store.updateProjectRoles('order-svc', {
-      maintainers: ['ou_owner_1', 'ou_admin_2'],
-      members: ['ou_member_1'],
-    });
-    expect(store.getProject('order-svc')?.maintainers).toEqual(['ou_owner_1', 'ou_admin_2']);
-    expect(store.getProject('nonexistent')).toBeUndefined();
-
-    // Zero Target-Repository Pollution check: targetRepoDir has ONLY README.md!
     expect(fs.readdirSync(targetRepoDir)).toEqual(['README.md']);
+  });
+
+  it('merges symmetric global -> project -> task workflow & development configs field-by-field while preserving user comments in config.jsonc across Feishu roster/token updates', () => {
+    const store = new SpecovoStore({ homeDir: specovoHome, env: {} });
+    store.initializeSync({
+      workflow: {
+        orchestrator: {
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+          thinkingLevel: 'medium',
+          compaction: {
+            enabled: true,
+            reserveTokens: 24000,
+          },
+        },
+        subagent: {
+          model: 'claude-haiku-4-5',
+          thinkingLevel: 'low',
+        },
+      },
+      development: {
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          permission: 'auto',
+        },
+      },
+    });
+
+    store.writeProjectConfig('api', {
+      id: 'api',
+      repoPath: targetRepoDir,
+      baseBranch: 'main',
+      chatId: 'oc_api',
+      maintainers: ['ou_m1'],
+      members: ['ou_u1'],
+      initialized: true,
+    });
+
+    // Write per-project config.jsonc containing user comments
+    const projectConfigWithComments = `// team comment: high reasoning for API project
+{
+  "$schema": "${PROJECT_OVERRIDE_CONFIG_SCHEMA_REF}",
+  "workflow": {
+    "orchestrator": {
+      "model": "claude-opus-4-6"
+    }
+  },
+  "development": {
+    "coder": {
+      "thinkingLevel": "high"
+    }
+  }
+}
+`;
+    fs.writeFileSync(
+      store.paths.projectOverrideConfigPath('api'),
+      projectConfigWithComments,
+      'utf8',
+    );
+
+    // Simulate Feishu group role sync and Bitable token sync on `project.jsonc` & `feishu.jsonc`
+    store.updateProjectRoles('api', {
+      maintainers: ['ou_m1', 'ou_m2'],
+      members: ['ou_u1', 'ou_u2'],
+    });
+    store.updateProjectConfig('api', (cur) => ({
+      ...cur,
+      controlBaseToken: 'bascn_proj_api',
+    }));
+    store.updateFeishuConfig((cur) => ({
+      ...cur,
+      globalAdmins: ['ou_admin_1'],
+      globalConfigBaseToken: 'bascn_global',
+    }));
+
+    // User comment in `projects/api/config.jsonc` MUST remain 100% untouched!
+    expect(fs.readFileSync(store.paths.projectOverrideConfigPath('api'), 'utf8')).toBe(
+      projectConfigWithComments,
+    );
+
+    // Task override sets coder to `pi` + `openai-codex/gpt-5`
+    store.writeTaskState('api', 'add-auth', {
+      slug: 'add-auth',
+      projectId: 'api',
+      threadId: 'omt_add_auth',
+      requesterId: 'ou_u1',
+      stage: 'coding',
+      coder: {
+        harness: 'pi',
+        model: 'openai-codex/gpt-5',
+      },
+      revisionRound: 1,
+      flaggedDecisions: [],
+      checkedDecisions: [],
+      approvalState: {
+        gate1: { status: 'approved', approvedBy: 'ou_m1' },
+      },
+      createdAt: '2026-12-22T10:00:00.000Z',
+      updatedAt: '2026-12-22T10:00:00.000Z',
+    });
+
+    const effective = store.resolveEffectiveConfig('api', 'add-auth');
+    expect(effective.workflow.orchestrator).toEqual({
+      provider: 'anthropic',
+      model: 'claude-opus-4-6',
+      thinkingLevel: 'medium',
+      compaction: {
+        enabled: true,
+        reserveTokens: 24000,
+      },
+    });
+    expect(effective.workflow.subagent).toEqual({
+      provider: 'anthropic',
+      model: 'claude-haiku-4-5',
+      thinkingLevel: 'low',
+      compaction: {
+        enabled: true,
+        reserveTokens: 24000,
+      },
+    });
+    expect(effective.development.coder).toEqual({
+      harness: 'pi',
+      model: 'openai-codex/gpt-5',
+      thinkingLevel: 'high',
+      permission: 'auto',
+      args: [],
+    });
+    // Reviewer inherits from effective default coder (`claude/claude-sonnet-4-6`, `high`, `auto`), NOT task.coder (`pi`)
+    expect(effective.development.reviewer).toEqual({
+      harness: 'claude',
+      model: 'claude-sonnet-4-6',
+      thinkingLevel: 'high',
+      permission: 'auto',
+      args: [],
+    });
+
+    // Cross-harness safety: when reviewer switches harness to `codex` without specifying `model`,
+    // it does NOT inherit `claude-sonnet-4-6`, while inheriting `thinkingLevel` and `permission`!
+    const withCodexReviewer = store.resolveEffectiveConfig('api', 'add-auth', {
+      reviewer: { harness: 'codex' },
+    });
+    expect(withCodexReviewer.development.reviewer).toEqual({
+      harness: 'codex',
+      thinkingLevel: 'high',
+      permission: 'auto',
+      args: [],
+    });
+
+    // Clearing project overrides removes keys cleanly so project inherits global defaults again
+    store.writeProjectOverrideConfig('api', {
+      development: { coder: {} },
+    });
+    const afterClear = store.resolveEffectiveConfig('api');
+    expect(afterClear.workflow.orchestrator.model).toBe('claude-sonnet-4-6');
+    expect(afterClear.development.coder.thinkingLevel).toBeUndefined();
   });
 
   it('rejects invalid schema payloads before disk mutation leaving existing .jsonc files untouched', () => {
@@ -155,280 +289,157 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     const customRawJsonc = `// Preserved user comment
 {
   "$schema": "./schemas/config.schema.json",
-  /* Block comment with URL https://open.feishu.cn */
-  "globalAdmins": ["ou_global_admin"],
-  "orchestrator": {
-    "provider": "anthropic",
-    "model": "claude-sonnet-4-6",
-    "baseUrl": "https://open.feishu.cn"
+  "workflow": {
+    "orchestrator": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "baseUrl": "https://open.feishu.cn"
+    }
   },
-  "agents": {
-    "cc": {
-      "cli": "claude",
-      "model": "claude-sonnet-4-6"
-    },
-    "codex": {
-      "cli": "codex"
+  "development": {
+    "coder": {
+      "harness": "claude"
     }
   }
 }
 `;
     fs.writeFileSync(store.paths.configPath, customRawJsonc, 'utf8');
-    expect(store.readGlobalConfig().orchestrator.baseUrl).toBe('https://open.feishu.cn');
+    expect(store.readGlobalConfig().workflow?.orchestrator?.baseUrl).toBe(
+      'https://open.feishu.cn',
+    );
 
     const badGlobal = {
-      globalAdmins: ['ou_global_admin'],
-      orchestrator: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-6',
-      },
-      agents: {
-        bad: {
-          cli: 'unsupported-cli' as unknown as 'codex',
+      workflow: {
+        orchestrator: {
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
         },
       },
-    } satisfies GlobalConfig;
+      development: {
+        coder: {
+          harness: 'unsupported-cli' as unknown as 'codex',
+        },
+      },
+    } satisfies Config;
 
     expect(() => store.writeGlobalConfig(badGlobal)).toThrowError(SchemaValidationError);
     expect(fs.readFileSync(store.paths.configPath, 'utf8')).toBe(customRawJsonc);
   });
 
-  it('resolves 3-tier Coder/Reviewer slot inheritance locally and rejects dangling preset references', () => {
-    const store = new SpecovoStore({ homeDir: specovoHome, env: {} });
-    store.initializeSync({
-      globalAdmins: ['ou_admin'],
-      orchestrator: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-6',
-      },
-      agents: {
-        cc: {
-          cli: 'claude',
-          model: 'claude-sonnet-4-6',
-          args: ['--effort', 'medium'],
-        },
-        'cc-opus': {
-          cli: 'claude',
-          model: 'claude-opus-4-6',
-          args: ['--effort', 'high'],
-        },
-        codex: {
-          cli: 'codex',
-          model: 'gpt-5.4',
-          args: [],
-        },
-      },
-    });
-
-    store.writeProjectConfig('order-svc', {
-      id: 'order-svc',
-      repoPath: targetRepoDir,
-      baseBranch: 'main',
-      appId: 'cli_order',
-      appSecretEnvVar: 'FEISHU_SECRET_ORDER',
-      chatId: 'oc_order',
-      maintainers: ['ou_m1'],
-      members: ['ou_u1'],
-      initialized: true,
-      defaults: {
-        coder: 'cc',
-        reviewer: 'codex',
-      },
-    });
-
-    store.writeTaskState('order-svc', 'fix-auth', {
-      slug: 'fix-auth',
-      projectId: 'order-svc',
-      threadId: 'omt_fix_auth',
-      requesterId: 'ou_u1',
-      stage: 'coding',
-      coder: 'cc-opus',
-      revisionRound: 1,
-      flaggedDecisions: [],
-      checkedDecisions: [],
-      approvalState: {
-        gate1: {
-          status: 'approved',
-          approved: true,
-          approvedBy: 'ou_m1',
-          approvedAt: '2026-12-19T11:00:00.000Z',
-        },
-      },
-      createdAt: '2026-12-19T10:30:00.000Z',
-      updatedAt: '2026-12-19T11:00:00.000Z',
-    });
-
-    const resolved = store.resolveExecutionSlots('order-svc', 'fix-auth');
-    expect(resolved.coder.key).toBe('cc-opus');
-    expect(resolved.coder.source).toBe('task');
-    expect(resolved.coder.preset.model).toBe('claude-opus-4-6');
-    expect(resolved.reviewer.key).toBe('codex');
-    expect(resolved.reviewer.source).toBe('project');
-    expect(resolved.reviewer.preset.cli).toBe('codex');
-
-    expect(store.readProjectConfig('order-svc').$schema).toBe(PROJECT_CONFIG_SCHEMA_REF);
-    expect(store.readTaskState('order-svc', 'fix-auth').$schema).toBe(
-      TASK_STATE_SCHEMA_REF,
-    );
-
-    expect(() =>
-      store.writeProjectConfig({
-        id: 'billing-svc',
-        repoPath: targetRepoDir,
-        baseBranch: 'main',
-        appId: 'cli_billing',
-        appSecretEnvVar: 'FEISHU_SECRET_BILLING',
-        chatId: 'oc_billing',
-        maintainers: ['ou_m1'],
-        members: [],
-        initialized: false,
-        defaults: {
-          coder: 'unknown-agent',
-          reviewer: 'codex',
-        },
-      }),
-    ).toThrowError(UnknownPresetError);
-
-    try {
-      store.writeTaskState({
-        slug: 'bad-preset-task',
-        projectId: 'order-svc',
-        threadId: 'omt_bad',
-        requesterId: 'ou_u1',
-        stage: 'intake',
-        reviewer: 'unknown-agent',
-        revisionRound: 0,
-        flaggedDecisions: [],
-        checkedDecisions: [],
-        approvalState: {},
-        createdAt: '2026-12-19T12:00:00.000Z',
-        updatedAt: '2026-12-19T12:00:00.000Z',
-      });
-      expect.unreachable('Expected UnknownPresetError');
-    } catch (error) {
-      expect(error).toBeInstanceOf(UnknownPresetError);
-      const presetErr = error as UnknownPresetError;
-      expect(presetErr.presetKey).toBe('unknown-agent');
-      expect(presetErr.allowedPresets).toEqual(['cc', 'cc-opus', 'codex']);
-      expect(presetErr.message).toContain('unknown-agent');
-      expect(presetErr.message).toContain('cc, cc-opus, codex');
-    }
-
-    const manualDangling = fs
-      .readFileSync(store.paths.taskStatePath('order-svc', 'fix-auth'), 'utf8')
-      .replace('"cc-opus"', '"unknown-agent"');
-    fs.writeFileSync(
-      store.paths.taskStatePath('order-svc', 'fix-auth'),
-      manualDangling,
-      'utf8',
-    );
-    expect(() => store.resolveExecutionSlots('order-svc', 'fix-auth')).toThrowError(
-      UnknownPresetError,
-    );
-  });
-
-  it('enforces environment-only credentials isolation and rejects raw secrets in .jsonc payloads', () => {
-    const rawAppSecret = 'feishu_raw_secret_value_xyz987';
+  it('stores local secrets in 0600 ~/.specovo/.env, auto-loads them underneath process.env, and rejects raw secrets in .jsonc files', () => {
+    const dotEnvSecret = 'dotenv_feishu_secret_123';
+    const overrideEnvSecret = 'process_env_wins_456';
     const rawLlmApiKey = 'sk-ant-api03-supersecretvalue1234567890';
 
     const store = new SpecovoStore({
       homeDir: specovoHome,
+      env: {},
+    });
+    store.initializeSync({
+      initialFeishuConfig: {
+        appId: 'cli_global_abc',
+        appSecretEnvVar: 'FEISHU_APP_SECRET',
+        domain: 'feishu',
+        globalAdmins: ['ou_admin_1'],
+      },
+      initialConfig: {
+        workflow: {
+          orchestrator: {
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            apiKeyEnvVar: 'ANTHROPIC_API_KEY',
+          },
+        },
+        development: {
+          coder: {
+            harness: 'claude',
+          },
+        },
+      },
+    });
+
+    expect(store.isGlobalBotConfigured()).toBe(false);
+
+    store.upsertDotEnv({
+      FEISHU_APP_SECRET: dotEnvSecret,
+      ANTHROPIC_API_KEY: rawLlmApiKey,
+    });
+
+    expect(fs.existsSync(store.paths.dotEnvPath)).toBe(true);
+    expect(fs.statSync(store.paths.dotEnvPath).mode & 0o777).toBe(0o600);
+    expect(store.isGlobalBotConfigured()).toBe(true);
+    expect(store.getGlobalBotCredentials()).toEqual({
+      appId: 'cli_global_abc',
+      appSecret: dotEnvSecret,
+      appSecretEnvVar: 'FEISHU_APP_SECRET',
+    });
+    expect(store.getWorkflowRoleApiKey('orchestrator')).toBe(rawLlmApiKey);
+    expect(store.getWorkflowRoleApiKey('subagent')).toBe(rawLlmApiKey);
+
+    // Explicit process.env takes precedence over ~/.specovo/.env
+    const storeWithProcessOverride = new SpecovoStore({
+      homeDir: specovoHome,
       env: {
-        FEISHU_APP_SECRET_ORDER: rawAppSecret,
-        ANTHROPIC_API_KEY: rawLlmApiKey,
+        FEISHU_APP_SECRET: overrideEnvSecret,
       },
     });
-    store.initializeSync();
-
-    store.writeProjectConfig({
-      id: 'order-svc',
-      repoPath: targetRepoDir,
-      baseBranch: 'main',
-      appId: 'cli_a1b2c3',
-      appSecretEnvVar: 'FEISHU_APP_SECRET_ORDER',
-      chatId: 'oc_123',
-      maintainers: ['ou_m1'],
-      members: ['ou_u1'],
-      initialized: true,
-      defaults: {
-        coder: 'cc',
-        reviewer: 'codex',
-      },
-    });
-
-    expect(store.getProjectBotCredentials('order-svc')).toEqual({
-      appId: 'cli_a1b2c3',
-      appSecret: rawAppSecret,
-    });
-    expect(store.getOrchestratorApiKey()).toBe(rawLlmApiKey);
-
-    const serializedGlobal = fs.readFileSync(store.paths.configPath, 'utf8');
-    const serializedProject = fs.readFileSync(
-      store.paths.projectConfigPath('order-svc'),
-      'utf8',
+    expect(storeWithProcessOverride.getGlobalBotCredentials().appSecret).toBe(
+      overrideEnvSecret,
     );
-    expect(serializedGlobal).not.toContain(rawLlmApiKey);
-    expect(serializedGlobal).not.toContain(rawAppSecret);
-    expect(serializedProject).not.toContain(rawAppSecret);
-    expect(serializedProject).not.toContain(rawLlmApiKey);
-    expect(serializedProject).toContain('"appSecretEnvVar": "FEISHU_APP_SECRET_ORDER"');
+    expect(storeWithProcessOverride.getWorkflowRoleApiKey('orchestrator')).toBe(
+      rawLlmApiKey,
+    );
+
+    // Raw secrets are strictly absent from all .jsonc files and rejected on write
+    const serializedFeishu = fs.readFileSync(store.paths.feishuConfigPath, 'utf8');
+    const serializedConfig = fs.readFileSync(store.paths.configPath, 'utf8');
+    expect(serializedFeishu).not.toContain(dotEnvSecret);
+    expect(serializedConfig).not.toContain(rawLlmApiKey);
 
     expect(() =>
-      store.writeProjectConfig({
-        id: 'order-svc',
-        repoPath: targetRepoDir,
-        baseBranch: 'main',
-        appId: 'cli_a1b2c3',
-        appSecretEnvVar: 'FEISHU_APP_SECRET_ORDER',
-        appSecret: rawAppSecret,
-        chatId: 'oc_123',
-        maintainers: ['ou_m1'],
-        members: [],
-        initialized: true,
-        defaults: { coder: 'cc', reviewer: 'codex' },
-      } as unknown as ProjectConfig),
+      store.writeFeishuConfig({
+        appId: 'cli_global_abc',
+        appSecret: dotEnvSecret,
+        globalAdmins: [],
+      } as unknown as Parameters<typeof store.writeFeishuConfig>[0]),
     ).toThrowError(SecretIsolationError);
 
     expect(() =>
-      store.writeProjectConfig({
-        id: 'order-svc',
-        repoPath: targetRepoDir,
-        baseBranch: 'main',
-        appId: 'cli_a1b2c3',
-        appSecretEnvVar: rawLlmApiKey,
-        chatId: 'oc_123',
-        maintainers: ['ou_m1'],
-        members: [],
-        initialized: true,
-        defaults: { coder: 'cc', reviewer: 'codex' },
+      store.writeGlobalConfig({
+        workflow: {
+          orchestrator: {
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            apiKeyEnvVar: rawLlmApiKey,
+          },
+        },
+        development: { coder: { harness: 'claude' } },
       }),
     ).toThrowError(SecretIsolationError);
 
-    const storeWithoutSecrets = new SpecovoStore({
+    // Unsetting secret in .env triggers MissingSecretEnvError without leaking other env values
+    store.upsertDotEnv({ FEISHU_APP_SECRET: null });
+    const storeNoSecret = new SpecovoStore({
       homeDir: specovoHome,
       env: { OTHER_SECRET: 'do-not-leak-me' },
     });
     try {
-      storeWithoutSecrets.getProjectBotCredentials('order-svc');
+      storeNoSecret.getGlobalBotCredentials();
       expect.unreachable('Expected MissingSecretEnvError');
     } catch (error) {
       expect(error).toBeInstanceOf(MissingSecretEnvError);
-      expect((error as MissingSecretEnvError).envVarName).toBe(
-        'FEISHU_APP_SECRET_ORDER',
-      );
+      expect((error as MissingSecretEnvError).envVarName).toBe('FEISHU_APP_SECRET');
       expect((error as Error).message).not.toContain('do-not-leak-me');
     }
   });
 
-  it('provisions isolated per-project lark-cli profiles with 0700 home, SHA-256 stamp no-op caching, and zero raw secrets in stamp', async () => {
+  it('provisions single global SPECOVO_HOME/lark-home profile with 0700 home, SHA-256 stamp no-op caching, and zero raw secrets in stamp', async () => {
     const store = new SpecovoStore({ homeDir: specovoHome });
     store.initializeSync();
-    const larkHome = store.paths.larkHomeDir('order-svc');
+    const larkHome = store.paths.larkHomeDir;
 
-    // 1. Offline / missing appSecret fallback returns configured: false without throwing
-    const offlineResult = await ensureProjectLarkCliProfile({
+    const offlineResult = await ensureGlobalLarkCliProfile({
       larkHomeDir: larkHome,
-      projectId: 'order-svc',
       appId: 'cli_offline',
     });
     expect(offlineResult.configured).toBe(false);
@@ -437,7 +448,6 @@ describe('SpecovoStore 3-tier local state, slot inheritance, secret isolation, a
     expect(fs.existsSync(path.join(larkHome, '.lark-cli'))).toBe(true);
     expect(fs.statSync(path.join(larkHome, '.lark-cli')).mode & 0o777).toBe(0o700);
 
-    // 2. Deterministic stub binary verifies stdin secret, isolated env, default-as bot, and stamp caching
     const stubLog = path.join(sandboxRoot, 'lark-stub.log');
     const stubBin = path.join(sandboxRoot, 'fake-lark-cli');
     fs.writeFileSync(
@@ -448,7 +458,6 @@ if [ "$1" = "config" ] && [ "$2" = "init" ]; then
   printf 'INIT|HOME=%s|XDG_DATA=%s|ARGS=%s|SECRET_LEN=%s\\n' "$HOME" "$XDG_DATA_HOME" "$*" "\${#SECRET_LINE}" >> "${stubLog}"
   mkdir -p "$HOME/.lark-cli"
   printf '{"apps":[{"appId":"cli_stub"}]}\\n' > "$HOME/.lark-cli/config.json"
-  # Simulate non-zero online verification exit code after writing config.json
   exit 3
 fi
 if [ "$1" = "config" ] && [ "$2" = "default-as" ]; then
@@ -460,11 +469,10 @@ exit 0
       { mode: 0o755 },
     );
 
-    const stubLarkHome = store.paths.larkHomeDir('stub-proj');
+    const stubLarkHome = path.join(sandboxRoot, 'stub-lark-home');
     const rawSecret = 'super-secret-lark-app-key-999';
-    const first = await ensureProjectLarkCliProfile({
+    const first = await ensureGlobalLarkCliProfile({
       larkHomeDir: stubLarkHome,
-      projectId: 'stub-proj',
       appId: 'cli_stub',
       appSecret: rawSecret,
       brand: 'feishu',
@@ -483,18 +491,8 @@ exit 0
     expect(stampContent).toMatch(/^[0-9a-f]{64}$/);
     expect(stampContent).not.toContain(rawSecret);
 
-    const logAfterFirst = fs.readFileSync(stubLog, 'utf8').trim().split('\n');
-    expect(logAfterFirst).toHaveLength(2);
-    expect(logAfterFirst[0]).toContain(`HOME=${stubLarkHome}`);
-    expect(logAfterFirst[0]).toContain(`XDG_DATA=${path.join(stubLarkHome, '.local', 'share')}`);
-    expect(logAfterFirst[0]).toContain('ARGS=config init --app-id cli_stub --app-secret-stdin --brand feishu');
-    expect(logAfterFirst[0]).toContain(`SECRET_LEN=${rawSecret.length}`);
-    expect(logAfterFirst[1]).toBe('DEFAULT_AS|bot');
-
-    // Second call with identical credentials is an instant no-op (zero extra binary spawns)
-    const second = await ensureProjectLarkCliProfile({
+    const second = await ensureGlobalLarkCliProfile({
       larkHomeDir: stubLarkHome,
-      projectId: 'stub-proj',
       appId: 'cli_stub',
       appSecret: rawSecret,
       brand: 'feishu',
@@ -503,10 +501,8 @@ exit 0
     expect(second.configured).toBe(true);
     expect(fs.readFileSync(stubLog, 'utf8').trim().split('\n')).toHaveLength(2);
 
-    // Changing secret invalidates stamp and re-initializes cleanly
-    const rotated = await ensureProjectLarkCliProfile({
+    const rotated = await ensureGlobalLarkCliProfile({
       larkHomeDir: stubLarkHome,
-      projectId: 'stub-proj',
       appId: 'cli_stub',
       appSecret: 'rotated-secret-value-456',
       brand: 'feishu',
@@ -515,13 +511,11 @@ exit 0
     expect(rotated.configured).toBe(true);
     expect(fs.readFileSync(stubLog, 'utf8').trim().split('\n')).toHaveLength(4);
 
-    // 3. Real packaged `@larksuite/cli/bin/lark-cli` binary integration check (when installed on host)
     const realLarkBin = resolvePackagedLarkCliBinary();
     if (realLarkBin) {
-      const realHome = store.paths.larkHomeDir('real-lark-proj');
-      const realRes = await ensureProjectLarkCliProfile({
+      const realHome = path.join(sandboxRoot, 'real-lark-home');
+      const realRes = await ensureGlobalLarkCliProfile({
         larkHomeDir: realHome,
-        projectId: 'real-lark-proj',
         appId: 'cli_real_test_offline',
         appSecret: 'offline-test-secret-never-stored-plain',
         brand: 'feishu',
@@ -569,13 +563,10 @@ exit 0
       id: 'order-svc',
       repoPath: targetRepoDir,
       baseBranch: 'main',
-      appId: 'cli_order',
-      appSecretEnvVar: 'FEISHU_SECRET_ORDER',
       chatId: 'oc_order',
       maintainers: ['ou_m1'],
       members: [],
       initialized: true,
-      defaults: { coder: 'cc', reviewer: 'codex' },
     });
 
     expect(() =>

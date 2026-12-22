@@ -71,28 +71,6 @@ export class SchemaValidationError extends StorageError {
   }
 }
 
-export class UnknownPresetError extends StorageError {
-  public readonly slot: 'coder' | 'reviewer' | 'preset';
-  public readonly presetKey: string;
-  public readonly allowedPresets: readonly string[];
-
-  constructor(
-    slot: 'coder' | 'reviewer' | 'preset',
-    presetKey: string,
-    allowedPresets: readonly string[],
-  ) {
-    const allowedList =
-      allowedPresets.length > 0 ? allowedPresets.join(', ') : '(none registered)';
-    super(
-      `Unknown ${slot} preset "${presetKey}". Allowed presets in config.jsonc agents: [${allowedList}]`,
-      'ERR_SPECOVO_UNKNOWN_PRESET',
-    );
-    this.slot = slot;
-    this.presetKey = presetKey;
-    this.allowedPresets = [...allowedPresets];
-  }
-}
-
 export class SecretIsolationError extends StorageError {
   public readonly fieldPath: string;
 

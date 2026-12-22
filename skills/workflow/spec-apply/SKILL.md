@@ -3,8 +3,9 @@ name: spec-apply
 description: >-
   Orchestrate post-Gate-1 implementation and incremental rework for an approved
   changes/<change-slug>/ package. Orchestrator spawns an async generic Subagent
-  that drives interactive Coder CLI inside task-scoped Herdr via native herdr
-  CLI commands in bash while relaying progress, ask_bot questions, and live
+  that translates effective development.coder settings via coding-harnesses and
+  drives interactive Coder CLI inside task-scoped Herdr via native herdr CLI
+  commands in bash while relaying progress, ask_bot questions, and live
   steer_subagent revisions.
 ---
 
@@ -17,10 +18,10 @@ Deliver an approved `changes/<change-slug>/` package inside the isolated `Code w
 When Maintainer Gate-1 approval (or a rework dispatch from `spec-verify` / Gate-2 `[ Request Changes ]`) wakes `Orchestrator`:
 
 1. **Zero-Code Shortcut Check**: Read `changes/<change-slug>/proposal.md` and check for `tasks.md`. If `tasks.md` is legitimately omitted (zero-code `Global Updates` or `initialize-baseline-spec`), proceed directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
-2. **Spawn Async Generic `Subagent`**: Call `spawn_subagent` (`mode: "async"`, `readOnly: false`, `label: "spec-apply"`) with a concise brief containing:
-   - Absolute paths to `Code worktree`, `Spec worktree` (`OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/`), `SPECOVO_PROOF_ARTIFACTS_DIR`, and `SPECOVO_HOME/skills/cli/`.
-   - The resolved `Herdr` `Coder` CLI launch command from `Active Thread Workspace` (plus exact run-proven `Must Fix` findings or Gate-2 rework feedback if this is an incremental rework round).
-   - Explicit instructions to use `Herdr` (`workflow/herdr/SKILL.md` and `workflow/spec-apply/SKILL.md`), obey all `Subagent` guardrails, and return a concise completion summary once coding finishes.
+2. **Spawn Async Generic `Subagent`**: Call `spawn_subagent` (`mode: "async"`, `readOnly: false`, `label: "spec-apply"`) — passing structured `coderOverride` whenever the user specified a `coder` preference (`harness`, `model`, `thinkingLevel`, `permission`, or `args`) in natural language in the Feishu thread (`User Request > Project config.jsonc > Global config.jsonc`) — with a concise brief containing:
+   - Absolute paths to `Code worktree`, `Spec worktree` (`OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/`), `SPECOVO_PROOF_ARTIFACTS_DIR`, and `SPECOVO_HOME/skills/development/` (`$SPECOVO_SKILLS_DIR`).
+   - Any natural-language user `coder` override (plus exact run-proven `Must Fix` findings or Gate-2 rework feedback if this is an incremental rework round).
+   - Explicit instructions to read `subagent/coding-harnesses/SKILL.md` (plus the matching `references/<harness>.md`), `subagent/herdr/SKILL.md`, and `workflow/spec-apply/SKILL.md`, obey all `Subagent` guardrails, and return a concise completion summary once coding finishes.
 3. **End Turn Immediately**: Reply briefly in 1 to 2 lines and stop calling tools so the thread stays non-blocking while the background `Subagent` runs.
 4. **Live Mid-Run Handling**:
    - **Progress queries**: Answer users immediately from centralized progress state without interrupting the active `Subagent`.
@@ -40,13 +41,14 @@ When running as the background generic `Subagent` spawned by `Orchestrator`:
 
 ## 3. Supervising Interactive `Coder` via Native `herdr` CLI (`bash`)
 
-Read `workflow/herdr/SKILL.md` for exact `herdr` subcommand flags (`HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are pre-bound inside `bash`):
+Read `subagent/coding-harnesses/SKILL.md` (and **only** `references/<harness>.md` for the effective `harness`: `claude`, `codex`, `agy`, or `pi`) plus `subagent/herdr/SKILL.md` (`HERDR_ENV=1`, `HERDR_SOCKET_PATH`, `SPECOVO_PROOF_ARTIFACTS_DIR`, and `SPECOVO_SKILLS_DIR` are pre-bound inside `bash`):
 
 1. **Report Stage Entry**: Call **`report_progress`** (`stage: "coding"`, concise milestone summary).
-2. **Launch & Monitor `Coder` in Task-Scoped `Herdr` (`3-Step Pane -> Start -> Prompt Flow`)**:
-   - **Step A — Ensure an Available Shell Pane**: `herdr agent start` requires an existing available shell pane (`herdr agent list` to check if `coder` is already live during rework; otherwise `herdr workspace create --name coder-ws --cwd "<codeWorktree>" --no-focus` and read `pane_id` from the JSON output).
-   - **Step B — Start `Coder` Agent**: Run the resolved `herdr agent start coder --kind <engine> --pane <pane_id> -- <cliArgs>` command.
-   - **Step C — Deliver Task Prompt & Monitor**: Send the coding brief via `herdr agent prompt coder "<prompt>" --wait --timeout 300000` (instructing `Coder` to read `OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/{proposal.md, specs/**, tasks.md}`, and mounted `skills/cli/` guides — `fix-root-causes-and-clean`, `tdd` strictly for localized bug fixes/tweaks on mature harnesses, `create-verification-skill` / `maintain-verification-skill` when surfaces change — commit cohesive verified checkpoints paired with `tasks.md` `- [x]` updates, list any coding-time defaults under `Implicit Decisions:`, and leave `git status` clean).
+2. **Translate `development.coder` & Launch `Coder` in Task-Scoped `Herdr` (`3-Step Pane -> Start -> Prompt Flow`)**:
+   - Resolve effective `coder` settings from the merged `development.coder` JSON injected in your workspace context, overlaid at highest priority with any natural-language user override passed by `Orchestrator` (appending `args` last so explicit `args` flags override any conflicting translated `model`, `thinkingLevel`, or `permission` flag).
+   - **Step A — Ensure an Available Shell Pane**: `herdr agent start` requires an existing available shell pane (`herdr agent list` to check if `coder` is already live during rework with the same harness; otherwise `herdr workspace create --name coder-ws --cwd "<codeWorktree>" --no-focus` and read `pane_id` from the JSON output).
+   - **Step B — Start `Coder` Agent**: Run `herdr agent start coder --kind <harness> --pane <pane_id> -- <translatedCliArgs...>` translated via `subagent/coding-harnesses/references/<harness>.md` (exposing `$SPECOVO_SKILLS_DIR` = `SPECOVO_HOME/skills/development/`).
+   - **Step C — Deliver Task Prompt & Monitor**: Send the coding brief via `herdr agent prompt coder "<prompt>" --wait --timeout 300000` (instructing `Coder` to read `OVERVIEW.md`, `CONSTITUTION.md`, `changes/<change-slug>/{proposal.md, specs/**, tasks.md}`, and mounted `skills/development/` guides — `fix-root-causes-and-clean`, `tdd` strictly for localized bug fixes/tweaks on mature harnesses, `create-verification-skill` / `maintain-verification-skill` when surfaces change — commit cohesive verified checkpoints paired with `tasks.md` `- [x]` updates, list any coding-time defaults under `Implicit Decisions:`, and leave `git status` clean).
    - Inspect state and output via `herdr agent get coder` and `herdr agent read coder --source recent-unwrapped --lines 160` across `working` / `blocked` / `idle` / `done` transitions, pushing concise silent milestones via **`report_progress`**.
 3. **Relay Out-of-Spec Ambiguities (`ask_bot`)**:
    - When `Coder` blocks on a genuine business ambiguity or undocumented local prerequisite not answered by the active `Spec`, inspect pane output via `herdr` and call **`ask_bot`** with the exact question and concise context.

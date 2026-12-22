@@ -121,17 +121,24 @@ export function assertTargetRepoIsolated(specovoHome: string, repoPath: string):
 
 export interface SpecovoPaths {
   readonly homeDir: string;
+  readonly dotEnvPath: string;
+  readonly authPath: string;
+  readonly feishuConfigPath: string;
   readonly configPath: string;
+  readonly larkHomeDir: string;
   readonly schemasDir: string;
-  readonly skillsDir: string;
-  readonly workflowSkillsDir: string;
-  readonly cliSkillsDir: string;
+  readonly feishuSchemaPath: string;
   readonly configSchemaPath: string;
   readonly projectSchemaPath: string;
   readonly taskSchemaPath: string;
+  readonly skillsDir: string;
+  readonly workflowSkillsDir: string;
+  readonly subagentSkillsDir: string;
+  readonly developmentSkillsDir: string;
   readonly projectsDir: string;
   projectDir(projectId: string): string;
   projectConfigPath(projectId: string): string;
+  projectOverrideConfigPath(projectId: string): string;
   stateDir(projectId: string): string;
   taskStatePath(projectId: string, slug: string): string;
   specRepoDir(projectId: string): string;
@@ -141,7 +148,6 @@ export interface SpecovoPaths {
   codeWorktreeDir(projectId: string, slug: string): string;
   taskArtifactsDir(projectId: string, slug: string): string;
   taskRuntimeDir(projectId: string, slug: string): string;
-  larkHomeDir(projectId: string): string;
   durableDir(projectId: string): string;
 }
 
@@ -153,8 +159,16 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     skillsDir,
     path.join(skillsDir, 'workflow'),
   );
-  const cliSkillsDir = assertPathWithinBoundary(skillsDir, path.join(skillsDir, 'cli'));
+  const subagentSkillsDir = assertPathWithinBoundary(
+    skillsDir,
+    path.join(skillsDir, 'subagent'),
+  );
+  const developmentSkillsDir = assertPathWithinBoundary(
+    skillsDir,
+    path.join(skillsDir, 'development'),
+  );
   const projectsDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'projects'));
+  const larkHomeDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'lark-home'));
 
   const projectDir = (projectId: string): string => {
     const safeId = assertSafeIdentifier(projectId, 'projectId');
@@ -177,17 +191,18 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     );
   };
 
-  const larkHomeDir = (projectId: string): string => {
-    return assertPathWithinBoundary(homeDir, path.join(projectDir(projectId), 'lark-home'));
-  };
-
   return {
     homeDir,
+    dotEnvPath: assertPathWithinBoundary(homeDir, path.join(homeDir, '.env')),
+    authPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'auth.json')),
+    feishuConfigPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'feishu.jsonc')),
     configPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'config.jsonc')),
+    larkHomeDir,
     schemasDir,
-    skillsDir,
-    workflowSkillsDir,
-    cliSkillsDir,
+    feishuSchemaPath: assertPathWithinBoundary(
+      schemasDir,
+      path.join(schemasDir, 'feishu.schema.json'),
+    ),
     configSchemaPath: assertPathWithinBoundary(
       schemasDir,
       path.join(schemasDir, 'config.schema.json'),
@@ -200,12 +215,22 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
       schemasDir,
       path.join(schemasDir, 'task.schema.json'),
     ),
+    skillsDir,
+    workflowSkillsDir,
+    subagentSkillsDir,
+    developmentSkillsDir,
     projectsDir,
     projectDir,
     projectConfigPath(projectId: string): string {
       return assertPathWithinBoundary(
         homeDir,
         path.join(projectDir(projectId), 'project.jsonc'),
+      );
+    },
+    projectOverrideConfigPath(projectId: string): string {
+      return assertPathWithinBoundary(
+        homeDir,
+        path.join(projectDir(projectId), 'config.jsonc'),
       );
     },
     stateDir,
@@ -248,7 +273,6 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
         path.join(taskWorktreeRootDir(projectId, slug), '.runtime'),
       );
     },
-    larkHomeDir,
     durableDir(projectId: string): string {
       return assertPathWithinBoundary(
         homeDir,

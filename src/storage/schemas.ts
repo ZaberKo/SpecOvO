@@ -17,39 +17,23 @@ export const SafeIdentifierSchema = Type.String({
   pattern: SAFE_IDENTIFIER_PATTERN.source,
 });
 
-export const PresetKeySchema = Type.String({
-  minLength: 1,
-  maxLength: 64,
-  pattern: SAFE_IDENTIFIER_PATTERN.source,
-});
-
 export const EnvVarNameSchema = Type.String({
   minLength: 1,
   maxLength: 128,
   pattern: ENV_VAR_NAME_PATTERN.source,
 });
 
-export const CliEngineSchema = Type.Union([
-  Type.Literal('codex'),
-  Type.Literal('claude'),
-  Type.Literal('agy'),
-]);
-export type CliEngine = Static<typeof CliEngineSchema>;
+export const THINKING_LEVEL_VALUES = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
 
-export const CliAgentPresetSchema = Type.Object(
-  {
-    cli: CliEngineSchema,
-    model: Type.Optional(Type.String({ minLength: 1 })),
-    args: Type.Optional(Type.Array(Type.String())),
-    description: Type.Optional(Type.String()),
-    timeoutMs: Type.Optional(Type.Integer({ minimum: 1000 })),
-    envVars: Type.Optional(Type.Array(EnvVarNameSchema)),
-  },
-  { additionalProperties: false },
-);
-export type CliAgentPreset = Static<typeof CliAgentPresetSchema>;
-
-export const OrchestratorThinkingLevelSchema = Type.Union([
+export const ThinkingLevelSchema = Type.Union([
   Type.Literal('off'),
   Type.Literal('minimal'),
   Type.Literal('low'),
@@ -58,64 +42,240 @@ export const OrchestratorThinkingLevelSchema = Type.Union([
   Type.Literal('xhigh'),
   Type.Literal('max'),
 ]);
-export type OrchestratorThinkingLevel = Static<typeof OrchestratorThinkingLevelSchema>;
+export type ThinkingLevel = Static<typeof ThinkingLevelSchema>;
 
-export const OrchestratorParameterValueSchema = Type.Union([
+export const CODING_HARNESS_VALUES = [
+  'claude',
+  'codex',
+  'agy',
+  'pi',
+] as const;
+
+export const CodingHarnessSchema = Type.Union([
+  Type.Literal('claude'),
+  Type.Literal('codex'),
+  Type.Literal('agy'),
+  Type.Literal('pi'),
+]);
+export type CodingHarness = Static<typeof CodingHarnessSchema>;
+
+export const DEVELOPMENT_PERMISSION_VALUES = [
+  'auto',
+  'ask',
+  'bypass',
+] as const;
+
+export const DevelopmentPermissionSchema = Type.Union([
+  Type.Literal('auto'),
+  Type.Literal('ask'),
+  Type.Literal('bypass'),
+]);
+export type DevelopmentPermission = Static<typeof DevelopmentPermissionSchema>;
+
+export const WorkflowParameterValueSchema = Type.Union([
   Type.String(),
   Type.Number(),
   Type.Boolean(),
 ]);
 
-export const OrchestratorConfigSchema = Type.Object(
+export const WorkflowStreamTransportSchema = Type.Union([
+  Type.Literal('sse'),
+  Type.Literal('websocket'),
+  Type.Literal('websocket-cached'),
+  Type.Literal('auto'),
+]);
+export type WorkflowStreamTransport = Static<typeof WorkflowStreamTransportSchema>;
+
+export const WorkflowCacheRetentionSchema = Type.Union([
+  Type.Literal('none'),
+  Type.Literal('short'),
+  Type.Literal('long'),
+]);
+export type WorkflowCacheRetention = Static<typeof WorkflowCacheRetentionSchema>;
+
+export const WorkflowThinkingBudgetsSchema = Type.Object(
   {
-    provider: Type.String({ minLength: 1 }),
-    model: Type.String({ minLength: 1 }),
-    apiKeyEnvVar: Type.Optional(EnvVarNameSchema),
-    baseUrl: Type.Optional(Type.String({ minLength: 1 })),
-    thinkingLevel: Type.Optional(OrchestratorThinkingLevelSchema),
-    maxReworkRounds: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
-    parameters: Type.Optional(
-      Type.Record(Type.String(), OrchestratorParameterValueSchema),
+    minimal: Type.Optional(Type.Integer({ minimum: 0 })),
+    low: Type.Optional(Type.Integer({ minimum: 0 })),
+    medium: Type.Optional(Type.Integer({ minimum: 0 })),
+    high: Type.Optional(Type.Integer({ minimum: 0 })),
+  },
+  { additionalProperties: false },
+);
+export type WorkflowThinkingBudgets = Static<typeof WorkflowThinkingBudgetsSchema>;
+
+export const WorkflowStreamDeferredWindowSchema = Type.Object(
+  {
+    window: Type.Optional(
+      Type.Union([
+        Type.Literal('15m'),
+        Type.Literal('1h'),
+        Type.Literal('24h'),
+      ]),
     ),
   },
   { additionalProperties: false },
 );
-export type OrchestratorConfig = Static<typeof OrchestratorConfigSchema>;
 
-export const GlobalConfigSchema = Type.Object(
+export const WorkflowStreamOptionsSchema = Type.Object(
   {
-    $schema: Type.Optional(Type.String({ minLength: 1 })),
-    globalAdmins: Type.Array(Type.String({ minLength: 1 })),
-    orchestrator: OrchestratorConfigSchema,
-    agents: Type.Record(Type.String(), CliAgentPresetSchema, {
-      propertyNames: PresetKeySchema,
-    }),
-    globalConfigBaseToken: Type.Optional(Type.String({ minLength: 1 })),
-    globalConfigTableId: Type.Optional(Type.String({ minLength: 1 })),
-  },
-  {
-    $id: 'https://specovo.internal/schemas/config.schema.json',
-    title: 'SpecOvO Tier-1 Global Configuration',
-    description: 'Global settings, Orchestrator model configuration, and downstream CLI presets.',
-    additionalProperties: false,
-  },
-);
-export type GlobalConfig = Static<typeof GlobalConfigSchema>;
-
-export const ProjectDefaultsSchema = Type.Object(
-  {
-    coder: PresetKeySchema,
-    reviewer: PresetKeySchema,
+    transport: Type.Optional(WorkflowStreamTransportSchema),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 1 })),
+    websocketConnectTimeoutMs: Type.Optional(Type.Integer({ minimum: 1 })),
+    thinkingBudgets: Type.Optional(WorkflowThinkingBudgetsSchema),
+    maxRetries: Type.Optional(Type.Integer({ minimum: 0 })),
+    maxRetryDelayMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    headers: Type.Optional(Type.Record(Type.String(), Type.String())),
+    metadata: Type.Optional(
+      Type.Record(
+        Type.String(),
+        Type.Union([Type.String(), Type.Number(), Type.Boolean(), Type.Null()]),
+      ),
+    ),
+    cacheRetention: Type.Optional(WorkflowCacheRetentionSchema),
+    deferred: Type.Optional(
+      Type.Union([Type.Boolean(), WorkflowStreamDeferredWindowSchema]),
+    ),
   },
   { additionalProperties: false },
 );
-export type ProjectDefaults = Static<typeof ProjectDefaultsSchema>;
+export type WorkflowStreamOptions = Static<typeof WorkflowStreamOptionsSchema>;
+
+export const WorkflowRetryPolicySchema = Type.Object(
+  {
+    enabled: Type.Optional(Type.Boolean()),
+    maxRetries: Type.Optional(Type.Integer({ minimum: 0 })),
+    baseDelayMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    maxAgentDelayMs: Type.Optional(Type.Integer({ minimum: 0 })),
+  },
+  { additionalProperties: false },
+);
+export type WorkflowRetryPolicy = Static<typeof WorkflowRetryPolicySchema>;
+
+export const WorkflowCompactionPolicyOverrideSchema = Type.Object(
+  {
+    enabled: Type.Optional(Type.Boolean()),
+    reserveTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+    keepRecentTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+    backgroundTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+  },
+  { additionalProperties: false },
+);
+export type WorkflowCompactionPolicyOverride = Static<
+  typeof WorkflowCompactionPolicyOverrideSchema
+>;
+
+export const WorkflowCompactionSettingsSchema = Type.Object(
+  {
+    enabled: Type.Optional(Type.Boolean()),
+    reserveTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+    keepRecentTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+    backgroundTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+    modelOverrides: Type.Optional(
+      Type.Record(Type.String(), WorkflowCompactionPolicyOverrideSchema),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type WorkflowCompactionSettings = Static<typeof WorkflowCompactionSettingsSchema>;
+
+export const WorkflowRoleConfigSchema = Type.Object(
+  {
+    provider: Type.Optional(Type.String({ minLength: 1 })),
+    model: Type.Optional(Type.String({ minLength: 1 })),
+    thinkingLevel: Type.Optional(ThinkingLevelSchema),
+    baseUrl: Type.Optional(Type.String({ minLength: 1 })),
+    apiKeyEnvVar: Type.Optional(EnvVarNameSchema),
+    maxTurns: Type.Optional(Type.Integer({ minimum: 1 })),
+    stream: Type.Optional(WorkflowStreamOptionsSchema),
+    retry: Type.Optional(WorkflowRetryPolicySchema),
+    compaction: Type.Optional(WorkflowCompactionSettingsSchema),
+    parameters: Type.Optional(
+      Type.Record(Type.String(), WorkflowParameterValueSchema),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type WorkflowRoleConfig = Static<typeof WorkflowRoleConfigSchema>;
+
+export const DevelopmentRoleConfigSchema = Type.Object(
+  {
+    harness: Type.Optional(CodingHarnessSchema),
+    model: Type.Optional(Type.String({ minLength: 1 })),
+    thinkingLevel: Type.Optional(ThinkingLevelSchema),
+    permission: Type.Optional(DevelopmentPermissionSchema),
+    args: Type.Optional(Type.Array(Type.String())),
+  },
+  { additionalProperties: false },
+);
+export type DevelopmentRoleConfig = Static<typeof DevelopmentRoleConfigSchema>;
+
+export const WorkflowSectionSchema = Type.Object(
+  {
+    orchestrator: Type.Optional(WorkflowRoleConfigSchema),
+    subagent: Type.Optional(WorkflowRoleConfigSchema),
+  },
+  { additionalProperties: false },
+);
+export type WorkflowSection = Static<typeof WorkflowSectionSchema>;
+
+export const DevelopmentSectionSchema = Type.Object(
+  {
+    coder: Type.Optional(DevelopmentRoleConfigSchema),
+    reviewer: Type.Optional(DevelopmentRoleConfigSchema),
+  },
+  { additionalProperties: false },
+);
+export type DevelopmentSection = Static<typeof DevelopmentSectionSchema>;
+
+/**
+ * 100% schema-identical configuration schema shared by `~/.specovo/config.jsonc`
+ * (global fallback defaults) and `~/.specovo/projects/<id>/config.jsonc`
+ * (per-project optional overrides).
+ */
+export const ConfigSchema = Type.Object(
+  {
+    $schema: Type.Optional(Type.String({ minLength: 1 })),
+    workflow: Type.Optional(WorkflowSectionSchema),
+    development: Type.Optional(DevelopmentSectionSchema),
+  },
+  {
+    $id: 'https://specovo.internal/schemas/config.schema.json',
+    title: 'SpecOvO Symmetric Runtime Configuration',
+    description:
+      'Symmetric workflow (orchestrator, subagent) and development (coder, reviewer) configuration shared identically by ~/.specovo/config.jsonc and ~/.specovo/projects/<id>/config.jsonc.',
+    additionalProperties: false,
+  },
+);
+export type Config = Static<typeof ConfigSchema>;
 
 export const FeishuDomainKindSchema = Type.Union([
   Type.Literal('feishu'),
   Type.Literal('lark'),
 ]);
 export type FeishuDomainKind = Static<typeof FeishuDomainKindSchema>;
+
+export const FeishuConfigSchema = Type.Object(
+  {
+    $schema: Type.Optional(Type.String({ minLength: 1 })),
+    appId: Type.String(),
+    appSecretEnvVar: Type.Optional(EnvVarNameSchema),
+    botOpenId: Type.Optional(Type.String({ minLength: 1 })),
+    domain: Type.Optional(FeishuDomainKindSchema),
+    feishuDomain: Type.Optional(Type.String({ minLength: 1 })),
+    globalAdmins: Type.Array(Type.String({ minLength: 1 })),
+    globalConfigBaseToken: Type.Optional(Type.String({ minLength: 1 })),
+    globalConfigTableId: Type.Optional(Type.String({ minLength: 1 })),
+  },
+  {
+    $id: 'https://specovo.internal/schemas/feishu.schema.json',
+    title: 'SpecOvO Global Feishu Bot Configuration',
+    description:
+      'Single global Feishu Bot connection metadata, Global Machine Admins, and Global Config Base tokens.',
+    additionalProperties: false,
+  },
+);
+export type FeishuConfig = Static<typeof FeishuConfigSchema>;
 
 export const ProjectConfigSchema = Type.Object(
   {
@@ -124,16 +284,10 @@ export const ProjectConfigSchema = Type.Object(
     name: Type.Optional(Type.String({ minLength: 1 })),
     repoPath: Type.String({ minLength: 1 }),
     baseBranch: Type.String({ minLength: 1 }),
-    appId: Type.String({ minLength: 1 }),
-    appSecretEnvVar: EnvVarNameSchema,
-    botOpenId: Type.Optional(Type.String({ minLength: 1 })),
-    domain: Type.Optional(FeishuDomainKindSchema),
-    feishuDomain: Type.Optional(Type.String({ minLength: 1 })),
     chatId: Type.String({ minLength: 1 }),
     maintainers: Type.Array(Type.String({ minLength: 1 })),
     members: Type.Array(Type.String({ minLength: 1 })),
     initialized: Type.Boolean(),
-    defaults: ProjectDefaultsSchema,
     controlBaseToken: Type.Optional(Type.String({ minLength: 1 })),
     changesFlowTableId: Type.Optional(Type.String({ minLength: 1 })),
     projectConfigTableId: Type.Optional(Type.String({ minLength: 1 })),
@@ -141,8 +295,9 @@ export const ProjectConfigSchema = Type.Object(
   },
   {
     $id: 'https://specovo.internal/schemas/project.schema.json',
-    title: 'SpecOvO Tier-2 Project Configuration',
-    description: 'Per-project repository binding, Feishu group roster, Bitable/Docs tokens, and default Coder/Reviewer presets.',
+    title: 'SpecOvO Per-Project Repository & Feishu Group Binding',
+    description:
+      'Decoupled per-project repository path, bound Feishu group chatId, synced group roles, and Bitable/Docs tokens.',
     additionalProperties: false,
   },
 );
@@ -227,8 +382,8 @@ export const TaskStateSchema = Type.Object(
     requesterId: Type.String({ minLength: 1 }),
     requesterName: Type.Optional(Type.String()),
     stage: TaskStageSchema,
-    coder: Type.Optional(PresetKeySchema),
-    reviewer: Type.Optional(PresetKeySchema),
+    coder: Type.Optional(DevelopmentRoleConfigSchema),
+    reviewer: Type.Optional(DevelopmentRoleConfigSchema),
     specBranch: Type.Optional(Type.String({ minLength: 1 })),
     codeBranch: Type.Optional(Type.String({ minLength: 1 })),
     specWorktreePath: Type.Optional(Type.String({ minLength: 1 })),
@@ -258,11 +413,61 @@ export const TaskStateSchema = Type.Object(
   {
     $id: 'https://specovo.internal/schemas/task.schema.json',
     title: 'SpecOvO Tier-3 Task State',
-    description: 'Per-task lifecycle state, branch/worktree bindings, pre-review risk grading, and approval checkpoints.',
+    description:
+      'Per-task lifecycle state, branch/worktree bindings, optional natural-language/table coder & reviewer overrides, pre-review risk grading, and approval checkpoints.',
     additionalProperties: false,
   },
 );
 export type TaskState = Static<typeof TaskStateSchema>;
+
+/**
+ * Verifies that global `~/.specovo/config.jsonc` provides the baseline required
+ * defaults (`workflow.orchestrator.{provider,model}` and `development.coder.harness`),
+ * and ensures that overriding `workflow.subagent.provider` to a different provider
+ * supplies a matching `model`.
+ */
+export function assertGlobalBaselineConfig(config: Config, sourcePath?: string): void {
+  const issues: SchemaValidationIssue[] = [];
+  const orch = config.workflow?.orchestrator;
+  if (!orch?.provider) {
+    issues.push({
+      path: '/workflow/orchestrator/provider',
+      keyword: 'required',
+      message: 'Global config.jsonc requires "workflow.orchestrator.provider"',
+    });
+  }
+  if (!orch?.model) {
+    issues.push({
+      path: '/workflow/orchestrator/model',
+      keyword: 'required',
+      message: 'Global config.jsonc requires "workflow.orchestrator.model"',
+    });
+  }
+  const sub = config.workflow?.subagent;
+  if (
+    sub?.provider !== undefined &&
+    orch?.provider !== undefined &&
+    sub.provider !== orch.provider &&
+    !sub.model
+  ) {
+    issues.push({
+      path: '/workflow/subagent/model',
+      keyword: 'required',
+      message: `Overriding "workflow.subagent.provider" to "${sub.provider}" requires specifying "workflow.subagent.model"`,
+    });
+  }
+  if (!config.development?.coder?.harness) {
+    issues.push({
+      path: '/development/coder/harness',
+      keyword: 'required',
+      message: 'Global config.jsonc requires "development.coder.harness"',
+    });
+  }
+
+  if (issues.length > 0) {
+    throw new SchemaValidationError('Config', issues, sourcePath);
+  }
+}
 
 function formatValidationErrors(
   rawErrors: readonly TLocalizedValidationError[],
@@ -369,21 +574,25 @@ export function buildJsonSchemaDocument(schema: TSchema): Record<string, unknown
 }
 
 export interface EmittedSchemaPaths {
+  readonly feishuSchemaPath: string;
   readonly configSchemaPath: string;
   readonly projectSchemaPath: string;
   readonly taskSchemaPath: string;
 }
 
 export function emitJsonSchemasSync(paths: SpecovoPaths): EmittedSchemaPaths {
-  const configDoc = JSON.stringify(buildJsonSchemaDocument(GlobalConfigSchema), null, 2) + '\n';
+  const feishuDoc = JSON.stringify(buildJsonSchemaDocument(FeishuConfigSchema), null, 2) + '\n';
+  const configDoc = JSON.stringify(buildJsonSchemaDocument(ConfigSchema), null, 2) + '\n';
   const projectDoc = JSON.stringify(buildJsonSchemaDocument(ProjectConfigSchema), null, 2) + '\n';
   const taskDoc = JSON.stringify(buildJsonSchemaDocument(TaskStateSchema), null, 2) + '\n';
 
+  atomicWriteFileSync(paths.feishuSchemaPath, feishuDoc, { mode: 0o644 });
   atomicWriteFileSync(paths.configSchemaPath, configDoc, { mode: 0o644 });
   atomicWriteFileSync(paths.projectSchemaPath, projectDoc, { mode: 0o644 });
   atomicWriteFileSync(paths.taskSchemaPath, taskDoc, { mode: 0o644 });
 
   return {
+    feishuSchemaPath: paths.feishuSchemaPath,
     configSchemaPath: paths.configSchemaPath,
     projectSchemaPath: paths.projectSchemaPath,
     taskSchemaPath: paths.taskSchemaPath,
@@ -391,17 +600,20 @@ export function emitJsonSchemasSync(paths: SpecovoPaths): EmittedSchemaPaths {
 }
 
 export async function emitJsonSchemas(paths: SpecovoPaths): Promise<EmittedSchemaPaths> {
-  const configDoc = JSON.stringify(buildJsonSchemaDocument(GlobalConfigSchema), null, 2) + '\n';
+  const feishuDoc = JSON.stringify(buildJsonSchemaDocument(FeishuConfigSchema), null, 2) + '\n';
+  const configDoc = JSON.stringify(buildJsonSchemaDocument(ConfigSchema), null, 2) + '\n';
   const projectDoc = JSON.stringify(buildJsonSchemaDocument(ProjectConfigSchema), null, 2) + '\n';
   const taskDoc = JSON.stringify(buildJsonSchemaDocument(TaskStateSchema), null, 2) + '\n';
 
   await Promise.all([
+    atomicWriteFile(paths.feishuSchemaPath, feishuDoc, { mode: 0o644 }),
     atomicWriteFile(paths.configSchemaPath, configDoc, { mode: 0o644 }),
     atomicWriteFile(paths.projectSchemaPath, projectDoc, { mode: 0o644 }),
     atomicWriteFile(paths.taskSchemaPath, taskDoc, { mode: 0o644 }),
   ]);
 
   return {
+    feishuSchemaPath: paths.feishuSchemaPath,
     configSchemaPath: paths.configSchemaPath,
     projectSchemaPath: paths.projectSchemaPath,
     taskSchemaPath: paths.taskSchemaPath,

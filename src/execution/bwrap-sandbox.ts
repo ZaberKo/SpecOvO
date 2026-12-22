@@ -50,10 +50,10 @@ async function resolvePackagedLarkCliBinDir(): Promise<string | undefined> {
   }
 }
 
-function resolveShortTaskLarkHomeDir(projectLarkHome: string): string {
+function resolveShortGlobalLarkHomeDir(globalLarkHome: string): string {
   const digest = crypto
     .createHash('sha256')
-    .update(path.resolve(projectLarkHome))
+    .update(path.resolve(globalLarkHome))
     .digest('hex')
     .slice(0, 12);
   return path.posix.join('/tmp', `spv-home-${digest}`);
@@ -447,24 +447,27 @@ export class BwrapSandbox {
 
     // Mask any unrelated project directories outside SPECOVO_HOME and remount them read-only
     // so reads see an empty directory (`ENOENT`) and writes fail immediately with `EROFS`,
-    // while also collecting all configured secret env-var names across every registered project.
+    // while also collecting configured Feishu secret env-var names.
     const discoveredSiblingProjectRepos: string[] = [];
-    const discoveredSecretEnvVars = new Set<string>();
+    const discoveredSecretEnvVars = new Set<string>(['FEISHU_APP_SECRET']);
     if (project.appSecretEnvVar) {
       discoveredSecretEnvVars.add(project.appSecretEnvVar);
     }
     try {
+      if (manager.store.hasFeishuConfig()) {
+        const feishuCfg = manager.store.readFeishuConfig();
+        if (feishuCfg.appSecretEnvVar) {
+          discoveredSecretEnvVars.add(feishuCfg.appSecretEnvVar);
+        }
+      }
       for (const otherId of manager.store.listProjectIds()) {
         const otherCfg = manager.store.readProjectConfig(otherId);
-        if (otherCfg.appSecretEnvVar) {
-          discoveredSecretEnvVars.add(otherCfg.appSecretEnvVar);
-        }
         if (otherId !== project.id) {
           discoveredSiblingProjectRepos.push(otherCfg.repoPath);
         }
       }
     } catch {
-      // Optional store auto-discovery when SPECOVO_HOME has initialized project configs.
+      // Optional store auto-discovery when SPECOVO_HOME has initialized configs.
     }
 
     const combinedMaskedPaths = new Set<string>([
@@ -486,26 +489,34 @@ export class BwrapSandbox {
       appendMount(mounts, args, { kind: 'remount-ro', dest: resolvedMask });
     }
 
-    // Mask entire SPECOVO_HOME (`config.jsonc`, `projects/*/state/`, `durable/`, other projects' `lark-home/`, sibling worktrees).
+    // Mask entire SPECOVO_HOME (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`,
+    // `projects/*/config.jsonc`, `projects/*/project.jsonc`, `projects/*/state/`, `durable/`,
+    // `lark-home/`, and sibling worktrees).
     appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
 
     // Fail-closed default: untrusted callers without explicit `callerRole` run with the strictest
-    // external CLI ceiling (`subagent_cli`).
+    // external harness ceiling (`subagent_cli`).
     const callerRole: SandboxCallerRole = options.callerRole ?? 'subagent_cli';
     const isInternalAgent = callerRole === 'orchestrator' || callerRole === 'subagent_internal';
 
     // Expose actor-scoped platform skills strictly read-only:
-    // - Internal `pi-durable` agents (`orchestrator` | `subagent_internal`) see full `SPECOVO_HOME/skills`
-    //   across all stages (including `skills/workflow/` such as `herdr` and `lark-*`).
-    // - External CLIs (`subagent_cli`) see ONLY `SPECOVO_HOME/skills/cli` and never `skills/workflow/`.
-    const skillsMountPath = isInternalAgent
-      ? manager.paths.skillsDir
-      : manager.paths.cliSkillsDir;
-    appendMount(mounts, args, {
-      kind: 'ro-bind-try',
-      src: skillsMountPath,
-      dest: skillsMountPath,
-    });
+    // - `orchestrator`: mounts ONLY `SPECOVO_HOME/skills/workflow`
+    // - `subagent_internal`: mounts `SPECOVO_HOME/skills/workflow` + `SPECOVO_HOME/skills/subagent`
+    // - `subagent_cli` (Herdr / external harnesses): mounts ONLY `SPECOVO_HOME/skills/development`
+    const mountedSkillDirs: string[] =
+      callerRole === 'orchestrator'
+        ? [manager.paths.workflowSkillsDir]
+        : callerRole === 'subagent_internal'
+          ? [manager.paths.workflowSkillsDir, manager.paths.subagentSkillsDir]
+          : [manager.paths.developmentSkillsDir];
+
+    for (const skillMountPath of mountedSkillDirs) {
+      appendMount(mounts, args, {
+        kind: 'ro-bind-try',
+        src: skillMountPath,
+        dest: skillMountPath,
+      });
+    }
 
     // Always mask the host user's personal `~/.lark-cli` and `~/.local/share/lark-cli` whenever those
     // directories exist on the host so personal host `lark-cli` sessions never leak into any sandbox.
@@ -526,35 +537,35 @@ export class BwrapSandbox {
       appendMount(mounts, args, { kind: 'remount-ro', dest: hostLarkDataDir });
     }
 
-    // Mount the per-project isolated `lark-cli` profile read-write (for refreshed `tenant_access_token`
-    // caching) strictly for internal `pi-durable` agents (`orchestrator` | `subagent_internal`).
+    // Mount the single global isolated `lark-cli` profile (`SPECOVO_HOME/lark-home`) read-write
+    // (for refreshed `tenant_access_token` caching) strictly for internal `pi-durable` agents.
     let syntheticLarkHome: string | undefined;
     if (isInternalAgent) {
-      const projectLarkHome = path.join(manager.paths.projectDir(project.id), 'lark-home');
-      const projectLarkCliDir = path.join(projectLarkHome, '.lark-cli');
-      const projectLarkDataDir = path.join(projectLarkHome, '.local', 'share', 'lark-cli');
-      const [hasProjectLarkCliDir, hasProjectLarkDataDir] = await Promise.all([
-        pathExists(projectLarkCliDir),
-        pathExists(projectLarkDataDir),
+      const globalLarkHome = manager.paths.larkHomeDir;
+      const globalLarkCliDir = path.join(globalLarkHome, '.lark-cli');
+      const globalLarkDataDir = path.join(globalLarkHome, '.local', 'share', 'lark-cli');
+      const [hasGlobalLarkCliDir, hasGlobalLarkDataDir] = await Promise.all([
+        pathExists(globalLarkCliDir),
+        pathExists(globalLarkDataDir),
       ]);
 
-      if (hasProjectLarkCliDir || hasProjectLarkDataDir) {
+      if (hasGlobalLarkCliDir || hasGlobalLarkDataDir) {
         const canBindDirectlyOntoHostHome =
-          (!hasProjectLarkCliDir || hasHostLarkCliDir) &&
-          (!hasProjectLarkDataDir || hasHostLarkDataDir);
+          (!hasGlobalLarkCliDir || hasHostLarkCliDir) &&
+          (!hasGlobalLarkDataDir || hasHostLarkDataDir);
 
         if (canBindDirectlyOntoHostHome) {
-          if (hasProjectLarkCliDir) {
+          if (hasGlobalLarkCliDir) {
             appendMount(mounts, args, {
               kind: 'bind',
-              src: projectLarkCliDir,
+              src: globalLarkCliDir,
               dest: hostLarkCliDir,
             });
           }
-          if (hasProjectLarkDataDir) {
+          if (hasGlobalLarkDataDir) {
             appendMount(mounts, args, {
               kind: 'bind',
-              src: projectLarkDataDir,
+              src: globalLarkDataDir,
               dest: hostLarkDataDir,
             });
           }
@@ -562,18 +573,18 @@ export class BwrapSandbox {
           // Under `--ro-bind / /`, `bwrap` cannot mkdir new mountpoints directly in read-only `$HOME`
           // when the host has no `~/.lark-cli` or `~/.local/share/lark-cli`. Bind them into a
           // deterministic synthetic HOME beneath writable `/tmp` and preserve Git config read-only.
-          syntheticLarkHome = resolveShortTaskLarkHomeDir(projectLarkHome);
-          if (hasProjectLarkCliDir) {
+          syntheticLarkHome = resolveShortGlobalLarkHomeDir(globalLarkHome);
+          if (hasGlobalLarkCliDir) {
             appendMount(mounts, args, {
               kind: 'bind',
-              src: projectLarkCliDir,
+              src: globalLarkCliDir,
               dest: path.posix.join(syntheticLarkHome, '.lark-cli'),
             });
           }
-          if (hasProjectLarkDataDir) {
+          if (hasGlobalLarkDataDir) {
             appendMount(mounts, args, {
               kind: 'bind',
-              src: projectLarkDataDir,
+              src: globalLarkDataDir,
               dest: path.posix.join(syntheticLarkHome, '.local', 'share', 'lark-cli'),
             });
           }
@@ -696,7 +707,7 @@ export class BwrapSandbox {
       specWorktreePath,
       targetCodeRepoPath,
       specRepoPath,
-      skillsMountPath,
+      ...mountedSkillDirs,
       '/tmp',
     ];
     if (codeWorktreePath) {
@@ -722,6 +733,13 @@ export class BwrapSandbox {
       blockedEnvVars: discoveredSecretEnvVars,
       extraEnv: options.extraEnv,
     });
+
+    if (callerRole !== 'orchestrator' && options.extraEnv?.SPECOVO_SKILLS_DIR === undefined) {
+      env.SPECOVO_SKILLS_DIR = manager.paths.developmentSkillsDir;
+    }
+    if (taskArtifactsPath && options.extraEnv?.SPECOVO_PROOF_ARTIFACTS_DIR === undefined) {
+      env.SPECOVO_PROOF_ARTIFACTS_DIR = taskArtifactsPath;
+    }
 
     if (isInternalAgent) {
       if (syntheticLarkHome) {

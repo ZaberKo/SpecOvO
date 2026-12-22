@@ -18,7 +18,23 @@ export const WORKFLOW_SKILL_NAMES = [
   'spec-sync',
 ] as const;
 
-export const CLI_SKILL_NAMES = [
+export const SUBAGENT_SUPERVISION_WORKFLOW_SKILL_NAMES = [
+  'spec-apply',
+  'spec-verify',
+] as const;
+
+export const SUBAGENT_SKILL_NAMES = [
+  'coding-harnesses',
+] as const;
+
+export const CODING_HARNESS_REFERENCE_NAMES = [
+  'claude',
+  'codex',
+  'agy',
+  'pi',
+] as const;
+
+export const DEVELOPMENT_SKILL_NAMES = [
   'live-verify',
   'create-verification-skill',
   'maintain-verification-skill',
@@ -28,9 +44,9 @@ export const CLI_SKILL_NAMES = [
   'fix-root-causes-and-clean',
 ] as const;
 
-export const CURATED_SKILL_NAMES = CLI_SKILL_NAMES;
+export const CURATED_SKILL_NAMES = DEVELOPMENT_SKILL_NAMES;
 
-export const OFFICIAL_HERDR_WORKFLOW_SKILL_NAME = 'herdr' as const;
+export const OFFICIAL_HERDR_SKILL_NAME = 'herdr' as const;
 
 export const OFFICIAL_LARK_WORKFLOW_SKILL_NAMES = [
   'lark-shared',
@@ -43,17 +59,30 @@ export const OFFICIAL_LARK_WORKFLOW_SKILL_NAMES = [
   'lark-sheets',
 ] as const;
 
+export const ORCHESTRATOR_VISIBLE_SKILL_NAMES = [
+  ...WORKFLOW_SKILL_NAMES,
+  ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
+] as const;
+
+export const SUBAGENT_VISIBLE_SKILL_NAMES = [
+  ...SUBAGENT_SUPERVISION_WORKFLOW_SKILL_NAMES,
+  ...SUBAGENT_SKILL_NAMES,
+  OFFICIAL_HERDR_SKILL_NAME,
+  ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
+] as const;
+
 export type WorkflowSkillName = (typeof WORKFLOW_SKILL_NAMES)[number];
-export type CliSkillName = (typeof CLI_SKILL_NAMES)[number];
-export type CuratedSkillName = CliSkillName;
-export type OfficialHerdrSkillName = typeof OFFICIAL_HERDR_WORKFLOW_SKILL_NAME;
+export type SubagentSkillName = (typeof SUBAGENT_SKILL_NAMES)[number];
+export type CodingHarnessReferenceName = (typeof CODING_HARNESS_REFERENCE_NAMES)[number];
+export type DevelopmentSkillName = (typeof DEVELOPMENT_SKILL_NAMES)[number];
+export type CuratedSkillName = DevelopmentSkillName;
+export type OfficialHerdrSkillName = typeof OFFICIAL_HERDR_SKILL_NAME;
 export type OfficialLarkSkillName = (typeof OFFICIAL_LARK_WORKFLOW_SKILL_NAMES)[number];
-export type OfficialWorkflowSkillName = OfficialHerdrSkillName | OfficialLarkSkillName;
-export type PlatformSkillNamespace = 'workflow' | 'cli';
+export type PlatformSkillNamespace = 'workflow' | 'subagent' | 'development';
 
 export interface PlatformSkillDescriptor {
   readonly namespace: PlatformSkillNamespace;
-  readonly name: WorkflowSkillName | CliSkillName;
+  readonly name: WorkflowSkillName | SubagentSkillName | DevelopmentSkillName;
   readonly key: `${PlatformSkillNamespace}/${string}`;
 }
 
@@ -63,10 +92,15 @@ export const ALL_PLATFORM_SKILLS: readonly PlatformSkillDescriptor[] = [
     name,
     key: `workflow/${name}` as const,
   })),
-  ...CLI_SKILL_NAMES.map((name) => ({
-    namespace: 'cli' as const,
+  ...SUBAGENT_SKILL_NAMES.map((name) => ({
+    namespace: 'subagent' as const,
     name,
-    key: `cli/${name}` as const,
+    key: `subagent/${name}` as const,
+  })),
+  ...DEVELOPMENT_SKILL_NAMES.map((name) => ({
+    namespace: 'development' as const,
+    name,
+    key: `development/${name}` as const,
   })),
 ];
 
@@ -99,6 +133,27 @@ function readBundledSkillMarkdownOptional(
     return undefined;
   }
   return fs.readFileSync(sourcePath, 'utf8');
+}
+
+function readBundledSkillReferences(
+  namespace: PlatformSkillNamespace,
+  skillName: string,
+): ReadonlyMap<string, string> {
+  const safeName = assertSafeIdentifier(skillName, 'skillName');
+  const refsDir = path.join(BUNDLED_SKILLS_ROOT, namespace, safeName, 'references');
+  const refs = new Map<string, string>();
+  if (!fs.existsSync(refsDir)) {
+    return refs;
+  }
+  for (const entry of fs.readdirSync(refsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.md')) {
+      continue;
+    }
+    const base = entry.name.slice(0, -'.md'.length);
+    assertSafeIdentifier(base, 'referenceName');
+    refs.set(entry.name, fs.readFileSync(path.join(refsDir, entry.name), 'utf8'));
+  }
+  return refs;
 }
 
 function loadBundledSkillMarkdown(namespace: PlatformSkillNamespace, skillName: string): string {
@@ -136,15 +191,18 @@ export const WORKFLOW_SKILLS: Readonly<Record<WorkflowSkillName, string>> = crea
   WORKFLOW_SKILL_NAMES,
 );
 
-export const CLI_SKILLS: Readonly<Record<CliSkillName, string>> = createLazySkillRecord(
-  'cli',
-  CLI_SKILL_NAMES,
+export const SUBAGENT_SKILLS: Readonly<Record<SubagentSkillName, string>> = createLazySkillRecord(
+  'subagent',
+  SUBAGENT_SKILL_NAMES,
 );
 
-export const CURATED_SKILLS: Readonly<Record<CuratedSkillName, string>> = CLI_SKILLS;
+export const DEVELOPMENT_SKILLS: Readonly<Record<DevelopmentSkillName, string>> =
+  createLazySkillRecord('development', DEVELOPMENT_SKILL_NAMES);
+
+export const CURATED_SKILLS: Readonly<Record<CuratedSkillName, string>> = DEVELOPMENT_SKILLS;
 
 export type PlatformSkillPathsInput = Pick<SpecovoPaths, 'homeDir' | 'skillsDir'> &
-  Partial<Pick<SpecovoPaths, 'workflowSkillsDir' | 'cliSkillsDir'>>;
+  Partial<Pick<SpecovoPaths, 'workflowSkillsDir' | 'subagentSkillsDir' | 'developmentSkillsDir'>>;
 
 export interface EmitCuratedSkillsOptions {
   /** Override `herdr` binary path (`null` disables official `herdr` skill extraction). */
@@ -159,60 +217,90 @@ function normalizePlatformSkillDirs(paths: PlatformSkillPathsInput): {
   readonly homeDir: string;
   readonly rootSkillsDir: string;
   readonly workflowSkillsDir: string;
-  readonly cliSkillsDir: string;
+  readonly subagentSkillsDir: string;
+  readonly developmentSkillsDir: string;
 } {
   const homeDir = path.resolve(paths.homeDir);
   const rawSkills = assertPathWithinBoundary(homeDir, paths.skillsDir);
   const baseName = path.basename(rawSkills);
   const parentName = path.basename(path.dirname(rawSkills));
   const rootSkillsDir =
-    (baseName === 'cli' || baseName === 'workflow') && parentName === 'skills'
+    (baseName === 'development' || baseName === 'subagent' || baseName === 'workflow') &&
+    parentName === 'skills'
       ? assertPathWithinBoundary(homeDir, path.dirname(rawSkills))
       : rawSkills;
   const workflowSkillsDir = assertPathWithinBoundary(
     rootSkillsDir,
     paths.workflowSkillsDir ?? path.join(rootSkillsDir, 'workflow'),
   );
-  const cliSkillsDir = assertPathWithinBoundary(
+  const subagentSkillsDir = assertPathWithinBoundary(
     rootSkillsDir,
-    paths.cliSkillsDir ?? path.join(rootSkillsDir, 'cli'),
+    paths.subagentSkillsDir ?? path.join(rootSkillsDir, 'subagent'),
   );
-  return { homeDir, rootSkillsDir, workflowSkillsDir, cliSkillsDir };
+  const developmentSkillsDir = assertPathWithinBoundary(
+    rootSkillsDir,
+    paths.developmentSkillsDir ?? path.join(rootSkillsDir, 'development'),
+  );
+  return {
+    homeDir,
+    rootSkillsDir,
+    workflowSkillsDir,
+    subagentSkillsDir,
+    developmentSkillsDir,
+  };
 }
 
 export function resolveWorkflowSkillFilePath(
   paths: PlatformSkillPathsInput,
-  skillName: WorkflowSkillName | OfficialWorkflowSkillName,
+  skillName: WorkflowSkillName | OfficialLarkSkillName,
 ): string {
   assertSafeIdentifier(skillName, 'skillName');
   const { homeDir, workflowSkillsDir } = normalizePlatformSkillDirs(paths);
   return assertPathWithinBoundary(homeDir, path.join(workflowSkillsDir, skillName, 'SKILL.md'));
 }
 
-export function resolveCliSkillFilePath(
+export function resolveSubagentSkillFilePath(
   paths: PlatformSkillPathsInput,
-  skillName: CliSkillName,
+  skillName: SubagentSkillName | OfficialHerdrSkillName,
 ): string {
   assertSafeIdentifier(skillName, 'skillName');
-  const { homeDir, cliSkillsDir } = normalizePlatformSkillDirs(paths);
-  return assertPathWithinBoundary(homeDir, path.join(cliSkillsDir, skillName, 'SKILL.md'));
+  const { homeDir, subagentSkillsDir } = normalizePlatformSkillDirs(paths);
+  return assertPathWithinBoundary(homeDir, path.join(subagentSkillsDir, skillName, 'SKILL.md'));
+}
+
+export function resolveDevelopmentSkillFilePath(
+  paths: PlatformSkillPathsInput,
+  skillName: DevelopmentSkillName,
+): string {
+  assertSafeIdentifier(skillName, 'skillName');
+  const { homeDir, developmentSkillsDir } = normalizePlatformSkillDirs(paths);
+  return assertPathWithinBoundary(homeDir, path.join(developmentSkillsDir, skillName, 'SKILL.md'));
 }
 
 export function resolvePlatformSkillFilePath(
   paths: PlatformSkillPathsInput,
   namespace: PlatformSkillNamespace,
-  skillName: WorkflowSkillName | OfficialWorkflowSkillName | CliSkillName,
+  skillName:
+    | WorkflowSkillName
+    | OfficialLarkSkillName
+    | SubagentSkillName
+    | OfficialHerdrSkillName
+    | DevelopmentSkillName,
 ): string {
-  return namespace === 'workflow'
-    ? resolveWorkflowSkillFilePath(paths, skillName as WorkflowSkillName | OfficialWorkflowSkillName)
-    : resolveCliSkillFilePath(paths, skillName as CliSkillName);
+  if (namespace === 'workflow') {
+    return resolveWorkflowSkillFilePath(paths, skillName as WorkflowSkillName | OfficialLarkSkillName);
+  }
+  if (namespace === 'subagent') {
+    return resolveSubagentSkillFilePath(paths, skillName as SubagentSkillName | OfficialHerdrSkillName);
+  }
+  return resolveDevelopmentSkillFilePath(paths, skillName as DevelopmentSkillName);
 }
 
 export function resolveCuratedSkillFilePath(
   paths: PlatformSkillPathsInput,
   skillName: CuratedSkillName,
 ): string {
-  return resolveCliSkillFilePath(paths, skillName);
+  return resolveDevelopmentSkillFilePath(paths, skillName);
 }
 
 /**
@@ -243,7 +331,6 @@ export function stripLeadingFrontmatterPreamble(markdown: string): string {
     return normalized;
   }
 
-  // Ensure a matching closing `---` fence exists before stripping preamble lines.
   let hasClosingFence = false;
   for (let j = openIndex + 1; j < lines.length; j += 1) {
     if (lines[j]!.trim() === '---') {
@@ -563,16 +650,18 @@ function stageOfficialBinarySkillsSync(
 
   const { homeDir, workflowSkillsDir } = normalizePlatformSkillDirs(paths);
 
+  // `herdr --skill` stages into `SPECOVO_HOME/skills/subagent/herdr/SKILL.md` (hidden from Orchestrator).
   const herdrBinary = resolveHerdrBinary(options.herdrBinary);
   if (herdrBinary) {
     const herdrMd = extractHerdrSkillCached(herdrBinary);
     if (herdrMd !== undefined) {
-      const targetPath = resolveWorkflowSkillFilePath(paths, OFFICIAL_HERDR_WORKFLOW_SKILL_NAME);
+      const targetPath = resolveSubagentSkillFilePath(paths, OFFICIAL_HERDR_SKILL_NAME);
       fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o700 });
       atomicWriteFileSync(targetPath, herdrMd, { mode: 0o644 });
     }
   }
 
+  // Curated 8 `lark-*` skills stage into `SPECOVO_HOME/skills/workflow/lark-*/`.
   const larkCliBinary =
     options.larkCliBinary === null
       ? undefined
@@ -604,77 +693,93 @@ function stageOfficialBinarySkillsSync(
   }
 }
 
+function stageBundledSkillsSync(paths: PlatformSkillPathsInput): void {
+  for (const skillName of WORKFLOW_SKILL_NAMES) {
+    const content = readBundledSkillMarkdownOptional('workflow', skillName);
+    if (content === undefined) {
+      continue;
+    }
+    const filePath = resolveWorkflowSkillFilePath(paths, skillName);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(filePath, content, { mode: 0o644 });
+  }
+
+  for (const skillName of SUBAGENT_SKILL_NAMES) {
+    const content = readBundledSkillMarkdownOptional('subagent', skillName);
+    if (content === undefined) {
+      continue;
+    }
+    const filePath = resolveSubagentSkillFilePath(paths, skillName);
+    const skillDir = path.dirname(filePath);
+    fs.mkdirSync(skillDir, { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(filePath, content, { mode: 0o644 });
+
+    const refs = readBundledSkillReferences('subagent', skillName);
+    if (refs.size > 0) {
+      const refsDir = assertPathWithinBoundary(skillDir, path.join(skillDir, 'references'));
+      fs.mkdirSync(refsDir, { recursive: true, mode: 0o700 });
+      for (const [fileName, refContent] of refs) {
+        const refPath = assertPathWithinBoundary(refsDir, path.join(refsDir, fileName));
+        atomicWriteFileSync(refPath, refContent, { mode: 0o644 });
+      }
+    }
+  }
+
+  for (const skillName of DEVELOPMENT_SKILL_NAMES) {
+    const content = readBundledSkillMarkdownOptional('development', skillName);
+    if (content === undefined) {
+      continue;
+    }
+    const filePath = resolveDevelopmentSkillFilePath(paths, skillName);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(filePath, content, { mode: 0o644 });
+  }
+}
+
 /**
- * Synchronously stages all bundled pure-Markdown platform skills under
- * `SPECOVO_HOME/skills/workflow/<name>/SKILL.md` (6 `spec-*` workflow skills) and
- * `SPECOVO_HOME/skills/cli/<name>/SKILL.md` (7 external `Coder`/`Reviewer` CLI skills),
- * plus official `herdr` and 8 curated `lark-cli` workflow skills when binaries are present.
+ * Synchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
+ * 1. `skills/workflow/`: 6 `spec-*` workflow skills + 8 curated `lark-*` skills
+ * 2. `skills/subagent/`: `coding-harnesses` (+ `references/{claude,codex,agy,pi}.md`) + official `herdr`
+ * 3. `skills/development/`: 7 external `Coder`/`Reviewer` engineering & verification skills
  */
 export function emitCuratedSkillsSync(
   paths: PlatformSkillPathsInput,
   options: EmitCuratedSkillsOptions = {},
 ): void {
-  const { rootSkillsDir, workflowSkillsDir, cliSkillsDir } = normalizePlatformSkillDirs(paths);
+  const {
+    rootSkillsDir,
+    workflowSkillsDir,
+    subagentSkillsDir,
+    developmentSkillsDir,
+  } = normalizePlatformSkillDirs(paths);
   fs.mkdirSync(rootSkillsDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(workflowSkillsDir, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(cliSkillsDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(subagentSkillsDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(developmentSkillsDir, { recursive: true, mode: 0o700 });
 
-  for (const skillName of WORKFLOW_SKILL_NAMES) {
-    const content = readBundledSkillMarkdownOptional('workflow', skillName);
-    if (content === undefined) {
-      continue;
-    }
-    const filePath = resolveWorkflowSkillFilePath(paths, skillName);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(filePath, content, { mode: 0o644 });
-  }
-
-  for (const skillName of CLI_SKILL_NAMES) {
-    const content = readBundledSkillMarkdownOptional('cli', skillName);
-    if (content === undefined) {
-      continue;
-    }
-    const filePath = resolveCliSkillFilePath(paths, skillName);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(filePath, content, { mode: 0o644 });
-  }
-
+  stageBundledSkillsSync(paths);
   stageOfficialBinarySkillsSync(paths, options);
 }
 
 /**
- * Asynchronously stages all bundled pure-Markdown platform skills under
- * `SPECOVO_HOME/skills/workflow/<name>/SKILL.md` and `SPECOVO_HOME/skills/cli/<name>/SKILL.md`,
- * plus official `herdr` and 8 curated `lark-cli` workflow skills when binaries are present.
+ * Asynchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
+ * `skills/workflow/`, `skills/subagent/`, and `skills/development/`.
  */
 export async function emitCuratedSkills(
   paths: PlatformSkillPathsInput,
   options: EmitCuratedSkillsOptions = {},
 ): Promise<void> {
-  const { rootSkillsDir, workflowSkillsDir, cliSkillsDir } = normalizePlatformSkillDirs(paths);
+  const {
+    rootSkillsDir,
+    workflowSkillsDir,
+    subagentSkillsDir,
+    developmentSkillsDir,
+  } = normalizePlatformSkillDirs(paths);
   await fsp.mkdir(rootSkillsDir, { recursive: true, mode: 0o700 });
   await fsp.mkdir(workflowSkillsDir, { recursive: true, mode: 0o700 });
-  await fsp.mkdir(cliSkillsDir, { recursive: true, mode: 0o700 });
+  await fsp.mkdir(subagentSkillsDir, { recursive: true, mode: 0o700 });
+  await fsp.mkdir(developmentSkillsDir, { recursive: true, mode: 0o700 });
 
-  for (const skillName of WORKFLOW_SKILL_NAMES) {
-    const content = readBundledSkillMarkdownOptional('workflow', skillName);
-    if (content === undefined) {
-      continue;
-    }
-    const filePath = resolveWorkflowSkillFilePath(paths, skillName);
-    await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(filePath, content, { mode: 0o644 });
-  }
-
-  for (const skillName of CLI_SKILL_NAMES) {
-    const content = readBundledSkillMarkdownOptional('cli', skillName);
-    if (content === undefined) {
-      continue;
-    }
-    const filePath = resolveCliSkillFilePath(paths, skillName);
-    await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(filePath, content, { mode: 0o644 });
-  }
-
+  stageBundledSkillsSync(paths);
   stageOfficialBinarySkillsSync(paths, options);
 }
