@@ -63,11 +63,12 @@ import {
   type RevisionDeltaEntry,
   type SinglePageReviewDocInput,
 } from '../feishu/docs/index.js';
-import type {
-  FeishuCardActionResponse,
-  FeishuCardActionTriggerEvent,
-  FeishuSdkClient,
-  GateKind,
+import {
+  resolveFeishuWebOrigin,
+  type FeishuCardActionResponse,
+  type FeishuCardActionTriggerEvent,
+  type FeishuSdkClient,
+  type GateKind,
 } from '../feishu/types.js';
 import {
   assertSafeIdentifier,
@@ -273,13 +274,13 @@ export class GateWorkflowEngine {
     let mirror = this.mirrors.get(projectId);
     if (!mirror) {
       const project = this.store.readProjectConfig(projectId);
+      const effectiveOrigin =
+        this.options.cloudDocsDomainOrigin ?? resolveFeishuWebOrigin(project);
       mirror = new SpecCloudDocsMirror({
         client: this.options.getClient(projectId),
         projectId,
         ...(project.cloudDocsRootToken ? { rootFolderToken: project.cloudDocsRootToken } : {}),
-        ...(this.options.cloudDocsDomainOrigin
-          ? { domainOrigin: this.options.cloudDocsDomainOrigin }
-          : {}),
+        domainOrigin: effectiveOrigin,
       });
       this.mirrors.set(projectId, mirror);
     }

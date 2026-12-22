@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { resolveOrchestratorRuntimeOptions } from '../../src/agents/orchestrator.js';
 import {
   classifyBwrapNamespaceFailure,
   runDoctor,
@@ -8,9 +9,14 @@ import {
   type DiagnosticCheck,
   type DoctorReport,
 } from '../../src/cli/doctor.js';
-import { createConfiguredModels } from '../../src/cli/models-auth.js';
+import { runInit } from '../../src/cli/init.js';
+import {
+  createConfiguredModels,
+  syncConfiguredOrchestratorModels,
+} from '../../src/cli/models-auth.js';
 import { assessNodeRuntime } from '../../src/cli/node-runtime.js';
 import { runSpecovoCli } from '../../src/cli/run-cli.js';
+import { resolveFeishuWebOrigin } from '../../src/feishu/types.js';
 import {
   APP_SECRET_ENV,
   buildProjectConfig,
@@ -431,5 +437,174 @@ describe('specovo doctor', () => {
     });
     expect(check(piDoctorReport, 'secrets.orchestrator').status).toBe('pass');
     expect(JSON.stringify(piDoctorReport)).not.toContain('pi-stored-anthropic-key-never-logged');
+  });
+
+  it('wires orchestrator.baseUrl (built-in proxy & custom OpenAI-compatible), thinkingLevel, parameters, and doctor model/envVars/unused-CLI checks', async () => {
+    const seeded = seedHealthyHome('doctor-baseurl-and-init');
+
+    // 1. Built-in provider proxy override (`anthropic` + custom `baseUrl` + gateway alias model)
+    seeded.store.writeGlobalConfig({
+      ...seeded.store.readGlobalConfig(),
+      orchestrator: {
+        provider: 'anthropic',
+        model: 'claude-sonnet-proxy-alias',
+        apiKeyEnvVar: 'ANTHROPIC_API_KEY',
+        baseUrl: 'https://proxy.example.com/',
+        thinkingLevel: 'high',
+        maxReworkRounds: 3,
+        parameters: {
+          timeoutMs: 45_000,
+          maxRetries: 2,
+          cacheRetention: 'long',
+          maxTurns: 40,
+        },
+      },
+      agents: {
+        cc: {
+          cli: 'claude',
+          model: 'claude-sonnet-4-6',
+          args: [],
+          envVars: ['SPECOVO_REQUIRED_CLI_VAR'],
+        },
+        codex: { cli: 'codex', args: [] },
+        agy: { cli: 'agy', args: [] },
+      },
+    });
+
+    const models = createConfiguredModels({
+      store: seeded.store,
+      env: seeded.env,
+      piAuthPath: null,
+    });
+    const proxyProvider = models.getProvider('anthropic');
+    expect(proxyProvider?.baseUrl).toBe('https://proxy.example.com');
+    const aliasedModel = models.getModel('anthropic', 'claude-sonnet-proxy-alias');
+    expect(aliasedModel?.baseUrl).toBe('https://proxy.example.com');
+    expect(aliasedModel?.api).toBe('anthropic-messages');
+
+    // Verify runtime options mapping for `thinkingLevel` & `parameters`
+    const runtimeOpts = resolveOrchestratorRuntimeOptions(
+      seeded.store.readGlobalConfig().orchestrator,
+    );
+    expect(runtimeOpts.thinkingLevel).toBe('high');
+    expect(runtimeOpts.maxTurns).toBe(40);
+    expect(runtimeOpts.harnessSettings?.stream).toEqual({
+      timeoutMs: 45_000,
+      maxRetries: 2,
+      cacheRetention: 'long',
+    });
+
+    // 2. Custom OpenAI-compatible provider (e.g., local keyless Ollama) + clean hot-reload restoration
+    syncConfiguredOrchestratorModels(models, {
+      ...seeded.store.readGlobalConfig(),
+      orchestrator: {
+        provider: 'ollama',
+        model: 'qwen3-coder:32b',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        parameters: { contextWindow: 65_536, maxTokens: 8_192 },
+      },
+    });
+    expect(models.getProvider('anthropic')?.baseUrl).toBe('https://api.anthropic.com');
+    const ollamaModel = models.getModel('ollama', 'qwen3-coder:32b');
+    expect(ollamaModel?.api).toBe('openai-completions');
+    expect(ollamaModel?.baseUrl).toBe('http://127.0.0.1:11434/v1');
+    expect(ollamaModel?.contextWindow).toBe(65_536);
+    const ollamaAuth = await models.getAuth('ollama');
+    expect(ollamaAuth?.source).toBe('keyless');
+
+    // 3. Doctor distinguishes referenced vs unused missing CLIs, validates preset `envVars`, and fails unknown models
+    const { codex: _omitCodex, agy: _omitAgy, ...onlyClaudeBinaries } = DEFAULT_FAKE_BINARIES;
+    const probeOnlyClaude = new FakeHostProbe({
+      binaries: onlyClaudeBinaries,
+    });
+    const project = seeded.store.readProjectConfig(PROJECT_ID);
+    seeded.store.writeProjectConfig({
+      ...project,
+      defaults: { coder: 'cc', reviewer: 'cc' },
+    });
+
+    const missingEnvReport = await runDoctor({
+      homeDir: seeded.home,
+      env: seeded.env,
+      probe: probeOnlyClaude,
+      piAuthPath: null,
+    });
+    expect(check(missingEnvReport, 'config.orchestrator.model').status).toBe('pass');
+    expect(check(missingEnvReport, 'agents.claude').status).toBe('pass');
+    expect(check(missingEnvReport, 'agents.codex').status).toBe('warn');
+    expect(check(missingEnvReport, 'agents.agy').status).toBe('warn');
+    expect(check(missingEnvReport, 'secrets.agent.cc').status).toBe('fail');
+    expect(missingEnvReport.ok).toBe(false);
+
+    const healthyOnlyClaudeReport = await runDoctor({
+      homeDir: seeded.home,
+      env: { ...seeded.env, SPECOVO_REQUIRED_CLI_VAR: 'enabled' },
+      probe: probeOnlyClaude,
+      piAuthPath: null,
+    });
+    expect(check(healthyOnlyClaudeReport, 'secrets.agent.cc').status).toBe('pass');
+    expect(healthyOnlyClaudeReport.ok).toBe(true);
+
+    // Unknown model without baseUrl fails doctor immediately
+    seeded.store.writeGlobalConfig({
+      ...seeded.store.readGlobalConfig(),
+      orchestrator: {
+        provider: 'anthropic',
+        model: 'claude-does-not-exist',
+        apiKeyEnvVar: 'ANTHROPIC_API_KEY',
+      },
+    });
+    const badModelReport = await runDoctor({
+      homeDir: seeded.home,
+      env: { ...seeded.env, SPECOVO_REQUIRED_CLI_VAR: 'enabled' },
+      probe: probeOnlyClaude,
+      piAuthPath: null,
+    });
+    expect(check(badModelReport, 'config.orchestrator.model').status).toBe('fail');
+    expect(badModelReport.ok).toBe(false);
+  });
+
+  it('supports idempotent specovo init (home + optional project scaffold) and resolves Feishu/Lark web origins', async () => {
+    const seeded = seedHealthyHome('doctor-init-parent');
+    const freshHome = path.join(seeded.root, 'fresh-init-home');
+    const out1 = new MemoryStream();
+    const err1 = new MemoryStream();
+    const code1 = await runSpecovoCli(
+      [
+        'init',
+        '--home',
+        freshHome,
+        '--project',
+        'demo-app',
+        '--repo',
+        '/srv/repos/demo-app',
+        '--domain',
+        'lark',
+        '--json',
+      ],
+      { stdout: out1, stderr: err1 },
+    );
+    expect(code1).toBe(0);
+    const first = JSON.parse(out1.text) as Awaited<ReturnType<typeof runInit>>;
+    expect(first.configCreated).toBe(true);
+    expect(first.projectCreated).toBe(true);
+    expect(first.projectAppSecretEnvVar).toBe('SPECOVO_FEISHU_APP_SECRET_DEMO_APP');
+    expect(fs.existsSync(first.configPath)).toBe(true);
+    expect(fs.existsSync(first.projectPath!)).toBe(true);
+
+    // Re-running init preserves existing config.jsonc and project.jsonc
+    const second = await runInit({ homeDir: freshHome, projectId: 'demo-app' });
+    expect(second.configCreated).toBe(false);
+    expect(second.projectCreated).toBe(false);
+
+    // Verify Feishu vs Lark vs custom enterprise domain web origin resolution
+    expect(resolveFeishuWebOrigin({ domain: 'feishu' })).toBe('https://feishu.cn');
+    expect(resolveFeishuWebOrigin({ domain: 'lark' })).toBe('https://larksuite.com');
+    expect(
+      resolveFeishuWebOrigin({ domain: 'feishu', feishuDomain: 'acme.feishu.cn' }),
+    ).toBe('https://acme.feishu.cn');
+    expect(
+      resolveFeishuWebOrigin({ domain: 'lark', feishuDomain: 'https://corp.larksuite.com/' }),
+    ).toBe('https://corp.larksuite.com');
   });
 });

@@ -18,7 +18,7 @@ import {
 } from '../feishu/bitable/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import type { DirectMessageEvent } from '../feishu/gateway/index.js';
-import type { FeishuSdkClient } from '../feishu/types.js';
+import { resolveFeishuWebOrigin, type FeishuSdkClient } from '../feishu/types.js';
 import { ensureProjectLarkCliProfile } from '../storage/index.js';
 import {
   createSpecovoWorkflowRuntime,
@@ -34,7 +34,10 @@ import type {
   SpecovoWorkflowHandlers,
 } from './daemon.js';
 import { describeError } from './errors.js';
-import { createConfiguredModels } from './models-auth.js';
+import {
+  createConfiguredModels,
+  syncConfiguredOrchestratorModels,
+} from './models-auth.js';
 
 export interface DaemonWorkflowOptions {
   readonly models?: Models;
@@ -234,9 +237,17 @@ export function createDaemonWorkflowHandlers(
       if (!client) {
         return undefined;
       }
+      let webOrigin: string | undefined;
+      try {
+        webOrigin = resolveFeishuWebOrigin(ctx.store.readProjectConfig(projectId));
+      } catch {
+        // Default origin if project config is unreadable.
+      }
       const created = new BitableProvisioner({
         store: ctx.store,
-        api: new LarkSdkBitableApiClient(client as unknown as Lark.Client),
+        api: new LarkSdkBitableApiClient(client as unknown as Lark.Client, {
+          ...(webOrigin ? { webOrigin } : {}),
+        }),
       });
       fallbackProvisioners.set(projectId, created);
       return created;
@@ -276,13 +287,26 @@ export function createDaemonWorkflowHandlers(
       }
     }
 
-    const models =
-      options.models ??
-      createConfiguredModels({
-        store: ctx.store,
-        env: effectiveEnv,
-        ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
-      });
+    const ownedConfiguredModels = options.models
+      ? undefined
+      : createConfiguredModels({
+          store: ctx.store,
+          env: effectiveEnv,
+          ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
+        });
+    const models = options.models ?? ownedConfiguredModels!;
+    const refreshConfiguredModels = (): void => {
+      if (!ownedConfiguredModels) {
+        return;
+      }
+      try {
+        syncConfiguredOrchestratorModels(ownedConfiguredModels, ctx.store.readGlobalConfig());
+      } catch (error) {
+        ctx.logger.warn(
+          `Failed to refresh Orchestrator model override from config.jsonc: ${describeError(error)}`,
+        );
+      }
+    };
 
     const runtime = createSpecovoWorkflowRuntime({
       store: ctx.store,
@@ -339,9 +363,13 @@ export function createDaemonWorkflowHandlers(
 
     return {
       onOrchestratorTurn: async (turn) => {
+        refreshConfiguredModels();
         await runtime.handleRoutedTurn(turn);
       },
-      onCardAction: async (_projectId, event) => runtime.handleCardAction(event),
+      onCardAction: async (_projectId, event) => {
+        refreshConfiguredModels();
+        return runtime.handleCardAction(event);
+      },
       onDirectMessage: async (dm, dmCtx) => {
         try {
           await handleGlobalConfigDmShortcut(dm, dmCtx, resolveBitableProvisioner);

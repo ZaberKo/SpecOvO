@@ -12,6 +12,7 @@ import { runDoctor } from './doctor.js';
 import { describeError } from './errors.js';
 import { formatDoctorReport, formatStatusReport, sanitizeTerminalText } from './format.js';
 import type { HostProbe } from './host-probe.js';
+import { formatInitReport, runInit } from './init.js';
 import { collectStatus } from './status.js';
 
 export interface CliOutputStream {
@@ -44,20 +45,28 @@ export const CLI_EXIT_CODES = {
 export const SPECOVO_USAGE = `Usage: specovo <command> [options]
 
 Commands:
+  init      Initialize SPECOVO_HOME (config.jsonc, schemas, skills) and optionally scaffold a project
   start     Start the SpecOvO service daemon (Feishu WSClients, Bitable sync, recovery)
   status    Show configured projects, active tasks, and daemon state (offline)
   doctor    Validate host readiness (Node.js, git, bwrap, herdr, lark-cli, configs, CLIs)
   help      Show this help
 
 Options:
-  --home <path>     SPECOVO_HOME directory (default: $SPECOVO_HOME or ~/.specovo)
-  --json            Print machine-readable JSON (status, doctor)
-  --allow-node24    Tolerate Node.js 24/25 as a development fallback (start, doctor)
-  -h, --help        Show this help
-  -v, --version     Print the SpecOvO version
+  --home <path>         SPECOVO_HOME directory (default: $SPECOVO_HOME or ~/.specovo)
+  --project <id>        Scaffold projects/<id>/project.jsonc if absent (init)
+  --repo <path>         Target repository path for scaffolded project.jsonc (init)
+  --base-branch <name>  Base Git branch for scaffolded project.jsonc (init, default: main)
+  --app-id <id>         Feishu/Lark App ID for scaffolded project.jsonc (init)
+  --chat-id <id>        Feishu/Lark group chat ID for scaffolded project.jsonc (init)
+  --domain <kind>       Feishu domain: feishu | lark (init, default: feishu)
+  --json                Print machine-readable JSON (init, status, doctor)
+  --allow-node24        Tolerate Node.js 24/25 as a development fallback (start, doctor)
+  -h, --help            Show this help
+  -v, --version         Print the SpecOvO version
 `;
 
 const COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
+  init: new Set(['home', 'project', 'repo', 'base-branch', 'app-id', 'chat-id', 'domain', 'json']),
   start: new Set(['home', 'allow-node24']),
   status: new Set(['home', 'json']),
   doctor: new Set(['home', 'json', 'allow-node24']),
@@ -82,6 +91,12 @@ export function readSpecovoVersion(): string {
 interface ParsedCli {
   readonly command: string | undefined;
   readonly home?: string;
+  readonly project?: string;
+  readonly repo?: string;
+  readonly baseBranch?: string;
+  readonly appId?: string;
+  readonly chatId?: string;
+  readonly domain?: 'feishu' | 'lark';
   readonly json: boolean;
   readonly allowNode24: boolean;
   readonly help: boolean;
@@ -97,6 +112,12 @@ function parseCli(argv: readonly string[]): ParsedCli {
       strict: true,
       options: {
         home: { type: 'string' },
+        project: { type: 'string' },
+        repo: { type: 'string' },
+        'base-branch': { type: 'string' },
+        'app-id': { type: 'string' },
+        'chat-id': { type: 'string' },
+        domain: { type: 'string' },
         json: { type: 'boolean', default: false },
         'allow-node24': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
@@ -117,10 +138,26 @@ function parseCli(argv: readonly string[]): ParsedCli {
   if (values.home !== undefined && values.home.trim().length === 0) {
     throw new CliUsageError('--home requires a non-empty path');
   }
+  if (values.project !== undefined && values.project.trim().length === 0) {
+    throw new CliUsageError('--project requires a non-empty project ID');
+  }
+  if (
+    values.domain !== undefined &&
+    values.domain !== 'feishu' &&
+    values.domain !== 'lark'
+  ) {
+    throw new CliUsageError('--domain must be either "feishu" or "lark"');
+  }
   if (command !== undefined) {
     const allowed = COMMAND_FLAGS[command]!;
     const used: string[] = [];
     if (values.home !== undefined) used.push('home');
+    if (values.project !== undefined) used.push('project');
+    if (values.repo !== undefined) used.push('repo');
+    if (values['base-branch'] !== undefined) used.push('base-branch');
+    if (values['app-id'] !== undefined) used.push('app-id');
+    if (values['chat-id'] !== undefined) used.push('chat-id');
+    if (values.domain !== undefined) used.push('domain');
     if (values.json) used.push('json');
     if (values['allow-node24']) used.push('allow-node24');
     for (const flag of used) {
@@ -132,6 +169,12 @@ function parseCli(argv: readonly string[]): ParsedCli {
   return {
     command,
     ...(values.home !== undefined ? { home: values.home } : {}),
+    ...(values.project !== undefined ? { project: values.project } : {}),
+    ...(values.repo !== undefined ? { repo: values.repo } : {}),
+    ...(values['base-branch'] !== undefined ? { baseBranch: values['base-branch'] } : {}),
+    ...(values['app-id'] !== undefined ? { appId: values['app-id'] } : {}),
+    ...(values['chat-id'] !== undefined ? { chatId: values['chat-id'] } : {}),
+    ...(values.domain === 'feishu' || values.domain === 'lark' ? { domain: values.domain } : {}),
     json: values.json === true,
     allowNode24: values['allow-node24'] === true,
     help: values.help === true,
@@ -194,6 +237,20 @@ export async function runSpecovoCli(argv: readonly string[], deps: SpecovoCliDep
 
   try {
     switch (parsed.command) {
+      case 'init': {
+        const report = await runInit({
+          ...(parsed.home !== undefined ? { homeDir: parsed.home } : {}),
+          env,
+          ...(parsed.project !== undefined ? { projectId: parsed.project } : {}),
+          ...(parsed.repo !== undefined ? { repoPath: parsed.repo } : {}),
+          ...(parsed.baseBranch !== undefined ? { baseBranch: parsed.baseBranch } : {}),
+          ...(parsed.appId !== undefined ? { appId: parsed.appId } : {}),
+          ...(parsed.chatId !== undefined ? { chatId: parsed.chatId } : {}),
+          ...(parsed.domain !== undefined ? { domain: parsed.domain } : {}),
+        });
+        stdout.write(parsed.json ? `${JSON.stringify(report, null, 2)}\n` : formatInitReport(report));
+        return CLI_EXIT_CODES.ok;
+      }
       case 'doctor': {
         const report = await runDoctor({
           ...(parsed.home !== undefined ? { homeDir: parsed.home } : {}),

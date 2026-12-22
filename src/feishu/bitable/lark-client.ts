@@ -20,9 +20,11 @@ import type {
  */
 export class LarkSdkBitableApiClient implements BitableApiClient {
   private readonly client: lark.Client;
+  private readonly webOrigin: string;
 
-  constructor(client: lark.Client) {
+  constructor(client: lark.Client, options?: { webOrigin?: string }) {
     this.client = client;
+    this.webOrigin = (options?.webOrigin ?? "https://feishu.cn").replace(/\/+$/, "");
   }
 
   public async createApp(params: {
@@ -42,7 +44,7 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
     return {
       appToken: app.app_token,
       name: app.name ?? params.name,
-      url: app.url ?? `https://feishu.cn/base/${app.app_token}`,
+      url: app.url ?? `${this.webOrigin}/base/${app.app_token}`,
       isAdvancedPermission: false,
     };
   }
@@ -58,7 +60,7 @@ export class LarkSdkBitableApiClient implements BitableApiClient {
     return {
       appToken: app.app_token,
       name: app.name ?? "",
-      url: `https://feishu.cn/base/${app.app_token}`,
+      url: `${this.webOrigin}/base/${app.app_token}`,
       isAdvancedPermission: Boolean(app.is_advanced),
     };
   }

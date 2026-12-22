@@ -49,6 +49,17 @@ export const CliAgentPresetSchema = Type.Object(
 );
 export type CliAgentPreset = Static<typeof CliAgentPresetSchema>;
 
+export const OrchestratorThinkingLevelSchema = Type.Union([
+  Type.Literal('off'),
+  Type.Literal('minimal'),
+  Type.Literal('low'),
+  Type.Literal('medium'),
+  Type.Literal('high'),
+  Type.Literal('xhigh'),
+  Type.Literal('max'),
+]);
+export type OrchestratorThinkingLevel = Static<typeof OrchestratorThinkingLevelSchema>;
+
 export const OrchestratorParameterValueSchema = Type.Union([
   Type.String(),
   Type.Number(),
@@ -61,6 +72,7 @@ export const OrchestratorConfigSchema = Type.Object(
     model: Type.String({ minLength: 1 }),
     apiKeyEnvVar: Type.Optional(EnvVarNameSchema),
     baseUrl: Type.Optional(Type.String({ minLength: 1 })),
+    thinkingLevel: Type.Optional(OrchestratorThinkingLevelSchema),
     maxReworkRounds: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
     parameters: Type.Optional(
       Type.Record(Type.String(), OrchestratorParameterValueSchema),

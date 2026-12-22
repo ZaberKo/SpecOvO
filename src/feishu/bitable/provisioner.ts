@@ -1,4 +1,5 @@
 import type { SpecovoStore } from "../../storage/index.js";
+import { resolveFeishuWebOrigin } from "../types.js";
 import {
   CHANGES_FLOW_FIELDS,
   CHANGES_FLOW_TABLE_NAME,
@@ -80,6 +81,23 @@ export class BitableProvisioner {
     });
   }
 
+  private async resolveDefaultWebOrigin(): Promise<string> {
+    try {
+      const projectIds = await this.store.listProjectIds();
+      for (const projectId of projectIds) {
+        try {
+          const project = await this.store.readProjectConfig(projectId);
+          return resolveFeishuWebOrigin(project);
+        } catch {
+          // Skip invalid project configs.
+        }
+      }
+    } catch {
+      // Fall back to default Feishu origin.
+    }
+    return "https://feishu.cn";
+  }
+
   /**
    * Provisions or attaches to the standalone single-sheet `SpecOvO Global Config` Base:
    * - Contains strictly 1 sheet (`Global Agent Config`).
@@ -87,8 +105,9 @@ export class BitableProvisioner {
    */
   public async ensureGlobalConfigBase(): Promise<GlobalBaseBinding> {
     const globalConfig = await this.store.readGlobalConfig();
+    const defaultOrigin = await this.resolveDefaultWebOrigin();
     let appToken = globalConfig.globalConfigBaseToken;
-    let appUrl = appToken ? `https://feishu.cn/base/${appToken}` : "";
+    let appUrl = appToken ? `${defaultOrigin}/base/${appToken}` : "";
 
     if (appToken) {
       const existingApp = await this.api.getApp(appToken);
@@ -186,8 +205,9 @@ export class BitableProvisioner {
       globalConfig.globalConfigBaseToken,
     );
 
+    const projectOrigin = resolveFeishuWebOrigin(project);
     let appToken = project.controlBaseToken;
-    let appUrl = appToken ? `https://feishu.cn/base/${appToken}` : "";
+    let appUrl = appToken ? `${projectOrigin}/base/${appToken}` : "";
 
     if (appToken) {
       const existingApp = await this.api.getApp(appToken);

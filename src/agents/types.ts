@@ -132,17 +132,29 @@ export interface NormalizedCliPreset {
   readonly binary?: string;
   readonly model?: string;
   readonly flags: readonly string[];
+  readonly envVars?: readonly string[];
   readonly timeoutMs?: number;
 }
 
 export type CliPreset = CliPresetInput;
 
+export type OrchestratorThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max';
+
 export interface OrchestratorModelConfig {
   readonly provider: string;
   readonly modelId?: string;
   readonly model?: string;
+  readonly baseUrl?: string;
   readonly maxReworkRounds?: number;
-  readonly thinkingLevel?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+  readonly thinkingLevel?: OrchestratorThinkingLevel;
+  readonly parameters?: Readonly<Record<string, string | number | boolean>>;
 }
 
 export interface GlobalAgentConfig {

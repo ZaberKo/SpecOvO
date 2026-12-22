@@ -324,6 +324,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           provider: 'faux-orch',
           model: 'faux-orch-v1',
           apiKeyEnvVar: 'FAUX_ORCH_API_KEY',
+          baseUrl: 'https://faux-orch.local/v1',
           maxReworkRounds: 3,
         },
         agents: {

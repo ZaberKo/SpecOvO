@@ -19,6 +19,7 @@ import {
   defineTool,
   hook,
   type Conversation,
+  type HarnessSettings,
   type ModelRef,
   type TaskId,
 } from '@earendil-works/pi-durable';
@@ -45,6 +46,7 @@ import {
   type AuditGateKind,
   type CodingImplicitDecision,
   type DurableConversationRef,
+  type OrchestratorThinkingLevel,
   type PostGate1SpecDeltaItem,
   type PreApprovalAuditVerdict,
   type PreSyncSpecGuardReport,
@@ -162,6 +164,8 @@ export interface GenericSubagentOptions {
   readonly label?: string;
   readonly models: Models;
   readonly model: ModelRef;
+  readonly thinkingLevel?: OrchestratorThinkingLevel;
+  readonly harnessSettings?: HarnessSettings;
   readonly cwd: string;
   readonly readableRoots: readonly string[];
   readonly bashExecutor: SandboxedBashExecutor;
@@ -525,6 +529,7 @@ export async function startGenericSubagent(
     {
       models: options.models,
       registry,
+      ...(options.harnessSettings ? { settings: options.harnessSettings } : {}),
       env: ({ cwd }) =>
         new SandboxedDurableExecutionEnv({
           envId: `subagent:${options.projectId}:${changeSlug}`,
@@ -552,6 +557,7 @@ export async function startGenericSubagent(
         ownership: { kind: 'ownerless' },
         agent: {
           model: options.model,
+          ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
           cwd: options.cwd,
           maxTurns: options.maxTurns ?? (mode === 'async' ? 32 : 16),
           instructions: buildGenericSubagentSystemPrompt({

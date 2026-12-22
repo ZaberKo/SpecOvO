@@ -170,6 +170,9 @@ function resolveSingleSlot(
     binary: rawPreset.binary,
     model: rawPreset.model,
     flags: rawPreset.flags ?? rawPreset.args ?? [],
+    ...(rawPreset.envVars && rawPreset.envVars.length > 0
+      ? { envVars: [...rawPreset.envVars] }
+      : {}),
     timeoutMs: rawPreset.timeoutMs,
   };
 

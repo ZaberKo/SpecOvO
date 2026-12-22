@@ -458,7 +458,7 @@ async function checkHomeDirectory(
       title: 'SPECOVO_HOME directory',
       status: 'fail',
       message: `${specovoHome} does not exist`,
-      hint: 'Run `specovo start` once to initialize SPECOVO_HOME, or pass --home <path>.',
+      hint: 'Run `specovo init` (or `specovo start`) to initialize SPECOVO_HOME, or pass --home <path>.',
     });
     return false;
   }
@@ -516,7 +516,7 @@ function checkGlobalConfig(store: SpecovoStore, out: CheckCollector): GlobalConf
       title: 'config.jsonc (Tier 1)',
       status: 'fail',
       message: `${store.paths.configPath} does not exist`,
-      hint: 'Run `specovo start` once to seed a default config.jsonc.',
+      hint: 'Run `specovo init` (or `specovo start`) to seed a default config.jsonc.',
     });
     return undefined;
   }
@@ -558,7 +558,7 @@ function checkSchemaFiles(store: SpecovoStore, out: CheckCollector): void {
       missing.length === 0
         ? 'config/project/task JSON Schemas are present'
         : `Missing schema files: ${missing.map((p) => path.basename(p)).join(', ')}`,
-    ...(missing.length === 0 ? {} : { hint: 'Schemas are regenerated automatically by `specovo start`.' }),
+    ...(missing.length === 0 ? {} : { hint: 'Run `specovo init` (or `specovo start`) to regenerate JSON Schemas.' }),
   });
 }
 
@@ -597,17 +597,87 @@ function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
     },
     ...(missing.length === 0
       ? {}
-      : { hint: 'Platform skills are synced automatically by `specovo start`.' }),
+      : { hint: 'Run `specovo init` (or `specovo start`) to sync bundled platform skills.' }),
   });
 }
 
-async function checkOrchestratorSecret(
+async function checkOrchestratorModelAndSecret(
   store: SpecovoStore,
   config: GlobalConfig,
   env: NodeJS.ProcessEnv,
   piAuthPath: string | null | undefined,
   out: CheckCollector,
 ): Promise<void> {
+  const providerId = config.orchestrator.provider.trim();
+  const modelId = config.orchestrator.model.trim();
+  const rawBaseUrl = config.orchestrator.baseUrl?.trim();
+
+  if (rawBaseUrl) {
+    let validUrl = false;
+    try {
+      const parsed = new URL(rawBaseUrl);
+      validUrl = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      validUrl = false;
+    }
+    if (!validUrl) {
+      out.add({
+        id: 'config.orchestrator.model',
+        category: 'config',
+        title: 'Orchestrator model',
+        status: 'fail',
+        message: `Invalid orchestrator.baseUrl "${rawBaseUrl}": must be a valid http(s) URL`,
+        hint: 'Set orchestrator.baseUrl to an http:// or https:// endpoint URL, or remove it to use the built-in provider URL.',
+      });
+      return;
+    }
+  }
+
+  const models = createConfiguredModels({
+    store,
+    env,
+    ...(piAuthPath !== undefined ? { piAuthPath } : {}),
+  });
+
+  const provider = models.getProvider(providerId);
+  const resolvedModel = provider ? models.getModel(providerId, modelId) : undefined;
+  if (!provider) {
+    out.add({
+      id: 'config.orchestrator.model',
+      category: 'config',
+      title: 'Orchestrator model',
+      status: 'fail',
+      message: `Unknown Orchestrator provider "${providerId}" (no built-in provider and no orchestrator.baseUrl configured)`,
+      hint: 'Use a built-in pi-ai provider (e.g. anthropic, openai, google, deepseek, openrouter) or set orchestrator.baseUrl for a custom OpenAI-compatible endpoint.',
+    });
+  } else if (!resolvedModel) {
+    out.add({
+      id: 'config.orchestrator.model',
+      category: 'config',
+      title: 'Orchestrator model',
+      status: 'fail',
+      message: `Model "${modelId}" was not found under provider "${providerId}"`,
+      hint: `Check config.jsonc orchestrator.model against models supported by "${providerId}", or set orchestrator.baseUrl if using a custom proxy model alias.`,
+    });
+  } else {
+    out.add({
+      id: 'config.orchestrator.model',
+      category: 'config',
+      title: 'Orchestrator model',
+      status: 'pass',
+      message: `Resolved ${providerId}/${modelId}${rawBaseUrl ? ` via ${rawBaseUrl}` : ''}`,
+      details: {
+        provider: providerId,
+        model: modelId,
+        api: resolvedModel.api,
+        baseUrl: resolvedModel.baseUrl,
+        ...(config.orchestrator.thinkingLevel
+          ? { thinkingLevel: config.orchestrator.thinkingLevel }
+          : {}),
+      },
+    });
+  }
+
   const envVar = config.orchestrator.apiKeyEnvVar;
   if (envVar !== undefined) {
     const present = typeof env[envVar] === 'string' && env[envVar]!.trim().length > 0;
@@ -628,20 +698,13 @@ async function checkOrchestratorSecret(
     return;
   }
 
-  const models = createConfiguredModels({
-    store,
-    env,
-    ...(piAuthPath !== undefined ? { piAuthPath } : {}),
-  });
-  const providerId = config.orchestrator.provider;
-  const provider = models.getProvider(providerId);
   if (!provider) {
     out.add({
       id: 'secrets.orchestrator',
       category: 'secrets',
       title: 'Orchestrator model API key',
       status: 'skip',
-      message: `orchestrator.apiKeyEnvVar is not configured (custom provider "${providerId}")`,
+      message: `orchestrator.apiKeyEnvVar is not configured (unknown provider "${providerId}")`,
     });
     return;
   }
@@ -848,7 +911,8 @@ async function checkProjects(
   gitPath: string | undefined,
   env: NodeJS.ProcessEnv,
   out: CheckCollector,
-): Promise<void> {
+): Promise<ReadonlySet<string>> {
+  const referencedPresets = new Set<string>();
   const dirs = listProjectDirectories(store);
   if (dirs.length === 0) {
     out.add({
@@ -857,9 +921,9 @@ async function checkProjects(
       title: 'Projects (Tier 2)',
       status: 'warn',
       message: 'No projects are configured under projects/<id>/project.jsonc',
-      hint: 'Create projects/<id>/project.jsonc to bind a Target Repository to a Feishu group and Bot.',
+      hint: 'Run `specovo init --project <id> --repo /abs/path/to/repo` to scaffold a project binding.',
     });
-    return;
+    return referencedPresets;
   }
 
   const validProjects: ProjectConfig[] = [];
@@ -909,6 +973,17 @@ async function checkProjects(
       message: `Valid (initialized: ${project.initialized}, coder: ${project.defaults.coder}, reviewer: ${project.defaults.reviewer})`,
     });
     validProjects.push(project);
+    referencedPresets.add(project.defaults.coder);
+    referencedPresets.add(project.defaults.reviewer);
+    for (const slug of store.listTaskSlugs(project.id)) {
+      try {
+        const task = store.readTaskState(project.id, slug);
+        if (task.coder) referencedPresets.add(task.coder);
+        if (task.reviewer) referencedPresets.add(task.reviewer);
+      } catch {
+        // Invalid tasks are reported by checkProjectTasks.
+      }
+    }
 
     const secretPresent =
       typeof env[project.appSecretEnvVar] === 'string' && env[project.appSecretEnvVar]!.trim().length > 0;
@@ -956,11 +1031,14 @@ async function checkProjects(
         ? `${validProjects.length} project(s) with distinct repositories, Bots, and groups`
         : conflicts.join('; '),
   });
+  return referencedPresets;
 }
 
 async function checkRegisteredAgents(
   probe: HostProbe,
   globalConfig: GlobalConfig | undefined,
+  referencedPresets: ReadonlySet<string>,
+  env: NodeJS.ProcessEnv,
   out: CheckCollector,
 ): Promise<void> {
   if (!globalConfig) {
@@ -989,19 +1067,75 @@ async function checkRegisteredAgents(
     });
     return;
   }
+
+  const engineResults: Array<{
+    engine: string;
+    presets: string[];
+    referenced: string[];
+    resolved: string | undefined;
+  }> = [];
   for (const engine of [...presetsByEngine.keys()].sort()) {
     const presets = presetsByEngine.get(engine)!;
+    const referenced = presets.filter((key) => referencedPresets.has(key));
     const resolved = await probe.resolveExecutable(engine);
+    engineResults.push({ engine, presets, referenced, resolved });
+  }
+
+  const anyEngineInstalled = engineResults.some((entry) => entry.resolved !== undefined);
+  for (const entry of engineResults) {
+    const isRequired = entry.referenced.length > 0 || !anyEngineInstalled;
+    const status: DiagnosticStatus = entry.resolved ? 'pass' : isRequired ? 'fail' : 'warn';
     out.add({
-      id: `agents.${engine}`,
+      id: `agents.${entry.engine}`,
       category: 'agents',
-      title: `${engine} CLI`,
-      status: resolved ? 'pass' : 'fail',
-      message: resolved
-        ? `${engine} resolved at ${resolved} (presets: ${presets.join(', ')})`
-        : `\`${engine}\` is not on PATH but is referenced by presets: ${presets.join(', ')}`,
-      details: { presets, ...(resolved ? { path: resolved } : {}) },
-      ...(resolved ? {} : { hint: `Install and log in to the ${engine} CLI for the service user, or remove its presets.` }),
+      title: `${entry.engine} CLI`,
+      status,
+      message: entry.resolved
+        ? `${entry.engine} resolved at ${entry.resolved} (presets: ${entry.presets.join(', ')})`
+        : isRequired
+          ? `\`${entry.engine}\` is not on PATH and is required by presets: ${(entry.referenced.length > 0 ? entry.referenced : entry.presets).join(', ')}`
+          : `\`${entry.engine}\` is not on PATH (unused presets: ${entry.presets.join(', ')})`,
+      details: {
+        presets: entry.presets,
+        referencedPresets: entry.referenced,
+        ...(entry.resolved ? { path: entry.resolved } : {}),
+      },
+      ...(entry.resolved
+        ? {}
+        : {
+            hint: `Install and log in to the ${entry.engine} CLI for the service user, or remove unused presets from config.jsonc.`,
+          }),
+    });
+  }
+
+  // Validate declared `envVars` on each CLI preset without ever printing secret values.
+  for (const [presetKey, preset] of Object.entries(globalConfig.agents).sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    const requiredEnvVars = preset.envVars ?? [];
+    if (requiredEnvVars.length === 0) {
+      continue;
+    }
+    const missing = requiredEnvVars.filter(
+      (varName) => typeof env[varName] !== 'string' || env[varName]!.trim().length === 0,
+    );
+    const isReferenced = referencedPresets.has(presetKey);
+    const status: DiagnosticStatus =
+      missing.length === 0 ? 'pass' : isReferenced ? 'fail' : 'warn';
+    out.add({
+      id: `secrets.agent.${presetKey}`,
+      category: 'secrets',
+      title: `CLI preset envVars (${presetKey})`,
+      status,
+      message:
+        missing.length === 0
+          ? `All declared envVars are set (${requiredEnvVars.join(', ')})`
+          : `Missing declared envVar(s) for preset "${presetKey}": ${missing.join(', ')}`,
+      ...(missing.length === 0
+        ? {}
+        : {
+            hint: `Export ${missing.join(', ')} in the service environment before running tasks with preset "${presetKey}".`,
+          }),
     });
   }
 }
@@ -1054,15 +1188,16 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
 
   const homeUsable = await checkHomeDirectory(probe, specovoHome, out);
   let globalConfig: GlobalConfig | undefined;
+  let referencedPresets: ReadonlySet<string> = new Set();
   if (homeUsable) {
     const store = new SpecovoStore({ homeDir: specovoHome, env });
     globalConfig = checkGlobalConfig(store, out);
     checkSchemaFiles(store, out);
     checkCuratedSkills(store, out);
     if (globalConfig) {
-      await checkOrchestratorSecret(store, globalConfig, env, options.piAuthPath, out);
+      await checkOrchestratorModelAndSecret(store, globalConfig, env, options.piAuthPath, out);
     }
-    await checkProjects(probe, store, globalConfig, gitPath, env, out);
+    referencedPresets = await checkProjects(probe, store, globalConfig, gitPath, env, out);
   } else {
     out.add({
       id: 'config.global',
@@ -1072,7 +1207,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       message: 'Skipped because SPECOVO_HOME is unavailable',
     });
   }
-  await checkRegisteredAgents(probe, globalConfig, out);
+  await checkRegisteredAgents(probe, globalConfig, referencedPresets, env, out);
 
   const checks = out.checks;
   const summary = summarizeChecks(checks);

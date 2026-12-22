@@ -21,12 +21,13 @@ import {
   type MultiProjectFeishuGatewayOptions,
 } from '../feishu/gateway/gateway.js';
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
-import type {
-  FeishuCardActionResponse,
-  FeishuCardActionTriggerEvent,
-  FeishuSdkClient,
-  ProjectRoleRoster,
-  RoutedOrchestratorTurn,
+import {
+  resolveFeishuWebOrigin,
+  type FeishuCardActionResponse,
+  type FeishuCardActionTriggerEvent,
+  type FeishuSdkClient,
+  type ProjectRoleRoster,
+  type RoutedOrchestratorTurn,
 } from '../feishu/types.js';
 import type { TaskStage, TaskState } from '../storage/schemas.js';
 import { SpecovoStore } from '../storage/store.js';
@@ -646,7 +647,8 @@ export class SpecovoDaemon {
         const gatewayClient = ctx.getProjectClient(projectId) as
           | (FeishuSdkClient & Partial<Pick<Lark.Client, 'bitable'>>)
           | undefined;
-        const signature = `${project.appId}:${project.domain ?? 'feishu'}:${Boolean(gatewayClient?.bitable)}`;
+        const webOrigin = resolveFeishuWebOrigin(project);
+        const signature = `${project.appId}:${project.domain ?? 'feishu'}:${webOrigin}:${Boolean(gatewayClient?.bitable)}`;
         const cached = perProjectCache.get(projectId);
         if (cached && cached.signature === signature) {
           return cached.api;
@@ -661,7 +663,7 @@ export class SpecovoDaemon {
                 domain: project.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
                 loggerLevel: Lark.LoggerLevel.warn,
               });
-        const api = new LarkSdkBitableApiClient(larkClient);
+        const api = new LarkSdkBitableApiClient(larkClient, { webOrigin });
         perProjectCache.set(projectId, { signature, api });
         return api;
       } catch {

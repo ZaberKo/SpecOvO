@@ -16,6 +16,8 @@ import {
   defineTool,
   section,
   type Conversation,
+  type ConversationStreamOptions,
+  type HarnessSettings,
   type ModelRef,
 } from '@earendil-works/pi-durable';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
@@ -65,6 +67,8 @@ import {
   type GlobalAgentConfig,
   type LegacyRepoModuleSummary,
   type LegacySpecBootstrapSkillHook,
+  type OrchestratorModelConfig,
+  type OrchestratorThinkingLevel,
   type ProgressHeartbeatEvent,
   type ProjectAgentConfig,
   type ProvisionedProjectWorkspace,
@@ -73,6 +77,95 @@ import {
   type TaskLifecycleStage,
   type WorktreeLifecyclePort,
 } from './types.js';
+
+const VALID_THINKING_LEVELS: ReadonlySet<OrchestratorThinkingLevel> = new Set([
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+const VALID_CACHE_RETENTIONS = new Set(['none', 'short', 'long'] as const);
+const VALID_TRANSPORTS = new Set(['sse', 'websocket', 'websocket-cached', 'auto'] as const);
+
+export interface ResolvedOrchestratorRuntimeOptions {
+  readonly thinkingLevel?: OrchestratorThinkingLevel;
+  readonly maxTurns?: number;
+  readonly harnessSettings?: HarnessSettings;
+}
+
+/**
+ * Resolves `config.jsonc` `orchestrator.thinkingLevel` and `orchestrator.parameters`
+ * into concrete `pi-durable` conversation & `HarnessSettings.stream` options.
+ */
+export function resolveOrchestratorRuntimeOptions(
+  cfg: OrchestratorModelConfig,
+): ResolvedOrchestratorRuntimeOptions {
+  const params = cfg.parameters;
+  let thinkingLevel: OrchestratorThinkingLevel | undefined = cfg.thinkingLevel;
+  if (!thinkingLevel && typeof params?.thinkingLevel === 'string') {
+    const candidate = params.thinkingLevel.trim().toLowerCase() as OrchestratorThinkingLevel;
+    if (VALID_THINKING_LEVELS.has(candidate)) {
+      thinkingLevel = candidate;
+    }
+  }
+
+  let maxTurns: number | undefined;
+  if (
+    typeof params?.maxTurns === 'number' &&
+    Number.isInteger(params.maxTurns) &&
+    params.maxTurns >= 1
+  ) {
+    maxTurns = params.maxTurns;
+  }
+
+  const stream: ConversationStreamOptions = {};
+  if (
+    typeof params?.timeoutMs === 'number' &&
+    Number.isFinite(params.timeoutMs) &&
+    params.timeoutMs > 0
+  ) {
+    stream.timeoutMs = Math.floor(params.timeoutMs);
+  }
+  if (
+    typeof params?.maxRetries === 'number' &&
+    Number.isInteger(params.maxRetries) &&
+    params.maxRetries >= 0
+  ) {
+    stream.maxRetries = params.maxRetries;
+  }
+  if (
+    typeof params?.maxRetryDelayMs === 'number' &&
+    Number.isFinite(params.maxRetryDelayMs) &&
+    params.maxRetryDelayMs > 0
+  ) {
+    stream.maxRetryDelayMs = Math.floor(params.maxRetryDelayMs);
+  }
+  if (
+    typeof params?.cacheRetention === 'string' &&
+    VALID_CACHE_RETENTIONS.has(params.cacheRetention as 'none' | 'short' | 'long')
+  ) {
+    stream.cacheRetention = params.cacheRetention as 'none' | 'short' | 'long';
+  }
+  if (
+    typeof params?.transport === 'string' &&
+    VALID_TRANSPORTS.has(
+      params.transport as 'sse' | 'websocket' | 'websocket-cached' | 'auto',
+    )
+  ) {
+    stream.transport = params.transport as 'sse' | 'websocket' | 'websocket-cached' | 'auto';
+  }
+
+  const hasStreamOptions = Object.keys(stream).length > 0;
+  return {
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
+    ...(hasStreamOptions ? { harnessSettings: { stream } } : {}),
+  };
+}
 
 export type LegacyRepoModuleSummaryJson = {
   modules: string[];
@@ -886,6 +979,9 @@ export class ThreadOrchestratorManager {
                 ? `Running blank-context Subagent (${args.label})...`
                 : 'Running blank-context Subagent...',
             );
+            const runtimeOpts = resolveOrchestratorRuntimeOptions(
+              manager.getGlobalConfig().orchestrator,
+            );
             const result = await runGenericSubagent({
               projectId: activeProj.id,
               threadId,
@@ -896,6 +992,10 @@ export class ThreadOrchestratorManager {
               label: args.label,
               models: manager.getModels(),
               model: modelRefFn(),
+              ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
+              ...(runtimeOpts.harnessSettings
+                ? { harnessSettings: runtimeOpts.harnessSettings }
+                : {}),
               cwd: targetCwd,
               readableRoots: roots,
               bashExecutor: optionsRef.bashExecutor,
@@ -954,6 +1054,9 @@ export class ThreadOrchestratorManager {
               : 'Launching background async Subagent...',
           );
 
+          const asyncRuntimeOpts = resolveOrchestratorRuntimeOptions(
+            manager.getGlobalConfig().orchestrator,
+          );
           const handle: GenericSubagentHandle = await startGenericSubagent({
             projectId: activeProj.id,
             threadId,
@@ -964,6 +1067,12 @@ export class ThreadOrchestratorManager {
             label: args.label,
             models: manager.getModels(),
             model: modelRefFn(),
+            ...(asyncRuntimeOpts.thinkingLevel
+              ? { thinkingLevel: asyncRuntimeOpts.thinkingLevel }
+              : {}),
+            ...(asyncRuntimeOpts.harnessSettings
+              ? { harnessSettings: asyncRuntimeOpts.harnessSettings }
+              : {}),
             cwd: targetCwd,
             readableRoots: roots,
             bashExecutor: optionsRef.bashExecutor,
@@ -1213,6 +1322,8 @@ export class ThreadOrchestratorManager {
         {
           models: () => this.getModels(),
           registry,
+          settings: () =>
+            resolveOrchestratorRuntimeOptions(this.getGlobalConfig().orchestrator).harnessSettings,
           env: ({ cwd }) =>
             new SandboxedDurableExecutionEnv(() => {
               const active = sessionBox.ref;
@@ -1252,12 +1363,13 @@ export class ThreadOrchestratorManager {
       );
 
       const modelRef = this.resolveOrchestratorModelRef();
-      const thinkingLevel = this.getGlobalConfig().orchestrator.thinkingLevel;
+      const runtimeOpts = resolveOrchestratorRuntimeOptions(this.getGlobalConfig().orchestrator);
 
       const conversation = await harness.root(BACKGROUND_CONTEXT, {
         agent: {
           model: modelRef,
-          ...(thinkingLevel ? { thinkingLevel } : {}),
+          ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
+          ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
           cwd: specWorktreePath ?? projectConfig.repoPath,
         },
       });
@@ -1683,9 +1795,14 @@ export class ThreadOrchestratorManager {
           : {}),
       });
 
+      const turnRuntimeOpts = resolveOrchestratorRuntimeOptions(
+        this.getGlobalConfig().orchestrator,
+      );
       await session.conversation.configure(
         {
           model: this.resolveOrchestratorModelRef(),
+          thinkingLevel: turnRuntimeOpts.thinkingLevel ?? null,
+          ...(turnRuntimeOpts.maxTurns !== undefined ? { maxTurns: turnRuntimeOpts.maxTurns } : {}),
           cwd: session.currentSpecWorktreePath ?? projectConfig.repoPath,
         },
         BACKGROUND_CONTEXT,

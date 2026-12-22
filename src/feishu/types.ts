@@ -39,6 +39,30 @@ export type TaskLifecycleStage =
 export type FeishuDomainKind = "feishu" | "lark";
 
 /**
+ * Resolves the canonical web origin for Feishu/Lark Cloud Docs and Bitable links:
+ * 1. Explicit enterprise tenant domain (`project.feishuDomain`, e.g. `https://acme.feishu.cn`),
+ * 2. International Lark (`project.domain === "lark"` -> `https://larksuite.com`),
+ * 3. Default Feishu (`https://feishu.cn`).
+ */
+export function resolveFeishuWebOrigin(
+  project?: { domain?: FeishuDomainKind; feishuDomain?: string } | null,
+): string {
+  const explicit = project?.feishuDomain?.trim();
+  if (explicit) {
+    const withScheme = /^https?:\/\//i.test(explicit) ? explicit : `https://${explicit}`;
+    try {
+      const parsed = new URL(withScheme);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through to domain default on malformed value.
+    }
+  }
+  return project?.domain === "lark" ? "https://larksuite.com" : "https://feishu.cn";
+}
+
+/**
  * Tier-2 project Feishu binding slice aligned with `projects/<project-id>/project.jsonc`.
  * Note: `appSecret` is NEVER stored here; only `appSecretEnvVar` is persisted.
  */
@@ -54,6 +78,7 @@ export interface FeishuProjectBinding {
   controlBaseToken?: string;
   cloudDocsRootToken?: string;
   domain?: FeishuDomainKind;
+  feishuDomain?: string;
 }
 
 /**

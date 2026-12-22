@@ -1,15 +1,26 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  AuthContext,
-  AuthOperationOptions,
-  Credential,
-  CredentialInfo,
-  CredentialStore,
-  MutableModels,
+import {
+  createProvider,
+  envApiKeyAuth,
+  type Api,
+  type AuthContext,
+  type AuthOperationOptions,
+  type Credential,
+  type CredentialInfo,
+  type CredentialStore,
+  type Model,
+  type MutableModels,
+  type Provider,
+  type ProviderStreams,
 } from '@earendil-works/pi-ai';
+import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { builtinModels } from '@earendil-works/pi-ai/providers/all';
+import type { GlobalConfig } from '../storage/schemas.js';
 import type { SpecovoStore } from '../storage/store.js';
 
 export interface CreateConfiguredModelsOptions {
@@ -243,15 +254,265 @@ export function createSpecovoAuthContext(env: NodeJS.ProcessEnv = process.env): 
   };
 }
 
+interface ConfiguredModelsState {
+  readonly baseProviders: Map<string, Provider<Api>>;
+  overriddenProviderId?: string;
+}
+
+const configuredModelsState = new WeakMap<MutableModels, ConfiguredModelsState>();
+
+function normalizeCustomBaseUrl(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid orchestrator.baseUrl "${trimmed}": must be a valid http(s) URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(
+      `Invalid orchestrator.baseUrl "${trimmed}": protocol must be http: or https:`,
+    );
+  }
+  return trimmed;
+}
+
+function resolveCustomWireApi(
+  parameters: GlobalConfig['orchestrator']['parameters'],
+): { apiName: 'openai-completions' | 'openai-responses' | 'anthropic-messages'; streams: ProviderStreams } {
+  const rawApi = typeof parameters?.api === 'string' ? parameters.api.trim().toLowerCase() : '';
+  if (rawApi === 'anthropic-messages') {
+    return { apiName: 'anthropic-messages', streams: anthropicMessagesApi() };
+  }
+  if (rawApi === 'openai-responses') {
+    return { apiName: 'openai-responses', streams: openAIResponsesApi() };
+  }
+  return { apiName: 'openai-completions', streams: openAICompletionsApi() };
+}
+
+function buildSyntheticChatModel(params: {
+  providerId: string;
+  modelId: string;
+  api: Api;
+  baseUrl: string;
+  parameters?: GlobalConfig['orchestrator']['parameters'];
+  template?: Model<Api>;
+}): Model<Api> {
+  const ctxParam = params.parameters?.contextWindow;
+  const maxTokensParam = params.parameters?.maxTokens;
+  const reasoningParam = params.parameters?.reasoning;
+
+  const contextWindow =
+    typeof ctxParam === 'number' && Number.isInteger(ctxParam) && ctxParam >= 1024
+      ? ctxParam
+      : (params.template?.contextWindow ?? 128_000);
+  const maxTokens =
+    typeof maxTokensParam === 'number' && Number.isInteger(maxTokensParam) && maxTokensParam >= 256
+      ? maxTokensParam
+      : (params.template?.maxTokens ?? 16_384);
+  const reasoning =
+    typeof reasoningParam === 'boolean'
+      ? reasoningParam
+      : (params.template?.reasoning ?? false);
+
+  return {
+    ...(params.template ? { ...params.template } : {}),
+    id: params.modelId,
+    name: params.modelId,
+    api: params.api,
+    provider: params.providerId,
+    baseUrl: params.baseUrl,
+    reasoning,
+    input: params.template?.input ?? ['text', 'image'],
+    cost: params.template?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow,
+    maxTokens,
+    type: 'chat',
+  };
+}
+
+function wrapBuiltinProviderWithBaseUrl(
+  baseProvider: Provider<Api>,
+  baseUrl: string,
+  configuredModelId: string,
+  parameters?: GlobalConfig['orchestrator']['parameters'],
+): Provider<Api> {
+  const rewriteChatModels = (models: readonly Model<Api>[]): readonly Model<Api>[] => {
+    const rewritten = models.map((m) => ({ ...m, baseUrl }));
+    const hasConfigured = rewritten.some((m) => m.id === configuredModelId);
+    if (!hasConfigured && configuredModelId.trim().length > 0) {
+      const template = rewritten[0];
+      rewritten.push(
+        buildSyntheticChatModel({
+          providerId: baseProvider.id,
+          modelId: configuredModelId.trim(),
+          api: template?.api ?? 'openai-completions',
+          baseUrl,
+          parameters,
+          template,
+        }),
+      );
+    }
+    return rewritten;
+  };
+
+  return {
+    ...baseProvider,
+    baseUrl,
+    getModels: () => rewriteChatModels(baseProvider.getModels()),
+    ...(baseProvider.getAllModels
+      ? {
+          getAllModels: () => {
+            const all = baseProvider.getAllModels!().map((m) =>
+              'baseUrl' in m ? { ...m, baseUrl } : m,
+            );
+            const hasConfigured = all.some(
+              (m) => (m.type === undefined || m.type === 'chat') && m.id === configuredModelId,
+            );
+            if (!hasConfigured && configuredModelId.trim().length > 0) {
+              const firstChat = baseProvider.getModels()[0];
+              all.push(
+                buildSyntheticChatModel({
+                  providerId: baseProvider.id,
+                  modelId: configuredModelId.trim(),
+                  api: firstChat?.api ?? 'openai-completions',
+                  baseUrl,
+                  parameters,
+                  template: firstChat,
+                }),
+              );
+            }
+            return all;
+          },
+        }
+      : {}),
+    stream: (model, context, options) =>
+      baseProvider.stream({ ...model, baseUrl }, context, options),
+    streamSimple: (model, context, options) =>
+      baseProvider.streamSimple({ ...model, baseUrl }, context, options),
+  };
+}
+
+function buildCustomEndpointProvider(
+  cfg: GlobalConfig['orchestrator'],
+  baseUrl: string,
+): Provider<Api> {
+  const { apiName, streams } = resolveCustomWireApi(cfg.parameters);
+  const envVar = cfg.apiKeyEnvVar?.trim();
+  const syntheticModel = buildSyntheticChatModel({
+    providerId: cfg.provider,
+    modelId: cfg.model.trim(),
+    api: apiName,
+    baseUrl,
+    parameters: cfg.parameters,
+  });
+
+  const apiKeyAuth = envVar
+    ? envApiKeyAuth(`${cfg.provider} API key`, [envVar])
+    : {
+        name: `${cfg.provider} (keyless / custom endpoint)`,
+        login: async () => ({ type: 'api_key' as const, key: '' }),
+        resolve: async ({ credential }: { credential?: Credential }) => ({
+          auth: {
+            apiKey: credential?.type === 'api_key' ? (credential.key ?? '') : '',
+          },
+          source: credential?.type === 'api_key' ? 'credential' : 'keyless',
+        }),
+      };
+
+  return createProvider({
+    id: cfg.provider,
+    name: `${cfg.provider} (custom)`,
+    baseUrl,
+    auth: { apiKey: apiKeyAuth },
+    models: [syntheticModel],
+    api: streams,
+  });
+}
+
+function ensureConfiguredModelsState(models: MutableModels): ConfiguredModelsState {
+  let state = configuredModelsState.get(models);
+  if (!state) {
+    const baseProviders = new Map<string, Provider<Api>>();
+    for (const provider of models.getProviders()) {
+      baseProviders.set(provider.id, provider);
+    }
+    state = { baseProviders };
+    configuredModelsState.set(models, state);
+  }
+  return state;
+}
+
+/**
+ * Synchronizes `config.jsonc` `orchestrator.baseUrl` (both built-in provider proxy overrides
+ * and custom OpenAI-compatible / Anthropic-messages endpoints) onto `models`.
+ * Restores any previously overridden built-in provider if `baseUrl` is later removed.
+ */
+export function syncConfiguredOrchestratorModels(
+  models: MutableModels,
+  globalConfig: GlobalConfig,
+): void {
+  const state = ensureConfiguredModelsState(models);
+
+  // Restore any previous override cleanly so hot reloads never stack wrappers.
+  if (state.overriddenProviderId !== undefined) {
+    const prevId = state.overriddenProviderId;
+    const original = state.baseProviders.get(prevId);
+    if (original) {
+      models.setProvider(original);
+    } else {
+      models.deleteProvider(prevId);
+    }
+    state.overriddenProviderId = undefined;
+  }
+
+  const baseUrl = normalizeCustomBaseUrl(globalConfig.orchestrator.baseUrl);
+  if (!baseUrl) {
+    return;
+  }
+
+  const providerId = globalConfig.orchestrator.provider.trim();
+  const baseProvider = state.baseProviders.get(providerId);
+  if (baseProvider) {
+    models.setProvider(
+      wrapBuiltinProviderWithBaseUrl(
+        baseProvider,
+        baseUrl,
+        globalConfig.orchestrator.model,
+        globalConfig.orchestrator.parameters,
+      ),
+    );
+  } else {
+    models.setProvider(buildCustomEndpointProvider(globalConfig.orchestrator, baseUrl));
+  }
+  state.overriddenProviderId = providerId;
+}
+
 /**
  * Constructs a `builtinModels()` catalog wired with SpecOvO's environment-first
- * `orchestrator.apiKeyEnvVar` bridge, ambient provider env lookup, and optional
- * host `~/.pi/agent/auth.json` credential support.
+ * `orchestrator.apiKeyEnvVar` bridge, ambient provider env lookup, optional
+ * host `~/.pi/agent/auth.json` credential support, and `orchestrator.baseUrl`
+ * proxy / custom-endpoint overrides.
  */
 export function createConfiguredModels(options: CreateConfiguredModelsOptions): MutableModels {
   const env = options.env ?? process.env;
-  return builtinModels({
+  const models = builtinModels({
     credentials: new SpecovoCredentialStore(options),
     authContext: createSpecovoAuthContext(env),
   });
+  ensureConfiguredModelsState(models);
+  try {
+    if (fsSync.existsSync(options.store.paths.configPath)) {
+      syncConfiguredOrchestratorModels(models, options.store.readGlobalConfig());
+    }
+  } catch {
+    // Invalid or uninitialized config.jsonc is handled cleanly by doctor / startup validation.
+  }
+  return models;
 }
