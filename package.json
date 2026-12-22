@@ -13,10 +13,16 @@
     "specovo": "./dist/cli/bin.js"
   },
   "engines": {
-    "node": ">=26.0.0"
+    "node": ">=26.0.0",
+    "runtime": {
+      "name": "node",
+      "version": "26.15.1",
+      "onFail": "download"
+    }
   },
   "scripts": {
     "postinstall": "node ./scripts/postinstall.mjs",
+    "specovo": "node ./dist/cli/bin.js",
     "setup": "node ./dist/cli/bin.js setup",
     "build": "tsc -p tsconfig.build.json && chmod 755 dist/cli/bin.js",
     "prepack": "pnpm build",
