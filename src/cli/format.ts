@@ -52,18 +52,24 @@ export function formatStatusReport(report: StatusReport): string {
   if (daemon.runtime && daemon.state === 'running') {
     const connected = daemon.runtime.projects.filter((p) => p.gateway === 'connected').length;
     lines.push(
-      `  gateways: ${connected}/${daemon.runtime.projects.length} connected, bitable sync: ${daemon.runtime.bitableSync}, recovered sessions: ${daemon.runtime.recoveredSessions.length}`,
+      `  projects: ${connected}/${daemon.runtime.projects.length} bound, bitable sync: ${daemon.runtime.bitableSync}, recovered sessions: ${daemon.runtime.recoveredSessions.length}`,
     );
   }
 
   if (!report.homeExists) {
-    lines.push('SPECOVO_HOME does not exist yet. Run `specovo start` to initialize it.');
+    lines.push('SPECOVO_HOME does not exist yet. Run `specovo setup` to initialize it.');
     return `${lines.join('\n')}\n`;
   }
 
   lines.push(
+    report.feishuBot.valid
+      ? `Feishu Bot: ${report.feishuBot.configured ? 'configured' : 'unconfigured (run `specovo setup`)'} (appId=${s(report.feishuBot.appId ?? '<empty>')}, domain=${s(report.feishuBot.domain ?? 'feishu')}, globalAdmins=${report.feishuBot.globalAdminsCount})`
+      : `Feishu Bot: INVALID — ${s(report.feishuBot.error ?? 'unknown error')}`,
+  );
+
+  lines.push(
     report.globalConfig.valid
-      ? `Global config: valid (orchestrator ${s(report.globalConfig.orchestrator ?? '?')}; presets: ${report.globalConfig.presets.map(s).join(', ') || 'none'})`
+      ? `Global config: valid (orchestrator=${s(report.globalConfig.orchestrator ?? '?')}, subagent=${s(report.globalConfig.subagent ?? '?')}, coder=${s(report.globalConfig.coder ?? '?')}, reviewer=${s(report.globalConfig.reviewer ?? '?')})`
       : `Global config: INVALID — ${s(report.globalConfig.error ?? 'unknown error')}`,
   );
 
@@ -79,12 +85,12 @@ export function formatStatusReport(report: StatusReport): string {
     const name = project.name ? ` (${s(project.name)})` : '';
     lines.push(`Project ${s(project.id)}${name}`);
     lines.push(`  initialized: ${project.initialized ? 'yes' : 'no (awaiting Maintainer @Bot onboarding)'}`);
-    lines.push(`  repo: ${s(project.repoPath ?? '?')} @ ${s(project.baseBranch ?? '?')}`);
-    if (project.defaults) {
-      const coderCli = project.defaults.coderCli ? ` [${project.defaults.coderCli}]` : '';
-      const reviewerCli = project.defaults.reviewerCli ? ` [${project.defaults.reviewerCli}]` : '';
+    lines.push(`  repo: ${s(project.repoPath ?? '?')} @ ${s(project.baseBranch ?? '?')} (chatId=${s(project.chatId ?? '?')})`);
+    if (project.overrideConfigError) {
+      lines.push(`  config.jsonc: INVALID — ${s(project.overrideConfigError)}`);
+    } else if (project.defaults) {
       lines.push(
-        `  defaults: coder=${s(project.defaults.coder)}${coderCli}, reviewer=${s(project.defaults.reviewer)}${reviewerCli}`,
+        `  effective: orchestrator=${s(project.defaults.orchestrator)}, subagent=${s(project.defaults.subagent)}, coder=${s(project.defaults.coder)}, reviewer=${s(project.defaults.reviewer)}${project.hasOverrideConfig ? ' [project override]' : ''}`,
       );
     }
     lines.push(`  tasks: ${project.totalTasks} total, ${project.activeTasks.length} active`);

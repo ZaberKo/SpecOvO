@@ -26,13 +26,18 @@ import {
 } from '../../src/cli/runtime-files.js';
 import { collectStatus } from '../../src/cli/status.js';
 import { InMemoryBitableApiClient } from '../../src/feishu/bitable/lark-client.js';
-import type { FeishuWsClientLike } from '../../src/feishu/gateway/gateway.js';
+import type { FeishuWsClientLike, MultiProjectFeishuGateway } from '../../src/feishu/gateway/gateway.js';
 import type { FeishuSdkClient } from '../../src/feishu/types.js';
+import { SpecovoStore } from '../../src/storage/store.js';
 import {
   APP_SECRET_ENV,
+  buildFeishuConfig,
+  buildGlobalConfig,
   buildProjectConfig,
   buildTaskState,
+  FAKE_SECRET_VALUE,
   initGitRepo,
+  makeTempRoot,
   MemoryStream,
   PROJECT_ID,
   seedHealthyHome,
@@ -43,7 +48,7 @@ class FakeWsClient implements FeishuWsClientLike {
   public started = 0;
   public closed: Array<{ force?: boolean } | undefined> = [];
 
-  public constructor(public readonly projectId: string) {}
+  public constructor(public readonly appId: string) {}
 
   public async start(): Promise<void> {
     this.started += 1;
@@ -57,6 +62,7 @@ class FakeWsClient implements FeishuWsClientLike {
 class FakeSyncEngine implements DaemonSyncEngine {
   public started = 0;
   public stopped = 0;
+  public reconciled = 0;
 
   public constructor(private readonly failStart = false) {}
 
@@ -65,6 +71,10 @@ class FakeSyncEngine implements DaemonSyncEngine {
     if (this.failStart) {
       throw new Error('Feishu Base unreachable');
     }
+  }
+
+  public async reconcileAll(): Promise<void> {
+    this.reconciled += 1;
   }
 
   public async stop(): Promise<void> {
@@ -87,10 +97,27 @@ class SilentLogger implements DaemonLogger {
 
 function fakeSdkClient(): FeishuSdkClient {
   return {
-    request: async () => {
+    request: async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info') {
+        return { code: 0, bot: { open_id: 'ou_global_bot' } };
+      }
       throw new Error('offline test client');
     },
-    im: {},
+    im: {
+      message: {
+        create: async () => ({ code: 0, data: { message_id: 'om_reply' } }),
+        reply: async () => ({ code: 0, data: { message_id: 'om_reply' } }),
+      },
+      chat: {
+        get: async () => ({ code: 0, data: { owner_id: 'ou_admin_1', user_manager_id_list: [] } }),
+      },
+      chatMembers: {
+        get: async () => ({
+          code: 0,
+          data: { items: [{ member_id: 'ou_admin_1', name: 'Global Admin' }], has_more: false },
+        }),
+      },
+    },
     cardkit: {},
     docx: {},
     drive: {},
@@ -124,8 +151,8 @@ function createHarness(seeded: SeededHome, syncEngine = new FakeSyncEngine()): H
         gatewayOverrides: {
           syncRolesOnStart: false,
           createSdkClient: () => fakeSdkClient(),
-          createWsClient: ({ projectId }) => {
-            const client = new FakeWsClient(projectId);
+          createWsClient: ({ appId }) => {
+            const client = new FakeWsClient(appId);
             wsClients.push(client);
             return client;
           },
@@ -155,7 +182,7 @@ describe('SpecovoDaemon', () => {
     vi.restoreAllMocks();
   });
 
-  it('starts WSClients, Bitable sync, and runtime files, then shuts down cleanly on SIGTERM', async () => {
+  it('starts the single global WSClient, Bitable sync, and runtime files, then shuts down cleanly on SIGTERM', async () => {
     const seeded = seedHealthyHome('daemon-start');
     const harness = createHarness(seeded);
     const daemon = new SpecovoDaemon(harness.options());
@@ -163,6 +190,7 @@ describe('SpecovoDaemon', () => {
 
     expect(daemon.state).toBe('running');
     expect(harness.wsClients).toHaveLength(1);
+    expect(harness.wsClients[0]!.appId).toBe('cli_global_app');
     expect(harness.wsClients[0]!.started).toBe(1);
     expect(harness.syncEngine.started).toBe(1);
     expect(harness.signals.listenerCount('SIGINT')).toBe(1);
@@ -177,6 +205,7 @@ describe('SpecovoDaemon', () => {
       bitableSync: 'running',
       projects: [{ id: PROJECT_ID, gateway: 'connected' }],
     });
+    expect(fs.existsSync(seeded.store.paths.feishuSchemaPath)).toBe(true);
     expect(fs.existsSync(seeded.store.paths.taskSchemaPath)).toBe(true);
     expect(collectStatus({ homeDir: seeded.home, env: seeded.env }).daemon.state).toBe('running');
 
@@ -203,6 +232,79 @@ describe('SpecovoDaemon', () => {
     expect(harness.wsClients[0]!.closed).toHaveLength(1);
   });
 
+  it('connects the global WSClient with zero registered projects and updates daemon status on live Global Admin @Bot registration', async () => {
+    const root = makeTempRoot('daemon-zero-projects');
+    const home = path.join(root, 'specovo-home');
+    const newRepo = path.join(root, 'billing-svc');
+    initGitRepo(newRepo, 'main');
+
+    const store = new SpecovoStore({ homeDir: home, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+    store.initializeSync(buildGlobalConfig(), buildFeishuConfig());
+    // Store secrets exclusively in 0600 ~/.specovo/.env (zero process.env secrets)!
+    store.upsertDotEnv({
+      [APP_SECRET_ENV]: FAKE_SECRET_VALUE,
+      ANTHROPIC_API_KEY: 'dotenv-anthropic-secret',
+    });
+    expect(fs.statSync(store.paths.dotEnvPath).mode & 0o777).toBe(0o600);
+
+    const seeded: SeededHome = {
+      root,
+      home,
+      repo: newRepo,
+      store,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME },
+    };
+    const harness = createHarness(seeded);
+    const registeredTurns: string[] = [];
+    const daemon = new SpecovoDaemon(
+      harness.options({
+        handlers: {
+          onOrchestratorTurn: (turn) => {
+            registeredTurns.push(`${turn.projectId}:${turn.chatId}:${turn.isInitialization}`);
+          },
+        },
+      }),
+    );
+    await daemon.start();
+
+    expect(harness.wsClients).toHaveLength(1);
+    expect(harness.wsClients[0]!.started).toBe(1);
+    expect(readDaemonStatus(resolveDaemonRuntimePaths(home))).toMatchObject({
+      state: 'running',
+      projects: [],
+    });
+
+    const gateway = daemon.getGateway() as unknown as MultiProjectFeishuGateway;
+    const outcome = await gateway.router.handleIncomingEvent({
+      event_id: 'evt_bind_billing',
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_admin_1' } },
+      message: {
+        message_id: 'om_bind_1',
+        chat_id: 'oc_billing_group',
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: `@_user_1 bind ${newRepo}` }),
+        mentions: [{ key: '@_user_1', id: { open_id: 'ou_global_bot' }, name: 'SpecOvO' }],
+      },
+    });
+
+    expect(outcome.kind).toBe('registered_new_project');
+    expect(store.readProjectConfig('billing-svc')).toMatchObject({
+      id: 'billing-svc',
+      repoPath: newRepo,
+      chatId: 'oc_billing_group',
+      initialized: false,
+    });
+    expect(registeredTurns).toEqual(['billing-svc:oc_billing_group:true']);
+    expect(harness.syncEngine.reconciled).toBe(1);
+    expect(readDaemonStatus(resolveDaemonRuntimePaths(home))).toMatchObject({
+      state: 'running',
+      projects: [{ id: 'billing-svc', gateway: 'connected' }],
+    });
+
+    await daemon.stop();
+  });
+
   it('recovers durable sessions and heartbeats of active tasks only and hibernates them on SIGINT', async () => {
     const seeded = seedHealthyHome('daemon-recovery', {
       tasks: [
@@ -215,7 +317,6 @@ describe('SpecovoDaemon', () => {
     writeDurableSession(seeded, 'omt_add-audit');
     writeDurableSession(seeded, 'omt_old-merged');
     fs.mkdirSync(path.join(seeded.store.paths.durableDir(PROJECT_ID), 'not base64!'), { recursive: true });
-    // A thread directory without main.jsonl is not a durable session.
     fs.mkdirSync(path.join(seeded.store.paths.durableDir(PROJECT_ID), Buffer.from('omt_empty').toString('base64url')));
 
     const events: string[] = [];
@@ -259,7 +360,6 @@ describe('SpecovoDaemon', () => {
       'recover:add-audit:omt_add-audit',
       'recover:fix-export:omt_fix-export',
       'heartbeat:fix-export',
-      // Shutdown order: WSClients -> heartbeats -> durable hibernation -> workflow hook -> Bitable.
       'heartbeat-stop:fix-export',
       'hibernate:add-audit',
       'hibernate:fix-export',
@@ -296,9 +396,13 @@ describe('SpecovoDaemon', () => {
     const models = createModels();
     models.setProvider(faux.provider);
     const globalAgentConfig: GlobalAgentConfig = {
-      globalAdmins: ['ou_admin_1'],
-      orchestrator: { provider: 'faux-test', model: 'faux-orchestrator-v1', maxReworkRounds: 3 },
-      agents: { cc: { cli: 'claude', args: [] }, codex: { cli: 'codex', args: [] } },
+      workflow: {
+        orchestrator: { provider: 'faux-test', model: 'faux-orchestrator-v1' },
+      },
+      development: {
+        coder: { harness: 'claude', permission: 'auto' },
+        reviewer: { harness: 'codex' },
+      },
     };
     const worktreePort: WorktreeLifecyclePort = {
       provisionInitialWorkspace: async () => {
@@ -325,7 +429,6 @@ describe('SpecovoDaemon', () => {
       },
     ]);
 
-    // Pre-restart service lifetime: the Orchestrator persists the thread under projects/<id>/durable/.
     const firstManager = createManager();
     const firstTurn = await firstManager.handleThreadMessage({
       projectConfig: projectAgentConfig(),
@@ -338,7 +441,6 @@ describe('SpecovoDaemon', () => {
     expect(firstTurn.status).toBe('answered');
     await firstManager.closeAll();
 
-    // Restarted daemon: discovery must find the exact durable directory and wake it.
     const harness = createHarness(seeded);
     const secondManager = createManager();
     const resumed: Array<{ woke: boolean; turnCount?: number }> = [];
@@ -377,16 +479,23 @@ describe('SpecovoDaemon', () => {
     expect(secondManager.isThreadHibernated(PROJECT_ID, 'omt_export_thread_1')).toBe(true);
   });
 
-  it('isolates a project with a missing appSecret and degrades when Bitable sync fails', async () => {
+  it('shares one global WSClient across healthy projects, flags duplicate chatId conflicts, and degrades when Bitable sync fails', async () => {
     const seeded = seedHealthyHome('daemon-isolation');
     const betaRepo = path.join(seeded.root, 'beta-repo');
+    const gammaRepo = path.join(seeded.root, 'gamma-repo');
     initGitRepo(betaRepo);
+    initGitRepo(gammaRepo);
     seeded.store.writeProjectConfig(
       buildProjectConfig(betaRepo, {
         id: 'proj-beta',
-        appId: 'cli_beta_app',
         chatId: 'oc_beta_group',
-        appSecretEnvVar: 'PROJ_BETA_APP_SECRET',
+      }),
+    );
+    // `proj-gamma` duplicates `oc_alpha_group` -> isolated failure!
+    seeded.store.writeProjectConfig(
+      buildProjectConfig(gammaRepo, {
+        id: 'proj-gamma',
+        chatId: 'oc_alpha_group',
       }),
     );
     const failingEngine = new FakeSyncEngine(true);
@@ -394,16 +503,18 @@ describe('SpecovoDaemon', () => {
     const daemon = new SpecovoDaemon(harness.options());
     await daemon.start();
 
-    expect(harness.wsClients.map((c) => c.projectId)).toEqual([PROJECT_ID]);
+    // Only ONE global WSClient is opened for the global Bot!
+    expect(harness.wsClients).toHaveLength(1);
     const status = readDaemonStatus(resolveDaemonRuntimePaths(seeded.home));
     expect(status).not.toBe('corrupt');
     if (status === undefined || status === 'corrupt') throw new Error('missing status');
     expect(status.projects).toEqual([
       { id: PROJECT_ID, gateway: 'connected' },
+      { id: 'proj-beta', gateway: 'connected' },
       {
-        id: 'proj-beta',
+        id: 'proj-gamma',
         gateway: 'failed',
-        error: 'Required secret environment variable "PROJ_BETA_APP_SECRET" is not set or is empty',
+        error: expect.stringContaining('Duplicate Feishu chatId "oc_alpha_group"'),
       },
     ]);
     expect(status.bitableSync).toBe('failed');
@@ -427,7 +538,6 @@ describe('SpecovoDaemon', () => {
     expect(second.wsClients).toHaveLength(0);
     await daemon.stop();
 
-    // Simulate a crashed daemon that left its lock behind.
     const runtimePaths = resolveDaemonRuntimePaths(seeded.home);
     fs.writeFileSync(
       runtimePaths.lockPath,
@@ -473,7 +583,7 @@ describe('SpecovoDaemon', () => {
     expect(daemon.getSyncEngine()).toBeUndefined();
   });
 
-  it('runs `specovo start` until a signal and forces exit on a repeated signal', async () => {
+  it('runs `specovo start`, auto-launches interactive setup when unconfigured in a TTY, and fails closed in non-TTY', async () => {
     const seeded = seedHealthyHome('daemon-cli');
     const harness = createHarness(seeded);
     const forced: string[] = [];
@@ -496,13 +606,74 @@ describe('SpecovoDaemon', () => {
     expect(forced).toEqual(['SIGTERM']);
     expect(harness.wsClients[0]!.closed).toEqual([{ force: true }]);
 
-    const refused = new MemoryStream();
-    const exitCode = await runSpecovoCli(['start', '--home', seeded.home], {
-      env: seeded.env,
-      stderr: refused,
-      daemonOptions: { ...daemonOptions, nodeVersion: '24.14.0' },
+    // Unconfigured non-TTY `specovo start` fails closed with setup hint.
+    const unconfiguredHome = path.join(makeTempRoot('daemon-unconfigured-nontty'), 'home');
+    const unconfiguredErr = new MemoryStream();
+    const unconfiguredCode = await runSpecovoCli(['start', '--home', unconfiguredHome, '--allow-node24'], {
+      env: { PATH: process.env.PATH, HOME: process.env.HOME },
+      isInteractiveTty: false,
+      stdout: new MemoryStream(),
+      stderr: unconfiguredErr,
     });
-    expect(exitCode).toBe(1);
-    expect(refused.text).toContain('--allow-node24');
+    expect(unconfiguredCode).toBe(1);
+    expect(unconfiguredErr.text).toContain('specovo setup');
+
+    // Unconfigured interactive TTY `specovo start` auto-triggers `specovo setup` wizard before booting!
+    const ttyHome = path.join(makeTempRoot('daemon-unconfigured-tty'), 'home');
+    const ttyAnswers = [
+      'cli_tty_wizard_app',
+      'feishu',
+      '',
+      'FEISHU_APP_SECRET',
+      'tty-wizard-feishu-secret',
+      'ou_tty_admin',
+      'anthropic',
+      'claude-sonnet-4-6',
+      'ANTHROPIC_API_KEY',
+      'tty-wizard-anthropic-key',
+      'pi',
+    ];
+    let promptIdx = 0;
+    const ttyOut = new MemoryStream();
+    const ttyErr = new MemoryStream();
+    const ttySignals = new EventEmitter() as EventEmitter & SignalTarget;
+    const ttyWs: FakeWsClient[] = [];
+    const ttyStartPromise = runSpecovoCli(['start', '--home', ttyHome, '--allow-node24'], {
+      env: { PATH: process.env.PATH, HOME: process.env.HOME },
+      isInteractiveTty: true,
+      larkCliBinary: null,
+      prompter: {
+        ask: async () => ttyAnswers[promptIdx++] ?? '',
+      },
+      stdout: ttyOut,
+      stderr: ttyErr,
+      daemonOptions: {
+        signals: ttySignals,
+        gatewayOverrides: {
+          syncRolesOnStart: false,
+          createSdkClient: () => fakeSdkClient(),
+          createWsClient: ({ appId }) => {
+            const client = new FakeWsClient(appId);
+            ttyWs.push(client);
+            return client;
+          },
+        },
+        bitable: false,
+      },
+    });
+    await vi.waitFor(() => {
+      expect(ttySignals.listenerCount('SIGTERM')).toBe(1);
+    });
+    expect(ttyWs).toHaveLength(1);
+    expect(ttyWs[0]!.appId).toBe('cli_tty_wizard_app');
+    const ttyStore = new SpecovoStore({ homeDir: ttyHome, env: {} });
+    expect(ttyStore.readFeishuConfig().appId).toBe('cli_tty_wizard_app');
+    expect(ttyStore.readGlobalConfig().development?.coder?.harness).toBe('pi');
+    expect(ttyStore.readDotEnv().FEISHU_APP_SECRET).toBe('tty-wizard-feishu-secret');
+    expect(ttyOut.text).not.toContain('tty-wizard-feishu-secret');
+    expect(ttyOut.text).not.toContain('tty-wizard-anthropic-key');
+
+    ttySignals.emit('SIGTERM', 'SIGTERM');
+    await expect(ttyStartPromise).resolves.toBe(0);
   });
 });

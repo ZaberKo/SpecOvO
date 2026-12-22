@@ -1,22 +1,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Models } from '@earendil-works/pi-ai';
 import { isHostNamespaceSeccompBlocked } from '../execution/bwrap-sandbox.js';
 import { validateBashBinary, validateBranchRefName, validateBwrapBinary } from '../execution/security.js';
 import {
   ALL_PLATFORM_SKILLS,
-  CLI_SKILL_NAMES,
-  OFFICIAL_HERDR_WORKFLOW_SKILL_NAME,
+  CODING_HARNESS_REFERENCE_NAMES,
+  DEVELOPMENT_SKILL_NAMES,
+  OFFICIAL_HERDR_SKILL_NAME,
   OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
+  SUBAGENT_SKILL_NAMES,
   WORKFLOW_SKILL_NAMES,
   resolvePlatformSkillFilePath,
+  resolveSubagentSkillFilePath,
   resolveWorkflowSkillFilePath,
 } from '../storage/curated-skills.js';
 import { assertSafeIdentifier, resolveSpecovoHome } from '../storage/paths.js';
 import {
-  resolveSlotsFromConfigs,
+  CODING_HARNESS_VALUES,
+  type CodingHarness,
+  type Config,
+  type FeishuConfig,
+  type ProjectConfig,
+} from '../storage/schemas.js';
+import { DEFAULT_FEISHU_APP_SECRET_ENV_VAR, loadSpecovoDotEnv } from '../storage/secrets.js';
+import {
+  resolveEffectiveConfigFromLayers,
   SpecovoStore,
+  type ResolvedEffectiveConfig,
+  type ResolvedWorkflowRoleConfig,
 } from '../storage/store.js';
-import type { GlobalConfig, ProjectConfig } from '../storage/schemas.js';
 import { describeError } from './errors.js';
 import { NodeHostProbe, type HostProbe } from './host-probe.js';
 import { createConfiguredModels } from './models-auth.js';
@@ -79,6 +92,13 @@ export const USER_NAMESPACE_SYSCTL_PATHS = {
 
 const DEFAULT_BWRAP_PATH = '/usr/bin/bwrap';
 const TRUE_BINARY_CANDIDATES = ['/usr/bin/true', '/bin/true'] as const;
+
+const HARNESS_PRELOGIN_HINTS: Readonly<Record<CodingHarness, string>> = {
+  claude: 'Install Claude Code and sign in ahead of time (`claude auth status` / `claude login`).',
+  codex: 'Install OpenAI Codex CLI and sign in ahead of time (`codex login` or `OPENAI_API_KEY`).',
+  agy: 'Install Antigravity (`agy`) CLI and ensure the host user is signed in ahead of time.',
+  pi: 'Install `pi` coding agent and sign in ahead of time (`pi` -> `/login` or `specovo login`).',
+};
 
 class CheckCollector {
   public readonly checks: DiagnosticCheck[] = [];
@@ -377,7 +397,7 @@ async function checkHerdr(probe: HostProbe, out: CheckCollector): Promise<string
       title: 'herdr (agent terminal runtime)',
       status: 'fail',
       message: '`herdr` (or `hc`) was not found on PATH',
-      hint: 'Install Herdr (`curl -fsSL https://herdr.dev/install.sh | sh`) and ensure ~/.local/bin is on PATH.',
+      hint: 'Install Herdr (`curl -fsSL https://releases.herdr.dev/app/install.sh | sh` or https://herdr.dev/install.sh) and ensure ~/.local/bin is on PATH.',
     });
     return undefined;
   }
@@ -397,8 +417,6 @@ async function checkHerdr(probe: HostProbe, out: CheckCollector): Promise<string
 }
 
 async function checkLarkCli(probe: HostProbe, out: CheckCollector): Promise<void> {
-  // Never execute the npm `scripts/run.js` shim here: it silently downloads the
-  // native binary over the network when missing. Only resolve paths.
   const packageDir = probe.larkCliPackageDir();
   const packagedBinary = packageDir ? path.join(packageDir, 'bin', 'lark-cli') : undefined;
   if (packagedBinary && (await probe.isExecutableFile(packagedBinary))) {
@@ -458,7 +476,7 @@ async function checkHomeDirectory(
       title: 'SPECOVO_HOME directory',
       status: 'fail',
       message: `${specovoHome} does not exist`,
-      hint: 'Run `specovo init` (or `specovo start`) to initialize SPECOVO_HOME, or pass --home <path>.',
+      hint: 'Run `specovo setup` (or `specovo init`) to initialize SPECOVO_HOME, or pass --home <path>.',
     });
     return false;
   }
@@ -504,47 +522,182 @@ async function checkHomeDirectory(
     details: { path: specovoHome, mode: (stats.mode & 0o777).toString(8) },
     ...(status === 'pass' ? {} : { hint: `Run \`chmod 700 ${specovoHome}\` and ensure the service user owns it.` }),
   });
-  // Configuration files are still validated when only permissions are wrong.
   return true;
 }
 
-function checkGlobalConfig(store: SpecovoStore, out: CheckCollector): GlobalConfig | undefined {
+async function checkPrivateSecretFile(
+  probe: HostProbe,
+  filePath: string,
+  checkId: string,
+  title: string,
+  out: CheckCollector,
+): Promise<void> {
+  const stats = await probe.stat(filePath);
+  if (!stats) {
+    return;
+  }
+  if (!stats.isFile) {
+    out.add({
+      id: checkId,
+      category: 'secrets',
+      title,
+      status: 'fail',
+      message: `${filePath} exists but is not a regular file`,
+    });
+    return;
+  }
+  const modeOctal = (stats.mode & 0o777).toString(8);
+  const groupOrWorldAccess = (stats.mode & 0o077) !== 0;
+  out.add({
+    id: checkId,
+    category: 'secrets',
+    title,
+    status: groupOrWorldAccess ? 'fail' : 'pass',
+    message: groupOrWorldAccess
+      ? `${filePath} has unsafe permissions (mode ${modeOctal}); must be owner-only (0600)`
+      : `${filePath} is owner-only (mode ${modeOctal})`,
+    details: { path: filePath, mode: modeOctal },
+    ...(groupOrWorldAccess ? { hint: `Run \`chmod 600 ${filePath}\`.` } : {}),
+  });
+}
+
+function checkFeishuConfigAndSecret(
+  store: SpecovoStore,
+  effectiveEnv: NodeJS.ProcessEnv,
+  out: CheckCollector,
+): FeishuConfig | undefined {
+  if (!fs.existsSync(store.paths.feishuConfigPath)) {
+    out.add({
+      id: 'config.feishu',
+      category: 'config',
+      title: 'feishu.jsonc (Global Feishu Bot)',
+      status: 'fail',
+      message: `${store.paths.feishuConfigPath} does not exist`,
+      hint: 'Run `specovo setup` to configure the global Feishu Bot and ~/.specovo/.env.',
+    });
+    out.add({
+      id: 'secrets.feishu',
+      category: 'secrets',
+      title: 'Global Feishu Bot appSecret',
+      status: 'skip',
+      message: 'Skipped because feishu.jsonc is missing',
+    });
+    return undefined;
+  }
+
+  let feishuConfig: FeishuConfig;
+  try {
+    feishuConfig = store.readFeishuConfig();
+  } catch (error) {
+    out.add({
+      id: 'config.feishu',
+      category: 'config',
+      title: 'feishu.jsonc (Global Feishu Bot)',
+      status: 'fail',
+      message: describeError(error),
+      hint: `Fix ${store.paths.feishuConfigPath} against schemas/feishu.schema.json or run \`specovo setup\`.`,
+    });
+    out.add({
+      id: 'secrets.feishu',
+      category: 'secrets',
+      title: 'Global Feishu Bot appSecret',
+      status: 'skip',
+      message: 'Skipped because feishu.jsonc is invalid',
+    });
+    return undefined;
+  }
+
+  if (feishuConfig.appId.trim().length === 0) {
+    out.add({
+      id: 'config.feishu',
+      category: 'config',
+      title: 'feishu.jsonc (Global Feishu Bot)',
+      status: 'fail',
+      message: 'Global Feishu Bot appId is empty in feishu.jsonc',
+      hint: 'Run `specovo setup` (or set "appId" in feishu.jsonc).',
+    });
+  } else {
+    out.add({
+      id: 'config.feishu',
+      category: 'config',
+      title: 'feishu.jsonc (Global Feishu Bot)',
+      status: 'pass',
+      message: `Valid (appId ${feishuConfig.appId}, domain ${feishuConfig.domain ?? 'feishu'}, ${feishuConfig.globalAdmins.length} global admin(s))`,
+      details: {
+        appId: feishuConfig.appId,
+        domain: feishuConfig.domain ?? 'feishu',
+        globalAdminsCount: feishuConfig.globalAdmins.length,
+      },
+    });
+  }
+
+  const secretEnvVar = feishuConfig.appSecretEnvVar ?? DEFAULT_FEISHU_APP_SECRET_ENV_VAR;
+  const secretPresent =
+    typeof effectiveEnv[secretEnvVar] === 'string' && effectiveEnv[secretEnvVar]!.trim().length > 0;
+  out.add({
+    id: 'secrets.feishu',
+    category: 'secrets',
+    title: 'Global Feishu Bot appSecret',
+    status: secretPresent ? 'pass' : 'fail',
+    message: secretPresent
+      ? `Secret variable ${secretEnvVar} is set (via process.env or ~/.specovo/.env)`
+      : `Secret variable ${secretEnvVar} (feishu.jsonc appSecretEnvVar) is not set`,
+    ...(secretPresent
+      ? {}
+      : {
+          hint: `Run \`specovo setup\` to save ${secretEnvVar} into 0600 ~/.specovo/.env (never store raw appSecret in .jsonc files).`,
+        }),
+  });
+
+  return feishuConfig;
+}
+
+function checkGlobalConfig(store: SpecovoStore, out: CheckCollector): {
+  readonly config?: Config;
+  readonly effective?: ResolvedEffectiveConfig;
+} {
   if (!fs.existsSync(store.paths.configPath)) {
     out.add({
       id: 'config.global',
       category: 'config',
-      title: 'config.jsonc (Tier 1)',
+      title: 'config.jsonc (Global workflow & development defaults)',
       status: 'fail',
       message: `${store.paths.configPath} does not exist`,
-      hint: 'Run `specovo init` (or `specovo start`) to seed a default config.jsonc.',
+      hint: 'Run `specovo setup` or `specovo init` to seed default config.jsonc.',
     });
-    return undefined;
+    return {};
   }
   try {
     const config = store.readGlobalConfig();
+    const effective = resolveEffectiveConfigFromLayers({ globalConfig: config });
+    const orch = effective.workflow.orchestrator;
+    const sub = effective.workflow.subagent;
+    const coder = effective.development.coder;
+    const reviewer = effective.development.reviewer;
     out.add({
       id: 'config.global',
       category: 'config',
-      title: 'config.jsonc (Tier 1)',
+      title: 'config.jsonc (Global workflow & development defaults)',
       status: 'pass',
-      message: `Valid (${Object.keys(config.agents).length} CLI presets, orchestrator ${config.orchestrator.provider}/${config.orchestrator.model})`,
+      message: `Valid (orchestrator ${orch.provider}/${orch.model}, subagent ${sub.provider}/${sub.model}, coder ${coder.harness}, reviewer ${reviewer.harness})`,
     });
-    return config;
+    return { config, effective };
   } catch (error) {
     out.add({
       id: 'config.global',
       category: 'config',
-      title: 'config.jsonc (Tier 1)',
+      title: 'config.jsonc (Global workflow & development defaults)',
       status: 'fail',
       message: describeError(error),
       hint: `Fix ${store.paths.configPath} against schemas/config.schema.json.`,
     });
-    return undefined;
+    return {};
   }
 }
 
 function checkSchemaFiles(store: SpecovoStore, out: CheckCollector): void {
   const missing = [
+    store.paths.feishuSchemaPath,
     store.paths.configSchemaPath,
     store.paths.projectSchemaPath,
     store.paths.taskSchemaPath,
@@ -556,7 +709,7 @@ function checkSchemaFiles(store: SpecovoStore, out: CheckCollector): void {
     status: missing.length === 0 ? 'pass' : 'warn',
     message:
       missing.length === 0
-        ? 'config/project/task JSON Schemas are present'
+        ? 'feishu/config/project/task JSON Schemas are present'
         : `Missing schema files: ${missing.map((p) => path.basename(p)).join(', ')}`,
     ...(missing.length === 0 ? {} : { hint: 'Run `specovo init` (or `specovo start`) to regenerate JSON Schemas.' }),
   });
@@ -567,32 +720,48 @@ function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
     (skill) => !fs.existsSync(resolvePlatformSkillFilePath(store.paths, skill.namespace, skill.name)),
   ).map((skill) => skill.key);
 
-  const officialSkillNames = [
-    OFFICIAL_HERDR_WORKFLOW_SKILL_NAME,
-    ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
-  ] as const;
-  const extractedOfficialSkills = officialSkillNames
-    .filter((name) => fs.existsSync(resolveWorkflowSkillFilePath(store.paths, name)))
-    .map((name) => `workflow/${name}`);
+  const codingHarnessesRefsDir = path.join(
+    path.dirname(resolveSubagentSkillFilePath(store.paths, 'coding-harnesses')),
+    'references',
+  );
+  for (const refName of CODING_HARNESS_REFERENCE_NAMES) {
+    if (!fs.existsSync(path.join(codingHarnessesRefsDir, `${refName}.md`))) {
+      missing.push(`subagent/coding-harnesses/references/${refName}.md`);
+    }
+  }
+
+  const extractedOfficialSkills: string[] = [];
+  if (fs.existsSync(resolveSubagentSkillFilePath(store.paths, OFFICIAL_HERDR_SKILL_NAME))) {
+    extractedOfficialSkills.push(`subagent/${OFFICIAL_HERDR_SKILL_NAME}`);
+  }
+  for (const name of OFFICIAL_LARK_WORKFLOW_SKILL_NAMES) {
+    if (fs.existsSync(resolveWorkflowSkillFilePath(store.paths, name))) {
+      extractedOfficialSkills.push(`workflow/${name}`);
+    }
+  }
 
   const extractedSummary =
     extractedOfficialSkills.length > 0
-      ? ` plus ${extractedOfficialSkills.length} extracted official workflow skill(s)`
+      ? ` plus ${extractedOfficialSkills.length} extracted official skill(s)`
       : '';
 
   out.add({
     id: 'config.skills',
     category: 'config',
-    title: 'Platform skills (skills/{workflow,cli}/*/SKILL.md)',
+    title: 'Platform skills (skills/{workflow,subagent,development}/)',
     status: missing.length === 0 ? 'pass' : 'warn',
     message:
       missing.length === 0
-        ? `All ${ALL_PLATFORM_SKILLS.length} bundled platform skills (${WORKFLOW_SKILL_NAMES.length} workflow + ${CLI_SKILL_NAMES.length} cli) are staged under skills/{workflow,cli}/${extractedSummary}`
+        ? `All ${ALL_PLATFORM_SKILLS.length} bundled platform skills (${WORKFLOW_SKILL_NAMES.length} workflow + ${SUBAGENT_SKILL_NAMES.length} subagent + ${DEVELOPMENT_SKILL_NAMES.length} development) are staged under skills/{workflow,subagent,development}/${extractedSummary}`
         : `Missing platform skills: ${missing.join(', ')}`,
     details: {
       skills: ALL_PLATFORM_SKILLS.map((s) => s.key),
       workflowSkills: WORKFLOW_SKILL_NAMES.map((name) => `workflow/${name}`),
-      cliSkills: CLI_SKILL_NAMES.map((name) => `cli/${name}`),
+      subagentSkills: SUBAGENT_SKILL_NAMES.map((name) => `subagent/${name}`),
+      developmentSkills: DEVELOPMENT_SKILL_NAMES.map((name) => `development/${name}`),
+      harnessReferences: CODING_HARNESS_REFERENCE_NAMES.map(
+        (ref) => `subagent/coding-harnesses/references/${ref}.md`,
+      ),
       extractedOfficialSkills,
     },
     ...(missing.length === 0
@@ -601,16 +770,19 @@ function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
   });
 }
 
-async function checkOrchestratorModelAndSecret(
-  store: SpecovoStore,
-  config: GlobalConfig,
-  env: NodeJS.ProcessEnv,
-  piAuthPath: string | null | undefined,
-  out: CheckCollector,
-): Promise<void> {
-  const providerId = config.orchestrator.provider.trim();
-  const modelId = config.orchestrator.model.trim();
-  const rawBaseUrl = config.orchestrator.baseUrl?.trim();
+async function checkWorkflowRoleModelAndSecret(params: {
+  readonly models: Models;
+  readonly roleLabel: string;
+  readonly modelCheckId: string;
+  readonly secretCheckId: string;
+  readonly roleConfig: ResolvedWorkflowRoleConfig;
+  readonly effectiveEnv: NodeJS.ProcessEnv;
+  readonly out: CheckCollector;
+}): Promise<void> {
+  const { models, roleLabel, modelCheckId, secretCheckId, roleConfig, effectiveEnv, out } = params;
+  const providerId = roleConfig.provider.trim();
+  const modelId = roleConfig.model.trim();
+  const rawBaseUrl = roleConfig.baseUrl?.trim();
 
   if (rawBaseUrl) {
     let validUrl = false;
@@ -622,48 +794,42 @@ async function checkOrchestratorModelAndSecret(
     }
     if (!validUrl) {
       out.add({
-        id: 'config.orchestrator.model',
+        id: modelCheckId,
         category: 'config',
-        title: 'Orchestrator model',
+        title: `${roleLabel} model`,
         status: 'fail',
-        message: `Invalid orchestrator.baseUrl "${rawBaseUrl}": must be a valid http(s) URL`,
-        hint: 'Set orchestrator.baseUrl to an http:// or https:// endpoint URL, or remove it to use the built-in provider URL.',
+        message: `Invalid baseUrl "${rawBaseUrl}": must be a valid http(s) URL`,
+        hint: 'Set baseUrl to an http:// or https:// endpoint URL, or remove it to use the built-in provider URL.',
       });
       return;
     }
   }
 
-  const models = createConfiguredModels({
-    store,
-    env,
-    ...(piAuthPath !== undefined ? { piAuthPath } : {}),
-  });
-
   const provider = models.getProvider(providerId);
   const resolvedModel = provider ? models.getModel(providerId, modelId) : undefined;
   if (!provider) {
     out.add({
-      id: 'config.orchestrator.model',
+      id: modelCheckId,
       category: 'config',
-      title: 'Orchestrator model',
+      title: `${roleLabel} model`,
       status: 'fail',
-      message: `Unknown Orchestrator provider "${providerId}" (no built-in provider and no orchestrator.baseUrl configured)`,
-      hint: 'Use a built-in pi-ai provider (e.g. anthropic, openai, google, deepseek, openrouter) or set orchestrator.baseUrl for a custom OpenAI-compatible endpoint.',
+      message: `Unknown ${roleLabel} provider "${providerId}" (no built-in provider and no baseUrl configured)`,
+      hint: 'Use a built-in pi-ai provider (e.g. anthropic, openai, openai-codex, google, deepseek, openrouter) or set baseUrl for a custom OpenAI-compatible endpoint.',
     });
   } else if (!resolvedModel) {
     out.add({
-      id: 'config.orchestrator.model',
+      id: modelCheckId,
       category: 'config',
-      title: 'Orchestrator model',
+      title: `${roleLabel} model`,
       status: 'fail',
       message: `Model "${modelId}" was not found under provider "${providerId}"`,
-      hint: `Check config.jsonc orchestrator.model against models supported by "${providerId}", or set orchestrator.baseUrl if using a custom proxy model alias.`,
+      hint: `Check config.jsonc model against models supported by "${providerId}", or set baseUrl if using a custom proxy model alias.`,
     });
   } else {
     out.add({
-      id: 'config.orchestrator.model',
+      id: modelCheckId,
       category: 'config',
-      title: 'Orchestrator model',
+      title: `${roleLabel} model`,
       status: 'pass',
       message: `Resolved ${providerId}/${modelId}${rawBaseUrl ? ` via ${rawBaseUrl}` : ''}`,
       details: {
@@ -671,28 +837,26 @@ async function checkOrchestratorModelAndSecret(
         model: modelId,
         api: resolvedModel.api,
         baseUrl: resolvedModel.baseUrl,
-        ...(config.orchestrator.thinkingLevel
-          ? { thinkingLevel: config.orchestrator.thinkingLevel }
-          : {}),
+        ...(roleConfig.thinkingLevel ? { thinkingLevel: roleConfig.thinkingLevel } : {}),
       },
     });
   }
 
-  const envVar = config.orchestrator.apiKeyEnvVar;
+  const envVar = roleConfig.apiKeyEnvVar;
   if (envVar !== undefined) {
-    const present = typeof env[envVar] === 'string' && env[envVar]!.trim().length > 0;
+    const present = typeof effectiveEnv[envVar] === 'string' && effectiveEnv[envVar]!.trim().length > 0;
     out.add({
-      id: 'secrets.orchestrator',
+      id: secretCheckId,
       category: 'secrets',
-      title: 'Orchestrator model API key',
+      title: `${roleLabel} model credentials`,
       status: present ? 'pass' : 'fail',
       message: present
-        ? `Environment variable ${envVar} is set`
-        : `Environment variable ${envVar} (orchestrator.apiKeyEnvVar) is not set`,
+        ? `Secret variable ${envVar} is set`
+        : `Secret variable ${envVar} (apiKeyEnvVar) is not set in process.env or ~/.specovo/.env`,
       ...(present
         ? {}
         : {
-            hint: `Export ${envVar} in the service environment before \`specovo start\` (or omit orchestrator.apiKeyEnvVar in config.jsonc to use ambient provider env vars / ~/.pi/agent/auth.json).`,
+            hint: `Save ${envVar} in ~/.specovo/.env (via \`specovo setup\`), export it in the service environment, or omit apiKeyEnvVar to use \`specovo login\` OAuth / ~/.pi/agent/auth.json.`,
           }),
     });
     return;
@@ -700,11 +864,11 @@ async function checkOrchestratorModelAndSecret(
 
   if (!provider) {
     out.add({
-      id: 'secrets.orchestrator',
+      id: secretCheckId,
       category: 'secrets',
-      title: 'Orchestrator model API key',
+      title: `${roleLabel} model credentials`,
       status: 'skip',
-      message: `orchestrator.apiKeyEnvVar is not configured (unknown provider "${providerId}")`,
+      message: `apiKeyEnvVar is not configured (unknown provider "${providerId}")`,
     });
     return;
   }
@@ -712,22 +876,22 @@ async function checkOrchestratorModelAndSecret(
   const authCheck = await models.checkAuth(providerId);
   if (authCheck) {
     out.add({
-      id: 'secrets.orchestrator',
+      id: secretCheckId,
       category: 'secrets',
-      title: 'Orchestrator model API key',
+      title: `${roleLabel} model credentials`,
       status: 'pass',
-      message: `Orchestrator provider "${providerId}" credentials resolved (${authCheck.source ?? authCheck.type})`,
+      message: `${roleLabel} provider "${providerId}" credentials resolved (${authCheck.source ?? authCheck.type})`,
     });
     return;
   }
 
   out.add({
-    id: 'secrets.orchestrator',
+    id: secretCheckId,
     category: 'secrets',
-    title: 'Orchestrator model API key',
+    title: `${roleLabel} model credentials`,
     status: 'warn',
-    message: `No credentials detected for Orchestrator provider "${providerId}"`,
-    hint: 'Set orchestrator.apiKeyEnvVar in config.jsonc, export the provider API key environment variable, or sign in via ~/.pi/agent/auth.json.',
+    message: `No credentials detected for ${roleLabel} provider "${providerId}"`,
+    hint: 'Run `specovo login` for OAuth providers, save the provider API key into ~/.specovo/.env, or sign in via ~/.pi/agent/auth.json.',
   });
 }
 
@@ -842,23 +1006,66 @@ async function checkProjectRepository(
     '--quiet',
     `refs/heads/${project.baseBranch}`,
   ]);
+  if (branch.exitCode === 0) {
+    out.add({
+      id,
+      category: 'config',
+      title,
+      status: 'pass',
+      message: `${project.repoPath} has baseBranch "${project.baseBranch}"`,
+      details: { repoPath: project.repoPath, baseBranch: project.baseBranch },
+    });
+    return;
+  }
+
+  // Greenfield empty Git repositories (`git init --initial-branch=<baseBranch>` with zero commits)
+  // have an unborn HEAD pointing to `refs/heads/<baseBranch>`.
+  const headCommit = await probe.runCommand(gitPath, [
+    '-C',
+    project.repoPath,
+    'rev-parse',
+    '--verify',
+    '--quiet',
+    'HEAD',
+  ]);
+  if (headCommit.exitCode !== 0) {
+    const unbornBranch = await probe.runCommand(gitPath, [
+      '-C',
+      project.repoPath,
+      'symbolic-ref',
+      '--short',
+      '-q',
+      'HEAD',
+    ]);
+    if (unbornBranch.exitCode === 0 && unbornBranch.stdout.trim() === project.baseBranch) {
+      out.add({
+        id,
+        category: 'config',
+        title,
+        status: 'pass',
+        message: `${project.repoPath} is an empty greenfield Git repository on unborn baseBranch "${project.baseBranch}"`,
+        details: { repoPath: project.repoPath, baseBranch: project.baseBranch, unbornHead: true },
+      });
+      return;
+    }
+  }
+
   out.add({
     id,
     category: 'config',
     title,
-    status: branch.exitCode === 0 ? 'pass' : 'fail',
-    message:
-      branch.exitCode === 0
-        ? `${project.repoPath} has baseBranch "${project.baseBranch}"`
-        : `Configured baseBranch "${project.baseBranch}" does not exist in ${project.repoPath}`,
+    status: 'fail',
+    message: `Configured baseBranch "${project.baseBranch}" does not exist in ${project.repoPath}`,
     details: { repoPath: project.repoPath, baseBranch: project.baseBranch },
   });
 }
 
 function checkProjectTasks(
   store: SpecovoStore,
-  globalConfig: GlobalConfig | undefined,
+  globalConfig: Config | undefined,
+  projectOverrideConfig: Config | undefined,
   project: ProjectConfig,
+  referencedHarnesses: Map<CodingHarness, Set<string>>,
   out: CheckCollector,
 ): void {
   const stateDir = store.paths.stateDir(project.id);
@@ -884,7 +1091,13 @@ function checkProjectTasks(
     try {
       const task = store.readTaskState(project.id, slug);
       if (globalConfig) {
-        resolveSlotsFromConfigs(globalConfig, project, task);
+        const effective = resolveEffectiveConfigFromLayers({
+          globalConfig,
+          projectOverrideConfig,
+          taskState: task,
+        });
+        addHarnessReference(referencedHarnesses, effective.development.coder.harness, `task:${project.id}/${slug}:coder`);
+        addHarnessReference(referencedHarnesses, effective.development.reviewer.harness, `task:${project.id}/${slug}:reviewer`);
       }
       valid += 1;
     } catch (error) {
@@ -904,15 +1117,29 @@ function checkProjectTasks(
   });
 }
 
+function addHarnessReference(
+  map: Map<CodingHarness, Set<string>>,
+  harness: CodingHarness,
+  source: string,
+): void {
+  let set = map.get(harness);
+  if (!set) {
+    set = new Set();
+    map.set(harness, set);
+  }
+  set.add(source);
+}
+
 async function checkProjects(
   probe: HostProbe,
   store: SpecovoStore,
-  globalConfig: GlobalConfig | undefined,
+  globalConfig: Config | undefined,
+  models: Models | undefined,
   gitPath: string | undefined,
-  env: NodeJS.ProcessEnv,
+  effectiveEnv: NodeJS.ProcessEnv,
+  referencedHarnesses: Map<CodingHarness, Set<string>>,
   out: CheckCollector,
-): Promise<ReadonlySet<string>> {
-  const referencedPresets = new Set<string>();
+): Promise<void> {
   const dirs = listProjectDirectories(store);
   if (dirs.length === 0) {
     out.add({
@@ -921,9 +1148,9 @@ async function checkProjects(
       title: 'Projects (Tier 2)',
       status: 'warn',
       message: 'No projects are configured under projects/<id>/project.jsonc',
-      hint: 'Run `specovo init --project <id> --repo /abs/path/to/repo` to scaffold a project binding.',
+      hint: 'Bind a repository in Feishu via `@Bot /abs/path/to/repo` (as Global Admin) or run `specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
     });
-    return referencedPresets;
+    return;
   }
 
   const validProjects: ProjectConfig[] = [];
@@ -948,12 +1175,10 @@ async function checkProjects(
       });
       continue;
     }
+
     let project: ProjectConfig;
     try {
       project = store.readProjectConfig(dir.dirName);
-      if (globalConfig) {
-        resolveSlotsFromConfigs(globalConfig, project);
-      }
     } catch (error) {
       out.add({
         id: `config.project.${dir.dirName}`,
@@ -965,46 +1190,94 @@ async function checkProjects(
       });
       continue;
     }
+
+    let projectOverride: Config | undefined;
+    let projectEffective: ResolvedEffectiveConfig | undefined;
+    const hasOverrideFile = store.hasProjectOverrideConfig(project.id);
+    if (hasOverrideFile) {
+      try {
+        projectOverride = store.readProjectOverrideConfig(project.id);
+        if (globalConfig) {
+          projectEffective = resolveEffectiveConfigFromLayers({
+            globalConfig,
+            projectOverrideConfig: projectOverride,
+          });
+        }
+        out.add({
+          id: `config.project_override.${project.id}`,
+          category: 'config',
+          title: `projects/${project.id}/config.jsonc`,
+          status: 'pass',
+          message: projectEffective
+            ? `Valid overrides (orchestrator ${projectEffective.workflow.orchestrator.provider}/${projectEffective.workflow.orchestrator.model}, subagent ${projectEffective.workflow.subagent.provider}/${projectEffective.workflow.subagent.model}, coder ${projectEffective.development.coder.harness}, reviewer ${projectEffective.development.reviewer.harness})`
+            : 'Valid project override config.jsonc',
+        });
+      } catch (error) {
+        out.add({
+          id: `config.project_override.${project.id}`,
+          category: 'config',
+          title: `projects/${project.id}/config.jsonc`,
+          status: 'fail',
+          message: describeError(error),
+          hint: `Fix projects/${project.id}/config.jsonc against schemas/config.schema.json.`,
+        });
+      }
+    } else if (globalConfig) {
+      projectEffective = resolveEffectiveConfigFromLayers({ globalConfig });
+    }
+
     out.add({
       id: `config.project.${project.id}`,
       category: 'config',
       title: `project.jsonc (${project.id})`,
       status: 'pass',
-      message: `Valid (initialized: ${project.initialized}, coder: ${project.defaults.coder}, reviewer: ${project.defaults.reviewer})`,
+      message: projectEffective
+        ? `Valid (initialized: ${project.initialized}, chatId: ${project.chatId}, coder: ${projectEffective.development.coder.harness}, reviewer: ${projectEffective.development.reviewer.harness})`
+        : `Valid (initialized: ${project.initialized}, chatId: ${project.chatId})`,
     });
     validProjects.push(project);
-    referencedPresets.add(project.defaults.coder);
-    referencedPresets.add(project.defaults.reviewer);
-    for (const slug of store.listTaskSlugs(project.id)) {
-      try {
-        const task = store.readTaskState(project.id, slug);
-        if (task.coder) referencedPresets.add(task.coder);
-        if (task.reviewer) referencedPresets.add(task.reviewer);
-      } catch {
-        // Invalid tasks are reported by checkProjectTasks.
+
+    if (projectEffective) {
+      addHarnessReference(
+        referencedHarnesses,
+        projectEffective.development.coder.harness,
+        `project:${project.id}:coder`,
+      );
+      addHarnessReference(
+        referencedHarnesses,
+        projectEffective.development.reviewer.harness,
+        `project:${project.id}:reviewer`,
+      );
+
+      if (models && projectOverride?.workflow?.orchestrator) {
+        await checkWorkflowRoleModelAndSecret({
+          models,
+          roleLabel: `Project "${project.id}" Orchestrator`,
+          modelCheckId: `config.orchestrator.model.${project.id}`,
+          secretCheckId: `secrets.orchestrator.${project.id}`,
+          roleConfig: projectEffective.workflow.orchestrator,
+          effectiveEnv,
+          out,
+        });
+      }
+      if (models && (projectOverride?.workflow?.subagent || projectOverride?.workflow?.orchestrator)) {
+        await checkWorkflowRoleModelAndSecret({
+          models,
+          roleLabel: `Project "${project.id}" Subagent`,
+          modelCheckId: `config.subagent.model.${project.id}`,
+          secretCheckId: `secrets.subagent.${project.id}`,
+          roleConfig: projectEffective.workflow.subagent,
+          effectiveEnv,
+          out,
+        });
       }
     }
 
-    const secretPresent =
-      typeof env[project.appSecretEnvVar] === 'string' && env[project.appSecretEnvVar]!.trim().length > 0;
-    out.add({
-      id: `secrets.feishu.${project.id}`,
-      category: 'secrets',
-      title: `Feishu appSecret (${project.id})`,
-      status: secretPresent ? 'pass' : 'fail',
-      message: secretPresent
-        ? `Environment variable ${project.appSecretEnvVar} is set`
-        : `Environment variable ${project.appSecretEnvVar} (appSecretEnvVar) is not set`,
-      ...(secretPresent
-        ? {}
-        : { hint: `Export ${project.appSecretEnvVar} in the service environment; never store appSecret in .jsonc files.` }),
-    });
-
     await checkProjectRepository(probe, gitPath, project, out);
-    checkProjectTasks(store, globalConfig, project, out);
+    checkProjectTasks(store, globalConfig, projectOverride, project, referencedHarnesses, out);
   }
 
-  // Cross-project isolation: Mode B 1:1 bindings and non-overlapping Target Repositories.
+  // Cross-project isolation: unique Feishu group `chatId` and non-overlapping Target Repositories.
   const conflicts: string[] = [];
   for (let i = 0; i < validProjects.length; i += 1) {
     for (let j = i + 1; j < validProjects.length; j += 1) {
@@ -1012,9 +1285,6 @@ async function checkProjects(
       const b = validProjects[j]!;
       if (pathsOverlap(a.repoPath, b.repoPath)) {
         conflicts.push(`repoPath of "${a.id}" and "${b.id}" overlap`);
-      }
-      if (a.appId === b.appId) {
-        conflicts.push(`"${a.id}" and "${b.id}" share Feishu appId ${a.appId}`);
       }
       if (a.chatId === b.chatId) {
         conflicts.push(`"${a.id}" and "${b.id}" share Feishu chatId ${a.chatId}`);
@@ -1028,114 +1298,58 @@ async function checkProjects(
     status: conflicts.length === 0 ? 'pass' : 'fail',
     message:
       conflicts.length === 0
-        ? `${validProjects.length} project(s) with distinct repositories, Bots, and groups`
+        ? `${validProjects.length} project(s) with distinct repositories and Feishu groups`
         : conflicts.join('; '),
   });
-  return referencedPresets;
 }
 
-async function checkRegisteredAgents(
+async function checkDevelopmentHarnesses(
   probe: HostProbe,
-  globalConfig: GlobalConfig | undefined,
-  referencedPresets: ReadonlySet<string>,
-  env: NodeJS.ProcessEnv,
+  globalConfig: Config | undefined,
+  referencedHarnesses: ReadonlyMap<CodingHarness, ReadonlySet<string>>,
   out: CheckCollector,
 ): Promise<void> {
   if (!globalConfig) {
     out.add({
       id: 'agents.cli',
       category: 'agents',
-      title: 'Registered coding CLIs',
+      title: 'Development coding harnesses',
       status: 'skip',
       message: 'Skipped because config.jsonc is invalid or missing',
     });
     return;
   }
-  const presetsByEngine = new Map<string, string[]>();
-  for (const [presetKey, preset] of Object.entries(globalConfig.agents)) {
-    const list = presetsByEngine.get(preset.cli) ?? [];
-    list.push(presetKey);
-    presetsByEngine.set(preset.cli, list);
-  }
-  if (presetsByEngine.size === 0) {
-    out.add({
-      id: 'agents.cli',
-      category: 'agents',
-      title: 'Registered coding CLIs',
-      status: 'fail',
-      message: 'config.jsonc agents registers zero CLI presets',
-    });
-    return;
-  }
 
-  const engineResults: Array<{
-    engine: string;
-    presets: string[];
-    referenced: string[];
-    resolved: string | undefined;
-  }> = [];
-  for (const engine of [...presetsByEngine.keys()].sort()) {
-    const presets = presetsByEngine.get(engine)!;
-    const referenced = presets.filter((key) => referencedPresets.has(key));
-    const resolved = await probe.resolveExecutable(engine);
-    engineResults.push({ engine, presets, referenced, resolved });
+  const resolvedPaths = new Map<CodingHarness, string | undefined>();
+  for (const harness of CODING_HARNESS_VALUES) {
+    resolvedPaths.set(harness, await probe.resolveExecutable(harness));
   }
+  const anyInstalled = [...resolvedPaths.values()].some((p) => p !== undefined);
 
-  const anyEngineInstalled = engineResults.some((entry) => entry.resolved !== undefined);
-  for (const entry of engineResults) {
-    const isRequired = entry.referenced.length > 0 || !anyEngineInstalled;
-    const status: DiagnosticStatus = entry.resolved ? 'pass' : isRequired ? 'fail' : 'warn';
+  for (const harness of CODING_HARNESS_VALUES) {
+    const resolved = resolvedPaths.get(harness);
+    const sources = [...(referencedHarnesses.get(harness) ?? [])].sort();
+    const isReferenced = sources.length > 0 || !anyInstalled;
+    const preLoginHint = HARNESS_PRELOGIN_HINTS[harness];
+    const status: DiagnosticStatus = resolved ? 'pass' : isReferenced ? 'fail' : 'skip';
+
     out.add({
-      id: `agents.${entry.engine}`,
+      id: `agents.${harness}`,
       category: 'agents',
-      title: `${entry.engine} CLI`,
+      title: `${harness} coding harness`,
       status,
-      message: entry.resolved
-        ? `${entry.engine} resolved at ${entry.resolved} (presets: ${entry.presets.join(', ')})`
-        : isRequired
-          ? `\`${entry.engine}\` is not on PATH and is required by presets: ${(entry.referenced.length > 0 ? entry.referenced : entry.presets).join(', ')}`
-          : `\`${entry.engine}\` is not on PATH (unused presets: ${entry.presets.join(', ')})`,
+      message: resolved
+        ? `${harness} resolved at ${resolved}${sources.length > 0 ? ` (used by: ${sources.join(', ')})` : ''} — ensure pre-authenticated before tasks run`
+        : isReferenced
+          ? `\`${harness}\` is not on PATH and is required by: ${sources.join(', ') || 'development config'}`
+          : `\`${harness}\` is not on PATH (optional; not referenced by active defaults)`,
       details: {
-        presets: entry.presets,
-        referencedPresets: entry.referenced,
-        ...(entry.resolved ? { path: entry.resolved } : {}),
+        harness,
+        referencedBy: sources,
+        preLoginHint,
+        ...(resolved ? { path: resolved } : {}),
       },
-      ...(entry.resolved
-        ? {}
-        : {
-            hint: `Install and log in to the ${entry.engine} CLI for the service user, or remove unused presets from config.jsonc.`,
-          }),
-    });
-  }
-
-  // Validate declared `envVars` on each CLI preset without ever printing secret values.
-  for (const [presetKey, preset] of Object.entries(globalConfig.agents).sort(([a], [b]) =>
-    a.localeCompare(b),
-  )) {
-    const requiredEnvVars = preset.envVars ?? [];
-    if (requiredEnvVars.length === 0) {
-      continue;
-    }
-    const missing = requiredEnvVars.filter(
-      (varName) => typeof env[varName] !== 'string' || env[varName]!.trim().length === 0,
-    );
-    const isReferenced = referencedPresets.has(presetKey);
-    const status: DiagnosticStatus =
-      missing.length === 0 ? 'pass' : isReferenced ? 'fail' : 'warn';
-    out.add({
-      id: `secrets.agent.${presetKey}`,
-      category: 'secrets',
-      title: `CLI preset envVars (${presetKey})`,
-      status,
-      message:
-        missing.length === 0
-          ? `All declared envVars are set (${requiredEnvVars.join(', ')})`
-          : `Missing declared envVar(s) for preset "${presetKey}": ${missing.join(', ')}`,
-      ...(missing.length === 0
-        ? {}
-        : {
-            hint: `Export ${missing.join(', ')} in the service environment before running tasks with preset "${presetKey}".`,
-          }),
+      ...(resolved ? {} : isReferenced ? { hint: preLoginHint } : {}),
     });
   }
 }
@@ -1153,8 +1367,8 @@ export function summarizeChecks(checks: readonly DiagnosticCheck[]): DoctorSumma
  * `SPECOVO_HOME`, never contacts Feishu, and never prints secret values.
  */
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
-  const env = options.env ?? process.env;
-  const probe = options.probe ?? new NodeHostProbe({ env });
+  const baseEnv = options.env ?? process.env;
+  const probe = options.probe ?? new NodeHostProbe({ env: baseEnv });
   const now = options.now ?? (() => new Date());
   const out = new CheckCollector();
 
@@ -1167,7 +1381,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
 
   let specovoHome: string;
   try {
-    specovoHome = resolveSpecovoHome(options.homeDir, env);
+    specovoHome = resolveSpecovoHome(options.homeDir, baseEnv);
   } catch (error) {
     out.add({
       id: 'home.directory',
@@ -1179,7 +1393,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     const checks = out.checks;
     return {
       ok: false,
-      specovoHome: options.homeDir ?? env.SPECOVO_HOME ?? '',
+      specovoHome: options.homeDir ?? baseEnv.SPECOVO_HOME ?? '',
       generatedAt: now().toISOString(),
       summary: summarizeChecks(checks),
       checks,
@@ -1187,27 +1401,94 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   }
 
   const homeUsable = await checkHomeDirectory(probe, specovoHome, out);
-  let globalConfig: GlobalConfig | undefined;
-  let referencedPresets: ReadonlySet<string> = new Set();
+  let globalConfig: Config | undefined;
+  const referencedHarnesses = new Map<CodingHarness, Set<string>>();
+
   if (homeUsable) {
-    const store = new SpecovoStore({ homeDir: specovoHome, env });
-    globalConfig = checkGlobalConfig(store, out);
+    const store = new SpecovoStore({ homeDir: specovoHome, env: baseEnv });
+    const effectiveEnv = loadSpecovoDotEnv(store.paths.dotEnvPath, baseEnv);
+
+    await checkPrivateSecretFile(
+      probe,
+      store.paths.dotEnvPath,
+      'secrets.dotenv',
+      'Local secrets file (.env)',
+      out,
+    );
+    await checkPrivateSecretFile(
+      probe,
+      store.paths.authPath,
+      'secrets.auth',
+      'OAuth credentials file (auth.json)',
+      out,
+    );
+
+    checkFeishuConfigAndSecret(store, effectiveEnv, out);
+    const globalResult = checkGlobalConfig(store, out);
+    globalConfig = globalResult.config;
     checkSchemaFiles(store, out);
     checkCuratedSkills(store, out);
-    if (globalConfig) {
-      await checkOrchestratorModelAndSecret(store, globalConfig, env, options.piAuthPath, out);
+
+    let models: Models | undefined;
+    if (globalConfig && globalResult.effective) {
+      addHarnessReference(
+        referencedHarnesses,
+        globalResult.effective.development.coder.harness,
+        'global:coder',
+      );
+      addHarnessReference(
+        referencedHarnesses,
+        globalResult.effective.development.reviewer.harness,
+        'global:reviewer',
+      );
+
+      models = createConfiguredModels({
+        store,
+        env: effectiveEnv,
+        ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
+      });
+
+      await checkWorkflowRoleModelAndSecret({
+        models,
+        roleLabel: 'Orchestrator',
+        modelCheckId: 'config.orchestrator.model',
+        secretCheckId: 'secrets.orchestrator',
+        roleConfig: globalResult.effective.workflow.orchestrator,
+        effectiveEnv,
+        out,
+      });
+      await checkWorkflowRoleModelAndSecret({
+        models,
+        roleLabel: 'Subagent',
+        modelCheckId: 'config.subagent.model',
+        secretCheckId: 'secrets.subagent',
+        roleConfig: globalResult.effective.workflow.subagent,
+        effectiveEnv,
+        out,
+      });
     }
-    referencedPresets = await checkProjects(probe, store, globalConfig, gitPath, env, out);
+
+    await checkProjects(
+      probe,
+      store,
+      globalConfig,
+      models,
+      gitPath,
+      effectiveEnv,
+      referencedHarnesses,
+      out,
+    );
   } else {
     out.add({
       id: 'config.global',
       category: 'config',
-      title: 'config.jsonc (Tier 1)',
+      title: 'config.jsonc (Global workflow & development defaults)',
       status: 'skip',
       message: 'Skipped because SPECOVO_HOME is unavailable',
     });
   }
-  await checkRegisteredAgents(probe, globalConfig, referencedPresets, env, out);
+
+  await checkDevelopmentHarnesses(probe, globalConfig, referencedHarnesses, out);
 
   const checks = out.checks;
   const summary = summarizeChecks(checks);

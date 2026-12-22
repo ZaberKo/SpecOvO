@@ -20,39 +20,39 @@
   <text class="band-title" x="56" y="43" fill="#1D4ED8">1 · FEISHU / LARK COLLABORATION &amp; GOVERNANCE</text>
 
   <rect class="card" x="56" y="53" width="268" height="52" rx="8" stroke="#93C5FD" />
-  <text class="card-title" x="190" y="74" text-anchor="middle">@Bot Group Threads</text>
-  <text class="card-sub" x="190" y="93" text-anchor="middle">Requests · Adaptive Q&amp;A · Progress</text>
+  <text class="card-title" x="190" y="74" text-anchor="middle">Single Global Feishu Bot</text>
+  <text class="card-sub" x="190" y="93" text-anchor="middle">1 Group (chatId) = 1 Repo · @Bot Threads</text>
 
   <rect class="card" x="346" y="53" width="268" height="52" rx="8" stroke="#93C5FD" />
   <text class="card-title" x="480" y="74" text-anchor="middle">Cloud Docs &amp; DM Approvals</text>
   <text class="card-sub" x="480" y="93" text-anchor="middle">Gate 1 (Spec) · Gate 2 (Live Proof)</text>
 
   <rect class="card" x="636" y="53" width="268" height="52" rx="8" stroke="#93C5FD" />
-  <text class="card-title" x="770" y="74" text-anchor="middle">Bitable Control Boards</text>
-  <text class="card-sub" x="770" y="93" text-anchor="middle">Role Locks · 2-Way .jsonc Sync</text>
+  <text class="card-title" x="770" y="74" text-anchor="middle">Symmetric 4-Row Base Boards</text>
+  <text class="card-sub" x="770" y="93" text-anchor="middle">Global &amp; Project Config · 2-Way Sync</text>
 
   <!-- Connector 1 <-> 2 -->
   <line x1="480" y1="122" x2="480" y2="150" stroke="#64748B" stroke-width="1.75" marker-start="url(#arrow)" marker-end="url(#arrow)" />
-  <rect x="352" y="125" width="256" height="22" rx="11" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1" />
-  <text class="badge-text" x="480" y="140" text-anchor="middle">WebSocket (WSClient) · Zero Public IP</text>
+  <rect x="346" y="125" width="268" height="22" rx="11" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1" />
+  <text class="badge-text" x="480" y="140" text-anchor="middle">Single WSClient · Zero Public IP</text>
 
   <!-- Layer 2: SpecOvO Daemon -->
   <rect x="36" y="154" width="888" height="104" rx="12" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1.5" />
-  <text class="band-title" x="56" y="175" fill="#6D28D9">2 · SPECOVO LINUX SERVICE (PI-DURABLE)</text>
+  <text class="band-title" x="56" y="175" fill="#6D28D9">2 · SPECOVO LINUX SERVICE (PI-DURABLE WORKFLOW)</text>
 
   <rect class="card" x="56" y="186" width="268" height="58" rx="8" stroke="#C4B5FD" />
-  <text class="card-title" x="190" y="209" text-anchor="middle">Orchestrator (Bot)</text>
-  <text class="card-sub" x="190" y="228" text-anchor="middle">spec-grill · spec-plan · spec-sync</text>
+  <text class="card-title" x="190" y="209" text-anchor="middle">Orchestrator (14 Skills)</text>
+  <text class="card-sub" x="190" y="228" text-anchor="middle">spec-* · lark-* · Chat Overrides</text>
 
   <line x1="326" y1="215" x2="344" y2="215" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrow)" />
 
   <rect class="card" x="346" y="186" width="268" height="58" rx="8" stroke="#C4B5FD" />
-  <text class="card-title" x="480" y="209" text-anchor="middle">Generic Subagent</text>
-  <text class="card-sub" x="480" y="228" text-anchor="middle">spec-apply · spec-verify · ask_bot</text>
+  <text class="card-title" x="480" y="209" text-anchor="middle">Generic Subagent (12 Skills)</text>
+  <text class="card-sub" x="480" y="228" text-anchor="middle">spec-apply/verify · coding-harnesses</text>
 
   <rect class="card" x="636" y="186" width="268" height="58" rx="8" stroke="#C4B5FD" />
   <text class="card-title" x="770" y="209" text-anchor="middle">~/.specovo (Local Truth)</text>
-  <text class="card-sub" x="770" y="228" text-anchor="middle">.jsonc · Spec Repo · lark-home</text>
+  <text class="card-sub" x="770" y="228" text-anchor="middle">.env (0600) · feishu/config/project.jsonc</text>
 
   <!-- Connector 2 -> 3 -->
   <line x1="480" y1="262" x2="480" y2="290" stroke="#64748B" stroke-width="1.75" marker-end="url(#arrow)" />
@@ -61,11 +61,11 @@
 
   <!-- Layer 3: Outer Bwrap Sandbox -->
   <rect x="36" y="294" width="888" height="112" rx="12" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.5" stroke-dasharray="6 3" />
-  <text class="band-title" x="56" y="315" fill="#047857">3 · OUTER LINUX BWRAP SANDBOX + HERDR PANES</text>
+  <text class="band-title" x="56" y="315" fill="#047857">3 · OUTER LINUX BWRAP SANDBOX + HERDR DEVELOPMENT PANES</text>
 
   <rect class="card" x="56" y="328" width="268" height="62" rx="8" stroke="#6EE7B7" />
   <text class="card-title" x="190" y="352" text-anchor="middle">Coder Pane (Interactive)</text>
-  <text class="card-sub" x="190" y="372" text-anchor="middle">claude / codex / agy · Code Worktree</text>
+  <text class="card-sub" x="190" y="372" text-anchor="middle">claude / codex / agy / pi · 7 Dev Skills</text>
 
   <rect class="card" x="346" y="328" width="268" height="62" rx="8" stroke="#6EE7B7" />
   <text class="card-title" x="480" y="352" text-anchor="middle">Reviewer Pane (Fresh Blank)</text>

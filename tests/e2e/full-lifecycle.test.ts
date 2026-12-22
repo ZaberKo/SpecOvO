@@ -27,7 +27,6 @@ import {
   type SignalTarget,
 } from '../../src/cli/index.js';
 import {
-  branchExists,
   getRefSha,
   hasAnyCommits,
   isGitRepository,
@@ -36,10 +35,8 @@ import {
 import {
   BitableProvisioner,
   CHANGES_FLOW_FIELDS,
-  GLOBAL_AGENT_FIELDS,
-  INHERIT_PROJECT_DEFAULT_OPTION,
+  CONFIG_TABLE_FIELDS as ROLE_CONFIG_FIELDS,
   InMemoryBitableApiClient,
-  PROJECT_CONFIG_FIELDS,
   type InboundEventResult,
 } from '../../src/feishu/bitable/index.js';
 import {
@@ -55,7 +52,7 @@ import {
   type FeishuIncomingMessageEvent,
   type FeishuSdkClient,
 } from '../../src/feishu/types.js';
-import { SpecovoStore, createDefaultGlobalConfig } from '../../src/storage/index.js';
+import { SpecovoStore } from '../../src/storage/index.js';
 import {
   INITIALIZATION_TASK_SLUG,
   type SpecovoWorkflowRuntime,
@@ -82,36 +79,31 @@ class SilentDaemonLogger implements DaemonLogger {
   }
 }
 
-interface ProjectBotHarness {
-  readonly projectId: string;
-  readonly botOpenId: string;
-  readonly chatId: string;
-  readonly feishu: FakeFeishuEnvironment;
-  readonly wsClient: FeishuWsClientLike & { started: number; closed: number };
+interface ChatRosterConfig {
   ownerId: string;
   managers: string[];
   members: Array<{ member_id: string; name: string }>;
 }
 
-function createProjectBotHarness(params: {
-  projectId: string;
+interface GlobalBotHarness {
+  readonly botOpenId: string;
+  readonly feishu: FakeFeishuEnvironment;
+  readonly wsClient: FeishuWsClientLike & { started: number; closed: number };
+  readonly rostersByChatId: Map<string, ChatRosterConfig>;
+}
+
+function createGlobalBotHarness(params: {
   botOpenId: string;
-  chatId: string;
-  ownerId: string;
-  managers: string[];
-  members: Array<{ member_id: string; name: string }>;
-}): ProjectBotHarness {
+  rosters: Record<string, ChatRosterConfig>;
+}): GlobalBotHarness {
   const feishu = createFakeFeishuEnvironment();
   const baseRequest = feishu.client.request.bind(feishu.client);
+  const rostersByChatId = new Map<string, ChatRosterConfig>(Object.entries(params.rosters));
 
-  const harness: ProjectBotHarness = {
-    projectId: params.projectId,
+  const harness: GlobalBotHarness = {
     botOpenId: params.botOpenId,
-    chatId: params.chatId,
     feishu,
-    ownerId: params.ownerId,
-    managers: [...params.managers],
-    members: [...params.members],
+    rostersByChatId,
     wsClient: {
       started: 0,
       closed: 0,
@@ -124,7 +116,6 @@ function createProjectBotHarness(params: {
     },
   };
 
-  // Augment FakeFeishuEnvironment client with bot info and chat role endpoints used by MultiProjectFeishuGateway.
   const clientRecord = feishu.client as unknown as Record<string, unknown>;
   clientRecord.request = async (req: {
     method: string;
@@ -144,22 +135,36 @@ function createProjectBotHarness(params: {
     chatMembers?: unknown;
   };
   existingIm.chat = {
-    get: async () => ({
-      code: 0,
-      data: {
-        owner_id: harness.ownerId,
-        user_manager_id_list: [...harness.managers],
-      },
-    }),
+    get: async (req?: { path?: { chat_id?: string } }) => {
+      const chatId = req?.path?.chat_id ?? '';
+      const roster = rostersByChatId.get(chatId);
+      if (!roster) {
+        throw new Error(`Unknown test chat_id "${chatId}"`);
+      }
+      return {
+        code: 0,
+        data: {
+          owner_id: roster.ownerId,
+          user_manager_id_list: [...roster.managers],
+        },
+      };
+    },
   };
   existingIm.chatMembers = {
-    get: async () => ({
-      code: 0,
-      data: {
-        items: [...harness.members],
-        has_more: false,
-      },
-    }),
+    get: async (req?: { path?: { chat_id?: string } }) => {
+      const chatId = req?.path?.chat_id ?? '';
+      const roster = rostersByChatId.get(chatId);
+      if (!roster) {
+        throw new Error(`Unknown test chat_id "${chatId}"`);
+      }
+      return {
+        code: 0,
+        data: {
+          items: [...roster.members],
+          has_more: false,
+        },
+      };
+    },
   };
 
   return harness;
@@ -277,14 +282,15 @@ function buildGroupPlainEvent(params: {
   };
 }
 
-describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () => {
+describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycle Suite', () => {
   it(
-    'exercises multi-project isolation, pre-init Member block, empty & legacy Maintainer onboarding, Gate-1 inline comment Round-2 folding + yellow checker lock, Coder+Reviewer Must-Fix rework + mid-flight Q&A + Bot-steered live Spec revision, concurrent Spec-first merge reconciliation, 3-tier Bitable sync + paired revert, and CLI/daemon restart recovery',
+    'exercises single global Bot multi-group routing, Global Admin @Bot unbound-group registration, pre-init Member block, empty & legacy Maintainer onboarding, Gate-1 inline comment Round-2 folding + yellow checker lock, Coder+Reviewer rework + mid-flight Q&A + Bot-steered Spec revision, concurrent Spec-first merge reconciliation, symmetric 4-row Bitable sync + task overrides + paired revert, and .env-backed CLI/daemon restart recovery',
     async () => {
       const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-e2e-full-'));
       const specovoHome = path.join(tempRoot, 'specovo-home');
       const flagsRepoPath = path.join(tempRoot, 'repos', 'greenfield-flags');
       const exportRepoPath = path.join(tempRoot, 'repos', 'legacy-export');
+      const billingRepoPath = path.join(tempRoot, 'repos', 'billing-svc');
 
       // Project 1: Empty Target Code Repo on non-main branch `develop`.
       await fs.mkdir(flagsRepoPath, { recursive: true });
@@ -307,48 +313,68 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
       await runGit(exportRepoPath, ['commit', '-m', 'Initial legacy export service on release']);
       const initialExportTrackedFiles = (await runGit(exportRepoPath, ['ls-files'])).stdout;
 
+      // Project 3: Unbound repository that will be registered directly from Feishu chat by `ou_global_admin`!
+      await fs.mkdir(billingRepoPath, { recursive: true });
+      await runGit(billingRepoPath, ['init', '--initial-branch=main']);
+
+      // Note: secrets are NOT in `env` — they live exclusively in `0600` `~/.specovo/.env`!
       const env: NodeJS.ProcessEnv = {
-        ...process.env,
+        PATH: process.env.PATH,
+        HOME: tempRoot,
         SPECOVO_HOME: specovoHome,
-        FEISHU_FLAGS_SECRET: 'flags-bot-secret-env-only',
-        FEISHU_EXPORT_SECRET: 'export-bot-secret-env-only',
-        FAUX_ORCH_API_KEY: 'faux-orch-key-env-only',
       };
 
+      const GLOBAL_BOT_OPEN_ID = 'ou_global_bot';
       const store = new SpecovoStore({ homeDir: specovoHome, env });
-      const baseGlobal = createDefaultGlobalConfig();
-      store.initializeSync({
-        ...baseGlobal,
-        globalAdmins: ['ou_global_admin'],
-        orchestrator: {
-          provider: 'faux-orch',
-          model: 'faux-orch-v1',
-          apiKeyEnvVar: 'FAUX_ORCH_API_KEY',
-          baseUrl: 'https://faux-orch.local/v1',
-          maxReworkRounds: 3,
+      store.initializeSync(
+        {
+          workflow: {
+            orchestrator: {
+              provider: 'faux-orch',
+              model: 'faux-orch-v1',
+              apiKeyEnvVar: 'FAUX_ORCH_API_KEY',
+              baseUrl: 'https://faux-orch.local/v1',
+            },
+            subagent: {
+              thinkingLevel: 'low',
+            },
+          },
+          development: {
+            coder: {
+              harness: 'claude',
+              model: 'claude-sonnet-4-6',
+              permission: 'auto',
+              args: [],
+            },
+            reviewer: {
+              harness: 'codex',
+              model: 'gpt-5-codex',
+            },
+          },
         },
-        agents: {
-          cc: { cli: 'claude', model: 'claude-sonnet-4-6', args: [] },
-          'cc-opus': { cli: 'claude', model: 'claude-opus-4-6', args: ['--effort', 'high'] },
-          codex: { cli: 'codex', model: 'gpt-5-codex', args: [] },
-          agy: { cli: 'agy', model: 'gemini-2.5-pro', args: [] },
+        {
+          appId: 'cli_global_specovo_bot',
+          appSecretEnvVar: 'FEISHU_APP_SECRET',
+          botOpenId: GLOBAL_BOT_OPEN_ID,
+          domain: 'feishu',
+          globalAdmins: ['ou_global_admin'],
         },
+      );
+      store.upsertDotEnv({
+        FEISHU_APP_SECRET: 'global-feishu-bot-secret-in-dotenv-only',
+        FAUX_ORCH_API_KEY: 'faux-orch-key-in-dotenv-only',
       });
 
-      // Both projects start uninitialized (`initialized: false`) with empty rosters synced on startup from Feishu.
+      // Both pre-registered projects start uninitialized (`initialized: false`) with decoupled `project.jsonc`.
       store.writeProjectConfig({
         id: 'greenfield-flags',
         name: 'Greenfield Feature Flags',
         repoPath: flagsRepoPath,
         baseBranch: 'develop',
-        appId: 'cli_flags_app',
-        appSecretEnvVar: 'FEISHU_FLAGS_SECRET',
-        botOpenId: 'ou_flags_bot',
         chatId: 'oc_flags_group',
         maintainers: [],
         members: [],
         initialized: false,
-        defaults: { coder: 'cc', reviewer: 'codex' },
       });
 
       store.writeProjectConfig({
@@ -356,48 +382,46 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         name: 'Legacy Export Service',
         repoPath: exportRepoPath,
         baseBranch: 'release',
-        appId: 'cli_export_app',
-        appSecretEnvVar: 'FEISHU_EXPORT_SECRET',
-        botOpenId: 'ou_export_bot',
         chatId: 'oc_export_group',
         maintainers: [],
         members: [],
         initialized: false,
-        defaults: { coder: 'cc', reviewer: 'cc' },
       });
 
-      const flagsBot = createProjectBotHarness({
-        projectId: 'greenfield-flags',
-        botOpenId: 'ou_flags_bot',
-        chatId: 'oc_flags_group',
-        ownerId: 'ou_flags_owner',
-        managers: [],
-        members: [
-          { member_id: 'ou_flags_owner', name: 'Flags Owner' },
-          { member_id: 'ou_flags_member', name: 'Flags Member' },
-          { member_id: 'ou_flags_bot', name: 'Flags Bot' },
-        ],
+      const globalBot = createGlobalBotHarness({
+        botOpenId: GLOBAL_BOT_OPEN_ID,
+        rosters: {
+          oc_flags_group: {
+            ownerId: 'ou_flags_owner',
+            managers: [],
+            members: [
+              { member_id: 'ou_flags_owner', name: 'Flags Owner' },
+              { member_id: 'ou_flags_member', name: 'Flags Member' },
+              { member_id: GLOBAL_BOT_OPEN_ID, name: 'SpecOvO' },
+            ],
+          },
+          oc_export_group: {
+            ownerId: 'ou_maint_a',
+            managers: ['ou_maint_b'],
+            members: [
+              { member_id: 'ou_maint_a', name: 'Maintainer Alice' },
+              { member_id: 'ou_maint_b', name: 'Maintainer Bob' },
+              { member_id: 'ou_member_1', name: 'Dev One' },
+              { member_id: 'ou_member_2', name: 'Dev Two' },
+              { member_id: GLOBAL_BOT_OPEN_ID, name: 'SpecOvO' },
+            ],
+          },
+          oc_billing_group: {
+            ownerId: 'ou_global_admin',
+            managers: [],
+            members: [
+              { member_id: 'ou_global_admin', name: 'Global Admin' },
+              { member_id: 'ou_member_1', name: 'Dev One' },
+              { member_id: GLOBAL_BOT_OPEN_ID, name: 'SpecOvO' },
+            ],
+          },
+        },
       });
-
-      const exportBot = createProjectBotHarness({
-        projectId: 'legacy-export',
-        botOpenId: 'ou_export_bot',
-        chatId: 'oc_export_group',
-        ownerId: 'ou_maint_a',
-        managers: ['ou_maint_b'],
-        members: [
-          { member_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          { member_id: 'ou_maint_b', name: 'Maintainer Bob' },
-          { member_id: 'ou_member_1', name: 'Dev One' },
-          { member_id: 'ou_member_2', name: 'Dev Two' },
-          { member_id: 'ou_export_bot', name: 'Export Bot' },
-        ],
-      });
-
-      const botsByProject = new Map<string, ProjectBotHarness>([
-        ['greenfield-flags', flagsBot],
-        ['legacy-export', exportBot],
-      ]);
 
       const fauxOrch = fauxProvider({
         provider: 'faux-orch',
@@ -420,7 +444,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         ),
       );
 
-      // Pluggable Legacy Spec Bootstrap Skill hook for non-empty repositories.
       const legacyProbedPaths: string[] = [];
       let legacyInterviewStep = 0;
       const legacyBootstrapSkill: LegacySpecBootstrapSkillHook = {
@@ -452,7 +475,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         },
       };
 
-      // Configurable bash executor driving mid-flight Q&A + live steer_subagent, bounded Must-Fix rework, and Spec-first reconciliation.
       const recordedBashRequests: SandboxedBashRequest[] = [];
       const coderRoundBySlug = new Map<string, number>();
       const reviewerRoundBySlug = new Map<string, number>();
@@ -483,14 +505,12 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const isCoder = req.command.includes('Execute spec-apply for approved change');
 
         if (isCoder && req.codeWorktreePath && req.specWorktreePath) {
-          // Case A: Mid-flight Q&A + live `steer_subagent` Spec update on Task A's initial post-Gate-1 run.
           if (slug === 'task-a-bom' && holdFirstRunOfTaskA) {
             holdFirstRunOfTaskA = false;
             taskAFirstCoderStartedResolve();
             await releaseTaskAFirstCoder;
           }
 
-          // Case B: Hold background CLI run on `greenfield-flags` so daemon restart recovers active coding state.
           if (slug === 'add-rollout-rule' && holdRestartTask) {
             restartTaskCoderStartedResolve();
             return new Promise((resolve) => {
@@ -504,10 +524,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             });
           }
 
-          // Case C: Post-advance Spec-first merge reconciliation on Task B after Task A advances `release`.
           if (req.command.includes('Post-advance Spec-first merge reconciliation')) {
             reconciliationCoderRan = true;
-            // Verify Spec-first invariant: Task A's capabilities (`export/csv.md` & `audit/log.md`) are ALREADY synced into living `spec/`!
             const syncedOverview = await fs.readFile(
               path.join(req.specWorktreePath, 'OVERVIEW.md'),
               'utf8',
@@ -536,31 +554,29 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             return { exitCode: 0, stdout: 'Reconciled Task A + Task B cleanly.\n', stderr: '' };
           }
 
-          // Normal / Auto-rework Coder pass.
           const round = (coderRoundBySlug.get(slug) ?? 0) + 1;
           coderRoundBySlug.set(slug, round);
           const exportTs = path.join(req.codeWorktreePath, 'src', 'export.ts');
 
           if (slug === 'task-a-bom') {
-            // Initial + steered Coder passes omit RangeError check (triggering Reviewer Round-1 Must-Fix); auto-rework after Reviewer Round 1 fixes it!
             const isMustFixRework = (reviewerRoundBySlug.get('task-a-bom') ?? 0) >= 1;
             const code = !isMustFixRework
               ? [
-                    'export const UTF8_BOM = "\\uFEFF";',
-                    'export function exportCsv(rows: string[][]): string {',
-                    '  return `${UTF8_BOM}${rows.map((r) => r.join(",")).join("\\r\\n")}`;',
-                    '}',
-                    '',
-                  ].join('\n')
-                : [
-                    'export const UTF8_BOM = "\\uFEFF";',
-                    'export const MAX_BATCH_ROWS = 10_000;',
-                    'export function exportCsv(rows: string[][]): string {',
-                    '  if (rows.length > MAX_BATCH_ROWS) throw new RangeError("Batch limit exceeded");',
-                    '  return `${UTF8_BOM}${rows.map((r) => r.join(",")).join("\\r\\n")}`;',
-                    '}',
-                    '',
-                  ].join('\n');
+                  'export const UTF8_BOM = "\\uFEFF";',
+                  'export function exportCsv(rows: string[][]): string {',
+                  '  return `${UTF8_BOM}${rows.map((r) => r.join(",")).join("\\r\\n")}`;',
+                  '}',
+                  '',
+                ].join('\n')
+              : [
+                  'export const UTF8_BOM = "\\uFEFF";',
+                  'export const MAX_BATCH_ROWS = 10_000;',
+                  'export function exportCsv(rows: string[][]): string {',
+                  '  if (rows.length > MAX_BATCH_ROWS) throw new RangeError("Batch limit exceeded");',
+                  '  return `${UTF8_BOM}${rows.map((r) => r.join(",")).join("\\r\\n")}`;',
+                  '}',
+                  '',
+                ].join('\n');
             await fs.writeFile(exportTs, code, 'utf8');
           } else if (slug === 'task-b-quoting') {
             await fs.writeFile(
@@ -624,7 +640,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             reconciliationReviewerRan = true;
           }
 
-          // Task A Round 1 Reviewer reports 1 blocking `Must Fix` defect -> triggers bounded auto-rework!
           if (slug === 'task-a-bom' && revRound === 1) {
             return {
               exitCode: 0,
@@ -648,7 +663,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             };
           }
 
-          // Task A Round 2 Reviewer reports 0 Must Fix + 1 coding-time implicit decision (graded `yellow` at Gate 2).
           const payload =
             slug === 'task-a-bom'
               ? {
@@ -710,6 +724,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
 
       const resolveMemberName = (_projectId: string, openId: string): string => {
         const names: Record<string, string> = {
+          ou_global_admin: 'Global Admin',
           ou_flags_owner: 'Flags Owner',
           ou_flags_member: 'Flags Member',
           ou_maint_a: 'Maintainer Alice',
@@ -720,7 +735,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         return names[openId] ?? openId;
       };
 
-      // Boot real `SpecovoDaemon` with `workflow` wired end-to-end!
       const daemon1 = new SpecovoDaemon({
         homeDir: specovoHome,
         env,
@@ -730,8 +744,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         allowNode24: true,
         gatewayOverrides: {
           syncRolesOnStart: true,
-          createSdkClient: ({ projectId }) => botsByProject.get(projectId)!.feishu.client,
-          createWsClient: ({ projectId }) => botsByProject.get(projectId)!.wsClient,
+          createSdkClient: () => globalBot.feishu.client,
+          createWsClient: () => globalBot.wsClient,
           createEventDispatcher: () =>
             new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
         },
@@ -749,7 +763,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           resolveMemberName,
           heartbeatIntervalMs: 30,
           progressHeartbeatIntervalMs: 40,
-          // Intentionally omit `bitableNotifier` so `SpecovoDaemon` exercises its default Feishu DM `BitableNotifier`!
           onRuntimeCreated: (rt) => {
             activeRuntime = rt;
           },
@@ -762,10 +775,10 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
 
       try {
         // =====================================================================
-        // 1. MULTI-PROJECT STARTUP ROLE SYNC, ISOLATION & PRE-INIT MEMBER BLOCK
+        // 1. SINGLE GLOBAL BOT STARTUP, UNBOUND GROUP REGISTRATION & PRE-INIT
         // =====================================================================
-        expect(flagsBot.wsClient.started).toBe(1);
-        expect(exportBot.wsClient.started).toBe(1);
+        // Strictly ONE global WSClient opened across all bound groups!
+        expect(globalBot.wsClient.started).toBe(1);
         expect(store.readProjectConfig('greenfield-flags').maintainers).toEqual([
           'ou_flags_owner',
         ]);
@@ -779,55 +792,78 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           'ou_member_2',
         ]);
 
-        // Cross-project chatId isolation: message from `oc_flags_group` sent to `legacy-export` Bot is ignored.
-        const wrongChatOutcome = await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        // Unbound Feishu group `oc_billing_group`:
+        // 1A. Non-Global-Admin (`ou_member_1`) mentioning `@Bot` is denied without creating `projects/billing-svc/`!
+        const nonAdminBind = await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({
-            eventId: 'evt_cross_1',
-            messageId: 'om_cross_1',
-            chatId: 'oc_flags_group',
-            senderId: 'ou_flags_owner',
-            botOpenId: 'ou_export_bot',
-            text: 'Wrong group test',
+            eventId: 'evt_unbound_nonadmin',
+            messageId: 'om_unbound_nonadmin',
+            chatId: 'oc_billing_group',
+            senderId: 'ou_member_1',
+            botOpenId: GLOBAL_BOT_OPEN_ID,
+            text: `bind ${billingRepoPath}`,
           }),
         );
-        expect(wrongChatOutcome.kind).toBe('ignored_unbound_chat');
+        expect(nonAdminBind.kind).toBe('denied_unbound_non_admin');
+        expect(store.getProject('billing-svc')).toBeUndefined();
 
-        // Pre-init regular Member `@Bot` attempts on BOTH uninitialized projects are politely blocked!
-        const memberBlockFlags = await gateway1.router.handleIncomingMessage(
-          'greenfield-flags',
+        // 1B. Global Admin (`ou_global_admin`) posts `@Bot bind <billingRepoPath>` -> registers `billing-svc` live!
+        fauxOrch.setResponses([
+          fauxAssistantMessage(
+            'Registered `billing-svc` and started foundational Spec interview.\n\n❓ **Billing Currency**: Will invoices be denominated strictly in integer cents?',
+          ),
+        ]);
+        const adminBind = await gateway1.router.handleIncomingEvent(
+          buildGroupMentionEvent({
+            eventId: 'evt_unbound_admin',
+            messageId: 'om_unbound_admin',
+            chatId: 'oc_billing_group',
+            senderId: 'ou_global_admin',
+            botOpenId: GLOBAL_BOT_OPEN_ID,
+            text: `bind ${billingRepoPath}`,
+          }),
+        );
+        expect(adminBind.kind).toBe('registered_new_project');
+        expect(store.readProjectConfig('billing-svc')).toMatchObject({
+          id: 'billing-svc',
+          repoPath: billingRepoPath,
+          chatId: 'oc_billing_group',
+          maintainers: ['ou_global_admin'],
+          members: ['ou_member_1'],
+          initialized: false,
+        });
+
+        // Pre-init regular Member `@Bot` attempts on uninitialized projects are politely blocked!
+        const memberBlockFlags = await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({
             eventId: 'evt_preinit_flags',
             messageId: 'om_preinit_flags',
             chatId: 'oc_flags_group',
             senderId: 'ou_flags_member',
-            botOpenId: 'ou_flags_bot',
+            botOpenId: GLOBAL_BOT_OPEN_ID,
             text: 'Add percentage rollout rule',
           }),
         );
         expect(memberBlockFlags.kind).toBe('blocked_pre_init_member');
 
-        const memberBlockExport = await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        const memberBlockExport = await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({
             eventId: 'evt_preinit_export',
             messageId: 'om_preinit_export',
             chatId: 'oc_export_group',
             senderId: 'ou_member_1',
-            botOpenId: 'ou_export_bot',
+            botOpenId: GLOBAL_BOT_OPEN_ID,
             text: 'Add UTF-8 BOM prefix',
           }),
         );
         expect(memberBlockExport.kind).toBe('blocked_pre_init_member');
-        expect(flagsBot.feishu.threadReplies.at(-1)?.text).toContain('Project Maintainer');
-        expect(exportBot.feishu.threadReplies.at(-1)?.text).toContain('Project Maintainer');
+        expect(globalBot.feishu.threadReplies.at(-1)?.text).toContain('Project Maintainer');
         expect(await isGitRepository(store.paths.specRepoDir('greenfield-flags'))).toBe(false);
         expect(await isGitRepository(store.paths.specRepoDir('legacy-export'))).toBe(false);
 
         // =====================================================================
         // 2. MAINTAINER FIRST-TIME @BOT ONBOARDING (EMPTY REPO & LEGACY HOOK)
         // =====================================================================
-        // 2A. Empty Repo (`greenfield-flags`) -> foundational `spec-grill` (1 question per turn) -> baseline merge -> `initialized: true`.
         fauxOrch.setResponses([
           fauxAssistantMessage(
             'Starting foundational Spec interview for `greenfield-flags`.\n\n❓ **Evaluation Scope**: Will feature flags evaluate strictly in-process without external database calls?',
@@ -837,24 +873,21 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           ),
         ]);
 
-        await gateway1.router.handleIncomingMessage(
-          'greenfield-flags',
+        await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({
             eventId: 'evt_init_flags_1',
             messageId: 'om_init_flags_root',
             chatId: 'oc_flags_group',
             senderId: 'ou_flags_owner',
-            botOpenId: 'ou_flags_bot',
+            botOpenId: GLOBAL_BOT_OPEN_ID,
             text: 'Initialize SpecOvO for greenfield-flags',
           }),
         );
-        // In-thread follow-up reply WITHOUT `@Bot` routes automatically to the same initialization thread!
         const initFlagsThreadId =
           activeRuntime.onboarding.getActiveInitializationThreadId('greenfield-flags')!;
         expect(initFlagsThreadId).toBeTruthy();
 
-        await gateway1.router.handleIncomingMessage(
-          'greenfield-flags',
+        await gateway1.router.handleIncomingEvent(
           buildGroupPlainEvent({
             eventId: 'evt_init_flags_2',
             messageId: 'om_init_flags_2',
@@ -917,17 +950,16 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         await activeRuntime.gate.whenIdle();
 
         expect(store.readProjectConfig('greenfield-flags').initialized).toBe(true);
-        expect(await hasAnyCommits(flagsRepoPath)).toBe(false); // Empty Target Code Repo untouched!
+        expect(await hasAnyCommits(flagsRepoPath)).toBe(false);
 
         // 2B. Legacy Repo (`legacy-export`) -> `LegacySpecBootstrapSkillHook` -> baseline merge -> `initialized: true`.
-        await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({
             eventId: 'evt_init_export_1',
             messageId: 'om_init_export_root',
             chatId: 'oc_export_group',
             senderId: 'ou_maint_a',
-            botOpenId: 'ou_export_bot',
+            botOpenId: GLOBAL_BOT_OPEN_ID,
             text: 'Bootstrap SpecOvO on our legacy export service',
           }),
         );
@@ -935,8 +967,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const initExportThreadId =
           activeRuntime.onboarding.getActiveInitializationThreadId('legacy-export')!;
 
-        await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        await gateway1.router.handleIncomingEvent(
           buildGroupPlainEvent({
             eventId: 'evt_init_export_2',
             messageId: 'om_init_export_2',
@@ -1015,7 +1046,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const flagsConfigAfterInit = store.readProjectConfig('greenfield-flags');
         const exportConfigAfterInit = store.readProjectConfig('legacy-export');
         expect(exportConfigAfterInit.initialized).toBe(true);
-        // Isolated 2-sheet Project Control Bases with distinct tokens across projects, subscribed via `drive.file.subscribe`!
         expect(flagsConfigAfterInit.controlBaseToken).toBeTruthy();
         expect(exportConfigAfterInit.controlBaseToken).toBeTruthy();
         expect(flagsConfigAfterInit.controlBaseToken).not.toBe(
@@ -1027,12 +1057,21 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(bitableApi.subscribedAppTokens.has(exportConfigAfterInit.controlBaseToken!)).toBe(
           true,
         );
-        // Legacy Target Code Repo remains 100% unpolluted.
         expect((await runGit(exportRepoPath, ['ls-files'])).stdout).toBe(initialExportTrackedFiles);
 
-        // Live Feishu group admin promotion event (`im.chat.updated_v1`) through `SpecovoDaemon`:
-        // Verify promoting `ou_flags_member` to `chat_managers` preserves `ou_flags_owner` AND updates Base custom roles!
-        flagsBot.managers.push('ou_flags_member');
+        // Live Feishu group admin promotion (`im.chat.updated_v1`) updates `project.jsonc` & Base roles WITHOUT touching `projects/greenfield-flags/config.jsonc` comments!
+        const flagsOverridePath = store.paths.projectOverrideConfigPath('greenfield-flags');
+        const flagsOverrideWithComment = [
+          '// Preserve this team comment across Feishu group role sync',
+          '{',
+          '  "$schema": "../../schemas/config.schema.json",',
+          '  "development": { "coder": { "thinkingLevel": "high" } }',
+          '}',
+          '',
+        ].join('\n');
+        await fs.writeFile(flagsOverridePath, flagsOverrideWithComment, 'utf8');
+
+        globalBot.rostersByChatId.get('oc_flags_group')!.managers.push('ou_flags_member');
         await gateway1.getConnection('greenfield-flags')!.eventDispatcher.invoke(
           {
             schema: '2.0',
@@ -1053,7 +1092,9 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           'ou_flags_member',
           'ou_flags_owner',
         ]);
-        expect(store.readProjectConfig('greenfield-flags').members).toEqual([]);
+        expect(await fs.readFile(flagsOverridePath, 'utf8')).toContain(
+          '// Preserve this team comment across Feishu group role sync',
+        );
         const flagsPermsAfterPromo = bitableApi.inspectAppPermissions(
           flagsConfigAfterInit.controlBaseToken!,
         );
@@ -1063,8 +1104,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(maintRole.memberOpenIds).toEqual(
           expect.arrayContaining(['ou_flags_owner', 'ou_flags_member']),
         );
-        // Demote `ou_flags_member` back to regular Member for subsequent Member feature intake checks
-        flagsBot.managers = [];
+
+        globalBot.rostersByChatId.get('oc_flags_group')!.managers = [];
         await gateway1.getConnection('greenfield-flags')!.eventDispatcher.invoke(
           {
             schema: '2.0',
@@ -1088,10 +1129,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         // 3. PASSIVE CHAT-LOG, @BOT THREAD INTAKE, AGENTIC SEARCH, INLINE
         //    COMMENT BATCH REVISION -> ROUND-2 FOLDING & YELLOW CHECKER LOCK
         // =====================================================================
-        // Passive main-group chatter (no `@Bot`) logs to `chat-log/` without invoking Orchestrator.
-        const repliesBeforeChatter = exportBot.feishu.threadReplies.length;
-        const passiveOutcome = await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        const repliesBeforeChatter = globalBot.feishu.threadReplies.length;
+        const passiveOutcome = await gateway1.router.handleIncomingEvent(
           buildGroupPlainEvent({
             eventId: 'evt_chatter_1',
             messageId: 'om_chatter_1',
@@ -1101,9 +1140,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           }),
         );
         expect(passiveOutcome.kind).toBe('logged_main_group_chatter');
-        expect(exportBot.feishu.threadReplies.length).toBe(repliesBeforeChatter);
+        expect(globalBot.feishu.threadReplies.length).toBe(repliesBeforeChatter);
 
-        // Member `ou_member_1` opens Task A (`task-a-bom`) via `@Bot` and Orchestrator queries group IM history via sandboxed `bash` (`lark-cli im`)!
         let capturedSearchToolOutput = '';
         fauxOrch.setResponses([
           fauxAssistantMessage(
@@ -1125,14 +1163,13 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           ),
         ]);
 
-        const intakeOutcome = await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        const intakeOutcome = await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({
             eventId: 'evt_task_a_1',
             messageId: 'om_task_a_root',
             chatId: 'oc_export_group',
             senderId: 'ou_member_1',
-            botOpenId: 'ou_export_bot',
+            botOpenId: GLOBAL_BOT_OPEN_ID,
             text: 'task-a-bom',
           }),
         );
@@ -1142,17 +1179,14 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const taskAAfterIntake = store.readTaskState('legacy-export', 'task-a-bom');
         expect(taskAAfterIntake.stage).toBe('intake');
         expect(taskAAfterIntake.specWorktreePath).toBeTruthy();
-        expect(taskAAfterIntake.codeWorktreePath).toBeUndefined(); // Locked before Gate 1!
+        expect(taskAAfterIntake.codeWorktreePath).toBeUndefined();
 
-        // Verify Orchestrator turn rendered as a CardKit JSON 2.0 streaming card & registered Feishu's `omt_for_om_task_a_root` thread alias!
-        expect(exportBot.feishu.streamedElements.length).toBeGreaterThanOrEqual(1);
+        expect(globalBot.feishu.streamedElements.length).toBeGreaterThanOrEqual(1);
         expect(
           gateway1.router.isManagedThread('legacy-export', 'omt_for_om_task_a_root'),
         ).toBe(true);
 
-        // In-thread follow-up WITHOUT `@Bot` AND carrying ONLY Feishu's assigned `omt_for_om_task_a_root` `thread_id` routes cleanly via registered alias!
-        const aliasFollowupOutcome = await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        const aliasFollowupOutcome = await gateway1.router.handleIncomingEvent(
           buildGroupPlainEvent({
             eventId: 'evt_task_a_2',
             messageId: 'om_task_a_followup',
@@ -1222,7 +1256,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           },
         });
 
-        // Submit Gate-1 Round 1 -> independent pre-review grades `yellow` (Global Updates) & renders 3-layer folded Cloud Doc!
         const gate1Round1 = await activeRuntime.gate.submitGate1ForReview(
           'legacy-export',
           'task-a-bom',
@@ -1231,8 +1264,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(gate1Round1.riskTier).toBe('yellow');
         expect(gate1Round1.dispatchedMaintainers).toEqual(['ou_maint_a', 'ou_maint_b']);
 
-        const round1Doc = exportBot.feishu.docs.get(gate1Round1.reviewDocId)!;
-        const round1Plain = exportBot.feishu.extractDocPlainText(gate1Round1.reviewDocId);
+        const round1Doc = globalBot.feishu.docs.get(gate1Round1.reviewDocId)!;
+        const round1Plain = globalBot.feishu.extractDocPlainText(gate1Round1.reviewDocId);
         expect(round1Plain).toContain('Binary `.xlsx` workbook generation');
         const round1L2Headings = round1Doc.blocks.filter(
           (b) => b.block_type === DocxBlockType.Heading2,
@@ -1240,13 +1273,11 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const round1L3Headings = round1Doc.blocks.filter(
           (b) => b.block_type === DocxBlockType.Heading3,
         );
-        expect(round1L2Headings.some((b) => b.heading2?.style?.folded === false)).toBe(true); // Yellow L2 expanded!
-        expect(round1L2Headings.some((b) => b.heading2?.style?.folded === true)).toBe(true); // Green L2 collapsed!
-        expect(round1L3Headings.every((b) => b.heading3?.style?.folded === true)).toBe(true); // All L3 verbatim collapsed!
+        expect(round1L2Headings.some((b) => b.heading2?.style?.folded === false)).toBe(true);
+        expect(round1L2Headings.some((b) => b.heading2?.style?.folded === true)).toBe(true);
+        expect(round1L3Headings.every((b) => b.heading3?.style?.folded === true)).toBe(true);
 
-        // Maintainer Alice adds 2 inline selection comments (`quote` + `reply_list`) touching `proposal.md`
-        // and `specs/export/csv.md`, leaving `specs/audit/log.md` untouched, then taps `[ Request Changes ]`!
-        exportBot.feishu.seedDocComments(gate1Round1.reviewDocId, [
+        globalBot.feishu.seedDocComments(gate1Round1.reviewDocId, [
           {
             commentId: 'cmt_e2e_1',
             userId: 'ou_maint_a',
@@ -1351,8 +1382,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         });
         await activeRuntime.gate.whenIdle();
 
-        // Both comments replied to & marked `is_solved=true`, and Round 2 published with `Revision Delta` + untouched `audit/log.md` folded!
-        expect(exportBot.feishu.solvedCommentIds.map((c) => c.commentId)).toEqual([
+        expect(globalBot.feishu.solvedCommentIds.map((c) => c.commentId)).toEqual([
           'cmt_e2e_1',
           'cmt_e2e_2',
         ]);
@@ -1360,8 +1390,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(taskARound2.stage).toBe('plan_review');
         expect(taskARound2.revisionRound).toBe(2);
 
-        const round2Doc = exportBot.feishu.docs.get(taskARound2.gate1DocToken!)!;
-        const round2Plain = exportBot.feishu.extractDocPlainText(taskARound2.gate1DocToken!);
+        const round2Doc = globalBot.feishu.docs.get(taskARound2.gate1DocToken!)!;
+        const round2Plain = globalBot.feishu.extractDocPlainText(taskARound2.gate1DocToken!);
         expect(round2Plain).toContain('Revision Delta vs. Last Review (Round 2)');
         expect(round2Plain).toContain('Updated specs/export/csv.md clause to 10,000 rows.');
         const untouchedAuditL1 = round2Doc.blocks
@@ -1373,7 +1403,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           );
         expect(untouchedAuditL1?.heading1?.style?.folded).toBe(true);
 
-        // Round-2 `🟡` DM card: unticked `[ Approve ]` is blocked; ticking all `checker` items unlocks & locks sibling Bob's DM card!
         const gate1Round2Controller = activeRuntime.gate.getActiveApprovalSession(
           'legacy-export',
           'task-a-bom',
@@ -1383,7 +1412,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           .getDispatchedCards()
           .get('ou_maint_a')!.cardId;
         const gate1Round2SessionId = extractApprovalSessionIdFromCard(
-          exportBot.feishu.cards.get(aliceRound2CardId),
+          globalBot.feishu.cards.get(aliceRound2CardId),
         );
 
         const untickedApprove = await invokeGatewayCardAction(gateway1, 'legacy-export', {
@@ -1439,7 +1468,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const bobRound2CardId = gate1Round2Controller
           .getDispatchedCards()
           .get('ou_maint_b')!.cardId;
-        expect(JSON.stringify(exportBot.feishu.cards.get(bobRound2CardId))).toContain(
+        expect(JSON.stringify(globalBot.feishu.cards.get(bobRound2CardId))).toContain(
           'Handled by Maintainer Alice: Approved',
         );
 
@@ -1454,30 +1483,27 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(firstCodeWorktreePath).toBeTruthy();
         expect(runningTaskA.gate1ApprovedSpecCommitSha).toMatch(/^[0-9a-f]{40}$/);
 
-        // Wait briefly to observe silent in-place progress-card heartbeat updates (zero chat message spam!).
         const progressControllerA = activeRuntime.gate.getProgressCard(
           'legacy-export',
           'task-a-bom',
         )!;
         const progressCardIdA = progressControllerA.getCardId()!;
         const updatesBeforeHeartbeat =
-          exportBot.feishu.cardUpdateCounts.get(progressCardIdA) ?? 0;
-        const threadRepliesBeforeHeartbeat = exportBot.feishu.threadReplies.length;
+          globalBot.feishu.cardUpdateCounts.get(progressCardIdA) ?? 0;
+        const threadRepliesBeforeHeartbeat = globalBot.feishu.threadReplies.length;
         await waitForCondition(
           () =>
-            (exportBot.feishu.cardUpdateCounts.get(progressCardIdA) ?? 0) >
+            (globalBot.feishu.cardUpdateCounts.get(progressCardIdA) ?? 0) >
             updatesBeforeHeartbeat,
         );
-        expect(exportBot.feishu.threadReplies.length).toBe(threadRepliesBeforeHeartbeat);
+        expect(globalBot.feishu.threadReplies.length).toBe(threadRepliesBeforeHeartbeat);
 
-        // Casual in-thread question from `ou_member_2` -> answered immediately without disturbing running Subagent!
         fauxOrch.setResponses([
           fauxAssistantMessage(
-            'Coder CLI is actively running step 1.1 inside the isolated Code worktree.',
+            'Coder harness is actively running step 1.1 inside the isolated Code worktree.',
           ),
         ]);
-        await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        await gateway1.router.handleIncomingEvent(
           buildGroupPlainEvent({
             eventId: 'evt_qa_midflight',
             messageId: 'om_qa_midflight',
@@ -1490,7 +1516,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         );
         expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
 
-        // Unrelated Member (`ou_member_2`) tries `[ Abandon & Close ]` -> denied!
         const unauthAbandon = await invokeGatewayCardAction(gateway1, 'legacy-export', {
           operator: { open_id: 'ou_member_2', name: 'Dev Two' },
           action: {
@@ -1504,8 +1529,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(unauthAbandon?.toast?.type).toBe('error');
         expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
 
-        // Requester (`ou_member_1`) refines requirements mid-execution -> Bot updates `changes/task-a-bom/specs/audit/log.md`
-        // and calls `steer_subagent` in-place WITHOUT rolling back `Code worktree` or bouncing back to Gate 1!
         const taskAAuditSpecPath = path.join(
           runningTaskA.specWorktreePath!,
           'changes',
@@ -1533,8 +1556,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             'Updated changes/task-a-bom/specs/audit/log.md and steered active Coder in-place.',
           ),
         ]);
-        await gateway1.router.handleIncomingMessage(
-          'legacy-export',
+        await gateway1.router.handleIncomingEvent(
           buildGroupPlainEvent({
             eventId: 'evt_steer_midflight',
             messageId: 'om_steer_midflight',
@@ -1550,11 +1572,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         releaseTaskAFirstCoderResolve();
         await activeRuntime.gate.whenIdle();
 
-        // Initial Coder pass (1) + Steered Coder pass (2) + Reviewer Round 1 (1 Must Fix)
-        // + Bounded auto-rework Coder pass (3) + Reviewer Round 2 (0 Must Fix + 1 yellow implicit decision)!
         expect(coderRoundBySlug.get('task-a-bom')).toBe(3);
         expect(reviewerRoundBySlug.get('task-a-bom')).toBe(2);
-        // Every Coder & Reviewer CLI run received a unique fresh session ID even though both slots use preset `cc`!
         const taskACliSessions = recordedBashRequests
           .filter((r) => r.changeSlug === 'task-a-bom' && r.env?.SPECOVO_CLI_SESSION_ID)
           .map((r) => r.env!.SPECOVO_CLI_SESSION_ID!);
@@ -1563,15 +1582,15 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const taskAAtGate2 = store.readTaskState('legacy-export', 'task-a-bom');
         expect(taskAAtGate2.stage).toBe('outcome_review');
         expect(taskAAtGate2.codeWorktreePath).toBe(firstCodeWorktreePath);
-        expect(taskAAtGate2.riskTier).toBe('yellow'); // Implicit RangeError decision + post-Gate-1 Spec delta flagged!
-        const taskAGate2DocPlain = exportBot.feishu.extractDocPlainText(taskAAtGate2.gate2DocToken!);
+        expect(taskAAtGate2.riskTier).toBe('yellow');
+        const taskAGate2DocPlain = globalBot.feishu.extractDocPlainText(taskAAtGate2.gate2DocToken!);
         expect(taskAGate2DocPlain).toContain('Spec Delta Since Gate 1');
         expect(taskAGate2DocPlain).toContain('changes/task-a-bom/specs/audit/log.md');
 
         // =====================================================================
-        // 5. CONCURRENT TWO-TASK SPEC-FIRST SERIALIZED MERGE & RECONCILIATION
+        // 5. CONCURRENT TWO-TASK SPEC-FIRST SERIALIZED MERGE & NATURAL-LANGUAGE
+        //    TASK CODER/REVIEWER OVERRIDE PERSISTENCE
         // =====================================================================
-        // Start sibling Task B (`task-b-quoting`) touching overlapping capability `export/csv.md` while Task A is in flight!
         const overlapNotice = await activeRuntime.worktreeManager.scanSiblingCapabilityOverlaps(
           store.readProjectConfig('legacy-export'),
           'task-b-quoting',
@@ -1589,6 +1608,13 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           title: 'Quote CSV Cells with CRLF',
           plannedCapabilities: ['export/quoting.md'],
         });
+
+        // Persist user natural-language `coder` (`pi / openai-codex/gpt-5 / high`) & `reviewer` (`codex`) override on Task B!
+        store.updateTaskState('legacy-export', 'task-b-quoting', (cur) => ({
+          ...cur,
+          coder: { harness: 'pi', model: 'openai-codex/gpt-5', thinkingLevel: 'high' },
+          reviewer: { harness: 'codex' },
+        }));
 
         await writeChangeFilesInWorktree({
           specWorktreePath: taskB.specWorktreePath!,
@@ -1644,9 +1670,16 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         await activeRuntime.gate.whenIdle();
         expect(store.readTaskState('legacy-export', 'task-b-quoting').stage).toBe('outcome_review');
 
-        // Both Task A and Task B built against the same initial `release` base commit!
-        // Approve Task A Gate 2 via Bitable `Changes Flow Table`:
-        // First verify Bitable `🟡` anti-rubber-stamp guard blocks empty confirmation remark!
+        // Verify Task B's natural-language `pi` coder override reached the execution harness (`SPECOVO_CLI_HARNESS=pi`)!
+        const taskBCoderRequests = recordedBashRequests.filter(
+          (r) =>
+            r.changeSlug === 'task-b-quoting' &&
+            r.command.includes('Execute spec-apply for approved change'),
+        );
+        expect(taskBCoderRequests.length).toBeGreaterThanOrEqual(1);
+        expect(taskBCoderRequests[0]?.env?.SPECOVO_CLI_HARNESS).toBe('pi');
+        expect(taskBCoderRequests[0]?.command).toContain("'pi' '--model' 'openai-codex/gpt-5'");
+
         await syncEngine1.reconcileAll();
         const exportBase = provisioner.getProjectBinding('legacy-export')!;
         const flowRows1 = await bitableApi.listRecords(
@@ -1656,9 +1689,16 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         const taskAFlowRow = flowRows1.find(
           (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === 'task-a-bom',
         )!;
+        const taskBFlowRowInitial = flowRows1.find(
+          (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === 'task-b-quoting',
+        )!;
+        // Task B's natural-language override is mirrored cleanly into `Changes Flow Table`!
+        expect(taskBFlowRowInitial.fields[CHANGES_FLOW_FIELDS.coder]).toBe(
+          'pi / openai-codex/gpt-5 / high',
+        );
 
-        // Regular Member (`ou_member_2`) attempting Bitable approval via live `drive.file.bitable_record_changed_v1` WebSocket event is rejected, reverted, and DM-notified!
-        const dmsBeforeBitableGuards = exportBot.feishu.dmMessages.length;
+        // Regular Member (`ou_member_2`) attempting Bitable approval is rejected, reverted, and DM-notified!
+        const dmsBeforeBitableGuards = globalBot.feishu.dmMessages.length;
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
           tableId: exportBase.changesFlowTableId,
@@ -1688,14 +1728,13 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         );
         expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
         expect(
-          exportBot.feishu.dmMessages
+          globalBot.feishu.dmMessages
             .slice(dmsBeforeBitableGuards)
             .some((dm) => dm.receiveId === 'ou_member_2' && (dm.text ?? '').includes('Unauthorized')),
         ).toBe(true);
 
-        // Maintainer Alice attempts Bitable `Approve` on `🟡` Task A with empty remark over `drive.file.bitable_record_changed_v1`
-        // -> blocked by anti-rubber-stamp guard & default Feishu DM `bitableNotifier` sends checklist prompt DM!
-        const dmsBeforeEmptyRemark = exportBot.feishu.dmMessages.length;
+        // Maintainer Alice attempts Bitable `Approve` on `🟡` Task A with empty remark -> blocked!
+        const dmsBeforeEmptyRemark = globalBot.feishu.dmMessages.length;
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
           tableId: exportBase.changesFlowTableId,
@@ -1725,7 +1764,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         );
         expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
         expect(
-          exportBot.feishu.dmMessages
+          globalBot.feishu.dmMessages
             .slice(dmsBeforeEmptyRemark)
             .some(
               (dm) =>
@@ -1734,16 +1773,14 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             ),
         ).toBe(true);
 
-        // Maintainer Alice supplies explicit confirmation remark in Bitable over `drive.file.bitable_record_changed_v1`
-        // -> approves Gate 2 on Task A & locks sibling DM cards!
-        const taskAGate2Remark = 'Confirmed RangeError on >10,000 rows';
+        // Maintainer Alice supplies explicit confirmation remark -> approves Gate 2 on Task A!
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
           tableId: exportBase.changesFlowTableId,
           recordId: taskAFlowRow.recordId,
           fields: {
             [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-            [CHANGES_FLOW_FIELDS.approvalRemark]: taskAGate2Remark,
+            [CHANGES_FLOW_FIELDS.approvalRemark]: 'Confirmed RangeError on >10,000 rows',
           },
         });
         await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
@@ -1770,12 +1807,11 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(mergedTaskA.stage).toBe('merged');
         expect(mergedTaskA.specCommitSha).toBeTruthy();
         expect(mergedTaskA.codeCommitSha).toBeTruthy();
-        // Archived progress card has `Merged` state and ZERO exposed `[ Revert ]` button in chat!
-        const archivedCardAJson = JSON.stringify(exportBot.feishu.cards.get(progressCardIdA));
+        const archivedCardAJson = JSON.stringify(globalBot.feishu.cards.get(progressCardIdA));
         expect(archivedCardAJson).toContain('Merged');
         expect(archivedCardAJson).not.toContain('Revert');
 
-        // Now approve Gate 2 on concurrent Task B -> Spec-first sync + Coder & fresh Reviewer reconciliation!
+        // Approve Gate 2 on concurrent Task B -> Spec-first sync + Coder & fresh Reviewer reconciliation!
         const gate2BController = activeRuntime.gate.getActiveApprovalSession(
           'legacy-export',
           'task-b-quoting',
@@ -1783,7 +1819,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         )!;
         const bobGate2BCardId = gate2BController.getDispatchedCards().get('ou_maint_b')!.cardId;
         const gate2BSessionId = extractApprovalSessionIdFromCard(
-          exportBot.feishu.cards.get(bobGate2BCardId),
+          globalBot.feishu.cards.get(bobGate2BCardId),
         );
         await invokeGatewayCardAction(gateway1, 'legacy-export', {
           operator: { open_id: 'ou_maint_b', name: 'Maintainer Bob' },
@@ -1821,15 +1857,17 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(reconciledExportTs).not.toContain('<<<<<<<');
 
         // =====================================================================
-        // 6. 3-TIER BITABLE <-> .JSONC BIDIRECTIONAL SYNC & PAIRED GIT REVERT
+        // 6. SYMMETRIC 4-ROW BITABLE <-> .JSONC SYNC & PAIRED GIT REVERT
         // =====================================================================
         const globalBase = syncEngine1.provisioner.getGlobalBinding()!;
         expect(globalBase).toBeTruthy();
         const globalTables = await bitableApi.listTables(globalBase.appToken);
-        expect(globalTables).toHaveLength(1); // Strictly 1 sheet (`Global Agent Config`)!
+        expect(globalTables).toHaveLength(1);
+        // `globalConfigBaseToken` persisted in `feishu.jsonc` (NOT `config.jsonc`)!
+        expect(store.readFeishuConfig().globalConfigBaseToken).toBe(globalBase.appToken);
 
         // Bot DM `/config` shortcut is allowed for `globalAdmins` and denied for non-admins!
-        await gateway1.router.handleIncomingMessage('legacy-export', {
+        await gateway1.router.handleIncomingEvent({
           event_id: 'evt_dm_nonadmin',
           sender: { sender_type: 'user', sender_id: { open_id: 'ou_maint_a' } },
           message: {
@@ -1841,7 +1879,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
             content: JSON.stringify({ text: '/config' }),
           },
         });
-        await gateway1.router.handleIncomingMessage('legacy-export', {
+        await gateway1.router.handleIncomingEvent({
           event_id: 'evt_dm_admin',
           sender: { sender_type: 'user', sender_id: { open_id: 'ou_global_admin' } },
           message: {
@@ -1854,96 +1892,95 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           },
         });
 
-        // 6A. Pinned row 1 (`orchestrator`) guard: renaming or deleting row 1 is rejected and restored!
+        // 6A. Symmetric 4 pinned rows (`orchestrator`, `subagent`, `coder`, `reviewer`) in `SpecOvO Global Config`:
         const globalRows = await bitableApi.listRecords(
           globalBase.appToken,
-          globalBase.globalAgentConfigTableId,
+          globalBase.globalConfigTableId,
         );
-        const orchestratorRow = globalRows[0]!;
-        expect(orchestratorRow.fields[GLOBAL_AGENT_FIELDS.presetId]).toBe('orchestrator');
+        expect(globalRows.map((r) => r.fields[ROLE_CONFIG_FIELDS.role])).toEqual([
+          'orchestrator',
+          'subagent',
+          'coder',
+          'reviewer',
+        ]);
 
+        // Attempting to rename any pinned role row (`subagent`) is rejected and restored!
+        const subagentRow = globalRows[1]!;
         bitableApi.simulateUserUiEdit({
           appToken: globalBase.appToken,
-          tableId: globalBase.globalAgentConfigTableId,
-          recordId: orchestratorRow.recordId,
+          tableId: globalBase.globalConfigTableId,
+          recordId: subagentRow.recordId,
           fields: {
-            [GLOBAL_AGENT_FIELDS.presetId]: 'renamed-orchestrator',
+            [ROLE_CONFIG_FIELDS.role]: 'renamed-subagent',
           },
         });
         const pinnedGuardRes = await syncEngine1.handleInboundEvent({
           action: 'record_edited',
           appToken: globalBase.appToken,
-          tableId: globalBase.globalAgentConfigTableId,
-          recordId: orchestratorRow.recordId,
+          tableId: globalBase.globalConfigTableId,
+          recordId: subagentRow.recordId,
           operatorId: 'ou_global_admin',
           fields: {
-            [GLOBAL_AGENT_FIELDS.presetId]: 'renamed-orchestrator',
+            [ROLE_CONFIG_FIELDS.role]: 'renamed-subagent',
           },
         });
         expect(pinnedGuardRes.status).toBe('rejected_pinned_row');
         const restoredGlobalRows = await bitableApi.listRecords(
           globalBase.appToken,
-          globalBase.globalAgentConfigTableId,
+          globalBase.globalConfigTableId,
         );
-        expect(restoredGlobalRows[0]?.fields[GLOBAL_AGENT_FIELDS.presetId]).toBe('orchestrator');
+        expect(restoredGlobalRows.map((r) => r.fields[ROLE_CONFIG_FIELDS.role])).toEqual([
+          'orchestrator',
+          'subagent',
+          'coder',
+          'reviewer',
+        ]);
 
-        // 6B. Adding a new CLI preset row (`cc-sonnet`) persists to `config.jsonc` and propagates dropdowns across BOTH projects!
-        const newPresetRow = bitableApi.simulateUserUiCreateRow({
-          appToken: globalBase.appToken,
-          tableId: globalBase.globalAgentConfigTableId,
+        // 6B. Maintainer sets a per-project `coder` override (`pi` / `openai-codex/gpt-5`) in `Project Config Table`!
+        const exportProjRows = await bitableApi.listRecords(
+          exportBase.appToken,
+          exportBase.projectConfigTableId,
+        );
+        expect(exportProjRows.map((r) => r.fields[ROLE_CONFIG_FIELDS.role])).toEqual([
+          'orchestrator',
+          'subagent',
+          'coder',
+          'reviewer',
+        ]);
+        const exportCoderRow = exportProjRows.find(
+          (r) => r.fields[ROLE_CONFIG_FIELDS.role] === 'coder',
+        )!;
+        bitableApi.simulateUserUiEdit({
+          appToken: exportBase.appToken,
+          tableId: exportBase.projectConfigTableId,
+          recordId: exportCoderRow.recordId,
           fields: {
-            [GLOBAL_AGENT_FIELDS.presetId]: 'cc-sonnet',
-            [GLOBAL_AGENT_FIELDS.engineOrProvider]: 'claude',
-            [GLOBAL_AGENT_FIELDS.model]: 'claude-sonnet-4-6',
-            [GLOBAL_AGENT_FIELDS.parametersOrArgs]: '--effort high',
+            [ROLE_CONFIG_FIELDS.providerOrHarness]: 'pi',
+            [ROLE_CONFIG_FIELDS.model]: 'openai-codex/gpt-5',
+            [ROLE_CONFIG_FIELDS.thinkingLevel]: 'high',
           },
         });
-        const addPresetRes = await syncEngine1.handleInboundEvent({
-          action: 'record_created',
-          appToken: globalBase.appToken,
-          tableId: globalBase.globalAgentConfigTableId,
-          recordId: newPresetRow.recordId,
-          operatorId: 'ou_global_admin',
-          fields: newPresetRow.fields,
+        const projEditRes = await syncEngine1.handleInboundEvent({
+          action: 'record_edited',
+          appToken: exportBase.appToken,
+          tableId: exportBase.projectConfigTableId,
+          recordId: exportCoderRow.recordId,
+          operatorId: 'ou_maint_a',
+          fields: {
+            [ROLE_CONFIG_FIELDS.role]: 'coder',
+            [ROLE_CONFIG_FIELDS.providerOrHarness]: 'pi',
+            [ROLE_CONFIG_FIELDS.model]: 'openai-codex/gpt-5',
+            [ROLE_CONFIG_FIELDS.thinkingLevel]: 'high',
+          },
         });
-        expect(addPresetRes.status).toBe('applied');
-        expect(store.readGlobalConfig().agents['cc-sonnet']).toEqual({
-          cli: 'claude',
-          model: 'claude-sonnet-4-6',
-          args: ['--effort', 'high'],
+        expect(projEditRes.status).toBe('applied');
+        expect(store.readProjectOverrideConfig('legacy-export')?.development?.coder).toEqual({
+          harness: 'pi',
+          model: 'openai-codex/gpt-5',
+          thinkingLevel: 'high',
         });
 
-        const flagsBase = syncEngine1.provisioner.getProjectBinding('greenfield-flags')!;
-        for (const projBase of [flagsBase, exportBase]) {
-          const projFields = await bitableApi.listFields(
-            projBase.appToken,
-            projBase.projectConfigTableId,
-          );
-          expect(
-            projFields
-              .find((f) => f.fieldName === PROJECT_CONFIG_FIELDS.defaultCoder)!
-              .options!.map((o) => o.name),
-          ).toContain('cc-sonnet');
-
-          const flowFields = await bitableApi.listFields(
-            projBase.appToken,
-            projBase.changesFlowTableId,
-          );
-          expect(
-            flowFields
-              .find((f) => f.fieldName === CHANGES_FLOW_FIELDS.reviewer)!
-              .options!.map((o) => o.name),
-          ).toEqual([
-            INHERIT_PROJECT_DEFAULT_OPTION,
-            'cc',
-            'cc-opus',
-            'codex',
-            'agy',
-            'cc-sonnet',
-          ]);
-        }
-
-        // 6C. Direct local `.jsonc` edit on disk (with comments & URL literal) -> `fs.watch` pushes once & suppresses echo loop!
+        // 6C. Direct local edit to `projects/legacy-export/config.jsonc` (with comments) -> `fs.watch` pushes once & suppresses echo loop!
         const echoEvents: InboundEventResult[] = [];
         bitableApi.setOutboundWebhookEchoSimulator(async (echo) => {
           const res = await syncEngine1.handleInboundEvent({
@@ -1958,29 +1995,27 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           echoEvents.push(res);
         });
 
-        const exportProjPath = store.paths.projectConfigPath('legacy-export');
-        const currentExportProj = store.readProjectConfig('legacy-export');
-        const editedJsoncWithComments = [
-          '// Local operator edit referencing https://open.feishu.cn/*keep-inside-string*/',
-          '/* Block comment before payload */',
-          JSON.stringify(
-            {
-              ...currentExportProj,
-              defaults: { coder: 'cc-sonnet', reviewer: 'codex' },
-            },
-            null,
-            2,
-          ),
+        const exportOverridePath = store.paths.projectOverrideConfigPath('legacy-export');
+        const editedOverrideJsonc = [
+          '// Local operator override referencing https://open.feishu.cn/*keep-inside-string*/',
+          '{',
+          '  "$schema": "../../schemas/config.schema.json",',
+          '  "development": {',
+          '    "coder": { "harness": "claude", "model": "claude-opus-4-6" },',
+          '    "reviewer": { "harness": "agy" }',
+          '  }',
+          '}',
           '',
         ].join('\n');
-        await fs.writeFile(exportProjPath, editedJsoncWithComments, 'utf8');
+        await fs.writeFile(exportOverridePath, editedOverrideJsonc, 'utf8');
 
         await waitForCondition(async () => {
           const rows = await bitableApi.listRecords(
             exportBase.appToken,
             exportBase.projectConfigTableId,
           );
-          return rows[0]?.fields[PROJECT_CONFIG_FIELDS.defaultCoder] === 'cc-sonnet';
+          const reviewerRow = rows.find((r) => r.fields[ROLE_CONFIG_FIELDS.role] === 'reviewer');
+          return reviewerRow?.fields[ROLE_CONFIG_FIELDS.providerOrHarness] === 'agy';
         });
         expect(echoEvents.length).toBeGreaterThanOrEqual(1);
         expect(echoEvents.every((e) => e.status === 'suppressed_echo')).toBe(true);
@@ -1996,7 +2031,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === 'task-b-quoting',
         )!;
 
-        // Regular Member (`ou_member_1`) attempting one-click revert is blocked!
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
           tableId: exportBase.changesFlowTableId,
@@ -2013,9 +2047,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         });
         expect(unauthRevert.status).toBe('rejected_permission');
 
-        // Maintainer Alice triggers one-click paired `git revert` over live `drive.file.bitable_record_changed_v1`
-        // -> reverts both Code & Spec commits and sends completion DM via default `bitableNotifier`!
-        const dmsBeforeRevert = exportBot.feishu.dmMessages.length;
+        const dmsBeforeRevert = globalBot.feishu.dmMessages.length;
         bitableApi.simulateUserUiEdit({
           appToken: exportBase.appToken,
           tableId: exportBase.changesFlowTableId,
@@ -2041,7 +2073,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           { needCheck: false },
         );
         expect(
-          exportBot.feishu.dmMessages
+          globalBot.feishu.dmMessages
             .slice(dmsBeforeRevert)
             .some((dm) => dm.receiveId === 'ou_maint_a' && (dm.text ?? '').includes('Revert')),
         ).toBe(true);
@@ -2055,8 +2087,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           path.join(exportRepoPath, 'src', 'export.ts'),
           'utf8',
         );
-        expect(codeAfterRevertB).toContain('UTF8_BOM'); // Task A preserved!
-        expect(codeAfterRevertB).not.toContain('map((c) => `"${c}"`)'); // Task B reverted!
+        expect(codeAfterRevertB).toContain('UTF8_BOM');
+        expect(codeAfterRevertB).not.toContain('map((c) => `"${c}"`)');
 
         const specRepoExportPath = activeRuntime.worktreeManager.getSpecRepoPath('legacy-export');
         await expect(
@@ -2066,21 +2098,19 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         // =====================================================================
         // 7. SPECOVO DOCTOR / STATUS (INCLUDING BUILT BIN.JS) & DAEMON RESTART
         // =====================================================================
-        // Open an active coding task on Project 1 (`greenfield-flags`) before restarting the daemon!
         holdRestartTask = true;
         fauxOrch.setResponses([
           fauxAssistantMessage(
             'Captured percentage rollout rule requirement for `greenfield-flags`.',
           ),
         ]);
-        await gateway1.router.handleIncomingMessage(
-          'greenfield-flags',
+        await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({
             eventId: 'evt_flags_feature_1',
             messageId: 'om_flags_feature_root',
             chatId: 'oc_flags_group',
             senderId: 'ou_flags_member',
-            botOpenId: 'ou_flags_bot',
+            botOpenId: GLOBAL_BOT_OPEN_ID,
             text: 'add rollout rule',
           }),
         );
@@ -2153,20 +2183,21 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         expect(doctorExit).toBe(0);
         const doctorJson = JSON.parse(doctorOut.text) as Awaited<ReturnType<typeof runDoctor>>;
         expect(doctorJson.ok).toBe(true);
-        expect(doctorOut.text).not.toContain('flags-bot-secret-env-only');
-        expect(doctorOut.text).not.toContain('export-bot-secret-env-only');
+        expect(doctorOut.text).not.toContain('global-feishu-bot-secret-in-dotenv-only');
+        expect(doctorOut.text).not.toContain('faux-orch-key-in-dotenv-only');
 
         const statusSnapshot = collectStatus({ homeDir: specovoHome, env });
         expect(statusSnapshot.daemon.state).toBe('running');
+        expect(statusSnapshot.feishuBot.configured).toBe(true);
         expect(statusSnapshot.projects.map((p) => p.id)).toEqual([
+          'billing-svc',
           'greenfield-flags',
           'legacy-export',
         ]);
         const exportStatus = statusSnapshot.projects.find((p) => p.id === 'legacy-export')!;
-        expect(exportStatus.defaults?.coder).toBe('cc-sonnet');
-        expect(exportStatus.defaults?.reviewer).toBe('codex');
+        expect(exportStatus.defaults?.coder).toBe('claude/claude-opus-4-6');
+        expect(exportStatus.defaults?.reviewer).toBe('agy');
 
-        // Also invoke the real compiled `dist/cli/bin.js` binary directly as a child process!
         const builtBinPath = path.resolve(process.cwd(), 'dist', 'cli', 'bin.js');
         const binStatusResult = await execFileAsync(
           process.execPath,
@@ -2179,30 +2210,28 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         };
         expect(binStatusJson.daemon.state).toBe('running');
         expect(binStatusJson.projects).toEqual([
+          expect.objectContaining({ id: 'billing-svc', initialized: false }),
           expect.objectContaining({ id: 'greenfield-flags', initialized: true }),
           expect.objectContaining({ id: 'legacy-export', initialized: true }),
         ]);
 
-        // Verify zero SpecOvO metadata pollution inside either Target Code Repository!
-        for (const repoDir of [flagsRepoPath, exportRepoPath]) {
+        // Verify zero SpecOvO metadata pollution inside all 3 Target Code Repositories!
+        for (const repoDir of [flagsRepoPath, exportRepoPath, billingRepoPath]) {
           const entries = await fs.readdir(repoDir);
           expect(entries).not.toContain('.specovo');
           expect(entries).not.toContain('spec');
           expect(entries).not.toContain('project.jsonc');
           expect(entries).not.toContain('config.jsonc');
+          expect(entries).not.toContain('.env');
         }
       } finally {
-        // 7B. Graceful SIGTERM shutdown of `daemon1`!
         signals1.emit('SIGTERM', 'SIGTERM');
         const stopSummary1 = await daemon1.waitUntilStopped();
         expect(stopSummary1.errors).toEqual([]);
-        expect(flagsBot.wsClient.closed).toBe(1);
-        expect(exportBot.wsClient.closed).toBe(1);
+        expect(globalBot.wsClient.closed).toBe(1);
       }
 
-      // 7C. Start a second `SpecovoDaemon` instance against the same `SPECOVO_HOME` ->
-      // verifies automatic discovery & recovery of the persisted `pi-durable` Orchestrator
-      // thread session AND the active progress-card heartbeat!
+      // 7C. Restart second `SpecovoDaemon` -> recovers `pi-durable` thread session & active progress-card heartbeat!
       holdRestartTask = false;
       const signals2 = new EventEmitter() as EventEmitter & SignalTarget;
       let recoveredRuntime!: SpecovoWorkflowRuntime;
@@ -2215,8 +2244,8 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
         allowNode24: true,
         gatewayOverrides: {
           syncRolesOnStart: false,
-          createSdkClient: ({ projectId }) => botsByProject.get(projectId)!.feishu.client,
-          createWsClient: ({ projectId }) => botsByProject.get(projectId)!.wsClient,
+          createSdkClient: () => globalBot.feishu.client,
+          createWsClient: () => globalBot.wsClient,
           createEventDispatcher: () =>
             new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
         },
@@ -2258,7 +2287,6 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
           },
         ]);
 
-        // Verify the recovered `pi-durable` Orchestrator session retained full pre-restart conversation history!
         let seenRestartHistory = '';
         fauxOrch.setResponses([
           (ctx) => {
@@ -2271,8 +2299,7 @@ describe('Task 7.2: Comprehensive End-to-End Multi-Project Lifecycle Suite', () 
 
         const persistedRollout = store.readTaskState('greenfield-flags', 'add-rollout-rule');
         const gateway2 = daemon2.getGateway() as unknown as MultiProjectFeishuGateway;
-        await gateway2.router.handleIncomingMessage(
-          'greenfield-flags',
+        await gateway2.router.handleIncomingEvent(
           buildGroupPlainEvent({
             eventId: 'evt_after_restart_1',
             messageId: 'om_after_restart_1',

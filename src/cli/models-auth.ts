@@ -20,20 +20,27 @@ import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messag
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { builtinModels } from '@earendil-works/pi-ai/providers/all';
-import type { GlobalConfig } from '../storage/schemas.js';
-import type { SpecovoStore } from '../storage/store.js';
+import type { Config, WorkflowRoleConfig } from '../storage/schemas.js';
+import { loadSpecovoDotEnv } from '../storage/secrets.js';
+import { resolveEffectiveConfigFromLayers, type SpecovoStore } from '../storage/store.js';
 
 export interface CreateConfiguredModelsOptions {
   readonly store: SpecovoStore;
   readonly env?: NodeJS.ProcessEnv;
   /**
-   * Optional path to a local `pi` coding-agent `auth.json` file (`~/.pi/agent/auth.json`
-   * or `$PI_CODING_AGENT_DIR/auth.json`). Pass `null` to disable reading host `~/.pi` auth.
+   * Optional override for SpecOvO's primary `0600` OAuth/credential store
+   * (defaults to `store.paths.authPath`, i.e. `~/.specovo/auth.json`).
+   */
+  readonly specovoAuthPath?: string | null;
+  /**
+   * Optional path to a local `pi` coding-agent `auth.json` fallback file
+   * (`~/.pi/agent/auth.json` or `$PI_CODING_AGENT_DIR/auth.json`).
+   * Pass `null` to disable reading host `~/.pi` auth.
    */
   readonly piAuthPath?: string | null;
 }
 
-function resolveDefaultPiAuthPath(env: NodeJS.ProcessEnv): string {
+export function resolveDefaultPiAuthPath(env: NodeJS.ProcessEnv): string {
   const customAgentDir = env.PI_CODING_AGENT_DIR?.trim();
   if (customAgentDir) {
     return path.join(customAgentDir, 'auth.json');
@@ -60,7 +67,7 @@ function isValidCredential(value: unknown): value is Credential {
   return false;
 }
 
-async function readPiAuthFile(filePath: string | null): Promise<Map<string, Credential>> {
+async function readAuthFile(filePath: string | null): Promise<Map<string, Credential>> {
   const result = new Map<string, Credential>();
   if (!filePath) {
     return result;
@@ -77,12 +84,12 @@ async function readPiAuthFile(filePath: string | null): Promise<Map<string, Cred
       }
     }
   } catch {
-    // Missing or unreadable `~/.pi/agent/auth.json` is non-fatal.
+    // Missing or unreadable auth.json is non-fatal.
   }
   return result;
 }
 
-async function writePiAuthFileAtomic(
+async function writeAuthFileAtomic(
   filePath: string,
   entries: ReadonlyMap<string, Credential>,
 ): Promise<void> {
@@ -100,52 +107,136 @@ async function writePiAuthFileAtomic(
     encoding: 'utf8',
     mode: 0o600,
   });
+  await fs.chmod(tempPath, 0o600);
   await fs.rename(tempPath, filePath);
+  await fs.chmod(filePath, 0o600);
+}
+
+interface ResolvedRoleSummary {
+  readonly provider: string;
+  readonly model: string;
+  readonly baseUrl?: string;
+  readonly apiKeyEnvVar?: string;
+  readonly parameters?: Record<string, string | number | boolean>;
+}
+
+function collectConfiguredWorkflowRoles(
+  globalConfig: Config,
+  projectOverrides: readonly Config[] = [],
+): ResolvedRoleSummary[] {
+  const roles: ResolvedRoleSummary[] = [];
+  const globalEffective = resolveEffectiveConfigFromLayers({ globalConfig });
+  roles.push(globalEffective.workflow.orchestrator, globalEffective.workflow.subagent);
+
+  for (const override of projectOverrides) {
+    try {
+      const effective = resolveEffectiveConfigFromLayers({
+        globalConfig,
+        projectOverrideConfig: override,
+      });
+      roles.push(effective.workflow.orchestrator, effective.workflow.subagent);
+    } catch {
+      // Invalid project overrides are reported by `specovo doctor`.
+    }
+  }
+  return roles;
+}
+
+function readAllProjectOverridesSafe(store: SpecovoStore): Config[] {
+  const overrides: Config[] = [];
+  try {
+    for (const projectId of store.listProjectIds()) {
+      try {
+        const override = store.readProjectOverrideConfig(projectId);
+        if (override) {
+          overrides.push(override);
+        }
+      } catch {
+        // Ignore invalid override during background auth resolution.
+      }
+    }
+  } catch {
+    // Ignore missing projects directory.
+  }
+  return overrides;
 }
 
 /**
  * `CredentialStore` bridging:
- * 1. `config.jsonc` `orchestrator.apiKeyEnvVar` resolved exclusively from startup `env`
- *    (never persisting env-sourced API keys to disk);
- * 2. Optional local `~/.pi/agent/auth.json` OAuth / API credentials (serializing OAuth
- *    token refresh mutations safely per provider).
+ * 1. `config.jsonc` `workflow.{orchestrator,subagent}.apiKeyEnvVar` resolved from
+ *    `process.env > ~/.specovo/.env` (never persisting env-sourced API keys to disk);
+ * 2. Primary `0600` `~/.specovo/auth.json` written by `specovo login` and OAuth token refreshes;
+ * 3. Optional host `~/.pi/agent/auth.json` read fallback.
  */
 export class SpecovoCredentialStore implements CredentialStore {
   private readonly store: SpecovoStore;
-  private readonly env: NodeJS.ProcessEnv;
+  private readonly explicitEnv: NodeJS.ProcessEnv | undefined;
+  private readonly specovoAuthPath: string | null;
   private readonly piAuthPath: string | null;
   private readonly locks = new Map<string, Promise<unknown>>();
+  private cachedSpecovoCreds: Map<string, Credential> | undefined;
   private cachedPiCreds: Map<string, Credential> | undefined;
 
   public constructor(options: CreateConfiguredModelsOptions) {
     this.store = options.store;
-    this.env = options.env ?? process.env;
+    this.explicitEnv = options.env;
+    const baseEnv = options.env ?? process.env;
+    this.specovoAuthPath =
+      options.specovoAuthPath === undefined
+        ? options.store.paths.authPath
+        : options.specovoAuthPath;
     this.piAuthPath =
       options.piAuthPath === undefined
-        ? resolveDefaultPiAuthPath(this.env)
+        ? resolveDefaultPiAuthPath(baseEnv)
         : options.piAuthPath;
   }
 
-  private resolveConfiguredEnvCredential(providerId: string): Credential | undefined {
-    try {
-      const cfg = this.store.readGlobalConfig();
-      const envVar = cfg.orchestrator.apiKeyEnvVar;
-      if (!envVar || cfg.orchestrator.provider !== providerId) {
-        return undefined;
-      }
-      const raw = this.env[envVar];
-      if (typeof raw === 'string' && raw.trim().length > 0) {
-        return { type: 'api_key', key: raw.trim() };
-      }
-      return undefined;
-    } catch {
-      return undefined;
+  private getEffectiveEnv(): NodeJS.ProcessEnv {
+    if (this.explicitEnv !== undefined) {
+      return loadSpecovoDotEnv(this.store.paths.dotEnvPath, this.explicitEnv);
     }
+    return this.store.getEffectiveEnv();
+  }
+
+  private collectConfiguredEnvCredentials(): Map<string, Credential> {
+    const byProvider = new Map<string, Credential>();
+    try {
+      if (!this.store.hasGlobalConfig()) {
+        return byProvider;
+      }
+      const globalCfg = this.store.readGlobalConfig();
+      const projectOverrides = readAllProjectOverridesSafe(this.store);
+      const roles = collectConfiguredWorkflowRoles(globalCfg, projectOverrides);
+      const env = this.getEffectiveEnv();
+      for (const role of roles) {
+        if (!role.apiKeyEnvVar || byProvider.has(role.provider)) {
+          continue;
+        }
+        const raw = env[role.apiKeyEnvVar];
+        if (typeof raw === 'string' && raw.trim().length > 0) {
+          byProvider.set(role.provider, { type: 'api_key', key: raw.trim() });
+        }
+      }
+    } catch {
+      // Ignore unreadable global config during credential lookup.
+    }
+    return byProvider;
+  }
+
+  private resolveConfiguredEnvCredential(providerId: string): Credential | undefined {
+    return this.collectConfiguredEnvCredentials().get(providerId);
+  }
+
+  private async ensureSpecovoCreds(): Promise<Map<string, Credential>> {
+    if (!this.cachedSpecovoCreds) {
+      this.cachedSpecovoCreds = await readAuthFile(this.specovoAuthPath);
+    }
+    return this.cachedSpecovoCreds;
   }
 
   private async ensurePiCreds(): Promise<Map<string, Credential>> {
     if (!this.cachedPiCreds) {
-      this.cachedPiCreds = await readPiAuthFile(this.piAuthPath);
+      this.cachedPiCreds = await readAuthFile(this.piAuthPath);
     }
     return this.cachedPiCreds;
   }
@@ -172,6 +263,11 @@ export class SpecovoCredentialStore implements CredentialStore {
     if (envCred) {
       return envCred;
     }
+    const specovoCreds = await this.ensureSpecovoCreds();
+    const own = specovoCreds.get(providerId);
+    if (own) {
+      return own;
+    }
     const piCreds = await this.ensurePiCreds();
     return piCreds.get(providerId);
   }
@@ -183,14 +279,12 @@ export class SpecovoCredentialStore implements CredentialStore {
     for (const [providerId, cred] of piCreds.entries()) {
       byProvider.set(providerId, cred.type);
     }
-    try {
-      const cfg = this.store.readGlobalConfig();
-      const envCred = this.resolveConfiguredEnvCredential(cfg.orchestrator.provider);
-      if (envCred) {
-        byProvider.set(cfg.orchestrator.provider, envCred.type);
-      }
-    } catch {
-      // Ignore unreadable global config during listing.
+    const specovoCreds = await this.ensureSpecovoCreds();
+    for (const [providerId, cred] of specovoCreds.entries()) {
+      byProvider.set(providerId, cred.type);
+    }
+    for (const [providerId, cred] of this.collectConfiguredEnvCredentials().entries()) {
+      byProvider.set(providerId, cred.type);
     }
     return [...byProvider.entries()].map(([providerId, type]) => ({ providerId, type }));
   }
@@ -202,46 +296,57 @@ export class SpecovoCredentialStore implements CredentialStore {
   ): Promise<Credential | undefined> {
     return this.withProviderLock(providerId, async () => {
       options?.signal?.throwIfAborted();
-      const envCred = this.resolveConfiguredEnvCredential(providerId);
-      if (envCred) {
-        // Environment-sourced credentials are immutable at runtime and never persisted to disk.
-        const updated = await fn(envCred);
-        return updated ?? envCred;
-      }
+      const specovoCreds = await this.ensureSpecovoCreds();
       const piCreds = await this.ensurePiCreds();
-      const current = piCreds.get(providerId);
+      const envCred = this.resolveConfiguredEnvCredential(providerId);
+
+      const current =
+        specovoCreds.get(providerId) ?? piCreds.get(providerId) ?? envCred;
       const next = await fn(current);
-      if (next !== undefined) {
-        piCreds.set(providerId, next);
-        if (this.piAuthPath) {
-          await writePiAuthFileAtomic(this.piAuthPath, piCreds);
-        }
-        return next;
+      if (next === undefined) {
+        return current;
       }
-      return current;
+      // Never persist unchanged env-sourced API keys to auth.json.
+      if (envCred && next === envCred) {
+        return envCred;
+      }
+      specovoCreds.set(providerId, next);
+      if (this.specovoAuthPath) {
+        await writeAuthFileAtomic(this.specovoAuthPath, specovoCreds);
+      } else if (this.piAuthPath) {
+        piCreds.set(providerId, next);
+        await writeAuthFileAtomic(this.piAuthPath, piCreds);
+      }
+      return next;
     });
   }
 
   public async delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
     await this.withProviderLock(providerId, async () => {
       options?.signal?.throwIfAborted();
-      const piCreds = await this.ensurePiCreds();
-      if (piCreds.delete(providerId) && this.piAuthPath) {
-        await writePiAuthFileAtomic(this.piAuthPath, piCreds);
+      const specovoCreds = await this.ensureSpecovoCreds();
+      if (specovoCreds.delete(providerId) && this.specovoAuthPath) {
+        await writeAuthFileAtomic(this.specovoAuthPath, specovoCreds);
       }
     });
   }
 }
 
-export function createSpecovoAuthContext(env: NodeJS.ProcessEnv = process.env): AuthContext {
-  const home = env.HOME?.trim() || os.homedir();
+export function createSpecovoAuthContext(
+  envOrResolver: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv) = process.env,
+): AuthContext {
+  const resolveEnv =
+    typeof envOrResolver === 'function' ? envOrResolver : () => envOrResolver;
   return {
     async env(name: string): Promise<string | undefined> {
+      const env = resolveEnv();
       const value = env[name];
       return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
     },
     async fileExists(candidatePath: string): Promise<boolean> {
       try {
+        const env = resolveEnv();
+        const home = env.HOME?.trim() || os.homedir();
         const resolved = candidatePath.startsWith('~')
           ? `${home}${candidatePath.slice(1)}`
           : candidatePath;
@@ -256,12 +361,15 @@ export function createSpecovoAuthContext(env: NodeJS.ProcessEnv = process.env): 
 
 interface ConfiguredModelsState {
   readonly baseProviders: Map<string, Provider<Api>>;
-  overriddenProviderId?: string;
+  readonly overriddenProviderIds: Set<string>;
 }
 
 const configuredModelsState = new WeakMap<MutableModels, ConfiguredModelsState>();
 
-function normalizeCustomBaseUrl(raw: string | undefined): string | undefined {
+export function normalizeCustomBaseUrl(
+  raw: string | undefined,
+  fieldLabel = 'workflow.baseUrl',
+): string | undefined {
   if (typeof raw !== 'string') {
     return undefined;
   }
@@ -273,19 +381,20 @@ function normalizeCustomBaseUrl(raw: string | undefined): string | undefined {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`Invalid orchestrator.baseUrl "${trimmed}": must be a valid http(s) URL`);
+    throw new Error(`Invalid ${fieldLabel} "${trimmed}": must be a valid http(s) URL`);
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(
-      `Invalid orchestrator.baseUrl "${trimmed}": protocol must be http: or https:`,
-    );
+    throw new Error(`Invalid ${fieldLabel} "${trimmed}": protocol must be http: or https:`);
   }
   return trimmed;
 }
 
 function resolveCustomWireApi(
-  parameters: GlobalConfig['orchestrator']['parameters'],
-): { apiName: 'openai-completions' | 'openai-responses' | 'anthropic-messages'; streams: ProviderStreams } {
+  parameters: WorkflowRoleConfig['parameters'],
+): {
+  apiName: 'openai-completions' | 'openai-responses' | 'anthropic-messages';
+  streams: ProviderStreams;
+} {
   const rawApi = typeof parameters?.api === 'string' ? parameters.api.trim().toLowerCase() : '';
   if (rawApi === 'anthropic-messages') {
     return { apiName: 'anthropic-messages', streams: anthropicMessagesApi() };
@@ -301,7 +410,7 @@ function buildSyntheticChatModel(params: {
   modelId: string;
   api: Api;
   baseUrl: string;
-  parameters?: GlobalConfig['orchestrator']['parameters'];
+  parameters?: WorkflowRoleConfig['parameters'];
   template?: Model<Api>;
 }): Model<Api> {
   const ctxParam = params.parameters?.contextWindow;
@@ -337,24 +446,36 @@ function buildSyntheticChatModel(params: {
   };
 }
 
+interface ProviderCustomGroup {
+  readonly providerId: string;
+  readonly baseUrl: string;
+  readonly modelSpecs: ReadonlyArray<{
+    readonly modelId: string;
+    readonly parameters?: WorkflowRoleConfig['parameters'];
+  }>;
+  readonly apiKeyEnvVars: readonly string[];
+  readonly primaryParameters?: WorkflowRoleConfig['parameters'];
+}
+
 function wrapBuiltinProviderWithBaseUrl(
   baseProvider: Provider<Api>,
-  baseUrl: string,
-  configuredModelId: string,
-  parameters?: GlobalConfig['orchestrator']['parameters'],
+  group: ProviderCustomGroup,
 ): Provider<Api> {
   const rewriteChatModels = (models: readonly Model<Api>[]): readonly Model<Api>[] => {
-    const rewritten = models.map((m) => ({ ...m, baseUrl }));
-    const hasConfigured = rewritten.some((m) => m.id === configuredModelId);
-    if (!hasConfigured && configuredModelId.trim().length > 0) {
-      const template = rewritten[0];
+    const rewritten = models.map((m) => ({ ...m, baseUrl: group.baseUrl }));
+    const template = rewritten[0];
+    for (const spec of group.modelSpecs) {
+      const trimmed = spec.modelId.trim();
+      if (!trimmed || rewritten.some((m) => m.id === trimmed)) {
+        continue;
+      }
       rewritten.push(
         buildSyntheticChatModel({
           providerId: baseProvider.id,
-          modelId: configuredModelId.trim(),
+          modelId: trimmed,
           api: template?.api ?? 'openai-completions',
-          baseUrl,
-          parameters,
+          baseUrl: group.baseUrl,
+          parameters: spec.parameters,
           template,
         }),
       );
@@ -364,26 +485,30 @@ function wrapBuiltinProviderWithBaseUrl(
 
   return {
     ...baseProvider,
-    baseUrl,
+    baseUrl: group.baseUrl,
     getModels: () => rewriteChatModels(baseProvider.getModels()),
     ...(baseProvider.getAllModels
       ? {
           getAllModels: () => {
             const all = baseProvider.getAllModels!().map((m) =>
-              'baseUrl' in m ? { ...m, baseUrl } : m,
+              'baseUrl' in m ? { ...m, baseUrl: group.baseUrl } : m,
             );
-            const hasConfigured = all.some(
-              (m) => (m.type === undefined || m.type === 'chat') && m.id === configuredModelId,
-            );
-            if (!hasConfigured && configuredModelId.trim().length > 0) {
-              const firstChat = baseProvider.getModels()[0];
+            const firstChat = baseProvider.getModels()[0];
+            for (const spec of group.modelSpecs) {
+              const trimmed = spec.modelId.trim();
+              if (
+                !trimmed ||
+                all.some((m) => (m.type === undefined || m.type === 'chat') && m.id === trimmed)
+              ) {
+                continue;
+              }
               all.push(
                 buildSyntheticChatModel({
                   providerId: baseProvider.id,
-                  modelId: configuredModelId.trim(),
+                  modelId: trimmed,
                   api: firstChat?.api ?? 'openai-completions',
-                  baseUrl,
-                  parameters,
+                  baseUrl: group.baseUrl,
+                  parameters: spec.parameters,
                   template: firstChat,
                 }),
               );
@@ -393,45 +518,44 @@ function wrapBuiltinProviderWithBaseUrl(
         }
       : {}),
     stream: (model, context, options) =>
-      baseProvider.stream({ ...model, baseUrl }, context, options),
+      baseProvider.stream({ ...model, baseUrl: group.baseUrl }, context, options),
     streamSimple: (model, context, options) =>
-      baseProvider.streamSimple({ ...model, baseUrl }, context, options),
+      baseProvider.streamSimple({ ...model, baseUrl: group.baseUrl }, context, options),
   };
 }
 
-function buildCustomEndpointProvider(
-  cfg: GlobalConfig['orchestrator'],
-  baseUrl: string,
-): Provider<Api> {
-  const { apiName, streams } = resolveCustomWireApi(cfg.parameters);
-  const envVar = cfg.apiKeyEnvVar?.trim();
-  const syntheticModel = buildSyntheticChatModel({
-    providerId: cfg.provider,
-    modelId: cfg.model.trim(),
-    api: apiName,
-    baseUrl,
-    parameters: cfg.parameters,
-  });
+function buildCustomEndpointProvider(group: ProviderCustomGroup): Provider<Api> {
+  const { apiName, streams } = resolveCustomWireApi(group.primaryParameters);
+  const syntheticModels = group.modelSpecs.map((spec) =>
+    buildSyntheticChatModel({
+      providerId: group.providerId,
+      modelId: spec.modelId.trim(),
+      api: apiName,
+      baseUrl: group.baseUrl,
+      parameters: spec.parameters,
+    }),
+  );
 
-  const apiKeyAuth = envVar
-    ? envApiKeyAuth(`${cfg.provider} API key`, [envVar])
-    : {
-        name: `${cfg.provider} (keyless / custom endpoint)`,
-        login: async () => ({ type: 'api_key' as const, key: '' }),
-        resolve: async ({ credential }: { credential?: Credential }) => ({
-          auth: {
-            apiKey: credential?.type === 'api_key' ? (credential.key ?? '') : '',
-          },
-          source: credential?.type === 'api_key' ? 'credential' : 'keyless',
-        }),
-      };
+  const apiKeyAuth =
+    group.apiKeyEnvVars.length > 0
+      ? envApiKeyAuth(`${group.providerId} API key`, [...group.apiKeyEnvVars])
+      : {
+          name: `${group.providerId} (keyless / custom endpoint)`,
+          login: async () => ({ type: 'api_key' as const, key: '' }),
+          resolve: async ({ credential }: { credential?: Credential }) => ({
+            auth: {
+              apiKey: credential?.type === 'api_key' ? (credential.key ?? '') : '',
+            },
+            source: credential?.type === 'api_key' ? 'credential' : 'keyless',
+          }),
+        };
 
   return createProvider({
-    id: cfg.provider,
-    name: `${cfg.provider} (custom)`,
-    baseUrl,
+    id: group.providerId,
+    name: `${group.providerId} (custom)`,
+    baseUrl: group.baseUrl,
     auth: { apiKey: apiKeyAuth },
-    models: [syntheticModel],
+    models: syntheticModels,
     api: streams,
   });
 }
@@ -443,73 +567,116 @@ function ensureConfiguredModelsState(models: MutableModels): ConfiguredModelsSta
     for (const provider of models.getProviders()) {
       baseProviders.set(provider.id, provider);
     }
-    state = { baseProviders };
+    state = { baseProviders, overriddenProviderIds: new Set() };
     configuredModelsState.set(models, state);
   }
   return state;
 }
 
 /**
- * Synchronizes `config.jsonc` `orchestrator.baseUrl` (both built-in provider proxy overrides
- * and custom OpenAI-compatible / Anthropic-messages endpoints) onto `models`.
- * Restores any previously overridden built-in provider if `baseUrl` is later removed.
+ * Synchronizes `config.jsonc` `workflow.{orchestrator,subagent}.baseUrl` overrides
+ * (both built-in provider proxy URLs and custom OpenAI-compatible / Anthropic-messages
+ * endpoints) across global and per-project override configs onto `models`.
  */
-export function syncConfiguredOrchestratorModels(
+export function syncConfiguredWorkflowModels(
   models: MutableModels,
-  globalConfig: GlobalConfig,
+  globalConfig: Config,
+  projectOverrides: readonly Config[] = [],
 ): void {
   const state = ensureConfiguredModelsState(models);
 
-  // Restore any previous override cleanly so hot reloads never stack wrappers.
-  if (state.overriddenProviderId !== undefined) {
-    const prevId = state.overriddenProviderId;
+  // Restore any previous overrides cleanly so hot reloads never stack wrappers.
+  for (const prevId of state.overriddenProviderIds) {
     const original = state.baseProviders.get(prevId);
     if (original) {
       models.setProvider(original);
     } else {
       models.deleteProvider(prevId);
     }
-    state.overriddenProviderId = undefined;
   }
+  state.overriddenProviderIds.clear();
 
-  const baseUrl = normalizeCustomBaseUrl(globalConfig.orchestrator.baseUrl);
-  if (!baseUrl) {
-    return;
-  }
+  const roles = collectConfiguredWorkflowRoles(globalConfig, projectOverrides);
+  const grouped = new Map<
+    string,
+    {
+      baseUrl: string;
+      modelSpecs: Array<{ modelId: string; parameters?: WorkflowRoleConfig['parameters'] }>;
+      apiKeyEnvVars: Set<string>;
+      primaryParameters?: WorkflowRoleConfig['parameters'];
+    }
+  >();
 
-  const providerId = globalConfig.orchestrator.provider.trim();
-  const baseProvider = state.baseProviders.get(providerId);
-  if (baseProvider) {
-    models.setProvider(
-      wrapBuiltinProviderWithBaseUrl(
-        baseProvider,
+  for (const role of roles) {
+    const baseUrl = normalizeCustomBaseUrl(role.baseUrl);
+    if (!baseUrl) {
+      continue;
+    }
+    const providerId = role.provider.trim();
+    let entry = grouped.get(providerId);
+    if (!entry) {
+      entry = {
         baseUrl,
-        globalConfig.orchestrator.model,
-        globalConfig.orchestrator.parameters,
-      ),
-    );
-  } else {
-    models.setProvider(buildCustomEndpointProvider(globalConfig.orchestrator, baseUrl));
+        modelSpecs: [],
+        apiKeyEnvVars: new Set(),
+        ...(role.parameters ? { primaryParameters: role.parameters } : {}),
+      };
+      grouped.set(providerId, entry);
+    }
+    if (!entry.modelSpecs.some((s) => s.modelId === role.model.trim())) {
+      entry.modelSpecs.push({
+        modelId: role.model.trim(),
+        ...(role.parameters ? { parameters: role.parameters } : {}),
+      });
+    }
+    if (role.apiKeyEnvVar?.trim()) {
+      entry.apiKeyEnvVars.add(role.apiKeyEnvVar.trim());
+    }
   }
-  state.overriddenProviderId = providerId;
+
+  for (const [providerId, entry] of grouped.entries()) {
+    const group: ProviderCustomGroup = {
+      providerId,
+      baseUrl: entry.baseUrl,
+      modelSpecs: entry.modelSpecs,
+      apiKeyEnvVars: [...entry.apiKeyEnvVars],
+      ...(entry.primaryParameters ? { primaryParameters: entry.primaryParameters } : {}),
+    };
+    const baseProvider = state.baseProviders.get(providerId);
+    if (baseProvider) {
+      models.setProvider(wrapBuiltinProviderWithBaseUrl(baseProvider, group));
+    } else {
+      models.setProvider(buildCustomEndpointProvider(group));
+    }
+    state.overriddenProviderIds.add(providerId);
+  }
 }
 
+export const syncConfiguredOrchestratorModels = syncConfiguredWorkflowModels;
+
 /**
- * Constructs a `builtinModels()` catalog wired with SpecOvO's environment-first
- * `orchestrator.apiKeyEnvVar` bridge, ambient provider env lookup, optional
- * host `~/.pi/agent/auth.json` credential support, and `orchestrator.baseUrl`
+ * Constructs a `builtinModels()` catalog wired with SpecOvO's `.env` + process env
+ * `apiKeyEnvVar` bridge, `0600` `~/.specovo/auth.json` (`specovo login`), optional
+ * host `~/.pi/agent/auth.json` fallback, and `workflow.{orchestrator,subagent}.baseUrl`
  * proxy / custom-endpoint overrides.
  */
 export function createConfiguredModels(options: CreateConfiguredModelsOptions): MutableModels {
-  const env = options.env ?? process.env;
+  const resolveEnv = (): NodeJS.ProcessEnv => {
+    if (options.env !== undefined) {
+      return loadSpecovoDotEnv(options.store.paths.dotEnvPath, options.env);
+    }
+    return options.store.getEffectiveEnv();
+  };
   const models = builtinModels({
     credentials: new SpecovoCredentialStore(options),
-    authContext: createSpecovoAuthContext(env),
+    authContext: createSpecovoAuthContext(resolveEnv),
   });
   ensureConfiguredModelsState(models);
   try {
     if (fsSync.existsSync(options.store.paths.configPath)) {
-      syncConfiguredOrchestratorModels(models, options.store.readGlobalConfig());
+      const globalCfg = options.store.readGlobalConfig();
+      const projectOverrides = readAllProjectOverridesSafe(options.store);
+      syncConfiguredWorkflowModels(models, globalCfg, projectOverrides);
     }
   } catch {
     // Invalid or uninitialized config.jsonc is handled cleanly by doctor / startup validation.

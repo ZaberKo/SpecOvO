@@ -154,7 +154,7 @@ process.on("SIGTERM", () => {
 `;
     await fs.writeFile(mockClaudePath, mockClaudeSource, { mode: 0o755 });
 
-    const projectConfig: ProjectAgentConfig & { chatId: string; members: string[] } = {
+    const projectConfig = {
       id: 'proj-herdr',
       name: 'Herdr Test Project',
       repoPath: targetRepo,

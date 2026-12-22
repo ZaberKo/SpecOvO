@@ -1,193 +1,144 @@
-# Models (`pi-durable`) & Local Coding Agents Guide
+# Models (`workflow`) & Coding Harnesses (`development`) Guide
 
-SpecOvO separates LLM responsibilities into two distinct layers:
+`~/.specovo/config.jsonc` (global fallback defaults) and `~/.specovo/projects/<id>/config.jsonc` (per-project overrides) share **100% identical `ConfigSchema`** (`schemas/config.schema.json`), split cleanly into two top-level sections:
 
-1. **Orchestration Layer (`@earendil-works/pi-durable` + `@earendil-works/pi-ai`)** — Configured under `config.jsonc` -> `orchestrator`. Powers the persistent per-thread `Orchestrator` (Bot) and ephemeral `Subagent` conversations (requirements interview, planning, progress monitoring, fresh verification orchestration, and semantic `spec-sync`).
-2. **Execution Layer (`Coder` & `Reviewer` Slots)** — Configured under `config.jsonc` -> `agents`. Drives local interactive coding CLIs (`claude`, `codex`, `agy`) inside task-scoped `Herdr` (`herdr`) terminal panes bounded by outer Linux `bwrap`.
+1. **`workflow` (`orchestrator` & `subagent`)** — Internal `@earendil-works/pi-durable` + `@earendil-works/pi-ai` conversations driving Feishu threads, `spec-*` lifecycle governance, and `Herdr` supervision.
+2. **`development` (`coder` & `reviewer`)** — External local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) launched interactively inside task-scoped `Herdr` terminal panes bounded by outer Linux `bwrap`.
 
 ---
 
-## Part 1: `pi-durable` Orchestrator Model Configuration
+## Part 1: `workflow.{orchestrator,subagent}` (`pi-durable` + `pi-ai`)
 
-### 1.1 Built-in Providers
+### 1.1 Independent `orchestrator` & `subagent` Roles with Inheritance
 
-SpecOvO embeds `@earendil-works/pi-ai`'s built-in catalog (**43 providers, 1,881 models**), including:
+`workflow.subagent` supports the exact same `pi-durable` / `pi-ai` fields as `workflow.orchestrator` and **inherits any unset field from effective `workflow.orchestrator`**:
 
-| Provider ID (`orchestrator.provider`) | Example Model IDs (`orchestrator.model`) | Default Ambient Env Var |
-| --- | --- | --- |
-| `anthropic` | `claude-sonnet-4-6`, `claude-opus-4-6` | `ANTHROPIC_API_KEY` |
-| `openai` | `gpt-5`, `gpt-5-mini`, `gpt-4.1`, `gpt-4o` | `OPENAI_API_KEY` |
-| `google` | `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-3.1-pro-preview` | `GEMINI_API_KEY` |
-| `deepseek` | `deepseek-chat`, `deepseek-reasoner` | `DEEPSEEK_API_KEY` |
-| `openrouter` | `anthropic/claude-sonnet-4.6`, `openai/gpt-5`, etc. | `OPENROUTER_API_KEY` |
-| `moonshotai` / `moonshotai-cn` | Kimi / Moonshot catalog models | `MOONSHOT_API_KEY` |
-| `minimax` / `minimax-cn` | MiniMax catalog models | `MINIMAX_API_KEY` |
-| `kimi-coding` | Kimi Coding models | `KIMI_API_KEY` |
-| `qwen-token-plan` / `qwen-token-plan-cn` | Qwen models | Provider API key |
-| `zai` / `zai-coding-cn` | Z.ai / GLM models | `ZAI_API_KEY` |
-
-Also included: `amazon-bedrock`, `azure`, `google-vertex`, `groq`, `mistral`, `xai`, `fireworks`, `together`, `cerebras`, `huggingface`, `nvidia`, `cloudflare-ai-gateway`, `vercel-ai-gateway`, `github-copilot`, `openai-codex`, and more.
-
-To inspect the exact built-in model IDs for any provider on your machine:
-
-```bash
-node -e 'import("@earendil-works/pi-ai/providers/all").then(({ builtinModels }) => {
-  const m = builtinModels();
-  console.log(m.getModels("anthropic").map(x => x.id));
-})'
+```jsonc
+{
+  "$schema": "./schemas/config.schema.json",
+  "workflow": {
+    "orchestrator": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "thinkingLevel": "medium",
+      "maxTurns": 40,
+      "stream": {
+        "timeoutMs": 60000,
+        "cacheRetention": "long"
+      },
+      "retry": {
+        "enabled": true,
+        "maxRetries": 3
+      },
+      "compaction": {
+        "enabled": true,
+        "reserveTokens": 24000
+      }
+    },
+    "subagent": {
+      // Inherits provider ("anthropic"), stream, retry, and compaction from orchestrator
+      "model": "claude-haiku-4-5",
+      "thinkingLevel": "low"
+    }
+  },
+  "development": {
+    "coder": {
+      "harness": "claude",
+      "permission": "auto"
+    }
+  }
+}
 ```
 
-### 1.2 Three Credential Resolution Methods
+> If `workflow.subagent` (or a project override) switches `provider` to a different provider than `orchestrator`, you must also specify `model` for that provider (`baseUrl` and `apiKeyEnvVar` reset cleanly on provider switches rather than leaking across providers).
 
-SpecOvO resolves Orchestrator credentials in the following priority order (secrets are **never** written into `.jsonc` files):
+### 1.2 Built-in Providers & Credential Resolution (`specovo login` + `.env`)
 
-1. **Explicit `orchestrator.apiKeyEnvVar`** (recommended for servers):
-   ```jsonc
-   "orchestrator": {
-     "provider": "anthropic",
-     "model": "claude-sonnet-4-6",
-     "apiKeyEnvVar": "SPECOVO_ANTHROPIC_KEY"
-   }
+SpecOvO embeds `@earendil-works/pi-ai`'s catalog (**43 built-in providers**, including `anthropic`, `openai`, `openai-codex`, `github-copilot`, `google`, `deepseek`, `openrouter`, `xai`, `moonshotai-cn`, `minimax-cn`, `kimi-coding`, `zai`, etc.) plus custom `baseUrl` endpoints.
+
+Credentials resolve in strict order (raw secrets are **never** stored in `.jsonc`):
+
+1. **Explicit `apiKeyEnvVar`** resolved from `process.env` -> `0600` `~/.specovo/.env` (for example `"apiKeyEnvVar": "ANTHROPIC_API_KEY"`).
+2. **`specovo login [provider]` OAuth / API credentials** saved in `0600` `~/.specovo/auth.json`:
+   ```bash
+   specovo login --list
+   specovo login anthropic
+   specovo login openai-codex
    ```
-   SpecOvO reads `process.env.SPECOVO_ANTHROPIC_KEY` exclusively in memory.
+3. **Host `pi` CLI fallback** (`~/.pi/agent/auth.json` or `$PI_CODING_AGENT_DIR/auth.json`).
+4. **Ambient provider environment variables** (e.g., `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) in `process.env` or `~/.specovo/.env`.
 
-2. **Ambient provider environment variable**:
-   Omit `apiKeyEnvVar` and export the provider's standard environment variable (e.g., `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`).
+> **Gemini subscription note**: SpecOvO intentionally does not register a custom Google AI Ultra OAuth client. For `workflow` roles, set `GEMINI_API_KEY` in `~/.specovo/.env`; for Gemini subscription coding, run `pi` as your `development` harness (pre-authenticated via `pi` -> `/login`).
 
-3. **Existing Pi CLI credentials (`~/.pi/agent/auth.json` or `$PI_CODING_AGENT_DIR/auth.json`)**:
-   Omit `apiKeyEnvVar` when you have already signed into a provider with `pi` (including OAuth subscription logins for Anthropic Pro/Max, OpenAI ChatGPT, OpenRouter, etc.). SpecOvO reads `~/.pi/agent/auth.json` and serializes OAuth token refresh writes atomically per provider.
+### 1.3 Custom Proxy `baseUrl` & OpenAI-Compatible / Local Endpoints
 
-### 1.3 Custom Proxy `baseUrl` & Custom OpenAI-Compatible Endpoints
+Both `workflow.orchestrator.baseUrl` and `workflow.subagent.baseUrl` support:
 
-`orchestrator.baseUrl` works in two modes and is hot-reloaded on every turn when you edit `config.jsonc`:
-
-#### Mode A: Override `baseUrl` on a Built-in Provider (Corporate Proxy / Relay)
-
-```jsonc
-"orchestrator": {
-  "provider": "anthropic",
-  "model": "claude-sonnet-4-6", // or a custom model alias served by your gateway
-  "apiKeyEnvVar": "MY_PROXY_API_KEY",
-  "baseUrl": "https://llm-gateway.internal.example.com"
-}
-```
-
-SpecOvO rewrites the provider's `baseUrl` (preserving its native wire protocol such as `anthropic-messages` or `openai-responses`) and automatically synthesizes a model entry if your gateway uses a custom model alias.
-
-#### Mode B: Custom Provider (OpenAI-Compatible Gateway, LiteLLM, SiliconFlow, Ollama, vLLM)
-
-Use any custom `provider` name together with `baseUrl`:
-
-```jsonc
-// Example 1: Authenticated OpenAI-compatible gateway (LiteLLM / SiliconFlow / OneAPI)
-"orchestrator": {
-  "provider": "litellm",
-  "model": "qwen3-235b-a22b",
-  "apiKeyEnvVar": "LITELLM_API_KEY",
-  "baseUrl": "https://litellm.internal.example.com/v1",
-  "parameters": {
-    "api": "openai-completions", // "openai-completions" (default) | "openai-responses" | "anthropic-messages"
-    "contextWindow": 131072,
-    "maxTokens": 16384,
-    "reasoning": true
+- **Built-in provider proxy / gateway**: Set `baseUrl` on `anthropic`, `openai`, etc. to route native wire protocols through an enterprise proxy (automatically synthesizing custom gateway model aliases).
+- **Custom OpenAI-compatible / Anthropic-messages / Ollama / vLLM endpoint**:
+  ```jsonc
+  "orchestrator": {
+    "provider": "litellm",
+    "model": "qwen3-coder-plus",
+    "apiKeyEnvVar": "LITELLM_API_KEY",
+    "baseUrl": "https://litellm.internal.example.com/v1",
+    "parameters": {
+      "api": "openai-completions", // "openai-completions" | "openai-responses" | "anthropic-messages"
+      "contextWindow": 131072,
+      "maxTokens": 16384,
+      "reasoning": true
+    }
   }
-}
-```
-
-```jsonc
-// Example 2: Local keyless Ollama / vLLM server (omit apiKeyEnvVar)
-"orchestrator": {
-  "provider": "ollama",
-  "model": "qwen3-coder:32b",
-  "baseUrl": "http://127.0.0.1:11434/v1",
-  "parameters": {
-    "contextWindow": 65536,
-    "maxTokens": 8192
-  }
-}
-```
-
-### 1.4 `thinkingLevel`, `maxReworkRounds`, and `parameters`
-
-| Field | Values / Type | Effect |
-| --- | --- | --- |
-| `orchestrator.thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Applied to both `Orchestrator` and spawned `Subagent` conversations (hot-reloaded per turn). |
-| `orchestrator.maxReworkRounds` | Integer `1..10` (default `3`) | Maximum Coder -> Reviewer rework cycles before escalating to `blocked`. |
-| `orchestrator.parameters.timeoutMs` | Positive integer | Per-request stream idle timeout (ms). |
-| `orchestrator.parameters.maxRetries` | Integer `>= 0` | Provider SDK retry count per request attempt. |
-| `orchestrator.parameters.maxRetryDelayMs` | Positive integer | Maximum backoff delay between retries (ms). |
-| `orchestrator.parameters.cacheRetention` | `"none" \| "short" \| "long"` | Prompt cache retention hint for supporting providers. |
-| `orchestrator.parameters.transport` | `"sse" \| "websocket" \| "websocket-cached" \| "auto"` | Wire transport preference for supporting providers. |
-| `orchestrator.parameters.maxTurns` | Integer `>= 1` | Maximum tool rounds per Orchestrator turn. |
-| `orchestrator.parameters.api` | `"openai-completions" \| "openai-responses" \| "anthropic-messages"` | Wire protocol for custom `baseUrl` providers (defaults to `"openai-completions"`). |
-| `orchestrator.parameters.contextWindow` / `maxTokens` / `reasoning` | Integer / Integer / Boolean | Model metadata overrides for custom or aliased `baseUrl` models. |
-
-> Run `specovo doctor` after changing `orchestrator` to verify that `(provider, model)`, `baseUrl`, and credentials resolve cleanly before starting the daemon.
+  ```
 
 ---
 
-## Part 2: Local Coding Agents (`claude`, `codex`, `agy`) & `Herdr`
+## Part 2: `development.{coder,reviewer}` Harnesses & Precedence
 
-### 2.1 Supported Engines & Interactive `Herdr` Launch
+### 2.1 Supported Harnesses & Pre-Login Requirement
 
-SpecOvO allowlists strictly three coding CLI engines: **`claude`**, **`codex`**, and **`agy`**.
+SpecOvO supports four interactive coding harnesses inside `Herdr`: **`claude`**, **`codex`**, **`agy`**, and **`pi`**.
 
-Instead of non-interactive one-shot flags (`claude -p`, `codex exec`) or `tmux`, SpecOvO launches a task-scoped headless **`herdr server`** inside an outer Linux `bwrap` sandbox and drives persistent multi-turn interactive terminal panes via `herdr` CLI commands.
+Pre-authenticate every harness you plan to use on the Linux host before starting tasks:
+- **`claude`**: `claude login` (`claude auth status`)
+- **`codex`**: `codex login` (or `OPENAI_API_KEY`)
+- **`agy`**: Sign in via `agy` on the host
+- **`pi`**: Run `pi` and execute `/login` (or `specovo login`)
 
-Each engine is launched with verified interactive flags and native CLI sandboxing enabled inside outer `bwrap`:
+### 2.2 Unified `development` Fields & Soft `coding-harnesses` Translation
 
-| Engine (`cli`) | Default Interactive Flags Injected by SpecOvO | Notes |
+Instead of hardcoding brittle CLI flags in TypeScript, SpecOvO merges `development.{coder,reviewer}` in TypeScript and injects the resolved JSON into the generic `Subagent`, which reads `skills/subagent/coding-harnesses/SKILL.md` and `references/<harness>.md` to launch the interactive `Herdr` pane:
+
+| Field | Values / Type | Behavior |
 | --- | --- | --- |
-| `claude` | `--session-id <uuid> --settings '{"sandbox":{"enabled":true}}' --permission-mode auto --add-dir <codeWt> --add-dir <specWt> --add-dir <artifacts> --add-dir <cliSkills>` | Plus `--model <preset.model>` and `preset.args`. |
-| `codex` | `--no-alt-screen --no-daemon --sandbox workspace-write --ask-for-approval on-request -C <codeWt> --add-dir <specWt> --add-dir <artifacts> --add-dir <cliSkills>` | Plus `--model <preset.model>` and `preset.args`. |
-| `agy` | `--no-server --sandbox --mode auto --add-dir <specWt> --add-dir <artifacts> --add-dir <cliSkills>` | Plus `--model <preset.model>` and `preset.args`. |
+| `harness` | `"claude" \| "codex" \| "agy" \| "pi"` | Target interactive coding harness binary. |
+| `model` | `string` *(optional)* | Model identifier passed to the harness (e.g., `"claude-opus-4-6"`, `"gpt-5-codex"`, `"openai-codex/gpt-5"`). |
+| `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` *(optional)* | Translated by `Subagent` to each harness's native reasoning/effort flag. |
+| `permission` | `"auto"` (default) \| `"ask"` \| `"bypass"` | Unified autonomy policy inside outer `bwrap` (`Subagent` translates to each harness's native permission flags). |
+| `args` | `string[]` *(optional)* | Raw extra CLI flags appended **last**. **When `args` conflicts with `model`, `thinkingLevel`, or `permission`, `args` always takes highest precedence.** |
 
-Non-interactive tokens (`-p`, `--print`, `exec`) are stripped automatically from `preset.args`. For every `Reviewer` run, session-continuation flags (`--resume`, `-r`, `--continue`, `-c`, `--session-id`, `--fork-session`, `--conversation`) are stripped and a brand-new blank `Herdr` pane + session UUID is created—even when `Coder` and `Reviewer` share the same preset.
+- **`reviewer` inheritance & fresh-session guarantee**: Unset fields on `development.reviewer` inherit from the effective default `coder` (resetting `model` and `args` cleanly if `reviewer.harness` differs from `coder.harness`), while **every `Reviewer` run always launches in a brand-new blank `Herdr` pane/session** with zero `Coder` conversation history.
+- **Semantic rework evaluation (no `maxReworkRounds` knob)**: After each fresh-context `spec-verify` round, `Orchestrator` evaluates `Must Fix` findings semantically—pausing in-thread on uncovered Spec ambiguities, escalating to `blocked` if identical defects repeat without progress, or dispatching targeted rework to `Coder`.
 
-### 2.2 Defining Presets in `config.jsonc`
-
-```jsonc
-"agents": {
-  "cc": {
-    "cli": "claude",
-    "model": "claude-sonnet-4-6",
-    "args": [],
-    "description": "Claude Code balanced preset"
-  },
-  "cc-opus": {
-    "cli": "claude",
-    "model": "claude-opus-4-6",
-    "args": ["--effort", "high"],
-    "description": "Claude Code deep-reasoning preset"
-  },
-  "codex": {
-    "cli": "codex",
-    "model": "gpt-5-codex",
-    "args": [],
-    "envVars": ["OPENAI_API_KEY"],
-    "description": "OpenAI Codex CLI preset"
-  },
-  "agy": {
-    "cli": "agy",
-    "args": [],
-    "description": "Antigravity CLI preset"
-  }
-}
-```
-
-- **`envVars` (optional)**: Lists environment variable names required by that preset (for example `["OPENAI_API_KEY"]` or `["CLAUDE_CODE_USE_BEDROCK", "AWS_REGION"]`). `specovo doctor` verifies every declared `envVar` is set in the service environment without ever printing its value (`FAIL` if the preset is used by a project, `WARN` if unused).
-- **Target project toolchains**: Because `bwrap` mounts the host filesystem `/` read-only, pre-install any language runtimes, package managers, or test binaries your target repositories need (`uv` / Python, `cargo` / Rust, Go, JDK, Playwright browsers, etc.) on the Linux host so `Coder` and `Reviewer` can run builds and live verifications inside `Herdr`.
-- **Sandbox env sanitization**: `bwrap` strips Feishu secrets (`APP_SECRET`, `FEISHU_SECRET`, `LARK_SECRET`, `ENCRYPT_KEY`, `VERIFICATION_TOKEN`, and all configured `project.appSecretEnvVar`s) before spawning coding CLIs while preserving CLI login credentials and model API keys.
-
-### 2.3 Three-Tier `Coder` & `Reviewer` Slot Inheritance
-
-Effective execution slots resolve deterministically from local `.jsonc` truth:
+### 2.3 Four-Layer Override Precedence (`User Request > Task > Project > Global`)
 
 ```text
-effectiveCoder    = task.coder    ?? project.defaults.coder
-effectiveReviewer = task.reviewer ?? project.defaults.reviewer
+1. User Natural-Language Request in Feishu Thread   (highest priority)
+2. Per-Task Override (state/<slug>.jsonc / Changes Flow Table)
+3. Per-Project Override (~/.specovo/projects/<id>/config.jsonc / Project Config Table)
+4. Global Default (~/.specovo/config.jsonc / SpecOvO Global Config Base)
 ```
 
-1. **Tier 1 (`config.jsonc` `agents` / `SpecOvO Global Config` Base)** — Defines the pool of named presets (`cc`, `cc-opus`, `codex`, `agy`, etc.). Adding or renaming presets automatically updates dropdown options across every `Project Control Base`.
-2. **Tier 2 (`projects/<id>/project.jsonc` `defaults` / `Project Config Table`)** — Sets per-project default `coder` and `reviewer` presets (editable by Project Maintainers).
-3. **Tier 3 (`projects/<id>/state/<slug>.jsonc` / `Changes Flow Table`)** — Optional per-task `Coder` and `Reviewer` override for individual changes.
+When a user writes in a Feishu thread—for example, *"Use `pi` with `openai-codex/gpt-5` high for coding and `codex` for review"*—`Orchestrator` understands the request semantically (zero regex heuristics), persists the task-scoped override to `state/<slug>.jsonc` (mirrored to `Changes Flow Table`), and instructs `Subagent` to run those exact harnesses without modifying `config.jsonc`.
+
+---
+
+## Part 3: Three-Actor Skill Visibility
+
+SpecOvO enforces strict skill isolation across the three runtime actors:
+
+| Actor | Count | Visible Skills |
+| --- | --- | --- |
+| **`Orchestrator`** (`workflow.orchestrator`) | **14** | **6** `spec-*` (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`) + **8** curated `lark-*` (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`). Never sees `herdr`, `coding-harnesses`, or `skills/development/*`. |
+| **Generic `Subagent`** (`workflow.subagent`) | **12** | **2** supervision `spec-*` (`spec-apply`, `spec-verify`) + **2** `skills/subagent/` (`herdr`, `coding-harnesses` with `references/{claude,codex,agy,pi}.md`) + **8** `lark-*`. Never sees `spec-bootstrap`, `spec-grill`, `spec-plan`, or `spec-sync`. |
+| **External `Coder` & `Reviewer`** (`claude` / `codex` / `agy` / `pi`) | **7** | Mounted read-only from `~/.specovo/skills/development/` (`SPECOVO_SKILLS_DIR`): `live-verify`, `create-verification-skill`, `maintain-verification-skill`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`. Zero access to `workflow/`, `subagent/`, `lark-home/`, or `.env`. |

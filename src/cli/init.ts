@@ -1,88 +1,108 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   PROJECT_CONFIG_SCHEMA_REF,
+  PROJECT_OVERRIDE_CONFIG_SCHEMA_REF,
   SpecovoStore,
   assertSafeIdentifier,
-  type FeishuDomainKind,
+  assertTargetRepoIsolated,
+  type CodingHarness,
+  type Config,
 } from '../storage/index.js';
 import { atomicWriteFileSync } from '../storage/jsonc.js';
+import { sanitizeTerminalText } from './format.js';
 
 export interface RunInitOptions {
   readonly homeDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly projectId?: string;
+  readonly projectName?: string;
   readonly repoPath?: string;
   readonly baseBranch?: string;
-  readonly appId?: string;
   readonly chatId?: string;
-  readonly domain?: FeishuDomainKind;
+  readonly withOverrideConfig?: boolean;
+  readonly coderHarness?: CodingHarness;
+  readonly reviewerHarness?: CodingHarness;
 }
 
 export interface InitReport {
   readonly specovoHome: string;
+  readonly feishuConfigPath: string;
+  readonly feishuConfigCreated: boolean;
   readonly configPath: string;
   readonly configCreated: boolean;
   readonly schemasEmitted: readonly string[];
   readonly projectPath?: string;
   readonly projectCreated?: boolean;
-  readonly projectAppSecretEnvVar?: string;
+  readonly projectUpdated?: boolean;
+  readonly projectOverrideConfigPath?: string;
+  readonly projectOverrideConfigCreated?: boolean;
 }
 
-function toSecretEnvVarName(projectId: string): string {
-  const normalized = projectId
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  return `SPECOVO_FEISHU_APP_SECRET_${normalized || 'PROJECT'}`;
+function deriveProjectIdFromRepoPath(repoPath: string): string {
+  const base = path.basename(path.resolve(repoPath));
+  const sanitized = base
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^[^a-zA-Z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 128);
+  return assertSafeIdentifier(sanitized || 'project', 'projectId');
 }
 
-function renderProjectTemplateJsonc(params: {
+function renderProjectBindingTemplateJsonc(params: {
   readonly projectId: string;
+  readonly projectName: string;
   readonly repoPath: string;
   readonly baseBranch: string;
-  readonly appId: string;
-  readonly appSecretEnvVar: string;
   readonly chatId: string;
-  readonly domain: FeishuDomainKind;
-  readonly defaultCoder: string;
-  readonly defaultReviewer: string;
 }): string {
   const lines = [
+    '// SpecOvO Per-Project Repository & Feishu Group Binding',
+    '// Per-project workflow/development overrides live in ./config.jsonc (same schema as ~/.specovo/config.jsonc).',
     '{',
     `  "$schema": ${JSON.stringify(PROJECT_CONFIG_SCHEMA_REF)},`,
     `  "id": ${JSON.stringify(params.projectId)},`,
-    `  "name": ${JSON.stringify(params.projectId)},`,
+    `  "name": ${JSON.stringify(params.projectName)},`,
     '  // Absolute path to the local Git repository on this Linux host',
     `  "repoPath": ${JSON.stringify(params.repoPath)},`,
     `  "baseBranch": ${JSON.stringify(params.baseBranch)},`,
-    '  // Dedicated Feishu/Lark Self-Build App credentials (Mode B: 1 Bot per project)',
-    `  "appId": ${JSON.stringify(params.appId)},`,
-    '  // Name of the environment variable holding App Secret (never store raw secrets here)',
-    `  "appSecretEnvVar": ${JSON.stringify(params.appSecretEnvVar)},`,
-    `  "domain": ${JSON.stringify(params.domain)},`,
-    '  // Optional custom enterprise web domain for Cloud Docs / Bitable links, e.g. "https://acme.feishu.cn"',
-    '  // "feishuDomain": "https://your-org.feishu.cn",',
-    '  // Bound Feishu/Lark group chat ID (oc_...)',
+    '  // Bound Feishu/Lark group chat ID (oc_...) routed by the global Feishu Bot',
     `  "chatId": ${JSON.stringify(params.chatId)},`,
-    '  // Synced automatically from the Feishu group roster on startup (Owner + Group Admins = Maintainers)',
+    '  // Synced automatically from the Feishu group roster (Owner + Group Admins = Maintainers)',
     '  "maintainers": [],',
     '  "members": [],',
-    '  // Automatically flips to true after a Maintainer completes first-time @Bot initialization',
-    '  "initialized": false,',
-    '  "defaults": {',
-    `    "coder": ${JSON.stringify(params.defaultCoder)},`,
-    `    "reviewer": ${JSON.stringify(params.defaultReviewer)}`,
-    '  }',
+    '  // Flips to true after a Maintainer completes first-time @Bot initialization',
+    '  "initialized": false',
     '}',
     '',
   ];
   return lines.join('\n');
 }
 
+function renderEmptyProjectOverrideTemplateJsonc(): string {
+  return [
+    '// Optional per-project overrides over ~/.specovo/config.jsonc (100% identical ConfigSchema).',
+    '// Any omitted field inherits from ~/.specovo/config.jsonc; user chat overrides take highest priority.',
+    '{',
+    `  "$schema": ${JSON.stringify(PROJECT_OVERRIDE_CONFIG_SCHEMA_REF)}`,
+    '  // "workflow": {',
+    '  //   "orchestrator": { "model": "claude-opus-4-6" },',
+    '  //   "subagent": { "model": "claude-haiku-4-5", "thinkingLevel": "low" }',
+    '  // },',
+    '  // "development": {',
+    '  //   "coder": { "harness": "claude", "permission": "auto" },',
+    '  //   "reviewer": { "harness": "codex" }',
+    '  // }',
+    '}',
+    '',
+  ].join('\n');
+}
+
 /**
  * `specovo init`: idempotent non-blocking bootstrap of `SPECOVO_HOME`
- * (`config.jsonc`, `schemas/*.schema.json`, `skills/`), plus optional scaffold
- * of `projects/<id>/project.jsonc` without overwriting existing configs.
+ * (`feishu.jsonc`, `config.jsonc`, `schemas/*.schema.json`, `skills/`), plus
+ * local registration or update of `projects/<id>/project.jsonc` and optional
+ * `projects/<id>/config.jsonc` overrides.
  */
 export async function runInit(options: RunInitOptions = {}): Promise<InitReport> {
   const store = new SpecovoStore({
@@ -90,85 +110,151 @@ export async function runInit(options: RunInitOptions = {}): Promise<InitReport>
     env: options.env,
   });
 
+  const feishuExistedBefore = fs.existsSync(store.paths.feishuConfigPath);
   const configExistedBefore = fs.existsSync(store.paths.configPath);
   await store.initialize();
-  const globalConfig = store.readGlobalConfig();
 
   const schemasEmitted = [
+    store.paths.feishuSchemaPath,
     store.paths.configSchemaPath,
     store.paths.projectSchemaPath,
     store.paths.taskSchemaPath,
   ];
 
-  if (!options.projectId) {
+  const rawProjectId = options.projectId?.trim();
+  const rawRepoPath = options.repoPath?.trim();
+  if (!rawProjectId && !rawRepoPath) {
     return {
       specovoHome: store.homeDir,
+      feishuConfigPath: store.paths.feishuConfigPath,
+      feishuConfigCreated: !feishuExistedBefore,
       configPath: store.paths.configPath,
       configCreated: !configExistedBefore,
       schemasEmitted,
     };
   }
 
-  const projectId = assertSafeIdentifier(options.projectId.trim(), 'projectId');
+  const resolvedRepoPath = rawRepoPath ? path.resolve(rawRepoPath) : undefined;
+  if (resolvedRepoPath) {
+    assertTargetRepoIsolated(store.homeDir, resolvedRepoPath);
+  }
+
+  const projectId = rawProjectId
+    ? assertSafeIdentifier(rawProjectId, 'projectId')
+    : deriveProjectIdFromRepoPath(resolvedRepoPath!);
+
   const projectConfigPath = store.paths.projectConfigPath(projectId);
   const projectExistedBefore = fs.existsSync(projectConfigPath);
-  const appSecretEnvVar = toSecretEnvVarName(projectId);
+  let projectUpdated = false;
 
   if (!projectExistedBefore) {
-    const presetKeys = Object.keys(globalConfig.agents);
-    const defaultCoder = globalConfig.agents.cc ? 'cc' : (presetKeys[0] ?? 'cc');
-    const defaultReviewer = globalConfig.agents.codex
-      ? 'codex'
-      : globalConfig.agents.cc
-        ? 'cc'
-        : defaultCoder;
-
-    const template = renderProjectTemplateJsonc({
+    const repoForTemplate = resolvedRepoPath ?? '/path/to/your/repo';
+    assertTargetRepoIsolated(store.homeDir, repoForTemplate);
+    const template = renderProjectBindingTemplateJsonc({
       projectId,
-      repoPath: options.repoPath?.trim() || '/path/to/your/repo',
+      projectName: options.projectName?.trim() || projectId,
+      repoPath: repoForTemplate,
       baseBranch: options.baseBranch?.trim() || 'main',
-      appId: options.appId?.trim() || 'cli_replace_me',
-      appSecretEnvVar,
       chatId: options.chatId?.trim() || 'oc_replace_me',
-      domain: options.domain ?? 'feishu',
-      defaultCoder,
-      defaultReviewer,
     });
-    atomicWriteFileSync(projectConfigPath, template, { mode: 0o644 });
+    atomicWriteFileSync(projectConfigPath, template, { mode: 0o600 });
+    // Validate written file immediately against ProjectConfigSchema.
+    store.readProjectConfig(projectId);
+  } else if (
+    resolvedRepoPath !== undefined ||
+    options.baseBranch !== undefined ||
+    options.chatId !== undefined ||
+    options.projectName !== undefined
+  ) {
+    store.updateProjectConfig(projectId, (current) => ({
+      ...current,
+      ...(options.projectName?.trim() ? { name: options.projectName.trim() } : {}),
+      ...(resolvedRepoPath ? { repoPath: resolvedRepoPath } : {}),
+      ...(options.baseBranch?.trim() ? { baseBranch: options.baseBranch.trim() } : {}),
+      ...(options.chatId?.trim() ? { chatId: options.chatId.trim() } : {}),
+    }));
+    projectUpdated = true;
+  }
+
+  let projectOverrideConfigPath: string | undefined;
+  let projectOverrideConfigCreated: boolean | undefined;
+  const wantsOverride =
+    Boolean(options.withOverrideConfig) ||
+    options.coderHarness !== undefined ||
+    options.reviewerHarness !== undefined;
+
+  if (wantsOverride) {
+    projectOverrideConfigPath = store.paths.projectOverrideConfigPath(projectId);
+    const overrideExisted = fs.existsSync(projectOverrideConfigPath);
+    projectOverrideConfigCreated = !overrideExisted;
+
+    if (options.coderHarness !== undefined || options.reviewerHarness !== undefined) {
+      store.updateProjectOverrideConfig(projectId, (current: Config) => ({
+        ...current,
+        development: {
+          ...current.development,
+          ...(options.coderHarness
+            ? { coder: { ...current.development?.coder, harness: options.coderHarness } }
+            : {}),
+          ...(options.reviewerHarness
+            ? { reviewer: { ...current.development?.reviewer, harness: options.reviewerHarness } }
+            : {}),
+        },
+      }));
+    } else if (!overrideExisted) {
+      atomicWriteFileSync(projectOverrideConfigPath, renderEmptyProjectOverrideTemplateJsonc(), {
+        mode: 0o600,
+      });
+      store.readProjectOverrideConfig(projectId);
+    }
   }
 
   return {
     specovoHome: store.homeDir,
+    feishuConfigPath: store.paths.feishuConfigPath,
+    feishuConfigCreated: !feishuExistedBefore,
     configPath: store.paths.configPath,
     configCreated: !configExistedBefore,
     schemasEmitted,
     projectPath: projectConfigPath,
     projectCreated: !projectExistedBefore,
-    projectAppSecretEnvVar: appSecretEnvVar,
+    projectUpdated,
+    ...(projectOverrideConfigPath ? { projectOverrideConfigPath } : {}),
+    ...(projectOverrideConfigCreated !== undefined ? { projectOverrideConfigCreated } : {}),
   };
 }
 
 export function formatInitReport(report: InitReport): string {
+  const s = sanitizeTerminalText;
   const lines: string[] = [
-    `SpecOvO initialized at ${report.specovoHome}`,
-    `  config.jsonc : ${report.configPath} (${report.configCreated ? 'created' : 'preserved existing'})`,
+    `SpecOvO initialized at ${s(report.specovoHome)}`,
+    `  feishu.jsonc : ${s(report.feishuConfigPath)} (${report.feishuConfigCreated ? 'created' : 'preserved existing'})`,
+    `  config.jsonc : ${s(report.configPath)} (${report.configCreated ? 'created' : 'preserved existing'})`,
     `  schemas      : ${report.schemasEmitted.length} JSON Schema file(s) synced`,
   ];
   if (report.projectPath) {
+    const stateLabel = report.projectCreated
+      ? 'created'
+      : report.projectUpdated
+        ? 'updated'
+        : 'preserved existing';
+    lines.push(`  project.jsonc: ${s(report.projectPath)} (${stateLabel})`);
+  }
+  if (report.projectOverrideConfigPath) {
     lines.push(
-      `  project.jsonc: ${report.projectPath} (${report.projectCreated ? 'created' : 'preserved existing'})`,
+      `  project cfg  : ${s(report.projectOverrideConfigPath)} (${report.projectOverrideConfigCreated ? 'created' : 'updated/preserved'})`,
     );
   }
   lines.push('');
   lines.push('Next steps:');
-  lines.push(`  1. Edit ${report.configPath} (orchestrator model/provider & coding CLI presets).`);
+  lines.push('  1. Run `specovo setup` if the global Feishu Bot and ~/.specovo/.env are not configured yet.');
   if (report.projectPath) {
     lines.push(
-      `  2. Fill in repoPath, appId, and chatId in ${report.projectPath}, then export ${report.projectAppSecretEnvVar}.`,
+      `  2. Ensure repoPath and chatId are set in ${s(report.projectPath)} (or bind directly from Feishu via @Bot).`,
     );
   } else {
     lines.push(
-      '  2. Run `specovo init --project <id> --repo /abs/path/to/repo` to scaffold a project binding.',
+      '  2. Register a project via `@Bot /abs/path/to/repo` in a Feishu group (as Global Admin) or `specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
     );
   }
   lines.push('  3. Run `specovo doctor` to verify readiness, then `specovo start`.');

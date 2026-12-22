@@ -2781,11 +2781,11 @@ export class GateWorkflowEngine {
   }
 
   private isAuthorizedMaintainer(project: ProjectConfig, operatorId: string): boolean {
+    const clean = String(operatorId).trim();
     if (isVerifiedMaintainer(project, operatorId)) {
       return true;
     }
     if (!project.initialized) {
-      const clean = operatorId.trim();
       return clean.length > 0 && this.store.readFeishuConfig().globalAdmins.includes(clean);
     }
     return false;

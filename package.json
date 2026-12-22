@@ -6,7 +6,8 @@
   "type": "module",
   "files": [
     "dist",
-    "skills"
+    "skills",
+    "scripts"
   ],
   "bin": {
     "specovo": "./dist/cli/bin.js"
@@ -15,6 +16,8 @@
     "node": ">=26.0.0"
   },
   "scripts": {
+    "postinstall": "node ./scripts/postinstall.mjs",
+    "setup": "node ./dist/cli/bin.js setup",
     "build": "tsc -p tsconfig.build.json && chmod 755 dist/cli/bin.js",
     "prepack": "pnpm build",
     "typecheck": "tsc --noEmit",

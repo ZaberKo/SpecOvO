@@ -4,6 +4,8 @@ export * from './host-probe.js';
 export * from './node-runtime.js';
 export * from './runtime-files.js';
 export * from './store-adapters.js';
+export * from './setup.js';
+export * from './login.js';
 export * from './init.js';
 export * from './doctor.js';
 export * from './status.js';

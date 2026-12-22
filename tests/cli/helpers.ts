@@ -4,11 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { NodeHostProbe, type ProbeCommandResult } from '../../src/cli/host-probe.js';
 import { USER_NAMESPACE_SYSCTL_PATHS } from '../../src/cli/doctor.js';
-import type { GlobalConfig, ProjectConfig, TaskState } from '../../src/storage/schemas.js';
+import type { Config, FeishuConfig, ProjectConfig, TaskState } from '../../src/storage/schemas.js';
 import { SpecovoStore } from '../../src/storage/store.js';
 
 export const PROJECT_ID = 'proj-alpha';
-export const APP_SECRET_ENV = 'PROJ_ALPHA_APP_SECRET';
+export const APP_SECRET_ENV = 'FEISHU_APP_SECRET';
 export const ORCHESTRATOR_KEY_ENV = 'ANTHROPIC_API_KEY';
 export const FAKE_SECRET_VALUE = 'feishu-app-secret-value-never-printed';
 
@@ -38,20 +38,40 @@ export function initGitRepo(repoDir: string, branch = 'develop'): void {
   git('commit', '--quiet', '-m', 'initial commit');
 }
 
-export function buildGlobalConfig(): GlobalConfig {
+export function buildFeishuConfig(overrides: Partial<FeishuConfig> = {}): FeishuConfig {
   return {
+    appId: 'cli_global_app',
+    appSecretEnvVar: APP_SECRET_ENV,
+    domain: 'feishu',
     globalAdmins: ['ou_admin_1'],
-    orchestrator: {
-      provider: 'anthropic',
-      model: 'claude-sonnet-4-6',
-      apiKeyEnvVar: ORCHESTRATOR_KEY_ENV,
-      maxReworkRounds: 3,
+    ...overrides,
+  };
+}
+
+export function buildGlobalConfig(overrides: Partial<Config> = {}): Config {
+  return {
+    workflow: {
+      orchestrator: {
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        apiKeyEnvVar: ORCHESTRATOR_KEY_ENV,
+      },
+      subagent: {
+        model: 'claude-haiku-4-5',
+        thinkingLevel: 'low',
+      },
     },
-    agents: {
-      cc: { cli: 'claude', model: 'claude-sonnet-4-6', args: [] },
-      'cc-opus': { cli: 'claude', model: 'claude-opus-4-6', args: [] },
-      codex: { cli: 'codex', args: [] },
+    development: {
+      coder: {
+        harness: 'claude',
+        model: 'claude-sonnet-4-6',
+        permission: 'auto',
+      },
+      reviewer: {
+        harness: 'codex',
+      },
     },
+    ...overrides,
   };
 }
 
@@ -61,13 +81,10 @@ export function buildProjectConfig(repoPath: string, overrides: Partial<ProjectC
     name: 'Alpha',
     repoPath,
     baseBranch: 'develop',
-    appId: 'cli_alpha_app',
-    appSecretEnvVar: APP_SECRET_ENV,
     chatId: 'oc_alpha_group',
     maintainers: ['ou_maint_1'],
     members: ['ou_member_1'],
     initialized: true,
-    defaults: { coder: 'cc', reviewer: 'codex' },
     ...overrides,
   };
 }
@@ -97,9 +114,13 @@ export interface SeededHome {
 }
 
 /**
- * Seeds a healthy `SPECOVO_HOME` with one initialized project bound to a real Git repository.
+ * Seeds a healthy `SPECOVO_HOME` with the global Feishu Bot configured and one
+ * initialized project bound to a real Git repository.
  */
-export function seedHealthyHome(prefix: string, options: { tasks?: TaskState[] } = {}): SeededHome {
+export function seedHealthyHome(
+  prefix: string,
+  options: { tasks?: TaskState[]; projectOverride?: Config } = {},
+): SeededHome {
   const root = makeTempRoot(prefix);
   const home = path.join(root, 'specovo-home');
   const repo = path.join(root, 'target-repo');
@@ -111,8 +132,11 @@ export function seedHealthyHome(prefix: string, options: { tasks?: TaskState[] }
     [ORCHESTRATOR_KEY_ENV]: 'orchestrator-key-never-printed',
   };
   const store = new SpecovoStore({ homeDir: home, env });
-  store.initializeSync(buildGlobalConfig());
+  store.initializeSync(buildGlobalConfig(), buildFeishuConfig());
   store.writeProjectConfig(buildProjectConfig(repo));
+  if (options.projectOverride) {
+    store.writeProjectOverrideConfig(PROJECT_ID, options.projectOverride);
+  }
   for (const task of options.tasks ?? []) {
     store.writeTaskState(task);
   }
@@ -136,6 +160,7 @@ export const DEFAULT_FAKE_BINARIES: Readonly<Record<string, string>> = {
   claude: '/opt/fake-bin/claude',
   codex: '/opt/fake-bin/codex',
   agy: '/opt/fake-bin/agy',
+  pi: '/opt/fake-bin/pi',
 };
 
 /**

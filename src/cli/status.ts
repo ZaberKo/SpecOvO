@@ -1,8 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeIdentifier, resolveSpecovoHome } from '../storage/paths.js';
-import type { GlobalConfig, TaskStage, TaskState } from '../storage/schemas.js';
-import { resolveSlotsFromConfigs, SpecovoStore } from '../storage/store.js';
+import type { Config, FeishuConfig, TaskStage, TaskState } from '../storage/schemas.js';
+import { isGlobalBotConfigured } from '../storage/secrets.js';
+import {
+  resolveEffectiveConfigFromLayers,
+  SpecovoStore,
+  type ResolvedDevelopmentRoleConfig,
+  type ResolvedWorkflowRoleConfig,
+} from '../storage/store.js';
 import { describeError } from './errors.js';
 import {
   isProcessAlive,
@@ -38,8 +44,8 @@ export interface ActiveTaskStatus {
   readonly requesterId: string;
   readonly coder?: string;
   readonly reviewer?: string;
-  readonly coderSource?: 'task' | 'project';
-  readonly reviewerSource?: 'task' | 'project';
+  readonly coderSource?: 'task' | 'project' | 'global';
+  readonly reviewerSource?: 'task' | 'project' | 'global';
   readonly specWorktree?: WorktreeStatus;
   readonly codeWorktree?: WorktreeStatus;
   readonly progressCardMessageId?: string;
@@ -60,11 +66,13 @@ export interface ProjectStatus {
   readonly repoPath?: string;
   readonly baseBranch?: string;
   readonly chatId?: string;
+  readonly hasOverrideConfig?: boolean;
+  readonly overrideConfigError?: string;
   readonly defaults?: {
+    readonly orchestrator: string;
+    readonly subagent: string;
     readonly coder: string;
     readonly reviewer: string;
-    readonly coderCli?: string;
-    readonly reviewerCli?: string;
   };
   readonly taskCounts: Readonly<Record<string, number>>;
   readonly totalTasks: number;
@@ -87,11 +95,21 @@ export interface StatusReport {
   readonly specovoHome: string;
   readonly generatedAt: string;
   readonly homeExists: boolean;
+  readonly feishuBot: {
+    readonly valid: boolean;
+    readonly configured: boolean;
+    readonly error?: string;
+    readonly appId?: string;
+    readonly domain?: string;
+    readonly globalAdminsCount: number;
+  };
   readonly globalConfig: {
     readonly valid: boolean;
     readonly error?: string;
-    readonly presets: readonly string[];
     readonly orchestrator?: string;
+    readonly subagent?: string;
+    readonly coder?: string;
+    readonly reviewer?: string;
   };
   readonly projects: readonly ProjectStatus[];
   readonly daemon: DaemonStatusView;
@@ -102,6 +120,25 @@ export interface StatusOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly now?: () => Date;
   readonly isAlive?: ProcessLivenessCheck;
+}
+
+function formatWorkflowRole(role: ResolvedWorkflowRoleConfig): string {
+  return `${role.provider}/${role.model}${role.thinkingLevel ? ` (${role.thinkingLevel})` : ''}`;
+}
+
+function formatDevelopmentRole(role: ResolvedDevelopmentRoleConfig): string {
+  const parts: string[] = [role.harness];
+  if (role.model) {
+    parts.push(role.model);
+  }
+  if (role.thinkingLevel) {
+    parts.push(role.thinkingLevel);
+  }
+  return parts.join('/');
+}
+
+function hasRoleFields(role: Record<string, unknown> | undefined): boolean {
+  return Boolean(role && Object.values(role).some((v) => v !== undefined));
 }
 
 function worktreeStatus(worktreePath: string | undefined): WorktreeStatus | undefined {
@@ -124,27 +161,53 @@ function collectTaskFiles(store: SpecovoStore, projectId: string): string[] {
 }
 
 function buildActiveTask(
-  globalConfig: GlobalConfig | undefined,
-  project: Parameters<typeof resolveSlotsFromConfigs>[1],
+  globalConfig: Config | undefined,
+  projectOverrideConfig: Config | undefined,
   task: TaskState,
 ): ActiveTaskStatus {
-  let slots: ReturnType<typeof resolveSlotsFromConfigs> | undefined;
+  let coderSummary: string | undefined;
+  let reviewerSummary: string | undefined;
+  let coderSource: 'task' | 'project' | 'global' | undefined;
+  let reviewerSource: 'task' | 'project' | 'global' | undefined;
+
   if (globalConfig) {
     try {
-      slots = resolveSlotsFromConfigs(globalConfig, project, task);
+      const effective = resolveEffectiveConfigFromLayers({
+        globalConfig,
+        projectOverrideConfig,
+        taskState: task,
+      });
+      coderSummary = formatDevelopmentRole(effective.development.coder);
+      reviewerSummary = formatDevelopmentRole(effective.development.reviewer);
+      coderSource = hasRoleFields(task.coder as Record<string, unknown> | undefined)
+        ? 'task'
+        : hasRoleFields(projectOverrideConfig?.development?.coder as Record<string, unknown> | undefined)
+          ? 'project'
+          : 'global';
+      reviewerSource = hasRoleFields(task.reviewer as Record<string, unknown> | undefined)
+        ? 'task'
+        : hasRoleFields(
+              (projectOverrideConfig?.development?.reviewer ??
+                projectOverrideConfig?.development?.coder) as Record<string, unknown> | undefined,
+            )
+          ? 'project'
+          : 'global';
     } catch {
-      slots = undefined;
+      coderSummary = task.coder?.harness;
+      reviewerSummary = task.reviewer?.harness;
     }
   }
+
   return {
     slug: task.slug,
     ...(task.title !== undefined ? { title: task.title } : {}),
     stage: task.stage,
     threadId: task.threadId,
     requesterId: task.requesterId,
-    coder: slots?.coder.key ?? task.coder ?? project.defaults.coder,
-    reviewer: slots?.reviewer.key ?? task.reviewer ?? project.defaults.reviewer,
-    ...(slots ? { coderSource: slots.coder.source, reviewerSource: slots.reviewer.source } : {}),
+    ...(coderSummary !== undefined ? { coder: coderSummary } : {}),
+    ...(reviewerSummary !== undefined ? { reviewer: reviewerSummary } : {}),
+    ...(coderSource !== undefined ? { coderSource } : {}),
+    ...(reviewerSource !== undefined ? { reviewerSource } : {}),
     ...(task.specWorktreePath !== undefined ? { specWorktree: worktreeStatus(task.specWorktreePath)! } : {}),
     ...(task.codeWorktreePath !== undefined ? { codeWorktree: worktreeStatus(task.codeWorktreePath)! } : {}),
     ...(task.progressCardMessageId !== undefined
@@ -156,7 +219,7 @@ function buildActiveTask(
 
 function collectProjectStatus(
   store: SpecovoStore,
-  globalConfig: GlobalConfig | undefined,
+  globalConfig: Config | undefined,
   projectId: string,
 ): ProjectStatus {
   let project;
@@ -174,6 +237,35 @@ function collectProjectStatus(
     };
   }
 
+  const hasOverrideConfig = store.hasProjectOverrideConfig(projectId);
+  let projectOverrideConfig: Config | undefined;
+  let overrideConfigError: string | undefined;
+  if (hasOverrideConfig) {
+    try {
+      projectOverrideConfig = store.readProjectOverrideConfig(projectId);
+    } catch (error) {
+      overrideConfigError = describeError(error);
+    }
+  }
+
+  let defaults: ProjectStatus['defaults'];
+  if (globalConfig) {
+    try {
+      const effective = resolveEffectiveConfigFromLayers({
+        globalConfig,
+        projectOverrideConfig,
+      });
+      defaults = {
+        orchestrator: formatWorkflowRole(effective.workflow.orchestrator),
+        subagent: formatWorkflowRole(effective.workflow.subagent),
+        coder: formatDevelopmentRole(effective.development.coder),
+        reviewer: formatDevelopmentRole(effective.development.reviewer),
+      };
+    } catch (error) {
+      overrideConfigError = overrideConfigError ?? describeError(error);
+    }
+  }
+
   const taskCounts: Record<string, number> = {};
   const activeTasks: ActiveTaskStatus[] = [];
   const invalidTasks: InvalidFileStatus[] = [];
@@ -186,15 +278,13 @@ function collectProjectStatus(
       totalTasks += 1;
       taskCounts[task.stage] = (taskCounts[task.stage] ?? 0) + 1;
       if (isActiveTaskStage(task.stage)) {
-        activeTasks.push(buildActiveTask(globalConfig, project, task));
+        activeTasks.push(buildActiveTask(globalConfig, projectOverrideConfig, task));
       }
     } catch (error) {
       invalidTasks.push({ file: fileName, error: describeError(error) });
     }
   }
 
-  const coderPreset = globalConfig?.agents[project.defaults.coder];
-  const reviewerPreset = globalConfig?.agents[project.defaults.reviewer];
   return {
     id: project.id,
     valid: true,
@@ -203,12 +293,9 @@ function collectProjectStatus(
     repoPath: project.repoPath,
     baseBranch: project.baseBranch,
     chatId: project.chatId,
-    defaults: {
-      coder: project.defaults.coder,
-      reviewer: project.defaults.reviewer,
-      ...(coderPreset ? { coderCli: coderPreset.cli } : {}),
-      ...(reviewerPreset ? { reviewerCli: reviewerPreset.cli } : {}),
-    },
+    hasOverrideConfig,
+    ...(overrideConfigError !== undefined ? { overrideConfigError } : {}),
+    ...(defaults ? { defaults } : {}),
     taskCounts,
     totalTasks,
     activeTasks,
@@ -270,7 +357,7 @@ export function inspectDaemonState(
 }
 
 /**
- * `specovo status`: 100% offline snapshot built solely from local `.jsonc`
+ * `specovo status`: 100% offline snapshot built solely from local `.jsonc` / `.env`
  * files and daemon runtime files under `SPECOVO_HOME` (zero Feishu calls).
  */
 export function collectStatus(options: StatusOptions = {}): StatusReport {
@@ -280,7 +367,24 @@ export function collectStatus(options: StatusOptions = {}): StatusReport {
   const store = new SpecovoStore({ homeDir: specovoHome, env });
   const homeExists = fs.existsSync(specovoHome);
 
-  let globalConfig: GlobalConfig | undefined;
+  let feishuConfig: FeishuConfig | undefined;
+  let feishuError: string | undefined;
+  let feishuConfigured = false;
+  if (!homeExists) {
+    feishuError = `${specovoHome} does not exist`;
+  } else if (!fs.existsSync(store.paths.feishuConfigPath)) {
+    feishuError = `${store.paths.feishuConfigPath} does not exist`;
+  } else {
+    try {
+      feishuConfig = store.readFeishuConfig();
+      feishuConfigured = isGlobalBotConfigured(feishuConfig, store.getEffectiveEnv());
+    } catch (error) {
+      feishuError = describeError(error);
+    }
+  }
+
+  let globalConfig: Config | undefined;
+  let globalEffective: ReturnType<typeof resolveEffectiveConfigFromLayers> | undefined;
   let globalError: string | undefined;
   if (!homeExists) {
     globalError = `${specovoHome} does not exist`;
@@ -289,6 +393,7 @@ export function collectStatus(options: StatusOptions = {}): StatusReport {
   } else {
     try {
       globalConfig = store.readGlobalConfig();
+      globalEffective = resolveEffectiveConfigFromLayers({ globalConfig });
     } catch (error) {
       globalError = describeError(error);
     }
@@ -302,12 +407,24 @@ export function collectStatus(options: StatusOptions = {}): StatusReport {
     specovoHome,
     generatedAt: now().toISOString(),
     homeExists,
+    feishuBot: {
+      valid: feishuConfig !== undefined,
+      configured: feishuConfigured,
+      ...(feishuError !== undefined ? { error: feishuError } : {}),
+      ...(feishuConfig?.appId ? { appId: feishuConfig.appId } : {}),
+      ...(feishuConfig ? { domain: feishuConfig.domain ?? 'feishu' } : {}),
+      globalAdminsCount: feishuConfig?.globalAdmins.length ?? 0,
+    },
     globalConfig: {
       valid: globalConfig !== undefined,
       ...(globalError !== undefined ? { error: globalError } : {}),
-      presets: globalConfig ? Object.keys(globalConfig.agents).sort() : [],
-      ...(globalConfig
-        ? { orchestrator: `${globalConfig.orchestrator.provider}/${globalConfig.orchestrator.model}` }
+      ...(globalEffective
+        ? {
+            orchestrator: formatWorkflowRole(globalEffective.workflow.orchestrator),
+            subagent: formatWorkflowRole(globalEffective.workflow.subagent),
+            coder: formatDevelopmentRole(globalEffective.development.coder),
+            reviewer: formatDevelopmentRole(globalEffective.development.reviewer),
+          }
         : {}),
     },
     projects,

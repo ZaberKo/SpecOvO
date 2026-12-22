@@ -19,7 +19,11 @@ import {
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import type { DirectMessageEvent } from '../feishu/gateway/index.js';
 import { resolveFeishuWebOrigin, type FeishuSdkClient } from '../feishu/types.js';
-import { ensureProjectLarkCliProfile } from '../storage/index.js';
+import {
+  ensureGlobalLarkCliProfile,
+  loadSpecovoDotEnv,
+  type Config,
+} from '../storage/index.js';
 import {
   createSpecovoWorkflowRuntime,
   type ControlBaseProvisionerPort,
@@ -36,7 +40,7 @@ import type {
 import { describeError } from './errors.js';
 import {
   createConfiguredModels,
-  syncConfiguredOrchestratorModels,
+  syncConfiguredWorkflowModels,
 } from './models-auth.js';
 
 export interface DaemonWorkflowOptions {
@@ -58,7 +62,6 @@ export interface DaemonWorkflowOptions {
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
   readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
   readonly idleHibernationMs?: number;
-  readonly maxReworkRounds?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
   readonly remindCooldownMs?: number;
@@ -119,7 +122,7 @@ function isGlobalConfigDmCommand(text: string): boolean {
 /**
  * Default Feishu DM `BitableNotifier` used by `SpecovoDaemon` so Bitable Dual-Lock
  * permission denials, `🟡`/`🔴` anti-rubber-stamp remark prompts, TypeBox validation
- * notices, and paired `git revert` results are delivered directly via Feishu Bot DM.
+ * notices, and paired `git revert` results are delivered directly via the global Feishu Bot DM.
  */
 export function createDefaultFeishuBitableNotifier(ctx: DaemonContext): BitableNotifier {
   return async (note: BitableNotification) => {
@@ -128,11 +131,9 @@ export function createDefaultFeishuBitableNotifier(ctx: DaemonContext): BitableN
       return;
     }
     const resolveClient = (): FeishuSdkClient | undefined => {
-      if (note.projectId) {
-        const projectClient = ctx.getProjectClient(note.projectId);
-        if (projectClient) {
-          return projectClient;
-        }
+      const direct = ctx.getProjectClient(note.projectId);
+      if (direct) {
+        return direct;
       }
       for (const projectId of ctx.gateway.listActiveProjectIds()) {
         const fallback = ctx.getProjectClient(projectId);
@@ -178,16 +179,16 @@ export function createDefaultFeishuBitableNotifier(ctx: DaemonContext): BitableN
 async function handleGlobalConfigDmShortcut(
   dm: DirectMessageEvent,
   ctx: DaemonContext,
-  resolveProvisioner: (projectId: string) => BitableProvisioner | undefined,
+  resolveProvisioner: () => BitableProvisioner | undefined,
 ): Promise<void> {
   if (!isGlobalConfigDmCommand(dm.text)) {
     return;
   }
-  const client = ctx.getProjectClient(dm.projectId);
+  const client = ctx.getProjectClient(dm.projectId) ?? ctx.getProjectClient();
   if (!client) {
     return;
   }
-  const provisioner = resolveProvisioner(dm.projectId);
+  const provisioner = resolveProvisioner();
   if (!provisioner) {
     return;
   }
@@ -205,6 +206,21 @@ async function handleGlobalConfigDmShortcut(
   });
 }
 
+function collectValidProjectOverrideConfigs(ctx: DaemonContext): Config[] {
+  const overrides: Config[] = [];
+  for (const projectId of ctx.store.listProjectIds()) {
+    try {
+      const override = ctx.store.readProjectOverrideConfig(projectId);
+      if (override) {
+        overrides.push(override);
+      }
+    } catch {
+      // Invalid override configs are surfaced by doctor.
+    }
+  }
+  return overrides;
+}
+
 /**
  * Builds the `SpecovoWorkflowHandlers` factory wiring `src/workflow`
  * (`createSpecovoWorkflowRuntime`: `GateWorkflowEngine`, `ProjectOnboardingWorkflow`,
@@ -215,42 +231,45 @@ export function createDaemonWorkflowHandlers(
   options: DaemonWorkflowOptions = {},
 ): (ctx: DaemonContext) => Promise<SpecovoWorkflowHandlers> {
   return async (ctx: DaemonContext): Promise<SpecovoWorkflowHandlers> => {
-    const getClient = (projectId: string): FeishuSdkClient => {
-      const client = ctx.getProjectClient(projectId);
+    const getClient = (projectId?: string): FeishuSdkClient => {
+      const client = ctx.getProjectClient(projectId) ?? ctx.getProjectClient();
       if (!client) {
-        throw new Error(`No active Feishu Bot client available for project "${projectId}"`);
+        throw new Error(`No active Feishu Bot client available${projectId ? ` for project "${projectId}"` : ''}`);
       }
       return client;
     };
 
-    const fallbackProvisioners = new Map<string, BitableProvisioner>();
-    const resolveBitableProvisioner = (projectId: string): BitableProvisioner | undefined => {
+    let fallbackProvisioner: BitableProvisioner | undefined;
+    const resolveBitableProvisioner = (): BitableProvisioner | undefined => {
       const syncEngine = ctx.getSyncEngine() as Partial<SyncEngineWithWorkflowHooks> | undefined;
       if (syncEngine?.provisioner instanceof BitableProvisioner) {
         return syncEngine.provisioner;
       }
-      const cached = fallbackProvisioners.get(projectId);
-      if (cached) {
-        return cached;
+      if (fallbackProvisioner) {
+        return fallbackProvisioner;
       }
-      const client = ctx.getProjectClient(projectId);
+      const client =
+        ctx.getProjectClient() ??
+        ctx.gateway
+          .listActiveProjectIds()
+          .map((id) => ctx.getProjectClient(id))
+          .find((candidate): candidate is FeishuSdkClient => candidate !== undefined);
       if (!client) {
         return undefined;
       }
       let webOrigin: string | undefined;
       try {
-        webOrigin = resolveFeishuWebOrigin(ctx.store.readProjectConfig(projectId));
+        webOrigin = resolveFeishuWebOrigin(ctx.store.readFeishuConfig());
       } catch {
-        // Default origin if project config is unreadable.
+        // Default origin if feishu.jsonc is unreadable.
       }
-      const created = new BitableProvisioner({
+      fallbackProvisioner = new BitableProvisioner({
         store: ctx.store,
         api: new LarkSdkBitableApiClient(client as unknown as Lark.Client, {
           ...(webOrigin ? { webOrigin } : {}),
         }),
       });
-      fallbackProvisioners.set(projectId, created);
-      return created;
+      return fallbackProvisioner;
     };
 
     const provisioner: ControlBaseProvisionerPort =
@@ -259,7 +278,7 @@ export function createDaemonWorkflowHandlers(
         ? options.createProvisioner(ctx)
         : {
             ensureProjectControlBase: async (projectId: string) => {
-              const resolved = resolveBitableProvisioner(projectId);
+              const resolved = resolveBitableProvisioner();
               if (!resolved) {
                 throw new Error(
                   `Cannot provision Project Control Base for "${projectId}": no Bitable API client available`,
@@ -269,22 +288,27 @@ export function createDaemonWorkflowHandlers(
             },
           });
 
-    const effectiveEnv = options.env ?? process.env;
-    for (const project of ctx.store.listProjects()) {
-      const appSecret = effectiveEnv[project.appSecretEnvVar];
-      try {
-        await ensureProjectLarkCliProfile({
-          larkHomeDir: ctx.store.paths.larkHomeDir(project.id),
-          projectId: project.id,
-          appId: project.appId,
+    const effectiveEnv =
+      options.env !== undefined
+        ? loadSpecovoDotEnv(ctx.store.paths.dotEnvPath, options.env)
+        : ctx.store.getEffectiveEnv();
+
+    try {
+      if (ctx.store.hasFeishuConfig()) {
+        const feishuConfig = ctx.store.readFeishuConfig();
+        const secretVar = feishuConfig.appSecretEnvVar ?? 'FEISHU_APP_SECRET';
+        const appSecret = effectiveEnv[secretVar]?.trim();
+        await ensureGlobalLarkCliProfile({
+          larkHomeDir: ctx.store.paths.larkHomeDir,
+          appId: feishuConfig.appId,
           ...(appSecret ? { appSecret } : {}),
-          ...(project.domain ? { brand: project.domain } : {}),
+          ...(feishuConfig.domain ? { brand: feishuConfig.domain } : {}),
         });
-      } catch (error) {
-        ctx.logger.warn(
-          `Best-effort lark-cli profile initialization skipped for "${project.id}": ${describeError(error)}`,
-        );
       }
+    } catch (error) {
+      ctx.logger.warn(
+        `Best-effort global lark-cli profile initialization skipped: ${describeError(error)}`,
+      );
     }
 
     const ownedConfiguredModels = options.models
@@ -300,10 +324,14 @@ export function createDaemonWorkflowHandlers(
         return;
       }
       try {
-        syncConfiguredOrchestratorModels(ownedConfiguredModels, ctx.store.readGlobalConfig());
+        syncConfiguredWorkflowModels(
+          ownedConfiguredModels,
+          ctx.store.readGlobalConfig(),
+          collectValidProjectOverrideConfigs(ctx),
+        );
       } catch (error) {
         ctx.logger.warn(
-          `Failed to refresh Orchestrator model override from config.jsonc: ${describeError(error)}`,
+          `Failed to refresh workflow model overrides from config.jsonc: ${describeError(error)}`,
         );
       }
     };
@@ -333,9 +361,6 @@ export function createDaemonWorkflowHandlers(
         : {}),
       ...(options.idleHibernationMs !== undefined
         ? { idleHibernationMs: options.idleHibernationMs }
-        : {}),
-      ...(options.maxReworkRounds !== undefined
-        ? { maxReworkRounds: options.maxReworkRounds }
         : {}),
       ...(options.heartbeatIntervalMs !== undefined
         ? { heartbeatIntervalMs: options.heartbeatIntervalMs }

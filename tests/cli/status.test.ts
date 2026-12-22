@@ -11,7 +11,16 @@ import { collectStatus, type StatusReport } from '../../src/cli/status.js';
 import { buildTaskState, MemoryStream, PROJECT_ID, seedHealthyHome } from './helpers.js';
 
 function seedStatusHome() {
-  const seeded = seedHealthyHome('status');
+  const seeded = seedHealthyHome('status', {
+    projectOverride: {
+      development: {
+        reviewer: {
+          harness: 'codex',
+          model: 'gpt-5-codex',
+        },
+      },
+    },
+  });
   const specWorktree = seeded.store.paths.specWorktreeDir(PROJECT_ID, 'fix-export');
   const codeWorktree = seeded.store.paths.codeWorktreeDir(PROJECT_ID, 'fix-export');
   fs.mkdirSync(specWorktree, { recursive: true });
@@ -19,7 +28,7 @@ function seedStatusHome() {
     buildTaskState({
       slug: 'fix-export',
       stage: 'coding',
-      coder: 'cc-opus',
+      coder: { harness: 'pi', model: 'openai-codex/gpt-5', thinkingLevel: 'high' },
       specWorktreePath: specWorktree,
       codeWorktreePath: codeWorktree,
       progressCardMessageId: 'om_progress_1',
@@ -36,24 +45,37 @@ describe('specovo status (offline)', () => {
     vi.restoreAllMocks();
   });
 
-  it('reports projects, initialization, active task stages, worktrees, and resolved slots', () => {
+  it('reports global Bot, symmetric workflow/development config, project overrides, and active tasks', () => {
     const seeded = seedStatusHome();
     const report = collectStatus({ homeDir: seeded.home, env: seeded.env });
 
     expect(report.homeExists).toBe(true);
-    expect(report.globalConfig.valid).toBe(true);
-    expect(report.globalConfig.presets).toEqual(['cc', 'cc-opus', 'codex']);
+    expect(report.feishuBot).toMatchObject({
+      valid: true,
+      configured: true,
+      appId: 'cli_global_app',
+      domain: 'feishu',
+      globalAdminsCount: 1,
+    });
+    expect(report.globalConfig).toMatchObject({
+      valid: true,
+      orchestrator: 'anthropic/claude-sonnet-4-6',
+      subagent: 'anthropic/claude-haiku-4-5 (low)',
+      coder: 'claude/claude-sonnet-4-6',
+      reviewer: 'codex',
+    });
     expect(report.projects).toHaveLength(1);
 
     const project = report.projects[0]!;
     expect(project.valid).toBe(true);
     expect(project.initialized).toBe(true);
     expect(project.baseBranch).toBe('develop');
+    expect(project.hasOverrideConfig).toBe(true);
     expect(project.defaults).toEqual({
-      coder: 'cc',
-      reviewer: 'codex',
-      coderCli: 'claude',
-      reviewerCli: 'codex',
+      orchestrator: 'anthropic/claude-sonnet-4-6',
+      subagent: 'anthropic/claude-haiku-4-5 (low)',
+      coder: 'claude/claude-sonnet-4-6',
+      reviewer: 'codex/gpt-5-codex',
     });
     expect(project.totalTasks).toBe(3);
     expect(project.taskCounts).toEqual({ coding: 1, plan_review: 1, merged: 1 });
@@ -61,12 +83,16 @@ describe('specovo status (offline)', () => {
 
     const coding = project.activeTasks.find((t) => t.slug === 'fix-export')!;
     expect(coding.stage).toBe('coding');
-    expect(coding.coder).toBe('cc-opus');
+    expect(coding.coder).toBe('pi/openai-codex/gpt-5/high');
     expect(coding.coderSource).toBe('task');
-    expect(coding.reviewer).toBe('codex');
+    expect(coding.reviewer).toBe('codex/gpt-5-codex');
     expect(coding.reviewerSource).toBe('project');
     expect(coding.specWorktree).toEqual({ path: seeded.specWorktree, exists: true });
     expect(coding.codeWorktree).toEqual({ path: seeded.codeWorktree, exists: false });
+
+    const planning = project.activeTasks.find((t) => t.slug === 'add-audit')!;
+    expect(planning.coderSource).toBe('global');
+    expect(planning.reviewerSource).toBe('project');
 
     expect(project.invalidTasks).toHaveLength(1);
     expect(project.invalidTasks[0]!.file).toBe('broken.jsonc');
@@ -140,9 +166,10 @@ describe('specovo status (offline)', () => {
 
     const human = new MemoryStream();
     expect(await runSpecovoCli(['status', '--home', seeded.home], { env: seeded.env, stdout: human, stderr })).toBe(0);
+    expect(human.text).toContain('Feishu Bot: configured (appId=cli_global_app');
     expect(human.text).toContain('Project proj-alpha (Alpha)');
     expect(human.text).toContain('fix-export [coding]');
-    expect(human.text).toContain('coder=cc-opus (task), reviewer=codex (project)');
+    expect(human.text).toContain('coder=pi/openai-codex/gpt-5/high (task), reviewer=codex/gpt-5-codex (project)');
     expect(human.text).toContain('(missing)');
     expect(human.text).toContain('Daemon: never started');
 

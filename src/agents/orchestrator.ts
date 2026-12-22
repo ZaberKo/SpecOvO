@@ -7,7 +7,14 @@ import {
   withAbortSignal,
   type Context,
 } from '@earendil-works/chord/context';
-import { contentText, type Api, type Model, type Models } from '@earendil-works/pi-ai';
+import {
+  contentText,
+  type Api,
+  type Context as AiContext,
+  type Model,
+  type Models,
+  type ModelsApiStreamOptions,
+} from '@earendil-works/pi-ai';
 import {
   AssistantEntry,
   Harness,
@@ -250,15 +257,15 @@ export function withRoleBaseUrlModels(
     },
     stream<TApi extends Api>(
       model: Model<TApi>,
-      context: Parameters<Models['stream']>[1],
-      options?: Parameters<Models['stream']>[2],
+      context: AiContext,
+      options?: ModelsApiStreamOptions<TApi>,
     ) {
       return baseModels.stream(rewriteIfTarget(model), context, options);
     },
     complete<TApi extends Api>(
       model: Model<TApi>,
-      context: Parameters<Models['complete']>[1],
-      options?: Parameters<Models['complete']>[2],
+      context: AiContext,
+      options?: ModelsApiStreamOptions<TApi>,
     ) {
       return baseModels.complete(rewriteIfTarget(model), context, options);
     },

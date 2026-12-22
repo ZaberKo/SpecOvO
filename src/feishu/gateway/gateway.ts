@@ -281,7 +281,7 @@ export class GlobalFeishuGateway {
 
     const allProjects = await this.store.listProjects();
     for (const other of allProjects) {
-      if (other.id !== project.id) {
+      if (other.id !== project.id && this.activeProjectIds.has(other.id)) {
         validateProjectPairIsolation(project, other);
       }
     }
