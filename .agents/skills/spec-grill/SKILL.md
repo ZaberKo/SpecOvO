@@ -20,8 +20,8 @@ Act as the single entry point for new unplanned changes in this **Spec-as-Source
 
 Inspect the repository silently before asking anything. Never ask the user to supply facts you can verify yourself:
 
-1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) for the project mission, glossary, dependency allowlist, architectural boundaries, and capability map.
-   - **Day-0 vs. Existing-Codebase check**: If either file still holds `(Pending foundational setup)` placeholders:
+1. Read `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (if present) for the project mission, glossary, dependency allowlist, architectural boundaries, and capability map.
+   - **Day-0 vs. Existing-Codebase check**: If either file does not exist yet or still holds `(Pending foundational setup)` placeholders:
      - When the repository already contains existing project source code (including resuming an active `spec/grill.md` bootstrap session), read and follow [../spec-bootstrap/SKILL.md](../spec-bootstrap/SKILL.md) immediately.
      - When the repository is empty (greenfield), start from top-level mission and user workflow first, then establish core glossary terms, tech stack/dependency allowlist, and architectural boundaries so downstream work never runs against an uninitialized constitution.
 2. Check `spec/grill.md` and active directories under `spec/changes/` (excluding `archive/`):
@@ -54,7 +54,7 @@ Follow dependencies top-down, while treating the user's live train of thought as
 
 Keep every message effortless to read (batch multiple questions ONLY if the user explicitly asks to batch):
 
-- **Zero-question fast handoff**: If `spec/grill.md` was not started yet, `CONSTITUTION.md` has no `(Pending foundational setup)` placeholders, **zero** conflicts exist, and **zero** unstated product, UX, boundary, or dependency assumptions are required, skip filler questions — read [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately, draft the change package, and stop for user approval.
+- **Zero-question fast handoff**: If `spec/grill.md` was not started yet, `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` already exist and have no `(Pending foundational setup)` placeholders, **zero** conflicts exist, and **zero** unstated product, UX, boundary, or dependency assumptions are required, skip filler questions — read [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately, draft the change package, and stop for user approval.
 - **No emoji boilerplate or bookkeeping chatter**: Do NOT use emoji question/arrow prefixes or hardcoded English labels like `Recommended:` inside non-English chats. Save to `spec/grill.md` silently — do NOT repeat the user's last answer or announce `"saved to grill.md"` on every turn.
 - **Short, airy typography (`3 to 6 short lines` typical)**:
   - Avoid unrequested walls of text, giant tables, nested parenthetical jargon, or ASCII diagrams.

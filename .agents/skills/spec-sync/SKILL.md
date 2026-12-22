@@ -35,9 +35,9 @@ If `proposal.md` declares `Affected Capabilities: None` (and `spec/changes/<chan
 ### 3. Idempotent Sync into `OVERVIEW.md` & `CONSTITUTION.md`
 
 1. **Apply `## Global Updates` (when present in `proposal.md`)**:
-   - Idempotently merge accepted updates into [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) (`## 1. Mission & Positioning`, `## 2. Glossary` — replacing `(Pending foundational setup)` placeholders and updating `> Status:` on initial bootstrap) and/or [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) (`## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, `## 3. Conventions & Taste`).
-2. **Update `## 3. Capability Map` in [spec/OVERVIEW.md](../../../spec/OVERVIEW.md)**:
-   - Whenever `spec/changes/<change-slug>/specs/**` introduced, retired, or reshaped capabilities, replace `(No accepted capabilities yet)` on first capability sync and add, rename, or remove capability links and one-line summaries so `Capability Map` matches `spec/specs/**`.
+   - Create `spec/OVERVIEW.md` (`# System Overview` with `## 1. Mission & Positioning`, `## 2. Glossary`, and `## 3. Capability Map`) and/or `spec/CONSTITUTION.md` (`# Project Constitution` with `## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, and `## 3. Conventions & Taste`) if they do not exist yet, or idempotently merge accepted updates into the existing files (replacing any `(Pending foundational setup)` placeholders).
+2. **Update `## 3. Capability Map` in `spec/OVERVIEW.md`**:
+   - Whenever `spec/changes/<change-slug>/specs/**` introduced, retired, or reshaped capabilities, add, rename, or remove capability links and one-line summaries so `## 3. Capability Map` matches `spec/specs/**` (or state `(No accepted capabilities yet)` if `spec/specs/` is still empty).
 
 ### 4. Non-Destructive Archive & Commit
 

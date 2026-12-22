@@ -21,7 +21,7 @@ Implement an approved `spec/changes/<change-slug>/` package against baseline `sp
    - If multiple active planned changes exist, list them (most recently modified first, with `done/total` task counts) and ask the user to choose.
    - If zero planned changes exist, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) (if `spec/grill.md` is already converged and confirmed) or [../spec-grill/SKILL.md](../spec-grill/SKILL.md) (for new/unfinished requests).
 2. **Read fresh from disk & verify plan integrity** (never rely on raw `grill.md` notes for uncompiled rules):
-   - Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md), [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md), and the change's `proposal.md` (treating any approved `## Global Updates` as active rules for this change), `specs/**`, and `tasks.md`.
+   - Read `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (when present), and the change's `proposal.md` (treating any approved `## Global Updates` as active rules for this change), `specs/**`, and `tasks.md`.
    - If `tasks.md` is omitted (an approved **zero-code spec-only change** such as Day-0 foundation setup or `spec-bootstrap` baseline capture), read and execute [../spec-sync/SKILL.md](../spec-sync/SKILL.md) immediately.
    - Otherwise confirm `proposal.md`'s `Affected Capabilities` matches `specs/**` 1:1 and `tasks.md` contains `>= 1` valid `- [ ]` or `- [x]` items.
    - Inspect `git status` and run existing checks/tests once (when present) to orient on the current working tree. If unexpected unrelated dirty files conflict with the work, pause and ask the user rather than resetting worktree state.

@@ -26,7 +26,7 @@ Existing codebases mix intentional product contracts with historical workarounds
 Inspect the repository silently first (using parallel read-only `research` subagents on large codebases; cross-check `README` claims against actual source files):
 
 1. **Precondition & Resume Check**:
-   - Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md). If both are already initialized and `spec/specs/` is populated, hand off to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) for normal incremental changes.
+   - Check `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (if present). If both already exist, are initialized, and `spec/specs/` is populated, hand off to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) for normal incremental changes.
    - If `spec/grill.md` already holds an active `spec-bootstrap` session, restore its `## Repository Census` and `## Settled Decisions` and resume naturally at the next open topic (or proceed to Step 3 if `## Open Frontier` is empty and the user just confirmed).
 2. **Stack, Dependencies & Tooling**:
    - Read project build/dependency manifests, configuration, test/check scripts, and CI definitions.
@@ -64,7 +64,7 @@ Once confirmed, choose a clear slug (such as `bootstrap-baseline-specs`), create
    - `## Why`: 2 to 4 sentences stating the baseline Spec-as-Source capture goal and scope.
    - `## Affected Capabilities`: Exact 1:1 list of every initial `<domain>/<capability>.md` file created under `specs/`.
    - `## Out of Scope`: Excluded/deprecated legacy modules, any source code modifications during baseline capture, and explicit non-goals.
-   - `## Global Updates`: Complete initial text for [spec/OVERVIEW.md](../../../spec/OVERVIEW.md) (`## 1. Mission & Positioning`, `## 2. Glossary`) and [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md) (`## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, `## 3. Conventions & Taste`).
+   - `## Global Updates`: Complete initial text for `spec/OVERVIEW.md` (`## 1. Mission & Positioning`, `## 2. Glossary`) and `spec/CONSTITUTION.md` (`## 1. Tech Stack & Dependency Allowlist`, `## 2. Architectural & Security Boundaries`, `## 3. Conventions & Taste`).
 3. **`specs/<domain>/<capability>.md` (1:1 Match with `Affected Capabilities`)**:
    - Extract each approved capability from real code and tests (using parallel read-only `research` subagents per domain on large codebases) following the standard living-spec structure: `## Purpose & Scope`, optional `## Concepts & State`, `## Requirements & Scenarios` (`### <Requirement Name>` with `SHALL`/`MUST` rules and observable `WHEN ... -> THEN ...` normal and error scenarios), and optional `## UX & Taste Constraints`.
 4. **Omit `tasks.md`**: Because baseline capture makes zero repository code changes, omit `tasks.md` so user approval routes straight to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).

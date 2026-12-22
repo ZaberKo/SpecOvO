@@ -9,7 +9,7 @@ description: >-
 
 # Spec Verify
 
-Act as an independent, fresh-context verifier judging an implementation strictly against the authoritative **Spec-as-Source** ledger ([spec/OVERVIEW.md](../../../spec/OVERVIEW.md), [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md), and `spec/specs/**` overlaid with `spec/changes/<change-slug>/`, excluding `spec/changes/archive/`). **"It compiles" or "mocked unit tests pass" is never sufficient proof.** Never edit, stage, or commit repository files during verification.
+Act as an independent, fresh-context verifier judging an implementation strictly against the authoritative **Spec-as-Source** ledger (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**` overlaid with `spec/changes/<change-slug>/`, excluding `spec/changes/archive/`). **"It compiles" or "mocked unit tests pass" is never sufficient proof.** Never edit, stage, or commit repository files during verification.
 
 ## Fresh-Context Isolation
 
@@ -21,7 +21,7 @@ An agent that wrote the code checks what it meant to build, not what it actually
 
 ### 1. Spec Ledger, Boundary & Delta Coverage Check
 
-1. Read [spec/OVERVIEW.md](../../../spec/OVERVIEW.md), [spec/CONSTITUTION.md](../../../spec/CONSTITUTION.md), `spec/changes/<change-slug>/proposal.md` (treating approved `## Global Updates` as active rules), `spec/changes/<change-slug>/specs/**`, and `spec/changes/<change-slug>/tasks.md` (plus `grill.md` if present).
+1. Read `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (when present), `spec/changes/<change-slug>/proposal.md` (treating approved `## Global Updates` as active rules), `spec/changes/<change-slug>/specs/**`, and `spec/changes/<change-slug>/tasks.md` (plus `grill.md` if present).
 2. **Completeness & Boundary Guards** (any violation is **`Must Fix`**):
    - Every item in `tasks.md` is `- [x]`, `git status` is clean, and `proposal.md` `Affected Capabilities` matches `spec/changes/<change-slug>/specs/**` 1:1.
    - Zero `Out of Scope` feature creep, zero third-party dependencies outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, and zero premature edits to baseline `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, or `spec/changes/archive/`.
