@@ -42,7 +42,12 @@ function createPanelMockClient() {
   let cardSeq = 0;
   let msgSeq = 0;
   const createdCards = new Map<string, CardKitV2Card>();
-  const updatedCards = new Map<string, Array<{ sequence: number; card: CardKitV2Card }>>();
+  const updatedCards = new Map<
+    string,
+    Array<{ sequence: number; uuid: string; card: CardKitV2Card }>
+  >();
+  const lastSequenceByCard = new Map<string, number>();
+  const seenUuids = new Set<string>();
   const sentMessages: Array<{
     messageId: string;
     receiveIdType: string;
@@ -82,16 +87,40 @@ function createPanelMockClient() {
             assertValidCardV2Schema(parsed);
             const cardId = `card_${++cardSeq}`;
             createdCards.set(cardId, parsed);
+            lastSequenceByCard.set(cardId, 1);
             return { code: 0, data: { card_id: cardId } };
           },
           update: async (payload: {
             path: { card_id: string };
-            data: { card: { data: string }; sequence: number };
+            data: { card: { data: string }; sequence: number; uuid: string };
           }) => {
             const parsed = JSON.parse(payload.data.card.data) as CardKitV2Card;
             assertValidCardV2Schema(parsed);
+            const prevSeq = lastSequenceByCard.get(payload.path.card_id) ?? 0;
+            if (
+              !Number.isInteger(payload.data.sequence) ||
+              payload.data.sequence <= prevSeq ||
+              payload.data.sequence > 2_147_483_647
+            ) {
+              return {
+                code: 300301,
+                msg: `sequence (${payload.data.sequence}) must be strictly greater than previous (${prevSeq}) and valid int32`,
+              };
+            }
+            if (!payload.data.uuid || seenUuids.has(payload.data.uuid)) {
+              return {
+                code: 300302,
+                msg: `duplicate or empty uuid "${payload.data.uuid}"`,
+              };
+            }
+            seenUuids.add(payload.data.uuid);
+            lastSequenceByCard.set(payload.path.card_id, payload.data.sequence);
             const list = updatedCards.get(payload.path.card_id) ?? [];
-            list.push({ sequence: payload.data.sequence, card: parsed });
+            list.push({
+              sequence: payload.data.sequence,
+              uuid: payload.data.uuid,
+              card: parsed,
+            });
             updatedCards.set(payload.path.card_id, list);
             createdCards.set(payload.path.card_id, parsed);
             return { code: 0, data: {} };
@@ -710,11 +739,25 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     ]);
     expect(store.readTaskState("demo-app", "merged-export").stage).toBe("reverted");
 
-    // 8. Live in-place refresh updates pinned card via cardkit.v1.card.update with monotonic sequence
+    // 8. Live in-place refresh updates pinned card via cardkit.v1.card.update with strictly increasing int32 sequence & unique uuid,
+    //    including across a simulated daemon restart (brand-new ProjectDashboardController instance)!
     await dashboard.refreshProjectDashboard("demo-app");
-    const updates = mock.updatedCards.get(pinned.cardId) ?? [];
-    expect(updates).toHaveLength(1);
-    expect(updates[0]?.sequence).toBe(2);
+    await dashboard.refreshProjectDashboard("demo-app");
+    const updatesBeforeRestart = mock.updatedCards.get(pinned.cardId) ?? [];
+    expect(updatesBeforeRestart).toHaveLength(2);
+    expect(updatesBeforeRestart[1]!.sequence).toBeGreaterThan(updatesBeforeRestart[0]!.sequence);
+
+    const restartedDashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+      now: () => Date.now() + 5_000,
+    });
+    await restartedDashboard.refreshProjectDashboard("demo-app");
+    const updatesAfterRestart = mock.updatedCards.get(pinned.cardId) ?? [];
+    expect(updatesAfterRestart).toHaveLength(3);
+    expect(updatesAfterRestart[2]!.sequence).toBeGreaterThan(updatesAfterRestart[1]!.sequence);
+    expect(new Set(updatesAfterRestart.map((u) => u.uuid)).size).toBe(3);
   });
 
   it("wires /claim -> Global Config Card DM, DM /config, and bound-group @SpecOvO config / @SpecOvO board through SpecovoDaemon without spawning Orchestrator turns", async () => {

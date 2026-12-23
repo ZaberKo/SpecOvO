@@ -72,7 +72,7 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
     }
   });
 
-  it('provisions Spec Repo, 2-sheet Project Control Base, and Cloud Docs tree on first Maintainer @Bot for an empty Target Code Repo, runs foundational spec-grill, merges baseline spec/, and unlocks daily Member intake', async () => {
+  it('provisions Spec Repo and Cloud Docs tree on first Maintainer @Bot for an empty Target Code Repo, runs foundational spec-grill, merges baseline spec/, and unlocks daily Member intake', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'greenfield-app',
       baseBranch: 'develop',

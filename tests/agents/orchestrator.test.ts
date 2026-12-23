@@ -136,7 +136,6 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
         return {
           specRepoPath: path.join(specovoHome, 'projects', projectId, 'spec'),
           specWorktreePath: specWorktreeDir,
-          controlBaseToken: 'bascn_init_1',
           cloudDocsRootToken: 'fldcn_init_1',
         };
       },

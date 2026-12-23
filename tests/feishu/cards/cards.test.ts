@@ -742,9 +742,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       });
     });
 
-    it("locks sibling Maintainer DM cards in-place immediately to 'Handled by <Name>: Approved' and syncs with Bitable", async () => {
+    it("locks sibling Maintainer DM cards in-place immediately to 'Handled by <Name>: Approved' and invokes resolution callback", async () => {
       const mock = createMockCardKitClient();
-      const bitableSyncSpy = vi.fn();
+      const onGateResolvedSpy = vi.fn();
 
       const controller = new ApprovalCardsController({
         client: mock.client,
@@ -761,7 +761,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
           { openId: "ou_maint_a", name: "Maintainer A" },
           { openId: "ou_maint_b", name: "Maintainer B" },
         ],
-        onGateResolved: bitableSyncSpy,
+        onGateResolved: onGateResolvedSpy,
       });
 
       const dispatched = await controller.dispatchToMaintainers();
@@ -788,9 +788,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         "Handled by Maintainer A: Approved",
       );
 
-      // Changes Flow Table sync hook notified
-      expect(bitableSyncSpy).toHaveBeenCalledOnce();
-      expect(bitableSyncSpy.mock.calls[0]?.[0]).toMatchObject({
+      // Gate resolution callback notified
+      expect(onGateResolvedSpy).toHaveBeenCalledOnce();
+      expect(onGateResolvedSpy.mock.calls[0]?.[0]).toMatchObject({
         decision: "Approved",
         handledByName: "Maintainer A",
       });

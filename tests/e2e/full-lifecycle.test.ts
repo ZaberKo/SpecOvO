@@ -277,7 +277,7 @@ function buildGroupPlainEvent(params: {
 
 describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycle Suite', () => {
   it(
-    'exercises single global Bot multi-group routing, Global Admin @Bot unbound-group registration, pre-init Member block, empty & legacy Maintainer onboarding, Gate-1 inline comment Round-2 folding + yellow checker lock, Coder+Reviewer rework + mid-flight Q&A + Bot-steered Spec revision, concurrent Spec-first merge reconciliation, symmetric 4-row Bitable sync + task overrides + paired revert, and .env-backed CLI/daemon restart recovery',
+    'exercises single global Bot multi-group routing, Global Admin @Bot unbound-group registration, pre-init Member block, empty & legacy Maintainer onboarding, Gate-1 inline comment Round-2 folding + yellow checker lock, Coder+Reviewer rework + mid-flight Q&A + Bot-steered Spec revision, concurrent Spec-first merge reconciliation, local symmetric overrides + task overrides + paired revert, and .env-backed CLI/daemon restart recovery',
     async () => {
       const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-e2e-full-'));
       const specovoHome = path.join(tempRoot, 'specovo-home');

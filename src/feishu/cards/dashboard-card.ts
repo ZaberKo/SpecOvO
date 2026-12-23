@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isVerifiedMaintainer } from "../../execution/auth-guard.js";
 import type {
   DevelopmentRoleConfig,
@@ -697,6 +698,7 @@ export interface ProjectDashboardControllerOptions {
   readonly store: SpecovoStore;
   readonly getClient: (projectId?: string) => FeishuSdkClient;
   readonly getBotName?: () => string | undefined;
+  readonly now?: () => number;
   readonly onOpenProjectConfig?: (
     projectId: string,
     chatId?: string,
@@ -725,6 +727,8 @@ export interface ProjectDashboardControllerOptions {
   }>;
 }
 
+const CARDKIT_SEQUENCE_EPOCH_MS = 1_700_000_000_000;
+
 /**
  * Controller for the auto-maintained pinned **Project Changes Dashboard Card**
  * (`dashboardCardId` / `dashboardMessageId` persisted in `projects/<id>/project.jsonc`)
@@ -734,6 +738,7 @@ export class ProjectDashboardController {
   private readonly store: SpecovoStore;
   private readonly getClient: (projectId?: string) => FeishuSdkClient;
   private readonly getBotName?: () => string | undefined;
+  private readonly nowFn: () => number;
   private readonly onOpenProjectConfig?: ProjectDashboardControllerOptions["onOpenProjectConfig"];
   private readonly onSendApprovalCard?: ProjectDashboardControllerOptions["onSendApprovalCard"];
   private readonly onAbandonTask?: ProjectDashboardControllerOptions["onAbandonTask"];
@@ -746,6 +751,7 @@ export class ProjectDashboardController {
     this.store = options.store;
     this.getClient = options.getClient;
     this.getBotName = options.getBotName;
+    this.nowFn = options.now ?? (() => Date.now());
     this.onOpenProjectConfig = options.onOpenProjectConfig;
     this.onSendApprovalCard = options.onSendApprovalCard;
     this.onAbandonTask = options.onAbandonTask;
@@ -828,8 +834,7 @@ export class ProjectDashboardController {
     const view = this.pinnedViewState.get(projectId) ?? { tab: "active", page: 1 };
     const card = this.buildCard(projectId, view);
     const client = this.getClient(projectId);
-    const nextSeq = (this.cardSequences.get(project.dashboardCardId) ?? 1) + 1;
-    this.cardSequences.set(project.dashboardCardId, nextSeq);
+    const nextSeq = this.allocateNextSequence(project.dashboardCardId);
 
     const res = await client.cardkit.v1.card.update({
       path: { card_id: project.dashboardCardId },
@@ -839,7 +844,7 @@ export class ProjectDashboardController {
           data: JSON.stringify(card),
         },
         sequence: nextSeq,
-        uuid: `dsh_${project.id.slice(0, 12)}_${nextSeq}`,
+        uuid: `dsh_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
       },
     });
     if (res.code !== undefined && res.code !== 0) {
@@ -1164,6 +1169,19 @@ export class ProjectDashboardController {
       return false;
     }
     return task.requesterId === operatorId || this.isAuthorizedMaintainer(project, operatorId);
+  }
+
+  /**
+   * Allocates a restart-safe, strictly increasing positive signed 32-bit integer
+   * `sequence` for Feishu `cardkit.v1.card.update` (wall-clock seconds since Nov 2023
+   * combined with an in-memory high-water mark for sub-second updates).
+   */
+  private allocateNextSequence(cardId: string): number {
+    const wallSeq = Math.max(2, Math.floor((this.nowFn() - CARDKIT_SEQUENCE_EPOCH_MS) / 1000));
+    const prev = this.cardSequences.get(cardId) ?? 0;
+    const next = Math.max(prev + 1, wallSeq);
+    this.cardSequences.set(cardId, next);
+    return next;
   }
 
   private resolveWebOrigin(): string {

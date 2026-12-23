@@ -185,19 +185,19 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
       'utf8',
     );
 
-    // Simulate Feishu group role sync and Bitable token sync on `project.jsonc` & `feishu.jsonc`
+    // Simulate Feishu group role sync and pinned Dashboard card ID persistence on `project.jsonc` & `feishu.jsonc`
     store.updateProjectRoles('api', {
       maintainers: ['ou_m1', 'ou_m2'],
       members: ['ou_u1', 'ou_u2'],
     });
     store.updateProjectConfig('api', (cur) => ({
       ...cur,
-      controlBaseToken: 'bascn_proj_api',
+      dashboardCardId: 'card_dash_api',
+      dashboardMessageId: 'om_dash_api',
     }));
     store.updateFeishuConfig((cur) => ({
       ...cur,
       globalAdmins: ['ou_admin_1'],
-      globalConfigBaseToken: 'bascn_global',
     }));
 
     // User comment in `projects/api/config.jsonc` MUST remain 100% untouched!

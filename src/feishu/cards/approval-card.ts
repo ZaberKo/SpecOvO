@@ -588,6 +588,7 @@ export class ApprovalCardsController {
   private readonly nowIso: () => string;
 
   private readonly dmRecords = new Map<string, DispatchedDmCardRecord>();
+  private readonly extraDmRecords = new Map<string, DispatchedDmCardRecord[]>();
   private readonly checkedByMaintainer = new Map<string, Set<string>>();
   private readonly overrideStepByMaintainer = new Set<string>();
   private resolution: GateApprovalResolution | null = null;
@@ -991,6 +992,12 @@ export class ApprovalCardsController {
       messageId: sendRes.data?.message_id ?? "",
       sequence: 1,
     };
+    const previous = this.dmRecords.get(cleanId);
+    if (previous && previous.cardId !== record.cardId) {
+      const extras = this.extraDmRecords.get(cleanId) ?? [];
+      extras.push(previous);
+      this.extraDmRecords.set(cleanId, extras);
+    }
     this.dmRecords.set(cleanId, record);
     return record;
   }
@@ -1025,8 +1032,16 @@ export class ApprovalCardsController {
 
   private async updateSingleMaintainerCard(maintainerId: string): Promise<CardKitV2Card> {
     const card = this.buildCardForMaintainer(maintainerId);
-    const record = this.dmRecords.get(maintainerId);
-    if (record) {
+    const records: DispatchedDmCardRecord[] = [];
+    const primary = this.dmRecords.get(maintainerId);
+    if (primary) {
+      records.push(primary);
+    }
+    const extras = this.extraDmRecords.get(maintainerId);
+    if (extras) {
+      records.push(...extras);
+    }
+    for (const record of records) {
       record.sequence += 1;
       const res = await this.client.cardkit.v1.card.update({
         path: { card_id: record.cardId },

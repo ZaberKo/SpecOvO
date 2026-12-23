@@ -750,7 +750,7 @@ export class GateWorkflowEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Gate decision entry points (DM cards & Changes Flow Table)
+  // Gate decision entry points (Maintainer DM approval cards)
   // ---------------------------------------------------------------------------
 
   /**
