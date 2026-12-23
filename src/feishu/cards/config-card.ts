@@ -172,36 +172,17 @@ function hasAnyDefinedValue(obj: Record<string, unknown> | undefined): boolean {
 function roleSourceTag(
   scope: ConfigCardScope,
   role: ConfigRoleKey,
-  globalConfig: Config,
   projectOverrideConfig?: Config,
 ): string {
   const isWorkflow = role === "orchestrator" || role === "subagent";
   const projectLayer = isWorkflow
     ? (projectOverrideConfig?.workflow?.[role] as Record<string, unknown> | undefined)
     : (projectOverrideConfig?.development?.[role] as Record<string, unknown> | undefined);
-  const globalLayer = isWorkflow
-    ? (globalConfig.workflow?.[role] as Record<string, unknown> | undefined)
-    : (globalConfig.development?.[role] as Record<string, unknown> | undefined);
 
   if (scope === "project") {
-    if (hasAnyDefinedValue(projectLayer)) {
-      return " *(project)*";
-    }
-    if (role === "subagent" && !hasAnyDefinedValue(globalLayer)) {
-      return " *(inherits Orchestrator)*";
-    }
-    if (role === "reviewer" && !hasAnyDefinedValue(globalLayer)) {
-      return " *(inherits Coder)*";
-    }
-    return " *(global)*";
+    return hasAnyDefinedValue(projectLayer) ? " *(project)*" : " *(global)*";
   }
 
-  if (role === "subagent" && !hasAnyDefinedValue(globalLayer)) {
-    return " *(inherits Orchestrator)*";
-  }
-  if (role === "reviewer" && !hasAnyDefinedValue(globalLayer)) {
-    return " *(inherits Coder)*";
-  }
   return "";
 }
 
@@ -211,7 +192,7 @@ function formatWorkflowLine(
   tag: string,
 ): string {
   const think = role.thinkingLevel ? ` · ${role.thinkingLevel}` : "";
-  return `• **${label}**: \`${escapeCardMarkdownText(role.provider)} / ${escapeCardMarkdownText(role.model)}\`${think}${tag}`;
+  return `• **${label}**: \`${escapeCardMarkdownText(role.provider)}/${escapeCardMarkdownText(role.model)}\`${think}${tag}`;
 }
 
 function formatDevelopmentLine(
@@ -451,48 +432,48 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
   const orchLine = formatWorkflowLine(
     "Orchestrator",
     params.effective.workflow.orchestrator,
-    roleSourceTag(params.scope, "orchestrator", params.globalConfig, params.projectOverrideConfig),
+    roleSourceTag(params.scope, "orchestrator", params.projectOverrideConfig),
   );
   const subLine = formatWorkflowLine(
     "Subagent",
     params.effective.workflow.subagent,
-    roleSourceTag(params.scope, "subagent", params.globalConfig, params.projectOverrideConfig),
+    roleSourceTag(params.scope, "subagent", params.projectOverrideConfig),
   );
   const coderLine = formatDevelopmentLine(
     "Coder",
     params.effective.development.coder,
-    roleSourceTag(params.scope, "coder", params.globalConfig, params.projectOverrideConfig),
+    roleSourceTag(params.scope, "coder", params.projectOverrideConfig),
   );
   const reviewerLine = formatDevelopmentLine(
     "Reviewer",
     params.effective.development.reviewer,
-    roleSourceTag(params.scope, "reviewer", params.globalConfig, params.projectOverrideConfig),
+    roleSourceTag(params.scope, "reviewer", params.projectOverrideConfig),
   );
 
   const elements: CardKitV2Element[] = [
     {
       tag: "column_set",
       element_id: "cfg_overview",
-      flex_mode: "bisect",
+      flex_mode: "none",
       horizontal_spacing: "default",
       columns: [
         {
           tag: "column",
           width: "weighted",
-          weight: 1,
+          weight: 3,
           vertical_align: "top",
           elements: [
             {
               tag: "markdown",
               element_id: "cfg_ov_wf",
-              content: `**Workflow (\`pi-durable\`)**\n${orchLine}\n${subLine}`,
+              content: `**Workflow (pi-durable)**\n${orchLine}\n${subLine}`,
             },
           ],
         },
         {
           tag: "column",
           width: "weighted",
-          weight: 1,
+          weight: 2,
           vertical_align: "top",
           elements: [
             {
