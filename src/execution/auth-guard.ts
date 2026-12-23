@@ -32,7 +32,7 @@ export function assertVerifiedMaintainer(
   if (!isVerifiedMaintainer(project, operatorId)) {
     throw new GateAuthorizationError(
       'UNAUTHORIZED_MAINTAINER',
-      `Operator "${operatorId ?? '<anonymous>'}" is not a verified Project Maintainer for project "${project.id}" (${actionDescription}).`,
+      `Operator "${operatorId ?? '<anonymous>'}" is not a verified Project Maintainer for project "${project.name}" (${actionDescription}).`,
     );
   }
   return operatorId;
@@ -80,10 +80,10 @@ export function resolveVerifiedGate1Approver(
   task: ExecutionChangeState,
   explicitMaintainerId?: string,
 ): string {
-  if (task.projectId !== project.id) {
+  if (task.project !== project.name) {
     throw new GateAuthorizationError(
       'GATE1_NOT_APPROVED',
-      `Task "${task.slug}" belongs to project "${task.projectId}", not "${project.id}".`,
+      `Task "${task.slug}" belongs to project "${task.project}", not "${project.name}".`,
     );
   }
 
@@ -160,10 +160,10 @@ export function resolveVerifiedGate2Approver(
   task: ExecutionChangeState,
   explicitMaintainerId?: string,
 ): string {
-  if (task.projectId !== project.id) {
+  if (task.project !== project.name) {
     throw new GateAuthorizationError(
       'GATE2_NOT_APPROVED',
-      `Task "${task.slug}" belongs to project "${task.projectId}", not "${project.id}".`,
+      `Task "${task.slug}" belongs to project "${task.project}", not "${project.name}".`,
     );
   }
 
@@ -226,10 +226,10 @@ export function assertStageCeilingAuthorized(
   requestedStage: SandboxCeilingStage,
   explicitMaintainerId?: string,
 ): { stage: SandboxCeilingStage; approvedBy?: string } {
-  if (task.projectId !== project.id) {
+  if (task.project !== project.name) {
     throw new GateAuthorizationError(
       'STAGE_CEILING_DENIED',
-      `Task "${task.slug}" project mismatch ("${task.projectId}" !== "${project.id}").`,
+      `Task "${task.slug}" project mismatch ("${task.project}" !== "${project.name}").`,
     );
   }
 

@@ -307,7 +307,7 @@ export class ProjectOnboardingWorkflow {
       };
     }
 
-    const client = this.options.getClient(project.id);
+    const client = this.options.getClient(project.name);
 
     // 1. Politely block regular Member @Bot invocations before initialization (zero provisioning, zero session).
     const globalAdmins = this.store.readFeishuConfig().globalAdmins;
@@ -325,18 +325,18 @@ export class ProjectOnboardingWorkflow {
     }
 
     // 2. Recover any persisted initialization task from disk across service restarts.
-    let active = this.activeContexts.get(project.id);
-    if (!active && this.store.listWorkflowSlugs(project.id).includes(INITIALIZATION_TASK_SLUG)) {
-      const existingTask = this.store.readWorkflowState(project.id, INITIALIZATION_TASK_SLUG);
+    let active = this.activeContexts.get(project.name);
+    if (!active && this.store.listWorkflowSlugs(project.name).includes(INITIALIZATION_TASK_SLUG)) {
+      const existingTask = this.store.readWorkflowState(project.name, INITIALIZATION_TASK_SLUG);
       if (existingTask.stage !== 'merged' && existingTask.stage !== 'abandoned') {
         active = {
-          projectId: project.id,
+          projectId: project.name,
           threadId: existingTask.threadId,
           rootMessageId: existingTask.progressCardMessageId ?? input.rootMessageId,
           maintainerId: existingTask.requesterId,
           ...(existingTask.requesterName ? { maintainerName: existingTask.requesterName } : {}),
         };
-        this.activeContexts.set(project.id, active);
+        this.activeContexts.set(project.name, active);
       }
     }
 
@@ -354,20 +354,20 @@ export class ProjectOnboardingWorkflow {
 
     if (!active) {
       active = {
-        projectId: project.id,
+        projectId: project.name,
         threadId: input.threadId,
         rootMessageId: input.rootMessageId,
         maintainerId: input.senderId,
         ...(input.senderName ? { maintainerName: input.senderName } : {}),
       };
-      this.activeContexts.set(project.id, active);
+      this.activeContexts.set(project.name, active);
     }
 
-    const hadWorkspaceBefore = this.provisionedWorkspaces.has(project.id);
+    const hadWorkspaceBefore = this.provisionedWorkspaces.has(project.name);
     const existingSpecWorktree = this.store
-      .listWorkflowSlugs(project.id)
+      .listWorkflowSlugs(project.name)
       .includes(INITIALIZATION_TASK_SLUG)
-      ? this.store.readWorkflowState(project.id, INITIALIZATION_TASK_SLUG).specWorktreePath
+      ? this.store.readWorkflowState(project.name, INITIALIZATION_TASK_SLUG).specWorktreePath
       : undefined;
     const proposalDigestBefore = existingSpecWorktree
       ? await readProposalDigest(existingSpecWorktree, INITIALIZATION_TASK_SLUG)
@@ -380,7 +380,7 @@ export class ProjectOnboardingWorkflow {
     const turn = await streamOrchestratorTurnInThread({
       client,
       replyToMessageId: input.messageId,
-      projectId: project.id,
+      projectId: project.name,
       canonicalThreadId: input.threadId,
       initialStatus: hadWorkspaceBefore
         ? 'Continuing baseline Spec interview...'
@@ -388,7 +388,7 @@ export class ProjectOnboardingWorkflow {
       ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
       runTurn: (onToolStep, onTextSnapshot) =>
         this.options.orchestrator.handleThreadMessage({
-          projectConfig: this.store.readProjectConfig(project.id),
+          projectConfig: this.store.readProjectConfig(project.name),
           threadId: input.threadId,
           senderId: input.senderId,
           ...(input.senderName ? { senderName: input.senderName } : {}),
@@ -402,8 +402,8 @@ export class ProjectOnboardingWorkflow {
     });
 
     // Ensure workspace was provisioned even if a custom worktreePort bypassed our callback.
-    if (!this.provisionedWorkspaces.has(project.id)) {
-      await this.provisionInitialWorkspace(project.id);
+    if (!this.provisionedWorkspaces.has(project.name)) {
+      await this.provisionInitialWorkspace(project.name);
     }
 
     // Post-turn canonical disk readiness check: if Orchestrator authored a complete
@@ -412,12 +412,12 @@ export class ProjectOnboardingWorkflow {
     if (
       turn.interviewQuestionCount === 0 &&
       !turn.spawnedAsyncSubagentId &&
-      !this.options.orchestrator.getActiveBackgroundSubagent(project.id, input.threadId)
+      !this.options.orchestrator.getActiveBackgroundSubagent(project.name, input.threadId)
     ) {
       const initTask = this.store
-        .listWorkflowSlugs(project.id)
+        .listWorkflowSlugs(project.name)
         .includes(INITIALIZATION_TASK_SLUG)
-        ? this.store.readWorkflowState(project.id, INITIALIZATION_TASK_SLUG)
+        ? this.store.readWorkflowState(project.name, INITIALIZATION_TASK_SLUG)
         : undefined;
       if (
         initTask?.specWorktreePath &&
@@ -436,7 +436,7 @@ export class ProjectOnboardingWorkflow {
           proposalDigestAfter !== undefined &&
           (proposalDigestAfter !== proposalDigestBefore || !readinessBefore?.ready)
         ) {
-          await this.submitBaselineForApproval(project.id);
+          await this.submitBaselineForApproval(project.name);
         }
       }
     }
@@ -481,7 +481,8 @@ export class ProjectOnboardingWorkflow {
   ): Promise<ProvisionedProjectWorkspace> {
     let project: ProjectConfig = this.store.readProjectConfig(projectId);
 
-    // 1. Flattened standalone Spec Repo under SPECOVO_HOME/projects/<id>/spec/
+    // 1. Flattened standalone Spec Repo under SPECOVO_HOME/projects/<project>/spec/ + shared MEMORY.md
+    this.store.ensureProjectMemoryFile(projectId);
     const specRepoPath = await this.worktreeManager.ensureSpecRepo(project);
 
     // 1b. Best-effort global lark-cli profile under SPECOVO_HOME/lark-home/
@@ -500,7 +501,7 @@ export class ProjectOnboardingWorkflow {
       }
     } catch (error) {
       this.logger.warn('Best-effort global lark-cli profile initialization skipped during onboarding', {
-        projectId: project.id,
+        projectId: project.name,
         error: error instanceof Error ? error.message : String(error),
       });
     }
@@ -524,7 +525,7 @@ export class ProjectOnboardingWorkflow {
         project = this.store.readProjectConfig(projectId);
       } catch (error) {
         this.logger.warn('Best-effort pinned Project Changes Dashboard provisioning failed during onboarding', {
-          projectId: project.id,
+          projectId: project.name,
           error: error instanceof Error ? error.message : String(error),
         });
       }
@@ -544,8 +545,8 @@ export class ProjectOnboardingWorkflow {
     if (!this.store.listWorkflowSlugs(projectId).includes(INITIALIZATION_TASK_SLUG)) {
       this.store.writeWorkflowState({
         slug: INITIALIZATION_TASK_SLUG,
-        projectId,
-        title: `Initialize baseline Spec (${project.name ?? projectId})`,
+        project: projectId,
+        title: `Initialize baseline Spec (${project.name})`,
         threadId,
         requesterId,
         ...(context?.maintainerName ? { requesterName: context.maintainerName } : {}),

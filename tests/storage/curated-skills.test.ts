@@ -315,9 +315,8 @@ exit 1
     store.upsertDotEnv({ FEISHU_APP_SECRET: 'hidden-secret-val' });
 
     store.writeProjectConfig({
-      id: 'proj-skills',
+      name: 'proj-skills',
       repoPath: targetRepo,
-      baseBranch: 'main',
       chatId: 'oc_skills',
       maintainers: ['ou_maint_1'],
       members: [],
@@ -328,7 +327,7 @@ exit 1
     const specWt = await wm.provisionSpecWorktree({ project, slug: 'add-auth' });
     const savedTask = store.writeWorkflowState({
       slug: 'add-auth',
-      projectId: 'proj-skills',
+      project: 'proj-skills',
       threadId: 'omt_skills_1',
       requesterId: 'ou_maint_1',
       stage: 'coding',

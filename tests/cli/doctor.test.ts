@@ -131,7 +131,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
 
     expect(
       probe.commands.some(
-        (cmd) => cmd.binary === '/usr/bin/git' && cmd.args.includes('refs/heads/develop'),
+        (cmd) => cmd.binary === '/usr/bin/git' && cmd.args.includes('--is-inside-work-tree'),
       ),
     ).toBe(true);
     expect(probe.commands).toContainEqual({
@@ -345,19 +345,21 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(assessNodeRuntime('garbage').verdict).toBe('unsupported');
   });
 
-  it('verifies baseBranch existence and cross-project repository/group chatId isolation', async () => {
+  it('verifies git worktree validity and cross-project repository/group chatId isolation', async () => {
     const seeded = seedHealthyHome('doctor-isolation');
-    seeded.store.writeProjectConfig(buildProjectConfig(seeded.repo, { baseBranch: 'release/2026' }));
+    const nonGitDir = path.join(seeded.root, 'not-a-git-repo');
+    fs.mkdirSync(nonGitDir, { recursive: true });
+    seeded.store.writeProjectConfig(buildProjectConfig(nonGitDir));
     const report = await runDoctor({ homeDir: seeded.home, env: seeded.env, probe: new FakeHostProbe() });
     const repoCheck = check(report, `repo.${PROJECT_ID}`);
     expect(repoCheck.status).toBe('fail');
-    expect(repoCheck.message).toContain('release/2026');
+    expect(repoCheck.message).toContain('not a Git working tree');
 
     seeded.store.writeProjectConfig(buildProjectConfig(seeded.repo));
     const nestedRepo = path.join(seeded.repo, 'packages', 'nested');
     initGitRepo(nestedRepo);
     seeded.store.writeProjectConfig(
-      buildProjectConfig(nestedRepo, { id: 'proj-beta', chatId: 'oc_alpha_group' }),
+      buildProjectConfig(nestedRepo, { name: 'proj-beta', chatId: 'oc_alpha_group' }),
     );
     const second = await runDoctor({ homeDir: seeded.home, env: seeded.env, probe: new FakeHostProbe() });
     const isolation = check(second, 'config.isolation');
@@ -760,9 +762,8 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(initReport.projectCreated).toBe(true);
     expect(initReport.projectOverrideConfigCreated).toBe(true);
     expect(store.readProjectConfig('demo-app')).toMatchObject({
-      id: 'demo-app',
+      name: 'demo-app',
       repoPath: demoRepo,
-      baseBranch: 'main',
       chatId: 'oc_demo_chat',
       initialized: false,
     });
@@ -1008,7 +1009,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
       const betaRepo = path.join(seeded.root, 'beta-repo');
       initGitRepo(betaRepo);
       seeded.store.writeProjectConfig(
-        buildProjectConfig(betaRepo, { id: 'proj-beta', chatId: 'oc_beta_group' }),
+        buildProjectConfig(betaRepo, { name: 'proj-beta', chatId: 'oc_beta_group' }),
       );
 
       // Scenario A: Global / proj-alpha uses built-in `anthropic` WITHOUT `baseUrl`, while `proj-beta`

@@ -41,6 +41,7 @@ export interface SandboxedEnvPolicy {
   readonly stage: SandboxCeilingStage;
   readonly callerRole?: SandboxCallerRole;
   readonly changeSlug?: string;
+  readonly projectWriteAuthorized?: boolean;
   readonly readableRoots: readonly string[];
   readonly writableRoots: readonly string[];
   readonly specWorktreePath?: string;
@@ -225,6 +226,9 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         changeSlug: this.policy.changeSlug,
         specWorktreePath: this.policy.specWorktreePath,
         codeWorktreePath: this.policy.codeWorktreePath,
+        ...(this.policy.projectWriteAuthorized !== undefined
+          ? { projectWriteAuthorized: this.policy.projectWriteAuthorized }
+          : {}),
         env: options?.env,
         timeoutMs: options?.timeout,
         signal: context.abortSignal,
@@ -495,6 +499,7 @@ export interface UnifiedBwrapBashToolOptions {
     readonly changeSlug?: string;
     readonly specWorktreePath?: string;
     readonly codeWorktreePath?: string;
+    readonly projectWriteAuthorized?: boolean;
     readonly env?: Readonly<Record<string, string>>;
   };
 }
@@ -525,6 +530,9 @@ export function createUnifiedBwrapBashTool(
         changeSlug: target.changeSlug,
         specWorktreePath: target.specWorktreePath,
         codeWorktreePath: target.codeWorktreePath,
+        ...(target.projectWriteAuthorized !== undefined
+          ? { projectWriteAuthorized: target.projectWriteAuthorized }
+          : {}),
         ...(target.env ? { env: target.env } : {}),
         timeoutMs: args.timeoutMs,
         signal: context.abortSignal,

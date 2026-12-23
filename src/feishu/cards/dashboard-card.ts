@@ -187,7 +187,7 @@ export function buildProjectDashboardCard(
   params: BuildProjectDashboardCardParams,
 ): CardKitV2Card {
   const { project, tasks, tab, webOrigin, pendingConfirm } = params;
-  const projectLabel = project.name?.trim() || project.id;
+  const projectLabel = project.name;
   const botMention = params.botName?.trim() ? `@${params.botName.trim()}` : "@<bot-name>";
 
   const activeTasks = filterChangesByDashboardTab(tasks, "active");
@@ -202,7 +202,7 @@ export function buildProjectDashboardCard(
   const pageItems = currentList.slice(startIdx, startIdx + DASHBOARD_PAGE_SIZE);
 
   const basePayload = {
-    projectId: project.id,
+    projectId: project.name,
     tab,
     page: safePage,
   };
@@ -229,7 +229,7 @@ export function buildProjectDashboardCard(
                 {
                   type: "callback",
                   value: {
-                    projectId: project.id,
+                    projectId: project.name,
                     action: DASHBOARD_CARD_ACTIONS.SET_TAB,
                     tab: "active",
                     page: 1,
@@ -253,7 +253,7 @@ export function buildProjectDashboardCard(
                 {
                   type: "callback",
                   value: {
-                    projectId: project.id,
+                    projectId: project.name,
                     action: DASHBOARD_CARD_ACTIONS.SET_TAB,
                     tab: "approval",
                     page: 1,
@@ -277,7 +277,7 @@ export function buildProjectDashboardCard(
                 {
                   type: "callback",
                   value: {
-                    projectId: project.id,
+                    projectId: project.name,
                     action: DASHBOARD_CARD_ACTIONS.SET_TAB,
                     tab: "history",
                     page: 1,
@@ -608,7 +608,7 @@ export function buildProjectDashboardCard(
                   {
                     type: "callback",
                     value: {
-                      projectId: project.id,
+                      projectId: project.name,
                       action: DASHBOARD_CARD_ACTIONS.SET_PAGE,
                       tab,
                       page: Math.max(1, safePage - 1),
@@ -646,7 +646,7 @@ export function buildProjectDashboardCard(
                   {
                     type: "callback",
                     value: {
-                      projectId: project.id,
+                      projectId: project.name,
                       action: DASHBOARD_CARD_ACTIONS.SET_PAGE,
                       tab,
                       page: Math.min(totalPages, safePage + 1),
@@ -668,7 +668,7 @@ export function buildProjectDashboardCard(
     content: `Approvals settle via anti-rubber-stamp **Maintainer DM cards** · Ask ${escapeCardMarkdownText(botMention)} naturally anytime to reopen this dashboard`,
   });
 
-  const subtitle = `Branch: ${project.baseBranch} · ${activeTasks.length} active · ${approvalTasks.length} awaiting approval · ${historyTasks.length} history`;
+  const subtitle = `${activeTasks.length} active · ${approvalTasks.length} awaiting approval · ${historyTasks.length} history`;
 
   const card: CardKitV2Card = {
     schema: "2.0",

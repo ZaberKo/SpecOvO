@@ -51,9 +51,8 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     store.initializeSync();
 
     store.writeProjectConfig({
-      id: 'project-a',
+      name: 'project-a',
       repoPath: targetRepoA,
-      baseBranch: 'develop',
       chatId: 'oc_chat_a',
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
@@ -61,9 +60,8 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     });
 
     store.writeProjectConfig({
-      id: 'project-b',
+      name: 'project-b',
       repoPath: targetRepoB,
-      baseBranch: 'develop',
       chatId: 'oc_chat_b',
       maintainers: ['ou_maint_2'],
       members: [],
@@ -85,7 +83,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
     const preGateTask: ExecutionChangeState = {
       slug: 'task-one',
-      projectId: 'project-a',
+      project: 'project-a',
       stage: 'plan_review',
       specWorktreePath: specA.worktreePath,
       approvalState: { gate1: { status: 'pending' } },
@@ -126,13 +124,13 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       visible: true,
       writable: true,
     });
-    // - Spec Repo `.git/HEAD` and `refs/heads/develop` are strictly read-only
+    // - Spec Repo `.git/HEAD` and `refs/heads/main` are strictly read-only
     expect(evaluateMountTableAccess(preSpec, path.join(specA.specRepoPath, '.git', 'HEAD'))).toMatchObject({
       visible: true,
       writable: false,
     });
     expect(
-      evaluateMountTableAccess(preSpec, path.join(specA.specRepoPath, '.git', 'refs', 'heads', 'develop')),
+      evaluateMountTableAccess(preSpec, path.join(specA.specRepoPath, '.git', 'refs', 'heads', 'main')),
     ).toMatchObject({
       visible: true,
       writable: false,
@@ -189,8 +187,10 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     // Unlock Gate 1 via verified Maintainer `ou_maint_1` and provision Code worktree
     const postGateTask: ExecutionChangeState = {
       slug: 'task-one',
-      projectId: 'project-a',
+      project: 'project-a',
       stage: 'coding',
+      codeBaseRef: 'develop',
+      codeTargetBranch: 'develop',
       specWorktreePath: specA.worktreePath,
       approvalState: {
         gate1: { status: 'approved', approvedBy: 'ou_maint_1' },
@@ -250,7 +250,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     // Verify guard passes cleanly when only `changes/<slug>/**` is touched
     const cleanCheck = await enforcePreSyncSpecGuard({
       specWorktreePath: task2Wt.worktreePath,
-      baseBranch: 'develop',
+      baseBranch: 'main',
     });
     expect(cleanCheck.clean).toBe(true);
 
@@ -286,7 +286,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     try {
       await enforcePreSyncSpecGuard({
         specWorktreePath: task2Wt.worktreePath,
-        baseBranch: 'develop',
+        baseBranch: 'main',
       });
     } catch (err) {
       if (err instanceof PreSyncViolationError) {
@@ -324,7 +324,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     // Subsequent guard check now passes cleanly
     const afterRestore = await checkPreSyncSpecImmutability({
       specWorktreePath: task2Wt.worktreePath,
-      baseBranch: 'develop',
+      baseBranch: 'main',
     });
     expect(afterRestore.clean).toBe(true);
 
@@ -345,7 +345,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     try {
       await enforcePreSyncSpecGuard({
         specWorktreePath: task2Wt.worktreePath,
-        baseBranch: 'develop',
+        baseBranch: 'main',
         approvedGate1CommitSha: gate1Sha,
         slug: 'sneaky-agent',
       });
@@ -374,8 +374,10 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
     const task: ExecutionChangeState = {
       slug: 'atomic-git-task',
-      projectId: 'project-a',
+      project: 'project-a',
       stage: 'coding',
+      codeBaseRef: 'develop',
+      codeTargetBranch: 'develop',
       specWorktreePath: specWt.worktreePath,
       approvalState: {
         gate1: { status: 'approved', approvedBy: 'ou_maint_1' },
@@ -383,8 +385,10 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     };
     const siblingTask: ExecutionChangeState = {
       slug: 'sibling-task',
-      projectId: 'project-a',
+      project: 'project-a',
       stage: 'coding',
+      codeBaseRef: 'develop',
+      codeTargetBranch: 'develop',
       specWorktreePath: siblingSpecWt.worktreePath,
       approvalState: {
         gate1: { status: 'approved', approvedBy: 'ou_maint_1' },
@@ -491,7 +495,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     const specWt = await manager.provisionSpecWorktree({ project: projectA, slug: 'live-bwrap' });
     const taskState = store.writeWorkflowState({
       slug: 'live-bwrap',
-      projectId: 'project-a',
+      project: 'project-a',
       threadId: 'omt_live_1',
       requesterId: 'ou_member_1',
       stage: 'coding',
@@ -574,7 +578,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
     const task: ExecutionChangeState = {
       slug: 'roles-iso',
-      projectId: 'project-a',
+      project: 'project-a',
       stage: 'coding',
       specBranch: specWt.branch,
       specWorktreePath: specWt.worktreePath,
@@ -641,12 +645,23 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       const expectedConfig = path.posix.join(expectedShortRuntime, 'c.toml');
 
       // 1. Mount-table & env assertions across all 3 callerRoles
+      const memoryPath = store.ensureProjectMemoryFile('project-a');
+      const orchMaintainerSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        stage: 'post_gate_1',
+        callerRole: 'orchestrator',
+        projectWriteAuthorized: true,
+        command: 'true',
+      });
       const orchSpec = await sandbox.buildCommandSpec({
         specovoHome,
         project: projectA,
         task,
         stage: 'post_gate_1',
         callerRole: 'orchestrator',
+        projectWriteAuthorized: false,
         command: 'true',
       });
       const internalSubSpec = await sandbox.buildCommandSpec({
@@ -671,6 +686,40 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
         task,
         stage: 'pre_gate_1',
         command: 'true',
+      });
+
+      // Shared MEMORY.md + project-level Target Code Repo authority:
+      expect(evaluateMountTableAccess(orchMaintainerSpec, memoryPath)).toMatchObject({
+        visible: true,
+        writable: true,
+      });
+      expect(evaluateMountTableAccess(orchMaintainerSpec, path.join(targetRepoA, 'src', 'app.ts'))).toMatchObject({
+        visible: true,
+        writable: true,
+      });
+      expect(evaluateMountTableAccess(orchMaintainerSpec, path.join(specWt.specRepoPath, 'OVERVIEW.md'))).toMatchObject({
+        visible: true,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(orchMaintainerSpec, store.paths.projectConfigPath('project-a'))).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(orchSpec, memoryPath)).toMatchObject({
+        visible: true,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(orchSpec, path.join(targetRepoA, 'src', 'app.ts'))).toMatchObject({
+        visible: true,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(internalSubSpec, memoryPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(cliSpec, memoryPath)).toMatchObject({
+        visible: false,
+        writable: false,
       });
 
       // Skills isolation:

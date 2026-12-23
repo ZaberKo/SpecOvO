@@ -77,13 +77,11 @@ export interface FeishuBotConfig {
 }
 
 /**
- * Tier-2 project Feishu binding aligned with `projects/<project-id>/project.jsonc`.
+ * Tier-2 project Feishu binding aligned with `projects/<project>/project.jsonc`.
  */
 export interface FeishuProjectBinding {
-  id: string;
-  name?: string;
+  name: string;
   repoPath: string;
-  baseBranch: string;
   chatId: string;
   maintainers: string[];
   members: string[];

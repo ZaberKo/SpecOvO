@@ -77,10 +77,8 @@ export function buildGlobalConfig(overrides: Partial<Config> = {}): Config {
 
 export function buildProjectConfig(repoPath: string, overrides: Partial<ProjectConfig> = {}): ProjectConfig {
   return {
-    id: PROJECT_ID,
-    name: 'Alpha',
+    name: PROJECT_ID,
     repoPath,
-    baseBranch: 'develop',
     chatId: 'oc_alpha_group',
     maintainers: ['ou_maint_1'],
     members: ['ou_member_1'],
@@ -91,7 +89,7 @@ export function buildProjectConfig(repoPath: string, overrides: Partial<ProjectC
 
 export function buildTaskState(overrides: Partial<WorkflowState> & Pick<WorkflowState, 'slug' | 'stage'>): WorkflowState {
   return {
-    projectId: PROJECT_ID,
+    project: PROJECT_ID,
     title: `Task ${overrides.slug}`,
     threadId: `omt_${overrides.slug}`,
     requesterId: 'ou_member_1',

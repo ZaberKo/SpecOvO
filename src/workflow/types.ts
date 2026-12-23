@@ -184,6 +184,7 @@ export interface TaskIntakeInput {
   readonly requesterId: string;
   readonly requesterName?: string;
   readonly title?: string;
+  readonly baseRef?: string;
   readonly plannedCapabilities?: readonly string[];
 }
 

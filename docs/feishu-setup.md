@@ -143,7 +143,6 @@ With `pnpm specovo start` running, invite the Bot to a new unbound group and hav
 pnpm specovo init \
   --project my-app \
   --repo /srv/repos/my-app \
-  --base-branch main \
   --chat-id oc_xxxxxxxxxxxx \
   --with-config
 ```
@@ -161,6 +160,6 @@ All configuration and task governance runs **100% inline inside Feishu chat** ov
    - Editable strictly by `feishu.jsonc` `globalAdmins`; reads and writes `~/.specovo/config.jsonc`.
    - Unified 4-role single-form editor (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) loaded together with one `[ Save ]` button, searchable `provider/model` dropdowns for workflow roles enumerated strictly from providers authenticated in `auth.json` (`~/.specovo/auth.json` / `~/.pi/agent/auth.json`), free-text `Model` + `Harness` / `Thinking Level` / `Permission` / `Args` for development roles, and bordered `[ Refresh ]`, `[ + Advanced ]`, and 1-click inheritance reset buttons.
 3. **Project Config Card** (ask `@<bot-name>` naturally in a bound group, or click `[ Project Config ]` on the Dashboard Card):
-   - Editable strictly by Project `Maintainer`s (`owner_id` + `chat_managers`); reads and writes `~/.specovo/projects/<id>/config.jsonc` with 1-click `[ Reset to Global ]`.
-4. **Project Changes Dashboard Card** (auto-maintained pinned card per bound group + summoned naturally via `@<bot-name>`):
+   - Editable strictly by Project `Maintainer`s (`owner_id` + `chat_managers`); reads and writes `~/.specovo/projects/<project>/config.jsonc` with 1-click `[ Reset to Global ]`.
+4. **Project Workflows Dashboard Card** (auto-maintained pinned card per bound group + summoned naturally via `@<bot-name>`):
    - Filter tabs (`Active`, `Awaiting Approval`, `History`) with 5-item pagination, compact stage/risk/override indicators, native Review Cloud Doc buttons, `Maintainer`-only `[ Send Approval Card ]` (dispatching full 3-tier anti-rubber-stamp DM approval cards), confirmed `[ Abandon ]`, and `Maintainer`-only 2-step confirmed paired `git revert`.

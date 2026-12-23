@@ -155,10 +155,8 @@ process.on("SIGTERM", () => {
     await fs.writeFile(mockClaudePath, mockClaudeSource, { mode: 0o755 });
 
     const projectConfig = {
-      id: 'proj-herdr',
-      name: 'Herdr Test Project',
+      name: 'proj-herdr',
       repoPath: targetRepo,
-      baseBranch: 'develop',
       chatId: 'oc_herdr_chat',
       initialized: true,
       maintainers: ['ou_maint_1'],
@@ -166,10 +164,8 @@ process.on("SIGTERM", () => {
     };
     store.writeProjectConfig(projectConfig);
     store.writeProjectConfig({
-      id: 'proj-sibling',
-      name: 'Sibling Project',
+      name: 'proj-sibling',
       repoPath: path.join(tempRoot, 'sibling-repo'),
-      baseBranch: 'main',
       chatId: 'oc_sibling_chat',
       initialized: true,
       maintainers: ['ou_maint_2'],
@@ -183,7 +179,7 @@ process.on("SIGTERM", () => {
     });
     const approvedTask = {
       slug: 'feat-herdr',
-      projectId: 'proj-herdr',
+      project: 'proj-herdr',
       threadId: 'omt_herdr_1',
       requesterId: 'ou_member_1',
       stage: 'coding' as const,
@@ -200,7 +196,7 @@ process.on("SIGTERM", () => {
     };
     store.writeWorkflowState({
       slug: 'feat-herdr',
-      projectId: 'proj-herdr',
+      project: 'proj-herdr',
       title: 'Herdr feature',
       threadId: 'omt_herdr_1',
       requesterId: 'ou_member_1',
@@ -351,10 +347,8 @@ process.on("SIGTERM", () => {
       },
     );
     const project = {
-      id: 'proj-ro',
-      name: 'RO Project',
+      name: 'proj-ro',
       repoPath: targetRepo,
-      baseBranch: 'main',
       chatId: 'oc_ro',
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
@@ -362,10 +356,8 @@ process.on("SIGTERM", () => {
     };
     store.writeProjectConfig(project);
     store.writeProjectConfig({
-      id: 'proj-b',
-      name: 'Sibling B Project',
+      name: 'proj-b',
       repoPath: path.join(tempRoot, 'target-repo-b'),
-      baseBranch: 'main',
       chatId: 'oc_b',
       maintainers: ['ou_maint_2'],
       members: [],
@@ -391,7 +383,7 @@ process.on("SIGTERM", () => {
         globalAppSecretEnvVar: 'PROJA_BOT_CREDENTIAL',
         task: {
           slug: 'explore-task',
-          projectId: 'proj-ro',
+          project: 'proj-ro',
           stage: 'intake',
           specWorktreePath: specWt.worktreePath,
         },

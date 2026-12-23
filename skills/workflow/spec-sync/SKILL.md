@@ -2,19 +2,19 @@
 name: spec-sync
 description: >-
   Executed by Orchestrator after Maintainer Gate-2 approval unlocks
-  post_gate_2_sync on the latest Spec baseBranch: check for genuine concurrent
+  post_gate_2_sync on the latest Spec Repo main trunk: check for genuine concurrent
   business-rule contradictions, semantically merge changes/<change-slug>/ into
   OVERVIEW.md, CONSTITUTION.md, and living specs/** in-place, archive via git mv,
-  and create one clean archive commit before paired baseBranch merge.
+  and create one clean archive commit before paired merge.
 ---
 
 # Spec Sync (SpecOvO `Orchestrator`)
 
-Finalize an accepted change inside `Spec worktree` after verified `Maintainer` Gate-2 approval (or Gate-1 approval for a zero-code spec-only change such as Day-0 foundation or `initialize-baseline-spec`) pulls the latest `Spec` `baseBranch` and unlocks `post_gate_2_sync`. Semantically merge deltas into clean, self-contained living specifications without duplicate paragraph appends, archive the change non-destructively via `git mv`, and create 1 clean archive commit so SpecOvO host deterministically verifies post-sync completeness, merges both `baseBranch`es atomically, and updates the 1:1 Feishu Cloud Docs tree.
+Finalize an accepted change inside `Spec worktree` after verified `Maintainer` Gate-2 approval (or Gate-1 approval for a zero-code spec-only change such as Day-0 foundation or `initialize-baseline-spec`) pulls the latest `Spec Repo` `main` trunk and unlocks `post_gate_2_sync`. Semantically merge deltas into clean, self-contained living specifications without duplicate paragraph appends, archive the change non-destructively via `git mv`, and create 1 clean archive commit so SpecOvO host deterministically verifies post-sync completeness, executes the paired merge (`Spec Repo` `main` + workflow `codeTargetBranch` or detached branch preservation), and updates the 1:1 Feishu Cloud Docs tree.
 
 ## Process
 
-### 1. Orient Fresh on Latest `Spec` `baseBranch` & Verify Readiness
+### 1. Orient Fresh on Latest `Spec Repo` `main` & Verify Readiness
 
 1. Read `OVERVIEW.md` and `CONSTITUTION.md` (when present), affected living `specs/<domain>/<capability>.md` files, and `changes/<change-slug>/{proposal.md, specs/**, tasks.md}` directly from disk in `Spec worktree`.
 2. Verify pre-sync invariants:
@@ -27,13 +27,13 @@ Finalize an accepted change inside `Spec worktree` after verified `Maintainer` G
 
 ### 2. Semantic Contradiction Check Against Concurrent Changes
 
-Because active SpecOvO tasks execute lock-free in parallel, sibling changes may have merged into `Spec` `baseBranch` while this change was in flight:
+Because active SpecOvO workflows execute lock-free in parallel, sibling changes may have merged into `Spec Repo` `main` while this change was in flight:
 
 1. Compare `changes/<change-slug>/` (`## Global Updates` and every `specs/<domain>/<capability>.md` delta) semantically against the current living `OVERVIEW.md`, `CONSTITUTION.md`, and `specs/**`.
 2. **Non-conflicting concurrent edits**: Reconcile additive or orthogonal updates from both changes seamlessly during Step 3.
 3. **Genuine business-rule contradiction**: If a concurrently merged change mandates an incompatible contract, invariant, or lifecycle rule that cannot be faithfully reconciled without a product decision:
    - **DO NOT archive `changes/<change-slug>/` or force-overwrite the concurrent rule.**
-   - Leave `changes/<change-slug>/` unarchived in `Spec worktree`, present the conflicting living clause vs. incoming delta clause concisely in-thread using zero-emoji typography (`### <Conflict Topic>`, concise `1.` / `2.` options, and a `>` blockquote recommendation in the user's conversation language), and include a fenced ```` ```json { "contradiction": true, "reason": "<one-sentence conflict summary>" } ``` ```` block so SpecOvO pauses the merge cleanly without touching `baseBranch`.
+   - Leave `changes/<change-slug>/` unarchived in `Spec worktree`, present the conflicting living clause vs. incoming delta clause concisely in-thread using zero-emoji typography (`### <Conflict Topic>`, concise `1.` / `2.` options, and a `>` blockquote recommendation in the user's conversation language), and include a fenced ```` ```json { "contradiction": true, "reason": "<one-sentence conflict summary>" } ``` ```` block so SpecOvO pauses the merge cleanly without touching `main`.
 
 ### 3. Semantic In-Place Merge into Living `specs/**`, `OVERVIEW.md` & `CONSTITUTION.md`
 
@@ -59,4 +59,4 @@ Merge every accepted delta cleanly in American English so living `spec/` reads a
 
 ## Completion Criterion
 
-Reply concisely in the user's conversation language confirming the updated living `spec/` paths and the `changes/archive/<target-name>` archive path with zero open questions so SpecOvO's backend TypeScript completes deterministic post-sync completeness checks, executes the paired non-force `baseBranch` Git merge, and synchronizes/archives the project's 1:1 Feishu Cloud Docs tree.
+Reply concisely in the user's conversation language confirming the updated living `spec/` paths and the `changes/archive/<target-name>` archive path with zero open questions so SpecOvO's backend TypeScript completes deterministic post-sync completeness checks, executes the paired non-force Git merge, and synchronizes/archives the project's 1:1 Feishu Cloud Docs tree.

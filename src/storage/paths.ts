@@ -163,10 +163,11 @@ export interface SpecovoPaths {
   readonly subagentSkillsDir: string;
   readonly developmentSkillsDir: string;
   readonly projectsDir: string;
-  projectDir(projectId: string): string;
-  projectConfigPath(projectId: string): string;
-  projectOverrideConfigPath(projectId: string): string;
-  stateDir(projectId: string): string;
+  projectDir(project: string): string;
+  projectConfigPath(project: string): string;
+  projectOverrideConfigPath(project: string): string;
+  projectMemoryPath(project: string): string;
+  stateDir(project: string): string;
   workflowStatePath(projectId: string, slug: string): string;
   specRepoDir(projectId: string): string;
   worktreesDir(projectId: string): string;
@@ -254,10 +255,16 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
         path.join(projectDir(projectId), 'project.jsonc'),
       );
     },
-    projectOverrideConfigPath(projectId: string): string {
+    projectOverrideConfigPath(project: string): string {
       return assertPathWithinBoundary(
         homeDir,
-        path.join(projectDir(projectId), 'config.jsonc'),
+        path.join(projectDir(project), 'config.jsonc'),
+      );
+    },
+    projectMemoryPath(project: string): string {
+      return assertPathWithinBoundary(
+        homeDir,
+        path.join(projectDir(project), 'MEMORY.md'),
       );
     },
     stateDir,

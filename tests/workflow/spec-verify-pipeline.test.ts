@@ -49,7 +49,7 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
     const nowIso = new Date().toISOString();
     const preGateTask = sb.store.writeWorkflowState({
       slug: 'verify-export',
-      projectId: 'sandbox-proof-proj',
+      project: 'sandbox-proof-proj',
       threadId: 'omt_verify_1',
       requesterId: 'ou_member_1',
       stage: 'intake',

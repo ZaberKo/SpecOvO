@@ -274,6 +274,7 @@ export function createDaemonWorkflowHandlers(
             threadId: req.threadId,
             rootMessageId: req.rootMessageId,
             requesterId: req.senderId,
+            ...(req.baseRef ? { baseRef: req.baseRef } : {}),
           });
           if (started.specWorktreePath) {
             runtimeRef.orchestrator.promoteThreadToChange(
@@ -287,6 +288,8 @@ export function createDaemonWorkflowHandlers(
             ok: true,
             slug: started.slug,
             specWorktreePath: started.specWorktreePath ?? '',
+            ...(started.codeBaseRef ? { codeBaseRef: started.codeBaseRef } : {}),
+            ...(started.codeTargetBranch ? { codeTargetBranch: started.codeTargetBranch } : {}),
           };
         } finally {
           startingWorkflowThreads.delete(threadLockKey);
@@ -416,10 +419,11 @@ export function createDaemonWorkflowHandlers(
       },
       onProjectRegistered: async (project, regCtx) => {
         try {
-          await effectiveDashboard.ensureProjectDashboard(project.id);
+          regCtx.store.ensureProjectMemoryFile(project.name);
+          await effectiveDashboard.ensureProjectDashboard(project.name);
         } catch (error) {
           regCtx.logger.warn(
-            `Best-effort pinned Project Changes Dashboard creation failed for "${project.id}": ${describeError(error)}`,
+            `Best-effort pinned Project Workflows Dashboard creation failed for "${project.name}": ${describeError(error)}`,
           );
         }
       },
@@ -468,7 +472,7 @@ export function createDaemonWorkflowHandlers(
         };
       },
       recoverProgressHeartbeat: async (task) => {
-        const card = await runtime.gate.ensureProgressCard(task.projectId, task.slug);
+        const card = await runtime.gate.ensureProgressCard(task.project, task.slug);
         if (!card) {
           return undefined;
         }

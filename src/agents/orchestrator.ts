@@ -43,8 +43,10 @@ import {
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
 import {
+  SPEC_REPO_BRANCH,
   checkPreSyncSpecImmutability,
   getRefSha,
+  getSymbolicHeadBranch,
   isGitRepository,
   runGit,
 } from '../execution/index.js';
@@ -724,6 +726,7 @@ interface ActiveOrchestratorSession {
   currentRuntimeOverrides?: RuntimeDevelopmentOverrides;
   currentTurnSenderId?: string;
   currentTurnSenderIsAuthorized: boolean;
+  currentTurnProjectWriteAuthorized: boolean;
   currentExtraBashEnv?: Readonly<Record<string, string>>;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
   currentOnTextSnapshot?: (fullTextSoFar: string) => void;
@@ -1398,7 +1401,7 @@ export class ThreadOrchestratorManager {
     codeWorktreePath?: string,
     changeSlug?: string,
   ): Promise<{ session: ActiveOrchestratorSession; wokeFromHibernation: boolean }> {
-    const key = this.sessionKey(projectConfig.id, threadId);
+    const key = this.sessionKey(projectConfig.name, threadId);
     const inMemory = this.activeSessions.get(key);
     if (inMemory) {
       if (specWorktreePath) inMemory.currentSpecWorktreePath = specWorktreePath;
@@ -1418,7 +1421,7 @@ export class ThreadOrchestratorManager {
 
     const durableDir = resolveThreadDurableDirectory(
       this.options.specovoHome,
-      projectConfig.id,
+      projectConfig.name,
       threadId,
     );
 
@@ -1434,6 +1437,22 @@ export class ThreadOrchestratorManager {
 
     const openPromise = (async (): Promise<ActiveOrchestratorSession> => {
       await fs.mkdir(durableDir, { recursive: true });
+      const projectMemoryPath = path.join(
+        path.resolve(this.options.specovoHome),
+        'projects',
+        projectConfig.name,
+        'MEMORY.md',
+      );
+      try {
+        await fs.access(projectMemoryPath);
+      } catch {
+        await fs.mkdir(path.dirname(projectMemoryPath), { recursive: true });
+        await fs.writeFile(
+          projectMemoryPath,
+          '# Project Memory\n\nShared project-wide collaboration habits, branch preferences, and conventions across all threads.\n',
+          { encoding: 'utf8', mode: 0o600 },
+        );
+      }
       const stagedDirs = ensurePlatformSkillsStaged(this.options.specovoHome);
       const { workflowSkillsDir, subagentSkillsDir, developmentSkillsDir } = stagedDirs;
 
@@ -1441,7 +1460,7 @@ export class ThreadOrchestratorManager {
       const sessionBox: { ref?: ActiveOrchestratorSession } = {};
       const optionsRef = this.options;
       const getActiveRunFn = (subagentId?: string): BackgroundSubagentHandle | undefined =>
-        manager.getActiveBackgroundSubagent(projectConfig.id, threadId, subagentId);
+        manager.getActiveBackgroundSubagent(projectConfig.name, threadId, subagentId);
 
       const commitBotSpecRevisionIfDirty = async (
         active: ActiveOrchestratorSession,
@@ -1454,7 +1473,7 @@ export class ThreadOrchestratorManager {
         }
         await checkPreSyncSpecImmutability({
           specWorktreePath: specWorktree,
-          baseBranch: active.currentProjectConfig.baseBranch,
+          baseBranch: SPEC_REPO_BRANCH,
           restoreOnViolation: true,
         });
         const changeRel = `changes/${slug}`;
@@ -1481,7 +1500,7 @@ export class ThreadOrchestratorManager {
           active.currentApprovedSpecCommitSha = headSha;
           active.turnUpdatedSpecCommitSha = headSha;
           await this.approvedSpecCommitRecorder?.({
-            projectId: active.currentProjectConfig.id,
+            projectId: active.currentProjectConfig.name,
             changeSlug: slug,
             commitSha: headSha,
           });
@@ -1497,13 +1516,14 @@ export class ThreadOrchestratorManager {
         getExecutionTarget: () => {
           const active = sessionBox.ref;
           return {
-            projectId: projectConfig.id,
+            projectId: projectConfig.name,
             stage: active?.currentSandboxStage ?? 'pre_gate_1',
             callerRole: 'orchestrator',
             cwd: active?.currentSpecWorktreePath ?? projectConfig.repoPath,
             changeSlug: active?.currentChangeSlug,
             specWorktreePath: active?.currentSpecWorktreePath,
             codeWorktreePath: active?.currentCodeWorktreePath,
+            projectWriteAuthorized: Boolean(active?.currentTurnProjectWriteAuthorized),
             ...(active?.currentExtraBashEnv ? { env: active.currentExtraBashEnv } : {}),
           };
         },
@@ -1573,7 +1593,7 @@ export class ThreadOrchestratorManager {
               hasNonEmptyDevelopmentRoleOverride(args.reviewerOverride))
           ) {
             await manager.persistThreadDevelopmentOverrides({
-              projectId: activeProj.id,
+              projectId: activeProj.name,
               threadId,
               ...(active.currentChangeSlug ? { changeSlug: active.currentChangeSlug } : {}),
               ...(args.coderOverride ? { coder: args.coderOverride } : {}),
@@ -1582,7 +1602,7 @@ export class ThreadOrchestratorManager {
           }
 
           const effectiveCfg = manager.resolveEffectiveConfigForThread(
-            activeProj.id,
+            activeProj.name,
             threadId,
             active.currentChangeSlug,
             {
@@ -1624,7 +1644,7 @@ export class ThreadOrchestratorManager {
 
           const activeHerdr = effectiveReadOnly
             ? undefined
-            : manager.getTaskHerdrController(activeProj.id, threadId);
+            : manager.getTaskHerdrController(activeProj.name, threadId);
 
           if (mode === 'sync') {
             await active.currentOnToolStep?.(
@@ -1633,9 +1653,9 @@ export class ThreadOrchestratorManager {
                 : 'Running blank-context Subagent...',
             );
             const result = await runGenericSubagent({
-              projectId: activeProj.id,
+              projectId: activeProj.name,
               threadId,
-              baseBranch: activeProj.baseBranch,
+              baseBranch: SPEC_REPO_BRANCH,
               task: args.task,
               mode: 'sync',
               readOnly: effectiveReadOnly,
@@ -1715,9 +1735,9 @@ export class ThreadOrchestratorManager {
           );
 
           const handle: GenericSubagentHandle = await startGenericSubagent({
-            projectId: activeProj.id,
+            projectId: activeProj.name,
             threadId,
-            baseBranch: activeProj.baseBranch,
+            baseBranch: SPEC_REPO_BRANCH,
             task: args.task,
             mode: 'async',
             readOnly: effectiveReadOnly,
@@ -1764,7 +1784,7 @@ export class ThreadOrchestratorManager {
             now: manager.nowFn,
           });
 
-          manager.attachBackgroundSubagent(activeProj.id, threadId, handle, {
+          manager.attachBackgroundSubagent(activeProj.name, threadId, handle, {
             notifyOnCompletion: true,
           });
           active.turnSpawnedAsyncSubagentId = handle.subagentId;
@@ -1990,7 +2010,7 @@ export class ThreadOrchestratorManager {
         storage,
         {
           models: () => {
-            const activeProjId = sessionBox.ref?.currentProjectConfig.id ?? projectConfig.id;
+            const activeProjId = sessionBox.ref?.currentProjectConfig.name ?? projectConfig.name;
             const activeSlug = sessionBox.ref?.currentChangeSlug ?? changeSlug;
             const eff = this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
             const scoped = withRoleBaseUrlModels(
@@ -2009,7 +2029,7 @@ export class ThreadOrchestratorManager {
           },
           registry,
           settings: () => {
-            const activeProjId = sessionBox.ref?.currentProjectConfig.id ?? projectConfig.id;
+            const activeProjId = sessionBox.ref?.currentProjectConfig.name ?? projectConfig.name;
             const activeSlug = sessionBox.ref?.currentChangeSlug ?? changeSlug;
             const eff = this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
             return resolveWorkflowRoleRuntimeOptions(eff.workflow.orchestrator).harnessSettings;
@@ -2019,28 +2039,42 @@ export class ThreadOrchestratorManager {
               const active = sessionBox.ref;
               const readableRoots = [
                 projectConfig.repoPath,
+                projectMemoryPath,
                 workflowSkillsDir,
                 active?.currentSpecWorktreePath,
                 active?.currentCodeWorktreePath,
                 active?.currentArtifactsDirPath,
                 '/tmp',
               ].filter((p): p is string => Boolean(p));
-              const writableRoots =
-                active && !active.currentTurnSenderIsAuthorized
-                  ? []
-                  : active?.currentSandboxStage === 'post_gate_2_sync'
-                    ? [active.currentSpecWorktreePath, active.currentCodeWorktreePath].filter(
-                        (p): p is string => Boolean(p),
-                      )
-                    : [active?.currentSpecWorktreePath].filter((p): p is string => Boolean(p));
+              const writableSet = new Set<string>();
+              if (active?.currentTurnProjectWriteAuthorized) {
+                writableSet.add(projectMemoryPath);
+                writableSet.add(projectConfig.repoPath);
+              }
+              if (
+                (!active || active.currentTurnSenderIsAuthorized) &&
+                active?.currentSandboxStage !== 'read_only'
+              ) {
+                if (active?.currentSpecWorktreePath) {
+                  writableSet.add(active.currentSpecWorktreePath);
+                }
+                if (
+                  active?.currentSandboxStage === 'post_gate_2_sync' &&
+                  active?.currentCodeWorktreePath
+                ) {
+                  writableSet.add(active.currentCodeWorktreePath);
+                }
+              }
+              const writableRoots = [...writableSet];
 
               return {
-                envId: `orchestrator:${projectConfig.id}:${threadId}`,
+                envId: `orchestrator:${projectConfig.name}:${threadId}`,
                 cwd: active?.currentSpecWorktreePath ?? cwd ?? projectConfig.repoPath,
-                projectId: projectConfig.id,
+                projectId: projectConfig.name,
                 stage: active?.currentSandboxStage ?? 'pre_gate_1',
                 callerRole: 'orchestrator',
                 changeSlug: active?.currentChangeSlug,
+                projectWriteAuthorized: Boolean(active?.currentTurnProjectWriteAuthorized),
                 readableRoots,
                 writableRoots,
                 specWorktreePath: active?.currentSpecWorktreePath,
@@ -2053,7 +2087,7 @@ export class ThreadOrchestratorManager {
       );
 
       const initialEffective = this.resolveEffectiveConfigForThread(
-        projectConfig.id,
+        projectConfig.name,
         threadId,
         changeSlug,
       );
@@ -2079,7 +2113,7 @@ export class ThreadOrchestratorManager {
 
       const sessionObj: ActiveOrchestratorSession = {
         key,
-        projectId: projectConfig.id,
+        projectId: projectConfig.name,
         threadId,
         durableDir,
         harness,
@@ -2094,6 +2128,7 @@ export class ThreadOrchestratorManager {
         currentTargetRepoPath: projectConfig.repoPath,
         currentProjectConfig: projectConfig,
         currentTurnSenderIsAuthorized: true,
+        currentTurnProjectWriteAuthorized: false,
         turnRepliedSubagent: false,
         turnSteeredSubagent: false,
         turnDeniedUnauthorizedEdit: false,
@@ -2140,11 +2175,11 @@ export class ThreadOrchestratorManager {
     }
 
     if (input.herdrController) {
-      this.attachTaskHerdrController(projectConfig.id, threadId, input.herdrController);
+      this.attachTaskHerdrController(projectConfig.name, threadId, input.herdrController);
     }
 
     // 2. Check active background Subagent for progress Q&A, ask_bot reply, or live steering.
-    const activeRun = this.getActiveBackgroundSubagent(projectConfig.id, threadId);
+    const activeRun = this.getActiveBackgroundSubagent(projectConfig.name, threadId);
     let activeRunStatusNote: string | undefined;
 
     const { session, wokeFromHibernation } = await this.acquireOrWakeSession(
@@ -2154,6 +2189,10 @@ export class ThreadOrchestratorManager {
       input.codeWorktreePath,
       input.changeSlug,
     );
+    const projectWriteAuthorized =
+      projectConfig.maintainers.includes(senderId) ||
+      (!projectConfig.initialized && senderIsMaintainer);
+    session.currentTurnProjectWriteAuthorized = projectWriteAuthorized;
     session.currentOnToolStep = input.onToolStep;
     session.currentOnTextSnapshot = input.onTextSnapshot;
     session.turnRepliedSubagent = false;
@@ -2195,7 +2234,7 @@ export class ThreadOrchestratorManager {
     ) {
       await checkPreSyncSpecImmutability({
         specWorktreePath: session.currentSpecWorktreePath,
-        baseBranch: projectConfig.baseBranch,
+        baseBranch: SPEC_REPO_BRANCH,
         restoreOnViolation: true,
       });
     }
@@ -2254,7 +2293,7 @@ export class ThreadOrchestratorManager {
       if (!projectConfig.initialized && senderIsMaintainer && !currentWorkflow?.workspaceProvisioned) {
         if (this.options.worktreePort.provisionInitialWorkspace) {
           provisionedWorkspace = await this.options.worktreePort.provisionInitialWorkspace(
-            projectConfig.id,
+            projectConfig.name,
           );
           if (provisionedWorkspace.specWorktreePath && !session.currentSpecWorktreePath) {
             session.currentSpecWorktreePath = provisionedWorkspace.specWorktreePath;
@@ -2273,7 +2312,7 @@ export class ThreadOrchestratorManager {
           const probed = await this.legacyBootstrapSkill.probeRepository(
             projectConfig.repoPath,
             this.options.bashExecutor,
-            projectConfig.id,
+            projectConfig.name,
           );
           legacyProbeSummary = toJsonProbeSummary(probed);
         }
@@ -2282,7 +2321,7 @@ export class ThreadOrchestratorManager {
       // Commit durable workflow state update in pi-durable BEFORE running the turn.
       const committedWorkflow = await session.conversation.commit(async (tx) => {
         const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
-        doc.projectId = projectConfig.id;
+        doc.projectId = projectConfig.name;
         doc.threadId = threadId;
         if (!doc.requesterId) {
           doc.requesterId = senderId;
@@ -2326,7 +2365,7 @@ export class ThreadOrchestratorManager {
         legacyProbeSummary !== null
       ) {
         const hookTurn = await this.legacyBootstrapSkill.handleInterviewTurn({
-          projectId: projectConfig.id,
+          projectId: projectConfig.name,
           threadId,
           maintainerId: senderId,
           repoPath: projectConfig.repoPath,
@@ -2412,7 +2451,7 @@ export class ThreadOrchestratorManager {
 
       const activeChangeSlug = committedWorkflow.changeSlug ?? undefined;
       const effectiveConfig = this.resolveEffectiveConfigForThread(
-        projectConfig.id,
+        projectConfig.name,
         threadId,
         activeChangeSlug,
         session.currentRuntimeOverrides,
@@ -2422,11 +2461,33 @@ export class ThreadOrchestratorManager {
         'skills',
         'development',
       );
+      const projectMemoryPath = path.join(
+        path.resolve(this.options.specovoHome),
+        'projects',
+        projectConfig.name,
+        'MEMORY.md',
+      );
+      let projectMemoryContent = '';
+      try {
+        const rawMemory = await fs.readFile(projectMemoryPath, 'utf8');
+        projectMemoryContent =
+          rawMemory.length > 8192 ? `${rawMemory.slice(0, 8192)}\n...(truncated)` : rawMemory;
+      } catch {
+        projectMemoryContent = '';
+      }
+      const currentRepoBranch =
+        (await isGitRepository(projectConfig.repoPath))
+          ? ((await getSymbolicHeadBranch(projectConfig.repoPath)) ?? undefined)
+          : undefined;
 
       session.currentSystemPrompt = buildOrchestratorSystemPrompt({
-        projectId: projectConfig.id,
+        projectId: projectConfig.name,
         threadId,
-        baseBranch: projectConfig.baseBranch,
+        ...(currentRepoBranch ? { currentRepoBranch } : {}),
+        repoPath: projectConfig.repoPath,
+        projectMemoryPath,
+        projectMemoryContent,
+        projectWriteAuthorized,
         initialized: projectConfig.initialized,
         onboardingMode: onboardingMode ?? undefined,
         legacyProbeSummary: legacyProbeSummary ?? undefined,
@@ -2506,7 +2567,7 @@ export class ThreadOrchestratorManager {
 
       // Check for optional structured fenced JSON `developmentOverrides` emitted during intake turns.
       let recordedDevelopmentOverrides = this.threadDevelopmentOverrides.get(
-        this.sessionKey(projectConfig.id, threadId),
+        this.sessionKey(projectConfig.name, threadId),
       );
       if (senderAuthorizedForTaskEdits) {
         const parsedFence = extractLastJsonFence(replyText);
@@ -2530,7 +2591,7 @@ export class ThreadOrchestratorManager {
                 : undefined;
             if (validCoder || validReviewer) {
               const persisted = await this.persistThreadDevelopmentOverrides({
-                projectId: projectConfig.id,
+                projectId: projectConfig.name,
                 threadId,
                 ...(activeChangeSlug ? { changeSlug: activeChangeSlug } : {}),
                 ...(validCoder ? { coder: validCoder } : {}),
@@ -2558,7 +2619,7 @@ export class ThreadOrchestratorManager {
       ) {
         await checkPreSyncSpecImmutability({
           specWorktreePath: session.currentSpecWorktreePath,
-          baseBranch: projectConfig.baseBranch,
+          baseBranch: SPEC_REPO_BRANCH,
           restoreOnViolation: true,
         });
         const postTurnHead = (await getRefSha(session.currentSpecWorktreePath, 'HEAD')) ?? undefined;
@@ -2566,7 +2627,7 @@ export class ThreadOrchestratorManager {
           session.currentApprovedSpecCommitSha = postTurnHead;
           session.turnUpdatedSpecCommitSha = postTurnHead;
           await this.approvedSpecCommitRecorder?.({
-            projectId: projectConfig.id,
+            projectId: projectConfig.name,
             changeSlug: session.currentChangeSlug,
             commitSha: postTurnHead,
           });

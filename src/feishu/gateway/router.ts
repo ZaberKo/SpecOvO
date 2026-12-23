@@ -69,7 +69,6 @@ export interface BindUnboundGroupProjectInput {
   readonly senderId: string;
   readonly target: string;
   readonly projectId?: string;
-  readonly baseBranch?: string;
   readonly originalText?: string;
   readonly rawText?: string;
   readonly timestamp?: string;
@@ -82,7 +81,7 @@ export type BindUnboundGroupProjectResult =
       readonly ok: true;
       readonly projectId: string;
       readonly repoPath: string;
-      readonly baseBranch: string;
+      readonly currentBranch?: string;
       readonly turn: RoutedOrchestratorTurn;
     }
   | {
@@ -111,7 +110,6 @@ export type ParsedUnboundBindArgs =
       readonly projectId: string;
       readonly gitUrl?: string;
       readonly explicitId?: string;
-      readonly explicitBranch?: string;
     }
   | {
       readonly ok: false;
@@ -201,11 +199,9 @@ function isValidGitBranchRef(branch: string): boolean {
 export function validateUnboundBindTarget(input: {
   readonly target: string;
   readonly projectId?: string;
-  readonly baseBranch?: string;
 }): ParsedUnboundBindArgs {
   const target = input.target.trim();
   const explicitId = input.projectId?.trim() || undefined;
-  const explicitBranch = input.baseBranch?.trim() || undefined;
 
   if (!target) {
     return { ok: false, reason: "Missing project name or Git URL" };
@@ -222,20 +218,13 @@ export function validateUnboundBindTarget(input: {
 
   if (explicitId !== undefined) {
     try {
-      assertSafeIdentifier(explicitId, "projectId");
+      assertSafeIdentifier(explicitId, "project");
     } catch {
       return {
         ok: false,
-        reason: `Invalid projectId "${explicitId}": must match ${SAFE_IDENTIFIER_PATTERN.source}`,
+        reason: `Invalid project name "${explicitId}": must match ${SAFE_IDENTIFIER_PATTERN.source}`,
       };
     }
-  }
-
-  if (explicitBranch !== undefined && !isValidGitBranchRef(explicitBranch)) {
-    return {
-      ok: false,
-      reason: `Invalid baseBranch "${explicitBranch}"`,
-    };
   }
 
   if (isFormalGitUrlToken(target)) {
@@ -245,7 +234,6 @@ export function validateUnboundBindTarget(input: {
       projectId,
       gitUrl: target,
       ...(explicitId !== undefined ? { explicitId } : {}),
-      ...(explicitBranch !== undefined ? { explicitBranch } : {}),
     };
   }
 
@@ -258,13 +246,12 @@ export function validateUnboundBindTarget(input: {
   }
 
   try {
-    const validatedName = assertSafeIdentifier(target, "projectId");
+    const validatedName = assertSafeIdentifier(target, "project");
     const projectId = explicitId ?? validatedName;
     return {
       ok: true,
       projectId,
       ...(explicitId !== undefined ? { explicitId } : {}),
-      ...(explicitBranch !== undefined ? { explicitBranch } : {}),
     };
   } catch {
     return {
@@ -588,7 +575,7 @@ export class FeishuThreadRouter {
 
     const boundProject = await this.findProjectByChatId(chatId);
     if (boundProject) {
-      return this.handleIncomingMessage(boundProject.id, event);
+      return this.handleIncomingMessage(boundProject.name, event);
     }
 
     // Unbound Feishu group (`chatId` not present in any `projects/*/project.jsonc`).
@@ -850,14 +837,13 @@ export class FeishuThreadRouter {
     if (alreadyBound) {
       return {
         ok: false,
-        reason: `This group is already bound to project "${alreadyBound.id}".`,
+        reason: `This group is already bound to project "${alreadyBound.name}".`,
       };
     }
 
     const parsedArgs = validateUnboundBindTarget({
       target: input.target,
       ...(input.projectId ? { projectId: input.projectId } : {}),
-      ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
     });
     if (!parsedArgs.ok) {
       return { ok: false, reason: parsedArgs.reason };
@@ -882,7 +868,7 @@ export class FeishuThreadRouter {
     }
 
     const existingProjects = await this.store.listProjects();
-    if (existingProjects.some((existing) => existing.id === parsedArgs.projectId)) {
+    if (existingProjects.some((existing) => existing.name === parsedArgs.projectId)) {
       return {
         ok: false,
         reason: `Project "${parsedArgs.projectId}" is already registered to another group; pick a different project name.`,
@@ -892,12 +878,12 @@ export class FeishuThreadRouter {
       if (doRepoPathsOverlap(resolvedRepoPath, existing.repoPath)) {
         return {
           ok: false,
-          reason: `Project "${parsedArgs.projectId}" overlaps existing project "${existing.id}".`,
+          reason: `Project "${parsedArgs.projectId}" overlaps existing project "${existing.name}".`,
         };
       }
     }
 
-    // Resolve or provision `<reposDir>/<projectId>` strictly inside the managed workspace root.
+    // Resolve or provision `<reposDir>/<project>` strictly inside the managed workspace root.
     let targetExists = false;
     try {
       const st = await fsp.stat(resolvedRepoPath);
@@ -917,7 +903,6 @@ export class FeishuThreadRouter {
       }
     }
 
-    const initBranch = parsedArgs.explicitBranch ?? "main";
     if (!targetExists) {
       await fsp.mkdir(reposDir, { recursive: true });
       if (parsedArgs.gitUrl) {
@@ -932,7 +917,7 @@ export class FeishuThreadRouter {
       } else {
         await fsp.mkdir(resolvedRepoPath, { recursive: true });
         try {
-          await execFileAsync("git", ["-C", resolvedRepoPath, "init", "-b", initBranch]);
+          await execFileAsync("git", ["-C", resolvedRepoPath, "init", "-b", "main"]);
         } catch {
           return {
             ok: false,
@@ -943,13 +928,13 @@ export class FeishuThreadRouter {
     } else if (parsedArgs.gitUrl) {
       return {
         ok: false,
-        reason: `Managed workspace directory for "${parsedArgs.projectId}" already exists; omit the Git URL to bind the existing repository or choose a different project ID.`,
+        reason: `Managed workspace directory for "${parsedArgs.projectId}" already exists; omit the Git URL to bind the existing repository or choose a different project name.`,
       };
     } else {
       const entries = await fsp.readdir(resolvedRepoPath);
       if (entries.length === 0) {
         try {
-          await execFileAsync("git", ["-C", resolvedRepoPath, "init", "-b", initBranch]);
+          await execFileAsync("git", ["-C", resolvedRepoPath, "init", "-b", "main"]);
         } catch {
           return {
             ok: false,
@@ -980,7 +965,7 @@ export class FeishuThreadRouter {
       if (doRepoPathsOverlap(resolvedRepoPath, existing.repoPath)) {
         return {
           ok: false,
-          reason: `Project "${parsedArgs.projectId}" overlaps existing project "${existing.id}".`,
+          reason: `Project "${parsedArgs.projectId}" overlaps existing project "${existing.name}".`,
         };
       }
     }
@@ -1006,12 +991,8 @@ export class FeishuThreadRouter {
       };
     }
 
-    // Detect or switch to `baseBranch`:
-    // When `explicitBranch` was requested (e.g. `specovo-bot init my-app --repo <url> --branch dev`),
-    // ensure the primary checkout is actually on that branch (checking out existing local/remote branch
-    // or creating a fresh branch with `git checkout -b <branch>` if it does not exist yet!).
-    let baseBranch = parsedArgs.explicitBranch;
-    let currentHeadBranch: string | undefined;
+    // Detect current checked-out branch purely as informational output (never persisted statically).
+    let currentBranch: string | undefined;
     try {
       const { stdout } = await execFileAsync("git", [
         "-C",
@@ -1022,78 +1003,10 @@ export class FeishuThreadRouter {
       ]);
       const detected = stdout.trim();
       if (detected && isValidGitBranchRef(detected)) {
-        currentHeadBranch = detected;
+        currentBranch = detected;
       }
     } catch {
       // Unborn or detached HEAD.
-    }
-
-    if (baseBranch) {
-      if (currentHeadBranch !== baseBranch) {
-        const hasCommit = await execFileAsync("git", [
-          "-C",
-          resolvedRepoPath,
-          "rev-parse",
-          "--verify",
-          "HEAD",
-        ])
-          .then(() => true)
-          .catch(() => false);
-
-        try {
-          if (!hasCommit) {
-            await execFileAsync("git", [
-              "-C",
-              resolvedRepoPath,
-              "symbolic-ref",
-              "HEAD",
-              `refs/heads/${baseBranch}`,
-            ]);
-          } else {
-            const hasLocal = await execFileAsync("git", [
-              "-C",
-              resolvedRepoPath,
-              "rev-parse",
-              "--verify",
-              `refs/heads/${baseBranch}`,
-            ])
-              .then(() => true)
-              .catch(() => false);
-            if (hasLocal) {
-              await execFileAsync("git", ["-C", resolvedRepoPath, "checkout", baseBranch]);
-            } else {
-              const hasRemote = await execFileAsync("git", [
-                "-C",
-                resolvedRepoPath,
-                "rev-parse",
-                "--verify",
-                `refs/remotes/origin/${baseBranch}`,
-              ])
-                .then(() => true)
-                .catch(() => false);
-              if (hasRemote) {
-                await execFileAsync("git", [
-                  "-C",
-                  resolvedRepoPath,
-                  "checkout",
-                  "-B",
-                  baseBranch,
-                  `origin/${baseBranch}`,
-                ]);
-              } else {
-                await execFileAsync("git", ["-C", resolvedRepoPath, "checkout", "-b", baseBranch]);
-              }
-            }
-          }
-        } catch (err) {
-          return {
-            ok: false,
-            reason: `Failed to switch repository "${parsedArgs.projectId}" to branch "${baseBranch}": ${sanitizeFeishuErrorMessage(err)}`,
-          };
-        }
-      }
-    } else {
-      baseBranch = currentHeadBranch ?? "main";
     }
 
     const projectId = parsedArgs.projectId;
@@ -1102,9 +1015,8 @@ export class FeishuThreadRouter {
     }
 
     const initialBinding: FeishuProjectBinding = {
-      id: projectId,
+      name: projectId,
       repoPath: resolvedRepoPath,
-      baseBranch,
       chatId: input.chatId,
       maintainers: [input.senderId],
       members: [],
@@ -1170,7 +1082,7 @@ export class FeishuThreadRouter {
       ok: true,
       projectId,
       repoPath: resolvedRepoPath,
-      baseBranch,
+      ...(currentBranch ? { currentBranch } : {}),
       turn,
     };
   }

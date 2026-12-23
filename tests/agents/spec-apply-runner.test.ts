@@ -120,9 +120,8 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
     await runGit(specWorktreeDir, ['commit', '-m', 'plan(add-export): draft change package']);
 
     projectConfig = {
-      id: 'proj-beta',
+      name: 'proj-beta',
       repoPath: path.join(tempRoot, 'external-target-repo'),
-      baseBranch: 'develop',
       initialized: true,
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
@@ -183,7 +182,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
   it('refuses execution before Gate-1 Maintainer approval', async () => {
     const unapprovedTask: TaskAgentState = {
       slug: 'add-export',
-      projectId: 'proj-beta',
+      project: 'proj-beta',
       threadId: 'omt_1',
       requesterId: 'ou_member_1',
       stage: 'plan_review',
@@ -211,7 +210,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
     };
     const approvedTask: TaskAgentState = {
       slug: 'add-export',
-      projectId: 'proj-beta',
+      project: 'proj-beta',
       threadId: 'omt_same_cc',
       requesterId: 'ou_member_1',
       stage: 'coding',
@@ -316,7 +315,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
   it('escalates to exhausted_rework without maxReworkRounds config when identical Must Fix defects repeat across rounds without progress', async () => {
     const approvedTask: TaskAgentState = {
       slug: 'add-export',
-      projectId: 'proj-beta',
+      project: 'proj-beta',
       threadId: 'omt_stagnant',
       requesterId: 'ou_member_1',
       stage: 'coding',
@@ -356,7 +355,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
   it('enforces Bot-only Spec authority while allowing Bot-committed steerSubagent Spec updates to run an incremental Coder pass', async () => {
     const approvedTask: TaskAgentState = {
       slug: 'add-export',
-      projectId: 'proj-beta',
+      project: 'proj-beta',
       threadId: 'omt_lock',
       requesterId: 'ou_member_1',
       stage: 'coding',
@@ -535,10 +534,8 @@ rl.on("line", async (line) => {
     );
 
     const supProj = store.writeProjectConfig({
-      id: 'proj-sup',
-      name: 'Supervisor Project',
+      name: 'proj-sup',
       repoPath: supRepo,
-      baseBranch: 'develop',
       chatId: 'oc_sup',
       initialized: true,
       maintainers: ['ou_maint_1'],
@@ -549,7 +546,7 @@ rl.on("line", async (line) => {
     const specWt = await wm.provisionSpecWorktree({ project: supProj, slug: 'live-relay' });
     const task = {
       slug: 'live-relay',
-      projectId: 'proj-sup',
+      project: 'proj-sup',
       threadId: 'omt_sup_1',
       requesterId: 'ou_member_1',
       stage: 'coding' as const,
@@ -559,7 +556,7 @@ rl.on("line", async (line) => {
     const codeWt = await wm.provisionCodeWorktree({ project: supProj, task });
     store.writeWorkflowState({
       slug: 'live-relay',
-      projectId: 'proj-sup',
+      project: 'proj-sup',
       title: 'Live Relay',
       threadId: 'omt_sup_1',
       requesterId: 'ou_member_1',

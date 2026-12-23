@@ -113,12 +113,12 @@ function validateProjectBindingFields(
 ): void {
   if (!project.chatId?.trim()) {
     throw new Error(
-      `Project "${project.id}" requires a non-empty Feishu chatId in project.jsonc`,
+      `Project "${project.name}" requires a non-empty Feishu chatId in project.jsonc`,
     );
   }
   if (!project.repoPath?.trim()) {
     throw new Error(
-      `Project "${project.id}" requires a non-empty repoPath in project.jsonc`,
+      `Project "${project.name}" requires a non-empty repoPath in project.jsonc`,
     );
   }
   if (specovoHome) {
@@ -130,17 +130,17 @@ function validateProjectPairIsolation(
   projectA: FeishuProjectBinding,
   projectB: FeishuProjectBinding,
 ): void {
-  if (projectA.id === projectB.id) {
+  if (projectA.name === projectB.name) {
     return;
   }
   if (projectA.chatId.trim() === projectB.chatId.trim()) {
     throw new Error(
-      `Duplicate Feishu chatId "${projectA.chatId.trim()}" across projects "${projectA.id}" and "${projectB.id}": each Feishu group must bind 1:1 to a single project`,
+      `Duplicate Feishu chatId "${projectA.chatId.trim()}" across projects "${projectA.name}" and "${projectB.name}": each Feishu group must bind 1:1 to a single project`,
     );
   }
   if (doRepoPathsOverlap(projectA.repoPath, projectB.repoPath)) {
     throw new Error(
-      `Overlapping repoPath across projects "${projectA.id}" (${projectA.repoPath}) and "${projectB.id}" (${projectB.repoPath})`,
+      `Overlapping repoPath across projects "${projectA.name}" (${projectA.repoPath}) and "${projectB.name}" (${projectB.repoPath})`,
     );
   }
 }
@@ -229,7 +229,7 @@ export class GlobalFeishuGateway {
       onDirectMessage: options.onDirectMessage,
       onUnboundGroupTurn: options.onUnboundGroupTurn,
       onProjectRegistered: async (project) => {
-        this.activeProjectIds.add(project.id);
+        this.activeProjectIds.add(project.name);
         await options.onProjectRegistered?.(project);
       },
       preInitBlockMessage: options.preInitBlockMessage,
@@ -258,9 +258,9 @@ export class GlobalFeishuGateway {
     const conn = await this.ensureGlobalConnectionStarted();
 
     for (const project of projects) {
-      this.activeProjectIds.add(project.id);
+      this.activeProjectIds.add(project.name);
       if (this.syncRolesOnStart) {
-        await this.roleSync.syncProjectRoles(project.id);
+        await this.roleSync.syncProjectRoles(project.name);
       }
     }
 
@@ -291,21 +291,21 @@ export class GlobalFeishuGateway {
 
     const allProjects = await this.store.listProjects();
     for (const other of allProjects) {
-      if (other.id !== project.id && this.activeProjectIds.has(other.id)) {
+      if (other.name !== project.name && this.activeProjectIds.has(other.name)) {
         validateProjectPairIsolation(project, other);
       }
     }
 
     const conn = await this.ensureGlobalConnectionStarted();
-    this.activeProjectIds.add(project.id);
+    this.activeProjectIds.add(project.name);
 
     if (this.syncRolesOnStart) {
-      await this.roleSync.syncProjectRoles(project.id);
+      await this.roleSync.syncProjectRoles(project.name);
     }
 
     return {
       ...conn,
-      projectId: project.id,
+      projectId: project.name,
       chatId: project.chatId.trim(),
     };
   }
@@ -457,8 +457,8 @@ export class GlobalFeishuGateway {
         if (!project) {
           return;
         }
-        matchedProjectId = project.id;
-        await this.roleSync.handleChatEvent(project.id, eventType, payload);
+        matchedProjectId = project.name;
+        await this.roleSync.handleChatEvent(project.name, eventType, payload);
       } catch (error) {
         this.reportError(matchedProjectId, error);
       }
@@ -478,7 +478,7 @@ export class GlobalFeishuGateway {
         } catch (error) {
           const chatId = event?.message?.chat_id?.trim() ?? "";
           const project = chatId ? await this.safeFindProjectByChatId(chatId) : undefined;
-          this.reportError(project?.id ?? "global", error);
+          this.reportError(project?.name ?? "global", error);
         }
       },
       "im.chat.updated_v1": async (raw) => {
@@ -558,7 +558,7 @@ export class GlobalFeishuGateway {
     if (openChatId) {
       const project = await this.findProjectByChatId(openChatId);
       if (project) {
-        return project.id;
+        return project.name;
       }
     }
     return "";

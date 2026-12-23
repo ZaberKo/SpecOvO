@@ -89,21 +89,25 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     expect(fs.statSync(store.paths.larkHomeDir).mode & 0o777).toBe(0o700);
 
     store.writeProjectConfig({
-      id: 'order-svc',
+      name: 'order-svc',
       repoPath: targetRepoDir,
-      baseBranch: 'develop',
       chatId: 'oc_order_group',
       maintainers: ['ou_owner_1'],
       members: ['ou_member_1'],
       initialized: false,
     });
+    const memPath = store.ensureProjectMemoryFile('order-svc');
+    expect(memPath).toBe(path.join(specovoHome, 'projects', 'order-svc', 'MEMORY.md'));
+    expect(store.readProjectMemory('order-svc')).toContain('# Project Memory');
 
     store.writeWorkflowState({
       slug: 'bootstrap-auth',
-      projectId: 'order-svc',
+      project: 'order-svc',
       threadId: 'omt_101',
       requesterId: 'ou_owner_1',
       stage: 'intake',
+      codeBaseRef: 'dev',
+      codeTargetBranch: 'dev',
       specBranch: 'specovo/spec/bootstrap-auth',
       specWorktreePath: store.paths.specWorktreeDir('order-svc', 'bootstrap-auth'),
       revisionRound: 0,
@@ -114,7 +118,7 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
       updatedAt: '2026-12-19T10:00:00.000Z',
     });
 
-    expect(store.findProjectByChatId('oc_order_group')?.id).toBe('order-svc');
+    expect(store.findProjectByChatId('oc_order_group')?.name).toBe('order-svc');
     expect(store.findProjectByChatId('oc_unknown')).toBeUndefined();
     expect(
       fs.existsSync(path.join(store.paths.projectDir('order-svc'), 'lark-home')),
@@ -154,9 +158,8 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     });
 
     store.writeProjectConfig('api', {
-      id: 'api',
+      name: 'api',
       repoPath: targetRepoDir,
-      baseBranch: 'main',
       chatId: 'oc_api',
       maintainers: ['ou_m1'],
       members: ['ou_u1'],
@@ -208,7 +211,7 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     // Task override sets coder to `pi` + `openai-codex/gpt-5`
     store.writeWorkflowState('api', 'add-auth', {
       slug: 'add-auth',
-      projectId: 'api',
+      project: 'api',
       threadId: 'omt_add_auth',
       requesterId: 'ou_u1',
       stage: 'coding',
@@ -310,9 +313,8 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     });
 
     store.writeProjectConfig('order-svc', {
-      id: 'order-svc',
+      name: 'order-svc',
       repoPath: targetRepoDir,
-      baseBranch: 'main',
       chatId: 'oc_order_svc',
       maintainers: ['ou_m1'],
       members: ['ou_u1'],
@@ -686,9 +688,8 @@ exit 0
     ).toThrowError(PathSecurityError);
 
     store.writeProjectConfig({
-      id: 'order-svc',
+      name: 'order-svc',
       repoPath: targetRepoDir,
-      baseBranch: 'main',
       chatId: 'oc_order',
       maintainers: ['ou_m1'],
       members: [],
@@ -698,7 +699,7 @@ exit 0
     expect(() =>
       store.writeWorkflowState({
         slug: 'pollute-attempt',
-        projectId: 'order-svc',
+        project: 'order-svc',
         threadId: 'omt_1',
         requesterId: 'ou_m1',
         stage: 'coding',
@@ -745,69 +746,46 @@ exit 0
     expect(savedFeishuRaw).not.toContain('globalConfigBaseToken');
     expect(savedFeishuRaw).not.toContain('globalConfigTableId');
 
-    // Write pre-upgrade project.jsonc with obsolete Bitable tokens + new dashboardCardId/dashboardMessageId
-    fs.mkdirSync(store.paths.projectDir('legacy-proj'), { recursive: true });
-    fs.writeFileSync(
-      store.paths.projectConfigPath('legacy-proj'),
-      JSON.stringify(
-        {
-          id: 'legacy-proj',
-          repoPath: targetRepoDir,
-          baseBranch: 'main',
-          chatId: 'oc_legacy_chat',
-          maintainers: ['ou_m1'],
-          members: ['ou_u1'],
-          initialized: true,
-          controlBaseToken: 'bascn_ctrl',
-          changesFlowTableId: 'tbl_flow',
-          projectConfigTableId: 'tbl_cfg',
-          dashboardCardId: 'card_dash_1',
-          dashboardMessageId: 'om_dash_1',
-        },
-        null,
-        2,
-      ),
-      'utf8',
-    );
+    // Write clean project.jsonc with dashboardCardId / dashboardMessageId (rejecting legacy id/baseBranch)
+    store.writeProjectConfig({
+      name: 'legacy-proj',
+      repoPath: targetRepoDir,
+      chatId: 'oc_legacy_chat',
+      maintainers: ['ou_m1'],
+      members: ['ou_u1'],
+      initialized: true,
+      dashboardCardId: 'card_dash_1',
+      dashboardMessageId: 'om_dash_1',
+    });
     const loadedProject = store.readProjectConfig('legacy-proj');
+    expect(loadedProject.name).toBe('legacy-proj');
     expect(loadedProject.dashboardCardId).toBe('card_dash_1');
     expect(loadedProject.dashboardMessageId).toBe('om_dash_1');
-    expect('controlBaseToken' in loadedProject).toBe(false);
-    expect('changesFlowTableId' in loadedProject).toBe(false);
-    expect('projectConfigTableId' in loadedProject).toBe(false);
 
-    store.updateProjectConfig('legacy-proj', (curr) => ({ ...curr, name: 'Legacy Project' }));
+    store.updateProjectConfig('legacy-proj', (curr) => ({ ...curr, cloudDocsRootToken: 'fld_root' }));
     const savedProjectRaw = fs.readFileSync(store.paths.projectConfigPath('legacy-proj'), 'utf8');
-    expect(savedProjectRaw).not.toContain('controlBaseToken');
     expect(savedProjectRaw).toContain('card_dash_1');
     expect(savedProjectRaw).toContain('om_dash_1');
+    expect(savedProjectRaw).toContain('fld_root');
 
-    // Write pre-upgrade task state with obsolete bitableRecordId
-    fs.mkdirSync(store.paths.stateDir('legacy-proj'), { recursive: true });
-    fs.writeFileSync(
-      store.paths.workflowStatePath('legacy-proj', 'old-task'),
-      JSON.stringify(
-        {
-          slug: 'old-task',
-          projectId: 'legacy-proj',
-          threadId: 'omt_old',
-          requesterId: 'ou_u1',
-          stage: 'merged',
-          bitableRecordId: 'rec_obsolete',
-          revisionRound: 1,
-          flaggedDecisions: [],
-          checkedDecisions: [],
-          approvalState: {},
-          createdAt: '2026-12-19T12:00:00.000Z',
-          updatedAt: '2026-12-19T12:00:00.000Z',
-        },
-        null,
-        2,
-      ),
-      'utf8',
-    );
+    // Clean workflow state with codeBaseRef / codeTargetBranch
+    store.writeWorkflowState({
+      slug: 'old-task',
+      project: 'legacy-proj',
+      threadId: 'omt_old',
+      requesterId: 'ou_u1',
+      stage: 'merged',
+      codeBaseRef: 'dev',
+      codeTargetBranch: 'dev',
+      revisionRound: 1,
+      flaggedDecisions: [],
+      checkedDecisions: [],
+      approvalState: {},
+      createdAt: '2026-12-19T12:00:00.000Z',
+      updatedAt: '2026-12-19T12:00:00.000Z',
+    });
     const loadedTask = store.readWorkflowState('legacy-proj', 'old-task');
     expect(loadedTask.slug).toBe('old-task');
-    expect('bitableRecordId' in loadedTask).toBe(false);
+    expect(loadedTask.codeBaseRef).toBe('dev');
   });
 });

@@ -147,10 +147,8 @@ export interface OrchestratorModelConfig {
 export type GlobalAgentConfig = Config;
 
 export interface ProjectAgentConfig {
-  readonly id: string;
-  readonly name?: string;
+  readonly name: string;
   readonly repoPath: string;
-  readonly baseBranch: string;
   readonly chatId?: string;
   readonly initialized: boolean;
   readonly maintainers: readonly string[];
@@ -162,12 +160,15 @@ export interface ProjectAgentConfig {
 
 export interface TaskAgentState {
   readonly slug: string;
-  readonly projectId: string;
+  readonly project: string;
   readonly threadId: string;
   readonly requesterId: string;
   readonly stage: ChangeLifecycleStage;
   readonly coder?: DevelopmentRoleConfig;
   readonly reviewer?: DevelopmentRoleConfig;
+  readonly codeBaseRef?: string;
+  readonly codeBaseSha?: string;
+  readonly codeTargetBranch?: string;
   readonly specBranch?: string;
   readonly codeBranch?: string;
   readonly specWorktreePath?: string;
@@ -240,6 +241,7 @@ export interface SandboxedBashRequest {
   readonly changeSlug?: string;
   readonly specWorktreePath?: string;
   readonly codeWorktreePath?: string;
+  readonly projectWriteAuthorized?: boolean;
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;

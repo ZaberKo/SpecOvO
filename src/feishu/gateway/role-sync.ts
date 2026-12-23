@@ -420,7 +420,7 @@ export class GroupRoleSynchronizer {
 
     if (chatRes.code !== undefined && chatRes.code !== 0) {
       throw new Error(
-        `Failed to fetch Feishu chat metadata for project "${project.id}": ${chatRes.msg ?? String(chatRes.code)}`,
+        `Failed to fetch Feishu chat metadata for project "${project.name}": ${chatRes.msg ?? String(chatRes.code)}`,
       );
     }
 
@@ -431,7 +431,7 @@ export class GroupRoleSynchronizer {
     ]);
 
     const allMemberIds: string[] = [];
-    const nameMap = this.getOrCreateNameMap(project.id);
+    const nameMap = this.getOrCreateNameMap(project.name);
     let pageToken: string | undefined;
     let guardPages = 0;
 
@@ -459,7 +459,7 @@ export class GroupRoleSynchronizer {
 
       if (membersRes.code !== undefined && membersRes.code !== 0) {
         throw new Error(
-          `Failed to fetch Feishu chat members for project "${project.id}": ${membersRes.msg ?? String(membersRes.code)}`,
+          `Failed to fetch Feishu chat members for project "${project.name}": ${membersRes.msg ?? String(membersRes.code)}`,
         );
       }
 

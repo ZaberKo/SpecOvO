@@ -564,7 +564,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     const postGate1Prompt = buildOrchestratorSystemPrompt({
       projectId: 'proj-alpha',
       threadId: 'th-1',
-      baseBranch: 'main',
+      currentRepoBranch: 'main',
       initialized: true,
       activeChangeSlug: 'fix-csv',
       sandboxStage: 'post_gate_1',
@@ -598,7 +598,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     const postGate2Prompt = buildOrchestratorSystemPrompt({
       projectId: 'proj-alpha',
       threadId: 'th-1',
-      baseBranch: 'main',
+      currentRepoBranch: 'main',
       initialized: true,
       activeChangeSlug: 'fix-csv',
       sandboxStage: 'post_gate_2_sync',
@@ -644,15 +644,14 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     const herdrCtrl = new TaskHerdrSessionController({
       specovoHome: tempDir,
       project: {
-        id: 'proj-alpha',
+        name: 'proj-alpha',
         repoPath: tempDir,
-        baseBranch: 'main',
         maintainers: ['ou_m1'],
         initialized: true,
       },
       task: {
         slug: 'fix-csv',
-        projectId: 'proj-alpha',
+        project: 'proj-alpha',
         stage: 'coding',
         threadId: 'th-1',
         requesterId: 'ou_m1',
@@ -670,9 +669,8 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
 
     const revPrompt = buildBatchRevisionPrompt({
       project: {
-        id: 'proj-alpha',
+        name: 'proj-alpha',
         repoPath: tempDir,
-        baseBranch: 'main',
         chatId: 'oc_1',
         maintainers: ['ou_m1'],
         members: [],
@@ -680,7 +678,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
       },
       task: {
         slug: 'fix-csv',
-        projectId: 'proj-alpha',
+        project: 'proj-alpha',
         threadId: 'th-1',
         requesterId: 'ou_m1',
         stage: 'intake',

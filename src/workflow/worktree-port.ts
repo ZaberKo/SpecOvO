@@ -4,6 +4,7 @@ import type {
   WorktreeLifecyclePort,
 } from '../agents/index.js';
 import {
+  SPEC_REPO_BRANCH,
   checkPreSyncSpecImmutability,
   getRefSha,
   type DualWorktreeManager,
@@ -40,11 +41,11 @@ export class WorkflowWorktreePort implements WorktreeLifecyclePort {
     changeSlug: string,
     specWorktreePath: string,
   ): Promise<PreSyncSpecGuardReport> {
-    const project = this.store.readProjectConfig(projectId);
+    this.store.readProjectConfig(projectId);
     const headSha = await getRefSha(specWorktreePath, 'HEAD');
     const result = await checkPreSyncSpecImmutability({
       specWorktreePath,
-      baseBranch: project.baseBranch,
+      baseBranch: SPEC_REPO_BRANCH,
       ...(headSha ? { approvedGate1CommitSha: headSha } : {}),
       slug: changeSlug,
       restoreOnViolation: true,

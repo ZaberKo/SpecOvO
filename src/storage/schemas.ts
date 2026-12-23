@@ -279,10 +279,8 @@ export type FeishuConfig = Static<typeof FeishuConfigSchema>;
 export const ProjectConfigSchema = Type.Object(
   {
     $schema: Type.Optional(Type.String({ minLength: 1 })),
-    id: SafeIdentifierSchema,
-    name: Type.Optional(Type.String({ minLength: 1 })),
+    name: SafeIdentifierSchema,
     repoPath: Type.String({ minLength: 1 }),
-    baseBranch: Type.String({ minLength: 1 }),
     chatId: Type.String({ minLength: 1 }),
     maintainers: Type.Array(Type.String({ minLength: 1 })),
     members: Type.Array(Type.String({ minLength: 1 })),
@@ -295,7 +293,7 @@ export const ProjectConfigSchema = Type.Object(
     $id: 'https://specovo.internal/schemas/project.schema.json',
     title: 'SpecOvO Per-Project Repository & Feishu Group Binding',
     description:
-      'Decoupled per-project repository path, bound Feishu group chatId, synced group roles, Cloud Docs root token, and pinned Project Changes Dashboard card IDs.',
+      'Decoupled per-project name, repository path, bound Feishu group chatId, synced group roles, Cloud Docs root token, and pinned Project Workflows Dashboard card IDs.',
     additionalProperties: false,
   },
 );
@@ -376,7 +374,7 @@ export const WorkflowStateSchema = Type.Object(
   {
     $schema: Type.Optional(Type.String({ minLength: 1 })),
     slug: SafeIdentifierSchema,
-    projectId: SafeIdentifierSchema,
+    project: SafeIdentifierSchema,
     title: Type.Optional(Type.String()),
     threadId: Type.String({ minLength: 1 }),
     requesterId: Type.String({ minLength: 1 }),
@@ -384,6 +382,9 @@ export const WorkflowStateSchema = Type.Object(
     stage: WorkflowStageSchema,
     coder: Type.Optional(DevelopmentRoleConfigSchema),
     reviewer: Type.Optional(DevelopmentRoleConfigSchema),
+    codeBaseRef: Type.Optional(Type.String({ minLength: 1 })),
+    codeBaseSha: Type.Optional(Type.String({ minLength: 1 })),
+    codeTargetBranch: Type.Optional(Type.String({ minLength: 1 })),
     specBranch: Type.Optional(Type.String({ minLength: 1 })),
     codeBranch: Type.Optional(Type.String({ minLength: 1 })),
     specWorktreePath: Type.Optional(Type.String({ minLength: 1 })),

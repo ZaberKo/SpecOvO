@@ -1288,7 +1288,7 @@ export class ConfigPanelController {
     });
     return buildConfigCard({
       scope: "project",
-      projectId: project.id,
+      projectId: project.name,
       ...(project.name ? { projectName: project.name } : {}),
       globalConfig,
       ...(projectOverrideConfig ? { projectOverrideConfig } : {}),

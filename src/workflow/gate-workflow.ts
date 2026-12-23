@@ -29,10 +29,12 @@ import {
 import {
   BwrapSandbox,
   KeyedAsyncMutex,
+  SPEC_REPO_BRANCH,
   checkPreSyncSpecImmutability,
   getRefSha,
   isGitRepository,
   isVerifiedMaintainer,
+  resolveCodeBaseRef,
   resolveSpecTreeRoot,
   runGit,
   type CodeReconciliationContext,
@@ -373,14 +375,21 @@ export class GateWorkflowEngine {
     if (!project.initialized) {
       throw new WorkflowError(
         'PROJECT_NOT_INITIALIZED',
-        `Project "${project.id}" awaits Maintainer initialization before accepting requests.`,
+        `Project "${project.name}" awaits Maintainer initialization before accepting requests.`,
       );
     }
-    if (this.store.listWorkflowSlugs(project.id).includes(input.slug)) {
+    if (this.store.listWorkflowSlugs(project.name).includes(input.slug)) {
       throw new WorkflowError('INVALID_STAGE', `Task "${input.slug}" already exists.`);
     }
 
-    return this.enqueueTaskJob(project.id, input.slug, 'intake', async () => {
+    return this.enqueueTaskJob(project.name, input.slug, 'intake', async () => {
+      let resolvedBase:
+        | { baseRef: string; baseCommitSha: string; targetBranch?: string }
+        | undefined;
+      if (input.baseRef || (await isGitRepository(project.repoPath))) {
+        resolvedBase = await resolveCodeBaseRef(project.repoPath, input.baseRef);
+      }
+
       const provision = await this.worktreeManager.provisionSpecWorktree({
         project,
         slug: input.slug,
@@ -389,12 +398,15 @@ export class GateWorkflowEngine {
       const nowIso = this.nowFn().toISOString();
       const task = this.store.writeWorkflowState({
         slug: input.slug,
-        projectId: project.id,
+        project: project.name,
         ...(input.title ? { title: input.title } : {}),
         threadId: input.threadId,
         requesterId: input.requesterId,
         ...(input.requesterName ? { requesterName: input.requesterName } : {}),
         stage: 'intake',
+        ...(resolvedBase?.baseRef ? { codeBaseRef: resolvedBase.baseRef } : {}),
+        ...(resolvedBase?.baseCommitSha ? { codeBaseSha: resolvedBase.baseCommitSha } : {}),
+        ...(resolvedBase?.targetBranch ? { codeTargetBranch: resolvedBase.targetBranch } : {}),
         specBranch: provision.branch,
         specWorktreePath: provision.worktreePath,
         revisionRound: 0,
@@ -407,9 +419,9 @@ export class GateWorkflowEngine {
         createdAt: nowIso,
         updatedAt: nowIso,
       });
-      this.registerThreadAnchor(project.id, input.slug, input.rootMessageId);
-      await this.updateProgressCard(project.id, input.slug, { stage: 'intake' });
-      await this.syncTaskOutbound(project.id, input.slug);
+      this.registerThreadAnchor(project.name, input.slug, input.rootMessageId);
+      await this.updateProgressCard(project.name, input.slug, { stage: 'intake' });
+      await this.syncTaskOutbound(project.name, input.slug);
       return task;
     });
   }
@@ -445,7 +457,7 @@ export class GateWorkflowEngine {
 
     const guard = await checkPreSyncSpecImmutability({
       specWorktreePath,
-      baseBranch: project.baseBranch,
+      baseBranch: SPEC_REPO_BRANCH,
       restoreOnViolation: true,
     });
     if (!guard.clean) {
@@ -525,7 +537,7 @@ export class GateWorkflowEngine {
     const round = revision?.round ?? (prevGate2Round > 0 ? prevGate2Round + 1 : 1);
     const guard = await checkPreSyncSpecImmutability({
       specWorktreePath,
-      baseBranch: project.baseBranch,
+      baseBranch: SPEC_REPO_BRANCH,
       restoreOnViolation: true,
     });
     const pkg = await readChangePackage(specWorktreePath, slug);
@@ -633,10 +645,10 @@ export class GateWorkflowEngine {
     checklistMarkdown?: string;
   }): Promise<GateSubmissionResult> {
     const { project, slug, gate, round, reviewInput, verdict } = params;
-    const mirror = this.getMirror(project.id);
+    const mirror = this.getMirror(project.name);
     let screenshotAllowedRootDir: string | undefined;
     if (gate === 'gate_2') {
-      screenshotAllowedRootDir = this.worktreeManager.getTaskArtifactsPath(project.id, slug);
+      screenshotAllowedRootDir = this.worktreeManager.getTaskArtifactsPath(project.name, slug);
       await fs.mkdir(screenshotAllowedRootDir, { recursive: true });
     }
     const published = await mirror.publishReviewDocForGate({
@@ -647,12 +659,12 @@ export class GateWorkflowEngine {
     });
 
     const flagged = verdict.riskTier === 'yellow' ? mapVerdictToFlaggedDecisions(verdict) : [];
-    const sessionId = `${project.id}--${slug}--${gate}--r${round}--${randomUUID().slice(0, 8)}`;
+    const sessionId = `${project.name}--${slug}--${gate}--r${round}--${randomUUID().slice(0, 8)}`;
     const recordKey = gateRecordKey(gate);
     const stage: WorkflowStage = gate === 'gate_1' ? 'plan_review' : 'outcome_review';
     const nowIso = this.nowFn().toISOString();
 
-    this.store.updateWorkflowState(project.id, slug, (current) => ({
+    this.store.updateWorkflowState(project.name, slug, (current) => ({
       ...current,
       stage,
       revisionRound: round,
@@ -671,9 +683,9 @@ export class GateWorkflowEngine {
     }));
 
     const controller = new ApprovalCardsController({
-      client: this.options.getClient(project.id),
+      client: this.options.getClient(project.name),
       approvalSessionId: sessionId,
-      projectId: project.id,
+      projectId: project.name,
       taskSlug: slug,
       gate,
       revisionRound: round,
@@ -685,20 +697,20 @@ export class GateWorkflowEngine {
       ),
       ...(flagged.length > 0 ? { flaggedDecisions: flagged } : {}),
       ...(verdict.blockingReasons.length > 0 ? { blockingFindings: verdict.blockingReasons } : {}),
-      getMaintainers: () => this.listMaintainerRecipients(project.id),
+      getMaintainers: () => this.listMaintainerRecipients(project.name),
       onGateResolved: (resolution) => this.onGateResolved(sessionId, resolution),
       nowIso: () => this.nowFn().toISOString(),
     });
     const session: ApprovalSessionRecord = {
       id: sessionId,
-      projectId: project.id,
+      projectId: project.name,
       slug,
       gate,
       round,
       controller,
     };
     this.approvalSessions.set(sessionId, session);
-    this.activeSessionByGate.set(this.gateKey(project.id, slug, gate), sessionId);
+    this.activeSessionByGate.set(this.gateKey(project.name, slug, gate), sessionId);
 
     const dispatched = await controller.dispatchToMaintainers();
     const dmCardMessageIds: Record<string, string> = {};
@@ -708,7 +720,7 @@ export class GateWorkflowEngine {
       }
     }
     if (Object.keys(dmCardMessageIds).length > 0) {
-      this.store.updateWorkflowState(project.id, slug, (current) => ({
+      this.store.updateWorkflowState(project.name, slug, (current) => ({
         ...current,
         approvalState: {
           ...current.approvalState,
@@ -726,7 +738,7 @@ export class GateWorkflowEngine {
         : verdict.riskTier === 'yellow'
           ? '🟡 Decision / Risk Confirmation Required'
           : '🔴 Blocking Issue';
-    await this.updateProgressCard(project.id, slug, {
+    await this.updateProgressCard(project.name, slug, {
       stage,
       reviewDocUrl: published.url,
       currentAction: `Round ${round} ${gate === 'gate_1' ? 'Spec review' : 'outcome acceptance'} published (${tierLabel})`,
@@ -734,10 +746,10 @@ export class GateWorkflowEngine {
         ? { checklist: parseTasksMarkdownChecklist(params.checklistMarkdown) }
         : {}),
     });
-    await this.syncTaskOutbound(project.id, slug);
+    await this.syncTaskOutbound(project.name, slug);
 
     return {
-      projectId: project.id,
+      projectId: project.name,
       slug,
       gate,
       round,
@@ -878,11 +890,11 @@ export class GateWorkflowEngine {
             ? task.flaggedDecisions.map((id) => ({ id, label: id }))
             : [{ id: 'confirm_review', label: 'Confirm Review Cloud Doc findings before approval' }]
           : [];
-      const newSessionId = `${project.id}--${slug}--${gate}--r${round}--${randomUUID().slice(0, 8)}`;
+      const newSessionId = `${project.name}--${slug}--${gate}--r${round}--${randomUUID().slice(0, 8)}`;
       const controller = new ApprovalCardsController({
-        client: this.options.getClient(project.id),
+        client: this.options.getClient(project.name),
         approvalSessionId: newSessionId,
-        projectId: project.id,
+        projectId: project.name,
         taskSlug: slug,
         gate,
         revisionRound: round,
@@ -892,13 +904,13 @@ export class GateWorkflowEngine {
         l1DecisionHeadlines: task.flaggedDecisions.length > 0 ? [...task.flaggedDecisions] : [task.title ?? slug],
         ...(flagged.length > 0 ? { flaggedDecisions: flagged } : {}),
         ...(riskTier === 'red' ? { blockingFindings: ['Blocking issue recorded for this review round; inspect the Review Cloud Doc before overriding.'] } : {}),
-        getMaintainers: () => this.listMaintainerRecipients(project.id),
+        getMaintainers: () => this.listMaintainerRecipients(project.name),
         onGateResolved: (resolution) => this.onGateResolved(newSessionId, resolution),
         nowIso: () => this.nowFn().toISOString(),
       });
       session = {
         id: newSessionId,
-        projectId: project.id,
+        projectId: project.name,
         slug,
         gate,
         round,
@@ -966,7 +978,7 @@ export class GateWorkflowEngine {
     if (!this.isAuthorizedMaintainer(project, event.operatorId)) {
       throw new WorkflowError(
         'UNAUTHORIZED_MAINTAINER',
-        `Operator "${event.operatorId}" is not a verified Maintainer of "${project.id}".`,
+        `Operator "${event.operatorId}" is not a verified Maintainer of "${project.name}".`,
       );
     }
     let task = this.store.readWorkflowState(event.projectId, event.slug);
@@ -1057,9 +1069,12 @@ export class GateWorkflowEngine {
       task,
       maintainerId: event.operatorId,
     });
-    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.name, task.slug, (current) => ({
       ...current,
       stage: 'coding',
+      codeBaseRef: provision.baseRef,
+      codeBaseSha: provision.baseCommitSha,
+      ...(provision.targetBranch ? { codeTargetBranch: provision.targetBranch } : {}),
       codeBranch: provision.branch,
       codeWorktreePath: provision.worktreePath,
       ...(gate1SpecSha
@@ -1071,22 +1086,22 @@ export class GateWorkflowEngine {
       reworkRound: 0,
       updatedAt: this.nowFn().toISOString(),
     }));
-    await this.updateProgressCard(project.id, task.slug, {
+    await this.updateProgressCard(project.name, task.slug, {
       stage: 'coding',
       currentAction: this.options.orchestrateLifecycleViaBot
         ? `Gate-1 approved by ${event.operatorName}; waking Orchestrator for spec-apply`
         : `Gate-1 approved by ${event.operatorName}; running Coder CLI`,
     });
-    await this.syncTaskOutbound(project.id, task.slug);
+    await this.syncTaskOutbound(project.name, task.slug);
     if (this.options.orchestrateLifecycleViaBot) {
-      const updatedTask = this.store.readWorkflowState(project.id, task.slug);
-      const key = this.taskKey(project.id, task.slug);
+      const updatedTask = this.store.readWorkflowState(project.name, task.slug);
+      const key = this.taskKey(project.name, task.slug);
       this.botVerificationRounds.delete(key);
       this.pendingBotExecutionLaunch.delete(key);
       await this.wakeOrchestratorForSpecApply(project, updatedTask, event.operatorId, {});
       return;
     }
-    this.launchExecution(project.id, task.slug, {});
+    this.launchExecution(project.name, task.slug, {});
   }
 
   private async onGate1ChangesRequested(
@@ -1101,25 +1116,25 @@ export class GateWorkflowEngine {
     const specWorktreePath = this.requireSpecWorktree(task);
     const pkg = await readChangePackage(specWorktreePath, task.slug);
     const comments = await new CloudDocBatchCommentsClient(
-      this.options.getClient(project.id),
+      this.options.getClient(project.name),
     ).fetchAndMapUnresolvedComments(docToken, pkg.canonicalFiles);
     const nextRound = task.revisionRound + 1;
 
     const revisedStage: WorkflowStage = project.initialized ? 'intake' : 'initializing';
-    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.name, task.slug, (current) => ({
       ...current,
       stage: revisedStage,
       updatedAt: this.nowFn().toISOString(),
     }));
-    await this.updateProgressCard(project.id, task.slug, {
+    await this.updateProgressCard(project.name, task.slug, {
       stage: revisedStage,
       currentAction: `Applying ${comments.length} inline review comment(s) for Gate-1 Round ${nextRound}`,
     });
-    await this.syncTaskOutbound(project.id, task.slug);
+    await this.syncTaskOutbound(project.name, task.slug);
 
     const applied = await this.applySpecRevision({
       project,
-      task: this.store.readWorkflowState(project.id, task.slug),
+      task: this.store.readWorkflowState(project.name, task.slug),
       reason: 'gate1_request_changes',
       operatorId: event.operatorId,
       specWorktreePath,
@@ -1131,14 +1146,14 @@ export class GateWorkflowEngine {
     });
 
     await this.resolveCommentThreads(
-      project.id,
+      project.name,
       docToken,
       comments,
       applied.resolutionById,
       `Resolved in Gate-1 Round ${nextRound}: `,
     );
 
-    await this.submitGate1Internal(project.id, task.slug, {
+    await this.submitGate1Internal(project.name, task.slug, {
       round: nextRound,
       deltas: applied.deltas,
       touchedPaths: applied.touchedPaths,
@@ -1155,7 +1170,7 @@ export class GateWorkflowEngine {
     event: GateDecisionEvent,
   ): Promise<void> {
     const nowIso = this.nowFn().toISOString();
-    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.name, task.slug, (current) => ({
       ...current,
       stage: 'merging',
       approvalState: {
@@ -1172,16 +1187,16 @@ export class GateWorkflowEngine {
       },
       updatedAt: nowIso,
     }));
-    await this.updateProgressCard(project.id, task.slug, {
+    await this.updateProgressCard(project.name, task.slug, {
       stage: 'merging',
       currentAction: 'Merging approved baseline spec/ into Spec Repo',
     });
 
-    const specRepoPath = this.worktreeManager.getSpecRepoPath(project.id);
-    const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${project.baseBranch}`);
+    const specRepoPath = this.worktreeManager.getSpecRepoPath(project.name);
+    const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${SPEC_REPO_BRANCH}`);
     const result = await this.merger.mergeAcceptedTask({
       project,
-      task: this.store.readWorkflowState(project.id, task.slug),
+      task: this.store.readWorkflowState(project.name, task.slug),
       maintainerId: event.operatorId,
       requireAllTasksChecked: false,
       cleanupWorktreesOnMerge: true,
@@ -1189,21 +1204,21 @@ export class GateWorkflowEngine {
     });
     if (result.status !== 'merged') {
       await this.markTaskBlocked(
-        project.id,
+        project.name,
         task.slug,
         `Baseline merge paused for Maintainer arbitration: ${(result.contradictions ?? []).map((c) => c.reason).join('; ')}`,
       );
       return;
     }
 
-    this.store.updateProjectConfig(project.id, (current) => ({ ...current, initialized: true }));
-    await this.finalizeMerged(project.id, task.slug, preSpecSha, result);
+    this.store.updateProjectConfig(project.name, (current) => ({ ...current, initialized: true }));
+    await this.finalizeMerged(project.name, task.slug, preSpecSha, result);
     await this.replyToThread(
-      project.id,
+      project.name,
       task.slug,
-      `Baseline Spec approved by ${event.operatorName} and merged into \`${project.baseBranch}\`. Project initialization is complete: Project Members can now mention the bot to submit requests.`,
+      `Baseline Spec approved by ${event.operatorName} and merged into \`${SPEC_REPO_BRANCH}\`. Project initialization is complete: Project Members can now mention the bot to submit requests.`,
     );
-    await this.options.onProjectInitialized?.(project.id);
+    await this.options.onProjectInitialized?.(project.name);
   }
 
   // ---------------------------------------------------------------------------
@@ -1491,7 +1506,7 @@ export class GateWorkflowEngine {
     const specWorktreePath = this.requireSpecWorktree(task);
     const pkg = await readChangePackage(specWorktreePath, task.slug);
     const comments = await new CloudDocBatchCommentsClient(
-      this.options.getClient(project.id),
+      this.options.getClient(project.name),
     ).fetchAndMapUnresolvedComments(docToken, pkg.canonicalFiles);
 
     const feedbackParts = [
@@ -1502,7 +1517,7 @@ export class GateWorkflowEngine {
       feedbackParts.join('\n') || 'Maintainer requested changes on Gate 2 without remarks.';
 
     const nextGate2Round =
-      (this.lastRoundByGate.get(this.gateKey(project.id, task.slug, 'gate_2')) ?? task.revisionRound ?? 1) + 1;
+      (this.lastRoundByGate.get(this.gateKey(project.name, task.slug, 'gate_2')) ?? task.revisionRound ?? 1) + 1;
 
     // Unified incremental Gate-2 rework: Bot updates `changes/<slug>/` first if feedback modifies
     // requirements/rules (leaving `changes/<slug>/` untouched for pure implementation bugs and never
@@ -1520,19 +1535,19 @@ export class GateWorkflowEngine {
       nextRound: nextGate2Round,
     });
 
-    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.name, task.slug, (current) => ({
       ...current,
       stage: 'coding',
       updatedAt: this.nowFn().toISOString(),
     }));
-    await this.updateProgressCard(project.id, task.slug, {
+    await this.updateProgressCard(project.name, task.slug, {
       stage: 'coding',
       currentAction:
         applied.touchedPaths.length > 0
           ? `Updated changes/${task.slug}/ Spec and running incremental Coder + fresh Reviewer rework in existing Code worktree`
           : `Incremental Coder + fresh Reviewer rework for ${Math.max(comments.length, 1)} Gate-2 finding(s)`,
     });
-    await this.syncTaskOutbound(project.id, task.slug);
+    await this.syncTaskOutbound(project.name, task.slug);
     const launchOptions: ExecutionLaunchOptions = {
       bugfixRemark: joinedFeedback,
       gate2Bugfix: {
@@ -1546,12 +1561,12 @@ export class GateWorkflowEngine {
       },
     };
     if (this.options.orchestrateLifecycleViaBot) {
-      const updatedTask = this.store.readWorkflowState(project.id, task.slug);
-      this.pendingBotExecutionLaunch.set(this.taskKey(project.id, task.slug), launchOptions);
+      const updatedTask = this.store.readWorkflowState(project.name, task.slug);
+      this.pendingBotExecutionLaunch.set(this.taskKey(project.name, task.slug), launchOptions);
       await this.wakeOrchestratorForSpecApply(project, updatedTask, event.operatorId, launchOptions);
       return;
     }
-    this.launchExecution(project.id, task.slug, launchOptions);
+    this.launchExecution(project.name, task.slug, launchOptions);
   }
 
   private async ensureTaskHerdrController(
@@ -1561,10 +1576,10 @@ export class GateWorkflowEngine {
     if (!this.options.useHerdrSupervisor) {
       return undefined;
     }
-    const key = this.taskKey(project.id, task.slug);
+    const key = this.taskKey(project.name, task.slug);
     const existing = this.taskHerdrControllers.get(key);
     if (existing) {
-      this.orchestrator.attachTaskHerdrController(project.id, task.threadId, existing);
+      this.orchestrator.attachTaskHerdrController(project.name, task.threadId, existing);
       return existing;
     }
     const controller = new TaskHerdrSessionController({
@@ -1573,13 +1588,13 @@ export class GateWorkflowEngine {
       task,
       codeWorktreePath: this.requireCodeWorktree(task),
       specWorktreePath: this.requireSpecWorktree(task),
-      artifactsDirPath: this.worktreeManager.getTaskArtifactsPath(project.id, task.slug),
+      artifactsDirPath: this.worktreeManager.getTaskArtifactsPath(project.name, task.slug),
       skillsDirPath: this.store.paths.developmentSkillsDir,
       sandboxStage: 'post_gate_1',
     });
     await controller.ensureStarted();
     this.taskHerdrControllers.set(key, controller);
-    this.orchestrator.attachTaskHerdrController(project.id, task.threadId, controller);
+    this.orchestrator.attachTaskHerdrController(project.name, task.threadId, controller);
     return controller;
   }
 
@@ -1647,7 +1662,7 @@ export class GateWorkflowEngine {
   ): Promise<void> {
     const specWorktreePath = this.requireSpecWorktree(task);
     const codeWorktreePath = this.requireCodeWorktree(task);
-    const artifactsDirPath = this.worktreeManager.getTaskArtifactsPath(project.id, task.slug);
+    const artifactsDirPath = this.worktreeManager.getTaskArtifactsPath(project.name, task.slug);
     await fs.mkdir(artifactsDirPath, { recursive: true });
     const herdrController = await this.ensureTaskHerdrController(project, task);
     const approvedSpecSha =
@@ -1694,7 +1709,7 @@ export class GateWorkflowEngine {
     });
 
     if (turn.spawnedAsyncSubagentId) {
-      this.trackAsyncSubagent(project.id, task.threadId, turn.spawnedAsyncSubagentId);
+      this.trackAsyncSubagent(project.name, task.threadId, turn.spawnedAsyncSubagentId);
     }
   }
 
@@ -1783,7 +1798,7 @@ export class GateWorkflowEngine {
 
     const specWorktreePath = this.requireSpecWorktree(task);
     const codeWorktreePath = this.requireCodeWorktree(task);
-    const artifactsDirPath = this.worktreeManager.getTaskArtifactsPath(project.id, slug);
+    const artifactsDirPath = this.worktreeManager.getTaskArtifactsPath(project.name, slug);
     const approvedSpecSha =
       task.latestApprovedSpecCommitSha ?? task.gate1ApprovedSpecCommitSha;
     const herdrController = this.taskHerdrControllers.get(key);
@@ -1824,13 +1839,13 @@ export class GateWorkflowEngine {
     if (turn.spawnedAsyncSubagentId) {
       if (isVerifySubagent && verifyRound >= safetyCeiling) {
         const runaway = this.orchestrator.getActiveBackgroundSubagent(
-          project.id,
+          project.name,
           task.threadId,
           turn.spawnedAsyncSubagentId,
         );
         await runaway?.cancel();
         await this.markTaskBlocked(
-          project.id,
+          project.name,
           slug,
           `Verification escalated to blocked after reaching internal safety ceiling (${safetyCeiling} rounds).`,
         );
@@ -1838,13 +1853,13 @@ export class GateWorkflowEngine {
       }
       const nextStage: WorkflowStage = isVerifySubagent ? 'coding' : 'verifying';
       const nextRound = isVerifySubagent ? verifyRound + 1 : Math.max(verifyRound, 1);
-      this.store.updateWorkflowState(project.id, slug, (current) => ({
+      this.store.updateWorkflowState(project.name, slug, (current) => ({
         ...current,
         stage: nextStage,
         reworkRound: nextRound,
         updatedAt: this.nowFn().toISOString(),
       }));
-      await this.updateProgressCard(project.id, slug, {
+      await this.updateProgressCard(project.name, slug, {
         stage: nextStage,
         currentAction:
           nextStage === 'verifying'
@@ -1852,14 +1867,14 @@ export class GateWorkflowEngine {
             : `Launched Coder rework Subagent (round ${nextRound})`,
         reworkRound: { current: nextRound },
       });
-      await this.syncTaskOutbound(project.id, slug);
-      this.trackAsyncSubagent(project.id, task.threadId, turn.spawnedAsyncSubagentId);
+      await this.syncTaskOutbound(project.name, slug);
+      this.trackAsyncSubagent(project.name, task.threadId, turn.spawnedAsyncSubagentId);
       return;
     }
 
     if (event.status === 'error') {
       await this.markTaskBlocked(
-        project.id,
+        project.name,
         slug,
         `Async Subagent (${event.label ?? 'background'}) failed: ${event.errorMessage ?? outputText}`,
       );
@@ -1881,7 +1896,7 @@ export class GateWorkflowEngine {
 
     if (awaitingHumanClarification) {
       if (turn.replyText.trim().length > 0) {
-        await this.replyToThread(project.id, slug, turn.replyText);
+        await this.replyToThread(project.name, slug, turn.replyText);
       }
       return;
     }
@@ -1891,7 +1906,7 @@ export class GateWorkflowEngine {
       ('mustFix' in replyJsonObj || 'passed' in replyJsonObj || 'scenarioProofs' in replyJsonObj);
 
     if (isVerifySubagent || replyHasReviewerJson) {
-      const effective = this.store.resolveEffectiveConfig(project.id, slug);
+      const effective = this.store.resolveEffectiveConfig(project.name, slug);
       const reportSource = hasStructuredReviewerJson ? event.answerText : turn.replyText;
       const reviewerReport = parseReviewerCliOutput({
         rawOutput: reportSource,
@@ -1907,13 +1922,13 @@ export class GateWorkflowEngine {
         !reviewerReport.passed
       ) {
         if (turn.replyText.trim().length > 0) {
-          await this.replyToThread(project.id, slug, turn.replyText);
+          await this.replyToThread(project.name, slug, turn.replyText);
         }
         const customReason =
           typeof replyJsonObj?.reason === 'string' && replyJsonObj.reason.trim().length > 0
             ? replyJsonObj.reason.trim()
             : `Verification blocked after ${Math.max(verifyRound, 1)} round(s) with ${reviewerReport.mustFix.length} Must Fix remaining`;
-        await this.markTaskBlocked(project.id, slug, customReason);
+        await this.markTaskBlocked(project.name, slug, customReason);
         return;
       }
 
@@ -1921,7 +1936,7 @@ export class GateWorkflowEngine {
       this.pendingBotExecutionLaunch.delete(key);
 
       await this.onExecutionFinished(
-        project.id,
+        project.name,
         slug,
         {
           status: 'ready_for_gate_2',
@@ -1934,13 +1949,13 @@ export class GateWorkflowEngine {
         pendingLaunch,
       );
       if (turn.replyText.trim().length > 0) {
-        await this.replyToThread(project.id, slug, turn.replyText);
+        await this.replyToThread(project.name, slug, turn.replyText);
       }
       return;
     }
 
     await this.markTaskBlocked(
-      project.id,
+      project.name,
       slug,
       `Orchestrator finished coding wakeup without launching spec-verify for "${slug}".`,
     );
@@ -1951,16 +1966,16 @@ export class GateWorkflowEngine {
     task: WorkflowState,
     event: GateDecisionEvent,
   ): Promise<void> {
-    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.name, task.slug, (current) => ({
       ...current,
       stage: 'merging',
       updatedAt: this.nowFn().toISOString(),
     }));
-    await this.updateProgressCard(project.id, task.slug, {
+    await this.updateProgressCard(project.name, task.slug, {
       stage: 'merging',
       currentAction: `Gate-2 accepted by ${event.operatorName}; running serialized Spec-first merge`,
     });
-    await this.syncTaskOutbound(project.id, task.slug);
+    await this.syncTaskOutbound(project.name, task.slug);
     await this.runSpecFirstMerge(project, task.slug, event.operatorId);
   }
 
@@ -1969,7 +1984,7 @@ export class GateWorkflowEngine {
     slug: string,
     maintainerId: string,
   ): Promise<'proceed' | 'paused'> {
-    const task = this.store.readWorkflowState(project.id, slug);
+    const task = this.store.readWorkflowState(project.name, slug);
     if (!task.specWorktreePath || !(await isGitRepository(task.specWorktreePath))) {
       return 'proceed';
     }
@@ -1986,7 +2001,7 @@ export class GateWorkflowEngine {
 
     await checkPreSyncSpecImmutability({
       specWorktreePath,
-      baseBranch: project.baseBranch,
+      baseBranch: SPEC_REPO_BRANCH,
       restoreOnViolation: true,
     });
     await commitChangePackage(
@@ -1998,7 +2013,7 @@ export class GateWorkflowEngine {
     const prePullSha = await getRefSha(specWorktreePath, 'HEAD');
     const mergeRes = await runGit(
       specWorktreePath,
-      ['merge', '--no-edit', `refs/heads/${project.baseBranch}`],
+      ['merge', '--no-edit', `refs/heads/${SPEC_REPO_BRANCH}`],
       { allowFailure: true },
     );
     if (mergeRes.exitCode !== 0) {
@@ -2010,9 +2025,9 @@ export class GateWorkflowEngine {
         });
       }
       await this.markTaskBlocked(
-        project.id,
+        project.name,
         slug,
-        `Spec-first merge paused for Maintainer arbitration: Git merge conflict pulling latest Spec "${project.baseBranch}" into Spec worktree.`,
+        `Spec-first merge paused for Maintainer arbitration: Git merge conflict pulling latest Spec "${SPEC_REPO_BRANCH}" into Spec worktree.`,
       );
       return 'paused';
     }
@@ -2029,11 +2044,11 @@ export class GateWorkflowEngine {
 
     const syncPrompt = [
       `[System Event: Maintainer Gate-2 Approved — Execute Semantic \`spec-sync\` for \`${slug}\`]`,
-      `Latest Spec \`${project.baseBranch}\` has been merged into Spec worktree (\`${specWorktreePath}\`), and \`post_gate_2_sync\` write ceiling is now unlocked.`,
+      `Latest Spec \`${SPEC_REPO_BRANCH}\` has been merged into Spec worktree (\`${specWorktreePath}\`), and \`post_gate_2_sync\` write ceiling is now unlocked.`,
       'Read and execute `workflow/spec-sync/SKILL.md`:',
       `1. Compare \`changes/${slug}/\` (\`## Global Updates\` and capability deltas under \`changes/${slug}/specs/**\`) semantically against current living \`OVERVIEW.md\`, \`CONSTITUTION.md\`, and \`specs/**\`.`,
       `2. If a concurrently merged sibling change introduced a genuine business-rule contradiction requiring Project Maintainer arbitration, DO NOT archive \`changes/${slug}/\` — leave it unarchived, explain the conflicting living vs. incoming rules concisely using zero-emoji typography (\`### <Topic>\`, \`1.\` / \`2.\` options, and a \`>\` blockquote recommendation), and include a fenced \`\`\`json { "contradiction": true, "reason": "<one-sentence summary>" } \`\`\` block.`,
-      `3. Otherwise, semantically merge accepted updates in-place into \`OVERVIEW.md\` (updating \`## 3. Capability Map\`), \`CONSTITUTION.md\`, and living \`specs/**\` with zero stale duplicate paragraphs, move \`changes/${slug}\` to \`changes/archive/${suggestedArchiveName}\` via \`git mv\`, commit \`sync(${slug}): merge spec deltas and archive change\`, and reply concisely with zero open questions so SpecOvO verifies post-sync integrity, merges \`${project.baseBranch}\` atomically, and updates the 1:1 Feishu Cloud Docs tree.`,
+      `3. Otherwise, semantically merge accepted updates in-place into \`OVERVIEW.md\` (updating \`## 3. Capability Map\`), \`CONSTITUTION.md\`, and living \`specs/**\` with zero stale duplicate paragraphs, move \`changes/${slug}\` to \`changes/archive/${suggestedArchiveName}\` via \`git mv\`, commit \`sync(${slug}): merge spec deltas and archive change\`, and reply concisely with zero open questions so SpecOvO verifies post-sync integrity, merges \`${SPEC_REPO_BRANCH}\` atomically, and updates the 1:1 Feishu Cloud Docs tree.`,
     ].join('\n\n');
 
     const turn = await this.orchestrator.handleThreadMessage({
@@ -2088,10 +2103,10 @@ export class GateWorkflowEngine {
         );
       }
       if (turn.replyText.trim().length > 0) {
-        await this.replyToThread(project.id, slug, turn.replyText);
+        await this.replyToThread(project.name, slug, turn.replyText);
       }
       await this.markTaskBlocked(
-        project.id,
+        project.name,
         slug,
         `Spec-first merge paused for Maintainer arbitration: ${reason}`,
       );
@@ -2106,7 +2121,7 @@ export class GateWorkflowEngine {
     slug: string,
     maintainerId: string,
   ): Promise<void> {
-    await this.projectMergeMutex.runExclusive(project.id, async () => {
+    await this.projectMergeMutex.runExclusive(project.name, async () => {
       if (this.options.orchestrateLifecycleViaBot || this.options.enableOrchestratorSpecSync) {
         try {
           const syncOutcome = await this.runOrchestratorSemanticSpecSync(
@@ -2118,9 +2133,9 @@ export class GateWorkflowEngine {
             return;
           }
         } catch (error) {
-          this.recordFailure(project.id, slug, 'semantic-spec-sync', error);
+          this.recordFailure(project.name, slug, 'semantic-spec-sync', error);
           await this.markTaskBlocked(
-            project.id,
+            project.name,
             slug,
             `Spec-first semantic sync failed: ${errorMessage(error)}`,
           );
@@ -2128,32 +2143,32 @@ export class GateWorkflowEngine {
         }
       }
 
-      const specRepoPath = this.worktreeManager.getSpecRepoPath(project.id);
-      const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${project.baseBranch}`);
+      const specRepoPath = this.worktreeManager.getSpecRepoPath(project.name);
+      const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${SPEC_REPO_BRANCH}`);
       let result: PairedMergeResult;
       try {
         result = await this.merger.mergeAcceptedTask({
           project,
-          task: this.store.readWorkflowState(project.id, slug),
+          task: this.store.readWorkflowState(project.name, slug),
           maintainerId,
-          reconcileCode: (context) => this.reconcileWithCoderAndReviewer(project.id, slug, context),
+          reconcileCode: (context) => this.reconcileWithCoderAndReviewer(project.name, slug, context),
           cleanupWorktreesOnMerge: true,
           now: this.nowFn(),
         });
       } catch (error) {
-        this.recordFailure(project.id, slug, 'spec-first-merge', error);
-        await this.markTaskBlocked(project.id, slug, `Spec-first merge failed: ${errorMessage(error)}`);
+        this.recordFailure(project.name, slug, 'spec-first-merge', error);
+        await this.markTaskBlocked(project.name, slug, `Spec-first merge failed: ${errorMessage(error)}`);
         return;
       }
       if (result.status !== 'merged') {
         await this.markTaskBlocked(
-          project.id,
+          project.name,
           slug,
           `Spec-first merge paused for Maintainer arbitration: ${(result.contradictions ?? []).map((c) => c.reason).join('; ')}`,
         );
         return;
       }
-      await this.finalizeMerged(project.id, slug, preSpecSha, result);
+      await this.finalizeMerged(project.name, slug, preSpecSha, result);
     });
   }
 
@@ -2170,11 +2185,11 @@ export class GateWorkflowEngine {
     const task = this.store.readWorkflowState(projectId, slug);
     await this.updateProgressCard(projectId, slug, {
       stage: 'merging',
-      currentAction: `Reconciling with advanced ${context.baseBranch} via Coder + fresh Reviewer`,
+      currentAction: `Reconciling with advanced ${context.targetBranch} via Coder + fresh Reviewer`,
     });
     const remark = [
       `Post-advance Spec-first merge reconciliation for change ${slug}.`,
-      `Code baseBranch "${context.baseBranch}" advanced from ${context.previousMergeBaseSha} to ${context.latestBaseSha}.`,
+      `Code target branch "${context.targetBranch}" advanced from ${context.previousMergeBaseSha} to ${context.latestBaseSha}.`,
       context.hasGitConflicts
         ? `Resolve Git conflicts in: ${context.conflictedFiles.join(', ')}.`
         : 'No textual Git conflicts; re-verify every scenario against the merged code.',
@@ -2318,7 +2333,7 @@ export class GateWorkflowEngine {
 
     const guard = await checkPreSyncSpecImmutability({
       specWorktreePath: request.specWorktreePath,
-      baseBranch: request.project.baseBranch,
+      baseBranch: SPEC_REPO_BRANCH,
       restoreOnViolation: true,
     });
     if (!guard.clean) {
@@ -2354,7 +2369,7 @@ export class GateWorkflowEngine {
     }
     const touchedPaths = [...touchedSet].sort();
     if (request.reason === 'gate2_request_changes' && postRevisionHead) {
-      this.store.updateWorkflowState(request.project.id, request.task.slug, (current) => ({
+      this.store.updateWorkflowState(request.project.name, request.task.slug, (current) => ({
         ...current,
         latestApprovedSpecCommitSha: postRevisionHead,
         updatedAt: this.nowFn().toISOString(),
@@ -2576,7 +2591,7 @@ export class GateWorkflowEngine {
       if (task.specWorktreePath && (await isGitRepository(task.specWorktreePath))) {
         await checkPreSyncSpecImmutability({
           specWorktreePath: task.specWorktreePath,
-          baseBranch: project.baseBranch,
+          baseBranch: SPEC_REPO_BRANCH,
           restoreOnViolation: true,
         });
         await commitChangePackage(
@@ -2645,7 +2660,9 @@ export class GateWorkflowEngine {
         project,
         task: {
           slug: request.taskSlug,
-          projectId: request.projectId,
+          project: request.projectId,
+          ...(task.codeTargetBranch ? { codeTargetBranch: task.codeTargetBranch } : {}),
+          ...(task.codeBranch ? { codeBranch: task.codeBranch } : {}),
           specCommitSha: request.specCommitSha,
           ...(request.codeCommitSha ? { codeCommitSha: request.codeCommitSha } : {}),
         },

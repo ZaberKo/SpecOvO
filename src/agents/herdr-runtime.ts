@@ -365,7 +365,7 @@ export class TaskHerdrSessionController {
 
   public constructor(options: TaskHerdrSessionControllerOptions) {
     this.specovoHome = path.resolve(options.specovoHome);
-    this.projectId = assertSafeSegment(options.project.id, 'project.id');
+    this.projectId = assertSafeSegment(options.project.name, 'project.name');
     this.changeSlug = assertSafeSegment(options.task.slug, 'task.slug');
     this.project = options.project;
     this.task = options.task;
@@ -603,19 +603,21 @@ export class TaskHerdrSessionController {
         // Optional when running standalone unit tests without feishu.jsonc.
       }
       const execProject: ExecutionProjectConfig = {
-        id: this.project.id,
+        name: this.project.name,
         repoPath: this.project.repoPath,
-        baseBranch: this.project.baseBranch,
         maintainers: this.project.maintainers,
         ...(this.project.members ? { members: this.project.members } : {}),
         initialized: this.project.initialized,
       };
       const execTask: ExecutionChangeState = {
         slug: this.task.slug,
-        projectId: this.task.projectId,
+        project: this.task.project,
         stage: this.task.stage,
         threadId: this.task.threadId,
         requesterId: this.task.requesterId,
+        ...(this.task.codeBaseRef ? { codeBaseRef: this.task.codeBaseRef } : {}),
+        ...(this.task.codeBaseSha ? { codeBaseSha: this.task.codeBaseSha } : {}),
+        ...(this.task.codeTargetBranch ? { codeTargetBranch: this.task.codeTargetBranch } : {}),
         specWorktreePath: this.specWorktreePath,
         codeWorktreePath: this.codeWorktreePath,
         ...(this.task.riskTier ? { riskTier: this.task.riskTier } : {}),

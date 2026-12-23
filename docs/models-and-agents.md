@@ -1,6 +1,6 @@
 # Models (`workflow`) & Coding Harnesses (`development`) Guide
 
-`~/.specovo/config.jsonc` (global fallback defaults) and `~/.specovo/projects/<id>/config.jsonc` (per-project overrides) share **100% identical `ConfigSchema`** (`schemas/config.schema.json`), split cleanly into two top-level sections:
+`~/.specovo/config.jsonc` (global fallback defaults) and `~/.specovo/projects/<project>/config.jsonc` (per-project overrides) share **100% identical `ConfigSchema`** (`schemas/config.schema.json`), split cleanly into two top-level sections:
 
 1. **`workflow` (`orchestrator` & `subagent`)** — Internal `@earendil-works/pi-durable` + `@earendil-works/pi-ai` conversations driving Feishu threads, `spec-*` lifecycle governance, and `Herdr` supervision.
 2. **`development` (`coder` & `reviewer`)** — External local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) launched interactively inside task-scoped `Herdr` terminal panes bounded by outer Linux `bwrap`.
@@ -125,7 +125,7 @@ Instead of hardcoding brittle CLI flags in TypeScript, SpecOvO merges `developme
 ```text
 1. User Natural-Language Request in Feishu Thread   (highest priority)
 2. Per-Task Override (state/<slug>.jsonc)
-3. Per-Project Override (`~/.specovo/projects/<id>/config.jsonc` via Project Config Card)
+3. Per-Project Override (`~/.specovo/projects/<project>/config.jsonc` via Project Config Card)
 4. Global Default (`~/.specovo/config.jsonc` via Global Config Card in Bot DM)
 ```
 

@@ -9,6 +9,7 @@ import type { Models } from '@earendil-works/pi-ai';
 import type { HarnessSettings, ModelRef } from '@earendil-works/pi-durable';
 import {
   BwrapSandbox,
+  SPEC_REPO_BRANCH,
   getRefSha,
   isGitRepository,
 } from '../execution/index.js';
@@ -471,12 +472,12 @@ function resolveEffectiveRunnerConfig(
       const candidatePath = path.join(
         path.resolve(options.specovoHome),
         'projects',
-        options.projectConfig.id,
+        options.projectConfig.name,
         'config.jsonc',
       );
       if (fsSync.existsSync(candidatePath)) {
         const store = new SpecovoStore({ homeDir: options.specovoHome });
-        projectOverride = store.readProjectOverrideConfig(options.projectConfig.id);
+        projectOverride = store.readProjectOverrideConfig(options.projectConfig.name);
       }
     } catch {
       // Optional when running standalone unit tests without a full SpecovoStore directory.
@@ -579,7 +580,7 @@ export async function startSpecApplySubagent(
   let resolvedSubagentSkillsDir: string | undefined;
   if (options.specovoHome) {
     const resolvedHome = path.resolve(options.specovoHome);
-    const safeProj = assertSafeSegment(options.projectConfig.id, 'projectId');
+    const safeProj = assertSafeSegment(options.projectConfig.name, 'projectId');
     const safeSlug = assertSafeSegment(options.taskState.slug, 'changeSlug');
     const worktreesRoot = path.join(resolvedHome, 'projects', safeProj, 'worktrees');
     if (!resolvedArtifactsDir) {
@@ -681,10 +682,10 @@ export async function startSpecApplySubagent(
         : undefined;
 
     const genericHandle: GenericSubagentHandle = await startGenericSubagent({
-      projectId: options.projectConfig.id,
+      projectId: options.projectConfig.name,
       changeSlug: options.taskState.slug,
       threadId: options.taskState.threadId,
-      baseBranch: options.projectConfig.baseBranch,
+      baseBranch: SPEC_REPO_BRANCH,
       task: kickoffPrompt,
       mode: 'async',
       readOnly: false,
@@ -817,7 +818,7 @@ export async function startSpecApplySubagent(
       currentRound = reworkRound;
     }
     const event: ProgressHeartbeatEvent = {
-      projectId: options.projectConfig.id,
+      projectId: options.projectConfig.name,
       changeSlug: options.taskState.slug,
       threadId: options.taskState.threadId,
       stage,
@@ -855,7 +856,7 @@ export async function startSpecApplySubagent(
       cwd: options.codeWorktreePath,
       stage: sandboxStage,
       callerRole: 'subagent_cli',
-      projectId: options.projectConfig.id,
+      projectId: options.projectConfig.name,
       changeSlug: options.taskState.slug,
       specWorktreePath: options.specWorktreePath,
       codeWorktreePath: options.codeWorktreePath,
@@ -870,8 +871,8 @@ export async function startSpecApplySubagent(
     await assertLockedSpecUnchanged({
       specWorktreePath: options.specWorktreePath,
       changeSlug: options.taskState.slug,
-      projectId: options.projectConfig.id,
-      baseBranch: options.projectConfig.baseBranch,
+      projectId: options.projectConfig.name,
+      baseBranch: SPEC_REPO_BRANCH,
       approvedGate1CommitSha,
       sandboxStage,
       preSyncGuard: execRes.preSyncGuard,
@@ -913,7 +914,7 @@ export async function startSpecApplySubagent(
         ? setInterval(() => {
             if (running && !abortController.signal.aborted) {
               void options.onHeartbeat?.({
-                projectId: options.projectConfig.id,
+                projectId: options.projectConfig.name,
                 changeSlug: options.taskState.slug,
                 threadId: options.taskState.threadId,
                 stage: currentStage,

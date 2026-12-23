@@ -7,8 +7,8 @@
 ![SpecOvO Architecture](docs/assets/architecture.svg)
 
 - **Single global Bot, per-group isolation**: Configure one Feishu Bot in `~/.specovo/feishu.jsonc` (with secrets isolated in `0600` `~/.specovo/.env`); invite it to one group per repository.
-- **100% symmetric configuration + chat overrides**: `~/.specovo/config.jsonc` (global defaults) and `~/.specovo/projects/<id>/config.jsonc` (project overrides) share the exact same `workflow` (`orchestrator`, `subagent`) + `development` (`coder`, `reviewer`) schema, while natural-language requests in Feishu chat override defaults per task.
-- **Zero Target Repo pollution**: All `spec/` history, `.jsonc` state, dual worktrees, and verification proofs stay strictly under `~/.specovo/projects/<id>/`.
+- **100% symmetric configuration + chat overrides**: `~/.specovo/config.jsonc` (global defaults) and `~/.specovo/projects/<project>/config.jsonc` (project overrides) share the exact same `workflow` (`orchestrator`, `subagent`) + `development` (`coder`, `reviewer`) schema, while natural-language requests in Feishu chat override defaults per workflow.
+- **Zero Target Repo pollution**: All `spec/` history, shared `MEMORY.md`, `.jsonc` state, dual worktrees, and verification proofs stay strictly under `~/.specovo/projects/<project>/`.
 
 ---
 
@@ -53,7 +53,7 @@ pnpm specovo login anthropic   # saves OAuth tokens to 0600 ~/.specovo/auth.json
 
 ### 3. Tune Defaults (`~/.specovo/config.jsonc`)
 
-Global `~/.specovo/config.jsonc` and per-project `~/.specovo/projects/<id>/config.jsonc` use the exact same schema (`subagent` inherits unset fields from `orchestrator`; `reviewer` inherits unset fields from `coder` and always runs in a fresh blank session):
+Global `~/.specovo/config.jsonc` and per-project `~/.specovo/projects/<project>/config.jsonc` use the exact same schema (`subagent` inherits unset fields from `orchestrator`; `reviewer` inherits unset fields from `coder` and always runs in a fresh blank session):
 
 ```jsonc
 {
@@ -101,7 +101,7 @@ pnpm specovo start    # auto-runs `specovo setup` if unconfigured; prints a 15-m
   ```
 - **From the Linux CLI (for custom host paths outside `reposDir`)**:
   ```bash
-  pnpm specovo init --project my-app --repo /srv/repos/my-app --base-branch main --chat-id oc_xxxxxxxx --with-config
+  pnpm specovo init --project my-app --repo /srv/repos/my-app --chat-id oc_xxxxxxxx --with-config
   ```
 
 Once registered, a Project **Maintainer** (Feishu Group Owner or Group Admin) mentions `@<bot-name>` in the group to complete first-time Spec initialization (`spec-grill` for an empty repo, or `spec-bootstrap` for an existing codebase).
@@ -114,7 +114,7 @@ Once registered, a Project **Maintainer** (Feishu Group Owner or Group Admin) me
 | --- | --- |
 | `specovo setup` | Interactive global wizard configuring `feishu.jsonc`, `config.jsonc`, and `0600` `~/.specovo/.env` |
 | `specovo login [provider]` | `@earendil-works/pi-ai` OAuth login (`--list`, `--logout`) saving `0600` `~/.specovo/auth.json` |
-| `specovo init` | Register or update `projects/<id>/project.jsonc` (and optional `projects/<id>/config.jsonc` overrides) |
+| `specovo init` | Register or update `projects/<project>/project.jsonc` (and optional `projects/<project>/config.jsonc` overrides) |
 | `specovo doctor` | Validate Node.js, `git`, `bwrap`, `herdr`, `lark-cli`, `.env`/`auth.json` permissions, models, and harnesses |
 | `specovo start` | Start the SpecOvO service daemon (`SIGINT`/`SIGTERM` graceful shutdown & session recovery) |
 | `specovo status` | Offline snapshot of daemon state, global Bot, bound projects, effective roles, and active tasks |

@@ -543,10 +543,8 @@ export async function createWorkflowTestSandbox(options?: {
   );
 
   store.writeProjectConfig({
-    id: projectId,
-    name: 'Export Service',
+    name: projectId,
     repoPath: targetRepoPath,
-    baseBranch,
     chatId: 'oc_export_group',
     maintainers,
     members,

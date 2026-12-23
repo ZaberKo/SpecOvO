@@ -82,10 +82,9 @@ export function formatStatusReport(report: StatusReport): string {
       lines.push(`Project ${s(project.id)}: INVALID — ${s(project.error ?? 'unknown error')}`);
       continue;
     }
-    const name = project.name ? ` (${s(project.name)})` : '';
-    lines.push(`Project ${s(project.id)}${name}`);
+    lines.push(`Project ${s(project.id)}`);
     lines.push(`  initialized: ${project.initialized ? 'yes' : 'no (awaiting Maintainer onboarding mention)'}`);
-    lines.push(`  repo: ${s(project.repoPath ?? '?')} @ ${s(project.baseBranch ?? '?')} (chatId=${s(project.chatId ?? '?')})`);
+    lines.push(`  repo: ${s(project.repoPath ?? '?')} (chatId=${s(project.chatId ?? '?')})`);
     if (project.overrideConfigError) {
       lines.push(`  config.jsonc: INVALID — ${s(project.overrideConfigError)}`);
     } else if (project.defaults) {

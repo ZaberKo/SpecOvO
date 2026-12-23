@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { Models } from '@earendil-works/pi-ai';
 import { withRoleBaseUrlModels } from '../agents/orchestrator.js';
 import { isHostNamespaceSeccompBlocked } from '../execution/bwrap-sandbox.js';
-import { validateBashBinary, validateBranchRefName, validateBwrapBinary } from '../execution/security.js';
+import { validateBashBinary, validateBwrapBinary } from '../execution/security.js';
 import {
   ALL_PLATFORM_SKILLS,
   CODING_HARNESS_REFERENCE_NAMES,
@@ -944,8 +944,8 @@ async function checkProjectRepository(
   project: ProjectConfig,
   out: CheckCollector,
 ): Promise<void> {
-  const id = `repo.${project.id}`;
-  const title = `Target repository (${project.id})`;
+  const id = `repo.${project.name}`;
+  const title = `Target repository (${project.name})`;
   if (!path.isAbsolute(project.repoPath)) {
     out.add({
       id,
@@ -964,18 +964,6 @@ async function checkProjectRepository(
       title,
       status: 'fail',
       message: `repoPath ${project.repoPath} does not exist or is not a directory`,
-    });
-    return;
-  }
-  try {
-    validateBranchRefName(project.baseBranch);
-  } catch (error) {
-    out.add({
-      id,
-      category: 'config',
-      title,
-      status: 'fail',
-      message: `Invalid baseBranch "${project.baseBranch}": ${describeError(error)}`,
     });
     return;
   }
@@ -1000,65 +988,30 @@ async function checkProjectRepository(
     });
     return;
   }
-  const branch = await probe.runCommand(gitPath, [
+  const headBranch = await probe.runCommand(gitPath, [
     '-C',
     project.repoPath,
-    'rev-parse',
-    '--verify',
-    '--quiet',
-    `refs/heads/${project.baseBranch}`,
-  ]);
-  if (branch.exitCode === 0) {
-    out.add({
-      id,
-      category: 'config',
-      title,
-      status: 'pass',
-      message: `${project.repoPath} has baseBranch "${project.baseBranch}"`,
-      details: { repoPath: project.repoPath, baseBranch: project.baseBranch },
-    });
-    return;
-  }
-
-  // Greenfield empty Git repositories (`git init --initial-branch=<baseBranch>` with zero commits)
-  // have an unborn HEAD pointing to `refs/heads/<baseBranch>`.
-  const headCommit = await probe.runCommand(gitPath, [
-    '-C',
-    project.repoPath,
-    'rev-parse',
-    '--verify',
-    '--quiet',
+    'symbolic-ref',
+    '--short',
+    '-q',
     'HEAD',
   ]);
-  if (headCommit.exitCode !== 0) {
-    const unbornBranch = await probe.runCommand(gitPath, [
-      '-C',
-      project.repoPath,
-      'symbolic-ref',
-      '--short',
-      '-q',
-      'HEAD',
-    ]);
-    if (unbornBranch.exitCode === 0 && unbornBranch.stdout.trim() === project.baseBranch) {
-      out.add({
-        id,
-        category: 'config',
-        title,
-        status: 'pass',
-        message: `${project.repoPath} is an empty greenfield Git repository on unborn baseBranch "${project.baseBranch}"`,
-        details: { repoPath: project.repoPath, baseBranch: project.baseBranch, unbornHead: true },
-      });
-      return;
-    }
-  }
-
+  const branchNote =
+    headBranch.exitCode === 0 && headBranch.stdout.trim()
+      ? ` (current branch: ${headBranch.stdout.trim()})`
+      : '';
   out.add({
     id,
     category: 'config',
     title,
-    status: 'fail',
-    message: `Configured baseBranch "${project.baseBranch}" does not exist in ${project.repoPath}`,
-    details: { repoPath: project.repoPath, baseBranch: project.baseBranch },
+    status: 'pass',
+    message: `${project.repoPath} is a valid Git working tree${branchNote}`,
+    details: {
+      repoPath: project.repoPath,
+      ...(headBranch.exitCode === 0 && headBranch.stdout.trim()
+        ? { currentBranch: headBranch.stdout.trim() }
+        : {}),
+    },
   });
 }
 
@@ -1070,7 +1023,7 @@ function checkProjectTasks(
   referencedHarnesses: Map<CodingHarness, Set<string>>,
   out: CheckCollector,
 ): void {
-  const stateDir = store.paths.stateDir(project.id);
+  const stateDir = store.paths.stateDir(project.name);
   const files = fs.existsSync(stateDir)
     ? fs
         .readdirSync(stateDir, { withFileTypes: true })
@@ -1091,15 +1044,15 @@ function checkProjectTasks(
       continue;
     }
     try {
-      const task = store.readWorkflowState(project.id, slug);
+      const task = store.readWorkflowState(project.name, slug);
       if (globalConfig) {
         const effective = resolveEffectiveConfigFromLayers({
           globalConfig,
           projectOverrideConfig,
           taskState: task,
         });
-        addHarnessReference(referencedHarnesses, effective.development.coder.harness, `task:${project.id}/${slug}:coder`);
-        addHarnessReference(referencedHarnesses, effective.development.reviewer.harness, `task:${project.id}/${slug}:reviewer`);
+        addHarnessReference(referencedHarnesses, effective.development.coder.harness, `task:${project.name}/${slug}:coder`);
+        addHarnessReference(referencedHarnesses, effective.development.reviewer.harness, `task:${project.name}/${slug}:reviewer`);
       }
       valid += 1;
     } catch (error) {
@@ -1107,9 +1060,9 @@ function checkProjectTasks(
     }
   }
   out.add({
-    id: `config.tasks.${project.id}`,
+    id: `config.tasks.${project.name}`,
     category: 'config',
-    title: `state/*.jsonc (Tier 3, ${project.id})`,
+    title: `state/*.jsonc (Tier 3, ${project.name})`,
     status: invalid.length === 0 ? 'pass' : 'fail',
     message:
       invalid.length === 0
@@ -1195,10 +1148,10 @@ async function checkProjects(
 
     let projectOverride: Config | undefined;
     let projectEffective: ResolvedEffectiveConfig | undefined;
-    const hasOverrideFile = store.hasProjectOverrideConfig(project.id);
+    const hasOverrideFile = store.hasProjectOverrideConfig(project.name);
     if (hasOverrideFile) {
       try {
-        projectOverride = store.readProjectOverrideConfig(project.id);
+        projectOverride = store.readProjectOverrideConfig(project.name);
         if (globalConfig) {
           projectEffective = resolveEffectiveConfigFromLayers({
             globalConfig,
@@ -1206,9 +1159,9 @@ async function checkProjects(
           });
         }
         out.add({
-          id: `config.project_override.${project.id}`,
+          id: `config.project_override.${project.name}`,
           category: 'config',
-          title: `projects/${project.id}/config.jsonc`,
+          title: `projects/${project.name}/config.jsonc`,
           status: 'pass',
           message: projectEffective
             ? `Valid overrides (orchestrator ${projectEffective.workflow.orchestrator.provider}/${projectEffective.workflow.orchestrator.model}, subagent ${projectEffective.workflow.subagent.provider}/${projectEffective.workflow.subagent.model}, coder ${projectEffective.development.coder.harness}, reviewer ${projectEffective.development.reviewer.harness})`
@@ -1216,12 +1169,12 @@ async function checkProjects(
         });
       } catch (error) {
         out.add({
-          id: `config.project_override.${project.id}`,
+          id: `config.project_override.${project.name}`,
           category: 'config',
-          title: `projects/${project.id}/config.jsonc`,
+          title: `projects/${project.name}/config.jsonc`,
           status: 'fail',
           message: describeError(error),
-          hint: `Fix projects/${project.id}/config.jsonc against schemas/config.schema.json.`,
+          hint: `Fix projects/${project.name}/config.jsonc against schemas/config.schema.json.`,
         });
       }
     } else if (globalConfig) {
@@ -1229,9 +1182,9 @@ async function checkProjects(
     }
 
     out.add({
-      id: `config.project.${project.id}`,
+      id: `config.project.${project.name}`,
       category: 'config',
-      title: `project.jsonc (${project.id})`,
+      title: `project.jsonc (${project.name})`,
       status: 'pass',
       message: projectEffective
         ? `Valid (initialized: ${project.initialized}, chatId: ${project.chatId}, coder: ${projectEffective.development.coder.harness}, reviewer: ${projectEffective.development.reviewer.harness})`
@@ -1243,20 +1196,20 @@ async function checkProjects(
       addHarnessReference(
         referencedHarnesses,
         projectEffective.development.coder.harness,
-        `project:${project.id}:coder`,
+        `project:${project.name}:coder`,
       );
       addHarnessReference(
         referencedHarnesses,
         projectEffective.development.reviewer.harness,
-        `project:${project.id}:reviewer`,
+        `project:${project.name}:reviewer`,
       );
 
       if (models && projectOverride?.workflow?.orchestrator) {
         await checkWorkflowRoleModelAndSecret({
           models,
-          roleLabel: `Project "${project.id}" Orchestrator`,
-          modelCheckId: `config.orchestrator.model.${project.id}`,
-          secretCheckId: `secrets.orchestrator.${project.id}`,
+          roleLabel: `Project "${project.name}" Orchestrator`,
+          modelCheckId: `config.orchestrator.model.${project.name}`,
+          secretCheckId: `secrets.orchestrator.${project.name}`,
           roleConfig: projectEffective.workflow.orchestrator,
           effectiveEnv,
           out,
@@ -1265,9 +1218,9 @@ async function checkProjects(
       if (models && (projectOverride?.workflow?.subagent || projectOverride?.workflow?.orchestrator)) {
         await checkWorkflowRoleModelAndSecret({
           models,
-          roleLabel: `Project "${project.id}" Subagent`,
-          modelCheckId: `config.subagent.model.${project.id}`,
-          secretCheckId: `secrets.subagent.${project.id}`,
+          roleLabel: `Project "${project.name}" Subagent`,
+          modelCheckId: `config.subagent.model.${project.name}`,
+          secretCheckId: `secrets.subagent.${project.name}`,
           roleConfig: projectEffective.workflow.subagent,
           effectiveEnv,
           out,
@@ -1286,10 +1239,10 @@ async function checkProjects(
       const a = validProjects[i]!;
       const b = validProjects[j]!;
       if (pathsOverlap(a.repoPath, b.repoPath)) {
-        conflicts.push(`repoPath of "${a.id}" and "${b.id}" overlap`);
+        conflicts.push(`repoPath of "${a.name}" and "${b.name}" overlap`);
       }
       if (a.chatId === b.chatId) {
-        conflicts.push(`"${a.id}" and "${b.id}" share Feishu chatId ${a.chatId}`);
+        conflicts.push(`"${a.name}" and "${b.name}" share Feishu chatId ${a.chatId}`);
       }
     }
   }

@@ -323,7 +323,7 @@ export function createSpecovoWorkflowRuntime(
     const lazyIntake = options.lazyChangeIntake ?? Boolean(options.botControl);
     const botTurnEnv = options.botControl?.buildOrchestratorTurnEnv({
       scope: 'bound_group',
-      projectId: project.id,
+      projectId: project.name,
       chatId: turn.chatId,
       threadId: turn.threadId,
       rootMessageId: turn.rootMessageId,
@@ -331,12 +331,12 @@ export function createSpecovoWorkflowRuntime(
       senderId: turn.senderId,
     });
 
-    let task = findActiveChangeByThread(options.store.listWorkflows(project.id), turn.threadId);
+    let task = findActiveChangeByThread(options.store.listWorkflows(project.name), turn.threadId);
     if (!task && !lazyIntake) {
-      const existingSlugs = new Set(options.store.listWorkflowSlugs(project.id));
+      const existingSlugs = new Set(options.store.listWorkflowSlugs(project.name));
       const slug = deriveTaskSlugFromPrompt(turn.text, turn.threadId, existingSlugs);
       task = await gate.startWorkflowIntake({
-        projectId: project.id,
+        projectId: project.name,
         slug,
         threadId: turn.threadId,
         rootMessageId: turn.rootMessageId,
@@ -345,7 +345,7 @@ export function createSpecovoWorkflowRuntime(
         title: turn.text.slice(0, 100),
       });
     } else if (task) {
-      gate.registerThreadAnchor(project.id, task.slug, turn.rootMessageId);
+      gate.registerThreadAnchor(project.name, task.slug, turn.rootMessageId);
     }
 
     const wasBlockedBeforeTurn = task?.stage === 'blocked';
@@ -363,9 +363,9 @@ export function createSpecovoWorkflowRuntime(
         : turn.text;
 
     const result = await streamOrchestratorTurnInThread({
-      client: options.getClient(project.id),
+      client: options.getClient(project.name),
       replyToMessageId: turn.messageId,
-      projectId: project.id,
+      projectId: project.name,
       canonicalThreadId: turn.threadId,
       initialStatus: wasBlockedBeforeTurn
         ? 'Processing recovery guidance...'
@@ -402,7 +402,7 @@ export function createSpecovoWorkflowRuntime(
 
     // Re-check whether `specovo-bot start <workflow-slug>` promoted this thread during the turn.
     if (!task) {
-      task = findActiveChangeByThread(options.store.listWorkflows(project.id), turn.threadId);
+      task = findActiveChangeByThread(options.store.listWorkflows(project.name), turn.threadId);
     }
     if (!task) {
       // Casual Q&A, greeting, or config/dashboard card request — zero change state or worktree created!
@@ -410,17 +410,17 @@ export function createSpecovoWorkflowRuntime(
     }
 
     if (result.steeredSubagent) {
-      const progress = gate.getProgressCard(project.id, task.slug);
+      const progress = gate.getProgressCard(project.name, task.slug);
       await progress?.updateProgress({
         currentAction:
           'Live steer delivered; Coder applying incremental updates in existing Code worktree',
       });
-      await gate.refreshProjectDashboard(project.id);
+      await gate.refreshProjectDashboard(project.name);
       return;
     }
 
     if (wasBlockedBeforeTurn) {
-      await gate.tryContextualThreadRetry(project.id, task.slug, turn.senderId, turn.text);
+      await gate.tryContextualThreadRetry(project.name, task.slug, turn.senderId, turn.text);
       return;
     }
 
@@ -430,9 +430,9 @@ export function createSpecovoWorkflowRuntime(
     if (
       result.interviewQuestionCount === 0 &&
       !result.spawnedAsyncSubagentId &&
-      !orchestrator.getActiveBackgroundSubagent(project.id, turn.threadId)
+      !orchestrator.getActiveBackgroundSubagent(project.name, turn.threadId)
     ) {
-      const latestTask = options.store.readWorkflowState(project.id, task.slug);
+      const latestTask = options.store.readWorkflowState(project.name, task.slug);
       if (
         latestTask.specWorktreePath &&
         latestTask.stage === 'intake'
@@ -450,7 +450,7 @@ export function createSpecovoWorkflowRuntime(
           proposalDigestAfter !== undefined &&
           (proposalDigestAfter !== proposalDigestBefore || !readinessBefore?.ready)
         ) {
-          await gate.submitGate1ForReview(project.id, latestTask.slug);
+          await gate.submitGate1ForReview(project.name, latestTask.slug);
         }
       }
     }

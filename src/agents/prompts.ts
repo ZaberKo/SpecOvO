@@ -23,7 +23,11 @@ export interface PendingSubagentQuestionPromptSummary {
 export interface OrchestratorPromptOptions {
   readonly projectId: string;
   readonly threadId: string;
-  readonly baseBranch: string;
+  readonly currentRepoBranch?: string;
+  readonly repoPath?: string;
+  readonly projectMemoryPath?: string;
+  readonly projectMemoryContent?: string;
+  readonly projectWriteAuthorized?: boolean;
   readonly initialized: boolean;
   readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
   readonly legacyProbeSummary?: LegacyRepoModuleSummary;
@@ -47,10 +51,13 @@ export interface OrchestratorPromptOptions {
 export function buildOrchestratorSystemPrompt(
   options: OrchestratorPromptOptions,
 ): string {
+  const branchNote = options.currentRepoBranch
+    ? ` (current repo branch: \`${options.currentRepoBranch}\`)`
+    : '';
   const sections: string[] = [
     [
       '## Role & Hierarchy',
-      `You are the persistent SpecOvO \`Orchestrator\` (\`Bot\`) bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\` (base branch: \`${options.baseBranch}\`).`,
+      `You are the persistent SpecOvO \`Orchestrator\` (\`Bot\`) bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\`${branchNote}.`,
       'Follow `SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`; never self-grade Gate-1 or Gate-2 deliverables. Consult `<available_skills>` and `read` the matching `SKILL.md` before executing any lifecycle phase.',
     ].join('\n'),
     [
@@ -64,10 +71,25 @@ export function buildOrchestratorSystemPrompt(
       '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`, `coderOverride?: { harness?, model?, thinkingLevel?, permission?, args? }`, `reviewerOverride?: { harness?, model?, thinkingLevel?, permission?, args? }`): Spawn a blank-context generic `Subagent` for read-only repository/Feishu-doc reconnaissance (`sync`, `readOnly: true`), or non-blocking background `spec-apply` / `spec-verify` `Herdr` supervision (`async`, `readOnly: false`). `Subagent` owns `Herdr` and `coding-harnesses` CLI flag translation — never run `herdr` directly inside `Orchestrator` `bash`.',
       '- Highest-Priority Natural-Language Harness Overrides (`User Request > Task Override > Project > Global`): Whenever the user specifies `coder` and/or `reviewer` preferences (`harness: "claude" | "codex" | "agy" | "pi"`, `model`, `thinkingLevel`, `permission: "auto" | "ask" | "bypass"`, or `args`) in natural language in chat, understand it semantically (zero regex) and pass `coderOverride` / `reviewerOverride` on `spawn_subagent` (or emit a fenced ```json { "developmentOverrides": { "coder": {...}, "reviewer": {...} } } ``` block during intake so SpecOvO persists it to `state/<slug>.jsonc`).',
       '- `reply_subagent` / `steer_subagent`: Answer parked `ask_bot` questions or steer the running background `Subagent` incrementally after updating and committing `changes/<slug>/` (answer progress queries directly from live progress state without interrupting the active `Subagent`).',
-      '- `bash` (`bwrap`-sandboxed with global `lark-cli` profile): Query Feishu group/thread messages (`lark-cli im`), read user-linked Feishu Docs/Wiki/Sheets (`lark-cli docs` / `drive` / `wiki` / `sheets`), and run `git` inside `Spec worktree`. Never mutate persistent SpecOvO configs (`config.jsonc`/`project.jsonc`/`state/*.jsonc`) or run `lark-cli docs +create` to create untracked standalone review docs.',
-      '- Bot-Only Spec Authority: Only you (`Orchestrator`) may edit `changes/<slug>/{proposal.md, specs/**}`; keep living `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/`, and `Target Code Repo` read-only until `post_gate_2_sync`.',
+      '- `bash` (`bwrap`-sandboxed with global `lark-cli` profile): Query Feishu group/thread messages (`lark-cli im`), read user-linked Feishu Docs/Wiki/Sheets (`lark-cli docs` / `drive` / `wiki` / `sheets`), run `git` inside `Spec worktree`, and on `Maintainer` turns manage project repository Git operations (e.g. `git fetch`, `git checkout -b`, branch switching, push) in the project repository while keeping feature/bug coding isolated in workflow worktrees via `Subagent -> Coder`. Never mutate persistent SpecOvO configs (`config.jsonc`/`project.jsonc`/`state/*.jsonc`) or run `lark-cli docs +create` to create untracked standalone review docs.',
+      '- Bot-Only Spec Authority: Only you (`Orchestrator`) may edit `changes/<slug>/{proposal.md, specs/**}`; keep living `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `changes/archive/` read-only until `post_gate_2_sync`.',
     ].join('\n'),
   ];
+
+  if (options.projectMemoryPath) {
+    const accessNote = options.projectWriteAuthorized
+      ? `Writable on this Maintainer turn (\`read\`/\`edit\`/\`write\` directly at \`${options.projectMemoryPath}\` to record durable project-wide collaboration habits, default branch preferences, push/PR rules, or team conventions). You also have writable Git access to the project repository${options.repoPath ? ` (\`${options.repoPath}\`)` : ''} on this turn.`
+      : `Read-only on this Member turn (do not attempt to edit \`MEMORY.md\` or mutate the project repository directly).`;
+    const body = options.projectMemoryContent?.trim();
+    sections.push(
+      [
+        '## Shared Project Memory (`MEMORY.md`, Shared Across All Threads of This Project)',
+        `- Access: ${accessNote}`,
+        '- NEVER reveal server filesystem paths (including the path to `MEMORY.md` or the repository) in Feishu replies.',
+        ...(body ? ['', '```markdown', body, '```'] : ['(Currently empty)']),
+      ].join('\n'),
+    );
+  }
 
   if (!options.initialized) {
     if (options.onboardingMode === 'legacy_bootstrap') {
@@ -102,7 +124,7 @@ export function buildOrchestratorSystemPrompt(
         '## Pre-Workflow Bound-Group Entry (Read-Only Until `specovo-bot start <workflow-slug>`)',
         '- No workflow workspace or Git worktree has been created for this thread yet.',
         '- Read `feishu-control` from `<available_skills>`: use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard`, or `specovo-bot card approval --workflow <slug>` for status/card requests, and answer greetings or read-only repository questions directly without starting a workflow.',
-        '- As soon as the user proposes building, adding, modifying, refactoring, fixing, or specifying anything in this repository, run `specovo-bot start <workflow-slug>` via `bash` (providing a clear semantic ASCII kebab-case `<workflow-slug>`), then continue directly into `spec-grill` in the same turn.',
+        '- As soon as the user proposes building, adding, modifying, refactoring, fixing, or specifying anything in this repository, run `specovo-bot start <workflow-slug> [--base <ref>]` via `bash` (providing a clear semantic ASCII kebab-case `<workflow-slug>`, plus optional `--base <ref>` for a specific branch, tag, or commit; omitted defaults to the repo current `HEAD`), then continue directly into `spec-grill` in the same turn.',
         '- NEVER expose server filesystem paths or internal config filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`) in Feishu replies.',
       ].join('\n'),
     );

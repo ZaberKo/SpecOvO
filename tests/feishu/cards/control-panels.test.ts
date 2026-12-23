@@ -326,10 +326,8 @@ function makeSeededStore(prefix: string) {
   );
   store.upsertDotEnv({ FEISHU_APP_SECRET: "panel-test-secret" });
   store.writeProjectConfig({
-    id: "demo-app",
-    name: "Demo App",
+    name: "demo-app",
     repoPath: repoDir,
-    baseBranch: "main",
     chatId: "oc_demo_chat",
     maintainers: ["ou_maint_a", "ou_maint_b"],
     members: ["ou_member_1", "ou_member_2"],
@@ -342,7 +340,7 @@ function makeSeededStore(prefix: string) {
 function makeTask(overrides: Partial<WorkflowState> & { slug: string }): WorkflowState {
   const now = overrides.updatedAt ?? "2026-12-23T03:00:00.000Z";
   return {
-    projectId: "demo-app",
+    project: "demo-app",
     threadId: `omt_${overrides.slug}`,
     requesterId: "ou_member_1",
     requesterName: "Member One",
@@ -1225,7 +1223,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           (m) =>
             m.receiveId === "ou_member_1" &&
             m.cardId &&
-            JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Config · Demo App"),
+            JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Config · demo-app"),
         ),
       ).toBe(true);
       expect(
@@ -1233,7 +1231,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           (m) =>
             m.receiveId === "ou_member_1" &&
             m.cardId &&
-            JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · Demo App"),
+            JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · demo-app"),
         ),
       ).toBe(true);
 
@@ -1279,7 +1277,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       expect(dmOpenCfgSent?.receiveIdType).toBe("open_id");
       expect(dmOpenCfgSent?.receiveId).toBe("ou_member_1");
       expect(JSON.stringify(mock.createdCards.get(dmOpenCfgSent?.cardId ?? ""))).toContain(
-        "Project Config · Demo App",
+        "Project Config · demo-app",
       );
 
       // 3b. Live `bwrap` isolation proof in DM: an unprivileged outsider attempting to read `.env`
@@ -1384,9 +1382,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       });
       expect(countGlobalConfigCardsSent()).toBe(globalConfigCardsBeforeMember + 1);
 
-      // 4. Natural-language unbound-group project initialization via real `specovo-bot init demo-nl --branch dev`
-      //    (even when `managedReposDir/demo-nl` starts as an existing `main`-branch git repo!) creates & checks out
-      //    `dev`, completes Card #1 cleanly, and then runs Day-0 onboarding sequentially without any branch mismatch!
+      // 4. Natural-language unbound-group project initialization via real `specovo-bot init demo-nl`:
+      //    Passing obsolete `--branch dev` fails cleanly; pure `specovo-bot init demo-nl` binds without
+      //    silently switching branches, provisions shared `MEMORY.md`, completes Card #1 cleanly,
+      //    and then runs Day-0 onboarding sequentially!
       const preSeededRepoDir = path.join(managedReposDir, "demo-nl");
       fs.mkdirSync(preSeededRepoDir, { recursive: true });
       await execFileAsync("git", ["-C", preSeededRepoDir, "init", "-b", "main"]);
@@ -1398,11 +1397,14 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
 
       faux.setResponses([
         fauxAssistantMessage(
-          [fauxToolCall("bash", { command: "specovo-bot init demo-nl --branch dev" })],
+          [
+            fauxToolCall("bash", { command: "specovo-bot init demo-nl --branch dev" }),
+            fauxToolCall("bash", { command: "specovo-bot init demo-nl" }),
+          ],
           { stopReason: "toolUse" },
         ),
         // Unbound turn wrap-up completes Card #1 cleanly first
-        fauxAssistantMessage("项目 demo-nl 已初始化并切换到 dev 分支，下方开启 Day-0 需求访谈。"),
+        fauxAssistantMessage("项目 demo-nl 已初始化，下方开启 Day-0 需求访谈。"),
         // Sequential Day-0 onboarding orchestrator turn triggered immediately after Card #1 completes
         fauxAssistantMessage("已初始化 demo-nl，我们先对齐一下项目的核心目标吧。"),
       ]);
@@ -1414,12 +1416,12 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_unbound_nl_group",
           chat_type: "group",
           message_type: "text",
-          content: JSON.stringify({ text: "@_user_1 帮我把 demo-nl 切到新分支 dev 初始化" }),
+          content: JSON.stringify({ text: "@_user_1 帮我初始化 demo-nl" }),
           mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
         },
       });
       const sanitizedStep = sanitizeFeishuErrorMessage(
-        "Running: specovo-bot init evoclass-viewer --repo https://github.com/ZaberKo/evoclass_viewer --branch dev (/home/zaber/.specovo/config.jsonc)",
+        "Running: specovo-bot init evoclass-viewer --repo https://github.com/ZaberKo/evoclass_viewer (/home/zaber/.specovo/config.jsonc)",
       );
       expect(sanitizedStep).toContain("https://github.com/ZaberKo/evoclass_viewer");
       expect(sanitizedStep).not.toContain("/home/zaber");
@@ -1427,11 +1429,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
 
       expect(unboundOutcome.kind).toBe("routed_unbound_group");
       expect(store.readProjectConfig("demo-nl")).toMatchObject({
-        id: "demo-nl",
-        baseBranch: "dev",
+        name: "demo-nl",
         chatId: "oc_unbound_nl_group",
         repoPath: preSeededRepoDir,
       });
+      expect(fs.existsSync(store.paths.projectMemoryPath("demo-nl"))).toBe(true);
       const { stdout: actualHeadBranch } = await execFileAsync("git", [
         "-C",
         preSeededRepoDir,
@@ -1439,7 +1441,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         "--short",
         "HEAD",
       ]);
-      expect(actualHeadBranch.trim()).toBe("dev");
+      // Pure init never silently mutates the repository's branch!
+      expect(actualHeadBranch.trim()).toBe("main");
       const unboundStreamingReplies = mock.repliedMessages.filter(
         (m) => m.replyToMessageId === "om_unbound_nl_1" && m.msgType === "interactive" && m.cardId,
       );
@@ -1490,7 +1493,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       const cfgReply = mock.repliedMessages.find(
         (m) =>
           m.cardId &&
-          JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Config · Demo App"),
+          JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Config · demo-app"),
       );
       expect(cfgReply).toBeTruthy();
 
@@ -1515,22 +1518,25 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       const boardReply = mock.repliedMessages.find(
         (m) =>
           m.cardId &&
-          JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · Demo App"),
+          JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · demo-app"),
       );
       expect(boardReply).toBeTruthy();
 
       // Still ZERO workflow states created for greetings, config, or dashboard!
       expect(store.listWorkflowSlugs("demo-app")).toEqual([]);
 
-      // 6. Lazy workflow startup requires a semantic `<workflow-slug>` (`specovo-bot start` without slug fails;
-      //    `specovo-bot start add-calculator` succeeds and provisions state + Spec worktree in the same turn;
+      // 6. Lazy workflow startup requires a semantic `<workflow-slug>` and supports optional `--base <ref>`:
+      //    `specovo-bot start` without slug fails;
+      //    `specovo-bot start add-calculator --base dev` succeeds on a non-default branch `dev` and records `codeBaseRef`/`codeTargetBranch`;
       //    a second `specovo-bot start second-workflow` in the SAME thread fails closed without creating a duplicate workflow/worktree;
-      //    and `specovo-bot status --workflow add-calculator` returns enriched workflow details!)
+      //    and `specovo-bot status --workflow add-calculator` returns enriched workflow details!
+      const { execFileSync } = await import("node:child_process");
+      execFileSync("git", ["-C", repoDir, "branch", "dev"]);
       faux.setResponses([
         fauxAssistantMessage(
           [
             fauxToolCall("bash", { command: "specovo-bot start" }),
-            fauxToolCall("bash", { command: "specovo-bot start add-calculator" }),
+            fauxToolCall("bash", { command: "specovo-bot start add-calculator --base dev" }),
           ],
           { stopReason: "toolUse" },
         ),
@@ -1551,13 +1557,15 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_demo_chat",
           chat_type: "group",
           message_type: "text",
-          content: JSON.stringify({ text: "@_user_1 帮我新增一个计算器模块" }),
+          content: JSON.stringify({ text: "@_user_1 帮我基于 dev 分支新增一个计算器模块" }),
           mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
         },
       });
       expect(store.listWorkflowSlugs("demo-app")).toEqual(["add-calculator"]);
       const startedWorkflow = store.readWorkflowState("demo-app", "add-calculator");
       expect(startedWorkflow.slug).toBe("add-calculator");
+      expect(startedWorkflow.codeBaseRef).toBe("dev");
+      expect(startedWorkflow.codeTargetBranch).toBe("dev");
       expect(startedWorkflow.specWorktreePath).toBeTruthy();
       expect(fs.existsSync(startedWorkflow.specWorktreePath!)).toBe(true);
     } finally {

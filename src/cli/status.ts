@@ -64,7 +64,6 @@ export interface ProjectStatus {
   readonly name?: string;
   readonly initialized?: boolean;
   readonly repoPath?: string;
-  readonly baseBranch?: string;
   readonly chatId?: string;
   readonly hasOverrideConfig?: boolean;
   readonly overrideConfigError?: string;
@@ -286,12 +285,11 @@ function collectProjectStatus(
   }
 
   return {
-    id: project.id,
+    id: project.name,
     valid: true,
-    ...(project.name !== undefined ? { name: project.name } : {}),
+    name: project.name,
     initialized: project.initialized,
     repoPath: project.repoPath,
-    baseBranch: project.baseBranch,
     chatId: project.chatId,
     hasOverrideConfig,
     ...(overrideConfigError !== undefined ? { overrideConfigError } : {}),

@@ -361,10 +361,8 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
 
       // Both pre-registered projects start uninitialized (`initialized: false`) with decoupled `project.jsonc`.
       store.writeProjectConfig({
-        id: 'greenfield-flags',
-        name: 'Greenfield Feature Flags',
+        name: 'greenfield-flags',
         repoPath: flagsRepoPath,
-        baseBranch: 'develop',
         chatId: 'oc_flags_group',
         maintainers: [],
         members: [],
@@ -372,10 +370,8 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
       });
 
       store.writeProjectConfig({
-        id: 'legacy-export',
-        name: 'Legacy Export Service',
+        name: 'legacy-export',
         repoPath: exportRepoPath,
-        baseBranch: 'release',
         chatId: 'oc_export_group',
         maintainers: [],
         members: [],
@@ -819,7 +815,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         );
         expect(adminBind.kind).toBe('routed_unbound_group');
         expect(store.readProjectConfig('billing-svc')).toMatchObject({
-          id: 'billing-svc',
+          name: 'billing-svc',
           repoPath: billingRepoPath,
           chatId: 'oc_billing_group',
           maintainers: ['ou_global_admin'],

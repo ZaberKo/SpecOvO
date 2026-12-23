@@ -209,9 +209,8 @@ describe('Task 8.2 / 12.3: Built-In spec-bootstrap Legacy Repository Census & Di
       },
     };
     const projectConfig: ProjectAgentConfig = {
-      id: 'builtin-legacy-proj',
+      name: 'builtin-legacy-proj',
       repoPath: targetRepoPath,
-      baseBranch: 'release',
       initialized: false,
       maintainers: ['ou_maint_lead'],
       members: ['ou_member_dev'],
@@ -407,7 +406,7 @@ describe('Task 8.2 / 12.3: Built-In spec-bootstrap Legacy Repository Census & Di
 
       // Fresh generic Subagent Gate-1 review surfaces both Global Updates AND [AI-Assumption] as yellow checkboxes!
       const gate1Review = await runFreshGateReviewSubagent({
-        projectId: projectConfig.id,
+        projectId: projectConfig.name,
         models,
         model: { provider: 'faux-bootstrap', modelId: 'faux-bootstrap-v1' },
         specovoHome,

@@ -42,9 +42,8 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     await initTempTargetCodeRepo(targetRepoPath, 'develop');
 
     project = {
-      id: 'auth-service',
+      name: 'auth-service',
       repoPath: targetRepoPath,
-      baseBranch: 'develop',
       maintainers: ['ou_maint_alice', 'ou_maint_bob'],
       members: ['ou_member_charlie'],
       initialized: true,
@@ -56,12 +55,12 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     await fs.rm(tempRoot, { recursive: true, force: true });
   });
 
-  it('pins standalone Spec Repo and Target Code Repo on configured non-main baseBranch with zero target-repo pollution', async () => {
+  it('pins standalone Spec Repo on single-trunk main while keeping Target Code Repo flexible with zero target-repo pollution', async () => {
     const targetEntriesBefore = (await fs.readdir(targetRepoPath)).sort();
 
     const specRepoPath = await manager.ensureSpecRepo(project);
     expect(specRepoPath).toBe(path.join(specovoHome, 'projects', 'auth-service', 'spec'));
-    expect(await getSymbolicHeadBranch(specRepoPath)).toBe('develop');
+    expect(await getSymbolicHeadBranch(specRepoPath)).toBe('main');
     expect(await getSymbolicHeadBranch(targetRepoPath)).toBe('develop');
 
     await manager.verifyPrimaryCheckoutsPinned(project);
@@ -72,14 +71,14 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     expect(targetEntriesAfter).not.toContain('.specovo');
   });
 
-  it('branches Spec worktree off develop and reports sibling Affected Capabilities overlaps without blocking parallel execution', async () => {
+  it('branches Spec worktree off Spec Repo main and reports sibling Affected Capabilities overlaps without blocking parallel execution', async () => {
     // Task 1: `refactor-login` targets `specs/auth/login.md` and `specs/auth/token.md`
     const first = await manager.provisionSpecWorktree({
       project,
       slug: 'refactor-login',
     });
     expect(first.branch).toBe('specovo/spec/refactor-login');
-    expect(first.baseBranch).toBe('develop');
+    expect(first.baseBranch).toBe('main');
     expect(first.overlaps).toEqual([]);
 
     const firstChangeDir = path.join(first.worktreePath, 'changes', 'refactor-login');
@@ -116,9 +115,9 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     });
 
     expect(second.branch).toBe('specovo/spec/add-mfa-prompt');
-    expect(second.baseBranch).toBe('develop');
+    expect(second.baseBranch).toBe('main');
     expect(second.baseCommitSha).toBe(first.baseCommitSha);
-    expect(await getSymbolicHeadBranch(first.specRepoPath)).toBe('develop');
+    expect(await getSymbolicHeadBranch(first.specRepoPath)).toBe('main');
 
     expect(second.overlaps).toEqual([
       {
@@ -148,7 +147,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     // 1. Task still in `intake`
     const intakeTask: ExecutionChangeState = {
       slug: 'premature-code',
-      projectId: project.id,
+      project: project.name,
       stage: 'intake',
       approvalState: {},
     };
@@ -159,7 +158,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     // 2. Task in `plan_review` without Gate-1 approval record
     const planReviewTask: ExecutionChangeState = {
       slug: 'premature-code',
-      projectId: project.id,
+      project: project.name,
       stage: 'plan_review',
       approvalState: {
         gate1: { status: 'pending' },
@@ -172,7 +171,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     // 3. Task claiming `coding` stage but approved by a regular Member (not a Maintainer!)
     const forgedMemberApprovalTask: ExecutionChangeState = {
       slug: 'premature-code',
-      projectId: project.id,
+      project: project.name,
       stage: 'coding',
       approvalState: {
         gate1: {
@@ -188,7 +187,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     // 4. Yellow risk tier with unticked `checkedDecisions` blocked by anti-rubber-stamp guard
     const unconfirmedYellowTask: ExecutionChangeState = {
       slug: 'premature-code',
-      projectId: project.id,
+      project: project.name,
       stage: 'coding',
       riskTier: 'yellow',
       flaggedDecisions: ['decision-timeout', 'decision-webhook'],
@@ -214,9 +213,68 @@ describe('DualWorktreeManager (Task 2.1)', () => {
       task: approvedTask,
     });
     expect(codeWt.branch).toBe('specovo/code/premature-code');
-    expect(codeWt.baseBranch).toBe('develop');
+    expect(codeWt.baseRef).toBe('develop');
+    expect(codeWt.targetBranch).toBe('develop');
     expect(codeWt.approvedBy).toBe('ou_maint_alice');
     expect(await getSymbolicHeadBranch(targetRepoPath)).toBe('develop');
+  });
+
+  it('provisions Code worktrees off arbitrary --base refs (non-default branch, tag, or commit SHA) while primary checkout stays on another branch', async () => {
+    const initialSha = (await getRefSha(targetRepoPath, 'HEAD'))!;
+    await runGit(targetRepoPath, ['tag', 'v1.0.0']);
+    await runGit(targetRepoPath, ['checkout', '-b', 'release-v2']);
+    await fs.writeFile(path.join(targetRepoPath, 'src', 'index.ts'), 'export const version = 2;\n', 'utf8');
+    await runGit(targetRepoPath, ['commit', '-am', 'Bump version to 2 on release-v2']);
+    const releaseSha = (await getRefSha(targetRepoPath, 'HEAD'))!;
+    // Primary checkout switches back to `develop`
+    await runGit(targetRepoPath, ['checkout', 'develop']);
+
+    // 1. Branch-based `--base release-v2`
+    const branchCodeWt = await manager.provisionCodeWorktree({
+      project,
+      task: {
+        slug: 'hotfix-v2',
+        project: project.name,
+        stage: 'coding',
+        codeBaseRef: 'release-v2',
+        approvalState: { gate1: { status: 'approved', approvedBy: 'ou_maint_alice' } },
+      },
+    });
+    expect(branchCodeWt.baseRef).toBe('release-v2');
+    expect(branchCodeWt.baseCommitSha).toBe(releaseSha);
+    expect(branchCodeWt.targetBranch).toBe('release-v2');
+    expect(await fs.readFile(path.join(branchCodeWt.worktreePath, 'src', 'index.ts'), 'utf8')).toContain('version = 2');
+    expect(await getSymbolicHeadBranch(targetRepoPath)).toBe('develop');
+
+    // 2. Commit-SHA / Tag-based `--base <sha>` (detached -> targetBranch omitted)
+    const shaCodeWt = await manager.provisionCodeWorktree({
+      project,
+      task: {
+        slug: 'patch-old-commit',
+        project: project.name,
+        stage: 'coding',
+        codeBaseRef: initialSha,
+        approvalState: { gate1: { status: 'approved', approvedBy: 'ou_maint_bob' } },
+      },
+    });
+    expect(shaCodeWt.baseRef).toBe(initialSha);
+    expect(shaCodeWt.baseCommitSha).toBe(initialSha);
+    expect(shaCodeWt.targetBranch).toBeUndefined();
+    expect(await fs.readFile(path.join(shaCodeWt.worktreePath, 'src', 'index.ts'), 'utf8')).toContain('version = 1');
+
+    // 3. Invalid `--base` ref fails cleanly
+    await expect(
+      manager.provisionCodeWorktree({
+        project,
+        task: {
+          slug: 'bad-base',
+          project: project.name,
+          stage: 'coding',
+          codeBaseRef: 'nonexistent-ref-xyz',
+          approvalState: { gate1: { status: 'approved', approvedBy: 'ou_maint_bob' } },
+        },
+      }),
+    ).rejects.toThrow(WorktreeError);
   });
 
   it('performs whole-worktree teardown on [ Abandon & Close ] without leaving partial commits on Target Code Repo', async () => {
@@ -225,7 +283,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
 
     const codingTask: ExecutionChangeState = {
       slug: 'export-csv',
-      projectId: project.id,
+      project: project.name,
       stage: 'coding',
       approvalState: {
         gate1: { status: 'approved', approvedBy: 'ou_maint_bob' },
@@ -257,18 +315,12 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     expect(status.stdout.trim()).toBe('');
   });
 
-  it('rejects dirty primary checkouts, wrong primary branches, traversal slugs, and overlapping repo/home boundaries', async () => {
+  it('rejects traversal slugs, overlapping repo/home boundaries, and dirty Spec Repo checkouts while permitting flexible Target Code Repo branches', async () => {
     await expect(
       manager.provisionSpecWorktree({ project, slug: '../escape' }),
     ).rejects.toThrow(ExecutionSecurityError);
     await expect(
       manager.provisionSpecWorktree({ project, slug: '--upload-pack=evil' }),
-    ).rejects.toThrow(ExecutionSecurityError);
-    await expect(
-      manager.provisionSpecWorktree({
-        project: { ...project, baseBranch: '-bad-flag' },
-        slug: 'valid-slug',
-      }),
     ).rejects.toThrow(ExecutionSecurityError);
 
     // Reject Target Code Repo inside SPECOVO_HOME
@@ -279,17 +331,16 @@ describe('DualWorktreeManager (Task 2.1)', () => {
       }),
     ).rejects.toThrow(PathSecurityError);
 
-    // Reject primary Target Code Repo checked out on wrong branch (`feature-x` instead of `develop`)
+    // Target Code Repo on another branch (`feature-x`) does NOT block Spec worktree provisioning!
     await runGit(targetRepoPath, ['checkout', '-b', 'feature-x']);
-    await expect(
-      manager.provisionSpecWorktree({ project, slug: 'branch-check' }),
-    ).rejects.toThrow(WorktreeError);
+    const flexibleSpec = await manager.provisionSpecWorktree({ project, slug: 'branch-check' });
+    expect(flexibleSpec.baseBranch).toBe('main');
 
-    // Restore branch to `develop`, then dirty a tracked file and confirm dirty primary checkout is rejected
-    await runGit(targetRepoPath, ['checkout', 'develop']);
-    await fs.writeFile(path.join(targetRepoPath, 'src', 'index.ts'), 'export const dirty = true;\n', 'utf8');
+    // Dirty Spec Repo primary checkout IS still rejected
+    const specRepoPath = manager.getSpecRepoPath(project.name);
+    await fs.writeFile(path.join(specRepoPath, 'OVERVIEW.md'), 'dirty', 'utf8');
     await expect(
-      manager.provisionSpecWorktree({ project, slug: 'dirty-check' }),
+      manager.provisionSpecWorktree({ project, slug: 'dirty-spec-check' }),
     ).rejects.toThrow(WorktreeError);
   });
 });

@@ -269,7 +269,7 @@ describe('SpecovoDaemon', () => {
 
     expect(outcome.kind).toBe('routed_unbound_group');
     expect(store.readProjectConfig('billing-svc')).toMatchObject({
-      id: 'billing-svc',
+      name: 'billing-svc',
       repoPath: newRepo,
       chatId: 'oc_billing_group',
       initialized: false,
@@ -464,14 +464,14 @@ describe('SpecovoDaemon', () => {
     initGitRepo(gammaRepo);
     seeded.store.writeProjectConfig(
       buildProjectConfig(betaRepo, {
-        id: 'proj-beta',
+        name: 'proj-beta',
         chatId: 'oc_beta_group',
       }),
     );
     // `proj-gamma` duplicates `oc_alpha_group` -> isolated failure!
     seeded.store.writeProjectConfig(
       buildProjectConfig(gammaRepo, {
-        id: 'proj-gamma',
+        name: 'proj-gamma',
         chatId: 'oc_alpha_group',
       }),
     );

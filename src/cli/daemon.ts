@@ -450,13 +450,13 @@ export class SpecovoDaemon {
         }
       },
       onProjectRegistered: async (project) => {
-        if (!this.projectRuntimes.some((entry) => entry.id === project.id)) {
-          this.projectRuntimes = [...this.projectRuntimes, { id: project.id, gateway: 'connected' }];
+        if (!this.projectRuntimes.some((entry) => entry.id === project.name)) {
+          this.projectRuntimes = [...this.projectRuntimes, { id: project.name, gateway: 'connected' }];
           if (this.phase === 'running' && this.lock.isHeld) {
             try {
               this.publishStatus('running');
             } catch (error) {
-              this.logger.warn(`Failed to refresh status after registering "${project.id}": ${describeError(error)}`);
+              this.logger.warn(`Failed to refresh status after registering "${project.name}": ${describeError(error)}`);
             }
           }
         }
@@ -840,7 +840,7 @@ export class SpecovoDaemon {
     for (const { task, handle } of this.heartbeatHandles.splice(0)) {
       record(
         await settleWithTimeout(
-          `Progress heartbeat stop (${task.projectId}/${task.slug})`,
+          `Progress heartbeat stop (${task.project}/${task.slug})`,
           () => handle.stop(),
           this.shutdownTimeoutMs,
         ),

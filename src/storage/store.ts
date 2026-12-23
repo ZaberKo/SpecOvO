@@ -500,14 +500,6 @@ const LEGACY_FEISHU_BITABLE_KEYS = [
   'globalConfigTableId',
 ] as const;
 
-const LEGACY_PROJECT_BITABLE_KEYS = [
-  'controlBaseToken',
-  'changesFlowTableId',
-  'projectConfigTableId',
-] as const;
-
-const LEGACY_TASK_BITABLE_KEYS = ['bitableRecordId'] as const;
-
 function stripLegacyKeys(
   value: unknown,
   legacyKeys: readonly string[],
@@ -835,16 +827,33 @@ export class SpecovoStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Tier 2b: Per-Project Binding (`projects/<project-id>/project.jsonc`)
+  // Tier 2b: Per-Project Binding (`projects/<project>/project.jsonc`) & Shared `MEMORY.md`
   // ---------------------------------------------------------------------------
 
-  public readProjectConfig(projectId: string): ProjectConfig {
-    const filePath = this.paths.projectConfigPath(projectId);
+  public ensureProjectMemoryFile(project: string): string {
+    const filePath = this.paths.projectMemoryPath(project);
+    if (!fs.existsSync(filePath)) {
+      atomicWriteFileSync(
+        filePath,
+        '# Project Memory\n\nShared project-wide collaboration habits, branch preferences, and conventions across all threads.\n',
+        { mode: 0o600 },
+      );
+    }
+    return filePath;
+  }
+
+  public readProjectMemory(project: string): string {
+    const filePath = this.paths.projectMemoryPath(project);
+    if (!fs.existsSync(filePath)) {
+      return '';
+    }
+    return fs.readFileSync(filePath, 'utf8');
+  }
+
+  public readProjectConfig(project: string): ProjectConfig {
+    const filePath = this.paths.projectConfigPath(project);
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = stripLegacyKeys(
-      parseJsonc(raw, filePath),
-      LEGACY_PROJECT_BITABLE_KEYS,
-    );
+    const parsed = parseJsonc(raw, filePath);
     assertNoEmbeddedSecrets(parsed);
     const validated = validateWithSchema(
       ProjectConfigSchema,
@@ -852,14 +861,14 @@ export class SpecovoStore {
       'ProjectConfig',
       filePath,
     );
-    if (validated.id !== projectId) {
+    if (validated.name !== project) {
       throw new SchemaValidationError(
         'ProjectConfig',
         [
           {
-            path: '/id',
+            path: '/name',
             keyword: 'const',
-            message: `Project id "${validated.id}" does not match directory "${projectId}"`,
+            message: `Project name "${validated.name}" does not match directory "${project}"`,
           },
         ],
         filePath,
@@ -869,12 +878,12 @@ export class SpecovoStore {
     return validated;
   }
 
-  public getProject(projectId: string): ProjectConfig | undefined {
-    const filePath = this.paths.projectConfigPath(projectId);
+  public getProject(project: string): ProjectConfig | undefined {
+    const filePath = this.paths.projectConfigPath(project);
     if (!fs.existsSync(filePath)) {
       return undefined;
     }
-    return this.readProjectConfig(projectId);
+    return this.readProjectConfig(project);
   }
 
   public findProjectByChatId(chatId: string): ProjectConfig | undefined {
@@ -895,45 +904,41 @@ export class SpecovoStore {
     options?: WriteJsoncOptions,
   ): ProjectConfig;
   public writeProjectConfig(
-    projectId: string,
+    projectName: string,
     project: ProjectConfig,
     options?: WriteJsoncOptions,
   ): ProjectConfig;
   public writeProjectConfig(
-    projectOrId: ProjectConfig | string,
+    projectOrName: ProjectConfig | string,
     projectOrOptions?: ProjectConfig | WriteJsoncOptions,
     maybeOptions?: WriteJsoncOptions,
   ): ProjectConfig {
     let project: ProjectConfig;
     let options: WriteJsoncOptions = {};
 
-    if (typeof projectOrId === 'string') {
+    if (typeof projectOrName === 'string') {
       project = projectOrOptions as ProjectConfig;
       options = maybeOptions ?? {};
-      if (project && typeof project === 'object' && project.id !== projectOrId) {
+      if (project && typeof project === 'object' && project.name !== projectOrName) {
         throw new SchemaValidationError('ProjectConfig', [
           {
-            path: '/id',
+            path: '/name',
             keyword: 'const',
-            message: `Project id "${String(project.id)}" does not match expected "${projectOrId}"`,
+            message: `Project name "${String(project.name)}" does not match expected "${projectOrName}"`,
           },
         ]);
       }
     } else {
-      project = projectOrId;
+      project = projectOrName;
       options = (projectOrOptions as WriteJsoncOptions | undefined) ?? {};
     }
 
-    const cleanedProject = stripLegacyKeys(
-      project,
-      LEGACY_PROJECT_BITABLE_KEYS,
-    ) as ProjectConfig;
-    assertNoEmbeddedSecrets(cleanedProject);
+    assertNoEmbeddedSecrets(project);
     const payload: ProjectConfig = {
-      ...cleanedProject,
-      $schema: cleanedProject.$schema ?? PROJECT_CONFIG_SCHEMA_REF,
+      ...project,
+      $schema: project.$schema ?? PROJECT_CONFIG_SCHEMA_REF,
     };
-    const filePath = this.paths.projectConfigPath(payload.id);
+    const filePath = this.paths.projectConfigPath(payload.name);
     const validated = validateWithSchema(
       ProjectConfigSchema,
       payload,
@@ -953,10 +958,10 @@ export class SpecovoStore {
   }
 
   public updateProjectRoles(
-    projectId: string,
+    project: string,
     roles: { readonly maintainers: readonly string[]; readonly members: readonly string[] },
   ): ProjectConfig {
-    return this.updateProjectConfig(projectId, (current) => ({
+    return this.updateProjectConfig(project, (current) => ({
       ...current,
       maintainers: [...roles.maintainers],
       members: [...roles.members],
@@ -964,17 +969,17 @@ export class SpecovoStore {
   }
 
   public updateProjectConfig(
-    projectId: string,
+    project: string,
     updater: (current: ProjectConfig) => ProjectConfig,
   ): ProjectConfig {
-    const current = this.readProjectConfig(projectId);
+    const current = this.readProjectConfig(project);
     const next = updater(current);
-    if (next.id !== projectId) {
+    if (next.name !== project) {
       throw new SchemaValidationError('ProjectConfig', [
         {
-          path: '/id',
+          path: '/name',
           keyword: 'const',
-          message: `Cannot mutate project id from "${projectId}" to "${next.id}"`,
+          message: `Cannot mutate project name from "${project}" to "${next.name}"`,
         },
       ]);
     }
@@ -1012,13 +1017,10 @@ export class SpecovoStore {
   // Tier 3: Per-Task State (`projects/<project-id>/state/<slug>.jsonc`)
   // ---------------------------------------------------------------------------
 
-  public readWorkflowState(projectId: string, slug: string): WorkflowState {
-    const filePath = this.paths.workflowStatePath(projectId, slug);
+  public readWorkflowState(project: string, slug: string): WorkflowState {
+    const filePath = this.paths.workflowStatePath(project, slug);
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = stripLegacyKeys(
-      parseJsonc(raw, filePath),
-      LEGACY_TASK_BITABLE_KEYS,
-    );
+    const parsed = parseJsonc(raw, filePath);
     assertNoEmbeddedSecrets(parsed);
     const validated = validateWithSchema(
       WorkflowStateSchema,
@@ -1026,16 +1028,16 @@ export class SpecovoStore {
       'WorkflowState',
       filePath,
     );
-    if (validated.projectId !== projectId || validated.slug !== slug) {
+    if (validated.project !== project || validated.slug !== slug) {
       throw new SchemaValidationError(
         'WorkflowState',
         [
-          ...(validated.projectId !== projectId
+          ...(validated.project !== project
             ? [
                 {
-                  path: '/projectId',
+                  path: '/project',
                   keyword: 'const',
-                  message: `Task projectId "${validated.projectId}" does not match "${projectId}"`,
+                  message: `Workflow project "${validated.project}" does not match "${project}"`,
                 },
               ]
             : []),
@@ -1044,7 +1046,7 @@ export class SpecovoStore {
                 {
                   path: '/slug',
                   keyword: 'const',
-                  message: `Task slug "${validated.slug}" does not match filename "${slug}"`,
+                  message: `Workflow slug "${validated.slug}" does not match filename "${slug}"`,
                 },
               ]
             : []),
@@ -1055,12 +1057,12 @@ export class SpecovoStore {
     return validated;
   }
 
-  public getWorkflowState(projectId: string, slug: string): WorkflowState | undefined {
-    const filePath = this.paths.workflowStatePath(projectId, slug);
+  public getWorkflowState(project: string, slug: string): WorkflowState | undefined {
+    const filePath = this.paths.workflowStatePath(project, slug);
     if (!fs.existsSync(filePath)) {
       return undefined;
     }
-    return this.readWorkflowState(projectId, slug);
+    return this.readWorkflowState(project, slug);
   }
 
   public writeWorkflowState(
@@ -1068,13 +1070,13 @@ export class SpecovoStore {
     options?: WriteJsoncOptions,
   ): WorkflowState;
   public writeWorkflowState(
-    projectId: string,
+    project: string,
     slug: string,
     task: WorkflowState,
     options?: WriteJsoncOptions,
   ): WorkflowState;
   public writeWorkflowState(
-    taskOrProjectId: WorkflowState | string,
+    taskOrProject: WorkflowState | string,
     optionsOrSlug?: WriteJsoncOptions | string,
     maybeTask?: WorkflowState,
     maybeOptions?: WriteJsoncOptions,
@@ -1082,49 +1084,45 @@ export class SpecovoStore {
     let task: WorkflowState;
     let options: WriteJsoncOptions = {};
 
-    if (typeof taskOrProjectId === 'string') {
-      const expectedProjectId = taskOrProjectId;
+    if (typeof taskOrProject === 'string') {
+      const expectedProject = taskOrProject;
       const expectedSlug = optionsOrSlug as string;
       task = maybeTask as WorkflowState;
       options = maybeOptions ?? {};
       if (
         task &&
         typeof task === 'object' &&
-        (task.projectId !== expectedProjectId || task.slug !== expectedSlug)
+        (task.project !== expectedProject || task.slug !== expectedSlug)
       ) {
         throw new SchemaValidationError('WorkflowState', [
           {
             path: '/slug',
             keyword: 'const',
-            message: `Task (${String(task.projectId)}/${String(task.slug)}) does not match expected (${expectedProjectId}/${expectedSlug})`,
+            message: `Workflow (${String(task.project)}/${String(task.slug)}) does not match expected (${expectedProject}/${expectedSlug})`,
           },
         ]);
       }
     } else {
-      task = taskOrProjectId;
+      task = taskOrProject;
       options = (optionsOrSlug as WriteJsoncOptions | undefined) ?? {};
     }
 
-    const cleanedTaskInput = stripLegacyKeys(
-      task,
-      LEGACY_TASK_BITABLE_KEYS,
-    ) as WorkflowState;
-    assertNoEmbeddedSecrets(cleanedTaskInput);
+    assertNoEmbeddedSecrets(task);
     const cleanedCoder = pruneEmptyRecord(
-      cleanedTaskInput.coder as Record<string, unknown> | undefined,
+      task.coder as Record<string, unknown> | undefined,
     ) as DevelopmentRoleConfig | undefined;
     const cleanedReviewer = pruneEmptyRecord(
-      cleanedTaskInput.reviewer as Record<string, unknown> | undefined,
+      task.reviewer as Record<string, unknown> | undefined,
     ) as DevelopmentRoleConfig | undefined;
 
-    const { coder: _oldCoder, reviewer: _oldReviewer, ...restTask } = cleanedTaskInput;
+    const { coder: _oldCoder, reviewer: _oldReviewer, ...restTask } = task;
     const payload: WorkflowState = {
       ...restTask,
       ...(cleanedCoder ? { coder: cleanedCoder } : {}),
       ...(cleanedReviewer ? { reviewer: cleanedReviewer } : {}),
-      $schema: cleanedTaskInput.$schema ?? TASK_STATE_SCHEMA_REF,
+      $schema: task.$schema ?? TASK_STATE_SCHEMA_REF,
     };
-    const filePath = this.paths.workflowStatePath(payload.projectId, payload.slug);
+    const filePath = this.paths.workflowStatePath(payload.project, payload.slug);
     const validated = validateWithSchema(
       WorkflowStateSchema,
       payload,
@@ -1149,18 +1147,18 @@ export class SpecovoStore {
   }
 
   public updateWorkflowState(
-    projectId: string,
+    project: string,
     slug: string,
     updater: (current: WorkflowState) => WorkflowState,
   ): WorkflowState {
-    const current = this.readWorkflowState(projectId, slug);
+    const current = this.readWorkflowState(project, slug);
     const next = updater(current);
-    if (next.projectId !== projectId || next.slug !== slug) {
+    if (next.project !== project || next.slug !== slug) {
       throw new SchemaValidationError('WorkflowState', [
         {
           path: '/slug',
           keyword: 'const',
-          message: `Cannot mutate task identity (${projectId}/${slug})`,
+          message: `Cannot mutate workflow identity (${project}/${slug})`,
         },
       ]);
     }

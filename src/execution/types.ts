@@ -43,9 +43,9 @@ export interface ExecutionApprovalState extends Partial<TaskApprovalState> {
 }
 
 /**
- * Structural representation of Tier-2 `ProjectConfig` (`projects/<id>/project.jsonc`) needed by execution.
+ * Structural representation of Tier-2 `ProjectConfig` (`projects/<project>/project.jsonc`) needed by execution.
  */
-export type ExecutionProjectConfig = Pick<ProjectConfig, 'id' | 'repoPath' | 'baseBranch'> & {
+export type ExecutionProjectConfig = Pick<ProjectConfig, 'name' | 'repoPath'> & {
   maintainers: readonly string[];
   members?: readonly string[];
   appId?: string;
@@ -55,11 +55,14 @@ export type ExecutionProjectConfig = Pick<ProjectConfig, 'id' | 'repoPath' | 'ba
 };
 
 /**
- * Structural representation of Tier-3 `WorkflowState` (`projects/<id>/state/<slug>.jsonc`) needed by execution.
+ * Structural representation of Tier-3 `WorkflowState` (`projects/<project>/state/<slug>.jsonc`) needed by execution.
  */
-export type ExecutionChangeState = Pick<WorkflowState, 'slug' | 'projectId' | 'stage'> & {
+export type ExecutionChangeState = Pick<WorkflowState, 'slug' | 'project' | 'stage'> & {
   threadId?: string;
   requesterId?: string;
+  codeBaseRef?: string;
+  codeBaseSha?: string;
+  codeTargetBranch?: string;
   specBranch?: string;
   codeBranch?: string;
   specWorktreePath?: string;
@@ -99,8 +102,9 @@ export interface CodeWorktreeProvisionResult {
   branch: string;
   worktreePath: string;
   targetRepoPath: string;
-  baseBranch: string;
+  baseRef: string;
   baseCommitSha: string;
+  targetBranch?: string;
   approvedBy: string;
 }
 
@@ -152,6 +156,13 @@ export interface BwrapBuildOptions {
   cwd?: string;
   maintainerId?: string;
   callerRole?: SandboxCallerRole;
+  /**
+   * When true for `callerRole === 'orchestrator'` (verified `Maintainer` or pre-init `Global Admin` turn),
+   * grants writable `--bind` mounts on `projects/<project>/MEMORY.md` and `Target Code Repo`
+   * while keeping `Spec Repo` primary checkout, `.env`, `auth.json`, configs, and `state/` strictly isolated.
+   * Defaults to `false` (fail-closed).
+   */
+  projectWriteAuthorized?: boolean;
   globalAppSecretEnvVar?: string;
   extraEnv?: Readonly<Record<string, string>>;
   additionalMaskedPaths?: readonly string[];
@@ -223,7 +234,7 @@ export interface CodeReconciliationContext {
   task: ExecutionChangeState;
   specWorktreePath: string;
   codeWorktreePath: string;
-  baseBranch: string;
+  targetBranch: string;
   previousMergeBaseSha: string;
   latestBaseSha: string;
   baseBranchAdvanced: boolean;
@@ -272,7 +283,10 @@ export interface PairedMergeResult {
 
 export interface RevertMergedTaskOptions {
   project: ExecutionProjectConfig;
-  task: Pick<ExecutionChangeState, 'slug' | 'projectId' | 'specCommitSha' | 'codeCommitSha'>;
+  task: Pick<
+    ExecutionChangeState,
+    'slug' | 'project' | 'codeTargetBranch' | 'codeBranch' | 'specCommitSha' | 'codeCommitSha'
+  >;
   maintainerId: string;
   onReverted?: (result: {
     projectId: string;

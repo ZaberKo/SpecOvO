@@ -69,7 +69,6 @@ describe('specovo status (offline)', () => {
     const project = report.projects[0]!;
     expect(project.valid).toBe(true);
     expect(project.initialized).toBe(true);
-    expect(project.baseBranch).toBe('develop');
     expect(project.hasOverrideConfig).toBe(true);
     expect(project.defaults).toEqual({
       orchestrator: 'anthropic/claude-sonnet-4-6',
@@ -166,7 +165,7 @@ describe('specovo status (offline)', () => {
     const human = new MemoryStream();
     expect(await runSpecovoCli(['status', '--home', seeded.home], { env: seeded.env, stdout: human, stderr })).toBe(0);
     expect(human.text).toContain('Feishu Bot: configured (appId=cli_global_app');
-    expect(human.text).toContain('Project proj-alpha (Alpha)');
+    expect(human.text).toContain('Project proj-alpha');
     expect(human.text).toContain('fix-export [coding]');
     expect(human.text).toContain('coder=pi/openai-codex/gpt-5/high (task), reviewer=codex/gpt-5-codex (project)');
     expect(human.text).toContain('(missing)');

@@ -63,7 +63,7 @@ export const SPECOVO_USAGE = `Usage: specovo <command> [options]
 Commands:
   setup               Interactive global setup (feishu.jsonc, config.jsonc, and 0600 ~/.specovo/.env)
   login [provider]    Sign in to a pi-ai model provider via OAuth (-> 0600 ~/.specovo/auth.json)
-  init                Register or update a local project binding (projects/<id>/project.jsonc)
+  init                Register or update a local project binding (projects/<project>/project.jsonc)
   start               Start the SpecOvO service daemon (global Feishu Bot, CardKit panels, recovery)
   status              Show global Bot, configured projects, active tasks, and daemon state (offline)
   doctor              Validate host readiness (Node.js, git, bwrap, herdr, lark-cli, configs, harnesses)
@@ -71,12 +71,10 @@ Commands:
 
 Options:
   --home <path>             SPECOVO_HOME directory (default: $SPECOVO_HOME or ~/.specovo)
-  --project <id>            Project ID for projects/<id>/project.jsonc (init)
-  --name <name>             Human-readable project name (init)
+  --project <name>          Project name for projects/<project>/project.jsonc (init)
   --repo <path>             Target Git repository path (init)
-  --base-branch <name>      Base Git branch (init, default: main)
   --chat-id <id>            Bound Feishu/Lark group chat ID oc_... (init)
-  --with-config             Also scaffold projects/<id>/config.jsonc overrides (init)
+  --with-config             Also scaffold projects/<project>/config.jsonc overrides (init)
   --coder <harness>         Default coder harness: claude | codex | agy | pi (setup, init)
   --reviewer <harness>      Default reviewer harness: claude | codex | agy | pi (init)
   --app-id <id>             Global Feishu/Lark Bot App ID cli_... (setup)
@@ -121,9 +119,7 @@ const COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   init: new Set([
     'home',
     'project',
-    'name',
     'repo',
-    'base-branch',
     'chat-id',
     'with-config',
     'coder',
@@ -160,9 +156,7 @@ interface ParsedCli {
   readonly loginProvider?: string;
   readonly home?: string;
   readonly project?: string;
-  readonly name?: string;
   readonly repo?: string;
-  readonly baseBranch?: string;
   readonly chatId?: string;
   readonly withConfig: boolean;
   readonly coder?: CodingHarness;
@@ -197,9 +191,7 @@ function parseCli(argv: readonly string[]): ParsedCli {
       options: {
         home: { type: 'string' },
         project: { type: 'string' },
-        name: { type: 'string' },
         repo: { type: 'string' },
-        'base-branch': { type: 'string' },
         'chat-id': { type: 'string' },
         'with-config': { type: 'boolean', default: false },
         coder: { type: 'string' },
@@ -268,9 +260,7 @@ function parseCli(argv: readonly string[]): ParsedCli {
     const used: string[] = [];
     if (values.home !== undefined) used.push('home');
     if (values.project !== undefined) used.push('project');
-    if (values.name !== undefined) used.push('name');
     if (values.repo !== undefined) used.push('repo');
-    if (values['base-branch'] !== undefined) used.push('base-branch');
     if (values['chat-id'] !== undefined) used.push('chat-id');
     if (values['with-config']) used.push('with-config');
     if (values.coder !== undefined) used.push('coder');
@@ -311,9 +301,7 @@ function parseCli(argv: readonly string[]): ParsedCli {
     ...(command === 'login' && positionals[1] !== undefined ? { loginProvider: positionals[1] } : {}),
     ...(values.home !== undefined ? { home: values.home } : {}),
     ...(values.project !== undefined ? { project: values.project } : {}),
-    ...(values.name !== undefined ? { name: values.name } : {}),
     ...(values.repo !== undefined ? { repo: values.repo } : {}),
-    ...(values['base-branch'] !== undefined ? { baseBranch: values['base-branch'] } : {}),
     ...(values['chat-id'] !== undefined ? { chatId: values['chat-id'] } : {}),
     withConfig: values['with-config'] === true,
     ...(values.coder !== undefined && isCodingHarness(values.coder) ? { coder: values.coder } : {}),
@@ -487,9 +475,7 @@ export async function runSpecovoCli(argv: readonly string[], deps: SpecovoCliDep
           ...(parsed.home !== undefined ? { homeDir: parsed.home } : {}),
           env,
           ...(parsed.project !== undefined ? { projectId: parsed.project } : {}),
-          ...(parsed.name !== undefined ? { projectName: parsed.name } : {}),
           ...(parsed.repo !== undefined ? { repoPath: parsed.repo } : {}),
-          ...(parsed.baseBranch !== undefined ? { baseBranch: parsed.baseBranch } : {}),
           ...(parsed.chatId !== undefined ? { chatId: parsed.chatId } : {}),
           withOverrideConfig: parsed.withConfig,
           ...(parsed.coder !== undefined ? { coderHarness: parsed.coder } : {}),

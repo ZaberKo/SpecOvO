@@ -72,9 +72,8 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     store = new SpecovoStore({ homeDir: specovoHome });
     store.initializeSync();
     store.writeProjectConfig({
-      id: 'core-api',
+      name: 'core-api',
       repoPath: targetRepoPath,
-      baseBranch: 'develop',
       chatId: 'oc_core',
       maintainers: ['ou_maint_lead'],
       members: ['ou_member_dev'],
@@ -161,7 +160,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     const task1 = store.writeWorkflowState({
       slug: 'init-auth',
-      projectId: project.id,
+      project: project.name,
       threadId: 'omt_1',
       requesterId: 'ou_member_dev',
       stage: 'merging',
@@ -200,12 +199,12 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     expect(merge1.codeCommitSha).toBeTruthy();
 
     // Confirm `tasks/init-auth.jsonc` persisted `specCommitSha` and `codeCommitSha`
-    const savedTask1 = store.readWorkflowState(project.id, 'init-auth');
+    const savedTask1 = store.readWorkflowState(project.name, 'init-auth');
     expect(savedTask1.stage).toBe('merged');
     expect(savedTask1.specCommitSha).toBe(merge1.specCommitSha);
     expect(savedTask1.codeCommitSha).toBe(merge1.codeCommitSha);
 
-    const specRepoRoot = manager.getSpecRepoPath(project.id);
+    const specRepoRoot = manager.getSpecRepoPath(project.name);
     const overviewAfter1 = await fs.readFile(path.join(specRepoRoot, 'OVERVIEW.md'), 'utf8');
     expect(overviewAfter1).toContain('> Status: Active (maintained via `spec-sync`).');
     expect(overviewAfter1).toContain('Core authentication service for internal apps.');
@@ -266,7 +265,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     const task2: ExecutionChangeState = {
       slug: 'init-auth',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: spec2.branch,
       specWorktreePath: spec2.worktreePath,
@@ -319,7 +318,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     const taskA: ExecutionChangeState = {
       slug: 'task-a',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: specA.branch,
       specWorktreePath: specA.worktreePath,
@@ -330,7 +329,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     };
     const taskB: ExecutionChangeState = {
       slug: 'task-b',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: specB.branch,
       specWorktreePath: specB.worktreePath,
@@ -435,7 +434,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     const taskA: ExecutionChangeState = {
       slug: 'nonconflict-a',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: specA.branch,
       specWorktreePath: specA.worktreePath,
@@ -446,7 +445,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     };
     const taskB: ExecutionChangeState = {
       slug: 'nonconflict-b',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: specB.branch,
       specWorktreePath: specB.worktreePath,
@@ -493,8 +492,8 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       maintainerId: 'ou_maint_lead',
     });
 
-    const specRepoPath = manager.getSpecRepoPath(project.id);
-    const specHeadAfterA = await getRefSha(specRepoPath, 'refs/heads/develop');
+    const specRepoPath = manager.getSpecRepoPath(project.name);
+    const specHeadAfterA = await getRefSha(specRepoPath, 'refs/heads/main');
     const codeHeadAfterA = await getRefSha(targetRepoPath, 'refs/heads/develop');
 
     // Attempt Task B merge where Reviewer rejects semantic post-advance verification: neither baseBranch may advance!
@@ -514,7 +513,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     ).rejects.toThrow(/reconciliation did not pass verification/);
 
     expect(reconcileCalls).toBe(1);
-    expect(await getRefSha(specRepoPath, 'refs/heads/develop')).toBe(specHeadAfterA);
+    expect(await getRefSha(specRepoPath, 'refs/heads/main')).toBe(specHeadAfterA);
     expect(await getRefSha(targetRepoPath, 'refs/heads/develop')).toBe(codeHeadAfterA);
 
     // Second attempt where Coder+Reviewer fixes and verifies green succeeds atomically!
@@ -547,7 +546,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     const taskA: ExecutionChangeState = {
       slug: 'policy-12',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: specA.branch,
       specWorktreePath: specA.worktreePath,
@@ -558,7 +557,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     };
     const taskB: ExecutionChangeState = {
       slug: 'policy-16',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: specB.branch,
       specWorktreePath: specB.worktreePath,
@@ -597,7 +596,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     });
     expect(mergeA.status).toBe('merged');
 
-    const specHeadAfterA = await getRefSha(specRepoPath, 'refs/heads/develop');
+    const specHeadAfterA = await getRefSha(specRepoPath, 'refs/heads/main');
     const codeHeadAfterA = await getRefSha(targetRepoPath, 'refs/heads/develop');
 
     // Task B now attempts to merge: concurrent modification to `### Minimum Password Length` MUST pause for arbitration!
@@ -612,7 +611,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     expect(mergeB.contradictions?.[0]?.requirementHeading).toBe('Minimum Password Length');
 
     // Neither Spec nor Code `develop` advanced!
-    expect(await getRefSha(specRepoPath, 'refs/heads/develop')).toBe(specHeadAfterA);
+    expect(await getRefSha(specRepoPath, 'refs/heads/main')).toBe(specHeadAfterA);
     expect(await getRefSha(targetRepoPath, 'refs/heads/develop')).toBe(codeHeadAfterA);
   });
 
@@ -630,7 +629,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     const taskState = store.writeWorkflowState({
       slug: 'add-logout',
-      projectId: project.id,
+      project: project.name,
       threadId: 'omt_logout',
       requesterId: 'ou_member_dev',
       stage: 'merging',
@@ -676,7 +675,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     await expect(
       merger.revertMergedTask({
         project,
-        task: store.readWorkflowState(project.id, 'add-logout'),
+        task: store.readWorkflowState(project.name, 'add-logout'),
         maintainerId: 'ou_member_dev',
       }),
     ).rejects.toThrow(GateAuthorizationError);
@@ -684,7 +683,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     // Clean paired revert by verified Maintainer succeeds across both repositories!
     const cleanRevert = await merger.revertMergedTask({
       project,
-      task: store.readWorkflowState(project.id, 'add-logout'),
+      task: store.readWorkflowState(project.name, 'add-logout'),
       maintainerId: 'ou_maint_lead',
     });
     expect(cleanRevert.status).toBe('reverted');
@@ -693,9 +692,9 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     await expect(fs.access(path.join(targetRepoPath, 'src', 'logout.ts'))).rejects.toThrow();
     await expect(
-      fs.access(path.join(manager.getSpecRepoPath(project.id), 'specs', 'auth', 'logout.md')),
+      fs.access(path.join(manager.getSpecRepoPath(project.name), 'specs', 'auth', 'logout.md')),
     ).rejects.toThrow();
-    expect(store.readWorkflowState(project.id, 'add-logout').stage).toBe('reverted');
+    expect(store.readWorkflowState(project.name, 'add-logout').stage).toBe('reverted');
 
     // Now merge a second task `conflict-task`, then land a subsequent conflicting commit on `Target Code Repo`
     // (while `Spec Repo` has NO conflict!), and verify paired revert aborts BOTH repositories untouched!
@@ -711,7 +710,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     });
     const task2: ExecutionChangeState = {
       slug: 'conflict-task',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: spec2.branch,
       specWorktreePath: spec2.worktreePath,
@@ -744,7 +743,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     );
     await runGit(targetRepoPath, ['commit', '-am', 'Subsequent v3 change']);
 
-    const specRepoPath = manager.getSpecRepoPath(project.id);
+    const specRepoPath = manager.getSpecRepoPath(project.name);
     const specHeadBeforeConflictRevert = await getRefSha(specRepoPath, 'HEAD');
     const codeHeadBeforeConflictRevert = await getRefSha(targetRepoPath, 'HEAD');
 
@@ -752,7 +751,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       project,
       task: {
         slug: 'conflict-task',
-        projectId: project.id,
+        project: project.name,
         specCommitSha: merged2.specCommitSha,
         codeCommitSha: merged2.codeCommitSha,
       },
@@ -820,7 +819,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
 
     const task: ExecutionChangeState = {
       slug: 'semantic-sso',
-      projectId: project.id,
+      project: project.name,
       stage: 'merging',
       specBranch: specWt.branch,
       specWorktreePath: specWt.worktreePath,
@@ -969,7 +968,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     const syncRes = await runSpecSyncInWorktree({
       specWorktreePath: specWt.worktreePath,
       slug: 'verify-failures',
-      baseBranch: 'develop',
+      baseBranch: 'main',
       now: new Date('2026-12-20T00:00:00Z'),
     });
     expect(syncRes.contradictions).toEqual([]);
@@ -1014,5 +1013,140 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
         slug: 'verify-failures',
       }),
     ).rejects.toThrow(/unchecked task/i);
+  });
+
+  it('merges and reverts cross-branch workflows via temporary worktree without switching primary checkout, and preserves detached-ref output branches', async () => {
+    const baseSha = (await getRefSha(targetRepoPath, 'HEAD'))!;
+    // Create `release-v2` branch while leaving primary checkout pinned on `develop`
+    await runGit(targetRepoPath, ['branch', 'release-v2']);
+
+    // 1. Cross-branch workflow targeting `release-v2` while primary checkout stays on `develop`
+    const specRel = await manager.provisionSpecWorktree({ project, slug: 'hotfix-rel' });
+    await writeChangePackage({
+      specWorktreePath: specRel.worktreePath,
+      slug: 'hotfix-rel',
+      proposalMd: [
+        '# Change Proposal: Hotfix Release',
+        '',
+        '## Why',
+        'Patch release-v2 without disturbing primary develop checkout.',
+        '',
+        '## Affected Capabilities',
+        '- `auth/hotfix.md` (new)',
+        '',
+        '## Out of Scope',
+        '- None',
+        '',
+      ].join('\n'),
+      tasksMd: '- [x] 1.1 Patch release-v2\n',
+      deltas: {
+        'specs/auth/hotfix.md': '# Hotfix\n\n## Purpose & Scope\nHotfix.\n\n## Requirements & Scenarios\n\n### Rule\nMust work.\n',
+      },
+    });
+    const relTask = store.writeWorkflowState({
+      slug: 'hotfix-rel',
+      project: project.name,
+      threadId: 'omt_rel',
+      requesterId: 'ou_member_dev',
+      stage: 'merging',
+      codeBaseRef: 'release-v2',
+      codeTargetBranch: 'release-v2',
+      specBranch: specRel.branch,
+      specWorktreePath: specRel.worktreePath,
+      revisionRound: 1,
+      flaggedDecisions: [],
+      checkedDecisions: [],
+      approvalState: {
+        gate1: { status: 'approved', approvedBy: 'ou_maint_lead' },
+        gate2: { status: 'approved', approvedBy: 'ou_maint_lead' },
+      },
+      createdAt: '2026-12-23T01:00:00.000Z',
+      updatedAt: '2026-12-23T01:00:00.000Z',
+    });
+    const relCodeWt = await manager.provisionCodeWorktree({ project, task: relTask });
+    await fs.writeFile(
+      path.join(relCodeWt.worktreePath, 'src', 'auth.ts'),
+      'export function login(): string {\n  return "hotfix-v2";\n}\n',
+      'utf8',
+    );
+    await runGit(relCodeWt.worktreePath, ['commit', '-am', 'Hotfix release-v2']);
+
+    const relMerge = await merger.mergeAcceptedTask({
+      project,
+      task: { ...relTask, codeBranch: relCodeWt.branch, codeWorktreePath: relCodeWt.worktreePath },
+      maintainerId: 'ou_maint_lead',
+      cleanupWorktreesOnMerge: true,
+    });
+    expect(relMerge.status).toBe('merged');
+    expect(relMerge.codeCommitSha).toBeTruthy();
+
+    // Primary checkout stayed on `develop` at original baseSha while `release-v2` advanced!
+    expect((await runGit(targetRepoPath, ['symbolic-ref', '--short', 'HEAD'])).stdout.trim()).toBe('develop');
+    expect(await getRefSha(targetRepoPath, 'refs/heads/develop')).toBe(baseSha);
+    expect(await getRefSha(targetRepoPath, 'refs/heads/release-v2')).toBe(relMerge.codeCommitSha);
+
+    // Paired cross-branch revert also succeeds without switching primary checkout!
+    const relRevert = await merger.revertMergedTask({
+      project,
+      task: store.readWorkflowState(project.name, 'hotfix-rel'),
+      maintainerId: 'ou_maint_lead',
+    });
+    expect(relRevert.status).toBe('reverted');
+    expect((await runGit(targetRepoPath, ['symbolic-ref', '--short', 'HEAD'])).stdout.trim()).toBe('develop');
+    expect(await getRefSha(targetRepoPath, 'refs/heads/develop')).toBe(baseSha);
+
+    // 2. Detached commit-SHA workflow preserves `specovo/code/<slug>` after merge teardown
+    const specDet = await manager.provisionSpecWorktree({ project, slug: 'detached-exp' });
+    await writeChangePackage({
+      specWorktreePath: specDet.worktreePath,
+      slug: 'detached-exp',
+      proposalMd: [
+        '# Change Proposal: Detached Experiment',
+        '',
+        '## Why',
+        'Branch from a specific commit SHA without merging into develop.',
+        '',
+        '## Affected Capabilities',
+        '- `auth/detached.md` (new)',
+        '',
+        '## Out of Scope',
+        '- None',
+        '',
+      ].join('\n'),
+      tasksMd: '- [x] 1.1 Build detached experiment\n',
+      deltas: {
+        'specs/auth/detached.md': '# Detached\n\n## Purpose & Scope\nDetached.\n\n## Requirements & Scenarios\n\n### Rule\nMust work.\n',
+      },
+    });
+    const detTask: ExecutionChangeState = {
+      slug: 'detached-exp',
+      project: project.name,
+      stage: 'merging',
+      codeBaseRef: baseSha,
+      specBranch: specDet.branch,
+      specWorktreePath: specDet.worktreePath,
+      approvalState: {
+        gate1: { status: 'approved', approvedBy: 'ou_maint_lead' },
+        gate2: { status: 'approved', approvedBy: 'ou_maint_lead' },
+      },
+    };
+    const detCodeWt = await manager.provisionCodeWorktree({ project, task: detTask });
+    expect(detCodeWt.targetBranch).toBeUndefined();
+    await fs.writeFile(path.join(detCodeWt.worktreePath, 'src', 'detached.ts'), 'export const x = 1;\n', 'utf8');
+    await runGit(detCodeWt.worktreePath, ['add', 'src/detached.ts']);
+    await runGit(detCodeWt.worktreePath, ['commit', '-m', 'Detached experiment']);
+    const detTipSha = (await getRefSha(detCodeWt.worktreePath, 'HEAD'))!;
+
+    const detMerge = await merger.mergeAcceptedTask({
+      project,
+      task: { ...detTask, codeBranch: detCodeWt.branch, codeWorktreePath: detCodeWt.worktreePath },
+      maintainerId: 'ou_maint_lead',
+      cleanupWorktreesOnMerge: true,
+    });
+    expect(detMerge.status).toBe('merged');
+    expect(detMerge.codeCommitSha).toBe(detTipSha);
+    // `develop` was untouched and `specovo/code/detached-exp` branch was preserved!
+    expect(await getRefSha(targetRepoPath, 'refs/heads/develop')).toBe(baseSha);
+    expect(await getRefSha(targetRepoPath, 'refs/heads/specovo/code/detached-exp')).toBe(detTipSha);
   });
 });

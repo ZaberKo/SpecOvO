@@ -270,18 +270,16 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(MultiProjectFeishuGateway).toBe(GlobalFeishuGateway);
 
     store.writeProjectConfig({
-      id: "alpha",
+      name: "alpha",
       repoPath: repoAlpha,
-      baseBranch: "main",
       chatId: "oc_alpha",
       maintainers: [],
       members: [],
       initialized: true,
     });
     store.writeProjectConfig({
-      id: "beta",
+      name: "beta",
       repoPath: repoBeta,
-      baseBranch: "develop",
       chatId: "oc_beta",
       maintainers: [],
       members: [],
@@ -496,9 +494,8 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
 
   it("syncs group roles on startup and immediately promotes chat_managers to Maintainer on chat events for approval cards", async () => {
     store.writeProjectConfig({
-      id: "order-svc",
+      name: "order-svc",
       repoPath: repoAlpha,
-      baseBranch: "develop",
       chatId: "oc_order_group",
       maintainers: [],
       members: [],
@@ -624,9 +621,8 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
   it("routes main-group @Bot and in-thread follow-ups (without @Bot) to the same threadId while ignoring unmentioned main-group chatter", async () => {
     store.updateFeishuConfig((curr) => ({ ...curr, botOpenId: "ou_global_bot" }));
     store.writeProjectConfig({
-      id: "order-svc",
+      name: "order-svc",
       repoPath: repoAlpha,
-      baseBranch: "main",
       chatId: "oc_order_group",
       maintainers: ["ou_owner"],
       members: ["ou_user_a", "ou_user_b"],
@@ -750,9 +746,8 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       globalAdmins: ["ou_global_admin"],
     }));
     store.writeProjectConfig({
-      id: "billing-svc",
+      name: "billing-svc",
       repoPath: repoBeta,
-      baseBranch: "main",
       chatId: "oc_billing_group",
       maintainers: ["ou_maintainer"],
       members: ["ou_regular_member", "ou_global_admin"],
@@ -1051,16 +1046,15 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     // Verify `projects/billing/project.jsonc` was created, roles synced, and onboarding turn fired!
     const createdBilling = store.readProjectConfig("billing");
     expect(createdBilling).toMatchObject({
-      id: "billing",
+      name: "billing",
       repoPath: billingRepoPath,
-      baseBranch: "develop",
       chatId: "oc_new_billing",
       maintainers: ["ou_billing_lead"],
       members: ["ou_dev_member", "ou_global_admin"],
       initialized: false,
     });
     expect(registeredProjects).toHaveLength(1);
-    expect(registeredProjects[0]?.id).toBe("billing");
+    expect(registeredProjects[0]?.name).toBe("billing");
     expect(gateway.listActiveProjectIds()).toContain("billing");
 
     expect(turns).toHaveLength(1);
@@ -1101,7 +1095,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(greenfieldRes.ok).toBe(true);
     const greenfieldProject = store.readProjectConfig("new-payments");
     expect(greenfieldProject.repoPath).toBe(path.join(managedReposDir, "new-payments"));
-    expect(greenfieldProject.baseBranch).toBe("main");
     await expect(fs.stat(path.join(managedReposDir, "new-payments", ".git"))).resolves.toBeTruthy();
 
     // 6. `globalAdmin` clones a remote repository via `http://127.0.0.1` without specifying a server path (`file://` is rejected)!
@@ -1144,7 +1137,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       }
       const clonedProject = store.readProjectConfig("billing-clone");
       expect(clonedProject.repoPath).toBe(path.join(managedReposDir, "billing-clone"));
-      expect(clonedProject.baseBranch).toBe("develop");
       expect(clonedProject.maintainers).toEqual(["ou_global_admin"]);
     } finally {
       await new Promise<void>((resolve) => gitHttpServer.close(() => resolve()));
@@ -1154,21 +1146,18 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
   });
 
   it("validates zero-path bind targets deterministically and fails closed on host paths, missing FEISHU_APP_SECRET, unconfigured appId, duplicate chatId, or overlapping repoPath", async () => {
-    expect(validateUnboundBindTarget({ target: "core", baseBranch: "main" })).toEqual({
+    expect(validateUnboundBindTarget({ target: "core" })).toEqual({
       ok: true,
       projectId: "core",
-      explicitBranch: "main",
     });
     expect(
       validateUnboundBindTarget({
         target: "https://github.com/acme/svc.git",
-        baseBranch: "develop",
       }),
     ).toEqual({
       ok: true,
       projectId: "svc",
       gitUrl: "https://github.com/acme/svc.git",
-      explicitBranch: "develop",
     });
     expect(
       validateUnboundBindTarget({
@@ -1254,18 +1243,16 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
 
     // 3. Duplicate `chatId` across projects fails closed
     store.writeProjectConfig({
-      id: "alpha",
+      name: "alpha",
       repoPath: repoAlpha,
-      baseBranch: "main",
       chatId: "oc_duplicate_group",
       maintainers: ["ou_owner"],
       members: [],
       initialized: true,
     });
     store.writeProjectConfig({
-      id: "beta",
+      name: "beta",
       repoPath: repoBeta,
-      baseBranch: "main",
       chatId: "oc_duplicate_group",
       maintainers: ["ou_owner"],
       members: [],
@@ -1285,9 +1272,8 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     const nestedRepo = path.join(repoAlpha, "packages", "sub-app");
     await fs.mkdir(nestedRepo, { recursive: true });
     store.writeProjectConfig({
-      id: "beta",
+      name: "beta",
       repoPath: nestedRepo,
-      baseBranch: "main",
       chatId: "oc_unique_beta",
       maintainers: ["ou_owner"],
       members: [],

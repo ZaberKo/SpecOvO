@@ -120,9 +120,8 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
     };
 
     const projectConfig: ProjectAgentConfig = {
-      id: 'proj-alpha',
+      name: 'proj-alpha',
       repoPath: targetRepoDir,
-      baseBranch: 'develop',
       initialized: true,
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1', 'ou_member_2'],
@@ -604,7 +603,7 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
 
     const approvedTask: TaskAgentState = {
       slug: 'fix-export',
-      projectId: 'proj-alpha',
+      project: 'proj-alpha',
       threadId: 'omt_live_build',
       requesterId: 'ou_member_1',
       stage: 'coding',
@@ -815,9 +814,8 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
     );
 
     const project = store.writeProjectConfig({
-      id: 'proj-store',
+      name: 'proj-store',
       repoPath: targetRepoDir,
-      baseBranch: 'develop',
       chatId: 'oc_chat_store',
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
@@ -832,7 +830,7 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
     const nowIso = new Date().toISOString();
     store.writeWorkflowState({
       slug: 'fix-export',
-      projectId: 'proj-store',
+      project: 'proj-store',
       threadId: 'omt_store_1',
       requesterId: 'ou_member_1',
       stage: 'coding',
@@ -973,6 +971,101 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
     expect(await fs.readFile(store.paths.projectOverrideConfigPath('proj-store'), 'utf8')).toBe(
       projectOverrideRawBefore,
     );
+
+    await manager.closeAll();
+  });
+
+  it('shares per-project MEMORY.md across threads (writable on Maintainer turns, read-only on Member turns) and forwards projectWriteAuthorized to bash', async () => {
+    const faux = fauxProvider({
+      provider: 'faux-memory',
+      models: [{ id: 'faux-mem-v1' }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const capturedBashAuth: boolean[] = [];
+    const capturedSystemPrompts: string[] = [];
+
+    const memoryPath = path.join(specovoHome, 'projects', 'proj-mem', 'MEMORY.md');
+    const projectCfg: ProjectAgentConfig = {
+      name: 'proj-mem',
+      repoPath: targetRepoDir,
+      initialized: true,
+      maintainers: ['ou_maint_1'],
+      members: ['ou_member_1'],
+    };
+
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models,
+      globalConfig: {
+        workflow: { orchestrator: { provider: 'faux-memory', model: 'faux-mem-v1' } },
+        development: { coder: { harness: 'claude', permission: 'auto' } },
+      },
+      bashExecutor: async (req) => {
+        capturedBashAuth.push(Boolean(req.projectWriteAuthorized));
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+      worktreePort: {},
+    });
+
+    // Thread A (Maintainer turn): writes a team convention into shared MEMORY.md & runs bash
+    faux.setResponses([
+      (ctx) => {
+        capturedSystemPrompts.push(extractPromptAndTools(ctx).promptText);
+        return fauxAssistantMessage(
+          [
+            fauxToolCall('write', {
+              path: memoryPath,
+              content: '# Project Memory\n\n- Default development branch: `dev`\n- Always run `pnpm lint` before commit.\n',
+            }),
+            fauxToolCall('bash', { command: 'git status' }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      },
+      fauxAssistantMessage('已记住团队开发习惯。'),
+    ]);
+    await manager.handleThreadMessage({
+      projectConfig: projectCfg,
+      threadId: 'omt_mem_a',
+      senderId: 'ou_maint_1',
+      messageText: '记住我们默认在 dev 分支开发',
+      sandboxStage: 'read_only',
+    });
+
+    // Verify MEMORY.md persisted on disk and Maintainer turn had `projectWriteAuthorized = true`
+    expect(await fs.readFile(memoryPath, 'utf8')).toContain('Default development branch: `dev`');
+    expect(capturedBashAuth).toEqual([true]);
+
+    // Thread B (Member turn): sees the updated MEMORY.md in system prompt, CANNOT write MEMORY.md, and gets `projectWriteAuthorized = false`!
+    faux.setResponses([
+      (ctx) => {
+        capturedSystemPrompts.push(extractPromptAndTools(ctx).promptText);
+        return fauxAssistantMessage(
+          [
+            fauxToolCall('write', {
+              path: memoryPath,
+              content: 'HACKED BY MEMBER',
+            }),
+            fauxToolCall('bash', { command: 'git status' }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      },
+      fauxAssistantMessage('收到，我们会遵循 dev 分支习惯。'),
+    ]);
+    await manager.handleThreadMessage({
+      projectConfig: projectCfg,
+      threadId: 'omt_mem_b',
+      senderId: 'ou_member_1',
+      messageText: '我们平时在哪个分支开发？',
+      sandboxStage: 'read_only',
+    });
+
+    expect(capturedSystemPrompts[1]).toContain('Default development branch: `dev`');
+    expect(capturedSystemPrompts[1]).toContain('Read-only on this Member turn');
+    expect(await fs.readFile(memoryPath, 'utf8')).not.toContain('HACKED BY MEMBER');
+    expect(capturedBashAuth).toEqual([true, false]);
 
     await manager.closeAll();
   });

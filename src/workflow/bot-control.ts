@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isVerifiedMaintainer } from '../execution/auth-guard.js';
+import { getSymbolicHeadBranch, isGitRepository } from '../execution/git.js';
 import type {
   ConfigPanelController,
   ProjectDashboardController,
@@ -52,10 +53,17 @@ export interface WorkflowStartRequest {
   readonly messageId: string;
   readonly senderId: string;
   readonly slug: string;
+  readonly baseRef?: string;
 }
 
 export type WorkflowStartResult =
-  | { readonly ok: true; readonly slug: string; readonly specWorktreePath: string }
+  | {
+      readonly ok: true;
+      readonly slug: string;
+      readonly specWorktreePath: string;
+      readonly codeBaseRef?: string;
+      readonly codeTargetBranch?: string;
+    }
   | { readonly ok: false; readonly reason: string };
 
 export interface BotControlServerOptions {
@@ -94,17 +102,17 @@ const SPECOVO_BOT_HELP = [
   '',
   'Commands:',
   '  status [--project <project>] [--workflow <slug>]',
-  '      Inspect accessible projects, active workflows, recent history, or a single workflow.',
+  '      Inspect accessible projects, current repo branch, active workflows, recent history, or a single workflow.',
   '  card config [--project <project>]',
   '      Send Global Config Card (DM without --project) or Project Config Card.',
   '  card dashboard [--project <project>]',
   '      Send the interactive Project Dashboard Card.',
   '  card approval --workflow <slug> [--project <project>]',
   '      Send a Maintainer anti-rubber-stamp DM approval card for a workflow.',
-  '  init <project> [--repo <git-url>] [--branch <branch>]',
+  '  init <project> [--repo <git-url>]',
   '      Initialize/connect a project repository for this unbound group (Global Admin only).',
-  '  start <workflow-slug>',
-  '      Start a new workflow in this bound group thread with a semantic ASCII kebab-case slug.',
+  '  start <workflow-slug> [--base <ref>]',
+  '      Start a new workflow in this bound group thread with a semantic ASCII kebab-case slug and optional Git base ref (branch, tag, or commit; defaults to current HEAD).',
 ].join('\n');
 
 export function resolveInternalSpecovoBotBinDir(): string {
@@ -190,6 +198,8 @@ function summarizeWorkflowItem(store: SpecovoStore, wf: WorkflowState): Record<s
   return {
     slug: wf.slug,
     stage: wf.stage,
+    ...(wf.codeBaseRef ? { codeBaseRef: wf.codeBaseRef } : {}),
+    ...(wf.codeTargetBranch ? { codeTargetBranch: wf.codeTargetBranch } : {}),
     ...(wf.riskTier ? { riskTier: wf.riskTier } : {}),
     ...(wf.revisionRound > 0 ? { revisionRound: wf.revisionRound } : {}),
     ...(reviewDocUrl ? { reviewDocUrl } : {}),
@@ -203,8 +213,12 @@ function summarizeWorkflowDetail(store: SpecovoStore, wf: WorkflowState): Record
   const reviewDocUrl = resolveReviewDocUrl(store, wf);
   return {
     slug: wf.slug,
-    project: wf.projectId,
+    project: wf.project,
     stage: wf.stage,
+    ...(wf.codeBaseRef ? { codeBaseRef: wf.codeBaseRef } : {}),
+    ...(wf.codeBaseSha ? { codeBaseSha: wf.codeBaseSha } : {}),
+    ...(wf.codeTargetBranch ? { codeTargetBranch: wf.codeTargetBranch } : {}),
+    ...(wf.codeBranch ? { codeBranch: wf.codeBranch } : {}),
     ...(wf.riskTier ? { riskTier: wf.riskTier } : {}),
     requesterId: wf.requesterId,
     ...(wf.requesterName ? { requesterName: wf.requesterName } : {}),
@@ -219,16 +233,16 @@ function summarizeWorkflowDetail(store: SpecovoStore, wf: WorkflowState): Record
   };
 }
 
-function summarizeProjectForCaller(
+async function summarizeProjectForCaller(
   store: SpecovoStore,
   project: ProjectConfig,
   role: 'Maintainer' | 'Member',
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const workflows = store
-    .listWorkflowSlugs(project.id)
+    .listWorkflowSlugs(project.name)
     .map((slug) => {
       try {
-        return store.readWorkflowState(project.id, slug);
+        return store.readWorkflowState(project.name, slug);
       } catch {
         return undefined;
       }
@@ -249,15 +263,24 @@ function summarizeProjectForCaller(
       updatedAt: w.updatedAt,
     }));
 
+  let currentBranch: string | undefined;
+  try {
+    if (await isGitRepository(project.repoPath)) {
+      currentBranch = (await getSymbolicHeadBranch(project.repoPath)) ?? undefined;
+    }
+  } catch {
+    // Non-fatal if repo is temporarily unreachable.
+  }
+
   return {
-    project: project.id,
+    project: project.name,
     yourRole: role,
     initialized: project.initialized,
-    baseBranch: project.baseBranch,
+    ...(currentBranch ? { currentBranch } : {}),
     activeWorkflows,
     recentHistory,
     totalWorkflows: workflows.length,
-    effectiveConfig: summarizeEffectiveRoles(store, project.id),
+    effectiveConfig: summarizeEffectiveRoles(store, project.name),
   };
 }
 
@@ -500,7 +523,7 @@ export class BotControlServer {
     }
     try {
       if (cmd === 'status') {
-        return this.handleStatus(claims, rest);
+        return await this.handleStatus(claims, rest);
       }
       if (cmd === 'card') {
         return await this.handleCard(claims, rest);
@@ -585,10 +608,10 @@ export class BotControlServer {
     };
   }
 
-  private handleStatus(
+  private async handleStatus(
     claims: BotTurnTokenPayload,
     args: readonly string[],
-  ): BotControlExecResult {
+  ): Promise<BotControlExecResult> {
     let requestedProject: string | undefined;
     let requestedWorkflow: string | undefined;
     for (let i = 0; i < args.length; ) {
@@ -622,7 +645,7 @@ export class BotControlServer {
           stdout: JSON.stringify({
             scope: 'bound_group',
             initialized: boundNow.initialized,
-            project: summarizeProjectForCaller(this.store, boundNow, role),
+            project: await summarizeProjectForCaller(this.store, boundNow, role),
           }),
         };
       }
@@ -641,12 +664,12 @@ export class BotControlServer {
       if (!resolved.ok) {
         return { ok: false, stdout: '', stderr: resolved.reason };
       }
-      const wf = this.store.getWorkflowState(resolved.project.id, requestedWorkflow);
+      const wf = this.store.getWorkflowState(resolved.project.name, requestedWorkflow);
       if (!wf) {
         return {
           ok: false,
           stdout: '',
-          stderr: `Workflow "${requestedWorkflow}" not found in project "${resolved.project.id}".`,
+          stderr: `Workflow "${requestedWorkflow}" not found in project "${resolved.project.name}".`,
         };
       }
       return {
@@ -668,7 +691,7 @@ export class BotControlServer {
         ok: true,
         stdout: JSON.stringify({
           scope: 'bound_group',
-          project: summarizeProjectForCaller(this.store, resolved.project, resolved.role),
+          project: await summarizeProjectForCaller(this.store, resolved.project, resolved.role),
         }),
       };
     }
@@ -683,10 +706,10 @@ export class BotControlServer {
         if (!role) {
           continue;
         }
-        if (requestedProject && project.id !== requestedProject) {
+        if (requestedProject && project.name !== requestedProject) {
           continue;
         }
-        accessibleProjects.push(summarizeProjectForCaller(this.store, project, role));
+        accessibleProjects.push(await summarizeProjectForCaller(this.store, project, role));
       } catch {
         // Skip invalid project record.
       }
@@ -765,7 +788,7 @@ export class BotControlServer {
           return { ok: false, stdout: '', stderr: resolved.reason };
         }
         const sent = await this.configPanel.sendProjectConfigCardDm(
-          resolved.project.id,
+          resolved.project.name,
           claims.senderId,
         );
         return {
@@ -773,7 +796,7 @@ export class BotControlServer {
           stdout: JSON.stringify({
             ok: true,
             card: 'project_config',
-            project: resolved.project.id,
+            project: resolved.project.name,
             cardId: sent.cardId,
           }),
         };
@@ -785,7 +808,7 @@ export class BotControlServer {
           return { ok: false, stdout: '', stderr: resolved.reason };
         }
         const sent = await this.configPanel.sendProjectConfigCardToGroup(
-          resolved.project.id,
+          resolved.project.name,
           claims.rootMessageId,
         );
         return {
@@ -793,7 +816,7 @@ export class BotControlServer {
           stdout: JSON.stringify({
             ok: true,
             card: 'project_config',
-            project: resolved.project.id,
+            project: resolved.project.name,
             cardId: sent.cardId,
           }),
         };
@@ -820,7 +843,7 @@ export class BotControlServer {
       }
       if (claims.scope === 'dm') {
         const sent = await this.dashboard.sendDashboardCardDm(
-          resolved.project.id,
+          resolved.project.name,
           claims.senderId,
         );
         return {
@@ -828,13 +851,13 @@ export class BotControlServer {
           stdout: JSON.stringify({
             ok: true,
             card: 'project_dashboard',
-            project: resolved.project.id,
+            project: resolved.project.name,
             cardId: sent.cardId,
           }),
         };
       }
       const sent = await this.dashboard.sendDashboardCardToGroup(
-        resolved.project.id,
+        resolved.project.name,
         claims.rootMessageId,
       );
       return {
@@ -842,7 +865,7 @@ export class BotControlServer {
         stdout: JSON.stringify({
           ok: true,
           card: 'project_dashboard',
-          project: resolved.project.id,
+          project: resolved.project.name,
           cardId: sent.cardId,
         }),
       };
@@ -875,7 +898,7 @@ export class BotControlServer {
         };
       }
       const res = await this.sendApprovalCard(
-        resolved.project.id,
+        resolved.project.name,
         requestedWorkflow,
         claims.senderId,
       );
@@ -887,7 +910,7 @@ export class BotControlServer {
         stdout: JSON.stringify({
           ok: true,
           card: 'approval',
-          project: resolved.project.id,
+          project: resolved.project.name,
           workflow: requestedWorkflow,
           gate: res.gate,
           round: res.round,
@@ -920,7 +943,6 @@ export class BotControlServer {
 
     let project: string | undefined;
     let repoUrl: string | undefined;
-    let baseBranch: string | undefined;
     for (let i = 0; i < args.length; ) {
       const repoFlag = parseFlagOption(args, i, '--repo');
       if (repoFlag) {
@@ -929,16 +951,13 @@ export class BotControlServer {
         i = repoFlag.nextIndex;
         continue;
       }
-      const branchFlag = parseFlagOption(args, i, '--branch');
-      if (branchFlag) {
-        if ('error' in branchFlag) return { ok: false, stdout: '', stderr: branchFlag.error };
-        baseBranch = branchFlag.value;
-        i = branchFlag.nextIndex;
-        continue;
-      }
       const tok = args[i]!;
       if (tok.startsWith('-')) {
-        return { ok: false, stdout: '', stderr: `Unsupported option "${tok}".` };
+        return {
+          ok: false,
+          stdout: '',
+          stderr: `Unsupported option "${tok}". Usage: specovo-bot init <project> [--repo <git-url>]`,
+        };
       }
       if (!project) {
         project = tok.trim();
@@ -952,7 +971,7 @@ export class BotControlServer {
       return {
         ok: false,
         stdout: '',
-        stderr: 'Usage: specovo-bot init <project> [--repo <git-url>] [--branch <branch>]',
+        stderr: 'Usage: specovo-bot init <project> [--repo <git-url>]',
       };
     }
     if (!SAFE_IDENTIFIER_PATTERN.test(project)) {
@@ -980,12 +999,12 @@ export class BotControlServer {
       senderId: claims.senderId,
       target: repoUrl ?? project,
       projectId: project,
-      ...(baseBranch ? { baseBranch } : {}),
       deferOnboardingTurn: true,
     });
     if (!res.ok) {
       return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
     }
+    this.store.ensureProjectMemoryFile(res.projectId);
     if (res.turn) {
       this.pendingOnboardingTurns.set(claims.chatId, res.turn);
     }
@@ -995,7 +1014,7 @@ export class BotControlServer {
       stdout: JSON.stringify({
         ok: true,
         project: res.projectId,
-        baseBranch: res.baseBranch,
+        ...(res.currentBranch ? { currentBranch: res.currentBranch } : {}),
       }),
     };
   }
@@ -1008,7 +1027,7 @@ export class BotControlServer {
       return {
         ok: false,
         stdout: '',
-        stderr: '`specovo-bot start <workflow-slug>` can only be run inside a bound project group.',
+        stderr: '`specovo-bot start <workflow-slug> [--base <ref>]` can only be run inside a bound project group.',
       };
     }
     if (!this.startBoundWorkflow) {
@@ -1016,15 +1035,33 @@ export class BotControlServer {
     }
 
     let slug: string | undefined;
-    for (const tok of args) {
+    let baseRef: string | undefined;
+    for (let i = 0; i < args.length; ) {
+      const baseFlag = parseFlagOption(args, i, '--base');
+      if (baseFlag) {
+        if ('error' in baseFlag) return { ok: false, stdout: '', stderr: baseFlag.error };
+        baseRef = baseFlag.value;
+        i = baseFlag.nextIndex;
+        continue;
+      }
+      const tok = args[i]!;
       if (tok.startsWith('-')) {
-        return { ok: false, stdout: '', stderr: `Unsupported option "${tok}". Usage: specovo-bot start <workflow-slug>` };
+        return {
+          ok: false,
+          stdout: '',
+          stderr: `Unsupported option "${tok}". Usage: specovo-bot start <workflow-slug> [--base <ref>]`,
+        };
       }
       if (!slug) {
         slug = tok.trim();
+        i += 1;
         continue;
       }
-      return { ok: false, stdout: '', stderr: `Unexpected extra argument "${tok}". Usage: specovo-bot start <workflow-slug>` };
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Unexpected extra argument "${tok}". Usage: specovo-bot start <workflow-slug> [--base <ref>]`,
+      };
     }
 
     if (!slug || !SEMANTIC_WORKFLOW_SLUG_PATTERN.test(slug)) {
@@ -1044,6 +1081,7 @@ export class BotControlServer {
       messageId: claims.messageId,
       senderId: claims.senderId,
       slug,
+      ...(baseRef ? { baseRef } : {}),
     });
     if (!res.ok) {
       return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
@@ -1053,6 +1091,8 @@ export class BotControlServer {
       stdout: JSON.stringify({
         ok: true,
         workflow: res.slug,
+        ...(res.codeBaseRef ? { baseRef: res.codeBaseRef } : {}),
+        ...(res.codeTargetBranch ? { targetBranch: res.codeTargetBranch } : {}),
       }),
     };
   }

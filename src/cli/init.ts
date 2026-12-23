@@ -16,9 +16,7 @@ export interface RunInitOptions {
   readonly homeDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly projectId?: string;
-  readonly projectName?: string;
   readonly repoPath?: string;
-  readonly baseBranch?: string;
   readonly chatId?: string;
   readonly withOverrideConfig?: boolean;
   readonly coderHarness?: CodingHarness;
@@ -50,10 +48,8 @@ function deriveProjectIdFromRepoPath(repoPath: string): string {
 }
 
 function renderProjectBindingTemplateJsonc(params: {
-  readonly projectId: string;
   readonly projectName: string;
   readonly repoPath: string;
-  readonly baseBranch: string;
   readonly chatId: string;
 }): string {
   const lines = [
@@ -61,11 +57,9 @@ function renderProjectBindingTemplateJsonc(params: {
     '// Per-project workflow/development overrides live in ./config.jsonc (same schema as ~/.specovo/config.jsonc).',
     '{',
     `  "$schema": ${JSON.stringify(PROJECT_CONFIG_SCHEMA_REF)},`,
-    `  "id": ${JSON.stringify(params.projectId)},`,
     `  "name": ${JSON.stringify(params.projectName)},`,
     '  // Absolute path to the local Git repository on this Linux host',
     `  "repoPath": ${JSON.stringify(params.repoPath)},`,
-    `  "baseBranch": ${JSON.stringify(params.baseBranch)},`,
     '  // Bound Feishu/Lark group chat ID (oc_...) routed by the global Feishu Bot',
     `  "chatId": ${JSON.stringify(params.chatId)},`,
     '  // Synced automatically from the Feishu group roster (Owner + Group Admins = Maintainers)',
@@ -151,28 +145,24 @@ export async function runInit(options: RunInitOptions = {}): Promise<InitReport>
     const repoForTemplate = resolvedRepoPath ?? '/path/to/your/repo';
     assertTargetRepoIsolated(store.homeDir, repoForTemplate);
     const template = renderProjectBindingTemplateJsonc({
-      projectId,
-      projectName: options.projectName?.trim() || projectId,
+      projectName: projectId,
       repoPath: repoForTemplate,
-      baseBranch: options.baseBranch?.trim() || 'main',
       chatId: options.chatId?.trim() || 'oc_replace_me',
     });
     atomicWriteFileSync(projectConfigPath, template, { mode: 0o600 });
+    store.ensureProjectMemoryFile(projectId);
     // Validate written file immediately against ProjectConfigSchema.
     store.readProjectConfig(projectId);
   } else if (
     resolvedRepoPath !== undefined ||
-    options.baseBranch !== undefined ||
-    options.chatId !== undefined ||
-    options.projectName !== undefined
+    options.chatId !== undefined
   ) {
     store.updateProjectConfig(projectId, (current) => ({
       ...current,
-      ...(options.projectName?.trim() ? { name: options.projectName.trim() } : {}),
       ...(resolvedRepoPath ? { repoPath: resolvedRepoPath } : {}),
-      ...(options.baseBranch?.trim() ? { baseBranch: options.baseBranch.trim() } : {}),
       ...(options.chatId?.trim() ? { chatId: options.chatId.trim() } : {}),
     }));
+    store.ensureProjectMemoryFile(projectId);
     projectUpdated = true;
   }
 

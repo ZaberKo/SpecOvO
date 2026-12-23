@@ -241,8 +241,7 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
     );
 
     // 5. Decoupled ProjectConfigSchema rejects legacy per-project appId/appSecretEnvVar/defaults
-    const missingBaseBranchProject = {
-      id: 'order-svc',
+    const missingNameProject = {
       repoPath: '/srv/repos/order-svc',
       chatId: 'oc_chat_1',
       maintainers: ['ou_m1'],
@@ -252,22 +251,21 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
     try {
       validateWithSchema(
         ProjectConfigSchema,
-        missingBaseBranchProject,
+        missingNameProject,
         'ProjectConfig',
       );
       expect.unreachable('Should have failed ProjectConfig validation');
     } catch (error) {
       const validationErr = error as SchemaValidationError;
-      expect(validationErr.issues.map((i) => i.path)).toContain('/baseBranch');
+      expect(validationErr.issues.map((i) => i.path)).toContain('/name');
     }
 
     expect(() =>
       validateWithSchema(
         ProjectConfigSchema,
         {
-          id: 'order-svc',
+          name: 'order-svc',
           repoPath: '/srv/repos/order-svc',
-          baseBranch: 'develop',
           appId: 'cli_legacy_mode_b',
           chatId: 'oc_chat_1',
           maintainers: ['ou_m1'],
@@ -279,24 +277,35 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
     ).toThrowError(SchemaValidationError);
 
     const validProject: ProjectConfig = {
-      id: 'order-svc',
+      name: 'order-svc',
       repoPath: '/srv/repos/order-svc',
-      baseBranch: 'develop',
       chatId: 'oc_chat_1',
       maintainers: ['ou_m1'],
       members: ['ou_u1'],
       initialized: true,
     };
     expect(
-      validateWithSchema(ProjectConfigSchema, validProject, 'ProjectConfig').baseBranch,
-    ).toBe('develop');
+      validateWithSchema(ProjectConfigSchema, validProject, 'ProjectConfig').name,
+    ).toBe('order-svc');
 
-    // 6. WorkflowStateSchema supports structured coder/reviewer partial overrides across all 11 stages
+    // Reject obsolete id / baseBranch fields (zero legacy compat shims)
+    expect(() =>
+      validateWithSchema(
+        ProjectConfigSchema,
+        { ...validProject, id: 'order-svc', baseBranch: 'main' },
+        'ProjectConfig',
+      ),
+    ).toThrowError(SchemaValidationError);
+
+    // 6. WorkflowStateSchema supports structured coder/reviewer partial overrides and codeBaseRef anchors across all 11 stages
     expect(WORKFLOW_STAGES).toHaveLength(11);
     for (const stage of WORKFLOW_STAGES) {
       const taskCandidate: WorkflowState = {
         slug: 'add-csv-export',
-        projectId: 'order-svc',
+        project: 'order-svc',
+        codeBaseRef: 'dev',
+        codeBaseSha: 'deadbeef',
+        codeTargetBranch: 'dev',
         threadId: 'omt_thread_1',
         requesterId: 'ou_u1',
         stage,

@@ -13,13 +13,13 @@ import {
   branchExists,
   ensureLooseBranchRef,
   getRefSha,
+  getSymbolicHeadBranch,
   hasAnyCommits,
   isGitRepository,
   runGit,
 } from './git.js';
 import {
   assertWithinBoundary,
-  validateBranchRefName,
   validateSafeIdentifier,
 } from './security.js';
 import {
@@ -30,6 +30,152 @@ import {
   type SpecWorktreeProvisionResult,
   WorktreeError,
 } from './types.js';
+
+/**
+ * Single authoritative trunk branch of every standalone `Spec Repo` (`projects/<project>/spec/`),
+ * mirrored 1:1 to Feishu Cloud Docs.
+ */
+export const SPEC_REPO_BRANCH = 'main';
+
+export interface ResolvedCodeBaseRef {
+  readonly baseRef: string;
+  readonly startPoint: string;
+  readonly baseCommitSha: string;
+  readonly targetBranch?: string;
+}
+
+/**
+ * Resolves an optional Git base ref (local branch, remote-tracking branch, tag, or commit SHA)
+ * in `targetRepoPath`. When `requestedBaseRef` is omitted, defaults to the repository's current `HEAD`.
+ */
+export async function resolveCodeBaseRef(
+  targetRepoPath: string,
+  requestedBaseRef?: string,
+  options?: { readonly initializeEmptyRepo?: boolean },
+): Promise<ResolvedCodeBaseRef> {
+  const resolvedRepo = path.resolve(targetRepoPath);
+  if (!(await isGitRepository(resolvedRepo))) {
+    throw new WorktreeError(
+      'WORKTREE_ERROR',
+      `Target Code Repo "${resolvedRepo}" is not an initialized Git repository.`,
+    );
+  }
+
+  const trimmed = requestedBaseRef?.trim();
+  const repoHasCommits = await hasAnyCommits(resolvedRepo);
+  const currentBranch = await getSymbolicHeadBranch(resolvedRepo);
+
+  // Handle brand-new empty Git repositories (unborn HEAD with zero commits).
+  if (!repoHasCommits) {
+    const unbornBranch = currentBranch ?? 'main';
+    if (trimmed && trimmed !== unbornBranch) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Git ref "${trimmed}" was not found in the empty project repository (unborn branch is "${unbornBranch}").`,
+      );
+    }
+    if (options?.initializeEmptyRepo) {
+      await runGit(resolvedRepo, [
+        'commit',
+        '--allow-empty',
+        '-m',
+        `Initialize empty ${unbornBranch} branch`,
+      ]);
+      const initSha = await getRefSha(resolvedRepo, 'HEAD');
+      if (!initSha) {
+        throw new WorktreeError(
+          'WORKTREE_ERROR',
+          `Failed to initialize empty repository on branch "${unbornBranch}".`,
+        );
+      }
+      return {
+        baseRef: unbornBranch,
+        startPoint: `refs/heads/${unbornBranch}`,
+        baseCommitSha: initSha,
+        targetBranch: unbornBranch,
+      };
+    }
+    return {
+      baseRef: unbornBranch,
+      startPoint: `refs/heads/${unbornBranch}`,
+      baseCommitSha: '',
+      targetBranch: unbornBranch,
+    };
+  }
+
+  if (trimmed !== undefined && trimmed.length > 0) {
+    if (
+      trimmed.startsWith('-') ||
+      /\s/.test(trimmed) ||
+      trimmed.includes('\0') ||
+      trimmed.includes('..') ||
+      trimmed.includes('~{')
+    ) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Invalid Git base ref "${trimmed}".`,
+      );
+    }
+
+    // 1. Local branch (`refs/heads/<ref>`) -> mergeable branch target!
+    const localBranchSha = await getRefSha(resolvedRepo, `refs/heads/${trimmed}`);
+    if (localBranchSha) {
+      return {
+        baseRef: trimmed,
+        startPoint: `refs/heads/${trimmed}`,
+        baseCommitSha: localBranchSha,
+        targetBranch: trimmed,
+      };
+    }
+
+    // 2. Arbitrary commit-ish (tag, commit SHA, `origin/<branch>`, `HEAD~1`, etc.) -> detached base!
+    const directSha = await getRefSha(resolvedRepo, trimmed);
+    if (directSha) {
+      return {
+        baseRef: trimmed,
+        startPoint: directSha,
+        baseCommitSha: directSha,
+      };
+    }
+
+    // 3. Remote-tracking fallback (`refs/remotes/origin/<ref>`).
+    const remoteSha = await getRefSha(resolvedRepo, `refs/remotes/origin/${trimmed}`);
+    if (remoteSha) {
+      return {
+        baseRef: trimmed,
+        startPoint: remoteSha,
+        baseCommitSha: remoteSha,
+      };
+    }
+
+    throw new WorktreeError(
+      'WORKTREE_ERROR',
+      `Git ref "${trimmed}" was not found in the project repository.`,
+    );
+  }
+
+  // Omitted `--base`: resolve from current repository `HEAD`.
+  const headSha = await getRefSha(resolvedRepo, 'HEAD');
+  if (!headSha) {
+    throw new WorktreeError(
+      'WORKTREE_ERROR',
+      'Unable to resolve current HEAD commit in the project repository.',
+    );
+  }
+  if (currentBranch) {
+    return {
+      baseRef: currentBranch,
+      startPoint: `refs/heads/${currentBranch}`,
+      baseCommitSha: headSha,
+      targetBranch: currentBranch,
+    };
+  }
+  return {
+    baseRef: headSha,
+    startPoint: headSha,
+    baseCommitSha: headSha,
+  };
+}
 
 export const INITIAL_OVERVIEW_SKELETON = `# System Overview
 
@@ -337,27 +483,25 @@ export class DualWorktreeManager {
   }
 
   /**
-   * Initializes the flattened standalone `Spec Repo` under `projects/<id>/spec/` if not yet created,
+   * Initializes the flattened standalone `Spec Repo` under `projects/<project>/spec/` if not yet created,
    * holding `OVERVIEW.md`, `CONSTITUTION.md`, `specs/`, and `changes/archive/` directly at root and
-   * pinning its primary working tree on `project.baseBranch` (never assuming `main`).
+   * pinning its single-trunk primary working tree on `main` (1:1 mirrored to Feishu Cloud Docs).
    */
   public async ensureSpecRepo(project: ExecutionProjectConfig): Promise<string> {
-    validateSafeIdentifier(project.id, 'project.id');
-    const baseBranch = validateBranchRefName(project.baseBranch, 'project.baseBranch');
+    validateSafeIdentifier(project.name, 'project.name');
     assertTargetRepoIsolated(this.specovoHome, project.repoPath);
-    const specRepoPath = this.getSpecRepoPath(project.id);
+    const specRepoPath = this.getSpecRepoPath(project.name);
 
     await fs.mkdir(specRepoPath, { recursive: true });
 
     const alreadyGit = await isGitRepository(specRepoPath);
     if (!alreadyGit) {
-      await runGit(specRepoPath, ['init', `--initial-branch=${baseBranch}`]);
+      await runGit(specRepoPath, ['init', `--initial-branch=${SPEC_REPO_BRANCH}`]);
     }
 
     const hasCommits = await hasAnyCommits(specRepoPath);
     if (!hasCommits) {
-      // Ensure HEAD points to configured baseBranch before creating the initial skeleton commit.
-      await runGit(specRepoPath, ['symbolic-ref', 'HEAD', `refs/heads/${baseBranch}`]);
+      await runGit(specRepoPath, ['symbolic-ref', 'HEAD', `refs/heads/${SPEC_REPO_BRANCH}`]);
       await fs.mkdir(path.join(specRepoPath, 'specs'), { recursive: true });
       await fs.mkdir(path.join(specRepoPath, 'changes', 'archive'), { recursive: true });
 
@@ -378,11 +522,11 @@ export class DualWorktreeManager {
       await runGit(specRepoPath, [
         'commit',
         '-m',
-        `Initialize Spec Repo skeleton on ${baseBranch}`,
+        `Initialize Spec Repo skeleton on ${SPEC_REPO_BRANCH}`,
       ]);
     }
 
-    await assertPrimaryCheckoutPinned(specRepoPath, baseBranch, 'Spec Repo');
+    await assertPrimaryCheckoutPinned(specRepoPath, SPEC_REPO_BRANCH, 'Spec Repo');
     return specRepoPath;
   }
 
@@ -403,36 +547,28 @@ export class DualWorktreeManager {
   }
 
   /**
-   * Verifies that both `Spec Repo` and `Target Code Repo` keep their primary checkouts
-   * pinned cleanly on `project.baseBranch`.
+   * Verifies that `Spec Repo` keeps its primary checkout pinned cleanly on `main`.
+   * (`Target Code Repo` is intentionally flexible and not locked to a static branch.)
    */
   public async verifyPrimaryCheckoutsPinned(
     project: ExecutionProjectConfig,
-    options?: { allowUnbornTargetRepo?: boolean },
   ): Promise<void> {
-    const baseBranch = validateBranchRefName(project.baseBranch, 'project.baseBranch');
-    const specRepoPath = this.getSpecRepoPath(project.id);
+    const specRepoPath = this.getSpecRepoPath(project.name);
     if (await isGitRepository(specRepoPath)) {
-      await assertPrimaryCheckoutPinned(specRepoPath, baseBranch, 'Spec Repo');
-    }
-    const targetRepoPath = path.resolve(project.repoPath);
-    if (await isGitRepository(targetRepoPath)) {
-      await assertPrimaryCheckoutPinned(targetRepoPath, baseBranch, 'Target Code Repo', {
-        allowUnbornHead: options?.allowUnbornTargetRepo ?? false,
-      });
+      await assertPrimaryCheckoutPinned(specRepoPath, SPEC_REPO_BRANCH, 'Spec Repo');
     }
   }
 
   /**
-   * Scans active sibling `Spec` worktrees under `projects/<id>/worktrees/<sibling>/spec` to detect
-   * overlapping `Affected Capabilities` without blocking parallel task execution.
+   * Scans active sibling `Spec` worktrees under `projects/<project>/worktrees/<sibling>/spec` to detect
+   * overlapping `Affected Capabilities` without blocking parallel workflow execution.
    */
   public async scanSiblingCapabilityOverlaps(
     project: ExecutionProjectConfig,
     slug: string,
     plannedCapabilities?: readonly string[],
   ): Promise<CapabilityOverlapNotice[]> {
-    validateSafeIdentifier(project.id, 'project.id');
+    validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(slug, 'slug');
 
     const targetCapabilities = new Set<string>();
@@ -445,7 +581,7 @@ export class DualWorktreeManager {
       }
     }
 
-    const ownSpecWorktreePath = this.getSpecWorktreePath(project.id, slug);
+    const ownSpecWorktreePath = this.getSpecWorktreePath(project.name, slug);
     try {
       await fs.access(ownSpecWorktreePath);
       const diskCaps = await collectChangeCapabilitiesFromSpecWorktree(ownSpecWorktreePath, slug);
@@ -460,7 +596,7 @@ export class DualWorktreeManager {
       return [];
     }
 
-    const worktreesDir = this.getProjectWorktreesDir(project.id);
+    const worktreesDir = this.getProjectWorktreesDir(project.name);
     let siblingEntries;
     try {
       siblingEntries = await fs.readdir(worktreesDir, { withFileTypes: true });
@@ -470,7 +606,7 @@ export class DualWorktreeManager {
 
     const notices: CapabilityOverlapNotice[] = [];
     for (const entry of siblingEntries) {
-      if (!entry.isDirectory() || entry.name === slug) {
+      if (!entry.isDirectory() || entry.name === slug || entry.name.startsWith('.')) {
         continue;
       }
       const siblingSlug = entry.name;
@@ -505,8 +641,8 @@ export class DualWorktreeManager {
   }
 
   /**
-   * Provisions an isolated `Spec worktree` (`projects/<id>/worktrees/<slug>/spec`) on branch
-   * `specovo/spec/<slug>` off `project.baseBranch` at thread intake and scans sibling active
+   * Provisions an isolated `Spec worktree` (`projects/<project>/worktrees/<slug>/spec`) on branch
+   * `specovo/spec/<slug>` off `Spec Repo` `main` at thread intake and scans sibling active
    * worktrees for `Affected Capabilities` overlaps.
    */
   public async provisionSpecWorktree(options: {
@@ -515,27 +651,18 @@ export class DualWorktreeManager {
     plannedCapabilities?: readonly string[];
   }): Promise<SpecWorktreeProvisionResult> {
     const { project, slug, plannedCapabilities } = options;
-    validateSafeIdentifier(project.id, 'project.id');
+    validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(slug, 'slug');
-    const baseBranch = validateBranchRefName(project.baseBranch, 'project.baseBranch');
 
     const specRepoPath = await this.ensureSpecRepo(project);
-    if (await isGitRepository(path.resolve(project.repoPath))) {
-      await assertPrimaryCheckoutPinned(
-        path.resolve(project.repoPath),
-        baseBranch,
-        'Target Code Repo',
-        { allowUnbornHead: true },
-      );
-    }
 
-    const worktreePath = this.getSpecWorktreePath(project.id, slug);
+    const worktreePath = this.getSpecWorktreePath(project.name, slug);
     const branch = this.getSpecBranchName(slug);
-    const baseCommitSha = await getRefSha(specRepoPath, `refs/heads/${baseBranch}`);
+    const baseCommitSha = await getRefSha(specRepoPath, `refs/heads/${SPEC_REPO_BRANCH}`);
     if (!baseCommitSha) {
       throw new WorktreeError(
         'WORKTREE_ERROR',
-        `Configured baseBranch "${baseBranch}" has no commit in Spec Repo "${specRepoPath}".`,
+        `Spec Repo trunk branch "${SPEC_REPO_BRANCH}" has no commit in "${specRepoPath}".`,
       );
     }
 
@@ -548,12 +675,19 @@ export class DualWorktreeManager {
       if (hasBranch) {
         await runGit(specRepoPath, ['worktree', 'add', worktreePath, branch]);
       } else {
-        await runGit(specRepoPath, ['worktree', 'add', '-b', branch, worktreePath, baseBranch]);
+        await runGit(specRepoPath, [
+          'worktree',
+          'add',
+          '-b',
+          branch,
+          worktreePath,
+          SPEC_REPO_BRANCH,
+        ]);
       }
     }
 
     await ensureLooseBranchRef(specRepoPath, path.join(specRepoPath, '.git'), branch);
-    await assertPrimaryCheckoutPinned(specRepoPath, baseBranch, 'Spec Repo');
+    await assertPrimaryCheckoutPinned(specRepoPath, SPEC_REPO_BRANCH, 'Spec Repo');
 
     const overlaps = await this.scanSiblingCapabilityOverlaps(project, slug, plannedCapabilities);
 
@@ -562,16 +696,17 @@ export class DualWorktreeManager {
       branch,
       worktreePath,
       specRepoPath,
-      baseBranch,
+      baseBranch: SPEC_REPO_BRANCH,
       baseCommitSha,
       overlaps,
     };
   }
 
   /**
-   * Provisions an isolated `Code worktree` (`projects/<id>/worktrees/<slug>/code`) on branch
-   * `specovo/code/<slug>` off `project.baseBranch` strictly after deterministic backend
-   * verification of a `Maintainer`'s Gate-1 approval.
+   * Provisions an isolated `Code worktree` (`projects/<project>/worktrees/<slug>/code`) on branch
+   * `specovo/code/<slug>` starting from the workflow's `codeBaseRef` (branch, tag, or commit SHA;
+   * defaulting to current `Target Code Repo` `HEAD` when omitted) strictly after deterministic
+   * backend verification of a `Maintainer`'s Gate-1 approval.
    */
   public async provisionCodeWorktree(options: {
     project: ExecutionProjectConfig;
@@ -579,9 +714,8 @@ export class DualWorktreeManager {
     maintainerId?: string;
   }): Promise<CodeWorktreeProvisionResult> {
     const { project, task, maintainerId } = options;
-    validateSafeIdentifier(project.id, 'project.id');
+    validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(task.slug, 'task.slug');
-    const baseBranch = validateBranchRefName(project.baseBranch, 'project.baseBranch');
 
     // Deterministic backend Gate-1 Maintainer authorization check (refuses intake / unapproved plan_review).
     const approvedBy = resolveVerifiedGate1Approver(project, task, maintainerId);
@@ -594,7 +728,7 @@ export class DualWorktreeManager {
       );
     }
 
-    const worktreePath = this.getCodeWorktreePath(project.id, task.slug);
+    const worktreePath = this.getCodeWorktreePath(project.name, task.slug);
     if (
       worktreePath === targetRepoPath ||
       worktreePath.startsWith(`${targetRepoPath}${path.sep}`)
@@ -605,24 +739,10 @@ export class DualWorktreeManager {
       );
     }
 
-    await assertPrimaryCheckoutPinned(targetRepoPath, baseBranch, 'Target Code Repo', {
-      allowUnbornHead: true,
+    const resolvedBase = await resolveCodeBaseRef(targetRepoPath, task.codeBaseRef, {
+      initializeEmptyRepo: true,
     });
-    if (!(await hasAnyCommits(targetRepoPath))) {
-      await runGit(targetRepoPath, [
-        'commit',
-        '--allow-empty',
-        '-m',
-        `Initialize empty ${baseBranch} base branch`,
-      ]);
-    }
-    const baseCommitSha = await getRefSha(targetRepoPath, `refs/heads/${baseBranch}`);
-    if (!baseCommitSha) {
-      throw new WorktreeError(
-        'WORKTREE_ERROR',
-        `Configured baseBranch "${baseBranch}" does not exist in Target Code Repo "${targetRepoPath}".`,
-      );
-    }
+    const targetBranch = task.codeTargetBranch ?? resolvedBase.targetBranch;
 
     await runGit(targetRepoPath, ['worktree', 'prune']);
     await fs.mkdir(path.dirname(worktreePath), { recursive: true });
@@ -634,27 +754,34 @@ export class DualWorktreeManager {
       if (hasBranch) {
         await runGit(targetRepoPath, ['worktree', 'add', worktreePath, branch]);
       } else {
-        await runGit(targetRepoPath, ['worktree', 'add', '-b', branch, worktreePath, baseBranch]);
+        await runGit(targetRepoPath, [
+          'worktree',
+          'add',
+          '-b',
+          branch,
+          worktreePath,
+          resolvedBase.startPoint,
+        ]);
       }
     }
 
     await ensureLooseBranchRef(targetRepoPath, path.join(targetRepoPath, '.git'), branch);
-    await assertPrimaryCheckoutPinned(targetRepoPath, baseBranch, 'Target Code Repo');
 
     return {
       slug: task.slug,
       branch,
       worktreePath,
       targetRepoPath,
-      baseBranch,
-      baseCommitSha,
+      baseRef: resolvedBase.baseRef,
+      baseCommitSha: resolvedBase.baseCommitSha,
+      ...(targetBranch ? { targetBranch } : {}),
       approvedBy,
     };
   }
 
   /**
-   * Whole-worktree cleanup helper used during `[ Abandon & Close ]` task teardown:
-   * discards the task's `Code worktree` and `specovo/code/<slug>` branch as a single
+   * Whole-worktree cleanup helper used during `[ Abandon & Close ]` workflow teardown:
+   * discards the workflow's `Code worktree` and `specovo/code/<slug>` branch as a single
    * unit while leaving `Target Code Repo` untouched.
    */
   public async rollbackCodeWorktree(options: {
@@ -662,18 +789,16 @@ export class DualWorktreeManager {
     slug: string;
   }): Promise<{ removedWorktree: boolean; deletedBranch: boolean }> {
     const { project, slug } = options;
-    validateSafeIdentifier(project.id, 'project.id');
+    validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(slug, 'slug');
-    const baseBranch = validateBranchRefName(project.baseBranch, 'project.baseBranch');
 
     const targetRepoPath = path.resolve(project.repoPath);
-    const codeWorktreePath = this.getCodeWorktreePath(project.id, slug);
+    const codeWorktreePath = this.getCodeWorktreePath(project.name, slug);
     const codeBranch = this.getCodeBranchName(slug);
 
-    // Ensure codeWorktreePath is strictly inside SPECOVO_HOME/projects/<id>/worktrees/<slug>
     assertWithinBoundary(
       codeWorktreePath,
-      this.getTaskWorktreeRoot(project.id, slug),
+      this.getTaskWorktreeRoot(project.name, slug),
       'codeWorktreePath',
     );
 
@@ -704,33 +829,31 @@ export class DualWorktreeManager {
         await runGit(targetRepoPath, ['branch', '-D', codeBranch]);
         deletedBranch = true;
       }
-
-      if (await hasAnyCommits(targetRepoPath)) {
-        await assertPrimaryCheckoutPinned(targetRepoPath, baseBranch, 'Target Code Repo');
-      }
     }
 
     return { removedWorktree, deletedBranch };
   }
 
   /**
-   * Tears down both `Code worktree` and `Spec worktree` for an abandoned or completed task.
+   * Tears down both `Code worktree` and `Spec worktree` for an abandoned or completed workflow.
    */
   public async teardownTaskWorktrees(options: {
     project: ExecutionProjectConfig;
     slug: string;
     deleteBranches?: boolean;
+    preserveCodeBranch?: boolean;
   }): Promise<void> {
     const { project, slug } = options;
     const deleteBranches = options.deleteBranches ?? true;
-    validateSafeIdentifier(project.id, 'project.id');
+    const deleteCodeBranch = deleteBranches && !options.preserveCodeBranch;
+    validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(slug, 'slug');
 
-    if (deleteBranches) {
+    if (deleteCodeBranch) {
       await this.rollbackCodeWorktree({ project, slug });
     } else {
       const targetRepoPath = path.resolve(project.repoPath);
-      const codeWorktreePath = this.getCodeWorktreePath(project.id, slug);
+      const codeWorktreePath = this.getCodeWorktreePath(project.name, slug);
       if (await isGitRepository(targetRepoPath)) {
         await runGit(targetRepoPath, ['worktree', 'remove', '--force', codeWorktreePath], {
           allowFailure: true,
@@ -740,8 +863,8 @@ export class DualWorktreeManager {
       }
     }
 
-    const specRepoPath = this.getSpecRepoPath(project.id);
-    const specWorktreePath = this.getSpecWorktreePath(project.id, slug);
+    const specRepoPath = this.getSpecRepoPath(project.name);
+    const specWorktreePath = this.getSpecWorktreePath(project.name, slug);
     const specBranch = this.getSpecBranchName(slug);
 
     if (await isGitRepository(specRepoPath)) {
@@ -756,7 +879,7 @@ export class DualWorktreeManager {
       }
     }
 
-    const taskRoot = this.getTaskWorktreeRoot(project.id, slug);
+    const taskRoot = this.getTaskWorktreeRoot(project.name, slug);
     try {
       const remaining = await fs.readdir(taskRoot);
       if (remaining.length === 0) {

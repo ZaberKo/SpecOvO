@@ -706,7 +706,7 @@ export class FeishuBotSessionManager {
         'Follow the `feishu-control` skill strictly:',
         '- NEVER ask users to memorize rigid CLI syntax and NEVER reveal server filesystem paths.',
         '- Explain clearly when needed: to create a brand-new repository, they just give a short project name (e.g. `demo-calc`); to connect an existing remote repository, they paste its remote Git URL (`https://...`, `ssh://...`, `git@...`).',
-        '- Once they provide a project name or remote Git URL, immediately run `specovo-bot init <project> [--repo <git-url>] [--branch <branch>]` via `bash`.',
+        '- Once they provide a project name or remote Git URL, immediately run `specovo-bot init <project> [--repo <git-url>]` via `bash` (do not pass a `--branch` flag).',
         '- If `specovo-bot init` succeeds, Day-0 Spec onboarding has already started in this thread — reply with a single concise confirmation sentence.',
       ].join('\n');
 
@@ -738,7 +738,7 @@ export class FeishuBotSessionManager {
             return {
               text:
                 replyText.trim() ||
-                `Initialized project \`${boundNow.id}\` (branch: \`${boundNow.baseBranch}\`).`,
+                `Initialized project \`${boundNow.name}\`.`,
             };
           }
           return { text: replyText };
