@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { isVerifiedMaintainer } from "../../execution/auth-guard.js";
@@ -34,7 +37,6 @@ import type {
 import { assertValidCardV2Schema } from "./schema-guard.js";
 
 export const CONFIG_CARD_ACTIONS = {
-  SELECT_PROVIDER: "cfg.provider",
   TOGGLE_ADVANCED: "cfg.advanced",
   SAVE_ALL: "cfg.save",
   RESET_ALL: "cfg.reset",
@@ -51,43 +53,15 @@ const PERMISSION_LABELS: Readonly<Record<DevelopmentPermission, string>> = {
 };
 
 const UNSET_SENTINEL = "__unset__";
-const CUSTOM_MODEL_SENTINEL = "__custom__";
 /**
  * Feishu CardKit JSON 2.0 enforces a strict 200-node cap (`code: 300305`)
- * across all `{ tag }` objects in the card (including `plain_text` labels
- * inside `select_static.options`). Capping the 2 provider dropdowns at 22
- * and the 2 model dropdowns at 24 keeps even the worst-case `+ Advanced`
- * 4-role card (e.g. both roles on `openrouter`) safely <= 194 nodes.
+ * across all `{ tag }` objects in the serialized card tree (including
+ * `plain_text` labels inside `select_static.options`).
+ * With unified searchable `provider/model` dropdowns (`o_mdl` & `s_mdl`) and
+ * 106 fixed tagged nodes in worst-case `+ Advanced` mode, capping each
+ * workflow dropdown at 44 options keeps the entire card strictly <= 194 nodes.
  */
-const MAX_PROVIDER_DROPDOWN_OPTIONS = 22;
-const MAX_MODEL_DROPDOWN_OPTIONS = 24;
-
-const PRIORITY_PROVIDERS: readonly string[] = [
-  "anthropic",
-  "openai",
-  "openai-codex",
-  "google",
-  "deepseek",
-  "openrouter",
-  "kimi-coding",
-  "xai",
-  "minimax",
-  "minimax-cn",
-  "moonshotai",
-  "moonshotai-cn",
-  "zai",
-  "zai-coding-cn",
-  "qwen-token-plan",
-  "qwen-token-plan-cn",
-  "github-copilot",
-  "groq",
-  "mistral",
-  "together",
-  "fireworks",
-  "azure",
-  "google-vertex",
-  "amazon-bedrock",
-];
+const MAX_WORKFLOW_MODEL_OPTIONS = 44;
 
 const ALLOWED_ADVANCED_WORKFLOW_KEYS = new Set([
   "provider",
@@ -114,13 +88,117 @@ const STORED_ADVANCED_WORKFLOW_KEYS = new Set([
 export interface ConfigProviderCatalog {
   listProviders(): Array<{ id: string; label: string }>;
   listModels(providerId: string): Array<{ id: string; label: string }>;
+  /**
+   * Optional list of provider IDs authenticated in `auth.json`
+   * (`~/.specovo/auth.json` + `~/.pi/agent/auth.json`).
+   * When provided, workflow `provider/model` dropdowns enumerate ONLY models
+   * from these authenticated providers (plus the currently configured value).
+   */
+  listAuthenticatedProviders?(): string[];
+}
+
+function isValidAuthJsonCredential(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.type === "api_key") {
+    return record.key === undefined || typeof record.key === "string";
+  }
+  if (record.type === "oauth") {
+    return (
+      typeof record.refresh === "string" &&
+      typeof record.access === "string" &&
+      typeof record.expires === "number"
+    );
+  }
+  return false;
+}
+
+function readAuthJsonProviderKeysSync(filePath: string | null | undefined): string[] {
+  if (!filePath) {
+    return [];
+  }
+  try {
+    if (!fs.existsSync(filePath)) {
+      return [];
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return [];
+    }
+    const keys: string[] = [];
+    for (const [providerId, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      const cleanId = providerId.trim();
+      if (cleanId && isValidAuthJsonCredential(entry)) {
+        keys.push(cleanId);
+      }
+    }
+    return keys;
+  } catch {
+    return [];
+  }
+}
+
+function resolveDefaultPiAuthJsonPath(env: NodeJS.ProcessEnv = process.env): string {
+  const customAgentDir = env.PI_CODING_AGENT_DIR?.trim();
+  if (customAgentDir) {
+    return path.join(customAgentDir, "auth.json");
+  }
+  const home = env.HOME?.trim() || os.homedir();
+  return path.join(home, ".pi", "agent", "auth.json");
 }
 
 /**
- * Default provider/model catalog backed by `@earendil-works/pi-ai` `builtinModels()`.
+ * Synchronously reads authenticated provider IDs from `~/.specovo/auth.json`
+ * and optional host `~/.pi/agent/auth.json` without exposing any secret values.
  */
-export function createPiAiProviderCatalog(models?: Models): ConfigProviderCatalog {
-  const registry = models ?? builtinModels();
+export function readAuthenticatedAuthJsonProviders(options: {
+  readonly specovoAuthPath?: string | null;
+  readonly piAuthPath?: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+}): string[] {
+  const effectivePiPath =
+    options.piAuthPath === undefined
+      ? resolveDefaultPiAuthJsonPath(options.env)
+      : options.piAuthPath;
+  const set = new Set<string>();
+  for (const id of readAuthJsonProviderKeysSync(options.specovoAuthPath)) {
+    set.add(id);
+  }
+  for (const id of readAuthJsonProviderKeysSync(effectivePiPath)) {
+    set.add(id);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b));
+}
+
+export interface CreatePiAiProviderCatalogOptions {
+  readonly models?: Models;
+  readonly specovoAuthPath?: string | null;
+  readonly piAuthPath?: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Default provider/model catalog backed by `@earendil-works/pi-ai` `builtinModels()`,
+ * optionally scoped to providers authenticated in `auth.json` (`~/.specovo/auth.json`
+ * + `~/.pi/agent/auth.json`).
+ */
+export function createPiAiProviderCatalog(
+  modelsOrOptions?: Models | CreatePiAiProviderCatalogOptions,
+): ConfigProviderCatalog {
+  const isModelsArg =
+    modelsOrOptions !== undefined &&
+    typeof (modelsOrOptions as Models).getProviders === "function";
+  const opts: CreatePiAiProviderCatalogOptions = isModelsArg
+    ? { models: modelsOrOptions as Models }
+    : ((modelsOrOptions as CreatePiAiProviderCatalogOptions | undefined) ?? {});
+
+  const registry = opts.models ?? builtinModels();
+  const hasAuthPaths =
+    opts.specovoAuthPath !== undefined || opts.piAuthPath !== undefined;
+
   return {
     listProviders(): Array<{ id: string; label: string }> {
       return registry
@@ -137,17 +215,26 @@ export function createPiAiProviderCatalog(models?: Models): ConfigProviderCatalo
         return [];
       }
       const rawModels = registry.getModels(cleanProvider) ?? [];
-      return rawModels.slice(0, MAX_MODEL_DROPDOWN_OPTIONS).map((m) => ({
+      return rawModels.map((m) => ({
         id: m.id,
         label: m.id,
       }));
     },
+    ...(hasAuthPaths
+      ? {
+          listAuthenticatedProviders(): string[] {
+            return readAuthenticatedAuthJsonProviders({
+              specovoAuthPath: opts.specovoAuthPath,
+              piAuthPath: opts.piAuthPath,
+              env: opts.env,
+            });
+          },
+        }
+      : {}),
   };
 }
 
 export interface ConfigCardViewState {
-  readonly orchProvider?: string;
-  readonly subProvider?: string;
   readonly showAdvanced?: boolean;
 }
 
@@ -158,11 +245,11 @@ export interface BuildConfigCardParams {
   readonly globalConfig: Config;
   readonly projectOverrideConfig?: Config;
   readonly effective: ResolvedEffectiveConfig;
-  /** Draft providers selected in dropdowns before `[ Save ]` is clicked. */
-  readonly draftProviders?: {
-    readonly orchestrator?: string;
-    readonly subagent?: string;
-  };
+  /**
+   * Optional explicit list of authenticated `auth.json` provider IDs.
+   * Overrides `catalog.listAuthenticatedProviders()` when provided.
+   */
+  readonly authenticatedProviders?: readonly string[];
   readonly showAdvanced?: boolean;
   readonly catalog?: ConfigProviderCatalog;
 }
@@ -312,97 +399,137 @@ function formatCliArgsForInput(args: readonly string[]): string {
     .join(" ");
 }
 
-function buildProviderOptions(
-  catalog: ConfigProviderCatalog,
-  selectedProvider: string,
-): CardKitV2SelectOption[] {
-  const providers = catalog.listProviders();
-  const byId = new Map(providers.map((p) => [p.id, p]));
-  const seen = new Set<string>();
-  const options: CardKitV2SelectOption[] = [];
-
-  const pushProvider = (id: string, customLabel?: string) => {
-    if (!id || seen.has(id) || options.length >= MAX_PROVIDER_DROPDOWN_OPTIONS) {
-      return;
-    }
-    seen.add(id);
-    options.push({
-      text: { tag: "plain_text", content: customLabel ?? id },
-      value: id,
-    });
-  };
-
-  if (selectedProvider) {
-    pushProvider(
-      selectedProvider,
-      byId.has(selectedProvider) ? selectedProvider : `${selectedProvider} (custom)`,
-    );
-  }
-
-  for (const preferredId of PRIORITY_PROVIDERS) {
-    if (byId.has(preferredId)) {
-      pushProvider(preferredId);
-    }
-  }
-
-  for (const p of providers) {
-    pushProvider(p.id);
-  }
-
-  if (options.length === 0) {
-    options.push({
-      text: { tag: "plain_text", content: selectedProvider || "anthropic" },
-      value: selectedProvider || "anthropic",
-    });
-  }
-  return options;
+function formatProviderModelValue(provider: string, model: string): string {
+  return `${provider}/${model}`;
 }
 
-function buildModelOptionsForProvider(
-  catalog: ConfigProviderCatalog,
-  providerId: string,
-  preferredModelId?: string,
-): { options: CardKitV2SelectOption[]; initialOption: string } {
-  const models = catalog.listModels(providerId);
+function formatProviderModelLabel(
+  provider: string,
+  model: string,
+  suffix?: string,
+): string {
+  const base = `${provider} / ${model}`;
+  const full = suffix ? `${base} ${suffix}` : base;
+  return full.length > 72 ? `${full.slice(0, 69)}...` : full;
+}
+
+function splitProviderModelValue(
+  raw: string,
+): { provider: string; model: string } | undefined {
+  const trimmed = raw.trim();
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx <= 0 || slashIdx >= trimmed.length - 1) {
+    return undefined;
+  }
+  const provider = trimmed.slice(0, slashIdx).trim();
+  const model = trimmed.slice(slashIdx + 1).trim();
+  if (!provider || !model) {
+    return undefined;
+  }
+  return { provider, model };
+}
+
+/**
+ * Water-filling fair quota allocation across authenticated providers so compact
+ * providers (`deepseek`, `zai`) always retain 100% of their models while huge
+ * catalogs (`openai`, `openrouter`) smoothly fill the remaining budget up to
+ * `MAX_WORKFLOW_MODEL_OPTIONS` (48), preferring newer/higher-version models first.
+ */
+function buildAuthenticatedWorkflowModelOptions(params: {
+  readonly catalog: ConfigProviderCatalog;
+  readonly authenticatedProviders: readonly string[];
+  readonly currentProvider: string;
+  readonly currentModel: string;
+}): { options: CardKitV2SelectOption[]; initialOption: string } {
+  const { catalog, authenticatedProviders, currentProvider, currentModel } = params;
+  const authSet = new Set(authenticatedProviders);
+  const currentValue = formatProviderModelValue(currentProvider, currentModel);
   const options: CardKitV2SelectOption[] = [];
   const seen = new Set<string>();
 
-  for (const m of models) {
-    if (seen.has(m.id)) {
-      continue;
-    }
-    seen.add(m.id);
-    options.push({
-      text: { tag: "plain_text", content: m.label.slice(0, 72) },
-      value: m.id,
-    });
-  }
-
-  const trimmedPref = preferredModelId?.trim();
-  if (trimmedPref && seen.has(trimmedPref)) {
-    return { options, initialOption: trimmedPref };
-  }
-
-  if (trimmedPref) {
-    options.unshift({
-      text: { tag: "plain_text", content: trimmedPref },
-      value: trimmedPref,
-    });
-    return {
-      options: options.slice(0, MAX_MODEL_DROPDOWN_OPTIONS),
-      initialOption: trimmedPref,
-    };
-  }
-
-  if (options.length > 0) {
-    return { options, initialOption: options[0]!.value };
-  }
-
+  const currentIsAuth = authSet.has(currentProvider);
+  seen.add(currentValue);
   options.push({
-    text: { tag: "plain_text", content: "Custom model (set in Advanced)" },
-    value: CUSTOM_MODEL_SENTINEL,
+    text: {
+      tag: "plain_text",
+      content: formatProviderModelLabel(
+        currentProvider,
+        currentModel,
+        currentIsAuth ? undefined : "(not in auth.json)",
+      ),
+    },
+    value: currentValue,
   });
-  return { options, initialOption: CUSTOM_MODEL_SENTINEL };
+
+  // Collect candidate models per authenticated provider (newest/highest-sorted first).
+  const orderedProviders = [...authSet].sort((a, b) => {
+    if (a === currentProvider) return -1;
+    if (b === currentProvider) return 1;
+    return a.localeCompare(b);
+  });
+
+  const providerBuckets: Array<{ providerId: string; models: string[] }> = [];
+  for (const providerId of orderedProviders) {
+    const models = catalog
+      .listModels(providerId)
+      .map((m) => m.id.trim())
+      .filter((id) => id.length > 0 && !seen.has(formatProviderModelValue(providerId, id)))
+      .reverse();
+    if (models.length > 0) {
+      providerBuckets.push({ providerId, models });
+    }
+  }
+
+  let remainingSlots = Math.max(0, MAX_WORKFLOW_MODEL_OPTIONS - options.length);
+  const quotas = new Map<string, number>();
+
+  // Fair water-filling quota distribution so small providers never get crowded out.
+  let activeBuckets = providerBuckets.filter((b) => b.models.length > 0);
+  while (remainingSlots > 0 && activeBuckets.length > 0) {
+    const fairShare = Math.max(1, Math.floor(remainingSlots / activeBuckets.length));
+    let consumedThisRound = 0;
+    const nextActive: typeof activeBuckets = [];
+    for (const bucket of activeBuckets) {
+      if (remainingSlots <= 0) {
+        break;
+      }
+      const already = quotas.get(bucket.providerId) ?? 0;
+      const available = bucket.models.length - already;
+      const take = Math.min(available, fairShare, remainingSlots);
+      if (take > 0) {
+        quotas.set(bucket.providerId, already + take);
+        remainingSlots -= take;
+        consumedThisRound += take;
+      }
+      if (already + take < bucket.models.length) {
+        nextActive.push(bucket);
+      }
+    }
+    if (consumedThisRound === 0) {
+      break;
+    }
+    activeBuckets = nextActive;
+  }
+
+  for (const bucket of providerBuckets) {
+    const take = quotas.get(bucket.providerId) ?? 0;
+    for (const modelId of bucket.models.slice(0, take)) {
+      const val = formatProviderModelValue(bucket.providerId, modelId);
+      if (seen.has(val)) {
+        continue;
+      }
+      seen.add(val);
+      options.push({
+        text: {
+          tag: "plain_text",
+          content: formatProviderModelLabel(bucket.providerId, modelId),
+        },
+        value: val,
+      });
+    }
+  }
+
+  return { options, initialOption: currentValue };
 }
 
 function buildThinkingOptions(): CardKitV2SelectOption[] {
@@ -417,37 +544,30 @@ function buildThinkingOptions(): CardKitV2SelectOption[] {
 
 function buildWorkflowRoleElements(params: {
   readonly prefix: "o" | "s";
-  readonly role: "orchestrator" | "subagent";
   readonly title: string;
   readonly badge: string;
   readonly effectiveRole: ResolvedWorkflowRoleConfig;
-  readonly activeProvider: string;
-  readonly otherRoleProvider: string;
+  readonly authenticatedProviders: readonly string[];
   readonly showAdvanced: boolean;
-  readonly basePayload: Record<string, unknown>;
   readonly catalog: ConfigProviderCatalog;
 }): CardKitV2NonFormElement[] {
   const {
     prefix,
-    role,
     title,
     badge,
     effectiveRole,
-    activeProvider,
-    otherRoleProvider,
+    authenticatedProviders,
     showAdvanced,
-    basePayload,
     catalog,
   } = params;
 
-  const providerSwitched = activeProvider !== effectiveRole.provider;
-  const providerOptions = buildProviderOptions(catalog, activeProvider);
-  const modelSel = buildModelOptionsForProvider(
+  const modelSel = buildAuthenticatedWorkflowModelOptions({
     catalog,
-    activeProvider,
-    providerSwitched ? undefined : effectiveRole.model,
-  );
-  const advObj = extractAdvancedWorkflowFields(providerSwitched ? undefined : effectiveRole);
+    authenticatedProviders,
+    currentProvider: effectiveRole.provider,
+    currentModel: effectiveRole.model,
+  });
+  const advObj = extractAdvancedWorkflowFields(effectiveRole);
   const advDefault = advObj ? JSON.stringify(advObj) : "";
 
   const elements: CardKitV2NonFormElement[] = [
@@ -465,35 +585,7 @@ function buildWorkflowRoleElements(params: {
         {
           tag: "column",
           width: "weighted",
-          weight: 2,
-          elements: [
-            {
-              tag: "select_static",
-              element_id: `${prefix}_prov`,
-              name: `${prefix}_prov`,
-              width: "fill",
-              initial_option: activeProvider,
-              options: providerOptions,
-              behaviors: [
-                {
-                  type: "callback",
-                  value: {
-                    ...basePayload,
-                    action: CONFIG_CARD_ACTIONS.SELECT_PROVIDER,
-                    role,
-                    orchProvider: role === "orchestrator" ? activeProvider : otherRoleProvider,
-                    subProvider: role === "subagent" ? activeProvider : otherRoleProvider,
-                    showAdvanced,
-                  },
-                },
-              ],
-            },
-          ],
-        },
-        {
-          tag: "column",
-          width: "weighted",
-          weight: 3,
+          weight: 4,
           elements: [
             {
               tag: "select_static",
@@ -532,7 +624,7 @@ function buildWorkflowRoleElements(params: {
       width: "fill",
       placeholder: {
         tag: "plain_text",
-        content: `${title}: custom model ID or JSON {"provider":"...","baseUrl":"...","maxTurns":20}`,
+        content: `${title}: custom provider/model or JSON {"baseUrl":"...","maxTurns":20}`,
       },
       ...(advDefault ? { default_value: advDefault } : {}),
     });
@@ -653,22 +745,29 @@ function buildDevelopmentRoleElements(params: {
 /**
  * Builds a unified CardKit JSON 2.0 (`"schema": "2.0"`) Global or Project Config Card:
  * - Loads all 4 roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) together inside ONE
- *   compact multi-column `form` with ZERO tab-switching round trips and ONE `[ Save ]` button
- * - Strictly respects Feishu CardKit 2.0's `<= 200` total tagged-node cap (`code: 300305`)
- *   even in worst-case `+ Advanced` mode with dense providers like `openrouter`
- * - Live cascading `Provider -> Model` dropdowns for `Orchestrator` and `Subagent`
- * - Free-text `Model` + `Harness` / `Thinking` / `Permission` (+ `Extra CLI Args` in Advanced) for `Coder` and `Reviewer`
- * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, total nodes `<= 200`, zero `form` in `collapsible_panel`).
+ *   compact multi-column `form` with ONE primary `[ Save ]` submit button
+ * - Workflow roles (`Orchestrator`, `Subagent`) use a single searchable `provider/model`
+ *   dropdown enumerated strictly from providers authenticated in `auth.json`
+ *   (zero broken inside-`form` cascading callbacks and zero unauthenticated noise)
+ * - Development roles (`Coder`, `Reviewer`) expose `Harness` + free-text `Model` + `Thinking`
+ *   + `Permission` (+ `Extra CLI Args` in Advanced)
+ * - Utility actions (`[ Refresh ]`, `[ + Advanced ]`, `[ Reset Inherited / Reset to Global ]`)
+ *   render as crisp bordered `type: "default"` buttons directly below `form` so every button
+ *   looks unmistakably clickable and fires `card.action.trigger` reliably
+ * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, total nodes `<= 200`,
+ *   zero `form` inside `collapsible_panel`).
  */
 export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
   const catalog = params.catalog ?? createPiAiProviderCatalog();
   const isGlobal = params.scope === "global";
   const projectLabel = params.projectName?.trim() || params.projectId?.trim() || "Project";
 
-  const orchProvider =
-    params.draftProviders?.orchestrator?.trim() || params.effective.workflow.orchestrator.provider;
-  const subProvider =
-    params.draftProviders?.subagent?.trim() || params.effective.workflow.subagent.provider;
+  const authenticatedProviders: readonly string[] =
+    params.authenticatedProviders !== undefined
+      ? params.authenticatedProviders
+      : catalog.listAuthenticatedProviders
+        ? catalog.listAuthenticatedProviders()
+        : catalog.listProviders().map((p) => p.id);
 
   const hasExistingAdvanced = Boolean(
     extractAdvancedWorkflowFields(params.effective.workflow.orchestrator) ||
@@ -686,26 +785,20 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
   const formElements: CardKitV2NonFormElement[] = [
     ...buildWorkflowRoleElements({
       prefix: "o",
-      role: "orchestrator",
       title: "Orchestrator",
       badge: projectOverrideBadge(params.scope, "orchestrator", params.projectOverrideConfig),
       effectiveRole: params.effective.workflow.orchestrator,
-      activeProvider: orchProvider,
-      otherRoleProvider: subProvider,
+      authenticatedProviders,
       showAdvanced,
-      basePayload,
       catalog,
     }),
     ...buildWorkflowRoleElements({
       prefix: "s",
-      role: "subagent",
       title: "Subagent",
       badge: projectOverrideBadge(params.scope, "subagent", params.projectOverrideConfig),
       effectiveRole: params.effective.workflow.subagent,
-      activeProvider: subProvider,
-      otherRoleProvider: orchProvider,
+      authenticatedProviders,
       showAdvanced,
-      basePayload,
       catalog,
     }),
     ...buildDevelopmentRoleElements({
@@ -724,7 +817,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     }),
     {
       tag: "column_set",
-      element_id: "cfg_actions",
+      element_id: "cfg_save_row",
       flex_mode: "none",
       horizontal_spacing: "small",
       columns: [
@@ -746,63 +839,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
                   value: {
                     ...basePayload,
                     action: CONFIG_CARD_ACTIONS.SAVE_ALL,
-                    orchProvider,
-                    subProvider,
                     showAdvanced,
-                  },
-                },
-              ],
-            },
-          ],
-        },
-        {
-          tag: "column",
-          width: "auto",
-          elements: [
-            {
-              tag: "button",
-              element_id: "btn_cfg_rst",
-              type: "default",
-              size: "small",
-              text: {
-                tag: "plain_text",
-                content: isGlobal ? "Reset Inherited" : "Reset to Global",
-              },
-              behaviors: [
-                {
-                  type: "callback",
-                  value: {
-                    ...basePayload,
-                    action: CONFIG_CARD_ACTIONS.RESET_ALL,
-                    showAdvanced,
-                  },
-                },
-              ],
-            },
-          ],
-        },
-        {
-          tag: "column",
-          width: "auto",
-          elements: [
-            {
-              tag: "button",
-              element_id: "btn_cfg_adv",
-              type: "text",
-              size: "small",
-              text: {
-                tag: "plain_text",
-                content: showAdvanced ? "Hide Advanced" : "+ Advanced",
-              },
-              behaviors: [
-                {
-                  type: "callback",
-                  value: {
-                    ...basePayload,
-                    action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
-                    orchProvider,
-                    subProvider,
-                    showAdvanced: !showAdvanced,
                   },
                 },
               ],
@@ -820,15 +857,105 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     elements: formElements,
   };
 
+  const toolsBar: CardKitV2Element = {
+    tag: "column_set",
+    element_id: "cfg_tools",
+    flex_mode: "none",
+    horizontal_spacing: "small",
+    columns: [
+      {
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            element_id: "btn_cfg_ref",
+            type: "default",
+            size: "small",
+            text: { tag: "plain_text", content: "Refresh" },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  ...basePayload,
+                  action: CONFIG_CARD_ACTIONS.REFRESH,
+                  showAdvanced,
+                },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            element_id: "btn_cfg_adv",
+            type: "default",
+            size: "small",
+            text: {
+              tag: "plain_text",
+              content: showAdvanced ? "Hide Advanced" : "+ Advanced",
+            },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  ...basePayload,
+                  action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
+                  showAdvanced: !showAdvanced,
+                },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            element_id: "btn_cfg_rst",
+            type: "default",
+            size: "small",
+            text: {
+              tag: "plain_text",
+              content: isGlobal ? "Reset Inherited" : "Reset to Global",
+            },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  ...basePayload,
+                  action: CONFIG_CARD_ACTIONS.RESET_ALL,
+                  showAdvanced,
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const authSummary =
+    authenticatedProviders.length > 0
+      ? `Auth providers: \`${authenticatedProviders.join("`, `")}\``
+      : "No authenticated providers in `auth.json` — run `specovo login` then click Refresh";
+
   const elements: CardKitV2Element[] = [
     form,
+    toolsBar,
     {
       tag: "markdown",
       element_id: "cfg_note",
       text_size: "notation",
       content: isGlobal
-        ? "Editable by **Global Admins** only · Switching Provider refreshes its Model list · Secrets stay in `~/.specovo/.env`"
-        : "Editable by **Project Maintainers** only · Unchanged roles inherit Global defaults · Chat overrides take top priority",
+        ? `${authSummary} · Editable by **Global Admins** only · Secrets stay in \`~/.specovo/.env\``
+        : `${authSummary} · Editable by **Project Maintainers** only · Chat overrides take top priority`,
     },
   ];
 
@@ -872,6 +999,9 @@ export interface ConfigPanelControllerOptions {
   readonly store: SpecovoStore;
   readonly getClient: (projectId?: string) => FeishuSdkClient;
   readonly catalog?: ConfigProviderCatalog;
+  /** Optional override for host `~/.pi/agent/auth.json` path (pass `null` to disable host fallback). */
+  readonly piAuthPath?: string | null;
+  readonly env?: NodeJS.ProcessEnv;
   readonly onConfigUpdated?: (info: {
     readonly scope: ConfigCardScope;
     readonly projectId?: string;
@@ -919,6 +1049,15 @@ function parseAdvancedWorkflowInput(
     return { ok: true, advanced: {} };
   }
   if (!trimmed.startsWith("{")) {
+    const split = splitProviderModelValue(trimmed);
+    if (split) {
+      return {
+        ok: true,
+        customProvider: split.provider,
+        customModel: split.model,
+        advanced: {},
+      };
+    }
     return { ok: true, customModel: trimmed, advanced: {} };
   }
   let parsed: unknown;
@@ -985,13 +1124,16 @@ function parseSubmittedWorkflowRole(params: {
   readonly prefix: "o" | "s";
   readonly roleLabel: string;
   readonly formValue: Record<string, unknown> | undefined;
-  readonly fallbackProvider: string;
   readonly existingEffective: ResolvedWorkflowRoleConfig;
   readonly showAdvanced: boolean;
 }): { ok: true; config: WorkflowRoleConfig } | { ok: false; reason: string } {
-  const { prefix, roleLabel, formValue, fallbackProvider, existingEffective, showAdvanced } = params;
-  const dropdownProvider = readFormString(formValue, `${prefix}_prov`) || fallbackProvider;
-  const selectedModel = readFormString(formValue, `${prefix}_mdl`);
+  const { prefix, roleLabel, formValue, existingEffective, showAdvanced } = params;
+  const rawSelection = readFormString(formValue, `${prefix}_mdl`);
+  const parsedSelection = splitProviderModelValue(rawSelection);
+  const dropdownProvider = parsedSelection?.provider || existingEffective.provider;
+  const dropdownModel =
+    parsedSelection?.model ||
+    (!rawSelection ? existingEffective.model : rawSelection);
   const rawThinking = readFormString(formValue, `${prefix}_thk`);
 
   let customProvider = "";
@@ -1013,10 +1155,7 @@ function parseSubmittedWorkflowRole(params: {
   }
 
   const provider = customProvider || dropdownProvider;
-  const model =
-    customModel ||
-    (selectedModel === CUSTOM_MODEL_SENTINEL ? "" : selectedModel) ||
-    (provider === existingEffective.provider ? existingEffective.model : "");
+  const model = customModel || dropdownModel;
 
   if (!provider) {
     return { ok: false, reason: `${roleLabel} Provider is required.` };
@@ -1024,7 +1163,7 @@ function parseSubmittedWorkflowRole(params: {
   if (!model) {
     return {
       ok: false,
-      reason: `${roleLabel} Model is required (choose from dropdown or enter a model ID in + Advanced).`,
+      reason: `${roleLabel} Model is required.`,
     };
   }
   if (rawThinking && rawThinking !== UNSET_SENTINEL && !isThinkingLevel(rawThinking)) {
@@ -1080,7 +1219,6 @@ function parseSubmittedDevelopmentRole(params: {
     }
     args = parsedArgs.args;
   } else if (harness === existingEffective.harness && existingEffective.args.length > 0) {
-    // Preserve existing CLI args when Advanced inputs are collapsed and harness is unchanged.
     args = [...existingEffective.args];
   }
 
@@ -1100,9 +1238,10 @@ function parseSubmittedDevelopmentRole(params: {
 /**
  * Stateful Feishu CardKit 2.0 controller for both **Global Config Card** (DM `/config`)
  * and **Project Config Card** (group `@<bot-name> config` or Dashboard `[ Project Config ]`),
- * loading all 4 roles inside one single form with one unified `[ Save ]` button,
- * live cascading `Provider -> Model` dropdowns, deterministic `operator.open_id` RBAC,
- * TypeBox `ConfigSchema` validation, and atomic `.jsonc` persistence.
+ * loading all 4 roles inside one single form with one primary `[ Save ]` submit button,
+ * `auth.json`-filtered searchable `provider/model` workflow dropdowns, bordered utility buttons,
+ * deterministic `operator.open_id` RBAC, TypeBox `ConfigSchema` validation, and atomic `.jsonc`
+ * persistence.
  */
 export class ConfigPanelController {
   private readonly store: SpecovoStore;
@@ -1113,7 +1252,13 @@ export class ConfigPanelController {
   public constructor(options: ConfigPanelControllerOptions) {
     this.store = options.store;
     this.getClient = options.getClient;
-    this.catalog = options.catalog ?? createPiAiProviderCatalog();
+    this.catalog =
+      options.catalog ??
+      createPiAiProviderCatalog({
+        specovoAuthPath: options.store.paths.authPath,
+        piAuthPath: options.piAuthPath,
+        env: options.env,
+      });
     this.onConfigUpdated = options.onConfigUpdated;
   }
 
@@ -1124,14 +1269,6 @@ export class ConfigPanelController {
       scope: "global",
       globalConfig,
       effective,
-      ...(viewState?.orchProvider || viewState?.subProvider
-        ? {
-            draftProviders: {
-              ...(viewState.orchProvider ? { orchestrator: viewState.orchProvider } : {}),
-              ...(viewState.subProvider ? { subagent: viewState.subProvider } : {}),
-            },
-          }
-        : {}),
       ...(viewState?.showAdvanced !== undefined ? { showAdvanced: viewState.showAdvanced } : {}),
       catalog: this.catalog,
     });
@@ -1155,14 +1292,6 @@ export class ConfigPanelController {
       globalConfig,
       ...(projectOverrideConfig ? { projectOverrideConfig } : {}),
       effective,
-      ...(viewState?.orchProvider || viewState?.subProvider
-        ? {
-            draftProviders: {
-              ...(viewState.orchProvider ? { orchestrator: viewState.orchProvider } : {}),
-              ...(viewState.subProvider ? { subagent: viewState.subProvider } : {}),
-            },
-          }
-        : {}),
       ...(viewState?.showAdvanced !== undefined ? { showAdvanced: viewState.showAdvanced } : {}),
       catalog: this.catalog,
     });
@@ -1231,56 +1360,28 @@ export class ConfigPanelController {
     }
 
     const showAdvanced = parseOptionalBoolean(value.showAdvanced);
-    const prevOrchProvider =
-      typeof value.orchProvider === "string" ? value.orchProvider.trim() : undefined;
-    const prevSubProvider =
-      typeof value.subProvider === "string" ? value.subProvider.trim() : undefined;
 
     const renderCurrent = (viewState?: ConfigCardViewState): CardKitV2Card =>
       scope === "global"
         ? this.buildGlobalConfigCard(viewState)
         : this.buildProjectConfigCard(projectId!, viewState);
 
-    // 1. Live cascading Provider dropdown change (updates matching role's Model dropdown immediately)
-    if (action === CONFIG_CARD_ACTIONS.SELECT_PROVIDER) {
-      const targetRole = value.role === "subagent" ? "subagent" : "orchestrator";
-      const selectedProvider = event.action?.option?.trim() || "";
-      if (!selectedProvider) {
-        return { toast: { type: "warning", content: "Please choose a provider." } };
-      }
-      const nextView: ConfigCardViewState = {
-        orchProvider: targetRole === "orchestrator" ? selectedProvider : prevOrchProvider,
-        subProvider: targetRole === "subagent" ? selectedProvider : prevSubProvider,
-        ...(showAdvanced !== undefined ? { showAdvanced } : {}),
-      };
-      const roleLabel = targetRole === "orchestrator" ? "Orchestrator" : "Subagent";
-      return {
-        toast: {
-          type: "info",
-          content: `Loaded ${selectedProvider} models for ${roleLabel}. Click Save when ready.`,
-        },
-        card: { type: "raw", data: renderCurrent(nextView) },
-      };
-    }
-
-    // 2. Toggle Advanced Workflow JSON / Custom Model & Extra CLI Args inputs
+    // 1. Toggle Advanced Workflow JSON / Custom provider/model & Extra CLI Args inputs
     if (action === CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED) {
       return {
         card: {
           type: "raw",
           data: renderCurrent({
-            ...(prevOrchProvider ? { orchProvider: prevOrchProvider } : {}),
-            ...(prevSubProvider ? { subProvider: prevSubProvider } : {}),
             showAdvanced: Boolean(showAdvanced),
           }),
         },
       };
     }
 
-    // 3. Read-only Refresh
+    // 2. Read-only Refresh (reloads config.jsonc & auth.json authenticated providers)
     if (action === CONFIG_CARD_ACTIONS.REFRESH) {
       return {
-        toast: { type: "info", content: "Refreshed from local config.jsonc." },
+        toast: { type: "info", content: "Refreshed from config.jsonc and auth.json." },
         card: {
           type: "raw",
           data: renderCurrent(showAdvanced !== undefined ? { showAdvanced } : undefined),
@@ -1288,7 +1389,7 @@ export class ConfigPanelController {
       };
     }
 
-    // 4. Mutating actions (`cfg.save` / `cfg.reset`) require deterministic RBAC verification!
+    // 3. Mutating actions (`cfg.save` / `cfg.reset`) require deterministic RBAC verification!
     const authErr = this.verifyMutationAuthority(scope, projectId, operatorId);
     if (authErr) {
       return {
@@ -1305,11 +1406,7 @@ export class ConfigPanelController {
         scope,
         projectId,
         event,
-        {
-          ...(prevOrchProvider ? { orchProvider: prevOrchProvider } : {}),
-          ...(prevSubProvider ? { subProvider: prevSubProvider } : {}),
-          showAdvanced: Boolean(showAdvanced),
-        },
+        { showAdvanced: Boolean(showAdvanced) },
         renderCurrent,
       );
     }
@@ -1416,7 +1513,7 @@ export class ConfigPanelController {
     scope: ConfigCardScope,
     projectId: string | undefined,
     event: FeishuCardActionTriggerEvent,
-    viewState: { orchProvider?: string; subProvider?: string; showAdvanced: boolean },
+    viewState: { showAdvanced: boolean },
     renderCurrent: (view?: ConfigCardViewState) => CardKitV2Card,
   ): Promise<FeishuCardActionResponse> {
     const formValue = event.action?.form_value;
@@ -1441,7 +1538,6 @@ export class ConfigPanelController {
         prefix: "o",
         roleLabel: "Orchestrator",
         formValue,
-        fallbackProvider: viewState.orchProvider || effectiveBefore.workflow.orchestrator.provider,
         existingEffective: effectiveBefore.workflow.orchestrator,
         showAdvanced: effectiveShowAdvanced,
       });
@@ -1453,7 +1549,6 @@ export class ConfigPanelController {
         prefix: "s",
         roleLabel: "Subagent",
         formValue,
-        fallbackProvider: viewState.subProvider || effectiveBefore.workflow.subagent.provider,
         existingEffective: effectiveBefore.workflow.subagent,
         showAdvanced: effectiveShowAdvanced,
       });

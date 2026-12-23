@@ -16,12 +16,14 @@ export {
   ConfigPanelController,
   createPiAiProviderCatalog,
   parseCliArgsInput,
+  readAuthenticatedAuthJsonProviders,
   type BuildConfigCardParams,
   type ConfigCardScope,
   type ConfigCardViewState,
   type ConfigPanelControllerOptions,
   type ConfigProviderCatalog,
   type ConfigRoleKey,
+  type CreatePiAiProviderCatalogOptions,
 } from "./config-card.js";
 export {
   buildProjectDashboardCard,

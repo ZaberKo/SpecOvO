@@ -159,7 +159,7 @@ All configuration and task governance runs **100% inline inside Feishu chat** ov
 1. **Global `lark-home/`**: SpecOvO maintains one `0700` encrypted `lark-cli` Bot profile at `~/.specovo/lark-home/`, isolated from your host user's `~/.lark-cli`.
 2. **Global Config Card** (Bot DM `/config`, also sent right after `/claim <token>`):
    - Editable strictly by `feishu.jsonc` `globalAdmins`; reads and writes `~/.specovo/config.jsonc`.
-   - Unified 4-role single-form editor (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) loaded together with one `[ Save ]` button, live cascading `Provider -> Model` dropdowns for workflow roles, free-text `Model` + `Harness` / `Thinking Level` / `Permission` / `Args` for development roles, and 1-click inheritance reset.
+   - Unified 4-role single-form editor (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) loaded together with one `[ Save ]` button, searchable `provider/model` dropdowns for workflow roles enumerated strictly from providers authenticated in `auth.json` (`~/.specovo/auth.json` / `~/.pi/agent/auth.json`), free-text `Model` + `Harness` / `Thinking Level` / `Permission` / `Args` for development roles, and bordered `[ Refresh ]`, `[ + Advanced ]`, and 1-click inheritance reset buttons.
 3. **Project Config Card** (`@<bot-name> config` in a bound group, or `[ Project Config ]` on the Dashboard Card):
    - Editable strictly by Project `Maintainer`s (`owner_id` + `chat_managers`); reads and writes `~/.specovo/projects/<id>/config.jsonc` with 1-click `[ Reset to Global ]`.
 4. **Project Changes Dashboard Card** (auto-maintained pinned card per bound group + on-demand `@<bot-name> board`):

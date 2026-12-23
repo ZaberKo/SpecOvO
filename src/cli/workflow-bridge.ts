@@ -183,6 +183,8 @@ export function createDaemonWorkflowHandlers(
       store: ctx.store,
       getClient,
       ...(options.configCatalog ? { catalog: options.configCatalog } : {}),
+      ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
+      env: effectiveEnv,
       onConfigUpdated: () => {
         refreshConfiguredModels();
       },

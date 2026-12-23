@@ -327,20 +327,33 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(parseCliArgsInput("--bad 'unclosed")).toMatchObject({ ok: false });
   });
 
-  it("loads all 4 roles together in one single form with one Save button, cascading Provider -> Model dropdowns, diffed inheritance persistence, 1-click resets, and strict RBAC", async () => {
-    const { store } = makeSeededStore("config-panel");
+  it("loads all 4 roles together in one single form with one Save button, auth.json-filtered searchable provider/model dropdowns, bordered utility buttons, diffed inheritance persistence, 1-click resets, and strict RBAC", async () => {
+    const { root, store } = makeSeededStore("config-panel");
+    const piAuthPath = path.join(root, "pi-auth.json");
+    fs.writeFileSync(
+      piAuthPath,
+      JSON.stringify({
+        deepseek: { type: "api_key", key: "test-ds" },
+        anthropic: { type: "api_key", key: "test-ant" },
+        zai: { type: "api_key", key: "test-zai" },
+      }),
+      "utf8",
+    );
+
     const mock = createPanelMockClient();
     const updatedEvents: Array<{ scope: string; projectId?: string; role?: string }> = [];
 
     const controller = new ConfigPanelController({
       store,
       getClient: () => mock.client,
+      piAuthPath,
       onConfigUpdated: (info) => {
         updatedEvents.push(info);
       },
     });
 
-    // 1. DM `/config` access control + verify all 4 roles are loaded together in ONE card with zero tab clicks
+    // 1. DM `/config` access control + verify all 4 roles are loaded together in ONE form,
+    //    only auth.json providers are enumerated, and Refresh/+Advanced/Reset are bordered default buttons outside form!
     const deniedDm = await controller.sendGlobalConfigCardDm("ou_member_1");
     expect(deniedDm.ok).toBe(false);
     const allowedDm = await controller.sendGlobalConfigCardDm("ou_global_admin");
@@ -349,47 +362,79 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(mock.sentMessages[0]?.receiveId).toBe("ou_global_admin");
 
     const initialCard = mock.createdCards.get(allowedDm.ok ? allowedDm.cardId : "")!;
-    expect(findElementById(initialCard.body.elements, "o_prov")?.tag).toBe("select_static");
-    expect(findElementById(initialCard.body.elements, "s_prov")?.tag).toBe("select_static");
+    const orchModelSelect = findElementById(
+      initialCard.body.elements,
+      "o_mdl",
+    ) as CardKitV2SelectStatic | undefined;
+    expect(orchModelSelect?.tag).toBe("select_static");
+    expect(orchModelSelect?.initial_option).toBe("deepseek/deepseek-chat");
+    expect(orchModelSelect?.options.some((o) => o.value.startsWith("anthropic/"))).toBe(true);
+    expect(orchModelSelect?.options.some((o) => o.value.startsWith("zai/"))).toBe(true);
+    expect(orchModelSelect?.options.some((o) => o.value.startsWith("openai/"))).toBe(false);
+    expect(orchModelSelect?.options.some((o) => o.value.startsWith("google/"))).toBe(false);
+
+    expect(findElementById(initialCard.body.elements, "s_mdl")?.tag).toBe("select_static");
     expect(findElementById(initialCard.body.elements, "c_mdl")?.tag).toBe("input");
     expect(findElementById(initialCard.body.elements, "r_mdl")?.tag).toBe("input");
-    expect(findElementById(initialCard.body.elements, "btn_cfg_save")?.tag).toBe("button");
+    expect(findElementById(initialCard.body.elements, "btn_cfg_save")).toMatchObject({
+      tag: "button",
+      type: "primary",
+      form_action_type: "submit",
+    });
 
-    // 2. Global Admin switches Orchestrator Provider from deepseek -> anthropic (live cascading dropdown!)
-    const cascadeRes = await controller.handleCardAction({
+    // Utility toolbar sits OUTSIDE `form` and every button uses bordered `type: "default"`
+    expect(initialCard.body.elements[0]?.tag).toBe("form");
+    expect(initialCard.body.elements[1]).toMatchObject({
+      tag: "column_set",
+      element_id: "cfg_tools",
+    });
+    expect(findElementById(initialCard.body.elements, "btn_cfg_ref")).toMatchObject({
+      tag: "button",
+      type: "default",
+    });
+    expect(findElementById(initialCard.body.elements, "btn_cfg_adv")).toMatchObject({
+      tag: "button",
+      type: "default",
+    });
+    expect(findElementById(initialCard.body.elements, "btn_cfg_rst")).toMatchObject({
+      tag: "button",
+      type: "default",
+    });
+
+    // 2. Adding a new provider to auth.json and clicking `[ Refresh ]` immediately surfaces it!
+    fs.writeFileSync(
+      piAuthPath,
+      JSON.stringify({
+        deepseek: { type: "api_key", key: "test-ds" },
+        anthropic: { type: "api_key", key: "test-ant" },
+        zai: { type: "api_key", key: "test-zai" },
+        openai: { type: "api_key", key: "test-oa" },
+      }),
+      "utf8",
+    );
+    const refreshRes = await controller.handleCardAction({
       operator: { open_id: "ou_global_admin" },
       action: {
-        option: "anthropic",
         value: {
           scope: "global",
-          action: CONFIG_CARD_ACTIONS.SELECT_PROVIDER,
-          role: "orchestrator",
-          orchProvider: "deepseek",
-          subProvider: "deepseek",
+          action: CONFIG_CARD_ACTIONS.REFRESH,
           showAdvanced: false,
         },
       },
     });
-    expect(cascadeRes.card?.data).toBeDefined();
-    assertValidCardV2Schema(cascadeRes.card!.data);
-    const orchModelSelect = findElementById(
-      cascadeRes.card!.data.body.elements,
+    const refreshedModelSelect = findElementById(
+      refreshRes.card!.data.body.elements,
       "o_mdl",
     ) as CardKitV2SelectStatic | undefined;
-    expect(orchModelSelect?.tag).toBe("select_static");
-    expect(orchModelSelect?.options.some((o) => o.value.includes("claude"))).toBe(true);
-    expect(orchModelSelect?.options.some((o) => o.value === "deepseek-chat")).toBe(false);
+    expect(refreshedModelSelect?.options.some((o) => o.value.startsWith("openai/"))).toBe(true);
 
     // 3. Toggle `+ Advanced` with stringified Feishu callback value (`"true"`) reveals o_adv / s_adv
-    //    while preserving draft provider
     const advRes = await controller.handleCardAction({
       operator: { open_id: "ou_global_admin" },
       action: {
         value: {
           scope: "global",
           action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
-          orchProvider: "anthropic",
-          subProvider: "deepseek",
           showAdvanced: "true" as unknown as boolean,
         },
       },
@@ -397,12 +442,15 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(findElementById(advRes.card!.data.body.elements, "o_adv")?.tag).toBe("input");
 
     // 4. Global Admin edits ONLY Orchestrator (Anthropic) + Coder (codex/gpt-5-codex), leaving
-    //    Subagent & Reviewer untouched at their rendered pre-edit defaults (`deepseek` / `claude`),
+    //    Subagent & Reviewer untouched at their rendered pre-edit defaults (`deepseek/deepseek-chat` / `claude`),
     //    and clicks ONE Save (also exercising stringified `showAdvanced: "true"`):
     //    Untouched inherited roles MUST remain omitted (inheriting the newly saved Orchestrator / Coder)!
-    const chosenAnthropicModel = orchModelSelect!.options[0]!.value;
+    const chosenAnthropicOption = orchModelSelect!.options.find((o) =>
+      o.value.startsWith("anthropic/"),
+    )!;
+    const chosenAnthropicModel = chosenAnthropicOption.value.slice("anthropic/".length);
     const globalAdvDefaults = extractRenderedFormDefaults(advRes.card!.data);
-    expect(globalAdvDefaults.s_prov).toBe("deepseek");
+    expect(globalAdvDefaults.s_mdl).toBe("deepseek/deepseek-chat");
     expect(globalAdvDefaults.r_hrn).toBe("claude");
     const saveGlobalRes = await controller.handleCardAction({
       operator: { open_id: "ou_global_admin" },
@@ -410,14 +458,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         value: {
           scope: "global",
           action: CONFIG_CARD_ACTIONS.SAVE_ALL,
-          orchProvider: "anthropic",
-          subProvider: "deepseek",
           showAdvanced: "true" as unknown as boolean,
         },
         form_value: {
           ...globalAdvDefaults,
-          o_prov: "anthropic",
-          o_mdl: chosenAnthropicModel,
+          o_mdl: chosenAnthropicOption.value,
           o_thk: "high",
           o_adv: '{"maxTurns":25}',
           c_hrn: "codex",
@@ -454,13 +499,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         value: {
           scope: "global",
           action: CONFIG_CARD_ACTIONS.SAVE_ALL,
-          orchProvider: "deepseek",
-          subProvider: "deepseek",
           showAdvanced: false,
         },
         form_value: {
-          o_prov: "deepseek",
-          o_mdl: "deepseek-chat",
+          o_mdl: "deepseek/deepseek-chat",
           o_thk: "low",
         },
       },
@@ -475,16 +517,12 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         value: {
           scope: "global",
           action: CONFIG_CARD_ACTIONS.SAVE_ALL,
-          orchProvider: "anthropic",
-          subProvider: "anthropic",
           showAdvanced: true,
         },
         form_value: {
-          o_prov: "anthropic",
-          o_mdl: chosenAnthropicModel,
+          o_mdl: chosenAnthropicOption.value,
           o_adv: '{"apiKeyEnvVar":"sk-ant-secret1234567890"}',
-          s_prov: "anthropic",
-          s_mdl: chosenAnthropicModel,
+          s_mdl: chosenAnthropicOption.value,
           c_hrn: "codex",
           c_perm: "auto",
           r_hrn: "codex",
@@ -529,8 +567,6 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           scope: "project",
           projectId: "demo-app",
           action: CONFIG_CARD_ACTIONS.SAVE_ALL,
-          orchProvider: "anthropic",
-          subProvider: "anthropic",
           showAdvanced: "true" as unknown as boolean,
         },
         form_value: {
@@ -570,41 +606,44 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(store.readProjectOverrideConfig("demo-app")?.development).toBeUndefined();
     expect(JSON.stringify(resetProjAll.card?.data)).toContain("*(global)*");
 
-    // 10. Worst-case dense provider (`openrouter` on both Orchestrator & Subagent + `+ Advanced`) stays strictly <= 200 Feishu CardKit tag nodes
-    const denseGlobal = controller.buildGlobalConfigCard({
-      orchProvider: "openrouter",
-      subProvider: "openrouter",
-      showAdvanced: true,
-    });
+    // 10. Worst-case dense auth.json (openrouter + amazon-bedrock + openai + deepseek + zai) + `+ Advanced`
+    //     stays strictly <= 200 Feishu CardKit tag nodes AND preserves compact providers (deepseek & zai) fairly!
+    fs.writeFileSync(
+      piAuthPath,
+      JSON.stringify({
+        openrouter: { type: "api_key", key: "k1" },
+        "amazon-bedrock": { type: "api_key", key: "k2" },
+        openai: { type: "api_key", key: "k3" },
+        deepseek: { type: "api_key", key: "k4" },
+        zai: { type: "api_key", key: "k5" },
+      }),
+      "utf8",
+    );
+    const denseGlobal = controller.buildGlobalConfigCard({ showAdvanced: true });
     expect(countCardKitTagNodes(denseGlobal)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
-    const denseProject = controller.buildProjectConfigCard("demo-app", {
-      orchProvider: "openrouter",
-      subProvider: "openai",
-      showAdvanced: true,
-    });
+    const denseSelect = findElementById(
+      denseGlobal.body.elements,
+      "o_mdl",
+    ) as CardKitV2SelectStatic | undefined;
+    expect(denseSelect?.options.some((o) => o.value.startsWith("deepseek/"))).toBe(true);
+    expect(denseSelect?.options.some((o) => o.value.startsWith("zai/"))).toBe(true);
+    expect(denseSelect?.options.some((o) => o.value.startsWith("openrouter/"))).toBe(true);
+
+    const denseProject = controller.buildProjectConfigCard("demo-app", { showAdvanced: true });
     expect(countCardKitTagNodes(denseProject)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
 
-    // 11. Niche provider override via `+ Advanced` JSON saves and keeps the provider selectable
+    // 11. Custom provider/model override via `+ Advanced` saves cleanly and keeps the value selected (tagged not in auth.json)
     const saveNicheRes = await controller.handleCardAction({
       operator: { open_id: "ou_global_admin" },
       action: {
         value: {
           scope: "global",
           action: CONFIG_CARD_ACTIONS.SAVE_ALL,
-          orchProvider: "anthropic",
-          subProvider: "anthropic",
           showAdvanced: true,
         },
         form_value: {
-          o_prov: "anthropic",
-          o_mdl: chosenAnthropicModel,
-          o_adv: '{"provider":"cerebras","model":"llama-4-scout"}',
-          s_prov: "anthropic",
-          s_mdl: chosenAnthropicModel,
-          c_hrn: "codex",
-          c_perm: "auto",
-          r_hrn: "codex",
-          r_perm: "auto",
+          ...extractRenderedFormDefaults(denseGlobal),
+          o_adv: "cerebras/llama-4-scout",
         },
       },
     });
@@ -613,12 +652,12 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       provider: "cerebras",
       model: "llama-4-scout",
     });
-    const orchProvAfter = findElementById(
+    const orchAfter = findElementById(
       saveNicheRes.card!.data.body.elements,
-      "o_prov",
+      "o_mdl",
     ) as CardKitV2SelectStatic | undefined;
-    expect(orchProvAfter?.initial_option).toBe("cerebras");
-    expect(orchProvAfter?.options.some((o) => o.value === "cerebras")).toBe(true);
+    expect(orchAfter?.initial_option).toBe("cerebras/llama-4-scout");
+    expect(orchAfter?.options[0]?.text.content).toContain("not in auth.json");
   });
 
   it("maintains pinned Project Changes Dashboard Card with tabs, 5-item pagination, Maintainer DM approval dispatch, confirmed Abandon, and 2-step Maintainer-only Revert", async () => {
