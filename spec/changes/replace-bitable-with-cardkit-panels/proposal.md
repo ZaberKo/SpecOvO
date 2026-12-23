@@ -34,8 +34,9 @@ Feishu Bitable tables are a poor carrier for both heterogeneous 4-role configura
 ### `spec/CONSTITUTION.md`
 
 - **2. Architectural & Security Boundaries**:
-  - Remove Bitable Base tokens (`globalConfigBaseToken`, `globalConfigTableId`, `controlBaseToken`, `changesFlowTableId`, `projectConfigTableId`) and bidirectional Bitable sync wording; record optional `dashboardCardId` / `dashboardMessageId` in `projects/<id>/project.jsonc`.
-  - Record that persistent `config.jsonc` / `projects/<id>/config.jsonc` mutations happen exclusively via authenticated deterministic backend `card.action.trigger` handlers or local CLI/disk edits while sandboxed AI agents remain kernel-isolated (`bwrap --tmpfs`) from persistent configs.
+  - Remove Bitable Base tokens (`globalConfigBaseToken`, `globalConfigTableId`, `controlBaseToken`, `changesFlowTableId`, `projectConfigTableId`) and bidirectional Bitable sync wording; record optional `dashboardCardId` / `dashboardMessageId` in `projects/<id>/project.jsonc`, plus persistent per-user DM (`state/dm/`) and unbound-group (`state/unbound/`) `pi-durable` sessions.
+  - Record that persistent `config.jsonc` / `projects/<id>/config.jsonc` mutations happen exclusively via authenticated deterministic backend `card.action.trigger` handlers or local CLI/disk edits while sandboxed AI agents (`Orchestrator`, DM/unbound `Orchestrator`, `Subagent`, `Coder`, `Reviewer`) remain kernel-isolated (`bwrap --tmpfs`) from persistent configs and `.env` / `auth.json` secrets; only `Orchestrator` receives the host-signed turn-scoped `specovo-bot` Unix socket mount.
+  - Update `Orchestrator` visible skills in `skills/workflow/` to include `feishu-control` (`15` total `Orchestrator` skills: 7 workflow + 8 official `lark-*`; `Subagent` remains strictly `12` skills without `feishu-control`).
   - Enforce group-role permissions via deterministic backend `operator.open_id` verification on `card.action.trigger` callbacks (removing Feishu Base custom-role dual-lock dependencies).
 - **3. Conventions & Taste**:
   - Update **100% Native Feishu Surfaces First** to standardize exclusively on **Feishu CardKit JSON 2.0 interactive cards** and **Feishu Cloud Docs (`docx`)** over WebSocket (`WSClient`), with zero Feishu Bitable dependencies.

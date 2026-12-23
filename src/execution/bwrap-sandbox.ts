@@ -445,6 +445,22 @@ export class BwrapSandbox {
     appendMount(mounts, args, { kind: 'dev', dest: '/dev' });
     appendMount(mounts, args, { kind: 'tmpfs', dest: '/tmp' });
 
+    // Expose the host-signed internal `specovo-bot` Unix socket strictly to `orchestrator`
+    // (never to `subagent_internal` or `subagent_cli` harnesses).
+    if (options.callerRole === 'orchestrator' && options.extraEnv?.SPECOVO_BOT_SOCK) {
+      const candidateSock = path.resolve(options.extraEnv.SPECOVO_BOT_SOCK);
+      if (
+        isPathEqualOrInside(candidateSock, os.tmpdir()) &&
+        (await pathExists(candidateSock))
+      ) {
+        appendMount(mounts, args, {
+          kind: 'bind',
+          src: candidateSock,
+          dest: candidateSock,
+        });
+      }
+    }
+
     // Mask any unrelated project directories outside SPECOVO_HOME and remount them read-only
     // so reads see an empty directory (`ENOENT`) and writes fail immediately with `EROFS`,
     // while also collecting configured Feishu secret env-var names.
@@ -730,6 +746,11 @@ export class BwrapSandbox {
     }
 
     args.push('--chdir', effectiveCwd, '--', bashBinary, '-c', command);
+
+    if (callerRole !== 'orchestrator') {
+      discoveredSecretEnvVars.add('SPECOVO_BOT_SOCK');
+      discoveredSecretEnvVars.add('SPECOVO_BOT_TOKEN');
+    }
 
     const env = buildSanitizedSandboxEnv(process.env, {
       projectAppSecretEnvVar: project.appSecretEnvVar,

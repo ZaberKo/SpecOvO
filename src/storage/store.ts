@@ -1055,7 +1055,7 @@ export class SpecovoStore {
     return validated;
   }
 
-  public getTaskState(projectId: string, slug: string): ChangeState | undefined {
+  public getChangeState(projectId: string, slug: string): ChangeState | undefined {
     const filePath = this.paths.taskStatePath(projectId, slug);
     if (!fs.existsSync(filePath)) {
       return undefined;
@@ -1210,7 +1210,7 @@ export class SpecovoStore {
       projectId !== undefined ? this.readProjectOverrideConfig(projectId) : undefined;
     const taskState =
       typeof slugOrTask === 'string' && projectId !== undefined
-        ? this.getTaskState(projectId, slugOrTask)
+        ? this.getChangeState(projectId, slugOrTask)
         : typeof slugOrTask === 'object'
           ? slugOrTask
           : undefined;

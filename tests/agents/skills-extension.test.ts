@@ -128,7 +128,7 @@ Body`;
         false,
       );
       expect(workflowNames).not.toContain('lark-apps');
-      // Exact 14 Orchestrator skills and 12 Subagent skills when both binaries are present
+      // Exact 15 Orchestrator skills and 12 Subagent skills when both binaries are present
       expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(15);
       expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(12);
     }

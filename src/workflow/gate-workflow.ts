@@ -847,7 +847,7 @@ export class GateWorkflowEngine {
       };
     }
 
-    const task = this.store.getTaskState(projectId, slug);
+    const task = this.store.getChangeState(projectId, slug);
     if (!task) {
       return { ok: false, reason: `Task "${slug}" was not found.` };
     }
@@ -2630,7 +2630,7 @@ export class GateWorkflowEngine {
     if (!isVerifiedMaintainer(project, request.operatorId)) {
       return { ok: false, reason: `Operator "${request.operatorId}" is not a verified Maintainer.` };
     }
-    const task = this.store.getTaskState(request.projectId, request.taskSlug);
+    const task = this.store.getChangeState(request.projectId, request.taskSlug);
     if (!task) {
       return { ok: false, reason: `Task "${request.taskSlug}" was not found.` };
     }

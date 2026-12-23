@@ -659,7 +659,7 @@ export function buildProjectDashboardCard(
     tag: "markdown",
     element_id: "dsh_note",
     text_size: "notation",
-    content: `Approvals settle via anti-rubber-stamp **Maintainer DM cards** · Summon anytime with \`${escapeCardMarkdownText(botMention)} board\``,
+    content: `Approvals settle via anti-rubber-stamp **Maintainer DM cards** · Ask ${escapeCardMarkdownText(botMention)} naturally anytime to reopen this dashboard`,
   });
 
   const subtitle = `Branch: ${project.baseBranch} · ${activeTasks.length} active · ${approvalTasks.length} awaiting approval · ${historyTasks.length} history`;
@@ -984,7 +984,7 @@ export class ProjectDashboardController {
 
     // 4. Requester or Maintainer `[ Abandon ]` (2-step in-card confirmation)
     if (action === DASHBOARD_CARD_ACTIONS.BEGIN_ABANDON) {
-      const task = this.store.getTaskState(projectId, taskSlug);
+      const task = this.store.getChangeState(projectId, taskSlug);
       if (!task) {
         return {
           toast: { type: "error", content: `Task "${taskSlug}" was not found.` },
@@ -1021,7 +1021,7 @@ export class ProjectDashboardController {
     }
 
     if (action === DASHBOARD_CARD_ACTIONS.CONFIRM_ABANDON) {
-      const task = this.store.getTaskState(projectId, taskSlug);
+      const task = this.store.getChangeState(projectId, taskSlug);
       if (!task) {
         return {
           toast: { type: "error", content: `Task "${taskSlug}" was not found.` },
@@ -1068,7 +1068,7 @@ export class ProjectDashboardController {
           },
         };
       }
-      const task = this.store.getTaskState(projectId, taskSlug);
+      const task = this.store.getChangeState(projectId, taskSlug);
       if (!task || task.stage !== "merged" || !task.specCommitSha) {
         return {
           toast: {
@@ -1099,7 +1099,7 @@ export class ProjectDashboardController {
           },
         };
       }
-      const task = this.store.getTaskState(projectId, taskSlug);
+      const task = this.store.getChangeState(projectId, taskSlug);
       if (!task || task.stage !== "merged" || !task.specCommitSha) {
         return {
           toast: {

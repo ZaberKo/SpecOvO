@@ -108,24 +108,86 @@ function resolveOrchestratorModel(
 }
 
 /**
- * Executes a scoped `specovo-bot ...` bash command cleanly without exposing host
- * `SPECOVO_HOME` secrets (`FEISHU_APP_SECRET`, etc.).
+ * Executes a `specovo-bot` bash command inside an outer Linux `bwrap` sandbox:
+ * - Root filesystem is strictly read-only (`--ro-bind / /`)
+ * - Fresh `--tmpfs /tmp` with ONLY the host-signed `SPECOVO_BOT_SOCK` bind-mounted
+ * - Entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `state/`)
+ *   and host `~/.pi` (`~/.pi/agent/auth.json`) are masked by read-only `tmpfs`
+ * - Fails closed if `bwrap` cannot run (never falls back to unsandboxed host `/bin/bash`).
  */
 async function executeScopedControlBash(params: {
   readonly command: string;
-  readonly cwd: string;
+  readonly specovoHome: string;
   readonly turnEnv: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const hostHome = os.homedir();
+  const piDir = path.join(hostHome, '.pi');
+  const resolvedSpecovoHome = path.resolve(params.specovoHome);
+  const resolvedSock = params.turnEnv.SPECOVO_BOT_SOCK
+    ? path.resolve(params.turnEnv.SPECOVO_BOT_SOCK)
+    : undefined;
+
+  const bwrapArgs: string[] = [
+    '--die-with-parent',
+    '--ro-bind',
+    '/',
+    '/',
+    '--bind',
+    '/proc',
+    '/proc',
+    '--dev',
+    '/dev',
+    '--tmpfs',
+    '/tmp',
+    '--tmpfs',
+    resolvedSpecovoHome,
+    '--remount-ro',
+    resolvedSpecovoHome,
+  ];
+
+  // Also mask host `~/.pi` (e.g. `~/.pi/agent/auth.json`) if it exists on disk.
+  try {
+    await fs.access(piDir);
+    bwrapArgs.push('--tmpfs', piDir, '--remount-ro', piDir);
+  } catch {
+    // Host ~/.pi absent; nothing to mask.
+  }
+
+  // Also mask custom PI_CODING_AGENT_DIR if configured outside ~/.pi.
+  const customPiDir = process.env.PI_CODING_AGENT_DIR?.trim();
+  if (customPiDir) {
+    const resolvedCustomPi = path.resolve(customPiDir);
+    if (resolvedCustomPi !== piDir && resolvedCustomPi !== resolvedSpecovoHome) {
+      try {
+        await fs.access(resolvedCustomPi);
+        bwrapArgs.push('--tmpfs', resolvedCustomPi, '--remount-ro', resolvedCustomPi);
+      } catch {
+        // Absent; nothing to mask.
+      }
+    }
+  }
+
+  if (resolvedSock) {
+    try {
+      await fs.access(resolvedSock);
+      bwrapArgs.push('--bind', resolvedSock, resolvedSock);
+    } catch {
+      // Missing socket will cleanly fail inside specovo-bot.
+    }
+  }
+
+  bwrapArgs.push('--chdir', '/tmp', '--', '/bin/bash', '-c', params.command);
+
   const safeEnv: Record<string, string> = {
-    HOME: params.cwd,
+    HOME: '/tmp',
     LANG: process.env.LANG ?? 'C.UTF-8',
     GIT_TERMINAL_PROMPT: '0',
     ...params.turnEnv,
   };
   try {
-    const { stdout, stderr } = await execFileAsync('/bin/bash', ['-c', params.command], {
-      cwd: params.cwd,
+    const { stdout, stderr } = await execFileAsync('/usr/bin/bwrap', bwrapArgs, {
+      cwd: '/tmp',
       env: safeEnv,
       timeout: params.timeoutMs ?? 30_000,
       maxBuffer: 2 * 1024 * 1024,
@@ -161,7 +223,6 @@ export class FeishuBotSessionManager {
 
   private readonly sessions = new Map<string, ActiveDurableSession>();
   private readonly sessionQueues = new Map<string, Promise<unknown>>();
-  private emptySandboxCwd: string | undefined;
   private workflowSkillsDir: string | undefined;
 
   public constructor(options: FeishuBotSessionManagerOptions) {
@@ -172,13 +233,6 @@ export class FeishuBotSessionManager {
     this.getBotName = options.getBotName;
     this.registerUnboundThreadAlias = options.registerUnboundThreadAlias;
     this.logger = options.logger;
-  }
-
-  private async ensureEmptyCwd(): Promise<string> {
-    if (!this.emptySandboxCwd) {
-      this.emptySandboxCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-bot-cwd-'));
-    }
-    return this.emptySandboxCwd;
   }
 
   private async ensureWorkflowSkillsDir(): Promise<string> {
@@ -213,7 +267,7 @@ export class FeishuBotSessionManager {
     }
 
     await fs.mkdir(params.storageDir, { recursive: true, mode: 0o700 });
-    const cwd = await this.ensureEmptyCwd();
+    const cwd = os.tmpdir();
     const workflowSkillsDir = await this.ensureWorkflowSkillsDir();
 
     const effective = resolveEffectiveConfigFromLayers({
@@ -221,14 +275,14 @@ export class FeishuBotSessionManager {
     });
     const orchRole = effective.workflow.orchestrator;
     const runtimeOpts = resolveWorkflowRoleRuntimeOptions(orchRole);
-    const { models, modelRef } = resolveOrchestratorModel(this.models, orchRole);
+    const { modelRef } = resolveOrchestratorModel(this.models, orchRole);
 
     const sessionRef: { current?: ActiveDurableSession } = {};
 
     const bashTool = defineTool({
       name: 'bash',
       description:
-        'Execute `specovo-bot` commands (status, card, workflow) inside the turn-scoped control environment.',
+        'Execute `specovo-bot` commands (status, card, workflow) inside the bwrap-isolated turn-scoped control environment.',
       parameters: Type.Object({
         command: Type.String({ minLength: 1 }),
         timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 60000 })),
@@ -237,7 +291,7 @@ export class FeishuBotSessionManager {
         const args = rawArgs as { command: string; timeoutMs?: number };
         const res = await executeScopedControlBash({
           command: args.command,
-          cwd,
+          specovoHome: this.store.homeDir,
           turnEnv: sessionRef.current?.currentTurnEnv ?? params.initialTurnEnv,
           timeoutMs: args.timeoutMs,
         });

@@ -33,7 +33,7 @@ import {
 } from '../../src/storage/index.js';
 
 describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, development) & Official herdr/lark-cli Skill Extraction', () => {
-  it('loads all 14 bundled skills (6 workflow + 1 subagent coding-harnesses with 4 references + 7 development) without legacy skills/cli/', async () => {
+  it('loads all 15 bundled skills (7 workflow + 1 subagent coding-harnesses with 4 references + 7 development) without legacy skills/cli/', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-skills-'));
     const homeDir = path.join(tmpRoot, 'specovo-home');
     const store = new SpecovoStore({ homeDir });

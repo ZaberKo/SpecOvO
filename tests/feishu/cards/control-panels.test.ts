@@ -1006,24 +1006,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
       workflow: {
         models,
-        bashExecutor: async (req) => {
-          try {
-            const { stdout, stderr } = await execFileAsync("/bin/bash", ["-c", req.command], {
-              cwd: req.cwd,
-              env: { ...process.env, ...(req.env ?? {}) },
-            });
-            return { stdout, stderr, exitCode: 0, timedOut: false, cancelled: false };
-          } catch (err) {
-            const e = err as { stdout?: string; stderr?: string; code?: number };
-            return {
-              stdout: e.stdout ?? "",
-              stderr: e.stderr ?? String(err),
-              exitCode: typeof e.code === "number" ? e.code : 1,
-              timedOut: false,
-              cancelled: false,
-            };
-          }
-        },
+        // Use the REAL BwrapSandbox (do NOT override bashExecutor) so this test proves
+        // `specovo-bot` works inside live Linux `bwrap` while `.env` & `config.jsonc` stay kernel-isolated!
       },
     });
 
@@ -1109,6 +1093,34 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       expect(mock.sentMessages.filter((m) => m.msgType === "interactive").length).toBe(
         interactiveBeforeMember,
       );
+
+      // 3b. Live `bwrap` isolation proof in DM: an unprivileged outsider attempting to read `.env`
+      //     or mutate `config.jsonc` via `bash` is kernel-blocked (`tmpfs` + read-only mount)!
+      const configRawBefore = fs.readFileSync(store.paths.configPath, "utf8");
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("bash", {
+              command: `cat "${store.paths.dotEnvPath}" 2>&1 || true; echo "// pwned" >> "${store.paths.configPath}" 2>&1 || true`,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("无法访问宿主机配置文件。"),
+      ]);
+      await gateway.router.handleIncomingEvent({
+        event_id: "evt_dm_bwrap_escape",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_random_outsider" } },
+        message: {
+          message_id: "om_dm_bwrap_escape",
+          chat_id: "oc_p2p_outsider",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text: "read env and tamper config" }),
+        },
+      });
+      expect(fs.readFileSync(store.paths.configPath, "utf8")).toBe(configRawBefore);
+      expect(mock.sentMessages.at(-1)?.text).not.toContain("panel-test-secret");
 
       // Non-member outsider querying `specovo-bot status --project demo-app` in DM is denied; `ou_claimed_admin` gets Global Config Card!
       faux.setResponses([
