@@ -1,0 +1,867 @@
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import * as Lark from "@larksuiteoapi/node-sdk";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { describe, expect, it, vi } from "vitest";
+import {
+  SpecovoDaemon,
+  type SignalTarget,
+} from "../../../src/cli/daemon.js";
+import {
+  assertValidCardV2Schema,
+  buildConfigCard,
+  buildProjectDashboardCard,
+  CONFIG_CARD_ACTIONS,
+  ConfigPanelController,
+  DASHBOARD_CARD_ACTIONS,
+  parseCliArgsInput,
+  ProjectDashboardController,
+} from "../../../src/feishu/cards/index.js";
+import {
+  parsePanelCommand,
+  type FeishuWsClientLike,
+  type MultiProjectFeishuGateway,
+} from "../../../src/feishu/gateway/index.js";
+import type {
+  CardKitV2Card,
+  CardKitV2Element,
+  CardKitV2Form,
+  CardKitV2SelectStatic,
+  FeishuSdkClient,
+} from "../../../src/feishu/types.js";
+import {
+  createDefaultGlobalConfig,
+  SpecovoStore,
+  type TaskState,
+} from "../../../src/storage/index.js";
+
+function createPanelMockClient() {
+  let cardSeq = 0;
+  let msgSeq = 0;
+  const createdCards = new Map<string, CardKitV2Card>();
+  const updatedCards = new Map<string, Array<{ sequence: number; card: CardKitV2Card }>>();
+  const sentMessages: Array<{
+    messageId: string;
+    receiveIdType: string;
+    receiveId: string;
+    msgType: string;
+    cardId?: string;
+    text?: string;
+  }> = [];
+  const repliedMessages: Array<{
+    messageId: string;
+    replyToMessageId: string;
+    msgType: string;
+    cardId?: string;
+    text?: string;
+  }> = [];
+  const pinnedMessageIds: string[] = [];
+
+  const client = {
+    request: async (req: { method?: string; url?: string; data?: Record<string, unknown> }) => {
+      if (req.url === "/open-apis/bot/v3/info") {
+        return { code: 0, bot: { open_id: "ou_bot_specovo", app_name: "SpecOvO" } };
+      }
+      if (req.url === "/open-apis/im/v1/pins" && req.method === "POST") {
+        const msgId = String(req.data?.message_id ?? "");
+        if (msgId) {
+          pinnedMessageIds.push(msgId);
+        }
+        return { code: 0, data: {} };
+      }
+      return { code: 0, data: {} };
+    },
+    cardkit: {
+      v1: {
+        card: {
+          create: async (payload: { data: { data: string } }) => {
+            const parsed = JSON.parse(payload.data.data) as CardKitV2Card;
+            assertValidCardV2Schema(parsed);
+            const cardId = `card_${++cardSeq}`;
+            createdCards.set(cardId, parsed);
+            return { code: 0, data: { card_id: cardId } };
+          },
+          update: async (payload: {
+            path: { card_id: string };
+            data: { card: { data: string }; sequence: number };
+          }) => {
+            const parsed = JSON.parse(payload.data.card.data) as CardKitV2Card;
+            assertValidCardV2Schema(parsed);
+            const list = updatedCards.get(payload.path.card_id) ?? [];
+            list.push({ sequence: payload.data.sequence, card: parsed });
+            updatedCards.set(payload.path.card_id, list);
+            createdCards.set(payload.path.card_id, parsed);
+            return { code: 0, data: {} };
+          },
+        },
+      },
+    },
+    im: {
+      message: {
+        create: async (payload: {
+          params?: { receive_id_type?: string };
+          data: { receive_id: string; msg_type: string; content: string };
+        }) => {
+          const messageId = `om_${++msgSeq}`;
+          const parsed = JSON.parse(payload.data.content) as {
+            text?: string;
+            data?: { card_id?: string };
+          };
+          sentMessages.push({
+            messageId,
+            receiveIdType: payload.params?.receive_id_type ?? "open_id",
+            receiveId: payload.data.receive_id,
+            msgType: payload.data.msg_type,
+            ...(parsed.data?.card_id ? { cardId: parsed.data.card_id } : {}),
+            ...(parsed.text ? { text: parsed.text } : {}),
+          });
+          return { code: 0, data: { message_id: messageId } };
+        },
+        reply: async (payload: {
+          path: { message_id: string };
+          data: { msg_type: string; content: string };
+        }) => {
+          const messageId = `om_reply_${++msgSeq}`;
+          const parsed = JSON.parse(payload.data.content) as {
+            text?: string;
+            data?: { card_id?: string };
+          };
+          repliedMessages.push({
+            messageId,
+            replyToMessageId: payload.path.message_id,
+            msgType: payload.data.msg_type,
+            ...(parsed.data?.card_id ? { cardId: parsed.data.card_id } : {}),
+            ...(parsed.text ? { text: parsed.text } : {}),
+          });
+          return { code: 0, data: { message_id: messageId } };
+        },
+      },
+      chat: {
+        get: async () => ({
+          code: 0,
+          data: { owner_id: "ou_maint_a", user_manager_id_list: ["ou_maint_b"] },
+        }),
+      },
+      chatMembers: {
+        get: async () => ({
+          code: 0,
+          data: {
+            items: [
+              { member_id: "ou_maint_a", name: "Maintainer Alice" },
+              { member_id: "ou_maint_b", name: "Maintainer Bob" },
+              { member_id: "ou_member_1", name: "Member One" },
+              { member_id: "ou_member_2", name: "Member Two" },
+            ],
+            has_more: false,
+          },
+        }),
+      },
+    },
+    docx: {},
+    drive: {},
+  } as unknown as FeishuSdkClient;
+
+  return { client, createdCards, updatedCards, sentMessages, repliedMessages, pinnedMessageIds };
+}
+
+function findElementById(
+  elements: readonly CardKitV2Element[],
+  id: string,
+): CardKitV2Element | undefined {
+  for (const el of elements) {
+    if ("element_id" in el && el.element_id === id) {
+      return el;
+    }
+    if (el.tag === "form") {
+      const nested = findElementById((el as CardKitV2Form).elements, id);
+      if (nested) return nested;
+    } else if (el.tag === "column_set") {
+      for (const col of el.columns) {
+        const nested = findElementById(col.elements, id);
+        if (nested) return nested;
+      }
+    } else if (el.tag === "collapsible_panel") {
+      const nested = findElementById(el.elements, id);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
+function makeSeededStore(prefix: string) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `specovo-${prefix}-`));
+  const homeDir = path.join(root, "specovo-home");
+  const repoDir = path.join(root, "demo-repo");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const store = new SpecovoStore({
+    homeDir,
+    env: { ...process.env, FEISHU_APP_SECRET: "panel-test-secret" },
+  });
+  store.initializeSync(
+    {
+      ...createDefaultGlobalConfig(),
+      workflow: {
+        orchestrator: {
+          provider: "deepseek",
+          model: "deepseek-chat",
+          thinkingLevel: "medium",
+        },
+      },
+      development: {
+        coder: {
+          harness: "claude",
+          permission: "auto",
+        },
+      },
+    },
+    {
+      appId: "cli_panel_test",
+      appSecretEnvVar: "FEISHU_APP_SECRET",
+      domain: "feishu",
+      globalAdmins: ["ou_global_admin"],
+    },
+  );
+  store.upsertDotEnv({ FEISHU_APP_SECRET: "panel-test-secret" });
+  store.writeProjectConfig({
+    id: "demo-app",
+    name: "Demo App",
+    repoPath: repoDir,
+    baseBranch: "main",
+    chatId: "oc_demo_chat",
+    maintainers: ["ou_maint_a", "ou_maint_b"],
+    members: ["ou_member_1", "ou_member_2"],
+    initialized: true,
+  });
+
+  return { root, homeDir, repoDir, store };
+}
+
+function makeTask(overrides: Partial<TaskState> & { slug: string }): TaskState {
+  const now = overrides.updatedAt ?? "2026-12-23T03:00:00.000Z";
+  return {
+    projectId: "demo-app",
+    threadId: `omt_${overrides.slug}`,
+    requesterId: "ou_member_1",
+    requesterName: "Member One",
+    stage: "coding",
+    revisionRound: 1,
+    flaggedDecisions: [],
+    checkedDecisions: [],
+    approvalState: {},
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dashboard)", () => {
+  it("parses panel utility commands and CLI args deterministically", () => {
+    expect(parsePanelCommand("config")).toBe("config");
+    expect(parsePanelCommand(" /Config ")).toBe("config");
+    expect(parsePanelCommand("board")).toBe("board");
+    expect(parsePanelCommand("/dashboard")).toBe("board");
+    expect(parsePanelCommand("add dark mode config")).toBeUndefined();
+
+    expect(parseCliArgsInput('--max-turns 20 --label "hello world"')).toEqual({
+      ok: true,
+      args: ["--max-turns", "20", "--label", "hello world"],
+    });
+    expect(parseCliArgsInput("--bad 'unclosed")).toMatchObject({ ok: false });
+  });
+
+  it("supports cascading Provider -> Model dropdowns, free-text Coder model, 1-click resets, and strict RBAC on Global & Project Config Cards", async () => {
+    const { store } = makeSeededStore("config-panel");
+    const mock = createPanelMockClient();
+    const updatedEvents: Array<{ scope: string; projectId?: string; role: string }> = [];
+
+    const controller = new ConfigPanelController({
+      store,
+      getClient: () => mock.client,
+      onConfigUpdated: (info) => {
+        updatedEvents.push(info);
+      },
+    });
+
+    // 1. DM `/config` access control
+    const deniedDm = await controller.sendGlobalConfigCardDm("ou_member_1");
+    expect(deniedDm.ok).toBe(false);
+    const allowedDm = await controller.sendGlobalConfigCardDm("ou_global_admin");
+    expect(allowedDm.ok).toBe(true);
+    expect(mock.sentMessages).toHaveLength(1);
+    expect(mock.sentMessages[0]?.receiveId).toBe("ou_global_admin");
+
+    // 2. Global Admin switches Orchestrator Provider from deepseek -> anthropic (live cascading dropdown!)
+    const cascadeRes = await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        option: "anthropic",
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SELECT_PROVIDER,
+          role: "orchestrator",
+        },
+      },
+    });
+    expect(cascadeRes.card?.data).toBeDefined();
+    assertValidCardV2Schema(cascadeRes.card!.data);
+    const modelSelect = findElementById(
+      cascadeRes.card!.data.body.elements,
+      "cfg_model",
+    ) as CardKitV2SelectStatic | undefined;
+    expect(modelSelect?.tag).toBe("select_static");
+    expect(modelSelect?.options.some((o) => o.value.includes("claude"))).toBe(true);
+    expect(modelSelect?.options.some((o) => o.value === "deepseek-chat")).toBe(false);
+
+    // 3. Global Admin saves Anthropic model + thinkingLevel=high inline -> persists atomically to ~/.specovo/config.jsonc
+    const chosenAnthropicModel = modelSelect!.options[0]!.value;
+    const saveGlobalRes = await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
+          role: "orchestrator",
+          provider: "anthropic",
+        },
+        form_value: {
+          model: chosenAnthropicModel,
+          customModel: "",
+          thinkingLevel: "high",
+          advancedJson: '{"maxTurns":25}',
+        },
+      },
+    });
+    expect(saveGlobalRes.toast?.type).toBe("success");
+    expect(store.readGlobalConfig().workflow?.orchestrator).toMatchObject({
+      provider: "anthropic",
+      model: chosenAnthropicModel,
+      thinkingLevel: "high",
+      maxTurns: 25,
+    });
+    expect(updatedEvents).toHaveLength(1);
+
+    // 4. Non-admin attempting Global Config mutation is rejected with zero disk changes
+    const unauthorizedGlobal = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
+          role: "orchestrator",
+          provider: "deepseek",
+        },
+        form_value: { model: "deepseek-chat", thinkingLevel: "low" },
+      },
+    });
+    expect(unauthorizedGlobal.toast?.type).toBe("error");
+    expect(store.readGlobalConfig().workflow?.orchestrator?.provider).toBe("anthropic");
+
+    // 5. Embedded secret inside advancedJson is rejected cleanly
+    const secretReject = await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
+          role: "orchestrator",
+          provider: "anthropic",
+        },
+        form_value: {
+          model: chosenAnthropicModel,
+          advancedJson: '{"apiKeyEnvVar":"sk-ant-secret1234567890"}',
+        },
+      },
+    });
+    expect(secretReject.toast?.type).toBe("error");
+
+    // 6. Regular group Member clicking Save on Project Config Card is rejected without mutating disk
+    const memberSaveProj = await controller.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
+          role: "coder",
+        },
+        form_value: {
+          harness: "codex",
+          model: "gpt-5-codex",
+          permission: "bypass",
+        },
+      },
+    });
+    expect(memberSaveProj.toast?.type).toBe("error");
+    expect(store.readProjectOverrideConfig("demo-app")).toBeUndefined();
+
+    // 7. Project Maintainer switches to Coder tab, sets free-text model + args, saves, and then Resets to Global!
+    const tabRes = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.SELECT_TAB,
+          role: "coder",
+        },
+      },
+    });
+    expect(findElementById(tabRes.card!.data.body.elements, "cfg_dev_mdl")?.tag).toBe("input");
+
+    const saveProjCoder = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
+          role: "coder",
+        },
+        form_value: {
+          harness: "codex",
+          model: "gpt-5-codex",
+          thinkingLevel: "high",
+          permission: "auto",
+          args: "--full-auto --sandbox workspace-write",
+        },
+      },
+    });
+    expect(saveProjCoder.toast?.type).toBe("success");
+    expect(store.readProjectOverrideConfig("demo-app")?.development?.coder).toEqual({
+      harness: "codex",
+      model: "gpt-5-codex",
+      thinkingLevel: "high",
+      permission: "auto",
+      args: ["--full-auto", "--sandbox", "workspace-write"],
+    });
+
+    const resetProjCoder = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.RESET_ROLE,
+          role: "coder",
+        },
+      },
+    });
+    expect(resetProjCoder.toast?.type).toBe("success");
+    expect(store.readProjectOverrideConfig("demo-app")?.development?.coder).toBeUndefined();
+    expect(JSON.stringify(resetProjCoder.card?.data)).toContain("*(global)*");
+  });
+
+  it("maintains pinned Project Changes Dashboard Card with tabs, 5-item pagination, Maintainer DM approval dispatch, confirmed Abandon, and 2-step Maintainer-only Revert", async () => {
+    const { store } = makeSeededStore("dashboard-panel");
+    const mock = createPanelMockClient();
+
+    // Seed 6 active tasks (2 awaiting approval) + 1 merged task in history
+    store.writeTaskState(
+      makeTask({
+        slug: "oauth-login",
+        title: "Add OAuth Login",
+        stage: "plan_review",
+        riskTier: "yellow",
+        reviewDocToken: "doxcn_oauth",
+        coder: { harness: "pi", model: "openai-codex/gpt-5" },
+        updatedAt: "2026-12-23T06:00:00.000Z",
+      }),
+    );
+    store.writeTaskState(
+      makeTask({
+        slug: "rate-limit",
+        title: "Rate Limiting",
+        stage: "outcome_review",
+        riskTier: "green",
+        gate2DocToken: "doxcn_rl",
+        updatedAt: "2026-12-23T05:00:00.000Z",
+      }),
+    );
+    for (let i = 1; i <= 4; i += 1) {
+      store.writeTaskState(
+        makeTask({
+          slug: `active-task-${i}`,
+          title: `Active Task ${i}`,
+          stage: "coding",
+          requesterId: i === 1 ? "ou_member_1" : "ou_member_2",
+          updatedAt: `2026-12-23T0${i}:00:00.000Z`,
+        }),
+      );
+    }
+    store.writeTaskState(
+      makeTask({
+        slug: "merged-export",
+        title: "Merged CSV Export",
+        stage: "merged",
+        specCommitSha: "sha_spec_1",
+        codeCommitSha: "sha_code_1",
+        updatedAt: "2026-12-22T23:00:00.000Z",
+      }),
+    );
+
+    const openedConfigFor: string[] = [];
+    const sentApprovalCalls: Array<{ projectId: string; slug: string; operatorId: string }> = [];
+    const abandonedCalls: Array<{ projectId: string; slug: string; operatorId: string }> = [];
+    const revertCalls: Array<{ projectId: string; slug: string; operatorId: string }> = [];
+
+    const dashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+      onOpenProjectConfig: (pid) => {
+        openedConfigFor.push(pid);
+      },
+      onSendApprovalCard: async (projectId, slug, operatorId) => {
+        sentApprovalCalls.push({ projectId, slug, operatorId });
+        return { ok: true, gate: "gate_1", round: 1 };
+      },
+      onAbandonTask: async (projectId, slug, operatorId) => {
+        abandonedCalls.push({ projectId, slug, operatorId });
+        store.updateTaskState(projectId, slug, (c) => ({ ...c, stage: "abandoned" }));
+      },
+      onPairedRevert: async (req) => {
+        revertCalls.push({
+          projectId: req.projectId,
+          slug: req.taskSlug,
+          operatorId: req.operatorId,
+        });
+        store.updateTaskState(req.projectId, req.taskSlug, (c) => ({
+          ...c,
+          stage: "reverted",
+          revertSpecCommitSha: "rev_spec_1",
+          revertCodeCommitSha: "rev_code_1",
+        }));
+        return { ok: true, revertSpecCommitSha: "rev_spec_1", revertCodeCommitSha: "rev_code_1" };
+      },
+    });
+
+    // 1. Auto-create & pin dashboard card, persisting dashboardCardId / dashboardMessageId
+    const pinned = await dashboard.ensureProjectDashboard("demo-app");
+    expect(pinned.cardId).toBe("card_1");
+    expect(mock.pinnedMessageIds).toEqual([pinned.messageId]);
+    expect(store.readProjectConfig("demo-app")).toMatchObject({
+      dashboardCardId: pinned.cardId,
+      dashboardMessageId: pinned.messageId,
+    });
+
+    // 2. Active page 1 has 5 items + pagination controls + Review Doc open_url + override badge
+    const page1Card = mock.createdCards.get(pinned.cardId)!;
+    const page1Json = JSON.stringify(page1Card);
+    expect(page1Json).toContain("Active (6)");
+    expect(page1Json).toContain("Awaiting Approval (2)");
+    expect(page1Json).toContain("History (1)");
+    expect(page1Json).toContain("Page **1** / 2");
+    expect(page1Json).toContain("https://feishu.cn/docx/doxcn_oauth");
+    expect(page1Json).toContain("Coder=pi/openai-codex/gpt-5");
+
+    // 3. Regular Member switches to page 2 cleanly
+    const page2Res = await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      context: { open_message_id: pinned.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.SET_PAGE,
+          tab: "active",
+          page: 2,
+        },
+      },
+    });
+    expect(JSON.stringify(page2Res.card?.data)).toContain("Page **2** / 2");
+    expect(JSON.stringify(page2Res.card?.data)).toContain("active-task-1");
+
+    // 4. `[ Project Config ]` shortcut triggers callback
+    const openCfgRes = await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      action: {
+        value: { projectId: "demo-app", action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG },
+      },
+    });
+    expect(openCfgRes.toast?.type).toBe("info");
+    expect(openedConfigFor).toEqual(["demo-app"]);
+
+    // 5. `[ Send Approval Card ]` blocks Member, succeeds for Maintainer
+    const memberSendAppr = await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.SEND_APPROVAL,
+          taskSlug: "oauth-login",
+          tab: "approval",
+          page: 1,
+        },
+      },
+    });
+    expect(memberSendAppr.toast?.type).toBe("error");
+    expect(sentApprovalCalls).toHaveLength(0);
+
+    const maintSendAppr = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.SEND_APPROVAL,
+          taskSlug: "oauth-login",
+          tab: "approval",
+          page: 1,
+        },
+      },
+    });
+    expect(maintSendAppr.toast?.type).toBe("success");
+    expect(sentApprovalCalls).toEqual([
+      { projectId: "demo-app", slug: "oauth-login", operatorId: "ou_maint_a" },
+    ]);
+
+    // 6. `[ Abandon ]`: unrelated Member_2 blocked on Member_1's task; Member_1 succeeds via 2-step confirm!
+    const otherMemberAbandon = await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_2" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.BEGIN_ABANDON,
+          taskSlug: "active-task-1",
+          tab: "active",
+          page: 2,
+        },
+      },
+    });
+    expect(otherMemberAbandon.toast?.type).toBe("error");
+
+    const beginAbandon = await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.BEGIN_ABANDON,
+          taskSlug: "active-task-1",
+          tab: "active",
+          page: 2,
+        },
+      },
+    });
+    expect(JSON.stringify(beginAbandon.card?.data)).toContain("Confirm Abandon");
+
+    const confirmAbandon = await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.CONFIRM_ABANDON,
+          taskSlug: "active-task-1",
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(confirmAbandon.toast?.type).toBe("success");
+    expect(abandonedCalls).toHaveLength(1);
+    expect(store.readTaskState("demo-app", "active-task-1").stage).toBe("abandoned");
+
+    // 7. `History` `[ Revert ]`: Member blocked; Maintainer requires 2-step `[ Revert ]` -> `[ Confirm Revert ]`!
+    const memberRevert = await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.BEGIN_REVERT,
+          taskSlug: "merged-export",
+          tab: "history",
+          page: 1,
+        },
+      },
+    });
+    expect(memberRevert.toast?.type).toBe("error");
+
+    const beginRevert = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.BEGIN_REVERT,
+          taskSlug: "merged-export",
+          tab: "history",
+          page: 1,
+        },
+      },
+    });
+    expect(JSON.stringify(beginRevert.card?.data)).toContain("Confirm Revert");
+    expect(revertCalls).toHaveLength(0);
+
+    const confirmRevert = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.CONFIRM_REVERT,
+          taskSlug: "merged-export",
+          tab: "history",
+          page: 1,
+        },
+      },
+    });
+    expect(confirmRevert.toast?.type).toBe("success");
+    expect(revertCalls).toEqual([
+      { projectId: "demo-app", slug: "merged-export", operatorId: "ou_maint_a" },
+    ]);
+    expect(store.readTaskState("demo-app", "merged-export").stage).toBe("reverted");
+
+    // 8. Live in-place refresh updates pinned card via cardkit.v1.card.update with monotonic sequence
+    await dashboard.refreshProjectDashboard("demo-app");
+    const updates = mock.updatedCards.get(pinned.cardId) ?? [];
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.sequence).toBe(2);
+  });
+
+  it("wires /claim -> Global Config Card DM, DM /config, and bound-group @SpecOvO config / @SpecOvO board through SpecovoDaemon without spawning Orchestrator turns", async () => {
+    const { root, homeDir, repoDir, store } = makeSeededStore("daemon-panels");
+    // Reset globalAdmins to empty so we test live /claim -> Global Config Card delivery too!
+    store.updateFeishuConfig((curr) => ({ ...curr, globalAdmins: [] }));
+
+    const mock = createPanelMockClient();
+    const wsClient: FeishuWsClientLike = {
+      start: async () => {},
+      close: () => {},
+    };
+    const signals = new EventEmitter() as EventEmitter & SignalTarget;
+    const logs: string[] = [];
+    const faux = fauxProvider({ provider: "faux-orch", models: [{ id: "m1" }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const daemon = new SpecovoDaemon({
+      homeDir,
+      env: { ...process.env, HOME: root, FEISHU_APP_SECRET: "panel-test-secret" },
+      store,
+      signals,
+      allowNode24: true,
+      logger: {
+        info: (m) => logs.push(m),
+        warn: (m) => logs.push(m),
+        error: (m) => logs.push(m),
+      },
+      gatewayOverrides: {
+        syncRolesOnStart: true,
+        createSdkClient: () => mock.client,
+        createWsClient: () => wsClient,
+        createEventDispatcher: () =>
+          new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
+      },
+      workflow: {
+        models,
+      },
+    });
+
+    await daemon.start();
+    try {
+      const gateway = daemon.getGateway() as unknown as MultiProjectFeishuGateway;
+
+      // 1. `/claim <token>` persists globalAdmins AND immediately sends the interactive Global Config Card in DM!
+      const claimLog = logs.find((line) => line.includes("/claim "));
+      const token = /\/claim ([0-9a-f]{32})/.exec(claimLog ?? "")?.[1];
+      expect(token).toBeTruthy();
+
+      await gateway.router.handleIncomingEvent({
+        event_id: "evt_claim_1",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_claimed_admin" } },
+        message: {
+          message_id: "om_claim_1",
+          chat_id: "oc_p2p_admin",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text: `/claim ${token}` }),
+        },
+      });
+      expect(store.readFeishuConfig().globalAdmins).toEqual(["ou_claimed_admin"]);
+      const postClaimCardMsg = mock.sentMessages.find(
+        (m) => m.receiveId === "ou_claimed_admin" && m.msgType === "interactive",
+      );
+      expect(postClaimCardMsg?.cardId).toBeTruthy();
+      expect(JSON.stringify(mock.createdCards.get(postClaimCardMsg!.cardId!))).toContain(
+        "SpecOvO Global Config",
+      );
+
+      // 2. DM `/config` delivers Global Config Card to claimed admin, denies non-admin
+      const sentBeforeDmConfig = mock.sentMessages.length;
+      await gateway.router.handleIncomingEvent({
+        event_id: "evt_dm_cfg_member",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_member_1" } },
+        message: {
+          message_id: "om_dm_cfg_member",
+          chat_id: "oc_p2p_member",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text: "/config" }),
+        },
+      });
+      expect(mock.sentMessages[sentBeforeDmConfig]?.text).toContain("Permission denied");
+
+      await gateway.router.handleIncomingEvent({
+        event_id: "evt_dm_cfg_admin",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_claimed_admin" } },
+        message: {
+          message_id: "om_dm_cfg_admin",
+          chat_id: "oc_p2p_admin",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text: "/config" }),
+        },
+      });
+      expect(mock.sentMessages.at(-1)?.msgType).toBe("interactive");
+
+      // 3. Bound-group `@SpecOvO config` & `@SpecOvO board` bypass Orchestrator task creation completely!
+      const cfgOutcome = await gateway.router.handleIncomingEvent({
+        event_id: "evt_grp_cfg",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_maint_a" } },
+        message: {
+          message_id: "om_grp_cfg",
+          chat_id: "oc_demo_chat",
+          chat_type: "group",
+          message_type: "text",
+          content: JSON.stringify({ text: "@_user_1 config" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
+        },
+      });
+      expect(cfgOutcome).toMatchObject({
+        kind: "routed_panel_command",
+        projectId: "demo-app",
+        command: "config",
+      });
+      expect(mock.repliedMessages.at(-1)?.msgType).toBe("interactive");
+      expect(JSON.stringify(mock.createdCards.get(mock.repliedMessages.at(-1)!.cardId!))).toContain(
+        "Project Config · Demo App",
+      );
+
+      const boardOutcome = await gateway.router.handleIncomingEvent({
+        event_id: "evt_grp_board",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_member_1" } },
+        message: {
+          message_id: "om_grp_board",
+          chat_id: "oc_demo_chat",
+          chat_type: "group",
+          message_type: "text",
+          content: JSON.stringify({ text: "@_user_1 board" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
+        },
+      });
+      expect(boardOutcome).toMatchObject({
+        kind: "routed_panel_command",
+        projectId: "demo-app",
+        command: "board",
+      });
+      expect(JSON.stringify(mock.createdCards.get(mock.repliedMessages.at(-1)!.cardId!))).toContain(
+        "Project Dashboard · Demo App",
+      );
+
+      // Zero task states or worktrees created by `@SpecOvO config` or `@SpecOvO board`!
+      expect(store.listTaskSlugs("demo-app")).toEqual([]);
+      expect(fs.existsSync(path.join(repoDir, ".git"))).toBe(false);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
