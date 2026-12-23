@@ -641,7 +641,64 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(resetProjAll.toast?.type).toBe("success");
     expect(store.readProjectOverrideConfig("demo-app")?.development).toBeUndefined();
-    expect(JSON.stringify(resetProjAll.card?.data)).toContain("*(global)*");
+    expect(JSON.stringify(resetProjAll.card?.data)).toContain('"tag":"text_tag"');
+    expect(JSON.stringify(resetProjAll.card?.data)).toContain('"content":"global"');
+
+    // 9b. Advanced Config Card exposes idleTimeoutMinutes (default 30) and herdrIdleTimeoutMinutes (default 15),
+    //     validates invalid values cleanly, and sendProjectConfigCardToGroup replies in-thread!
+    const advProjCard = controller.buildProjectConfigCard("demo-app", { showAdvanced: true });
+    expect(findElementById(advProjCard.body.elements, "w_idle")).toMatchObject({
+      tag: "input",
+      default_value: "30",
+    });
+    expect(findElementById(advProjCard.body.elements, "d_idle")).toMatchObject({
+      tag: "input",
+      default_value: "15",
+    });
+    const invalidIdleRes = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: {
+          ...extractRenderedFormDefaults(advProjCard),
+          w_idle: "0",
+        },
+      },
+    });
+    expect(invalidIdleRes.toast?.type).toBe("error");
+    expect(invalidIdleRes.toast?.content).toContain("Workflow Idle Timeout");
+
+    const invalidHerdrRes = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: {
+          ...extractRenderedFormDefaults(advProjCard),
+          d_idle: "not-a-number",
+        },
+      },
+    });
+    expect(invalidHerdrRes.toast?.type).toBe("error");
+    expect(invalidHerdrRes.toast?.content).toContain("Herdr Idle Timeout");
+
+    store.updateProjectConfig("demo-app", (c) => ({
+      ...c,
+      dashboardMessageId: "om_pinned_dash_1",
+    }));
+    const repliesBefore = mock.repliedMessages.length;
+    await controller.sendProjectConfigCardToGroup("demo-app");
+    expect(mock.repliedMessages.length).toBe(repliesBefore + 1);
+    expect(mock.repliedMessages.at(-1)?.replyToMessageId).toBe("om_pinned_dash_1");
 
     // 10. Worst-case dense auth.json (openrouter + amazon-bedrock + openai + deepseek + zai) + `+ Advanced`
     //     stays strictly <= 200 Feishu CardKit tag nodes AND preserves compact providers (deepseek & zai) fairly!
@@ -823,7 +880,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       dashboardMessageId: pinned.messageId,
     });
 
-    // 2. Active page 1 has 5 items + pagination controls + Review Doc open_url + override badge
+    // 2. Active page 1 has 5 Linear-grade `interactive_container` rows + Full Screen board button + pagination + Review Doc open_url + override badge + NO legacy DM "Send Approval Card" button!
     const page1Card = mock.createdCards.get(pinned.cardId)!;
     const page1Json = JSON.stringify(page1Card);
     expect(page1Json).toContain("Active (6)");
@@ -832,6 +889,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(page1Json).toContain("Page **1** / 2");
     expect(page1Json).toContain("https://feishu.cn/docx/doxcn_oauth");
     expect(page1Json).toContain("Coder=pi/openai-codex/gpt-5");
+    expect(page1Json).toContain("Full Screen ↗");
+    expect(page1Json).not.toContain("Send Approval Card");
+    expect(
+      page1Card.body.elements.filter((el) => el.tag === "interactive_container"),
+    ).toHaveLength(5);
 
     // 3. Regular Member switches to page 2 cleanly (including stringified Feishu callback values like `"2"`)
     const page2Res = await dashboard.handleCardAction({

@@ -8,7 +8,9 @@ import { sanitizeFeishuErrorMessage } from "../safe-error.js";
 import {
   CODING_HARNESS_VALUES,
   DEVELOPMENT_PERMISSION_VALUES,
+  DevelopmentSectionSchema,
   THINKING_LEVEL_VALUES,
+  WorkflowSectionSchema,
   type CodingHarness,
   type Config,
   type DevelopmentPermission,
@@ -35,7 +37,7 @@ import type {
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
 } from "../types.js";
-import { assertValidCardV2Schema } from "./schema-guard.js";
+import { assertValidCardV2Schema, buildTextTag } from "./schema-guard.js";
 
 export const CONFIG_CARD_ACTIONS = {
   TOGGLE_ADVANCED: "cfg.advanced",
@@ -44,8 +46,31 @@ export const CONFIG_CARD_ACTIONS = {
   REFRESH: "cfg.refresh",
 } as const;
 
+export const DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES = 30;
+export const DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES = 15;
+const MAX_IDLE_TIMEOUT_MINUTES = 1440;
+
 export type ConfigCardScope = "global" | "project";
 export type ConfigRoleKey = "orchestrator" | "subagent" | "coder" | "reviewer";
+
+/**
+ * Defensive intersection type supporting optional `workflow.idleTimeoutMinutes`
+ * and `development.herdrIdleTimeoutMinutes` cleanly both before and after
+ * parallel storage schema updates merge.
+ */
+export type ConfigWithIdleTimeouts = Config & {
+  workflow?: Config["workflow"] & { idleTimeoutMinutes?: number };
+  development?: Config["development"] & { herdrIdleTimeoutMinutes?: number };
+};
+
+export type ResolvedEffectiveConfigWithIdleTimeouts = ResolvedEffectiveConfig & {
+  readonly workflow: ResolvedEffectiveConfig["workflow"] & {
+    readonly idleTimeoutMinutes?: number;
+  };
+  readonly development: ResolvedEffectiveConfig["development"] & {
+    readonly herdrIdleTimeoutMinutes?: number;
+  };
+};
 
 const PERMISSION_LABELS: Readonly<Record<DevelopmentPermission, string>> = {
   auto: "auto",
@@ -54,15 +79,16 @@ const PERMISSION_LABELS: Readonly<Record<DevelopmentPermission, string>> = {
 };
 
 const UNSET_SENTINEL = "__unset__";
+
 /**
  * Feishu CardKit JSON 2.0 enforces a strict 200-node cap (`code: 300305`)
  * across all `{ tag }` objects in the serialized card tree (including
- * `plain_text` labels inside `select_static.options`).
- * With unified searchable `provider/model` dropdowns (`o_mdl` & `s_mdl`) and
- * 106 fixed tagged nodes in worst-case `+ Advanced` mode, capping each
- * workflow dropdown at 44 options keeps the entire card strictly <= 194 nodes.
+ * `plain_text` labels inside `select_static.options`, `text_tag` pills, and
+ * Advanced idle timeout inputs).
+ * Capping each workflow dropdown at 25 options keeps even worst-case dense
+ * Project `+ Advanced` cards strictly <= 190 nodes.
  */
-const MAX_WORKFLOW_MODEL_OPTIONS = 44;
+const MAX_WORKFLOW_MODEL_OPTIONS = 25;
 
 const ALLOWED_ADVANCED_WORKFLOW_KEYS = new Set([
   "provider",
@@ -85,6 +111,16 @@ const STORED_ADVANCED_WORKFLOW_KEYS = new Set([
   "compaction",
   "parameters",
 ]);
+
+function supportsWorkflowIdleTimeoutSchema(): boolean {
+  const props = (WorkflowSectionSchema as { properties?: Record<string, unknown> }).properties;
+  return Boolean(props && "idleTimeoutMinutes" in props);
+}
+
+function supportsHerdrIdleTimeoutSchema(): boolean {
+  const props = (DevelopmentSectionSchema as { properties?: Record<string, unknown> }).properties;
+  return Boolean(props && "herdrIdleTimeoutMinutes" in props);
+}
 
 export interface ConfigProviderCatalog {
   listProviders(): Array<{ id: string; label: string }>;
@@ -243,9 +279,9 @@ export interface BuildConfigCardParams {
   readonly scope: ConfigCardScope;
   readonly projectId?: string;
   readonly projectName?: string;
-  readonly globalConfig: Config;
-  readonly projectOverrideConfig?: Config;
-  readonly effective: ResolvedEffectiveConfig;
+  readonly globalConfig: ConfigWithIdleTimeouts;
+  readonly projectOverrideConfig?: ConfigWithIdleTimeouts;
+  readonly effective: ResolvedEffectiveConfigWithIdleTimeouts;
   /**
    * Optional explicit list of authenticated `auth.json` provider IDs.
    * Overrides `catalog.listAuthenticatedProviders()` when provided.
@@ -274,19 +310,72 @@ function hasAnyDefinedValue(obj: Record<string, unknown> | undefined): boolean {
   return Object.values(obj).some((v) => v !== undefined);
 }
 
-function projectOverrideBadge(
+function hasProjectRoleOverride(
   scope: ConfigCardScope,
   role: ConfigRoleKey,
   projectOverrideConfig?: Config,
-): string {
+): boolean {
   if (scope !== "project") {
-    return "";
+    return false;
   }
   const layer =
     role === "orchestrator" || role === "subagent"
       ? (projectOverrideConfig?.workflow?.[role] as Record<string, unknown> | undefined)
       : (projectOverrideConfig?.development?.[role] as Record<string, unknown> | undefined);
-  return hasAnyDefinedValue(layer) ? " *(project)*" : " *(global)*";
+  return hasAnyDefinedValue(layer);
+}
+
+function resolveEffectiveIdleTimeouts(params: {
+  readonly globalConfig: ConfigWithIdleTimeouts;
+  readonly projectOverrideConfig?: ConfigWithIdleTimeouts;
+  readonly effective: ResolvedEffectiveConfigWithIdleTimeouts;
+}): {
+  readonly workflowIdleTimeoutMinutes: number;
+  readonly herdrIdleTimeoutMinutes: number;
+} {
+  const workflowIdleTimeoutMinutes =
+    params.projectOverrideConfig?.workflow?.idleTimeoutMinutes ??
+    params.effective.workflow.idleTimeoutMinutes ??
+    params.globalConfig.workflow?.idleTimeoutMinutes ??
+    DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES;
+  const herdrIdleTimeoutMinutes =
+    params.projectOverrideConfig?.development?.herdrIdleTimeoutMinutes ??
+    params.effective.development.herdrIdleTimeoutMinutes ??
+    params.globalConfig.development?.herdrIdleTimeoutMinutes ??
+    DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES;
+  return {
+    workflowIdleTimeoutMinutes,
+    herdrIdleTimeoutMinutes,
+  };
+}
+
+/**
+ * Validates positive integer idle timeout input (`1..1440` minutes).
+ * Blank input resolves cleanly to `fallbackMinutes`.
+ */
+export function parseIdleTimeoutMinutesInput(
+  raw: string,
+  label: string,
+  fallbackMinutes: number,
+): { ok: true; minutes: number } | { ok: false; reason: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, minutes: fallbackMinutes };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      reason: `${label} must be a whole number of minutes (1–${MAX_IDLE_TIMEOUT_MINUTES}).`,
+    };
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(value) || value < 1 || value > MAX_IDLE_TIMEOUT_MINUTES) {
+    return {
+      ok: false,
+      reason: `${label} must be between 1 and ${MAX_IDLE_TIMEOUT_MINUTES} minutes.`,
+    };
+  }
+  return { ok: true, minutes: value };
 }
 
 function extractAdvancedWorkflowFields(
@@ -434,7 +523,7 @@ function splitProviderModelValue(
  * Water-filling fair quota allocation across authenticated providers so compact
  * providers (`deepseek`, `zai`) always retain 100% of their models while huge
  * catalogs (`openai`, `openrouter`) smoothly fill the remaining budget up to
- * `MAX_WORKFLOW_MODEL_OPTIONS` (48), preferring newer/higher-version models first.
+ * `MAX_WORKFLOW_MODEL_OPTIONS`, preferring newer/higher-version models first.
  */
 function buildAuthenticatedWorkflowModelOptions(params: {
   readonly catalog: ConfigProviderCatalog;
@@ -462,7 +551,6 @@ function buildAuthenticatedWorkflowModelOptions(params: {
     value: currentValue,
   });
 
-  // Collect candidate models per authenticated provider (newest/highest-sorted first).
   const orderedProviders = [...authSet].sort((a, b) => {
     if (a === currentProvider) return -1;
     if (b === currentProvider) return 1;
@@ -484,7 +572,6 @@ function buildAuthenticatedWorkflowModelOptions(params: {
   let remainingSlots = Math.max(0, MAX_WORKFLOW_MODEL_OPTIONS - options.length);
   const quotas = new Map<string, number>();
 
-  // Fair water-filling quota distribution so small providers never get crowded out.
   let activeBuckets = providerBuckets.filter((b) => b.models.length > 0);
   while (remainingSlots > 0 && activeBuckets.length > 0) {
     const fairShare = Math.max(1, Math.floor(remainingSlots / activeBuckets.length));
@@ -543,10 +630,57 @@ function buildThinkingOptions(): CardKitV2SelectOption[] {
   ];
 }
 
+function buildRoleHeadingElement(params: {
+  readonly prefix: "o" | "s" | "c" | "r";
+  readonly title: string;
+  readonly scope: ConfigCardScope;
+  readonly isProjectOverride: boolean;
+}): CardKitV2NonFormElement {
+  if (params.scope !== "project") {
+    return {
+      tag: "markdown",
+      element_id: `hdr_${params.prefix}`,
+      content: `**${params.title}**`,
+    };
+  }
+  return {
+    tag: "column_set",
+    element_id: `hdr_${params.prefix}`,
+    flex_mode: "none",
+    horizontal_spacing: "small",
+    columns: [
+      {
+        tag: "column",
+        width: "weighted",
+        weight: 1,
+        vertical_align: "center",
+        elements: [
+          {
+            tag: "markdown",
+            content: `**${params.title}**`,
+          },
+        ],
+      },
+      {
+        tag: "column",
+        width: "auto",
+        vertical_align: "center",
+        elements: [
+          buildTextTag(
+            params.isProjectOverride ? "project" : "global",
+            params.isProjectOverride ? "turquoise" : "neutral",
+          ),
+        ],
+      },
+    ],
+  };
+}
+
 function buildWorkflowRoleElements(params: {
   readonly prefix: "o" | "s";
   readonly title: string;
-  readonly badge: string;
+  readonly scope: ConfigCardScope;
+  readonly isProjectOverride: boolean;
   readonly effectiveRole: ResolvedWorkflowRoleConfig;
   readonly authenticatedProviders: readonly string[];
   readonly showAdvanced: boolean;
@@ -555,7 +689,8 @@ function buildWorkflowRoleElements(params: {
   const {
     prefix,
     title,
-    badge,
+    scope,
+    isProjectOverride,
     effectiveRole,
     authenticatedProviders,
     showAdvanced,
@@ -572,11 +707,12 @@ function buildWorkflowRoleElements(params: {
   const advDefault = advObj ? JSON.stringify(advObj) : "";
 
   const elements: CardKitV2NonFormElement[] = [
-    {
-      tag: "markdown",
-      element_id: `hdr_${prefix}`,
-      content: `**${title}**${badge}`,
-    },
+    buildRoleHeadingElement({
+      prefix,
+      title,
+      scope,
+      isProjectOverride,
+    }),
     {
       tag: "column_set",
       element_id: `row_${prefix}`,
@@ -637,19 +773,21 @@ function buildWorkflowRoleElements(params: {
 function buildDevelopmentRoleElements(params: {
   readonly prefix: "c" | "r";
   readonly title: string;
-  readonly badge: string;
+  readonly scope: ConfigCardScope;
+  readonly isProjectOverride: boolean;
   readonly effectiveRole: ResolvedDevelopmentRoleConfig;
   readonly showAdvanced: boolean;
 }): CardKitV2NonFormElement[] {
-  const { prefix, title, badge, effectiveRole, showAdvanced } = params;
+  const { prefix, title, scope, isProjectOverride, effectiveRole, showAdvanced } = params;
   const argsDefault = formatCliArgsForInput(effectiveRole.args);
 
   const elements: CardKitV2NonFormElement[] = [
-    {
-      tag: "markdown",
-      element_id: `hdr_${prefix}`,
-      content: `**${title}**${badge}`,
-    },
+    buildRoleHeadingElement({
+      prefix,
+      title,
+      scope,
+      isProjectOverride,
+    }),
     {
       tag: "column_set",
       element_id: `row_${prefix}1`,
@@ -744,19 +882,16 @@ function buildDevelopmentRoleElements(params: {
 }
 
 /**
- * Builds a unified CardKit JSON 2.0 (`"schema": "2.0"`) Global or Project Config Card:
- * - Loads all 4 roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) together inside ONE
- *   compact multi-column `form` with ONE primary `[ Save ]` submit button
- * - Workflow roles (`Orchestrator`, `Subagent`) use a single searchable `provider/model`
- *   dropdown enumerated strictly from providers authenticated in `auth.json`
- *   (zero broken inside-`form` cascading callbacks and zero unauthenticated noise)
- * - Development roles (`Coder`, `Reviewer`) expose `Harness` + free-text `Model` + `Thinking`
- *   + `Permission` (+ `Extra CLI Args` in Advanced)
- * - Utility actions (`[ Refresh ]`, `[ + Advanced ]`, `[ Reset Inherited / Reset to Global ]`)
- *   render as crisp bordered `type: "default"` buttons directly below `form` so every button
- *   looks unmistakably clickable and fires `card.action.trigger` reliably
+ * Builds a Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`) Global or Project Config Card:
+ * - Clean Linear typography, low-saturation `text_tag` scope & inheritance pills, `ud_icon` header
+ * - Loads all 4 roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) in ONE unified `form`
+ *   with ONE `[ Save ]` submit button
+ * - Expandable Advanced view exposes `workflow.idleTimeoutMinutes` (default 30) and
+ *   `development.herdrIdleTimeoutMinutes` (default 15), plus per-role Advanced JSON & Extra CLI Args
+ * - Bordered utility buttons (`[ Refresh ]`, `[ + Advanced ]`, `[ Reset to Global / Reset Inherited ]`)
+ *   sit cleanly outside `form`
  * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, total nodes `<= 200`,
- *   zero `form` inside `collapsible_panel`).
+ *   zero `form` inside `collapsible_panel`, zero host path leaks).
  */
 export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
   const catalog = params.catalog ?? createPiAiProviderCatalog();
@@ -770,11 +905,22 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
         ? catalog.listAuthenticatedProviders()
         : catalog.listProviders().map((p) => p.id);
 
+  const idleTimeouts = resolveEffectiveIdleTimeouts({
+    globalConfig: params.globalConfig,
+    projectOverrideConfig: params.projectOverrideConfig,
+    effective: params.effective,
+  });
+
+  const hasNonDefaultIdle =
+    idleTimeouts.workflowIdleTimeoutMinutes !== DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES ||
+    idleTimeouts.herdrIdleTimeoutMinutes !== DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES;
+
   const hasExistingAdvanced = Boolean(
     extractAdvancedWorkflowFields(params.effective.workflow.orchestrator) ||
       extractAdvancedWorkflowFields(params.effective.workflow.subagent) ||
       params.effective.development.coder.args.length > 0 ||
-      params.effective.development.reviewer.args.length > 0,
+      params.effective.development.reviewer.args.length > 0 ||
+      hasNonDefaultIdle,
   );
   const showAdvanced = params.showAdvanced ?? hasExistingAdvanced;
 
@@ -787,7 +933,12 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     ...buildWorkflowRoleElements({
       prefix: "o",
       title: "Orchestrator",
-      badge: projectOverrideBadge(params.scope, "orchestrator", params.projectOverrideConfig),
+      scope: params.scope,
+      isProjectOverride: hasProjectRoleOverride(
+        params.scope,
+        "orchestrator",
+        params.projectOverrideConfig,
+      ),
       effectiveRole: params.effective.workflow.orchestrator,
       authenticatedProviders,
       showAdvanced,
@@ -796,60 +947,134 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     ...buildWorkflowRoleElements({
       prefix: "s",
       title: "Subagent",
-      badge: projectOverrideBadge(params.scope, "subagent", params.projectOverrideConfig),
+      scope: params.scope,
+      isProjectOverride: hasProjectRoleOverride(
+        params.scope,
+        "subagent",
+        params.projectOverrideConfig,
+      ),
       effectiveRole: params.effective.workflow.subagent,
       authenticatedProviders,
       showAdvanced,
       catalog,
     }),
+    { tag: "hr", element_id: "cfg_hr_mid" },
     ...buildDevelopmentRoleElements({
       prefix: "c",
       title: "Coder",
-      badge: projectOverrideBadge(params.scope, "coder", params.projectOverrideConfig),
+      scope: params.scope,
+      isProjectOverride: hasProjectRoleOverride(
+        params.scope,
+        "coder",
+        params.projectOverrideConfig,
+      ),
       effectiveRole: params.effective.development.coder,
       showAdvanced,
     }),
     ...buildDevelopmentRoleElements({
       prefix: "r",
       title: "Reviewer",
-      badge: projectOverrideBadge(params.scope, "reviewer", params.projectOverrideConfig),
+      scope: params.scope,
+      isProjectOverride: hasProjectRoleOverride(
+        params.scope,
+        "reviewer",
+        params.projectOverrideConfig,
+      ),
       effectiveRole: params.effective.development.reviewer,
       showAdvanced,
     }),
-    {
-      tag: "column_set",
-      element_id: "cfg_save_row",
-      flex_mode: "none",
-      horizontal_spacing: "small",
-      columns: [
-        {
-          tag: "column",
-          width: "auto",
-          elements: [
-            {
-              tag: "button",
-              element_id: "btn_cfg_save",
-              name: "btn_cfg_save",
-              type: "primary",
-              size: "small",
-              form_action_type: "submit",
-              text: { tag: "plain_text", content: "Save" },
-              behaviors: [
-                {
-                  type: "callback",
-                  value: {
-                    ...basePayload,
-                    action: CONFIG_CARD_ACTIONS.SAVE_ALL,
-                    showAdvanced,
-                  },
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    },
   ];
+
+  if (showAdvanced) {
+    formElements.push(
+      { tag: "hr", element_id: "cfg_hr_idle" },
+      {
+        tag: "markdown",
+        element_id: "hdr_idle",
+        content: "**Idle Reclamation Timeouts (minutes)**",
+      },
+      {
+        tag: "column_set",
+        element_id: "row_idle",
+        flex_mode: "none",
+        horizontal_spacing: "small",
+        columns: [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "input",
+                element_id: "w_idle",
+                name: "w_idle",
+                width: "fill",
+                label: { tag: "plain_text", content: "Workflow Idle (min)" },
+                placeholder: {
+                  tag: "plain_text",
+                  content: `Default: ${DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES}`,
+                },
+                default_value: String(idleTimeouts.workflowIdleTimeoutMinutes),
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "input",
+                element_id: "d_idle",
+                name: "d_idle",
+                width: "fill",
+                label: { tag: "plain_text", content: "Herdr Idle (min)" },
+                placeholder: {
+                  tag: "plain_text",
+                  content: `Default: ${DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES}`,
+                },
+                default_value: String(idleTimeouts.herdrIdleTimeoutMinutes),
+              },
+            ],
+          },
+        ],
+      },
+    );
+  }
+
+  formElements.push({
+    tag: "column_set",
+    element_id: "cfg_save_row",
+    flex_mode: "none",
+    horizontal_spacing: "small",
+    columns: [
+      {
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            element_id: "btn_cfg_save",
+            name: "btn_cfg_save",
+            type: "primary",
+            size: "small",
+            form_action_type: "submit",
+            text: { tag: "plain_text", content: "Save" },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  ...basePayload,
+                  action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+                  showAdvanced,
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
 
   const form: CardKitV2Form = {
     tag: "form",
@@ -944,7 +1169,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
 
   const authSummary =
     authenticatedProviders.length > 0
-      ? `Logged-in providers: \`${authenticatedProviders.join("`, `")}\``
+      ? `Providers: \`${authenticatedProviders.join("`, `")}\``
       : "No logged-in model providers yet — sign in on the host then click Refresh";
 
   const elements: CardKitV2Element[] = [
@@ -955,8 +1180,8 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       element_id: "cfg_note",
       text_size: "notation",
       content: isGlobal
-        ? `${authSummary} · Editable by **Global Admins** only · API keys stay host-only`
-        : `${authSummary} · Editable by **Project Maintainers** only · Chat overrides take top priority`,
+        ? `${authSummary} · Idle: ${idleTimeouts.workflowIdleTimeoutMinutes}m / ${idleTimeouts.herdrIdleTimeoutMinutes}m · Global Admins only`
+        : `${authSummary} · Idle: ${idleTimeouts.workflowIdleTimeoutMinutes}m / ${idleTimeouts.herdrIdleTimeoutMinutes}m · Project Maintainers only`,
     },
   ];
 
@@ -975,16 +1200,22 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       title: {
         tag: "plain_text",
         content: isGlobal
-          ? "SpecOvO Global Config"
+          ? "Global Config"
           : `Project Config · ${projectLabel}`,
       },
       subtitle: {
         tag: "plain_text",
         content: isGlobal
-          ? "Default workflow & development roles for all projects"
-          : `Project overrides for ${projectLabel}`,
+          ? "Default workflow & development roles across all projects"
+          : `Per-project overrides inheriting from Global Config`,
       },
       template: isGlobal ? "indigo" : "turquoise",
+      ud_icon: {
+        token: "setting_outlined",
+      },
+      text_tag_list: [
+        buildTextTag(isGlobal ? "Global" : "Project", isGlobal ? "indigo" : "turquoise"),
+      ],
     },
     body: {
       vertical_spacing: "small",
@@ -1238,11 +1469,7 @@ function parseSubmittedDevelopmentRole(params: {
 
 /**
  * Stateful Feishu CardKit 2.0 controller for both **Global Config Card** (Bot DM)
- * and **Project Config Card** (bound group, DM with `--project`, or Dashboard `[ Project Config ]`),
- * loading all 4 roles inside one single form with one primary `[ Save ]` submit button,
- * `auth.json`-filtered searchable `provider/model` workflow dropdowns, bordered utility buttons,
- * deterministic `operator.open_id` RBAC, TypeBox `ConfigSchema` validation, and atomic `.jsonc`
- * persistence.
+ * and **Project Config Card** (bound-group sub-thread, Dashboard sub-thread, or DM).
  */
 export class ConfigPanelController {
   private readonly store: SpecovoStore;
@@ -1264,8 +1491,10 @@ export class ConfigPanelController {
   }
 
   public buildGlobalConfigCard(viewState?: ConfigCardViewState): CardKitV2Card {
-    const globalConfig = this.store.readGlobalConfig();
-    const effective = resolveEffectiveConfigFromLayers({ globalConfig });
+    const globalConfig = this.store.readGlobalConfig() as ConfigWithIdleTimeouts;
+    const effective = resolveEffectiveConfigFromLayers({
+      globalConfig,
+    }) as ResolvedEffectiveConfigWithIdleTimeouts;
     return buildConfigCard({
       scope: "global",
       globalConfig,
@@ -1280,12 +1509,14 @@ export class ConfigPanelController {
     viewState?: ConfigCardViewState,
   ): CardKitV2Card {
     const project = this.store.readProjectConfig(projectId);
-    const globalConfig = this.store.readGlobalConfig();
-    const projectOverrideConfig = this.store.readProjectOverrideConfig(projectId);
+    const globalConfig = this.store.readGlobalConfig() as ConfigWithIdleTimeouts;
+    const projectOverrideConfig = this.store.readProjectOverrideConfig(projectId) as
+      | ConfigWithIdleTimeouts
+      | undefined;
     const effective = resolveEffectiveConfigFromLayers({
       globalConfig,
       projectOverrideConfig,
-    });
+    }) as ResolvedEffectiveConfigWithIdleTimeouts;
     return buildConfigCard({
       scope: "project",
       projectId: project.name,
@@ -1312,8 +1543,7 @@ export class ConfigPanelController {
     if (!this.isAuthorizedGlobalAdmin(cleanId)) {
       return {
         ok: false,
-        reason:
-          "Permission denied: Only Global Admins may access Global Config.",
+        reason: "Permission denied: Only Global Admins may access Global Config.",
       };
     }
     const card = this.buildGlobalConfigCard();
@@ -1336,7 +1566,9 @@ export class ConfigPanelController {
   }
 
   /**
-   * Posts the interactive Project Config Card in the bound project group `chatId`.
+   * Posts the interactive Project Config Card inside the active sub-thread
+   * (`replyToMessageId`, or the pinned Dashboard Card's sub-thread `dashboardMessageId`
+   * when omitted) so the main group chat timeline stays clean.
    */
   public async sendProjectConfigCardToGroup(
     projectId: string,
@@ -1345,8 +1577,9 @@ export class ConfigPanelController {
     const project = this.store.readProjectConfig(projectId);
     const card = this.buildProjectConfigCard(projectId);
     const client = this.getClient(projectId);
-    if (replyToMessageId?.trim()) {
-      return this.createAndReplyCard(client, replyToMessageId.trim(), card);
+    const threadAnchor = replyToMessageId?.trim() || project.dashboardMessageId?.trim();
+    if (threadAnchor) {
+      return this.createAndReplyCard(client, threadAnchor, card);
     }
     return this.createAndSendCard(client, "chat_id", project.chatId, card);
   }
@@ -1380,7 +1613,6 @@ export class ConfigPanelController {
         ? this.buildGlobalConfigCard(viewState)
         : this.buildProjectConfigCard(projectId!, viewState);
 
-    // 1. Toggle Advanced Workflow JSON / Custom provider/model & Extra CLI Args inputs
     if (action === CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED) {
       return {
         card: {
@@ -1392,7 +1624,6 @@ export class ConfigPanelController {
       };
     }
 
-    // 2. Read-only Refresh (reloads config.jsonc & auth.json authenticated providers)
     if (action === CONFIG_CARD_ACTIONS.REFRESH) {
       return {
         toast: { type: "info", content: "Refreshed latest settings and available models." },
@@ -1403,7 +1634,6 @@ export class ConfigPanelController {
       };
     }
 
-    // 3. Mutating actions (`cfg.save` / `cfg.reset`) require deterministic RBAC verification!
     const authErr = this.verifyMutationAuthority(scope, projectId, operatorId);
     if (authErr) {
       return {
@@ -1478,7 +1708,7 @@ export class ConfigPanelController {
     try {
       if (scope === "global") {
         this.store.updateGlobalConfig((current) => {
-          const next: Config = {
+          const next: ConfigWithIdleTimeouts = {
             ...current,
             ...(current.workflow ? { workflow: { ...current.workflow } } : {}),
             ...(current.development ? { development: { ...current.development } } : {}),
@@ -1537,16 +1767,20 @@ export class ConfigPanelController {
         ("o_adv" in formValue ||
           "s_adv" in formValue ||
           "c_args" in formValue ||
-          "r_args" in formValue));
+          "r_args" in formValue ||
+          "w_idle" in formValue ||
+          "d_idle" in formValue));
 
     try {
-      const globalConfig = this.store.readGlobalConfig();
+      const globalConfig = this.store.readGlobalConfig() as ConfigWithIdleTimeouts;
       const projectOverrideConfig =
-        scope === "project" ? this.store.readProjectOverrideConfig(projectId!) : undefined;
+        scope === "project"
+          ? (this.store.readProjectOverrideConfig(projectId!) as ConfigWithIdleTimeouts | undefined)
+          : undefined;
       const effectiveBefore = resolveEffectiveConfigFromLayers({
         globalConfig,
         projectOverrideConfig,
-      });
+      }) as ResolvedEffectiveConfigWithIdleTimeouts;
 
       const parsedOrch = parseSubmittedWorkflowRole({
         prefix: "o",
@@ -1592,6 +1826,42 @@ export class ConfigPanelController {
         return { toast: { type: "error", content: parsedReviewer.reason } };
       }
 
+      const priorIdle = resolveEffectiveIdleTimeouts({
+        globalConfig,
+        projectOverrideConfig,
+        effective: effectiveBefore,
+      });
+      let nextWorkflowIdle = priorIdle.workflowIdleTimeoutMinutes;
+      let nextHerdrIdle = priorIdle.herdrIdleTimeoutMinutes;
+
+      if (effectiveShowAdvanced && formValue) {
+        if ("w_idle" in formValue) {
+          const parsedW = parseIdleTimeoutMinutesInput(
+            readFormString(formValue, "w_idle"),
+            "Workflow Idle Timeout",
+            priorIdle.workflowIdleTimeoutMinutes,
+          );
+          if (!parsedW.ok) {
+            return { toast: { type: "error", content: parsedW.reason } };
+          }
+          nextWorkflowIdle = parsedW.minutes;
+        }
+        if ("d_idle" in formValue) {
+          const parsedD = parseIdleTimeoutMinutesInput(
+            readFormString(formValue, "d_idle"),
+            "Herdr Idle Timeout",
+            priorIdle.herdrIdleTimeoutMinutes,
+          );
+          if (!parsedD.ok) {
+            return { toast: { type: "error", content: parsedD.reason } };
+          }
+          nextHerdrIdle = parsedD.minutes;
+        }
+      }
+
+      const canPersistWorkflowIdle = supportsWorkflowIdleTimeoutSchema();
+      const canPersistHerdrIdle = supportsHerdrIdleTimeoutSchema();
+
       if (scope === "global") {
         const nextOrch = parsedOrch.config;
         const resolvedNextOrch: ResolvedWorkflowRoleConfig = {
@@ -1608,11 +1878,6 @@ export class ConfigPanelController {
           args: nextCoder.args ?? [],
         };
 
-        // Feishu submits every form control's rendered default_value / initial_option.
-        // If Subagent or Reviewer was previously inherited (absent from this layer) and its
-        // submitted fields still equal the pre-edit effective values, treat it as untouched
-        // so it continues inheriting from the newly saved Orchestrator / Coder instead of
-        // pinning a stale override.
         const hadExplicitGlobalSub = hasAnyDefinedValue(
           globalConfig.workflow?.subagent as Record<string, unknown> | undefined,
         );
@@ -1632,21 +1897,34 @@ export class ConfigPanelController {
           revUntouchedInherited ||
           canonicalDevelopmentEquals(parsedReviewer.config, resolvedNextCoder);
 
-        this.store.updateGlobalConfig((current) =>
-          normalizeConfigOverrides({
+        this.store.updateGlobalConfig((current) => {
+          const nextConfig: ConfigWithIdleTimeouts = {
             $schema: current.$schema,
             workflow: {
               orchestrator: nextOrch,
               ...(omitSubagent ? {} : { subagent: parsedSub.config }),
+              ...(canPersistWorkflowIdle
+                ? { idleTimeoutMinutes: nextWorkflowIdle }
+                : {}),
             },
             development: {
               coder: nextCoder,
               ...(omitReviewer ? {} : { reviewer: parsedReviewer.config }),
+              ...(canPersistHerdrIdle
+                ? { herdrIdleTimeoutMinutes: nextHerdrIdle }
+                : {}),
             },
-          }),
-        );
+          };
+          return normalizeConfigOverrides(nextConfig as Config);
+        });
       } else {
-        const globalEffective = resolveEffectiveConfigFromLayers({ globalConfig });
+        const globalEffective = resolveEffectiveConfigFromLayers({
+          globalConfig,
+        }) as ResolvedEffectiveConfigWithIdleTimeouts;
+        const globalIdle = resolveEffectiveIdleTimeouts({
+          globalConfig,
+          effective: globalEffective,
+        });
 
         const orchOverride = canonicalWorkflowEquals(
           parsedOrch.config,
@@ -1698,26 +1976,43 @@ export class ConfigPanelController {
             ? undefined
             : parsedReviewer.config;
 
+        const workflowIdleOverride =
+          canPersistWorkflowIdle && nextWorkflowIdle !== globalIdle.workflowIdleTimeoutMinutes
+            ? nextWorkflowIdle
+            : undefined;
+        const herdrIdleOverride =
+          canPersistHerdrIdle && nextHerdrIdle !== globalIdle.herdrIdleTimeoutMinutes
+            ? nextHerdrIdle
+            : undefined;
+
+        const nextOverride: ConfigWithIdleTimeouts = {
+          ...(orchOverride || subOverride || workflowIdleOverride !== undefined
+            ? {
+                workflow: {
+                  ...(orchOverride ? { orchestrator: orchOverride } : {}),
+                  ...(subOverride ? { subagent: subOverride } : {}),
+                  ...(workflowIdleOverride !== undefined
+                    ? { idleTimeoutMinutes: workflowIdleOverride }
+                    : {}),
+                },
+              }
+            : {}),
+          ...(coderOverride || reviewerOverride || herdrIdleOverride !== undefined
+            ? {
+                development: {
+                  ...(coderOverride ? { coder: coderOverride } : {}),
+                  ...(reviewerOverride ? { reviewer: reviewerOverride } : {}),
+                  ...(herdrIdleOverride !== undefined
+                    ? { herdrIdleTimeoutMinutes: herdrIdleOverride }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+
         this.store.writeProjectOverrideConfig(
           projectId!,
-          normalizeConfigOverrides({
-            ...(orchOverride || subOverride
-              ? {
-                  workflow: {
-                    ...(orchOverride ? { orchestrator: orchOverride } : {}),
-                    ...(subOverride ? { subagent: subOverride } : {}),
-                  },
-                }
-              : {}),
-            ...(coderOverride || reviewerOverride
-              ? {
-                  development: {
-                    ...(coderOverride ? { coder: coderOverride } : {}),
-                    ...(reviewerOverride ? { reviewer: reviewerOverride } : {}),
-                  },
-                }
-              : {}),
-          }),
+          normalizeConfigOverrides(nextOverride as Config),
         );
       }
 

@@ -1,6 +1,10 @@
+import { randomUUID } from "node:crypto";
 import type {
   CardKitV2Card,
+  CardKitV2Column,
   CardKitV2Element,
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
   FeishuSdkClient,
 } from "../types.js";
 import {
@@ -8,16 +12,38 @@ import {
   buildStyledCollapsiblePanel,
   escapeCardMarkdownText,
 } from "./schema-guard.js";
+import {
+  fold,
+  isMarkdownFoldable,
+  normalizeTextFoldLevel,
+  worthFolding,
+  type TextFoldLevelNumber,
+} from "./textfold.js";
 
+export const STREAMING_CARD_ACTIONS = {
+  SET_FOLD_LEVEL: "stream.fold",
+} as const;
+
+export const STREAMING_ZOOM_LEVELS = [
+  { level: 5 as TextFoldLevelNumber, label: "Gist", elementId: "tf_lv_gist" },
+  { level: 3 as TextFoldLevelNumber, label: "Points", elementId: "tf_lv_pts" },
+  { level: 2 as TextFoldLevelNumber, label: "Brief", elementId: "tf_lv_brf" },
+  { level: 1 as TextFoldLevelNumber, label: "Full", elementId: "tf_lv_full" },
+] as const;
+
+/**
+ * @deprecated Retained temporarily for backwards compile compatibility with legacy callers;
+ * authentic TextFold uses deterministic `MIN_WORDS = 80` and `MIN_HIDDEN = 0.25`.
+ */
 export interface ConclusionFoldOptions {
-  /** Maximum visible word count before folding extended detail into a `collapsible_panel`. Default: 180. */
   maxVisibleWords?: number;
-  /** Maximum visible character count before folding extended detail into a `collapsible_panel`. Default: 900. */
   maxVisibleChars?: number;
-  /** Maximum visible lines before folding extended detail. Default: 12. */
   maxVisibleLines?: number;
 }
 
+/**
+ * @deprecated Retained temporarily for backwards compile compatibility; prefer `fold()` and `worthFolding()` from `./textfold.js`.
+ */
 export interface FoldedReplyResult {
   isFolded: boolean;
   visibleConclusion: string;
@@ -29,11 +55,18 @@ export interface StreamingReplyCardState {
   currentStatus?: string;
   toolSteps?: string[];
   text: string;
+  /** Active TextFold zoom level (`1=Full`, `2=Brief`, `3=Points`, `4=Outline`, `5=Gist`). */
+  foldLevel?: TextFoldLevelNumber;
+  /** Stable identifier carried in zoom button callbacks to re-fold in-place. */
+  replyId?: string;
+  /** @deprecated Legacy option retained for backwards compile compatibility. */
   foldOptions?: ConclusionFoldOptions;
 }
 
-const RAW_GIT_DIFF_FENCE_RE = /```(?:diff|patch)?\n(?:diff --git |--- a\/|\+\+\+ b\/|@@ -)[\s\S]*?```/g;
-const RAW_UNFENCED_DIFF_LINE_RE = /^(?:diff --git |index [0-9a-f]{7,}\.\.[0-9a-f]{7,}|--- a\/|\+\+\+ b\/|@@ -\d+)/m;
+const RAW_GIT_DIFF_FENCE_RE =
+  /```(?:diff|patch)?\n(?:diff --git |--- a\/|\+\+\+ b\/|@@ -)[\s\S]*?```/g;
+const RAW_UNFENCED_DIFF_LINE_RE =
+  /^(?:diff --git |index [0-9a-f]{7,}\.\.[0-9a-f]{7,}|--- a\/|\+\+\+ b\/|@@ -\d+)/m;
 
 /**
  * Strip accidental raw Git diff walls so Feishu threads never expose raw source-code diffs.
@@ -68,114 +101,39 @@ export function stripRawDiffWalls(text: string): string {
   return sanitized.trim();
 }
 
-function countWords(text: string): number {
-  const cjkChars = (text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? []).length;
-  const latinWords = text
-    .replace(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, " ")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean).length;
-  return latinWords + cjkChars;
-}
-
-function splitFirstConclusionSentence(paragraph: string, maxChars: number): {
-  lead: string;
-  rest: string;
-} {
-  // Match first sentence terminator followed by whitespace or end of string (handles `. `, `! `, `? `, `。`, `！`, `？`).
-  const sentenceRegex = /^([\s\S]*?(?:[.!?](?=\s|$)|[。！？]))\s*([\s\S]*)$/;
-  const match = sentenceRegex.exec(paragraph);
-  if (match && match[1] && match[1].trim().length <= maxChars) {
-    return {
-      lead: match[1].trim(),
-      rest: (match[2] ?? "").trim(),
-    };
-  }
-
-  // Fallback deterministic prefix split at word boundary within `maxChars`.
-  if (paragraph.length <= maxChars) {
-    return { lead: paragraph.trim(), rest: "" };
-  }
-  const slice = paragraph.slice(0, maxChars);
-  const lastSpace = slice.lastIndexOf(" ");
-  const cutIndex = lastSpace > Math.floor(maxChars * 0.5) ? lastSpace : maxChars;
-  return {
-    lead: `${paragraph.slice(0, cutIndex).trim()}...`,
-    rest: paragraph.slice(cutIndex).trim(),
-  };
-}
-
 /**
- * Deterministic conclusion-first reply folder (zero secondary LLM).
- * Keeps the leading conclusion visible on one mobile screen and folds extended
- * reasoning, multi-paragraph context, or long listings inside a `collapsible_panel`.
+ * @deprecated Replaced by authentic TextFold AST folding in `./textfold.js` (`fold`, `worthFolding`).
+ * Kept as a thin compatibility wrapper until Phase 4 cleans up any remaining external references.
  */
 export function foldConclusionFirstReply(
   rawText: string,
-  options: ConclusionFoldOptions = {},
+  _options: ConclusionFoldOptions = {},
 ): FoldedReplyResult {
-  const maxVisibleWords = options.maxVisibleWords ?? 180;
-  const maxVisibleChars = options.maxVisibleChars ?? 900;
-  const maxVisibleLines = options.maxVisibleLines ?? 12;
-
   const cleaned = stripRawDiffWalls(rawText);
   if (!cleaned) {
     return { isFolded: false, visibleConclusion: "" };
   }
-
-  const lines = cleaned.split("\n");
-  const totalWords = countWords(cleaned);
-
-  if (
-    totalWords <= maxVisibleWords &&
-    cleaned.length <= maxVisibleChars &&
-    lines.length <= maxVisibleLines
-  ) {
+  const points = fold(cleaned, 3);
+  if (!worthFolding(cleaned, points.text)) {
     return {
       isFolded: false,
       visibleConclusion: cleaned,
     };
   }
-
-  const blocks = cleaned
-    .split(/\n{2,}/)
-    .map((b) => b.trim())
-    .filter(Boolean);
-
-  const firstBlock = blocks[0] ?? cleaned;
-  const remainingBlocks = blocks.slice(1);
-
-  const firstBlockWords = countWords(firstBlock);
-  const firstBlockLines = firstBlock.split("\n").length;
-
-  if (
-    firstBlockWords <= maxVisibleWords &&
-    firstBlock.length <= maxVisibleChars &&
-    firstBlockLines <= maxVisibleLines &&
-    remainingBlocks.length > 0
-  ) {
-    return {
-      isFolded: true,
-      visibleConclusion: firstBlock,
-      foldedDetails: remainingBlocks.join("\n\n"),
-    };
-  }
-
-  const { lead, rest } = splitFirstConclusionSentence(firstBlock, maxVisibleChars);
-  const detailParts = [rest, ...remainingBlocks].filter((part) => part.length > 0);
-
-  if (detailParts.length === 0) {
-    return {
-      isFolded: false,
-      visibleConclusion: lead,
-    };
-  }
-
+  const brief = fold(cleaned, 2);
   return {
     isFolded: true,
-    visibleConclusion: lead,
-    foldedDetails: detailParts.join("\n\n"),
+    visibleConclusion: worthFolding(cleaned, brief.text) ? brief.text : points.text,
+    foldedDetails: cleaned,
   };
+}
+
+function resolveDefaultCompletedFoldLevel(cleanedMarkdown: string): TextFoldLevelNumber {
+  const brief = fold(cleanedMarkdown, 2);
+  if (worthFolding(cleanedMarkdown, brief.text)) {
+    return 2;
+  }
+  return 3;
 }
 
 function summarizeCardPreview(text: string, fallback: string): string {
@@ -187,10 +145,14 @@ function summarizeCardPreview(text: string, fallback: string): string {
 }
 
 /**
- * Build a CardKit JSON 2.0 (`"schema": "2.0"`) streaming reply card.
- * - During `phase === "streaming"`: `streaming_mode: true`, live tool/thinking header expanded.
- * - On `phase === "completed"`: `streaming_mode: false`, thinking header auto-collapsed (`expanded: false`),
- *   leading conclusion visible, and verbose detail tucked inside an expandable `collapsible_panel`.
+ * Build a Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`) streaming reply card:
+ * - While `phase === "streaming"`: `streaming_mode: true` with a compact subtle tool-step
+ *   header (auto-collapsed on completion; omitted completely when zero tools ran).
+ * - On `phase === "completed"`:
+ *   - Short or non-foldable replies (`!worthFolding(text, fold(text, 3).text)`) render at `Full`
+ *     as unadorned Markdown with zero fold buttons or extra panels.
+ *   - Long foldable replies render via authentic TextFold AST folding with a clean Linear-style
+ *     bottom zoom bar (`[ Gist ] [ Points ] [ Brief ] [ Full ]`) that updates the card in-place.
  */
 export function buildStreamingReplyCard(state: StreamingReplyCardState): CardKitV2Card {
   const isStreaming = state.phase === "streaming";
@@ -231,51 +193,111 @@ export function buildStreamingReplyCard(state: StreamingReplyCardState): CardKit
     });
   }
 
+  const cleaned = stripRawDiffWalls(state.text);
+  let previewSource = state.currentStatus || cleaned;
+
   if (isStreaming) {
-    const liveBody = stripRawDiffWalls(state.text);
     elements.push({
       tag: "markdown",
       element_id: "reply_content",
-      content: liveBody || " ",
+      content: cleaned || " ",
     });
   } else {
-    const folded = foldConclusionFirstReply(state.text, state.foldOptions);
-    elements.push({
-      tag: "markdown",
-      element_id: "reply_content",
-      content: folded.visibleConclusion || "_(No content)_",
-    });
+    const foldable = cleaned.length > 0 && isMarkdownFoldable(cleaned);
 
-    if (folded.isFolded && folded.foldedDetails) {
-      elements.push(
-        buildStyledCollapsiblePanel({
-          elementId: "details_panel",
-          title: "More details",
-          expanded: false,
-          elements: [
-            {
-              tag: "markdown",
-              element_id: "details_markdown",
-              content: folded.foldedDetails,
+    if (!foldable) {
+      elements.push({
+        tag: "markdown",
+        element_id: "reply_content",
+        content: cleaned || "_(No content)_",
+      });
+      previewSource = cleaned;
+    } else {
+      const activeLevel: TextFoldLevelNumber =
+        state.foldLevel ?? resolveDefaultCompletedFoldLevel(cleaned);
+      const folded = fold(cleaned, activeLevel);
+
+      elements.push({
+        tag: "markdown",
+        element_id: "reply_content",
+        content: folded.text || cleaned,
+      });
+
+      const zoomColumns: CardKitV2Column[] = STREAMING_ZOOM_LEVELS.map((entry) => ({
+        tag: "column",
+        width: "auto",
+        vertical_align: "center",
+        elements: [
+          {
+            tag: "button",
+            element_id: entry.elementId,
+            type: activeLevel === entry.level ? "primary" : "default",
+            size: "tiny",
+            text: {
+              tag: "plain_text",
+              content: entry.label,
             },
-          ],
-        }),
-      );
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  action: STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL,
+                  level: entry.level,
+                  ...(state.replyId ? { replyId: state.replyId } : {}),
+                },
+              },
+            ],
+          },
+        ],
+      }));
+
+      const ratioLabel =
+        activeLevel === 1
+          ? `Full · ${folded.total}w`
+          : `${folded.shown} / ${folded.total}w`;
+
+      zoomColumns.push({
+        tag: "column",
+        width: "weighted",
+        weight: 1,
+        vertical_align: "center",
+        horizontal_align: "right",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "tf_ratio_note",
+            text_size: "notation",
+            text_align: "right",
+            content: ratioLabel,
+          },
+        ],
+      });
+
+      elements.push({
+        tag: "hr",
+        element_id: "tf_zoom_hr",
+      });
+      elements.push({
+        tag: "column_set",
+        element_id: "tf_zoom_bar",
+        flex_mode: "none",
+        horizontal_spacing: "small",
+        columns: zoomColumns,
+      });
+
+      previewSource = fold(cleaned, 5).text || folded.text;
     }
   }
-
-  const summarySource = isStreaming
-    ? state.currentStatus || state.text
-    : foldConclusionFirstReply(state.text, state.foldOptions).visibleConclusion;
 
   const card: CardKitV2Card = {
     schema: "2.0",
     config: {
       width_mode: "fill",
+      update_multi: true,
       streaming_mode: isStreaming,
       summary: {
         content: summarizeCardPreview(
-          summarySource ?? "",
+          previewSource ?? "",
           isStreaming ? "[Generating...]" : "SpecOvO reply",
         ),
       },
@@ -298,11 +320,130 @@ export function buildStreamingReplyCard(state: StreamingReplyCardState): CardKit
   return card;
 }
 
+export interface StoredFoldableReply {
+  readonly replyId: string;
+  readonly cardId?: string;
+  readonly messageId?: string;
+  readonly fullText: string;
+  readonly toolSteps: readonly string[];
+  activeLevel: TextFoldLevelNumber;
+}
+
+/**
+ * Bounded in-memory registry storing completed foldable streaming replies so
+ * `STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL` callbacks can re-fold any recent card
+ * in-place deterministically via `fold(fullText, level)` without calling an LLM.
+ */
+export class StreamingReplyFoldRegistry {
+  private readonly maxEntries: number;
+  private readonly entries = new Map<string, StoredFoldableReply>();
+  private readonly byMessageId = new Map<string, string>();
+
+  constructor(maxEntries = 200) {
+    this.maxEntries = Math.max(10, maxEntries);
+  }
+
+  register(entry: StoredFoldableReply): void {
+    if (this.entries.has(entry.replyId)) {
+      this.entries.delete(entry.replyId);
+    }
+    this.entries.set(entry.replyId, entry);
+    if (entry.messageId) {
+      this.byMessageId.set(entry.messageId, entry.replyId);
+    }
+    while (this.entries.size > this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (!oldestKey) {
+        break;
+      }
+      const evicted = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (evicted?.messageId && this.byMessageId.get(evicted.messageId) === oldestKey) {
+        this.byMessageId.delete(evicted.messageId);
+      }
+    }
+  }
+
+  get(replyId: string): StoredFoldableReply | undefined {
+    return this.entries.get(replyId);
+  }
+
+  getByMessageId(messageId: string): StoredFoldableReply | undefined {
+    const replyId = this.byMessageId.get(messageId);
+    return replyId ? this.entries.get(replyId) : undefined;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.byMessageId.clear();
+  }
+
+  handleCardAction(event: FeishuCardActionTriggerEvent): FeishuCardActionResponse {
+    const value = event.action?.value ?? {};
+    const action = typeof value.action === "string" ? value.action : "";
+    if (action !== STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL) {
+      return {
+        toast: { type: "warning", content: "Unrecognized streaming reply card action." },
+      };
+    }
+
+    const replyId = typeof value.replyId === "string" ? value.replyId.trim() : "";
+    const messageId = event.context?.open_message_id?.trim() ?? "";
+    const record =
+      (replyId ? this.entries.get(replyId) : undefined) ??
+      (messageId ? this.getByMessageId(messageId) : undefined);
+
+    if (!record) {
+      return {
+        toast: {
+          type: "info",
+          content: "This reply is no longer cached for zoom changes.",
+        },
+      };
+    }
+
+    const nextLevel = normalizeTextFoldLevel(value.level, record.activeLevel);
+    record.activeLevel = nextLevel;
+
+    const updatedCard = buildStreamingReplyCard({
+      phase: "completed",
+      toolSteps: [...record.toolSteps],
+      text: record.fullText,
+      foldLevel: nextLevel,
+      replyId: record.replyId,
+    });
+
+    return {
+      card: {
+        type: "raw",
+        data: updatedCard,
+      },
+    };
+  }
+}
+
+export const defaultStreamingReplyFoldRegistry = new StreamingReplyFoldRegistry();
+
+/**
+ * Convenience handler for gateway `card.action.trigger` routing of `stream.fold` callbacks.
+ */
+export function handleStreamingReplyFoldAction(
+  event: FeishuCardActionTriggerEvent,
+  registry: StreamingReplyFoldRegistry = defaultStreamingReplyFoldRegistry,
+): FeishuCardActionResponse {
+  return registry.handleCardAction(event);
+}
+
 export interface StreamingReplySessionStartParams {
   replyToMessageId?: string;
   chatId?: string;
   receiveOpenId?: string;
   initialStatus?: string;
+  /** Optional custom fold registry (defaults to `defaultStreamingReplyFoldRegistry`). */
+  foldRegistry?: StreamingReplyFoldRegistry;
+  /** Optional explicit initial completed zoom level override. */
+  defaultFoldLevel?: TextFoldLevelNumber;
+  /** @deprecated Legacy option retained for backwards compile compatibility. */
   foldOptions?: ConclusionFoldOptions;
 }
 
@@ -311,6 +452,8 @@ export interface StreamingReplySessionStartParams {
  */
 export class StreamingReplyCardSession {
   private readonly client: FeishuSdkClient;
+  private readonly replyId: string;
+  private foldRegistry: StreamingReplyFoldRegistry;
   private cardId: string | null = null;
   private messageId: string | null = null;
   private threadId: string | null = null;
@@ -319,14 +462,20 @@ export class StreamingReplyCardSession {
   private currentStatus?: string;
   private readonly toolSteps: string[] = [];
   private currentText = "";
+  private activeFoldLevel?: TextFoldLevelNumber;
   private foldOptions?: ConclusionFoldOptions;
   private writeQueue: Promise<void> = Promise.resolve();
   private lastStreamPushAtMs = 0;
   private pendingStreamTimer: NodeJS.Timeout | null = null;
   private pendingStreamText: string | null = null;
 
-  constructor(client: FeishuSdkClient) {
+  constructor(
+    client: FeishuSdkClient,
+    options?: { replyId?: string; foldRegistry?: StreamingReplyFoldRegistry },
+  ) {
     this.client = client;
+    this.replyId = options?.replyId ?? `sr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    this.foldRegistry = options?.foldRegistry ?? defaultStreamingReplyFoldRegistry;
   }
 
   private enqueueWrite(work: () => Promise<void>): Promise<void> {
@@ -341,6 +490,10 @@ export class StreamingReplyCardSession {
       this.pendingStreamTimer = null;
     }
     this.pendingStreamText = null;
+  }
+
+  getReplyId(): string {
+    return this.replyId;
   }
 
   getCardId(): string | null {
@@ -368,6 +521,10 @@ export class StreamingReplyCardSession {
       };
     }
 
+    if (params.foldRegistry) {
+      this.foldRegistry = params.foldRegistry;
+    }
+    this.activeFoldLevel = params.defaultFoldLevel;
     this.foldOptions = params.foldOptions;
     if (params.initialStatus?.trim()) {
       this.currentStatus = params.initialStatus.trim();
@@ -378,6 +535,7 @@ export class StreamingReplyCardSession {
       currentStatus: this.currentStatus,
       toolSteps: this.toolSteps,
       text: this.currentText,
+      replyId: this.replyId,
       foldOptions: this.foldOptions,
     });
 
@@ -415,7 +573,9 @@ export class StreamingReplyCardSession {
         data?: { message_id?: string; thread_id?: string };
       };
       if (replyRes.code !== undefined && replyRes.code !== 0) {
-        throw new Error(`Send streaming reply card failed: ${replyRes.msg ?? String(replyRes.code)}`);
+        throw new Error(
+          `Send streaming reply card failed: ${replyRes.msg ?? String(replyRes.code)}`,
+        );
       }
       this.messageId = replyRes.data?.message_id ?? null;
       this.threadId = replyRes.data?.thread_id ?? null;
@@ -489,6 +649,7 @@ export class StreamingReplyCardSession {
         currentStatus: this.currentStatus,
         toolSteps: this.toolSteps,
         text: this.currentText,
+        replyId: this.replyId,
         foldOptions: this.foldOptions,
       });
       await this.pushFullCardUpdate(updatedCard);
@@ -566,8 +727,9 @@ export class StreamingReplyCardSession {
   }
 
   /**
-   * Finalize the turn: flush pending live updates, collapse tool steps (or omit if zero tools ran),
-   * fold truly long details into a styled `collapsible_panel`, and turn off `streaming_mode`.
+   * Finalize the turn: flush pending live updates, auto-collapse tool steps,
+   * apply authentic TextFold progressive disclosure when `worthFolding === true`
+   * (registering the reply for in-place zoom callbacks), and disable `streaming_mode`.
    */
   async complete(finalText?: string): Promise<CardKitV2Card> {
     this.clearPendingStreamTimer();
@@ -576,10 +738,30 @@ export class StreamingReplyCardSession {
     }
     this.closed = true;
 
+    const cleaned = stripRawDiffWalls(this.currentText);
+    const foldable = cleaned.length > 0 && isMarkdownFoldable(cleaned);
+    const resolvedLevel: TextFoldLevelNumber = foldable
+      ? (this.activeFoldLevel ?? resolveDefaultCompletedFoldLevel(cleaned))
+      : 1;
+    this.activeFoldLevel = resolvedLevel;
+
+    if (foldable) {
+      this.foldRegistry.register({
+        replyId: this.replyId,
+        ...(this.cardId ? { cardId: this.cardId } : {}),
+        ...(this.messageId ? { messageId: this.messageId } : {}),
+        fullText: cleaned,
+        toolSteps: [...this.toolSteps],
+        activeLevel: resolvedLevel,
+      });
+    }
+
     const finalCard = buildStreamingReplyCard({
       phase: "completed",
       toolSteps: this.toolSteps,
       text: this.currentText,
+      foldLevel: resolvedLevel,
+      replyId: this.replyId,
       foldOptions: this.foldOptions,
     });
 
@@ -612,6 +794,52 @@ export class StreamingReplyCardSession {
     });
 
     return finalCard;
+  }
+
+  /**
+   * Handle a `STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL` callback directly on this session,
+   * updating the card in-place both via callback response and (if active) CardKit update.
+   */
+  async handleCardAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse> {
+    const value = event.action?.value ?? {};
+    const action = typeof value.action === "string" ? value.action : "";
+    if (action !== STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL) {
+      return {
+        toast: { type: "warning", content: "Unrecognized streaming reply card action." },
+      };
+    }
+
+    const nextLevel = normalizeTextFoldLevel(value.level, this.activeFoldLevel ?? 1);
+    this.activeFoldLevel = nextLevel;
+
+    const stored = this.foldRegistry.get(this.replyId);
+    if (stored) {
+      stored.activeLevel = nextLevel;
+    }
+
+    const updatedCard = buildStreamingReplyCard({
+      phase: "completed",
+      toolSteps: this.toolSteps,
+      text: this.currentText,
+      foldLevel: nextLevel,
+      replyId: this.replyId,
+      foldOptions: this.foldOptions,
+    });
+
+    if (this.cardId) {
+      await this.enqueueWrite(async () => {
+        await this.pushFullCardUpdate(updatedCard);
+      });
+    }
+
+    return {
+      card: {
+        type: "raw",
+        data: updatedCard,
+      },
+    };
   }
 
   private async pushFullCardUpdate(card: CardKitV2Card): Promise<void> {

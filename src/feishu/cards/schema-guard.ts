@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import type {
+  CardKitV2Behavior,
   CardKitV2Card,
   CardKitV2CollapsiblePanel,
+  CardKitV2InteractiveContainer,
   CardKitV2NonFormElement,
+  CardKitV2StandardIcon,
+  CardKitV2TagColor,
+  CardKitV2TextTag,
 } from "../types.js";
 
 export class CardSchemaViolationError extends Error {
@@ -58,7 +63,7 @@ const CARDKIT_ELEMENT_ID_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,19}$/;
  * Feishu CardKit JSON 2.0 rejects cards exceeding 200 tagged nodes across the
  * serialized card tree (`code: 300305, ErrMsg: element exceeds the limit`),
  * including nested `plain_text` nodes inside `select_static.options`, labels,
- * placeholders, button text, and header title/subtitle.
+ * placeholders, button text, `text_tag` pills, and header title/subtitle.
  */
 export const MAX_CARDKIT_V2_TAG_NODES = 200;
 
@@ -86,6 +91,17 @@ export function countCardKitTagNodes(node: unknown): number {
   return count;
 }
 
+function validateElementId(value: unknown, path: string): void {
+  if (value === undefined) {
+    return;
+  }
+  if (typeof value !== "string" || !CARDKIT_ELEMENT_ID_RE.test(value)) {
+    throw new CardSchemaViolationError(
+      `Invalid CardKit 2.0 element_id ${JSON.stringify(value)} at ${path}: must match ^[a-zA-Z][a-zA-Z0-9_]{0,19}$ (max 20 chars)`,
+    );
+  }
+}
+
 function inspectElementTree(
   elements: unknown[],
   ancestors: { insideCollapsiblePanel: boolean; insideForm: boolean },
@@ -102,16 +118,7 @@ function inspectElementTree(
     if (typeof tag !== "string" || !tag.trim()) {
       throw new CardSchemaViolationError(`Missing element tag at ${currentPath}`);
     }
-    if (record.element_id !== undefined) {
-      if (
-        typeof record.element_id !== "string" ||
-        !CARDKIT_ELEMENT_ID_RE.test(record.element_id)
-      ) {
-        throw new CardSchemaViolationError(
-          `Invalid CardKit 2.0 element_id ${JSON.stringify(record.element_id)} at ${currentPath}: must match ^[a-zA-Z][a-zA-Z0-9_]{0,19}$ (max 20 chars)`,
-        );
-      }
-    }
+    validateElementId(record.element_id, currentPath);
 
     if (tag === "form") {
       if (ancestors.insideCollapsiblePanel) {
@@ -154,6 +161,20 @@ function inspectElementTree(
       continue;
     }
 
+    if (tag === "interactive_container") {
+      if (!Array.isArray(record.elements)) {
+        throw new CardSchemaViolationError(
+          `Card 2.0 "interactive_container" at ${currentPath} requires elements[]`,
+        );
+      }
+      inspectElementTree(
+        record.elements,
+        ancestors,
+        `${currentPath}.elements`,
+      );
+      continue;
+    }
+
     if (tag === "column_set") {
       if (!Array.isArray(record.columns)) {
         throw new CardSchemaViolationError(
@@ -177,7 +198,9 @@ function inspectElementTree(
  * Runtime structural assertion guaranteeing Feishu CardKit JSON 2.0 validity:
  * 1. `"schema": "2.0"`
  * 2. `config.update_multi` is never `false` (prohibited by CardKit v1 OpenAPI)
- * 3. `form` is NEVER nested inside `collapsible_panel` at any depth.
+ * 3. `form` is NEVER nested inside `collapsible_panel` at any depth
+ * 4. Every `element_id` strictly conforms to `^[a-zA-Z][a-zA-Z0-9_]{0,19}$` (<= 20 chars)
+ * 5. Total tagged nodes across the card tree strictly `<= 200` (`MAX_CARDKIT_V2_TAG_NODES`).
  */
 export function assertValidCardV2Schema(card: unknown): asserts card is CardKitV2Card {
   if (!card || typeof card !== "object") {
@@ -193,8 +216,25 @@ export function assertValidCardV2Schema(card: unknown): asserts card is CardKitV
     const cfg = record.config as Record<string, unknown>;
     if (cfg.update_multi === false) {
       throw new CardSchemaViolationError(
-        'CardKit JSON 2.0 entities do not permit config.update_multi=false',
+        "CardKit JSON 2.0 entities do not permit config.update_multi=false",
       );
+    }
+  }
+  if (record.header && typeof record.header === "object") {
+    const header = record.header as Record<string, unknown>;
+    if (header.text_tag_list !== undefined) {
+      if (!Array.isArray(header.text_tag_list)) {
+        throw new CardSchemaViolationError("Card 2.0 header.text_tag_list must be an array");
+      }
+      for (let i = 0; i < header.text_tag_list.length; i += 1) {
+        const tagItem = header.text_tag_list[i] as Record<string, unknown> | undefined;
+        if (!tagItem || tagItem.tag !== "text_tag") {
+          throw new CardSchemaViolationError(
+            `Card 2.0 header.text_tag_list[${i}] must have tag="text_tag"`,
+          );
+        }
+        validateElementId(tagItem.element_id, `header.text_tag_list[${i}]`);
+      }
     }
   }
   const body = record.body as Record<string, unknown> | undefined;
@@ -213,6 +253,71 @@ export function assertValidCardV2Schema(card: unknown): asserts card is CardKitV
 }
 
 /**
+ * Linear-grade CardKit JSON 2.0 rounded bordered `interactive_container` builder
+ * adapting automatically to Feishu light/dark themes.
+ */
+export function buildLinearContainer(params: {
+  readonly elementId?: string;
+  readonly backgroundStyle?: string;
+  readonly borderColor?: string;
+  readonly cornerRadius?: string;
+  readonly padding?: string;
+  readonly verticalSpacing?: "small" | "medium" | "large" | string;
+  readonly behaviors?: CardKitV2Behavior[];
+  readonly elements: CardKitV2NonFormElement[];
+}): CardKitV2InteractiveContainer {
+  return {
+    tag: "interactive_container",
+    ...(params.elementId ? { element_id: params.elementId } : {}),
+    width: "fill",
+    height: "auto",
+    background_style: params.backgroundStyle ?? "default",
+    has_border: true,
+    border_color: params.borderColor ?? "grey",
+    corner_radius: params.cornerRadius ?? "8px",
+    padding: params.padding ?? "10px 12px",
+    vertical_spacing: params.verticalSpacing ?? "small",
+    ...(params.behaviors ? { behaviors: params.behaviors } : {}),
+    elements: params.elements,
+  };
+}
+
+/**
+ * Low-saturation Linear-style CardKit JSON 2.0 `text_tag` status/risk pill.
+ */
+export function buildTextTag(
+  content: string,
+  color: CardKitV2TagColor = "neutral",
+  elementId?: string,
+): CardKitV2TextTag {
+  return {
+    tag: "text_tag",
+    ...(elementId ? { element_id: elementId } : {}),
+    text: {
+      tag: "plain_text",
+      content,
+    },
+    color,
+  };
+}
+
+/**
+ * Crisp Feishu CardKit JSON 2.0 `standard_icon` (`ud_icon` token) helper.
+ */
+export function buildStandardIcon(
+  token: string,
+  options?: { color?: string; size?: string; elementId?: string },
+): CardKitV2StandardIcon {
+  return {
+    tag: "standard_icon",
+    ...(options?.elementId ? { element_id: options.elementId } : {}),
+    token,
+    ...(options?.size ? { size: options.size } : {}),
+    ...(options?.color ? { color: options.color } : {}),
+  };
+}
+
+/**
  * Shared styled CardKit JSON 2.0 `collapsible_panel` builder so every expandable
  * disclosure across SpecOvO cards renders with a clean border, subtle header fill,
  * and right-aligned rotating chevron (`down-small-ccm_outlined`) rather than bare text.
@@ -227,11 +332,11 @@ export function buildStyledCollapsiblePanel(params: {
     tag: "collapsible_panel",
     element_id: params.elementId,
     expanded: params.expanded,
-    padding: "6px 10px",
+    padding: "8px 12px",
     vertical_spacing: "small",
     border: {
       color: "grey-300",
-      corner_radius: "6px",
+      corner_radius: "8px",
     },
     header: {
       title: {
