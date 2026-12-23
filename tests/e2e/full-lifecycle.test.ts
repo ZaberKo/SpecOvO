@@ -800,10 +800,12 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
             [fauxToolCall('bash', { command: 'specovo-bot init billing-svc' })],
             { stopReason: 'toolUse' },
           ),
+          // Unbound turn finishes cleanly first
+          fauxAssistantMessage('Initialized `billing-svc`; starting Day-0 Spec onboarding below.'),
+          // Sequential Day-0 onboarding orchestrator turn triggered immediately after Card #1 completes
           fauxAssistantMessage(
             'Registered `billing-svc` and started foundational Spec interview.\n\n❓ **Billing Currency**: Will invoices be denominated strictly in integer cents?',
           ),
-          fauxAssistantMessage(''),
         ]);
         const adminBind = await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({

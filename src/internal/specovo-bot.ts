@@ -24,7 +24,7 @@ async function main(): Promise<void> {
     const socket = net.createConnection({ path: socketPath });
     let raw = '';
     socket.setEncoding('utf8');
-    socket.setTimeout(30_000, () => {
+    socket.setTimeout(120_000, () => {
       socket.destroy();
       reject(new Error('Timed out waiting for SpecOvO control socket response.'));
     });

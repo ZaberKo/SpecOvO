@@ -53,16 +53,7 @@ export interface FeishuBotSessionManagerOptions {
     aliasId: string,
     canonicalThreadId?: string,
   ) => void;
-  readonly registerBoundThreadAlias?: (
-    projectId: string,
-    aliasId: string,
-    canonicalThreadId: string,
-  ) => void;
-  readonly onBoundWorkflowStarted?: (
-    turn: RoutedOrchestratorTurn,
-    slug: string,
-    title?: string,
-  ) => Promise<{ readonly ok: true; readonly slug: string; readonly specWorktreePath: string } | { readonly ok: false; readonly reason: string }>;
+  readonly onDeferredOnboardingTurn?: (turn: RoutedOrchestratorTurn) => Promise<void>;
   readonly logger?: WorkflowLogger;
 }
 
@@ -231,7 +222,7 @@ async function executeScopedControlBash(params: {
     const { stdout, stderr } = await execFileAsync('/usr/bin/bwrap', bwrapArgs, {
       cwd: '/tmp',
       env: safeEnv,
-      timeout: params.timeoutMs ?? 30_000,
+      timeout: params.timeoutMs ?? 120_000,
       maxBuffer: 2 * 1024 * 1024,
     });
     return { stdout, stderr, exitCode: 0 };
@@ -261,6 +252,7 @@ export class FeishuBotSessionManager {
   private readonly getClient: (projectId?: string) => FeishuSdkClient;
   private readonly getBotName?: () => string | undefined;
   private readonly registerUnboundThreadAlias?: FeishuBotSessionManagerOptions['registerUnboundThreadAlias'];
+  private readonly onDeferredOnboardingTurn?: FeishuBotSessionManagerOptions['onDeferredOnboardingTurn'];
   private readonly logger?: WorkflowLogger;
 
   private readonly sessions = new Map<string, ActiveDurableSession>();
@@ -274,6 +266,7 @@ export class FeishuBotSessionManager {
     this.getClient = options.getClient;
     this.getBotName = options.getBotName;
     this.registerUnboundThreadAlias = options.registerUnboundThreadAlias;
+    this.onDeferredOnboardingTurn = options.onDeferredOnboardingTurn;
     this.logger = options.logger;
   }
 
@@ -717,7 +710,7 @@ export class FeishuBotSessionManager {
         '- If `specovo-bot init` succeeds, Day-0 Spec onboarding has already started in this thread — reply with a single concise confirmation sentence.',
       ].join('\n');
 
-      return this.deliverStreamingTurn({
+      const resultText = await this.deliverStreamingTurn({
         target: {
           kind: 'unbound_thread',
           chatId: turn.chatId,
@@ -751,6 +744,14 @@ export class FeishuBotSessionManager {
           return { text: replyText };
         },
       });
+
+      // Run Day-0 onboarding sequentially AFTER Card #1 completes cleanly (zero nested streaming race / zero socket timeout).
+      const pendingOnboarding = this.botControl.takePendingOnboardingTurn(turn.chatId);
+      if (pendingOnboarding && this.onDeferredOnboardingTurn) {
+        await this.onDeferredOnboardingTurn(pendingOnboarding);
+      }
+
+      return resultText;
     });
   }
 

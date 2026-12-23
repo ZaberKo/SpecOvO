@@ -2,6 +2,7 @@ import {
   StreamingReplyCardSession,
   type ConclusionFoldOptions,
 } from '../feishu/cards/index.js';
+import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
 
 const MAX_THREAD_TEXT_LENGTH = 4000;
@@ -125,8 +126,13 @@ export async function streamOrchestratorTurnInThread<
       },
     );
   } catch (error) {
+    const safeReason = sanitizeFeishuErrorMessage(error);
     await session
-      .complete('Turn aborted due to a validation or runtime error.')
+      .complete(
+        safeReason
+          ? `Turn failed: ${safeReason}`
+          : 'Turn aborted due to a validation or runtime error.',
+      )
       .catch(() => undefined);
     throw error;
   }

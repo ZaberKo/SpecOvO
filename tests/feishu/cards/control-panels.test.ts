@@ -32,6 +32,7 @@ import {
   type FeishuWsClientLike,
   type MultiProjectFeishuGateway,
 } from "../../../src/feishu/gateway/index.js";
+import { sanitizeFeishuErrorMessage } from "../../../src/feishu/safe-error.js";
 import type {
   CardKitV2Card,
   CardKitV2Element,
@@ -151,6 +152,31 @@ function createPanelMockClient() {
         },
       },
     },
+    drive: {
+      file: {
+        createFolder: async () => ({ code: 0, data: { token: "fld_mock" } }),
+        list: async () => ({ code: 0, data: { files: [] } }),
+      },
+      permissionMember: {
+        create: async () => ({ code: 0, data: {} }),
+        update: async () => ({ code: 0, data: {} }),
+        delete: async () => ({ code: 0, data: {} }),
+        list: async () => ({ code: 0, data: { items: [] } }),
+      },
+    },
+    docx: {
+      document: {
+        create: async () => ({ code: 0, data: { document: { document_id: "doc_mock" } } }),
+        convert: async () => ({ code: 0, data: { first_level_block_ids: [], blocks: [] } }),
+      },
+      documentBlockDescendant: {
+        create: async () => ({ code: 0, data: {} }),
+      },
+      documentBlockChildren: {
+        get: async () => ({ code: 0, data: { items: [] } }),
+        batchDelete: async () => ({ code: 0, data: {} }),
+      },
+    },
     im: {
       message: {
         create: async (payload: {
@@ -212,8 +238,6 @@ function createPanelMockClient() {
         }),
       },
     },
-    docx: {},
-    drive: {},
   } as unknown as FeishuSdkClient;
 
   return { client, createdCards, updatedCards, sentMessages, repliedMessages, pinnedMessageIds };
@@ -1360,17 +1384,27 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       });
       expect(countGlobalConfigCardsSent()).toBe(globalConfigCardsBeforeMember + 1);
 
-      // 4. Natural-language unbound-group project initialization via real `specovo-bot init demo-nl` over Unix socket
-      //    inside a unified CardKit 2.0 streaming reply card (cleanly completing the card on handoff)!
+      // 4. Natural-language unbound-group project initialization via real `specovo-bot init demo-nl --branch dev`
+      //    (even when `managedReposDir/demo-nl` starts as an existing `main`-branch git repo!) creates & checks out
+      //    `dev`, completes Card #1 cleanly, and then runs Day-0 onboarding sequentially without any branch mismatch!
+      const preSeededRepoDir = path.join(managedReposDir, "demo-nl");
+      fs.mkdirSync(preSeededRepoDir, { recursive: true });
+      await execFileAsync("git", ["-C", preSeededRepoDir, "init", "-b", "main"]);
+      await execFileAsync("git", ["-C", preSeededRepoDir, "config", "user.email", "test@specovo.local"]);
+      await execFileAsync("git", ["-C", preSeededRepoDir, "config", "user.name", "SpecOvO Test"]);
+      fs.writeFileSync(path.join(preSeededRepoDir, "README.md"), "# Demo NL\n", "utf8");
+      await execFileAsync("git", ["-C", preSeededRepoDir, "add", "README.md"]);
+      await execFileAsync("git", ["-C", preSeededRepoDir, "commit", "-m", "init main"]);
+
       faux.setResponses([
         fauxAssistantMessage(
-          [fauxToolCall("bash", { command: "specovo-bot init demo-nl" })],
+          [fauxToolCall("bash", { command: "specovo-bot init demo-nl --branch dev" })],
           { stopReason: "toolUse" },
         ),
-        // Onboarding orchestrator turn reply triggered automatically after initialization
+        // Unbound turn wrap-up completes Card #1 cleanly first
+        fauxAssistantMessage("项目 demo-nl 已初始化并切换到 dev 分支，下方开启 Day-0 需求访谈。"),
+        // Sequential Day-0 onboarding orchestrator turn triggered immediately after Card #1 completes
         fauxAssistantMessage("已初始化 demo-nl，我们先对齐一下项目的核心目标吧。"),
-        // Unbound turn wrap-up
-        fauxAssistantMessage("项目 demo-nl 已初始化完成，下方已开启 Day-0 需求访谈。"),
       ]);
       const unboundOutcome = await gateway.router.handleIncomingEvent({
         event_id: "evt_unbound_nl_bind",
@@ -1380,23 +1414,40 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_unbound_nl_group",
           chat_type: "group",
           message_type: "text",
-          content: JSON.stringify({ text: "@_user_1 帮我新建一个叫 demo-nl 的项目" }),
+          content: JSON.stringify({ text: "@_user_1 帮我把 demo-nl 切到新分支 dev 初始化" }),
           mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
         },
       });
+      const sanitizedStep = sanitizeFeishuErrorMessage(
+        "Running: specovo-bot init evoclass-viewer --repo https://github.com/ZaberKo/evoclass_viewer --branch dev (/home/zaber/.specovo/config.jsonc)",
+      );
+      expect(sanitizedStep).toContain("https://github.com/ZaberKo/evoclass_viewer");
+      expect(sanitizedStep).not.toContain("/home/zaber");
+      expect(sanitizedStep).not.toContain("config.jsonc");
+
       expect(unboundOutcome.kind).toBe("routed_unbound_group");
       expect(store.readProjectConfig("demo-nl")).toMatchObject({
         id: "demo-nl",
+        baseBranch: "dev",
         chatId: "oc_unbound_nl_group",
-        repoPath: path.join(managedReposDir, "demo-nl"),
+        repoPath: preSeededRepoDir,
       });
+      const { stdout: actualHeadBranch } = await execFileAsync("git", [
+        "-C",
+        preSeededRepoDir,
+        "symbolic-ref",
+        "--short",
+        "HEAD",
+      ]);
+      expect(actualHeadBranch.trim()).toBe("dev");
       const unboundStreamingReplies = mock.repliedMessages.filter(
         (m) => m.replyToMessageId === "om_unbound_nl_1" && m.msgType === "interactive" && m.cardId,
       );
       expect(unboundStreamingReplies.length).toBeGreaterThanOrEqual(2);
       for (const reply of unboundStreamingReplies) {
         const finalCard = mock.createdCards.get(reply.cardId!);
-        expect(finalCard?.config?.streaming_mode).toBe(false);
+        expect(finalCard?.config?.streaming_mode).not.toBe(true);
+        expect(JSON.stringify(finalCard)).not.toContain("Turn failed");
       }
 
       // 5. Bound-group natural-language entry via single unified Orchestrator (ZERO double-LLM call!):

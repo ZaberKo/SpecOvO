@@ -362,6 +362,10 @@ export function createDaemonWorkflowHandlers(
       registerUnboundThreadAlias: (chatId, aliasId, canonicalThreadId) => {
         ctx.gateway.router?.registerUnboundThreadAlias?.(chatId, aliasId, canonicalThreadId);
       },
+      onDeferredOnboardingTurn: async (onboardingTurn) => {
+        refreshConfiguredModels();
+        await runtime.handleRoutedTurn(onboardingTurn);
+      },
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
 

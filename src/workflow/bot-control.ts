@@ -14,7 +14,7 @@ import type {
   BindUnboundGroupProjectResult,
 } from '../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
-import { resolveFeishuWebOrigin } from '../feishu/types.js';
+import { resolveFeishuWebOrigin, type RoutedOrchestratorTurn } from '../feishu/types.js';
 import {
   SAFE_IDENTIFIER_PATTERN,
   resolveEffectiveConfigFromLayers,
@@ -314,6 +314,7 @@ export class BotControlServer {
 
   private readonly secretKey: Buffer = crypto.randomBytes(32);
   private readonly socketPath: string;
+  private readonly pendingOnboardingTurns = new Map<string, RoutedOrchestratorTurn>();
   private server: net.Server | undefined;
 
   public constructor(options: BotControlServerOptions) {
@@ -331,6 +332,14 @@ export class BotControlServer {
 
   public getSocketPath(): string {
     return this.socketPath;
+  }
+
+  public takePendingOnboardingTurn(chatId: string): RoutedOrchestratorTurn | undefined {
+    const turn = this.pendingOnboardingTurns.get(chatId);
+    if (turn) {
+      this.pendingOnboardingTurns.delete(chatId);
+    }
+    return turn;
   }
 
   public async start(): Promise<string> {
@@ -605,6 +614,18 @@ export class BotControlServer {
     }
 
     if (claims.scope === 'unbound_group') {
+      const boundNow = this.store.findProjectByChatId(claims.chatId);
+      if (boundNow) {
+        const role = resolveProjectMembership(boundNow, claims.senderId) ?? 'Maintainer';
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            scope: 'bound_group',
+            initialized: boundNow.initialized,
+            project: summarizeProjectForCaller(this.store, boundNow, role),
+          }),
+        };
+      }
       return {
         ok: true,
         stdout: JSON.stringify({
@@ -960,9 +981,13 @@ export class BotControlServer {
       target: repoUrl ?? project,
       projectId: project,
       ...(baseBranch ? { baseBranch } : {}),
+      deferOnboardingTurn: true,
     });
     if (!res.ok) {
       return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
+    }
+    if (res.turn) {
+      this.pendingOnboardingTurns.set(claims.chatId, res.turn);
     }
     // Never leak host `repoPath` back into Feishu conversation context!
     return {

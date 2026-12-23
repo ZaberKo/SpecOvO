@@ -73,6 +73,8 @@ export interface BindUnboundGroupProjectInput {
   readonly originalText?: string;
   readonly rawText?: string;
   readonly timestamp?: string;
+  /** When true, skips awaiting `onOrchestratorTurn` inline and returns `turn` for sequential handoff. */
+  readonly deferOnboardingTurn?: boolean;
 }
 
 export type BindUnboundGroupProjectResult =
@@ -1004,22 +1006,94 @@ export class FeishuThreadRouter {
       };
     }
 
-    // Detect `baseBranch` (`explicitBranch` or `git -C <path> symbolic-ref --short HEAD` fallback `"main"`).
+    // Detect or switch to `baseBranch`:
+    // When `explicitBranch` was requested (e.g. `specovo-bot init my-app --repo <url> --branch dev`),
+    // ensure the primary checkout is actually on that branch (checking out existing local/remote branch
+    // or creating a fresh branch with `git checkout -b <branch>` if it does not exist yet!).
     let baseBranch = parsedArgs.explicitBranch;
-    if (!baseBranch) {
-      try {
-        const { stdout } = await execFileAsync("git", [
+    let currentHeadBranch: string | undefined;
+    try {
+      const { stdout } = await execFileAsync("git", [
+        "-C",
+        resolvedRepoPath,
+        "symbolic-ref",
+        "--short",
+        "HEAD",
+      ]);
+      const detected = stdout.trim();
+      if (detected && isValidGitBranchRef(detected)) {
+        currentHeadBranch = detected;
+      }
+    } catch {
+      // Unborn or detached HEAD.
+    }
+
+    if (baseBranch) {
+      if (currentHeadBranch !== baseBranch) {
+        const hasCommit = await execFileAsync("git", [
           "-C",
           resolvedRepoPath,
-          "symbolic-ref",
-          "--short",
+          "rev-parse",
+          "--verify",
           "HEAD",
-        ]);
-        const detected = stdout.trim();
-        baseBranch = detected && isValidGitBranchRef(detected) ? detected : "main";
-      } catch {
-        baseBranch = "main";
+        ])
+          .then(() => true)
+          .catch(() => false);
+
+        try {
+          if (!hasCommit) {
+            await execFileAsync("git", [
+              "-C",
+              resolvedRepoPath,
+              "symbolic-ref",
+              "HEAD",
+              `refs/heads/${baseBranch}`,
+            ]);
+          } else {
+            const hasLocal = await execFileAsync("git", [
+              "-C",
+              resolvedRepoPath,
+              "rev-parse",
+              "--verify",
+              `refs/heads/${baseBranch}`,
+            ])
+              .then(() => true)
+              .catch(() => false);
+            if (hasLocal) {
+              await execFileAsync("git", ["-C", resolvedRepoPath, "checkout", baseBranch]);
+            } else {
+              const hasRemote = await execFileAsync("git", [
+                "-C",
+                resolvedRepoPath,
+                "rev-parse",
+                "--verify",
+                `refs/remotes/origin/${baseBranch}`,
+              ])
+                .then(() => true)
+                .catch(() => false);
+              if (hasRemote) {
+                await execFileAsync("git", [
+                  "-C",
+                  resolvedRepoPath,
+                  "checkout",
+                  "-B",
+                  baseBranch,
+                  `origin/${baseBranch}`,
+                ]);
+              } else {
+                await execFileAsync("git", ["-C", resolvedRepoPath, "checkout", "-b", baseBranch]);
+              }
+            }
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            reason: `Failed to switch repository "${parsedArgs.projectId}" to branch "${baseBranch}": ${sanitizeFeishuErrorMessage(err)}`,
+          };
+        }
       }
+    } else {
+      baseBranch = currentHeadBranch ?? "main";
     }
 
     const projectId = parsedArgs.projectId;
@@ -1089,7 +1163,9 @@ export class FeishuThreadRouter {
       timestamp: input.timestamp ?? new Date().toISOString(),
     };
 
-    await this.onOrchestratorTurn(turn);
+    if (!input.deferOnboardingTurn) {
+      await this.onOrchestratorTurn(turn);
+    }
     return {
       ok: true,
       projectId,
