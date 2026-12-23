@@ -223,7 +223,11 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
 
     // 4. Both global config and partial project override config validate against the exact same ConfigSchema!
     const projectOverrideOnly: Config = {
+      workflow: {
+        idleTimeoutMinutes: 60,
+      },
       development: {
+        herdrIdleTimeoutMinutes: 0,
         coder: {
           harness: 'pi',
           model: 'openai-codex/gpt-5',
@@ -231,10 +235,25 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
         },
       },
     };
-    expect(
-      validateWithSchema(ConfigSchema, projectOverrideOnly, 'Config').development?.coder
-        ?.harness,
-    ).toBe('pi');
+    const validatedOverride = validateWithSchema(ConfigSchema, projectOverrideOnly, 'Config');
+    expect(validatedOverride.workflow?.idleTimeoutMinutes).toBe(60);
+    expect(validatedOverride.development?.herdrIdleTimeoutMinutes).toBe(0);
+    expect(validatedOverride.development?.coder?.harness).toBe('pi');
+    // Negative idle timeouts are rejected by ConfigSchema
+    expect(() =>
+      validateWithSchema(
+        ConfigSchema,
+        { workflow: { idleTimeoutMinutes: -1 } },
+        'Config',
+      ),
+    ).toThrowError(SchemaValidationError);
+    expect(() =>
+      validateWithSchema(
+        ConfigSchema,
+        { development: { herdrIdleTimeoutMinutes: -5 } },
+        'Config',
+      ),
+    ).toThrowError(SchemaValidationError);
     // While assertGlobalBaselineConfig rejects incomplete global config missing workflow.orchestrator
     expect(() => assertGlobalBaselineConfig(projectOverrideOnly)).toThrowError(
       SchemaValidationError,
@@ -283,10 +302,17 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       maintainers: ['ou_m1'],
       members: ['ou_u1'],
       initialized: true,
+      boardDocToken: 'doxcnBoard123',
+      boardChatTabId: 'tab_board_1',
     };
-    expect(
-      validateWithSchema(ProjectConfigSchema, validProject, 'ProjectConfig').name,
-    ).toBe('order-svc');
+    const validatedProject = validateWithSchema(
+      ProjectConfigSchema,
+      validProject,
+      'ProjectConfig',
+    );
+    expect(validatedProject.name).toBe('order-svc');
+    expect(validatedProject.boardDocToken).toBe('doxcnBoard123');
+    expect(validatedProject.boardChatTabId).toBe('tab_board_1');
 
     // Reject obsolete id / baseBranch fields (zero legacy compat shims)
     expect(() =>
@@ -297,15 +323,20 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       ),
     ).toThrowError(SchemaValidationError);
 
-    // 6. WorkflowStateSchema supports structured coder/reviewer partial overrides and codeBaseRef anchors across all 11 stages
+    // 6. WorkflowStateSchema supports structured coder/reviewer partial overrides, single-repo branch/card/doc fields, and rejects hardcoded worktree paths
     expect(WORKFLOW_STAGES).toHaveLength(11);
     for (const stage of WORKFLOW_STAGES) {
       const taskCandidate: WorkflowState = {
         slug: 'add-csv-export',
         project: 'order-svc',
+        branch: 'specovo/add-csv-export',
         codeBaseRef: 'dev',
         codeBaseSha: 'deadbeef',
         codeTargetBranch: 'dev',
+        approvalCardId: 'card_approval_1',
+        approvalCardMessageId: 'om_approval_1',
+        planDocToken: 'doxcnPlan1',
+        acceptanceDocToken: 'doxcnAcc1',
         threadId: 'omt_thread_1',
         requesterId: 'ou_u1',
         stage,
@@ -336,6 +367,37 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       );
       expect(validatedTask.stage).toBe(stage);
       expect(validatedTask.coder?.harness).toBe('pi');
+      expect(validatedTask.branch).toBe('specovo/add-csv-export');
+    }
+
+    // Legacy hardcoded worktree paths & dual-repo spec commit fields are disallowed in WorkflowStateSchema
+    for (const legacyField of [
+      { specWorktreePath: '/tmp/wt/spec' },
+      { codeWorktreePath: '/tmp/wt/code' },
+      { specBranch: 'specovo/spec/add-csv-export' },
+      { specCommitSha: 'abcdef1234' },
+      { revertSpecCommitSha: '1234abcdef' },
+    ]) {
+      expect(() =>
+        validateWithSchema(
+          WorkflowStateSchema,
+          {
+            slug: 'add-csv-export',
+            project: 'order-svc',
+            threadId: 'omt_thread_1',
+            requesterId: 'ou_u1',
+            stage: 'intake',
+            revisionRound: 0,
+            flaggedDecisions: [],
+            checkedDecisions: [],
+            approvalState: {},
+            createdAt: '2026-12-19T12:00:00.000Z',
+            updatedAt: '2026-12-19T12:05:00.000Z',
+            ...legacyField,
+          },
+          'WorkflowState',
+        ),
+      ).toThrowError(SchemaValidationError);
     }
   });
 

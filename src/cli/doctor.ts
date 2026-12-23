@@ -158,6 +158,36 @@ async function checkNodeRuntime(
   });
 }
 
+export interface ParsedGitVersion {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly raw: string;
+}
+
+export function parseGitVersion(output: string): ParsedGitVersion | undefined {
+  const match = /git\s+version\s+(\d+)\.(\d+)(?:\.(\d+))?/i.exec(output);
+  if (!match) {
+    return undefined;
+  }
+  const major = Number.parseInt(match[1]!, 10);
+  const minor = Number.parseInt(match[2]!, 10);
+  const patch = match[3] ? Number.parseInt(match[3], 10) : 0;
+  if (Number.isNaN(major) || Number.isNaN(minor) || Number.isNaN(patch)) {
+    return undefined;
+  }
+  return {
+    major,
+    minor,
+    patch,
+    raw: `${major}.${minor}.${patch}`,
+  };
+}
+
+export function isSupportedGitVersion(version: ParsedGitVersion): boolean {
+  return version.major > 2 || (version.major === 2 && version.minor >= 30);
+}
+
 async function checkGit(probe: HostProbe, out: CheckCollector): Promise<string | undefined> {
   const gitPath = await probe.resolveExecutable('git');
   if (!gitPath) {
@@ -167,23 +197,60 @@ async function checkGit(probe: HostProbe, out: CheckCollector): Promise<string |
       title: 'git',
       status: 'fail',
       message: '`git` was not found on PATH',
-      hint: 'Install git (e.g. `apt install git`).',
+      hint: 'Install git >= 2.30 (e.g. `apt install git`).',
     });
     return undefined;
   }
   const version = await probe.runCommand(gitPath, ['--version']);
+  if (version.exitCode !== 0) {
+    out.add({
+      id: 'binary.git',
+      category: 'binaries',
+      title: 'git',
+      status: 'fail',
+      message: `\`${gitPath} --version\` failed: ${firstLine(version.stderr) || version.spawnError || 'unknown error'}`,
+      details: { path: gitPath, required: '>=2.30' },
+    });
+    return undefined;
+  }
+
+  const versionLine = firstLine(version.stdout);
+  const parsed = parseGitVersion(versionLine);
+  if (!parsed) {
+    out.add({
+      id: 'binary.git',
+      category: 'binaries',
+      title: 'git',
+      status: 'fail',
+      message: `Unable to parse git version from "${versionLine}" (Git >= 2.30 required for \`git worktree repair\`)`,
+      hint: 'Install Git >= 2.30 (e.g. `apt install git`).',
+      details: { path: gitPath, required: '>=2.30' },
+    });
+    return undefined;
+  }
+
+  if (!isSupportedGitVersion(parsed)) {
+    out.add({
+      id: 'binary.git',
+      category: 'binaries',
+      title: 'git',
+      status: 'fail',
+      message: `Git ${parsed.raw} (${gitPath}) is older than required Git >= 2.30 (needed for \`git worktree repair\`)`,
+      hint: 'Upgrade git to >= 2.30 (e.g. `apt install git`).',
+      details: { path: gitPath, version: parsed.raw, required: '>=2.30' },
+    });
+    return undefined;
+  }
+
   out.add({
     id: 'binary.git',
     category: 'binaries',
     title: 'git',
-    status: version.exitCode === 0 ? 'pass' : 'fail',
-    message:
-      version.exitCode === 0
-        ? `${firstLine(version.stdout)} (${gitPath})`
-        : `\`${gitPath} --version\` failed: ${firstLine(version.stderr) || version.spawnError || 'unknown error'}`,
-    details: { path: gitPath },
+    status: 'pass',
+    message: `${versionLine} (${gitPath})`,
+    details: { path: gitPath, version: parsed.raw, required: '>=2.30' },
   });
-  return version.exitCode === 0 ? gitPath : undefined;
+  return gitPath;
 }
 
 async function resolveTrueBinary(probe: HostProbe): Promise<string | undefined> {
@@ -996,10 +1063,82 @@ async function checkProjectRepository(
     '-q',
     'HEAD',
   ]);
-  const branchNote =
+  const currentBranch =
     headBranch.exitCode === 0 && headBranch.stdout.trim()
-      ? ` (current branch: ${headBranch.stdout.trim()})`
-      : '';
+      ? headBranch.stdout.trim()
+      : undefined;
+  const branchNote = currentBranch ? ` (current branch: ${currentBranch})` : '';
+
+  const inRepoSpecDir = path.join(project.repoPath, 'spec');
+  const specStats = await probe.stat(inRepoSpecDir);
+  if (specStats && !specStats.isDirectory) {
+    out.add({
+      id,
+      category: 'config',
+      title,
+      status: 'fail',
+      message: `${inRepoSpecDir} exists but is not a directory`,
+      hint: 'Remove or rename the non-directory `spec` file so `<repo>/spec/` can store Spec-as-Source files.',
+      details: {
+        repoPath: project.repoPath,
+        ...(currentBranch ? { currentBranch } : {}),
+        inRepoSpecPresent: false,
+      },
+    });
+    return;
+  }
+
+  if (specStats?.isDirectory) {
+    const [overviewStats, constitutionStats] = await Promise.all([
+      probe.stat(path.join(inRepoSpecDir, 'OVERVIEW.md')),
+      probe.stat(path.join(inRepoSpecDir, 'CONSTITUTION.md')),
+    ]);
+    const hasOverview = Boolean(overviewStats?.isFile);
+    const hasConstitution = Boolean(constitutionStats?.isFile);
+    const missingSpecFiles: string[] = [];
+    if (!hasOverview) {
+      missingSpecFiles.push('spec/OVERVIEW.md');
+    }
+    if (!hasConstitution) {
+      missingSpecFiles.push('spec/CONSTITUTION.md');
+    }
+
+    if (missingSpecFiles.length > 0) {
+      out.add({
+        id,
+        category: 'config',
+        title,
+        status: 'warn',
+        message: `${project.repoPath} is a valid Git working tree${branchNote}, but in-repo spec/ is missing ${missingSpecFiles.join(', ')}`,
+        hint: 'Run `spec-bootstrap` or `spec-sync` to populate missing in-repo `<repo>/spec/` baseline files.',
+        details: {
+          repoPath: project.repoPath,
+          ...(currentBranch ? { currentBranch } : {}),
+          inRepoSpecPresent: true,
+          hasOverview,
+          hasConstitution,
+        },
+      });
+      return;
+    }
+
+    out.add({
+      id,
+      category: 'config',
+      title,
+      status: 'pass',
+      message: `${project.repoPath} is a valid Git working tree${branchNote} with healthy in-repo spec/`,
+      details: {
+        repoPath: project.repoPath,
+        ...(currentBranch ? { currentBranch } : {}),
+        inRepoSpecPresent: true,
+        hasOverview: true,
+        hasConstitution: true,
+      },
+    });
+    return;
+  }
+
   out.add({
     id,
     category: 'config',
@@ -1008,9 +1147,8 @@ async function checkProjectRepository(
     message: `${project.repoPath} is a valid Git working tree${branchNote}`,
     details: {
       repoPath: project.repoPath,
-      ...(headBranch.exitCode === 0 && headBranch.stdout.trim()
-        ? { currentBranch: headBranch.stdout.trim() }
-        : {}),
+      ...(currentBranch ? { currentBranch } : {}),
+      inRepoSpecPresent: false,
     },
   });
 }

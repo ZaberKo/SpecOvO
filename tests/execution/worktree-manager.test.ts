@@ -5,13 +5,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   DualWorktreeManager,
   ExecutionSecurityError,
-  GateAuthorizationError,
+  SingleWorktreeManager,
   WorktreeError,
   getRefSha,
   getSymbolicHeadBranch,
   runGit,
   type ExecutionProjectConfig,
-  type ExecutionChangeState,
 } from '../../src/execution/index.js';
 import { PathSecurityError } from '../../src/storage/index.js';
 
@@ -21,6 +20,14 @@ async function initTempTargetCodeRepo(repoDir: string, baseBranch = 'develop'): 
   await fs.writeFile(path.join(repoDir, 'README.md'), '# Target Application\n', 'utf8');
   await fs.mkdir(path.join(repoDir, 'src'), { recursive: true });
   await fs.writeFile(path.join(repoDir, 'src', 'index.ts'), 'export const version = 1;\n', 'utf8');
+  await fs.mkdir(path.join(repoDir, 'spec', 'specs', 'auth'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, 'spec', 'OVERVIEW.md'), '# System Overview\n', 'utf8');
+  await fs.writeFile(path.join(repoDir, 'spec', 'CONSTITUTION.md'), '# Constitution\n', 'utf8');
+  await fs.writeFile(
+    path.join(repoDir, 'spec', 'specs', 'auth', 'login.md'),
+    '# Login\n\n## Requirements & Scenarios\n\n### Session\nSessions MUST expire.\n',
+    'utf8',
+  );
   await runGit(repoDir, ['add', '.']);
   await runGit(repoDir, ['commit', '-m', `Initial target commit on ${baseBranch}`]);
   const sha = await getRefSha(repoDir, 'HEAD');
@@ -28,12 +35,12 @@ async function initTempTargetCodeRepo(repoDir: string, baseBranch = 'develop'): 
   return sha!;
 }
 
-describe('DualWorktreeManager (Task 2.1)', () => {
+describe('SingleWorktreeManager (Task 2.1)', () => {
   let tempRoot: string;
   let specovoHome: string;
   let targetRepoPath: string;
   let project: ExecutionProjectConfig;
-  let manager: DualWorktreeManager;
+  let manager: SingleWorktreeManager;
 
   beforeEach(async () => {
     tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-exec-wt-'));
@@ -48,40 +55,133 @@ describe('DualWorktreeManager (Task 2.1)', () => {
       members: ['ou_member_charlie'],
       initialized: true,
     };
-    manager = new DualWorktreeManager({ specovoHome });
+    manager = new SingleWorktreeManager({ specovoHome });
   });
 
   afterEach(async () => {
     await fs.rm(tempRoot, { recursive: true, force: true });
   });
 
-  it('pins standalone Spec Repo on single-trunk main while keeping Target Code Repo flexible with zero target-repo pollution', async () => {
+  it('provisions one flattened Git worktree directly at projects/<project>/worktrees/<slug>/ carrying <worktree>/spec/ and code together plus sibling artifacts/<slug>/', async () => {
+    expect(DualWorktreeManager).toBe(SingleWorktreeManager);
+
+    // Add a second branch `dev` with distinct spec/code content while primary checkout stays on `develop`
+    await runGit(targetRepoPath, ['checkout', '-b', 'dev']);
+    await fs.writeFile(path.join(targetRepoPath, 'spec', 'OVERVIEW.md'), '# Overview on dev\n', 'utf8');
+    await fs.writeFile(path.join(targetRepoPath, 'src', 'index.ts'), 'export const version = 2;\n', 'utf8');
+    await runGit(targetRepoPath, ['commit', '-am', 'Advance dev branch']);
+    const devSha = (await getRefSha(targetRepoPath, 'HEAD'))!;
+    await runGit(targetRepoPath, ['checkout', 'develop']);
+
     const targetEntriesBefore = (await fs.readdir(targetRepoPath)).sort();
 
-    const specRepoPath = await manager.ensureSpecRepo(project);
-    expect(specRepoPath).toBe(path.join(specovoHome, 'projects', 'auth-service', 'spec'));
-    expect(await getSymbolicHeadBranch(specRepoPath)).toBe('main');
+    const wt = await manager.provisionWorktree({
+      project,
+      slug: 'add-oauth',
+      baseRef: 'dev',
+    });
+
+    expect(wt.slug).toBe('add-oauth');
+    expect(wt.branch).toBe('specovo/add-oauth');
+    expect(wt.baseRef).toBe('dev');
+    expect(wt.baseCommitSha).toBe(devSha);
+    expect(wt.targetBranch).toBe('dev');
+    expect(wt.worktreePath).toBe(
+      path.join(specovoHome, 'projects', 'auth-service', 'worktrees', 'add-oauth'),
+    );
+    expect(wt.artifactsPath).toBe(
+      path.join(specovoHome, 'projects', 'auth-service', 'artifacts', 'add-oauth'),
+    );
+
+    // Both `<worktree>/spec/OVERVIEW.md` and code live together directly under `worktrees/add-oauth/`
+    expect(await fs.readFile(path.join(wt.worktreePath, 'spec', 'OVERVIEW.md'), 'utf8')).toBe(
+      '# Overview on dev\n',
+    );
+    expect(await fs.readFile(path.join(wt.worktreePath, 'src', 'index.ts'), 'utf8')).toContain(
+      'version = 2',
+    );
+
+    // Zero nested `worktrees/add-oauth/code` or standalone `projects/auth-service/spec`
+    await expect(fs.access(path.join(wt.worktreePath, 'code'))).rejects.toThrow();
+    await expect(
+      fs.access(path.join(specovoHome, 'projects', 'auth-service', 'spec')),
+    ).rejects.toThrow();
+
+    // Sibling `artifacts/add-oauth/` exists outside the Git worktree so `git status` stays clean
+    const artifactsStat = await fs.stat(wt.artifactsPath);
+    expect(artifactsStat.isDirectory()).toBe(true);
+    await fs.writeFile(path.join(wt.artifactsPath, 'proof.png'), 'png-bytes', 'utf8');
+    const wtStatus = await runGit(wt.worktreePath, ['status', '--porcelain']);
+    expect(wtStatus.stdout.trim()).toBe('');
+
+    // Target repo primary checkout stays untouched on `develop`
     expect(await getSymbolicHeadBranch(targetRepoPath)).toBe('develop');
-
-    await manager.verifyPrimaryCheckoutsPinned(project);
-
-    const targetEntriesAfter = (await fs.readdir(targetRepoPath)).sort();
-    expect(targetEntriesAfter).toEqual(targetEntriesBefore);
-    expect(targetEntriesAfter).not.toContain('spec');
-    expect(targetEntriesAfter).not.toContain('.specovo');
+    expect((await fs.readdir(targetRepoPath)).sort()).toEqual(targetEntriesBefore);
   });
 
-  it('branches Spec worktree off Spec Repo main and reports sibling Affected Capabilities overlaps without blocking parallel execution', async () => {
-    // Task 1: `refactor-login` targets `specs/auth/login.md` and `specs/auth/token.md`
-    const first = await manager.provisionSpecWorktree({
+  it('auto-initializes unborn empty repositories and supports detached tag/SHA --base refs', async () => {
+    // 1. Unborn empty repo
+    const emptyRepoDir = path.join(tempRoot, 'empty-repo');
+    await fs.mkdir(emptyRepoDir, { recursive: true });
+    await runGit(emptyRepoDir, ['init', '--initial-branch=main']);
+    const emptyProject: ExecutionProjectConfig = {
+      name: 'empty-app',
+      repoPath: emptyRepoDir,
+      maintainers: ['ou_maint_alice'],
+      members: [],
+      initialized: false,
+    };
+
+    expect(await manager.isTargetRepoEmpty(emptyRepoDir)).toBe(true);
+    const emptyWt = await manager.provisionWorktree({
+      project: emptyProject,
+      slug: 'bootstrap',
+    });
+    expect(emptyWt.branch).toBe('specovo/bootstrap');
+    expect(emptyWt.baseRef).toBe('main');
+    expect(emptyWt.targetBranch).toBe('main');
+    expect(emptyWt.baseCommitSha).toMatch(/^[0-9a-f]{40}$/);
+
+    // 2. Detached commit SHA / tag `--base` leaves `targetBranch` undefined
+    const initialSha = (await getRefSha(targetRepoPath, 'HEAD'))!;
+    await runGit(targetRepoPath, ['tag', 'v1.0.0']);
+
+    const shaWt = await manager.provisionWorktree({
+      project,
+      slug: 'patch-old-commit',
+      baseRef: initialSha,
+    });
+    expect(shaWt.baseRef).toBe(initialSha);
+    expect(shaWt.baseCommitSha).toBe(initialSha);
+    expect(shaWt.targetBranch).toBeUndefined();
+
+    const tagWt = await manager.provisionWorktree({
+      project,
+      slug: 'patch-tag',
+      baseRef: 'v1.0.0',
+    });
+    expect(tagWt.baseRef).toBe('v1.0.0');
+    expect(tagWt.baseCommitSha).toBe(initialSha);
+    expect(tagWt.targetBranch).toBeUndefined();
+
+    // 3. Unknown `--base` ref fails cleanly
+    await expect(
+      manager.provisionWorktree({
+        project,
+        slug: 'bad-base',
+        baseRef: 'nonexistent-ref-xyz',
+      }),
+    ).rejects.toThrow(WorktreeError);
+  });
+
+  it('scans sibling worktrees/*/spec/changes/* for overlapping Affected Capabilities without blocking parallel work', async () => {
+    const first = await manager.provisionWorktree({
       project,
       slug: 'refactor-login',
     });
-    expect(first.branch).toBe('specovo/spec/refactor-login');
-    expect(first.baseBranch).toBe('main');
     expect(first.overlaps).toEqual([]);
 
-    const firstChangeDir = path.join(first.worktreePath, 'changes', 'refactor-login');
+    const firstChangeDir = path.join(first.worktreePath, 'spec', 'changes', 'refactor-login');
     await fs.mkdir(path.join(firstChangeDir, 'specs', 'auth'), { recursive: true });
     await fs.writeFile(
       path.join(firstChangeDir, 'proposal.md'),
@@ -107,18 +207,12 @@ describe('DualWorktreeManager (Task 2.1)', () => {
       'utf8',
     );
 
-    // Task 2: second active thread plans changes touching `specs/auth/login.md`
-    const second = await manager.provisionSpecWorktree({
+    const second = await manager.provisionWorktree({
       project,
       slug: 'add-mfa-prompt',
       plannedCapabilities: ['specs/auth/login.md', 'specs/auth/mfa.md'],
     });
-
-    expect(second.branch).toBe('specovo/spec/add-mfa-prompt');
-    expect(second.baseBranch).toBe('main');
-    expect(second.baseCommitSha).toBe(first.baseCommitSha);
-    expect(await getSymbolicHeadBranch(first.specRepoPath)).toBe('main');
-
+    expect(second.branch).toBe('specovo/add-mfa-prompt');
     expect(second.overlaps).toEqual([
       {
         siblingSlug: 'refactor-login',
@@ -127,8 +221,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
       },
     ]);
 
-    // Also verify disk-based overlap rescan once Task 2 writes its own proposal.md
-    const secondChangeDir = path.join(second.worktreePath, 'changes', 'add-mfa-prompt');
+    const secondChangeDir = path.join(second.worktreePath, 'spec', 'changes', 'add-mfa-prompt');
     await fs.mkdir(secondChangeDir, { recursive: true });
     await fs.writeFile(
       path.join(secondChangeDir, 'proposal.md'),
@@ -136,211 +229,115 @@ describe('DualWorktreeManager (Task 2.1)', () => {
       'utf8',
     );
     const rescanned = await manager.scanSiblingCapabilityOverlaps(project, 'add-mfa-prompt');
-    expect(rescanned).toHaveLength(1);
-    expect(rescanned[0]?.siblingSlug).toBe('refactor-login');
-    expect(rescanned[0]?.overlappingCapabilities).toEqual(['specs/auth/login.md']);
+    expect(rescanned).toEqual([
+      {
+        siblingSlug: 'refactor-login',
+        overlappingCapabilities: ['specs/auth/login.md'],
+        siblingWorktreePath: first.worktreePath,
+      },
+    ]);
   });
 
-  it('refuses premature Code worktree provisioning before verified Maintainer Gate-1 approval', async () => {
-    await manager.provisionSpecWorktree({ project, slug: 'premature-code' });
-
-    // 1. Task still in `intake`
-    const intakeTask: ExecutionChangeState = {
-      slug: 'premature-code',
-      project: project.name,
-      stage: 'intake',
-      approvalState: {},
-    };
-    await expect(
-      manager.provisionCodeWorktree({ project, task: intakeTask }),
-    ).rejects.toThrow(GateAuthorizationError);
-
-    // 2. Task in `plan_review` without Gate-1 approval record
-    const planReviewTask: ExecutionChangeState = {
-      slug: 'premature-code',
-      project: project.name,
-      stage: 'plan_review',
-      approvalState: {
-        gate1: { status: 'pending' },
-      },
-    };
-    await expect(
-      manager.provisionCodeWorktree({ project, task: planReviewTask }),
-    ).rejects.toThrow(GateAuthorizationError);
-
-    // 3. Task claiming `coding` stage but approved by a regular Member (not a Maintainer!)
-    const forgedMemberApprovalTask: ExecutionChangeState = {
-      slug: 'premature-code',
-      project: project.name,
-      stage: 'coding',
-      approvalState: {
-        gate1: {
-          status: 'approved',
-          approvedBy: 'ou_member_charlie',
-        },
-      },
-    };
-    await expect(
-      manager.provisionCodeWorktree({ project, task: forgedMemberApprovalTask }),
-    ).rejects.toThrow(GateAuthorizationError);
-
-    // 4. Yellow risk tier with unticked `checkedDecisions` blocked by anti-rubber-stamp guard
-    const unconfirmedYellowTask: ExecutionChangeState = {
-      slug: 'premature-code',
-      project: project.name,
-      stage: 'coding',
-      riskTier: 'yellow',
-      flaggedDecisions: ['decision-timeout', 'decision-webhook'],
-      checkedDecisions: ['decision-timeout'],
-      approvalState: {
-        gate1: {
-          status: 'approved',
-          approvedBy: 'ou_maint_alice',
-        },
-      },
-    };
-    await expect(
-      manager.provisionCodeWorktree({ project, task: unconfirmedYellowTask }),
-    ).rejects.toThrow(GateAuthorizationError);
-
-    // 5. Verified Maintainer Gate-1 approval with all yellow items confirmed succeeds cleanly
-    const approvedTask: ExecutionChangeState = {
-      ...unconfirmedYellowTask,
-      checkedDecisions: ['decision-timeout', 'decision-webhook'],
-    };
-    const codeWt = await manager.provisionCodeWorktree({
+  it('self-heals moved SPECOVO_HOME and target repository worktree pointers via git worktree repair', async () => {
+    const wt = await manager.provisionWorktree({
       project,
-      task: approvedTask,
+      slug: 'migrate-me',
     });
-    expect(codeWt.branch).toBe('specovo/code/premature-code');
-    expect(codeWt.baseRef).toBe('develop');
-    expect(codeWt.targetBranch).toBe('develop');
-    expect(codeWt.approvedBy).toBe('ou_maint_alice');
-    expect(await getSymbolicHeadBranch(targetRepoPath)).toBe('develop');
+    await fs.writeFile(path.join(wt.worktreePath, 'src', 'feature.ts'), 'export const migrated = true;\n', 'utf8');
+    await runGit(wt.worktreePath, ['add', 'src/feature.ts']);
+    await runGit(wt.worktreePath, ['commit', '-m', 'Commit before server migration']);
+
+    // Simulate moving BOTH SPECOVO_HOME and target repository to a new host directory prefix!
+    const migratedRoot = path.join(tempRoot, 'new-server-prefix');
+    const migratedHome = path.join(migratedRoot, 'specovo-home');
+    const migratedRepo = path.join(migratedRoot, 'target-code-repo');
+    await fs.mkdir(migratedRoot, { recursive: true });
+    await fs.rename(specovoHome, migratedHome);
+    await fs.rename(targetRepoPath, migratedRepo);
+
+    const migratedManager = new SingleWorktreeManager({ specovoHome: migratedHome });
+    const migratedProject: ExecutionProjectConfig = {
+      ...project,
+      repoPath: migratedRepo,
+    };
+    const migratedWorktreePath = migratedManager.getWorktreePath(project.name, 'migrate-me');
+
+    // Before repair, git inside the moved worktree fails because `.git` still points to the old path
+    const beforeRepair = await runGit(migratedWorktreePath, ['status'], { allowFailure: true });
+    expect(beforeRepair.exitCode).not.toBe(0);
+
+    // Running `repairProjectWorktrees` heals bidirectional `.git` pointers automatically
+    const repairResult = await migratedManager.repairProjectWorktrees(migratedProject);
+    expect(repairResult.repaired).toBe(true);
+    expect(repairResult.repoPath).toBe(migratedRepo);
+    expect(repairResult.repairedWorktreePaths).toEqual([migratedWorktreePath]);
+
+    // `git status` and new commits inside the migrated worktree now succeed immediately!
+    const afterRepairStatus = await runGit(migratedWorktreePath, ['status', '--porcelain']);
+    expect(afterRepairStatus.stdout.trim()).toBe('');
+
+    await fs.writeFile(
+      path.join(migratedWorktreePath, 'src', 'after-move.ts'),
+      'export const healed = true;\n',
+      'utf8',
+    );
+    await runGit(migratedWorktreePath, ['add', 'src/after-move.ts']);
+    await runGit(migratedWorktreePath, ['commit', '-m', 'Commit after git worktree repair']);
+    expect(await getRefSha(migratedRepo, 'refs/heads/specovo/migrate-me')).toBe(
+      await getRefSha(migratedWorktreePath, 'HEAD'),
+    );
   });
 
-  it('provisions Code worktrees off arbitrary --base refs (non-default branch, tag, or commit SHA) while primary checkout stays on another branch', async () => {
-    const initialSha = (await getRefSha(targetRepoPath, 'HEAD'))!;
-    await runGit(targetRepoPath, ['tag', 'v1.0.0']);
-    await runGit(targetRepoPath, ['checkout', '-b', 'release-v2']);
-    await fs.writeFile(path.join(targetRepoPath, 'src', 'index.ts'), 'export const version = 2;\n', 'utf8');
-    await runGit(targetRepoPath, ['commit', '-am', 'Bump version to 2 on release-v2']);
-    const releaseSha = (await getRefSha(targetRepoPath, 'HEAD'))!;
-    // Primary checkout switches back to `develop`
-    await runGit(targetRepoPath, ['checkout', 'develop']);
-
-    // 1. Branch-based `--base release-v2`
-    const branchCodeWt = await manager.provisionCodeWorktree({
-      project,
-      task: {
-        slug: 'hotfix-v2',
-        project: project.name,
-        stage: 'coding',
-        codeBaseRef: 'release-v2',
-        approvalState: { gate1: { status: 'approved', approvedBy: 'ou_maint_alice' } },
-      },
-    });
-    expect(branchCodeWt.baseRef).toBe('release-v2');
-    expect(branchCodeWt.baseCommitSha).toBe(releaseSha);
-    expect(branchCodeWt.targetBranch).toBe('release-v2');
-    expect(await fs.readFile(path.join(branchCodeWt.worktreePath, 'src', 'index.ts'), 'utf8')).toContain('version = 2');
-    expect(await getSymbolicHeadBranch(targetRepoPath)).toBe('develop');
-
-    // 2. Commit-SHA / Tag-based `--base <sha>` (detached -> targetBranch omitted)
-    const shaCodeWt = await manager.provisionCodeWorktree({
-      project,
-      task: {
-        slug: 'patch-old-commit',
-        project: project.name,
-        stage: 'coding',
-        codeBaseRef: initialSha,
-        approvalState: { gate1: { status: 'approved', approvedBy: 'ou_maint_bob' } },
-      },
-    });
-    expect(shaCodeWt.baseRef).toBe(initialSha);
-    expect(shaCodeWt.baseCommitSha).toBe(initialSha);
-    expect(shaCodeWt.targetBranch).toBeUndefined();
-    expect(await fs.readFile(path.join(shaCodeWt.worktreePath, 'src', 'index.ts'), 'utf8')).toContain('version = 1');
-
-    // 3. Invalid `--base` ref fails cleanly
-    await expect(
-      manager.provisionCodeWorktree({
-        project,
-        task: {
-          slug: 'bad-base',
-          project: project.name,
-          stage: 'coding',
-          codeBaseRef: 'nonexistent-ref-xyz',
-          approvalState: { gate1: { status: 'approved', approvedBy: 'ou_maint_bob' } },
-        },
-      }),
-    ).rejects.toThrow(WorktreeError);
-  });
-
-  it('performs whole-worktree teardown on [ Abandon & Close ] without leaving partial commits on Target Code Repo', async () => {
+  it('tears down flattened worktree cleanly on [ Abandon & Close ] (and preserves branch when preserveBranch is true)', async () => {
     const baseHeadBefore = await getRefSha(targetRepoPath, 'refs/heads/develop');
-    await manager.provisionSpecWorktree({ project, slug: 'export-csv' });
+    const wt = await manager.provisionWorktree({ project, slug: 'export-csv' });
 
-    const codingTask: ExecutionChangeState = {
-      slug: 'export-csv',
-      project: project.name,
-      stage: 'coding',
-      approvalState: {
-        gate1: { status: 'approved', approvedBy: 'ou_maint_bob' },
-      },
-    };
-    const codeWt = await manager.provisionCodeWorktree({ project, task: codingTask });
+    await fs.writeFile(path.join(wt.worktreePath, 'src', 'csv.ts'), 'export const csv = 1;\n', 'utf8');
+    await runGit(wt.worktreePath, ['add', '.']);
+    await runGit(wt.worktreePath, ['commit', '-m', 'Partial work']);
+    await fs.writeFile(path.join(wt.worktreePath, 'src', 'wip.ts'), 'dirty', 'utf8');
+    await fs.writeFile(path.join(wt.artifactsPath, 'capture.png'), 'keep-me', 'utf8');
 
-    // Simulate Coder completing 2 of 5 tasks with real commits + dirty work-in-progress file
-    await fs.writeFile(path.join(codeWt.worktreePath, 'src', 'csv1.ts'), 'export const step1 = true;\n', 'utf8');
-    await runGit(codeWt.worktreePath, ['add', '.']);
-    await runGit(codeWt.worktreePath, ['commit', '-m', 'Task 1/5 complete']);
+    const teardown = await manager.teardownWorktree({ project, slug: 'export-csv' });
+    expect(teardown.removedWorktree).toBe(true);
+    expect(teardown.deletedBranch).toBe(true);
 
-    await fs.writeFile(path.join(codeWt.worktreePath, 'src', 'csv2.ts'), 'export const step2 = true;\n', 'utf8');
-    await runGit(codeWt.worktreePath, ['add', '.']);
-    await runGit(codeWt.worktreePath, ['commit', '-m', 'Task 2/5 complete']);
-
-    await fs.writeFile(path.join(codeWt.worktreePath, 'src', 'wip3.ts'), 'partial code', 'utf8');
-
-    // Requester triggers `[ Abandon & Close ]` -> whole Code worktree + Spec worktree torn down cleanly
-    await manager.teardownTaskWorktrees({ project, slug: 'export-csv' });
-
-    // Code worktree directory and `specovo/code/export-csv` branch are completely gone
-    await expect(fs.access(codeWt.worktreePath)).rejects.toThrow();
-    expect(await getRefSha(targetRepoPath, 'refs/heads/specovo/code/export-csv')).toBeNull();
-
-    // Primary Target Code Repo and `develop` remain untouched with zero partial commits
+    await expect(fs.access(wt.worktreePath)).rejects.toThrow();
+    expect(await getRefSha(targetRepoPath, 'refs/heads/specovo/export-csv')).toBeNull();
     expect(await getRefSha(targetRepoPath, 'refs/heads/develop')).toBe(baseHeadBefore);
-    const status = await runGit(targetRepoPath, ['status', '--porcelain']);
-    expect(status.stdout.trim()).toBe('');
+    // Sibling artifacts survive teardown cleanly
+    expect(await fs.readFile(path.join(wt.artifactsPath, 'capture.png'), 'utf8')).toBe('keep-me');
+
+    // Detached-ref workflow teardown with `preserveBranch: true` keeps `specovo/<slug>` branch
+    const detachedWt = await manager.provisionWorktree({
+      project,
+      slug: 'detached-keep',
+      baseRef: baseHeadBefore!,
+    });
+    await manager.teardownWorktree({
+      project,
+      slug: 'detached-keep',
+      preserveBranch: true,
+    });
+    await expect(fs.access(detachedWt.worktreePath)).rejects.toThrow();
+    expect(await getRefSha(targetRepoPath, 'refs/heads/specovo/detached-keep')).toBe(baseHeadBefore);
   });
 
-  it('rejects traversal slugs, overlapping repo/home boundaries, and dirty Spec Repo checkouts while permitting flexible Target Code Repo branches', async () => {
+  it('rejects traversal slugs and target repositories nested inside SPECOVO_HOME', async () => {
     await expect(
-      manager.provisionSpecWorktree({ project, slug: '../escape' }),
+      manager.provisionWorktree({ project, slug: '../escape' }),
     ).rejects.toThrow(ExecutionSecurityError);
     await expect(
-      manager.provisionSpecWorktree({ project, slug: '--upload-pack=evil' }),
+      manager.provisionWorktree({ project, slug: '--upload-pack=evil' }),
     ).rejects.toThrow(ExecutionSecurityError);
-
-    // Reject Target Code Repo inside SPECOVO_HOME
     await expect(
-      manager.ensureSpecRepo({
-        ...project,
-        repoPath: path.join(specovoHome, 'nested-target'),
+      manager.provisionWorktree({
+        project: {
+          ...project,
+          repoPath: path.join(specovoHome, 'nested-target'),
+        },
+        slug: 'bad-nesting',
       }),
     ).rejects.toThrow(PathSecurityError);
-
-    // Target Code Repo on another branch (`feature-x`) does NOT block Spec worktree provisioning!
-    await runGit(targetRepoPath, ['checkout', '-b', 'feature-x']);
-    const flexibleSpec = await manager.provisionSpecWorktree({ project, slug: 'branch-check' });
-    expect(flexibleSpec.baseBranch).toBe('main');
-
-    // Dirty Spec Repo primary checkout IS still rejected
-    const specRepoPath = manager.getSpecRepoPath(project.name);
-    await fs.writeFile(path.join(specRepoPath, 'OVERVIEW.md'), 'dirty', 'utf8');
-    await expect(
-      manager.provisionSpecWorktree({ project, slug: 'dirty-spec-check' }),
-    ).rejects.toThrow(WorktreeError);
   });
 });

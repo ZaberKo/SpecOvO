@@ -4,6 +4,7 @@ import path from 'node:path';
 import { PathSecurityError } from './errors.js';
 
 export const SAFE_IDENTIFIER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+export const SAFE_DURABLE_KEY_PATTERN = /^[a-zA-Z0-9._-]{1,255}$/;
 export const DEFAULT_REPOS_DIR_NAME = 'specovo-repos';
 
 function expandLeadingTilde(inputPath: string, homeDir: string): string {
@@ -78,6 +79,26 @@ export function assertSafeIdentifier(value: string, label: string): string {
   ) {
     throw new PathSecurityError(
       `Invalid ${label} "${String(value)}": must match ${SAFE_IDENTIFIER_PATTERN.source} without traversal segments`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validates a single durable session directory key (e.g. `base64url(openId)` or
+ * `base64url(chatId:threadId)` or a safe identifier) against path traversal.
+ */
+export function assertSafeDurableKey(value: string, label: string): string {
+  if (
+    typeof value !== 'string' ||
+    !SAFE_DURABLE_KEY_PATTERN.test(value) ||
+    value === '.' ||
+    value === '..' ||
+    value.includes('..') ||
+    path.basename(value) !== value
+  ) {
+    throw new PathSecurityError(
+      `Invalid ${label} "${String(value)}": must be a safe single path segment without traversal`,
     );
   }
   return value;
@@ -162,18 +183,25 @@ export interface SpecovoPaths {
   readonly workflowSkillsDir: string;
   readonly subagentSkillsDir: string;
   readonly developmentSkillsDir: string;
+  readonly globalDurableDir: string;
   readonly projectsDir: string;
+  dmDurableDir(openIdBase64OrSafe: string): string;
+  unboundDurableDir(key: string): string;
   projectDir(project: string): string;
   projectConfigPath(project: string): string;
   projectOverrideConfigPath(project: string): string;
   projectMemoryPath(project: string): string;
   stateDir(project: string): string;
   workflowStatePath(projectId: string, slug: string): string;
-  specRepoDir(projectId: string): string;
   worktreesDir(projectId: string): string;
+  worktreeDir(projectId: string, slug: string): string;
+  /** Alias of `worktreeDir` kept for downstream callers during Phase-4 migration. */
   taskWorktreeRootDir(projectId: string, slug: string): string;
-  specWorktreeDir(projectId: string, slug: string): string;
+  /** @deprecated Alias of `worktreeDir` kept temporarily for downstream callers during Phase-4 migration. */
   codeWorktreeDir(projectId: string, slug: string): string;
+  artifactsRootDir(projectId: string): string;
+  workflowArtifactsDir(projectId: string, slug: string): string;
+  /** Alias of `workflowArtifactsDir` returning `projects/<project>/artifacts/<slug>`. */
   taskArtifactsDir(projectId: string, slug: string): string;
   taskRuntimeDir(projectId: string, slug: string): string;
   durableDir(projectId: string): string;
@@ -195,8 +223,30 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     skillsDir,
     path.join(skillsDir, 'development'),
   );
+  const globalDurableDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'durable'));
+  const dmDurableRootDir = assertPathWithinBoundary(
+    globalDurableDir,
+    path.join(globalDurableDir, 'dm'),
+  );
+  const unboundDurableRootDir = assertPathWithinBoundary(
+    globalDurableDir,
+    path.join(globalDurableDir, 'unbound'),
+  );
   const projectsDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'projects'));
   const larkHomeDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'lark-home'));
+
+  const dmDurableDir = (openIdBase64OrSafe: string): string => {
+    const safeKey = assertSafeDurableKey(openIdBase64OrSafe, 'dmDurableKey');
+    return assertPathWithinBoundary(dmDurableRootDir, path.join(dmDurableRootDir, safeKey));
+  };
+
+  const unboundDurableDir = (key: string): string => {
+    const safeKey = assertSafeDurableKey(key, 'unboundDurableKey');
+    return assertPathWithinBoundary(
+      unboundDurableRootDir,
+      path.join(unboundDurableRootDir, safeKey),
+    );
+  };
 
   const projectDir = (projectId: string): string => {
     const safeId = assertSafeIdentifier(projectId, 'projectId');
@@ -211,11 +261,23 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     return assertPathWithinBoundary(homeDir, path.join(projectDir(projectId), 'worktrees'));
   };
 
-  const taskWorktreeRootDir = (projectId: string, slug: string): string => {
+  const worktreeDir = (projectId: string, slug: string): string => {
     const safeSlug = assertSafeIdentifier(slug, 'slug');
     return assertPathWithinBoundary(
       worktreesDir(projectId),
       path.join(worktreesDir(projectId), safeSlug),
+    );
+  };
+
+  const artifactsRootDir = (projectId: string): string => {
+    return assertPathWithinBoundary(homeDir, path.join(projectDir(projectId), 'artifacts'));
+  };
+
+  const workflowArtifactsDir = (projectId: string, slug: string): string => {
+    const safeSlug = assertSafeIdentifier(slug, 'slug');
+    return assertPathWithinBoundary(
+      artifactsRootDir(projectId),
+      path.join(artifactsRootDir(projectId), safeSlug),
     );
   };
 
@@ -247,7 +309,10 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     workflowSkillsDir,
     subagentSkillsDir,
     developmentSkillsDir,
+    globalDurableDir,
     projectsDir,
+    dmDurableDir,
+    unboundDurableDir,
     projectDir,
     projectConfigPath(projectId: string): string {
       return assertPathWithinBoundary(
@@ -275,36 +340,17 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
         path.join(stateDir(projectId), `${safeSlug}.jsonc`),
       );
     },
-    specRepoDir(projectId: string): string {
-      return assertPathWithinBoundary(
-        homeDir,
-        path.join(projectDir(projectId), 'spec'),
-      );
-    },
     worktreesDir,
-    taskWorktreeRootDir,
-    specWorktreeDir(projectId: string, slug: string): string {
-      return assertPathWithinBoundary(
-        homeDir,
-        path.join(taskWorktreeRootDir(projectId, slug), 'spec'),
-      );
-    },
-    codeWorktreeDir(projectId: string, slug: string): string {
-      return assertPathWithinBoundary(
-        homeDir,
-        path.join(taskWorktreeRootDir(projectId, slug), 'code'),
-      );
-    },
-    taskArtifactsDir(projectId: string, slug: string): string {
-      return assertPathWithinBoundary(
-        homeDir,
-        path.join(taskWorktreeRootDir(projectId, slug), 'artifacts'),
-      );
-    },
+    worktreeDir,
+    taskWorktreeRootDir: worktreeDir,
+    codeWorktreeDir: worktreeDir,
+    artifactsRootDir,
+    workflowArtifactsDir,
+    taskArtifactsDir: workflowArtifactsDir,
     taskRuntimeDir(projectId: string, slug: string): string {
       return assertPathWithinBoundary(
         homeDir,
-        path.join(taskWorktreeRootDir(projectId, slug), '.runtime'),
+        path.join(workflowArtifactsDir(projectId, slug), '.runtime'),
       );
     },
     durableDir(projectId: string): string {

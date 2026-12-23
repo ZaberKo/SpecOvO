@@ -9,31 +9,28 @@ import {
 } from '../storage/index.js';
 import { resolveVerifiedGate1Approver } from './auth-guard.js';
 import {
-  assertPrimaryCheckoutPinned,
   branchExists,
-  ensureLooseBranchRef,
   getRefSha,
   getSymbolicHeadBranch,
   hasAnyCommits,
   isGitRepository,
   runGit,
 } from './git.js';
-import {
-  assertWithinBoundary,
-  validateSafeIdentifier,
-} from './security.js';
+import { assertWithinBoundary, validateSafeIdentifier } from './security.js';
 import {
   type CapabilityOverlapNotice,
   type CodeWorktreeProvisionResult,
-  type ExecutionProjectConfig,
   type ExecutionChangeState,
+  type ExecutionProjectConfig,
   type SpecWorktreeProvisionResult,
   WorktreeError,
+  type WorktreeProvisionResult,
+  type WorktreeRepairResult,
 } from './types.js';
 
 /**
- * Single authoritative trunk branch of every standalone `Spec Repo` (`projects/<project>/spec/`),
- * mirrored 1:1 to Feishu Cloud Docs.
+ * @deprecated Standalone `Spec Repo` is retired in favor of native in-repo `<repo>/spec/`.
+ * Retained temporarily for Phase-4 callers.
  */
 export const SPEC_REPO_BRANCH = 'main';
 
@@ -57,7 +54,7 @@ export async function resolveCodeBaseRef(
   if (!(await isGitRepository(resolvedRepo))) {
     throw new WorktreeError(
       'WORKTREE_ERROR',
-      `Target Code Repo "${resolvedRepo}" is not an initialized Git repository.`,
+      `Target repository "${resolvedRepo}" is not an initialized Git repository.`,
     );
   }
 
@@ -117,7 +114,7 @@ export async function resolveCodeBaseRef(
       );
     }
 
-    // 1. Local branch (`refs/heads/<ref>`) -> mergeable branch target!
+    // 1. Local branch (`refs/heads/<ref>`) -> mergeable branch target.
     const localBranchSha = await getRefSha(resolvedRepo, `refs/heads/${trimmed}`);
     if (localBranchSha) {
       return {
@@ -128,7 +125,7 @@ export async function resolveCodeBaseRef(
       };
     }
 
-    // 2. Arbitrary commit-ish (tag, commit SHA, `origin/<branch>`, `HEAD~1`, etc.) -> detached base!
+    // 2. Arbitrary commit-ish (tag, commit SHA, `origin/<branch>`, `HEAD~1`, etc.) -> detached base.
     const directSha = await getRefSha(resolvedRepo, trimmed);
     if (directSha) {
       return {
@@ -218,15 +215,24 @@ export const INITIAL_CONSTITUTION_SKELETON = `# Project Constitution
 `;
 
 /**
- * Resolves the canonical `spec/` directory inside a `Spec Repo` (`projects/<id>/spec/`) or
- * `Spec worktree` (`projects/<id>/worktrees/<slug>/spec/`), defaulting to the flattened root
- * layout (`{OVERVIEW.md, CONSTITUTION.md, specs/, changes/}` directly at repository root) while
- * still recognizing legacy nested `<repo>/spec/...` fixtures if explicitly passed.
+ * Resolves the canonical `spec/` directory inside a target repository or flattened workflow
+ * worktree (`<worktree>/spec/{OVERVIEW.md, CONSTITUTION.md, specs/, changes/}`), falling back
+ * to the passed directory itself if root-level spec markers already exist there.
  */
 export async function resolveSpecTreeRoot(
   repoOrWorktreePath: string,
 ): Promise<{ specRootPath: string; relPrefix: string }> {
   const resolvedRoot = path.resolve(repoOrWorktreePath);
+  const nestedSpecDir = path.join(resolvedRoot, 'spec');
+
+  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
+    try {
+      await fs.access(path.join(nestedSpecDir, marker));
+      return { specRootPath: nestedSpecDir, relPrefix: 'spec' };
+    } catch {
+      // Check next nested marker.
+    }
+  }
 
   for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
     try {
@@ -237,17 +243,7 @@ export async function resolveSpecTreeRoot(
     }
   }
 
-  const nestedSpecDir = path.join(resolvedRoot, 'spec');
-  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
-    try {
-      await fs.access(path.join(nestedSpecDir, marker));
-      return { specRootPath: nestedSpecDir, relPrefix: 'spec' };
-    } catch {
-      // Check next nested marker.
-    }
-  }
-
-  return { specRootPath: resolvedRoot, relPrefix: '' };
+  return { specRootPath: nestedSpecDir, relPrefix: 'spec' };
 }
 
 /**
@@ -259,14 +255,11 @@ export function normalizeCapabilityPath(rawEntry: string): string | null {
   if (!cleaned) {
     return null;
   }
-  // Strip markdown list marker if present
   cleaned = cleaned.replace(/^[-*+]\s+/, '').trim();
-  // Extract leading backticked path if formatted like `- \`auth/login.md\` (new)`
   const backtickMatch = /^`([^`]+)`/.exec(cleaned);
   if (backtickMatch?.[1]) {
     cleaned = backtickMatch[1].trim();
   } else {
-    // Strip trailing parenthetical annotations like `(new)`, `(modified)`, `(retired)`
     cleaned = cleaned.replace(/\s*\((?:new|modified|retired|added|removed)\)\s*$/i, '').trim();
   }
 
@@ -341,11 +334,11 @@ async function listMarkdownFilesRecursive(dirPath: string, relativeBase = ''): P
   return results;
 }
 
-async function collectChangeCapabilitiesFromSpecWorktree(
-  specWorktreePath: string,
+async function collectChangeCapabilitiesFromWorktree(
+  worktreePath: string,
   preferredSlug?: string,
 ): Promise<Set<string>> {
-  const { specRootPath } = await resolveSpecTreeRoot(specWorktreePath);
+  const { specRootPath } = await resolveSpecTreeRoot(worktreePath);
   const changesDir = path.join(specRootPath, 'changes');
   const collected = new Set<string>();
 
@@ -363,7 +356,6 @@ async function collectChangeCapabilitiesFromSpecWorktree(
     }
   }
 
-  // If preferredSlug folder doesn't exist yet, also check any active non-archive change directory in this worktree.
   if (preferredSlug) {
     try {
       await fs.access(path.join(changesDir, preferredSlug));
@@ -388,7 +380,7 @@ async function collectChangeCapabilitiesFromSpecWorktree(
         collected.add(cap);
       }
     } catch {
-      // proposal.md may not be drafted yet during early spec-grill intake.
+      // proposal.md may not exist yet during early intake.
     }
 
     const deltaSpecsDir = path.join(changeDir, 'specs');
@@ -404,23 +396,26 @@ async function collectChangeCapabilitiesFromSpecWorktree(
   return collected;
 }
 
-export interface DualWorktreeManagerOptions {
+export interface SingleWorktreeManagerOptions {
   specovoHome?: string;
   store?: SpecovoStore;
 }
 
+/** @deprecated Alias of `SingleWorktreeManagerOptions` for Phase-4 callers. */
+export type DualWorktreeManagerOptions = SingleWorktreeManagerOptions;
+
 /**
- * Manages standalone flattened `Spec Repo` (`projects/<project>/spec/` on single-trunk `main`)
- * and external `Target Code Repo` worktrees, supporting flexible per-workflow `--base <ref>`
- * resolution (branch, tag, or commit SHA), sibling `Affected Capabilities` overlap detection
- * at intake, Maintainer-gated `Code worktree` creation, and whole-worktree transactional rollback.
+ * Manages single-repository flattened Git worktrees directly at
+ * `projects/<project>/worktrees/<slug>/` on branch `specovo/<slug>` (carrying both
+ * `<worktree>/spec/` and project code together), sibling `projects/<project>/artifacts/<slug>/`,
+ * sibling `Affected Capabilities` overlap detection, and startup `git worktree repair`.
  */
-export class DualWorktreeManager {
+export class SingleWorktreeManager {
   public readonly specovoHome: string;
   public readonly paths: SpecovoPaths;
   public readonly store: SpecovoStore;
 
-  public constructor(options?: DualWorktreeManagerOptions) {
+  public constructor(options?: SingleWorktreeManagerOptions) {
     this.specovoHome = options?.store
       ? options.store.homeDir
       : resolveSpecovoHome(options?.specovoHome);
@@ -433,38 +428,45 @@ export class DualWorktreeManager {
     return this.paths.projectDir(projectId);
   }
 
-  public getSpecRepoPath(projectId: string): string {
-    validateSafeIdentifier(projectId, 'projectId');
-    return this.paths.specRepoDir(projectId);
-  }
-
   public getProjectWorktreesDir(projectId: string): string {
     validateSafeIdentifier(projectId, 'projectId');
     return this.paths.worktreesDir(projectId);
   }
 
+  public getWorktreePath(projectId: string, slug: string): string {
+    validateSafeIdentifier(projectId, 'projectId');
+    validateSafeIdentifier(slug, 'slug');
+    return this.paths.worktreeDir(projectId, slug);
+  }
+
+  public getArtifactsPath(projectId: string, slug: string): string {
+    validateSafeIdentifier(projectId, 'projectId');
+    validateSafeIdentifier(slug, 'slug');
+    return this.paths.workflowArtifactsDir(projectId, slug);
+  }
+
+  public getBranchName(slug: string): string {
+    validateSafeIdentifier(slug, 'slug');
+    return `specovo/${slug}`;
+  }
+
+  /** Alias of `getWorktreePath` kept for downstream callers during Phase-4 migration. */
   public getTaskWorktreeRoot(projectId: string, slug: string): string {
-    validateSafeIdentifier(projectId, 'projectId');
-    validateSafeIdentifier(slug, 'slug');
-    return this.paths.taskWorktreeRootDir(projectId, slug);
+    return this.getWorktreePath(projectId, slug);
   }
 
-  public getSpecWorktreePath(projectId: string, slug: string): string {
-    validateSafeIdentifier(projectId, 'projectId');
-    validateSafeIdentifier(slug, 'slug');
-    return this.paths.specWorktreeDir(projectId, slug);
-  }
-
+  /** @deprecated Alias of `getWorktreePath` for Phase-4 callers. */
   public getCodeWorktreePath(projectId: string, slug: string): string {
-    validateSafeIdentifier(projectId, 'projectId');
-    validateSafeIdentifier(slug, 'slug');
-    return this.paths.codeWorktreeDir(projectId, slug);
+    return this.getWorktreePath(projectId, slug);
+  }
+
+  /** @deprecated Alias of `getWorktreePath` for Phase-4 callers. */
+  public getSpecWorktreePath(projectId: string, slug: string): string {
+    return this.getWorktreePath(projectId, slug);
   }
 
   public getTaskArtifactsPath(projectId: string, slug: string): string {
-    validateSafeIdentifier(projectId, 'projectId');
-    validateSafeIdentifier(slug, 'slug');
-    return this.paths.taskArtifactsDir(projectId, slug);
+    return this.getArtifactsPath(projectId, slug);
   }
 
   public getTaskRuntimePath(projectId: string, slug: string): string {
@@ -473,67 +475,18 @@ export class DualWorktreeManager {
     return this.paths.taskRuntimeDir(projectId, slug);
   }
 
-  public getSpecBranchName(slug: string): string {
-    validateSafeIdentifier(slug, 'slug');
-    return `specovo/spec/${slug}`;
-  }
-
+  /** @deprecated Alias of `getBranchName` for Phase-4 callers. */
   public getCodeBranchName(slug: string): string {
-    validateSafeIdentifier(slug, 'slug');
-    return `specovo/code/${slug}`;
+    return this.getBranchName(slug);
+  }
+
+  /** @deprecated Alias of `getBranchName` for Phase-4 callers. */
+  public getSpecBranchName(slug: string): string {
+    return this.getBranchName(slug);
   }
 
   /**
-   * Initializes the flattened standalone `Spec Repo` under `projects/<project>/spec/` if not yet created,
-   * holding `OVERVIEW.md`, `CONSTITUTION.md`, `specs/`, and `changes/archive/` directly at root and
-   * pinning its single-trunk primary working tree on `main` (1:1 mirrored to Feishu Cloud Docs).
-   */
-  public async ensureSpecRepo(project: ExecutionProjectConfig): Promise<string> {
-    validateSafeIdentifier(project.name, 'project.name');
-    assertTargetRepoIsolated(this.specovoHome, project.repoPath);
-    const specRepoPath = this.getSpecRepoPath(project.name);
-
-    await fs.mkdir(specRepoPath, { recursive: true });
-
-    const alreadyGit = await isGitRepository(specRepoPath);
-    if (!alreadyGit) {
-      await runGit(specRepoPath, ['init', `--initial-branch=${SPEC_REPO_BRANCH}`]);
-    }
-
-    const hasCommits = await hasAnyCommits(specRepoPath);
-    if (!hasCommits) {
-      await runGit(specRepoPath, ['symbolic-ref', 'HEAD', `refs/heads/${SPEC_REPO_BRANCH}`]);
-      await fs.mkdir(path.join(specRepoPath, 'specs'), { recursive: true });
-      await fs.mkdir(path.join(specRepoPath, 'changes', 'archive'), { recursive: true });
-
-      const overviewPath = path.join(specRepoPath, 'OVERVIEW.md');
-      const constitutionPath = path.join(specRepoPath, 'CONSTITUTION.md');
-      try {
-        await fs.access(overviewPath);
-      } catch {
-        await fs.writeFile(overviewPath, INITIAL_OVERVIEW_SKELETON, 'utf8');
-      }
-      try {
-        await fs.access(constitutionPath);
-      } catch {
-        await fs.writeFile(constitutionPath, INITIAL_CONSTITUTION_SKELETON, 'utf8');
-      }
-
-      await runGit(specRepoPath, ['add', 'OVERVIEW.md', 'CONSTITUTION.md']);
-      await runGit(specRepoPath, [
-        'commit',
-        '-m',
-        `Initialize Spec Repo skeleton on ${SPEC_REPO_BRANCH}`,
-      ]);
-    }
-
-    await assertPrimaryCheckoutPinned(specRepoPath, SPEC_REPO_BRANCH, 'Spec Repo');
-    return specRepoPath;
-  }
-
-  /**
-   * Returns true if `repoPath` has zero commits or zero tracked source files
-   * (used during Maintainer first-time `@Bot` onboarding to distinguish empty vs. legacy repos).
+   * Returns true if `repoPath` has zero commits or zero tracked source files.
    */
   public async isTargetRepoEmpty(repoPath: string): Promise<boolean> {
     const resolved = path.resolve(repoPath);
@@ -548,21 +501,8 @@ export class DualWorktreeManager {
   }
 
   /**
-   * Verifies that `Spec Repo` keeps its primary checkout pinned cleanly on `main`.
-   * (`Target Code Repo` is intentionally flexible and not locked to a static branch.)
-   */
-  public async verifyPrimaryCheckoutsPinned(
-    project: ExecutionProjectConfig,
-  ): Promise<void> {
-    const specRepoPath = this.getSpecRepoPath(project.name);
-    if (await isGitRepository(specRepoPath)) {
-      await assertPrimaryCheckoutPinned(specRepoPath, SPEC_REPO_BRANCH, 'Spec Repo');
-    }
-  }
-
-  /**
-   * Scans active sibling `Spec` worktrees under `projects/<project>/worktrees/<sibling>/spec` to detect
-   * overlapping `Affected Capabilities` without blocking parallel workflow execution.
+   * Scans active sibling worktrees under `projects/<project>/worktrees/*` for overlapping
+   * `Affected Capabilities` in `<worktree>/spec/changes/*` without blocking parallel work.
    */
   public async scanSiblingCapabilityOverlaps(
     project: ExecutionProjectConfig,
@@ -582,15 +522,15 @@ export class DualWorktreeManager {
       }
     }
 
-    const ownSpecWorktreePath = this.getSpecWorktreePath(project.name, slug);
+    const ownWorktreePath = this.getWorktreePath(project.name, slug);
     try {
-      await fs.access(ownSpecWorktreePath);
-      const diskCaps = await collectChangeCapabilitiesFromSpecWorktree(ownSpecWorktreePath, slug);
+      await fs.access(ownWorktreePath);
+      const diskCaps = await collectChangeCapabilitiesFromWorktree(ownWorktreePath, slug);
       for (const cap of diskCaps) {
         targetCapabilities.add(cap);
       }
     } catch {
-      // Worktree may not have change files on disk yet when called right at intake.
+      // Worktree may not have change files on disk yet during early intake.
     }
 
     if (targetCapabilities.size === 0) {
@@ -611,18 +551,10 @@ export class DualWorktreeManager {
         continue;
       }
       const siblingSlug = entry.name;
-      const siblingSpecPath = path.join(worktreesDir, siblingSlug, 'spec');
-      try {
-        const stat = await fs.stat(siblingSpecPath);
-        if (!stat.isDirectory()) {
-          continue;
-        }
-      } catch {
-        continue;
-      }
+      const siblingWorktreePath = path.join(worktreesDir, siblingSlug);
 
-      const siblingCaps = await collectChangeCapabilitiesFromSpecWorktree(
-        siblingSpecPath,
+      const siblingCaps = await collectChangeCapabilitiesFromWorktree(
+        siblingWorktreePath,
         siblingSlug,
       );
       const overlapping = [...targetCapabilities]
@@ -633,7 +565,7 @@ export class DualWorktreeManager {
         notices.push({
           siblingSlug,
           overlappingCapabilities: overlapping,
-          siblingWorktreePath: siblingSpecPath,
+          siblingWorktreePath,
         });
       }
     }
@@ -642,113 +574,52 @@ export class DualWorktreeManager {
   }
 
   /**
-   * Provisions an isolated `Spec worktree` (`projects/<project>/worktrees/<slug>/spec`) on branch
-   * `specovo/spec/<slug>` off `Spec Repo` `main` at thread intake and scans sibling active
-   * worktrees for `Affected Capabilities` overlaps.
+   * Provisions one flattened Git worktree directly at `projects/<project>/worktrees/<slug>/`
+   * on branch `specovo/<slug>` starting from `baseRef` (branch, tag, or commit SHA; defaulting
+   * to `HEAD` and auto-initializing an empty commit on unborn repos), creates sibling
+   * `projects/<project>/artifacts/<slug>/` outside Git, and scans sibling worktrees for
+   * overlapping `Affected Capabilities`.
    */
-  public async provisionSpecWorktree(options: {
+  public async provisionWorktree(options: {
     project: ExecutionProjectConfig;
     slug: string;
+    baseRef?: string;
     plannedCapabilities?: readonly string[];
-  }): Promise<SpecWorktreeProvisionResult> {
-    const { project, slug, plannedCapabilities } = options;
+  }): Promise<WorktreeProvisionResult> {
+    const { project, slug, baseRef, plannedCapabilities } = options;
     validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(slug, 'slug');
-
-    const specRepoPath = await this.ensureSpecRepo(project);
-
-    const worktreePath = this.getSpecWorktreePath(project.name, slug);
-    const branch = this.getSpecBranchName(slug);
-    const baseCommitSha = await getRefSha(specRepoPath, `refs/heads/${SPEC_REPO_BRANCH}`);
-    if (!baseCommitSha) {
-      throw new WorktreeError(
-        'WORKTREE_ERROR',
-        `Spec Repo trunk branch "${SPEC_REPO_BRANCH}" has no commit in "${specRepoPath}".`,
-      );
-    }
-
-    await runGit(specRepoPath, ['worktree', 'prune']);
-    await fs.mkdir(path.dirname(worktreePath), { recursive: true });
-
-    const worktreeAlreadyExists = await isGitRepository(worktreePath);
-    if (!worktreeAlreadyExists) {
-      const hasBranch = await branchExists(specRepoPath, branch);
-      if (hasBranch) {
-        await runGit(specRepoPath, ['worktree', 'add', worktreePath, branch]);
-      } else {
-        await runGit(specRepoPath, [
-          'worktree',
-          'add',
-          '-b',
-          branch,
-          worktreePath,
-          SPEC_REPO_BRANCH,
-        ]);
-      }
-    }
-
-    await ensureLooseBranchRef(specRepoPath, path.join(specRepoPath, '.git'), branch);
-    await assertPrimaryCheckoutPinned(specRepoPath, SPEC_REPO_BRANCH, 'Spec Repo');
-
-    const overlaps = await this.scanSiblingCapabilityOverlaps(project, slug, plannedCapabilities);
-
-    return {
-      slug,
-      branch,
-      worktreePath,
-      specRepoPath,
-      baseBranch: SPEC_REPO_BRANCH,
-      baseCommitSha,
-      overlaps,
-    };
-  }
-
-  /**
-   * Provisions an isolated `Code worktree` (`projects/<project>/worktrees/<slug>/code`) on branch
-   * `specovo/code/<slug>` starting from the workflow's `codeBaseRef` (branch, tag, or commit SHA;
-   * defaulting to current `Target Code Repo` `HEAD` when omitted) strictly after deterministic
-   * backend verification of a `Maintainer`'s Gate-1 approval.
-   */
-  public async provisionCodeWorktree(options: {
-    project: ExecutionProjectConfig;
-    task: ExecutionChangeState;
-    maintainerId?: string;
-  }): Promise<CodeWorktreeProvisionResult> {
-    const { project, task, maintainerId } = options;
-    validateSafeIdentifier(project.name, 'project.name');
-    validateSafeIdentifier(task.slug, 'task.slug');
-
-    // Deterministic backend Gate-1 Maintainer authorization check (refuses intake / unapproved plan_review).
-    const approvedBy = resolveVerifiedGate1Approver(project, task, maintainerId);
+    assertTargetRepoIsolated(this.specovoHome, project.repoPath);
 
     const targetRepoPath = path.resolve(project.repoPath);
     if (!(await isGitRepository(targetRepoPath))) {
       throw new WorktreeError(
         'WORKTREE_ERROR',
-        `Target Code Repo "${targetRepoPath}" is not an initialized Git repository.`,
+        `Target repository "${targetRepoPath}" is not an initialized Git repository.`,
       );
     }
 
-    const worktreePath = this.getCodeWorktreePath(project.name, task.slug);
+    const worktreePath = this.getWorktreePath(project.name, slug);
+    const artifactsPath = this.getArtifactsPath(project.name, slug);
     if (
       worktreePath === targetRepoPath ||
       worktreePath.startsWith(`${targetRepoPath}${path.sep}`)
     ) {
       throw new WorktreeError(
         'WORKTREE_ERROR',
-        `Code worktree "${worktreePath}" must reside under SPECOVO_HOME and never inside Target Code Repo.`,
+        `Worktree "${worktreePath}" must reside under SPECOVO_HOME and never inside target repository.`,
       );
     }
 
-    const resolvedBase = await resolveCodeBaseRef(targetRepoPath, task.codeBaseRef, {
+    const resolvedBase = await resolveCodeBaseRef(targetRepoPath, baseRef, {
       initializeEmptyRepo: true,
     });
-    const targetBranch = task.codeTargetBranch ?? resolvedBase.targetBranch;
 
     await runGit(targetRepoPath, ['worktree', 'prune']);
     await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+    await fs.mkdir(artifactsPath, { recursive: true });
 
-    const branch = this.getCodeBranchName(task.slug);
+    const branch = this.getBranchName(slug);
     const worktreeAlreadyExists = await isGitRepository(worktreePath);
     if (!worktreeAlreadyExists) {
       const hasBranch = await branchExists(targetRepoPath, branch);
@@ -766,41 +637,126 @@ export class DualWorktreeManager {
       }
     }
 
-    await ensureLooseBranchRef(targetRepoPath, path.join(targetRepoPath, '.git'), branch);
+    const overlaps = await this.scanSiblingCapabilityOverlaps(project, slug, plannedCapabilities);
 
     return {
-      slug: task.slug,
+      slug,
       branch,
       worktreePath,
+      artifactsPath,
       targetRepoPath,
       baseRef: resolvedBase.baseRef,
       baseCommitSha: resolvedBase.baseCommitSha,
-      ...(targetBranch ? { targetBranch } : {}),
-      approvedBy,
+      ...(resolvedBase.targetBranch ? { targetBranch: resolvedBase.targetBranch } : {}),
+      overlaps,
     };
   }
 
   /**
-   * Whole-worktree cleanup helper used during `[ Abandon & Close ]` workflow teardown:
-   * discards the workflow's `Code worktree` and `specovo/code/<slug>` branch as a single
-   * unit while leaving `Target Code Repo` untouched.
+   * Executes `git -C <repoPath> worktree repair <existingWorktreeDirs...>` across any
+   * existing `projects/<project>/worktrees/*` directories so bidirectional `.git` pointers
+   * self-heal automatically after migrating `SPECOVO_HOME` and `reposDir` to a new host or prefix.
    */
-  public async rollbackCodeWorktree(options: {
+  public async repairProjectWorktrees(
+    project: Pick<ExecutionProjectConfig, 'name' | 'repoPath'>,
+  ): Promise<WorktreeRepairResult> {
+    validateSafeIdentifier(project.name, 'project.name');
+    assertTargetRepoIsolated(this.specovoHome, project.repoPath);
+
+    const targetRepoPath = path.resolve(project.repoPath);
+    if (!(await isGitRepository(targetRepoPath))) {
+      return {
+        repoPath: targetRepoPath,
+        repairedWorktreePaths: [],
+        repaired: false,
+      };
+    }
+
+    const worktreesDir = this.getProjectWorktreesDir(project.name);
+    let entries;
+    try {
+      entries = await fs.readdir(worktreesDir, { withFileTypes: true });
+    } catch {
+      return {
+        repoPath: targetRepoPath,
+        repairedWorktreePaths: [],
+        repaired: false,
+      };
+    }
+
+    const existingWorktreeDirs: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) {
+        continue;
+      }
+      const candidate = assertWithinBoundary(
+        path.join(worktreesDir, entry.name),
+        worktreesDir,
+        'worktreeDir',
+      );
+      try {
+        await fs.access(path.join(candidate, '.git'));
+        existingWorktreeDirs.push(candidate);
+      } catch {
+        // Ignore non-worktree directories.
+      }
+    }
+
+    existingWorktreeDirs.sort();
+    if (existingWorktreeDirs.length === 0) {
+      return {
+        repoPath: targetRepoPath,
+        repairedWorktreePaths: [],
+        repaired: false,
+      };
+    }
+
+    await runGit(targetRepoPath, ['worktree', 'repair', ...existingWorktreeDirs]);
+    return {
+      repoPath: targetRepoPath,
+      repairedWorktreePaths: existingWorktreeDirs,
+      repaired: true,
+    };
+  }
+
+  /**
+   * Repairs worktree pointers for all provided projects (or all registered projects in `store`).
+   */
+  public async repairAllProjectWorktrees(
+    projects?: readonly Pick<ExecutionProjectConfig, 'name' | 'repoPath'>[],
+  ): Promise<WorktreeRepairResult[]> {
+    const list = projects ?? this.store.listProjects();
+    const results: WorktreeRepairResult[] = [];
+    for (const project of list) {
+      results.push(await this.repairProjectWorktrees(project));
+    }
+    return results;
+  }
+
+  /**
+   * Tears down `projects/<project>/worktrees/<slug>/` and optionally deletes branch
+   * `specovo/<slug>` (preserving the branch when `preserveBranch` is true, e.g. for
+   * completed detached-ref workflows), while leaving target repository branches untouched.
+   */
+  public async teardownWorktree(options: {
     project: ExecutionProjectConfig;
     slug: string;
+    deleteBranch?: boolean;
+    preserveBranch?: boolean;
   }): Promise<{ removedWorktree: boolean; deletedBranch: boolean }> {
     const { project, slug } = options;
+    const deleteBranch = (options.deleteBranch ?? true) && !options.preserveBranch;
     validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(slug, 'slug');
 
     const targetRepoPath = path.resolve(project.repoPath);
-    const codeWorktreePath = this.getCodeWorktreePath(project.name, slug);
-    const codeBranch = this.getCodeBranchName(slug);
+    const worktreePath = this.getWorktreePath(project.name, slug);
+    const branch = this.getBranchName(slug);
 
     assertWithinBoundary(
-      codeWorktreePath,
-      this.getTaskWorktreeRoot(project.name, slug),
-      'codeWorktreePath',
+      worktreePath,
+      this.getProjectWorktreesDir(project.name),
+      'worktreePath',
     );
 
     let removedWorktree = false;
@@ -809,7 +765,7 @@ export class DualWorktreeManager {
     if (await isGitRepository(targetRepoPath)) {
       const removeRes = await runGit(
         targetRepoPath,
-        ['worktree', 'remove', '--force', codeWorktreePath],
+        ['worktree', 'remove', '--force', worktreePath],
         { allowFailure: true },
       );
       if (removeRes.exitCode === 0) {
@@ -817,8 +773,8 @@ export class DualWorktreeManager {
       }
 
       try {
-        await fs.access(codeWorktreePath);
-        await fs.rm(codeWorktreePath, { recursive: true, force: true });
+        await fs.access(worktreePath);
+        await fs.rm(worktreePath, { recursive: true, force: true });
         removedWorktree = true;
       } catch {
         // Already removed by `git worktree remove --force`.
@@ -826,8 +782,8 @@ export class DualWorktreeManager {
 
       await runGit(targetRepoPath, ['worktree', 'prune'], { allowFailure: true });
 
-      if (await branchExists(targetRepoPath, codeBranch)) {
-        await runGit(targetRepoPath, ['branch', '-D', codeBranch]);
+      if (deleteBranch && (await branchExists(targetRepoPath, branch))) {
+        await runGit(targetRepoPath, ['branch', '-D', branch]);
         deletedBranch = true;
       }
     }
@@ -836,58 +792,91 @@ export class DualWorktreeManager {
   }
 
   /**
-   * Tears down both `Code worktree` and `Spec worktree` for an abandoned or completed workflow.
+   * Compatibility alias forwarding to `teardownWorktree` for Phase-4 callers.
    */
   public async teardownTaskWorktrees(options: {
     project: ExecutionProjectConfig;
     slug: string;
     deleteBranches?: boolean;
     preserveCodeBranch?: boolean;
+    preserveBranch?: boolean;
   }): Promise<void> {
-    const { project, slug } = options;
-    const deleteBranches = options.deleteBranches ?? true;
-    const deleteCodeBranch = deleteBranches && !options.preserveCodeBranch;
-    validateSafeIdentifier(project.name, 'project.name');
-    validateSafeIdentifier(slug, 'slug');
+    await this.teardownWorktree({
+      project: options.project,
+      slug: options.slug,
+      deleteBranch: options.deleteBranches ?? true,
+      preserveBranch: options.preserveBranch ?? options.preserveCodeBranch ?? false,
+    });
+  }
 
-    if (deleteCodeBranch) {
-      await this.rollbackCodeWorktree({ project, slug });
-    } else {
-      const targetRepoPath = path.resolve(project.repoPath);
-      const codeWorktreePath = this.getCodeWorktreePath(project.name, slug);
-      if (await isGitRepository(targetRepoPath)) {
-        await runGit(targetRepoPath, ['worktree', 'remove', '--force', codeWorktreePath], {
-          allowFailure: true,
-        });
-        await fs.rm(codeWorktreePath, { recursive: true, force: true });
-        await runGit(targetRepoPath, ['worktree', 'prune'], { allowFailure: true });
-      }
-    }
+  /**
+   * @deprecated Compatibility bridge for Phase-4 callers migrating from dual worktrees.
+   */
+  public async provisionSpecWorktree(options: {
+    project: ExecutionProjectConfig;
+    slug: string;
+    baseRef?: string;
+    plannedCapabilities?: readonly string[];
+  }): Promise<SpecWorktreeProvisionResult> {
+    const provisioned = await this.provisionWorktree(options);
+    return {
+      slug: provisioned.slug,
+      branch: provisioned.branch,
+      worktreePath: provisioned.worktreePath,
+      specRepoPath: provisioned.targetRepoPath,
+      baseBranch: provisioned.targetBranch ?? provisioned.baseRef,
+      baseCommitSha: provisioned.baseCommitSha,
+      overlaps: provisioned.overlaps,
+    };
+  }
 
-    const specRepoPath = this.getSpecRepoPath(project.name);
-    const specWorktreePath = this.getSpecWorktreePath(project.name, slug);
-    const specBranch = this.getSpecBranchName(slug);
+  /**
+   * @deprecated Compatibility bridge for Phase-4 callers migrating from dual worktrees.
+   */
+  public async provisionCodeWorktree(options: {
+    project: ExecutionProjectConfig;
+    task: ExecutionChangeState;
+    maintainerId?: string;
+  }): Promise<CodeWorktreeProvisionResult> {
+    const approvedBy = resolveVerifiedGate1Approver(
+      options.project,
+      options.task,
+      options.maintainerId,
+    );
+    const provisioned = await this.provisionWorktree({
+      project: options.project,
+      slug: options.task.slug,
+      baseRef: options.task.codeBaseRef,
+    });
+    const targetBranch = options.task.codeTargetBranch ?? provisioned.targetBranch;
+    return {
+      slug: provisioned.slug,
+      branch: provisioned.branch,
+      worktreePath: provisioned.worktreePath,
+      targetRepoPath: provisioned.targetRepoPath,
+      baseRef: provisioned.baseRef,
+      baseCommitSha: provisioned.baseCommitSha,
+      ...(targetBranch ? { targetBranch } : {}),
+      approvedBy,
+    };
+  }
 
-    if (await isGitRepository(specRepoPath)) {
-      await runGit(specRepoPath, ['worktree', 'remove', '--force', specWorktreePath], {
-        allowFailure: true,
-      });
-      await fs.rm(specWorktreePath, { recursive: true, force: true });
-      await runGit(specRepoPath, ['worktree', 'prune'], { allowFailure: true });
-
-      if (deleteBranches && (await branchExists(specRepoPath, specBranch))) {
-        await runGit(specRepoPath, ['branch', '-D', specBranch]);
-      }
-    }
-
-    const taskRoot = this.getTaskWorktreeRoot(project.name, slug);
-    try {
-      const remaining = await fs.readdir(taskRoot);
-      if (remaining.length === 0) {
-        await fs.rmdir(taskRoot);
-      }
-    } catch {
-      // Directory already absent.
-    }
+  /**
+   * @deprecated Compatibility bridge forwarding to `teardownWorktree`.
+   */
+  public async rollbackCodeWorktree(options: {
+    project: ExecutionProjectConfig;
+    slug: string;
+  }): Promise<{ removedWorktree: boolean; deletedBranch: boolean }> {
+    return this.teardownWorktree({
+      project: options.project,
+      slug: options.slug,
+      deleteBranch: true,
+    });
   }
 }
+
+/** @deprecated Alias of `SingleWorktreeManager` retained for Phase-4 wiring. */
+export const DualWorktreeManager = SingleWorktreeManager;
+/** @deprecated Alias of `SingleWorktreeManager` retained for Phase-4 wiring. */
+export type DualWorktreeManager = SingleWorktreeManager;

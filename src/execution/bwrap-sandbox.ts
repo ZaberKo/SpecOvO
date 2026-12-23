@@ -4,12 +4,9 @@ import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import type { SpecovoStore } from '../storage/index.js';
-import { assertStageCeilingAuthorized } from './auth-guard.js';
-import { ensureLooseBranchRef, isGitRepository, resolveWorktreeGitDirs } from './git.js';
-import { checkPreSyncSpecImmutability, enforcePreSyncSpecGuard } from './pre-sync-guard.js';
+import { resolveReposDir, type SpecovoStore } from '../storage/index.js';
+import { isGitRepository } from './git.js';
 import {
-  assertWithinBoundary,
   buildSanitizedSandboxEnv,
   isPathEqualOrInside,
   validateBashBinary,
@@ -26,7 +23,7 @@ import {
   type SandboxCallerRole,
   WorktreeError,
 } from './types.js';
-import { DualWorktreeManager, SPEC_REPO_BRANCH } from './worktree-manager.js';
+import { SingleWorktreeManager } from './worktree-manager.js';
 
 const requireFromExecution = createRequire(import.meta.url);
 
@@ -84,9 +81,9 @@ const HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Computes a deterministic short `/tmp/spv-<12hex>` mount path (`<= 21` chars) for a task's
+ * Computes a deterministic short `/tmp/spv-<12hex>` mount path (`<= 21` chars) for a workflow's
  * `.runtime` directory so Linux `AF_UNIX` sockets (`sockaddr_un.sun_path <= 108` bytes) inside
- * `Herdr` never overflow regardless of `SPECOVO_HOME` or `changeSlug` length.
+ * `Herdr` never overflow regardless of `SPECOVO_HOME` or workflow `slug` length.
  */
 export function resolveShortTaskRuntimeSocketDir(taskRuntimePath: string): string {
   const digest = crypto
@@ -96,24 +93,12 @@ export function resolveShortTaskRuntimeSocketDir(taskRuntimePath: string): strin
     .slice(0, 12);
   return path.posix.join('/tmp', `spv-${digest}`);
 }
+
 export function isHostNamespaceSeccompBlocked(stderr: string, exitCode: number): boolean {
   if (exitCode === 0 || !stderr) {
     return false;
   }
   return HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS.some((pattern) => pattern.test(stderr));
-}
-
-async function listSiblingEntriesExcept(dirPath: string, allowedName: string): Promise<string[]> {
-  let entries;
-  try {
-    entries = await fs.readdir(dirPath);
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((name) => name !== allowedName && !name.startsWith(`${allowedName}.lock`))
-    .sort()
-    .map((name) => path.join(dirPath, name));
 }
 
 function appendMount(mounts: BwrapMountEntry[], args: string[], entry: BwrapMountEntry): void {
@@ -137,121 +122,6 @@ function appendMount(mounts: BwrapMountEntry[], args: string[], entry: BwrapMoun
     case 'remount-ro':
       args.push('--remount-ro', entry.dest);
       break;
-  }
-}
-
-async function appendWritableWorktreeMounts(params: {
-  mounts: BwrapMountEntry[];
-  args: string[];
-  worktreePath: string;
-  primaryRepoPath: string;
-  branchName: string;
-  slug: string;
-  protectedBranch?: string;
-  lockPrimaryGitRefs: boolean;
-}): Promise<void> {
-  const {
-    mounts,
-    args,
-    worktreePath,
-    primaryRepoPath,
-    branchName,
-    slug,
-    protectedBranch,
-    lockPrimaryGitRefs,
-  } = params;
-  const { worktreeGitDir, commonGitDir } = await resolveWorktreeGitDirs(
-    worktreePath,
-    primaryRepoPath,
-  );
-  const { refParentDir, logParentDir } = await ensureLooseBranchRef(
-    primaryRepoPath,
-    commonGitDir,
-    branchName,
-  );
-
-  // 1. Whole-worktree directory writable mount (permits atomic temp-file rename and `git mv`).
-  appendMount(mounts, args, {
-    kind: 'bind',
-    src: worktreePath,
-    dest: worktreePath,
-  });
-
-  // 2. Repository `.git/objects` writable so `git add` and `git commit` write blobs/trees/commits.
-  const objectsDir = path.join(commonGitDir, 'objects');
-  appendMount(mounts, args, {
-    kind: 'bind',
-    src: objectsDir,
-    dest: objectsDir,
-  });
-
-  // 3. Dedicated `.git/worktrees/<wt-name>` writable for index.lock, HEAD, COMMIT_EDITMSG.
-  appendMount(mounts, args, {
-    kind: 'bind',
-    src: worktreeGitDir,
-    dest: worktreeGitDir,
-  });
-
-  // 4. Dedicated branch ref directory writable for `<slug>.lock` -> `<slug>` atomic ref updates,
-  //    while read-only binding every sibling task's ref file in that directory.
-  appendMount(mounts, args, {
-    kind: 'bind',
-    src: refParentDir,
-    dest: refParentDir,
-  });
-  for (const siblingRefPath of await listSiblingEntriesExcept(refParentDir, slug)) {
-    appendMount(mounts, args, {
-      kind: 'ro-bind',
-      src: siblingRefPath,
-      dest: siblingRefPath,
-    });
-  }
-
-  // 5. Dedicated branch reflog directory writable for commit reflog appends,
-  //    while read-only binding sibling reflog files.
-  appendMount(mounts, args, {
-    kind: 'bind',
-    src: logParentDir,
-    dest: logParentDir,
-  });
-  for (const siblingLogPath of await listSiblingEntriesExcept(logParentDir, slug)) {
-    appendMount(mounts, args, {
-      kind: 'ro-bind',
-      src: siblingLogPath,
-      dest: siblingLogPath,
-    });
-  }
-
-  // 6. Explicit defensive read-only locks on primary `.git/HEAD`, `refs/heads/<protectedBranch>`, and `packed-refs`
-  //    whenever the caller does not hold project-level Git authority over `primaryRepoPath`.
-  if (lockPrimaryGitRefs) {
-    const primaryHeadFile = path.join(commonGitDir, 'HEAD');
-    appendMount(mounts, args, {
-      kind: 'ro-bind',
-      src: primaryHeadFile,
-      dest: primaryHeadFile,
-    });
-
-    if (protectedBranch) {
-      const protectedRefFile = path.join(
-        commonGitDir,
-        'refs',
-        'heads',
-        ...protectedBranch.split('/'),
-      );
-      appendMount(mounts, args, {
-        kind: 'ro-bind-try',
-        src: protectedRefFile,
-        dest: protectedRefFile,
-      });
-    }
-
-    const packedRefsFile = path.join(commonGitDir, 'packed-refs');
-    appendMount(mounts, args, {
-      kind: 'ro-bind-try',
-      src: packedRefsFile,
-      dest: packedRefsFile,
-    });
   }
 }
 
@@ -286,7 +156,6 @@ export function evaluateMountTableAccess(
     }
 
     if (entry.kind === 'remount-ro') {
-      // `--remount-ro` remounts the most recent mountpoint at `dest` non-recursively.
       for (let i = activeMounts.length - 1; i >= 0; i -= 1) {
         if (activeMounts[i]!.dest === dest) {
           activeMounts[i]!.writable = false;
@@ -297,7 +166,6 @@ export function evaluateMountTableAccess(
     }
 
     if (entry.kind === 'tmpfs') {
-      // Mounting a new tmpfs hides any previous mounts strictly beneath `dest`.
       for (let i = activeMounts.length - 1; i >= 0; i -= 1) {
         if (isPathEqualOrInside(activeMounts[i]!.dest, dest)) {
           activeMounts.splice(i, 1);
@@ -316,7 +184,6 @@ export function evaluateMountTableAccess(
     }
   }
 
-  // Find the last deepest matching mount covering `resolvedCandidate`.
   let best: SimMount | undefined;
   for (const m of activeMounts) {
     if (isPathEqualOrInside(resolvedCandidate, m.dest)) {
@@ -336,9 +203,6 @@ export function evaluateMountTableAccess(
     };
   }
 
-  // If covered by a `tmpfs` (other than writable scratch `/tmp`), only explicitly created
-  // child mountpoint parent directories exist inside that masked tmpfs; host files like
-  // `SPECOVO_HOME/config.jsonc` or sibling worktrees do not exist inside the tmpfs.
   if (best.kind === 'tmpfs' && best.dest !== '/tmp') {
     const isAutoCreatedMountParent = activeMounts.some(
       (child) =>
@@ -365,10 +229,16 @@ export function evaluateMountTableAccess(
 }
 
 /**
- * Unified outer Linux `bwrap` (`bubblewrap`) `bash` tool wrapper enforcing whole-worktree
- * stage write ceilings (`pre_gate_1`, `post_gate_1`, `post_gate_2_sync`), preserving `/proc`
- * without `unshare`-blocking `seccomp` so nested CLI sandboxes (`codex`, `claude`, `agy`)
- * work seamlessly, and running the deterministic pre-sync `spec/` guard.
+ * Lightweight per-project outer Linux `bwrap` (`bubblewrap`) sandbox wrapping `Orchestrator`,
+ * generic `Subagent`, and task-scoped `Herdr` coding harnesses:
+ * - Exposes only `project.repoPath` (writable `--bind`) and `SPECOVO_HOME/projects/<project>/`
+ *   (writable `--bind`, allowing free access to `<repo>`, `MEMORY.md`, `worktrees/`, and `artifacts/`),
+ *   overlaid with strictly read-only `--ro-bind` mounts on `project.jsonc`, `config.jsonc` (when present),
+ *   `state/`, and `durable/`.
+ * - Masks global `SPECOVO_HOME` secrets/configs/durable (`.env`, `auth.json`, `feishu.jsonc`,
+ *   `config.jsonc`, `durable/`, `run/`, sibling projects), sibling repositories, and host `~/.lark-cli`.
+ * - Scopes `lark-home/`, `specovo-bot` socket, `Herdr` socket, and 3-namespace skills by `callerRole`.
+ * - Preserves `/proc` without `unshare`-blocking seccomp filters so nested CLI sandboxes work cleanly.
  */
 export class BwrapSandbox {
   private readonly defaultBwrapBinary: string;
@@ -380,16 +250,17 @@ export class BwrapSandbox {
   }
 
   /**
-   * Builds and validates the deterministic `bwrap` command specification and mount table
-   * for a given task and stage ceiling.
+   * Builds and validates the lightweight per-project (or non-project DM/unbound) `bwrap`
+   * command specification and mount table.
    */
   public async buildCommandSpec(options: BwrapBuildOptions): Promise<BwrapCommandSpec> {
-    const { project, task, stage, command } = options;
-    validateSafeIdentifier(project.name, 'project.name');
-    validateSafeIdentifier(task.slug, 'task.slug');
-
-    // 1. Deterministic backend Maintainer stage ceiling authorization check.
-    assertStageCeilingAuthorized(project, task, stage, options.maintainerId);
+    const { project, task, command } = options;
+    if (project) {
+      validateSafeIdentifier(project.name, 'project.name');
+    }
+    if (task?.slug) {
+      validateSafeIdentifier(task.slug, 'task.slug');
+    }
 
     const bwrapBinary = options.bwrapBinary
       ? validateBwrapBinary(options.bwrapBinary)
@@ -398,68 +269,27 @@ export class BwrapSandbox {
       ? validateBashBinary(options.bashBinary)
       : this.defaultBashBinary;
 
-    const manager = new DualWorktreeManager({ specovoHome: options.specovoHome });
+    const manager = new SingleWorktreeManager({ specovoHome: options.specovoHome });
     const specovoHome = manager.specovoHome;
-    const specRepoPath = manager.getSpecRepoPath(project.name);
-    const projectMemoryPath = manager.paths.projectMemoryPath(project.name);
-    const targetCodeRepoPath = path.resolve(project.repoPath);
-
-    const specWorktreePath = task.specWorktreePath
-      ? assertWithinBoundary(
-          task.specWorktreePath,
-          manager.getTaskWorktreeRoot(project.name, task.slug),
-          'task.specWorktreePath',
-          { allowEqual: false },
-        )
-      : manager.getSpecWorktreePath(project.name, task.slug);
-
-    const hasSpecWorktree = await isGitRepository(specWorktreePath);
-    if (!hasSpecWorktree && stage !== 'read_only') {
-      throw new WorktreeError(
-        'WORKTREE_ERROR',
-        `Spec worktree "${specWorktreePath}" is not provisioned for workflow "${task.slug}".`,
-      );
-    }
-
-    let codeWorktreePath: string | undefined;
-    const candidateCodeWt = task.codeWorktreePath
-      ? assertWithinBoundary(
-          task.codeWorktreePath,
-          manager.getTaskWorktreeRoot(project.name, task.slug),
-          'task.codeWorktreePath',
-          { allowEqual: false },
-        )
-      : manager.getCodeWorktreePath(project.name, task.slug);
-
-    if (stage === 'post_gate_1' || stage === 'post_gate_2_sync') {
-      if (stage === 'post_gate_1') {
-        if (!(await isGitRepository(candidateCodeWt))) {
-          throw new WorktreeError(
-            'WORKTREE_ERROR',
-            `Code worktree "${candidateCodeWt}" must be provisioned before entering "post_gate_1" sandbox.`,
-          );
-        }
-        codeWorktreePath = candidateCodeWt;
-      } else if (await isGitRepository(candidateCodeWt)) {
-        codeWorktreePath = candidateCodeWt;
-      }
-    } else if (stage === 'read_only' && (await isGitRepository(candidateCodeWt))) {
-      codeWorktreePath = candidateCodeWt;
-    }
+    const targetCodeRepoPath = project ? path.resolve(project.repoPath) : undefined;
+    const projectDir = project ? manager.getProjectDir(project.name) : undefined;
 
     const mounts: BwrapMountEntry[] = [];
     const args: string[] = ['--die-with-parent'];
 
-    // Base root read-only filesystem + full `/proc` hierarchy (without subpath masks or seccomp
-    // filters blocking nested `unshare`/`clone` for codex/claude/agy native `--sandbox`).
+    // Base root read-only filesystem + full `/proc` hierarchy without seccomp filters blocking
+    // nested `unshare`/`clone` for external coding harness sandboxes.
     appendMount(mounts, args, { kind: 'ro-bind', src: '/', dest: '/' });
     appendMount(mounts, args, { kind: 'bind', src: '/proc', dest: '/proc' });
     appendMount(mounts, args, { kind: 'dev', dest: '/dev' });
     appendMount(mounts, args, { kind: 'tmpfs', dest: '/tmp' });
 
-    // Expose the host-signed internal `specovo-bot` Unix socket strictly to `orchestrator`
-    // (never to `subagent_internal` or `subagent_cli` harnesses).
-    if (options.callerRole === 'orchestrator' && options.extraEnv?.SPECOVO_BOT_SOCK) {
+    // Fail-closed default: callers without explicit `callerRole` run with external harness ceiling.
+    const callerRole: SandboxCallerRole = options.callerRole ?? 'subagent_cli';
+    const isInternalAgent = callerRole === 'orchestrator' || callerRole === 'subagent_internal';
+
+    // Expose the host-signed internal `specovo-bot` Unix socket strictly to `orchestrator`.
+    if (callerRole === 'orchestrator' && options.extraEnv?.SPECOVO_BOT_SOCK) {
       const candidateSock = path.resolve(options.extraEnv.SPECOVO_BOT_SOCK);
       if (
         isPathEqualOrInside(candidateSock, os.tmpdir()) &&
@@ -473,15 +303,15 @@ export class BwrapSandbox {
       }
     }
 
-    // Mask any unrelated project directories outside SPECOVO_HOME and remount them read-only
-    // so reads see an empty directory (`ENOENT`) and writes fail immediately with `EROFS`,
-    // while also collecting configured Feishu secret env-var names.
+    // Collect sibling project repositories, managed `reposDir`, and configured Feishu secret env vars.
     const discoveredSiblingProjectRepos: string[] = [];
     const discoveredSecretEnvVars = new Set<string>(['FEISHU_APP_SECRET']);
+    let configuredReposDir: string | undefined;
+
     if (options.globalAppSecretEnvVar) {
       discoveredSecretEnvVars.add(options.globalAppSecretEnvVar);
     }
-    if (project.appSecretEnvVar) {
+    if (project?.appSecretEnvVar) {
       discoveredSecretEnvVars.add(project.appSecretEnvVar);
     }
     try {
@@ -490,15 +320,33 @@ export class BwrapSandbox {
         if (feishuCfg.appSecretEnvVar) {
           discoveredSecretEnvVars.add(feishuCfg.appSecretEnvVar);
         }
+        if (feishuCfg.reposDir) {
+          configuredReposDir = resolveReposDir(feishuCfg.reposDir, specovoHome);
+        }
       }
       for (const otherId of manager.store.listProjectIds()) {
         const otherCfg = manager.store.readProjectConfig(otherId);
-        if (otherId !== project.name) {
+        if (!project || otherId !== project.name) {
           discoveredSiblingProjectRepos.push(otherCfg.repoPath);
         }
       }
     } catch {
       // Optional store auto-discovery when SPECOVO_HOME has initialized configs.
+    }
+
+    // If `reposDir` exists on disk and does not contain `specovoHome`, mask `reposDir` with a
+    // tmpfs first so unregistered sibling repositories under `reposDir` are hidden too.
+    let maskedReposDirToRemountRo: string | undefined;
+    if (
+      configuredReposDir &&
+      configuredReposDir !== '/' &&
+      !isPathEqualOrInside(specovoHome, configuredReposDir) &&
+      (await pathExists(configuredReposDir))
+    ) {
+      if (!targetCodeRepoPath || targetCodeRepoPath !== configuredReposDir) {
+        appendMount(mounts, args, { kind: 'tmpfs', dest: configuredReposDir });
+        maskedReposDirToRemountRo = configuredReposDir;
+      }
     }
 
     const combinedMaskedPaths = new Set<string>([
@@ -510,32 +358,30 @@ export class BwrapSandbox {
       const resolvedMask = path.resolve(rawMaskPath);
       if (
         resolvedMask === '/' ||
-        resolvedMask === targetCodeRepoPath ||
-        isPathEqualOrInside(targetCodeRepoPath, resolvedMask) ||
-        isPathEqualOrInside(specovoHome, resolvedMask)
+        isPathEqualOrInside(specovoHome, resolvedMask) ||
+        (targetCodeRepoPath &&
+          (resolvedMask === targetCodeRepoPath ||
+            isPathEqualOrInside(targetCodeRepoPath, resolvedMask))) ||
+        (maskedReposDirToRemountRo &&
+          isPathEqualOrInside(resolvedMask, maskedReposDirToRemountRo))
       ) {
+        continue;
+      }
+      if (!(await pathExists(resolvedMask))) {
         continue;
       }
       appendMount(mounts, args, { kind: 'tmpfs', dest: resolvedMask });
       appendMount(mounts, args, { kind: 'remount-ro', dest: resolvedMask });
     }
 
-    // Mask entire SPECOVO_HOME (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`,
-    // `projects/*/config.jsonc`, `projects/*/project.jsonc`, `projects/*/state/`, `durable/`,
-    // `lark-home/`, and sibling worktrees).
+    // Mask entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`,
+    // `durable/`, `run/`, `lark-home/`, and all sibling `projects/*`).
     appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
 
-    // Fail-closed default: untrusted callers without explicit `callerRole` run with the strictest
-    // external harness ceiling (`subagent_cli`).
-    const callerRole: SandboxCallerRole = options.callerRole ?? 'subagent_cli';
-    const isInternalAgent = callerRole === 'orchestrator' || callerRole === 'subagent_internal';
-    const allowOrchestratorProjectWrite =
-      callerRole === 'orchestrator' && options.projectWriteAuthorized === true;
-
     // Expose actor-scoped platform skills strictly read-only:
-    // - `orchestrator`: mounts ONLY `SPECOVO_HOME/skills/workflow`
-    // - `subagent_internal`: mounts `SPECOVO_HOME/skills/workflow` + `SPECOVO_HOME/skills/subagent`
-    // - `subagent_cli` (Herdr / external harnesses): mounts ONLY `SPECOVO_HOME/skills/development`
+    // - `orchestrator`: `SPECOVO_HOME/skills/workflow`
+    // - `subagent_internal`: `SPECOVO_HOME/skills/workflow` + `SPECOVO_HOME/skills/subagent`
+    // - `subagent_cli` (Herdr / external harnesses): `SPECOVO_HOME/skills/development` ONLY
     const mountedSkillDirs: string[] =
       callerRole === 'orchestrator'
         ? [manager.paths.workflowSkillsDir]
@@ -551,8 +397,7 @@ export class BwrapSandbox {
       });
     }
 
-    // Always mask the host user's personal `~/.lark-cli` and `~/.local/share/lark-cli` whenever those
-    // directories exist on the host so personal host `lark-cli` sessions never leak into any sandbox.
+    // Mask the host user's personal `~/.lark-cli` and `~/.local/share/lark-cli` whenever present.
     const hostHome = path.resolve(os.homedir());
     const hostLarkCliDir = path.join(hostHome, '.lark-cli');
     const hostLarkDataDir = path.join(hostHome, '.local', 'share', 'lark-cli');
@@ -570,8 +415,7 @@ export class BwrapSandbox {
       appendMount(mounts, args, { kind: 'remount-ro', dest: hostLarkDataDir });
     }
 
-    // Mount the single global isolated `lark-cli` profile (`SPECOVO_HOME/lark-home`) read-write
-    // (for refreshed `tenant_access_token` caching) strictly for internal `pi-durable` agents.
+    // Mount global `SPECOVO_HOME/lark-home` strictly for internal agents (`orchestrator`, `subagent_internal`).
     let syntheticLarkHome: string | undefined;
     if (isInternalAgent) {
       const globalLarkHome = manager.paths.larkHomeDir;
@@ -603,9 +447,6 @@ export class BwrapSandbox {
             });
           }
         } else {
-          // Under `--ro-bind / /`, `bwrap` cannot mkdir new mountpoints directly in read-only `$HOME`
-          // when the host has no `~/.lark-cli` or `~/.local/share/lark-cli`. Bind them into a
-          // deterministic synthetic HOME beneath writable `/tmp` and preserve Git config read-only.
           syntheticLarkHome = resolveShortGlobalLarkHomeDir(globalLarkHome);
           if (hasGlobalLarkCliDir) {
             appendMount(mounts, args, {
@@ -631,148 +472,118 @@ export class BwrapSandbox {
             src: path.join(hostHome, '.config', 'git'),
             dest: path.posix.join(syntheticLarkHome, '.config', 'git'),
           });
-          if (allowOrchestratorProjectWrite) {
-            appendMount(mounts, args, {
-              kind: 'ro-bind-try',
-              src: path.join(hostHome, '.ssh'),
-              dest: path.posix.join(syntheticLarkHome, '.ssh'),
-            });
-            appendMount(mounts, args, {
-              kind: 'ro-bind-try',
-              src: path.join(hostHome, '.git-credentials'),
-              dest: path.posix.join(syntheticLarkHome, '.git-credentials'),
-            });
-          }
+          appendMount(mounts, args, {
+            kind: 'ro-bind-try',
+            src: path.join(hostHome, '.ssh'),
+            dest: path.posix.join(syntheticLarkHome, '.ssh'),
+          });
+          appendMount(mounts, args, {
+            kind: 'ro-bind-try',
+            src: path.join(hostHome, '.git-credentials'),
+            dest: path.posix.join(syntheticLarkHome, '.git-credentials'),
+          });
         }
       }
     }
 
-    // Mount shared per-project `MEMORY.md` strictly for `Orchestrator` (writable on Maintainer/pre-init Admin
-    // turns, read-only on Member turns; masked completely from `Subagent`/`Coder`/`Reviewer`).
-    if (callerRole === 'orchestrator' && (await pathExists(projectMemoryPath))) {
-      appendMount(mounts, args, {
-        kind: allowOrchestratorProjectWrite ? 'bind' : 'ro-bind',
-        src: projectMemoryPath,
-        dest: projectMemoryPath,
-      });
-    }
-
-    // `Spec Repo` primary checkout is ALWAYS strictly read-only for all roles (single-trunk `main`).
-    if (await isGitRepository(specRepoPath)) {
-      appendMount(mounts, args, {
-        kind: 'ro-bind',
-        src: specRepoPath,
-        dest: specRepoPath,
-      });
-    }
-
-    // `Target Code Repo` primary checkout:
-    // - `Orchestrator` on verified `Maintainer` (or pre-init `Global Admin`) turns gets writable project-level Git access
-    // - `Member` `Orchestrator`, `Subagent`, `Coder`, and `Reviewer` see primary checkout strictly read-only.
-    const hasTargetCodeRepo = await isGitRepository(targetCodeRepoPath);
-    if (hasTargetCodeRepo) {
-      appendMount(mounts, args, {
-        kind: allowOrchestratorProjectWrite ? 'bind' : 'ro-bind',
-        src: targetCodeRepoPath,
-        dest: targetCodeRepoPath,
-      });
-    }
-
+    // Project Workspace Scope (shared across project `Orchestrator`, `Subagent`, and `Herdr` harnesses):
+    // - Mount `project.repoPath` writable (`--bind`)
+    // - Mount `SPECOVO_HOME/projects/<project>/` writable (`--bind`, covering `MEMORY.md`, `worktrees/`, `artifacts/`)
+    // - Overlay read-only (`--ro-bind`) on `project.jsonc`, `config.jsonc` (when present), `state/`, and `durable/`.
     let taskArtifactsPath: string | undefined;
     let taskRuntimePath: string | undefined;
     let shortRuntimeMount: string | undefined;
+    let workflowWorktreePath: string | undefined;
 
-    if (stage === 'read_only') {
-      // No workflow worktree writes; only `/tmp` (plus `MEMORY.md` & `Target Code Repo` when `allowOrchestratorProjectWrite`) is writable.
-      if (hasSpecWorktree) {
-        appendMount(mounts, args, {
-          kind: 'ro-bind',
-          src: specWorktreePath,
-          dest: specWorktreePath,
-        });
-      }
-      if (codeWorktreePath) {
-        appendMount(mounts, args, {
-          kind: 'ro-bind',
-          src: codeWorktreePath,
-          dest: codeWorktreePath,
-        });
-      }
-    } else {
-      // Mount Spec worktree writable across `pre_gate_1`, `post_gate_1`, and `post_gate_2_sync`
-      // paired with `.git/objects`, `.git/worktrees/<wt>`, and dedicated branch ref (keeping `Spec Repo` `main` locked).
-      await appendWritableWorktreeMounts({
-        mounts,
-        args,
-        worktreePath: specWorktreePath,
-        primaryRepoPath: specRepoPath,
-        branchName: manager.getSpecBranchName(task.slug),
-        slug: task.slug,
-        protectedBranch: SPEC_REPO_BRANCH,
-        lockPrimaryGitRefs: true,
-      });
-
-      // Mount Code worktree writable strictly in `post_gate_1` (and `post_gate_2_sync` when present),
-      // paired with the workflow-scoped surviving verification artifacts directory (`worktrees/<slug>/artifacts`)
-      // and workflow-scoped Herdr socket/runtime directory (`worktrees/<slug>/.runtime`) outside both Git trees.
-      if (codeWorktreePath) {
-        await appendWritableWorktreeMounts({
-          mounts,
-          args,
-          worktreePath: codeWorktreePath,
-          primaryRepoPath: targetCodeRepoPath,
-          branchName: manager.getCodeBranchName(task.slug),
-          slug: task.slug,
-          protectedBranch: task.codeTargetBranch,
-          lockPrimaryGitRefs: !allowOrchestratorProjectWrite,
-        });
-        taskArtifactsPath = manager.getTaskArtifactsPath(project.name, task.slug);
-        await fs.mkdir(taskArtifactsPath, { recursive: true });
+    if (project && targetCodeRepoPath && projectDir) {
+      if (await pathExists(targetCodeRepoPath)) {
         appendMount(mounts, args, {
           kind: 'bind',
-          src: taskArtifactsPath,
-          dest: taskArtifactsPath,
+          src: targetCodeRepoPath,
+          dest: targetCodeRepoPath,
         });
-        if (stage === 'post_gate_1' || stage === 'post_gate_2_sync') {
-          taskRuntimePath = manager.getTaskRuntimePath(project.name, task.slug);
-          await fs.mkdir(taskRuntimePath, { recursive: true });
-          appendMount(mounts, args, {
-            kind: 'bind',
-            src: taskRuntimePath,
-            dest: taskRuntimePath,
-          });
-          shortRuntimeMount = resolveShortTaskRuntimeSocketDir(taskRuntimePath);
-          appendMount(mounts, args, {
-            kind: 'bind',
-            src: taskRuntimePath,
-            dest: shortRuntimeMount,
-          });
+      }
+
+      await fs.mkdir(projectDir, { recursive: true });
+      const projectStateDir = manager.paths.stateDir(project.name);
+      const projectDurableDir = manager.paths.durableDir(project.name);
+      const projectConfigPath = manager.paths.projectConfigPath(project.name);
+      const projectOverrideConfigPath = manager.paths.projectOverrideConfigPath(project.name);
+
+      await Promise.all([
+        fs.mkdir(projectStateDir, { recursive: true }),
+        fs.mkdir(projectDurableDir, { recursive: true }),
+      ]);
+
+      appendMount(mounts, args, {
+        kind: 'bind',
+        src: projectDir,
+        dest: projectDir,
+      });
+
+      if (await pathExists(projectConfigPath)) {
+        appendMount(mounts, args, {
+          kind: 'ro-bind',
+          src: projectConfigPath,
+          dest: projectConfigPath,
+        });
+      }
+      if (await pathExists(projectOverrideConfigPath)) {
+        appendMount(mounts, args, {
+          kind: 'ro-bind',
+          src: projectOverrideConfigPath,
+          dest: projectOverrideConfigPath,
+        });
+      }
+      appendMount(mounts, args, {
+        kind: 'ro-bind',
+        src: projectStateDir,
+        dest: projectStateDir,
+      });
+      appendMount(mounts, args, {
+        kind: 'ro-bind',
+        src: projectDurableDir,
+        dest: projectDurableDir,
+      });
+
+      if (task?.slug) {
+        const candidateWt = manager.getWorktreePath(project.name, task.slug);
+        if (await isGitRepository(candidateWt)) {
+          workflowWorktreePath = candidateWt;
         }
+        taskArtifactsPath = manager.getArtifactsPath(project.name, task.slug);
+        taskRuntimePath = manager.getTaskRuntimePath(project.name, task.slug);
+        await fs.mkdir(taskArtifactsPath, { recursive: true });
+        await fs.mkdir(taskRuntimePath, { recursive: true });
+
+        shortRuntimeMount = resolveShortTaskRuntimeSocketDir(taskRuntimePath);
+        appendMount(mounts, args, {
+          kind: 'bind',
+          src: taskRuntimePath,
+          dest: shortRuntimeMount,
+        });
       }
     }
 
-    // Remount the SPECOVO_HOME tmpfs superblock read-only (non-recursive in bwrap) so attempts
-    // to create `SPECOVO_HOME/config.jsonc` or sibling directories fail with `EROFS`/`ENOENT`
-    // while the separate `--bind` worktree mountpoints remain writable.
+    if (maskedReposDirToRemountRo) {
+      appendMount(mounts, args, { kind: 'remount-ro', dest: maskedReposDirToRemountRo });
+    }
+
+    // Remount the `SPECOVO_HOME` tmpfs superblock read-only (non-recursive in bwrap) so attempts
+    // to create files in `SPECOVO_HOME` or sibling projects fail with `EROFS`/`ENOENT` while the
+    // bound `projects/<project>/` mount stays writable (and its nested `--ro-bind` overlays stay read-only).
     appendMount(mounts, args, { kind: 'remount-ro', dest: specovoHome });
 
     const defaultCwd =
-      stage === 'post_gate_1' && codeWorktreePath
-        ? codeWorktreePath
-        : hasSpecWorktree
-          ? specWorktreePath
-          : targetCodeRepoPath;
+      workflowWorktreePath ?? targetCodeRepoPath ?? '/tmp';
     const effectiveCwd = options.cwd ? path.resolve(options.cwd) : defaultCwd;
 
-    const allowedCwdRoots = [
-      specWorktreePath,
-      targetCodeRepoPath,
-      specRepoPath,
-      ...mountedSkillDirs,
-      '/tmp',
-    ];
-    if (codeWorktreePath) {
-      allowedCwdRoots.push(codeWorktreePath);
+    const allowedCwdRoots: string[] = [...mountedSkillDirs, '/tmp'];
+    if (projectDir) {
+      allowedCwdRoots.push(projectDir);
+    }
+    if (targetCodeRepoPath) {
+      allowedCwdRoots.push(targetCodeRepoPath);
     }
     if (taskArtifactsPath) {
       allowedCwdRoots.push(taskArtifactsPath);
@@ -783,7 +594,7 @@ export class BwrapSandbox {
     if (!allowedCwdRoots.some((root) => isPathEqualOrInside(effectiveCwd, root))) {
       throw new WorktreeError(
         'WORKTREE_ERROR',
-        `Sandbox working directory "${effectiveCwd}" is outside accessible task repositories.`,
+        `Sandbox working directory "${effectiveCwd}" is outside accessible workspace boundaries.`,
       );
     }
 
@@ -795,7 +606,7 @@ export class BwrapSandbox {
     }
 
     const env = buildSanitizedSandboxEnv(process.env, {
-      projectAppSecretEnvVar: project.appSecretEnvVar,
+      projectAppSecretEnvVar: project?.appSecretEnvVar,
       blockedEnvVars: discoveredSecretEnvVars,
       extraEnv: options.extraEnv,
     });
@@ -848,21 +659,16 @@ export class BwrapSandbox {
       args,
       mounts,
       cwd: effectiveCwd,
-      stage,
+      ...(options.stage ? { stage: options.stage } : {}),
       env,
     };
   }
 
   /**
-   * Executes a `bash` command inside the unified outer `bwrap` sandbox and enforces
-   * the deterministic pre-sync `spec/` immutability guard prior to `post_gate_2_sync`.
+   * Executes a `bash` command inside the lightweight outer `bwrap` sandbox.
    */
   public async executeBash(options: BwrapExecOptions): Promise<BwrapExecResult> {
     const spec = await this.buildCommandSpec(options);
-    const manager = new DualWorktreeManager({ specovoHome: options.specovoHome });
-    const specWorktreePath = options.task.specWorktreePath
-      ? path.resolve(options.task.specWorktreePath)
-      : manager.getSpecWorktreePath(options.project.name, options.task.slug);
 
     const execResult = await new Promise<{
       exitCode: number;
@@ -952,43 +758,9 @@ export class BwrapSandbox {
       execResult.exitCode,
     );
 
-    let preSyncGuardResult;
-    const shouldEnforcePreSyncGuard =
-      (options.enforcePreSyncGuard ?? true) &&
-      options.stage !== 'post_gate_2_sync' &&
-      options.stage !== 'read_only';
-
-    if (shouldEnforcePreSyncGuard) {
-      // Only untrusted external CLI / Subagent runs (`callerRole !== 'orchestrator'`) are locked
-      // against `changes/<slug>/{proposal.md,specs/**}` post-Gate-1; `Orchestrator` (`Bot`) is
-      // authorized to author and commit `changes/<slug>/` revisions while baseline living `spec/`
-      // (`OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/**`) stays locked for all.
-      const effectiveCallerRole: SandboxCallerRole = options.callerRole ?? 'subagent_cli';
-      const postGateApprovedSha =
-        options.stage === 'post_gate_1' && effectiveCallerRole !== 'orchestrator'
-          ? (options.task.latestApprovedSpecCommitSha ?? options.task.gate1ApprovedSpecCommitSha)
-          : undefined;
-      const guardOptions = {
-        specWorktreePath,
-        baseBranch: SPEC_REPO_BRANCH,
-        ...(postGateApprovedSha
-          ? { approvedGate1CommitSha: postGateApprovedSha, slug: options.task.slug }
-          : {}),
-      };
-      if (options.throwOnPreSyncViolation ?? true) {
-        preSyncGuardResult = await enforcePreSyncSpecGuard(guardOptions);
-      } else {
-        preSyncGuardResult = await checkPreSyncSpecImmutability({
-          ...guardOptions,
-          restoreOnViolation: true,
-        });
-      }
-    }
-
     return {
       ...execResult,
       namespaceBlockedByHostSeccomp: namespaceBlocked,
-      preSyncGuard: preSyncGuardResult,
     };
   }
 
@@ -999,10 +771,10 @@ export class BwrapSandbox {
   public createStoreBackedBashExecutor(store: SpecovoStore) {
     return async (request: {
       readonly command: string;
-      readonly cwd: string;
-      readonly stage: BwrapBuildOptions['stage'];
+      readonly cwd?: string;
+      readonly stage?: BwrapBuildOptions['stage'];
       readonly callerRole?: BwrapExecOptions['callerRole'];
-      readonly projectId: string;
+      readonly projectId?: string;
       readonly changeSlug?: string;
       readonly specWorktreePath?: string;
       readonly codeWorktreePath?: string;
@@ -1012,55 +784,32 @@ export class BwrapSandbox {
       readonly signal?: AbortSignal;
       readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
     }): Promise<BwrapExecResult> => {
-      const project = store.readProjectConfig(request.projectId);
-      const slug = request.changeSlug;
-      if (!slug && request.stage !== 'read_only') {
-        throw new WorktreeError(
-          'WORKTREE_ERROR',
-          `Sandboxed bash execution in project "${request.projectId}" requires a workflow changeSlug.`,
-        );
+      const project = request.projectId ? store.readProjectConfig(request.projectId) : undefined;
+      if (project && request.callerRole === 'orchestrator') {
+        store.ensureProjectMemoryFile(project.name);
       }
-      const task: BwrapBuildOptions['task'] = slug
-        ? (() => {
-            try {
-              return store.readWorkflowState(request.projectId, slug);
-            } catch (err) {
-              if (request.stage === 'read_only') {
-                return {
-                  slug,
-                  project: request.projectId,
-                  stage: 'intake' as const,
-                };
-              }
-              throw err;
+
+      const task =
+        project && request.changeSlug
+          ? store.getWorkflowState(project.name, request.changeSlug) ?? {
+              slug: request.changeSlug,
+              project: project.name,
+              stage: 'intake' as const,
             }
-          })()
-        : {
-            slug: 'read-only-explore',
-            project: request.projectId,
-            stage: 'intake',
-          };
-      if (request.callerRole === 'orchestrator') {
-        store.ensureProjectMemoryFile(request.projectId);
-      }
+          : undefined;
+
       return this.executeBash({
         specovoHome: store.homeDir,
-        project,
-        task: {
-          ...task,
-          ...(request.specWorktreePath ? { specWorktreePath: request.specWorktreePath } : {}),
-          ...(request.codeWorktreePath ? { codeWorktreePath: request.codeWorktreePath } : {}),
-        },
-        stage: request.stage,
+        ...(project ? { project } : {}),
+        ...(task ? { task } : {}),
+        ...(request.stage ? { stage: request.stage } : {}),
         callerRole: request.callerRole,
-        projectWriteAuthorized: request.projectWriteAuthorized,
         command: request.command,
-        cwd: request.cwd,
+        ...(request.cwd ? { cwd: request.cwd } : {}),
         extraEnv: request.env,
         timeoutMs: request.timeoutMs,
         signal: request.signal,
         onOutput: request.onOutput,
-        throwOnPreSyncViolation: false,
       });
     };
   }

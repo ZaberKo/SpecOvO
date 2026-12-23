@@ -37,8 +37,6 @@ export const CODING_HARNESS_REFERENCE_NAMES = [
 
 export const DEVELOPMENT_SKILL_NAMES = [
   'live-verify',
-  'create-verification-skill',
-  'maintain-verification-skill',
   'blast-radius',
   'benchmark-checklist',
   'tdd',
@@ -797,7 +795,7 @@ function pruneLegacyAndStaleSkillDirectoriesSync(paths: PlatformSkillPathsInput)
  * Synchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
  * 1. `skills/workflow/`: 7 workflow skills (6 `spec-*` + `feishu-control`) + 8 curated `lark-*` skills
  * 2. `skills/subagent/`: `coding-harnesses` (+ `references/{claude,codex,agy,pi}.md`) + official `herdr`
- * 3. `skills/development/`: 7 external `Coder`/`Reviewer` engineering & verification skills
+ * 3. `skills/development/`: 5 external `Coder`/`Reviewer` engineering & verification skills
  */
 export function emitCuratedSkillsSync(
   paths: PlatformSkillPathsInput,

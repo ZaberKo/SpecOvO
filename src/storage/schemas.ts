@@ -210,10 +210,14 @@ export const DevelopmentRoleConfigSchema = Type.Object(
 );
 export type DevelopmentRoleConfig = Static<typeof DevelopmentRoleConfigSchema>;
 
+export const DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES = 30;
+export const DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES = 15;
+
 export const WorkflowSectionSchema = Type.Object(
   {
     orchestrator: Type.Optional(WorkflowRoleConfigSchema),
     subagent: Type.Optional(WorkflowRoleConfigSchema),
+    idleTimeoutMinutes: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { additionalProperties: false },
 );
@@ -223,6 +227,7 @@ export const DevelopmentSectionSchema = Type.Object(
   {
     coder: Type.Optional(DevelopmentRoleConfigSchema),
     reviewer: Type.Optional(DevelopmentRoleConfigSchema),
+    herdrIdleTimeoutMinutes: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { additionalProperties: false },
 );
@@ -288,12 +293,14 @@ export const ProjectConfigSchema = Type.Object(
     cloudDocsRootToken: Type.Optional(Type.String({ minLength: 1 })),
     dashboardCardId: Type.Optional(Type.String({ minLength: 1 })),
     dashboardMessageId: Type.Optional(Type.String({ minLength: 1 })),
+    boardDocToken: Type.Optional(Type.String({ minLength: 1 })),
+    boardChatTabId: Type.Optional(Type.String({ minLength: 1 })),
   },
   {
     $id: 'https://specovo.internal/schemas/project.schema.json',
     title: 'SpecOvO Per-Project Repository & Feishu Group Binding',
     description:
-      'Decoupled per-project name, repository path, bound Feishu group chatId, synced group roles, Cloud Docs root token, and pinned Project Workflows Dashboard card IDs.',
+      'Decoupled per-project name, repository path, bound Feishu group chatId, synced group roles, Cloud Docs root token, pinned Project Workflows Dashboard card IDs, and full-screen Project Board doc/tab IDs.',
     additionalProperties: false,
   },
 );
@@ -382,15 +389,17 @@ export const WorkflowStateSchema = Type.Object(
     stage: WorkflowStageSchema,
     coder: Type.Optional(DevelopmentRoleConfigSchema),
     reviewer: Type.Optional(DevelopmentRoleConfigSchema),
+    branch: Type.Optional(Type.String({ minLength: 1 })),
     codeBaseRef: Type.Optional(Type.String({ minLength: 1 })),
     codeBaseSha: Type.Optional(Type.String({ minLength: 1 })),
     codeTargetBranch: Type.Optional(Type.String({ minLength: 1 })),
-    specBranch: Type.Optional(Type.String({ minLength: 1 })),
     codeBranch: Type.Optional(Type.String({ minLength: 1 })),
-    specWorktreePath: Type.Optional(Type.String({ minLength: 1 })),
-    codeWorktreePath: Type.Optional(Type.String({ minLength: 1 })),
     progressCardMessageId: Type.Optional(Type.String({ minLength: 1 })),
+    approvalCardId: Type.Optional(Type.String({ minLength: 1 })),
+    approvalCardMessageId: Type.Optional(Type.String({ minLength: 1 })),
     reviewDocToken: Type.Optional(Type.String({ minLength: 1 })),
+    planDocToken: Type.Optional(Type.String({ minLength: 1 })),
+    acceptanceDocToken: Type.Optional(Type.String({ minLength: 1 })),
     gate1DocToken: Type.Optional(Type.String({ minLength: 1 })),
     gate2DocToken: Type.Optional(Type.String({ minLength: 1 })),
     revisionRound: Type.Integer({ minimum: 0 }),
@@ -402,9 +411,7 @@ export const WorkflowStateSchema = Type.Object(
     overlappingSlugs: Type.Optional(Type.Array(Type.String())),
     gate1ApprovedSpecCommitSha: Type.Optional(Type.String({ minLength: 1 })),
     latestApprovedSpecCommitSha: Type.Optional(Type.String({ minLength: 1 })),
-    specCommitSha: Type.Optional(Type.String({ minLength: 1 })),
     codeCommitSha: Type.Optional(Type.String({ minLength: 1 })),
-    revertSpecCommitSha: Type.Optional(Type.String({ minLength: 1 })),
     revertCodeCommitSha: Type.Optional(Type.String({ minLength: 1 })),
     lastRemindAt: Type.Optional(Type.String({ minLength: 1 })),
     createdAt: Type.String({ minLength: 1 }),
@@ -414,7 +421,7 @@ export const WorkflowStateSchema = Type.Object(
     $id: 'https://specovo.internal/schemas/task.schema.json',
     title: 'SpecOvO Tier-3 Task State',
     description:
-      'Per-task lifecycle state, branch/worktree bindings, optional natural-language coder & reviewer overrides, pre-review risk grading, and approval checkpoints.',
+      'Portable per-workflow lifecycle state, single-repo Git branch/commit anchors (zero hardcoded host worktree paths), optional coder/reviewer overrides, review/approval card tokens, and checkpoints.',
     additionalProperties: false,
   },
 );

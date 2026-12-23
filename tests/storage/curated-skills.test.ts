@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   BwrapSandbox,
-  DualWorktreeManager,
+  SingleWorktreeManager,
   isHostNamespaceSeccompBlocked,
   runGit,
 } from '../../src/execution/index.js';
@@ -33,7 +33,7 @@ import {
 } from '../../src/storage/index.js';
 
 describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, development) & Official herdr/lark-cli Skill Extraction', () => {
-  it('loads all 15 bundled skills (7 workflow + 1 subagent coding-harnesses with 4 references + 7 development) without legacy skills/cli/', async () => {
+  it('loads all 13 bundled skills (7 workflow + 1 subagent coding-harnesses with 4 references + 5 development) without legacy skills/cli/', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-skills-'));
     const homeDir = path.join(tmpRoot, 'specovo-home');
     const store = new SpecovoStore({ homeDir });
@@ -52,15 +52,13 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
     expect(CODING_HARNESS_REFERENCE_NAMES).toEqual(['claude', 'codex', 'agy', 'pi']);
     expect(DEVELOPMENT_SKILL_NAMES).toEqual([
       'live-verify',
-      'create-verification-skill',
-      'maintain-verification-skill',
       'blast-radius',
       'benchmark-checklist',
       'tdd',
       'fix-root-causes-and-clean',
     ]);
     expect(CURATED_SKILL_NAMES).toEqual(DEVELOPMENT_SKILL_NAMES);
-    expect(ALL_PLATFORM_SKILLS).toHaveLength(15);
+    expect(ALL_PLATFORM_SKILLS).toHaveLength(13);
     expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(15);
     expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(12);
 
@@ -323,16 +321,15 @@ exit 1
       initialized: true,
     });
     const project = store.readProjectConfig('proj-skills');
-    const wm = new DualWorktreeManager({ store });
-    const specWt = await wm.provisionSpecWorktree({ project, slug: 'add-auth' });
-    const savedTask = store.writeWorkflowState({
+    const wm = new SingleWorktreeManager({ store });
+    const wt = await wm.provisionWorktree({ project, slug: 'add-auth' });
+    const task = store.writeWorkflowState({
       slug: 'add-auth',
       project: 'proj-skills',
       threadId: 'omt_skills_1',
       requesterId: 'ou_maint_1',
       stage: 'coding',
-      specBranch: specWt.branch,
-      specWorktreePath: specWt.worktreePath,
+      branch: wt.branch,
       revisionRound: 1,
       flaggedDecisions: [],
       checkedDecisions: [],
@@ -342,19 +339,13 @@ exit 1
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
-    const codeWt = await wm.provisionCodeWorktree({ project, task: savedTask });
-    const task = store.updateWorkflowState('proj-skills', 'add-auth', (cur) => ({
-      ...cur,
-      codeBranch: codeWt.branch,
-      codeWorktreePath: codeWt.worktreePath,
-    }));
 
     const sandbox = new BwrapSandbox();
     const readDevRes = await sandbox.executeBash({
       specovoHome: homeDir,
       project,
       task,
-      stage: 'post_gate_1',
+      callerRole: 'subagent_cli',
       command: `ls -1 "${store.paths.developmentSkillsDir}" && head -n 3 "${path.join(store.paths.developmentSkillsDir, 'live-verify', 'SKILL.md')}"`,
     });
     if (isHostNamespaceSeccompBlocked(readDevRes.stderr, readDevRes.exitCode)) {
@@ -376,7 +367,7 @@ exit 1
         specovoHome: homeDir,
         project,
         task,
-        stage: 'post_gate_1',
+        callerRole: 'subagent_cli',
         command: `cat "${hiddenPath}" || ls -1 "${hiddenPath}"`,
       });
       expect(hiddenRes.exitCode).not.toBe(0);
@@ -386,7 +377,7 @@ exit 1
       specovoHome: homeDir,
       project,
       task,
-      stage: 'post_gate_1',
+      callerRole: 'subagent_cli',
       command: `echo "tampered" > "${path.join(store.paths.developmentSkillsDir, 'tdd', 'SKILL.md')}"`,
     });
     expect(writeRes.exitCode).not.toBe(0);
@@ -449,12 +440,14 @@ exit 1
     const homeDir = path.join(tmpRoot, 'specovo-home');
 
     // Seed pre-upgrade layout containing legacy `skills/cli/`, migrated `skills/workflow/herdr/`,
-    // and obsolete subdirectories under `subagent/` and `development/`.
+    // retired `create-verification-skill` / `maintain-verification-skill`, and obsolete subdirectories.
     const staleDirs = [
       path.join(homeDir, 'skills', 'cli', 'live-verify'),
       path.join(homeDir, 'skills', 'workflow', 'herdr'),
       path.join(homeDir, 'skills', 'subagent', 'obsolete-runner'),
       path.join(homeDir, 'skills', 'development', 'obsolete-check'),
+      path.join(homeDir, 'skills', 'development', 'create-verification-skill'),
+      path.join(homeDir, 'skills', 'development', 'maintain-verification-skill'),
     ];
     for (const dir of staleDirs) {
       await fs.mkdir(dir, { recursive: true });
@@ -472,6 +465,14 @@ exit 1
     await expect(
       fs.access(path.join(homeDir, 'skills', 'development', 'obsolete-check')),
     ).rejects.toThrow();
+    await expect(
+      fs.access(path.join(homeDir, 'skills', 'development', 'create-verification-skill')),
+    ).rejects.toThrow();
+    await expect(
+      fs.access(path.join(homeDir, 'skills', 'development', 'maintain-verification-skill')),
+    ).rejects.toThrow();
+    const stagedDevDirs = (await fs.readdir(path.join(homeDir, 'skills', 'development'))).sort();
+    expect(stagedDevDirs).toEqual([...DEVELOPMENT_SKILL_NAMES].sort());
 
     const topNamespaces = (await fs.readdir(path.join(homeDir, 'skills'))).sort();
     expect(topNamespaces).toEqual(['development', 'subagent', 'workflow']);
