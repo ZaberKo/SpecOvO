@@ -587,7 +587,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(page1Json).toContain("https://feishu.cn/docx/doxcn_oauth");
     expect(page1Json).toContain("Coder=pi/openai-codex/gpt-5");
 
-    // 3. Regular Member switches to page 2 cleanly
+    // 3. Regular Member switches to page 2 cleanly (including stringified Feishu callback values like `"2"`)
     const page2Res = await dashboard.handleCardAction({
       operator: { open_id: "ou_member_1" },
       context: { open_message_id: pinned.messageId },
@@ -596,7 +596,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           projectId: "demo-app",
           action: DASHBOARD_CARD_ACTIONS.SET_PAGE,
           tab: "active",
-          page: 2,
+          page: "2" as unknown as number,
         },
       },
     });

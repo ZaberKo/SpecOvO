@@ -874,7 +874,9 @@ export class GateWorkflowEngine {
       const riskTier = task.riskTier ?? 'green';
       const flagged =
         riskTier === 'yellow'
-          ? task.flaggedDecisions.map((id) => ({ id, label: id }))
+          ? task.flaggedDecisions.length > 0
+            ? task.flaggedDecisions.map((id) => ({ id, label: id }))
+            : [{ id: 'confirm_review', label: 'Confirm Review Cloud Doc findings before approval' }]
           : [];
       const newSessionId = `${project.id}--${slug}--${gate}--r${round}--${randomUUID().slice(0, 8)}`;
       const controller = new ApprovalCardsController({

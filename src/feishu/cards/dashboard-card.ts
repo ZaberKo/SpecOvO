@@ -881,9 +881,10 @@ export class ProjectDashboardController {
     const projectId =
       typeof value.projectId === "string" ? value.projectId.trim() : "";
     const tab: DashboardTab = isDashboardTab(value.tab) ? value.tab : "active";
+    const parsedPage = Number(value.page);
     const page =
-      typeof value.page === "number" && Number.isFinite(value.page) && value.page >= 1
-        ? Math.floor(value.page)
+      Number.isFinite(parsedPage) && parsedPage >= 1
+        ? Math.floor(parsedPage)
         : 1;
     const taskSlug =
       typeof value.taskSlug === "string" ? value.taskSlug.trim() : "";
