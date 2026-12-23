@@ -628,7 +628,7 @@ export class ProjectOnboardingWorkflow {
    * Submits the authored baseline `spec/` change package through the standard Gate-1
    * pre-review auditor, single-page folded Cloud Doc, and `Maintainer` DM approval cards.
    * Once approved by a verified `Maintainer`, `GateWorkflowEngine` merges the baseline
-   * `spec/` into `Spec Repo` `baseBranch`, syncs living Cloud Docs, and flips `initialized: true`.
+   * `spec/` into `Spec Repo` `main`, syncs living Cloud Docs, and flips `initialized: true`.
    */
   public async submitBaselineForApproval(
     projectId: string,

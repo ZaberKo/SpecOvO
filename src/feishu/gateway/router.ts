@@ -193,8 +193,7 @@ function isValidGitBranchRef(branch: string): boolean {
  * Deterministically validates zero-path project binding arguments extracted from natural
  * language (rejecting host filesystem paths, `file://`, `..`, and CLI option injection):
  * - `target`: either a safe project identifier (`SAFE_IDENTIFIER_PATTERN`) or a remote Git URL (`https://`, `http://`, `ssh://`, `git@`)
- * - `projectId` (optional): explicit project ID override
- * - `baseBranch` (optional): explicit base branch name
+ * - `projectId` (optional): explicit project name override
  */
 export function validateUnboundBindTarget(input: {
   readonly target: string;

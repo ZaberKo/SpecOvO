@@ -2419,7 +2419,7 @@ export class ThreadOrchestratorManager {
         };
       }
 
-      // 5. Build lean system prompt (14 workflow + lark skills come from `createPiSkillsExtension` `<available_skills>`).
+      // 5. Build lean system prompt (15 workflow + lark skills come from `createPiSkillsExtension` `<available_skills>`).
       const legacyCustomSection =
         onboardingMode === 'legacy_bootstrap' &&
         legacyProbeSummary !== null &&

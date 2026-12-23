@@ -795,7 +795,7 @@ function pruneLegacyAndStaleSkillDirectoriesSync(paths: PlatformSkillPathsInput)
 
 /**
  * Synchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
- * 1. `skills/workflow/`: 6 `spec-*` workflow skills + 8 curated `lark-*` skills
+ * 1. `skills/workflow/`: 7 workflow skills (6 `spec-*` + `feishu-control`) + 8 curated `lark-*` skills
  * 2. `skills/subagent/`: `coding-harnesses` (+ `references/{claude,codex,agy,pi}.md`) + official `herdr`
  * 3. `skills/development/`: 7 external `Coder`/`Reviewer` engineering & verification skills
  */
