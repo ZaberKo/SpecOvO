@@ -21,17 +21,17 @@ import {
   type SandboxedBashRequest,
   type TaskAgentState,
 } from '../../src/agents/index.js';
-import { DualWorktreeManager, runGit } from '../../src/execution/index.js';
+import { SingleWorktreeManager, runGit } from '../../src/execution/index.js';
 import {
   SpecovoStore,
   resolveEffectiveConfigFromLayers,
 } from '../../src/storage/index.js';
 
-describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semantic Rework Evaluation', () => {
+describe('Task 4.1: Single-Worktree Spec-Apply Runner, Unshackled Herdr Supervision & Semantic Rework', () => {
   let tempRoot: string;
   let specovoHome: string;
-  let specWorktreeDir: string;
-  let codeWorktreeDir: string;
+  let worktreeDir: string;
+  let artifactsDir: string;
 
   const globalConfig: Config = {
     workflow: {
@@ -60,64 +60,46 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
   beforeEach(async () => {
     tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-agents-apply-'));
     specovoHome = path.join(tempRoot, 'specovo-home');
-    specWorktreeDir = path.join(
-      specovoHome,
-      'projects',
-      'proj-beta',
-      'worktrees',
-      'add-export',
-      'spec',
-    );
-    codeWorktreeDir = path.join(
-      specovoHome,
-      'projects',
-      'proj-beta',
-      'worktrees',
-      'add-export',
-      'code',
-    );
+    worktreeDir = path.join(specovoHome, 'projects', 'proj-beta', 'worktrees', 'add-export');
+    artifactsDir = path.join(specovoHome, 'projects', 'proj-beta', 'artifacts', 'add-export');
 
-    await fs.mkdir(path.join(specWorktreeDir, 'specs', 'export'), { recursive: true });
-    await fs.mkdir(path.join(specWorktreeDir, 'changes', 'archive', '2026-12-01-old'), {
+    const specRoot = path.join(worktreeDir, 'spec');
+    await fs.mkdir(path.join(specRoot, 'specs', 'export'), { recursive: true });
+    await fs.mkdir(path.join(specRoot, 'changes', 'archive', '2026-12-01-old'), {
       recursive: true,
     });
-    await fs.mkdir(
-      path.join(specWorktreeDir, 'changes', 'add-export', 'specs', 'export'),
-      { recursive: true },
-    );
-    await fs.mkdir(codeWorktreeDir, { recursive: true });
+    await fs.mkdir(path.join(specRoot, 'changes', 'add-export', 'specs', 'export'), {
+      recursive: true,
+    });
+    await fs.mkdir(artifactsDir, { recursive: true });
 
-    await fs.writeFile(path.join(specWorktreeDir, 'OVERVIEW.md'), '# Overview\n', 'utf8');
-    await fs.writeFile(path.join(specWorktreeDir, 'CONSTITUTION.md'), '# Constitution\n', 'utf8');
-    await fs.writeFile(
-      path.join(specWorktreeDir, 'specs', 'export', 'csv.md'),
-      '# CSV Spec\n',
-      'utf8',
-    );
-    await runGit(specWorktreeDir, ['init', '--initial-branch=develop']);
-    await runGit(specWorktreeDir, ['config', 'user.email', 'test@specovo.local']);
-    await runGit(specWorktreeDir, ['config', 'user.name', 'SpecOvO Test']);
-    await runGit(specWorktreeDir, ['add', 'OVERVIEW.md', 'CONSTITUTION.md', 'specs']);
-    await runGit(specWorktreeDir, ['commit', '-m', 'Baseline spec on develop']);
-    await runGit(specWorktreeDir, ['checkout', '-b', 'specovo/spec/add-export']);
+    await fs.writeFile(path.join(specRoot, 'OVERVIEW.md'), '# Overview\n', 'utf8');
+    await fs.writeFile(path.join(specRoot, 'CONSTITUTION.md'), '# Constitution\n', 'utf8');
+    await fs.writeFile(path.join(specRoot, 'specs', 'export', 'csv.md'), '# CSV Spec\n', 'utf8');
+    await runGit(worktreeDir, ['init', '--initial-branch=develop']);
+    await runGit(worktreeDir, ['config', 'user.email', 'test@specovo.local']);
+    await runGit(worktreeDir, ['config', 'user.name', 'SpecOvO Test']);
+    await runGit(worktreeDir, ['add', 'spec']);
+    await runGit(worktreeDir, ['commit', '-m', 'Baseline spec on develop']);
+    await runGit(worktreeDir, ['checkout', '-b', 'specovo/add-export']);
 
     await fs.writeFile(
-      path.join(specWorktreeDir, 'changes', 'add-export', 'proposal.md'),
+      path.join(specRoot, 'changes', 'add-export', 'proposal.md'),
       '# Proposal: Add Export\n',
       'utf8',
     );
     await fs.writeFile(
-      path.join(specWorktreeDir, 'changes', 'add-export', 'specs', 'export', 'csv.md'),
+      path.join(specRoot, 'changes', 'add-export', 'specs', 'export', 'csv.md'),
       '## ADDED Requirements\n### CSV Export\nSHALL export rows.\n',
       'utf8',
     );
     await fs.writeFile(
-      path.join(specWorktreeDir, 'changes', 'add-export', 'tasks.md'),
+      path.join(specRoot, 'changes', 'add-export', 'tasks.md'),
       '- [ ] 1.1 Implement CSV export\n',
       'utf8',
     );
-    await runGit(specWorktreeDir, ['add', 'changes/add-export']);
-    await runGit(specWorktreeDir, ['commit', '-m', 'plan(add-export): draft change package']);
+    await runGit(worktreeDir, ['add', 'spec/changes/add-export']);
+    await runGit(worktreeDir, ['commit', '-m', 'plan(add-export): draft change package']);
 
     projectConfig = {
       name: 'proj-beta',
@@ -128,12 +110,13 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
     };
   });
 
-  it('resolves 4-layer development.{coder,reviewer} inheritance (including pi harness), strips Reviewer continuation flags, and points Reviewer to skills/development/live-verify/SKILL.md', () => {
+  it('resolves 4-layer development.{coder,reviewer} inheritance (including pi harness & herdrIdleTimeoutMinutes), strips Reviewer continuation flags, and points Reviewer to single-worktree <worktree>/spec/ and live-verify/SKILL.md', () => {
     const resolved = resolveEffectiveConfigFromLayers({
       globalConfig,
       projectOverrideConfig: {
         development: {
           coder: { model: 'claude-opus-4-6' },
+          herdrIdleTimeoutMinutes: 20,
         },
       },
       taskState: {
@@ -157,14 +140,17 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
       permission: 'auto',
       args: [],
     });
+    expect(resolved.development.herdrIdleTimeoutMinutes).toBe(20);
 
     const reviewerPrompt = buildReviewerCliPrompt({
       changeSlug: 'add-export',
-      specWorktreePath: specWorktreeDir,
-      codeWorktreePath: codeWorktreeDir,
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
       skillsDirPath: path.join(specovoHome, 'skills', 'development'),
       round: 1,
     });
+    expect(reviewerPrompt).toContain(`Single workflow Git worktree: \`${worktreeDir}\``);
+    expect(reviewerPrompt).toContain(`${worktreeDir}/spec/changes/add-export`);
     expect(reviewerPrompt).toContain('skills/development/live-verify/SKILL.md');
     expect(reviewerPrompt).not.toContain('spec-verify/SKILL.md');
 
@@ -179,7 +165,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
     ).toEqual(['--continue', '--verbose']);
   });
 
-  it('refuses execution before Gate-1 Maintainer approval', async () => {
+  it('refuses execution before Gate-1 Maintainer approval unless requireGate1Approval is false', async () => {
     const unapprovedTask: TaskAgentState = {
       slug: 'add-export',
       project: 'proj-beta',
@@ -194,8 +180,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
         globalConfig,
         projectConfig,
         taskState: unapprovedTask,
-        codeWorktreePath: codeWorktreeDir,
-        specWorktreePath: specWorktreeDir,
+        worktreePath: worktreeDir,
         bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
       }),
     ).rejects.toMatchObject({ code: 'GATE1_LOCK_REQUIRED' });
@@ -205,7 +190,12 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
     const sameHarnessGlobal: Config = {
       workflow: globalConfig.workflow,
       development: {
-        coder: { harness: 'claude', model: 'claude-sonnet-4-6', permission: 'auto', args: ['--continue'] },
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          permission: 'auto',
+          args: ['--continue'],
+        },
       },
     };
     const approvedTask: TaskAgentState = {
@@ -228,8 +218,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
       globalConfig: sameHarnessGlobal,
       projectConfig,
       taskState: approvedTask,
-      codeWorktreePath: codeWorktreeDir,
-      specWorktreePath: specWorktreeDir,
+      worktreePath: worktreeDir,
       heartbeatIntervalMs: 15,
       onHeartbeat(ev) {
         heartbeats.push(ev);
@@ -238,7 +227,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
         bashRequests.push(req);
         if (req.env?.SPECOVO_CLI_SLOT === 'coder') {
           await fs.writeFile(
-            path.join(specWorktreeDir, 'changes', 'add-export', 'tasks.md'),
+            path.join(worktreeDir, 'spec', 'changes', 'add-export', 'tasks.md'),
             '- [x] 1.1 Implement CSV export\n',
             'utf8',
           );
@@ -300,10 +289,11 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
     expect(new Set(sessionIds).size).toBe(4);
 
     for (const req of bashRequests) {
-      expect(req.stage).toBe('post_gate_1');
-      expect(req.command).toContain(specWorktreeDir);
+      expect(req.worktreePath).toBe(worktreeDir);
+      expect(req.command).toContain(worktreeDir);
       expect(req.command).toContain('changes/archive/');
       expect(req.env?.SPECOVO_SKILLS_DIR).toBe(path.join(specovoHome, 'skills', 'development'));
+      expect(req.env?.SPECOVO_PROOF_ARTIFACTS_DIR).toBe(artifactsDir);
     }
 
     expect(bashRequests[2]!.command).toContain('Missing error-path test for malformed CSV row');
@@ -312,7 +302,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
     );
   });
 
-  it('escalates to exhausted_rework without maxReworkRounds config when identical Must Fix defects repeat across rounds without progress', async () => {
+  it('escalates to exhausted_rework when identical Must Fix defects repeat across rounds without progress', async () => {
     const approvedTask: TaskAgentState = {
       slug: 'add-export',
       project: 'proj-beta',
@@ -327,8 +317,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
       globalConfig,
       projectConfig,
       taskState: approvedTask,
-      codeWorktreePath: codeWorktreeDir,
-      specWorktreePath: specWorktreeDir,
+      worktreePath: worktreeDir,
       heartbeatIntervalMs: 0,
       bashExecutor: async (req) => {
         if (req.env?.SPECOVO_CLI_SLOT === 'coder') {
@@ -345,45 +334,21 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
 
     const outcome = await handle.result;
     expect(outcome.status).toBe('exhausted_rework');
-    // Stops immediately on round 2 when identical Must Fix repeats without progress!
     expect(outcome.roundsUsed).toBe(2);
     expect(outcome.cliInvocations).toHaveLength(4);
     expect(outcome.reviewerReport?.mustFix).toHaveLength(1);
     expect(handle.latestHeartbeat()?.stage).toBe('blocked');
   });
 
-  it('enforces Bot-only Spec authority while allowing Bot-committed steerSubagent Spec updates to run an incremental Coder pass', async () => {
+  it('supports live steerSubagent incremental Coder passes in the existing single worktree', async () => {
     const approvedTask: TaskAgentState = {
       slug: 'add-export',
       project: 'proj-beta',
-      threadId: 'omt_lock',
+      threadId: 'omt_steer',
       requesterId: 'ou_member_1',
       stage: 'coding',
       gate1ApprovedBy: 'ou_maint_1',
     };
-
-    const rogueHandle = await startSpecApplySubagent({
-      specovoHome,
-      globalConfig,
-      projectConfig,
-      taskState: approvedTask,
-      codeWorktreePath: codeWorktreeDir,
-      specWorktreePath: specWorktreeDir,
-      heartbeatIntervalMs: 0,
-      bashExecutor: async () => {
-        await fs.appendFile(
-          path.join(specWorktreeDir, 'CONSTITUTION.md'),
-          '\n- Unauthorized constitution edit\n',
-          'utf8',
-        );
-        return { exitCode: 0, stdout: 'done', stderr: '' };
-      },
-    });
-
-    await expect(rogueHandle.result).rejects.toMatchObject({
-      code: 'SPEC_LOCK_VIOLATION',
-    });
-    await runGit(specWorktreeDir, ['checkout', '--', 'CONSTITUTION.md']);
 
     const coderPromptsSeen: string[] = [];
     let unblockFirstCoder!: () => void;
@@ -406,8 +371,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
       globalConfig,
       projectConfig,
       taskState: approvedTask,
-      codeWorktreePath: codeWorktreeDir,
-      specWorktreePath: specWorktreeDir,
+      worktreePath: worktreeDir,
       heartbeatIntervalMs: 0,
       bashExecutor: async (req) => {
         if (req.env?.SPECOVO_CLI_SLOT === 'coder') {
@@ -428,19 +392,16 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
 
     await firstCoderEntered;
     await fs.appendFile(
-      path.join(specWorktreeDir, 'changes', 'add-export', 'proposal.md'),
+      path.join(worktreeDir, 'spec', 'changes', 'add-export', 'proposal.md'),
       '\n- Added phone column via live Bot steer\n',
       'utf8',
     );
-    await runGit(specWorktreeDir, ['add', 'changes/add-export/proposal.md']);
-    await runGit(specWorktreeDir, ['commit', '-m', 'plan(add-export): add phone column from steer']);
-    const newBotShaRes = await runGit(specWorktreeDir, ['rev-parse', 'HEAD']);
-    const newBotSha = newBotShaRes.stdout.trim();
+    await runGit(worktreeDir, ['add', 'spec/changes/add-export/proposal.md']);
+    await runGit(worktreeDir, ['commit', '-m', 'plan(add-export): add phone column from steer']);
 
     const steeredOk = await steeredHandle.steerSubagent({
-      guidance: 'Re-read changes/add-export/proposal.md and add the phone column incrementally.',
+      guidance: 'Re-read spec/changes/add-export/proposal.md and add the phone column incrementally.',
       steeredBy: 'ou_member_1',
-      updatedSpecCommitSha: newBotSha,
     });
     expect(steeredOk).toBe(true);
     releaseFirstCoder();
@@ -451,7 +412,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
     expect(coderPromptsSeen[1]).toContain('add the phone column incrementally');
   });
 
-  it('drives interactive Herdr Coder + fresh Reviewer panes through generic Subagent reading coding-harnesses + native `herdr` in `bash` + `report_progress` + `ask_bot`', async () => {
+  it('drives interactive Herdr Coder + fresh Reviewer panes through unshackled generic Subagent in a flattened single worktree', async () => {
     const supRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-exec-sup-'));
     const supHome = path.join(supRoot, 'specovo-home');
     const supRepo = path.join(supRoot, 'target-repo');
@@ -489,7 +450,7 @@ describe('Generic Subagent Herdr Supervision (coding-harnesses + herdr) & Semant
       globalAdmins: ['ou_admin_1'],
     });
 
-    const mockBinDir = path.join(store.paths.taskArtifactsDir('proj-sup', 'live-relay'), 'mock-bin');
+    const mockBinDir = path.join(store.paths.workflowArtifactsDir('proj-sup', 'live-relay'), 'mock-bin');
     await fs.mkdir(mockBinDir, { recursive: true });
     const mockClaude = path.join(mockBinDir, 'claude');
     await fs.writeFile(
@@ -542,18 +503,18 @@ rl.on("line", async (line) => {
       members: ['ou_member_1'],
     });
 
-    const wm = new DualWorktreeManager({ store });
-    const specWt = await wm.provisionSpecWorktree({ project: supProj, slug: 'live-relay' });
-    const task = {
+    const wm = new SingleWorktreeManager({ store });
+    const wt = await wm.provisionWorktree({ project: supProj, slug: 'live-relay' });
+    const task: TaskAgentState = {
       slug: 'live-relay',
       project: 'proj-sup',
       threadId: 'omt_sup_1',
       requesterId: 'ou_member_1',
-      stage: 'coding' as const,
-      specWorktreePath: specWt.worktreePath,
+      stage: 'coding',
+      branch: wt.branch,
+      worktreePath: wt.worktreePath,
       gate1ApprovedBy: 'ou_maint_1',
     };
-    const codeWt = await wm.provisionCodeWorktree({ project: supProj, task });
     store.writeWorkflowState({
       slug: 'live-relay',
       project: 'proj-sup',
@@ -561,6 +522,7 @@ rl.on("line", async (line) => {
       threadId: 'omt_sup_1',
       requesterId: 'ou_member_1',
       stage: 'coding',
+      branch: wt.branch,
       revisionRound: 0,
       flaggedDecisions: [],
       checkedDecisions: [],
@@ -576,7 +538,7 @@ rl.on("line", async (line) => {
     });
 
     const startCoderViaNativeHerdrCmd = [
-      `WS=$(herdr workspace create --cwd ${JSON.stringify(codeWt.worktreePath)} --label coder --no-focus --env PATH=${JSON.stringify(`${mockBinDir}:${path.dirname(herdrBin)}:${process.env.PATH ?? '/usr/bin:/bin'}`)})`,
+      `WS=$(herdr workspace create --cwd ${JSON.stringify(wt.worktreePath)} --label coder --no-focus --env PATH=${JSON.stringify(`${mockBinDir}:${path.dirname(herdrBin)}:${process.env.PATH ?? '/usr/bin:/bin'}`)})`,
       `PANE=$(node -e 'const d = JSON.parse(process.argv[1]); console.log((d.result || d).root_pane.pane_id);' "$WS")`,
       `sleep 0.4`,
       `herdr agent start coder --kind claude --pane "$PANE" --timeout 15000`,
@@ -591,7 +553,7 @@ rl.on("line", async (line) => {
       `sleep 0.1`,
       `herdr agent wait coder --until idle --until done --timeout 15000`,
       `herdr agent read coder --lines 40`,
-      `RWS=$(herdr workspace create --cwd ${JSON.stringify(codeWt.worktreePath)} --label reviewer-r1 --no-focus --env PATH=${JSON.stringify(`${mockBinDir}:${path.dirname(herdrBin)}:${process.env.PATH ?? '/usr/bin:/bin'}`)})`,
+      `RWS=$(herdr workspace create --cwd ${JSON.stringify(wt.worktreePath)} --label reviewer-r1 --no-focus --env PATH=${JSON.stringify(`${mockBinDir}:${path.dirname(herdrBin)}:${process.env.PATH ?? '/usr/bin:/bin'}`)})`,
       `RPANE=$(node -e 'const d = JSON.parse(process.argv[1]); console.log((d.result || d).root_pane.pane_id);' "$RWS")`,
       `sleep 0.4`,
       `herdr agent start reviewer-r1 --kind claude --pane "$RPANE" --timeout 15000`,
@@ -621,7 +583,6 @@ rl.on("line", async (line) => {
     };
 
     fauxSup.setResponses([
-      // Step 1: Generic Subagent reads `coding-harnesses/references/claude.md`, calls `report_progress`, and runs native `herdr` CLI via `bash`!
       (ctx) => {
         const info = extractPromptAndTools(ctx);
         observedSubagentTools = info.tools;
@@ -646,7 +607,6 @@ rl.on("line", async (line) => {
           { stopReason: 'toolUse' },
         );
       },
-      // Step 2: Generic Subagent sees CODER_QUESTION in herdr output and parks via `ask_bot`!
       (ctx) => {
         const allMessagesJson = JSON.stringify(ctx.messages);
         expect(allMessagesJson).toContain('--permission-mode');
@@ -661,7 +621,6 @@ rl.on("line", async (line) => {
           { stopReason: 'toolUse' },
         );
       },
-      // Step 3: Woken by `deliverBotReply` -> relays answer to live Coder & runs fresh Reviewer via native `herdr` in `bash`!
       (ctx) => {
         expect(JSON.stringify(ctx.messages.at(-1))).toContain('用本地 5432 测试端口就行');
         return fauxAssistantMessage(
@@ -676,7 +635,6 @@ rl.on("line", async (line) => {
           { stopReason: 'toolUse' },
         );
       },
-      // Step 4: Reviewer passed -> returns final fenced ```json ... ``` summary
       (ctx) => {
         expect(JSON.stringify(ctx.messages.at(-1))).toContain('REVIEWER_ALL_GREEN');
         return fauxAssistantMessage(
@@ -722,9 +680,8 @@ rl.on("line", async (line) => {
       specovoHome: supHome,
       globalConfig: supGlobal,
       projectConfig: supProj,
-      taskState: { ...task, codeWorktreePath: codeWt.worktreePath },
-      codeWorktreePath: codeWt.worktreePath,
-      specWorktreePath: specWt.worktreePath,
+      taskState: task,
+      worktreePath: wt.worktreePath,
       useHerdrSupervisor: true,
       useOuterBwrapForHerdr: true,
       herdrBinary: herdrBin,
@@ -751,7 +708,15 @@ rl.on("line", async (line) => {
     });
 
     const outcome = await handle.result;
-    expect(observedSubagentTools).toEqual(['ask_bot', 'bash', 'read', 'report_progress']);
+    // Generic Subagent now has unshackled write & edit tools alongside read/bash/ask_bot/report_progress!
+    expect(observedSubagentTools).toEqual([
+      'ask_bot',
+      'bash',
+      'edit',
+      'read',
+      'report_progress',
+      'write',
+    ]);
     expect(observedSubagentPrompt).toContain('<name>coding-harnesses</name>');
     expect(observedSubagentPrompt).toContain('<name>herdr</name>');
     expect(observedSubagentPrompt).not.toContain('<name>spec-grill</name>');
@@ -759,7 +724,7 @@ rl.on("line", async (line) => {
     expect(observedAsk?.question).toContain('5432 or 5433');
     expect(reportedProgress.some((p) => p.stage === 'blocked')).toBe(true);
     expect(reportedProgress.some((p) => p.stage === 'verifying')).toBe(true);
-    expect(await fs.readFile(path.join(codeWt.worktreePath, 'port.txt'), 'utf8')).toBe('5432\n');
+    expect(await fs.readFile(path.join(wt.worktreePath, 'port.txt'), 'utf8')).toBe('5432\n');
     expect(outcome.reviewerReport?.implicitDecisions[0]?.headline).toContain('5432');
   }, 30_000);
 });

@@ -7,12 +7,7 @@ import path from 'node:path';
 import { createModels } from '@earendil-works/pi-ai/models';
 import type { Models } from '@earendil-works/pi-ai';
 import type { HarnessSettings, ModelRef } from '@earendil-works/pi-durable';
-import {
-  BwrapSandbox,
-  SPEC_REPO_BRANCH,
-  getRefSha,
-  isGitRepository,
-} from '../execution/index.js';
+import { BwrapSandbox } from '../execution/index.js';
 import {
   SpecovoStore,
   resolveEffectiveConfigFromLayers,
@@ -32,7 +27,6 @@ import {
 import {
   SubagentReplyPayloadSchema,
   SubagentReplySignal,
-  assertLockedSpecUnchanged,
   ensurePlatformSkillsStaged,
   extractLastJsonFence,
   startGenericSubagent,
@@ -69,7 +63,6 @@ import {
 export {
   SubagentReplyPayloadSchema,
   SubagentReplySignal,
-  assertLockedSpecUnchanged,
   type PendingSubagentQuestion,
   type SubagentReplyPayload,
 };
@@ -124,24 +117,33 @@ export interface StartSpecApplySubagentOptions {
   readonly taskState: TaskAgentState;
   readonly runtimeOverrides?: RuntimeDevelopmentOverrides;
   readonly globalAdmins?: readonly string[];
-  readonly codeWorktreePath: string;
-  readonly specWorktreePath: string;
+  /** Flattened single workflow Git worktree (`projects/<project>/worktrees/<slug>/`). */
+  readonly worktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
+  readonly codeWorktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
+  readonly specWorktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
   readonly bashExecutor?: SandboxedBashExecutor;
   readonly herdrController?: TaskHerdrSessionController;
   readonly herdrBinary?: string;
   /**
-   * Runs the async generic `Subagent` (`read` + `bash` + `report_progress` + `ask_bot`
+   * Runs the async generic `Subagent` (`read` + `write` + `edit` + `bash` + `report_progress` + `ask_bot`
    * + `<available_skills>`) reading `coding-harnesses` and driving native `herdr` CLI commands
    * over the task-scoped `Herdr` server (`HERDR_ENV=1`, `HERDR_SOCKET_PATH`).
    */
   readonly useHerdrSupervisor?: boolean;
   readonly useOuterBwrapForHerdr?: boolean;
+  /** @deprecated 4-stage ceilings are retired; accepted as optional no-op for transitional callers. */
   readonly sandboxStage?: 'post_gate_1' | 'post_gate_2_sync';
   readonly archivedChangeRelativePath?: string;
+  /** @deprecated Pre-sync guard is retired; ignored. */
   readonly approvedSpecCommitSha?: string;
+  /** @deprecated Pre-sync guard is retired; ignored. */
   readonly worktreePort?: WorktreeLifecyclePort;
+  /** Set to `false` when a verified Maintainer fast-tracks `spec-apply` without a separate Plan Approval round. */
+  readonly requireGate1Approval?: boolean;
   readonly models?: Models;
   readonly subagentModel?: ModelRef;
   readonly safetyMaxRounds?: number;
@@ -401,6 +403,8 @@ function createHerdrHostBashExecutor(
       ...(req.env ?? {}),
       PATH: pathParts.join(path.delimiter),
     };
+    delete mergedEnv.SPECOVO_BOT_SOCK;
+    delete mergedEnv.SPECOVO_BOT_TOKEN;
 
     return new Promise((resolve) => {
       const child = spawn('/bin/bash', ['-lc', req.command], {
@@ -498,8 +502,7 @@ function buildSimulatedPassCommand(params: {
   readonly slot: ExternalCliSlot;
   readonly role: ResolvedDevelopmentRoleConfig;
   readonly prompt: string;
-  readonly codeWorktreePath: string;
-  readonly specWorktreePath: string;
+  readonly worktreePath: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
   readonly sessionId: string;
@@ -526,7 +529,7 @@ function buildSimulatedPassCommand(params: {
       SPECOVO_CLI_SLOT: params.slot,
       SPECOVO_CLI_HARNESS: params.role.harness,
       SPECOVO_CLI_SESSION_ID: params.sessionId,
-      SPECOVO_ACTIVE_SPEC_ROOT: params.specWorktreePath,
+      SPECOVO_ACTIVE_SPEC_ROOT: path.join(params.worktreePath, 'spec'),
       ...(params.artifactsDirPath ? { SPECOVO_PROOF_ARTIFACTS_DIR: params.artifactsDirPath } : {}),
       ...(params.skillsDirPath ? { SPECOVO_SKILLS_DIR: params.skillsDirPath } : {}),
     },
@@ -534,24 +537,48 @@ function buildSimulatedPassCommand(params: {
 }
 
 /**
- * Launches post-Gate-1 `spec-apply` background execution with ZERO bespoke workflow tools
- * and ZERO hardcoded CLI flag builders:
+ * Launches background `spec-apply` + fresh-session `spec-verify` execution inside the single
+ * flattened workflow worktree (`projects/<project>/worktrees/<slug>/`):
  * - When `useHerdrSupervisor` is enabled, delegates to SpecOvO's single generic `Subagent`
- *   (`startGenericSubagent` with `read` + `bash` + `report_progress` + `ask_bot` + 12 scoped `<available_skills>`),
- *   injecting the merged `development.{coder,reviewer}` JSON so `Subagent` reads `coding-harnesses`
- *   (`SKILL.md` + `references/<harness>.md`) and drives `herdr` natively in `bash`.
+ *   (`startGenericSubagent` with unshackled `read`/`write`/`edit`/`bash`/`report_progress`/`ask_bot`
+ *   and 12 scoped `<available_skills>`), injecting the merged `development.{coder,reviewer}` JSON
+ *   so `Subagent` reads `coding-harnesses` and drives `herdr` natively in `bash`.
  * - When `useHerdrSupervisor` is false (simulated `bashExecutor` test mode), runs the deterministic
  *   `Coder` + fresh-session `Reviewer` test loop against `bashExecutor`.
  */
 export async function startSpecApplySubagent(
   options: StartSpecApplySubagentOptions,
 ): Promise<SpecApplyExecutionHandle> {
-  if (!isTaskGate1Approved(options.projectConfig, options.taskState, options.globalAdmins)) {
+  if (
+    options.requireGate1Approval !== false &&
+    !isTaskGate1Approved(options.projectConfig, options.taskState, options.globalAdmins)
+  ) {
     throw new AgentRuntimeError(
       'GATE1_LOCK_REQUIRED',
       `Task "${options.taskState.slug}" cannot start spec-apply before verified Maintainer Gate-1 approval`,
     );
   }
+
+  const resolvedWorktreePath = path.resolve(
+    options.worktreePath ??
+      options.codeWorktreePath ??
+      options.specWorktreePath ??
+      (() => {
+        if (!options.specovoHome) {
+          throw new AgentRuntimeError(
+            'PATH_BOUNDARY_VIOLATION',
+            'worktreePath (or specovoHome) is required for spec-apply execution',
+          );
+        }
+        return path.join(
+          path.resolve(options.specovoHome),
+          'projects',
+          assertSafeSegment(options.projectConfig.name, 'projectId'),
+          'worktrees',
+          assertSafeSegment(options.taskState.slug, 'changeSlug'),
+        );
+      })(),
+  );
 
   const safetyMaxRounds = options.safetyMaxRounds ?? INTERNAL_REWORK_SAFETY_CEILING;
   if (!Number.isInteger(safetyMaxRounds) || safetyMaxRounds < 1) {
@@ -582,11 +609,11 @@ export async function startSpecApplySubagent(
     const resolvedHome = path.resolve(options.specovoHome);
     const safeProj = assertSafeSegment(options.projectConfig.name, 'projectId');
     const safeSlug = assertSafeSegment(options.taskState.slug, 'changeSlug');
-    const worktreesRoot = path.join(resolvedHome, 'projects', safeProj, 'worktrees');
+    const artifactsRoot = path.join(resolvedHome, 'projects', safeProj, 'artifacts');
     if (!resolvedArtifactsDir) {
       resolvedArtifactsDir = assertWithinDirectoryBoundary(
-        worktreesRoot,
-        path.join(worktreesRoot, safeSlug, 'artifacts'),
+        artifactsRoot,
+        path.join(artifactsRoot, safeSlug),
       );
     }
     const staged = ensurePlatformSkillsStaged(resolvedHome);
@@ -597,7 +624,6 @@ export async function startSpecApplySubagent(
     }
   }
 
-  const sandboxStage = options.sandboxStage ?? 'post_gate_1';
   const abortController = new AbortController();
   const startedAt = nowFn();
 
@@ -614,13 +640,12 @@ export async function startSpecApplySubagent(
         specovoHome: options.specovoHome,
         project: options.projectConfig,
         task: options.taskState,
-        codeWorktreePath: options.codeWorktreePath,
-        specWorktreePath: options.specWorktreePath,
+        worktreePath: resolvedWorktreePath,
         ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
         ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
         ...(options.herdrBinary ? { herdrBinary: options.herdrBinary } : {}),
         useOuterBwrap: options.useOuterBwrapForHerdr ?? true,
-        sandboxStage,
+        herdrIdleTimeoutMinutes: effectiveConfig.development.herdrIdleTimeoutMinutes,
         bwrapSandbox: new BwrapSandbox(),
         ...(options.env ? { env: options.env } : {}),
       });
@@ -634,33 +659,22 @@ export async function startSpecApplySubagent(
     }
     await ownedHerdrController.ensureStarted(abortController.signal);
 
-    const approvedGate1CommitSha =
-      options.approvedSpecCommitSha ??
-      (sandboxStage === 'post_gate_1'
-        ? (options.taskState.latestApprovedSpecCommitSha ??
-            options.taskState.gate1ApprovedSpecCommitSha)
-        : undefined) ??
-      ((await isGitRepository(options.specWorktreePath))
-        ? ((await getRefSha(options.specWorktreePath, 'HEAD')) ?? undefined)
-        : undefined);
-
     const activeChangeRelDir =
-      options.archivedChangeRelativePath ?? `changes/${options.taskState.slug}`;
+      options.archivedChangeRelativePath ?? `spec/changes/${options.taskState.slug}`;
 
     const kickoffPrompt = [
-      `Supervise interactive \`spec-apply\` and fresh-pane \`spec-verify\` via Herdr for approved change \`${options.taskState.slug}\`.`,
-      `- Spec worktree: \`${options.specWorktreePath}\` (\`${activeChangeRelDir}/tasks.md\`)`,
-      `- Code worktree: \`${options.codeWorktreePath}\``,
+      `Supervise interactive \`spec-apply\` and fresh-pane \`spec-verify\` via Herdr for approved workflow \`${options.taskState.slug}\`.`,
+      `- Single workflow Git worktree (code + \`./spec/\` together): \`${resolvedWorktreePath}\` (\`${activeChangeRelDir}/tasks.md\`)`,
       ...(resolvedArtifactsDir
         ? [`- Proof artifacts dir (\`$SPECOVO_PROOF_ARTIFACTS_DIR\`): \`${resolvedArtifactsDir}\``]
         : []),
       ...(resolvedSkillsDir
-        ? [`- External development skills dir (\`$SPECOVO_SKILLS_DIR\`): \`${resolvedSkillsDir}\``]
+        ? [`- External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 5 skills): \`${resolvedSkillsDir}\``]
         : []),
       `- Effective Coder harness: \`${formatDevelopmentRoleSummary(development.coder)}\``,
       `- Effective Reviewer harness (fresh blank pane & session): \`${formatDevelopmentRoleSummary(development.reviewer)}\``,
       ...(options.gate2BugfixRemark
-        ? [`- Gate-2 revision feedback: ${options.gate2BugfixRemark}`]
+        ? [`- Revision feedback: ${options.gate2BugfixRemark}`]
         : []),
       ...(options.retryGuidance
         ? [`- Supplemental thread & live steering guidance: ${options.retryGuidance}`]
@@ -683,9 +697,9 @@ export async function startSpecApplySubagent(
 
     const genericHandle: GenericSubagentHandle = await startGenericSubagent({
       projectId: options.projectConfig.name,
+      repoPath: options.projectConfig.repoPath,
       changeSlug: options.taskState.slug,
       threadId: options.taskState.threadId,
-      baseBranch: SPEC_REPO_BRANCH,
       task: kickoffPrompt,
       mode: 'async',
       readOnly: false,
@@ -695,15 +709,8 @@ export async function startSpecApplySubagent(
       ...(subagentRole.thinkingLevel ? { thinkingLevel: subagentRole.thinkingLevel } : {}),
       ...(subagentRole.compaction ? { compaction: subagentRole.compaction } : {}),
       ...(subagentHarnessSettings ? { harnessSettings: subagentHarnessSettings } : {}),
-      cwd: options.codeWorktreePath,
-      readableRoots: [
-        resolvedWorkflowSkillsDir,
-        resolvedSubagentSkillsDir,
-        options.specWorktreePath,
-        options.codeWorktreePath,
-        resolvedArtifactsDir,
-        '/tmp',
-      ].filter((p): p is string => Boolean(p)),
+      cwd: resolvedWorktreePath,
+      worktreePath: resolvedWorktreePath,
       bashExecutor: bashExec,
       specovoHome: options.specovoHome,
       workflowSkillsDirPath: resolvedWorkflowSkillsDir,
@@ -711,11 +718,6 @@ export async function startSpecApplySubagent(
       developmentSkillsDirPath: resolvedSkillsDir,
       effectiveDevelopment: development,
       artifactsDirPath: resolvedArtifactsDir,
-      specWorktreePath: options.specWorktreePath,
-      codeWorktreePath: options.codeWorktreePath,
-      sandboxStage,
-      approvedSpecCommitSha: approvedGate1CommitSha,
-      worktreePort: options.worktreePort,
       herdrController: ownedHerdrController,
       maxTurns: subagentRole.maxTurns ?? 40,
       heartbeatIntervalMs,
@@ -798,12 +800,12 @@ export async function startSpecApplySubagent(
   assert.ok(options.bashExecutor, 'bashExecutor is required in deterministic runner mode');
   const bashExecutor = options.bashExecutor;
   const subagentConversationId = `slot-runner:${crypto.randomUUID()}`;
+
   let running = true;
   let currentStage: ProgressHeartbeatEvent['stage'] = 'coding';
   let currentAction = 'Initializing deterministic spec-apply runner';
   let currentRound = 1;
   let lastHeartbeat: ProgressHeartbeatEvent | undefined;
-  let approvedGate1CommitSha: string | undefined;
   const pendingSteeredGuidance: string[] = [];
   const cliInvocations: RecordedCliInvocation[] = [];
 
@@ -844,8 +846,7 @@ export async function startSpecApplySubagent(
       slot: params.slot,
       role: params.role,
       prompt: params.prompt,
-      codeWorktreePath: options.codeWorktreePath,
-      specWorktreePath: options.specWorktreePath,
+      worktreePath: resolvedWorktreePath,
       ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
       ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
       sessionId: params.sessionId,
@@ -853,13 +854,11 @@ export async function startSpecApplySubagent(
 
     const execRes = await bashExecutor({
       command: built.command,
-      cwd: options.codeWorktreePath,
-      stage: sandboxStage,
+      cwd: resolvedWorktreePath,
       callerRole: 'subagent_cli',
       projectId: options.projectConfig.name,
       changeSlug: options.taskState.slug,
-      specWorktreePath: options.specWorktreePath,
-      codeWorktreePath: options.codeWorktreePath,
+      worktreePath: resolvedWorktreePath,
       env: built.env,
       signal: abortController.signal,
     });
@@ -867,17 +866,6 @@ export async function startSpecApplySubagent(
     if (abortController.signal.aborted || execRes.cancelled) {
       throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'CLI pass was cancelled');
     }
-
-    await assertLockedSpecUnchanged({
-      specWorktreePath: options.specWorktreePath,
-      changeSlug: options.taskState.slug,
-      projectId: options.projectConfig.name,
-      baseBranch: SPEC_REPO_BRANCH,
-      approvedGate1CommitSha,
-      sandboxStage,
-      preSyncGuard: execRes.preSyncGuard,
-      worktreePort: options.worktreePort,
-    });
 
     const recorded: RecordedCliInvocation = {
       round: params.round,
@@ -899,15 +887,6 @@ export async function startSpecApplySubagent(
     if (resolvedSkillsDir) {
       await fs.mkdir(resolvedSkillsDir, { recursive: true });
     }
-    approvedGate1CommitSha =
-      options.approvedSpecCommitSha ??
-      (sandboxStage === 'post_gate_1'
-        ? (options.taskState.latestApprovedSpecCommitSha ??
-            options.taskState.gate1ApprovedSpecCommitSha)
-        : undefined) ??
-      ((await isGitRepository(options.specWorktreePath))
-        ? ((await getRefSha(options.specWorktreePath, 'HEAD')) ?? undefined)
-        : undefined);
 
     const heartbeatTimer =
       heartbeatIntervalMs > 0
@@ -963,8 +942,7 @@ export async function startSpecApplySubagent(
 
           const coderPrompt = buildCoderCliPrompt({
             changeSlug: options.taskState.slug,
-            specWorktreePath: options.specWorktreePath,
-            codeWorktreePath: options.codeWorktreePath,
+            worktreePath: resolvedWorktreePath,
             ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
             ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
             ...(options.archivedChangeRelativePath
@@ -1037,8 +1015,7 @@ export async function startSpecApplySubagent(
 
         const reviewerPrompt = buildReviewerCliPrompt({
           changeSlug: options.taskState.slug,
-          specWorktreePath: options.specWorktreePath,
-          codeWorktreePath: options.codeWorktreePath,
+          worktreePath: resolvedWorktreePath,
           ...(resolvedArtifactsDir ? { artifactsDirPath: resolvedArtifactsDir } : {}),
           ...(resolvedSkillsDir ? { skillsDirPath: resolvedSkillsDir } : {}),
           ...(options.archivedChangeRelativePath
@@ -1084,7 +1061,7 @@ export async function startSpecApplySubagent(
         if (latestReviewerReport.passed && latestReviewerReport.mustFix.length === 0) {
           await emitProgressAndHeartbeat(
             'outcome_review',
-            `Verification passed on round ${round}; ready for Gate-2 pre-review`,
+            `Verification passed on round ${round}; ready for acceptance review`,
             round,
           );
           return {
@@ -1153,18 +1130,10 @@ export async function startSpecApplySubagent(
     isRunning: () => running,
     latestHeartbeat: () => lastHeartbeat,
     pendingQuestion: () => undefined,
-    deliverBotReply: async (input) => {
-      if (input.updatedSpecCommitSha) {
-        approvedGate1CommitSha = input.updatedSpecCommitSha;
-      }
-      return false;
-    },
+    deliverBotReply: async () => false,
     steerSubagent: async (input) => {
       if (!running) {
         return false;
-      }
-      if (input.updatedSpecCommitSha) {
-        approvedGate1CommitSha = input.updatedSpecCommitSha;
       }
       pendingSteeredGuidance.push(
         `[Live Steering Guidance from ${input.steeredBy}]: ${input.guidance}`,

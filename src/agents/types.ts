@@ -166,12 +166,18 @@ export interface TaskAgentState {
   readonly stage: ChangeLifecycleStage;
   readonly coder?: DevelopmentRoleConfig;
   readonly reviewer?: DevelopmentRoleConfig;
+  readonly branch?: string;
   readonly codeBaseRef?: string;
   readonly codeBaseSha?: string;
   readonly codeTargetBranch?: string;
+  readonly worktreePath?: string;
+  /** @deprecated Transitional alias of `branch`. */
   readonly specBranch?: string;
+  /** @deprecated Transitional alias of `branch`. */
   readonly codeBranch?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
   readonly specWorktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
   readonly codeWorktreePath?: string;
   readonly revisionRound?: number;
   readonly reworkRound?: number;
@@ -235,12 +241,17 @@ export interface PreSyncSpecGuardReport {
 export interface SandboxedBashRequest {
   readonly command: string;
   readonly cwd: string;
-  readonly stage: SandboxCeilingStage;
+  /** @deprecated 4-stage ceilings are retired; kept optional for transitional callers. */
+  readonly stage?: SandboxCeilingStage;
   readonly callerRole?: SandboxCallerRole;
   readonly projectId: string;
   readonly changeSlug?: string;
+  readonly worktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
   readonly specWorktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
   readonly codeWorktreePath?: string;
+  /** @deprecated Per-sender mount toggling is retired; ignored. */
   readonly projectWriteAuthorized?: boolean;
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;

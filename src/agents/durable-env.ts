@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import os from 'node:os';
 import path from 'node:path';
 import type { Context } from '@earendil-works/chord/context';
 import {
@@ -38,70 +39,209 @@ export interface SandboxedEnvPolicy {
   readonly envId: string;
   readonly cwd: string;
   readonly projectId: string;
-  readonly stage: SandboxCeilingStage;
+  /** @deprecated 4-stage ceilings are retired; kept optional for transitional callers. */
+  readonly stage?: SandboxCeilingStage;
   readonly callerRole?: SandboxCallerRole;
   readonly changeSlug?: string;
+  /** @deprecated Per-sender write toggling is retired; ignored. */
   readonly projectWriteAuthorized?: boolean;
+  /** Optional `SPECOVO_HOME` root treated as masked unless overridden by a more specific allowed root inside it. */
+  readonly specovoHome?: string;
+  /** Additional masked roots (e.g. sibling repos or `reposDir`) evaluated with longest-prefix mount semantics. */
+  readonly maskedRoots?: readonly string[];
   readonly readableRoots: readonly string[];
   readonly writableRoots: readonly string[];
+  /** Files or directories mounted strictly read-only (`--ro-bind` / `EROFS` on write). */
+  readonly readOnlyPaths?: readonly string[];
+  readonly worktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
   readonly specWorktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
   readonly codeWorktreePath?: string;
   readonly readOnlyMode?: boolean;
   readonly bashExecutor: SandboxedBashExecutor;
 }
 
-const IMMUTABLE_PRE_SYNC_SPEC_SUBPATHS = [
-  'OVERVIEW.md',
-  'CONSTITUTION.md',
-  'specs',
-  path.join('changes', 'archive'),
-  path.join('spec', 'OVERVIEW.md'),
-  path.join('spec', 'CONSTITUTION.md'),
-  path.join('spec', 'specs'),
-  path.join('spec', 'changes', 'archive'),
-];
-
-function isPathInsideAnyRoot(candidatePath: string, roots: readonly string[]): boolean {
-  const resolvedCandidate = path.resolve(candidatePath);
-  for (const root of roots) {
-    try {
-      assertWithinDirectoryBoundary(root, resolvedCandidate, true);
-      return true;
-    } catch {
-      // Check next allowed root.
-    }
-  }
-  return false;
+export interface ProjectSandboxRoots {
+  readonly readableRoots: readonly string[];
+  readonly writableRoots: readonly string[];
+  readonly readOnlyPaths: readonly string[];
+  readonly maskedRoots: readonly string[];
 }
 
-function violatesPreSyncBaselineSpecLock(
-  resolvedPath: string,
-  specWorktreePath: string | undefined,
-  stage: SandboxCeilingStage,
-): boolean {
-  if (!specWorktreePath || stage === 'post_gate_2_sync') {
-    return false;
+export interface BuildProjectSandboxRootsOptions {
+  readonly specovoHome?: string;
+  readonly projectId: string;
+  readonly repoPath?: string;
+  readonly worktreePath?: string;
+  readonly artifactsDirPath?: string;
+  readonly skillDirs?: readonly (string | undefined)[];
+  readonly extraReadableRoots?: readonly (string | undefined)[];
+  readonly extraWritableRoots?: readonly (string | undefined)[];
+  readonly extraReadOnlyPaths?: readonly (string | undefined)[];
+  readonly maskedRoots?: readonly (string | undefined)[];
+  readonly cwd?: string;
+}
+
+function addResolvedPath(target: Set<string>, candidate: string | undefined): void {
+  if (candidate && candidate.trim().length > 0) {
+    target.add(path.resolve(candidate));
   }
-  const resolvedSpecWt = path.resolve(specWorktreePath);
-  for (const relSubpath of IMMUTABLE_PRE_SYNC_SPEC_SUBPATHS) {
-    const protectedTarget = path.join(resolvedSpecWt, relSubpath);
-    if (resolvedPath === protectedTarget) {
-      return true;
-    }
-    const prefix = protectedTarget.endsWith(path.sep)
-      ? protectedTarget
-      : `${protectedTarget}${path.sep}`;
-    if (resolvedPath.startsWith(prefix)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**
- * Execution environment for `@earendil-works/pi-durable` conversations that
- * enforces read/write root boundaries (with pre-sync baseline `spec/` protection)
- * and routes 100% of shell executions through the outer `bwrap`-wrapped `bash` executor.
+ * Builds the lightweight per-project filesystem boundary matching outer `bwrap`:
+ * - Writable: `project.repoPath`, `projects/<project>/MEMORY.md`,
+ *   `projects/<project>/worktrees/**`, `projects/<project>/artifacts/**`, and `/tmp/**`.
+ * - Read-only (`--ro-bind`, `EROFS` on write): `projects/<project>/{project.jsonc, config.jsonc, state/**, durable/**}`
+ *   and actor-scoped `SPECOVO_HOME/skills/**`.
+ * - Masked (inaccessible): `SPECOVO_HOME/{.env, auth.json, feishu.jsonc, config.jsonc, durable/**}`
+ *   and all sibling projects.
+ */
+export function buildProjectSandboxRoots(
+  options: BuildProjectSandboxRootsOptions,
+): ProjectSandboxRoots {
+  const readable = new Set<string>();
+  const writable = new Set<string>();
+  const readOnly = new Set<string>();
+  const masked = new Set<string>();
+
+  addResolvedPath(writable, '/tmp');
+  const tmpDir = os.tmpdir();
+  if (tmpDir) {
+    addResolvedPath(writable, tmpDir);
+  }
+
+  addResolvedPath(writable, options.repoPath);
+  addResolvedPath(writable, options.worktreePath);
+  addResolvedPath(writable, options.artifactsDirPath);
+
+  if (options.specovoHome && options.specovoHome.trim().length > 0) {
+    const resolvedHome = path.resolve(options.specovoHome);
+    const projectDir = path.join(resolvedHome, 'projects', options.projectId);
+    masked.add(resolvedHome);
+
+    // Writable project subdirectories & shared MEMORY.md
+    writable.add(path.join(projectDir, 'MEMORY.md'));
+    writable.add(path.join(projectDir, 'worktrees'));
+    writable.add(path.join(projectDir, 'artifacts'));
+
+    // Project directory itself is readable (covering MEMORY.md, worktrees, artifacts,
+    // project.jsonc, config.jsonc, state/, durable/) while host-owned metadata is read-only.
+    readable.add(projectDir);
+    readOnly.add(path.join(projectDir, 'project.jsonc'));
+    readOnly.add(path.join(projectDir, 'config.jsonc'));
+    readOnly.add(path.join(projectDir, 'state'));
+    readOnly.add(path.join(projectDir, 'durable'));
+    readOnly.add(path.join(resolvedHome, 'skills'));
+  }
+
+  for (const dir of options.skillDirs ?? []) {
+    addResolvedPath(readable, dir);
+    addResolvedPath(readOnly, dir);
+  }
+  for (const dir of options.extraWritableRoots ?? []) {
+    addResolvedPath(writable, dir);
+  }
+  for (const dir of options.extraReadableRoots ?? []) {
+    addResolvedPath(readable, dir);
+  }
+  for (const dir of options.extraReadOnlyPaths ?? []) {
+    addResolvedPath(readOnly, dir);
+  }
+  for (const dir of options.maskedRoots ?? []) {
+    addResolvedPath(masked, dir);
+  }
+
+  // Standalone fixture fallback when neither specovoHome, repoPath, worktreePath, nor extraWritableRoots was supplied.
+  if (
+    !options.specovoHome &&
+    !options.repoPath &&
+    !options.worktreePath &&
+    (!options.extraWritableRoots || options.extraWritableRoots.length === 0) &&
+    options.cwd
+  ) {
+    addResolvedPath(writable, options.cwd);
+  }
+
+  addResolvedPath(readable, options.cwd);
+  for (const w of writable) {
+    readable.add(w);
+  }
+
+  return {
+    readableRoots: [...readable],
+    writableRoots: [...writable],
+    readOnlyPaths: [...readOnly],
+    maskedRoots: [...masked],
+  };
+}
+
+function isEqualOrInside(candidatePath: string, rootPath: string): boolean {
+  try {
+    assertWithinDirectoryBoundary(rootPath, candidatePath, true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function longestMatchingRootLength(
+  resolvedCandidate: string,
+  roots: readonly string[],
+): number {
+  let best = -1;
+  for (const rawRoot of roots) {
+    const resolvedRoot = path.resolve(rawRoot);
+    if (isEqualOrInside(resolvedCandidate, resolvedRoot) && resolvedRoot.length > best) {
+      best = resolvedRoot.length;
+    }
+  }
+  return best;
+}
+
+function collectMaskedRoots(policy: SandboxedEnvPolicy): readonly string[] {
+  const masked: string[] = [];
+  if (policy.specovoHome && policy.specovoHome.trim().length > 0) {
+    masked.push(path.resolve(policy.specovoHome));
+  }
+  if (policy.maskedRoots) {
+    for (const root of policy.maskedRoots) {
+      if (root && root.trim().length > 0) {
+        masked.push(path.resolve(root));
+      }
+    }
+  }
+  return masked;
+}
+
+function isAllowedUnderMountSemantics(
+  resolvedCandidate: string,
+  allowedRoots: readonly string[],
+  maskedRoots: readonly string[],
+): boolean {
+  const allowedLen = longestMatchingRootLength(resolvedCandidate, allowedRoots);
+  if (allowedLen < 0) {
+    return false;
+  }
+  if (maskedRoots.length === 0) {
+    return true;
+  }
+  const maskedLen = longestMatchingRootLength(resolvedCandidate, maskedRoots);
+  // Any path inside a masked root (e.g. SPECOVO_HOME) is denied unless a strictly
+  // more specific allowed root inside that masked root explicitly mounts it.
+  return maskedLen < 0 || allowedLen > maskedLen;
+}
+
+/**
+ * Execution environment for `@earendil-works/pi-durable` conversations aligned with
+ * SpecOvO's lightweight per-project `bwrap` boundary:
+ * - Writable: `project.repoPath`, `projects/<project>/MEMORY.md`, `projects/<project>/worktrees/**`,
+ *   `projects/<project>/artifacts/**`, and `/tmp/**`.
+ * - Read-only (`EROFS` on write): `projects/<project>/{project.jsonc, config.jsonc, state/**, durable/**}`
+ *   and `SPECOVO_HOME/skills/**`.
+ * - Inaccessible: `SPECOVO_HOME/{.env, auth.json, feishu.jsonc, config.jsonc, durable/**}` and sibling projects.
+ * - Routes 100% of shell executions through the outer `bwrap`-wrapped `bash` executor.
  */
 export class SandboxedDurableExecutionEnv implements ExecutionEnv {
   public readonly id: string;
@@ -142,11 +282,12 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
       return err(new FileError('invalid', 'Path must not contain null bytes', inputPath));
     }
     const resolved = this.resolveTarget(inputPath);
-    if (!isPathInsideAnyRoot(resolved, this.policy.readableRoots)) {
+    const maskedRoots = collectMaskedRoots(this.policy);
+    if (!isAllowedUnderMountSemantics(resolved, this.policy.readableRoots, maskedRoots)) {
       return err(
         new FileError(
           'permission_denied',
-          `Read access to "${resolved}" is outside allowed workspace roots`,
+          `Read access to "${resolved}" is outside allowed project sandbox boundaries`,
           inputPath,
         ),
       );
@@ -162,32 +303,30 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
       return err(
         new FileError(
           'permission_denied',
-          'Write operations are disabled in read-only Subagent sessions',
+          'Write operations are disabled in read-only execution mode (EROFS)',
           inputPath,
         ),
       );
     }
     const resolved = this.resolveTarget(inputPath);
-    if (!isPathInsideAnyRoot(resolved, this.policy.writableRoots)) {
-      return err(
-        new FileError(
-          'permission_denied',
-          `Write access to "${resolved}" is blocked by stage ceiling "${this.policy.stage}"`,
-          inputPath,
-        ),
-      );
-    }
     if (
-      violatesPreSyncBaselineSpecLock(
-        resolved,
-        this.policy.specWorktreePath,
-        this.policy.stage,
-      )
+      this.policy.readOnlyPaths &&
+      longestMatchingRootLength(resolved, this.policy.readOnlyPaths) >= 0
     ) {
       return err(
         new FileError(
           'permission_denied',
-          `Baseline spec path "${resolved}" is immutable prior to post_gate_2_sync`,
+          `Write access to read-only mount "${resolved}" is denied (EROFS)`,
+          inputPath,
+        ),
+      );
+    }
+    const maskedRoots = collectMaskedRoots(this.policy);
+    if (!isAllowedUnderMountSemantics(resolved, this.policy.writableRoots, maskedRoots)) {
+      return err(
+        new FileError(
+          'permission_denied',
+          `Write access to "${resolved}" is outside writable project sandbox boundaries (EROFS)`,
           inputPath,
         ),
       );
@@ -206,29 +345,41 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         : command.map((token) => shellQuote(token)).join(' ');
 
     const effectiveCwd = options?.cwd ? this.resolveTarget(options.cwd) : this.cwd;
-    if (!isPathInsideAnyRoot(effectiveCwd, this.policy.readableRoots)) {
+    const maskedRoots = collectMaskedRoots(this.policy);
+    if (!isAllowedUnderMountSemantics(effectiveCwd, this.policy.readableRoots, maskedRoots)) {
       return err(
         new ExecutionError(
           'spawn_error',
-          `Execution directory "${effectiveCwd}" is outside allowed workspace roots`,
+          `Execution directory "${effectiveCwd}" is outside allowed project sandbox boundaries`,
         ),
       );
     }
+
+    const activeWorktree =
+      this.policy.worktreePath ??
+      this.policy.codeWorktreePath ??
+      this.policy.specWorktreePath;
 
     try {
       let streamedLive = false;
       const result = await this.policy.bashExecutor({
         command: commandString,
         cwd: effectiveCwd,
-        stage: this.policy.stage,
+        ...(this.policy.stage ? { stage: this.policy.stage } : {}),
         callerRole: this.policy.callerRole,
         projectId: this.policy.projectId,
         changeSlug: this.policy.changeSlug,
-        specWorktreePath: this.policy.specWorktreePath,
-        codeWorktreePath: this.policy.codeWorktreePath,
-        ...(this.policy.projectWriteAuthorized !== undefined
-          ? { projectWriteAuthorized: this.policy.projectWriteAuthorized }
-          : {}),
+        ...(activeWorktree ? { worktreePath: activeWorktree } : {}),
+        ...(this.policy.specWorktreePath
+          ? { specWorktreePath: this.policy.specWorktreePath }
+          : activeWorktree
+            ? { specWorktreePath: activeWorktree }
+            : {}),
+        ...(this.policy.codeWorktreePath
+          ? { codeWorktreePath: this.policy.codeWorktreePath }
+          : activeWorktree
+            ? { codeWorktreePath: activeWorktree }
+            : {}),
         env: options?.env,
         timeoutMs: options?.timeout,
         signal: context.abortSignal,
@@ -493,13 +644,16 @@ export interface UnifiedBwrapBashToolOptions {
   readonly onAfterExec?: (result: SandboxedBashResult) => void | Promise<void>;
   readonly getExecutionTarget: () => {
     readonly projectId: string;
-    readonly stage: SandboxCeilingStage;
+    /** @deprecated 4-stage ceilings are retired; kept optional for transitional callers. */
+    readonly stage?: SandboxCeilingStage;
     readonly callerRole?: SandboxCallerRole;
     readonly cwd: string;
     readonly changeSlug?: string;
+    readonly worktreePath?: string;
+    /** @deprecated Transitional alias of `worktreePath`. */
     readonly specWorktreePath?: string;
+    /** @deprecated Transitional alias of `worktreePath`. */
     readonly codeWorktreePath?: string;
-    readonly projectWriteAuthorized?: boolean;
     readonly env?: Readonly<Record<string, string>>;
   };
 }
@@ -513,26 +667,34 @@ export function createUnifiedBwrapBashTool(
   return defineTool({
     name: 'bash',
     description:
-      'Execute a bash command inside the unified outer Linux bwrap sandbox respecting current gate stage write ceilings.',
+      'Execute a bash command inside the per-project outer Linux bwrap sandbox.',
     parameters: UnifiedBashParametersSchema,
     async execute(rawArgs, api, context) {
       assert.ok(Value.Check(UnifiedBashParametersSchema, rawArgs), 'Invalid bash tool arguments');
       const args = rawArgs as { command: string; timeoutMs?: number };
       await options.onStep?.(args.command);
       const target = options.getExecutionTarget();
+      const activeWorktree =
+        target.worktreePath ?? target.codeWorktreePath ?? target.specWorktreePath;
 
       const result = await options.bashExecutor({
         command: args.command,
         cwd: target.cwd,
-        stage: target.stage,
+        ...(target.stage ? { stage: target.stage } : {}),
         callerRole: target.callerRole,
         projectId: target.projectId,
         changeSlug: target.changeSlug,
-        specWorktreePath: target.specWorktreePath,
-        codeWorktreePath: target.codeWorktreePath,
-        ...(target.projectWriteAuthorized !== undefined
-          ? { projectWriteAuthorized: target.projectWriteAuthorized }
-          : {}),
+        ...(activeWorktree ? { worktreePath: activeWorktree } : {}),
+        ...(target.specWorktreePath
+          ? { specWorktreePath: target.specWorktreePath }
+          : activeWorktree
+            ? { specWorktreePath: activeWorktree }
+            : {}),
+        ...(target.codeWorktreePath
+          ? { codeWorktreePath: target.codeWorktreePath }
+          : activeWorktree
+            ? { codeWorktreePath: activeWorktree }
+            : {}),
         ...(target.env ? { env: target.env } : {}),
         timeoutMs: args.timeoutMs,
         signal: context.abortSignal,
@@ -544,23 +706,11 @@ export function createUnifiedBwrapBashTool(
       await options.onAfterExec?.(result);
 
       const combined = [result.stdout, result.stderr].filter((s) => s.length > 0).join('\n');
-      if (result.preSyncGuard && !result.preSyncGuard.clean) {
-        return {
-          output: [
-            {
-              type: 'text',
-              text: `Blocked pre-sync mutation of baseline spec paths: ${result.preSyncGuard.violatedPaths.join(', ')}`,
-            },
-          ],
-          isError: true,
-          details: { exitCode: result.exitCode, violatedPaths: [...result.preSyncGuard.violatedPaths] },
-        };
-      }
 
       return {
         output: [{ type: 'text', text: combined || `(exit code ${result.exitCode})` }],
         isError: result.exitCode !== 0 || Boolean(result.timedOut) || Boolean(result.cancelled),
-        details: { exitCode: result.exitCode, violatedPaths: [] as string[] },
+        details: { exitCode: result.exitCode },
       };
     },
   });

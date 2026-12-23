@@ -12,30 +12,85 @@ import {
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   AGENT_CONTAINMENT_HIERARCHY,
-  AgentRuntimeError,
   SandboxedDurableExecutionEnv,
+  TaskHerdrSessionController,
+  buildGenericSubagentSystemPrompt,
+  buildOrchestratorSystemPrompt,
+  buildProjectSandboxRoots,
   extractLastJsonFence,
-  runFreshGateReviewSubagent,
   runGenericSubagent,
   startGenericSubagent,
-  synthesizeGateAuditVerdict,
-  validatePreApprovalAuditVerdict,
   type PendingSubagentQuestion,
   type ProgressHeartbeatEvent,
-  type ReviewerRunReport,
   type SandboxedBashRequest,
 } from '../../src/agents/index.js';
 
-describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Review Synthesis', () => {
+describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/report_progress) & Per-Project Sandbox Env', () => {
   let tempDir: string;
   let specovoHome: string;
+  let repoDir: string;
+  let worktreeDir: string;
+  let artifactsDir: string;
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-agents-sub-'));
     specovoHome = path.join(tempDir, 'specovo-home');
+    repoDir = path.join(tempDir, 'repo-alpha');
+    worktreeDir = path.join(specovoHome, 'projects', 'proj-alpha', 'worktrees', 'feat-csv');
+    artifactsDir = path.join(specovoHome, 'projects', 'proj-alpha', 'artifacts', 'feat-csv');
+
+    await fs.mkdir(repoDir, { recursive: true });
+    await fs.mkdir(worktreeDir, { recursive: true });
+    await fs.mkdir(artifactsDir, { recursive: true });
+    await fs.mkdir(path.join(specovoHome, 'projects', 'proj-alpha', 'state'), { recursive: true });
+    await fs.mkdir(path.join(specovoHome, 'projects', 'proj-alpha', 'durable', 't1'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(specovoHome, 'projects', 'proj-beta'), { recursive: true });
+    await fs.mkdir(path.join(specovoHome, 'durable', 'dm', 'u1'), { recursive: true });
+
     await fs.writeFile(
-      path.join(tempDir, 'service.ts'),
+      path.join(worktreeDir, 'service.ts'),
       'export function exportCsv() { return "id,name"; }\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(specovoHome, 'projects', 'proj-alpha', 'MEMORY.md'),
+      '# Project Memory\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(specovoHome, 'projects', 'proj-alpha', 'project.jsonc'),
+      '{"name":"proj-alpha"}\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(specovoHome, 'projects', 'proj-alpha', 'config.jsonc'),
+      '{}\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(specovoHome, 'projects', 'proj-alpha', 'state', 'feat-csv.jsonc'),
+      '{"slug":"feat-csv"}\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(specovoHome, 'projects', 'proj-alpha', 'durable', 't1', 'main.jsonl'),
+      '{"turn":1}\n',
+      'utf8',
+    );
+    await fs.writeFile(path.join(specovoHome, '.env'), 'SECRET=123\n', 'utf8');
+    await fs.writeFile(path.join(specovoHome, 'auth.json'), '{"token":"secret"}\n', 'utf8');
+    await fs.writeFile(path.join(specovoHome, 'feishu.jsonc'), '{"appId":"cli_1"}\n', 'utf8');
+    await fs.writeFile(path.join(specovoHome, 'config.jsonc'), '{}\n', 'utf8');
+    await fs.writeFile(
+      path.join(specovoHome, 'durable', 'dm', 'u1', 'main.jsonl'),
+      '{"dm":1}\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(specovoHome, 'projects', 'proj-beta', 'MEMORY.md'),
+      '# Sibling Secret\n',
       'utf8',
     );
   });
@@ -64,15 +119,15 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
 
   function createFauxModels() {
     const faux = fauxProvider({
-      provider: 'faux-audit',
-      models: [{ id: 'faux-auditor-v1' }],
+      provider: 'faux-sub',
+      models: [{ id: 'faux-sub-v1' }],
     });
     const models = createModels();
     models.setProvider(faux.provider);
     return {
       faux,
       models,
-      modelRef: { provider: 'faux-audit', modelId: 'faux-auditor-v1' } as const,
+      modelRef: { provider: 'faux-sub', modelId: 'faux-sub-v1' } as const,
     };
   }
 
@@ -85,11 +140,16 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     ]);
   });
 
-  it('runs generic Subagent in blank context with <available_skills>, lark-cli guardrails, strictly 4 tools (read/bash/report_progress/ask_bot), and kernel read_only stage', async () => {
+  it('unshackles write and edit tools on generic Subagent, enforces per-project sandbox read-only/masked boundaries, strips specovo-bot env, and scopes 12 <available_skills>', async () => {
     const { faux, models, modelRef } = createFauxModels();
     const executedBash: SandboxedBashRequest[] = [];
     let observedToolNames: string[] = [];
     let observedSystemPrompt = '';
+    const notePath = path.join(worktreeDir, 'notes.md');
+    const projectCfgPath = path.join(specovoHome, 'projects', 'proj-alpha', 'project.jsonc');
+    const dotEnvPath = path.join(specovoHome, '.env');
+    let observedReadOnlyWriteErr = '';
+    let observedDotEnvReadErr = '';
 
     faux.setResponses([
       (ctx) => {
@@ -98,65 +158,110 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
         observedSystemPrompt = extracted.promptText;
         return fauxAssistantMessage(
           [
-            fauxToolCall('bash', {
-              command:
-                'grep exportCsv service.ts > /tmp/explore-probe.txt && cat /tmp/explore-probe.txt',
+            fauxToolCall('write', {
+              path: notePath,
+              content: '# Subagent Draft\ninitial line\n',
             }),
+            fauxToolCall('edit', {
+              path: path.join(worktreeDir, 'service.ts'),
+              oldText: 'return "id,name";',
+              newText: 'return "id,name,email";',
+            }),
+            fauxToolCall('bash', { command: 'echo ok' }),
           ],
           { stopReason: 'toolUse' },
         );
       },
-      (ctx) => {
-        expect(JSON.stringify(ctx.messages.at(-1))).toContain('exportCsv');
-        return fauxAssistantMessage(
-          [fauxToolCall('read', { path: path.join(tempDir, 'service.ts') })],
+      () =>
+        fauxAssistantMessage(
+          [
+            // Read-only host metadata write MUST be denied!
+            fauxToolCall('write', {
+              path: projectCfgPath,
+              content: 'HACKED',
+            }),
+            // Global .env read MUST be denied!
+            fauxToolCall('read', {
+              path: dotEnvPath,
+            }),
+          ],
           { stopReason: 'toolUse' },
-        );
-      },
+        ),
       (ctx) => {
-        expect(JSON.stringify(ctx.messages.at(-1))).toContain('exportCsv');
+        const lastMessages = JSON.stringify(ctx.messages.slice(-2));
+        observedReadOnlyWriteErr = lastMessages;
+        observedDotEnvReadErr = lastMessages;
         return fauxAssistantMessage(
-          'The existing `exportCsv()` helper returns a comma-separated `"id,name"` header.',
+          'Updated service.ts and notes.md cleanly; verified project.jsonc is read-only and .env is blocked.',
         );
       },
     ]);
 
     const result = await runGenericSubagent({
       projectId: 'proj-alpha',
-      task: 'Inspect service.ts and summarize exportCsv()',
+      repoPath: repoDir,
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
+      changeSlug: 'feat-csv',
+      task: 'Draft notes.md, edit service.ts to include email, and verify boundaries.',
       mode: 'sync',
-      readOnly: true,
-      label: 'explore',
+      label: 'editor',
       specovoHome,
       models,
       model: modelRef,
-      cwd: tempDir,
-      readableRoots: [tempDir, '/tmp'],
+      cwd: worktreeDir,
+      extraBashEnv: {
+        SPECOVO_BOT_SOCK: '/tmp/secret.sock',
+        SPECOVO_BOT_TOKEN: 'secret-token',
+        CUSTOM_FLAG: '1',
+      },
       bashExecutor: async (req) => {
         executedBash.push(req);
-        return { exitCode: 0, stdout: 'export function exportCsv()\n', stderr: '' };
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
       },
       authorConversationId: '999999',
     });
 
-    expect(observedToolNames).toEqual(['ask_bot', 'bash', 'read', 'report_progress']);
+    // All 6 unshackled tools MUST be installed on generic Subagent!
+    expect(observedToolNames).toEqual([
+      'ask_bot',
+      'bash',
+      'edit',
+      'read',
+      'report_progress',
+      'write',
+    ]);
     expect(observedSystemPrompt).toContain('<available_skills>');
     expect(observedSystemPrompt).toContain('<name>spec-apply</name>');
     expect(observedSystemPrompt).toContain('<name>spec-verify</name>');
     expect(observedSystemPrompt).toContain('<name>coding-harnesses</name>');
+    expect(observedSystemPrompt).toContain('<name>herdr</name>');
     // Orchestrator-only spec skills MUST be hidden from Subagent <available_skills>!
     expect(observedSystemPrompt).not.toContain('<name>spec-grill</name>');
     expect(observedSystemPrompt).not.toContain('<name>spec-plan</name>');
     expect(observedSystemPrompt).not.toContain('<name>spec-bootstrap</name>');
     expect(observedSystemPrompt).not.toContain('<name>spec-sync</name>');
+    expect(observedSystemPrompt).not.toContain('<name>feishu-control</name>');
     expect(observedSystemPrompt).toContain('NEVER post Feishu chat or thread messages via `lark-cli im`');
-    expect(observedSystemPrompt).toContain('NEVER attempt to bypass SpecOvO\'s CardKit governance panels');
 
+    // Verify `write` and `edit` tools ACTUALLY mutated files inside the worktree!
+    expect(await fs.readFile(notePath, 'utf8')).toBe('# Subagent Draft\ninitial line\n');
+    expect(await fs.readFile(path.join(worktreeDir, 'service.ts'), 'utf8')).toContain(
+      'return "id,name,email";',
+    );
+
+    // Verify host-owned read-only project.jsonc was untouched and blocked!
+    expect(await fs.readFile(projectCfgPath, 'utf8')).toBe('{"name":"proj-alpha"}\n');
+    expect(observedReadOnlyWriteErr).toMatch(/EROFS|permission_denied|denied/i);
+    expect(observedDotEnvReadErr).toMatch(/outside allowed|permission_denied/i);
+
+    // Verify `specovo-bot` socket/token were stripped from Subagent `bash` env!
     expect(executedBash).toHaveLength(1);
-    expect(executedBash[0]?.stage).toBe('read_only');
     expect(executedBash[0]?.callerRole).toBe('subagent_internal');
+    expect(executedBash[0]?.env?.SPECOVO_BOT_SOCK).toBeUndefined();
+    expect(executedBash[0]?.env?.SPECOVO_BOT_TOKEN).toBeUndefined();
+    expect(executedBash[0]?.env?.CUSTOM_FLAG).toBe('1');
     expect(result.blankInitialTranscriptVerified).toBe(true);
-    expect(result.answerText).toContain('exportCsv()');
     expect(result.subagentConversationId).not.toBe('999999');
   });
 
@@ -190,6 +295,8 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
 
     const handle = await startGenericSubagent({
       projectId: 'proj-alpha',
+      repoPath: repoDir,
+      worktreePath: worktreeDir,
       changeSlug: 'csv-bom',
       threadId: 'omt_bom_1',
       task: 'Run coding supervision in Herdr',
@@ -199,8 +306,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
       specovoHome,
       models,
       model: modelRef,
-      cwd: tempDir,
-      readableRoots: [tempDir, '/tmp'],
+      cwd: worktreeDir,
       bashExecutor: async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' }),
       heartbeatIntervalMs: 0,
       onProgressReport(ev) {
@@ -225,279 +331,35 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     expect(extractLastJsonFence(res.answerText)).toEqual({ status: 'done', bom: true });
   });
 
-  it('grades clean routine Gate-1 Spec package as green via fresh generic Subagent fenced JSON (zero submit_audit_verdict tool)', async () => {
-    const { faux, models, modelRef } = createFauxModels();
-    let seenTools: string[] = [];
+  it('enforces lightweight per-project SandboxedDurableExecutionEnv boundaries (even when SPECOVO_HOME is under /tmp) and forwards buffered vs streaming bash output', async () => {
+    const workflowSkillsDir = path.join(specovoHome, 'skills', 'workflow');
+    await fs.mkdir(path.join(workflowSkillsDir, 'spec-plan'), { recursive: true });
+    await fs.writeFile(
+      path.join(workflowSkillsDir, 'spec-plan', 'SKILL.md'),
+      '# spec-plan\n',
+      'utf8',
+    );
 
-    faux.setResponses([
-      (ctx) => {
-        seenTools = extractPromptAndTools(ctx).toolNames;
-        const userMessages = ctx.messages.filter((m) => m.role === 'user');
-        expect(userMessages).toHaveLength(1);
-        return fauxAssistantMessage(
-          [
-            'Independent Gate-1 review complete.',
-            '```json',
-            JSON.stringify({
-              gate: 'gate_1',
-              riskTier: 'green',
-              recommendation: 'Recommend Accept',
-              summary: 'Routine CSV column addition with 1:1 spec coverage and zero Global Updates.',
-              checklistItems: [],
-              blockingReasons: [],
-            }),
-            '```',
-          ].join('\n'),
-        );
-      },
-    ]);
-
-    const audit = await runFreshGateReviewSubagent({
-      models,
-      model: modelRef,
+    const roots = buildProjectSandboxRoots({
       specovoHome,
-      authorConversationId: '42',
-      artifacts: {
-        gate: 'gate_1',
-        changeSlug: 'add-csv-timestamp',
-        proposalMarkdown: [
-          '# Change Proposal: Add CSV Timestamp',
-          '',
-          '## Why',
-          'Include export generation timestamp header.',
-          '',
-          '## Affected Capabilities',
-          '- `export/csv.md` (modified)',
-          '',
-          '## Out of Scope',
-          '- Excel XLSX format.',
-        ].join('\n'),
-        deltaSpecs: {
-          'export/csv.md':
-            '## ADDED Requirements\n\n### Export Timestamp Header\nThe CSV exporter SHALL prepend an ISO-8601 timestamp.',
-        },
-        tasksMarkdown: '- [ ] 1.1 Add timestamp column and unit test.\n',
-      },
-    });
-
-    expect(seenTools).not.toContain('submit_audit_verdict');
-    expect(audit.blankInitialTranscriptVerified).toBe(true);
-    expect(audit.auditorConversationId).not.toBe('42');
-    expect(audit.verdict.riskTier).toBe('green');
-    expect(audit.verdict.recommendation).toBe('Recommend Accept');
-    expect(audit.verdict.checklistItems).toHaveLength(0);
-    expect(audit.verdict.blockingReasons).toHaveLength(0);
-  });
-
-  it('escalates Gate-1 Global Updates and [AI-Assumption] deterministically to yellow even if Subagent returns green', async () => {
-    const { faux, models, modelRef } = createFauxModels();
-
-    faux.setResponses([
-      fauxAssistantMessage(
-        '```json\n{"gate":"gate_1","riskTier":"green","recommendation":"Recommend Accept","summary":"Looks fine.","checklistItems":[],"blockingReasons":[]}\n```',
-      ),
-    ]);
-
-    const audit = await runFreshGateReviewSubagent({
-      models,
-      model: modelRef,
-      artifacts: {
-        gate: 'gate_1',
-        changeSlug: 'add-rate-limiter',
-        proposalMarkdown: [
-          '# Change Proposal: Add Rate Limiter',
-          '',
-          '## Why',
-          'Protect export API from bursts.',
-          '',
-          '## Affected Capabilities',
-          '- `export/rate-limit.md` (new)',
-          '',
-          '## Out of Scope',
-          '- Distributed Redis cluster.',
-          '',
-          '## Global Updates',
-          '### `spec/CONSTITUTION.md`',
-          '- Add token-bucket memory cap boundary.',
-        ].join('\n'),
-        deltaSpecs: {
-          'export/rate-limit.md':
-            '## Requirements & Scenarios\n\n### Per-User Burst Cap\n[AI Assumption] Default burst limit set to 60 requests per minute.',
-        },
-        tasksMarkdown: '- [ ] 1.1 Implement token bucket limiter.\n',
-      },
-    });
-
-    expect(audit.verdict.riskTier).toBe('yellow');
-    expect(audit.verdict.recommendation).toBe('Recommend Accept');
-    expect(audit.verdict.checklistItems.map((i) => i.category)).toEqual(
-      expect.arrayContaining(['global_update_or_dependency', 'plan_ai_assumption']),
-    );
-  });
-
-  it('surfaces coding-time implicit decision, Not verified boundary, and postGate1SpecDeltas as Gate-2 yellow checklist items', async () => {
-    const reviewerReport: ReviewerRunReport = {
-      sessionId: 'rev-session-1',
-      harness: 'codex',
-      engine: 'codex',
-      round: 1,
-      passed: true,
-      mustFix: [],
-      notes: [],
-      notVerifiedBoundaries: ['Live customer ERP webhook endpoint (no staging credentials)'],
-      implicitDecisions: [
-        {
-          headline: '30-second retry timeout introduced during coding',
-          rationale:
-            'Coder implemented a 30-second retry timeout that was not explicitly stated in the Gate-1 approved Spec.',
-          file: 'src/export/client.ts',
-        },
-      ],
-      rawOutput: 'Passed with 1 implicit decision and 1 unverified external boundary.',
-    };
-
-    const verdict = synthesizeGateAuditVerdict(
-      {
-        gate: 'gate_2',
-        changeSlug: 'erp-webhook-export',
-        approvedProposalMarkdown: [
-          '# Change Proposal: ERP Webhook Export',
-          '## Why',
-          'Push export notifications.',
-          '## Affected Capabilities',
-          '- `export/webhook.md`',
-          '## Out of Scope',
-          '- Retry UI.',
-        ].join('\n'),
-        approvedDeltaSpecs: {
-          'export/webhook.md': '### Webhook Delivery\nSHALL send HTTP POST on completion.',
-        },
-        tasksMarkdown: '- [x] 1.1 Implement webhook client and unit tests.\n',
-        postGate1SpecDeltas: [
-          {
-            filePath: 'changes/erp-webhook-export/specs/export/webhook.md',
-            summary: 'Added exponential backoff note via mid-run Bot steer',
-          },
-        ],
-        reviewerReport,
-      },
-      extractLastJsonFence(
-        '```json\n{"riskTier":"yellow","recommendation":"Recommend Accept","summary":"Confirm implicit decision and boundary.","checklistItems":[],"blockingReasons":[]}\n```',
-      ),
-    );
-
-    expect(verdict.riskTier).toBe('yellow');
-    expect(verdict.recommendation).toBe('Recommend Accept');
-    expect(verdict.checklistItems).toHaveLength(3);
-    expect(verdict.checklistItems.map((i) => i.category)).toEqual(
-      expect.arrayContaining([
-        'post_gate_1_spec_delta',
-        'coding_implicit_decision',
-        'not_verified_boundary',
-      ]),
-    );
-  });
-
-  it('grades structured package.json prohibited dependency (zod) and unresolved Gate-2 Must Fix defects as red without false-flagging Chinese negation prose', () => {
-    // 0. Chinese prose mentioning "严禁使用 zod" MUST NOT be falsely blocked as red!
-    const chineseClean = synthesizeGateAuditVerdict({
-      gate: 'gate_1',
-      changeSlug: 'cn-clean-spec',
-      proposalMarkdown: [
-        '# Change Proposal',
-        '## Why',
-        '严禁使用 zod 或 acpx，所有校验必须使用 typebox。',
-        '## Affected Capabilities',
-        '- `validation/input.md`',
-        '## Out of Scope',
-        '- UI',
-      ].join('\n'),
-      deltaSpecs: {
-        'validation/input.md': '### Validation\n严禁引入 zod，必须使用 typebox 校验。',
-      },
-      tasksMarkdown: '- [ ] 1.1 Validate with typebox.\n',
-      packageJsonContent: JSON.stringify({ dependencies: { typebox: '^1.1.7' } }),
-    });
-    expect(chineseClean.riskTier).toBe('green');
-
-    // 1. Structured package.json declaring `zod` -> deterministically forced red!
-    const gate1Red = synthesizeGateAuditVerdict({
-      gate: 'gate_1',
-      changeSlug: 'bad-zod-dep',
-      proposalMarkdown: [
-        '# Change Proposal',
-        '## Why',
-        'Add schema validation.',
-        '## Affected Capabilities',
-        '- `validation/input.md`',
-        '## Out of Scope',
-        '- UI',
-      ].join('\n'),
-      deltaSpecs: {
-        'validation/input.md': '### Validation\nSHALL parse requests.',
-      },
-      tasksMarkdown: '- [ ] 1.1 Install schema validator.\n',
-      packageJsonContent: JSON.stringify({ dependencies: { zod: '^3.23.0' } }),
-    });
-    expect(gate1Red.riskTier).toBe('red');
-    expect(gate1Red.recommendation).toBe('Recommend Reject');
-    expect(gate1Red.blockingReasons.join(' ')).toMatch(/zod/i);
-
-    // 2. Gate 2 with unresolved Reviewer Must Fix & unchecked task -> red!
-    const gate2Red = synthesizeGateAuditVerdict({
-      gate: 'gate_2',
-      changeSlug: 'incomplete-build',
-      approvedProposalMarkdown:
-        '# Proposal\n## Affected Capabilities\n- `api/export.md`\n## Out of Scope\n- None',
-      approvedDeltaSpecs: { 'api/export.md': '### Export\nSHALL handle errors.' },
-      tasksMarkdown: '- [x] 1.1 Happy path\n- [ ] 1.2 Error path tests\n',
-      reviewerReport: {
-        sessionId: 'rev-2',
-        harness: 'claude',
-        engine: 'claude',
-        round: 3,
-        passed: false,
-        mustFix: [
-          {
-            severity: 'must_fix',
-            section: 'code_and_test_quality',
-            summary: 'Missing error-path test for HTTP 500 response.',
-            file: 'tests/export.test.ts',
-            line: 24,
-          },
-        ],
-        notes: [],
-        notVerifiedBoundaries: [],
-        implicitDecisions: [],
-        rawOutput: 'Failed',
-      },
-    });
-    expect(gate2Red.riskTier).toBe('red');
-    expect(gate2Red.recommendation).toBe('Recommend Reject');
-    expect(gate2Red.blockingReasons.length).toBeGreaterThanOrEqual(2);
-
-    // Invalid inconsistent verdict payload rejected by TypeBox + node:assert validator:
-    expect(() =>
-      validatePreApprovalAuditVerdict({
-        gate: 'gate_1',
-        riskTier: 'green',
-        recommendation: 'Recommend Reject',
-        summary: 'Inconsistent',
-        checklistItems: [],
-        blockingReasons: [],
-      }),
-    ).toThrow(AgentRuntimeError);
-  });
-
-  it('forwards buffered stdout/stderr from non-streaming SandboxedBashExecutor in SandboxedDurableExecutionEnv.exec without duplicating streamed chunks', async () => {
-    const envBuffered = new SandboxedDurableExecutionEnv({
-      envId: 'test-buffered-exec',
-      cwd: tempDir,
       projectId: 'proj-alpha',
-      stage: 'pre_gate_1',
-      readableRoots: [tempDir, '/tmp'],
-      writableRoots: [],
-      readOnlyMode: true,
+      repoPath: repoDir,
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
+      skillDirs: [workflowSkillsDir],
+      cwd: worktreeDir,
+    });
+
+    const env = new SandboxedDurableExecutionEnv({
+      envId: 'test-proj-boundary',
+      cwd: worktreeDir,
+      projectId: 'proj-alpha',
+      specovoHome,
+      maskedRoots: roots.maskedRoots,
+      readableRoots: roots.readableRoots,
+      writableRoots: roots.writableRoots,
+      readOnlyPaths: roots.readOnlyPaths,
+      worktreePath: worktreeDir,
       bashExecutor: async () => ({
         exitCode: 0,
         stdout: 'BUFFERED_STDOUT_LINE\n',
@@ -505,8 +367,55 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
       }),
     });
 
+    // 1. Writable targets: repoPath, MEMORY.md, worktrees/**, artifacts/**, /tmp/**
+    expect((await env.writeFile(path.join(repoDir, 'ok.ts'), 'export {};\n', BACKGROUND_CONTEXT)).ok).toBe(true);
+    expect(
+      (await env.writeFile(path.join(specovoHome, 'projects', 'proj-alpha', 'MEMORY.md'), '# Updated\n', BACKGROUND_CONTEXT)).ok,
+    ).toBe(true);
+    expect((await env.writeFile(path.join(worktreeDir, 'spec', 'OVERVIEW.md'), '# Overview\n', BACKGROUND_CONTEXT)).ok).toBe(true);
+    expect((await env.createDir(path.join(artifactsDir, 'screens'), { recursive: true }, BACKGROUND_CONTEXT)).ok).toBe(true);
+    expect((await env.writeFile(path.join(artifactsDir, 'screens', 'ui.png'), 'png', BACKGROUND_CONTEXT)).ok).toBe(true);
+    expect((await env.remove(path.join(artifactsDir, 'screens', 'ui.png'), undefined, BACKGROUND_CONTEXT)).ok).toBe(true);
+    const tmpScratch = path.join(os.tmpdir(), `spv-scratch-${Date.now()}.json`);
+    expect((await env.writeFile(tmpScratch, '{"ok":true}', BACKGROUND_CONTEXT)).ok).toBe(true);
+    await fs.unlink(tmpScratch).catch(() => undefined);
+
+    // 2. Read-only mounts: project.jsonc, config.jsonc, state/**, durable/**, skills/** -> readable, NOT writable!
+    const roTargets = [
+      path.join(specovoHome, 'projects', 'proj-alpha', 'project.jsonc'),
+      path.join(specovoHome, 'projects', 'proj-alpha', 'config.jsonc'),
+      path.join(specovoHome, 'projects', 'proj-alpha', 'state', 'feat-csv.jsonc'),
+      path.join(specovoHome, 'projects', 'proj-alpha', 'durable', 't1', 'main.jsonl'),
+      path.join(workflowSkillsDir, 'spec-plan', 'SKILL.md'),
+    ];
+    for (const roTarget of roTargets) {
+      expect((await env.readTextFile(roTarget, BACKGROUND_CONTEXT)).ok).toBe(true);
+      const writeRes = await env.writeFile(roTarget, 'tampered', BACKGROUND_CONTEXT);
+      expect(writeRes.ok).toBe(false);
+      if (!writeRes.ok) {
+        expect(writeRes.error.code).toBe('permission_denied');
+      }
+      const rmRes = await env.remove(roTarget, undefined, BACKGROUND_CONTEXT);
+      expect(rmRes.ok).toBe(false);
+    }
+
+    // 3. Masked global secrets/configs & sibling project -> neither readable nor writable!
+    const inaccessibleTargets = [
+      path.join(specovoHome, '.env'),
+      path.join(specovoHome, 'auth.json'),
+      path.join(specovoHome, 'feishu.jsonc'),
+      path.join(specovoHome, 'config.jsonc'),
+      path.join(specovoHome, 'durable', 'dm', 'u1', 'main.jsonl'),
+      path.join(specovoHome, 'projects', 'proj-beta', 'MEMORY.md'),
+    ];
+    for (const blocked of inaccessibleTargets) {
+      expect((await env.readTextFile(blocked, BACKGROUND_CONTEXT)).ok).toBe(false);
+      expect((await env.writeFile(blocked, 'hacked', BACKGROUND_CONTEXT)).ok).toBe(false);
+    }
+
+    // 4. Buffered vs live-streaming bash output forwarding (no duplication).
     const collectedBuffered: Array<{ chunk: string; stream: string }> = [];
-    const bufferedRes = await envBuffered.exec(
+    const bufferedRes = await env.exec(
       'git status',
       {
         onOutput: (chunk, _ctx, meta) => {
@@ -523,22 +432,16 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
 
     const envStreaming = new SandboxedDurableExecutionEnv({
       envId: 'test-streaming-exec',
-      cwd: tempDir,
+      cwd: worktreeDir,
       projectId: 'proj-alpha',
-      stage: 'pre_gate_1',
-      readableRoots: [tempDir, '/tmp'],
+      readableRoots: [worktreeDir, '/tmp'],
       writableRoots: [],
       readOnlyMode: true,
       bashExecutor: async (req) => {
         req.onOutput?.('LIVE_CHUNK_1\n', 'stdout');
-        return {
-          exitCode: 0,
-          stdout: 'LIVE_CHUNK_1\n',
-          stderr: '',
-        };
+        return { exitCode: 0, stdout: 'LIVE_CHUNK_1\n', stderr: '' };
       },
     });
-
     const collectedStreaming: string[] = [];
     const streamingRes = await envStreaming.exec(
       'git log -n 1',
@@ -553,21 +456,14 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     expect(collectedStreaming).toEqual(['LIVE_CHUNK_1\n']);
   });
 
-  it('enforces language, zero-emoji low-pressure typography, Herdr env propagation, and stage-scoped launch hints in runtime prompts', async () => {
-    const {
-      buildOrchestratorSystemPrompt,
-      buildGenericSubagentSystemPrompt,
-      TaskHerdrSessionController,
-    } = await import('../../src/agents/index.js');
-    const { buildBatchRevisionPrompt } = await import('../../src/workflow/revision-author.js');
-
-    const postGate1Prompt = buildOrchestratorSystemPrompt({
+  it('formats single-worktree prompts with TextFold style, zero magic JSON fences, unshackled Subagent guidance, and matching Herdr env paths', async () => {
+    const orchPrompt = buildOrchestratorSystemPrompt({
       projectId: 'proj-alpha',
       threadId: 'th-1',
       currentRepoBranch: 'main',
-      initialized: true,
       activeChangeSlug: 'fix-csv',
-      sandboxStage: 'post_gate_1',
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
       effectiveDevelopment: {
         coder: {
           harness: 'pi',
@@ -583,37 +479,21 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
         },
       },
     });
-    expect(postGate1Prompt).toContain(
-      'Language Policy: Default strictly to English for ALL Spec files',
+    expect(orchPrompt).toContain('Language Policy: Default strictly to English for ALL Spec files');
+    expect(orchPrompt).toContain('Zero Magic JSON Fences');
+    expect(orchPrompt).toContain('specovo-bot card approval --phase <plan|acceptance> --file <json-path>');
+    expect(orchPrompt).toContain(`Single workflow Git worktree (code + \`./spec/\` together): \`${worktreeDir}\``);
+    expect(orchPrompt).toContain(
+      'Effective Coder harness: `pi / openai-codex/gpt-5 / high (permission=auto)`',
     );
-    expect(postGate1Prompt).toContain('ALL internal agent-to-agent communication');
-    expect(postGate1Prompt).toContain('match the user\'s thread language');
-    expect(postGate1Prompt).toContain('Zero-Emoji, Airy Brevity');
-    expect(postGate1Prompt).not.toContain('❓');
-    expect(postGate1Prompt).toContain('never run `herdr` directly inside `Orchestrator` `bash`');
-    expect(postGate1Prompt).toContain('`lark-cli docs +create`');
-    expect(postGate1Prompt).toContain('Effective Coder harness: `pi / openai-codex/gpt-5 / high (permission=auto)`');
-    expect(postGate1Prompt).toContain('Effective Reviewer harness (fresh blank session): `codex (permission=auto)`');
-
-    const postGate2Prompt = buildOrchestratorSystemPrompt({
-      projectId: 'proj-alpha',
-      threadId: 'th-1',
-      currentRepoBranch: 'main',
-      initialized: true,
-      activeChangeSlug: 'fix-csv',
-      sandboxStage: 'post_gate_2_sync',
-      effectiveDevelopment: {
-        coder: { harness: 'claude', permission: 'auto', args: [] },
-        reviewer: { harness: 'codex', permission: 'auto', args: [] },
-      },
-    });
-    // `post_gate_2_sync` runs `spec-sync`, so Coder/Reviewer summaries are omitted to prevent distraction.
-    expect(postGate2Prompt).not.toContain('Effective Coder harness');
+    expect(orchPrompt).toContain('Effective Reviewer harness (fresh blank session): `codex (permission=auto)`');
 
     const subPrompt = buildGenericSubagentSystemPrompt({
       projectId: 'proj-alpha',
       mode: 'async',
       readOnly: false,
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
       effectiveDevelopment: {
         coder: {
           harness: 'claude',
@@ -628,76 +508,35 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
         },
       },
     });
-    expect(subPrompt).toContain('never execute `Orchestrator`-only skills');
-    expect(subPrompt).toContain('NEVER run `lark-cli docs +create`');
+    expect(subPrompt).toContain('You have `read`, `write`, `edit`, project-scoped `bwrap` `bash`');
     expect(subPrompt).toContain('coding-harnesses');
     expect(subPrompt).toContain('"--permission-mode"');
     expect(subPrompt).toContain('"acceptEdits"');
 
-    const worktreeRoot = path.join(tempDir, 'projects', 'proj-alpha', 'worktrees', 'fix-csv');
-    const codeWt = path.join(worktreeRoot, 'code');
-    const specWt = path.join(worktreeRoot, 'spec');
-    const artifactsDir = path.join(worktreeRoot, 'artifacts');
-    const devSkillsDir = path.join(tempDir, 'skills', 'development');
-    await fs.mkdir(codeWt, { recursive: true });
-    await fs.mkdir(specWt, { recursive: true });
+    const devSkillsDir = path.join(specovoHome, 'skills', 'development');
     const herdrCtrl = new TaskHerdrSessionController({
-      specovoHome: tempDir,
+      specovoHome,
       project: {
         name: 'proj-alpha',
-        repoPath: tempDir,
+        repoPath: repoDir,
         maintainers: ['ou_m1'],
         initialized: true,
       },
       task: {
-        slug: 'fix-csv',
+        slug: 'feat-csv',
         project: 'proj-alpha',
         stage: 'coding',
         threadId: 'th-1',
         requesterId: 'ou_m1',
       },
-      codeWorktreePath: codeWt,
-      specWorktreePath: specWt,
+      worktreePath: worktreeDir,
       artifactsDirPath: artifactsDir,
       skillsDirPath: devSkillsDir,
     });
     expect(herdrCtrl.getClientEnv()).toMatchObject({
-      SPECOVO_ACTIVE_SPEC_ROOT: specWt,
+      SPECOVO_ACTIVE_SPEC_ROOT: path.join(worktreeDir, 'spec'),
       SPECOVO_PROOF_ARTIFACTS_DIR: artifactsDir,
       SPECOVO_SKILLS_DIR: devSkillsDir,
     });
-
-    const revPrompt = buildBatchRevisionPrompt({
-      project: {
-        name: 'proj-alpha',
-        repoPath: tempDir,
-        chatId: 'oc_1',
-        maintainers: ['ou_m1'],
-        members: [],
-        initialized: true,
-      },
-      task: {
-        slug: 'fix-csv',
-        project: 'proj-alpha',
-        threadId: 'th-1',
-        requesterId: 'ou_m1',
-        stage: 'intake',
-        revisionRound: 1,
-        flaggedDecisions: [],
-        checkedDecisions: [],
-        approvalState: {},
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
-      reason: 'gate1_request_changes',
-      operatorId: 'ou_m1',
-      specWorktreePath: specWt,
-      changeDir: path.join(specWt, 'changes', 'fix-csv'),
-      docToken: 'doxcn_gate1_test',
-      comments: [],
-      nextRound: 2,
-    });
-    expect(revPrompt).toContain('Review Cloud Doc token: doxcn_gate1_test');
-    expect(revPrompt).toContain('do NOT call `+resolve-comment` manually');
   });
 });

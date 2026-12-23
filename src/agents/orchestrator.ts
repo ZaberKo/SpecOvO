@@ -41,10 +41,7 @@ import {
   createWriteTool,
 } from '@earendil-works/pi-durable/tools';
 import { Type } from 'typebox';
-import { Value } from 'typebox/value';
 import {
-  SPEC_REPO_BRANCH,
-  checkPreSyncSpecImmutability,
   getRefSha,
   getSymbolicHeadBranch,
   isGitRepository,
@@ -66,10 +63,10 @@ import {
 } from '../storage/index.js';
 import {
   SandboxedDurableExecutionEnv,
+  buildProjectSandboxRoots,
   createUnifiedBwrapBashTool,
 } from './durable-env.js';
 import type { TaskHerdrSessionController } from './herdr-runtime.js';
-import { createDefaultLegacySpecBootstrapSkill } from './legacy-bootstrap-skill.js';
 import {
   buildOrchestratorSystemPrompt,
   countInterviewQuestions,
@@ -79,7 +76,6 @@ import {
 import { createPiSkillsExtension } from './skills-extension.js';
 import {
   ensurePlatformSkillsStaged,
-  extractLastJsonFence,
   runGenericSubagent,
   startGenericSubagent,
   type GenericSubagentHandle,
@@ -88,9 +84,9 @@ import {
 } from './subagents.js';
 import {
   AgentRuntimeError,
-  isMaintainer,
   resolveThreadDurableDirectory,
   type AsyncSubagentCompletionEvent,
+  type ChangeLifecycleStage,
   type GlobalAgentConfig,
   type LegacyRepoModuleSummary,
   type LegacySpecBootstrapSkillHook,
@@ -101,7 +97,6 @@ import {
   type ProvisionedProjectWorkspace,
   type SandboxCeilingStage,
   type SandboxedBashExecutor,
-  type ChangeLifecycleStage,
   type WorktreeLifecyclePort,
 } from './types.js';
 
@@ -334,8 +329,6 @@ export function withRoleBaseUrlModels(
       }
       return undefined;
     }
-    // For custom non-built-in providers where `role.apiKeyEnvVar` is omitted, ensure keyless
-    // empty apiKey so another role's global `apiKeyEnvVar` never bleeds across endpoints.
     if (meta && !nativeProvider && customBaseUrl !== undefined) {
       return '';
     }
@@ -587,14 +580,20 @@ export type DurableThreadWorkflowState = {
   threadId: string;
   requesterId: string;
   stage: ChangeLifecycleStage;
-  sandboxStage: SandboxCeilingStage;
+  /** @deprecated 4-stage ceilings are retired; kept optional for reading older JSONL checkpoints. */
+  sandboxStage?: SandboxCeilingStage;
   changeSlug: string | null;
-  specWorktreePath: string | null;
-  codeWorktreePath: string | null;
-  onboardingMode: 'empty_repo_grill' | 'legacy_bootstrap' | null;
-  legacyProbeSummary: LegacyRepoModuleSummaryJson | null;
-  workspaceProvisioned: boolean;
-  gate1Approved: boolean;
+  worktreePath?: string | null;
+  /** @deprecated Legacy alias preserved when reading older JSONL checkpoints. */
+  specWorktreePath?: string | null;
+  /** @deprecated Legacy alias preserved when reading older JSONL checkpoints. */
+  codeWorktreePath?: string | null;
+  /** @deprecated Legacy onboarding field preserved for reading older JSONL checkpoints. */
+  onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap' | null;
+  /** @deprecated Legacy onboarding field preserved for reading older JSONL checkpoints. */
+  legacyProbeSummary?: LegacyRepoModuleSummaryJson | null;
+  workspaceProvisioned?: boolean;
+  gate1Approved?: boolean;
   turnCount: number;
   liveProgress?: LiveThreadProgressJson | null;
   pendingSubagentQuestion?: PendingSubagentQuestionJson | null;
@@ -611,14 +610,8 @@ export const ThreadWorkflowDoc = defineDoc<DurableThreadWorkflowState>({
     threadId: '',
     requesterId: '',
     stage: 'intake',
-    sandboxStage: 'pre_gate_1',
     changeSlug: null,
-    specWorktreePath: null,
-    codeWorktreePath: null,
-    onboardingMode: null,
-    legacyProbeSummary: null,
-    workspaceProvisioned: false,
-    gate1Approved: false,
+    worktreePath: null,
     turnCount: 0,
     liveProgress: null,
     pendingSubagentQuestion: null,
@@ -632,55 +625,16 @@ function cloneWorkflowDocState(doc: DurableThreadWorkflowState): DurableThreadWo
     threadId: doc.threadId,
     requesterId: doc.requesterId,
     stage: doc.stage,
-    sandboxStage: doc.sandboxStage,
     changeSlug: doc.changeSlug,
-    specWorktreePath: doc.specWorktreePath,
-    codeWorktreePath: doc.codeWorktreePath,
-    onboardingMode: doc.onboardingMode,
-    legacyProbeSummary: doc.legacyProbeSummary
-      ? {
-          modules: [...doc.legacyProbeSummary.modules],
-          detectedStack: [...doc.legacyProbeSummary.detectedStack],
-          entrypoints: [...doc.legacyProbeSummary.entrypoints],
-          ...(doc.legacyProbeSummary.candidateCapabilities
-            ? { candidateCapabilities: [...doc.legacyProbeSummary.candidateCapabilities] }
-            : {}),
-          ...(doc.legacyProbeSummary.verificationCommands
-            ? { verificationCommands: [...doc.legacyProbeSummary.verificationCommands] }
-            : {}),
-          ...(doc.legacyProbeSummary.competingDependencies
-            ? { competingDependencies: [...doc.legacyProbeSummary.competingDependencies] }
-            : {}),
-          ...(doc.legacyProbeSummary.ambiguitySignals
-            ? { ambiguitySignals: [...doc.legacyProbeSummary.ambiguitySignals] }
-            : {}),
-        }
-      : null,
-    workspaceProvisioned: doc.workspaceProvisioned,
-    gate1Approved: doc.gate1Approved,
+    worktreePath: doc.worktreePath ?? null,
+    ...(doc.sandboxStage ? { sandboxStage: doc.sandboxStage } : {}),
+    ...(doc.specWorktreePath !== undefined ? { specWorktreePath: doc.specWorktreePath } : {}),
+    ...(doc.codeWorktreePath !== undefined ? { codeWorktreePath: doc.codeWorktreePath } : {}),
     turnCount: doc.turnCount,
     liveProgress: doc.liveProgress ? { ...doc.liveProgress } : null,
     pendingSubagentQuestion: doc.pendingSubagentQuestion
       ? { ...doc.pendingSubagentQuestion }
       : null,
-  };
-}
-
-function toJsonProbeSummary(summary: LegacyRepoModuleSummary): LegacyRepoModuleSummaryJson {
-  return {
-    modules: [...summary.modules],
-    detectedStack: [...summary.detectedStack],
-    entrypoints: [...summary.entrypoints],
-    ...(summary.candidateCapabilities
-      ? { candidateCapabilities: [...summary.candidateCapabilities] }
-      : {}),
-    ...(summary.verificationCommands
-      ? { verificationCommands: [...summary.verificationCommands] }
-      : {}),
-    ...(summary.competingDependencies
-      ? { competingDependencies: [...summary.competingDependencies] }
-      : {}),
-    ...(summary.ambiguitySignals ? { ambiguitySignals: [...summary.ambiguitySignals] } : {}),
   };
 }
 
@@ -715,26 +669,22 @@ interface ActiveOrchestratorSession {
   readonly harness: Harness;
   readonly conversation: Conversation;
   currentSystemPrompt: string;
-  currentSandboxStage: SandboxCeilingStage;
-  currentSpecWorktreePath?: string;
-  currentCodeWorktreePath?: string;
+  currentWorktreePath?: string;
   currentArtifactsDirPath?: string;
   currentChangeSlug?: string;
-  currentApprovedSpecCommitSha?: string;
   currentTargetRepoPath: string;
   currentProjectConfig: ProjectAgentConfig;
   currentRuntimeOverrides?: RuntimeDevelopmentOverrides;
   currentTurnSenderId?: string;
-  currentTurnSenderIsAuthorized: boolean;
-  currentTurnProjectWriteAuthorized: boolean;
   currentExtraBashEnv?: Readonly<Record<string, string>>;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
   currentOnTextSnapshot?: (fullTextSoFar: string) => void;
   turnRepliedSubagent: boolean;
   turnSteeredSubagent: boolean;
-  turnDeniedUnauthorizedEdit: boolean;
   turnSpawnedAsyncSubagentId?: string;
   turnUpdatedSpecCommitSha?: string;
+  activeForegroundTurns: number;
+  activeSyncSubagents: number;
   lastActiveAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
 }
@@ -768,13 +718,19 @@ export interface ThreadOrchestratorManagerOptions {
   ) => Pick<WorkflowState, 'coder' | 'reviewer'> | undefined;
   readonly globalAdmins?: readonly string[] | (() => readonly string[]);
   readonly bashExecutor: SandboxedBashExecutor;
-  readonly worktreePort: WorktreeLifecyclePort;
+  /** @deprecated Optional transitional hook no longer required by single-worktree Orchestrator. */
+  readonly worktreePort?: WorktreeLifecyclePort;
+  /** @deprecated Legacy bootstrap skill hook is retired; ignored. */
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly onApprovedSpecCommit?: ApprovedSpecCommitRecorder;
   readonly onTaskDevelopmentOverride?: TaskDevelopmentOverrideRecorder;
   readonly onAsyncSubagentCompleted?: AsyncSubagentCompletionHandler;
   readonly onSubagentProgress?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
   readonly onSubagentAskBot?: (question: PendingSubagentQuestion) => void | Promise<void>;
+  /**
+   * Optional explicit true-idle eviction timeout in milliseconds (`0` disables).
+   * When omitted, resolves dynamically from `effectiveConfig.workflow.idleTimeoutMinutes * 60_000`.
+   */
   readonly idleHibernationMs?: number;
   readonly now?: () => number;
 }
@@ -787,10 +743,16 @@ export interface HandleThreadMessageInput {
   readonly messageText: string;
   readonly messageId?: string;
   readonly changeSlug?: string;
+  /** Flattened single workflow Git worktree (`projects/<project>/worktrees/<slug>/`). */
+  readonly worktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
   readonly specWorktreePath?: string;
+  /** @deprecated Transitional alias of `worktreePath`. */
   readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
+  /** @deprecated 4-stage ceilings are retired; accepted as optional no-op for transitional callers. */
   readonly sandboxStage?: SandboxCeilingStage;
+  /** @deprecated Pre-sync guard is retired; ignored. */
   readonly approvedSpecCommitSha?: string;
   readonly coderOverride?: DevelopmentRoleConfig;
   readonly reviewerOverride?: DevelopmentRoleConfig;
@@ -809,7 +771,9 @@ export interface OrchestratorTurnResult {
   readonly conversationId?: string;
   readonly durableDir?: string;
   readonly wokeFromHibernation: boolean;
+  /** @deprecated Legacy field retained as optional for transitional callers. */
   readonly provisionedWorkspace?: ProvisionedProjectWorkspace;
+  /** @deprecated Legacy field retained as optional for transitional callers. */
   readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
   readonly repliedSubagent?: boolean;
   readonly steeredSubagent?: boolean;
@@ -834,23 +798,38 @@ function hasNonEmptyDevelopmentRoleOverride(
   );
 }
 
+function isPathInsideDir(candidatePath: string, parentDir: string): boolean {
+  const resolvedCandidate = path.resolve(candidatePath);
+  const resolvedParent = path.resolve(parentDir);
+  if (resolvedCandidate === resolvedParent) {
+    return true;
+  }
+  const prefix = resolvedParent.endsWith(path.sep)
+    ? resolvedParent
+    : `${resolvedParent}${path.sep}`;
+  return resolvedCandidate.startsWith(prefix);
+}
+
 /**
  * Manages 1:1 persistent per-thread `@earendil-works/pi-durable` `Orchestrator`
  * sessions stored under `<SPECOVO_HOME>/projects/<id>/durable/`, installing
  * 15-skill scoped `createPiSkillsExtension` (`<available_skills>`) and exposing strictly
  * 3 custom inter-agent primitives (`spawn_subagent`, `reply_subagent`, `steer_subagent`)
- * alongside built-in `read`, `write`, `edit`, and `bwrap`-wrapped `bash`.
+ * alongside built-in `read`, `write`, `edit`, and per-project `bwrap`-wrapped `bash`,
+ * with true-idle session eviction (`workflow.idleTimeoutMinutes`) and self-healing `cwd`
+ * re-anchoring on wake/recovery.
  */
 export class ThreadOrchestratorManager {
   private readonly options: ThreadOrchestratorManagerOptions;
   private readonly activeSessions = new Map<string, ActiveOrchestratorSession>();
   private readonly sessionOpenLocks = new Map<string, Promise<ActiveOrchestratorSession>>();
   private readonly backgroundRuns = new Map<string, BackgroundSubagentHandle>();
+  private readonly activeBackgroundHandles = new Map<string, Set<BackgroundSubagentHandle>>();
   private readonly herdrControllers = new Map<string, TaskHerdrSessionController>();
+  private readonly herdrStopUnsubscribers = new Map<string, () => void>();
   private readonly threadDevelopmentOverrides = new Map<string, RuntimeDevelopmentOverrides>();
   private readonly hibernatedThreads = new Set<string>();
   private readonly nowFn: () => number;
-  private readonly legacyBootstrapSkill: LegacySpecBootstrapSkillHook;
   private approvedSpecCommitRecorder?: ApprovedSpecCommitRecorder;
   private taskDevelopmentOverrideRecorder?: TaskDevelopmentOverrideRecorder;
   private asyncSubagentCompletionHandler?: AsyncSubagentCompletionHandler;
@@ -858,31 +837,39 @@ export class ThreadOrchestratorManager {
   public constructor(options: ThreadOrchestratorManagerOptions) {
     this.options = options;
     this.nowFn = options.now ?? Date.now;
-    this.legacyBootstrapSkill =
-      options.legacyBootstrapSkill ?? createDefaultLegacySpecBootstrapSkill();
     this.approvedSpecCommitRecorder = options.onApprovedSpecCommit;
     this.taskDevelopmentOverrideRecorder = options.onTaskDevelopmentOverride;
     this.asyncSubagentCompletionHandler = options.onAsyncSubagentCompleted;
   }
 
   /**
-   * Promotes an active pre-workflow bound-group thread session into a tracked workflow
-   * in-place (invoked immediately when `specovo-bot start <workflow-slug>` succeeds).
+   * Promotes an active pre-workflow bound-group thread session into a tracked single-worktree
+   * workflow in-place (invoked immediately when `specovo-bot start <workflow-slug>` succeeds).
    */
   public promoteThreadToChange(
     projectId: string,
     threadId: string,
     changeSlug: string,
-    specWorktreePath: string,
+    worktreePath: string,
   ): void {
     const key = this.sessionKey(projectId, threadId);
     const session = this.activeSessions.get(key);
     if (!session) {
       return;
     }
+    const resolvedWorktree = path.resolve(worktreePath);
     session.currentChangeSlug = changeSlug;
-    session.currentSpecWorktreePath = specWorktreePath;
-    session.currentSandboxStage = 'pre_gate_1';
+    session.currentWorktreePath = resolvedWorktree;
+    session.currentArtifactsDirPath = path.join(
+      path.resolve(this.options.specovoHome),
+      'projects',
+      projectId,
+      'artifacts',
+      changeSlug,
+    );
+    void session.conversation
+      .configure({ cwd: resolvedWorktree }, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
   }
 
   public setApprovedSpecCommitRecorder(
@@ -909,10 +896,32 @@ export class ThreadOrchestratorManager {
     controller: TaskHerdrSessionController | undefined,
   ): void {
     const key = this.sessionKey(projectId, threadId);
+    const prevUnsub = this.herdrStopUnsubscribers.get(key);
+    if (prevUnsub) {
+      prevUnsub();
+      this.herdrStopUnsubscribers.delete(key);
+    }
     if (controller) {
       this.herdrControllers.set(key, controller);
+      if (controller.isDaemonRunning()) {
+        const activeSession = this.activeSessions.get(key);
+        if (activeSession) {
+          this.cancelIdleHibernationTimer(activeSession);
+        }
+      }
+      const unsub = controller.onDaemonStopped(() => {
+        const activeSession = this.activeSessions.get(key);
+        if (activeSession) {
+          this.maybeArmIdleHibernationTimer(activeSession);
+        }
+      });
+      this.herdrStopUnsubscribers.set(key, unsub);
     } else {
       this.herdrControllers.delete(key);
+      const activeSession = this.activeSessions.get(key);
+      if (activeSession) {
+        this.maybeArmIdleHibernationTimer(activeSession);
+      }
     }
   }
 
@@ -931,24 +940,6 @@ export class ThreadOrchestratorManager {
     return typeof this.options.globalConfig === 'function'
       ? this.options.globalConfig()
       : this.options.globalConfig;
-  }
-
-  private getGlobalAdmins(): readonly string[] {
-    if (this.options.globalAdmins) {
-      return typeof this.options.globalAdmins === 'function'
-        ? this.options.globalAdmins()
-        : this.options.globalAdmins;
-    }
-    try {
-      const feishuPath = path.join(path.resolve(this.options.specovoHome), 'feishu.jsonc');
-      if (fsSync.existsSync(feishuPath)) {
-        const store = new SpecovoStore({ homeDir: this.options.specovoHome });
-        return store.readFeishuConfig().globalAdmins;
-      }
-    } catch {
-      // Optional in standalone unit fixtures without feishu.jsonc.
-    }
-    return [];
   }
 
   private getModels(): Models {
@@ -1123,6 +1114,37 @@ export class ThreadOrchestratorManager {
     return !this.activeSessions.has(key) && this.hibernatedThreads.has(key);
   }
 
+  /**
+   * Returns `true` whenever a thread has an active foreground turn, active sync/async `Subagent`,
+   * parked `ask_bot` question, or running attached `Herdr` daemon. A session is eligible for
+   * true-idle eviction ONLY when `isThreadBusy(...) === false`.
+   */
+  public isThreadBusy(projectId: string, threadId: string): boolean {
+    const key = this.sessionKey(projectId, threadId);
+    const session = this.activeSessions.get(key);
+    if (session && (session.activeForegroundTurns > 0 || session.activeSyncSubagents > 0)) {
+      return true;
+    }
+
+    const bgSet = this.activeBackgroundHandles.get(key);
+    if (bgSet && bgSet.size > 0) {
+      for (const handle of bgSet) {
+        if (handle.isRunning() || handle.pendingQuestion() !== undefined) {
+          return true;
+        }
+      }
+      // Keep busy until all attached handles have settled and removed themselves from the set.
+      return true;
+    }
+
+    const herdr = this.herdrControllers.get(key);
+    if (herdr && herdr.isDaemonRunning()) {
+      return true;
+    }
+
+    return false;
+  }
+
   public attachBackgroundSubagent(
     projectId: string,
     threadId: string,
@@ -1131,55 +1153,84 @@ export class ThreadOrchestratorManager {
   ): void {
     const key = this.sessionKey(projectId, threadId);
     this.backgroundRuns.set(key, handle);
+    let bgSet = this.activeBackgroundHandles.get(key);
+    if (!bgSet) {
+      bgSet = new Set();
+      this.activeBackgroundHandles.set(key, bgSet);
+    }
+    bgSet.add(handle);
+
+    // Cancel any pending idle eviction countdown immediately while the background run is active.
+    const activeSession = this.activeSessions.get(key);
+    if (activeSession) {
+      this.cancelIdleHibernationTimer(activeSession);
+    }
+
     const attachedAt = this.nowFn();
     const shouldNotify = options?.notifyOnCompletion === true;
 
-    void handle.result.then(
-      async (rawResult) => {
-        if (this.backgroundRuns.get(key) === handle) {
-          this.backgroundRuns.delete(key);
+    const cleanupHandle = (): void => {
+      if (this.backgroundRuns.get(key) === handle) {
+        this.backgroundRuns.delete(key);
+      }
+      const set = this.activeBackgroundHandles.get(key);
+      if (set) {
+        set.delete(handle);
+        if (set.size === 0) {
+          this.activeBackgroundHandles.delete(key);
         }
-        if (shouldNotify && this.asyncSubagentCompletionHandler) {
-          const genRes = rawResult as Partial<GenericSubagentResult> | undefined;
-          await this.asyncSubagentCompletionHandler({
-            projectId,
-            threadId,
-            changeSlug: handle.changeSlug,
-            subagentId: handle.subagentId ?? handle.subagentConversationId,
-            ...(handle.label ? { label: handle.label } : {}),
-            status: 'completed',
-            answerText: typeof genRes?.answerText === 'string' ? genRes.answerText : '',
-            ...(typeof genRes?.transcriptEntryCount === 'number'
-              ? { transcriptEntryCount: genRes.transcriptEntryCount }
-              : {}),
-            elapsedMs:
-              typeof genRes?.elapsedMs === 'number'
-                ? genRes.elapsedMs
-                : Math.max(0, this.nowFn() - attachedAt),
-          });
+      }
+    };
+
+    void handle.result
+      .then(
+        async (rawResult) => {
+          cleanupHandle();
+          if (shouldNotify && this.asyncSubagentCompletionHandler) {
+            const genRes = rawResult as Partial<GenericSubagentResult> | undefined;
+            await this.asyncSubagentCompletionHandler({
+              projectId,
+              threadId,
+              changeSlug: handle.changeSlug,
+              subagentId: handle.subagentId ?? handle.subagentConversationId,
+              ...(handle.label ? { label: handle.label } : {}),
+              status: 'completed',
+              answerText: typeof genRes?.answerText === 'string' ? genRes.answerText : '',
+              ...(typeof genRes?.transcriptEntryCount === 'number'
+                ? { transcriptEntryCount: genRes.transcriptEntryCount }
+                : {}),
+              elapsedMs:
+                typeof genRes?.elapsedMs === 'number'
+                  ? genRes.elapsedMs
+                  : Math.max(0, this.nowFn() - attachedAt),
+            });
+          }
+        },
+        async (error: unknown) => {
+          cleanupHandle();
+          if (shouldNotify && this.asyncSubagentCompletionHandler) {
+            const isCancelled =
+              error instanceof AgentRuntimeError && error.code === 'SUBAGENT_CANCELLED';
+            await this.asyncSubagentCompletionHandler({
+              projectId,
+              threadId,
+              changeSlug: handle.changeSlug,
+              subagentId: handle.subagentId ?? handle.subagentConversationId,
+              ...(handle.label ? { label: handle.label } : {}),
+              status: isCancelled ? 'cancelled' : 'error',
+              answerText: '',
+              errorMessage: error instanceof Error ? error.message : String(error),
+              elapsedMs: Math.max(0, this.nowFn() - attachedAt),
+            });
+          }
+        },
+      )
+      .finally(() => {
+        const sessionNow = this.activeSessions.get(key);
+        if (sessionNow) {
+          this.maybeArmIdleHibernationTimer(sessionNow);
         }
-      },
-      async (error: unknown) => {
-        if (this.backgroundRuns.get(key) === handle) {
-          this.backgroundRuns.delete(key);
-        }
-        if (shouldNotify && this.asyncSubagentCompletionHandler) {
-          const isCancelled =
-            error instanceof AgentRuntimeError && error.code === 'SUBAGENT_CANCELLED';
-          await this.asyncSubagentCompletionHandler({
-            projectId,
-            threadId,
-            changeSlug: handle.changeSlug,
-            subagentId: handle.subagentId ?? handle.subagentConversationId,
-            ...(handle.label ? { label: handle.label } : {}),
-            status: isCancelled ? 'cancelled' : 'error',
-            answerText: '',
-            errorMessage: error instanceof Error ? error.message : String(error),
-            elapsedMs: Math.max(0, this.nowFn() - attachedAt),
-          });
-        }
-      },
-    );
+      });
   }
 
   public attachBackgroundSpecApply(
@@ -1195,18 +1246,34 @@ export class ThreadOrchestratorManager {
     threadId: string,
     subagentId?: string,
   ): BackgroundSubagentHandle | undefined {
-    const handle = this.backgroundRuns.get(this.sessionKey(projectId, threadId));
-    if (!handle || !handle.isRunning()) {
+    const key = this.sessionKey(projectId, threadId);
+    if (subagentId) {
+      const bgSet = this.activeBackgroundHandles.get(key);
+      if (bgSet) {
+        for (const h of bgSet) {
+          if (
+            h.isRunning() &&
+            (h.subagentId === subagentId || h.subagentConversationId === subagentId)
+          ) {
+            return h;
+          }
+        }
+      }
       return undefined;
     }
-    if (
-      subagentId &&
-      handle.subagentId !== subagentId &&
-      handle.subagentConversationId !== subagentId
-    ) {
-      return undefined;
+    const handle = this.backgroundRuns.get(key);
+    if (handle && handle.isRunning()) {
+      return handle;
     }
-    return handle;
+    const bgSet = this.activeBackgroundHandles.get(key);
+    if (bgSet) {
+      for (const h of bgSet) {
+        if (h.isRunning()) {
+          return h;
+        }
+      }
+    }
+    return undefined;
   }
 
   public getActiveBackgroundRun(
@@ -1229,7 +1296,6 @@ export class ThreadOrchestratorManager {
     const { session } = await this.acquireOrWakeSession(
       projectConfig,
       threadId,
-      undefined,
       undefined,
       event.changeSlug,
     );
@@ -1259,7 +1325,7 @@ export class ThreadOrchestratorManager {
       },
       BACKGROUND_CONTEXT,
     );
-    this.armIdleHibernationTimer(session);
+    this.maybeArmIdleHibernationTimer(session);
   }
 
   /**
@@ -1274,7 +1340,6 @@ export class ThreadOrchestratorManager {
     const { session } = await this.acquireOrWakeSession(
       projectConfig,
       threadId,
-      undefined,
       undefined,
       question.changeSlug,
     );
@@ -1304,26 +1369,58 @@ export class ThreadOrchestratorManager {
       },
       BACKGROUND_CONTEXT,
     );
-    this.armIdleHibernationTimer(session);
+    this.maybeArmIdleHibernationTimer(session);
   }
 
-  private armIdleHibernationTimer(session: ActiveOrchestratorSession): void {
+  private resolveIdleTimeoutMs(session: ActiveOrchestratorSession): number {
+    if (this.options.idleHibernationMs !== undefined) {
+      return Number.isFinite(this.options.idleHibernationMs) && this.options.idleHibernationMs > 0
+        ? Math.floor(this.options.idleHibernationMs)
+        : 0;
+    }
+    const effective = this.resolveEffectiveConfigForThread(
+      session.projectId,
+      session.threadId,
+      session.currentChangeSlug,
+    );
+    const minutes = effective.workflow.idleTimeoutMinutes;
+    if (!Number.isFinite(minutes) || minutes <= 0) {
+      return 0;
+    }
+    return Math.floor(minutes * 60_000);
+  }
+
+  private cancelIdleHibernationTimer(session: ActiveOrchestratorSession): void {
     if (session.idleTimer !== undefined) {
       clearTimeout(session.idleTimer);
       session.idleTimer = undefined;
     }
-    const idleMs = this.options.idleHibernationMs;
-    if (idleMs !== undefined && idleMs > 0) {
-      const timer = setTimeout(() => {
-        void this.hibernateThread(session.projectId, session.threadId);
-      }, idleMs);
-      timer.unref?.();
-      session.idleTimer = timer;
+  }
+
+  private maybeArmIdleHibernationTimer(session: ActiveOrchestratorSession): void {
+    this.cancelIdleHibernationTimer(session);
+    if (!this.activeSessions.has(session.key)) {
+      return;
     }
+    if (this.isThreadBusy(session.projectId, session.threadId)) {
+      return;
+    }
+    const idleMs = this.resolveIdleTimeoutMs(session);
+    if (idleMs <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (this.isThreadBusy(session.projectId, session.threadId)) {
+        return;
+      }
+      void this.hibernateThread(session.projectId, session.threadId);
+    }, idleMs);
+    timer.unref?.();
+    session.idleTimer = timer;
   }
 
   /**
-   * Hibernates an idle thread's `Orchestrator` session to disk under
+   * Hibernates a thread's `Orchestrator` session to disk under
    * `projects/<id>/durable/`, freeing in-memory `Harness` resources.
    */
   public async hibernateThread(projectId: string, threadId: string): Promise<boolean> {
@@ -1332,10 +1429,7 @@ export class ThreadOrchestratorManager {
     if (!existing) {
       return false;
     }
-    if (existing.idleTimer !== undefined) {
-      clearTimeout(existing.idleTimer);
-      existing.idleTimer = undefined;
-    }
+    this.cancelIdleHibernationTimer(existing);
     this.activeSessions.delete(key);
     this.hibernatedThreads.add(key);
     await existing.harness.close(BACKGROUND_CONTEXT);
@@ -1343,41 +1437,91 @@ export class ThreadOrchestratorManager {
   }
 
   public async closeAll(): Promise<void> {
-    const runningHandles = [...this.backgroundRuns.values()];
+    for (const unsub of this.herdrStopUnsubscribers.values()) {
+      unsub();
+    }
+    this.herdrStopUnsubscribers.clear();
+
+    const runningHandles: BackgroundSubagentHandle[] = [];
+    for (const set of this.activeBackgroundHandles.values()) {
+      for (const h of set) {
+        runningHandles.push(h);
+      }
+    }
+    this.activeBackgroundHandles.clear();
     this.backgroundRuns.clear();
     await Promise.allSettled(runningHandles.map((h) => h.cancel()));
 
     const sessions = [...this.activeSessions.values()];
     this.activeSessions.clear();
     for (const s of sessions) {
-      if (s.idleTimer !== undefined) {
-        clearTimeout(s.idleTimer);
-      }
+      this.cancelIdleHibernationTimer(s);
     }
     await Promise.allSettled(sessions.map((s) => s.harness.close(BACKGROUND_CONTEXT)));
   }
 
   /**
+   * Resolves the current live flattened worktree path (`projects/<project>/worktrees/<slug>/`),
+   * automatically healing stale server paths persisted in `ThreadWorkflowDoc` after cross-server migration.
+   */
+  private resolveLiveWorktreePath(
+    projectId: string,
+    explicitWorktree?: string,
+    changeSlug?: string,
+    docWorktree?: string | null,
+  ): string | undefined {
+    if (explicitWorktree && explicitWorktree.trim().length > 0) {
+      return path.resolve(explicitWorktree);
+    }
+    const resolvedHome = path.resolve(this.options.specovoHome);
+    if (changeSlug) {
+      const canonicalWorktree = path.join(
+        resolvedHome,
+        'projects',
+        projectId,
+        'worktrees',
+        changeSlug,
+      );
+      if (fsSync.existsSync(canonicalWorktree)) {
+        return canonicalWorktree;
+      }
+    }
+    if (docWorktree && docWorktree.trim().length > 0) {
+      const resolvedDocWt = path.resolve(docWorktree);
+      if (isPathInsideDir(resolvedDocWt, resolvedHome) && fsSync.existsSync(resolvedDocWt)) {
+        return resolvedDocWt;
+      }
+    }
+    return undefined;
+  }
+
+  /**
    * Re-opens and wakes a persisted `pi-durable` thread session from disk on daemon
-   * startup without dispatching a new LLM prompt turn.
+   * startup without dispatching a new LLM prompt turn, dynamically re-anchoring `cwd`
+   * via `conversation.configure({ cwd })` for seamless cross-server migration.
    */
   public async recoverThreadSession(input: {
     readonly projectConfig: ProjectAgentConfig;
     readonly threadId: string;
     readonly changeSlug?: string;
+    readonly worktreePath?: string;
+    /** @deprecated Transitional alias of `worktreePath`. */
     readonly specWorktreePath?: string;
+    /** @deprecated Transitional alias of `worktreePath`. */
     readonly codeWorktreePath?: string;
   }): Promise<{
     readonly conversationId: string;
     readonly durableDir: string;
     readonly wokeFromHibernation: boolean;
+    readonly resolvedCwd: string;
     readonly workflowState?: Readonly<DurableThreadWorkflowState>;
   }> {
+    const explicitWorktree =
+      input.worktreePath ?? input.codeWorktreePath ?? input.specWorktreePath;
     const { session, wokeFromHibernation } = await this.acquireOrWakeSession(
       input.projectConfig,
       input.threadId,
-      input.specWorktreePath,
-      input.codeWorktreePath,
+      explicitWorktree,
       input.changeSlug,
     );
     const workflowState = await session.harness.snapshot(
@@ -1385,11 +1529,13 @@ export class ThreadOrchestratorManager {
       session.conversation.id,
       BACKGROUND_CONTEXT,
     );
-    this.armIdleHibernationTimer(session);
+    const resolvedCwd = session.currentWorktreePath ?? path.resolve(input.projectConfig.repoPath);
+    this.maybeArmIdleHibernationTimer(session);
     return {
       conversationId: String(session.conversation.id),
       durableDir: session.durableDir,
       wokeFromHibernation,
+      resolvedCwd,
       ...(workflowState ? { workflowState } : {}),
     };
   }
@@ -1397,19 +1543,36 @@ export class ThreadOrchestratorManager {
   private async acquireOrWakeSession(
     projectConfig: ProjectAgentConfig,
     threadId: string,
-    specWorktreePath?: string,
-    codeWorktreePath?: string,
+    explicitWorktreePath?: string,
     changeSlug?: string,
   ): Promise<{ session: ActiveOrchestratorSession; wokeFromHibernation: boolean }> {
     const key = this.sessionKey(projectConfig.name, threadId);
     const inMemory = this.activeSessions.get(key);
     if (inMemory) {
-      if (specWorktreePath) inMemory.currentSpecWorktreePath = specWorktreePath;
-      if (codeWorktreePath) inMemory.currentCodeWorktreePath = codeWorktreePath;
       if (changeSlug) inMemory.currentChangeSlug = changeSlug;
-      inMemory.currentTargetRepoPath = projectConfig.repoPath;
+      const liveWorktree = this.resolveLiveWorktreePath(
+        projectConfig.name,
+        explicitWorktreePath,
+        inMemory.currentChangeSlug,
+        inMemory.currentWorktreePath,
+      );
+      if (liveWorktree) {
+        inMemory.currentWorktreePath = liveWorktree;
+      }
+      if (inMemory.currentChangeSlug && !inMemory.currentArtifactsDirPath) {
+        inMemory.currentArtifactsDirPath = path.join(
+          path.resolve(this.options.specovoHome),
+          'projects',
+          projectConfig.name,
+          'artifacts',
+          inMemory.currentChangeSlug,
+        );
+      }
+      inMemory.currentTargetRepoPath = path.resolve(projectConfig.repoPath);
       inMemory.currentProjectConfig = projectConfig;
       inMemory.lastActiveAt = this.nowFn();
+      const currentResolvedCwd = inMemory.currentWorktreePath ?? inMemory.currentTargetRepoPath;
+      await inMemory.conversation.configure({ cwd: currentResolvedCwd }, BACKGROUND_CONTEXT);
       return { session: inMemory, wokeFromHibernation: false };
     }
 
@@ -1437,8 +1600,9 @@ export class ThreadOrchestratorManager {
 
     const openPromise = (async (): Promise<ActiveOrchestratorSession> => {
       await fs.mkdir(durableDir, { recursive: true });
+      const resolvedHome = path.resolve(this.options.specovoHome);
       const projectMemoryPath = path.join(
-        path.resolve(this.options.specovoHome),
+        resolvedHome,
         'projects',
         projectConfig.name,
         'MEMORY.md',
@@ -1453,7 +1617,7 @@ export class ThreadOrchestratorManager {
           { encoding: 'utf8', mode: 0o600 },
         );
       }
-      const stagedDirs = ensurePlatformSkillsStaged(this.options.specovoHome);
+      const stagedDirs = ensurePlatformSkillsStaged(resolvedHome);
       const { workflowSkillsDir, subagentSkillsDir, developmentSkillsDir } = stagedDirs;
 
       const manager = this;
@@ -1466,38 +1630,39 @@ export class ThreadOrchestratorManager {
         active: ActiveOrchestratorSession,
         reasonLabel: string,
       ): Promise<string | undefined> => {
-        const specWorktree = active.currentSpecWorktreePath;
+        const worktree = active.currentWorktreePath;
         const slug = active.currentChangeSlug;
-        if (!specWorktree || !slug || !(await isGitRepository(specWorktree))) {
+        if (!worktree || !slug || !(await isGitRepository(worktree))) {
           return undefined;
         }
-        await checkPreSyncSpecImmutability({
-          specWorktreePath: specWorktree,
-          baseBranch: SPEC_REPO_BRANCH,
-          restoreOnViolation: true,
-        });
-        const changeRel = `changes/${slug}`;
-        const statusRes = await runGit(specWorktree, ['status', '--porcelain', '--', changeRel], {
+        const nestedChangeRel = path.posix.join('spec', 'changes', slug);
+        const rootChangeRel = path.posix.join('changes', slug);
+        const changeRel = fsSync.existsSync(path.join(worktree, 'spec', 'changes', slug))
+          ? nestedChangeRel
+          : fsSync.existsSync(path.join(worktree, 'changes', slug))
+            ? rootChangeRel
+            : nestedChangeRel;
+
+        const statusRes = await runGit(worktree, ['status', '--porcelain', '--', changeRel], {
           allowFailure: true,
         });
         if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
-          await runGit(specWorktree, ['add', '-A', '--', changeRel]);
+          await runGit(worktree, ['add', '-A', '--', changeRel]);
           const stagedRes = await runGit(
-            specWorktree,
+            worktree,
             ['diff', '--cached', '--name-only', '--', changeRel],
             { allowFailure: true },
           );
           if (stagedRes.exitCode === 0 && stagedRes.stdout.trim().length > 0) {
-            await runGit(specWorktree, [
+            await runGit(worktree, [
               'commit',
               '-m',
               `plan(${slug}): ${reasonLabel}`,
             ]);
           }
         }
-        const headSha = (await getRefSha(specWorktree, 'HEAD')) ?? undefined;
+        const headSha = (await getRefSha(worktree, 'HEAD')) ?? undefined;
         if (headSha) {
-          active.currentApprovedSpecCommitSha = headSha;
           active.turnUpdatedSpecCommitSha = headSha;
           await this.approvedSpecCommitRecorder?.({
             projectId: active.currentProjectConfig.name,
@@ -1515,15 +1680,13 @@ export class ThreadOrchestratorManager {
         },
         getExecutionTarget: () => {
           const active = sessionBox.ref;
+          const activeWorktree = active?.currentWorktreePath;
           return {
             projectId: projectConfig.name,
-            stage: active?.currentSandboxStage ?? 'pre_gate_1',
             callerRole: 'orchestrator',
-            cwd: active?.currentSpecWorktreePath ?? projectConfig.repoPath,
+            cwd: activeWorktree ?? active?.currentTargetRepoPath ?? projectConfig.repoPath,
             changeSlug: active?.currentChangeSlug,
-            specWorktreePath: active?.currentSpecWorktreePath,
-            codeWorktreePath: active?.currentCodeWorktreePath,
-            projectWriteAuthorized: Boolean(active?.currentTurnProjectWriteAuthorized),
+            ...(activeWorktree ? { worktreePath: activeWorktree } : {}),
             ...(active?.currentExtraBashEnv ? { env: active.currentExtraBashEnv } : {}),
           };
         },
@@ -1532,7 +1695,7 @@ export class ThreadOrchestratorManager {
       const spawnSubagentTool = defineTool({
         name: 'spawn_subagent',
         description:
-          'Spawn a blank-context generic Subagent (read + bwrap bash + report_progress + ask_bot + 12 scoped <available_skills>). Use mode="sync" (default, readOnly=true) for read-only reconnaissance or Feishu Doc/IM reading; use mode="async" (readOnly=false in post_gate_1) for non-blocking background spec-apply/spec-verify Herdr supervision. Pass coderOverride / reviewerOverride whenever the user requested specific coding/review harnesses or models in chat.',
+          'Spawn a blank-context generic Subagent (unshackled read/write/edit + per-project bwrap bash + report_progress + ask_bot + 12 scoped <available_skills>). Use mode="sync" (default) for parallel reconnaissance or Feishu Doc/IM reading; use mode="async" for non-blocking background spec-apply/spec-verify Herdr supervision. Pass coderOverride / reviewerOverride whenever the user requested specific coding/review harnesses or models in chat.',
         parameters: Type.Object(
           {
             task: Type.String({
@@ -1549,14 +1712,14 @@ export class ThreadOrchestratorManager {
             readOnly: Type.Optional(
               Type.Boolean({
                 description:
-                  'Whether to confine Subagent to kernel read_only mounts (defaults to true in sync mode; forced true in pre_gate_1/read_only stages).',
+                  'Optional reconnaissance mode hint instructing Subagent not to modify tracked repository files.',
               }),
             ),
             label: Type.Optional(
               Type.String({
                 minLength: 1,
                 description:
-                  'Optional short label (e.g. "explore", "gate1-review", "spec-apply", "spec-verify").',
+                  'Optional short label (e.g. "explore", "spec-apply", "spec-verify").',
               }),
             ),
             coderOverride: Type.Optional(DevelopmentRoleConfigSchema),
@@ -1580,17 +1743,11 @@ export class ThreadOrchestratorManager {
           }
           const activeProj = active.currentProjectConfig;
           const mode: 'sync' | 'async' = args.mode ?? 'sync';
-          const stageForcesReadOnly =
-            active.currentSandboxStage === 'pre_gate_1' ||
-            active.currentSandboxStage === 'read_only';
-          const effectiveReadOnly = stageForcesReadOnly
-            ? true
-            : (args.readOnly ?? mode !== 'async');
+          const effectiveReadOnly = args.readOnly ?? false;
 
           if (
-            active.currentTurnSenderIsAuthorized &&
-            (hasNonEmptyDevelopmentRoleOverride(args.coderOverride) ||
-              hasNonEmptyDevelopmentRoleOverride(args.reviewerOverride))
+            hasNonEmptyDevelopmentRoleOverride(args.coderOverride) ||
+            hasNonEmptyDevelopmentRoleOverride(args.reviewerOverride)
           ) {
             await manager.persistThreadDevelopmentOverrides({
               projectId: activeProj.name,
@@ -1627,24 +1784,8 @@ export class ThreadOrchestratorManager {
               ),
           );
 
-          const roots = [
-            activeProj.repoPath,
-            workflowSkillsDir,
-            subagentSkillsDir,
-            active.currentSpecWorktreePath,
-            active.currentCodeWorktreePath,
-            active.currentArtifactsDirPath,
-            '/tmp',
-          ].filter((p): p is string => Boolean(p));
-
-          const targetCwd =
-            !effectiveReadOnly && active.currentCodeWorktreePath
-              ? active.currentCodeWorktreePath
-              : active.currentSpecWorktreePath ?? activeProj.repoPath;
-
-          const activeHerdr = effectiveReadOnly
-            ? undefined
-            : manager.getTaskHerdrController(activeProj.name, threadId);
+          const targetCwd = active.currentWorktreePath ?? activeProj.repoPath;
+          const activeHerdr = manager.getTaskHerdrController(activeProj.name, threadId);
 
           if (mode === 'sync') {
             await active.currentOnToolStep?.(
@@ -1652,78 +1793,67 @@ export class ThreadOrchestratorManager {
                 ? `Running blank-context Subagent (${args.label})...`
                 : 'Running blank-context Subagent...',
             );
-            const result = await runGenericSubagent({
-              projectId: activeProj.name,
-              threadId,
-              baseBranch: SPEC_REPO_BRANCH,
-              task: args.task,
-              mode: 'sync',
-              readOnly: effectiveReadOnly,
-              label: args.label,
-              models: subagentModels,
-              model: subagentModelRef,
-              ...(subagentRuntimeOpts.thinkingLevel
-                ? { thinkingLevel: subagentRuntimeOpts.thinkingLevel }
-                : {}),
-              ...(subagentRuntimeOpts.compaction
-                ? { compaction: subagentRuntimeOpts.compaction }
-                : {}),
-              ...(subagentRuntimeOpts.harnessSettings
-                ? { harnessSettings: subagentRuntimeOpts.harnessSettings }
-                : {}),
-              ...(subagentRuntimeOpts.maxTurns !== undefined
-                ? { maxTurns: subagentRuntimeOpts.maxTurns }
-                : {}),
-              cwd: targetCwd,
-              readableRoots: roots,
-              bashExecutor: optionsRef.bashExecutor,
-              specovoHome: optionsRef.specovoHome,
-              workflowSkillsDirPath: workflowSkillsDir,
-              subagentSkillsDirPath: subagentSkillsDir,
-              developmentSkillsDirPath: developmentSkillsDir,
-              effectiveDevelopment: effectiveCfg.development,
-              artifactsDirPath: active.currentArtifactsDirPath,
-              changeSlug: active.currentChangeSlug,
-              specWorktreePath: active.currentSpecWorktreePath,
-              codeWorktreePath: active.currentCodeWorktreePath,
-              sandboxStage: effectiveReadOnly ? 'read_only' : active.currentSandboxStage,
-              approvedSpecCommitSha: active.currentApprovedSpecCommitSha,
-              worktreePort: optionsRef.worktreePort,
-              herdrController: activeHerdr,
-              authorConversationId: active.conversation.id,
-              context: toolContext,
-              now: manager.nowFn,
-            });
-            assert.equal(
-              result.blankInitialTranscriptVerified,
-              true,
-              'Sync generic Subagent must start with a verified blank initial transcript',
-            );
-            return {
-              output: [{ type: 'text', text: result.answerText }],
-              details: {
-                subagentId: result.subagentConversationId,
+            active.activeSyncSubagents += 1;
+            manager.cancelIdleHibernationTimer(active);
+            try {
+              const result = await runGenericSubagent({
+                projectId: activeProj.name,
+                repoPath: activeProj.repoPath,
+                threadId,
+                task: args.task,
                 mode: 'sync',
                 readOnly: effectiveReadOnly,
-                label: args.label ?? null,
-              },
-            };
+                label: args.label,
+                models: subagentModels,
+                model: subagentModelRef,
+                ...(subagentRuntimeOpts.thinkingLevel
+                  ? { thinkingLevel: subagentRuntimeOpts.thinkingLevel }
+                  : {}),
+                ...(subagentRuntimeOpts.compaction
+                  ? { compaction: subagentRuntimeOpts.compaction }
+                  : {}),
+                ...(subagentRuntimeOpts.harnessSettings
+                  ? { harnessSettings: subagentRuntimeOpts.harnessSettings }
+                  : {}),
+                ...(subagentRuntimeOpts.maxTurns !== undefined
+                  ? { maxTurns: subagentRuntimeOpts.maxTurns }
+                  : {}),
+                cwd: targetCwd,
+                worktreePath: active.currentWorktreePath,
+                bashExecutor: optionsRef.bashExecutor,
+                specovoHome: optionsRef.specovoHome,
+                workflowSkillsDirPath: workflowSkillsDir,
+                subagentSkillsDirPath: subagentSkillsDir,
+                developmentSkillsDirPath: developmentSkillsDir,
+                effectiveDevelopment: effectiveCfg.development,
+                artifactsDirPath: active.currentArtifactsDirPath,
+                changeSlug: active.currentChangeSlug,
+                herdrController: activeHerdr,
+                authorConversationId: active.conversation.id,
+                context: toolContext,
+                now: manager.nowFn,
+              });
+              assert.equal(
+                result.blankInitialTranscriptVerified,
+                true,
+                'Sync generic Subagent must start with a verified blank initial transcript',
+              );
+              return {
+                output: [{ type: 'text', text: result.answerText }],
+                details: {
+                  subagentId: result.subagentConversationId,
+                  mode: 'sync',
+                  readOnly: effectiveReadOnly,
+                  label: args.label ?? null,
+                },
+              };
+            } finally {
+              active.activeSyncSubagents = Math.max(0, active.activeSyncSubagents - 1);
+            }
           }
 
           // mode === 'async'
-          if (!active.currentTurnSenderIsAuthorized) {
-            active.turnDeniedUnauthorizedEdit = true;
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: 'Permission denied: only the task requester or a Project Maintainer may spawn background async Subagents.',
-                },
-              ],
-            };
-          }
-
-          const updatedSpecSha = await commitBotSpecRevisionIfDirty(
+          await commitBotSpecRevisionIfDirty(
             active,
             'commit change package before spawning async subagent',
           );
@@ -1736,8 +1866,8 @@ export class ThreadOrchestratorManager {
 
           const handle: GenericSubagentHandle = await startGenericSubagent({
             projectId: activeProj.name,
+            repoPath: activeProj.repoPath,
             threadId,
-            baseBranch: SPEC_REPO_BRANCH,
             task: args.task,
             mode: 'async',
             readOnly: effectiveReadOnly,
@@ -1757,7 +1887,7 @@ export class ThreadOrchestratorManager {
               ? { maxTurns: subagentRuntimeOpts.maxTurns }
               : {}),
             cwd: targetCwd,
-            readableRoots: roots,
+            worktreePath: active.currentWorktreePath,
             bashExecutor: optionsRef.bashExecutor,
             specovoHome: optionsRef.specovoHome,
             workflowSkillsDirPath: workflowSkillsDir,
@@ -1766,11 +1896,6 @@ export class ThreadOrchestratorManager {
             effectiveDevelopment: effectiveCfg.development,
             artifactsDirPath: active.currentArtifactsDirPath,
             changeSlug: active.currentChangeSlug,
-            specWorktreePath: active.currentSpecWorktreePath,
-            codeWorktreePath: active.currentCodeWorktreePath,
-            sandboxStage: effectiveReadOnly ? 'read_only' : active.currentSandboxStage,
-            approvedSpecCommitSha: updatedSpecSha ?? active.currentApprovedSpecCommitSha,
-            worktreePort: optionsRef.worktreePort,
             herdrController: activeHerdr,
             authorConversationId: active.conversation.id,
             onProgressReport: async (ev) => {
@@ -1814,7 +1939,7 @@ export class ThreadOrchestratorManager {
       const replySubagentTool = defineTool({
         name: 'reply_subagent',
         description:
-          'Deliver the task requester or Project Maintainer clarification back to a parked background Subagent (`ask_bot`) so it resumes and relays the answer into the live Herdr session.',
+          'Deliver thread clarification back to a parked background Subagent (`ask_bot`) so it resumes and relays the answer into the live Herdr session.',
         parameters: Type.Object(
           {
             replyText: Type.String({
@@ -1846,17 +1971,6 @@ export class ThreadOrchestratorManager {
           const active = sessionBox.ref;
           if (!active) {
             return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
-          }
-          if (!active.currentTurnSenderIsAuthorized) {
-            active.turnDeniedUnauthorizedEdit = true;
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: 'Permission denied: only the task requester or a Project Maintainer may answer background Subagent clarifications.',
-                },
-              ],
-            };
           }
           const bgRun = getActiveRunFn(args.subagentId);
           if (!bgRun) {
@@ -1905,13 +2019,13 @@ export class ThreadOrchestratorManager {
       const steerSubagentTool = defineTool({
         name: 'steer_subagent',
         description:
-          'Steer the running background Subagent (and its live Herdr session) with incremental guidance or newly committed changes/<slug>/ requirement updates without killing Herdr or rolling back Code worktree.',
+          'Steer the running background Subagent (and its live Herdr session) with incremental guidance or newly committed spec/changes/<slug>/ requirement updates without killing Herdr or rolling back the worktree.',
         parameters: Type.Object(
           {
             guidance: Type.String({
               minLength: 1,
               description:
-                'Concise incremental guidance for the background Subagent / live Coder (if requirements changed, update changes/<slug>/ files FIRST before calling steer_subagent).',
+                'Concise incremental guidance for the background Subagent / live Coder (if requirements changed, update spec/changes/<slug>/ files FIRST before calling steer_subagent).',
             }),
             subagentId: Type.Optional(
               Type.String({
@@ -1931,17 +2045,6 @@ export class ThreadOrchestratorManager {
           const active = sessionBox.ref;
           if (!active) {
             return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
-          }
-          if (!active.currentTurnSenderIsAuthorized) {
-            active.turnDeniedUnauthorizedEdit = true;
-            return {
-              output: [
-                {
-                  type: 'text',
-                  text: 'Permission denied: only the task requester or a Project Maintainer may steer the background Subagent or modify requirements.',
-                },
-              ],
-            };
           }
           const bgRun = getActiveRunFn(subagentId);
           if (!bgRun) {
@@ -1968,7 +2071,7 @@ export class ThreadOrchestratorManager {
               {
                 type: 'text',
                 text: ok
-                  ? 'Committed any changes/<slug>/ Spec revision and delivered live steering guidance to background Subagent.'
+                  ? 'Committed any spec/changes/<slug>/ revision and delivered live steering guidance to background Subagent.'
                   : 'Could not steer background Subagent (run already finishing).',
               },
             ],
@@ -2037,48 +2140,32 @@ export class ThreadOrchestratorManager {
           env: ({ cwd }) =>
             new SandboxedDurableExecutionEnv(() => {
               const active = sessionBox.ref;
-              const readableRoots = [
-                projectConfig.repoPath,
-                projectMemoryPath,
-                workflowSkillsDir,
-                active?.currentSpecWorktreePath,
-                active?.currentCodeWorktreePath,
-                active?.currentArtifactsDirPath,
-                '/tmp',
-              ].filter((p): p is string => Boolean(p));
-              const writableSet = new Set<string>();
-              if (active?.currentTurnProjectWriteAuthorized) {
-                writableSet.add(projectMemoryPath);
-                writableSet.add(projectConfig.repoPath);
-              }
-              if (
-                (!active || active.currentTurnSenderIsAuthorized) &&
-                active?.currentSandboxStage !== 'read_only'
-              ) {
-                if (active?.currentSpecWorktreePath) {
-                  writableSet.add(active.currentSpecWorktreePath);
-                }
-                if (
-                  active?.currentSandboxStage === 'post_gate_2_sync' &&
-                  active?.currentCodeWorktreePath
-                ) {
-                  writableSet.add(active.currentCodeWorktreePath);
-                }
-              }
-              const writableRoots = [...writableSet];
+              const activeRepoPath = active?.currentTargetRepoPath ?? path.resolve(projectConfig.repoPath);
+              const activeWorktree = active?.currentWorktreePath;
+              const effectiveCwd = activeWorktree ?? activeRepoPath ?? cwd;
+              const roots = buildProjectSandboxRoots({
+                specovoHome: resolvedHome,
+                projectId: projectConfig.name,
+                repoPath: activeRepoPath,
+                worktreePath: activeWorktree,
+                artifactsDirPath: active?.currentArtifactsDirPath,
+                skillDirs: [workflowSkillsDir],
+                cwd: effectiveCwd,
+              });
 
               return {
                 envId: `orchestrator:${projectConfig.name}:${threadId}`,
-                cwd: active?.currentSpecWorktreePath ?? cwd ?? projectConfig.repoPath,
+                cwd: effectiveCwd,
                 projectId: projectConfig.name,
-                stage: active?.currentSandboxStage ?? 'pre_gate_1',
                 callerRole: 'orchestrator',
                 changeSlug: active?.currentChangeSlug,
-                projectWriteAuthorized: Boolean(active?.currentTurnProjectWriteAuthorized),
-                readableRoots,
-                writableRoots,
-                specWorktreePath: active?.currentSpecWorktreePath,
-                codeWorktreePath: active?.currentCodeWorktreePath,
+                specovoHome: resolvedHome,
+                maskedRoots: roots.maskedRoots,
+                readableRoots: roots.readableRoots,
+                writableRoots: roots.writableRoots,
+                readOnlyPaths: roots.readOnlyPaths,
+                readOnlyMode: false,
+                worktreePath: activeWorktree,
                 bashExecutor: this.options.bashExecutor,
               };
             }),
@@ -2093,6 +2180,9 @@ export class ThreadOrchestratorManager {
       );
       const initialOrch = initialEffective.workflow.orchestrator;
       const runtimeOpts = resolveWorkflowRoleRuntimeOptions(initialOrch);
+      const initialFallbackCwd = explicitWorktreePath
+        ? path.resolve(explicitWorktreePath)
+        : path.resolve(projectConfig.repoPath);
 
       const conversation = await harness.root(BACKGROUND_CONTEXT, {
         agent: {
@@ -2100,7 +2190,7 @@ export class ThreadOrchestratorManager {
           ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
           ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
           ...(runtimeOpts.compaction ? { compaction: runtimeOpts.compaction } : {}),
-          cwd: specWorktreePath ?? projectConfig.repoPath,
+          cwd: initialFallbackCwd,
         },
       });
       harness.resume();
@@ -2108,6 +2198,33 @@ export class ThreadOrchestratorManager {
       const existingDoc = await harness.snapshot(
         ThreadWorkflowDoc,
         conversation.id,
+        BACKGROUND_CONTEXT,
+      );
+
+      const resolvedSlug = changeSlug ?? existingDoc?.changeSlug ?? undefined;
+      const docWorktree =
+        existingDoc?.worktreePath ??
+        existingDoc?.codeWorktreePath ??
+        existingDoc?.specWorktreePath ??
+        undefined;
+      const liveWorktree = this.resolveLiveWorktreePath(
+        projectConfig.name,
+        explicitWorktreePath,
+        resolvedSlug,
+        docWorktree,
+      );
+      const currentResolvedCwd = liveWorktree ?? path.resolve(projectConfig.repoPath);
+
+      // Self-healing cross-server migration: dynamically re-anchor persisted `cwd` in
+      // `doc-*.jsonl` on every session open/wake so moved SPECOVO_HOME / repoPath prefixes work immediately.
+      await conversation.configure(
+        {
+          model: { provider: initialOrch.provider, modelId: initialOrch.model },
+          thinkingLevel: runtimeOpts.thinkingLevel ?? null,
+          ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
+          compaction: runtimeOpts.compaction ?? null,
+          cwd: currentResolvedCwd,
+        },
         BACKGROUND_CONTEXT,
       );
 
@@ -2119,19 +2236,17 @@ export class ThreadOrchestratorManager {
         harness,
         conversation,
         currentSystemPrompt: '',
-        currentSandboxStage: existingDoc?.sandboxStage ?? 'pre_gate_1',
-        currentSpecWorktreePath:
-          specWorktreePath ?? existingDoc?.specWorktreePath ?? undefined,
-        currentCodeWorktreePath:
-          codeWorktreePath ?? existingDoc?.codeWorktreePath ?? undefined,
-        currentChangeSlug: changeSlug ?? existingDoc?.changeSlug ?? undefined,
-        currentTargetRepoPath: projectConfig.repoPath,
+        currentWorktreePath: liveWorktree,
+        currentArtifactsDirPath: resolvedSlug
+          ? path.join(resolvedHome, 'projects', projectConfig.name, 'artifacts', resolvedSlug)
+          : undefined,
+        currentChangeSlug: resolvedSlug,
+        currentTargetRepoPath: path.resolve(projectConfig.repoPath),
         currentProjectConfig: projectConfig,
-        currentTurnSenderIsAuthorized: true,
-        currentTurnProjectWriteAuthorized: false,
         turnRepliedSubagent: false,
         turnSteeredSubagent: false,
-        turnDeniedUnauthorizedEdit: false,
+        activeForegroundTurns: 0,
+        activeSyncSubagents: 0,
         lastActiveAt: this.nowFn(),
       };
 
@@ -2151,53 +2266,37 @@ export class ThreadOrchestratorManager {
   }
 
   /**
-   * Handles an incoming `@Bot` thread intake, follow-up reply, gate wakeup, or
-   * async `Subagent` completion wakeup.
+   * Handles an incoming `@Bot` thread intake, follow-up reply, structured approval/revision
+   * wake event, or async `Subagent` completion wakeup.
    */
   public async handleThreadMessage(
     input: HandleThreadMessageInput,
   ): Promise<OrchestratorTurnResult> {
     const { projectConfig, threadId, senderId, messageText } = input;
-    const globalAdmins = this.getGlobalAdmins();
-    const senderIsMaintainer = isMaintainer(projectConfig, senderId, globalAdmins);
-
-    // 1. Pre-initialization regular Member @Bot polite blocker (zero session creation).
-    if (!projectConfig.initialized && !senderIsMaintainer) {
-      const politeReply =
-        'This project awaits initial Spec setup by a Project Maintainer before accepting member requests.';
-      return {
-        status: 'blocked_uninitialized',
-        replyText: politeReply,
-        wokeFromHibernation: false,
-        conclusionFirst: inspectConclusionFirstReply(politeReply),
-        interviewQuestionCount: 0,
-      };
-    }
+    const explicitWorktree =
+      input.worktreePath ?? input.codeWorktreePath ?? input.specWorktreePath;
 
     if (input.herdrController) {
       this.attachTaskHerdrController(projectConfig.name, threadId, input.herdrController);
     }
 
-    // 2. Check active background Subagent for progress Q&A, ask_bot reply, or live steering.
     const activeRun = this.getActiveBackgroundSubagent(projectConfig.name, threadId);
     let activeRunStatusNote: string | undefined;
 
     const { session, wokeFromHibernation } = await this.acquireOrWakeSession(
       projectConfig,
       threadId,
-      input.specWorktreePath,
-      input.codeWorktreePath,
+      explicitWorktree,
       input.changeSlug,
     );
-    const projectWriteAuthorized =
-      projectConfig.maintainers.includes(senderId) ||
-      (!projectConfig.initialized && senderIsMaintainer);
-    session.currentTurnProjectWriteAuthorized = projectWriteAuthorized;
+
+    session.activeForegroundTurns += 1;
+    this.cancelIdleHibernationTimer(session);
+
     session.currentOnToolStep = input.onToolStep;
     session.currentOnTextSnapshot = input.onTextSnapshot;
     session.turnRepliedSubagent = false;
     session.turnSteeredSubagent = false;
-    session.turnDeniedUnauthorizedEdit = false;
     session.turnSpawnedAsyncSubagentId = undefined;
     session.turnUpdatedSpecCommitSha = undefined;
     session.currentTurnSenderId = senderId;
@@ -2210,46 +2309,15 @@ export class ThreadOrchestratorManager {
           }
         : undefined;
     if (input.artifactsDirPath) {
-      session.currentArtifactsDirPath = input.artifactsDirPath;
-    }
-    if (input.approvedSpecCommitSha) {
-      session.currentApprovedSpecCommitSha = input.approvedSpecCommitSha;
-    }
-
-    const resolvedSandboxStage: SandboxCeilingStage =
-      input.sandboxStage ??
-      (!projectConfig.initialized
-        ? 'pre_gate_1'
-        : session.currentCodeWorktreePath
-          ? 'post_gate_1'
-          : 'pre_gate_1');
-    session.currentSandboxStage = resolvedSandboxStage;
-
-    // Preserve Orchestrator's own uncommitted `grill.md` and `changes/<slug>/` drafts while
-    // scrubbing baseline living `spec/` paths before post_gate_1 turns.
-    if (
-      resolvedSandboxStage === 'post_gate_1' &&
-      session.currentSpecWorktreePath &&
-      (await isGitRepository(session.currentSpecWorktreePath))
-    ) {
-      await checkPreSyncSpecImmutability({
-        specWorktreePath: session.currentSpecWorktreePath,
-        baseBranch: SPEC_REPO_BRANCH,
-        restoreOnViolation: true,
-      });
+      session.currentArtifactsDirPath = path.resolve(input.artifactsDirPath);
     }
 
     try {
-      let currentWorkflow = await session.harness.snapshot(
+      const currentWorkflow = await session.harness.snapshot(
         ThreadWorkflowDoc,
         session.conversation.id,
         BACKGROUND_CONTEXT,
       );
-
-      const effectiveRequester = currentWorkflow?.requesterId || senderId;
-      const senderAuthorizedForTaskEdits =
-        senderIsMaintainer || senderId === effectiveRequester;
-      session.currentTurnSenderIsAuthorized = senderAuthorizedForTaskEdits;
 
       if (activeRun && activeRun.isRunning()) {
         const hb = activeRun.latestHeartbeat();
@@ -2275,47 +2343,20 @@ export class ThreadOrchestratorManager {
             `[Parked ask_bot Question Awaiting reply_subagent (questionId=${pendingQ.questionId})]: "${pendingQ.question}"`,
           );
         }
-        statusParts.push(
-          senderAuthorizedForTaskEdits
-            ? '[Sender Authorization]: Authorized task requester / Maintainer (may answer via reply_subagent, or update changes/<slug>/ and guide live Coder via steer_subagent without killing or rolling back Code worktree).'
-            : '[Sender Authorization]: Read-only group Member (may ask progress questions ONLY; do NOT modify files or call reply_subagent / steer_subagent / async spawn_subagent).',
-        );
         activeRunStatusNote = statusParts.join('\n');
       }
 
-      // 3. First-time Maintainer onboarding provisioning & empty-repo vs Legacy Spec Bootstrap branching.
-      let provisionedWorkspace: ProvisionedProjectWorkspace | undefined;
-      let onboardingMode: 'empty_repo_grill' | 'legacy_bootstrap' | null =
-        currentWorkflow?.onboardingMode ?? null;
-      let legacyProbeSummary: LegacyRepoModuleSummaryJson | null =
-        currentWorkflow?.legacyProbeSummary ?? null;
-
-      if (!projectConfig.initialized && senderIsMaintainer && !currentWorkflow?.workspaceProvisioned) {
-        if (this.options.worktreePort.provisionInitialWorkspace) {
-          provisionedWorkspace = await this.options.worktreePort.provisionInitialWorkspace(
-            projectConfig.name,
-          );
-          if (provisionedWorkspace.specWorktreePath && !session.currentSpecWorktreePath) {
-            session.currentSpecWorktreePath = provisionedWorkspace.specWorktreePath;
-          }
-        }
-
-        const repoEmpty = this.options.worktreePort.isTargetRepoEmpty
-          ? await this.options.worktreePort.isTargetRepoEmpty(projectConfig.repoPath)
-          : true;
-
-        if (repoEmpty) {
-          onboardingMode = 'empty_repo_grill';
-        } else {
-          onboardingMode = 'legacy_bootstrap';
-          await session.currentOnToolStep?.('Probing pre-existing repository modules...');
-          const probed = await this.legacyBootstrapSkill.probeRepository(
-            projectConfig.repoPath,
-            this.options.bashExecutor,
-            projectConfig.name,
-          );
-          legacyProbeSummary = toJsonProbeSummary(probed);
-        }
+      if (
+        hasNonEmptyDevelopmentRoleOverride(input.coderOverride) ||
+        hasNonEmptyDevelopmentRoleOverride(input.reviewerOverride)
+      ) {
+        await this.persistThreadDevelopmentOverrides({
+          projectId: projectConfig.name,
+          threadId,
+          ...(session.currentChangeSlug ? { changeSlug: session.currentChangeSlug } : {}),
+          ...(input.coderOverride ? { coder: input.coderOverride } : {}),
+          ...(input.reviewerOverride ? { reviewer: input.reviewerOverride } : {}),
+        });
       }
 
       // Commit durable workflow state update in pi-durable BEFORE running the turn.
@@ -2326,106 +2367,13 @@ export class ThreadOrchestratorManager {
         if (!doc.requesterId) {
           doc.requesterId = senderId;
         }
-        if (input.changeSlug) {
-          doc.changeSlug = input.changeSlug;
+        if (session.currentChangeSlug) {
+          doc.changeSlug = session.currentChangeSlug;
         }
-        if (session.currentSpecWorktreePath) {
-          doc.specWorktreePath = session.currentSpecWorktreePath;
-        }
-        if (session.currentCodeWorktreePath) {
-          doc.codeWorktreePath = session.currentCodeWorktreePath;
-        }
-        doc.sandboxStage = resolvedSandboxStage;
-        if (resolvedSandboxStage === 'post_gate_1' || resolvedSandboxStage === 'post_gate_2_sync') {
-          doc.gate1Approved = true;
-        }
-        if (!projectConfig.initialized) {
-          doc.stage = 'initializing';
-          doc.sandboxStage = 'pre_gate_1';
-        }
-        if (onboardingMode !== null) {
-          doc.onboardingMode = onboardingMode;
-        }
-        if (legacyProbeSummary !== null) {
-          doc.legacyProbeSummary = legacyProbeSummary;
-        }
-        if (provisionedWorkspace || !projectConfig.initialized) {
-          doc.workspaceProvisioned = true;
-        }
+        doc.worktreePath = session.currentWorktreePath ?? null;
         doc.turnCount += 1;
         return cloneWorkflowDocState(doc);
       }, BACKGROUND_CONTEXT);
-      currentWorkflow = committedWorkflow;
-
-      // 4. If Legacy Spec Bootstrap Skill provides a custom handleInterviewTurn hook, invoke it and persist entries durably.
-      if (
-        !projectConfig.initialized &&
-        onboardingMode === 'legacy_bootstrap' &&
-        this.legacyBootstrapSkill.handleInterviewTurn &&
-        legacyProbeSummary !== null
-      ) {
-        const hookTurn = await this.legacyBootstrapSkill.handleInterviewTurn({
-          projectId: projectConfig.name,
-          threadId,
-          maintainerId: senderId,
-          repoPath: projectConfig.repoPath,
-          specWorktreePath: session.currentSpecWorktreePath,
-          messageText,
-          probeSummary: legacyProbeSummary,
-        });
-
-        if (hookTurn.updatedGrillMarkdown && session.currentSpecWorktreePath) {
-          const grillPath = path.join(session.currentSpecWorktreePath, 'grill.md');
-          await fs.mkdir(path.dirname(grillPath), { recursive: true });
-          await fs.writeFile(grillPath, hookTurn.updatedGrillMarkdown, 'utf8');
-        }
-
-        await session.conversation.submit(
-          {
-            type: 'write',
-            entry: {
-              kind: 'specovo.legacy-bootstrap.turn',
-              data: {
-                maintainerId: senderId,
-                messageText,
-                replyText: hookTurn.replyText,
-                converged: hookTurn.converged,
-              },
-            },
-          },
-          BACKGROUND_CONTEXT,
-        );
-
-        this.armIdleHibernationTimer(session);
-        const qCount = countInterviewQuestions(hookTurn.replyText);
-        if (!input.allowBatchQuestions && qCount > 1) {
-          throw new AgentRuntimeError(
-            'INVALID_AUDIT_VERDICT',
-            `Legacy Spec Bootstrap Skill reply emitted ${qCount} structured question blocks in one turn; must ask strictly 1 question at a time`,
-          );
-        }
-
-        return {
-          status: 'answered',
-          replyText: hookTurn.replyText,
-          conversationId: String(session.conversation.id),
-          durableDir: session.durableDir,
-          wokeFromHibernation,
-          provisionedWorkspace,
-          onboardingMode,
-          conclusionFirst: inspectConclusionFirstReply(hookTurn.replyText),
-          interviewQuestionCount: qCount,
-          workflowState: committedWorkflow,
-        };
-      }
-
-      // 5. Build lean system prompt (15 workflow + lark skills come from `createPiSkillsExtension` `<available_skills>`).
-      const legacyCustomSection =
-        onboardingMode === 'legacy_bootstrap' &&
-        legacyProbeSummary !== null &&
-        this.legacyBootstrapSkill.buildSystemPromptSection
-          ? this.legacyBootstrapSkill.buildSystemPromptSection(legacyProbeSummary)
-          : undefined;
 
       const liveHb = activeRun?.latestHeartbeat();
       const docLp = committedWorkflow.liveProgress;
@@ -2449,7 +2397,7 @@ export class ThreadOrchestratorManager {
       const pendingQ =
         activeRun?.pendingQuestion() ?? committedWorkflow.pendingSubagentQuestion ?? undefined;
 
-      const activeChangeSlug = committedWorkflow.changeSlug ?? undefined;
+      const activeChangeSlug = session.currentChangeSlug ?? committedWorkflow.changeSlug ?? undefined;
       const effectiveConfig = this.resolveEffectiveConfigForThread(
         projectConfig.name,
         threadId,
@@ -2487,17 +2435,10 @@ export class ThreadOrchestratorManager {
         repoPath: projectConfig.repoPath,
         projectMemoryPath,
         projectMemoryContent,
-        projectWriteAuthorized,
-        initialized: projectConfig.initialized,
-        onboardingMode: onboardingMode ?? undefined,
-        legacyProbeSummary: legacyProbeSummary ?? undefined,
-        legacyCustomSection,
         activeChangeSlug,
-        specWorktreePath: session.currentSpecWorktreePath,
-        codeWorktreePath: session.currentCodeWorktreePath,
+        worktreePath: session.currentWorktreePath,
         artifactsDirPath: session.currentArtifactsDirPath,
         developmentSkillsDirPath,
-        sandboxStage: resolvedSandboxStage,
         effectiveDevelopment: effectiveConfig.development,
         ...(liveProgressForPrompt ? { liveProgress: liveProgressForPrompt } : {}),
         ...(pendingQ
@@ -2512,15 +2453,22 @@ export class ThreadOrchestratorManager {
           : {}),
       });
 
+      const preTurnHead =
+        session.currentWorktreePath && (await isGitRepository(session.currentWorktreePath))
+          ? ((await getRefSha(session.currentWorktreePath, 'HEAD')) ?? undefined)
+          : undefined;
+
       const orchRole = effectiveConfig.workflow.orchestrator;
       const turnRuntimeOpts = resolveWorkflowRoleRuntimeOptions(orchRole);
+      const currentResolvedCwd =
+        session.currentWorktreePath ?? path.resolve(projectConfig.repoPath);
       await session.conversation.configure(
         {
           model: { provider: orchRole.provider, modelId: orchRole.model },
           thinkingLevel: turnRuntimeOpts.thinkingLevel ?? null,
           ...(turnRuntimeOpts.maxTurns !== undefined ? { maxTurns: turnRuntimeOpts.maxTurns } : {}),
           compaction: turnRuntimeOpts.compaction ?? null,
-          cwd: session.currentSpecWorktreePath ?? projectConfig.repoPath,
+          cwd: currentResolvedCwd,
         },
         BACKGROUND_CONTEXT,
       );
@@ -2551,7 +2499,6 @@ export class ThreadOrchestratorManager {
 
       const settled = await submission.wait(turnCtx);
       if (settled.status !== 'done' || settled.type !== 'input') {
-        this.armIdleHibernationTimer(session);
         throw new Error(
           `Orchestrator turn settled without answer (settled=${JSON.stringify(settled)})`,
         );
@@ -2565,66 +2512,17 @@ export class ThreadOrchestratorManager {
       const replyText = assistantMsg ? contentText(assistantMsg.content).trim() : '';
       assert.ok(replyText.length >= 0);
 
-      // Check for optional structured fenced JSON `developmentOverrides` emitted during intake turns.
-      let recordedDevelopmentOverrides = this.threadDevelopmentOverrides.get(
+      const recordedDevelopmentOverrides = this.threadDevelopmentOverrides.get(
         this.sessionKey(projectConfig.name, threadId),
-      );
-      if (senderAuthorizedForTaskEdits) {
-        const parsedFence = extractLastJsonFence(replyText);
-        if (typeof parsedFence === 'object' && parsedFence !== null && !Array.isArray(parsedFence)) {
-          const rawDevOverrides = (parsedFence as { developmentOverrides?: unknown })
-            .developmentOverrides;
-          if (
-            typeof rawDevOverrides === 'object' &&
-            rawDevOverrides !== null &&
-            !Array.isArray(rawDevOverrides)
-          ) {
-            const devObj = rawDevOverrides as { coder?: unknown; reviewer?: unknown };
-            const validCoder =
-              devObj.coder !== undefined && Value.Check(DevelopmentRoleConfigSchema, devObj.coder)
-                ? devObj.coder
-                : undefined;
-            const validReviewer =
-              devObj.reviewer !== undefined &&
-              Value.Check(DevelopmentRoleConfigSchema, devObj.reviewer)
-                ? devObj.reviewer
-                : undefined;
-            if (validCoder || validReviewer) {
-              const persisted = await this.persistThreadDevelopmentOverrides({
-                projectId: projectConfig.name,
-                threadId,
-                ...(activeChangeSlug ? { changeSlug: activeChangeSlug } : {}),
-                ...(validCoder ? { coder: validCoder } : {}),
-                ...(validReviewer ? { reviewer: validReviewer } : {}),
-              });
-              if (persisted) {
-                recordedDevelopmentOverrides = persisted;
-              }
-            }
-          }
-        }
-      }
-
-      const latestWorkflow = await session.harness.snapshot(
-        ThreadWorkflowDoc,
-        session.conversation.id,
-        BACKGROUND_CONTEXT,
       );
 
       if (
-        resolvedSandboxStage === 'post_gate_1' &&
-        session.currentSpecWorktreePath &&
+        session.currentWorktreePath &&
         session.currentChangeSlug &&
-        (await isGitRepository(session.currentSpecWorktreePath))
+        (await isGitRepository(session.currentWorktreePath))
       ) {
-        await checkPreSyncSpecImmutability({
-          specWorktreePath: session.currentSpecWorktreePath,
-          baseBranch: SPEC_REPO_BRANCH,
-          restoreOnViolation: true,
-        });
-        const postTurnHead = (await getRefSha(session.currentSpecWorktreePath, 'HEAD')) ?? undefined;
-        if (postTurnHead && postTurnHead !== session.currentApprovedSpecCommitSha) {
-          session.currentApprovedSpecCommitSha = postTurnHead;
+        const postTurnHead = (await getRefSha(session.currentWorktreePath, 'HEAD')) ?? undefined;
+        if (postTurnHead && postTurnHead !== preTurnHead) {
           session.turnUpdatedSpecCommitSha = postTurnHead;
           await this.approvedSpecCommitRecorder?.({
             projectId: projectConfig.name,
@@ -2634,16 +2532,18 @@ export class ThreadOrchestratorManager {
         }
       }
 
-      this.armIdleHibernationTimer(session);
+      const latestWorkflow = await session.harness.snapshot(
+        ThreadWorkflowDoc,
+        session.conversation.id,
+        BACKGROUND_CONTEXT,
+      );
 
       return {
-        status: session.turnDeniedUnauthorizedEdit ? 'unauthorized_mid_task_edit' : 'answered',
+        status: 'answered',
         replyText,
         conversationId: String(session.conversation.id),
         durableDir: session.durableDir,
         wokeFromHibernation,
-        provisionedWorkspace,
-        onboardingMode: onboardingMode ?? undefined,
         ...(session.turnRepliedSubagent ? { repliedSubagent: true } : {}),
         ...(session.turnSteeredSubagent ? { steeredSubagent: true } : {}),
         ...(session.turnSpawnedAsyncSubagentId
@@ -2652,16 +2552,16 @@ export class ThreadOrchestratorManager {
         ...(session.turnUpdatedSpecCommitSha
           ? { updatedSpecCommitSha: session.turnUpdatedSpecCommitSha }
           : {}),
-        ...(recordedDevelopmentOverrides
-          ? { recordedDevelopmentOverrides }
-          : {}),
+        ...(recordedDevelopmentOverrides ? { recordedDevelopmentOverrides } : {}),
         conclusionFirst: inspectConclusionFirstReply(replyText),
         interviewQuestionCount: countInterviewQuestions(replyText),
         workflowState: latestWorkflow,
       };
     } finally {
+      session.activeForegroundTurns = Math.max(0, session.activeForegroundTurns - 1);
       session.currentOnToolStep = undefined;
       session.currentOnTextSnapshot = undefined;
+      this.maybeArmIdleHibernationTimer(session);
     }
   }
 }

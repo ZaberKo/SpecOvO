@@ -6,10 +6,9 @@ import {
   TaskHerdrSessionController,
   resolveHerdrBinary,
   type Config,
-  type ProjectAgentConfig,
   type TaskAgentState,
 } from '../../src/agents/index.js';
-import { BwrapSandbox, DualWorktreeManager, runGit } from '../../src/execution/index.js';
+import { BwrapSandbox, SingleWorktreeManager, runGit } from '../../src/execution/index.js';
 import { SpecovoStore } from '../../src/storage/index.js';
 
 async function initFixtureCodeRepo(repoPath: string, baseBranch = 'develop'): Promise<void> {
@@ -22,48 +21,10 @@ async function initFixtureCodeRepo(repoPath: string, baseBranch = 'develop'): Pr
   await runGit(repoPath, ['commit', '-m', 'Initial commit']);
 }
 
-describe('Task 9.2: Task-Scoped Herdr Interactive CLI Runtime & Kernel read_only Bwrap Ceiling', () => {
-  it('runs real Herdr inside outer post_gate_1 bwrap, drives persistent multi-turn interactive Coder (idle -> blocked -> sendToSession -> done) & fresh blank Reviewer sessions, and blocks state/ or baseBranch writes', async () => {
-    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-herdr-bwrap-'));
-    const specovoHome = path.join(tempRoot, 'specovo-home');
-    const targetRepo = path.join(tempRoot, 'target-repo');
-    await initFixtureCodeRepo(targetRepo, 'develop');
-
-    const herdrBin = resolveHerdrBinary();
-    const nodeBin = process.execPath;
-
-    const globalConfig: Config = {
-      workflow: {
-        orchestrator: {
-          provider: 'anthropic',
-          model: 'claude-sonnet-4-6',
-        },
-      },
-      development: {
-        coder: {
-          harness: 'claude',
-          model: 'claude-sonnet-4-6',
-          permission: 'auto',
-          args: ['--continue'],
-        },
-      },
-    };
-
-    const store = new SpecovoStore({ homeDir: specovoHome });
-    await store.initialize(globalConfig, {
-      appId: 'cli_herdr_global_bot',
-      appSecretEnvVar: 'ORDERS_BOT_CREDENTIAL',
-      globalAdmins: ['ou_admin_1'],
-    });
-
-    // Place the mock interactive `claude` CLI inside task `artifacts/mock-bin` so it is visible inside `post_gate_1` `bwrap` (since `/tmp` is mounted as a fresh tmpfs inside `bwrap`).
-    const mockBinDir = path.join(
-      store.paths.taskArtifactsDir('proj-herdr', 'feat-herdr'),
-      'mock-bin',
-    );
-    await fs.mkdir(mockBinDir, { recursive: true });
-    const mockClaudePath = path.join(mockBinDir, 'claude');
-    const mockClaudeSource = `#!${nodeBin}
+async function createMockClaudeBinary(mockBinDir: string, herdrBin: string, specovoHome: string, projectName: string, slug: string): Promise<string> {
+  await fs.mkdir(mockBinDir, { recursive: true });
+  const mockClaudePath = path.join(mockBinDir, 'claude');
+  const mockClaudeSource = `#!${process.execPath}
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -107,23 +68,31 @@ rl.on("line", async (line) => {
   if (!trimmed) return;
   turn += 1;
   await report("working");
-  await new Promise((r) => setTimeout(r, 120));
+  await new Promise((r) => setTimeout(r, 80));
 
   if (trimmed.includes("CHECK_ISOLATION_AND_ASK")) {
-    // 1. Write inside Code worktree MUST succeed.
+    // 1. Write inside single worktree MUST succeed.
     fs.writeFileSync(path.join(process.cwd(), "src-draft.txt"), "draft-1\\n", "utf8");
 
-    // 2. Attempting to tamper with Tier-3 state/<slug>.jsonc MUST fail inside bwrap.
-    let stateBlocked = false;
+    // 2. Reading host-owned state/<slug>.jsonc succeeds (mounted --ro-bind), while writing fails with EROFS!
+    const stateFile = ${JSON.stringify(path.join(specovoHome, 'projects', projectName, 'state', `${slug}.jsonc`))};
+    const stateReadable = fs.existsSync(stateFile);
+    let stateWriteBlocked = false;
     try {
-      fs.writeFileSync(${JSON.stringify(path.join(specovoHome, 'projects', 'proj-herdr', 'state', 'feat-herdr.jsonc'))}, "hacked");
+      fs.writeFileSync(stateFile, "hacked");
     } catch (err) {
-      stateBlocked = err && (err.code === "ENOENT" || err.code === "EROFS");
+      stateWriteBlocked = Boolean(err && (err.code === "ENOENT" || err.code === "EROFS" || err.code === "EACCES"));
     }
 
-    console.log("ISOLATION_STATE_BLOCKED=" + String(stateBlocked));
+    // 3. Global .env and sibling project MUST be inaccessible (ENOENT).
+    const dotEnvHidden = !fs.existsSync(${JSON.stringify(path.join(specovoHome, '.env'))});
+
+    console.log("ISOLATION_STATE_READABLE=" + String(stateReadable));
+    console.log("ISOLATION_STATE_BLOCKED=" + String(stateWriteBlocked));
+    console.log("ISOLATION_DOTENV_HIDDEN=" + String(dotEnvHidden));
     console.log("ORDERS_CRED_STRIPPED=" + String(process.env.ORDERS_BOT_CREDENTIAL === undefined));
     console.log("FEISHU_SECRET_STRIPPED=" + String(process.env.FEISHU_APP_SECRET === undefined));
+    console.log("BOT_TOKEN_STRIPPED=" + String(process.env.SPECOVO_BOT_TOKEN === undefined));
     console.log("BLOCKED_QUESTION: Should CSV delimiter default to comma or semicolon?");
     await report("blocked", "Awaiting delimiter clarification");
     return;
@@ -132,6 +101,13 @@ rl.on("line", async (line) => {
   if (trimmed.includes("Use comma delimiter")) {
     fs.writeFileSync(path.join(process.cwd(), "export.csv"), "id,name\\n1,Alice\\n", "utf8");
     console.log("CODER_TURN_" + turn + "_COMPLETED_WITH_COMMA");
+    await report("idle");
+    return;
+  }
+
+  if (trimmed.includes("REWORK_AFTER_IDLE")) {
+    fs.writeFileSync(path.join(process.cwd(), "rework.txt"), "restarted-cleanly\\n", "utf8");
+    console.log("REWORK_COMPLETED_AFTER_LAZY_RESTART");
     await report("idle");
     return;
   }
@@ -152,7 +128,49 @@ process.on("SIGTERM", () => {
   process.exit(0);
 });
 `;
-    await fs.writeFile(mockClaudePath, mockClaudeSource, { mode: 0o755 });
+  await fs.writeFile(mockClaudePath, mockClaudeSource, { mode: 0o755 });
+  return mockClaudePath;
+}
+
+describe('Task 2.2: Task-Scoped Herdr Interactive CLI Runtime, Idle Reclamation & Lightweight Per-Project Bwrap', () => {
+  it('runs real Herdr inside lightweight per-project bwrap on a flattened single worktree, drives persistent multi-turn Coder & fresh blank Reviewer, and enforces read-only state/ and masked secrets', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-herdr-bwrap-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const targetRepo = path.join(tempRoot, 'target-repo');
+    await initFixtureCodeRepo(targetRepo, 'develop');
+
+    const herdrBin = resolveHerdrBinary();
+
+    const globalConfig: Config = {
+      workflow: {
+        orchestrator: {
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+        },
+      },
+      development: {
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          permission: 'auto',
+          args: ['--continue'],
+        },
+      },
+    };
+
+    const store = new SpecovoStore({ homeDir: specovoHome });
+    await store.initialize(globalConfig, {
+      appId: 'cli_herdr_global_bot',
+      appSecretEnvVar: 'ORDERS_BOT_CREDENTIAL',
+      globalAdmins: ['ou_admin_1'],
+    });
+    await fs.writeFile(store.paths.dotEnvPath, 'ORDERS_BOT_CREDENTIAL=TOP_SECRET\n', 'utf8');
+
+    const mockBinDir = path.join(
+      store.paths.workflowArtifactsDir('proj-herdr', 'feat-herdr'),
+      'mock-bin',
+    );
+    await createMockClaudeBinary(mockBinDir, herdrBin, specovoHome, 'proj-herdr', 'feat-herdr');
 
     const projectConfig = {
       name: 'proj-herdr',
@@ -172,27 +190,20 @@ process.on("SIGTERM", () => {
       members: [],
     });
 
-    const worktrees = new DualWorktreeManager({ store });
-    const specWt = await worktrees.provisionSpecWorktree({
+    const worktrees = new SingleWorktreeManager({ store });
+    const wt = await worktrees.provisionWorktree({
       project: projectConfig,
       slug: 'feat-herdr',
     });
-    const approvedTask = {
+    const taskWithWorktree: TaskAgentState = {
       slug: 'feat-herdr',
       project: 'proj-herdr',
       threadId: 'omt_herdr_1',
       requesterId: 'ou_member_1',
-      stage: 'coding' as const,
-      specWorktreePath: specWt.worktreePath,
+      stage: 'coding',
+      branch: wt.branch,
+      worktreePath: wt.worktreePath,
       gate1ApprovedBy: 'ou_maint_1',
-    };
-    const codeWt = await worktrees.provisionCodeWorktree({
-      project: projectConfig,
-      task: approvedTask,
-    });
-    const taskWithWorktrees: TaskAgentState = {
-      ...approvedTask,
-      codeWorktreePath: codeWt.worktreePath,
     };
     store.writeWorkflowState({
       slug: 'feat-herdr',
@@ -201,6 +212,7 @@ process.on("SIGTERM", () => {
       threadId: 'omt_herdr_1',
       requesterId: 'ou_member_1',
       stage: 'coding',
+      branch: wt.branch,
       revisionRound: 0,
       flaggedDecisions: [],
       checkedDecisions: [],
@@ -224,18 +236,21 @@ process.on("SIGTERM", () => {
     const controller = new TaskHerdrSessionController({
       specovoHome,
       project: projectConfig,
-      task: taskWithWorktrees,
-      codeWorktreePath: codeWt.worktreePath,
-      specWorktreePath: specWt.worktreePath,
+      task: taskWithWorktree,
+      worktreePath: wt.worktreePath,
       herdrBinary: herdrBin,
       useOuterBwrap: true,
+      herdrIdleTimeoutMinutes: effective.development.herdrIdleTimeoutMinutes,
       env: {
         ...process.env,
         ORDERS_BOT_CREDENTIAL: 'TOP_SECRET_ORDERS_BOT_CREDENTIAL',
         FEISHU_APP_SECRET: 'TOP_SECRET_GLOBAL_FEISHU_SECRET',
+        SPECOVO_BOT_TOKEN: 'TOP_SECRET_BOT_TOKEN',
         PATH: `${mockBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
       },
     });
+
+    expect(controller.idleTimeoutMs).toBe(15 * 60_000);
 
     try {
       const coderHandle = await controller.startAgentSession({
@@ -247,7 +262,7 @@ process.on("SIGTERM", () => {
       expect(coderHandle.sessionName).toBe('coder');
       expect(coderHandle.initialSnapshot.status).toBe('idle');
 
-      // Turn 1: Coder works in Code worktree, verifies state/ is masked inside bwrap, and pauses (`blocked`) with a question.
+      // Turn 1: Coder works in single flattened worktree, verifies state/ is read-only inside bwrap, and pauses (`blocked`).
       const blockedSnap = await controller.promptSession(
         'coder',
         'CHECK_ISOLATION_AND_ASK',
@@ -255,9 +270,12 @@ process.on("SIGTERM", () => {
       );
       expect(blockedSnap.status).toBe('blocked');
       const blockedTranscript = await controller.readSession('coder', { lines: 40 });
+      expect(blockedTranscript).toContain('ISOLATION_STATE_READABLE=true');
       expect(blockedTranscript).toContain('ISOLATION_STATE_BLOCKED=true');
+      expect(blockedTranscript).toContain('ISOLATION_DOTENV_HIDDEN=true');
       expect(blockedTranscript).toContain('ORDERS_CRED_STRIPPED=true');
       expect(blockedTranscript).toContain('FEISHU_SECRET_STRIPPED=true');
+      expect(blockedTranscript).toContain('BOT_TOKEN_STRIPPED=true');
       expect(blockedTranscript).not.toContain('TOP_SECRET_ORDERS_BOT_CREDENTIAL');
       expect(blockedTranscript).not.toContain('TOP_SECRET_GLOBAL_FEISHU_SECRET');
       expect(blockedTranscript).toContain(
@@ -272,7 +290,7 @@ process.on("SIGTERM", () => {
       expect(['idle', 'done']).toContain(resumedSnap.status);
       const completedTranscript = await controller.readSession('coder', { lines: 50 });
       expect(completedTranscript).toContain('CODER_TURN_2_COMPLETED_WITH_COMMA');
-      const exportedCsv = await fs.readFile(path.join(codeWt.worktreePath, 'export.csv'), 'utf8');
+      const exportedCsv = await fs.readFile(path.join(wt.worktreePath, 'export.csv'), 'utf8');
       expect(exportedCsv).toBe('id,name\n1,Alice\n');
 
       // Reviewer Round 1 & Round 2 MUST each spawn brand-new blank Herdr sessions & CLI session IDs
@@ -280,7 +298,7 @@ process.on("SIGTERM", () => {
       const reviewer1 = await controller.startAgentSession({
         slot: 'reviewer',
         roleConfig: effective.development.reviewer,
-        agentName: 'coder', // Attempting to collide with `coder` MUST still isolate into a fresh reviewer session!
+        agentName: 'coder',
         startupTimeoutMs: 10_000,
       });
       expect(reviewer1.sessionName).not.toBe('coder');
@@ -317,15 +335,153 @@ process.on("SIGTERM", () => {
       await controller.dispose();
     }
 
-    // Short `/tmp/spv-<hash>` socket symlink is unlinked on dispose (zero dangling `/tmp` symlinks).
     await expect(fs.lstat(controller.shortRuntimeDir)).rejects.toThrow();
-
-    // Tier-3 state ledger on host remains completely intact and untampered.
     expect(store.readWorkflowState('proj-herdr', 'feat-herdr').stage).toBe('coding');
   }, 30_000);
 
-  it('enforces kernel-level read_only bwrap ceiling (--ro-bind on Spec & Code trees, writable /tmp only)', async () => {
-    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-bwrap-ro-'));
+  it('reclaims idle Herdr daemon only after all panes stay idle/done for idleTimeoutMs (never while blocked) and lazily restarts on subsequent runTurn()', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-herdr-idle-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const targetRepo = path.join(tempRoot, 'target-repo');
+    await initFixtureCodeRepo(targetRepo, 'main');
+
+    const herdrBin = resolveHerdrBinary();
+    const store = new SpecovoStore({ homeDir: specovoHome });
+    await store.initialize(
+      {
+        workflow: { orchestrator: { provider: 'anthropic', model: 'claude-sonnet-4-6' } },
+        development: {
+          coder: { harness: 'claude', permission: 'auto' },
+          herdrIdleTimeoutMinutes: 0,
+        },
+      },
+      {
+        appId: 'cli_herdr_idle',
+        globalAdmins: ['ou_admin_1'],
+      },
+    );
+    const projectConfig = store.writeProjectConfig({
+      name: 'proj-idle',
+      repoPath: targetRepo,
+      chatId: 'oc_idle',
+      initialized: true,
+      maintainers: ['ou_maint_1'],
+      members: ['ou_member_1'],
+    });
+    const worktrees = new SingleWorktreeManager({ store });
+    const wt = await worktrees.provisionWorktree({ project: projectConfig, slug: 'idle-reclaim' });
+
+    const mockBinDir = path.join(wt.artifactsPath, 'mock-bin');
+    await createMockClaudeBinary(mockBinDir, herdrBin, specovoHome, 'proj-idle', 'idle-reclaim');
+
+    const task: TaskAgentState = {
+      slug: 'idle-reclaim',
+      project: 'proj-idle',
+      threadId: 'omt_idle_1',
+      requesterId: 'ou_member_1',
+      stage: 'coding',
+      branch: wt.branch,
+      worktreePath: wt.worktreePath,
+      gate1ApprovedBy: 'ou_maint_1',
+    };
+
+    // Verify `herdrIdleTimeoutMinutes: 0` disables idle reclamation.
+    const disabledCtrl = new TaskHerdrSessionController({
+      specovoHome,
+      project: projectConfig,
+      task,
+      worktreePath: wt.worktreePath,
+      herdrBinary: herdrBin,
+      herdrIdleTimeoutMinutes: 0,
+    });
+    expect(disabledCtrl.idleTimeoutMs).toBe(0);
+
+    let reclaimedEvents = 0;
+    let resolveReclaimed!: () => void;
+    const reclaimedPromise = new Promise<void>((resolve) => {
+      resolveReclaimed = resolve;
+    });
+
+    const controller = new TaskHerdrSessionController({
+      specovoHome,
+      project: projectConfig,
+      task,
+      worktreePath: wt.worktreePath,
+      herdrBinary: herdrBin,
+      useOuterBwrap: true,
+      idleTimeoutMs: 450,
+      idleCheckIntervalMs: 80,
+      onIdleReclaimed: () => {
+        reclaimedEvents += 1;
+        resolveReclaimed();
+      },
+      env: {
+        ...process.env,
+        PATH: `${mockBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+
+    try {
+      await controller.startAgentSession({
+        slot: 'coder',
+        harness: 'claude',
+        agentName: 'coder',
+        startupTimeoutMs: 10_000,
+      });
+
+      // Put pane into `blocked` state: daemon MUST NOT be reclaimed even past idleTimeoutMs!
+      const blocked = await controller.promptSession('coder', 'CHECK_ISOLATION_AND_ASK', {
+        wait: true,
+        timeoutMs: 10_000,
+      });
+      expect(blocked.status).toBe('blocked');
+
+      await new Promise((r) => setTimeout(r, 750));
+      expect(controller.isDaemonRunning()).toBe(true);
+      expect(controller.isIdleReclaimed()).toBe(false);
+      expect(reclaimedEvents).toBe(0);
+
+      // Resume pane to `idle` -> daemon MUST now be reclaimed automatically after idleTimeoutMs!
+      const resumed = await controller.sendToSession('coder', 'Use comma delimiter', {
+        wait: true,
+        timeoutMs: 10_000,
+      });
+      expect(['idle', 'done']).toContain(resumed.status);
+
+      await Promise.race([
+        reclaimedPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Timed out waiting for Herdr idle reclamation')), 5_000),
+        ),
+      ]);
+
+      expect(reclaimedEvents).toBe(1);
+      expect(controller.isDaemonRunning()).toBe(false);
+      expect(controller.isIdleReclaimed()).toBe(true);
+      expect(controller.getIdleReclaimCount()).toBe(1);
+      await expect(fs.lstat(controller.shortRuntimeDir)).rejects.toThrow();
+
+      // Subsequent rework turn via `runTurn()` MUST transparently lazy-restart the Herdr daemon!
+      const rework = await controller.runTurn({
+        slot: 'coder',
+        harness: 'claude',
+        agentName: 'coder',
+        prompt: 'REWORK_AFTER_IDLE',
+        startupTimeoutMs: 10_000,
+        timeoutMs: 10_000,
+      });
+      expect(controller.isDaemonRunning()).toBe(true);
+      expect(controller.isIdleReclaimed()).toBe(false);
+      expect(['idle', 'done']).toContain(rework.snapshot.status);
+      const reworkFile = await fs.readFile(path.join(wt.worktreePath, 'rework.txt'), 'utf8');
+      expect(reworkFile).toBe('restarted-cleanly\n');
+    } finally {
+      await controller.dispose();
+    }
+  }, 30_000);
+
+  it('enforces lightweight per-project bwrap boundary (writable repo/MEMORY/worktree/artifacts, read-only project.jsonc/state/durable, masked .env & siblings)', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-bwrap-proj-'));
     const specovoHome = path.join(tempRoot, 'specovo-home');
     const targetRepo = path.join(tempRoot, 'target-repo');
     await initFixtureCodeRepo(targetRepo, 'main');
@@ -341,72 +497,82 @@ process.on("SIGTERM", () => {
         },
       },
       {
-        appId: 'cli_global_ro',
+        appId: 'cli_global_proj',
         appSecretEnvVar: 'PROJA_BOT_CREDENTIAL',
         globalAdmins: ['ou_admin_1'],
       },
     );
-    const project = {
-      name: 'proj-ro',
+    await fs.writeFile(store.paths.dotEnvPath, 'PROJA_BOT_CREDENTIAL=SECRET_A_VAL\n', 'utf8');
+
+    const project = store.writeProjectConfig({
+      name: 'proj-alpha',
       repoPath: targetRepo,
-      chatId: 'oc_ro',
+      chatId: 'oc_alpha',
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1'],
       initialized: true,
-    };
-    store.writeProjectConfig(project);
+    });
+    store.ensureProjectMemoryFile('proj-alpha');
     store.writeProjectConfig({
-      name: 'proj-b',
-      repoPath: path.join(tempRoot, 'target-repo-b'),
-      chatId: 'oc_b',
+      name: 'proj-beta',
+      repoPath: path.join(tempRoot, 'target-repo-beta'),
+      chatId: 'oc_beta',
       maintainers: ['ou_maint_2'],
       members: [],
       initialized: true,
     });
+
+    const durableSample = path.join(store.paths.durableDir('proj-alpha'), 'sess-1', 'main.jsonl');
+    await fs.mkdir(path.dirname(durableSample), { recursive: true });
+    await fs.writeFile(durableSample, '{"entry":1}\n', 'utf8');
+
+    const worktrees = new SingleWorktreeManager({ store });
+    const wt = await worktrees.provisionWorktree({ project, slug: 'boundary-check' });
+    const sandbox = new BwrapSandbox();
 
     const prevA = process.env.PROJA_BOT_CREDENTIAL;
     const prevB = process.env.FEISHU_APP_SECRET;
     process.env.PROJA_BOT_CREDENTIAL = 'SECRET_A_VAL';
     process.env.FEISHU_APP_SECRET = 'SECRET_B_VAL';
 
-    const worktrees = new DualWorktreeManager({ store });
-    const specWt = await worktrees.provisionSpecWorktree({
-      project,
-      slug: 'explore-task',
-    });
-    const sandbox = new BwrapSandbox();
-
     try {
       const res = await sandbox.executeBash({
         specovoHome,
         project,
         globalAppSecretEnvVar: 'PROJA_BOT_CREDENTIAL',
+        callerRole: 'subagent_internal',
         task: {
-          slug: 'explore-task',
-          project: 'proj-ro',
+          slug: 'boundary-check',
+          project: 'proj-alpha',
           stage: 'intake',
-          specWorktreePath: specWt.worktreePath,
         },
-        stage: 'read_only',
-        cwd: targetRepo,
+        cwd: wt.worktreePath,
         command: [
           'echo ok > /tmp/probe.txt',
-          `if touch ${JSON.stringify(path.join(targetRepo, 'hacked.txt'))} 2>/dev/null; then echo CODE_WRITABLE; else echo CODE_RO; fi`,
-          `if touch ${JSON.stringify(path.join(specWt.worktreePath, 'hacked-spec.md'))} 2>/dev/null; then echo SPEC_WRITABLE; else echo SPEC_RO; fi`,
+          `echo mem >> ${JSON.stringify(store.paths.projectMemoryPath('proj-alpha'))} && echo MEM_WRITABLE`,
+          `echo wt > ${JSON.stringify(path.join(wt.worktreePath, 'wt-ok.txt'))} && echo WT_WRITABLE`,
+          `echo art > ${JSON.stringify(path.join(wt.artifactsPath, 'art-ok.txt'))} && echo ART_WRITABLE`,
+          `cat ${JSON.stringify(durableSample)} >/dev/null && echo DURABLE_READABLE`,
+          `if echo hack >> ${JSON.stringify(durableSample)} 2>/dev/null; then echo DURABLE_WRITABLE; else echo DURABLE_RO; fi`,
+          `if echo hack >> ${JSON.stringify(store.paths.projectConfigPath('proj-alpha'))} 2>/dev/null; then echo PROJCFG_WRITABLE; else echo PROJCFG_RO; fi`,
+          `if [ -e ${JSON.stringify(store.paths.dotEnvPath)} ]; then echo DOTENV_VISIBLE; else echo DOTENV_HIDDEN; fi`,
+          `if [ -e ${JSON.stringify(store.paths.projectConfigPath('proj-beta'))} ]; then echo SIBLING_VISIBLE; else echo SIBLING_HIDDEN; fi`,
           'echo "PROJA=${PROJA_BOT_CREDENTIAL:-STRIPPED}"',
           'echo "PROJB=${FEISHU_APP_SECRET:-STRIPPED}"',
-          'cat /tmp/probe.txt',
         ].join(' && '),
       });
 
       expect(res.exitCode).toBe(0);
-      expect(res.stdout).toContain('CODE_RO');
-      expect(res.stdout).toContain('SPEC_RO');
+      expect(res.stdout).toContain('MEM_WRITABLE');
+      expect(res.stdout).toContain('WT_WRITABLE');
+      expect(res.stdout).toContain('ART_WRITABLE');
+      expect(res.stdout).toContain('DURABLE_READABLE');
+      expect(res.stdout).toContain('DURABLE_RO');
+      expect(res.stdout).toContain('PROJCFG_RO');
+      expect(res.stdout).toContain('DOTENV_HIDDEN');
+      expect(res.stdout).toContain('SIBLING_HIDDEN');
       expect(res.stdout).toContain('PROJA=STRIPPED');
       expect(res.stdout).toContain('PROJB=STRIPPED');
-      expect(res.stdout).not.toContain('SECRET_A_VAL');
-      expect(res.stdout).not.toContain('SECRET_B_VAL');
-      expect(res.stdout).toContain('ok');
     } finally {
       if (prevA === undefined) {
         delete process.env.PROJA_BOT_CREDENTIAL;
