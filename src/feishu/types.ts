@@ -89,6 +89,8 @@ export interface FeishuProjectBinding {
   cloudDocsRootToken?: string;
   dashboardCardId?: string;
   dashboardMessageId?: string;
+  boardDocToken?: string;
+  boardChatTabId?: string;
 }
 
 /**
@@ -294,9 +296,31 @@ export type CardHeaderTemplate =
   | "grey"
   | "default";
 
+export type CardKitV2TagColor =
+  | "neutral"
+  | "blue"
+  | "turquoise"
+  | "lime"
+  | "orange"
+  | "violet"
+  | "indigo"
+  | "wathet"
+  | "green"
+  | "yellow"
+  | "red"
+  | "purple"
+  | "carmine";
+
 export interface CardKitV2PlainText {
   tag: "plain_text";
   content: string;
+}
+
+export interface CardKitV2TextTag {
+  tag: "text_tag";
+  element_id?: string;
+  text: CardKitV2PlainText;
+  color?: CardKitV2TagColor;
 }
 
 export interface CardKitV2Markdown {
@@ -304,6 +328,7 @@ export interface CardKitV2Markdown {
   content: string;
   element_id?: string;
   text_size?: "normal" | "notation" | "heading";
+  text_align?: "left" | "center" | "right";
 }
 
 export interface CardKitV2Hr {
@@ -333,6 +358,7 @@ export interface CardKitV2Button {
   element_id?: string;
   name?: string;
   text: CardKitV2PlainText;
+  icon?: CardKitV2StandardIcon;
   type?: "default" | "primary" | "danger" | "text" | "primary_text" | "danger_text";
   size?: "tiny" | "small" | "medium" | "large";
   disabled?: boolean;
@@ -389,6 +415,8 @@ export interface CardKitV2Column {
   width?: "auto" | "weighted";
   weight?: number;
   vertical_align?: "top" | "center" | "bottom";
+  horizontal_align?: "left" | "center" | "right";
+  vertical_spacing?: "small" | "medium" | "large" | string;
   elements: CardKitV2Element[];
 }
 
@@ -396,15 +424,36 @@ export interface CardKitV2ColumnSet {
   tag: "column_set";
   element_id?: string;
   flex_mode?: "none" | "stretch" | "flow" | "bisect" | "trisect";
+  background_style?: string;
   horizontal_spacing?: "small" | "default" | "large";
+  horizontal_align?: "left" | "center" | "right";
+  margin?: string;
   columns: CardKitV2Column[];
 }
 
 export interface CardKitV2StandardIcon {
   tag: "standard_icon";
+  element_id?: string;
   token: string;
   size?: string;
   color?: string;
+}
+
+export interface CardKitV2InteractiveContainer {
+  tag: "interactive_container";
+  element_id?: string;
+  width?: "fill" | "auto";
+  height?: "auto" | string;
+  background_style?: string;
+  has_border?: boolean;
+  border_color?: string;
+  corner_radius?: string;
+  padding?: string;
+  vertical_spacing?: "small" | "medium" | "large" | string;
+  horizontal_spacing?: "small" | "medium" | "large" | string;
+  direction?: "vertical" | "horizontal";
+  behaviors?: CardKitV2Behavior[];
+  elements: CardKitV2NonFormElement[];
 }
 
 export interface CardKitV2CollapsiblePanel {
@@ -447,7 +496,10 @@ export type CardKitV2NonFormElement =
   | CardKitV2Input
   | CardKitV2SelectStatic
   | CardKitV2ColumnSet
-  | CardKitV2CollapsiblePanel;
+  | CardKitV2CollapsiblePanel
+  | CardKitV2InteractiveContainer
+  | CardKitV2TextTag
+  | CardKitV2StandardIcon;
 
 export type CardKitV2Element = CardKitV2NonFormElement | CardKitV2Form;
 
@@ -468,6 +520,13 @@ export interface CardKitV2Header {
   title: CardKitV2PlainText;
   subtitle?: CardKitV2PlainText;
   template?: CardHeaderTemplate;
+  text_tag_list?: CardKitV2TextTag[];
+  ud_icon?: {
+    token: string;
+    style?: {
+      color?: string;
+    };
+  };
 }
 
 export interface CardKitV2Card {

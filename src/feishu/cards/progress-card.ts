@@ -3,19 +3,24 @@ import type {
   CardKitV2Button,
   CardKitV2Card,
   CardKitV2Element,
+  CardKitV2NonFormElement,
+  CardKitV2TagColor,
+  ChangeLifecycleStage,
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
-  ChangeLifecycleStage,
 } from "../types.js";
 import {
   assertValidCardV2Schema,
+  buildLinearContainer,
   buildStyledCollapsiblePanel,
+  buildTextTag,
   escapeCardMarkdownText,
   sanitizeCardUrl,
 } from "./schema-guard.js";
 
 export const PROGRESS_CARD_ACTIONS = {
+  /** @deprecated Retained for legacy card callbacks; Approvals now post directly in-thread. */
   REMIND_MAINTAINER: "progress.remind_maintainer",
   ABANDON_AND_CLOSE: "progress.abandon_and_close",
   RETRY: "progress.retry",
@@ -90,115 +95,152 @@ export function formatElapsedDuration(totalSeconds: number): string {
 
 function stagePresentation(stage: ChangeLifecycleStage): {
   badge: string;
+  pillLabel: string;
+  pillColor: CardKitV2TagColor;
   template: CardHeaderTemplate;
+  borderColor: string;
   defaultStatus: string;
 } {
   switch (stage) {
     case "initializing":
       return {
         badge: "Initializing Baseline Spec",
+        pillLabel: "Initializing",
+        pillColor: "blue",
         template: "blue",
+        borderColor: "grey",
         defaultStatus: "Preparing project specification workspace",
       };
     case "intake":
       return {
         badge: "Spec Intake & Planning",
+        pillLabel: "Spec Intake",
+        pillColor: "blue",
         template: "blue",
-        defaultStatus: "Refining requirements in Spec worktree",
+        borderColor: "grey",
+        defaultStatus: "Refining requirements inside the workflow worktree",
       };
     case "plan_review":
       return {
-        badge: "Awaiting Gate-1 Spec Approval",
+        badge: "Plan Review",
+        pillLabel: "Plan Review",
+        pillColor: "yellow",
         template: "orange",
-        defaultStatus: "Waiting for Project Maintainer specification sign-off",
+        borderColor: "orange",
+        defaultStatus: "Approval Card posted in-thread — awaiting Project Maintainer sign-off",
       };
     case "coding":
       return {
         badge: "Coding in Progress",
+        pillLabel: "Coding",
+        pillColor: "blue",
         template: "blue",
-        defaultStatus: "Running Coder CLI in sandboxed Code worktree",
+        borderColor: "grey",
+        defaultStatus: "Running Coder inside sandboxed workflow worktree",
       };
     case "verifying":
       return {
-        badge: "Independent Reviewer Verification",
-        template: "blue",
+        badge: "Independent Verification",
+        pillLabel: "Verifying",
+        pillColor: "indigo",
+        template: "indigo",
+        borderColor: "grey",
         defaultStatus: "Running fresh-session Reviewer verification",
       };
     case "outcome_review":
       return {
-        badge: "Awaiting Gate-2 Outcome Acceptance",
+        badge: "Outcome Acceptance",
+        pillLabel: "Acceptance",
+        pillColor: "orange",
         template: "orange",
-        defaultStatus: "Waiting for Project Maintainer final acceptance",
+        borderColor: "orange",
+        defaultStatus: "Acceptance Card posted in-thread — awaiting Project Maintainer sign-off",
       };
     case "merging":
       return {
-        badge: "Merging Spec & Code",
+        badge: "Merging",
+        pillLabel: "Merging",
+        pillColor: "turquoise",
         template: "turquoise",
-        defaultStatus: "Running serialized Spec-first merge",
+        borderColor: "grey",
+        defaultStatus: "Merging specification and code changes into target branch",
       };
     case "merged":
       return {
         badge: "Merged",
+        pillLabel: "Merged",
+        pillColor: "green",
         template: "green",
-        defaultStatus: "Specification synced and changes merged cleanly into base branches",
+        borderColor: "grey",
+        defaultStatus: "Specification synced and changes merged cleanly into target branch",
       };
     case "abandoned":
       return {
         badge: "Abandoned & Closed",
+        pillLabel: "Abandoned",
+        pillColor: "neutral",
         template: "grey",
-        defaultStatus: "Workflow closed without modifying base branches",
+        borderColor: "grey",
+        defaultStatus: "Workflow closed without modifying target branch",
       };
     case "reverted":
       return {
         badge: "Reverted",
+        pillLabel: "Reverted",
+        pillColor: "neutral",
         template: "grey",
-        defaultStatus: "Paired Spec and Code commits reverted via Project Dashboard",
+        borderColor: "grey",
+        defaultStatus: "Merged commit reverted cleanly via Project Dashboard",
       };
     case "blocked":
       return {
         badge: "Blocked — Action Required",
+        pillLabel: "Blocked",
+        pillColor: "red",
         template: "red",
+        borderColor: "red",
         defaultStatus: "Execution halted; Maintainer can tap Retry or reply in-thread with guidance",
       };
   }
 }
 
 /**
- * Build the single persistent CardKit JSON 2.0 (`"schema": "2.0"`) progress card.
- * Keeps the primary body ~3 lines compact so it fits cleanly within half a mobile phone screen.
+ * Build the Linear-grade single persistent CardKit JSON 2.0 (`"schema": "2.0"`) progress card:
+ * - Rounded bordered `interactive_container` status block with low-saturation `text_tag` badge
+ * - Subtle `notation` ~30s elapsed heartbeat, rework round counter, and Cloud Doc links
+ * - Clean collapsible `tasks.md` checklist (`expanded: false`)
+ * - Requester/`Maintainer` `[ Abandon & Close ]`, `Maintainer` `[ Retry ]`, and clean `Merged`
+ *   archive state (zero buttons, zero Revert button, zero DM-reminder clutter).
  */
 export function buildThreadProgressCard(state: ThreadProgressCardState): CardKitV2Card {
   const meta = stagePresentation(state.stage);
   const safeTitle =
     state.title?.trim() && state.title.trim() !== state.taskSlug
-      ? `**${escapeCardMarkdownText(state.title.trim())}**`
+      ? escapeCardMarkdownText(state.title.trim())
       : "";
 
-  // Line 1: Live status / silent heartbeat / rework counter / error summary (header already shows stage + slug)
-  const statusSegments: string[] = [];
+  const statusText =
+    state.stage === "blocked" && state.errorSummary?.trim()
+      ? escapeCardMarkdownText(state.errorSummary.trim())
+      : state.currentAction?.trim()
+        ? escapeCardMarkdownText(state.currentAction.trim())
+        : meta.defaultStatus;
+
+  const metaParts: string[] = [];
   if (
     state.elapsedSeconds !== undefined &&
     (state.stage === "coding" || state.stage === "verifying" || state.stage === "merging")
   ) {
-    statusSegments.push(`Elapsed: ${formatElapsedDuration(state.elapsedSeconds)}`);
+    metaParts.push(`Elapsed: ${formatElapsedDuration(state.elapsedSeconds)}`);
   }
   if (state.reworkRound && state.reworkRound.current > 0) {
-    statusSegments.push(
+    metaParts.push(
       state.reworkRound.max !== undefined
         ? `Reviewer auto-rework ${state.reworkRound.current}/${state.reworkRound.max}`
         : `Verification round ${state.reworkRound.current}`,
     );
   }
-  if (state.stage === "blocked" && state.errorSummary?.trim()) {
-    statusSegments.push(escapeCardMarkdownText(state.errorSummary.trim()));
-  } else if (state.currentAction?.trim()) {
-    statusSegments.push(escapeCardMarkdownText(state.currentAction.trim()));
-  } else {
-    statusSegments.push(meta.defaultStatus);
-  }
-  const line2 = statusSegments.join(" · ");
 
-  // Line 2: Cloud Doc link(s)
   const docLinks: string[] = [];
   const reviewUrl = sanitizeCardUrl(state.reviewDocUrl);
   const specUrl = sanitizeCardUrl(state.specDocUrl);
@@ -206,7 +248,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
 
   if (state.stage === "merged") {
     if (specUrl) {
-      docLinks.push(`[Synced Spec Cloud Doc](${specUrl})`);
+      docLinks.push(`[Synced Spec](${specUrl})`);
     }
     if (verifyUrl) {
       docLinks.push(`[Verification Report](${verifyUrl})`);
@@ -221,20 +263,35 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       docLinks.push(`[Spec Folder](${specUrl})`);
     }
   }
-  const line3 =
-    docLinks.length > 0
-      ? `Docs: ${docLinks.join(" · ")}`
-      : state.stage === "blocked"
-        ? "Recovery: Tap **Retry** (Maintainer) or reply in-thread with guidance."
-        : "";
 
-  const primaryBodyLines = [...(safeTitle ? [safeTitle] : []), line2, ...(line3 ? [line3] : [])];
-  const elements: CardKitV2Element[] = [
+  if (docLinks.length > 0) {
+    metaParts.push(docLinks.join(" · "));
+  } else if (state.stage === "blocked") {
+    metaParts.push("Tap **Retry** (Maintainer) or reply in-thread with guidance");
+  }
+
+  const containerElements: CardKitV2NonFormElement[] = [
     {
       tag: "markdown",
       element_id: "progress_summary",
-      content: primaryBodyLines.join("\n"),
+      content: safeTitle ? `**${safeTitle}**\n${statusText}` : statusText,
     },
+  ];
+  if (metaParts.length > 0) {
+    containerElements.push({
+      tag: "markdown",
+      element_id: "progress_meta",
+      text_size: "notation",
+      content: metaParts.join(" · "),
+    });
+  }
+
+  const elements: CardKitV2Element[] = [
+    buildLinearContainer({
+      elementId: "prog_status_box",
+      borderColor: meta.borderColor,
+      elements: containerElements,
+    }),
   ];
 
   // Collapsed `tasks.md` checklist in `collapsible_panel` (NEVER containing a `form`).
@@ -291,6 +348,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     schema: "2.0",
     config: {
       width_mode: "fill",
+      update_multi: true,
       summary: {
         content: `${meta.badge}: ${state.taskSlug}`,
       },
@@ -298,9 +356,17 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     header: {
       title: {
         tag: "plain_text",
-        content: `${meta.badge} · ${state.taskSlug}`,
+        content: state.title?.trim() || state.taskSlug,
+      },
+      subtitle: {
+        tag: "plain_text",
+        content: `${state.projectId} · ${state.taskSlug}`,
       },
       template: meta.template,
+      ud_icon: {
+        token: state.stage === "merged" ? "check-circle_outlined" : "time_outlined",
+      },
+      text_tag_list: [buildTextTag(meta.pillLabel, meta.pillColor)],
     },
     body: {
       vertical_spacing: "small",
@@ -335,7 +401,7 @@ function buildStageButtons(state: ThreadProgressCardState): CardKitV2Button[] {
       tag: "button",
       element_id: "btn_retry",
       type: "primary",
-      size: "small",
+      size: "tiny",
       text: { tag: "plain_text", content: "Retry" },
       value: {
         ...basePayload,
@@ -344,32 +410,18 @@ function buildStageButtons(state: ThreadProgressCardState): CardKitV2Button[] {
     });
   }
 
-  if (state.stage === "plan_review" || state.stage === "outcome_review") {
-    buttons.push({
-      tag: "button",
-      element_id: "btn_remind_maint",
-      type: "default",
-      size: "small",
-      text: { tag: "plain_text", content: "Remind Maintainer" },
-      value: {
-        ...basePayload,
-        action: PROGRESS_CARD_ACTIONS.REMIND_MAINTAINER,
-      },
-    });
-  }
-
   buttons.push({
     tag: "button",
     element_id: "btn_abandon_close",
-    type: "danger",
-    size: "small",
+    type: "danger_text",
+    size: "tiny",
     text: { tag: "plain_text", content: "Abandon & Close" },
     confirm: {
-      title: { tag: "plain_text", content: "Abandon & Close Task?" },
+      title: { tag: "plain_text", content: "Abandon & Close Workflow?" },
       text: {
         tag: "plain_text",
         content:
-          "This permanently closes the current change and cleans up active worktrees without merging.",
+          "This permanently closes the current workflow and cleans up its worktree without merging.",
       },
     },
     value: {
@@ -400,9 +452,8 @@ export interface ProgressCardControllerOptions {
 /**
  * Stateful lifecycle controller for a task thread's single in-place progress card.
  * - Maintains 1 CardKit 2.0 entity updated in-place (zero chat message spam during ~30s heartbeats).
- * - Sends new thread alert messages ONLY on Gate completion (`merged`) or blocking error (`blocked`).
- * - Enforces requester/`Maintainer` permissions on `[ Abandon & Close ]`,
- *   `Maintainer`-only `[ Retry ]` (plus contextual in-thread text retry), and cooldown-throttled `[ Remind Maintainer ]`.
+ * - Sends new thread alert messages ONLY on completion (`merged`) or blocking error (`blocked`).
+ * - Enforces requester/`Maintainer` permissions on `[ Abandon & Close ]` and `Maintainer`-only `[ Retry ]`.
  */
 export class ThreadProgressCardController {
   private readonly client: FeishuSdkClient;
@@ -519,13 +570,14 @@ export class ThreadProgressCardController {
 
     if (this.state.stage !== previousStage) {
       if (this.state.stage === "blocked") {
-        const errDetail = this.state.errorSummary?.trim() || "Execution halted with a blocking error.";
+        const errDetail =
+          this.state.errorSummary?.trim() || "Execution halted with a blocking error.";
         await this.sendSingleThreadAlert(
           `Blocked on \`${this.state.taskSlug}\`: ${errDetail} A Project Maintainer can tap Retry on the progress card or reply in-thread with supplemental guidance.`,
         );
       } else if (this.state.stage === "merged") {
         await this.sendSingleThreadAlert(
-          `Gate-2 completed: \`${this.state.taskSlug}\` has been synced and merged into base branches.`,
+          `Completed: \`${this.state.taskSlug}\` has been synced and merged cleanly into the target branch.`,
         );
       }
     }
@@ -534,7 +586,7 @@ export class ThreadProgressCardController {
   }
 
   /**
-   * Start silent ~30s in-place elapsed-time heartbeats during long CLI runs (zero chat message spam).
+   * Start silent ~30s in-place elapsed-time heartbeats during long runs (zero chat message spam).
    */
   startHeartbeat(): void {
     if (this.heartbeatTimer) {
@@ -556,7 +608,7 @@ export class ThreadProgressCardController {
         elapsedSeconds,
       };
       void this.pushCardInPlace().catch(() => {
-        // Silent heartbeat failures do not crash the active CLI run.
+        // Silent heartbeat failures do not crash the active run.
       });
     }, this.heartbeatIntervalMs);
 
@@ -597,12 +649,13 @@ export class ThreadProgressCardController {
     const isMaintainer = maintainers.includes(operatorId);
     const isRequester = operatorId === this.state.requesterId;
 
+    // Legacy callback support for any pre-upgrade card still carrying Remind Maintainer
     if (actionKind === PROGRESS_CARD_ACTIONS.REMIND_MAINTAINER) {
       if (this.state.stage !== "plan_review" && this.state.stage !== "outcome_review") {
         return {
           toast: {
             type: "info",
-            content: "This task is not currently waiting for Maintainer approval.",
+            content: "This workflow is not currently waiting for Maintainer approval.",
           },
         };
       }
@@ -624,7 +677,7 @@ export class ThreadProgressCardController {
       }
 
       this.lastRemindedAtMs = currentMs;
-      const gateName = this.state.stage === "plan_review" ? "Gate 1 (Spec)" : "Gate 2 (Outcome)";
+      const gateName = this.state.stage === "plan_review" ? "Plan Review" : "Outcome Acceptance";
       const docHint = this.state.reviewDocUrl ? `\nReview Doc: ${this.state.reviewDocUrl}` : "";
       for (const maintainerId of maintainers) {
         await this.client.im.message.create({
@@ -633,7 +686,7 @@ export class ThreadProgressCardController {
             receive_id: maintainerId,
             msg_type: "text",
             content: JSON.stringify({
-              text: `Reminder: Task "${this.state.taskSlug}" in project "${this.state.projectId}" is awaiting ${gateName} review.${docHint}`,
+              text: `Reminder: Workflow "${this.state.taskSlug}" in project "${this.state.projectId}" is awaiting ${gateName} in-thread.${docHint}`,
             }),
           },
         });
@@ -648,7 +701,6 @@ export class ThreadProgressCardController {
     }
 
     if (actionKind === PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE) {
-      // Strict authorization: ONLY the task requester or a Project Maintainer may abandon and close!
       if (!isRequester && !isMaintainer) {
         return {
           toast: {
@@ -670,13 +722,13 @@ export class ThreadProgressCardController {
       this.state = {
         ...this.state,
         stage: "abandoned",
-        currentAction: "Task abandoned and closed",
+        currentAction: "Workflow abandoned and closed",
       };
       const updated = await this.pushCardInPlace();
       return {
         toast: {
           type: "info",
-          content: "Task abandoned and closed.",
+          content: "Workflow abandoned and closed.",
         },
         card: { type: "raw", data: updated },
       };
@@ -687,7 +739,7 @@ export class ThreadProgressCardController {
         return {
           toast: {
             type: "info",
-            content: "Task is not in a blocked state.",
+            content: "Workflow is not in a blocked state.",
           },
         };
       }

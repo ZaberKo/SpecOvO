@@ -1,9 +1,19 @@
+import {
+  approvalPhaseToGateKind,
+  gateKindToApprovalPhase,
+  type ApprovalPhase,
+  type ReviewSubmission,
+  type ReviewSubmissionItem,
+} from "../docs/review-renderer.js";
 import type {
+  BatchDocumentComment,
   CardHeaderTemplate,
   CardKitV2Card,
   CardKitV2Checker,
   CardKitV2Element,
   CardKitV2Form,
+  CardKitV2NonFormElement,
+  CardKitV2TagColor,
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
@@ -12,20 +22,34 @@ import type {
 } from "../types.js";
 import {
   assertValidCardV2Schema,
+  buildLinearContainer,
   buildStyledCollapsiblePanel,
+  buildTextTag,
   escapeCardMarkdownText,
   sanitizeCardUrl,
 } from "./schema-guard.js";
 
 export const APPROVAL_CARD_ACTIONS = {
+  SET_ZOOM: "approval.zoom",
   TOGGLE_CHECKER: "approval.toggle_checker",
   APPROVE: "approval.approve",
+  SUBMIT_CHANGES: "approval.submit_changes",
+  /** @deprecated Legacy action alias preserved for backwards compatibility. */
   REQUEST_CHANGES: "approval.request_changes",
+  /** @deprecated Legacy action alias preserved for backwards compatibility. */
   REJECT_WITH_REASON: "approval.reject_with_reason",
   BEGIN_OVERRIDE: "approval.begin_override",
   CANCEL_OVERRIDE: "approval.cancel_override",
   CONFIRM_OVERRIDE: "approval.confirm_override",
 } as const;
+
+export type ApprovalCardZoomLevel = "points" | "brief" | "full";
+
+export const APPROVAL_ZOOM_LEVELS = [
+  { level: "points" as const, label: "Points", elementId: "az_pts" },
+  { level: "brief" as const, label: "Brief", elementId: "az_brf" },
+  { level: "full" as const, label: "Full", elementId: "az_full" },
+] as const;
 
 export type FlaggedDecisionCategory =
   | "global_update"
@@ -42,6 +66,7 @@ export interface FlaggedDecisionItem {
 
 export interface GateApprovalResolution {
   gate: GateKind;
+  phase?: ApprovalPhase;
   projectId: string;
   taskSlug: string;
   revisionRound: number;
@@ -50,61 +75,125 @@ export interface GateApprovalResolution {
   handledByName: string;
   remark?: string;
   checkedDecisionIds?: string[];
+  cloudDocComments?: BatchDocumentComment[];
   isRedOverride?: boolean;
+  /** Legacy compatibility field retained as `"dm_card"` until Phase 4 updates `src/workflow/types.ts`. */
   source: "dm_card";
+  /** Actual delivery surface where the resolution occurred (`"thread_card"` or `"dm_card"`). */
+  deliverySurface?: "thread_card" | "dm_card";
   resolvedAt: string;
+}
+
+export interface ApprovalVerifiedWakeEvent {
+  readonly kind: "approval_verified";
+  readonly phase: ApprovalPhase;
+  readonly workflow: string;
+  readonly projectId: string;
+  readonly revisionRound: number;
+  readonly approvedBy: string;
+  readonly approvedByName: string;
+  readonly checkedItems: string[];
+  readonly remark?: string;
+  readonly isRedOverride?: boolean;
+  readonly resolvedAt: string;
+}
+
+export interface RevisionRequestedWakeEvent {
+  readonly kind: "revision_requested";
+  readonly phase: ApprovalPhase;
+  readonly workflow: string;
+  readonly projectId: string;
+  readonly revisionRound: number;
+  readonly requestedBy: string;
+  readonly requestedByName: string;
+  readonly cardFeedback?: string;
+  readonly cloudDocComments: BatchDocumentComment[];
+  readonly reviewDocToken?: string;
+  readonly resolvedAt: string;
 }
 
 export interface MaintainerApprovalCardBuildParams {
   approvalSessionId: string;
   projectId: string;
   taskSlug: string;
-  gate: GateKind;
+  /** Canonical review phase (`"plan"` or `"acceptance"`). Derived from `gate` if omitted. */
+  phase?: ApprovalPhase;
+  /** Legacy gate kind (`"gate_1"` or `"gate_2"`). Derived from `phase` if omitted. */
+  gate?: GateKind;
   revisionRound: number;
-  riskTier: RiskTier;
-  verdictSummary: string;
-  reviewDocUrl: string;
-  l1DecisionHeadlines: string[];
+  riskTier?: RiskTier;
+  /** Structured TextFold Review JSON driving the card body directly. */
+  reviewSubmission?: ReviewSubmission;
+  /** Active TextFold zoom level (`"points"` | `"brief"` | `"full"`). Default: `"brief"`. */
+  zoomLevel?: ApprovalCardZoomLevel;
+  verdictSummary?: string;
+  reviewDocUrl?: string;
+  l1DecisionHeadlines?: string[];
   flaggedDecisions?: FlaggedDecisionItem[];
   blockingFindings?: string[];
   checkedDecisionIds?: Iterable<string>;
   overrideConfirmStep?: boolean;
   resolution?: GateApprovalResolution;
+  /** When set, renders the card locked in-place as `Superseded by Round <N>` with disabled controls. */
+  supersededByRound?: number;
+  /** Rendering mode: `"thread"` (default Linear in-thread card) or `"dm"` (legacy compatibility). */
+  deliveryMode?: "thread" | "dm";
 }
 
-function gateLabel(gate: GateKind): string {
-  return gate === "gate_1" ? "Gate-1 Spec Review" : "Gate-2 Outcome Acceptance";
-}
-
-function tierHeader(
-  gate: GateKind,
-  tier: RiskTier,
-  resolved?: GateApprovalResolution,
-): { title: string; template: CardHeaderTemplate } {
-  const base = gateLabel(gate);
-  if (resolved) {
+function resolvePhaseAndGate(params: {
+  phase?: ApprovalPhase;
+  gate?: GateKind;
+}): { phase: ApprovalPhase; gate: GateKind } {
+  if (params.phase) {
     return {
-      title: `${base} · ${resolved.decision}`,
-      template: resolved.decision === "Approved" ? "green" : "grey",
+      phase: params.phase,
+      gate: params.gate ?? approvalPhaseToGateKind(params.phase),
     };
   }
-  switch (tier) {
-    case "green":
-      return {
-        title: `🟢 ${base} · Routine`,
-        template: "green",
-      };
-    case "yellow":
-      return {
-        title: `🟡 ${base} · Decision / Risk Confirmation Required`,
-        template: "yellow",
-      };
-    case "red":
-      return {
-        title: `🔴 ${base} · Blocking Issue`,
-        template: "red",
-      };
+  const gate: GateKind = params.gate ?? "gate_1";
+  return {
+    phase: gateKindToApprovalPhase(gate),
+    gate,
+  };
+}
+
+function deriveRiskTier(params: {
+  riskTier?: RiskTier;
+  reviewSubmission?: ReviewSubmission;
+  flaggedDecisions?: readonly FlaggedDecisionItem[];
+  blockingFindings?: readonly string[];
+}): RiskTier {
+  if (params.riskTier) {
+    return params.riskTier;
   }
+  const blockers =
+    params.blockingFindings ?? params.reviewSubmission?.blockingFindings ?? [];
+  if (blockers.length > 0) {
+    return "red";
+  }
+  const hasYellowItems =
+    (params.reviewSubmission?.items.some((it) => it.tier === "yellow") ?? false) ||
+    ((params.flaggedDecisions?.length ?? 0) > 0);
+  return hasYellowItems ? "yellow" : "green";
+}
+
+function phaseDisplayTitle(phase: ApprovalPhase): string {
+  return phase === "plan" ? "Plan Review" : "Outcome Acceptance";
+}
+
+function normalizeZoomLevel(raw: unknown): ApprovalCardZoomLevel {
+  if (raw === "points" || raw === "brief" || raw === "full") {
+    return raw;
+  }
+  return "brief";
+}
+
+function truncateInlineFull(text: string, maxChars = 650): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, maxChars - 3).trim()}...`;
 }
 
 /**
@@ -116,45 +205,278 @@ export function buildCheckerElementId(index: number, decisionId: string): string
   return `chk_${index}_${safeSuffix || "item"}`.slice(0, 20);
 }
 
+function resolveYellowCheckerItems(params: {
+  reviewSubmission?: ReviewSubmission;
+  flaggedDecisions?: readonly FlaggedDecisionItem[];
+}): Array<{
+  id: string;
+  label: string;
+  key?: string;
+  full?: string;
+  sourcePath?: string;
+}> {
+  if (params.reviewSubmission) {
+    return params.reviewSubmission.items
+      .filter((it) => it.tier === "yellow")
+      .map((it) => ({
+        id: it.id,
+        label: it.takeaway,
+        key: it.key,
+        full: it.full,
+        sourcePath: it.sourcePath,
+      }));
+  }
+  return (params.flaggedDecisions ?? []).map((f) => ({
+    id: f.id,
+    label: f.label,
+  }));
+}
+
+function resolveGreenItems(params: {
+  reviewSubmission?: ReviewSubmission;
+  l1DecisionHeadlines?: readonly string[];
+}): ReviewSubmissionItem[] {
+  if (params.reviewSubmission) {
+    return params.reviewSubmission.items.filter((it) => it.tier === "green");
+  }
+  const headlines = params.l1DecisionHeadlines ?? [];
+  return headlines
+    .filter((h) => !h.trim().startsWith("🟡") && !h.trim().startsWith("🔴"))
+    .map((h, idx) => ({
+      id: `green_${idx}`,
+      tier: "green" as const,
+      takeaway: h.replace(/^🟢\s*/u, "").trim(),
+      key: "",
+      full: "",
+    }));
+}
+
+function buildHeaderPresentation(params: {
+  phase: ApprovalPhase;
+  title?: string;
+  taskSlug: string;
+  revisionRound: number;
+  riskTier: RiskTier;
+  resolution?: GateApprovalResolution;
+  supersededByRound?: number;
+}): {
+  title: string;
+  subtitle: string;
+  template: CardHeaderTemplate;
+  statusTag: { label: string; color: CardKitV2TagColor };
+} {
+  const phaseTitle = phaseDisplayTitle(params.phase);
+  const subject = params.title?.trim() || params.taskSlug;
+  const subtitle = `Workflow: ${params.taskSlug} · Round ${params.revisionRound}`;
+
+  if (params.supersededByRound !== undefined) {
+    return {
+      title: `${phaseTitle} · ${subject}`,
+      subtitle,
+      template: "grey",
+      statusTag: { label: `Superseded (R${params.supersededByRound})`, color: "neutral" },
+    };
+  }
+  if (params.resolution) {
+    const approved = params.resolution.decision === "Approved";
+    return {
+      title: `${phaseTitle} · ${subject}`,
+      subtitle,
+      template: approved ? "green" : "grey",
+      statusTag: approved
+        ? { label: "Approved", color: "green" }
+        : { label: "Changes Requested", color: "orange" },
+    };
+  }
+  switch (params.riskTier) {
+    case "red":
+      return {
+        title: `${phaseTitle} · ${subject}`,
+        subtitle,
+        template: "red",
+        statusTag: { label: "Blocking Issue", color: "red" },
+      };
+    case "yellow":
+      return {
+        title: `${phaseTitle} · ${subject}`,
+        subtitle,
+        template: "yellow",
+        statusTag: { label: "Confirm Required", color: "yellow" },
+      };
+    case "green":
+      return {
+        title: `${phaseTitle} · ${subject}`,
+        subtitle,
+        template: "green",
+        statusTag: { label: "Routine", color: "green" },
+      };
+  }
+}
+
 /**
- * Build a 3-tier anti-rubber-stamp Maintainer DM approval card (`"schema": "2.0"`).
- * Strictly preserves the Feishu Card 2.0 rule: `form` is NEVER nested inside `collapsible_panel`.
+ * Build a Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`) **In-Thread TextFold Approval Card**:
+ * - Supports `ReviewSubmission` JSON directly with built-in `[ Points ] [ Brief ] [ Full ]` zoom
+ *   (defaulting to risk-asymmetric `Brief`: `🟡` shows `takeaway + key`, `🟢` shows 1-line `takeaway`)
+ * - Preserves ticked `🟡` `checker` state across zoom toggles
+ * - Enforces `Maintainer`-only `[ Approve ]`, clean inline revision `form` with feedback `input`
+ *   + `[ Submit Changes ]` directly below `[ Approve ]`, and `Superseded by Round <N>` locking
+ * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, `<= 200` tagged nodes,
+ *   zero `form` inside `collapsible_panel`).
  */
 export function buildMaintainerApprovalCard(
   params: MaintainerApprovalCardBuildParams,
 ): CardKitV2Card {
-  const headerMeta = tierHeader(params.gate, params.riskTier, params.resolution);
-  const safeSlug = escapeCardMarkdownText(params.taskSlug);
-  const safeVerdict = escapeCardMarkdownText(params.verdictSummary.trim());
+  const { phase, gate } = resolvePhaseAndGate(params);
+  const riskTier = deriveRiskTier(params);
+  const zoomLevel: ApprovalCardZoomLevel = params.zoomLevel ?? "brief";
+  const deliveryMode = params.deliveryMode ?? "thread";
   const safeDocUrl = sanitizeCardUrl(params.reviewDocUrl);
+  const blockingFindings =
+    params.blockingFindings ?? params.reviewSubmission?.blockingFindings ?? [];
+
+  const headerMeta = buildHeaderPresentation({
+    phase,
+    title: params.reviewSubmission?.title,
+    taskSlug: params.taskSlug,
+    revisionRound: params.revisionRound,
+    riskTier,
+    resolution: params.resolution,
+    supersededByRound: params.supersededByRound,
+  });
 
   const elements: CardKitV2Element[] = [];
 
-  // Top summary + Cloud Doc link
-  const leadLines = [
-    `**Workflow**: \`${safeSlug}\` · Round ${params.revisionRound}`,
-    safeVerdict,
-    ...(safeDocUrl ? [`[Open Single-Page Review Cloud Doc](${safeDocUrl})`] : []),
+  // 1. Pinned Top Lead Container (`interactive_container`, 8px rounded grey border)
+  const leadText =
+    params.reviewSubmission?.goal?.trim() ||
+    params.verdictSummary?.trim() ||
+    `Round ${params.revisionRound} ${phaseDisplayTitle(phase)} ready for review.`;
+
+  const leadMetaParts: string[] = [];
+  if (params.reviewSubmission?.outOfScope?.length) {
+    leadMetaParts.push(
+      `Out of scope: ${escapeCardMarkdownText(params.reviewSubmission.outOfScope.join("; "))}`,
+    );
+  }
+  if (params.reviewSubmission?.removedOrBreaking?.length) {
+    leadMetaParts.push(
+      `Removed/Breaking: ${escapeCardMarkdownText(params.reviewSubmission.removedOrBreaking.join("; "))}`,
+    );
+  }
+  if (safeDocUrl) {
+    leadMetaParts.push(`[Open Review Cloud Doc ↗](${safeDocUrl})`);
+  }
+
+  const leadElements: CardKitV2NonFormElement[] = [
+    {
+      tag: "markdown",
+      element_id: "approval_lead",
+      content: escapeCardMarkdownText(leadText),
+    },
   ];
-  elements.push({
-    tag: "markdown",
-    element_id: "approval_lead",
-    content: leadLines.join("\n"),
-  });
+  if (leadMetaParts.length > 0) {
+    leadElements.push({
+      tag: "markdown",
+      element_id: "approval_lead_meta",
+      text_size: "notation",
+      content: leadMetaParts.join(" · "),
+    });
+  }
+  if (params.revisionRound >= 2 && params.reviewSubmission?.revisionDeltas?.length) {
+    const deltaBullets = params.reviewSubmission.revisionDeltas
+      .slice(0, 4)
+      .map(
+        (d) =>
+          `- ${escapeCardMarkdownText(d.priorFeedback)} → **${escapeCardMarkdownText(d.resolutionSummary)}**`,
+      )
+      .join("\n");
+    leadElements.push({
+      tag: "markdown",
+      element_id: "appr_rev_deltas",
+      text_size: "notation",
+      content: `**Revision Delta (R${params.revisionRound}):**\n${deltaBullets}`,
+    });
+  }
 
-  // Locked state once any Maintainer handles the gate from their DM card.
+  elements.push(
+    buildLinearContainer({
+      elementId: "appr_lead_box",
+      borderColor:
+        params.supersededByRound !== undefined
+          ? "grey"
+          : riskTier === "red"
+            ? "red"
+            : riskTier === "yellow"
+              ? "orange"
+              : "grey",
+      elements: leadElements,
+    }),
+  );
+
+  // 2. Superseded State (buttons disabled, stale card permanently locked)
+  if (params.supersededByRound !== undefined) {
+    const supersededText = `Superseded by Round ${params.supersededByRound}`;
+    elements.push({
+      tag: "markdown",
+      element_id: "appr_sup_msg",
+      text_size: "notation",
+      content: `**${supersededText}** — review and act on the latest approval card below.`,
+    });
+    elements.push({
+      tag: "column_set",
+      element_id: "appr_sup_row",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_superseded",
+              disabled: true,
+              type: "default",
+              size: "tiny",
+              text: { tag: "plain_text", content: supersededText },
+            },
+          ],
+        },
+      ],
+    });
+
+    return finalizeApprovalCard({
+      headerMeta,
+      phase,
+      revisionRound: params.revisionRound,
+      summary: `${supersededText} (${params.taskSlug})`,
+      elements,
+    });
+  }
+
+  // 3. Resolved / Locked State
   if (params.resolution) {
-    const safeHandlerName = escapeCardMarkdownText(params.resolution.handledByName);
-    const lockLine = `**Handled by ${safeHandlerName}: ${params.resolution.decision}**`;
-    const remarkLine = params.resolution.remark?.trim()
-      ? `\nRemark: ${escapeCardMarkdownText(params.resolution.remark.trim())}`
-      : "";
+    const isLegacyDm =
+      params.resolution.deliverySurface === "dm_card" ||
+      (params.resolution.deliverySurface === undefined && deliveryMode === "dm");
+    const lockLabel = isLegacyDm
+      ? `Handled by ${params.resolution.handledByName}: ${params.resolution.decision}`
+      : params.resolution.decision === "Approved"
+        ? `Approved by ${params.resolution.handledByName}`
+        : `Changes Requested by ${params.resolution.handledByName}`;
 
-    elements.push({ tag: "hr" });
+    const remarkLine = params.resolution.remark?.trim()
+      ? `\nNote: ${escapeCardMarkdownText(params.resolution.remark.trim())}`
+      : "";
+    const commentsLine =
+      params.resolution.cloudDocComments && params.resolution.cloudDocComments.length > 0
+        ? `\nBundled ${params.resolution.cloudDocComments.length} unresolved Cloud Doc comment${params.resolution.cloudDocComments.length === 1 ? "" : "s"}.`
+        : "";
+
     elements.push({
       tag: "markdown",
       element_id: "approval_locked_msg",
-      content: `${lockLine}${remarkLine}`,
+      content: `**${escapeCardMarkdownText(lockLabel)}**${remarkLine}${commentsLine}`,
     });
     elements.push({
       tag: "column_set",
@@ -171,10 +493,10 @@ export function buildMaintainerApprovalCard(
               element_id: "btn_locked_status",
               disabled: true,
               type: "default",
-              size: "small",
+              size: "tiny",
               text: {
                 tag: "plain_text",
-                content: `Handled by ${params.resolution.handledByName}: ${params.resolution.decision}`,
+                content: lockLabel,
               },
             },
           ],
@@ -182,63 +504,124 @@ export function buildMaintainerApprovalCard(
       ],
     });
 
-    const lockedCard: CardKitV2Card = {
-      schema: "2.0",
-      config: {
-        width_mode: "fill",
-        summary: {
-          content: `Handled by ${params.resolution.handledByName}: ${params.resolution.decision}`,
-        },
-      },
-      header: {
-        title: { tag: "plain_text", content: headerMeta.title },
-        template: headerMeta.template,
-      },
-      body: {
-        vertical_spacing: "small",
-        elements,
-      },
-    };
-    assertValidCardV2Schema(lockedCard);
-    return lockedCard;
+    return finalizeApprovalCard({
+      headerMeta,
+      phase,
+      revisionRound: params.revisionRound,
+      summary: `${lockLabel} (${params.taskSlug})`,
+      elements,
+    });
   }
 
   const basePayload = {
     approvalSessionId: params.approvalSessionId,
     projectId: params.projectId,
     taskSlug: params.taskSlug,
-    gate: params.gate,
+    gate,
+    phase,
     revisionRound: params.revisionRound,
   };
 
-  // Tier-specific middle content
-  if (params.riskTier === "red") {
-    const findings = params.blockingFindings ?? [];
-    if (findings.length > 0) {
-      const findingBullets = findings
-        .map((f) => `- 🔴 ${escapeCardMarkdownText(f)}`)
-        .join("\n");
-      elements.push({
-        tag: "markdown",
-        element_id: "red_block_findings",
-        content: `**Blocking Findings:**\n${findingBullets}`,
-      });
-    }
+  // 4. Built-In TextFold Multi-Level Zoom Bar (`[ Points ] [ Brief ] [ Full ]`)
+  const yellowItems = resolveYellowCheckerItems({
+    reviewSubmission: params.reviewSubmission,
+    flaggedDecisions: params.flaggedDecisions,
+  });
+  const greenItems = resolveGreenItems({
+    reviewSubmission: params.reviewSubmission,
+    l1DecisionHeadlines: params.l1DecisionHeadlines,
+  });
+
+  if (yellowItems.length > 0 || greenItems.length > 0) {
+    const zoomHint =
+      zoomLevel === "points"
+        ? "Headlines"
+        : zoomLevel === "full"
+          ? "Full detail"
+          : "Risk-asymmetric";
+
+    elements.push({
+      tag: "column_set",
+      element_id: "appr_zoom_bar",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        ...APPROVAL_ZOOM_LEVELS.map((z) => ({
+          tag: "column" as const,
+          width: "auto" as const,
+          vertical_align: "center" as const,
+          elements: [
+            {
+              tag: "button" as const,
+              element_id: z.elementId,
+              type: zoomLevel === z.level ? ("primary" as const) : ("default" as const),
+              size: "tiny" as const,
+              text: { tag: "plain_text" as const, content: z.label },
+              behaviors: [
+                {
+                  type: "callback" as const,
+                  value: {
+                    ...basePayload,
+                    action: APPROVAL_CARD_ACTIONS.SET_ZOOM,
+                    zoomLevel: z.level,
+                  },
+                },
+              ],
+            },
+          ],
+        })),
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          vertical_align: "center",
+          horizontal_align: "right",
+          elements: [
+            {
+              tag: "markdown",
+              element_id: "appr_zoom_hint",
+              text_size: "notation",
+              text_align: "right",
+              content: zoomHint,
+            },
+          ],
+        },
+      ],
+    });
   }
 
-  if (params.riskTier === "yellow") {
-    const flagged = params.flaggedDecisions ?? [];
+  // 5. Blocking Findings (`🔴`)
+  if (blockingFindings.length > 0) {
+    const findingBullets = blockingFindings
+      .map((f) => `- 🔴 ${escapeCardMarkdownText(f)}`)
+      .join("\n");
+    elements.push(
+      buildLinearContainer({
+        elementId: "red_block_box",
+        borderColor: "red",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "red_block_findings",
+            content: `**Blocking Findings**\n${findingBullets}`,
+          },
+        ],
+      }),
+    );
+  }
+
+  // 6. Yellow (`🟡`) Uncollapsed `checker` Items (state preserved across every zoom level)
+  if (yellowItems.length > 0) {
     const checkedSet = new Set(params.checkedDecisionIds ?? []);
     elements.push({
       tag: "markdown",
       element_id: "yellow_instruction",
-      content:
-        "**Confirm every flagged decision / unverified boundary below to unlock `[ Approve ]`:**",
+      text_size: "notation",
+      content: `**Confirm all ${yellowItems.length} flagged ${yellowItems.length === 1 ? "decision" : "decisions"} to unlock [ Approve ]:**`,
     });
 
-    // Uncollapsed Card 2.0 `checker` elements directly in `body.elements` (NOT collapsed!).
-    for (let idx = 0; idx < flagged.length; idx += 1) {
-      const item = flagged[idx]!;
+    for (let idx = 0; idx < yellowItems.length; idx += 1) {
+      const item = yellowItems[idx]!;
       const checkerElementId = buildCheckerElementId(idx, item.id);
       const checker: CardKitV2Checker = {
         tag: "checker",
@@ -248,7 +631,7 @@ export function buildMaintainerApprovalCard(
         overall_checkable: true,
         text: {
           tag: "plain_text",
-          content: item.label,
+          content: `🟡 ${item.label}`,
         },
         behaviors: [
           {
@@ -262,18 +645,73 @@ export function buildMaintainerApprovalCard(
         ],
       };
       elements.push(checker);
+
+      // Show `key` at `brief` and `full`, plus `full` details at `full`.
+      if (zoomLevel === "brief" && item.key?.trim()) {
+        elements.push({
+          tag: "markdown",
+          element_id: `y_key_${idx}`.slice(0, 20),
+          text_size: "notation",
+          content: `${escapeCardMarkdownText(item.key.trim())}${item.sourcePath ? `  \`${escapeCardMarkdownText(item.sourcePath)}\`` : ""}`,
+        });
+      } else if (zoomLevel === "full") {
+        const detailParts: string[] = [];
+        if (item.key?.trim()) {
+          detailParts.push(escapeCardMarkdownText(item.key.trim()));
+        }
+        if (item.full?.trim()) {
+          detailParts.push(escapeCardMarkdownText(truncateInlineFull(item.full)));
+        }
+        if (detailParts.length > 0) {
+          elements.push({
+            tag: "markdown",
+            element_id: `y_full_${idx}`.slice(0, 20),
+            text_size: "notation",
+            content: detailParts.join("\n"),
+          });
+        }
+      }
     }
   }
 
-  // Collapsed L1 decision headlines panel (strictly contains ONLY markdown — NEVER `form`).
-  if (params.l1DecisionHeadlines.length > 0) {
-    const headlinesMd = params.l1DecisionHeadlines
+  // 7. Green (`🟢`) Routine Items rendered according to active TextFold zoom level
+  if (greenItems.length > 0) {
+    const greenLines = greenItems.map((item) => {
+      const headline = escapeCardMarkdownText(item.takeaway);
+      if (zoomLevel === "full") {
+        const extraParts = [
+          item.key?.trim() ? escapeCardMarkdownText(item.key.trim()) : "",
+          item.full?.trim() ? escapeCardMarkdownText(truncateInlineFull(item.full, 450)) : "",
+        ].filter(Boolean);
+        return extraParts.length > 0
+          ? `- 🟢 **${headline}**\n  ${extraParts.join("\n  ")}`
+          : `- 🟢 **${headline}**`;
+      }
+      // `points` and `brief` (risk-asymmetric default): compact 1-line `takeaway` bullets
+      return `- 🟢 ${headline}`;
+    });
+
+    elements.push(
+      buildLinearContainer({
+        elementId: "green_items_box",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "green_items_md",
+            text_size: zoomLevel === "full" ? "normal" : "notation",
+            content: greenLines.join("\n"),
+          },
+        ],
+      }),
+    );
+  } else if (!params.reviewSubmission && (params.l1DecisionHeadlines?.length ?? 0) > 0) {
+    const headlinesMd = (params.l1DecisionHeadlines ?? [])
       .map((headline) => `- ${escapeCardMarkdownText(headline)}`)
       .join("\n");
     elements.push(
       buildStyledCollapsiblePanel({
         elementId: "l1_headlines_panel",
-        title: `Decision Headlines (${params.l1DecisionHeadlines.length})`,
+        title: `Decision Headlines (${params.l1DecisionHeadlines!.length})`,
         expanded: false,
         elements: [
           {
@@ -287,163 +725,30 @@ export function buildMaintainerApprovalCard(
     );
   }
 
-  // Top-level action form (sibling to `collapsible_panel`, NEVER nested inside `collapsible_panel`).
-  if (params.riskTier === "red") {
-    if (params.overrideConfirmStep) {
-      elements.push({
-        tag: "markdown",
-        element_id: "red_override_warning",
-        content:
-          "⚠️ **Secondary Override Confirmation**: You are overriding a `🔴 Blocking Issue`. Enter a mandatory non-empty override reason to proceed.",
-      });
-      const overrideForm: CardKitV2Form = {
-        tag: "form",
-        element_id: "red_override_form",
-        name: "red_override_form",
-        elements: [
-          {
-            tag: "input",
-            element_id: "in_override_reason",
-            name: "override_reason",
-            required: true,
-            label: { tag: "plain_text", content: "Mandatory Override Reason" },
-            placeholder: {
-              tag: "plain_text",
-              content: "Explain why this blocking finding is safe to override...",
-            },
-          },
-          {
-            tag: "column_set",
-            flex_mode: "none",
-            horizontal_spacing: "small",
-            columns: [
-              {
-                tag: "column",
-                width: "auto",
-                elements: [
-                  {
-                    tag: "button",
-                    element_id: "btn_confirm_override",
-                    name: "btn_confirm_override",
-                    type: "danger",
-                    size: "small",
-                    form_action_type: "submit",
-                    text: { tag: "plain_text", content: "Confirm Override & Approve" },
-                    confirm: {
-                      title: { tag: "plain_text", content: "Override Blocking Issue?" },
-                      text: {
-                        tag: "plain_text",
-                        content:
-                          "Confirm that you accept responsibility for overriding the flagged blocking issue.",
-                      },
-                    },
-                    value: {
-                      ...basePayload,
-                      action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE,
-                    },
-                  },
-                ],
-              },
-              {
-                tag: "column",
-                width: "auto",
-                elements: [
-                  {
-                    tag: "button",
-                    element_id: "btn_cancel_override",
-                    name: "btn_cancel_override",
-                    type: "default",
-                    size: "small",
-                    text: { tag: "plain_text", content: "Cancel Override" },
-                    value: {
-                      ...basePayload,
-                      action: APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE,
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      };
-      elements.push(overrideForm);
-    } else {
-      const redRejectForm: CardKitV2Form = {
-        tag: "form",
-        element_id: "red_action_form",
-        name: "red_action_form",
-        elements: [
-          {
-            tag: "input",
-            element_id: "in_reject_reason",
-            name: "remark",
-            placeholder: {
-              tag: "plain_text",
-              content: "Rejection guidance (inline Cloud Doc comments will also be fetched)...",
-            },
-          },
-          {
-            tag: "column_set",
-            flex_mode: "none",
-            horizontal_spacing: "small",
-            columns: [
-              {
-                tag: "column",
-                width: "auto",
-                elements: [
-                  {
-                    tag: "button",
-                    element_id: "btn_reject_reason",
-                    name: "btn_reject_reason",
-                    type: "danger",
-                    size: "small",
-                    form_action_type: "submit",
-                    text: { tag: "plain_text", content: "Reject with Reason" },
-                    value: {
-                      ...basePayload,
-                      action: APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON,
-                    },
-                  },
-                ],
-              },
-              {
-                tag: "column",
-                width: "auto",
-                elements: [
-                  {
-                    tag: "button",
-                    element_id: "btn_begin_override",
-                    name: "btn_begin_override",
-                    type: "default",
-                    size: "small",
-                    text: { tag: "plain_text", content: "Override Blocking Issue..." },
-                    value: {
-                      ...basePayload,
-                      action: APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE,
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      };
-      elements.push(redRejectForm);
-    }
-  } else {
-    // `🟢 Routine` and `🟡 Decision / Risk Confirmation Required`
-    const standardForm: CardKitV2Form = {
+  // 8. Action Controls: `Maintainer`-only `[ Approve ]` + clean inline Revision `form` directly below
+  //    (NEVER nested inside any `collapsible_panel`!)
+  if (riskTier === "red" && params.overrideConfirmStep) {
+    elements.push({
+      tag: "markdown",
+      element_id: "red_override_warning",
+      content:
+        "**Secondary Override Confirmation**: Overriding a `Blocking Issue` requires an explicit non-empty reason.",
+    });
+    const overrideForm: CardKitV2Form = {
       tag: "form",
-      element_id: "gate_decision_form",
-      name: "gate_decision_form",
+      element_id: "red_override_form",
+      name: "red_override_form",
       elements: [
         {
           tag: "input",
-          element_id: "input_review_remark",
-          name: "remark",
+          element_id: "in_override_reason",
+          name: "override_reason",
+          width: "fill",
+          required: true,
+          label: { tag: "plain_text", content: "Mandatory Override Reason" },
           placeholder: {
             tag: "plain_text",
-            content: "Optional approval note or change request guidance...",
+            content: "Explain why this blocking finding is safe to override...",
           },
         },
         {
@@ -457,15 +762,23 @@ export function buildMaintainerApprovalCard(
               elements: [
                 {
                   tag: "button",
-                  element_id: "btn_approve",
-                  name: "btn_approve",
-                  type: "primary",
+                  element_id: "btn_confirm_override",
+                  name: "btn_confirm_override",
+                  type: "danger",
                   size: "small",
                   form_action_type: "submit",
-                  text: { tag: "plain_text", content: "Approve" },
+                  text: { tag: "plain_text", content: "Confirm Override & Approve" },
+                  confirm: {
+                    title: { tag: "plain_text", content: "Override Blocking Issue?" },
+                    text: {
+                      tag: "plain_text",
+                      content:
+                        "Confirm that you accept responsibility for overriding the flagged blocking issue.",
+                    },
+                  },
                   value: {
                     ...basePayload,
-                    action: APPROVAL_CARD_ACTIONS.APPROVE,
+                    action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE,
                   },
                 },
               ],
@@ -476,16 +789,24 @@ export function buildMaintainerApprovalCard(
               elements: [
                 {
                   tag: "button",
-                  element_id: "btn_request_changes",
-                  name: "btn_request_changes",
+                  element_id: "btn_cancel_override",
+                  name: "btn_cancel_override",
                   type: "default",
                   size: "small",
-                  form_action_type: "submit",
-                  text: { tag: "plain_text", content: "Request Changes" },
+                  text: { tag: "plain_text", content: "Cancel Override" },
                   value: {
                     ...basePayload,
-                    action: APPROVAL_CARD_ACTIONS.REQUEST_CHANGES,
+                    action: APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE,
                   },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: {
+                        ...basePayload,
+                        action: APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE,
+                      },
+                    },
+                  ],
                 },
               ],
             },
@@ -493,27 +814,211 @@ export function buildMaintainerApprovalCard(
         },
       ],
     };
-    elements.push(standardForm);
+    elements.push(overrideForm);
+  } else {
+    // Primary Maintainer approval action bar
+    const primaryActionColumns: Array<{
+      tag: "column";
+      width: "auto";
+      elements: CardKitV2Element[];
+    }> = [];
+
+    if (riskTier === "red") {
+      primaryActionColumns.push({
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            element_id: "btn_begin_override",
+            name: "btn_begin_override",
+            type: "danger",
+            size: "small",
+            text: { tag: "plain_text", content: "Override Blocking Issue..." },
+            value: {
+              ...basePayload,
+              action: APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE,
+            },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  ...basePayload,
+                  action: APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE,
+                },
+              },
+            ],
+          },
+        ],
+      });
+    } else {
+      primaryActionColumns.push({
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            element_id: "btn_approve",
+            name: "btn_approve",
+            type: "primary",
+            size: "small",
+            text: { tag: "plain_text", content: "Approve" },
+            value: {
+              ...basePayload,
+              action: APPROVAL_CARD_ACTIONS.APPROVE,
+            },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  ...basePayload,
+                  action: APPROVAL_CARD_ACTIONS.APPROVE,
+                },
+              },
+            ],
+          },
+        ],
+      });
+    }
+
+    if (safeDocUrl) {
+      primaryActionColumns.push({
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            element_id: "btn_open_rev_doc",
+            type: "default",
+            size: "small",
+            text: { tag: "plain_text", content: "Review Doc ↗" },
+            behaviors: [{ type: "open_url", default_url: safeDocUrl }],
+          },
+        ],
+      });
+    }
+
+    elements.push({
+      tag: "column_set",
+      element_id: "appr_primary_row",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: primaryActionColumns,
+    });
+
+    // Clean inline revision `form` directly below `[ Approve ]`
+    const feedbackForm: CardKitV2Form = {
+      tag: "form",
+      element_id: "appr_rev_form",
+      name: "appr_rev_form",
+      elements: [
+        {
+          tag: "input",
+          element_id: "in_rev_feedback",
+          name: "feedback",
+          width: "fill",
+          placeholder: {
+            tag: "plain_text",
+            content:
+              "Describe requested changes (optional if you commented in the Cloud Doc)...",
+          },
+        },
+        {
+          tag: "column_set",
+          element_id: "appr_rev_btns",
+          flex_mode: "none",
+          horizontal_spacing: "small",
+          columns: [
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  element_id: "btn_submit_chg",
+                  name: "btn_submit_chg",
+                  type: "default",
+                  size: "small",
+                  form_action_type: "submit",
+                  text: { tag: "plain_text", content: "Submit Changes" },
+                  value: {
+                    ...basePayload,
+                    action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
+                  },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: {
+                        ...basePayload,
+                        action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    elements.push(feedbackForm);
   }
 
+  return finalizeApprovalCard({
+    headerMeta,
+    phase,
+    revisionRound: params.revisionRound,
+    summary: `${headerMeta.title} (${params.taskSlug})`,
+    elements,
+  });
+}
+
+function finalizeApprovalCard(params: {
+  headerMeta: {
+    title: string;
+    subtitle: string;
+    template: CardHeaderTemplate;
+    statusTag: { label: string; color: CardKitV2TagColor };
+  };
+  phase: ApprovalPhase;
+  revisionRound: number;
+  summary: string;
+  elements: CardKitV2Element[];
+}): CardKitV2Card {
   const card: CardKitV2Card = {
     schema: "2.0",
     config: {
       width_mode: "fill",
+      update_multi: true,
       summary: {
-        content: `${headerMeta.title} (${params.taskSlug})`,
+        content: params.summary,
       },
     },
     header: {
       title: {
         tag: "plain_text",
-        content: headerMeta.title,
+        content: params.headerMeta.title,
       },
-      template: headerMeta.template,
+      subtitle: {
+        tag: "plain_text",
+        content: params.headerMeta.subtitle,
+      },
+      template: params.headerMeta.template,
+      ud_icon: {
+        token: params.phase === "plan" ? "doc_outlined" : "check-circle_outlined",
+      },
+      text_tag_list: [
+        buildTextTag(
+          params.phase === "plan" ? "Plan" : "Acceptance",
+          params.phase === "plan" ? "blue" : "indigo",
+        ),
+        buildTextTag(`R${params.revisionRound}`, "neutral"),
+        buildTextTag(params.headerMeta.statusTag.label, params.headerMeta.statusTag.color),
+      ],
     },
     body: {
       vertical_spacing: "small",
-      elements,
+      elements: params.elements,
     },
   };
 
@@ -534,20 +1039,50 @@ export interface DispatchedDmCardRecord {
   sequence: number;
 }
 
+export interface DispatchedThreadCardRecord {
+  cardId: string;
+  messageId?: string;
+  replyToMessageId: string;
+  phase: ApprovalPhase;
+  revisionRound: number;
+  sequence: number;
+}
+
 export interface ApprovalCardsSessionOptions {
   client: FeishuSdkClient;
   approvalSessionId: string;
   projectId: string;
   taskSlug: string;
-  gate: GateKind;
+  /** Canonical review phase (`"plan"` or `"acceptance"`). Derived from `gate` if omitted. */
+  phase?: ApprovalPhase;
+  /** Legacy gate kind (`"gate_1"` or `"gate_2"`). Derived from `phase` if omitted. */
+  gate?: GateKind;
   revisionRound: number;
-  riskTier: RiskTier;
-  verdictSummary: string;
-  reviewDocUrl: string;
-  l1DecisionHeadlines: string[];
+  riskTier?: RiskTier;
+  /** Structured TextFold Review JSON driving the in-thread Approval Card. */
+  reviewSubmission?: ReviewSubmission;
+  verdictSummary?: string;
+  reviewDocUrl?: string;
+  reviewDocToken?: string;
+  l1DecisionHeadlines?: string[];
   flaggedDecisions?: FlaggedDecisionItem[];
   blockingFindings?: string[];
   getMaintainers: () => MaintainerRecipient[] | Promise<MaintainerRecipient[]>;
+  /**
+   * Optional verifier allowing non-Maintainer group members to submit `[ Submit Changes ]`
+   * feedback on in-thread Approval Cards (defaults to allowing any operator with a non-empty `open_id`
+   * on `thread` mode, while strictly restricting `[ Approve ]` to verified `Maintainer`s).
+   */
+  isAuthorizedReviewer?: (openId: string) => boolean | Promise<boolean>;
+  /**
+   * Optional fetcher invoked on `[ Submit Changes ]` to bundle unresolved Cloud Doc inline comments.
+   */
+  fetchCloudDocComments?: (docToken: string) => Promise<BatchDocumentComment[]>;
+  /** Structured wake callback invoked when a verified Maintainer clicks `[ Approve ]`. */
+  onApproved?: (event: ApprovalVerifiedWakeEvent) => void | Promise<void>;
+  /** Structured wake callback invoked when `[ Submit Changes ]` is submitted. */
+  onRevisionRequested?: (event: RevisionRequestedWakeEvent) => void | Promise<void>;
+  /** Legacy resolution callback retained for backwards compatibility with existing callers. */
   onGateResolved?: (resolution: GateApprovalResolution) => void | Promise<void>;
   onCheckerStateChanged?: (params: {
     maintainerId: string;
@@ -559,67 +1094,188 @@ export interface ApprovalCardsSessionOptions {
 function readStringField(
   formValue: Record<string, unknown> | undefined,
   actionValue: Record<string, unknown> | undefined,
-  key: string,
+  keys: readonly string[],
 ): string {
-  const fromForm = formValue?.[key];
-  if (typeof fromForm === "string") {
-    return fromForm.trim();
-  }
-  const fromAction = actionValue?.[key];
-  if (typeof fromAction === "string") {
-    return fromAction.trim();
+  for (const key of keys) {
+    const fromForm = formValue?.[key];
+    if (typeof fromForm === "string" && fromForm.trim()) {
+      return fromForm.trim();
+    }
+    const fromAction = actionValue?.[key];
+    if (typeof fromAction === "string" && fromAction.trim()) {
+      return fromAction.trim();
+    }
   }
   return "";
 }
 
 /**
- * Multi-Maintainer DM approval session controller enforcing:
- * - Strict verified `Maintainer` operator ID validation on every callback
- * - `🟡` anti-rubber-stamp gate lock until EVERY flagged `checker` item is ticked
- * - `🔴` primary rejection + two-step override confirmation with mandatory non-empty override reason
- * - Atomic sibling `Maintainer` DM card lock (`"Handled by <Name>: <Approved|Rejected>"`).
+ * Stateful controller for **In-Thread Linear-Grade TextFold Approval Cards**
+ * (plus backwards-compatible legacy DM fan-out support until Phase 4 completes migration):
+ * - Posts separate card instances in-thread (`reply_in_thread: true`) for `phase: "plan" | "acceptance"`
+ * - Built-in `[ Points ] [ Brief ] [ Full ]` TextFold zoom preserving ticked `🟡` `checker` state
+ * - Deterministic `Maintainer`-only `[ Approve ]` (`operator.open_id`) blocking unticked `🟡` items
+ *   and requiring secondary confirmation for `🔴` blocking findings
+ * - Clean inline feedback `form` + `[ Submit Changes ]` bundling unresolved Cloud Doc inline comments
+ * - `supersedeApprovalCard(nextRound)` locking stale unapproved cards in-place to `Superseded by Round <N>`.
  */
 export class ApprovalCardsController {
   private readonly client: FeishuSdkClient;
   private readonly options: ApprovalCardsSessionOptions;
+  private readonly phase: ApprovalPhase;
+  private readonly gate: GateKind;
+  private readonly riskTier: RiskTier;
   private readonly nowIso: () => string;
 
+  private threadCardRecord: DispatchedThreadCardRecord | null = null;
   private readonly dmRecords = new Map<string, DispatchedDmCardRecord>();
   private readonly extraDmRecords = new Map<string, DispatchedDmCardRecord[]>();
   private readonly checkedByMaintainer = new Map<string, Set<string>>();
+  private readonly threadCheckedSet = new Set<string>();
   private readonly overrideStepByMaintainer = new Set<string>();
+  private threadOverrideStep = false;
+  private zoomLevel: ApprovalCardZoomLevel = "brief";
+  private supersededByRound?: number;
   private resolution: GateApprovalResolution | null = null;
 
   constructor(options: ApprovalCardsSessionOptions) {
     this.client = options.client;
     this.options = options;
+    const resolved = resolvePhaseAndGate(options);
+    this.phase = resolved.phase;
+    this.gate = resolved.gate;
+    this.riskTier = deriveRiskTier(options);
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
 
-    if (options.riskTier === "yellow" && (!options.flaggedDecisions || options.flaggedDecisions.length === 0)) {
+    const yellowItems = resolveYellowCheckerItems(options);
+    if (this.riskTier === "yellow" && yellowItems.length === 0) {
       throw new Error(
-        "Yellow risk-tier approval sessions must provide at least one flaggedDecisions item",
+        "Yellow risk-tier approval sessions must provide at least one flaggedDecisions or yellow ReviewSubmission item",
       );
     }
+  }
+
+  getPhase(): ApprovalPhase {
+    return this.phase;
+  }
+
+  getGate(): GateKind {
+    return this.gate;
+  }
+
+  getZoomLevel(): ApprovalCardZoomLevel {
+    return this.zoomLevel;
   }
 
   getResolution(): GateApprovalResolution | null {
     return this.resolution;
   }
 
+  getSupersededByRound(): number | undefined {
+    return this.supersededByRound;
+  }
+
   isLocked(): boolean {
-    return this.resolution !== null;
+    return this.resolution !== null || this.supersededByRound !== undefined;
+  }
+
+  getThreadCard(): DispatchedThreadCardRecord | null {
+    return this.threadCardRecord;
   }
 
   getDispatchedCards(): ReadonlyMap<string, DispatchedDmCardRecord> {
     return this.dmRecords;
   }
 
-  getCheckedDecisions(maintainerId: string): string[] {
+  getCheckedDecisions(maintainerId?: string): string[] {
+    if (this.threadCardRecord) {
+      return [...this.threadCheckedSet];
+    }
+    if (!maintainerId) {
+      return [...this.threadCheckedSet];
+    }
     return [...(this.checkedByMaintainer.get(maintainerId.trim()) ?? [])];
   }
 
   /**
-   * Create and send 1 dedicated DM approval card to each Project `Maintainer`.
+   * Post this Approval Card directly inside the active project group Thread (`reply_in_thread: true`),
+   * creating a dedicated timeline message instance for `phase: "plan" | "acceptance"`.
+   */
+  async postToThread(replyToMessageId: string): Promise<DispatchedThreadCardRecord> {
+    const anchor = replyToMessageId.trim();
+    if (!anchor) {
+      throw new Error("ApprovalCardsController.postToThread requires a non-empty replyToMessageId");
+    }
+
+    const card = this.buildThreadCard();
+    const createRes = await this.client.cardkit.v1.card.create({
+      data: {
+        type: "card_json",
+        data: JSON.stringify(card),
+      },
+    });
+    if (createRes.code !== undefined && createRes.code !== 0) {
+      throw new Error(
+        `Failed to create in-thread approval card: ${createRes.msg ?? String(createRes.code)}`,
+      );
+    }
+    const cardId = createRes.data?.card_id?.trim();
+    if (!cardId) {
+      throw new Error("CardKit did not return card_id for in-thread approval card");
+    }
+
+    const replyRes = (await this.client.im.message.reply({
+      path: { message_id: anchor },
+      data: {
+        msg_type: "interactive",
+        reply_in_thread: true,
+        content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
+      },
+    })) as {
+      code?: number;
+      msg?: string;
+      data?: { message_id?: string };
+    };
+    if (replyRes.code !== undefined && replyRes.code !== 0) {
+      throw new Error(
+        `Failed to post in-thread approval card: ${replyRes.msg ?? String(replyRes.code)}`,
+      );
+    }
+
+    const record: DispatchedThreadCardRecord = {
+      cardId,
+      ...(replyRes.data?.message_id ? { messageId: replyRes.data.message_id } : {}),
+      replyToMessageId: anchor,
+      phase: this.phase,
+      revisionRound: this.options.revisionRound,
+      sequence: 1,
+    };
+    this.threadCardRecord = record;
+    return record;
+  }
+
+  /**
+   * Lock an unapproved stale Approval Card in-place as `Superseded by Round <nextRound>`
+   * with all interactive buttons disabled so stale cards can never be clicked accidentally.
+   */
+  async supersedeApprovalCard(nextRound: number): Promise<CardKitV2Card | null> {
+    if (this.resolution || this.supersededByRound !== undefined) {
+      return null;
+    }
+    this.supersededByRound = nextRound;
+    if (this.threadCardRecord) {
+      return this.updateThreadCardInPlace();
+    }
+    let lastCard: CardKitV2Card | null = null;
+    for (const maintainerId of this.dmRecords.keys()) {
+      lastCard = await this.updateSingleMaintainerCard(maintainerId);
+    }
+    return lastCard ?? this.buildThreadCard();
+  }
+
+  /**
+   * Legacy helper: Create and send 1 dedicated DM approval card to each Project `Maintainer`.
+   * Retained for backwards compatibility until Phase 4 switches all callers to `postToThread`.
    */
   async dispatchToMaintainers(): Promise<DispatchedDmCardRecord[]> {
     const maintainers = await this.options.getMaintainers();
@@ -683,7 +1339,8 @@ export class ApprovalCardsController {
   }
 
   /**
-   * Handle an incoming CardKit 2.0 callback (`checker` toggle, `Approve`, `Request Changes`, `Reject`, or `Override`).
+   * Handle an incoming CardKit 2.0 callback (`SET_ZOOM`, `TOGGLE_CHECKER`, `APPROVE`,
+   * `SUBMIT_CHANGES`, `BEGIN_OVERRIDE`, `CANCEL_OVERRIDE`, `CONFIRM_OVERRIDE`, plus legacy aliases).
    */
   async handleCardAction(
     event: FeishuCardActionTriggerEvent,
@@ -698,42 +1355,156 @@ export class ApprovalCardsController {
       };
     }
 
+    const actionValue = event.action?.value ?? {};
+    const formValue = event.action?.form_value;
+    const actionKind = typeof actionValue.action === "string" ? actionValue.action : "";
+    const isThreadMode = this.threadCardRecord !== null;
+
+    // Superseded card lock
+    if (this.supersededByRound !== undefined) {
+      return {
+        toast: {
+          type: "info",
+          content: `Superseded by Round ${this.supersededByRound}. Please use the latest approval card.`,
+        },
+        card: {
+          type: "raw",
+          data: isThreadMode
+            ? this.buildThreadCard()
+            : this.buildCardForMaintainer(operatorId),
+        },
+      };
+    }
+
+    // Already resolved card lock
+    if (this.resolution) {
+      const lockedMessage =
+        this.resolution.deliverySurface === "thread_card"
+          ? this.resolution.decision === "Approved"
+            ? `Already approved by ${this.resolution.handledByName}.`
+            : `Changes already requested by ${this.resolution.handledByName}.`
+          : `Already handled by ${this.resolution.handledByName}: ${this.resolution.decision}.`;
+      return {
+        toast: {
+          type: "info",
+          content: lockedMessage,
+        },
+        card: {
+          type: "raw",
+          data: isThreadMode
+            ? this.buildThreadCard()
+            : this.buildCardForMaintainer(operatorId),
+        },
+      };
+    }
+
+    // 1. Built-in TextFold zoom (`[ Points ] [ Brief ] [ Full ]`): allowed for ANY thread viewer!
+    if (actionKind === APPROVAL_CARD_ACTIONS.SET_ZOOM) {
+      const nextZoom = normalizeZoomLevel(actionValue.zoomLevel);
+      this.zoomLevel = nextZoom;
+      const updatedCard = isThreadMode
+        ? await this.updateThreadCardInPlace()
+        : this.buildCardForMaintainer(operatorId);
+      return {
+        card: {
+          type: "raw",
+          data: updatedCard,
+        },
+      };
+    }
+
     const maintainers = await this.options.getMaintainers();
     const matchedMaintainer = maintainers.find((m) => m.openId.trim() === operatorId);
+    const operatorDisplayName =
+      matchedMaintainer?.name.trim() || event.operator?.name?.trim() || operatorId;
+
+    // 2. Inline `[ Submit Changes ]` (allowed for Maintainers & authorized thread reviewers)
+    if (
+      actionKind === APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES ||
+      actionKind === APPROVAL_CARD_ACTIONS.REQUEST_CHANGES ||
+      actionKind === APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON
+    ) {
+      if (!matchedMaintainer) {
+        if (!isThreadMode) {
+          return {
+            toast: {
+              type: "error",
+              content:
+                "Permission denied: Only verified Project Maintainers may act on Gate approvals.",
+            },
+          };
+        }
+        if (this.options.isAuthorizedReviewer) {
+          const allowed = await this.options.isAuthorizedReviewer(operatorId);
+          if (!allowed) {
+            return {
+              toast: {
+                type: "error",
+                content: "Permission denied: You are not authorized to submit review changes.",
+              },
+            };
+          }
+        }
+      }
+
+      const feedback = readStringField(formValue, actionValue, ["feedback", "remark"]);
+      let cloudDocComments: BatchDocumentComment[] = [];
+      if (this.options.fetchCloudDocComments && this.options.reviewDocToken?.trim()) {
+        try {
+          cloudDocComments = await this.options.fetchCloudDocComments(
+            this.options.reviewDocToken.trim(),
+          );
+        } catch {
+          // Best-effort comment fetch; still deliver card feedback to Orchestrator.
+          cloudDocComments = [];
+        }
+      }
+
+      const lockedCard = await this.commitResolution({
+        decision: "Rejected",
+        handledById: operatorId,
+        handledByName: operatorDisplayName,
+        ...(feedback ? { remark: feedback } : {}),
+        cloudDocComments,
+        source: isThreadMode ? "thread_card" : "dm_card",
+      });
+
+      return {
+        toast: {
+          type: "info",
+          content:
+            cloudDocComments.length > 0
+              ? `Submitted changes with ${cloudDocComments.length} Cloud Doc comment${cloudDocComments.length === 1 ? "" : "s"}.`
+              : "Changes requested. Waking Orchestrator to revise...",
+        },
+        card: {
+          type: "raw",
+          data: lockedCard,
+        },
+      };
+    }
+
+    // 3. All remaining actions (`TOGGLE_CHECKER`, `APPROVE`, `BEGIN_OVERRIDE`, `CANCEL_OVERRIDE`, `CONFIRM_OVERRIDE`)
+    //    strictly require a verified Project `Maintainer`!
     if (!matchedMaintainer) {
       return {
         toast: {
           type: "error",
-          content: "Permission denied: Only verified Project Maintainers may act on Gate approvals.",
+          content:
+            "Permission denied: Only verified Project Maintainers may approve or confirm items.",
         },
       };
     }
 
-    if (this.resolution) {
-      return {
-        toast: {
-          type: "info",
-          content: `Already handled by ${this.resolution.handledByName}: ${this.resolution.decision}.`,
-        },
-        card: {
-          type: "raw",
-          data: this.buildCardForMaintainer(operatorId),
-        },
-      };
-    }
-
-    const actionValue = event.action?.value ?? {};
-    const formValue = event.action?.form_value;
-    const actionKind = typeof actionValue.action === "string" ? actionValue.action : "";
-    const maintainerName =
-      matchedMaintainer.name.trim() || event.operator?.name?.trim() || operatorId;
+    const yellowItems = resolveYellowCheckerItems(this.options);
+    const checkedSet = isThreadMode
+      ? this.threadCheckedSet
+      : this.getOrCreateCheckedSet(operatorId);
 
     // Sync any boolean checker states included in `form_value`.
-    const checkedSet = this.getOrCreateCheckedSet(operatorId);
     if (formValue) {
-      const flagged = this.options.flaggedDecisions ?? [];
-      for (let idx = 0; idx < flagged.length; idx += 1) {
-        const item = flagged[idx]!;
+      for (let idx = 0; idx < yellowItems.length; idx += 1) {
+        const item = yellowItems[idx]!;
         const elementId = buildCheckerElementId(idx, item.id);
         const formVal = formValue[elementId] ?? formValue[`checker_${item.id}`];
         if (typeof formVal === "boolean") {
@@ -749,7 +1520,7 @@ export class ApprovalCardsController {
     if (actionKind === APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER) {
       const decisionId =
         typeof actionValue.decisionId === "string" ? actionValue.decisionId.trim() : "";
-      const validDecision = (this.options.flaggedDecisions ?? []).some((d) => d.id === decisionId);
+      const validDecision = yellowItems.some((d) => d.id === decisionId);
       if (!validDecision) {
         return {
           toast: {
@@ -778,7 +1549,9 @@ export class ApprovalCardsController {
         });
       }
 
-      const updatedCard = await this.updateSingleMaintainerCard(operatorId);
+      const updatedCard = isThreadMode
+        ? await this.updateThreadCardInPlace()
+        : await this.updateSingleMaintainerCard(operatorId);
       return {
         card: {
           type: "raw",
@@ -788,7 +1561,7 @@ export class ApprovalCardsController {
     }
 
     if (actionKind === APPROVAL_CARD_ACTIONS.APPROVE) {
-      if (this.options.riskTier === "red") {
+      if (this.riskTier === "red") {
         return {
           toast: {
             type: "error",
@@ -798,9 +1571,8 @@ export class ApprovalCardsController {
         };
       }
 
-      if (this.options.riskTier === "yellow") {
-        const requiredItems = this.options.flaggedDecisions ?? [];
-        const unconfirmed = requiredItems.filter((item) => !checkedSet.has(item.id));
+      if (yellowItems.length > 0) {
+        const unconfirmed = yellowItems.filter((item) => !checkedSet.has(item.id));
         if (unconfirmed.length > 0) {
           const missingLabels = unconfirmed.map((u) => `"${u.label}"`).join(", ");
           return {
@@ -812,45 +1584,20 @@ export class ApprovalCardsController {
         }
       }
 
-      const remark = readStringField(formValue, actionValue, "remark");
+      const remark = readStringField(formValue, actionValue, ["remark", "feedback"]);
       const lockedCard = await this.commitResolution({
         decision: "Approved",
         handledById: operatorId,
-        handledByName: maintainerName,
+        handledByName: operatorDisplayName,
         ...(remark ? { remark } : {}),
-        ...(this.options.riskTier === "yellow" ? { checkedDecisionIds: [...checkedSet] } : {}),
-        source: "dm_card",
+        ...(yellowItems.length > 0 ? { checkedDecisionIds: [...checkedSet] } : {}),
+        source: isThreadMode ? "thread_card" : "dm_card",
       });
 
       return {
         toast: {
           type: "success",
-          content: `${gateLabel(this.options.gate)} approved.`,
-        },
-        card: {
-          type: "raw",
-          data: lockedCard,
-        },
-      };
-    }
-
-    if (
-      actionKind === APPROVAL_CARD_ACTIONS.REQUEST_CHANGES ||
-      actionKind === APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON
-    ) {
-      const remark = readStringField(formValue, actionValue, "remark");
-      const lockedCard = await this.commitResolution({
-        decision: "Rejected",
-        handledById: operatorId,
-        handledByName: maintainerName,
-        ...(remark ? { remark } : {}),
-        source: "dm_card",
-      });
-
-      return {
-        toast: {
-          type: "info",
-          content: "Change request recorded. Processing inline Cloud Doc comments...",
+          content: `${phaseDisplayTitle(this.phase)} approved.`,
         },
         card: {
           type: "raw",
@@ -860,13 +1607,19 @@ export class ApprovalCardsController {
     }
 
     if (actionKind === APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE) {
-      if (this.options.riskTier !== "red") {
+      if (this.riskTier !== "red") {
         return {
           toast: { type: "info", content: "Override applies only to Blocking Issues." },
         };
       }
-      this.overrideStepByMaintainer.add(operatorId);
-      const updatedCard = await this.updateSingleMaintainerCard(operatorId);
+      if (isThreadMode) {
+        this.threadOverrideStep = true;
+      } else {
+        this.overrideStepByMaintainer.add(operatorId);
+      }
+      const updatedCard = isThreadMode
+        ? await this.updateThreadCardInPlace()
+        : await this.updateSingleMaintainerCard(operatorId);
       return {
         toast: {
           type: "warning",
@@ -880,8 +1633,14 @@ export class ApprovalCardsController {
     }
 
     if (actionKind === APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE) {
-      this.overrideStepByMaintainer.delete(operatorId);
-      const updatedCard = await this.updateSingleMaintainerCard(operatorId);
+      if (isThreadMode) {
+        this.threadOverrideStep = false;
+      } else {
+        this.overrideStepByMaintainer.delete(operatorId);
+      }
+      const updatedCard = isThreadMode
+        ? await this.updateThreadCardInPlace()
+        : await this.updateSingleMaintainerCard(operatorId);
       return {
         card: {
           type: "raw",
@@ -891,7 +1650,10 @@ export class ApprovalCardsController {
     }
 
     if (actionKind === APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE) {
-      if (this.options.riskTier !== "red" || !this.overrideStepByMaintainer.has(operatorId)) {
+      const inOverrideStep = isThreadMode
+        ? this.threadOverrideStep
+        : this.overrideStepByMaintainer.has(operatorId);
+      if (this.riskTier !== "red" || !inOverrideStep) {
         return {
           toast: {
             type: "error",
@@ -900,7 +1662,7 @@ export class ApprovalCardsController {
         };
       }
       const overrideReason =
-        readStringField(formValue, actionValue, "override_reason") ||
+        readStringField(formValue, actionValue, ["override_reason"]) ||
         (typeof event.action?.input_value === "string" ? event.action.input_value.trim() : "");
       if (!overrideReason) {
         return {
@@ -915,10 +1677,11 @@ export class ApprovalCardsController {
       const lockedCard = await this.commitResolution({
         decision: "Approved",
         handledById: operatorId,
-        handledByName: maintainerName,
+        handledByName: operatorDisplayName,
         remark: overrideReason,
+        ...(yellowItems.length > 0 ? { checkedDecisionIds: [...checkedSet] } : {}),
         isRedOverride: true,
-        source: "dm_card",
+        source: isThreadMode ? "thread_card" : "dm_card",
       });
 
       return {
@@ -942,8 +1705,7 @@ export class ApprovalCardsController {
   }
 
   /**
-   * Dispatch or re-send this approval session's DM card to one verified `Maintainer`
-   * (for example when triggered from the Project Changes Dashboard Card's `[ Send Approval Card ]`).
+   * Legacy helper: Dispatch or re-send this approval session's DM card to one verified `Maintainer`.
    */
   async dispatchToMaintainer(maintainer: MaintainerRecipient): Promise<DispatchedDmCardRecord> {
     const cleanId = maintainer.openId.trim();
@@ -1008,23 +1770,85 @@ export class ApprovalCardsController {
     return set;
   }
 
+  private buildThreadCard(): CardKitV2Card {
+    return buildMaintainerApprovalCard({
+      approvalSessionId: this.options.approvalSessionId,
+      projectId: this.options.projectId,
+      taskSlug: this.options.taskSlug,
+      phase: this.phase,
+      gate: this.gate,
+      revisionRound: this.options.revisionRound,
+      riskTier: this.riskTier,
+      ...(this.options.reviewSubmission ? { reviewSubmission: this.options.reviewSubmission } : {}),
+      zoomLevel: this.zoomLevel,
+      ...(this.options.verdictSummary ? { verdictSummary: this.options.verdictSummary } : {}),
+      ...(this.options.reviewDocUrl ? { reviewDocUrl: this.options.reviewDocUrl } : {}),
+      ...(this.options.l1DecisionHeadlines
+        ? { l1DecisionHeadlines: this.options.l1DecisionHeadlines }
+        : {}),
+      ...(this.options.flaggedDecisions ? { flaggedDecisions: this.options.flaggedDecisions } : {}),
+      ...(this.options.blockingFindings ? { blockingFindings: this.options.blockingFindings } : {}),
+      checkedDecisionIds: this.threadCheckedSet,
+      overrideConfirmStep: this.threadOverrideStep,
+      ...(this.supersededByRound !== undefined
+        ? { supersededByRound: this.supersededByRound }
+        : {}),
+      ...(this.resolution ? { resolution: this.resolution } : {}),
+      deliveryMode: "thread",
+    });
+  }
+
   private buildCardForMaintainer(maintainerId: string): CardKitV2Card {
     return buildMaintainerApprovalCard({
       approvalSessionId: this.options.approvalSessionId,
       projectId: this.options.projectId,
       taskSlug: this.options.taskSlug,
-      gate: this.options.gate,
+      phase: this.phase,
+      gate: this.gate,
       revisionRound: this.options.revisionRound,
-      riskTier: this.options.riskTier,
-      verdictSummary: this.options.verdictSummary,
-      reviewDocUrl: this.options.reviewDocUrl,
-      l1DecisionHeadlines: this.options.l1DecisionHeadlines,
-      flaggedDecisions: this.options.flaggedDecisions,
-      blockingFindings: this.options.blockingFindings,
+      riskTier: this.riskTier,
+      ...(this.options.reviewSubmission ? { reviewSubmission: this.options.reviewSubmission } : {}),
+      zoomLevel: this.zoomLevel,
+      ...(this.options.verdictSummary ? { verdictSummary: this.options.verdictSummary } : {}),
+      ...(this.options.reviewDocUrl ? { reviewDocUrl: this.options.reviewDocUrl } : {}),
+      ...(this.options.l1DecisionHeadlines
+        ? { l1DecisionHeadlines: this.options.l1DecisionHeadlines }
+        : {}),
+      ...(this.options.flaggedDecisions ? { flaggedDecisions: this.options.flaggedDecisions } : {}),
+      ...(this.options.blockingFindings ? { blockingFindings: this.options.blockingFindings } : {}),
       checkedDecisionIds: this.checkedByMaintainer.get(maintainerId),
       overrideConfirmStep: this.overrideStepByMaintainer.has(maintainerId),
+      ...(this.supersededByRound !== undefined
+        ? { supersededByRound: this.supersededByRound }
+        : {}),
       ...(this.resolution ? { resolution: this.resolution } : {}),
+      deliveryMode: "dm",
     });
+  }
+
+  private async updateThreadCardInPlace(): Promise<CardKitV2Card> {
+    const card = this.buildThreadCard();
+    if (!this.threadCardRecord) {
+      return card;
+    }
+    this.threadCardRecord.sequence += 1;
+    const res = await this.client.cardkit.v1.card.update({
+      path: { card_id: this.threadCardRecord.cardId },
+      data: {
+        card: {
+          type: "card_json",
+          data: JSON.stringify(card),
+        },
+        sequence: this.threadCardRecord.sequence,
+        uuid: `appr_${this.threadCardRecord.cardId}_${this.threadCardRecord.sequence}`,
+      },
+    });
+    if (res.code !== undefined && res.code !== 0) {
+      throw new Error(
+        `Failed to update in-thread approval card "${this.threadCardRecord.cardId}": ${res.msg ?? String(res.code)}`,
+      );
+    }
+    return card;
   }
 
   private async updateSingleMaintainerCard(maintainerId: string): Promise<CardKitV2Card> {
@@ -1066,11 +1890,14 @@ export class ApprovalCardsController {
     handledByName: string;
     remark?: string;
     checkedDecisionIds?: string[];
+    cloudDocComments?: BatchDocumentComment[];
     isRedOverride?: boolean;
-    source: "dm_card";
+    source: "thread_card" | "dm_card";
   }): Promise<CardKitV2Card> {
+    const resolvedAt = this.nowIso();
     this.resolution = {
-      gate: this.options.gate,
+      gate: this.gate,
+      phase: this.phase,
       projectId: this.options.projectId,
       taskSlug: this.options.taskSlug,
       revisionRound: this.options.revisionRound,
@@ -1079,24 +1906,64 @@ export class ApprovalCardsController {
       handledByName: params.handledByName,
       ...(params.remark ? { remark: params.remark } : {}),
       ...(params.checkedDecisionIds ? { checkedDecisionIds: params.checkedDecisionIds } : {}),
+      ...(params.cloudDocComments ? { cloudDocComments: params.cloudDocComments } : {}),
       ...(params.isRedOverride ? { isRedOverride: true } : {}),
-      source: params.source,
-      resolvedAt: this.nowIso(),
+      source: "dm_card",
+      deliverySurface: params.source,
+      resolvedAt,
     };
 
-    // Update ALL sibling Maintainer DM cards in-place immediately to `"Handled by <Name>: <Approved|Rejected>"`.
     let actingCard: CardKitV2Card | undefined;
-    for (const maintainerId of this.dmRecords.keys()) {
-      const updated = await this.updateSingleMaintainerCard(maintainerId);
-      if (maintainerId === params.handledById) {
-        actingCard = updated;
+    if (this.threadCardRecord) {
+      actingCard = await this.updateThreadCardInPlace();
+    } else {
+      for (const maintainerId of this.dmRecords.keys()) {
+        const updated = await this.updateSingleMaintainerCard(maintainerId);
+        if (maintainerId === params.handledById) {
+          actingCard = updated;
+        }
       }
+    }
+
+    if (params.decision === "Approved" && this.options.onApproved) {
+      await this.options.onApproved({
+        kind: "approval_verified",
+        phase: this.phase,
+        workflow: this.options.taskSlug,
+        projectId: this.options.projectId,
+        revisionRound: this.options.revisionRound,
+        approvedBy: params.handledById,
+        approvedByName: params.handledByName,
+        checkedItems: params.checkedDecisionIds ?? [],
+        ...(params.remark ? { remark: params.remark } : {}),
+        ...(params.isRedOverride ? { isRedOverride: true } : {}),
+        resolvedAt,
+      });
+    } else if (params.decision === "Rejected" && this.options.onRevisionRequested) {
+      await this.options.onRevisionRequested({
+        kind: "revision_requested",
+        phase: this.phase,
+        workflow: this.options.taskSlug,
+        projectId: this.options.projectId,
+        revisionRound: this.options.revisionRound,
+        requestedBy: params.handledById,
+        requestedByName: params.handledByName,
+        ...(params.remark ? { cardFeedback: params.remark } : {}),
+        cloudDocComments: params.cloudDocComments ?? [],
+        ...(this.options.reviewDocToken ? { reviewDocToken: this.options.reviewDocToken } : {}),
+        resolvedAt,
+      });
     }
 
     if (this.options.onGateResolved) {
       await this.options.onGateResolved(this.resolution);
     }
 
-    return actingCard ?? this.buildCardForMaintainer(params.handledById);
+    return (
+      actingCard ??
+      (this.threadCardRecord
+        ? this.buildThreadCard()
+        : this.buildCardForMaintainer(params.handledById))
+    );
   }
 }

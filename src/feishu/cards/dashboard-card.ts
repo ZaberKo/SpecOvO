@@ -9,10 +9,17 @@ import type {
 } from "../../storage/schemas.js";
 import type { SpecovoStore } from "../../storage/store.js";
 import {
+  ProjectBoardDocSynchronizer,
+  type ProjectConfigWithBoardMeta,
+  type WorkflowStateWithBranchMeta,
+} from "../docs/project-board-doc.js";
+import {
   resolveFeishuWebOrigin,
   type CardKitV2Button,
   type CardKitV2Card,
   type CardKitV2Element,
+  type CardKitV2NonFormElement,
+  type CardKitV2TagColor,
   type FeishuCardActionResponse,
   type FeishuCardActionTriggerEvent,
   type FeishuSdkClient,
@@ -20,6 +27,8 @@ import {
 } from "../types.js";
 import {
   assertValidCardV2Schema,
+  buildLinearContainer,
+  buildTextTag,
   escapeCardMarkdownText,
   sanitizeCardUrl,
 } from "./schema-guard.js";
@@ -29,6 +38,7 @@ export const DASHBOARD_CARD_ACTIONS = {
   SET_PAGE: "dash.page",
   REFRESH: "dash.refresh",
   OPEN_CONFIG: "dash.open_config",
+  /** @deprecated Legacy DM approval dispatch action retained for backwards compatibility only. */
   SEND_APPROVAL: "dash.send_approval",
   BEGIN_ABANDON: "dash.begin_abandon",
   CONFIRM_ABANDON: "dash.confirm_abandon",
@@ -61,43 +71,45 @@ function isDashboardTab(value: unknown): value is DashboardTab {
   return value === "active" || value === "approval" || value === "history";
 }
 
-function stageLabel(stage: WorkflowStage): string {
+function stageBadge(stage: WorkflowStage): { label: string; color: CardKitV2TagColor } {
   switch (stage) {
     case "initializing":
-      return "Initializing";
+      return { label: "Init", color: "neutral" };
     case "intake":
-      return "Spec Intake";
+      return { label: "Spec Intake", color: "blue" };
     case "plan_review":
-      return "Gate-1 Review";
+      return { label: "Plan Review", color: "yellow" };
     case "coding":
-      return "Coding";
+      return { label: "Coding", color: "blue" };
     case "verifying":
-      return "Verifying";
+      return { label: "Verifying", color: "indigo" };
     case "outcome_review":
-      return "Gate-2 Review";
+      return { label: "Acceptance", color: "orange" };
     case "merging":
-      return "Merging";
+      return { label: "Merging", color: "turquoise" };
     case "merged":
-      return "Merged";
+      return { label: "Merged", color: "green" };
     case "abandoned":
-      return "Abandoned";
+      return { label: "Abandoned", color: "neutral" };
     case "reverted":
-      return "Reverted";
+      return { label: "Reverted", color: "neutral" };
     case "blocked":
-      return "Blocked";
+      return { label: "Blocked", color: "red" };
   }
 }
 
-function riskIcon(riskTier: WorkflowState["riskTier"]): string {
+function riskBadge(
+  riskTier: WorkflowState["riskTier"],
+): { label: string; color: CardKitV2TagColor } | undefined {
   switch (riskTier) {
     case "green":
-      return "🟢";
+      return { label: "Routine", color: "green" };
     case "yellow":
-      return "🟡";
+      return { label: "Confirm", color: "yellow" };
     case "red":
-      return "🔴";
+      return { label: "Blocking", color: "red" };
     default:
-      return "";
+      return undefined;
   }
 }
 
@@ -146,12 +158,22 @@ function resolveReviewDocUrl(task: WorkflowState, webOrigin: string): string | u
   return sanitizeCardUrl(`${webOrigin}/docx/${token.trim()}`);
 }
 
+function resolveBranchSummary(task: WorkflowStateWithBranchMeta): string {
+  const branch = task.branch?.trim() || task.codeBranch?.trim() || `specovo/${task.slug}`;
+  const base =
+    task.baseRef?.trim() ||
+    task.codeBaseRef?.trim() ||
+    task.targetBranch?.trim() ||
+    task.codeTargetBranch?.trim();
+  return base ? `\`${escapeCardMarkdownText(branch)}\` ← \`${escapeCardMarkdownText(base)}\`` : `\`${escapeCardMarkdownText(branch)}\``;
+}
+
 export function filterChangesByDashboardTab(
   tasks: readonly WorkflowState[],
   tab: DashboardTab,
 ): WorkflowState[] {
-  const sorted = [...tasks].sort((a, b) =>
-    b.updatedAt.localeCompare(a.updatedAt) || a.slug.localeCompare(b.slug),
+  const sorted = [...tasks].sort(
+    (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.slug.localeCompare(b.slug),
   );
   if (tab === "approval") {
     return sorted.filter((t) => APPROVAL_STAGES.has(t.stage));
@@ -163,25 +185,28 @@ export function filterChangesByDashboardTab(
 }
 
 export interface BuildProjectDashboardCardParams {
-  readonly project: ProjectConfig;
-  readonly tasks: readonly WorkflowState[];
+  readonly project: ProjectConfigWithBoardMeta;
+  readonly tasks: readonly WorkflowStateWithBranchMeta[];
   readonly tab: DashboardTab;
   readonly page: number;
   readonly webOrigin: string;
   readonly botName?: string;
+  /** Optional direct URL to the project's full-screen Project Board Cloud Doc. */
+  readonly boardDocUrl?: string;
   readonly pendingConfirm?: DashboardPendingConfirm;
 }
 
 /**
- * Builds a polished CardKit JSON 2.0 (`"schema": "2.0"`) **Project Changes Dashboard Card**
- * replacing Feishu Bitable `Changes Flow Table`:
+ * Builds a Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`) **Project Workflows Dashboard Card**:
  * - Filter tabs (`Active`, `Awaiting Approval`, `History`) with live counts
- * - 5-item pagination
- * - Crisp per-change cards with stage badge, risk tier, requester, active thread overrides,
- *   native Review Cloud Doc link, `Maintainer`-only `[ Send Approval Card ]`, confirmed `[ Abandon ]`,
- *   and `Maintainer`-only 2-step confirmed paired `git revert` (`[ Revert ]` -> `[ Confirm Revert ]`)
- * - `[ Project Config ]` shortcut button
- * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20` chars).
+ * - Header/toolbar `[ Full Screen ↗ ]` button opening the live-synced Project Board Cloud Doc
+ *   directly in Feishu alongside `[ Project Config ]` (opening in sub-thread) and `[ Refresh ]`
+ * - Each workflow rendered inside its own rounded bordered `interactive_container` (`8px` radius)
+ *   with left title/slug, right-aligned low-saturation `text_tag` stage & risk pills, compact
+ *   `notation` branch/base/requester/override metadata, Review Doc link, 2-step `[ Abandon ]`,
+ *   and `Maintainer`-only 2-step single-repo `[ Revert ]`
+ * - Obsolete DM `[ Send Approval Card ]` button removed (Approval Cards now live directly in-thread)
+ * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, `<= 200` tagged nodes).
  */
 export function buildProjectDashboardCard(
   params: BuildProjectDashboardCardParams,
@@ -189,6 +214,13 @@ export function buildProjectDashboardCard(
   const { project, tasks, tab, webOrigin, pendingConfirm } = params;
   const projectLabel = project.name;
   const botMention = params.botName?.trim() ? `@${params.botName.trim()}` : "@<bot-name>";
+
+  const resolvedBoardDocUrl = sanitizeCardUrl(
+    params.boardDocUrl ??
+      (project.boardDocToken?.trim()
+        ? `${webOrigin.replace(/\/+$/, "")}/docx/${encodeURIComponent(project.boardDocToken.trim())}`
+        : undefined),
+  );
 
   const activeTasks = filterChangesByDashboardTab(tasks, "active");
   const approvalTasks = filterChangesByDashboardTab(tasks, "approval");
@@ -199,7 +231,10 @@ export function buildProjectDashboardCard(
   const totalPages = Math.max(1, Math.ceil(currentList.length / DASHBOARD_PAGE_SIZE));
   const safePage = Math.min(Math.max(1, Math.floor(params.page)), totalPages);
   const startIdx = (safePage - 1) * DASHBOARD_PAGE_SIZE;
-  const pageItems = currentList.slice(startIdx, startIdx + DASHBOARD_PAGE_SIZE);
+  const pageItems = currentList.slice(
+    startIdx,
+    startIdx + DASHBOARD_PAGE_SIZE,
+  ) as WorkflowStateWithBranchMeta[];
 
   const basePayload = {
     projectId: project.name,
@@ -207,8 +242,82 @@ export function buildProjectDashboardCard(
     page: safePage,
   };
 
+  const toolbarColumns: Array<{
+    tag: "column";
+    width: "auto";
+    vertical_align: "center";
+    elements: CardKitV2Element[];
+  }> = [];
+
+  if (resolvedBoardDocUrl) {
+    toolbarColumns.push({
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      elements: [
+        {
+          tag: "button",
+          element_id: "btn_fullscr",
+          type: "default",
+          size: "tiny",
+          text: { tag: "plain_text", content: "Full Screen ↗" },
+          behaviors: [{ type: "open_url", default_url: resolvedBoardDocUrl }],
+        },
+      ],
+    });
+  }
+
+  toolbarColumns.push(
+    {
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      elements: [
+        {
+          tag: "button",
+          element_id: "btn_proj_cfg",
+          type: "default",
+          size: "tiny",
+          text: { tag: "plain_text", content: "Project Config" },
+          behaviors: [
+            {
+              type: "callback",
+              value: {
+                ...basePayload,
+                action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+              },
+            },
+          ],
+        },
+      ],
+    },
+    {
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      elements: [
+        {
+          tag: "button",
+          element_id: "btn_dsh_ref",
+          type: "text",
+          size: "tiny",
+          text: { tag: "plain_text", content: "Refresh" },
+          behaviors: [
+            {
+              type: "callback",
+              value: {
+                ...basePayload,
+                action: DASHBOARD_CARD_ACTIONS.REFRESH,
+              },
+            },
+          ],
+        },
+      ],
+    },
+  );
+
   const elements: CardKitV2Element[] = [
-    // Filter tabs + Project Config & Refresh controls
+    // Filter pills
     {
       tag: "column_set",
       element_id: "dsh_tabs",
@@ -223,7 +332,7 @@ export function buildProjectDashboardCard(
               tag: "button",
               element_id: "tab_active",
               type: tab === "active" ? "primary" : "default",
-              size: "small",
+              size: "tiny",
               text: { tag: "plain_text", content: `Active (${activeTasks.length})` },
               behaviors: [
                 {
@@ -247,8 +356,11 @@ export function buildProjectDashboardCard(
               tag: "button",
               element_id: "tab_appr",
               type: tab === "approval" ? "primary" : "default",
-              size: "small",
-              text: { tag: "plain_text", content: `Awaiting Approval (${approvalTasks.length})` },
+              size: "tiny",
+              text: {
+                tag: "plain_text",
+                content: `Awaiting Approval (${approvalTasks.length})`,
+              },
               behaviors: [
                 {
                   type: "callback",
@@ -271,7 +383,7 @@ export function buildProjectDashboardCard(
               tag: "button",
               element_id: "tab_hist",
               type: tab === "history" ? "primary" : "default",
-              size: "small",
+              size: "tiny",
               text: { tag: "plain_text", content: `History (${historyTasks.length})` },
               behaviors: [
                 {
@@ -289,75 +401,36 @@ export function buildProjectDashboardCard(
         },
       ],
     },
+    // Secondary toolbar: Full Screen Board Doc + Project Config + Refresh
     {
       tag: "column_set",
       element_id: "dsh_tools",
       flex_mode: "none",
       horizontal_spacing: "small",
-      columns: [
-        {
-          tag: "column",
-          width: "auto",
-          elements: [
-            {
-              tag: "button",
-              element_id: "btn_proj_cfg",
-              type: "default",
-              size: "tiny",
-              text: { tag: "plain_text", content: "Project Config" },
-              behaviors: [
-                {
-                  type: "callback",
-                  value: {
-                    ...basePayload,
-                    action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
-                  },
-                },
-              ],
-            },
-          ],
-        },
-        {
-          tag: "column",
-          width: "auto",
-          elements: [
-            {
-              tag: "button",
-              element_id: "btn_dsh_ref",
-              type: "text",
-              size: "tiny",
-              text: { tag: "plain_text", content: "Refresh" },
-              behaviors: [
-                {
-                  type: "callback",
-                  value: {
-                    ...basePayload,
-                    action: DASHBOARD_CARD_ACTIONS.REFRESH,
-                  },
-                },
-              ],
-            },
-          ],
-        },
-      ],
+      columns: toolbarColumns,
     },
-    { tag: "hr", element_id: "dsh_hr_top" },
   ];
 
   if (pageItems.length === 0) {
     const emptyCopy =
       tab === "approval"
-        ? "All clear — no workflows are awaiting Gate-1 or Gate-2 approval."
+        ? "All clear — no workflows are currently awaiting approval."
         : tab === "history"
           ? "No merged, abandoned, or reverted workflows yet."
-          : project.initialized
-            ? `No active workflows right now. Mention \`${escapeCardMarkdownText(botMention)}\` in this group to propose a feature or report a bug.`
-            : `Project awaits baseline Spec initialization. A **Project Maintainer** can mention \`${escapeCardMarkdownText(botMention)}\` to start onboarding.`;
-    elements.push({
-      tag: "markdown",
-      element_id: "dsh_empty",
-      content: emptyCopy,
-    });
+          : `No active workflows right now. Mention \`${escapeCardMarkdownText(botMention)}\` in this group to propose a feature or report a bug.`;
+    elements.push(
+      buildLinearContainer({
+        elementId: "dsh_empty_box",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "dsh_empty",
+            text_size: "notation",
+            content: emptyCopy,
+          },
+        ],
+      }),
+    );
   } else {
     for (let idx = 0; idx < pageItems.length; idx += 1) {
       const task = pageItems[idx]!;
@@ -366,8 +439,12 @@ export function buildProjectDashboardCard(
         task.title?.trim() && task.title.trim() !== task.slug
           ? escapeCardMarkdownText(task.title.trim())
           : "";
-      const risk = riskIcon(task.riskTier);
-      const stageText = stageLabel(task.stage);
+      const stageMeta = stageBadge(task.stage);
+      const roundSuffix =
+        APPROVAL_STAGES.has(task.stage) && task.revisionRound > 0
+          ? ` R${task.revisionRound}`
+          : "";
+      const riskMeta = riskBadge(task.riskTier);
       const requester = escapeCardMarkdownText(task.requesterName?.trim() || task.requesterId);
       const updated = formatCompactTimestamp(task.updatedAt);
 
@@ -379,27 +456,53 @@ export function buildProjectDashboardCard(
         overrideTags.length > 0
           ? ` · Override: \`${escapeCardMarkdownText(overrideTags.join(", "))}\``
           : "";
-      const roundSuffix =
-        APPROVAL_STAGES.has(task.stage) && task.revisionRound > 0
-          ? ` (R${task.revisionRound})`
-          : "";
 
       const headline = distinctTitle
-        ? `${risk ? `${risk} ` : ""}**${distinctTitle}**  \`${slugText}\` · **${stageText}${roundSuffix}**`
-        : `${risk ? `${risk} ` : ""}\`${slugText}\` · **${stageText}${roundSuffix}**`;
-      const metaLine = `Requester: ${requester} · Updated ${updated}${overrideSuffix}`;
+        ? `**${distinctTitle}**  \`${slugText}\``
+        : `**\`${slugText}\`**`;
+      const metaLine = `${resolveBranchSummary(task)} · ${requester} · ${updated}${overrideSuffix}`;
 
-      elements.push({
-        tag: "markdown",
-        element_id: `itm_${idx}_md`,
-        content: headline,
-      });
-      elements.push({
-        tag: "markdown",
-        element_id: `itm_${idx}_meta`,
-        text_size: "notation",
-        content: metaLine,
-      });
+      const tagElements: CardKitV2NonFormElement[] = [
+        buildTextTag(`${stageMeta.label}${roundSuffix}`, stageMeta.color),
+        ...(riskMeta ? [buildTextTag(riskMeta.label, riskMeta.color)] : []),
+      ];
+
+      const rowElements: CardKitV2NonFormElement[] = [
+        {
+          tag: "column_set",
+          element_id: `itm_${idx}_hdr`,
+          flex_mode: "none",
+          horizontal_spacing: "small",
+          columns: [
+            {
+              tag: "column",
+              width: "weighted",
+              weight: 3,
+              vertical_align: "center",
+              elements: [
+                {
+                  tag: "markdown",
+                  element_id: `itm_${idx}_md`,
+                  content: headline,
+                },
+              ],
+            },
+            {
+              tag: "column",
+              width: "auto",
+              vertical_align: "center",
+              horizontal_align: "right",
+              elements: tagElements,
+            },
+          ],
+        },
+        {
+          tag: "markdown",
+          element_id: `itm_${idx}_meta`,
+          text_size: "notation",
+          content: metaLine,
+        },
+      ];
 
       const isConfirmingAbandon =
         pendingConfirm?.kind === "abandon" && pendingConfirm.slug === task.slug;
@@ -410,11 +513,11 @@ export function buildProjectDashboardCard(
       const docUrl = resolveReviewDocUrl(task, webOrigin);
 
       if (isConfirmingAbandon) {
-        elements.push({
+        rowElements.push({
           tag: "markdown",
           element_id: `itm_${idx}_warn`,
           text_size: "notation",
-          content: `⚠️ Confirm abandoning \`${slugText}\`? Active subagents will stop and task worktrees will be removed.`,
+          content: `Confirm abandoning \`${slugText}\`? Active runs stop and its worktree is removed.`,
         });
         rowButtons.push(
           {
@@ -452,11 +555,11 @@ export function buildProjectDashboardCard(
           },
         );
       } else if (isConfirmingRevert) {
-        elements.push({
+        rowElements.push({
           tag: "markdown",
           element_id: `itm_${idx}_warn`,
           text_size: "notation",
-          content: `⚠️ Confirm paired \`git revert\` for \`${slugText}\`? Reverts both Spec and Code commits non-destructively (aborts safely on conflict).`,
+          content: `Confirm \`git revert\` for \`${slugText}\`? Reverts the merged commit non-destructively (aborts safely on conflict).`,
         });
         rowButtons.push(
           {
@@ -500,27 +603,8 @@ export function buildProjectDashboardCard(
             element_id: `itm_${idx}_doc`,
             type: "default",
             size: "tiny",
-            text: { tag: "plain_text", content: "Review Doc" },
+            text: { tag: "plain_text", content: "Review Doc ↗" },
             behaviors: [{ type: "open_url", default_url: docUrl }],
-          });
-        }
-        if (APPROVAL_STAGES.has(task.stage)) {
-          rowButtons.push({
-            tag: "button",
-            element_id: `itm_${idx}_appr`,
-            type: "primary",
-            size: "tiny",
-            text: { tag: "plain_text", content: "Send Approval Card" },
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  ...basePayload,
-                  action: DASHBOARD_CARD_ACTIONS.SEND_APPROVAL,
-                  taskSlug: task.slug,
-                },
-              },
-            ],
           });
         }
         if (!TERMINAL_STAGES.has(task.stage) && task.stage !== "merging") {
@@ -542,7 +626,7 @@ export function buildProjectDashboardCard(
             ],
           });
         }
-        if (task.stage === "merged" && task.specCommitSha) {
+        if (task.stage === "merged" && (task.codeCommitSha || task.specCommitSha)) {
           rowButtons.push({
             tag: "button",
             element_id: `itm_${idx}_rev`,
@@ -564,7 +648,7 @@ export function buildProjectDashboardCard(
       }
 
       if (rowButtons.length > 0) {
-        elements.push({
+        rowElements.push({
           tag: "column_set",
           element_id: `itm_${idx}_btns`,
           flex_mode: "none",
@@ -577,95 +661,102 @@ export function buildProjectDashboardCard(
         });
       }
 
-      if (idx < pageItems.length - 1) {
-        elements.push({ tag: "hr", element_id: `itm_${idx}_hr` });
-      }
+      elements.push(
+        buildLinearContainer({
+          elementId: `itm_${idx}_box`,
+          borderColor:
+            isConfirmingAbandon || isConfirmingRevert
+              ? "red"
+              : task.stage === "blocked"
+                ? "red"
+                : APPROVAL_STAGES.has(task.stage)
+                  ? "orange"
+                  : "grey",
+          elements: rowElements,
+        }),
+      );
     }
   }
 
-  // Pagination footer when more than 1 page
   if (totalPages > 1) {
-    elements.push(
-      { tag: "hr", element_id: "dsh_hr_pg" },
-      {
-        tag: "column_set",
-        element_id: "dsh_pager",
-        flex_mode: "none",
-        horizontal_spacing: "small",
-        columns: [
-          {
-            tag: "column",
-            width: "auto",
-            elements: [
-              {
-                tag: "button",
-                element_id: "btn_prev",
-                type: "default",
-                size: "tiny",
-                disabled: safePage <= 1,
-                text: { tag: "plain_text", content: "← Prev" },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: {
-                      projectId: project.name,
-                      action: DASHBOARD_CARD_ACTIONS.SET_PAGE,
-                      tab,
-                      page: Math.max(1, safePage - 1),
-                    },
+    elements.push({
+      tag: "column_set",
+      element_id: "dsh_pager",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_prev",
+              type: "default",
+              size: "tiny",
+              disabled: safePage <= 1,
+              text: { tag: "plain_text", content: "← Prev" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    projectId: project.name,
+                    action: DASHBOARD_CARD_ACTIONS.SET_PAGE,
+                    tab,
+                    page: Math.max(1, safePage - 1),
                   },
-                ],
-              },
-            ],
-          },
-          {
-            tag: "column",
-            width: "auto",
-            vertical_align: "center",
-            elements: [
-              {
-                tag: "markdown",
-                element_id: "dsh_pg_lbl",
-                text_size: "notation",
-                content: `Page **${safePage}** / ${totalPages}`,
-              },
-            ],
-          },
-          {
-            tag: "column",
-            width: "auto",
-            elements: [
-              {
-                tag: "button",
-                element_id: "btn_next",
-                type: "default",
-                size: "tiny",
-                disabled: safePage >= totalPages,
-                text: { tag: "plain_text", content: "Next →" },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: {
-                      projectId: project.name,
-                      action: DASHBOARD_CARD_ACTIONS.SET_PAGE,
-                      tab,
-                      page: Math.min(totalPages, safePage + 1),
-                    },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          elements: [
+            {
+              tag: "markdown",
+              element_id: "dsh_pg_lbl",
+              text_size: "notation",
+              content: `Page **${safePage}** / ${totalPages}`,
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_next",
+              type: "default",
+              size: "tiny",
+              disabled: safePage >= totalPages,
+              text: { tag: "plain_text", content: "Next →" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    projectId: project.name,
+                    action: DASHBOARD_CARD_ACTIONS.SET_PAGE,
+                    tab,
+                    page: Math.min(totalPages, safePage + 1),
                   },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    );
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
   }
 
   elements.push({
     tag: "markdown",
     element_id: "dsh_note",
     text_size: "notation",
-    content: `Approvals settle via anti-rubber-stamp **Maintainer DM cards** · Ask ${escapeCardMarkdownText(botMention)} naturally anytime to reopen this dashboard`,
+    content: `Approvals post directly in each workflow thread · Open **Project Board** tab above for full-screen view · Mention ${escapeCardMarkdownText(botMention)} anytime`,
   });
 
   const subtitle = `${activeTasks.length} active · ${approvalTasks.length} awaiting approval · ${historyTasks.length} history`;
@@ -682,13 +773,21 @@ export function buildProjectDashboardCard(
     header: {
       title: {
         tag: "plain_text",
-        content: `Project Dashboard · ${projectLabel}`,
+        content: `Project Board · ${projectLabel}`,
       },
       subtitle: {
         tag: "plain_text",
         content: subtitle,
       },
       template: approvalTasks.length > 0 ? "orange" : "blue",
+      ud_icon: {
+        token: "kanban_outlined",
+      },
+      text_tag_list: [
+        approvalTasks.length > 0
+          ? buildTextTag(`${approvalTasks.length} Pending`, "orange")
+          : buildTextTag("Active", "blue"),
+      ],
     },
     body: {
       vertical_spacing: "small",
@@ -705,11 +804,17 @@ export interface ProjectDashboardControllerOptions {
   readonly getClient: (projectId?: string) => FeishuSdkClient;
   readonly getBotName?: () => string | undefined;
   readonly now?: () => number;
+  /** Optional custom Project Board Cloud Doc synchronizer (auto-created when omitted). */
+  readonly boardDocSync?: ProjectBoardDocSynchronizer;
+  /** Set `false` to skip automatic Project Board Cloud Doc & `chat_tab` syncing. Default: `true`. */
+  readonly enableBoardDocSync?: boolean;
   readonly onOpenProjectConfig?: (
     projectId: string,
     chatId?: string,
     operatorId?: string,
+    replyToMessageId?: string,
   ) => void | Promise<void>;
+  /** @deprecated Legacy DM approval dispatch hook retained for backwards compile compatibility. */
   readonly onSendApprovalCard?: (
     projectId: string,
     taskSlug: string,
@@ -737,15 +842,15 @@ export interface ProjectDashboardControllerOptions {
 const CARDKIT_SEQUENCE_EPOCH_MS = 1_700_000_000_000;
 
 /**
- * Controller for the auto-maintained pinned **Project Dashboard Card**
- * (`dashboardCardId` / `dashboardMessageId` persisted in `projects/<id>/project.jsonc`)
- * and on-demand group/DM Dashboard cards, with deterministic `operator.open_id` RBAC.
+ * Controller for the auto-maintained pinned **Project Workflows Dashboard Card**
+ * paired with the live-synced full-screen **Project Board Cloud Doc** (`chat_tab`).
  */
 export class ProjectDashboardController {
   private readonly store: SpecovoStore;
   private readonly getClient: (projectId?: string) => FeishuSdkClient;
   private readonly getBotName?: () => string | undefined;
   private readonly nowFn: () => number;
+  private readonly boardDocSync?: ProjectBoardDocSynchronizer;
   private readonly onOpenProjectConfig?: ProjectDashboardControllerOptions["onOpenProjectConfig"];
   private readonly onSendApprovalCard?: ProjectDashboardControllerOptions["onSendApprovalCard"];
   private readonly onAbandonTask?: ProjectDashboardControllerOptions["onAbandonTask"];
@@ -759,10 +864,24 @@ export class ProjectDashboardController {
     this.getClient = options.getClient;
     this.getBotName = options.getBotName;
     this.nowFn = options.now ?? (() => Date.now());
+    this.boardDocSync =
+      options.enableBoardDocSync === false
+        ? undefined
+        : (options.boardDocSync ??
+          new ProjectBoardDocSynchronizer({
+            store: options.store,
+            getClient: options.getClient,
+            ...(options.getBotName ? { getBotName: options.getBotName } : {}),
+            nowIso: () => new Date(this.nowFn()).toISOString(),
+          }));
     this.onOpenProjectConfig = options.onOpenProjectConfig;
     this.onSendApprovalCard = options.onSendApprovalCard;
     this.onAbandonTask = options.onAbandonTask;
     this.onPairedRevert = options.onPairedRevert;
+  }
+
+  public getBoardDocSynchronizer(): ProjectBoardDocSynchronizer | undefined {
+    return this.boardDocSync;
   }
 
   public buildCard(
@@ -770,13 +889,16 @@ export class ProjectDashboardController {
     options?: {
       tab?: DashboardTab;
       page?: number;
+      boardDocUrl?: string;
       pendingConfirm?: DashboardPendingConfirm;
     },
   ): CardKitV2Card {
-    const project = this.store.readProjectConfig(projectId);
-    const tasks = this.store.listWorkflows(projectId);
+    const project = this.store.readProjectConfig(projectId) as ProjectConfigWithBoardMeta;
+    const tasks = this.store.listWorkflows(projectId) as WorkflowStateWithBranchMeta[];
     const webOrigin = this.resolveWebOrigin();
     const botName = this.getBotName?.();
+    const boardDocUrl =
+      options?.boardDocUrl ?? this.boardDocSync?.getBoardDocUrl(projectId);
     return buildProjectDashboardCard({
       project,
       tasks,
@@ -784,27 +906,34 @@ export class ProjectDashboardController {
       page: options?.page ?? 1,
       webOrigin,
       ...(botName ? { botName } : {}),
+      ...(boardDocUrl ? { boardDocUrl } : {}),
       ...(options?.pendingConfirm ? { pendingConfirm: options.pendingConfirm } : {}),
     });
   }
 
   /**
-   * Idempotently ensures the bound project group has 1 pinned Project Changes Dashboard Card,
-   * persisting `dashboardCardId` and `dashboardMessageId` into `projects/<id>/project.jsonc`.
+   * Idempotently ensures the bound project group has 1 pinned Project Workflows Dashboard Card
+   * and an auto-synced full-screen Project Board Cloud Doc mounted on the group's top `chat_tab`.
    */
   public async ensureProjectDashboard(
     projectId: string,
-  ): Promise<{ cardId: string; messageId: string }> {
+  ): Promise<{ cardId: string; messageId: string; boardDocUrl?: string }> {
+    const boardUrl = await this.trySyncBoardDoc(projectId);
     const project = this.store.readProjectConfig(projectId);
     if (project.dashboardCardId && project.dashboardMessageId) {
       await this.refreshProjectDashboard(projectId);
       return {
         cardId: project.dashboardCardId,
         messageId: project.dashboardMessageId,
+        ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
       };
     }
 
-    const card = this.buildCard(projectId, { tab: "active", page: 1 });
+    const card = this.buildCard(projectId, {
+      tab: "active",
+      page: 1,
+      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+    });
     const client = this.getClient(projectId);
     const created = await this.createAndSendCard(client, project.chatId, card);
 
@@ -817,29 +946,36 @@ export class ProjectDashboardController {
       dashboardMessageId: created.messageId,
     }));
 
-    // Best-effort pin in the Feishu group (never fails project bind if pin scope is unavailable).
     if (created.messageId) {
       await this.tryPinMessage(client, created.messageId);
     }
 
-    return created;
+    return {
+      ...created,
+      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+    };
   }
 
   /**
-   * Updates the project's pinned Project Changes Dashboard Card in-place via `cardkit.v1.card.update`.
+   * Updates the project's pinned Project Workflows Dashboard Card in-place and syncs the
+   * full-screen Project Board Cloud Doc + top `chat_tab`.
    */
   public async refreshProjectDashboard(projectId: string): Promise<void> {
     const project = this.store.getProject(projectId);
     if (!project) {
       return;
     }
+    const boardUrl = await this.trySyncBoardDoc(projectId);
     if (!project.dashboardCardId) {
       await this.ensureProjectDashboard(projectId);
       return;
     }
 
     const view = this.pinnedViewState.get(projectId) ?? { tab: "active", page: 1 };
-    const card = this.buildCard(projectId, view);
+    const card = this.buildCard(projectId, {
+      ...view,
+      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+    });
     const client = this.getClient(projectId);
     const nextSeq = this.allocateNextSequence(project.dashboardCardId);
 
@@ -869,7 +1005,12 @@ export class ProjectDashboardController {
     replyToMessageId?: string,
   ): Promise<{ cardId: string; messageId: string }> {
     const project = this.store.readProjectConfig(projectId);
-    const card = this.buildCard(projectId, { tab: "active", page: 1 });
+    const boardUrl = await this.trySyncBoardDoc(projectId);
+    const card = this.buildCard(projectId, {
+      tab: "active",
+      page: 1,
+      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+    });
     const client = this.getClient(projectId);
     if (replyToMessageId?.trim()) {
       return this.createAndReplyCard(client, replyToMessageId.trim(), card);
@@ -885,7 +1026,12 @@ export class ProjectDashboardController {
     recipientOpenId: string,
   ): Promise<{ cardId: string; messageId: string }> {
     const cleanId = recipientOpenId.trim();
-    const card = this.buildCard(projectId, { tab: "active", page: 1 });
+    const boardUrl = await this.trySyncBoardDoc(projectId);
+    const card = this.buildCard(projectId, {
+      tab: "active",
+      page: 1,
+      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+    });
     const client = this.getClient(projectId);
     return this.createAndSendDmCard(client, cleanId, card);
   }
@@ -933,7 +1079,6 @@ export class ProjectDashboardController {
       }
     };
 
-    // 1. Read-only navigation (available to any group member)
     if (action === DASHBOARD_CARD_ACTIONS.SET_TAB || action === DASHBOARD_CARD_ACTIONS.SET_PAGE) {
       recordPinnedView(tab, page);
       return {
@@ -943,9 +1088,17 @@ export class ProjectDashboardController {
 
     if (action === DASHBOARD_CARD_ACTIONS.REFRESH) {
       recordPinnedView(tab, page);
+      const boardUrl = await this.trySyncBoardDoc(projectId);
       return {
         toast: { type: "info", content: "Dashboard refreshed." },
-        card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+        card: {
+          type: "raw",
+          data: this.buildCard(projectId, {
+            tab,
+            page,
+            ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+          }),
+        },
       };
     }
 
@@ -955,7 +1108,6 @@ export class ProjectDashboardController {
       };
     }
 
-    // 2. `[ Project Config ]` shortcut
     if (action === DASHBOARD_CARD_ACTIONS.OPEN_CONFIG) {
       if (!this.isAuthorizedProjectMember(project, operatorId)) {
         return {
@@ -971,19 +1123,21 @@ export class ProjectDashboardController {
         };
       }
       const sourceChatId = event.context?.open_chat_id?.trim() || project.chatId;
-      await this.onOpenProjectConfig(projectId, sourceChatId, operatorId);
+      const replyAnchor =
+        event.context?.open_message_id?.trim() || project.dashboardMessageId?.trim();
+      await this.onOpenProjectConfig(projectId, sourceChatId, operatorId, replyAnchor);
       const isDmContext = sourceChatId !== project.chatId;
       return {
         toast: {
           type: "info",
           content: isDmContext
             ? "Sent Project Config Card to your DM."
-            : "Posted Project Config Card in chat.",
+            : "Opened Project Config Card in thread.",
         },
       };
     }
 
-    // 3. `Maintainer`-only `[ Send Approval Card ]`
+    // Legacy DM approval callback (kept only for pre-Phase-4 compatibility)
     if (action === DASHBOARD_CARD_ACTIONS.SEND_APPROVAL) {
       if (!this.isAuthorizedMaintainer(project, operatorId)) {
         return {
@@ -1012,7 +1166,7 @@ export class ProjectDashboardController {
         return {
           toast: {
             type: "success",
-            content: `Sent ${res.gate === "gate_1" ? "Gate-1" : "Gate-2"} (Round ${res.round}) approval card to your DM.`,
+            content: `Dispatched ${res.gate === "gate_1" ? "Plan" : "Acceptance"} (Round ${res.round}) approval card.`,
           },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
@@ -1027,7 +1181,7 @@ export class ProjectDashboardController {
       }
     }
 
-    // 4. Requester or Maintainer `[ Abandon ]` (2-step in-card confirmation)
+    // Requester or Maintainer `[ Abandon ]` (2-step in-card confirmation)
     if (action === DASHBOARD_CARD_ACTIONS.BEGIN_ABANDON) {
       const task = this.store.getWorkflowState(projectId, taskSlug);
       if (!task) {
@@ -1040,7 +1194,8 @@ export class ProjectDashboardController {
         return {
           toast: {
             type: "error",
-            content: "Permission denied: Only the requester or a Project Maintainer may abandon this workflow.",
+            content:
+              "Permission denied: Only the requester or a Project Maintainer may abandon this workflow.",
           },
         };
       }
@@ -1048,7 +1203,7 @@ export class ProjectDashboardController {
         return {
           toast: {
             type: "warning",
-            content: `Workflow "${taskSlug}" is already ${stageLabel(task.stage)} and cannot be abandoned.`,
+            content: `Workflow "${taskSlug}" is already ${stageBadge(task.stage).label} and cannot be abandoned.`,
           },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
@@ -1077,7 +1232,8 @@ export class ProjectDashboardController {
         return {
           toast: {
             type: "error",
-            content: "Permission denied: Only the requester or a Project Maintainer may abandon this workflow.",
+            content:
+              "Permission denied: Only the requester or a Project Maintainer may abandon this workflow.",
           },
         };
       }
@@ -1088,9 +1244,17 @@ export class ProjectDashboardController {
       }
       try {
         await this.onAbandonTask(projectId, taskSlug, operatorId);
+        const boardUrl = await this.trySyncBoardDoc(projectId);
         return {
           toast: { type: "success", content: `Abandoned workflow "${taskSlug}".` },
-          card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+          card: {
+            type: "raw",
+            data: this.buildCard(projectId, {
+              tab,
+              page,
+              ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+            }),
+          },
         };
       } catch (error) {
         return {
@@ -1103,7 +1267,7 @@ export class ProjectDashboardController {
       }
     }
 
-    // 5. `Maintainer`-only 2-step confirmed paired `git revert`
+    // `Maintainer`-only 2-step confirmed `git revert`
     if (action === DASHBOARD_CARD_ACTIONS.BEGIN_REVERT) {
       if (!this.isAuthorizedMaintainer(project, operatorId)) {
         return {
@@ -1114,11 +1278,12 @@ export class ProjectDashboardController {
         };
       }
       const task = this.store.getWorkflowState(projectId, taskSlug);
-      if (!task || task.stage !== "merged" || !task.specCommitSha) {
+      const revertCommitSha = task?.codeCommitSha ?? task?.specCommitSha;
+      if (!task || task.stage !== "merged" || !revertCommitSha) {
         return {
           toast: {
             type: "warning",
-            content: `Change "${taskSlug}" is not eligible for paired revert.`,
+            content: `Change "${taskSlug}" is not eligible for revert.`,
           },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
@@ -1145,7 +1310,8 @@ export class ProjectDashboardController {
         };
       }
       const task = this.store.getWorkflowState(projectId, taskSlug);
-      if (!task || task.stage !== "merged" || !task.specCommitSha) {
+      const primarySha = task?.specCommitSha ?? task?.codeCommitSha;
+      if (!task || task.stage !== "merged" || !primarySha) {
         return {
           toast: {
             type: "warning",
@@ -1156,7 +1322,7 @@ export class ProjectDashboardController {
       }
       if (!this.onPairedRevert) {
         return {
-          toast: { type: "warning", content: "Paired revert handler is not wired." },
+          toast: { type: "warning", content: "Revert handler is not wired." },
         };
       }
       try {
@@ -1164,7 +1330,7 @@ export class ProjectDashboardController {
           projectId,
           taskSlug,
           operatorId,
-          specCommitSha: task.specCommitSha,
+          specCommitSha: primarySha,
           ...(task.codeCommitSha ? { codeCommitSha: task.codeCommitSha } : {}),
         });
         if (!res.ok) {
@@ -1173,23 +1339,31 @@ export class ProjectDashboardController {
               type: "error",
               content: res.reason
                 ? sanitizeFeishuErrorMessage(res.reason)
-                : `Paired revert failed for "${taskSlug}".`,
+                : `Revert failed for "${taskSlug}".`,
             },
             card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
           };
         }
+        const boardUrl = await this.trySyncBoardDoc(projectId);
         return {
           toast: {
             type: "success",
-            content: `Paired Spec + Code revert completed for "${taskSlug}".`,
+            content: `Revert completed for "${taskSlug}".`,
           },
-          card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+          card: {
+            type: "raw",
+            data: this.buildCard(projectId, {
+              tab,
+              page,
+              ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+            }),
+          },
         };
       } catch (error) {
         return {
           toast: {
             type: "error",
-            content: `Paired revert failed: ${sanitizeFeishuErrorMessage(error)}`,
+            content: `Revert failed: ${sanitizeFeishuErrorMessage(error)}`,
           },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
@@ -1199,6 +1373,23 @@ export class ProjectDashboardController {
     return {
       toast: { type: "warning", content: "Unrecognized dashboard card action." },
     };
+  }
+
+  private async trySyncBoardDoc(projectId: string): Promise<string | undefined> {
+    if (!this.boardDocSync) {
+      return undefined;
+    }
+    try {
+      const client = this.getClient(projectId);
+      if (!client.docx?.document?.create || !client.docx?.documentBlockDescendant?.create) {
+        return this.boardDocSync.getBoardDocUrl(projectId);
+      }
+      const synced = await this.boardDocSync.syncProjectBoard(projectId);
+      return synced.boardDocUrl;
+    } catch {
+      // Never block Dashboard Card rendering if Cloud Doc / chat_tab API is temporarily unavailable.
+      return this.boardDocSync.getBoardDocUrl(projectId);
+    }
   }
 
   private isAuthorizedMaintainer(project: ProjectConfig, operatorId: string): boolean {
@@ -1241,11 +1432,6 @@ export class ProjectDashboardController {
     return task.requesterId === operatorId || this.isAuthorizedMaintainer(project, operatorId);
   }
 
-  /**
-   * Allocates a restart-safe, strictly increasing positive signed 32-bit integer
-   * `sequence` for Feishu `cardkit.v1.card.update` (wall-clock seconds since Nov 2023
-   * combined with an in-memory high-water mark for sub-second updates).
-   */
   private allocateNextSequence(cardId: string): number {
     const wallSeq = Math.max(2, Math.floor((this.nowFn() - CARDKIT_SEQUENCE_EPOCH_MS) / 1000));
     const prev = this.cardSequences.get(cardId) ?? 0;

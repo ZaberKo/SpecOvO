@@ -253,9 +253,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mock.streamedContents).toHaveLength(1);
 
       const verboseAnswer = [
-        "We should stream UTF-8 CSV rows directly with ISO-8601 header timestamps. Should failed rows abort the export or collect into a summary footer?",
-        "I inspected `src/export/csv-writer.ts` and `src/orders/repository.ts`. The existing batch query yields up to 250,000 rows per tenant, so buffering the entire payload in memory would spike RSS above 512 MiB.",
-        "- Streaming chunk size: 1,000 rows per cursor batch.\n- Timestamp header format: `# Generated-At: 2026-12-19T14:25:32Z`.",
+        "We should stream UTF-8 CSV rows directly with ISO-8601 header timestamps. Should failed rows abort the export or collect into a summary footer? Streaming directly keeps peak heap flat even under heavy tenant traffic while letting downstream clients start parsing immediately.",
+        "I inspected `src/export/csv-writer.ts` and `src/orders/repository.ts`. The existing batch query yields up to 250,000 rows per tenant, so buffering the entire payload in memory would spike RSS above 512 MiB. Switching to a keyset cursor eliminates offset scans and keeps database latency predictable across large date ranges.",
+        "- Streaming chunk size is 1,000 rows per cursor batch. Larger batches showed diminishing throughput gains while increasing garbage-collection pause duration in local benchmarks.\n- Timestamp header format uses `# Generated-At: 2026-12-19T14:25:32Z`. Including an explicit UTC suffix avoids timezone ambiguity when spreadsheets open the file.",
       ].join("\n\n");
 
       const finalCard = await session.complete(verboseAnswer);
@@ -275,7 +275,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(completedThinking.header.icon?.token).toBe("down-small-ccm_outlined");
       expect(completedThinking.border?.color).toBe("grey-300");
 
-      // 2. Leading conclusion stays visible on mobile screen
+      // 2. Authentic TextFold renders folded Markdown inline (zero "More details" box) with bottom zoom bar!
       const visibleReply = finalCard.body.elements.find(
         (el) => el.tag === "markdown" && el.element_id === "reply_content",
       );
@@ -284,23 +284,17 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         expect(visibleReply.content).toContain(
           "We should stream UTF-8 CSV rows directly with ISO-8601 header timestamps.",
         );
-        expect(visibleReply.content).not.toContain("250,000 rows");
+        expect(visibleReply.content).not.toContain("offset scans");
       }
 
-      // 3. Detailed context folded inside styled expandable `collapsible_panel` (`expanded: false`, titled "More details")
-      const detailsPanel = finalCard.body.elements.find(
-        (el) => el.tag === "collapsible_panel" && el.element_id === "details_panel",
-      ) as CardKitV2CollapsiblePanel;
-      expect(detailsPanel).toBeDefined();
-      expect(detailsPanel.expanded).toBe(false);
-      expect(detailsPanel.header.title.content).toBe("More details");
-      expect(detailsPanel.header.icon?.token).toBe("down-small-ccm_outlined");
-      const detailsMarkdown = detailsPanel.elements[0];
-      expect(detailsMarkdown?.tag).toBe("markdown");
-      if (detailsMarkdown?.tag === "markdown") {
-        expect(detailsMarkdown.content).toContain("250,000 rows per tenant");
-        expect(detailsMarkdown.content).toContain("Streaming chunk size");
-      }
+      // 3. No old "More details" collapsible panel; Linear bottom zoom bar exposes Gist / Points / Brief / Full
+      const finalJson = JSON.stringify(finalCard);
+      expect(finalJson).not.toContain("More details");
+      expect(finalJson).toContain("tf_zoom_bar");
+      expect(finalJson).toContain("Gist");
+      expect(finalJson).toContain("Points");
+      expect(finalJson).toContain("Brief");
+      expect(finalJson).toContain("Full");
     });
 
     it("omits thinking panel completely when zero tools ran and keeps normal multi-sentence replies unfolded", async () => {
@@ -373,15 +367,18 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mock.threadReplies).toHaveLength(1);
       expect(controller.isHeartbeatRunning()).toBe(true);
 
-      // Verify compact ~3-line primary body + collapsed `tasks.md` checklist + zero Pause button
+      // Verify Linear-grade rounded `interactive_container` status block + collapsed `tasks.md` checklist + zero Pause/DM-reminder clutter
       const initialCard = mock.createdCards.get(cardId)!;
       expect(JSON.stringify(initialCard)).not.toContain("Pause & Revise Requirement");
-      const summaryEl = initialCard.body.elements[0];
-      expect(summaryEl?.tag).toBe("markdown");
-      if (summaryEl?.tag === "markdown") {
-        expect(summaryEl.content.split("\n").length).toBeLessThanOrEqual(3);
-        expect(summaryEl.content).toContain("Reviewer auto-rework 1/3");
+      expect(JSON.stringify(initialCard)).not.toContain("Remind Maintainer");
+      const statusBox = initialCard.body.elements[0];
+      expect(statusBox?.tag).toBe("interactive_container");
+      if (statusBox?.tag === "interactive_container") {
+        expect(statusBox.corner_radius).toBe("8px");
+        expect(statusBox.has_border).toBe(true);
+        expect(JSON.stringify(statusBox)).toContain("Reviewer auto-rework 1/3");
       }
+      expect(initialCard.header?.text_tag_list?.[0]?.text.content).toBe("Coding");
       const checklistPanel = initialCard.body.elements.find(
         (el) => el.tag === "collapsible_panel" && el.element_id === "tasks_check_panel",
       ) as CardKitV2CollapsiblePanel;
@@ -703,7 +700,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const redCard = mock.createdCards.get(record!.cardId)!;
       assertValidCardV2Schema(redCard);
       expect(redCard.header?.template).toBe("red");
-      expect(JSON.stringify(redCard)).toContain("Reject with Reason");
+      expect(JSON.stringify(redCard)).toContain("Submit Changes");
+      expect(JSON.stringify(redCard)).toContain("Override Blocking Issue...");
 
       // Direct APPROVE action is rejected
       const directApprove = await controller.handleCardAction({

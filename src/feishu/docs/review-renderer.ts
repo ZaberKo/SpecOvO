@@ -1,6 +1,9 @@
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Type, type Static } from "typebox";
+import { Value } from "typebox/value";
 import {
   DocxBlockType,
   type DocxBlockNode,
@@ -9,7 +12,154 @@ import {
   type GateKind,
 } from "../types.js";
 
+export type ApprovalPhase = "plan" | "acceptance";
 export type ReviewItemTier = "yellow" | "green";
+
+/**
+ * Single structured TextFold Review JSON schema (`specovo-bot card approval --phase <plan|acceptance> --file <json>`).
+ * Drives both the 3-layer folded Review Cloud Doc (`docx`) and the in-thread TextFold-zoomable Approval Card.
+ */
+export const ReviewSubmissionRevisionDeltaSchema = Type.Object(
+  {
+    priorFeedback: Type.String({ minLength: 1 }),
+    resolutionSummary: Type.String({ minLength: 1 }),
+    quote: Type.Optional(Type.String()),
+    targetFile: Type.Optional(Type.String()),
+    relatedItemId: Type.Optional(Type.String()),
+  },
+  { additionalProperties: false },
+);
+
+export const ReviewSubmissionScreenshotSchema = Type.Union([
+  Type.String({ minLength: 1 }),
+  Type.Object(
+    {
+      filePath: Type.String({ minLength: 1 }),
+      caption: Type.Optional(Type.String()),
+    },
+    { additionalProperties: false },
+  ),
+]);
+
+export const ReviewSubmissionItemSchema = Type.Object(
+  {
+    id: Type.String({ minLength: 1 }),
+    tier: Type.Union([Type.Literal("yellow"), Type.Literal("green")]),
+    takeaway: Type.String({ minLength: 1 }),
+    key: Type.String({ minLength: 1 }),
+    full: Type.String({ minLength: 1 }),
+    sourcePath: Type.Optional(Type.String()),
+    ioSampleCode: Type.Optional(Type.String()),
+    screenshots: Type.Optional(Type.Array(ReviewSubmissionScreenshotSchema)),
+    touchedInCurrentRound: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
+
+export const ReviewSubmissionSchema = Type.Object(
+  {
+    title: Type.String({ minLength: 1 }),
+    goal: Type.String({ minLength: 1 }),
+    outOfScope: Type.Optional(Type.Array(Type.String())),
+    removedOrBreaking: Type.Optional(Type.Array(Type.String())),
+    revisionDeltas: Type.Optional(Type.Array(ReviewSubmissionRevisionDeltaSchema)),
+    blockingFindings: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    items: Type.Array(ReviewSubmissionItemSchema, { minLength: 1 }),
+  },
+  { additionalProperties: false },
+);
+
+export type ReviewSubmissionRevisionDelta = Static<typeof ReviewSubmissionRevisionDeltaSchema>;
+export type ReviewSubmissionScreenshot = Static<typeof ReviewSubmissionScreenshotSchema>;
+export type ReviewSubmissionItem = Static<typeof ReviewSubmissionItemSchema>;
+export type ReviewSubmission = Static<typeof ReviewSubmissionSchema>;
+
+export function approvalPhaseToGateKind(phase: ApprovalPhase): GateKind {
+  return phase === "plan" ? "gate_1" : "gate_2";
+}
+
+export function gateKindToApprovalPhase(gate: GateKind): ApprovalPhase {
+  return gate === "gate_1" ? "plan" : "acceptance";
+}
+
+/**
+ * Validates raw parsed JSON against `ReviewSubmissionSchema`, throwing a concise
+ * diagnostic error listing failing field paths on invalid input.
+ */
+export function validateReviewSubmission(raw: unknown): ReviewSubmission {
+  const errors = [...Value.Errors(ReviewSubmissionSchema, raw)];
+  if (errors.length > 0) {
+    const summary = errors
+      .slice(0, 6)
+      .map((err) => `${err.instancePath || "/"}: ${err.message}`)
+      .join("; ");
+    throw new Error(`Invalid ReviewSubmission JSON: ${summary}`);
+  }
+  assert.ok(Value.Check(ReviewSubmissionSchema, raw), "ReviewSubmission schema invariant failed");
+  return raw as ReviewSubmission;
+}
+
+function normalizeScreenshots(
+  raw?: readonly ReviewSubmissionScreenshot[],
+): Gate2ScreenshotInput[] | undefined {
+  if (!raw || raw.length === 0) {
+    return undefined;
+  }
+  return raw
+    .map((entry) =>
+      typeof entry === "string"
+        ? { filePath: entry.trim() }
+        : {
+            filePath: entry.filePath.trim(),
+            ...(entry.caption?.trim() ? { caption: entry.caption.trim() } : {}),
+          },
+    )
+    .filter((s) => s.filePath.length > 0);
+}
+
+/**
+ * Maps a validated `ReviewSubmission` JSON payload into the 3-layer folded
+ * `SinglePageReviewDocInput` rendered into Feishu Cloud Docs (`docx`).
+ */
+export function reviewSubmissionToSinglePageDocInput(params: {
+  readonly phase: ApprovalPhase;
+  readonly taskSlug: string;
+  readonly revisionRound: number;
+  readonly submission: ReviewSubmission;
+}): SinglePageReviewDocInput {
+  const gate = approvalPhaseToGateKind(params.phase);
+  const { submission } = params;
+  return {
+    gate,
+    taskSlug: params.taskSlug,
+    title: submission.title.trim(),
+    revisionRound: params.revisionRound,
+    goalSummary: submission.goal.trim(),
+    outOfScope: submission.outOfScope ?? [],
+    removedOrBreaking: submission.removedOrBreaking ?? [],
+    ...(submission.revisionDeltas && submission.revisionDeltas.length > 0
+      ? { revisionDeltas: submission.revisionDeltas }
+      : {}),
+    items: submission.items.map((item) => {
+      const screenshots = normalizeScreenshots(item.screenshots);
+      return {
+        id: item.id.trim(),
+        tier: item.tier,
+        decisionHeadline: item.takeaway.trim(),
+        rationale: item.key.trim(),
+        verbatimContent: item.full,
+        ...(item.sourcePath?.trim() ? { sourcePath: item.sourcePath.trim() } : {}),
+        ...(item.ioSampleCode !== undefined && item.ioSampleCode.length > 0
+          ? { ioSampleCode: item.ioSampleCode }
+          : {}),
+        ...(screenshots && screenshots.length > 0 ? { screenshots } : {}),
+        ...(item.touchedInCurrentRound !== undefined
+          ? { touchedInCurrentRound: item.touchedInCurrentRound }
+          : {}),
+      };
+    }),
+  };
+}
 
 export interface RevisionDeltaEntry {
   /** Prior inline selection quote or overall rejection remark. */
@@ -487,7 +637,7 @@ export function buildSinglePageReviewDocBlocks(
       });
     }
 
-    if (input.gate === "gate_2" && item.screenshots && item.screenshots.length > 0) {
+    if (item.screenshots && item.screenshots.length > 0) {
       for (const shot of item.screenshots) {
         if (shot.caption?.trim()) {
           addRootBlock({
@@ -587,7 +737,8 @@ function extensionMatchesFormat(
  */
 export async function readValidatedScreenshotUpload(params: {
   filePath: string;
-  allowedRootDir: string;
+  allowedRootDir?: string;
+  allowedRootDirs?: readonly string[];
   maxBytes?: number;
 }): Promise<{ uploadFileName: string; buffer: Buffer }> {
   const maxBytes = params.maxBytes ?? MAX_SCREENSHOT_BYTES;
@@ -595,19 +746,47 @@ export async function readValidatedScreenshotUpload(params: {
     throw new Error("Invalid screenshot file path");
   }
 
-  const realRoot = await fs.realpath(path.resolve(params.allowedRootDir));
-  const candidateResolved = path.resolve(realRoot, params.filePath);
-  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
-  if (!candidateResolved.startsWith(rootPrefix)) {
-    throw new Error(
-      `Screenshot path "${params.filePath}" escapes allowed sandbox directory`,
-    );
+  const candidateRoots = [
+    ...(params.allowedRootDirs ?? []),
+    ...(params.allowedRootDir ? [params.allowedRootDir] : []),
+  ].filter((dir) => dir.trim().length > 0);
+  if (candidateRoots.length === 0) {
+    throw new Error("At least one allowedRootDir is required to validate screenshot uploads");
   }
 
-  const realCandidate = await fs.realpath(candidateResolved);
-  if (!realCandidate.startsWith(rootPrefix)) {
+  let realCandidate: string | null = null;
+  for (const root of candidateRoots) {
+    let realRoot: string;
+    try {
+      realRoot = await fs.realpath(path.resolve(root));
+    } catch {
+      continue;
+    }
+    const candidateResolved = path.isAbsolute(params.filePath)
+      ? path.resolve(params.filePath)
+      : path.resolve(realRoot, params.filePath);
+    const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+    if (!candidateResolved.startsWith(rootPrefix)) {
+      continue;
+    }
+    let resolvedReal: string;
+    try {
+      resolvedReal = await fs.realpath(candidateResolved);
+    } catch {
+      continue;
+    }
+    if (!resolvedReal.startsWith(rootPrefix)) {
+      throw new Error(
+        `Screenshot symlink "${params.filePath}" escapes allowed sandbox directory`,
+      );
+    }
+    realCandidate = resolvedReal;
+    break;
+  }
+
+  if (!realCandidate) {
     throw new Error(
-      `Screenshot symlink "${params.filePath}" escapes allowed sandbox directory`,
+      `Screenshot path "${params.filePath}" escapes allowed sandbox directory`,
     );
   }
 
@@ -654,6 +833,7 @@ export async function publishSinglePageReviewDoc(params: {
   existingDocToken?: string;
   reviewInput: SinglePageReviewDocInput;
   screenshotAllowedRootDir?: string;
+  screenshotAllowedRootDirs?: readonly string[];
 }): Promise<{
   documentId: string;
   title: string;
@@ -724,9 +904,13 @@ export async function publishSinglePageReviewDoc(params: {
   }
 
   if (built.pendingUploads.length > 0) {
-    if (!params.screenshotAllowedRootDir) {
+    const allowedRoots = [
+      ...(params.screenshotAllowedRootDirs ?? []),
+      ...(params.screenshotAllowedRootDir ? [params.screenshotAllowedRootDir] : []),
+    ];
+    if (allowedRoots.length === 0) {
       throw new Error(
-        "screenshotAllowedRootDir is required when publishing Gate-2 review docs with test screenshots",
+        "screenshotAllowedRootDir is required when publishing review docs with screenshots",
       );
     }
 
@@ -734,7 +918,7 @@ export async function publishSinglePageReviewDoc(params: {
       const targetBlockId = idMap.get(pending.placeholderBlockId) ?? pending.placeholderBlockId;
       const validated = await readValidatedScreenshotUpload({
         filePath: pending.screenshot.filePath,
-        allowedRootDir: params.screenshotAllowedRootDir,
+        allowedRootDirs: allowedRoots,
       });
 
       const uploadRes = await params.client.drive.media.uploadAll({
