@@ -726,17 +726,13 @@ export async function resolveGateViaDmCard(params: {
 }
 
 export async function writeChangeFilesInWorktree(params: {
-  worktreePath?: string;
-  specWorktreePath?: string;
+  worktreePath: string;
   slug: string;
   proposalMd: string;
   tasksMd?: string;
   deltaSpecs?: Readonly<Record<string, string>>;
 }): Promise<string> {
-  const root = params.worktreePath ?? params.specWorktreePath;
-  if (!root) {
-    throw new Error('writeChangeFilesInWorktree requires worktreePath');
-  }
+  const root = params.worktreePath;
   const changeDir = path.join(root, 'spec', 'changes', params.slug);
   await fs.mkdir(changeDir, { recursive: true });
   await fs.writeFile(path.join(changeDir, 'proposal.md'), params.proposalMd, 'utf8');
@@ -756,15 +752,13 @@ export function createSimulatedCliBashExecutor(options?: {
   onCoderRun?: (ctx: {
     req: SandboxedBashRequest;
     round: number;
-    codeWorktreePath: string;
-    specWorktreePath: string;
+    worktreePath: string;
     slug: string;
   }) => Promise<void> | void;
   onReviewerRun?: (ctx: {
     req: SandboxedBashRequest;
     round: number;
-    codeWorktreePath: string;
-    specWorktreePath: string;
+    worktreePath: string;
     slug: string;
   }) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
 }): {
@@ -780,7 +774,7 @@ export function createSimulatedCliBashExecutor(options?: {
     const isReviewer = req.command.includes('Perform an independent, fresh-context Gate-2 verification');
     const isCoder = req.command.includes('Execute spec-apply for approved change');
 
-    if (isCoder && req.codeWorktreePath && req.specWorktreePath) {
+    if (isCoder && req.worktreePath) {
       const round = (roundBySlug.get(slug) ?? 0) + 1;
       roundBySlug.set(slug, round);
 
@@ -788,25 +782,24 @@ export function createSimulatedCliBashExecutor(options?: {
         await options.onCoderRun({
           req,
           round,
-          codeWorktreePath: req.codeWorktreePath,
-          specWorktreePath: req.specWorktreePath,
+          worktreePath: req.worktreePath,
           slug,
         });
       } else {
-        const implPath = path.join(req.codeWorktreePath, 'src', `${slug}.ts`);
+        const implPath = path.join(req.worktreePath, 'src', `${slug}.ts`);
         await fs.mkdir(path.dirname(implPath), { recursive: true });
         await fs.writeFile(
           implPath,
           `export const implemented_${slug.replace(/[^a-zA-Z0-9_]/g, '_')} = ${round};\n`,
           'utf8',
         );
-        await runGit(req.codeWorktreePath, ['add', '-A']);
-        const status = await runGit(req.codeWorktreePath, ['status', '--porcelain']);
+        await runGit(req.worktreePath, ['add', '-A']);
+        const status = await runGit(req.worktreePath, ['status', '--porcelain']);
         if (status.stdout.trim().length > 0) {
-          await runGit(req.codeWorktreePath, ['commit', '-m', `Implement ${slug} (round ${round})`]);
+          await runGit(req.worktreePath, ['commit', '-m', `Implement ${slug} (round ${round})`]);
         }
 
-        const tasksPath = path.join(req.specWorktreePath, 'changes', slug, 'tasks.md');
+        const tasksPath = path.join(req.worktreePath, 'spec', 'changes', slug, 'tasks.md');
         try {
           const tasksRaw = await fs.readFile(tasksPath, 'utf8');
           const checked = tasksRaw.replace(/^-\s*\[\s\]\s+/gm, '- [x] ');
@@ -820,14 +813,13 @@ export function createSimulatedCliBashExecutor(options?: {
       return { exitCode: 0, stdout: 'Coder completed tasks.\n', stderr: '' };
     }
 
-    if (isReviewer && req.codeWorktreePath && req.specWorktreePath) {
+    if (isReviewer && req.worktreePath) {
       const round = roundBySlug.get(slug) ?? 1;
       const customReport =
         (await options?.onReviewerRun?.({
           req,
           round,
-          codeWorktreePath: req.codeWorktreePath,
-          specWorktreePath: req.specWorktreePath,
+          worktreePath: req.worktreePath,
           slug,
         })) ?? undefined;
       const payload = customReport ?? {

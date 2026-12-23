@@ -413,7 +413,7 @@ describe('SpecovoDaemon', () => {
       senderId: 'ou_member_1',
       messageText: 'Please fix the CSV export leading-zero bug',
       changeSlug: 'fix-export',
-      specWorktreePath: worktree,
+      worktreePath: worktree,
     });
     expect(firstTurn.status).toBe('answered');
     await firstManager.closeAll();

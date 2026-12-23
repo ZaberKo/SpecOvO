@@ -119,10 +119,6 @@ export interface StartSpecApplySubagentOptions {
   readonly globalAdmins?: readonly string[];
   /** Flattened single workflow Git worktree (`projects/<project>/worktrees/<slug>/`). */
   readonly worktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly codeWorktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly specWorktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
   readonly bashExecutor?: SandboxedBashExecutor;
@@ -135,8 +131,6 @@ export interface StartSpecApplySubagentOptions {
    */
   readonly useHerdrSupervisor?: boolean;
   readonly useOuterBwrapForHerdr?: boolean;
-  /** @deprecated 4-stage ceilings are retired; accepted as optional no-op for transitional callers. */
-  readonly sandboxStage?: 'post_gate_1' | 'post_gate_2_sync';
   readonly archivedChangeRelativePath?: string;
   /** @deprecated Pre-sync guard is retired; ignored. */
   readonly approvedSpecCommitSha?: string;
@@ -561,8 +555,6 @@ export async function startSpecApplySubagent(
 
   const resolvedWorktreePath = path.resolve(
     options.worktreePath ??
-      options.codeWorktreePath ??
-      options.specWorktreePath ??
       (() => {
         if (!options.specovoHome) {
           throw new AgentRuntimeError(

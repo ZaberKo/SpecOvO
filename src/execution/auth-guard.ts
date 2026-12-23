@@ -3,7 +3,6 @@ import {
   type ExecutionProjectConfig,
   type ExecutionChangeState,
   GateAuthorizationError,
-  type SandboxCeilingStage,
 } from './types.js';
 
 /**
@@ -206,28 +205,4 @@ export function resolveVerifiedGate2Approver(
   }
 
   return candidateApprover;
-}
-
-/**
- * @deprecated 4-stage `bwrap` write ceilings are retired in favor of lightweight
- * per-project isolation. Retained temporarily as a pass-through compatibility helper
- * until Phase 4 removes any remaining legacy callers.
- */
-export function assertStageCeilingAuthorized(
-  project: ExecutionProjectConfig,
-  task: ExecutionChangeState,
-  requestedStage: SandboxCeilingStage,
-  explicitMaintainerId?: string,
-): { stage: SandboxCeilingStage; approvedBy?: string } {
-  if (task.project !== project.name) {
-    throw new GateAuthorizationError(
-      'STAGE_CEILING_DENIED',
-      `Task "${task.slug}" project mismatch ("${task.project}" !== "${project.name}").`,
-    );
-  }
-  if (requestedStage === 'post_gate_2_sync') {
-    const approvedBy = resolveVerifiedGate2Approver(project, task, explicitMaintainerId);
-    return { stage: 'post_gate_2_sync', approvedBy };
-  }
-  return { stage: requestedStage };
 }

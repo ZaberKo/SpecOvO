@@ -745,13 +745,7 @@ export interface HandleThreadMessageInput {
   readonly changeSlug?: string;
   /** Flattened single workflow Git worktree (`projects/<project>/worktrees/<slug>/`). */
   readonly worktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly specWorktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
-  /** @deprecated 4-stage ceilings are retired; accepted as optional no-op for transitional callers. */
-  readonly sandboxStage?: SandboxCeilingStage;
   /** @deprecated Pre-sync guard is retired; ignored. */
   readonly approvedSpecCommitSha?: string;
   readonly coderOverride?: DevelopmentRoleConfig;
@@ -1505,10 +1499,6 @@ export class ThreadOrchestratorManager {
     readonly threadId: string;
     readonly changeSlug?: string;
     readonly worktreePath?: string;
-    /** @deprecated Transitional alias of `worktreePath`. */
-    readonly specWorktreePath?: string;
-    /** @deprecated Transitional alias of `worktreePath`. */
-    readonly codeWorktreePath?: string;
   }): Promise<{
     readonly conversationId: string;
     readonly durableDir: string;
@@ -1516,8 +1506,7 @@ export class ThreadOrchestratorManager {
     readonly resolvedCwd: string;
     readonly workflowState?: Readonly<DurableThreadWorkflowState>;
   }> {
-    const explicitWorktree =
-      input.worktreePath ?? input.codeWorktreePath ?? input.specWorktreePath;
+    const explicitWorktree = input.worktreePath;
     const { session, wokeFromHibernation } = await this.acquireOrWakeSession(
       input.projectConfig,
       input.threadId,
@@ -2273,8 +2262,7 @@ export class ThreadOrchestratorManager {
     input: HandleThreadMessageInput,
   ): Promise<OrchestratorTurnResult> {
     const { projectConfig, threadId, senderId, messageText } = input;
-    const explicitWorktree =
-      input.worktreePath ?? input.codeWorktreePath ?? input.specWorktreePath;
+    const explicitWorktree = input.worktreePath;
 
     if (input.herdrController) {
       this.attachTaskHerdrController(projectConfig.name, threadId, input.herdrController);

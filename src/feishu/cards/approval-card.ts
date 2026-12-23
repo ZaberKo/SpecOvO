@@ -77,10 +77,8 @@ export interface GateApprovalResolution {
   checkedDecisionIds?: string[];
   cloudDocComments?: BatchDocumentComment[];
   isRedOverride?: boolean;
-  /** Legacy compatibility field retained as `"dm_card"` until Phase 4 updates `src/workflow/types.ts`. */
-  source: "dm_card";
-  /** Actual delivery surface where the resolution occurred (`"thread_card"` or `"dm_card"`). */
-  deliverySurface?: "thread_card" | "dm_card";
+  /** Delivery surface where the resolution occurred (`"thread_card"` or `"dm_card"`). */
+  source: "thread_card" | "dm_card";
   resolvedAt: string;
 }
 
@@ -457,8 +455,8 @@ export function buildMaintainerApprovalCard(
   // 3. Resolved / Locked State
   if (params.resolution) {
     const isLegacyDm =
-      params.resolution.deliverySurface === "dm_card" ||
-      (params.resolution.deliverySurface === undefined && deliveryMode === "dm");
+      params.resolution.source === "dm_card" ||
+      (params.resolution.source === undefined && deliveryMode === "dm");
     const lockLabel = isLegacyDm
       ? `Handled by ${params.resolution.handledByName}: ${params.resolution.decision}`
       : params.resolution.decision === "Approved"
@@ -1379,7 +1377,7 @@ export class ApprovalCardsController {
     // Already resolved card lock
     if (this.resolution) {
       const lockedMessage =
-        this.resolution.deliverySurface === "thread_card"
+        this.resolution.source === "thread_card"
           ? this.resolution.decision === "Approved"
             ? `Already approved by ${this.resolution.handledByName}.`
             : `Changes already requested by ${this.resolution.handledByName}.`
@@ -1908,8 +1906,7 @@ export class ApprovalCardsController {
       ...(params.checkedDecisionIds ? { checkedDecisionIds: params.checkedDecisionIds } : {}),
       ...(params.cloudDocComments ? { cloudDocComments: params.cloudDocComments } : {}),
       ...(params.isRedOverride ? { isRedOverride: true } : {}),
-      source: "dm_card",
-      deliverySurface: params.source,
+      source: params.source,
       resolvedAt,
     };
 

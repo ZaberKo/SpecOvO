@@ -171,14 +171,6 @@ export interface TaskAgentState {
   readonly codeBaseSha?: string;
   readonly codeTargetBranch?: string;
   readonly worktreePath?: string;
-  /** @deprecated Transitional alias of `branch`. */
-  readonly specBranch?: string;
-  /** @deprecated Transitional alias of `branch`. */
-  readonly codeBranch?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly specWorktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly codeWorktreePath?: string;
   readonly revisionRound?: number;
   readonly reworkRound?: number;
   readonly riskTier?: RiskTier;
@@ -247,10 +239,6 @@ export interface SandboxedBashRequest {
   readonly projectId: string;
   readonly changeSlug?: string;
   readonly worktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly specWorktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly codeWorktreePath?: string;
   /** @deprecated Per-sender mount toggling is retired; ignored. */
   readonly projectWriteAuthorized?: boolean;
   readonly env?: Readonly<Record<string, string>>;

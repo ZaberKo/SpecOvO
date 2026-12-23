@@ -645,7 +645,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(JSON.stringify(resetProjAll.card?.data)).toContain('"content":"global"');
 
     // 9b. Advanced Config Card exposes idleTimeoutMinutes (default 30) and herdrIdleTimeoutMinutes (default 15),
-    //     validates invalid values cleanly, and sendProjectConfigCardToGroup replies in-thread!
+    //     accepts 0 to disable idle eviction (and re-saves cleanly with 0 on disk), validates invalid values,
+    //     and sendProjectConfigCardToGroup replies in-thread!
     const advProjCard = controller.buildProjectConfigCard("demo-app", { showAdvanced: true });
     expect(findElementById(advProjCard.body.elements, "w_idle")).toMatchObject({
       tag: "input",
@@ -655,7 +656,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       tag: "input",
       default_value: "15",
     });
-    const invalidIdleRes = await controller.handleCardAction({
+
+    const saveZeroIdleRes = await controller.handleCardAction({
       operator: { open_id: "ou_maint_a" },
       action: {
         value: {
@@ -667,11 +669,146 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         form_value: {
           ...extractRenderedFormDefaults(advProjCard),
           w_idle: "0",
+          d_idle: "0",
+        },
+      },
+    });
+    expect(saveZeroIdleRes.toast?.type).toBe("success");
+    expect(store.readProjectOverrideConfig("demo-app")?.workflow?.idleTimeoutMinutes).toBe(0);
+    expect(store.readProjectOverrideConfig("demo-app")?.development?.herdrIdleTimeoutMinutes).toBe(0);
+    expect(store.resolveEffectiveConfig("demo-app").workflow.idleTimeoutMinutes).toBe(0);
+    expect(store.resolveEffectiveConfig("demo-app").development.herdrIdleTimeoutMinutes).toBe(0);
+
+    // Re-render Advanced mode with `0` persisted on disk and save again without editing inputs.
+    const advProjCardWithZero = controller.buildProjectConfigCard("demo-app", { showAdvanced: true });
+    expect(findElementById(advProjCardWithZero.body.elements, "w_idle")).toMatchObject({
+      tag: "input",
+      default_value: "0",
+    });
+    expect(findElementById(advProjCardWithZero.body.elements, "d_idle")).toMatchObject({
+      tag: "input",
+      default_value: "0",
+    });
+    const reSaveZeroIdleRes = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: extractRenderedFormDefaults(advProjCardWithZero),
+      },
+    });
+    expect(reSaveZeroIdleRes.toast?.type).toBe("success");
+    expect(store.readProjectOverrideConfig("demo-app")?.workflow?.idleTimeoutMinutes).toBe(0);
+    expect(store.readProjectOverrideConfig("demo-app")?.development?.herdrIdleTimeoutMinutes).toBe(0);
+
+    // Also verify saving `w_idle: "0"` and `d_idle: "0"` on Global Config succeeds and re-saves cleanly.
+    const advGlobalCard = controller.buildGlobalConfigCard({ showAdvanced: true });
+    const saveGlobalZeroRes = await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: {
+          ...extractRenderedFormDefaults(advGlobalCard),
+          w_idle: "0",
+          d_idle: "0",
+        },
+      },
+    });
+    expect(saveGlobalZeroRes.toast?.type).toBe("success");
+    expect(store.readGlobalConfig().workflow?.idleTimeoutMinutes).toBe(0);
+    expect(store.readGlobalConfig().development?.herdrIdleTimeoutMinutes).toBe(0);
+    const advGlobalCardWithZero = controller.buildGlobalConfigCard({ showAdvanced: true });
+    expect(findElementById(advGlobalCardWithZero.body.elements, "w_idle")).toMatchObject({
+      tag: "input",
+      default_value: "0",
+    });
+    expect(findElementById(advGlobalCardWithZero.body.elements, "d_idle")).toMatchObject({
+      tag: "input",
+      default_value: "0",
+    });
+    const reSaveGlobalZeroRes = await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: extractRenderedFormDefaults(advGlobalCardWithZero),
+      },
+    });
+    expect(reSaveGlobalZeroRes.toast?.type).toBe("success");
+
+    // Restore global defaults (30 / 15) and reset project override so downstream checks start cleanly.
+    await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: {
+          ...extractRenderedFormDefaults(advGlobalCardWithZero),
+          w_idle: "30",
+          d_idle: "15",
+        },
+      },
+    });
+    await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.RESET_ALL,
+        },
+      },
+    });
+
+    const invalidIdleRes = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: {
+          ...extractRenderedFormDefaults(advProjCard),
+          w_idle: "-1",
         },
       },
     });
     expect(invalidIdleRes.toast?.type).toBe("error");
     expect(invalidIdleRes.toast?.content).toContain("Workflow Idle Timeout");
+
+    const outOfRangeIdleRes = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: {
+          ...extractRenderedFormDefaults(advProjCard),
+          w_idle: "1441",
+        },
+      },
+    });
+    expect(outOfRangeIdleRes.toast?.type).toBe("error");
+    expect(outOfRangeIdleRes.toast?.content).toContain("Workflow Idle Timeout");
 
     const invalidHerdrRes = await controller.handleCardAction({
       operator: { open_id: "ou_maint_a" },

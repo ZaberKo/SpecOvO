@@ -1,7 +1,6 @@
 import {
   StreamingReplyCardSession,
   defaultStreamingReplyFoldRegistry,
-  type ConclusionFoldOptions,
   type StreamingReplyFoldRegistry,
 } from '../feishu/cards/index.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
@@ -56,7 +55,6 @@ export interface StreamOrchestratorTurnOptions<T extends { readonly replyText: s
   readonly canonicalThreadId: string;
   readonly initialStatus?: string;
   readonly foldRegistry?: StreamingReplyFoldRegistry;
-  readonly foldOptions?: ConclusionFoldOptions;
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly runTurn: (
     onToolStep: (stepDescription: string) => Promise<void>,
@@ -102,7 +100,6 @@ export async function streamOrchestratorTurnInThread<
     replyToMessageId: anchorId,
     initialStatus: options.initialStatus ?? 'Thinking...',
     foldRegistry,
-    ...(options.foldOptions ? { foldOptions: options.foldOptions } : {}),
   });
 
   if (started.threadId && started.threadId !== options.canonicalThreadId) {

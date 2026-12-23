@@ -8,7 +8,6 @@ import {
   KeyedAsyncMutex,
   SingleRepoMerger,
   SingleWorktreeManager,
-  SpecFirstMerger,
   getCommitParents,
   getRefSha,
   getSymbolicHeadBranch,
@@ -76,8 +75,6 @@ describe('SingleRepoMerger & single-repo git revert (Task 2.1)', () => {
   });
 
   it('merges specovo/<slug> onto codeTargetBranch via --no-ff (direct checkout) carrying code and <repo>/spec/ atomically and reverts both in one commit', async () => {
-    expect(SpecFirstMerger).toBe(SingleRepoMerger);
-
     const wt = await manager.provisionWorktree({ project, slug: 'feat-session' });
 
     // Commit both code and synced `<worktree>/spec/` archive in the single worktree

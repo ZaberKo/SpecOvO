@@ -76,8 +76,7 @@ export class OrchestratorSpecRevisionAuthor implements SpecRevisionAuthor {
       senderId: request.operatorId,
       messageText: buildBatchRevisionPrompt(request),
       changeSlug: request.task.slug,
-      specWorktreePath: request.specWorktreePath,
-      codeWorktreePath: request.specWorktreePath,
+      worktreePath: request.specWorktreePath,
       allowBatchQuestions: true,
     });
 

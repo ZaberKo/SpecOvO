@@ -46,7 +46,6 @@ import {
   type OrchestratorThinkingLevel,
   type ProgressHeartbeatEvent,
   type ResolvedDevelopmentRoles,
-  type SandboxCeilingStage,
   type SandboxedBashExecutor,
   type WorkflowCompactionSettings,
   type WorktreeLifecyclePort,
@@ -163,12 +162,6 @@ export interface GenericSubagentOptions {
   readonly changeSlug?: string;
   readonly threadId?: string;
   readonly worktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly specWorktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly codeWorktreePath?: string;
-  /** @deprecated 4-stage ceilings are retired; accepted as optional no-op for transitional callers. */
-  readonly sandboxStage?: SandboxCeilingStage;
   /** @deprecated Pre-sync guard is retired; ignored. */
   readonly baseBranch?: string;
   /** @deprecated Pre-sync guard is retired; ignored. */
@@ -273,8 +266,7 @@ export async function startGenericSubagent(
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? (mode === 'async' ? 30_000 : 0);
   const changeSlug = options.changeSlug ?? 'generic';
   const threadId = options.threadId ?? 'thread';
-  const activeWorktree =
-    options.worktreePath ?? options.codeWorktreePath ?? options.specWorktreePath;
+  const activeWorktree = options.worktreePath;
 
   const stagedDirs = options.specovoHome ? ensurePlatformSkillsStaged(options.specovoHome) : undefined;
   const resolvedWorkflowSkillsDir = options.workflowSkillsDirPath ?? stagedDirs?.workflowSkillsDir;
@@ -289,11 +281,7 @@ export async function startGenericSubagent(
     worktreePath: activeWorktree,
     artifactsDirPath: options.artifactsDirPath,
     skillDirs: [resolvedWorkflowSkillsDir, resolvedSubagentSkillsDir],
-    extraReadableRoots: [
-      ...(options.readableRoots ?? []),
-      options.specWorktreePath,
-      options.codeWorktreePath,
-    ],
+    extraReadableRoots: options.readableRoots,
     extraWritableRoots: options.writableRoots,
     extraReadOnlyPaths: options.readOnlyPaths,
     maskedRoots: options.maskedRoots,

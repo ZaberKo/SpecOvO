@@ -350,7 +350,7 @@ function resolveEffectiveIdleTimeouts(params: {
 }
 
 /**
- * Validates positive integer idle timeout input (`1..1440` minutes).
+ * Validates non-negative integer idle timeout input (`0..1440` minutes; `0` disables idle eviction).
  * Blank input resolves cleanly to `fallbackMinutes`.
  */
 export function parseIdleTimeoutMinutesInput(
@@ -365,14 +365,14 @@ export function parseIdleTimeoutMinutesInput(
   if (!/^\d+$/.test(trimmed)) {
     return {
       ok: false,
-      reason: `${label} must be a whole number of minutes (1–${MAX_IDLE_TIMEOUT_MINUTES}).`,
+      reason: `${label} must be a whole number of minutes (0–${MAX_IDLE_TIMEOUT_MINUTES}; 0 disables).`,
     };
   }
   const value = Number.parseInt(trimmed, 10);
-  if (!Number.isFinite(value) || value < 1 || value > MAX_IDLE_TIMEOUT_MINUTES) {
+  if (!Number.isFinite(value) || value < 0 || value > MAX_IDLE_TIMEOUT_MINUTES) {
     return {
       ok: false,
-      reason: `${label} must be between 1 and ${MAX_IDLE_TIMEOUT_MINUTES} minutes.`,
+      reason: `${label} must be between 0 and ${MAX_IDLE_TIMEOUT_MINUTES} minutes (0 disables).`,
     };
   }
   return { ok: true, minutes: value };
@@ -991,7 +991,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       {
         tag: "markdown",
         element_id: "hdr_idle",
-        content: "**Idle Reclamation Timeouts (minutes)**",
+        content: "**Idle Reclamation Timeouts (minutes; 0 disables)**",
       },
       {
         tag: "column_set",
@@ -1012,7 +1012,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
                 label: { tag: "plain_text", content: "Workflow Idle (min)" },
                 placeholder: {
                   tag: "plain_text",
-                  content: `Default: ${DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES}`,
+                  content: `Default: ${DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES} (0 disables)`,
                 },
                 default_value: String(idleTimeouts.workflowIdleTimeoutMinutes),
               },
@@ -1031,7 +1031,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
                 label: { tag: "plain_text", content: "Herdr Idle (min)" },
                 placeholder: {
                   tag: "plain_text",
-                  content: `Default: ${DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES}`,
+                  content: `Default: ${DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES} (0 disables)`,
                 },
                 default_value: String(idleTimeouts.herdrIdleTimeoutMinutes),
               },

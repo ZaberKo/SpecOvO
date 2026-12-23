@@ -479,8 +479,7 @@ export function createDaemonWorkflowHandlers(
           projectConfig,
           threadId: session.threadId,
           changeSlug: session.task.slug,
-          specWorktreePath: worktreePath,
-          codeWorktreePath: worktreePath,
+          worktreePath,
         });
         return {
           hibernate: async () => {

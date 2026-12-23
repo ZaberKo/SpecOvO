@@ -343,9 +343,7 @@ export function createSpecovoWorkflowRuntime(
           messageText: effectiveMessageText,
           messageId: turn.messageId,
           ...(task ? { changeSlug: task.slug } : {}),
-          ...(worktreePath
-            ? { specWorktreePath: worktreePath, codeWorktreePath: worktreePath }
-            : {}),
+          ...(worktreePath ? { worktreePath } : {}),
           ...(artifactsDirPath ? { artifactsDirPath } : {}),
           ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
           onToolStep,

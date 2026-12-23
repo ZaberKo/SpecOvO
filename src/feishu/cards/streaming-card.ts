@@ -31,25 +31,6 @@ export const STREAMING_ZOOM_LEVELS = [
   { level: 1 as TextFoldLevelNumber, label: "Full", elementId: "tf_lv_full" },
 ] as const;
 
-/**
- * @deprecated Retained temporarily for backwards compile compatibility with legacy callers;
- * authentic TextFold uses deterministic `MIN_WORDS = 80` and `MIN_HIDDEN = 0.25`.
- */
-export interface ConclusionFoldOptions {
-  maxVisibleWords?: number;
-  maxVisibleChars?: number;
-  maxVisibleLines?: number;
-}
-
-/**
- * @deprecated Retained temporarily for backwards compile compatibility; prefer `fold()` and `worthFolding()` from `./textfold.js`.
- */
-export interface FoldedReplyResult {
-  isFolded: boolean;
-  visibleConclusion: string;
-  foldedDetails?: string;
-}
-
 export interface StreamingReplyCardState {
   phase: "streaming" | "completed";
   currentStatus?: string;
@@ -59,8 +40,6 @@ export interface StreamingReplyCardState {
   foldLevel?: TextFoldLevelNumber;
   /** Stable identifier carried in zoom button callbacks to re-fold in-place. */
   replyId?: string;
-  /** @deprecated Legacy option retained for backwards compile compatibility. */
-  foldOptions?: ConclusionFoldOptions;
 }
 
 const RAW_GIT_DIFF_FENCE_RE =
@@ -99,33 +78,6 @@ export function stripRawDiffWalls(text: string): string {
     sanitized = kept.join("\n");
   }
   return sanitized.trim();
-}
-
-/**
- * @deprecated Replaced by authentic TextFold AST folding in `./textfold.js` (`fold`, `worthFolding`).
- * Kept as a thin compatibility wrapper until Phase 4 cleans up any remaining external references.
- */
-export function foldConclusionFirstReply(
-  rawText: string,
-  _options: ConclusionFoldOptions = {},
-): FoldedReplyResult {
-  const cleaned = stripRawDiffWalls(rawText);
-  if (!cleaned) {
-    return { isFolded: false, visibleConclusion: "" };
-  }
-  const points = fold(cleaned, 3);
-  if (!worthFolding(cleaned, points.text)) {
-    return {
-      isFolded: false,
-      visibleConclusion: cleaned,
-    };
-  }
-  const brief = fold(cleaned, 2);
-  return {
-    isFolded: true,
-    visibleConclusion: worthFolding(cleaned, brief.text) ? brief.text : points.text,
-    foldedDetails: cleaned,
-  };
 }
 
 function resolveDefaultCompletedFoldLevel(cleanedMarkdown: string): TextFoldLevelNumber {
@@ -443,8 +395,6 @@ export interface StreamingReplySessionStartParams {
   foldRegistry?: StreamingReplyFoldRegistry;
   /** Optional explicit initial completed zoom level override. */
   defaultFoldLevel?: TextFoldLevelNumber;
-  /** @deprecated Legacy option retained for backwards compile compatibility. */
-  foldOptions?: ConclusionFoldOptions;
 }
 
 /**
@@ -463,7 +413,6 @@ export class StreamingReplyCardSession {
   private readonly toolSteps: string[] = [];
   private currentText = "";
   private activeFoldLevel?: TextFoldLevelNumber;
-  private foldOptions?: ConclusionFoldOptions;
   private writeQueue: Promise<void> = Promise.resolve();
   private lastStreamPushAtMs = 0;
   private pendingStreamTimer: NodeJS.Timeout | null = null;
@@ -525,7 +474,6 @@ export class StreamingReplyCardSession {
       this.foldRegistry = params.foldRegistry;
     }
     this.activeFoldLevel = params.defaultFoldLevel;
-    this.foldOptions = params.foldOptions;
     if (params.initialStatus?.trim()) {
       this.currentStatus = params.initialStatus.trim();
     }
@@ -536,7 +484,6 @@ export class StreamingReplyCardSession {
       toolSteps: this.toolSteps,
       text: this.currentText,
       replyId: this.replyId,
-      foldOptions: this.foldOptions,
     });
 
     const createRes = await this.client.cardkit.v1.card.create({
@@ -650,7 +597,6 @@ export class StreamingReplyCardSession {
         toolSteps: this.toolSteps,
         text: this.currentText,
         replyId: this.replyId,
-        foldOptions: this.foldOptions,
       });
       await this.pushFullCardUpdate(updatedCard);
     });
@@ -762,7 +708,6 @@ export class StreamingReplyCardSession {
       text: this.currentText,
       foldLevel: resolvedLevel,
       replyId: this.replyId,
-      foldOptions: this.foldOptions,
     });
 
     await this.enqueueWrite(async () => {
@@ -825,7 +770,6 @@ export class StreamingReplyCardSession {
       text: this.currentText,
       foldLevel: nextLevel,
       replyId: this.replyId,
-      foldOptions: this.foldOptions,
     });
 
     if (this.cardId) {

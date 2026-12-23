@@ -345,8 +345,6 @@ export class SingleRepoMerger {
               project,
               task,
               worktreePath,
-              specWorktreePath: worktreePath,
-              codeWorktreePath: worktreePath,
               targetBranch: codeTargetBranch,
               previousMergeBaseSha: mergeBaseSha,
               latestBaseSha,
@@ -681,8 +679,3 @@ export class SingleRepoMerger {
     });
   }
 }
-
-/** @deprecated Alias of `SingleRepoMerger` retained for Phase-4 wiring. */
-export const SpecFirstMerger = SingleRepoMerger;
-/** @deprecated Alias of `SingleRepoMerger` retained for Phase-4 wiring. */
-export type SpecFirstMerger = SingleRepoMerger;

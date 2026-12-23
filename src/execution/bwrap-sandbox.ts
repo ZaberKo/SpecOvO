@@ -776,8 +776,7 @@ export class BwrapSandbox {
       readonly callerRole?: BwrapExecOptions['callerRole'];
       readonly projectId?: string;
       readonly changeSlug?: string;
-      readonly specWorktreePath?: string;
-      readonly codeWorktreePath?: string;
+      readonly worktreePath?: string;
       readonly projectWriteAuthorized?: boolean;
       readonly env?: Readonly<Record<string, string>>;
       readonly timeoutMs?: number;

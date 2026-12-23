@@ -84,10 +84,6 @@ export type ExecutionChangeState = Pick<WorkflowState, 'slug' | 'project' | 'sta
   /** @deprecated Legacy dual-repo fields retained only as optional structural keys during Phase-4 migration. */
   specBranch?: string;
   /** @deprecated Legacy dual-repo field retained only during Phase-4 migration. */
-  specWorktreePath?: string;
-  /** @deprecated Legacy dual-repo field retained only during Phase-4 migration. */
-  codeWorktreePath?: string;
-  /** @deprecated Legacy dual-repo field retained only during Phase-4 migration. */
   specCommitSha?: string;
 };
 
@@ -223,10 +219,6 @@ export interface CodeReconciliationContext {
   project: ExecutionProjectConfig;
   task: ExecutionChangeState;
   worktreePath: string;
-  /** Alias of `worktreePath` for downstream callers during Phase-4 migration. */
-  specWorktreePath: string;
-  /** Alias of `worktreePath` for downstream callers during Phase-4 migration. */
-  codeWorktreePath: string;
   targetBranch: string;
   previousMergeBaseSha: string;
   latestBaseSha: string;

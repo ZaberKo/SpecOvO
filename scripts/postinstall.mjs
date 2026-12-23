@@ -146,6 +146,9 @@ function bootstrapFallbackSkeleton(specovoHome) {
     specovoHome,
     path.join(specovoHome, 'schemas'),
     path.join(specovoHome, 'skills'),
+    path.join(specovoHome, 'durable'),
+    path.join(specovoHome, 'durable', 'dm'),
+    path.join(specovoHome, 'durable', 'unbound'),
     path.join(specovoHome, 'projects'),
     path.join(specovoHome, 'lark-home'),
   ]) {

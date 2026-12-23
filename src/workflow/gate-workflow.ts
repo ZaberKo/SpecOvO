@@ -823,8 +823,7 @@ export class GateWorkflowEngine {
           senderName: wakeEvent.approvedByName,
           messageText: wakePrompt,
           changeSlug: updatedTask.slug,
-          specWorktreePath: worktreePath,
-          codeWorktreePath: worktreePath,
+          worktreePath,
           artifactsDirPath,
           ...(updatedTask.coder ? { coderOverride: updatedTask.coder } : {}),
           ...(updatedTask.reviewer ? { reviewerOverride: updatedTask.reviewer } : {}),
@@ -948,8 +947,7 @@ export class GateWorkflowEngine {
           senderName: wakeEvent.requestedByName,
           messageText: wakePrompt,
           changeSlug: updatedTask.slug,
-          specWorktreePath: worktreePath,
-          codeWorktreePath: worktreePath,
+          worktreePath,
           artifactsDirPath,
           ...(updatedTask.coder ? { coderOverride: updatedTask.coder } : {}),
           ...(updatedTask.reviewer ? { reviewerOverride: updatedTask.reviewer } : {}),
@@ -1078,8 +1076,7 @@ export class GateWorkflowEngine {
   ): Promise<CodeReconciliationResult> {
     const project = this.store.readProjectConfig(projectId);
     const task = this.store.readWorkflowState(projectId, slug);
-    const worktreePath =
-      context.worktreePath ?? context.codeWorktreePath ?? context.specWorktreePath;
+    const worktreePath = context.worktreePath;
     await this.updateProgressCard(projectId, slug, {
       stage: 'merging',
       currentAction: `Reconciling with advanced ${context.targetBranch} via Coder + fresh Reviewer`,
@@ -1102,8 +1099,7 @@ export class GateWorkflowEngine {
       projectConfig: project,
       taskState: task,
       globalAdmins: this.store.readFeishuConfig().globalAdmins,
-      codeWorktreePath: worktreePath,
-      specWorktreePath: worktreePath,
+      worktreePath,
       bashExecutor: this.bashExecutor,
       useHerdrSupervisor: this.options.useHerdrSupervisor ?? false,
       ...(context.archiveRelativePath
@@ -1194,9 +1190,12 @@ export class GateWorkflowEngine {
     if (!this.options.useHerdrSupervisor) {
       return undefined;
     }
+    const effective = this.store.resolveEffectiveConfig(project.name, task.slug);
+    const herdrIdleTimeoutMinutes = effective.development.herdrIdleTimeoutMinutes;
     const key = this.taskKey(project.name, task.slug);
     const existing = this.taskHerdrControllers.get(key);
     if (existing) {
+      existing.setIdleTimeoutMinutes(herdrIdleTimeoutMinutes);
       this.orchestrator.attachTaskHerdrController(project.name, task.threadId, existing);
       return existing;
     }
@@ -1205,11 +1204,10 @@ export class GateWorkflowEngine {
       specovoHome: this.store.homeDir,
       project,
       task,
-      codeWorktreePath: worktreePath,
-      specWorktreePath: worktreePath,
+      worktreePath,
       artifactsDirPath: this.worktreeManager.getArtifactsPath(project.name, task.slug),
       skillsDirPath: this.store.paths.developmentSkillsDir,
-      sandboxStage: 'post_gate_1',
+      herdrIdleTimeoutMinutes,
     });
     await controller.ensureStarted();
     this.taskHerdrControllers.set(key, controller);
@@ -1339,6 +1337,10 @@ export class GateWorkflowEngine {
     const worktreePath = this.worktreeManager.getWorktreePath(project.name, slug);
     const artifactsDirPath = this.worktreeManager.getArtifactsPath(project.name, slug);
     const herdrController = this.taskHerdrControllers.get(key);
+    if (herdrController) {
+      const effective = this.store.resolveEffectiveConfig(project.name, slug);
+      herdrController.setIdleTimeoutMinutes(effective.development.herdrIdleTimeoutMinutes);
+    }
     const outputText = event.answerText.trim() || event.errorMessage?.trim() || '(no output)';
 
     const wakeMessage = [
@@ -1373,8 +1375,7 @@ export class GateWorkflowEngine {
           senderId: wakeSenderId,
           messageText: wakeMessage,
           changeSlug: slug,
-          specWorktreePath: worktreePath,
-          codeWorktreePath: worktreePath,
+          worktreePath,
           artifactsDirPath,
           ...(task.coder ? { coderOverride: task.coder } : {}),
           ...(task.reviewer ? { reviewerOverride: task.reviewer } : {}),
@@ -1679,8 +1680,7 @@ export class GateWorkflowEngine {
           senderId: operatorId,
           messageText: retryPrompt,
           changeSlug: slug,
-          specWorktreePath: worktreePath,
-          codeWorktreePath: worktreePath,
+          worktreePath,
           artifactsDirPath,
           ...(updatedTask.coder ? { coderOverride: updatedTask.coder } : {}),
           ...(updatedTask.reviewer ? { reviewerOverride: updatedTask.reviewer } : {}),

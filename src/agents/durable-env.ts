@@ -54,10 +54,6 @@ export interface SandboxedEnvPolicy {
   /** Files or directories mounted strictly read-only (`--ro-bind` / `EROFS` on write). */
   readonly readOnlyPaths?: readonly string[];
   readonly worktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly specWorktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly codeWorktreePath?: string;
   readonly readOnlyMode?: boolean;
   readonly bashExecutor: SandboxedBashExecutor;
 }
@@ -355,10 +351,7 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
       );
     }
 
-    const activeWorktree =
-      this.policy.worktreePath ??
-      this.policy.codeWorktreePath ??
-      this.policy.specWorktreePath;
+    const activeWorktree = this.policy.worktreePath;
 
     try {
       let streamedLive = false;
@@ -370,16 +363,6 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         projectId: this.policy.projectId,
         changeSlug: this.policy.changeSlug,
         ...(activeWorktree ? { worktreePath: activeWorktree } : {}),
-        ...(this.policy.specWorktreePath
-          ? { specWorktreePath: this.policy.specWorktreePath }
-          : activeWorktree
-            ? { specWorktreePath: activeWorktree }
-            : {}),
-        ...(this.policy.codeWorktreePath
-          ? { codeWorktreePath: this.policy.codeWorktreePath }
-          : activeWorktree
-            ? { codeWorktreePath: activeWorktree }
-            : {}),
         env: options?.env,
         timeoutMs: options?.timeout,
         signal: context.abortSignal,
@@ -650,10 +633,6 @@ export interface UnifiedBwrapBashToolOptions {
     readonly cwd: string;
     readonly changeSlug?: string;
     readonly worktreePath?: string;
-    /** @deprecated Transitional alias of `worktreePath`. */
-    readonly specWorktreePath?: string;
-    /** @deprecated Transitional alias of `worktreePath`. */
-    readonly codeWorktreePath?: string;
     readonly env?: Readonly<Record<string, string>>;
   };
 }
@@ -674,8 +653,7 @@ export function createUnifiedBwrapBashTool(
       const args = rawArgs as { command: string; timeoutMs?: number };
       await options.onStep?.(args.command);
       const target = options.getExecutionTarget();
-      const activeWorktree =
-        target.worktreePath ?? target.codeWorktreePath ?? target.specWorktreePath;
+      const activeWorktree = target.worktreePath;
 
       const result = await options.bashExecutor({
         command: args.command,
@@ -685,16 +663,6 @@ export function createUnifiedBwrapBashTool(
         projectId: target.projectId,
         changeSlug: target.changeSlug,
         ...(activeWorktree ? { worktreePath: activeWorktree } : {}),
-        ...(target.specWorktreePath
-          ? { specWorktreePath: target.specWorktreePath }
-          : activeWorktree
-            ? { specWorktreePath: activeWorktree }
-            : {}),
-        ...(target.codeWorktreePath
-          ? { codeWorktreePath: target.codeWorktreePath }
-          : activeWorktree
-            ? { codeWorktreePath: activeWorktree }
-            : {}),
         ...(target.env ? { env: target.env } : {}),
         timeoutMs: args.timeoutMs,
         signal: context.abortSignal,

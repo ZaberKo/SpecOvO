@@ -65,10 +65,6 @@ export interface TaskHerdrSessionControllerOptions {
   readonly task: TaskAgentState;
   /** Flattened single workflow Git worktree (`projects/<project>/worktrees/<slug>/`). */
   readonly worktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath`. */
-  readonly codeWorktreePath?: string;
-  /** @deprecated Transitional alias of `worktreePath` (or legacy spec worktree path). */
-  readonly specWorktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
   readonly runtimeDirPath?: string;
@@ -79,8 +75,6 @@ export interface TaskHerdrSessionControllerOptions {
    * by default (`true`) so every spawned pane and coding harness inherits the lightweight project boundary.
    */
   readonly useOuterBwrap?: boolean;
-  /** @deprecated 4-stage ceilings are retired; accepted as optional no-op for transitional callers. */
-  readonly sandboxStage?: 'post_gate_1' | 'post_gate_2_sync';
   /**
    * Idle daemon reclamation timeout in milliseconds (`0` disables).
    * Takes precedence over `herdrIdleTimeoutMinutes` when supplied.
@@ -403,7 +397,6 @@ export class TaskHerdrSessionController {
   public readonly socketPath: string;
   public readonly configPath: string;
   public readonly herdrBinary: string;
-  public readonly idleTimeoutMs: number;
 
   private readonly project: ProjectAgentConfig;
   private readonly task: TaskAgentState;
@@ -414,7 +407,9 @@ export class TaskHerdrSessionController {
   private readonly useOuterBwrap: boolean;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly startupTimeoutMs: number;
-  private readonly idleCheckIntervalMs: number;
+  private readonly explicitIdleCheckIntervalMs?: number;
+  private _idleTimeoutMs: number;
+  private idleCheckIntervalMs: number;
   private readonly onIdleReclaimed?: () => void;
   private readonly nowFn: () => number;
 
@@ -444,12 +439,16 @@ export class TaskHerdrSessionController {
     this.bwrapSandbox = options.bwrapSandbox ?? new BwrapSandbox();
     this.useOuterBwrap = options.useOuterBwrap ?? true;
     this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
-    this.idleTimeoutMs = resolveIdleTimeoutMs(options);
-    this.idleCheckIntervalMs =
+    this.explicitIdleCheckIntervalMs =
       options.idleCheckIntervalMs !== undefined
         ? Math.max(10, Math.floor(options.idleCheckIntervalMs))
-        : this.idleTimeoutMs > 0
-          ? Math.max(25, Math.min(Math.floor(this.idleTimeoutMs / 2), 30_000))
+        : undefined;
+    this._idleTimeoutMs = resolveIdleTimeoutMs(options);
+    this.idleCheckIntervalMs =
+      this.explicitIdleCheckIntervalMs !== undefined
+        ? this.explicitIdleCheckIntervalMs
+        : this._idleTimeoutMs > 0
+          ? Math.max(25, Math.min(Math.floor(this._idleTimeoutMs / 2), 30_000))
           : 0;
     this.onIdleReclaimed = options.onIdleReclaimed;
     this.nowFn = options.now ?? Date.now;
@@ -460,19 +459,9 @@ export class TaskHerdrSessionController {
     const defaultWorktree = path.join(projectWorktreesRoot, this.changeSlug);
     const defaultArtifactsDir = path.join(projectArtifactsRoot, this.changeSlug);
 
-    const resolvedWorktree =
-      options.worktreePath ??
-      options.codeWorktreePath ??
-      options.specWorktreePath ??
-      defaultWorktree;
+    const resolvedWorktree = options.worktreePath ?? defaultWorktree;
     this.worktreePath = assertWithinDirectoryBoundary(projectWorktreesRoot, resolvedWorktree);
-
-    const explicitSpecPath =
-      options.specWorktreePath &&
-      path.resolve(options.specWorktreePath) !== this.worktreePath
-        ? assertWithinDirectoryBoundary(projectWorktreesRoot, options.specWorktreePath)
-        : path.join(this.worktreePath, 'spec');
-    this.specRootPath = explicitSpecPath;
+    this.specRootPath = path.join(this.worktreePath, 'spec');
 
     this.artifactsDirPath = assertWithinDirectoryBoundary(
       projectDir,
@@ -489,6 +478,36 @@ export class TaskHerdrSessionController {
     this.shortRuntimeDir = resolveShortTaskRuntimeSocketDir(this.runtimeDir);
     this.socketPath = path.join(this.shortRuntimeDir, 'h.sock');
     this.configPath = path.join(this.shortRuntimeDir, 'c.toml');
+  }
+
+  public get idleTimeoutMs(): number {
+    return this._idleTimeoutMs;
+  }
+
+  /**
+   * Dynamically updates the controller's idle daemon reclamation timeout (in minutes; `0` disables)
+   * when effective configuration changes between turns or wakes, re-arming or stopping the live
+   * idle monitor immediately as appropriate.
+   */
+  public setIdleTimeoutMinutes(minutes: number): void {
+    const nextIdleTimeoutMs =
+      Number.isFinite(minutes) && minutes > 0 ? Math.floor(minutes * 60_000) : 0;
+    if (nextIdleTimeoutMs === this._idleTimeoutMs) {
+      return;
+    }
+    this._idleTimeoutMs = nextIdleTimeoutMs;
+    this.idleCheckIntervalMs =
+      this.explicitIdleCheckIntervalMs !== undefined
+        ? this.explicitIdleCheckIntervalMs
+        : nextIdleTimeoutMs > 0
+          ? Math.max(25, Math.min(Math.floor(nextIdleTimeoutMs / 2), 30_000))
+          : 0;
+    if (this._idleTimeoutMs <= 0) {
+      this.stopIdleMonitor();
+      this.idleSinceMs = null;
+    } else if (this.isDaemonRunning() && !this.disposed) {
+      this.startIdleMonitor();
+    }
   }
 
   public isDaemonRunning(): boolean {

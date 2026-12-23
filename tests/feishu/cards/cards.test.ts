@@ -8,7 +8,7 @@ import {
   buildThreadProgressCard,
   CardSchemaViolationError,
   escapeCardMarkdownText,
-  foldConclusionFirstReply,
+  isMarkdownFoldable,
   parseTasksMarkdownChecklist,
   PROGRESS_CARD_ACTIONS,
   sanitizeCardUrl,
@@ -236,7 +236,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const started = await session.start({
         replyToMessageId: "om_root_1",
         initialStatus: "Searching codebase files...",
-        foldOptions: { maxVisibleWords: 25, maxVisibleChars: 180 },
       });
       expect(started.cardId).toBe("card_1");
       expect(started.threadId).toBe("omt_thread_1");
@@ -314,9 +313,13 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
     });
 
     it("keeps short answers unfolded and strips accidental raw Git diffs", () => {
-      const shortFold = foldConclusionFirstReply("Confirmed: default timeout is 30 seconds.");
-      expect(shortFold.isFolded).toBe(false);
-      expect(shortFold.foldedDetails).toBeUndefined();
+      expect(isMarkdownFoldable("Confirmed: default timeout is 30 seconds.")).toBe(false);
+      const shortCard = buildStreamingReplyCard({
+        phase: "completed",
+        text: "Confirmed: default timeout is 30 seconds.",
+      });
+      expect(shortCard.body.elements).toHaveLength(1);
+      expect(shortCard.body.elements[0]?.tag).toBe("markdown");
 
       const cardWithDiff = buildStreamingReplyCard({
         phase: "completed",

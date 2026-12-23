@@ -699,4 +699,196 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runtime.dispose();
     }
   }, 20_000);
+
+  it('propagates effective development.herdrIdleTimeoutMinutes (project override & 0 to disable) from SpecovoStore to TaskHerdrSessionController on creation and subsequent wakes', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'herdr-idle-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    // Configure a custom project-level override (42 minutes => 2_520_000 ms).
+    sb.store.writeProjectOverrideConfig('herdr-idle-proj', {
+      development: {
+        herdrIdleTimeoutMinutes: 42,
+      },
+    });
+    expect(sb.store.resolveEffectiveConfig('herdr-idle-proj').development.herdrIdleTimeoutMinutes).toBe(42);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+      useHerdrSupervisor: true,
+    });
+
+    try {
+      // Task 1: starts under project override `herdrIdleTimeoutMinutes: 42`.
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'herdr-idle-proj',
+        slug: 'herdr-override',
+        threadId: 'omt_herdr_1',
+        rootMessageId: 'om_herdr_root_1',
+        requesterId: 'ou_member_1',
+        title: 'Verify Herdr idle timeout wiring',
+      });
+      const wt1 = runtime.worktreeManager.getWorktreePath('herdr-idle-proj', 'herdr-override');
+      await writeChangeFilesInWorktree({
+        worktreePath: wt1,
+        slug: 'herdr-override',
+        proposalMd: '# Proposal\n\nVerify Herdr idle timeout propagation.\n',
+        tasksMd: '- [ ] 1.1 Implement feature\n',
+      });
+      await runGit(wt1, ['add', '-A']);
+      await runGit(wt1, ['commit', '-m', 'plan(herdr-override): seed tasks']);
+
+      const plan1 = await runtime.gate.submitApprovalFromJson({
+        projectId: 'herdr-idle-proj',
+        slug: 'herdr-override',
+        phase: 'plan',
+        replyToMessageId: 'om_herdr_root_1',
+        submission: {
+          title: 'Herdr Override Plan',
+          goal: 'Check custom herdrIdleTimeoutMinutes wiring.',
+          items: [
+            {
+              id: 'item_1',
+              tier: 'green',
+              takeaway: 'Wire custom Herdr idle timeout',
+              key: 'Uses effective config.',
+              full: 'Uses effective config from SpecovoStore.',
+            },
+          ],
+        },
+      });
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage('Plan approved; starting coding with Herdr controller.'),
+        fauxAssistantMessage('Applying requested acceptance revisions.'),
+        fauxAssistantMessage('Starting second task with idle reclamation disabled.'),
+      ]);
+
+      const approve1 = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        action: {
+          value: {
+            approvalSessionId: plan1.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      expect(approve1.toast?.type).toBe('success');
+      await runtime.gate.whenIdle();
+
+      const ctrl1 = runtime.orchestrator.getTaskHerdrController('herdr-idle-proj', 'omt_herdr_1');
+      expect(ctrl1).toBeDefined();
+      expect(ctrl1!.idleTimeoutMs).toBe(42 * 60_000);
+
+      // Now update project config on disk to `0` (disable idle eviction) and trigger a subsequent
+      // acceptance revision wake reusing the same controller.
+      sb.store.writeProjectOverrideConfig('herdr-idle-proj', {
+        development: {
+          herdrIdleTimeoutMinutes: 0,
+        },
+      });
+      expect(sb.store.resolveEffectiveConfig('herdr-idle-proj').development.herdrIdleTimeoutMinutes).toBe(0);
+
+      const acc1 = await runtime.gate.submitApprovalFromJson({
+        projectId: 'herdr-idle-proj',
+        slug: 'herdr-override',
+        phase: 'acceptance',
+        replyToMessageId: 'om_herdr_root_1',
+        submission: {
+          title: 'Herdr Override Acceptance',
+          goal: 'Verify dynamic herdrIdleTimeoutMinutes update on subsequent wake.',
+          items: [
+            {
+              id: 'acc_1',
+              tier: 'green',
+              takeaway: 'Implementation ready for check',
+              key: 'All unit tests pass.',
+              full: 'All unit tests pass.',
+            },
+          ],
+        },
+      });
+
+      const reviseRes = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        action: {
+          value: {
+            approvalSessionId: acc1.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
+          },
+          form_value: { feedback: 'Please refine edge-case handling.' },
+        },
+      });
+      expect(reviseRes.toast?.type).toBe('info');
+      await runtime.gate.whenIdle();
+
+      const ctrl1AfterUpdate = runtime.orchestrator.getTaskHerdrController('herdr-idle-proj', 'omt_herdr_1');
+      expect(ctrl1AfterUpdate).toBe(ctrl1);
+      expect(ctrl1AfterUpdate!.idleTimeoutMs).toBe(0);
+
+      // Task 2: freshly constructed while `herdrIdleTimeoutMinutes: 0` is already configured on disk.
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'herdr-idle-proj',
+        slug: 'herdr-disabled',
+        threadId: 'omt_herdr_2',
+        rootMessageId: 'om_herdr_root_2',
+        requesterId: 'ou_member_1',
+        title: 'Verify Herdr zero-timeout creation',
+      });
+      const wt2 = runtime.worktreeManager.getWorktreePath('herdr-idle-proj', 'herdr-disabled');
+      await writeChangeFilesInWorktree({
+        worktreePath: wt2,
+        slug: 'herdr-disabled',
+        proposalMd: '# Proposal\n\nVerify zero timeout on initial creation.\n',
+        tasksMd: '- [ ] 1.1 Implement feature\n',
+      });
+      await runGit(wt2, ['add', '-A']);
+      await runGit(wt2, ['commit', '-m', 'plan(herdr-disabled): seed tasks']);
+
+      const plan2 = await runtime.gate.submitApprovalFromJson({
+        projectId: 'herdr-idle-proj',
+        slug: 'herdr-disabled',
+        phase: 'plan',
+        replyToMessageId: 'om_herdr_root_2',
+        submission: {
+          title: 'Herdr Disabled Plan',
+          goal: 'Check herdrIdleTimeoutMinutes: 0 on fresh controller.',
+          items: [
+            {
+              id: 'item_2',
+              tier: 'green',
+              takeaway: 'Disable Herdr idle reclamation',
+              key: 'Sets idleTimeoutMs to 0.',
+              full: 'Sets idleTimeoutMs to 0.',
+            },
+          ],
+        },
+      });
+
+      const approve2 = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        action: {
+          value: {
+            approvalSessionId: plan2.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      expect(approve2.toast?.type).toBe('success');
+      await runtime.gate.whenIdle();
+
+      const ctrl2 = runtime.orchestrator.getTaskHerdrController('herdr-idle-proj', 'omt_herdr_2');
+      expect(ctrl2).toBeDefined();
+      expect(ctrl2!.idleTimeoutMs).toBe(0);
+    } finally {
+      await runtime.dispose();
+    }
+  }, 30_000);
 });
