@@ -349,6 +349,9 @@ export function fold(md: string, level: number): TextFoldResult {
   return { text, total, shown: words(text) };
 }
 
+/** Alias of `fold` exported for top-level consumers (`specovo.foldMarkdown`). */
+export const foldMarkdown = fold;
+
 /**
  * Convenience predicate matching `fold.ts`: checks whether folding a Markdown reply
  * to `Points` (level 3) hides at least 25% of reading effort on an >=80-word reply.

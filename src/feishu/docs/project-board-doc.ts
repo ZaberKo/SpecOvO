@@ -315,8 +315,8 @@ export function buildProjectBoardDocBlocks(
         .filter((v): v is string => Boolean(v))
         .join(", ");
       const shaSuffix =
-        task.stage === "merged" && (task.codeCommitSha || task.specCommitSha)
-          ? ` · Commit ${(task.codeCommitSha ?? task.specCommitSha)!.slice(0, 8)}`
+        task.stage === "merged" && task.codeCommitSha
+          ? ` · Commit ${task.codeCommitSha.slice(0, 8)}`
           : "";
       const reviewUrl = resolveReviewUrl(task, webOrigin);
 

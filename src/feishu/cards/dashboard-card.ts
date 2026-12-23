@@ -626,7 +626,7 @@ export function buildProjectDashboardCard(
             ],
           });
         }
-        if (task.stage === "merged" && (task.codeCommitSha || task.specCommitSha)) {
+        if (task.stage === "merged" && task.codeCommitSha) {
           rowButtons.push({
             tag: "button",
             element_id: `itm_${idx}_rev`,
@@ -829,12 +829,10 @@ export interface ProjectDashboardControllerOptions {
     readonly projectId: string;
     readonly taskSlug: string;
     readonly operatorId: string;
-    readonly specCommitSha: string;
-    readonly codeCommitSha?: string;
+    readonly codeCommitSha: string;
   }) => Promise<{
     readonly ok: boolean;
     readonly reason?: string;
-    readonly revertSpecCommitSha?: string;
     readonly revertCodeCommitSha?: string;
   }>;
 }
@@ -1278,7 +1276,7 @@ export class ProjectDashboardController {
         };
       }
       const task = this.store.getWorkflowState(projectId, taskSlug);
-      const revertCommitSha = task?.codeCommitSha ?? task?.specCommitSha;
+      const revertCommitSha = task?.codeCommitSha;
       if (!task || task.stage !== "merged" || !revertCommitSha) {
         return {
           toast: {
@@ -1310,7 +1308,7 @@ export class ProjectDashboardController {
         };
       }
       const task = this.store.getWorkflowState(projectId, taskSlug);
-      const primarySha = task?.specCommitSha ?? task?.codeCommitSha;
+      const primarySha = task?.codeCommitSha;
       if (!task || task.stage !== "merged" || !primarySha) {
         return {
           toast: {
@@ -1330,8 +1328,7 @@ export class ProjectDashboardController {
           projectId,
           taskSlug,
           operatorId,
-          specCommitSha: primarySha,
-          ...(task.codeCommitSha ? { codeCommitSha: task.codeCommitSha } : {}),
+          codeCommitSha: primarySha,
         });
         if (!res.ok) {
           return {

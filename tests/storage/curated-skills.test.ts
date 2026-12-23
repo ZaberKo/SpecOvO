@@ -134,7 +134,8 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
     expect(WORKFLOW_SKILLS['spec-apply']).toContain('coding-harnesses');
     expect(WORKFLOW_SKILLS['spec-apply']).toContain('skills/development');
     expect(WORKFLOW_SKILLS['spec-verify']).toContain('coding-harnesses');
-    expect(WORKFLOW_SKILLS['spec-verify']).toContain('escalateBlocked');
+    expect(WORKFLOW_SKILLS['spec-verify']).toContain('Repeated Non-Converging Blocker');
+    expect(WORKFLOW_SKILLS['spec-verify']).toContain('specovo-bot card approval --phase acceptance');
     expect(WORKFLOW_SKILLS['spec-verify']).not.toContain('maxReworkRounds');
   });
 
@@ -420,8 +421,9 @@ exit 1
     );
     expect(specVerifyMd).toContain('herdr workspace create');
     expect(specVerifyMd).toContain('herdr agent start reviewer-r<N>');
-    expect(specVerifyMd).toContain('"scenarioProofs"');
-    expect(specVerifyMd).toContain('NEVER** run `lark-cli docs +create`');
+    expect(specVerifyMd).toContain('specovo-bot card approval --phase acceptance --file');
+    expect(specVerifyMd).toContain('never emit magic JSON sentinel blocks');
+    expect(specVerifyMd).toContain('never post chat messages via `lark-cli im`');
     expect(specVerifyMd).toContain('subagent/coding-harnesses/SKILL.md');
 
     for (const wfName of WORKFLOW_SKILL_NAMES) {

@@ -29,9 +29,21 @@ export {
 } from './cli/index.js';
 export {
   GateWorkflowEngine,
-  ProjectOnboardingWorkflow,
   createSpecovoWorkflowRuntime,
   type CreateSpecovoWorkflowRuntimeOptions,
   type SpecovoWorkflowRuntime,
 } from './workflow/index.js';
+export {
+  SingleWorktreeManager,
+  SingleRepoMerger,
+  BwrapSandbox,
+} from './execution/index.js';
+export { ProjectBoardDocSynchronizer } from './feishu/docs/index.js';
+export {
+  ApprovalCardsController,
+  StreamingReplyCardSession,
+  StreamingReplyFoldRegistry,
+  fold,
+  foldMarkdown,
+} from './feishu/cards/index.js';
 export { SpecovoStore } from './storage/index.js';

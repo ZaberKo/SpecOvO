@@ -140,13 +140,6 @@ export interface CodeWorktreeProvisionResult {
   approvedBy: string;
 }
 
-/** @deprecated Pre-sync guard is retired. */
-export interface PreSyncGuardResult {
-  clean: boolean;
-  violatedPaths: string[];
-  restoredPaths: string[];
-}
-
 export type BwrapMountKind =
   | 'ro-bind'
   | 'ro-bind-try'
@@ -206,10 +199,6 @@ export interface BwrapExecOptions extends BwrapBuildOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   callerRole?: SandboxCallerRole;
-  /** @deprecated Pre-sync guard is retired; ignored. */
-  enforcePreSyncGuard?: boolean;
-  /** @deprecated Pre-sync guard is retired; ignored. */
-  throwOnPreSyncViolation?: boolean;
   onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
 }
 
@@ -220,8 +209,6 @@ export interface BwrapExecResult {
   timedOut: boolean;
   cancelled: boolean;
   namespaceBlockedByHostSeccomp: boolean;
-  /** @deprecated Pre-sync guard is retired; always `undefined`. */
-  preSyncGuard?: PreSyncGuardResult;
 }
 
 export interface SpecRuleContradiction {

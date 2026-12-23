@@ -28,12 +28,6 @@ import {
   type WorktreeRepairResult,
 } from './types.js';
 
-/**
- * @deprecated Standalone `Spec Repo` is retired in favor of native in-repo `<repo>/spec/`.
- * Retained temporarily for Phase-4 callers.
- */
-export const SPEC_REPO_BRANCH = 'main';
-
 export interface ResolvedCodeBaseRef {
   readonly baseRef: string;
   readonly startPoint: string;

@@ -91,6 +91,7 @@ export {
   blocks,
   firstSentence,
   fold,
+  foldMarkdown,
   isMarkdownFoldable,
   LEVELS,
   MIN_HIDDEN,

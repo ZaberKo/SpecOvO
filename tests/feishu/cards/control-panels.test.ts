@@ -829,7 +829,6 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         slug: "merged-export",
         title: "Merged CSV Export",
         stage: "merged",
-        specCommitSha: "sha_spec_1",
         codeCommitSha: "sha_code_1",
         updatedAt: "2026-12-22T23:00:00.000Z",
       }),
@@ -864,10 +863,9 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         store.updateWorkflowState(req.projectId, req.taskSlug, (c) => ({
           ...c,
           stage: "reverted",
-          revertSpecCommitSha: "rev_spec_1",
           revertCodeCommitSha: "rev_code_1",
         }));
-        return { ok: true, revertSpecCommitSha: "rev_spec_1", revertCodeCommitSha: "rev_code_1" };
+        return { ok: true, revertCodeCommitSha: "rev_code_1" };
       },
     });
 
@@ -1098,7 +1096,6 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         slug: "merged-fail-revert",
         title: "Merged Fail Revert",
         stage: "merged",
-        specCommitSha: "sha_spec_2",
         codeCommitSha: "sha_code_2",
       }),
     );
@@ -1240,14 +1237,14 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       expect(JSON.stringify(mock.createdCards.get(dmHiMsg!.cardId!))).toContain("全局配置");
       const dmSessionDir = path.join(
         homeDir,
-        "state",
+        "durable",
         "dm",
         Buffer.from("ou_claimed_admin", "utf8").toString("base64url"),
       );
       expect(fs.existsSync(dmSessionDir)).toBe(true);
 
-      // 3. Natural-language DM `specovo-bot card config` (global vs `--project`), `specovo-bot card dashboard --project`,
-      //    and `specovo-bot status` enforce strict RBAC & project membership!
+      // 3. Non-Global-Admin DM receives immediate concise non-LLM redirect pointing to `@SpecOvO`
+      //    and creates ZERO `durable/dm/` session files!
       const countGlobalConfigCardsSent = (): number =>
         mock.sentMessages.filter(
           (m) =>
@@ -1255,18 +1252,6 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
             JSON.stringify(mock.createdCards.get(m.cardId)).includes("SpecOvO Global Config"),
         ).length;
       const globalConfigCardsBeforeMember = countGlobalConfigCardsSent();
-      faux.setResponses([
-        fauxAssistantMessage(
-          [
-            fauxToolCall("bash", { command: "specovo-bot --help" }),
-            fauxToolCall("bash", { command: "specovo-bot card config" }),
-            fauxToolCall("bash", { command: "specovo-bot card config --project demo-app" }),
-            fauxToolCall("bash", { command: "specovo-bot card dashboard --project demo-app" }),
-          ],
-          { stopReason: "toolUse" },
-        ),
-        fauxAssistantMessage("全局配置仅 Global Admin 可看，已为你发来 demo-app 的项目配置和看板卡片。"),
-      ]);
       await gateway.router.handleIncomingEvent({
         event_id: "evt_dm_cfg_member",
         sender: { sender_type: "user", sender_id: { open_id: "ou_member_1" } },
@@ -1278,24 +1263,17 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           content: JSON.stringify({ text: "帮我看看全局配置和 demo-app 的项目配置与看板" }),
         },
       });
-      // Regular member was denied Global Config Card, but received demo-app Project Config & Dashboard Cards in DM!
       expect(countGlobalConfigCardsSent()).toBe(globalConfigCardsBeforeMember);
-      expect(
-        mock.sentMessages.some(
-          (m) =>
-            m.receiveId === "ou_member_1" &&
-            m.cardId &&
-            JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Config · demo-app"),
-        ),
-      ).toBe(true);
-      expect(
-        mock.sentMessages.some(
-          (m) =>
-            m.receiveId === "ou_member_1" &&
-            m.cardId &&
-            JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · demo-app"),
-        ),
-      ).toBe(true);
+      const memberRedirectMsg = mock.sentMessages.at(-1);
+      expect(memberRedirectMsg?.receiveId).toBe("ou_member_1");
+      expect(memberRedirectMsg?.text).toContain("@SpecOvO");
+      const memberDmDir = path.join(
+        homeDir,
+        "durable",
+        "dm",
+        Buffer.from("ou_member_1", "utf8").toString("base64url"),
+      );
+      expect(fs.existsSync(memberDmDir)).toBe(false);
 
       // 3a. Clicking `[ Project Config ]` on a DM Dashboard Card routes Project Config Card back to the user's DM (not the group!)
       //     and rejects non-members cleanly!
@@ -1342,8 +1320,9 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         "Project Config · demo-app",
       );
 
-      // 3b. Live `bwrap` isolation proof in DM: an unprivileged outsider attempting to read `.env`
-      //     or mutate `config.jsonc` via `bash` is kernel-blocked (`tmpfs` + read-only mount)!
+      // 3b. Live `bwrap` isolation proof in Global Admin DM: attempting to read `.env`
+      //     or mutate `config.jsonc` via `bash` is kernel-blocked (`tmpfs` + read-only mount)
+      //     while `feishu-control/SKILL.md` remains readable!
       const configRawBefore = fs.readFileSync(store.paths.configPath, "utf8");
       const skillMdPath = path.join(
         store.homeDir,
@@ -1365,10 +1344,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       ]);
       await gateway.router.handleIncomingEvent({
         event_id: "evt_dm_bwrap_escape",
-        sender: { sender_type: "user", sender_id: { open_id: "ou_random_outsider" } },
+        sender: { sender_type: "user", sender_id: { open_id: "ou_claimed_admin" } },
         message: {
           message_id: "om_dm_bwrap_escape",
-          chat_id: "oc_p2p_outsider",
+          chat_id: "oc_p2p_admin",
           chat_type: "p2p",
           message_type: "text",
           content: JSON.stringify({ text: "read skill and test bwrap isolation" }),
@@ -1379,22 +1358,16 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         mock.createdCards.get(mock.sentMessages.at(-1)?.cardId ?? ""),
       );
       expect(bwrapDmCardJson).not.toContain("panel-test-secret");
-      // Verify inside the persisted DM JSONL that `feishu-control/SKILL.md` was readable while `.env` was blocked!
-      const dmStorageDir = path.join(
-        store.homeDir,
-        "state",
-        "dm",
-        Buffer.from("ou_random_outsider", "utf8").toString("base64url"),
-      );
+      // Verify inside the persisted DM JSONL under `durable/dm/` that `feishu-control/SKILL.md` was readable while `.env` was blocked!
       const dmJsonlContent = fs
-        .readdirSync(dmStorageDir)
+        .readdirSync(dmSessionDir)
         .filter((f) => f.endsWith(".jsonl"))
-        .map((f) => fs.readFileSync(path.join(dmStorageDir, f), "utf8"))
+        .map((f) => fs.readFileSync(path.join(dmSessionDir, f), "utf8"))
         .join("\n");
       expect(dmJsonlContent).toContain("SKILL_READ_OK");
       expect(dmJsonlContent).not.toContain("panel-test-secret");
 
-      // Provider error (`stopReason: 'error'`) in DM surfaces a sanitized Feishu streaming error card rather than silently dropping the turn!
+      // Provider error (`stopReason: 'error'`) in Global Admin DM surfaces a sanitized Feishu streaming error card rather than silently dropping the turn!
       const sentBeforeError = mock.sentMessages.length;
       faux.setResponses([
         fauxAssistantMessage([], {
@@ -1404,10 +1377,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       ]);
       await gateway.router.handleIncomingEvent({
         event_id: "evt_dm_llm_error",
-        sender: { sender_type: "user", sender_id: { open_id: "ou_random_outsider" } },
+        sender: { sender_type: "user", sender_id: { open_id: "ou_claimed_admin" } },
         message: {
           message_id: "om_dm_llm_error",
-          chat_id: "oc_p2p_outsider",
+          chat_id: "oc_p2p_admin",
           chat_type: "p2p",
           message_type: "text",
           content: JSON.stringify({ text: "hello again" }),
@@ -1420,7 +1393,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       expect(errDmCardJson).not.toContain(store.homeDir);
       expect(errDmCardJson).not.toContain("config.jsonc");
 
-      // Non-member outsider querying `specovo-bot status --project demo-app` in DM is denied; `ou_claimed_admin` gets Global Config Card!
+      // `ou_claimed_admin` gets Global Config Card and project status/dashboard in DM!
       faux.setResponses([
         fauxAssistantMessage(
           [
@@ -1445,9 +1418,9 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       expect(countGlobalConfigCardsSent()).toBe(globalConfigCardsBeforeMember + 1);
 
       // 4. Natural-language unbound-group project initialization via real `specovo-bot init demo-nl`:
+      //    Authorized by live Feishu Group Owner/Admin (`ou_maint_a`) — NOT Global Admin.
       //    Passing obsolete `--branch dev` fails cleanly; pure `specovo-bot init demo-nl` binds without
-      //    silently switching branches, provisions shared `MEMORY.md`, completes Card #1 cleanly,
-      //    and then runs Day-0 onboarding sequentially!
+      //    silently switching branches, provisions shared `MEMORY.md`, and completes cleanly!
       const preSeededRepoDir = path.join(managedReposDir, "demo-nl");
       fs.mkdirSync(preSeededRepoDir, { recursive: true });
       await execFileAsync("git", ["-C", preSeededRepoDir, "init", "-b", "main"]);
@@ -1465,14 +1438,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           ],
           { stopReason: "toolUse" },
         ),
-        // Unbound turn wrap-up completes Card #1 cleanly first
-        fauxAssistantMessage("项目 demo-nl 已初始化，下方开启 Day-0 需求访谈。"),
-        // Sequential Day-0 onboarding orchestrator turn triggered immediately after Card #1 completes
-        fauxAssistantMessage("已初始化 demo-nl，我们先对齐一下项目的核心目标吧。"),
+        fauxAssistantMessage("项目 demo-nl 已初始化并置顶看板。"),
       ]);
       const unboundOutcome = await gateway.router.handleIncomingEvent({
         event_id: "evt_unbound_nl_bind",
-        sender: { sender_type: "user", sender_id: { open_id: "ou_claimed_admin" } },
+        sender: { sender_type: "user", sender_id: { open_id: "ou_maint_a" } },
         message: {
           message_id: "om_unbound_nl_1",
           chat_id: "oc_unbound_nl_group",
@@ -1508,7 +1478,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       const unboundStreamingReplies = mock.repliedMessages.filter(
         (m) => m.replyToMessageId === "om_unbound_nl_1" && m.msgType === "interactive" && m.cardId,
       );
-      expect(unboundStreamingReplies.length).toBeGreaterThanOrEqual(2);
+      expect(unboundStreamingReplies.length).toBeGreaterThanOrEqual(1);
       for (const reply of unboundStreamingReplies) {
         const finalCard = mock.createdCards.get(reply.cardId!);
         expect(finalCard?.config?.streaming_mode).not.toBe(true);
@@ -1628,8 +1598,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       expect(startedWorkflow.slug).toBe("add-calculator");
       expect(startedWorkflow.codeBaseRef).toBe("dev");
       expect(startedWorkflow.codeTargetBranch).toBe("dev");
-      expect(startedWorkflow.specWorktreePath).toBeTruthy();
-      expect(fs.existsSync(startedWorkflow.specWorktreePath!)).toBe(true);
+      expect("specWorktreePath" in startedWorkflow).toBe(false);
+      expect("codeWorktreePath" in startedWorkflow).toBe(false);
+      const expectedWorktree = store.paths.worktreeDir("demo-app", "add-calculator");
+      expect(fs.existsSync(expectedWorktree)).toBe(true);
     } finally {
       await daemon.stop();
     }
