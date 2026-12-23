@@ -23,6 +23,8 @@ import {
 import {
   assertGlobalBaselineConfig,
   ConfigSchema,
+  DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES,
+  DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES,
   emitJsonSchemas,
   emitJsonSchemasSync,
   FeishuConfigSchema,
@@ -86,11 +88,15 @@ export interface ResolvedEffectiveConfig {
   readonly workflow: {
     readonly orchestrator: ResolvedWorkflowRoleConfig;
     readonly subagent: ResolvedWorkflowRoleConfig;
+    readonly idleTimeoutMinutes: number;
   };
   readonly development: {
     readonly coder: ResolvedDevelopmentRoleConfig;
     readonly reviewer: ResolvedDevelopmentRoleConfig;
+    readonly herdrIdleTimeoutMinutes: number;
   };
+  readonly idleTimeoutMinutes: number;
+  readonly herdrIdleTimeoutMinutes: number;
 }
 
 export interface RuntimeDevelopmentOverrides {
@@ -429,15 +435,28 @@ export function resolveEffectiveConfigFromLayers(input: {
     input.runtimeOverrides?.reviewer,
   );
 
+  const idleTimeoutMinutes =
+    input.projectOverrideConfig?.workflow?.idleTimeoutMinutes ??
+    input.globalConfig.workflow?.idleTimeoutMinutes ??
+    DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES;
+  const herdrIdleTimeoutMinutes =
+    input.projectOverrideConfig?.development?.herdrIdleTimeoutMinutes ??
+    input.globalConfig.development?.herdrIdleTimeoutMinutes ??
+    DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES;
+
   return {
     workflow: {
       orchestrator: effectiveOrchestrator,
       subagent: effectiveSubagent,
+      idleTimeoutMinutes,
     },
     development: {
       coder: effectiveCoder,
       reviewer: effectiveReviewer,
+      herdrIdleTimeoutMinutes,
     },
+    idleTimeoutMinutes,
+    herdrIdleTimeoutMinutes,
   };
 }
 
@@ -498,6 +517,14 @@ export interface InitializeStoreOptions {
 const LEGACY_FEISHU_BITABLE_KEYS = [
   'globalConfigBaseToken',
   'globalConfigTableId',
+] as const;
+
+const LEGACY_WORKFLOW_STATE_KEYS = [
+  'specWorktreePath',
+  'codeWorktreePath',
+  'specBranch',
+  'specCommitSha',
+  'revertSpecCommitSha',
 ] as const;
 
 function stripLegacyKeys(
@@ -584,6 +611,7 @@ export class SpecovoStore {
     fs.mkdirSync(this.paths.homeDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.schemasDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.skillsDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.paths.globalDurableDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.projectsDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.larkHomeDir, { recursive: true, mode: 0o700 });
 
@@ -635,6 +663,7 @@ export class SpecovoStore {
     await fsp.mkdir(this.paths.homeDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.schemasDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.skillsDir, { recursive: true, mode: 0o700 });
+    await fsp.mkdir(this.paths.globalDurableDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.projectsDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.larkHomeDir, { recursive: true, mode: 0o700 });
 
@@ -1020,7 +1049,10 @@ export class SpecovoStore {
   public readWorkflowState(project: string, slug: string): WorkflowState {
     const filePath = this.paths.workflowStatePath(project, slug);
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = parseJsonc(raw, filePath);
+    const parsed = stripLegacyKeys(
+      parseJsonc(raw, filePath),
+      LEGACY_WORKFLOW_STATE_KEYS,
+    );
     assertNoEmbeddedSecrets(parsed);
     const validated = validateWithSchema(
       WorkflowStateSchema,
@@ -1107,20 +1139,21 @@ export class SpecovoStore {
       options = (optionsOrSlug as WriteJsoncOptions | undefined) ?? {};
     }
 
-    assertNoEmbeddedSecrets(task);
+    const sanitizedTask = stripLegacyKeys(task, LEGACY_WORKFLOW_STATE_KEYS) as WorkflowState;
+    assertNoEmbeddedSecrets(sanitizedTask);
     const cleanedCoder = pruneEmptyRecord(
-      task.coder as Record<string, unknown> | undefined,
+      sanitizedTask.coder as Record<string, unknown> | undefined,
     ) as DevelopmentRoleConfig | undefined;
     const cleanedReviewer = pruneEmptyRecord(
-      task.reviewer as Record<string, unknown> | undefined,
+      sanitizedTask.reviewer as Record<string, unknown> | undefined,
     ) as DevelopmentRoleConfig | undefined;
 
-    const { coder: _oldCoder, reviewer: _oldReviewer, ...restTask } = task;
+    const { coder: _oldCoder, reviewer: _oldReviewer, ...restTask } = sanitizedTask;
     const payload: WorkflowState = {
       ...restTask,
       ...(cleanedCoder ? { coder: cleanedCoder } : {}),
       ...(cleanedReviewer ? { reviewer: cleanedReviewer } : {}),
-      $schema: task.$schema ?? TASK_STATE_SCHEMA_REF,
+      $schema: sanitizedTask.$schema ?? TASK_STATE_SCHEMA_REF,
     };
     const filePath = this.paths.workflowStatePath(payload.project, payload.slug);
     const validated = validateWithSchema(
@@ -1129,13 +1162,6 @@ export class SpecovoStore {
       'WorkflowState',
       filePath,
     );
-
-    if (validated.specWorktreePath !== undefined) {
-      assertPathWithinBoundary(this.homeDir, validated.specWorktreePath);
-    }
-    if (validated.codeWorktreePath !== undefined) {
-      assertPathWithinBoundary(this.homeDir, validated.codeWorktreePath);
-    }
 
     const serialized = serializeJsonc(validated, {
       schemaRef: validated.$schema ?? TASK_STATE_SCHEMA_REF,

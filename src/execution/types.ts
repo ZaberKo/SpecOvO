@@ -1,7 +1,8 @@
 /**
  * Core types, interfaces, and structured error classes for the SpecOvO
- * execution layer (dual Git worktrees, outer bwrap sandbox, pre-sync guard,
- * and Spec-first serialized merge / paired revert).
+ * execution layer (single-repository flattened Git worktrees, startup
+ * `git worktree repair`, lightweight per-project `bwrap` sandbox, and
+ * single-repository serialized merge / `git revert`).
  */
 
 import type {
@@ -16,6 +17,11 @@ import type {
 
 export type ChangeLifecycleStage = WorkflowStage;
 
+/**
+ * @deprecated 4-stage `bwrap` write ceilings are retired in favor of lightweight
+ * per-project isolation. Retained as an optional type alias until Phase 4 removes
+ * legacy call-site arguments.
+ */
 export type SandboxCeilingStage = 'read_only' | 'pre_gate_1' | 'post_gate_1' | 'post_gate_2_sync';
 
 export type RiskTier = StorageRiskTier;
@@ -60,13 +66,11 @@ export type ExecutionProjectConfig = Pick<ProjectConfig, 'name' | 'repoPath'> & 
 export type ExecutionChangeState = Pick<WorkflowState, 'slug' | 'project' | 'stage'> & {
   threadId?: string;
   requesterId?: string;
+  branch?: string;
   codeBaseRef?: string;
   codeBaseSha?: string;
   codeTargetBranch?: string;
-  specBranch?: string;
   codeBranch?: string;
-  specWorktreePath?: string;
-  codeWorktreePath?: string;
   riskTier?: RiskTier;
   flaggedDecisions?: readonly string[];
   checkedDecisions?: readonly string[];
@@ -75,8 +79,16 @@ export type ExecutionChangeState = Pick<WorkflowState, 'slug' | 'project' | 'sta
   gate2ApprovedBy?: string;
   gate1ApprovedSpecCommitSha?: string;
   latestApprovedSpecCommitSha?: string;
-  specCommitSha?: string;
   codeCommitSha?: string;
+  revertCodeCommitSha?: string;
+  /** @deprecated Legacy dual-repo fields retained only as optional structural keys during Phase-4 migration. */
+  specBranch?: string;
+  /** @deprecated Legacy dual-repo field retained only during Phase-4 migration. */
+  specWorktreePath?: string;
+  /** @deprecated Legacy dual-repo field retained only during Phase-4 migration. */
+  codeWorktreePath?: string;
+  /** @deprecated Legacy dual-repo field retained only during Phase-4 migration. */
+  specCommitSha?: string;
 };
 
 export type { SpecovoStore };
@@ -87,6 +99,25 @@ export interface CapabilityOverlapNotice {
   siblingWorktreePath: string;
 }
 
+export interface WorktreeProvisionResult {
+  slug: string;
+  branch: string;
+  worktreePath: string;
+  artifactsPath: string;
+  targetRepoPath: string;
+  baseRef: string;
+  baseCommitSha: string;
+  targetBranch?: string;
+  overlaps: CapabilityOverlapNotice[];
+}
+
+export interface WorktreeRepairResult {
+  repoPath: string;
+  repairedWorktreePaths: string[];
+  repaired: boolean;
+}
+
+/** @deprecated Kept for Phase-4 callers migrating from dual worktrees to `WorktreeProvisionResult`. */
 export interface SpecWorktreeProvisionResult {
   slug: string;
   branch: string;
@@ -97,6 +128,7 @@ export interface SpecWorktreeProvisionResult {
   overlaps: CapabilityOverlapNotice[];
 }
 
+/** @deprecated Kept for Phase-4 callers migrating from dual worktrees to `WorktreeProvisionResult`. */
 export interface CodeWorktreeProvisionResult {
   slug: string;
   branch: string;
@@ -108,6 +140,7 @@ export interface CodeWorktreeProvisionResult {
   approvedBy: string;
 }
 
+/** @deprecated Pre-sync guard is retired. */
 export interface PreSyncGuardResult {
   clean: boolean;
   violatedPaths: string[];
@@ -133,7 +166,7 @@ export interface BwrapCommandSpec {
   args: string[];
   mounts: BwrapMountEntry[];
   cwd: string;
-  stage: SandboxCeilingStage;
+  stage?: SandboxCeilingStage;
   env: Record<string, string>;
 }
 
@@ -149,19 +182,18 @@ export type SandboxCallerRole = 'orchestrator' | 'subagent_internal' | 'subagent
 
 export interface BwrapBuildOptions {
   specovoHome: string;
-  project: ExecutionProjectConfig;
-  task: ExecutionChangeState;
-  stage: SandboxCeilingStage;
+  /** Omit for non-project DM or pre-init unbound group turns (exposes zero project dirs). */
+  project?: ExecutionProjectConfig;
+  /** Optional workflow metadata (used for default worktree cwd, artifacts dir, and Herdr runtime socket dir). */
+  task?: Pick<ExecutionChangeState, 'slug' | 'project'> & Partial<ExecutionChangeState>;
   command: string;
   cwd?: string;
-  maintainerId?: string;
   callerRole?: SandboxCallerRole;
-  /**
-   * When true for `callerRole === 'orchestrator'` (verified `Maintainer` or pre-init `Global Admin` turn),
-   * grants writable `--bind` mounts on `projects/<project>/MEMORY.md` and `Target Code Repo`
-   * while keeping `Spec Repo` primary checkout, `.env`, `auth.json`, configs, and `state/` strictly isolated.
-   * Defaults to `false` (fail-closed).
-   */
+  /** @deprecated 4-stage ceilings are retired; accepted as optional no-op for Phase-4 callers. */
+  stage?: SandboxCeilingStage;
+  /** @deprecated No longer required for `bwrap` mounts; accepted as optional no-op. */
+  maintainerId?: string;
+  /** @deprecated Per-sender mount toggling is retired; accepted as optional no-op. */
   projectWriteAuthorized?: boolean;
   globalAppSecretEnvVar?: string;
   extraEnv?: Readonly<Record<string, string>>;
@@ -174,7 +206,9 @@ export interface BwrapExecOptions extends BwrapBuildOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   callerRole?: SandboxCallerRole;
+  /** @deprecated Pre-sync guard is retired; ignored. */
   enforcePreSyncGuard?: boolean;
+  /** @deprecated Pre-sync guard is retired; ignored. */
   throwOnPreSyncViolation?: boolean;
   onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
 }
@@ -186,6 +220,7 @@ export interface BwrapExecResult {
   timedOut: boolean;
   cancelled: boolean;
   namespaceBlockedByHostSeccomp: boolean;
+  /** @deprecated Pre-sync guard is retired; always `undefined`. */
   preSyncGuard?: PreSyncGuardResult;
 }
 
@@ -197,42 +232,13 @@ export interface SpecRuleContradiction {
   deltaSummary: string;
 }
 
-export interface SpecSyncOptions {
-  specWorktreePath: string;
-  slug: string;
-  baseBranch: string;
-  mergeBaseSha?: string;
-  now?: Date;
-  requireAllTasksChecked?: boolean;
-  commitMessage?: string;
-}
-
-export interface SpecSyncResult {
-  syncedCapabilities: string[];
-  removedCapabilities: string[];
-  updatedOverview: boolean;
-  updatedConstitution: boolean;
-  archiveRelativePath: string;
-  commitSha?: string;
-  contradictions: SpecRuleContradiction[];
-}
-
-export interface PostSpecSyncIntegrityOptions {
-  specWorktreePath: string;
-  slug: string;
-  requireAllTasksChecked?: boolean;
-}
-
-export interface PostSpecSyncIntegrityResult {
-  archiveRelativePath: string;
-  syncedCapabilities: string[];
-  removedCapabilities: string[];
-}
-
 export interface CodeReconciliationContext {
   project: ExecutionProjectConfig;
   task: ExecutionChangeState;
+  worktreePath: string;
+  /** Alias of `worktreePath` for downstream callers during Phase-4 migration. */
   specWorktreePath: string;
+  /** Alias of `worktreePath` for downstream callers during Phase-4 migration. */
   codeWorktreePath: string;
   targetBranch: string;
   previousMergeBaseSha: string;
@@ -256,9 +262,10 @@ export type CodeReconciliationCallback = (
 export interface MergedCommitsRecord {
   projectId: string;
   slug: string;
-  specCommitSha: string;
-  codeCommitSha?: string;
-  archiveRelativePath: string;
+  codeCommitSha: string;
+  /** @deprecated Legacy alias of `codeCommitSha` for Phase-4 callers. */
+  specCommitSha?: string;
+  archiveRelativePath?: string;
 }
 
 export interface MergeAcceptedTaskOptions {
@@ -274,8 +281,9 @@ export interface MergeAcceptedTaskOptions {
 
 export interface PairedMergeResult {
   status: 'merged' | 'paused_for_arbitration';
-  specCommitSha?: string;
   codeCommitSha?: string;
+  /** @deprecated Legacy alias of `codeCommitSha` for Phase-4 callers. */
+  specCommitSha?: string;
   archiveRelativePath?: string;
   reconciledCode: boolean;
   contradictions?: SpecRuleContradiction[];
@@ -285,22 +293,24 @@ export interface RevertMergedTaskOptions {
   project: ExecutionProjectConfig;
   task: Pick<
     ExecutionChangeState,
-    'slug' | 'project' | 'codeTargetBranch' | 'codeBranch' | 'specCommitSha' | 'codeCommitSha'
+    'slug' | 'project' | 'branch' | 'codeTargetBranch' | 'codeBranch' | 'codeCommitSha' | 'specCommitSha'
   >;
   maintainerId: string;
   onReverted?: (result: {
     projectId: string;
     slug: string;
-    specRevertCommitSha: string;
-    codeRevertCommitSha?: string;
+    codeRevertCommitSha: string;
+    /** @deprecated Legacy alias of `codeRevertCommitSha` for Phase-4 callers. */
+    specRevertCommitSha?: string;
   }) => Promise<void> | void;
 }
 
 export interface PairedRevertResult {
   status: 'reverted' | 'aborted_on_conflict';
-  specRevertCommitSha?: string;
   codeRevertCommitSha?: string;
-  conflictRepo?: 'spec' | 'code';
+  /** @deprecated Legacy alias of `codeRevertCommitSha` for Phase-4 callers. */
+  specRevertCommitSha?: string;
+  conflictRepo?: 'code';
   conflictDetails?: string;
 }
 
@@ -353,6 +363,7 @@ export class GateAuthorizationError extends ExecutionError {
   }
 }
 
+/** @deprecated Pre-sync guard is retired. */
 export class PreSyncViolationError extends ExecutionError {
   public readonly violatedPaths: readonly string[];
   public readonly restoredPaths: readonly string[];

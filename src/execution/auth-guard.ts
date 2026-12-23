@@ -208,17 +208,10 @@ export function resolveVerifiedGate2Approver(
   return candidateApprover;
 }
 
-const POST_GATE_1_ALLOWED_STAGES = new Set<string>([
-  'coding',
-  'verifying',
-  'outcome_review',
-  'merging',
-  'blocked',
-]);
-
 /**
- * Enforces deterministic stage ceiling locks (`pre_gate_1`, `post_gate_1`, `post_gate_2_sync`)
- * in backend TypeScript before constructing `bwrap` mounts or running stage transitions.
+ * @deprecated 4-stage `bwrap` write ceilings are retired in favor of lightweight
+ * per-project isolation. Retained temporarily as a pass-through compatibility helper
+ * until Phase 4 removes any remaining legacy callers.
  */
 export function assertStageCeilingAuthorized(
   project: ExecutionProjectConfig,
@@ -232,46 +225,9 @@ export function assertStageCeilingAuthorized(
       `Task "${task.slug}" project mismatch ("${task.project}" !== "${project.name}").`,
     );
   }
-
-  if (task.stage === 'abandoned' || task.stage === 'reverted' || task.stage === 'merged') {
-    throw new GateAuthorizationError(
-      'STAGE_CEILING_DENIED',
-      `Task "${task.slug}" is in terminal stage "${task.stage}" and cannot mount writable sandboxes.`,
-    );
-  }
-
-  if (requestedStage === 'read_only') {
-    return { stage: 'read_only' };
-  }
-
-  if (requestedStage === 'pre_gate_1') {
-    return { stage: 'pre_gate_1' };
-  }
-
-  if (requestedStage === 'post_gate_1') {
-    if (!POST_GATE_1_ALLOWED_STAGES.has(task.stage)) {
-      throw new GateAuthorizationError(
-        'STAGE_CEILING_DENIED',
-        `Sandbox ceiling "post_gate_1" denied while task "${task.slug}" is in stage "${task.stage}".`,
-      );
-    }
-    const approvedBy = resolveVerifiedGate1Approver(project, task, explicitMaintainerId);
-    return { stage: 'post_gate_1', approvedBy };
-  }
-
   if (requestedStage === 'post_gate_2_sync') {
-    if (task.stage !== 'merging') {
-      throw new GateAuthorizationError(
-        'STAGE_CEILING_DENIED',
-        `Sandbox ceiling "post_gate_2_sync" denied while task "${task.slug}" is in stage "${task.stage}" (must be "merging").`,
-      );
-    }
     const approvedBy = resolveVerifiedGate2Approver(project, task, explicitMaintainerId);
     return { stage: 'post_gate_2_sync', approvedBy };
   }
-
-  throw new GateAuthorizationError(
-    'STAGE_CEILING_DENIED',
-    `Unknown sandbox ceiling stage "${String(requestedStage)}".`,
-  );
+  return { stage: requestedStage };
 }

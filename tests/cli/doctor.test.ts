@@ -11,6 +11,8 @@ import {
 } from '../../src/agents/orchestrator.js';
 import {
   classifyBwrapNamespaceFailure,
+  isSupportedGitVersion,
+  parseGitVersion,
   runDoctor,
   USER_NAMESPACE_SYSCTL_PATHS,
   type DiagnosticCheck,
@@ -101,7 +103,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(check(report, `config.tasks.${PROJECT_ID}`).message).toContain('1 task state file(s) valid');
     const skillsCheck = check(report, 'config.skills');
     expect(skillsCheck.message).toContain(
-      '15 bundled platform skills (7 workflow + 1 subagent + 7 development)',
+      '13 bundled platform skills (7 workflow + 1 subagent + 5 development)',
     );
     expect(skillsCheck.details?.workflowSkills).toEqual([
       'workflow/spec-bootstrap',
@@ -115,8 +117,6 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(skillsCheck.details?.subagentSkills).toEqual(['subagent/coding-harnesses']);
     expect(skillsCheck.details?.developmentSkills).toEqual([
       'development/live-verify',
-      'development/create-verification-skill',
-      'development/maintain-verification-skill',
       'development/blast-radius',
       'development/benchmark-checklist',
       'development/tdd',
@@ -245,6 +245,81 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(check(report, 'agents.agy').status).toBe('skip');
     expect(check(report, 'agents.pi').status).toBe('skip');
     expect(report.ok).toBe(false);
+  });
+
+  it('enforces Git >= 2.30 (for git worktree repair) and validates single-repo <repo>/spec/ health without standalone projects/<project>/spec/ checks', async () => {
+    expect(isSupportedGitVersion(parseGitVersion('git version 2.29.3')!)).toBe(false);
+    expect(isSupportedGitVersion(parseGitVersion('git version 2.30.0')!)).toBe(true);
+    expect(isSupportedGitVersion(parseGitVersion('git version 2.43.0 (Apple Git-146)')!)).toBe(true);
+    expect(isSupportedGitVersion(parseGitVersion('git version 3.0.0')!)).toBe(true);
+
+    const seeded = seedHealthyHome('doctor-git-and-spec');
+
+    // Git 2.29.x fails `binary.git` with clear >= 2.30 diagnostic
+    class OldGitProbe extends FakeHostProbe {
+      public override async runCommand(
+        absoluteBinary: string,
+        args: readonly string[],
+        options?: { readonly cwd?: string; readonly timeoutMs?: number },
+      ) {
+        if (absoluteBinary === '/usr/bin/git' && args[0] === '--version') {
+          return { exitCode: 0, stdout: 'git version 2.29.3\n', stderr: '' };
+        }
+        return super.runCommand(absoluteBinary, args, options);
+      }
+    }
+    const oldGitReport = await runDoctor({
+      homeDir: seeded.home,
+      env: seeded.env,
+      probe: new OldGitProbe(),
+    });
+    const oldGitCheck = check(oldGitReport, 'binary.git');
+    expect(oldGitCheck.status).toBe('fail');
+    expect(oldGitCheck.message).toContain('>= 2.30');
+    expect(oldGitCheck.message).toContain('git worktree repair');
+
+    // Healthy `<repo>/spec/{OVERVIEW.md,CONSTITUTION.md}` passes with `inRepoSpecPresent: true`
+    const inRepoSpecDir = path.join(seeded.repo, 'spec');
+    fs.mkdirSync(inRepoSpecDir, { recursive: true });
+    fs.writeFileSync(path.join(inRepoSpecDir, 'OVERVIEW.md'), '# Overview\n', 'utf8');
+    fs.writeFileSync(path.join(inRepoSpecDir, 'CONSTITUTION.md'), '# Constitution\n', 'utf8');
+
+    const healthySpecReport = await runDoctor({
+      homeDir: seeded.home,
+      env: seeded.env,
+      probe: new FakeHostProbe(),
+    });
+    const healthyRepoCheck = check(healthySpecReport, `repo.${PROJECT_ID}`);
+    expect(healthyRepoCheck.status).toBe('pass');
+    expect(healthyRepoCheck.message).toContain('healthy in-repo spec/');
+    expect(healthyRepoCheck.details?.inRepoSpecPresent).toBe(true);
+    expect(healthyRepoCheck.details?.hasOverview).toBe(true);
+    expect(healthyRepoCheck.details?.hasConstitution).toBe(true);
+    expect(fs.existsSync(path.join(seeded.store.paths.projectDir(PROJECT_ID), 'spec'))).toBe(false);
+
+    // Partial `<repo>/spec/` missing CONSTITUTION.md reports a `warn`
+    fs.unlinkSync(path.join(inRepoSpecDir, 'CONSTITUTION.md'));
+    const partialSpecReport = await runDoctor({
+      homeDir: seeded.home,
+      env: seeded.env,
+      probe: new FakeHostProbe(),
+    });
+    const partialRepoCheck = check(partialSpecReport, `repo.${PROJECT_ID}`);
+    expect(partialRepoCheck.status).toBe('warn');
+    expect(partialRepoCheck.message).toContain('spec/CONSTITUTION.md');
+
+    // Non-directory `<repo>/spec` file fails `repo.<project>`
+    fs.unlinkSync(path.join(inRepoSpecDir, 'OVERVIEW.md'));
+    fs.rmdirSync(inRepoSpecDir);
+    fs.writeFileSync(inRepoSpecDir, 'not a dir\n', 'utf8');
+    const brokenSpecReport = await runDoctor({
+      homeDir: seeded.home,
+      env: seeded.env,
+      probe: new FakeHostProbe(),
+    });
+    const brokenRepoCheck = check(brokenSpecReport, `repo.${PROJECT_ID}`);
+    expect(brokenRepoCheck.status).toBe('fail');
+    expect(brokenRepoCheck.message).toContain('not a directory');
   });
 
   it('distinguishes host max_user_namespaces from container seccomp bwrap failures', async () => {

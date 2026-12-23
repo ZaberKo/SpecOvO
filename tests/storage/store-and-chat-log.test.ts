@@ -82,6 +82,34 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     expect(fs.existsSync(store.paths.projectSchemaPath)).toBe(true);
     expect(fs.existsSync(store.paths.taskSchemaPath)).toBe(true);
     expect(fs.existsSync(store.paths.projectsDir)).toBe(true);
+    expect(store.paths.globalDurableDir).toBe(path.join(specovoHome, 'durable'));
+    expect(fs.existsSync(store.paths.globalDurableDir)).toBe(true);
+    expect(store.paths.dmDurableDir('_b64-user_1')).toBe(
+      path.join(specovoHome, 'durable', 'dm', '_b64-user_1'),
+    );
+    expect(store.paths.unboundDurableDir('-chat_thread-key')).toBe(
+      path.join(specovoHome, 'durable', 'unbound', '-chat_thread-key'),
+    );
+
+    // Flattened single worktree & sibling artifacts paths
+    expect(store.paths.worktreeDir('order-svc', 'bootstrap-auth')).toBe(
+      path.join(specovoHome, 'projects', 'order-svc', 'worktrees', 'bootstrap-auth'),
+    );
+    expect(store.paths.taskWorktreeRootDir('order-svc', 'bootstrap-auth')).toBe(
+      store.paths.worktreeDir('order-svc', 'bootstrap-auth'),
+    );
+    expect(store.paths.codeWorktreeDir('order-svc', 'bootstrap-auth')).toBe(
+      store.paths.worktreeDir('order-svc', 'bootstrap-auth'),
+    );
+    expect(store.paths.artifactsRootDir('order-svc')).toBe(
+      path.join(specovoHome, 'projects', 'order-svc', 'artifacts'),
+    );
+    expect(store.paths.workflowArtifactsDir('order-svc', 'bootstrap-auth')).toBe(
+      path.join(specovoHome, 'projects', 'order-svc', 'artifacts', 'bootstrap-auth'),
+    );
+    expect(store.paths.taskArtifactsDir('order-svc', 'bootstrap-auth')).toBe(
+      store.paths.workflowArtifactsDir('order-svc', 'bootstrap-auth'),
+    );
 
     // Global lark-home is created at SPECOVO_HOME/lark-home with mode 0700 (not per-project)
     expect(store.paths.larkHomeDir).toBe(path.join(specovoHome, 'lark-home'));
@@ -106,10 +134,9 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
       threadId: 'omt_101',
       requesterId: 'ou_owner_1',
       stage: 'intake',
+      branch: 'specovo/bootstrap-auth',
       codeBaseRef: 'dev',
       codeTargetBranch: 'dev',
-      specBranch: 'specovo/spec/bootstrap-auth',
-      specWorktreePath: store.paths.specWorktreeDir('order-svc', 'bootstrap-auth'),
       revisionRound: 0,
       flaggedDecisions: [],
       checkedDecisions: [],
@@ -283,6 +310,21 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     const afterClear = store.resolveEffectiveConfig('api');
     expect(afterClear.workflow.orchestrator.model).toBe('claude-sonnet-4-6');
     expect(afterClear.development.coder.thinkingLevel).toBeUndefined();
+    expect(afterClear.idleTimeoutMinutes).toBe(30);
+    expect(afterClear.herdrIdleTimeoutMinutes).toBe(15);
+    expect(afterClear.workflow.idleTimeoutMinutes).toBe(30);
+    expect(afterClear.development.herdrIdleTimeoutMinutes).toBe(15);
+
+    // Project overrides `workflow.idleTimeoutMinutes` and `development.herdrIdleTimeoutMinutes` (including 0 to disable)
+    store.writeProjectOverrideConfig('api', {
+      workflow: { idleTimeoutMinutes: 60 },
+      development: { herdrIdleTimeoutMinutes: 0 },
+    });
+    const withProjectTimeouts = store.resolveEffectiveConfig('api');
+    expect(withProjectTimeouts.idleTimeoutMinutes).toBe(60);
+    expect(withProjectTimeouts.herdrIdleTimeoutMinutes).toBe(0);
+    expect(withProjectTimeouts.workflow.idleTimeoutMinutes).toBe(60);
+    expect(withProjectTimeouts.development.herdrIdleTimeoutMinutes).toBe(0);
   });
 
   it('preserves distinct global workflow.subagent.provider and development.reviewer.harness under sparse per-project partial overrides', () => {
@@ -671,6 +713,10 @@ exit 0
       );
       expect(() => store.paths.projectDir(badId)).toThrowError(PathSecurityError);
     }
+    for (const badDurable of ['../escape', '..', '.', 'a/b', 'a\\b', '']) {
+      expect(() => store.paths.dmDurableDir(badDurable)).toThrowError(PathSecurityError);
+      expect(() => store.paths.unboundDurableDir(badDurable)).toThrowError(PathSecurityError);
+    }
 
     const siblingMalicious = `${specovoHome}-malicious/config.jsonc`;
     expect(() => assertPathWithinBoundary(specovoHome, siblingMalicious)).toThrowError(
@@ -696,22 +742,51 @@ exit 0
       initialized: true,
     });
 
-    expect(() =>
-      store.writeWorkflowState({
-        slug: 'pollute-attempt',
-        project: 'order-svc',
-        threadId: 'omt_1',
-        requesterId: 'ou_m1',
-        stage: 'coding',
-        codeWorktreePath: path.join(targetRepoDir, '.worktrees', 'pollute-attempt'),
-        revisionRound: 1,
-        flaggedDecisions: [],
-        checkedDecisions: [],
-        approvalState: {},
-        createdAt: '2026-12-19T12:00:00.000Z',
-        updatedAt: '2026-12-19T12:00:00.000Z',
-      } satisfies WorkflowState),
-    ).toThrowError(PathSecurityError);
+    // Legacy hardcoded worktree/dual-repo keys on disk are gracefully stripped on load and never written back!
+    const stateFile = store.paths.workflowStatePath('order-svc', 'migrated-task');
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify(
+        {
+          slug: 'migrated-task',
+          project: 'order-svc',
+          threadId: 'omt_1',
+          requesterId: 'ou_m1',
+          stage: 'coding',
+          specBranch: 'specovo/spec/migrated-task',
+          specWorktreePath: '/old-server/.specovo/projects/order-svc/worktrees/migrated-task/spec',
+          codeWorktreePath: '/old-server/.specovo/projects/order-svc/worktrees/migrated-task/code',
+          specCommitSha: 'deadbeef1',
+          revertSpecCommitSha: 'deadbeef2',
+          revisionRound: 1,
+          flaggedDecisions: [],
+          checkedDecisions: [],
+          approvalState: {},
+          createdAt: '2026-12-19T12:00:00.000Z',
+          updatedAt: '2026-12-19T12:00:00.000Z',
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    const loadedMigrated = store.readWorkflowState('order-svc', 'migrated-task');
+    expect('specWorktreePath' in loadedMigrated).toBe(false);
+    expect('codeWorktreePath' in loadedMigrated).toBe(false);
+    expect('specBranch' in loadedMigrated).toBe(false);
+    expect('specCommitSha' in loadedMigrated).toBe(false);
+    expect('revertSpecCommitSha' in loadedMigrated).toBe(false);
+
+    store.updateWorkflowState('order-svc', 'migrated-task', (cur) => ({
+      ...cur,
+      branch: 'specovo/migrated-task',
+    }));
+    const persistedRaw = fs.readFileSync(stateFile, 'utf8');
+    expect(persistedRaw).not.toContain('specWorktreePath');
+    expect(persistedRaw).not.toContain('codeWorktreePath');
+    expect(persistedRaw).not.toContain('/old-server');
+    expect(persistedRaw).toContain('specovo/migrated-task');
   });
 
   it('strips obsolete legacy Bitable keys cleanly on load and persists dashboardCardId / dashboardMessageId', () => {
