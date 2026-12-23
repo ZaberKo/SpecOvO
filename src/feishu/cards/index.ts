@@ -49,7 +49,9 @@ export {
 export {
   assertValidCardV2Schema,
   CardSchemaViolationError,
+  countCardKitTagNodes,
   escapeCardMarkdownText,
+  MAX_CARDKIT_V2_TAG_NODES,
   sanitizeCardUrl,
 } from "./schema-guard.js";
 export {

@@ -50,6 +50,38 @@ export function sanitizeCardUrl(rawUrl: string | undefined): string | undefined 
 
 const CARDKIT_ELEMENT_ID_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,19}$/;
 
+/**
+ * Feishu CardKit JSON 2.0 rejects cards exceeding 200 tagged nodes across the
+ * serialized card tree (`code: 300305, ErrMsg: element exceeds the limit`),
+ * including nested `plain_text` nodes inside `select_static.options`, labels,
+ * placeholders, button text, and header title/subtitle.
+ */
+export const MAX_CARDKIT_V2_TAG_NODES = 200;
+
+export function countCardKitTagNodes(node: unknown): number {
+  let count = 0;
+  function walk(value: unknown): void {
+    if (!value || typeof value !== "object") {
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        walk(item);
+      }
+      return;
+    }
+    const record = value as Record<string, unknown>;
+    if (typeof record.tag === "string") {
+      count += 1;
+    }
+    for (const child of Object.values(record)) {
+      walk(child);
+    }
+  }
+  walk(node);
+  return count;
+}
+
 function inspectElementTree(
   elements: unknown[],
   ancestors: { insideCollapsiblePanel: boolean; insideForm: boolean },
@@ -168,4 +200,10 @@ export function assertValidCardV2Schema(card: unknown): asserts card is CardKitV
     { insideCollapsiblePanel: false, insideForm: false },
     "body.elements",
   );
+  const totalTagNodes = countCardKitTagNodes(card);
+  if (totalTagNodes > MAX_CARDKIT_V2_TAG_NODES) {
+    throw new CardSchemaViolationError(
+      `CardKit JSON 2.0 exceeds Feishu's ${MAX_CARDKIT_V2_TAG_NODES}-node limit (got ${totalTagNodes})`,
+    );
+  }
 }

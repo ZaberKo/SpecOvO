@@ -22,7 +22,6 @@ import {
   type SpecovoStore,
 } from "../../storage/store.js";
 import type {
-  CardKitV2Button,
   CardKitV2Card,
   CardKitV2Element,
   CardKitV2Form,
@@ -45,24 +44,64 @@ export const CONFIG_CARD_ACTIONS = {
 export type ConfigCardScope = "global" | "project";
 export type ConfigRoleKey = "orchestrator" | "subagent" | "coder" | "reviewer";
 
-const HARNESS_LABELS: Readonly<Record<CodingHarness, string>> = {
-  claude: "claude",
-  codex: "codex",
-  agy: "agy",
-  pi: "pi",
-};
-
 const PERMISSION_LABELS: Readonly<Record<DevelopmentPermission, string>> = {
-  auto: "Permission: auto",
-  ask: "Permission: ask",
-  bypass: "Permission: bypass",
+  auto: "auto",
+  ask: "ask",
+  bypass: "bypass",
 };
 
 const UNSET_SENTINEL = "__unset__";
 const CUSTOM_MODEL_SENTINEL = "__custom__";
-const MAX_MODEL_DROPDOWN_OPTIONS = 80;
+/**
+ * Feishu CardKit JSON 2.0 enforces a strict 200-node cap (`code: 300305`)
+ * across all `{ tag }` objects in the card (including `plain_text` labels
+ * inside `select_static.options`). Capping the 2 provider dropdowns at 22
+ * and the 2 model dropdowns at 24 keeps even the worst-case `+ Advanced`
+ * 4-role card (e.g. both roles on `openrouter`) safely <= 194 nodes.
+ */
+const MAX_PROVIDER_DROPDOWN_OPTIONS = 22;
+const MAX_MODEL_DROPDOWN_OPTIONS = 24;
+
+const PRIORITY_PROVIDERS: readonly string[] = [
+  "anthropic",
+  "openai",
+  "openai-codex",
+  "google",
+  "deepseek",
+  "openrouter",
+  "kimi-coding",
+  "xai",
+  "minimax",
+  "minimax-cn",
+  "moonshotai",
+  "moonshotai-cn",
+  "zai",
+  "zai-coding-cn",
+  "qwen-token-plan",
+  "qwen-token-plan-cn",
+  "github-copilot",
+  "groq",
+  "mistral",
+  "together",
+  "fireworks",
+  "azure",
+  "google-vertex",
+  "amazon-bedrock",
+];
 
 const ALLOWED_ADVANCED_WORKFLOW_KEYS = new Set([
+  "provider",
+  "model",
+  "baseUrl",
+  "apiKeyEnvVar",
+  "maxTurns",
+  "stream",
+  "retry",
+  "compaction",
+  "parameters",
+]);
+
+const STORED_ADVANCED_WORKFLOW_KEYS = new Set([
   "baseUrl",
   "apiKeyEnvVar",
   "maxTurns",
@@ -169,7 +208,7 @@ function extractAdvancedWorkflowFields(
     return undefined;
   }
   const advanced: Record<string, unknown> = {};
-  for (const key of ALLOWED_ADVANCED_WORKFLOW_KEYS) {
+  for (const key of STORED_ADVANCED_WORKFLOW_KEYS) {
     const val = (roleConfig as Record<string, unknown>)[key];
     if (val !== undefined) {
       advanced[key] = val;
@@ -278,26 +317,36 @@ function buildProviderOptions(
   selectedProvider: string,
 ): CardKitV2SelectOption[] {
   const providers = catalog.listProviders();
+  const byId = new Map(providers.map((p) => [p.id, p]));
   const seen = new Set<string>();
   const options: CardKitV2SelectOption[] = [];
 
-  if (selectedProvider && !providers.some((p) => p.id === selectedProvider)) {
-    seen.add(selectedProvider);
+  const pushProvider = (id: string, customLabel?: string) => {
+    if (!id || seen.has(id) || options.length >= MAX_PROVIDER_DROPDOWN_OPTIONS) {
+      return;
+    }
+    seen.add(id);
     options.push({
-      text: { tag: "plain_text", content: `${selectedProvider} (custom)` },
-      value: selectedProvider,
+      text: { tag: "plain_text", content: customLabel ?? id },
+      value: id,
     });
+  };
+
+  if (selectedProvider) {
+    pushProvider(
+      selectedProvider,
+      byId.has(selectedProvider) ? selectedProvider : `${selectedProvider} (custom)`,
+    );
+  }
+
+  for (const preferredId of PRIORITY_PROVIDERS) {
+    if (byId.has(preferredId)) {
+      pushProvider(preferredId);
+    }
   }
 
   for (const p of providers) {
-    if (seen.has(p.id)) {
-      continue;
-    }
-    seen.add(p.id);
-    options.push({
-      text: { tag: "plain_text", content: p.id },
-      value: p.id,
-    });
+    pushProvider(p.id);
   }
 
   if (options.length === 0) {
@@ -423,7 +472,6 @@ function buildWorkflowRoleElements(params: {
               element_id: `${prefix}_prov`,
               name: `${prefix}_prov`,
               width: "fill",
-              placeholder: { tag: "plain_text", content: "Provider" },
               initial_option: activeProvider,
               options: providerOptions,
               behaviors: [
@@ -452,7 +500,6 @@ function buildWorkflowRoleElements(params: {
               element_id: `${prefix}_mdl`,
               name: `${prefix}_mdl`,
               width: "fill",
-              placeholder: { tag: "plain_text", content: "Model" },
               initial_option: modelSel.initialOption,
               options: modelSel.options,
             },
@@ -468,7 +515,6 @@ function buildWorkflowRoleElements(params: {
               element_id: `${prefix}_thk`,
               name: `${prefix}_thk`,
               width: "fill",
-              placeholder: { tag: "plain_text", content: "Thinking" },
               initial_option: effectiveRole.thinkingLevel ?? UNSET_SENTINEL,
               options: buildThinkingOptions(),
             },
@@ -480,44 +526,15 @@ function buildWorkflowRoleElements(params: {
 
   if (showAdvanced) {
     elements.push({
-      tag: "column_set",
-      element_id: `${prefix}_adv_row`,
-      flex_mode: "none",
-      horizontal_spacing: "small",
-      columns: [
-        {
-          tag: "column",
-          width: "weighted",
-          weight: 1,
-          elements: [
-            {
-              tag: "input",
-              element_id: `${prefix}_cmdl`,
-              name: `${prefix}_cmdl`,
-              width: "fill",
-              placeholder: { tag: "plain_text", content: "Custom model ID (optional)" },
-            },
-          ],
-        },
-        {
-          tag: "column",
-          width: "weighted",
-          weight: 2,
-          elements: [
-            {
-              tag: "input",
-              element_id: `${prefix}_adv`,
-              name: `${prefix}_adv`,
-              width: "fill",
-              placeholder: {
-                tag: "plain_text",
-                content: 'Advanced JSON: {"baseUrl":"...","apiKeyEnvVar":"...","maxTurns":20}',
-              },
-              ...(advDefault ? { default_value: advDefault } : {}),
-            },
-          ],
-        },
-      ],
+      tag: "input",
+      element_id: `${prefix}_adv`,
+      name: `${prefix}_adv`,
+      width: "fill",
+      placeholder: {
+        tag: "plain_text",
+        content: `${title}: custom model ID or JSON {"provider":"...","baseUrl":"...","maxTurns":20}`,
+      },
+      ...(advDefault ? { default_value: advDefault } : {}),
     });
   }
 
@@ -529,11 +546,12 @@ function buildDevelopmentRoleElements(params: {
   readonly title: string;
   readonly badge: string;
   readonly effectiveRole: ResolvedDevelopmentRoleConfig;
+  readonly showAdvanced: boolean;
 }): CardKitV2NonFormElement[] {
-  const { prefix, title, badge, effectiveRole } = params;
+  const { prefix, title, badge, effectiveRole, showAdvanced } = params;
   const argsDefault = formatCliArgsForInput(effectiveRole.args);
 
-  return [
+  const elements: CardKitV2NonFormElement[] = [
     {
       tag: "markdown",
       element_id: `hdr_${prefix}`,
@@ -555,10 +573,9 @@ function buildDevelopmentRoleElements(params: {
               element_id: `${prefix}_hrn`,
               name: `${prefix}_hrn`,
               width: "fill",
-              placeholder: { tag: "plain_text", content: "Harness" },
               initial_option: effectiveRole.harness,
               options: CODING_HARNESS_VALUES.map((h) => ({
-                text: { tag: "plain_text" as const, content: HARNESS_LABELS[h] },
+                text: { tag: "plain_text" as const, content: h },
                 value: h,
               })),
             },
@@ -574,7 +591,7 @@ function buildDevelopmentRoleElements(params: {
               element_id: `${prefix}_mdl`,
               name: `${prefix}_mdl`,
               width: "fill",
-              placeholder: { tag: "plain_text", content: "Model (blank = harness default)" },
+              placeholder: { tag: "plain_text", content: "Model (blank = default)" },
               ...(effectiveRole.model ? { default_value: effectiveRole.model } : {}),
             },
           ],
@@ -589,20 +606,11 @@ function buildDevelopmentRoleElements(params: {
               element_id: `${prefix}_thk`,
               name: `${prefix}_thk`,
               width: "fill",
-              placeholder: { tag: "plain_text", content: "Thinking" },
               initial_option: effectiveRole.thinkingLevel ?? UNSET_SENTINEL,
               options: buildThinkingOptions(),
             },
           ],
         },
-      ],
-    },
-    {
-      tag: "column_set",
-      element_id: `row_${prefix}2`,
-      flex_mode: "none",
-      horizontal_spacing: "small",
-      columns: [
         {
           tag: "column",
           width: "weighted",
@@ -613,7 +621,6 @@ function buildDevelopmentRoleElements(params: {
               element_id: `${prefix}_perm`,
               name: `${prefix}_perm`,
               width: "fill",
-              placeholder: { tag: "plain_text", content: "Permission" },
               initial_option: effectiveRole.permission,
               options: DEVELOPMENT_PERMISSION_VALUES.map((perm) => ({
                 text: { tag: "plain_text" as const, content: PERMISSION_LABELS[perm] },
@@ -622,37 +629,36 @@ function buildDevelopmentRoleElements(params: {
             },
           ],
         },
-        {
-          tag: "column",
-          width: "weighted",
-          weight: 5,
-          elements: [
-            {
-              tag: "input",
-              element_id: `${prefix}_args`,
-              name: `${prefix}_args`,
-              width: "fill",
-              placeholder: {
-                tag: "plain_text",
-                content: "Extra CLI args (optional, appended last)",
-              },
-              ...(argsDefault ? { default_value: argsDefault } : {}),
-            },
-          ],
-        },
       ],
     },
   ];
+
+  if (showAdvanced) {
+    elements.push({
+      tag: "input",
+      element_id: `${prefix}_args`,
+      name: `${prefix}_args`,
+      width: "fill",
+      placeholder: {
+        tag: "plain_text",
+        content: `${title} extra CLI args (highest priority), e.g. --max-turns 30`,
+      },
+      ...(argsDefault ? { default_value: argsDefault } : {}),
+    });
+  }
+
+  return elements;
 }
 
 /**
  * Builds a unified CardKit JSON 2.0 (`"schema": "2.0"`) Global or Project Config Card:
  * - Loads all 4 roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) together inside ONE
  *   compact multi-column `form` with ZERO tab-switching round trips and ONE `[ Save ]` button
+ * - Strictly respects Feishu CardKit 2.0's `<= 200` total tagged-node cap (`code: 300305`)
+ *   even in worst-case `+ Advanced` mode with dense providers like `openrouter`
  * - Live cascading `Provider -> Model` dropdowns for `Orchestrator` and `Subagent`
- * - Free-text `Model` + `Harness` / `Thinking` / `Permission` / `Extra CLI Args` for `Coder` and `Reviewer`
- * - Optional `[ + Advanced ]` toggle for custom workflow model IDs & `baseUrl`/`apiKeyEnvVar`/`maxTurns`
- * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, zero `form` in `collapsible_panel`).
+ * - Free-text `Model` + `Harness` / `Thinking` / `Permission` (+ `Extra CLI Args` in Advanced) for `Coder` and `Reviewer`
+ * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, total nodes `<= 200`, zero `form` in `collapsible_panel`).
  */
 export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
   const catalog = params.catalog ?? createPiAiProviderCatalog();
@@ -666,7 +672,9 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
 
   const hasExistingAdvanced = Boolean(
     extractAdvancedWorkflowFields(params.effective.workflow.orchestrator) ||
-      extractAdvancedWorkflowFields(params.effective.workflow.subagent),
+      extractAdvancedWorkflowFields(params.effective.workflow.subagent) ||
+      params.effective.development.coder.args.length > 0 ||
+      params.effective.development.reviewer.args.length > 0,
   );
   const showAdvanced = params.showAdvanced ?? hasExistingAdvanced;
 
@@ -700,22 +708,23 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       basePayload,
       catalog,
     }),
-    { tag: "hr", element_id: "cfg_hr_mid" },
     ...buildDevelopmentRoleElements({
       prefix: "c",
       title: "Coder",
       badge: projectOverrideBadge(params.scope, "coder", params.projectOverrideConfig),
       effectiveRole: params.effective.development.coder,
+      showAdvanced,
     }),
     ...buildDevelopmentRoleElements({
       prefix: "r",
       title: "Reviewer",
       badge: projectOverrideBadge(params.scope, "reviewer", params.projectOverrideConfig),
       effectiveRole: params.effective.development.reviewer,
+      showAdvanced,
     }),
     {
       tag: "column_set",
-      element_id: "cfg_save_row",
+      element_id: "cfg_actions",
       flex_mode: "none",
       horizontal_spacing: "small",
       columns: [
@@ -746,6 +755,60 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
             },
           ],
         },
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_cfg_rst",
+              type: "default",
+              size: "small",
+              text: {
+                tag: "plain_text",
+                content: isGlobal ? "Reset Inherited" : "Reset to Global",
+              },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    ...basePayload,
+                    action: CONFIG_CARD_ACTIONS.RESET_ALL,
+                    showAdvanced,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_cfg_adv",
+              type: "text",
+              size: "small",
+              text: {
+                tag: "plain_text",
+                content: showAdvanced ? "Hide Advanced" : "+ Advanced",
+              },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    ...basePayload,
+                    action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
+                    orchProvider,
+                    subProvider,
+                    showAdvanced: !showAdvanced,
+                  },
+                },
+              ],
+            },
+          ],
+        },
       ],
     },
   ];
@@ -757,89 +820,15 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     elements: formElements,
   };
 
-  const footerButtons: CardKitV2Button[] = [
-    {
-      tag: "button",
-      element_id: "btn_cfg_rst",
-      type: "default",
-      size: "tiny",
-      text: {
-        tag: "plain_text",
-        content: isGlobal ? "Reset Subagent & Reviewer" : "Reset to Global",
-      },
-      behaviors: [
-        {
-          type: "callback",
-          value: {
-            ...basePayload,
-            action: CONFIG_CARD_ACTIONS.RESET_ALL,
-            showAdvanced,
-          },
-        },
-      ],
-    },
-    {
-      tag: "button",
-      element_id: "btn_cfg_adv",
-      type: "text",
-      size: "tiny",
-      text: {
-        tag: "plain_text",
-        content: showAdvanced ? "Hide Advanced" : "+ Advanced",
-      },
-      behaviors: [
-        {
-          type: "callback",
-          value: {
-            ...basePayload,
-            action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
-            orchProvider,
-            subProvider,
-            showAdvanced: !showAdvanced,
-          },
-        },
-      ],
-    },
-    {
-      tag: "button",
-      element_id: "btn_cfg_ref",
-      type: "text",
-      size: "tiny",
-      text: { tag: "plain_text", content: "Refresh" },
-      behaviors: [
-        {
-          type: "callback",
-          value: {
-            ...basePayload,
-            action: CONFIG_CARD_ACTIONS.REFRESH,
-            showAdvanced,
-          },
-        },
-      ],
-    },
-  ];
-
   const elements: CardKitV2Element[] = [
     form,
-    { tag: "hr", element_id: "cfg_hr_btm" },
-    {
-      tag: "column_set",
-      element_id: "cfg_footer",
-      flex_mode: "none",
-      horizontal_spacing: "small",
-      columns: footerButtons.map((btn) => ({
-        tag: "column" as const,
-        width: "auto" as const,
-        elements: [btn],
-      })),
-    },
     {
       tag: "markdown",
       element_id: "cfg_note",
       text_size: "notation",
       content: isGlobal
         ? "Editable by **Global Admins** only · Switching Provider refreshes its Model list · Secrets stay in `~/.specovo/.env`"
-        : "Editable by **Project Maintainers** only · Unchanged roles inherit Global defaults · Thread chat requests take top priority",
+        : "Editable by **Project Maintainers** only · Unchanged roles inherit Global defaults · Chat overrides take top priority",
     },
   ];
 
@@ -898,13 +887,23 @@ function readFormString(
   return typeof val === "string" ? val.trim() : "";
 }
 
-function parseAdvancedWorkflowJson(
+function parseAdvancedWorkflowInput(
   raw: string,
   roleLabel: string,
-): { ok: true; value: Partial<WorkflowRoleConfig> } | { ok: false; reason: string } {
+):
+  | {
+      ok: true;
+      customProvider?: string;
+      customModel?: string;
+      advanced: Partial<WorkflowRoleConfig>;
+    }
+  | { ok: false; reason: string } {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { ok: true, value: {} };
+    return { ok: true, advanced: {} };
+  }
+  if (!trimmed.startsWith("{")) {
+    return { ok: true, customModel: trimmed, advanced: {} };
   }
   let parsed: unknown;
   try {
@@ -919,12 +918,31 @@ function parseAdvancedWorkflowJson(
     return { ok: false, reason: `${roleLabel} Advanced JSON must be a JSON object.` };
   }
   const result: Record<string, unknown> = {};
+  let customProvider: string | undefined;
+  let customModel: string | undefined;
   for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
     if (!ALLOWED_ADVANCED_WORKFLOW_KEYS.has(key)) {
       return {
         ok: false,
         reason: `Unsupported key "${key}" in ${roleLabel} Advanced JSON (allowed: ${[...ALLOWED_ADVANCED_WORKFLOW_KEYS].join(", ")}).`,
       };
+    }
+    if (key === "provider") {
+      if (typeof val !== "string" || !val.trim()) {
+        return {
+          ok: false,
+          reason: `${roleLabel} Advanced JSON "provider" must be a non-empty string.`,
+        };
+      }
+      customProvider = val.trim();
+      continue;
+    }
+    if (key === "model") {
+      if (typeof val !== "string" || !val.trim()) {
+        return { ok: false, reason: `${roleLabel} Advanced JSON "model" must be a non-empty string.` };
+      }
+      customModel = val.trim();
+      continue;
     }
     result[key] = val;
   }
@@ -939,7 +957,12 @@ function parseAdvancedWorkflowJson(
           : "Embedded secrets are not allowed in config.jsonc.",
     };
   }
-  return { ok: true, value: result as Partial<WorkflowRoleConfig> };
+  return {
+    ok: true,
+    ...(customProvider ? { customProvider } : {}),
+    ...(customModel ? { customModel } : {}),
+    advanced: result as Partial<WorkflowRoleConfig>,
+  };
 }
 
 function parseSubmittedWorkflowRole(params: {
@@ -951,14 +974,33 @@ function parseSubmittedWorkflowRole(params: {
   readonly showAdvanced: boolean;
 }): { ok: true; config: WorkflowRoleConfig } | { ok: false; reason: string } {
   const { prefix, roleLabel, formValue, fallbackProvider, existingEffective, showAdvanced } = params;
-  const provider = readFormString(formValue, `${prefix}_prov`) || fallbackProvider;
+  const dropdownProvider = readFormString(formValue, `${prefix}_prov`) || fallbackProvider;
   const selectedModel = readFormString(formValue, `${prefix}_mdl`);
-  const customModel = showAdvanced ? readFormString(formValue, `${prefix}_cmdl`) : "";
+  const rawThinking = readFormString(formValue, `${prefix}_thk`);
+
+  let customProvider = "";
+  let customModel = "";
+  let advanced: Partial<WorkflowRoleConfig> = {};
+  if (showAdvanced) {
+    const parsedAdv = parseAdvancedWorkflowInput(
+      readFormString(formValue, `${prefix}_adv`),
+      roleLabel,
+    );
+    if (!parsedAdv.ok) {
+      return parsedAdv;
+    }
+    customProvider = parsedAdv.customProvider ?? "";
+    customModel = parsedAdv.customModel ?? "";
+    advanced = parsedAdv.advanced;
+  } else if (dropdownProvider === existingEffective.provider) {
+    advanced = (extractAdvancedWorkflowFields(existingEffective) ?? {}) as Partial<WorkflowRoleConfig>;
+  }
+
+  const provider = customProvider || dropdownProvider;
   const model =
     customModel ||
     (selectedModel === CUSTOM_MODEL_SENTINEL ? "" : selectedModel) ||
     (provider === existingEffective.provider ? existingEffective.model : "");
-  const rawThinking = readFormString(formValue, `${prefix}_thk`);
 
   if (!provider) {
     return { ok: false, reason: `${roleLabel} Provider is required.` };
@@ -966,26 +1008,11 @@ function parseSubmittedWorkflowRole(params: {
   if (!model) {
     return {
       ok: false,
-      reason: `${roleLabel} Model is required (choose from dropdown or enter a Custom Model ID in + Advanced).`,
+      reason: `${roleLabel} Model is required (choose from dropdown or enter a model ID in + Advanced).`,
     };
   }
   if (rawThinking && rawThinking !== UNSET_SENTINEL && !isThinkingLevel(rawThinking)) {
     return { ok: false, reason: `Invalid ${roleLabel} thinking level "${rawThinking}".` };
-  }
-
-  let advanced: Partial<WorkflowRoleConfig> = {};
-  if (showAdvanced) {
-    const parsedAdv = parseAdvancedWorkflowJson(
-      readFormString(formValue, `${prefix}_adv`),
-      roleLabel,
-    );
-    if (!parsedAdv.ok) {
-      return parsedAdv;
-    }
-    advanced = parsedAdv.value;
-  } else if (provider === existingEffective.provider) {
-    // Preserve existing advanced workflow settings when Advanced inputs are hidden and provider stayed unchanged.
-    advanced = (extractAdvancedWorkflowFields(existingEffective) ?? {}) as Partial<WorkflowRoleConfig>;
   }
 
   const config: WorkflowRoleConfig = {
@@ -1005,13 +1032,13 @@ function parseSubmittedDevelopmentRole(params: {
   readonly roleLabel: string;
   readonly formValue: Record<string, unknown> | undefined;
   readonly existingEffective: ResolvedDevelopmentRoleConfig;
+  readonly showAdvanced: boolean;
 }): { ok: true; config: DevelopmentRoleConfig } | { ok: false; reason: string } {
-  const { prefix, roleLabel, formValue, existingEffective } = params;
+  const { prefix, roleLabel, formValue, existingEffective, showAdvanced } = params;
   const harness = readFormString(formValue, `${prefix}_hrn`) || existingEffective.harness;
   const model = readFormString(formValue, `${prefix}_mdl`);
   const rawThinking = readFormString(formValue, `${prefix}_thk`);
   const permission = readFormString(formValue, `${prefix}_perm`) || existingEffective.permission;
-  const rawArgs = readFormString(formValue, `${prefix}_args`);
 
   if (!isCodingHarness(harness)) {
     return {
@@ -1028,9 +1055,17 @@ function parseSubmittedDevelopmentRole(params: {
       reason: `${roleLabel} permission must be one of: ${DEVELOPMENT_PERMISSION_VALUES.join(", ")}.`,
     };
   }
-  const parsedArgs = parseCliArgsInput(rawArgs);
-  if (!parsedArgs.ok) {
-    return { ok: false, reason: `${roleLabel}: ${parsedArgs.reason}` };
+
+  let args: string[] = [];
+  if (showAdvanced) {
+    const parsedArgs = parseCliArgsInput(readFormString(formValue, `${prefix}_args`));
+    if (!parsedArgs.ok) {
+      return { ok: false, reason: `${roleLabel}: ${parsedArgs.reason}` };
+    }
+    args = parsedArgs.args;
+  } else if (harness === existingEffective.harness && existingEffective.args.length > 0) {
+    // Preserve existing CLI args when Advanced inputs are collapsed and harness is unchanged.
+    args = [...existingEffective.args];
   }
 
   const config: DevelopmentRoleConfig = {
@@ -1040,7 +1075,7 @@ function parseSubmittedDevelopmentRole(params: {
       ? { thinkingLevel: rawThinking as ThinkingLevel }
       : {}),
     permission,
-    ...(parsedArgs.args.length > 0 ? { args: parsedArgs.args } : {}),
+    ...(args.length > 0 ? { args } : {}),
   };
   assertNoEmbeddedSecrets(config);
   return { ok: true, config };
@@ -1213,7 +1248,7 @@ export class ConfigPanelController {
       };
     }
 
-    // 2. Toggle Advanced Workflow JSON / Custom Model inputs
+    // 2. Toggle Advanced Workflow JSON / Custom Model & Extra CLI Args inputs
     if (action === CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED) {
       return {
         card: {
@@ -1409,6 +1444,7 @@ export class ConfigPanelController {
         roleLabel: "Coder",
         formValue,
         existingEffective: effectiveBefore.development.coder,
+        showAdvanced: viewState.showAdvanced,
       });
       if (!parsedCoder.ok) {
         return { toast: { type: "error", content: parsedCoder.reason } };
@@ -1419,6 +1455,7 @@ export class ConfigPanelController {
         roleLabel: "Reviewer",
         formValue,
         existingEffective: effectiveBefore.development.reviewer,
+        showAdvanced: viewState.showAdvanced,
       });
       if (!parsedReviewer.ok) {
         return { toast: { type: "error", content: parsedReviewer.reason } };
@@ -1457,8 +1494,6 @@ export class ConfigPanelController {
           }),
         );
       } else {
-        // Diff each submitted role against what it inherits from Global (plus newly saved project Orchestrator/Coder)
-        // so untouched roles remain cleanly inherited rather than duplicating Global values into project config.jsonc!
         const globalEffective = resolveEffectiveConfigFromLayers({ globalConfig });
 
         const orchOverride = canonicalWorkflowEquals(

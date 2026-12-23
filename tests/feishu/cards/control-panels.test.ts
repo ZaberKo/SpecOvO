@@ -16,7 +16,9 @@ import {
   buildProjectDashboardCard,
   CONFIG_CARD_ACTIONS,
   ConfigPanelController,
+  countCardKitTagNodes,
   DASHBOARD_CARD_ACTIONS,
+  MAX_CARDKIT_V2_TAG_NODES,
   parseCliArgsInput,
   ProjectDashboardController,
 } from "../../../src/feishu/cards/index.js";
@@ -503,15 +505,17 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           action: CONFIG_CARD_ACTIONS.SAVE_ALL,
           orchProvider: "anthropic",
           subProvider: "anthropic",
-          showAdvanced: false,
+          showAdvanced: true,
         },
         form_value: {
           o_prov: "anthropic",
           o_mdl: chosenAnthropicModel,
           o_thk: "high",
+          o_adv: '{"maxTurns":25}',
           s_prov: "anthropic",
           s_mdl: chosenAnthropicModel,
           s_thk: "high",
+          s_adv: '{"maxTurns":25}',
           c_hrn: "pi",
           c_mdl: "openai-codex/gpt-5",
           c_thk: "high",
@@ -551,6 +555,56 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(resetProjAll.toast?.type).toBe("success");
     expect(store.readProjectOverrideConfig("demo-app")?.development).toBeUndefined();
     expect(JSON.stringify(resetProjAll.card?.data)).toContain("*(global)*");
+
+    // 10. Worst-case dense provider (`openrouter` on both Orchestrator & Subagent + `+ Advanced`) stays strictly <= 200 Feishu CardKit tag nodes
+    const denseGlobal = controller.buildGlobalConfigCard({
+      orchProvider: "openrouter",
+      subProvider: "openrouter",
+      showAdvanced: true,
+    });
+    expect(countCardKitTagNodes(denseGlobal)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+    const denseProject = controller.buildProjectConfigCard("demo-app", {
+      orchProvider: "openrouter",
+      subProvider: "openai",
+      showAdvanced: true,
+    });
+    expect(countCardKitTagNodes(denseProject)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+
+    // 11. Niche provider override via `+ Advanced` JSON saves and keeps the provider selectable
+    const saveNicheRes = await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          orchProvider: "anthropic",
+          subProvider: "anthropic",
+          showAdvanced: true,
+        },
+        form_value: {
+          o_prov: "anthropic",
+          o_mdl: chosenAnthropicModel,
+          o_adv: '{"provider":"cerebras","model":"llama-4-scout"}',
+          s_prov: "anthropic",
+          s_mdl: chosenAnthropicModel,
+          c_hrn: "codex",
+          c_perm: "auto",
+          r_hrn: "codex",
+          r_perm: "auto",
+        },
+      },
+    });
+    expect(saveNicheRes.toast?.type).toBe("success");
+    expect(store.readGlobalConfig().workflow?.orchestrator).toMatchObject({
+      provider: "cerebras",
+      model: "llama-4-scout",
+    });
+    const orchProvAfter = findElementById(
+      saveNicheRes.card!.data.body.elements,
+      "o_prov",
+    ) as CardKitV2SelectStatic | undefined;
+    expect(orchProvAfter?.initial_option).toBe("cerebras");
+    expect(orchProvAfter?.options.some((o) => o.value === "cerebras")).toBe(true);
   });
 
   it("maintains pinned Project Changes Dashboard Card with tabs, 5-item pagination, Maintainer DM approval dispatch, confirmed Abandon, and 2-step Maintainer-only Revert", async () => {
