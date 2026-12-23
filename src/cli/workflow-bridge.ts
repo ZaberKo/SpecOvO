@@ -186,7 +186,12 @@ export function createDaemonWorkflowHandlers(
       store: ctx.store,
       getClient,
       getBotName: () => ctx.gateway.getBotName?.(),
-      onOpenProjectConfig: async (projectId) => {
+      onOpenProjectConfig: async (projectId, chatId, operatorId) => {
+        const project = ctx.store.getProject(projectId);
+        if (operatorId && chatId && project && chatId !== project.chatId) {
+          await configPanel.sendProjectConfigCardDm(projectId, operatorId);
+          return;
+        }
         await configPanel.sendProjectConfigCardToGroup(projectId);
       },
       onSendApprovalCard: async (projectId, taskSlug, operatorId) => {

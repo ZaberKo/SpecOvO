@@ -1073,6 +1073,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
     }));
 
+    const eventDispatcher = new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error });
     const daemon = new SpecovoDaemon({
       homeDir,
       env: { ...process.env, HOME: root, FEISHU_APP_SECRET: "panel-test-secret" },
@@ -1088,8 +1089,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         syncRolesOnStart: true,
         createSdkClient: () => mock.client,
         createWsClient: () => wsClient,
-        createEventDispatcher: () =>
-          new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
+        createEventDispatcher: () => eventDispatcher,
       },
       workflow: {
         models,
@@ -1212,6 +1212,51 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
             JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · Demo App"),
         ),
       ).toBe(true);
+
+      // 3a. Clicking `[ Project Config ]` on a DM Dashboard Card routes Project Config Card back to the user's DM (not the group!)
+      //     and rejects non-members cleanly!
+      const sentBeforeOpenCfg = mock.sentMessages.length;
+      const invokeCardAction = async (event: Record<string, unknown>) =>
+        (await eventDispatcher.invoke({
+          schema: "2.0",
+          header: { event_type: "card.action.trigger" },
+          event,
+        })) as { toast?: { type?: string; content?: string } } | undefined;
+      const outsiderOpenCfg = await invokeCardAction({
+        operator: { open_id: "ou_random_outsider" },
+        context: { open_chat_id: "oc_p2p_outsider" },
+        action: {
+          value: {
+            projectId: "demo-app",
+            action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+            tab: "active",
+            page: 1,
+          },
+        },
+      });
+      expect(outsiderOpenCfg?.toast?.type).toBe("error");
+      expect(mock.sentMessages.length).toBe(sentBeforeOpenCfg);
+
+      const memberDmOpenCfg = await invokeCardAction({
+        operator: { open_id: "ou_member_1" },
+        context: { open_chat_id: "oc_p2p_member" },
+        action: {
+          value: {
+            projectId: "demo-app",
+            action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+            tab: "active",
+            page: 1,
+          },
+        },
+      });
+      expect(memberDmOpenCfg?.toast?.type).toBe("info");
+      expect(memberDmOpenCfg?.toast?.content).toContain("DM");
+      const dmOpenCfgSent = mock.sentMessages.at(-1);
+      expect(dmOpenCfgSent?.receiveIdType).toBe("open_id");
+      expect(dmOpenCfgSent?.receiveId).toBe("ou_member_1");
+      expect(JSON.stringify(mock.createdCards.get(dmOpenCfgSent?.cardId ?? ""))).toContain(
+        "Project Config · Demo App",
+      );
 
       // 3b. Live `bwrap` isolation proof in DM: an unprivileged outsider attempting to read `.env`
       //     or mutate `config.jsonc` via `bash` is kernel-blocked (`tmpfs` + read-only mount)!

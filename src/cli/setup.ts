@@ -718,7 +718,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
 
     const defaultReposDisplay = currentFeishu.reposDir ?? `~/${DEFAULT_REPOS_DIR_NAME}`;
     const rawReposDir = await promptWithDefault(
-      '  Workspace root directory (where Feishu/Lark `@<bot-name> bind` creates/clones repos)',
+      '  Workspace root directory (where Feishu/Lark project initialization creates/clones repos)',
       defaultReposDisplay,
       options.reposDir,
     );

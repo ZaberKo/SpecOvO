@@ -1813,6 +1813,7 @@ export class ConfigPanelController {
       path: { message_id: replyToMessageId },
       data: {
         msg_type: "interactive",
+        reply_in_thread: true,
         content: JSON.stringify({
           type: "card",
           data: { card_id: cardId },

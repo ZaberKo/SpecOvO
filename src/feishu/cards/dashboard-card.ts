@@ -703,6 +703,7 @@ export interface ProjectDashboardControllerOptions {
   readonly onOpenProjectConfig?: (
     projectId: string,
     chatId?: string,
+    operatorId?: string,
   ) => void | Promise<void>;
   readonly onSendApprovalCard?: (
     projectId: string,
@@ -731,9 +732,9 @@ export interface ProjectDashboardControllerOptions {
 const CARDKIT_SEQUENCE_EPOCH_MS = 1_700_000_000_000;
 
 /**
- * Controller for the auto-maintained pinned **Project Changes Dashboard Card**
+ * Controller for the auto-maintained pinned **Project Dashboard Card**
  * (`dashboardCardId` / `dashboardMessageId` persisted in `projects/<id>/project.jsonc`)
- * and on-demand `@<bot-name> board` copies, with deterministic `operator.open_id` RBAC.
+ * and on-demand group/DM Dashboard cards, with deterministic `operator.open_id` RBAC.
  */
 export class ProjectDashboardController {
   private readonly store: SpecovoStore;
@@ -951,14 +952,29 @@ export class ProjectDashboardController {
 
     // 2. `[ Project Config ]` shortcut
     if (action === DASHBOARD_CARD_ACTIONS.OPEN_CONFIG) {
+      if (!this.isAuthorizedProjectMember(project, operatorId)) {
+        return {
+          toast: {
+            type: "error",
+            content: "Permission denied: Only members of this project may open Project Config.",
+          },
+        };
+      }
       if (!this.onOpenProjectConfig) {
         return {
           toast: { type: "warning", content: "Project Config panel is not wired." },
         };
       }
-      await this.onOpenProjectConfig(projectId, event.context?.open_chat_id ?? project.chatId);
+      const sourceChatId = event.context?.open_chat_id?.trim() || project.chatId;
+      await this.onOpenProjectConfig(projectId, sourceChatId, operatorId);
+      const isDmContext = sourceChatId !== project.chatId;
       return {
-        toast: { type: "info", content: "Posted Project Config Card in chat." },
+        toast: {
+          type: "info",
+          content: isDmContext
+            ? "Sent Project Config Card to your DM."
+            : "Posted Project Config Card in chat.",
+        },
       };
     }
 
@@ -1199,6 +1215,16 @@ export class ProjectDashboardController {
     return false;
   }
 
+  private isAuthorizedProjectMember(project: ProjectConfig, operatorId: string): boolean {
+    if (!operatorId) {
+      return false;
+    }
+    if (this.isAuthorizedMaintainer(project, operatorId)) {
+      return true;
+    }
+    return Array.isArray(project.members) && project.members.includes(operatorId);
+  }
+
   private isRequesterOrMaintainer(
     project: ProjectConfig,
     task: WorkflowState,
@@ -1355,6 +1381,7 @@ export class ProjectDashboardController {
       path: { message_id: replyToMessageId },
       data: {
         msg_type: "interactive",
+        reply_in_thread: true,
         content: JSON.stringify({
           type: "card",
           data: { card_id: cardId },

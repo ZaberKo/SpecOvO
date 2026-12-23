@@ -150,7 +150,8 @@ function resolveWebOrigin(store: SpecovoStore): string {
 }
 
 function resolveReviewDocUrl(store: SpecovoStore, wf: WorkflowState): string | undefined {
-  const token = wf.gate2DocToken?.trim() || wf.reviewDocToken?.trim();
+  const token =
+    wf.gate2DocToken?.trim() || wf.reviewDocToken?.trim() || wf.gate1DocToken?.trim();
   if (!token) {
     return undefined;
   }

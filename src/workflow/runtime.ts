@@ -42,7 +42,7 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   /**
    * When true (default when `botControl` is provided), new bound-group `@Bot` threads start
    * in lightweight read-only mode without eagerly allocating a change state or Git worktree;
-   * `Orchestrator` calls `specovo-bot workflow start <slug>` only for actual change requests.
+   * `Orchestrator` calls `specovo-bot start <workflow-slug>` only for actual workflow requests.
    */
   readonly lazyChangeIntake?: boolean;
   readonly models: Models;
@@ -399,7 +399,7 @@ export function createSpecovoWorkflowRuntime(
       },
     });
 
-    // Re-check whether `specovo-bot workflow start <slug>` promoted this thread during the turn.
+    // Re-check whether `specovo-bot start <workflow-slug>` promoted this thread during the turn.
     if (!task) {
       task = findActiveChangeByThread(options.store.listWorkflows(project.id), turn.threadId);
     }
