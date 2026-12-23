@@ -20,7 +20,7 @@ import type {
   FeishuSdkClient,
   RoutedOrchestratorTurn,
 } from '../feishu/types.js';
-import type { SpecovoStore, ChangeState } from '../storage/index.js';
+import type { SpecovoStore, WorkflowState } from '../storage/index.js';
 import type { BotControlServer } from './bot-control.js';
 import { GateWorkflowEngine } from './gate-workflow.js';
 import { ProjectOnboardingWorkflow } from './onboarding-workflow.js';
@@ -156,7 +156,7 @@ export function deriveTaskSlugFromPrompt(
   return `${withThread}-${counter}`;
 }
 
-function findActiveChangeByThread(tasks: readonly ChangeState[], threadId: string): ChangeState | undefined {
+function findActiveChangeByThread(tasks: readonly WorkflowState[], threadId: string): WorkflowState | undefined {
   return tasks.find(
     (task) =>
       task.threadId === threadId &&
@@ -200,10 +200,10 @@ export function createSpecovoWorkflowRuntime(
     projectOverrideConfig: (projectId) => options.store.readProjectOverrideConfig(projectId),
     taskDevelopmentOverrides: (projectId, changeSlug) => {
       try {
-        if (!options.store.listChangeSlugs(projectId).includes(changeSlug)) {
+        if (!options.store.listWorkflowSlugs(projectId).includes(changeSlug)) {
           return undefined;
         }
-        const t = options.store.readChangeState(projectId, changeSlug);
+        const t = options.store.readWorkflowState(projectId, changeSlug);
         return {
           ...(t.coder ? { coder: t.coder } : {}),
           ...(t.reviewer ? { reviewer: t.reviewer } : {}),
@@ -222,13 +222,13 @@ export function createSpecovoWorkflowRuntime(
     onTaskDevelopmentOverride: async ({ projectId, threadId, changeSlug, coder, reviewer }) => {
       try {
         const matched =
-          changeSlug && options.store.listChangeSlugs(projectId).includes(changeSlug)
-            ? options.store.readChangeState(projectId, changeSlug)
-            : findActiveChangeByThread(options.store.listChanges(projectId), threadId);
+          changeSlug && options.store.listWorkflowSlugs(projectId).includes(changeSlug)
+            ? options.store.readWorkflowState(projectId, changeSlug)
+            : findActiveChangeByThread(options.store.listWorkflows(projectId), threadId);
         if (!matched) {
           return;
         }
-        options.store.updateChangeState(projectId, matched.slug, (current) => ({
+        options.store.updateWorkflowState(projectId, matched.slug, (current) => ({
           ...current,
           ...(coder ? { coder: { ...(current.coder ?? {}), ...coder } } : {}),
           ...(reviewer ? { reviewer: { ...(current.reviewer ?? {}), ...reviewer } } : {}),
@@ -303,7 +303,7 @@ export function createSpecovoWorkflowRuntime(
 
   orchestrator.setApprovedSpecCommitRecorder(({ projectId, changeSlug, commitSha }) => {
     try {
-      options.store.updateChangeState(projectId, changeSlug, (current) => ({
+      options.store.updateWorkflowState(projectId, changeSlug, (current) => ({
         ...current,
         latestApprovedSpecCommitSha: commitSha,
         updatedAt: nowFn().toISOString(),
@@ -331,11 +331,11 @@ export function createSpecovoWorkflowRuntime(
       senderId: turn.senderId,
     });
 
-    let task = findActiveChangeByThread(options.store.listChanges(project.id), turn.threadId);
+    let task = findActiveChangeByThread(options.store.listWorkflows(project.id), turn.threadId);
     if (!task && !lazyIntake) {
-      const existingSlugs = new Set(options.store.listChangeSlugs(project.id));
+      const existingSlugs = new Set(options.store.listWorkflowSlugs(project.id));
       const slug = deriveTaskSlugFromPrompt(turn.text, turn.threadId, existingSlugs);
-      task = await gate.startChangeIntake({
+      task = await gate.startWorkflowIntake({
         projectId: project.id,
         slug,
         threadId: turn.threadId,
@@ -401,7 +401,7 @@ export function createSpecovoWorkflowRuntime(
 
     // Re-check whether `specovo-bot workflow start <slug>` promoted this thread during the turn.
     if (!task) {
-      task = findActiveChangeByThread(options.store.listChanges(project.id), turn.threadId);
+      task = findActiveChangeByThread(options.store.listWorkflows(project.id), turn.threadId);
     }
     if (!task) {
       // Casual Q&A, greeting, or config/dashboard card request — zero change state or worktree created!
@@ -431,7 +431,7 @@ export function createSpecovoWorkflowRuntime(
       !result.spawnedAsyncSubagentId &&
       !orchestrator.getActiveBackgroundSubagent(project.id, turn.threadId)
     ) {
-      const latestTask = options.store.readChangeState(project.id, task.slug);
+      const latestTask = options.store.readWorkflowState(project.id, task.slug);
       if (
         latestTask.specWorktreePath &&
         latestTask.stage === 'intake'

@@ -159,7 +159,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       },
     });
 
-    const task1 = store.writeChangeState({
+    const task1 = store.writeWorkflowState({
       slug: 'init-auth',
       projectId: project.id,
       threadId: 'omt_1',
@@ -200,7 +200,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     expect(merge1.codeCommitSha).toBeTruthy();
 
     // Confirm `tasks/init-auth.jsonc` persisted `specCommitSha` and `codeCommitSha`
-    const savedTask1 = store.readChangeState(project.id, 'init-auth');
+    const savedTask1 = store.readWorkflowState(project.id, 'init-auth');
     expect(savedTask1.stage).toBe('merged');
     expect(savedTask1.specCommitSha).toBe(merge1.specCommitSha);
     expect(savedTask1.codeCommitSha).toBe(merge1.codeCommitSha);
@@ -628,7 +628,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       },
     });
 
-    const taskState = store.writeChangeState({
+    const taskState = store.writeWorkflowState({
       slug: 'add-logout',
       projectId: project.id,
       threadId: 'omt_logout',
@@ -676,7 +676,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     await expect(
       merger.revertMergedTask({
         project,
-        task: store.readChangeState(project.id, 'add-logout'),
+        task: store.readWorkflowState(project.id, 'add-logout'),
         maintainerId: 'ou_member_dev',
       }),
     ).rejects.toThrow(GateAuthorizationError);
@@ -684,7 +684,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     // Clean paired revert by verified Maintainer succeeds across both repositories!
     const cleanRevert = await merger.revertMergedTask({
       project,
-      task: store.readChangeState(project.id, 'add-logout'),
+      task: store.readWorkflowState(project.id, 'add-logout'),
       maintainerId: 'ou_maint_lead',
     });
     expect(cleanRevert.status).toBe('reverted');
@@ -695,7 +695,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     await expect(
       fs.access(path.join(manager.getSpecRepoPath(project.id), 'specs', 'auth', 'logout.md')),
     ).rejects.toThrow();
-    expect(store.readChangeState(project.id, 'add-logout').stage).toBe('reverted');
+    expect(store.readWorkflowState(project.id, 'add-logout').stage).toBe('reverted');
 
     // Now merge a second task `conflict-task`, then land a subsequent conflicting commit on `Target Code Repo`
     // (while `Spec Repo` has NO conflict!), and verify paired revert aborts BOTH repositories untouched!

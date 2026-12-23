@@ -47,7 +47,7 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
     expect(siblingProv.worktreePath).toBeTruthy();
 
     const nowIso = new Date().toISOString();
-    const preGateTask = sb.store.writeChangeState({
+    const preGateTask = sb.store.writeWorkflowState({
       slug: 'verify-export',
       projectId: 'sandbox-proof-proj',
       threadId: 'omt_verify_1',
@@ -82,7 +82,7 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
     expect(preArtifactsAccess.visible).toBe(false);
 
     // 2. Post-Gate-1 (after verified Maintainer approval): task artifacts dir IS writable, sibling remains invisible
-    const approvedTask = sb.store.updateChangeState('sandbox-proof-proj', 'verify-export', (cur) => ({
+    const approvedTask = sb.store.updateWorkflowState('sandbox-proof-proj', 'verify-export', (cur) => ({
       ...cur,
       stage: 'coding',
       approvalState: {
@@ -100,7 +100,7 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
       task: approvedTask,
       maintainerId: 'ou_maint_1',
     });
-    const postGateTask = sb.store.updateChangeState('sandbox-proof-proj', 'verify-export', (cur) => ({
+    const postGateTask = sb.store.updateWorkflowState('sandbox-proof-proj', 'verify-export', (cur) => ({
       ...cur,
       codeBranch: codeProv.branch,
       codeWorktreePath: codeProv.worktreePath,
@@ -229,7 +229,7 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
     });
 
     try {
-      const task = await runtime.gate.startChangeIntake({
+      const task = await runtime.gate.startWorkflowIntake({
         projectId: 'verify-gate2-proj',
         slug: 'verify-csv',
         threadId: 'omt_verify_g2',
@@ -286,7 +286,7 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
       });
       await runtime.gate.whenIdle();
 
-      const afterApply = sb.store.readChangeState('verify-gate2-proj', 'verify-csv');
+      const afterApply = sb.store.readWorkflowState('verify-gate2-proj', 'verify-csv');
       expect(afterApply.stage).toBe('outcome_review');
       // Unproven blast-radius safety invariant automatically escalated Gate 2 to `yellow` with a checkbox!
       expect(afterApply.riskTier).toBe('yellow');

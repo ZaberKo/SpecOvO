@@ -23,6 +23,7 @@ import {
 } from '../agents/orchestrator.js';
 import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
+import { StreamingReplyCardSession } from '../feishu/cards/index.js';
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import type {
@@ -69,6 +70,24 @@ interface ActiveDurableSession {
   readonly harness: Harness;
   readonly conversation: Conversation;
   currentTurnEnv: Record<string, string>;
+  currentToolStepHandler?: (stepDescription: string) => Promise<void>;
+}
+
+function supportsStreamingCards(client: FeishuSdkClient): boolean {
+  const cardkit = (client as Partial<FeishuSdkClient>).cardkit?.v1;
+  return (
+    typeof cardkit?.card?.create === 'function' &&
+    typeof cardkit?.card?.update === 'function' &&
+    typeof cardkit?.card?.settings === 'function' &&
+    typeof cardkit?.cardElement?.content === 'function'
+  );
+}
+
+function formatSafeToolStep(command: string): string {
+  const firstLine = command.split(/\r?\n/, 1)[0]?.trim() ?? '';
+  const sanitized = sanitizeFeishuErrorMessage(firstLine);
+  const clipped = sanitized.length > 72 ? `${sanitized.slice(0, 71)}…` : sanitized;
+  return clipped ? `Running: ${clipped}` : 'Running control command…';
 }
 
 function encodeSessionKey(raw: string): string {
@@ -303,13 +322,14 @@ export class FeishuBotSessionManager {
     const bashTool = defineTool({
       name: 'bash',
       description:
-        'Execute `specovo-bot` commands (status, card, workflow) inside the bwrap-isolated turn-scoped control environment.',
+        'Execute `specovo-bot` commands (status, card, init, start) inside the bwrap-isolated turn-scoped control environment.',
       parameters: Type.Object({
         command: Type.String({ minLength: 1 }),
         timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 60000 })),
       }),
       execute: async (rawArgs) => {
         const args = rawArgs as { command: string; timeoutMs?: number };
+        await sessionRef.current?.currentToolStepHandler?.(formatSafeToolStep(args.command));
         const res = await executeScopedControlBash({
           command: args.command,
           specovoHome: this.store.homeDir,
@@ -397,8 +417,10 @@ export class FeishuBotSessionManager {
     session: ActiveDurableSession,
     prompt: string,
     turnEnv: Record<string, string>,
+    onToolStep?: (stepDescription: string) => Promise<void>,
   ): Promise<string> {
     session.currentTurnEnv = turnEnv;
+    session.currentToolStepHandler = onToolStep;
 
     // Refresh model & runtime options on every turn in case Global Config Card changed them!
     const effective = resolveEffectiveConfigFromLayers({
@@ -408,100 +430,186 @@ export class FeishuBotSessionManager {
     const runtimeOpts = resolveWorkflowRoleRuntimeOptions(orchRole);
     const { modelRef } = resolveOrchestratorModel(this.models, orchRole);
 
-    await session.conversation.configure(
-      {
-        model: modelRef,
-        ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
-        ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
-      },
-      BACKGROUND_CONTEXT,
-    );
+    try {
+      await session.conversation.configure(
+        {
+          model: modelRef,
+          ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
+          ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
+        },
+        BACKGROUND_CONTEXT,
+      );
 
-    const submission = await session.conversation.submit(
-      { type: 'input', content: prompt },
-      BACKGROUND_CONTEXT,
-    );
-    const settled = await submission.wait(BACKGROUND_CONTEXT);
-    if (settled.status !== 'done' || settled.type !== 'input') {
-      const reason =
-        'reason' in settled && typeof settled.reason === 'string' && settled.reason.trim()
-          ? settled.reason.trim()
-          : `status=${settled.status}`;
-      const detail =
-        'detail' in settled && settled.detail !== undefined
-          ? typeof settled.detail === 'string'
-            ? settled.detail
-            : JSON.stringify(settled.detail)
-          : '';
-      throw new Error(detail ? `${reason}: ${detail}` : reason);
+      const submission = await session.conversation.submit(
+        { type: 'input', content: prompt },
+        BACKGROUND_CONTEXT,
+      );
+      const settled = await submission.wait(BACKGROUND_CONTEXT);
+      if (settled.status !== 'done' || settled.type !== 'input') {
+        const reason =
+          'reason' in settled && typeof settled.reason === 'string' && settled.reason.trim()
+            ? settled.reason.trim()
+            : `status=${settled.status}`;
+        const detail =
+          'detail' in settled && settled.detail !== undefined
+            ? typeof settled.detail === 'string'
+              ? settled.detail
+              : JSON.stringify(settled.detail)
+            : '';
+        throw new Error(detail ? `${reason}: ${detail}` : reason);
+      }
+      const entry = await session.conversation.commit(
+        (tx) => tx.entry(AssistantEntry, settled.answer),
+        BACKGROUND_CONTEXT,
+      );
+      const message = entry?.model?.[0];
+      if (!message) {
+        throw new Error('Assistant produced no response entry.');
+      }
+      const text = contentText(message.content).trim();
+      if (
+        message.role === 'assistant' &&
+        (message.stopReason === 'error' || message.stopReason === 'aborted') &&
+        text.length === 0
+      ) {
+        const detail =
+          typeof message.errorMessage === 'string' && message.errorMessage.trim().length > 0
+            ? message.errorMessage.trim()
+            : `Model turn ended with stopReason=${message.stopReason}.`;
+        throw new Error(detail);
+      }
+      return text;
+    } finally {
+      session.currentToolStepHandler = undefined;
     }
-    const entry = await session.conversation.commit(
-      (tx) => tx.entry(AssistantEntry, settled.answer),
-      BACKGROUND_CONTEXT,
-    );
-    const message = entry?.model?.[0];
-    if (!message) {
-      throw new Error('Assistant produced no response entry.');
-    }
-    const text = contentText(message.content).trim();
-    if (
-      message.role === 'assistant' &&
-      (message.stopReason === 'error' || message.stopReason === 'aborted') &&
-      text.length === 0
-    ) {
-      const detail =
-        typeof message.errorMessage === 'string' && message.errorMessage.trim().length > 0
-          ? message.errorMessage.trim()
-          : `Model turn ended with stopReason=${message.stopReason}.`;
-      throw new Error(detail);
-    }
-    return text;
   }
 
-  private async sendDmText(recipientOpenId: string, text: string): Promise<void> {
-    const clean = text.trim();
-    if (!clean) {
-      return;
-    }
+  /**
+   * Executes a DM or unbound-group turn using the exact same CardKit 2.0 Markdown
+   * `StreamingReplyCardSession` used by bound project groups (falling back to plain text
+   * only when a minimal mock client omits `cardkit.v1`).
+   */
+  private async deliverStreamingTurn(params: {
+    readonly target:
+      | { readonly kind: 'dm'; readonly openId: string }
+      | {
+          readonly kind: 'unbound_thread';
+          readonly chatId: string;
+          readonly threadId: string;
+          readonly replyToMessageId: string;
+        };
+    readonly runTurn: (
+      onToolStep: (stepDescription: string) => Promise<void>,
+    ) => Promise<{ readonly text: string }>;
+  }): Promise<string> {
     const client = this.getClient();
-    await client.im.message.create({
-      params: { receive_id_type: 'open_id' },
-      data: {
-        receive_id: recipientOpenId,
-        msg_type: 'text',
-        content: JSON.stringify({ text: clean }),
-      },
-    });
-  }
+    const canStream = supportsStreamingCards(client);
 
-  private async sendThreadReplyText(
-    replyToMessageId: string,
-    text: string,
-  ): Promise<{ replyMessageId?: string; threadId?: string }> {
-    const clean = text.trim();
-    if (!clean) {
-      return {};
+    if (!canStream) {
+      try {
+        const { text } = await params.runTurn(async () => undefined);
+        const clean = text.trim();
+        if (clean) {
+          if (params.target.kind === 'dm') {
+            await client.im.message.create({
+              params: { receive_id_type: 'open_id' },
+              data: {
+                receive_id: params.target.openId,
+                msg_type: 'text',
+                content: JSON.stringify({ text: clean }),
+              },
+            });
+          } else {
+            const res = (await client.im.message.reply({
+              path: { message_id: params.target.replyToMessageId },
+              data: {
+                msg_type: 'text',
+                reply_in_thread: true,
+                content: JSON.stringify({ text: clean }),
+              },
+            })) as { data?: { thread_id?: string } };
+            if (res?.data?.thread_id) {
+              this.registerUnboundThreadAlias?.(
+                params.target.chatId,
+                res.data.thread_id,
+                params.target.threadId,
+              );
+            }
+          }
+        }
+        return clean;
+      } catch (error) {
+        const fallback = `Sorry, I couldn't process that right now (${sanitizeFeishuErrorMessage(error)}).`;
+        if (params.target.kind === 'dm') {
+          await client.im.message.create({
+            params: { receive_id_type: 'open_id' },
+            data: {
+              receive_id: params.target.openId,
+              msg_type: 'text',
+              content: JSON.stringify({ text: fallback }),
+            },
+          });
+        } else {
+          await client.im.message.reply({
+            path: { message_id: params.target.replyToMessageId },
+            data: {
+              msg_type: 'text',
+              reply_in_thread: true,
+              content: JSON.stringify({ text: fallback }),
+            },
+          });
+        }
+        return fallback;
+      }
     }
-    const client = this.getClient();
-    const res = (await client.im.message.reply({
-      path: { message_id: replyToMessageId },
-      data: {
-        msg_type: 'text',
-        reply_in_thread: true,
-        content: JSON.stringify({ text: clean }),
-      },
-    })) as {
-      data?: { message_id?: string; thread_id?: string };
-    };
-    return {
-      ...(res?.data?.message_id ? { replyMessageId: res.data.message_id } : {}),
-      ...(res?.data?.thread_id ? { threadId: res.data.thread_id } : {}),
-    };
+
+    const streamSession = new StreamingReplyCardSession(client);
+    const started = await streamSession.start(
+      params.target.kind === 'dm'
+        ? { receiveOpenId: params.target.openId, initialStatus: 'Thinking...' }
+        : { replyToMessageId: params.target.replyToMessageId, initialStatus: 'Thinking...' },
+    );
+    if (params.target.kind === 'unbound_thread') {
+      if (started.threadId) {
+        this.registerUnboundThreadAlias?.(
+          params.target.chatId,
+          started.threadId,
+          params.target.threadId,
+        );
+      }
+      if (started.messageId) {
+        this.registerUnboundThreadAlias?.(
+          params.target.chatId,
+          started.messageId,
+          params.target.threadId,
+        );
+      }
+    }
+
+    try {
+      const { text } = await params.runTurn(async (stepDescription: string) => {
+        await streamSession.reportToolStep(stepDescription);
+      });
+      const finalText = text.trim() || 'Completed.';
+      await streamSession.streamText(finalText);
+      await streamSession.complete(finalText);
+      return finalText;
+    } catch (error) {
+      this.logger?.warn('FeishuBotSessionManager streaming turn failed', {
+        target: params.target.kind,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      const fallback = `Sorry, I couldn't process that right now (${sanitizeFeishuErrorMessage(error)}).`;
+      await streamSession.streamText(fallback).catch(() => undefined);
+      await streamSession.complete(fallback).catch(() => undefined);
+      return fallback;
+    }
   }
 
   /**
    * Handles all non-`/claim` Bot Direct Messages (`p2p`) inside a persistent per-user
-   * `pi-durable` JSONL session (`SPECOVO_HOME/state/dm/<base64url(senderId)>/`).
+   * `pi-durable` JSONL session (`SPECOVO_HOME/state/dm/<base64url(senderId)>/`),
+   * delivering replies via CardKit 2.0 Markdown streaming cards.
    */
   public async handleDirectMessage(dm: DirectMessageEvent): Promise<string> {
     const key = `dm:${dm.senderId}`;
@@ -529,37 +637,30 @@ export class FeishuBotSessionManager {
         'Follow the `feishu-control` skill strictly:',
         '- Users interact entirely in natural language (NEVER instruct them to type rigid commands like `/config`, `bind`, or `board`).',
         '- NEVER expose host filesystem paths or internal filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`) in replies.',
-        '- Use `bash` with `specovo-bot status [--project <id>]` to inspect projects this user belongs to, `specovo-bot card config` when they want to view/edit Global Config, and `specovo-bot card approval <slug> --project <id>` when a Maintainer asks for an approval card.',
-        `- Explain naturally when asked what you can do: right here in DM they can chat with you, check status of their projects, or ask to open Global Config; in a new Feishu group they can add ${botMention} and give a project name (to create a new repo) or a Git URL (to connect an existing remote repo); in a bound project group they can mention ${botMention} to ask questions, open Project Config/Dashboard cards, or request features/bug fixes.`,
+        '- Use `bash` with `specovo-bot status [--project <project>] [--workflow <slug>]` to inspect projects and workflows this user belongs to, `specovo-bot card config [--project <project>]` to open Global or Project Config Cards, `specovo-bot card dashboard --project <project>` to open a project Dashboard Card, and `specovo-bot card approval --workflow <slug> --project <project>` when a Maintainer asks for an approval card.',
+        `- Explain naturally when asked what you can do: right here in DM they can chat with you, check status of their projects/workflows, or open Global/Project Config & Dashboard cards; in a new Feishu group they can add ${botMention} and give a project name (to create a new repo) or a remote Git URL (to connect an existing repo); in a bound project group they can mention ${botMention} to ask questions, open Project Config/Dashboard cards, or start new feature/bug workflows.`,
       ].join('\n');
 
-      try {
-        const session = await this.getOrOpenSession({
-          key,
-          storageDir,
-          instructions,
-          initialTurnEnv: turnEnv,
-        });
-        const replyText = await this.runTurnOnSession(session, dm.text, turnEnv);
-        if (replyText) {
-          await this.sendDmText(dm.senderId, replyText);
-        }
-        return replyText;
-      } catch (error) {
-        this.logger?.warn('DM Orchestrator turn failed', {
-          senderId: dm.senderId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        const fallback = `Sorry, I couldn't process that right now (${sanitizeFeishuErrorMessage(error)}).`;
-        await this.sendDmText(dm.senderId, fallback);
-        return fallback;
-      }
+      return this.deliverStreamingTurn({
+        target: { kind: 'dm', openId: dm.senderId },
+        runTurn: async (onToolStep) => {
+          const session = await this.getOrOpenSession({
+            key,
+            storageDir,
+            instructions,
+            initialTurnEnv: turnEnv,
+          });
+          const text = await this.runTurnOnSession(session, dm.text, turnEnv, onToolStep);
+          return { text };
+        },
+      });
     });
   }
 
   /**
    * Handles natural-language conversation with a `globalAdmin` in an unbound Feishu group
-   * inside a persistent per-thread `pi-durable` session, invoking `specovo-bot workflow bind`.
+   * inside a persistent per-thread `pi-durable` session, invoking `specovo-bot init` and
+   * delivering replies via CardKit 2.0 Markdown streaming cards.
    */
   public async handleUnboundGroupTurn(turn: UnboundGroupTurn): Promise<string> {
     const key = `unbound:${turn.chatId}:${turn.threadId}`;
@@ -583,50 +684,48 @@ export class FeishuBotSessionManager {
       const turnEnv = this.botControl.buildOrchestratorTurnEnv(tokenPayload);
 
       const instructions = [
-        `You are SpecOvO (${botMention}) helping a Global Admin connect this unbound Feishu group to a project repository.`,
+        `You are SpecOvO (${botMention}) helping a Global Admin initialize this unbound Feishu group with a project repository.`,
         'Always reply concisely and naturally in the user’s language.',
         'Follow the `feishu-control` skill strictly:',
-        '- NEVER ask users to memorize rigid `bind` CLI syntax and NEVER reveal server filesystem paths.',
-        '- Explain clearly when needed: to create a brand-new repository, they just give a short project name (e.g. `my-calc`); to connect an existing remote repository, they paste its remote Git URL (`https://...`, `ssh://...`, `git@...`).',
-        '- Once they provide a project name or remote Git URL, immediately run `specovo-bot workflow bind <project-name|git-url> [--id <id>] [--branch <branch>]` via `bash`.',
-        '- If `specovo-bot workflow bind` succeeds, Day-0 onboarding has ALREADY started in this thread — return an empty response or a single brief confirmation sentence.',
+        '- NEVER ask users to memorize rigid CLI syntax and NEVER reveal server filesystem paths.',
+        '- Explain clearly when needed: to create a brand-new repository, they just give a short project name (e.g. `demo-calc`); to connect an existing remote repository, they paste its remote Git URL (`https://...`, `ssh://...`, `git@...`).',
+        '- Once they provide a project name or remote Git URL, immediately run `specovo-bot init <project> [--repo <git-url>] [--branch <branch>]` via `bash`.',
+        '- If `specovo-bot init` succeeds, Day-0 Spec onboarding has already started in this thread — reply with a single concise confirmation sentence.',
       ].join('\n');
 
-      try {
-        const session = await this.getOrOpenSession({
-          key,
-          storageDir,
-          instructions,
-          initialTurnEnv: turnEnv,
-        });
-        const replyText = await this.runTurnOnSession(session, turn.text || 'hi', turnEnv);
-
-        // If binding already succeeded during this turn, Day-0 onboarding has already responded.
-        const boundNow = this.store.findProjectByChatId(turn.chatId);
-        if (boundNow) {
-          await this.closeSession(key);
-          return '';
-        }
-
-        if (replyText) {
-          const sent = await this.sendThreadReplyText(turn.rootMessageId, replyText);
-          if (sent.threadId) {
-            this.registerUnboundThreadAlias?.(turn.chatId, sent.threadId, turn.threadId);
-          }
-        }
-        return replyText;
-      } catch (error) {
-        this.logger?.warn('Unbound-group Orchestrator turn failed', {
+      return this.deliverStreamingTurn({
+        target: {
+          kind: 'unbound_thread',
           chatId: turn.chatId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        const fallback = `Sorry, I couldn't process that right now (${sanitizeFeishuErrorMessage(error)}).`;
-        const sent = await this.sendThreadReplyText(turn.rootMessageId, fallback);
-        if (sent.threadId) {
-          this.registerUnboundThreadAlias?.(turn.chatId, sent.threadId, turn.threadId);
-        }
-        return fallback;
-      }
+          threadId: turn.threadId,
+          replyToMessageId: turn.rootMessageId,
+        },
+        runTurn: async (onToolStep) => {
+          const session = await this.getOrOpenSession({
+            key,
+            storageDir,
+            instructions,
+            initialTurnEnv: turnEnv,
+          });
+          const replyText = await this.runTurnOnSession(
+            session,
+            turn.text || 'hi',
+            turnEnv,
+            onToolStep,
+          );
+
+          const boundNow = this.store.findProjectByChatId(turn.chatId);
+          if (boundNow) {
+            await this.closeSession(key);
+            return {
+              text:
+                replyText.trim() ||
+                `Initialized project \`${boundNow.id}\` (branch: \`${boundNow.baseBranch}\`).`,
+            };
+          }
+          return { text: replyText };
+        },
+      });
     });
   }
 

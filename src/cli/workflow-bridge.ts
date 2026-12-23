@@ -243,7 +243,7 @@ export function createDaemonWorkflowHandlers(
         startingWorkflowThreads.add(threadLockKey);
         try {
           const activeThreadChange = ctx.store
-            .listChanges(req.projectId)
+            .listWorkflows(req.projectId)
             .find(
               (change) =>
                 change.threadId === req.threadId &&
@@ -254,22 +254,21 @@ export function createDaemonWorkflowHandlers(
           if (activeThreadChange) {
             return {
               ok: false,
-              reason: `This thread already has an active change ("${activeThreadChange.slug}", stage: ${activeThreadChange.stage}). Continue that change here or start a new top-level thread for a separate change.`,
+              reason: `This thread already has an active workflow ("${activeThreadChange.slug}", stage: ${activeThreadChange.stage}). Continue that workflow here or start a new top-level thread for a separate workflow.`,
             };
           }
-          if (ctx.store.listChangeSlugs(req.projectId).includes(req.slug)) {
+          if (ctx.store.listWorkflowSlugs(req.projectId).includes(req.slug)) {
             return {
               ok: false,
-              reason: `Change slug "${req.slug}" already exists in project "${req.projectId}". Choose a different semantic slug.`,
+              reason: `Workflow slug "${req.slug}" already exists in project "${req.projectId}". Choose a different semantic slug.`,
             };
           }
-          const started = await runtimeRef.gate.startChangeIntake({
+          const started = await runtimeRef.gate.startWorkflowIntake({
             projectId: req.projectId,
             slug: req.slug,
             threadId: req.threadId,
             rootMessageId: req.rootMessageId,
             requesterId: req.senderId,
-            ...(req.title ? { title: req.title } : {}),
           });
           if (started.specWorktreePath) {
             runtimeRef.orchestrator.promoteThreadToChange(

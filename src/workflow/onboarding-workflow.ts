@@ -326,8 +326,8 @@ export class ProjectOnboardingWorkflow {
 
     // 2. Recover any persisted initialization task from disk across service restarts.
     let active = this.activeContexts.get(project.id);
-    if (!active && this.store.listChangeSlugs(project.id).includes(INITIALIZATION_TASK_SLUG)) {
-      const existingTask = this.store.readChangeState(project.id, INITIALIZATION_TASK_SLUG);
+    if (!active && this.store.listWorkflowSlugs(project.id).includes(INITIALIZATION_TASK_SLUG)) {
+      const existingTask = this.store.readWorkflowState(project.id, INITIALIZATION_TASK_SLUG);
       if (existingTask.stage !== 'merged' && existingTask.stage !== 'abandoned') {
         active = {
           projectId: project.id,
@@ -365,9 +365,9 @@ export class ProjectOnboardingWorkflow {
 
     const hadWorkspaceBefore = this.provisionedWorkspaces.has(project.id);
     const existingSpecWorktree = this.store
-      .listChangeSlugs(project.id)
+      .listWorkflowSlugs(project.id)
       .includes(INITIALIZATION_TASK_SLUG)
-      ? this.store.readChangeState(project.id, INITIALIZATION_TASK_SLUG).specWorktreePath
+      ? this.store.readWorkflowState(project.id, INITIALIZATION_TASK_SLUG).specWorktreePath
       : undefined;
     const proposalDigestBefore = existingSpecWorktree
       ? await readProposalDigest(existingSpecWorktree, INITIALIZATION_TASK_SLUG)
@@ -414,9 +414,9 @@ export class ProjectOnboardingWorkflow {
       !this.options.orchestrator.getActiveBackgroundSubagent(project.id, input.threadId)
     ) {
       const initTask = this.store
-        .listChangeSlugs(project.id)
+        .listWorkflowSlugs(project.id)
         .includes(INITIALIZATION_TASK_SLUG)
-        ? this.store.readChangeState(project.id, INITIALIZATION_TASK_SLUG)
+        ? this.store.readWorkflowState(project.id, INITIALIZATION_TASK_SLUG)
         : undefined;
       if (
         initTask?.specWorktreePath &&
@@ -451,7 +451,7 @@ export class ProjectOnboardingWorkflow {
 
   /**
    * Idempotently provisions `Spec Repo`, pinned `Project Changes Dashboard Card`,
-   * `spec/` Cloud Docs tree, and the `initialize-baseline-spec` `Spec worktree` + Tier-3 `ChangeState`.
+   * `spec/` Cloud Docs tree, and the `initialize-baseline-spec` `Spec worktree` + Tier-3 `WorkflowState`.
    */
   public async provisionInitialWorkspace(projectId: string): Promise<ProvisionedProjectWorkspace> {
     assertSafeIdentifier(projectId, 'projectId');
@@ -529,7 +529,7 @@ export class ProjectOnboardingWorkflow {
       }
     }
 
-    // 4. Isolated Spec worktree & Tier-3 ChangeState for baseline spec authoring and Gate approval
+    // 4. Isolated Spec worktree & Tier-3 WorkflowState for baseline spec authoring and Gate approval
     const specProvision = await this.worktreeManager.provisionSpecWorktree({
       project,
       slug: INITIALIZATION_TASK_SLUG,
@@ -540,8 +540,8 @@ export class ProjectOnboardingWorkflow {
     const threadId = context?.threadId ?? `init_${projectId}`;
     const nowIso = this.nowFn().toISOString();
 
-    if (!this.store.listChangeSlugs(projectId).includes(INITIALIZATION_TASK_SLUG)) {
-      this.store.writeChangeState({
+    if (!this.store.listWorkflowSlugs(projectId).includes(INITIALIZATION_TASK_SLUG)) {
+      this.store.writeWorkflowState({
         slug: INITIALIZATION_TASK_SLUG,
         projectId,
         title: `Initialize baseline Spec (${project.name ?? projectId})`,
@@ -641,7 +641,7 @@ export class ProjectOnboardingWorkflow {
       );
     }
 
-    if (!this.store.listChangeSlugs(projectId).includes(INITIALIZATION_TASK_SLUG)) {
+    if (!this.store.listWorkflowSlugs(projectId).includes(INITIALIZATION_TASK_SLUG)) {
       if (!this.activeContexts.has(projectId)) {
         throw new WorkflowError(
           'INITIALIZATION_CONTEXT_MISSING',

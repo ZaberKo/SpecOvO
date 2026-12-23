@@ -99,10 +99,10 @@ export function buildOrchestratorSystemPrompt(
   if (options.initialized && !options.activeChangeSlug && options.sandboxStage === 'read_only') {
     sections.push(
       [
-        '## Pre-Change Bound-Group Entry (Read-Only Until `specovo-bot workflow start <slug>`)',
-        '- No change workspace or Git worktree has been created for this thread yet.',
-        '- Read `feishu-control` from `<available_skills>`: use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard`, or `specovo-bot card approval <slug>` for status/card requests, and answer greetings or read-only repository questions directly without creating a change.',
-        '- As soon as the user proposes building, adding, modifying, refactoring, fixing, or specifying anything in this repository, run `specovo-bot workflow start <slug> [--title "<short title>"]` via `bash` (providing a clear semantic ASCII kebab-case `<slug>`), then continue directly into `spec-grill` in the same turn.',
+        '## Pre-Workflow Bound-Group Entry (Read-Only Until `specovo-bot start <workflow-slug>`)',
+        '- No workflow workspace or Git worktree has been created for this thread yet.',
+        '- Read `feishu-control` from `<available_skills>`: use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard`, or `specovo-bot card approval --workflow <slug>` for status/card requests, and answer greetings or read-only repository questions directly without starting a workflow.',
+        '- As soon as the user proposes building, adding, modifying, refactoring, fixing, or specifying anything in this repository, run `specovo-bot start <workflow-slug>` via `bash` (providing a clear semantic ASCII kebab-case `<workflow-slug>`), then continue directly into `spec-grill` in the same turn.',
         '- NEVER expose server filesystem paths or internal config filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`) in Feishu replies.',
       ].join('\n'),
     );

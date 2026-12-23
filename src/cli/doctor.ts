@@ -1091,7 +1091,7 @@ function checkProjectTasks(
       continue;
     }
     try {
-      const task = store.readChangeState(project.id, slug);
+      const task = store.readWorkflowState(project.id, slug);
       if (globalConfig) {
         const effective = resolveEffectiveConfigFromLayers({
           globalConfig,

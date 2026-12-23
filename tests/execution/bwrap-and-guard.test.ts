@@ -489,7 +489,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
   it('executes live /usr/bin/bwrap sandbox commands (verifying kernel isolation or clean host seccomp CLONE_NEWUSER detection) and store-backed executor preSyncGuard reporting', async () => {
     const specWt = await manager.provisionSpecWorktree({ project: projectA, slug: 'live-bwrap' });
-    const taskState = store.writeChangeState({
+    const taskState = store.writeWorkflowState({
       slug: 'live-bwrap',
       projectId: 'project-a',
       threadId: 'omt_live_1',
@@ -507,7 +507,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       updatedAt: new Date().toISOString(),
     });
     const codeWt = await manager.provisionCodeWorktree({ project: projectA, task: taskState });
-    store.updateChangeState('project-a', 'live-bwrap', (cur) => ({
+    store.updateWorkflowState('project-a', 'live-bwrap', (cur) => ({
       ...cur,
       codeBranch: codeWt.branch,
       codeWorktreePath: codeWt.worktreePath,
@@ -516,7 +516,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     const liveRes = await sandbox.executeBash({
       specovoHome,
       project: projectA,
-      task: store.readChangeState('project-a', 'live-bwrap'),
+      task: store.readWorkflowState('project-a', 'live-bwrap'),
       stage: 'post_gate_1',
       command: [
         `echo "sandboxed" > "${path.join(codeWt.worktreePath, 'src', 'written.txt')}"`,

@@ -21,7 +21,7 @@ import {
   TASK_STATE_SCHEMA_REF,
   type Config,
   type ProjectConfig,
-  type ChangeState,
+  type WorkflowState,
 } from '../../src/storage/index.js';
 
 function cleanDirectoryRecursive(dirPath: string): void {
@@ -98,7 +98,7 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
       initialized: false,
     });
 
-    store.writeChangeState({
+    store.writeWorkflowState({
       slug: 'bootstrap-auth',
       projectId: 'order-svc',
       threadId: 'omt_101',
@@ -120,7 +120,7 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
       fs.existsSync(path.join(store.paths.projectDir('order-svc'), 'lark-home')),
     ).toBe(false);
     expect(store.readProjectConfig('order-svc').$schema).toBe(PROJECT_CONFIG_SCHEMA_REF);
-    expect(store.readChangeState('order-svc', 'bootstrap-auth').$schema).toBe(
+    expect(store.readWorkflowState('order-svc', 'bootstrap-auth').$schema).toBe(
       TASK_STATE_SCHEMA_REF,
     );
     expect(fs.readdirSync(targetRepoDir)).toEqual(['README.md']);
@@ -206,7 +206,7 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     );
 
     // Task override sets coder to `pi` + `openai-codex/gpt-5`
-    store.writeChangeState('api', 'add-auth', {
+    store.writeWorkflowState('api', 'add-auth', {
       slug: 'add-auth',
       projectId: 'api',
       threadId: 'omt_add_auth',
@@ -696,7 +696,7 @@ exit 0
     });
 
     expect(() =>
-      store.writeChangeState({
+      store.writeWorkflowState({
         slug: 'pollute-attempt',
         projectId: 'order-svc',
         threadId: 'omt_1',
@@ -709,7 +709,7 @@ exit 0
         approvalState: {},
         createdAt: '2026-12-19T12:00:00.000Z',
         updatedAt: '2026-12-19T12:00:00.000Z',
-      } satisfies ChangeState),
+      } satisfies WorkflowState),
     ).toThrowError(PathSecurityError);
   });
 
@@ -785,7 +785,7 @@ exit 0
     // Write pre-upgrade task state with obsolete bitableRecordId
     fs.mkdirSync(store.paths.stateDir('legacy-proj'), { recursive: true });
     fs.writeFileSync(
-      store.paths.taskStatePath('legacy-proj', 'old-task'),
+      store.paths.workflowStatePath('legacy-proj', 'old-task'),
       JSON.stringify(
         {
           slug: 'old-task',
@@ -806,7 +806,7 @@ exit 0
       ),
       'utf8',
     );
-    const loadedTask = store.readChangeState('legacy-proj', 'old-task');
+    const loadedTask = store.readWorkflowState('legacy-proj', 'old-task');
     expect(loadedTask.slug).toBe('old-task');
     expect('bitableRecordId' in loadedTask).toBe(false);
   });

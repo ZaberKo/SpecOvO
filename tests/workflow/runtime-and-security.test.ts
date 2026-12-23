@@ -106,7 +106,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     });
 
     try {
-      const task = await runtime.gate.startChangeIntake({
+      const task = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'export-contacts',
         threadId: 'omt_inflight_1',
@@ -236,7 +236,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       // Wait until background Coder CLI is actively running
       await coderStarted;
       expect(runtime.gate.isExecutionRunning('export-svc', 'export-contacts')).toBe(true);
-      const runningTask = sb.store.readChangeState('export-svc', 'export-contacts');
+      const runningTask = sb.store.readWorkflowState('export-svc', 'export-contacts');
       expect(runningTask.gate1ApprovedSpecCommitSha).toMatch(/^[0-9a-f]{40}$/);
       const codeWt = runningTask.codeWorktreePath!;
 
@@ -309,7 +309,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       await expect(fs.access(codeWt)).resolves.toBeUndefined();
       expect(await branchExists(sb.targetRepoPath, 'specovo/code/export-contacts')).toBe(true);
 
-      const atGate2 = sb.store.readChangeState('export-svc', 'export-contacts');
+      const atGate2 = sb.store.readWorkflowState('export-svc', 'export-contacts');
       expect(atGate2.stage).toBe('outcome_review');
       expect(atGate2.codeWorktreePath).toBe(codeWt);
       expect(atGate2.riskTier).toBe('yellow');
@@ -347,7 +347,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     });
 
     try {
-      const task = await runtime.gate.startChangeIntake({
+      const task = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'flaky-cli-task',
         threadId: 'omt_retry_1',
@@ -404,7 +404,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       });
       await runtime.gate.whenIdle();
 
-      expect(sb.store.readChangeState('export-svc', 'flaky-cli-task').stage).toBe('blocked');
+      expect(sb.store.readWorkflowState('export-svc', 'flaky-cli-task').stage).toBe('blocked');
 
       // Regular Member cannot tap `[ Retry ]`
       const deniedRetry = await runtime.handleCardAction({
@@ -433,7 +433,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       expect(okRetry.toast?.type).toBe('success');
       await runtime.gate.whenIdle();
 
-      expect(sb.store.readChangeState('export-svc', 'flaky-cli-task').stage).toBe('outcome_review');
+      expect(sb.store.readWorkflowState('export-svc', 'flaky-cli-task').stage).toBe('outcome_review');
     } finally {
       await runtime.dispose();
     }
@@ -568,7 +568,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       });
 
       // 2. Drive task into `blocked` via first Coder failure, then test contextual in-thread guidance retry!
-      const task = sb.store.readChangeState('export-svc', 'fix-empty-header');
+      const task = sb.store.readWorkflowState('export-svc', 'fix-empty-header');
       await writeChangeFilesInWorktree({
         specWorktreePath: task.specWorktreePath!,
         slug: 'fix-empty-header',
@@ -617,7 +617,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
         },
       });
       await runtime.gate.whenIdle();
-      expect(sb.store.readChangeState('export-svc', 'fix-empty-header').stage).toBe('blocked');
+      expect(sb.store.readWorkflowState('export-svc', 'fix-empty-header').stage).toBe('blocked');
 
       // 2a. Unrelated Member (`ou_member_2`) replying in-thread while blocked MUST NOT trigger retry!
       await runtime.handleRoutedTurn({
@@ -637,7 +637,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       });
       await runtime.gate.whenIdle();
       expect(coderAttempt).toBe(1);
-      expect(sb.store.readChangeState('export-svc', 'fix-empty-header').stage).toBe('blocked');
+      expect(sb.store.readWorkflowState('export-svc', 'fix-empty-header').stage).toBe('blocked');
 
       // 2b. Task requester (`ou_member_1`) replies in-thread with supplemental guidance -> automatically retries with guidance injected into Coder prompt!
       await runtime.handleRoutedTurn({
@@ -660,7 +660,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       expect(coderAttempt).toBe(2);
       expect(coderPrompts[1]).toContain('Supplemental Thread & Live Steering Guidance');
       expect(coderPrompts[1]).toContain('Guard rows.length === 0 before reading header columns');
-      expect(sb.store.readChangeState('export-svc', 'fix-empty-header').stage).toBe('outcome_review');
+      expect(sb.store.readWorkflowState('export-svc', 'fix-empty-header').stage).toBe('outcome_review');
     } finally {
       await runtime.dispose();
     }
@@ -844,7 +844,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
         rawText: '@Bot Add CSV webhook export',
         timestamp: new Date().toISOString(),
       });
-      expect(sb.store.readChangeState('live-chat-proj', slug1).stage).toBe('intake');
+      expect(sb.store.readWorkflowState('live-chat-proj', slug1).stage).toBe('intake');
 
       // Thread 1, Turn 2: completing `tasks.md` triggers post-turn canonical disk readiness -> Gate 1!
       await runtime.handleRoutedTurn({
@@ -863,7 +863,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
         timestamp: new Date().toISOString(),
       });
 
-      const task1 = sb.store.readChangeState('live-chat-proj', slug1);
+      const task1 = sb.store.readWorkflowState('live-chat-proj', slug1);
       expect(task1.stage).toBe('plan_review');
       expect(task1.gate1DocToken).toBeTruthy();
       expect(task1.approvalState.gate1?.dmCardMessageIds?.ou_maint_live).toBeTruthy();
@@ -892,7 +892,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
         timestamp: new Date().toISOString(),
       });
 
-      const task2 = sb.store.readChangeState('live-chat-proj', slug2);
+      const task2 = sb.store.readWorkflowState('live-chat-proj', slug2);
       expect(task2.stage).toBe('plan_review');
       expect(task2.gate1DocToken).toBeTruthy();
       expect(task2.approvalState.gate1?.dmCardMessageIds?.ou_maint_live).toBeTruthy();
@@ -1030,7 +1030,7 @@ if (!prompt.includes("newly synced living")) {
 
     try {
       // 1. Task A: Attempt 1 rogue Coder inside real `post_gate_1` `bwrap` forges & commits `proposal.md`!
-      const taskA = await runtime.gate.startChangeIntake({
+      const taskA = await runtime.gate.startWorkflowIntake({
         projectId: 'bwrap-live',
         slug: 'task-a',
         threadId: 'omt_bwrap_a',
@@ -1088,7 +1088,7 @@ if (!prompt.includes("newly synced living")) {
       await runtime.gate.whenIdle();
 
       // Attempt 1 MUST block on SPEC_LOCK_VIOLATION AND `proposal.md` MUST already be restored clean!
-      const blockedA = sb.store.readChangeState('bwrap-live', 'task-a');
+      const blockedA = sb.store.readWorkflowState('bwrap-live', 'task-a');
       expect(blockedA.stage).toBe('blocked');
       expect(await fs.readFile(proposalAPath, 'utf8')).not.toContain('FORGED_BY_CODER_IN_BWRAP');
 
@@ -1141,14 +1141,14 @@ if (!prompt.includes("newly synced living")) {
       expect(postGateBashOutput).toContain('src');
       expect(postGateBashOutput).not.toContain('No such file or directory');
 
-      const readyA = sb.store.readChangeState('bwrap-live', 'task-a');
+      const readyA = sb.store.readWorkflowState('bwrap-live', 'task-a');
       expect(readyA.stage).toBe('outcome_review');
       expect(readyA.riskTier).toBe('green');
       expect(readyA.flaggedDecisions).toEqual([]);
       expect(await fs.readFile(proposalAPath, 'utf8')).not.toContain('FORGED_BY_CODER_IN_BWRAP');
 
       // 2. Concurrent Task B builds against the same initial `develop` commit inside real `bwrap`!
-      const taskB = await runtime.gate.startChangeIntake({
+      const taskB = await runtime.gate.startWorkflowIntake({
         projectId: 'bwrap-live',
         slug: 'task-b',
         threadId: 'omt_bwrap_b',
@@ -1202,7 +1202,7 @@ if (!prompt.includes("newly synced living")) {
         },
       });
       await runtime.gate.whenIdle();
-      expect(sb.store.readChangeState('bwrap-live', 'task-b').stage).toBe('outcome_review');
+      expect(sb.store.readWorkflowState('bwrap-live', 'task-b').stage).toBe('outcome_review');
 
       // 3. Approve Gate 2 on Task A (advances `develop`), then approve Gate 2 on Task B ->
       // triggers `Spec`-first sync + real `post_gate_2_sync` `BwrapSandbox` Coder+Reviewer reconciliation!
@@ -1217,7 +1217,7 @@ if (!prompt.includes("newly synced living")) {
         decision: 'approve',
       });
       await runtime.gate.whenIdle();
-      expect(sb.store.readChangeState('bwrap-live', 'task-a').stage).toBe('merged');
+      expect(sb.store.readWorkflowState('bwrap-live', 'task-a').stage).toBe('merged');
 
       await resolveGateViaDmCard({
         gateEngine: runtime.gate,
@@ -1231,7 +1231,7 @@ if (!prompt.includes("newly synced living")) {
       });
       await runtime.gate.whenIdle();
 
-      const mergedB = sb.store.readChangeState('bwrap-live', 'task-b');
+      const mergedB = sb.store.readWorkflowState('bwrap-live', 'task-b');
       expect(mergedB.stage).toBe('merged');
       expect(mergedB.specCommitSha).toBeTruthy();
       expect(mergedB.codeCommitSha).toBeTruthy();
@@ -1318,7 +1318,7 @@ if (fs.existsSync(tasksPath)) {
     });
 
     try {
-      const task = await runtime.gate.startChangeIntake({
+      const task = await runtime.gate.startWorkflowIntake({
         projectId: 'bwrap-bot-spec',
         slug: 'add-pagination',
         threadId: 'omt_pag_1',
@@ -1373,7 +1373,7 @@ if (fs.existsSync(tasksPath)) {
       });
       await runtime.gate.whenIdle();
 
-      const afterG1 = sb.store.readChangeState('bwrap-bot-spec', 'add-pagination');
+      const afterG1 = sb.store.readWorkflowState('bwrap-bot-spec', 'add-pagination');
       expect(afterG1.stage).toBe('outcome_review');
       const initialApprovedSha = afterG1.gate1ApprovedSpecCommitSha!;
       const deltaSpecFile = path.join(changeDir, 'specs', 'orders', 'list.md');
@@ -1467,7 +1467,7 @@ if (fs.existsSync(tasksPath)) {
 
       expect(turn2ToolMessages).not.toContain('Blocked pre-sync mutation');
       expect(await fs.readFile(deltaSpecFile, 'utf8')).toContain('opaque cursor tokens');
-      const afterCommitState = sb.store.readChangeState('bwrap-bot-spec', 'add-pagination');
+      const afterCommitState = sb.store.readWorkflowState('bwrap-bot-spec', 'add-pagination');
       expect(afterCommitState.latestApprovedSpecCommitSha).toBeTruthy();
       expect(afterCommitState.latestApprovedSpecCommitSha).not.toBe(initialApprovedSha);
     } finally {
@@ -1581,7 +1581,7 @@ if (fs.existsSync(tasksPath)) {
       });
 
       expect(turn.status).toBe('interviewing');
-      const initTask = sb.store.readChangeState('legacy-ledger', 'initialize-baseline-spec');
+      const initTask = sb.store.readWorkflowState('legacy-ledger', 'initialize-baseline-spec');
       expect(initTask.stage).toBe('plan_review');
       expect(initTask.riskTier).toBe('yellow');
 
@@ -1599,7 +1599,7 @@ if (fs.existsSync(tasksPath)) {
       await runtime.gate.whenIdle();
 
       expect(sb.store.readProjectConfig('legacy-ledger').initialized).toBe(true);
-      expect(sb.store.readChangeState('legacy-ledger', 'initialize-baseline-spec').stage).toBe('merged');
+      expect(sb.store.readWorkflowState('legacy-ledger', 'initialize-baseline-spec').stage).toBe('merged');
 
       const specRepoPath = runtime.worktreeManager.getSpecRepoPath('legacy-ledger');
       const syncedSpec = await fs.readFile(
@@ -2074,7 +2074,7 @@ if (fs.existsSync(tasksPath)) {
         timestamp: new Date().toISOString(),
       });
 
-      const task1AtGate1 = sb.store.readChangeState('bot-orch-proj', slugOk);
+      const task1AtGate1 = sb.store.readWorkflowState('bot-orch-proj', slugOk);
       expect(task1AtGate1.stage).toBe('plan_review');
       expect(task1AtGate1.riskTier).toBe('yellow'); // Global Updates flagged!
       expect(task1AtGate1.gate1DocToken).toBeTruthy();
@@ -2094,7 +2094,7 @@ if (fs.existsSync(tasksPath)) {
       await runtime.gate.whenIdle();
 
       expect(observedAsyncLabels).toEqual(['spec-apply', 'spec-verify']);
-      const task1AtGate2 = sb.store.readChangeState('bot-orch-proj', slugOk);
+      const task1AtGate2 = sb.store.readWorkflowState('bot-orch-proj', slugOk);
       expect(task1AtGate2.stage).toBe('outcome_review');
       expect(task1AtGate2.gate2DocToken).toBeTruthy();
 
@@ -2113,7 +2113,7 @@ if (fs.existsSync(tasksPath)) {
       });
       await runtime.gate.whenIdle();
 
-      const task1Merged = sb.store.readChangeState('bot-orch-proj', slugOk);
+      const task1Merged = sb.store.readWorkflowState('bot-orch-proj', slugOk);
       expect(runtime.gate.getRecentFailures()).toEqual([]);
       expect(task1Merged.stage).toBe('merged');
       expect(task1Merged.specCommitSha).toBeTruthy();
@@ -2152,7 +2152,7 @@ if (fs.existsSync(tasksPath)) {
         rawText: '@Bot conflicting-rule',
         timestamp: new Date().toISOString(),
       });
-      expect(sb.store.readChangeState('bot-orch-proj', slugConflict).stage).toBe('plan_review');
+      expect(sb.store.readWorkflowState('bot-orch-proj', slugConflict).stage).toBe('plan_review');
 
       await resolveGateViaDmCard({
         gateEngine: runtime.gate,
@@ -2165,7 +2165,7 @@ if (fs.existsSync(tasksPath)) {
         decision: 'approve',
       });
       await runtime.gate.whenIdle();
-      expect(sb.store.readChangeState('bot-orch-proj', slugConflict).stage).toBe('outcome_review');
+      expect(sb.store.readWorkflowState('bot-orch-proj', slugConflict).stage).toBe('outcome_review');
 
       const specBaseShaBeforeConflict = await getRefSha(specRepoPath, 'refs/heads/develop');
       const codeBaseShaBeforeConflict = await getRefSha(sb.targetRepoPath, 'refs/heads/develop');
@@ -2182,7 +2182,7 @@ if (fs.existsSync(tasksPath)) {
       });
       await runtime.gate.whenIdle();
 
-      const blockedConflict = sb.store.readChangeState('bot-orch-proj', slugConflict);
+      const blockedConflict = sb.store.readWorkflowState('bot-orch-proj', slugConflict);
       expect(blockedConflict.stage).toBe('blocked');
       // Active change folder remains unarchived on disk & base branches are 100% untouched!
       await expect(

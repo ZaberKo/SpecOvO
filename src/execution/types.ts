@@ -10,11 +10,11 @@ import type {
   RiskTier as StorageRiskTier,
   SpecovoStore,
   TaskApprovalState,
-  ChangeStage,
-  ChangeState,
+  WorkflowStage,
+  WorkflowState,
 } from '../storage/index.js';
 
-export type ChangeLifecycleStage = ChangeStage;
+export type ChangeLifecycleStage = WorkflowStage;
 
 export type SandboxCeilingStage = 'read_only' | 'pre_gate_1' | 'post_gate_1' | 'post_gate_2_sync';
 
@@ -55,9 +55,9 @@ export type ExecutionProjectConfig = Pick<ProjectConfig, 'id' | 'repoPath' | 'ba
 };
 
 /**
- * Structural representation of Tier-3 `ChangeState` (`projects/<id>/state/<slug>.jsonc`) needed by execution.
+ * Structural representation of Tier-3 `WorkflowState` (`projects/<id>/state/<slug>.jsonc`) needed by execution.
  */
-export type ExecutionChangeState = Pick<ChangeState, 'slug' | 'projectId' | 'stage'> & {
+export type ExecutionChangeState = Pick<WorkflowState, 'slug' | 'projectId' | 'stage'> & {
   threadId?: string;
   requesterId?: string;
   specBranch?: string;

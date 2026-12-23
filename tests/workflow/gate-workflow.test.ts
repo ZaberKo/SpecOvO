@@ -60,7 +60,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     });
 
     try {
-      const task = await runtime.gate.startChangeIntake({
+      const task = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'add-csv-export',
         threadId: 'omt_csv_1',
@@ -135,7 +135,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         },
       });
       expect(unauthorizedRes.toast?.type).toBe('error');
-      expect(sb.store.readChangeState('export-svc', 'add-csv-export').stage).toBe('plan_review');
+      expect(sb.store.readWorkflowState('export-svc', 'add-csv-export').stage).toBe('plan_review');
 
       // 2. Maintainer Alice taps [ Approve ] WITHOUT ticking yellow checker -> blocked!
       const untickedRes = await runtime.handleCardAction({
@@ -153,10 +153,10 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       });
       expect(untickedRes.toast?.type).toBe('warning');
       expect(untickedRes.toast?.content).toContain('confirm all flagged items');
-      expect(sb.store.readChangeState('export-svc', 'add-csv-export').stage).toBe('plan_review');
+      expect(sb.store.readWorkflowState('export-svc', 'add-csv-export').stage).toBe('plan_review');
 
       // 3. Maintainer Alice ticks the flagged decision checker, then approves Gate 1.
-      const flaggedId = sb.store.readChangeState('export-svc', 'add-csv-export')
+      const flaggedId = sb.store.readWorkflowState('export-svc', 'add-csv-export')
         .flaggedDecisions[0]!;
       await runtime.handleCardAction({
         operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
@@ -213,7 +213,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         cliRuns[1]?.env?.SPECOVO_CLI_SESSION_ID,
       );
 
-      const atGate2 = sb.store.readChangeState('export-svc', 'add-csv-export');
+      const atGate2 = sb.store.readWorkflowState('export-svc', 'add-csv-export');
       expect(atGate2.stage).toBe('outcome_review');
       expect(atGate2.riskTier).toBe('yellow'); // Implicit 30s timeout surfaced as yellow!
       expect(atGate2.gate2DocToken).toBeTruthy();
@@ -255,7 +255,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       await runtime.gate.whenIdle();
 
       // 5. Verify paired Spec & Code baseBranch (`develop`) merge, Cloud Docs archive, and Merged card!
-      const mergedTask = sb.store.readChangeState('export-svc', 'add-csv-export');
+      const mergedTask = sb.store.readWorkflowState('export-svc', 'add-csv-export');
       expect(mergedTask.stage).toBe('merged');
       expect(mergedTask.specCommitSha).toBeTruthy();
       expect(mergedTask.codeCommitSha).toBeTruthy();
@@ -306,7 +306,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         codeCommitSha: mergedTask.codeCommitSha!,
       });
       expect(revertRes.ok).toBe(true);
-      const revertedTask = sb.store.readChangeState('export-svc', 'add-csv-export');
+      const revertedTask = sb.store.readWorkflowState('export-svc', 'add-csv-export');
       expect(revertedTask.stage).toBe('reverted');
       expect(revertedTask.revertSpecCommitSha).toBeTruthy();
       expect(revertedTask.revertCodeCommitSha).toBeTruthy();
@@ -333,7 +333,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     });
 
     try {
-      const task = await runtime.gate.startChangeIntake({
+      const task = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'batch-comment-rev',
         threadId: 'omt_batch_1',
@@ -556,7 +556,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
 
       // 3. Round 2 published with pinned `Revision Delta vs. Last Review (Round 2)` callout
       //    and untouched `specs/audit/download-log.md` section collapsed (`folded: true`)!
-      const round2Task = sb.store.readChangeState('export-svc', 'batch-comment-rev');
+      const round2Task = sb.store.readWorkflowState('export-svc', 'batch-comment-rev');
       expect(round2Task.stage).toBe('plan_review');
       expect(round2Task.revisionRound).toBe(2);
 
@@ -617,7 +617,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     });
 
     try {
-      const task = await runtime.gate.startChangeIntake({
+      const task = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'page-orders',
         threadId: 'omt_orders_1',
@@ -680,7 +680,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       });
       await runtime.gate.whenIdle();
 
-      const atGate2R1 = sb.store.readChangeState('export-svc', 'page-orders');
+      const atGate2R1 = sb.store.readWorkflowState('export-svc', 'page-orders');
       expect(atGate2R1.stage).toBe('outcome_review');
       const codeWorktreeBeforeBugfix = atGate2R1.codeWorktreePath!;
 
@@ -742,7 +742,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       expect(coderPrompts[1]).toContain('Off-by-one bug');
       expect(sb.feishu.solvedCommentIds.some((c) => c.commentId === 'cmt_bug_1')).toBe(true);
 
-      const atGate2R2 = sb.store.readChangeState('export-svc', 'page-orders');
+      const atGate2R2 = sb.store.readWorkflowState('export-svc', 'page-orders');
       expect(atGate2R2.stage).toBe('outcome_review');
       expect(atGate2R2.revisionRound).toBe(2);
       expect(atGate2R2.codeWorktreePath).toBe(codeWorktreeBeforeBugfix);
@@ -804,7 +804,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       // Incremental Coder + fresh Reviewer ran and published Gate-2 Round 3 (`outcome_review`) with `Spec Delta Since Gate 1`!
       expect(coderPrompts).toHaveLength(3);
       expect(await fs.readFile(specPath, 'utf8')).toContain('opaque `cursor`');
-      const atGate2R3 = sb.store.readChangeState('export-svc', 'page-orders');
+      const atGate2R3 = sb.store.readWorkflowState('export-svc', 'page-orders');
       expect(atGate2R3.stage).toBe('outcome_review');
       expect(atGate2R3.revisionRound).toBe(3);
       expect(atGate2R3.codeWorktreePath).toBe(codeWorktreeBeforeBugfix);
@@ -907,14 +907,14 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
 
     try {
       // Both Task A and Task B branch off the initial `develop` commit in parallel (zero pre-coding lock!).
-      const taskA = await runtime.gate.startChangeIntake({
+      const taskA = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'task-a-bom',
         threadId: 'omt_a',
         rootMessageId: 'om_root_a',
         requesterId: 'ou_member_1',
       });
-      const taskB = await runtime.gate.startChangeIntake({
+      const taskB = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'task-b-quoting',
         threadId: 'omt_b',
@@ -1009,8 +1009,8 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       }
       await runtime.gate.whenIdle();
 
-      expect(sb.store.readChangeState('export-svc', 'task-a-bom').stage).toBe('outcome_review');
-      expect(sb.store.readChangeState('export-svc', 'task-b-quoting').stage).toBe('outcome_review');
+      expect(sb.store.readWorkflowState('export-svc', 'task-a-bom').stage).toBe('outcome_review');
+      expect(sb.store.readWorkflowState('export-svc', 'task-b-quoting').stage).toBe('outcome_review');
 
       // Task A merges at Gate 2 first, advancing `develop` on both Spec Repo and Target Code Repo.
       await resolveGateViaDmCard({
@@ -1024,7 +1024,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         decision: 'approve',
       });
       await runtime.gate.whenIdle();
-      expect(sb.store.readChangeState('export-svc', 'task-a-bom').stage).toBe('merged');
+      expect(sb.store.readWorkflowState('export-svc', 'task-a-bom').stage).toBe('merged');
 
       // Task B merges at Gate 2 second -> triggers Spec-first sync + Coder & fresh Reviewer reconciliation!
       await resolveGateViaDmCard({
@@ -1042,7 +1042,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       expect(reconciliationCoderInvoked).toBe(true);
       expect(reconciliationReviewerInvoked).toBe(true);
 
-      const finalTaskB = sb.store.readChangeState('export-svc', 'task-b-quoting');
+      const finalTaskB = sb.store.readWorkflowState('export-svc', 'task-b-quoting');
       expect(finalTaskB.stage).toBe('merged');
       expect(finalTaskB.specCommitSha).toBeTruthy();
       expect(finalTaskB.codeCommitSha).toBeTruthy();
@@ -1078,7 +1078,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     });
 
     try {
-      const task = await runtime.gate.startChangeIntake({
+      const task = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'bad-zod-dep',
         threadId: 'omt_red_1',
@@ -1179,7 +1179,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         },
       });
       expect(deniedPause.toast?.type).toBe('error');
-      expect(sb.store.readChangeState('export-svc', 'bad-zod-dep').stage).toBe('plan_review');
+      expect(sb.store.readWorkflowState('export-svc', 'bad-zod-dep').stage).toBe('plan_review');
 
       // Requester (`ou_member_1`) taps `[ Abandon & Close ]` -> worktrees torn down & task abandoned.
       const allowedAbandon = await runtime.handleCardAction({
@@ -1195,7 +1195,7 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       expect(allowedAbandon.toast?.type).toBe('info');
       await runtime.gate.whenIdle();
 
-      expect(sb.store.readChangeState('export-svc', 'bad-zod-dep').stage).toBe('abandoned');
+      expect(sb.store.readWorkflowState('export-svc', 'bad-zod-dep').stage).toBe('abandoned');
       await expect(fs.access(task.specWorktreePath!)).rejects.toThrow();
     } finally {
       await runtime.dispose();

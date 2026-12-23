@@ -42,7 +42,7 @@ import type {
 import {
   createDefaultGlobalConfig,
   SpecovoStore,
-  type ChangeState,
+  type WorkflowState,
 } from "../../../src/storage/index.js";
 
 function createPanelMockClient() {
@@ -130,6 +130,22 @@ function createPanelMockClient() {
             });
             updatedCards.set(payload.path.card_id, list);
             createdCards.set(payload.path.card_id, parsed);
+            return { code: 0, data: {} };
+          },
+          settings: async (payload: {
+            path: { card_id: string };
+            data: { settings: string; sequence: number; uuid?: string };
+          }) => {
+            lastSequenceByCard.set(payload.path.card_id, payload.data.sequence);
+            return { code: 0, data: {} };
+          },
+        },
+        cardElement: {
+          content: async (payload: {
+            path: { card_id: string; element_id: string };
+            data: { content: string; sequence: number; uuid?: string };
+          }) => {
+            lastSequenceByCard.set(payload.path.card_id, payload.data.sequence);
             return { code: 0, data: {} };
           },
         },
@@ -299,7 +315,7 @@ function makeSeededStore(prefix: string) {
   return { root, homeDir, repoDir, store };
 }
 
-function makeTask(overrides: Partial<ChangeState> & { slug: string }): ChangeState {
+function makeTask(overrides: Partial<WorkflowState> & { slug: string }): WorkflowState {
   const now = overrides.updatedAt ?? "2026-12-23T03:00:00.000Z";
   return {
     projectId: "demo-app",
@@ -697,7 +713,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     const mock = createPanelMockClient();
 
     // Seed 6 active tasks (2 awaiting approval) + 1 merged task in history
-    store.writeChangeState(
+    store.writeWorkflowState(
       makeTask({
         slug: "oauth-login",
         title: "Add OAuth Login",
@@ -708,7 +724,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         updatedAt: "2026-12-23T06:00:00.000Z",
       }),
     );
-    store.writeChangeState(
+    store.writeWorkflowState(
       makeTask({
         slug: "rate-limit",
         title: "Rate Limiting",
@@ -719,7 +735,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       }),
     );
     for (let i = 1; i <= 4; i += 1) {
-      store.writeChangeState(
+      store.writeWorkflowState(
         makeTask({
           slug: `active-task-${i}`,
           title: `Active Task ${i}`,
@@ -729,7 +745,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         }),
       );
     }
-    store.writeChangeState(
+    store.writeWorkflowState(
       makeTask({
         slug: "merged-export",
         title: "Merged CSV Export",
@@ -758,7 +774,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
       onAbandonTask: async (projectId, slug, operatorId) => {
         abandonedCalls.push({ projectId, slug, operatorId });
-        store.updateChangeState(projectId, slug, (c) => ({ ...c, stage: "abandoned" }));
+        store.updateWorkflowState(projectId, slug, (c) => ({ ...c, stage: "abandoned" }));
       },
       onPairedRevert: async (req) => {
         revertCalls.push({
@@ -766,7 +782,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           slug: req.taskSlug,
           operatorId: req.operatorId,
         });
-        store.updateChangeState(req.projectId, req.taskSlug, (c) => ({
+        store.updateWorkflowState(req.projectId, req.taskSlug, (c) => ({
           ...c,
           stage: "reverted",
           revertSpecCommitSha: "rev_spec_1",
@@ -897,7 +913,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(confirmAbandon.toast?.type).toBe("success");
     expect(abandonedCalls).toHaveLength(1);
-    expect(store.readChangeState("demo-app", "active-task-1").stage).toBe("abandoned");
+    expect(store.readWorkflowState("demo-app", "active-task-1").stage).toBe("abandoned");
 
     // 7. `History` `[ Revert ]`: Member blocked; Maintainer requires 2-step `[ Revert ]` -> `[ Confirm Revert ]`!
     const memberRevert = await dashboard.handleCardAction({
@@ -945,7 +961,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(revertCalls).toEqual([
       { projectId: "demo-app", slug: "merged-export", operatorId: "ou_maint_a" },
     ]);
-    expect(store.readChangeState("demo-app", "merged-export").stage).toBe("reverted");
+    expect(store.readWorkflowState("demo-app", "merged-export").stage).toBe("reverted");
 
     // 8. Live in-place refresh updates pinned card via cardkit.v1.card.update with strictly increasing int32 sequence & unique uuid,
     //    including across a simulated daemon restart (brand-new ProjectDashboardController instance)!
@@ -993,7 +1009,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(failAbandon.toast?.content).not.toContain(store.homeDir);
     expect(failAbandon.toast?.content).not.toContain("config.jsonc");
 
-    store.writeChangeState(
+    store.writeWorkflowState(
       makeTask({
         slug: "merged-fail-revert",
         title: "Merged Fail Revert",
@@ -1037,7 +1053,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     const signals = new EventEmitter() as EventEmitter & SignalTarget;
     const logs: string[] = [];
     const execFileAsync = promisify(execFile);
-    // Initialize demo-app as a real minimal git repo so lazy `specovo-bot workflow start <slug>` can create a real Spec worktree!
+    // Initialize demo-app as a real minimal git repo so lazy `specovo-bot start <workflow-slug>` can create a real Spec worktree!
     await execFileAsync("git", ["init", "-b", "main", repoDir]);
     await execFileAsync("git", ["-C", repoDir, "config", "user.email", "test@specovo.local"]);
     await execFileAsync("git", ["-C", repoDir, "config", "user.name", "SpecOvO Test"]);
@@ -1117,9 +1133,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         "SpecOvO Global Config",
       );
 
-      // 2. Natural-language DM greeting ("hi") creates a persistent per-user pi-durable JSONL session on disk!
+      // 2. Natural-language DM greeting ("hi") creates a persistent per-user pi-durable JSONL session on disk
+      //    and delivers its reply as a unified CardKit 2.0 Markdown streaming card!
       faux.setResponses([
-        fauxAssistantMessage("你好！你可以直接告诉我打开全局配置、查项目状态，或在群里 @SpecOvO 绑定仓库或提需求。"),
+        fauxAssistantMessage("你好！你可以直接告诉我打开全局配置、查项目状态，或在群里 @SpecOvO 初始化仓库或提需求。"),
       ]);
       const dmHiOutcome = await gateway.router.handleIncomingEvent({
         event_id: "evt_dm_hi",
@@ -1133,7 +1150,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         },
       });
       expect(dmHiOutcome.kind).toBe("routed_dm");
-      expect(mock.sentMessages.at(-1)?.text).toContain("全局配置");
+      const dmHiMsg = mock.sentMessages.at(-1);
+      expect(dmHiMsg?.msgType).toBe("interactive");
+      expect(dmHiMsg?.cardId).toBeTruthy();
+      expect(JSON.stringify(mock.createdCards.get(dmHiMsg!.cardId!))).toContain("全局配置");
       const dmSessionDir = path.join(
         homeDir,
         "state",
@@ -1142,13 +1162,26 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       );
       expect(fs.existsSync(dmSessionDir)).toBe(true);
 
-      // 3. Natural-language DM `specovo-bot card config` & `specovo-bot status` enforce strict RBAC & project membership!
-      const interactiveBeforeMember = mock.sentMessages.filter((m) => m.msgType === "interactive").length;
+      // 3. Natural-language DM `specovo-bot card config` (global vs `--project`), `specovo-bot card dashboard --project`,
+      //    and `specovo-bot status` enforce strict RBAC & project membership!
+      const countGlobalConfigCardsSent = (): number =>
+        mock.sentMessages.filter(
+          (m) =>
+            m.cardId &&
+            JSON.stringify(mock.createdCards.get(m.cardId)).includes("SpecOvO Global Config"),
+        ).length;
+      const globalConfigCardsBeforeMember = countGlobalConfigCardsSent();
       faux.setResponses([
-        fauxAssistantMessage([fauxToolCall("bash", { command: "specovo-bot card config" })], {
-          stopReason: "toolUse",
-        }),
-        fauxAssistantMessage("抱歉，只有 Global Admin 可以查看或修改全局配置。"),
+        fauxAssistantMessage(
+          [
+            fauxToolCall("bash", { command: "specovo-bot --help" }),
+            fauxToolCall("bash", { command: "specovo-bot card config" }),
+            fauxToolCall("bash", { command: "specovo-bot card config --project demo-app" }),
+            fauxToolCall("bash", { command: "specovo-bot card dashboard --project demo-app" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("全局配置仅 Global Admin 可看，已为你发来 demo-app 的项目配置和看板卡片。"),
       ]);
       await gateway.router.handleIncomingEvent({
         event_id: "evt_dm_cfg_member",
@@ -1158,12 +1191,27 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_p2p_member",
           chat_type: "p2p",
           message_type: "text",
-          content: JSON.stringify({ text: "帮我打开全局配置" }),
+          content: JSON.stringify({ text: "帮我看看全局配置和 demo-app 的项目配置与看板" }),
         },
       });
-      expect(mock.sentMessages.filter((m) => m.msgType === "interactive").length).toBe(
-        interactiveBeforeMember,
-      );
+      // Regular member was denied Global Config Card, but received demo-app Project Config & Dashboard Cards in DM!
+      expect(countGlobalConfigCardsSent()).toBe(globalConfigCardsBeforeMember);
+      expect(
+        mock.sentMessages.some(
+          (m) =>
+            m.receiveId === "ou_member_1" &&
+            m.cardId &&
+            JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Config · Demo App"),
+        ),
+      ).toBe(true);
+      expect(
+        mock.sentMessages.some(
+          (m) =>
+            m.receiveId === "ou_member_1" &&
+            m.cardId &&
+            JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · Demo App"),
+        ),
+      ).toBe(true);
 
       // 3b. Live `bwrap` isolation proof in DM: an unprivileged outsider attempting to read `.env`
       //     or mutate `config.jsonc` via `bash` is kernel-blocked (`tmpfs` + read-only mount)!
@@ -1198,7 +1246,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         },
       });
       expect(fs.readFileSync(store.paths.configPath, "utf8")).toBe(configRawBefore);
-      expect(mock.sentMessages.at(-1)?.text).not.toContain("panel-test-secret");
+      const bwrapDmCardJson = JSON.stringify(
+        mock.createdCards.get(mock.sentMessages.at(-1)?.cardId ?? ""),
+      );
+      expect(bwrapDmCardJson).not.toContain("panel-test-secret");
       // Verify inside the persisted DM JSONL that `feishu-control/SKILL.md` was readable while `.env` was blocked!
       const dmStorageDir = path.join(
         store.homeDir,
@@ -1214,7 +1265,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       expect(dmJsonlContent).toContain("SKILL_READ_OK");
       expect(dmJsonlContent).not.toContain("panel-test-secret");
 
-      // Provider error (`stopReason: 'error'`) in DM surfaces a sanitized Feishu error reply rather than silently dropping the turn!
+      // Provider error (`stopReason: 'error'`) in DM surfaces a sanitized Feishu streaming error card rather than silently dropping the turn!
       const sentBeforeError = mock.sentMessages.length;
       faux.setResponses([
         fauxAssistantMessage([], {
@@ -1234,10 +1285,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         },
       });
       expect(mock.sentMessages.length).toBe(sentBeforeError + 1);
-      const errDmReply = mock.sentMessages.at(-1)?.text ?? "";
-      expect(errDmReply).toContain("401 Unauthorized");
-      expect(errDmReply).not.toContain(store.homeDir);
-      expect(errDmReply).not.toContain("config.jsonc");
+      const errDmCardId = mock.sentMessages.at(-1)?.cardId ?? "";
+      const errDmCardJson = JSON.stringify(mock.createdCards.get(errDmCardId));
+      expect(errDmCardJson).toContain("401 Unauthorized");
+      expect(errDmCardJson).not.toContain(store.homeDir);
+      expect(errDmCardJson).not.toContain("config.jsonc");
 
       // Non-member outsider querying `specovo-bot status --project demo-app` in DM is denied; `ou_claimed_admin` gets Global Config Card!
       faux.setResponses([
@@ -1261,20 +1313,19 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           content: JSON.stringify({ text: "帮我改一下默认模型" }),
         },
       });
-      expect(mock.sentMessages.filter((m) => m.msgType === "interactive").length).toBe(
-        interactiveBeforeMember + 1,
-      );
+      expect(countGlobalConfigCardsSent()).toBe(globalConfigCardsBeforeMember + 1);
 
-      // 4. Natural-language unbound-group project binding via real `specovo-bot workflow bind demo-nl` over Unix socket!
+      // 4. Natural-language unbound-group project initialization via real `specovo-bot init demo-nl` over Unix socket
+      //    inside a unified CardKit 2.0 streaming reply card (cleanly completing the card on handoff)!
       faux.setResponses([
         fauxAssistantMessage(
-          [fauxToolCall("bash", { command: "specovo-bot workflow bind demo-nl" })],
+          [fauxToolCall("bash", { command: "specovo-bot init demo-nl" })],
           { stopReason: "toolUse" },
         ),
-        // Onboarding orchestrator turn reply triggered automatically after binding
-        fauxAssistantMessage("已绑定 demo-nl，我们先对齐一下项目的核心目标吧。"),
+        // Onboarding orchestrator turn reply triggered automatically after initialization
+        fauxAssistantMessage("已初始化 demo-nl，我们先对齐一下项目的核心目标吧。"),
         // Unbound turn wrap-up
-        fauxAssistantMessage(""),
+        fauxAssistantMessage("项目 demo-nl 已初始化完成，下方已开启 Day-0 需求访谈。"),
       ]);
       const unboundOutcome = await gateway.router.handleIncomingEvent({
         event_id: "evt_unbound_nl_bind",
@@ -1294,9 +1345,17 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         chatId: "oc_unbound_nl_group",
         repoPath: path.join(managedReposDir, "demo-nl"),
       });
+      const unboundStreamingReplies = mock.repliedMessages.filter(
+        (m) => m.replyToMessageId === "om_unbound_nl_1" && m.msgType === "interactive" && m.cardId,
+      );
+      expect(unboundStreamingReplies.length).toBeGreaterThanOrEqual(2);
+      for (const reply of unboundStreamingReplies) {
+        const finalCard = mock.createdCards.get(reply.cardId!);
+        expect(finalCard?.config?.streaming_mode).toBe(false);
+      }
 
       // 5. Bound-group natural-language entry via single unified Orchestrator (ZERO double-LLM call!):
-      //    Greeting, `specovo-bot card config`, and `specovo-bot card dashboard` create ZERO change states or worktrees!
+      //    Greeting, `specovo-bot card config`, and `specovo-bot card dashboard` create ZERO workflow states or worktrees!
       faux.setResponses([
         fauxAssistantMessage("你好！在群里 @SpecOvO 就可以问项目进展、开配置/看板，或直接提需求。"),
       ]);
@@ -1312,7 +1371,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
         },
       });
-      expect(store.listChangeSlugs("demo-app")).toEqual([]);
+      expect(store.listWorkflowSlugs("demo-app")).toEqual([]);
 
       faux.setResponses([
         fauxAssistantMessage([fauxToolCall("bash", { command: "specovo-bot card config" })], {
@@ -1364,31 +1423,29 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       );
       expect(boardReply).toBeTruthy();
 
-      // Still ZERO change states created for greetings, config, or dashboard!
-      expect(store.listChangeSlugs("demo-app")).toEqual([]);
+      // Still ZERO workflow states created for greetings, config, or dashboard!
+      expect(store.listWorkflowSlugs("demo-app")).toEqual([]);
 
-      // 6. Lazy workflow startup requires a semantic `<slug>` (`specovo-bot workflow start` without slug fails;
-      //    `specovo-bot workflow start add-calculator --title "Add Calculator"` succeeds and provisions state + Spec worktree in the same turn;
-      //    a second `specovo-bot workflow start second-change` in the SAME thread fails closed without creating a duplicate change/worktree!)
+      // 6. Lazy workflow startup requires a semantic `<workflow-slug>` (`specovo-bot start` without slug fails;
+      //    `specovo-bot start add-calculator` succeeds and provisions state + Spec worktree in the same turn;
+      //    a second `specovo-bot start second-workflow` in the SAME thread fails closed without creating a duplicate workflow/worktree;
+      //    and `specovo-bot status --workflow add-calculator` returns enriched workflow details!)
       faux.setResponses([
         fauxAssistantMessage(
           [
-            fauxToolCall("bash", { command: "specovo-bot workflow start" }),
-            fauxToolCall("bash", {
-              command: 'specovo-bot workflow start add-calculator --title "Add Calculator"',
-            }),
+            fauxToolCall("bash", { command: "specovo-bot start" }),
+            fauxToolCall("bash", { command: "specovo-bot start add-calculator" }),
           ],
           { stopReason: "toolUse" },
         ),
         fauxAssistantMessage(
           [
-            fauxToolCall("bash", {
-              command: 'specovo-bot workflow start second-change --title "Second Change"',
-            }),
+            fauxToolCall("bash", { command: "specovo-bot start second-workflow" }),
+            fauxToolCall("bash", { command: "specovo-bot status --workflow add-calculator" }),
           ],
           { stopReason: "toolUse" },
         ),
-        fauxAssistantMessage("好的，已开启变更 `add-calculator`，请问需要支持哪些运算符？"),
+        fauxAssistantMessage("好的，已开启工作流 `add-calculator`，请问需要支持哪些运算符？"),
       ]);
       await gateway.router.handleIncomingEvent({
         event_id: "evt_grp_start_change",
@@ -1402,11 +1459,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
         },
       });
-      expect(store.listChangeSlugs("demo-app")).toEqual(["add-calculator"]);
-      const startedChange = store.readChangeState("demo-app", "add-calculator");
-      expect(startedChange.title).toBe("Add Calculator");
-      expect(startedChange.specWorktreePath).toBeTruthy();
-      expect(fs.existsSync(startedChange.specWorktreePath!)).toBe(true);
+      expect(store.listWorkflowSlugs("demo-app")).toEqual(["add-calculator"]);
+      const startedWorkflow = store.readWorkflowState("demo-app", "add-calculator");
+      expect(startedWorkflow.slug).toBe("add-calculator");
+      expect(startedWorkflow.specWorktreePath).toBeTruthy();
+      expect(fs.existsSync(startedWorkflow.specWorktreePath!)).toBe(true);
     } finally {
       await daemon.stop();
     }

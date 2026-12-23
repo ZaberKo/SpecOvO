@@ -159,7 +159,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     seeded.store.writeProjectConfig(buildProjectConfig(seeded.repo));
     fs.mkdirSync(seeded.store.paths.stateDir(PROJECT_ID), { recursive: true });
     fs.writeFileSync(
-      seeded.store.paths.taskStatePath(PROJECT_ID, 'bad-task'),
+      seeded.store.paths.workflowStatePath(PROJECT_ID, 'bad-task'),
       JSON.stringify({ slug: 'bad-task', projectId: PROJECT_ID, stage: 'not-a-stage' }),
     );
     const second = await runDoctor({ homeDir: seeded.home, env: seeded.env, probe: new FakeHostProbe() });
@@ -167,7 +167,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     const tasksCheck = check(second, `config.tasks.${PROJECT_ID}`);
     expect(tasksCheck.status).toBe('fail');
     expect(tasksCheck.message).toContain('bad-task.jsonc');
-    expect(tasksCheck.message).toContain('ChangeState schema validation failed');
+    expect(tasksCheck.message).toContain('WorkflowState schema validation failed');
     expect(tasksCheck.message).toContain('/threadId');
   });
 

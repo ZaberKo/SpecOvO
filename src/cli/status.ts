@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeIdentifier, resolveSpecovoHome } from '../storage/paths.js';
-import type { Config, FeishuConfig, ChangeStage, ChangeState } from '../storage/schemas.js';
+import type { Config, FeishuConfig, WorkflowStage, WorkflowState } from '../storage/schemas.js';
 import { isGlobalBotConfigured } from '../storage/secrets.js';
 import {
   resolveEffectiveConfigFromLayers,
@@ -21,13 +21,13 @@ import {
 } from './runtime-files.js';
 
 /** Task stages that no longer hold worktrees, sessions, or progress cards. */
-export const TERMINAL_TASK_STAGES: ReadonlySet<ChangeStage> = new Set<ChangeStage>([
+export const TERMINAL_TASK_STAGES: ReadonlySet<WorkflowStage> = new Set<WorkflowStage>([
   'merged',
   'abandoned',
   'reverted',
 ]);
 
-export function isActiveChangeStage(stage: ChangeStage): boolean {
+export function isActiveChangeStage(stage: WorkflowStage): boolean {
   return !TERMINAL_TASK_STAGES.has(stage);
 }
 
@@ -39,7 +39,7 @@ export interface WorktreeStatus {
 export interface ActiveTaskStatus {
   readonly slug: string;
   readonly title?: string;
-  readonly stage: ChangeStage;
+  readonly stage: WorkflowStage;
   readonly threadId: string;
   readonly requesterId: string;
   readonly coder?: string;
@@ -163,7 +163,7 @@ function collectTaskFiles(store: SpecovoStore, projectId: string): string[] {
 function buildActiveTask(
   globalConfig: Config | undefined,
   projectOverrideConfig: Config | undefined,
-  task: ChangeState,
+  task: WorkflowState,
 ): ActiveTaskStatus {
   let coderSummary: string | undefined;
   let reviewerSummary: string | undefined;
@@ -274,7 +274,7 @@ function collectProjectStatus(
     const slug = fileName.slice(0, -'.jsonc'.length);
     try {
       assertSafeIdentifier(slug, 'slug');
-      const task = store.readChangeState(projectId, slug);
+      const task = store.readWorkflowState(projectId, slug);
       totalTasks += 1;
       taskCounts[task.stage] = (taskCounts[task.stage] ?? 0) + 1;
       if (isActiveChangeStage(task.stage)) {

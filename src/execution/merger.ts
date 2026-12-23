@@ -553,12 +553,12 @@ export class SpecFirstMerger {
       }
 
       // Persist paired commit SHAs to `projects/<id>/state/<slug>.jsonc` when task state file exists in SPECOVO_HOME.
-      const taskStatePath = this.worktreeManager.paths.taskStatePath(project.id, task.slug);
+      const workflowStatePath = this.worktreeManager.paths.workflowStatePath(project.id, task.slug);
       if (
-        fs.existsSync(taskStatePath) &&
+        fs.existsSync(workflowStatePath) &&
         fs.existsSync(this.worktreeManager.paths.configPath)
       ) {
-        this.worktreeManager.store.updateChangeState(project.id, task.slug, (current) => ({
+        this.worktreeManager.store.updateWorkflowState(project.id, task.slug, (current) => ({
           ...current,
           stage: 'merged',
           specCommitSha,
@@ -722,12 +722,12 @@ export class SpecFirstMerger {
       }
 
       // Persist paired revert SHAs to `projects/<id>/state/<slug>.jsonc` when task state file exists in SPECOVO_HOME.
-      const taskStatePath = this.worktreeManager.paths.taskStatePath(project.id, task.slug);
+      const workflowStatePath = this.worktreeManager.paths.workflowStatePath(project.id, task.slug);
       if (
-        fs.existsSync(taskStatePath) &&
+        fs.existsSync(workflowStatePath) &&
         fs.existsSync(this.worktreeManager.paths.configPath)
       ) {
-        this.worktreeManager.store.updateChangeState(project.id, task.slug, (current) => ({
+        this.worktreeManager.store.updateWorkflowState(project.id, task.slug, (current) => ({
           ...current,
           stage: 'reverted',
           revertSpecCommitSha: specRevertCommitSha,

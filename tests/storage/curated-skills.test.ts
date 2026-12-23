@@ -326,7 +326,7 @@ exit 1
     const project = store.readProjectConfig('proj-skills');
     const wm = new DualWorktreeManager({ store });
     const specWt = await wm.provisionSpecWorktree({ project, slug: 'add-auth' });
-    const savedTask = store.writeChangeState({
+    const savedTask = store.writeWorkflowState({
       slug: 'add-auth',
       projectId: 'proj-skills',
       threadId: 'omt_skills_1',
@@ -344,7 +344,7 @@ exit 1
       updatedAt: new Date().toISOString(),
     });
     const codeWt = await wm.provisionCodeWorktree({ project, task: savedTask });
-    const task = store.updateChangeState('proj-skills', 'add-auth', (cur) => ({
+    const task = store.updateWorkflowState('proj-skills', 'add-auth', (cur) => ({
       ...cur,
       codeBranch: codeWt.branch,
       codeWorktreePath: codeWt.worktreePath,

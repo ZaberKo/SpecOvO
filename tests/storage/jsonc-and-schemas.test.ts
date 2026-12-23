@@ -17,13 +17,13 @@ import {
   SchemaValidationError,
   serializeJsonc,
   stripJsoncComments,
-  TASK_STAGES,
-  ChangeStateSchema,
+  WORKFLOW_STAGES,
+  WorkflowStateSchema,
   validateWithSchema,
   type Config,
   type FeishuConfig,
   type ProjectConfig,
-  type ChangeState,
+  type WorkflowState,
 } from '../../src/storage/index.js';
 
 describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic persistence', () => {
@@ -160,7 +160,7 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       expect(parsed.additionalProperties).toBe(false);
     }
 
-    const taskSchemaDoc = buildJsonSchemaDocument(ChangeStateSchema);
+    const taskSchemaDoc = buildJsonSchemaDocument(WorkflowStateSchema);
     expect(taskSchemaDoc.$id).toBe('https://specovo.internal/schemas/task.schema.json');
   });
 
@@ -291,10 +291,10 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       validateWithSchema(ProjectConfigSchema, validProject, 'ProjectConfig').baseBranch,
     ).toBe('develop');
 
-    // 6. ChangeStateSchema supports structured coder/reviewer partial overrides across all 11 stages
-    expect(TASK_STAGES).toHaveLength(11);
-    for (const stage of TASK_STAGES) {
-      const taskCandidate: ChangeState = {
+    // 6. WorkflowStateSchema supports structured coder/reviewer partial overrides across all 11 stages
+    expect(WORKFLOW_STAGES).toHaveLength(11);
+    for (const stage of WORKFLOW_STAGES) {
+      const taskCandidate: WorkflowState = {
         slug: 'add-csv-export',
         projectId: 'order-svc',
         threadId: 'omt_thread_1',
@@ -321,9 +321,9 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
         updatedAt: '2026-12-19T12:05:00.000Z',
       };
       const validatedTask = validateWithSchema(
-        ChangeStateSchema,
+        WorkflowStateSchema,
         taskCandidate,
-        'ChangeState',
+        'WorkflowState',
       );
       expect(validatedTask.stage).toBe(stage);
       expect(validatedTask.coder?.harness).toBe('pi');

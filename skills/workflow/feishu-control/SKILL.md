@@ -4,44 +4,47 @@ description: >-
   Internal Feishu/Lark Bot control surface (`specovo-bot`) for natural-language
   conversation in Bot DM, unbound groups, and bound project groups: read-only
   membership-scoped status, interactive CardKit 2.0 card dispatch, zero-path
-  project binding, and lazy change workflow startup.
+  project initialization, and lazy workflow startup.
 ---
 
 # Feishu Bot Control (`specovo-bot`)
 
 Users talk to SpecOvO entirely in **natural language** (zero rigid slash commands beyond one-time `/claim <token>` pairing). Match the user's conversation language in Feishu replies, and **never expose server filesystem paths or internal config filenames** (never mention `~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, or `/home/...`) in Feishu messages.
 
-Use the internal `specovo-bot` CLI via `bash` (automatically scoped and signed to the current Feishu sender and chat):
+Use the internal `specovo-bot` CLI via `bash` (automatically scoped and signed to the current Feishu sender and chat; run `specovo-bot --help` anytime to check usage):
 
-## Commands
+## Commands (4 Commands, 4 Flags: `--project`, `--workflow`, `--repo`, `--branch`)
 
 1. **Read-Only Status** (DM or Bound Group — automatically filtered to projects the sender belongs to):
    ```bash
-   specovo-bot status
-   specovo-bot status --project <project-id>
+   specovo-bot status [--project <project>] [--workflow <slug>]
    ```
-   - Use when the user asks which projects exist, what changes are active, or what models/harnesses are configured.
+   - In a bound group, omit `--project` (automatically locked to the current group's project).
+   - In DM, omit `--project` to inspect global defaults (for Global Admins) and all projects the sender belongs to, or pass `--project <project>` (plus optional `--workflow <slug>`) for details including Review Cloud Doc URLs and recent history.
 
 2. **Interactive CardKit 2.0 Cards** (sends native UI cards inline — never edits config or approves gates directly):
    ```bash
-   specovo-bot card config
-   specovo-bot card dashboard
-   specovo-bot card approval <slug> [--project <project-id>]
+   specovo-bot card config [--project <project>]
+   specovo-bot card dashboard [--project <project>]
+   specovo-bot card approval --workflow <slug> [--project <project>]
    ```
-   - `card config`: sends **Global Config Card** in DM (`Global Admin` only) or **Project Config Card** in a bound group. Call whenever the user asks to view or change model/harness settings.
-   - `card dashboard`: sends **Project Changes Dashboard Card** in a bound group. Also call this if the user asks to abandon or revert a change so they can confirm directly on the card.
-   - `card approval <slug>`: (`Project Maintainer` only) sends the anti-rubber-stamp DM approval card for a change awaiting Gate 1 or Gate 2 review. Pass `--project <id>` when called from DM.
+   - `card config`: in a bound group, sends the current **Project Config Card**; in DM without `--project`, sends **Global Config Card** (`Global Admin` only); in DM with `--project <project>`, sends that project's **Project Config Card** to DM.
+   - `card dashboard`: in a bound group, sends the current **Project Dashboard Card**; in DM, requires `--project <project>` and sends that project's Dashboard Card to DM. Also call this if the user asks to abandon or revert a workflow so they can confirm directly on the card.
+   - `card approval --workflow <slug>`: (`Project Maintainer` only) sends the anti-rubber-stamp DM approval card for a workflow awaiting Gate 1 or Gate 2 review. Pass `--project <project>` when called from DM.
 
-3. **Workflow Entrypoints**:
+3. **Initialize a Project Repository** (**Unbound Group + Global Admin only**):
    ```bash
-   specovo-bot workflow bind <project-name | git-url> [--id <project-id>] [--branch <base-branch>]
-   specovo-bot workflow start <slug> [--title "<short title>"]
+   specovo-bot init <project> [--repo <git-url>] [--branch <branch>]
    ```
-   - `workflow bind` (**Unbound Group + Global Admin only**):
-     - To **create a brand-new repository**, pass a short project name (e.g. `specovo-bot workflow bind my-calc`) — the host creates and `git init`s a fresh repo automatically.
-     - To **connect an existing remote repository**, pass its Git URL (`https://...`, `ssh://...`, `git@...`) — the host clones it automatically.
-     - Never ask for or pass server filesystem paths. If the user hasn't given a project name or Git URL yet, ask naturally.
-   - `workflow start <slug>` (**Bound Group, before a change exists in this thread**):
-     - Do **not** call this for greetings, general capability questions, read-only repo Q&A, or opening config/dashboard cards.
-     - Call this as soon as the user proposes building, adding, modifying, refactoring, fixing, or specifying anything in the repository.
-     - `<slug>` is **required** and must be a clear semantic ASCII `kebab-case` identifier (`^[a-z0-9][a-z0-9-]{1,47}$`, e.g. `add-oauth-login`), matching Spec-as-Source change-slug conventions. Once it succeeds, continue directly into `spec-grill` in the same turn.
+   - `<project>` is the repository folder name / project identifier (ASCII safe identifier, e.g. `demo-calc`).
+   - To **create a brand-new repository**, omit `--repo` (e.g. `specovo-bot init demo-calc`) — the host creates and `git init`s it automatically.
+   - To **connect an existing remote repository**, pass `--repo <git-url>` (`https://...`, `ssh://...`, `git@...`) — the host clones it automatically (derive a clean `<project>` name from the repo URL if the user didn't specify one).
+   - Never ask for or pass server filesystem paths. If the user hasn't given a project name or remote Git URL yet, ask naturally.
+
+4. **Start a Workflow** (**Bound Group, before a workflow exists in this thread**):
+   ```bash
+   specovo-bot start <workflow-slug>
+   ```
+   - Do **not** call this for greetings, general capability questions, read-only repo Q&A, or opening config/dashboard cards.
+   - Call this as soon as the user proposes building, adding, modifying, refactoring, fixing, or specifying anything in the repository.
+   - `<workflow-slug>` is **required** and must be a clear semantic ASCII `kebab-case` identifier (`^[a-z0-9][a-z0-9-]{1,47}$`, e.g. `add-oauth-login`), matching Spec-as-Source `spec/changes/<slug>/` conventions. Once it succeeds, continue directly into `spec-grill` in the same turn.

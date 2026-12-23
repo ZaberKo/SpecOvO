@@ -980,7 +980,7 @@ export class BwrapSandbox {
       const task: BwrapBuildOptions['task'] = slug
         ? (() => {
             try {
-              return store.readChangeState(request.projectId, slug);
+              return store.readWorkflowState(request.projectId, slug);
             } catch (err) {
               if (request.stage === 'read_only') {
                 return {

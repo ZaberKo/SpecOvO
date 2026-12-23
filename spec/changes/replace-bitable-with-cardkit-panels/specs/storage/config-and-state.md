@@ -5,7 +5,7 @@
 - **Decoupled `SPECOVO_HOME` File Responsibilities (Bitable-Free)**:
   - `feishu.jsonc`: Global Feishu Bot connection and governance metadata (`appId`, `appSecretEnvVar`, `domain?: "feishu" | "lark"`, `feishuDomain?: string`, `reposDir?: string`, `globalAdmins: string[]`), with obsolete `globalConfigBaseToken` and `globalConfigTableId` fields removed.
   - `projects/<project-id>/project.jsonc`: Per-project repository and Feishu group binding (`id`, `name?`, `repoPath`, `baseBranch`, `chatId`, `initialized`, synced `maintainers` & `members`, `cloudDocsRootToken?`, and optional `dashboardCardId?` / `dashboardMessageId?` for the auto-maintained pinned **Project Changes Dashboard Card**), with obsolete `controlBaseToken`, `changesFlowTableId`, and `projectConfigTableId` fields removed.
-  - `projects/<project-id>/state/<change-slug>.jsonc`: Tier-3 per-change ledger (`ChangeState` / `ChangeStage`) including optional per-change `coder` / `reviewer` partial overrides set via Feishu natural-language requests.
+  - `projects/<project-id>/state/<workflow-slug>.jsonc`: Tier-3 per-workflow ledger (`WorkflowState` / `WorkflowStage`) including optional per-workflow `coder` / `reviewer` partial overrides set via Feishu natural-language requests.
   - `state/dm/<base64url(openId)>/` and `state/unbound/<base64url(chatId:threadId)>/`: Persistent `pi-durable` JSONL sessions for Bot DM (1 per user) and unbound-group onboarding threads.
   - `skills/workflow/feishu-control/SKILL.md`: Bundled `Orchestrator`-only workflow skill (bringing bundled platform skills to 15 total: 7 workflow + 1 subagent `coding-harnesses` + 7 development; `Orchestrator` sees 15 skills = 7 workflow + 8 `lark-*`, while `Subagent` remains strictly 12 skills without `feishu-control`).
 

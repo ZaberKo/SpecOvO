@@ -167,7 +167,7 @@ export interface SpecovoPaths {
   projectConfigPath(projectId: string): string;
   projectOverrideConfigPath(projectId: string): string;
   stateDir(projectId: string): string;
-  taskStatePath(projectId: string, slug: string): string;
+  workflowStatePath(projectId: string, slug: string): string;
   specRepoDir(projectId: string): string;
   worktreesDir(projectId: string): string;
   taskWorktreeRootDir(projectId: string, slug: string): string;
@@ -261,7 +261,7 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
       );
     },
     stateDir,
-    taskStatePath(projectId: string, slug: string): string {
+    workflowStatePath(projectId: string, slug: string): string {
       const safeSlug = assertSafeIdentifier(slug, 'slug');
       return assertPathWithinBoundary(
         stateDir(projectId),

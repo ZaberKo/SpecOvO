@@ -303,7 +303,7 @@ export type ProjectConfig = Static<typeof ProjectConfigSchema>;
 export const ProjectBindingSchema = ProjectConfigSchema;
 export type ProjectBinding = ProjectConfig;
 
-export const TASK_STAGES = [
+export const WORKFLOW_STAGES = [
   'initializing',
   'intake',
   'plan_review',
@@ -317,7 +317,7 @@ export const TASK_STAGES = [
   'blocked',
 ] as const;
 
-export const ChangeStageSchema = Type.Union([
+export const WorkflowStageSchema = Type.Union([
   Type.Literal('initializing'),
   Type.Literal('intake'),
   Type.Literal('plan_review'),
@@ -330,7 +330,7 @@ export const ChangeStageSchema = Type.Union([
   Type.Literal('reverted'),
   Type.Literal('blocked'),
 ]);
-export type ChangeStage = Static<typeof ChangeStageSchema>;
+export type WorkflowStage = Static<typeof WorkflowStageSchema>;
 
 export const RiskTierSchema = Type.Union([
   Type.Literal('green'),
@@ -372,7 +372,7 @@ export const TaskApprovalStateSchema = Type.Object(
 );
 export type TaskApprovalState = Static<typeof TaskApprovalStateSchema>;
 
-export const ChangeStateSchema = Type.Object(
+export const WorkflowStateSchema = Type.Object(
   {
     $schema: Type.Optional(Type.String({ minLength: 1 })),
     slug: SafeIdentifierSchema,
@@ -381,7 +381,7 @@ export const ChangeStateSchema = Type.Object(
     threadId: Type.String({ minLength: 1 }),
     requesterId: Type.String({ minLength: 1 }),
     requesterName: Type.Optional(Type.String()),
-    stage: ChangeStageSchema,
+    stage: WorkflowStageSchema,
     coder: Type.Optional(DevelopmentRoleConfigSchema),
     reviewer: Type.Optional(DevelopmentRoleConfigSchema),
     specBranch: Type.Optional(Type.String({ minLength: 1 })),
@@ -417,7 +417,7 @@ export const ChangeStateSchema = Type.Object(
     additionalProperties: false,
   },
 );
-export type ChangeState = Static<typeof ChangeStateSchema>;
+export type WorkflowState = Static<typeof WorkflowStateSchema>;
 
 /**
  * Verifies that global `~/.specovo/config.jsonc` provides the baseline required
@@ -583,7 +583,7 @@ export function emitJsonSchemasSync(paths: SpecovoPaths): EmittedSchemaPaths {
   const feishuDoc = JSON.stringify(buildJsonSchemaDocument(FeishuConfigSchema), null, 2) + '\n';
   const configDoc = JSON.stringify(buildJsonSchemaDocument(ConfigSchema), null, 2) + '\n';
   const projectDoc = JSON.stringify(buildJsonSchemaDocument(ProjectConfigSchema), null, 2) + '\n';
-  const taskDoc = JSON.stringify(buildJsonSchemaDocument(ChangeStateSchema), null, 2) + '\n';
+  const taskDoc = JSON.stringify(buildJsonSchemaDocument(WorkflowStateSchema), null, 2) + '\n';
 
   atomicWriteFileSync(paths.feishuSchemaPath, feishuDoc, { mode: 0o644 });
   atomicWriteFileSync(paths.configSchemaPath, configDoc, { mode: 0o644 });
@@ -602,7 +602,7 @@ export async function emitJsonSchemas(paths: SpecovoPaths): Promise<EmittedSchem
   const feishuDoc = JSON.stringify(buildJsonSchemaDocument(FeishuConfigSchema), null, 2) + '\n';
   const configDoc = JSON.stringify(buildJsonSchemaDocument(ConfigSchema), null, 2) + '\n';
   const projectDoc = JSON.stringify(buildJsonSchemaDocument(ProjectConfigSchema), null, 2) + '\n';
-  const taskDoc = JSON.stringify(buildJsonSchemaDocument(ChangeStateSchema), null, 2) + '\n';
+  const taskDoc = JSON.stringify(buildJsonSchemaDocument(WorkflowStateSchema), null, 2) + '\n';
 
   await Promise.all([
     atomicWriteFile(paths.feishuSchemaPath, feishuDoc, { mode: 0o644 }),

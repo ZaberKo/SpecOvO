@@ -18,7 +18,7 @@ import type {
   RoutedOrchestratorTurn,
   UnboundGroupTurn,
 } from '../feishu/types.js';
-import type { ChangeStage, ChangeState } from '../storage/schemas.js';
+import type { WorkflowStage, WorkflowState } from '../storage/schemas.js';
 import { SpecovoStore } from '../storage/store.js';
 import { describeError } from './errors.js';
 import {
@@ -103,7 +103,7 @@ export interface RecoverableThreadSession {
   readonly projectId: string;
   readonly threadId: string;
   readonly durableDir: string;
-  readonly task: ChangeState;
+  readonly task: WorkflowState;
 }
 
 /** Returned by `recoverThreadSession`; hibernated back to disk on shutdown. */
@@ -139,7 +139,7 @@ export interface SpecovoWorkflowHandlers {
   ): RecoveredThreadHandle | void | Promise<RecoveredThreadHandle | void>;
   /** Resume the silent in-place heartbeat of a long-running task's progress card. */
   recoverProgressHeartbeat?(
-    task: ChangeState,
+    task: WorkflowState,
     ctx: DaemonContext,
   ): ProgressHeartbeatHandle | void | Promise<ProgressHeartbeatHandle | void>;
   onStarted?(ctx: DaemonContext): void | Promise<void>;
@@ -201,7 +201,7 @@ export class NodeRuntimeUnsupportedError extends Error {
 }
 
 /** Stages during which a background `Coder`/`Reviewer` run keeps a live progress-card heartbeat. */
-export const HEARTBEAT_TASK_STAGES: ReadonlySet<ChangeStage> = new Set<ChangeStage>([
+export const HEARTBEAT_TASK_STAGES: ReadonlySet<WorkflowStage> = new Set<WorkflowStage>([
   'coding',
   'verifying',
   'merging',
@@ -272,7 +272,7 @@ export class SpecovoDaemon {
   private handlers: SpecovoWorkflowHandlers = {};
   private context: DaemonContext | undefined;
   private readonly sessionHandles: Array<{ session: RecoverableThreadSession; handle: RecoveredThreadHandle }> = [];
-  private readonly heartbeatHandles: Array<{ task: ChangeState; handle: ProgressHeartbeatHandle }> = [];
+  private readonly heartbeatHandles: Array<{ task: WorkflowState; handle: ProgressHeartbeatHandle }> = [];
   private readonly signalListeners = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
 
   private startedAt: string | undefined;
@@ -598,11 +598,11 @@ export class SpecovoDaemon {
     return {};
   }
 
-  private listActiveTasks(projectId: string): ChangeState[] {
-    const tasks: ChangeState[] = [];
-    for (const slug of this.store.listChangeSlugs(projectId)) {
+  private listActiveTasks(projectId: string): WorkflowState[] {
+    const tasks: WorkflowState[] = [];
+    for (const slug of this.store.listWorkflowSlugs(projectId)) {
       try {
-        const task = this.store.readChangeState(projectId, slug);
+        const task = this.store.readWorkflowState(projectId, slug);
         if (isActiveChangeStage(task.stage)) {
           tasks.push(task);
         }
@@ -624,7 +624,7 @@ export class SpecovoDaemon {
       if (!fs.existsSync(durableRoot)) {
         continue;
       }
-      const activeByThread = new Map<string, ChangeState>();
+      const activeByThread = new Map<string, WorkflowState>();
       for (const task of this.listActiveTasks(projectId)) {
         activeByThread.set(task.threadId, task);
       }

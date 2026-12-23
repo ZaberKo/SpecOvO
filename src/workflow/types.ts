@@ -9,7 +9,7 @@ import type {
 import type { DualWorktreeManager, SpecFirstMerger } from '../execution/index.js';
 import type { QuoteSourceMatch, SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import type { FeishuSdkClient, GateKind } from '../feishu/types.js';
-import type { ProjectConfig, SpecovoStore, ChangeState } from '../storage/index.js';
+import type { ProjectConfig, SpecovoStore, WorkflowState } from '../storage/index.js';
 
 /**
  * Port wiring the workflow engine to the project's pinned CardKit 2.0
@@ -67,7 +67,7 @@ export type SpecRevisionReason = 'gate1_request_changes' | 'gate2_request_change
 
 export interface SpecRevisionRequest {
   readonly project: ProjectConfig;
-  readonly task: ChangeState;
+  readonly task: WorkflowState;
   readonly reason: SpecRevisionReason;
   readonly operatorId: string;
   readonly specWorktreePath: string;

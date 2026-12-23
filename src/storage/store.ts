@@ -27,7 +27,7 @@ import {
   emitJsonSchemasSync,
   FeishuConfigSchema,
   ProjectConfigSchema,
-  ChangeStateSchema,
+  WorkflowStateSchema,
   validateWithSchema,
   type CodingHarness,
   type Config,
@@ -35,7 +35,7 @@ import {
   type DevelopmentRoleConfig,
   type FeishuConfig,
   type ProjectConfig,
-  type ChangeState,
+  type WorkflowState,
   type ThinkingLevel,
   type WorkflowCompactionPolicyOverride,
   type WorkflowCompactionSettings,
@@ -341,7 +341,7 @@ function normalizeGlobalReviewerWithImplicitHarness(
 export function resolveEffectiveConfigFromLayers(input: {
   readonly globalConfig: Config;
   readonly projectOverrideConfig?: Config;
-  readonly taskState?: Pick<ChangeState, 'coder' | 'reviewer'>;
+  readonly taskState?: Pick<WorkflowState, 'coder' | 'reviewer'>;
   readonly runtimeOverrides?: RuntimeDevelopmentOverrides;
 }): ResolvedEffectiveConfig {
   assertGlobalBaselineConfig(input.globalConfig);
@@ -1012,8 +1012,8 @@ export class SpecovoStore {
   // Tier 3: Per-Task State (`projects/<project-id>/state/<slug>.jsonc`)
   // ---------------------------------------------------------------------------
 
-  public readChangeState(projectId: string, slug: string): ChangeState {
-    const filePath = this.paths.taskStatePath(projectId, slug);
+  public readWorkflowState(projectId: string, slug: string): WorkflowState {
+    const filePath = this.paths.workflowStatePath(projectId, slug);
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = stripLegacyKeys(
       parseJsonc(raw, filePath),
@@ -1021,14 +1021,14 @@ export class SpecovoStore {
     );
     assertNoEmbeddedSecrets(parsed);
     const validated = validateWithSchema(
-      ChangeStateSchema,
+      WorkflowStateSchema,
       parsed,
-      'ChangeState',
+      'WorkflowState',
       filePath,
     );
     if (validated.projectId !== projectId || validated.slug !== slug) {
       throw new SchemaValidationError(
-        'ChangeState',
+        'WorkflowState',
         [
           ...(validated.projectId !== projectId
             ? [
@@ -1055,44 +1055,44 @@ export class SpecovoStore {
     return validated;
   }
 
-  public getChangeState(projectId: string, slug: string): ChangeState | undefined {
-    const filePath = this.paths.taskStatePath(projectId, slug);
+  public getWorkflowState(projectId: string, slug: string): WorkflowState | undefined {
+    const filePath = this.paths.workflowStatePath(projectId, slug);
     if (!fs.existsSync(filePath)) {
       return undefined;
     }
-    return this.readChangeState(projectId, slug);
+    return this.readWorkflowState(projectId, slug);
   }
 
-  public writeChangeState(
-    task: ChangeState,
+  public writeWorkflowState(
+    task: WorkflowState,
     options?: WriteJsoncOptions,
-  ): ChangeState;
-  public writeChangeState(
+  ): WorkflowState;
+  public writeWorkflowState(
     projectId: string,
     slug: string,
-    task: ChangeState,
+    task: WorkflowState,
     options?: WriteJsoncOptions,
-  ): ChangeState;
-  public writeChangeState(
-    taskOrProjectId: ChangeState | string,
+  ): WorkflowState;
+  public writeWorkflowState(
+    taskOrProjectId: WorkflowState | string,
     optionsOrSlug?: WriteJsoncOptions | string,
-    maybeTask?: ChangeState,
+    maybeTask?: WorkflowState,
     maybeOptions?: WriteJsoncOptions,
-  ): ChangeState {
-    let task: ChangeState;
+  ): WorkflowState {
+    let task: WorkflowState;
     let options: WriteJsoncOptions = {};
 
     if (typeof taskOrProjectId === 'string') {
       const expectedProjectId = taskOrProjectId;
       const expectedSlug = optionsOrSlug as string;
-      task = maybeTask as ChangeState;
+      task = maybeTask as WorkflowState;
       options = maybeOptions ?? {};
       if (
         task &&
         typeof task === 'object' &&
         (task.projectId !== expectedProjectId || task.slug !== expectedSlug)
       ) {
-        throw new SchemaValidationError('ChangeState', [
+        throw new SchemaValidationError('WorkflowState', [
           {
             path: '/slug',
             keyword: 'const',
@@ -1108,7 +1108,7 @@ export class SpecovoStore {
     const cleanedTaskInput = stripLegacyKeys(
       task,
       LEGACY_TASK_BITABLE_KEYS,
-    ) as ChangeState;
+    ) as WorkflowState;
     assertNoEmbeddedSecrets(cleanedTaskInput);
     const cleanedCoder = pruneEmptyRecord(
       cleanedTaskInput.coder as Record<string, unknown> | undefined,
@@ -1118,17 +1118,17 @@ export class SpecovoStore {
     ) as DevelopmentRoleConfig | undefined;
 
     const { coder: _oldCoder, reviewer: _oldReviewer, ...restTask } = cleanedTaskInput;
-    const payload: ChangeState = {
+    const payload: WorkflowState = {
       ...restTask,
       ...(cleanedCoder ? { coder: cleanedCoder } : {}),
       ...(cleanedReviewer ? { reviewer: cleanedReviewer } : {}),
       $schema: cleanedTaskInput.$schema ?? TASK_STATE_SCHEMA_REF,
     };
-    const filePath = this.paths.taskStatePath(payload.projectId, payload.slug);
+    const filePath = this.paths.workflowStatePath(payload.projectId, payload.slug);
     const validated = validateWithSchema(
-      ChangeStateSchema,
+      WorkflowStateSchema,
       payload,
-      'ChangeState',
+      'WorkflowState',
       filePath,
     );
 
@@ -1148,15 +1148,15 @@ export class SpecovoStore {
     return validated;
   }
 
-  public updateChangeState(
+  public updateWorkflowState(
     projectId: string,
     slug: string,
-    updater: (current: ChangeState) => ChangeState,
-  ): ChangeState {
-    const current = this.readChangeState(projectId, slug);
+    updater: (current: WorkflowState) => WorkflowState,
+  ): WorkflowState {
+    const current = this.readWorkflowState(projectId, slug);
     const next = updater(current);
     if (next.projectId !== projectId || next.slug !== slug) {
-      throw new SchemaValidationError('ChangeState', [
+      throw new SchemaValidationError('WorkflowState', [
         {
           path: '/slug',
           keyword: 'const',
@@ -1164,10 +1164,10 @@ export class SpecovoStore {
         },
       ]);
     }
-    return this.writeChangeState(next);
+    return this.writeWorkflowState(next);
   }
 
-  public listChangeSlugs(projectId: string): string[] {
+  public listWorkflowSlugs(projectId: string): string[] {
     const dir = this.paths.stateDir(projectId);
     if (!fs.existsSync(dir)) {
       return [];
@@ -1190,9 +1190,9 @@ export class SpecovoStore {
     return slugs;
   }
 
-  public listChanges(projectId: string): ChangeState[] {
-    return this.listChangeSlugs(projectId).map((slug) =>
-      this.readChangeState(projectId, slug),
+  public listWorkflows(projectId: string): WorkflowState[] {
+    return this.listWorkflowSlugs(projectId).map((slug) =>
+      this.readWorkflowState(projectId, slug),
     );
   }
 
@@ -1202,7 +1202,7 @@ export class SpecovoStore {
 
   public resolveEffectiveConfig(
     projectId?: string,
-    slugOrTask?: string | Pick<ChangeState, 'coder' | 'reviewer'>,
+    slugOrTask?: string | Pick<WorkflowState, 'coder' | 'reviewer'>,
     runtimeOverrides?: RuntimeDevelopmentOverrides,
   ): ResolvedEffectiveConfig {
     const globalConfig = this.readGlobalConfig();
@@ -1210,7 +1210,7 @@ export class SpecovoStore {
       projectId !== undefined ? this.readProjectOverrideConfig(projectId) : undefined;
     const taskState =
       typeof slugOrTask === 'string' && projectId !== undefined
-        ? this.getChangeState(projectId, slugOrTask)
+        ? this.getWorkflowState(projectId, slugOrTask)
         : typeof slugOrTask === 'object'
           ? slugOrTask
           : undefined;

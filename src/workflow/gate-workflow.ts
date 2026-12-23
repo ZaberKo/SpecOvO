@@ -70,8 +70,8 @@ import {
   type GateApprovalRecord,
   type ProjectConfig,
   type SpecovoStore,
-  type ChangeStage,
-  type ChangeState,
+  type WorkflowStage,
+  type WorkflowState,
 } from '../storage/index.js';
 import {
   commitChangePackage,
@@ -142,8 +142,8 @@ interface AppliedRevision {
   readonly resolutionById: ReadonlyMap<string, string>;
 }
 
-const TERMINAL_STAGES = new Set<ChangeStage>(['merged', 'abandoned', 'reverted']);
-const GATE1_SUBMITTABLE_STAGES = new Set<ChangeStage>(['intake', 'initializing']);
+const TERMINAL_STAGES = new Set<WorkflowStage>(['merged', 'abandoned', 'reverted']);
+const GATE1_SUBMITTABLE_STAGES = new Set<WorkflowStage>(['intake', 'initializing']);
 const BASELINE_MERGE_REMARK =
   'Zero-code baseline Spec initialization: verified Maintainer Gate-1 approval accepted as baseline merge acceptance.';
 
@@ -159,7 +159,7 @@ function isCancellationError(error: unknown): boolean {
   return error instanceof AgentRuntimeError && error.code === 'SUBAGENT_CANCELLED';
 }
 
-function withoutCodeWorktree(task: ChangeState): ChangeState {
+function withoutCodeWorktree(task: WorkflowState): WorkflowState {
   const { codeWorktreePath: _codePath, codeBranch: _codeBranch, ...rest } = task;
   return rest;
 }
@@ -308,7 +308,7 @@ export class GateWorkflowEngine {
       return true;
     }
     try {
-      const task = this.store.readChangeState(projectId, slug);
+      const task = this.store.readWorkflowState(projectId, slug);
       return Boolean(this.orchestrator.getActiveBackgroundSubagent(projectId, task.threadId));
     } catch {
       return false;
@@ -366,7 +366,7 @@ export class GateWorkflowEngine {
    * Registers a new daily `@Bot` request thread: provisions the task `Spec worktree`,
    * writes the Tier-3 task state, and posts the single in-place progress card.
    */
-  public async startChangeIntake(input: TaskIntakeInput): Promise<ChangeState> {
+  public async startWorkflowIntake(input: TaskIntakeInput): Promise<WorkflowState> {
     assertSafeIdentifier(input.projectId, 'projectId');
     assertSafeIdentifier(input.slug, 'slug');
     const project = this.store.readProjectConfig(input.projectId);
@@ -376,7 +376,7 @@ export class GateWorkflowEngine {
         `Project "${project.id}" awaits Maintainer initialization before accepting requests.`,
       );
     }
-    if (this.store.listChangeSlugs(project.id).includes(input.slug)) {
+    if (this.store.listWorkflowSlugs(project.id).includes(input.slug)) {
       throw new WorkflowError('INVALID_STAGE', `Task "${input.slug}" already exists.`);
     }
 
@@ -387,7 +387,7 @@ export class GateWorkflowEngine {
         ...(input.plannedCapabilities ? { plannedCapabilities: input.plannedCapabilities } : {}),
       });
       const nowIso = this.nowFn().toISOString();
-      const task = this.store.writeChangeState({
+      const task = this.store.writeWorkflowState({
         slug: input.slug,
         projectId: project.id,
         ...(input.title ? { title: input.title } : {}),
@@ -432,7 +432,7 @@ export class GateWorkflowEngine {
     revision?: GateRevisionPlan,
   ): Promise<GateSubmissionResult> {
     const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readChangeState(projectId, slug);
+    const task = this.store.readWorkflowState(projectId, slug);
     if (!GATE1_SUBMITTABLE_STAGES.has(task.stage)) {
       throw new WorkflowError(
         'INVALID_STAGE',
@@ -513,7 +513,7 @@ export class GateWorkflowEngine {
     revision?: { round: number; deltas: readonly RevisionDeltaEntry[] },
   ): Promise<GateSubmissionResult> {
     const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readChangeState(projectId, slug);
+    const task = this.store.readWorkflowState(projectId, slug);
     if (task.stage !== 'outcome_review') {
       throw new WorkflowError(
         'INVALID_STAGE',
@@ -649,10 +649,10 @@ export class GateWorkflowEngine {
     const flagged = verdict.riskTier === 'yellow' ? mapVerdictToFlaggedDecisions(verdict) : [];
     const sessionId = `${project.id}--${slug}--${gate}--r${round}--${randomUUID().slice(0, 8)}`;
     const recordKey = gateRecordKey(gate);
-    const stage: ChangeStage = gate === 'gate_1' ? 'plan_review' : 'outcome_review';
+    const stage: WorkflowStage = gate === 'gate_1' ? 'plan_review' : 'outcome_review';
     const nowIso = this.nowFn().toISOString();
 
-    this.store.updateChangeState(project.id, slug, (current) => ({
+    this.store.updateWorkflowState(project.id, slug, (current) => ({
       ...current,
       stage,
       revisionRound: round,
@@ -708,7 +708,7 @@ export class GateWorkflowEngine {
       }
     }
     if (Object.keys(dmCardMessageIds).length > 0) {
-      this.store.updateChangeState(project.id, slug, (current) => ({
+      this.store.updateWorkflowState(project.id, slug, (current) => ({
         ...current,
         approvalState: {
           ...current.approvalState,
@@ -847,7 +847,7 @@ export class GateWorkflowEngine {
       };
     }
 
-    const task = this.store.getChangeState(projectId, slug);
+    const task = this.store.getWorkflowState(projectId, slug);
     if (!task) {
       return { ok: false, reason: `Task "${slug}" was not found.` };
     }
@@ -915,7 +915,7 @@ export class GateWorkflowEngine {
     });
     const recordKey = gateRecordKey(gate);
     if (dispatched.messageId) {
-      this.store.updateChangeState(projectId, slug, (current) => ({
+      this.store.updateWorkflowState(projectId, slug, (current) => ({
         ...current,
         approvalState: {
           ...current.approvalState,
@@ -969,8 +969,8 @@ export class GateWorkflowEngine {
         `Operator "${event.operatorId}" is not a verified Maintainer of "${project.id}".`,
       );
     }
-    let task = this.store.readChangeState(event.projectId, event.slug);
-    const expectedStage: ChangeStage = event.gate === 'gate_1' ? 'plan_review' : 'outcome_review';
+    let task = this.store.readWorkflowState(event.projectId, event.slug);
+    const expectedStage: WorkflowStage = event.gate === 'gate_1' ? 'plan_review' : 'outcome_review';
     if (task.stage !== expectedStage || task.revisionRound !== event.round) {
       this.logger.warn('Ignored stale gate decision', {
         projectId: event.projectId,
@@ -984,7 +984,7 @@ export class GateWorkflowEngine {
     }
 
     await this.persistDmDecision(event);
-    task = this.store.readChangeState(event.projectId, event.slug);
+    task = this.store.readWorkflowState(event.projectId, event.slug);
 
     if (event.gate === 'gate_1') {
       if (event.decision === 'approved') {
@@ -1014,7 +1014,7 @@ export class GateWorkflowEngine {
   private persistLocalGateRecord(event: GateDecisionEvent): void {
     const recordKey = gateRecordKey(event.gate);
     const nowIso = this.nowFn().toISOString();
-    this.store.updateChangeState(event.projectId, event.slug, (current) => {
+    this.store.updateWorkflowState(event.projectId, event.slug, (current) => {
       const approved = event.decision === 'approved';
       const record: GateApprovalRecord = {
         ...(current.approvalState[recordKey] ?? {}),
@@ -1045,7 +1045,7 @@ export class GateWorkflowEngine {
 
   private async onGate1Approved(
     project: ProjectConfig,
-    task: ChangeState,
+    task: WorkflowState,
     event: GateDecisionEvent,
   ): Promise<void> {
     const specWorktreePath = this.requireSpecWorktree(task);
@@ -1057,7 +1057,7 @@ export class GateWorkflowEngine {
       task,
       maintainerId: event.operatorId,
     });
-    this.store.updateChangeState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
       ...current,
       stage: 'coding',
       codeBranch: provision.branch,
@@ -1079,7 +1079,7 @@ export class GateWorkflowEngine {
     });
     await this.syncTaskOutbound(project.id, task.slug);
     if (this.options.orchestrateLifecycleViaBot) {
-      const updatedTask = this.store.readChangeState(project.id, task.slug);
+      const updatedTask = this.store.readWorkflowState(project.id, task.slug);
       const key = this.taskKey(project.id, task.slug);
       this.botVerificationRounds.delete(key);
       this.pendingBotExecutionLaunch.delete(key);
@@ -1091,7 +1091,7 @@ export class GateWorkflowEngine {
 
   private async onGate1ChangesRequested(
     project: ProjectConfig,
-    task: ChangeState,
+    task: WorkflowState,
     event: GateDecisionEvent,
   ): Promise<void> {
     const docToken = task.gate1DocToken;
@@ -1105,8 +1105,8 @@ export class GateWorkflowEngine {
     ).fetchAndMapUnresolvedComments(docToken, pkg.canonicalFiles);
     const nextRound = task.revisionRound + 1;
 
-    const revisedStage: ChangeStage = project.initialized ? 'intake' : 'initializing';
-    this.store.updateChangeState(project.id, task.slug, (current) => ({
+    const revisedStage: WorkflowStage = project.initialized ? 'intake' : 'initializing';
+    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
       ...current,
       stage: revisedStage,
       updatedAt: this.nowFn().toISOString(),
@@ -1119,7 +1119,7 @@ export class GateWorkflowEngine {
 
     const applied = await this.applySpecRevision({
       project,
-      task: this.store.readChangeState(project.id, task.slug),
+      task: this.store.readWorkflowState(project.id, task.slug),
       reason: 'gate1_request_changes',
       operatorId: event.operatorId,
       specWorktreePath,
@@ -1151,11 +1151,11 @@ export class GateWorkflowEngine {
    */
   private async onBaselineApproved(
     project: ProjectConfig,
-    task: ChangeState,
+    task: WorkflowState,
     event: GateDecisionEvent,
   ): Promise<void> {
     const nowIso = this.nowFn().toISOString();
-    this.store.updateChangeState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
       ...current,
       stage: 'merging',
       approvalState: {
@@ -1181,7 +1181,7 @@ export class GateWorkflowEngine {
     const preSpecSha = await getRefSha(specRepoPath, `refs/heads/${project.baseBranch}`);
     const result = await this.merger.mergeAcceptedTask({
       project,
-      task: this.store.readChangeState(project.id, task.slug),
+      task: this.store.readWorkflowState(project.id, task.slug),
       maintainerId: event.operatorId,
       requireAllTasksChecked: false,
       cleanupWorktreesOnMerge: true,
@@ -1218,7 +1218,7 @@ export class GateWorkflowEngine {
     const key = this.taskKey(projectId, slug);
     const execution = (async () => {
       const project = this.store.readProjectConfig(projectId);
-      const task = this.store.readChangeState(projectId, slug);
+      const task = this.store.readWorkflowState(projectId, slug);
       const projectOverrideConfig = this.store.readProjectOverrideConfig(projectId);
       const effective = this.store.resolveEffectiveConfig(projectId, slug);
       const approvedSpecCommitSha =
@@ -1308,11 +1308,11 @@ export class GateWorkflowEngine {
     heartbeat: ProgressHeartbeatEvent,
     persistStage: boolean,
   ): void {
-    const cardStage: ChangeStage | undefined =
+    const cardStage: WorkflowStage | undefined =
       heartbeat.stage === 'coding' || heartbeat.stage === 'verifying' ? heartbeat.stage : undefined;
     if (persistStage && cardStage) {
       try {
-        this.store.updateChangeState(projectId, slug, (current) =>
+        this.store.updateWorkflowState(projectId, slug, (current) =>
           current.stage === 'coding' || current.stage === 'verifying'
             ? {
                 ...current,
@@ -1348,7 +1348,7 @@ export class GateWorkflowEngine {
     result: SpecApplyExecutionResult,
     launch: ExecutionLaunchOptions,
   ): Promise<void> {
-    const task = this.store.readChangeState(projectId, slug);
+    const task = this.store.readWorkflowState(projectId, slug);
     if (task.stage !== 'coding' && task.stage !== 'verifying') {
       this.logger.warn('Discarded spec-apply result for task no longer coding', {
         projectId,
@@ -1367,7 +1367,7 @@ export class GateWorkflowEngine {
       return;
     }
 
-    this.store.updateChangeState(projectId, slug, (current) => ({
+    this.store.updateWorkflowState(projectId, slug, (current) => ({
       ...current,
       stage: 'outcome_review',
       reworkRound: result.roundsUsed,
@@ -1481,7 +1481,7 @@ export class GateWorkflowEngine {
 
   private async onGate2ChangesRequested(
     project: ProjectConfig,
-    task: ChangeState,
+    task: WorkflowState,
     event: GateDecisionEvent,
   ): Promise<void> {
     const docToken = task.gate2DocToken;
@@ -1520,7 +1520,7 @@ export class GateWorkflowEngine {
       nextRound: nextGate2Round,
     });
 
-    this.store.updateChangeState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
       ...current,
       stage: 'coding',
       updatedAt: this.nowFn().toISOString(),
@@ -1546,7 +1546,7 @@ export class GateWorkflowEngine {
       },
     };
     if (this.options.orchestrateLifecycleViaBot) {
-      const updatedTask = this.store.readChangeState(project.id, task.slug);
+      const updatedTask = this.store.readWorkflowState(project.id, task.slug);
       this.pendingBotExecutionLaunch.set(this.taskKey(project.id, task.slug), launchOptions);
       await this.wakeOrchestratorForSpecApply(project, updatedTask, event.operatorId, launchOptions);
       return;
@@ -1556,7 +1556,7 @@ export class GateWorkflowEngine {
 
   private async ensureTaskHerdrController(
     project: ProjectConfig,
-    task: ChangeState,
+    task: WorkflowState,
   ): Promise<TaskHerdrSessionController | undefined> {
     if (!this.options.useHerdrSupervisor) {
       return undefined;
@@ -1641,7 +1641,7 @@ export class GateWorkflowEngine {
 
   private async wakeOrchestratorForSpecApply(
     project: ProjectConfig,
-    task: ChangeState,
+    task: WorkflowState,
     operatorId: string,
     launch: ExecutionLaunchOptions,
   ): Promise<void> {
@@ -1710,10 +1710,10 @@ export class GateWorkflowEngine {
 
     let slug = event.changeSlug;
     try {
-      const slugs = this.store.listChangeSlugs(event.projectId);
+      const slugs = this.store.listWorkflowSlugs(event.projectId);
       if (!slug || !slugs.includes(slug)) {
         const matched = this.store
-          .listChanges(event.projectId)
+          .listWorkflows(event.projectId)
           .find(
             (t) =>
               t.threadId === event.threadId &&
@@ -1742,7 +1742,7 @@ export class GateWorkflowEngine {
     slug: string,
   ): Promise<void> {
     const project = this.store.readProjectConfig(event.projectId);
-    const task = this.store.readChangeState(event.projectId, slug);
+    const task = this.store.readWorkflowState(event.projectId, slug);
     if (task.stage !== 'coding' && task.stage !== 'verifying') {
       this.logger.info('Ignored async Subagent completion for task no longer coding/verifying', {
         projectId: event.projectId,
@@ -1836,9 +1836,9 @@ export class GateWorkflowEngine {
         );
         return;
       }
-      const nextStage: ChangeStage = isVerifySubagent ? 'coding' : 'verifying';
+      const nextStage: WorkflowStage = isVerifySubagent ? 'coding' : 'verifying';
       const nextRound = isVerifySubagent ? verifyRound + 1 : Math.max(verifyRound, 1);
-      this.store.updateChangeState(project.id, slug, (current) => ({
+      this.store.updateWorkflowState(project.id, slug, (current) => ({
         ...current,
         stage: nextStage,
         reworkRound: nextRound,
@@ -1948,10 +1948,10 @@ export class GateWorkflowEngine {
 
   private async onGate2Approved(
     project: ProjectConfig,
-    task: ChangeState,
+    task: WorkflowState,
     event: GateDecisionEvent,
   ): Promise<void> {
-    this.store.updateChangeState(project.id, task.slug, (current) => ({
+    this.store.updateWorkflowState(project.id, task.slug, (current) => ({
       ...current,
       stage: 'merging',
       updatedAt: this.nowFn().toISOString(),
@@ -1969,7 +1969,7 @@ export class GateWorkflowEngine {
     slug: string,
     maintainerId: string,
   ): Promise<'proceed' | 'paused'> {
-    const task = this.store.readChangeState(project.id, slug);
+    const task = this.store.readWorkflowState(project.id, slug);
     if (!task.specWorktreePath || !(await isGitRepository(task.specWorktreePath))) {
       return 'proceed';
     }
@@ -2134,7 +2134,7 @@ export class GateWorkflowEngine {
       try {
         result = await this.merger.mergeAcceptedTask({
           project,
-          task: this.store.readChangeState(project.id, slug),
+          task: this.store.readWorkflowState(project.id, slug),
           maintainerId,
           reconcileCode: (context) => this.reconcileWithCoderAndReviewer(project.id, slug, context),
           cleanupWorktreesOnMerge: true,
@@ -2167,7 +2167,7 @@ export class GateWorkflowEngine {
     context: CodeReconciliationContext,
   ): Promise<CodeReconciliationResult> {
     const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readChangeState(projectId, slug);
+    const task = this.store.readWorkflowState(projectId, slug);
     await this.updateProgressCard(projectId, slug, {
       stage: 'merging',
       currentAction: `Reconciling with advanced ${context.baseBranch} via Coder + fresh Reviewer`,
@@ -2255,7 +2255,7 @@ export class GateWorkflowEngine {
       this.recordFailure(projectId, slug, 'cloud-docs-archive', error);
     }
 
-    const mergedTask = this.store.updateChangeState(projectId, slug, (current) => ({
+    const mergedTask = this.store.updateWorkflowState(projectId, slug, (current) => ({
       ...current,
       stage: 'merged',
       ...(result.specCommitSha ? { specCommitSha: result.specCommitSha } : {}),
@@ -2282,7 +2282,7 @@ export class GateWorkflowEngine {
 
   private async applySpecRevision(request: {
     project: ProjectConfig;
-    task: ChangeState;
+    task: WorkflowState;
     reason: SpecRevisionReason;
     operatorId: string;
     specWorktreePath: string;
@@ -2354,7 +2354,7 @@ export class GateWorkflowEngine {
     }
     const touchedPaths = [...touchedSet].sort();
     if (request.reason === 'gate2_request_changes' && postRevisionHead) {
-      this.store.updateChangeState(request.project.id, request.task.slug, (current) => ({
+      this.store.updateWorkflowState(request.project.id, request.task.slug, (current) => ({
         ...current,
         latestApprovedSpecCommitSha: postRevisionHead,
         updatedAt: this.nowFn().toISOString(),
@@ -2457,7 +2457,7 @@ export class GateWorkflowEngine {
       return false;
     }
     const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readChangeState(projectId, slug);
+    const task = this.store.readWorkflowState(projectId, slug);
     if (task.stage !== 'blocked') {
       return false;
     }
@@ -2486,7 +2486,7 @@ export class GateWorkflowEngine {
     }
   }
 
-  private assertRequesterOrMaintainer(project: ProjectConfig, task: ChangeState, operatorId: string): void {
+  private assertRequesterOrMaintainer(project: ProjectConfig, task: WorkflowState, operatorId: string): void {
     const trimmed = operatorId.trim();
     const isRequester = trimmed.length > 0 && task.requesterId === trimmed;
     const allowed = isRequester || isVerifiedMaintainer(project, trimmed);
@@ -2505,7 +2505,7 @@ export class GateWorkflowEngine {
 
   private async abandonTaskInternal(projectId: string, slug: string, operatorId: string): Promise<void> {
     const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readChangeState(projectId, slug);
+    const task = this.store.readWorkflowState(projectId, slug);
     this.assertRequesterOrMaintainer(project, task, operatorId);
     if (TERMINAL_STAGES.has(task.stage) || task.stage === 'merging') {
       throw new WorkflowError('INVALID_STAGE', `Task "${slug}" cannot be abandoned from "${task.stage}".`);
@@ -2523,7 +2523,7 @@ export class GateWorkflowEngine {
     this.botVerificationRounds.delete(this.taskKey(projectId, slug));
     await this.worktreeManager.teardownTaskWorktrees({ project, slug, deleteBranches: true });
     this.dropApprovalSessions(projectId, slug);
-    this.store.updateChangeState(projectId, slug, (current) => ({
+    this.store.updateWorkflowState(projectId, slug, (current) => ({
       ...withoutCodeWorktree(current),
       stage: 'abandoned',
       updatedAt: this.nowFn().toISOString(),
@@ -2544,7 +2544,7 @@ export class GateWorkflowEngine {
     guidanceText?: string,
   ): Promise<void> {
     const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readChangeState(projectId, slug);
+    const task = this.store.readWorkflowState(projectId, slug);
     const cleanGuidance = guidanceText?.trim();
     if (cleanGuidance) {
       this.assertRequesterOrMaintainer(project, task, operatorId);
@@ -2555,7 +2555,7 @@ export class GateWorkflowEngine {
       throw new WorkflowError('INVALID_STAGE', `Task "${slug}" is not blocked (stage "${task.stage}").`);
     }
     if (task.approvalState.gate2?.status === 'approved') {
-      this.store.updateChangeState(projectId, slug, (current) => ({
+      this.store.updateWorkflowState(projectId, slug, (current) => ({
         ...current,
         stage: 'merging',
         updatedAt: this.nowFn().toISOString(),
@@ -2586,7 +2586,7 @@ export class GateWorkflowEngine {
         );
         latestSpecSha = (await getRefSha(task.specWorktreePath, 'HEAD')) ?? undefined;
       }
-      this.store.updateChangeState(projectId, slug, (current) => ({
+      this.store.updateWorkflowState(projectId, slug, (current) => ({
         ...current,
         stage: 'coding',
         ...(latestSpecSha ? { latestApprovedSpecCommitSha: latestSpecSha } : {}),
@@ -2601,7 +2601,7 @@ export class GateWorkflowEngine {
       });
       await this.syncTaskOutbound(projectId, slug);
       if (this.options.orchestrateLifecycleViaBot) {
-        const updatedTask = this.store.readChangeState(projectId, slug);
+        const updatedTask = this.store.readWorkflowState(projectId, slug);
         await this.wakeOrchestratorForSpecApply(project, updatedTask, operatorId, {
           ...(cleanGuidance ? { retryGuidance: cleanGuidance } : {}),
         });
@@ -2612,7 +2612,7 @@ export class GateWorkflowEngine {
       });
       return;
     }
-    this.store.updateChangeState(projectId, slug, (current) => ({
+    this.store.updateWorkflowState(projectId, slug, (current) => ({
       ...current,
       stage: project.initialized ? 'intake' : 'initializing',
       updatedAt: this.nowFn().toISOString(),
@@ -2630,7 +2630,7 @@ export class GateWorkflowEngine {
     if (!isVerifiedMaintainer(project, request.operatorId)) {
       return { ok: false, reason: `Operator "${request.operatorId}" is not a verified Maintainer.` };
     }
-    const task = this.store.getChangeState(request.projectId, request.taskSlug);
+    const task = this.store.getWorkflowState(request.projectId, request.taskSlug);
     if (!task) {
       return { ok: false, reason: `Task "${request.taskSlug}" was not found.` };
     }
@@ -2657,7 +2657,7 @@ export class GateWorkflowEngine {
           reason: `Paired revert aborted safely (${result.conflictRepo ?? 'unknown'} conflict): ${result.conflictDetails ?? 'subsequent commits conflict'}`,
         };
       }
-      this.store.updateChangeState(request.projectId, request.taskSlug, (current) => ({
+      this.store.updateWorkflowState(request.projectId, request.taskSlug, (current) => ({
         ...current,
         stage: 'reverted',
         ...(result.specRevertCommitSha ? { revertSpecCommitSha: result.specRevertCommitSha } : {}),
@@ -2695,7 +2695,7 @@ export class GateWorkflowEngine {
     if (existing) {
       return existing;
     }
-    const task = this.store.readChangeState(projectId, slug);
+    const task = this.store.readWorkflowState(projectId, slug);
     const anchor = this.threadAnchors.get(key) ?? task.progressCardMessageId;
     if (!anchor) {
       this.logger.warn('No thread anchor registered for progress card', { projectId, slug });
@@ -2733,7 +2733,7 @@ export class GateWorkflowEngine {
     this.progressCards.set(key, controller);
     const started = await controller.ensureStarted();
     if (started.messageId && !task.progressCardMessageId) {
-      this.store.updateChangeState(projectId, slug, (current) => ({
+      this.store.updateWorkflowState(projectId, slug, (current) => ({
         ...current,
         progressCardMessageId: started.messageId,
       }));
@@ -2761,7 +2761,7 @@ export class GateWorkflowEngine {
   private async replyToThread(projectId: string, slug: string, text: string): Promise<void> {
     const key = this.taskKey(projectId, slug);
     const anchor =
-      this.threadAnchors.get(key) ?? this.store.readChangeState(projectId, slug).progressCardMessageId;
+      this.threadAnchors.get(key) ?? this.store.readWorkflowState(projectId, slug).progressCardMessageId;
     if (!anchor) {
       return;
     }
@@ -2778,7 +2778,7 @@ export class GateWorkflowEngine {
 
   private async markTaskBlocked(projectId: string, slug: string, summary: string): Promise<void> {
     try {
-      this.store.updateChangeState(projectId, slug, (current) =>
+      this.store.updateWorkflowState(projectId, slug, (current) =>
         TERMINAL_STAGES.has(current.stage)
           ? current
           : { ...current, stage: 'blocked', updatedAt: this.nowFn().toISOString() },
@@ -2829,14 +2829,14 @@ export class GateWorkflowEngine {
     }
   }
 
-  private requireSpecWorktree(task: ChangeState): string {
+  private requireSpecWorktree(task: WorkflowState): string {
     if (!task.specWorktreePath) {
       throw new WorkflowError('MISSING_WORKTREE', `Task "${task.slug}" has no Spec worktree.`);
     }
     return task.specWorktreePath;
   }
 
-  private requireCodeWorktree(task: ChangeState): string {
+  private requireCodeWorktree(task: WorkflowState): string {
     if (!task.codeWorktreePath) {
       throw new WorkflowError('MISSING_WORKTREE', `Task "${task.slug}" has no Code worktree.`);
     }

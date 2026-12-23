@@ -300,6 +300,7 @@ export function buildStreamingReplyCard(state: StreamingReplyCardState): CardKit
 export interface StreamingReplySessionStartParams {
   replyToMessageId?: string;
   chatId?: string;
+  receiveOpenId?: string;
   initialStatus?: string;
   foldOptions?: ConclusionFoldOptions;
 }
@@ -400,6 +401,24 @@ export class StreamingReplyCardSession {
       }
       this.messageId = replyRes.data?.message_id ?? null;
       this.threadId = replyRes.data?.thread_id ?? null;
+    } else if (params.receiveOpenId) {
+      const sendRes = (await this.client.im.message.create({
+        params: { receive_id_type: "open_id" },
+        data: {
+          receive_id: params.receiveOpenId,
+          msg_type: "interactive",
+          content: cardMsgContent,
+        },
+      })) as {
+        code?: number;
+        msg?: string;
+        data?: { message_id?: string; thread_id?: string };
+      };
+      if (sendRes.code !== undefined && sendRes.code !== 0) {
+        throw new Error(`Send streaming DM card failed: ${sendRes.msg ?? String(sendRes.code)}`);
+      }
+      this.messageId = sendRes.data?.message_id ?? null;
+      this.threadId = sendRes.data?.thread_id ?? null;
     } else if (params.chatId) {
       const sendRes = (await this.client.im.message.create({
         params: { receive_id_type: "chat_id" },

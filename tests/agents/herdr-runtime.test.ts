@@ -198,7 +198,7 @@ process.on("SIGTERM", () => {
       ...approvedTask,
       codeWorktreePath: codeWt.worktreePath,
     };
-    store.writeChangeState({
+    store.writeWorkflowState({
       slug: 'feat-herdr',
       projectId: 'proj-herdr',
       title: 'Herdr feature',
@@ -325,7 +325,7 @@ process.on("SIGTERM", () => {
     await expect(fs.lstat(controller.shortRuntimeDir)).rejects.toThrow();
 
     // Tier-3 state ledger on host remains completely intact and untampered.
-    expect(store.readChangeState('proj-herdr', 'feat-herdr').stage).toBe('coding');
+    expect(store.readWorkflowState('proj-herdr', 'feat-herdr').stage).toBe('coding');
   }, 30_000);
 
   it('enforces kernel-level read_only bwrap ceiling (--ro-bind on Spec & Code trees, writable /tmp only)', async () => {

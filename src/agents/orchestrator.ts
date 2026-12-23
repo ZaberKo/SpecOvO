@@ -57,7 +57,7 @@ import {
   type ResolvedEffectiveConfig,
   type ResolvedWorkflowRoleConfig,
   type RuntimeDevelopmentOverrides,
-  type ChangeState,
+  type WorkflowState,
   type WorkflowCompactionSettings,
 } from '../storage/index.js';
 import {
@@ -696,7 +696,7 @@ export interface ThreadOrchestratorManagerOptions {
   readonly taskDevelopmentOverrides?: (
     projectId: string,
     changeSlug: string,
-  ) => Pick<ChangeState, 'coder' | 'reviewer'> | undefined;
+  ) => Pick<WorkflowState, 'coder' | 'reviewer'> | undefined;
   readonly globalAdmins?: readonly string[] | (() => readonly string[]);
   readonly bashExecutor: SandboxedBashExecutor;
   readonly worktreePort: WorktreeLifecyclePort;
@@ -767,7 +767,7 @@ function hasNonEmptyDevelopmentRoleOverride(
 /**
  * Manages 1:1 persistent per-thread `@earendil-works/pi-durable` `Orchestrator`
  * sessions stored under `<SPECOVO_HOME>/projects/<id>/durable/`, installing
- * 14-skill scoped `createPiSkillsExtension` (`<available_skills>`) and exposing strictly
+ * 15-skill scoped `createPiSkillsExtension` (`<available_skills>`) and exposing strictly
  * 3 custom inter-agent primitives (`spawn_subagent`, `reply_subagent`, `steer_subagent`)
  * alongside built-in `read`, `write`, `edit`, and `bwrap`-wrapped `bash`.
  */
@@ -796,8 +796,8 @@ export class ThreadOrchestratorManager {
   }
 
   /**
-   * Promotes an active pre-change bound-group thread session into a tracked Spec-as-Source
-   * change in-place (invoked immediately when `specovo-bot workflow start <slug>` succeeds).
+   * Promotes an active pre-workflow bound-group thread session into a tracked workflow
+   * in-place (invoked immediately when `specovo-bot start <workflow-slug>` succeeds).
    */
   public promoteThreadToChange(
     projectId: string,
@@ -911,7 +911,7 @@ export class ThreadOrchestratorManager {
   private readTaskDevelopmentOverrides(
     projectId: string,
     changeSlug?: string,
-  ): Pick<ChangeState, 'coder' | 'reviewer'> | undefined {
+  ): Pick<WorkflowState, 'coder' | 'reviewer'> | undefined {
     if (!changeSlug) {
       return undefined;
     }
@@ -928,7 +928,7 @@ export class ThreadOrchestratorManager {
       );
       if (fsSync.existsSync(statePath)) {
         const store = new SpecovoStore({ homeDir: this.options.specovoHome });
-        const task = store.readChangeState(projectId, changeSlug);
+        const task = store.readWorkflowState(projectId, changeSlug);
         return {
           ...(task.coder ? { coder: task.coder } : {}),
           ...(task.reviewer ? { reviewer: task.reviewer } : {}),
@@ -1028,7 +1028,7 @@ export class ThreadOrchestratorManager {
         );
         if (fsSync.existsSync(statePath)) {
           const store = new SpecovoStore({ homeDir: this.options.specovoHome });
-          store.updateChangeState(input.projectId, input.changeSlug, (current) => ({
+          store.updateWorkflowState(input.projectId, input.changeSlug, (current) => ({
             ...current,
             ...(merged?.coder ? { coder: { ...(current.coder ?? {}), ...merged.coder } } : {}),
             ...(merged?.reviewer

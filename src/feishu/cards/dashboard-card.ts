@@ -4,8 +4,8 @@ import { sanitizeFeishuErrorMessage } from "../safe-error.js";
 import type {
   DevelopmentRoleConfig,
   ProjectConfig,
-  ChangeStage,
-  ChangeState,
+  WorkflowStage,
+  WorkflowState,
 } from "../../storage/schemas.js";
 import type { SpecovoStore } from "../../storage/store.js";
 import {
@@ -46,13 +46,13 @@ export interface DashboardPendingConfirm {
 
 export const DASHBOARD_PAGE_SIZE = 5;
 
-const TERMINAL_STAGES: ReadonlySet<ChangeStage> = new Set([
+const TERMINAL_STAGES: ReadonlySet<WorkflowStage> = new Set([
   "merged",
   "abandoned",
   "reverted",
 ]);
 
-const APPROVAL_STAGES: ReadonlySet<ChangeStage> = new Set([
+const APPROVAL_STAGES: ReadonlySet<WorkflowStage> = new Set([
   "plan_review",
   "outcome_review",
 ]);
@@ -61,7 +61,7 @@ function isDashboardTab(value: unknown): value is DashboardTab {
   return value === "active" || value === "approval" || value === "history";
 }
 
-function stageLabel(stage: ChangeStage): string {
+function stageLabel(stage: WorkflowStage): string {
   switch (stage) {
     case "initializing":
       return "Initializing";
@@ -88,7 +88,7 @@ function stageLabel(stage: ChangeStage): string {
   }
 }
 
-function riskIcon(riskTier: ChangeState["riskTier"]): string {
+function riskIcon(riskTier: WorkflowState["riskTier"]): string {
   switch (riskTier) {
     case "green":
       return "🟢";
@@ -133,7 +133,7 @@ function formatRoleOverrideTag(
   return `${roleName}=${parts.join("/")}`;
 }
 
-function resolveReviewDocUrl(task: ChangeState, webOrigin: string): string | undefined {
+function resolveReviewDocUrl(task: WorkflowState, webOrigin: string): string | undefined {
   const token =
     (task.stage === "outcome_review" ? task.gate2DocToken : undefined) ??
     (task.stage === "plan_review" ? task.gate1DocToken : undefined) ??
@@ -147,9 +147,9 @@ function resolveReviewDocUrl(task: ChangeState, webOrigin: string): string | und
 }
 
 export function filterChangesByDashboardTab(
-  tasks: readonly ChangeState[],
+  tasks: readonly WorkflowState[],
   tab: DashboardTab,
-): ChangeState[] {
+): WorkflowState[] {
   const sorted = [...tasks].sort((a, b) =>
     b.updatedAt.localeCompare(a.updatedAt) || a.slug.localeCompare(b.slug),
   );
@@ -164,7 +164,7 @@ export function filterChangesByDashboardTab(
 
 export interface BuildProjectDashboardCardParams {
   readonly project: ProjectConfig;
-  readonly tasks: readonly ChangeState[];
+  readonly tasks: readonly WorkflowState[];
   readonly tab: DashboardTab;
   readonly page: number;
   readonly webOrigin: string;
@@ -347,11 +347,11 @@ export function buildProjectDashboardCard(
   if (pageItems.length === 0) {
     const emptyCopy =
       tab === "approval"
-        ? "All clear — no changes are awaiting Gate-1 or Gate-2 approval."
+        ? "All clear — no workflows are awaiting Gate-1 or Gate-2 approval."
         : tab === "history"
-          ? "No merged, abandoned, or reverted changes yet."
+          ? "No merged, abandoned, or reverted workflows yet."
           : project.initialized
-            ? `No active changes right now. Mention \`${escapeCardMarkdownText(botMention)}\` in this group to propose a feature or report a bug.`
+            ? `No active workflows right now. Mention \`${escapeCardMarkdownText(botMention)}\` in this group to propose a feature or report a bug.`
             : `Project awaits baseline Spec initialization. A **Project Maintainer** can mention \`${escapeCardMarkdownText(botMention)}\` to start onboarding.`;
     elements.push({
       tag: "markdown",
@@ -768,7 +768,7 @@ export class ProjectDashboardController {
     },
   ): CardKitV2Card {
     const project = this.store.readProjectConfig(projectId);
-    const tasks = this.store.listChanges(projectId);
+    const tasks = this.store.listWorkflows(projectId);
     const webOrigin = this.resolveWebOrigin();
     const botName = this.getBotName?.();
     return buildProjectDashboardCard({
@@ -856,7 +856,7 @@ export class ProjectDashboardController {
   }
 
   /**
-   * Posts a fresh on-demand interactive Project Changes Dashboard Card (`@<bot-name> board`).
+   * Posts a fresh on-demand interactive Project Dashboard Card to the bound project group.
    */
   public async sendDashboardCardToGroup(
     projectId: string,
@@ -869,6 +869,19 @@ export class ProjectDashboardController {
       return this.createAndReplyCard(client, replyToMessageId.trim(), card);
     }
     return this.createAndSendCard(client, project.chatId, card);
+  }
+
+  /**
+   * Sends a fresh interactive Project Dashboard Card in a DM to `recipientOpenId`.
+   */
+  public async sendDashboardCardDm(
+    projectId: string,
+    recipientOpenId: string,
+  ): Promise<{ cardId: string; messageId: string }> {
+    const cleanId = recipientOpenId.trim();
+    const card = this.buildCard(projectId, { tab: "active", page: 1 });
+    const client = this.getClient(projectId);
+    return this.createAndSendDmCard(client, cleanId, card);
   }
 
   /**
@@ -995,10 +1008,10 @@ export class ProjectDashboardController {
 
     // 4. Requester or Maintainer `[ Abandon ]` (2-step in-card confirmation)
     if (action === DASHBOARD_CARD_ACTIONS.BEGIN_ABANDON) {
-      const task = this.store.getChangeState(projectId, taskSlug);
+      const task = this.store.getWorkflowState(projectId, taskSlug);
       if (!task) {
         return {
-          toast: { type: "error", content: `Task "${taskSlug}" was not found.` },
+          toast: { type: "error", content: `Workflow "${taskSlug}" was not found.` },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
       }
@@ -1006,7 +1019,7 @@ export class ProjectDashboardController {
         return {
           toast: {
             type: "error",
-            content: "Permission denied: Only the requester or a Project Maintainer may abandon this change.",
+            content: "Permission denied: Only the requester or a Project Maintainer may abandon this workflow.",
           },
         };
       }
@@ -1014,7 +1027,7 @@ export class ProjectDashboardController {
         return {
           toast: {
             type: "warning",
-            content: `Change "${taskSlug}" is already ${stageLabel(task.stage)} and cannot be abandoned.`,
+            content: `Workflow "${taskSlug}" is already ${stageLabel(task.stage)} and cannot be abandoned.`,
           },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
@@ -1032,10 +1045,10 @@ export class ProjectDashboardController {
     }
 
     if (action === DASHBOARD_CARD_ACTIONS.CONFIRM_ABANDON) {
-      const task = this.store.getChangeState(projectId, taskSlug);
+      const task = this.store.getWorkflowState(projectId, taskSlug);
       if (!task) {
         return {
-          toast: { type: "error", content: `Task "${taskSlug}" was not found.` },
+          toast: { type: "error", content: `Workflow "${taskSlug}" was not found.` },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
       }
@@ -1043,7 +1056,7 @@ export class ProjectDashboardController {
         return {
           toast: {
             type: "error",
-            content: "Permission denied: Only the requester or a Project Maintainer may abandon this change.",
+            content: "Permission denied: Only the requester or a Project Maintainer may abandon this workflow.",
           },
         };
       }
@@ -1055,7 +1068,7 @@ export class ProjectDashboardController {
       try {
         await this.onAbandonTask(projectId, taskSlug, operatorId);
         return {
-          toast: { type: "success", content: `Abandoned change "${taskSlug}".` },
+          toast: { type: "success", content: `Abandoned workflow "${taskSlug}".` },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
       } catch (error) {
@@ -1079,7 +1092,7 @@ export class ProjectDashboardController {
           },
         };
       }
-      const task = this.store.getChangeState(projectId, taskSlug);
+      const task = this.store.getWorkflowState(projectId, taskSlug);
       if (!task || task.stage !== "merged" || !task.specCommitSha) {
         return {
           toast: {
@@ -1110,7 +1123,7 @@ export class ProjectDashboardController {
           },
         };
       }
-      const task = this.store.getChangeState(projectId, taskSlug);
+      const task = this.store.getWorkflowState(projectId, taskSlug);
       if (!task || task.stage !== "merged" || !task.specCommitSha) {
         return {
           toast: {
@@ -1176,7 +1189,9 @@ export class ProjectDashboardController {
     }
     if (!project.initialized) {
       try {
-        return this.store.readFeishuConfig().globalAdmins.includes(operatorId);
+        return this.store
+          .readFeishuConfig()
+          .globalAdmins.some((id) => id.trim() === operatorId);
       } catch {
         return false;
       }
@@ -1186,7 +1201,7 @@ export class ProjectDashboardController {
 
   private isRequesterOrMaintainer(
     project: ProjectConfig,
-    task: ChangeState,
+    task: WorkflowState,
     operatorId: string,
   ): boolean {
     if (!operatorId) {
@@ -1229,6 +1244,49 @@ export class ProjectDashboardController {
     } catch {
       // Optional best-effort pin: group policy or app scopes may disallow pinning.
     }
+  }
+
+  private async createAndSendDmCard(
+    client: FeishuSdkClient,
+    openId: string,
+    card: CardKitV2Card,
+  ): Promise<{ cardId: string; messageId: string }> {
+    const createRes = await client.cardkit.v1.card.create({
+      data: {
+        type: "card_json",
+        data: JSON.stringify(card),
+      },
+    });
+    if (createRes.code !== undefined && createRes.code !== 0) {
+      throw new Error(
+        `Failed to create Project Dashboard card: ${createRes.msg ?? String(createRes.code)}`,
+      );
+    }
+    const cardId = createRes.data?.card_id;
+    if (!cardId) {
+      throw new Error("Feishu cardkit.v1.card.create returned no card_id");
+    }
+
+    const sendRes = (await client.im.message.create({
+      params: { receive_id_type: "open_id" },
+      data: {
+        receive_id: openId,
+        msg_type: "interactive",
+        content: JSON.stringify({
+          type: "card",
+          data: { card_id: cardId },
+        }),
+      },
+    })) as { code?: number; msg?: string; data?: { message_id?: string } };
+    if (sendRes.code !== undefined && sendRes.code !== 0) {
+      throw new Error(
+        `Failed to send Project Dashboard card in DM: ${sendRes.msg ?? String(sendRes.code)}`,
+      );
+    }
+    return {
+      cardId,
+      messageId: sendRes.data?.message_id ?? "",
+    };
   }
 
   private async createAndSendCard(

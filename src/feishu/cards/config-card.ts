@@ -1237,8 +1237,8 @@ function parseSubmittedDevelopmentRole(params: {
 }
 
 /**
- * Stateful Feishu CardKit 2.0 controller for both **Global Config Card** (DM `/config`)
- * and **Project Config Card** (group `@<bot-name> config` or Dashboard `[ Project Config ]`),
+ * Stateful Feishu CardKit 2.0 controller for both **Global Config Card** (Bot DM)
+ * and **Project Config Card** (bound group, DM with `--project`, or Dashboard `[ Project Config ]`),
  * loading all 4 roles inside one single form with one primary `[ Save ]` submit button,
  * `auth.json`-filtered searchable `provider/model` workflow dropdowns, bordered utility buttons,
  * deterministic `operator.open_id` RBAC, TypeBox `ConfigSchema` validation, and atomic `.jsonc`
@@ -1320,6 +1320,19 @@ export class ConfigPanelController {
     const client = this.getClient();
     const sent = await this.createAndSendCard(client, "open_id", cleanId, card);
     return { ok: true, ...sent };
+  }
+
+  /**
+   * Sends the interactive Project Config Card in a DM to `recipientOpenId`.
+   */
+  public async sendProjectConfigCardDm(
+    projectId: string,
+    recipientOpenId: string,
+  ): Promise<{ cardId: string; messageId: string }> {
+    const cleanId = recipientOpenId.trim();
+    const card = this.buildProjectConfigCard(projectId);
+    const client = this.getClient(projectId);
+    return this.createAndSendCard(client, "open_id", cleanId, card);
   }
 
   /**
