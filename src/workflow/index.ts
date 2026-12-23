@@ -6,7 +6,6 @@ export * from './worktree-port.js';
 export * from './revision-author.js';
 export * from './review-inputs.js';
 export * from './gate-workflow.js';
-export * from './onboarding-workflow.js';
 export * from './bot-control.js';
 export * from './feishu-assistant.js';
 export * from './runtime.js';

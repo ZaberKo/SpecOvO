@@ -46,8 +46,7 @@ export interface ActiveTaskStatus {
   readonly reviewer?: string;
   readonly coderSource?: 'task' | 'project' | 'global';
   readonly reviewerSource?: 'task' | 'project' | 'global';
-  readonly specWorktree?: WorktreeStatus;
-  readonly codeWorktree?: WorktreeStatus;
+  readonly worktree?: WorktreeStatus;
   readonly progressCardMessageId?: string;
   readonly updatedAt: string;
 }
@@ -160,6 +159,8 @@ function collectTaskFiles(store: SpecovoStore, projectId: string): string[] {
 }
 
 function buildActiveTask(
+  store: SpecovoStore,
+  projectId: string,
   globalConfig: Config | undefined,
   projectOverrideConfig: Config | undefined,
   task: WorkflowState,
@@ -197,6 +198,8 @@ function buildActiveTask(
     }
   }
 
+  const worktreePath = store.paths.worktreeDir(projectId, task.slug);
+
   return {
     slug: task.slug,
     ...(task.title !== undefined ? { title: task.title } : {}),
@@ -207,8 +210,7 @@ function buildActiveTask(
     ...(reviewerSummary !== undefined ? { reviewer: reviewerSummary } : {}),
     ...(coderSource !== undefined ? { coderSource } : {}),
     ...(reviewerSource !== undefined ? { reviewerSource } : {}),
-    ...(task.specWorktreePath !== undefined ? { specWorktree: worktreeStatus(task.specWorktreePath)! } : {}),
-    ...(task.codeWorktreePath !== undefined ? { codeWorktree: worktreeStatus(task.codeWorktreePath)! } : {}),
+    worktree: worktreeStatus(worktreePath)!,
     ...(task.progressCardMessageId !== undefined
       ? { progressCardMessageId: task.progressCardMessageId }
       : {}),
@@ -277,7 +279,7 @@ function collectProjectStatus(
       totalTasks += 1;
       taskCounts[task.stage] = (taskCounts[task.stage] ?? 0) + 1;
       if (isActiveChangeStage(task.stage)) {
-        activeTasks.push(buildActiveTask(globalConfig, projectOverrideConfig, task));
+        activeTasks.push(buildActiveTask(store, projectId, globalConfig, projectOverrideConfig, task));
       }
     } catch (error) {
       invalidTasks.push({ file: fileName, error: describeError(error) });

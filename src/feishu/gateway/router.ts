@@ -43,8 +43,10 @@ export function buildUnboundRepoPathPrompt(botName?: string): string {
 
 export const DEFAULT_PRE_INIT_BLOCK_REPLY = buildPreInitBlockReply();
 
-export const DEFAULT_UNBOUND_NON_ADMIN_REPLY =
-  "This Feishu group is not bound to a SpecOvO project yet. Binding a new repository requires a Global Admin.";
+export const DEFAULT_UNBOUND_NON_MAINTAINER_REPLY =
+  "Initializing a new SpecOvO project group requires a Feishu Group Owner or Group Admin.";
+
+export const DEFAULT_UNBOUND_NON_ADMIN_REPLY = DEFAULT_UNBOUND_NON_MAINTAINER_REPLY;
 
 export const DEFAULT_UNBOUND_REPO_PATH_PROMPT = buildUnboundRepoPathPrompt();
 
@@ -596,8 +598,10 @@ export class FeishuThreadRouter {
 
     const replyTargetId = rawRootId ?? messageId;
 
-    // Strict fail-closed Global Admin check BEFORE exposing binding conversation or touching disk.
-    if (!isGlobalAdmin(feishuConfig, senderId)) {
+    // Strict fail-closed live Group Maintainer check (Owner / Group Admin via `im.v1.chat.get`)
+    // BEFORE exposing initialization conversation or touching disk.
+    const isMaintainer = await this.roleSync.isChatMaintainerLive(chatId, senderId);
+    if (!isMaintainer) {
       const replyRes = await this.sendThreadTextReply(
         undefined,
         replyTargetId,
@@ -738,37 +742,14 @@ export class FeishuThreadRouter {
     }
 
     // 2. Verify sender's live group role (`Maintainer` vs `Member`).
-    //    While `project.initialized === false`, also treat `feishuConfig.globalAdmins` as `Maintainer`
-    //    so a Global Admin who just registered the group can immediately drive onboarding.
-    let senderRole: ProjectRole | null = await this.roleSync.resolveUserRole(projectId, senderId);
-    if (!project.initialized && feishuConfig && isGlobalAdmin(feishuConfig, senderId)) {
-      senderRole = "Maintainer";
-    }
+    //    All bound-group members (`Maintainer` and `Member`) are trusted developers with equal
+    //    `@<actual-bot-name>` sub-thread access (zero `initialized: false` lockout).
+    const senderRole: ProjectRole | null = await this.roleSync.resolveUserRole(projectId, senderId);
     if (!senderRole) {
       return { kind: "ignored_non_member", messageId, senderId };
     }
 
-    // 3. Pre-initialization gate (`initialized === false`): restrict `@Bot` and init threads to `Maintainer`s.
-    if (!project.initialized && senderRole !== "Maintainer") {
-      if (parsed.isBotMention) {
-        const replyTargetId = rawRootId ?? messageId;
-        const botName = await this.getBotName?.();
-        const replyRes = await this.sendThreadTextReply(
-          projectId,
-          replyTargetId,
-          this.preInitBlockMessage ?? buildPreInitBlockReply(botName),
-        );
-        return {
-          kind: "blocked_pre_init_member",
-          messageId,
-          threadId: replyRes?.threadId ?? rawThreadId ?? replyTargetId,
-          ...(replyRes?.replyMessageId ? { replyMessageId: replyRes.replyMessageId } : {}),
-        };
-      }
-      return { kind: "logged_main_group_chatter", messageId };
-    }
-
-    // 4. Establish or reuse canonical sub-thread (`thread_id`) and link any Feishu `thread_id`/`root_id` aliases.
+    // 3. Establish or reuse canonical sub-thread (`thread_id`) and link any Feishu `thread_id`/`root_id` aliases.
     let canonicalThreadId: string;
     let rootMessageId: string;
 
@@ -800,7 +781,7 @@ export class FeishuThreadRouter {
       ...(senderName ? { senderName } : {}),
       senderRole,
       isBotMention: parsed.isBotMention,
-      isInitialization: !project.initialized,
+      isInitialization: false,
       isNewThread: !existingCanonicalThreadId,
       text: parsed.cleanText,
       rawText: parsed.rawText,
@@ -813,10 +794,11 @@ export class FeishuThreadRouter {
 
   /**
    * Deterministically binds an unbound Feishu group to a zero-path managed project
-   * repository (`<reposDir>/<projectId>`), re-verifying `globalAdmins` authority,
-   * rejecting host filesystem paths, initializing/cloning Git, persisting `project.jsonc`,
-   * syncing roles, pinning the initial Project Changes Dashboard Card, and handing off to
-   * Day-0 project onboarding.
+   * repository (`<reposDir>/<projectId>`), re-verifying live Group `Maintainer`
+   * authority (`im.v1.chat.get` `owner_id` / `chat_managers`), rejecting host filesystem
+   * paths, initializing/cloning Git, persisting `project.jsonc` (`initialized: true`),
+   * syncing roles, pinning the Linear-grade Dashboard Card + top `chat_tab` Board Doc,
+   * and promoting the active thread into the bound project.
    */
   async bindUnboundGroupProject(
     input: BindUnboundGroupProjectInput,
@@ -824,11 +806,11 @@ export class FeishuThreadRouter {
     const feishuConfig = this.store.readFeishuConfig
       ? await this.store.readFeishuConfig()
       : undefined;
-    if (!feishuConfig || !isGlobalAdmin(feishuConfig, input.senderId)) {
+    const isMaintainer = await this.roleSync.isChatMaintainerLive(input.chatId, input.senderId);
+    if (!feishuConfig || !isMaintainer) {
       return {
         ok: false,
-        reason:
-          "Permission denied: Only Global Admins may bind a new project repository.",
+        reason: `Permission denied: ${DEFAULT_UNBOUND_NON_MAINTAINER_REPLY}`,
       };
     }
 
@@ -1019,7 +1001,7 @@ export class FeishuThreadRouter {
       chatId: input.chatId,
       maintainers: [input.senderId],
       members: [],
-      initialized: false,
+      initialized: true,
     };
 
     const createdProject = await this.store.writeProjectConfig(initialBinding);
@@ -1067,7 +1049,7 @@ export class FeishuThreadRouter {
       ...(senderName ? { senderName } : {}),
       senderRole: "Maintainer",
       isBotMention: true,
-      isInitialization: true,
+      isInitialization: false,
       isNewThread: false,
       text,
       rawText: input.rawText ?? text,

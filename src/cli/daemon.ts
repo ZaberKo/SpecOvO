@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { SingleWorktreeManager } from '../execution/worktree-manager.js';
 import {
   MultiProjectFeishuGateway,
   type MultiProjectFeishuGatewayOptions,
@@ -349,6 +350,7 @@ export class SpecovoDaemon {
       this.context = this.buildContext(this.gateway);
       this.handlers = await this.resolveHandlers(this.context);
 
+      await this.repairRegisteredProjectWorktrees();
       await this.recoverDurableSessions(this.context);
       this.seedActiveThreadsOnGateway(this.gateway);
       await this.startProjectGateways(this.gateway);
@@ -548,8 +550,8 @@ export class SpecovoDaemon {
       : '@<bot-name>';
     const successLines = [
       `✓ You are now a SpecOvO Global Admin (${dm.senderId}).`,
-      'You can chat with me naturally right here anytime (for example, ask to open Global Config or check your bound projects).',
-      `To connect a repository, add me to a Feishu group and mention ${botMention} in natural language with a project name or Git URL.`,
+      'You can chat with me naturally right here anytime (for example, ask to open Global Config or check all registered projects).',
+      `To initialize a project repository in a Feishu group, a Group Owner or Group Admin can add me to that group and mention ${botMention} with a project name or remote Git URL.`,
     ];
     await this.sendDirectTextReply(dm.senderId, successLines.join('\n'));
     if (this.handlers.onGlobalAdminClaimed && this.context) {
@@ -648,6 +650,25 @@ export class SpecovoDaemon {
     }
     sessions.sort((a, b) => `${a.projectId}/${a.threadId}`.localeCompare(`${b.projectId}/${b.threadId}`));
     return sessions;
+  }
+
+  private async repairRegisteredProjectWorktrees(): Promise<void> {
+    const worktreeManager = new SingleWorktreeManager({ store: this.store });
+    for (const projectId of this.store.listProjectIds()) {
+      try {
+        const project = this.store.readProjectConfig(projectId);
+        const result = await worktreeManager.repairProjectWorktrees(project);
+        if (result.repaired) {
+          this.logger.info(
+            `Repaired ${result.repairedWorktreePaths.length} Git worktree pointer(s) for project "${projectId}"`,
+          );
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Best-effort worktree repair skipped for project "${projectId}": ${describeError(error)}`,
+        );
+      }
+    }
   }
 
   private async recoverDurableSessions(ctx: DaemonContext): Promise<void> {

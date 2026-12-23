@@ -1,14 +1,13 @@
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { archiveConvergedRootGrillToChange } from '../agents/index.js';
 import { assertSafeIdentifier } from '../storage/index.js';
 import { runGit } from '../execution/index.js';
 import type { CanonicalSpecFileContent } from '../feishu/docs/index.js';
 import { WorkflowError } from './errors.js';
 
 /**
- * Snapshot of a change package (`changes/<slug>/`) read from a task's `Spec worktree`.
+ * Snapshot of a change package (`<worktree>/spec/changes/<slug>/`) read from a workflow worktree.
  */
 export interface ChangePackageSnapshot {
   readonly slug: string;
@@ -72,45 +71,61 @@ async function listMarkdownFilesRecursive(rootDir: string, relPrefix = ''): Prom
   return collected.sort();
 }
 
-function resolveSpecRootLayout(repoOrWorktreePath: string): {
+export function resolveSpecRootLayout(repoOrWorktreePath: string): {
   specRoot: string;
   gitPrefix: string;
 } {
   const resolved = path.resolve(repoOrWorktreePath);
-  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
-    if (fsSync.existsSync(path.join(resolved, marker))) {
-      return { specRoot: resolved, gitPrefix: '' };
-    }
-  }
   const nested = path.join(resolved, 'spec');
   for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
     if (fsSync.existsSync(path.join(nested, marker))) {
       return { specRoot: nested, gitPrefix: 'spec/' };
     }
   }
-  return { specRoot: resolved, gitPrefix: '' };
+  for (const marker of ['OVERVIEW.md', 'CONSTITUTION.md', 'specs', 'changes', 'grill.md']) {
+    if (fsSync.existsSync(path.join(resolved, marker))) {
+      return { specRoot: resolved, gitPrefix: '' };
+    }
+  }
+  return { specRoot: nested, gitPrefix: 'spec/' };
 }
 
-export function resolveChangeDir(specWorktreePath: string, slug: string): string {
+export function resolveChangeDir(worktreePath: string, slug: string): string {
   const safeSlug = assertSafeIdentifier(slug, 'slug');
-  const { specRoot } = resolveSpecRootLayout(specWorktreePath);
+  const { specRoot } = resolveSpecRootLayout(worktreePath);
   const changesRoot = path.join(specRoot, 'changes');
   return assertInside(changesRoot, path.join(changesRoot, safeSlug), 'changeDir');
 }
 
 /**
- * Reads the canonical change package from `<specWorktree>/changes/<slug>/`.
+ * Checks whether `<worktree>/spec/changes/<slug>/tasks.md` exists and is non-empty.
+ */
+export async function hasChangeTasksMarkdown(
+  worktreePath: string,
+  slug: string,
+): Promise<boolean> {
+  try {
+    const changeDir = resolveChangeDir(worktreePath, slug);
+    const content = await readOptional(path.join(changeDir, 'tasks.md'));
+    return content !== undefined && content.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reads the canonical change package from `<worktree>/spec/changes/<slug>/`.
  */
 export async function readChangePackage(
-  specWorktreePath: string,
+  worktreePath: string,
   slug: string,
 ): Promise<ChangePackageSnapshot> {
-  const changeDir = resolveChangeDir(specWorktreePath, slug);
+  const changeDir = resolveChangeDir(worktreePath, slug);
   const proposalMarkdown = await readOptional(path.join(changeDir, 'proposal.md'));
   if (proposalMarkdown === undefined || proposalMarkdown.trim().length === 0) {
     throw new WorkflowError(
       'INVALID_CHANGE_PACKAGE',
-      `Change package "${slug}" is missing a non-empty proposal.md in its Spec worktree.`,
+      `Change package "${slug}" is missing a non-empty proposal.md in its workflow worktree.`,
     );
   }
   const tasksMarkdown = await readOptional(path.join(changeDir, 'tasks.md'));
@@ -127,13 +142,13 @@ export async function readChangePackage(
     canonicalFiles.push({ relativePath: `specs/${relFile}`, content });
   }
 
-  const { specRoot } = resolveSpecRootLayout(specWorktreePath);
+  const { specRoot } = resolveSpecRootLayout(worktreePath);
   const baselineOverviewMarkdown = await readOptional(path.join(specRoot, 'OVERVIEW.md'));
   const baselineConstitutionMarkdown = await readOptional(path.join(specRoot, 'CONSTITUTION.md'));
 
   return {
     slug,
-    specWorktreePath: path.resolve(specWorktreePath),
+    specWorktreePath: path.resolve(worktreePath),
     changeDir,
     proposalMarkdown,
     ...(tasksMarkdown !== undefined ? { tasksMarkdown } : {}),
@@ -145,17 +160,17 @@ export async function readChangePackage(
 }
 
 /**
- * Lists paths (relative to `changes/<slug>/`) with uncommitted edits in the `Spec worktree`.
+ * Lists paths (relative to `changes/<slug>/`) with uncommitted edits in the workflow worktree.
  */
 export async function listUncommittedChangePaths(
-  specWorktreePath: string,
+  worktreePath: string,
   slug: string,
 ): Promise<string[]> {
-  resolveChangeDir(specWorktreePath, slug);
-  const { gitPrefix } = resolveSpecRootLayout(specWorktreePath);
+  resolveChangeDir(worktreePath, slug);
+  const { gitPrefix } = resolveSpecRootLayout(worktreePath);
   const changeRelDir = `${gitPrefix}changes/${slug}`;
   const prefix = `${changeRelDir}/`;
-  const status = await runGit(specWorktreePath, [
+  const status = await runGit(worktreePath, [
     'status',
     '--porcelain',
     '--untracked-files=all',
@@ -178,20 +193,19 @@ export async function listUncommittedChangePaths(
 }
 
 /**
- * Stages and commits pending edits under `changes/<slug>/` onto `specovo/spec/<slug>`.
+ * Stages and commits pending edits under `<worktree>/spec/changes/<slug>/` onto `specovo/<slug>`.
  * Returns the committed paths relative to the change root.
  */
 export async function commitChangePackage(
-  specWorktreePath: string,
+  worktreePath: string,
   slug: string,
   message: string,
 ): Promise<string[]> {
-  await archiveConvergedRootGrillToChange(specWorktreePath, slug);
-  const changed = await listUncommittedChangePaths(specWorktreePath, slug);
-  const { gitPrefix } = resolveSpecRootLayout(specWorktreePath);
+  const changed = await listUncommittedChangePaths(worktreePath, slug);
+  const { gitPrefix } = resolveSpecRootLayout(worktreePath);
   const grillRelPath = `${gitPrefix}grill.md`;
   const changeRelDir = `${gitPrefix}changes/${slug}`;
-  const grillStatus = await runGit(specWorktreePath, [
+  const grillStatus = await runGit(worktreePath, [
     'status',
     '--porcelain',
     '--',
@@ -204,24 +218,24 @@ export async function commitChangePackage(
   const pathsToStage = hasRootGrillChange
     ? ['add', '-A', '--', changeRelDir, grillRelPath]
     : ['add', '-A', '--', changeRelDir];
-  await runGit(specWorktreePath, pathsToStage);
-  const staged = await runGit(specWorktreePath, ['diff', '--cached', '--name-only']);
+  await runGit(worktreePath, pathsToStage);
+  const staged = await runGit(worktreePath, ['diff', '--cached', '--name-only']);
   if (staged.stdout.trim().length > 0) {
-    await runGit(specWorktreePath, ['commit', '-m', message]);
+    await runGit(worktreePath, ['commit', '-m', message]);
   }
   return changed;
 }
 
 /**
- * Lists living spec paths (relative to `Spec Repo` root) changed between two `Spec Repo` commits.
+ * Lists living spec paths (relative to `<repo>/spec/`) changed between two commits in the target repository.
  */
 export async function listChangedLivingSpecPaths(
-  specRepoPath: string,
+  repoPath: string,
   fromSha: string,
   toSha: string,
 ): Promise<string[]> {
-  const { specRoot, gitPrefix } = resolveSpecRootLayout(specRepoPath);
-  const diff = await runGit(specRepoPath, [
+  const { specRoot, gitPrefix } = resolveSpecRootLayout(repoPath);
+  const diff = await runGit(repoPath, [
     'diff',
     '--name-only',
     fromSha,

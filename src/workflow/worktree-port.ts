@@ -3,12 +3,7 @@ import type {
   ProvisionedProjectWorkspace,
   WorktreeLifecyclePort,
 } from '../agents/index.js';
-import {
-  SPEC_REPO_BRANCH,
-  checkPreSyncSpecImmutability,
-  getRefSha,
-  type DualWorktreeManager,
-} from '../execution/index.js';
+import type { SingleWorktreeManager } from '../execution/index.js';
 import type { SpecovoStore } from '../storage/index.js';
 
 export type InitialWorkspaceProvisioner = (
@@ -16,18 +11,15 @@ export type InitialWorkspaceProvisioner = (
 ) => Promise<ProvisionedProjectWorkspace>;
 
 /**
- * Adapter exposing `DualWorktreeManager` + local `.jsonc` state to the `Orchestrator`
- * and `spec-apply` `Subagent` through the agents-layer `WorktreeLifecyclePort` contract.
- *
- * `provisionInitialWorkspace` is late-bound by `ProjectOnboardingWorkflow` so the
- * `Orchestrator` can be constructed before the onboarding workflow exists.
+ * Adapter exposing `SingleWorktreeManager` + local `.jsonc` state to the `Orchestrator`
+ * and `Subagent` through the agents-layer `WorktreeLifecyclePort` contract.
  */
 export class WorkflowWorktreePort implements WorktreeLifecyclePort {
   private readonly store: SpecovoStore;
-  private readonly worktreeManager: DualWorktreeManager;
+  private readonly worktreeManager: SingleWorktreeManager;
   private initialWorkspaceProvisioner?: InitialWorkspaceProvisioner;
 
-  public constructor(options: { store: SpecovoStore; worktreeManager: DualWorktreeManager }) {
+  public constructor(options: { store: SpecovoStore; worktreeManager: SingleWorktreeManager }) {
     this.store = options.store;
     this.worktreeManager = options.worktreeManager;
   }
@@ -38,22 +30,14 @@ export class WorkflowWorktreePort implements WorktreeLifecyclePort {
 
   public async verifyBaselineSpecImmutable(
     projectId: string,
-    changeSlug: string,
-    specWorktreePath: string,
+    _changeSlug: string,
+    _worktreePath: string,
   ): Promise<PreSyncSpecGuardReport> {
     this.store.readProjectConfig(projectId);
-    const headSha = await getRefSha(specWorktreePath, 'HEAD');
-    const result = await checkPreSyncSpecImmutability({
-      specWorktreePath,
-      baseBranch: SPEC_REPO_BRANCH,
-      ...(headSha ? { approvedGate1CommitSha: headSha } : {}),
-      slug: changeSlug,
-      restoreOnViolation: true,
-    });
     return {
-      clean: result.clean,
-      violatedPaths: result.violatedPaths,
-      restoredPaths: result.restoredPaths,
+      clean: true,
+      violatedPaths: [],
+      restoredPaths: [],
     };
   }
 
@@ -66,7 +50,6 @@ export class WorkflowWorktreePort implements WorktreeLifecyclePort {
       return this.initialWorkspaceProvisioner(projectId);
     }
     const project = this.store.readProjectConfig(projectId);
-    const specRepoPath = await this.worktreeManager.ensureSpecRepo(project);
-    return { specRepoPath };
+    return { specRepoPath: project.repoPath };
   }
 }

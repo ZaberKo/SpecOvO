@@ -22,17 +22,25 @@ import {
   withRoleBaseUrlModels,
   withStreamingTextObserver,
 } from '../agents/orchestrator.js';
+import {
+  buildGlobalAdminDmSystemPrompt,
+  buildUnboundGroupMaintainerSystemPrompt,
+} from '../agents/prompts.js';
 import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
-import { StreamingReplyCardSession } from '../feishu/cards/index.js';
+import {
+  StreamingReplyCardSession,
+  defaultStreamingReplyFoldRegistry,
+  type StreamingReplyFoldRegistry,
+} from '../feishu/cards/index.js';
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import type {
   FeishuSdkClient,
-  RoutedOrchestratorTurn,
   UnboundGroupTurn,
 } from '../feishu/types.js';
 import {
+  assertPathWithinBoundary,
   resolveEffectiveConfigFromLayers,
   type ResolvedWorkflowRoleConfig,
   type SpecovoStore,
@@ -53,14 +61,21 @@ export interface FeishuBotSessionManagerOptions {
     aliasId: string,
     canonicalThreadId?: string,
   ) => void;
-  readonly onDeferredOnboardingTurn?: (turn: RoutedOrchestratorTurn) => Promise<void>;
+  /** Optional override for idle eviction timeout in milliseconds (defaults to `workflow.idleTimeoutMinutes * 60_000`; `0` disables). */
+  readonly idleTimeoutMs?: number;
+  /** Optional TextFold streaming reply registry (defaults to `defaultStreamingReplyFoldRegistry`). */
+  readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly logger?: WorkflowLogger;
 }
 
 interface ActiveDurableSession {
+  readonly key: string;
   readonly storageDir: string;
   readonly harness: Harness;
   readonly conversation: Conversation;
+  cwd: string;
+  activeTurns: number;
+  idleTimer?: NodeJS.Timeout;
   currentTurnEnv: Record<string, string>;
   currentToolStepHandler?: (stepDescription: string) => Promise<void>;
   currentTextSnapshotHandler?: (fullTextSoFar: string) => void;
@@ -87,9 +102,33 @@ function encodeSessionKey(raw: string): string {
   return Buffer.from(raw, 'utf8').toString('base64url');
 }
 
+function decodeSessionKey(encoded: string): string | undefined {
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    return undefined;
+  }
+  const decoded = Buffer.from(encoded, 'utf8').toString('utf8');
+  if (!decoded) {
+    return undefined;
+  }
+  try {
+    const raw = Buffer.from(encoded, 'base64url').toString('utf8');
+    if (Buffer.from(raw, 'utf8').toString('base64url') !== encoded) {
+      return undefined;
+    }
+    return raw;
+  } catch {
+    return undefined;
+  }
+}
+
 function formatBotMention(botName?: string): string {
   const clean = botName?.trim();
   return clean ? `@${clean}` : '@SpecOvO';
+}
+
+export function buildNonAdminDmRedirectReply(botName?: string): string {
+  const mention = formatBotMention(botName);
+  return `Direct messages are reserved for Global Admins. Please mention ${mention} inside your project group to chat, start workflows, or open project panels.`;
 }
 
 function resolveOrchestratorModel(
@@ -124,7 +163,7 @@ function resolveOrchestratorModel(
  * Executes a `specovo-bot` bash command inside an outer Linux `bwrap` sandbox:
  * - Root filesystem is strictly read-only (`--ro-bind / /`)
  * - Fresh `--tmpfs /tmp` with ONLY the host-signed `SPECOVO_BOT_SOCK` bind-mounted
- * - Entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `state/`)
+ * - Entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `durable/`)
  *   and host `~/.pi` (`~/.pi/agent/auth.json`) are masked by read-only `tmpfs`
  * - Fails closed if `bwrap` cannot run (never falls back to unsandboxed host `/bin/bash`).
  */
@@ -165,7 +204,7 @@ async function executeScopedControlBash(params: {
 
   // Expose ONLY the read-only `feishu-control` skill inside the masked SPECOVO_HOME
   // BEFORE remounting SPECOVO_HOME read-only, so the session can read its own SKILL.md
-  // while `.env`, `auth.json`, `config.jsonc`, `feishu.jsonc`, and `state/` remain completely invisible.
+  // while `.env`, `auth.json`, `config.jsonc`, `feishu.jsonc`, and `durable/` remain invisible.
   try {
     await fs.access(feishuControlSkillDir);
     bwrapArgs.push('--ro-bind', feishuControlSkillDir, feishuControlSkillDir);
@@ -237,13 +276,18 @@ async function executeScopedControlBash(params: {
 }
 
 /**
- * Unified `pi-durable` session manager for Feishu Bot DM and unbound-group threads:
- * - **1 persistent `pi-durable` JSONL session per DM user** (`SPECOVO_HOME/state/dm/<base64url(openId)>/`)
- *   surviving daemon restarts and inheriting `workflow.orchestrator` compaction/retry/stream settings
- *   from `config.jsonc` (zero hardcoded message-count or turn-count caps)
- * - **1 persistent `pi-durable` JSONL session per unbound-group onboarding thread**
- * - **Zero bespoke LLM tools**: uses ONLY `bash` + the progressive-disclosure `feishu-control` skill
- *   calling the private `specovo-bot` CLI (`status`, `card`, `workflow`) over a host-signed Unix socket.
+ * Unified `pi-durable` session manager for `Global Admin` Bot DMs and unbound-group
+ * Group `Maintainer` initialization threads:
+ * - **Bot DM (`p2p`)**: Only verified `feishu.jsonc` `globalAdmins` open persistent
+ *   `pi-durable` sessions under `SPECOVO_HOME/durable/dm/<base64url(openId)>/`.
+ *   Non-`Global Admin` DMs receive an immediate concise non-LLM redirect pointing to
+ *   `@<actual-bot-name>` in their project group without creating any DM durable files.
+ * - **Unbound Group**: Verified Group `Maintainer`s chat in ephemeral sessions under
+ *   `SPECOVO_HOME/durable/unbound/<base64url(chatId:threadId)>/`, which are cleaned up
+ *   as soon as `specovo-bot init` binds the group.
+ * - **True-Idle Eviction & Dynamic `cwd` Re-Anchoring**: Respects `workflow.idleTimeoutMinutes`
+ *   (evicting idle sessions cleanly from memory) and updates `conversation.configure({ cwd })`
+ *   on wake for seamless host migration.
  */
 export class FeishuBotSessionManager {
   private readonly store: SpecovoStore;
@@ -252,11 +296,16 @@ export class FeishuBotSessionManager {
   private readonly getClient: (projectId?: string) => FeishuSdkClient;
   private readonly getBotName?: () => string | undefined;
   private readonly registerUnboundThreadAlias?: FeishuBotSessionManagerOptions['registerUnboundThreadAlias'];
-  private readonly onDeferredOnboardingTurn?: FeishuBotSessionManagerOptions['onDeferredOnboardingTurn'];
+  private readonly idleTimeoutMsOverride?: number;
+  private readonly foldRegistry: StreamingReplyFoldRegistry;
   private readonly logger?: WorkflowLogger;
 
   private readonly sessions = new Map<string, ActiveDurableSession>();
   private readonly sessionQueues = new Map<string, Promise<unknown>>();
+  private readonly unboundSessionsByChat = new Map<
+    string,
+    Map<string, { readonly key: string; readonly storageDir: string }>
+  >();
   private workflowSkillsDir: string | undefined;
 
   public constructor(options: FeishuBotSessionManagerOptions) {
@@ -266,8 +315,64 @@ export class FeishuBotSessionManager {
     this.getClient = options.getClient;
     this.getBotName = options.getBotName;
     this.registerUnboundThreadAlias = options.registerUnboundThreadAlias;
-    this.onDeferredOnboardingTurn = options.onDeferredOnboardingTurn;
+    this.idleTimeoutMsOverride = options.idleTimeoutMs;
+    this.foldRegistry = options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
     this.logger = options.logger;
+  }
+
+  public isSessionActiveInMemory(key: string): boolean {
+    return this.sessions.has(key);
+  }
+
+  private isGlobalAdmin(senderId: string): boolean {
+    const clean = senderId.trim();
+    if (!clean) {
+      return false;
+    }
+    try {
+      return this.store.readFeishuConfig().globalAdmins.some((id) => id.trim() === clean);
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveIdleTimeoutMs(): number {
+    if (this.idleTimeoutMsOverride !== undefined) {
+      return Math.max(0, this.idleTimeoutMsOverride);
+    }
+    try {
+      const effective = resolveEffectiveConfigFromLayers({
+        globalConfig: this.store.readGlobalConfig(),
+      });
+      return Math.max(0, effective.workflow.idleTimeoutMinutes) * 60_000;
+    } catch {
+      return 30 * 60_000;
+    }
+  }
+
+  private cancelIdleTimer(session: ActiveDurableSession): void {
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = undefined;
+    }
+  }
+
+  private armIdleTimer(session: ActiveDurableSession): void {
+    this.cancelIdleTimer(session);
+    if (session.activeTurns > 0) {
+      return;
+    }
+    const timeoutMs = this.resolveIdleTimeoutMs();
+    if (timeoutMs <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (session.activeTurns === 0 && this.sessions.get(session.key) === session) {
+        void this.closeSession(session.key);
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    session.idleTimer = timer;
   }
 
   private async ensureWorkflowSkillsDir(): Promise<string> {
@@ -295,14 +400,16 @@ export class FeishuBotSessionManager {
     readonly instructions: string;
     readonly initialTurnEnv: Record<string, string>;
   }): Promise<ActiveDurableSession> {
+    const cwd = os.tmpdir();
     const existing = this.sessions.get(params.key);
     if (existing) {
+      this.cancelIdleTimer(existing);
+      existing.cwd = cwd;
       existing.currentTurnEnv = params.initialTurnEnv;
       return existing;
     }
 
     await fs.mkdir(params.storageDir, { recursive: true, mode: 0o700 });
-    const cwd = os.tmpdir();
     const workflowSkillsDir = await this.ensureWorkflowSkillsDir();
 
     const effective = resolveEffectiveConfigFromLayers({
@@ -375,7 +482,7 @@ export class FeishuBotSessionManager {
           });
           return resolveWorkflowRoleRuntimeOptions(eff.workflow.orchestrator).harnessSettings;
         },
-        env: () => new NodeExecutionEnv({ cwd }),
+        env: () => new NodeExecutionEnv({ cwd: sessionRef.current?.cwd ?? cwd }),
       },
       BACKGROUND_CONTEXT,
     );
@@ -393,6 +500,7 @@ export class FeishuBotSessionManager {
     harness.resume();
     await conversation.configure(
       {
+        cwd,
         model: modelRef,
         ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
         ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
@@ -402,9 +510,12 @@ export class FeishuBotSessionManager {
     );
 
     const active: ActiveDurableSession = {
+      key: params.key,
       storageDir: params.storageDir,
       harness,
       conversation,
+      cwd,
+      activeTurns: 0,
       currentTurnEnv: params.initialTurnEnv,
     };
     sessionRef.current = active;
@@ -416,14 +527,18 @@ export class FeishuBotSessionManager {
     session: ActiveDurableSession,
     prompt: string,
     turnEnv: Record<string, string>,
+    instructions: string,
     onToolStep?: (stepDescription: string) => Promise<void>,
     onTextSnapshot?: (fullTextSoFar: string) => void,
   ): Promise<string> {
+    this.cancelIdleTimer(session);
+    session.activeTurns += 1;
+    session.cwd = os.tmpdir();
     session.currentTurnEnv = turnEnv;
     session.currentToolStepHandler = onToolStep;
     session.currentTextSnapshotHandler = onTextSnapshot;
 
-    // Refresh model & runtime options on every turn in case Global Config Card changed them!
+    // Refresh model, runtime options, and cwd on every turn for Global Config Card updates and host migrations.
     const effective = resolveEffectiveConfigFromLayers({
       globalConfig: this.store.readGlobalConfig(),
     });
@@ -434,9 +549,11 @@ export class FeishuBotSessionManager {
     try {
       await session.conversation.configure(
         {
+          cwd: session.cwd,
           model: modelRef,
           ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
           ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
+          instructions,
         },
         BACKGROUND_CONTEXT,
       );
@@ -481,15 +598,19 @@ export class FeishuBotSessionManager {
       }
       return text;
     } finally {
+      session.activeTurns = Math.max(0, session.activeTurns - 1);
       session.currentToolStepHandler = undefined;
       session.currentTextSnapshotHandler = undefined;
+      if (this.sessions.get(session.key) === session) {
+        this.armIdleTimer(session);
+      }
     }
   }
 
   /**
    * Executes a DM or unbound-group turn using the exact same CardKit 2.0 Markdown
-   * `StreamingReplyCardSession` used by bound project groups (falling back to plain text
-   * only when a minimal mock client omits `cardkit.v1`).
+   * `StreamingReplyCardSession` (with authentic TextFold zoom registration) used by
+   * bound project groups, falling back to plain text only on minimal mock clients.
    */
   private async deliverStreamingTurn(params: {
     readonly target:
@@ -569,11 +690,21 @@ export class FeishuBotSessionManager {
       }
     }
 
-    const streamSession = new StreamingReplyCardSession(client);
+    const streamSession = new StreamingReplyCardSession(client, {
+      foldRegistry: this.foldRegistry,
+    });
     const started = await streamSession.start(
       params.target.kind === 'dm'
-        ? { receiveOpenId: params.target.openId, initialStatus: 'Thinking...' }
-        : { replyToMessageId: params.target.replyToMessageId, initialStatus: 'Thinking...' },
+        ? {
+            receiveOpenId: params.target.openId,
+            initialStatus: 'Thinking...',
+            foldRegistry: this.foldRegistry,
+          }
+        : {
+            replyToMessageId: params.target.replyToMessageId,
+            initialStatus: 'Thinking...',
+            foldRegistry: this.foldRegistry,
+          },
     );
     if (params.target.kind === 'unbound_thread') {
       if (started.threadId) {
@@ -618,20 +749,31 @@ export class FeishuBotSessionManager {
   }
 
   /**
-   * Handles all non-`/claim` Bot Direct Messages (`p2p`) inside a persistent per-user
-   * `pi-durable` JSONL session (`SPECOVO_HOME/state/dm/<base64url(senderId)>/`),
-   * delivering replies via CardKit 2.0 Markdown streaming cards.
+   * Handles non-`/claim` Bot Direct Messages (`p2p`):
+   * - Non-`Global Admin` users immediately receive a concise non-LLM redirect pointing to
+   *   `@<actual-bot-name>` in their project group without creating any `durable/dm/` files.
+   * - Verified `Global Admin`s open a persistent per-user `pi-durable` session under
+   *   `SPECOVO_HOME/durable/dm/<base64url(senderId)>/`.
    */
   public async handleDirectMessage(dm: DirectMessageEvent): Promise<string> {
+    if (!this.isGlobalAdmin(dm.senderId)) {
+      const redirect = buildNonAdminDmRedirectReply(this.getBotName?.());
+      const client = this.getClient();
+      await client.im.message.create({
+        params: { receive_id_type: 'open_id' },
+        data: {
+          receive_id: dm.senderId,
+          msg_type: 'text',
+          content: JSON.stringify({ text: redirect }),
+        },
+      });
+      return redirect;
+    }
+
     const key = `dm:${dm.senderId}`;
     return this.enqueue(key, async () => {
       const botMention = formatBotMention(this.getBotName?.());
-      const storageDir = path.join(
-        this.store.homeDir,
-        'state',
-        'dm',
-        encodeSessionKey(dm.senderId),
-      );
+      const storageDir = this.store.paths.dmDurableDir(encodeSessionKey(dm.senderId));
       const tokenPayload: Omit<BotTurnTokenPayload, 'exp'> = {
         scope: 'dm',
         senderId: dm.senderId,
@@ -641,16 +783,7 @@ export class FeishuBotSessionManager {
         messageId: dm.messageId,
       };
       const turnEnv = this.botControl.buildOrchestratorTurnEnv(tokenPayload);
-
-      const instructions = [
-        `You are SpecOvO (${botMention}), a helpful Spec-as-Source AI engineering assistant in Feishu/Lark Direct Messages.`,
-        'Always reply concisely and naturally in the user’s language.',
-        'Follow the `feishu-control` skill strictly:',
-        '- Users interact entirely in natural language (NEVER instruct them to type rigid commands like `/config`, `bind`, or `board`).',
-        '- NEVER expose host filesystem paths or internal filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`) in replies.',
-        '- Use `bash` with `specovo-bot status [--project <project>] [--workflow <slug>]` to inspect projects and workflows this user belongs to, `specovo-bot card config [--project <project>]` to open Global or Project Config Cards, `specovo-bot card dashboard --project <project>` to open a project Dashboard Card, and `specovo-bot card approval --workflow <slug> --project <project>` when a Maintainer asks for an approval card.',
-        `- Explain naturally when asked what you can do: right here in DM they can chat with you, check status of their projects/workflows, or open Global/Project Config & Dashboard cards; in a new Feishu group they can add ${botMention} and give a project name (to create a new repo) or a remote Git URL (to connect an existing repo); in a bound project group they can mention ${botMention} to ask questions, open Project Config/Dashboard cards, or start new feature/bug workflows.`,
-      ].join('\n');
+      const instructions = buildGlobalAdminDmSystemPrompt(botMention);
 
       return this.deliverStreamingTurn({
         target: { kind: 'dm', openId: dm.senderId },
@@ -665,6 +798,7 @@ export class FeishuBotSessionManager {
             session,
             dm.text,
             turnEnv,
+            instructions,
             onToolStep,
             onTextSnapshot,
           );
@@ -675,20 +809,25 @@ export class FeishuBotSessionManager {
   }
 
   /**
-   * Handles natural-language conversation with a `globalAdmin` in an unbound Feishu group
-   * inside a persistent per-thread `pi-durable` session, invoking `specovo-bot init` and
-   * delivering replies via CardKit 2.0 Markdown streaming cards.
+   * Handles natural-language conversation with a verified Group `Maintainer` (Group Owner
+   * or Group Admin) in an unbound Feishu group inside an ephemeral `pi-durable` session
+   * under `SPECOVO_HOME/durable/unbound/<base64url(chatId:threadId)>/`, cleaning up that
+   * chat's temporary unbound session directory once `specovo-bot init` binds the group.
    */
   public async handleUnboundGroupTurn(turn: UnboundGroupTurn): Promise<string> {
     const key = `unbound:${turn.chatId}:${turn.threadId}`;
     return this.enqueue(key, async () => {
       const botMention = formatBotMention(this.getBotName?.());
-      const storageDir = path.join(
-        this.store.homeDir,
-        'state',
-        'unbound',
+      const storageDir = this.store.paths.unboundDurableDir(
         encodeSessionKey(`${turn.chatId}:${turn.threadId}`),
       );
+      let chatMap = this.unboundSessionsByChat.get(turn.chatId);
+      if (!chatMap) {
+        chatMap = new Map();
+        this.unboundSessionsByChat.set(turn.chatId, chatMap);
+      }
+      chatMap.set(key, { key, storageDir });
+
       const tokenPayload: Omit<BotTurnTokenPayload, 'exp'> = {
         scope: 'unbound_group',
         senderId: turn.senderId,
@@ -699,18 +838,9 @@ export class FeishuBotSessionManager {
         ...(turn.eventId ? { eventId: turn.eventId } : {}),
       };
       const turnEnv = this.botControl.buildOrchestratorTurnEnv(tokenPayload);
+      const instructions = buildUnboundGroupMaintainerSystemPrompt(botMention);
 
-      const instructions = [
-        `You are SpecOvO (${botMention}) helping a Global Admin initialize this unbound Feishu group with a project repository.`,
-        'Always reply concisely and naturally in the user’s language.',
-        'Follow the `feishu-control` skill strictly:',
-        '- NEVER ask users to memorize rigid CLI syntax and NEVER reveal server filesystem paths.',
-        '- Explain clearly when needed: to create a brand-new repository, they just give a short project name (e.g. `demo-calc`); to connect an existing remote repository, they paste its remote Git URL (`https://...`, `ssh://...`, `git@...`).',
-        '- Once they provide a project name or remote Git URL, immediately run `specovo-bot init <project> [--repo <git-url>]` via `bash` (do not pass a `--branch` flag).',
-        '- If `specovo-bot init` succeeds, Day-0 Spec onboarding has already started in this thread — reply with a single concise confirmation sentence.',
-      ].join('\n');
-
-      const resultText = await this.deliverStreamingTurn({
+      return this.deliverStreamingTurn({
         target: {
           kind: 'unbound_thread',
           chatId: turn.chatId,
@@ -728,13 +858,14 @@ export class FeishuBotSessionManager {
             session,
             turn.text || 'hi',
             turnEnv,
+            instructions,
             onToolStep,
             onTextSnapshot,
           );
 
           const boundNow = this.store.findProjectByChatId(turn.chatId);
           if (boundNow) {
-            await this.closeSession(key);
+            await this.cleanupUnboundChatSessions(turn.chatId);
             return {
               text:
                 replyText.trim() ||
@@ -744,21 +875,67 @@ export class FeishuBotSessionManager {
           return { text: replyText };
         },
       });
-
-      // Run Day-0 onboarding sequentially AFTER Card #1 completes cleanly (zero nested streaming race / zero socket timeout).
-      const pendingOnboarding = this.botControl.takePendingOnboardingTurn(turn.chatId);
-      if (pendingOnboarding && this.onDeferredOnboardingTurn) {
-        await this.onDeferredOnboardingTurn(pendingOnboarding);
-      }
-
-      return resultText;
     });
+  }
+
+  /**
+   * Closes and deletes all temporary `SPECOVO_HOME/durable/unbound/` session directories
+   * belonging to `chatId` once `specovo-bot init` binds the group.
+   */
+  public async cleanupUnboundChatSessions(chatId: string): Promise<void> {
+    const cleanChatId = chatId.trim();
+    if (!cleanChatId) {
+      return;
+    }
+    const unboundRoot = path.join(this.store.paths.globalDurableDir, 'unbound');
+    const tracked = this.unboundSessionsByChat.get(cleanChatId);
+    this.unboundSessionsByChat.delete(cleanChatId);
+
+    const dirsToDelete = new Set<string>();
+    if (tracked) {
+      for (const entry of tracked.values()) {
+        await this.closeSession(entry.key);
+        dirsToDelete.add(entry.storageDir);
+      }
+    }
+
+    try {
+      const entries = await fs.readdir(unboundRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const decoded = decodeSessionKey(entry.name);
+        if (decoded && decoded.startsWith(`${cleanChatId}:`)) {
+          const fullDir = assertPathWithinBoundary(
+            unboundRoot,
+            path.join(unboundRoot, entry.name),
+          );
+          dirsToDelete.add(fullDir);
+        }
+      }
+    } catch {
+      // Unbound root may not exist yet.
+    }
+
+    for (const dir of dirsToDelete) {
+      try {
+        const safeDir = assertPathWithinBoundary(unboundRoot, dir);
+        await fs.rm(safeDir, { recursive: true, force: true });
+      } catch (error) {
+        this.logger?.warn('Failed to clean temporary unbound durable session directory', {
+          chatId: cleanChatId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
   }
 
   private async closeSession(key: string): Promise<void> {
     const active = this.sessions.get(key);
     this.sessions.delete(key);
     if (active) {
+      this.cancelIdleTimer(active);
       await active.harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
     }
   }

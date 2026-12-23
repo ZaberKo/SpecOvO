@@ -10,12 +10,17 @@ import type {
   ConfigPanelController,
   ProjectDashboardController,
 } from '../feishu/cards/index.js';
+import {
+  validateReviewSubmission,
+  type ApprovalPhase,
+  type ReviewSubmission,
+} from '../feishu/docs/review-renderer.js';
 import type {
   BindUnboundGroupProjectInput,
   BindUnboundGroupProjectResult,
 } from '../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
-import { resolveFeishuWebOrigin, type RoutedOrchestratorTurn } from '../feishu/types.js';
+import { resolveFeishuWebOrigin } from '../feishu/types.js';
 import {
   SAFE_IDENTIFIER_PATTERN,
   resolveEffectiveConfigFromLayers,
@@ -23,7 +28,11 @@ import {
   type SpecovoStore,
   type WorkflowState,
 } from '../storage/index.js';
-import type { WorkflowLogger } from './types.js';
+import type {
+  ApprovalCardSubmissionInput,
+  ApprovalCardSubmissionResult,
+  WorkflowLogger,
+} from './types.js';
 
 export type BotTurnScope = 'dm' | 'unbound_group' | 'bound_group';
 
@@ -60,7 +69,8 @@ export type WorkflowStartResult =
   | {
       readonly ok: true;
       readonly slug: string;
-      readonly specWorktreePath: string;
+      readonly worktreePath: string;
+      readonly branch?: string;
       readonly codeBaseRef?: string;
       readonly codeTargetBranch?: string;
     }
@@ -70,14 +80,9 @@ export interface BotControlServerOptions {
   readonly store: SpecovoStore;
   readonly configPanel: ConfigPanelController;
   readonly dashboard: ProjectDashboardController;
-  readonly sendApprovalCard?: (
-    projectId: string,
-    slug: string,
-    operatorId: string,
-  ) => Promise<
-    | { readonly ok: true; readonly gate: 'gate_1' | 'gate_2'; readonly round: number }
-    | { readonly ok: false; readonly reason: string }
-  >;
+  readonly submitApprovalCard?: (
+    input: ApprovalCardSubmissionInput,
+  ) => Promise<ApprovalCardSubmissionResult>;
   readonly bindUnboundGroupProject?: (
     input: BindUnboundGroupProjectInput,
   ) => Promise<BindUnboundGroupProjectResult>;
@@ -89,7 +94,7 @@ export interface BotControlServerOptions {
 
 /**
  * Semantic ASCII `kebab-case` workflow slug required by `specovo-bot start <workflow-slug>`
- * (mirrors Spec-as-Source `spec/changes/<slug>/` naming rules).
+ * (mirrors Spec-as-Source `<repo>/spec/changes/<slug>/` naming rules).
  */
 export const SEMANTIC_WORKFLOW_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,47}$/;
 
@@ -104,13 +109,13 @@ const SPECOVO_BOT_HELP = [
   '  status [--project <project>] [--workflow <slug>]',
   '      Inspect accessible projects, current repo branch, active workflows, recent history, or a single workflow.',
   '  card config [--project <project>]',
-  '      Send Global Config Card (DM without --project) or Project Config Card.',
+  '      Send Global Config Card (Global Admin DM without --project) or Project Config Card (in-thread in bound groups).',
   '  card dashboard [--project <project>]',
-  '      Send the interactive Project Dashboard Card.',
-  '  card approval --workflow <slug> [--project <project>]',
-  '      Send a Maintainer anti-rubber-stamp DM approval card for a workflow.',
+  '      Send the interactive Linear-grade Project Dashboard Card and refresh the pinned Dashboard + chat_tab Board Doc.',
+  '  card approval --phase <plan|acceptance> --file <json-path>',
+  '      Validate ReviewSubmission JSON, publish the single-page folded Review Cloud Doc, supersede any prior pending card, and post a new in-thread Approval Card.',
   '  init <project> [--repo <git-url>]',
-  '      Initialize/connect a project repository for this unbound group (Global Admin only).',
+  '      Initialize/connect a project repository for this unbound group (Group Owner / Group Admin only).',
   '  start <workflow-slug> [--base <ref>]',
   '      Start a new workflow in this bound group thread with a semantic ASCII kebab-case slug and optional Git base ref (branch, tag, or commit; defaults to current HEAD).',
 ].join('\n');
@@ -159,7 +164,11 @@ function resolveWebOrigin(store: SpecovoStore): string {
 
 function resolveReviewDocUrl(store: SpecovoStore, wf: WorkflowState): string | undefined {
   const token =
-    wf.gate2DocToken?.trim() || wf.reviewDocToken?.trim() || wf.gate1DocToken?.trim();
+    wf.acceptanceDocToken?.trim() ||
+    wf.gate2DocToken?.trim() ||
+    wf.reviewDocToken?.trim() ||
+    wf.planDocToken?.trim() ||
+    wf.gate1DocToken?.trim();
   if (!token) {
     return undefined;
   }
@@ -169,13 +178,18 @@ function resolveReviewDocUrl(store: SpecovoStore, wf: WorkflowState): string | u
   return `${resolveWebOrigin(store)}/docx/${encodeURIComponent(token)}`;
 }
 
-function summarizeEffectiveRoles(store: SpecovoStore, projectId?: string): Record<string, string> {
+function summarizeEffectiveRoles(store: SpecovoStore, projectId?: string): Record<string, unknown> {
   const effective = resolveEffectiveConfigFromLayers({
     globalConfig: store.readGlobalConfig(),
     ...(projectId ? { projectOverrideConfig: store.readProjectOverrideConfig(projectId) } : {}),
   });
   const devStr = (role: typeof effective.development.coder): string =>
-    [role.harness, role.model, role.thinkingLevel ? `thinking=${role.thinkingLevel}` : undefined, role.permission]
+    [
+      role.harness,
+      role.model,
+      role.thinkingLevel ? `thinking=${role.thinkingLevel}` : undefined,
+      role.permission,
+    ]
       .filter(Boolean)
       .join(' / ');
   const wfStr = (role: typeof effective.workflow.orchestrator): string =>
@@ -190,6 +204,8 @@ function summarizeEffectiveRoles(store: SpecovoStore, projectId?: string): Recor
     subagent: wfStr(effective.workflow.subagent),
     coder: devStr(effective.development.coder),
     reviewer: devStr(effective.development.reviewer),
+    idleTimeoutMinutes: effective.workflow.idleTimeoutMinutes,
+    herdrIdleTimeoutMinutes: effective.development.herdrIdleTimeoutMinutes,
   };
 }
 
@@ -198,6 +214,7 @@ function summarizeWorkflowItem(store: SpecovoStore, wf: WorkflowState): Record<s
   return {
     slug: wf.slug,
     stage: wf.stage,
+    ...(wf.branch ? { branch: wf.branch } : {}),
     ...(wf.codeBaseRef ? { codeBaseRef: wf.codeBaseRef } : {}),
     ...(wf.codeTargetBranch ? { codeTargetBranch: wf.codeTargetBranch } : {}),
     ...(wf.riskTier ? { riskTier: wf.riskTier } : {}),
@@ -215,6 +232,7 @@ function summarizeWorkflowDetail(store: SpecovoStore, wf: WorkflowState): Record
     slug: wf.slug,
     project: wf.project,
     stage: wf.stage,
+    ...(wf.branch ? { branch: wf.branch } : {}),
     ...(wf.codeBaseRef ? { codeBaseRef: wf.codeBaseRef } : {}),
     ...(wf.codeBaseSha ? { codeBaseSha: wf.codeBaseSha } : {}),
     ...(wf.codeTargetBranch ? { codeTargetBranch: wf.codeTargetBranch } : {}),
@@ -226,7 +244,6 @@ function summarizeWorkflowDetail(store: SpecovoStore, wf: WorkflowState): Record
     ...(reviewDocUrl ? { reviewDocUrl } : {}),
     ...(wf.coder ? { coderOverride: wf.coder } : {}),
     ...(wf.reviewer ? { reviewerOverride: wf.reviewer } : {}),
-    ...(wf.specCommitSha ? { specCommitSha: wf.specCommitSha } : {}),
     ...(wf.codeCommitSha ? { codeCommitSha: wf.codeCommitSha } : {}),
     createdAt: wf.createdAt,
     updatedAt: wf.updatedAt,
@@ -236,7 +253,7 @@ function summarizeWorkflowDetail(store: SpecovoStore, wf: WorkflowState): Record
 async function summarizeProjectForCaller(
   store: SpecovoStore,
   project: ProjectConfig,
-  role: 'Maintainer' | 'Member',
+  role: 'Global Admin' | 'Maintainer' | 'Member',
 ): Promise<Record<string, unknown>> {
   const workflows = store
     .listWorkflowSlugs(project.name)
@@ -320,6 +337,67 @@ function isFormalRemoteGitUrl(value: string): boolean {
   );
 }
 
+async function readSafeReviewSubmissionFile(params: {
+  readonly filePath: string;
+  readonly allowedRoots: readonly string[];
+}): Promise<ReviewSubmission> {
+  const rawPath = params.filePath.trim();
+  if (!rawPath || rawPath.includes('\0')) {
+    throw new Error('Invalid review JSON file path.');
+  }
+
+  let resolvedRealFile: string | undefined;
+  for (const root of params.allowedRoots) {
+    if (!root.trim()) {
+      continue;
+    }
+    let realRoot: string;
+    try {
+      realRoot = await fs.realpath(path.resolve(root));
+    } catch {
+      continue;
+    }
+    const candidate = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(realRoot, rawPath);
+    const prefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+    if (!candidate.startsWith(prefix)) {
+      continue;
+    }
+    try {
+      const realCandidate = await fs.realpath(candidate);
+      if (realCandidate.startsWith(prefix)) {
+        resolvedRealFile = realCandidate;
+        break;
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  if (!resolvedRealFile) {
+    throw new Error(
+      'Review JSON file must exist inside /tmp, the workflow worktree, or the workflow artifacts directory.',
+    );
+  }
+
+  const stat = await fs.stat(resolvedRealFile);
+  if (!stat.isFile() || stat.size <= 0 || stat.size > 2 * 1024 * 1024) {
+    throw new Error('Review JSON file must be a non-empty regular file (<= 2 MiB).');
+  }
+
+  const text = await fs.readFile(resolvedRealFile, 'utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(
+      `Review JSON file is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return validateReviewSubmission(parsed);
+}
+
 /**
  * Host-side control plane for the private internal `specovo-bot` CLI.
  * Listens on a `0600` local Unix socket and verifies a host-signed ephemeral HMAC
@@ -330,21 +408,20 @@ export class BotControlServer {
   private readonly store: SpecovoStore;
   private readonly configPanel: ConfigPanelController;
   private readonly dashboard: ProjectDashboardController;
-  private readonly sendApprovalCard?: BotControlServerOptions['sendApprovalCard'];
+  private readonly submitApprovalCard?: BotControlServerOptions['submitApprovalCard'];
   private readonly bindUnboundGroupProject?: BotControlServerOptions['bindUnboundGroupProject'];
   private readonly startBoundWorkflow?: BotControlServerOptions['startBoundWorkflow'];
   private readonly logger?: WorkflowLogger;
 
   private readonly secretKey: Buffer = crypto.randomBytes(32);
   private readonly socketPath: string;
-  private readonly pendingOnboardingTurns = new Map<string, RoutedOrchestratorTurn>();
   private server: net.Server | undefined;
 
   public constructor(options: BotControlServerOptions) {
     this.store = options.store;
     this.configPanel = options.configPanel;
     this.dashboard = options.dashboard;
-    this.sendApprovalCard = options.sendApprovalCard;
+    this.submitApprovalCard = options.submitApprovalCard;
     this.bindUnboundGroupProject = options.bindUnboundGroupProject;
     this.startBoundWorkflow = options.startBoundWorkflow;
     this.logger = options.logger;
@@ -355,14 +432,6 @@ export class BotControlServer {
 
   public getSocketPath(): string {
     return this.socketPath;
-  }
-
-  public takePendingOnboardingTurn(chatId: string): RoutedOrchestratorTurn | undefined {
-    const turn = this.pendingOnboardingTurns.get(chatId);
-    if (turn) {
-      this.pendingOnboardingTurns.delete(chatId);
-    }
-    return turn;
   }
 
   public async start(): Promise<string> {
@@ -557,7 +626,7 @@ export class BotControlServer {
     claims: BotTurnTokenPayload,
     requestedProject?: string,
   ):
-    | { ok: true; project: ProjectConfig; role: 'Maintainer' | 'Member' }
+    | { ok: true; project: ProjectConfig; role: 'Global Admin' | 'Maintainer' | 'Member' }
     | { ok: false; reason: string } {
     if (claims.scope === 'bound_group') {
       const currentProjectId = claims.projectId?.trim();
@@ -579,6 +648,12 @@ export class BotControlServer {
     }
 
     if (claims.scope === 'dm') {
+      if (!isGlobalAdmin(this.store, claims.senderId)) {
+        return {
+          ok: false,
+          reason: 'Permission denied: Direct messages are reserved for Global Admins.',
+        };
+      }
       if (!requestedProject) {
         return {
           ok: false,
@@ -589,16 +664,10 @@ export class BotControlServer {
       if (!project) {
         return {
           ok: false,
-          reason: `Permission denied or project "${requestedProject}" not found among your Feishu project groups.`,
+          reason: `Project "${requestedProject}" was not found.`,
         };
       }
-      const role = resolveProjectMembership(project, claims.senderId);
-      if (!role) {
-        return {
-          ok: false,
-          reason: `Permission denied or project "${requestedProject}" not found among your Feishu project groups.`,
-        };
-      }
+      const role = resolveProjectMembership(project, claims.senderId) ?? 'Global Admin';
       return { ok: true, project, role };
     }
 
@@ -654,7 +723,6 @@ export class BotControlServer {
         stdout: JSON.stringify({
           scope: 'unbound_group',
           initialized: false,
-          isGlobalAdmin: isGlobalAdmin(this.store, claims.senderId),
         }),
       };
     }
@@ -696,30 +764,34 @@ export class BotControlServer {
       };
     }
 
-    // DM scope: strictly filter projects to those where senderId is Maintainer or Member!
-    const callerIsGlobalAdmin = isGlobalAdmin(this.store, claims.senderId);
-    const accessibleProjects: Array<Record<string, unknown>> = [];
+    // DM scope: strictly Global Admin only; returns global defaults + all registered projects.
+    if (!isGlobalAdmin(this.store, claims.senderId)) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: 'Permission denied: Direct messages are reserved for Global Admins.',
+      };
+    }
+
+    const projects: Array<Record<string, unknown>> = [];
     for (const projectId of this.store.listProjectIds()) {
+      if (requestedProject && projectId !== requestedProject) {
+        continue;
+      }
       try {
         const project = this.store.readProjectConfig(projectId);
-        const role = resolveProjectMembership(project, claims.senderId);
-        if (!role) {
-          continue;
-        }
-        if (requestedProject && project.name !== requestedProject) {
-          continue;
-        }
-        accessibleProjects.push(await summarizeProjectForCaller(this.store, project, role));
+        const role = resolveProjectMembership(project, claims.senderId) ?? 'Global Admin';
+        projects.push(await summarizeProjectForCaller(this.store, project, role));
       } catch {
         // Skip invalid project record.
       }
     }
 
-    if (requestedProject && accessibleProjects.length === 0) {
+    if (requestedProject && projects.length === 0) {
       return {
         ok: false,
         stdout: '',
-        stderr: `Permission denied or project "${requestedProject}" not found among your Feishu project groups.`,
+        stderr: `Project "${requestedProject}" was not found.`,
       };
     }
 
@@ -727,9 +799,9 @@ export class BotControlServer {
       ok: true,
       stdout: JSON.stringify({
         scope: 'dm',
-        isGlobalAdmin: callerIsGlobalAdmin,
-        ...(callerIsGlobalAdmin ? { globalDefaults: summarizeEffectiveRoles(this.store) } : {}),
-        projects: accessibleProjects,
+        isGlobalAdmin: true,
+        globalDefaults: summarizeEffectiveRoles(this.store),
+        projects,
       }),
     };
   }
@@ -740,38 +812,23 @@ export class BotControlServer {
   ): Promise<BotControlExecResult> {
     const [kind, ...rest] = args;
 
-    let requestedProject: string | undefined;
-    let requestedWorkflow: string | undefined;
-    for (let i = 0; i < rest.length; ) {
-      const projFlag = parseFlagOption(rest, i, '--project');
-      if (projFlag) {
-        if ('error' in projFlag) return { ok: false, stdout: '', stderr: projFlag.error };
-        requestedProject = projFlag.value;
-        i = projFlag.nextIndex;
-        continue;
-      }
-      const wfFlag = parseFlagOption(rest, i, '--workflow');
-      if (wfFlag) {
-        if ('error' in wfFlag) return { ok: false, stdout: '', stderr: wfFlag.error };
-        requestedWorkflow = wfFlag.value;
-        i = wfFlag.nextIndex;
-        continue;
-      }
-      return {
-        ok: false,
-        stdout: '',
-        stderr: `Unexpected argument "${rest[i]}". Usage: specovo-bot card <config | dashboard | approval> [--project <project>] [--workflow <slug>]`,
-      };
-    }
-
     if (kind === 'config') {
-      if (requestedWorkflow) {
+      let requestedProject: string | undefined;
+      for (let i = 0; i < rest.length; ) {
+        const projFlag = parseFlagOption(rest, i, '--project');
+        if (projFlag) {
+          if ('error' in projFlag) return { ok: false, stdout: '', stderr: projFlag.error };
+          requestedProject = projFlag.value;
+          i = projFlag.nextIndex;
+          continue;
+        }
         return {
           ok: false,
           stdout: '',
-          stderr: '`--workflow` is not supported on `specovo-bot card config`.',
+          stderr: `Unexpected argument "${rest[i]}". Usage: specovo-bot card config [--project <project>]`,
         };
       }
+
       if (claims.scope === 'dm') {
         if (!requestedProject) {
           const res = await this.configPanel.sendGlobalConfigCardDm(claims.senderId);
@@ -825,18 +882,27 @@ export class BotControlServer {
       return {
         ok: false,
         stdout: '',
-        stderr: 'Config cards can only be opened from DM or a bound project group.',
+        stderr: 'Config cards can only be opened from Global Admin DM or a bound project group.',
       };
     }
 
     if (kind === 'dashboard') {
-      if (requestedWorkflow) {
+      let requestedProject: string | undefined;
+      for (let i = 0; i < rest.length; ) {
+        const projFlag = parseFlagOption(rest, i, '--project');
+        if (projFlag) {
+          if ('error' in projFlag) return { ok: false, stdout: '', stderr: projFlag.error };
+          requestedProject = projFlag.value;
+          i = projFlag.nextIndex;
+          continue;
+        }
         return {
           ok: false,
           stdout: '',
-          stderr: '`--workflow` is not supported on `specovo-bot card dashboard`.',
+          stderr: `Unexpected argument "${rest[i]}". Usage: specovo-bot card dashboard [--project <project>]`,
         };
       }
+
       const resolved = this.resolveAccessibleProject(claims, requestedProject);
       if (!resolved.ok) {
         return { ok: false, stdout: '', stderr: resolved.reason };
@@ -846,6 +912,7 @@ export class BotControlServer {
           resolved.project.name,
           claims.senderId,
         );
+        await this.dashboard.refreshProjectDashboard(resolved.project.name).catch(() => undefined);
         return {
           ok: true,
           stdout: JSON.stringify({
@@ -860,6 +927,7 @@ export class BotControlServer {
         resolved.project.name,
         claims.rootMessageId,
       );
+      await this.dashboard.refreshProjectDashboard(resolved.project.name).catch(() => undefined);
       return {
         ok: true,
         stdout: JSON.stringify({
@@ -872,48 +940,136 @@ export class BotControlServer {
     }
 
     if (kind === 'approval') {
-      if (!requestedWorkflow) {
+      if (claims.scope !== 'bound_group' || !claims.projectId) {
         return {
           ok: false,
           stdout: '',
-          stderr: 'Usage: specovo-bot card approval --workflow <slug> [--project <project>]',
+          stderr:
+            '`specovo-bot card approval --phase <plan|acceptance> --file <json-path>` can only be run inside a bound project group workflow thread.',
         };
       }
-      const resolved = this.resolveAccessibleProject(claims, requestedProject);
-      if (!resolved.ok) {
-        return { ok: false, stdout: '', stderr: resolved.reason };
-      }
-      if (!isVerifiedMaintainer(resolved.project, claims.senderId)) {
+
+      let rawPhase: string | undefined;
+      let filePath: string | undefined;
+      let requestedWorkflow: string | undefined;
+      for (let i = 0; i < rest.length; ) {
+        const phaseFlag = parseFlagOption(rest, i, '--phase');
+        if (phaseFlag) {
+          if ('error' in phaseFlag) return { ok: false, stdout: '', stderr: phaseFlag.error };
+          rawPhase = phaseFlag.value;
+          i = phaseFlag.nextIndex;
+          continue;
+        }
+        const fileFlag = parseFlagOption(rest, i, '--file');
+        if (fileFlag) {
+          if ('error' in fileFlag) return { ok: false, stdout: '', stderr: fileFlag.error };
+          filePath = fileFlag.value;
+          i = fileFlag.nextIndex;
+          continue;
+        }
+        const wfFlag = parseFlagOption(rest, i, '--workflow');
+        if (wfFlag) {
+          if ('error' in wfFlag) return { ok: false, stdout: '', stderr: wfFlag.error };
+          requestedWorkflow = wfFlag.value;
+          i = wfFlag.nextIndex;
+          continue;
+        }
         return {
           ok: false,
           stdout: '',
-          stderr: 'Permission denied: Only Project Maintainers may request approval cards.',
+          stderr: `Unexpected argument "${rest[i]}". Usage: specovo-bot card approval --phase <plan|acceptance> --file <json-path>`,
         };
       }
-      if (!this.sendApprovalCard) {
+
+      if (rawPhase !== 'plan' && rawPhase !== 'acceptance') {
         return {
           ok: false,
           stdout: '',
-          stderr: 'Approval card dispatcher is unavailable.',
+          stderr:
+            'Missing or invalid `--phase`: expected `plan` or `acceptance`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <json-path>',
         };
       }
-      const res = await this.sendApprovalCard(
-        resolved.project.name,
-        requestedWorkflow,
-        claims.senderId,
+      if (!filePath) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr:
+            'Missing `--file <json-path>`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <json-path>',
+        };
+      }
+      if (!this.submitApprovalCard) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr: 'Approval card publisher is unavailable.',
+        };
+      }
+
+      const projectId = claims.projectId.trim();
+      const workflows = this.store.listWorkflows(projectId);
+      const activeThreadWf = workflows.find(
+        (wf) =>
+          wf.threadId === claims.threadId &&
+          !TERMINAL_WORKFLOW_STAGES.has(wf.stage),
       );
-      if (!res.ok) {
-        return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
+      const targetWf = requestedWorkflow
+        ? this.store.getWorkflowState(projectId, requestedWorkflow)
+        : activeThreadWf;
+
+      if (!targetWf) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr: requestedWorkflow
+            ? `Workflow "${requestedWorkflow}" was not found in project "${projectId}".`
+            : 'No active workflow is attached to this thread yet. Run `specovo-bot start <workflow-slug>` first.',
+        };
       }
+      if (targetWf.threadId !== claims.threadId) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr: `Workflow "${targetWf.slug}" belongs to a different thread; approval cards can only be posted inside the workflow's own thread.`,
+        };
+      }
+
+      const allowedRoots = [
+        '/tmp',
+        os.tmpdir(),
+        this.store.paths.worktreeDir(projectId, targetWf.slug),
+        this.store.paths.workflowArtifactsDir(projectId, targetWf.slug),
+      ];
+      const submission = await readSafeReviewSubmissionFile({
+        filePath,
+        allowedRoots,
+      });
+
+      const phase: ApprovalPhase = rawPhase;
+      const submitted = await this.submitApprovalCard({
+        projectId,
+        slug: targetWf.slug,
+        phase,
+        submission,
+        replyToMessageId: claims.rootMessageId,
+        threadId: claims.threadId,
+      });
+
       return {
         ok: true,
         stdout: JSON.stringify({
           ok: true,
           card: 'approval',
-          project: resolved.project.name,
-          workflow: requestedWorkflow,
-          gate: res.gate,
-          round: res.round,
+          phase: submitted.phase,
+          project: submitted.projectId,
+          workflow: submitted.slug,
+          round: submitted.round,
+          riskTier: submitted.riskTier,
+          approvalCardId: submitted.approvalCardId,
+          ...(submitted.approvalCardMessageId
+            ? { approvalCardMessageId: submitted.approvalCardMessageId }
+            : {}),
+          reviewDocToken: submitted.reviewDocToken,
+          reviewDocUrl: submitted.reviewDocUrl,
         }),
       };
     }
@@ -922,7 +1078,7 @@ export class BotControlServer {
       ok: false,
       stdout: '',
       stderr:
-        'Usage: specovo-bot card <config | dashboard | approval> [--project <project>] [--workflow <slug>]',
+        'Usage: specovo-bot card <config | dashboard | approval --phase <plan|acceptance> --file <json-path>>',
     };
   }
 
@@ -1005,9 +1161,6 @@ export class BotControlServer {
       return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
     }
     this.store.ensureProjectMemoryFile(res.projectId);
-    if (res.turn) {
-      this.pendingOnboardingTurns.set(claims.chatId, res.turn);
-    }
     // Never leak host `repoPath` back into Feishu conversation context!
     return {
       ok: true,
@@ -1027,7 +1180,8 @@ export class BotControlServer {
       return {
         ok: false,
         stdout: '',
-        stderr: '`specovo-bot start <workflow-slug> [--base <ref>]` can only be run inside a bound project group.',
+        stderr:
+          '`specovo-bot start <workflow-slug> [--base <ref>]` can only be run inside a bound project group.',
       };
     }
     if (!this.startBoundWorkflow) {
@@ -1091,6 +1245,7 @@ export class BotControlServer {
       stdout: JSON.stringify({
         ok: true,
         workflow: res.slug,
+        ...(res.branch ? { branch: res.branch } : {}),
         ...(res.codeBaseRef ? { baseRef: res.codeBaseRef } : {}),
         ...(res.codeTargetBranch ? { targetBranch: res.codeTargetBranch } : {}),
       }),

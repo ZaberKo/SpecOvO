@@ -1,27 +1,21 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {
-  fauxAssistantMessage,
-  fauxToolCall,
-} from '@earendil-works/pi-ai/providers/faux';
+import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
-import { branchExists, getRefSha, runGit } from '../../src/execution/index.js';
+import { runGit } from '../../src/execution/index.js';
 import {
   APPROVAL_CARD_ACTIONS,
   PROGRESS_CARD_ACTIONS,
+  ProjectDashboardController,
 } from '../../src/feishu/cards/index.js';
-import { ReviewDocLockedError } from '../../src/feishu/docs/index.js';
-import { DocxBlockType } from '../../src/feishu/types.js';
 import { createSpecovoWorkflowRuntime } from '../../src/workflow/index.js';
 import {
-  createSimulatedCliBashExecutor,
   createWorkflowTestSandbox,
-  resolveGateViaDmCard,
   writeChangeFilesInWorktree,
 } from './helpers.js';
 
-describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & Reconciliation', () => {
-  it('enforces Maintainer authorization, yellow anti-rubber-stamp checker lock, sibling DM card lock, Gate-2 DM approval, paired Spec-first merge, Merged archive card, and Maintainer paired revert', async () => {
+describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Single-Repo Merge & Revert', () => {
+  it('runs Plan Review & Outcome Acceptance in-thread (TextFold zoom, Maintainer-only Approve, Orchestrator wake, spec-sync archive, single-repo merge, Cloud Docs sync, chat_tab Board Doc & 2-step Revert)', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'export-svc',
       baseBranch: 'develop',
@@ -30,1175 +24,679 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       members: ['ou_member_1'],
     });
 
-    const { bashExecutor, recordedRequests } = createSimulatedCliBashExecutor({
-      onReviewerRun: () => ({
-        mustFix: [],
-        notes: [{ section: 'code_and_test_quality', summary: 'CSV export verified live.' }],
-        notVerifiedBoundaries: [],
-        implicitDecisions: [
-          {
-            headline: 'Defaulted batch stream flush timeout to 30 seconds',
-            rationale: 'Gate-1 Spec omitted explicit stream flush timeout; defaulted to 30s.',
-            file: 'src/add-csv-export.ts',
-          },
-        ],
-      }),
+    const dashboard = new ProjectDashboardController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
     });
+    await dashboard.ensureProjectDashboard('export-svc');
 
+    const seenWakePrompts: string[] = [];
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
+      dashboard,
       models: sb.models,
-      auditorModel: sb.auditorModel,
-      bashExecutor,
-      resolveMemberName: (_pid, openId) =>
-        openId === 'ou_maint_a'
-          ? 'Maintainer Alice'
-          : openId === 'ou_maint_b'
-            ? 'Maintainer Bob'
-            : 'Dev Member',
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
     });
 
     try {
-      const task = await runtime.gate.startWorkflowIntake({
+      // 1. Provision flattened single worktree via `startWorkflowIntake`
+      const started = await runtime.gate.startWorkflowIntake({
         projectId: 'export-svc',
         slug: 'add-csv-export',
         threadId: 'omt_csv_1',
-        rootMessageId: 'om_root_csv_1',
+        rootMessageId: 'om_csv_root',
         requesterId: 'ou_member_1',
-        requesterName: 'Dev Member',
-        title: 'Add RFC 4180 CSV Export',
+        requesterName: 'Alice Dev',
+        title: 'Add UTF-8 CSV export',
       });
 
-      // Code worktree MUST NOT exist prior to Gate-1 approval.
-      expect(task.codeWorktreePath).toBeUndefined();
+      // Portable WorkflowState contains ZERO hardcoded host worktree paths!
+      expect('specWorktreePath' in started).toBe(false);
+      expect('codeWorktreePath' in started).toBe(false);
+      expect(started.branch).toBe('specovo/add-csv-export');
+      expect(started.codeTargetBranch).toBe('develop');
 
+      const worktreePath = runtime.worktreeManager.getWorktreePath('export-svc', 'add-csv-export');
       await writeChangeFilesInWorktree({
-        specWorktreePath: task.specWorktreePath!,
+        worktreePath,
         slug: 'add-csv-export',
-        proposalMd: [
-          '# Change Proposal: Add RFC 4180 CSV Export',
-          '',
-          '## Why',
-          'Allow users to download filtered records as RFC 4180 CSV.',
-          '',
-          '## Affected Capabilities',
-          '- `export/csv.md` (new)',
-          '',
-          '## Out of Scope',
-          '- Excel binary `.xlsx` exports',
-          '',
-          '## Global Updates',
-          '',
-          '### `spec/OVERVIEW.md`',
-          '',
-          '#### `## 2. Glossary`',
-          '- **CSV Stream**: RFC 4180 UTF-8 comma-separated export.',
-          '',
-        ].join('\n'),
-        tasksMd: '- [ ] 1.1 Implement RFC 4180 CSV formatter\n',
+        proposalMd: '# Change Proposal: Add CSV Export\n\n## Why\nSupport UTF-8 CSV downloads.\n',
+        tasksMd: '- [ ] 1.1 Implement UTF-8 BOM CSV exporter\n',
         deltaSpecs: {
-          'export/csv.md': [
-            '# CSV Export',
-            '',
-            '## Purpose & Scope',
-            'Owns RFC 4180 CSV serialization.',
-            '',
-            '## Requirements & Scenarios',
-            '',
-            '### Quoted Strings',
-            'The service MUST wrap string fields containing commas in double quotes.',
-            '',
-          ].join('\n'),
+          'export/csv.md': '# CSV Export\n\n### UTF-8 BOM\nExported CSV files SHALL include UTF-8 BOM.\n',
+        },
+      });
+      await runGit(worktreePath, ['add', '-A']);
+      await runGit(worktreePath, ['commit', '-m', 'plan(add-csv-export): author change package']);
+
+      // 2. Explicit `submitApprovalFromJson` (`phase: "plan"`) posts in-thread Approval Card + folded Review Cloud Doc
+      const planSub = await runtime.gate.submitApprovalFromJson({
+        projectId: 'export-svc',
+        slug: 'add-csv-export',
+        phase: 'plan',
+        replyToMessageId: 'om_csv_root',
+        submission: {
+          title: 'Add UTF-8 CSV Export',
+          goal: 'Support UTF-8 BOM CSV downloads for spreadsheets.',
+          outOfScope: ['XLSX binary export'],
+          items: [
+            {
+              id: 'bom_default',
+              tier: 'yellow',
+              takeaway: 'Prepend UTF-8 BOM by default for Excel compatibility',
+              key: 'Excel on Windows misdetects UTF-8 without BOM; trade-off is 3 leading bytes.',
+              full: '### UTF-8 BOM\nExported CSV files SHALL prepend `\\uFEFF` by default.',
+              sourcePath: 'spec/changes/add-csv-export/specs/export/csv.md',
+            },
+            {
+              id: 'rfc4180_quoting',
+              tier: 'green',
+              takeaway: 'Quote fields containing commas or newlines per RFC 4180',
+              key: 'Standard CSV escaping avoids column shifts on user text.',
+              full: '### Quoting\nFields with commas, quotes, or newlines SHALL be double-quoted.',
+            },
+          ],
         },
       });
 
-      const gate1Sub = await runtime.gate.submitGate1ForReview('export-svc', 'add-csv-export');
-      expect(gate1Sub.riskTier).toBe('yellow');
-      expect(gate1Sub.dispatchedMaintainers).toEqual(['ou_maint_a', 'ou_maint_b']);
-      expect(runtime.gate.getMirror('export-svc').isReviewDocLocked(gate1Sub.reviewDocId)).toBe(
-        true,
-      );
+      expect(planSub.phase).toBe('plan');
+      expect(planSub.riskTier).toBe('yellow');
+      expect(planSub.round).toBe(1);
 
-      // 1. Non-Maintainer Member attempts DM approval -> rejected by backend TypeScript.
-      const unauthorizedRes = await runtime.handleCardAction({
-        operator: { open_id: 'ou_member_1', name: 'Dev Member' },
+      const afterPlanSub = sb.store.readWorkflowState('export-svc', 'add-csv-export');
+      expect(afterPlanSub.stage).toBe('plan_review');
+      expect(afterPlanSub.approvalCardId).toBe(planSub.approvalCardId);
+      expect(afterPlanSub.planDocToken).toBe(planSub.reviewDocToken);
+      expect(afterPlanSub.flaggedDecisions).toEqual(['bom_default']);
+
+      // Board Cloud Doc & top `chat_tab` were mounted and synced!
+      const projectMeta = sb.store.readProjectConfig('export-svc');
+      expect(projectMeta.boardDocToken).toBeTruthy();
+      expect(projectMeta.boardChatTabId).toBeTruthy();
+      expect(sb.feishu.chatTabs.get('oc_export_group')?.length).toBe(1);
+
+      // 3. Regular Member CAN zoom `[ Full ]` on the in-thread Approval Card, but CANNOT click `[ Approve ]`!
+      const zoomRes = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Alice Dev' },
         action: {
           value: {
-            approvalSessionId: gate1Sub.approvalSessionId,
-            projectId: 'export-svc',
-            taskSlug: 'add-csv-export',
-            gate: 'gate_1',
-            revisionRound: 1,
+            approvalSessionId: planSub.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.SET_ZOOM,
+            zoomLevel: 'full',
+          },
+        },
+      });
+      expect(zoomRes.card?.data).toBeTruthy();
+      expect(JSON.stringify(zoomRes.card?.data)).toContain('uFEFF');
+
+      const memberApproveDenied = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Alice Dev' },
+        action: {
+          value: {
+            approvalSessionId: planSub.approvalSessionId,
             action: APPROVAL_CARD_ACTIONS.APPROVE,
           },
         },
       });
-      expect(unauthorizedRes.toast?.type).toBe('error');
-      expect(sb.store.readWorkflowState('export-svc', 'add-csv-export').stage).toBe('plan_review');
+      expect(memberApproveDenied.toast?.type).toBe('error');
+      expect(memberApproveDenied.toast?.content).toContain('Maintainer');
 
-      // 2. Maintainer Alice taps [ Approve ] WITHOUT ticking yellow checker -> blocked!
-      const untickedRes = await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+      // 4. Maintainer clicking `[ Approve ]` before ticking `🟡` checker is blocked!
+      const untickedApprove = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
         action: {
           value: {
-            approvalSessionId: gate1Sub.approvalSessionId,
-            projectId: 'export-svc',
-            taskSlug: 'add-csv-export',
-            gate: 'gate_1',
-            revisionRound: 1,
+            approvalSessionId: planSub.approvalSessionId,
             action: APPROVAL_CARD_ACTIONS.APPROVE,
           },
         },
       });
-      expect(untickedRes.toast?.type).toBe('warning');
-      expect(untickedRes.toast?.content).toContain('confirm all flagged items');
-      expect(sb.store.readWorkflowState('export-svc', 'add-csv-export').stage).toBe('plan_review');
+      expect(untickedApprove.toast?.type).toBe('warning');
 
-      // 3. Maintainer Alice ticks the flagged decision checker, then approves Gate 1.
-      const flaggedId = sb.store.readWorkflowState('export-svc', 'add-csv-export')
-        .flaggedDecisions[0]!;
+      // Queue Orchestrator wake response for Plan approval!
+      sb.fauxOrch.setResponses([
+        (ctx) => {
+          const lastUser = JSON.stringify(ctx.messages.at(-1));
+          seenWakePrompts.push(lastUser);
+          return fauxAssistantMessage('Plan approved. Launching implementation now.');
+        },
+        async (ctx) => {
+          const lastUser = JSON.stringify(ctx.messages.at(-1));
+          seenWakePrompts.push(lastUser);
+          // Simulate Orchestrator's `spec-sync`: update living `spec/specs/export/csv.md` and archive `spec/changes/add-csv-export/`
+          await fs.mkdir(path.join(worktreePath, 'spec', 'specs', 'export'), { recursive: true });
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'OVERVIEW.md'),
+            '# Overview\n\n- `export/csv.md`: UTF-8 BOM CSV export.\n',
+            'utf8',
+          );
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'specs', 'export', 'csv.md'),
+            '# CSV Export\n\n### UTF-8 BOM\nExported CSV files SHALL include UTF-8 BOM.\n',
+            'utf8',
+          );
+          await fs.mkdir(path.join(worktreePath, 'spec', 'changes', 'archive'), { recursive: true });
+          await runGit(worktreePath, [
+            'mv',
+            'spec/changes/add-csv-export',
+            'spec/changes/archive/2026-12-23-add-csv-export',
+          ]);
+          await runGit(worktreePath, ['add', '-A']);
+          await runGit(worktreePath, [
+            'commit',
+            '-m',
+            'sync(add-csv-export): merge spec deltas and archive change',
+          ]);
+          return fauxAssistantMessage('Synced living spec and archived change.');
+        },
+      ]);
+
+      // Maintainer ticks `🟡` checker and clicks `[ Approve ]`!
       await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
         action: {
           checked: true,
           value: {
-            approvalSessionId: gate1Sub.approvalSessionId,
-            projectId: 'export-svc',
-            taskSlug: 'add-csv-export',
-            gate: 'gate_1',
-            revisionRound: 1,
+            approvalSessionId: planSub.approvalSessionId,
             action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-            decisionId: flaggedId,
+            decisionId: 'bom_default',
           },
         },
       });
-
-      const approvedGate1Res = await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+      const planApproved = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
         action: {
           value: {
-            approvalSessionId: gate1Sub.approvalSessionId,
-            projectId: 'export-svc',
-            taskSlug: 'add-csv-export',
-            gate: 'gate_1',
-            revisionRound: 1,
+            approvalSessionId: planSub.approvalSessionId,
             action: APPROVAL_CARD_ACTIONS.APPROVE,
           },
         },
       });
-      expect(approvedGate1Res.toast?.type).toBe('success');
-
-      // Verify sibling Maintainer Bob's DM card locked in-place immediately!
-      const bobDmRecord = runtime.gate
-        .getActiveApprovalSession('export-svc', 'add-csv-export', 'gate_1')!
-        .getDispatchedCards()
-        .get('ou_maint_b')!;
-      const bobLockedCardJson = JSON.stringify(sb.feishu.cards.get(bobDmRecord.cardId));
-      expect(bobLockedCardJson).toContain('Handled by Maintainer Alice: Approved');
-
-      // Wait for background Coder + fresh-session Reviewer + Gate-2 pre-review submission.
+      expect(planApproved.toast?.type).toBe('success');
       await runtime.gate.whenIdle();
 
-      // Verify Coder and Reviewer ran in distinct sessions even though both slots use preset `cc`.
-      const cliRuns = recordedRequests.filter(
-        (r) =>
-          r.command.includes('Execute spec-apply') ||
-          r.command.includes('Perform an independent, fresh-context Gate-2 verification'),
+      const codingState = sb.store.readWorkflowState('export-svc', 'add-csv-export');
+      expect(codingState.stage).toBe('coding');
+      expect(codingState.approvalState.gate1?.status).toBe('approved');
+      expect(codingState.approvalState.gate1?.approvedBy).toBe('ou_maint_a');
+      expect(seenWakePrompts[0]).toContain('[System Approval Verified]');
+      expect(seenWakePrompts[0]).toContain('phase: plan');
+
+      // 5. Simulate coding commit inside the single flattened worktree and post Outcome Acceptance card
+      await fs.writeFile(
+        path.join(worktreePath, 'src', 'export.ts'),
+        'export function exportCsv(rows: string[][]): string {\n  return "\\uFEFF" + rows.map((r) => r.join(",")).join("\\n");\n}\n',
+        'utf8',
       );
-      expect(cliRuns).toHaveLength(2);
-      expect(cliRuns[0]?.env?.SPECOVO_CLI_SESSION_ID).toBeTruthy();
-      expect(cliRuns[1]?.env?.SPECOVO_CLI_SESSION_ID).toBeTruthy();
-      expect(cliRuns[0]?.env?.SPECOVO_CLI_SESSION_ID).not.toBe(
-        cliRuns[1]?.env?.SPECOVO_CLI_SESSION_ID,
+      await fs.writeFile(
+        path.join(worktreePath, 'spec', 'changes', 'add-csv-export', 'tasks.md'),
+        '- [x] 1.1 Implement UTF-8 BOM CSV exporter\n',
+        'utf8',
       );
+      await runGit(worktreePath, ['add', '-A']);
+      await runGit(worktreePath, ['commit', '-m', 'add-csv-export: implement UTF-8 BOM']);
 
-      const atGate2 = sb.store.readWorkflowState('export-svc', 'add-csv-export');
-      expect(atGate2.stage).toBe('outcome_review');
-      expect(atGate2.riskTier).toBe('yellow'); // Implicit 30s timeout surfaced as yellow!
-      expect(atGate2.gate2DocToken).toBeTruthy();
-
-      // 4. Maintainer Bob approves Gate 2 via DM approval card:
-      // Direct approve without checking yellow flagged decision MUST be blocked first.
-      const gate2Controller = runtime.gate.getActiveApprovalSession(
-        'export-svc',
-        'add-csv-export',
-        'gate_2',
-      )!;
-      const blockedApprove = await gate2Controller.handleCardAction({
-        operator: { open_id: 'ou_maint_b', name: 'Maintainer Bob' },
-        action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
-      });
-      expect(blockedApprove.toast?.type).toBe('warning');
-      expect(gate2Controller.isLocked()).toBe(false);
-
-      // Maintainer Bob checks all flagged yellow decisions and approves Gate 2!
-      await resolveGateViaDmCard({
-        gateEngine: runtime.gate,
-        store: sb.store,
+      const acceptSub = await runtime.gate.submitApprovalFromJson({
         projectId: 'export-svc',
         slug: 'add-csv-export',
-        gate: 'gate_2',
-        maintainerId: 'ou_maint_b',
-        maintainerName: 'Maintainer Bob',
-        decision: 'approve',
-        remark: 'Confirmed 30s batch stream flush timeout is acceptable',
+        phase: 'acceptance',
+        replyToMessageId: 'om_csv_root',
+        submission: {
+          title: 'Add UTF-8 CSV Export',
+          goal: 'Implemented and verified UTF-8 BOM CSV exporter with 0 Must Fix.',
+          items: [
+            {
+              id: 'verified_bom',
+              tier: 'green',
+              takeaway: 'Verified UTF-8 BOM prefix and RFC 4180 quoting in live tests',
+              key: 'All unit and live CLI assertions passed cleanly.',
+              full: 'Ran vitest and node smoke check; output begins with 0xEF 0xBB 0xBF.',
+            },
+          ],
+        },
       });
+      expect(acceptSub.phase).toBe('acceptance');
+      expect(acceptSub.approvalCardId).not.toBe(planSub.approvalCardId);
 
-      // Both Alice and Bob's Gate-2 DM cards lock in-place from the decision!
-      expect(gate2Controller.isLocked()).toBe(true);
-      const aliceGate2Card = sb.feishu.cards.get(
-        gate2Controller.getDispatchedCards().get('ou_maint_a')!.cardId,
-      );
-      expect(JSON.stringify(aliceGate2Card)).toContain('Handled by Maintainer Bob: Approved');
-
+      // 6. Maintainer clicks `[ Approve ]` on Acceptance Card -> Orchestrator runs `spec-sync`,
+      //    SingleRepoMerger merges onto `develop`, tears down worktree, and syncs `<repo>/spec/` Cloud Docs!
+      const acceptApproved = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_b', name: 'Carol Maintainer' },
+        action: {
+          value: {
+            approvalSessionId: acceptSub.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      expect(acceptApproved.toast?.type).toBe('success');
       await runtime.gate.whenIdle();
 
-      // 5. Verify paired Spec & Code baseBranch (`develop`) merge, Cloud Docs archive, and Merged card!
-      const mergedTask = sb.store.readWorkflowState('export-svc', 'add-csv-export');
-      expect(mergedTask.stage).toBe('merged');
-      expect(mergedTask.specCommitSha).toBeTruthy();
-      expect(mergedTask.codeCommitSha).toBeTruthy();
+      expect(seenWakePrompts[1]).toContain('[System Approval Verified]');
+      expect(seenWakePrompts[1]).toContain('phase: acceptance');
 
-      const specRepoPath = runtime.worktreeManager.getSpecRepoPath('export-svc');
-      const livingCsvSpec = await fs.readFile(
-        path.join(specRepoPath, 'specs', 'export', 'csv.md'),
+      const mergedState = sb.store.readWorkflowState('export-svc', 'add-csv-export');
+      expect(mergedState.stage).toBe('merged');
+      expect(mergedState.codeCommitSha).toBeTruthy();
+
+      // Target repository `develop` now carries BOTH the implemented code AND `<repo>/spec/` atomically!
+      const targetCode = await fs.readFile(path.join(sb.targetRepoPath, 'src', 'export.ts'), 'utf8');
+      expect(targetCode).toContain('\\uFEFF');
+      const targetSpec = await fs.readFile(
+        path.join(sb.targetRepoPath, 'spec', 'specs', 'export', 'csv.md'),
         'utf8',
       );
-      expect(livingCsvSpec).toContain('wrap string fields containing commas in double quotes');
-      const mergedImpl = await fs.readFile(
-        path.join(sb.targetRepoPath, 'src', 'add-csv-export.ts'),
-        'utf8',
-      );
-      expect(mergedImpl).toContain('implemented_add_csv_export');
+      expect(targetSpec).toContain('UTF-8 BOM');
 
-      // Cloud Docs mirrored living specs & moved changes/add-csv-export to changes/archive/
-      const mirrorSnap = runtime.gate.getMirror('export-svc').getSnapshot();
-      expect(mirrorSnap.documents['OVERVIEW']).toBeTruthy();
-      expect(mirrorSnap.documents['specs/export/csv']).toBeTruthy();
+      // Flattened worktree was torn down cleanly
+      await expect(fs.access(worktreePath)).rejects.toThrow();
+
+      // Living `<repo>/spec/` Cloud Docs mirror was synced and change folder moved to archive
       expect(sb.feishu.movedFolders.length).toBeGreaterThanOrEqual(1);
 
-      // Thread progress card archived cleanly to `Merged` with ZERO buttons (and no Revert button)
-      const progressController = runtime.gate.getProgressCard('export-svc', 'add-csv-export')!;
-      expect(progressController.getState().stage).toBe('merged');
-      const progressCardJson = JSON.stringify(
-        sb.feishu.cards.get(progressController.getCardId()!),
-      );
-      expect(progressCardJson).toContain('Merged');
-      expect(progressCardJson).not.toContain('Revert');
-      expect(progressCardJson).not.toContain('"tag":"button"');
-
-      // 6. Maintainer triggers paired `git revert` (non-Maintainer rejected, Maintainer succeeds)!
-      const unauthRevert = await runtime.gate.revertMergedTask({
+      // 7. Maintainer executes single-repo Revert -> reverts both code and `<repo>/spec/` atomically!
+      const nonMaintRevert = await runtime.gate.revertMergedTask({
         projectId: 'export-svc',
         taskSlug: 'add-csv-export',
         operatorId: 'ou_member_1',
-        specCommitSha: mergedTask.specCommitSha!,
-        codeCommitSha: mergedTask.codeCommitSha!,
+        codeCommitSha: mergedState.codeCommitSha,
       });
-      expect(unauthRevert.ok).toBe(false);
+      expect(nonMaintRevert.ok).toBe(false);
 
-      const revertRes = await runtime.gate.revertMergedTask({
+      const maintRevert = await runtime.gate.revertMergedTask({
         projectId: 'export-svc',
         taskSlug: 'add-csv-export',
         operatorId: 'ou_maint_a',
-        specCommitSha: mergedTask.specCommitSha!,
-        codeCommitSha: mergedTask.codeCommitSha!,
+        codeCommitSha: mergedState.codeCommitSha,
       });
-      expect(revertRes.ok).toBe(true);
-      const revertedTask = sb.store.readWorkflowState('export-svc', 'add-csv-export');
-      expect(revertedTask.stage).toBe('reverted');
-      expect(revertedTask.revertSpecCommitSha).toBeTruthy();
-      expect(revertedTask.revertCodeCommitSha).toBeTruthy();
+      expect(maintRevert.ok).toBe(true);
+      expect(maintRevert.revertCodeCommitSha).toBeTruthy();
+      expect(sb.store.readWorkflowState('export-svc', 'add-csv-export').stage).toBe('reverted');
+
+      const revertedCode = await fs.readFile(path.join(sb.targetRepoPath, 'src', 'export.ts'), 'utf8');
+      expect(revertedCode).not.toContain('\\uFEFF');
     } finally {
       await runtime.dispose();
     }
-  });
+  }, 25_000);
 
-  it('processes batch inline Cloud Doc comments on Gate-1 [ Request Changes ], maps quotes to canonical Git files, resolves comment threads, and renders Round 2 with Revision Delta and collapsed untouched sections', async () => {
+  it('bundles Cloud Doc inline comments on [ Submit Changes ] into [System Revision Requested] wake, and auto-supersedes stale pending Approval Cards on follow-up rounds', async () => {
     const sb = await createWorkflowTestSandbox({
-      projectId: 'export-svc',
+      projectId: 'rev-proj',
       baseBranch: 'develop',
       initialized: true,
       maintainers: ['ou_maint_a'],
       members: ['ou_member_1'],
     });
 
+    const seenWakePrompts: string[] = [];
+    sb.fauxOrch.setResponses([
+      (ctx) => {
+        seenWakePrompts.push(JSON.stringify(ctx.messages.at(-1)));
+        return fauxAssistantMessage('Got your inline feedback; updating the plan now.');
+      },
+    ]);
+
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
       models: sb.models,
-      auditorModel: sb.auditorModel,
-      bashExecutor: createSimulatedCliBashExecutor().bashExecutor,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
     });
 
     try {
-      const task = await runtime.gate.startWorkflowIntake({
-        projectId: 'export-svc',
-        slug: 'batch-comment-rev',
-        threadId: 'omt_batch_1',
-        rootMessageId: 'om_root_batch_1',
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'rev-proj',
+        slug: 'refine-auth',
+        threadId: 'omt_rev_1',
+        rootMessageId: 'om_rev_root',
         requesterId: 'ou_member_1',
       });
 
-      const changeDir = await writeChangeFilesInWorktree({
-        specWorktreePath: task.specWorktreePath!,
-        slug: 'batch-comment-rev',
-        proposalMd: [
-          '# Change Proposal: Batch Export & Audit Logging',
-          '',
-          '## Why',
-          'Export filtered rows up to 5,000 items per batch and log export downloads.',
-          '',
-          '## Affected Capabilities',
-          '- `export/csv.md` (new)',
-          '- `audit/download-log.md` (new)',
-          '',
-          '## Out of Scope',
-          '- Scheduled email delivery',
-          '',
-        ].join('\n'),
-        tasksMd: '- [ ] 1.1 Implement CSV batch limit and download audit entry\n',
-        deltaSpecs: {
-          'export/csv.md': [
-            '# CSV Batch Export',
-            '',
-            '## Purpose & Scope',
-            'Owns CSV export pagination and delimiter rules.',
-            '',
-            '## Requirements & Scenarios',
-            '',
-            '### Batch Row Ceiling',
-            'Each CSV export request SHALL return at most 5,000 rows.',
-            '',
-            '### Column Delimiter',
-            'Exports MUST separate columns using ASCII comma delimiters.',
-            '',
-          ].join('\n'),
-          'audit/download-log.md': [
-            '# Export Download Audit Log',
-            '',
-            '## Purpose & Scope',
-            'Records every export download event.',
-            '',
-            '## Requirements & Scenarios',
-            '',
-            '### Immutable Download Entry',
-            'Every completed export MUST append an immutable operator timestamp entry.',
-            '',
-          ].join('\n'),
+      // Round 1 Plan Review card
+      const r1 = await runtime.gate.submitApprovalFromJson({
+        projectId: 'rev-proj',
+        slug: 'refine-auth',
+        phase: 'plan',
+        replyToMessageId: 'om_rev_root',
+        submission: {
+          title: 'Refine Auth Tokens',
+          goal: 'Shorten session TTL to 15 minutes.',
+          items: [
+            {
+              id: 'ttl_15m',
+              tier: 'green',
+              takeaway: 'Set access token TTL to 15 minutes',
+              key: 'Reduces exposure window.',
+              full: 'Access tokens SHALL expire after 15 minutes.',
+            },
+          ],
         },
       });
 
-      const round1 = await runtime.gate.submitGate1ForReview('export-svc', 'batch-comment-rev');
-      expect(round1.round).toBe(1);
-      expect(round1.riskTier).toBe('green');
-
-      // Review Cloud Doc MUST stay locked against accidental rewrites while Maintainers comment.
-      const mirror = runtime.gate.getMirror('export-svc');
-      expect(mirror.isReviewDocLocked(round1.reviewDocId)).toBe(true);
-      await expect(
-        mirror.publishReviewDocForGate({
-          changeSlug: 'batch-comment-rev',
-          reviewInput: {
-            gate: 'gate_1',
-            taskSlug: 'batch-comment-rev',
-            title: 'Attempted background overwrite',
-            revisionRound: 1,
-            goalSummary: 'Should fail while locked.',
-            outOfScope: [],
-            removedOrBreaking: [],
-            items: [],
-          },
-          allowUnlockForNextRound: false,
-        }),
-      ).rejects.toBeInstanceOf(ReviewDocLockedError);
-
-      // Maintainer highlights 3 passages across `proposal.md` and `specs/export/csv.md`
-      // (leaving `specs/audit/download-log.md` untouched!).
-      sb.feishu.seedDocComments(round1.reviewDocId, [
+      // Seed 2 unresolved Cloud Doc inline comments on Round 1's Review Doc
+      sb.feishu.seedDocComments(r1.reviewDocToken, [
         {
           commentId: 'cmt_1',
           userId: 'ou_maint_a',
           isWhole: false,
           isSolved: false,
-          quote: 'Export filtered rows up to 5,000 items per batch',
-          replies: [{ replyId: 'r_1', text: 'Raise the batch cap in proposal Why to 10,000 items.' }],
+          quote: 'Access tokens SHALL expire after 15 minutes.',
+          replies: [{ replyId: 'rep_1', userId: 'ou_maint_a', text: 'Make TTL 30 minutes instead.' }],
         },
         {
           commentId: 'cmt_2',
           userId: 'ou_maint_a',
           isWhole: false,
           isSolved: false,
-          quote: 'Each CSV export request SHALL return at most 5,000 rows.',
-          replies: [{ replyId: 'r_2', text: 'Update this clause to 10,000 rows.' }],
-        },
-        {
-          commentId: 'cmt_3',
-          userId: 'ou_maint_a',
-          isWhole: false,
-          isSolved: false,
-          quote: 'Exports MUST separate columns using ASCII comma delimiters.',
-          replies: [{ replyId: 'r_3', text: 'Clarify CRLF line endings per RFC 4180.' }],
+          quote: 'Reduces exposure window.',
+          replies: [{ replyId: 'rep_2', userId: 'ou_maint_a', text: 'Document refresh-token rotation too.' }],
         },
       ]);
 
-      // Queue Orchestrator tool calls to edit `proposal.md` and `specs/export/csv.md` ONLY.
-      const updatedProposal = [
-        '# Change Proposal: Batch Export & Audit Logging',
-        '',
-        '## Why',
-        'Export filtered rows up to 10,000 items per batch and log export downloads.',
-        '',
-        '## Affected Capabilities',
-        '- `export/csv.md` (new)',
-        '- `audit/download-log.md` (new)',
-        '',
-        '## Out of Scope',
-        '- Scheduled email delivery',
-        '',
-      ].join('\n');
-
-      const updatedCsvSpec = [
-        '# CSV Batch Export',
-        '',
-        '## Purpose & Scope',
-        'Owns CSV export pagination and delimiter rules.',
-        '',
-        '## Requirements & Scenarios',
-        '',
-        '### Batch Row Ceiling',
-        'Each CSV export request SHALL return at most 10,000 rows.',
-        '',
-        '### Column Delimiter',
-        'Exports MUST separate columns using ASCII comma delimiters and terminate rows with CRLF per RFC 4180.',
-        '',
-      ].join('\n');
-
-      sb.fauxOrch.setResponses([
-        (ctx) => {
-          const prompt = JSON.stringify(ctx.messages);
-          // Verify quote-to-canonical-file mapping reached Orchestrator!
-          expect(prompt).toContain('proposal.md:');
-          expect(prompt).toContain('specs/export/csv.md:');
-          return fauxAssistantMessage(
-            [
-              fauxToolCall('write', {
-                path: path.join(changeDir, 'proposal.md'),
-                content: updatedProposal,
-              }),
-              fauxToolCall('write', {
-                path: path.join(changeDir, 'specs', 'export', 'csv.md'),
-                content: updatedCsvSpec,
-              }),
-            ],
-            { stopReason: 'toolUse' },
-          );
-        },
-        fauxAssistantMessage(
-          [
-            'Updated batch ceiling to 10,000 rows and specified RFC 4180 CRLF endings.',
-            '',
-            '```json',
-            JSON.stringify(
-              {
-                resolutions: {
-                  cmt_1: 'Raised proposal.md batch limit to 10,000 items.',
-                  cmt_2: 'Updated Batch Row Ceiling clause to 10,000 rows.',
-                  cmt_3: 'Added explicit RFC 4180 CRLF line-ending requirement.',
-                },
-              },
-              null,
-              2,
-            ),
-            '```',
-          ].join('\n'),
-        ),
-      ]);
-
-      // Maintainer clicks `[ Request Changes ]` on the DM approval card.
-      const reqChangesRes = await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+      // Reviewer clicks `[ Submit Changes ]` with inline card feedback
+      const submitRes = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
         action: {
           value: {
-            approvalSessionId: round1.approvalSessionId,
-            projectId: 'export-svc',
-            taskSlug: 'batch-comment-rev',
-            gate: 'gate_1',
-            revisionRound: 1,
-            action: APPROVAL_CARD_ACTIONS.REQUEST_CHANGES,
+            approvalSessionId: r1.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
+          },
+          form_value: {
+            feedback: 'Also align the logout invalidation section.',
           },
         },
       });
-      expect(reqChangesRes.toast?.type).toBe('info');
-
+      expect(submitRes.toast?.type).toBe('info');
+      expect(submitRes.toast?.content).toContain('2 Cloud Doc comments');
       await runtime.gate.whenIdle();
 
-      // 1. All 3 inline comments replied to & marked `is_solved = true`
-      expect(sb.feishu.postedCommentReplies.map((r) => r.commentId)).toEqual([
-        'cmt_1',
-        'cmt_2',
-        'cmt_3',
-      ]);
-      expect(sb.feishu.solvedCommentIds.map((s) => s.commentId)).toEqual([
-        'cmt_1',
-        'cmt_2',
-        'cmt_3',
-      ]);
+      expect(seenWakePrompts).toHaveLength(1);
+      expect(seenWakePrompts[0]).toContain('[System Revision Requested]');
+      expect(seenWakePrompts[0]).toContain('Also align the logout invalidation section.');
+      expect(seenWakePrompts[0]).toContain('Make TTL 30 minutes instead.');
+      expect(seenWakePrompts[0]).toContain('Document refresh-token rotation too.');
+      expect(sb.store.readWorkflowState('rev-proj', 'refine-auth').stage).toBe('intake');
 
-      // 2. Canonical Git files inside Spec worktree updated
-      const diskCsv = await fs.readFile(
-        path.join(changeDir, 'specs', 'export', 'csv.md'),
-        'utf8',
-      );
-      expect(diskCsv).toContain('10,000 rows');
-      expect(diskCsv).toContain('CRLF per RFC 4180');
+      // Orchestrator posts Round 2
+      const r2 = await runtime.gate.submitApprovalFromJson({
+        projectId: 'rev-proj',
+        slug: 'refine-auth',
+        phase: 'plan',
+        replyToMessageId: 'om_rev_root',
+        submission: {
+          title: 'Refine Auth Tokens',
+          goal: 'Set session TTL to 30 minutes with refresh rotation.',
+          revisionDeltas: [
+            {
+              priorFeedback: 'Make TTL 30 minutes instead.',
+              resolutionSummary: 'Updated access token TTL to 30 minutes.',
+            },
+          ],
+          items: [
+            {
+              id: 'ttl_30m',
+              tier: 'green',
+              takeaway: 'Set access token TTL to 30 minutes with refresh rotation',
+              key: 'Matches reviewer feedback.',
+              full: 'Access tokens SHALL expire after 30 minutes.',
+            },
+          ],
+        },
+      });
+      expect(r2.round).toBe(2);
 
-      // 3. Round 2 published with pinned `Revision Delta vs. Last Review (Round 2)` callout
-      //    and untouched `specs/audit/download-log.md` section collapsed (`folded: true`)!
-      const round2Task = sb.store.readWorkflowState('export-svc', 'batch-comment-rev');
-      expect(round2Task.stage).toBe('plan_review');
-      expect(round2Task.revisionRound).toBe(2);
+      // Instead of clicking R2's buttons, user discusses in-thread and Orchestrator posts Round 3 ->
+      // R2 card MUST be automatically superseded in-place!
+      const r3 = await runtime.gate.submitApprovalFromJson({
+        projectId: 'rev-proj',
+        slug: 'refine-auth',
+        phase: 'plan',
+        replyToMessageId: 'om_rev_root',
+        submission: {
+          title: 'Refine Auth Tokens',
+          goal: 'Set session TTL to 30 minutes and add immediate revoke.',
+          items: [
+            {
+              id: 'ttl_30m_v3',
+              tier: 'green',
+              takeaway: 'Set access token TTL to 30 minutes with immediate revoke',
+              key: 'Updated after thread chat.',
+              full: 'Access tokens SHALL expire after 30 minutes and revoke immediately on logout.',
+            },
+          ],
+        },
+      });
+      expect(r3.round).toBe(3);
 
-      const round2Doc = sb.feishu.docs.get(round2Task.gate1DocToken!)!;
-      const docPlain = sb.feishu.extractDocPlainText(round2Task.gate1DocToken!);
-      expect(docPlain).toContain('Revision Delta vs. Last Review (Round 2)');
-      expect(docPlain).toContain('Raised proposal.md batch limit to 10,000 items.');
+      // Round 2 card in FakeFeishuEnvironment was updated to `Superseded by Round 3` and rejects clicks!
+      const r2CardJson = JSON.stringify(sb.feishu.cards.get(r2.approvalCardId));
+      expect(r2CardJson).toContain('Superseded by Round 3');
 
-      const l1Headings = round2Doc.blocks.filter((b) => b.block_type === DocxBlockType.Heading1);
-      const untouchedAuditHeading = l1Headings.find((b) =>
-        (b.heading1?.elements.map((e) => e.text_run?.content ?? '').join('') ?? '').includes(
-          'immutable operator timestamp entry',
-        ),
-      );
-      expect(untouchedAuditHeading).toBeDefined();
-      expect(untouchedAuditHeading?.heading1?.style?.folded).toBe(true);
+      const staleClick = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        action: {
+          value: {
+            approvalSessionId: r2.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      expect(staleClick.toast?.type).toBe('info');
+      expect(staleClick.toast?.content).toContain('Superseded by Round 3');
     } finally {
       await runtime.dispose();
     }
-  });
+  }, 20_000);
 
-  it('runs Gate-2 [ Request Changes ] uniformly in the existing Code worktree (keeping Spec untouched for bugfixes, updating changes/<slug>/ with Spec Delta Since Gate 1 surfacing for requirement tweaks, and never auto-promoting into CONSTITUTION.md)', async () => {
+  it('merges zero-code spec-only plans (no tasks.md) directly after Plan [ Approve ] + spec-sync archive', async () => {
     const sb = await createWorkflowTestSandbox({
-      projectId: 'export-svc',
-      baseBranch: 'develop',
+      projectId: 'docs-only-proj',
+      baseBranch: 'main',
       initialized: true,
       maintainers: ['ou_maint_a'],
       members: ['ou_member_1'],
     });
 
-    const coderPrompts: string[] = [];
-    const { bashExecutor } = createSimulatedCliBashExecutor({
-      onCoderRun: async ({ req, round, codeWorktreePath, specWorktreePath, slug }) => {
-        coderPrompts.push(req.command);
-        await fs.mkdir(path.join(codeWorktreePath, 'src'), { recursive: true });
-        await fs.writeFile(
-          path.join(codeWorktreePath, 'src', 'pagination.ts'),
-          `export const paginationBuildRound = ${round};\n`,
-          'utf8',
-        );
-        await runGit(codeWorktreePath, ['add', '-A']);
-        const st = await runGit(codeWorktreePath, ['status', '--porcelain']);
-        if (st.stdout.trim().length > 0) {
-          await runGit(codeWorktreePath, ['commit', '-m', `Coder pass ${round}`]);
-        }
-        const tasksFile = path.join(specWorktreePath, 'changes', slug, 'tasks.md');
-        const raw = await fs.readFile(tasksFile, 'utf8');
-        await fs.writeFile(tasksFile, raw.replace(/^-\s*\[\s\]\s+/gm, '- [x] '), 'utf8');
-      },
-    });
-
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
       models: sb.models,
-      auditorModel: sb.auditorModel,
-      bashExecutor,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
     });
 
     try {
-      const task = await runtime.gate.startWorkflowIntake({
-        projectId: 'export-svc',
-        slug: 'page-orders',
-        threadId: 'omt_orders_1',
-        rootMessageId: 'om_root_orders_1',
-        requesterId: 'ou_member_1',
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'docs-only-proj',
+        slug: 'bootstrap-baseline',
+        threadId: 'omt_zero_code',
+        rootMessageId: 'om_zero_code',
+        requesterId: 'ou_maint_a',
       });
 
-      const changeDir = await writeChangeFilesInWorktree({
-        specWorktreePath: task.specWorktreePath!,
-        slug: 'page-orders',
-        proposalMd: [
-          '# Change Proposal: Paginate Order History',
-          '',
-          '## Why',
-          'Support paginated order history queries.',
-          '',
-          '## Affected Capabilities',
-          '- `orders/pagination.md` (new)',
-          '',
-          '## Out of Scope',
-          '- GraphQL subscriptions',
-          '',
-        ].join('\n'),
-        tasksMd: '- [ ] 1.1 Implement page-number pagination endpoint\n',
+      const worktreePath = runtime.worktreeManager.getWorktreePath(
+        'docs-only-proj',
+        'bootstrap-baseline',
+      );
+      // Zero-code change: `proposal.md` + delta spec, intentionally OMITTING `tasks.md`!
+      await writeChangeFilesInWorktree({
+        worktreePath,
+        slug: 'bootstrap-baseline',
+        proposalMd: '# Change Proposal: Bootstrap Baseline Spec\n\n## Why\nCapture foundational baseline.\n',
         deltaSpecs: {
-          'orders/pagination.md': [
-            '# Order Pagination',
-            '',
-            '## Purpose & Scope',
-            'Owns order list pagination.',
-            '',
-            '## Requirements & Scenarios',
-            '',
-            '### Page Number Query',
-            'The endpoint SHALL accept 1-based `page` and `pageSize` parameters.',
-            '',
-          ].join('\n'),
+          'core/overview.md': '# Core Overview\n\n### Baseline\nSystem SHALL maintain clean architecture.\n',
+        },
+      });
+      await runGit(worktreePath, ['add', '-A']);
+      await runGit(worktreePath, ['commit', '-m', 'plan(bootstrap-baseline): initial baseline']);
+
+      sb.fauxOrch.setResponses([
+        async () => {
+          await fs.mkdir(path.join(worktreePath, 'spec', 'specs', 'core'), { recursive: true });
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'OVERVIEW.md'),
+            '# System Overview\n\nBaseline captured.\n',
+            'utf8',
+          );
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'CONSTITUTION.md'),
+            '# Project Constitution\n\nInvariants captured.\n',
+            'utf8',
+          );
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'specs', 'core', 'overview.md'),
+            '# Core Overview\n\n### Baseline\nSystem SHALL maintain clean architecture.\n',
+            'utf8',
+          );
+          await fs.mkdir(path.join(worktreePath, 'spec', 'changes', 'archive'), { recursive: true });
+          await runGit(worktreePath, [
+            'mv',
+            'spec/changes/bootstrap-baseline',
+            'spec/changes/archive/2026-12-23-bootstrap-baseline',
+          ]);
+          await runGit(worktreePath, ['add', '-A']);
+          await runGit(worktreePath, ['commit', '-m', 'sync(bootstrap-baseline): merge baseline spec']);
+          return fauxAssistantMessage('Baseline spec synced and archived.');
+        },
+      ]);
+
+      const planSub = await runtime.gate.submitApprovalFromJson({
+        projectId: 'docs-only-proj',
+        slug: 'bootstrap-baseline',
+        phase: 'plan',
+        replyToMessageId: 'om_zero_code',
+        submission: {
+          title: 'Bootstrap Baseline Spec',
+          goal: 'Capture foundational OVERVIEW.md and CONSTITUTION.md.',
+          items: [
+            {
+              id: 'baseline_overview',
+              tier: 'green',
+              takeaway: 'Establish foundational OVERVIEW.md and CONSTITUTION.md',
+              key: 'Zero-code baseline capture requires no tasks.md.',
+              full: 'Creates spec/OVERVIEW.md, spec/CONSTITUTION.md, and spec/specs/core/overview.md.',
+            },
+          ],
         },
       });
 
-      const specPath = path.join(changeDir, 'specs', 'orders', 'pagination.md');
-      const constitutionPath = path.join(task.specWorktreePath!, 'CONSTITUTION.md');
-      const specBeforeGate1 = await fs.readFile(specPath, 'utf8');
-      const constitutionBefore = await fs.readFile(constitutionPath, 'utf8');
-
-      // Pass Gate 1 -> run Coder + Reviewer -> reach Gate-2 Round 1.
-      const g1 = await runtime.gate.submitGate1ForReview('export-svc', 'page-orders');
-      await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+      const approved = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Maintainer A' },
         action: {
           value: {
-            approvalSessionId: g1.approvalSessionId,
-            projectId: 'export-svc',
-            taskSlug: 'page-orders',
-            gate: 'gate_1',
-            revisionRound: 1,
+            approvalSessionId: planSub.approvalSessionId,
             action: APPROVAL_CARD_ACTIONS.APPROVE,
           },
         },
       });
+      expect(approved.toast?.type).toBe('success');
       await runtime.gate.whenIdle();
 
-      const atGate2R1 = sb.store.readWorkflowState('export-svc', 'page-orders');
-      expect(atGate2R1.stage).toBe('outcome_review');
-      const codeWorktreeBeforeBugfix = atGate2R1.codeWorktreePath!;
+      const finalState = sb.store.readWorkflowState('docs-only-proj', 'bootstrap-baseline');
+      expect(finalState.stage).toBe('merged');
+      expect(finalState.codeCommitSha).toBeTruthy();
 
-      // Part A: Gate-2 implementation bug rejection -> Bot leaves Spec untouched + incremental Coder+Reviewer fix!
-      sb.fauxOrch.setResponses([
-        fauxAssistantMessage('Pure implementation off-by-one bug; active Spec delta requires no edits.'),
-      ]);
-      sb.feishu.seedDocComments(atGate2R1.gate2DocToken!, [
-        {
-          commentId: 'cmt_bug_1',
-          userId: 'ou_maint_a',
-          isWhole: false,
-          isSolved: false,
-          quote: 'Fresh-session Reviewer verified all scenarios',
-          replies: [
+      const overview = await fs.readFile(path.join(sb.targetRepoPath, 'spec', 'OVERVIEW.md'), 'utf8');
+      expect(overview).toContain('Baseline captured.');
+      await expect(fs.access(worktreePath)).rejects.toThrow();
+    } finally {
+      await runtime.dispose();
+    }
+  }, 20_000);
+
+  it('enforces requester/Maintainer permissions on [ Abandon & Close ] and requires 2-step override reason for red Blocking Issues', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'guard-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1', 'ou_member_2'],
+    });
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'guard-proj',
+        slug: 'red-blocker',
+        threadId: 'omt_guard_1',
+        rootMessageId: 'om_guard_1',
+        requesterId: 'ou_member_1',
+      });
+
+      const redSub = await runtime.gate.submitApprovalFromJson({
+        projectId: 'guard-proj',
+        slug: 'red-blocker',
+        phase: 'plan',
+        replyToMessageId: 'om_guard_1',
+        submission: {
+          title: 'Red Blocker Check',
+          goal: 'Verify blocking finding override protection.',
+          blockingFindings: ['Unapproved third-party dependency outside CONSTITUTION.md'],
+          items: [
             {
-              replyId: 'r_bug_1',
-              text: 'Off-by-one bug when page=1 returns duplicate trailing item on empty filter.',
+              id: 'dep_check',
+              tier: 'yellow',
+              takeaway: 'Confirm unapproved dependency exception',
+              key: 'Needs explicit override.',
+              full: 'Adds external package.',
             },
           ],
         },
-      ]);
-
-      const gate2R1Session = runtime.gate.getActiveApprovalSession(
-        'export-svc',
-        'page-orders',
-        'gate_2',
-      )!;
-      const g2R1SessionId = (
-        sb.feishu.cards.get(gate2R1Session.getDispatchedCards().get('ou_maint_a')!.cardId)!
-          .body.elements.find((e) => e.tag === 'form') as unknown as {
-          elements: Array<{ value?: { approvalSessionId?: string } }>;
-        }
-      )?.elements
-        .flatMap((el) => ('columns' in el ? (el as { columns: Array<{ elements: Array<{ value?: { approvalSessionId?: string } }> }> }).columns.flatMap((c) => c.elements) : [el]))
-        .find((el) => el.value?.approvalSessionId)?.value?.approvalSessionId;
-      expect(g2R1SessionId).toBeTruthy();
-
-      await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-        action: {
-          value: {
-            approvalSessionId: g2R1SessionId,
-            projectId: 'export-svc',
-            taskSlug: 'page-orders',
-            gate: 'gate_2',
-            revisionRound: 1,
-            action: APPROVAL_CARD_ACTIONS.REQUEST_CHANGES,
-          },
-        },
       });
-      await runtime.gate.whenIdle();
-
-      // Verify Spec & CONSTITUTION remained 100% untouched, Code worktree kept & updated,
-      // comment resolved, and Gate-2 Round 2 published!
-      expect(await fs.readFile(specPath, 'utf8')).toBe(specBeforeGate1);
-      expect(await fs.readFile(constitutionPath, 'utf8')).toBe(constitutionBefore);
-      expect(coderPrompts).toHaveLength(2);
-      expect(coderPrompts[1]).toContain('Off-by-one bug');
-      expect(sb.feishu.solvedCommentIds.some((c) => c.commentId === 'cmt_bug_1')).toBe(true);
-
-      const atGate2R2 = sb.store.readWorkflowState('export-svc', 'page-orders');
-      expect(atGate2R2.stage).toBe('outcome_review');
-      expect(atGate2R2.revisionRound).toBe(2);
-      expect(atGate2R2.codeWorktreePath).toBe(codeWorktreeBeforeBugfix);
-      expect(sb.feishu.extractDocPlainText(atGate2R2.gate2DocToken!)).toContain(
-        'Revision Delta vs. Last Review (Round 2)',
-      );
-
-      // Part B: Gate-2 requirement change rejection (in Chinese without English regex keywords!)
-      // -> Bot updates `changes/page-orders/` + runs incremental Coder + fresh Reviewer directly in the EXISTING Code worktree + publishes Gate-2 Round 3 with `Spec Delta Since Gate 1`!
-      sb.fauxAuditor.setResponses(
-        Array.from({ length: 16 }, () =>
-          fauxAssistantMessage('Deterministic pre-review complete.'),
-        ),
-      );
-      sb.fauxOrch.setResponses([
-        fauxAssistantMessage(
-          [
-            fauxToolCall('write', {
-              path: specPath,
-              content: [
-                '# Order Pagination',
-                '',
-                '## Purpose & Scope',
-                'Owns cursor-based order list pagination.',
-                '',
-                '## Requirements & Scenarios',
-                '',
-                '### Cursor Query',
-                'The endpoint SHALL accept opaque `cursor` and `limit` query parameters.',
-                '',
-              ].join('\n'),
-            }),
-          ],
-          { stopReason: 'toolUse' },
-        ),
-        fauxAssistantMessage('Switched order pagination delta spec to opaque cursors for incremental Gate-2 rework.'),
-      ]);
-
-      await resolveGateViaDmCard({
-        gateEngine: runtime.gate,
-        store: sb.store,
-        projectId: 'export-svc',
-        slug: 'page-orders',
-        gate: 'gate_2',
-        maintainerId: 'ou_maint_a',
-        maintainerName: 'Maintainer Alice',
-        decision: 'request_changes',
-        remark: '把订单分页从 1-based 页码改成不透明游标 cursor 分页。',
-      });
-      await runtime.gate.whenIdle();
-
-      // Code worktree & `specovo/code/page-orders` branch remain intact for incremental rework!
-      await expect(fs.access(codeWorktreeBeforeBugfix)).resolves.toBeUndefined();
-      expect(await branchExists(sb.targetRepoPath, 'specovo/code/page-orders')).toBe(true);
-
-      // Zero heuristic auto-promotion into CONSTITUTION.md!
-      expect(await fs.readFile(constitutionPath, 'utf8')).toBe(constitutionBefore);
-
-      // Incremental Coder + fresh Reviewer ran and published Gate-2 Round 3 (`outcome_review`) with `Spec Delta Since Gate 1`!
-      expect(coderPrompts).toHaveLength(3);
-      expect(await fs.readFile(specPath, 'utf8')).toContain('opaque `cursor`');
-      const atGate2R3 = sb.store.readWorkflowState('export-svc', 'page-orders');
-      expect(atGate2R3.stage).toBe('outcome_review');
-      expect(atGate2R3.revisionRound).toBe(3);
-      expect(atGate2R3.codeWorktreePath).toBe(codeWorktreeBeforeBugfix);
-      expect(atGate2R3.riskTier).toBe('yellow');
-      const gate2R3Plain = sb.feishu.extractDocPlainText(atGate2R3.gate2DocToken!);
-      expect(gate2R3Plain).toContain('Spec Delta Since Gate 1');
-      expect(gate2R3Plain).toContain('changes/page-orders/specs/orders/pagination.md');
-    } finally {
-      await runtime.dispose();
-    }
-  });
-
-  it('serializes concurrent Gate-2 merges Spec-first and reconciles post-advance Code conflicts via Coder + fresh-session Reviewer before atomically advancing both base branches', async () => {
-    const sb = await createWorkflowTestSandbox({
-      projectId: 'export-svc',
-      baseBranch: 'develop',
-      initialized: true,
-      maintainers: ['ou_maint_a'],
-      members: ['ou_member_1', 'ou_member_2'],
-    });
-
-    let reconciliationCoderInvoked = false;
-    let reconciliationReviewerInvoked = false;
-
-    const { bashExecutor } = createSimulatedCliBashExecutor({
-      onCoderRun: async ({ req, codeWorktreePath, specWorktreePath, slug }) => {
-        const exportTsPath = path.join(codeWorktreePath, 'src', 'export.ts');
-        if (req.command.includes('Post-advance Spec-first merge reconciliation')) {
-          reconciliationCoderInvoked = true;
-          // Verify Spec-first invariant: Task A's synced living spec is ALREADY present in Task B's Spec worktree!
-          const syncedOverview = await fs.readFile(
-            path.join(specWorktreePath, 'OVERVIEW.md'),
-            'utf8',
-          );
-          expect(syncedOverview).toContain('export/bom.md');
-
-          // Resolve Git conflict combining Task A (UTF-8 BOM) and Task B (RFC 4180 quoting).
-          await fs.writeFile(
-            exportTsPath,
-            [
-              'export const UTF8_BOM = "\\uFEFF";',
-              'export function exportCsv(rows: string[][]): string {',
-              '  const body = rows.map((r) => r.map((c) => `"${c}"`).join(",")).join("\\r\\n");',
-              '  return `${UTF8_BOM}${body}`;',
-              '}',
-              '',
-            ].join('\n'),
-            'utf8',
-          );
-          return;
-        }
-
-        if (slug === 'task-a-bom') {
-          await fs.writeFile(
-            exportTsPath,
-            [
-              'export const UTF8_BOM = "\\uFEFF";',
-              'export function exportCsv(rows: string[][]): string {',
-              '  return `${UTF8_BOM}${rows.map((r) => r.join(",")).join("\\n")}`;',
-              '}',
-              '',
-            ].join('\n'),
-            'utf8',
-          );
-        } else {
-          await fs.writeFile(
-            exportTsPath,
-            [
-              'export function exportCsv(rows: string[][]): string {',
-              '  return rows.map((r) => r.map((c) => `"${c}"`).join(",")).join("\\r\\n");',
-              '}',
-              '',
-            ].join('\n'),
-            'utf8',
-          );
-        }
-
-        await runGit(codeWorktreePath, ['add', '-A']);
-        await runGit(codeWorktreePath, ['commit', '-m', `Implement ${slug}`]);
-        const tasksFile = path.join(specWorktreePath, 'changes', slug, 'tasks.md');
-        const raw = await fs.readFile(tasksFile, 'utf8');
-        await fs.writeFile(tasksFile, raw.replace(/^-\s*\[\s\]\s+/gm, '- [x] '), 'utf8');
-      },
-      onReviewerRun: async ({ codeWorktreePath }) => {
-        const currentCode = await fs.readFile(path.join(codeWorktreePath, 'src', 'export.ts'), 'utf8');
-        if (currentCode.includes('UTF8_BOM') && currentCode.includes('\\r\\n')) {
-          reconciliationReviewerInvoked = true;
-        }
-        return { mustFix: [], notes: [], notVerifiedBoundaries: [], implicitDecisions: [] };
-      },
-    });
-
-    const runtime = createSpecovoWorkflowRuntime({
-      store: sb.store,
-      getClient: () => sb.feishu.client,
-      models: sb.models,
-      auditorModel: sb.auditorModel,
-      bashExecutor,
-    });
-
-    try {
-      // Both Task A and Task B branch off the initial `develop` commit in parallel (zero pre-coding lock!).
-      const taskA = await runtime.gate.startWorkflowIntake({
-        projectId: 'export-svc',
-        slug: 'task-a-bom',
-        threadId: 'omt_a',
-        rootMessageId: 'om_root_a',
-        requesterId: 'ou_member_1',
-      });
-      const taskB = await runtime.gate.startWorkflowIntake({
-        projectId: 'export-svc',
-        slug: 'task-b-quoting',
-        threadId: 'omt_b',
-        rootMessageId: 'om_root_b',
-        requesterId: 'ou_member_2',
-      });
-
-      await writeChangeFilesInWorktree({
-        specWorktreePath: taskA.specWorktreePath!,
-        slug: 'task-a-bom',
-        proposalMd: [
-          '# Change Proposal: Add UTF-8 BOM Prefix',
-          '',
-          '## Why',
-          'Prefix CSV downloads with UTF-8 BOM for spreadsheet compatibility.',
-          '',
-          '## Affected Capabilities',
-          '- `export/bom.md` (new)',
-          '',
-          '## Out of Scope',
-          '- UTF-16 encoding',
-          '',
-        ].join('\n'),
-        tasksMd: '- [ ] 1.1 Prepend UTF-8 BOM to exportCsv\n',
-        deltaSpecs: {
-          'export/bom.md': [
-            '# UTF-8 BOM Prefix',
-            '',
-            '## Purpose & Scope',
-            'Owns UTF-8 BOM header prefixing.',
-            '',
-            '## Requirements & Scenarios',
-            '',
-            '### BOM Header',
-            'CSV output MUST start with UTF-8 BOM (`\\uFEFF`).',
-            '',
-          ].join('\n'),
-        },
-      });
-
-      await writeChangeFilesInWorktree({
-        specWorktreePath: taskB.specWorktreePath!,
-        slug: 'task-b-quoting',
-        proposalMd: [
-          '# Change Proposal: Quote CSV Cells with CRLF',
-          '',
-          '## Why',
-          'Quote CSV cells and emit CRLF line breaks.',
-          '',
-          '## Affected Capabilities',
-          '- `export/quoting.md` (new)',
-          '',
-          '## Out of Scope',
-          '- Custom escape characters',
-          '',
-        ].join('\n'),
-        tasksMd: '- [ ] 1.1 Wrap cells in quotes and join rows with CRLF\n',
-        deltaSpecs: {
-          'export/quoting.md': [
-            '# CSV Cell Quoting',
-            '',
-            '## Purpose & Scope',
-            'Owns cell quoting and CRLF row delimiters.',
-            '',
-            '## Requirements & Scenarios',
-            '',
-            '### Cell Quoting',
-            'Every cell SHALL be enclosed in double quotes with CRLF row endings.',
-            '',
-          ].join('\n'),
-        },
-      });
-
-      // Approve Gate 1 on BOTH tasks so both Code worktrees build off the same base commit!
-      const g1A = await runtime.gate.submitGate1ForReview('export-svc', 'task-a-bom');
-      const g1B = await runtime.gate.submitGate1ForReview('export-svc', 'task-b-quoting');
-
-      for (const sub of [g1A, g1B]) {
-        await runtime.handleCardAction({
-          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          action: {
-            value: {
-              approvalSessionId: sub.approvalSessionId,
-              projectId: 'export-svc',
-              taskSlug: sub.slug,
-              gate: 'gate_1',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
-      }
-      await runtime.gate.whenIdle();
-
-      expect(sb.store.readWorkflowState('export-svc', 'task-a-bom').stage).toBe('outcome_review');
-      expect(sb.store.readWorkflowState('export-svc', 'task-b-quoting').stage).toBe('outcome_review');
-
-      // Task A merges at Gate 2 first, advancing `develop` on both Spec Repo and Target Code Repo.
-      await resolveGateViaDmCard({
-        gateEngine: runtime.gate,
-        store: sb.store,
-        projectId: 'export-svc',
-        slug: 'task-a-bom',
-        gate: 'gate_2',
-        maintainerId: 'ou_maint_a',
-        maintainerName: 'Maintainer Alice',
-        decision: 'approve',
-      });
-      await runtime.gate.whenIdle();
-      expect(sb.store.readWorkflowState('export-svc', 'task-a-bom').stage).toBe('merged');
-
-      // Task B merges at Gate 2 second -> triggers Spec-first sync + Coder & fresh Reviewer reconciliation!
-      await resolveGateViaDmCard({
-        gateEngine: runtime.gate,
-        store: sb.store,
-        projectId: 'export-svc',
-        slug: 'task-b-quoting',
-        gate: 'gate_2',
-        maintainerId: 'ou_maint_a',
-        maintainerName: 'Maintainer Alice',
-        decision: 'approve',
-      });
-      await runtime.gate.whenIdle();
-
-      expect(reconciliationCoderInvoked).toBe(true);
-      expect(reconciliationReviewerInvoked).toBe(true);
-
-      const finalTaskB = sb.store.readWorkflowState('export-svc', 'task-b-quoting');
-      expect(finalTaskB.stage).toBe('merged');
-      expect(finalTaskB.specCommitSha).toBeTruthy();
-      expect(finalTaskB.codeCommitSha).toBeTruthy();
-
-      // Target Code Repo primary checkout on `develop` has BOTH features cleanly reconciled without conflict markers!
-      const mergedCode = await fs.readFile(path.join(sb.targetRepoPath, 'src', 'export.ts'), 'utf8');
-      expect(mergedCode).toContain('UTF8_BOM');
-      expect(mergedCode).toContain('\\r\\n');
-      expect(mergedCode).not.toContain('<<<<<<<');
-
-      const headSha = await getRefSha(sb.targetRepoPath, 'refs/heads/develop');
-      expect(headSha).toBe(finalTaskB.codeCommitSha);
-    } finally {
-      await runtime.dispose();
-    }
-  });
-
-  it('enforces requester/Maintainer permissions on [ Abandon & Close ], and blocks direct approval of red Blocking Issues without two-step override + reason', async () => {
-    const sb = await createWorkflowTestSandbox({
-      projectId: 'export-svc',
-      baseBranch: 'develop',
-      initialized: true,
-      maintainers: ['ou_maint_a'],
-      members: ['ou_member_1', 'ou_member_2'],
-    });
-
-    const runtime = createSpecovoWorkflowRuntime({
-      store: sb.store,
-      getClient: () => sb.feishu.client,
-      models: sb.models,
-      auditorModel: sb.auditorModel,
-      bashExecutor: createSimulatedCliBashExecutor().bashExecutor,
-    });
-
-    try {
-      const task = await runtime.gate.startWorkflowIntake({
-        projectId: 'export-svc',
-        slug: 'bad-zod-dep',
-        threadId: 'omt_red_1',
-        rootMessageId: 'om_root_red_1',
-        requesterId: 'ou_member_1',
-      });
-
-      // Introduce prohibited `zod` in proposal -> fresh generic Subagent pre-review emits fenced JSON `red` verdict!
-      sb.fauxAuditor.setResponses([
-        fauxAssistantMessage(
-          [
-            'Independent Gate-1 pre-review detected prohibited `zod` dependency.',
-            '',
-            '```json',
-            JSON.stringify(
-              {
-                gate: 'gate_1',
-                riskTier: 'red',
-                recommendation: 'Recommend Reject',
-                summary:
-                  'Recommend Reject: CONSTITUTION.md prohibits zod; use TypeBox + node:assert.',
-                checklistItems: [],
-                blockingReasons: [
-                  'Prohibited dependency "zod" proposed against CONSTITUTION.md allowlist.',
-                ],
-              },
-              null,
-              2,
-            ),
-            '```',
-          ].join('\n'),
-        ),
-        ...Array.from({ length: 8 }, () =>
-          fauxAssistantMessage('Deterministic pre-review complete.'),
-        ),
-      ]);
-      await writeChangeFilesInWorktree({
-        specWorktreePath: task.specWorktreePath!,
-        slug: 'bad-zod-dep',
-        proposalMd: [
-          '# Change Proposal: Add Schema Validator',
-          '',
-          '## Why',
-          'Validate payloads using zod schemas.',
-          '',
-          '## Affected Capabilities',
-          '- `validation/schema.md` (new)',
-          '',
-          '## Out of Scope',
-          '- CLI commands',
-          '',
-        ].join('\n'),
-        tasksMd: '- [ ] 1.1 Add validator\n',
-        deltaSpecs: {
-          'validation/schema.md': [
-            '# Payload Validation',
-            '',
-            '## Purpose & Scope',
-            'Validates incoming JSON.',
-            '',
-            '## Requirements & Scenarios',
-            '',
-            '### Schema Check',
-            'The handler MUST validate requests.',
-            '',
-          ].join('\n'),
-        },
-      });
-
-      const redSub = await runtime.gate.submitGate1ForReview('export-svc', 'bad-zod-dep');
       expect(redSub.riskTier).toBe('red');
 
-      // Direct `[ Approve ]` on a `red` card MUST fail closed.
-      const directApprove = await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+      // Direct Approve on red Blocking Issue is rejected!
+      const directRedApprove = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Maint A' },
         action: {
           value: {
             approvalSessionId: redSub.approvalSessionId,
-            projectId: 'export-svc',
-            taskSlug: 'bad-zod-dep',
-            gate: 'gate_1',
-            revisionRound: 1,
             action: APPROVAL_CARD_ACTIONS.APPROVE,
           },
         },
       });
-      expect(directApprove.toast?.type).toBe('error');
+      expect(directRedApprove.toast?.type).toBe('error');
 
-      // Unrelated Member (`ou_member_2`) cannot pause or abandon `ou_member_1`'s task!
-      const deniedPause = await runtime.handleCardAction({
-        operator: { open_id: 'ou_member_2', name: 'Other Member' },
+      // Non-requester Member (`ou_member_2`) cannot Abandon & Close `ou_member_1`'s workflow!
+      const rogueAbandon = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_2' },
         action: {
           value: {
-            projectId: 'export-svc',
-            taskSlug: 'bad-zod-dep',
+            projectId: 'guard-proj',
+            taskSlug: 'red-blocker',
             action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
           },
         },
       });
-      expect(deniedPause.toast?.type).toBe('error');
-      expect(sb.store.readWorkflowState('export-svc', 'bad-zod-dep').stage).toBe('plan_review');
+      expect(rogueAbandon.toast?.type).toBe('error');
 
-      // Requester (`ou_member_1`) taps `[ Abandon & Close ]` -> worktrees torn down & task abandoned.
-      const allowedAbandon = await runtime.handleCardAction({
-        operator: { open_id: 'ou_member_1', name: 'Requester' },
+      // Requester (`ou_member_1`) CAN Abandon & Close, tearing down the flattened worktree cleanly!
+      const worktreePath = runtime.worktreeManager.getWorktreePath('guard-proj', 'red-blocker');
+      const okAbandon = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
         action: {
           value: {
-            projectId: 'export-svc',
-            taskSlug: 'bad-zod-dep',
+            projectId: 'guard-proj',
+            taskSlug: 'red-blocker',
             action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
           },
         },
       });
-      expect(allowedAbandon.toast?.type).toBe('info');
+      expect(okAbandon.toast?.type).toBe('info');
       await runtime.gate.whenIdle();
 
-      expect(sb.store.readWorkflowState('export-svc', 'bad-zod-dep').stage).toBe('abandoned');
-      await expect(fs.access(task.specWorktreePath!)).rejects.toThrow();
+      expect(sb.store.readWorkflowState('guard-proj', 'red-blocker').stage).toBe('abandoned');
+      await expect(fs.access(worktreePath)).rejects.toThrow();
     } finally {
       await runtime.dispose();
     }
-  });
+  }, 20_000);
 });
