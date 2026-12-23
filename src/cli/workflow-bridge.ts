@@ -9,7 +9,13 @@ import type {
   DualWorktreeManager,
   SpecFirstMerger,
 } from '../execution/index.js';
+import {
+  ConfigPanelController,
+  ProjectDashboardController,
+  type ConfigProviderCatalog,
+} from '../feishu/cards/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
+import type { DirectMessageEvent, PanelCommandEvent } from '../feishu/gateway/index.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
 import {
   ensureGlobalLarkCliProfile,
@@ -40,6 +46,7 @@ export interface DaemonWorkflowOptions {
   readonly auditorModel?: ModelRef;
   readonly subagentModel?: ModelRef;
   readonly dashboard?: ProjectDashboardPort;
+  readonly configCatalog?: ConfigProviderCatalog;
   readonly worktreeManager?: DualWorktreeManager;
   readonly merger?: SpecFirstMerger;
   readonly sandbox?: BwrapSandbox;
@@ -77,6 +84,17 @@ function createWorkflowLoggerAdapter(logger: DaemonLogger): WorkflowLogger {
   };
 }
 
+function isGlobalConfigDmCommand(text: string): boolean {
+  const normalized = text.trim().toLowerCase();
+  return (
+    normalized === '/config' ||
+    normalized === 'config' ||
+    normalized === '/global-config' ||
+    normalized === 'global config' ||
+    normalized === 'specovo global config'
+  );
+}
+
 function collectValidProjectOverrideConfigs(ctx: DaemonContext): Config[] {
   const overrides: Config[] = [];
   for (const projectId of ctx.store.listProjectIds()) {
@@ -96,6 +114,7 @@ function collectValidProjectOverrideConfigs(ctx: DaemonContext): Config[] {
  * Builds the `SpecovoWorkflowHandlers` factory wiring `src/workflow`
  * (`createSpecovoWorkflowRuntime`: `GateWorkflowEngine`, `ProjectOnboardingWorkflow`,
  * `ThreadOrchestratorManager`, `DualWorktreeManager`, `BwrapSandbox`, `SpecFirstMerger`)
+ * and native CardKit 2.0 panels (`ConfigPanelController`, `ProjectDashboardController`)
  * directly into `SpecovoDaemon`.
  */
 export function createDaemonWorkflowHandlers(
@@ -158,10 +177,50 @@ export function createDaemonWorkflowHandlers(
       }
     };
 
+    let runtimeRef: SpecovoWorkflowRuntime | undefined;
+
+    const configPanel = new ConfigPanelController({
+      store: ctx.store,
+      getClient,
+      ...(options.configCatalog ? { catalog: options.configCatalog } : {}),
+      onConfigUpdated: () => {
+        refreshConfiguredModels();
+      },
+    });
+
+    const dashboardController = new ProjectDashboardController({
+      store: ctx.store,
+      getClient,
+      getBotName: () => ctx.gateway.getBotName?.(),
+      onOpenProjectConfig: async (projectId) => {
+        await configPanel.sendProjectConfigCardToGroup(projectId);
+      },
+      onSendApprovalCard: async (projectId, taskSlug, operatorId) => {
+        if (!runtimeRef) {
+          return { ok: false, reason: 'Workflow runtime is not ready yet.' };
+        }
+        return runtimeRef.gate.sendApprovalCardToMaintainer(projectId, taskSlug, operatorId);
+      },
+      onAbandonTask: async (projectId, taskSlug, operatorId) => {
+        if (!runtimeRef) {
+          throw new Error('Workflow runtime is not ready yet.');
+        }
+        await runtimeRef.gate.abandonTask(projectId, taskSlug, operatorId);
+      },
+      onPairedRevert: async (request) => {
+        if (!runtimeRef) {
+          return { ok: false, reason: 'Workflow runtime is not ready yet.' };
+        }
+        return runtimeRef.gate.revertMergedTask(request);
+      },
+    });
+
+    const effectiveDashboard: ProjectDashboardPort = options.dashboard ?? dashboardController;
+
     const runtime = createSpecovoWorkflowRuntime({
       store: ctx.store,
       getClient,
-      ...(options.dashboard ? { dashboard: options.dashboard } : {}),
+      dashboard: effectiveDashboard,
       models,
       ...(options.auditorModel ? { auditorModel: options.auditorModel } : {}),
       ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
@@ -205,8 +264,41 @@ export function createDaemonWorkflowHandlers(
       ...(options.now ? { now: options.now } : {}),
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
+    runtimeRef = runtime;
 
     await options.onRuntimeCreated?.(runtime, ctx);
+
+    const handleDirectMessage = async (dm: DirectMessageEvent): Promise<void> => {
+      if (!isGlobalConfigDmCommand(dm.text)) {
+        return;
+      }
+      const res = await configPanel.sendGlobalConfigCardDm(dm.senderId);
+      if (!res.ok) {
+        const client = ctx.getProjectClient(dm.projectId) ?? ctx.getProjectClient();
+        if (client?.im?.message?.create) {
+          await client.im.message.create({
+            params: { receive_id_type: 'open_id' },
+            data: {
+              receive_id: dm.senderId,
+              msg_type: 'text',
+              content: JSON.stringify({ text: res.reason }),
+            },
+          });
+        }
+      }
+    };
+
+    const handlePanelCommand = async (cmd: PanelCommandEvent): Promise<void> => {
+      if (cmd.command === 'config') {
+        await configPanel.sendProjectConfigCardToGroup(
+          cmd.projectId,
+          'orchestrator',
+          cmd.messageId,
+        );
+      } else {
+        await dashboardController.sendDashboardCardToGroup(cmd.projectId, cmd.messageId);
+      }
+    };
 
     return {
       onOrchestratorTurn: async (turn) => {
@@ -215,7 +307,67 @@ export function createDaemonWorkflowHandlers(
       },
       onCardAction: async (_projectId, event) => {
         refreshConfiguredModels();
+        const action = typeof event.action?.value?.action === 'string'
+          ? event.action.value.action
+          : '';
+        if (action.startsWith('cfg.')) {
+          return configPanel.handleCardAction(event);
+        }
+        if (action.startsWith('dash.')) {
+          return dashboardController.handleCardAction(event);
+        }
         return runtime.handleCardAction(event);
+      },
+      onDirectMessage: async (dm, dmCtx) => {
+        try {
+          await handleDirectMessage(dm);
+        } catch (error) {
+          dmCtx.logger.warn(`Failed to handle DM panel command: ${describeError(error)}`);
+        }
+      },
+      onGlobalAdminClaimed: async (adminOpenId, claimCtx) => {
+        try {
+          await configPanel.sendGlobalConfigCardDm(adminOpenId);
+        } catch (error) {
+          claimCtx.logger.warn(
+            `Failed to send post-claim Global Config Card to "${adminOpenId}": ${describeError(error)}`,
+          );
+        }
+      },
+      onPanelCommand: async (cmd, panelCtx) => {
+        try {
+          await handlePanelCommand(cmd);
+        } catch (error) {
+          panelCtx.logger.warn(
+            `Failed to handle "@<bot-name> ${cmd.command}" in project "${cmd.projectId}": ${describeError(error)}`,
+          );
+        }
+      },
+      onProjectRegistered: async (project, regCtx) => {
+        try {
+          await effectiveDashboard.ensureProjectDashboard(project.id);
+        } catch (error) {
+          regCtx.logger.warn(
+            `Best-effort pinned Project Changes Dashboard creation failed for "${project.id}": ${describeError(error)}`,
+          );
+        }
+      },
+      onStarted: async (startedCtx) => {
+        if (!startedCtx.getProjectClient()) {
+          return;
+        }
+        for (const projectId of startedCtx.gateway.listActiveProjectIds()) {
+          try {
+            const project = startedCtx.store.getProject(projectId);
+            if (project?.dashboardCardId) {
+              await effectiveDashboard.refreshProjectDashboard(projectId);
+            }
+          } catch (error) {
+            startedCtx.logger.warn(
+              `Best-effort Dashboard refresh skipped on startup for "${projectId}": ${describeError(error)}`,
+            );
+          }
+        }
       },
       recoverThreadSession: async (session) => {
         const projectConfig = ctx.store.readProjectConfig(session.projectId);

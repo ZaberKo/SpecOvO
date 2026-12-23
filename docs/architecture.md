@@ -8,7 +8,7 @@ All SpecOvO state lives under `SPECOVO_HOME` (default `~/.specovo`, mode `0700`)
 ~/.specovo/
 ├── .env                              # 0600 local-only secrets (FEISHU_APP_SECRET, API keys; never synced to Feishu)
 ├── auth.json                         # 0600 pi-ai OAuth credentials written by `specovo login`
-├── feishu.jsonc                      # Global Feishu Bot connection, globalAdmins & Global Config Base tokens
+├── feishu.jsonc                      # Global Feishu Bot connection, reposDir & globalAdmins
 ├── config.jsonc                      # Global default workflow.{orchestrator,subagent} & development.{coder,reviewer}
 ├── lark-home/                        # Single global 0700 encrypted `lark-cli` Bot profile
 ├── schemas/
@@ -25,7 +25,7 @@ All SpecOvO state lives under `SPECOVO_HOME` (default `~/.specovo`, mode `0700`)
 │   └── daemon-status.json            # Live status snapshot read offline by `specovo status`
 └── projects/
     └── <project-id>/
-        ├── project.jsonc             # Repo path, baseBranch, group chatId, synced maintainers/members, tokens
+        ├── project.jsonc             # Repo path, baseBranch, group chatId, synced maintainers/members, Cloud Docs & pinned Dashboard IDs
         ├── config.jsonc              # Optional per-project overrides (100% identical schema to ~/.specovo/config.jsonc)
         ├── spec/                     # Standalone Git Spec Repo (OVERVIEW.md, CONSTITUTION.md, specs/, changes/)
         ├── state/
@@ -45,7 +45,7 @@ All SpecOvO state lives under `SPECOVO_HOME` (default `~/.specovo`, mode `0700`)
 ## 2. End-to-End Task Lifecycle
 
 ```text
-  @Bot in Feishu Project Group (or Global Admin `@Bot bind /path/to/repo` in a new group)
+  @<bot-name> in Feishu Project Group (or Global Admin `@<bot-name> bind <project-or-url>` in a new group)
           │
           ▼
    [1. Intake & Spec]      Orchestrator runs `spec-grill` -> `spec-plan` in `worktrees/<slug>/spec/`
@@ -93,13 +93,13 @@ Every shell command executed by `Orchestrator`, `Subagent`, and task-scoped `Her
 
 ---
 
-## 4. Bidirectional `.jsonc` <-> Feishu Bitable Sync
+## 4. Native CardKit 2.0 Control Panels & Local-First `.jsonc` Persistence
 
-Local `.jsonc` files are always the authoritative source of truth. Machine-synced group rosters and tokens update only `feishu.jsonc` and `projects/<id>/project.jsonc`, preserving user comments in `config.jsonc`. `BitableSyncEngine` (deterministic TypeScript, zero LLM calls) syncs:
+Local `.jsonc` files are always the authoritative source of truth. Machine-synced group rosters and pinned Dashboard Card IDs update only `feishu.jsonc` and `projects/<id>/project.jsonc`, preserving user comments in `config.jsonc`. Sandboxed AI agents remain kernel-isolated (`bwrap --tmpfs`) from persistent configs, while authenticated `card.action.trigger` callbacks in deterministic backend TypeScript power three native in-chat CardKit 2.0 panels:
 
-1. **Global (`~/.specovo/config.jsonc` <-> `SpecOvO Global Config` Base)**: 4 pinned rows (`orchestrator`, `subagent`, `coder`, `reviewer`) across `Role`, `Provider / Harness`, `Model`, `Thinking Level`, `Permission`, and `Extra (Args / Options)`.
-2. **Project (`~/.specovo/projects/<id>/config.jsonc` <-> `Project Config Table`)**: Identical 4 pinned rows and 6 columns; clearing cells removes the project override so it inherits global `config.jsonc`.
-3. **Task (`~/.specovo/projects/<id>/state/<slug>.jsonc` <-> `Changes Flow Table`)**: Task stage, risk tier, Gate-1/2 approvals, compact per-task `Coder` / `Reviewer` overrides, and Maintainer-only paired `git revert`.
+1. **Global Config Card** (Bot DM `/config` -> `~/.specovo/config.jsonc`, `globalAdmins`-only): Compact 4-role effective summary, 4-role tab editor with live cascading `Provider -> Model` dropdowns for `Orchestrator`/`Subagent`, free-text `Model` + `Harness`/`Thinking Level`/`Permission`/`Args` for `Coder`/`Reviewer`, and 1-click inheritance resets.
+2. **Project Config Card** (group `@<bot-name> config` or Dashboard `[ Project Config ]` -> `projects/<id>/config.jsonc`, `Maintainer`-only): Identical 4-role editor displaying effective inherited defaults with 1-click `[ Reset to Global ]`.
+3. **Project Changes Dashboard Card** (auto-maintained pinned card per bound group + `@<bot-name> board`): `Active` / `Awaiting Approval` / `History` tabs with 5-item pagination, Review Cloud Doc links, `Maintainer`-only `[ Send Approval Card ]` (routing approvals through 3-tier anti-rubber-stamp DM cards), in-card confirmed `[ Abandon ]`, and `Maintainer`-only 2-step confirmed paired `git revert`.
 
 ---
 

@@ -58,6 +58,38 @@ export interface DirectMessageEvent {
   timestamp: string;
 }
 
+export type PanelCommandKind = "config" | "board";
+
+export interface PanelCommandEvent {
+  projectId: string;
+  chatId: string;
+  messageId: string;
+  senderId: string;
+  senderRole: ProjectRole;
+  command: PanelCommandKind;
+}
+
+/**
+ * Deterministically checks whether a bound-group `@<bot-name>` mention invokes a
+ * direct CardKit 2.0 utility panel (`config` or `board`/`dashboard`) rather than
+ * opening an `Orchestrator` task thread.
+ */
+export function parsePanelCommand(cleanText: string): PanelCommandKind | undefined {
+  const normalized = cleanText.trim().toLowerCase();
+  if (normalized === "config" || normalized === "/config") {
+    return "config";
+  }
+  if (
+    normalized === "board" ||
+    normalized === "/board" ||
+    normalized === "dashboard" ||
+    normalized === "/dashboard"
+  ) {
+    return "board";
+  }
+  return undefined;
+}
+
 export interface FeishuThreadRouterOptions {
   store: FeishuProjectStoreAdapter;
   roleSync: GroupRoleSynchronizer;
@@ -66,6 +98,7 @@ export interface FeishuThreadRouterOptions {
   getBotName?: () => string | undefined | Promise<string | undefined>;
   onOrchestratorTurn: (turn: RoutedOrchestratorTurn) => void | Promise<void>;
   onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
+  onPanelCommand?: (cmd: PanelCommandEvent) => void | Promise<void>;
   onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
   preInitBlockMessage?: string;
   unboundNonAdminReplyMessage?: string;
@@ -520,6 +553,7 @@ export class FeishuThreadRouter {
   private readonly getBotName?: () => string | undefined | Promise<string | undefined>;
   private readonly onOrchestratorTurn: (turn: RoutedOrchestratorTurn) => void | Promise<void>;
   private readonly onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
+  private readonly onPanelCommand?: (cmd: PanelCommandEvent) => void | Promise<void>;
   private readonly onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
   private readonly preInitBlockMessage?: string;
   private readonly unboundNonAdminReplyMessage: string;
@@ -539,6 +573,7 @@ export class FeishuThreadRouter {
     this.getBotName = options.getBotName;
     this.onOrchestratorTurn = options.onOrchestratorTurn;
     this.onDirectMessage = options.onDirectMessage;
+    this.onPanelCommand = options.onPanelCommand;
     this.onProjectRegistered = options.onProjectRegistered;
     this.preInitBlockMessage = options.preInitBlockMessage;
     this.unboundNonAdminReplyMessage =
@@ -774,6 +809,29 @@ export class FeishuThreadRouter {
         };
       }
       return { kind: "logged_main_group_chatter", messageId };
+    }
+
+    // 3b. Deterministic in-group CardKit 2.0 utility panel commands (`@<bot-name> config`, `@<bot-name> board`)
+    //     bypass opening an Orchestrator thread or task worktree completely.
+    if (!existingCanonicalThreadId && parsed.isBotMention && this.onPanelCommand) {
+      const panelCommand = parsePanelCommand(parsed.cleanText);
+      if (panelCommand) {
+        await this.onPanelCommand({
+          projectId,
+          chatId,
+          messageId,
+          senderId,
+          senderRole,
+          command: panelCommand,
+        });
+        return {
+          kind: "routed_panel_command",
+          messageId,
+          projectId,
+          chatId,
+          command: panelCommand,
+        };
+      }
     }
 
     // 4. Establish or reuse canonical sub-thread (`thread_id`) and link any Feishu `thread_id`/`root_id` aliases.

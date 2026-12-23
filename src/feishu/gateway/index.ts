@@ -24,8 +24,11 @@ export {
   doRepoPathsOverlap,
   FeishuThreadRouter,
   normalizeRepoComparisonPath,
+  parsePanelCommand,
   parseUnboundBindArguments,
   type DirectMessageEvent,
   type FeishuThreadRouterOptions,
+  type PanelCommandEvent,
+  type PanelCommandKind,
   type ParsedUnboundBindArgs,
 } from "./router.js";

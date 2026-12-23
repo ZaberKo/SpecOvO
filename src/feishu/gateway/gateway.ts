@@ -25,6 +25,7 @@ import {
   doRepoPathsOverlap,
   FeishuThreadRouter,
   type DirectMessageEvent,
+  type PanelCommandEvent,
 } from "./router.js";
 
 export interface FeishuWsClientLike {
@@ -57,6 +58,7 @@ export interface GlobalFeishuGatewayOptions {
   ) => FeishuCardActionResponse | undefined | Promise<FeishuCardActionResponse | undefined>;
   onRolesUpdated?: RoleSyncUpdateListener;
   onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
+  onPanelCommand?: (cmd: PanelCommandEvent) => void | Promise<void>;
   onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
   onMessageOutcome?: (outcome: { kind: string }, event: FeishuIncomingMessageEvent) => void;
   onError?: (projectId: string, error: unknown) => void;
@@ -225,6 +227,7 @@ export class GlobalFeishuGateway {
       getBotName: () => this.globalConnection?.botName,
       onOrchestratorTurn: options.onOrchestratorTurn,
       onDirectMessage: options.onDirectMessage,
+      onPanelCommand: options.onPanelCommand,
       onProjectRegistered: async (project) => {
         this.activeProjectIds.add(project.id);
         await options.onProjectRegistered?.(project);

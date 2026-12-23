@@ -1,6 +1,6 @@
 # Feishu / Lark Setup Guide
 
-SpecOvO runs **one global Feishu Bot** (`~/.specovo/feishu.jsonc` + `0600` `~/.specovo/.env`) across all projects on a Linux host. Each Target Code Repository binds **1:1 to a dedicated Feishu group (`chatId`)**, receiving its own isolated Spec Repo, dual worktrees, Cloud Docs folder tree, and 2-sheet `Project Control Base`.
+SpecOvO runs **one global Feishu Bot** (`~/.specovo/feishu.jsonc` + `0600` `~/.specovo/.env`) across all projects on a Linux host. Each Target Code Repository binds **1:1 to a dedicated Feishu group (`chatId`)**, receiving its own isolated Spec Repo, dual worktrees, Cloud Docs folder tree, and native CardKit 2.0 control panels (zero Feishu Bitable/Base dependencies).
 
 All Feishu events and card callbacks arrive over **Feishu WebSocket Long Connections (`WSClient`)**—your Linux host does **not** need a public IP address, TLS domain, or inbound firewall port.
 
@@ -41,10 +41,8 @@ Under **Permissions & Scopes -> Batch import/export permissions -> Import Permis
       "docs:document.comment:read",
       "docs:document.comment:create",
       "docs:document.comment:update",
-      "docs:event:subscribe",
       "docs:permission.member",
-      "docs:permission.setting",
-      "bitable:app"
+      "docs:permission.setting"
     ],
     "user": []
   }
@@ -53,11 +51,10 @@ Under **Permissions & Scopes -> Batch import/export permissions -> Import Permis
 
 | Feature Area | Required Scopes (Tenant / App) | Used By |
 | --- | --- | --- |
-| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@<bot-name>` turns, CardKit v1 streaming reply cards, thread progress cards, Maintainer DM approval cards, Bot DM `/config`. |
+| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@<bot-name>` turns, CardKit 2.0 streaming reply cards, thread progress cards, Maintainer DM approval cards, Bot DM `/config`, `@<bot-name> config`, and pinned/on-demand Project Changes Dashboard Cards (`@<bot-name> board`). |
 | **Group Roster & Roles** | `im:chat:readonly`, `im:chat.members:read`, `im:chat.members:bot_access` | Live 1:1 `Owner` + `Group Admins` -> `Maintainer` and regular member -> `Member` sync (`im.chat.get`, `im.chatMembers.get`). |
 | **Cloud Docs (`docx`)** | `docx:document` (`docx:document:create`, `docx:document:readonly`) | 1:1 `spec/` Cloud Docs mirror and single-page Gate-1 / Gate-2 folded review documents. |
-| **Drive, Media, Events & Comments** | `drive:drive`, `docs:document.comment:read`, `docs:document.comment:create`, `docs:document.comment:update`, `docs:event:subscribe`, `docs:permission.member`, `docs:permission.setting` | Creating `specs/` / `changes/` / `archive/` folders, uploading verification proofs, batch inline review comments, locking link sharing, and subscribing to Bitable events (`drive.file.subscribe`). |
-| **Bitable (Base)** | `bitable:app` | Auto-provisioning `SpecOvO Global Config` and per-project `Project Control Base`, syncing 4-row role tables, and enforcing Dual-Lock Layer-1 custom roles. |
+| **Drive, Media & Comments** | `drive:drive`, `docs:document.comment:read`, `docs:document.comment:create`, `docs:document.comment:update`, `docs:permission.member`, `docs:permission.setting` | Creating `specs/` / `changes/` / `archive/` folders, uploading verification proofs, batch inline review comments, and locking link sharing. |
 
 ---
 
@@ -68,14 +65,13 @@ Under **Events & Callbacks**:
 1. Set **Subscription Mode** to **Receive events through persistent connection (WebSocket / Long Connection)**.
    - Note: Feishu requires a live WebSocket client once when saving Long Connection mode. Run `specovo setup` and start `specovo start` while clicking Save in the console.
 2. Add these **Events**:
-   - `im.message.receive_v1` — Group `@<bot-name>` turns (including new-project binding), active thread follow-ups, and Bot DMs.
+   - `im.message.receive_v1` — Group `@<bot-name>` turns (including new-project binding and `@<bot-name> config` / `@<bot-name> board`), active thread follow-ups, and Bot DMs (`/claim`, `/config`).
    - `im.chat.updated_v1` — Group owner transfer and group admin changes.
    - `im.chat.member.user.added_v1` — Member joined a project group.
    - `im.chat.member.user.deleted_v1` — Member removed from a project group.
    - `im.chat.member.user.withdrawn_v1` — Member left a project group.
-   - `drive.file.bitable_record_changed_v1` — Real-time inbound Bitable edits (Gate-1/2 approvals, task overrides, symmetric config edits, paired revert).
 3. Under **Callbacks**, select **Long Connection** and add:
-   - `card.action.trigger` — Interactive buttons and checklists on Maintainer DM approval cards and thread progress cards.
+   - `card.action.trigger` — Interactive dropdowns, tabs, forms, checklists, and buttons on Global/Project Config Cards, Project Changes Dashboard Cards, Maintainer DM approval cards, and thread progress cards.
 4. Under **Version Management & Release**, publish and approve the app for your team.
 
 ---
@@ -99,13 +95,13 @@ This writes non-secret Bot metadata to `~/.specovo/feishu.jsonc` and saves `FEIS
   "domain": "feishu",
   // Managed workspace root for zero-path Feishu `@<bot-name> bind` (defaults to ~/specovo-repos):
   "reposDir": "/home/you/specovo-repos",
-  // Optional custom enterprise subdomain for Cloud Docs & Bitable links:
+  // Optional custom enterprise subdomain for Cloud Docs links:
   // "feishuDomain": "https://acme.feishu.cn",
   "globalAdmins": ["ou_your_admin_open_id"]
 }
 ```
 
-Because SpecOvO uses a single global Feishu App, each user has **one consistent `open_id` (`ou_...`)** across every project group and `SpecOvO Global Config`.
+Because SpecOvO uses a single global Feishu App, each user has **one consistent `open_id` (`ou_...`)** across every project group and Global Config.
 
 ### Claiming the First Global Admin (`/claim <token>`)
 
@@ -115,15 +111,15 @@ If you left `globalAdmins` empty during `pnpm setup`, starting `pnpm specovo sta
 No Global Admin configured yet. DM the bot in Feishu/Lark within 15 minutes: /claim <32-hex-token>
 ```
 
-DM `/claim <32-hex-token>` to the Bot in Feishu/Lark. SpecOvO verifies the token in constant time, saves your `open_id` into `~/.specovo/feishu.jsonc` `globalAdmins`, permanently closes `/claim`, syncs `SpecOvO Global Config` Base collaborator permissions, and replies with the board link.
+DM `/claim <32-hex-token>` to the Bot in Feishu/Lark. SpecOvO verifies the token in constant time, saves your `open_id` into `~/.specovo/feishu.jsonc` `globalAdmins`, permanently closes `/claim`, replies with `@<bot-name> bind` instructions, and immediately sends the interactive **Global Config Card** in DM.
 
 ### International Lark & Custom Enterprise Subdomains
 
 | Tenant Setup | `domain` | `feishuDomain` | Resulting API Endpoint & Web Links |
 | --- | --- | --- | --- |
-| Standard Feishu (China) | `"feishu"` (default) | *(omit)* | `open.feishu.cn` API + `https://feishu.cn/docx/...` & `https://feishu.cn/base/...` |
-| Standard Lark (International) | `"lark"` | *(omit)* | `open.larksuite.com` API + `https://larksuite.com/docx/...` & `https://larksuite.com/base/...` |
-| Enterprise custom web domain | `"feishu"` or `"lark"` | `"https://acme.feishu.cn"` | Matching OpenAPI host + `https://acme.feishu.cn/docx/...` & `https://acme.feishu.cn/base/...` |
+| Standard Feishu (China) | `"feishu"` (default) | *(omit)* | `open.feishu.cn` API + `https://feishu.cn/docx/...` |
+| Standard Lark (International) | `"lark"` | *(omit)* | `open.larksuite.com` API + `https://larksuite.com/docx/...` |
+| Enterprise custom web domain | `"feishu"` or `"lark"` | `"https://acme.feishu.cn"` | Matching OpenAPI host + `https://acme.feishu.cn/docx/...` |
 
 ---
 
@@ -156,14 +152,15 @@ This creates decoupled `~/.specovo/projects/my-app/project.jsonc` (repository + 
 
 ---
 
-## 6. Symmetric Feishu Bitable Control Boards
+## 6. Native CardKit 2.0 Control Panels (Zero Browser Redirects)
 
-Once `specovo start` connects:
+All configuration and task governance runs **100% inline inside Feishu chat** over `card.action.trigger` with deterministic `operator.open_id` RBAC and local-first `.jsonc` persistence (secrets in `~/.specovo/.env` are never visible to Feishu or sandboxed agents):
 
 1. **Global `lark-home/`**: SpecOvO maintains one `0700` encrypted `lark-cli` Bot profile at `~/.specovo/lark-home/`, isolated from your host user's `~/.lark-cli`.
-2. **`SpecOvO Global Config` Base** (`globalAdmins`-only; DM `/config` to the Bot for the link):
-   - Single-sheet table with **4 pinned role rows** (`orchestrator`, `subagent`, `coder`, `reviewer`) across 6 columns: `Role`, `Provider / Harness`, `Model`, `Thinking Level`, `Permission`, `Extra (Args / Options)`.
-   - Syncs bidirectionally with `~/.specovo/config.jsonc` while `~/.specovo/.env` stays completely invisible to Feishu.
-3. **Per-Project `Project Control Base`** (2 sheets, Dual-Lock permissions synced to group `Maintainer`s and `Member`s):
-   - **`Changes Flow Table`** (Sheet A): Live task stage, risk tier, Gate-1/2 review doc links & approvals, compact per-task `Coder` / `Reviewer` overrides (e.g., `pi / openai-codex/gpt-5 / high`), and `Maintainer`-only paired `git revert`.
-   - **`Project Config Table`** (Sheet B): **Identical 4 pinned rows and 6 columns** as `SpecOvO Global Config`, syncing bidirectionally with `~/.specovo/projects/<id>/config.jsonc`. Blank cells inherit global defaults automatically.
+2. **Global Config Card** (Bot DM `/config`, also sent right after `/claim <token>`):
+   - Editable strictly by `feishu.jsonc` `globalAdmins`; reads and writes `~/.specovo/config.jsonc`.
+   - Compact 4-role effective overview + 4-role tab editor (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) with live cascading `Provider -> Model` dropdowns for workflow roles, free-text `Model` + `Harness` / `Thinking Level` / `Permission` / `Args` for development roles, and 1-click `[ Reset to Inherited ]`.
+3. **Project Config Card** (`@<bot-name> config` in a bound group, or `[ Project Config ]` on the Dashboard Card):
+   - Editable strictly by Project `Maintainer`s (`owner_id` + `chat_managers`); reads and writes `~/.specovo/projects/<id>/config.jsonc` with 1-click `[ Reset to Global ]`.
+4. **Project Changes Dashboard Card** (auto-maintained pinned card per bound group + on-demand `@<bot-name> board`):
+   - Filter tabs (`Active`, `Awaiting Approval`, `History`) with 5-item pagination, compact stage/risk/override indicators, native Review Cloud Doc buttons, `Maintainer`-only `[ Send Approval Card ]` (dispatching full 3-tier anti-rubber-stamp DM approval cards), confirmed `[ Abandon ]`, and `Maintainer`-only 2-step confirmed paired `git revert`.

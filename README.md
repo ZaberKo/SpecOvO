@@ -121,6 +121,6 @@ Once registered, a Project **Maintainer** (Feishu Group Owner or Group Admin) me
 
 ## Docs
 
-- [Feishu / Lark Setup Guide](docs/feishu-setup.md) — Single global Bot scopes, Long Connection events, in-chat `@<bot-name>` repo registration, and symmetric 4-row Bitable tables.
+- [Feishu / Lark Setup Guide](docs/feishu-setup.md) — Single global Bot scopes, Long Connection events, in-chat `@<bot-name>` repo registration, and native CardKit 2.0 Config & Dashboard panels.
 - [Models & Coding Harnesses Guide](docs/models-and-agents.md) — `workflow.{orchestrator,subagent}`, `specovo login`, `development.{coder,reviewer}` (`claude`/`codex`/`agy`/`pi`), 3-actor skill scoping, and natural-language overrides.
 - [Architecture, Sandbox & Operations Guide](docs/architecture.md) — Decoupled `~/.specovo/` layout, dual worktrees, `bwrap` mount matrix, `systemd`, and troubleshooting.

@@ -28,8 +28,8 @@
   <text class="card-sub" x="480" y="93" text-anchor="middle">Gate 1 (Spec) · Gate 2 (Live Proof)</text>
 
   <rect class="card" x="636" y="53" width="268" height="52" rx="8" stroke="#93C5FD" />
-  <text class="card-title" x="770" y="74" text-anchor="middle">Symmetric 4-Row Base Boards</text>
-  <text class="card-sub" x="770" y="93" text-anchor="middle">Global &amp; Project Config · 2-Way Sync</text>
+  <text class="card-title" x="770" y="74" text-anchor="middle">CardKit 2.0 Control Panels</text>
+  <text class="card-sub" x="770" y="93" text-anchor="middle">Inline Config Cards · Project Dashboard</text>
 
   <!-- Connector 1 <-> 2 -->
   <line x1="480" y1="122" x2="480" y2="150" stroke="#64748B" stroke-width="1.75" marker-start="url(#arrow)" marker-end="url(#arrow)" />

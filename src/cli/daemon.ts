@@ -4,7 +4,7 @@ import {
   MultiProjectFeishuGateway,
   type MultiProjectFeishuGatewayOptions,
 } from '../feishu/gateway/gateway.js';
-import type { DirectMessageEvent } from '../feishu/gateway/router.js';
+import type { DirectMessageEvent, PanelCommandEvent } from '../feishu/gateway/router.js';
 import type {
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
@@ -119,6 +119,7 @@ export interface SpecovoWorkflowHandlers {
     ctx: DaemonContext,
   ): FeishuCardActionResponse | undefined | Promise<FeishuCardActionResponse | undefined>;
   onDirectMessage?(dm: DirectMessageEvent, ctx: DaemonContext): void | Promise<void>;
+  onPanelCommand?(cmd: PanelCommandEvent, ctx: DaemonContext): void | Promise<void>;
   onRolesUpdated?(projectId: string, roster: ProjectRoleRoster, ctx: DaemonContext): void | Promise<void>;
   onProjectRegistered?(project: FeishuProjectBinding, ctx: DaemonContext): void | Promise<void>;
   onGlobalAdminClaimed?(adminOpenId: string, ctx: DaemonContext): void | Promise<void>;
@@ -427,6 +428,11 @@ export class SpecovoDaemon {
         }
         if (this.handlers.onDirectMessage && this.context) {
           await this.handlers.onDirectMessage(dm, this.context);
+        }
+      },
+      onPanelCommand: async (cmd) => {
+        if (this.handlers.onPanelCommand && this.context) {
+          await this.handlers.onPanelCommand(cmd, this.context);
         }
       },
       onRolesUpdated: async (projectId, roster) => {
