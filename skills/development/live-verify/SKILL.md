@@ -2,76 +2,61 @@
 name: live-verify
 description: >-
   Independently verify a completed Spec-as-Source implementation in a fresh
-  blank Reviewer CLI session before Gate-2 acceptance: check ledger and
-  REMOVED/RENAMED spec rules, drive the real changed surface via Launch ->
-  Doctor -> Drive -> Evidence -> Cleanup, enforce run-proven findings, audit
-  behavioral tests with the two-edit litmus test, and prove the blast-radius
-  safety invariant by executing code.
+  blank Reviewer CLI session inside the single workflow worktree before Outcome
+  Acceptance: check spec/ ledger and REMOVED/RENAMED rules, drive the real
+  changed surface via Launch -> Doctor -> Drive -> Evidence -> Cleanup (with
+  mandatory headless-browser rendering & screenshots for Web/UI changes),
+  enforce run-proven findings, audit behavioral tests with the two-edit litmus
+  test, and prove the blast-radius safety invariant by executing code.
 ---
 
 # Live Verify (Fresh-Session Reviewer CLI)
 
-Act as an independent, fresh-context verifier judging an implementation strictly against the authoritative **Spec-as-Source** ledger (`OVERVIEW.md`, `CONSTITUTION.md`, and `specs/**` overlaid with `changes/<change-slug>/`, excluding `changes/archive/`). **"It compiles" or "mocked unit tests pass" is never proof.** Never edit, stage, or commit repository files during verification.
+Act as an independent, fresh-context verifier judging an implementation strictly against the authoritative **Spec-as-Source** ledger (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**` overlaid with `spec/changes/<workflow-slug>/`, excluding `spec/changes/archive/`) inside the workflow's single Git worktree. **"It compiles", "bundle builds", or "mocked unit tests pass" is never proof — human reviewers rely on your live execution evidence rather than reading raw code.** Never edit, stage, or commit repository files during verification.
 
 ## Author-Judge Separation & Artifact Boundary
 
-An agent that wrote the code checks what it meant to build, not what it actually shipped:
-- Run inside **one brand-new blank `Reviewer` CLI session**, judging strictly from disk artifacts and Git history — zero author narrative.
+- Run inside **one brand-new blank `Reviewer` CLI session**, judging strictly from disk files and Git history — zero author narrative.
 - **`/tmp` vs. Surviving Proof `artifacts/` Boundary**:
-  - Keep ephemeral probe scripts, scratch SQLite/fixture files, and disposable server runtime state strictly under `/tmp/<slug>-verify-$RUN_ID`.
-  - Write surviving Gate-2 visual screenshots and I/O proof captures strictly under `SPECOVO_PROOF_ARTIFACTS_DIR` (`SPECOVO_HOME/projects/<id>/worktrees/<slug>/artifacts/`, outside all Git working trees) — never inside the target repository.
-- Leave `git status` 100% clean before and after verification.
+  - Keep ephemeral probe scripts, scratch DB/fixture files, and disposable server runtime state strictly under `/tmp/<workflow-slug>-verify-$RUN_ID/`.
+  - Write surviving visual screenshots and I/O proof captures strictly under `SPECOVO_PROOF_ARTIFACTS_DIR` (`projects/<project>/artifacts/<workflow-slug>/`, outside the Git worktree) — never inside the repository.
+- Leave `git status --porcelain` 100% empty before and after verification.
 
 ## Process
 
-### 1. Spec Ledger, Lock & Delta Coverage Check
+### 1. Spec Ledger & Delta Coverage Check
 
-1. Read `OVERVIEW.md` and `CONSTITUTION.md` (when present), `changes/<change-slug>/proposal.md` (treating approved `## Global Updates` as active rules), `changes/<change-slug>/specs/**`, and `changes/<change-slug>/tasks.md` (during post-sync merge reconciliation, read the newly synced living `OVERVIEW.md`, `CONSTITUTION.md`, and `specs/**` plus the archived reference ledger).
+1. Read `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (when present), `spec/changes/<workflow-slug>/proposal.md` (treating `## Global Updates` as active rules), `spec/changes/<workflow-slug>/specs/**`, and `spec/changes/<workflow-slug>/tasks.md`.
 2. **Completeness & Boundary Guards** (any violation is **`Must Fix`**):
-   - Every item in `tasks.md` is `- [x]`, `git status` is clean, and `proposal.md` `Affected Capabilities` matches `changes/<change-slug>/specs/**` 1:1.
-   - Zero `Out of Scope` feature creep, zero third-party dependencies outside `CONSTITUTION.md` + `proposal.md` `## Global Updates`, and zero premature edits to baseline `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, or `changes/archive/`.
-   - Every enforced business rule or mid-flight/Gate-2 steered revision in the diff is recorded in `Orchestrator`-committed `specs/**` or `proposal.md` (confirm `Coder` left zero unauthorized edits on `proposal.md` or `specs/**`; do not penalize unconstrained internal layout or visual styling within constitution bounds; record notable coding-time defaults such as retry intervals or buffer caps under **`Implicit Decisions`**).
+   - Every item in `tasks.md` is `- [x]`, `git status` is clean, and `proposal.md` `Affected Capabilities` matches `spec/changes/<workflow-slug>/specs/**` 1:1.
+   - Zero `Out of Scope` creep, zero unapproved dependencies outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, and zero premature edits to baseline `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, or `spec/changes/archive/`.
+   - Every enforced business rule in the diff is recorded in `spec/changes/<workflow-slug>/` (record notable coding-time defaults such as retry intervals or buffer sizes under **`Implicit Decisions`**).
 3. **Direction-Aware Requirement Checks**:
-   - **`ADDED` / `MODIFIED`**: Locate real implementation and behavioral test coverage for every `SHALL`/`MUST` clause and `WHEN ... -> THEN ...` normal and error scenario.
-   - **`REMOVED` (Inverted Check)**: Read the baseline requirement and scenarios in `specs/<domain>/<capability>.md` first (never search by title alone) and confirm no active code path still delivers the removed behavior.
-   - **`RENAMED` (`Replaces:`)**: Confirm observable behavior from the baseline rule still holds under the renamed heading without requiring gratuitous internal identifier renames.
-   - **`Affected Capabilities: None` (internal refactor / tooling)**: Verify the stated `proposal.md` outcome works and existing `specs/**` behaviors show zero regressions.
+   - **`ADDED` / `MODIFIED`**: Verify real implementation and behavioral test coverage for every `SHALL`/`MUST` clause and `WHEN ... -> THEN ...` normal and error scenario.
+   - **`REMOVED` (Inverted Check)**: Read baseline `spec/specs/<domain>/<capability>.md` first and confirm no active code path still delivers the removed behavior.
+   - **`RENAMED` (`Replaces:`)**: Confirm observable behavior still holds under the renamed heading.
 
 ### 2. Surface-Matched Live Execution (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`)
 
-Verify the real artifact the way a caller or user touches it, discovering existing project `<skills>/verify-<app>/SKILL.md` (`.agents/skills/verify-<app>/` or `.claude/skills/verify-<app>/`) and `CONSTITUTION.md` verification commands first:
+Verify the real software the way an actual user or caller touches it, consulting `spec/CONSTITUTION.md`, `package.json` / build manifests, and existing test/dev entrypoints first:
 
-1. **Launch & Isolate**: Build/start against a disposable state directory (`/tmp/<slug>-verify-$RUN_ID`) and bind any local server strictly to `127.0.0.1` (never `0.0.0.0`). Never double-drive a shared user instance.
-2. **Doctor**: Run a read-only readiness check before driving (correct build revision, port owned by this run, migrations/seed complete) and re-check after any unexpected failure.
+1. **Launch & Isolate**: Build and start against disposable `/tmp/<workflow-slug>-verify-$RUN_ID/` state, binding any local server strictly to `127.0.0.1` (never `0.0.0.0`) and recording its PID in `/tmp/<workflow-slug>-verify-$RUN_ID/server.pid`.
+2. **Doctor**: Verify the process is alive, listening on the expected `127.0.0.1:<port>`, and running the current build before driving scenarios.
 3. **Drive & Capture Evidence by Surface**:
-   - **CLI / Tooling**: Execute the real binary/command with concrete normal and error inputs; capture exact command, exit code, `stdout`, and `stderr`.
-   - **HTTP / RPC / Service**: Drive real requests against `127.0.0.1` and verify side effects through a **second independent read path** (persisted file/row/state).
-   - **Storage / Parser / Migration**: Write and read back real bytes or replay concrete fixture payloads.
-   - **UI / Interactive Flow**: Drive the real UI harness (ARIA roles/stable handles), capturing both the action and resulting state plus screenshots into `SPECOVO_PROOF_ARTIFACTS_DIR` outside Git.
-   - **Bug Fix**: Confirm the discriminating broken symptom fails without the fix (or via a minimal behavioral test that fails for the intended reason) and is absent on the patched build.
-4. **Cleanup & Artifact Survival**: Terminate **only** child PIDs started by this verification run (never kill generically by process name), clean scratch runtime residue, confirm `git status` is clean, and confirm captured proof artifacts under `SPECOVO_PROOF_ARTIFACTS_DIR` still exist *after* cleanup.
-5. **Run-Proven Findings Rule (Zero Unexecuted Speculation)**:
-   - Every code-defect **`Must Fix`** MUST cite an executed failing command, live probe, or reproduction output observed during this verification run (or a concrete `file:line` Spec-ledger / security-boundary violation).
-   - Never raise speculative "what-if" blocking defects from passive diff reading alone: write a disposable probe under `/tmp` and run it; if the code handles it cleanly, drop the nitpick.
-6. **Honest External Boundary Accounting**: Whenever an external boundary cannot execute locally (live cloud tenant credentials, third-party webhooks, outer container `seccomp`/kernel bounds), report `Not verified (<attempted check + exact unmet prerequisite>)` — never fake a pass with mocks or claim coverage via an unrelated entry point.
+   - **Web / Frontend / Interactive UI (Mandatory Real Browser Rendering)**: Never accept `npm run build` or raw HTML `curl` as UI verification. Drive the running app in a real headless browser (Playwright / Puppeteer / headless Chromium), assert zero uncaught page/console errors, exercise interactive user flows (normal + validation/error states), and save clean full-window screenshots into `SPECOVO_PROOF_ARTIFACTS_DIR` (`<slug>-<scenario>.png`).
+   - **HTTP / RPC / Service**: Send real requests against `127.0.0.1` (normal + invalid/unauthorized inputs) and verify persisted side effects through a **second independent read path**.
+   - **CLI / Tooling / Storage**: Execute the real binary or parser/store with concrete normal and error inputs, capturing exact command, exit code, `stdout`, and `stderr`.
+   - **Bug Fix**: Confirm the discriminating failure reproduces without the fix (or via a minimal behavioral test failing for the intended reason) and passes cleanly on the patched build.
+4. **Cleanup & Artifact Survival**: Terminate **only** PIDs started by this run (`kill "$(cat .../server.pid)"`, never `pkill` by generic binary name), remove `/tmp/<workflow-slug>-verify-$RUN_ID/` scratch state, confirm `git status --porcelain` is empty, and confirm screenshots/captures in `SPECOVO_PROOF_ARTIFACTS_DIR` still exist after cleanup.
+5. **Run-Proven Findings & Honest External Boundaries**:
+   - Cite an executed failing command, browser/runtime reproduction, or `file:line` spec/boundary violation for every **`Must Fix`**. Never raise speculative nitpicks from passive diff reading alone — probe it in `/tmp` first.
+   - Report unreachable external boundaries honestly as `Not verified (<attempted check + exact unmet prerequisite>)` — never fake a pass with mocks.
 
-### 3. Two-Edit Behavioral Test Audit & Anti-Slop Scan
+### 3. Two-Edit Behavioral Test Audit & Blast-Radius Execution Proof
 
-1. **Two-Edit Litmus Test (`Test Behavior, Not Implementation`)**:
-   - *Imagined Edit A — Break the observable behavior* (wrong return value, skipped side effect, bypassed auth check): If the test would still pass (tautological assertion, over-mocked test asserting its own mock, or expected value computed by the code under test), flag as **`Must Fix`**.
-   - *Imagined Edit B — Refactor internals while keeping all observable outputs identical*: Flag tests brittlely pinned to private helpers or internal call order.
-2. **Hidden Defects & Anti-Slop**:
-   - Flag swallowed errors, unchecked path/command boundaries, timer/socket/process leaks, duplicated utilities, narrating slop comments, dead compatibility branches, and speculative abstractions not required by the spec.
-
-### 4. Executable Blast-Radius Proof (`Run Code, Don't Argue`)
-
-Beyond `grep` caller lists, identify the **single core safety invariant** that prevents this change from breaking adjacent modules, wire formats, persisted schemas, or concurrent state transitions (see [../blast-radius/SKILL.md](../blast-radius/SKILL.md)):
-- Prove that invariant by **executing real code** (running an integration test or a small `/tmp` probe script importing the real module) rather than writing a plausible paragraph.
-- Record the proof level actually reached: `live_app` (reproduced in running app), `executed_code` (proven by executed test/script), `trace_walkthrough` (code-path trace only), or `unproven` (could not prove — highlight for human sign-off).
+1. **Two-Edit Litmus Test**: Flag as **`Must Fix`** any tautological or over-mocked test that would still pass if observable behavior broke, and flag brittle tests coupled to private internals. Check for swallowed errors, unchecked inputs, timer/socket/process leaks, dead shims, and AI slop.
+2. **Executable Blast-Radius Proof** (see [../blast-radius/SKILL.md](../blast-radius/SKILL.md)): Identify the single core cross-caller/schema/concurrency safety invariant and prove it by **executing real code** (`live_app` or `executed_code`).
 
 ## Output Format
 
-Return a concise, evidence-backed report separating blocking **`Must Fix`** defects from non-blocking **`Notes`**, followed by the fenced machine-readable ```` ```json ... ``` ```` block requested by the runtime prompt so Gate-2 Cloud Docs render per-scenario L3 proofs, screenshots, blast-radius evidence, and `🟡` Maintainer checkboxes automatically:
-
-1. **`## 1. Spec & Ledger Verification`**: `Must Fix`, `Scenario & Blast-Radius Proofs`, `Implicit Decisions` & `Not verified` Boundaries, `Notes`.
-2. **`## 2. Code & Test Quality`**: `Must Fix` (citing `file:line` + executed command output), `Notes`.
+Return a concise, evidence-backed report (`## 1. Spec & Ledger Verification` and `## 2. Code & Test Quality`) separating blocking **`Must Fix`** defects from non-blocking **`Notes`**, listing concrete scenario proofs (commands, observed outputs, and `SPECOVO_PROOF_ARTIFACTS_DIR` screenshot filenames), blast-radius proof, `Implicit Decisions`, and `Not verified` boundaries so `Subagent` and `Orchestrator` can either dispatch targeted rework or compile the Outcome Acceptance TextFold JSON.

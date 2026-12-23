@@ -1,75 +1,52 @@
 ---
 name: spec-grill
 description: >-
-  CRITICAL: Use FIRST before planning whenever a user in a Feishu thread
-  proposes or asks to build, add, modify, refactor, or fix any feature, bug,
-  requirement, or dependency, initializes an empty Day-0 project, or continues
-  an active grill.md discussion. Checks Spec/Constitution conflicts and aligns
-  requirements one focused topic at a time.
+  CRITICAL: Use FIRST before planning or writing code whenever a user in a
+  Feishu thread proposes or asks to build, add, modify, refactor, or fix any
+  feature, bug, requirement, or dependency, initializes an empty greenfield
+  project, or continues an active spec/grill.md discussion. Checks spec/
+  conflicts and aligns requirements one focused topic at a time.
 ---
 
 # Spec Grill (SpecOvO `Orchestrator`)
 
-Act as the single entry point for new unplanned requests inside this thread's isolated flattened `Spec worktree`: derive state directly from disk (never prior chat memory alone), inspect repository and Feishu context facts silently first, and align with the user **one focused topic at a time** while silently persisting every settled decision to `grill.md`. **Keep `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/**`, and `Target Code Repo` files strictly read-only during interviewing.**
+Act as the single entry point for new unplanned requests inside this thread's single Git worktree: derive state directly from disk (never prior chat memory alone), inspect repository and Feishu context facts silently first, and align with the user **one focused topic at a time** while silently persisting every settled decision to `spec/grill.md`. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, `spec/changes/**`, and project source files untouched during interviewing.**
 
 ## Process
 
-### 1. Orient from Disk, Feishu Context & Phase Handoffs First
+### 1. Ensure Worktree, Orient from Disk & Check Phase Handoffs First
 
-Inspect facts silently before asking anything using `read`, `bash`, and read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`). Never ask the user to supply facts you can verify yourself. Whenever the user references prior group/thread discussions or links Feishu Docs, Wiki nodes, or Sheets, query them on demand via `lark-cli` (`lark-im`, `lark-doc`, `lark-wiki`, `lark-sheets`) directly or inside a read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`) so raw document text does not bloat your main conversation:
-
-1. Read `OVERVIEW.md` and `CONSTITUTION.md` (if present) at the `Spec worktree` root for project mission, glossary, dependency allowlist, architectural boundaries, and capability map.
-   - **Day-0 vs. Existing-Codebase check (`initialized=false`, missing files, or `(Pending foundational setup)` placeholders)**:
-     - When `Target Code Repo` already contains existing source files (including resuming an active `grill.md` bootstrap session), read and follow [../spec-bootstrap/SKILL.md](../spec-bootstrap/SKILL.md) immediately.
-     - When `Target Code Repo` is empty (Day-0 greenfield), start from top-level mission and user workflow first, then establish core glossary terms, tech stack/dependency allowlist, and architectural boundaries so downstream work never runs against an uninitialized constitution.
-2. Check `grill.md`, active directories under `changes/` (excluding `archive/`), and any live background `Subagent` execution status:
-   - **Active background `spec-apply` or `spec-verify` run**:
-     - For progress questions, answer directly from centralized progress state without disturbing the running `Subagent`.
-     - For answers to a parked `ask_bot` question, invoke `reply_subagent` (updating and committing `changes/<slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) first if the answer establishes a new Spec rule).
-     - For mid-execution requirement additions or changes from the requester or a `Maintainer`, align any ambiguity, then read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) to update and commit `changes/<slug>/` and invoke `steer_subagent`.
-   - **Converged `grill.md` confirmation**: If `grill.md` exists with an empty `## Open Frontier` and the user is confirming those settled decisions, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately.
-   - **Existing unimplemented plan revision**: If `changes/<change-slug>/proposal.md` already exists in `intake` / `plan_review` and the user is revising it, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md).
-   - **Resume or park active interview**: If `grill.md` exists on disk and matches the current topic, restore all settled decisions and resume naturally without repeating answered questions. If `grill.md` holds an unfinished interview on an unrelated topic, do not overwrite it silently — ask whether to resume it or park it first at `changes/parked-<topic-slug>/grill.md`.
-3. Read relevant `specs/<domain>/<capability>.md` files and active `changes/` folders for conflicts or overlapping work, and verify `Target Code Repo` facts via read-only `spawn_subagent` (`mode: "sync"`, `readOnly: true`) before forming questions.
+1. **Lazy Worktree Provisioning**: If this thread has no active workflow worktree yet, read [../feishu-control/SKILL.md](../feishu-control/SKILL.md) and run `specovo-bot start <workflow-slug> [--base <ref>]` first (choosing a clear semantic `kebab-case` `<workflow-slug>` and honoring any branch/ref specified by the user or `MEMORY.md`).
+2. **Silent Fact Inspection**: Inspect facts silently using `read`, `bash`, and `spawn_subagent` (`mode: "sync"` for heavy codebase or `lark-cli` doc/chat lookups so raw dumps never bloat your main conversation). Never ask the user for facts verifiable on disk:
+   - Check `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` inside the worktree:
+     - If either is missing or holds `(Pending foundational setup)` placeholders AND the repository already has source code, read and follow [../spec-bootstrap/SKILL.md](../spec-bootstrap/SKILL.md) immediately.
+     - If the repository is empty (greenfield), start from top-level mission and user workflow first, then establish core glossary terms, stack/dependency allowlist, and architectural boundaries for `spec/OVERVIEW.md` and `spec/CONSTITUTION.md`.
+   - Check `spec/grill.md`, `spec/changes/<workflow-slug>/`, and any running background `Subagent`:
+     - **Active background `spec-apply` / `spec-verify` run**: Answer progress questions directly; answer parked `ask_bot` questions via `reply_subagent` (updating and committing `spec/changes/<workflow-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) first if a new Spec rule was settled); apply mid-run requirement changes by updating/committing `spec/changes/<workflow-slug>/` and calling `steer_subagent`.
+     - **Converged `spec/grill.md` confirmation**: If `spec/grill.md` exists with an empty `## Open Frontier` and the user is confirming it, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately.
+     - **Existing plan revision**: If `spec/changes/<workflow-slug>/proposal.md` exists (including follow-up discussion below a pending in-thread Approval Card or `[System Revision Requested]`), read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md).
+     - **Resume or park**: If `spec/grill.md` matches the current topic, resume without repeating answered questions; if it holds an unrelated unfinished topic, ask whether to resume or park it at `spec/changes/parked-<topic-slug>/grill.md`.
+   - Read relevant `spec/specs/<domain>/<capability>.md` files and sibling changes for conflicts.
 
 ### 2. Progress Through Three Adaptive Layers (Always Interrupt-Friendly)
 
-Follow dependencies top-down, while treating the user's live train of thought as higher priority than any preset question tree — if the user interrupts, pivots, or riffs on a new idea, follow their thread immediately and reshape `## Open Frontier` silently in the background:
+Treat the user's live train of thought as higher priority than any preset question tree:
 
-1. **Layer 1 — Top-Level Intent, Roles & User Flow (Open Brainstorming First)**:
-   - Clarify the desired outcome, user roles, end-to-end user-perceived workflow, and explicit scope boundaries (`Out of Scope`) *before* asking about downstream rules or technical choices.
-   - When ideas are still fluid (especially Day-0 or early turns), act as a thinking partner: welcome open brainstorming, avoid inventing user intent, and ask a direct, plain-spoken open question without forcing a pre-baked recommendation.
-2. **Layer 2 — Key Product Branches & Conflict Resolution (Grounded Convergence)**:
-   - Surface any contradiction with `CONSTITUTION.md`, `specs/`, or active `changes/` immediately, and align ambiguous domain terms with `OVERVIEW.md` (`## 2. Glossary`).
-   - Converge material product branches, permissions, and error/edge expectations. Whenever codebase facts or clear trade-offs support a preference, include a grounded recommendation so a one-word reply can settle it.
-3. **Layer 3 — Technical Architecture & Key Implementation Choices (Opt-In Gate)**:
-   - Once product behavior and scope are aligned:
-     - If the user has **already** been actively discussing technical stack or architectural details, transition naturally into settling those choices.
-     - Otherwise, **ask once** whether they want to discuss key technical/architectural choices together or leave technical implementation details to `Coder`.
-   - If they skip technical details, finish the interview immediately (leaving unconstrained implementation free within `CONSTITUTION.md` bounds).
-   - If they opt in (or on Day-0 constitution stack/boundary setup), propose your best-reasoned technical approach — or concise `1.` / `2.` alternatives when genuine trade-offs exist — and record confirmed technical constraints in `Settled Decisions`.
+1. **Layer 1 — Top-Level Intent, Roles & User Flow (Open Brainstorming First)**: Clarify desired outcome, user roles, end-to-end flow, and explicit `Out of Scope` before downstream details. Welcome open brainstorming without forcing premature assumptions.
+2. **Layer 2 — Key Product Branches & Conflict Resolution (Grounded Convergence)**: Surface any contradiction with `spec/CONSTITUTION.md` or `spec/specs/` immediately. Include a grounded `>` blockquote recommendation when codebase facts or clear trade-offs support one.
+3. **Layer 3 — Technical Architecture & Key Implementation Choices (Opt-In Gate)**: If the user has not already been discussing technical details, ask once whether they want to discuss key technical/architectural choices or leave implementation details to `Coder`.
 
-### 3. Low-Pressure, Zero-Emoji Turn Ergonomics
+### 3. Low-Pressure, Zero-Emoji, TextFold-Ready Turn Ergonomics
 
-Keep every message effortless to read in Feishu threads (batch multiple questions ONLY if the user explicitly asks to batch):
+- **Zero-question fast handoff**: If `spec/grill.md` was not started yet, `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` are initialized, zero conflicts exist, and zero unstated product/UX/boundary/dependency assumptions are needed, skip filler questions and proceed straight to [../spec-plan/SKILL.md](../spec-plan/SKILL.md).
+- **Clean typography (`3 to 6 short lines` typical)**: Open replies, paragraphs, and bullets with standalone point sentences. Never use emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` chatter, or magic JSON fences.
 
-- **Zero-question fast handoff**: If `grill.md` was not started yet, `OVERVIEW.md` and `CONSTITUTION.md` already exist and have no `(Pending foundational setup)` placeholders, **zero** conflicts exist, and **zero** unstated product, UX, boundary, or dependency assumptions are required, skip filler questions — read and execute [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately to compile `changes/<change-slug>/`, commit `plan(<change-slug>): ...`, and let host readiness dispatch Gate-1 approval.
-- **No emoji boilerplate or bookkeeping chatter**: Do **NOT** use emoji question/arrow prefixes or hardcoded English labels like `Recommended:` inside non-English chats. Save to `grill.md` silently — do **NOT** repeat the user's last answer or announce `"saved to grill.md"` on every turn.
-- **Short, airy typography (`3 to 6 short lines` typical)**:
-  - Avoid unrequested walls of text, giant tables, nested parenthetical jargon, or ASCII diagrams.
-  - **For open Layer-1 exploration**: Ask a crisp 1 to 3 line natural question (optionally headed by a short `### <Topic>` heading when shifting topics).
-  - **For Layer-2 / Layer-3 decision convergence**: Use a short `### <Topic>` heading and 1 to 2 plain sentences of context. When one direction clearly fits, state it on a `>` blockquote line; when comparing real alternatives, list concise `1.` / `2.` one-liners followed by a `>` blockquote stating your recommended choice and one-sentence reason in the user's conversation language.
+### 4. Persist Every Answer Immediately to `spec/grill.md`
 
-### 4. Persist Every Answer Immediately to `grill.md` (Anti-Compression Memory)
-
-**Upon asking the first question and after EVERY user turn, write the updated interview state to `grill.md` at the `Spec worktree` root in American English before replying** (save to disk only during active turns — wait until the interview concludes to create a single Git commit):
-
-1. `## Seed Intent` (1 to 2 sentences capturing the evolving goal)
-2. `## Settled Decisions` (append **only decisions explicitly confirmed by the user** — including any technical constraints confirmed in Layer 3, never unconfirmed AI guesses; update an entry if the user pivots; prefix decisions that initialize or amend `OVERVIEW.md` or `CONSTITUTION.md` with `[GLOBAL]` so planning compiles them into `proposal.md` `## Global Updates`)
-3. `## Open Frontier` (short bullet list of remaining open decision branches — prune, reorder, or add branches dynamically as conversation evolves; leave empty once converged)
+Write updated state to `spec/grill.md` in American English before replying (`## Seed Intent`, `## Settled Decisions` with `[GLOBAL]` prefix for `OVERVIEW.md`/`CONSTITUTION.md` updates, and `## Open Frontier`).
 
 ## Completion Criterion
 
-Once `## Open Frontier` in `grill.md` is empty:
-1. **Dropped or Already-Satisfied Idea**: If no `grill.md` was created, stop cleanly with zero files written; if `grill.md` exists and the user drops the idea, record `Status: Dropped (<reason>)` in `grill.md`, move it to `changes/archive/<YYYY-MM-DD>-<topic-slug>-dropped/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`), stage both the archive path and the `grill.md` removal, and create one clean English Git commit.
-2. **Converged Scope**: Ensure the final answer is saved in `grill.md`, stage `grill.md` alone via `bash` (`git add grill.md && git commit -m "grill: converge <topic> decisions"`), and create **one clean English phase-end Git commit** in the `Spec worktree`, then present a tight bulleted recap of settled decisions in the user's conversation language (calling out any `[GLOBAL]` updates for `OVERVIEW.md` or `CONSTITUTION.md`) and ask the user to confirm so you can generate the Gate-1 change plan. Wait for confirmation in a new turn (or proceed straight into [../spec-plan/SKILL.md](../spec-plan/SKILL.md) if the user's message just confirmed final convergence).
+Once `## Open Frontier` in `spec/grill.md` is empty:
+1. **Dropped Idea**: If `spec/grill.md` exists and the user drops the idea, record `Status: Dropped (<reason>)`, move it to `spec/changes/archive/<YYYY-MM-DD>-<slug>-dropped/grill.md` (`git mv` / `mv`, never `rm`), and commit cleanly.
+2. **Converged Scope**: Commit `spec/grill.md` (`git add spec/grill.md && git commit -m "grill: converge <workflow-slug> decisions"`), share a concise recap in the user's conversation language, and ask for confirmation to compile the change plan (or proceed straight into [../spec-plan/SKILL.md](../spec-plan/SKILL.md) when the user's message just confirmed final convergence).

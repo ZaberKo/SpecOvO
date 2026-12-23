@@ -2,58 +2,55 @@
 name: spec-plan
 description: >-
   Compile or revise a structured Spec-as-Source change package under
-  changes/<change-slug>/ (proposal.md, delta specs/**, and optional tasks.md) in
-  the flattened Spec worktree, run blank-context pre-commit Spec checks, apply
-  Gate-1 or Gate-2 inline Cloud Doc comment revisions, or commit mid-run Spec
-  updates before steering a live Subagent.
+  spec/changes/<workflow-slug>/ (proposal.md, delta specs/**, and optional
+  tasks.md) inside the single workflow worktree, dispatch the in-thread Plan
+  Approval Card via specovo-bot, or commit mid-run Spec updates before steering
+  a live Subagent.
 ---
 
 # Spec Plan (SpecOvO `Orchestrator`)
 
-Compile or revise settled decisions into a self-contained **Spec-as-Source** change package under `changes/<change-slug>/` at the root of the isolated `Spec worktree`. **Only `Orchestrator` (`Bot`) may edit `changes/<change-slug>/{proposal.md, specs/**}`; keep living `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/archive/`, and `Target Code Repo` files strictly read-only.**
+Compile or revise settled decisions into a self-contained **Spec-as-Source** change package under `spec/changes/<workflow-slug>/` inside the workflow's single Git worktree. **Keep living `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and `spec/changes/archive/` untouched until `spec-sync`. Never emit magic JSON sentinel blocks in chat replies.**
 
 ## Process
 
-### 1. Verify Readiness & Consume `grill.md`
+### 1. Verify Readiness & Consume `spec/grill.md`
 
-1. Read `OVERVIEW.md` and `CONSTITUTION.md` fresh from disk (when present), plus `grill.md` (when present) or existing `changes/<change-slug>/{grill.md, proposal.md, specs/**, tasks.md}`.
-   - If (a) `grill.md` still has unresolved `## Open Frontier` items (and batching was not requested), (b) the request carries unresolved conflicts or unstated assumptions without a completed `grill.md`, or (c) `CONSTITUTION.md` is missing or still has `(Pending foundational setup)` placeholders and is not being initialized in `grill.md`, return to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) first.
-2. Use the thread's active `<change-slug>` (`initialize-baseline-spec` during Day-0 / `spec-bootstrap` initialization) and move any converged root `grill.md` into `changes/<change-slug>/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
+1. Read `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (when present), plus `spec/grill.md` or existing `spec/changes/<workflow-slug>/{grill.md, proposal.md, specs/**, tasks.md}`.
+   - Return to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) first if `spec/grill.md` still has unresolved `## Open Frontier` items, unaligned conflicts exist, or `spec/CONSTITUTION.md` is uninitialized and not covered by `[GLOBAL]` decisions.
+2. Create `spec/changes/<workflow-slug>/` and move `spec/grill.md` (when present) into `spec/changes/<workflow-slug>/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
 
-### 2. Author or Update `changes/<change-slug>/` Artifacts (American English Only)
+### 2. Author or Update `spec/changes/<workflow-slug>/` (American English Only)
 
-Compile **100% of settled decisions** so zero required rules live solely in `grill.md` or Feishu chat history. Write only `proposal.md`, `specs/**`, optional `tasks.md`, and optional `grill.md` (never `design.md` or extra files):
+Compile **100% of settled decisions** into `proposal.md`, `specs/**`, and optional `tasks.md` (never `design.md` or extra files):
 
-#### (1) `proposal.md` — Change Summary
-Keep the summary concise (`<= 25 lines`, referencing `specs/` rather than duplicating requirement clauses):
-- `## Why`: Problem statement and intended outcome in 2 to 4 sentences.
-- `## Affected Capabilities`: Exact 1:1 list of every `<domain>/<capability>.md` path being created `(new)`, `(modified)`, or `(retired)` — or `None` (for standalone Day-0 foundation setup or internal refactors with zero capability contract change).
-- `## Out of Scope`: Explicit boundaries excluded from this change.
-- `## Global Updates` *(optional — include ONLY when `OVERVIEW.md` or `CONSTITUTION.md` is initialized or amended; exempt from the 25-line cap)*: Exact proposed additions/edits under `### spec/OVERVIEW.md` and/or `### spec/CONSTITUTION.md`. **Never heuristically auto-promote Gate-2 rejection remarks into `CONSTITUTION.md` unless explicitly requested by a `Maintainer`.**
+1. **`proposal.md`** (summary sections `<= 25 lines`):
+   - `## Why`: 2 to 4 sentences stating problem and intended outcome.
+   - `## Affected Capabilities`: Exact 1:1 list of `<domain>/<capability>.md` paths (`(new)`, `(modified)`, `(retired)`), or `None`.
+   - `## Out of Scope`: Explicit non-goals.
+   - `## Global Updates` *(optional, exempt from 25-line cap)*: Exact proposed additions/edits under `### spec/OVERVIEW.md` and/or `### spec/CONSTITUTION.md`.
+2. **`specs/<domain>/<capability>.md` (1:1 Match with `Affected Capabilities`)**:
+   - **New capability**: `## Purpose & Scope`, optional `## Concepts & State`, `## Requirements & Scenarios` (`### <Requirement Name>` with `SHALL`/`MUST` clauses and observable `WHEN ... -> THEN ...` normal/error scenarios), optional `## UX & Taste Constraints`.
+   - **Modified capability**: Read `spec/specs/<domain>/<capability>.md` in full first; write updated overview sections if changed plus `## ADDED Requirements`, `## MODIFIED Requirements`, and/or `## REMOVED Requirements` matching baseline `### <Requirement Name>` headings verbatim (`Replaces: ### <Old Name>` when renaming).
+   - **Retired capability**: Mark `(retired)` in `proposal.md` and list retired rules under `## REMOVED Requirements`.
+3. **`tasks.md` — Implementation Checklist**:
+   - Required (`- [ ] 1.1 ...`) for all code/test/tooling changes; preserve unaffected `- [x]` items and add/uncheck `- [ ]` items during revisions.
+   - Omit `tasks.md` **only** for zero-code spec-only changes (Day-0 foundation or `spec-bootstrap` baseline capture).
 
-#### (2) `specs/<domain>/<capability>.md` — 1:1 Mirrored Behavioral Deltas
-Maintain an exact **1:1 set match** between `Affected Capabilities` and `.md` files under `changes/<change-slug>/specs/` (`0` files when `Affected Capabilities` is `None`):
-- **New capability**: `## Purpose & Scope`, optional `## Concepts & State`, `## Requirements & Scenarios` (`### <Requirement Name>` with normative `SHALL`/`MUST` clauses paired with observable `WHEN ... -> THEN ...` normal and error scenarios), and optional `## UX & Taste Constraints`.
-- **Modified capability**: Read baseline `specs/<domain>/<capability>.md` in full first; include updated overview sections if changed plus `## ADDED Requirements`, `## MODIFIED Requirements`, and/or `## REMOVED Requirements` matching baseline `### <Requirement Name>` headings verbatim (using `Replaces: ### <Old Name>` for renames). Omit untouched rules.
-- **Retired capability**: Mark `(retired)` in `proposal.md` and list retired rules under `## REMOVED Requirements`.
-- **Intent vs. Freedom Boundary**: Capture all required logic, external contracts, user-confirmed technical constraints, and bug-fix expectations completely while leaving unconstrained visual design, UI layout, file paths, and internal code structure free within `CONSTITUTION.md` bounds.
+### 3. Commit & Handoff by Lifecycle Context
 
-#### (3) `tasks.md` — Implementation Checklist
-- **Code/test/tooling changes**: Required. Ordered `- [ ] 1.1 ...` items tracking incremental implementation and behavioral verification checkpoints (when revising an active change mid-run or at Gate 2, add or uncheck `- [ ]` items for newly added/changed work while keeping unaffected completed `- [x]` items intact).
-- **Zero-code spec-only changes** (standalone `Global Updates` or `initialize-baseline-spec` baseline capture): Omit `tasks.md` so Gate-1 approval routes straight to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
+1. **Plan Review Dispatch (Default Before Coding)**:
+   - Verify 1:1 `Affected Capabilities` <-> `specs/**` match, stage `spec/changes/<workflow-slug>/` (and moved `spec/grill.md`), and commit: `plan(<workflow-slug>): draft change package` (or `revise change package`).
+   - *(Fast-Track Exception: If a verified group `Maintainer` explicitly asked to skip plan review on a small self-contained change, proceed straight to [../spec-apply/SKILL.md](../spec-apply/SKILL.md) and present the combined plan + verification evidence at final Outcome Acceptance.)*
+   - Otherwise write the structured TextFold JSON to `/tmp/review-<workflow-slug>.json` (flagging any `## Global Updates`, new dependencies, or inferred defaults as `"tier": "yellow"` and routine spec items as `"tier": "green"`) and run:
+     ```bash
+     specovo-bot card approval --phase plan --file /tmp/review-<workflow-slug>.json
+     ```
+     *(Publishing a new round automatically supersedes any earlier unapproved Approval Card in this thread.)*
+   - Reply concisely in 2 to 4 lines and wait for `[System Approval Verified]` (`phase: "plan"`) or user revision feedback.
 
-### 3. Pre-Commit Verification & Handoff by Lifecycle Context
+2. **Handling Revision Requests (`[System Revision Requested]` or Follow-Up Thread Discussion)**:
+   - Apply all spec/requirement updates (including any quoted Cloud Doc inline comments; reply to and resolve addressed Cloud Doc comment threads via `lark-cli drive` when `docToken` / comment IDs are present) directly to `spec/changes/<workflow-slug>/`, commit `plan(<workflow-slug>): revise change package`, and either post the updated Plan Approval Card (`phase === "plan"`) or proceed into incremental [../spec-apply/SKILL.md](../spec-apply/SKILL.md) rework (`phase === "acceptance"`).
 
-1. **Initial Gate-1 Submission (or Pre-Gate-1 Plan Revision)**:
-   - Verify 1:1 `Affected Capabilities` <-> `specs/**` match and valid `tasks.md` checkboxes (or legitimate omission for zero-code `Global Updates` / `initialize-baseline-spec`).
-   - Optionally spawn a blank-context read-only `Subagent` via `spawn_subagent` (`mode: "sync"`, `readOnly: true`, `label: "gate1-precheck"`) to sanity-check ledger completeness, `CONSTITUTION.md` compliance, and `WHEN ... -> THEN ...` normal/error scenario coverage before committing. Never post chat messages via `lark-cli im`, never bypass SpecOvO's CardKit governance panels, and never run `lark-cli docs +create` to create untracked standalone review Cloud Docs.
-   - Stage `changes/<change-slug>/` (and any moved `grill.md`) and create **one clean English phase-end Git commit** (`plan(<change-slug>): draft change package` or `plan(<change-slug>): revise change package`).
-   - Reply with a 3 to 5 line summary in the user's conversation language (highlighting planned scope and any `## Global Updates`) with zero open questions so SpecOvO's host post-turn disk readiness check automatically runs independent fresh-context Gate-1 pre-review, publishes the canonical 3-layer `TextStyle.folded` Gate-1 review Cloud Doc, and dispatches `Maintainer` DM approval cards.
-
-2. **Inline Gate-1 or Gate-2 `[ Request Changes ]` Cloud Doc Comment Revisions**:
-   - Inspect every line-mapped inline comment (`quote` + reply thread + `docToken`) supplied in the revision prompt (if supplemental thread context is needed and `docToken` is present, inspect via `lark-cli drive +list-comments --file-token <docToken>`).
-   - Apply all requirement/spec comments to canonical files under `changes/<change-slug>/` (for Gate-2 comments reporting pure implementation bugs against the existing Spec, leave `changes/<change-slug>/{proposal.md, specs/**}` untouched and add/uncheck `tasks.md` items only if needed).
-   - Include a fenced ```` ```json { "resolutions": { "<commentId>": "<one-sentence fix summary>" } } ``` ```` block in your reply so SpecOvO host posts resolution replies, marks each comment thread solved on the review Cloud Doc, and advances the next Gate-1 review round or incremental Gate-2 rework in the existing `Code worktree`.
-
-3. **Mid-Execution Requirement Revision (`Bot`-Owned Live Steer)**:
-   - Update `changes/<change-slug>/{proposal.md, specs/**, tasks.md}` (preserving unaffected `- [x]` items and adding/unchecking `- [ ]` items for newly added/changed work), create 1 clean `plan(<change-slug>): revise <summary>` commit in `Spec worktree`, and invoke **`steer_subagent`** with clear incremental guidance so the running `Subagent` relays the revision via native `herdr` CLI into the live `Coder` pane without killing `Herdr` or rolling back `Code worktree` (Gate 2 automatically surfaces `Spec Delta Since Gate 1` as `🟡`).
+3. **Mid-Execution Requirement Steer (While Background `Coder` Is Running)**:
+   - Update `spec/changes/<workflow-slug>/{proposal.md, specs/**, tasks.md}`, commit `plan(<workflow-slug>): revise <summary>`, and call **`steer_subagent`** so the running `Subagent` steers the live `Coder` incrementally inside the existing worktree.
