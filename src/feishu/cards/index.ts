@@ -11,6 +11,29 @@ export {
   type MaintainerRecipient,
 } from "./approval-card.js";
 export {
+  buildConfigCard,
+  CONFIG_CARD_ACTIONS,
+  ConfigPanelController,
+  createPiAiProviderCatalog,
+  parseCliArgsInput,
+  type BuildConfigCardParams,
+  type ConfigCardScope,
+  type ConfigPanelControllerOptions,
+  type ConfigProviderCatalog,
+  type ConfigRoleKey,
+} from "./config-card.js";
+export {
+  buildProjectDashboardCard,
+  DASHBOARD_CARD_ACTIONS,
+  DASHBOARD_PAGE_SIZE,
+  filterTasksByDashboardTab,
+  ProjectDashboardController,
+  type BuildProjectDashboardCardParams,
+  type DashboardPendingConfirm,
+  type DashboardTab,
+  type ProjectDashboardControllerOptions,
+} from "./dashboard-card.js";
+export {
   buildThreadProgressCard,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   DEFAULT_REMIND_COOLDOWN_MS,
