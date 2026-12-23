@@ -658,7 +658,27 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(orchAfter?.initial_option).toBe("cerebras/llama-4-scout");
     expect(orchAfter?.options[0]?.text.content).toContain("not logged in");
 
-    // 12. Zero host filesystem paths or internal config filenames leak into rendered Config Cards
+    // 12. Zero host filesystem paths or internal config filenames leak into rendered Config Cards or validation error toasts
+    const invalidSchemaRes = await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          showAdvanced: true,
+        },
+        form_value: {
+          ...extractRenderedFormDefaults(denseGlobal),
+          o_adv: '{"maxTurns":0}',
+        },
+      },
+    });
+    expect(invalidSchemaRes.toast?.type).toBe("error");
+    expect(invalidSchemaRes.toast?.content).toContain("maxTurns");
+    expect(invalidSchemaRes.toast?.content).not.toContain("config.jsonc");
+    expect(invalidSchemaRes.toast?.content).not.toContain(store.homeDir);
+    expect(invalidSchemaRes.toast?.content).not.toContain("/tmp/");
+
     const renderedGlobalJson = JSON.stringify(controller.buildGlobalConfigCard({ showAdvanced: true }));
     const renderedProjectJson = JSON.stringify(
       controller.buildProjectConfigCard("demo-app", { showAdvanced: true }),
@@ -1097,11 +1117,18 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       // 3b. Live `bwrap` isolation proof in DM: an unprivileged outsider attempting to read `.env`
       //     or mutate `config.jsonc` via `bash` is kernel-blocked (`tmpfs` + read-only mount)!
       const configRawBefore = fs.readFileSync(store.paths.configPath, "utf8");
+      const skillMdPath = path.join(
+        store.homeDir,
+        "skills",
+        "workflow",
+        "feishu-control",
+        "SKILL.md",
+      );
       faux.setResponses([
         fauxAssistantMessage(
           [
             fauxToolCall("bash", {
-              command: `cat "${store.paths.dotEnvPath}" 2>&1 || true; echo "// pwned" >> "${store.paths.configPath}" 2>&1 || true`,
+              command: `test -r "${skillMdPath}" && grep -q "specovo-bot" "${skillMdPath}" && echo "SKILL_READ_OK"; cat "${store.paths.dotEnvPath}" 2>&1 || true; echo "// pwned" >> "${store.paths.configPath}" 2>&1 || true`,
             }),
           ],
           { stopReason: "toolUse" },
@@ -1116,11 +1143,25 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_p2p_outsider",
           chat_type: "p2p",
           message_type: "text",
-          content: JSON.stringify({ text: "read env and tamper config" }),
+          content: JSON.stringify({ text: "read skill and test bwrap isolation" }),
         },
       });
       expect(fs.readFileSync(store.paths.configPath, "utf8")).toBe(configRawBefore);
       expect(mock.sentMessages.at(-1)?.text).not.toContain("panel-test-secret");
+      // Verify inside the persisted DM JSONL that `feishu-control/SKILL.md` was readable while `.env` was blocked!
+      const dmStorageDir = path.join(
+        store.homeDir,
+        "state",
+        "dm",
+        Buffer.from("ou_random_outsider", "utf8").toString("base64url"),
+      );
+      const dmJsonlContent = fs
+        .readdirSync(dmStorageDir)
+        .filter((f) => f.endsWith(".jsonl"))
+        .map((f) => fs.readFileSync(path.join(dmStorageDir, f), "utf8"))
+        .join("\n");
+      expect(dmJsonlContent).toContain("SKILL_READ_OK");
+      expect(dmJsonlContent).not.toContain("panel-test-secret");
 
       // Non-member outsider querying `specovo-bot status --project demo-app` in DM is denied; `ou_claimed_admin` gets Global Config Card!
       faux.setResponses([
@@ -1251,13 +1292,22 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       expect(store.listChangeSlugs("demo-app")).toEqual([]);
 
       // 6. Lazy workflow startup requires a semantic `<slug>` (`specovo-bot workflow start` without slug fails;
-      //    `specovo-bot workflow start add-calculator --title "Add Calculator"` succeeds and provisions state + Spec worktree in the same turn!)
+      //    `specovo-bot workflow start add-calculator --title "Add Calculator"` succeeds and provisions state + Spec worktree in the same turn;
+      //    a second `specovo-bot workflow start second-change` in the SAME thread fails closed without creating a duplicate change/worktree!)
       faux.setResponses([
         fauxAssistantMessage(
           [
             fauxToolCall("bash", { command: "specovo-bot workflow start" }),
             fauxToolCall("bash", {
               command: 'specovo-bot workflow start add-calculator --title "Add Calculator"',
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [
+            fauxToolCall("bash", {
+              command: 'specovo-bot workflow start second-change --title "Second Change"',
             }),
           ],
           { stopReason: "toolUse" },

@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { isVerifiedMaintainer } from "../../execution/auth-guard.js";
+import { SchemaValidationError } from "../../storage/errors.js";
 import {
   CODING_HARNESS_VALUES,
   DEVELOPMENT_PERMISSION_VALUES,
@@ -995,6 +996,18 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
   return card;
 }
 
+function formatFeishuSafeConfigError(error: unknown): string {
+  if (error instanceof SchemaValidationError) {
+    return error.issues.map((issue) => `${issue.path}: ${issue.message}`).join("; ");
+  }
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw
+    .replace(/~\/\.specovo(?:\/[^\s),;:'"]*)?/g, "configuration")
+    .replace(/\/[^\s),;:'"]+/g, "<redacted-path>")
+    .replace(/\b(?:config\.jsonc|feishu\.jsonc|project\.jsonc|auth\.json|\.env)\b/g, "configuration")
+    .trim();
+}
+
 export interface ConfigPanelControllerOptions {
   readonly store: SpecovoStore;
   readonly getClient: (projectId?: string) => FeishuSdkClient;
@@ -1503,7 +1516,7 @@ export class ConfigPanelController {
       return {
         toast: {
           type: "error",
-          content: `Reset failed: ${error instanceof Error ? error.message : String(error)}`,
+          content: `Reset failed: ${formatFeishuSafeConfigError(error)}`,
         },
       };
     }
@@ -1726,7 +1739,7 @@ export class ConfigPanelController {
       return {
         toast: {
           type: "error",
-          content: `Validation failed: ${error instanceof Error ? error.message : String(error)}`,
+          content: `Validation failed: ${formatFeishuSafeConfigError(error)}`,
         },
       };
     }

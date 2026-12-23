@@ -115,6 +115,15 @@ function resolveOrchestratorModel(
  *   and host `~/.pi` (`~/.pi/agent/auth.json`) are masked by read-only `tmpfs`
  * - Fails closed if `bwrap` cannot run (never falls back to unsandboxed host `/bin/bash`).
  */
+function sanitizeFeishuErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw
+    .replace(/~\/\.specovo(?:\/[^\s),;:'"]*)?/g, 'configuration')
+    .replace(/\/[^\s),;:'"]+/g, '<path>')
+    .replace(/\b(?:config\.jsonc|feishu\.jsonc|project\.jsonc|auth\.json|\.env)\b/g, 'configuration')
+    .trim();
+}
+
 async function executeScopedControlBash(params: {
   readonly command: string;
   readonly specovoHome: string;
@@ -124,6 +133,12 @@ async function executeScopedControlBash(params: {
   const hostHome = os.homedir();
   const piDir = path.join(hostHome, '.pi');
   const resolvedSpecovoHome = path.resolve(params.specovoHome);
+  const feishuControlSkillDir = path.join(
+    resolvedSpecovoHome,
+    'skills',
+    'workflow',
+    'feishu-control',
+  );
   const resolvedSock = params.turnEnv.SPECOVO_BOT_SOCK
     ? path.resolve(params.turnEnv.SPECOVO_BOT_SOCK)
     : undefined;
@@ -142,29 +157,43 @@ async function executeScopedControlBash(params: {
     '/tmp',
     '--tmpfs',
     resolvedSpecovoHome,
-    '--remount-ro',
-    resolvedSpecovoHome,
   ];
 
-  // Also mask host `~/.pi` (e.g. `~/.pi/agent/auth.json`) if it exists on disk.
+  // Expose ONLY the read-only `feishu-control` skill inside the masked SPECOVO_HOME
+  // BEFORE remounting SPECOVO_HOME read-only, so the session can read its own SKILL.md
+  // while `.env`, `auth.json`, `config.jsonc`, `feishu.jsonc`, and `state/` remain completely invisible.
   try {
-    await fs.access(piDir);
-    bwrapArgs.push('--tmpfs', piDir, '--remount-ro', piDir);
+    await fs.access(feishuControlSkillDir);
+    bwrapArgs.push('--ro-bind', feishuControlSkillDir, feishuControlSkillDir);
   } catch {
-    // Host ~/.pi absent; nothing to mask.
+    // Skill directory absent; nothing to mount.
   }
 
-  // Also mask custom PI_CODING_AGENT_DIR if configured outside ~/.pi.
+  bwrapArgs.push('--remount-ro', resolvedSpecovoHome);
+
+  // Also mask host `~/.pi` and host `lark-cli` credential stores when present on disk.
+  const hostSecretDirs = [
+    piDir,
+    path.join(hostHome, '.lark-cli'),
+    path.join(hostHome, '.local', 'share', 'lark-cli'),
+    path.join(hostHome, '.config', 'lark-cli'),
+  ];
   const customPiDir = process.env.PI_CODING_AGENT_DIR?.trim();
   if (customPiDir) {
-    const resolvedCustomPi = path.resolve(customPiDir);
-    if (resolvedCustomPi !== piDir && resolvedCustomPi !== resolvedSpecovoHome) {
-      try {
-        await fs.access(resolvedCustomPi);
-        bwrapArgs.push('--tmpfs', resolvedCustomPi, '--remount-ro', resolvedCustomPi);
-      } catch {
-        // Absent; nothing to mask.
-      }
+    hostSecretDirs.push(path.resolve(customPiDir));
+  }
+  const maskedSet = new Set<string>([resolvedSpecovoHome]);
+  for (const dir of hostSecretDirs) {
+    const resolvedDir = path.resolve(dir);
+    if (maskedSet.has(resolvedDir)) {
+      continue;
+    }
+    maskedSet.add(resolvedDir);
+    try {
+      await fs.access(resolvedDir);
+      bwrapArgs.push('--tmpfs', resolvedDir, '--remount-ro', resolvedDir);
+    } catch {
+      // Absent on host; nothing to mask.
     }
   }
 
@@ -314,6 +343,7 @@ export class FeishuBotSessionManager {
       createPiSkillsExtension({
         getSkillDirs: () => [workflowSkillsDir],
         filterSkill: (skill) => skill.name === 'feishu-control',
+        fileReadTool: 'bash',
       }),
     );
 
@@ -503,7 +533,7 @@ export class FeishuBotSessionManager {
           senderId: dm.senderId,
           error: error instanceof Error ? error.message : String(error),
         });
-        const fallback = `Sorry, I couldn't process that right now (${error instanceof Error ? error.message : String(error)}).`;
+        const fallback = `Sorry, I couldn't process that right now (${sanitizeFeishuErrorMessage(error)}).`;
         await this.sendDmText(dm.senderId, fallback);
         return fallback;
       }
@@ -573,7 +603,7 @@ export class FeishuBotSessionManager {
           chatId: turn.chatId,
           error: error instanceof Error ? error.message : String(error),
         });
-        const fallback = `Sorry, I couldn't process that right now (${error instanceof Error ? error.message : String(error)}).`;
+        const fallback = `Sorry, I couldn't process that right now (${sanitizeFeishuErrorMessage(error)}).`;
         const sent = await this.sendThreadReplyText(turn.rootMessageId, fallback);
         if (sent.threadId) {
           this.registerUnboundThreadAlias?.(turn.chatId, sent.threadId, turn.threadId);

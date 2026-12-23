@@ -2222,7 +2222,7 @@ export class ThreadOrchestratorManager {
           doc.codeWorktreePath = session.currentCodeWorktreePath;
         }
         doc.sandboxStage = resolvedSandboxStage;
-        if (resolvedSandboxStage !== 'pre_gate_1') {
+        if (resolvedSandboxStage === 'post_gate_1' || resolvedSandboxStage === 'post_gate_2_sync') {
           doc.gate1Approved = true;
         }
         if (!projectConfig.initialized) {

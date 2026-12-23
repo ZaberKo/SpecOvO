@@ -93,7 +93,7 @@ This writes non-secret Bot metadata to `~/.specovo/feishu.jsonc` and saves `FEIS
   "appId": "cli_xxxxxxxxxxxx",
   "appSecretEnvVar": "FEISHU_APP_SECRET",
   "domain": "feishu",
-  // Managed workspace root for zero-path Feishu `@<bot-name> bind` (defaults to ~/specovo-repos):
+  // Managed workspace root for zero-path Feishu project binding (defaults to ~/specovo-repos):
   "reposDir": "/home/you/specovo-repos",
   // Optional custom enterprise subdomain for Cloud Docs links:
   // "feishuDomain": "https://acme.feishu.cn",
@@ -111,7 +111,7 @@ If you left `globalAdmins` empty during `pnpm setup`, starting `pnpm specovo sta
 No Global Admin configured yet. DM the bot in Feishu/Lark within 15 minutes: /claim <32-hex-token>
 ```
 
-DM `/claim <32-hex-token>` to the Bot in Feishu/Lark. SpecOvO verifies the token in constant time, saves your `open_id` into `~/.specovo/feishu.jsonc` `globalAdmins`, permanently closes `/claim`, replies with `@<bot-name> bind` instructions, and immediately sends the interactive **Global Config Card** in DM.
+DM `/claim <32-hex-token>` to the Bot in Feishu/Lark. SpecOvO verifies the token in constant time, saves your `open_id` into `~/.specovo/feishu.jsonc` `globalAdmins`, permanently closes `/claim`, replies with natural-language onboarding guidance, and immediately sends the interactive **Global Config Card** in DM.
 
 ### International Lark & Custom Enterprise Subdomains
 

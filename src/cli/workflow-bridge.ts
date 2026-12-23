@@ -209,6 +209,7 @@ export function createDaemonWorkflowHandlers(
       },
     });
 
+    const startingWorkflowThreads = new Set<string>();
     const botControl = new BotControlServer({
       store: ctx.store,
       configPanel,
@@ -232,33 +233,60 @@ export function createDaemonWorkflowHandlers(
         if (!runtimeRef) {
           return { ok: false, reason: 'Workflow runtime is not ready yet.' };
         }
-        if (ctx.store.listChangeSlugs(req.projectId).includes(req.slug)) {
+        const threadLockKey = `${req.projectId}:${req.threadId}`;
+        if (startingWorkflowThreads.has(threadLockKey)) {
           return {
             ok: false,
-            reason: `Change slug "${req.slug}" already exists in project "${req.projectId}". Choose a different semantic slug.`,
+            reason: `A workflow change is already being initialized for this thread. Wait for it to finish before starting another.`,
           };
         }
-        const started = await runtimeRef.gate.startChangeIntake({
-          projectId: req.projectId,
-          slug: req.slug,
-          threadId: req.threadId,
-          rootMessageId: req.rootMessageId,
-          requesterId: req.senderId,
-          ...(req.title ? { title: req.title } : {}),
-        });
-        if (started.specWorktreePath) {
-          runtimeRef.orchestrator.promoteThreadToChange(
-            req.projectId,
-            req.threadId,
-            started.slug,
-            started.specWorktreePath,
-          );
+        startingWorkflowThreads.add(threadLockKey);
+        try {
+          const activeThreadChange = ctx.store
+            .listChanges(req.projectId)
+            .find(
+              (change) =>
+                change.threadId === req.threadId &&
+                change.stage !== 'merged' &&
+                change.stage !== 'abandoned' &&
+                change.stage !== 'reverted',
+            );
+          if (activeThreadChange) {
+            return {
+              ok: false,
+              reason: `This thread already has an active change ("${activeThreadChange.slug}", stage: ${activeThreadChange.stage}). Continue that change here or start a new top-level thread for a separate change.`,
+            };
+          }
+          if (ctx.store.listChangeSlugs(req.projectId).includes(req.slug)) {
+            return {
+              ok: false,
+              reason: `Change slug "${req.slug}" already exists in project "${req.projectId}". Choose a different semantic slug.`,
+            };
+          }
+          const started = await runtimeRef.gate.startChangeIntake({
+            projectId: req.projectId,
+            slug: req.slug,
+            threadId: req.threadId,
+            rootMessageId: req.rootMessageId,
+            requesterId: req.senderId,
+            ...(req.title ? { title: req.title } : {}),
+          });
+          if (started.specWorktreePath) {
+            runtimeRef.orchestrator.promoteThreadToChange(
+              req.projectId,
+              req.threadId,
+              started.slug,
+              started.specWorktreePath,
+            );
+          }
+          return {
+            ok: true,
+            slug: started.slug,
+            specWorktreePath: started.specWorktreePath ?? '',
+          };
+        } finally {
+          startingWorkflowThreads.delete(threadLockKey);
         }
-        return {
-          ok: true,
-          slug: started.slug,
-          specWorktreePath: started.specWorktreePath ?? '',
-        };
       },
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
