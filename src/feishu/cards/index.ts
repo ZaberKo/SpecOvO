@@ -18,6 +18,7 @@ export {
   parseCliArgsInput,
   type BuildConfigCardParams,
   type ConfigCardScope,
+  type ConfigCardViewState,
   type ConfigPanelControllerOptions,
   type ConfigProviderCatalog,
   type ConfigRoleKey,

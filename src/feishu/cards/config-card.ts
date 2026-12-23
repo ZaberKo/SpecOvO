@@ -16,7 +16,9 @@ import { assertNoEmbeddedSecrets } from "../../storage/secrets.js";
 import {
   normalizeConfigOverrides,
   resolveEffectiveConfigFromLayers,
+  type ResolvedDevelopmentRoleConfig,
   type ResolvedEffectiveConfig,
+  type ResolvedWorkflowRoleConfig,
   type SpecovoStore,
 } from "../../storage/store.js";
 import type {
@@ -30,54 +32,30 @@ import type {
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
 } from "../types.js";
-import {
-  assertValidCardV2Schema,
-  escapeCardMarkdownText,
-} from "./schema-guard.js";
+import { assertValidCardV2Schema } from "./schema-guard.js";
 
 export const CONFIG_CARD_ACTIONS = {
-  SELECT_TAB: "cfg.tab",
   SELECT_PROVIDER: "cfg.provider",
-  SAVE_ROLE: "cfg.save",
-  RESET_ROLE: "cfg.reset",
+  TOGGLE_ADVANCED: "cfg.advanced",
+  SAVE_ALL: "cfg.save",
+  RESET_ALL: "cfg.reset",
   REFRESH: "cfg.refresh",
 } as const;
 
 export type ConfigCardScope = "global" | "project";
 export type ConfigRoleKey = "orchestrator" | "subagent" | "coder" | "reviewer";
 
-const ROLE_ORDER: readonly ConfigRoleKey[] = [
-  "orchestrator",
-  "subagent",
-  "coder",
-  "reviewer",
-];
-
-const ROLE_LABELS: Readonly<Record<ConfigRoleKey, string>> = {
-  orchestrator: "Orchestrator",
-  subagent: "Subagent",
-  coder: "Coder",
-  reviewer: "Reviewer",
-};
-
-const ROLE_DESCRIPTIONS: Readonly<Record<ConfigRoleKey, string>> = {
-  orchestrator: "Primary thread agent (spec-grill, spec-plan, review, spec-sync)",
-  subagent: "Blank-context background supervisor (recon, pre-review, Herdr orchestration)",
-  coder: "Interactive coding CLI inside sandboxed Herdr pane",
-  reviewer: "Fresh-session behavioral verification CLI inside sandboxed Herdr pane",
-};
-
 const HARNESS_LABELS: Readonly<Record<CodingHarness, string>> = {
-  claude: "claude (Claude Code)",
-  codex: "codex (OpenAI Codex)",
-  agy: "agy (Antigravity)",
-  pi: "pi (Pi Coding Agent)",
+  claude: "claude",
+  codex: "codex",
+  agy: "agy",
+  pi: "pi",
 };
 
 const PERMISSION_LABELS: Readonly<Record<DevelopmentPermission, string>> = {
-  auto: "auto (Workspace edits inside sandbox)",
-  ask: "ask (Prompt before edits)",
-  bypass: "bypass (Skip harness approval prompts)",
+  auto: "Permission: auto",
+  ask: "Permission: ask",
+  bypass: "Permission: bypass",
 };
 
 const UNSET_SENTINEL = "__unset__";
@@ -122,32 +100,32 @@ export function createPiAiProviderCatalog(models?: Models): ConfigProviderCatalo
       const rawModels = registry.getModels(cleanProvider) ?? [];
       return rawModels.slice(0, MAX_MODEL_DROPDOWN_OPTIONS).map((m) => ({
         id: m.id,
-        label: m.name && m.name !== m.id ? `${m.id} — ${m.name}` : m.id,
+        label: m.id,
       }));
     },
   };
+}
+
+export interface ConfigCardViewState {
+  readonly orchProvider?: string;
+  readonly subProvider?: string;
+  readonly showAdvanced?: boolean;
 }
 
 export interface BuildConfigCardParams {
   readonly scope: ConfigCardScope;
   readonly projectId?: string;
   readonly projectName?: string;
-  readonly activeRole: ConfigRoleKey;
   readonly globalConfig: Config;
   readonly projectOverrideConfig?: Config;
   readonly effective: ResolvedEffectiveConfig;
-  /** Draft provider selected in the dropdown before `[ Save ]` is clicked. */
-  readonly draftProvider?: string;
+  /** Draft providers selected in dropdowns before `[ Save ]` is clicked. */
+  readonly draftProviders?: {
+    readonly orchestrator?: string;
+    readonly subagent?: string;
+  };
+  readonly showAdvanced?: boolean;
   readonly catalog?: ConfigProviderCatalog;
-}
-
-function isConfigRoleKey(value: unknown): value is ConfigRoleKey {
-  return (
-    value === "orchestrator" ||
-    value === "subagent" ||
-    value === "coder" ||
-    value === "reviewer"
-  );
 }
 
 function isThinkingLevel(value: string): value is ThinkingLevel {
@@ -169,56 +147,23 @@ function hasAnyDefinedValue(obj: Record<string, unknown> | undefined): boolean {
   return Object.values(obj).some((v) => v !== undefined);
 }
 
-function roleSourceTag(
+function projectOverrideBadge(
   scope: ConfigCardScope,
   role: ConfigRoleKey,
   projectOverrideConfig?: Config,
 ): string {
-  const isWorkflow = role === "orchestrator" || role === "subagent";
-  const projectLayer = isWorkflow
-    ? (projectOverrideConfig?.workflow?.[role] as Record<string, unknown> | undefined)
-    : (projectOverrideConfig?.development?.[role] as Record<string, unknown> | undefined);
-
-  if (scope === "project") {
-    return hasAnyDefinedValue(projectLayer) ? " *(project)*" : " *(global)*";
+  if (scope !== "project") {
+    return "";
   }
-
-  return "";
-}
-
-function formatWorkflowLine(
-  label: string,
-  role: { provider: string; model: string; thinkingLevel?: ThinkingLevel },
-  tag: string,
-): string {
-  const think = role.thinkingLevel ? ` · ${role.thinkingLevel}` : "";
-  return `• **${label}**: \`${escapeCardMarkdownText(role.provider)}/${escapeCardMarkdownText(role.model)}\`${think}${tag}`;
-}
-
-function formatDevelopmentLine(
-  label: string,
-  role: {
-    harness: CodingHarness;
-    model?: string;
-    thinkingLevel?: ThinkingLevel;
-    permission: DevelopmentPermission;
-    args: readonly string[];
-  },
-  tag: string,
-): string {
-  const parts: string[] = [role.harness];
-  if (role.model) {
-    parts.push(role.model);
-  }
-  if (role.thinkingLevel) {
-    parts.push(role.thinkingLevel);
-  }
-  const extra = role.args.length > 0 ? ` · +${role.args.length} arg(s)` : "";
-  return `• **${label}**: \`${escapeCardMarkdownText(parts.join(" / "))}\` · ${role.permission}${extra}${tag}`;
+  const layer =
+    role === "orchestrator" || role === "subagent"
+      ? (projectOverrideConfig?.workflow?.[role] as Record<string, unknown> | undefined)
+      : (projectOverrideConfig?.development?.[role] as Record<string, unknown> | undefined);
+  return hasAnyDefinedValue(layer) ? " *(project)*" : " *(global)*";
 }
 
 function extractAdvancedWorkflowFields(
-  roleConfig: WorkflowRoleConfig | undefined,
+  roleConfig: WorkflowRoleConfig | ResolvedWorkflowRoleConfig | undefined,
 ): Record<string, unknown> | undefined {
   if (!roleConfig) {
     return undefined;
@@ -233,10 +178,42 @@ function extractAdvancedWorkflowFields(
   return Object.keys(advanced).length > 0 ? advanced : undefined;
 }
 
+function canonicalWorkflowEquals(
+  a: WorkflowRoleConfig,
+  b: ResolvedWorkflowRoleConfig,
+): boolean {
+  const aAdv = extractAdvancedWorkflowFields(a) ?? {};
+  const bAdv = extractAdvancedWorkflowFields(b) ?? {};
+  return (
+    a.provider === b.provider &&
+    a.model === b.model &&
+    (a.thinkingLevel ?? undefined) === (b.thinkingLevel ?? undefined) &&
+    JSON.stringify(aAdv) === JSON.stringify(bAdv)
+  );
+}
+
+function canonicalDevelopmentEquals(
+  a: DevelopmentRoleConfig,
+  b: ResolvedDevelopmentRoleConfig,
+): boolean {
+  const aArgs = a.args ?? [];
+  const bArgs = b.args ?? [];
+  return (
+    a.harness === b.harness &&
+    (a.model ?? undefined) === (b.model ?? undefined) &&
+    (a.thinkingLevel ?? undefined) === (b.thinkingLevel ?? undefined) &&
+    (a.permission ?? "auto") === b.permission &&
+    aArgs.length === bArgs.length &&
+    aArgs.every((val, idx) => val === bArgs[idx])
+  );
+}
+
 /**
  * Quote-aware CLI argument splitter (`--flag "a b"` -> `["--flag", "a b"]`).
  */
-export function parseCliArgsInput(raw: string): { ok: true; args: string[] } | { ok: false; reason: string } {
+export function parseCliArgsInput(
+  raw: string,
+): { ok: true; args: string[] } | { ok: false; reason: string } {
   const trimmed = raw.trim();
   if (!trimmed) {
     return { ok: true, args: [] };
@@ -296,13 +273,6 @@ function formatCliArgsForInput(args: readonly string[]): string {
     .join(" ");
 }
 
-function canResetRole(scope: ConfigCardScope, role: ConfigRoleKey): boolean {
-  if (scope === "project") {
-    return true;
-  }
-  return role === "subagent" || role === "reviewer";
-}
-
 function buildProviderOptions(
   catalog: ConfigProviderCatalog,
   selectedProvider: string,
@@ -325,7 +295,7 @@ function buildProviderOptions(
     }
     seen.add(p.id);
     options.push({
-      text: { tag: "plain_text", content: p.label.slice(0, 72) },
+      text: { tag: "plain_text", content: p.id },
       value: p.id,
     });
   }
@@ -343,7 +313,7 @@ function buildModelOptionsForProvider(
   catalog: ConfigProviderCatalog,
   providerId: string,
   preferredModelId?: string,
-): { options: CardKitV2SelectOption[]; initialOption: string; customFallbackValue: string } {
+): { options: CardKitV2SelectOption[]; initialOption: string } {
   const models = catalog.listModels(providerId);
   const options: CardKitV2SelectOption[] = [];
   const seen = new Set<string>();
@@ -361,47 +331,34 @@ function buildModelOptionsForProvider(
 
   const trimmedPref = preferredModelId?.trim();
   if (trimmedPref && seen.has(trimmedPref)) {
-    return {
-      options,
-      initialOption: trimmedPref,
-      customFallbackValue: "",
-    };
+    return { options, initialOption: trimmedPref };
   }
 
   if (trimmedPref) {
     options.unshift({
-      text: { tag: "plain_text", content: `${trimmedPref} (current)` },
+      text: { tag: "plain_text", content: trimmedPref },
       value: trimmedPref,
     });
     return {
       options: options.slice(0, MAX_MODEL_DROPDOWN_OPTIONS),
       initialOption: trimmedPref,
-      customFallbackValue: "",
     };
   }
 
   if (options.length > 0) {
-    return {
-      options,
-      initialOption: options[0]!.value,
-      customFallbackValue: "",
-    };
+    return { options, initialOption: options[0]!.value };
   }
 
   options.push({
-    text: { tag: "plain_text", content: "Custom model (enter ID below)" },
+    text: { tag: "plain_text", content: "Custom model (set in Advanced)" },
     value: CUSTOM_MODEL_SENTINEL,
   });
-  return {
-    options,
-    initialOption: CUSTOM_MODEL_SENTINEL,
-    customFallbackValue: "",
-  };
+  return { options, initialOption: CUSTOM_MODEL_SENTINEL };
 }
 
 function buildThinkingOptions(): CardKitV2SelectOption[] {
   return [
-    { text: { tag: "plain_text", content: "default (unset)" }, value: UNSET_SENTINEL },
+    { text: { tag: "plain_text", content: "Thinking: default" }, value: UNSET_SENTINEL },
     ...THINKING_LEVEL_VALUES.map((level) => ({
       text: { tag: "plain_text" as const, content: level },
       value: level,
@@ -409,64 +366,95 @@ function buildThinkingOptions(): CardKitV2SelectOption[] {
   ];
 }
 
-/**
- * Builds a polished CardKit JSON 2.0 (`"schema": "2.0"`) Global or Project Config Card:
- * - Compact 2-column effective 4-role overview (Workflow vs. Development)
- * - 4-role tab switcher (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`)
- * - Live cascading `Provider -> Model` dropdowns for workflow roles
- * - Free-text `Model` + `Harness` / `Thinking Level` / `Permission` / `Args` for development roles
- * - 1-click `[ Reset to Inherited ]` / `[ Reset to Global ]` action
- * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, zero `form` in `collapsible_panel`).
- */
-export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
-  const catalog = params.catalog ?? createPiAiProviderCatalog();
-  const isGlobal = params.scope === "global";
-  const projectLabel = params.projectName?.trim() || params.projectId?.trim() || "Project";
+function buildWorkflowRoleElements(params: {
+  readonly prefix: "o" | "s";
+  readonly role: "orchestrator" | "subagent";
+  readonly title: string;
+  readonly badge: string;
+  readonly effectiveRole: ResolvedWorkflowRoleConfig;
+  readonly activeProvider: string;
+  readonly otherRoleProvider: string;
+  readonly showAdvanced: boolean;
+  readonly basePayload: Record<string, unknown>;
+  readonly catalog: ConfigProviderCatalog;
+}): CardKitV2NonFormElement[] {
+  const {
+    prefix,
+    role,
+    title,
+    badge,
+    effectiveRole,
+    activeProvider,
+    otherRoleProvider,
+    showAdvanced,
+    basePayload,
+    catalog,
+  } = params;
 
-  const basePayload: Record<string, unknown> = {
-    scope: params.scope,
-    ...(params.projectId ? { projectId: params.projectId } : {}),
-  };
+  const providerSwitched = activeProvider !== effectiveRole.provider;
+  const providerOptions = buildProviderOptions(catalog, activeProvider);
+  const modelSel = buildModelOptionsForProvider(
+    catalog,
+    activeProvider,
+    providerSwitched ? undefined : effectiveRole.model,
+  );
+  const advObj = extractAdvancedWorkflowFields(providerSwitched ? undefined : effectiveRole);
+  const advDefault = advObj ? JSON.stringify(advObj) : "";
 
-  // 1. Compact 2-column effective 4-role overview
-  const orchLine = formatWorkflowLine(
-    "Orchestrator",
-    params.effective.workflow.orchestrator,
-    roleSourceTag(params.scope, "orchestrator", params.projectOverrideConfig),
-  );
-  const subLine = formatWorkflowLine(
-    "Subagent",
-    params.effective.workflow.subagent,
-    roleSourceTag(params.scope, "subagent", params.projectOverrideConfig),
-  );
-  const coderLine = formatDevelopmentLine(
-    "Coder",
-    params.effective.development.coder,
-    roleSourceTag(params.scope, "coder", params.projectOverrideConfig),
-  );
-  const reviewerLine = formatDevelopmentLine(
-    "Reviewer",
-    params.effective.development.reviewer,
-    roleSourceTag(params.scope, "reviewer", params.projectOverrideConfig),
-  );
-
-  const elements: CardKitV2Element[] = [
+  const elements: CardKitV2NonFormElement[] = [
+    {
+      tag: "markdown",
+      element_id: `hdr_${prefix}`,
+      content: `**${title}**${badge}`,
+    },
     {
       tag: "column_set",
-      element_id: "cfg_overview",
+      element_id: `row_${prefix}`,
       flex_mode: "none",
-      horizontal_spacing: "default",
+      horizontal_spacing: "small",
       columns: [
         {
           tag: "column",
           width: "weighted",
-          weight: 3,
-          vertical_align: "top",
+          weight: 2,
           elements: [
             {
-              tag: "markdown",
-              element_id: "cfg_ov_wf",
-              content: `**Workflow (pi-durable)**\n${orchLine}\n${subLine}`,
+              tag: "select_static",
+              element_id: `${prefix}_prov`,
+              name: `${prefix}_prov`,
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "Provider" },
+              initial_option: activeProvider,
+              options: providerOptions,
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    ...basePayload,
+                    action: CONFIG_CARD_ACTIONS.SELECT_PROVIDER,
+                    role,
+                    orchProvider: role === "orchestrator" ? activeProvider : otherRoleProvider,
+                    subProvider: role === "subagent" ? activeProvider : otherRoleProvider,
+                    showAdvanced,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 3,
+          elements: [
+            {
+              tag: "select_static",
+              element_id: `${prefix}_mdl`,
+              name: `${prefix}_mdl`,
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "Model" },
+              initial_option: modelSel.initialOption,
+              options: modelSel.options,
             },
           ],
         },
@@ -474,371 +462,365 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
           tag: "column",
           width: "weighted",
           weight: 2,
-          vertical_align: "top",
           elements: [
             {
-              tag: "markdown",
-              element_id: "cfg_ov_dev",
-              content: `**Development (Herdr)**\n${coderLine}\n${reviewerLine}`,
+              tag: "select_static",
+              element_id: `${prefix}_thk`,
+              name: `${prefix}_thk`,
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "Thinking" },
+              initial_option: effectiveRole.thinkingLevel ?? UNSET_SENTINEL,
+              options: buildThinkingOptions(),
             },
           ],
         },
       ],
     },
-    { tag: "hr", element_id: "cfg_hr_top" },
-    // 2. 4-role tab switcher row
-    {
+  ];
+
+  if (showAdvanced) {
+    elements.push({
       tag: "column_set",
-      element_id: "cfg_tabs",
+      element_id: `${prefix}_adv_row`,
       flex_mode: "none",
       horizontal_spacing: "small",
-      columns: ROLE_ORDER.map((role) => ({
-        tag: "column" as const,
-        width: "auto" as const,
-        elements: [
-          {
-            tag: "button" as const,
-            element_id: `tab_${role.slice(0, 8)}`,
-            type: params.activeRole === role ? ("primary" as const) : ("default" as const),
-            size: "small" as const,
-            text: { tag: "plain_text" as const, content: ROLE_LABELS[role] },
-            behaviors: [
-              {
-                type: "callback" as const,
-                value: {
-                  ...basePayload,
-                  action: CONFIG_CARD_ACTIONS.SELECT_TAB,
-                  role,
-                },
+      columns: [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "input",
+              element_id: `${prefix}_cmdl`,
+              name: `${prefix}_cmdl`,
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "Custom model ID (optional)" },
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 2,
+          elements: [
+            {
+              tag: "input",
+              element_id: `${prefix}_adv`,
+              name: `${prefix}_adv`,
+              width: "fill",
+              placeholder: {
+                tag: "plain_text",
+                content: 'Advanced JSON: {"baseUrl":"...","apiKeyEnvVar":"...","maxTurns":20}',
               },
-            ],
-          },
-        ],
-      })),
-    },
+              ...(advDefault ? { default_value: advDefault } : {}),
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  return elements;
+}
+
+function buildDevelopmentRoleElements(params: {
+  readonly prefix: "c" | "r";
+  readonly title: string;
+  readonly badge: string;
+  readonly effectiveRole: ResolvedDevelopmentRoleConfig;
+}): CardKitV2NonFormElement[] {
+  const { prefix, title, badge, effectiveRole } = params;
+  const argsDefault = formatCliArgsForInput(effectiveRole.args);
+
+  return [
     {
       tag: "markdown",
-      element_id: "cfg_role_hdr",
-      content: `**Editing · ${ROLE_LABELS[params.activeRole]}** — ${ROLE_DESCRIPTIONS[params.activeRole]}`,
+      element_id: `hdr_${prefix}`,
+      content: `**${title}**${badge}`,
+    },
+    {
+      tag: "column_set",
+      element_id: `row_${prefix}1`,
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 2,
+          elements: [
+            {
+              tag: "select_static",
+              element_id: `${prefix}_hrn`,
+              name: `${prefix}_hrn`,
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "Harness" },
+              initial_option: effectiveRole.harness,
+              options: CODING_HARNESS_VALUES.map((h) => ({
+                text: { tag: "plain_text" as const, content: HARNESS_LABELS[h] },
+                value: h,
+              })),
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 3,
+          elements: [
+            {
+              tag: "input",
+              element_id: `${prefix}_mdl`,
+              name: `${prefix}_mdl`,
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "Model (blank = harness default)" },
+              ...(effectiveRole.model ? { default_value: effectiveRole.model } : {}),
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 2,
+          elements: [
+            {
+              tag: "select_static",
+              element_id: `${prefix}_thk`,
+              name: `${prefix}_thk`,
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "Thinking" },
+              initial_option: effectiveRole.thinkingLevel ?? UNSET_SENTINEL,
+              options: buildThinkingOptions(),
+            },
+          ],
+        },
+      ],
+    },
+    {
+      tag: "column_set",
+      element_id: `row_${prefix}2`,
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 2,
+          elements: [
+            {
+              tag: "select_static",
+              element_id: `${prefix}_perm`,
+              name: `${prefix}_perm`,
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "Permission" },
+              initial_option: effectiveRole.permission,
+              options: DEVELOPMENT_PERMISSION_VALUES.map((perm) => ({
+                text: { tag: "plain_text" as const, content: PERMISSION_LABELS[perm] },
+                value: perm,
+              })),
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 5,
+          elements: [
+            {
+              tag: "input",
+              element_id: `${prefix}_args`,
+              name: `${prefix}_args`,
+              width: "fill",
+              placeholder: {
+                tag: "plain_text",
+                content: "Extra CLI args (optional, appended last)",
+              },
+              ...(argsDefault ? { default_value: argsDefault } : {}),
+            },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
+/**
+ * Builds a unified CardKit JSON 2.0 (`"schema": "2.0"`) Global or Project Config Card:
+ * - Loads all 4 roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) together inside ONE
+ *   compact multi-column `form` with ZERO tab-switching round trips and ONE `[ Save ]` button
+ * - Live cascading `Provider -> Model` dropdowns for `Orchestrator` and `Subagent`
+ * - Free-text `Model` + `Harness` / `Thinking` / `Permission` / `Extra CLI Args` for `Coder` and `Reviewer`
+ * - Optional `[ + Advanced ]` toggle for custom workflow model IDs & `baseUrl`/`apiKeyEnvVar`/`maxTurns`
+ * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, zero `form` in `collapsible_panel`).
+ */
+export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
+  const catalog = params.catalog ?? createPiAiProviderCatalog();
+  const isGlobal = params.scope === "global";
+  const projectLabel = params.projectName?.trim() || params.projectId?.trim() || "Project";
+
+  const orchProvider =
+    params.draftProviders?.orchestrator?.trim() || params.effective.workflow.orchestrator.provider;
+  const subProvider =
+    params.draftProviders?.subagent?.trim() || params.effective.workflow.subagent.provider;
+
+  const hasExistingAdvanced = Boolean(
+    extractAdvancedWorkflowFields(params.effective.workflow.orchestrator) ||
+      extractAdvancedWorkflowFields(params.effective.workflow.subagent),
+  );
+  const showAdvanced = params.showAdvanced ?? hasExistingAdvanced;
+
+  const basePayload: Record<string, unknown> = {
+    scope: params.scope,
+    ...(params.projectId ? { projectId: params.projectId } : {}),
+  };
+
+  const formElements: CardKitV2NonFormElement[] = [
+    ...buildWorkflowRoleElements({
+      prefix: "o",
+      role: "orchestrator",
+      title: "Orchestrator",
+      badge: projectOverrideBadge(params.scope, "orchestrator", params.projectOverrideConfig),
+      effectiveRole: params.effective.workflow.orchestrator,
+      activeProvider: orchProvider,
+      otherRoleProvider: subProvider,
+      showAdvanced,
+      basePayload,
+      catalog,
+    }),
+    ...buildWorkflowRoleElements({
+      prefix: "s",
+      role: "subagent",
+      title: "Subagent",
+      badge: projectOverrideBadge(params.scope, "subagent", params.projectOverrideConfig),
+      effectiveRole: params.effective.workflow.subagent,
+      activeProvider: subProvider,
+      otherRoleProvider: orchProvider,
+      showAdvanced,
+      basePayload,
+      catalog,
+    }),
+    { tag: "hr", element_id: "cfg_hr_mid" },
+    ...buildDevelopmentRoleElements({
+      prefix: "c",
+      title: "Coder",
+      badge: projectOverrideBadge(params.scope, "coder", params.projectOverrideConfig),
+      effectiveRole: params.effective.development.coder,
+    }),
+    ...buildDevelopmentRoleElements({
+      prefix: "r",
+      title: "Reviewer",
+      badge: projectOverrideBadge(params.scope, "reviewer", params.projectOverrideConfig),
+      effectiveRole: params.effective.development.reviewer,
+    }),
+    {
+      tag: "column_set",
+      element_id: "cfg_save_row",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_cfg_save",
+              name: "btn_cfg_save",
+              type: "primary",
+              size: "small",
+              form_action_type: "submit",
+              text: { tag: "plain_text", content: "Save" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    ...basePayload,
+                    action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+                    orchProvider,
+                    subProvider,
+                    showAdvanced,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
     },
   ];
 
-  // 3. Role-tailored editor
-  if (params.activeRole === "orchestrator" || params.activeRole === "subagent") {
-    const effectiveRole = params.effective.workflow[params.activeRole];
-    const explicitLayer =
-      params.scope === "project"
-        ? params.projectOverrideConfig?.workflow?.[params.activeRole]
-        : params.globalConfig.workflow?.[params.activeRole];
+  const form: CardKitV2Form = {
+    tag: "form",
+    element_id: "cfg_form",
+    name: "cfg_form",
+    elements: formElements,
+  };
 
-    const activeProvider = params.draftProvider?.trim() || effectiveRole.provider;
-    const providerSwitched = activeProvider !== effectiveRole.provider;
-    const providerOptions = buildProviderOptions(catalog, activeProvider);
-    const modelSelection = buildModelOptionsForProvider(
-      catalog,
-      activeProvider,
-      providerSwitched ? undefined : effectiveRole.model,
-    );
-    const advancedObj = extractAdvancedWorkflowFields(
-      providerSwitched ? undefined : (explicitLayer ?? effectiveRole),
-    );
-    const advancedDefault = advancedObj ? JSON.stringify(advancedObj) : "";
-
-    // Live cascading Provider selector OUTSIDE form so changing it triggers an immediate in-place card re-render
-    elements.push(
-      {
-        tag: "markdown",
-        element_id: "cfg_prov_lbl",
-        text_size: "notation",
-        content: "**Provider** — switching refreshes the Model dropdown below immediately",
-      },
-      {
-        tag: "select_static",
-        element_id: "cfg_provider",
-        name: "provider",
-        width: "fill",
-        placeholder: { tag: "plain_text", content: "Select provider..." },
-        initial_option: activeProvider,
-        options: providerOptions,
-        behaviors: [
-          {
-            type: "callback",
-            value: {
-              ...basePayload,
-              action: CONFIG_CARD_ACTIONS.SELECT_PROVIDER,
-              role: params.activeRole,
-            },
-          },
-        ],
-      },
-    );
-
-    const formElements: CardKitV2NonFormElement[] = [
-      {
-        tag: "markdown",
-        element_id: "cfg_mdl_lbl",
-        text_size: "notation",
-        content: `**Model** (\`${escapeCardMarkdownText(activeProvider)}\`)`,
-      },
-      {
-        tag: "select_static",
-        element_id: "cfg_model",
-        name: "model",
-        width: "fill",
-        placeholder: { tag: "plain_text", content: "Select model..." },
-        initial_option: modelSelection.initialOption,
-        options: modelSelection.options,
-      },
-      {
-        tag: "input",
-        element_id: "cfg_cust_mdl",
-        name: "customModel",
-        width: "fill",
-        label: { tag: "plain_text", content: "Custom Model ID (optional)" },
-        placeholder: {
-          tag: "plain_text",
-          content: "Leave blank to use dropdown selection above",
-        },
-        ...(modelSelection.customFallbackValue
-          ? { default_value: modelSelection.customFallbackValue }
-          : {}),
-      },
-      {
-        tag: "markdown",
-        element_id: "cfg_thk_lbl",
-        text_size: "notation",
-        content: "**Thinking Level**",
-      },
-      {
-        tag: "select_static",
-        element_id: "cfg_think",
-        name: "thinkingLevel",
-        width: "fill",
-        placeholder: { tag: "plain_text", content: "Select thinking level..." },
-        initial_option: effectiveRole.thinkingLevel ?? UNSET_SENTINEL,
-        options: buildThinkingOptions(),
-      },
-      {
-        tag: "input",
-        element_id: "cfg_adv_json",
-        name: "advancedJson",
-        width: "fill",
-        label: { tag: "plain_text", content: "Advanced Workflow JSON (optional)" },
-        placeholder: {
-          tag: "plain_text",
-          content: '{"baseUrl":"...","apiKeyEnvVar":"...","maxTurns":20}',
-        },
-        ...(advancedDefault ? { default_value: advancedDefault } : {}),
-      },
-      {
-        tag: "column_set",
-        element_id: "cfg_save_row",
-        flex_mode: "none",
-        horizontal_spacing: "small",
-        columns: [
-          {
-            tag: "column",
-            width: "auto",
-            elements: [
-              {
-                tag: "button",
-                element_id: "btn_cfg_save",
-                name: "btn_cfg_save",
-                type: "primary",
-                size: "small",
-                form_action_type: "submit",
-                text: { tag: "plain_text", content: `Save ${ROLE_LABELS[params.activeRole]}` },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: {
-                      ...basePayload,
-                      action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
-                      role: params.activeRole,
-                      provider: activeProvider,
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    ];
-
-    const form: CardKitV2Form = {
-      tag: "form",
-      element_id: "cfg_form",
-      name: "cfg_form",
-      elements: formElements,
-    };
-    elements.push(form);
-  } else {
-    const effectiveRole = params.effective.development[params.activeRole];
-    const argsDefault = formatCliArgsForInput(effectiveRole.args);
-
-    const formElements: CardKitV2NonFormElement[] = [
-      {
-        tag: "markdown",
-        element_id: "cfg_hrn_lbl",
-        text_size: "notation",
-        content: "**Coding Harness**",
-      },
-      {
-        tag: "select_static",
-        element_id: "cfg_harness",
-        name: "harness",
-        width: "fill",
-        placeholder: { tag: "plain_text", content: "Select harness..." },
-        initial_option: effectiveRole.harness,
-        options: CODING_HARNESS_VALUES.map((h) => ({
-          text: { tag: "plain_text", content: HARNESS_LABELS[h] },
-          value: h,
-        })),
-      },
-      {
-        tag: "input",
-        element_id: "cfg_dev_mdl",
-        name: "model",
-        width: "fill",
-        label: { tag: "plain_text", content: "Model (free text, blank = harness default)" },
-        placeholder: {
-          tag: "plain_text",
-          content: "auto (harness default) — e.g. claude-opus-4-6 or gpt-5-codex",
-        },
-        ...(effectiveRole.model ? { default_value: effectiveRole.model } : {}),
-      },
-      {
-        tag: "markdown",
-        element_id: "cfg_thk_lbl",
-        text_size: "notation",
-        content: "**Thinking Level**",
-      },
-      {
-        tag: "select_static",
-        element_id: "cfg_think",
-        name: "thinkingLevel",
-        width: "fill",
-        placeholder: { tag: "plain_text", content: "Select thinking level..." },
-        initial_option: effectiveRole.thinkingLevel ?? UNSET_SENTINEL,
-        options: buildThinkingOptions(),
-      },
-      {
-        tag: "markdown",
-        element_id: "cfg_prm_lbl",
-        text_size: "notation",
-        content: "**Permission Policy**",
-      },
-      {
-        tag: "select_static",
-        element_id: "cfg_perm",
-        name: "permission",
-        width: "fill",
-        placeholder: { tag: "plain_text", content: "Select permission policy..." },
-        initial_option: effectiveRole.permission,
-        options: DEVELOPMENT_PERMISSION_VALUES.map((perm) => ({
-          text: { tag: "plain_text", content: PERMISSION_LABELS[perm] },
-          value: perm,
-        })),
-      },
-      {
-        tag: "input",
-        element_id: "cfg_args",
-        name: "args",
-        width: "fill",
-        label: { tag: "plain_text", content: "Extra CLI Args (appended last, highest priority)" },
-        placeholder: {
-          tag: "plain_text",
-          content: "Optional whitespace-separated flags, e.g. --max-turns 30",
-        },
-        ...(argsDefault ? { default_value: argsDefault } : {}),
-      },
-      {
-        tag: "column_set",
-        element_id: "cfg_save_row",
-        flex_mode: "none",
-        horizontal_spacing: "small",
-        columns: [
-          {
-            tag: "column",
-            width: "auto",
-            elements: [
-              {
-                tag: "button",
-                element_id: "btn_cfg_save",
-                name: "btn_cfg_save",
-                type: "primary",
-                size: "small",
-                form_action_type: "submit",
-                text: { tag: "plain_text", content: `Save ${ROLE_LABELS[params.activeRole]}` },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: {
-                      ...basePayload,
-                      action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
-                      role: params.activeRole,
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    ];
-
-    const form: CardKitV2Form = {
-      tag: "form",
-      element_id: "cfg_form",
-      name: "cfg_form",
-      elements: formElements,
-    };
-    elements.push(form);
-  }
-
-  // 4. Secondary action row (Reset inheritance + Refresh) & subtle permission footer
-  const footerButtons: CardKitV2Button[] = [];
-  if (canResetRole(params.scope, params.activeRole)) {
-    const resetLabel =
-      params.scope === "project" ? "Reset to Global" : "Reset to Inherited";
-    footerButtons.push({
+  const footerButtons: CardKitV2Button[] = [
+    {
       tag: "button",
       element_id: "btn_cfg_rst",
       type: "default",
-      size: "small",
-      text: { tag: "plain_text", content: resetLabel },
+      size: "tiny",
+      text: {
+        tag: "plain_text",
+        content: isGlobal ? "Reset Subagent & Reviewer" : "Reset to Global",
+      },
       behaviors: [
         {
           type: "callback",
           value: {
             ...basePayload,
-            action: CONFIG_CARD_ACTIONS.RESET_ROLE,
-            role: params.activeRole,
+            action: CONFIG_CARD_ACTIONS.RESET_ALL,
+            showAdvanced,
           },
         },
       ],
-    });
-  }
-  footerButtons.push({
-    tag: "button",
-    element_id: "btn_cfg_ref",
-    type: "text",
-    size: "small",
-    text: { tag: "plain_text", content: "Refresh" },
-    behaviors: [
-      {
-        type: "callback",
-        value: {
-          ...basePayload,
-          action: CONFIG_CARD_ACTIONS.REFRESH,
-          role: params.activeRole,
-        },
+    },
+    {
+      tag: "button",
+      element_id: "btn_cfg_adv",
+      type: "text",
+      size: "tiny",
+      text: {
+        tag: "plain_text",
+        content: showAdvanced ? "Hide Advanced" : "+ Advanced",
       },
-    ],
-  });
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            ...basePayload,
+            action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
+            orchProvider,
+            subProvider,
+            showAdvanced: !showAdvanced,
+          },
+        },
+      ],
+    },
+    {
+      tag: "button",
+      element_id: "btn_cfg_ref",
+      type: "text",
+      size: "tiny",
+      text: { tag: "plain_text", content: "Refresh" },
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            ...basePayload,
+            action: CONFIG_CARD_ACTIONS.REFRESH,
+            showAdvanced,
+          },
+        },
+      ],
+    },
+  ];
 
-  elements.push(
+  const elements: CardKitV2Element[] = [
+    form,
     { tag: "hr", element_id: "cfg_hr_btm" },
     {
       tag: "column_set",
@@ -856,10 +838,10 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       element_id: "cfg_note",
       text_size: "notation",
       content: isGlobal
-        ? "Editable by **Global Admins** only · API keys & secrets stay local in `~/.specovo/.env`"
-        : "Editable by **Project Maintainers** only · Per-thread user requests still take highest priority",
+        ? "Editable by **Global Admins** only · Switching Provider refreshes its Model list · Secrets stay in `~/.specovo/.env`"
+        : "Editable by **Project Maintainers** only · Unchanged roles inherit Global defaults · Thread chat requests take top priority",
     },
-  );
+  ];
 
   const card: CardKitV2Card = {
     schema: "2.0",
@@ -882,7 +864,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       subtitle: {
         tag: "plain_text",
         content: isGlobal
-          ? "Default workflow & development roles · ~/.specovo/config.jsonc"
+          ? "All 4 roles · ~/.specovo/config.jsonc"
           : `Overrides global defaults · projects/${params.projectId ?? ""}/config.jsonc`,
       },
       template: isGlobal ? "indigo" : "turquoise",
@@ -904,7 +886,7 @@ export interface ConfigPanelControllerOptions {
   readonly onConfigUpdated?: (info: {
     readonly scope: ConfigCardScope;
     readonly projectId?: string;
-    readonly role: ConfigRoleKey;
+    readonly role?: ConfigRoleKey;
   }) => void | Promise<void>;
 }
 
@@ -918,6 +900,7 @@ function readFormString(
 
 function parseAdvancedWorkflowJson(
   raw: string,
+  roleLabel: string,
 ): { ok: true; value: Partial<WorkflowRoleConfig> } | { ok: false; reason: string } {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -929,18 +912,18 @@ function parseAdvancedWorkflowJson(
   } catch (error) {
     return {
       ok: false,
-      reason: `Invalid Advanced Workflow JSON: ${error instanceof Error ? error.message : String(error)}`,
+      reason: `Invalid ${roleLabel} Advanced JSON: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { ok: false, reason: "Advanced Workflow JSON must be a JSON object." };
+    return { ok: false, reason: `${roleLabel} Advanced JSON must be a JSON object.` };
   }
   const result: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
     if (!ALLOWED_ADVANCED_WORKFLOW_KEYS.has(key)) {
       return {
         ok: false,
-        reason: `Unsupported key "${key}" in Advanced Workflow JSON (allowed: ${[...ALLOWED_ADVANCED_WORKFLOW_KEYS].join(", ")}).`,
+        reason: `Unsupported key "${key}" in ${roleLabel} Advanced JSON (allowed: ${[...ALLOWED_ADVANCED_WORKFLOW_KEYS].join(", ")}).`,
       };
     }
     result[key] = val;
@@ -950,17 +933,125 @@ function parseAdvancedWorkflowJson(
   } catch (error) {
     return {
       ok: false,
-      reason: error instanceof Error ? error.message : "Embedded secrets are not allowed in config.jsonc.",
+      reason:
+        error instanceof Error
+          ? error.message
+          : "Embedded secrets are not allowed in config.jsonc.",
     };
   }
   return { ok: true, value: result as Partial<WorkflowRoleConfig> };
 }
 
+function parseSubmittedWorkflowRole(params: {
+  readonly prefix: "o" | "s";
+  readonly roleLabel: string;
+  readonly formValue: Record<string, unknown> | undefined;
+  readonly fallbackProvider: string;
+  readonly existingEffective: ResolvedWorkflowRoleConfig;
+  readonly showAdvanced: boolean;
+}): { ok: true; config: WorkflowRoleConfig } | { ok: false; reason: string } {
+  const { prefix, roleLabel, formValue, fallbackProvider, existingEffective, showAdvanced } = params;
+  const provider = readFormString(formValue, `${prefix}_prov`) || fallbackProvider;
+  const selectedModel = readFormString(formValue, `${prefix}_mdl`);
+  const customModel = showAdvanced ? readFormString(formValue, `${prefix}_cmdl`) : "";
+  const model =
+    customModel ||
+    (selectedModel === CUSTOM_MODEL_SENTINEL ? "" : selectedModel) ||
+    (provider === existingEffective.provider ? existingEffective.model : "");
+  const rawThinking = readFormString(formValue, `${prefix}_thk`);
+
+  if (!provider) {
+    return { ok: false, reason: `${roleLabel} Provider is required.` };
+  }
+  if (!model) {
+    return {
+      ok: false,
+      reason: `${roleLabel} Model is required (choose from dropdown or enter a Custom Model ID in + Advanced).`,
+    };
+  }
+  if (rawThinking && rawThinking !== UNSET_SENTINEL && !isThinkingLevel(rawThinking)) {
+    return { ok: false, reason: `Invalid ${roleLabel} thinking level "${rawThinking}".` };
+  }
+
+  let advanced: Partial<WorkflowRoleConfig> = {};
+  if (showAdvanced) {
+    const parsedAdv = parseAdvancedWorkflowJson(
+      readFormString(formValue, `${prefix}_adv`),
+      roleLabel,
+    );
+    if (!parsedAdv.ok) {
+      return parsedAdv;
+    }
+    advanced = parsedAdv.value;
+  } else if (provider === existingEffective.provider) {
+    // Preserve existing advanced workflow settings when Advanced inputs are hidden and provider stayed unchanged.
+    advanced = (extractAdvancedWorkflowFields(existingEffective) ?? {}) as Partial<WorkflowRoleConfig>;
+  }
+
+  const config: WorkflowRoleConfig = {
+    ...advanced,
+    provider,
+    model,
+    ...(rawThinking && rawThinking !== UNSET_SENTINEL
+      ? { thinkingLevel: rawThinking as ThinkingLevel }
+      : {}),
+  };
+  assertNoEmbeddedSecrets(config);
+  return { ok: true, config };
+}
+
+function parseSubmittedDevelopmentRole(params: {
+  readonly prefix: "c" | "r";
+  readonly roleLabel: string;
+  readonly formValue: Record<string, unknown> | undefined;
+  readonly existingEffective: ResolvedDevelopmentRoleConfig;
+}): { ok: true; config: DevelopmentRoleConfig } | { ok: false; reason: string } {
+  const { prefix, roleLabel, formValue, existingEffective } = params;
+  const harness = readFormString(formValue, `${prefix}_hrn`) || existingEffective.harness;
+  const model = readFormString(formValue, `${prefix}_mdl`);
+  const rawThinking = readFormString(formValue, `${prefix}_thk`);
+  const permission = readFormString(formValue, `${prefix}_perm`) || existingEffective.permission;
+  const rawArgs = readFormString(formValue, `${prefix}_args`);
+
+  if (!isCodingHarness(harness)) {
+    return {
+      ok: false,
+      reason: `${roleLabel} harness must be one of: ${CODING_HARNESS_VALUES.join(", ")}.`,
+    };
+  }
+  if (rawThinking && rawThinking !== UNSET_SENTINEL && !isThinkingLevel(rawThinking)) {
+    return { ok: false, reason: `Invalid ${roleLabel} thinking level "${rawThinking}".` };
+  }
+  if (!isDevelopmentPermission(permission)) {
+    return {
+      ok: false,
+      reason: `${roleLabel} permission must be one of: ${DEVELOPMENT_PERMISSION_VALUES.join(", ")}.`,
+    };
+  }
+  const parsedArgs = parseCliArgsInput(rawArgs);
+  if (!parsedArgs.ok) {
+    return { ok: false, reason: `${roleLabel}: ${parsedArgs.reason}` };
+  }
+
+  const config: DevelopmentRoleConfig = {
+    harness,
+    ...(model ? { model } : {}),
+    ...(rawThinking && rawThinking !== UNSET_SENTINEL
+      ? { thinkingLevel: rawThinking as ThinkingLevel }
+      : {}),
+    permission,
+    ...(parsedArgs.args.length > 0 ? { args: parsedArgs.args } : {}),
+  };
+  assertNoEmbeddedSecrets(config);
+  return { ok: true, config };
+}
+
 /**
  * Stateful Feishu CardKit 2.0 controller for both **Global Config Card** (DM `/config`)
  * and **Project Config Card** (group `@<bot-name> config` or Dashboard `[ Project Config ]`),
- * enforcing deterministic `operator.open_id` RBAC, live cascading `Provider -> Model`
- * dropdowns, TypeBox `ConfigSchema` validation, and atomic `.jsonc` writes.
+ * loading all 4 roles inside one single form with one unified `[ Save ]` button,
+ * live cascading `Provider -> Model` dropdowns, deterministic `operator.open_id` RBAC,
+ * TypeBox `ConfigSchema` validation, and atomic `.jsonc` persistence.
  */
 export class ConfigPanelController {
   private readonly store: SpecovoStore;
@@ -975,26 +1066,29 @@ export class ConfigPanelController {
     this.onConfigUpdated = options.onConfigUpdated;
   }
 
-  public buildGlobalConfigCard(
-    activeRole: ConfigRoleKey = "orchestrator",
-    draftProvider?: string,
-  ): CardKitV2Card {
+  public buildGlobalConfigCard(viewState?: ConfigCardViewState): CardKitV2Card {
     const globalConfig = this.store.readGlobalConfig();
     const effective = resolveEffectiveConfigFromLayers({ globalConfig });
     return buildConfigCard({
       scope: "global",
-      activeRole,
       globalConfig,
       effective,
-      ...(draftProvider ? { draftProvider } : {}),
+      ...(viewState?.orchProvider || viewState?.subProvider
+        ? {
+            draftProviders: {
+              ...(viewState.orchProvider ? { orchestrator: viewState.orchProvider } : {}),
+              ...(viewState.subProvider ? { subagent: viewState.subProvider } : {}),
+            },
+          }
+        : {}),
+      ...(viewState?.showAdvanced !== undefined ? { showAdvanced: viewState.showAdvanced } : {}),
       catalog: this.catalog,
     });
   }
 
   public buildProjectConfigCard(
     projectId: string,
-    activeRole: ConfigRoleKey = "orchestrator",
-    draftProvider?: string,
+    viewState?: ConfigCardViewState,
   ): CardKitV2Card {
     const project = this.store.readProjectConfig(projectId);
     const globalConfig = this.store.readGlobalConfig();
@@ -1007,11 +1101,18 @@ export class ConfigPanelController {
       scope: "project",
       projectId: project.id,
       ...(project.name ? { projectName: project.name } : {}),
-      activeRole,
       globalConfig,
       ...(projectOverrideConfig ? { projectOverrideConfig } : {}),
       effective,
-      ...(draftProvider ? { draftProvider } : {}),
+      ...(viewState?.orchProvider || viewState?.subProvider
+        ? {
+            draftProviders: {
+              ...(viewState.orchProvider ? { orchestrator: viewState.orchProvider } : {}),
+              ...(viewState.subProvider ? { subagent: viewState.subProvider } : {}),
+            },
+          }
+        : {}),
+      ...(viewState?.showAdvanced !== undefined ? { showAdvanced: viewState.showAdvanced } : {}),
       catalog: this.catalog,
     });
   }
@@ -1022,7 +1123,6 @@ export class ConfigPanelController {
    */
   public async sendGlobalConfigCardDm(
     recipientOpenId: string,
-    activeRole: ConfigRoleKey = "orchestrator",
   ): Promise<
     | { ok: true; cardId: string; messageId: string }
     | { ok: false; reason: string }
@@ -1031,10 +1131,11 @@ export class ConfigPanelController {
     if (!this.isAuthorizedGlobalAdmin(cleanId)) {
       return {
         ok: false,
-        reason: "Permission denied: Only Global Admins (feishu.jsonc globalAdmins) may access Global Config.",
+        reason:
+          "Permission denied: Only Global Admins (feishu.jsonc globalAdmins) may access Global Config.",
       };
     }
-    const card = this.buildGlobalConfigCard(activeRole);
+    const card = this.buildGlobalConfigCard();
     const client = this.getClient();
     const sent = await this.createAndSendCard(client, "open_id", cleanId, card);
     return { ok: true, ...sent };
@@ -1045,11 +1146,10 @@ export class ConfigPanelController {
    */
   public async sendProjectConfigCardToGroup(
     projectId: string,
-    activeRole: ConfigRoleKey = "orchestrator",
     replyToMessageId?: string,
   ): Promise<{ cardId: string; messageId: string }> {
     const project = this.store.readProjectConfig(projectId);
-    const card = this.buildProjectConfigCard(projectId, activeRole);
+    const card = this.buildProjectConfigCard(projectId);
     const client = this.getClient(projectId);
     if (replyToMessageId?.trim()) {
       return this.createAndReplyCard(client, replyToMessageId.trim(), card);
@@ -1071,7 +1171,6 @@ export class ConfigPanelController {
       typeof value.projectId === "string" && value.projectId.trim().length > 0
         ? value.projectId.trim()
         : undefined;
-    const role: ConfigRoleKey = isConfigRoleKey(value.role) ? value.role : "orchestrator";
     const operatorId = event.operator?.open_id?.trim() ?? "";
 
     if (scope === "project" && !projectId) {
@@ -1080,34 +1179,51 @@ export class ConfigPanelController {
       };
     }
 
-    const renderCurrent = (activeRole: ConfigRoleKey, draftProvider?: string): CardKitV2Card =>
+    const showAdvanced =
+      typeof value.showAdvanced === "boolean" ? value.showAdvanced : undefined;
+    const prevOrchProvider =
+      typeof value.orchProvider === "string" ? value.orchProvider.trim() : undefined;
+    const prevSubProvider =
+      typeof value.subProvider === "string" ? value.subProvider.trim() : undefined;
+
+    const renderCurrent = (viewState?: ConfigCardViewState): CardKitV2Card =>
       scope === "global"
-        ? this.buildGlobalConfigCard(activeRole, draftProvider)
-        : this.buildProjectConfigCard(projectId!, activeRole, draftProvider);
+        ? this.buildGlobalConfigCard(viewState)
+        : this.buildProjectConfigCard(projectId!, viewState);
 
-    // 1. Read-only tab switch
-    if (action === CONFIG_CARD_ACTIONS.SELECT_TAB) {
-      return {
-        card: { type: "raw", data: renderCurrent(role) },
-      };
-    }
-
-    // 2. Read-only live cascading Provider dropdown change
+    // 1. Live cascading Provider dropdown change (updates matching role's Model dropdown immediately)
     if (action === CONFIG_CARD_ACTIONS.SELECT_PROVIDER) {
-      const selectedProvider =
-        event.action?.option?.trim() ||
-        (typeof value.provider === "string" ? value.provider.trim() : "");
+      const targetRole = value.role === "subagent" ? "subagent" : "orchestrator";
+      const selectedProvider = event.action?.option?.trim() || "";
       if (!selectedProvider) {
-        return {
-          toast: { type: "warning", content: "Please choose a provider." },
-        };
+        return { toast: { type: "warning", content: "Please choose a provider." } };
       }
+      const nextView: ConfigCardViewState = {
+        orchProvider: targetRole === "orchestrator" ? selectedProvider : prevOrchProvider,
+        subProvider: targetRole === "subagent" ? selectedProvider : prevSubProvider,
+        ...(showAdvanced !== undefined ? { showAdvanced } : {}),
+      };
+      const roleLabel = targetRole === "orchestrator" ? "Orchestrator" : "Subagent";
       return {
         toast: {
           type: "info",
-          content: `Loaded models for ${selectedProvider}. Pick a model and click Save.`,
+          content: `Loaded ${selectedProvider} models for ${roleLabel}. Click Save when ready.`,
         },
-        card: { type: "raw", data: renderCurrent(role, selectedProvider) },
+        card: { type: "raw", data: renderCurrent(nextView) },
+      };
+    }
+
+    // 2. Toggle Advanced Workflow JSON / Custom Model inputs
+    if (action === CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED) {
+      return {
+        card: {
+          type: "raw",
+          data: renderCurrent({
+            ...(prevOrchProvider ? { orchProvider: prevOrchProvider } : {}),
+            ...(prevSubProvider ? { subProvider: prevSubProvider } : {}),
+            showAdvanced: Boolean(showAdvanced),
+          }),
+        },
       };
     }
 
@@ -1115,7 +1231,10 @@ export class ConfigPanelController {
     if (action === CONFIG_CARD_ACTIONS.REFRESH) {
       return {
         toast: { type: "info", content: "Refreshed from local config.jsonc." },
-        card: { type: "raw", data: renderCurrent(role) },
+        card: {
+          type: "raw",
+          data: renderCurrent(showAdvanced !== undefined ? { showAdvanced } : undefined),
+        },
       };
     }
 
@@ -1127,12 +1246,22 @@ export class ConfigPanelController {
       };
     }
 
-    if (action === CONFIG_CARD_ACTIONS.RESET_ROLE) {
-      return this.handleResetRole(scope, projectId, role, renderCurrent);
+    if (action === CONFIG_CARD_ACTIONS.RESET_ALL) {
+      return this.handleResetAll(scope, projectId, showAdvanced, renderCurrent);
     }
 
-    if (action === CONFIG_CARD_ACTIONS.SAVE_ROLE) {
-      return this.handleSaveRole(scope, projectId, role, event, renderCurrent);
+    if (action === CONFIG_CARD_ACTIONS.SAVE_ALL) {
+      return this.handleSaveAll(
+        scope,
+        projectId,
+        event,
+        {
+          ...(prevOrchProvider ? { orchProvider: prevOrchProvider } : {}),
+          ...(prevSubProvider ? { subProvider: prevSubProvider } : {}),
+          showAdvanced: Boolean(showAdvanced),
+        },
+        renderCurrent,
+      );
     }
 
     return {
@@ -1179,21 +1308,12 @@ export class ConfigPanelController {
     return undefined;
   }
 
-  private async handleResetRole(
+  private async handleResetAll(
     scope: ConfigCardScope,
     projectId: string | undefined,
-    role: ConfigRoleKey,
-    renderCurrent: (r: ConfigRoleKey) => CardKitV2Card,
+    showAdvanced: boolean | undefined,
+    renderCurrent: (view?: ConfigCardViewState) => CardKitV2Card,
   ): Promise<FeishuCardActionResponse> {
-    if (!canResetRole(scope, role)) {
-      return {
-        toast: {
-          type: "warning",
-          content: `Global ${ROLE_LABELS[role]} is the baseline fallback and cannot be cleared.`,
-        },
-      };
-    }
-
     try {
       if (scope === "global") {
         this.store.updateGlobalConfig((current) => {
@@ -1202,46 +1322,35 @@ export class ConfigPanelController {
             ...(current.workflow ? { workflow: { ...current.workflow } } : {}),
             ...(current.development ? { development: { ...current.development } } : {}),
           };
-          if (role === "subagent" && next.workflow) {
+          if (next.workflow) {
             delete next.workflow.subagent;
-          } else if (role === "reviewer" && next.development) {
+          }
+          if (next.development) {
             delete next.development.reviewer;
           }
           return normalizeConfigOverrides(next);
         });
       } else {
-        this.store.updateProjectOverrideConfig(projectId!, (current) => {
-          const next: Config = {
-            ...current,
-            ...(current.workflow ? { workflow: { ...current.workflow } } : {}),
-            ...(current.development ? { development: { ...current.development } } : {}),
-          };
-          if (role === "orchestrator" && next.workflow) {
-            delete next.workflow.orchestrator;
-          } else if (role === "subagent" && next.workflow) {
-            delete next.workflow.subagent;
-          } else if (role === "coder" && next.development) {
-            delete next.development.coder;
-          } else if (role === "reviewer" && next.development) {
-            delete next.development.reviewer;
-          }
-          return normalizeConfigOverrides(next);
-        });
+        this.store.writeProjectOverrideConfig(projectId!, {});
       }
 
       await this.onConfigUpdated?.({
         scope,
         ...(projectId ? { projectId } : {}),
-        role,
       });
 
-      const targetDesc = scope === "project" ? "global default" : "inherited baseline";
       return {
         toast: {
           type: "success",
-          content: `${ROLE_LABELS[role]} reset to ${targetDesc}.`,
+          content:
+            scope === "project"
+              ? "Project overrides cleared; all 4 roles now inherit Global Config."
+              : "Reset Subagent & Reviewer to inherit Orchestrator & Coder.",
         },
-        card: { type: "raw", data: renderCurrent(role) },
+        card: {
+          type: "raw",
+          data: renderCurrent(showAdvanced !== undefined ? { showAdvanced } : undefined),
+        },
       };
     } catch (error) {
       return {
@@ -1253,157 +1362,182 @@ export class ConfigPanelController {
     }
   }
 
-  private async handleSaveRole(
+  private async handleSaveAll(
     scope: ConfigCardScope,
     projectId: string | undefined,
-    role: ConfigRoleKey,
     event: FeishuCardActionTriggerEvent,
-    renderCurrent: (r: ConfigRoleKey, draftProvider?: string) => CardKitV2Card,
+    viewState: { orchProvider?: string; subProvider?: string; showAdvanced: boolean },
+    renderCurrent: (view?: ConfigCardViewState) => CardKitV2Card,
   ): Promise<FeishuCardActionResponse> {
-    const value = event.action?.value ?? {};
     const formValue = event.action?.form_value;
 
     try {
-      if (role === "orchestrator" || role === "subagent") {
-        const provider =
-          (typeof value.provider === "string" ? value.provider.trim() : "") ||
-          readFormString(formValue, "provider");
-        const selectedModel = readFormString(formValue, "model");
-        const customModel = readFormString(formValue, "customModel");
-        const model =
-          customModel || (selectedModel === CUSTOM_MODEL_SENTINEL ? "" : selectedModel);
-        const rawThinking = readFormString(formValue, "thinkingLevel");
-        const rawAdvanced = readFormString(formValue, "advancedJson");
+      const globalConfig = this.store.readGlobalConfig();
+      const projectOverrideConfig =
+        scope === "project" ? this.store.readProjectOverrideConfig(projectId!) : undefined;
+      const effectiveBefore = resolveEffectiveConfigFromLayers({
+        globalConfig,
+        projectOverrideConfig,
+      });
 
-        if (!provider) {
-          return {
-            toast: { type: "error", content: "Provider is required." },
-          };
-        }
-        if (!model) {
-          return {
-            toast: {
-              type: "error",
-              content: "Model is required (pick from the dropdown or enter a Custom Model ID).",
-            },
-          };
-        }
-        if (rawThinking && rawThinking !== UNSET_SENTINEL && !isThinkingLevel(rawThinking)) {
-          return {
-            toast: { type: "error", content: `Invalid thinking level "${rawThinking}".` },
-          };
-        }
-        const parsedAdvanced = parseAdvancedWorkflowJson(rawAdvanced);
-        if (!parsedAdvanced.ok) {
-          return {
-            toast: { type: "error", content: parsedAdvanced.reason },
-          };
-        }
+      const parsedOrch = parseSubmittedWorkflowRole({
+        prefix: "o",
+        roleLabel: "Orchestrator",
+        formValue,
+        fallbackProvider: viewState.orchProvider || effectiveBefore.workflow.orchestrator.provider,
+        existingEffective: effectiveBefore.workflow.orchestrator,
+        showAdvanced: viewState.showAdvanced,
+      });
+      if (!parsedOrch.ok) {
+        return { toast: { type: "error", content: parsedOrch.reason } };
+      }
 
-        const rolePatch: WorkflowRoleConfig = {
-          ...parsedAdvanced.value,
-          provider,
-          model,
-          ...(rawThinking && rawThinking !== UNSET_SENTINEL
-            ? { thinkingLevel: rawThinking as ThinkingLevel }
-            : {}),
+      const parsedSub = parseSubmittedWorkflowRole({
+        prefix: "s",
+        roleLabel: "Subagent",
+        formValue,
+        fallbackProvider: viewState.subProvider || effectiveBefore.workflow.subagent.provider,
+        existingEffective: effectiveBefore.workflow.subagent,
+        showAdvanced: viewState.showAdvanced,
+      });
+      if (!parsedSub.ok) {
+        return { toast: { type: "error", content: parsedSub.reason } };
+      }
+
+      const parsedCoder = parseSubmittedDevelopmentRole({
+        prefix: "c",
+        roleLabel: "Coder",
+        formValue,
+        existingEffective: effectiveBefore.development.coder,
+      });
+      if (!parsedCoder.ok) {
+        return { toast: { type: "error", content: parsedCoder.reason } };
+      }
+
+      const parsedReviewer = parseSubmittedDevelopmentRole({
+        prefix: "r",
+        roleLabel: "Reviewer",
+        formValue,
+        existingEffective: effectiveBefore.development.reviewer,
+      });
+      if (!parsedReviewer.ok) {
+        return { toast: { type: "error", content: parsedReviewer.reason } };
+      }
+
+      if (scope === "global") {
+        const nextOrch = parsedOrch.config;
+        const resolvedNextOrch: ResolvedWorkflowRoleConfig = {
+          ...nextOrch,
+          provider: nextOrch.provider!,
+          model: nextOrch.model!,
         };
-        assertNoEmbeddedSecrets(rolePatch);
+        const nextCoder = parsedCoder.config;
+        const resolvedNextCoder: ResolvedDevelopmentRoleConfig = {
+          harness: nextCoder.harness!,
+          ...(nextCoder.model ? { model: nextCoder.model } : {}),
+          ...(nextCoder.thinkingLevel ? { thinkingLevel: nextCoder.thinkingLevel } : {}),
+          permission: nextCoder.permission ?? "auto",
+          args: nextCoder.args ?? [],
+        };
 
-        if (scope === "global") {
-          this.store.updateGlobalConfig((current) => ({
-            ...current,
+        const subSameAsOrch = canonicalWorkflowEquals(parsedSub.config, resolvedNextOrch);
+        const revSameAsCoder = canonicalDevelopmentEquals(parsedReviewer.config, resolvedNextCoder);
+
+        this.store.updateGlobalConfig((current) =>
+          normalizeConfigOverrides({
+            $schema: current.$schema,
             workflow: {
-              ...(current.workflow ?? {}),
-              [role]: rolePatch,
+              orchestrator: nextOrch,
+              ...(subSameAsOrch ? {} : { subagent: parsedSub.config }),
             },
-          }));
-        } else {
-          this.store.updateProjectOverrideConfig(projectId!, (current) => ({
-            ...current,
-            workflow: {
-              ...(current.workflow ?? {}),
-              [role]: rolePatch,
+            development: {
+              coder: nextCoder,
+              ...(revSameAsCoder ? {} : { reviewer: parsedReviewer.config }),
             },
-          }));
-        }
+          }),
+        );
       } else {
-        const harness = readFormString(formValue, "harness");
-        const model = readFormString(formValue, "model");
-        const rawThinking = readFormString(formValue, "thinkingLevel");
-        const permission = readFormString(formValue, "permission");
-        const rawArgs = readFormString(formValue, "args");
+        // Diff each submitted role against what it inherits from Global (plus newly saved project Orchestrator/Coder)
+        // so untouched roles remain cleanly inherited rather than duplicating Global values into project config.jsonc!
+        const globalEffective = resolveEffectiveConfigFromLayers({ globalConfig });
 
-        if (!harness || !isCodingHarness(harness)) {
-          return {
-            toast: {
-              type: "error",
-              content: `Harness must be one of: ${CODING_HARNESS_VALUES.join(", ")}.`,
-            },
-          };
-        }
-        if (rawThinking && rawThinking !== UNSET_SENTINEL && !isThinkingLevel(rawThinking)) {
-          return {
-            toast: { type: "error", content: `Invalid thinking level "${rawThinking}".` },
-          };
-        }
-        if (permission && !isDevelopmentPermission(permission)) {
-          return {
-            toast: {
-              type: "error",
-              content: `Permission must be one of: ${DEVELOPMENT_PERMISSION_VALUES.join(", ")}.`,
-            },
-          };
-        }
-        const parsedArgs = parseCliArgsInput(rawArgs);
-        if (!parsedArgs.ok) {
-          return {
-            toast: { type: "error", content: parsedArgs.reason },
-          };
-        }
+        const orchOverride = canonicalWorkflowEquals(
+          parsedOrch.config,
+          globalEffective.workflow.orchestrator,
+        )
+          ? undefined
+          : parsedOrch.config;
 
-        const rolePatch: DevelopmentRoleConfig = {
-          harness,
-          ...(model ? { model } : {}),
-          ...(rawThinking && rawThinking !== UNSET_SENTINEL
-            ? { thinkingLevel: rawThinking as ThinkingLevel }
-            : {}),
-          ...(permission ? { permission: permission as DevelopmentPermission } : {}),
-          ...(parsedArgs.args.length > 0 ? { args: parsedArgs.args } : {}),
-        };
-        assertNoEmbeddedSecrets(rolePatch);
+        const baseAfterOrch = resolveEffectiveConfigFromLayers({
+          globalConfig,
+          projectOverrideConfig: orchOverride
+            ? { workflow: { orchestrator: orchOverride } }
+            : undefined,
+        });
+        const subOverride = canonicalWorkflowEquals(
+          parsedSub.config,
+          baseAfterOrch.workflow.subagent,
+        )
+          ? undefined
+          : parsedSub.config;
 
-        if (scope === "global") {
-          this.store.updateGlobalConfig((current) => ({
-            ...current,
-            development: {
-              ...(current.development ?? {}),
-              [role]: rolePatch,
-            },
-          }));
-        } else {
-          this.store.updateProjectOverrideConfig(projectId!, (current) => ({
-            ...current,
-            development: {
-              ...(current.development ?? {}),
-              [role]: rolePatch,
-            },
-          }));
-        }
+        const coderOverride = canonicalDevelopmentEquals(
+          parsedCoder.config,
+          globalEffective.development.coder,
+        )
+          ? undefined
+          : parsedCoder.config;
+
+        const baseAfterCoder = resolveEffectiveConfigFromLayers({
+          globalConfig,
+          projectOverrideConfig: coderOverride
+            ? { development: { coder: coderOverride } }
+            : undefined,
+        });
+        const reviewerOverride = canonicalDevelopmentEquals(
+          parsedReviewer.config,
+          baseAfterCoder.development.reviewer,
+        )
+          ? undefined
+          : parsedReviewer.config;
+
+        this.store.writeProjectOverrideConfig(
+          projectId!,
+          normalizeConfigOverrides({
+            ...(orchOverride || subOverride
+              ? {
+                  workflow: {
+                    ...(orchOverride ? { orchestrator: orchOverride } : {}),
+                    ...(subOverride ? { subagent: subOverride } : {}),
+                  },
+                }
+              : {}),
+            ...(coderOverride || reviewerOverride
+              ? {
+                  development: {
+                    ...(coderOverride ? { coder: coderOverride } : {}),
+                    ...(reviewerOverride ? { reviewer: reviewerOverride } : {}),
+                  },
+                }
+              : {}),
+          }),
+        );
       }
 
       await this.onConfigUpdated?.({
         scope,
         ...(projectId ? { projectId } : {}),
-        role,
       });
 
       return {
         toast: {
           type: "success",
-          content: `Saved ${ROLE_LABELS[role]} configuration to config.jsonc.`,
+          content: "Saved all 4 roles to config.jsonc.",
         },
-        card: { type: "raw", data: renderCurrent(role) },
+        card: {
+          type: "raw",
+          data: renderCurrent({ showAdvanced: viewState.showAdvanced }),
+        },
       };
     } catch (error) {
       return {

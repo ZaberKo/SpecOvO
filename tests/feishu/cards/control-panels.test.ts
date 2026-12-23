@@ -302,10 +302,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(parseCliArgsInput("--bad 'unclosed")).toMatchObject({ ok: false });
   });
 
-  it("supports cascading Provider -> Model dropdowns, free-text Coder model, 1-click resets, and strict RBAC on Global & Project Config Cards", async () => {
+  it("loads all 4 roles together in one single form with one Save button, cascading Provider -> Model dropdowns, diffed inheritance persistence, 1-click resets, and strict RBAC", async () => {
     const { store } = makeSeededStore("config-panel");
     const mock = createPanelMockClient();
-    const updatedEvents: Array<{ scope: string; projectId?: string; role: string }> = [];
+    const updatedEvents: Array<{ scope: string; projectId?: string; role?: string }> = [];
 
     const controller = new ConfigPanelController({
       store,
@@ -315,13 +315,20 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
     });
 
-    // 1. DM `/config` access control
+    // 1. DM `/config` access control + verify all 4 roles are loaded together in ONE card with zero tab clicks
     const deniedDm = await controller.sendGlobalConfigCardDm("ou_member_1");
     expect(deniedDm.ok).toBe(false);
     const allowedDm = await controller.sendGlobalConfigCardDm("ou_global_admin");
     expect(allowedDm.ok).toBe(true);
     expect(mock.sentMessages).toHaveLength(1);
     expect(mock.sentMessages[0]?.receiveId).toBe("ou_global_admin");
+
+    const initialCard = mock.createdCards.get(allowedDm.ok ? allowedDm.cardId : "")!;
+    expect(findElementById(initialCard.body.elements, "o_prov")?.tag).toBe("select_static");
+    expect(findElementById(initialCard.body.elements, "s_prov")?.tag).toBe("select_static");
+    expect(findElementById(initialCard.body.elements, "c_mdl")?.tag).toBe("input");
+    expect(findElementById(initialCard.body.elements, "r_mdl")?.tag).toBe("input");
+    expect(findElementById(initialCard.body.elements, "btn_cfg_save")?.tag).toBe("button");
 
     // 2. Global Admin switches Orchestrator Provider from deepseek -> anthropic (live cascading dropdown!)
     const cascadeRes = await controller.handleCardAction({
@@ -332,156 +339,218 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           scope: "global",
           action: CONFIG_CARD_ACTIONS.SELECT_PROVIDER,
           role: "orchestrator",
+          orchProvider: "deepseek",
+          subProvider: "deepseek",
+          showAdvanced: false,
         },
       },
     });
     expect(cascadeRes.card?.data).toBeDefined();
     assertValidCardV2Schema(cascadeRes.card!.data);
-    const modelSelect = findElementById(
+    const orchModelSelect = findElementById(
       cascadeRes.card!.data.body.elements,
-      "cfg_model",
+      "o_mdl",
     ) as CardKitV2SelectStatic | undefined;
-    expect(modelSelect?.tag).toBe("select_static");
-    expect(modelSelect?.options.some((o) => o.value.includes("claude"))).toBe(true);
-    expect(modelSelect?.options.some((o) => o.value === "deepseek-chat")).toBe(false);
+    expect(orchModelSelect?.tag).toBe("select_static");
+    expect(orchModelSelect?.options.some((o) => o.value.includes("claude"))).toBe(true);
+    expect(orchModelSelect?.options.some((o) => o.value === "deepseek-chat")).toBe(false);
 
-    // 3. Global Admin saves Anthropic model + thinkingLevel=high inline -> persists atomically to ~/.specovo/config.jsonc
-    const chosenAnthropicModel = modelSelect!.options[0]!.value;
+    // 3. Toggle `+ Advanced` reveals o_adv / s_adv while preserving draft provider
+    const advRes = await controller.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          scope: "global",
+          action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
+          orchProvider: "anthropic",
+          subProvider: "deepseek",
+          showAdvanced: true,
+        },
+      },
+    });
+    expect(findElementById(advRes.card!.data.body.elements, "o_adv")?.tag).toBe("input");
+
+    // 4. Global Admin saves Orchestrator (Anthropic) + Coder (codex/gpt-5-codex) in ONE click;
+    //    Reviewer matches Coder so it stays cleanly inherited (omitted from config.jsonc)!
+    const chosenAnthropicModel = orchModelSelect!.options[0]!.value;
     const saveGlobalRes = await controller.handleCardAction({
       operator: { open_id: "ou_global_admin" },
       action: {
         value: {
           scope: "global",
-          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
-          role: "orchestrator",
-          provider: "anthropic",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          orchProvider: "anthropic",
+          subProvider: "anthropic",
+          showAdvanced: true,
         },
         form_value: {
-          model: chosenAnthropicModel,
-          customModel: "",
-          thinkingLevel: "high",
-          advancedJson: '{"maxTurns":25}',
+          o_prov: "anthropic",
+          o_mdl: chosenAnthropicModel,
+          o_cmdl: "",
+          o_thk: "high",
+          o_adv: '{"maxTurns":25}',
+          s_prov: "anthropic",
+          s_mdl: chosenAnthropicModel,
+          s_cmdl: "",
+          s_thk: "high",
+          s_adv: '{"maxTurns":25}',
+          c_hrn: "codex",
+          c_mdl: "gpt-5-codex",
+          c_thk: "medium",
+          c_perm: "auto",
+          c_args: "--full-auto",
+          r_hrn: "codex",
+          r_mdl: "gpt-5-codex",
+          r_thk: "medium",
+          r_perm: "auto",
+          r_args: "--full-auto",
         },
       },
     });
     expect(saveGlobalRes.toast?.type).toBe("success");
-    expect(store.readGlobalConfig().workflow?.orchestrator).toMatchObject({
+    const savedGlobal = store.readGlobalConfig();
+    expect(savedGlobal.workflow?.orchestrator).toMatchObject({
       provider: "anthropic",
       model: chosenAnthropicModel,
       thinkingLevel: "high",
       maxTurns: 25,
     });
+    expect(savedGlobal.workflow?.subagent).toBeUndefined();
+    expect(savedGlobal.development?.coder).toEqual({
+      harness: "codex",
+      model: "gpt-5-codex",
+      thinkingLevel: "medium",
+      permission: "auto",
+      args: ["--full-auto"],
+    });
+    expect(savedGlobal.development?.reviewer).toBeUndefined();
     expect(updatedEvents).toHaveLength(1);
 
-    // 4. Non-admin attempting Global Config mutation is rejected with zero disk changes
+    // 5. Non-admin attempting Global Config mutation is rejected with zero disk changes
     const unauthorizedGlobal = await controller.handleCardAction({
       operator: { open_id: "ou_maint_a" },
       action: {
         value: {
           scope: "global",
-          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
-          role: "orchestrator",
-          provider: "deepseek",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          orchProvider: "deepseek",
+          subProvider: "deepseek",
+          showAdvanced: false,
         },
-        form_value: { model: "deepseek-chat", thinkingLevel: "low" },
+        form_value: {
+          o_prov: "deepseek",
+          o_mdl: "deepseek-chat",
+          o_thk: "low",
+        },
       },
     });
     expect(unauthorizedGlobal.toast?.type).toBe("error");
     expect(store.readGlobalConfig().workflow?.orchestrator?.provider).toBe("anthropic");
 
-    // 5. Embedded secret inside advancedJson is rejected cleanly
+    // 6. Embedded secret inside advanced JSON is rejected cleanly
     const secretReject = await controller.handleCardAction({
       operator: { open_id: "ou_global_admin" },
       action: {
         value: {
           scope: "global",
-          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
-          role: "orchestrator",
-          provider: "anthropic",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          orchProvider: "anthropic",
+          subProvider: "anthropic",
+          showAdvanced: true,
         },
         form_value: {
-          model: chosenAnthropicModel,
-          advancedJson: '{"apiKeyEnvVar":"sk-ant-secret1234567890"}',
+          o_prov: "anthropic",
+          o_mdl: chosenAnthropicModel,
+          o_adv: '{"apiKeyEnvVar":"sk-ant-secret1234567890"}',
+          s_prov: "anthropic",
+          s_mdl: chosenAnthropicModel,
+          c_hrn: "codex",
+          c_perm: "auto",
+          r_hrn: "codex",
+          r_perm: "auto",
         },
       },
     });
     expect(secretReject.toast?.type).toBe("error");
 
-    // 6. Regular group Member clicking Save on Project Config Card is rejected without mutating disk
+    // 7. Regular group Member clicking Save on Project Config Card is rejected without mutating disk
     const memberSaveProj = await controller.handleCardAction({
       operator: { open_id: "ou_member_1" },
       action: {
         value: {
           scope: "project",
           projectId: "demo-app",
-          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
-          role: "coder",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
         },
         form_value: {
-          harness: "codex",
-          model: "gpt-5-codex",
-          permission: "bypass",
+          c_hrn: "pi",
+          c_mdl: "openai-codex/gpt-5",
+          c_perm: "bypass",
         },
       },
     });
     expect(memberSaveProj.toast?.type).toBe("error");
     expect(store.readProjectOverrideConfig("demo-app")).toBeUndefined();
 
-    // 7. Project Maintainer switches to Coder tab, sets free-text model + args, saves, and then Resets to Global!
-    const tabRes = await controller.handleCardAction({
+    // 8. Project Maintainer edits ONLY Coder (leaving Orchestrator/Subagent/Reviewer unchanged) and clicks ONE Save:
+    //    Only `development.coder` is written to `projects/demo-app/config.jsonc` — untouched roles keep inheriting Global!
+    const saveProjAll = await controller.handleCardAction({
       operator: { open_id: "ou_maint_a" },
       action: {
         value: {
           scope: "project",
           projectId: "demo-app",
-          action: CONFIG_CARD_ACTIONS.SELECT_TAB,
-          role: "coder",
-        },
-      },
-    });
-    expect(findElementById(tabRes.card!.data.body.elements, "cfg_dev_mdl")?.tag).toBe("input");
-
-    const saveProjCoder = await controller.handleCardAction({
-      operator: { open_id: "ou_maint_a" },
-      action: {
-        value: {
-          scope: "project",
-          projectId: "demo-app",
-          action: CONFIG_CARD_ACTIONS.SAVE_ROLE,
-          role: "coder",
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          orchProvider: "anthropic",
+          subProvider: "anthropic",
+          showAdvanced: false,
         },
         form_value: {
-          harness: "codex",
-          model: "gpt-5-codex",
-          thinkingLevel: "high",
-          permission: "auto",
-          args: "--full-auto --sandbox workspace-write",
+          o_prov: "anthropic",
+          o_mdl: chosenAnthropicModel,
+          o_thk: "high",
+          s_prov: "anthropic",
+          s_mdl: chosenAnthropicModel,
+          s_thk: "high",
+          c_hrn: "pi",
+          c_mdl: "openai-codex/gpt-5",
+          c_thk: "high",
+          c_perm: "auto",
+          c_args: "--thinking high",
+          r_hrn: "pi",
+          r_mdl: "openai-codex/gpt-5",
+          r_thk: "high",
+          r_perm: "auto",
+          r_args: "--thinking high",
         },
       },
     });
-    expect(saveProjCoder.toast?.type).toBe("success");
-    expect(store.readProjectOverrideConfig("demo-app")?.development?.coder).toEqual({
-      harness: "codex",
-      model: "gpt-5-codex",
+    expect(saveProjAll.toast?.type).toBe("success");
+    const projOverrides = store.readProjectOverrideConfig("demo-app");
+    expect(projOverrides?.workflow).toBeUndefined();
+    expect(projOverrides?.development?.coder).toEqual({
+      harness: "pi",
+      model: "openai-codex/gpt-5",
       thinkingLevel: "high",
       permission: "auto",
-      args: ["--full-auto", "--sandbox", "workspace-write"],
+      args: ["--thinking", "high"],
     });
+    expect(projOverrides?.development?.reviewer).toBeUndefined();
 
-    const resetProjCoder = await controller.handleCardAction({
+    // 9. `[ Reset to Global ]` clears all project overrides cleanly
+    const resetProjAll = await controller.handleCardAction({
       operator: { open_id: "ou_maint_a" },
       action: {
         value: {
           scope: "project",
           projectId: "demo-app",
-          action: CONFIG_CARD_ACTIONS.RESET_ROLE,
-          role: "coder",
+          action: CONFIG_CARD_ACTIONS.RESET_ALL,
         },
       },
     });
-    expect(resetProjCoder.toast?.type).toBe("success");
-    expect(store.readProjectOverrideConfig("demo-app")?.development?.coder).toBeUndefined();
-    expect(JSON.stringify(resetProjCoder.card?.data)).toContain("*(global)*");
+    expect(resetProjAll.toast?.type).toBe("success");
+    expect(store.readProjectOverrideConfig("demo-app")?.development).toBeUndefined();
+    expect(JSON.stringify(resetProjAll.card?.data)).toContain("*(global)*");
   });
 
   it("maintains pinned Project Changes Dashboard Card with tabs, 5-item pagination, Maintainer DM approval dispatch, confirmed Abandon, and 2-step Maintainer-only Revert", async () => {

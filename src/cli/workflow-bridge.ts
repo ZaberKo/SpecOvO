@@ -292,7 +292,6 @@ export function createDaemonWorkflowHandlers(
       if (cmd.command === 'config') {
         await configPanel.sendProjectConfigCardToGroup(
           cmd.projectId,
-          'orchestrator',
           cmd.messageId,
         );
       } else {

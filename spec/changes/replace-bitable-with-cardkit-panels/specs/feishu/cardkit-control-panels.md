@@ -17,23 +17,23 @@ Owns SpecOvO's interactive in-chat Feishu CardKit JSON 2.0 (`"schema": "2.0"`) g
 
 ## Requirements & Scenarios
 
-### Interactive Global & Project Config Cards with Cascading `Provider -> Model` Dropdowns
+### Interactive Global & Project Config Cards with Unified 4-Role Form & Cascading `Provider -> Model` Dropdowns
 
 SpecOvO MUST render Global Config (DM `/config`) and Project Config (group `@<bot-name> config` or Dashboard `[ Project Config ]`) as compact, polished CardKit JSON 2.0 (`"schema": "2.0"`, all `element_id`s `<= 20` chars, zero `form` inside `collapsible_panel`) interactive cards:
-- **Compact 4-Role Summary + Single-Role Tab Editor**: Display a scannable summary of all 4 effective roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`, clearly indicating inherited vs. overridden values) alongside a 4-role selector row expanding **one** role's tailored editor at a time so cards stay compact and clutter-free.
-- **Live Cascading `Provider -> Model` Selection**: For `Orchestrator` and `Subagent`, selecting a new `Provider` MUST immediately re-render the card in-place via `card.action.trigger` with that exact provider's `@earendil-works/pi-ai` model list (capped sensibly for mega-aggregators while preserving any custom model ID). For `Coder` and `Reviewer`, `Model` MUST be a free-text `input` (blank means harness default) with no cross-namespace coupling to workflow providers.
-- **1-Click Inheritance Reset**: `Subagent` (inherits `Orchestrator`), `Reviewer` (inherits `Coder`), and all 4 roles on a Project Config Card (inherit global `config.jsonc`) MUST expose a 1-click `[ Reset to Inherited ]` / `[ Reset to Global ]` action that clears override keys cleanly from `.jsonc`.
+- **Unified All-4-Roles Single Form & Single `[ Save ]` Button**: Load all 4 roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) together inside **one single CardKit 2.0 `form`** using a compact multi-column layout (zero laggy per-role tab switching) with **one single `[ Save ]` submit button** that validates and persists all 4 roles atomically. Unmodified roles matching their inherited baseline (`Subagent` matching `Orchestrator`, `Reviewer` matching `Coder`, or project roles matching global defaults) MUST stay cleanly inherited without polluting `.jsonc` with redundant overrides.
+- **Live Cascading `Provider -> Model` Selection**: For `Orchestrator` and `Subagent`, selecting a new `Provider` MUST immediately re-render the card in-place via `card.action.trigger` with that exact provider's `@earendil-works/pi-ai` model list (capped sensibly for mega-aggregators while preserving any custom model ID via an optional expandable Advanced section). For `Coder` and `Reviewer`, `Model` MUST be a free-text `input` (blank means harness default) with no cross-namespace coupling to workflow providers.
+- **1-Click Inheritance Reset**: Expose a 1-click `[ Reset to Global ]` action on Project Config Cards (clearing project overrides in `projects/<id>/config.jsonc`) and `[ Reset Subagent & Reviewer ]` on Global Config Cards (clearing inherited sibling overrides back to `Orchestrator` / `Coder`).
 - **Deterministic Backend Validation & RBAC**: Every mutating `card.action.trigger` callback MUST verify `operator.open_id` against `feishu.jsonc` `globalAdmins` (Global Config) or `project.jsonc` `maintainers` (Project Config), validate against `ConfigSchema` + `assertNoEmbeddedSecrets` + `resolveEffectiveConfigFromLayers`, persist atomically to `.jsonc` (leaving `.env` completely invisible), and return an updated card plus toast feedback. Unauthorized clicks MUST be rejected with a clear toast without mutating disk.
 
-- **Scenario: Global Admin switches `Orchestrator` provider and saves a new model inline**
-  - **WHEN** a `globalAdmin` sends `/config` in Bot DM, switches `Orchestrator` `Provider` from `deepseek` to `anthropic`, picks an Anthropic model from the refreshed dropdown, sets `Thinking Level` to `high`, and clicks `[ Save ]`
-  - **THEN** the card updates inline inside Feishu without opening a browser, persists the validated settings atomically to `~/.specovo/config.jsonc`, and displays a confirmation toast.
+- **Scenario: Global Admin edits `Orchestrator` and `Coder` together and saves once inline**
+  - **WHEN** a `globalAdmin` sends `/config` in Bot DM, switches `Orchestrator` `Provider` from `deepseek` to `anthropic`, picks an Anthropic model from the refreshed dropdown, adjusts `Coder` harness/model in the same card, and clicks the single `[ Save ]` button
+  - **THEN** all 4 roles load without tab-switching round trips, the card updates inline inside Feishu without opening a browser, persists the validated settings atomically to `~/.specovo/config.jsonc` (leaving untouched `Subagent`/`Reviewer` cleanly inherited), and displays a confirmation toast.
 - **Scenario: Project Member clicks `[ Save ]` on a Project Config Card**
   - **WHEN** a non-`Maintainer` group member interacts with a Project Config Card and clicks `[ Save ]` or `[ Reset to Global ]`
   - **THEN** backend TypeScript rejects the mutation with a permission toast and leaves `projects/<id>/config.jsonc` untouched.
-- **Scenario: Maintainer edits `Coder` free-text model and resets a project override**
-  - **WHEN** a `Maintainer` switches to the `Coder` tab on the Project Config Card, sets `Harness = "codex"`, types `"gpt-5-codex"` into the free-text `Model` input, clicks `[ Save ]`, and later clicks `[ Reset to Global ]`
-  - **THEN** `projects/<id>/config.jsonc` first records `{ development: { coder: { harness: "codex", model: "gpt-5-codex" } } }` and upon reset removes the override so the card displays the inherited global `Coder` config.
+- **Scenario: Maintainer edits `Coder` free-text model and resets project overrides**
+  - **WHEN** a `Maintainer` opens the Project Config Card, sets `Coder` `Harness = "codex"` and types `"gpt-5-codex"` into the free-text `Model` input, clicks `[ Save ]`, and later clicks `[ Reset to Global ]`
+  - **THEN** `projects/<id>/config.jsonc` first records only the overridden `{ development: { coder: { harness: "codex", model: "gpt-5-codex" } } }` (without copying unchanged global roles) and upon reset clears overrides so the card displays inherited global values.
 
 ### Auto-Maintained Pinned & On-Demand Project Changes Dashboard Card
 
