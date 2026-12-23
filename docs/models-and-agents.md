@@ -1,15 +1,15 @@
 # Models (`workflow`) & Coding Harnesses (`development`) Guide
 
-`~/.specovo/config.jsonc` (global fallback defaults) and `~/.specovo/projects/<project>/config.jsonc` (per-project overrides) share **100% identical `ConfigSchema`** (`schemas/config.schema.json`), split cleanly into two top-level sections:
+`~/.specovo/config.jsonc` (global fallback defaults) and `~/.specovo/projects/<project>/config.jsonc` (per-project overrides) share **100% identical `ConfigSchema`** (`schemas/config.schema.json`), split into two symmetric top-level sections:
 
-1. **`workflow` (`orchestrator` & `subagent`)** — Internal `@earendil-works/pi-durable` + `@earendil-works/pi-ai` conversations driving Feishu threads, `spec-*` lifecycle governance, and `Herdr` supervision.
-2. **`development` (`coder` & `reviewer`)** — External local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) launched interactively inside task-scoped `Herdr` terminal panes bounded by outer Linux `bwrap`.
+1. **`workflow` (`orchestrator`, `subagent`, `idleTimeoutMinutes`)** — Internal `@earendil-works/pi-durable` + `@earendil-works/pi-ai` sessions driving Feishu threads, `<repo>/spec/` lifecycle orchestration, and `Herdr` supervision, with true-idle memory eviction.
+2. **`development` (`coder`, `reviewer`, `herdrIdleTimeoutMinutes`)** — External local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) launched interactively inside task-scoped `Herdr` terminal panes bounded by per-project Linux `bwrap`, with idle process reclamation.
 
 ---
 
-## Part 1: `workflow.{orchestrator,subagent}` (`pi-durable` + `pi-ai`)
+## Part 1: `workflow.{orchestrator,subagent,idleTimeoutMinutes}` (`pi-durable` + `pi-ai`)
 
-### 1.1 Independent `orchestrator` & `subagent` Roles with Inheritance
+### 1.1 Independent Roles, Inheritance & True-Idle Session Eviction
 
 `workflow.subagent` supports the exact same `pi-durable` / `pi-ai` fields as `workflow.orchestrator` and **inherits any unset field from effective `workflow.orchestrator`**:
 
@@ -39,18 +39,21 @@
       // Inherits provider ("anthropic"), stream, retry, and compaction from orchestrator
       "model": "claude-haiku-4-5",
       "thinkingLevel": "low"
-    }
+    },
+    "idleTimeoutMinutes": 30        // default 30; integer >= 0 (0 disables eviction)
   },
   "development": {
     "coder": {
       "harness": "claude",
       "permission": "auto"
-    }
+    },
+    "herdrIdleTimeoutMinutes": 15   // default 15; integer >= 0 (0 disables reclamation)
   }
 }
 ```
 
-> If `workflow.subagent` (or a project override) switches `provider` to a different provider than `orchestrator`, you must also specify `model` for that provider (`baseUrl` and `apiKeyEnvVar` reset cleanly on provider switches rather than leaking across providers).
+- **`workflow.idleTimeoutMinutes` (default `30`, `0` disables)**: Controls **true-idle** eviction of in-memory `pi-durable` sessions. The timer counts down **only** when a session has zero active foreground turns **and** zero running/parked async `Subagent` or background `Herdr` runs. JSONL history stays intact under `projects/<project>/durable/` (or `~/.specovo/durable/dm/` for `Global Admin` DM) and reloads transparently with dynamically re-anchored `cwd` on the next message.
+- If `workflow.subagent` (or a project override) switches `provider` to a different provider than `orchestrator`, also specify `model` for that provider (`baseUrl` and `apiKeyEnvVar` reset cleanly on provider switches).
 
 ### 1.2 Built-in Providers & Credential Resolution (`specovo login` + `.env`)
 
@@ -58,7 +61,7 @@ SpecOvO embeds `@earendil-works/pi-ai`'s catalog (**43 built-in providers**, inc
 
 Credentials resolve in strict order (raw secrets are **never** stored in `.jsonc`):
 
-1. **Explicit `apiKeyEnvVar`** resolved from `process.env` -> `0600` `~/.specovo/.env` (for example `"apiKeyEnvVar": "ANTHROPIC_API_KEY"`).
+1. **Explicit `apiKeyEnvVar`** resolved from `process.env` -> `0600` `~/.specovo/.env` (e.g., `"apiKeyEnvVar": "ANTHROPIC_API_KEY"`).
 2. **`pnpm specovo login [provider]` OAuth / API credentials** saved in `0600` `~/.specovo/auth.json`:
    ```bash
    pnpm specovo login --list
@@ -72,73 +75,80 @@ Credentials resolve in strict order (raw secrets are **never** stored in `.jsonc
 
 ### 1.3 Custom Proxy `baseUrl` & OpenAI-Compatible / Local Endpoints
 
-Both `workflow.orchestrator.baseUrl` and `workflow.subagent.baseUrl` support:
+Both `workflow.orchestrator.baseUrl` and `workflow.subagent.baseUrl` support built-in provider proxies and custom endpoints:
 
-- **Built-in provider proxy / gateway**: Set `baseUrl` on `anthropic`, `openai`, etc. to route native wire protocols through an enterprise proxy (automatically synthesizing custom gateway model aliases).
-- **Custom OpenAI-compatible / Anthropic-messages / Ollama / vLLM endpoint**:
-  ```jsonc
-  "orchestrator": {
-    "provider": "litellm",
-    "model": "qwen3-coder-plus",
-    "apiKeyEnvVar": "LITELLM_API_KEY",
-    "baseUrl": "https://litellm.internal.example.com/v1",
-    "parameters": {
-      "api": "openai-completions", // "openai-completions" | "openai-responses" | "anthropic-messages"
-      "contextWindow": 131072,
-      "maxTokens": 16384,
-      "reasoning": true
-    }
+```jsonc
+"orchestrator": {
+  "provider": "litellm",
+  "model": "qwen3-coder-plus",
+  "apiKeyEnvVar": "LITELLM_API_KEY",
+  "baseUrl": "https://litellm.internal.example.com/v1",
+  "parameters": {
+    "api": "openai-completions", // "openai-completions" | "openai-responses" | "anthropic-messages"
+    "contextWindow": 131072,
+    "maxTokens": 16384,
+    "reasoning": true
   }
-  ```
+}
+```
 
 ---
 
-## Part 2: `development.{coder,reviewer}` Harnesses & Precedence
+## Part 2: `development.{coder,reviewer,herdrIdleTimeoutMinutes}` Harnesses & Precedence
 
 ### 2.1 Supported Harnesses & Pre-Login Requirement
 
 SpecOvO supports four interactive coding harnesses inside `Herdr`: **`claude`**, **`codex`**, **`agy`**, and **`pi`**.
 
-Pre-authenticate every harness you plan to use on the Linux host before starting tasks:
+Pre-authenticate every harness you plan to use on the Linux host:
 - **`claude`**: `claude login` (`claude auth status`)
 - **`codex`**: `codex login` (or `OPENAI_API_KEY`)
 - **`agy`**: Sign in via `agy` on the host
 - **`pi`**: Run `pi` and execute `/login` (or `specovo login`)
 
-### 2.2 Unified `development` Fields & Soft `coding-harnesses` Translation
+### 2.2 Unified `development` Fields & Idle `Herdr` Reclamation
 
-Instead of hardcoding brittle CLI flags in TypeScript, SpecOvO merges `development.{coder,reviewer}` in TypeScript and injects the resolved JSON into the generic `Subagent`, which reads `skills/subagent/coding-harnesses/SKILL.md` and `references/<harness>.md` to launch the interactive `Herdr` pane:
+SpecOvO merges `development.{coder,reviewer}` in TypeScript and passes the resolved JSON to the generic `Subagent`, which reads `skills/subagent/coding-harnesses/SKILL.md` and `references/<harness>.md` to launch the interactive `Herdr` pane inside the project's flattened worktree (`projects/<project>/worktrees/<slug>/`):
 
 | Field | Values / Type | Behavior |
 | --- | --- | --- |
 | `harness` | `"claude" \| "codex" \| "agy" \| "pi"` | Target interactive coding harness binary. |
 | `model` | `string` *(optional)* | Model identifier passed to the harness (e.g., `"claude-opus-4-6"`, `"gpt-5-codex"`, `"openai-codex/gpt-5"`). |
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` *(optional)* | Translated by `Subagent` to each harness's native reasoning/effort flag. |
-| `permission` | `"auto"` (default) \| `"ask"` \| `"bypass"` | Unified autonomy policy inside outer `bwrap` (`Subagent` translates to each harness's native permission flags). |
-| `args` | `string[]` *(optional)* | Raw extra CLI flags appended **last**. **When `args` conflicts with `model`, `thinkingLevel`, or `permission`, `args` always takes highest precedence.** |
+| `permission` | `"auto"` (default) \| `"ask"` \| `"bypass"` | Unified autonomy policy inside outer `bwrap` (`Subagent` translates to native permission flags). |
+| `args` | `string[]` *(optional)* | Raw extra CLI flags appended **last**. **Wins on conflicts with `model`, `thinkingLevel`, or `permission`.** |
+| `herdrIdleTimeoutMinutes` | `integer >= 0` (default `15`) | Top-level `development` setting: stops and disposes idle task-scoped `Herdr` daemon/pane child processes when no pane is actively running (`0` disables reclamation; transparently restarted if later rework runs). |
 
-- **`reviewer` inheritance & fresh-session guarantee**: Unset fields on `development.reviewer` inherit from the effective default `coder` (resetting `model` and `args` cleanly if `reviewer.harness` differs from `coder.harness`), while **every `Reviewer` run always launches in a brand-new blank `Herdr` pane/session** with zero `Coder` conversation history.
-- **Semantic rework evaluation (no `maxReworkRounds` knob)**: After each fresh-context `spec-verify` round, `Orchestrator` evaluates `Must Fix` findings semantically—pausing in-thread on uncovered Spec ambiguities, escalating to `blocked` if identical defects repeat without progress, or dispatching targeted rework to `Coder`.
+- **`reviewer` inheritance & fresh-session guarantee**: Unset fields on `development.reviewer` inherit from the effective default `coder` (resetting `model` and `args` cleanly when `reviewer.harness` differs), and **every `Reviewer` run always launches in a brand-new blank `Herdr` pane** with zero `Coder` conversation history.
+- **Semantic rework evaluation**: After each fresh-context `spec-verify` round, `Orchestrator` evaluates `Must Fix` findings semantically—looping targeted rework, asking clear questions in-thread on spec ambiguities, or running `specovo-bot card approval --phase acceptance --file <json>` once `0 Must Fix` remain.
 
 ### 2.3 Four-Layer Override Precedence (`User Request > Task > Project > Global`)
 
 ```text
 1. User Natural-Language Request in Feishu Thread   (highest priority)
-2. Per-Task Override (state/<slug>.jsonc)
-3. Per-Project Override (`~/.specovo/projects/<project>/config.jsonc` via Project Config Card)
-4. Global Default (`~/.specovo/config.jsonc` via Global Config Card in Bot DM)
+2. Per-Task Override (projects/<project>/state/<slug>.jsonc)
+3. Per-Project Override (~/.specovo/projects/<project>/config.jsonc via Project Config Card)
+4. Global Default (~/.specovo/config.jsonc via Global Config Card in Bot DM)
 ```
 
-When a user writes in a Feishu thread—for example, *"Use `pi` with `openai-codex/gpt-5` high for coding and `codex` for review"*—`Orchestrator` understands the request semantically (zero regex heuristics), persists the task-scoped override to `state/<slug>.jsonc` (shown on the **Project Changes Dashboard Card**), and instructs `Subagent` to run those exact harnesses without modifying `config.jsonc`.
+When a user writes in a Feishu thread—for example, *"Use `pi` with `openai-codex/gpt-5` high for coding and `codex` for review"*—`Orchestrator` records the task-scoped override in `state/<slug>.jsonc` (shown on the **Project Workflows Dashboard Card** and **Project Board Cloud Doc**) without modifying `config.jsonc`.
 
 ---
 
-## Part 3: Three-Actor Skill Visibility
+## Part 3: Three-Actor Skill Visibility (`15` / `12` / `5`) & Unshackled Tools
 
-SpecOvO enforces strict skill isolation across the three runtime actors:
+SpecOvO enforces clean skill isolation across the three runtime actors while unshackling `read`, `write`, `edit`, and project-scoped `bwrap` `bash` on both `Orchestrator` and `Subagent`:
 
-| Actor | Count | Visible Skills |
+| Actor | Skills | Tools & Access |
 | --- | --- | --- |
-| **`Orchestrator`** (`workflow.orchestrator`) | **14** | **6** `spec-*` (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`) + **8** curated `lark-*` (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`). Never sees `herdr`, `coding-harnesses`, or `skills/development/*`. |
-| **Generic `Subagent`** (`workflow.subagent`) | **12** | **2** supervision `spec-*` (`spec-apply`, `spec-verify`) + **2** `skills/subagent/` (`herdr`, `coding-harnesses` with `references/{claude,codex,agy,pi}.md`) + **8** `lark-*`. Never sees `spec-bootstrap`, `spec-grill`, `spec-plan`, or `spec-sync`. |
-| **External `Coder` & `Reviewer`** (`claude` / `codex` / `agy` / `pi`) | **7** | Mounted read-only from `~/.specovo/skills/development/` (`SPECOVO_SKILLS_DIR`): `live-verify`, `create-verification-skill`, `maintain-verification-skill`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`. Zero access to `workflow/`, `subagent/`, `lark-home/`, or `.env`. |
+| **`Orchestrator`** (`workflow.orchestrator`) | **`15`**: **7** workflow (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`, `feishu-control`) + **8** curated `lark-*` (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`). | `read`, `write`, `edit`, `bash` + `spawn_subagent`, `reply_subagent`, `steer_subagent`, global `lark-home/`, and turn-signed `specovo-bot`. Drives formal cards explicitly via `specovo-bot card approval --phase <plan\|acceptance> --file <json>` (zero magic JSON chat fences). |
+| **Generic `Subagent`** (`workflow.subagent`) | **`12`**: **2** workflow supervision (`spec-apply`, `spec-verify`) + **2** `skills/subagent/` (`herdr`, `coding-harnesses`) + **8** `lark-*`. | Full `read`, `write`, `edit`, `bash` + `ask_bot`, `report_progress`, global `lark-home/`, and task-scoped `Herdr` socket (`specovo-bot` omitted). |
+| **External `Coder` & `Reviewer`** (`claude` / `codex` / `agy` / `pi`) | **`5`** mounted read-only from `~/.specovo/skills/development/` (`SPECOVO_SKILLS_DIR`): `live-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`. | Zero access to `workflow/`, `subagent/`, `lark-home/`, `specovo-bot`, or `.env`. Legacy `create-verification-skill` / `maintain-verification-skill` (`verify-<app>` generators) are retired; `live-verify` requires headless-browser rendering, console-error checks, and screenshots saved to `projects/<project>/artifacts/<slug>/` for Web/UI changes. |
+
+---
+
+## Part 4: Authentic TextFold Progressive Disclosure & Linear-Grade Cards
+
+- **Long chat replies (`StreamingReplyCard`)**: `Orchestrator` writes conclusion-first foldable Markdown; replies meeting the `fold.ts` AST threshold (`>= 80` weighted reading words and `>= 25%` hidden) render an inline `[ Gist | Points | Brief | Full ]` zoom bar that switches deterministically in-place with zero extra LLM calls. Short replies stay clean at `Full`.
+- **Structured Review Cloud Docs & In-Thread Approval Cards**: `specovo-bot card approval --phase <plan|acceptance> --file <json>` validates one `ReviewSubmissionSchema` payload (`title`, `goal`, `outOfScope?`, `removedOrBreaking?`, `revisionDeltas?`, `items: [{ id, tier, takeaway, key, full, screenshots? }]`) to render both the single-page `TextStyle.folded` Review Cloud Doc and the in-thread TextFold-zoomable (`[ Points | Brief | Full ]`, default risk-asymmetric `Brief`) Approval Card.
+- **5 Linear-grade CardKit 2.0 cards**: `StreamingReplyCard`, `ConfigCard` (`Global` in Bot DM / `Project` in sub-threads), `ProjectDashboardCard` (with `[ Full Screen ↗ ]` linking the top `chat_tab` **Project Board Cloud Doc**), `ThreadProgressCard`, and in-thread `ApprovalCard`.
