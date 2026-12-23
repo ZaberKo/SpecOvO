@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isVerifiedMaintainer } from "../../execution/auth-guard.js";
+import { sanitizeFeishuErrorMessage } from "../safe-error.js";
 import type {
   DevelopmentRoleConfig,
   ProjectConfig,
@@ -966,20 +967,30 @@ export class ProjectDashboardController {
           toast: { type: "warning", content: "Approval dispatch handler is not wired." },
         };
       }
-      const res = await this.onSendApprovalCard(projectId, taskSlug, operatorId);
-      if (!res.ok) {
+      try {
+        const res = await this.onSendApprovalCard(projectId, taskSlug, operatorId);
+        if (!res.ok) {
+          return {
+            toast: { type: "error", content: sanitizeFeishuErrorMessage(res.reason) },
+            card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+          };
+        }
         return {
-          toast: { type: "error", content: res.reason },
+          toast: {
+            type: "success",
+            content: `Sent ${res.gate === "gate_1" ? "Gate-1" : "Gate-2"} (Round ${res.round}) approval card to your DM.`,
+          },
+          card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+        };
+      } catch (error) {
+        return {
+          toast: {
+            type: "error",
+            content: `Approval dispatch failed: ${sanitizeFeishuErrorMessage(error)}`,
+          },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
       }
-      return {
-        toast: {
-          type: "success",
-          content: `Sent ${res.gate === "gate_1" ? "Gate-1" : "Gate-2"} (Round ${res.round}) approval card to your DM.`,
-        },
-        card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
-      };
     }
 
     // 4. Requester or Maintainer `[ Abandon ]` (2-step in-card confirmation)
@@ -1051,7 +1062,7 @@ export class ProjectDashboardController {
         return {
           toast: {
             type: "error",
-            content: `Abandon failed: ${error instanceof Error ? error.message : String(error)}`,
+            content: `Abandon failed: ${sanitizeFeishuErrorMessage(error)}`,
           },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
@@ -1114,29 +1125,41 @@ export class ProjectDashboardController {
           toast: { type: "warning", content: "Paired revert handler is not wired." },
         };
       }
-      const res = await this.onPairedRevert({
-        projectId,
-        taskSlug,
-        operatorId,
-        specCommitSha: task.specCommitSha,
-        ...(task.codeCommitSha ? { codeCommitSha: task.codeCommitSha } : {}),
-      });
-      if (!res.ok) {
+      try {
+        const res = await this.onPairedRevert({
+          projectId,
+          taskSlug,
+          operatorId,
+          specCommitSha: task.specCommitSha,
+          ...(task.codeCommitSha ? { codeCommitSha: task.codeCommitSha } : {}),
+        });
+        if (!res.ok) {
+          return {
+            toast: {
+              type: "error",
+              content: res.reason
+                ? sanitizeFeishuErrorMessage(res.reason)
+                : `Paired revert failed for "${taskSlug}".`,
+            },
+            card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+          };
+        }
+        return {
+          toast: {
+            type: "success",
+            content: `Paired Spec + Code revert completed for "${taskSlug}".`,
+          },
+          card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+        };
+      } catch (error) {
         return {
           toast: {
             type: "error",
-            content: res.reason ?? `Paired revert failed for "${taskSlug}".`,
+            content: `Paired revert failed: ${sanitizeFeishuErrorMessage(error)}`,
           },
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
       }
-      return {
-        toast: {
-          type: "success",
-          content: `Paired Spec + Code revert completed for "${taskSlug}".`,
-        },
-        card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
-      };
     }
 
     return {

@@ -15,6 +15,13 @@ When the global Feishu Bot is mentioned in a Feishu group not yet bound to any `
 4. **Gate 2 Approved -> Semantic `spec-sync` by `Orchestrator` + Deterministic Host Merge**: Executes semantic `spec-sync`, deterministic completeness verification, paired non-force `baseBranch` merge, 1:1 Feishu Cloud Docs tree synchronization/archival, and pinned **Project Changes Dashboard Card** refresh.
 5. **English-Default Artifact & Agent-to-Agent Language Policy**: All Specs, code, tests, commits, and internal agent-to-agent briefs/reports default to English; only direct human-facing Feishu replies match user thread language and required localized product copy / i18n test fixtures remain preserved.
 
+### 3-Actor Skill Visibility (`Orchestrator` 15, `Subagent` 12, `development` 7) & Soft `coding-harnesses` Translation
+
+SpecOvO MUST enforce strict 3-actor skill scoping via the zero-extra-dependency `pi-durable` `SkillsExtension` (`section("skills", ...)`):
+1. **`Orchestrator` (`15` `<available_skills>`)**: All **7** workflow skills (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`, `feishu-control`) + **8** curated `lark-*` skills (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`). `Orchestrator` MUST NOT see `herdr`, `coding-harnesses`, or `skills/development/*`.
+2. **`Subagent` (`12` `<available_skills>`)**: **2** supervision workflow skills (`spec-apply`, `spec-verify` — excluding `spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-sync`, `feishu-control`), **2** `skills/subagent/` skills (`herdr` and `coding-harnesses`), and the **8** `lark-*` skills.
+3. **External `Coder` & `Reviewer` Harnesses (`SPECOVO_HOME/skills/development/`, `7` skills)**: `live-verify`, `create-verification-skill`, `maintain-verification-skill`, `blast-radius`, `benchmark-checklist`, `tdd`, and `fix-root-causes-and-clean`.
+
 ### Unified Incremental Gate-2 `[ Request Changes ]`, `Bot`-Only `Spec` Authority & Zero Natural-Language Regex Branching
 
 Agents MUST NOT heuristically auto-promote Gate-2 rejection comments into `CONSTITUTION.md`, MUST NOT use natural-language keyword/punctuation regexes for semantic workflow branching or contradiction detection, and MUST restrict `changes/<slug>/{proposal.md, specs/**}` writes strictly to `Orchestrator` (`Bot`):

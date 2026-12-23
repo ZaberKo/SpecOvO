@@ -24,6 +24,7 @@ import {
 import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
+import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import type {
   FeishuSdkClient,
   RoutedOrchestratorTurn,
@@ -115,15 +116,6 @@ function resolveOrchestratorModel(
  *   and host `~/.pi` (`~/.pi/agent/auth.json`) are masked by read-only `tmpfs`
  * - Fails closed if `bwrap` cannot run (never falls back to unsandboxed host `/bin/bash`).
  */
-function sanitizeFeishuErrorMessage(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  return raw
-    .replace(/~\/\.specovo(?:\/[^\s),;:'"]*)?/g, 'configuration')
-    .replace(/\/[^\s),;:'"]+/g, '<path>')
-    .replace(/\b(?:config\.jsonc|feishu\.jsonc|project\.jsonc|auth\.json|\.env)\b/g, 'configuration')
-    .trim();
-}
-
 async function executeScopedControlBash(params: {
   readonly command: string;
   readonly specovoHome: string;
@@ -431,14 +423,39 @@ export class FeishuBotSessionManager {
     );
     const settled = await submission.wait(BACKGROUND_CONTEXT);
     if (settled.status !== 'done' || settled.type !== 'input') {
-      return '';
+      const reason =
+        'reason' in settled && typeof settled.reason === 'string' && settled.reason.trim()
+          ? settled.reason.trim()
+          : `status=${settled.status}`;
+      const detail =
+        'detail' in settled && settled.detail !== undefined
+          ? typeof settled.detail === 'string'
+            ? settled.detail
+            : JSON.stringify(settled.detail)
+          : '';
+      throw new Error(detail ? `${reason}: ${detail}` : reason);
     }
     const entry = await session.conversation.commit(
       (tx) => tx.entry(AssistantEntry, settled.answer),
       BACKGROUND_CONTEXT,
     );
     const message = entry?.model?.[0];
-    return message ? contentText(message.content).trim() : '';
+    if (!message) {
+      throw new Error('Assistant produced no response entry.');
+    }
+    const text = contentText(message.content).trim();
+    if (
+      message.role === 'assistant' &&
+      (message.stopReason === 'error' || message.stopReason === 'aborted') &&
+      text.length === 0
+    ) {
+      const detail =
+        typeof message.errorMessage === 'string' && message.errorMessage.trim().length > 0
+          ? message.errorMessage.trim()
+          : `Model turn ended with stopReason=${message.stopReason}.`;
+      throw new Error(detail);
+    }
+    return text;
   }
 
   private async sendDmText(recipientOpenId: string, text: string): Promise<void> {

@@ -11,6 +11,7 @@ import {
   resolveReposDir,
   SAFE_IDENTIFIER_PATTERN,
 } from "../../storage/paths.js";
+import { sanitizeFeishuErrorMessage } from "../safe-error.js";
 import type {
   FeishuBotConfig,
   FeishuIncomingMessageEvent,
@@ -872,7 +873,9 @@ export class FeishuThreadRouter {
       return {
         ok: false,
         reason:
-          err instanceof Error ? err.message : "Managed workspace root configuration is invalid",
+          err instanceof Error
+            ? sanitizeFeishuErrorMessage(err)
+            : "Managed workspace root configuration is invalid",
       };
     }
 
@@ -966,7 +969,7 @@ export class FeishuThreadRouter {
           ok: false,
           reason:
             err instanceof Error
-              ? err.message
+              ? sanitizeFeishuErrorMessage(err)
               : "Target repository escapes managed workspace boundary",
         };
       }

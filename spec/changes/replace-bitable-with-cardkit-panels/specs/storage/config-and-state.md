@@ -24,3 +24,10 @@ Machine-driven Feishu roster and pinned-dashboard card ID updates MUST write exc
 - **Scenario: Existing `feishu.jsonc` with legacy Bitable tokens loads cleanly and drops obsolete keys on next write**
   - **WHEN** an upgraded host boots with a pre-existing `feishu.jsonc` containing `globalConfigBaseToken` and `globalConfigTableId`
   - **THEN** `SpecovoStore` loads the valid Bot credentials and `globalAdmins` cleanly without throwing a schema error and omits the obsolete Bitable token fields when persisting updates.
+
+### 3-Namespace Skill Staging (`workflow`, `subagent`, `development`) & Official `herdr`/`lark-cli` Extraction
+
+During skill staging (`emitCuratedSkills`), the storage layer SHALL stage three actor-isolated directories under `SPECOVO_HOME/skills/` (pruning legacy `skills/cli/` and legacy `skills/workflow/herdr/`):
+1. `skills/workflow/`: All 7 packaged workflow skills (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`, `feishu-control`) plus the 8 curated official `lark-cli` skills (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`, excluding `lark-apps` and HR/OKR skills).
+2. `skills/subagent/`: Packaged `coding-harnesses` (`SKILL.md` + `references/{claude,codex,agy,pi}.md`) plus official `herdr` (`herdr --skill` -> `skills/subagent/herdr/SKILL.md`).
+3. `skills/development/`: All 7 packaged engineering and verification skills (`live-verify`, `create-verification-skill`, `maintain-verification-skill`, `blast-radius`, `benchmark-checklist`, `tdd`, and `fix-root-causes-and-clean`), containing zero `spec-*`, `feishu-control`, `herdr`, `coding-harnesses`, or `lark-*` skills.

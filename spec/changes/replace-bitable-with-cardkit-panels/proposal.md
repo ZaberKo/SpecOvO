@@ -26,6 +26,7 @@ Feishu Bitable tables are a poor carrier for both heterogeneous 4-role configura
 
 - **2. Glossary**:
   - **SpecOvO Service**: Replace `deterministic .jsonc <-> Feishu Base synchronization` with `interactive CardKit 2.0 control panels (Global/Project Config Cards and Project Changes Dashboard Cards)`.
+  - **Orchestrator (`Bot`)**: Update visible skills count from `14 skills: 6 spec-* + 8 lark-*` to `15 skills: 7 workflow (6 spec-* + feishu-control) + 8 lark-*` (with `Subagent` remaining strictly `12` skills without `feishu-control` or `specovo-bot`).
   - **Project Member (`Member`)**: Replace `read project Base tables and Cloud Docs` with `view project Dashboard/Config cards and Cloud Docs`.
   - **Global Machine Admin**: Replace `edit the standalone single-sheet SpecOvO Global Config Feishu Base` with `edit the Global Config Card in Bot DM and bind new repositories naturally from unbound Feishu groups`.
 - **3. Capability Map**:

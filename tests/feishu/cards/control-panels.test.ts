@@ -960,12 +960,63 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       getClient: () => mock.client,
       getBotName: () => "SpecOvO",
       now: () => Date.now() + 5_000,
+      onAbandonTask: async () => {
+        throw new Error(
+          `ENOENT: no such file or directory, open '${store.paths.configPath}'`,
+        );
+      },
+      onPairedRevert: async () => ({
+        ok: false,
+        reason: `git revert failed in ${store.homeDir}/projects/demo-app/config.jsonc`,
+      }),
     });
     await restartedDashboard.refreshProjectDashboard("demo-app");
     const updatesAfterRestart = mock.updatedCards.get(pinned.cardId) ?? [];
     expect(updatesAfterRestart).toHaveLength(3);
     expect(updatesAfterRestart[2]!.sequence).toBeGreaterThan(updatesAfterRestart[1]!.sequence);
     expect(new Set(updatesAfterRestart.map((u) => u.uuid)).size).toBe(3);
+
+    // 9. Dashboard error toasts NEVER leak host filesystem paths or internal config filenames
+    const failAbandon = await restartedDashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.CONFIRM_ABANDON,
+          taskSlug: "active-task-2",
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(failAbandon.toast?.type).toBe("error");
+    expect(failAbandon.toast?.content).not.toContain(store.homeDir);
+    expect(failAbandon.toast?.content).not.toContain("config.jsonc");
+
+    store.writeChangeState(
+      makeTask({
+        slug: "merged-fail-revert",
+        title: "Merged Fail Revert",
+        stage: "merged",
+        specCommitSha: "sha_spec_2",
+        codeCommitSha: "sha_code_2",
+      }),
+    );
+    const failRevert = await restartedDashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.CONFIRM_REVERT,
+          taskSlug: "merged-fail-revert",
+          tab: "history",
+          page: 1,
+        },
+      },
+    });
+    expect(failRevert.toast?.type).toBe("error");
+    expect(failRevert.toast?.content).not.toContain(store.homeDir);
+    expect(failRevert.toast?.content).not.toContain("config.jsonc");
   });
 
   it("wires /claim -> Global Config Card DM and natural-language DM, unbound-group binding, and bound-group panel/Q&A routing through SpecovoDaemon without rigid commands or stray worktrees", async () => {
@@ -1162,6 +1213,31 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         .join("\n");
       expect(dmJsonlContent).toContain("SKILL_READ_OK");
       expect(dmJsonlContent).not.toContain("panel-test-secret");
+
+      // Provider error (`stopReason: 'error'`) in DM surfaces a sanitized Feishu error reply rather than silently dropping the turn!
+      const sentBeforeError = mock.sentMessages.length;
+      faux.setResponses([
+        fauxAssistantMessage([], {
+          stopReason: "error",
+          errorMessage: `401 Unauthorized: invalid key while reading ${store.paths.configPath}`,
+        }),
+      ]);
+      await gateway.router.handleIncomingEvent({
+        event_id: "evt_dm_llm_error",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_random_outsider" } },
+        message: {
+          message_id: "om_dm_llm_error",
+          chat_id: "oc_p2p_outsider",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text: "hello again" }),
+        },
+      });
+      expect(mock.sentMessages.length).toBe(sentBeforeError + 1);
+      const errDmReply = mock.sentMessages.at(-1)?.text ?? "";
+      expect(errDmReply).toContain("401 Unauthorized");
+      expect(errDmReply).not.toContain(store.homeDir);
+      expect(errDmReply).not.toContain("config.jsonc");
 
       // Non-member outsider querying `specovo-bot status --project demo-app` in DM is denied; `ou_claimed_admin` gets Global Config Card!
       faux.setResponses([
