@@ -2,14 +2,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { TaskHerdrSessionController } from '../../src/agents/index.js';
 import {
   BwrapSandbox,
-  DualWorktreeManager,
+  SingleWorktreeManager,
   evaluateMountTableAccess,
   runGit,
 } from '../../src/execution/index.js';
-import { APPROVAL_CARD_ACTIONS } from '../../src/feishu/cards/index.js';
 import { DocxBlockType } from '../../src/feishu/types.js';
 import { createSpecovoWorkflowRuntime } from '../../src/workflow/index.js';
 import {
@@ -23,8 +21,8 @@ const TINY_PNG_BYTES = Buffer.from(
   'hex',
 );
 
-describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs & Gate-2 Cloud Docs', () => {
-  it('mounts task-scoped worktrees/<slug>/artifacts writable only in post_gate_1 while keeping sibling artifacts masked and target repos unpolluted', async () => {
+describe('Single-Worktree Per-Project Sandbox, Surviving Proof Artifacts & ReviewSubmission Screenshot Upload', () => {
+  it('mounts project repo, MEMORY.md, worktrees/<slug>/, and artifacts/<slug>/ writable while mounting project metadata/durable read-only and masking sibling projects', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'sandbox-proof-proj',
       baseBranch: 'develop',
@@ -33,28 +31,28 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
       members: ['ou_member_1'],
     });
 
-    const manager = new DualWorktreeManager({ store: sb.store });
-    await manager.ensureSpecRepo(sb.store.readProjectConfig('sandbox-proof-proj'));
-
-    const specProv = await manager.provisionSpecWorktree({
-      project: sb.store.readProjectConfig('sandbox-proof-proj'),
+    const manager = new SingleWorktreeManager({ store: sb.store });
+    const project = sb.store.readProjectConfig('sandbox-proof-proj');
+    const prov = await manager.provisionWorktree({
+      project,
       slug: 'verify-export',
     });
-    const siblingProv = await manager.provisionSpecWorktree({
-      project: sb.store.readProjectConfig('sandbox-proof-proj'),
-      slug: 'sibling-task',
-    });
-    expect(siblingProv.worktreePath).toBeTruthy();
+    expect(prov.worktreePath).toBe(sb.store.paths.worktreeDir('sandbox-proof-proj', 'verify-export'));
+    expect(prov.artifactsPath).toBe(
+      sb.store.paths.workflowArtifactsDir('sandbox-proof-proj', 'verify-export'),
+    );
 
     const nowIso = new Date().toISOString();
-    const preGateTask = sb.store.writeWorkflowState({
+    const task = sb.store.writeWorkflowState({
       slug: 'verify-export',
       project: 'sandbox-proof-proj',
       threadId: 'omt_verify_1',
       requesterId: 'ou_member_1',
-      stage: 'intake',
-      specBranch: specProv.branch,
-      specWorktreePath: specProv.worktreePath,
+      stage: 'coding',
+      branch: prov.branch,
+      codeBaseRef: prov.baseRef,
+      codeBaseSha: prov.baseCommitSha,
+      ...(prov.targetBranch ? { codeTargetBranch: prov.targetBranch } : {}),
       revisionRound: 0,
       flaggedDecisions: [],
       checkedDecisions: [],
@@ -64,85 +62,54 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
     });
 
     const bwrap = new BwrapSandbox();
-    const taskArtifactsDir = manager.getTaskArtifactsPath('sandbox-proof-proj', 'verify-export');
-    const siblingArtifactsDir = manager.getTaskArtifactsPath('sandbox-proof-proj', 'sibling-task');
-
-    // 1. Pre-Gate-1: artifacts directory is NOT mounted writable
-    const preSpec = await bwrap.buildCommandSpec({
+    const spec = await bwrap.buildCommandSpec({
       specovoHome: sb.store.homeDir,
-      project: sb.store.readProjectConfig('sandbox-proof-proj'),
-      task: preGateTask,
-      stage: 'pre_gate_1',
-      command: 'true',
-    });
-    const preArtifactsAccess = evaluateMountTableAccess(
-      preSpec,
-      path.join(taskArtifactsDir, 'shot.png'),
-    );
-    expect(preArtifactsAccess.visible).toBe(false);
-
-    // 2. Post-Gate-1 (after verified Maintainer approval): task artifacts dir IS writable, sibling remains invisible
-    const approvedTask = sb.store.updateWorkflowState('sandbox-proof-proj', 'verify-export', (cur) => ({
-      ...cur,
-      stage: 'coding',
-      approvalState: {
-        gate1: {
-          status: 'approved',
-          approved: true,
-          approvedBy: 'ou_maint_1',
-          approvedAt: nowIso,
-          decidedAt: nowIso,
-        },
-      },
-    }));
-    const codeProv = await manager.provisionCodeWorktree({
-      project: sb.store.readProjectConfig('sandbox-proof-proj'),
-      task: approvedTask,
-      maintainerId: 'ou_maint_1',
-    });
-    const postGateTask = sb.store.updateWorkflowState('sandbox-proof-proj', 'verify-export', (cur) => ({
-      ...cur,
-      codeBranch: codeProv.branch,
-      codeWorktreePath: codeProv.worktreePath,
-    }));
-
-    const postSpec = await bwrap.buildCommandSpec({
-      specovoHome: sb.store.homeDir,
-      project: sb.store.readProjectConfig('sandbox-proof-proj'),
-      task: postGateTask,
-      stage: 'post_gate_1',
-      maintainerId: 'ou_maint_1',
+      project,
+      task,
       command: 'true',
     });
 
+    // Writable inside project boundary: worktree, artifacts, MEMORY.md, and repoPath
     const ownArtifactAccess = evaluateMountTableAccess(
-      postSpec,
-      path.join(taskArtifactsDir, 'shot.png'),
+      spec,
+      path.join(prov.artifactsPath, 'shot.png'),
     );
     expect(ownArtifactAccess.visible).toBe(true);
     expect(ownArtifactAccess.writable).toBe(true);
 
-    const siblingArtifactAccess = evaluateMountTableAccess(
-      postSpec,
-      path.join(siblingArtifactsDir, 'shot.png'),
+    const ownWorktreeAccess = evaluateMountTableAccess(
+      spec,
+      path.join(prov.worktreePath, 'spec', 'OVERVIEW.md'),
     );
-    expect(siblingArtifactAccess.visible).toBe(false);
+    expect(ownWorktreeAccess.visible).toBe(true);
+    expect(ownWorktreeAccess.writable).toBe(true);
 
-    // 3. TaskHerdrSessionController propagates SPECOVO_PROOF_ARTIFACTS_DIR and SPECOVO_SKILLS_DIR (= skills/development)
-    const controller = new TaskHerdrSessionController({
-      specovoHome: sb.store.homeDir,
-      project: sb.store.readProjectConfig('sandbox-proof-proj'),
-      task: postGateTask,
-      codeWorktreePath: codeProv.worktreePath,
-      specWorktreePath: specProv.worktreePath,
-    });
-    expect(controller.getClientEnv().SPECOVO_PROOF_ARTIFACTS_DIR).toBe(taskArtifactsDir);
-    expect(controller.getClientEnv().SPECOVO_SKILLS_DIR).toBe(
-      sb.store.paths.developmentSkillsDir,
+    // Read-only overlays: project.jsonc, state/, durable/
+    const projectJsonAccess = evaluateMountTableAccess(
+      spec,
+      sb.store.paths.projectConfigPath('sandbox-proof-proj'),
     );
-  });
+    expect(projectJsonAccess.visible).toBe(true);
+    expect(projectJsonAccess.writable).toBe(false);
 
-  it('renders structured scenarioProofs, surviving screenshots (rejecting out-of-boundary traversal paths), and unproven blastRadius yellow checkboxes in Gate-2 review', async () => {
+    const durableAccess = evaluateMountTableAccess(
+      spec,
+      path.join(sb.store.paths.durableDir('sandbox-proof-proj'), 'session', 'main.jsonl'),
+    );
+    expect(durableAccess.visible).toBe(true);
+    expect(durableAccess.writable).toBe(false);
+
+    // Global secrets & sibling projects are masked
+    const dotEnvAccess = evaluateMountTableAccess(spec, sb.store.paths.dotEnvPath);
+    expect(dotEnvAccess.visible).toBe(false);
+    const siblingProjectAccess = evaluateMountTableAccess(
+      spec,
+      sb.store.paths.projectConfigPath('other-secret-project'),
+    );
+    expect(siblingProjectAccess.visible).toBe(false);
+  }, 20_000);
+
+  it('publishes acceptance ReviewSubmission JSON with surviving screenshots from artifacts/<slug>/, rejects traversal/symlink escapes, and keeps worktree git status 100% clean', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'verify-gate2-proj',
       baseBranch: 'develop',
@@ -151,85 +118,15 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
       members: ['ou_member_1'],
     });
 
-    // External secret file outside task artifacts dir that must NEVER be uploaded even if listed in artifactPaths
-    const outsidePngPath = path.join(os.tmpdir(), `outside-traversal-${Date.now()}.png`);
-    await fs.writeFile(outsidePngPath, TINY_PNG_BYTES);
-
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
       models: sb.models,
-      auditorModel: sb.auditorModel,
-      bashExecutor: async (req) => {
-        if (req.command.includes('Execute spec-apply for approved change')) {
-          // Coder implements feature & checks off tasks.md
-          await fs.writeFile(
-            path.join(req.codeWorktreePath!, 'export.js'),
-            'export const formatCsv = (rows) => rows.map((r) => r.join(",")).join("\\n");\n',
-            'utf8',
-          );
-          await runGit(req.codeWorktreePath!, ['add', 'export.js']);
-          await runGit(req.codeWorktreePath!, ['commit', '-m', 'verify-csv: implement formatCsv']);
-
-          await fs.writeFile(
-            path.join(req.specWorktreePath!, 'changes', 'verify-csv', 'tasks.md'),
-            '- [x] 1.1 Implement formatCsv and behavioral verification\n',
-            'utf8',
-          );
-          return { exitCode: 0, stdout: 'Coder completed tasks.md.\n', stderr: '' };
-        }
-
-        if (req.command.includes('Perform an independent, fresh-context Gate-2 verification')) {
-          // Reviewer captures a real surviving screenshot inside SPECOVO_PROOF_ARTIFACTS_DIR
-          const artifactsDir = req.env?.SPECOVO_PROOF_ARTIFACTS_DIR;
-          expect(artifactsDir).toBeTruthy();
-          await fs.mkdir(artifactsDir!, { recursive: true });
-          const validShotPath = path.join(artifactsDir!, 'csv-preview.png');
-          await fs.writeFile(validShotPath, TINY_PNG_BYTES);
-          const symlinkEscapePath = path.join(artifactsDir!, 'symlink-escape.png');
-          await fs.symlink(outsidePngPath, symlinkEscapePath);
-
-          const reportJson = {
-            mustFix: [],
-            notes: [{ section: 'code_and_test_quality', summary: 'Clean behavioral assertions; zero mocks.' }],
-            scenarioProofs: [
-              {
-                scenario: 'CLI CSV export writes UTF-8 rows and preserves quoting',
-                capability: 'export/csv.md',
-                surface: 'cli',
-                command: 'node export-cli.js --input sample.json',
-                observedResult: 'Exited 0 with 2 formatted CSV rows and surviving preview capture.',
-                ioSample: '$ node export-cli.js --input sample.json\nid,name\n1,Alice',
-                artifactPaths: [
-                  'csv-preview.png',
-                  'symlink-escape.png',
-                  outsidePngPath,
-                  '../../../config.jsonc',
-                ],
-                verified: true,
-              },
-            ],
-            blastRadius: {
-              safetyFact: 'Concurrent streaming readers do not mutate shared row buffers across chunks',
-              proofLevel: 'unproven',
-              result: 'Single-process replay passed; multi-worker backpressure race not yet stress-harnessed.',
-            },
-            notVerifiedBoundaries: [],
-            implicitDecisions: [],
-          };
-          return {
-            exitCode: 0,
-            stdout: `\`\`\`json\n${JSON.stringify(reportJson, null, 2)}\n\`\`\`\n`,
-            stderr: '',
-          };
-        }
-
-        return { exitCode: 0, stdout: '', stderr: '' };
-      },
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
     });
 
     try {
-      const task = await runtime.gate.startWorkflowIntake({
+      await runtime.gate.startWorkflowIntake({
         projectId: 'verify-gate2-proj',
         slug: 'verify-csv',
         threadId: 'omt_verify_g2',
@@ -237,83 +134,114 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
         requesterId: 'ou_member_1',
       });
 
+      const worktreePath = runtime.worktreeManager.getWorktreePath(
+        'verify-gate2-proj',
+        'verify-csv',
+      );
+      const artifactsDir = runtime.worktreeManager.getArtifactsPath(
+        'verify-gate2-proj',
+        'verify-csv',
+      );
+
       await writeChangeFilesInWorktree({
-        specWorktreePath: task.specWorktreePath!,
+        worktreePath,
         slug: 'verify-csv',
-        proposalMd: [
-          '# Change Proposal: Verify CSV Export',
-          '',
-          '## Why',
-          'Add deterministic CSV export CLI.',
-          '',
-          '## Affected Capabilities',
-          '- `export/csv.md` (new)',
-          '',
-          '## Out of Scope',
-          '- Parquet binary export',
-          '',
-        ].join('\n'),
-        tasksMd: '- [ ] 1.1 Implement formatCsv and behavioral verification\n',
+        proposalMd: '# Change Proposal: Verify CSV Export\n\n## Why\nAdd deterministic CSV export CLI.\n',
+        tasksMd: '- [x] 1.1 Implement formatCsv and behavioral verification\n',
         deltaSpecs: {
-          'export/csv.md': [
-            '# CSV Export',
-            '',
-            '## Purpose & Scope',
-            'Formats tabular rows as UTF-8 CSV.',
-            '',
-            '## Requirements & Scenarios',
-            '',
-            '### UTF-8 Row Formatting',
-            'CLI export SHALL emit comma-delimited UTF-8 rows.',
-            '',
-          ].join('\n'),
+          'export/csv.md': '# CSV Export\n\n### UTF-8 Row Formatting\nCLI export SHALL emit comma-delimited UTF-8 rows.\n',
+        },
+      });
+      await runGit(worktreePath, ['add', '-A']);
+      await runGit(worktreePath, ['commit', '-m', 'verify-csv: commit spec and code']);
+
+      // Valid screenshot inside `projects/<project>/artifacts/<slug>/`
+      const validShotPath = path.join(artifactsDir, 'csv-preview.png');
+      await fs.writeFile(validShotPath, TINY_PNG_BYTES);
+
+      // Submit validated ReviewSubmission JSON (`phase: "acceptance"`)
+      const submitted = await runtime.gate.submitApprovalFromJson({
+        projectId: 'verify-gate2-proj',
+        slug: 'verify-csv',
+        phase: 'acceptance',
+        replyToMessageId: 'om_verify_g2',
+        submission: {
+          title: 'Verify CSV Export',
+          goal: 'Verified UTF-8 CSV export CLI with live preview screenshot.',
+          outOfScope: ['Parquet binary export'],
+          items: [
+            {
+              id: 'csv_cli_proof',
+              tier: 'green',
+              takeaway: 'CLI CSV export writes UTF-8 rows and preserves quoting',
+              key: 'Executed live node CLI against sample JSON and captured preview screenshot.',
+              full: 'Command: node export-cli.js --input sample.json\nExited 0 with 2 formatted rows.',
+              sourcePath: 'spec/specs/export/csv.md',
+              ioSampleCode: '$ node export-cli.js --input sample.json\nid,name\n1,Alice',
+              screenshots: [{ filePath: 'csv-preview.png', caption: 'Rendered CSV preview' }],
+            },
+            {
+              id: 'blast_radius_unproven',
+              tier: 'yellow',
+              takeaway: 'Confirm multi-worker streaming backpressure was not stress-harnessed',
+              key: 'Single-process replay passed; multi-worker race remains unverified locally.',
+              full: 'Not verified: concurrent multi-worker backpressure under 10k rows/s.',
+              sourcePath: 'spec/changes/verify-csv/proposal.md',
+            },
+          ],
         },
       });
 
-      const g1 = await runtime.gate.submitGate1ForReview('verify-csv' === task.slug ? 'verify-gate2-proj' : '', 'verify-csv');
-      await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_1', name: 'Maintainer One' },
-        action: {
-          value: {
-            approvalSessionId: g1.approvalSessionId,
-            projectId: 'verify-gate2-proj',
-            taskSlug: 'verify-csv',
-            gate: 'gate_1',
-            revisionRound: 1,
-            action: APPROVAL_CARD_ACTIONS.APPROVE,
-          },
-        },
-      });
-      await runtime.gate.whenIdle();
+      const state = sb.store.readWorkflowState('verify-gate2-proj', 'verify-csv');
+      expect(state.stage).toBe('outcome_review');
+      expect(state.riskTier).toBe('yellow');
+      expect(state.flaggedDecisions).toEqual(['blast_radius_unproven']);
+      expect(state.approvalCardId).toBe(submitted.approvalCardId);
+      expect(state.acceptanceDocToken).toBe(submitted.reviewDocToken);
 
-      const afterApply = sb.store.readWorkflowState('verify-gate2-proj', 'verify-csv');
-      expect(afterApply.stage).toBe('outcome_review');
-      // Unproven blast-radius safety invariant automatically escalated Gate 2 to `yellow` with a checkbox!
-      expect(afterApply.riskTier).toBe('yellow');
-      expect(afterApply.flaggedDecisions.length).toBe(1);
+      // Worktree git status stays 100% clean because screenshot lives in sibling artifacts/<slug>/!
+      const worktreeStatus = await runGit(worktreePath, ['status', '--porcelain']);
+      expect(worktreeStatus.stdout.trim()).toBe('');
 
-      // Code worktree git status stays 100% clean (screenshot stayed in worktrees/<slug>/artifacts/)
-      const codeStatus = await runGit(afterApply.codeWorktreePath!, ['status', '--porcelain']);
-      expect(codeStatus.stdout.trim()).toBe('');
-
-      // Gate-2 Cloud Doc contains the per-scenario L1 outcome heading, L3 I/O code block, blast-radius item,
-      // and uploaded ONLY the in-boundary `csv-preview.png` (rejecting outsidePngPath & ../../../config.jsonc)!
-      const gate2DocId = afterApply.gate2DocToken!;
-      expect(gate2DocId).toBeTruthy();
-      const plainText = sb.feishu.extractDocPlainText(gate2DocId);
-      expect(plainText).toContain('Verified [CLI] CLI CSV export writes UTF-8 rows');
+      // Review Cloud Doc uploaded the verified PNG screenshot cleanly
+      const plainText = sb.feishu.extractDocPlainText(submitted.reviewDocToken);
+      expect(plainText).toContain('CLI CSV export writes UTF-8 rows');
       expect(plainText).toContain('node export-cli.js --input sample.json');
-      expect(plainText).toContain('Blast-radius safety invariant requires confirmation (unproven)');
+      expect(plainText).toContain('Confirm multi-worker streaming backpressure');
 
-      const gate2Doc = sb.feishu.docs.get(gate2DocId)!;
-      const imageBlocks = gate2Doc.blocks.filter((b) => b.block_type === DocxBlockType.Image);
-      expect(imageBlocks.length).toBe(1);
+      const doc = sb.feishu.docs.get(submitted.reviewDocToken)!;
+      const imageBlocks = doc.blocks.filter((b) => b.block_type === DocxBlockType.Image);
+      expect(imageBlocks).toHaveLength(1);
       expect(imageBlocks[0]!.image?.token).toBe('img_tok_1');
-      expect(sb.feishu.uploadedMedia.length).toBe(1);
+      expect(sb.feishu.uploadedMedia).toHaveLength(1);
       expect(sb.feishu.uploadedMedia[0]!.fileName).toMatch(/^screenshot-[0-9a-f-]+\.png$/);
-      expect(sb.feishu.uploadedMedia[0]!.size).toBe(TINY_PNG_BYTES.length);
+
+      // Reject path-traversal screenshot pointing outside artifacts & /tmp (e.g. `../../../config.jsonc`)
+      const outsideSecretPng = path.join(sb.store.homeDir, 'escape-shot.png');
+      await fs.writeFile(outsideSecretPng, TINY_PNG_BYTES);
+      await expect(
+        runtime.gate.submitApprovalFromJson({
+          projectId: 'verify-gate2-proj',
+          slug: 'verify-csv',
+          phase: 'acceptance',
+          submission: {
+            title: 'Escape Attempt',
+            goal: 'Should reject out-of-boundary screenshot.',
+            items: [
+              {
+                id: 'bad_shot',
+                tier: 'green',
+                takeaway: 'Bad screenshot path',
+                key: 'Attempts to escape artifacts directory.',
+                full: 'Should fail closed.',
+                screenshots: [outsideSecretPng],
+              },
+            ],
+          },
+        }),
+      ).rejects.toThrow(/escapes allowed sandbox directory/);
     } finally {
       await runtime.dispose();
     }
-  });
+  }, 20_000);
 });

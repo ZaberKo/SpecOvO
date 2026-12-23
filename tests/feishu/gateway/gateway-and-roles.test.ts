@@ -6,9 +6,14 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApprovalCardsController, APPROVAL_CARD_ACTIONS } from "../../../src/feishu/cards/index.js";
 import {
-  DEFAULT_PRE_INIT_BLOCK_REPLY,
+  ApprovalCardsController,
+  APPROVAL_CARD_ACTIONS,
+  STREAMING_CARD_ACTIONS,
+  StreamingReplyCardSession,
+} from "../../../src/feishu/cards/index.js";
+import {
+  DEFAULT_UNBOUND_NON_ADMIN_REPLY,
   GlobalFeishuGateway,
   MultiProjectFeishuGateway,
   validateUnboundBindTarget,
@@ -739,7 +744,7 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     gateway.stopAll();
   });
 
-  it("politely blocks regular Member @Bot before project initialization while allowing both group Maintainer and globalAdmin onboarding", async () => {
+  it("routes all bound-group members (Maintainer and Member) equally into @Bot sub-threads with zero pre-init lockout", async () => {
     store.updateFeishuConfig((curr) => ({
       ...curr,
       botOpenId: "ou_global_bot",
@@ -783,12 +788,12 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
 
     await gateway.startAll();
 
-    // Regular Member is politely blocked while `initialized === false`
+    // Regular Member routes cleanly into a sub-thread (no pre-init Member block!)
     const memberOutcome = await gateway.router.handleIncomingEvent({
-      event_id: "evt_preinit_member",
+      event_id: "evt_member_1",
       sender: { sender_type: "user", sender_id: { open_id: "ou_regular_member" } },
       message: {
-        message_id: "om_preinit_1",
+        message_id: "om_member_1",
         chat_id: "oc_billing_group",
         chat_type: "group",
         message_type: "text",
@@ -796,70 +801,49 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
         mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
       },
     });
-    expect(memberOutcome.kind).toBe("blocked_pre_init_member");
-    expect(turns).toHaveLength(0);
-    expect(mockEnv.repliesSent).toHaveLength(1);
-    expect(mockEnv.repliesSent[0]?.replyInThread).toBe(true);
-    expect(JSON.parse(mockEnv.repliesSent[0]!.content).text).toBe(DEFAULT_PRE_INIT_BLOCK_REPLY);
+    expect(memberOutcome.kind).toBe("routed_to_orchestrator");
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.senderRole).toBe("Member");
+    expect(turns[0]?.isInitialization).toBe(false);
 
-    // Follow-up in blocked thread is ignored
-    const memberFollowUp = await gateway.router.handleIncomingEvent({
-      event_id: "evt_preinit_followup",
-      sender: { sender_type: "user", sender_id: { open_id: "ou_regular_member" } },
-      message: {
-        message_id: "om_preinit_2",
-        root_id: "om_preinit_1",
-        thread_id: "omt_for_om_preinit_1",
-        chat_id: "oc_billing_group",
-        chat_type: "group",
-        message_type: "text",
-        content: JSON.stringify({ text: "hello?" }),
-      },
-    });
-    expect(memberFollowUp.kind).toBe("logged_main_group_chatter");
-    expect(turns).toHaveLength(0);
-
-    // Group Maintainer can drive onboarding
+    // Group Maintainer also routes cleanly into a sub-thread
     const maintainerOutcome = await gateway.router.handleIncomingEvent({
-      event_id: "evt_preinit_maint",
+      event_id: "evt_maint_1",
       sender: { sender_type: "user", sender_id: { open_id: "ou_maintainer" } },
       message: {
         message_id: "om_init_1",
         chat_id: "oc_billing_group",
         chat_type: "group",
         message_type: "text",
-        content: JSON.stringify({ text: "@_user_1 let's initialize this project" }),
+        content: JSON.stringify({ text: "@_user_1 let's capture the baseline spec" }),
         mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
       },
     });
     expect(maintainerOutcome.kind).toBe("routed_to_orchestrator");
-    expect(turns).toHaveLength(1);
-    expect(turns[0]?.isInitialization).toBe(true);
-    expect(turns[0]?.senderRole).toBe("Maintainer");
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.isInitialization).toBe(false);
+    expect(turns[1]?.senderRole).toBe("Maintainer");
 
-    // `globalAdmin` (even when listed only as regular group member) is treated as `Maintainer` during onboarding
-    const globalAdminOutcome = await gateway.router.handleIncomingEvent({
-      event_id: "evt_preinit_gadmin",
-      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+    // Non-member outside the bound group is still ignored
+    const outsiderOutcome = await gateway.router.handleIncomingEvent({
+      event_id: "evt_outsider",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_stranger" } },
       message: {
-        message_id: "om_init_2",
-        root_id: "om_init_1",
-        thread_id: "thread_om_init_1",
+        message_id: "om_outsider_1",
         chat_id: "oc_billing_group",
         chat_type: "group",
         message_type: "text",
-        content: JSON.stringify({ text: "confirm baseline architecture" }),
+        content: JSON.stringify({ text: "@_user_1 hello" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
       },
     });
-    expect(globalAdminOutcome.kind).toBe("routed_to_orchestrator");
+    expect(outsiderOutcome.kind).toBe("ignored_non_member");
     expect(turns).toHaveLength(2);
-    expect(turns[1]?.isInitialization).toBe(true);
-    expect(turns[1]?.senderRole).toBe("Maintainer");
 
     gateway.stopAll();
   });
 
-  it("rejects non-globalAdmin @Bot in unbound groups without touching disk, and lets globalAdmin register local or cloned Git repos directly into initialization", async () => {
+  it("authorizes live Group Maintainers (Owner / Group Admin, NOT requiring globalAdmins) in unbound groups and rejects non-Maintainers without touching disk", async () => {
     store.updateFeishuConfig((curr) => ({
       ...curr,
       botOpenId: "ou_global_bot",
@@ -876,23 +860,32 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       chats: {
         oc_new_billing: {
           ownerId: "ou_billing_lead",
-          managers: [],
+          managers: ["ou_billing_admin"],
           members: [
             { member_id: "ou_billing_lead", name: "Billing Lead" },
+            { member_id: "ou_billing_admin", name: "Billing Admin" },
             { member_id: "ou_global_admin", name: "Global Admin" },
             { member_id: "ou_dev_member", name: "Billing Dev" },
             { member_id: "ou_global_bot", name: "SpecOvO Bot" },
           ],
         },
-        oc_cloned_group: {
-          ownerId: "",
+        oc_rogue_group: {
+          ownerId: "ou_other_owner",
           managers: [],
-          members: [{ member_id: "ou_global_admin", name: "Global Admin" }],
+          members: [
+            { member_id: "ou_other_owner", name: "Other Owner" },
+            { member_id: "ou_dev_member", name: "Billing Dev" },
+          ],
+        },
+        oc_cloned_group: {
+          ownerId: "ou_clone_owner",
+          managers: [],
+          members: [{ member_id: "ou_clone_owner", name: "Clone Owner" }],
         },
         oc_greenfield_group: {
-          ownerId: "ou_global_admin",
+          ownerId: "ou_greenfield_owner",
           managers: [],
-          members: [{ member_id: "ou_global_admin", name: "Global Admin" }],
+          members: [{ member_id: "ou_greenfield_owner", name: "Greenfield Owner" }],
         },
       },
     });
@@ -923,6 +916,12 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(mockEnv.wsClient.started).toBe(true);
     expect(store.listProjects()).toHaveLength(0);
 
+    // Live check helper verifies Owner & Group Admin vs non-Maintainer directly against `im.v1.chat.get`
+    expect(await gateway.roleSync.isChatMaintainerLive("oc_new_billing", "ou_billing_lead")).toBe(true);
+    expect(await gateway.roleSync.isChatMaintainerLive("oc_new_billing", "ou_billing_admin")).toBe(true);
+    expect(await gateway.roleSync.isChatMaintainerLive("oc_new_billing", "ou_dev_member")).toBe(false);
+    expect(await gateway.roleSync.isChatMaintainerLive("oc_new_billing", "ou_global_admin")).toBe(false);
+
     // 1. Unmentioned chatter in unbound group is ignored silently
     const unboundChatter = await gateway.router.handleIncomingEvent({
       event_id: "evt_unbound_chatter",
@@ -942,7 +941,7 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     });
     expect(mockEnv.repliesSent).toHaveLength(0);
 
-    // 2. Non-`globalAdmin` attempts `@Bot bind secret-app` -> rejected immediately WITHOUT touching disk!
+    // 2. Non-Maintainer attempts `@Bot init secret-app` -> rejected immediately WITHOUT touching disk!
     const secretProbePath = path.join(managedReposDir, "secret-app");
     const statSpy = vi.spyOn(fs, "stat");
     const writeCfgSpy = vi.spyOn(store, "writeProjectConfig");
@@ -956,7 +955,7 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
           chat_type: "group",
           message_type: "text",
           content: JSON.stringify({
-            text: `@_user_1 bind secret-app`,
+            text: `@_user_1 init secret-app`,
           }),
           mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
         },
@@ -974,23 +973,28 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       expect(turns).toHaveLength(0);
       expect(mockEnv.repliesSent).toHaveLength(1);
       expect(mockEnv.repliesSent[0]?.replyInThread).toBe(true);
-      expect(JSON.parse(mockEnv.repliesSent[0]!.content).text).toContain("Global Admin");
+      expect(JSON.parse(mockEnv.repliesSent[0]!.content).text).toBe(
+        DEFAULT_UNBOUND_NON_ADMIN_REPLY,
+      );
+      expect(JSON.parse(mockEnv.repliesSent[0]!.content).text).toContain(
+        "Group Owner or Group Admin",
+      );
     } finally {
       statSpy.mockRestore();
       writeCfgSpy.mockRestore();
     }
     await expect(fs.stat(secretProbePath)).rejects.toThrow();
 
-    // 3. `globalAdmin` supplies a host filesystem path (`/etc/secret`) -> deterministic backend rejects it without probing!
+    // 3. Group Owner (`ou_billing_lead`, NOT a `Global Admin`) supplies a host filesystem path (`/etc/secret`) -> rejected deterministically!
     const hostPathOutcome = await gateway.router.handleIncomingEvent({
       event_id: "evt_unbound_host_path",
-      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      sender: { sender_type: "user", sender_id: { open_id: "ou_billing_lead" } },
       message: {
         message_id: "om_unbound_prompt_1",
         chat_id: "oc_new_billing",
         chat_type: "group",
         message_type: "text",
-        content: JSON.stringify({ text: `@_user_1 bind /etc/secret` }),
+        content: JSON.stringify({ text: `@_user_1 init /etc/secret` }),
         mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
       },
     });
@@ -999,7 +1003,7 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     const hostPathBindRes = await gateway.router.bindUnboundGroupProject({
       chatId: "oc_new_billing",
       messageId: "om_unbound_prompt_1",
-      senderId: "ou_global_admin",
+      senderId: "ou_billing_lead",
       target: "/etc/secret",
     });
     expect(hostPathBindRes.ok).toBe(false);
@@ -1009,19 +1013,19 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     }
     expect(store.listProjects()).toHaveLength(0);
 
-    // 4. `globalAdmin` registers pre-existing `<reposDir>/billing` via natural-language unbound turn -> `bindUnboundGroupProject`!
+    // 4. Group Admin (`ou_billing_admin`, NOT in `globalAdmins`) initializes `<reposDir>/billing`!
     await globalConn.eventDispatcher.invoke(
       {
         schema: "2.0",
         header: { event_id: "evt_unbound_register_1", event_type: "im.message.receive_v1" },
         event: {
-          sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_billing_admin" } },
           message: {
             message_id: "om_reg_billing_1",
             chat_id: "oc_new_billing",
             chat_type: "group",
             message_type: "text",
-            content: JSON.stringify({ text: `@_user_1 帮我绑定 billing 项目` }),
+            content: JSON.stringify({ text: `@_user_1 帮我初始化 billing 项目` }),
             mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
           },
         },
@@ -1043,15 +1047,15 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     });
     expect(billingBindRes.ok).toBe(true);
 
-    // Verify `projects/billing/project.jsonc` was created, roles synced, and onboarding turn fired!
+    // Verify `projects/billing/project.jsonc` was created with `initialized: true` and roles synced!
     const createdBilling = store.readProjectConfig("billing");
     expect(createdBilling).toMatchObject({
       name: "billing",
       repoPath: billingRepoPath,
       chatId: "oc_new_billing",
-      maintainers: ["ou_billing_lead"],
+      maintainers: ["ou_billing_admin", "ou_billing_lead"],
       members: ["ou_dev_member", "ou_global_admin"],
-      initialized: false,
+      initialized: true,
     });
     expect(registeredProjects).toHaveLength(1);
     expect(registeredProjects[0]?.name).toBe("billing");
@@ -1061,15 +1065,15 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(turns[0]).toMatchObject({
       projectId: "billing",
       chatId: "oc_new_billing",
-      senderId: "ou_global_admin",
+      senderId: "ou_billing_admin",
       senderRole: "Maintainer",
-      isInitialization: true,
+      isInitialization: false,
     });
 
-    // Follow-up reply in the registration thread without `@Bot` continues onboarding under the exact same `threadId`!
+    // Follow-up reply in the same thread without `@Bot` continues under the exact same `threadId`!
     const followUpOutcome = await gateway.router.handleIncomingEvent({
       event_id: "evt_reg_followup",
-      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      sender: { sender_type: "user", sender_id: { open_id: "ou_dev_member" } },
       message: {
         message_id: "om_reg_billing_2",
         root_id: "om_reg_billing_1",
@@ -1077,27 +1081,28 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
         chat_id: "oc_new_billing",
         chat_type: "group",
         message_type: "text",
-        content: JSON.stringify({ text: "let's capture the baseline spec" }),
+        content: JSON.stringify({ text: "let's build invoice export" }),
       },
     });
     expect(followUpOutcome.kind).toBe("routed_to_orchestrator");
     expect(turns).toHaveLength(2);
     expect(turns[1]?.threadId).toBe(turns[0]?.threadId);
-    expect(turns[1]?.isInitialization).toBe(true);
+    expect(turns[1]?.isInitialization).toBe(false);
 
-    // 5. `globalAdmin` creates a brand-new greenfield repo via `bindUnboundGroupProject`!
+    // 5. Group Owner creates a brand-new greenfield repo via `bindUnboundGroupProject`!
     const greenfieldRes = await gateway.router.bindUnboundGroupProject({
       chatId: "oc_greenfield_group",
       messageId: "om_greenfield_1",
-      senderId: "ou_global_admin",
+      senderId: "ou_greenfield_owner",
       target: "new-payments",
     });
     expect(greenfieldRes.ok).toBe(true);
     const greenfieldProject = store.readProjectConfig("new-payments");
     expect(greenfieldProject.repoPath).toBe(path.join(managedReposDir, "new-payments"));
+    expect(greenfieldProject.initialized).toBe(true);
     await expect(fs.stat(path.join(managedReposDir, "new-payments", ".git"))).resolves.toBeTruthy();
 
-    // 6. `globalAdmin` clones a remote repository via `http://127.0.0.1` without specifying a server path (`file://` is rejected)!
+    // 6. Group Owner clones a remote repository via `http://127.0.0.1` without specifying a server path (`file://` is rejected)!
     const bareBillingPath = path.join(tempRoot, "billing-remote.git");
     await execFileAsync("git", ["clone", "--bare", billingRepoPath, bareBillingPath]);
     await execFileAsync("git", ["-C", bareBillingPath, "update-server-info"]);
@@ -1126,7 +1131,7 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       const cloneRes = await gateway.router.bindUnboundGroupProject({
         chatId: "oc_cloned_group",
         messageId: "om_clone_reg_1",
-        senderId: "ou_global_admin",
+        senderId: "ou_clone_owner",
         target: `http://127.0.0.1:${port}/billing.git`,
         projectId: "billing-clone",
       });
@@ -1137,7 +1142,7 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       }
       const clonedProject = store.readProjectConfig("billing-clone");
       expect(clonedProject.repoPath).toBe(path.join(managedReposDir, "billing-clone"));
-      expect(clonedProject.maintainers).toEqual(["ou_global_admin"]);
+      expect(clonedProject.maintainers).toEqual(["ou_clone_owner"]);
     } finally {
       await new Promise<void>((resolve) => gitHttpServer.close(() => resolve()));
     }
@@ -1179,7 +1184,16 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(validateUnboundBindTarget({ target: "relative/path" }).ok).toBe(false);
 
     // Dynamic bot display name (`app_name` from `/open-apis/bot/v3/info`) renders `@SpecOvO` naturally without rigid `@Bot bind` syntax
-    const namedEnv = createMockGlobalFeishuEnv({ botOpenId: "ou_global_bot" });
+    const namedEnv = createMockGlobalFeishuEnv({
+      botOpenId: "ou_global_bot",
+      chats: {
+        oc_named_unbound: {
+          ownerId: "ou_named_owner",
+          managers: [],
+          members: [{ member_id: "ou_named_owner", name: "Named Owner" }],
+        },
+      },
+    });
     (namedEnv.client as unknown as { request: (opts: { url: string }) => Promise<unknown> }).request = async (opts) => {
       if (opts.url === "/open-apis/bot/v3/info") {
         return { code: 0, bot: { open_id: "ou_global_bot", app_name: "SpecOvO" } };
@@ -1191,12 +1205,14 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       onOrchestratorTurn: () => {},
       createSdkClient: () => namedEnv.client,
       createWsClient: () => namedEnv.wsClient,
+      createEventDispatcher: () =>
+        new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
     });
-    await namedGateway.startAll();
+    const namedConn = await namedGateway.startAll();
     expect(namedGateway.getBotName()).toBe("SpecOvO");
     const fallbackPromptOutcome = await namedGateway.router.handleIncomingEvent({
       event_id: "evt_named_bot_prompt",
-      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
+      sender: { sender_type: "user", sender_id: { open_id: "ou_named_owner" } },
       message: {
         message_id: "om_named_bot_1",
         chat_id: "oc_named_unbound",
@@ -1210,6 +1226,41 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(namedEnv.repliesSent.at(-1)?.content).toContain("@SpecOvO");
     expect(namedEnv.repliesSent.at(-1)?.content).not.toContain("@Bot");
     expect(namedEnv.repliesSent.at(-1)?.content).not.toContain("bind my-app");
+
+    // Verify STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL callback updates a foldable StreamingReplyCard in-place via gateway!
+    const longFoldableMarkdown = [
+      "### Architecture Overview",
+      "SpecOvO moves specification files natively into the target repository to eliminate dual-repo plumbing. Previously, separate Spec repositories required complex synchronization scripts, fragile mount ceilings, and dual-branch coordination that slowed down everyday development.",
+      "",
+      "### Isolation Model",
+      "Lightweight per-project bwrap isolation protects host credentials while keeping everyday worktree workflows ergonomic. Inside the sandbox, project metadata and durable sessions stay read-only while the active workflow worktree and surviving verification artifacts remain freely writable.",
+      "",
+      "### Progressive Disclosure",
+      "Authentic TextFold Markdown AST folding lets engineers zoom long replies across Gist, Points, Brief, and Full deterministically without secondary LLM calls. Short replies stay completely unadorned at Full so routine chat stays clean and fast.",
+    ].join("\n");
+    const streamSession = new StreamingReplyCardSession(namedEnv.client);
+    await streamSession.start({ replyToMessageId: "om_named_bot_1" });
+    await streamSession.complete(longFoldableMarkdown);
+
+    const zoomRes = (await namedConn.eventDispatcher.invoke(
+      {
+        schema: "2.0",
+        header: { event_id: "evt_zoom_1", event_type: "card.action.trigger" },
+        event: {
+          operator: { open_id: "ou_named_owner" },
+          action: {
+            value: {
+              action: STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL,
+              level: 1,
+              replyId: streamSession.getReplyId(),
+            },
+          },
+        },
+      },
+      { needCheck: false },
+    )) as { card?: { data?: { body?: { elements?: Array<{ content?: string }> } } } };
+    expect(zoomRes?.card?.data?.body?.elements?.[0]?.content).toContain("Previously, separate Spec repositories");
+
     namedGateway.stopAll();
 
     const mockEnv = createMockGlobalFeishuEnv({ botOpenId: "ou_global_bot" });

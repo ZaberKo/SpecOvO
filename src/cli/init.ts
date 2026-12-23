@@ -65,7 +65,7 @@ function renderProjectBindingTemplateJsonc(params: {
     '  // Synced automatically from the Feishu group roster (Owner + Group Admins = Maintainers)',
     '  "maintainers": [],',
     '  "members": [],',
-    '  // Flips to true after a Maintainer completes first-time @Bot initialization',
+    '  // Set to true once the project has been initialized via SpecOvO',
     '  "initialized": false',
     '}',
     '',
@@ -244,7 +244,7 @@ export function formatInitReport(report: InitReport): string {
     );
   } else {
     lines.push(
-      '  2. Mention `@<bot-name>` in an unbound Feishu/Lark group (as Global Admin) to initialize a new or remote repository in natural language, or run `pnpm specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
+      '  2. Mention `@<bot-name>` in an unbound Feishu/Lark group (as Group Owner or Group Admin) to initialize a new or remote repository in natural language, or run `pnpm specovo init --project <id> --repo /abs/path/to/repo --chat-id oc_...`.',
     );
   }
   lines.push('  3. Run `specovo doctor` to verify readiness, then `specovo start`.');

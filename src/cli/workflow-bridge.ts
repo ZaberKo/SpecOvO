@@ -1,21 +1,21 @@
 import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
-import type {
-  LegacySpecBootstrapSkillHook,
-  SandboxedBashExecutor,
-} from '../agents/index.js';
+import type { SandboxedBashExecutor } from '../agents/index.js';
 import type {
   BwrapSandbox,
-  DualWorktreeManager,
-  SpecFirstMerger,
+  SingleRepoMerger,
+  SingleWorktreeManager,
 } from '../execution/index.js';
 import {
   ConfigPanelController,
   ProjectDashboardController,
+  STREAMING_CARD_ACTIONS,
+  defaultStreamingReplyFoldRegistry,
+  handleStreamingReplyFoldAction,
   type ConfigProviderCatalog,
+  type StreamingReplyFoldRegistry,
 } from '../feishu/cards/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
-import type { DirectMessageEvent } from '../feishu/gateway/index.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
 import {
   ensureGlobalLarkCliProfile,
@@ -45,27 +45,24 @@ export interface DaemonWorkflowOptions {
   readonly models?: Models;
   readonly env?: NodeJS.ProcessEnv;
   readonly piAuthPath?: string | null;
-  readonly auditorModel?: ModelRef;
   readonly subagentModel?: ModelRef;
   readonly dashboard?: ProjectDashboardPort;
   readonly configCatalog?: ConfigProviderCatalog;
+  readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly lazyChangeIntake?: boolean;
-  readonly worktreeManager?: DualWorktreeManager;
-  readonly merger?: SpecFirstMerger;
+  readonly worktreeManager?: SingleWorktreeManager;
+  readonly merger?: SingleRepoMerger;
   readonly sandbox?: BwrapSandbox;
   readonly bashExecutor?: SandboxedBashExecutor;
   readonly useHerdrSupervisor?: boolean;
   readonly orchestrateLifecycleViaBot?: boolean;
-  readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
-  readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
   readonly idleHibernationMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
   readonly remindCooldownMs?: number;
   readonly cloudDocsDomainOrigin?: string;
-  readonly preInitBlockMessage?: string;
   readonly now?: () => Date;
   readonly onRuntimeCreated?: (
     runtime: SpecovoWorkflowRuntime,
@@ -104,9 +101,10 @@ function collectValidProjectOverrideConfigs(ctx: DaemonContext): Config[] {
 
 /**
  * Builds the `SpecovoWorkflowHandlers` factory wiring `src/workflow`
- * (`createSpecovoWorkflowRuntime`: `GateWorkflowEngine`, `ProjectOnboardingWorkflow`,
- * `ThreadOrchestratorManager`, `DualWorktreeManager`, `BwrapSandbox`, `SpecFirstMerger`)
- * and native CardKit 2.0 panels (`ConfigPanelController`, `ProjectDashboardController`)
+ * (`createSpecovoWorkflowRuntime`: `GateWorkflowEngine`, `ThreadOrchestratorManager`,
+ * `SingleWorktreeManager`, `BwrapSandbox`, `SingleRepoMerger`), `FeishuBotSessionManager`,
+ * `BotControlServer`, TextFold zoom callbacks, and native Linear-grade CardKit 2.0 panels
+ * (`ConfigPanelController`, `ProjectDashboardController`, `ProjectBoardDocSynchronizer`)
  * directly into `SpecovoDaemon`.
  */
 export function createDaemonWorkflowHandlers(
@@ -116,7 +114,9 @@ export function createDaemonWorkflowHandlers(
     const getClient = (projectId?: string): FeishuSdkClient => {
       const client = ctx.getProjectClient(projectId) ?? ctx.getProjectClient();
       if (!client) {
-        throw new Error(`No active Feishu Bot client available${projectId ? ` for project "${projectId}"` : ''}`);
+        throw new Error(
+          `No active Feishu Bot client available${projectId ? ` for project "${projectId}"` : ''}`,
+        );
       }
       return client;
     };
@@ -169,6 +169,8 @@ export function createDaemonWorkflowHandlers(
       }
     };
 
+    const foldRegistry: StreamingReplyFoldRegistry =
+      options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
     let runtimeRef: SpecovoWorkflowRuntime | undefined;
 
     const configPanel = new ConfigPanelController({
@@ -186,19 +188,17 @@ export function createDaemonWorkflowHandlers(
       store: ctx.store,
       getClient,
       getBotName: () => ctx.gateway.getBotName?.(),
-      onOpenProjectConfig: async (projectId, chatId, operatorId) => {
+      onOpenProjectConfig: async (projectId, chatId, operatorId, replyToMessageId) => {
         const project = ctx.store.getProject(projectId);
         if (operatorId && chatId && project && chatId !== project.chatId) {
           await configPanel.sendProjectConfigCardDm(projectId, operatorId);
           return;
         }
-        await configPanel.sendProjectConfigCardToGroup(projectId);
-      },
-      onSendApprovalCard: async (projectId, taskSlug, operatorId) => {
-        if (!runtimeRef) {
-          return { ok: false, reason: 'Workflow runtime is not ready yet.' };
-        }
-        return runtimeRef.gate.sendApprovalCardToMaintainer(projectId, taskSlug, operatorId);
+        // Reply inside the pinned Dashboard Card's sub-thread (or explicit anchor) so main chat stays clean.
+        await configPanel.sendProjectConfigCardToGroup(
+          projectId,
+          replyToMessageId ?? project?.dashboardMessageId,
+        );
       },
       onAbandonTask: async (projectId, taskSlug, operatorId) => {
         if (!runtimeRef) {
@@ -219,11 +219,11 @@ export function createDaemonWorkflowHandlers(
       store: ctx.store,
       configPanel,
       dashboard: dashboardController,
-      sendApprovalCard: async (projectId, slug, operatorId) => {
+      submitApprovalCard: async (input) => {
         if (!runtimeRef) {
-          return { ok: false, reason: 'Workflow runtime is not ready yet.' };
+          throw new Error('Workflow runtime is not ready yet.');
         }
-        return runtimeRef.gate.sendApprovalCardToMaintainer(projectId, slug, operatorId);
+        return runtimeRef.gate.submitApprovalFromJson(input);
       },
       bindUnboundGroupProject: async (input) => {
         if (!ctx.gateway.router?.bindUnboundGroupProject) {
@@ -242,7 +242,8 @@ export function createDaemonWorkflowHandlers(
         if (startingWorkflowThreads.has(threadLockKey)) {
           return {
             ok: false,
-            reason: `A workflow change is already being initialized for this thread. Wait for it to finish before starting another.`,
+            reason:
+              'A workflow change is already being initialized for this thread. Wait for it to finish before starting another.',
           };
         }
         startingWorkflowThreads.add(threadLockKey);
@@ -276,18 +277,21 @@ export function createDaemonWorkflowHandlers(
             requesterId: req.senderId,
             ...(req.baseRef ? { baseRef: req.baseRef } : {}),
           });
-          if (started.specWorktreePath) {
-            runtimeRef.orchestrator.promoteThreadToChange(
-              req.projectId,
-              req.threadId,
-              started.slug,
-              started.specWorktreePath,
-            );
-          }
+          const worktreePath = runtimeRef.worktreeManager.getWorktreePath(
+            req.projectId,
+            started.slug,
+          );
+          runtimeRef.orchestrator.promoteThreadToChange(
+            req.projectId,
+            req.threadId,
+            started.slug,
+            worktreePath,
+          );
           return {
             ok: true,
             slug: started.slug,
-            specWorktreePath: started.specWorktreePath ?? '',
+            worktreePath,
+            ...(started.branch ? { branch: started.branch } : {}),
             ...(started.codeBaseRef ? { codeBaseRef: started.codeBaseRef } : {}),
             ...(started.codeTargetBranch ? { codeTargetBranch: started.codeTargetBranch } : {}),
           };
@@ -306,11 +310,11 @@ export function createDaemonWorkflowHandlers(
       getClient,
       dashboard: effectiveDashboard,
       botControl,
+      foldRegistry,
       ...(options.lazyChangeIntake !== undefined
         ? { lazyChangeIntake: options.lazyChangeIntake }
         : {}),
       models,
-      ...(options.auditorModel ? { auditorModel: options.auditorModel } : {}),
       ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
       ...(options.worktreeManager ? { worktreeManager: options.worktreeManager } : {}),
       ...(options.merger ? { merger: options.merger } : {}),
@@ -320,14 +324,8 @@ export function createDaemonWorkflowHandlers(
         ? { useHerdrSupervisor: options.useHerdrSupervisor }
         : {}),
       orchestrateLifecycleViaBot: options.orchestrateLifecycleViaBot ?? true,
-      ...(options.legacyBootstrapSkill
-        ? { legacyBootstrapSkill: options.legacyBootstrapSkill }
-        : {}),
       ...(options.getMirror ? { getMirror: options.getMirror } : {}),
       ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
-      ...(options.onProjectInitialized
-        ? { onProjectInitialized: options.onProjectInitialized }
-        : {}),
       ...(options.idleHibernationMs !== undefined
         ? { idleHibernationMs: options.idleHibernationMs }
         : {}),
@@ -343,9 +341,6 @@ export function createDaemonWorkflowHandlers(
       ...(options.cloudDocsDomainOrigin
         ? { cloudDocsDomainOrigin: options.cloudDocsDomainOrigin }
         : {}),
-      ...(options.preInitBlockMessage
-        ? { preInitBlockMessage: options.preInitBlockMessage }
-        : {}),
       onThreadAlias: (projectId, aliasId, canonicalThreadId) => {
         ctx.gateway.router?.registerThreadAlias?.(projectId, aliasId, canonicalThreadId);
       },
@@ -353,6 +348,24 @@ export function createDaemonWorkflowHandlers(
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
     runtimeRef = runtime;
+
+    // Self-healing cross-server migration: repair bidirectional `.git` worktree pointers
+    // for every registered project before recovered sessions or turns run Git commands.
+    for (const projectId of ctx.store.listProjectIds()) {
+      try {
+        const project = ctx.store.readProjectConfig(projectId);
+        const repaired = await runtime.worktreeManager.repairProjectWorktrees(project);
+        if (repaired.repaired) {
+          ctx.logger.info(
+            `Repaired ${repaired.repairedWorktreePaths.length} Git worktree pointer(s) for project "${projectId}"`,
+          );
+        }
+      } catch (error) {
+        ctx.logger.warn(
+          `Best-effort worktree repair skipped for "${projectId}": ${describeError(error)}`,
+        );
+      }
+    }
 
     await options.onRuntimeCreated?.(runtime, ctx);
 
@@ -362,12 +375,12 @@ export function createDaemonWorkflowHandlers(
       botControl,
       getClient,
       getBotName: () => ctx.gateway.getBotName?.(),
+      foldRegistry,
+      ...(options.idleHibernationMs !== undefined
+        ? { idleTimeoutMs: options.idleHibernationMs }
+        : {}),
       registerUnboundThreadAlias: (chatId, aliasId, canonicalThreadId) => {
         ctx.gateway.router?.registerUnboundThreadAlias?.(chatId, aliasId, canonicalThreadId);
-      },
-      onDeferredOnboardingTurn: async (onboardingTurn) => {
-        refreshConfiguredModels();
-        await runtime.handleRoutedTurn(onboardingTurn);
       },
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
@@ -379,9 +392,13 @@ export function createDaemonWorkflowHandlers(
       },
       onCardAction: async (_projectId, event) => {
         refreshConfiguredModels();
-        const action = typeof event.action?.value?.action === 'string'
-          ? event.action.value.action
-          : '';
+        const action =
+          typeof event.action?.value?.action === 'string'
+            ? event.action.value.action
+            : '';
+        if (action === STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL) {
+          return handleStreamingReplyFoldAction(event, foldRegistry);
+        }
         if (action.startsWith('cfg.')) {
           return configPanel.handleCardAction(event);
         }
@@ -423,7 +440,7 @@ export function createDaemonWorkflowHandlers(
           await effectiveDashboard.ensureProjectDashboard(project.name);
         } catch (error) {
           regCtx.logger.warn(
-            `Best-effort pinned Project Workflows Dashboard creation failed for "${project.name}": ${describeError(error)}`,
+            `Best-effort pinned Project Workflows Dashboard & chat_tab Board Doc creation failed for "${project.name}": ${describeError(error)}`,
           );
         }
       },
@@ -454,16 +471,16 @@ export function createDaemonWorkflowHandlers(
         if (anchorId) {
           runtime.gate.registerThreadAnchor(session.projectId, session.task.slug, anchorId);
         }
+        const worktreePath = runtime.worktreeManager.getWorktreePath(
+          session.projectId,
+          session.task.slug,
+        );
         await runtime.orchestrator.recoverThreadSession({
           projectConfig,
           threadId: session.threadId,
           changeSlug: session.task.slug,
-          ...(session.task.specWorktreePath
-            ? { specWorktreePath: session.task.specWorktreePath }
-            : {}),
-          ...(session.task.codeWorktreePath
-            ? { codeWorktreePath: session.task.codeWorktreePath }
-            : {}),
+          specWorktreePath: worktreePath,
+          codeWorktreePath: worktreePath,
         });
         return {
           hibernate: async () => {

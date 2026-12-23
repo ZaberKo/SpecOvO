@@ -5,6 +5,10 @@ import {
   resolveGlobalBotCredentials,
   resolveSecretFromEnv,
 } from "../../storage/secrets.js";
+import {
+  handleStreamingReplyFoldAction,
+  STREAMING_CARD_ACTIONS,
+} from "../cards/streaming-card.js";
 import type {
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
@@ -509,13 +513,27 @@ export class GlobalFeishuGateway {
         await dispatchChatRoleEvent("im.chat.managers.updated", raw);
       },
       "card.action.trigger": async (event) => {
+        const actionKind =
+          typeof event.action?.value?.action === "string"
+            ? event.action.value.action
+            : "";
         if (!this.onCardAction) {
+          if (actionKind === STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL) {
+            return handleStreamingReplyFoldAction(event);
+          }
           return undefined;
         }
         let resolvedProjectId = "";
         try {
           resolvedProjectId = await this.resolveCardActionProjectId(event);
-          return await this.onCardAction(resolvedProjectId, event);
+          const response = await this.onCardAction(resolvedProjectId, event);
+          if (
+            response === undefined &&
+            actionKind === STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL
+          ) {
+            return handleStreamingReplyFoldAction(event);
+          }
+          return response;
         } catch (error) {
           this.reportError(resolvedProjectId || "global", error);
           return {

@@ -69,6 +69,8 @@ export interface FakeFeishuEnvironment {
     parentNode: string;
     size: number;
   }>;
+  readonly chatTabs: Map<string, Array<{ tab_id: string; tab_name: string; tab_type: string; doc?: string }>>;
+  readonly pinnedMessageIds: string[];
   seedDocComments(fileToken: string, comments: StoredFakeComment[]): void;
   extractDocPlainText(docId: string): string;
 }
@@ -104,6 +106,12 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     size: number;
   }> = [];
   let mediaSeq = 0;
+  let tabSeq = 0;
+  const chatTabs = new Map<
+    string,
+    Array<{ tab_id: string; tab_name: string; tab_type: string; doc?: string }>
+  >();
+  const pinnedMessageIds: string[] = [];
 
   const client = {
     cardkit: {
@@ -402,6 +410,92 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
         return { code: 0, data: { reply_id: replyId } };
       }
 
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/pins') {
+        const msgId = String(req.data?.message_id ?? '');
+        if (msgId) pinnedMessageIds.push(msgId);
+        return { code: 0, data: {} };
+      }
+
+      const listTabsMatch = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/chat_tabs\/list_tabs$/.exec(req.url);
+      if (req.method === 'GET' && listTabsMatch?.[1]) {
+        const chatId = decodeURIComponent(listTabsMatch[1]);
+        const list = chatTabs.get(chatId) ?? [];
+        return {
+          code: 0,
+          data: {
+            chat_tabs: list.map((t) => ({
+              tab_id: t.tab_id,
+              tab_name: t.tab_name,
+              tab_type: t.tab_type,
+              tab_content: { doc: t.doc },
+            })),
+          },
+        };
+      }
+
+      const createTabsMatch = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/chat_tabs$/.exec(req.url);
+      if (req.method === 'POST' && createTabsMatch?.[1]) {
+        const chatId = decodeURIComponent(createTabsMatch[1]);
+        const incoming = (req.data?.chat_tabs ?? []) as Array<{
+          tab_name?: string;
+          tab_type?: string;
+          tab_content?: { doc?: string };
+        }>;
+        const list = chatTabs.get(chatId) ?? [];
+        const created = incoming.map((t) => {
+          const entry = {
+            tab_id: `tab_${++tabSeq}`,
+            tab_name: t.tab_name ?? 'Project Board',
+            tab_type: t.tab_type ?? 'doc',
+            ...(t.tab_content?.doc ? { doc: t.tab_content.doc } : {}),
+          };
+          list.push(entry);
+          return entry;
+        });
+        chatTabs.set(chatId, list);
+        return {
+          code: 0,
+          data: {
+            chat_tabs: created.map((t) => ({
+              tab_id: t.tab_id,
+              tab_name: t.tab_name,
+              tab_type: t.tab_type,
+              tab_content: { doc: t.doc },
+            })),
+          },
+        };
+      }
+
+      const updateTabsMatch = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/chat_tabs\/update_tabs$/.exec(req.url);
+      if (req.method === 'POST' && updateTabsMatch?.[1]) {
+        const chatId = decodeURIComponent(updateTabsMatch[1]);
+        const incoming = (req.data?.chat_tabs ?? []) as Array<{
+          tab_id?: string;
+          tab_name?: string;
+          tab_type?: string;
+          tab_content?: { doc?: string };
+        }>;
+        const list = chatTabs.get(chatId) ?? [];
+        for (const t of incoming) {
+          const existing = list.find((item) => item.tab_id === t.tab_id);
+          if (existing) {
+            if (t.tab_name) existing.tab_name = t.tab_name;
+            if (t.tab_content?.doc) existing.doc = t.tab_content.doc;
+          }
+        }
+        return {
+          code: 0,
+          data: {
+            chat_tabs: list.map((t) => ({
+              tab_id: t.tab_id,
+              tab_name: t.tab_name,
+              tab_type: t.tab_type,
+              tab_content: { doc: t.doc },
+            })),
+          },
+        };
+      }
+
       throw new Error(`Unexpected Feishu request in test harness: ${req.method} ${req.url}`);
     },
   } as unknown as FeishuSdkClient;
@@ -421,6 +515,8 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     postedCommentReplies,
     solvedCommentIds,
     uploadedMedia,
+    chatTabs,
+    pinnedMessageIds,
     seedDocComments(fileToken, comments) {
       commentsByDoc.set(
         fileToken,
@@ -630,13 +726,18 @@ export async function resolveGateViaDmCard(params: {
 }
 
 export async function writeChangeFilesInWorktree(params: {
-  specWorktreePath: string;
+  worktreePath?: string;
+  specWorktreePath?: string;
   slug: string;
   proposalMd: string;
   tasksMd?: string;
   deltaSpecs?: Readonly<Record<string, string>>;
 }): Promise<string> {
-  const changeDir = path.join(params.specWorktreePath, 'changes', params.slug);
+  const root = params.worktreePath ?? params.specWorktreePath;
+  if (!root) {
+    throw new Error('writeChangeFilesInWorktree requires worktreePath');
+  }
+  const changeDir = path.join(root, 'spec', 'changes', params.slug);
   await fs.mkdir(changeDir, { recursive: true });
   await fs.writeFile(path.join(changeDir, 'proposal.md'), params.proposalMd, 'utf8');
   if (params.tasksMd !== undefined) {

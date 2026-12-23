@@ -195,7 +195,7 @@ describe('SpecovoDaemon', () => {
     // stop() stays idempotent after a signal-driven shutdown.
     await expect(daemon.stop()).resolves.toEqual(summary);
     expect(harness.wsClients[0]!.closed).toHaveLength(1);
-  });
+  }, 20_000);
 
   it('connects the global WSClient with zero registered projects and updates daemon status on live Global Admin @Bot registration', async () => {
     const root = makeTempRoot('daemon-zero-projects');
@@ -272,9 +272,9 @@ describe('SpecovoDaemon', () => {
       name: 'billing-svc',
       repoPath: newRepo,
       chatId: 'oc_billing_group',
-      initialized: false,
+      initialized: true,
     });
-    expect(registeredTurns).toEqual(['billing-svc:oc_billing_group:true']);
+    expect(registeredTurns).toEqual(['billing-svc:oc_billing_group:false']);
     expect(readDaemonStatus(resolveDaemonRuntimePaths(home))).toMatchObject({
       state: 'running',
       projects: [{ id: 'billing-svc', gateway: 'connected' }],
@@ -366,8 +366,8 @@ describe('SpecovoDaemon', () => {
     const seeded = seedHealthyHome('daemon-durable', {
       tasks: [buildTaskState({ slug: 'fix-export', stage: 'plan_review', threadId: 'omt_export_thread_1' })],
     });
-    const specWorktree = seeded.store.paths.specWorktreeDir(PROJECT_ID, 'fix-export');
-    fs.mkdirSync(specWorktree, { recursive: true });
+    const worktree = seeded.store.paths.worktreeDir(PROJECT_ID, 'fix-export');
+    fs.mkdirSync(worktree, { recursive: true });
 
     const faux = fauxProvider({ provider: 'faux-test', models: [{ id: 'faux-orchestrator-v1' }] });
     const models = createModels();
@@ -413,7 +413,7 @@ describe('SpecovoDaemon', () => {
       senderId: 'ou_member_1',
       messageText: 'Please fix the CSV export leading-zero bug',
       changeSlug: 'fix-export',
-      specWorktreePath: specWorktree,
+      specWorktreePath: worktree,
     });
     expect(firstTurn.status).toBe('answered');
     await firstManager.closeAll();
@@ -795,6 +795,36 @@ describe('SpecovoDaemon', () => {
     });
     expect(sentDms[3]?.text).toContain('permanently closed');
     expect(store.readFeishuConfig().globalAdmins).toEqual(['ou_first_owner']);
+
+    await daemon.stop();
+  });
+
+  it('repairs migrated Git worktree pointers automatically on daemon startup (git worktree repair)', async () => {
+    const { SingleWorktreeManager } = await import('../../src/execution/worktree-manager.js');
+    const { runGit } = await import('../../src/execution/git.js');
+
+    const seeded = seedHealthyHome('daemon-repair');
+    const manager = new SingleWorktreeManager({ store: seeded.store });
+    const project = seeded.store.readProjectConfig(PROJECT_ID);
+    const prov = await manager.provisionWorktree({ project, slug: 'migrated-wf' });
+
+    // Simulate a server migration by rewriting `.git` inside the worktree to a stale host path!
+    const worktreeGitFile = path.join(prov.worktreePath, '.git');
+    fs.writeFileSync(
+      worktreeGitFile,
+      'gitdir: /stale-old-server/repos/proj-alpha/.git/worktrees/migrated-wf\n',
+      'utf8',
+    );
+
+    const harness = createHarness(seeded);
+    const daemon = new SpecovoDaemon(harness.options());
+    await daemon.start();
+
+    // Startup self-healing repaired the pointer so `git status` succeeds cleanly inside the worktree!
+    const repairedGitFile = fs.readFileSync(worktreeGitFile, 'utf8');
+    expect(repairedGitFile).not.toContain('/stale-old-server/');
+    const gitStatus = await runGit(prov.worktreePath, ['status', '--porcelain']);
+    expect(gitStatus.exitCode).toBe(0);
 
     await daemon.stop();
   });

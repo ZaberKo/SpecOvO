@@ -83,7 +83,6 @@ export function formatStatusReport(report: StatusReport): string {
       continue;
     }
     lines.push(`Project ${s(project.id)}`);
-    lines.push(`  initialized: ${project.initialized ? 'yes' : 'no (awaiting Maintainer onboarding mention)'}`);
     lines.push(`  repo: ${s(project.repoPath ?? '?')} (chatId=${s(project.chatId ?? '?')})`);
     if (project.overrideConfigError) {
       lines.push(`  config.jsonc: INVALID — ${s(project.overrideConfigError)}`);
@@ -99,11 +98,8 @@ export function formatStatusReport(report: StatusReport): string {
       lines.push(
         `      coder=${s(task.coder ?? '?')}${task.coderSource ? ` (${task.coderSource})` : ''}, reviewer=${s(task.reviewer ?? '?')}${task.reviewerSource ? ` (${task.reviewerSource})` : ''}`,
       );
-      if (task.specWorktree) {
-        lines.push(`      spec worktree: ${s(task.specWorktree.path)}${task.specWorktree.exists ? '' : ' (missing)'}`);
-      }
-      if (task.codeWorktree) {
-        lines.push(`      code worktree: ${s(task.codeWorktree.path)}${task.codeWorktree.exists ? '' : ' (missing)'}`);
+      if (task.worktree) {
+        lines.push(`      worktree: ${s(task.worktree.path)}${task.worktree.exists ? '' : ' (missing)'}`);
       }
     }
     for (const invalid of project.invalidTasks) {

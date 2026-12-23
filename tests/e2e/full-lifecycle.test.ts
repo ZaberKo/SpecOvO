@@ -1,9 +1,7 @@
-import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { createModels } from '@earendil-works/pi-ai/models';
 import {
@@ -11,2061 +9,994 @@ import {
   fauxProvider,
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux';
-import type { ModelRef } from '@earendil-works/pi-durable';
 import { describe, expect, it } from 'vitest';
-import type {
-  LegacySpecBootstrapSkillHook,
-  SandboxedBashExecutor,
-  SandboxedBashRequest,
-} from '../../src/agents/index.js';
 import {
   SpecovoDaemon,
-  collectStatus,
-  runDoctor,
-  runSpecovoCli,
   type DaemonLogger,
   type SignalTarget,
-} from '../../src/cli/index.js';
-import {
-  getRefSha,
-  hasAnyCommits,
-  isGitRepository,
-  runGit,
-} from '../../src/execution/index.js';
+} from '../../src/cli/daemon.js';
+import { SingleWorktreeManager, runGit } from '../../src/execution/index.js';
 import {
   APPROVAL_CARD_ACTIONS,
-  PROGRESS_CARD_ACTIONS,
+  DASHBOARD_CARD_ACTIONS,
+  STREAMING_CARD_ACTIONS,
+  StreamingReplyFoldRegistry,
 } from '../../src/feishu/cards/index.js';
-import type { FeishuWsClientLike, MultiProjectFeishuGateway } from '../../src/feishu/gateway/index.js';
-import {
-  DocxBlockType,
-  type CardKitV2Card,
-  type FeishuCardActionResponse,
-  type FeishuCardActionTriggerEvent,
-  type FeishuIncomingMessageEvent,
-  type FeishuSdkClient,
+import type {
+  FeishuWsClientLike,
+  GlobalFeishuGateway,
+} from '../../src/feishu/gateway/index.js';
+import type {
+  CardKitV2Card,
+  DocxBlockNode,
+  FeishuCardActionResponse,
+  FeishuSdkClient,
 } from '../../src/feishu/types.js';
-import { SpecovoStore } from '../../src/storage/index.js';
 import {
-  INITIALIZATION_TASK_SLUG,
-  type SpecovoWorkflowRuntime,
-} from '../../src/workflow/index.js';
-import { FakeHostProbe, MemoryStream } from '../cli/helpers.js';
-import {
-  createFakeFeishuEnvironment,
-  writeChangeFilesInWorktree,
-  type FakeFeishuEnvironment,
-} from '../workflow/helpers.js';
+  SpecovoStore,
+  createDefaultGlobalConfig,
+} from '../../src/storage/index.js';
+import type { SpecovoWorkflowRuntime } from '../../src/workflow/index.js';
 
-const execFileAsync = promisify(execFile);
+const TINY_PNG_BYTES = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+  'hex',
+);
 
-class SilentDaemonLogger implements DaemonLogger {
-  public readonly entries: string[] = [];
-  public info(message: string): void {
-    this.entries.push(`INFO ${message}`);
-  }
-  public warn(message: string): void {
-    this.entries.push(`WARN ${message}`);
-  }
-  public error(message: string): void {
-    this.entries.push(`ERROR ${message}`);
-  }
-}
-
-interface ChatRosterConfig {
+interface E2EChatState {
   ownerId: string;
   managers: string[];
   members: Array<{ member_id: string; name: string }>;
 }
 
-interface GlobalBotHarness {
-  readonly botOpenId: string;
-  readonly feishu: FakeFeishuEnvironment;
-  readonly wsClient: FeishuWsClientLike & { started: number; closed: number };
-  readonly rostersByChatId: Map<string, ChatRosterConfig>;
-}
+function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
+  let cardSeq = 0;
+  let msgSeq = 0;
+  let folderSeq = 0;
+  let docSeq = 0;
+  let tabSeq = 0;
+  let mediaSeq = 0;
 
-function createGlobalBotHarness(params: {
-  botOpenId: string;
-  rosters: Record<string, ChatRosterConfig>;
-}): GlobalBotHarness {
-  const feishu = createFakeFeishuEnvironment();
-  const baseRequest = feishu.client.request.bind(feishu.client);
-  const rostersByChatId = new Map<string, ChatRosterConfig>(Object.entries(params.rosters));
+  const chats = new Map<string, E2EChatState>(Object.entries(chatsInit));
+  const cards = new Map<string, CardKitV2Card>();
+  const dmsSent: Array<{ receiveId: string; msgType: string; text?: string; cardId?: string; messageId: string }> = [];
+  const groupMessages: Array<{ chatId: string; msgType: string; cardId?: string; messageId: string }> = [];
+  const threadReplies: Array<{ replyToMessageId: string; msgType: string; text?: string; cardId?: string; messageId: string }> = [];
+  const folders = new Map<string, { name: string; parentToken: string }>();
+  const movedFolders: Array<{ fileToken: string; targetFolderToken: string }> = [];
+  const docs = new Map<string, { title: string; folderToken?: string; blocks: DocxBlockNode[] }>();
+  const chatTabs = new Map<string, Array<{ tab_id: string; tab_name: string; tab_type: string; doc?: string }>>();
+  const pinnedMessageIds: string[] = [];
+  const uploadedMedia: Array<{ fileToken: string; fileName: string; size: number }> = [];
 
-  const harness: GlobalBotHarness = {
-    botOpenId: params.botOpenId,
-    feishu,
-    rostersByChatId,
-    wsClient: {
-      started: 0,
-      closed: 0,
-      async start() {
-        this.started += 1;
-      },
-      close() {
-        this.closed += 1;
-      },
+  const wsClient: FeishuWsClientLike & { started: boolean; closed: boolean } = {
+    started: false,
+    closed: false,
+    async start() {
+      this.started = true;
+    },
+    close() {
+      this.closed = true;
     },
   };
 
-  const clientRecord = feishu.client as unknown as Record<string, unknown>;
-  clientRecord.request = async (req: {
-    method: string;
-    url: string;
-    params?: Record<string, unknown>;
-    data?: Record<string, unknown>;
-  }) => {
-    if (req.url === '/open-apis/bot/v3/info') {
-      return { code: 0, bot: { open_id: harness.botOpenId } };
-    }
-    return baseRequest(req);
-  };
-
-  const existingIm = feishu.client.im as unknown as {
-    message: FeishuSdkClient['im']['message'];
-    chat?: unknown;
-    chatMembers?: unknown;
-  };
-  existingIm.chat = {
-    get: async (req?: { path?: { chat_id?: string } }) => {
-      const chatId = req?.path?.chat_id ?? '';
-      const roster = rostersByChatId.get(chatId);
-      if (!roster) {
-        throw new Error(`Unknown test chat_id "${chatId}"`);
-      }
-      return {
-        code: 0,
-        data: {
-          owner_id: roster.ownerId,
-          user_manager_id_list: [...roster.managers],
-        },
-      };
-    },
-  };
-  existingIm.chatMembers = {
-    get: async (req?: { path?: { chat_id?: string } }) => {
-      const chatId = req?.path?.chat_id ?? '';
-      const roster = rostersByChatId.get(chatId);
-      if (!roster) {
-        throw new Error(`Unknown test chat_id "${chatId}"`);
-      }
-      return {
-        code: 0,
-        data: {
-          items: [...roster.members],
-          has_more: false,
-        },
-      };
-    },
-  };
-
-  return harness;
-}
-
-async function waitForCondition(
-  predicate: () => Promise<boolean> | boolean,
-  timeoutMs = 3_000,
-  intervalMs = 20,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) {
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
-  }
-  throw new Error(`Condition not satisfied within ${timeoutMs}ms`);
-}
-
-let cardActionEventSeq = 0;
-
-async function invokeGatewayCardAction(
-  gateway: MultiProjectFeishuGateway,
-  projectId: string,
-  event: FeishuCardActionTriggerEvent,
-): Promise<FeishuCardActionResponse | undefined> {
-  const conn = gateway.getConnection(projectId);
-  if (!conn) {
-    throw new Error(`Missing active gateway connection for "${projectId}"`);
-  }
-  const result = await conn.eventDispatcher.invoke(
-    {
-      schema: '2.0',
-      header: {
-        event_id: `evt_card_${++cardActionEventSeq}`,
-        event_type: 'card.action.trigger',
-      },
-      event,
-    },
-    { needCheck: false },
-  );
-  return result as FeishuCardActionResponse | undefined;
-}
-
-function extractApprovalSessionIdFromCard(card: CardKitV2Card | undefined): string {
-  const match = /"approvalSessionId"\s*:\s*"([^"]+)"/.exec(JSON.stringify(card ?? {}));
-  if (!match?.[1]) {
-    throw new Error('Could not locate approvalSessionId in rendered CardKit 2.0 DM card');
-  }
-  return match[1];
-}
-
-function buildGroupMentionEvent(params: {
-  eventId: string;
-  messageId: string;
-  chatId: string;
-  senderId: string;
-  botOpenId: string;
-  text: string;
-  threadId?: string;
-  rootId?: string;
-}): FeishuIncomingMessageEvent {
-  return {
-    event_id: params.eventId,
-    sender: {
-      sender_type: 'user',
-      sender_id: { open_id: params.senderId },
-    },
-    message: {
-      message_id: params.messageId,
-      chat_id: params.chatId,
-      chat_type: 'group',
-      message_type: 'text',
-      create_time: String(Date.now()),
-      ...(params.threadId ? { thread_id: params.threadId } : {}),
-      ...(params.rootId ? { root_id: params.rootId, parent_id: params.rootId } : {}),
-      content: JSON.stringify({ text: `@_user_1 ${params.text}` }),
-      mentions: [
-        {
-          key: '@_user_1',
-          id: { open_id: params.botOpenId },
-          name: 'SpecOvO',
-        },
-      ],
-    },
-  };
-}
-
-function buildGroupPlainEvent(params: {
-  eventId: string;
-  messageId: string;
-  chatId: string;
-  senderId: string;
-  text: string;
-  threadId?: string;
-  rootId?: string;
-}): FeishuIncomingMessageEvent {
-  return {
-    event_id: params.eventId,
-    sender: {
-      sender_type: 'user',
-      sender_id: { open_id: params.senderId },
-    },
-    message: {
-      message_id: params.messageId,
-      chat_id: params.chatId,
-      chat_type: 'group',
-      message_type: 'text',
-      create_time: String(Date.now()),
-      ...(params.threadId ? { thread_id: params.threadId } : {}),
-      ...(params.rootId ? { root_id: params.rootId, parent_id: params.rootId } : {}),
-      content: JSON.stringify({ text: params.text }),
-    },
-  };
-}
-
-describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycle Suite', () => {
-  it(
-    'exercises single global Bot multi-group routing, Global Admin @Bot unbound-group registration, pre-init Member block, empty & legacy Maintainer onboarding, Gate-1 inline comment Round-2 folding + yellow checker lock, Coder+Reviewer rework + mid-flight Q&A + Bot-steered Spec revision, concurrent Spec-first merge reconciliation, local symmetric overrides + task overrides + paired revert, and .env-backed CLI/daemon restart recovery',
-    async () => {
-      const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-e2e-full-'));
-      const specovoHome = path.join(tempRoot, 'specovo-home');
-      const flagsRepoPath = path.join(tempRoot, 'repos', 'greenfield-flags');
-      const exportRepoPath = path.join(tempRoot, 'repos', 'legacy-export');
-      const billingRepoPath = path.join(tempRoot, 'repos', 'billing-svc');
-
-      // Project 1: Empty Target Code Repo on non-main branch `develop`.
-      await fs.mkdir(flagsRepoPath, { recursive: true });
-      await runGit(flagsRepoPath, ['init', '--initial-branch=develop']);
-
-      // Project 2: Pre-existing legacy Target Code Repo on non-main branch `release`.
-      await fs.mkdir(path.join(exportRepoPath, 'src'), { recursive: true });
-      await runGit(exportRepoPath, ['init', '--initial-branch=release']);
-      await fs.writeFile(
-        path.join(exportRepoPath, 'src', 'export.ts'),
-        [
-          'export function exportCsv(rows: string[][]): string {',
-          '  return rows.map((r) => r.join(",")).join("\\n");',
-          '}',
-          '',
-        ].join('\n'),
-        'utf8',
-      );
-      await runGit(exportRepoPath, ['add', '.']);
-      await runGit(exportRepoPath, ['commit', '-m', 'Initial legacy export service on release']);
-      const initialExportTrackedFiles = (await runGit(exportRepoPath, ['ls-files'])).stdout;
-
-      // Project 3: Unbound repository that will be registered directly from Feishu chat by `ou_global_admin`!
-      await fs.mkdir(billingRepoPath, { recursive: true });
-      await runGit(billingRepoPath, ['init', '--initial-branch=main']);
-
-      // Note: secrets are NOT in `env` — they live exclusively in `0600` `~/.specovo/.env`!
-      const env: NodeJS.ProcessEnv = {
-        PATH: process.env.PATH,
-        HOME: tempRoot,
-        SPECOVO_HOME: specovoHome,
-      };
-
-      const GLOBAL_BOT_OPEN_ID = 'ou_global_bot';
-      const store = new SpecovoStore({ homeDir: specovoHome, env });
-      store.initializeSync(
-        {
-          workflow: {
-            orchestrator: {
-              provider: 'faux-orch',
-              model: 'faux-orch-v1',
-              apiKeyEnvVar: 'FAUX_ORCH_API_KEY',
-              baseUrl: 'https://faux-orch.local/v1',
-            },
-            subagent: {
-              thinkingLevel: 'low',
-            },
-          },
-          development: {
-            coder: {
-              harness: 'claude',
-              model: 'claude-sonnet-4-6',
-              permission: 'auto',
-              args: [],
-            },
-            reviewer: {
-              harness: 'codex',
-              model: 'gpt-5-codex',
-            },
-          },
-        },
-        {
-          appId: 'cli_global_specovo_bot',
-          appSecretEnvVar: 'FEISHU_APP_SECRET',
-          botOpenId: GLOBAL_BOT_OPEN_ID,
-          domain: 'feishu',
-          reposDir: path.join(tempRoot, 'repos'),
-          globalAdmins: ['ou_global_admin'],
-        },
-      );
-      store.upsertDotEnv({
-        FEISHU_APP_SECRET: 'global-feishu-bot-secret-in-dotenv-only',
-        FAUX_ORCH_API_KEY: 'faux-orch-key-in-dotenv-only',
-      });
-
-      // Both pre-registered projects start uninitialized (`initialized: false`) with decoupled `project.jsonc`.
-      store.writeProjectConfig({
-        name: 'greenfield-flags',
-        repoPath: flagsRepoPath,
-        chatId: 'oc_flags_group',
-        maintainers: [],
-        members: [],
-        initialized: false,
-      });
-
-      store.writeProjectConfig({
-        name: 'legacy-export',
-        repoPath: exportRepoPath,
-        chatId: 'oc_export_group',
-        maintainers: [],
-        members: [],
-        initialized: false,
-      });
-
-      const globalBot = createGlobalBotHarness({
-        botOpenId: GLOBAL_BOT_OPEN_ID,
-        rosters: {
-          oc_flags_group: {
-            ownerId: 'ou_flags_owner',
-            managers: [],
-            members: [
-              { member_id: 'ou_flags_owner', name: 'Flags Owner' },
-              { member_id: 'ou_flags_member', name: 'Flags Member' },
-              { member_id: GLOBAL_BOT_OPEN_ID, name: 'SpecOvO' },
-            ],
-          },
-          oc_export_group: {
-            ownerId: 'ou_maint_a',
-            managers: ['ou_maint_b'],
-            members: [
-              { member_id: 'ou_maint_a', name: 'Maintainer Alice' },
-              { member_id: 'ou_maint_b', name: 'Maintainer Bob' },
-              { member_id: 'ou_member_1', name: 'Dev One' },
-              { member_id: 'ou_member_2', name: 'Dev Two' },
-              { member_id: GLOBAL_BOT_OPEN_ID, name: 'SpecOvO' },
-            ],
-          },
-          oc_billing_group: {
-            ownerId: 'ou_global_admin',
-            managers: [],
-            members: [
-              { member_id: 'ou_global_admin', name: 'Global Admin' },
-              { member_id: 'ou_member_1', name: 'Dev One' },
-              { member_id: GLOBAL_BOT_OPEN_ID, name: 'SpecOvO' },
-            ],
-          },
-        },
-      });
-
-      const fauxOrch = fauxProvider({
-        provider: 'faux-orch',
-        models: [{ id: 'faux-orch-v1' }],
-      });
-      const fauxAuditor = fauxProvider({
-        provider: 'faux-auditor',
-        models: [{ id: 'faux-auditor-v1' }],
-      });
-      const models = createModels();
-      models.setProvider(fauxOrch.provider);
-      models.setProvider(fauxAuditor.provider);
-      const auditorModel: ModelRef = {
-        provider: 'faux-auditor',
-        modelId: 'faux-auditor-v1',
-      };
-      fauxAuditor.setResponses(
-        Array.from({ length: 128 }, () =>
-          fauxAssistantMessage('Independent fresh-context pre-review complete.'),
-        ),
-      );
-
-      const legacyProbedPaths: string[] = [];
-      let legacyInterviewStep = 0;
-      const legacyBootstrapSkill: LegacySpecBootstrapSkillHook = {
-        async probeRepository(repoPath) {
-          legacyProbedPaths.push(repoPath);
+  const client = {
+    im: {
+      chat: {
+        get: async (payload: { path: { chat_id: string } }) => {
+          const chat = chats.get(payload.path.chat_id);
           return {
-            modules: ['src/export.ts'],
-            detectedStack: ['TypeScript', 'ESM'],
-            entrypoints: ['src/export.ts'],
+            code: 0,
+            data: {
+              owner_id: chat?.ownerId ?? '',
+              user_manager_id_list: [...(chat?.managers ?? [])],
+            },
           };
         },
-        async handleInterviewTurn(input) {
-          legacyInterviewStep += 1;
-          if (legacyInterviewStep === 1) {
-            expect(input.probeSummary.modules).toEqual(['src/export.ts']);
-            return {
-              replyText:
-                'Probed existing module `src/export.ts`.\n\n❓ **CSV Encoding Baseline**: Must all exported CSV payloads remain strict UTF-8?',
-              converged: false,
-              updatedGrillMarkdown: '# Legacy Export Grill\n- Probed `src/export.ts`.\n',
-            };
-          }
+      },
+      chatMembers: {
+        get: async (payload: { path: { chat_id: string } }) => {
+          const chat = chats.get(payload.path.chat_id);
           return {
-            replyText: 'Confirmed UTF-8 CSV baseline; initial Spec draft is converged.',
-            converged: true,
-            updatedGrillMarkdown:
-              '# Legacy Export Grill\n- Settled: All CSV payloads are strict UTF-8.\n',
+            code: 0,
+            data: {
+              items: chat?.members ?? [],
+              has_more: false,
+            },
           };
         },
-      };
-
-      const recordedBashRequests: SandboxedBashRequest[] = [];
-      const coderRoundBySlug = new Map<string, number>();
-      const reviewerRoundBySlug = new Map<string, number>();
-      let holdFirstRunOfTaskA = true;
-      let taskAFirstCoderStartedResolve!: () => void;
-      const taskAFirstCoderStarted = new Promise<void>((resolve) => {
-        taskAFirstCoderStartedResolve = resolve;
-      });
-      let releaseTaskAFirstCoderResolve!: () => void;
-      const releaseTaskAFirstCoder = new Promise<void>((resolve) => {
-        releaseTaskAFirstCoderResolve = resolve;
-      });
-      let holdRestartTask = false;
-      let restartTaskCoderStartedResolve!: () => void;
-      const restartTaskCoderStarted = new Promise<void>((resolve) => {
-        restartTaskCoderStartedResolve = resolve;
-      });
-
-      let reconciliationCoderRan = false;
-      let reconciliationReviewerRan = false;
-
-      const bashExecutor: SandboxedBashExecutor = async (req) => {
-        recordedBashRequests.push(req);
-        const slug = req.changeSlug ?? 'unknown';
-        const isReviewer = req.command.includes(
-          'Perform an independent, fresh-context Gate-2 verification',
-        );
-        const isCoder = req.command.includes('Execute spec-apply for approved change');
-
-        if (isCoder && req.codeWorktreePath && req.specWorktreePath) {
-          if (slug === 'task-a-bom' && holdFirstRunOfTaskA) {
-            holdFirstRunOfTaskA = false;
-            taskAFirstCoderStartedResolve();
-            await releaseTaskAFirstCoder;
-          }
-
-          if (slug === 'add-rollout-rule' && holdRestartTask) {
-            restartTaskCoderStartedResolve();
-            return new Promise((resolve) => {
-              const onAbort = () =>
-                resolve({ exitCode: 130, stdout: '', stderr: 'cancelled', cancelled: true });
-              if (req.signal?.aborted) {
-                onAbort();
-                return;
-              }
-              req.signal?.addEventListener('abort', onAbort, { once: true });
+      },
+      message: {
+        create: async (payload: {
+          params?: { receive_id_type?: string };
+          data: { receive_id: string; msg_type: string; content: string };
+        }) => {
+          const messageId = `om_msg_${++msgSeq}`;
+          const parsed = JSON.parse(payload.data.content) as {
+            text?: string;
+            data?: { card_id?: string };
+          };
+          if (payload.params?.receive_id_type === 'open_id') {
+            dmsSent.push({
+              receiveId: payload.data.receive_id,
+              msgType: payload.data.msg_type,
+              ...(parsed.text !== undefined ? { text: parsed.text } : {}),
+              ...(parsed.data?.card_id ? { cardId: parsed.data.card_id } : {}),
+              messageId,
+            });
+          } else {
+            groupMessages.push({
+              chatId: payload.data.receive_id,
+              msgType: payload.data.msg_type,
+              ...(parsed.data?.card_id ? { cardId: parsed.data.card_id } : {}),
+              messageId,
             });
           }
-
-          if (req.command.includes('Post-advance Spec-first merge reconciliation')) {
-            reconciliationCoderRan = true;
-            const syncedOverview = await fs.readFile(
-              path.join(req.specWorktreePath, 'OVERVIEW.md'),
-              'utf8',
-            );
-            expect(syncedOverview).toContain('audit/log.md');
-            const syncedCsvSpec = await fs.readFile(
-              path.join(req.specWorktreePath, 'specs', 'export', 'csv.md'),
-              'utf8',
-            );
-            expect(syncedCsvSpec).toContain('10,000 rows');
-
-            await fs.writeFile(
-              path.join(req.codeWorktreePath, 'src', 'export.ts'),
-              [
-                'export const UTF8_BOM = "\\uFEFF";',
-                'export const MAX_BATCH_ROWS = 10_000;',
-                'export function exportCsv(rows: string[][]): string {',
-                '  if (rows.length > MAX_BATCH_ROWS) throw new RangeError("Batch limit exceeded");',
-                '  const body = rows.map((r) => r.map((c) => `"${c}"`).join(",")).join("\\r\\n");',
-                '  return `${UTF8_BOM}${body}`;',
-                '}',
-                '',
-              ].join('\n'),
-              'utf8',
-            );
-            return { exitCode: 0, stdout: 'Reconciled Task A + Task B cleanly.\n', stderr: '' };
+          return { code: 0, data: { message_id: messageId } };
+        },
+        reply: async (payload: {
+          path: { message_id: string };
+          data: { msg_type: string; reply_in_thread?: boolean; content: string };
+        }) => {
+          const messageId = `om_rep_${++msgSeq}`;
+          const parsed = JSON.parse(payload.data.content) as {
+            text?: string;
+            data?: { card_id?: string };
+          };
+          threadReplies.push({
+            replyToMessageId: payload.path.message_id,
+            msgType: payload.data.msg_type,
+            ...(parsed.text !== undefined ? { text: parsed.text } : {}),
+            ...(parsed.data?.card_id ? { cardId: parsed.data.card_id } : {}),
+            messageId,
+          });
+          return {
+            code: 0,
+            data: {
+              message_id: messageId,
+              thread_id: `omt_for_${payload.path.message_id}`,
+            },
+          };
+        },
+      },
+    },
+    cardkit: {
+      v1: {
+        card: {
+          create: async (payload: { data: { data: string } }) => {
+            const cardId = `card_${++cardSeq}`;
+            cards.set(cardId, JSON.parse(payload.data.data) as CardKitV2Card);
+            return { code: 0, data: { card_id: cardId } };
+          },
+          update: async (payload: { path: { card_id: string }; data: { card: { data: string } } }) => {
+            cards.set(payload.path.card_id, JSON.parse(payload.data.card.data) as CardKitV2Card);
+            return { code: 0, data: {} };
+          },
+          settings: async () => ({ code: 0, data: {} }),
+        },
+        cardElement: {
+          content: async () => ({ code: 0, data: {} }),
+          update: async () => ({ code: 0, data: {} }),
+        },
+      },
+    },
+    drive: {
+      file: {
+        createFolder: async (payload: { data: { name: string; folder_token: string } }) => {
+          const token = `fld_${++folderSeq}`;
+          folders.set(token, { name: payload.data.name, parentToken: payload.data.folder_token });
+          return { code: 0, data: { token } };
+        },
+        move: async (payload: { path: { file_token: string }; data: { folder_token: string } }) => {
+          movedFolders.push({
+            fileToken: payload.path.file_token,
+            targetFolderToken: payload.data.folder_token,
+          });
+          return { code: 0, data: { task_id: 'moved' } };
+        },
+      },
+      fileComment: {
+        patch: async () => ({ code: 0, data: {} }),
+        create: async () => ({ code: 0, data: { reply_list: { replies: [] } } }),
+      },
+      media: {
+        uploadAll: async (payload: { data: { file_name: string; size: number } }) => {
+          const fileToken = `img_${++mediaSeq}`;
+          uploadedMedia.push({
+            fileToken,
+            fileName: payload.data.file_name,
+            size: payload.data.size,
+          });
+          return { file_token: fileToken };
+        },
+      },
+    },
+    docx: {
+      document: {
+        create: async (payload: { data: { title: string; folder_token?: string } }) => {
+          const docId = `doc_${++docSeq}`;
+          docs.set(docId, {
+            title: payload.data.title,
+            ...(payload.data.folder_token ? { folderToken: payload.data.folder_token } : {}),
+            blocks: [],
+          });
+          return { code: 0, data: { document: { document_id: docId, title: payload.data.title } } };
+        },
+      },
+      documentBlock: {
+        get: async (payload: { path: { document_id: string } }) => {
+          const doc = docs.get(payload.path.document_id);
+          const children = (doc?.blocks ?? [])
+            .filter((b) => b.parent_id === payload.path.document_id)
+            .map((b) => b.block_id);
+          return { code: 0, data: { block: { children } } };
+        },
+        patch: async () => ({ code: 0, data: {} }),
+      },
+      documentBlockChildren: {
+        batchDelete: async (payload: { path: { document_id: string } }) => {
+          const doc = docs.get(payload.path.document_id);
+          if (doc) doc.blocks = [];
+          return { code: 0, data: {} };
+        },
+      },
+      documentBlockDescendant: {
+        create: async (payload: {
+          path: { document_id: string };
+          data: { descendants: DocxBlockNode[] };
+        }) => {
+          const doc = docs.get(payload.path.document_id);
+          if (doc) doc.blocks = payload.data.descendants;
+          return {
+            code: 0,
+            data: {
+              children: payload.data.descendants,
+              block_id_relations: payload.data.descendants.map((b) => ({
+                temporary_block_id: b.block_id,
+                block_id: b.block_id,
+              })),
+            },
+          };
+        },
+      },
+    },
+    request: async (req: { method: string; url: string; data?: Record<string, unknown> }) => {
+      if (req.url === '/open-apis/bot/v3/info') {
+        return { code: 0, bot: { open_id: 'ou_global_bot', app_name: 'SpecOvO' } };
+      }
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/pins') {
+        const msgId = String(req.data?.message_id ?? '');
+        if (msgId) pinnedMessageIds.push(msgId);
+        return { code: 0, data: {} };
+      }
+      const listTabs = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/chat_tabs\/list_tabs$/.exec(req.url);
+      if (req.method === 'GET' && listTabs?.[1]) {
+        const list = chatTabs.get(decodeURIComponent(listTabs[1])) ?? [];
+        return {
+          code: 0,
+          data: {
+            chat_tabs: list.map((t) => ({
+              tab_id: t.tab_id,
+              tab_name: t.tab_name,
+              tab_type: t.tab_type,
+              tab_content: { doc: t.doc },
+            })),
+          },
+        };
+      }
+      const createTabs = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/chat_tabs$/.exec(req.url);
+      if (req.method === 'POST' && createTabs?.[1]) {
+        const chatId = decodeURIComponent(createTabs[1]);
+        const incoming = (req.data?.chat_tabs ?? []) as Array<{
+          tab_name?: string;
+          tab_type?: string;
+          tab_content?: { doc?: string };
+        }>;
+        const list = chatTabs.get(chatId) ?? [];
+        const created = incoming.map((t) => {
+          const entry = {
+            tab_id: `tab_${++tabSeq}`,
+            tab_name: t.tab_name ?? 'Project Board',
+            tab_type: t.tab_type ?? 'doc',
+            ...(t.tab_content?.doc ? { doc: t.tab_content.doc } : {}),
+          };
+          list.push(entry);
+          return entry;
+        });
+        chatTabs.set(chatId, list);
+        return {
+          code: 0,
+          data: {
+            chat_tabs: created.map((t) => ({
+              tab_id: t.tab_id,
+              tab_name: t.tab_name,
+              tab_type: t.tab_type,
+              tab_content: { doc: t.doc },
+            })),
+          },
+        };
+      }
+      const updateTabs = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/chat_tabs\/update_tabs$/.exec(req.url);
+      if (req.method === 'POST' && updateTabs?.[1]) {
+        const chatId = decodeURIComponent(updateTabs[1]);
+        const incoming = (req.data?.chat_tabs ?? []) as Array<{
+          tab_id?: string;
+          tab_name?: string;
+          tab_content?: { doc?: string };
+        }>;
+        const list = chatTabs.get(chatId) ?? [];
+        for (const t of incoming) {
+          const found = list.find((item) => item.tab_id === t.tab_id);
+          if (found) {
+            if (t.tab_name) found.tab_name = t.tab_name;
+            if (t.tab_content?.doc) found.doc = t.tab_content.doc;
           }
-
-          const round = (coderRoundBySlug.get(slug) ?? 0) + 1;
-          coderRoundBySlug.set(slug, round);
-          const exportTs = path.join(req.codeWorktreePath, 'src', 'export.ts');
-
-          if (slug === 'task-a-bom') {
-            const isMustFixRework = (reviewerRoundBySlug.get('task-a-bom') ?? 0) >= 1;
-            const code = !isMustFixRework
-              ? [
-                  'export const UTF8_BOM = "\\uFEFF";',
-                  'export function exportCsv(rows: string[][]): string {',
-                  '  return `${UTF8_BOM}${rows.map((r) => r.join(",")).join("\\r\\n")}`;',
-                  '}',
-                  '',
-                ].join('\n')
-              : [
-                  'export const UTF8_BOM = "\\uFEFF";',
-                  'export const MAX_BATCH_ROWS = 10_000;',
-                  'export function exportCsv(rows: string[][]): string {',
-                  '  if (rows.length > MAX_BATCH_ROWS) throw new RangeError("Batch limit exceeded");',
-                  '  return `${UTF8_BOM}${rows.map((r) => r.join(",")).join("\\r\\n")}`;',
-                  '}',
-                  '',
-                ].join('\n');
-            await fs.writeFile(exportTs, code, 'utf8');
-          } else if (slug === 'task-b-quoting') {
-            await fs.writeFile(
-              exportTs,
-              [
-                'export function exportCsv(rows: string[][]): string {',
-                '  return rows.map((r) => r.map((c) => `"${c}"`).join(",")).join("\\r\\n");',
-                '}',
-                '',
-              ].join('\n'),
-              'utf8',
-            );
-          } else {
-            const outFile = path.join(req.codeWorktreePath, 'src', `${slug}.ts`);
-            await fs.mkdir(path.dirname(outFile), { recursive: true });
-            await fs.writeFile(outFile, `export const ready = ${round};\n`, 'utf8');
-          }
-
-          await runGit(req.codeWorktreePath, ['add', '-A']);
-          const status = await runGit(req.codeWorktreePath, ['status', '--porcelain']);
-          if (status.stdout.trim().length > 0) {
-            await runGit(req.codeWorktreePath, [
-              'commit',
-              '-m',
-              `Implement ${slug} (round ${round})`,
-            ]);
-          }
-
-          const tasksPath = path.join(req.specWorktreePath, 'changes', slug, 'tasks.md');
-          try {
-            const rawTasks = await fs.readFile(tasksPath, 'utf8');
-            await fs.writeFile(
-              tasksPath,
-              rawTasks.replace(/^-\s*\[\s\]\s+/gm, '- [x] '),
-              'utf8',
-            );
-          } catch {
-            // Optional tasks.md on zero-code changes.
-          }
-          return { exitCode: 0, stdout: `Coder round ${round} complete.\n`, stderr: '' };
         }
+        return {
+          code: 0,
+          data: {
+            chat_tabs: list.map((t) => ({
+              tab_id: t.tab_id,
+              tab_name: t.tab_name,
+              tab_type: t.tab_type,
+              tab_content: { doc: t.doc },
+            })),
+          },
+        };
+      }
+      const listComments = /^\/open-apis\/drive\/v1\/files\/([^/]+)\/comments$/.exec(req.url);
+      if (req.method === 'GET' && listComments?.[1]) {
+        return { code: 0, data: { has_more: false, items: [] } };
+      }
+      return { code: 0, data: {} };
+    },
+  } as unknown as FeishuSdkClient;
 
-        if (isReviewer && req.codeWorktreePath && req.specWorktreePath) {
-          const revRound = (reviewerRoundBySlug.get(slug) ?? 0) + 1;
-          reviewerRoundBySlug.set(slug, revRound);
+  return {
+    client,
+    wsClient,
+    cards,
+    dmsSent,
+    groupMessages,
+    threadReplies,
+    folders,
+    movedFolders,
+    docs,
+    chatTabs,
+    pinnedMessageIds,
+    uploadedMedia,
+  };
+}
 
-          const exportPath = path.join(req.codeWorktreePath, 'src', 'export.ts');
-          let currentCode = '';
+describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zoom & Daemon Lifecycle', () => {
+  it('executes /claim -> non-admin DM redirect -> Group Owner init -> chat_tab Board Doc -> Member thread start -> Plan & Acceptance in-thread approvals -> spec-sync + single-repo merge -> Dashboard sub-thread config + revert -> daemon restart worktree repair', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-e2e-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const reposDir = path.join(tempRoot, 'repos');
+    await fs.mkdir(reposDir, { recursive: true });
+
+    const faux = fauxProvider({
+      provider: 'faux-e2e',
+      models: [{ id: 'faux-e2e-model' }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const store = new SpecovoStore({
+      homeDir: specovoHome,
+      env: {
+        PATH: process.env.PATH,
+        HOME: tempRoot,
+        FEISHU_APP_SECRET: 'e2e-feishu-secret',
+        FAUX_API_KEY: 'e2e-api-key',
+      },
+    });
+    store.initializeSync(
+      {
+        ...createDefaultGlobalConfig(),
+        workflow: {
+          orchestrator: {
+            provider: 'faux-e2e',
+            model: 'faux-e2e-model',
+            apiKeyEnvVar: 'FAUX_API_KEY',
+          },
+          idleTimeoutMinutes: 30,
+        },
+        development: {
+          coder: { harness: 'claude', permission: 'auto' },
+          herdrIdleTimeoutMinutes: 15,
+        },
+      },
+      {
+        appId: 'cli_e2e_bot',
+        appSecretEnvVar: 'FEISHU_APP_SECRET',
+        domain: 'feishu',
+        reposDir,
+        globalAdmins: [],
+      },
+    );
+
+    const hub = createE2EFeishuHub({
+      oc_export_group: {
+        ownerId: 'ou_group_owner', // NOT a Global Admin!
+        managers: [],
+        members: [
+          { member_id: 'ou_group_owner', name: 'Grace Owner' },
+          { member_id: 'ou_dev_member', name: 'Devon Member' },
+          { member_id: 'ou_global_bot', name: 'SpecOvO' },
+        ],
+      },
+    });
+
+    const loggerLines: string[] = [];
+    const logger: DaemonLogger = {
+      info: (m) => loggerLines.push(`INFO ${m}`),
+      warn: (m) => loggerLines.push(`WARN ${m}`),
+      error: (m) => loggerLines.push(`ERROR ${m}`),
+    };
+
+    const signals = new EventEmitter() as EventEmitter & SignalTarget;
+    const foldRegistry = new StreamingReplyFoldRegistry();
+    let runtimeRef!: SpecovoWorkflowRuntime;
+
+    const daemon = new SpecovoDaemon({
+      homeDir: specovoHome,
+      env: {
+        PATH: process.env.PATH,
+        HOME: tempRoot,
+        FEISHU_APP_SECRET: 'e2e-feishu-secret',
+        FAUX_API_KEY: 'e2e-api-key',
+      },
+      logger,
+      signals,
+      allowNode24: true,
+      workflow: {
+        models,
+        foldRegistry,
+        useHerdrSupervisor: false,
+        lazyChangeIntake: true,
+        bashExecutor: async (req) => {
+          // Execute `specovo-bot ...` directly against the live BotControlServer Unix socket!
+          const { execFile } = await import('node:child_process');
+          const { promisify } = await import('node:util');
+          const execFileAsync = promisify(execFile);
           try {
-            currentCode = await fs.readFile(exportPath, 'utf8');
-          } catch {
-            currentCode = '';
-          }
-
-          if (
-            slug === 'task-b-quoting' &&
-            currentCode.includes('UTF8_BOM') &&
-            currentCode.includes('MAX_BATCH_ROWS') &&
-            currentCode.includes('map((c) => `"${c}"`)')
-          ) {
-            reconciliationReviewerRan = true;
-          }
-
-          if (slug === 'task-a-bom' && revRound === 1) {
+            const { stdout, stderr } = await execFileAsync('/bin/bash', ['-c', req.command], {
+              cwd: req.cwd,
+              env: { ...process.env, ...req.env },
+            });
+            return { exitCode: 0, stdout, stderr };
+          } catch (err) {
+            const e = err as { code?: number; stdout?: string; stderr?: string };
             return {
-              exitCode: 0,
-              stdout: `\`\`\`json\n${JSON.stringify(
-                {
-                  mustFix: [
-                    {
-                      section: 'spec_and_ledger',
-                      summary: 'Missing 10,000-row batch ceiling RangeError guard in exportCsv.',
-                      file: 'src/export.ts',
-                    },
-                  ],
-                  notes: [],
-                  notVerifiedBoundaries: [],
-                  implicitDecisions: [],
-                },
-                null,
-                2,
-              )}\n\`\`\`\n`,
-              stderr: '',
+              exitCode: typeof e.code === 'number' ? e.code : 1,
+              stdout: e.stdout ?? '',
+              stderr: e.stderr ?? String(err),
             };
           }
+        },
+        onRuntimeCreated: (rt) => {
+          runtimeRef = rt;
+        },
+      },
+      gatewayOverrides: {
+        createSdkClient: () => hub.client,
+        createWsClient: () => hub.wsClient,
+        createEventDispatcher: () =>
+          new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
+      },
+    });
 
-          const payload =
-            slug === 'task-a-bom'
-              ? {
-                  mustFix: [],
-                  notes: [
-                    {
-                      section: 'code_and_test_quality',
-                      summary: 'Verified 10,000-row RangeError guard and UTF-8 BOM prefix.',
-                    },
-                  ],
-                  notVerifiedBoundaries: [],
-                  implicitDecisions: [
-                    {
-                      headline: 'Threw synchronous RangeError when rows exceed 10,000',
-                      rationale:
-                        'Approved Spec required rejecting >10,000 rows without naming error class; chose RangeError.',
-                      file: 'src/export.ts',
-                    },
-                  ],
-                }
-              : {
-                  mustFix: [],
-                  notes: [{ section: 'code_and_test_quality', summary: 'All checks passed.' }],
-                  notVerifiedBoundaries: [],
-                  implicitDecisions: [],
-                };
+    await daemon.start();
+    const gateway = daemon.getGateway() as unknown as GlobalFeishuGateway;
+    const dispatcher = gateway.getGlobalConnection()!.eventDispatcher;
 
-          return {
-            exitCode: 0,
-            stdout: `\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\`\n`,
-            stderr: '',
-          };
-        }
+    try {
+      // 1. `/claim <token>` Global Admin DM pairing
+      const claimLog = loggerLines.find((l) => l.includes('/claim '))!;
+      const claimToken = /\/claim ([0-9a-f]{32})/.exec(claimLog)![1]!;
+      await gateway.router.handleIncomingEvent({
+        event_id: 'evt_e2e_claim',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_global_admin' } },
+        message: {
+          message_id: 'om_e2e_claim',
+          chat_id: 'oc_p2p_admin',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: JSON.stringify({ text: `/claim ${claimToken}` }),
+        },
+      });
+      expect(store.readFeishuConfig().globalAdmins).toEqual(['ou_global_admin']);
+      expect(hub.dmsSent.some((d) => d.receiveId === 'ou_global_admin' && d.cardId)).toBe(true);
 
-        if (req.command.includes('lark-cli im +chat-messages-list')) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              messages: [
+      // 2. Non-Global-Admin DM receives immediate non-LLM redirect pointing to `@SpecOvO`, creating ZERO `durable/dm/` files!
+      await gateway.router.handleIncomingEvent({
+        event_id: 'evt_e2e_nonadmin_dm',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_dev_member' } },
+        message: {
+          message_id: 'om_e2e_nonadmin_dm',
+          chat_id: 'oc_p2p_dev',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: JSON.stringify({ text: 'hello bot' }),
+        },
+      });
+      expect(
+        hub.dmsSent.some(
+          (d) =>
+            d.receiveId === 'ou_dev_member' &&
+            d.text?.includes('@SpecOvO') &&
+            d.text?.includes('Global Admin'),
+        ),
+      ).toBe(true);
+      await expect(
+        fs.access(path.join(store.paths.globalDurableDir, 'dm')),
+      ).rejects.toThrow();
+
+      // 3. Unbound Group: non-Maintainer rejected without touching disk!
+      const deniedUnbound = await gateway.router.handleIncomingEvent({
+        event_id: 'evt_e2e_unbound_denied',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_dev_member' } },
+        message: {
+          message_id: 'om_e2e_unbound_denied',
+          chat_id: 'oc_export_group',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 init export-svc' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_global_bot' } }],
+        },
+      });
+      expect(deniedUnbound.kind).toBe('denied_unbound_non_admin');
+      expect(store.listProjects()).toHaveLength(0);
+
+      // 4. Unbound Group: Group Owner (`ou_group_owner`, NOT in `globalAdmins`!) runs `specovo-bot init export-svc`
+      //    -> creates project.jsonc (`initialized: true`), MEMORY.md, pins Dashboard Card, mounts top `chat_tab` Board Doc,
+      //       and deletes temporary `durable/unbound/`!
+      faux.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'specovo-bot init export-svc' })],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('Initialized project `export-svc` and mounted the Project Board tab.'),
+      ]);
+      await gateway.router.handleIncomingEvent({
+        event_id: 'evt_e2e_init',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_group_owner' } },
+        message: {
+          message_id: 'om_e2e_init_1',
+          chat_id: 'oc_export_group',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 initialize export-svc' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_global_bot' } }],
+        },
+      });
+
+      const boundProject = store.readProjectConfig('export-svc');
+      expect(boundProject.initialized).toBe(true);
+      expect(boundProject.maintainers).toEqual(['ou_group_owner']);
+      expect(boundProject.members).toEqual(['ou_dev_member']);
+      expect(boundProject.dashboardCardId).toBeTruthy();
+      expect(boundProject.dashboardMessageId).toBeTruthy();
+      expect(boundProject.boardDocToken).toBeTruthy();
+      expect(boundProject.boardChatTabId).toBeTruthy();
+      expect(hub.pinnedMessageIds).toContain(boundProject.dashboardMessageId);
+      expect(hub.chatTabs.get('oc_export_group')?.length).toBe(1);
+      await expect(fs.access(store.paths.projectMemoryPath('export-svc'))).resolves.toBeUndefined();
+
+      // Temporary `durable/unbound/` for `oc_export_group` was cleaned up!
+      const unboundEntries = await fs
+        .readdir(path.join(store.paths.globalDurableDir, 'unbound'))
+        .catch(() => []);
+      expect(unboundEntries).toHaveLength(0);
+
+      // 5. Bound Group: regular `Member` (`ou_dev_member`) mentions `@SpecOvO` (no pre-init lockout!)
+      //    -> `Orchestrator` starts workflow `add-csv-export`, authors spec, and submits Plan Approval Card via `specovo-bot card approval`!
+      const planReviewFile = path.join(os.tmpdir(), `e2e-plan-${Date.now()}.json`);
+      await fs.writeFile(
+        planReviewFile,
+        JSON.stringify({
+          title: 'Add CSV Export',
+          goal: 'Provide UTF-8 BOM CSV export for spreadsheet users.',
+          outOfScope: ['Binary XLSX'],
+          items: [
+            {
+              id: 'utf8_bom',
+              tier: 'yellow',
+              takeaway: 'Include UTF-8 BOM prefix on exported CSV files',
+              key: 'Ensures Excel opens non-ASCII headers cleanly.',
+              full: '### UTF-8 BOM\nExported CSV files SHALL begin with `\\uFEFF`.',
+            },
+            {
+              id: 'rfc_quoting',
+              tier: 'green',
+              takeaway: 'Escape embedded commas and quotes per RFC 4180',
+              key: 'Standard CSV escaping.',
+              full: '### Escaping\nFields containing commas SHALL be quoted.',
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const worktreePath = store.paths.worktreeDir('export-svc', 'add-csv-export');
+      const artifactsPath = store.paths.workflowArtifactsDir('export-svc', 'add-csv-export');
+
+      const longFoldablePlanReply = [
+        '### Plan Summary',
+        'I created the isolated workflow worktree and submitted the Plan Review card directly in this thread. The specification defines UTF-8 BOM output for Excel compatibility alongside standard RFC 4180 escaping so downstream CSV parsers behave predictably across platforms.',
+        '',
+        '### Review Focus',
+        'Please review the yellow UTF-8 BOM trade-off item before clicking Approve. All routine quoting behavior is summarized cleanly as green items and can be expanded in-place with the TextFold zoom buttons or inspected verbatim inside the linked Review Cloud Doc.',
+        '',
+        '### Next Steps',
+        'Once a Project Maintainer approves the plan card above, I will immediately implement the exporter, capture verification proof artifacts outside the repository tree, and post the Outcome Acceptance card in this same thread for final sign-off.',
+      ].join('\n');
+
+      faux.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'specovo-bot start add-csv-export' })],
+          { stopReason: 'toolUse' },
+        ),
+        async () => {
+          await fs.mkdir(path.join(worktreePath, 'spec', 'changes', 'add-csv-export', 'specs', 'export'), {
+            recursive: true,
+          });
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'changes', 'add-csv-export', 'proposal.md'),
+            '# Change Proposal: Add CSV Export\n\n## Why\nProvide UTF-8 BOM CSV export.\n',
+            'utf8',
+          );
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'changes', 'add-csv-export', 'tasks.md'),
+            '- [ ] 1.1 Implement UTF-8 BOM CSV export\n',
+            'utf8',
+          );
+          await runGit(worktreePath, ['add', '-A']);
+          await runGit(worktreePath, ['commit', '-m', 'plan(add-csv-export): author plan']);
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('bash', {
+                command: `specovo-bot card approval --phase plan --file ${planReviewFile}`,
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        fauxAssistantMessage(longFoldablePlanReply),
+      ]);
+
+      await gateway.router.handleIncomingEvent({
+        event_id: 'evt_e2e_member_req',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_dev_member' } },
+        message: {
+          message_id: 'om_e2e_wf_root',
+          chat_id: 'oc_export_group',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 add UTF-8 CSV export' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_global_bot' } }],
+        },
+      });
+
+      const planState = store.readWorkflowState('export-svc', 'add-csv-export');
+      expect(planState.stage).toBe('plan_review');
+      expect(planState.approvalCardId).toBeTruthy();
+      expect(planState.planDocToken).toBeTruthy();
+      expect('specWorktreePath' in planState).toBe(false);
+
+      // 6. Test TextFold zoom on the completed StreamingReplyCard via gateway `card.action.trigger`!
+      const foldableReplyMsg = [...hub.threadReplies]
+        .reverse()
+        .find((r) => r.cardId && JSON.stringify(hub.cards.get(r.cardId)).includes('tf_zoom_bar'))!;
+      expect(foldableReplyMsg).toBeDefined();
+
+      const streamZoomRes = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_stream_zoom', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_dev_member' },
+            context: {
+              open_chat_id: 'oc_export_group',
+              open_message_id: foldableReplyMsg.messageId,
+            },
+            action: {
+              value: {
+                action: STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL,
+                level: 1,
+              },
+            },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(JSON.stringify(streamZoomRes.card?.data)).toContain('downstream CSV parsers');
+
+      // 7. Member clicks `[ Approve ]` -> rejected; Group Owner (`ou_group_owner`) ticks `🟡` & clicks `[ Approve ]`
+      //    -> wakes Orchestrator -> implements + captures screenshot -> posts Acceptance Approval Card!
+      const acceptReviewFile = path.join(os.tmpdir(), `e2e-accept-${Date.now()}.json`);
+      const planSessionId = runtimeRef.gate
+        .getActiveApprovalSession('export-svc', 'add-csv-export', 'plan')!
+        .getThreadCard()!.messageId!;
+
+      const memberDeny = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_member_appr', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_dev_member', name: 'Devon Member' },
+            context: { open_chat_id: 'oc_export_group', open_message_id: planSessionId },
+            action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(memberDeny.toast?.type).toBe('error');
+
+      faux.setResponses([
+        async () => {
+          // Implement code + screenshot inside sibling `artifacts/add-csv-export/`
+          await fs.mkdir(path.join(worktreePath, 'src'), { recursive: true });
+          await fs.writeFile(
+            path.join(worktreePath, 'src', 'csv.ts'),
+            'export const exportCsv = (rows: string[][]) => "\\uFEFF" + rows.map((r) => r.join(",")).join("\\n");\n',
+            'utf8',
+          );
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'changes', 'add-csv-export', 'tasks.md'),
+            '- [x] 1.1 Implement UTF-8 BOM CSV export\n',
+            'utf8',
+          );
+          await runGit(worktreePath, ['add', '-A']);
+          await runGit(worktreePath, ['commit', '-m', 'add-csv-export: implement UTF-8 BOM']);
+
+          await fs.mkdir(artifactsPath, { recursive: true });
+          await fs.writeFile(path.join(artifactsPath, 'ui-proof.png'), TINY_PNG_BYTES);
+          await fs.writeFile(
+            acceptReviewFile,
+            JSON.stringify({
+              title: 'Add CSV Export',
+              goal: 'Implemented and live-verified UTF-8 BOM CSV exporter.',
+              items: [
                 {
-                  message_id: 'om_chatter_1',
-                  sender_id: 'ou_member_2',
-                  text: 'Excel on Windows garbles UTF-8 CSV exports unless we prepend a UTF-8 BOM!',
+                  id: 'verified_csv',
+                  tier: 'green',
+                  takeaway: 'Verified UTF-8 BOM CSV output and captured screenshot proof',
+                  key: 'All live checks passed with 0 Must Fix.',
+                  full: 'Ran node smoke check and captured ui-proof.png.',
+                  screenshots: ['ui-proof.png'],
                 },
               ],
             }),
-            stderr: '',
-          };
-        }
-
-        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
-      };
-
-      const signals1 = new EventEmitter() as EventEmitter & SignalTarget;
-      const logger1 = new SilentDaemonLogger();
-      let activeRuntime!: SpecovoWorkflowRuntime;
-
-      const resolveMemberName = (_projectId: string, openId: string): string => {
-        const names: Record<string, string> = {
-          ou_global_admin: 'Global Admin',
-          ou_flags_owner: 'Flags Owner',
-          ou_flags_member: 'Flags Member',
-          ou_maint_a: 'Maintainer Alice',
-          ou_maint_b: 'Maintainer Bob',
-          ou_member_1: 'Dev One',
-          ou_member_2: 'Dev Two',
-        };
-        return names[openId] ?? openId;
-      };
-
-      const daemon1 = new SpecovoDaemon({
-        homeDir: specovoHome,
-        env,
-        store,
-        logger: logger1,
-        signals: signals1,
-        allowNode24: true,
-        gatewayOverrides: {
-          syncRolesOnStart: true,
-          createSdkClient: () => globalBot.feishu.client,
-          createWsClient: () => globalBot.wsClient,
-          createEventDispatcher: () =>
-            new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
-        },
-        workflow: {
-          models,
-          auditorModel,
-          bashExecutor,
-          orchestrateLifecycleViaBot: false,
-          lazyChangeIntake: false,
-          legacyBootstrapSkill,
-          resolveMemberName,
-          heartbeatIntervalMs: 30,
-          progressHeartbeatIntervalMs: 40,
-          onRuntimeCreated: (rt) => {
-            activeRuntime = rt;
-          },
-        },
-      });
-
-      await daemon1.start();
-      const gateway1 = daemon1.getGateway() as unknown as MultiProjectFeishuGateway;
-
-      try {
-        // =====================================================================
-        // 1. SINGLE GLOBAL BOT STARTUP, UNBOUND GROUP REGISTRATION & PRE-INIT
-        // =====================================================================
-        // Strictly ONE global WSClient opened across all bound groups!
-        expect(globalBot.wsClient.started).toBe(1);
-        expect(store.readProjectConfig('greenfield-flags').maintainers).toEqual([
-          'ou_flags_owner',
-        ]);
-        expect(store.readProjectConfig('greenfield-flags').members).toEqual(['ou_flags_member']);
-        expect(store.readProjectConfig('legacy-export').maintainers).toEqual([
-          'ou_maint_a',
-          'ou_maint_b',
-        ]);
-        expect(store.readProjectConfig('legacy-export').members).toEqual([
-          'ou_member_1',
-          'ou_member_2',
-        ]);
-
-        // Unbound Feishu group `oc_billing_group`:
-        // 1A. Non-Global-Admin (`ou_member_1`) mentioning `@Bot` is denied without creating `projects/billing-svc/`!
-        const nonAdminBind = await gateway1.router.handleIncomingEvent(
-          buildGroupMentionEvent({
-            eventId: 'evt_unbound_nonadmin',
-            messageId: 'om_unbound_nonadmin',
-            chatId: 'oc_billing_group',
-            senderId: 'ou_member_1',
-            botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'bind billing-svc',
-          }),
-        );
-        expect(nonAdminBind.kind).toBe('denied_unbound_non_admin');
-        expect(store.getProject('billing-svc')).toBeUndefined();
-
-        // 1B. Global Admin (`ou_global_admin`) naturally asks `@Bot` to initialize `billing-svc` -> Orchestrator invokes `specovo-bot init billing-svc`!
-        fauxOrch.setResponses([
-          fauxAssistantMessage(
-            [fauxToolCall('bash', { command: 'specovo-bot init billing-svc' })],
-            { stopReason: 'toolUse' },
-          ),
-          // Unbound turn finishes cleanly first
-          fauxAssistantMessage('Initialized `billing-svc`; starting Day-0 Spec onboarding below.'),
-          // Sequential Day-0 onboarding orchestrator turn triggered immediately after Card #1 completes
-          fauxAssistantMessage(
-            'Registered `billing-svc` and started foundational Spec interview.\n\n❓ **Billing Currency**: Will invoices be denominated strictly in integer cents?',
-          ),
-        ]);
-        const adminBind = await gateway1.router.handleIncomingEvent(
-          buildGroupMentionEvent({
-            eventId: 'evt_unbound_admin',
-            messageId: 'om_unbound_admin',
-            chatId: 'oc_billing_group',
-            senderId: 'ou_global_admin',
-            botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'Bind this group to billing-svc',
-          }),
-        );
-        expect(adminBind.kind).toBe('routed_unbound_group');
-        expect(store.readProjectConfig('billing-svc')).toMatchObject({
-          name: 'billing-svc',
-          repoPath: billingRepoPath,
-          chatId: 'oc_billing_group',
-          maintainers: ['ou_global_admin'],
-          members: ['ou_member_1'],
-          initialized: false,
-        });
-
-        // Pre-init regular Member `@Bot` attempts on uninitialized projects are politely blocked!
-        const memberBlockFlags = await gateway1.router.handleIncomingEvent(
-          buildGroupMentionEvent({
-            eventId: 'evt_preinit_flags',
-            messageId: 'om_preinit_flags',
-            chatId: 'oc_flags_group',
-            senderId: 'ou_flags_member',
-            botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'Add percentage rollout rule',
-          }),
-        );
-        expect(memberBlockFlags.kind).toBe('blocked_pre_init_member');
-
-        const memberBlockExport = await gateway1.router.handleIncomingEvent(
-          buildGroupMentionEvent({
-            eventId: 'evt_preinit_export',
-            messageId: 'om_preinit_export',
-            chatId: 'oc_export_group',
-            senderId: 'ou_member_1',
-            botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'Add UTF-8 BOM prefix',
-          }),
-        );
-        expect(memberBlockExport.kind).toBe('blocked_pre_init_member');
-        expect(globalBot.feishu.threadReplies.at(-1)?.text).toContain('Project Maintainer');
-        expect(await isGitRepository(store.paths.specRepoDir('greenfield-flags'))).toBe(false);
-        expect(await isGitRepository(store.paths.specRepoDir('legacy-export'))).toBe(false);
-
-        // =====================================================================
-        // 2. MAINTAINER FIRST-TIME @BOT ONBOARDING (EMPTY REPO & LEGACY HOOK)
-        // =====================================================================
-        fauxOrch.setResponses([
-          fauxAssistantMessage(
-            'Starting foundational Spec interview for `greenfield-flags`.\n\n❓ **Evaluation Scope**: Will feature flags evaluate strictly in-process without external database calls?',
-          ),
-          fauxAssistantMessage(
-            'Confirmed deterministic in-process evaluation; foundational baseline Spec is converged.',
-          ),
-        ]);
-
-        await gateway1.router.handleIncomingEvent(
-          buildGroupMentionEvent({
-            eventId: 'evt_init_flags_1',
-            messageId: 'om_init_flags_root',
-            chatId: 'oc_flags_group',
-            senderId: 'ou_flags_owner',
-            botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'Initialize SpecOvO for greenfield-flags',
-          }),
-        );
-        const initFlagsThreadId =
-          activeRuntime.onboarding.getActiveInitializationThreadId('greenfield-flags')!;
-        expect(initFlagsThreadId).toBeTruthy();
-
-        await gateway1.router.handleIncomingEvent(
-          buildGroupPlainEvent({
-            eventId: 'evt_init_flags_2',
-            messageId: 'om_init_flags_2',
-            chatId: 'oc_flags_group',
-            senderId: 'ou_flags_owner',
-            threadId: initFlagsThreadId,
-            rootId: 'om_init_flags_root',
-            text: 'Yes, 100% deterministic in-process evaluation.',
-          }),
-        );
-
-        const flagsBaselineSub = await activeRuntime.onboarding.submitBaselineForApproval(
-          'greenfield-flags',
-          {
-            title: 'Foundational Spec for Greenfield Flags',
-            why: 'Establish OVERVIEW.md and CONSTITUTION.md for deterministic feature flags.',
-            overviewSections: {
-              missionAndPositioning: 'Deterministic in-process feature-flag evaluation library.',
-            },
-            constitutionSections: {
-              techStackAndDependencies: '- Strict TypeScript ESM on Node.js 26 LTS.',
-            },
-          },
-        );
-        expect(flagsBaselineSub.riskTier).toBe('yellow');
-        const flagsInitDecisionId = store.readWorkflowState(
-          'greenfield-flags',
-          INITIALIZATION_TASK_SLUG,
-        ).flaggedDecisions[0]!;
-
-        await invokeGatewayCardAction(gateway1, 'greenfield-flags', {
-          operator: { open_id: 'ou_flags_owner', name: 'Flags Owner' },
-          action: {
-            checked: true,
-            value: {
-              approvalSessionId: flagsBaselineSub.approvalSessionId,
-              projectId: 'greenfield-flags',
-              taskSlug: INITIALIZATION_TASK_SLUG,
-              gate: 'gate_1',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-              decisionId: flagsInitDecisionId,
-            },
-          },
-        });
-        const flagsInitApprove = await invokeGatewayCardAction(gateway1, 'greenfield-flags', {
-          operator: { open_id: 'ou_flags_owner', name: 'Flags Owner' },
-          action: {
-            value: {
-              approvalSessionId: flagsBaselineSub.approvalSessionId,
-              projectId: 'greenfield-flags',
-              taskSlug: INITIALIZATION_TASK_SLUG,
-              gate: 'gate_1',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
-        expect(flagsInitApprove?.toast?.type).toBe('success');
-        await activeRuntime.gate.whenIdle();
-
-        expect(store.readProjectConfig('greenfield-flags').initialized).toBe(true);
-        expect(await hasAnyCommits(flagsRepoPath)).toBe(false);
-
-        // 2B. Legacy Repo (`legacy-export`) -> `LegacySpecBootstrapSkillHook` -> baseline merge -> `initialized: true`.
-        await gateway1.router.handleIncomingEvent(
-          buildGroupMentionEvent({
-            eventId: 'evt_init_export_1',
-            messageId: 'om_init_export_root',
-            chatId: 'oc_export_group',
-            senderId: 'ou_maint_a',
-            botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'Bootstrap SpecOvO on our legacy export service',
-          }),
-        );
-        expect(legacyProbedPaths).toEqual([exportRepoPath]);
-        const initExportThreadId =
-          activeRuntime.onboarding.getActiveInitializationThreadId('legacy-export')!;
-
-        await gateway1.router.handleIncomingEvent(
-          buildGroupPlainEvent({
-            eventId: 'evt_init_export_2',
-            messageId: 'om_init_export_2',
-            chatId: 'oc_export_group',
-            senderId: 'ou_maint_a',
-            threadId: initExportThreadId,
-            rootId: 'om_init_export_root',
-            text: 'Yes, keep all CSV outputs strict UTF-8.',
-          }),
-        );
-
-        const exportBaselineSub = await activeRuntime.onboarding.submitBaselineForApproval(
-          'legacy-export',
-          {
-            title: 'Bootstrap Legacy Export Baseline Spec',
-            why: 'Capture foundational OVERVIEW.md, CONSTITUTION.md, and baseline CSV export spec.',
-            overviewSections: {
-              missionAndPositioning: 'Internal UTF-8 CSV export service.',
-            },
-            constitutionSections: {
-              techStackAndDependencies: '- Strict TypeScript ESM on Node.js 26 LTS.',
-            },
-            capabilities: {
-              'export/csv.md': [
-                '# CSV Export',
-                '',
-                '## Purpose & Scope',
-                'Owns UTF-8 CSV formatting.',
-                '',
-                '## Requirements & Scenarios',
-                '',
-                '### UTF-8 Output',
-                'Exports MUST emit valid UTF-8 text.',
-                '',
-              ].join('\n'),
-            },
-          },
-        );
-        const exportInitFlagged = store.readWorkflowState(
-          'legacy-export',
-          INITIALIZATION_TASK_SLUG,
-        ).flaggedDecisions;
-        for (const decisionId of exportInitFlagged) {
-          await invokeGatewayCardAction(gateway1, 'legacy-export', {
-            operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-            action: {
-              checked: true,
-              value: {
-                approvalSessionId: exportBaselineSub.approvalSessionId,
-                projectId: 'legacy-export',
-                taskSlug: INITIALIZATION_TASK_SLUG,
-                gate: 'gate_1',
-                revisionRound: 1,
-                action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-                decisionId,
-              },
-            },
-          });
-        }
-        await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          action: {
-            value: {
-              approvalSessionId: exportBaselineSub.approvalSessionId,
-              projectId: 'legacy-export',
-              taskSlug: INITIALIZATION_TASK_SLUG,
-              gate: 'gate_1',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
-        await activeRuntime.gate.whenIdle();
-
-        const exportConfigAfterInit = store.readProjectConfig('legacy-export');
-        expect(exportConfigAfterInit.initialized).toBe(true);
-        expect((await runGit(exportRepoPath, ['ls-files'])).stdout).toBe(initialExportTrackedFiles);
-
-        // Live Feishu group admin promotion (`im.chat.updated_v1`) updates `project.jsonc` roles WITHOUT touching `projects/greenfield-flags/config.jsonc` comments!
-        const flagsOverridePath = store.paths.projectOverrideConfigPath('greenfield-flags');
-        const flagsOverrideWithComment = [
-          '// Preserve this team comment across Feishu group role sync',
-          '{',
-          '  "$schema": "../../schemas/config.schema.json",',
-          '  "development": { "coder": { "thinkingLevel": "high" } }',
-          '}',
-          '',
-        ].join('\n');
-        await fs.writeFile(flagsOverridePath, flagsOverrideWithComment, 'utf8');
-
-        globalBot.rostersByChatId.get('oc_flags_group')!.managers.push('ou_flags_member');
-        await gateway1.getConnection('greenfield-flags')!.eventDispatcher.invoke(
-          {
-            schema: '2.0',
-            header: {
-              event_id: 'evt_promote_flags_member',
-              event_type: 'im.chat.updated_v1',
-            },
-            event: {
-              chat_id: 'oc_flags_group',
-              moderator_list: {
-                added_member_list: [{ user_id: { open_id: 'ou_flags_member' } }],
-              },
-            },
-          },
-          { needCheck: false },
-        );
-        expect(store.readProjectConfig('greenfield-flags').maintainers).toEqual([
-          'ou_flags_member',
-          'ou_flags_owner',
-        ]);
-        expect(await fs.readFile(flagsOverridePath, 'utf8')).toContain(
-          '// Preserve this team comment across Feishu group role sync',
-        );
-
-        globalBot.rostersByChatId.get('oc_flags_group')!.managers = [];
-        await gateway1.getConnection('greenfield-flags')!.eventDispatcher.invoke(
-          {
-            schema: '2.0',
-            header: {
-              event_id: 'evt_demote_flags_member',
-              event_type: 'im.chat.updated_v1',
-            },
-            event: {
-              chat_id: 'oc_flags_group',
-              moderator_list: {
-                removed_member_list: [{ user_id: { open_id: 'ou_flags_member' } }],
-              },
-            },
-          },
-          { needCheck: false },
-        );
-        expect(store.readProjectConfig('greenfield-flags').maintainers).toEqual(['ou_flags_owner']);
-        expect(store.readProjectConfig('greenfield-flags').members).toEqual(['ou_flags_member']);
-
-        // =====================================================================
-        // 3. PASSIVE CHAT-LOG, @BOT THREAD INTAKE, AGENTIC SEARCH, INLINE
-        //    COMMENT BATCH REVISION -> ROUND-2 FOLDING & YELLOW CHECKER LOCK
-        // =====================================================================
-        const repliesBeforeChatter = globalBot.feishu.threadReplies.length;
-        const passiveOutcome = await gateway1.router.handleIncomingEvent(
-          buildGroupPlainEvent({
-            eventId: 'evt_chatter_1',
-            messageId: 'om_chatter_1',
-            chatId: 'oc_export_group',
-            senderId: 'ou_member_2',
-            text: 'Excel on Windows garbles UTF-8 CSV exports unless we prepend a UTF-8 BOM!',
-          }),
-        );
-        expect(passiveOutcome.kind).toBe('logged_main_group_chatter');
-        expect(globalBot.feishu.threadReplies.length).toBe(repliesBeforeChatter);
-
-        let capturedSearchToolOutput = '';
-        fauxOrch.setResponses([
-          fauxAssistantMessage(
+            'utf8',
+          );
+          return fauxAssistantMessage(
             [
               fauxToolCall('bash', {
-                command: 'lark-cli im +chat-messages-list --chat-id oc_export_group --query BOM',
+                command: `specovo-bot card approval --phase acceptance --file ${acceptReviewFile}`,
               }),
             ],
             { stopReason: 'toolUse' },
-          ),
-          (ctx) => {
-            capturedSearchToolOutput = JSON.stringify(ctx.messages);
-            return fauxAssistantMessage(
-              'Found the earlier Excel UTF-8 BOM report in group chat.\n\n❓ **Batch Row Cap**: Should we cap single CSV exports at 5,000 rows initially?',
-            );
-          },
-          fauxAssistantMessage(
-            'Confirmed UTF-8 BOM + batch row cap + download audit log; compiling Gate-1 Spec package.',
-          ),
-        ]);
-
-        const intakeOutcome = await gateway1.router.handleIncomingEvent(
-          buildGroupMentionEvent({
-            eventId: 'evt_task_a_1',
-            messageId: 'om_task_a_root',
-            chatId: 'oc_export_group',
-            senderId: 'ou_member_1',
-            botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'task-a-bom',
-          }),
-        );
-        expect(intakeOutcome.kind).toBe('routed_to_orchestrator');
-        expect(capturedSearchToolOutput).toContain('Excel on Windows garbles UTF-8 CSV exports');
-
-        const taskAAfterIntake = store.readWorkflowState('legacy-export', 'task-a-bom');
-        expect(taskAAfterIntake.stage).toBe('intake');
-        expect(taskAAfterIntake.specWorktreePath).toBeTruthy();
-        expect(taskAAfterIntake.codeWorktreePath).toBeUndefined();
-
-        expect(globalBot.feishu.streamedElements.length).toBeGreaterThanOrEqual(1);
-        expect(
-          gateway1.router.isManagedThread('legacy-export', 'omt_for_om_task_a_root'),
-        ).toBe(true);
-
-        const aliasFollowupOutcome = await gateway1.router.handleIncomingEvent(
-          buildGroupPlainEvent({
-            eventId: 'evt_task_a_2',
-            messageId: 'om_task_a_followup',
-            chatId: 'oc_export_group',
-            senderId: 'ou_member_1',
-            threadId: 'omt_for_om_task_a_root',
-            text: 'Yes, 5,000 rows initially and include download audit logging.',
-          }),
-        );
-        expect(aliasFollowupOutcome.kind).toBe('routed_to_orchestrator');
-
-        const taskAChangeDir = await writeChangeFilesInWorktree({
-          specWorktreePath: taskAAfterIntake.specWorktreePath!,
-          slug: 'task-a-bom',
-          proposalMd: [
-            '# Change Proposal: UTF-8 BOM Prefix, Batch Limit & Audit Log',
-            '',
-            '## Why',
-            'Prepend UTF-8 BOM for Excel compatibility, cap exports at 5,000 rows, and log downloads.',
-            '',
-            '## Affected Capabilities',
-            '- `export/csv.md` (modified)',
-            '- `audit/log.md` (new)',
-            '',
-            '## Out of Scope',
-            '- Binary `.xlsx` workbook generation',
-            '',
-            '## Global Updates',
-            '',
-            '### `spec/OVERVIEW.md`',
-            '',
-            '#### `## 2. Glossary`',
-            '- **BOM CSV**: UTF-8 byte-order-mark prefixed CSV download.',
-            '',
-          ].join('\n'),
-          tasksMd: [
-            '- [ ] 1.1 Prepend UTF-8 BOM and enforce batch row cap',
-            '- [ ] 1.2 Verify export formatting',
-            '',
-          ].join('\n'),
-          deltaSpecs: {
-            'export/csv.md': [
-              '# CSV Export Delta',
-              '',
-              '## ADDED Requirements',
-              '',
-              '### UTF-8 BOM & Batch Row Cap',
-              'Every CSV payload MUST start with UTF-8 BOM (`\\uFEFF`) and cap batches at 5,000 rows.',
-              '',
-              '- **Scenario: Batch exceeds limit**',
-              '  - **WHEN** caller passes more than 5,000 rows',
-              '  - **THEN** `exportCsv` throws an error.',
-              '',
-            ].join('\n'),
-            'audit/log.md': [
-              '# Export Audit Log',
-              '',
-              '## Purpose & Scope',
-              'Owns immutable download audit records.',
-              '',
-              '## Requirements & Scenarios',
-              '',
-              '### Immutable Operator Timestamp',
-              'Every completed download MUST record an immutable operator timestamp entry.',
-              '',
-            ].join('\n'),
-          },
-        });
-
-        const gate1Round1 = await activeRuntime.gate.submitGate1ForReview(
-          'legacy-export',
-          'task-a-bom',
-        );
-        expect(gate1Round1.round).toBe(1);
-        expect(gate1Round1.riskTier).toBe('yellow');
-        expect(gate1Round1.dispatchedMaintainers).toEqual(['ou_maint_a', 'ou_maint_b']);
-
-        const round1Doc = globalBot.feishu.docs.get(gate1Round1.reviewDocId)!;
-        const round1Plain = globalBot.feishu.extractDocPlainText(gate1Round1.reviewDocId);
-        expect(round1Plain).toContain('Binary `.xlsx` workbook generation');
-        const round1L2Headings = round1Doc.blocks.filter(
-          (b) => b.block_type === DocxBlockType.Heading2,
-        );
-        const round1L3Headings = round1Doc.blocks.filter(
-          (b) => b.block_type === DocxBlockType.Heading3,
-        );
-        expect(round1L2Headings.some((b) => b.heading2?.style?.folded === false)).toBe(true);
-        expect(round1L2Headings.some((b) => b.heading2?.style?.folded === true)).toBe(true);
-        expect(round1L3Headings.every((b) => b.heading3?.style?.folded === true)).toBe(true);
-
-        globalBot.feishu.seedDocComments(gate1Round1.reviewDocId, [
-          {
-            commentId: 'cmt_e2e_1',
-            userId: 'ou_maint_a',
-            isWhole: false,
-            isSolved: false,
-            quote: 'cap exports at 5,000 rows',
-            replies: [{ replyId: 'rep_1', text: 'Raise the batch cap in proposal.md to 10,000 rows.' }],
-          },
-          {
-            commentId: 'cmt_e2e_2',
-            userId: 'ou_maint_a',
-            isWhole: false,
-            isSolved: false,
-            quote:
-              'Every CSV payload MUST start with UTF-8 BOM (`\\uFEFF`) and cap batches at 5,000 rows.',
-            replies: [{ replyId: 'rep_2', text: 'Raise the CSV delta clause cap to 10,000 rows.' }],
-          },
-        ]);
-
-        const revisedProposal = [
-          '# Change Proposal: UTF-8 BOM Prefix, Batch Limit & Audit Log',
-          '',
-          '## Why',
-          'Prepend UTF-8 BOM for Excel compatibility, cap exports at 10,000 rows, and log downloads.',
-          '',
-          '## Affected Capabilities',
-          '- `export/csv.md` (modified)',
-          '- `audit/log.md` (new)',
-          '',
-          '## Out of Scope',
-          '- Binary `.xlsx` workbook generation',
-          '',
-          '## Global Updates',
-          '',
-          '### `spec/OVERVIEW.md`',
-          '',
-          '#### `## 2. Glossary`',
-          '- **BOM CSV**: UTF-8 byte-order-mark prefixed CSV download.',
-          '',
-        ].join('\n');
-
-        const revisedCsvDelta = [
-          '# CSV Export Delta',
-          '',
-          '## ADDED Requirements',
-          '',
-          '### UTF-8 BOM & Batch Row Cap',
-          'Every CSV payload MUST start with UTF-8 BOM (`\\uFEFF`) and cap batches at 10,000 rows.',
-          '',
-          '- **Scenario: Batch exceeds limit**',
-          '  - **WHEN** caller passes more than 10,000 rows',
-          '  - **THEN** `exportCsv` throws an error.',
-          '',
-        ].join('\n');
-
-        fauxOrch.setResponses([
-          fauxAssistantMessage(
-            [
-              fauxToolCall('write', {
-                path: path.join(taskAChangeDir, 'proposal.md'),
-                content: revisedProposal,
-              }),
-              fauxToolCall('write', {
-                path: path.join(taskAChangeDir, 'specs', 'export', 'csv.md'),
-                content: revisedCsvDelta,
-              }),
-            ],
-            { stopReason: 'toolUse' },
-          ),
-          fauxAssistantMessage(
-            [
-              'Raised batch cap to 10,000 rows across proposal.md and specs/export/csv.md.',
-              '',
-              '```json',
-              JSON.stringify(
-                {
-                  resolutions: {
-                    cmt_e2e_1: 'Updated proposal.md batch cap to 10,000 rows.',
-                    cmt_e2e_2: 'Updated specs/export/csv.md clause to 10,000 rows.',
-                  },
-                },
-                null,
-                2,
-              ),
-              '```',
-            ].join('\n'),
-          ),
-        ]);
-
-        await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          action: {
-            value: {
-              approvalSessionId: gate1Round1.approvalSessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              gate: 'gate_1',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.REQUEST_CHANGES,
-            },
-          },
-        });
-        await activeRuntime.gate.whenIdle();
-
-        expect(globalBot.feishu.solvedCommentIds.map((c) => c.commentId)).toEqual([
-          'cmt_e2e_1',
-          'cmt_e2e_2',
-        ]);
-        const taskARound2 = store.readWorkflowState('legacy-export', 'task-a-bom');
-        expect(taskARound2.stage).toBe('plan_review');
-        expect(taskARound2.revisionRound).toBe(2);
-
-        const round2Doc = globalBot.feishu.docs.get(taskARound2.gate1DocToken!)!;
-        const round2Plain = globalBot.feishu.extractDocPlainText(taskARound2.gate1DocToken!);
-        expect(round2Plain).toContain('Revision Delta vs. Last Review (Round 2)');
-        expect(round2Plain).toContain('Updated specs/export/csv.md clause to 10,000 rows.');
-        const untouchedAuditL1 = round2Doc.blocks
-          .filter((b) => b.block_type === DocxBlockType.Heading1)
-          .find((b) =>
-            (b.heading1?.elements.map((e) => e.text_run?.content ?? '').join('') ?? '').includes(
-              'immutable operator timestamp entry',
-            ),
           );
-        expect(untouchedAuditL1?.heading1?.style?.folded).toBe(true);
+        },
+        fauxAssistantMessage('Implementation verified and Acceptance Card posted in-thread.'),
+      ]);
 
-        const gate1Round2Controller = activeRuntime.gate.getActiveApprovalSession(
-          'legacy-export',
-          'task-a-bom',
-          'gate_1',
-        )!;
-        const aliceRound2CardId = gate1Round2Controller
-          .getDispatchedCards()
-          .get('ou_maint_a')!.cardId;
-        const gate1Round2SessionId = extractApprovalSessionIdFromCard(
-          globalBot.feishu.cards.get(aliceRound2CardId),
-        );
-
-        const untickedApprove = await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          action: {
-            value: {
-              approvalSessionId: gate1Round2SessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              gate: 'gate_1',
-              revisionRound: 2,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
-        expect(untickedApprove?.toast?.type).toBe('warning');
-        expect(store.readWorkflowState('legacy-export', 'task-a-bom').stage).toBe('plan_review');
-
-        for (const decisionId of store.readWorkflowState('legacy-export', 'task-a-bom')
-          .flaggedDecisions) {
-          await invokeGatewayCardAction(gateway1, 'legacy-export', {
-            operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+      await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_tick', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_group_owner', name: 'Grace Owner' },
+            context: { open_chat_id: 'oc_export_group', open_message_id: planSessionId },
             action: {
               checked: true,
-              value: {
-                approvalSessionId: gate1Round2SessionId,
-                projectId: 'legacy-export',
-                taskSlug: 'task-a-bom',
-                gate: 'gate_1',
-                revisionRound: 2,
-                action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-                decisionId,
-              },
-            },
-          });
-        }
-
-        const tickedApprove = await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          action: {
-            value: {
-              approvalSessionId: gate1Round2SessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              gate: 'gate_1',
-              revisionRound: 2,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
+              value: { action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER, decisionId: 'utf8_bom' },
             },
           },
-        });
-        expect(tickedApprove?.toast?.type).toBe('success');
+        },
+        { needCheck: false },
+      );
+      const planApproveRes = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_plan_appr', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_group_owner', name: 'Grace Owner' },
+            context: { open_chat_id: 'oc_export_group', open_message_id: planSessionId },
+            action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(planApproveRes.toast?.type).toBe('success');
+      await runtimeRef.gate.whenIdle();
 
-        const bobRound2CardId = gate1Round2Controller
-          .getDispatchedCards()
-          .get('ou_maint_b')!.cardId;
-        expect(JSON.stringify(globalBot.feishu.cards.get(bobRound2CardId))).toContain(
-          'Handled by Maintainer Alice: Approved',
-        );
+      const acceptState = store.readWorkflowState('export-svc', 'add-csv-export');
+      expect(acceptState.stage).toBe('outcome_review');
+      expect(acceptState.acceptanceDocToken).toBeTruthy();
+      expect(hub.uploadedMedia).toHaveLength(1);
 
-        // =====================================================================
-        // 4. MID-FLIGHT CASUAL Q&A, SILENT HEARTBEATS & BOT-STEERED LIVE SPEC
-        //    REVISION (ZERO CODE WORKTREE ROLLBACK), THEN MUST-FIX AUTO-REWORK
-        // =====================================================================
-        await taskAFirstCoderStarted;
-        expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
-        const runningTaskA = store.readWorkflowState('legacy-export', 'task-a-bom');
-        const firstCodeWorktreePath = runningTaskA.codeWorktreePath!;
-        expect(firstCodeWorktreePath).toBeTruthy();
-        expect(runningTaskA.gate1ApprovedSpecCommitSha).toMatch(/^[0-9a-f]{40}$/);
+      // 8. Group Owner clicks `[ Approve ]` on Acceptance Card -> Orchestrator runs `spec-sync`,
+      //    SingleRepoMerger merges onto `main`, tears down worktree, updates Progress + Dashboard + Board Doc!
+      faux.setResponses([
+        async () => {
+          await fs.mkdir(path.join(worktreePath, 'spec', 'specs', 'export'), { recursive: true });
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'OVERVIEW.md'),
+            '# System Overview\n\n- `export/csv.md`: UTF-8 BOM CSV export.\n',
+            'utf8',
+          );
+          await fs.writeFile(
+            path.join(worktreePath, 'spec', 'specs', 'export', 'csv.md'),
+            '# CSV Export\n\n### UTF-8 BOM\nExported CSV files SHALL include UTF-8 BOM.\n',
+            'utf8',
+          );
+          await fs.mkdir(path.join(worktreePath, 'spec', 'changes', 'archive'), { recursive: true });
+          await runGit(worktreePath, [
+            'mv',
+            'spec/changes/add-csv-export',
+            'spec/changes/archive/2026-12-23-add-csv-export',
+          ]);
+          await runGit(worktreePath, ['add', '-A']);
+          await runGit(worktreePath, [
+            'commit',
+            '-m',
+            'sync(add-csv-export): merge spec and archive change',
+          ]);
+          return fauxAssistantMessage('Spec synced and merged cleanly into main.');
+        },
+      ]);
 
-        const progressControllerA = activeRuntime.gate.getProgressCard(
-          'legacy-export',
-          'task-a-bom',
-        )!;
-        const progressCardIdA = progressControllerA.getCardId()!;
-        const updatesBeforeHeartbeat =
-          globalBot.feishu.cardUpdateCounts.get(progressCardIdA) ?? 0;
-        const threadRepliesBeforeHeartbeat = globalBot.feishu.threadReplies.length;
-        await waitForCondition(
-          () =>
-            (globalBot.feishu.cardUpdateCounts.get(progressCardIdA) ?? 0) >
-            updatesBeforeHeartbeat,
-        );
-        expect(globalBot.feishu.threadReplies.length).toBe(threadRepliesBeforeHeartbeat);
+      const acceptMsgId = runtimeRef.gate
+        .getActiveApprovalSession('export-svc', 'add-csv-export', 'acceptance')!
+        .getThreadCard()!.messageId!;
+      const acceptApproveRes = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_accept_appr', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_group_owner', name: 'Grace Owner' },
+            context: { open_chat_id: 'oc_export_group', open_message_id: acceptMsgId },
+            action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(acceptApproveRes.toast?.type).toBe('success');
+      await runtimeRef.gate.whenIdle();
 
-        fauxOrch.setResponses([
-          fauxAssistantMessage(
-            'Coder harness is actively running step 1.1 inside the isolated Code worktree.',
-          ),
-        ]);
-        await gateway1.router.handleIncomingEvent(
-          buildGroupPlainEvent({
-            eventId: 'evt_qa_midflight',
-            messageId: 'om_qa_midflight',
-            chatId: 'oc_export_group',
-            senderId: 'ou_member_2',
-            threadId: runningTaskA.threadId,
-            rootId: 'om_task_a_root',
-            text: 'Which step is running right now?',
-          }),
-        );
-        expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
+      const mergedState = store.readWorkflowState('export-svc', 'add-csv-export');
+      expect(mergedState.stage).toBe('merged');
+      expect(mergedState.codeCommitSha).toBeTruthy();
 
-        const unauthAbandon = await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_member_2', name: 'Dev Two' },
-          action: {
-            value: {
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+      const repoCsv = await fs.readFile(path.join(boundProject.repoPath, 'src', 'csv.ts'), 'utf8');
+      expect(repoCsv).toContain('\\uFEFF');
+      const repoSpec = await fs.readFile(
+        path.join(boundProject.repoPath, 'spec', 'OVERVIEW.md'),
+        'utf8',
+      );
+      expect(repoSpec).toContain('export/csv.md');
+      await expect(fs.access(worktreePath)).rejects.toThrow();
+
+      // 9. Clicking `[ Project Config ]` on the pinned Dashboard Card opens Config Card in `dashboardMessageId` sub-thread!
+      const openCfgRes = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_dash_cfg', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_group_owner' },
+            context: {
+              open_chat_id: 'oc_export_group',
+              open_message_id: boundProject.dashboardMessageId,
             },
-          },
-        });
-        expect(unauthAbandon?.toast?.type).toBe('error');
-        expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
-
-        const taskAAuditSpecPath = path.join(
-          runningTaskA.specWorktreePath!,
-          'changes',
-          'task-a-bom',
-          'specs',
-          'audit',
-          'log.md',
-        );
-        const currentAuditSpec = await fs.readFile(taskAAuditSpecPath, 'utf8');
-        fauxOrch.setResponses([
-          fauxAssistantMessage(
-            [
-              fauxToolCall('write', {
-                path: taskAAuditSpecPath,
-                content: `${currentAuditSpec.trimEnd()}\n- Exported row count SHALL be recorded alongside the immutable operator timestamp entry.\n`,
-              }),
-              fauxToolCall('steer_subagent', {
-                guidance:
-                  'Record exported row count per updated changes/task-a-bom/specs/audit/log.md.',
-              }),
-            ],
-            { stopReason: 'toolUse' },
-          ),
-          fauxAssistantMessage(
-            'Updated changes/task-a-bom/specs/audit/log.md and steered active Coder in-place.',
-          ),
-        ]);
-        await gateway1.router.handleIncomingEvent(
-          buildGroupPlainEvent({
-            eventId: 'evt_steer_midflight',
-            messageId: 'om_steer_midflight',
-            chatId: 'oc_export_group',
-            senderId: 'ou_member_1',
-            threadId: runningTaskA.threadId,
-            rootId: 'om_task_a_root',
-            text: 'Also record the exported row count in audit/log.md.',
-          }),
-        );
-        expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
-
-        releaseTaskAFirstCoderResolve();
-        await activeRuntime.gate.whenIdle();
-
-        expect(coderRoundBySlug.get('task-a-bom')).toBe(3);
-        expect(reviewerRoundBySlug.get('task-a-bom')).toBe(2);
-        const taskACliSessions = recordedBashRequests
-          .filter((r) => r.changeSlug === 'task-a-bom' && r.env?.SPECOVO_CLI_SESSION_ID)
-          .map((r) => r.env!.SPECOVO_CLI_SESSION_ID!);
-        expect(new Set(taskACliSessions).size).toBe(taskACliSessions.length);
-
-        const taskAAtGate2 = store.readWorkflowState('legacy-export', 'task-a-bom');
-        expect(taskAAtGate2.stage).toBe('outcome_review');
-        expect(taskAAtGate2.codeWorktreePath).toBe(firstCodeWorktreePath);
-        expect(taskAAtGate2.riskTier).toBe('yellow');
-        const taskAGate2DocPlain = globalBot.feishu.extractDocPlainText(taskAAtGate2.gate2DocToken!);
-        expect(taskAGate2DocPlain).toContain('Spec Delta Since Gate 1');
-        expect(taskAGate2DocPlain).toContain('changes/task-a-bom/specs/audit/log.md');
-
-        // =====================================================================
-        // 5. CONCURRENT TWO-TASK SPEC-FIRST SERIALIZED MERGE & NATURAL-LANGUAGE
-        //    TASK CODER/REVIEWER OVERRIDE PERSISTENCE
-        // =====================================================================
-        const overlapNotice = await activeRuntime.worktreeManager.scanSiblingCapabilityOverlaps(
-          store.readProjectConfig('legacy-export'),
-          'task-b-quoting',
-          ['export/csv.md'],
-        );
-        expect(overlapNotice.some((o) => o.siblingSlug === 'task-a-bom')).toBe(true);
-
-        const taskB = await activeRuntime.gate.startWorkflowIntake({
-          projectId: 'legacy-export',
-          slug: 'task-b-quoting',
-          threadId: 'omt_task_b',
-          rootMessageId: 'om_task_b_root',
-          requesterId: 'ou_member_2',
-          requesterName: 'Dev Two',
-          title: 'Quote CSV Cells with CRLF',
-          plannedCapabilities: ['export/quoting.md'],
-        });
-
-        // Persist user natural-language `coder` (`pi / openai-codex/gpt-5 / high`) & `reviewer` (`codex`) override on Task B!
-        store.updateWorkflowState('legacy-export', 'task-b-quoting', (cur) => ({
-          ...cur,
-          coder: { harness: 'pi', model: 'openai-codex/gpt-5', thinkingLevel: 'high' },
-          reviewer: { harness: 'codex' },
-        }));
-
-        await writeChangeFilesInWorktree({
-          specWorktreePath: taskB.specWorktreePath!,
-          slug: 'task-b-quoting',
-          proposalMd: [
-            '# Change Proposal: Quote CSV Cells with CRLF',
-            '',
-            '## Why',
-            'Wrap every CSV cell in RFC 4180 double quotes.',
-            '',
-            '## Affected Capabilities',
-            '- `export/quoting.md` (new)',
-            '',
-            '## Out of Scope',
-            '- Custom delimiter characters',
-            '',
-          ].join('\n'),
-          tasksMd: '- [ ] 1.1 Quote CSV cells with CRLF\n',
-          deltaSpecs: {
-            'export/quoting.md': [
-              '# CSV Cell Quoting',
-              '',
-              '## Purpose & Scope',
-              'Owns RFC 4180 cell quoting.',
-              '',
-              '## Requirements & Scenarios',
-              '',
-              '### Double-Quoted Cells',
-              'Every cell SHALL be wrapped in double quotes with CRLF row endings.',
-              '',
-            ].join('\n'),
-          },
-        });
-
-        const gate1B = await activeRuntime.gate.submitGate1ForReview(
-          'legacy-export',
-          'task-b-quoting',
-        );
-        expect(gate1B.riskTier).toBe('green');
-        await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          action: {
-            value: {
-              approvalSessionId: gate1B.approvalSessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-b-quoting',
-              gate: 'gate_1',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
-        await activeRuntime.gate.whenIdle();
-        expect(store.readWorkflowState('legacy-export', 'task-b-quoting').stage).toBe('outcome_review');
-
-        // Verify Task B's natural-language `pi` coder override reached the execution harness (`SPECOVO_CLI_HARNESS=pi`)!
-        const taskBCoderRequests = recordedBashRequests.filter(
-          (r) =>
-            r.changeSlug === 'task-b-quoting' &&
-            r.command.includes('Execute spec-apply for approved change'),
-        );
-        expect(taskBCoderRequests.length).toBeGreaterThanOrEqual(1);
-        expect(taskBCoderRequests[0]?.env?.SPECOVO_CLI_HARNESS).toBe('pi');
-        expect(taskBCoderRequests[0]?.command).toContain("'pi' '--model' 'openai-codex/gpt-5'");
-
-        // Task B's natural-language override is persisted in state/task-b-quoting.jsonc!
-        expect(store.readWorkflowState('legacy-export', 'task-b-quoting').coder).toMatchObject({
-          harness: 'pi',
-          model: 'openai-codex/gpt-5',
-          thinkingLevel: 'high',
-        });
-
-        // Regular Member (`ou_member_2`) attempting DM approval on Task A is rejected!
-        const gate2AController = activeRuntime.gate.getActiveApprovalSession(
-          'legacy-export',
-          'task-a-bom',
-          'gate_2',
-        )!;
-        const aliceGate2ACardId = gate2AController.getDispatchedCards().get('ou_maint_a')!.cardId;
-        const gate2ASessionId = extractApprovalSessionIdFromCard(
-          globalBot.feishu.cards.get(aliceGate2ACardId),
-        );
-        const memberTry = await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_member_2', name: 'Dev Two' },
-          action: {
-            value: {
-              approvalSessionId: gate2ASessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              gate: 'gate_2',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
-        expect(memberTry?.toast?.type).toBe('error');
-        expect(store.readWorkflowState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
-
-        // Maintainer Alice attempts direct approve on `🟡` Task A without ticking checkers -> blocked!
-        const uncheckedTry = await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          action: {
-            value: {
-              approvalSessionId: gate2ASessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              gate: 'gate_2',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
-        expect(uncheckedTry?.toast?.type).toBe('warning');
-        expect(store.readWorkflowState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
-
-        // Maintainer Alice ticks every flagged yellow decision and approves Gate 2 on Task A!
-        const taskABeforeGate2Approve = store.readWorkflowState('legacy-export', 'task-a-bom');
-        for (const decisionId of taskABeforeGate2Approve.flaggedDecisions) {
-          await invokeGatewayCardAction(gateway1, 'legacy-export', {
-            operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
             action: {
-              checked: true,
               value: {
-                approvalSessionId: gate2ASessionId,
-                projectId: 'legacy-export',
-                taskSlug: 'task-a-bom',
-                gate: 'gate_2',
-                revisionRound: 1,
-                action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-                decisionId,
+                projectId: 'export-svc',
+                action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
               },
             },
-          });
-        }
-        await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
-          action: {
-            value: {
-              approvalSessionId: gate2ASessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-a-bom',
-              gate: 'gate_2',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(openCfgRes.toast?.content).toContain('in thread');
+      expect(
+        hub.threadReplies.some(
+          (r) => r.replyToMessageId === boundProject.dashboardMessageId && r.cardId,
+        ),
+      ).toBe(true);
+
+      // 10. 2-step Dashboard `[ Revert ]` reverts the merged commit atomically!
+      await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_rev_1', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_group_owner' },
+            context: { open_chat_id: 'oc_export_group' },
+            action: {
+              value: {
+                projectId: 'export-svc',
+                taskSlug: 'add-csv-export',
+                tab: 'history',
+                page: 1,
+                action: DASHBOARD_CARD_ACTIONS.BEGIN_REVERT,
+              },
             },
           },
-        });
-        await activeRuntime.gate.whenIdle();
-
-        const mergedTaskA = store.readWorkflowState('legacy-export', 'task-a-bom');
-        expect(mergedTaskA.stage).toBe('merged');
-        expect(mergedTaskA.specCommitSha).toBeTruthy();
-        expect(mergedTaskA.codeCommitSha).toBeTruthy();
-        const archivedCardAJson = JSON.stringify(globalBot.feishu.cards.get(progressCardIdA));
-        expect(archivedCardAJson).toContain('Merged');
-        expect(archivedCardAJson).not.toContain('Revert');
-
-        // Approve Gate 2 on concurrent Task B -> Spec-first sync + Coder & fresh Reviewer reconciliation!
-        const gate2BController = activeRuntime.gate.getActiveApprovalSession(
-          'legacy-export',
-          'task-b-quoting',
-          'gate_2',
-        )!;
-        const bobGate2BCardId = gate2BController.getDispatchedCards().get('ou_maint_b')!.cardId;
-        const gate2BSessionId = extractApprovalSessionIdFromCard(
-          globalBot.feishu.cards.get(bobGate2BCardId),
-        );
-        await invokeGatewayCardAction(gateway1, 'legacy-export', {
-          operator: { open_id: 'ou_maint_b', name: 'Maintainer Bob' },
-          action: {
-            value: {
-              approvalSessionId: gate2BSessionId,
-              projectId: 'legacy-export',
-              taskSlug: 'task-b-quoting',
-              gate: 'gate_2',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
+        },
+        { needCheck: false },
+      );
+      const revConfirm = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_rev_2', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_group_owner' },
+            context: { open_chat_id: 'oc_export_group' },
+            action: {
+              value: {
+                projectId: 'export-svc',
+                taskSlug: 'add-csv-export',
+                tab: 'history',
+                page: 1,
+                action: DASHBOARD_CARD_ACTIONS.CONFIRM_REVERT,
+              },
             },
           },
-        });
-        await activeRuntime.gate.whenIdle();
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(revConfirm.toast?.type).toBe('success');
+      expect(store.readWorkflowState('export-svc', 'add-csv-export').stage).toBe('reverted');
+      await expect(fs.access(path.join(boundProject.repoPath, 'src', 'csv.ts'))).rejects.toThrow();
 
-        expect(reconciliationCoderRan).toBe(true);
-        expect(reconciliationReviewerRan).toBe(true);
+      // 11. Graceful SIGTERM shutdown + fresh restart with `git worktree repair` migration self-healing!
+      signals.emit('SIGTERM', 'SIGTERM');
+      await daemon.waitUntilStopped();
 
-        const mergedTaskB = store.readWorkflowState('legacy-export', 'task-b-quoting');
-        expect(mergedTaskB.stage).toBe('merged');
-        expect(mergedTaskB.specCommitSha).toBeTruthy();
-        expect(mergedTaskB.codeCommitSha).toBeTruthy();
-        expect(await getRefSha(exportRepoPath, 'refs/heads/release')).toBe(
-          mergedTaskB.codeCommitSha,
-        );
+      const mgr = new SingleWorktreeManager({ store });
+      const prov2 = await mgr.provisionWorktree({ project: boundProject, slug: 'migrated-task' });
+      await fs.writeFile(
+        path.join(prov2.worktreePath, '.git'),
+        'gitdir: /old-server/repos/export-svc/.git/worktrees/migrated-task\n',
+        'utf8',
+      );
 
-        const reconciledExportTs = await fs.readFile(
-          path.join(exportRepoPath, 'src', 'export.ts'),
-          'utf8',
-        );
-        expect(reconciledExportTs).toContain('UTF8_BOM');
-        expect(reconciledExportTs).toContain('MAX_BATCH_ROWS = 10_000');
-        expect(reconciledExportTs).toContain('map((c) => `"${c}"`)');
-        expect(reconciledExportTs).not.toContain('<<<<<<<');
-
-        // =====================================================================
-        // 6. LOCAL SYMMETRIC OVERRIDES & MAINTAINER PAIRED GIT REVERT
-        // =====================================================================
-        const exportOverridePath = store.paths.projectOverrideConfigPath('legacy-export');
-        const editedOverrideJsonc = [
-          '// Local operator override referencing https://open.feishu.cn/*keep-inside-string*/',
-          '{',
-          '  "$schema": "../../schemas/config.schema.json",',
-          '  "development": {',
-          '    "coder": { "harness": "claude", "model": "claude-opus-4-6" },',
-          '    "reviewer": { "harness": "agy" }',
-          '  }',
-          '}',
-          '',
-        ].join('\n');
-        await fs.writeFile(exportOverridePath, editedOverrideJsonc, 'utf8');
-        expect(store.readProjectOverrideConfig('legacy-export')?.development?.reviewer).toEqual({
-          harness: 'agy',
-        });
-
-        // Maintainer-only paired `git revert` reverts Task B cleanly while preserving Task A!
-        const unauthRevert = await activeRuntime.gate.revertMergedTask({
-          projectId: 'legacy-export',
-          taskSlug: 'task-b-quoting',
-          operatorId: 'ou_member_1',
-          specCommitSha: mergedTaskB.specCommitSha!,
-          codeCommitSha: mergedTaskB.codeCommitSha!,
-        });
-        expect(unauthRevert.ok).toBe(false);
-
-        const revertOk = await activeRuntime.gate.revertMergedTask({
-          projectId: 'legacy-export',
-          taskSlug: 'task-b-quoting',
-          operatorId: 'ou_maint_a',
-          specCommitSha: mergedTaskB.specCommitSha!,
-          codeCommitSha: mergedTaskB.codeCommitSha!,
-        });
-        expect(revertOk.ok).toBe(true);
-
-        const revertedTaskB = store.readWorkflowState('legacy-export', 'task-b-quoting');
-        expect(revertedTaskB.stage).toBe('reverted');
-        expect(revertedTaskB.revertSpecCommitSha).toBeTruthy();
-        expect(revertedTaskB.revertCodeCommitSha).toBeTruthy();
-
-        const codeAfterRevertB = await fs.readFile(
-          path.join(exportRepoPath, 'src', 'export.ts'),
-          'utf8',
-        );
-        expect(codeAfterRevertB).toContain('UTF8_BOM');
-        expect(codeAfterRevertB).not.toContain('map((c) => `"${c}"`)');
-
-        const specRepoExportPath = activeRuntime.worktreeManager.getSpecRepoPath('legacy-export');
-        await expect(
-          fs.access(path.join(specRepoExportPath, 'specs', 'export', 'quoting.md')),
-        ).rejects.toThrow();
-
-        // =====================================================================
-        // 7. SPECOVO DOCTOR / STATUS (INCLUDING BUILT BIN.JS) & DAEMON RESTART
-        // =====================================================================
-        holdRestartTask = true;
-        fauxOrch.setResponses([
-          fauxAssistantMessage(
-            'Captured percentage rollout rule requirement for `greenfield-flags`.',
-          ),
-        ]);
-        await gateway1.router.handleIncomingEvent(
-          buildGroupMentionEvent({
-            eventId: 'evt_flags_feature_1',
-            messageId: 'om_flags_feature_root',
-            chatId: 'oc_flags_group',
-            senderId: 'ou_flags_member',
-            botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'add rollout rule',
-          }),
-        );
-
-        const rolloutTask = store.readWorkflowState('greenfield-flags', 'add-rollout-rule');
-        await writeChangeFilesInWorktree({
-          specWorktreePath: rolloutTask.specWorktreePath!,
-          slug: 'add-rollout-rule',
-          proposalMd: [
-            '# Change Proposal: Add Percentage Rollout Rule',
-            '',
-            '## Why',
-            'Support deterministic percentage bucket evaluation.',
-            '',
-            '## Affected Capabilities',
-            '- `flags/rollout.md` (new)',
-            '',
-            '## Out of Scope',
-            '- Remote streaming push',
-            '',
-          ].join('\n'),
-          tasksMd: '- [ ] 1.1 Implement percentage rollout evaluator\n',
-          deltaSpecs: {
-            'flags/rollout.md': [
-              '# Percentage Rollout',
-              '',
-              '## Purpose & Scope',
-              'Evaluates deterministic percentage cohorts.',
-              '',
-              '## Requirements & Scenarios',
-              '',
-              '### Deterministic Cohort Hash',
-              'Rollout evaluation MUST return identical boolean results for the same subject key.',
-              '',
-            ].join('\n'),
-          },
-        });
-
-        const rolloutG1 = await activeRuntime.gate.submitGate1ForReview(
-          'greenfield-flags',
-          'add-rollout-rule',
-        );
-        await invokeGatewayCardAction(gateway1, 'greenfield-flags', {
-          operator: { open_id: 'ou_flags_owner', name: 'Flags Owner' },
-          action: {
-            value: {
-              approvalSessionId: rolloutG1.approvalSessionId,
-              projectId: 'greenfield-flags',
-              taskSlug: 'add-rollout-rule',
-              gate: 'gate_1',
-              revisionRound: 1,
-              action: APPROVAL_CARD_ACTIONS.APPROVE,
-            },
-          },
-        });
-        await restartTaskCoderStarted;
-        expect(store.readWorkflowState('greenfield-flags', 'add-rollout-rule').stage).toBe('coding');
-
-        // 7A. Verify `specovo doctor` and `specovo status` (both programmatic & real built `dist/cli/bin.js`)!
-        const doctorOut = new MemoryStream();
-        const doctorExit = await runSpecovoCli(
-          ['doctor', '--home', specovoHome, '--json', '--allow-node24'],
-          {
-            env,
-            probe: new FakeHostProbe({ nodeVersion: process.versions.node }),
-            stdout: doctorOut,
-            stderr: new MemoryStream(),
-          },
-        );
-        expect(doctorExit).toBe(0);
-        const doctorJson = JSON.parse(doctorOut.text) as Awaited<ReturnType<typeof runDoctor>>;
-        expect(doctorJson.ok).toBe(true);
-        expect(doctorOut.text).not.toContain('global-feishu-bot-secret-in-dotenv-only');
-        expect(doctorOut.text).not.toContain('faux-orch-key-in-dotenv-only');
-
-        const statusSnapshot = collectStatus({ homeDir: specovoHome, env });
-        expect(statusSnapshot.daemon.state).toBe('running');
-        expect(statusSnapshot.feishuBot.configured).toBe(true);
-        expect(statusSnapshot.projects.map((p) => p.id)).toEqual([
-          'billing-svc',
-          'greenfield-flags',
-          'legacy-export',
-        ]);
-        const exportStatus = statusSnapshot.projects.find((p) => p.id === 'legacy-export')!;
-        expect(exportStatus.defaults?.coder).toBe('claude/claude-opus-4-6');
-        expect(exportStatus.defaults?.reviewer).toBe('agy');
-
-        const builtBinPath = path.resolve(process.cwd(), 'dist', 'cli', 'bin.js');
-        const binStatusResult = await execFileAsync(
-          process.execPath,
-          [builtBinPath, 'status', '--home', specovoHome, '--json'],
-          { env },
-        );
-        const binStatusJson = JSON.parse(binStatusResult.stdout) as {
-          daemon: { state: string };
-          projects: Array<{ id: string; initialized: boolean }>;
-        };
-        expect(binStatusJson.daemon.state).toBe('running');
-        expect(binStatusJson.projects).toEqual([
-          expect.objectContaining({ id: 'billing-svc', initialized: false }),
-          expect.objectContaining({ id: 'greenfield-flags', initialized: true }),
-          expect.objectContaining({ id: 'legacy-export', initialized: true }),
-        ]);
-
-        // Verify zero SpecOvO metadata pollution inside all 3 Target Code Repositories!
-        for (const repoDir of [flagsRepoPath, exportRepoPath, billingRepoPath]) {
-          const entries = await fs.readdir(repoDir);
-          expect(entries).not.toContain('.specovo');
-          expect(entries).not.toContain('spec');
-          expect(entries).not.toContain('project.jsonc');
-          expect(entries).not.toContain('config.jsonc');
-          expect(entries).not.toContain('.env');
-        }
-      } finally {
-        signals1.emit('SIGTERM', 'SIGTERM');
-        const stopSummary1 = await daemon1.waitUntilStopped();
-        expect(stopSummary1.errors).toEqual([]);
-        expect(globalBot.wsClient.closed).toBe(1);
-      }
-
-      // 7C. Restart second `SpecovoDaemon` -> recovers `pi-durable` thread session & active progress-card heartbeat!
-      holdRestartTask = false;
       const signals2 = new EventEmitter() as EventEmitter & SignalTarget;
-      let recoveredRuntime!: SpecovoWorkflowRuntime;
-
       const daemon2 = new SpecovoDaemon({
         homeDir: specovoHome,
-        env,
-        logger: new SilentDaemonLogger(),
+        env: {
+          PATH: process.env.PATH,
+          HOME: tempRoot,
+          FEISHU_APP_SECRET: 'e2e-feishu-secret',
+          FAUX_API_KEY: 'e2e-api-key',
+        },
+        logger,
         signals: signals2,
         allowNode24: true,
+        workflow: { models, useHerdrSupervisor: false },
         gatewayOverrides: {
-          syncRolesOnStart: false,
-          createSdkClient: () => globalBot.feishu.client,
-          createWsClient: () => globalBot.wsClient,
+          createSdkClient: () => hub.client,
+          createWsClient: () => hub.wsClient,
           createEventDispatcher: () =>
             new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
         },
-        workflow: {
-          models,
-          auditorModel,
-          bashExecutor,
-          orchestrateLifecycleViaBot: false,
-          lazyChangeIntake: false,
-          legacyBootstrapSkill,
-          resolveMemberName,
-          progressHeartbeatIntervalMs: 40,
-          onRuntimeCreated: (rt) => {
-            recoveredRuntime = rt;
-          },
-        },
       });
-
       await daemon2.start();
-      try {
-        expect(daemon2.getRecoveredSessions()).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              projectId: 'greenfield-flags',
-              slug: 'add-rollout-rule',
-              outcome: 'resumed',
-            }),
-          ]),
-        );
-        expect(daemon2.getRecoveredHeartbeats()).toEqual([
-          {
-            projectId: 'greenfield-flags',
-            slug: 'add-rollout-rule',
-            outcome: 'resumed',
-          },
-        ]);
+      const repairedPointer = await fs.readFile(path.join(prov2.worktreePath, '.git'), 'utf8');
+      expect(repairedPointer).not.toContain('/old-server/');
+      const statusRes = await runGit(prov2.worktreePath, ['status', '--porcelain']);
+      expect(statusRes.exitCode).toBe(0);
 
-        let seenRestartHistory = '';
-        fauxOrch.setResponses([
-          (ctx) => {
-            seenRestartHistory = JSON.stringify(ctx.messages);
-            return fauxAssistantMessage(
-              'Resumed percentage rollout thread cleanly after daemon restart.',
-            );
-          },
-        ]);
-
-        const persistedRollout = store.readWorkflowState('greenfield-flags', 'add-rollout-rule');
-        const gateway2 = daemon2.getGateway() as unknown as MultiProjectFeishuGateway;
-        await gateway2.router.handleIncomingEvent(
-          buildGroupPlainEvent({
-            eventId: 'evt_after_restart_1',
-            messageId: 'om_after_restart_1',
-            chatId: 'oc_flags_group',
-            senderId: 'ou_flags_owner',
-            threadId: persistedRollout.threadId,
-            rootId: 'om_flags_feature_root',
-            text: 'Confirming session state after daemon restart.',
-          }),
-        );
-
-        expect(seenRestartHistory).toContain('add rollout rule');
-        expect(
-          recoveredRuntime.orchestrator.isThreadActiveInMemory(
-            'greenfield-flags',
-            persistedRollout.threadId,
-          ),
-        ).toBe(true);
-      } finally {
-        signals2.emit('SIGINT', 'SIGINT');
-        const stopSummary2 = await daemon2.waitUntilStopped();
-        expect(stopSummary2.errors).toEqual([]);
+      signals2.emit('SIGINT', 'SIGINT');
+      await daemon2.waitUntilStopped();
+    } finally {
+      if (daemon.state !== 'stopped') {
+        await daemon.stop('cleanup');
       }
-    },
-    30_000,
-  );
+    }
+  }, 45_000);
 });

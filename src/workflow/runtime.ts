@@ -3,16 +3,17 @@ import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import {
   ThreadOrchestratorManager,
-  inspectGate1PackageReadiness,
-  readProposalDigest,
-  type LegacySpecBootstrapSkillHook,
   type SandboxedBashExecutor,
 } from '../agents/index.js';
 import {
   BwrapSandbox,
-  DualWorktreeManager,
-  SpecFirstMerger,
+  SingleRepoMerger,
+  SingleWorktreeManager,
 } from '../execution/index.js';
+import {
+  defaultStreamingReplyFoldRegistry,
+  type StreamingReplyFoldRegistry,
+} from '../feishu/cards/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import type {
   FeishuCardActionResponse,
@@ -23,7 +24,6 @@ import type {
 import type { SpecovoStore, WorkflowState } from '../storage/index.js';
 import type { BotControlServer } from './bot-control.js';
 import { GateWorkflowEngine } from './gate-workflow.js';
-import { ProjectOnboardingWorkflow } from './onboarding-workflow.js';
 import {
   streamOrchestratorTurnInThread,
   type ThreadAliasRegistrar,
@@ -41,31 +41,27 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly botControl?: BotControlServer;
   /**
    * When true (default when `botControl` is provided), new bound-group `@Bot` threads start
-   * in lightweight read-only mode without eagerly allocating a change state or Git worktree;
-   * `Orchestrator` calls `specovo-bot start <workflow-slug>` only for actual workflow requests.
+   * without eagerly allocating a workflow state or Git worktree; `Orchestrator` runs
+   * `specovo-bot start <workflow-slug>` only for actual workflow requests.
    */
   readonly lazyChangeIntake?: boolean;
   readonly models: Models;
-  readonly auditorModel?: ModelRef;
   readonly subagentModel?: ModelRef;
-  readonly worktreeManager?: DualWorktreeManager;
-  readonly merger?: SpecFirstMerger;
+  readonly worktreeManager?: SingleWorktreeManager;
+  readonly merger?: SingleRepoMerger;
   readonly sandbox?: BwrapSandbox;
   readonly bashExecutor?: SandboxedBashExecutor;
   readonly useHerdrSupervisor?: boolean;
   readonly orchestrateLifecycleViaBot?: boolean;
-  readonly enableOrchestratorSpecSync?: boolean;
-  readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
+  readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
-  readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
   readonly idleHibernationMs?: number;
   readonly safetyMaxRounds?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
   readonly remindCooldownMs?: number;
   readonly cloudDocsDomainOrigin?: string;
-  readonly preInitBlockMessage?: string;
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly now?: () => Date;
   readonly logger?: WorkflowLogger;
@@ -73,14 +69,14 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
 
 export interface SpecovoWorkflowRuntime {
   readonly store: SpecovoStore;
-  readonly worktreeManager: DualWorktreeManager;
-  readonly merger: SpecFirstMerger;
+  readonly worktreeManager: SingleWorktreeManager;
+  readonly merger: SingleRepoMerger;
   readonly sandbox: BwrapSandbox;
   readonly bashExecutor: SandboxedBashExecutor;
   readonly worktreePort: WorkflowWorktreePort;
   readonly orchestrator: ThreadOrchestratorManager;
   readonly gate: GateWorkflowEngine;
-  readonly onboarding: ProjectOnboardingWorkflow;
+  readonly foldRegistry: StreamingReplyFoldRegistry;
   handleRoutedTurn(turn: RoutedOrchestratorTurn): Promise<void>;
   handleCardAction(event: FeishuCardActionTriggerEvent): Promise<FeishuCardActionResponse>;
   dispose(): Promise<void>;
@@ -116,10 +112,8 @@ function extractAsciiAlnumTokens(input: string): string[] {
 }
 
 /**
- * Derives a deterministic, filesystem-safe ASCII `kebab-case` task slug for initial
- * thread intake without ASCII-stripping regexes that collapse Chinese requests into
- * colliding generic `"task"` slugs: uses readable identifier tokens when present and
- * falls back cleanly to a deterministic thread-scoped `req-<8hex>` stem for pure CJK prompts.
+ * Derives a deterministic, filesystem-safe ASCII `kebab-case` workflow slug for eager intake
+ * (used when `lazyChangeIntake: false`), falling back cleanly to `req-<8hex>` for pure CJK prompts.
  */
 export function deriveTaskSlugFromPrompt(
   promptText: string,
@@ -156,7 +150,10 @@ export function deriveTaskSlugFromPrompt(
   return `${withThread}-${counter}`;
 }
 
-function findActiveChangeByThread(tasks: readonly WorkflowState[], threadId: string): WorkflowState | undefined {
+function findActiveChangeByThread(
+  tasks: readonly WorkflowState[],
+  threadId: string,
+): WorkflowState | undefined {
   return tasks.find(
     (task) =>
       task.threadId === threadId &&
@@ -167,17 +164,19 @@ function findActiveChangeByThread(tasks: readonly WorkflowState[], threadId: str
 }
 
 /**
- * Assembles the complete Phase-5 SpecOvO workflow stack (`WorkflowWorktreePort`,
- * `ThreadOrchestratorManager`, `GateWorkflowEngine`, and `ProjectOnboardingWorkflow`)
- * over a shared `SpecovoStore`, `DualWorktreeManager`, `BwrapSandbox`, and `SpecFirstMerger`.
+ * Assembles the SpecOvO single-worktree workflow stack (`WorkflowWorktreePort`,
+ * `ThreadOrchestratorManager`, `GateWorkflowEngine`) over a shared `SpecovoStore`,
+ * `SingleWorktreeManager`, `BwrapSandbox`, and `SingleRepoMerger`.
  */
 export function createSpecovoWorkflowRuntime(
   options: CreateSpecovoWorkflowRuntimeOptions,
 ): SpecovoWorkflowRuntime {
   const nowFn = options.now ?? (() => new Date());
-  const worktreeManager = options.worktreeManager ?? new DualWorktreeManager({ store: options.store });
+  const foldRegistry = options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
+  const worktreeManager =
+    options.worktreeManager ?? new SingleWorktreeManager({ store: options.store });
   const merger =
-    options.merger ?? new SpecFirstMerger({ store: options.store, worktreeManager });
+    options.merger ?? new SingleRepoMerger({ store: options.store, worktreeManager });
   const sandbox = options.sandbox ?? new BwrapSandbox();
   const hasInjectedBashExecutor = options.bashExecutor !== undefined;
   const bashExecutor =
@@ -185,7 +184,7 @@ export function createSpecovoWorkflowRuntime(
   const effectiveUseHerdrSupervisor =
     options.useHerdrSupervisor ?? !hasInjectedBashExecutor;
   const effectiveOrchestrateLifecycleViaBot =
-    options.orchestrateLifecycleViaBot ?? Boolean(effectiveUseHerdrSupervisor);
+    options.orchestrateLifecycleViaBot ?? true;
   const worktreePort = new WorkflowWorktreePort({
     store: options.store,
     worktreeManager,
@@ -215,7 +214,6 @@ export function createSpecovoWorkflowRuntime(
     globalAdmins: () => options.store.readFeishuConfig().globalAdmins,
     bashExecutor,
     worktreePort,
-    ...(options.legacyBootstrapSkill ? { legacyBootstrapSkill: options.legacyBootstrapSkill } : {}),
     ...(options.idleHibernationMs !== undefined
       ? { idleHibernationMs: options.idleHibernationMs }
       : {}),
@@ -236,7 +234,7 @@ export function createSpecovoWorkflowRuntime(
         }));
         await gateRef?.refreshProjectDashboard(projectId);
       } catch {
-        // Non-fatal if task state is not registered yet.
+        // Non-fatal if workflow state is not registered yet.
       }
     },
     onSubagentProgress: (event) => {
@@ -256,18 +254,16 @@ export function createSpecovoWorkflowRuntime(
     worktreePort,
     getClient: options.getClient,
     models: options.models,
-    ...(options.auditorModel ? { auditorModel: options.auditorModel } : {}),
+    ...(options.botControl ? { botControl: options.botControl } : {}),
+    foldRegistry,
     ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
     bashExecutor,
     useHerdrSupervisor: effectiveUseHerdrSupervisor,
     orchestrateLifecycleViaBot: effectiveOrchestrateLifecycleViaBot,
-    ...(options.enableOrchestratorSpecSync !== undefined
-      ? { enableOrchestratorSpecSync: options.enableOrchestratorSpecSync }
-      : {}),
     ...(options.dashboard ? { dashboard: options.dashboard } : {}),
     ...(options.getMirror ? { getMirror: options.getMirror } : {}),
     ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
-    ...(options.onProjectInitialized ? { onProjectInitialized: options.onProjectInitialized } : {}),
+    ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
     ...(options.safetyMaxRounds !== undefined ? { safetyMaxRounds: options.safetyMaxRounds } : {}),
     ...(options.heartbeatIntervalMs !== undefined
       ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
@@ -286,40 +282,8 @@ export function createSpecovoWorkflowRuntime(
   });
   gateRef = gate;
 
-  const onboarding = new ProjectOnboardingWorkflow({
-    store: options.store,
-    worktreeManager,
-    orchestrator,
-    gate,
-    ...(options.dashboard ? { dashboard: options.dashboard } : {}),
-    worktreePort,
-    getClient: options.getClient,
-    ...(options.legacyBootstrapSkill ? { legacyBootstrapSkill: options.legacyBootstrapSkill } : {}),
-    ...(options.preInitBlockMessage ? { preInitBlockMessage: options.preInitBlockMessage } : {}),
-    ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
-    now: nowFn,
-    ...(options.logger ? { logger: options.logger } : {}),
-  });
-
-  orchestrator.setApprovedSpecCommitRecorder(({ projectId, changeSlug, commitSha }) => {
-    try {
-      options.store.updateWorkflowState(projectId, changeSlug, (current) => ({
-        ...current,
-        latestApprovedSpecCommitSha: commitSha,
-        updatedAt: nowFn().toISOString(),
-      }));
-    } catch {
-      // Task may not be registered yet during early pre-Gate-1 intake.
-    }
-  });
-
   const handleRoutedTurn = async (turn: RoutedOrchestratorTurn): Promise<void> => {
     const project = options.store.readProjectConfig(turn.projectId);
-    if (!project.initialized || turn.isInitialization) {
-      await onboarding.handleRoutedTurn(turn);
-      return;
-    }
-
     const lazyIntake = options.lazyChangeIntake ?? Boolean(options.botControl);
     const botTurnEnv = options.botControl?.buildOrchestratorTurnEnv({
       scope: 'bound_group',
@@ -349,17 +313,15 @@ export function createSpecovoWorkflowRuntime(
     }
 
     const wasBlockedBeforeTurn = task?.stage === 'blocked';
-    const proposalDigestBefore =
-      task?.specWorktreePath
-        ? await readProposalDigest(task.specWorktreePath, task.slug)
-        : undefined;
-    const readinessBefore =
-      task?.specWorktreePath
-        ? await inspectGate1PackageReadiness(task.specWorktreePath, task.slug)
-        : undefined;
+    const worktreePath = task
+      ? worktreeManager.getWorktreePath(project.name, task.slug)
+      : undefined;
+    const artifactsDirPath = task
+      ? worktreeManager.getArtifactsPath(project.name, task.slug)
+      : undefined;
     const effectiveMessageText =
       task && wasBlockedBeforeTurn
-        ? `[System Notice: Change "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
+        ? `[System Notice: Workflow "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
         : turn.text;
 
     const result = await streamOrchestratorTurnInThread({
@@ -370,18 +332,10 @@ export function createSpecovoWorkflowRuntime(
       initialStatus: wasBlockedBeforeTurn
         ? 'Processing recovery guidance...'
         : 'Analyzing request...',
+      foldRegistry,
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
-      runTurn: (onToolStep, onTextSnapshot) => {
-        const sandboxStage = !task
-          ? ('read_only' as const)
-          : task.stage === 'merging'
-            ? ('post_gate_2_sync' as const)
-            : task.codeWorktreePath
-              ? ('post_gate_1' as const)
-              : ('pre_gate_1' as const);
-        const approvedSpecSha =
-          task?.latestApprovedSpecCommitSha ?? task?.gate1ApprovedSpecCommitSha;
-        return orchestrator.handleThreadMessage({
+      runTurn: (onToolStep, onTextSnapshot) =>
+        orchestrator.handleThreadMessage({
           projectConfig: project,
           threadId: turn.threadId,
           senderId: turn.senderId,
@@ -389,15 +343,14 @@ export function createSpecovoWorkflowRuntime(
           messageText: effectiveMessageText,
           messageId: turn.messageId,
           ...(task ? { changeSlug: task.slug } : {}),
-          ...(task?.specWorktreePath ? { specWorktreePath: task.specWorktreePath } : {}),
-          ...(task?.codeWorktreePath ? { codeWorktreePath: task.codeWorktreePath } : {}),
-          sandboxStage,
-          ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
+          ...(worktreePath
+            ? { specWorktreePath: worktreePath, codeWorktreePath: worktreePath }
+            : {}),
+          ...(artifactsDirPath ? { artifactsDirPath } : {}),
           ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
           onToolStep,
           onTextSnapshot,
-        });
-      },
+        }),
     });
 
     // Re-check whether `specovo-bot start <workflow-slug>` promoted this thread during the turn.
@@ -405,7 +358,6 @@ export function createSpecovoWorkflowRuntime(
       task = findActiveChangeByThread(options.store.listWorkflows(project.name), turn.threadId);
     }
     if (!task) {
-      // Casual Q&A, greeting, or config/dashboard card request — zero change state or worktree created!
       return;
     }
 
@@ -413,7 +365,7 @@ export function createSpecovoWorkflowRuntime(
       const progress = gate.getProgressCard(project.name, task.slug);
       await progress?.updateProgress({
         currentAction:
-          'Live steer delivered; Coder applying incremental updates in existing Code worktree',
+          'Live steer delivered; Coder applying incremental updates in existing workflow worktree',
       });
       await gate.refreshProjectDashboard(project.name);
       return;
@@ -421,38 +373,6 @@ export function createSpecovoWorkflowRuntime(
 
     if (wasBlockedBeforeTurn) {
       await gate.tryContextualThreadRetry(project.name, task.slug, turn.senderId, turn.text);
-      return;
-    }
-
-    // Post-turn canonical disk readiness check: if Orchestrator authored or completed a valid,
-    // converged change package during this turn (with zero open questions), automatically
-    // submit Gate 1 for Maintainer review without requiring a bespoke submission tool.
-    if (
-      result.interviewQuestionCount === 0 &&
-      !result.spawnedAsyncSubagentId &&
-      !orchestrator.getActiveBackgroundSubagent(project.name, turn.threadId)
-    ) {
-      const latestTask = options.store.readWorkflowState(project.name, task.slug);
-      if (
-        latestTask.specWorktreePath &&
-        latestTask.stage === 'intake'
-      ) {
-        const proposalDigestAfter = await readProposalDigest(
-          latestTask.specWorktreePath,
-          latestTask.slug,
-        );
-        const readiness = await inspectGate1PackageReadiness(
-          latestTask.specWorktreePath,
-          latestTask.slug,
-        );
-        if (
-          readiness.ready &&
-          proposalDigestAfter !== undefined &&
-          (proposalDigestAfter !== proposalDigestBefore || !readinessBefore?.ready)
-        ) {
-          await gate.submitGate1ForReview(project.name, latestTask.slug);
-        }
-      }
     }
   };
 
@@ -465,7 +385,7 @@ export function createSpecovoWorkflowRuntime(
     worktreePort,
     orchestrator,
     gate,
-    onboarding,
+    foldRegistry,
     handleRoutedTurn,
     handleCardAction: (event) => gate.handleCardAction(event),
     dispose: async () => {

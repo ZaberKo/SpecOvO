@@ -166,6 +166,57 @@ export class GroupRoleSynchronizer {
   }
 
   /**
+   * Queries Feishu OpenAPI (`im.v1.chat.get`) live to determine whether `senderId` is a
+   * Group Owner (`owner_id`) or Group Admin (`user_manager_id_list` / `chat_managers`)
+   * of `chatId` (including unbound groups that do not yet have a `project.jsonc`).
+   * Fail-closed: returns `false` when IDs are missing, the SDK client is unavailable,
+   * or the OpenAPI lookup fails.
+   */
+  async isChatMaintainerLive(chatId: string, senderId: string): Promise<boolean> {
+    const cleanChatId = chatId.trim();
+    const cleanSenderId = senderId.trim();
+    if (!cleanChatId || !cleanSenderId) {
+      return false;
+    }
+
+    const client = this.getClient();
+    if (!client?.im?.chat?.get) {
+      return false;
+    }
+
+    const botOpenId = await this.resolveBotOpenId();
+    if (botOpenId && cleanSenderId === botOpenId) {
+      return false;
+    }
+
+    try {
+      const chatRes = (await client.im.chat.get({
+        path: { chat_id: cleanChatId },
+        params: { user_id_type: "open_id" },
+      })) as {
+        code?: number;
+        msg?: string;
+        data?: ChatGetResponseData;
+      };
+
+      if (chatRes.code !== undefined && chatRes.code !== 0) {
+        return false;
+      }
+
+      const ownerId = chatRes.data?.owner_id?.trim() ?? "";
+      const managers = normalizeIdList([
+        ownerId || undefined,
+        ...(chatRes.data?.user_manager_id_list ?? []),
+        ...(chatRes.data?.chat_managers ?? []),
+      ]).filter((id) => id !== botOpenId);
+
+      return managers.includes(cleanSenderId);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Fetch authoritative group metadata and full paginated member roster from Feishu OpenAPI,
    * persist to `projects/<id>/project.jsonc`, and invoke registered role-update listeners.
    */

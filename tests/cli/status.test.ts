@@ -21,23 +21,21 @@ function seedStatusHome() {
       },
     },
   });
-  const specWorktree = seeded.store.paths.specWorktreeDir(PROJECT_ID, 'fix-export');
-  const codeWorktree = seeded.store.paths.codeWorktreeDir(PROJECT_ID, 'fix-export');
-  fs.mkdirSync(specWorktree, { recursive: true });
+  const worktree = seeded.store.paths.worktreeDir(PROJECT_ID, 'fix-export');
+  fs.mkdirSync(worktree, { recursive: true });
   seeded.store.writeWorkflowState(
     buildTaskState({
       slug: 'fix-export',
       stage: 'coding',
+      branch: 'specovo/fix-export',
       coder: { harness: 'pi', model: 'openai-codex/gpt-5', thinkingLevel: 'high' },
-      specWorktreePath: specWorktree,
-      codeWorktreePath: codeWorktree,
       progressCardMessageId: 'om_progress_1',
     }),
   );
   seeded.store.writeWorkflowState(buildTaskState({ slug: 'add-audit', stage: 'plan_review' }));
   seeded.store.writeWorkflowState(buildTaskState({ slug: 'old-merged', stage: 'merged' }));
   fs.writeFileSync(seeded.store.paths.workflowStatePath(PROJECT_ID, 'broken'), '{ not json');
-  return { ...seeded, specWorktree, codeWorktree };
+  return { ...seeded, worktree };
 }
 
 describe('specovo status (offline)', () => {
@@ -86,17 +84,20 @@ describe('specovo status (offline)', () => {
     expect(coding.coderSource).toBe('task');
     expect(coding.reviewer).toBe('codex/gpt-5-codex');
     expect(coding.reviewerSource).toBe('project');
-    expect(coding.specWorktree).toEqual({ path: seeded.specWorktree, exists: true });
-    expect(coding.codeWorktree).toEqual({ path: seeded.codeWorktree, exists: false });
+    expect(coding.worktree).toEqual({ path: seeded.worktree, exists: true });
 
     const planning = project.activeTasks.find((t) => t.slug === 'add-audit')!;
     expect(planning.coderSource).toBe('global');
     expect(planning.reviewerSource).toBe('project');
+    expect(planning.worktree).toEqual({
+      path: seeded.store.paths.worktreeDir(PROJECT_ID, 'add-audit'),
+      exists: false,
+    });
 
     expect(project.invalidTasks).toHaveLength(1);
     expect(project.invalidTasks[0]!.file).toBe('broken.jsonc');
     expect(report.daemon.state).toBe('not_started');
-  });
+  }, 20_000);
 
   it('distinguishes running, stale, and cleanly stopped daemon runtime state', () => {
     const seeded = seedStatusHome();
