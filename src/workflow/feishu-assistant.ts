@@ -106,10 +106,6 @@ function decodeSessionKey(encoded: string): string | undefined {
   if (!/^[A-Za-z0-9_-]+$/.test(encoded)) {
     return undefined;
   }
-  const decoded = Buffer.from(encoded, 'utf8').toString('utf8');
-  if (!decoded) {
-    return undefined;
-  }
   try {
     const raw = Buffer.from(encoded, 'base64url').toString('utf8');
     if (Buffer.from(raw, 'utf8').toString('base64url') !== encoded) {
@@ -176,12 +172,8 @@ async function executeScopedControlBash(params: {
   const hostHome = os.homedir();
   const piDir = path.join(hostHome, '.pi');
   const resolvedSpecovoHome = path.resolve(params.specovoHome);
-  const feishuControlSkillDir = path.join(
-    resolvedSpecovoHome,
-    'skills',
-    'workflow',
-    'feishu-control',
-  );
+  const workflowSkillsDir = path.join(resolvedSpecovoHome, 'skills', 'workflow');
+  const globalLarkHomeDir = path.join(resolvedSpecovoHome, 'lark-home');
   const resolvedSock = params.turnEnv.SPECOVO_BOT_SOCK
     ? path.resolve(params.turnEnv.SPECOVO_BOT_SOCK)
     : undefined;
@@ -200,19 +192,18 @@ async function executeScopedControlBash(params: {
     '/tmp',
     '--tmpfs',
     resolvedSpecovoHome,
+    // Expose read-only `skills/workflow` and optional `lark-home` inside the masked
+    // SPECOVO_HOME BEFORE remounting SPECOVO_HOME read-only, while `.env`, `auth.json`,
+    // `config.jsonc`, `feishu.jsonc`, `durable/`, and `projects/*` remain invisible.
+    '--ro-bind-try',
+    workflowSkillsDir,
+    workflowSkillsDir,
+    '--bind-try',
+    globalLarkHomeDir,
+    globalLarkHomeDir,
+    '--remount-ro',
+    resolvedSpecovoHome,
   ];
-
-  // Expose ONLY the read-only `feishu-control` skill inside the masked SPECOVO_HOME
-  // BEFORE remounting SPECOVO_HOME read-only, so the session can read its own SKILL.md
-  // while `.env`, `auth.json`, `config.jsonc`, `feishu.jsonc`, and `durable/` remain invisible.
-  try {
-    await fs.access(feishuControlSkillDir);
-    bwrapArgs.push('--ro-bind', feishuControlSkillDir, feishuControlSkillDir);
-  } catch {
-    // Skill directory absent; nothing to mount.
-  }
-
-  bwrapArgs.push('--remount-ro', resolvedSpecovoHome);
 
   // Also mask host `~/.pi` and host `lark-cli` credential stores when present on disk.
   const hostSecretDirs = [

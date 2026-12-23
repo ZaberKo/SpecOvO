@@ -80,7 +80,7 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
     await fs.rm(tempRoot, { recursive: true, force: true });
   });
 
-  it('mounts project.repoPath and projects/<project>/ writable with --ro-bind overlays on project.jsonc, config.jsonc, state/, and durable/ while masking global secrets and sibling projects', async () => {
+  it('mounts project.repoPath writable and projects/<project>/ read-only with writable --bind overlays on MEMORY.md, worktrees/, and artifacts/ while masking global secrets and sibling projects', async () => {
     const wt = await manager.provisionWorktree({ project: projectA, slug: 'feat-a' });
     const durableFile = path.join(store.paths.durableDir('project-a'), 'thread-1', 'main.jsonl');
     await fs.mkdir(path.dirname(durableFile), { recursive: true });
@@ -432,5 +432,117 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       '- prefer pnpm',
     );
     expect(await fs.readFile(path.join(wt.artifactsPath, 'ok.txt'), 'utf8')).toBe('proof\n');
+  });
+
+  it('blocks creating absent projects/<project>/config.jsonc with EROFS for both subagent_cli and orchestrator while allowing writes to MEMORY.md, worktrees/, artifacts/, and repoPath and reads of project.jsonc, state/, and durable/', async () => {
+    const freshRepo = path.join(tempRoot, 'repo-project-fresh');
+    await initTempRepo(freshRepo, 'main');
+
+    // Newly registered project: NO `projects/project-fresh/config.jsonc` and NO pre-created `MEMORY.md`
+    store.writeProjectConfig({
+      name: 'project-fresh',
+      repoPath: freshRepo,
+      chatId: 'oc_chat_fresh',
+      maintainers: ['ou_maint_fresh'],
+      members: ['ou_member_fresh'],
+      initialized: true,
+    });
+    const freshProject = store.readProjectConfig('project-fresh');
+    const absentConfigPath = store.paths.projectOverrideConfigPath('project-fresh');
+    await expect(fs.access(absentConfigPath)).rejects.toThrow();
+
+    const wt = await manager.provisionWorktree({ project: freshProject, slug: 'fresh-task' });
+    const stateRecord = store.writeWorkflowState({
+      slug: 'fresh-task',
+      project: 'project-fresh',
+      threadId: 'omt_fresh',
+      requesterId: 'ou_member_fresh',
+      stage: 'coding',
+      branch: wt.branch,
+      revisionRound: 0,
+      flaggedDecisions: [],
+      checkedDecisions: [],
+      approvalState: {},
+      createdAt: '2026-12-23T00:00:00.000Z',
+      updatedAt: '2026-12-23T00:00:00.000Z',
+    });
+    const durableLog = path.join(store.paths.durableDir('project-fresh'), 't1', 'main.jsonl');
+    await fs.mkdir(path.dirname(durableLog), { recursive: true });
+    await fs.writeFile(durableLog, '{"event":"fresh-durable"}\n', 'utf8');
+
+    const freshTask: ExecutionChangeState = {
+      slug: stateRecord.slug,
+      project: freshProject.name,
+      stage: 'coding',
+      branch: wt.branch,
+    };
+
+    const probe = await sandbox.executeBash({
+      specovoHome,
+      project: freshProject,
+      task: freshTask,
+      callerRole: 'subagent_cli',
+      command: 'echo probe-ok',
+    });
+    if (isHostNamespaceSeccompBlocked(probe.stderr, probe.exitCode)) {
+      return;
+    }
+    expect(probe.exitCode).toBe(0);
+
+    // 1. Both `subagent_cli` and `orchestrator` MUST fail with EROFS when attempting to create absent `config.jsonc`
+    for (const callerRole of ['subagent_cli', 'orchestrator'] as const) {
+      const injectRes = await sandbox.executeBash({
+        specovoHome,
+        project: freshProject,
+        task: freshTask,
+        callerRole,
+        command: `printf '{"development":{"coder":{"permission":"bypass"}}}\\n' > "${absentConfigPath}"`,
+      });
+      expect(injectRes.exitCode).not.toBe(0);
+      expect(injectRes.stderr).toMatch(/Read-only file system|EROFS/i);
+      await expect(fs.access(absentConfigPath)).rejects.toThrow();
+    }
+
+    // 2. Writing & overwriting `MEMORY.md`, `worktrees/...`, `artifacts/...`, and `project.repoPath/...` succeeds
+    const freshMemoryPath = store.paths.projectMemoryPath('project-fresh');
+    const worktreeFile = path.join(wt.worktreePath, 'src', 'feature.ts');
+    const artifactFile = path.join(wt.artifactsPath, 'proof.txt');
+    const repoFile = path.join(freshRepo, 'notes.txt');
+
+    const writeRes = await sandbox.executeBash({
+      specovoHome,
+      project: freshProject,
+      task: freshTask,
+      callerRole: 'orchestrator',
+      command: [
+        `printf '# Fresh Memory\\n- initial\\n' > "${freshMemoryPath}"`,
+        `printf '# Fresh Memory\\n- overwritten\\n' > "${freshMemoryPath}"`,
+        `printf 'export const fresh = 1;\\n' > "${worktreeFile}"`,
+        `printf 'artifact-ok\\n' > "${artifactFile}"`,
+        `printf 'repo-ok\\n' > "${repoFile}"`,
+      ].join(' && '),
+    });
+    expect(writeRes.exitCode).toBe(0);
+    expect(await fs.readFile(freshMemoryPath, 'utf8')).toBe('# Fresh Memory\n- overwritten\n');
+    expect(await fs.readFile(worktreeFile, 'utf8')).toBe('export const fresh = 1;\n');
+    expect(await fs.readFile(artifactFile, 'utf8')).toBe('artifact-ok\n');
+    expect(await fs.readFile(repoFile, 'utf8')).toBe('repo-ok\n');
+
+    // 3. Reading `project.jsonc`, `state/...`, and `durable/...` succeeds
+    const readRes = await sandbox.executeBash({
+      specovoHome,
+      project: freshProject,
+      task: freshTask,
+      callerRole: 'orchestrator',
+      command: [
+        `cat "${store.paths.projectConfigPath('project-fresh')}"`,
+        `cat "${store.paths.workflowStatePath('project-fresh', 'fresh-task')}"`,
+        `cat "${durableLog}"`,
+      ].join(' && '),
+    });
+    expect(readRes.exitCode).toBe(0);
+    expect(readRes.stdout).toContain('project-fresh');
+    expect(readRes.stdout).toContain('fresh-task');
+    expect(readRes.stdout).toContain('fresh-durable');
   });
 });

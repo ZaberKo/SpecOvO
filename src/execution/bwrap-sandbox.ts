@@ -232,9 +232,9 @@ export function evaluateMountTableAccess(
  * Lightweight per-project outer Linux `bwrap` (`bubblewrap`) sandbox wrapping `Orchestrator`,
  * generic `Subagent`, and task-scoped `Herdr` coding harnesses:
  * - Exposes only `project.repoPath` (writable `--bind`) and `SPECOVO_HOME/projects/<project>/`
- *   (writable `--bind`, allowing free access to `<repo>`, `MEMORY.md`, `worktrees/`, and `artifacts/`),
- *   overlaid with strictly read-only `--ro-bind` mounts on `project.jsonc`, `config.jsonc` (when present),
- *   `state/`, and `durable/`.
+ *   mounted strictly read-only (`--ro-bind`, protecting `project.jsonc`, `config.jsonc` even when
+ *   absent, `state/`, and `durable/`), overlaid with writable `--bind` mounts on `MEMORY.md`,
+ *   `worktrees/`, and `artifacts/`.
  * - Masks global `SPECOVO_HOME` secrets/configs/durable (`.env`, `auth.json`, `feishu.jsonc`,
  *   `config.jsonc`, `durable/`, `run/`, sibling projects), sibling repositories, and host `~/.lark-cli`.
  * - Scopes `lark-home/`, `specovo-bot` socket, `Herdr` socket, and 3-namespace skills by `callerRole`.
@@ -488,8 +488,10 @@ export class BwrapSandbox {
 
     // Project Workspace Scope (shared across project `Orchestrator`, `Subagent`, and `Herdr` harnesses):
     // - Mount `project.repoPath` writable (`--bind`)
-    // - Mount `SPECOVO_HOME/projects/<project>/` writable (`--bind`, covering `MEMORY.md`, `worktrees/`, `artifacts/`)
-    // - Overlay read-only (`--ro-bind`) on `project.jsonc`, `config.jsonc` (when present), `state/`, and `durable/`.
+    // - Mount `SPECOVO_HOME/projects/<project>/` strictly read-only (`--ro-bind`) as the base mount
+    //   so `project.jsonc`, `config.jsonc` (present or absent), `state/`, and `durable/` are read-only
+    //   and creating/unlinking/renaming absent `config.jsonc` fails at kernel level (`EROFS`)
+    // - Overlay writable (`--bind`) mounts on `MEMORY.md`, `worktrees/`, and `artifacts/`.
     let taskArtifactsPath: string | undefined;
     let taskRuntimePath: string | undefined;
     let shortRuntimeMount: string | undefined;
@@ -505,45 +507,43 @@ export class BwrapSandbox {
       }
 
       await fs.mkdir(projectDir, { recursive: true });
+      const projectWorktreesDir = manager.paths.worktreesDir(project.name);
+      const projectArtifactsDir = manager.paths.artifactsRootDir(project.name);
       const projectStateDir = manager.paths.stateDir(project.name);
       const projectDurableDir = manager.paths.durableDir(project.name);
-      const projectConfigPath = manager.paths.projectConfigPath(project.name);
-      const projectOverrideConfigPath = manager.paths.projectOverrideConfigPath(project.name);
+      const projectMemoryPath = manager.paths.projectMemoryPath(project.name);
 
       await Promise.all([
+        fs.mkdir(projectWorktreesDir, { recursive: true }),
+        fs.mkdir(projectArtifactsDir, { recursive: true }),
         fs.mkdir(projectStateDir, { recursive: true }),
         fs.mkdir(projectDurableDir, { recursive: true }),
       ]);
+      if (!(await pathExists(projectMemoryPath))) {
+        const memoryHandle = await fs.open(projectMemoryPath, 'a');
+        await memoryHandle.close();
+      }
 
       appendMount(mounts, args, {
-        kind: 'bind',
+        kind: 'ro-bind',
         src: projectDir,
         dest: projectDir,
       });
 
-      if (await pathExists(projectConfigPath)) {
-        appendMount(mounts, args, {
-          kind: 'ro-bind',
-          src: projectConfigPath,
-          dest: projectConfigPath,
-        });
-      }
-      if (await pathExists(projectOverrideConfigPath)) {
-        appendMount(mounts, args, {
-          kind: 'ro-bind',
-          src: projectOverrideConfigPath,
-          dest: projectOverrideConfigPath,
-        });
-      }
       appendMount(mounts, args, {
-        kind: 'ro-bind',
-        src: projectStateDir,
-        dest: projectStateDir,
+        kind: 'bind',
+        src: projectMemoryPath,
+        dest: projectMemoryPath,
       });
       appendMount(mounts, args, {
-        kind: 'ro-bind',
-        src: projectDurableDir,
-        dest: projectDurableDir,
+        kind: 'bind',
+        src: projectWorktreesDir,
+        dest: projectWorktreesDir,
+      });
+      appendMount(mounts, args, {
+        kind: 'bind',
+        src: projectArtifactsDir,
+        dest: projectArtifactsDir,
       });
 
       if (task?.slug) {
@@ -571,7 +571,8 @@ export class BwrapSandbox {
 
     // Remount the `SPECOVO_HOME` tmpfs superblock read-only (non-recursive in bwrap) so attempts
     // to create files in `SPECOVO_HOME` or sibling projects fail with `EROFS`/`ENOENT` while the
-    // bound `projects/<project>/` mount stays writable (and its nested `--ro-bind` overlays stay read-only).
+    // read-only `projects/<project>/` mount keeps its writable `MEMORY.md`, `worktrees/`, and
+    // `artifacts/` overlays intact.
     appendMount(mounts, args, { kind: 'remount-ro', dest: specovoHome });
 
     const defaultCwd =
