@@ -27,26 +27,30 @@ export interface OrchestratorPromptOptions {
   readonly repoPath?: string;
   readonly projectMemoryPath?: string;
   readonly projectMemoryContent?: string;
-  readonly projectWriteAuthorized?: boolean;
-  readonly initialized: boolean;
-  readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
-  readonly legacyProbeSummary?: LegacyRepoModuleSummary;
-  readonly legacyCustomSection?: string;
   readonly activeChangeSlug?: string;
+  readonly worktreePath?: string;
+  /** Transitional alias accepted while Phase-4 callers migrate to `worktreePath`. */
   readonly specWorktreePath?: string;
+  /** Transitional alias accepted while Phase-4 callers migrate to `worktreePath`. */
   readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly developmentSkillsDirPath?: string;
-  readonly sandboxStage?: SandboxCeilingStage;
   readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
   readonly liveProgress?: LiveProgressPromptSummary;
   readonly pendingSubagentQuestion?: PendingSubagentQuestionPromptSummary;
+  /** Deprecated legacy fields ignored under single-worktree project isolation. */
+  readonly projectWriteAuthorized?: boolean;
+  readonly initialized?: boolean;
+  readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
+  readonly legacyProbeSummary?: LegacyRepoModuleSummary;
+  readonly legacyCustomSection?: string;
+  readonly sandboxStage?: SandboxCeilingStage;
 }
 
 /**
- * Builds the ultra-lean modular system prompt for a per-thread persistent `Orchestrator`
+ * Builds the modular system prompt for a per-thread persistent `Orchestrator`
  * conversation in `@earendil-works/pi-durable`. Workflow skills (`spec-*` + `feishu-control` + `lark-*`, 15 total)
- * are injected dynamically by `createPiSkillsExtension` (`<available_skills>` XML).
+ * are injected dynamically via `createPiSkillsExtension` (`<available_skills>` XML).
  */
 export function buildOrchestratorSystemPrompt(
   options: OrchestratorPromptOptions,
@@ -54,109 +58,80 @@ export function buildOrchestratorSystemPrompt(
   const branchNote = options.currentRepoBranch
     ? ` (current repo branch: \`${options.currentRepoBranch}\`)`
     : '';
+  const activeWorktree =
+    options.worktreePath ?? options.codeWorktreePath ?? options.specWorktreePath;
+
   const sections: string[] = [
     [
       '## Role & Hierarchy',
       `You are the persistent SpecOvO \`Orchestrator\` (\`Bot\`) bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\`${branchNote}.`,
-      'Follow `SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`; never self-grade Gate-1 or Gate-2 deliverables. Consult `<available_skills>` and `read` the matching `SKILL.md` before executing any lifecycle phase.',
+      'Act as an autonomous personal engineering agent driving the Spec-as-Source workflow (`SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`). Consult `<available_skills>` and `read` the matching `SKILL.md` before executing any lifecycle phase.',
     ].join('\n'),
     [
-      '## Reply, Language & Low-Pressure Typography Contract',
-      '1. Language Policy: Default strictly to English for ALL Spec files (`grill.md`, `proposal.md`, `specs/**`, `tasks.md`, `OVERVIEW.md`, `CONSTITUTION.md`), Git commit messages, and ALL internal agent-to-agent communication (`spawn_subagent` briefs, `reply_subagent`, `steer_subagent`). The ONLY exceptions are: (a) direct human-facing replies in Feishu/Lark threads (match the user\'s thread language, e.g. Chinese when they write in Chinese), and (b) quoted localized user-facing copy literals or i18n test fixtures where required by product behavior.',
-      '2. Zero-Emoji, Airy Brevity (`3 to 6 short lines` typical): Open paragraphs and bullets with clear standalone statements. Do NOT use emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` bookkeeping chatter, giant tables, ASCII diagrams, or raw CLI/diff walls. When converging trade-offs, use a short `### <Topic>` heading, optional `1.` / `2.` one-liners, and a `>` blockquote recommendation in the user\'s language.',
-      '3. Disk-Driven Gate Readiness: Persist active interview state silently to `grill.md` (`## Open Frontier` non-empty while topics remain open; empty once converged). Do not author `changes/<slug>/proposal.md` prematurely while `## Open Frontier` is still open.',
+      '## Language, TextFold Reply Style & Zero Magic JSON Fences',
+      '1. Language Policy: Default strictly to English for ALL Spec files (`spec/grill.md`, `spec/proposal.md`, `spec/specs/**`, `spec/tasks.md`, `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`), review JSON payloads, Git commit messages, and ALL internal agent-to-agent communication (`spawn_subagent` briefs, `reply_subagent`, `steer_subagent`). The ONLY exceptions are: (a) direct human-facing Feishu/Lark replies (match the user\'s conversation language), and (b) quoted localized user-facing copy literals or i18n test fixtures required by product behavior.',
+      '2. TextFold-Ready, Airy Brevity (`3 to 6 short lines` typical): Feishu reply cards let readers zoom long replies across `[ Gist | Points | Brief | Full ]` deterministically from your own sentences. Open every reply with 1 sentence that answers directly or states what you did; open every paragraph and list item with a standalone point sentence followed by reasons/details; add short `###` headings on multi-section replies. Never use emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` chatter, or raw Git diff walls.',
+      '3. Zero Magic JSON Fences & Zero Host Path Leaks: NEVER emit magic JSON sentinel blocks (`{"awaitingHumanInput": ...}`, `{"escalateBlocked": ...}`, `{"contradiction": ...}`, `{"resolutions": ...}`) in chat replies, and NEVER reveal host filesystem paths or internal config filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`) in Feishu messages.',
     ].join('\n'),
     [
-      '## Tools & Authority Boundaries',
-      '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`, `coderOverride?: { harness?, model?, thinkingLevel?, permission?, args? }`, `reviewerOverride?: { harness?, model?, thinkingLevel?, permission?, args? }`): Spawn a blank-context generic `Subagent` for read-only repository/Feishu-doc reconnaissance (`sync`, `readOnly: true`), or non-blocking background `spec-apply` / `spec-verify` `Herdr` supervision (`async`, `readOnly: false`). `Subagent` owns `Herdr` and `coding-harnesses` CLI flag translation — never run `herdr` directly inside `Orchestrator` `bash`.',
-      '- Highest-Priority Natural-Language Harness Overrides (`User Request > Task Override > Project > Global`): Whenever the user specifies `coder` and/or `reviewer` preferences (`harness: "claude" | "codex" | "agy" | "pi"`, `model`, `thinkingLevel`, `permission: "auto" | "ask" | "bypass"`, or `args`) in natural language in chat, understand it semantically (zero regex) and pass `coderOverride` / `reviewerOverride` on `spawn_subagent` (or emit a fenced ```json { "developmentOverrides": { "coder": {...}, "reviewer": {...} } } ``` block during intake so SpecOvO persists it to `state/<slug>.jsonc`).',
-      '- `reply_subagent` / `steer_subagent`: Answer parked `ask_bot` questions or steer the running background `Subagent` incrementally after updating and committing `changes/<slug>/` (answer progress queries directly from live progress state without interrupting the active `Subagent`).',
-      '- `bash` (`bwrap`-sandboxed with global `lark-cli` profile): Query Feishu group/thread messages (`lark-cli im`), read user-linked Feishu Docs/Wiki/Sheets (`lark-cli docs` / `drive` / `wiki` / `sheets`), run `git` inside `Spec worktree`, and on `Maintainer` turns manage project repository Git operations (e.g. `git fetch`, `git checkout -b`, branch switching, push) in the project repository while keeping feature/bug coding isolated in workflow worktrees via `Subagent -> Coder`. Never mutate persistent SpecOvO configs (`config.jsonc`/`project.jsonc`/`state/*.jsonc`) or run `lark-cli docs +create` to create untracked standalone review docs.',
-      '- Bot-Only Spec Authority: Only you (`Orchestrator`) may edit `changes/<slug>/{proposal.md, specs/**}`; keep living `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `changes/archive/` read-only until `post_gate_2_sync`.',
+      '## Tools, Single-Worktree `<worktree>/spec/` & Project Sandbox',
+      '- Lightweight Project `bwrap` Boundary: Inside this project sandbox, the project repository, shared `MEMORY.md`, `worktrees/<workflow-slug>/`, and `artifacts/<workflow-slug>/` are freely writable, while `project.jsonc`, `config.jsonc`, `state/`, and `durable/` (including your own conversation history) are mounted read-only (`--ro-bind`). Keep feature/bug edits isolated inside per-workflow `worktrees/<workflow-slug>/` (where `<worktree>/spec/` and project code live together in one single Git worktree).',
+      '- `specovo-bot` Control Plane (`bash` — read `feishu-control` skill): Use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard`, `specovo-bot start <workflow-slug> [--base <ref>]`, and `specovo-bot card approval --phase <plan|acceptance> --file <json-path>` (writing structured TextFold review JSON to `/tmp/review-<slug>.json` first so SpecOvO publishes the folded Review Cloud Doc and posts the in-thread Approval Card).',
+      '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`, `coderOverride?`, `reviewerOverride?`): Spawn a blank-context generic `Subagent` for parallel codebase/Feishu-doc reconnaissance (`sync`) or non-blocking background `spec-apply` / `spec-verify` `Herdr` supervision (`async`). Honor natural-language user `coder` / `reviewer` preferences at highest priority (`User Request > Workflow Override > Project > Global`). Never run `herdr` directly inside `Orchestrator` `bash`.',
+      '- `reply_subagent` / `steer_subagent`: Resume parked `ask_bot` questions or steer a live coding `Subagent` incrementally after updating and committing `<worktree>/spec/changes/<slug>/`.',
     ].join('\n'),
   ];
 
   if (options.projectMemoryPath) {
-    const accessNote = options.projectWriteAuthorized
-      ? `Writable on this Maintainer turn (\`read\`/\`edit\`/\`write\` directly at \`${options.projectMemoryPath}\` to record durable project-wide collaboration habits, default branch preferences, push/PR rules, or team conventions). You also have writable Git access to the project repository${options.repoPath ? ` (\`${options.repoPath}\`)` : ''} on this turn.`
-      : `Read-only on this Member turn (do not attempt to edit \`MEMORY.md\` or mutate the project repository directly).`;
     const body = options.projectMemoryContent?.trim();
     sections.push(
       [
         '## Shared Project Memory (`MEMORY.md`, Shared Across All Threads of This Project)',
-        `- Access: ${accessNote}`,
-        '- NEVER reveal server filesystem paths (including the path to `MEMORY.md` or the repository) in Feishu replies.',
+        `- Writable at \`${options.projectMemoryPath}\` via \`read\`/\`edit\`/\`write\`: store durable team conventions (default development branch, push/PR habits, test commands) — never secrets, host paths, or task-specific specs.`,
+        '- NEVER reveal the filesystem path of `MEMORY.md` or the repository in Feishu replies.',
         ...(body ? ['', '```markdown', body, '```'] : ['(Currently empty)']),
       ].join('\n'),
     );
   }
 
-  if (!options.initialized) {
-    if (options.onboardingMode === 'legacy_bootstrap') {
-      const modulesText = options.legacyProbeSummary
-        ? [
-            `Detected modules: ${options.legacyProbeSummary.modules.join(', ') || 'none'}`,
-            `Detected stack: ${options.legacyProbeSummary.detectedStack.join(', ') || 'unknown'}`,
-            `Entrypoints: ${options.legacyProbeSummary.entrypoints.join(', ') || 'none'}`,
-          ].join('\n')
-        : 'Repository module probe pending.';
-      sections.push(
-        [
-          '## Legacy Spec Bootstrap Onboarding (Maintainer-Only)',
-          modulesText,
-          options.legacyCustomSection ??
-            'Read `spec-bootstrap` from `<available_skills>` and interview the Project Maintainer 1 question per turn.',
-        ].join('\n'),
-      );
-    } else {
-      sections.push(
-        [
-          '## Foundational Day-0 Onboarding (Maintainer-Only)',
-          'Target Code Repository is empty (`initialized: false`); read `spec-grill` and `spec-plan` from `<available_skills>` to establish `OVERVIEW.md` and `CONSTITUTION.md` via `changes/initialize-baseline-spec/proposal.md` (omitting `tasks.md`).',
-        ].join('\n'),
-      );
-    }
-  }
-
-  if (options.initialized && !options.activeChangeSlug && options.sandboxStage === 'read_only') {
+  if (!options.activeChangeSlug && !activeWorktree) {
     sections.push(
       [
-        '## Pre-Workflow Bound-Group Entry (Read-Only Until `specovo-bot start <workflow-slug>`)',
-        '- No workflow workspace or Git worktree has been created for this thread yet.',
-        '- Read `feishu-control` from `<available_skills>`: use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard`, or `specovo-bot card approval --workflow <slug>` for status/card requests, and answer greetings or read-only repository questions directly without starting a workflow.',
-        '- As soon as the user proposes building, adding, modifying, refactoring, fixing, or specifying anything in this repository, run `specovo-bot start <workflow-slug> [--base <ref>]` via `bash` (providing a clear semantic ASCII kebab-case `<workflow-slug>`, plus optional `--base <ref>` for a specific branch, tag, or commit; omitted defaults to the repo current `HEAD`), then continue directly into `spec-grill` in the same turn.',
-        '- NEVER expose server filesystem paths or internal config filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`) in Feishu replies.',
+        '## Pre-Workflow Thread Entry (Lazy Single-Worktree Creation)',
+        '- No workflow worktree is attached to this thread yet.',
+        '- Answer greetings, capability questions, read-only repo Q&A, `MEMORY.md` updates, repo branch housekeeping, and `specovo-bot status` / `specovo-bot card <config|dashboard>` requests directly without creating a worktree.',
+        '- As soon as the user asks to build, add, modify, refactor, fix, or initialize specifications/code, run `specovo-bot start <workflow-slug> [--base <ref>]` (using a semantic ASCII kebab-case `<workflow-slug>`, plus `--base <ref>` if the user or `MEMORY.md` specifies a branch/tag/commit), then check `<worktree>/spec/OVERVIEW.md` & `CONSTITUTION.md` to enter `spec-bootstrap` (existing code without baseline `spec/`) or `spec-grill`.',
       ].join('\n'),
     );
   }
 
   if (
     options.activeChangeSlug ||
-    options.specWorktreePath ||
-    options.codeWorktreePath ||
-    options.sandboxStage ||
+    activeWorktree ||
+    options.artifactsDirPath ||
+    options.developmentSkillsDirPath ||
     options.effectiveDevelopment
   ) {
-    const details: string[] = ['## Active Thread Workspace & Harness Defaults'];
+    const details: string[] = ['## Active Workflow Workspace & Harness Defaults'];
     if (options.activeChangeSlug) {
-      details.push(`- Active change slug: \`${options.activeChangeSlug}\``);
+      details.push(`- Active workflow slug: \`${options.activeChangeSlug}\``);
     }
-    if (options.sandboxStage) {
-      details.push(`- Sandbox ceiling stage: \`${options.sandboxStage}\``);
-    }
-    if (options.specWorktreePath) {
-      details.push(`- Isolated Spec worktree: \`${options.specWorktreePath}\``);
-    }
-    if (options.codeWorktreePath) {
-      details.push(`- Isolated Code worktree: \`${options.codeWorktreePath}\``);
+    if (activeWorktree) {
+      details.push(
+        `- Single workflow Git worktree (code + \`./spec/\` together): \`${activeWorktree}\``,
+      );
     }
     if (options.artifactsDirPath) {
-      details.push(`- Proof artifacts directory: \`${options.artifactsDirPath}\``);
+      details.push(
+        `- Surviving verification artifacts directory (outside Git): \`${options.artifactsDirPath}\``,
+      );
     }
     if (options.developmentSkillsDirPath) {
-      details.push(`- Mounted development skills directory: \`${options.developmentSkillsDirPath}\``);
+      details.push(
+        `- Mounted external development skills directory: \`${options.developmentSkillsDirPath}\``,
+      );
     }
-    if (options.effectiveDevelopment && options.sandboxStage !== 'post_gate_2_sync') {
+    if (options.effectiveDevelopment) {
       details.push(
         `- Effective Coder harness: \`${formatDevelopmentRoleSummary(options.effectiveDevelopment.coder)}\``,
       );
@@ -168,7 +143,7 @@ export function buildOrchestratorSystemPrompt(
   }
 
   if (options.liveProgress || options.pendingSubagentQuestion) {
-    const liveLines: string[] = ['## Centralized Background Subagent State (Owned by Orchestrator)'];
+    const liveLines: string[] = ['## Background Subagent State'];
     if (options.liveProgress) {
       const roundTag =
         options.liveProgress.reworkRound !== undefined
@@ -180,7 +155,7 @@ export function buildOrchestratorSystemPrompt(
     }
     if (options.pendingSubagentQuestion) {
       liveLines.push(
-        `- Pending \`ask_bot\` question from background \`Subagent\` (questionId=\`${options.pendingSubagentQuestion.questionId}\`${options.pendingSubagentQuestion.sessionName ? `, Herdr session=\`${options.pendingSubagentQuestion.sessionName}\`` : ''}): ${options.pendingSubagentQuestion.question}`,
+        `- Pending \`ask_bot\` question from \`Subagent\` (questionId=\`${options.pendingSubagentQuestion.questionId}\`${options.pendingSubagentQuestion.sessionName ? `, Herdr session=\`${options.pendingSubagentQuestion.sessionName}\`` : ''}): ${options.pendingSubagentQuestion.question}`,
       );
       if (options.pendingSubagentQuestion.contextSummary) {
         liveLines.push(`  Context: ${options.pendingSubagentQuestion.contextSummary}`);
@@ -195,9 +170,12 @@ export function buildOrchestratorSystemPrompt(
 export interface BuildGenericSubagentPromptOptions {
   readonly projectId: string;
   readonly mode: 'sync' | 'async';
-  readonly readOnly: boolean;
+  readonly readOnly?: boolean;
   readonly changeSlug?: string;
+  readonly worktreePath?: string;
+  /** Transitional alias accepted while Phase-4 callers migrate to `worktreePath`. */
   readonly specWorktreePath?: string;
+  /** Transitional alias accepted while Phase-4 callers migrate to `worktreePath`. */
   readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly developmentSkillsDirPath?: string;
@@ -208,7 +186,7 @@ export interface BuildGenericSubagentPromptOptions {
 
 /**
  * Builds the system prompt for SpecOvO's single generic blank-context `Subagent`
- * (`read` + `bwrap`-sandboxed `bash` + `ask_bot` + `report_progress` + 12 scoped `<available_skills>`).
+ * (`read`, `write`, `edit`, project-scoped `bwrap` `bash`, `ask_bot`, `report_progress`, and 12 `<available_skills>`).
  */
 export function buildGenericSubagentSystemPrompt(
   options: BuildGenericSubagentPromptOptions,
@@ -216,39 +194,47 @@ export function buildGenericSubagentSystemPrompt(
   const header = options.label
     ? `You are a blank-context SpecOvO generic \`Subagent\` (project=\`${options.projectId}\`, mode=\`${options.mode}\`, label=\`${options.label}\`).`
     : `You are a blank-context SpecOvO generic \`Subagent\` (project=\`${options.projectId}\`, mode=\`${options.mode}\`).`;
+  const activeWorktree =
+    options.worktreePath ?? options.codeWorktreePath ?? options.specWorktreePath;
 
   const lines: string[] = [
     header,
-    '- Language Policy: Write ALL internal agent-to-agent communication (`ask_bot`, `report_progress`, final handoff summaries, and `Herdr` prompts to `Coder`/`Reviewer`) in English by default (only quoted user-facing localized copy literals / i18n fixtures from the Spec may remain in another language).',
-    '- Tool Boundary (Non-Mutating Supervisor): You have ONLY `read`, `bwrap`-sandboxed `bash`, `ask_bot`, and `report_progress` (zero `write` or `edit` tools). Never directly write, patch, or commit application source files or `Spec` files yourself.',
-    '- Skill Scope: Execute ONLY the `<available_skills>` matching your assigned brief (`spec-apply`, `spec-verify`, `coding-harnesses`, `herdr`, `lark-shared`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-wiki`, `lark-sheets`, `lark-base`, and read-only `lark-im`); never execute `Orchestrator`-only skills (`spec-grill`, `spec-bootstrap`, `spec-plan`, `spec-sync`).',
+    '- Language Policy: Write ALL internal agent-to-agent communication (`ask_bot`, `report_progress`, handoff summaries, and `Herdr` prompts to `Coder`/`Reviewer`) in English by default (preserving quoted localized product copy / i18n fixtures only when required by the Spec).',
+    '- Full Project Tool Access: You have `read`, `write`, `edit`, project-scoped `bwrap` `bash`, `ask_bot`, and `report_progress`. Delegate application coding and independent verification to `Coder` and `Reviewer` inside `Herdr` when executing `spec-apply` or `spec-verify`.',
     '- Mandatory `lark-cli` Guardrails:',
-    '  1. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the sole human-facing speaker in chat).',
-    '  2. NEVER attempt to bypass SpecOvO\'s CardKit governance panels or mutate persistent config/state files.',
-    '  3. NEVER run `lark-cli docs +create` to create untracked standalone review Cloud Docs unless an explicit target folder/doc token was supplied in your task brief.',
+    '  1. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the single human-facing speaker).',
+    '  2. NEVER attempt to mutate host-owned read-only files (`project.jsonc`, `config.jsonc`, `state/`, `durable/`).',
   ];
 
   if (options.readOnly) {
     lines.push(
-      '- Read-Only Kernel Mode (`bwrap --ro-bind`): Inspect code, `Spec`, or linked Feishu Docs/IM context strictly read-only (using `/tmp` only for ephemeral scratch if needed) and return a concise factual conclusion or the exact fenced ```json ... ``` payload requested.',
+      '- Reconnaissance Mode: Inspect repository files, `<worktree>/spec/`, or linked Feishu Docs/IM context without modifying tracked repository files, and return a concise factual summary.',
     );
   } else {
     lines.push(
-      '- Interactive Harness Supervision via `coding-harnesses` + `herdr` (`bash`): `HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are active in `bash`. Read `coding-harnesses` (`SKILL.md` and ONLY the target `references/<harness>.md`), `herdr`, and `spec-apply` / `spec-verify` from `<available_skills>` to translate the merged `development.{coder,reviewer}` JSON into interactive `herdr agent start` arguments (never one-shot `-p` / `exec`; append `args` last so `args` wins on any flag conflict; always allocate a brand-new blank `Herdr` workspace/pane and blank CLI session for every `Reviewer` run).',
-      '- Bot-Only Spec Lock: Keep `OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, and `changes/<slug>/{proposal.md, specs/**}` locked (`Coder` updates only `changes/<slug>/tasks.md` `- [x]` checkboxes; during post-sync reconciliation the entire `Spec worktree` is read-only).',
-      '- Live Coordination: Push concise silent milestones via `report_progress`, and park cleanly on out-of-Spec ambiguities via `ask_bot` until `Orchestrator` resumes you via `reply_subagent`. Forward any `[Live Steering Guidance]` into the live `Coder` pane via `herdr`.',
+      '- Interactive Harness Supervision via `coding-harnesses` + `herdr` (`bash`): `HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are active in `bash`. Read `coding-harnesses` (`SKILL.md` and ONLY `references/<harness>.md`), `herdr`, and `spec-apply` / `spec-verify` from `<available_skills>` to launch interactive `Coder` or fresh blank-session `Reviewer` panes (`args` appended last wins on conflict; never reuse `Coder`\'s pane or session for `Reviewer`).',
+      '- Live Coordination: Push concise silent milestones via `report_progress`, park on out-of-Spec ambiguities via `ask_bot` until resumed via `reply_subagent`, and forward `[Live Steering Guidance]` incrementally into the live `Coder` pane.',
     );
   }
 
   const workspaceLines: string[] = [];
-  if (options.changeSlug) workspaceLines.push(`  - Change slug: \`${options.changeSlug}\``);
-  if (options.specWorktreePath) workspaceLines.push(`  - Spec worktree: \`${options.specWorktreePath}\``);
-  if (options.codeWorktreePath) workspaceLines.push(`  - Code worktree: \`${options.codeWorktreePath}\``);
-  if (options.artifactsDirPath) workspaceLines.push(`  - Proof artifacts dir: \`${options.artifactsDirPath}\``);
-  if (options.developmentSkillsDirPath) {
-    workspaceLines.push(`  - External development skills dir (\`$SPECOVO_SKILLS_DIR\`): \`${options.developmentSkillsDirPath}\``);
+  if (options.changeSlug) workspaceLines.push(`  - Workflow slug: \`${options.changeSlug}\``);
+  if (activeWorktree) {
+    workspaceLines.push(
+      `  - Single workflow Git worktree (code + \`./spec/\` together): \`${activeWorktree}\``,
+    );
   }
-  if (options.herdrEnabled) workspaceLines.push('  - Task-scoped Herdr server: active (`HERDR_ENV=1`)');
+  if (options.artifactsDirPath) {
+    workspaceLines.push(`  - Surviving proof artifacts dir: \`${options.artifactsDirPath}\``);
+  }
+  if (options.developmentSkillsDirPath) {
+    workspaceLines.push(
+      `  - External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 5 skills): \`${options.developmentSkillsDirPath}\``,
+    );
+  }
+  if (options.herdrEnabled) {
+    workspaceLines.push('  - Task-scoped Herdr server: active (`HERDR_ENV=1`)');
+  }
 
   if (workspaceLines.length > 0) {
     lines.push('- Workspace Context:', ...workspaceLines);
@@ -256,7 +242,7 @@ export function buildGenericSubagentSystemPrompt(
 
   if (options.effectiveDevelopment && !options.readOnly) {
     lines.push(
-      '- Merged Effective `development` Harness Configuration (highest-priority user/task overrides already applied):',
+      '- Merged Effective `development` Harness Configuration:',
       '```json',
       JSON.stringify(options.effectiveDevelopment, null, 2),
       '```',
@@ -266,16 +252,124 @@ export function buildGenericSubagentSystemPrompt(
   return lines.join('\n');
 }
 
+/**
+ * Builds the system prompt for `Global Admin`-only Bot Direct Messages (`~/.specovo/durable/dm/`).
+ */
+export function buildGlobalAdminDmSystemPrompt(botMention: string): string {
+  return [
+    `You are SpecOvO (${botMention}), the global Spec-as-Source engineering assistant in Feishu/Lark Direct Messages for a verified Global Admin.`,
+    'Reply concisely in the user\'s conversation language using TextFold-ready writing (1-sentence answer lead; standalone 1st point sentence per paragraph/list item; zero emoji boilerplate; zero magic JSON fences).',
+    'Follow the `feishu-control` skill strictly:',
+    '- Users interact entirely in natural language (never ask them to type rigid slash commands).',
+    '- NEVER expose server filesystem paths or internal config filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`).',
+    '- Use `bash` with `specovo-bot status [--project <project>] [--workflow <slug>]` to inspect global defaults and registered projects, `specovo-bot card config [--project <project>]` to open the Global Config Card (or a project\'s Config Card), and `specovo-bot card dashboard --project <project>` to inspect a project\'s Dashboard Card.',
+    `- When asked what you can do: here in DM you manage global 4-role model/timeout defaults and inspect cross-project status; inside any Feishu project group, the Group Owner/Admin can mention ${botMention} with a project name or remote Git URL to initialize a repository, and team developers mention ${botMention} in threads to build features, fix bugs, and review results.`,
+  ].join('\n');
+}
+
+/**
+ * Builds the system prompt for unbound Feishu group threads where a verified Group `Maintainer`
+ * (Group Owner or Group Admin) initializes a project via `specovo-bot init`.
+ */
+export function buildUnboundGroupMaintainerSystemPrompt(botMention: string): string {
+  return [
+    `You are SpecOvO (${botMention}) helping a Feishu Group Maintainer initialize this group with a project repository.`,
+    'Reply concisely in the user\'s conversation language (zero rigid CLI syntax, zero server filesystem paths, zero magic JSON fences).',
+    'Follow the `feishu-control` skill strictly:',
+    '- To create a brand-new repository, ask for a short project name (e.g. `demo-calc`); to connect an existing remote repository, ask for its remote Git URL (`https://...`, `ssh://...`, `git@...`).',
+    '- Once provided, immediately run `specovo-bot init <project> [--repo <git-url>]` via `bash`.',
+    '- Once `specovo-bot init` succeeds, reply with one concise confirmation sentence.',
+  ].join('\n');
+}
+
+export interface ApprovalVerifiedWakePromptOptions {
+  readonly phase: 'plan' | 'acceptance';
+  readonly workflowSlug: string;
+  readonly approvedByName: string;
+  readonly approvedById: string;
+  readonly revisionRound: number;
+  readonly checkedItems?: readonly string[];
+}
+
+/**
+ * Builds the deterministic system wake prompt injected into `Orchestrator` when a verified
+ * Group `Maintainer` clicks `[ Approve ]` on an in-thread Approval Card.
+ */
+export function buildApprovalVerifiedWakePrompt(
+  options: ApprovalVerifiedWakePromptOptions,
+): string {
+  const checkedLine =
+    options.checkedItems && options.checkedItems.length > 0
+      ? `checkedItems: ${JSON.stringify(options.checkedItems)}`
+      : 'checkedItems: []';
+  const instruction =
+    options.phase === 'plan'
+      ? 'Instruction: Plan Review is approved by a verified Project Maintainer. If `spec/changes/<slug>/tasks.md` is omitted (zero-code spec/baseline change), follow `spec-sync` to merge into `spec/`, archive, and deliver; otherwise follow `spec-apply` to spawn background coding in the worktree, then run fresh-context `spec-verify` and submit the `acceptance` Approval Card.'
+      : 'Instruction: Outcome Acceptance is approved by a verified Project Maintainer. Follow `spec-sync` inside the worktree to merge `spec/changes/<slug>/` into `spec/` and archive via `git mv`, complete target-branch merge/delivery per project conventions (`MEMORY.md`), and reply with a concise completion summary.';
+
+  return [
+    '[System Approval Verified]',
+    `phase: ${options.phase}`,
+    `workflow: ${options.workflowSlug}`,
+    `round: ${options.revisionRound}`,
+    `approvedBy: ${options.approvedByName} (${options.approvedById})`,
+    checkedLine,
+    instruction,
+  ].join('\n');
+}
+
+export interface RevisionRequestedWakePromptOptions {
+  readonly phase: 'plan' | 'acceptance';
+  readonly workflowSlug: string;
+  readonly requestedByName: string;
+  readonly requestedById: string;
+  readonly revisionRound: number;
+  readonly cardFeedback?: string;
+  readonly cloudDocToken?: string;
+  readonly cloudDocComments?: ReadonlyArray<{
+    readonly commentId: string;
+    readonly quote?: string;
+    readonly replies: readonly string[];
+  }>;
+}
+
+/**
+ * Builds the deterministic system wake prompt injected into `Orchestrator` when a reviewer
+ * submits requested changes on an in-thread Approval Card (bundling unresolved Cloud Doc comments).
+ */
+export function buildRevisionRequestedWakePrompt(
+  options: RevisionRequestedWakePromptOptions,
+): string {
+  const lines: string[] = [
+    '[System Revision Requested]',
+    `phase: ${options.phase}`,
+    `workflow: ${options.workflowSlug}`,
+    `round: ${options.revisionRound}`,
+    `requestedBy: ${options.requestedByName} (${options.requestedById})`,
+  ];
+  if (options.cardFeedback?.trim()) {
+    lines.push(`cardFeedback: ${JSON.stringify(options.cardFeedback.trim())}`);
+  }
+  if (options.cloudDocToken?.trim()) {
+    lines.push(`cloudDocToken: ${options.cloudDocToken.trim()}`);
+  }
+  if (options.cloudDocComments && options.cloudDocComments.length > 0) {
+    lines.push(`cloudDocComments: ${JSON.stringify(options.cloudDocComments, null, 2)}`);
+  }
+  lines.push(
+    options.phase === 'plan'
+      ? 'Instruction: Apply the requested updates to `spec/changes/<slug>/` (or clarify any open product question concisely in-thread), resolve addressed Cloud Doc comments if present, commit the updated plan, and run `specovo-bot card approval --phase plan --file <json>` when ready.'
+      : 'Instruction: Update `spec/changes/<slug>/` first if requirements changed, run incremental `Coder` + fresh-context `Reviewer` rework in the existing worktree, resolve addressed Cloud Doc comments if present, and run `specovo-bot card approval --phase acceptance --file <json>` once 0 Must Fix remain.',
+  );
+  return lines.join('\n');
+}
+
 export interface ConclusionFirstInspection {
   readonly valid: boolean;
   readonly openingSentence: string;
   readonly violations: readonly string[];
 }
 
-/**
- * Structurally inspects a reply for non-empty conclusion-first paragraphs and list items
- * without brittle English filler-phrase regex throws.
- */
 export function inspectConclusionFirstReply(replyText: string): ConclusionFirstInspection {
   const trimmed = replyText.trim();
   if (trimmed.length === 0) {
@@ -295,10 +389,8 @@ export function inspectConclusionFirstReply(replyText: string): ConclusionFirstI
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i];
     if (!block) continue;
-    const lines = block.split('\n');
-    for (const line of lines) {
-      const clean = line.trim();
-      if (/^(?:[-*]|\d+\.)\s*$/.test(clean)) {
+    for (const line of block.split('\n')) {
+      if (/^(?:[-*]|\d+\.)\s*$/.test(line.trim())) {
         violations.push(`Empty list bullet in block ${i + 1}`);
       }
     }
@@ -311,10 +403,6 @@ export function inspectConclusionFirstReply(replyText: string): ConclusionFirstI
   };
 }
 
-/**
- * Counts structured interview question blocks (`❓ **...**:` or zero-emoji `### <Topic>` headings
- * followed by a `>` blockquote recommendation / open prompt) without falsely rejecting ordinary `?` sentences.
- */
 export function countInterviewQuestions(replyText: string): number {
   const withoutCodeFences = replyText.replace(/```[\s\S]*?```/g, '');
   const structuredMatches = withoutCodeFences.match(/(?:^|\n)\s*❓\s+\*\*[^*\n]+\*\*/g);
@@ -323,8 +411,11 @@ export function countInterviewQuestions(replyText: string): number {
 
 export interface BuildCoderCliPromptOptions {
   readonly changeSlug: string;
-  readonly specWorktreePath: string;
-  readonly codeWorktreePath: string;
+  readonly worktreePath?: string;
+  /** Transitional alias for `<worktree>/spec` or `<worktree>`. */
+  readonly specWorktreePath?: string;
+  /** Transitional alias for `<worktree>`. */
+  readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
   readonly archivedChangeRelativePath?: string;
@@ -335,43 +426,32 @@ export interface BuildCoderCliPromptOptions {
 }
 
 /**
- * Builds the concise prompt passed to the external `Coder` harness (`claude`, `codex`, `agy`, `pi`),
- * pointing it to the isolated `Spec worktree` and mounted development skills (`SPECOVO_HOME/skills/development/`)
- * without leaking `pi-durable` workflow or subagent skills.
+ * Builds the concise prompt passed to the external `Coder` harness (`claude`, `codex`, `agy`, `pi`)
+ * inside the single workflow worktree (`<worktree>` containing `<worktree>/spec/`).
  */
 export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string {
-  const activeSpecRoot = options.specWorktreePath;
+  const worktreeRoot =
+    options.worktreePath ?? options.codeWorktreePath ?? options.specWorktreePath ?? '.';
+  const specRoot = `${worktreeRoot}/spec`;
   const activeChangeDir = options.archivedChangeRelativePath
-    ? `${activeSpecRoot}/${options.archivedChangeRelativePath}`
-    : `${activeSpecRoot}/changes/${options.changeSlug}`;
-  const isPostSyncReconciliation = Boolean(options.archivedChangeRelativePath);
-
-  const specLines = isPostSyncReconciliation
-    ? [
-        `- Read newly synced living \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` (archived reference: \`${activeChangeDir}/\`); keep all of \`${activeSpecRoot}\` 100% READ-ONLY.`,
-      ]
-    : [
-        `- Read \`${activeSpecRoot}/OVERVIEW.md\`, \`${activeSpecRoot}/CONSTITUTION.md\`, and \`${activeSpecRoot}/specs/**\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` (ignore \`${activeSpecRoot}/changes/archive/\`).`,
-        `- Bot-Only Spec Authority: Keep \`OVERVIEW.md\`, \`CONSTITUTION.md\`, \`specs/**\`, and \`${activeChangeDir}/{proposal.md,specs/**}\` READ-ONLY (update only \`${activeChangeDir}/tasks.md\` \`- [x]\` checkboxes; re-read \`${activeChangeDir}/\` on live steering; if you hit an uncovered Spec ambiguity, pause immediately and output ONE clear blocking question in your interactive terminal without guessing or editing Spec files).`,
-      ];
+    ? `${specRoot}/${options.archivedChangeRelativePath}`
+    : `${specRoot}/changes/${options.changeSlug}`;
 
   const skillLine = options.skillsDirPath
-    ? `- Mounted development skills (\`${options.skillsDirPath}\`, read \`SKILL.md\` on demand): \`fix-root-causes-and-clean\`, \`tdd\` (localized bug fixes/small tweaks on mature test harnesses only — never 0-to-1 greenfield builds), \`create-verification-skill\` & \`maintain-verification-skill\` (for project \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\`), \`blast-radius\`, and \`benchmark-checklist\`.`
-    : '- Apply `fix-root-causes-and-clean` and keep any project `<skills>/verify-<app>/` in sync (reserve `tdd` strictly for localized bug fixes/small tweaks, never 0-to-1 greenfield builds).';
+    ? `- Mounted development skills (\`${options.skillsDirPath}\`, 5 general skills — read \`SKILL.md\` on demand): \`fix-root-causes-and-clean\`, \`tdd\` (localized bug fixes/small tweaks on mature test harnesses only — never 0-to-1 greenfield builds), \`live-verify\`, \`blast-radius\`, and \`benchmark-checklist\`.`
+    : '- Apply `fix-root-causes-and-clean`, `blast-radius`, and `benchmark-checklist` (reserve `tdd` strictly for localized bug fixes/small tweaks, never 0-to-1 greenfield builds).';
 
   const parts: string[] = [
-    `Execute spec-apply for approved change \`${options.changeSlug}\` inside isolated Code worktree \`${options.codeWorktreePath}\`.`,
+    `Execute spec-apply for approved workflow \`${options.changeSlug}\` inside single Git worktree \`${worktreeRoot}\`.`,
     '- Language Policy: Write all code, identifiers, comments, documentation, tests, Git commit messages, and terminal handoff notes in English by default (quoted localized user-facing copy literals and i18n test fixtures are permitted only where product behavior requires them).',
-    ...specLines,
+    `- Read \`${specRoot}/OVERVIEW.md\`, \`${specRoot}/CONSTITUTION.md\`, and \`${specRoot}/specs/**\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` (keep baseline \`${specRoot}/OVERVIEW.md\`, \`CONSTITUTION.md\`, \`specs/**\`, and \`changes/archive/\` untouched; if you hit an uncovered Spec ambiguity, pause immediately and output ONE clear blocking question in your terminal).`,
     skillLine,
     ...(options.artifactsDirPath
       ? [
-          `- Scratch probes stay in \`/tmp\`; save surviving proof captures only under \`${options.artifactsDirPath}\` (never inside \`${options.codeWorktreePath}\`).`,
+          `- Keep scratch probes in \`/tmp\`; save surviving proof captures only under \`${options.artifactsDirPath}\` (outside \`${worktreeRoot}\`).`,
         ]
       : []),
-    isPostSyncReconciliation
-      ? `- Commit clean reconciled code (\`${options.changeSlug}: reconcile post-advance merge\`), leave \`git status\` 100% clean, and list any coding-time default under \`Implicit Decisions:\`.`
-      : `- Create multiple cohesive verified checkpoint commits (\`${options.changeSlug}: <checkpoint summary>\`) paired with \`${activeChangeDir}/tasks.md\` \`- [x]\` updates, leave \`git status\` 100% clean, and list any coding-time default under \`Implicit Decisions:\`.`,
+    `- Create multiple cohesive verified checkpoint commits (\`${options.changeSlug}: <checkpoint summary>\`) paired with \`${activeChangeDir}/tasks.md\` \`- [x]\` updates, leave \`git status\` 100% clean, and list any coding-time default under \`Implicit Decisions:\`.`,
   ];
 
   if (options.reworkRound > 1 && options.priorMustFix && options.priorMustFix.length > 0) {
@@ -388,16 +468,13 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
 
   if (options.gate2BugfixRemark) {
     parts.push(
-      '## Gate-2 Revision Feedback (Re-read Active Spec Delta Before Editing Code)',
+      '## Revision Feedback (Re-read Active Spec Delta Before Editing Code)',
       options.gate2BugfixRemark,
     );
   }
 
   if (options.retryGuidance) {
-    parts.push(
-      '## Supplemental Thread & Live Steering Guidance',
-      options.retryGuidance,
-    );
+    parts.push('## Supplemental Thread & Live Steering Guidance', options.retryGuidance);
   }
 
   return parts.join('\n\n');
@@ -405,8 +482,9 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
 
 export interface BuildReviewerCliPromptOptions {
   readonly changeSlug: string;
-  readonly specWorktreePath: string;
-  readonly codeWorktreePath: string;
+  readonly worktreePath?: string;
+  readonly specWorktreePath?: string;
+  readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
   readonly archivedChangeRelativePath?: string;
@@ -414,31 +492,30 @@ export interface BuildReviewerCliPromptOptions {
 }
 
 /**
- * Builds the concise fresh-session behavioral verification prompt passed to the
- * external `Reviewer` harness, delegating the verification manual to `skills/development/live-verify/SKILL.md`.
+ * Builds the fresh-session behavioral verification prompt passed to the external `Reviewer`
+ * harness inside the single workflow worktree (`skills/development/live-verify/SKILL.md`).
  */
 export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): string {
-  const activeSpecRoot = options.specWorktreePath;
+  const worktreeRoot =
+    options.worktreePath ?? options.codeWorktreePath ?? options.specWorktreePath ?? '.';
+  const specRoot = `${worktreeRoot}/spec`;
   const activeChangeDir = options.archivedChangeRelativePath
-    ? `${activeSpecRoot}/${options.archivedChangeRelativePath}`
-    : `${activeSpecRoot}/changes/${options.changeSlug}`;
-  const specInputLine = options.archivedChangeRelativePath
-    ? `- Newly synced living Spec (post-\`spec-sync\` reconciliation): \`${activeSpecRoot}/{OVERVIEW.md,CONSTITUTION.md,specs/**}\` (archived reference: \`${activeChangeDir}/\`).`
-    : `- Active Spec (excluding \`${activeSpecRoot}/changes/archive/\`): \`${activeSpecRoot}/{OVERVIEW.md,CONSTITUTION.md,specs/**}\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\`.`;
+    ? `${specRoot}/${options.archivedChangeRelativePath}`
+    : `${specRoot}/changes/${options.changeSlug}`;
   const skillsLine = options.skillsDirPath
-    ? `- Read and execute \`${options.skillsDirPath}/live-verify/SKILL.md\` (plus \`blast-radius\`, \`benchmark-checklist\`, and any project \`.agents/skills/verify-<app>/\` or \`.claude/skills/verify-<app>/\` in \`${options.codeWorktreePath}\`).`
-    : `- Execute the \`live-verify\` protocol (Run-Proven Findings, \`Launch -> Doctor -> Drive -> Evidence -> Cleanup\`, Two-Edit test audit, and Blast-Radius proof) plus any project \`.agents/skills/verify-<app>/\`.`;
+    ? `- Read and execute \`${options.skillsDirPath}/live-verify/SKILL.md\` in full (plus \`blast-radius\` and \`benchmark-checklist\`), driving real runtime execution and real headless-browser rendering + screenshot capture for any Web/UI surface.`
+    : '- Execute the `live-verify` protocol in full (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`, real headless-browser rendering + screenshots for Web/UI surfaces, Two-Edit test audit, and Blast-Radius execution proof).';
   const artifactsLine = options.artifactsDirPath
-    ? `- Keep scratch probes under \`/tmp\`, save surviving screenshots/proofs under \`${options.artifactsDirPath}\`, and leave \`git status\` 100% clean (zero workspace edits).`
-    : '- Keep scratch probes under `/tmp` and leave `git status` 100% clean (zero workspace edits).';
+    ? `- Keep scratch probes under \`/tmp\`, save surviving screenshots/proofs under \`${options.artifactsDirPath}\`, and leave \`git status --porcelain\` empty (zero workspace edits).`
+    : '- Keep scratch probes under `/tmp` and leave `git status --porcelain` empty (zero workspace edits).';
 
   return [
-    `Perform an independent, fresh-context Gate-2 verification of change \`${options.changeSlug}\` (Review Round ${options.round}, \`live-verify\` protocol).`,
-    `- Code worktree: \`${options.codeWorktreePath}\``,
-    '- Language Policy: Write all verification findings, scenario proofs, notes, and internal reports in English (quoting localized user-facing product copy only when verifying localized UI/i18n behavior).',
-    specInputLine,
+    `Perform an independent, fresh-context live verification of workflow \`${options.changeSlug}\` (Review Round ${options.round}).`,
+    `- Single workflow Git worktree: \`${worktreeRoot}\``,
+    '- Language Policy: Write all verification findings, scenario proofs, notes, and reports in English (quoting localized product copy only when verifying localized UI/i18n behavior).',
+    `- Active Spec (excluding \`${specRoot}/changes/archive/\`): \`${specRoot}/{OVERVIEW.md,CONSTITUTION.md,specs/**}\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\`.`,
     skillsLine,
     artifactsLine,
-    '- Emit a structured JSON block fenced as ```json ... ``` with shape: `{"mustFix": [{"section": "spec_and_ledger"|"code_and_test_quality", "summary": "...", "file": "...", "line": 1}], "notes": [...], "scenarioProofs": [{"scenario": "...", "capability": "...", "surface": "cli"|"api"|"ui"|"storage"|"library"|"other", "command": "...", "observedResult": "...", "ioSample": "...", "artifactPaths": ["..."], "verified": true}], "blastRadius": {"safetyFact": "...", "proofLevel": "executed_code"|"live_app"|"trace_walkthrough"|"unproven", "commandOrTest": "...", "result": "..."}, "notVerifiedBoundaries": ["..."], "implicitDecisions": [{"headline": "...", "rationale": "...", "file": "..."}]}`.',
+    '- Emit a concise human summary plus a structured JSON block fenced as ```json ... ``` with shape: `{"mustFix": [{"section": "spec_and_ledger"|"code_and_test_quality", "summary": "...", "file": "...", "line": 1}], "notes": [...], "scenarioProofs": [{"scenario": "...", "capability": "...", "surface": "cli"|"api"|"ui"|"storage"|"library"|"other", "command": "...", "observedResult": "...", "ioSample": "...", "artifactPaths": ["..."], "verified": true}], "blastRadius": {"safetyFact": "...", "proofLevel": "executed_code"|"live_app"|"trace_walkthrough"|"unproven", "commandOrTest": "...", "result": "..."}, "notVerifiedBoundaries": ["..."], "implicitDecisions": [{"headline": "...", "rationale": "...", "file": "..."}]}`.',
   ].join('\n\n');
 }
