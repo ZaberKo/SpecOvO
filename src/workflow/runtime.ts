@@ -371,7 +371,7 @@ export function createSpecovoWorkflowRuntime(
         ? 'Processing recovery guidance...'
         : 'Analyzing request...',
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
-      runTurn: (onToolStep) => {
+      runTurn: (onToolStep, onTextSnapshot) => {
         const sandboxStage = !task
           ? ('read_only' as const)
           : task.stage === 'merging'
@@ -395,6 +395,7 @@ export function createSpecovoWorkflowRuntime(
           ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
           ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
           onToolStep,
+          onTextSnapshot,
         });
       },
     });

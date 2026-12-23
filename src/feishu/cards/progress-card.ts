@@ -10,6 +10,7 @@ import type {
 } from "../types.js";
 import {
   assertValidCardV2Schema,
+  buildStyledCollapsiblePanel,
   escapeCardMarkdownText,
   sanitizeCardUrl,
 } from "./schema-guard.js";
@@ -145,13 +146,13 @@ function stagePresentation(stage: ChangeLifecycleStage): {
       return {
         badge: "Abandoned & Closed",
         template: "grey",
-        defaultStatus: "Task closed without modifying base branches",
+        defaultStatus: "Workflow closed without modifying base branches",
       };
     case "reverted":
       return {
         badge: "Reverted",
         template: "grey",
-        defaultStatus: "Paired Spec and Code commits reverted via Project Changes Dashboard",
+        defaultStatus: "Paired Spec and Code commits reverted via Project Dashboard",
       };
     case "blocked":
       return {
@@ -168,13 +169,12 @@ function stagePresentation(stage: ChangeLifecycleStage): {
  */
 export function buildThreadProgressCard(state: ThreadProgressCardState): CardKitV2Card {
   const meta = stagePresentation(state.stage);
-  const safeSlug = escapeCardMarkdownText(state.taskSlug);
-  const safeTitle = state.title ? ` — ${escapeCardMarkdownText(state.title)}` : "";
+  const safeTitle =
+    state.title?.trim() && state.title.trim() !== state.taskSlug
+      ? `**${escapeCardMarkdownText(state.title.trim())}**`
+      : "";
 
-  // Line 1: Stage badge + task identifier
-  const line1 = `**${meta.badge}** · \`${safeSlug}\`${safeTitle}`;
-
-  // Line 2: Compact status / silent heartbeat / rework counter / error summary
+  // Line 1: Live status / silent heartbeat / rework counter / error summary (header already shows stage + slug)
   const statusSegments: string[] = [];
   if (
     state.elapsedSeconds !== undefined &&
@@ -198,7 +198,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
   }
   const line2 = statusSegments.join(" · ");
 
-  // Line 3: Cloud Doc link(s)
+  // Line 2: Cloud Doc link(s)
   const docLinks: string[] = [];
   const reviewUrl = sanitizeCardUrl(state.reviewDocUrl);
   const specUrl = sanitizeCardUrl(state.specDocUrl);
@@ -228,7 +228,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
         ? "Recovery: Tap **Retry** (Maintainer) or reply in-thread with guidance."
         : "";
 
-  const primaryBodyLines = [line1, line2, ...(line3 ? [line3] : [])];
+  const primaryBodyLines = [...(safeTitle ? [safeTitle] : []), line2, ...(line3 ? [line3] : [])];
   const elements: CardKitV2Element[] = [
     {
       tag: "markdown",
@@ -253,25 +253,21 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       })
       .join("\n");
 
-    elements.push({
-      tag: "collapsible_panel",
-      element_id: "tasks_check_panel",
-      expanded: false,
-      header: {
-        title: {
-          tag: "plain_text",
-          content: panelTitle,
-        },
-      },
-      elements: [
-        {
-          tag: "markdown",
-          element_id: "tasks_checklist_md",
-          text_size: "notation",
-          content: checklistLines,
-        },
-      ],
-    });
+    elements.push(
+      buildStyledCollapsiblePanel({
+        elementId: "tasks_check_panel",
+        title: panelTitle,
+        expanded: false,
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "tasks_checklist_md",
+            text_size: "notation",
+            content: checklistLines,
+          },
+        ],
+      }),
+    );
   }
 
   // Stage-specific action buttons (clean `Merged` archive exposes ZERO buttons and ZERO Revert button).

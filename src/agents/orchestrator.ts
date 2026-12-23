@@ -9,9 +9,11 @@ import {
 } from '@earendil-works/chord/context';
 import {
   contentText,
+  createAssistantMessageEventStream,
   ModelsError,
   type AnyModel,
   type Api,
+  type AssistantMessageEventStream,
   type AuthOperationOptions,
   type Context as AiContext,
   type Model,
@@ -489,6 +491,69 @@ export function withRoleBaseUrlModels(
   });
 }
 
+function teeStreamForTextDeltas(
+  source: AssistantMessageEventStream,
+  onTextSnapshot: (fullTextSoFar: string) => void,
+): AssistantMessageEventStream {
+  const out = createAssistantMessageEventStream();
+  void (async () => {
+    let sawToolCall = false;
+    try {
+      for await (const event of source) {
+        if (event.type === 'toolcall_start') {
+          sawToolCall = true;
+        }
+        if (event.type === 'text_delta' && !sawToolCall) {
+          const partialText = contentText(event.partial.content);
+          if (partialText.trim().length > 0) {
+            try {
+              onTextSnapshot(partialText);
+            } catch {
+              // Never fail LLM streaming due to a UI callback error.
+            }
+          }
+        }
+        out.push(event);
+      }
+      const finalMsg = await source.result().catch(() => undefined);
+      out.end(finalMsg);
+    } catch {
+      out.end();
+    }
+  })();
+  return out;
+}
+
+/**
+ * Wraps a `Models` registry so live assistant `text_delta` snapshots (excluding raw `thinking_delta`
+ * chain-of-thought and excluding tool-call turns) flow incrementally into `getOnTextSnapshot()`.
+ */
+export function withStreamingTextObserver(
+  baseModels: Models,
+  getOnTextSnapshot: () => ((fullTextSoFar: string) => void) | undefined,
+): Models {
+  return Object.assign(Object.create(Object.getPrototypeOf(baseModels) as object), baseModels, {
+    stream<TApi extends Api>(
+      model: Model<TApi>,
+      context: AiContext,
+      options?: ModelsApiStreamOptions<TApi>,
+    ) {
+      const source = baseModels.stream(model, context, options);
+      const handler = getOnTextSnapshot();
+      return handler ? teeStreamForTextDeltas(source, handler) : source;
+    },
+    streamSimple(
+      model: Model<Api>,
+      context: Parameters<Models['streamSimple']>[1],
+      options?: Parameters<Models['streamSimple']>[2],
+    ) {
+      const source = baseModels.streamSimple(model, context, options);
+      const handler = getOnTextSnapshot();
+      return handler ? teeStreamForTextDeltas(source, handler) : source;
+    },
+  });
+}
+
 export type LegacyRepoModuleSummaryJson = {
   modules: string[];
   detectedStack: string[];
@@ -661,6 +726,7 @@ interface ActiveOrchestratorSession {
   currentTurnSenderIsAuthorized: boolean;
   currentExtraBashEnv?: Readonly<Record<string, string>>;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
+  currentOnTextSnapshot?: (fullTextSoFar: string) => void;
   turnRepliedSubagent: boolean;
   turnSteeredSubagent: boolean;
   turnDeniedUnauthorizedEdit: boolean;
@@ -729,6 +795,7 @@ export interface HandleThreadMessageInput {
   readonly extraBashEnv?: Readonly<Record<string, string>>;
   readonly allowBatchQuestions?: boolean;
   readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
+  readonly onTextSnapshot?: (fullTextSoFar: string) => void;
   readonly signal?: AbortSignal;
   readonly context?: Context;
 }
@@ -1926,11 +1993,18 @@ export class ThreadOrchestratorManager {
             const activeProjId = sessionBox.ref?.currentProjectConfig.id ?? projectConfig.id;
             const activeSlug = sessionBox.ref?.currentChangeSlug ?? changeSlug;
             const eff = this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
-            return withRoleBaseUrlModels(this.getModels(), eff.workflow.orchestrator, () =>
-              loadSpecovoDotEnv(
-                path.join(path.resolve(this.options.specovoHome), '.env'),
-                process.env,
-              ),
+            const scoped = withRoleBaseUrlModels(
+              this.getModels(),
+              eff.workflow.orchestrator,
+              () =>
+                loadSpecovoDotEnv(
+                  path.join(path.resolve(this.options.specovoHome), '.env'),
+                  process.env,
+                ),
+            );
+            return withStreamingTextObserver(
+              scoped,
+              () => sessionBox.ref?.currentOnTextSnapshot,
             );
           },
           registry,
@@ -2081,6 +2155,7 @@ export class ThreadOrchestratorManager {
       input.changeSlug,
     );
     session.currentOnToolStep = input.onToolStep;
+    session.currentOnTextSnapshot = input.onTextSnapshot;
     session.turnRepliedSubagent = false;
     session.turnSteeredSubagent = false;
     session.turnDeniedUnauthorizedEdit = false;
@@ -2525,6 +2600,7 @@ export class ThreadOrchestratorManager {
       };
     } finally {
       session.currentOnToolStep = undefined;
+      session.currentOnTextSnapshot = undefined;
     }
   }
 }

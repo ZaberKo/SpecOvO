@@ -20,6 +20,7 @@ import { Type } from 'typebox';
 import {
   resolveWorkflowRoleRuntimeOptions,
   withRoleBaseUrlModels,
+  withStreamingTextObserver,
 } from '../agents/orchestrator.js';
 import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
@@ -71,6 +72,7 @@ interface ActiveDurableSession {
   readonly conversation: Conversation;
   currentTurnEnv: Record<string, string>;
   currentToolStepHandler?: (stepDescription: string) => Promise<void>;
+  currentTextSnapshotHandler?: (fullTextSoFar: string) => void;
 }
 
 function supportsStreamingCards(client: FeishuSdkClient): boolean {
@@ -367,7 +369,11 @@ export class FeishuBotSessionManager {
           const eff = resolveEffectiveConfigFromLayers({
             globalConfig: this.store.readGlobalConfig(),
           });
-          return resolveOrchestratorModel(this.models, eff.workflow.orchestrator).models;
+          const resolved = resolveOrchestratorModel(this.models, eff.workflow.orchestrator).models;
+          return withStreamingTextObserver(
+            resolved,
+            () => sessionRef.current?.currentTextSnapshotHandler,
+          );
         },
         registry,
         settings: () => {
@@ -418,9 +424,11 @@ export class FeishuBotSessionManager {
     prompt: string,
     turnEnv: Record<string, string>,
     onToolStep?: (stepDescription: string) => Promise<void>,
+    onTextSnapshot?: (fullTextSoFar: string) => void,
   ): Promise<string> {
     session.currentTurnEnv = turnEnv;
     session.currentToolStepHandler = onToolStep;
+    session.currentTextSnapshotHandler = onTextSnapshot;
 
     // Refresh model & runtime options on every turn in case Global Config Card changed them!
     const effective = resolveEffectiveConfigFromLayers({
@@ -481,6 +489,7 @@ export class FeishuBotSessionManager {
       return text;
     } finally {
       session.currentToolStepHandler = undefined;
+      session.currentTextSnapshotHandler = undefined;
     }
   }
 
@@ -500,6 +509,7 @@ export class FeishuBotSessionManager {
         };
     readonly runTurn: (
       onToolStep: (stepDescription: string) => Promise<void>,
+      onTextSnapshot: (fullTextSoFar: string) => void,
     ) => Promise<{ readonly text: string }>;
   }): Promise<string> {
     const client = this.getClient();
@@ -507,7 +517,10 @@ export class FeishuBotSessionManager {
 
     if (!canStream) {
       try {
-        const { text } = await params.runTurn(async () => undefined);
+        const { text } = await params.runTurn(
+          async () => undefined,
+          () => undefined,
+        );
         const clean = text.trim();
         if (clean) {
           if (params.target.kind === 'dm') {
@@ -587,9 +600,14 @@ export class FeishuBotSessionManager {
     }
 
     try {
-      const { text } = await params.runTurn(async (stepDescription: string) => {
-        await streamSession.reportToolStep(stepDescription);
-      });
+      const { text } = await params.runTurn(
+        async (stepDescription: string) => {
+          await streamSession.reportToolStep(stepDescription);
+        },
+        (fullTextSoFar: string) => {
+          streamSession.streamTextThrottled(fullTextSoFar);
+        },
+      );
       const finalText = text.trim() || 'Completed.';
       await streamSession.streamText(finalText);
       await streamSession.complete(finalText);
@@ -643,14 +661,20 @@ export class FeishuBotSessionManager {
 
       return this.deliverStreamingTurn({
         target: { kind: 'dm', openId: dm.senderId },
-        runTurn: async (onToolStep) => {
+        runTurn: async (onToolStep, onTextSnapshot) => {
           const session = await this.getOrOpenSession({
             key,
             storageDir,
             instructions,
             initialTurnEnv: turnEnv,
           });
-          const text = await this.runTurnOnSession(session, dm.text, turnEnv, onToolStep);
+          const text = await this.runTurnOnSession(
+            session,
+            dm.text,
+            turnEnv,
+            onToolStep,
+            onTextSnapshot,
+          );
           return { text };
         },
       });
@@ -700,7 +724,7 @@ export class FeishuBotSessionManager {
           threadId: turn.threadId,
           replyToMessageId: turn.rootMessageId,
         },
-        runTurn: async (onToolStep) => {
+        runTurn: async (onToolStep, onTextSnapshot) => {
           const session = await this.getOrOpenSession({
             key,
             storageDir,
@@ -712,6 +736,7 @@ export class FeishuBotSessionManager {
             turn.text || 'hi',
             turnEnv,
             onToolStep,
+            onTextSnapshot,
           );
 
           const boundNow = this.store.findProjectByChatId(turn.chatId);

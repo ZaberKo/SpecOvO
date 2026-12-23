@@ -361,8 +361,11 @@ export function buildProjectDashboardCard(
   } else {
     for (let idx = 0; idx < pageItems.length; idx += 1) {
       const task = pageItems[idx]!;
-      const titleText = escapeCardMarkdownText(task.title?.trim() || task.slug);
       const slugText = escapeCardMarkdownText(task.slug);
+      const distinctTitle =
+        task.title?.trim() && task.title.trim() !== task.slug
+          ? escapeCardMarkdownText(task.title.trim())
+          : "";
       const risk = riskIcon(task.riskTier);
       const stageText = stageLabel(task.stage);
       const requester = escapeCardMarkdownText(task.requesterName?.trim() || task.requesterId);
@@ -381,7 +384,9 @@ export function buildProjectDashboardCard(
           ? ` (R${task.revisionRound})`
           : "";
 
-      const headline = `${risk ? `${risk} ` : ""}**${titleText}**  \`${slugText}\` · **${stageText}${roundSuffix}**`;
+      const headline = distinctTitle
+        ? `${risk ? `${risk} ` : ""}**${distinctTitle}**  \`${slugText}\` · **${stageText}${roundSuffix}**`
+        : `${risk ? `${risk} ` : ""}\`${slugText}\` · **${stageText}${roundSuffix}**`;
       const metaLine = `Requester: ${requester} · Updated ${updated}${overrideSuffix}`;
 
       elements.push({
@@ -989,7 +994,7 @@ export class ProjectDashboardController {
         };
       }
       if (!taskSlug) {
-        return { toast: { type: "error", content: "Missing change slug." } };
+        return { toast: { type: "error", content: "Missing workflow slug." } };
       }
       if (!this.onSendApprovalCard) {
         return {

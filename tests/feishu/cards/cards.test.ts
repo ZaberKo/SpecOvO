@@ -244,9 +244,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const initialCard = mock.createdCards.get("card_1")!;
       expect(initialCard.schema).toBe("2.0");
       expect(initialCard.config?.streaming_mode).toBe(true);
-      const initialThinking = initialCard.body.elements[0] as CardKitV2CollapsiblePanel;
-      expect(initialThinking.tag).toBe("collapsible_panel");
-      expect(initialThinking.expanded).toBe(true);
+      // Before any tool runs, initial status renders as a quiet notation line (no fake collapsible panel!)
+      expect(initialCard.body.elements[0]?.tag).toBe("markdown");
+      expect(initialCard.body.elements[0]?.element_id).toBe("thinking_status");
 
       await session.reportToolStep("Inspecting src/export/csv-writer.ts...");
       await session.streamText("Yes, we should use RFC-4180 UTF-8 CSV streaming.");
@@ -265,13 +265,15 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         config: { streaming_mode: false },
       });
 
-      // 1. Thinking panel automatically collapsed once done
+      // 1. Thinking panel automatically collapsed once done with bordered chevron style and exact tool count (1 real tool step)
       const completedThinking = finalCard.body.elements.find(
         (el) => el.tag === "collapsible_panel" && el.element_id === "thinking_panel",
       ) as CardKitV2CollapsiblePanel;
       expect(completedThinking).toBeDefined();
       expect(completedThinking.expanded).toBe(false);
-      expect(completedThinking.header.title.content).toBe("Completed 2 steps");
+      expect(completedThinking.header.title.content).toBe("Completed 1 step");
+      expect(completedThinking.header.icon?.token).toBe("down-small-ccm_outlined");
+      expect(completedThinking.border?.color).toBe("grey-300");
 
       // 2. Leading conclusion stays visible on mobile screen
       const visibleReply = finalCard.body.elements.find(
@@ -285,18 +287,36 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         expect(visibleReply.content).not.toContain("250,000 rows");
       }
 
-      // 3. Detailed context folded inside expandable `collapsible_panel` (`expanded: false`)
+      // 3. Detailed context folded inside styled expandable `collapsible_panel` (`expanded: false`, titled "More details")
       const detailsPanel = finalCard.body.elements.find(
         (el) => el.tag === "collapsible_panel" && el.element_id === "details_panel",
       ) as CardKitV2CollapsiblePanel;
       expect(detailsPanel).toBeDefined();
       expect(detailsPanel.expanded).toBe(false);
+      expect(detailsPanel.header.title.content).toBe("More details");
+      expect(detailsPanel.header.icon?.token).toBe("down-small-ccm_outlined");
       const detailsMarkdown = detailsPanel.elements[0];
       expect(detailsMarkdown?.tag).toBe("markdown");
       if (detailsMarkdown?.tag === "markdown") {
         expect(detailsMarkdown.content).toContain("250,000 rows per tenant");
         expect(detailsMarkdown.content).toContain("Streaming chunk size");
       }
+    });
+
+    it("omits thinking panel completely when zero tools ran and keeps normal multi-sentence replies unfolded", async () => {
+      const mock = createMockCardKitClient();
+      const session = new StreamingReplyCardSession(mock.client);
+      await session.start({ receiveOpenId: "ou_user_1", initialStatus: "Thinking..." });
+      const normalReply = [
+        "I'm SpecOvO — a Spec-as-Source AI engineering assistant that works inside Feishu/Lark.",
+        "My job is to help you keep specs, projects, and workflows in sync: checking status here in DM, opening config and dashboard cards, and starting new workflows in bound project groups.",
+        "Want me to pull up the status of your projects?",
+      ].join("\n\n");
+      const finalCard = await session.complete(normalReply);
+      expect(finalCard.body.elements.some((el) => el.element_id === "thinking_panel")).toBe(false);
+      expect(finalCard.body.elements.some((el) => el.element_id === "details_panel")).toBe(false);
+      expect(finalCard.body.elements).toHaveLength(1);
+      expect(finalCard.body.elements[0]?.tag).toBe("markdown");
     });
 
     it("keeps short answers unfolded and strips accidental raw Git diffs", () => {

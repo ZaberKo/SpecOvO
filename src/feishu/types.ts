@@ -402,13 +402,24 @@ export interface CardKitV2ColumnSet {
   columns: CardKitV2Column[];
 }
 
+export interface CardKitV2StandardIcon {
+  tag: "standard_icon";
+  token: string;
+  size?: string;
+  color?: string;
+}
+
 export interface CardKitV2CollapsiblePanel {
   tag: "collapsible_panel";
   element_id?: string;
   expanded: boolean;
   header: {
     title: CardKitV2PlainText | CardKitV2Markdown;
+    background_color?: string;
     vertical_align?: "top" | "center" | "bottom";
+    icon?: CardKitV2StandardIcon;
+    icon_position?: "left" | "right" | "follow_text";
+    icon_expanded_angle?: number;
   };
   border?: {
     color?: string;

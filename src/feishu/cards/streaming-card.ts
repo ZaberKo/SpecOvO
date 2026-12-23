@@ -3,14 +3,18 @@ import type {
   CardKitV2Element,
   FeishuSdkClient,
 } from "../types.js";
-import { assertValidCardV2Schema, escapeCardMarkdownText } from "./schema-guard.js";
+import {
+  assertValidCardV2Schema,
+  buildStyledCollapsiblePanel,
+  escapeCardMarkdownText,
+} from "./schema-guard.js";
 
 export interface ConclusionFoldOptions {
-  /** Maximum visible word count before folding detail into a `collapsible_panel`. Default: 55. */
+  /** Maximum visible word count before folding extended detail into a `collapsible_panel`. Default: 180. */
   maxVisibleWords?: number;
-  /** Maximum visible character count before folding detail into a `collapsible_panel`. Default: 300. */
+  /** Maximum visible character count before folding extended detail into a `collapsible_panel`. Default: 900. */
   maxVisibleChars?: number;
-  /** Maximum visible lines before folding detail. Default: 4. */
+  /** Maximum visible lines before folding extended detail. Default: 12. */
   maxVisibleLines?: number;
 }
 
@@ -110,9 +114,9 @@ export function foldConclusionFirstReply(
   rawText: string,
   options: ConclusionFoldOptions = {},
 ): FoldedReplyResult {
-  const maxVisibleWords = options.maxVisibleWords ?? 55;
-  const maxVisibleChars = options.maxVisibleChars ?? 300;
-  const maxVisibleLines = options.maxVisibleLines ?? 4;
+  const maxVisibleWords = options.maxVisibleWords ?? 180;
+  const maxVisibleChars = options.maxVisibleChars ?? 900;
+  const maxVisibleLines = options.maxVisibleLines ?? 12;
 
   const cleaned = stripRawDiffWalls(rawText);
   if (!cleaned) {
@@ -191,38 +195,39 @@ function summarizeCardPreview(text: string, fallback: string): string {
 export function buildStreamingReplyCard(state: StreamingReplyCardState): CardKitV2Card {
   const isStreaming = state.phase === "streaming";
   const toolSteps = state.toolSteps ?? [];
-  const hasThinkingHeader = toolSteps.length > 0 || Boolean(state.currentStatus?.trim());
-
   const elements: CardKitV2Element[] = [];
 
-  if (hasThinkingHeader) {
+  if (toolSteps.length > 0) {
     const headerTitle = isStreaming
       ? state.currentStatus?.trim() || toolSteps[toolSteps.length - 1] || "Working..."
       : `Completed ${toolSteps.length} ${toolSteps.length === 1 ? "step" : "steps"}`;
 
-    const stepLines =
-      toolSteps.length > 0
-        ? toolSteps.map((step, idx) => `${idx + 1}. ${escapeCardMarkdownText(step)}`).join("\n")
-        : escapeCardMarkdownText(state.currentStatus?.trim() ?? "Processing...");
+    const stepLines = toolSteps
+      .map((step, idx) => `${idx + 1}. ${escapeCardMarkdownText(step)}`)
+      .join("\n");
 
+    elements.push(
+      buildStyledCollapsiblePanel({
+        elementId: "thinking_panel",
+        title: headerTitle,
+        expanded: isStreaming,
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "thinking_steps",
+            text_size: "notation",
+            content: stepLines,
+          },
+        ],
+      }),
+    );
+  } else if (isStreaming && state.currentStatus?.trim()) {
+    // Quiet single-line status while thinking before any tool runs; disappears cleanly when done.
     elements.push({
-      tag: "collapsible_panel",
-      element_id: "thinking_panel",
-      expanded: isStreaming,
-      header: {
-        title: {
-          tag: "plain_text",
-          content: headerTitle,
-        },
-      },
-      elements: [
-        {
-          tag: "markdown",
-          element_id: "thinking_steps",
-          text_size: "notation",
-          content: stepLines,
-        },
-      ],
+      tag: "markdown",
+      element_id: "thinking_status",
+      text_size: "notation",
+      content: `*${escapeCardMarkdownText(state.currentStatus.trim())}*`,
     });
   }
 
@@ -242,24 +247,20 @@ export function buildStreamingReplyCard(state: StreamingReplyCardState): CardKit
     });
 
     if (folded.isFolded && folded.foldedDetails) {
-      elements.push({
-        tag: "collapsible_panel",
-        element_id: "details_panel",
-        expanded: false,
-        header: {
-          title: {
-            tag: "plain_text",
-            content: "Supporting Details & Context",
-          },
-        },
-        elements: [
-          {
-            tag: "markdown",
-            element_id: "details_markdown",
-            content: folded.foldedDetails,
-          },
-        ],
-      });
+      elements.push(
+        buildStyledCollapsiblePanel({
+          elementId: "details_panel",
+          title: "More details",
+          expanded: false,
+          elements: [
+            {
+              tag: "markdown",
+              element_id: "details_markdown",
+              content: folded.foldedDetails,
+            },
+          ],
+        }),
+      );
     }
   }
 
@@ -319,9 +320,27 @@ export class StreamingReplyCardSession {
   private readonly toolSteps: string[] = [];
   private currentText = "";
   private foldOptions?: ConclusionFoldOptions;
+  private writeQueue: Promise<void> = Promise.resolve();
+  private lastStreamPushAtMs = 0;
+  private pendingStreamTimer: NodeJS.Timeout | null = null;
+  private pendingStreamText: string | null = null;
 
   constructor(client: FeishuSdkClient) {
     this.client = client;
+  }
+
+  private enqueueWrite(work: () => Promise<void>): Promise<void> {
+    const next = this.writeQueue.catch(() => undefined).then(work);
+    this.writeQueue = next;
+    return next;
+  }
+
+  private clearPendingStreamTimer(): void {
+    if (this.pendingStreamTimer) {
+      clearTimeout(this.pendingStreamTimer);
+      this.pendingStreamTimer = null;
+    }
+    this.pendingStreamText = null;
   }
 
   getCardId(): string | null {
@@ -352,7 +371,6 @@ export class StreamingReplyCardSession {
     this.foldOptions = params.foldOptions;
     if (params.initialStatus?.trim()) {
       this.currentStatus = params.initialStatus.trim();
-      this.toolSteps.push(this.currentStatus);
     }
 
     const initialCard = buildStreamingReplyCard({
@@ -449,7 +467,7 @@ export class StreamingReplyCardSession {
   }
 
   /**
-   * Push a live tool/search/thinking status step to the card header while streaming.
+   * Push a live tool/search status step to the card header while streaming.
    */
   async reportToolStep(stepDescription: string): Promise<void> {
     if (!this.cardId || this.closed) {
@@ -462,14 +480,58 @@ export class StreamingReplyCardSession {
     this.currentStatus = clean;
     this.toolSteps.push(clean);
 
-    const updatedCard = buildStreamingReplyCard({
-      phase: "streaming",
-      currentStatus: this.currentStatus,
-      toolSteps: this.toolSteps,
-      text: this.currentText,
-      foldOptions: this.foldOptions,
+    await this.enqueueWrite(async () => {
+      if (!this.cardId || this.closed) {
+        return;
+      }
+      const updatedCard = buildStreamingReplyCard({
+        phase: "streaming",
+        currentStatus: this.currentStatus,
+        toolSteps: this.toolSteps,
+        text: this.currentText,
+        foldOptions: this.foldOptions,
+      });
+      await this.pushFullCardUpdate(updatedCard);
     });
-    await this.pushFullCardUpdate(updatedCard);
+  }
+
+  /**
+   * Coalesced live text streaming for high-frequency LLM `text_delta` callbacks:
+   * pushes incremental text snapshots at most once every `minIntervalMs` (default 180ms)
+   * over the strictly serialized write queue so CardKit sequences stay strictly ordered.
+   */
+  streamTextThrottled(fullTextSoFar: string, minIntervalMs = 180): void {
+    if (!this.cardId || this.closed) {
+      return;
+    }
+    const sanitized = stripRawDiffWalls(fullTextSoFar);
+    if (!sanitized || sanitized === this.currentText) {
+      return;
+    }
+    this.pendingStreamText = sanitized;
+    const elapsed = Date.now() - this.lastStreamPushAtMs;
+    if (elapsed >= minIntervalMs && !this.pendingStreamTimer) {
+      const textToPush = this.pendingStreamText;
+      this.pendingStreamText = null;
+      this.lastStreamPushAtMs = Date.now();
+      void this.streamText(textToPush).catch(() => undefined);
+      return;
+    }
+    if (!this.pendingStreamTimer) {
+      const delay = Math.max(20, minIntervalMs - elapsed);
+      this.pendingStreamTimer = setTimeout(() => {
+        this.pendingStreamTimer = null;
+        if (this.closed || !this.pendingStreamText) {
+          this.pendingStreamText = null;
+          return;
+        }
+        const textToPush = this.pendingStreamText;
+        this.pendingStreamText = null;
+        this.lastStreamPushAtMs = Date.now();
+        void this.streamText(textToPush).catch(() => undefined);
+      }, delay);
+      this.pendingStreamTimer.unref?.();
+    }
   }
 
   /**
@@ -479,29 +541,36 @@ export class StreamingReplyCardSession {
     if (!this.cardId || this.closed) {
       return;
     }
-    this.currentText = stripRawDiffWalls(fullTextSoFar);
-    this.sequence += 1;
-    const res = await this.client.cardkit.v1.cardElement.content({
-      path: {
-        card_id: this.cardId,
-        element_id: "reply_content",
-      },
-      data: {
-        content: this.currentText || " ",
-        sequence: this.sequence,
-        uuid: `stream_${this.cardId}_${this.sequence}`,
-      },
+    const nextText = stripRawDiffWalls(fullTextSoFar);
+    await this.enqueueWrite(async () => {
+      if (!this.cardId || this.closed) {
+        return;
+      }
+      this.currentText = nextText;
+      this.sequence += 1;
+      const res = await this.client.cardkit.v1.cardElement.content({
+        path: {
+          card_id: this.cardId,
+          element_id: "reply_content",
+        },
+        data: {
+          content: this.currentText || " ",
+          sequence: this.sequence,
+          uuid: `stream_${this.cardId}_${this.sequence}`,
+        },
+      });
+      if (res.code !== undefined && res.code !== 0) {
+        throw new Error(`CardKit element stream failed: ${res.msg ?? String(res.code)}`);
+      }
     });
-    if (res.code !== undefined && res.code !== 0) {
-      throw new Error(`CardKit element stream failed: ${res.msg ?? String(res.code)}`);
-    }
   }
 
   /**
-   * Finalize the turn: collapse the tool/thinking header, fold extended details into
-   * a `collapsible_panel`, and turn off `streaming_mode`.
+   * Finalize the turn: flush pending live updates, collapse tool steps (or omit if zero tools ran),
+   * fold truly long details into a styled `collapsible_panel`, and turn off `streaming_mode`.
    */
   async complete(finalText?: string): Promise<CardKitV2Card> {
+    this.clearPendingStreamTimer();
     if (finalText !== undefined) {
       this.currentText = finalText;
     }
@@ -514,7 +583,10 @@ export class StreamingReplyCardSession {
       foldOptions: this.foldOptions,
     });
 
-    if (this.cardId) {
+    await this.enqueueWrite(async () => {
+      if (!this.cardId) {
+        return;
+      }
       // Turn off streaming_mode first so CardKit accepts the final structural card update cleanly.
       this.sequence += 1;
       const settingsRes = await this.client.cardkit.v1.card.settings({
@@ -537,7 +609,7 @@ export class StreamingReplyCardSession {
       }
 
       await this.pushFullCardUpdate(finalCard);
-    }
+    });
 
     return finalCard;
   }

@@ -56,6 +56,7 @@ export interface StreamOrchestratorTurnOptions<T extends { readonly replyText: s
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly runTurn: (
     onToolStep: (stepDescription: string) => Promise<void>,
+    onTextSnapshot: (fullTextSoFar: string) => void,
   ) => Promise<T>;
 }
 
@@ -81,7 +82,10 @@ export async function streamOrchestratorTurnInThread<
 >(options: StreamOrchestratorTurnOptions<T>): Promise<T> {
   const anchorId = options.replyToMessageId.trim();
   if (!anchorId || !supportsStreamingCards(options.client)) {
-    const result = await options.runTurn(async () => undefined);
+    const result = await options.runTurn(
+      async () => undefined,
+      () => undefined,
+    );
     if (anchorId && result.replyText.trim().length > 0) {
       await replyInThread(options.client, anchorId, result.replyText);
     }
@@ -112,9 +116,14 @@ export async function streamOrchestratorTurnInThread<
 
   let result: T;
   try {
-    result = await options.runTurn(async (stepDescription: string) => {
-      await session.reportToolStep(stepDescription);
-    });
+    result = await options.runTurn(
+      async (stepDescription: string) => {
+        await session.reportToolStep(stepDescription);
+      },
+      (fullTextSoFar: string) => {
+        session.streamTextThrottled(fullTextSoFar);
+      },
+    );
   } catch (error) {
     await session
       .complete('Turn aborted due to a validation or runtime error.')

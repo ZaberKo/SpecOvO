@@ -12,6 +12,7 @@ import type {
 } from "../types.js";
 import {
   assertValidCardV2Schema,
+  buildStyledCollapsiblePanel,
   escapeCardMarkdownText,
   sanitizeCardUrl,
 } from "./schema-guard.js";
@@ -131,7 +132,7 @@ export function buildMaintainerApprovalCard(
 
   // Top summary + Cloud Doc link
   const leadLines = [
-    `**Task**: \`${safeSlug}\` (Round ${params.revisionRound})`,
+    `**Workflow**: \`${safeSlug}\` · Round ${params.revisionRound}`,
     safeVerdict,
     ...(safeDocUrl ? [`[Open Single-Page Review Cloud Doc](${safeDocUrl})`] : []),
   ];
@@ -269,25 +270,21 @@ export function buildMaintainerApprovalCard(
     const headlinesMd = params.l1DecisionHeadlines
       .map((headline) => `- ${escapeCardMarkdownText(headline)}`)
       .join("\n");
-    elements.push({
-      tag: "collapsible_panel",
-      element_id: "l1_headlines_panel",
-      expanded: false,
-      header: {
-        title: {
-          tag: "plain_text",
-          content: `All L1 Decision Headlines (${params.l1DecisionHeadlines.length})`,
-        },
-      },
-      elements: [
-        {
-          tag: "markdown",
-          element_id: "l1_headlines_md",
-          text_size: "notation",
-          content: headlinesMd,
-        },
-      ],
-    });
+    elements.push(
+      buildStyledCollapsiblePanel({
+        elementId: "l1_headlines_panel",
+        title: `Decision Headlines (${params.l1DecisionHeadlines.length})`,
+        expanded: false,
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "l1_headlines_md",
+            text_size: "notation",
+            content: headlinesMd,
+          },
+        ],
+      }),
+    );
   }
 
   // Top-level action form (sibling to `collapsible_panel`, NEVER nested inside `collapsible_panel`).

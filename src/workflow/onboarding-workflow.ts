@@ -386,7 +386,7 @@ export class ProjectOnboardingWorkflow {
         ? 'Continuing baseline Spec interview...'
         : 'Provisioning Spec workspace & preparing interview...',
       ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
-      runTurn: (onToolStep) =>
+      runTurn: (onToolStep, onTextSnapshot) =>
         this.options.orchestrator.handleThreadMessage({
           projectConfig: this.store.readProjectConfig(project.id),
           threadId: input.threadId,
@@ -397,6 +397,7 @@ export class ProjectOnboardingWorkflow {
           changeSlug: INITIALIZATION_TASK_SLUG,
           ...(existingSpecWorktree ? { specWorktreePath: existingSpecWorktree } : {}),
           onToolStep,
+          onTextSnapshot,
         }),
     });
 

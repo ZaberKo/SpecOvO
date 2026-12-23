@@ -554,7 +554,7 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
       const finalStreamCardJson = JSON.stringify(finalStreamCard);
       // Tool step (`bash`) recorded & auto-collapsed into `thinking_panel` (`expanded: false`)
       expect(finalStreamCardJson).toContain('"element_id":"thinking_panel","expanded":false');
-      expect(finalStreamCardJson).toContain('Completed 2 steps');
+      expect(finalStreamCardJson).toContain('Completed 1 step');
       expect(finalStreamCardJson).toContain('Running sandboxed bash command');
       // Raw diff wall stripped & extended details folded into `collapsible_panel`
       expect(finalStreamCardJson).not.toContain('+++ b/src/export.ts');

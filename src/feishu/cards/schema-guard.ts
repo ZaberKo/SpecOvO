@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import type { CardKitV2Card } from "../types.js";
+import type {
+  CardKitV2Card,
+  CardKitV2CollapsiblePanel,
+  CardKitV2NonFormElement,
+} from "../types.js";
 
 export class CardSchemaViolationError extends Error {
   constructor(message: string) {
@@ -206,4 +210,44 @@ export function assertValidCardV2Schema(card: unknown): asserts card is CardKitV
       `CardKit JSON 2.0 exceeds Feishu's ${MAX_CARDKIT_V2_TAG_NODES}-node limit (got ${totalTagNodes})`,
     );
   }
+}
+
+/**
+ * Shared styled CardKit JSON 2.0 `collapsible_panel` builder so every expandable
+ * disclosure across SpecOvO cards renders with a clean border, subtle header fill,
+ * and right-aligned rotating chevron (`down-small-ccm_outlined`) rather than bare text.
+ */
+export function buildStyledCollapsiblePanel(params: {
+  readonly elementId: string;
+  readonly title: string;
+  readonly expanded: boolean;
+  readonly elements: CardKitV2NonFormElement[];
+}): CardKitV2CollapsiblePanel {
+  return {
+    tag: "collapsible_panel",
+    element_id: params.elementId,
+    expanded: params.expanded,
+    padding: "6px 10px",
+    vertical_spacing: "small",
+    border: {
+      color: "grey-300",
+      corner_radius: "6px",
+    },
+    header: {
+      title: {
+        tag: "plain_text",
+        content: params.title,
+      },
+      background_color: "grey-100",
+      vertical_align: "center",
+      icon: {
+        tag: "standard_icon",
+        token: "down-small-ccm_outlined",
+        size: "14px 14px",
+      },
+      icon_position: "right",
+      icon_expanded_angle: -180,
+    },
+    elements: params.elements,
+  };
 }
