@@ -14,7 +14,6 @@ import {
   NodeRuntimeUnsupportedError,
   SpecovoDaemon,
   type DaemonLogger,
-  type DaemonSyncEngine,
   type SignalTarget,
   type SpecovoDaemonOptions,
 } from '../../src/cli/daemon.js';
@@ -25,7 +24,6 @@ import {
   resolveDaemonRuntimePaths,
 } from '../../src/cli/runtime-files.js';
 import { collectStatus } from '../../src/cli/status.js';
-import { InMemoryBitableApiClient } from '../../src/feishu/bitable/lark-client.js';
 import type { FeishuWsClientLike, MultiProjectFeishuGateway } from '../../src/feishu/gateway/gateway.js';
 import type { FeishuSdkClient } from '../../src/feishu/types.js';
 import { SpecovoStore } from '../../src/storage/store.js';
@@ -56,29 +54,6 @@ class FakeWsClient implements FeishuWsClientLike {
 
   public close(params?: { force?: boolean }): void {
     this.closed.push(params);
-  }
-}
-
-class FakeSyncEngine implements DaemonSyncEngine {
-  public started = 0;
-  public stopped = 0;
-  public reconciled = 0;
-
-  public constructor(private readonly failStart = false) {}
-
-  public async start(): Promise<void> {
-    this.started += 1;
-    if (this.failStart) {
-      throw new Error('Feishu Base unreachable');
-    }
-  }
-
-  public async reconcileAll(): Promise<void> {
-    this.reconciled += 1;
-  }
-
-  public async stop(): Promise<void> {
-    this.stopped += 1;
   }
 }
 
@@ -128,11 +103,10 @@ interface Harness {
   readonly signals: EventEmitter & SignalTarget;
   readonly wsClients: FakeWsClient[];
   readonly logger: SilentLogger;
-  readonly syncEngine: FakeSyncEngine;
   options(overrides?: Partial<SpecovoDaemonOptions>): SpecovoDaemonOptions;
 }
 
-function createHarness(seeded: SeededHome, syncEngine = new FakeSyncEngine()): Harness {
+function createHarness(seeded: SeededHome): Harness {
   const signals = new EventEmitter() as EventEmitter & SignalTarget;
   const wsClients: FakeWsClient[] = [];
   const logger = new SilentLogger();
@@ -140,7 +114,6 @@ function createHarness(seeded: SeededHome, syncEngine = new FakeSyncEngine()): H
     signals,
     wsClients,
     logger,
-    syncEngine,
     options(overrides = {}) {
       return {
         homeDir: seeded.home,
@@ -156,10 +129,6 @@ function createHarness(seeded: SeededHome, syncEngine = new FakeSyncEngine()): H
             wsClients.push(client);
             return client;
           },
-        },
-        bitable: {
-          createApi: () => new InMemoryBitableApiClient(),
-          createEngine: () => syncEngine,
         },
         ...overrides,
       };
@@ -182,7 +151,7 @@ describe('SpecovoDaemon', () => {
     vi.restoreAllMocks();
   });
 
-  it('starts the single global WSClient, Bitable sync, and runtime files, then shuts down cleanly on SIGTERM', async () => {
+  it('starts the single global WSClient and runtime files, then shuts down cleanly on SIGTERM', async () => {
     const seeded = seedHealthyHome('daemon-start');
     const harness = createHarness(seeded);
     const daemon = new SpecovoDaemon(harness.options());
@@ -192,7 +161,6 @@ describe('SpecovoDaemon', () => {
     expect(harness.wsClients).toHaveLength(1);
     expect(harness.wsClients[0]!.appId).toBe('cli_global_app');
     expect(harness.wsClients[0]!.started).toBe(1);
-    expect(harness.syncEngine.started).toBe(1);
     expect(harness.signals.listenerCount('SIGINT')).toBe(1);
     expect(harness.signals.listenerCount('SIGTERM')).toBe(1);
 
@@ -202,7 +170,6 @@ describe('SpecovoDaemon', () => {
     expect(running).toMatchObject({
       state: 'running',
       pid: process.pid,
-      bitableSync: 'running',
       projects: [{ id: PROJECT_ID, gateway: 'connected' }],
     });
     expect(fs.existsSync(seeded.store.paths.feishuSchemaPath)).toBe(true);
@@ -215,14 +182,12 @@ describe('SpecovoDaemon', () => {
     expect(summary).toEqual({ reason: 'signal SIGTERM', errors: [] });
     expect(daemon.state).toBe('stopped');
     expect(harness.wsClients[0]!.closed).toEqual([{ force: true }]);
-    expect(harness.syncEngine.stopped).toBe(1);
     expect(harness.signals.listenerCount('SIGINT')).toBe(0);
     expect(harness.signals.listenerCount('SIGTERM')).toBe(0);
     expect(fs.existsSync(runtimePaths.lockPath)).toBe(false);
     expect(readDaemonStatus(runtimePaths)).toMatchObject({
       state: 'stopped',
       stopReason: 'signal SIGTERM',
-      bitableSync: 'stopped',
       projects: [{ id: PROJECT_ID, gateway: 'stopped' }],
     });
     expect(collectStatus({ homeDir: seeded.home, env: seeded.env }).daemon.state).toBe('stopped');
@@ -296,7 +261,6 @@ describe('SpecovoDaemon', () => {
       initialized: false,
     });
     expect(registeredTurns).toEqual(['billing-svc:oc_billing_group:true']);
-    expect(harness.syncEngine.reconciled).toBe(1);
     expect(readDaemonStatus(resolveDaemonRuntimePaths(home))).toMatchObject({
       state: 'running',
       projects: [{ id: 'billing-svc', gateway: 'connected' }],
@@ -366,7 +330,6 @@ describe('SpecovoDaemon', () => {
       'workflow-shutdown',
     ]);
     expect(harness.wsClients[0]!.closed).toEqual([{ force: true }]);
-    expect(harness.syncEngine.stopped).toBe(1);
   });
 
   it('records sessions as hibernated and heartbeats as pending when no workflow is wired', async () => {
@@ -479,7 +442,7 @@ describe('SpecovoDaemon', () => {
     expect(secondManager.isThreadHibernated(PROJECT_ID, 'omt_export_thread_1')).toBe(true);
   });
 
-  it('shares one global WSClient across healthy projects, flags duplicate chatId conflicts, and degrades when Bitable sync fails', async () => {
+  it('shares one global WSClient across healthy projects and flags duplicate chatId conflicts', async () => {
     const seeded = seedHealthyHome('daemon-isolation');
     const betaRepo = path.join(seeded.root, 'beta-repo');
     const gammaRepo = path.join(seeded.root, 'gamma-repo');
@@ -498,8 +461,7 @@ describe('SpecovoDaemon', () => {
         chatId: 'oc_alpha_group',
       }),
     );
-    const failingEngine = new FakeSyncEngine(true);
-    const harness = createHarness(seeded, failingEngine);
+    const harness = createHarness(seeded);
     const daemon = new SpecovoDaemon(harness.options());
     await daemon.start();
 
@@ -517,12 +479,9 @@ describe('SpecovoDaemon', () => {
         error: expect.stringContaining('Duplicate Feishu chatId "oc_alpha_group"'),
       },
     ]);
-    expect(status.bitableSync).toBe('failed');
-    expect(failingEngine.stopped).toBe(1);
     expect(JSON.stringify(status)).not.toContain(seeded.env[APP_SECRET_ENV]!);
 
     await daemon.stop('test complete');
-    expect(failingEngine.stopped).toBe(1);
   });
 
   it('refuses a second daemon while the lock owner is alive and reclaims a stale lock after a crash', async () => {
@@ -561,26 +520,6 @@ describe('SpecovoDaemon', () => {
     await tolerated.start();
     expect(harness.logger.lines.some((line) => line.includes('development fallback'))).toBe(true);
     await tolerated.stop();
-  });
-
-  it('closes real BitableSyncEngine fs.watch watchers on shutdown', async () => {
-    const seeded = seedHealthyHome('daemon-bitable');
-    const watchSpy = vi.spyOn(fs, 'watch');
-    const harness = createHarness(seeded);
-    const daemon = new SpecovoDaemon(
-      harness.options({ bitable: { createApi: () => new InMemoryBitableApiClient(), debounceMs: 5 } }),
-    );
-    await daemon.start();
-    expect(readDaemonStatus(resolveDaemonRuntimePaths(seeded.home))).toMatchObject({ bitableSync: 'running' });
-    expect(watchSpy).toHaveBeenCalled();
-    const watchers = watchSpy.mock.results.map((result) => result.value as fs.FSWatcher);
-    const closeSpies = watchers.map((watcher) => vi.spyOn(watcher, 'close'));
-
-    await daemon.stop();
-    for (const closeSpy of closeSpies) {
-      expect(closeSpy).toHaveBeenCalled();
-    }
-    expect(daemon.getSyncEngine()).toBeUndefined();
   });
 
   it('runs `specovo start`, auto-launches interactive setup when unconfigured in a TTY, and fails closed in non-TTY', async () => {
@@ -660,7 +599,6 @@ describe('SpecovoDaemon', () => {
             return client;
           },
         },
-        bitable: false,
       },
     });
     await vi.waitFor(() => {
@@ -681,7 +619,7 @@ describe('SpecovoDaemon', () => {
     await expect(ttyStartPromise).resolves.toBe(0);
   });
 
-  it('issues a 128-bit hex one-time /claim token when globalAdmins is empty, enforces 15-min TTL & 5-attempt lockout, and persists claimed admin + syncs Bitable', async () => {
+  it('issues a 128-bit hex one-time /claim token when globalAdmins is empty, enforces 15-min TTL & 5-attempt lockout, and persists claimed admin + notifies handler', async () => {
     const {
       ADMIN_CLAIM_MAX_ATTEMPTS,
       ADMIN_CLAIM_TTL_MS,
@@ -719,8 +657,6 @@ describe('SpecovoDaemon', () => {
     store.initializeSync(buildGlobalConfig(), {
       ...buildFeishuConfig(),
       globalAdmins: [],
-      globalConfigBaseToken: 'bascn_global_claim_test',
-      globalConfigTableId: 'tbl_global_claim_test',
     });
     store.upsertDotEnv({
       [APP_SECRET_ENV]: FAKE_SECRET_VALUE,
@@ -754,8 +690,14 @@ describe('SpecovoDaemon', () => {
       env: { PATH: process.env.PATH, HOME: root },
     };
     const harness = createHarness(seeded);
+    const claimedAdmins: string[] = [];
     const daemon = new SpecovoDaemon(
       harness.options({
+        handlers: {
+          onGlobalAdminClaimed: (openId) => {
+            claimedAdmins.push(openId);
+          },
+        },
         gatewayOverrides: {
           syncRolesOnStart: false,
           createSdkClient: () => dmSdkClient,
@@ -807,7 +749,7 @@ describe('SpecovoDaemon', () => {
     expect(sentDms[1]?.text).toContain('Invalid claim token');
     expect(store.readFeishuConfig().globalAdmins).toEqual([]);
 
-    // Genuine `/claim <32-hex-token>` succeeds, persists `globalAdmins`, reconciles Bitable, and sends Global Config URL!
+    // Genuine `/claim <32-hex-token>` succeeds, persists `globalAdmins`, invokes `onGlobalAdminClaimed`, and sends `/config` instructions!
     await gateway.router.handleIncomingEvent({
       event_id: 'evt_dm_good_claim',
       sender: { sender_type: 'user', sender_id: { open_id: 'ou_first_owner' } },
@@ -820,9 +762,9 @@ describe('SpecovoDaemon', () => {
       },
     });
     expect(store.readFeishuConfig().globalAdmins).toEqual(['ou_first_owner']);
-    expect(harness.syncEngine.reconciled).toBe(1);
+    expect(claimedAdmins).toEqual(['ou_first_owner']);
     expect(sentDms[2]?.text).toContain('ou_first_owner');
-    expect(sentDms[2]?.text).toContain('https://feishu.cn/base/bascn_global_claim_test');
+    expect(sentDms[2]?.text).toContain('/config');
 
     // Subsequent `/claim` attempt is permanently closed!
     await gateway.router.handleIncomingEvent({

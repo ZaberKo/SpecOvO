@@ -231,7 +231,7 @@ export function buildBaselineChangeFiles(
  * - Politely blocks regular `Member` `@Bot` mentions in-thread while `project.initialized === false`
  *   without provisioning resources or creating an `Orchestrator` session;
  * - On the first `Maintainer` `@Bot`, auto-provisions the standalone `Spec Repo`,
- *   isolated 2-sheet `Project Control Base`, `spec/` Feishu Cloud Docs tree, and
+ *   pinned `Project Changes Dashboard Card`, `spec/` Feishu Cloud Docs tree, and
  *   initialization `Spec worktree`;
  * - Delegates empty `Target Code Repo` onboarding to foundational `spec-grill` and
  *   non-empty `Target Code Repo` onboarding to the pluggable `LegacySpecBootstrapSkillHook`
@@ -450,8 +450,8 @@ export class ProjectOnboardingWorkflow {
   }
 
   /**
-   * Idempotently provisions `Spec Repo`, `Project Control Base`, `spec/` Cloud Docs tree,
-   * and the `initialize-baseline-spec` `Spec worktree` + Tier-3 `TaskState`.
+   * Idempotently provisions `Spec Repo`, pinned `Project Changes Dashboard Card`,
+   * `spec/` Cloud Docs tree, and the `initialize-baseline-spec` `Spec worktree` + Tier-3 `TaskState`.
    */
   public async provisionInitialWorkspace(projectId: string): Promise<ProvisionedProjectWorkspace> {
     assertSafeIdentifier(projectId, 'projectId');
@@ -516,20 +516,17 @@ export class ProjectOnboardingWorkflow {
       }));
     }
 
-    // 3. Isolated 2-sheet Project Control Base (Changes Flow Table + Project Config Table)
-    const baseBinding = await this.options.provisioner.ensureProjectControlBase(projectId);
-    project = this.store.readProjectConfig(projectId);
-    if (
-      project.controlBaseToken !== baseBinding.appToken ||
-      project.changesFlowTableId !== baseBinding.changesFlowTableId ||
-      project.projectConfigTableId !== baseBinding.projectConfigTableId
-    ) {
-      project = this.store.updateProjectConfig(projectId, (current) => ({
-        ...current,
-        controlBaseToken: baseBinding.appToken,
-        changesFlowTableId: baseBinding.changesFlowTableId,
-        projectConfigTableId: baseBinding.projectConfigTableId,
-      }));
+    // 3. Pinned Project Changes Dashboard Card (best-effort; never blocks onboarding if unconfigured)
+    if (this.options.dashboard) {
+      try {
+        await this.options.dashboard.ensureProjectDashboard(projectId);
+        project = this.store.readProjectConfig(projectId);
+      } catch (error) {
+        this.logger.warn('Best-effort pinned Project Changes Dashboard provisioning failed during onboarding', {
+          projectId: project.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
 
     // 4. Isolated Spec worktree & Tier-3 TaskState for baseline spec authoring and Gate approval
@@ -571,14 +568,12 @@ export class ProjectOnboardingWorkflow {
     this.logger.info('Provisioned first-time project initialization workspace', {
       projectId,
       specRepoPath,
-      controlBaseToken: baseBinding.appToken,
       cloudDocsRootToken: folders.rootFolderToken,
     });
 
     return {
       specRepoPath,
       specWorktreePath: specProvision.worktreePath,
-      controlBaseToken: baseBinding.appToken,
       cloudDocsRootToken: folders.rootFolderToken,
     };
   }

@@ -20,6 +20,7 @@ import {
 import {
   createSimulatedCliBashExecutor,
   createWorkflowTestSandbox,
+  resolveGateViaDmCard,
   writeChangeFilesInWorktree,
 } from './helpers.js';
 
@@ -47,7 +48,6 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: async (req) => {
@@ -335,7 +335,6 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: async (req) => {
@@ -457,7 +456,6 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       onThreadAlias: (projectId, aliasId, canonicalThreadId) => {
@@ -825,7 +823,6 @@ describe('Task 5.1, 5.2 & 10.1: Live Bot-Steered Spec Revision, Retry Recovery &
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
     });
@@ -1024,7 +1021,6 @@ if (!prompt.includes("newly synced living")) {
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       sandbox: realSandbox,
@@ -1210,20 +1206,28 @@ if (!prompt.includes("newly synced living")) {
 
       // 3. Approve Gate 2 on Task A (advances `develop`), then approve Gate 2 on Task B ->
       // triggers `Spec`-first sync + real `post_gate_2_sync` `BwrapSandbox` Coder+Reviewer reconciliation!
-      const g2AController = runtime.gate.getActiveApprovalSession('bwrap-live', 'task-a', 'gate_2')!;
-      await g2AController.resolveFromBitable({
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'bwrap-live',
+        slug: 'task-a',
+        gate: 'gate_2',
         maintainerId: 'ou_maint_a',
         maintainerName: 'Maintainer Alice',
-        decision: 'Approved',
+        decision: 'approve',
       });
       await runtime.gate.whenIdle();
       expect(sb.store.readTaskState('bwrap-live', 'task-a').stage).toBe('merged');
 
-      const g2BController = runtime.gate.getActiveApprovalSession('bwrap-live', 'task-b', 'gate_2')!;
-      await g2BController.resolveFromBitable({
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'bwrap-live',
+        slug: 'task-b',
+        gate: 'gate_2',
         maintainerId: 'ou_maint_a',
         maintainerName: 'Maintainer Alice',
-        decision: 'Approved',
+        decision: 'approve',
       });
       await runtime.gate.whenIdle();
 
@@ -1306,7 +1310,6 @@ if (fs.existsSync(tasksPath)) {
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       sandbox: realSandbox,
@@ -1561,7 +1564,6 @@ if (fs.existsSync(tasksPath)) {
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: createSimulatedCliBashExecutor().bashExecutor,
@@ -1583,15 +1585,15 @@ if (fs.existsSync(tasksPath)) {
       expect(initTask.stage).toBe('plan_review');
       expect(initTask.riskTier).toBe('yellow');
 
-      const session = runtime.gate.getActiveApprovalSession(
-        'legacy-ledger',
-        'initialize-baseline-spec',
-        'gate_1',
-      )!;
-      await session.resolveFromBitable({
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'legacy-ledger',
+        slug: 'initialize-baseline-spec',
+        gate: 'gate_1',
         maintainerId: 'ou_maint_lead',
         maintainerName: 'Lead Maintainer',
-        decision: 'Approved',
+        decision: 'approve',
         remark: 'Confirmed baseline OVERVIEW, CONSTITUTION, and ledger/posting.md.',
       });
       await runtime.gate.whenIdle();
@@ -1657,7 +1659,6 @@ if (fs.existsSync(tasksPath)) {
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       useHerdrSupervisor: false,
@@ -2079,11 +2080,15 @@ if (fs.existsSync(tasksPath)) {
       expect(task1AtGate1.gate1DocToken).toBeTruthy();
 
       // 2. Approve Gate 1 -> Orchestrator wakes -> async `spec-apply` -> completion wakes Orchestrator -> fresh async `spec-verify` -> Gate 2!
-      const g1Session = runtime.gate.getActiveApprovalSession('bot-orch-proj', slugOk, 'gate_1')!;
-      await g1Session.resolveFromBitable({
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'bot-orch-proj',
+        slug: slugOk,
+        gate: 'gate_1',
         maintainerId: 'ou_maint_lead',
         maintainerName: 'Lead Maintainer',
-        decision: 'Approved',
+        decision: 'approve',
         remark: 'Approved cursor pagination Global Update.',
       });
       await runtime.gate.whenIdle();
@@ -2096,11 +2101,15 @@ if (fs.existsSync(tasksPath)) {
       // 3. Approve Gate 2 -> Orchestrator wakes in `post_gate_2_sync`, semantically refines CONSTITUTION.md
       //    in-place (zero stale duplicate paragraph!), updates OVERVIEW.md + specs/**, archives via `git mv`,
       //    and SpecFirstMerger verifies `verifyPostSpecSyncIntegrity` and merges BOTH Spec and Code baseBranches!
-      const g2Session = runtime.gate.getActiveApprovalSession('bot-orch-proj', slugOk, 'gate_2')!;
-      await g2Session.resolveFromBitable({
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'bot-orch-proj',
+        slug: slugOk,
+        gate: 'gate_2',
         maintainerId: 'ou_maint_lead',
         maintainerName: 'Lead Maintainer',
-        decision: 'Approved',
+        decision: 'approve',
       });
       await runtime.gate.whenIdle();
 
@@ -2145,15 +2154,15 @@ if (fs.existsSync(tasksPath)) {
       });
       expect(sb.store.readTaskState('bot-orch-proj', slugConflict).stage).toBe('plan_review');
 
-      const g1Conflict = runtime.gate.getActiveApprovalSession(
-        'bot-orch-proj',
-        slugConflict,
-        'gate_1',
-      )!;
-      await g1Conflict.resolveFromBitable({
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'bot-orch-proj',
+        slug: slugConflict,
+        gate: 'gate_1',
         maintainerId: 'ou_maint_lead',
         maintainerName: 'Lead Maintainer',
-        decision: 'Approved',
+        decision: 'approve',
       });
       await runtime.gate.whenIdle();
       expect(sb.store.readTaskState('bot-orch-proj', slugConflict).stage).toBe('outcome_review');
@@ -2161,15 +2170,15 @@ if (fs.existsSync(tasksPath)) {
       const specBaseShaBeforeConflict = await getRefSha(specRepoPath, 'refs/heads/develop');
       const codeBaseShaBeforeConflict = await getRefSha(sb.targetRepoPath, 'refs/heads/develop');
 
-      const g2Conflict = runtime.gate.getActiveApprovalSession(
-        'bot-orch-proj',
-        slugConflict,
-        'gate_2',
-      )!;
-      await g2Conflict.resolveFromBitable({
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'bot-orch-proj',
+        slug: slugConflict,
+        gate: 'gate_2',
         maintainerId: 'ou_maint_lead',
         maintainerName: 'Lead Maintainer',
-        decision: 'Approved',
+        decision: 'approve',
       });
       await runtime.gate.whenIdle();
 

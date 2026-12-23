@@ -28,8 +28,7 @@ import {
   type ThreadAliasRegistrar,
 } from './thread-messaging.js';
 import type {
-  ControlBaseProvisionerPort,
-  GateBitableSyncPort,
+  ProjectDashboardPort,
   WorkflowLogger,
 } from './types.js';
 import { WorkflowWorktreePort } from './worktree-port.js';
@@ -37,7 +36,7 @@ import { WorkflowWorktreePort } from './worktree-port.js';
 export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly store: SpecovoStore;
   readonly getClient: (projectId?: string) => FeishuSdkClient;
-  readonly provisioner: ControlBaseProvisionerPort;
+  readonly dashboard?: ProjectDashboardPort;
   readonly models: Models;
   readonly auditorModel?: ModelRef;
   readonly subagentModel?: ModelRef;
@@ -49,7 +48,6 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly orchestrateLifecycleViaBot?: boolean;
   readonly enableOrchestratorSpecSync?: boolean;
   readonly legacyBootstrapSkill?: LegacySpecBootstrapSkillHook;
-  readonly bitableSync?: GateBitableSyncPort;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
   readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
@@ -228,7 +226,7 @@ export function createSpecovoWorkflowRuntime(
           ...(reviewer ? { reviewer: { ...(current.reviewer ?? {}), ...reviewer } } : {}),
           updatedAt: nowFn().toISOString(),
         }));
-        await gateRef?.syncTaskToBitable(projectId, matched.slug);
+        await gateRef?.refreshProjectDashboard(projectId);
       } catch {
         // Non-fatal if task state is not registered yet.
       }
@@ -258,7 +256,7 @@ export function createSpecovoWorkflowRuntime(
     ...(options.enableOrchestratorSpecSync !== undefined
       ? { enableOrchestratorSpecSync: options.enableOrchestratorSpecSync }
       : {}),
-    ...(options.bitableSync ? { bitableSync: options.bitableSync } : {}),
+    ...(options.dashboard ? { dashboard: options.dashboard } : {}),
     ...(options.getMirror ? { getMirror: options.getMirror } : {}),
     ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
     ...(options.onProjectInitialized ? { onProjectInitialized: options.onProjectInitialized } : {}),
@@ -285,7 +283,7 @@ export function createSpecovoWorkflowRuntime(
     worktreeManager,
     orchestrator,
     gate,
-    provisioner: options.provisioner,
+    ...(options.dashboard ? { dashboard: options.dashboard } : {}),
     worktreePort,
     getClient: options.getClient,
     ...(options.legacyBootstrapSkill ? { legacyBootstrapSkill: options.legacyBootstrapSkill } : {}),
@@ -383,7 +381,7 @@ export function createSpecovoWorkflowRuntime(
         currentAction:
           'Live steer delivered; Coder applying incremental updates in existing Code worktree',
       });
-      await gate.syncTaskToBitable(project.id, task.slug);
+      await gate.refreshProjectDashboard(project.id);
       return;
     }
 

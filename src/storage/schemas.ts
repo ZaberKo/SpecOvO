@@ -265,14 +265,12 @@ export const FeishuConfigSchema = Type.Object(
     feishuDomain: Type.Optional(Type.String({ minLength: 1 })),
     reposDir: Type.Optional(Type.String({ minLength: 1 })),
     globalAdmins: Type.Array(Type.String({ minLength: 1 })),
-    globalConfigBaseToken: Type.Optional(Type.String({ minLength: 1 })),
-    globalConfigTableId: Type.Optional(Type.String({ minLength: 1 })),
   },
   {
     $id: 'https://specovo.internal/schemas/feishu.schema.json',
     title: 'SpecOvO Global Feishu Bot Configuration',
     description:
-      'Single global Feishu Bot connection metadata, Global Machine Admins, and Global Config Base tokens.',
+      'Single global Feishu Bot connection metadata, managed workspace root, and Global Machine Admins.',
     additionalProperties: false,
   },
 );
@@ -289,16 +287,15 @@ export const ProjectConfigSchema = Type.Object(
     maintainers: Type.Array(Type.String({ minLength: 1 })),
     members: Type.Array(Type.String({ minLength: 1 })),
     initialized: Type.Boolean(),
-    controlBaseToken: Type.Optional(Type.String({ minLength: 1 })),
-    changesFlowTableId: Type.Optional(Type.String({ minLength: 1 })),
-    projectConfigTableId: Type.Optional(Type.String({ minLength: 1 })),
     cloudDocsRootToken: Type.Optional(Type.String({ minLength: 1 })),
+    dashboardCardId: Type.Optional(Type.String({ minLength: 1 })),
+    dashboardMessageId: Type.Optional(Type.String({ minLength: 1 })),
   },
   {
     $id: 'https://specovo.internal/schemas/project.schema.json',
     title: 'SpecOvO Per-Project Repository & Feishu Group Binding',
     description:
-      'Decoupled per-project repository path, bound Feishu group chatId, synced group roles, and Bitable/Docs tokens.',
+      'Decoupled per-project repository path, bound Feishu group chatId, synced group roles, Cloud Docs root token, and pinned Project Changes Dashboard card IDs.',
     additionalProperties: false,
   },
 );
@@ -395,7 +392,6 @@ export const TaskStateSchema = Type.Object(
     reviewDocToken: Type.Optional(Type.String({ minLength: 1 })),
     gate1DocToken: Type.Optional(Type.String({ minLength: 1 })),
     gate2DocToken: Type.Optional(Type.String({ minLength: 1 })),
-    bitableRecordId: Type.Optional(Type.String({ minLength: 1 })),
     revisionRound: Type.Integer({ minimum: 0 }),
     reworkRound: Type.Optional(Type.Integer({ minimum: 0 })),
     riskTier: Type.Optional(RiskTierSchema),
@@ -417,7 +413,7 @@ export const TaskStateSchema = Type.Object(
     $id: 'https://specovo.internal/schemas/task.schema.json',
     title: 'SpecOvO Tier-3 Task State',
     description:
-      'Per-task lifecycle state, branch/worktree bindings, optional natural-language/table coder & reviewer overrides, pre-review risk grading, and approval checkpoints.',
+      'Per-task lifecycle state, branch/worktree bindings, optional natural-language coder & reviewer overrides, pre-review risk grading, and approval checkpoints.',
     additionalProperties: false,
   },
 );

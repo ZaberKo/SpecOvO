@@ -10,7 +10,6 @@ describe('specovo public API and CLI surface', () => {
     expect(typeof specovo.feishu.gateway.MultiProjectFeishuGateway).toBe('function');
     expect(typeof specovo.feishu.cards.ThreadProgressCardController).toBe('function');
     expect(typeof specovo.feishu.docs.SpecCloudDocsMirror).toBe('function');
-    expect(typeof specovo.feishu.bitable.BitableSyncEngine).toBe('function');
     expect(typeof specovo.agents.ThreadOrchestratorManager).toBe('function');
     expect(typeof specovo.workflow.GateWorkflowEngine).toBe('function');
     expect(typeof specovo.workflow.ProjectOnboardingWorkflow).toBe('function');

@@ -1,31 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import * as Lark from '@larksuiteoapi/node-sdk';
-import { LarkSdkBitableApiClient } from '../feishu/bitable/lark-client.js';
-import {
-  BitableSyncEngine,
-  type BitableSyncEngineOptions,
-} from '../feishu/bitable/sync-engine.js';
-import type {
-  BitableApiClient,
-  BitableNotifier,
-  BitableSyncCallbacks,
-  DriveBitableRecordChangedEvent,
-  InboundEventResult,
-} from '../feishu/bitable/types.js';
 import {
   MultiProjectFeishuGateway,
   type MultiProjectFeishuGatewayOptions,
 } from '../feishu/gateway/gateway.js';
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
-import {
-  resolveFeishuWebOrigin,
-  type FeishuCardActionResponse,
-  type FeishuCardActionTriggerEvent,
-  type FeishuProjectBinding,
-  type FeishuSdkClient,
-  type ProjectRoleRoster,
-  type RoutedOrchestratorTurn,
+import type {
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
+  FeishuProjectBinding,
+  FeishuSdkClient,
+  ProjectRoleRoster,
+  RoutedOrchestratorTurn,
 } from '../feishu/types.js';
 import type { TaskStage, TaskState } from '../storage/schemas.js';
 import { SpecovoStore } from '../storage/store.js';
@@ -51,7 +37,6 @@ import { isActiveTaskStage } from './status.js';
 import { createFeishuStoreAdapter } from './store-adapters.js';
 import {
   createDaemonWorkflowHandlers,
-  createDefaultFeishuBitableNotifier,
   type DaemonWorkflowOptions,
 } from './workflow-bridge.js';
 
@@ -90,16 +75,6 @@ export interface DaemonGateway {
   listActiveProjectIds(): string[];
 }
 
-/** Subset of `BitableSyncEngine` the daemon depends on. */
-export interface DaemonSyncEngine {
-  start(): Promise<void>;
-  stop(): Promise<void>;
-  reconcileAll?(): Promise<void>;
-  handleDriveBitableRecordChanged?(
-    event: DriveBitableRecordChangedEvent,
-  ): Promise<InboundEventResult[]>;
-}
-
 export interface SignalTarget {
   on(signal: NodeJS.Signals, listener: (signal: NodeJS.Signals) => void): unknown;
   off(signal: NodeJS.Signals, listener: (signal: NodeJS.Signals) => void): unknown;
@@ -112,7 +87,6 @@ export interface DaemonContext {
   readonly gateway: DaemonGateway;
   readonly logger: DaemonLogger;
   getProjectClient(projectId?: string): FeishuSdkClient | undefined;
-  getSyncEngine(): DaemonSyncEngine | undefined;
 }
 
 /** A `pi-durable` thread session found on disk for a still-active task. */
@@ -147,8 +121,7 @@ export interface SpecovoWorkflowHandlers {
   onDirectMessage?(dm: DirectMessageEvent, ctx: DaemonContext): void | Promise<void>;
   onRolesUpdated?(projectId: string, roster: ProjectRoleRoster, ctx: DaemonContext): void | Promise<void>;
   onProjectRegistered?(project: FeishuProjectBinding, ctx: DaemonContext): void | Promise<void>;
-  readonly bitableCallbacks?: BitableSyncCallbacks;
-  readonly bitableNotifier?: BitableNotifier;
+  onGlobalAdminClaimed?(adminOpenId: string, ctx: DaemonContext): void | Promise<void>;
   /** Re-attach a durable `Orchestrator` session (e.g. via `ThreadOrchestratorManager`). */
   recoverThreadSession?(
     session: RecoverableThreadSession,
@@ -195,12 +168,6 @@ export interface SpecovoDaemonOptions {
   readonly onForcedExit?: (signal: NodeJS.Signals) => void;
   readonly createGateway?: (options: MultiProjectFeishuGatewayOptions) => DaemonGateway;
   readonly gatewayOverrides?: GatewayFactoryOverrides;
-  /** `false` disables Bitable sync entirely. */
-  readonly bitable?: false | {
-    readonly createApi?: (ctx: DaemonContext) => BitableApiClient | undefined;
-    readonly createEngine?: (options: BitableSyncEngineOptions) => DaemonSyncEngine;
-    readonly debounceMs?: number;
-  };
   readonly nodeVersion?: string;
   readonly allowNode24?: boolean;
   readonly shutdownTimeoutMs?: number;
@@ -275,7 +242,7 @@ async function settleWithTimeout(
  * - auto-loads `~/.specovo/.env` underneath `process.env`,
  * - holds an exclusive PID lock and publishes `run/daemon-status.json`,
  * - recovers durable `Orchestrator` sessions and progress-card heartbeats of active tasks,
- * - connects the single global Feishu `WSClient` + symmetric Bitable sync engine,
+ * - connects the single global Feishu `WSClient` and native CardKit 2.0 control panels,
  * - shuts everything down cleanly on `SIGINT`/`SIGTERM`.
  */
 export class SpecovoDaemon {
@@ -292,7 +259,6 @@ export class SpecovoDaemon {
 
   private phase: DaemonPhase = 'idle';
   private gateway: DaemonGateway | undefined;
-  private syncEngine: DaemonSyncEngine | undefined;
   private handlers: SpecovoWorkflowHandlers = {};
   private context: DaemonContext | undefined;
   private readonly sessionHandles: Array<{ session: RecoverableThreadSession; handle: RecoveredThreadHandle }> = [];
@@ -303,7 +269,6 @@ export class SpecovoDaemon {
   private projectRuntimes: DaemonProjectRuntime[] = [];
   private recoveredSessions: RecoveredSessionRuntime[] = [];
   private recoveredHeartbeats: RecoveredHeartbeatRuntime[] = [];
-  private bitableState: DaemonRuntimeStatus['bitableSync'] = 'disabled';
   private lastError: string | undefined;
   private statusRefreshTimer: NodeJS.Timeout | undefined;
 
@@ -334,10 +299,6 @@ export class SpecovoDaemon {
 
   public getGateway(): DaemonGateway | undefined {
     return this.gateway;
-  }
-
-  public getSyncEngine(): DaemonSyncEngine | undefined {
-    return this.syncEngine;
   }
 
   public getRecoveredSessions(): readonly RecoveredSessionRuntime[] {
@@ -382,7 +343,6 @@ export class SpecovoDaemon {
       this.seedActiveThreadsOnGateway(this.gateway);
       await this.startProjectGateways(this.gateway);
       await this.recoverProgressHeartbeats(this.context);
-      await this.startBitableSync(this.context);
       await this.handlers.onStarted?.(this.context);
 
       this.installSignalHandlers();
@@ -485,22 +445,8 @@ export class SpecovoDaemon {
             }
           }
         }
-        if (this.syncEngine?.reconcileAll) {
-          try {
-            await this.syncEngine.reconcileAll();
-          } catch (error) {
-            this.logger.warn(
-              `Bitable reconciliation for newly registered project "${project.id}" failed: ${describeError(error)}`,
-            );
-          }
-        }
         if (this.handlers.onProjectRegistered && this.context) {
           await this.handlers.onProjectRegistered(project, this.context);
-        }
-      },
-      onBitableRecordChanged: async (_projectId, event) => {
-        if (this.syncEngine?.handleDriveBitableRecordChanged) {
-          await this.syncEngine.handleDriveBitableRecordChanged(event);
         }
       },
       onMessageOutcome: (outcome, event) => {
@@ -576,38 +522,30 @@ export class SpecovoDaemon {
       return true;
     }
 
-    const updatedFeishu = this.store.updateFeishuConfig((current) => ({
+    this.store.updateFeishuConfig((current) => ({
       ...current,
       globalAdmins: [...new Set([...current.globalAdmins, dm.senderId])],
     }));
     this.logger.info(`Global Admin claimed by ${dm.senderId} via one-time pairing token`);
 
-    if (this.syncEngine?.reconcileAll) {
-      try {
-        await this.syncEngine.reconcileAll();
-      } catch (error) {
-        this.logger.warn(
-          `Failed to reconcile Bitable permissions after Global Admin claim: ${describeError(error)}`,
-        );
-      }
-    }
-
-    const latestFeishu = this.store.hasFeishuConfig()
-      ? this.store.readFeishuConfig()
-      : updatedFeishu;
-    const baseToken = latestFeishu.globalConfigBaseToken?.trim();
-    const baseUrl = baseToken
-      ? `${resolveFeishuWebOrigin(latestFeishu)}/base/${baseToken}`
-      : undefined;
     const botMention = this.gateway?.getBotName?.()?.trim()
       ? `@${this.gateway.getBotName()!.trim()}`
       : '@<bot-name>';
     const successLines = [
       `✓ You are now a SpecOvO Global Admin (${dm.senderId}).`,
-      ...(baseUrl ? [`SpecOvO Global Config: ${baseUrl}`] : []),
+      'Send `/config` in this DM anytime to edit global model and harness defaults.',
       `Invite the bot to a project group and post \`${botMention} bind <project-name>\` or \`${botMention} bind <git-url>\` to register a repository.`,
     ];
     await this.sendDirectTextReply(dm.senderId, successLines.join('\n'));
+    if (this.handlers.onGlobalAdminClaimed && this.context) {
+      try {
+        await this.handlers.onGlobalAdminClaimed(dm.senderId, this.context);
+      } catch (error) {
+        this.logger.warn(
+          `Failed to deliver post-claim Global Config Card to "${dm.senderId}": ${describeError(error)}`,
+        );
+      }
+    }
     return true;
   }
 
@@ -618,7 +556,6 @@ export class SpecovoDaemon {
       gateway,
       logger: this.logger,
       getProjectClient: (projectId) => gateway.getClient(projectId),
-      getSyncEngine: () => this.syncEngine,
     };
   }
 
@@ -797,78 +734,6 @@ export class SpecovoDaemon {
     }
   }
 
-  private createDefaultBitableApi(ctx: DaemonContext): BitableApiClient | undefined {
-    try {
-      if (!this.store.isGlobalBotConfigured()) {
-        return undefined;
-      }
-      const feishuConfig = this.store.readFeishuConfig();
-      const creds = this.store.getGlobalBotCredentials();
-      const webOrigin = resolveFeishuWebOrigin(feishuConfig);
-      const gatewayClient = ctx.getProjectClient() as
-        | (FeishuSdkClient & Partial<Pick<Lark.Client, 'bitable'>>)
-        | undefined;
-      const larkClient =
-        gatewayClient && gatewayClient.bitable
-          ? (gatewayClient as unknown as Lark.Client)
-          : new Lark.Client({
-              appId: creds.appId,
-              appSecret: creds.appSecret,
-              appType: Lark.AppType.SelfBuild,
-              domain: feishuConfig.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
-              logger: {
-                error: () => {},
-                warn: () => {},
-                info: () => {},
-                debug: () => {},
-                trace: () => {},
-              },
-              loggerLevel: Lark.LoggerLevel.error,
-            });
-      return new LarkSdkBitableApiClient(larkClient, { webOrigin });
-    } catch {
-      return undefined;
-    }
-  }
-
-  private async startBitableSync(ctx: DaemonContext): Promise<void> {
-    const bitable = this.options.bitable;
-    if (bitable === false) {
-      this.bitableState = 'disabled';
-      return;
-    }
-    const api = bitable?.createApi ? bitable.createApi(ctx) : this.createDefaultBitableApi(ctx);
-    if (!api) {
-      this.bitableState = 'disabled';
-      this.logger.warn('Bitable sync disabled: global Feishu Bot credentials are not configured');
-      return;
-    }
-    const engineOptions: BitableSyncEngineOptions = {
-      store: this.store,
-      api,
-      ...(this.handlers.bitableCallbacks ? { callbacks: this.handlers.bitableCallbacks } : {}),
-      notifier: this.handlers.bitableNotifier ?? createDefaultFeishuBitableNotifier(ctx),
-      ...(bitable?.debounceMs !== undefined ? { debounceMs: bitable.debounceMs } : {}),
-      onWatchError: (error, filePath) => {
-        this.logger.warn(`Bitable fs.watch error on ${filePath}: ${describeError(error)}`);
-      },
-    };
-    const engine = bitable?.createEngine
-      ? bitable.createEngine(engineOptions)
-      : new BitableSyncEngine(engineOptions);
-    try {
-      await engine.start();
-      this.syncEngine = engine;
-      this.bitableState = 'running';
-    } catch (error) {
-      // Degraded mode: local `.jsonc` stays authoritative; Feishu transport keeps running.
-      this.bitableState = 'failed';
-      this.lastError = `Bitable sync failed to start: ${describeError(error)}`;
-      this.logger.error(this.lastError);
-      await settleWithTimeout('Bitable sync cleanup', () => engine.stop(), this.shutdownTimeoutMs);
-    }
-  }
-
   // ---------------------------------------------------------------------------
   // Signals & shutdown
   // ---------------------------------------------------------------------------
@@ -985,16 +850,6 @@ export class SpecovoDaemon {
       record(await settleWithTimeout('Workflow shutdown hook', () => onShutdown(ctx), this.shutdownTimeoutMs));
     }
 
-    // 5. Close Bitable fs.watch watchers and drain pending sync operations.
-    if (this.syncEngine) {
-      const engine = this.syncEngine;
-      this.syncEngine = undefined;
-      record(await settleWithTimeout('Bitable sync stop', () => engine.stop(), this.shutdownTimeoutMs));
-      if (this.bitableState === 'running') {
-        this.bitableState = 'stopped';
-      }
-    }
-
     this.removeSignalHandlers();
     if (errors.length > 0 && this.lastError === undefined) {
       this.lastError = errors[0];
@@ -1028,7 +883,6 @@ export class SpecovoDaemon {
       updatedAt: nowIso,
       ...(state === 'stopped' || state === 'failed' ? { stoppedAt: nowIso } : {}),
       ...(stopReason !== undefined ? { stopReason } : {}),
-      bitableSync: this.bitableState,
       projects: this.projectRuntimes,
       recoveredSessions: this.recoveredSessions,
       heartbeats: this.recoveredHeartbeats,

@@ -113,7 +113,6 @@ describe('specovo status (offline)', () => {
       nodeVersion: '26.1.0',
       startedAt: '2026-12-19T10:00:00.000Z',
       updatedAt: '2026-12-19T10:00:30.000Z',
-      bitableSync: 'running',
       projects: [{ id: PROJECT_ID, gateway: 'connected' }],
       recoveredSessions: [],
       heartbeats: [],

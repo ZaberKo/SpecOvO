@@ -39,7 +39,7 @@ export type TaskLifecycleStage =
 export type FeishuDomainKind = "feishu" | "lark";
 
 /**
- * Resolves the canonical web origin for Feishu/Lark Cloud Docs and Bitable links:
+ * Resolves the canonical web origin for Feishu/Lark Cloud Docs links:
  * 1. Explicit enterprise tenant domain (`project.feishuDomain`, e.g. `https://acme.feishu.cn`),
  * 2. International Lark (`project.domain === "lark"` -> `https://larksuite.com`),
  * 3. Default Feishu (`https://feishu.cn`).
@@ -74,8 +74,6 @@ export interface FeishuBotConfig {
   feishuDomain?: string;
   reposDir?: string;
   globalAdmins: string[];
-  globalConfigBaseToken?: string;
-  globalConfigTableId?: string;
 }
 
 /**
@@ -90,10 +88,9 @@ export interface FeishuProjectBinding {
   maintainers: string[];
   members: string[];
   initialized: boolean;
-  controlBaseToken?: string;
-  changesFlowTableId?: string;
-  projectConfigTableId?: string;
   cloudDocsRootToken?: string;
+  dashboardCardId?: string;
+  dashboardMessageId?: string;
 }
 
 /**
@@ -175,6 +172,13 @@ export type MessageRouteOutcome =
   | { kind: "logged_main_group_chatter"; messageId: string }
   | { kind: "blocked_pre_init_member"; messageId: string; threadId: string; replyMessageId?: string }
   | { kind: "ignored_non_member"; messageId: string; senderId: string }
+  | {
+      kind: "routed_panel_command";
+      messageId: string;
+      projectId: string;
+      chatId: string;
+      command: "config" | "board";
+    }
   | { kind: "routed_to_orchestrator"; turn: RoutedOrchestratorTurn };
 
 /**
@@ -344,6 +348,26 @@ export interface CardKitV2Input {
   label?: CardKitV2PlainText;
   required?: boolean;
   disabled?: boolean;
+  width?: "default" | "fill";
+}
+
+export interface CardKitV2SelectOption {
+  text: CardKitV2PlainText;
+  value: string;
+}
+
+export interface CardKitV2SelectStatic {
+  tag: "select_static";
+  element_id?: string;
+  name?: string;
+  placeholder?: CardKitV2PlainText;
+  initial_option?: string;
+  options: CardKitV2SelectOption[];
+  width?: "default" | "fill";
+  required?: boolean;
+  disabled?: boolean;
+  value?: Record<string, unknown>;
+  behaviors?: CardKitV2CallbackBehavior[];
 }
 
 export interface CardKitV2Column {
@@ -396,6 +420,7 @@ export type CardKitV2NonFormElement =
   | CardKitV2Button
   | CardKitV2Checker
   | CardKitV2Input
+  | CardKitV2SelectStatic
   | CardKitV2ColumnSet
   | CardKitV2CollapsiblePanel;
 
@@ -534,34 +559,6 @@ export interface BatchDocumentComment {
   }>;
   /** Concatenated chronological feedback across all replies in the comment thread. */
   combinedFeedback: string;
-}
-
-/**
- * Payload delivered by Feishu `drive.file.bitable_record_changed_v1` over `WSClient`
- * after a Base file is subscribed via `drive.file.subscribe({ file_type: "bitable" })`.
- */
-export interface FeishuBitableFieldValueEntry {
-  field_id: string;
-  field_value?: string;
-}
-
-export interface FeishuBitableRecordChangedEvent {
-  event_id?: string;
-  file_type?: string;
-  file_token?: string;
-  table_id?: string;
-  revision?: number;
-  operator_id?: {
-    union_id?: string;
-    user_id?: string;
-    open_id?: string;
-  };
-  action_list?: Array<{
-    record_id: string;
-    action: string;
-    before_value?: FeishuBitableFieldValueEntry[];
-    after_value?: FeishuBitableFieldValueEntry[];
-  }>;
 }
 
 /**

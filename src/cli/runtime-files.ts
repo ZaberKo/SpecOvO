@@ -99,12 +99,6 @@ export const DaemonRuntimeStatusSchema = Type.Object(
     updatedAt: Type.String({ minLength: 1 }),
     stoppedAt: Type.Optional(Type.String()),
     stopReason: Type.Optional(Type.String()),
-    bitableSync: Type.Union([
-      Type.Literal('running'),
-      Type.Literal('disabled'),
-      Type.Literal('failed'),
-      Type.Literal('stopped'),
-    ]),
     projects: Type.Array(DaemonProjectRuntimeSchema),
     recoveredSessions: Type.Array(RecoveredSessionRuntimeSchema),
     heartbeats: Type.Array(RecoveredHeartbeatRuntimeSchema),

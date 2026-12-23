@@ -33,13 +33,6 @@ import {
   runGit,
 } from '../../src/execution/index.js';
 import {
-  BitableProvisioner,
-  CHANGES_FLOW_FIELDS,
-  CONFIG_TABLE_FIELDS as ROLE_CONFIG_FIELDS,
-  InMemoryBitableApiClient,
-  type InboundEventResult,
-} from '../../src/feishu/bitable/index.js';
-import {
   APPROVAL_CARD_ACTIONS,
   PROGRESS_CARD_ACTIONS,
 } from '../../src/feishu/cards/index.js';
@@ -717,8 +710,6 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         return { exitCode: 0, stdout: 'ok\n', stderr: '' };
       };
 
-      const bitableApi = new InMemoryBitableApiClient();
-      const provisioner = new BitableProvisioner({ store, api: bitableApi });
       const signals1 = new EventEmitter() as EventEmitter & SignalTarget;
       const logger1 = new SilentDaemonLogger();
       let activeRuntime!: SpecovoWorkflowRuntime;
@@ -750,14 +741,9 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           createEventDispatcher: () =>
             new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
         },
-        bitable: {
-          createApi: () => bitableApi,
-          debounceMs: 25,
-        },
         workflow: {
           models,
           auditorModel,
-          provisioner,
           bashExecutor,
           orchestrateLifecycleViaBot: false,
           legacyBootstrapSkill,
@@ -772,7 +758,6 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
 
       await daemon1.start();
       const gateway1 = daemon1.getGateway() as unknown as MultiProjectFeishuGateway;
-      const syncEngine1 = daemon1.getSyncEngine() as unknown as import('../../src/feishu/bitable/index.js').BitableSyncEngine;
 
       try {
         // =====================================================================
@@ -1042,25 +1027,12 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           },
         });
         await activeRuntime.gate.whenIdle();
-        await syncEngine1.reconcileAll();
 
-        const flagsConfigAfterInit = store.readProjectConfig('greenfield-flags');
         const exportConfigAfterInit = store.readProjectConfig('legacy-export');
         expect(exportConfigAfterInit.initialized).toBe(true);
-        expect(flagsConfigAfterInit.controlBaseToken).toBeTruthy();
-        expect(exportConfigAfterInit.controlBaseToken).toBeTruthy();
-        expect(flagsConfigAfterInit.controlBaseToken).not.toBe(
-          exportConfigAfterInit.controlBaseToken,
-        );
-        expect(bitableApi.subscribedAppTokens.has(flagsConfigAfterInit.controlBaseToken!)).toBe(
-          true,
-        );
-        expect(bitableApi.subscribedAppTokens.has(exportConfigAfterInit.controlBaseToken!)).toBe(
-          true,
-        );
         expect((await runGit(exportRepoPath, ['ls-files'])).stdout).toBe(initialExportTrackedFiles);
 
-        // Live Feishu group admin promotion (`im.chat.updated_v1`) updates `project.jsonc` & Base roles WITHOUT touching `projects/greenfield-flags/config.jsonc` comments!
+        // Live Feishu group admin promotion (`im.chat.updated_v1`) updates `project.jsonc` roles WITHOUT touching `projects/greenfield-flags/config.jsonc` comments!
         const flagsOverridePath = store.paths.projectOverrideConfigPath('greenfield-flags');
         const flagsOverrideWithComment = [
           '// Preserve this team comment across Feishu group role sync',
@@ -1095,15 +1067,6 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         ]);
         expect(await fs.readFile(flagsOverridePath, 'utf8')).toContain(
           '// Preserve this team comment across Feishu group role sync',
-        );
-        const flagsPermsAfterPromo = bitableApi.inspectAppPermissions(
-          flagsConfigAfterInit.controlBaseToken!,
-        );
-        const maintRole = flagsPermsAfterPromo.customRoles.find((r) =>
-          r.roleName.toLowerCase().includes('maintainer'),
-        )!;
-        expect(maintRole.memberOpenIds).toEqual(
-          expect.arrayContaining(['ou_flags_owner', 'ou_flags_member']),
         );
 
         globalBot.rostersByChatId.get('oc_flags_group')!.managers = [];
@@ -1681,127 +1644,88 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         expect(taskBCoderRequests[0]?.env?.SPECOVO_CLI_HARNESS).toBe('pi');
         expect(taskBCoderRequests[0]?.command).toContain("'pi' '--model' 'openai-codex/gpt-5'");
 
-        await syncEngine1.reconcileAll();
-        const exportBase = provisioner.getProjectBinding('legacy-export')!;
-        const flowRows1 = await bitableApi.listRecords(
-          exportBase.appToken,
-          exportBase.changesFlowTableId,
-        );
-        const taskAFlowRow = flowRows1.find(
-          (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === 'task-a-bom',
+        // Task B's natural-language override is persisted in state/task-b-quoting.jsonc!
+        expect(store.readTaskState('legacy-export', 'task-b-quoting').coder).toMatchObject({
+          harness: 'pi',
+          model: 'openai-codex/gpt-5',
+          thinkingLevel: 'high',
+        });
+
+        // Regular Member (`ou_member_2`) attempting DM approval on Task A is rejected!
+        const gate2AController = activeRuntime.gate.getActiveApprovalSession(
+          'legacy-export',
+          'task-a-bom',
+          'gate_2',
         )!;
-        const taskBFlowRowInitial = flowRows1.find(
-          (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === 'task-b-quoting',
-        )!;
-        // Task B's natural-language override is mirrored cleanly into `Changes Flow Table`!
-        expect(taskBFlowRowInitial.fields[CHANGES_FLOW_FIELDS.coder]).toBe(
-          'pi / openai-codex/gpt-5 / high',
+        const aliceGate2ACardId = gate2AController.getDispatchedCards().get('ou_maint_a')!.cardId;
+        const gate2ASessionId = extractApprovalSessionIdFromCard(
+          globalBot.feishu.cards.get(aliceGate2ACardId),
         );
-
-        // Regular Member (`ou_member_2`) attempting Bitable approval is rejected, reverted, and DM-notified!
-        const dmsBeforeBitableGuards = globalBot.feishu.dmMessages.length;
-        bitableApi.simulateUserUiEdit({
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskAFlowRow.recordId,
-          fields: {
-            [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-            [CHANGES_FLOW_FIELDS.approvalRemark]: 'Member trying to self-approve',
+        const memberTry = await invokeGatewayCardAction(gateway1, 'legacy-export', {
+          operator: { open_id: 'ou_member_2', name: 'Dev Two' },
+          action: {
+            value: {
+              approvalSessionId: gate2ASessionId,
+              projectId: 'legacy-export',
+              taskSlug: 'task-a-bom',
+              gate: 'gate_2',
+              revisionRound: 1,
+              action: APPROVAL_CARD_ACTIONS.APPROVE,
+            },
           },
         });
-        await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
-          {
-            schema: '2.0',
-            header: {
-              event_id: 'evt_bitable_member_try',
-              event_type: 'drive.file.bitable_record_changed_v1',
-            },
-            event: {
-              event_id: 'evt_bitable_member_try',
-              file_type: 'bitable',
-              file_token: exportBase.appToken,
-              table_id: exportBase.changesFlowTableId,
-              operator_id: { open_id: 'ou_member_2' },
-              action_list: [{ record_id: taskAFlowRow.recordId, action: 'record_edited' }],
-            },
-          },
-          { needCheck: false },
-        );
+        expect(memberTry?.toast?.type).toBe('error');
         expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
-        expect(
-          globalBot.feishu.dmMessages
-            .slice(dmsBeforeBitableGuards)
-            .some((dm) => dm.receiveId === 'ou_member_2' && (dm.text ?? '').includes('Unauthorized')),
-        ).toBe(true);
 
-        // Maintainer Alice attempts Bitable `Approve` on `🟡` Task A with empty remark -> blocked!
-        const dmsBeforeEmptyRemark = globalBot.feishu.dmMessages.length;
-        bitableApi.simulateUserUiEdit({
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskAFlowRow.recordId,
-          fields: {
-            [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-            [CHANGES_FLOW_FIELDS.approvalRemark]: '   ',
+        // Maintainer Alice attempts direct approve on `🟡` Task A without ticking checkers -> blocked!
+        const uncheckedTry = await invokeGatewayCardAction(gateway1, 'legacy-export', {
+          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+          action: {
+            value: {
+              approvalSessionId: gate2ASessionId,
+              projectId: 'legacy-export',
+              taskSlug: 'task-a-bom',
+              gate: 'gate_2',
+              revisionRound: 1,
+              action: APPROVAL_CARD_ACTIONS.APPROVE,
+            },
           },
         });
-        await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
-          {
-            schema: '2.0',
-            header: {
-              event_id: 'evt_bitable_empty_remark',
-              event_type: 'drive.file.bitable_record_changed_v1',
-            },
-            event: {
-              event_id: 'evt_bitable_empty_remark',
-              file_type: 'bitable',
-              file_token: exportBase.appToken,
-              table_id: exportBase.changesFlowTableId,
-              operator_id: { open_id: 'ou_maint_a' },
-              action_list: [{ record_id: taskAFlowRow.recordId, action: 'record_edited' }],
-            },
-          },
-          { needCheck: false },
-        );
+        expect(uncheckedTry?.toast?.type).toBe('warning');
         expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
-        expect(
-          globalBot.feishu.dmMessages
-            .slice(dmsBeforeEmptyRemark)
-            .some(
-              (dm) =>
-                dm.receiveId === 'ou_maint_a' &&
-                (dm.text ?? '').includes('Unconfirmed checklist items:'),
-            ),
-        ).toBe(true);
 
-        // Maintainer Alice supplies explicit confirmation remark -> approves Gate 2 on Task A!
-        bitableApi.simulateUserUiEdit({
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskAFlowRow.recordId,
-          fields: {
-            [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-            [CHANGES_FLOW_FIELDS.approvalRemark]: 'Confirmed RangeError on >10,000 rows',
+        // Maintainer Alice ticks every flagged yellow decision and approves Gate 2 on Task A!
+        const taskABeforeGate2Approve = store.readTaskState('legacy-export', 'task-a-bom');
+        for (const decisionId of taskABeforeGate2Approve.flaggedDecisions) {
+          await invokeGatewayCardAction(gateway1, 'legacy-export', {
+            operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+            action: {
+              checked: true,
+              value: {
+                approvalSessionId: gate2ASessionId,
+                projectId: 'legacy-export',
+                taskSlug: 'task-a-bom',
+                gate: 'gate_2',
+                revisionRound: 1,
+                action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
+                decisionId,
+              },
+            },
+          });
+        }
+        await invokeGatewayCardAction(gateway1, 'legacy-export', {
+          operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
+          action: {
+            value: {
+              approvalSessionId: gate2ASessionId,
+              projectId: 'legacy-export',
+              taskSlug: 'task-a-bom',
+              gate: 'gate_2',
+              revisionRound: 1,
+              action: APPROVAL_CARD_ACTIONS.APPROVE,
+            },
           },
         });
-        await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
-          {
-            schema: '2.0',
-            header: {
-              event_id: 'evt_bitable_approve_task_a',
-              event_type: 'drive.file.bitable_record_changed_v1',
-            },
-            event: {
-              event_id: 'evt_bitable_approve_task_a',
-              file_type: 'bitable',
-              file_token: exportBase.appToken,
-              table_id: exportBase.changesFlowTableId,
-              operator_id: { open_id: 'ou_maint_a' },
-              action_list: [{ record_id: taskAFlowRow.recordId, action: 'record_edited' }],
-            },
-          },
-          { needCheck: false },
-        );
         await activeRuntime.gate.whenIdle();
 
         const mergedTaskA = store.readTaskState('legacy-export', 'task-a-bom');
@@ -1858,144 +1782,8 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         expect(reconciledExportTs).not.toContain('<<<<<<<');
 
         // =====================================================================
-        // 6. SYMMETRIC 4-ROW BITABLE <-> .JSONC SYNC & PAIRED GIT REVERT
+        // 6. LOCAL SYMMETRIC OVERRIDES & MAINTAINER PAIRED GIT REVERT
         // =====================================================================
-        const globalBase = syncEngine1.provisioner.getGlobalBinding()!;
-        expect(globalBase).toBeTruthy();
-        const globalTables = await bitableApi.listTables(globalBase.appToken);
-        expect(globalTables).toHaveLength(1);
-        // `globalConfigBaseToken` persisted in `feishu.jsonc` (NOT `config.jsonc`)!
-        expect(store.readFeishuConfig().globalConfigBaseToken).toBe(globalBase.appToken);
-
-        // Bot DM `/config` shortcut is allowed for `globalAdmins` and denied for non-admins!
-        await gateway1.router.handleIncomingEvent({
-          event_id: 'evt_dm_nonadmin',
-          sender: { sender_type: 'user', sender_id: { open_id: 'ou_maint_a' } },
-          message: {
-            message_id: 'om_dm_1',
-            chat_id: 'oc_p2p_maint_a',
-            chat_type: 'p2p',
-            message_type: 'text',
-            create_time: String(Date.now()),
-            content: JSON.stringify({ text: '/config' }),
-          },
-        });
-        await gateway1.router.handleIncomingEvent({
-          event_id: 'evt_dm_admin',
-          sender: { sender_type: 'user', sender_id: { open_id: 'ou_global_admin' } },
-          message: {
-            message_id: 'om_dm_2',
-            chat_id: 'oc_p2p_admin',
-            chat_type: 'p2p',
-            message_type: 'text',
-            create_time: String(Date.now()),
-            content: JSON.stringify({ text: '/config' }),
-          },
-        });
-
-        // 6A. Symmetric 4 pinned rows (`orchestrator`, `subagent`, `coder`, `reviewer`) in `SpecOvO Global Config`:
-        const globalRows = await bitableApi.listRecords(
-          globalBase.appToken,
-          globalBase.globalConfigTableId,
-        );
-        expect(globalRows.map((r) => r.fields[ROLE_CONFIG_FIELDS.role])).toEqual([
-          'orchestrator',
-          'subagent',
-          'coder',
-          'reviewer',
-        ]);
-
-        // Attempting to rename any pinned role row (`subagent`) is rejected and restored!
-        const subagentRow = globalRows[1]!;
-        bitableApi.simulateUserUiEdit({
-          appToken: globalBase.appToken,
-          tableId: globalBase.globalConfigTableId,
-          recordId: subagentRow.recordId,
-          fields: {
-            [ROLE_CONFIG_FIELDS.role]: 'renamed-subagent',
-          },
-        });
-        const pinnedGuardRes = await syncEngine1.handleInboundEvent({
-          action: 'record_edited',
-          appToken: globalBase.appToken,
-          tableId: globalBase.globalConfigTableId,
-          recordId: subagentRow.recordId,
-          operatorId: 'ou_global_admin',
-          fields: {
-            [ROLE_CONFIG_FIELDS.role]: 'renamed-subagent',
-          },
-        });
-        expect(pinnedGuardRes.status).toBe('rejected_pinned_row');
-        const restoredGlobalRows = await bitableApi.listRecords(
-          globalBase.appToken,
-          globalBase.globalConfigTableId,
-        );
-        expect(restoredGlobalRows.map((r) => r.fields[ROLE_CONFIG_FIELDS.role])).toEqual([
-          'orchestrator',
-          'subagent',
-          'coder',
-          'reviewer',
-        ]);
-
-        // 6B. Maintainer sets a per-project `coder` override (`pi` / `openai-codex/gpt-5`) in `Project Config Table`!
-        const exportProjRows = await bitableApi.listRecords(
-          exportBase.appToken,
-          exportBase.projectConfigTableId,
-        );
-        expect(exportProjRows.map((r) => r.fields[ROLE_CONFIG_FIELDS.role])).toEqual([
-          'orchestrator',
-          'subagent',
-          'coder',
-          'reviewer',
-        ]);
-        const exportCoderRow = exportProjRows.find(
-          (r) => r.fields[ROLE_CONFIG_FIELDS.role] === 'coder',
-        )!;
-        bitableApi.simulateUserUiEdit({
-          appToken: exportBase.appToken,
-          tableId: exportBase.projectConfigTableId,
-          recordId: exportCoderRow.recordId,
-          fields: {
-            [ROLE_CONFIG_FIELDS.providerOrHarness]: 'pi',
-            [ROLE_CONFIG_FIELDS.model]: 'openai-codex/gpt-5',
-            [ROLE_CONFIG_FIELDS.thinkingLevel]: 'high',
-          },
-        });
-        const projEditRes = await syncEngine1.handleInboundEvent({
-          action: 'record_edited',
-          appToken: exportBase.appToken,
-          tableId: exportBase.projectConfigTableId,
-          recordId: exportCoderRow.recordId,
-          operatorId: 'ou_maint_a',
-          fields: {
-            [ROLE_CONFIG_FIELDS.role]: 'coder',
-            [ROLE_CONFIG_FIELDS.providerOrHarness]: 'pi',
-            [ROLE_CONFIG_FIELDS.model]: 'openai-codex/gpt-5',
-            [ROLE_CONFIG_FIELDS.thinkingLevel]: 'high',
-          },
-        });
-        expect(projEditRes.status).toBe('applied');
-        expect(store.readProjectOverrideConfig('legacy-export')?.development?.coder).toEqual({
-          harness: 'pi',
-          model: 'openai-codex/gpt-5',
-          thinkingLevel: 'high',
-        });
-
-        // 6C. Direct local edit to `projects/legacy-export/config.jsonc` (with comments) -> `fs.watch` pushes once & suppresses echo loop!
-        const echoEvents: InboundEventResult[] = [];
-        bitableApi.setOutboundWebhookEchoSimulator(async (echo) => {
-          const res = await syncEngine1.handleInboundEvent({
-            action: 'record_edited',
-            appToken: echo.appToken,
-            tableId: echo.tableId,
-            recordId: echo.recordId,
-            operatorId: 'ou_maint_a',
-            fields: echo.fields,
-            revision: echo.revision,
-          });
-          echoEvents.push(res);
-        });
-
         const exportOverridePath = store.paths.projectOverrideConfigPath('legacy-export');
         const editedOverrideJsonc = [
           '// Local operator override referencing https://open.feishu.cn/*keep-inside-string*/',
@@ -2009,75 +1797,28 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           '',
         ].join('\n');
         await fs.writeFile(exportOverridePath, editedOverrideJsonc, 'utf8');
-
-        await waitForCondition(async () => {
-          const rows = await bitableApi.listRecords(
-            exportBase.appToken,
-            exportBase.projectConfigTableId,
-          );
-          const reviewerRow = rows.find((r) => r.fields[ROLE_CONFIG_FIELDS.role] === 'reviewer');
-          return reviewerRow?.fields[ROLE_CONFIG_FIELDS.providerOrHarness] === 'agy';
+        expect(store.readProjectOverrideConfig('legacy-export')?.development?.reviewer).toEqual({
+          harness: 'agy',
         });
-        expect(echoEvents.length).toBeGreaterThanOrEqual(1);
-        expect(echoEvents.every((e) => e.status === 'suppressed_echo')).toBe(true);
-        bitableApi.setOutboundWebhookEchoSimulator(undefined);
 
-        // 6D. Maintainer-only paired `git revert` from `Changes Flow Table` reverts Task B cleanly while preserving Task A!
-        await syncEngine1.syncTaskOutbound('legacy-export', 'task-b-quoting');
-        const flowRowsAfterMerge = await bitableApi.listRecords(
-          exportBase.appToken,
-          exportBase.changesFlowTableId,
-        );
-        const taskBFlowRow = flowRowsAfterMerge.find(
-          (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === 'task-b-quoting',
-        )!;
-
-        bitableApi.simulateUserUiEdit({
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskBFlowRow.recordId,
-          fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: 'Revert' },
-        });
-        const unauthRevert = await syncEngine1.handleInboundEvent({
-          action: 'record_edited',
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskBFlowRow.recordId,
+        // Maintainer-only paired `git revert` reverts Task B cleanly while preserving Task A!
+        const unauthRevert = await activeRuntime.gate.revertMergedTask({
+          projectId: 'legacy-export',
+          taskSlug: 'task-b-quoting',
           operatorId: 'ou_member_1',
-          fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: 'Revert' },
+          specCommitSha: mergedTaskB.specCommitSha!,
+          codeCommitSha: mergedTaskB.codeCommitSha!,
         });
-        expect(unauthRevert.status).toBe('rejected_permission');
+        expect(unauthRevert.ok).toBe(false);
 
-        const dmsBeforeRevert = globalBot.feishu.dmMessages.length;
-        bitableApi.simulateUserUiEdit({
-          appToken: exportBase.appToken,
-          tableId: exportBase.changesFlowTableId,
-          recordId: taskBFlowRow.recordId,
-          fields: { [CHANGES_FLOW_FIELDS.oneClickRevert]: 'Revert' },
+        const revertOk = await activeRuntime.gate.revertMergedTask({
+          projectId: 'legacy-export',
+          taskSlug: 'task-b-quoting',
+          operatorId: 'ou_maint_a',
+          specCommitSha: mergedTaskB.specCommitSha!,
+          codeCommitSha: mergedTaskB.codeCommitSha!,
         });
-        await gateway1.getConnection('legacy-export')!.eventDispatcher.invoke(
-          {
-            schema: '2.0',
-            header: {
-              event_id: 'evt_bitable_revert_task_b',
-              event_type: 'drive.file.bitable_record_changed_v1',
-            },
-            event: {
-              event_id: 'evt_bitable_revert_task_b',
-              file_type: 'bitable',
-              file_token: exportBase.appToken,
-              table_id: exportBase.changesFlowTableId,
-              operator_id: { open_id: 'ou_maint_a' },
-              action_list: [{ record_id: taskBFlowRow.recordId, action: 'record_edited' }],
-            },
-          },
-          { needCheck: false },
-        );
-        expect(
-          globalBot.feishu.dmMessages
-            .slice(dmsBeforeRevert)
-            .some((dm) => dm.receiveId === 'ou_maint_a' && (dm.text ?? '').includes('Revert')),
-        ).toBe(true);
+        expect(revertOk.ok).toBe(true);
 
         const revertedTaskB = store.readTaskState('legacy-export', 'task-b-quoting');
         expect(revertedTaskB.stage).toBe('reverted');
@@ -2250,14 +1991,9 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           createEventDispatcher: () =>
             new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
         },
-        bitable: {
-          createApi: () => bitableApi,
-          debounceMs: 25,
-        },
         workflow: {
           models,
           auditorModel,
-          provisioner,
           bashExecutor,
           orchestrateLifecycleViaBot: false,
           legacyBootstrapSkill,

@@ -712,4 +712,102 @@ exit 0
       } satisfies TaskState),
     ).toThrowError(PathSecurityError);
   });
+
+  it('strips obsolete legacy Bitable keys cleanly on load and persists dashboardCardId / dashboardMessageId', () => {
+    const store = new SpecovoStore({ homeDir: specovoHome });
+    store.initializeSync();
+
+    // Write pre-upgrade feishu.jsonc with obsolete Bitable tokens
+    fs.writeFileSync(
+      store.paths.feishuConfigPath,
+      JSON.stringify(
+        {
+          $schema: './schemas/feishu.schema.json',
+          appId: 'cli_legacy_upgrade',
+          appSecretEnvVar: 'FEISHU_APP_SECRET',
+          domain: 'feishu',
+          globalAdmins: ['ou_admin_1'],
+          globalConfigBaseToken: 'bascn_obsolete',
+          globalConfigTableId: 'tbl_obsolete',
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    const loadedFeishu = store.readFeishuConfig();
+    expect(loadedFeishu.appId).toBe('cli_legacy_upgrade');
+    expect('globalConfigBaseToken' in loadedFeishu).toBe(false);
+    expect('globalConfigTableId' in loadedFeishu).toBe(false);
+
+    store.updateFeishuConfig((curr) => ({ ...curr, globalAdmins: [...curr.globalAdmins, 'ou_admin_2'] }));
+    const savedFeishuRaw = fs.readFileSync(store.paths.feishuConfigPath, 'utf8');
+    expect(savedFeishuRaw).not.toContain('globalConfigBaseToken');
+    expect(savedFeishuRaw).not.toContain('globalConfigTableId');
+
+    // Write pre-upgrade project.jsonc with obsolete Bitable tokens + new dashboardCardId/dashboardMessageId
+    fs.mkdirSync(store.paths.projectDir('legacy-proj'), { recursive: true });
+    fs.writeFileSync(
+      store.paths.projectConfigPath('legacy-proj'),
+      JSON.stringify(
+        {
+          id: 'legacy-proj',
+          repoPath: targetRepoDir,
+          baseBranch: 'main',
+          chatId: 'oc_legacy_chat',
+          maintainers: ['ou_m1'],
+          members: ['ou_u1'],
+          initialized: true,
+          controlBaseToken: 'bascn_ctrl',
+          changesFlowTableId: 'tbl_flow',
+          projectConfigTableId: 'tbl_cfg',
+          dashboardCardId: 'card_dash_1',
+          dashboardMessageId: 'om_dash_1',
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    const loadedProject = store.readProjectConfig('legacy-proj');
+    expect(loadedProject.dashboardCardId).toBe('card_dash_1');
+    expect(loadedProject.dashboardMessageId).toBe('om_dash_1');
+    expect('controlBaseToken' in loadedProject).toBe(false);
+    expect('changesFlowTableId' in loadedProject).toBe(false);
+    expect('projectConfigTableId' in loadedProject).toBe(false);
+
+    store.updateProjectConfig('legacy-proj', (curr) => ({ ...curr, name: 'Legacy Project' }));
+    const savedProjectRaw = fs.readFileSync(store.paths.projectConfigPath('legacy-proj'), 'utf8');
+    expect(savedProjectRaw).not.toContain('controlBaseToken');
+    expect(savedProjectRaw).toContain('card_dash_1');
+    expect(savedProjectRaw).toContain('om_dash_1');
+
+    // Write pre-upgrade task state with obsolete bitableRecordId
+    fs.mkdirSync(store.paths.stateDir('legacy-proj'), { recursive: true });
+    fs.writeFileSync(
+      store.paths.taskStatePath('legacy-proj', 'old-task'),
+      JSON.stringify(
+        {
+          slug: 'old-task',
+          projectId: 'legacy-proj',
+          threadId: 'omt_old',
+          requesterId: 'ou_u1',
+          stage: 'merged',
+          bitableRecordId: 'rec_obsolete',
+          revisionRound: 1,
+          flaggedDecisions: [],
+          checkedDecisions: [],
+          approvalState: {},
+          createdAt: '2026-12-19T12:00:00.000Z',
+          updatedAt: '2026-12-19T12:00:00.000Z',
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    const loadedTask = store.readTaskState('legacy-proj', 'old-task');
+    expect(loadedTask.slug).toBe('old-task');
+    expect('bitableRecordId' in loadedTask).toBe(false);
+  });
 });

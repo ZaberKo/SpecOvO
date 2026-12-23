@@ -167,7 +167,7 @@ export class GroupRoleSynchronizer {
 
   /**
    * Fetch authoritative group metadata and full paginated member roster from Feishu OpenAPI,
-   * persist to `projects/<id>/project.jsonc`, and trigger `Project Control Base` permission refresh.
+   * persist to `projects/<id>/project.jsonc`, and invoke registered role-update listeners.
    */
   async syncProjectRoles(
     projectId: string,

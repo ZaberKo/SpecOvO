@@ -802,29 +802,13 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       });
       expect(duplicateTap.toast?.content).toContain("Already handled by Maintainer A: Approved");
 
-      // Also verify external Bitable approval guard rejects yellow approval with empty remark
-      const yellowBitableSession = new ApprovalCardsController({
-        client: mock.client,
-        approvalSessionId: "appr_bitable_guard",
-        projectId: "order-svc",
-        taskSlug: "t2",
-        gate: "gate_1",
-        revisionRound: 1,
-        riskTier: "yellow",
-        verdictSummary: "Needs sign-off.",
-        reviewDocUrl: "https://feishu.cn/docx/d2",
-        l1DecisionHeadlines: ["🟡 Timeout 30s"],
-        flaggedDecisions: [{ id: "d1", label: "Confirm 30s timeout" }],
-        getMaintainers: () => [{ openId: "ou_maint_a", name: "Maintainer A" }],
+      // Also verify dispatchToMaintainer sends a fresh DM approval card on demand
+      const singleDispatched = await controller.dispatchToMaintainer({
+        openId: "ou_maint_b",
+        name: "Maintainer B",
       });
-      await expect(
-        yellowBitableSession.resolveFromBitable({
-          maintainerId: "ou_maint_a",
-          maintainerName: "Maintainer A",
-          decision: "Approved",
-          remark: "  ",
-        }),
-      ).rejects.toThrow(/Anti-rubber-stamp guard/);
+      expect(singleDispatched.maintainerId).toBe("ou_maint_b");
+      expect(singleDispatched.cardId).toBeTruthy();
 
       // Ensure static card builders for all 3 tiers pass Card 2.0 schema check
       for (const tier of ["green", "yellow", "red"] as const) {

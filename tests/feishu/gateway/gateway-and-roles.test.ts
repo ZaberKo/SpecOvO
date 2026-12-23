@@ -16,7 +16,6 @@ import {
   type FeishuWsClientLike,
 } from "../../../src/feishu/gateway/index.js";
 import type {
-  FeishuBitableRecordChangedEvent,
   FeishuIncomingMessageEvent,
   FeishuProjectBinding,
   FeishuSdkClient,
@@ -255,7 +254,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
         appSecretEnvVar: "FEISHU_APP_SECRET",
         domain: "feishu",
         globalAdmins: ["ou_global_admin"],
-        globalConfigBaseToken: "bascn_global_cfg",
       },
     });
     store.upsertDotEnv({
@@ -278,7 +276,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       maintainers: [],
       members: [],
       initialized: true,
-      controlBaseToken: "bascn_alpha_ctrl",
     });
     store.writeProjectConfig({
       id: "beta",
@@ -288,7 +285,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       maintainers: [],
       members: [],
       initialized: true,
-      controlBaseToken: "bascn_beta_ctrl",
     });
 
     // Write custom JSONC with comments into `projects/alpha/config.jsonc` and `projects/beta/config.jsonc`
@@ -337,7 +333,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     });
 
     const turns: RoutedOrchestratorTurn[] = [];
-    const bitableEvents: Array<{ projectId: string; token?: string }> = [];
     const cardEvents: Array<{ projectId: string; actionName?: string }> = [];
     const dmEvents: DirectMessageEvent[] = [];
 
@@ -345,9 +340,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       store,
       onOrchestratorTurn: async (turn) => {
         turns.push(turn);
-      },
-      onBitableRecordChanged: (projectId, evt: FeishuBitableRecordChangedEvent) => {
-        bitableEvents.push({ projectId, token: evt.file_token });
       },
       onCardAction: (projectId, evt) => {
         cardEvents.push({
@@ -441,28 +433,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(betaTurn?.chatId).toBe("oc_beta");
     expect(betaTurn?.senderRole).toBe("Member");
     expect(betaTurn?.text).toBe("implement beta invoice hook");
-
-    // Verify Bitable record events route by `controlBaseToken` vs `globalConfigBaseToken`
-    await globalConn.eventDispatcher.invoke(
-      {
-        schema: "2.0",
-        header: { event_id: "evt_bitable_1", event_type: "drive.file.bitable_record_changed_v1" },
-        event: { file_token: "bascn_beta_ctrl", table_id: "tbl_1", action_list: [] },
-      },
-      { needCheck: false },
-    );
-    await globalConn.eventDispatcher.invoke(
-      {
-        schema: "2.0",
-        header: { event_id: "evt_bitable_2", event_type: "drive.file.bitable_record_changed_v1" },
-        event: { file_token: "bascn_global_cfg", table_id: "tbl_g", action_list: [] },
-      },
-      { needCheck: false },
-    );
-    expect(bitableEvents).toEqual([
-      { projectId: "beta", token: "bascn_beta_ctrl" },
-      { projectId: "global", token: "bascn_global_cfg" },
-    ]);
 
     // Verify Card action trigger routing by `action.value.projectId` and fallback `context.open_chat_id`
     await globalConn.eventDispatcher.invoke(

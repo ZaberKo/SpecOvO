@@ -6,7 +6,6 @@ import {
   resolveSecretFromEnv,
 } from "../../storage/secrets.js";
 import type {
-  FeishuBitableRecordChangedEvent,
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
   FeishuDomainKind,
@@ -58,10 +57,6 @@ export interface GlobalFeishuGatewayOptions {
   ) => FeishuCardActionResponse | undefined | Promise<FeishuCardActionResponse | undefined>;
   onRolesUpdated?: RoleSyncUpdateListener;
   onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
-  onBitableRecordChanged?: (
-    projectId: string,
-    event: FeishuBitableRecordChangedEvent,
-  ) => void | Promise<void>;
   onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
   onMessageOutcome?: (outcome: { kind: string }, event: FeishuIncomingMessageEvent) => void;
   onError?: (projectId: string, error: unknown) => void;
@@ -160,7 +155,6 @@ export class GlobalFeishuGateway {
 
   private readonly store: FeishuProjectStoreAdapter;
   private readonly onCardAction?: GlobalFeishuGatewayOptions["onCardAction"];
-  private readonly onBitableRecordChanged?: GlobalFeishuGatewayOptions["onBitableRecordChanged"];
   private readonly onMessageOutcome?: GlobalFeishuGatewayOptions["onMessageOutcome"];
   private readonly onError?: (projectId: string, error: unknown) => void;
   private readonly explicitEnv?: NodeJS.ProcessEnv;
@@ -182,7 +176,6 @@ export class GlobalFeishuGateway {
   constructor(options: GlobalFeishuGatewayOptions) {
     this.store = options.store;
     this.onCardAction = options.onCardAction;
-    this.onBitableRecordChanged = options.onBitableRecordChanged;
     this.onMessageOutcome = options.onMessageOutcome;
     this.onError = options.onError;
     this.explicitEnv = options.env;
@@ -512,19 +505,6 @@ export class GlobalFeishuGateway {
       "im.chat.managers.updated": async (raw) => {
         await dispatchChatRoleEvent("im.chat.managers.updated", raw);
       },
-      "drive.file.bitable_record_changed_v1": async (raw) => {
-        if (!this.onBitableRecordChanged) {
-          return;
-        }
-        const event = raw as unknown as FeishuBitableRecordChangedEvent;
-        let matchedProjectId = "global";
-        try {
-          matchedProjectId = await this.resolveBitableEventProjectId(event.file_token);
-          await this.onBitableRecordChanged(matchedProjectId, event);
-        } catch (error) {
-          this.reportError(matchedProjectId, error);
-        }
-      },
       "card.action.trigger": async (event) => {
         if (!this.onCardAction) {
           return undefined;
@@ -564,25 +544,6 @@ export class GlobalFeishuGateway {
     } catch {
       return undefined;
     }
-  }
-
-  private async resolveBitableEventProjectId(fileToken?: string): Promise<string> {
-    const trimmed = fileToken?.trim();
-    if (!trimmed) {
-      return "global";
-    }
-    const projects = await this.store.listProjects();
-    const matchedProject = projects.find(
-      (project) => project.controlBaseToken?.trim() === trimmed,
-    );
-    if (matchedProject) {
-      return matchedProject.id;
-    }
-    const feishuConfig = await this.store.readFeishuConfig();
-    if (feishuConfig.globalConfigBaseToken?.trim() === trimmed) {
-      return "global";
-    }
-    return "global";
   }
 
   private async resolveCardActionProjectId(event: FeishuCardActionTriggerEvent): Promise<string> {

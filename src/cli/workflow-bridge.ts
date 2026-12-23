@@ -1,4 +1,3 @@
-import type * as Lark from '@larksuiteoapi/node-sdk';
 import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import type {
@@ -10,15 +9,8 @@ import type {
   DualWorktreeManager,
   SpecFirstMerger,
 } from '../execution/index.js';
-import {
-  BitableProvisioner,
-  LarkSdkBitableApiClient,
-  type BitableNotification,
-  type BitableNotifier,
-} from '../feishu/bitable/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
-import type { DirectMessageEvent } from '../feishu/gateway/index.js';
-import { resolveFeishuWebOrigin, type FeishuSdkClient } from '../feishu/types.js';
+import type { FeishuSdkClient } from '../feishu/types.js';
 import {
   ensureGlobalLarkCliProfile,
   loadSpecovoDotEnv,
@@ -26,15 +18,13 @@ import {
 } from '../storage/index.js';
 import {
   createSpecovoWorkflowRuntime,
-  type ControlBaseProvisionerPort,
-  type GateBitableSyncPort,
+  type ProjectDashboardPort,
   type SpecovoWorkflowRuntime,
   type WorkflowLogger,
 } from '../workflow/index.js';
 import type {
   DaemonContext,
   DaemonLogger,
-  DaemonSyncEngine,
   SpecovoWorkflowHandlers,
 } from './daemon.js';
 import { describeError } from './errors.js';
@@ -49,8 +39,7 @@ export interface DaemonWorkflowOptions {
   readonly piAuthPath?: string | null;
   readonly auditorModel?: ModelRef;
   readonly subagentModel?: ModelRef;
-  readonly provisioner?: ControlBaseProvisionerPort;
-  readonly createProvisioner?: (ctx: DaemonContext) => ControlBaseProvisionerPort;
+  readonly dashboard?: ProjectDashboardPort;
   readonly worktreeManager?: DualWorktreeManager;
   readonly merger?: SpecFirstMerger;
   readonly sandbox?: BwrapSandbox;
@@ -67,31 +56,11 @@ export interface DaemonWorkflowOptions {
   readonly remindCooldownMs?: number;
   readonly cloudDocsDomainOrigin?: string;
   readonly preInitBlockMessage?: string;
-  readonly bitableNotifier?: BitableNotifier;
   readonly now?: () => Date;
   readonly onRuntimeCreated?: (
     runtime: SpecovoWorkflowRuntime,
     ctx: DaemonContext,
   ) => void | Promise<void>;
-}
-
-interface SyncEngineWithWorkflowHooks extends DaemonSyncEngine, GateBitableSyncPort {
-  readonly provisioner?: BitableProvisioner;
-  handleGroupRoleChanged?(
-    projectId: string,
-    updatedRoles?: { maintainers: string[]; members: string[] },
-  ): Promise<void>;
-}
-
-function isGateBitableSyncPort(engine: DaemonSyncEngine | undefined): engine is SyncEngineWithWorkflowHooks {
-  if (!engine) {
-    return false;
-  }
-  const candidate = engine as Partial<SyncEngineWithWorkflowHooks>;
-  return (
-    typeof candidate.syncApprovalFromDmCard === 'function' &&
-    typeof candidate.syncTaskOutbound === 'function'
-  );
 }
 
 function createWorkflowLoggerAdapter(logger: DaemonLogger): WorkflowLogger {
@@ -106,104 +75,6 @@ function createWorkflowLoggerAdapter(logger: DaemonLogger): WorkflowLogger {
     warn: (message, details) => logger.warn(format(message, details)),
     error: (message, details) => logger.error(format(message, details)),
   };
-}
-
-function isGlobalConfigDmCommand(text: string): boolean {
-  const normalized = text.trim().toLowerCase();
-  return (
-    normalized === '/config' ||
-    normalized === 'config' ||
-    normalized === '/global-config' ||
-    normalized === 'global config' ||
-    normalized === 'specovo global config'
-  );
-}
-
-/**
- * Default Feishu DM `BitableNotifier` used by `SpecovoDaemon` so Bitable Dual-Lock
- * permission denials, `🟡`/`🔴` anti-rubber-stamp remark prompts, TypeBox validation
- * notices, and paired `git revert` results are delivered directly via the global Feishu Bot DM.
- */
-export function createDefaultFeishuBitableNotifier(ctx: DaemonContext): BitableNotifier {
-  return async (note: BitableNotification) => {
-    const recipientId = note.recipientId?.trim() ?? '';
-    if (!recipientId || recipientId === 'unknown') {
-      return;
-    }
-    const resolveClient = (): FeishuSdkClient | undefined => {
-      const direct = ctx.getProjectClient(note.projectId);
-      if (direct) {
-        return direct;
-      }
-      for (const projectId of ctx.gateway.listActiveProjectIds()) {
-        const fallback = ctx.getProjectClient(projectId);
-        if (fallback) {
-          return fallback;
-        }
-      }
-      return undefined;
-    };
-
-    const client = resolveClient();
-    if (!client?.im?.message?.create) {
-      return;
-    }
-
-    const checklistLines =
-      note.unconfirmedChecklistItems && note.unconfirmedChecklistItems.length > 0
-        ? [
-            '',
-            'Unconfirmed checklist items:',
-            ...note.unconfirmedChecklistItems.map((item) => `- ${item}`),
-          ]
-        : [];
-    const text = [`[${note.title}]`, note.message, ...checklistLines].join('\n');
-
-    try {
-      await client.im.message.create({
-        params: { receive_id_type: 'open_id' },
-        data: {
-          receive_id: recipientId,
-          msg_type: 'text',
-          content: JSON.stringify({ text }),
-        },
-      });
-    } catch (error) {
-      ctx.logger.warn(
-        `Failed to deliver Bitable DM notification (${note.kind}) to "${recipientId}": ${describeError(error)}`,
-      );
-    }
-  };
-}
-
-async function handleGlobalConfigDmShortcut(
-  dm: DirectMessageEvent,
-  ctx: DaemonContext,
-  resolveProvisioner: () => BitableProvisioner | undefined,
-): Promise<void> {
-  if (!isGlobalConfigDmCommand(dm.text)) {
-    return;
-  }
-  const client = ctx.getProjectClient(dm.projectId) ?? ctx.getProjectClient();
-  if (!client) {
-    return;
-  }
-  const provisioner = resolveProvisioner();
-  if (!provisioner) {
-    return;
-  }
-  const access = await provisioner.getGlobalConfigDmShortcut(dm.senderId);
-  const replyText = access.allowed
-    ? `${access.title}: ${access.url}`
-    : `Permission denied: ${access.reason}`;
-  await client.im.message.create({
-    params: { receive_id_type: 'open_id' },
-    data: {
-      receive_id: dm.senderId,
-      msg_type: 'text',
-      content: JSON.stringify({ text: replyText }),
-    },
-  });
 }
 
 function collectValidProjectOverrideConfigs(ctx: DaemonContext): Config[] {
@@ -238,55 +109,6 @@ export function createDaemonWorkflowHandlers(
       }
       return client;
     };
-
-    let fallbackProvisioner: BitableProvisioner | undefined;
-    const resolveBitableProvisioner = (): BitableProvisioner | undefined => {
-      const syncEngine = ctx.getSyncEngine() as Partial<SyncEngineWithWorkflowHooks> | undefined;
-      if (syncEngine?.provisioner instanceof BitableProvisioner) {
-        return syncEngine.provisioner;
-      }
-      if (fallbackProvisioner) {
-        return fallbackProvisioner;
-      }
-      const client =
-        ctx.getProjectClient() ??
-        ctx.gateway
-          .listActiveProjectIds()
-          .map((id) => ctx.getProjectClient(id))
-          .find((candidate): candidate is FeishuSdkClient => candidate !== undefined);
-      if (!client) {
-        return undefined;
-      }
-      let webOrigin: string | undefined;
-      try {
-        webOrigin = resolveFeishuWebOrigin(ctx.store.readFeishuConfig());
-      } catch {
-        // Default origin if feishu.jsonc is unreadable.
-      }
-      fallbackProvisioner = new BitableProvisioner({
-        store: ctx.store,
-        api: new LarkSdkBitableApiClient(client as unknown as Lark.Client, {
-          ...(webOrigin ? { webOrigin } : {}),
-        }),
-      });
-      return fallbackProvisioner;
-    };
-
-    const provisioner: ControlBaseProvisionerPort =
-      options.provisioner ??
-      (options.createProvisioner
-        ? options.createProvisioner(ctx)
-        : {
-            ensureProjectControlBase: async (projectId: string) => {
-              const resolved = resolveBitableProvisioner();
-              if (!resolved) {
-                throw new Error(
-                  `Cannot provision Project Control Base for "${projectId}": no Bitable API client available`,
-                );
-              }
-              return resolved.ensureProjectControlBase(projectId);
-            },
-          });
 
     const effectiveEnv =
       options.env !== undefined
@@ -339,7 +161,7 @@ export function createDaemonWorkflowHandlers(
     const runtime = createSpecovoWorkflowRuntime({
       store: ctx.store,
       getClient,
-      provisioner,
+      ...(options.dashboard ? { dashboard: options.dashboard } : {}),
       models,
       ...(options.auditorModel ? { auditorModel: options.auditorModel } : {}),
       ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
@@ -395,24 +217,6 @@ export function createDaemonWorkflowHandlers(
         refreshConfiguredModels();
         return runtime.handleCardAction(event);
       },
-      onDirectMessage: async (dm, dmCtx) => {
-        try {
-          await handleGlobalConfigDmShortcut(dm, dmCtx, resolveBitableProvisioner);
-        } catch (error) {
-          dmCtx.logger.warn(`Failed to handle DM in "${dm.projectId}": ${describeError(error)}`);
-        }
-      },
-      onRolesUpdated: async (projectId, roster, rolesCtx) => {
-        const engine = rolesCtx.getSyncEngine() as Partial<SyncEngineWithWorkflowHooks> | undefined;
-        if (typeof engine?.handleGroupRoleChanged === 'function') {
-          await engine.handleGroupRoleChanged(projectId, {
-            maintainers: [...roster.maintainers],
-            members: [...roster.members],
-          });
-        }
-      },
-      bitableCallbacks: runtime.gate.createBitableCallbacks(),
-      bitableNotifier: options.bitableNotifier ?? createDefaultFeishuBitableNotifier(ctx),
       recoverThreadSession: async (session) => {
         const projectConfig = ctx.store.readProjectConfig(session.projectId);
         const inferredRootId = session.threadId.startsWith('thread_')
@@ -451,12 +255,6 @@ export function createDaemonWorkflowHandlers(
             card.stopHeartbeat();
           },
         };
-      },
-      onStarted: (startedCtx) => {
-        const engine = startedCtx.getSyncEngine();
-        if (isGateBitableSyncPort(engine)) {
-          runtime.gate.attachBitableSync(engine);
-        }
       },
       onShutdown: async () => {
         await runtime.dispose();

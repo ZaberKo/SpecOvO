@@ -64,7 +64,7 @@ Commands:
   setup               Interactive global setup (feishu.jsonc, config.jsonc, and 0600 ~/.specovo/.env)
   login [provider]    Sign in to a pi-ai model provider via OAuth (-> 0600 ~/.specovo/auth.json)
   init                Register or update a local project binding (projects/<id>/project.jsonc)
-  start               Start the SpecOvO service daemon (global Feishu Bot, Bitable sync, recovery)
+  start               Start the SpecOvO service daemon (global Feishu Bot, CardKit panels, recovery)
   status              Show global Bot, configured projects, active tasks, and daemon state (offline)
   doctor              Validate host readiness (Node.js, git, bwrap, herdr, lark-cli, configs, harnesses)
   help                Show this help

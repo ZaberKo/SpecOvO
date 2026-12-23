@@ -30,7 +30,7 @@ When running as the fresh verification `Subagent`:
 
 - **Mandatory Guardrails**:
   - You have ONLY `read`, `bwrap`-sandboxed `bash`, `ask_bot`, and `report_progress` (zero `write`/`edit` tools). Never edit repository code or `Spec` files.
-  - **NEVER** post Feishu chat or thread messages via `lark-cli im`, **NEVER** mutate Control Base approval/config columns via `lark-cli base`, and **NEVER** run `lark-cli docs +create` to create untracked standalone review Cloud Docs (SpecOvO host publishes the canonical `TextStyle.folded` Gate-2 review Cloud Doc and uploads `SPECOVO_PROOF_ARTIFACTS_DIR` screenshots automatically).
+  - **NEVER** post Feishu chat or thread messages via `lark-cli im`, **NEVER** bypass SpecOvO's CardKit governance panels, and **NEVER** run `lark-cli docs +create` to create untracked standalone review Cloud Docs (SpecOvO host publishes the canonical `TextStyle.folded` Gate-2 review Cloud Doc and uploads `SPECOVO_PROOF_ARTIFACTS_DIR` screenshots automatically).
 
 1. **Report Stage Entry**: Call **`report_progress`** (`stage: "verifying"`, current verification round).
 2. **Translate `development.reviewer` & Launch `Reviewer` CLI in a Brand-New Blank `Herdr` Pane (`3-Step Pane -> Start -> Prompt Flow`)**:

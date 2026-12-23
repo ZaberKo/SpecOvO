@@ -151,7 +151,7 @@ function stagePresentation(stage: TaskLifecycleStage): {
       return {
         badge: "Reverted",
         template: "grey",
-        defaultStatus: "Paired Spec and Code commits reverted via Project Control Base",
+        defaultStatus: "Paired Spec and Code commits reverted via Project Changes Dashboard",
       };
     case "blocked":
       return {

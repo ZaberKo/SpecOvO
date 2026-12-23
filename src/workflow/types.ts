@@ -7,19 +7,36 @@ import type {
   WorktreeLifecyclePort,
 } from '../agents/index.js';
 import type { DualWorktreeManager, SpecFirstMerger } from '../execution/index.js';
-import type { DmCardApprovalSyncInput } from '../feishu/bitable/index.js';
 import type { QuoteSourceMatch, SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import type { FeishuSdkClient, GateKind } from '../feishu/types.js';
 import type { ProjectConfig, SpecovoStore, TaskState } from '../storage/index.js';
 
 /**
- * Narrow subset of `BitableSyncEngine` used by the workflow to keep `Changes Flow Table`
- * rows in lock-step with DM-card decisions and task lifecycle transitions.
+ * Port wiring the workflow engine to the project's pinned CardKit 2.0
+ * **Project Changes Dashboard Card** so bind/onboarding and task lifecycle
+ * transitions keep the group dashboard current in-place.
  */
-export interface GateBitableSyncPort {
-  syncApprovalFromDmCard(input: DmCardApprovalSyncInput): Promise<void>;
-  syncTaskOutbound(projectId: string, slug: string): Promise<void>;
-  syncProjectConfigOutbound?(projectId: string): Promise<void>;
+export interface ProjectDashboardPort {
+  ensureProjectDashboard(projectId: string): Promise<{ cardId?: string; messageId?: string } | void>;
+  refreshProjectDashboard(projectId: string): Promise<void>;
+}
+
+/**
+ * Request payload for `Maintainer`-only paired `Spec` + `Code` `git revert`.
+ */
+export interface PairedRevertRequest {
+  readonly projectId: string;
+  readonly taskSlug: string;
+  readonly operatorId: string;
+  readonly specCommitSha: string;
+  readonly codeCommitSha?: string;
+}
+
+export interface PairedRevertResult {
+  readonly ok: boolean;
+  readonly reason?: string;
+  readonly revertSpecCommitSha?: string;
+  readonly revertCodeCommitSha?: string;
 }
 
 export interface WorkflowLogger {
@@ -95,7 +112,7 @@ export interface GateDecisionEvent {
   readonly remark?: string;
   readonly checkedDecisionIds?: readonly string[];
   readonly isRedOverride?: boolean;
-  readonly source: 'dm_card' | 'bitable';
+  readonly source: 'dm_card';
 }
 
 export interface GateSubmissionResult {
@@ -146,7 +163,7 @@ export interface GateWorkflowEngineOptions {
    */
   readonly enableOrchestratorSpecSync?: boolean;
   readonly revisionAuthor?: SpecRevisionAuthor;
-  readonly bitableSync?: GateBitableSyncPort;
+  readonly dashboard?: ProjectDashboardPort;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
   readonly onProjectInitialized?: (projectId: string) => void | Promise<void>;
@@ -194,21 +211,12 @@ export interface OnboardingTurnResult {
   readonly interviewQuestionCount: number;
 }
 
-export interface ControlBaseProvisionerPort {
-  ensureProjectControlBase(projectId: string): Promise<{
-    appToken: string;
-    url: string;
-    changesFlowTableId: string;
-    projectConfigTableId: string;
-  }>;
-}
-
 export interface ProjectOnboardingWorkflowOptions {
   readonly store: SpecovoStore;
   readonly worktreeManager: DualWorktreeManager;
   readonly orchestrator: ThreadOrchestratorManager;
   readonly gate: import('./gate-workflow.js').GateWorkflowEngine;
-  readonly provisioner: ControlBaseProvisionerPort;
+  readonly dashboard?: ProjectDashboardPort;
   readonly worktreePort?: import('./worktree-port.js').WorkflowWorktreePort;
   readonly getClient: (projectId?: string) => FeishuSdkClient;
   /** Informational only: the hook itself is installed on `ThreadOrchestratorManager`. */

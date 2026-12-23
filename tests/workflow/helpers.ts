@@ -9,16 +9,14 @@ import {
 import type { ModelRef } from '@earendil-works/pi-durable';
 import type { SandboxedBashExecutor, SandboxedBashRequest } from '../../src/agents/index.js';
 import { runGit } from '../../src/execution/index.js';
-import {
-  BitableProvisioner,
-  BitableSyncEngine,
-  InMemoryBitableApiClient,
-} from '../../src/feishu/bitable/index.js';
+import { APPROVAL_CARD_ACTIONS } from '../../src/feishu/cards/index.js';
 import type {
   CardKitV2Card,
   DocxBlockNode,
   FeishuSdkClient,
+  GateKind,
 } from '../../src/feishu/types.js';
+import type { GateWorkflowEngine } from '../../src/workflow/index.js';
 import { SpecovoStore, createDefaultGlobalConfig } from '../../src/storage/index.js';
 
 export interface StoredFakeComment {
@@ -556,8 +554,6 @@ export async function createWorkflowTestSandbox(options?: {
   });
 
   const feishu = createFakeFeishuEnvironment();
-  const bitableApi = new InMemoryBitableApiClient();
-  const provisioner = new BitableProvisioner({ store, api: bitableApi });
 
   return {
     tempRoot,
@@ -567,14 +563,72 @@ export async function createWorkflowTestSandbox(options?: {
     baseBranch,
     store,
     feishu,
-    bitableApi,
-    provisioner,
-    BitableSyncEngine,
     models,
     fauxOrch,
     fauxAuditor,
     auditorModel,
   };
+}
+
+/**
+ * Helper approving or requesting changes on an active Gate-1 or Gate-2 session
+ * via its real Maintainer DM Approval Card (`card.action.trigger`), automatically
+ * ticking any `🟡` anti-rubber-stamp checkboxes when `decision === 'approve'`.
+ */
+export async function resolveGateViaDmCard(params: {
+  gateEngine: GateWorkflowEngine;
+  store: SpecovoStore;
+  projectId: string;
+  slug: string;
+  gate: GateKind;
+  maintainerId: string;
+  maintainerName?: string;
+  decision: 'approve' | 'request_changes' | 'reject';
+  remark?: string;
+}): Promise<void> {
+  const session = params.gateEngine.getActiveApprovalSession(
+    params.projectId,
+    params.slug,
+    params.gate,
+  );
+  if (!session) {
+    throw new Error(`No active ${params.gate} approval session for ${params.projectId}/${params.slug}`);
+  }
+  const task = params.store.readTaskState(params.projectId, params.slug);
+  const operator = {
+    open_id: params.maintainerId,
+    name: params.maintainerName ?? params.maintainerId,
+  };
+  if (params.decision === 'approve' && task.riskTier === 'yellow') {
+    for (const decisionId of task.flaggedDecisions) {
+      await session.handleCardAction({
+        operator,
+        action: {
+          checked: true,
+          value: {
+            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
+            decisionId,
+          },
+        },
+      });
+    }
+  }
+  const action =
+    params.decision === 'approve'
+      ? APPROVAL_CARD_ACTIONS.APPROVE
+      : params.decision === 'reject'
+        ? APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON
+        : APPROVAL_CARD_ACTIONS.REQUEST_CHANGES;
+  const res = await session.handleCardAction({
+    operator,
+    action: {
+      value: { action },
+      ...(params.remark ? { form_value: { remark: params.remark } } : {}),
+    },
+  });
+  if (res.toast?.type === 'error') {
+    throw new Error(`DM approval card rejected action "${action}": ${res.toast.content}`);
+  }
 }
 
 export async function writeChangeFilesInWorktree(params: {

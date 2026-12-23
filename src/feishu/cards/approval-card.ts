@@ -50,7 +50,7 @@ export interface GateApprovalResolution {
   remark?: string;
   checkedDecisionIds?: string[];
   isRedOverride?: boolean;
-  source: "dm_card" | "bitable";
+  source: "dm_card";
   resolvedAt: string;
 }
 
@@ -141,7 +141,7 @@ export function buildMaintainerApprovalCard(
     content: leadLines.join("\n"),
   });
 
-  // Locked state once any Maintainer handles the gate (from DM card or Changes Flow Table).
+  // Locked state once any Maintainer handles the gate from their DM card.
   if (params.resolution) {
     const safeHandlerName = escapeCardMarkdownText(params.resolution.handledByName);
     const lockLine = `**Handled by ${safeHandlerName}: ${params.resolution.decision}**`;
@@ -580,8 +580,7 @@ function readStringField(
  * - Strict verified `Maintainer` operator ID validation on every callback
  * - `🟡` anti-rubber-stamp gate lock until EVERY flagged `checker` item is ticked
  * - `🔴` primary rejection + two-step override confirmation with mandatory non-empty override reason
- * - Atomic sibling `Maintainer` DM card lock (`"Handled by <Name>: <Approved|Rejected>"`)
- *   and bidirectional `Changes Flow Table` external lock support.
+ * - Atomic sibling `Maintainer` DM card lock (`"Handled by <Name>: <Approved|Rejected>"`).
  */
 export class ApprovalCardsController {
   private readonly client: FeishuSdkClient;
@@ -945,49 +944,55 @@ export class ApprovalCardsController {
   }
 
   /**
-   * Lock this gate session and update all sibling Maintainer DM cards in-place when
-   * a verified Maintainer approves or rejects from `Changes Flow Table` (Bitable).
+   * Dispatch or re-send this approval session's DM card to one verified `Maintainer`
+   * (for example when triggered from the Project Changes Dashboard Card's `[ Send Approval Card ]`).
    */
-  async resolveFromBitable(params: {
-    maintainerId: string;
-    maintainerName: string;
-    decision: "Approved" | "Rejected";
-    remark?: string;
-  }): Promise<GateApprovalResolution> {
-    if (this.resolution) {
-      return this.resolution;
+  async dispatchToMaintainer(maintainer: MaintainerRecipient): Promise<DispatchedDmCardRecord> {
+    const cleanId = maintainer.openId.trim();
+    if (!cleanId) {
+      throw new Error("Cannot dispatch approval card: empty maintainer open_id");
     }
-
-    const maintainers = await this.options.getMaintainers();
-    const isMaintainer = maintainers.some((m) => m.openId.trim() === params.maintainerId.trim());
-    if (!isMaintainer) {
-      throw new Error(
-        `Unauthorized Bitable gate action: "${params.maintainerId}" is not a Project Maintainer`,
-      );
-    }
-
-    if (
-      params.decision === "Approved" &&
-      (this.options.riskTier === "yellow" || this.options.riskTier === "red") &&
-      !params.remark?.trim()
-    ) {
-      throw new Error(
-        `Anti-rubber-stamp guard: Bitable approval of a ${this.options.riskTier} gate requires a non-empty confirmation remark`,
-      );
-    }
-
-    await this.commitResolution({
-      decision: params.decision,
-      handledById: params.maintainerId.trim(),
-      handledByName: params.maintainerName.trim() || params.maintainerId.trim(),
-      ...(params.remark?.trim() ? { remark: params.remark.trim() } : {}),
-      ...(this.options.riskTier === "red" && params.decision === "Approved"
-        ? { isRedOverride: true }
-        : {}),
-      source: "bitable",
+    const card = this.buildCardForMaintainer(cleanId);
+    const createRes = await this.client.cardkit.v1.card.create({
+      data: {
+        type: "card_json",
+        data: JSON.stringify(card),
+      },
     });
-
-    return this.resolution!;
+    if (createRes.code !== undefined && createRes.code !== 0) {
+      throw new Error(
+        `Failed to create Maintainer DM approval card: ${createRes.msg ?? String(createRes.code)}`,
+      );
+    }
+    const cardId = createRes.data?.card_id?.trim();
+    if (!cardId) {
+      throw new Error("CardKit create response missing card_id for Maintainer DM approval card");
+    }
+    const sendRes = await this.client.im.message.create({
+      params: { receive_id_type: "open_id" },
+      data: {
+        receive_id: cleanId,
+        msg_type: "interactive",
+        content: JSON.stringify({
+          type: "card",
+          data: { card_id: cardId },
+        }),
+      },
+    });
+    if (sendRes.code !== undefined && sendRes.code !== 0) {
+      throw new Error(
+        `Failed to send Maintainer DM approval card to "${cleanId}": ${sendRes.msg ?? String(sendRes.code)}`,
+      );
+    }
+    const record: DispatchedDmCardRecord = {
+      maintainerId: cleanId,
+      maintainerName: maintainer.name?.trim() || cleanId,
+      cardId,
+      messageId: sendRes.data?.message_id ?? "",
+      sequence: 1,
+    };
+    this.dmRecords.set(cleanId, record);
+    return record;
   }
 
   private getOrCreateCheckedSet(maintainerId: string): Set<string> {
@@ -1050,7 +1055,7 @@ export class ApprovalCardsController {
     remark?: string;
     checkedDecisionIds?: string[];
     isRedOverride?: boolean;
-    source: "dm_card" | "bitable";
+    source: "dm_card";
   }): Promise<CardKitV2Card> {
     this.resolution = {
       gate: this.options.gate,

@@ -55,7 +55,7 @@ function enforceYellowChecklistComplete(task: ExecutionTaskState, remark?: strin
   if (flagged.length === 0) {
     return;
   }
-  // If Bitable confirmation remark was explicitly provided, or no partial checkedDecisions array is violated:
+  // Allow explicit confirmation remark if supplied alongside checkedDecisions, otherwise require all flagged decisions checked.
   if (typeof remark === 'string' && remark.trim().length > 0) {
     return;
   }

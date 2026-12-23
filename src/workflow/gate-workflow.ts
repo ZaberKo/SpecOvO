@@ -41,13 +41,6 @@ import {
   type PairedMergeResult,
   type SpecFirstMerger,
 } from '../execution/index.js';
-import type {
-  ApprovalDecisionCallbackPayload,
-  BitableSyncCallbacks,
-  PairedRevertRequest,
-  PairedRevertResult,
-  TaskLifecycleCallbackPayload,
-} from '../feishu/bitable/index.js';
 import {
   APPROVAL_CARD_ACTIONS,
   ApprovalCardsController,
@@ -96,11 +89,13 @@ import { OrchestratorSpecRevisionAuthor } from './revision-author.js';
 import { replyInThread } from './thread-messaging.js';
 import {
   SILENT_WORKFLOW_LOGGER,
-  type GateBitableSyncPort,
   type GateDecisionEvent,
   type GateDecisionKind,
   type GateSubmissionResult,
   type GateWorkflowEngineOptions,
+  type PairedRevertRequest,
+  type PairedRevertResult,
+  type ProjectDashboardPort,
   type RevisionCommentInput,
   type SpecRevisionAuthor,
   type SpecRevisionReason,
@@ -185,10 +180,10 @@ function ensureRevisionDeltas(
 }
 
 /**
- * End-to-end Gate-1 / Gate-2 state machine (Task 5.1) wiring the `Orchestrator`,
+ * End-to-end Gate-1 / Gate-2 state machine wiring the `Orchestrator`,
  * independent pre-review auditor, single-page review Cloud Docs, multi-Maintainer DM
- * approval cards, `Changes Flow Table` decisions, batch inline-comment revisions,
- * post-Gate-1 `spec-apply` execution, and the `Spec`-first serialized merger.
+ * approval cards, pinned Project Changes Dashboard Card updates, batch inline-comment
+ * revisions, post-Gate-1 `spec-apply` execution, and the `Spec`-first serialized merger.
  *
  * Every gate decision is re-verified against `project.maintainers` in backend TypeScript
  * before any side effect. Heavy follow-up work (revisions, coding, merging) runs on a
@@ -205,7 +200,7 @@ export class GateWorkflowEngine {
   private readonly revisionAuthor: SpecRevisionAuthor;
   private readonly logger: WorkflowLogger;
   private readonly nowFn: () => Date;
-  private bitableSync?: GateBitableSyncPort;
+  private dashboard?: ProjectDashboardPort;
 
   private readonly mirrors = new Map<string, SpecCloudDocsMirror>();
   private readonly progressCards = new Map<string, ThreadProgressCardController>();
@@ -237,7 +232,7 @@ export class GateWorkflowEngine {
       options.revisionAuthor ?? new OrchestratorSpecRevisionAuthor(options.orchestrator);
     this.logger = options.logger ?? SILENT_WORKFLOW_LOGGER;
     this.nowFn = options.now ?? (() => new Date());
-    this.bitableSync = options.bitableSync;
+    this.dashboard = options.dashboard;
 
     this.orchestrator.setAsyncSubagentCompletionHandler((event) =>
       this.handleAsyncSubagentCompleted(event),
@@ -248,20 +243,8 @@ export class GateWorkflowEngine {
   // Wiring & accessors
   // ---------------------------------------------------------------------------
 
-  public attachBitableSync(port: GateBitableSyncPort | undefined): void {
-    this.bitableSync = port;
-  }
-
-  /**
-   * Callbacks to install on `BitableSyncEngine` so `Changes Flow Table` approvals,
-   * lifecycle actions, and one-click reverts route into this state machine.
-   */
-  public createBitableCallbacks(): BitableSyncCallbacks {
-    return {
-      onApprovalDecision: (payload) => this.handleBitableApprovalDecision(payload),
-      onTaskLifecycleAction: (payload) => this.handleBitableLifecycleAction(payload),
-      onPairedRevertRequested: (request) => this.revertMergedTask(request),
-    };
+  public attachDashboard(port: ProjectDashboardPort | undefined): void {
+    this.dashboard = port;
   }
 
   public getClient(projectId: string): FeishuSdkClient {
@@ -845,76 +828,106 @@ export class GateWorkflowEngine {
   }
 
   /**
-   * `BitableSyncEngine.onApprovalDecision` hook: the engine has already validated the
-   * row edit and persisted the decision; this locks sibling DM cards in-place and
-   * defers the gate transition (never awaiting engine work to avoid queue re-entry).
+   * Dispatches or re-sends the active anti-rubber-stamp Gate-1 or Gate-2 DM approval
+   * card directly to a verified `Maintainer` (invoked from Project Changes Dashboard Card).
    */
-  public async handleBitableApprovalDecision(
-    payload: ApprovalDecisionCallbackPayload,
-  ): Promise<void> {
-    const project = this.store.readProjectConfig(payload.projectId);
-    if (!this.isAuthorizedMaintainer(project, payload.operatorId)) {
-      this.logger.warn('Ignored Changes Flow Table decision from non-Maintainer', {
-        projectId: payload.projectId,
-        slug: payload.taskSlug,
-        operatorId: payload.operatorId,
-      });
-      return;
-    }
-    const gate: GateKind = payload.gate === 'gate1' ? 'gate_1' : 'gate_2';
-    const operatorName = await this.resolveName(payload.projectId, payload.operatorId);
-    const sessionId = this.activeSessionByGate.get(
-      this.gateKey(payload.projectId, payload.taskSlug, gate),
-    );
-    const session = sessionId ? this.approvalSessions.get(sessionId) : undefined;
-
-    if (session) {
-      if (session.controller.isLocked()) {
-        this.logger.info('Ignored duplicate Changes Flow Table decision for locked gate', {
-          projectId: payload.projectId,
-          slug: payload.taskSlug,
-        });
-        return;
-      }
-      session.pendingDecisionKind = payload.decision;
-      try {
-        await session.controller.resolveFromBitable({
-          maintainerId: payload.operatorId,
-          maintainerName: operatorName,
-          decision: payload.decision === 'approved' ? 'Approved' : 'Rejected',
-          ...(payload.remark.trim() ? { remark: payload.remark.trim() } : {}),
-        });
-      } catch (error) {
-        this.logger.warn('Failed to lock sibling DM cards from Changes Flow Table decision', {
-          error: errorMessage(error),
-        });
-      } finally {
-        session.pendingDecisionKind = undefined;
-      }
-      return;
+  public async sendApprovalCardToMaintainer(
+    projectId: string,
+    slug: string,
+    operatorId: string,
+  ): Promise<{ ok: true; gate: GateKind; round: number } | { ok: false; reason: string }> {
+    assertSafeIdentifier(projectId, 'projectId');
+    assertSafeIdentifier(slug, 'slug');
+    const project = this.store.readProjectConfig(projectId);
+    const cleanOperator = operatorId.trim();
+    if (!this.isAuthorizedMaintainer(project, cleanOperator)) {
+      return {
+        ok: false,
+        reason: 'Permission denied: Only verified Project Maintainers may request approval cards.',
+      };
     }
 
-    const task = this.store.readTaskState(payload.projectId, payload.taskSlug);
-    this.deferTaskJob(payload.projectId, payload.taskSlug, `${gate}-decision`, () =>
-      this.processGateDecision({
-        projectId: payload.projectId,
-        slug: payload.taskSlug,
+    const task = this.store.getTaskState(projectId, slug);
+    if (!task) {
+      return { ok: false, reason: `Task "${slug}" was not found.` };
+    }
+    if (task.stage !== 'plan_review' && task.stage !== 'outcome_review') {
+      return {
+        ok: false,
+        reason: `Task "${slug}" is in stage "${task.stage}" and is not awaiting Gate approval.`,
+      };
+    }
+
+    const gate: GateKind = task.stage === 'plan_review' ? 'gate_1' : 'gate_2';
+    const gateMapKey = this.gateKey(projectId, slug, gate);
+    let sessionId = this.activeSessionByGate.get(gateMapKey);
+    let session = sessionId ? this.approvalSessions.get(sessionId) : undefined;
+
+    if (!session || session.controller.isLocked()) {
+      const round = Math.max(1, task.revisionRound || 1);
+      const docToken =
+        (gate === 'gate_1' ? task.gate1DocToken : task.gate2DocToken) ?? task.reviewDocToken;
+      const webOrigin =
+        this.options.cloudDocsDomainOrigin ??
+        resolveFeishuWebOrigin(this.store.readFeishuConfig());
+      const reviewDocUrl = docToken ? `${webOrigin}/docx/${docToken}` : '';
+      const riskTier = task.riskTier ?? 'green';
+      const flagged =
+        riskTier === 'yellow'
+          ? task.flaggedDecisions.map((id) => ({ id, label: id }))
+          : [];
+      const newSessionId = `${project.id}--${slug}--${gate}--r${round}--${randomUUID().slice(0, 8)}`;
+      const controller = new ApprovalCardsController({
+        client: this.options.getClient(project.id),
+        approvalSessionId: newSessionId,
+        projectId: project.id,
+        taskSlug: slug,
         gate,
-        round: task.revisionRound,
-        decision: payload.decision,
-        operatorId: payload.operatorId,
-        operatorName,
-        ...(payload.remark.trim() ? { remark: payload.remark.trim() } : {}),
-        checkedDecisionIds: payload.checkedDecisions,
-        source: 'bitable',
-      }),
-    );
-  }
+        revisionRound: round,
+        riskTier,
+        verdictSummary: `Round ${round} ${gate === 'gate_1' ? 'Gate-1 Spec review' : 'Gate-2 outcome acceptance'} awaiting Maintainer sign-off.`,
+        reviewDocUrl,
+        l1DecisionHeadlines: task.flaggedDecisions.length > 0 ? [...task.flaggedDecisions] : [task.title ?? slug],
+        ...(flagged.length > 0 ? { flaggedDecisions: flagged } : {}),
+        ...(riskTier === 'red' ? { blockingFindings: ['Blocking issue recorded for this review round; inspect the Review Cloud Doc before overriding.'] } : {}),
+        getMaintainers: () => this.listMaintainerRecipients(project.id),
+        onGateResolved: (resolution) => this.onGateResolved(newSessionId, resolution),
+        nowIso: () => this.nowFn().toISOString(),
+      });
+      session = {
+        id: newSessionId,
+        projectId: project.id,
+        slug,
+        gate,
+        round,
+        controller,
+      };
+      this.approvalSessions.set(newSessionId, session);
+      this.activeSessionByGate.set(gateMapKey, newSessionId);
+    }
 
-  private async handleBitableLifecycleAction(payload: TaskLifecycleCallbackPayload): Promise<void> {
-    this.deferTaskJob(payload.projectId, payload.taskSlug, 'abandon', () =>
-      this.abandonTaskInternal(payload.projectId, payload.taskSlug, payload.operatorId),
-    );
+    const operatorName = await this.resolveName(projectId, cleanOperator);
+    const dispatched = await session.controller.dispatchToMaintainer({
+      openId: cleanOperator,
+      name: operatorName,
+    });
+    const recordKey = gateRecordKey(gate);
+    if (dispatched.messageId) {
+      this.store.updateTaskState(projectId, slug, (current) => ({
+        ...current,
+        approvalState: {
+          ...current.approvalState,
+          [recordKey]: {
+            ...(current.approvalState[recordKey] ?? { status: 'pending' }),
+            dmCardMessageIds: {
+              ...(current.approvalState[recordKey]?.dmCardMessageIds ?? {}),
+              [cleanOperator]: dispatched.messageId,
+            },
+          },
+        },
+      }));
+    }
+    return { ok: true, gate, round: session.round };
   }
 
   private async onGateResolved(sessionId: string, resolution: GateApprovalResolution): Promise<void> {
@@ -968,17 +981,8 @@ export class GateWorkflowEngine {
       return;
     }
 
-    if (event.source === 'dm_card') {
-      await this.persistDmDecision(event);
-      task = this.store.readTaskState(event.projectId, event.slug);
-    } else {
-      const recordKey = gateRecordKey(event.gate);
-      if (task.approvalState[recordKey]?.status !== event.decision) {
-        this.persistLocalGateRecord(event);
-        await this.syncTaskOutbound(event.projectId, event.slug);
-        task = this.store.readTaskState(event.projectId, event.slug);
-      }
-    }
+    await this.persistDmDecision(event);
+    task = this.store.readTaskState(event.projectId, event.slug);
 
     if (event.gate === 'gate_1') {
       if (event.decision === 'approved') {
@@ -1001,20 +1005,6 @@ export class GateWorkflowEngine {
   }
 
   private async persistDmDecision(event: GateDecisionEvent): Promise<void> {
-    const recordKey = gateRecordKey(event.gate);
-    if (this.bitableSync) {
-      await this.bitableSync.syncApprovalFromDmCard({
-        projectId: event.projectId,
-        taskSlug: event.slug,
-        gate: recordKey,
-        maintainerId: event.operatorId,
-        maintainerName: event.operatorName,
-        decision: event.decision,
-        ...(event.remark ? { remark: event.remark } : {}),
-        ...(event.checkedDecisionIds ? { checkedDecisions: [...event.checkedDecisionIds] } : {}),
-      });
-      return;
-    }
     this.persistLocalGateRecord(event);
     await this.syncTaskOutbound(event.projectId, event.slug);
   }
@@ -1206,13 +1196,6 @@ export class GateWorkflowEngine {
 
     this.store.updateProjectConfig(project.id, (current) => ({ ...current, initialized: true }));
     await this.finalizeMerged(project.id, task.slug, preSpecSha, result);
-    try {
-      await this.bitableSync?.syncProjectConfigOutbound?.(project.id);
-    } catch (error) {
-      this.logger.warn('Failed to push initialized project config to Feishu Base', {
-        error: errorMessage(error),
-      });
-    }
     await this.replyToThread(
       project.id,
       task.slug,
@@ -2487,8 +2470,18 @@ export class GateWorkflowEngine {
     return true;
   }
 
-  public async syncTaskToBitable(projectId: string, slug: string): Promise<void> {
-    await this.syncTaskOutbound(projectId, slug);
+  public async refreshProjectDashboard(projectId: string): Promise<void> {
+    if (!this.dashboard) {
+      return;
+    }
+    try {
+      await this.dashboard.refreshProjectDashboard(projectId);
+    } catch (error) {
+      this.logger.warn('Project Changes Dashboard refresh failed', {
+        projectId,
+        error: errorMessage(error),
+      });
+    }
   }
 
   private assertRequesterOrMaintainer(project: ProjectConfig, task: TaskState, operatorId: string): void {
@@ -2627,12 +2620,23 @@ export class GateWorkflowEngine {
   }
 
   /**
-   * `Maintainer`-only one-click paired `git revert` requested from `Changes Flow Table`.
+   * `Maintainer`-only 2-step confirmed paired `git revert` triggered from the
+   * Project Changes Dashboard Card.
    */
   public async revertMergedTask(request: PairedRevertRequest): Promise<PairedRevertResult> {
     const project = this.store.readProjectConfig(request.projectId);
     if (!isVerifiedMaintainer(project, request.operatorId)) {
       return { ok: false, reason: `Operator "${request.operatorId}" is not a verified Maintainer.` };
+    }
+    const task = this.store.getTaskState(request.projectId, request.taskSlug);
+    if (!task) {
+      return { ok: false, reason: `Task "${request.taskSlug}" was not found.` };
+    }
+    if (task.stage !== 'merged') {
+      return {
+        ok: false,
+        reason: `Task "${request.taskSlug}" is in stage "${task.stage}" and cannot be reverted.`,
+      };
     }
     try {
       const result = await this.merger.revertMergedTask({
@@ -2651,6 +2655,18 @@ export class GateWorkflowEngine {
           reason: `Paired revert aborted safely (${result.conflictRepo ?? 'unknown'} conflict): ${result.conflictDetails ?? 'subsequent commits conflict'}`,
         };
       }
+      this.store.updateTaskState(request.projectId, request.taskSlug, (current) => ({
+        ...current,
+        stage: 'reverted',
+        ...(result.specRevertCommitSha ? { revertSpecCommitSha: result.specRevertCommitSha } : {}),
+        ...(result.codeRevertCommitSha ? { revertCodeCommitSha: result.codeRevertCommitSha } : {}),
+        updatedAt: this.nowFn().toISOString(),
+      }));
+      await this.updateProgressCard(request.projectId, request.taskSlug, {
+        stage: 'reverted',
+        currentAction: undefined,
+      });
+      await this.syncTaskOutbound(request.projectId, request.taskSlug);
       return {
         ok: true,
         ...(result.specRevertCommitSha ? { revertSpecCommitSha: result.specRevertCommitSha } : {}),
@@ -2662,7 +2678,7 @@ export class GateWorkflowEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Progress card, thread replies & Bitable helpers
+  // Progress card, thread replies & Dashboard helpers
   // ---------------------------------------------------------------------------
 
   /**
@@ -2754,19 +2770,8 @@ export class GateWorkflowEngine {
     }
   }
 
-  private async syncTaskOutbound(projectId: string, slug: string): Promise<void> {
-    if (!this.bitableSync) {
-      return;
-    }
-    try {
-      await this.bitableSync.syncTaskOutbound(projectId, slug);
-    } catch (error) {
-      this.logger.warn('Changes Flow Table outbound sync failed', {
-        projectId,
-        slug,
-        error: errorMessage(error),
-      });
-    }
+  private async syncTaskOutbound(projectId: string, _slug: string): Promise<void> {
+    await this.refreshProjectDashboard(projectId);
   }
 
   private async markTaskBlocked(projectId: string, slug: string, summary: string): Promise<void> {

@@ -150,7 +150,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     expect(observedSystemPrompt).not.toContain('<name>spec-bootstrap</name>');
     expect(observedSystemPrompt).not.toContain('<name>spec-sync</name>');
     expect(observedSystemPrompt).toContain('NEVER post Feishu chat or thread messages via `lark-cli im`');
-    expect(observedSystemPrompt).toContain('NEVER mutate Project Control Base or Global Config Base');
+    expect(observedSystemPrompt).toContain('NEVER attempt to bypass SpecOvO\'s CardKit governance panels');
 
     expect(executedBash).toHaveLength(1);
     expect(executedBash[0]?.stage).toBe('read_only');
@@ -591,7 +591,7 @@ describe('Task 12.3: Single Generic Subagent, <available_skills> & Fresh Gate Re
     expect(postGate1Prompt).toContain('Zero-Emoji, Airy Brevity');
     expect(postGate1Prompt).not.toContain('❓');
     expect(postGate1Prompt).toContain('never run `herdr` directly inside `Orchestrator` `bash`');
-    expect(postGate1Prompt).toContain('never run `lark-cli docs +create`');
+    expect(postGate1Prompt).toContain('`lark-cli docs +create`');
     expect(postGate1Prompt).toContain('Effective Coder harness: `pi / openai-codex/gpt-5 / high (permission=auto)`');
     expect(postGate1Prompt).toContain('Effective Reviewer harness (fresh blank session): `codex (permission=auto)`');
 

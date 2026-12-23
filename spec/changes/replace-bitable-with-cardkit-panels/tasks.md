@@ -2,8 +2,8 @@
 
 ## Phase 1: Retire Bitable Subsystem & Simplify Schemas, Gateway, Daemon & Docs
 
-- [ ] 1.1 Remove obsolete Bitable token fields (`globalConfigBaseToken`, `globalConfigTableId`, `controlBaseToken`, `changesFlowTableId`, `projectConfigTableId`) from `src/storage/schemas.ts` (gracefully stripping legacy keys on load so upgraded `~/.specovo/` homes never break) and add optional `dashboardCardId` / `dashboardMessageId` fields to `ProjectBindingSchema` (`src/storage/`).
-- [ ] 1.2 Retire `src/feishu/bitable/` and `tests/feishu/bitable/` completely via `git rm`, remove `drive.file.bitable_record_changed_v1` dispatch and Bitable types/exports from `src/feishu/{types.ts,index.ts,gateway/gateway.ts}`, and simplify `src/workflow/` (`gate-workflow.ts`, `onboarding-workflow.ts`, `runtime.ts`) and `src/cli/` (`daemon.ts`, `workflow-bridge.ts`, `status.ts`, `doctor.ts`) by replacing `BitableSyncEngine` / `BitableProvisioner` / `GateBitableSyncPort` hooks with clean direct CardKit panel hooks.
+- [x] 1.1 Remove obsolete Bitable token fields (`globalConfigBaseToken`, `globalConfigTableId`, `controlBaseToken`, `changesFlowTableId`, `projectConfigTableId`) from `src/storage/schemas.ts` (gracefully stripping legacy keys on load so upgraded `~/.specovo/` homes never break) and add optional `dashboardCardId` / `dashboardMessageId` fields to `ProjectBindingSchema` (`src/storage/`).
+- [x] 1.2 Retire `src/feishu/bitable/` and `tests/feishu/bitable/` completely via `git rm`, remove `drive.file.bitable_record_changed_v1` dispatch and Bitable types/exports from `src/feishu/{types.ts,index.ts,gateway/gateway.ts}`, and simplify `src/workflow/` (`gate-workflow.ts`, `onboarding-workflow.ts`, `runtime.ts`) and `src/cli/` (`daemon.ts`, `workflow-bridge.ts`, `status.ts`, `doctor.ts`) by replacing `BitableSyncEngine` / `BitableProvisioner` / `GateBitableSyncPort` hooks with clean direct CardKit panel hooks.
 
 ## Phase 2: Build Polished Native CardKit 2.0 Config Cards & Project Changes Dashboard Card
 

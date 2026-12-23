@@ -52,7 +52,7 @@ export function formatStatusReport(report: StatusReport): string {
   if (daemon.runtime && daemon.state === 'running') {
     const connected = daemon.runtime.projects.filter((p) => p.gateway === 'connected').length;
     lines.push(
-      `  projects: ${connected}/${daemon.runtime.projects.length} bound, bitable sync: ${daemon.runtime.bitableSync}, recovered sessions: ${daemon.runtime.recoveredSessions.length}`,
+      `  projects: ${connected}/${daemon.runtime.projects.length} bound, recovered sessions: ${daemon.runtime.recoveredSessions.length}`,
     );
   }
 

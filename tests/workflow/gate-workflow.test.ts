@@ -6,7 +6,6 @@ import {
 } from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
 import { branchExists, getRefSha, runGit } from '../../src/execution/index.js';
-import { CHANGES_FLOW_FIELDS } from '../../src/feishu/bitable/index.js';
 import {
   APPROVAL_CARD_ACTIONS,
   PROGRESS_CARD_ACTIONS,
@@ -17,11 +16,12 @@ import { createSpecovoWorkflowRuntime } from '../../src/workflow/index.js';
 import {
   createSimulatedCliBashExecutor,
   createWorkflowTestSandbox,
+  resolveGateViaDmCard,
   writeChangeFilesInWorktree,
 } from './helpers.js';
 
 describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & Reconciliation', () => {
-  it('enforces Maintainer authorization, yellow anti-rubber-stamp checker lock, sibling DM card lock, Bitable Gate-2 approval, paired Spec-first merge, Merged archive card, and Bitable one-click revert', async () => {
+  it('enforces Maintainer authorization, yellow anti-rubber-stamp checker lock, sibling DM card lock, Gate-2 DM approval, paired Spec-first merge, Merged archive card, and Maintainer paired revert', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'export-svc',
       baseBranch: 'develop',
@@ -48,7 +48,6 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor,
@@ -59,15 +58,6 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
             ? 'Maintainer Bob'
             : 'Dev Member',
     });
-
-    const syncEngine = new sb.BitableSyncEngine({
-      store: sb.store,
-      api: sb.bitableApi,
-      provisioner: sb.provisioner,
-      callbacks: runtime.gate.createBitableCallbacks(),
-    });
-    runtime.gate.attachBitableSync(syncEngine);
-    await syncEngine.reconcileAll();
 
     try {
       const task = await runtime.gate.startTaskIntake({
@@ -228,69 +218,34 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       expect(atGate2.riskTier).toBe('yellow'); // Implicit 30s timeout surfaced as yellow!
       expect(atGate2.gate2DocToken).toBeTruthy();
 
-      // 4. Maintainer Bob approves Gate 2 via `Changes Flow Table` (Bitable):
-      // Empty remark on yellow gate MUST be rejected by anti-rubber-stamp guard first.
-      const binding = sb.provisioner.getProjectBinding('export-svc')!;
-      const rows = await sb.bitableApi.listRecords(
-        binding.appToken,
-        binding.changesFlowTableId,
-      );
-      const taskRow = rows.find(
-        (r) => r.fields[CHANGES_FLOW_FIELDS.changeSlug] === 'add-csv-export',
-      )!;
-
-      sb.bitableApi.simulateUserUiEdit({
-        appToken: binding.appToken,
-        tableId: binding.changesFlowTableId,
-        recordId: taskRow.recordId,
-        fields: {
-          [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-          [CHANGES_FLOW_FIELDS.approvalRemark]: '',
-        },
-      });
-      const blockedBitable = await syncEngine.handleInboundEvent({
-        action: 'record_edited',
-        appToken: binding.appToken,
-        tableId: binding.changesFlowTableId,
-        recordId: taskRow.recordId,
-        operatorId: 'ou_maint_b',
-        fields: {
-          [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-          [CHANGES_FLOW_FIELDS.approvalRemark]: '',
-        },
-      });
-      expect(blockedBitable.status).toBe('rejected_anti_rubber_stamp');
-
-      // Maintainer Bob enters explicit confirmation remark in Changes Flow Table -> unlocks Gate 2!
-      const validRemark = 'Confirmed 30s batch stream flush timeout is acceptable';
-      sb.bitableApi.simulateUserUiEdit({
-        appToken: binding.appToken,
-        tableId: binding.changesFlowTableId,
-        recordId: taskRow.recordId,
-        fields: {
-          [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-          [CHANGES_FLOW_FIELDS.approvalRemark]: validRemark,
-        },
-      });
-      const acceptedBitable = await syncEngine.handleInboundEvent({
-        action: 'record_edited',
-        appToken: binding.appToken,
-        tableId: binding.changesFlowTableId,
-        recordId: taskRow.recordId,
-        operatorId: 'ou_maint_b',
-        fields: {
-          [CHANGES_FLOW_FIELDS.approvalAction]: 'Approve',
-          [CHANGES_FLOW_FIELDS.approvalRemark]: validRemark,
-        },
-      });
-      expect(acceptedBitable.status).toBe('applied');
-
-      // Both Alice and Bob's Gate-2 DM cards lock in-place from the Bitable decision!
+      // 4. Maintainer Bob approves Gate 2 via DM approval card:
+      // Direct approve without checking yellow flagged decision MUST be blocked first.
       const gate2Controller = runtime.gate.getActiveApprovalSession(
         'export-svc',
         'add-csv-export',
         'gate_2',
       )!;
+      const blockedApprove = await gate2Controller.handleCardAction({
+        operator: { open_id: 'ou_maint_b', name: 'Maintainer Bob' },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+      });
+      expect(blockedApprove.toast?.type).toBe('warning');
+      expect(gate2Controller.isLocked()).toBe(false);
+
+      // Maintainer Bob checks all flagged yellow decisions and approves Gate 2!
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'export-svc',
+        slug: 'add-csv-export',
+        gate: 'gate_2',
+        maintainerId: 'ou_maint_b',
+        maintainerName: 'Maintainer Bob',
+        decision: 'approve',
+        remark: 'Confirmed 30s batch stream flush timeout is acceptable',
+      });
+
+      // Both Alice and Bob's Gate-2 DM cards lock in-place from the decision!
       expect(gate2Controller.isLocked()).toBe(true);
       const aliceGate2Card = sb.feishu.cards.get(
         gate2Controller.getDispatchedCards().get('ou_maint_a')!.cardId,
@@ -333,32 +288,29 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       expect(progressCardJson).not.toContain('Revert');
       expect(progressCardJson).not.toContain('"tag":"button"');
 
-      // 6. Maintainer triggers one-click paired `git revert` from `Changes Flow Table`!
-      sb.bitableApi.simulateUserUiEdit({
-        appToken: binding.appToken,
-        tableId: binding.changesFlowTableId,
-        recordId: taskRow.recordId,
-        fields: {
-          [CHANGES_FLOW_FIELDS.oneClickRevert]: 'Revert',
-        },
+      // 6. Maintainer triggers paired `git revert` (non-Maintainer rejected, Maintainer succeeds)!
+      const unauthRevert = await runtime.gate.revertMergedTask({
+        projectId: 'export-svc',
+        taskSlug: 'add-csv-export',
+        operatorId: 'ou_member_1',
+        specCommitSha: mergedTask.specCommitSha!,
+        codeCommitSha: mergedTask.codeCommitSha!,
       });
-      const revertRes = await syncEngine.handleInboundEvent({
-        action: 'record_edited',
-        appToken: binding.appToken,
-        tableId: binding.changesFlowTableId,
-        recordId: taskRow.recordId,
+      expect(unauthRevert.ok).toBe(false);
+
+      const revertRes = await runtime.gate.revertMergedTask({
+        projectId: 'export-svc',
+        taskSlug: 'add-csv-export',
         operatorId: 'ou_maint_a',
-        fields: {
-          [CHANGES_FLOW_FIELDS.oneClickRevert]: 'Revert',
-        },
+        specCommitSha: mergedTask.specCommitSha!,
+        codeCommitSha: mergedTask.codeCommitSha!,
       });
-      expect(revertRes.status).toBe('applied');
+      expect(revertRes.ok).toBe(true);
       const revertedTask = sb.store.readTaskState('export-svc', 'add-csv-export');
       expect(revertedTask.stage).toBe('reverted');
       expect(revertedTask.revertSpecCommitSha).toBeTruthy();
       expect(revertedTask.revertCodeCommitSha).toBeTruthy();
     } finally {
-      await syncEngine.stop();
       await runtime.dispose();
     }
   });
@@ -375,7 +327,6 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: createSimulatedCliBashExecutor().bashExecutor,
@@ -660,7 +611,6 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor,
@@ -831,15 +781,15 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
         fauxAssistantMessage('Switched order pagination delta spec to opaque cursors for incremental Gate-2 rework.'),
       ]);
 
-      const gate2R2Controller = runtime.gate.getActiveApprovalSession(
-        'export-svc',
-        'page-orders',
-        'gate_2',
-      )!;
-      await gate2R2Controller.resolveFromBitable({
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'export-svc',
+        slug: 'page-orders',
+        gate: 'gate_2',
         maintainerId: 'ou_maint_a',
         maintainerName: 'Maintainer Alice',
-        decision: 'Rejected',
+        decision: 'request_changes',
         remark: '把订单分页从 1-based 页码改成不透明游标 cursor 分页。',
       });
       await runtime.gate.whenIdle();
@@ -950,7 +900,6 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor,
@@ -1064,24 +1013,30 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
       expect(sb.store.readTaskState('export-svc', 'task-b-quoting').stage).toBe('outcome_review');
 
       // Task A merges at Gate 2 first, advancing `develop` on both Spec Repo and Target Code Repo.
-      await runtime.gate
-        .getActiveApprovalSession('export-svc', 'task-a-bom', 'gate_2')!
-        .resolveFromBitable({
-          maintainerId: 'ou_maint_a',
-          maintainerName: 'Maintainer Alice',
-          decision: 'Approved',
-        });
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'export-svc',
+        slug: 'task-a-bom',
+        gate: 'gate_2',
+        maintainerId: 'ou_maint_a',
+        maintainerName: 'Maintainer Alice',
+        decision: 'approve',
+      });
       await runtime.gate.whenIdle();
       expect(sb.store.readTaskState('export-svc', 'task-a-bom').stage).toBe('merged');
 
       // Task B merges at Gate 2 second -> triggers Spec-first sync + Coder & fresh Reviewer reconciliation!
-      await runtime.gate
-        .getActiveApprovalSession('export-svc', 'task-b-quoting', 'gate_2')!
-        .resolveFromBitable({
-          maintainerId: 'ou_maint_a',
-          maintainerName: 'Maintainer Alice',
-          decision: 'Approved',
-        });
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'export-svc',
+        slug: 'task-b-quoting',
+        gate: 'gate_2',
+        maintainerId: 'ou_maint_a',
+        maintainerName: 'Maintainer Alice',
+        decision: 'approve',
+      });
       await runtime.gate.whenIdle();
 
       expect(reconciliationCoderInvoked).toBe(true);
@@ -1117,7 +1072,6 @@ describe('Task 5.1: End-to-End Gate-1 & Gate-2 State Machine, Batch Revisions & 
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: createSimulatedCliBashExecutor().bashExecutor,

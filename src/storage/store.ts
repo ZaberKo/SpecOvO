@@ -495,6 +495,39 @@ export interface InitializeStoreOptions {
   readonly initialFeishuConfig?: FeishuConfig;
 }
 
+const LEGACY_FEISHU_BITABLE_KEYS = [
+  'globalConfigBaseToken',
+  'globalConfigTableId',
+] as const;
+
+const LEGACY_PROJECT_BITABLE_KEYS = [
+  'controlBaseToken',
+  'changesFlowTableId',
+  'projectConfigTableId',
+] as const;
+
+const LEGACY_TASK_BITABLE_KEYS = ['bitableRecordId'] as const;
+
+function stripLegacyKeys(
+  value: unknown,
+  legacyKeys: readonly string[],
+): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+  const source = value as Record<string, unknown>;
+  let stripped: Record<string, unknown> | undefined;
+  for (const key of legacyKeys) {
+    if (Object.prototype.hasOwnProperty.call(source, key)) {
+      if (!stripped) {
+        stripped = { ...source };
+      }
+      delete stripped[key];
+    }
+  }
+  return stripped ?? source;
+}
+
 export class SpecovoStore {
   public readonly homeDir: string;
   public readonly specovoHome: string;
@@ -645,7 +678,10 @@ export class SpecovoStore {
 
   public readFeishuConfig(): FeishuConfig {
     const raw = fs.readFileSync(this.paths.feishuConfigPath, 'utf8');
-    const parsed = parseJsonc(raw, this.paths.feishuConfigPath);
+    const parsed = stripLegacyKeys(
+      parseJsonc(raw, this.paths.feishuConfigPath),
+      LEGACY_FEISHU_BITABLE_KEYS,
+    );
     assertNoEmbeddedSecrets(parsed);
     return validateWithSchema(
       FeishuConfigSchema,
@@ -659,11 +695,12 @@ export class SpecovoStore {
     config: FeishuConfig,
     options: WriteJsoncOptions = {},
   ): FeishuConfig {
-    assertNoEmbeddedSecrets(config);
+    const cleaned = stripLegacyKeys(config, LEGACY_FEISHU_BITABLE_KEYS) as FeishuConfig;
+    assertNoEmbeddedSecrets(cleaned);
     const payload: FeishuConfig = {
-      ...config,
-      $schema: config.$schema ?? FEISHU_CONFIG_SCHEMA_REF,
-      appSecretEnvVar: config.appSecretEnvVar ?? DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
+      ...cleaned,
+      $schema: cleaned.$schema ?? FEISHU_CONFIG_SCHEMA_REF,
+      appSecretEnvVar: cleaned.appSecretEnvVar ?? DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
     };
     const validated = validateWithSchema(
       FeishuConfigSchema,
@@ -804,7 +841,10 @@ export class SpecovoStore {
   public readProjectConfig(projectId: string): ProjectConfig {
     const filePath = this.paths.projectConfigPath(projectId);
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = parseJsonc(raw, filePath);
+    const parsed = stripLegacyKeys(
+      parseJsonc(raw, filePath),
+      LEGACY_PROJECT_BITABLE_KEYS,
+    );
     assertNoEmbeddedSecrets(parsed);
     const validated = validateWithSchema(
       ProjectConfigSchema,
@@ -884,10 +924,14 @@ export class SpecovoStore {
       options = (projectOrOptions as WriteJsoncOptions | undefined) ?? {};
     }
 
-    assertNoEmbeddedSecrets(project);
+    const cleanedProject = stripLegacyKeys(
+      project,
+      LEGACY_PROJECT_BITABLE_KEYS,
+    ) as ProjectConfig;
+    assertNoEmbeddedSecrets(cleanedProject);
     const payload: ProjectConfig = {
-      ...project,
-      $schema: project.$schema ?? PROJECT_CONFIG_SCHEMA_REF,
+      ...cleanedProject,
+      $schema: cleanedProject.$schema ?? PROJECT_CONFIG_SCHEMA_REF,
     };
     const filePath = this.paths.projectConfigPath(payload.id);
     const validated = validateWithSchema(
@@ -971,7 +1015,10 @@ export class SpecovoStore {
   public readTaskState(projectId: string, slug: string): TaskState {
     const filePath = this.paths.taskStatePath(projectId, slug);
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = parseJsonc(raw, filePath);
+    const parsed = stripLegacyKeys(
+      parseJsonc(raw, filePath),
+      LEGACY_TASK_BITABLE_KEYS,
+    );
     assertNoEmbeddedSecrets(parsed);
     const validated = validateWithSchema(
       TaskStateSchema,
@@ -1058,20 +1105,24 @@ export class SpecovoStore {
       options = (optionsOrSlug as WriteJsoncOptions | undefined) ?? {};
     }
 
-    assertNoEmbeddedSecrets(task);
+    const cleanedTaskInput = stripLegacyKeys(
+      task,
+      LEGACY_TASK_BITABLE_KEYS,
+    ) as TaskState;
+    assertNoEmbeddedSecrets(cleanedTaskInput);
     const cleanedCoder = pruneEmptyRecord(
-      task.coder as Record<string, unknown> | undefined,
+      cleanedTaskInput.coder as Record<string, unknown> | undefined,
     ) as DevelopmentRoleConfig | undefined;
     const cleanedReviewer = pruneEmptyRecord(
-      task.reviewer as Record<string, unknown> | undefined,
+      cleanedTaskInput.reviewer as Record<string, unknown> | undefined,
     ) as DevelopmentRoleConfig | undefined;
 
-    const { coder: _oldCoder, reviewer: _oldReviewer, ...restTask } = task;
+    const { coder: _oldCoder, reviewer: _oldReviewer, ...restTask } = cleanedTaskInput;
     const payload: TaskState = {
       ...restTask,
       ...(cleanedCoder ? { coder: cleanedCoder } : {}),
       ...(cleanedReviewer ? { reviewer: cleanedReviewer } : {}),
-      $schema: task.$schema ?? TASK_STATE_SCHEMA_REF,
+      $schema: cleanedTaskInput.$schema ?? TASK_STATE_SCHEMA_REF,
     };
     const filePath = this.paths.taskStatePath(payload.projectId, payload.slug);
     const validated = validateWithSchema(

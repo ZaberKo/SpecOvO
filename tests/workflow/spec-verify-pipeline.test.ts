@@ -158,7 +158,6 @@ describe('Task 8.3: spec-verify Surviving Proof Artifacts, Blast-Radius Proofs &
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: async (req) => {

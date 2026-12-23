@@ -18,6 +18,7 @@ import {
 import {
   createSimulatedCliBashExecutor,
   createWorkflowTestSandbox,
+  resolveGateViaDmCard,
 } from './helpers.js';
 
 describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workflow', () => {
@@ -34,7 +35,6 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: createSimulatedCliBashExecutor().bashExecutor,
@@ -60,10 +60,9 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       expect(sb.feishu.threadReplies[0]?.replyToMessageId).toBe('om_member_try_1');
       expect(sb.feishu.threadReplies[0]?.text).toContain('Project Maintainer');
 
-      // Zero Spec Repo, zero Project Control Base, zero Cloud Docs folders, zero TaskState, zero durable dir
+      // Zero Spec Repo, zero Cloud Docs folders, zero TaskState, zero durable dir
       const specRepoPath = sb.store.paths.specRepoDir('greenfield-app');
       expect(await isGitRepository(specRepoPath)).toBe(false);
-      expect(sb.provisioner.getProjectBinding('greenfield-app')).toBeNull();
       expect(sb.feishu.folders.size).toBe(0);
       expect(sb.store.listTaskSlugs('greenfield-app')).toEqual([]);
       await expect(fs.access(sb.store.paths.durableDir('greenfield-app'))).rejects.toThrow();
@@ -100,7 +99,6 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: createSimulatedCliBashExecutor().bashExecutor,
@@ -126,16 +124,10 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       expect(turn1.provisionedWorkspace).toBe(true);
       expect(turn1.interviewQuestionCount).toBe(1);
 
-      // Verify Spec Repo, 2-sheet Project Control Base, Cloud Docs folders, and persisted tokens
+      // Verify Spec Repo, Cloud Docs folders, and persisted tokens (zero Bitable provisioning)
       const projectAfterProvision = sb.store.readProjectConfig('greenfield-app');
       expect(projectAfterProvision.initialized).toBe(false);
-      expect(projectAfterProvision.controlBaseToken).toBeTruthy();
-      expect(projectAfterProvision.changesFlowTableId).toBeTruthy();
-      expect(projectAfterProvision.projectConfigTableId).toBeTruthy();
       expect(projectAfterProvision.cloudDocsRootToken).toBeTruthy();
-
-      const tables = await sb.bitableApi.listTables(projectAfterProvision.controlBaseToken!);
-      expect(tables).toHaveLength(2);
 
       const mirrorSnap = runtime.gate.getMirror('greenfield-app').getSnapshot();
       expect(mirrorSnap.rootFolderToken).toBe(projectAfterProvision.cloudDocsRootToken);
@@ -339,7 +331,6 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
-      provisioner: sb.provisioner,
       models: sb.models,
       auditorModel: sb.auditorModel,
       bashExecutor: createSimulatedCliBashExecutor().bashExecutor,
@@ -488,15 +479,18 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       expect(afterRev.revisionRound).toBe(2);
       expect(sb.feishu.solvedCommentIds.some((s) => s.commentId === 'cmt_legacy_1')).toBe(true);
 
-      // Approve Round 2 via Bitable confirmation remark -> merges baseline Spec & flips `initialized: true`!
-      await runtime.gate
-        .getActiveApprovalSession('legacy-billing', INITIALIZATION_TASK_SLUG, 'gate_1')!
-        .resolveFromBitable({
-          maintainerId: 'ou_maint_arch',
-          maintainerName: 'Chief Architect',
-          decision: 'Approved',
-          remark: 'Approved baseline OVERVIEW, CONSTITUTION, and non-negative invoice spec.',
-        });
+      // Approve Round 2 via Maintainer DM approval card -> merges baseline Spec & flips `initialized: true`!
+      await resolveGateViaDmCard({
+        gateEngine: runtime.gate,
+        store: sb.store,
+        projectId: 'legacy-billing',
+        slug: INITIALIZATION_TASK_SLUG,
+        gate: 'gate_1',
+        maintainerId: 'ou_maint_arch',
+        maintainerName: 'Chief Architect',
+        decision: 'approve',
+        remark: 'Approved baseline OVERVIEW, CONSTITUTION, and non-negative invoice spec.',
+      });
       await runtime.gate.whenIdle();
 
       expect(sb.store.readProjectConfig('legacy-billing').initialized).toBe(true);

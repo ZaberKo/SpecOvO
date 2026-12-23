@@ -34,9 +34,9 @@ When Maintainer Gate-1 approval (or a rework dispatch from `spec-verify` / Gate-
 When running as the background generic `Subagent` spawned by `Orchestrator`:
 
 - **Non-Coding Supervisor**: You have ONLY `read`, `bwrap`-sandboxed `bash`, `ask_bot`, and `report_progress` (zero `write`/`edit` tools). NEVER directly edit, patch, or commit application source files or `Spec` files yourself — delegate all coding to `Coder` inside `Herdr`.
-- **`lark-cli` Single-Voice & Control Base Guardrails**:
+- **`lark-cli` Single-Voice & Governance Guardrails**:
   - **NEVER** post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the single human-facing speaker).
-  - **NEVER** mutate Project Control Base or Global Config Base approval/configuration columns via `lark-cli base`.
+  - **NEVER** attempt to bypass SpecOvO's CardKit governance panels or mutate persistent config/state files.
 - **`Bot`-Only Spec Lock**: Only `Orchestrator` may modify `changes/<change-slug>/{proposal.md, specs/**}`. `Coder` may update **only** `- [ ]` -> `- [x]` checkboxes in `changes/<change-slug>/tasks.md` (and during post-sync merge reconciliation, the entire `Spec worktree` is read-only).
 
 ## 3. Supervising Interactive `Coder` via Native `herdr` CLI (`bash`)

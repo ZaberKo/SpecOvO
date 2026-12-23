@@ -155,10 +155,9 @@ export interface ProjectAgentConfig {
   readonly initialized: boolean;
   readonly maintainers: readonly string[];
   readonly members?: readonly string[];
-  readonly controlBaseToken?: string;
-  readonly changesFlowTableId?: string;
-  readonly projectConfigTableId?: string;
   readonly cloudDocsRootToken?: string;
+  readonly dashboardCardId?: string;
+  readonly dashboardMessageId?: string;
 }
 
 export interface TaskAgentState {
@@ -263,7 +262,6 @@ export type SandboxedBashExecutor = (
 export interface ProvisionedProjectWorkspace {
   readonly specRepoPath: string;
   readonly specWorktreePath?: string;
-  readonly controlBaseToken?: string;
   readonly cloudDocsRootToken?: string;
 }
 
