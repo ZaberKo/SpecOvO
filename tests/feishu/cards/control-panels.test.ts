@@ -198,6 +198,29 @@ function createPanelMockClient() {
   return { client, createdCards, updatedCards, sentMessages, repliedMessages, pinnedMessageIds };
 }
 
+function extractRenderedFormDefaults(card: CardKitV2Card): Record<string, string> {
+  const defaults: Record<string, string> = {};
+  function walk(elements: readonly CardKitV2Element[]): void {
+    for (const el of elements) {
+      if (el.tag === "select_static" && el.name) {
+        defaults[el.name] = el.initial_option ?? "";
+      } else if (el.tag === "input" && el.name) {
+        defaults[el.name] = el.default_value ?? "";
+      } else if (el.tag === "form") {
+        walk((el as CardKitV2Form).elements);
+      } else if (el.tag === "column_set") {
+        for (const col of el.columns) {
+          walk(col.elements);
+        }
+      } else if (el.tag === "collapsible_panel") {
+        walk(el.elements);
+      }
+    }
+  }
+  walk(card.body.elements);
+  return defaults;
+}
+
 function findElementById(
   elements: readonly CardKitV2Element[],
   id: string,
@@ -357,7 +380,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(orchModelSelect?.options.some((o) => o.value.includes("claude"))).toBe(true);
     expect(orchModelSelect?.options.some((o) => o.value === "deepseek-chat")).toBe(false);
 
-    // 3. Toggle `+ Advanced` reveals o_adv / s_adv while preserving draft provider
+    // 3. Toggle `+ Advanced` with stringified Feishu callback value (`"true"`) reveals o_adv / s_adv
+    //    while preserving draft provider
     const advRes = await controller.handleCardAction({
       operator: { open_id: "ou_global_admin" },
       action: {
@@ -366,15 +390,20 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
           orchProvider: "anthropic",
           subProvider: "deepseek",
-          showAdvanced: true,
+          showAdvanced: "true" as unknown as boolean,
         },
       },
     });
     expect(findElementById(advRes.card!.data.body.elements, "o_adv")?.tag).toBe("input");
 
-    // 4. Global Admin saves Orchestrator (Anthropic) + Coder (codex/gpt-5-codex) in ONE click;
-    //    Reviewer matches Coder so it stays cleanly inherited (omitted from config.jsonc)!
+    // 4. Global Admin edits ONLY Orchestrator (Anthropic) + Coder (codex/gpt-5-codex), leaving
+    //    Subagent & Reviewer untouched at their rendered pre-edit defaults (`deepseek` / `claude`),
+    //    and clicks ONE Save (also exercising stringified `showAdvanced: "true"`):
+    //    Untouched inherited roles MUST remain omitted (inheriting the newly saved Orchestrator / Coder)!
     const chosenAnthropicModel = orchModelSelect!.options[0]!.value;
+    const globalAdvDefaults = extractRenderedFormDefaults(advRes.card!.data);
+    expect(globalAdvDefaults.s_prov).toBe("deepseek");
+    expect(globalAdvDefaults.r_hrn).toBe("claude");
     const saveGlobalRes = await controller.handleCardAction({
       operator: { open_id: "ou_global_admin" },
       action: {
@@ -382,30 +411,20 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           scope: "global",
           action: CONFIG_CARD_ACTIONS.SAVE_ALL,
           orchProvider: "anthropic",
-          subProvider: "anthropic",
-          showAdvanced: true,
+          subProvider: "deepseek",
+          showAdvanced: "true" as unknown as boolean,
         },
         form_value: {
+          ...globalAdvDefaults,
           o_prov: "anthropic",
           o_mdl: chosenAnthropicModel,
-          o_cmdl: "",
           o_thk: "high",
           o_adv: '{"maxTurns":25}',
-          s_prov: "anthropic",
-          s_mdl: chosenAnthropicModel,
-          s_cmdl: "",
-          s_thk: "high",
-          s_adv: '{"maxTurns":25}',
           c_hrn: "codex",
           c_mdl: "gpt-5-codex",
           c_thk: "medium",
           c_perm: "auto",
           c_args: "--full-auto",
-          r_hrn: "codex",
-          r_mdl: "gpt-5-codex",
-          r_thk: "medium",
-          r_perm: "auto",
-          r_args: "--full-auto",
         },
       },
     });
@@ -494,8 +513,15 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(memberSaveProj.toast?.type).toBe("error");
     expect(store.readProjectOverrideConfig("demo-app")).toBeUndefined();
 
-    // 8. Project Maintainer edits ONLY Coder (leaving Orchestrator/Subagent/Reviewer unchanged) and clicks ONE Save:
-    //    Only `development.coder` is written to `projects/demo-app/config.jsonc` — untouched roles keep inheriting Global!
+    // 8. Project Maintainer opens Project Config Card, edits ONLY Coder (leaving Orchestrator,
+    //    Subagent, and Reviewer untouched at their rendered global defaults!) and clicks ONE Save:
+    //    Only `development.coder` is written to `projects/demo-app/config.jsonc` — untouched
+    //    `Reviewer` stays omitted so it inherits the project's new `Coder`!
+    const renderedProjectCard = controller.buildProjectConfigCard("demo-app", {
+      showAdvanced: true,
+    });
+    const projFormDefaults = extractRenderedFormDefaults(renderedProjectCard);
+    expect(projFormDefaults.r_hrn).toBe("codex");
     const saveProjAll = await controller.handleCardAction({
       operator: { open_id: "ou_maint_a" },
       action: {
@@ -505,27 +531,15 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           action: CONFIG_CARD_ACTIONS.SAVE_ALL,
           orchProvider: "anthropic",
           subProvider: "anthropic",
-          showAdvanced: true,
+          showAdvanced: "true" as unknown as boolean,
         },
         form_value: {
-          o_prov: "anthropic",
-          o_mdl: chosenAnthropicModel,
-          o_thk: "high",
-          o_adv: '{"maxTurns":25}',
-          s_prov: "anthropic",
-          s_mdl: chosenAnthropicModel,
-          s_thk: "high",
-          s_adv: '{"maxTurns":25}',
+          ...projFormDefaults,
           c_hrn: "pi",
           c_mdl: "openai-codex/gpt-5",
           c_thk: "high",
           c_perm: "auto",
           c_args: "--thinking high",
-          r_hrn: "pi",
-          r_mdl: "openai-codex/gpt-5",
-          r_thk: "high",
-          r_perm: "auto",
-          r_args: "--thinking high",
         },
       },
     });

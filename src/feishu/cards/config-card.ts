@@ -887,6 +887,22 @@ function readFormString(
   return typeof val === "string" ? val.trim() : "";
 }
 
+function parseOptionalBoolean(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true") {
+      return true;
+    }
+    if (normalized === "false") {
+      return false;
+    }
+  }
+  return undefined;
+}
+
 function parseAdvancedWorkflowInput(
   raw: string,
   roleLabel: string,
@@ -1214,8 +1230,7 @@ export class ConfigPanelController {
       };
     }
 
-    const showAdvanced =
-      typeof value.showAdvanced === "boolean" ? value.showAdvanced : undefined;
+    const showAdvanced = parseOptionalBoolean(value.showAdvanced);
     const prevOrchProvider =
       typeof value.orchProvider === "string" ? value.orchProvider.trim() : undefined;
     const prevSubProvider =
@@ -1405,6 +1420,13 @@ export class ConfigPanelController {
     renderCurrent: (view?: ConfigCardViewState) => CardKitV2Card,
   ): Promise<FeishuCardActionResponse> {
     const formValue = event.action?.form_value;
+    const effectiveShowAdvanced =
+      viewState.showAdvanced ||
+      (formValue !== undefined &&
+        ("o_adv" in formValue ||
+          "s_adv" in formValue ||
+          "c_args" in formValue ||
+          "r_args" in formValue));
 
     try {
       const globalConfig = this.store.readGlobalConfig();
@@ -1421,7 +1443,7 @@ export class ConfigPanelController {
         formValue,
         fallbackProvider: viewState.orchProvider || effectiveBefore.workflow.orchestrator.provider,
         existingEffective: effectiveBefore.workflow.orchestrator,
-        showAdvanced: viewState.showAdvanced,
+        showAdvanced: effectiveShowAdvanced,
       });
       if (!parsedOrch.ok) {
         return { toast: { type: "error", content: parsedOrch.reason } };
@@ -1433,7 +1455,7 @@ export class ConfigPanelController {
         formValue,
         fallbackProvider: viewState.subProvider || effectiveBefore.workflow.subagent.provider,
         existingEffective: effectiveBefore.workflow.subagent,
-        showAdvanced: viewState.showAdvanced,
+        showAdvanced: effectiveShowAdvanced,
       });
       if (!parsedSub.ok) {
         return { toast: { type: "error", content: parsedSub.reason } };
@@ -1444,7 +1466,7 @@ export class ConfigPanelController {
         roleLabel: "Coder",
         formValue,
         existingEffective: effectiveBefore.development.coder,
-        showAdvanced: viewState.showAdvanced,
+        showAdvanced: effectiveShowAdvanced,
       });
       if (!parsedCoder.ok) {
         return { toast: { type: "error", content: parsedCoder.reason } };
@@ -1455,7 +1477,7 @@ export class ConfigPanelController {
         roleLabel: "Reviewer",
         formValue,
         existingEffective: effectiveBefore.development.reviewer,
-        showAdvanced: viewState.showAdvanced,
+        showAdvanced: effectiveShowAdvanced,
       });
       if (!parsedReviewer.ok) {
         return { toast: { type: "error", content: parsedReviewer.reason } };
@@ -1477,19 +1499,40 @@ export class ConfigPanelController {
           args: nextCoder.args ?? [],
         };
 
-        const subSameAsOrch = canonicalWorkflowEquals(parsedSub.config, resolvedNextOrch);
-        const revSameAsCoder = canonicalDevelopmentEquals(parsedReviewer.config, resolvedNextCoder);
+        // Feishu submits every form control's rendered default_value / initial_option.
+        // If Subagent or Reviewer was previously inherited (absent from this layer) and its
+        // submitted fields still equal the pre-edit effective values, treat it as untouched
+        // so it continues inheriting from the newly saved Orchestrator / Coder instead of
+        // pinning a stale override.
+        const hadExplicitGlobalSub = hasAnyDefinedValue(
+          globalConfig.workflow?.subagent as Record<string, unknown> | undefined,
+        );
+        const subUntouchedInherited =
+          !hadExplicitGlobalSub &&
+          canonicalWorkflowEquals(parsedSub.config, effectiveBefore.workflow.subagent);
+        const omitSubagent =
+          subUntouchedInherited || canonicalWorkflowEquals(parsedSub.config, resolvedNextOrch);
+
+        const hadExplicitGlobalRev = hasAnyDefinedValue(
+          globalConfig.development?.reviewer as Record<string, unknown> | undefined,
+        );
+        const revUntouchedInherited =
+          !hadExplicitGlobalRev &&
+          canonicalDevelopmentEquals(parsedReviewer.config, effectiveBefore.development.reviewer);
+        const omitReviewer =
+          revUntouchedInherited ||
+          canonicalDevelopmentEquals(parsedReviewer.config, resolvedNextCoder);
 
         this.store.updateGlobalConfig((current) =>
           normalizeConfigOverrides({
             $schema: current.$schema,
             workflow: {
               orchestrator: nextOrch,
-              ...(subSameAsOrch ? {} : { subagent: parsedSub.config }),
+              ...(omitSubagent ? {} : { subagent: parsedSub.config }),
             },
             development: {
               coder: nextCoder,
-              ...(revSameAsCoder ? {} : { reviewer: parsedReviewer.config }),
+              ...(omitReviewer ? {} : { reviewer: parsedReviewer.config }),
             },
           }),
         );
@@ -1509,12 +1552,17 @@ export class ConfigPanelController {
             ? { workflow: { orchestrator: orchOverride } }
             : undefined,
         });
-        const subOverride = canonicalWorkflowEquals(
-          parsedSub.config,
-          baseAfterOrch.workflow.subagent,
-        )
-          ? undefined
-          : parsedSub.config;
+        const hadExplicitProjSub = hasAnyDefinedValue(
+          projectOverrideConfig?.workflow?.subagent as Record<string, unknown> | undefined,
+        );
+        const projSubUntouchedInherited =
+          !hadExplicitProjSub &&
+          canonicalWorkflowEquals(parsedSub.config, effectiveBefore.workflow.subagent);
+        const subOverride =
+          projSubUntouchedInherited ||
+          canonicalWorkflowEquals(parsedSub.config, baseAfterOrch.workflow.subagent)
+            ? undefined
+            : parsedSub.config;
 
         const coderOverride = canonicalDevelopmentEquals(
           parsedCoder.config,
@@ -1529,12 +1577,17 @@ export class ConfigPanelController {
             ? { development: { coder: coderOverride } }
             : undefined,
         });
-        const reviewerOverride = canonicalDevelopmentEquals(
-          parsedReviewer.config,
-          baseAfterCoder.development.reviewer,
-        )
-          ? undefined
-          : parsedReviewer.config;
+        const hadExplicitProjRev = hasAnyDefinedValue(
+          projectOverrideConfig?.development?.reviewer as Record<string, unknown> | undefined,
+        );
+        const projRevUntouchedInherited =
+          !hadExplicitProjRev &&
+          canonicalDevelopmentEquals(parsedReviewer.config, effectiveBefore.development.reviewer);
+        const reviewerOverride =
+          projRevUntouchedInherited ||
+          canonicalDevelopmentEquals(parsedReviewer.config, baseAfterCoder.development.reviewer)
+            ? undefined
+            : parsedReviewer.config;
 
         this.store.writeProjectOverrideConfig(
           projectId!,
@@ -1571,7 +1624,7 @@ export class ConfigPanelController {
         },
         card: {
           type: "raw",
-          data: renderCurrent({ showAdvanced: viewState.showAdvanced }),
+          data: renderCurrent({ showAdvanced: effectiveShowAdvanced }),
         },
       };
     } catch (error) {
