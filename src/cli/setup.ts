@@ -1105,7 +1105,7 @@ export function formatSetupReport(report: SetupReport): string {
     `Ensure your coding harness (\`${report.coderHarness}\`) is signed in on this host.`,
   );
   nextSteps.push(
-    'Run `pnpm specovo doctor`, then `pnpm specovo start` (in a Feishu/Lark group run `@<bot-name> bind my-app` or `@<bot-name> bind <git-url>`, or locally run `pnpm specovo init --repo /path/to/repo`).',
+    'Run `pnpm specovo doctor`, then `pnpm specovo start` (chat naturally with the bot in DM or mention `@<bot-name>` in a Feishu/Lark group with a project name or Git URL, or locally run `pnpm specovo init --repo /path/to/repo`).',
   );
 
   const lines: string[] = [

@@ -26,7 +26,7 @@ import {
   type CapabilityOverlapNotice,
   type CodeWorktreeProvisionResult,
   type ExecutionProjectConfig,
-  type ExecutionTaskState,
+  type ExecutionChangeState,
   type SpecWorktreeProvisionResult,
   WorktreeError,
 } from './types.js';
@@ -575,7 +575,7 @@ export class DualWorktreeManager {
    */
   public async provisionCodeWorktree(options: {
     project: ExecutionProjectConfig;
-    task: ExecutionTaskState;
+    task: ExecutionChangeState;
     maintainerId?: string;
   }): Promise<CodeWorktreeProvisionResult> {
     const { project, task, maintainerId } = options;

@@ -24,7 +24,7 @@
     "postinstall": "node ./scripts/postinstall.mjs",
     "specovo": "node ./dist/cli/bin.js",
     "setup": "node ./dist/cli/bin.js setup",
-    "build": "tsc -p tsconfig.build.json && chmod 755 dist/cli/bin.js",
+    "build": "tsc -p tsconfig.build.json && chmod 755 dist/cli/bin.js dist/internal/specovo-bot.js scripts/specovo-bot",
     "prepack": "pnpm build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"

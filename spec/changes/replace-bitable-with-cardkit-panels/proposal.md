@@ -2,7 +2,7 @@
 
 ## Why
 
-Feishu Bitable tables are a poor carrier for both heterogeneous 4-role configuration (lacking per-row cascading `Provider -> Model` dropdowns, mixing workflow providers with development harnesses, and triggering browser jumps out of the Feishu desktop client) and change lifecycle dashboards (wide horizontal grids and Free-edition `1254304` custom-role walls). Retiring Bitable completely and replacing `SpecOvO Global Config`, `Project Config Table`, and `Changes Flow Table` with polished, native in-chat CardKit 2.0 interactive cards keeps every configuration and governance action inline inside Feishu chat with instant `card.action.trigger` RBAC, true `Provider -> Model` cascading selects, and zero Bitable sync complexity.
+Feishu Bitable tables are a poor carrier for both heterogeneous 4-role configuration (mixing workflow providers with development harnesses and triggering browser jumps out of the Feishu desktop client) and change lifecycle dashboards (wide horizontal grids and Free-edition `1254304` custom-role walls). Retiring Bitable completely and replacing `SpecOvO Global Config`, `Project Config Table`, and `Changes Flow Table` with polished, native in-chat CardKit 2.0 interactive cards keeps every configuration and governance action inline inside Feishu chat with instant `card.action.trigger` RBAC, `auth.json`-filtered searchable `provider/model` selection, zero host-filesystem-path leaks in Feishu UI, and zero Bitable sync complexity. Furthermore, because Feishu has no native slash-command UX, every in-chat interaction beyond the one-time host pairing token (`/claim <token>`) works through natural-language conversation powered by a single unified `Orchestrator` reading `feishu-control` (`SKILL.md`) and invoking a private internal-only `specovo-bot` CLI (`status`, `card`, `workflow`) over a host-signed per-turn Unix socket (zero new LLM tools, persistent per-user DM `pi-durable` sessions, and lazy worktree creation via required semantic `<slug>`).
 
 ## Affected Capabilities
 
@@ -27,7 +27,7 @@ Feishu Bitable tables are a poor carrier for both heterogeneous 4-role configura
 - **2. Glossary**:
   - **SpecOvO Service**: Replace `deterministic .jsonc <-> Feishu Base synchronization` with `interactive CardKit 2.0 control panels (Global/Project Config Cards and Project Changes Dashboard Cards)`.
   - **Project Member (`Member`)**: Replace `read project Base tables and Cloud Docs` with `view project Dashboard/Config cards and Cloud Docs`.
-  - **Global Machine Admin**: Replace `edit the standalone single-sheet SpecOvO Global Config Feishu Base` with `edit the Global Config Card (DM /config) and bind new repositories from unbound Feishu groups`.
+  - **Global Machine Admin**: Replace `edit the standalone single-sheet SpecOvO Global Config Feishu Base` with `edit the Global Config Card in Bot DM and bind new repositories naturally from unbound Feishu groups`.
 - **3. Capability Map**:
   - Remove `feishu/bitable-control-and-sync.md` and add `feishu/cardkit-control-panels.md` covering interactive Global/Project Config Cards and the Project Changes Dashboard Card.
 

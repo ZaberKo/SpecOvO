@@ -61,7 +61,7 @@ export type AllowedCliEngine = AllowedCodingHarness;
  */
 export const INTERNAL_REWORK_SAFETY_CEILING = 6;
 
-export type TaskLifecycleStage =
+export type ChangeLifecycleStage =
   | 'initializing'
   | 'intake'
   | 'plan_review'
@@ -165,7 +165,7 @@ export interface TaskAgentState {
   readonly projectId: string;
   readonly threadId: string;
   readonly requesterId: string;
-  readonly stage: TaskLifecycleStage;
+  readonly stage: ChangeLifecycleStage;
   readonly coder?: DevelopmentRoleConfig;
   readonly reviewer?: DevelopmentRoleConfig;
   readonly specBranch?: string;

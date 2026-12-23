@@ -4,7 +4,11 @@ import {
   MultiProjectFeishuGateway,
   type MultiProjectFeishuGatewayOptions,
 } from '../feishu/gateway/gateway.js';
-import type { DirectMessageEvent, PanelCommandEvent } from '../feishu/gateway/router.js';
+import type {
+  BindUnboundGroupProjectInput,
+  BindUnboundGroupProjectResult,
+  DirectMessageEvent,
+} from '../feishu/gateway/router.js';
 import type {
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
@@ -12,8 +16,9 @@ import type {
   FeishuSdkClient,
   ProjectRoleRoster,
   RoutedOrchestratorTurn,
+  UnboundGroupTurn,
 } from '../feishu/types.js';
-import type { TaskStage, TaskState } from '../storage/schemas.js';
+import type { ChangeStage, ChangeState } from '../storage/schemas.js';
 import { SpecovoStore } from '../storage/store.js';
 import { describeError } from './errors.js';
 import {
@@ -33,7 +38,7 @@ import {
   type RecoveredHeartbeatRuntime,
   type RecoveredSessionRuntime,
 } from './runtime-files.js';
-import { isActiveTaskStage } from './status.js';
+import { isActiveChangeStage } from './status.js';
 import { createFeishuStoreAdapter } from './store-adapters.js';
 import {
   createDaemonWorkflowHandlers,
@@ -66,6 +71,10 @@ export interface DaemonGateway {
   readonly router?: {
     seedActiveThread(projectId: string, threadId: string, rootMessageId?: string): void;
     registerThreadAlias?(projectId: string, aliasId: string, canonicalThreadId: string): void;
+    registerUnboundThreadAlias?(chatId: string, aliasId: string, canonicalThreadId?: string): void;
+    bindUnboundGroupProject?(
+      input: BindUnboundGroupProjectInput,
+    ): Promise<BindUnboundGroupProjectResult>;
   };
   startAll?(): Promise<unknown>;
   startProject(projectId: string): Promise<unknown>;
@@ -94,7 +103,7 @@ export interface RecoverableThreadSession {
   readonly projectId: string;
   readonly threadId: string;
   readonly durableDir: string;
-  readonly task: TaskState;
+  readonly task: ChangeState;
 }
 
 /** Returned by `recoverThreadSession`; hibernated back to disk on shutdown. */
@@ -119,7 +128,7 @@ export interface SpecovoWorkflowHandlers {
     ctx: DaemonContext,
   ): FeishuCardActionResponse | undefined | Promise<FeishuCardActionResponse | undefined>;
   onDirectMessage?(dm: DirectMessageEvent, ctx: DaemonContext): void | Promise<void>;
-  onPanelCommand?(cmd: PanelCommandEvent, ctx: DaemonContext): void | Promise<void>;
+  onUnboundGroupTurn?(turn: UnboundGroupTurn, ctx: DaemonContext): void | Promise<void>;
   onRolesUpdated?(projectId: string, roster: ProjectRoleRoster, ctx: DaemonContext): void | Promise<void>;
   onProjectRegistered?(project: FeishuProjectBinding, ctx: DaemonContext): void | Promise<void>;
   onGlobalAdminClaimed?(adminOpenId: string, ctx: DaemonContext): void | Promise<void>;
@@ -130,7 +139,7 @@ export interface SpecovoWorkflowHandlers {
   ): RecoveredThreadHandle | void | Promise<RecoveredThreadHandle | void>;
   /** Resume the silent in-place heartbeat of a long-running task's progress card. */
   recoverProgressHeartbeat?(
-    task: TaskState,
+    task: ChangeState,
     ctx: DaemonContext,
   ): ProgressHeartbeatHandle | void | Promise<ProgressHeartbeatHandle | void>;
   onStarted?(ctx: DaemonContext): void | Promise<void>;
@@ -192,7 +201,7 @@ export class NodeRuntimeUnsupportedError extends Error {
 }
 
 /** Stages during which a background `Coder`/`Reviewer` run keeps a live progress-card heartbeat. */
-export const HEARTBEAT_TASK_STAGES: ReadonlySet<TaskStage> = new Set<TaskStage>([
+export const HEARTBEAT_TASK_STAGES: ReadonlySet<ChangeStage> = new Set<ChangeStage>([
   'coding',
   'verifying',
   'merging',
@@ -263,7 +272,7 @@ export class SpecovoDaemon {
   private handlers: SpecovoWorkflowHandlers = {};
   private context: DaemonContext | undefined;
   private readonly sessionHandles: Array<{ session: RecoverableThreadSession; handle: RecoveredThreadHandle }> = [];
-  private readonly heartbeatHandles: Array<{ task: TaskState; handle: ProgressHeartbeatHandle }> = [];
+  private readonly heartbeatHandles: Array<{ task: ChangeState; handle: ProgressHeartbeatHandle }> = [];
   private readonly signalListeners = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
 
   private startedAt: string | undefined;
@@ -430,9 +439,9 @@ export class SpecovoDaemon {
           await this.handlers.onDirectMessage(dm, this.context);
         }
       },
-      onPanelCommand: async (cmd) => {
-        if (this.handlers.onPanelCommand && this.context) {
-          await this.handlers.onPanelCommand(cmd, this.context);
+      onUnboundGroupTurn: async (turn) => {
+        if (this.handlers.onUnboundGroupTurn && this.context) {
+          await this.handlers.onUnboundGroupTurn(turn, this.context);
         }
       },
       onRolesUpdated: async (projectId, roster) => {
@@ -539,8 +548,8 @@ export class SpecovoDaemon {
       : '@<bot-name>';
     const successLines = [
       `✓ You are now a SpecOvO Global Admin (${dm.senderId}).`,
-      'Send `/config` in this DM anytime to edit global model and harness defaults.',
-      `Invite the bot to a project group and post \`${botMention} bind <project-name>\` or \`${botMention} bind <git-url>\` to register a repository.`,
+      'You can chat with me naturally right here anytime (for example, ask to open Global Config or check your bound projects).',
+      `To connect a repository, add me to a Feishu group and mention ${botMention} in natural language with a project name or Git URL.`,
     ];
     await this.sendDirectTextReply(dm.senderId, successLines.join('\n'));
     if (this.handlers.onGlobalAdminClaimed && this.context) {
@@ -589,12 +598,12 @@ export class SpecovoDaemon {
     return {};
   }
 
-  private listActiveTasks(projectId: string): TaskState[] {
-    const tasks: TaskState[] = [];
-    for (const slug of this.store.listTaskSlugs(projectId)) {
+  private listActiveTasks(projectId: string): ChangeState[] {
+    const tasks: ChangeState[] = [];
+    for (const slug of this.store.listChangeSlugs(projectId)) {
       try {
-        const task = this.store.readTaskState(projectId, slug);
-        if (isActiveTaskStage(task.stage)) {
+        const task = this.store.readChangeState(projectId, slug);
+        if (isActiveChangeStage(task.stage)) {
           tasks.push(task);
         }
       } catch (error) {
@@ -615,7 +624,7 @@ export class SpecovoDaemon {
       if (!fs.existsSync(durableRoot)) {
         continue;
       }
-      const activeByThread = new Map<string, TaskState>();
+      const activeByThread = new Map<string, ChangeState>();
       for (const task of this.listActiveTasks(projectId)) {
         activeByThread.set(task.threadId, task);
       }

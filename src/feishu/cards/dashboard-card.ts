@@ -3,8 +3,8 @@ import { isVerifiedMaintainer } from "../../execution/auth-guard.js";
 import type {
   DevelopmentRoleConfig,
   ProjectConfig,
-  TaskStage,
-  TaskState,
+  ChangeStage,
+  ChangeState,
 } from "../../storage/schemas.js";
 import type { SpecovoStore } from "../../storage/store.js";
 import {
@@ -45,13 +45,13 @@ export interface DashboardPendingConfirm {
 
 export const DASHBOARD_PAGE_SIZE = 5;
 
-const TERMINAL_STAGES: ReadonlySet<TaskStage> = new Set([
+const TERMINAL_STAGES: ReadonlySet<ChangeStage> = new Set([
   "merged",
   "abandoned",
   "reverted",
 ]);
 
-const APPROVAL_STAGES: ReadonlySet<TaskStage> = new Set([
+const APPROVAL_STAGES: ReadonlySet<ChangeStage> = new Set([
   "plan_review",
   "outcome_review",
 ]);
@@ -60,7 +60,7 @@ function isDashboardTab(value: unknown): value is DashboardTab {
   return value === "active" || value === "approval" || value === "history";
 }
 
-function stageLabel(stage: TaskStage): string {
+function stageLabel(stage: ChangeStage): string {
   switch (stage) {
     case "initializing":
       return "Initializing";
@@ -87,7 +87,7 @@ function stageLabel(stage: TaskStage): string {
   }
 }
 
-function riskIcon(riskTier: TaskState["riskTier"]): string {
+function riskIcon(riskTier: ChangeState["riskTier"]): string {
   switch (riskTier) {
     case "green":
       return "🟢";
@@ -132,7 +132,7 @@ function formatRoleOverrideTag(
   return `${roleName}=${parts.join("/")}`;
 }
 
-function resolveReviewDocUrl(task: TaskState, webOrigin: string): string | undefined {
+function resolveReviewDocUrl(task: ChangeState, webOrigin: string): string | undefined {
   const token =
     (task.stage === "outcome_review" ? task.gate2DocToken : undefined) ??
     (task.stage === "plan_review" ? task.gate1DocToken : undefined) ??
@@ -145,10 +145,10 @@ function resolveReviewDocUrl(task: TaskState, webOrigin: string): string | undef
   return sanitizeCardUrl(`${webOrigin}/docx/${token.trim()}`);
 }
 
-export function filterTasksByDashboardTab(
-  tasks: readonly TaskState[],
+export function filterChangesByDashboardTab(
+  tasks: readonly ChangeState[],
   tab: DashboardTab,
-): TaskState[] {
+): ChangeState[] {
   const sorted = [...tasks].sort((a, b) =>
     b.updatedAt.localeCompare(a.updatedAt) || a.slug.localeCompare(b.slug),
   );
@@ -163,7 +163,7 @@ export function filterTasksByDashboardTab(
 
 export interface BuildProjectDashboardCardParams {
   readonly project: ProjectConfig;
-  readonly tasks: readonly TaskState[];
+  readonly tasks: readonly ChangeState[];
   readonly tab: DashboardTab;
   readonly page: number;
   readonly webOrigin: string;
@@ -189,9 +189,9 @@ export function buildProjectDashboardCard(
   const projectLabel = project.name?.trim() || project.id;
   const botMention = params.botName?.trim() ? `@${params.botName.trim()}` : "@<bot-name>";
 
-  const activeTasks = filterTasksByDashboardTab(tasks, "active");
-  const approvalTasks = filterTasksByDashboardTab(tasks, "approval");
-  const historyTasks = filterTasksByDashboardTab(tasks, "history");
+  const activeTasks = filterChangesByDashboardTab(tasks, "active");
+  const approvalTasks = filterChangesByDashboardTab(tasks, "approval");
+  const historyTasks = filterChangesByDashboardTab(tasks, "history");
 
   const currentList =
     tab === "approval" ? approvalTasks : tab === "history" ? historyTasks : activeTasks;
@@ -767,7 +767,7 @@ export class ProjectDashboardController {
     },
   ): CardKitV2Card {
     const project = this.store.readProjectConfig(projectId);
-    const tasks = this.store.listTasks(projectId);
+    const tasks = this.store.listChanges(projectId);
     const webOrigin = this.resolveWebOrigin();
     const botName = this.getBotName?.();
     return buildProjectDashboardCard({
@@ -1163,7 +1163,7 @@ export class ProjectDashboardController {
 
   private isRequesterOrMaintainer(
     project: ProjectConfig,
-    task: TaskState,
+    task: ChangeState,
     operatorId: string,
   ): boolean {
     if (!operatorId) {

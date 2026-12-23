@@ -10,11 +10,11 @@ import type {
   RiskTier as StorageRiskTier,
   SpecovoStore,
   TaskApprovalState,
-  TaskStage,
-  TaskState,
+  ChangeStage,
+  ChangeState,
 } from '../storage/index.js';
 
-export type TaskLifecycleStage = TaskStage;
+export type ChangeLifecycleStage = ChangeStage;
 
 export type SandboxCeilingStage = 'read_only' | 'pre_gate_1' | 'post_gate_1' | 'post_gate_2_sync';
 
@@ -55,9 +55,9 @@ export type ExecutionProjectConfig = Pick<ProjectConfig, 'id' | 'repoPath' | 'ba
 };
 
 /**
- * Structural representation of Tier-3 `TaskState` (`projects/<id>/state/<slug>.jsonc`) needed by execution.
+ * Structural representation of Tier-3 `ChangeState` (`projects/<id>/state/<slug>.jsonc`) needed by execution.
  */
-export type ExecutionTaskState = Pick<TaskState, 'slug' | 'projectId' | 'stage'> & {
+export type ExecutionChangeState = Pick<ChangeState, 'slug' | 'projectId' | 'stage'> & {
   threadId?: string;
   requesterId?: string;
   specBranch?: string;
@@ -146,7 +146,7 @@ export type SandboxCallerRole = 'orchestrator' | 'subagent_internal' | 'subagent
 export interface BwrapBuildOptions {
   specovoHome: string;
   project: ExecutionProjectConfig;
-  task: ExecutionTaskState;
+  task: ExecutionChangeState;
   stage: SandboxCeilingStage;
   command: string;
   cwd?: string;
@@ -220,7 +220,7 @@ export interface PostSpecSyncIntegrityResult {
 
 export interface CodeReconciliationContext {
   project: ExecutionProjectConfig;
-  task: ExecutionTaskState;
+  task: ExecutionChangeState;
   specWorktreePath: string;
   codeWorktreePath: string;
   baseBranch: string;
@@ -252,7 +252,7 @@ export interface MergedCommitsRecord {
 
 export interface MergeAcceptedTaskOptions {
   project: ExecutionProjectConfig;
-  task: ExecutionTaskState;
+  task: ExecutionChangeState;
   maintainerId: string;
   reconcileCode?: CodeReconciliationCallback;
   onMerged?: (record: MergedCommitsRecord) => Promise<void> | void;
@@ -272,7 +272,7 @@ export interface PairedMergeResult {
 
 export interface RevertMergedTaskOptions {
   project: ExecutionProjectConfig;
-  task: Pick<ExecutionTaskState, 'slug' | 'projectId' | 'specCommitSha' | 'codeCommitSha'>;
+  task: Pick<ExecutionChangeState, 'slug' | 'projectId' | 'specCommitSha' | 'codeCommitSha'>;
   maintainerId: string;
   onReverted?: (result: {
     projectId: string;

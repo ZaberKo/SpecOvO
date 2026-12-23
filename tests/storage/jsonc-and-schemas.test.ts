@@ -18,12 +18,12 @@ import {
   serializeJsonc,
   stripJsoncComments,
   TASK_STAGES,
-  TaskStateSchema,
+  ChangeStateSchema,
   validateWithSchema,
   type Config,
   type FeishuConfig,
   type ProjectConfig,
-  type TaskState,
+  type ChangeState,
 } from '../../src/storage/index.js';
 
 describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic persistence', () => {
@@ -160,7 +160,7 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       expect(parsed.additionalProperties).toBe(false);
     }
 
-    const taskSchemaDoc = buildJsonSchemaDocument(TaskStateSchema);
+    const taskSchemaDoc = buildJsonSchemaDocument(ChangeStateSchema);
     expect(taskSchemaDoc.$id).toBe('https://specovo.internal/schemas/task.schema.json');
   });
 
@@ -291,10 +291,10 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
       validateWithSchema(ProjectConfigSchema, validProject, 'ProjectConfig').baseBranch,
     ).toBe('develop');
 
-    // 6. TaskStateSchema supports structured coder/reviewer partial overrides across all 11 stages
+    // 6. ChangeStateSchema supports structured coder/reviewer partial overrides across all 11 stages
     expect(TASK_STAGES).toHaveLength(11);
     for (const stage of TASK_STAGES) {
-      const taskCandidate: TaskState = {
+      const taskCandidate: ChangeState = {
         slug: 'add-csv-export',
         projectId: 'order-svc',
         threadId: 'omt_thread_1',
@@ -321,9 +321,9 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
         updatedAt: '2026-12-19T12:05:00.000Z',
       };
       const validatedTask = validateWithSchema(
-        TaskStateSchema,
+        ChangeStateSchema,
         taskCandidate,
-        'TaskState',
+        'ChangeState',
       );
       expect(validatedTask.stage).toBe(stage);
       expect(validatedTask.coder?.harness).toBe('pi');

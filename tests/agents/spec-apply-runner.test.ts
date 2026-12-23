@@ -557,7 +557,7 @@ rl.on("line", async (line) => {
       gate1ApprovedBy: 'ou_maint_1',
     };
     const codeWt = await wm.provisionCodeWorktree({ project: supProj, task });
-    store.writeTaskState({
+    store.writeChangeState({
       slug: 'live-relay',
       projectId: 'proj-sup',
       title: 'Live Relay',

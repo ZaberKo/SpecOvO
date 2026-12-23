@@ -20,7 +20,8 @@ import type {
   FeishuSdkClient,
   RoutedOrchestratorTurn,
 } from '../feishu/types.js';
-import type { SpecovoStore, TaskState } from '../storage/index.js';
+import type { SpecovoStore, ChangeState } from '../storage/index.js';
+import type { BotControlServer } from './bot-control.js';
 import { GateWorkflowEngine } from './gate-workflow.js';
 import { ProjectOnboardingWorkflow } from './onboarding-workflow.js';
 import {
@@ -37,6 +38,13 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly store: SpecovoStore;
   readonly getClient: (projectId?: string) => FeishuSdkClient;
   readonly dashboard?: ProjectDashboardPort;
+  readonly botControl?: BotControlServer;
+  /**
+   * When true (default when `botControl` is provided), new bound-group `@Bot` threads start
+   * in lightweight read-only mode without eagerly allocating a change state or Git worktree;
+   * `Orchestrator` calls `specovo-bot workflow start <slug>` only for actual change requests.
+   */
+  readonly lazyChangeIntake?: boolean;
   readonly models: Models;
   readonly auditorModel?: ModelRef;
   readonly subagentModel?: ModelRef;
@@ -148,7 +156,7 @@ export function deriveTaskSlugFromPrompt(
   return `${withThread}-${counter}`;
 }
 
-function findActiveTaskByThread(tasks: readonly TaskState[], threadId: string): TaskState | undefined {
+function findActiveChangeByThread(tasks: readonly ChangeState[], threadId: string): ChangeState | undefined {
   return tasks.find(
     (task) =>
       task.threadId === threadId &&
@@ -192,10 +200,10 @@ export function createSpecovoWorkflowRuntime(
     projectOverrideConfig: (projectId) => options.store.readProjectOverrideConfig(projectId),
     taskDevelopmentOverrides: (projectId, changeSlug) => {
       try {
-        if (!options.store.listTaskSlugs(projectId).includes(changeSlug)) {
+        if (!options.store.listChangeSlugs(projectId).includes(changeSlug)) {
           return undefined;
         }
-        const t = options.store.readTaskState(projectId, changeSlug);
+        const t = options.store.readChangeState(projectId, changeSlug);
         return {
           ...(t.coder ? { coder: t.coder } : {}),
           ...(t.reviewer ? { reviewer: t.reviewer } : {}),
@@ -214,13 +222,13 @@ export function createSpecovoWorkflowRuntime(
     onTaskDevelopmentOverride: async ({ projectId, threadId, changeSlug, coder, reviewer }) => {
       try {
         const matched =
-          changeSlug && options.store.listTaskSlugs(projectId).includes(changeSlug)
-            ? options.store.readTaskState(projectId, changeSlug)
-            : findActiveTaskByThread(options.store.listTasks(projectId), threadId);
+          changeSlug && options.store.listChangeSlugs(projectId).includes(changeSlug)
+            ? options.store.readChangeState(projectId, changeSlug)
+            : findActiveChangeByThread(options.store.listChanges(projectId), threadId);
         if (!matched) {
           return;
         }
-        options.store.updateTaskState(projectId, matched.slug, (current) => ({
+        options.store.updateChangeState(projectId, matched.slug, (current) => ({
           ...current,
           ...(coder ? { coder: { ...(current.coder ?? {}), ...coder } } : {}),
           ...(reviewer ? { reviewer: { ...(current.reviewer ?? {}), ...reviewer } } : {}),
@@ -295,7 +303,7 @@ export function createSpecovoWorkflowRuntime(
 
   orchestrator.setApprovedSpecCommitRecorder(({ projectId, changeSlug, commitSha }) => {
     try {
-      options.store.updateTaskState(projectId, changeSlug, (current) => ({
+      options.store.updateChangeState(projectId, changeSlug, (current) => ({
         ...current,
         latestApprovedSpecCommitSha: commitSha,
         updatedAt: nowFn().toISOString(),
@@ -312,11 +320,22 @@ export function createSpecovoWorkflowRuntime(
       return;
     }
 
-    let task = findActiveTaskByThread(options.store.listTasks(project.id), turn.threadId);
-    if (!task) {
-      const existingSlugs = new Set(options.store.listTaskSlugs(project.id));
+    const lazyIntake = options.lazyChangeIntake ?? Boolean(options.botControl);
+    const botTurnEnv = options.botControl?.buildOrchestratorTurnEnv({
+      scope: 'bound_group',
+      projectId: project.id,
+      chatId: turn.chatId,
+      threadId: turn.threadId,
+      rootMessageId: turn.rootMessageId,
+      messageId: turn.messageId,
+      senderId: turn.senderId,
+    });
+
+    let task = findActiveChangeByThread(options.store.listChanges(project.id), turn.threadId);
+    if (!task && !lazyIntake) {
+      const existingSlugs = new Set(options.store.listChangeSlugs(project.id));
       const slug = deriveTaskSlugFromPrompt(turn.text, turn.threadId, existingSlugs);
-      task = await gate.startTaskIntake({
+      task = await gate.startChangeIntake({
         projectId: project.id,
         slug,
         threadId: turn.threadId,
@@ -325,20 +344,23 @@ export function createSpecovoWorkflowRuntime(
         ...(turn.senderName ? { requesterName: turn.senderName } : {}),
         title: turn.text.slice(0, 100),
       });
-    } else {
+    } else if (task) {
       gate.registerThreadAnchor(project.id, task.slug, turn.rootMessageId);
     }
 
-    const wasBlockedBeforeTurn = task.stage === 'blocked';
-    const proposalDigestBefore = task.specWorktreePath
-      ? await readProposalDigest(task.specWorktreePath, task.slug)
-      : undefined;
-    const readinessBefore = task.specWorktreePath
-      ? await inspectGate1PackageReadiness(task.specWorktreePath, task.slug)
-      : undefined;
-    const effectiveMessageText = wasBlockedBeforeTurn
-      ? `[System Notice: Task "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
-      : turn.text;
+    const wasBlockedBeforeTurn = task?.stage === 'blocked';
+    const proposalDigestBefore =
+      task?.specWorktreePath
+        ? await readProposalDigest(task.specWorktreePath, task.slug)
+        : undefined;
+    const readinessBefore =
+      task?.specWorktreePath
+        ? await inspectGate1PackageReadiness(task.specWorktreePath, task.slug)
+        : undefined;
+    const effectiveMessageText =
+      task && wasBlockedBeforeTurn
+        ? `[System Notice: Change "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
+        : turn.text;
 
     const result = await streamOrchestratorTurnInThread({
       client: options.getClient(project.id),
@@ -350,14 +372,15 @@ export function createSpecovoWorkflowRuntime(
         : 'Analyzing request...',
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
       runTurn: (onToolStep) => {
-        const sandboxStage =
-          task.stage === 'merging'
+        const sandboxStage = !task
+          ? ('read_only' as const)
+          : task.stage === 'merging'
             ? ('post_gate_2_sync' as const)
             : task.codeWorktreePath
               ? ('post_gate_1' as const)
               : ('pre_gate_1' as const);
         const approvedSpecSha =
-          task.latestApprovedSpecCommitSha ?? task.gate1ApprovedSpecCommitSha;
+          task?.latestApprovedSpecCommitSha ?? task?.gate1ApprovedSpecCommitSha;
         return orchestrator.handleThreadMessage({
           projectConfig: project,
           threadId: turn.threadId,
@@ -365,15 +388,25 @@ export function createSpecovoWorkflowRuntime(
           ...(turn.senderName ? { senderName: turn.senderName } : {}),
           messageText: effectiveMessageText,
           messageId: turn.messageId,
-          changeSlug: task.slug,
-          ...(task.specWorktreePath ? { specWorktreePath: task.specWorktreePath } : {}),
-          ...(task.codeWorktreePath ? { codeWorktreePath: task.codeWorktreePath } : {}),
+          ...(task ? { changeSlug: task.slug } : {}),
+          ...(task?.specWorktreePath ? { specWorktreePath: task.specWorktreePath } : {}),
+          ...(task?.codeWorktreePath ? { codeWorktreePath: task.codeWorktreePath } : {}),
           sandboxStage,
           ...(approvedSpecSha ? { approvedSpecCommitSha: approvedSpecSha } : {}),
+          ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
           onToolStep,
         });
       },
     });
+
+    // Re-check whether `specovo-bot workflow start <slug>` promoted this thread during the turn.
+    if (!task) {
+      task = findActiveChangeByThread(options.store.listChanges(project.id), turn.threadId);
+    }
+    if (!task) {
+      // Casual Q&A, greeting, or config/dashboard card request — zero change state or worktree created!
+      return;
+    }
 
     if (result.steeredSubagent) {
       const progress = gate.getProgressCard(project.id, task.slug);
@@ -398,7 +431,7 @@ export function createSpecovoWorkflowRuntime(
       !result.spawnedAsyncSubagentId &&
       !orchestrator.getActiveBackgroundSubagent(project.id, turn.threadId)
     ) {
-      const latestTask = options.store.readTaskState(project.id, task.slug);
+      const latestTask = options.store.readChangeState(project.id, task.slug);
       if (
         latestTask.specWorktreePath &&
         latestTask.stage === 'intake'

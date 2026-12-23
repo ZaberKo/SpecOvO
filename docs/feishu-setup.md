@@ -51,7 +51,7 @@ Under **Permissions & Scopes -> Batch import/export permissions -> Import Permis
 
 | Feature Area | Required Scopes (Tenant / App) | Used By |
 | --- | --- | --- |
-| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@<bot-name>` turns, CardKit 2.0 streaming reply cards, thread progress cards, Maintainer DM approval cards, Bot DM `/config`, `@<bot-name> config`, and pinned/on-demand Project Changes Dashboard Cards (`@<bot-name> board`). |
+| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@<bot-name>` natural-language turns, CardKit 2.0 streaming reply cards, thread progress cards, Maintainer DM approval cards, Bot DM conversations & Global Config Card, Project Config Card, and pinned/on-demand Project Changes Dashboard Cards. |
 | **Group Roster & Roles** | `im:chat:readonly`, `im:chat.members:read`, `im:chat.members:bot_access` | Live 1:1 `Owner` + `Group Admins` -> `Maintainer` and regular member -> `Member` sync (`im.chat.get`, `im.chatMembers.get`). |
 | **Cloud Docs (`docx`)** | `docx:document` (`docx:document:create`, `docx:document:readonly`) | 1:1 `spec/` Cloud Docs mirror and single-page Gate-1 / Gate-2 folded review documents. |
 | **Drive, Media & Comments** | `drive:drive`, `docs:document.comment:read`, `docs:document.comment:create`, `docs:document.comment:update`, `docs:permission.member`, `docs:permission.setting` | Creating `specs/` / `changes/` / `archive/` folders, uploading verification proofs, batch inline review comments, and locking link sharing. |
@@ -65,7 +65,7 @@ Under **Events & Callbacks**:
 1. Set **Subscription Mode** to **Receive events through persistent connection (WebSocket / Long Connection)**.
    - Note: Feishu requires a live WebSocket client once when saving Long Connection mode. Run `specovo setup` and start `specovo start` while clicking Save in the console.
 2. Add these **Events**:
-   - `im.message.receive_v1` — Group `@<bot-name>` turns (including new-project binding and `@<bot-name> config` / `@<bot-name> board`), active thread follow-ups, and Bot DMs (`/claim`, `/config`).
+   - `im.message.receive_v1` — Group `@<bot-name>` natural-language turns (including new-project binding, Project Config/Dashboard cards, and spec changes), active thread follow-ups, and Bot DMs (one-time `/claim <token>` pairing + natural-language conversation).
    - `im.chat.updated_v1` — Group owner transfer and group admin changes.
    - `im.chat.member.user.added_v1` — Member joined a project group.
    - `im.chat.member.user.deleted_v1` — Member removed from a project group.
@@ -127,15 +127,15 @@ DM `/claim <32-hex-token>` to the Bot in Feishu/Lark. SpecOvO verifies the token
 
 Create one dedicated Feishu group per Target Repository and invite the global Bot. **Group Owner + Group Admins** automatically map to SpecOvO **`Maintainer`s**; all other members map to **`Member`s**.
 
-### Path A: Register Directly from Feishu/Lark Chat (Global Admin, Zero Host Paths)
+### Path A: Register Directly from Feishu/Lark Chat in Natural Language (Global Admin, Zero Host Paths)
 
-With `pnpm specovo start` running, invite the Bot to a new unbound group and have a user listed in `feishu.jsonc` `globalAdmins` post a project name or Git URL (never a server filesystem path):
+With `pnpm specovo start` running, invite the Bot to a new unbound group and have a user listed in `feishu.jsonc` `globalAdmins` mention `@<bot-name>` naturally with a project name or remote Git URL (never a server filesystem path):
 
 ```text
-@<bot-name> bind my-app
+@<bot-name> Bind this group to a new project called my-app
 ```
 
-(Or `@<bot-name> bind https://github.com/org/my-app.git` to clone a remote repository; optional `--id <project-id>` and `--branch <branch>` flags are supported.) SpecOvO creates or clones `<reposDir>/my-app` strictly inside the host-configured `reposDir` (default `~/specovo-repos`, rejecting any arbitrary host paths from chat), writes `~/.specovo/projects/my-app/project.jsonc` bound to that group's `chatId`, syncs the group's `Maintainer`/`Member` roster, and begins first-time project initialization in the thread. Non-`globalAdmins` mentioning `@<bot-name>` in an unbound group receive a concise authorization notice without touching disk.
+(Or mention `@<bot-name>` with a remote Git URL such as `https://github.com/org/my-app.git` — no rigid `bind` command syntax required.) SpecOvO creates or clones `<reposDir>/my-app` strictly inside the host-configured `reposDir` (default `~/specovo-repos`, rejecting any arbitrary host paths from chat), writes `~/.specovo/projects/my-app/project.jsonc` bound to that group's `chatId`, syncs the group's `Maintainer`/`Member` roster, pins the initial Project Changes Dashboard Card, and begins first-time project initialization in the thread. Non-`globalAdmins` mentioning `@<bot-name>` in an unbound group receive a concise authorization notice without touching disk.
 
 ### Path B: Register Locally via `pnpm specovo init` (Custom Host Paths)
 
@@ -157,10 +157,10 @@ This creates decoupled `~/.specovo/projects/my-app/project.jsonc` (repository + 
 All configuration and task governance runs **100% inline inside Feishu chat** over `card.action.trigger` with deterministic `operator.open_id` RBAC and local-first `.jsonc` persistence (secrets in `~/.specovo/.env` are never visible to Feishu or sandboxed agents):
 
 1. **Global `lark-home/`**: SpecOvO maintains one `0700` encrypted `lark-cli` Bot profile at `~/.specovo/lark-home/`, isolated from your host user's `~/.lark-cli`.
-2. **Global Config Card** (Bot DM `/config`, also sent right after `/claim <token>`):
+2. **Global Config Card** (ask the Bot naturally in DM, and also sent right after `/claim <token>`):
    - Editable strictly by `feishu.jsonc` `globalAdmins`; reads and writes `~/.specovo/config.jsonc`.
    - Unified 4-role single-form editor (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) loaded together with one `[ Save ]` button, searchable `provider/model` dropdowns for workflow roles enumerated strictly from providers authenticated in `auth.json` (`~/.specovo/auth.json` / `~/.pi/agent/auth.json`), free-text `Model` + `Harness` / `Thinking Level` / `Permission` / `Args` for development roles, and bordered `[ Refresh ]`, `[ + Advanced ]`, and 1-click inheritance reset buttons.
-3. **Project Config Card** (`@<bot-name> config` in a bound group, or `[ Project Config ]` on the Dashboard Card):
+3. **Project Config Card** (ask `@<bot-name>` naturally in a bound group, or click `[ Project Config ]` on the Dashboard Card):
    - Editable strictly by Project `Maintainer`s (`owner_id` + `chat_managers`); reads and writes `~/.specovo/projects/<id>/config.jsonc` with 1-click `[ Reset to Global ]`.
-4. **Project Changes Dashboard Card** (auto-maintained pinned card per bound group + on-demand `@<bot-name> board`):
+4. **Project Changes Dashboard Card** (auto-maintained pinned card per bound group + summoned naturally via `@<bot-name>`):
    - Filter tabs (`Active`, `Awaiting Approval`, `History`) with 5-item pagination, compact stage/risk/override indicators, native Review Cloud Doc buttons, `Maintainer`-only `[ Send Approval Card ]` (dispatching full 3-tier anti-rubber-stamp DM approval cards), confirmed `[ Abandon ]`, and `Maintainer`-only 2-step confirmed paired `git revert`.

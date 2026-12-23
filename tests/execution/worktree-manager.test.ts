@@ -11,7 +11,7 @@ import {
   getSymbolicHeadBranch,
   runGit,
   type ExecutionProjectConfig,
-  type ExecutionTaskState,
+  type ExecutionChangeState,
 } from '../../src/execution/index.js';
 import { PathSecurityError } from '../../src/storage/index.js';
 
@@ -146,7 +146,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     await manager.provisionSpecWorktree({ project, slug: 'premature-code' });
 
     // 1. Task still in `intake`
-    const intakeTask: ExecutionTaskState = {
+    const intakeTask: ExecutionChangeState = {
       slug: 'premature-code',
       projectId: project.id,
       stage: 'intake',
@@ -157,7 +157,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     ).rejects.toThrow(GateAuthorizationError);
 
     // 2. Task in `plan_review` without Gate-1 approval record
-    const planReviewTask: ExecutionTaskState = {
+    const planReviewTask: ExecutionChangeState = {
       slug: 'premature-code',
       projectId: project.id,
       stage: 'plan_review',
@@ -170,7 +170,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     ).rejects.toThrow(GateAuthorizationError);
 
     // 3. Task claiming `coding` stage but approved by a regular Member (not a Maintainer!)
-    const forgedMemberApprovalTask: ExecutionTaskState = {
+    const forgedMemberApprovalTask: ExecutionChangeState = {
       slug: 'premature-code',
       projectId: project.id,
       stage: 'coding',
@@ -186,7 +186,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     ).rejects.toThrow(GateAuthorizationError);
 
     // 4. Yellow risk tier with unticked `checkedDecisions` blocked by anti-rubber-stamp guard
-    const unconfirmedYellowTask: ExecutionTaskState = {
+    const unconfirmedYellowTask: ExecutionChangeState = {
       slug: 'premature-code',
       projectId: project.id,
       stage: 'coding',
@@ -205,7 +205,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     ).rejects.toThrow(GateAuthorizationError);
 
     // 5. Verified Maintainer Gate-1 approval with all yellow items confirmed succeeds cleanly
-    const approvedTask: ExecutionTaskState = {
+    const approvedTask: ExecutionChangeState = {
       ...unconfirmedYellowTask,
       checkedDecisions: ['decision-timeout', 'decision-webhook'],
     };
@@ -223,7 +223,7 @@ describe('DualWorktreeManager (Task 2.1)', () => {
     const baseHeadBefore = await getRefSha(targetRepoPath, 'refs/heads/develop');
     await manager.provisionSpecWorktree({ project, slug: 'export-csv' });
 
-    const codingTask: ExecutionTaskState = {
+    const codingTask: ExecutionChangeState = {
       slug: 'export-csv',
       projectId: project.id,
       stage: 'coding',

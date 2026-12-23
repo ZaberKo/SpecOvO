@@ -93,11 +93,11 @@ pnpm specovo start    # auto-runs `specovo setup` if unconfigured; prints a 15-m
 
 ### 5. Register a Project Repository (Two Ways)
 
-- **From Feishu/Lark (zero server paths required)**: Create a dedicated group, invite the global Bot, and have a **Global Admin** (`feishu.jsonc` `globalAdmins`) post a project name or Git URL (created/cloned strictly inside the host's configured `reposDir`, default `~/specovo-repos`):
+- **From Feishu/Lark in natural language (zero server paths or rigid commands required)**: Create a dedicated group, invite the global Bot, and have a **Global Admin** (`feishu.jsonc` `globalAdmins`) mention `@<bot-name>` naturally with a project name or remote Git URL (created/cloned strictly inside the host's configured `reposDir`, default `~/specovo-repos`):
   ```text
-  @<bot-name> bind my-app
+  @<bot-name> Bind this group to a new project called my-app
   # or clone an existing repo:
-  @<bot-name> bind https://github.com/org/my-app.git
+  @<bot-name> Connect this group to https://github.com/org/my-app.git
   ```
 - **From the Linux CLI (for custom host paths outside `reposDir`)**:
   ```bash

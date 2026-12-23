@@ -455,7 +455,7 @@ function buildAuthenticatedWorkflowModelOptions(params: {
       content: formatProviderModelLabel(
         currentProvider,
         currentModel,
-        currentIsAuth ? undefined : "(not in auth.json)",
+        currentIsAuth ? undefined : "(not logged in)",
       ),
     },
     value: currentValue,
@@ -943,8 +943,8 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
 
   const authSummary =
     authenticatedProviders.length > 0
-      ? `Auth providers: \`${authenticatedProviders.join("`, `")}\``
-      : "No authenticated providers in `auth.json` — run `specovo login` then click Refresh";
+      ? `Logged-in providers: \`${authenticatedProviders.join("`, `")}\``
+      : "No logged-in model providers yet — sign in on the host then click Refresh";
 
   const elements: CardKitV2Element[] = [
     form,
@@ -954,7 +954,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       element_id: "cfg_note",
       text_size: "notation",
       content: isGlobal
-        ? `${authSummary} · Editable by **Global Admins** only · Secrets stay in \`~/.specovo/.env\``
+        ? `${authSummary} · Editable by **Global Admins** only · API keys stay host-only`
         : `${authSummary} · Editable by **Project Maintainers** only · Chat overrides take top priority`,
     },
   ];
@@ -980,8 +980,8 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       subtitle: {
         tag: "plain_text",
         content: isGlobal
-          ? "All 4 roles · ~/.specovo/config.jsonc"
-          : `Overrides global defaults · projects/${params.projectId ?? ""}/config.jsonc`,
+          ? "Default workflow & development roles for all projects"
+          : `Project overrides for ${projectLabel}`,
       },
       template: isGlobal ? "indigo" : "turquoise",
     },
@@ -1109,7 +1109,7 @@ function parseAdvancedWorkflowInput(
       reason:
         error instanceof Error
           ? error.message
-          : "Embedded secrets are not allowed in config.jsonc.",
+          : "Embedded secrets are not allowed here.",
     };
   }
   return {
@@ -1312,7 +1312,7 @@ export class ConfigPanelController {
       return {
         ok: false,
         reason:
-          "Permission denied: Only Global Admins (feishu.jsonc globalAdmins) may access Global Config.",
+          "Permission denied: Only Global Admins may access Global Config.",
       };
     }
     const card = this.buildGlobalConfigCard();
@@ -1381,7 +1381,7 @@ export class ConfigPanelController {
     // 2. Read-only Refresh (reloads config.jsonc & auth.json authenticated providers)
     if (action === CONFIG_CARD_ACTIONS.REFRESH) {
       return {
-        toast: { type: "info", content: "Refreshed from config.jsonc and auth.json." },
+        toast: { type: "info", content: "Refreshed latest settings and available models." },
         card: {
           type: "raw",
           data: renderCurrent(showAdvanced !== undefined ? { showAdvanced } : undefined),
@@ -1438,7 +1438,7 @@ export class ConfigPanelController {
     }
     if (scope === "global") {
       if (!this.isAuthorizedGlobalAdmin(operatorId)) {
-        return "Permission denied: Only Global Admins (feishu.jsonc globalAdmins) may edit Global Config.";
+        return "Permission denied: Only Global Admins may edit Global Config.";
       }
       return undefined;
     }
@@ -1715,7 +1715,7 @@ export class ConfigPanelController {
       return {
         toast: {
           type: "success",
-          content: "Saved all 4 roles to config.jsonc.",
+          content: "Saved all 4 roles.",
         },
         card: {
           type: "raw",

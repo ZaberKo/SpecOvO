@@ -15,7 +15,7 @@ import {
   resolveShortTaskRuntimeSocketDir,
   runGit,
   type ExecutionProjectConfig,
-  type ExecutionTaskState,
+  type ExecutionChangeState,
 } from '../../src/execution/index.js';
 import { SpecovoStore } from '../../src/storage/index.js';
 
@@ -83,7 +83,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     const specA = await manager.provisionSpecWorktree({ project: projectA, slug: 'task-one' });
     const siblingSpec = await manager.provisionSpecWorktree({ project: projectA, slug: 'task-two' });
 
-    const preGateTask: ExecutionTaskState = {
+    const preGateTask: ExecutionChangeState = {
       slug: 'task-one',
       projectId: 'project-a',
       stage: 'plan_review',
@@ -187,7 +187,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     ).rejects.toThrow(GateAuthorizationError);
 
     // Unlock Gate 1 via verified Maintainer `ou_maint_1` and provision Code worktree
-    const postGateTask: ExecutionTaskState = {
+    const postGateTask: ExecutionChangeState = {
       slug: 'task-one',
       projectId: 'project-a',
       stage: 'coding',
@@ -372,7 +372,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     const specWt = await manager.provisionSpecWorktree({ project: projectA, slug: 'atomic-git-task' });
     const siblingSpecWt = await manager.provisionSpecWorktree({ project: projectA, slug: 'sibling-task' });
 
-    const task: ExecutionTaskState = {
+    const task: ExecutionChangeState = {
       slug: 'atomic-git-task',
       projectId: 'project-a',
       stage: 'coding',
@@ -381,7 +381,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
         gate1: { status: 'approved', approvedBy: 'ou_maint_1' },
       },
     };
-    const siblingTask: ExecutionTaskState = {
+    const siblingTask: ExecutionChangeState = {
       slug: 'sibling-task',
       projectId: 'project-a',
       stage: 'coding',
@@ -489,7 +489,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
 
   it('executes live /usr/bin/bwrap sandbox commands (verifying kernel isolation or clean host seccomp CLONE_NEWUSER detection) and store-backed executor preSyncGuard reporting', async () => {
     const specWt = await manager.provisionSpecWorktree({ project: projectA, slug: 'live-bwrap' });
-    const taskState = store.writeTaskState({
+    const taskState = store.writeChangeState({
       slug: 'live-bwrap',
       projectId: 'project-a',
       threadId: 'omt_live_1',
@@ -507,7 +507,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
       updatedAt: new Date().toISOString(),
     });
     const codeWt = await manager.provisionCodeWorktree({ project: projectA, task: taskState });
-    store.updateTaskState('project-a', 'live-bwrap', (cur) => ({
+    store.updateChangeState('project-a', 'live-bwrap', (cur) => ({
       ...cur,
       codeBranch: codeWt.branch,
       codeWorktreePath: codeWt.worktreePath,
@@ -516,7 +516,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     const liveRes = await sandbox.executeBash({
       specovoHome,
       project: projectA,
-      task: store.readTaskState('project-a', 'live-bwrap'),
+      task: store.readChangeState('project-a', 'live-bwrap'),
       stage: 'post_gate_1',
       command: [
         `echo "sandboxed" > "${path.join(codeWt.worktreePath, 'src', 'written.txt')}"`,
@@ -572,7 +572,7 @@ describe('BwrapSandbox & PreSyncSpecGuard (Task 2.2)', () => {
     await runGit(specWt.worktreePath, ['commit', '-m', 'plan(roles-iso): approved gate 1']);
     const gate1Sha = (await getRefSha(specWt.worktreePath, 'HEAD'))!;
 
-    const task: ExecutionTaskState = {
+    const task: ExecutionChangeState = {
       slug: 'roles-iso',
       projectId: 'project-a',
       stage: 'coding',

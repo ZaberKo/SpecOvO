@@ -60,11 +60,11 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       expect(sb.feishu.threadReplies[0]?.replyToMessageId).toBe('om_member_try_1');
       expect(sb.feishu.threadReplies[0]?.text).toContain('Project Maintainer');
 
-      // Zero Spec Repo, zero Cloud Docs folders, zero TaskState, zero durable dir
+      // Zero Spec Repo, zero Cloud Docs folders, zero ChangeState, zero durable dir
       const specRepoPath = sb.store.paths.specRepoDir('greenfield-app');
       expect(await isGitRepository(specRepoPath)).toBe(false);
       expect(sb.feishu.folders.size).toBe(0);
-      expect(sb.store.listTaskSlugs('greenfield-app')).toEqual([]);
+      expect(sb.store.listChangeSlugs('greenfield-app')).toEqual([]);
       await expect(fs.access(sb.store.paths.durableDir('greenfield-app'))).rejects.toThrow();
       expect(sb.store.readProjectConfig('greenfield-app').initialized).toBe(false);
     } finally {
@@ -177,7 +177,7 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       expect(sub.riskTier).toBe('yellow'); // Global Updates require explicit Maintainer confirmation!
 
       // Tick yellow checker & approve baseline Spec
-      const initTask = sb.store.readTaskState('greenfield-app', INITIALIZATION_TASK_SLUG);
+      const initTask = sb.store.readChangeState('greenfield-app', INITIALIZATION_TASK_SLUG);
       const decisionId = initTask.flaggedDecisions[0]!;
 
       await runtime.handleCardAction({
@@ -217,7 +217,7 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       expect(sb.store.readProjectConfig('greenfield-app').initialized).toBe(true);
       expect(initializedNotifications).toEqual(['greenfield-app']);
 
-      const mergedInitTask = sb.store.readTaskState('greenfield-app', INITIALIZATION_TASK_SLUG);
+      const mergedInitTask = sb.store.readChangeState('greenfield-app', INITIALIZATION_TASK_SLUG);
       expect(mergedInitTask.stage).toBe('merged');
       expect(mergedInitTask.specCommitSha).toBeTruthy();
       expect(mergedInitTask.codeCommitSha).toBeUndefined();
@@ -257,10 +257,10 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       });
 
       const activeSlugs = sb.store
-        .listTaskSlugs('greenfield-app')
+        .listChangeSlugs('greenfield-app')
         .filter((s) => s !== INITIALIZATION_TASK_SLUG);
       expect(activeSlugs).toHaveLength(1);
-      expect(sb.store.readTaskState('greenfield-app', activeSlugs[0]!).stage).toBe('intake');
+      expect(sb.store.readChangeState('greenfield-app', activeSlugs[0]!).stage).toBe('intake');
     } finally {
       await runtime.dispose();
     }
@@ -356,7 +356,7 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       expect(probedRepos).toEqual([sb.targetRepoPath]);
 
       // Verify grill.md was written inside the initialization Spec worktree (never Target Code Repo!)
-      const initSpecWt = sb.store.readTaskState(
+      const initSpecWt = sb.store.readChangeState(
         'legacy-billing',
         INITIALIZATION_TASK_SLUG,
       ).specWorktreePath!;
@@ -474,7 +474,7 @@ describe('Task 5.2: Maintainer-Only First-Time @Bot Project Initialization Workf
       });
       await runtime.gate.whenIdle();
 
-      const afterRev = sb.store.readTaskState('legacy-billing', INITIALIZATION_TASK_SLUG);
+      const afterRev = sb.store.readChangeState('legacy-billing', INITIALIZATION_TASK_SLUG);
       expect(afterRev.stage).toBe('plan_review');
       expect(afterRev.revisionRound).toBe(2);
       expect(sb.feishu.solvedCommentIds.some((s) => s.commentId === 'cmt_legacy_1')).toBe(true);

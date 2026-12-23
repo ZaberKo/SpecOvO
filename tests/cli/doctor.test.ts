@@ -101,7 +101,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(check(report, `config.tasks.${PROJECT_ID}`).message).toContain('1 task state file(s) valid');
     const skillsCheck = check(report, 'config.skills');
     expect(skillsCheck.message).toContain(
-      '14 bundled platform skills (6 workflow + 1 subagent + 7 development)',
+      '15 bundled platform skills (7 workflow + 1 subagent + 7 development)',
     );
     expect(skillsCheck.details?.workflowSkills).toEqual([
       'workflow/spec-bootstrap',
@@ -110,6 +110,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
       'workflow/spec-apply',
       'workflow/spec-verify',
       'workflow/spec-sync',
+      'workflow/feishu-control',
     ]);
     expect(skillsCheck.details?.subagentSkills).toEqual(['subagent/coding-harnesses']);
     expect(skillsCheck.details?.developmentSkills).toEqual([
@@ -166,7 +167,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     const tasksCheck = check(second, `config.tasks.${PROJECT_ID}`);
     expect(tasksCheck.status).toBe('fail');
     expect(tasksCheck.message).toContain('bad-task.jsonc');
-    expect(tasksCheck.message).toContain('TaskState schema validation failed');
+    expect(tasksCheck.message).toContain('ChangeState schema validation failed');
     expect(tasksCheck.message).toContain('/threadId');
   });
 

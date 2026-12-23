@@ -46,6 +46,7 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
       'spec-apply',
       'spec-verify',
       'spec-sync',
+      'feishu-control',
     ]);
     expect(SUBAGENT_SKILL_NAMES).toEqual(['coding-harnesses']);
     expect(CODING_HARNESS_REFERENCE_NAMES).toEqual(['claude', 'codex', 'agy', 'pi']);
@@ -59,8 +60,8 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
       'fix-root-causes-and-clean',
     ]);
     expect(CURATED_SKILL_NAMES).toEqual(DEVELOPMENT_SKILL_NAMES);
-    expect(ALL_PLATFORM_SKILLS).toHaveLength(14);
-    expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(14);
+    expect(ALL_PLATFORM_SKILLS).toHaveLength(15);
+    expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(15);
     expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(12);
 
     // Legacy `SPECOVO_HOME/skills/cli/` MUST NOT exist!
@@ -325,7 +326,7 @@ exit 1
     const project = store.readProjectConfig('proj-skills');
     const wm = new DualWorktreeManager({ store });
     const specWt = await wm.provisionSpecWorktree({ project, slug: 'add-auth' });
-    const savedTask = store.writeTaskState({
+    const savedTask = store.writeChangeState({
       slug: 'add-auth',
       projectId: 'proj-skills',
       threadId: 'omt_skills_1',
@@ -343,7 +344,7 @@ exit 1
       updatedAt: new Date().toISOString(),
     });
     const codeWt = await wm.provisionCodeWorktree({ project, task: savedTask });
-    const task = store.updateTaskState('proj-skills', 'add-auth', (cur) => ({
+    const task = store.updateChangeState('proj-skills', 'add-auth', (cur) => ({
       ...cur,
       codeBranch: codeWt.branch,
       codeWorktreePath: codeWt.worktreePath,

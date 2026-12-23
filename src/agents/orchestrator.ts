@@ -57,7 +57,7 @@ import {
   type ResolvedEffectiveConfig,
   type ResolvedWorkflowRoleConfig,
   type RuntimeDevelopmentOverrides,
-  type TaskState,
+  type ChangeState,
   type WorkflowCompactionSettings,
 } from '../storage/index.js';
 import {
@@ -97,7 +97,7 @@ import {
   type ProvisionedProjectWorkspace,
   type SandboxCeilingStage,
   type SandboxedBashExecutor,
-  type TaskLifecycleStage,
+  type ChangeLifecycleStage,
   type WorktreeLifecyclePort,
 } from './types.js';
 
@@ -519,7 +519,7 @@ export type DurableThreadWorkflowState = {
   projectId: string;
   threadId: string;
   requesterId: string;
-  stage: TaskLifecycleStage;
+  stage: ChangeLifecycleStage;
   sandboxStage: SandboxCeilingStage;
   changeSlug: string | null;
   specWorktreePath: string | null;
@@ -659,6 +659,7 @@ interface ActiveOrchestratorSession {
   currentRuntimeOverrides?: RuntimeDevelopmentOverrides;
   currentTurnSenderId?: string;
   currentTurnSenderIsAuthorized: boolean;
+  currentExtraBashEnv?: Readonly<Record<string, string>>;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
   turnRepliedSubagent: boolean;
   turnSteeredSubagent: boolean;
@@ -695,7 +696,7 @@ export interface ThreadOrchestratorManagerOptions {
   readonly taskDevelopmentOverrides?: (
     projectId: string,
     changeSlug: string,
-  ) => Pick<TaskState, 'coder' | 'reviewer'> | undefined;
+  ) => Pick<ChangeState, 'coder' | 'reviewer'> | undefined;
   readonly globalAdmins?: readonly string[] | (() => readonly string[]);
   readonly bashExecutor: SandboxedBashExecutor;
   readonly worktreePort: WorktreeLifecyclePort;
@@ -725,6 +726,7 @@ export interface HandleThreadMessageInput {
   readonly coderOverride?: DevelopmentRoleConfig;
   readonly reviewerOverride?: DevelopmentRoleConfig;
   readonly herdrController?: TaskHerdrSessionController;
+  readonly extraBashEnv?: Readonly<Record<string, string>>;
   readonly allowBatchQuestions?: boolean;
   readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
   readonly signal?: AbortSignal;
@@ -791,6 +793,26 @@ export class ThreadOrchestratorManager {
     this.approvedSpecCommitRecorder = options.onApprovedSpecCommit;
     this.taskDevelopmentOverrideRecorder = options.onTaskDevelopmentOverride;
     this.asyncSubagentCompletionHandler = options.onAsyncSubagentCompleted;
+  }
+
+  /**
+   * Promotes an active pre-change bound-group thread session into a tracked Spec-as-Source
+   * change in-place (invoked immediately when `specovo-bot workflow start <slug>` succeeds).
+   */
+  public promoteThreadToChange(
+    projectId: string,
+    threadId: string,
+    changeSlug: string,
+    specWorktreePath: string,
+  ): void {
+    const key = this.sessionKey(projectId, threadId);
+    const session = this.activeSessions.get(key);
+    if (!session) {
+      return;
+    }
+    session.currentChangeSlug = changeSlug;
+    session.currentSpecWorktreePath = specWorktreePath;
+    session.currentSandboxStage = 'pre_gate_1';
   }
 
   public setApprovedSpecCommitRecorder(
@@ -889,7 +911,7 @@ export class ThreadOrchestratorManager {
   private readTaskDevelopmentOverrides(
     projectId: string,
     changeSlug?: string,
-  ): Pick<TaskState, 'coder' | 'reviewer'> | undefined {
+  ): Pick<ChangeState, 'coder' | 'reviewer'> | undefined {
     if (!changeSlug) {
       return undefined;
     }
@@ -906,7 +928,7 @@ export class ThreadOrchestratorManager {
       );
       if (fsSync.existsSync(statePath)) {
         const store = new SpecovoStore({ homeDir: this.options.specovoHome });
-        const task = store.readTaskState(projectId, changeSlug);
+        const task = store.readChangeState(projectId, changeSlug);
         return {
           ...(task.coder ? { coder: task.coder } : {}),
           ...(task.reviewer ? { reviewer: task.reviewer } : {}),
@@ -1006,7 +1028,7 @@ export class ThreadOrchestratorManager {
         );
         if (fsSync.existsSync(statePath)) {
           const store = new SpecovoStore({ homeDir: this.options.specovoHome });
-          store.updateTaskState(input.projectId, input.changeSlug, (current) => ({
+          store.updateChangeState(input.projectId, input.changeSlug, (current) => ({
             ...current,
             ...(merged?.coder ? { coder: { ...(current.coder ?? {}), ...merged.coder } } : {}),
             ...(merged?.reviewer
@@ -1415,6 +1437,7 @@ export class ThreadOrchestratorManager {
             changeSlug: active?.currentChangeSlug,
             specWorktreePath: active?.currentSpecWorktreePath,
             codeWorktreePath: active?.currentCodeWorktreePath,
+            ...(active?.currentExtraBashEnv ? { env: active.currentExtraBashEnv } : {}),
           };
         },
       });
@@ -2064,6 +2087,7 @@ export class ThreadOrchestratorManager {
     session.turnSpawnedAsyncSubagentId = undefined;
     session.turnUpdatedSpecCommitSha = undefined;
     session.currentTurnSenderId = senderId;
+    session.currentExtraBashEnv = input.extraBashEnv;
     session.currentRuntimeOverrides =
       input.coderOverride || input.reviewerOverride
         ? {

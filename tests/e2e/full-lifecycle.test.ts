@@ -746,6 +746,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           auditorModel,
           bashExecutor,
           orchestrateLifecycleViaBot: false,
+          lazyChangeIntake: false,
           legacyBootstrapSkill,
           resolveMemberName,
           heartbeatIntervalMs: 30,
@@ -793,11 +794,16 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         expect(nonAdminBind.kind).toBe('denied_unbound_non_admin');
         expect(store.getProject('billing-svc')).toBeUndefined();
 
-        // 1B. Global Admin (`ou_global_admin`) posts zero-path `@Bot bind billing-svc` -> registers `billing-svc` under `reposDir`!
+        // 1B. Global Admin (`ou_global_admin`) naturally asks `@Bot` to bind `billing-svc` -> Orchestrator invokes `specovo-bot workflow bind billing-svc`!
         fauxOrch.setResponses([
+          fauxAssistantMessage(
+            [fauxToolCall('bash', { command: 'specovo-bot workflow bind billing-svc' })],
+            { stopReason: 'toolUse' },
+          ),
           fauxAssistantMessage(
             'Registered `billing-svc` and started foundational Spec interview.\n\n❓ **Billing Currency**: Will invoices be denominated strictly in integer cents?',
           ),
+          fauxAssistantMessage(''),
         ]);
         const adminBind = await gateway1.router.handleIncomingEvent(
           buildGroupMentionEvent({
@@ -806,10 +812,10 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
             chatId: 'oc_billing_group',
             senderId: 'ou_global_admin',
             botOpenId: GLOBAL_BOT_OPEN_ID,
-            text: 'bind billing-svc',
+            text: 'Bind this group to billing-svc',
           }),
         );
-        expect(adminBind.kind).toBe('registered_new_project');
+        expect(adminBind.kind).toBe('routed_unbound_group');
         expect(store.readProjectConfig('billing-svc')).toMatchObject({
           id: 'billing-svc',
           repoPath: billingRepoPath,
@@ -899,7 +905,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           },
         );
         expect(flagsBaselineSub.riskTier).toBe('yellow');
-        const flagsInitDecisionId = store.readTaskState(
+        const flagsInitDecisionId = store.readChangeState(
           'greenfield-flags',
           INITIALIZATION_TASK_SLUG,
         ).flaggedDecisions[0]!;
@@ -992,7 +998,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
             },
           },
         );
-        const exportInitFlagged = store.readTaskState(
+        const exportInitFlagged = store.readChangeState(
           'legacy-export',
           INITIALIZATION_TASK_SLUG,
         ).flaggedDecisions;
@@ -1140,7 +1146,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         expect(intakeOutcome.kind).toBe('routed_to_orchestrator');
         expect(capturedSearchToolOutput).toContain('Excel on Windows garbles UTF-8 CSV exports');
 
-        const taskAAfterIntake = store.readTaskState('legacy-export', 'task-a-bom');
+        const taskAAfterIntake = store.readChangeState('legacy-export', 'task-a-bom');
         expect(taskAAfterIntake.stage).toBe('intake');
         expect(taskAAfterIntake.specWorktreePath).toBeTruthy();
         expect(taskAAfterIntake.codeWorktreePath).toBeUndefined();
@@ -1350,7 +1356,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           'cmt_e2e_1',
           'cmt_e2e_2',
         ]);
-        const taskARound2 = store.readTaskState('legacy-export', 'task-a-bom');
+        const taskARound2 = store.readChangeState('legacy-export', 'task-a-bom');
         expect(taskARound2.stage).toBe('plan_review');
         expect(taskARound2.revisionRound).toBe(2);
 
@@ -1393,9 +1399,9 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           },
         });
         expect(untickedApprove?.toast?.type).toBe('warning');
-        expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('plan_review');
+        expect(store.readChangeState('legacy-export', 'task-a-bom').stage).toBe('plan_review');
 
-        for (const decisionId of store.readTaskState('legacy-export', 'task-a-bom')
+        for (const decisionId of store.readChangeState('legacy-export', 'task-a-bom')
           .flaggedDecisions) {
           await invokeGatewayCardAction(gateway1, 'legacy-export', {
             operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
@@ -1442,7 +1448,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         // =====================================================================
         await taskAFirstCoderStarted;
         expect(activeRuntime.gate.isExecutionRunning('legacy-export', 'task-a-bom')).toBe(true);
-        const runningTaskA = store.readTaskState('legacy-export', 'task-a-bom');
+        const runningTaskA = store.readChangeState('legacy-export', 'task-a-bom');
         const firstCodeWorktreePath = runningTaskA.codeWorktreePath!;
         expect(firstCodeWorktreePath).toBeTruthy();
         expect(runningTaskA.gate1ApprovedSpecCommitSha).toMatch(/^[0-9a-f]{40}$/);
@@ -1543,7 +1549,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           .map((r) => r.env!.SPECOVO_CLI_SESSION_ID!);
         expect(new Set(taskACliSessions).size).toBe(taskACliSessions.length);
 
-        const taskAAtGate2 = store.readTaskState('legacy-export', 'task-a-bom');
+        const taskAAtGate2 = store.readChangeState('legacy-export', 'task-a-bom');
         expect(taskAAtGate2.stage).toBe('outcome_review');
         expect(taskAAtGate2.codeWorktreePath).toBe(firstCodeWorktreePath);
         expect(taskAAtGate2.riskTier).toBe('yellow');
@@ -1562,7 +1568,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         );
         expect(overlapNotice.some((o) => o.siblingSlug === 'task-a-bom')).toBe(true);
 
-        const taskB = await activeRuntime.gate.startTaskIntake({
+        const taskB = await activeRuntime.gate.startChangeIntake({
           projectId: 'legacy-export',
           slug: 'task-b-quoting',
           threadId: 'omt_task_b',
@@ -1574,7 +1580,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         });
 
         // Persist user natural-language `coder` (`pi / openai-codex/gpt-5 / high`) & `reviewer` (`codex`) override on Task B!
-        store.updateTaskState('legacy-export', 'task-b-quoting', (cur) => ({
+        store.updateChangeState('legacy-export', 'task-b-quoting', (cur) => ({
           ...cur,
           coder: { harness: 'pi', model: 'openai-codex/gpt-5', thinkingLevel: 'high' },
           reviewer: { harness: 'codex' },
@@ -1632,7 +1638,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           },
         });
         await activeRuntime.gate.whenIdle();
-        expect(store.readTaskState('legacy-export', 'task-b-quoting').stage).toBe('outcome_review');
+        expect(store.readChangeState('legacy-export', 'task-b-quoting').stage).toBe('outcome_review');
 
         // Verify Task B's natural-language `pi` coder override reached the execution harness (`SPECOVO_CLI_HARNESS=pi`)!
         const taskBCoderRequests = recordedBashRequests.filter(
@@ -1645,7 +1651,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         expect(taskBCoderRequests[0]?.command).toContain("'pi' '--model' 'openai-codex/gpt-5'");
 
         // Task B's natural-language override is persisted in state/task-b-quoting.jsonc!
-        expect(store.readTaskState('legacy-export', 'task-b-quoting').coder).toMatchObject({
+        expect(store.readChangeState('legacy-export', 'task-b-quoting').coder).toMatchObject({
           harness: 'pi',
           model: 'openai-codex/gpt-5',
           thinkingLevel: 'high',
@@ -1675,7 +1681,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           },
         });
         expect(memberTry?.toast?.type).toBe('error');
-        expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
+        expect(store.readChangeState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
 
         // Maintainer Alice attempts direct approve on `🟡` Task A without ticking checkers -> blocked!
         const uncheckedTry = await invokeGatewayCardAction(gateway1, 'legacy-export', {
@@ -1692,10 +1698,10 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           },
         });
         expect(uncheckedTry?.toast?.type).toBe('warning');
-        expect(store.readTaskState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
+        expect(store.readChangeState('legacy-export', 'task-a-bom').stage).toBe('outcome_review');
 
         // Maintainer Alice ticks every flagged yellow decision and approves Gate 2 on Task A!
-        const taskABeforeGate2Approve = store.readTaskState('legacy-export', 'task-a-bom');
+        const taskABeforeGate2Approve = store.readChangeState('legacy-export', 'task-a-bom');
         for (const decisionId of taskABeforeGate2Approve.flaggedDecisions) {
           await invokeGatewayCardAction(gateway1, 'legacy-export', {
             operator: { open_id: 'ou_maint_a', name: 'Maintainer Alice' },
@@ -1728,7 +1734,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         });
         await activeRuntime.gate.whenIdle();
 
-        const mergedTaskA = store.readTaskState('legacy-export', 'task-a-bom');
+        const mergedTaskA = store.readChangeState('legacy-export', 'task-a-bom');
         expect(mergedTaskA.stage).toBe('merged');
         expect(mergedTaskA.specCommitSha).toBeTruthy();
         expect(mergedTaskA.codeCommitSha).toBeTruthy();
@@ -1764,7 +1770,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         expect(reconciliationCoderRan).toBe(true);
         expect(reconciliationReviewerRan).toBe(true);
 
-        const mergedTaskB = store.readTaskState('legacy-export', 'task-b-quoting');
+        const mergedTaskB = store.readChangeState('legacy-export', 'task-b-quoting');
         expect(mergedTaskB.stage).toBe('merged');
         expect(mergedTaskB.specCommitSha).toBeTruthy();
         expect(mergedTaskB.codeCommitSha).toBeTruthy();
@@ -1820,7 +1826,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
         });
         expect(revertOk.ok).toBe(true);
 
-        const revertedTaskB = store.readTaskState('legacy-export', 'task-b-quoting');
+        const revertedTaskB = store.readChangeState('legacy-export', 'task-b-quoting');
         expect(revertedTaskB.stage).toBe('reverted');
         expect(revertedTaskB.revertSpecCommitSha).toBeTruthy();
         expect(revertedTaskB.revertCodeCommitSha).toBeTruthy();
@@ -1857,7 +1863,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           }),
         );
 
-        const rolloutTask = store.readTaskState('greenfield-flags', 'add-rollout-rule');
+        const rolloutTask = store.readChangeState('greenfield-flags', 'add-rollout-rule');
         await writeChangeFilesInWorktree({
           specWorktreePath: rolloutTask.specWorktreePath!,
           slug: 'add-rollout-rule',
@@ -1909,7 +1915,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           },
         });
         await restartTaskCoderStarted;
-        expect(store.readTaskState('greenfield-flags', 'add-rollout-rule').stage).toBe('coding');
+        expect(store.readChangeState('greenfield-flags', 'add-rollout-rule').stage).toBe('coding');
 
         // 7A. Verify `specovo doctor` and `specovo status` (both programmatic & real built `dist/cli/bin.js`)!
         const doctorOut = new MemoryStream();
@@ -1996,6 +2002,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           auditorModel,
           bashExecutor,
           orchestrateLifecycleViaBot: false,
+          lazyChangeIntake: false,
           legacyBootstrapSkill,
           resolveMemberName,
           progressHeartbeatIntervalMs: 40,
@@ -2034,7 +2041,7 @@ describe('Comprehensive End-to-End Single-Global-Bot & Symmetric Config Lifecycl
           },
         ]);
 
-        const persistedRollout = store.readTaskState('greenfield-flags', 'add-rollout-rule');
+        const persistedRollout = store.readChangeState('greenfield-flags', 'add-rollout-rule');
         const gateway2 = daemon2.getGateway() as unknown as MultiProjectFeishuGateway;
         await gateway2.router.handleIncomingEvent(
           buildGroupPlainEvent({

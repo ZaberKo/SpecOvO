@@ -16,6 +16,7 @@ export const WORKFLOW_SKILL_NAMES = [
   'spec-apply',
   'spec-verify',
   'spec-sync',
+  'feishu-control',
 ] as const;
 
 export const SUBAGENT_SUPERVISION_WORKFLOW_SKILL_NAMES = [

@@ -830,7 +830,7 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
       },
     });
     const nowIso = new Date().toISOString();
-    store.writeTaskState({
+    store.writeChangeState({
       slug: 'fix-export',
       projectId: 'proj-store',
       threadId: 'omt_store_1',
@@ -960,7 +960,7 @@ describe('Task 12.3: Persistent Per-Thread Orchestrator with 3 Minimal Inter-Age
     expect(subCalls[0]!.prompt).toContain('"harness": "codex"');
 
     // 3. Task state persisted `coder` & `reviewer` overrides while global & project `config.jsonc` stayed untouched!
-    const persistedTask = store.readTaskState('proj-store', 'fix-export');
+    const persistedTask = store.readChangeState('proj-store', 'fix-export');
     expect(persistedTask.coder).toEqual({
       harness: 'pi',
       model: 'openai-codex/gpt-5',

@@ -29,7 +29,7 @@ export {
   buildProjectDashboardCard,
   DASHBOARD_CARD_ACTIONS,
   DASHBOARD_PAGE_SIZE,
-  filterTasksByDashboardTab,
+  filterChangesByDashboardTab,
   ProjectDashboardController,
   type BuildProjectDashboardCardParams,
   type DashboardPendingConfirm,

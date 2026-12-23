@@ -11,7 +11,7 @@ import {
   DEFAULT_PRE_INIT_BLOCK_REPLY,
   GlobalFeishuGateway,
   MultiProjectFeishuGateway,
-  parseUnboundBindArguments,
+  validateUnboundBindTarget,
   type DirectMessageEvent,
   type FeishuWsClientLike,
 } from "../../../src/feishu/gateway/index.js";
@@ -21,6 +21,7 @@ import type {
   FeishuSdkClient,
   ProjectRoleRoster,
   RoutedOrchestratorTurn,
+  UnboundGroupTurn,
 } from "../../../src/feishu/types.js";
 import { MissingSecretEnvError, SpecovoStore, StorageError } from "../../../src/storage/index.js";
 
@@ -476,9 +477,10 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       },
     });
     expect(p2pOutcome).toEqual({
-      kind: "ignored_unbound_chat",
+      kind: "routed_dm",
       messageId: "om_dm_msg_1",
       chatId: "oc_p2p_admin",
+      senderId: "ou_global_admin",
     });
     expect(dmEvents).toHaveLength(1);
     expect(dmEvents[0]?.projectId).toBe("");
@@ -901,12 +903,16 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     });
 
     const turns: RoutedOrchestratorTurn[] = [];
+    const unboundTurns: UnboundGroupTurn[] = [];
     const registeredProjects: FeishuProjectBinding[] = [];
 
     const gateway = new GlobalFeishuGateway({
       store,
       onOrchestratorTurn: (turn) => {
         turns.push(turn);
+      },
+      onUnboundGroupTurn: (turn) => {
+        unboundTurns.push(turn);
       },
       onProjectRegistered: (project) => {
         registeredProjects.push(project);
@@ -980,7 +986,7 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     }
     await expect(fs.stat(secretProbePath)).rejects.toThrow();
 
-    // 3. `globalAdmin` supplies a host filesystem path (`/etc/secret` or `~/other/repo`) -> rejected without probing!
+    // 3. `globalAdmin` supplies a host filesystem path (`/etc/secret`) -> deterministic backend rejects it without probing!
     const hostPathOutcome = await gateway.router.handleIncomingEvent({
       event_id: "evt_unbound_host_path",
       sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
@@ -993,12 +999,22 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
         mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
       },
     });
-    expect(hostPathOutcome.kind).toBe("prompted_unbound_repo_path");
+    expect(hostPathOutcome.kind).toBe("routed_unbound_group");
+    expect(unboundTurns).toHaveLength(1);
+    const hostPathBindRes = await gateway.router.bindUnboundGroupProject({
+      chatId: "oc_new_billing",
+      messageId: "om_unbound_prompt_1",
+      senderId: "ou_global_admin",
+      target: "/etc/secret",
+    });
+    expect(hostPathBindRes.ok).toBe(false);
+    if (!hostPathBindRes.ok) {
+      expect(hostPathBindRes.reason).toContain("Server filesystem paths cannot be specified");
+      expect(hostPathBindRes.reason).not.toContain("pnpm specovo init");
+    }
     expect(store.listProjects()).toHaveLength(0);
-    expect(mockEnv.repliesSent).toHaveLength(2);
-    expect(JSON.parse(mockEnv.repliesSent[1]!.content).text).toContain("pnpm specovo init");
 
-    // 4. `globalAdmin` registers pre-existing `<reposDir>/billing` via zero-path `@Bot bind billing`!
+    // 4. `globalAdmin` registers pre-existing `<reposDir>/billing` via natural-language unbound turn -> `bindUnboundGroupProject`!
     await globalConn.eventDispatcher.invoke(
       {
         schema: "2.0",
@@ -1010,13 +1026,27 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
             chat_id: "oc_new_billing",
             chat_type: "group",
             message_type: "text",
-            content: JSON.stringify({ text: `@_user_1 bind billing` }),
+            content: JSON.stringify({ text: `@_user_1 帮我绑定 billing 项目` }),
             mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
           },
         },
       },
       { needCheck: false },
     );
+    const billingTurn = unboundTurns.at(-1)!;
+    const billingBindRes = await gateway.router.bindUnboundGroupProject({
+      chatId: billingTurn.chatId,
+      messageId: billingTurn.messageId,
+      rootMessageId: billingTurn.rootMessageId,
+      threadId: billingTurn.threadId,
+      eventId: billingTurn.eventId,
+      senderId: billingTurn.senderId,
+      target: "billing",
+      originalText: billingTurn.text,
+      rawText: billingTurn.rawText,
+      timestamp: billingTurn.timestamp,
+    });
+    expect(billingBindRes.ok).toBe(true);
 
     // Verify `projects/billing/project.jsonc` was created, roles synced, and onboarding turn fired!
     const createdBilling = store.readProjectConfig("billing");
@@ -1061,20 +1091,14 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(turns[1]?.threadId).toBe(turns[0]?.threadId);
     expect(turns[1]?.isInitialization).toBe(true);
 
-    // 5. `globalAdmin` creates a brand-new greenfield repo via zero-path `@Bot bind new-payments`!
-    const greenfieldOutcome = await gateway.router.handleIncomingEvent({
-      event_id: "evt_greenfield_register",
-      sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
-      message: {
-        message_id: "om_greenfield_1",
-        chat_id: "oc_greenfield_group",
-        chat_type: "group",
-        message_type: "text",
-        content: JSON.stringify({ text: `@_user_1 bind new-payments` }),
-        mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
-      },
+    // 5. `globalAdmin` creates a brand-new greenfield repo via `bindUnboundGroupProject`!
+    const greenfieldRes = await gateway.router.bindUnboundGroupProject({
+      chatId: "oc_greenfield_group",
+      messageId: "om_greenfield_1",
+      senderId: "ou_global_admin",
+      target: "new-payments",
     });
-    expect(greenfieldOutcome.kind).toBe("registered_new_project");
+    expect(greenfieldRes.ok).toBe(true);
     const greenfieldProject = store.readProjectConfig("new-payments");
     expect(greenfieldProject.repoPath).toBe(path.join(managedReposDir, "new-payments"));
     expect(greenfieldProject.baseBranch).toBe("main");
@@ -1106,24 +1130,17 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     const addr = gitHttpServer.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
     try {
-      const cloneOutcome = await gateway.router.handleIncomingEvent({
-        event_id: "evt_clone_register",
-        sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
-        message: {
-          message_id: "om_clone_reg_1",
-          chat_id: "oc_cloned_group",
-          chat_type: "group",
-          message_type: "text",
-          content: JSON.stringify({
-            text: `@_user_1 init http://127.0.0.1:${port}/billing.git --id billing-clone`,
-          }),
-          mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
-        },
+      const cloneRes = await gateway.router.bindUnboundGroupProject({
+        chatId: "oc_cloned_group",
+        messageId: "om_clone_reg_1",
+        senderId: "ou_global_admin",
+        target: `http://127.0.0.1:${port}/billing.git`,
+        projectId: "billing-clone",
       });
 
-      expect(cloneOutcome.kind).toBe("registered_new_project");
-      if (cloneOutcome.kind === "registered_new_project") {
-        expect(cloneOutcome.projectId).toBe("billing-clone");
+      expect(cloneRes.ok).toBe(true);
+      if (cloneRes.ok) {
+        expect(cloneRes.projectId).toBe("billing-clone");
       }
       const clonedProject = store.readProjectConfig("billing-clone");
       expect(clonedProject.repoPath).toBe(path.join(managedReposDir, "billing-clone"));
@@ -1136,14 +1153,17 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     gateway.stopAll();
   });
 
-  it("parses zero-path bind arguments deterministically and fails closed on host paths, missing FEISHU_APP_SECRET, unconfigured appId, duplicate chatId, or overlapping repoPath", async () => {
-    expect(parseUnboundBindArguments("bind --branch main core")).toEqual({
+  it("validates zero-path bind targets deterministically and fails closed on host paths, missing FEISHU_APP_SECRET, unconfigured appId, duplicate chatId, or overlapping repoPath", async () => {
+    expect(validateUnboundBindTarget({ target: "core", baseBranch: "main" })).toEqual({
       ok: true,
       projectId: "core",
       explicitBranch: "main",
     });
     expect(
-      parseUnboundBindArguments("https://github.com/acme/svc.git --branch=develop"),
+      validateUnboundBindTarget({
+        target: "https://github.com/acme/svc.git",
+        baseBranch: "develop",
+      }),
     ).toEqual({
       ok: true,
       projectId: "svc",
@@ -1151,22 +1171,25 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       explicitBranch: "develop",
     });
     expect(
-      parseUnboundBindArguments("bind git@github.com:acme/api-server.git --id custom-api"),
+      validateUnboundBindTarget({
+        target: "git@github.com:acme/api-server.git",
+        projectId: "custom-api",
+      }),
     ).toEqual({
       ok: true,
       projectId: "custom-api",
       gitUrl: "git@github.com:acme/api-server.git",
       explicitId: "custom-api",
     });
-    expect(parseUnboundBindArguments("bind /srv/repos/core").ok).toBe(false);
-    expect(parseUnboundBindArguments("bind ~/repos/core").ok).toBe(false);
-    expect(parseUnboundBindArguments("bind ../escape").ok).toBe(false);
-    expect(parseUnboundBindArguments("bind file:///etc/passwd").ok).toBe(false);
-    expect(parseUnboundBindArguments("bind file:///srv/repos/core").ok).toBe(false);
-    expect(parseUnboundBindArguments("--upload-pack=evil core").ok).toBe(false);
-    expect(parseUnboundBindArguments("relative/path").ok).toBe(false);
+    expect(validateUnboundBindTarget({ target: "/srv/repos/core" }).ok).toBe(false);
+    expect(validateUnboundBindTarget({ target: "~/repos/core" }).ok).toBe(false);
+    expect(validateUnboundBindTarget({ target: "../escape" }).ok).toBe(false);
+    expect(validateUnboundBindTarget({ target: "file:///etc/passwd" }).ok).toBe(false);
+    expect(validateUnboundBindTarget({ target: "file:///srv/repos/core" }).ok).toBe(false);
+    expect(validateUnboundBindTarget({ target: "--upload-pack=evil" }).ok).toBe(false);
+    expect(validateUnboundBindTarget({ target: "relative/path" }).ok).toBe(false);
 
-    // Dynamic bot display name (`app_name` from `/open-apis/bot/v3/info`) renders `@SpecOvO` instead of hardcoded `@Bot`
+    // Dynamic bot display name (`app_name` from `/open-apis/bot/v3/info`) renders `@SpecOvO` naturally without rigid `@Bot bind` syntax
     const namedEnv = createMockGlobalFeishuEnv({ botOpenId: "ou_global_bot" });
     (namedEnv.client as unknown as { request: (opts: { url: string }) => Promise<unknown> }).request = async (opts) => {
       if (opts.url === "/open-apis/bot/v3/info") {
@@ -1182,7 +1205,7 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     });
     await namedGateway.startAll();
     expect(namedGateway.getBotName()).toBe("SpecOvO");
-    const invalidBindOutcome = await namedGateway.router.handleIncomingEvent({
+    const fallbackPromptOutcome = await namedGateway.router.handleIncomingEvent({
       event_id: "evt_named_bot_prompt",
       sender: { sender_type: "user", sender_id: { open_id: "ou_global_admin" } },
       message: {
@@ -1190,13 +1213,14 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
         chat_id: "oc_named_unbound",
         chat_type: "group",
         message_type: "text",
-        content: JSON.stringify({ text: "@_user_1 bind /etc/secret" }),
+        content: JSON.stringify({ text: "@_user_1 hello" }),
         mentions: [{ key: "@_user_1", id: { open_id: "ou_global_bot" } }],
       },
     });
-    expect(invalidBindOutcome.kind).toBe("prompted_unbound_repo_path");
-    expect(namedEnv.repliesSent.at(-1)?.content).toContain("@SpecOvO bind my-app");
+    expect(fallbackPromptOutcome.kind).toBe("prompted_unbound_repo_path");
+    expect(namedEnv.repliesSent.at(-1)?.content).toContain("@SpecOvO");
     expect(namedEnv.repliesSent.at(-1)?.content).not.toContain("@Bot");
+    expect(namedEnv.repliesSent.at(-1)?.content).not.toContain("bind my-app");
     namedGateway.stopAll();
 
     const mockEnv = createMockGlobalFeishuEnv({ botOpenId: "ou_global_bot" });

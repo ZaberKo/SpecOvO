@@ -1,10 +1,16 @@
+import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
 import { describe, expect, it, vi } from "vitest";
 import {
   SpecovoDaemon,
@@ -23,7 +29,6 @@ import {
   ProjectDashboardController,
 } from "../../../src/feishu/cards/index.js";
 import {
-  parsePanelCommand,
   type FeishuWsClientLike,
   type MultiProjectFeishuGateway,
 } from "../../../src/feishu/gateway/index.js";
@@ -37,7 +42,7 @@ import type {
 import {
   createDefaultGlobalConfig,
   SpecovoStore,
-  type TaskState,
+  type ChangeState,
 } from "../../../src/storage/index.js";
 
 function createPanelMockClient() {
@@ -294,7 +299,7 @@ function makeSeededStore(prefix: string) {
   return { root, homeDir, repoDir, store };
 }
 
-function makeTask(overrides: Partial<TaskState> & { slug: string }): TaskState {
+function makeTask(overrides: Partial<ChangeState> & { slug: string }): ChangeState {
   const now = overrides.updatedAt ?? "2026-12-23T03:00:00.000Z";
   return {
     projectId: "demo-app",
@@ -313,13 +318,7 @@ function makeTask(overrides: Partial<TaskState> & { slug: string }): TaskState {
 }
 
 describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dashboard)", () => {
-  it("parses panel utility commands and CLI args deterministically", () => {
-    expect(parsePanelCommand("config")).toBe("config");
-    expect(parsePanelCommand(" /Config ")).toBe("config");
-    expect(parsePanelCommand("board")).toBe("board");
-    expect(parsePanelCommand("/dashboard")).toBe("board");
-    expect(parsePanelCommand("add dark mode config")).toBeUndefined();
-
+  it("parses extra CLI args deterministically with quote support", () => {
     expect(parseCliArgsInput('--max-turns 20 --label "hello world"')).toEqual({
       ok: true,
       args: ["--max-turns", "20", "--label", "hello world"],
@@ -657,7 +656,20 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       "o_mdl",
     ) as CardKitV2SelectStatic | undefined;
     expect(orchAfter?.initial_option).toBe("cerebras/llama-4-scout");
-    expect(orchAfter?.options[0]?.text.content).toContain("not in auth.json");
+    expect(orchAfter?.options[0]?.text.content).toContain("not logged in");
+
+    // 12. Zero host filesystem paths or internal config filenames leak into rendered Config Cards
+    const renderedGlobalJson = JSON.stringify(controller.buildGlobalConfigCard({ showAdvanced: true }));
+    const renderedProjectJson = JSON.stringify(
+      controller.buildProjectConfigCard("demo-app", { showAdvanced: true }),
+    );
+    for (const cardJson of [renderedGlobalJson, renderedProjectJson]) {
+      expect(cardJson).not.toContain("~/.specovo");
+      expect(cardJson).not.toContain("config.jsonc");
+      expect(cardJson).not.toContain("feishu.jsonc");
+      expect(cardJson).not.toContain("auth.json");
+      expect(cardJson).not.toContain(".env");
+    }
   });
 
   it("maintains pinned Project Changes Dashboard Card with tabs, 5-item pagination, Maintainer DM approval dispatch, confirmed Abandon, and 2-step Maintainer-only Revert", async () => {
@@ -665,7 +677,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     const mock = createPanelMockClient();
 
     // Seed 6 active tasks (2 awaiting approval) + 1 merged task in history
-    store.writeTaskState(
+    store.writeChangeState(
       makeTask({
         slug: "oauth-login",
         title: "Add OAuth Login",
@@ -676,7 +688,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         updatedAt: "2026-12-23T06:00:00.000Z",
       }),
     );
-    store.writeTaskState(
+    store.writeChangeState(
       makeTask({
         slug: "rate-limit",
         title: "Rate Limiting",
@@ -687,7 +699,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       }),
     );
     for (let i = 1; i <= 4; i += 1) {
-      store.writeTaskState(
+      store.writeChangeState(
         makeTask({
           slug: `active-task-${i}`,
           title: `Active Task ${i}`,
@@ -697,7 +709,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         }),
       );
     }
-    store.writeTaskState(
+    store.writeChangeState(
       makeTask({
         slug: "merged-export",
         title: "Merged CSV Export",
@@ -726,7 +738,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
       onAbandonTask: async (projectId, slug, operatorId) => {
         abandonedCalls.push({ projectId, slug, operatorId });
-        store.updateTaskState(projectId, slug, (c) => ({ ...c, stage: "abandoned" }));
+        store.updateChangeState(projectId, slug, (c) => ({ ...c, stage: "abandoned" }));
       },
       onPairedRevert: async (req) => {
         revertCalls.push({
@@ -734,7 +746,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           slug: req.taskSlug,
           operatorId: req.operatorId,
         });
-        store.updateTaskState(req.projectId, req.taskSlug, (c) => ({
+        store.updateChangeState(req.projectId, req.taskSlug, (c) => ({
           ...c,
           stage: "reverted",
           revertSpecCommitSha: "rev_spec_1",
@@ -865,7 +877,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(confirmAbandon.toast?.type).toBe("success");
     expect(abandonedCalls).toHaveLength(1);
-    expect(store.readTaskState("demo-app", "active-task-1").stage).toBe("abandoned");
+    expect(store.readChangeState("demo-app", "active-task-1").stage).toBe("abandoned");
 
     // 7. `History` `[ Revert ]`: Member blocked; Maintainer requires 2-step `[ Revert ]` -> `[ Confirm Revert ]`!
     const memberRevert = await dashboard.handleCardAction({
@@ -913,7 +925,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(revertCalls).toEqual([
       { projectId: "demo-app", slug: "merged-export", operatorId: "ou_maint_a" },
     ]);
-    expect(store.readTaskState("demo-app", "merged-export").stage).toBe("reverted");
+    expect(store.readChangeState("demo-app", "merged-export").stage).toBe("reverted");
 
     // 8. Live in-place refresh updates pinned card via cardkit.v1.card.update with strictly increasing int32 sequence & unique uuid,
     //    including across a simulated daemon restart (brand-new ProjectDashboardController instance)!
@@ -936,10 +948,15 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(new Set(updatesAfterRestart.map((u) => u.uuid)).size).toBe(3);
   });
 
-  it("wires /claim -> Global Config Card DM, DM /config, and bound-group @SpecOvO config / @SpecOvO board through SpecovoDaemon without spawning Orchestrator turns", async () => {
+  it("wires /claim -> Global Config Card DM and natural-language DM, unbound-group binding, and bound-group panel/Q&A routing through SpecovoDaemon without rigid commands or stray worktrees", async () => {
     const { root, homeDir, repoDir, store } = makeSeededStore("daemon-panels");
+    const managedReposDir = path.join(root, "managed-repos");
     // Reset globalAdmins to empty so we test live /claim -> Global Config Card delivery too!
-    store.updateFeishuConfig((curr) => ({ ...curr, globalAdmins: [] }));
+    store.updateFeishuConfig((curr) => ({
+      ...curr,
+      reposDir: managedReposDir,
+      globalAdmins: [],
+    }));
 
     const mock = createPanelMockClient();
     const wsClient: FeishuWsClientLike = {
@@ -948,9 +965,26 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     };
     const signals = new EventEmitter() as EventEmitter & SignalTarget;
     const logs: string[] = [];
+    const execFileAsync = promisify(execFile);
+    // Initialize demo-app as a real minimal git repo so lazy `specovo-bot workflow start <slug>` can create a real Spec worktree!
+    await execFileAsync("git", ["init", "-b", "main", repoDir]);
+    await execFileAsync("git", ["-C", repoDir, "config", "user.email", "test@specovo.local"]);
+    await execFileAsync("git", ["-C", repoDir, "config", "user.name", "SpecOvO Test"]);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Demo App\n", "utf8");
+    await execFileAsync("git", ["-C", repoDir, "add", "README.md"]);
+    await execFileAsync("git", ["-C", repoDir, "commit", "-m", "initial"]);
+
     const faux = fauxProvider({ provider: "faux-orch", models: [{ id: "m1" }] });
     const models = createModels();
     models.setProvider(faux.provider);
+
+    // Ensure Global Config points at faux-orch/m1 so Orchestrator turns in bound groups use faux directly.
+    store.updateGlobalConfig((curr) => ({
+      ...curr,
+      workflow: {
+        orchestrator: { provider: "faux-orch", model: "m1" },
+      },
+    }));
 
     const daemon = new SpecovoDaemon({
       homeDir,
@@ -972,6 +1006,24 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
       workflow: {
         models,
+        bashExecutor: async (req) => {
+          try {
+            const { stdout, stderr } = await execFileAsync("/bin/bash", ["-c", req.command], {
+              cwd: req.cwd,
+              env: { ...process.env, ...(req.env ?? {}) },
+            });
+            return { stdout, stderr, exitCode: 0, timedOut: false, cancelled: false };
+          } catch (err) {
+            const e = err as { stdout?: string; stderr?: string; code?: number };
+            return {
+              stdout: e.stdout ?? "",
+              stderr: e.stderr ?? String(err),
+              exitCode: typeof e.code === "number" ? e.code : 1,
+              timedOut: false,
+              cancelled: false,
+            };
+          }
+        },
       },
     });
 
@@ -979,7 +1031,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     try {
       const gateway = daemon.getGateway() as unknown as MultiProjectFeishuGateway;
 
-      // 1. `/claim <token>` persists globalAdmins AND immediately sends the interactive Global Config Card in DM!
+      // 1. `/claim <token>` persists globalAdmins, replies with natural-language guidance (no `/config` or `bind` commands),
+      //    AND immediately sends the interactive Global Config Card in DM!
       const claimLog = logs.find((line) => line.includes("/claim "));
       const token = /\/claim ([0-9a-f]{32})/.exec(claimLog ?? "")?.[1];
       expect(token).toBeTruthy();
@@ -996,6 +1049,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         },
       });
       expect(store.readFeishuConfig().globalAdmins).toEqual(["ou_claimed_admin"]);
+      const claimTextMsg = mock.sentMessages.find(
+        (m) => m.receiveId === "ou_claimed_admin" && m.msgType === "text",
+      );
+      expect(claimTextMsg?.text).not.toContain("/config");
+      expect(claimTextMsg?.text).not.toContain("bind <");
       const postClaimCardMsg = mock.sentMessages.find(
         (m) => m.receiveId === "ou_claimed_admin" && m.msgType === "interactive",
       );
@@ -1004,8 +1062,39 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         "SpecOvO Global Config",
       );
 
-      // 2. DM `/config` delivers Global Config Card to claimed admin, denies non-admin
-      const sentBeforeDmConfig = mock.sentMessages.length;
+      // 2. Natural-language DM greeting ("hi") creates a persistent per-user pi-durable JSONL session on disk!
+      faux.setResponses([
+        fauxAssistantMessage("你好！你可以直接告诉我打开全局配置、查项目状态，或在群里 @SpecOvO 绑定仓库或提需求。"),
+      ]);
+      const dmHiOutcome = await gateway.router.handleIncomingEvent({
+        event_id: "evt_dm_hi",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_claimed_admin" } },
+        message: {
+          message_id: "om_dm_hi",
+          chat_id: "oc_p2p_admin",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text: "hi" }),
+        },
+      });
+      expect(dmHiOutcome.kind).toBe("routed_dm");
+      expect(mock.sentMessages.at(-1)?.text).toContain("全局配置");
+      const dmSessionDir = path.join(
+        homeDir,
+        "state",
+        "dm",
+        Buffer.from("ou_claimed_admin", "utf8").toString("base64url"),
+      );
+      expect(fs.existsSync(dmSessionDir)).toBe(true);
+
+      // 3. Natural-language DM `specovo-bot card config` & `specovo-bot status` enforce strict RBAC & project membership!
+      const interactiveBeforeMember = mock.sentMessages.filter((m) => m.msgType === "interactive").length;
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "specovo-bot card config" })], {
+          stopReason: "toolUse",
+        }),
+        fauxAssistantMessage("抱歉，只有 Global Admin 可以查看或修改全局配置。"),
+      ]);
       await gateway.router.handleIncomingEvent({
         event_id: "evt_dm_cfg_member",
         sender: { sender_type: "user", sender_id: { open_id: "ou_member_1" } },
@@ -1014,11 +1103,24 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_p2p_member",
           chat_type: "p2p",
           message_type: "text",
-          content: JSON.stringify({ text: "/config" }),
+          content: JSON.stringify({ text: "帮我打开全局配置" }),
         },
       });
-      expect(mock.sentMessages[sentBeforeDmConfig]?.text).toContain("Permission denied");
+      expect(mock.sentMessages.filter((m) => m.msgType === "interactive").length).toBe(
+        interactiveBeforeMember,
+      );
 
+      // Non-member outsider querying `specovo-bot status --project demo-app` in DM is denied; `ou_claimed_admin` gets Global Config Card!
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("bash", { command: "specovo-bot status --project demo-app" }),
+            fauxToolCall("bash", { command: "specovo-bot card config" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("已为你发送全局配置卡片。"),
+      ]);
       await gateway.router.handleIncomingEvent({
         event_id: "evt_dm_cfg_admin",
         sender: { sender_type: "user", sender_id: { open_id: "ou_claimed_admin" } },
@@ -1027,13 +1129,69 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_p2p_admin",
           chat_type: "p2p",
           message_type: "text",
-          content: JSON.stringify({ text: "/config" }),
+          content: JSON.stringify({ text: "帮我改一下默认模型" }),
         },
       });
-      expect(mock.sentMessages.at(-1)?.msgType).toBe("interactive");
+      expect(mock.sentMessages.filter((m) => m.msgType === "interactive").length).toBe(
+        interactiveBeforeMember + 1,
+      );
 
-      // 3. Bound-group `@SpecOvO config` & `@SpecOvO board` bypass Orchestrator task creation completely!
-      const cfgOutcome = await gateway.router.handleIncomingEvent({
+      // 4. Natural-language unbound-group project binding via real `specovo-bot workflow bind demo-nl` over Unix socket!
+      faux.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall("bash", { command: "specovo-bot workflow bind demo-nl" })],
+          { stopReason: "toolUse" },
+        ),
+        // Onboarding orchestrator turn reply triggered automatically after binding
+        fauxAssistantMessage("已绑定 demo-nl，我们先对齐一下项目的核心目标吧。"),
+        // Unbound turn wrap-up
+        fauxAssistantMessage(""),
+      ]);
+      const unboundOutcome = await gateway.router.handleIncomingEvent({
+        event_id: "evt_unbound_nl_bind",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_claimed_admin" } },
+        message: {
+          message_id: "om_unbound_nl_1",
+          chat_id: "oc_unbound_nl_group",
+          chat_type: "group",
+          message_type: "text",
+          content: JSON.stringify({ text: "@_user_1 帮我新建一个叫 demo-nl 的项目" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
+        },
+      });
+      expect(unboundOutcome.kind).toBe("routed_unbound_group");
+      expect(store.readProjectConfig("demo-nl")).toMatchObject({
+        id: "demo-nl",
+        chatId: "oc_unbound_nl_group",
+        repoPath: path.join(managedReposDir, "demo-nl"),
+      });
+
+      // 5. Bound-group natural-language entry via single unified Orchestrator (ZERO double-LLM call!):
+      //    Greeting, `specovo-bot card config`, and `specovo-bot card dashboard` create ZERO change states or worktrees!
+      faux.setResponses([
+        fauxAssistantMessage("你好！在群里 @SpecOvO 就可以问项目进展、开配置/看板，或直接提需求。"),
+      ]);
+      await gateway.router.handleIncomingEvent({
+        event_id: "evt_grp_hi",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_member_1" } },
+        message: {
+          message_id: "om_grp_hi",
+          chat_id: "oc_demo_chat",
+          chat_type: "group",
+          message_type: "text",
+          content: JSON.stringify({ text: "@_user_1 你好，你能做什么？" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
+        },
+      });
+      expect(store.listChangeSlugs("demo-app")).toEqual([]);
+
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "specovo-bot card config" })], {
+          stopReason: "toolUse",
+        }),
+        fauxAssistantMessage("已为你打开项目配置卡片。"),
+      ]);
+      await gateway.router.handleIncomingEvent({
         event_id: "evt_grp_cfg",
         sender: { sender_type: "user", sender_id: { open_id: "ou_maint_a" } },
         message: {
@@ -1041,21 +1199,24 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_demo_chat",
           chat_type: "group",
           message_type: "text",
-          content: JSON.stringify({ text: "@_user_1 config" }),
+          content: JSON.stringify({ text: "@_user_1 帮我看看这个项目的模型配置" }),
           mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
         },
       });
-      expect(cfgOutcome).toMatchObject({
-        kind: "routed_panel_command",
-        projectId: "demo-app",
-        command: "config",
-      });
-      expect(mock.repliedMessages.at(-1)?.msgType).toBe("interactive");
-      expect(JSON.stringify(mock.createdCards.get(mock.repliedMessages.at(-1)!.cardId!))).toContain(
-        "Project Config · Demo App",
+      const cfgReply = mock.repliedMessages.find(
+        (m) =>
+          m.cardId &&
+          JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Config · Demo App"),
       );
+      expect(cfgReply).toBeTruthy();
 
-      const boardOutcome = await gateway.router.handleIncomingEvent({
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "specovo-bot card dashboard" })], {
+          stopReason: "toolUse",
+        }),
+        fauxAssistantMessage("已为你发送项目进度看板。"),
+      ]);
+      await gateway.router.handleIncomingEvent({
         event_id: "evt_grp_board",
         sender: { sender_type: "user", sender_id: { open_id: "ou_member_1" } },
         message: {
@@ -1063,22 +1224,51 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           chat_id: "oc_demo_chat",
           chat_type: "group",
           message_type: "text",
-          content: JSON.stringify({ text: "@_user_1 board" }),
+          content: JSON.stringify({ text: "@_user_1 看看现在的变更进度看板" }),
           mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
         },
       });
-      expect(boardOutcome).toMatchObject({
-        kind: "routed_panel_command",
-        projectId: "demo-app",
-        command: "board",
-      });
-      expect(JSON.stringify(mock.createdCards.get(mock.repliedMessages.at(-1)!.cardId!))).toContain(
-        "Project Dashboard · Demo App",
+      const boardReply = mock.repliedMessages.find(
+        (m) =>
+          m.cardId &&
+          JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · Demo App"),
       );
+      expect(boardReply).toBeTruthy();
 
-      // Zero task states or worktrees created by `@SpecOvO config` or `@SpecOvO board`!
-      expect(store.listTaskSlugs("demo-app")).toEqual([]);
-      expect(fs.existsSync(path.join(repoDir, ".git"))).toBe(false);
+      // Still ZERO change states created for greetings, config, or dashboard!
+      expect(store.listChangeSlugs("demo-app")).toEqual([]);
+
+      // 6. Lazy workflow startup requires a semantic `<slug>` (`specovo-bot workflow start` without slug fails;
+      //    `specovo-bot workflow start add-calculator --title "Add Calculator"` succeeds and provisions state + Spec worktree in the same turn!)
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("bash", { command: "specovo-bot workflow start" }),
+            fauxToolCall("bash", {
+              command: 'specovo-bot workflow start add-calculator --title "Add Calculator"',
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("好的，已开启变更 `add-calculator`，请问需要支持哪些运算符？"),
+      ]);
+      await gateway.router.handleIncomingEvent({
+        event_id: "evt_grp_start_change",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_member_1" } },
+        message: {
+          message_id: "om_grp_start_change",
+          chat_id: "oc_demo_chat",
+          chat_type: "group",
+          message_type: "text",
+          content: JSON.stringify({ text: "@_user_1 帮我新增一个计算器模块" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
+        },
+      });
+      expect(store.listChangeSlugs("demo-app")).toEqual(["add-calculator"]);
+      const startedChange = store.readChangeState("demo-app", "add-calculator");
+      expect(startedChange.title).toBe("Add Calculator");
+      expect(startedChange.specWorktreePath).toBeTruthy();
+      expect(fs.existsSync(startedChange.specWorktreePath!)).toBe(true);
     } finally {
       await daemon.stop();
     }

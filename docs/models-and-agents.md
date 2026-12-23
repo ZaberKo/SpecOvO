@@ -125,8 +125,8 @@ Instead of hardcoding brittle CLI flags in TypeScript, SpecOvO merges `developme
 ```text
 1. User Natural-Language Request in Feishu Thread   (highest priority)
 2. Per-Task Override (state/<slug>.jsonc)
-3. Per-Project Override (~/.specovo/projects/<id>/config.jsonc via `@<bot-name> config`)
-4. Global Default (~/.specovo/config.jsonc via Bot DM `/config`)
+3. Per-Project Override (`~/.specovo/projects/<id>/config.jsonc` via Project Config Card)
+4. Global Default (`~/.specovo/config.jsonc` via Global Config Card in Bot DM)
 ```
 
 When a user writes in a Feishu thread—for example, *"Use `pi` with `openai-codex/gpt-5` high for coding and `codex` for review"*—`Orchestrator` understands the request semantically (zero regex heuristics), persists the task-scoped override to `state/<slug>.jsonc` (shown on the **Project Changes Dashboard Card**), and instructs `Subagent` to run those exact harnesses without modifying `config.jsonc`.

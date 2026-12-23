@@ -45,7 +45,7 @@ All SpecOvO state lives under `SPECOVO_HOME` (default `~/.specovo`, mode `0700`)
 ## 2. End-to-End Task Lifecycle
 
 ```text
-  @<bot-name> in Feishu Project Group (or Global Admin `@<bot-name> bind <project-or-url>` in a new group)
+  @<bot-name> in Feishu Project Group (or Global Admin mentioning `@<bot-name>` in a new group)
           │
           ▼
    [1. Intake & Spec]      Orchestrator runs `spec-grill` -> `spec-plan` in `worktrees/<slug>/spec/`
@@ -97,9 +97,9 @@ Every shell command executed by `Orchestrator`, `Subagent`, and task-scoped `Her
 
 Local `.jsonc` files are always the authoritative source of truth. Machine-synced group rosters and pinned Dashboard Card IDs update only `feishu.jsonc` and `projects/<id>/project.jsonc`, preserving user comments in `config.jsonc`. Sandboxed AI agents remain kernel-isolated (`bwrap --tmpfs`) from persistent configs, while authenticated `card.action.trigger` callbacks in deterministic backend TypeScript power three native in-chat CardKit 2.0 panels:
 
-1. **Global Config Card** (Bot DM `/config` -> `~/.specovo/config.jsonc`, `globalAdmins`-only): Unified 4-role single-form editor (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) with one `[ Save ]` submit button, searchable `provider/model` dropdowns for `Orchestrator`/`Subagent` enumerated strictly from providers authenticated in `auth.json` (`~/.specovo/auth.json` + `~/.pi/agent/auth.json`), free-text `Model` + `Harness`/`Thinking Level`/`Permission`/`Args` for `Coder`/`Reviewer`, and bordered `[ Refresh ]`, `[ + Advanced ]`, and 1-click inheritance reset buttons.
-2. **Project Config Card** (group `@<bot-name> config` or Dashboard `[ Project Config ]` -> `projects/<id>/config.jsonc`, `Maintainer`-only): Identical unified 4-role single-form editor persisting only overridden roles while keeping untouched roles inherited, with 1-click `[ Reset to Global ]`.
-3. **Project Changes Dashboard Card** (auto-maintained pinned card per bound group + `@<bot-name> board`): `Active` / `Awaiting Approval` / `History` tabs with 5-item pagination, Review Cloud Doc links, `Maintainer`-only `[ Send Approval Card ]` (routing approvals through 3-tier anti-rubber-stamp DM cards), in-card confirmed `[ Abandon ]`, and `Maintainer`-only 2-step confirmed paired `git revert`.
+1. **Global Config Card** (summoned naturally in Bot DM -> `~/.specovo/config.jsonc`, `globalAdmins`-only): Unified 4-role single-form editor (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) with one `[ Save ]` submit button, searchable `provider/model` dropdowns for `Orchestrator`/`Subagent` enumerated strictly from providers authenticated in `auth.json` (`~/.specovo/auth.json` + `~/.pi/agent/auth.json`), free-text `Model` + `Harness`/`Thinking Level`/`Permission`/`Args` for `Coder`/`Reviewer`, and bordered `[ Refresh ]`, `[ + Advanced ]`, and 1-click inheritance reset buttons.
+2. **Project Config Card** (summoned naturally via `@<bot-name>` or Dashboard `[ Project Config ]` -> `projects/<id>/config.jsonc`, `Maintainer`-only): Identical unified 4-role single-form editor persisting only overridden roles while keeping untouched roles inherited, with 1-click `[ Reset to Global ]`.
+3. **Project Changes Dashboard Card** (auto-maintained pinned card per bound group + summoned naturally via `@<bot-name>`): `Active` / `Awaiting Approval` / `History` tabs with 5-item pagination, Review Cloud Doc links, `Maintainer`-only `[ Send Approval Card ]` (routing approvals through 3-tier anti-rubber-stamp DM cards), in-card confirmed `[ Abandon ]`, and `Maintainer`-only 2-step confirmed paired `git revert`.
 
 ---
 

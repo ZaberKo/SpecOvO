@@ -6,7 +6,7 @@ import type {
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
-  TaskLifecycleStage,
+  ChangeLifecycleStage,
 } from "../types.js";
 import {
   assertValidCardV2Schema,
@@ -34,7 +34,7 @@ export interface ThreadProgressCardState {
   taskSlug: string;
   title?: string;
   requesterId: string;
-  stage: TaskLifecycleStage;
+  stage: ChangeLifecycleStage;
   currentAction?: string;
   elapsedSeconds?: number;
   reworkRound?: {
@@ -87,7 +87,7 @@ export function formatElapsedDuration(totalSeconds: number): string {
   return `${seconds}s`;
 }
 
-function stagePresentation(stage: TaskLifecycleStage): {
+function stagePresentation(stage: ChangeLifecycleStage): {
   badge: string;
   template: CardHeaderTemplate;
   defaultStatus: string;
@@ -773,7 +773,7 @@ export class ThreadProgressCardController {
     return true;
   }
 
-  private syncHeartbeatForStage(stage: TaskLifecycleStage): void {
+  private syncHeartbeatForStage(stage: ChangeLifecycleStage): void {
     if (stage === "coding" || stage === "verifying" || stage === "merging") {
       this.startHeartbeat();
     } else {

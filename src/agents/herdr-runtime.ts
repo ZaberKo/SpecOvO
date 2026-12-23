@@ -10,7 +10,7 @@ import {
   resolveShortTaskRuntimeSocketDir,
 } from '../execution/bwrap-sandbox.js';
 import { buildSanitizedSandboxEnv } from '../execution/security.js';
-import type { ExecutionProjectConfig, ExecutionTaskState } from '../execution/types.js';
+import type { ExecutionProjectConfig, ExecutionChangeState } from '../execution/types.js';
 import { emitCuratedSkills } from '../storage/curated-skills.js';
 import { DEFAULT_FEISHU_APP_SECRET_ENV_VAR } from '../storage/secrets.js';
 import { SpecovoStore } from '../storage/store.js';
@@ -610,7 +610,7 @@ export class TaskHerdrSessionController {
         ...(this.project.members ? { members: this.project.members } : {}),
         initialized: this.project.initialized,
       };
-      const execTask: ExecutionTaskState = {
+      const execTask: ExecutionChangeState = {
         slug: this.task.slug,
         projectId: this.task.projectId,
         stage: this.task.stage,

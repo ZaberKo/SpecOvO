@@ -15,7 +15,7 @@ import {
   type ConfigProviderCatalog,
 } from '../feishu/cards/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
-import type { DirectMessageEvent, PanelCommandEvent } from '../feishu/gateway/index.js';
+import type { DirectMessageEvent } from '../feishu/gateway/index.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
 import {
   ensureGlobalLarkCliProfile,
@@ -23,7 +23,9 @@ import {
   type Config,
 } from '../storage/index.js';
 import {
+  BotControlServer,
   createSpecovoWorkflowRuntime,
+  FeishuBotSessionManager,
   type ProjectDashboardPort,
   type SpecovoWorkflowRuntime,
   type WorkflowLogger,
@@ -47,6 +49,7 @@ export interface DaemonWorkflowOptions {
   readonly subagentModel?: ModelRef;
   readonly dashboard?: ProjectDashboardPort;
   readonly configCatalog?: ConfigProviderCatalog;
+  readonly lazyChangeIntake?: boolean;
   readonly worktreeManager?: DualWorktreeManager;
   readonly merger?: SpecFirstMerger;
   readonly sandbox?: BwrapSandbox;
@@ -82,17 +85,6 @@ function createWorkflowLoggerAdapter(logger: DaemonLogger): WorkflowLogger {
     warn: (message, details) => logger.warn(format(message, details)),
     error: (message, details) => logger.error(format(message, details)),
   };
-}
-
-function isGlobalConfigDmCommand(text: string): boolean {
-  const normalized = text.trim().toLowerCase();
-  return (
-    normalized === '/config' ||
-    normalized === 'config' ||
-    normalized === '/global-config' ||
-    normalized === 'global config' ||
-    normalized === 'specovo global config'
-  );
 }
 
 function collectValidProjectOverrideConfigs(ctx: DaemonContext): Config[] {
@@ -217,12 +209,71 @@ export function createDaemonWorkflowHandlers(
       },
     });
 
+    const botControl = new BotControlServer({
+      store: ctx.store,
+      configPanel,
+      dashboard: dashboardController,
+      sendApprovalCard: async (projectId, slug, operatorId) => {
+        if (!runtimeRef) {
+          return { ok: false, reason: 'Workflow runtime is not ready yet.' };
+        }
+        return runtimeRef.gate.sendApprovalCardToMaintainer(projectId, slug, operatorId);
+      },
+      bindUnboundGroupProject: async (input) => {
+        if (!ctx.gateway.router?.bindUnboundGroupProject) {
+          return {
+            ok: false,
+            reason: 'Project binding is unavailable on this gateway instance.',
+          };
+        }
+        return ctx.gateway.router.bindUnboundGroupProject(input);
+      },
+      startBoundWorkflow: async (req) => {
+        if (!runtimeRef) {
+          return { ok: false, reason: 'Workflow runtime is not ready yet.' };
+        }
+        if (ctx.store.listChangeSlugs(req.projectId).includes(req.slug)) {
+          return {
+            ok: false,
+            reason: `Change slug "${req.slug}" already exists in project "${req.projectId}". Choose a different semantic slug.`,
+          };
+        }
+        const started = await runtimeRef.gate.startChangeIntake({
+          projectId: req.projectId,
+          slug: req.slug,
+          threadId: req.threadId,
+          rootMessageId: req.rootMessageId,
+          requesterId: req.senderId,
+          ...(req.title ? { title: req.title } : {}),
+        });
+        if (started.specWorktreePath) {
+          runtimeRef.orchestrator.promoteThreadToChange(
+            req.projectId,
+            req.threadId,
+            started.slug,
+            started.specWorktreePath,
+          );
+        }
+        return {
+          ok: true,
+          slug: started.slug,
+          specWorktreePath: started.specWorktreePath ?? '',
+        };
+      },
+      logger: createWorkflowLoggerAdapter(ctx.logger),
+    });
+    await botControl.start();
+
     const effectiveDashboard: ProjectDashboardPort = options.dashboard ?? dashboardController;
 
     const runtime = createSpecovoWorkflowRuntime({
       store: ctx.store,
       getClient,
       dashboard: effectiveDashboard,
+      botControl,
+      ...(options.lazyChangeIntake !== undefined
+        ? { lazyChangeIntake: options.lazyChangeIntake }
+        : {}),
       models,
       ...(options.auditorModel ? { auditorModel: options.auditorModel } : {}),
       ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
@@ -270,36 +321,17 @@ export function createDaemonWorkflowHandlers(
 
     await options.onRuntimeCreated?.(runtime, ctx);
 
-    const handleDirectMessage = async (dm: DirectMessageEvent): Promise<void> => {
-      if (!isGlobalConfigDmCommand(dm.text)) {
-        return;
-      }
-      const res = await configPanel.sendGlobalConfigCardDm(dm.senderId);
-      if (!res.ok) {
-        const client = ctx.getProjectClient(dm.projectId) ?? ctx.getProjectClient();
-        if (client?.im?.message?.create) {
-          await client.im.message.create({
-            params: { receive_id_type: 'open_id' },
-            data: {
-              receive_id: dm.senderId,
-              msg_type: 'text',
-              content: JSON.stringify({ text: res.reason }),
-            },
-          });
-        }
-      }
-    };
-
-    const handlePanelCommand = async (cmd: PanelCommandEvent): Promise<void> => {
-      if (cmd.command === 'config') {
-        await configPanel.sendProjectConfigCardToGroup(
-          cmd.projectId,
-          cmd.messageId,
-        );
-      } else {
-        await dashboardController.sendDashboardCardToGroup(cmd.projectId, cmd.messageId);
-      }
-    };
+    const botSessions = new FeishuBotSessionManager({
+      store: ctx.store,
+      models,
+      botControl,
+      getClient,
+      getBotName: () => ctx.gateway.getBotName?.(),
+      registerUnboundThreadAlias: (chatId, aliasId, canonicalThreadId) => {
+        ctx.gateway.router?.registerUnboundThreadAlias?.(chatId, aliasId, canonicalThreadId);
+      },
+      logger: createWorkflowLoggerAdapter(ctx.logger),
+    });
 
     return {
       onOrchestratorTurn: async (turn) => {
@@ -320,10 +352,21 @@ export function createDaemonWorkflowHandlers(
         return runtime.handleCardAction(event);
       },
       onDirectMessage: async (dm, dmCtx) => {
+        refreshConfiguredModels();
         try {
-          await handleDirectMessage(dm);
+          await botSessions.handleDirectMessage(dm);
         } catch (error) {
-          dmCtx.logger.warn(`Failed to handle DM panel command: ${describeError(error)}`);
+          dmCtx.logger.warn(`Failed to handle DM conversation: ${describeError(error)}`);
+        }
+      },
+      onUnboundGroupTurn: async (turn, unboundCtx) => {
+        refreshConfiguredModels();
+        try {
+          await botSessions.handleUnboundGroupTurn(turn);
+        } catch (error) {
+          unboundCtx.logger.warn(
+            `Failed to handle unbound-group conversation in "${turn.chatId}": ${describeError(error)}`,
+          );
         }
       },
       onGlobalAdminClaimed: async (adminOpenId, claimCtx) => {
@@ -332,15 +375,6 @@ export function createDaemonWorkflowHandlers(
         } catch (error) {
           claimCtx.logger.warn(
             `Failed to send post-claim Global Config Card to "${adminOpenId}": ${describeError(error)}`,
-          );
-        }
-      },
-      onPanelCommand: async (cmd, panelCtx) => {
-        try {
-          await handlePanelCommand(cmd);
-        } catch (error) {
-          panelCtx.logger.warn(
-            `Failed to handle "@<bot-name> ${cmd.command}" in project "${cmd.projectId}": ${describeError(error)}`,
           );
         }
       },
@@ -410,6 +444,8 @@ export function createDaemonWorkflowHandlers(
         };
       },
       onShutdown: async () => {
+        await botSessions.dispose();
+        await botControl.close();
         await runtime.dispose();
       },
     };

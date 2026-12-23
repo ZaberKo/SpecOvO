@@ -227,6 +227,20 @@ describe('SpecovoDaemon', () => {
           onOrchestratorTurn: (turn) => {
             registeredTurns.push(`${turn.projectId}:${turn.chatId}:${turn.isInitialization}`);
           },
+          onUnboundGroupTurn: async (turn, ctx) => {
+            await ctx.gateway.router?.bindUnboundGroupProject?.({
+              chatId: turn.chatId,
+              messageId: turn.messageId,
+              rootMessageId: turn.rootMessageId,
+              threadId: turn.threadId,
+              ...(turn.eventId ? { eventId: turn.eventId } : {}),
+              senderId: turn.senderId,
+              target: 'billing-svc',
+              originalText: turn.text,
+              rawText: turn.rawText,
+              timestamp: turn.timestamp,
+            });
+          },
         },
       }),
     );
@@ -248,12 +262,12 @@ describe('SpecovoDaemon', () => {
         chat_id: 'oc_billing_group',
         chat_type: 'group',
         message_type: 'text',
-        content: JSON.stringify({ text: `@_user_1 bind billing-svc` }),
+        content: JSON.stringify({ text: `@_user_1 帮我绑定 billing-svc 项目` }),
         mentions: [{ key: '@_user_1', id: { open_id: 'ou_global_bot' }, name: 'SpecOvO' }],
       },
     });
 
-    expect(outcome.kind).toBe('registered_new_project');
+    expect(outcome.kind).toBe('routed_unbound_group');
     expect(store.readProjectConfig('billing-svc')).toMatchObject({
       id: 'billing-svc',
       repoPath: newRepo,
@@ -764,7 +778,8 @@ describe('SpecovoDaemon', () => {
     expect(store.readFeishuConfig().globalAdmins).toEqual(['ou_first_owner']);
     expect(claimedAdmins).toEqual(['ou_first_owner']);
     expect(sentDms[2]?.text).toContain('ou_first_owner');
-    expect(sentDms[2]?.text).toContain('/config');
+    expect(sentDms[2]?.text).toContain('Global Config');
+    expect(sentDms[2]?.text).not.toContain('/config');
 
     // Subsequent `/claim` attempt is permanently closed!
     await gateway.router.handleIncomingEvent({

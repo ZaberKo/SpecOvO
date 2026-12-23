@@ -12,7 +12,7 @@ import {
   runSpecSyncInWorktree,
   verifyPostSpecSyncIntegrity,
   type ExecutionProjectConfig,
-  type ExecutionTaskState,
+  type ExecutionChangeState,
 } from '../../src/execution/index.js';
 import { SpecovoStore } from '../../src/storage/index.js';
 
@@ -159,7 +159,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       },
     });
 
-    const task1 = store.writeTaskState({
+    const task1 = store.writeChangeState({
       slug: 'init-auth',
       projectId: project.id,
       threadId: 'omt_1',
@@ -200,7 +200,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     expect(merge1.codeCommitSha).toBeTruthy();
 
     // Confirm `tasks/init-auth.jsonc` persisted `specCommitSha` and `codeCommitSha`
-    const savedTask1 = store.readTaskState(project.id, 'init-auth');
+    const savedTask1 = store.readChangeState(project.id, 'init-auth');
     expect(savedTask1.stage).toBe('merged');
     expect(savedTask1.specCommitSha).toBe(merge1.specCommitSha);
     expect(savedTask1.codeCommitSha).toBe(merge1.codeCommitSha);
@@ -264,7 +264,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       },
     });
 
-    const task2: ExecutionTaskState = {
+    const task2: ExecutionChangeState = {
       slug: 'init-auth',
       projectId: project.id,
       stage: 'merging',
@@ -317,7 +317,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     const specA = await manager.provisionSpecWorktree({ project, slug: 'task-a' });
     const specB = await manager.provisionSpecWorktree({ project, slug: 'task-b' });
 
-    const taskA: ExecutionTaskState = {
+    const taskA: ExecutionChangeState = {
       slug: 'task-a',
       projectId: project.id,
       stage: 'merging',
@@ -328,7 +328,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
         gate2: { status: 'approved', approvedBy: 'ou_maint_lead' },
       },
     };
-    const taskB: ExecutionTaskState = {
+    const taskB: ExecutionChangeState = {
       slug: 'task-b',
       projectId: project.id,
       stage: 'merging',
@@ -433,7 +433,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     const specA = await manager.provisionSpecWorktree({ project, slug: 'nonconflict-a' });
     const specB = await manager.provisionSpecWorktree({ project, slug: 'nonconflict-b' });
 
-    const taskA: ExecutionTaskState = {
+    const taskA: ExecutionChangeState = {
       slug: 'nonconflict-a',
       projectId: project.id,
       stage: 'merging',
@@ -444,7 +444,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
         gate2: { status: 'approved', approvedBy: 'ou_maint_lead' },
       },
     };
-    const taskB: ExecutionTaskState = {
+    const taskB: ExecutionChangeState = {
       slug: 'nonconflict-b',
       projectId: project.id,
       stage: 'merging',
@@ -545,7 +545,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     const specA = await manager.provisionSpecWorktree({ project, slug: 'policy-12' });
     const specB = await manager.provisionSpecWorktree({ project, slug: 'policy-16' });
 
-    const taskA: ExecutionTaskState = {
+    const taskA: ExecutionChangeState = {
       slug: 'policy-12',
       projectId: project.id,
       stage: 'merging',
@@ -556,7 +556,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
         gate2: { status: 'approved', approvedBy: 'ou_maint_lead' },
       },
     };
-    const taskB: ExecutionTaskState = {
+    const taskB: ExecutionChangeState = {
       slug: 'policy-16',
       projectId: project.id,
       stage: 'merging',
@@ -628,7 +628,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       },
     });
 
-    const taskState = store.writeTaskState({
+    const taskState = store.writeChangeState({
       slug: 'add-logout',
       projectId: project.id,
       threadId: 'omt_logout',
@@ -676,7 +676,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     await expect(
       merger.revertMergedTask({
         project,
-        task: store.readTaskState(project.id, 'add-logout'),
+        task: store.readChangeState(project.id, 'add-logout'),
         maintainerId: 'ou_member_dev',
       }),
     ).rejects.toThrow(GateAuthorizationError);
@@ -684,7 +684,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     // Clean paired revert by verified Maintainer succeeds across both repositories!
     const cleanRevert = await merger.revertMergedTask({
       project,
-      task: store.readTaskState(project.id, 'add-logout'),
+      task: store.readChangeState(project.id, 'add-logout'),
       maintainerId: 'ou_maint_lead',
     });
     expect(cleanRevert.status).toBe('reverted');
@@ -695,7 +695,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
     await expect(
       fs.access(path.join(manager.getSpecRepoPath(project.id), 'specs', 'auth', 'logout.md')),
     ).rejects.toThrow();
-    expect(store.readTaskState(project.id, 'add-logout').stage).toBe('reverted');
+    expect(store.readChangeState(project.id, 'add-logout').stage).toBe('reverted');
 
     // Now merge a second task `conflict-task`, then land a subsequent conflicting commit on `Target Code Repo`
     // (while `Spec Repo` has NO conflict!), and verify paired revert aborts BOTH repositories untouched!
@@ -709,7 +709,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
         'specs/auth/v2.md': '# Login V2\n\n## Purpose & Scope\nV2 login.\n\n## Requirements & Scenarios\n\n### V2\nLogin SHALL return v2.\n',
       },
     });
-    const task2: ExecutionTaskState = {
+    const task2: ExecutionChangeState = {
       slug: 'conflict-task',
       projectId: project.id,
       stage: 'merging',
@@ -818,7 +818,7 @@ describe('SpecFirstMerger, Spec-Sync & Paired git revert (Task 2.3)', () => {
       },
     });
 
-    const task: ExecutionTaskState = {
+    const task: ExecutionChangeState = {
       slug: 'semantic-sso',
       projectId: project.id,
       stage: 'merging',

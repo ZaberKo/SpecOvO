@@ -1,7 +1,7 @@
 import {
   type ExecutionApprovalState,
   type ExecutionProjectConfig,
-  type ExecutionTaskState,
+  type ExecutionChangeState,
   GateAuthorizationError,
   type SandboxCeilingStage,
 } from './types.js';
@@ -39,7 +39,7 @@ export function assertVerifiedMaintainer(
 }
 
 function asObjectApprovalState(
-  approvalState: ExecutionTaskState['approvalState'],
+  approvalState: ExecutionChangeState['approvalState'],
 ): ExecutionApprovalState | null {
   if (approvalState && typeof approvalState === 'object') {
     return approvalState;
@@ -47,7 +47,7 @@ function asObjectApprovalState(
   return null;
 }
 
-function enforceYellowChecklistComplete(task: ExecutionTaskState, remark?: string): void {
+function enforceYellowChecklistComplete(task: ExecutionChangeState, remark?: string): void {
   if (task.riskTier !== 'yellow') {
     return;
   }
@@ -77,7 +77,7 @@ function enforceYellowChecklistComplete(task: ExecutionTaskState, remark?: strin
  */
 export function resolveVerifiedGate1Approver(
   project: ExecutionProjectConfig,
-  task: ExecutionTaskState,
+  task: ExecutionChangeState,
   explicitMaintainerId?: string,
 ): string {
   if (task.projectId !== project.id) {
@@ -157,7 +157,7 @@ export function resolveVerifiedGate1Approver(
  */
 export function resolveVerifiedGate2Approver(
   project: ExecutionProjectConfig,
-  task: ExecutionTaskState,
+  task: ExecutionChangeState,
   explicitMaintainerId?: string,
 ): string {
   if (task.projectId !== project.id) {
@@ -222,7 +222,7 @@ const POST_GATE_1_ALLOWED_STAGES = new Set<string>([
  */
 export function assertStageCeilingAuthorized(
   project: ExecutionProjectConfig,
-  task: ExecutionTaskState,
+  task: ExecutionChangeState,
   requestedStage: SandboxCeilingStage,
   explicitMaintainerId?: string,
 ): { stage: SandboxCeilingStage; approvedBy?: string } {

@@ -20,7 +20,7 @@ export type GateKind = "gate_1" | "gate_2";
 /**
  * Canonical Tier-3 task lifecycle stages aligned with `storage/config-and-state.md`.
  */
-export type TaskLifecycleStage =
+export type ChangeLifecycleStage =
   | "initializing"
   | "intake"
   | "plan_review"
@@ -135,6 +135,24 @@ export interface RoutedOrchestratorTurn {
   senderRole: ProjectRole;
   isBotMention: boolean;
   isInitialization: boolean;
+  isNewThread?: boolean;
+  text: string;
+  rawText: string;
+  timestamp: string;
+}
+
+/**
+ * Natural-language turn received in an unbound Feishu group from a `globalAdmin`.
+ */
+export interface UnboundGroupTurn {
+  chatId: string;
+  threadId: string;
+  rootMessageId: string;
+  messageId: string;
+  eventId?: string;
+  senderId: string;
+  senderName?: string;
+  isBotMention: boolean;
   text: string;
   rawText: string;
   timestamp: string;
@@ -147,12 +165,17 @@ export type MessageRouteOutcome =
   | { kind: "ignored_duplicate"; messageId: string }
   | { kind: "ignored_self_or_bot"; messageId: string }
   | { kind: "ignored_unbound_chat"; messageId: string; chatId: string }
+  | { kind: "routed_dm"; messageId: string; chatId: string; senderId: string }
   | {
       kind: "denied_unbound_non_admin";
       messageId: string;
       chatId: string;
       senderId: string;
       replyMessageId?: string;
+    }
+  | {
+      kind: "routed_unbound_group";
+      turn: UnboundGroupTurn;
     }
   | {
       kind: "prompted_unbound_repo_path";
@@ -172,13 +195,6 @@ export type MessageRouteOutcome =
   | { kind: "logged_main_group_chatter"; messageId: string }
   | { kind: "blocked_pre_init_member"; messageId: string; threadId: string; replyMessageId?: string }
   | { kind: "ignored_non_member"; messageId: string; senderId: string }
-  | {
-      kind: "routed_panel_command";
-      messageId: string;
-      projectId: string;
-      chatId: string;
-      command: "config" | "board";
-    }
   | { kind: "routed_to_orchestrator"; turn: RoutedOrchestratorTurn };
 
 /**

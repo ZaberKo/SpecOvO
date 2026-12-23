@@ -2,7 +2,7 @@
  * SpecOvO public API.
  *
  * Each capability module is exposed as a namespace to keep identically named
- * exports (e.g. `RiskTier`, `TaskLifecycleStage`) from colliding across modules.
+ * exports (e.g. `RiskTier`, `ChangeLifecycleStage`) from colliding across modules.
  * The service entrypoints are additionally re-exported at the top level.
  */
 export * as storage from './storage/index.js';

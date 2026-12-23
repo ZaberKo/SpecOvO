@@ -558,7 +558,7 @@ export class SpecFirstMerger {
         fs.existsSync(taskStatePath) &&
         fs.existsSync(this.worktreeManager.paths.configPath)
       ) {
-        this.worktreeManager.store.updateTaskState(project.id, task.slug, (current) => ({
+        this.worktreeManager.store.updateChangeState(project.id, task.slug, (current) => ({
           ...current,
           stage: 'merged',
           specCommitSha,
@@ -727,7 +727,7 @@ export class SpecFirstMerger {
         fs.existsSync(taskStatePath) &&
         fs.existsSync(this.worktreeManager.paths.configPath)
       ) {
-        this.worktreeManager.store.updateTaskState(project.id, task.slug, (current) => ({
+        this.worktreeManager.store.updateChangeState(project.id, task.slug, (current) => ({
           ...current,
           stage: 'reverted',
           revertSpecCommitSha: specRevertCommitSha,

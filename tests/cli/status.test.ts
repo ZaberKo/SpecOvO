@@ -24,7 +24,7 @@ function seedStatusHome() {
   const specWorktree = seeded.store.paths.specWorktreeDir(PROJECT_ID, 'fix-export');
   const codeWorktree = seeded.store.paths.codeWorktreeDir(PROJECT_ID, 'fix-export');
   fs.mkdirSync(specWorktree, { recursive: true });
-  seeded.store.writeTaskState(
+  seeded.store.writeChangeState(
     buildTaskState({
       slug: 'fix-export',
       stage: 'coding',
@@ -34,8 +34,8 @@ function seedStatusHome() {
       progressCardMessageId: 'om_progress_1',
     }),
   );
-  seeded.store.writeTaskState(buildTaskState({ slug: 'add-audit', stage: 'plan_review' }));
-  seeded.store.writeTaskState(buildTaskState({ slug: 'old-merged', stage: 'merged' }));
+  seeded.store.writeChangeState(buildTaskState({ slug: 'add-audit', stage: 'plan_review' }));
+  seeded.store.writeChangeState(buildTaskState({ slug: 'old-merged', stage: 'merged' }));
   fs.writeFileSync(seeded.store.paths.taskStatePath(PROJECT_ID, 'broken'), '{ not json');
   return { ...seeded, specWorktree, codeWorktree };
 }
@@ -178,7 +178,7 @@ describe('specovo status (offline)', () => {
 
   it('strips terminal control sequences from file-sourced values', async () => {
     const seeded = seedStatusHome();
-    seeded.store.writeTaskState(
+    seeded.store.writeChangeState(
       buildTaskState({ slug: 'evil-title', stage: 'intake', title: 'Hello\u001b[2J\u001b]0;pwned\u0007' }),
     );
     const human = new MemoryStream();

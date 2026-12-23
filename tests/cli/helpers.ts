@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { NodeHostProbe, type ProbeCommandResult } from '../../src/cli/host-probe.js';
 import { USER_NAMESPACE_SYSCTL_PATHS } from '../../src/cli/doctor.js';
-import type { Config, FeishuConfig, ProjectConfig, TaskState } from '../../src/storage/schemas.js';
+import type { Config, FeishuConfig, ProjectConfig, ChangeState } from '../../src/storage/schemas.js';
 import { SpecovoStore } from '../../src/storage/store.js';
 
 export const PROJECT_ID = 'proj-alpha';
@@ -89,7 +89,7 @@ export function buildProjectConfig(repoPath: string, overrides: Partial<ProjectC
   };
 }
 
-export function buildTaskState(overrides: Partial<TaskState> & Pick<TaskState, 'slug' | 'stage'>): TaskState {
+export function buildTaskState(overrides: Partial<ChangeState> & Pick<ChangeState, 'slug' | 'stage'>): ChangeState {
   return {
     projectId: PROJECT_ID,
     title: `Task ${overrides.slug}`,
@@ -119,7 +119,7 @@ export interface SeededHome {
  */
 export function seedHealthyHome(
   prefix: string,
-  options: { tasks?: TaskState[]; projectOverride?: Config } = {},
+  options: { tasks?: ChangeState[]; projectOverride?: Config } = {},
 ): SeededHome {
   const root = makeTempRoot(prefix);
   const home = path.join(root, 'specovo-home');
@@ -138,7 +138,7 @@ export function seedHealthyHome(
     store.writeProjectOverrideConfig(PROJECT_ID, options.projectOverride);
   }
   for (const task of options.tasks ?? []) {
-    store.writeTaskState(task);
+    store.writeChangeState(task);
   }
   return { root, home, repo, store, env };
 }

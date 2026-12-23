@@ -594,7 +594,7 @@ export async function resolveGateViaDmCard(params: {
   if (!session) {
     throw new Error(`No active ${params.gate} approval session for ${params.projectId}/${params.slug}`);
   }
-  const task = params.store.readTaskState(params.projectId, params.slug);
+  const task = params.store.readChangeState(params.projectId, params.slug);
   const operator = {
     open_id: params.maintainerId,
     name: params.maintainerName ?? params.maintainerId,
