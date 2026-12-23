@@ -1,68 +1,84 @@
-# Local-First 3-Tier `.jsonc` Storage & State Management
+# Local-First Decoupled Storage, Symmetric `config.jsonc` & 3-Namespace Skills
 
 ## Purpose & Scope
 
-Owns SpecOvO's local filesystem data root (`SPECOVO_HOME`, defaulting to `~/.specovo/`), string-aware `.jsonc` parsing and atomic serialization, `typebox` + `node:assert` schema validation and JSON Schema generation, 3-tier configuration/state persistence (`config.jsonc`, `project.jsonc`, `state/<slug>.jsonc`), actor-split platform & official binary skills staging (`skills/{workflow,cli}/`), per-project isolated `lark-cli` profile directory management (`projects/<id>/lark-home/`), and `Coder`/`Reviewer` preset inheritance resolution. Excludes Feishu OpenAPI calls, Bitable remote event transport, and Git/sandbox execution.
+Owns SpecOvO's local filesystem data root (`SPECOVO_HOME`, defaulting to `~/.specovo/`), string-aware `.jsonc` parsing and atomic serialization, `typebox` + `node:assert` schema validation and JSON Schema generation, automatic `postinstall` skeleton bootstrap and interactive setup wizard, local `0600` `.env` secret persistence and `specovo login` OAuth credential management, decoupled platform/project binding files (`feishu.jsonc`, `projects/<id>/project.jsonc`), 100% schema-identical global and project `config.jsonc` (`workflow` + `development`) validation and inheritance, 3-namespace skill staging (`skills/{workflow,subagent,development}/`), global `lark-home/` profile initialization, and `specovo init` project registration. Excludes Feishu OpenAPI calls, Bitable remote event transport, and Git/sandbox execution.
 
 ## Concepts & State
 
-- **Data Root (`SPECOVO_HOME`)**: Isolated directory tree outside every Target Code Repository:
-  - `config.jsonc`: Tier 1 global settings (`globalAdmins`, `orchestrator` provider/model config, `agents` named CLI preset dictionary, optional `globalConfigBaseToken`).
+- **Decoupled `SPECOVO_HOME` File Responsibilities**:
+  - `.env` (`0600`, local-only): Stores sensitive secrets (`FEISHU_APP_SECRET`, optional LLM provider API keys). Loaded automatically at CLI/daemon startup without overriding pre-existing `process.env` variables; never synced to Feishu and masked inside `bwrap`.
+  - `auth.json` (`0600`, local-only, alongside optional `~/.pi/agent/auth.json` fallback): Stores `@earendil-works/pi-ai` OAuth / API credentials written by `specovo login [provider]`.
+  - `feishu.jsonc`: Global Feishu Bot connection and governance metadata (`appId`, `appSecretEnvVar` defaulting to `"FEISHU_APP_SECRET"`, `domain?: "feishu" | "lark"`, `feishuDomain?: string`, `reposDir?: string` defaulting to `~/specovo-repos` outside `SPECOVO_HOME` for zero-path Feishu `@<bot-name> bind`, `globalAdmins: string[]`, optional `globalConfigBaseToken`, `globalConfigTableId`).
   - `schemas/*.schema.json`: Generated JSON Schema files referenced via `"$schema"` inside `.jsonc` files for editor autocomplete.
-  - `skills/workflow/<skill-name>/SKILL.md`: All 6 pure-Markdown Spec workflow skills (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`) synced from SpecOvO's packaged `skills/workflow/` directory, PLUS official `herdr` (`herdr --skill`) and 8 curated official `lark-cli` collaboration skills (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets` — excluding `lark-apps` and unrelated HR/OKR skills) auto-extracted from installed binaries for progressive `<available_skills>` `read` loading by internal `pi-durable` agents (`Orchestrator` and generic `Subagent`).
-  - `skills/cli/<skill-name>/SKILL.md`: 7 pure-Markdown zero-conflict engineering and verification skills (`live-verify`, `create-verification-skill`, `maintain-verification-skill`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`) synced from SpecOvO's packaged `skills/cli/` directory exclusively for external `Coder` and `Reviewer` CLI `--add-dir` mounts (containing zero `spec-*` workflow skills).
-  - `projects/<project-id>/project.jsonc`: Tier 2 per-project settings (`id`, `repoPath`, `baseBranch`, Feishu `appId`, `chatId`, synced `maintainers` and `members` rosters, `initialized` baseline flag, `controlBaseToken`, `cloudDocsRootToken`, default `coder` and `reviewer` preset keys).
-  - `projects/<project-id>/state/<change-slug>.jsonc`: Tier 3 per-task backend runtime state and approval lock ledger (`slug`, `projectId`, `threadId`, `requesterId`, `stage`, optional `coder`/`reviewer` overrides, `specBranch`, `codeBranch`, `specWorktreePath`, `codeWorktreePath`, `gate1DocToken`, `gate2DocToken`, `revisionRound`, `riskTier`, `flaggedDecisions`, `checkedDecisions`, `approvalState`, `gate1ApprovedSpecCommitSha`, `latestApprovedSpecCommitSha`, `specCommitSha`, `codeCommitSha`, timestamps), kept strictly outside writable `spec/` worktrees so sandboxed agents cannot forge `Maintainer` approvals or dirty Git history.
+  - `config.jsonc` & `projects/<project-id>/config.jsonc`: **100% identical `ConfigSchema` (`schemas/config.schema.json`)** holding default fallback settings (`projects/<id>/config.jsonc` fields are optional overrides over `~/.specovo/config.jsonc`):
+    - `workflow`: `{ orchestrator, subagent? }` (`subagent` inherits unset fields from effective `orchestrator`) supporting full `pi-durable` / `pi-ai` settings (`provider`, `model`, `thinkingLevel`, `baseUrl`, `apiKeyEnvVar`, `maxTurns`, `stream`, `retry`, `compaction`).
+    - `development`: `{ coder, reviewer? }` (`reviewer` inherits unset fields from effective `coder` while always running in a fresh blank session) with `{ harness: "claude" | "codex" | "agy" | "pi", model?: string, thinkingLevel?: ..., permission?: "auto" | "ask" | "bypass", args?: string[] }` (zero `maxReworkRounds` field).
+  - `projects/<project-id>/project.jsonc`: Per-project repository and Feishu group binding (`id`, `name?`, `repoPath`, `baseBranch`, `chatId`, `initialized`, synced `maintainers` & `members`, `controlBaseToken?`, `changesFlowTableId?`, `projectConfigTableId?`, `cloudDocsRootToken?`). Automatic Feishu roster/token updates mutate only `feishu.jsonc` or `project.jsonc`, never overwriting comments or formatting in `config.jsonc`.
+  - `projects/<project-id>/state/<change-slug>.jsonc`: Tier-3 per-task ledger storing task lifecycle state, gate approvals, commit SHAs (`specBranch`, `codeBranch`, `specWorktreePath`, `codeWorktreePath`, `gate1DocToken`, `gate2DocToken`, `revisionRound`, `riskTier`, `flaggedDecisions`, `checkedDecisions`, `approvalState`, `gate1ApprovedSpecCommitSha`, `latestApprovedSpecCommitSha`, `specCommitSha`, `codeCommitSha`, timestamps), and optional per-task `coder` / `reviewer` partial overrides (`{ harness?, model?, thinkingLevel?, permission?, args? }`) set via Feishu natural-language requests or `Changes Flow Table`, kept strictly outside writable `spec/` worktrees so sandboxed agents cannot forge `Maintainer` approvals or dirty Git history.
   - `projects/<project-id>/spec/`: Flattened standalone Git repository root holding the project's authoritative `OVERVIEW.md`, `CONSTITUTION.md`, `specs/<domain>/<capability>.md`, `changes/<change-slug>/`, and `changes/archive/` directly at root (no nested `spec-repo/spec/` wrapper).
-  - `projects/<project-id>/worktrees/<change-slug>/{spec,code,artifacts}`: Active task Git worktrees (`spec/` directly containing `OVERVIEW.md`, `CONSTITUTION.md`, `specs/`, `changes/`) plus an isolated task-scoped verification proof artifact directory (`artifacts/`) outside both Git trees.
-  - `projects/<project-id>/lark-home/`: Per-project `0700` isolated `HOME` holding encrypted `lark-cli` bot credentials (`.lark-cli/` and `.local/share/lark-cli/`), mounted inside `bwrap` strictly for internal `pi-durable` callers (`Orchestrator` and generic `Subagent`) and masked from external `Coder`/`Reviewer` CLIs.
+  - `projects/<project-id>/worktrees/<change-slug>/{spec,code,artifacts}`: Active task Git worktrees plus an isolated task-scoped verification proof artifact directory (`artifacts/`) outside both Git trees.
   - `projects/<project-id>/durable/`: `@earendil-works/pi-durable` conversation persistence files.
+  - `lark-home/`: Single global `0700` isolated `HOME` holding encrypted `lark-cli` credentials for the global Feishu Bot.
+  - `skills/{workflow,subagent,development}/`: 3 actor-scoped skill directories.
 - **Task Lifecycle Stages**: `initializing` | `intake` | `plan_review` | `coding` | `verifying` | `outcome_review` | `merging` | `merged` | `abandoned` | `reverted` | `blocked`.
 
 ## Requirements & Scenarios
 
 ### Zero Target-Repository Pollution
 
-The storage layer MUST keep all SpecOvO platform configuration, flattened `projects/<id>/spec/` repositories, backend `projects/<id>/state/<slug>.jsonc` ledgers, active `worktrees/`, `skills/`, per-project `lark-home/` profiles, and durable sessions strictly inside `SPECOVO_HOME` (default `~/.specovo/`, overridable via `SPECOVO_HOME` environment variable) without duplicating Feishu group chat logs into local `chat-log/*.jsonl` files, and MUST NEVER create SpecOvO platform metadata files inside any Target Code Repository (while allowing project-owned `<skills>/verify-<app>/` verification skills authored in `Code worktree` to live natively in the target repository).
+The storage layer MUST keep all SpecOvO platform configuration, flattened `projects/<id>/spec/` repositories, backend `projects/<id>/state/<slug>.jsonc` ledgers, active `worktrees/`, `skills/`, global `lark-home/` profile, and durable sessions strictly inside `SPECOVO_HOME` (default `~/.specovo/`, overridable via `SPECOVO_HOME` environment variable) without duplicating Feishu group chat logs into local `chat-log/*.jsonl` files, and MUST NEVER create SpecOvO platform metadata files inside any Target Code Repository (while allowing project-owned `<skills>/verify-<app>/` verification skills authored in `Code worktree` to live natively in the target repository).
 
 - **Scenario: Default and custom data root initialization**
   - **WHEN** SpecOvO boots with `SPECOVO_HOME` unset (or set to `/var/lib/specovo`)
-  - **THEN** it initializes `config.jsonc`, `schemas/`, `skills/`, and `projects/` (using flattened `projects/<id>/spec/` and `projects/<id>/state/`) under `~/.specovo/` (or `/var/lib/specovo`) and creates zero SpecOvO metadata files inside configured `repoPath` directories.
+  - **THEN** it initializes `feishu.jsonc`, `config.jsonc`, `schemas/`, `skills/`, and `projects/` (using flattened `projects/<id>/spec/` and `projects/<id>/state/`) under `~/.specovo/` (or `/var/lib/specovo`) and creates zero SpecOvO metadata files inside configured `repoPath` directories.
 
 ### Native `.jsonc` Parsing, `typebox` Validation & Atomic Persistence
 
-The storage layer SHALL parse `.jsonc` files containing single-line (`//`) and block (`/* ... */`) comments without mutating `/` or `/*` sequences inside quoted JSON string literals, validate all 3 configuration tiers at runtime using `typebox` schemas paired with `node:assert` (without installing `zod`), emit corresponding JSON Schema files under `schemas/` for `"$schema"` editor support, and persist writes atomically via same-directory temporary files followed by `rename`.
+The storage layer SHALL parse `.jsonc` files containing single-line (`//`) and block (`/* ... */`) comments without mutating `/` or `/*` sequences inside quoted JSON string literals, validate all configuration tiers at runtime using `typebox` schemas paired with `node:assert` (without installing `zod`), emit corresponding JSON Schema files under `schemas/` for `"$schema"` editor support, and persist writes atomically via same-directory temporary files followed by `rename`.
 
 - **Scenario: Valid `.jsonc` with comments and URLs inside strings**
   - **WHEN** `config.jsonc` or `project.jsonc` contains `//` and `/* */` comments alongside string values like `"https://open.feishu.cn"`
   - **THEN** the parser strips only real comments, validates the payload against its `typebox` schema, and loads the typed configuration cleanly.
 - **Scenario: Invalid schema payload rejected before disk mutation**
-  - **WHEN** a caller or sync handler attempts to write a `.jsonc` object with an unknown CLI engine or missing required field
+  - **WHEN** a caller or sync handler attempts to write a `.jsonc` object with an unknown harness or missing required field
   - **THEN** `typebox` validation fails with a structured field-path diagnostic and the existing `.jsonc` file on disk remains untouched.
 
-### Local-First Read & 3-Tier `Coder`/`Reviewer` Slot Resolution
+### Decoupled Binding Files, Symmetric `workflow`/`development` `config.jsonc` & 3-Tier Default Inheritance
 
-All runtime reads for `Orchestrator` model settings, CLI presets, project defaults, and per-task overrides MUST resolve synchronously/locally from on-disk `.jsonc` files with zero runtime dependency on Feishu API availability. Effective `coder` and `reviewer` presets SHALL resolve via `task.<slot> ?? project.defaults.<slot>`, verifying that the resolved key exists in global `config.jsonc` `agents`.
+All runtime reads for `workflow` (`orchestrator`, `subagent`) and `development` (`coder`, `reviewer`) settings MUST resolve locally from on-disk `.jsonc` files with zero runtime dependency on Feishu API availability. `~/.specovo/config.jsonc` and `~/.specovo/projects/<id>/config.jsonc` MUST validate against the exact same `ConfigSchema` (`schemas/config.schema.json`, where global `config.jsonc` requires baseline `workflow.orchestrator.{provider,model}` and `development.coder.harness`, while all fields in `projects/<id>/config.jsonc` are optional overrides). Effective settings MUST merge field-by-field in strict precedence order:
+1. `workflow.orchestrator`: `project.workflow.orchestrator` over `global.workflow.orchestrator`.
+2. `workflow.subagent`: `project.workflow.subagent` over `global.workflow.subagent` over effective `workflow.orchestrator`.
+3. `development.coder`: `task.coder` (user Feishu chat / `Changes Flow Table` override) over `project.development.coder` over `global.development.coder`.
+4. `development.reviewer`: `task.reviewer` over `project.development.reviewer` over `global.development.reviewer` over effective default `coder` (`project.development.coder ?? global.development.coder`).
 
-- **Scenario: Per-task slot override inherits and overrides cleanly**
-  - **WHEN** `config.jsonc` defines presets `cc`, `cc-opus`, and `codex`, `project.jsonc` sets `defaults: { coder: "cc", reviewer: "codex" }`, and `state/fix-auth.jsonc` sets `coder: "cc-opus"` with `reviewer` omitted
-  - **THEN** slot resolution returns preset `cc-opus` for `Coder` and preset `codex` for `Reviewer` purely from local disk even if Feishu network connectivity is offline.
-- **Scenario: Dangling preset reference rejected**
-  - **WHEN** a project or task references a preset key `"unknown-agent"` not registered in `config.jsonc` `agents`
-  - **THEN** validation rejects the reference with an explicit unknown-preset error naming the allowed preset keys.
+Machine-driven Feishu roster and token updates MUST write exclusively to `feishu.jsonc` and `projects/<id>/project.jsonc`, leaving user comments and formatting in `~/.specovo/config.jsonc` and `projects/<id>/config.jsonc` untouched.
 
-### Environment-Only Credentials Isolation
+- **Scenario: Per-project `config.jsonc` and task override merge field-by-field without touching comments**
+  - **WHEN** global `config.jsonc` sets `workflow.orchestrator` (`anthropic/claude-sonnet-4-6`, `thinkingLevel: "medium"`) and `development.coder` (`harness: "claude"`, `model: "claude-sonnet-4-6"`, `permission: "auto"`), `projects/api/config.jsonc` (containing `// team comment`) sets `{ "development": { "coder": { "thinkingLevel": "high" } } }`, Feishu group role sync updates `projects/api/project.jsonc`, and task `state/add-auth.jsonc` sets `coder: { harness: "pi", model: "openai-codex/gpt-5" }`
+  - **THEN** effective `coder` resolves to `{ harness: "pi", model: "openai-codex/gpt-5", thinkingLevel: "high", permission: "auto" }`, effective `subagent` inherits `anthropic/claude-sonnet-4-6`, and `// team comment` in `projects/api/config.jsonc` remains intact after group role sync.
+- **Scenario: Invalid harness or schema field rejected before disk write**
+  - **WHEN** a caller attempts to write `development.coder.harness: "unknown-cli"` or legacy `maxReworkRounds` into `config.jsonc`
+  - **THEN** `typebox` validation rejects the write with a structured field-path error and preserves the existing file on disk.
 
-Feishu Bot `appSecret` values and any optional LLM provider API keys MUST be read exclusively from startup process environment variables (while local coding CLIs reuse native host login sessions) and MUST NEVER be persisted into `config.jsonc`, `project.jsonc`, `state/<slug>.jsonc`, or echoed to Feishu UI surfaces.
+### Local `0600` `.env` Secret Storage, Interactive Setup & `specovo login` OAuth
 
-- **Scenario: Serializing global and project `.jsonc` files**
-  - **WHEN** SpecOvO writes or updates `config.jsonc` or `project.jsonc`
-  - **THEN** only non-secret identifiers (such as `appId`, `appSecretEnvVar` name, model IDs, and CLI flags) are written to disk, and raw secret values never appear in `.jsonc` or logs.
+Non-interactive `postinstall` SHALL silently initialize the `~/.specovo/` directory skeleton (`0700`), default `config.jsonc`, `feishu.jsonc` skeleton, `schemas/*.schema.json`, and `skills/` without blocking non-TTY builds or tests. Interactive global setup (via `pnpm setup` / `specovo setup` and auto-triggered when `specovo start` runs interactively in a TTY before `feishu.jsonc` `appId` or Bot secret is configured) SHALL prompt for Feishu Bot (`appId`, `appSecret`, `domain`, `reposDir`, `globalAdmins`) and default `workflow`/`development` settings (with interactive search/selection for providers, models, and harnesses, plus inline OAuth sign-in when unauthenticated), writing non-secret metadata to `feishu.jsonc` and `config.jsonc` while persisting raw secrets (`FEISHU_APP_SECRET`, optional API keys) exclusively to `~/.specovo/.env` with `0600` permissions (loaded automatically at startup without overwriting explicit `process.env` values, and never synced or echoed to Feishu). `specovo login [provider]` SHALL run `@earendil-works/pi-ai` OAuth login flows (persisting `0600` credentials under `~/.specovo/auth.json` while continuing to support `~/.pi/agent/auth.json`), and `specovo init` SHALL scaffold or update per-project `projects/<id>/project.jsonc` (and optional `projects/<id>/config.jsonc`) for arbitrary host paths.
 
-### Official `herdr` & Curated `lark-cli` Binary Skill Extraction
+- **Scenario: Interactive setup writes `0600` `.env` alongside `feishu.jsonc` and `config.jsonc`**
+  - **WHEN** an operator completes the interactive setup prompt entering `appId: "cli_abc"`, `appSecret: "sec_xyz"`, and `ANTHROPIC_API_KEY`
+  - **THEN** `cli_abc` is written to `~/.specovo/feishu.jsonc`, `sec_xyz` and `ANTHROPIC_API_KEY` are written only to `0600` `~/.specovo/.env` (absent from all `.jsonc` files and logs), and subsequent `specovo doctor` / `specovo start` auto-load `~/.specovo/.env`.
+- **Scenario: Non-TTY `postinstall` initializes `~/.specovo` without hanging**
+  - **WHEN** `postinstall` runs under non-interactive `stdin` (e.g. CI or `pnpm install`) with `SPECOVO_HOME` pointing to an uninitialized path
+  - **THEN** it creates the `0700` `SPECOVO_HOME` skeleton, `schemas/`, and `skills/` immediately and exits `0` without waiting on `stdin`.
 
-During skill staging (`emitCuratedSkills`), the storage layer SHALL sync the 6 packaged `skills/workflow/` (`spec-*`) and 7 packaged `skills/cli/` (`live-verify`, etc.) Markdown skills into `SPECOVO_HOME/skills/{workflow,cli}/`, and whenever `herdr` and/or `lark-cli` binaries are resolvable on the host, automatically extract `herdr --skill` -> `skills/workflow/herdr/SKILL.md` and the 8 curated Feishu collaboration skills (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`, plus embedded `references/` files) -> `skills/workflow/<skill>/` while explicitly excluding `lark-apps` and unrelated HR/OKR skills.
+### 3-Namespace Skill Staging (`workflow`, `subagent`, `development`) & Official `herdr`/`lark-cli` Extraction
 
-- **Scenario: Startup skill staging extracts official `herdr` and curated `lark-cli` skills without `lark-apps`**
-  - **WHEN** SpecOvO stages platform skills on a host with `herdr` and `@larksuite/cli` installed
-  - **THEN** `SPECOVO_HOME/skills/workflow/` contains all 6 `spec-*` skills, `herdr/SKILL.md`, and the 8 curated `lark-*` skills (with `lark-apps` absent), while `SPECOVO_HOME/skills/cli/` contains only the 7 external CLI engineering skills (`live-verify`, etc.) and zero `spec-*` skills.
+During skill staging (`emitCuratedSkills`), the storage layer SHALL stage three actor-isolated directories under `SPECOVO_HOME/skills/` (pruning legacy `skills/cli/` and legacy `skills/workflow/herdr/`):
+1. `skills/workflow/`: All 6 packaged `spec-*` workflow skills (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`) plus the 8 curated official `lark-cli` skills (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`, excluding `lark-apps` and HR/OKR skills).
+2. `skills/subagent/`: Packaged `coding-harnesses` (`SKILL.md` + `references/{claude,codex,agy,pi}.md`) plus official `herdr` (`herdr --skill` -> `skills/subagent/herdr/SKILL.md`).
+3. `skills/development/`: All 7 packaged engineering and verification skills (`live-verify`, `create-verification-skill`, `maintain-verification-skill`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`), containing zero `spec-*`, `herdr`, `coding-harnesses`, or `lark-*` skills.
+
+- **Scenario: Staging populates `workflow/`, `subagent/`, and `development/` cleanly**
+  - **WHEN** `emitCuratedSkills` runs on a host with `herdr` and `@larksuite/cli` installed
+  - **THEN** `SPECOVO_HOME/skills/workflow/` contains the 6 `spec-*` + 8 `lark-*` skills (without `herdr`), `SPECOVO_HOME/skills/subagent/` contains `herdr` + `coding-harnesses` (with all 4 `references/{claude,codex,agy,pi}.md`), and `SPECOVO_HOME/skills/development/` contains only the 7 external development/verification skills.
