@@ -1,0 +1,42 @@
+# Proposal: Replace Feishu Bitable Tables with Native CardKit 2.0 Control Panels
+
+## Why
+
+Feishu Bitable tables are a poor carrier for both heterogeneous 4-role configuration (lacking per-row cascading `Provider -> Model` dropdowns, mixing workflow providers with development harnesses, and triggering browser jumps out of the Feishu desktop client) and change lifecycle dashboards (wide horizontal grids and Free-edition `1254304` custom-role walls). Retiring Bitable completely and replacing `SpecOvO Global Config`, `Project Config Table`, and `Changes Flow Table` with polished, native in-chat CardKit 2.0 interactive cards keeps every configuration and governance action inline inside Feishu chat with instant `card.action.trigger` RBAC, true `Provider -> Model` cascading selects, and zero Bitable sync complexity.
+
+## Affected Capabilities
+
+- `feishu/bitable-control-and-sync.md` (retired)
+- `feishu/cardkit-control-panels.md` (created)
+- `feishu/bot-and-thread-cards.md` (modified)
+- `feishu/review-docs-and-approvals.md` (modified)
+- `storage/config-and-state.md` (modified)
+- `agents/orchestrator-and-subagents.md` (modified)
+- `execution/worktree-and-sandbox.md` (modified)
+
+## Out of Scope
+
+- Custom web dashboards, Feishu Mini-App/H5 webviews, or public HTTP/HTTPS servers.
+- Changes to the 6-skill Spec-as-Source lifecycle, `Herdr`/`bwrap` sandboxing, 1:1 `spec/` Cloud Docs mirror, or single-page folded Gate review Cloud Docs.
+- Allowing sandboxed AI agents (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) to mutate persistent `config.jsonc` files.
+
+## Global Updates
+
+### `spec/OVERVIEW.md`
+
+- **2. Glossary**:
+  - **SpecOvO Service**: Replace `deterministic .jsonc <-> Feishu Base synchronization` with `interactive CardKit 2.0 control panels (Global/Project Config Cards and Project Changes Dashboard Cards)`.
+  - **Project Member (`Member`)**: Replace `read project Base tables and Cloud Docs` with `view project Dashboard/Config cards and Cloud Docs`.
+  - **Global Machine Admin**: Replace `edit the standalone single-sheet SpecOvO Global Config Feishu Base` with `edit the Global Config Card (DM /config) and bind new repositories from unbound Feishu groups`.
+- **3. Capability Map**:
+  - Remove `feishu/bitable-control-and-sync.md` and add `feishu/cardkit-control-panels.md` covering interactive Global/Project Config Cards and the Project Changes Dashboard Card.
+
+### `spec/CONSTITUTION.md`
+
+- **2. Architectural & Security Boundaries**:
+  - Remove Bitable Base tokens (`globalConfigBaseToken`, `globalConfigTableId`, `controlBaseToken`, `changesFlowTableId`, `projectConfigTableId`) and bidirectional Bitable sync wording; record optional `dashboardCardId` / `dashboardMessageId` in `projects/<id>/project.jsonc`.
+  - Record that persistent `config.jsonc` / `projects/<id>/config.jsonc` mutations happen exclusively via authenticated deterministic backend `card.action.trigger` handlers or local CLI/disk edits while sandboxed AI agents remain kernel-isolated (`bwrap --tmpfs`) from persistent configs.
+  - Enforce group-role permissions via deterministic backend `operator.open_id` verification on `card.action.trigger` callbacks (removing Feishu Base custom-role dual-lock dependencies).
+- **3. Conventions & Taste**:
+  - Update **100% Native Feishu Surfaces First** to standardize exclusively on **Feishu CardKit JSON 2.0 interactive cards** and **Feishu Cloud Docs (`docx`)** over WebSocket (`WSClient`), with zero Feishu Bitable dependencies.
+  - Remove Bitable anti-rubber-stamp remark references; gate approvals settle exclusively via 3-tier anti-rubber-stamp Maintainer DM approval cards (reachable from the Project Changes Dashboard Card).

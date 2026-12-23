@@ -1,0 +1,24 @@
+# Delta: Remove Bitable Tokens from `.jsonc` Schemas & Persist Pinned Dashboard Card IDs
+
+## Concepts & State
+
+- **Decoupled `SPECOVO_HOME` File Responsibilities (Bitable-Free)**:
+  - `feishu.jsonc`: Global Feishu Bot connection and governance metadata (`appId`, `appSecretEnvVar`, `domain?: "feishu" | "lark"`, `feishuDomain?: string`, `reposDir?: string`, `globalAdmins: string[]`), with obsolete `globalConfigBaseToken` and `globalConfigTableId` fields removed.
+  - `projects/<project-id>/project.jsonc`: Per-project repository and Feishu group binding (`id`, `name?`, `repoPath`, `baseBranch`, `chatId`, `initialized`, synced `maintainers` & `members`, `cloudDocsRootToken?`, and optional `dashboardCardId?` / `dashboardMessageId?` for the auto-maintained pinned **Project Changes Dashboard Card**), with obsolete `controlBaseToken`, `changesFlowTableId`, and `projectConfigTableId` fields removed.
+  - `projects/<project-id>/state/<change-slug>.jsonc`: Tier-3 per-task ledger including optional per-task `coder` / `reviewer` partial overrides set via Feishu natural-language requests.
+
+## MODIFIED Requirements
+
+### Decoupled Binding Files, Symmetric `workflow`/`development` `config.jsonc` & 3-Tier Default Inheritance
+
+All runtime reads for `workflow` (`orchestrator`, `subagent`) and `development` (`coder`, `reviewer`) settings MUST resolve locally from on-disk `.jsonc` files with zero runtime dependency on Feishu API availability. `~/.specovo/config.jsonc` and `~/.specovo/projects/<id>/config.jsonc` MUST validate against the exact same `ConfigSchema` (`schemas/config.schema.json`, where global `config.jsonc` requires baseline `workflow.orchestrator.{provider,model}` and `development.coder.harness`, while all fields in `projects/<id>/config.jsonc` are optional overrides). Effective settings MUST merge field-by-field in strict precedence order:
+1. `workflow.orchestrator`: `project.workflow.orchestrator` over `global.workflow.orchestrator`.
+2. `workflow.subagent`: `project.workflow.subagent` over `global.workflow.subagent` over effective `workflow.orchestrator`.
+3. `development.coder`: `task.coder` (user Feishu thread override) over `project.development.coder` over `global.development.coder`.
+4. `development.reviewer`: `task.reviewer` over `project.development.reviewer` over `global.development.reviewer` over effective default `coder` (`project.development.coder ?? global.development.coder`).
+
+Machine-driven Feishu roster and pinned-dashboard card ID updates MUST write exclusively to `feishu.jsonc` and `projects/<id>/project.jsonc`, leaving user comments and formatting in `~/.specovo/config.jsonc` and `projects/<id>/config.jsonc` untouched. Obsolete Bitable token keys (`globalConfigBaseToken`, `globalConfigTableId`, `controlBaseToken`, `changesFlowTableId`, `projectConfigTableId`) SHALL be removed from `FeishuConfigSchema` and `ProjectBindingSchema` (and stripped cleanly during legacy file loading so upgrading existing `~/.specovo/` homes never fails).
+
+- **Scenario: Existing `feishu.jsonc` with legacy Bitable tokens loads cleanly and drops obsolete keys on next write**
+  - **WHEN** an upgraded host boots with a pre-existing `feishu.jsonc` containing `globalConfigBaseToken` and `globalConfigTableId`
+  - **THEN** `SpecovoStore` loads the valid Bot credentials and `globalAdmins` cleanly without throwing a schema error and omits the obsolete Bitable token fields when persisting updates.
