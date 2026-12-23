@@ -9,7 +9,7 @@ Owns per-project Feishu Cloud Docs (`docx`) synchronization of the Git `spec/` t
 - **1:1 `spec/` Cloud Docs Tree**: Per-project Cloud Docs root folder mirroring `OVERVIEW`, `CONSTITUTION`, `specs/<domain>/<capability>`, and `changes/<change-slug>/` (moved to `changes/archive/<YYYY-MM-DD>-<change-slug>/` upon Gate-2 merge).
 - **Gate Deliverables**:
   - *Gate 1 (Pre-Coding)*: Unified single-page `Spec` review Cloud Doc inlining `proposal.md` (`Why`, `Out of Scope`, `Global Updates`) and all delta `specs/**` clauses while keeping underlying Git `.md` files strictly canonical.
-  - *Gate 2 (Pre-Merge Final Acceptance)*: Unified single-page verification report Cloud Doc generated from `Reviewer` (`spec-verify`) output, inlining per-scenario behavioral verification proofs, executable blast-radius safety proofs, input/output samples, any coding-time implicit decisions/unverified boundaries, and surviving screenshots captured under `projects/<id>/worktrees/<slug>/artifacts/` (zero hosted preview server and zero target-repo file pollution).
+  - *Gate 2 (Pre-Merge Final Acceptance)*: Unified single-page verification report Cloud Doc generated from `Reviewer` (`spec-verify`) output, inlining per-scenario behavioral verification proofs, executable blast-radius safety proofs, input/output samples, any coding-time implicit decisions/unverified boundaries, and surviving screenshots captured under `projects/<project>/worktrees/<slug>/artifacts/` (zero hosted preview server and zero target-repo file pollution).
 - **3 Anti-Rubber-Stamp Risk Tiers** (assigned strictly by the independent pre-review `Subagent`):
   - `🟢 Routine`: Direct one-tap approval allowed.
   - `🟡 Decision / Risk Confirmation Required`: Explicit per-decision checkbox sign-off mandatory before approval.
@@ -39,25 +39,25 @@ For both Gate 1 and Gate 2, SpecOvO MUST preserve strict canonical Markdown head
 
 ### 3-Tier Anti-Rubber-Stamp `Maintainer` DM Approval Cards & Sibling Card Lock
 
-Upon pre-review completion, SpecOvO MUST send a CardKit JSON 2.0 (`"schema": "2.0"`) approval card via DM to every Project `Maintainer` (synced bidirectionally with `Changes Flow Table`), enforcing tier-specific anti-rubber-stamping rules (and NEVER nesting a `form` container inside a `collapsible_panel`):
+Upon pre-review completion, SpecOvO MUST send a CardKit JSON 2.0 (`"schema": "2.0"`) approval card via DM to every Project `Maintainer` (and refresh the project's pinned **Project Workflows Dashboard Card** in-place), enforcing tier-specific anti-rubber-stamping rules (and NEVER nesting a `form` container inside a `collapsible_panel`):
 - **`🟢 Routine`**: 1-sentence verdict + collapsed `collapsible_panel` listing all L1 decision headlines + Cloud Doc link + direct **`[ Approve ]`** and **`[ Request Changes ]`** buttons.
 - **`🟡 Decision / Risk Confirmation Required`**: Amber warning header + uncollapsed Card 2.0 `checker` checkboxes for each flagged decision (`Global Updates`/new dependency, AI-supplied default/coding-time implicit decision, or `Not verified` boundary); backend TypeScript MUST block **`[ Approve ]`** until every `checker` item is ticked.
 - **`🔴 Blocking Issue`**: Red alert header stating blocking findings + primary **`[ Reject with Reason ]`** button; overriding to approve MUST require secondary confirmation plus a mandatory non-empty override reason.
-Once any verified `Maintainer` completes an approval or rejection (via DM card or `Changes Flow Table`), SpecOvO MUST lock the gate and update all sibling `Maintainer` DM cards in-place to `"Handled by <Maintainer Name>: <Approved/Rejected>"`.
+Once any verified `Maintainer` completes an approval or rejection from their DM card, SpecOvO MUST lock the gate, update all sibling `Maintainer` DM cards in-place to `"Handled by <Maintainer Name>: <Approved/Rejected>"`, and refresh the project's **Project Workflows Dashboard Card**.
 
 - **Scenario: `🟡` approval attempt with unticked `checker` item blocked**
   - **WHEN** a Gate-2 card flags 2 `🟡` items (`1 coding-time retry decision` and `1 Not verified external webhook`) and a `Maintainer` ticks only 1 `checker` before tapping `[ Approve ]`
   - **THEN** backend TypeScript rejects the approval callback, prompts the `Maintainer` to confirm all flagged items first, and keeps the gate locked.
-- **Scenario: Multi-maintainer sibling DM card lock prevents duplicate action**
+- **Scenario: Multi-maintainer sibling DM card lock updates sibling cards and Project Workflows Dashboard Card**
   - **WHEN** `Maintainer` A approves Gate 1 from their DM card
-  - **THEN** `Maintainer` B's DM card updates in-place immediately to `"Handled by Maintainer A: Approved"` with action buttons disabled, and `Changes Flow Table` reflects the approved state.
+  - **THEN** `Maintainer` B's DM card updates in-place immediately to `"Handled by Maintainer A: Approved"` with action buttons disabled, and the group's Project Workflows Dashboard Card updates the workflow's stage in-place.
 
 ### Explicit Batch Revision via Native Cloud Docs Inline Selection Comments
 
-SpecOvO MUST NOT auto-refresh or rewrite a review Cloud Doc while `Maintainer`s are actively adding comments. Only when a verified `Maintainer` triggers **`[ Request Changes ]`** (from DM card or `Changes Flow Table`, with optional remark text) SHALL SpecOvO fetch and line-map unresolved document comments (`quote` + `reply_list` + `docToken`), route them to `Orchestrator` to revise canonical Git `changes/<slug>/` files (updating `changes/<slug>/` directly at Gate 1; at Gate 2, updating `changes/<slug>/` if requirements changed and running incremental `Coder`+`Reviewer` rework in the existing `Code worktree`), post replies and mark addressed comment threads solved, update the group sub-thread progress card, and push the next review round.
+SpecOvO MUST NOT auto-refresh or rewrite a review Cloud Doc while `Maintainer`s are actively adding comments. Only when a verified `Maintainer` triggers **`[ Request Changes ]`** from their DM approval card (with optional remark text) SHALL SpecOvO fetch and line-map unresolved document comments (`quote` + `reply_list` + `docToken`), route them to `Orchestrator` to revise canonical Git `changes/<slug>/` files (updating `changes/<slug>/` directly at Gate 1; at Gate 2, updating `changes/<slug>/` if requirements changed and running incremental `Coder`+`Reviewer` rework in the existing `Code worktree`), post replies and mark addressed comment threads solved, update the group sub-thread progress card and pinned Project Workflows Dashboard Card, and push the next review round.
 
 - **Scenario: Multiple inline selection comments processed in one batch**
-  - **WHEN** a `Maintainer` highlights 3 passages in the Gate-1 Cloud Doc to leave inline comments and then clicks `[ Request Changes ]`
+  - **WHEN** a `Maintainer` highlights 3 passages in the Gate-1 Cloud Doc to leave inline comments and then clicks `[ Request Changes ]` on their DM approval card
   - **THEN** the Cloud Doc stays stable during reading, and upon `[ Request Changes ]` all 3 `quote` + `reply_list` items are processed in one batch, the matching Git `proposal.md` / `specs/**` files are updated, all 3 comments are replied to and marked solved, and Round 2 is published.
 
 ## UX & Taste Constraints
