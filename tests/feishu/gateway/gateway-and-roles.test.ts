@@ -1575,4 +1575,170 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       expect(seededUnboundOutcome.turn.rootMessageId).toBe("om_seeded_unbound");
     }
   });
+
+  it("routes STREAMING_CARD_ACTIONS.STOP (stream.stop) through FeishuThreadRouter with RBAC and canonical thread alias resolution across bound groups, DMs, and unbound groups", async () => {
+    store.writeProjectConfig({
+      name: "alpha",
+      repoPath: repoAlpha,
+      chatId: "oc_stop_bound",
+      maintainers: ["ou_bound_owner"],
+      members: ["ou_bound_member"],
+      initialized: true,
+    });
+
+    const mockEnv = createMockGlobalFeishuEnv({
+      botOpenId: "ou_global_bot",
+      chats: {
+        oc_stop_bound: {
+          ownerId: "ou_bound_owner",
+          managers: [],
+          members: [
+            { member_id: "ou_bound_owner", name: "Bound Owner" },
+            { member_id: "ou_bound_member", name: "Bound Member" },
+          ],
+        },
+        oc_stop_unbound: {
+          ownerId: "ou_unbound_owner",
+          managers: [],
+          members: [
+            { member_id: "ou_unbound_owner", name: "Unbound Owner" },
+            { member_id: "ou_unbound_member", name: "Unbound Member" },
+          ],
+        },
+      },
+    });
+
+    const roleSync = new GroupRoleSynchronizer({
+      store,
+      getClient: () => mockEnv.client,
+    });
+    const receivedStops: Array<{
+      scope: string;
+      operatorId: string;
+      projectId?: string;
+      threadId?: string;
+      openId?: string;
+      chatId?: string;
+    }> = [];
+
+    const router = new FeishuThreadRouter({
+      store,
+      roleSync,
+      getClient: () => mockEnv.client,
+      onOrchestratorTurn: () => undefined,
+      onStreamingStop: (req) => {
+        receivedStops.push({
+          scope: req.scope,
+          operatorId: req.operatorId,
+          ...(req.projectId ? { projectId: req.projectId } : {}),
+          ...(req.threadId ? { threadId: req.threadId } : {}),
+          ...(req.openId ? { openId: req.openId } : {}),
+          ...(req.chatId ? { chatId: req.chatId } : {}),
+        });
+        return { toast: { type: "info", content: "Stopped current execution" } };
+      },
+    });
+
+    router.seedActiveThread("alpha", "thread_om_root_99", "om_root_99");
+    router.registerThreadAlias("alpha", "omt_feishu_alias_99", "thread_om_root_99");
+
+    // 1. Bound group: non-member denied, Member allowed with alias resolved to canonical threadId!
+    const deniedBound = await router.handleCardAction({
+      operator: { open_id: "ou_stranger" },
+      action: {
+        value: {
+          action: STREAMING_CARD_ACTIONS.STOP,
+          scope: "bound_group",
+          projectId: "alpha",
+          threadId: "omt_feishu_alias_99",
+        },
+      },
+    });
+    expect(deniedBound?.toast?.type).toBe("error");
+
+    const memberBound = await router.handleCardAction({
+      operator: { open_id: "ou_bound_member" },
+      action: {
+        value: {
+          action: STREAMING_CARD_ACTIONS.STOP,
+          scope: "bound_group",
+          projectId: "alpha",
+          threadId: "omt_feishu_alias_99",
+        },
+      },
+    });
+    expect(memberBound?.toast).toEqual({ type: "info", content: "Stopped current execution" });
+
+    // 2. DM: non-admin denied, Global Admin allowed!
+    const deniedDm = await router.handleCardAction({
+      operator: { open_id: "ou_bound_member" },
+      action: {
+        value: {
+          action: STREAMING_CARD_ACTIONS.STOP,
+          scope: "dm",
+          openId: "ou_global_admin",
+        },
+      },
+    });
+    expect(deniedDm?.toast?.type).toBe("error");
+
+    const adminDm = await router.handleCardAction({
+      operator: { open_id: "ou_global_admin" },
+      action: {
+        value: {
+          action: STREAMING_CARD_ACTIONS.STOP,
+          scope: "dm",
+          openId: "ou_global_admin",
+        },
+      },
+    });
+    expect(adminDm?.toast).toEqual({ type: "info", content: "Stopped current execution" });
+
+    // 3. Unbound group: non-maintainer denied, live Group Owner allowed!
+    const deniedUnbound = await router.handleCardAction({
+      operator: { open_id: "ou_unbound_member" },
+      action: {
+        value: {
+          action: STREAMING_CARD_ACTIONS.STOP,
+          scope: "unbound_group",
+          chatId: "oc_stop_unbound",
+          threadId: "thread_u_stop",
+        },
+      },
+    });
+    expect(deniedUnbound?.toast?.type).toBe("error");
+
+    const ownerUnbound = await router.handleCardAction({
+      operator: { open_id: "ou_unbound_owner" },
+      action: {
+        value: {
+          action: STREAMING_CARD_ACTIONS.STOP,
+          scope: "unbound_group",
+          chatId: "oc_stop_unbound",
+          threadId: "thread_u_stop",
+        },
+      },
+    });
+    expect(ownerUnbound?.toast).toEqual({ type: "info", content: "Stopped current execution" });
+
+    expect(receivedStops).toEqual([
+      {
+        scope: "bound_group",
+        operatorId: "ou_bound_member",
+        projectId: "alpha",
+        threadId: "thread_om_root_99",
+      },
+      {
+        scope: "dm",
+        operatorId: "ou_global_admin",
+        openId: "ou_global_admin",
+      },
+      {
+        scope: "unbound_group",
+        operatorId: "ou_unbound_owner",
+        chatId: "oc_stop_unbound",
+        threadId: "thread_u_stop",
+      },
+    ]);
+  });
 });

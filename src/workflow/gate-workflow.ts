@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AgentRuntimeError,
-  INTERNAL_REWORK_SAFETY_CEILING,
   TaskHerdrSessionController,
   type AsyncSubagentCompletionEvent,
+  type MailboxWakeEvent,
   type PendingSubagentQuestion,
   type ProgressHeartbeatEvent,
   type SandboxedBashExecutor,
@@ -66,6 +66,7 @@ import {
   type FeishuSdkClient,
   type GateKind,
   type RiskTier,
+  type WorkflowStageVerb,
 } from '../feishu/types.js';
 import {
   assertSafeIdentifier,
@@ -76,13 +77,19 @@ import {
   type WorkflowStage,
   type WorkflowState,
 } from '../storage/index.js';
+import { WORKFLOW_STAGE_VERB_TO_LIFECYCLE } from './bot-control.js';
 import {
   hasChangeTasksMarkdown,
   listChangedLivingSpecPaths,
   resolveChangeDir,
 } from './change-package.js';
-import { WorkflowError } from './errors.js';
-import { replyInThread, streamOrchestratorTurnInThread } from './thread-messaging.js';
+import { WorkflowError, type WorkflowErrorCode } from './errors.js';
+import {
+  ThreadStreamingCardRegistry,
+  dispatchAuxStreamingStopAction,
+  replyInThread,
+  streamOrchestratorTurnInThread,
+} from './thread-messaging.js';
 import {
   SILENT_WORKFLOW_LOGGER,
   type ApprovalCardSubmissionInput,
@@ -298,16 +305,25 @@ export class GateWorkflowEngine {
   private readonly mirrors = new Map<string, SpecCloudDocsMirror>();
   private readonly progressCards = new Map<string, ThreadProgressCardController>();
   private readonly threadAnchors = new Map<string, string>();
+  private readonly threadAnchorsByThread = new Map<string, string>();
+  private readonly streamingCards = new ThreadStreamingCardRegistry();
   private readonly approvalSessions = new Map<string, ApprovalSessionRecord>();
   private readonly activeSessionByGate = new Map<string, string>();
   private readonly lastRoundByGate = new Map<string, number>();
   private readonly taskQueues = new Map<string, Promise<void>>();
+  private readonly mailboxThreadQueues = new Map<string, Promise<void>>();
+  private readonly handledMailboxDeliveryIds = new Set<string>();
+  private readonly trackedQuiescentThreads = new Map<
+    string,
+    { readonly projectId: string; readonly threadId: string }
+  >();
+  private readonly tasksPollTimers = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly lastTasksChecklistSignature = new Map<string, string>();
   private readonly approvalPublishQueues = new Map<string, Promise<void>>();
   private readonly projectMergeMutex = new KeyedAsyncMutex();
   private readonly inflight = new Set<Promise<unknown>>();
   private readonly executions = new Map<string, SpecApplyExecutionHandle>();
   private readonly taskHerdrControllers = new Map<string, TaskHerdrSessionController>();
-  private readonly botVerificationRounds = new Map<string, number>();
   private readonly pendingAsyncSubagentResolvers = new Map<string, () => void>();
   private readonly completedAsyncSubagentIds = new Set<string>();
   private readonly failures: WorkflowJobFailure[] = [];
@@ -325,6 +341,9 @@ export class GateWorkflowEngine {
     this.nowFn = options.now ?? (() => new Date());
     this.dashboard = options.dashboard;
 
+    this.orchestrator.setMailboxDeliveryHandler((event) =>
+      this.handleMailboxDelivery(event),
+    );
     this.orchestrator.setAsyncSubagentCompletionHandler((event) =>
       this.handleAsyncSubagentCompleted(event),
     );
@@ -364,12 +383,48 @@ export class GateWorkflowEngine {
     return mirror;
   }
 
+  public getStreamingCardRegistry(): ThreadStreamingCardRegistry {
+    return this.streamingCards;
+  }
+
+  public registerThreadAnchorByThread(
+    projectId: string,
+    threadId: string,
+    rootMessageId: string,
+  ): void {
+    const cleanProject = projectId.trim();
+    const cleanThread = threadId.trim();
+    const cleanRoot = rootMessageId.trim();
+    if (cleanProject && cleanThread && cleanRoot) {
+      this.threadAnchorsByThread.set(`${cleanProject}::${cleanThread}`, cleanRoot);
+    }
+  }
+
+  public trackThreadQuiescence(projectId: string, threadId: string): void {
+    const cleanProject = projectId.trim();
+    const cleanThread = threadId.trim();
+    if (cleanProject && cleanThread) {
+      this.trackedQuiescentThreads.set(`${cleanProject}::${cleanThread}`, {
+        projectId: cleanProject,
+        threadId: cleanThread,
+      });
+    }
+  }
+
   public registerThreadAnchor(projectId: string, slug: string, rootMessageId: string): void {
     assertSafeIdentifier(projectId, 'projectId');
     assertSafeIdentifier(slug, 'slug');
     const trimmed = rootMessageId.trim();
     if (trimmed.length > 0) {
       this.threadAnchors.set(this.taskKey(projectId, slug), trimmed);
+      try {
+        const task = this.store.getWorkflowState(projectId, slug);
+        if (task?.threadId) {
+          this.registerThreadAnchorByThread(projectId, task.threadId, trimmed);
+        }
+      } catch {
+        // Non-fatal if workflow state has not been persisted yet.
+      }
     }
   }
 
@@ -404,7 +459,10 @@ export class GateWorkflowEngine {
     }
     try {
       const task = this.store.readWorkflowState(projectId, slug);
-      return Boolean(this.orchestrator.getActiveBackgroundSubagent(projectId, task.threadId));
+      return (
+        this.orchestrator.hasRunningSubagents(projectId, task.threadId) ||
+        Boolean(this.orchestrator.getActiveBackgroundSubagent(projectId, task.threadId))
+      );
     } catch {
       return false;
     }
@@ -423,18 +481,40 @@ export class GateWorkflowEngine {
   }
 
   /**
-   * Resolves once every queued job, background execution, and deferred decision settles.
+   * Resolves once every queued job, background execution, subagent Mailbox wakeup,
+   * and deferred decision settles.
    */
   public async whenIdle(maxIterations = 500): Promise<void> {
     for (let i = 0; i < maxIterations; i += 1) {
-      if (this.inflight.size === 0) {
+      if (this.inflight.size > 0) {
+        await Promise.allSettled([...this.inflight]);
+        continue;
+      }
+
+      let anyActiveThread = false;
+      for (const [k, tracked] of [...this.trackedQuiescentThreads.entries()]) {
+        const quiescent =
+          this.orchestrator.isThreadQuiescent(tracked.projectId, tracked.threadId) &&
+          !this.streamingCards.hasPendingWork(tracked.projectId, tracked.threadId);
+        if (quiescent) {
+          this.trackedQuiescentThreads.delete(k);
+        } else {
+          anyActiveThread = true;
+        }
+      }
+      if (!anyActiveThread) {
         return;
       }
-      await Promise.allSettled([...this.inflight]);
+      await new Promise((resolve) => setTimeout(resolve, 15));
     }
   }
 
   public async dispose(): Promise<void> {
+    for (const timer of this.tasksPollTimers.values()) {
+      clearInterval(timer);
+    }
+    this.tasksPollTimers.clear();
+    this.lastTasksChecklistSignature.clear();
     for (const handle of this.executions.values()) {
       if (handle.isRunning()) {
         await handle.cancel();
@@ -450,6 +530,8 @@ export class GateWorkflowEngine {
     for (const card of this.progressCards.values()) {
       card.dispose();
     }
+    await this.streamingCards.closeAll();
+    this.trackedQuiescentThreads.clear();
     await this.whenIdle();
   }
 
@@ -506,6 +588,68 @@ export class GateWorkflowEngine {
       await this.syncTaskOutbound(project.name, input.slug);
       return task;
     });
+  }
+
+  /**
+   * Explicit workflow stage transition invoked by `specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]`.
+   * Locates the active non-terminal workflow for `(projectId, threadId)`, updates `state/<slug>.jsonc`,
+   * reads `<worktree>/spec/changes/<slug>/tasks.md` fresh from disk, updates the pinned in-thread
+   * `ThreadProgressCard`, starts/stops automatic `tasks.md` disk polling, and refreshes the
+   * pinned Project Board + top `chat_tab` Board Doc.
+   */
+  public async setWorkflowStage(input: {
+    readonly projectId: string;
+    readonly slug?: string;
+    readonly senderId: string;
+    readonly threadId: string;
+    readonly rootMessageId?: string;
+    readonly stageVerb: WorkflowStageVerb;
+    readonly workflowStage?: WorkflowStage;
+    readonly note?: string;
+  }): Promise<WorkflowState> {
+    assertSafeIdentifier(input.projectId, 'projectId');
+    const cleanThreadId = input.threadId.trim();
+    const workflows = this.store.listWorkflows(input.projectId);
+    const activeWf = input.slug?.trim()
+      ? workflows.find(
+          (wf) =>
+            wf.slug === input.slug!.trim() &&
+            wf.threadId === cleanThreadId &&
+            !TERMINAL_STAGES.has(wf.stage),
+        )
+      : workflows.find(
+          (wf) => wf.threadId === cleanThreadId && !TERMINAL_STAGES.has(wf.stage),
+        );
+
+    if (!activeWf) {
+      throw new WorkflowError(
+        'WORKFLOW_NOT_FOUND' as WorkflowErrorCode,
+        `No active workflow is attached to thread "${cleanThreadId}" in project "${input.projectId}".`,
+      );
+    }
+
+    const nextStage: WorkflowStage =
+      input.workflowStage ?? WORKFLOW_STAGE_VERB_TO_LIFECYCLE[input.stageVerb];
+    if (input.rootMessageId?.trim()) {
+      this.registerThreadAnchor(input.projectId, activeWf.slug, input.rootMessageId.trim());
+    }
+
+    const nowIso = this.nowFn().toISOString();
+    const updated = this.store.updateWorkflowState(input.projectId, activeWf.slug, (current) => ({
+      ...current,
+      stage: nextStage,
+      updatedAt: nowIso,
+    }));
+
+    const checklist = await this.readWorktreeTasksChecklist(input.projectId, activeWf.slug);
+    const trimmedNote = input.note?.trim();
+    await this.updateProgressCard(input.projectId, activeWf.slug, {
+      stage: nextStage,
+      ...(trimmedNote !== undefined ? { currentAction: trimmedNote || undefined } : {}),
+      ...(checklist.length > 0 ? { checklist } : {}),
+    });
+    await this.syncTaskOutbound(input.projectId, activeWf.slug);
+    return updated;
   }
 
   // ---------------------------------------------------------------------------
@@ -798,6 +942,10 @@ export class GateWorkflowEngine {
       return handleStreamingReplyFoldAction(event, this.foldRegistry);
     }
 
+    if (action === STREAMING_CARD_ACTIONS.STOP) {
+      return this.handleStreamingStopAction(event);
+    }
+
     if (action.startsWith('approval.')) {
       return this.handleApprovalCardAction(event);
     }
@@ -842,6 +990,84 @@ export class GateWorkflowEngine {
     }
 
     return { toast: { type: 'warning', content: 'Unrecognized card action.' } };
+  }
+
+  /**
+   * Non-destructive `[ Stop ]` interrupt callback (`STREAMING_CARD_ACTIONS.STOP`):
+   * - Bound group threads: allowed for any bound-group Member or Maintainer; aborts
+   *   active `Orchestrator` turn + marks running `Subagent`s `interrupted` while leaving
+   *   `worktrees/<slug>` and `Herdr` workspaces completely untouched, detaches the live
+   *   turn event observer, and seals the active streaming card in-place as `interrupted`.
+   * - DM / unbound group cards: delegates cleanly to registered auxiliary stop handlers
+   *   (`FeishuBotSessionManager`).
+   */
+  public async handleStreamingStopAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse> {
+    const value = event.action?.value ?? {};
+    const scope = typeof value.scope === 'string' ? value.scope.trim() : '';
+
+    if (scope === 'dm' || scope === 'unbound_group') {
+      const auxRes = await dispatchAuxStreamingStopAction(event);
+      if (auxRes) {
+        return auxRes;
+      }
+      return {
+        toast: { type: 'info', content: 'Stopped current execution' },
+      };
+    }
+
+    const operatorId = event.operator?.open_id?.trim() ?? '';
+    if (!operatorId) {
+      return {
+        toast: { type: 'error', content: 'Cannot verify operator identity.' },
+      };
+    }
+
+    let projectId = typeof value.projectId === 'string' ? value.projectId.trim() : '';
+    let threadId = typeof value.threadId === 'string' ? value.threadId.trim() : '';
+
+    const openMessageId = event.context?.open_message_id?.trim() ?? '';
+    if ((!projectId || !threadId) && openMessageId) {
+      const matched = this.streamingCards.findByMessageId(openMessageId);
+      if (matched) {
+        if (!projectId) projectId = matched.projectId;
+        if (!threadId) threadId = matched.threadId;
+      }
+    }
+    if (!projectId && event.context?.open_chat_id?.trim()) {
+      const bound = this.store.findProjectByChatId(event.context.open_chat_id.trim());
+      if (bound) {
+        projectId = bound.name;
+      }
+    }
+
+    if (!projectId || !threadId) {
+      const auxRes = await dispatchAuxStreamingStopAction(event);
+      if (auxRes) {
+        return auxRes;
+      }
+      return {
+        toast: { type: 'info', content: 'Stopped current execution' },
+      };
+    }
+
+    if (!this.isProjectMemberOrMaintainer(projectId, operatorId)) {
+      return {
+        toast: {
+          type: 'error',
+          content: 'Permission denied: Only project group members may stop execution.',
+        },
+      };
+    }
+
+    this.orchestrator.setThreadTurnEventObserver(projectId, threadId, undefined);
+    await this.orchestrator.interruptThreadExecution(projectId, threadId);
+    await this.streamingCards.interruptThread(projectId, threadId);
+
+    return {
+      toast: { type: 'info', content: 'Stopped current execution' },
+    };
   }
 
   private async handleApprovalCardAction(
@@ -1433,6 +1659,14 @@ export class GateWorkflowEngine {
       replyToMessageId: anchor,
       projectId: project.name,
       canonicalThreadId: updatedTask.threadId,
+      origin: 'system',
+      orchestrator: this.orchestrator,
+      registry: this.streamingCards,
+      stopActionPayload: {
+        scope: 'bound_group',
+        projectId: project.name,
+        threadId: updatedTask.threadId,
+      },
       initialStatus: shouldMergeAfterSync
         ? 'Syncing specification and archiving change...'
         : 'Starting implementation...',
@@ -1459,8 +1693,14 @@ export class GateWorkflowEngine {
         }),
     });
 
-    if (turn.spawnedAsyncSubagentId) {
-      this.trackAsyncSubagent(project.name, updatedTask.threadId, turn.spawnedAsyncSubagentId);
+    if (
+      turn.spawnedAsyncSubagentId ||
+      !this.orchestrator.isThreadQuiescent(project.name, updatedTask.threadId)
+    ) {
+      this.trackThreadQuiescence(project.name, updatedTask.threadId);
+      if (turn.spawnedAsyncSubagentId) {
+        this.trackAsyncSubagent(project.name, updatedTask.threadId, turn.spawnedAsyncSubagentId);
+      }
     }
 
     // Orchestrator owns `spec-sync`, Git merging onto the target branch (including any
@@ -1545,6 +1785,14 @@ export class GateWorkflowEngine {
       replyToMessageId: anchor,
       projectId: project.name,
       canonicalThreadId: updatedTask.threadId,
+      origin: 'system',
+      orchestrator: this.orchestrator,
+      registry: this.streamingCards,
+      stopActionPayload: {
+        scope: 'bound_group',
+        projectId: project.name,
+        threadId: updatedTask.threadId,
+      },
       initialStatus: 'Applying requested revisions...',
       foldRegistry: this.foldRegistry,
       ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
@@ -1569,8 +1817,14 @@ export class GateWorkflowEngine {
         }),
     });
 
-    if (turn.spawnedAsyncSubagentId) {
-      this.trackAsyncSubagent(project.name, updatedTask.threadId, turn.spawnedAsyncSubagentId);
+    if (
+      turn.spawnedAsyncSubagentId ||
+      !this.orchestrator.isThreadQuiescent(project.name, updatedTask.threadId)
+    ) {
+      this.trackThreadQuiescence(project.name, updatedTask.threadId);
+      if (turn.spawnedAsyncSubagentId) {
+        this.trackAsyncSubagent(project.name, updatedTask.threadId, turn.spawnedAsyncSubagentId);
+      }
     }
   }
 
@@ -1808,18 +2062,20 @@ export class GateWorkflowEngine {
         this.recordFailure(project.name, input.slug, 'cloud-docs-archive', error);
       }
 
+      this.stopTasksPolling(project.name, input.slug);
+      await this.orchestrator.stopWorkflowSubagents(project.name, task.threadId);
+      await this.stopTaskHerdrController(project.name, input.slug, task.threadId);
+
       await this.worktreeManager.teardownWorktree({
         project,
         slug: input.slug,
         deleteBranch: true,
       });
 
-      await this.stopTaskHerdrController(project.name, input.slug, task.threadId);
       await this.orchestrator.detachWorkflowFromThread(project.name, task.threadId, input.slug);
       this.dropApprovalSessions(project.name, input.slug);
 
       const key = this.taskKey(project.name, input.slug);
-      this.botVerificationRounds.delete(key);
 
       const nowIso = this.nowFn().toISOString();
       const mergedTask = this.store.updateWorkflowState(project.name, input.slug, (current) => ({
@@ -2061,6 +2317,150 @@ export class GateWorkflowEngine {
     this.track(waitPromise);
   }
 
+  public handleMailboxDelivery(event: MailboxWakeEvent): Promise<void> {
+    if (event.delivery.id) {
+      this.handledMailboxDeliveryIds.add(event.delivery.id);
+      if (this.handledMailboxDeliveryIds.size > 500) {
+        const oldest = this.handledMailboxDeliveryIds.values().next().value;
+        if (oldest !== undefined) {
+          this.handledMailboxDeliveryIds.delete(oldest);
+        }
+      }
+    }
+
+    const releaseWake = this.streamingCards.beginMailboxWake(event.projectId, event.threadId);
+    this.trackThreadQuiescence(event.projectId, event.threadId);
+
+    const threadKey = `${event.projectId}::${event.threadId}`;
+    const prev = this.mailboxThreadQueues.get(threadKey) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.processMailboxDelivery(event, releaseWake))
+      .catch((error: unknown) => {
+        releaseWake();
+        this.recordFailure(
+          event.projectId,
+          event.changeSlug ?? event.threadId,
+          'mailbox-delivery',
+          error,
+        );
+      });
+
+    this.mailboxThreadQueues.set(threadKey, run);
+    void run.finally(() => {
+      if (this.mailboxThreadQueues.get(threadKey) === run) {
+        this.mailboxThreadQueues.delete(threadKey);
+      }
+    });
+    this.track(run);
+    return run;
+  }
+
+  private async processMailboxDelivery(
+    event: MailboxWakeEvent,
+    releaseWake: () => void,
+  ): Promise<void> {
+    const project = this.store.readProjectConfig(event.projectId);
+    const activeTask = this.findActiveWorkflowForThread(
+      event.projectId,
+      event.threadId,
+      event.changeSlug,
+    );
+
+    if (event.changeSlug) {
+      const explicitTask = this.store.getWorkflowState(event.projectId, event.changeSlug);
+      if (explicitTask && TERMINAL_STAGES.has(explicitTask.stage)) {
+        releaseWake();
+        return;
+      }
+    }
+
+    if (activeTask && (activeTask.stage === 'coding' || activeTask.stage === 'verifying')) {
+      await this.syncTasksChecklistFromDisk(project.name, activeTask.slug).catch(() => undefined);
+    }
+
+    const slug = activeTask?.slug;
+    const key = slug ? this.taskKey(event.projectId, slug) : undefined;
+    const worktreePath = slug ? this.worktreeManager.getWorktreePath(project.name, slug) : undefined;
+    const artifactsDirPath = slug
+      ? this.worktreeManager.getArtifactsPath(project.name, slug)
+      : undefined;
+    const herdrController = key ? this.taskHerdrControllers.get(key) : undefined;
+    if (herdrController && slug) {
+      const effective = this.store.resolveEffectiveConfig(project.name, slug);
+      herdrController.setIdleTimeoutMinutes(effective.development.herdrIdleTimeoutMinutes);
+    }
+
+    const wakeSenderId =
+      activeTask?.approvalState.gate1?.approvedBy ??
+      project.maintainers[0] ??
+      activeTask?.requesterId ??
+      'system';
+    const anchor = activeTask
+      ? this.resolveThreadReplyAnchor(project.name, activeTask)
+      : this.resolveGenericThreadAnchor(project.name, event.threadId);
+    const botTurnEnv = this.options.botControl?.buildOrchestratorTurnEnv({
+      scope: 'bound_group',
+      projectId: project.name,
+      chatId: project.chatId,
+      threadId: event.threadId,
+      rootMessageId: anchor,
+      messageId: anchor,
+      senderId: wakeSenderId,
+    });
+
+    const turn = await streamOrchestratorTurnInThread({
+      client: this.options.getClient(project.name),
+      replyToMessageId: anchor,
+      projectId: project.name,
+      canonicalThreadId: event.threadId,
+      origin: 'mailbox',
+      orchestrator: this.orchestrator,
+      registry: this.streamingCards,
+      releaseMailboxWake: releaseWake,
+      stopActionPayload: {
+        scope: 'bound_group',
+        projectId: project.name,
+        threadId: event.threadId,
+      },
+      initialStatus: 'Processing subagent update...',
+      foldRegistry: this.foldRegistry,
+      ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
+      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
+        this.orchestrator.handleThreadMessage({
+          projectConfig: project,
+          threadId: event.threadId,
+          senderId: wakeSenderId,
+          messageText: event.delivery.content,
+          changeSlug: slug ?? null,
+          worktreePath: worktreePath ?? null,
+          ...(artifactsDirPath ? { artifactsDirPath } : {}),
+          ...(activeTask?.coder ? { coderOverride: activeTask.coder } : {}),
+          ...(activeTask?.reviewer ? { reviewerOverride: activeTask.reviewer } : {}),
+          ...(herdrController ? { herdrController } : {}),
+          ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
+          allowBatchQuestions: true,
+          onToolStep,
+          onTextSnapshot,
+          onTurnEvent,
+        }),
+    });
+
+    if (activeTask && (activeTask.stage === 'coding' || activeTask.stage === 'verifying')) {
+      await this.syncTasksChecklistFromDisk(project.name, activeTask.slug).catch(() => undefined);
+    }
+
+    if (
+      turn.spawnedAsyncSubagentId ||
+      !this.orchestrator.isThreadQuiescent(project.name, event.threadId)
+    ) {
+      this.trackThreadQuiescence(project.name, event.threadId);
+      if (turn.spawnedAsyncSubagentId) {
+        this.trackAsyncSubagent(project.name, event.threadId, turn.spawnedAsyncSubagentId);
+      }
+    }
+  }
+
   public handleAsyncSubagentCompleted(event: AsyncSubagentCompletionEvent): void {
     this.completedAsyncSubagentIds.add(event.subagentId);
     const releaseTracker = (): void => {
@@ -2071,156 +2471,42 @@ export class GateWorkflowEngine {
       }
     };
 
-    let slug = event.changeSlug;
-    try {
-      const slugs = this.store.listWorkflowSlugs(event.projectId);
-      if (!slug || !slugs.includes(slug)) {
-        const matched = this.store
-          .listWorkflows(event.projectId)
-          .find(
-            (t) =>
-              t.threadId === event.threadId &&
-              (t.stage === 'coding' || t.stage === 'verifying'),
-          );
-        slug = matched?.slug;
-      }
-    } catch {
-      slug = undefined;
-    }
-
-    if (!slug) {
+    // If `setMailboxDeliveryHandler` already handled this Mailbox delivery, skip duplicate wakeup.
+    if (event.deliveryId && this.handledMailboxDeliveryIds.has(event.deliveryId)) {
       releaseTracker();
       return;
     }
 
-    const resolvedSlug = slug;
-    this.deferTaskJob(event.projectId, resolvedSlug, 'async-subagent-complete', () =>
-      this.processAsyncSubagentCompleted(event, resolvedSlug),
-    );
-    releaseTracker();
-  }
-
-  private async processAsyncSubagentCompleted(
-    event: AsyncSubagentCompletionEvent,
-    slug: string,
-  ): Promise<void> {
-    const project = this.store.readProjectConfig(event.projectId);
-    const task = this.store.readWorkflowState(event.projectId, slug);
-    if (task.stage !== 'coding' && task.stage !== 'verifying') {
-      return;
-    }
     if (event.status === 'cancelled') {
+      releaseTracker();
       return;
     }
 
-    const key = this.taskKey(event.projectId, slug);
-    const isVerifySubagent =
-      Boolean(event.label && /verify|review/i.test(event.label)) || task.stage === 'verifying';
-    const safetyCeiling = this.options.safetyMaxRounds ?? INTERNAL_REWORK_SAFETY_CEILING;
-    const verifyRound = isVerifySubagent
-      ? (this.botVerificationRounds.get(key) ?? 0) + 1
-      : (this.botVerificationRounds.get(key) ?? 0);
-    if (isVerifySubagent) {
-      this.botVerificationRounds.set(key, verifyRound);
-    }
-
-    const worktreePath = this.worktreeManager.getWorktreePath(project.name, slug);
-    const artifactsDirPath = this.worktreeManager.getArtifactsPath(project.name, slug);
-    const herdrController = this.taskHerdrControllers.get(key);
-    if (herdrController) {
-      const effective = this.store.resolveEffectiveConfig(project.name, slug);
-      herdrController.setIdleTimeoutMinutes(effective.development.herdrIdleTimeoutMinutes);
-    }
+    const description = event.description ?? event.label ?? 'background';
     const outputText = event.answerText.trim() || event.errorMessage?.trim() || '(no output)';
+    const content =
+      event.deliveryContent?.trim() ||
+      [`Subagent ${event.subagentId} finished.`, description, outputText].join('\n');
 
-    const wakeMessage = [
-      `[System Event: Async Subagent Completed (subagentId=${event.subagentId}, label=${event.label ?? 'background'}, status=${event.status})]`,
-      '',
-      outputText,
-      '',
-      isVerifySubagent
-        ? `Verification Subagent finished (round ${verifyRound}). If 0 Must Fix remain, author the acceptance TextFold JSON and run \`specovo-bot card approval --phase acceptance --file <json-path>\`. If rework is needed and under safety ceiling (${safetyCeiling}), spawn incremental \`spec-apply\` rework via \`spawn_subagent\`. Otherwise summarize remaining blockers concisely in-thread.`
-        : `Coding Subagent finished in \`${worktreePath}\` (proof artifacts: \`${artifactsDirPath}\`). Follow \`spec-verify\` to spawn a fresh blank-context verification Subagent via \`spawn_subagent({ mode: "async", label: "spec-verify", ... })\`.`,
-    ].join('\n');
-
-    const wakeSenderId =
-      task.approvalState.gate1?.approvedBy ?? project.maintainers[0] ?? task.requesterId;
-    const anchor = this.resolveThreadReplyAnchor(project.name, task);
-    const botTurnEnv = this.buildBotTurnEnv(project, task, wakeSenderId, anchor);
-
-    const turn = await streamOrchestratorTurnInThread({
-      client: this.options.getClient(project.name),
-      replyToMessageId: anchor,
-      projectId: project.name,
-      canonicalThreadId: task.threadId,
-      initialStatus: isVerifySubagent
-        ? 'Reviewing verification findings...'
-        : 'Preparing independent verification...',
-      foldRegistry: this.foldRegistry,
-      ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
-      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
-        this.orchestrator.handleThreadMessage({
-          projectConfig: project,
-          threadId: task.threadId,
-          senderId: wakeSenderId,
-          messageText: wakeMessage,
-          changeSlug: slug,
-          worktreePath,
-          artifactsDirPath,
-          ...(task.coder ? { coderOverride: task.coder } : {}),
-          ...(task.reviewer ? { reviewerOverride: task.reviewer } : {}),
-          ...(herdrController ? { herdrController } : {}),
-          ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
-          allowBatchQuestions: true,
-          onToolStep,
-          onTextSnapshot,
-          onTurnEvent,
-        }),
+    void this.handleMailboxDelivery({
+      projectId: event.projectId,
+      threadId: event.threadId,
+      rootId: this.orchestrator.getThreadRootId(event.projectId, event.threadId) ?? 'root00',
+      ...(event.changeSlug ? { changeSlug: event.changeSlug } : {}),
+      delivery: {
+        id: event.deliveryId ?? `legacy-${event.subagentId}-${this.nowFn().getTime()}`,
+        from: event.subagentId,
+        to: this.orchestrator.getThreadRootId(event.projectId, event.threadId) ?? 'root00',
+        kind: event.deliveryKind ?? 'completion',
+        description,
+        content,
+        createdAt: this.nowFn().getTime(),
+        ...(event.changeSlug ? { changeSlug: event.changeSlug } : {}),
+      },
+      subagentStatus: event.status === 'error' ? 'failed' : 'idle',
+      elapsedMs: event.elapsedMs,
     });
-
-    if (turn.spawnedAsyncSubagentId) {
-      if (isVerifySubagent && verifyRound >= safetyCeiling) {
-        const runaway = this.orchestrator.getActiveBackgroundSubagent(
-          project.name,
-          task.threadId,
-          turn.spawnedAsyncSubagentId,
-        );
-        await runaway?.cancel();
-        await this.markTaskBlocked(
-          project.name,
-          slug,
-          `Verification escalated to blocked after reaching internal safety ceiling (${safetyCeiling} rounds).`,
-        );
-        return;
-      }
-      const nextStage: WorkflowStage = isVerifySubagent ? 'coding' : 'verifying';
-      const nextRound = isVerifySubagent ? verifyRound + 1 : Math.max(verifyRound, 1);
-      this.store.updateWorkflowState(project.name, slug, (current) => ({
-        ...current,
-        stage: nextStage,
-        reworkRound: nextRound,
-        updatedAt: this.nowFn().toISOString(),
-      }));
-      await this.updateProgressCard(project.name, slug, {
-        stage: nextStage,
-        currentAction:
-          nextStage === 'verifying'
-            ? `Launched fresh-context verification Subagent (round ${nextRound})`
-            : `Launched Coder rework Subagent (round ${nextRound})`,
-        reworkRound: { current: nextRound },
-      });
-      await this.syncTaskOutbound(project.name, slug);
-      this.trackAsyncSubagent(project.name, task.threadId, turn.spawnedAsyncSubagentId);
-      return;
-    }
-
-    if (event.status === 'error') {
-      await this.markTaskBlocked(
-        project.name,
-        slug,
-        `Async Subagent (${event.label ?? 'background'}) failed: ${event.errorMessage ?? outputText}`,
-      );
-    }
+    releaseTracker();
   }
 
   private onExecutionHeartbeat(
@@ -2366,6 +2652,7 @@ export class GateWorkflowEngine {
         `Workflow "${slug}" cannot be abandoned from "${task.stage}".`,
       );
     }
+    this.stopTasksPolling(projectId, slug);
     const running = this.executions.get(this.taskKey(projectId, slug));
     if (running?.isRunning()) {
       await running.cancel();
@@ -2374,8 +2661,10 @@ export class GateWorkflowEngine {
     if (activeBg?.isRunning()) {
       await activeBg.cancel();
     }
+    await this.orchestrator.stopWorkflowSubagents(projectId, task.threadId);
     await this.stopTaskHerdrController(projectId, slug, task.threadId);
-    this.botVerificationRounds.delete(this.taskKey(projectId, slug));
+    this.orchestrator.setThreadTurnEventObserver(projectId, task.threadId, undefined);
+    await this.streamingCards.interruptThread(projectId, task.threadId);
     await this.worktreeManager.teardownWorktree({ project, slug, deleteBranch: true });
     await this.orchestrator.detachWorkflowFromThread(projectId, task.threadId, slug);
     this.dropApprovalSessions(projectId, slug);
@@ -2498,6 +2787,14 @@ export class GateWorkflowEngine {
       replyToMessageId: anchor,
       projectId: project.name,
       canonicalThreadId: updatedTask.threadId,
+      origin: 'system',
+      orchestrator: this.orchestrator,
+      registry: this.streamingCards,
+      stopActionPayload: {
+        scope: 'bound_group',
+        projectId: project.name,
+        threadId: updatedTask.threadId,
+      },
       initialStatus: 'Retrying workflow...',
       foldRegistry: this.foldRegistry,
       ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
@@ -2521,8 +2818,14 @@ export class GateWorkflowEngine {
         }),
     });
 
-    if (turn.spawnedAsyncSubagentId) {
-      this.trackAsyncSubagent(project.name, updatedTask.threadId, turn.spawnedAsyncSubagentId);
+    if (
+      turn.spawnedAsyncSubagentId ||
+      !this.orchestrator.isThreadQuiescent(project.name, updatedTask.threadId)
+    ) {
+      this.trackThreadQuiescence(project.name, updatedTask.threadId);
+      if (turn.spawnedAsyncSubagentId) {
+        this.trackAsyncSubagent(project.name, updatedTask.threadId, turn.spawnedAsyncSubagentId);
+      }
     }
   }
 
@@ -2771,6 +3074,126 @@ export class GateWorkflowEngine {
     return controller;
   }
 
+  private async readWorktreeTasksChecklist(projectId: string, slug: string) {
+    try {
+      const worktreePath = this.worktreeManager.getWorktreePath(projectId, slug);
+      const changeDir = resolveChangeDir(worktreePath, slug);
+      const content = await fs.readFile(path.join(changeDir, 'tasks.md'), 'utf8');
+      return parseTasksMarkdownChecklist(content);
+    } catch {
+      return [];
+    }
+  }
+
+  private buildChecklistSignature(
+    items: readonly { readonly id?: string; readonly label: string; readonly completed: boolean }[],
+  ): string {
+    return items
+      .map((item) => `${item.completed ? '1' : '0'}:${item.id ?? ''}:${item.label}`)
+      .join('|');
+  }
+
+  /**
+   * Reads `<worktree>/spec/changes/<slug>/tasks.md` fresh from disk and updates the pinned
+   * in-thread `ThreadProgressCard` whenever `- [x]` checkboxes change (zero `report_progress` needed).
+   */
+  public async syncTasksChecklistFromDisk(projectId: string, slug: string): Promise<boolean> {
+    const key = this.taskKey(projectId, slug);
+    const task = this.store.getWorkflowState(projectId, slug);
+    if (!task || (task.stage !== 'coding' && task.stage !== 'verifying')) {
+      this.stopTasksPolling(projectId, slug);
+      return false;
+    }
+    const checklist = await this.readWorktreeTasksChecklist(projectId, slug);
+    if (checklist.length === 0) {
+      return false;
+    }
+    const signature = this.buildChecklistSignature(checklist);
+    if (this.lastTasksChecklistSignature.get(key) === signature) {
+      return false;
+    }
+    this.lastTasksChecklistSignature.set(key, signature);
+    const card = await this.ensureProgressCard(projectId, slug);
+    if (!card) {
+      return false;
+    }
+    await card.updateProgress({ checklist });
+    return true;
+  }
+
+  private syncTasksPollingForStage(
+    projectId: string,
+    slug: string,
+    stage: WorkflowStage,
+  ): void {
+    const key = this.taskKey(projectId, slug);
+    if (stage !== 'coding' && stage !== 'verifying') {
+      this.stopTasksPolling(projectId, slug);
+      return;
+    }
+    if (this.tasksPollTimers.has(key)) {
+      return;
+    }
+    const intervalMs =
+      this.options.progressHeartbeatIntervalMs ?? this.options.heartbeatIntervalMs ?? 15_000;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void this.syncTasksChecklistFromDisk(projectId, slug).catch((error: unknown) => {
+        this.logger.warn('Automatic tasks.md checklist poll failed', {
+          projectId,
+          slug,
+          error: errorMessage(error),
+        });
+      });
+    }, intervalMs);
+    timer.unref?.();
+    this.tasksPollTimers.set(key, timer);
+  }
+
+  private stopTasksPolling(projectId: string, slug: string): void {
+    const key = this.taskKey(projectId, slug);
+    const timer = this.tasksPollTimers.get(key);
+    if (timer) {
+      clearInterval(timer);
+      this.tasksPollTimers.delete(key);
+    }
+    this.lastTasksChecklistSignature.delete(key);
+  }
+
+  private findActiveWorkflowForThread(
+    projectId: string,
+    threadId: string,
+    preferredSlug?: string,
+  ): WorkflowState | undefined {
+    try {
+      if (preferredSlug?.trim()) {
+        const direct = this.store.getWorkflowState(projectId, preferredSlug.trim());
+        if (direct && !TERMINAL_STAGES.has(direct.stage)) {
+          return direct;
+        }
+      }
+      return this.store
+        .listWorkflows(projectId)
+        .find((wf) => wf.threadId === threadId && !TERMINAL_STAGES.has(wf.stage));
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveGenericThreadAnchor(projectId: string, threadId: string): string {
+    const byThread = this.threadAnchorsByThread.get(`${projectId}::${threadId}`);
+    if (byThread) {
+      return byThread;
+    }
+    const openMsgId = this.streamingCards.get(projectId, threadId)?.getMessageId();
+    if (openMsgId) {
+      return openMsgId;
+    }
+    return threadId.startsWith('thread_') ? threadId.slice('thread_'.length) : threadId;
+  }
+
   private async updateProgressCard(
     projectId: string,
     slug: string,
@@ -2778,11 +3201,33 @@ export class GateWorkflowEngine {
   ): Promise<void> {
     try {
       const task = this.store.getWorkflowState(projectId, slug);
+      const effectiveStage = patch.stage ?? task?.stage;
+      let resolvedChecklist = patch.checklist;
+      if (
+        resolvedChecklist === undefined &&
+        effectiveStage &&
+        !TERMINAL_STAGES.has(effectiveStage)
+      ) {
+        const diskChecklist = await this.readWorktreeTasksChecklist(projectId, slug);
+        if (diskChecklist.length > 0) {
+          resolvedChecklist = diskChecklist;
+        }
+      }
+      if (resolvedChecklist && resolvedChecklist.length > 0) {
+        this.lastTasksChecklistSignature.set(
+          this.taskKey(projectId, slug),
+          this.buildChecklistSignature(resolvedChecklist),
+        );
+      }
       const card = await this.ensureProgressCard(projectId, slug);
       await card?.updateProgress({
         ...(task ? this.buildProgressCardMeta(projectId, task) : {}),
         ...patch,
+        ...(resolvedChecklist !== undefined ? { checklist: resolvedChecklist } : {}),
       });
+      if (effectiveStage) {
+        this.syncTasksPollingForStage(projectId, slug, effectiveStage);
+      }
     } catch (error) {
       this.logger.warn('Progress card update failed', {
         projectId,

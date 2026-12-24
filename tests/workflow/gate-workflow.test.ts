@@ -1,14 +1,26 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux';
+import {
+  fauxAssistantMessage,
+  fauxText,
+  fauxThinking,
+  fauxToolCall,
+} from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
+import type { TaskHerdrSessionController } from '../../src/agents/index.js';
 import { runGit } from '../../src/execution/index.js';
 import {
   APPROVAL_CARD_ACTIONS,
+  ConfigPanelController,
   PROGRESS_CARD_ACTIONS,
   ProjectDashboardController,
+  STREAMING_CARD_ACTIONS,
 } from '../../src/feishu/cards/index.js';
-import { createSpecovoWorkflowRuntime } from '../../src/workflow/index.js';
+import {
+  BotControlServer,
+  WorkflowError,
+  createSpecovoWorkflowRuntime,
+} from '../../src/workflow/index.js';
 import {
   createWorkflowTestSandbox,
   writeChangeFilesInWorktree,
@@ -1751,4 +1763,673 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runtime2.dispose();
     }
   }, 25_000);
+
+  it('keeps a SINGLE StreamingReplyCard open across Orchestrator -> subagent_spawn -> Subagent nested events -> Mailbox completion wakeup -> Orchestrator final reply', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'quiescent-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    // Separate Orchestrator (`faux-orch`) and Subagent (`faux-auditor`) models for deterministic sequencing.
+    sb.store.writeProjectOverrideConfig('quiescent-proj', {
+      workflow: {
+        subagent: {
+          provider: 'faux-auditor',
+          model: 'faux-auditor-model',
+          apiKeyEnvVar: 'FAUX_API_KEY',
+        },
+      },
+    });
+
+    let releaseSubagent!: () => void;
+    const subagentGate = new Promise<void>((resolve) => {
+      releaseSubagent = resolve;
+    });
+    let subagentStarted!: () => void;
+    const subagentStartedPromise = new Promise<void>((resolve) => {
+      subagentStarted = resolve;
+    });
+
+    sb.fauxOrch.setResponses([
+      // Turn 1 step 1: Orchestrator calls `subagent_spawn`
+      fauxAssistantMessage(
+        [
+          fauxThinking('Delegating implementation recon to a background subagent.'),
+          fauxToolCall('subagent_spawn', {
+            description: 'Inspect export pipeline',
+            task: 'Check src/export.ts and summarize findings.',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      // Turn 1 step 2: Orchestrator yields while subagent runs in background
+      fauxAssistantMessage('Started background subagent to inspect the export pipeline.'),
+      // Turn 2 (Mailbox completion wakeup): Orchestrator produces final reply on the SAME card
+      (ctx) => {
+        const lastMsg = JSON.stringify(ctx.messages.at(-1));
+        expect(lastMsg).toContain('Subagent ');
+        expect(lastMsg).toContain('finished.');
+        expect(lastMsg).toContain('Export pipeline uses UTF-8 cleanly.');
+        return fauxAssistantMessage([
+          fauxThinking('Subagent finished cleanly; synthesizing final answer.'),
+          fauxText('All done: Export pipeline uses UTF-8 cleanly and is ready.'),
+        ]);
+      },
+    ]);
+
+    sb.fauxAuditor.setResponses([
+      async () => {
+        subagentStarted();
+        await subagentGate;
+        return fauxAssistantMessage(
+          [
+            fauxThinking('Checking repository layout inside subagent.'),
+            fauxToolCall('bash', { command: 'echo export-ok' }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      },
+      fauxAssistantMessage('Export pipeline uses UTF-8 cleanly.'),
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'export-ok\n', stderr: '' }),
+    });
+
+    try {
+      await runtime.handleRoutedTurn({
+        projectId: 'quiescent-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_quiescent_1',
+        rootMessageId: 'om_quiescent_1',
+        messageId: 'om_quiescent_1',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'Inspect export pipeline',
+        rawText: '@SpecOvO Inspect export pipeline',
+        timestamp: new Date().toISOString(),
+      });
+
+      await subagentStartedPromise;
+
+      // Turn 1 returned, but Subagent is still running -> card MUST stay open with [ Stop ] visible!
+      const streamingRepliesDuringRun = sb.feishu.threadReplies.filter((r) => Boolean(r.cardId));
+      expect(streamingRepliesDuringRun).toHaveLength(1);
+      const singleCardId = streamingRepliesDuringRun[0]!.cardId!;
+      const openCard = sb.feishu.cards.get(singleCardId)!;
+      expect(openCard.config?.streaming_mode).toBe(true);
+      expect(JSON.stringify(openCard)).toContain('str_stop_btn');
+      expect(JSON.stringify(openCard)).toContain('Running…');
+
+      // Release Subagent -> nested Thinking/Tool events stream into the SAME card -> Mailbox wakes Orchestrator -> seals!
+      releaseSubagent();
+      await runtime.gate.whenIdle();
+
+      // Still strictly ONE single streaming reply card created in the entire thread!
+      const streamingRepliesAfterFinish = sb.feishu.threadReplies.filter((r) => Boolean(r.cardId));
+      expect(streamingRepliesAfterFinish).toHaveLength(1);
+      expect(streamingRepliesAfterFinish[0]!.cardId).toBe(singleCardId);
+
+      const finalCard = sb.feishu.cards.get(singleCardId)!;
+      const finalJson = JSON.stringify(finalCard);
+      expect(finalCard.config?.streaming_mode).toBe(false);
+      expect(finalJson).not.toContain('str_stop_btn');
+      expect(finalJson).toContain('Inspect export pipeline');
+      expect(finalJson).toContain('Checking repository layout inside subagent.');
+      expect(finalJson).toContain('✓ $ echo export-ok');
+      expect(finalJson).toContain('All done: Export pipeline uses UTF-8 cleanly and is ready.');
+      expect(runtime.orchestrator.isThreadQuiescent('quiescent-proj', 'omt_quiescent_1')).toBe(true);
+    } finally {
+      await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('seals Card A cleanly on a mid-run user message and opens Card B adopting live Subagent nested events until quiescence', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'handoff-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    sb.store.writeProjectOverrideConfig('handoff-proj', {
+      workflow: {
+        subagent: {
+          provider: 'faux-auditor',
+          model: 'faux-auditor-model',
+          apiKeyEnvVar: 'FAUX_API_KEY',
+        },
+      },
+    });
+
+    let subagentPhase1Done!: () => void;
+    const subagentPhase1Promise = new Promise<void>((resolve) => {
+      subagentPhase1Done = resolve;
+    });
+    let releaseSubagentPhase2!: () => void;
+    const subagentPhase2Gate = new Promise<void>((resolve) => {
+      releaseSubagentPhase2 = resolve;
+    });
+
+    sb.fauxOrch.setResponses([
+      // Turn 1: spawns long-running Subagent
+      fauxAssistantMessage(
+        [
+          fauxToolCall('subagent_spawn', {
+            description: 'Long code scan',
+            task: 'Scan code modules.',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage('Launched long code scan.'),
+      // Turn 2 (mid-run human user message): answers user while Subagent still runs
+      fauxAssistantMessage('Got your note — keeping an eye on the running scan.'),
+      // Turn 3 (Mailbox completion wakeup): appends final summary on Card B and seals Card B
+      fauxAssistantMessage('Scan finished: all modules look good.'),
+    ]);
+
+    sb.fauxAuditor.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking('Phase 1 subagent analysis on Card A.'),
+          fauxToolCall('bash', { command: 'echo phase-1' }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      async () => {
+        subagentPhase1Done();
+        await subagentPhase2Gate;
+        return fauxAssistantMessage(
+          [
+            fauxThinking('Phase 2 subagent analysis adopted by Card B.'),
+            fauxToolCall('bash', { command: 'echo phase-2' }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      },
+      fauxAssistantMessage('Scan complete: 0 issues.'),
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async (req) => ({
+        exitCode: 0,
+        stdout: req.command.includes('phase-2') ? 'phase-2\n' : 'phase-1\n',
+        stderr: '',
+      }),
+    });
+
+    try {
+      await runtime.handleRoutedTurn({
+        projectId: 'handoff-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_handoff_1',
+        rootMessageId: 'om_handoff_root',
+        messageId: 'om_handoff_root',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'Start code scan',
+        rawText: '@SpecOvO Start code scan',
+        timestamp: new Date().toISOString(),
+      });
+
+      await subagentPhase1Promise;
+
+      // Card A is open before user sends mid-run follow-up
+      const cardAId = sb.feishu.threadReplies.find((r) => Boolean(r.cardId))!.cardId!;
+      expect(sb.feishu.cards.get(cardAId)!.config?.streaming_mode).toBe(true);
+      expect(JSON.stringify(sb.feishu.cards.get(cardAId))).toContain('str_stop_btn');
+
+      // Mid-run user message arrives while Subagent is still running!
+      await runtime.handleRoutedTurn({
+        projectId: 'handoff-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_handoff_1',
+        rootMessageId: 'om_handoff_root',
+        messageId: 'om_handoff_msg_2',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Also check edge cases',
+        rawText: 'Also check edge cases',
+        timestamp: new Date().toISOString(),
+      });
+
+      // Card A was sealed cleanly (no [ Stop ] button!), and Card B is now open with [ Stop ]!
+      const streamingCardIds = sb.feishu.threadReplies
+        .filter((r) => Boolean(r.cardId))
+        .map((r) => r.cardId!);
+      expect(streamingCardIds).toHaveLength(2);
+      const cardBId = streamingCardIds[1]!;
+
+      const cardASealed = sb.feishu.cards.get(cardAId)!;
+      expect(cardASealed.config?.streaming_mode).toBe(false);
+      expect(JSON.stringify(cardASealed)).not.toContain('str_stop_btn');
+
+      const cardBOpen = sb.feishu.cards.get(cardBId)!;
+      expect(cardBOpen.config?.streaming_mode).toBe(true);
+      expect(JSON.stringify(cardBOpen)).toContain('str_stop_btn');
+
+      // Now release Subagent Phase 2 -> nested events stream into Card B -> Mailbox completion seals Card B!
+      releaseSubagentPhase2();
+      await runtime.gate.whenIdle();
+
+      // Still strictly 2 cards total (Card A sealed above user msg, Card B sealed below user msg)!
+      expect(sb.feishu.threadReplies.filter((r) => Boolean(r.cardId))).toHaveLength(2);
+
+      const cardBFinal = sb.feishu.cards.get(cardBId)!;
+      const cardBJson = JSON.stringify(cardBFinal);
+      expect(cardBFinal.config?.streaming_mode).toBe(false);
+      expect(cardBJson).not.toContain('str_stop_btn');
+      expect(cardBJson).toContain('Phase 2 subagent analysis adopted by Card B.');
+      expect(cardBJson).toContain('✓ $ echo phase-2');
+      expect(cardBJson).toContain('Scan finished: all modules look good.');
+    } finally {
+      await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('handles non-destructive [ Stop ] (stream.stop) without deleting worktree or closing Herdr, then resumes the interrupted Subagent via send_message', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'stop-resume-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    sb.store.writeProjectOverrideConfig('stop-resume-proj', {
+      workflow: {
+        subagent: {
+          provider: 'faux-auditor',
+          model: 'faux-auditor-model',
+          apiKeyEnvVar: 'FAUX_API_KEY',
+        },
+      },
+    });
+
+    let subagentInFlight!: () => void;
+    const subagentInFlightPromise = new Promise<void>((resolve) => {
+      subagentInFlight = resolve;
+    });
+    let releaseResumeFinish!: () => void;
+    const resumeFinishGate = new Promise<void>((resolve) => {
+      releaseResumeFinish = resolve;
+    });
+    let capturedSubagentId = '';
+
+    sb.fauxOrch.setResponses([
+      // Turn 1: spawns Subagent
+      fauxAssistantMessage(
+        [
+          fauxToolCall('subagent_spawn', {
+            description: 'Implement widget',
+            task: 'Build widget in worktree.',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      (ctx) => {
+        const toolMsg = JSON.stringify(ctx.messages.at(-1));
+        const match =
+          /"id":"([a-z0-9]{6})"/.exec(toolMsg) ?? /\\"id\\":\\"([a-z0-9]{6})\\"/.exec(toolMsg);
+        if (match?.[1]) {
+          capturedSubagentId = match[1];
+        }
+        return fauxAssistantMessage('Spawned subagent to implement widget.');
+      },
+      // Turn 2 (after [ Stop ]): user asks to resume -> Orchestrator calls `send_message` to the interrupted Subagent!
+      () =>
+        fauxAssistantMessage(
+          [
+            fauxToolCall('send_message', {
+              id: capturedSubagentId,
+              message: 'Resume widget implementation with smaller batch size.',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+      fauxAssistantMessage('Sent resume instructions to interrupted subagent.'),
+      // Turn 3 (Mailbox completion after resume): Orchestrator delivers final answer
+      fauxAssistantMessage('Resumed subagent finished widget cleanly.'),
+    ]);
+
+    sb.fauxAuditor.setResponses([
+      // First run: stalls inside an abortable bash command until [ Stop ] fires!
+      fauxAssistantMessage(
+        [fauxToolCall('bash', { command: 'sleep-until-stopped' })],
+        { stopReason: 'toolUse' },
+      ),
+      // Second run (resumed via `send_message`): waits briefly so Turn 2 yields, then finishes cleanly!
+      async (ctx) => {
+        const allText = JSON.stringify(ctx.messages);
+        expect(allText).toContain('Resume widget implementation with smaller batch size.');
+        await resumeFinishGate;
+        return fauxAssistantMessage('Widget implemented with smaller batch size.');
+      },
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async (req) => {
+        if (req.command === 'sleep-until-stopped') {
+          subagentInFlight();
+          return new Promise((resolve) => {
+            const finishAborted = () =>
+              resolve({ exitCode: 130, stdout: '', stderr: 'aborted', cancelled: true });
+            if (req.signal?.aborted) {
+              finishAborted();
+              return;
+            }
+            req.signal?.addEventListener('abort', finishAborted, { once: true });
+          });
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+    });
+
+    try {
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'stop-resume-proj',
+        slug: 'widget-work',
+        threadId: 'omt_stop_1',
+        rootMessageId: 'om_stop_root',
+        requesterId: 'ou_member_1',
+        title: 'Widget Work',
+      });
+      const worktreePath = runtime.worktreeManager.getWorktreePath(
+        'stop-resume-proj',
+        'widget-work',
+      );
+
+      // Attach a mock Herdr controller to verify `[ Stop ]` NEVER disposes Herdr!
+      let herdrDisposed = false;
+      const fakeHerdr = {
+        isDaemonRunning: () => true,
+        onDaemonStopped: () => () => undefined,
+        getClientEnv: () => ({ HERDR_SOCKET_PATH: '/tmp/fake-herdr.sock' }),
+        setIdleTimeoutMinutes: () => undefined,
+        dispose: async () => {
+          herdrDisposed = true;
+        },
+      } as unknown as TaskHerdrSessionController;
+      runtime.orchestrator.attachTaskHerdrController('stop-resume-proj', 'omt_stop_1', fakeHerdr);
+
+      await runtime.handleRoutedTurn({
+        projectId: 'stop-resume-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_stop_1',
+        rootMessageId: 'om_stop_root',
+        messageId: 'om_stop_msg_1',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'Start building widget',
+        rawText: '@SpecOvO Start building widget',
+        timestamp: new Date().toISOString(),
+      });
+
+      await subagentInFlightPromise;
+      expect(capturedSubagentId).toMatch(/^[a-z0-9]{6}$/);
+
+      const openCardId = runtime.gate
+        .getStreamingCardRegistry()
+        .get('stop-resume-proj', 'omt_stop_1')!
+        .getCardId()!;
+      expect(JSON.stringify(sb.feishu.cards.get(openCardId))).toContain('str_stop_btn');
+
+      // Unauthorized non-member cannot click [ Stop ]
+      const deniedStop = await runtime.handleCardAction({
+        operator: { open_id: 'ou_outsider' },
+        action: {
+          value: {
+            action: STREAMING_CARD_ACTIONS.STOP,
+            scope: 'bound_group',
+            projectId: 'stop-resume-proj',
+            threadId: 'omt_stop_1',
+          },
+        },
+      });
+      expect(deniedStop.toast?.type).toBe('error');
+
+      // Bound-group Member clicks [ Stop ]!
+      const stopRes = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        action: {
+          value: {
+            action: STREAMING_CARD_ACTIONS.STOP,
+            scope: 'bound_group',
+            projectId: 'stop-resume-proj',
+            threadId: 'omt_stop_1',
+          },
+        },
+      });
+      expect(stopRes.toast).toEqual({ type: 'info', content: 'Stopped current execution' });
+
+      // Subagent is marked `interrupted` (NOT `stopped`), card finalized without `[ Stop ]`,
+      // worktree untouched, and Herdr NOT disposed!
+      const statusesAfterStop = runtime.orchestrator.getThreadSubagentStatuses(
+        'stop-resume-proj',
+        'omt_stop_1',
+      );
+      expect(statusesAfterStop.find((s) => s.id === capturedSubagentId)?.status).toBe('interrupted');
+      expect(herdrDisposed).toBe(false);
+      await expect(fs.access(worktreePath)).resolves.toBeUndefined();
+
+      const stoppedCard = sb.feishu.cards.get(openCardId)!;
+      expect(stoppedCard.config?.streaming_mode).toBe(false);
+      expect(JSON.stringify(stoppedCard)).not.toContain('str_stop_btn');
+      expect(JSON.stringify(stoppedCard)).toContain('Stopped');
+
+      // User follows up -> Orchestrator calls `send_message` -> resumes the `interrupted` Subagent!
+      await runtime.handleRoutedTurn({
+        projectId: 'stop-resume-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_stop_1',
+        rootMessageId: 'om_stop_root',
+        messageId: 'om_stop_msg_2',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Use smaller batch size and resume',
+        rawText: 'Use smaller batch size and resume',
+        timestamp: new Date().toISOString(),
+      });
+      releaseResumeFinish();
+      await runtime.gate.whenIdle();
+
+      const statusesAfterResume = runtime.orchestrator.getThreadSubagentStatuses(
+        'stop-resume-proj',
+        'omt_stop_1',
+      );
+      expect(statusesAfterResume.find((s) => s.id === capturedSubagentId)?.status).toBe('idle');
+
+      const latestReplyCard = [...sb.feishu.threadReplies]
+        .reverse()
+        .find((r) => Boolean(r.cardId) && r.cardId !== openCardId)!;
+      expect(JSON.stringify(sb.feishu.cards.get(latestReplyCard.cardId!))).toContain(
+        'Resumed subagent finished widget cleanly.',
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('wires `specovo-bot stage apply/verify --note` and automatically polls tasks.md checkboxes onto the Workflow Card without report_progress', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'stage-poll-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    const configPanel = new ConfigPanelController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+    });
+    const dashboard = new ProjectDashboardController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+    await dashboard.ensureProjectDashboard('stage-poll-proj');
+
+    const botControl = new BotControlServer({
+      store: sb.store,
+      configPanel,
+      dashboard,
+    });
+    await botControl.start();
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      dashboard,
+      botControl,
+      models: sb.models,
+      progressHeartbeatIntervalMs: 40,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      // Calling setWorkflowStage on a thread with no active workflow throws WorkflowError('WORKFLOW_NOT_FOUND', ...)
+      await expect(
+        runtime.gate.setWorkflowStage({
+          projectId: 'stage-poll-proj',
+          senderId: 'ou_member_1',
+          threadId: 'omt_missing_wf',
+          stageVerb: 'apply',
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof WorkflowError && err.code === ('WORKFLOW_NOT_FOUND' as never),
+      );
+
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'stage-poll-proj',
+        slug: 'poll-tasks-wf',
+        threadId: 'omt_stage_1',
+        rootMessageId: 'om_stage_root',
+        requesterId: 'ou_member_1',
+        title: 'Stage & Poll Workflow',
+      });
+
+      const worktreePath = runtime.worktreeManager.getWorktreePath(
+        'stage-poll-proj',
+        'poll-tasks-wf',
+      );
+      const tasksPath = path.join(worktreePath, 'spec', 'changes', 'poll-tasks-wf', 'tasks.md');
+      await writeChangeFilesInWorktree({
+        worktreePath,
+        slug: 'poll-tasks-wf',
+        proposalMd: '# Proposal\n\nPoll tasks.md automatically.\n',
+        tasksMd: [
+          '- [ ] 1.1 Create schema',
+          '- [ ] 1.2 Implement API',
+          '- [ ] 1.3 Wire UI',
+          '- [ ] 1.4 Add tests',
+          '',
+        ].join('\n'),
+      });
+
+      const claims = {
+        scope: 'bound_group' as const,
+        projectId: 'stage-poll-proj',
+        senderId: 'ou_member_1',
+        chatId: 'oc_export_group',
+        threadId: 'omt_stage_1',
+        rootMessageId: 'om_stage_root',
+        messageId: 'om_stage_root',
+        exp: Date.now() + 60_000,
+      };
+
+      // 1. `specovo-bot stage apply --note "Implementing API routes"` updates state & Workflow Card
+      const applyRes = await botControl.executeArgs(claims, [
+        'stage',
+        'apply',
+        '--note',
+        'Implementing API routes',
+      ]);
+      expect(applyRes.ok).toBe(true);
+      const applyState = sb.store.readWorkflowState('stage-poll-proj', 'poll-tasks-wf');
+      expect(applyState.stage).toBe('coding');
+
+      const cardAfterApply = JSON.stringify(sb.feishu.cards.get(applyState.progressCardId!));
+      expect(cardAfterApply).toContain('Apply (0/4 tasks)');
+      expect(cardAfterApply).toContain('Tasks (0 / 4)');
+      expect(cardAfterApply).toContain('Implementing API routes');
+
+      // 2. Coder ticks 2 checkboxes on disk in `tasks.md` with ZERO `report_progress` calls!
+      await fs.writeFile(
+        tasksPath,
+        [
+          '- [x] 1.1 Create schema',
+          '- [x] 1.2 Implement API',
+          '- [ ] 1.3 Wire UI',
+          '- [ ] 1.4 Add tests',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      // Wait briefly for the automatic disk poller (40ms interval) to refresh the Workflow Card in-place!
+      await new Promise((resolve) => setTimeout(resolve, 140));
+
+      const cardAfterPoll = JSON.stringify(sb.feishu.cards.get(applyState.progressCardId!));
+      expect(cardAfterPoll).toContain('Apply (2/4 tasks)');
+      expect(cardAfterPoll).toContain('Tasks (2 / 4)');
+
+      // 3. `specovo-bot stage verify --note "Running fresh reviewer verification"` transitions to verifying
+      await fs.writeFile(
+        tasksPath,
+        [
+          '- [x] 1.1 Create schema',
+          '- [x] 1.2 Implement API',
+          '- [x] 1.3 Wire UI',
+          '- [x] 1.4 Add tests',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const verifyRes = await botControl.executeArgs(claims, [
+        'stage',
+        'verify',
+        '--note',
+        'Running fresh reviewer verification',
+      ]);
+      expect(verifyRes.ok).toBe(true);
+      expect(sb.store.readWorkflowState('stage-poll-proj', 'poll-tasks-wf').stage).toBe('verifying');
+
+      const cardAfterVerify = JSON.stringify(sb.feishu.cards.get(applyState.progressCardId!));
+      expect(cardAfterVerify).toContain('Apply (4/4 tasks)');
+      expect(cardAfterVerify).toContain('Tasks (4 / 4)');
+      expect(cardAfterVerify).toContain('Running fresh reviewer verification');
+      expect(cardAfterVerify).toContain("<text_tag color='indigo'>Verify</text_tag>");
+    } finally {
+      await runtime.dispose();
+      await botControl.close();
+    }
+  }, 20_000);
 });

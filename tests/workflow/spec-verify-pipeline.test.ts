@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+} from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
 import {
   BwrapSandbox,
@@ -240,6 +244,122 @@ describe('Single-Worktree Per-Project Sandbox, Surviving Proof Artifacts & Revie
           },
         }),
       ).rejects.toThrow(/escapes allowed sandbox directory/);
+    } finally {
+      await runtime.dispose();
+    }
+  }, 20_000);
+
+  it('transitions Apply -> Verify explicitly via setWorkflowStage and delivers fresh Subagent verification Mailbox findings on the same single card without regex stage-guessing', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'verify-mailbox-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_1'],
+      members: ['ou_member_1'],
+    });
+
+    sb.store.writeProjectOverrideConfig('verify-mailbox-proj', {
+      workflow: {
+        subagent: {
+          provider: 'faux-auditor',
+          model: 'faux-auditor-model',
+          apiKeyEnvVar: 'FAUX_API_KEY',
+        },
+      },
+    });
+
+    const seenMailboxWakeInputs: string[] = [];
+    sb.fauxOrch.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall('subagent_spawn', {
+            description: 'Independent QA check',
+            task: 'Run smoke checks and verify tasks.md.',
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage('Launched independent QA subagent.'),
+      (ctx) => {
+        seenMailboxWakeInputs.push(JSON.stringify(ctx.messages.at(-1)));
+        return fauxAssistantMessage('Verification passed with 0 Must Fix.');
+      },
+    ]);
+
+    sb.fauxAuditor.setResponses([
+      fauxAssistantMessage('QA verdict: 0 Must Fix; all acceptance criteria verified.'),
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'verify-mailbox-proj',
+        slug: 'verify-mailbox-wf',
+        threadId: 'omt_verify_mb_1',
+        rootMessageId: 'om_verify_mb_1',
+        requesterId: 'ou_member_1',
+      });
+
+      const worktreePath = runtime.worktreeManager.getWorktreePath(
+        'verify-mailbox-proj',
+        'verify-mailbox-wf',
+      );
+      await writeChangeFilesInWorktree({
+        worktreePath,
+        slug: 'verify-mailbox-wf',
+        proposalMd: '# Proposal\n\nVerify mailbox wakeup.\n',
+        tasksMd: '- [x] 1.1 Implement feature\n- [x] 1.2 Add unit test\n',
+      });
+
+      // Explicit stage transition to `verifying` (no regex guessing!)
+      await runtime.gate.setWorkflowStage({
+        projectId: 'verify-mailbox-proj',
+        senderId: 'ou_member_1',
+        threadId: 'omt_verify_mb_1',
+        rootMessageId: 'om_verify_mb_1',
+        stageVerb: 'verify',
+        note: 'Independent verification in progress',
+      });
+      const verifyingState = sb.store.readWorkflowState('verify-mailbox-proj', 'verify-mailbox-wf');
+      expect(verifyingState.stage).toBe('verifying');
+      expect(JSON.stringify(sb.feishu.cards.get(verifyingState.progressCardId!))).toContain(
+        'Apply (2/2 tasks)',
+      );
+
+      const repliesBefore = sb.feishu.threadReplies.filter((r) => Boolean(r.cardId)).length;
+      await runtime.handleRoutedTurn({
+        projectId: 'verify-mailbox-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_verify_mb_1',
+        rootMessageId: 'om_verify_mb_1',
+        messageId: 'om_verify_mb_2',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Run verification now',
+        rawText: 'Run verification now',
+        timestamp: new Date().toISOString(),
+      });
+      await runtime.gate.whenIdle();
+
+      const streamingCards = sb.feishu.threadReplies
+        .slice(repliesBefore)
+        .filter((r) => Boolean(r.cardId));
+      expect(streamingCards).toHaveLength(1);
+      expect(seenMailboxWakeInputs).toHaveLength(1);
+      expect(seenMailboxWakeInputs[0]).toContain('QA verdict: 0 Must Fix');
+      // Stage remains explicitly `verifying` (not mutated by brittle regex guesses!)
+      expect(sb.store.readWorkflowState('verify-mailbox-proj', 'verify-mailbox-wf').stage).toBe(
+        'verifying',
+      );
     } finally {
       await runtime.dispose();
     }

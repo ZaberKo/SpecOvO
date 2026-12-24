@@ -22,7 +22,7 @@ import type {
   RoutedOrchestratorTurn,
 } from '../feishu/types.js';
 import type { SpecovoStore, WorkflowState } from '../storage/index.js';
-import type { BotControlServer } from './bot-control.js';
+import type { BotControlServer, BotControlServerOptions } from './bot-control.js';
 import { GateWorkflowEngine } from './gate-workflow.js';
 import {
   streamOrchestratorTurnInThread,
@@ -282,6 +282,43 @@ export function createSpecovoWorkflowRuntime(
   });
   gateRef = gate;
 
+  // Auto-wire `specovo-bot stage` onto the provided `BotControlServer` when unset
+  // so `GateWorkflowEngine.setWorkflowStage` updates WorkflowState, tasks.md checklist,
+  // pinned Workflow Card, and Project Board + top `chat_tab` Board Doc automatically.
+  if (options.botControl) {
+    const controlInternal = options.botControl as unknown as {
+      setWorkflowStage?: BotControlServerOptions['setWorkflowStage'];
+    };
+    if (!controlInternal.setWorkflowStage) {
+      controlInternal.setWorkflowStage = async (req) => {
+        try {
+          const updated = await gate.setWorkflowStage({
+            projectId: req.projectId,
+            ...(req.slug ? { slug: req.slug } : {}),
+            senderId: req.senderId,
+            threadId: req.threadId,
+            rootMessageId: req.rootMessageId,
+            stageVerb: req.stageVerb,
+            workflowStage: req.workflowStage,
+            ...(req.note !== undefined ? { note: req.note } : {}),
+          });
+          return {
+            ok: true,
+            slug: updated.slug,
+            stageVerb: req.stageVerb,
+            workflowStage: updated.stage,
+            message: `Updated workflow "${updated.slug}" stage to ${req.stageVerb} (${updated.stage})${req.note ? `: ${req.note}` : ''}.`,
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      };
+    }
+  }
+
   const handleRoutedTurn = async (turn: RoutedOrchestratorTurn): Promise<void> => {
     const project = options.store.readProjectConfig(turn.projectId);
     const lazyIntake = options.lazyChangeIntake ?? Boolean(options.botControl);
@@ -295,6 +332,7 @@ export function createSpecovoWorkflowRuntime(
       senderId: turn.senderId,
     });
 
+    gate.registerThreadAnchorByThread(project.name, turn.threadId, turn.rootMessageId);
     let task = findActiveChangeByThread(options.store.listWorkflows(project.name), turn.threadId);
     if (!task && !lazyIntake) {
       const existingSlugs = new Set(options.store.listWorkflowSlugs(project.name));
@@ -329,12 +367,20 @@ export function createSpecovoWorkflowRuntime(
       replyToMessageId: turn.messageId,
       projectId: project.name,
       canonicalThreadId: turn.threadId,
+      origin: 'user',
+      orchestrator,
+      registry: gate.getStreamingCardRegistry(),
+      stopActionPayload: {
+        scope: 'bound_group',
+        projectId: project.name,
+        threadId: turn.threadId,
+      },
       initialStatus: wasBlockedBeforeTurn
         ? 'Processing recovery guidance...'
         : 'Analyzing request...',
       foldRegistry,
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
-      runTurn: (onToolStep, onTextSnapshot) =>
+      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
         orchestrator.handleThreadMessage({
           projectConfig: project,
           threadId: turn.threadId,
@@ -348,8 +394,20 @@ export function createSpecovoWorkflowRuntime(
           ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
           onToolStep,
           onTextSnapshot,
+          onTurnEvent,
         }),
     });
+
+    if (
+      result.spawnedAsyncSubagentId ||
+      !orchestrator.isThreadQuiescent(project.name, turn.threadId)
+    ) {
+      gate.trackThreadQuiescence(project.name, turn.threadId);
+    }
+
+    if (result.status === 'steered' || result.status === 'interrupted') {
+      return;
+    }
 
     // Re-check whether `specovo-bot start <workflow-slug>` promoted this thread during the turn.
     if (!task) {

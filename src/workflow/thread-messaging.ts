@@ -5,12 +5,423 @@ import {
 } from '../feishu/cards/index.js';
 import {
   attachTurnEventObserver,
+  type DisplayPathRoots,
+  type StreamingTurnEvent,
   type StreamingTurnEventHandler,
 } from '../feishu/cards/streaming-card.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
-import type { FeishuSdkClient } from '../feishu/types.js';
+import type {
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
+  FeishuSdkClient,
+} from '../feishu/types.js';
 
 const MAX_THREAD_TEXT_LENGTH = 4000;
+
+export type StreamingTurnOrigin = 'user' | 'system' | 'mailbox';
+
+export interface QuiescenceOrchestratorPort {
+  isThreadQuiescent(projectId: string, threadId: string): boolean;
+  setThreadTurnEventObserver(
+    projectId: string,
+    threadId: string,
+    observer: StreamingTurnEventHandler | undefined,
+  ): void;
+}
+
+export type AuxStreamingStopHandler = (
+  event: FeishuCardActionTriggerEvent,
+) => Promise<FeishuCardActionResponse | undefined>;
+
+const auxStreamingStopHandlers = new Set<AuxStreamingStopHandler>();
+
+/**
+ * Registers an auxiliary `stream.stop` handler (e.g., `FeishuBotSessionManager` for
+ * DM and unbound-group streaming cards) so card action dispatchers can route stops
+ * across all scopes cleanly. Returns an unregister function.
+ */
+export function registerAuxStreamingStopHandler(
+  handler: AuxStreamingStopHandler,
+): () => void {
+  auxStreamingStopHandlers.add(handler);
+  return () => {
+    auxStreamingStopHandlers.delete(handler);
+  };
+}
+
+/**
+ * Attempts to dispatch a DM / unbound-group `stream.stop` card action to any registered
+ * auxiliary streaming session manager.
+ */
+export async function dispatchAuxStreamingStopAction(
+  event: FeishuCardActionTriggerEvent,
+): Promise<FeishuCardActionResponse | undefined> {
+  for (const handler of [...auxStreamingStopHandlers]) {
+    const res = await handler(event);
+    if (res !== undefined) {
+      return res;
+    }
+  }
+  return undefined;
+}
+
+interface ThreadCardState {
+  readonly projectId: string;
+  readonly threadId: string;
+  session?: StreamingReplyCardSession;
+  lastText?: string;
+  observer?: StreamingTurnEventHandler;
+  handoffBuffer?: StreamingTurnEvent[];
+  activeRuns: number;
+  pendingMailboxWakes: number;
+  transitionQueue: Promise<void>;
+}
+
+/**
+ * Normalizes `Subagent` turn events emitted by `src/agents/subagents.ts` into the exact
+ * `StreamingTurnEvent` schema consumed by `StreamingReplyCardSession`:
+ * - Suppresses child `text_*` events carrying `subagentId` so a Subagent's internal final
+ *   message does not leak onto `Orchestrator`'s root canvas (it renders cleanly inside the
+ *   collapsible `Subagent` panel via `subagent_end.summary`).
+ * - Bridges `subagentDescription` -> `description`, `parentToolCallId` -> `toolCallId`,
+ *   `resultPreview` -> `summary`, and `SubagentStatus` (`idle` -> `done`, `failed` -> `error`,
+ *   `stopped` -> `interrupted`).
+ */
+function normalizeTurnEventForCard(event: StreamingTurnEvent): StreamingTurnEvent | undefined {
+  const raw = event as unknown as Record<string, unknown>;
+  if (
+    (event.type === 'text_start' || event.type === 'text_delta' || event.type === 'text_end') &&
+    typeof raw.subagentId === 'string' &&
+    raw.subagentId.trim().length > 0
+  ) {
+    return undefined;
+  }
+
+  if (event.type === 'subagent_start') {
+    const description =
+      (typeof raw.description === 'string' && raw.description.trim()) ||
+      (typeof raw.subagentDescription === 'string' && raw.subagentDescription.trim()) ||
+      event.subagentId;
+    const toolCallId =
+      (typeof raw.toolCallId === 'string' && raw.toolCallId.trim()) ||
+      (typeof raw.parentToolCallId === 'string' && raw.parentToolCallId.trim()) ||
+      undefined;
+    return {
+      ...event,
+      description,
+      ...(toolCallId ? { toolCallId } : {}),
+    };
+  }
+
+  if (event.type === 'subagent_end') {
+    const rawStatus = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : 'done';
+    const mappedStatus: 'done' | 'error' | 'interrupted' =
+      rawStatus === 'done' || rawStatus === 'idle' || rawStatus === 'completed'
+        ? 'done'
+        : rawStatus === 'interrupted' || rawStatus === 'stopped'
+          ? 'interrupted'
+          : 'error';
+    const summary =
+      (typeof raw.summary === 'string' && raw.summary.trim()) ||
+      (typeof raw.resultPreview === 'string' && raw.resultPreview.trim()) ||
+      undefined;
+    const toolCallId =
+      (typeof raw.toolCallId === 'string' && raw.toolCallId.trim()) ||
+      (typeof raw.parentToolCallId === 'string' && raw.parentToolCallId.trim()) ||
+      undefined;
+    return {
+      ...event,
+      status: mappedStatus,
+      ...(summary ? { summary } : {}),
+      ...(toolCallId ? { toolCallId } : {}),
+    };
+  }
+
+  return event;
+}
+
+/**
+ * Per-runtime registry of active `StreamingReplyCardSession`s keyed by `(projectId, canonicalThreadId)`.
+ * Keeps a single card open across `Orchestrator -> Subagent -> Mailbox wakeup -> Orchestrator`
+ * rounds until thread quiescence, seals the prior card cleanly on mid-run human user messages
+ * while buffering live nested events across the brief handoff, and supports instant `[ Stop ]`
+ * interruption without deadlocking in-flight turns.
+ */
+export class ThreadStreamingCardRegistry {
+  private readonly entries = new Map<string, ThreadCardState>();
+
+  private key(projectId: string, threadId: string): string {
+    return `${projectId}::${threadId}`;
+  }
+
+  private getOrCreateEntry(projectId: string, threadId: string): ThreadCardState {
+    const k = this.key(projectId, threadId);
+    let entry = this.entries.get(k);
+    if (!entry) {
+      entry = {
+        projectId,
+        threadId,
+        activeRuns: 0,
+        pendingMailboxWakes: 0,
+        transitionQueue: Promise.resolve(),
+      };
+      this.entries.set(k, entry);
+    }
+    return entry;
+  }
+
+  private maybePruneEntry(projectId: string, threadId: string): void {
+    const k = this.key(projectId, threadId);
+    const entry = this.entries.get(k);
+    if (
+      entry &&
+      !entry.session &&
+      !entry.handoffBuffer &&
+      entry.activeRuns <= 0 &&
+      entry.pendingMailboxWakes <= 0
+    ) {
+      this.entries.delete(k);
+    }
+  }
+
+  public get(projectId: string, threadId: string): StreamingReplyCardSession | undefined {
+    const session = this.entries.get(this.key(projectId, threadId))?.session;
+    if (!session || session.isClosed()) {
+      return undefined;
+    }
+    return session;
+  }
+
+  public getLastText(projectId: string, threadId: string): string | undefined {
+    return this.entries.get(this.key(projectId, threadId))?.lastText;
+  }
+
+  public noteTextSnapshot(projectId: string, threadId: string, text: string): void {
+    const entry = this.entries.get(this.key(projectId, threadId));
+    if (entry && text.trim().length > 0) {
+      entry.lastText = text;
+    }
+  }
+
+  public set(
+    projectId: string,
+    threadId: string,
+    session: StreamingReplyCardSession,
+  ): void {
+    const entry = this.getOrCreateEntry(projectId, threadId);
+    entry.session = session;
+    entry.lastText = undefined;
+  }
+
+  public take(
+    projectId: string,
+    threadId: string,
+  ): { session: StreamingReplyCardSession; lastText?: string } | undefined {
+    const entry = this.entries.get(this.key(projectId, threadId));
+    if (!entry?.session) {
+      return undefined;
+    }
+    const session = entry.session;
+    const lastText = entry.lastText;
+    entry.session = undefined;
+    entry.lastText = undefined;
+    this.maybePruneEntry(projectId, threadId);
+    return { session, ...(lastText !== undefined ? { lastText } : {}) };
+  }
+
+  public findByMessageId(messageId: string):
+    | {
+        readonly projectId: string;
+        readonly threadId: string;
+        readonly session: StreamingReplyCardSession;
+      }
+    | undefined {
+    const clean = messageId.trim();
+    if (!clean) {
+      return undefined;
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.session && !entry.session.isClosed() && entry.session.getMessageId() === clean) {
+        return {
+          projectId: entry.projectId,
+          threadId: entry.threadId,
+          session: entry.session,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Returns a single stable `StreamingTurnEventHandler` per `(projectId, threadId)` so
+   * `Orchestrator`'s `currentOnTurnEvent` and `threadTurnEventObservers` hold the exact
+   * same function reference (preventing duplicate event dispatch) while always forwarding
+   * live events to whichever `StreamingReplyCardSession` is currently active.
+   */
+  public getOrCreateObserver(
+    projectId: string,
+    threadId: string,
+  ): StreamingTurnEventHandler {
+    const entry = this.getOrCreateEntry(projectId, threadId);
+    if (!entry.observer) {
+      entry.observer = async (rawEvent: StreamingTurnEvent) => {
+        const event = normalizeTurnEventForCard(rawEvent);
+        if (!event) {
+          return;
+        }
+        if (event.type === 'text_delta' && event.fullText !== undefined) {
+          entry.lastText = event.fullText;
+        } else if (event.type === 'text_end' && event.content.trim().length > 0) {
+          entry.lastText = event.content;
+        }
+        if (entry.handoffBuffer) {
+          entry.handoffBuffer.push(event);
+          return;
+        }
+        const active = entry.session;
+        if (active && !active.isClosed()) {
+          await active.handleTurnEvent(event);
+        }
+      };
+    }
+    return entry.observer;
+  }
+
+  public beginHandoff(projectId: string, threadId: string): void {
+    const entry = this.getOrCreateEntry(projectId, threadId);
+    entry.handoffBuffer = [];
+  }
+
+  public async finishHandoff(
+    projectId: string,
+    threadId: string,
+    nextSession?: StreamingReplyCardSession,
+  ): Promise<void> {
+    const entry = this.entries.get(this.key(projectId, threadId));
+    if (!entry) {
+      return;
+    }
+    const buffered = entry.handoffBuffer ?? [];
+    entry.handoffBuffer = undefined;
+    if (nextSession) {
+      entry.session = nextSession;
+      entry.lastText = undefined;
+      for (const ev of buffered) {
+        if (nextSession.isClosed()) {
+          break;
+        }
+        await nextSession.handleTurnEvent(ev);
+      }
+    }
+    this.maybePruneEntry(projectId, threadId);
+  }
+
+  public beginRun(projectId: string, threadId: string): () => void {
+    const entry = this.getOrCreateEntry(projectId, threadId);
+    entry.activeRuns += 1;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      entry.activeRuns = Math.max(0, entry.activeRuns - 1);
+      this.maybePruneEntry(projectId, threadId);
+    };
+  }
+
+  public beginMailboxWake(projectId: string, threadId: string): () => void {
+    const entry = this.getOrCreateEntry(projectId, threadId);
+    entry.pendingMailboxWakes += 1;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      entry.pendingMailboxWakes = Math.max(0, entry.pendingMailboxWakes - 1);
+      this.maybePruneEntry(projectId, threadId);
+    };
+  }
+
+  public hasPendingWork(projectId: string, threadId: string): boolean {
+    const entry = this.entries.get(this.key(projectId, threadId));
+    if (!entry) {
+      return false;
+    }
+    return entry.activeRuns > 0 || entry.pendingMailboxWakes > 0;
+  }
+
+  public runTransition<T>(
+    projectId: string,
+    threadId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const entry = this.getOrCreateEntry(projectId, threadId);
+    const prev = entry.transitionQueue;
+    const run = prev.catch(() => undefined).then(fn);
+    entry.transitionQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  public async interruptThread(
+    projectId: string,
+    threadId: string,
+    note?: string,
+  ): Promise<boolean> {
+    return this.runTransition(projectId, threadId, async () => {
+      const entry = this.entries.get(this.key(projectId, threadId));
+      if (entry) {
+        entry.handoffBuffer = undefined;
+      }
+      const taken = this.take(projectId, threadId);
+      if (!taken || taken.session.isClosed()) {
+        return false;
+      }
+      await taken.session.interrupt(note);
+      return true;
+    });
+  }
+
+  public async sealThread(
+    projectId: string,
+    threadId: string,
+    finalText?: string,
+  ): Promise<boolean> {
+    return this.runTransition(projectId, threadId, async () => {
+      const entry = this.entries.get(this.key(projectId, threadId));
+      if (entry) {
+        entry.handoffBuffer = undefined;
+      }
+      const taken = this.take(projectId, threadId);
+      if (!taken || taken.session.isClosed()) {
+        return false;
+      }
+      const resolvedText =
+        finalText !== undefined
+          ? finalText
+          : !taken.session.hasBlocks()
+            ? taken.lastText
+            : undefined;
+      await taken.session.complete(resolvedText);
+      return true;
+    });
+  }
+
+  public async closeAll(): Promise<void> {
+    const keys = [...this.entries.values()].map((e) => ({
+      projectId: e.projectId,
+      threadId: e.threadId,
+    }));
+    await Promise.allSettled(
+      keys.map(({ projectId, threadId }) => this.sealThread(projectId, threadId)),
+    );
+    this.entries.clear();
+  }
+}
 
 function sanitizeThreadText(text: string): string {
   const cleaned = text.replace(/\0/g, '').trim();
@@ -52,12 +463,21 @@ export type ThreadAliasRegistrar = (
   canonicalThreadId: string,
 ) => void;
 
-export interface StreamOrchestratorTurnOptions<T extends { readonly replyText: string }> {
+export interface StreamOrchestratorTurnOptions<
+  T extends { readonly replyText: string; readonly status?: string },
+> {
   readonly client: FeishuSdkClient;
   readonly replyToMessageId: string;
   readonly projectId: string;
   readonly canonicalThreadId: string;
   readonly initialStatus?: string;
+  readonly origin?: StreamingTurnOrigin;
+  readonly orchestrator?: QuiescenceOrchestratorPort;
+  readonly registry?: ThreadStreamingCardRegistry;
+  readonly stopActionPayload?: Record<string, unknown>;
+  readonly pathRoots?: DisplayPathRoots;
+  /** Optional release callback for a Mailbox wake counter held by the caller. */
+  readonly releaseMailboxWake?: () => void;
   readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly runTurn: (
@@ -79,82 +499,320 @@ function supportsStreamingCards(client: FeishuSdkClient): boolean {
 
 /**
  * Delivers an interactive `Orchestrator` turn via Feishu CardKit JSON 2.0
- * `StreamingReplyCardSession` (`"schema": "2.0"`, `streaming_mode: true`), streaming
- * live tool/thinking steps in the header, binding any Feishu-assigned `thread_id`
- * back to `canonicalThreadId`, stripping raw diff walls, auto-collapsing the
- * thinking panel, and folding verbose detail into a conclusion-first `collapsible_panel`.
+ * `StreamingReplyCardSession` (`"schema": "2.0"`, `streaming_mode: true`).
+ *
+ * When wired with `registry` + `orchestrator`, enforces the Quiescent Single-Card lifecycle:
+ * - `origin: 'user'` / `'system'`: seals any earlier open card (Card A) cleanly in-place
+ *   (removing its `[ Stop ]` button) before opening a fresh card (Card B) anchored under the
+ *   new trigger and binding `orchestrator.setThreadTurnEventObserver` so both `Orchestrator`
+ *   and every running `Subagent` stream into that single card.
+ * - `origin: 'mailbox'`: reuses the existing open card (creating one only if none is open)
+ *   so `Orchestrator`'s post-subagent continuation appends directly below the `Subagent` panel.
+ * - Seals the active card and detaches the observer ONLY when the thread reaches quiescence
+ *   (`orchestrator.isThreadQuiescent` is true and no other turn/mailbox wake is pending).
  */
 export async function streamOrchestratorTurnInThread<
-  T extends { readonly replyText: string },
+  T extends { readonly replyText: string; readonly status?: string },
 >(options: StreamOrchestratorTurnOptions<T>): Promise<T> {
   const anchorId = options.replyToMessageId.trim();
   if (!anchorId || !supportsStreamingCards(options.client)) {
-    const result = await options.runTurn(
-      async () => undefined,
-      () => undefined,
-      async () => undefined,
-    );
-    if (anchorId && result.replyText.trim().length > 0) {
-      await replyInThread(options.client, anchorId, result.replyText);
+    try {
+      const result = await options.runTurn(
+        async () => undefined,
+        () => undefined,
+        async () => undefined,
+      );
+      if (
+        anchorId &&
+        result.status !== 'steered' &&
+        result.status !== 'interrupted' &&
+        result.replyText.trim().length > 0
+      ) {
+        await replyInThread(options.client, anchorId, result.replyText);
+      }
+      return result;
+    } finally {
+      options.releaseMailboxWake?.();
     }
-    return result;
   }
 
   const foldRegistry = options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
-  const session = new StreamingReplyCardSession(options.client, { foldRegistry });
-  const started = await session.start({
-    replyToMessageId: anchorId,
-    initialStatus: options.initialStatus ?? 'Thinking...',
-    foldRegistry,
-  });
+  const { registry, orchestrator } = options;
 
-  if (started.threadId && started.threadId !== options.canonicalThreadId) {
-    options.onThreadAlias?.(
-      options.projectId,
-      started.threadId,
-      options.canonicalThreadId,
+  // Legacy single-turn mode when no quiescent registry/orchestrator is supplied.
+  if (!registry || !orchestrator) {
+    const session = new StreamingReplyCardSession(options.client, {
+      foldRegistry,
+      ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
+      ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
+    });
+    const started = await session.start({
+      replyToMessageId: anchorId,
+      initialStatus: options.initialStatus ?? 'Thinking...',
+      foldRegistry,
+      ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
+      ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
+    });
+
+    if (started.threadId && started.threadId !== options.canonicalThreadId) {
+      options.onThreadAlias?.(
+        options.projectId,
+        started.threadId,
+        options.canonicalThreadId,
+      );
+    }
+    if (started.messageId) {
+      options.onThreadAlias?.(
+        options.projectId,
+        started.messageId,
+        options.canonicalThreadId,
+      );
+    }
+
+    const onTurnEvent: StreamingTurnEventHandler = async (event) => {
+      await session.handleTurnEvent(event);
+    };
+    const onToolStep = attachTurnEventObserver(
+      async (stepDescription: string) => {
+        await session.reportToolStep(stepDescription);
+      },
+      onTurnEvent,
     );
-  }
-  if (started.messageId) {
-    options.onThreadAlias?.(
-      options.projectId,
-      started.messageId,
-      options.canonicalThreadId,
-    );
+    const onTextSnapshot = (fullTextSoFar: string) => {
+      session.streamTextThrottled(fullTextSoFar);
+    };
+
+    let result: T;
+    try {
+      result = await options.runTurn(onToolStep, onTextSnapshot, onTurnEvent);
+    } catch (error) {
+      const safeReason = sanitizeFeishuErrorMessage(error);
+      await session
+        .complete(
+          safeReason
+            ? `Turn failed: ${safeReason}`
+            : 'Turn aborted due to a validation or runtime error.',
+        )
+        .catch(() => undefined);
+      throw error;
+    } finally {
+      options.releaseMailboxWake?.();
+    }
+
+    if (result.status === 'interrupted') {
+      if (!session.isClosed()) {
+        await session.interrupt().catch(() => undefined);
+      }
+      return result;
+    }
+
+    const finalText = result.replyText.trim() || 'Completed.';
+    if (!session.hasBlocks()) {
+      await session.streamText(finalText);
+    }
+    await session.complete(finalText);
+    return result;
   }
 
-  const onTurnEvent: StreamingTurnEventHandler = async (event) => {
-    await session.handleTurnEvent(event);
+  // Quiescent Single-Card mode.
+  const origin: StreamingTurnOrigin = options.origin ?? 'user';
+  const stopActionPayload = options.stopActionPayload ?? {
+    scope: 'bound_group',
+    projectId: options.projectId,
+    threadId: options.canonicalThreadId,
   };
+  const releaseRun = registry.beginRun(options.projectId, options.canonicalThreadId);
+  const observer = registry.getOrCreateObserver(options.projectId, options.canonicalThreadId);
+
+  const openFreshSession = async (): Promise<StreamingReplyCardSession> => {
+    const fresh = new StreamingReplyCardSession(options.client, {
+      foldRegistry,
+      stopActionPayload,
+      ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
+    });
+    const started = await fresh.start({
+      replyToMessageId: anchorId,
+      initialStatus: options.initialStatus ?? 'Thinking...',
+      foldRegistry,
+      stopActionPayload,
+      ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
+    });
+    if (started.threadId && started.threadId !== options.canonicalThreadId) {
+      options.onThreadAlias?.(
+        options.projectId,
+        started.threadId,
+        options.canonicalThreadId,
+      );
+    }
+    if (started.messageId) {
+      options.onThreadAlias?.(
+        options.projectId,
+        started.messageId,
+        options.canonicalThreadId,
+      );
+    }
+    return fresh;
+  };
+
+  try {
+    await registry.runTransition(options.projectId, options.canonicalThreadId, async () => {
+      const existing = registry.get(options.projectId, options.canonicalThreadId);
+      if (origin === 'mailbox' && existing && !existing.isClosed()) {
+        if (options.pathRoots) {
+          existing.setPathRoots(options.pathRoots);
+        }
+        orchestrator.setThreadTurnEventObserver(
+          options.projectId,
+          options.canonicalThreadId,
+          observer,
+        );
+        return;
+      }
+
+      const prior = registry.take(options.projectId, options.canonicalThreadId);
+      if (prior && !prior.session.isClosed()) {
+        registry.beginHandoff(options.projectId, options.canonicalThreadId);
+        try {
+          const priorText = !prior.session.hasBlocks() ? prior.lastText : undefined;
+          await prior.session.complete(priorText).catch(() => undefined);
+          const next = await openFreshSession();
+          await registry.finishHandoff(options.projectId, options.canonicalThreadId, next);
+        } catch (err) {
+          await registry.finishHandoff(options.projectId, options.canonicalThreadId);
+          throw err;
+        }
+      } else {
+        const next = await openFreshSession();
+        registry.set(options.projectId, options.canonicalThreadId, next);
+      }
+
+      orchestrator.setThreadTurnEventObserver(
+        options.projectId,
+        options.canonicalThreadId,
+        observer,
+      );
+    });
+  } catch (error) {
+    releaseRun();
+    options.releaseMailboxWake?.();
+    throw error;
+  }
+
   const onToolStep = attachTurnEventObserver(
     async (stepDescription: string) => {
-      await session.reportToolStep(stepDescription);
+      const active = registry.get(options.projectId, options.canonicalThreadId);
+      if (active && !active.isClosed()) {
+        await active.reportToolStep(stepDescription);
+      }
     },
-    onTurnEvent,
+    observer,
   );
   const onTextSnapshot = (fullTextSoFar: string) => {
-    session.streamTextThrottled(fullTextSoFar);
+    registry.noteTextSnapshot(options.projectId, options.canonicalThreadId, fullTextSoFar);
+    const active = registry.get(options.projectId, options.canonicalThreadId);
+    if (active && !active.isClosed()) {
+      active.streamTextThrottled(fullTextSoFar);
+    }
   };
 
   let result: T;
   try {
-    result = await options.runTurn(onToolStep, onTextSnapshot, onTurnEvent);
+    result = await options.runTurn(onToolStep, onTextSnapshot, observer);
   } catch (error) {
+    releaseRun();
+    options.releaseMailboxWake?.();
     const safeReason = sanitizeFeishuErrorMessage(error);
-    await session
-      .complete(
-        safeReason
-          ? `Turn failed: ${safeReason}`
-          : 'Turn aborted due to a validation or runtime error.',
-      )
-      .catch(() => undefined);
+    await registry.runTransition(options.projectId, options.canonicalThreadId, async () => {
+      const isQuiescent =
+        orchestrator.isThreadQuiescent(options.projectId, options.canonicalThreadId) &&
+        !registry.hasPendingWork(options.projectId, options.canonicalThreadId);
+      if (!isQuiescent) {
+        return;
+      }
+      orchestrator.setThreadTurnEventObserver(
+        options.projectId,
+        options.canonicalThreadId,
+        undefined,
+      );
+      const taken = registry.take(options.projectId, options.canonicalThreadId);
+      if (taken && !taken.session.isClosed()) {
+        await taken.session
+          .complete(
+            safeReason
+              ? `Turn failed: ${safeReason}`
+              : 'Turn aborted due to a validation or runtime error.',
+          )
+          .catch(() => undefined);
+      }
+    });
     throw error;
   }
 
-  const finalText = result.replyText.trim() || 'Completed.';
-  if (!session.hasBlocks()) {
-    await session.streamText(finalText);
-  }
-  await session.complete(finalText);
+  releaseRun();
+  options.releaseMailboxWake?.();
+
+  await registry.runTransition(options.projectId, options.canonicalThreadId, async () => {
+    const isQuiescent =
+      orchestrator.isThreadQuiescent(options.projectId, options.canonicalThreadId) &&
+      !registry.hasPendingWork(options.projectId, options.canonicalThreadId);
+
+    if (result.status === 'interrupted') {
+      if (isQuiescent) {
+        orchestrator.setThreadTurnEventObserver(
+          options.projectId,
+          options.canonicalThreadId,
+          undefined,
+        );
+      }
+      const taken = registry.take(options.projectId, options.canonicalThreadId);
+      if (taken && !taken.session.isClosed()) {
+        await taken.session.interrupt().catch(() => undefined);
+      }
+      return;
+    }
+
+    if (result.status === 'steered') {
+      // Mid-run user message steered the active Orchestrator turn; keep Card B open
+      // so the steered turn's remaining events & final reply complete Card B on quiescence.
+      return;
+    }
+
+    const active = registry.get(options.projectId, options.canonicalThreadId);
+    if (!active || active.isClosed()) {
+      if (isQuiescent) {
+        orchestrator.setThreadTurnEventObserver(
+          options.projectId,
+          options.canonicalThreadId,
+          undefined,
+        );
+      }
+      return;
+    }
+
+    if (!isQuiescent) {
+      // Running Subagents or pending Mailbox deliveries remain: keep card open with [ Stop ] visible!
+      if (!active.hasBlocks() && result.replyText.trim().length > 0) {
+        await active.streamText(result.replyText.trim()).catch(() => undefined);
+      }
+      return;
+    }
+
+    // Quiescent: detach observer, remove from registry, and seal the single card cleanly.
+    orchestrator.setThreadTurnEventObserver(
+      options.projectId,
+      options.canonicalThreadId,
+      undefined,
+    );
+    const taken = registry.take(options.projectId, options.canonicalThreadId);
+    if (!taken || taken.session.isClosed()) {
+      return;
+    }
+    const finalText = result.replyText.trim() || 'Completed.';
+    if (!taken.session.hasBlocks()) {
+      await taken.session.streamText(finalText);
+    }
+    await taken.session.complete(finalText);
+  });
+
   return result;
 }
