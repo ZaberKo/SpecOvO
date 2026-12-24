@@ -149,9 +149,48 @@ function normalizeTurnEventForCard(event: StreamingTurnEvent): StreamingTurnEven
  */
 export class ThreadStreamingCardRegistry {
   private readonly entries = new Map<string, ThreadCardState>();
+  private readonly settledListeners = new Map<string, Set<() => void>>();
 
   private key(projectId: string, threadId: string): string {
     return `${projectId}::${threadId}`;
+  }
+
+  public onThreadActivitySettled(
+    projectId: string,
+    threadId: string,
+    listener: () => void,
+  ): () => void {
+    const k = this.key(projectId, threadId);
+    let listeners = this.settledListeners.get(k);
+    if (!listeners) {
+      listeners = new Set();
+      this.settledListeners.set(k, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = this.settledListeners.get(k);
+      if (!current) {
+        return;
+      }
+      current.delete(listener);
+      if (current.size === 0) {
+        this.settledListeners.delete(k);
+      }
+    };
+  }
+
+  public notifyThreadSettled(projectId: string, threadId: string): void {
+    const listeners = this.settledListeners.get(this.key(projectId, threadId));
+    if (!listeners || listeners.size === 0) {
+      return;
+    }
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch {
+        // Listener errors must never break card lifecycle cleanup.
+      }
+    }
   }
 
   private getOrCreateEntry(projectId: string, threadId: string): ThreadCardState {
@@ -372,7 +411,7 @@ export class ThreadStreamingCardRegistry {
     threadId: string,
     note?: string,
   ): Promise<boolean> {
-    return this.runTransition(projectId, threadId, async () => {
+    const interrupted = await this.runTransition(projectId, threadId, async () => {
       const entry = this.entries.get(this.key(projectId, threadId));
       if (entry) {
         entry.handoffBuffer = undefined;
@@ -384,6 +423,8 @@ export class ThreadStreamingCardRegistry {
       await taken.session.interrupt(note);
       return true;
     });
+    this.notifyThreadSettled(projectId, threadId);
+    return interrupted;
   }
 
   public async sealThread(
@@ -391,7 +432,7 @@ export class ThreadStreamingCardRegistry {
     threadId: string,
     finalText?: string,
   ): Promise<boolean> {
-    return this.runTransition(projectId, threadId, async () => {
+    const sealed = await this.runTransition(projectId, threadId, async () => {
       const entry = this.entries.get(this.key(projectId, threadId));
       if (entry) {
         entry.handoffBuffer = undefined;
@@ -409,6 +450,8 @@ export class ThreadStreamingCardRegistry {
       await taken.session.complete(resolvedText);
       return true;
     });
+    this.notifyThreadSettled(projectId, threadId);
+    return sealed;
   }
 
   public async closeAll(): Promise<void> {
@@ -533,6 +576,7 @@ export async function streamOrchestratorTurnInThread<
       return result;
     } finally {
       options.releaseMailboxWake?.();
+      options.registry?.notifyThreadSettled(options.projectId, options.canonicalThreadId);
     }
   }
 
@@ -695,6 +739,7 @@ export async function streamOrchestratorTurnInThread<
   } catch (error) {
     releaseRun();
     options.releaseMailboxWake?.();
+    registry.notifyThreadSettled(options.projectId, options.canonicalThreadId);
     throw error;
   }
 
@@ -745,6 +790,7 @@ export async function streamOrchestratorTurnInThread<
           .catch(() => undefined);
       }
     });
+    registry.notifyThreadSettled(options.projectId, options.canonicalThreadId);
     throw error;
   }
 
@@ -813,6 +859,7 @@ export async function streamOrchestratorTurnInThread<
     }
     await taken.session.complete(finalText);
   });
+  registry.notifyThreadSettled(options.projectId, options.canonicalThreadId);
 
   return result;
 }

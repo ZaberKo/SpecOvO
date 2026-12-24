@@ -727,15 +727,32 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       // 1 initial card reply + 1 blocked alert message = 2 thread replies total
       expect(mock.threadReplies).toHaveLength(2);
 
-      // Non-Maintainer cannot tap `[ Retry ]` button
+      // Non-group outsider cannot tap `[ Retry ]` button
+      const outsiderRetry = await controller.handleCardAction({
+        operator: { open_id: "ou_outsider" },
+        action: { value: { action: PROGRESS_CARD_ACTIONS.RETRY } },
+      });
+      expect(outsiderRetry.toast?.type).toBe("error");
+      expect(outsiderRetry.toast?.content).toMatch(/Permission denied/);
+      expect(onRetrySpy).not.toHaveBeenCalled();
+
+      // Project group member (`ou_req`) CAN tap `[ Retry ]` button directly
       const memberRetry = await controller.handleCardAction({
         operator: { open_id: "ou_req" },
         action: { value: { action: PROGRESS_CARD_ACTIONS.RETRY } },
       });
-      expect(memberRetry.toast?.type).toBe("error");
-      expect(onRetrySpy).not.toHaveBeenCalled();
+      expect(memberRetry.toast?.type).toBe("success");
+      expect(onRetrySpy).toHaveBeenCalledWith({
+        operatorId: "ou_req",
+        taskSlug: "add-export",
+      });
+      expect(controller.getState().stage).toBe("coding");
 
-      // Requester or Maintainer CAN recover by replying in-thread with supplemental guidance text
+      // Re-block to verify contextual in-thread guidance recovery also works for group members
+      await controller.updateProgress({
+        stage: "blocked",
+        errorSummary: "Timezone mismatch persists",
+      });
       const recovered = await controller.handleThreadGuidanceReply(
         "ou_req",
         "Use UTC offset +00:00 via Date.toISOString()",
@@ -781,8 +798,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mergedSerialized).not.toContain('"tag":"button"');
       expect(mergedCard.body.elements.some((el) => el.element_id === "progress_actions")).toBe(false);
       expect(mock.unpinnedMessageIds).toEqual([controller.getMessageId()]);
-      // Still strictly 2 thread replies (initial card + blocked alert) — zero hardcoded English merged reply spam!
-      expect(mock.threadReplies).toHaveLength(2);
+      // Still strictly 3 thread replies (initial card + 2 blocked alerts) — zero hardcoded English merged reply spam!
+      expect(mock.threadReplies).toHaveLength(3);
 
       // Verify zero-code spec-only Merged card accurately marks Apply & Verify as spec-only
       const zeroCodeMerged = buildThreadProgressCard({

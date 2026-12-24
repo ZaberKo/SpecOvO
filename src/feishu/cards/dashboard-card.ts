@@ -1159,11 +1159,11 @@ export class ProjectDashboardController {
 
     // Legacy DM approval callback (kept only for pre-Phase-4 compatibility)
     if (action === DASHBOARD_CARD_ACTIONS.SEND_APPROVAL) {
-      if (!this.isAuthorizedMaintainer(project, operatorId)) {
+      if (!this.isAuthorizedProjectMember(project, operatorId)) {
         return {
           toast: {
             type: "error",
-            content: "Permission denied: Only Project Maintainers may request approval cards.",
+            content: "Permission denied: Only project group members may request approval cards.",
           },
         };
       }
@@ -1201,7 +1201,7 @@ export class ProjectDashboardController {
       }
     }
 
-    // Requester or Maintainer `[ Abandon ]` (2-step in-card confirmation)
+    // Project group member (`Maintainer` or `Member`) `[ Abandon ]` (2-step in-card confirmation)
     if (action === DASHBOARD_CARD_ACTIONS.BEGIN_ABANDON) {
       const task = this.store.getWorkflowState(projectId, taskSlug);
       if (!task) {
@@ -1210,12 +1210,12 @@ export class ProjectDashboardController {
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
       }
-      if (!this.isRequesterOrMaintainer(project, task, operatorId)) {
+      if (!this.isAuthorizedProjectMember(project, operatorId)) {
         return {
           toast: {
             type: "error",
             content:
-              "Permission denied: Only the requester or a Project Maintainer may abandon this workflow.",
+              "Permission denied: Only project group members may abandon this workflow.",
           },
         };
       }
@@ -1248,12 +1248,12 @@ export class ProjectDashboardController {
           card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
         };
       }
-      if (!this.isRequesterOrMaintainer(project, task, operatorId)) {
+      if (!this.isAuthorizedProjectMember(project, operatorId)) {
         return {
           toast: {
             type: "error",
             content:
-              "Permission denied: Only the requester or a Project Maintainer may abandon this workflow.",
+              "Permission denied: Only project group members may abandon this workflow.",
           },
         };
       }
@@ -1288,13 +1288,13 @@ export class ProjectDashboardController {
       }
     }
 
-    // `Maintainer`-only 2-step confirmed `git revert`
+    // Project group member (`Maintainer` or `Member`) 2-step confirmed `git revert`
     if (action === DASHBOARD_CARD_ACTIONS.BEGIN_REVERT) {
-      if (!this.isAuthorizedMaintainer(project, operatorId)) {
+      if (!this.isAuthorizedProjectMember(project, operatorId)) {
         return {
           toast: {
             type: "error",
-            content: "Permission denied: Only Project Maintainers may revert merged changes.",
+            content: "Permission denied: Only project group members may revert merged changes.",
           },
         };
       }
@@ -1322,11 +1322,11 @@ export class ProjectDashboardController {
     }
 
     if (action === DASHBOARD_CARD_ACTIONS.CONFIRM_REVERT) {
-      if (!this.isAuthorizedMaintainer(project, operatorId)) {
+      if (!this.isAuthorizedProjectMember(project, operatorId)) {
         return {
           toast: {
             type: "error",
-            content: "Permission denied: Only Project Maintainers may revert merged changes.",
+            content: "Permission denied: Only project group members may revert merged changes.",
           },
         };
       }
@@ -1413,44 +1413,30 @@ export class ProjectDashboardController {
     }
   }
 
-  private isAuthorizedMaintainer(project: ProjectConfig, operatorId: string): boolean {
+  private isGlobalAdmin(operatorId: string): boolean {
     if (!operatorId) {
       return false;
     }
-    if (isVerifiedMaintainer(project, operatorId)) {
-      return true;
+    try {
+      return this.store
+        .readFeishuConfig()
+        .globalAdmins.some((id) => id.trim() === operatorId);
+    } catch {
+      return false;
     }
-    if (!project.initialized) {
-      try {
-        return this.store
-          .readFeishuConfig()
-          .globalAdmins.some((id) => id.trim() === operatorId);
-      } catch {
-        return false;
-      }
-    }
-    return false;
   }
 
   private isAuthorizedProjectMember(project: ProjectConfig, operatorId: string): boolean {
     if (!operatorId) {
       return false;
     }
-    if (this.isAuthorizedMaintainer(project, operatorId)) {
+    if (isVerifiedMaintainer(project, operatorId)) {
       return true;
     }
-    return Array.isArray(project.members) && project.members.includes(operatorId);
-  }
-
-  private isRequesterOrMaintainer(
-    project: ProjectConfig,
-    task: WorkflowState,
-    operatorId: string,
-  ): boolean {
-    if (!operatorId) {
-      return false;
+    if (Array.isArray(project.members) && project.members.includes(operatorId)) {
+      return true;
     }
-    return task.requesterId === operatorId || this.isAuthorizedMaintainer(project, operatorId);
+    return this.isGlobalAdmin(operatorId);
   }
 
   private allocateNextSequence(cardId: string): number {

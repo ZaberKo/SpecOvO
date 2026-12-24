@@ -136,6 +136,8 @@ export interface MaintainerApprovalCardBuildParams {
   resolution?: GateApprovalResolution;
   /** When set, renders the card locked in-place as `Superseded by Round <N>` with disabled controls. */
   supersededByRound?: number;
+  /** When set, renders the card locked in-place as `Closed` (e.g. conversational advance, merge, or abandon). */
+  closedReason?: string;
   /** Rendering mode: `"thread"` (default Linear in-thread card) or `"dm"` (legacy compatibility). */
   deliveryMode?: "thread" | "dm";
 }
@@ -259,6 +261,7 @@ function buildTopBarPresentation(params: {
   riskTier: RiskTier;
   resolution?: GateApprovalResolution;
   supersededByRound?: number;
+  closedReason?: string;
 }): {
   phaseTitle: string;
   summaryTitle: string;
@@ -273,6 +276,13 @@ function buildTopBarPresentation(params: {
       phaseTitle,
       summaryTitle,
       statusTag: { label: "Superseded", color: "neutral" },
+    };
+  }
+  if (params.closedReason !== undefined) {
+    return {
+      phaseTitle,
+      summaryTitle,
+      statusTag: { label: "Closed", color: "neutral" },
     };
   }
   if (params.resolution) {
@@ -340,6 +350,7 @@ export function buildMaintainerApprovalCard(
     riskTier,
     resolution: params.resolution,
     supersededByRound: params.supersededByRound,
+    closedReason: params.closedReason,
   });
 
   const topBarColumns: CardKitV2Column[] = [
@@ -473,7 +484,7 @@ export function buildMaintainerApprovalCard(
       elementId: "appr_lead_box",
       padding: "8px 12px 8px 12px",
       borderColor:
-        params.supersededByRound !== undefined
+        params.supersededByRound !== undefined || params.closedReason !== undefined
           ? "grey"
           : params.resolution
             ? params.resolution.decision === "Approved"
@@ -509,6 +520,22 @@ export function buildMaintainerApprovalCard(
 
     return finalizeApprovalCard({
       summary: `${supersededText} (${params.taskSlug})`,
+      elements,
+    });
+  }
+
+  // 2b. Closed State (dangling card auto-locked on conversational stage advance, merge, or abandon)
+  if (params.closedReason !== undefined) {
+    const closedText = params.closedReason.trim() || "Closed — workflow advanced";
+    elements.push({
+      tag: "markdown",
+      element_id: "appr_closed_msg",
+      text_size: "notation",
+      content: `<font color='grey'>${escapeCardMarkdownText(closedText)}</font>`,
+    });
+
+    return finalizeApprovalCard({
+      summary: `${closedText} (${params.taskSlug})`,
       elements,
     });
   }
@@ -1089,11 +1116,23 @@ export interface ApprovalCardsSessionOptions {
   blockingFindings?: string[];
   getMaintainers: () => MaintainerRecipient[] | Promise<MaintainerRecipient[]>;
   /**
-   * Optional verifier allowing non-Maintainer group members to submit `[ Submit Changes ]`
-   * feedback on in-thread Approval Cards (defaults to allowing any operator with a non-empty `open_id`
-   * on `thread` mode, while strictly restricting `[ Approve ]` to verified `Maintainer`s).
+   * Optional verifier authorizing project group members (`Maintainer` or `Member`)
+   * to submit `[ Submit Changes ]` feedback (and, when `isAuthorizedApprover` is unset,
+   * approve/confirm items) while rejecting non-group outsiders.
    */
   isAuthorizedReviewer?: (openId: string) => boolean | Promise<boolean>;
+  /**
+   * Optional verifier authorizing project group members (`Maintainer` or `Member`)
+   * to toggle yellow checkers, click `[ Approve ]`, and confirm red overrides while
+   * rejecting non-group outsiders.
+   */
+  isAuthorizedApprover?: (openId: string) => boolean | Promise<boolean>;
+  /**
+   * Optional callback reporting whether the workflow thread is currently busy so
+   * `[ Approve ]` and `[ Submit Changes ]` return a queued toast immediately without
+   * interrupting the active streaming card.
+   */
+  isThreadBusy?: () => boolean;
   /**
    * Optional fetcher invoked on `[ Submit Changes ]` to bundle unresolved Cloud Doc inline comments.
    */
@@ -1156,6 +1195,7 @@ export class ApprovalCardsController {
   private threadOverrideStep = false;
   private zoomLevel: ApprovalCardZoomLevel = "brief";
   private supersededByRound?: number;
+  private closedReason?: string;
   private resolution: GateApprovalResolution | null = null;
 
   constructor(options: ApprovalCardsSessionOptions) {
@@ -1195,8 +1235,16 @@ export class ApprovalCardsController {
     return this.supersededByRound;
   }
 
+  getClosedReason(): string | undefined {
+    return this.closedReason;
+  }
+
   isLocked(): boolean {
-    return this.resolution !== null || this.supersededByRound !== undefined;
+    return (
+      this.resolution !== null ||
+      this.supersededByRound !== undefined ||
+      this.closedReason !== undefined
+    );
   }
 
   getThreadCard(): DispatchedThreadCardRecord | null {
@@ -1279,10 +1327,30 @@ export class ApprovalCardsController {
    * with all interactive buttons disabled so stale cards can never be clicked accidentally.
    */
   async supersedeApprovalCard(nextRound: number): Promise<CardKitV2Card | null> {
-    if (this.resolution || this.supersededByRound !== undefined) {
+    if (this.isLocked()) {
       return null;
     }
     this.supersededByRound = nextRound;
+    if (this.threadCardRecord) {
+      return this.updateThreadCardInPlace();
+    }
+    let lastCard: CardKitV2Card | null = null;
+    for (const maintainerId of this.dmRecords.keys()) {
+      lastCard = await this.updateSingleMaintainerCard(maintainerId);
+    }
+    return lastCard ?? this.buildThreadCard();
+  }
+
+  /**
+   * Lock a dangling unclicked Approval Card in-place as `Closed` when the workflow
+   * advances conversationally (`specovo-bot stage ...`) or reaches a terminal stage
+   * (`Merged` / `Abandoned`), removing all active buttons cleanly.
+   */
+  async markSuperseded(reason = "Closed — workflow advanced"): Promise<CardKitV2Card | null> {
+    if (this.isLocked()) {
+      return null;
+    }
+    this.closedReason = reason.trim() || "Closed — workflow advanced";
     if (this.threadCardRecord) {
       return this.updateThreadCardInPlace();
     }
@@ -1397,6 +1465,23 @@ export class ApprovalCardsController {
       };
     }
 
+    // Closed card lock (conversational advance / merged / abandoned)
+    if (this.closedReason !== undefined) {
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
+      return {
+        toast: {
+          type: "info",
+          content: this.closedReason,
+        },
+        card: {
+          type: "raw",
+          data: isThreadMode
+            ? this.buildThreadCard()
+            : this.buildCardForMaintainer(operatorId),
+        },
+      };
+    }
+
     // Already resolved card lock
     if (this.resolution) {
       const lockedMessage =
@@ -1441,32 +1526,33 @@ export class ApprovalCardsController {
     const operatorDisplayName =
       matchedMaintainer?.name.trim() || event.operator?.name?.trim() || operatorId;
 
-    // 2. Inline `[ Submit Changes ]` (allowed for Maintainers & authorized thread reviewers)
+    // 2. Inline `[ Submit Changes ]` (allowed for any authorized project group member)
     if (
       actionKind === APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES ||
       actionKind === APPROVAL_CARD_ACTIONS.REQUEST_CHANGES ||
       actionKind === APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON
     ) {
       if (!matchedMaintainer) {
-        if (!isThreadMode) {
-          return {
-            toast: {
-              type: "error",
-              content:
-                "Permission denied: Only verified Project Maintainers may act on Gate approvals.",
-            },
-          };
-        }
-        if (this.options.isAuthorizedReviewer) {
-          const allowed = await this.options.isAuthorizedReviewer(operatorId);
+        const memberChecker =
+          this.options.isAuthorizedApprover ?? this.options.isAuthorizedReviewer;
+        if (memberChecker) {
+          const allowed = await memberChecker(operatorId);
           if (!allowed) {
             return {
               toast: {
                 type: "error",
-                content: "Permission denied: You are not authorized to submit review changes.",
+                content:
+                  "Permission denied: Only project group members may submit review changes.",
               },
             };
           }
+        } else if (!isThreadMode) {
+          return {
+            toast: {
+              type: "error",
+              content: "Permission denied: Only project group members may act on approvals.",
+            },
+          };
         }
       }
 
@@ -1483,6 +1569,7 @@ export class ApprovalCardsController {
         }
       }
 
+      const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
       const lockedCard = await this.commitResolution({
         decision: "Rejected",
         handledById: operatorId,
@@ -1497,8 +1584,9 @@ export class ApprovalCardsController {
       return {
         toast: {
           type: "info",
-          content:
-            cloudDocComments.length > 0
+          content: queuedBehindBusyThread
+            ? "Feedback queued after current run"
+            : cloudDocComments.length > 0
               ? `Submitted changes with ${cloudDocComments.length} Cloud Doc comment${cloudDocComments.length === 1 ? "" : "s"}.`
               : "Changes requested. Waking Orchestrator to revise...",
         },
@@ -1510,13 +1598,21 @@ export class ApprovalCardsController {
     }
 
     // 3. All remaining actions (`TOGGLE_CHECKER`, `APPROVE`, `BEGIN_OVERRIDE`, `CANCEL_OVERRIDE`, `CONFIRM_OVERRIDE`)
-    //    strictly require a verified Project `Maintainer`!
-    if (!matchedMaintainer) {
+    //    require an authorized project group member (`Maintainer` or `Member`), still rejecting outsiders!
+    let isAuthorizedApprover = Boolean(matchedMaintainer);
+    if (!isAuthorizedApprover) {
+      const approverChecker =
+        this.options.isAuthorizedApprover ?? this.options.isAuthorizedReviewer;
+      if (approverChecker) {
+        isAuthorizedApprover = Boolean(await approverChecker(operatorId));
+      }
+    }
+    if (!isAuthorizedApprover) {
       return {
         toast: {
           type: "error",
           content:
-            "Permission denied: Only verified Project Maintainers may approve or confirm items.",
+            "Permission denied: Only project group members may approve or confirm items.",
         },
       };
     }
@@ -1611,6 +1707,7 @@ export class ApprovalCardsController {
       }
 
       const remark = readStringField(formValue, actionValue, ["remark", "feedback"]);
+      const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
       const lockedCard = await this.commitResolution({
         decision: "Approved",
         handledById: operatorId,
@@ -1625,7 +1722,9 @@ export class ApprovalCardsController {
       return {
         toast: {
           type: "success",
-          content: `${phaseDisplayTitle(this.phase)} approved.`,
+          content: queuedBehindBusyThread
+            ? "Approved — queued after current run"
+            : `${phaseDisplayTitle(this.phase)} approved.`,
         },
         card: {
           type: "raw",
@@ -1704,6 +1803,7 @@ export class ApprovalCardsController {
         };
       }
 
+      const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
       const lockedCard = await this.commitResolution({
         decision: "Approved",
         handledById: operatorId,
@@ -1719,7 +1819,9 @@ export class ApprovalCardsController {
       return {
         toast: {
           type: "success",
-          content: "Blocking issue overridden with recorded rationale.",
+          content: queuedBehindBusyThread
+            ? "Approved — queued after current run"
+            : "Blocking issue overridden with recorded rationale.",
         },
         card: {
           type: "raw",
@@ -1825,6 +1927,7 @@ export class ApprovalCardsController {
       ...(this.supersededByRound !== undefined
         ? { supersededByRound: this.supersededByRound }
         : {}),
+      ...(this.closedReason !== undefined ? { closedReason: this.closedReason } : {}),
       ...(this.resolution ? { resolution: this.resolution } : {}),
       deliveryMode: "thread",
     });
@@ -1853,6 +1956,7 @@ export class ApprovalCardsController {
       ...(this.supersededByRound !== undefined
         ? { supersededByRound: this.supersededByRound }
         : {}),
+      ...(this.closedReason !== undefined ? { closedReason: this.closedReason } : {}),
       ...(this.resolution ? { resolution: this.resolution } : {}),
       deliveryMode: "dm",
     });

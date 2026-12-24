@@ -458,7 +458,8 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       );
       expect(dmAppr.ok).toBe(false);
 
-      // 5. `specovo-bot finish`: rejects DM scope, rejects unapproved workflow, and succeeds once approved!
+      // 5. `specovo-bot finish`: rejects DM scope, succeeds cleanly even WITHOUT a prior Approval Card
+      //    button click (decoupled closeout), and auto-locks the dangling unclicked Approval Card in-place!
       const dmFinish = await botControl.executeArgs(
         {
           scope: 'dm',
@@ -473,25 +474,10 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       );
       expect(dmFinish.ok).toBe(false);
 
-      const unapprovedFinish = await botControl.executeArgs(boundClaims, ['finish']);
-      expect(unapprovedFinish.ok).toBe(false);
-      expect(unapprovedFinish.stderr).toContain('verified Project Maintainer approval');
+      const pendingApprovalBeforeFinish = sb.store.readWorkflowState('ctrl-proj', 'add-oauth');
+      const danglingCardId = pendingApprovalBeforeFinish.approvalCardId!;
+      expect(danglingCardId).toBeTruthy();
 
-      // Record verified zero-code gate1 approval (no tasks.md) and call `specovo-bot finish --branch develop`
-      sb.store.updateWorkflowState('ctrl-proj', 'add-oauth', (cur) => ({
-        ...cur,
-        stage: 'merging',
-        approvalState: {
-          ...cur.approvalState,
-          gate1: {
-            status: 'approved',
-            approved: true,
-            approvedBy: 'ou_maint_a',
-            approvedByName: 'Maint A',
-            approvedAt: new Date().toISOString(),
-          },
-        },
-      }));
       const finishOk = await botControl.executeArgs(boundClaims, [
         'finish',
         '--branch',
@@ -510,6 +496,17 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       expect(finishParsed.stage).toBe('merged');
       expect(finishParsed.targetBranch).toBe('develop');
       expect(finishParsed.commitSha).toBeTruthy();
+
+      // Dangling unclicked Approval Card was auto-locked in-place (`Closed` pill, zero active buttons)
+      const lockedDanglingCard = sb.feishu.cards.get(danglingCardId);
+      expect(lockedDanglingCard).toBeDefined();
+      const lockedJson = JSON.stringify(lockedDanglingCard);
+      expect(lockedJson).toContain("<text_tag color='neutral'>Closed</text_tag>");
+      expect(lockedJson).not.toContain('btn_approve');
+      expect(lockedJson).not.toContain('appr_rev_form');
+      expect(
+        runtimeRef.gate.getActiveApprovalSession('ctrl-proj', 'add-oauth', 'plan'),
+      ).toBeUndefined();
 
       // Calling `specovo-bot finish` again when no active workflow remains returns a clean error!
       const noActiveFinish = await botControl.executeArgs(boundClaims, ['finish']);
@@ -1597,24 +1594,24 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       expect(badCrossProject.ok).toBe(false);
       expect(badCrossProject.stderr).toContain('Cross-project access');
 
-      // Non-requester Member in Thread B is DENIED
-      const threadBOtherMemberClaims = {
+      // Non-group outsider in Thread B is DENIED
+      const threadBOutsiderClaims = {
         scope: 'bound_group' as const,
         projectId: 'finish-cli-proj',
-        senderId: 'ou_member_2',
+        senderId: 'ou_outsider',
         chatId: 'oc_export_group',
         threadId: 'omt_thread_b',
         rootMessageId: 'om_b_root',
         messageId: 'om_b_root',
         exp: Date.now() + 60_000,
       };
-      const deniedMemberAbandon = await botControl.executeArgs(threadBOtherMemberClaims, [
+      const deniedOutsiderAbandon = await botControl.executeArgs(threadBOutsiderClaims, [
         'finish',
         '--abandon',
         'same-thread-followup',
       ]);
-      expect(deniedMemberAbandon.ok).toBe(false);
-      expect(deniedMemberAbandon.stderr).toContain('Permission denied');
+      expect(deniedOutsiderAbandon.ok).toBe(false);
+      expect(deniedOutsiderAbandon.stderr).toContain('Permission denied');
 
       // Non-admin DM is DENIED
       const nonAdminDmAbandon = await botControl.executeArgs(
@@ -1648,10 +1645,11 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       expect(dmMissingSlug.ok).toBe(false);
       expect(dmMissingSlug.stderr).toContain('<workflow-slug>');
 
-      // Original requester in Thread B succeeds cross-thread, interrupting Thread A's running subagent & streaming card!
+      // Bound-group Member (`ou_member_2`, NOT the original requester) succeeds cross-thread,
+      // interrupting Thread A's running subagent & streaming card!
       const followupBefore = sb.store.readWorkflowState('finish-cli-proj', 'same-thread-followup');
       const crossThreadReqRes = await botControl.executeArgs(
-        { ...threadBOtherMemberClaims, senderId: 'ou_member_1' },
+        { ...threadBOutsiderClaims, senderId: 'ou_member_2' },
         ['finish', '--abandon', 'same-thread-followup'],
       );
       expect(crossThreadReqRes.ok).toBe(true);
@@ -1681,7 +1679,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
 
       // Already-abandoned workflow cannot be abandoned again
       const terminalAgain = await botControl.executeArgs(
-        { ...threadBOtherMemberClaims, senderId: 'ou_maint_a' },
+        { ...threadBOutsiderClaims, senderId: 'ou_maint_a' },
         ['finish', '--abandon', 'same-thread-followup'],
       );
       expect(terminalAgain.ok).toBe(false);
@@ -1694,7 +1692,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         stage: 'merging',
       }));
       const maintCrossRes = await botControl.executeArgs(
-        { ...threadBOtherMemberClaims, senderId: 'ou_maint_a' },
+        { ...threadBOutsiderClaims, senderId: 'ou_maint_a' },
         ['finish', '--abandon', 'maint-abandon-merging'],
       );
       expect(maintCrossRes.ok).toBe(true);

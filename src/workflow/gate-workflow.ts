@@ -311,6 +311,9 @@ export class GateWorkflowEngine {
   private readonly activeSessionByGate = new Map<string, string>();
   private readonly lastRoundByGate = new Map<string, number>();
   private readonly taskQueues = new Map<string, Promise<void>>();
+  private readonly approvalThreadQueues = new Map<string, Promise<void>>();
+  private readonly quiescenceCancelers = new Set<() => void>();
+  private disposed = false;
   private readonly mailboxThreadQueues = new Map<string, Promise<void>>();
   private readonly handledMailboxDeliveryIds = new Set<string>();
   private readonly trackedQuiescentThreads = new Map<
@@ -510,6 +513,11 @@ export class GateWorkflowEngine {
   }
 
   public async dispose(): Promise<void> {
+    this.disposed = true;
+    for (const cancel of [...this.quiescenceCancelers]) {
+      cancel();
+    }
+    this.quiescenceCancelers.clear();
     for (const timer of this.tasksPollTimers.values()) {
       clearInterval(timer);
     }
@@ -640,6 +648,22 @@ export class GateWorkflowEngine {
       stage: nextStage,
       updatedAt: nowIso,
     }));
+
+    const exceptPhase: ApprovalPhase | undefined =
+      nextStage === 'plan_review'
+        ? 'plan'
+        : nextStage === 'outcome_review'
+          ? 'acceptance'
+          : undefined;
+    await this.lockOpenApprovalCards(
+      input.projectId,
+      activeWf.slug,
+      `Closed — workflow advanced to ${input.stageVerb}`,
+      {
+        ...(exceptPhase ? { exceptPhase } : {}),
+        previousTask: activeWf,
+      },
+    );
 
     if ((nextStage === 'coding' || nextStage === 'verifying') && this.options.useHerdrSupervisor) {
       const project = this.store.readProjectConfig(input.projectId);
@@ -834,6 +858,8 @@ export class GateWorkflowEngine {
         : {}),
       getMaintainers: () => this.listMaintainerRecipients(project.name),
       isAuthorizedReviewer: (openId) => this.isProjectMemberOrMaintainer(project.name, openId),
+      isAuthorizedApprover: (openId) => this.isProjectMemberOrMaintainer(project.name, openId),
+      isThreadBusy: () => this.isWorkflowThreadBusy(project.name, input.slug),
       fetchCloudDocComments: (docToken) =>
         new CloudDocBatchCommentsClient(
           this.options.getClient(project.name),
@@ -1430,6 +1456,8 @@ export class GateWorkflowEngine {
         : {}),
       getMaintainers: () => this.listMaintainerRecipients(projectId),
       isAuthorizedReviewer: (openId) => this.isProjectMemberOrMaintainer(projectId, openId),
+      isAuthorizedApprover: (openId) => this.isProjectMemberOrMaintainer(projectId, openId),
+      isThreadBusy: () => this.isWorkflowThreadBusy(projectId, task.slug),
       fetchCloudDocComments: (docToken) =>
         new CloudDocBatchCommentsClient(
           this.options.getClient(projectId),
@@ -1522,6 +1550,11 @@ export class GateWorkflowEngine {
       ...(task.progressCardId?.trim() ? { initialCardId: task.progressCardId.trim() } : {}),
       ...(existingMessageId ? { initialMessageId: existingMessageId } : {}),
       getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
+      getProjectMembers: () => {
+        const cfg = this.store.readProjectConfig(projectId);
+        return [...cfg.maintainers, ...cfg.members];
+      },
+      isAuthorizedMember: (openId) => this.isProjectMemberOrMaintainer(projectId, openId),
       onAbandonAndClose: ({ operatorId }) => {
         this.deferTaskJob(projectId, task.slug, 'abandon', () =>
           this.abandonTaskInternal(projectId, task.slug, operatorId, {
@@ -1555,8 +1588,14 @@ export class GateWorkflowEngine {
     if (!session) {
       return;
     }
-    this.deferTaskJob(session.projectId, session.slug, `${session.phase}-approved`, () =>
-      this.processApprovalVerified(session, wakeEvent),
+    const task = this.store.getWorkflowState(session.projectId, session.slug);
+    const threadId = task?.threadId ?? session.slug;
+    this.deferApprovalWake(
+      session.projectId,
+      session.slug,
+      threadId,
+      `${session.phase}-approved`,
+      () => this.processApprovalVerified(session, wakeEvent),
     );
   }
 
@@ -1565,9 +1604,113 @@ export class GateWorkflowEngine {
     if (!session) {
       return;
     }
-    this.deferTaskJob(session.projectId, session.slug, `${session.phase}-revision`, () =>
-      this.processRevisionRequested(session, wakeEvent),
+    const task = this.store.getWorkflowState(session.projectId, session.slug);
+    const threadId = task?.threadId ?? session.slug;
+    this.deferApprovalWake(
+      session.projectId,
+      session.slug,
+      threadId,
+      `${session.phase}-revision`,
+      () => this.processRevisionRequested(session, wakeEvent),
     );
+  }
+
+  private isThreadBusy(projectId: string, threadId: string): boolean {
+    return (
+      !this.orchestrator.isThreadQuiescent(projectId, threadId) ||
+      this.streamingCards.hasPendingWork(projectId, threadId) ||
+      Boolean(this.streamingCards.get(projectId, threadId))
+    );
+  }
+
+  private isWorkflowThreadBusy(projectId: string, slug: string): boolean {
+    const task = this.store.getWorkflowState(projectId, slug);
+    if (!task) {
+      return false;
+    }
+    return this.isThreadBusy(projectId, task.threadId);
+  }
+
+  private async waitForThreadQuiescence(
+    projectId: string,
+    threadId: string,
+    timeoutMs = 15 * 60_000,
+  ): Promise<void> {
+    if (this.disposed || !this.isThreadBusy(projectId, threadId)) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let pollTimer: ReturnType<typeof setInterval> | undefined;
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribe: (() => void) | undefined;
+
+      const finish = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.quiescenceCancelers.delete(finish);
+        unsubscribe?.();
+        if (pollTimer) clearInterval(pollTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        resolve();
+      };
+
+      const check = (): void => {
+        if (this.disposed || !this.isThreadBusy(projectId, threadId)) {
+          finish();
+        }
+      };
+
+      this.quiescenceCancelers.add(finish);
+      unsubscribe = this.streamingCards.onThreadActivitySettled(projectId, threadId, check);
+      pollTimer = setInterval(check, 25);
+      pollTimer.unref?.();
+      timeoutTimer = setTimeout(finish, timeoutMs);
+      timeoutTimer.unref?.();
+      check();
+    });
+  }
+
+  private deferApprovalWake(
+    projectId: string,
+    slug: string,
+    threadId: string,
+    label: string,
+    fn: () => Promise<void>,
+  ): void {
+    const threadKey = `${projectId}::${threadId}`;
+    const prev = this.approvalThreadQueues.get(threadKey) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(async () => {
+        await this.waitForThreadQuiescence(projectId, threadId);
+        if (this.disposed) {
+          return;
+        }
+        await this.enqueueTaskJob(projectId, slug, label, fn);
+      })
+      .catch(async (error: unknown) => {
+        if (
+          error instanceof WorkflowError &&
+          (error.code === 'UNAUTHORIZED_OPERATOR' || error.code === 'UNAUTHORIZED_MAINTAINER')
+        ) {
+          return;
+        }
+        if (error instanceof AgentRuntimeError && error.code === 'SUBAGENT_CANCELLED') {
+          return;
+        }
+        await this.markTaskBlocked(projectId, slug, `${label} failed: ${errorMessage(error)}`);
+      });
+
+    this.approvalThreadQueues.set(threadKey, run);
+    void run.finally(() => {
+      if (this.approvalThreadQueues.get(threadKey) === run) {
+        this.approvalThreadQueues.delete(threadKey);
+      }
+    });
+    this.track(run);
   }
 
   private async processApprovalVerified(
@@ -1575,14 +1718,41 @@ export class GateWorkflowEngine {
     wakeEvent: ApprovalVerifiedWakeEvent,
   ): Promise<void> {
     const project = this.store.readProjectConfig(session.projectId);
-    if (!isVerifiedMaintainer(project, wakeEvent.approvedBy)) {
+    if (!this.isProjectMemberOrMaintainer(project.name, wakeEvent.approvedBy)) {
       throw new WorkflowError(
-        'UNAUTHORIZED_MAINTAINER',
-        `Operator "${wakeEvent.approvedBy}" is not a verified Maintainer of "${project.name}".`,
+        'UNAUTHORIZED_OPERATOR',
+        `Operator "${wakeEvent.approvedBy}" is not a member of "${project.name}".`,
       );
     }
 
-    const task = this.store.readWorkflowState(session.projectId, session.slug);
+    const latestTask = this.store.getWorkflowState(session.projectId, session.slug);
+    if (!latestTask || TERMINAL_STAGES.has(latestTask.stage)) {
+      this.logger.warn('Dropped stale queued approval wake (workflow missing or terminal)', {
+        projectId: session.projectId,
+        slug: session.slug,
+        phase: wakeEvent.phase,
+        stage: latestTask?.stage,
+      });
+      return;
+    }
+
+    const sessionCardId = session.controller.getThreadCard()?.cardId;
+    if (
+      session.controller.getSupersededByRound() !== undefined ||
+      session.controller.getClosedReason() !== undefined ||
+      (latestTask.approvalCardId && sessionCardId && latestTask.approvalCardId !== sessionCardId)
+    ) {
+      this.logger.warn('Dropped stale queued approval wake (card superseded or locked)', {
+        projectId: session.projectId,
+        slug: session.slug,
+        phase: wakeEvent.phase,
+        sessionCardId,
+        latestApprovalCardId: latestTask.approvalCardId,
+      });
+      return;
+    }
+
+    const task = latestTask;
     const expectedStage: WorkflowStage =
       wakeEvent.phase === 'plan' ? 'plan_review' : 'outcome_review';
     if (task.stage !== expectedStage) {
@@ -1717,10 +1887,41 @@ export class GateWorkflowEngine {
     wakeEvent: RevisionRequestedWakeEvent,
   ): Promise<void> {
     const project = this.store.readProjectConfig(session.projectId);
-    const task = this.store.readWorkflowState(session.projectId, session.slug);
-    if (TERMINAL_STAGES.has(task.stage)) {
+    if (!this.isProjectMemberOrMaintainer(project.name, wakeEvent.requestedBy)) {
+      throw new WorkflowError(
+        'UNAUTHORIZED_OPERATOR',
+        `Operator "${wakeEvent.requestedBy}" is not a member of "${project.name}".`,
+      );
+    }
+
+    const latestTask = this.store.getWorkflowState(session.projectId, session.slug);
+    if (!latestTask || TERMINAL_STAGES.has(latestTask.stage)) {
+      this.logger.warn('Dropped stale queued revision wake (workflow missing or terminal)', {
+        projectId: session.projectId,
+        slug: session.slug,
+        phase: wakeEvent.phase,
+        stage: latestTask?.stage,
+      });
       return;
     }
+
+    const sessionCardId = session.controller.getThreadCard()?.cardId;
+    if (
+      session.controller.getSupersededByRound() !== undefined ||
+      session.controller.getClosedReason() !== undefined ||
+      (latestTask.approvalCardId && sessionCardId && latestTask.approvalCardId !== sessionCardId)
+    ) {
+      this.logger.warn('Dropped stale queued revision wake (card superseded or locked)', {
+        projectId: session.projectId,
+        slug: session.slug,
+        phase: wakeEvent.phase,
+        sessionCardId,
+        latestApprovalCardId: latestTask.approvalCardId,
+      });
+      return;
+    }
+
+    const task = latestTask;
 
     const recordKey = gateRecordKey(session.gate);
     const nextStage: WorkflowStage = wakeEvent.phase === 'plan' ? 'intake' : 'coding';
@@ -1995,7 +2196,6 @@ export class GateWorkflowEngine {
         );
       }
 
-      // Hard Cryptographic Approval Guard: require verified Maintainer approval before closing.
       // Read tasks.md BEFORE teardownWorktree so the final Merged card preserves completed tasks or spec-only status.
       const worktreePath = this.worktreeManager.getWorktreePath(project.name, input.slug);
       const tasksMdInfo = await this.readWorkflowTasksMarkdown(
@@ -2006,17 +2206,6 @@ export class GateWorkflowEngine {
       const hadTasksMd = tasksMdInfo.found;
       const checklist = tasksMdInfo.content ? parseTasksMarkdownChecklist(tasksMdInfo.content) : [];
       const isZeroCode = checklist.length === 0 && !hadTasksMd;
-
-      const hasGate2Approved = task.approvalState.gate2?.status === 'approved';
-      const hasGate1Approved = task.approvalState.gate1?.status === 'approved';
-      const isZeroCodeApproved = hasGate1Approved && !hadTasksMd;
-
-      if (!hasGate2Approved && !isZeroCodeApproved) {
-        throw new WorkflowError(
-          'INVALID_STAGE',
-          'Workflow cannot be finished before verified Project Maintainer approval.',
-        );
-      }
 
       const resolvedTargetBranch =
         input.targetBranch?.trim() ||
@@ -2078,6 +2267,9 @@ export class GateWorkflowEngine {
       });
 
       await this.orchestrator.detachWorkflowFromThread(project.name, task.threadId, input.slug);
+      await this.lockOpenApprovalCards(project.name, input.slug, 'Closed — workflow merged', {
+        previousTask: task,
+      });
       this.dropApprovalSessions(project.name, input.slug);
 
       const key = this.taskKey(project.name, input.slug);
@@ -2406,6 +2598,7 @@ export class GateWorkflowEngine {
       const explicitTask = this.store.getWorkflowState(event.projectId, event.changeSlug);
       if (explicitTask && TERMINAL_STAGES.has(explicitTask.stage)) {
         releaseWake();
+        this.streamingCards.notifyThreadSettled(event.projectId, event.threadId);
         return;
       }
     }
@@ -2642,7 +2835,7 @@ export class GateWorkflowEngine {
     if (task.stage !== 'blocked') {
       return false;
     }
-    if (cleanSender !== task.requesterId && !isVerifiedMaintainer(project, cleanSender)) {
+    if (!this.isProjectMemberOrMaintainer(project.name, cleanSender)) {
       return false;
     }
     const card = await this.ensureProgressCard(projectId, slug);
@@ -2667,23 +2860,96 @@ export class GateWorkflowEngine {
     }
   }
 
-  private assertRequesterOrMaintainer(
+  private assertAuthorizedProjectMember(
     project: ProjectConfig,
-    task: WorkflowState,
     operatorId: string,
+    slug: string,
   ): void {
     const trimmed = operatorId.trim();
-    const isRequester = trimmed.length > 0 && task.requesterId === trimmed;
-    const allowed = isRequester || isVerifiedMaintainer(project, trimmed);
-    if (!allowed) {
+    if (!trimmed || !this.isProjectMemberOrMaintainer(project.name, trimmed)) {
       throw new WorkflowError(
         'UNAUTHORIZED_OPERATOR',
-        `Operator "${operatorId}" is neither the requester nor a Maintainer for "${task.slug}".`,
+        `Operator "${operatorId}" is not a member of project "${project.name}" for workflow "${slug}".`,
       );
     }
   }
 
+  private async lockOpenApprovalCards(
+    projectId: string,
+    slug: string,
+    reason: string,
+    options?: {
+      readonly exceptPhase?: ApprovalPhase;
+      readonly previousTask?: WorkflowState;
+    },
+  ): Promise<void> {
+    let matchedInMemory = false;
+    for (const existing of [...this.approvalSessions.values()]) {
+      if (existing.projectId !== projectId || existing.slug !== slug) {
+        continue;
+      }
+      if (options?.exceptPhase && existing.phase === options.exceptPhase) {
+        continue;
+      }
+      matchedInMemory = true;
+      if (!existing.controller.isLocked()) {
+        try {
+          await existing.controller.markSuperseded(reason);
+        } catch (err) {
+          this.logger.warn('Failed to auto-lock dangling approval card in-place', {
+            projectId,
+            slug,
+            sessionId: existing.id,
+            error: errorMessage(err),
+          });
+        }
+      }
+      this.approvalSessions.delete(existing.id);
+      const gk = this.gateKey(projectId, slug, existing.gate);
+      if (this.activeSessionByGate.get(gk) === existing.id) {
+        this.activeSessionByGate.delete(gk);
+      }
+    }
+
+    const candidateTask = options?.previousTask ?? this.store.getWorkflowState(projectId, slug);
+    const hasPendingPersistedCard =
+      !matchedInMemory &&
+      Boolean(candidateTask?.approvalCardId?.trim()) &&
+      ((candidateTask?.stage === 'plan_review' &&
+        options?.exceptPhase !== 'plan' &&
+        candidateTask.approvalState.gate1?.status !== 'approved' &&
+        candidateTask.approvalState.gate1?.status !== 'changes_requested') ||
+        (candidateTask?.stage === 'outcome_review' &&
+          options?.exceptPhase !== 'acceptance' &&
+          candidateTask.approvalState.gate2?.status !== 'approved' &&
+          candidateTask.approvalState.gate2?.status !== 'changes_requested'));
+
+    if (hasPendingPersistedCard && candidateTask) {
+      try {
+        const rehydrated = await this.rehydrateApprovalSession(projectId, candidateTask);
+        await rehydrated.controller.markSuperseded(reason);
+        this.approvalSessions.delete(rehydrated.id);
+        const gk = this.gateKey(projectId, slug, rehydrated.gate);
+        if (this.activeSessionByGate.get(gk) === rehydrated.id) {
+          this.activeSessionByGate.delete(gk);
+        }
+      } catch (err) {
+        this.logger.warn('Failed to auto-lock pre-restart dangling approval card in-place', {
+          projectId,
+          slug,
+          cardId: candidateTask.approvalCardId,
+          error: errorMessage(err),
+        });
+      }
+    }
+  }
+
   private dropApprovalSessions(projectId: string, slug: string): void {
+    for (const [id, session] of [...this.approvalSessions.entries()]) {
+      if (session.projectId === projectId && session.slug === slug) {
+        this.approvalSessions.delete(id);
+      }
+    }
     this.activeSessionByGate.delete(this.gateKey(projectId, slug, 'gate_1'));
     this.activeSessionByGate.delete(this.gateKey(projectId, slug, 'gate_2'));
   }
@@ -2709,7 +2975,7 @@ export class GateWorkflowEngine {
         );
       }
     } else {
-      this.assertRequesterOrMaintainer(project, task, operatorId);
+      this.assertAuthorizedProjectMember(project, operatorId, task.slug);
     }
     if (TERMINAL_STAGES.has(task.stage)) {
       throw new WorkflowError(
@@ -2734,6 +3000,9 @@ export class GateWorkflowEngine {
     }
     await this.worktreeManager.teardownWorktree({ project, slug, deleteBranch: true });
     await this.orchestrator.detachWorkflowFromThread(projectId, task.threadId, slug);
+    await this.lockOpenApprovalCards(projectId, slug, 'Closed — workflow abandoned', {
+      previousTask: task,
+    });
     this.dropApprovalSessions(projectId, slug);
     this.store.updateWorkflowState(projectId, slug, (current) => ({
       ...current,
@@ -2796,11 +3065,7 @@ export class GateWorkflowEngine {
     const project = this.store.readProjectConfig(projectId);
     const task = this.store.readWorkflowState(projectId, slug);
     const cleanGuidance = guidanceText?.trim();
-    if (cleanGuidance) {
-      this.assertRequesterOrMaintainer(project, task, operatorId);
-    } else if (!isVerifiedMaintainer(project, operatorId)) {
-      throw new WorkflowError('UNAUTHORIZED_MAINTAINER', `Only Maintainers may retry "${slug}".`);
-    }
+    this.assertAuthorizedProjectMember(project, operatorId, task.slug);
     if (task.stage !== 'blocked') {
       throw new WorkflowError(
         'INVALID_STAGE',
@@ -2905,8 +3170,11 @@ export class GateWorkflowEngine {
     options?: { deferOutboundSync?: boolean },
   ): Promise<PairedRevertResult> {
     const project = this.store.readProjectConfig(request.projectId);
-    if (!isVerifiedMaintainer(project, request.operatorId)) {
-      return { ok: false, reason: `Operator "${request.operatorId}" is not a verified Maintainer.` };
+    if (!this.isProjectMemberOrMaintainer(project.name, request.operatorId)) {
+      return {
+        ok: false,
+        reason: `Permission denied: Operator "${request.operatorId}" is not a member of "${project.name}".`,
+      };
     }
     const task = this.store.getWorkflowState(request.projectId, request.taskSlug);
     if (!task) {
@@ -3099,6 +3367,11 @@ export class GateWorkflowEngine {
       ...(task.progressCardId?.trim() ? { initialCardId: task.progressCardId.trim() } : {}),
       ...(persistedMessageId ? { initialMessageId: persistedMessageId } : {}),
       getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
+      getProjectMembers: () => {
+        const cfg = this.store.readProjectConfig(projectId);
+        return [...cfg.maintainers, ...cfg.members];
+      },
+      isAuthorizedMember: (openId) => this.isProjectMemberOrMaintainer(projectId, openId),
       onAbandonAndClose: ({ operatorId }) => {
         this.deferTaskJob(projectId, slug, 'abandon', () =>
           this.abandonTaskInternal(projectId, slug, operatorId, {
