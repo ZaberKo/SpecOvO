@@ -1352,7 +1352,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       // Zero-code spec-only Workflow Card accurately renders spec-only stepper and emits ZERO hardcoded English text spam
       const mergedProgressCardJson = JSON.stringify(sb.feishu.cards.get(merged.progressCardId!));
       expect(mergedProgressCardJson).toContain(
-        "<font color='grey'>– Coding & Verification (spec-only)</font>",
+        "<font color='grey'>– Apply & Verify (spec-only)</font>",
       );
       expect(
         sb.feishu.threadReplies.some((r) =>
@@ -1702,7 +1702,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(merged.stage).toBe('merged');
 
       const mergedCardJson = JSON.stringify(sb.feishu.cards.get(merged.progressCardId!));
-      expect(mergedCardJson).toContain('Coding (4/4 tasks)');
+      expect(mergedCardJson).toContain('Apply (4/4 tasks)');
       expect(mergedCardJson).toContain('Tasks (4 / 4)');
       expect(mergedCardJson).not.toContain('spec-only');
       expect(

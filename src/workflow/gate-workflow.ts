@@ -418,7 +418,7 @@ export class GateWorkflowEngine {
     await this.replyToThread(
       question.projectId,
       question.changeSlug,
-      `### Clarification Needed During Coding (\`${question.changeSlug}\`)\n${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Subagent\` session.`,
+      `### Clarification Needed During Apply (\`${question.changeSlug}\`)\n${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Subagent\` session.`,
     );
   }
 

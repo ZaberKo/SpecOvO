@@ -515,7 +515,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(controller.isHeartbeatRunning()).toBe(true);
 
       // Verify headerless pure-white vertical Linear Workflow Card: omitted header, topbar with
-      // Workflow + Coding pills, compact metadata subtitle, vertical 5-step stepper container,
+      // Workflow + Apply pills, compact metadata subtitle, vertical 5-step stepper container,
       // collapsed `tasks.md` checklist (`Tasks (1 / 3)`), and bordered tiny buttons
       const initialCard = mock.createdCards.get(cardId)!;
       expect(initialCard.header).toBeUndefined();
@@ -529,14 +529,17 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         "<text_tag color='indigo'>Workflow</text_tag>",
       );
       expect(JSON.stringify(initialCard.body.elements[0])).toContain(
-        "<text_tag color='blue'>Coding</text_tag>",
+        "<text_tag color='blue'>Apply</text_tag>",
       );
       expect(JSON.stringify(initialCard)).toContain("target `dev`");
       expect(JSON.stringify(initialCard)).toContain("coder `claude/sonnet-4-6`");
       expect(JSON.stringify(initialCard)).toContain("rework r2/3");
-      expect(JSON.stringify(initialCard)).toContain("Coding (1/3 tasks)");
+      expect(JSON.stringify(initialCard)).toContain("Apply (1/3 tasks)");
       expect(JSON.stringify(initialCard)).toContain("Grill");
-      expect(JSON.stringify(initialCard)).toContain("Acceptance & Merge");
+      expect(JSON.stringify(initialCard)).toContain("Plan");
+      expect(JSON.stringify(initialCard)).toContain("Verify");
+      expect(JSON.stringify(initialCard)).toContain("Sync");
+      expect(JSON.stringify(initialCard)).not.toContain("Acceptance & Merge");
       const actionsRow = initialCard.body.elements.find(
         (el) => el.element_id === "progress_actions",
       );
@@ -765,7 +768,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       }
       const mergedSerialized = JSON.stringify(mergedCard);
       expect(mergedSerialized).toContain("merged `dev` @ `a1b2c3d`");
-      expect(mergedSerialized).toContain("Coding (2/2 tasks)");
+      expect(mergedSerialized).toContain("Apply (2/2 tasks)");
+      expect(mergedSerialized).toContain("<font color='green'>✓</font> **Sync** —");
       expect(mergedSerialized).toContain("Tasks (2 / 2)");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/spec_export");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/gate2_report");
@@ -776,7 +780,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       // Still strictly 2 thread replies (initial card + blocked alert) — zero hardcoded English merged reply spam!
       expect(mock.threadReplies).toHaveLength(2);
 
-      // Verify zero-code spec-only Merged card accurately marks Coding & Verification as spec-only
+      // Verify zero-code spec-only Merged card accurately marks Apply & Verify as spec-only
       const zeroCodeMerged = buildThreadProgressCard({
         projectId: "order-svc",
         taskSlug: "baseline-spec-sync",
@@ -789,14 +793,15 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         specDocUrl: "https://feishu.cn/docx/spec_baseline",
       });
       const zeroCodeJson = JSON.stringify(zeroCodeMerged);
-      expect(zeroCodeJson).toContain("<font color='grey'>– Coding & Verification (spec-only)</font>");
+      expect(zeroCodeJson).toContain("<font color='grey'>– Apply & Verify (spec-only)</font>");
       expect(zeroCodeJson).toContain("<font color='green'>✓</font> <font color='grey'>Grill</font>");
-      expect(zeroCodeJson).toContain("<font color='green'>✓</font> <font color='grey'>Plan Review</font>");
-      expect(zeroCodeJson).toContain("<font color='green'>✓</font> **Merged**");
+      expect(zeroCodeJson).toContain("<font color='green'>✓</font> <font color='grey'>Plan</font>");
+      expect(zeroCodeJson).toContain("<font color='green'>✓</font> **Sync**");
+      expect(zeroCodeJson).toContain("<text_tag color='green'>Merged</text_tag>");
       expect(zeroCodeJson).not.toContain("tasks_check_panel");
       expect(zeroCodeJson).not.toContain('"tag":"button"');
 
-      // Verify Grill stage renders "Grill" pill and never "Spec Intake"
+      // Verify Grill, Acceptance (Verify active, Sync pending), and Sync stages align with the 5 canonical verbs
       const grillCard = buildThreadProgressCard({
         projectId: "order-svc",
         taskSlug: "add-export",
@@ -805,6 +810,28 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       });
       expect(JSON.stringify(grillCard)).toContain("<text_tag color='blue'>Grill</text_tag>");
       expect(JSON.stringify(grillCard)).not.toContain("Spec Intake");
+
+      const acceptanceCard = buildThreadProgressCard({
+        projectId: "order-svc",
+        taskSlug: "add-export",
+        requesterId: "ou_req",
+        stage: "outcome_review",
+      });
+      const acceptanceJson = JSON.stringify(acceptanceCard);
+      expect(acceptanceJson).toContain("<text_tag color='orange'>Acceptance</text_tag>");
+      expect(acceptanceJson).toContain("<font color='blue'>●</font> **Verify** —");
+      expect(acceptanceJson).toContain("<font color='grey'>○ Sync</font>");
+
+      const syncCard = buildThreadProgressCard({
+        projectId: "order-svc",
+        taskSlug: "add-export",
+        requesterId: "ou_req",
+        stage: "merging",
+      });
+      const syncJson = JSON.stringify(syncCard);
+      expect(syncJson).toContain("<text_tag color='turquoise'>Sync</text_tag>");
+      expect(syncJson).toContain("<font color='green'>✓</font> <font color='grey'>Verify</font>");
+      expect(syncJson).toContain("<font color='blue'>●</font> **Sync** —");
 
       controller.dispose();
     });

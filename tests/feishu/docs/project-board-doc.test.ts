@@ -217,7 +217,13 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
     expect(serialized).toContain("Active Workflows (2)");
     expect(serialized).toContain("Recent History (1)");
     expect(serialized).toContain("[Grill]");
+    expect(serialized).toContain("[Apply]");
+    expect(serialized).toContain("[Plan Review");
+    expect(serialized).toContain("[Merged]");
     expect(serialized).not.toContain("Spec Intake");
+    expect(serialized).not.toContain("[Coding]");
+    expect(serialized).not.toContain("[Verifying]");
+    expect(serialized).not.toContain("[Merging]");
     expect(serialized).toContain("https://feishu.cn/docx/doxcn_oauth_plan");
     expect(serialized).toContain("https://feishu.cn/docx/doxcn_csv_gate2");
     expect(serialized).toContain("specovo/oauth-login (base: main)");

@@ -1273,16 +1273,28 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(JSON.stringify(page2Res.card?.data)).toContain("Page **2** / 2");
     expect(JSON.stringify(page2Res.card?.data)).toContain("active-task-1");
 
-    // Verify `intake` stage renders "Grill" badge (never "Spec Intake") on the Project Board Card
-    const grillDash = buildProjectDashboardCard({
+    // Verify 5-verb stage badges on the Project Board Card (Grill, Apply, Verify, Sync — never Spec Intake/Coding/Verifying/Merging)
+    const fiveVerbDash = buildProjectDashboardCard({
       project: store.readProjectConfig("demo-app"),
-      tasks: [makeTask({ slug: "grill-req", stage: "intake" })],
+      tasks: [
+        makeTask({ slug: "grill-req", stage: "intake" }),
+        makeTask({ slug: "apply-code", stage: "coding" }),
+        makeTask({ slug: "verify-run", stage: "verifying" }),
+        makeTask({ slug: "sync-merge", stage: "merging" }),
+      ],
       tab: "active",
       page: 1,
       webOrigin: "https://feishu.cn",
     });
-    expect(JSON.stringify(grillDash)).toContain("<text_tag color='blue'>Grill</text_tag>");
-    expect(JSON.stringify(grillDash)).not.toContain("Spec Intake");
+    const fiveVerbDashJson = JSON.stringify(fiveVerbDash);
+    expect(fiveVerbDashJson).toContain("<text_tag color='blue'>Grill</text_tag>");
+    expect(fiveVerbDashJson).toContain("<text_tag color='blue'>Apply</text_tag>");
+    expect(fiveVerbDashJson).toContain("<text_tag color='indigo'>Verify</text_tag>");
+    expect(fiveVerbDashJson).toContain("<text_tag color='turquoise'>Sync</text_tag>");
+    expect(fiveVerbDashJson).not.toContain("Spec Intake");
+    expect(fiveVerbDashJson).not.toContain(">Coding<");
+    expect(fiveVerbDashJson).not.toContain(">Verifying<");
+    expect(fiveVerbDashJson).not.toContain(">Merging<");
 
     // 4. `[ Project Config ]` shortcut triggers callback
     const openCfgRes = await dashboard.handleCardAction({

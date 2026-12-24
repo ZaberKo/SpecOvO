@@ -101,19 +101,19 @@ const APPROVAL_STAGES: ReadonlySet<WorkflowStage> = new Set([
 function stageDisplayName(stage: WorkflowStage): string {
   switch (stage) {
     case "initializing":
-      return "Initializing";
+      return "Init";
     case "intake":
       return "Grill";
     case "plan_review":
       return "Plan Review";
     case "coding":
-      return "Coding";
+      return "Apply";
     case "verifying":
-      return "Verifying";
+      return "Verify";
     case "outcome_review":
       return "Acceptance";
     case "merging":
-      return "Merging";
+      return "Sync";
     case "merged":
       return "Merged";
     case "abandoned":

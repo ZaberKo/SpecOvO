@@ -84,13 +84,13 @@ function stageBadge(stage: WorkflowStage): { label: string; color: CardKitV2TagC
     case "plan_review":
       return { label: "Plan Review", color: "yellow" };
     case "coding":
-      return { label: "Coding", color: "blue" };
+      return { label: "Apply", color: "blue" };
     case "verifying":
-      return { label: "Verifying", color: "indigo" };
+      return { label: "Verify", color: "indigo" };
     case "outcome_review":
       return { label: "Acceptance", color: "orange" };
     case "merging":
-      return { label: "Merging", color: "turquoise" };
+      return { label: "Sync", color: "turquoise" };
     case "merged":
       return { label: "Merged", color: "green" };
     case "abandoned":

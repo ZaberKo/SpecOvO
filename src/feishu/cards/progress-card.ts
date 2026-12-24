@@ -122,7 +122,7 @@ function stagePresentation(stage: ChangeLifecycleStage): {
     case "initializing":
       return {
         badge: "Initializing Baseline Spec",
-        pillLabel: "Initializing",
+        pillLabel: "Init",
         pillColor: "blue",
         defaultStatus: "Preparing project specification workspace",
       };
@@ -142,29 +142,29 @@ function stagePresentation(stage: ChangeLifecycleStage): {
       };
     case "coding":
       return {
-        badge: "Coding in Progress",
-        pillLabel: "Coding",
+        badge: "Apply",
+        pillLabel: "Apply",
         pillColor: "blue",
         defaultStatus: "Running Coder inside sandboxed workflow worktree",
       };
     case "verifying":
       return {
-        badge: "Independent Verification",
-        pillLabel: "Verifying",
+        badge: "Verify",
+        pillLabel: "Verify",
         pillColor: "indigo",
         defaultStatus: "Running fresh-session Reviewer verification",
       };
     case "outcome_review":
       return {
-        badge: "Outcome Acceptance",
+        badge: "Acceptance",
         pillLabel: "Acceptance",
         pillColor: "orange",
         defaultStatus: "Acceptance Card posted in-thread — awaiting Maintainer sign-off",
       };
     case "merging":
       return {
-        badge: "Merging",
-        pillLabel: "Merging",
+        badge: "Sync",
+        pillLabel: "Sync",
         pillColor: "turquoise",
         defaultStatus: "Syncing specification and merging into target branch",
       };
@@ -222,15 +222,15 @@ function buildVerticalStepperMarkdown(
 ): string {
   const checklist = state.checklist ?? [];
   const doneCount = checklist.filter((item) => item.completed).length;
-  const codingStepLabel =
-    checklist.length > 0 ? `Coding (${doneCount}/${checklist.length} tasks)` : "Coding";
+  const applyStepLabel =
+    checklist.length > 0 ? `Apply (${doneCount}/${checklist.length} tasks)` : "Apply";
 
   const stepLabels = [
     "Grill",
-    "Plan Review",
-    codingStepLabel,
-    "Verifying",
-    "Acceptance & Merge",
+    "Plan",
+    applyStepLabel,
+    "Verify",
+    "Sync",
   ] as const;
 
   if (state.stage === "abandoned") {
@@ -242,8 +242,8 @@ function buildVerticalStepperMarkdown(
       return [
         `<font color='green'>✓</font> <font color='grey'>${stepLabels[0]}</font>`,
         `<font color='green'>✓</font> <font color='grey'>${stepLabels[1]}</font>`,
-        `<font color='grey'>– Coding & Verification (spec-only)</font>`,
-        `<font color='green'>✓</font> **Merged** — ${statusText}`,
+        `<font color='grey'>– Apply & Verify (spec-only)</font>`,
+        `<font color='green'>✓</font> **Sync** — ${statusText}`,
       ].join("\n");
     }
     return [
@@ -251,7 +251,7 @@ function buildVerticalStepperMarkdown(
       `<font color='green'>✓</font> <font color='grey'>${stepLabels[1]}</font>`,
       `<font color='green'>✓</font> <font color='grey'>${stepLabels[2]}</font>`,
       `<font color='green'>✓</font> <font color='grey'>${stepLabels[3]}</font>`,
-      `<font color='green'>✓</font> **Merged** — ${statusText}`,
+      `<font color='green'>✓</font> **Sync** — ${statusText}`,
     ].join("\n");
   }
 
@@ -293,9 +293,9 @@ function buildVerticalStepperMarkdown(
       activeIdx = 2;
       break;
     case "verifying":
+    case "outcome_review":
       activeIdx = 3;
       break;
-    case "outcome_review":
     case "merging":
       activeIdx = 4;
       break;
@@ -321,8 +321,8 @@ function buildVerticalStepperMarkdown(
  * - Top bar (`column_set`): inline `Workflow` `<text_tag>` badge + bold title/slug on the left,
  *   right-aligned `notation` elapsed timer (`1m 24s`, when running) + stage `<text_tag>` pill
  * - Compact `notation` metadata subtitle (`target \`dev\``, requester, coder summary, rework round, doc links)
- * - Vertical Linear 5-step progression container (`Grill`, `Plan Review`, `Coding`, `Verifying`,
- *   `Acceptance & Merge`) designed for narrow ~380-420px Feishu sub-thread sidebars
+ * - Vertical Linear 5-step progression container (`Grill`, `Plan`, `Apply`, `Verify`, `Sync`)
+ *   designed for narrow ~380-420px Feishu sub-thread sidebars
  * - Red-bordered error container when `blocked`, collapsible `Tasks (done / total)` panel (`expanded: false`)
  *   when `checklist` exists, 2-step inline `[ Abandon ]` -> `[ Confirm Abandon ]` / `[ Cancel ]` confirmation box,
  *   and compact bordered `tiny` buttons; clean `Merged` archive exposes zero buttons.
