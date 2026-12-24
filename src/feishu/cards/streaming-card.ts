@@ -476,7 +476,7 @@ export function formatToolBlock(params: {
   if (toolName === "edit") {
     const displayPath = formatToolDisplayPath(args.path, pathRoots);
     const title = `${statusIcon} edit  ${clipSingleLine(displayPath, 74)}${durSuffix}`;
-    const parts: string[] = [`\`${displayPath}\``];
+    const parts: string[] = displayPath.length > 74 ? [`\`${displayPath}\``] : [];
     const diffText = formatEditDiff(args, pathRoots);
     if (diffText) {
       parts.push(buildCodeFence("diff", diffText, 2400));
@@ -491,13 +491,13 @@ export function formatToolBlock(params: {
         }
       }
     }
-    return { title, detailMarkdown: parts.join("\n\n") };
+    return { title, detailMarkdown: parts.join("\n\n") || `\`${displayPath}\`` };
   }
 
   if (toolName === "write") {
     const displayPath = formatToolDisplayPath(args.path, pathRoots);
     const title = `${statusIcon} write  ${clipSingleLine(displayPath, 73)}${durSuffix}`;
-    const parts: string[] = [`\`${displayPath}\``];
+    const parts: string[] = displayPath.length > 73 ? [`\`${displayPath}\``] : [];
     if (typeof args.content === "string") {
       const normalizedContent = normalizeDisplayPaths(args.content, pathRoots);
       parts.push(
@@ -518,7 +518,7 @@ export function formatToolBlock(params: {
         }
       }
     }
-    return { title, detailMarkdown: parts.join("\n\n") };
+    return { title, detailMarkdown: parts.join("\n\n") || `\`${displayPath}\`` };
   }
 
   if (toolName === "spawn_subagent") {
@@ -594,6 +594,7 @@ function buildTraceCollapsiblePanel(params: {
   readonly panelElementId: string;
   readonly title: string;
   readonly expanded: boolean;
+  readonly borderColor?: string;
   readonly elements: CardKitV2NonFormElement[];
 }): CardKitV2CollapsiblePanel {
   return {
@@ -603,7 +604,7 @@ function buildTraceCollapsiblePanel(params: {
     padding: "8px 12px",
     vertical_spacing: "small",
     border: {
-      color: "grey",
+      color: params.borderColor ?? "grey",
       corner_radius: "6px",
     },
     header: {
@@ -677,6 +678,7 @@ function renderTurnBlock(
       panelElementId: `p_${bodyId}`,
       title: block.title,
       expanded: block.status === "error",
+      borderColor: block.status === "error" ? "red" : "grey",
       elements: [
         {
           tag: "markdown",

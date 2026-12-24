@@ -272,9 +272,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(completedThinking.expanded).toBe(false);
       expect(completedThinking.header.title.content).toBe("Completed 1 step");
       expect(completedThinking.header.icon?.token).toBe("down-small-ccm_outlined");
-      expect(completedThinking.border?.color).toBe("grey-300");
+      expect(completedThinking.border?.color).toBe("grey");
 
-      // 2. Authentic TextFold renders folded Markdown inline (zero "More details" box) with bottom zoom bar!
+      // 2. Conversational StreamingReplyCard renders full prose cleanly on the pure white canvas (no bottom zoom bar)
       const visibleReply = finalCard.body.elements.find(
         (el) => el.tag === "markdown" && el.element_id === "reply_content",
       );
@@ -283,17 +283,14 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         expect(visibleReply.content).toContain(
           "We should stream UTF-8 CSV rows directly with ISO-8601 header timestamps.",
         );
-        expect(visibleReply.content).not.toContain("offset scans");
+        expect(visibleReply.content).toContain("offset scans");
       }
 
-      // 3. No old "More details" collapsible panel; Linear bottom zoom bar exposes Gist / Points / Brief / Full
+      // 3. No old "More details" collapsible panel and no TextFold zoom bar on conversational chat replies
       const finalJson = JSON.stringify(finalCard);
       expect(finalJson).not.toContain("More details");
-      expect(finalJson).toContain("tf_zoom_bar");
-      expect(finalJson).toContain("Gist");
-      expect(finalJson).toContain("Points");
-      expect(finalJson).toContain("Brief");
-      expect(finalJson).toContain("Full");
+      expect(finalJson).not.toContain("tf_zoom_bar");
+      expect(finalCard.header).toBeUndefined();
     });
 
     it("omits thinking panel completely when zero tools ran and keeps normal multi-sentence replies unfolded", async () => {
@@ -384,7 +381,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const actionsRow = initialCard.body.elements.find(
         (el) => el.element_id === "progress_actions",
       );
-      expect(JSON.stringify(actionsRow)).toContain("Review Doc ↗");
+      expect(JSON.stringify(actionsRow)).toContain("Review Doc");
       expect(JSON.stringify(actionsRow)).toContain('"type":"default"');
       expect(JSON.stringify(actionsRow)).not.toContain('"type":"danger_text"');
       expect(JSON.stringify(actionsRow)).not.toContain('"type":"text"');

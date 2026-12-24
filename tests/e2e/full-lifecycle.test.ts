@@ -685,13 +685,16 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       expect(planState.planDocToken).toBeTruthy();
       expect('specWorktreePath' in planState).toBe(false);
 
-      // 6. Test TextFold zoom on the completed StreamingReplyCard via gateway `card.action.trigger`!
-      const foldableReplyMsg = [...hub.threadReplies]
+      // 6. Verify completed StreamingReplyCard renders full prose cleanly (without tf_zoom_bar)
+      //    while the in-thread Plan Approval Card retains its TextFold `[ Points | Brief | Full ]` zoom bar!
+      const replyCardMsg = [...hub.threadReplies]
         .reverse()
-        .find((r) => r.cardId && JSON.stringify(hub.cards.get(r.cardId)).includes('tf_zoom_bar'))!;
-      expect(foldableReplyMsg).toBeDefined();
+        .find((r) => r.cardId && JSON.stringify(hub.cards.get(r.cardId)).includes('downstream CSV parsers'))!;
+      expect(replyCardMsg).toBeDefined();
+      const replyCardJson = JSON.stringify(hub.cards.get(replyCardMsg.cardId!));
+      expect(replyCardJson).not.toContain('tf_zoom_bar');
 
-      const streamZoomRes = (await dispatcher.invoke(
+      const legacyStreamZoomRes = (await dispatcher.invoke(
         {
           schema: '2.0',
           header: { event_id: 'evt_e2e_stream_zoom', event_type: 'card.action.trigger' },
@@ -699,7 +702,7 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
             operator: { open_id: 'ou_dev_member' },
             context: {
               open_chat_id: 'oc_export_group',
-              open_message_id: foldableReplyMsg.messageId,
+              open_message_id: replyCardMsg.messageId,
             },
             action: {
               value: {
@@ -711,7 +714,25 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
         },
         { needCheck: false },
       )) as FeishuCardActionResponse;
-      expect(JSON.stringify(streamZoomRes.card?.data)).toContain('downstream CSV parsers');
+      expect(legacyStreamZoomRes.toast?.type).toBe('info');
+
+      // Verify MaintainerApprovalCard still exposes and handles `[ Points | Brief | Full ]` zoom!
+      const planSessionIdForZoom = runtimeRef.gate
+        .getActiveApprovalSession('export-svc', 'add-csv-export', 'plan')!
+        .getThreadCard()!.messageId!;
+      const approvalZoomRes = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_appr_zoom', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_dev_member', name: 'Devon Member' },
+            context: { open_chat_id: 'oc_export_group', open_message_id: planSessionIdForZoom },
+            action: { value: { action: APPROVAL_CARD_ACTIONS.SET_ZOOM, zoomLevel: 'full' } },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(JSON.stringify(approvalZoomRes.card?.data)).toContain('appr_zoom_bar');
 
       // 7. Member clicks `[ Approve ]` -> rejected; Group Owner (`ou_group_owner`) ticks `🟡` & clicks `[ Approve ]`
       //    -> wakes Orchestrator -> implements + captures screenshot -> posts Acceptance Approval Card!

@@ -1229,7 +1229,8 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     expect(namedEnv.repliesSent.at(-1)?.content).not.toContain("@Bot");
     expect(namedEnv.repliesSent.at(-1)?.content).not.toContain("bind my-app");
 
-    // Verify STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL callback updates a foldable StreamingReplyCard in-place via gateway!
+    // Verify StreamingReplyCard renders full prose without a zoom bar, and legacy `stream.fold`
+    // callbacks return an informative toast gracefully via gateway.
     const longFoldableMarkdown = [
       "### Architecture Overview",
       "SpecOvO moves specification files natively into the target repository to eliminate dual-repo plumbing. Previously, separate Spec repositories required complex synchronization scripts, fragile mount ceilings, and dual-branch coordination that slowed down everyday development.",
@@ -1242,7 +1243,9 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     ].join("\n");
     const streamSession = new StreamingReplyCardSession(namedEnv.client);
     await streamSession.start({ replyToMessageId: "om_named_bot_1" });
-    await streamSession.complete(longFoldableMarkdown);
+    const completedReplyCard = await streamSession.complete(longFoldableMarkdown);
+    expect(JSON.stringify(completedReplyCard)).toContain("Previously, separate Spec repositories");
+    expect(JSON.stringify(completedReplyCard)).not.toContain("tf_zoom_bar");
 
     const zoomRes = (await namedConn.eventDispatcher.invoke(
       {
@@ -1260,8 +1263,9 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
         },
       },
       { needCheck: false },
-    )) as { card?: { data?: { body?: { elements?: Array<{ content?: string }> } } } };
-    expect(zoomRes?.card?.data?.body?.elements?.[0]?.content).toContain("Previously, separate Spec repositories");
+    )) as { toast?: { type?: string; content?: string } };
+    expect(zoomRes?.toast?.type).toBe("info");
+    expect(zoomRes?.toast?.content).toContain("without zoom controls");
 
     namedGateway.stopAll();
 

@@ -165,13 +165,14 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(briefJson).toContain("Expose Points / Brief / Full zoom buttons");
     expect(briefJson).not.toContain("Workflow sessions SHALL evict");
     expect(briefJson).not.toContain("Approval Cards MUST support Points");
-    expect(JSON.stringify(briefCard.body.elements[0])).toContain("**Plan Review** · `in-thread-approvals` · R1");
+    expect(JSON.stringify(briefCard.body.elements[0])).toContain("**Plan Review** · R1");
     expect(JSON.stringify(briefCard.body.elements[0])).toContain('"content":"Decision Required"');
-    expect(JSON.stringify(briefCard.body.elements[0])).toContain('"content":"Review Doc ↗"');
+    expect(JSON.stringify(briefCard.body.elements[0])).toContain('"content":"Review Doc"');
     expect(JSON.stringify(briefCard.body.elements[0])).toContain('"type":"default"');
-    // Zero traffic-light emoji spam and Review Doc ↗ appears strictly ONCE (in top bar)
+    expect(briefJson).toContain("`in-thread-approvals`");
+    // Zero traffic-light emoji spam and Review Doc appears strictly ONCE (in top bar)
     expect(briefJson).not.toMatch(/[🔴🟡🟢]/u);
-    expect(briefJson.split("Review Doc ↗")).toHaveLength(2);
+    expect(briefJson.split('"content":"Review Doc"')).toHaveLength(2);
 
     // 1. Maintainer ticks the yellow `checker`
     await controller.handleCardAction({

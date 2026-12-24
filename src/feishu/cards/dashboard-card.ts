@@ -263,7 +263,7 @@ export function buildProjectDashboardCard(
           type: "default",
           size: "tiny",
           icon: buildStandardIcon("share_outlined"),
-          text: { tag: "plain_text", content: "Board ↗" },
+          text: { tag: "plain_text", content: "Board" },
           behaviors: [{ type: "open_url", default_url: resolvedBoardDocUrl }],
         },
       ],
@@ -487,11 +487,11 @@ export function buildProjectDashboardCard(
       ].filter((tag): tag is string => Boolean(tag));
       const overrideSuffix =
         overrideTags.length > 0
-          ? ` · Override: \`${escapeCardMarkdownText(overrideTags.join(", "))}\``
+          ? `\nOverride: \`${escapeCardMarkdownText(overrideTags.join(", "))}\``
           : "";
 
       const headline = distinctTitle
-        ? `**${distinctTitle}** \`${slugText}\``
+        ? `**${distinctTitle}**`
         : `**\`${slugText}\`**`;
       const metaLine = `${resolveBranchSummary(task)} · ${requester} · ${updated}${overrideSuffix}`;
 
@@ -650,7 +650,8 @@ export function buildProjectDashboardCard(
             element_id: `itm_${idx}_doc`,
             type: "default",
             size: "tiny",
-            text: { tag: "plain_text", content: "Review Doc ↗" },
+            icon: buildStandardIcon("share_outlined"),
+            text: { tag: "plain_text", content: "Review Doc" },
             behaviors: [{ type: "open_url", default_url: docUrl }],
           });
         }

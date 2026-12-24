@@ -1079,7 +1079,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       tag: "button",
       type: "default",
       size: "tiny",
-      text: { tag: "plain_text", content: "Board ↗" },
+      text: { tag: "plain_text", content: "Board" },
       icon: { tag: "standard_icon", token: "share_outlined" },
     });
     expect(findElementById(page1Card.body.elements, "btn_proj_cfg")).toMatchObject({
@@ -1106,7 +1106,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(page1Json).toContain("Page **1** / 2");
     expect(page1Json).toContain("https://feishu.cn/docx/doxcn_oauth");
     expect(page1Json).toContain("Coder=pi/openai-codex/gpt-5");
-    expect(page1Json).toContain("Board ↗");
+    expect(page1Json).toContain('"content":"Board"');
     expect(page1Json).not.toContain("Send Approval Card");
     expect(
       page1Card.body.elements.filter((el) => el.tag === "interactive_container"),

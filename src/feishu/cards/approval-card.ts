@@ -351,7 +351,7 @@ export function buildMaintainerApprovalCard(
         {
           tag: "markdown",
           element_id: "appr_title",
-          content: `**${topMeta.phaseTitle}** · \`${escapeCardMarkdownText(params.taskSlug)}\` · R${params.revisionRound}`,
+          content: `**${topMeta.phaseTitle}** · R${params.revisionRound}`,
         },
       ],
     },
@@ -383,7 +383,7 @@ export function buildMaintainerApprovalCard(
           type: "default",
           size: "tiny",
           icon: buildStandardIcon("share_outlined"),
-          text: { tag: "plain_text", content: "Review Doc ↗" },
+          text: { tag: "plain_text", content: "Review Doc" },
           behaviors: [{ type: "open_url", default_url: safeDocUrl }],
         },
       ],
@@ -427,13 +427,16 @@ export function buildMaintainerApprovalCard(
     );
   }
 
+  const safeSlug = escapeCardMarkdownText(params.taskSlug);
+  const leadHeading = distinctSubmissionTitle
+    ? `**${distinctSubmissionTitle}** \`${safeSlug}\``
+    : `**\`${safeSlug}\`**`;
+
   const leadElements: CardKitV2NonFormElement[] = [
     {
       tag: "markdown",
       element_id: "approval_lead",
-      content: distinctSubmissionTitle
-        ? `**${distinctSubmissionTitle}**\n${escapeCardMarkdownText(leadText)}`
-        : escapeCardMarkdownText(leadText),
+      content: `${leadHeading}\n${escapeCardMarkdownText(leadText)}`,
     },
   ];
   if (leadMetaParts.length > 0) {
@@ -975,7 +978,7 @@ export function buildMaintainerApprovalCard(
                   placeholder: {
                     tag: "plain_text",
                     content:
-                      "Describe requested changes (optional if you commented in the Cloud Doc)...",
+                      "Request changes (optional if commented in Doc)...",
                   },
                 },
               ],

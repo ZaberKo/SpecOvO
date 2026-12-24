@@ -1001,7 +1001,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       {
         tag: "markdown",
         element_id: "hdr_idle",
-        content: "**Idle Reclamation Timeouts (minutes; 0 disables)**",
+        content: "**Idle Timeouts**",
       },
       {
         tag: "column_set",
@@ -1101,8 +1101,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     columns: [
       {
         tag: "column",
-        width: "weighted",
-        weight: 1,
+        width: "auto",
         vertical_align: "center",
         elements: [
           {
@@ -1110,14 +1109,16 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
             element_id: "cfg_title",
             content: isGlobal
               ? "**Global Config**"
-              : `**Project Config** · \`${escapeCardMarkdownText(projectLabel)}\``,
+              : `**${escapeCardMarkdownText(projectLabel)}**`,
           },
         ],
       },
       {
         tag: "column",
-        width: "auto",
+        width: "weighted",
+        weight: 1,
         vertical_align: "center",
+        horizontal_align: "left",
         elements: [
           buildTextTag(
             isGlobal ? "Global Defaults" : "Project Overrides",

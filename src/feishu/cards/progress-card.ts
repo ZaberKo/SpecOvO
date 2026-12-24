@@ -225,6 +225,25 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
         },
       ],
     },
+    ...(showElapsed && state.elapsedSeconds !== undefined
+      ? [
+          {
+            tag: "column" as const,
+            width: "auto" as const,
+            vertical_align: "center" as const,
+            horizontal_align: "right" as const,
+            elements: [
+              {
+                tag: "markdown" as const,
+                element_id: "prog_elapsed",
+                text_size: "notation" as const,
+                text_align: "right" as const,
+                content: formatElapsedDuration(state.elapsedSeconds),
+              },
+            ],
+          },
+        ]
+      : []),
     {
       tag: "column",
       width: "auto",
@@ -235,9 +254,6 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
   ];
 
   const metaParts: string[] = [];
-  if (showElapsed && state.elapsedSeconds !== undefined) {
-    metaParts.push(formatElapsedDuration(state.elapsedSeconds));
-  }
   if (state.reworkRound && state.reworkRound.current > 0) {
     metaParts.push(
       state.reworkRound.max !== undefined
@@ -420,7 +436,7 @@ function buildStageButtons(
       type: "default",
       size: "tiny",
       icon: buildStandardIcon("share_outlined"),
-      text: { tag: "plain_text", content: "Review Doc ↗" },
+      text: { tag: "plain_text", content: "Review Doc" },
       behaviors: [{ type: "open_url", default_url: reviewUrl }],
     });
   }
