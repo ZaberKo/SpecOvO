@@ -10,7 +10,6 @@ import {
   resolveShortTaskRuntimeSocketDir,
 } from '../execution/bwrap-sandbox.js';
 import { buildSanitizedSandboxEnv } from '../execution/security.js';
-import type { ExecutionProjectConfig, ExecutionChangeState } from '../execution/types.js';
 import { emitCuratedSkills } from '../storage/curated-skills.js';
 import { DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES } from '../storage/schemas.js';
 import { DEFAULT_FEISHU_APP_SECRET_ENV_VAR } from '../storage/secrets.js';
@@ -30,6 +29,12 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Default global named host `Herdr` session shared across all active SpecOvO projects and
+ * workflows (`herdr --session specovo`), attachable anytime via `herdr session attach specovo`.
+ */
+export const GLOBAL_SPECOVO_HERDR_SESSION = 'specovo';
+
 export const DEFAULT_HERDR_IDLE_TIMEOUT_MS = DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES * 60_000;
 
 export type HerdrAgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
@@ -48,12 +53,14 @@ export interface HerdrAgentSnapshot {
 
 export interface HerdrAgentSessionHandle {
   readonly sessionName: string;
+  readonly alias?: string;
   readonly slot: ExternalCliSlot;
   readonly harness: AllowedCodingHarness;
   readonly engine: AllowedCodingHarness;
   readonly cliSessionId: string;
   readonly freshBlankSession: boolean;
   readonly workspaceId: string;
+  readonly tabId?: string;
   readonly paneId: string;
   readonly cliArgs: readonly string[];
   readonly initialSnapshot: HerdrAgentSnapshot;
@@ -63,17 +70,25 @@ export interface TaskHerdrSessionControllerOptions {
   readonly specovoHome: string;
   readonly project: ProjectAgentConfig;
   readonly task: TaskAgentState;
+  /**
+   * Named host `Herdr` session (`herdr --session <sessionName>`).
+   * Defaults to `GLOBAL_SPECOVO_HERDR_SESSION` (`'specovo'`); override in unit tests for isolation.
+   */
+  readonly sessionName?: string;
+  /**
+   * Optional explicit `HERDR_SOCKET_PATH` override for specialized isolated socket tests.
+   * When omitted (the default), coordinates over the named host `Herdr` session (`--session`).
+   */
+  readonly socketPath?: string;
   /** Flattened single workflow Git worktree (`projects/<project>/worktrees/<slug>/`). */
   readonly worktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly skillsDirPath?: string;
   readonly runtimeDirPath?: string;
   readonly herdrBinary?: string;
+  /** @deprecated Retained for caller compatibility; global `specovo` session runs directly on host. */
   readonly bwrapSandbox?: BwrapSandbox;
-  /**
-   * Hosts `herdr server` inside a task-lifetime per-project outer `bwrap` (`--die-with-parent`)
-   * by default (`true`) so every spawned pane and coding harness inherits the lightweight project boundary.
-   */
+  /** @deprecated Retained for caller compatibility; global `specovo` session runs directly on host. */
   readonly useOuterBwrap?: boolean;
   /**
    * Idle daemon reclamation timeout in milliseconds (`0` disables).
@@ -89,7 +104,7 @@ export interface TaskHerdrSessionControllerOptions {
    * Defaults to `clamp(idleTimeoutMs / 2, 25, 30_000)`.
    */
   readonly idleCheckIntervalMs?: number;
-  /** Optional callback invoked whenever the idle monitor automatically stops the Herdr daemon. */
+  /** Optional callback invoked whenever the idle monitor automatically stops the Herdr session. */
   readonly onIdleReclaimed?: () => void;
   readonly env?: NodeJS.ProcessEnv;
   readonly startupTimeoutMs?: number;
@@ -130,6 +145,17 @@ export interface RunHerdrTurnResult {
 }
 
 const HERDR_AGENT_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+const HERDR_SESSION_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+
+const AMBIENT_HERDR_ENV_VARS = [
+  'HERDR_SOCKET_PATH',
+  'HC_SOCKET',
+  'HERDR_CONFIG_PATH',
+  'HERDR_PANE_ID',
+  'HERDR_TAB_ID',
+  'HERDR_WORKSPACE_ID',
+  'HERDR_SESSION',
+] as const;
 
 const SESSION_CONTINUATION_FLAG_PREFIXES = [
   '--continue',
@@ -304,6 +330,16 @@ export function resolveHerdrBinary(
   );
 }
 
+function assertValidHerdrSessionName(name: string): string {
+  if (!HERDR_SESSION_NAME_PATTERN.test(name)) {
+    throw new AgentRuntimeError(
+      'INVALID_IDENTIFIER',
+      `Invalid Herdr session name "${name}": must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`,
+    );
+  }
+  return name;
+}
+
 function assertValidHerdrAgentName(name: string): string {
   if (!HERDR_AGENT_NAME_PATTERN.test(name)) {
     throw new AgentRuntimeError(
@@ -312,6 +348,62 @@ function assertValidHerdrAgentName(name: string): string {
     );
   }
   return name;
+}
+
+function sanitizeShortToken(raw: string, maxLen: number, fallback: string): string {
+  const cleaned = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const base = cleaned.slice(0, maxLen) || fallback;
+  return base;
+}
+
+/**
+ * Generates a globally unique `<= 32`-character live Herdr agent name
+ * (`<shortProj>-<shortSlug>-<hash4>-c` / `-r<N>`) so parallel projects and workflows
+ * sharing `herdr --session specovo` never collide on live agent names.
+ */
+export function buildUniqueHerdrAgentName(params: {
+  readonly projectId: string;
+  readonly changeSlug: string;
+  readonly slot: ExternalCliSlot;
+  readonly reviewerRound?: number;
+  readonly customName?: string;
+  readonly disambiguator?: string;
+}): string {
+  const rawProj = sanitizeShortToken(params.projectId, 6, 'proj');
+  const shortProj = /^[a-z]/.test(rawProj) ? rawProj : `p${rawProj.slice(0, 5)}`;
+  const shortSlug = sanitizeShortToken(params.changeSlug, 8, 'wf');
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${params.projectId}\0${params.changeSlug}`)
+    .digest('hex')
+    .slice(0, 4);
+  const prefix = `${shortProj}-${shortSlug}-${digest}`;
+
+  let suffix: string;
+  if (params.slot === 'reviewer') {
+    const round = Math.max(1, Math.floor(params.reviewerRound ?? 1));
+    suffix = params.disambiguator ? `r${round}-${params.disambiguator}` : `r${round}`;
+  } else {
+    const custom = params.customName?.trim().toLowerCase();
+    if (custom && custom !== 'coder') {
+      const cleanCustom = sanitizeShortToken(custom, 7, 'c');
+      suffix = params.disambiguator ? `c-${cleanCustom.slice(0, 4)}-${params.disambiguator}` : `c-${cleanCustom}`;
+    } else {
+      suffix = params.disambiguator ? `c-${params.disambiguator}` : 'c';
+    }
+  }
+
+  const combined = `${prefix}-${suffix}`.slice(0, 32).replace(/[-_]+$/, '');
+  return assertValidHerdrAgentName(combined);
+}
+
+function resolveHostHerdrConfigDir(env: NodeJS.ProcessEnv): string {
+  const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
+  if (xdgConfigHome && path.isAbsolute(xdgConfigHome)) {
+    return path.join(path.resolve(xdgConfigHome), 'herdr');
+  }
+  const homeDir = env.HOME?.trim() || os.homedir();
+  return path.join(path.resolve(homeDir), '.config', 'herdr');
 }
 
 function parseHerdrAgentStatus(raw: unknown): HerdrAgentStatus {
@@ -380,14 +472,75 @@ function resolveIdleTimeoutMs(options: TaskHerdrSessionControllerOptions): numbe
   return DEFAULT_HERDR_IDLE_TIMEOUT_MS;
 }
 
+interface SharedHerdrSessionState {
+  readonly key: string;
+  readonly sessionName: string;
+  readonly customSocketPath?: string;
+  readonly herdrBinary: string;
+  readonly herdrConfigDir: string;
+  serverProcess: ChildProcess | null;
+  stderrLogPath: string | null;
+  running: boolean;
+  startPromise: Promise<void> | null;
+  activeCommandCount: number;
+  idleSinceMs: number | null;
+  idleMonitorTimer: ReturnType<typeof setInterval> | null;
+  idleCheckInProgress: boolean;
+  lastEffectiveIdleTimeoutMs: number;
+  lastEffectiveCheckIntervalMs: number;
+  readonly lastPaneSeqs: Map<string, number | undefined>;
+  readonly controllers: Set<TaskHerdrSessionController>;
+}
+
+const SHARED_HERDR_SESSIONS = new Map<string, SharedHerdrSessionState>();
+
+function getOrCreateSharedSession(params: {
+  readonly sessionName: string;
+  readonly customSocketPath?: string;
+  readonly herdrBinary: string;
+  readonly herdrConfigDir: string;
+}): SharedHerdrSessionState {
+  const key = params.customSocketPath
+    ? `socket:${params.customSocketPath}`
+    : `session:${params.herdrConfigDir}::${params.sessionName}`;
+  const existing = SHARED_HERDR_SESSIONS.get(key);
+  if (existing) {
+    return existing;
+  }
+  const created: SharedHerdrSessionState = {
+    key,
+    sessionName: params.sessionName,
+    ...(params.customSocketPath ? { customSocketPath: params.customSocketPath } : {}),
+    herdrBinary: params.herdrBinary,
+    herdrConfigDir: params.herdrConfigDir,
+    serverProcess: null,
+    stderrLogPath: null,
+    running: false,
+    startPromise: null,
+    activeCommandCount: 0,
+    idleSinceMs: null,
+    idleMonitorTimer: null,
+    idleCheckInProgress: false,
+    lastEffectiveIdleTimeoutMs: DEFAULT_HERDR_IDLE_TIMEOUT_MS,
+    lastEffectiveCheckIntervalMs: 30_000,
+    lastPaneSeqs: new Map(),
+    controllers: new Set(),
+  };
+  SHARED_HERDR_SESSIONS.set(key, created);
+  return created;
+}
+
 /**
- * Manages a task-scoped `Herdr` (`herdr` / `hc`) headless server hosted inside a lightweight
- * per-project outer `BwrapSandbox` (`--die-with-parent`), driving persistent multi-turn interactive
- * `Coder` panes and isolated fresh-session `Reviewer` panes over `HERDR_SOCKET_PATH` / `HC_SOCKET`,
- * with configurable idle daemon reclamation (`development.herdrIdleTimeoutMinutes` / `idleTimeoutMs`)
- * and transparent lazy restart on subsequent rework turns.
+ * Manages a workflow's dedicated Herdr **Workspace** (`<projectId>/<changeSlug>`) inside
+ * SpecOvO's single global named host `Herdr` session (`herdr --session specovo`, overridable
+ * via `sessionName` for isolated unit tests), driving persistent multi-turn interactive `Coder`
+ * panes in the primary tab and isolated fresh-session `Reviewer` tabs inside the same workspace,
+ * with shared global idle reclamation (`development.herdrIdleTimeoutMinutes` / `idleTimeoutMs`)
+ * and transparent lazy restart on subsequent turns.
  */
 export class TaskHerdrSessionController {
+  public readonly sessionName: string;
+  public readonly workspaceLabel: string;
   public readonly specovoHome: string;
   public readonly projectId: string;
   public readonly changeSlug: string;
@@ -398,13 +551,12 @@ export class TaskHerdrSessionController {
   public readonly configPath: string;
   public readonly herdrBinary: string;
 
-  private readonly project: ProjectAgentConfig;
-  private readonly task: TaskAgentState;
+  private readonly customSocketPath?: string;
+  private readonly herdrConfigDir: string;
+  private readonly sharedSession: SharedHerdrSessionState;
   private readonly specRootPath: string;
   private readonly artifactsDirPath: string;
   private readonly skillsDirPath: string;
-  private readonly bwrapSandbox: BwrapSandbox;
-  private readonly useOuterBwrap: boolean;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly startupTimeoutMs: number;
   private readonly explicitIdleCheckIntervalMs?: number;
@@ -413,31 +565,33 @@ export class TaskHerdrSessionController {
   private readonly onIdleReclaimed?: () => void;
   private readonly nowFn: () => number;
 
-  private serverProcess: ChildProcess | null = null;
-  private serverStderrTail = '';
-  private startPromise: Promise<{ socketPath: string; runtimeDir: string }> | null = null;
   private disposed = false;
   private idleReclaimed = false;
   private idleReclaimedCount = 0;
-  private activeCommandCount = 0;
-  private idleSinceMs: number | null = null;
-  private idleMonitorTimer: ReturnType<typeof setInterval> | null = null;
-  private idleCheckInProgress = false;
-  private readonly lastPaneSeqs = new Map<string, number | undefined>();
+  private _workspaceId: string | null = null;
+  private primaryPaneId: string | null = null;
+  private primaryTabId: string | null = null;
+  private primaryPaneClaimed = false;
+  private workspacePromise: Promise<{
+    workspaceId: string;
+    primaryPaneId: string;
+    primaryTabId?: string;
+  }> | null = null;
   private reviewerSequence = 0;
   private readonly sessionHandles = new Map<string, HerdrAgentSessionHandle>();
+  private readonly sessionAliases = new Map<string, HerdrAgentSessionHandle>();
   private readonly daemonStoppedListeners = new Set<() => void>();
 
   public constructor(options: TaskHerdrSessionControllerOptions) {
     this.specovoHome = path.resolve(options.specovoHome);
     this.projectId = assertSafeSegment(options.project.name, 'project.name');
     this.changeSlug = assertSafeSegment(options.task.slug, 'task.slug');
-    this.project = options.project;
-    this.task = options.task;
+    this.sessionName = assertValidHerdrSessionName(
+      options.sessionName ?? GLOBAL_SPECOVO_HERDR_SESSION,
+    );
+    this.workspaceLabel = `${this.projectId}/${this.changeSlug}`;
     this.baseEnv = options.env ?? process.env;
     this.herdrBinary = resolveHerdrBinary(options.herdrBinary, this.baseEnv);
-    this.bwrapSandbox = options.bwrapSandbox ?? new BwrapSandbox();
-    this.useOuterBwrap = options.useOuterBwrap ?? true;
     this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
     this.explicitIdleCheckIntervalMs =
       options.idleCheckIntervalMs !== undefined
@@ -452,6 +606,8 @@ export class TaskHerdrSessionController {
           : 0;
     this.onIdleReclaimed = options.onIdleReclaimed;
     this.nowFn = options.now ?? Date.now;
+    this.customSocketPath = options.socketPath ? path.resolve(options.socketPath) : undefined;
+    this.herdrConfigDir = resolveHostHerdrConfigDir(this.baseEnv);
 
     const projectDir = path.join(this.specovoHome, 'projects', this.projectId);
     const projectWorktreesRoot = path.join(projectDir, 'worktrees');
@@ -476,17 +632,111 @@ export class TaskHerdrSessionController {
       options.skillsDirPath ?? path.join(this.specovoHome, 'skills', 'development'),
     );
     this.shortRuntimeDir = resolveShortTaskRuntimeSocketDir(this.runtimeDir);
-    this.socketPath = path.join(this.shortRuntimeDir, 'h.sock');
-    this.configPath = path.join(this.shortRuntimeDir, 'c.toml');
+    this.socketPath =
+      this.customSocketPath ??
+      path.join(this.herdrConfigDir, 'sessions', this.sessionName, 'herdr.sock');
+    this.configPath = path.join(
+      this.specovoHome,
+      'run',
+      'herdr',
+      this.sessionName,
+      'herdr.toml',
+    );
+
+    this.sharedSession = getOrCreateSharedSession({
+      sessionName: this.sessionName,
+      ...(this.customSocketPath ? { customSocketPath: this.customSocketPath } : {}),
+      herdrBinary: this.herdrBinary,
+      herdrConfigDir: this.herdrConfigDir,
+    });
+  }
+
+  /**
+   * Stops (and optionally deletes) a named global `Herdr` session on the host.
+   * Useful for daemon shutdown or cleaning up isolated test sessions in `afterEach`/`finally`.
+   */
+  public static async stopGlobalSession(
+    sessionName: string = GLOBAL_SPECOVO_HERDR_SESSION,
+    options?: {
+      readonly herdrBinary?: string;
+      readonly env?: NodeJS.ProcessEnv;
+      readonly deleteSession?: boolean;
+    },
+  ): Promise<void> {
+    const safeName = assertValidHerdrSessionName(sessionName);
+    const env = options?.env ?? process.env;
+    const herdrBin = resolveHerdrBinary(options?.herdrBinary, env);
+    const herdrConfigDir = resolveHostHerdrConfigDir(env);
+    const key = `session:${herdrConfigDir}::${safeName}`;
+    const entry = SHARED_HERDR_SESSIONS.get(key);
+
+    if (entry) {
+      TaskHerdrSessionController.stopSharedIdleMonitor(entry);
+    }
+
+    const cleanEnv = { ...env };
+    for (const k of AMBIENT_HERDR_ENV_VARS) {
+      delete cleanEnv[k];
+    }
+
+    await execFileAsync(herdrBin, ['session', 'stop', safeName], {
+      env: cleanEnv,
+      timeout: 5_000,
+    }).catch(async () => {
+      await execFileAsync(herdrBin, ['--session', safeName, 'server', 'stop'], {
+        env: cleanEnv,
+        timeout: 3_000,
+      }).catch(() => undefined);
+    });
+
+    if (entry?.serverProcess && entry.serverProcess.exitCode === null) {
+      const proc = entry.serverProcess;
+      await new Promise<void>((resolve) => {
+        const killTimer = setTimeout(() => {
+          if (proc.exitCode === null) {
+            proc.kill('SIGKILL');
+          }
+          resolve();
+        }, 1_500);
+        proc.once('exit', () => {
+          clearTimeout(killTimer);
+          resolve();
+        });
+        proc.kill('SIGTERM');
+      });
+    }
+
+    if (entry) {
+      entry.serverProcess = null;
+      entry.running = false;
+      entry.startPromise = null;
+      entry.idleSinceMs = null;
+      entry.lastPaneSeqs.clear();
+      for (const ctrl of [...entry.controllers]) {
+        ctrl.resetWorkflowHandleCache();
+      }
+      SHARED_HERDR_SESSIONS.delete(key);
+    }
+
+    if (options?.deleteSession) {
+      await execFileAsync(herdrBin, ['session', 'delete', safeName], {
+        env: cleanEnv,
+        timeout: 5_000,
+      }).catch(() => undefined);
+    }
   }
 
   public get idleTimeoutMs(): number {
     return this._idleTimeoutMs;
   }
 
+  public get workspaceId(): string | null {
+    return this._workspaceId;
+  }
+
   /**
    * Dynamically updates the controller's idle daemon reclamation timeout (in minutes; `0` disables)
-   * when effective configuration changes between turns or wakes, re-arming or stopping the live
+   * when effective configuration changes between turns or wakes, re-arming or stopping the shared
    * idle monitor immediately as appropriate.
    */
   public setIdleTimeoutMinutes(minutes: number): void {
@@ -502,20 +752,25 @@ export class TaskHerdrSessionController {
         : nextIdleTimeoutMs > 0
           ? Math.max(25, Math.min(Math.floor(nextIdleTimeoutMs / 2), 30_000))
           : 0;
-    if (this._idleTimeoutMs <= 0) {
-      this.stopIdleMonitor();
-      this.idleSinceMs = null;
-    } else if (this.isDaemonRunning() && !this.disposed) {
-      this.startIdleMonitor();
+    if (!this.disposed && this.isDaemonRunning()) {
+      this.reconcileSharedIdleMonitor();
     }
   }
 
   public isDaemonRunning(): boolean {
-    return Boolean(
-      !this.disposed &&
-        this.serverProcess !== null &&
-        this.serverProcess.exitCode === null,
-    );
+    if (this.disposed) {
+      return false;
+    }
+    if (!this.sharedSession.running) {
+      return false;
+    }
+    if (this.sharedSession.serverProcess && this.sharedSession.serverProcess.exitCode !== null) {
+      this.sharedSession.running = false;
+      this.sharedSession.serverProcess = null;
+      this.sharedSession.startPromise = null;
+      return false;
+    }
+    return true;
   }
 
   public isIdleReclaimed(): boolean {
@@ -527,7 +782,7 @@ export class TaskHerdrSessionController {
   }
 
   /**
-   * Subscribes to daemon stop events (both idle reclamation and permanent `dispose()`).
+   * Subscribes to daemon stop events (both shared session idle reclamation and workflow `dispose()`).
    * Returns an unsubscribe function.
    */
   public onDaemonStopped(listener: () => void): () => void {
@@ -547,133 +802,207 @@ export class TaskHerdrSessionController {
     }
   }
 
+  private resetWorkflowHandleCache(): void {
+    this._workspaceId = null;
+    this.primaryPaneId = null;
+    this.primaryTabId = null;
+    this.primaryPaneClaimed = false;
+    this.workspacePromise = null;
+    this.sessionHandles.clear();
+    this.sessionAliases.clear();
+  }
+
+  private resolveSharedIdlePolicy(): { timeoutMs: number; checkIntervalMs: number } {
+    const activeControllers = [...this.sharedSession.controllers].filter((c) => !c.disposed);
+    if (activeControllers.length === 0) {
+      return {
+        timeoutMs: this.sharedSession.lastEffectiveIdleTimeoutMs,
+        checkIntervalMs: this.sharedSession.lastEffectiveCheckIntervalMs,
+      };
+    }
+    let maxTimeout = 0;
+    let minInterval = Number.POSITIVE_INFINITY;
+    for (const ctrl of activeControllers) {
+      if (ctrl._idleTimeoutMs <= 0) {
+        return { timeoutMs: 0, checkIntervalMs: 0 };
+      }
+      if (ctrl._idleTimeoutMs > maxTimeout) {
+        maxTimeout = ctrl._idleTimeoutMs;
+      }
+      if (ctrl.idleCheckIntervalMs > 0 && ctrl.idleCheckIntervalMs < minInterval) {
+        minInterval = ctrl.idleCheckIntervalMs;
+      }
+    }
+    const interval = Number.isFinite(minInterval)
+      ? minInterval
+      : Math.max(25, Math.min(Math.floor(maxTimeout / 2), 30_000));
+    this.sharedSession.lastEffectiveIdleTimeoutMs = maxTimeout;
+    this.sharedSession.lastEffectiveCheckIntervalMs = interval;
+    return { timeoutMs: maxTimeout, checkIntervalMs: interval };
+  }
+
+  private static stopSharedIdleMonitor(session: SharedHerdrSessionState): void {
+    if (session.idleMonitorTimer !== null) {
+      clearInterval(session.idleMonitorTimer);
+      session.idleMonitorTimer = null;
+    }
+  }
+
+  private reconcileSharedIdleMonitor(): void {
+    const session = this.sharedSession;
+    TaskHerdrSessionController.stopSharedIdleMonitor(session);
+    if (!session.running) {
+      session.idleSinceMs = null;
+      return;
+    }
+    const { timeoutMs, checkIntervalMs } = this.resolveSharedIdlePolicy();
+    if (timeoutMs <= 0 || checkIntervalMs <= 0) {
+      session.idleSinceMs = null;
+      return;
+    }
+    if (session.idleSinceMs === null) {
+      session.idleSinceMs = this.nowFn();
+    }
+    const timer = setInterval(() => {
+      const driver =
+        [...session.controllers].find((c) => !c.disposed) ?? this;
+      void driver.checkIdleAndReclaim().catch(() => undefined);
+    }, checkIntervalMs);
+    timer.unref?.();
+    session.idleMonitorTimer = timer;
+  }
+
   private async withActivityTracking<T>(fn: () => Promise<T>): Promise<T> {
-    this.activeCommandCount += 1;
-    this.idleSinceMs = null;
+    this.sharedSession.activeCommandCount += 1;
+    this.sharedSession.idleSinceMs = null;
     try {
       return await fn();
     } finally {
-      this.activeCommandCount = Math.max(0, this.activeCommandCount - 1);
-      if (this.activeCommandCount === 0 && this.isDaemonRunning()) {
-        this.idleSinceMs = null;
+      this.sharedSession.activeCommandCount = Math.max(
+        0,
+        this.sharedSession.activeCommandCount - 1,
+      );
+      if (this.sharedSession.activeCommandCount === 0 && this.sharedSession.running) {
+        this.sharedSession.idleSinceMs = null;
       }
     }
   }
 
-  private startIdleMonitor(): void {
-    this.stopIdleMonitor();
-    if (this.idleTimeoutMs <= 0 || this.idleCheckIntervalMs <= 0 || this.disposed) {
-      return;
-    }
-    this.idleSinceMs = this.nowFn();
-    const timer = setInterval(() => {
-      void this.checkIdleAndReclaim().catch(() => undefined);
-    }, this.idleCheckIntervalMs);
-    timer.unref?.();
-    this.idleMonitorTimer = timer;
-  }
-
-  private stopIdleMonitor(): void {
-    if (this.idleMonitorTimer !== null) {
-      clearInterval(this.idleMonitorTimer);
-      this.idleMonitorTimer = null;
-    }
-  }
-
   /**
-   * Inspects live pane activity and stops the `Herdr` daemon if zero commands are in flight
-   * and all panes have remained `idle` / `done` (zero `working` or `blocked` panes) for at least
-   * `idleTimeoutMs`. Returns `true` when the daemon was reclaimed.
+   * Inspects live pane and agent activity across **all** open workspaces in the shared `Herdr`
+   * session and stops the session server when zero commands are in flight and every pane across
+   * every workspace has remained `idle` / `done` (zero `working` or `blocked` panes) for at least
+   * the effective `idleTimeoutMs`. Returns `true` when the session was reclaimed.
    */
   public async checkIdleAndReclaim(): Promise<boolean> {
+    const session = this.sharedSession;
+    const { timeoutMs } = this.resolveSharedIdlePolicy();
     if (
-      this.idleCheckInProgress ||
-      this.disposed ||
-      this.idleTimeoutMs <= 0 ||
-      !this.isDaemonRunning()
+      session.idleCheckInProgress ||
+      timeoutMs <= 0 ||
+      !session.running
     ) {
       return false;
     }
-    if (this.activeCommandCount > 0) {
-      this.idleSinceMs = null;
+    if (session.activeCommandCount > 0) {
+      session.idleSinceMs = null;
       return false;
     }
 
-    this.idleCheckInProgress = true;
+    session.idleCheckInProgress = true;
     try {
-      const snapshots = await this.listSessionsRaw();
-      if (this.disposed || !this.isDaemonRunning() || this.activeCommandCount > 0) {
-        this.idleSinceMs = null;
+      const [agentSnapshots, paneRecords] = await Promise.all([
+        this.listSessionsRaw(),
+        this.listPanesRaw(),
+      ]);
+      if (!session.running || session.activeCommandCount > 0) {
+        session.idleSinceMs = null;
         return false;
       }
 
       let hasActivePane = false;
       let stateChanged = false;
-      const seenNames = new Set<string>();
+      const seenKeys = new Set<string>();
 
-      for (const snap of snapshots) {
-        seenNames.add(snap.name);
+      for (const snap of agentSnapshots) {
+        const key = snap.paneId || snap.name;
+        seenKeys.add(key);
         if (snap.status === 'working' || snap.status === 'blocked') {
           hasActivePane = true;
         }
-        const prevSeq = this.lastPaneSeqs.get(snap.name);
-        if (prevSeq !== undefined && snap.stateChangeSeq !== undefined && prevSeq !== snap.stateChangeSeq) {
+        const prevSeq = session.lastPaneSeqs.get(key);
+        if (
+          prevSeq !== undefined &&
+          snap.stateChangeSeq !== undefined &&
+          prevSeq !== snap.stateChangeSeq
+        ) {
           stateChanged = true;
         }
-        this.lastPaneSeqs.set(snap.name, snap.stateChangeSeq);
+        session.lastPaneSeqs.set(key, snap.stateChangeSeq);
       }
 
-      for (const existingName of [...this.lastPaneSeqs.keys()]) {
-        if (!seenNames.has(existingName)) {
-          this.lastPaneSeqs.delete(existingName);
+      for (const pane of paneRecords) {
+        const status = parseHerdrAgentStatus(pane.agent_status);
+        if (status === 'working' || status === 'blocked') {
+          hasActivePane = true;
+        }
+      }
+
+      for (const existingKey of [...session.lastPaneSeqs.keys()]) {
+        if (!seenKeys.has(existingKey)) {
+          session.lastPaneSeqs.delete(existingKey);
         }
       }
 
       if (hasActivePane) {
-        this.idleSinceMs = null;
+        session.idleSinceMs = null;
         return false;
       }
 
       const now = this.nowFn();
-      if (stateChanged || this.idleSinceMs === null) {
-        this.idleSinceMs = now;
+      if (stateChanged || session.idleSinceMs === null) {
+        session.idleSinceMs = now;
         return false;
       }
 
-      if (now - this.idleSinceMs >= this.idleTimeoutMs) {
-        if (this.activeCommandCount > 0 || this.disposed || !this.isDaemonRunning()) {
+      if (now - session.idleSinceMs >= timeoutMs) {
+        if (session.activeCommandCount > 0 || !session.running) {
           return false;
         }
-        await this.stopServerForIdle();
+        await this.stopSharedSessionForIdle();
         return true;
       }
 
       return false;
     } catch {
-      // Transient IPC hiccup during idle poll: keep daemon alive and retry on next interval.
+      // Transient IPC hiccup during idle poll: keep session alive and retry on next interval.
       return false;
     } finally {
-      this.idleCheckInProgress = false;
+      session.idleCheckInProgress = false;
     }
   }
 
   /**
-   * Environment variables propagated to both `Herdr` client calls and `Subagent`'s
-   * sandboxed `bash` tool so `herdr` resolves the short task-isolated `AF_UNIX` socket and XDG paths.
+   * Environment variables propagated to `Herdr` client calls, workflow workspaces/tabs, and
+   * `Subagent`'s sandboxed `bash` tool so `herdr --session <sessionName>` reaches the shared
+   * host session without forcing hidden `/tmp/spv-*` sockets (unless a custom test `socketPath`
+   * override is explicitly passed).
    */
   public getClientEnv(): Readonly<Record<string, string>> {
-    return {
-      HERDR_SOCKET_PATH: this.socketPath,
-      HC_SOCKET: this.socketPath,
-      HERDR_CONFIG_PATH: this.configPath,
-      XDG_CONFIG_HOME: path.join(this.shortRuntimeDir, 'cfg'),
-      XDG_DATA_HOME: path.join(this.shortRuntimeDir, 'dat'),
-      XDG_STATE_HOME: path.join(this.shortRuntimeDir, 'st'),
+    const env: Record<string, string> = {
+      HERDR_ENV: '1',
+      HERDR_SESSION: this.sessionName,
+      SPECOVO_HERDR_SESSION: this.sessionName,
       SPECOVO_ACTIVE_SPEC_ROOT: this.specRootPath,
       SPECOVO_PROOF_ARTIFACTS_DIR: this.artifactsDirPath,
       SPECOVO_SKILLS_DIR: this.skillsDirPath,
       SHELL: '/bin/bash',
     };
+    if (this.customSocketPath) {
+      env.HERDR_SOCKET_PATH = this.customSocketPath;
+      env.HC_SOCKET = this.customSocketPath;
+    }
+    return env;
   }
 
   private collectBlockedSecretEnvVars(): Set<string> {
@@ -701,8 +1030,25 @@ export class TaskHerdrSessionController {
     if (!pathEntries.includes(herdrDir)) {
       pathEntries.unshift(herdrDir);
     }
+
+    const blocked = this.collectBlockedSecretEnvVars();
+    for (const ambientKey of AMBIENT_HERDR_ENV_VARS) {
+      if (extraEnv?.[ambientKey] === undefined) {
+        if (
+          this.customSocketPath &&
+          (ambientKey === 'HERDR_SOCKET_PATH' || ambientKey === 'HC_SOCKET')
+        ) {
+          continue;
+        }
+        if (ambientKey === 'HERDR_SESSION') {
+          continue;
+        }
+        blocked.add(ambientKey);
+      }
+    }
+
     return buildSanitizedSandboxEnv(this.baseEnv, {
-      blockedEnvVars: this.collectBlockedSecretEnvVars(),
+      blockedEnvVars: blocked,
       extraEnv: {
         PATH: pathEntries.join(path.delimiter),
         ...this.getClientEnv(),
@@ -711,18 +1057,39 @@ export class TaskHerdrSessionController {
     });
   }
 
+  private formatHerdrArgs(args: readonly string[], omitSessionFlag = false): string[] {
+    if (omitSessionFlag || this.customSocketPath) {
+      return [...args];
+    }
+    return ['--session', this.sessionName, ...args];
+  }
+
+  private readServerStderrTail(): string {
+    const logPath = this.sharedSession.stderrLogPath;
+    if (!logPath) {
+      return '';
+    }
+    try {
+      return fsSync.readFileSync(logPath, 'utf8').slice(-4096).trim();
+    } catch {
+      return '';
+    }
+  }
+
   private async runHerdrCommand(
     args: readonly string[],
     options?: {
       readonly timeoutMs?: number;
       readonly signal?: AbortSignal;
+      readonly omitSessionFlag?: boolean;
     },
   ): Promise<{ stdout: string; stderr: string }> {
     if (options?.signal?.aborted) {
       throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Herdr command cancelled by AbortSignal');
     }
+    const fullArgs = this.formatHerdrArgs(args, options?.omitSessionFlag);
     try {
-      const result = await execFileAsync(this.herdrBinary, [...args], {
+      const result = await execFileAsync(this.herdrBinary, fullArgs, {
         env: this.buildExecEnv(),
         timeout: options?.timeoutMs ?? 60_000,
         signal: options?.signal,
@@ -748,9 +1115,9 @@ export class TaskHerdrSessionController {
       const detail = parsedErr.code
         ? `${parsedErr.code}: ${parsedErr.message ?? 'unknown error'}`
         : parsedErr.message || errObj.message || 'Herdr command failed';
-      const srvTail = this.serverStderrTail.trim();
+      const srvTail = this.readServerStderrTail();
       const fullDetail = srvTail ? `${detail} [server stderr: ${srvTail}]` : detail;
-      const wrapped = new Error(`herdr ${args.join(' ')} failed (${fullDetail})`) as Error & {
+      const wrapped = new Error(`herdr ${fullArgs.join(' ')} failed (${fullDetail})`) as Error & {
         herdrErrorCode?: string;
         stderr?: string;
       };
@@ -767,6 +1134,7 @@ export class TaskHerdrSessionController {
     options?: {
       readonly timeoutMs?: number;
       readonly signal?: AbortSignal;
+      readonly omitSessionFlag?: boolean;
     },
   ): Promise<TResult> {
     const { stdout } = await this.runHerdrCommand(args, options);
@@ -786,182 +1154,302 @@ export class TaskHerdrSessionController {
   }
 
   /**
-   * Starts (or lazily restarts after idle reclamation) the task-scoped `herdr server`
-   * inside the lightweight per-project outer `bwrap` sandbox.
+   * Starts (or attaches to / lazily restarts after idle reclamation) the shared global host
+   * `Herdr` session (`herdr --session <sessionName>`), and ensures this workflow's dedicated
+   * Herdr Workspace (`<projectId>/<changeSlug>`) is provisioned when the worktree exists.
    */
   public async ensureStarted(
     signal?: AbortSignal,
-  ): Promise<{ socketPath: string; runtimeDir: string }> {
+  ): Promise<{
+    socketPath: string;
+    runtimeDir: string;
+    sessionName: string;
+    workspaceId?: string;
+  }> {
     if (this.disposed) {
       throw new AgentRuntimeError(
         'SUBAGENT_CANCELLED',
         `TaskHerdrSessionController for "${this.changeSlug}" has already been disposed`,
       );
     }
-    if (this.startPromise) {
-      // If the cached server process exited unexpectedly, drop startPromise so we restart cleanly.
-      if (this.serverProcess && this.serverProcess.exitCode !== null) {
-        this.startPromise = null;
-        this.serverProcess = null;
-        this.sessionHandles.clear();
-      } else {
-        return this.startPromise;
+    if (signal?.aborted) {
+      throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Herdr startup aborted');
+    }
+
+    const session = this.sharedSession;
+    session.controllers.add(this);
+
+    if (session.startPromise) {
+      if (session.serverProcess && session.serverProcess.exitCode !== null) {
+        session.startPromise = null;
+        session.serverProcess = null;
+        session.running = false;
+        for (const ctrl of session.controllers) {
+          ctrl.resetWorkflowHandleCache();
+        }
       }
     }
-    this.startPromise = this.startServerInternal(signal)
-      .then((res) => {
-        this.idleReclaimed = false;
-        this.startIdleMonitor();
-        return res;
-      })
-      .catch((err) => {
-        this.startPromise = null;
+
+    if (!session.startPromise) {
+      session.startPromise = this.startOrAttachSharedServer(signal).catch((err) => {
+        session.startPromise = null;
+        session.running = false;
         throw err;
       });
-    return this.startPromise;
+    }
+
+    await session.startPromise;
+    this.idleReclaimed = false;
+    this.reconcileSharedIdleMonitor();
+
+    let workspaceId: string | undefined;
+    if (fsSync.existsSync(this.worktreePath)) {
+      const ws = await this.ensureWorkspace(signal);
+      workspaceId = ws.workspaceId;
+    }
+
+    return {
+      socketPath: this.socketPath,
+      runtimeDir: this.runtimeDir,
+      sessionName: this.sessionName,
+      ...(workspaceId ? { workspaceId } : {}),
+    };
   }
 
-  private async startServerInternal(
-    signal?: AbortSignal,
-  ): Promise<{ socketPath: string; runtimeDir: string }> {
-    await fs.mkdir(path.join(this.runtimeDir, 'cfg'), { recursive: true });
-    await fs.mkdir(path.join(this.runtimeDir, 'dat'), { recursive: true });
-    await fs.mkdir(path.join(this.runtimeDir, 'st'), { recursive: true });
+  private async isSessionServerResponding(signal?: AbortSignal): Promise<boolean> {
+    try {
+      const { stdout } = await this.runHerdrCommand(['status'], {
+        timeoutMs: 2_500,
+        signal,
+      });
+      return stdout.includes('status: running');
+    } catch {
+      return false;
+    }
+  }
+
+  private async startOrAttachSharedServer(signal?: AbortSignal): Promise<void> {
+    const session = this.sharedSession;
+
     await fs.mkdir(this.artifactsDirPath, { recursive: true });
     await emitCuratedSkills({
       homeDir: this.specovoHome,
       skillsDir: path.join(this.specovoHome, 'skills'),
     });
-    const hostShellWrapper = path.join(this.runtimeDir, 'shell.sh');
-    const shortShellWrapper = path.join(this.shortRuntimeDir, 'shell.sh');
+
+    // If the host `specovo` session is already running (started by another workflow or operator),
+    // reuse it directly without spawning a duplicate server.
+    if (await this.isSessionServerResponding(signal)) {
+      session.running = true;
+      return;
+    }
+
+    const sessionConfigDir = path.dirname(this.configPath);
+    await fs.mkdir(sessionConfigDir, { recursive: true });
+    const shellWrapperPath = path.join(sessionConfigDir, 'shell.sh');
     await fs.writeFile(
-      hostShellWrapper,
+      shellWrapperPath,
       '#!/bin/sh\nexec /bin/bash --noprofile --norc "$@"\n',
       { mode: 0o755 },
     );
     await fs.writeFile(
-      path.join(this.runtimeDir, 'c.toml'),
-      buildHerdrServerConfigToml(shortShellWrapper),
+      this.configPath,
+      buildHerdrServerConfigToml(shellWrapperPath),
       'utf8',
     );
 
-    // Bridge `/tmp/spv-<hash> -> <runtimeDir>` on the host so host-side `herdr` client commands
-    // reach the exact same `< 108`-byte `AF_UNIX` socket bound inside `bwrap`.
-    try {
-      const existingTarget = await fs.readlink(this.shortRuntimeDir);
-      if (existingTarget !== this.runtimeDir) {
-        await fs.unlink(this.shortRuntimeDir).catch(() => undefined);
-        await fs.symlink(this.runtimeDir, this.shortRuntimeDir);
-      }
-    } catch {
-      await fs.symlink(this.runtimeDir, this.shortRuntimeDir).catch(() => undefined);
-    }
+    const stderrLogPath = path.join(sessionConfigDir, 'server-stderr.log');
+    const stderrFd = fsSync.openSync(stderrLogPath, 'w');
+    session.stderrLogPath = stderrLogPath;
 
-    const clientEnv = this.getClientEnv();
-    const execEnv = this.buildExecEnv();
+    const serverEnv = this.buildExecEnv({
+      HERDR_CONFIG_PATH: this.configPath,
+      SHELL: '/bin/bash',
+    });
+    const serverArgs = this.customSocketPath
+      ? ['server']
+      : ['--session', this.sessionName, 'server'];
 
     let child: ChildProcess;
-    if (this.useOuterBwrap) {
-      let globalAppSecretEnvVar: string | undefined;
-      try {
-        const store = new SpecovoStore({ homeDir: this.specovoHome });
-        globalAppSecretEnvVar = store.readFeishuConfig().appSecretEnvVar;
-      } catch {
-        // Optional when running standalone unit tests without feishu.jsonc.
-      }
-      const execProject: ExecutionProjectConfig = {
-        name: this.project.name,
-        repoPath: this.project.repoPath,
-        maintainers: this.project.maintainers,
-        ...(this.project.members ? { members: this.project.members } : {}),
-        initialized: this.project.initialized,
-      };
-      const execTask: ExecutionChangeState = {
-        slug: this.task.slug,
-        project: this.task.project,
-        stage: this.task.stage,
-        threadId: this.task.threadId,
-        requesterId: this.task.requesterId,
-        ...(this.task.branch ? { branch: this.task.branch } : {}),
-        ...(this.task.codeBaseRef ? { codeBaseRef: this.task.codeBaseRef } : {}),
-        ...(this.task.codeBaseSha ? { codeBaseSha: this.task.codeBaseSha } : {}),
-        ...(this.task.codeTargetBranch ? { codeTargetBranch: this.task.codeTargetBranch } : {}),
-        ...(this.task.riskTier ? { riskTier: this.task.riskTier } : {}),
-        ...(this.task.flaggedDecisions ? { flaggedDecisions: this.task.flaggedDecisions } : {}),
-        ...(this.task.checkedDecisions ? { checkedDecisions: this.task.checkedDecisions } : {}),
-        ...(this.task.gate1ApprovedBy ? { gate1ApprovedBy: this.task.gate1ApprovedBy } : {}),
-        ...(this.task.gate2ApprovedBy ? { gate2ApprovedBy: this.task.gate2ApprovedBy } : {}),
-        ...(this.task.approvalState ? { approvalState: this.task.approvalState as never } : {}),
-      };
-      const bwrapSpec = await this.bwrapSandbox.buildCommandSpec({
-        specovoHome: this.specovoHome,
-        project: execProject,
-        task: execTask,
-        callerRole: 'subagent_cli',
-        ...(globalAppSecretEnvVar ? { globalAppSecretEnvVar } : {}),
-        cwd: this.worktreePath,
-        command: `exec ${shellQuote(this.herdrBinary)} server`,
-        extraEnv: {
-          ...clientEnv,
-          ...(execEnv.PATH ? { PATH: execEnv.PATH } : {}),
-        },
+    try {
+      child = spawn(this.herdrBinary, serverArgs, {
+        cwd: os.tmpdir(),
+        env: serverEnv,
+        detached: true,
+        stdio: ['ignore', 'ignore', stderrFd],
       });
-      child = spawn(bwrapSpec.binary, bwrapSpec.args, {
-        env: bwrapSpec.env,
-        stdio: ['ignore', 'ignore', 'pipe'],
-      });
-    } else {
-      child = spawn(this.herdrBinary, ['server'], {
-        cwd: this.worktreePath,
-        env: execEnv,
-        stdio: ['ignore', 'ignore', 'pipe'],
-      });
+    } finally {
+      fsSync.closeSync(stderrFd);
     }
 
-    this.serverProcess = child;
-    this.serverStderrTail = '';
-    child.stderr?.on('data', (chunk: Buffer) => {
-      this.serverStderrTail = `${this.serverStderrTail}${chunk.toString('utf8')}`.slice(-4096);
+    child.unref();
+    session.serverProcess = child;
+
+    child.once('exit', () => {
+      if (session.serverProcess === child) {
+        session.serverProcess = null;
+        session.running = false;
+        session.startPromise = null;
+        TaskHerdrSessionController.stopSharedIdleMonitor(session);
+        for (const ctrl of [...session.controllers]) {
+          ctrl.resetWorkflowHandleCache();
+        }
+      }
     });
 
-    const onAbort = (): void => {
-      void this.dispose();
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
     const deadline = Date.now() + this.startupTimeoutMs;
-    try {
-      while (Date.now() < deadline) {
-        if (signal?.aborted) {
-          throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Herdr startup aborted');
-        }
-        if (child.exitCode !== null) {
-          throw new Error(
-            `Herdr server exited prematurely with code ${String(child.exitCode)}: ${this.serverStderrTail.trim()}`,
-          );
-        }
-        try {
-          const { stdout } = await this.runHerdrCommand(['status'], {
-            timeoutMs: 2_500,
-            signal,
-          });
-          if (stdout.includes('status: running')) {
-            return {
-              socketPath: this.socketPath,
-              runtimeDir: this.runtimeDir,
-            };
-          }
-        } catch {
-          // Socket not yet accepting connections; retry shortly.
-        }
-        await new Promise((resolve) => setTimeout(resolve, 80));
+    while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        throw new AgentRuntimeError('SUBAGENT_CANCELLED', 'Herdr startup aborted');
       }
-      throw new Error(
-        `Timed out waiting for Herdr server on ${this.socketPath}: ${this.serverStderrTail.trim()}`,
-      );
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
+      if (child.exitCode !== null) {
+        // Another concurrent process may have raced us and won the session socket; re-check status!
+        if (await this.isSessionServerResponding(signal)) {
+          session.serverProcess = null;
+          session.running = true;
+          return;
+        }
+        throw new Error(
+          `Herdr server (--session ${this.sessionName}) exited prematurely with code ${String(child.exitCode)}: ${this.readServerStderrTail()}`,
+        );
+      }
+      if (await this.isSessionServerResponding(signal)) {
+        session.running = true;
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 80));
     }
+
+    throw new Error(
+      `Timed out waiting for Herdr session "${this.sessionName}" (${this.socketPath}): ${this.readServerStderrTail()}`,
+    );
+  }
+
+  private async listWorkspacesRaw(
+    signal?: AbortSignal,
+  ): Promise<Array<{ workspace_id: string; label?: string }>> {
+    const res = await this.runHerdrJsonCommand<{
+      workspaces?: Array<{ workspace_id: string; label?: string }>;
+    }>(['workspace', 'list'], {
+      timeoutMs: 10_000,
+      signal,
+    });
+    return res.workspaces ?? [];
+  }
+
+  private async listPanesRaw(
+    signal?: AbortSignal,
+  ): Promise<
+    Array<{
+      pane_id: string;
+      tab_id?: string;
+      workspace_id?: string;
+      agent_status?: string;
+    }>
+  > {
+    const res = await this.runHerdrJsonCommand<{
+      panes?: Array<{
+        pane_id: string;
+        tab_id?: string;
+        workspace_id?: string;
+        agent_status?: string;
+      }>;
+    }>(['pane', 'list'], {
+      timeoutMs: 10_000,
+      signal,
+    });
+    return res.panes ?? [];
+  }
+
+  /**
+   * Ensures this workflow's dedicated Herdr Workspace (`--label "${projectId}/${changeSlug}"`)
+   * exists inside the shared `Herdr` session, reusing an already-open matching workspace when present.
+   */
+  public async ensureWorkspace(
+    signal?: AbortSignal,
+    initialEnv?: Readonly<Record<string, string>>,
+  ): Promise<{ workspaceId: string; primaryPaneId: string; primaryTabId?: string }> {
+    if (this._workspaceId && this.primaryPaneId) {
+      return {
+        workspaceId: this._workspaceId,
+        primaryPaneId: this.primaryPaneId,
+        ...(this.primaryTabId ? { primaryTabId: this.primaryTabId } : {}),
+      };
+    }
+    if (this.workspacePromise) {
+      return this.workspacePromise;
+    }
+
+    const createOrReuse = async (): Promise<{
+      workspaceId: string;
+      primaryPaneId: string;
+      primaryTabId?: string;
+    }> => {
+      const existingWorkspaces = await this.listWorkspacesRaw(signal);
+      const matching = existingWorkspaces.find((ws) => ws.label === this.workspaceLabel);
+      if (matching?.workspace_id) {
+        const panes = await this.listPanesRaw(signal);
+        const wsPane = panes.find((p) => p.workspace_id === matching.workspace_id);
+        if (wsPane?.pane_id) {
+          this._workspaceId = matching.workspace_id;
+          this.primaryPaneId = wsPane.pane_id;
+          this.primaryTabId = wsPane.tab_id ?? null;
+          return {
+            workspaceId: matching.workspace_id,
+            primaryPaneId: wsPane.pane_id,
+            ...(wsPane.tab_id ? { primaryTabId: wsPane.tab_id } : {}),
+          };
+        }
+      }
+
+      const execEnv = this.buildExecEnv();
+      const workspaceEnv: Record<string, string> = {
+        SPECOVO_ACTIVE_SPEC_ROOT: this.specRootPath,
+        SPECOVO_PROOF_ARTIFACTS_DIR: this.artifactsDirPath,
+        SPECOVO_SKILLS_DIR: this.skillsDirPath,
+        PATH: execEnv.PATH ?? '/usr/bin:/bin',
+        SHELL: '/bin/bash',
+        ...(initialEnv ?? {}),
+      };
+
+      const wsCreateArgs = [
+        'workspace',
+        'create',
+        '--label',
+        this.workspaceLabel,
+        '--cwd',
+        this.worktreePath,
+        '--no-focus',
+      ];
+      for (const [key, value] of Object.entries(workspaceEnv)) {
+        wsCreateArgs.push('--env', `${key}=${value}`);
+      }
+
+      const created = await this.runHerdrJsonCommand<{
+        workspace: { workspace_id: string };
+        tab?: { tab_id: string };
+        root_pane: { pane_id: string; tab_id?: string };
+      }>(wsCreateArgs, {
+        timeoutMs: 10_000,
+        signal,
+      });
+
+      this._workspaceId = created.workspace.workspace_id;
+      this.primaryPaneId = created.root_pane.pane_id;
+      this.primaryTabId = created.tab?.tab_id ?? created.root_pane.tab_id ?? null;
+      this.primaryPaneClaimed = false;
+
+      return {
+        workspaceId: this._workspaceId,
+        primaryPaneId: this.primaryPaneId,
+        ...(this.primaryTabId ? { primaryTabId: this.primaryTabId } : {}),
+      };
+    };
+
+    this.workspacePromise = createOrReuse().finally(() => {
+      this.workspacePromise = null;
+    });
+    return this.workspacePromise;
   }
 
   private async waitForShellReady(paneId: string, signal?: AbortSignal): Promise<void> {
@@ -984,10 +1472,67 @@ export class TaskHerdrSessionController {
     }
   }
 
+  private async exportEnvInIdleShellPane(
+    paneId: string,
+    envVars: Readonly<Record<string, string>>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const entries = Object.entries(envVars).filter(
+      ([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string',
+    );
+    if (entries.length === 0) {
+      return;
+    }
+    const token = crypto.randomBytes(4).toString('hex');
+    const exportsCmd = entries
+      .map(([k, v]) => `export ${k}=${shellQuote(v)}`)
+      .join('; ');
+    const fullCmd = `${exportsCmd}; printf '__SPV_ENV_%s__\\n' ${shellQuote(token)}`;
+    await this.runHerdrCommand(['pane', 'send-text', paneId, fullCmd], {
+      timeoutMs: 10_000,
+      signal,
+    });
+    await this.runHerdrCommand(['pane', 'send-keys', paneId, 'enter'], {
+      timeoutMs: 10_000,
+      signal,
+    });
+    await this.runHerdrCommand(
+      [
+        'pane',
+        'wait-output',
+        '--match',
+        `__SPV_ENV_${token}__`,
+        '--timeout',
+        '3000',
+        paneId,
+      ],
+      {
+        timeoutMs: 5_000,
+        signal,
+      },
+    ).catch(() => undefined);
+  }
+
+  private resolveTarget(target: string): {
+    readonly liveTarget: string;
+    readonly handle?: HerdrAgentSessionHandle;
+  } {
+    const byHandle = this.sessionHandles.get(target);
+    if (byHandle) {
+      return { liveTarget: byHandle.paneId || byHandle.sessionName, handle: byHandle };
+    }
+    const byAlias = this.sessionAliases.get(target);
+    if (byAlias) {
+      return { liveTarget: byAlias.paneId || byAlias.sessionName, handle: byAlias };
+    }
+    return { liveTarget: target };
+  }
+
   /**
-   * Spawns a new interactive `Coder` or fresh-session `Reviewer` harness pane inside `Herdr`.
-   * Enforces that every `Reviewer` run receives a brand-new unique pane, workspace, and
-   * blank CLI session even when `Coder` and `Reviewer` share the same harness configuration.
+   * Spawns a new interactive `Coder` (in the workflow workspace's primary tab/pane) or
+   * fresh-session `Reviewer` (in a brand-new blank tab `reviewer-r<N>` inside the same
+   * workflow workspace) using globally unique `<= 32`-char agent names so parallel workflows
+   * sharing `herdr --session specovo` never collide.
    */
   public async startAgentSession(
     options: StartHerdrAgentSessionOptions,
@@ -1004,26 +1549,35 @@ export class TaskHerdrSessionController {
         );
       }
 
-      let sessionName: string;
-      if (slot === 'reviewer') {
-        this.reviewerSequence += 1;
-        const suffix = crypto.randomBytes(2).toString('hex');
-        const requested = options.agentName
-          ? assertValidHerdrAgentName(options.agentName)
-          : `reviewer-r${this.reviewerSequence}-${suffix}`;
-        if (requested === 'coder' || this.sessionHandles.has(requested)) {
-          sessionName = assertValidHerdrAgentName(`reviewer-r${this.reviewerSequence}-${suffix}`);
-        } else {
-          sessionName = requested;
-        }
-      } else {
-        sessionName = assertValidHerdrAgentName(options.agentName ?? 'coder');
-        if (this.sessionHandles.has(sessionName)) {
-          throw new AgentRuntimeError(
-            'INVALID_IDENTIFIER',
-            `Herdr session "${sessionName}" already exists; send prompts to it or close it before starting a duplicate`,
-          );
-        }
+      const logicalAlias =
+        slot === 'coder'
+          ? assertValidHerdrAgentName(options.agentName ?? 'coder')
+          : undefined;
+
+      if (slot === 'coder' && logicalAlias && this.sessionAliases.has(logicalAlias)) {
+        throw new AgentRuntimeError(
+          'INVALID_IDENTIFIER',
+          `Herdr session "${logicalAlias}" already exists; send prompts to it or close it before starting a duplicate`,
+        );
+      }
+
+      const reviewerRound = slot === 'reviewer' ? (this.reviewerSequence += 1) : undefined;
+      let uniqueAgentName = buildUniqueHerdrAgentName({
+        projectId: this.projectId,
+        changeSlug: this.changeSlug,
+        slot,
+        ...(reviewerRound !== undefined ? { reviewerRound } : {}),
+        ...(slot === 'coder' && options.agentName ? { customName: options.agentName } : {}),
+      });
+      if (this.sessionHandles.has(uniqueAgentName)) {
+        uniqueAgentName = buildUniqueHerdrAgentName({
+          projectId: this.projectId,
+          changeSlug: this.changeSlug,
+          slot,
+          ...(reviewerRound !== undefined ? { reviewerRound } : {}),
+          ...(slot === 'coder' && options.agentName ? { customName: options.agentName } : {}),
+          disambiguator: crypto.randomBytes(2).toString('hex'),
+        });
       }
 
       const cliSessionId =
@@ -1039,7 +1593,7 @@ export class TaskHerdrSessionController {
       const execEnv = this.buildExecEnv();
       const workspacePathEnv = execEnv.PATH ?? '/usr/bin:/bin';
 
-      const combinedWorkspaceEnv: Record<string, string> = {
+      const combinedPaneEnv: Record<string, string> = {
         ...this.getClientEnv(),
         PATH: workspacePathEnv,
         SPECOVO_CLI_SLOT: slot,
@@ -1048,36 +1602,83 @@ export class TaskHerdrSessionController {
         ...(options.extraEnv ?? {}),
       };
 
-      const wsCreateArgs = [
-        'workspace',
-        'create',
-        '--cwd',
-        this.worktreePath,
-        '--label',
-        sessionName,
-        '--no-focus',
-      ];
-      for (const [key, value] of Object.entries(combinedWorkspaceEnv)) {
-        wsCreateArgs.push('--env', `${key}=${value}`);
+      let workspaceId: string;
+      let paneId: string;
+      let tabId: string | undefined;
+
+      if (slot === 'coder') {
+        const hadWorkspace = Boolean(this._workspaceId && this.primaryPaneId);
+        const ws = await this.ensureWorkspace(options.signal, combinedPaneEnv);
+        workspaceId = ws.workspaceId;
+
+        if (!this.primaryPaneClaimed) {
+          this.primaryPaneClaimed = true;
+          paneId = ws.primaryPaneId;
+          tabId = ws.primaryTabId;
+          await this.waitForShellReady(paneId, options.signal);
+          if (hadWorkspace) {
+            await this.exportEnvInIdleShellPane(paneId, combinedPaneEnv, options.signal);
+          }
+        } else {
+          const tabCreateArgs = [
+            'tab',
+            'create',
+            '--workspace',
+            workspaceId,
+            '--label',
+            logicalAlias ?? 'coder',
+            '--cwd',
+            this.worktreePath,
+            '--no-focus',
+          ];
+          for (const [key, value] of Object.entries(combinedPaneEnv)) {
+            tabCreateArgs.push('--env', `${key}=${value}`);
+          }
+          const createdTab = await this.runHerdrJsonCommand<{
+            tab?: { tab_id: string };
+            root_pane: { pane_id: string; tab_id?: string };
+          }>(tabCreateArgs, {
+            timeoutMs: 10_000,
+            signal: options.signal,
+          });
+          paneId = createdTab.root_pane.pane_id;
+          tabId = createdTab.tab?.tab_id ?? createdTab.root_pane.tab_id;
+          await this.waitForShellReady(paneId, options.signal);
+        }
+      } else {
+        const ws = await this.ensureWorkspace(options.signal);
+        workspaceId = ws.workspaceId;
+        const tabLabel = `reviewer-r${reviewerRound}`;
+        const tabCreateArgs = [
+          'tab',
+          'create',
+          '--workspace',
+          workspaceId,
+          '--label',
+          tabLabel,
+          '--cwd',
+          this.worktreePath,
+          '--no-focus',
+        ];
+        for (const [key, value] of Object.entries(combinedPaneEnv)) {
+          tabCreateArgs.push('--env', `${key}=${value}`);
+        }
+        const createdTab = await this.runHerdrJsonCommand<{
+          tab?: { tab_id: string };
+          root_pane: { pane_id: string; tab_id?: string };
+        }>(tabCreateArgs, {
+          timeoutMs: 10_000,
+          signal: options.signal,
+        });
+        paneId = createdTab.root_pane.pane_id;
+        tabId = createdTab.tab?.tab_id ?? createdTab.root_pane.tab_id;
+        await this.waitForShellReady(paneId, options.signal);
       }
-
-      const created = await this.runHerdrJsonCommand<{
-        workspace: { workspace_id: string };
-        root_pane: { pane_id: string };
-      }>(wsCreateArgs, {
-        timeoutMs: 10_000,
-        signal: options.signal,
-      });
-
-      const workspaceId = created.workspace.workspace_id;
-      const paneId = created.root_pane.pane_id;
-
-      await this.waitForShellReady(paneId, options.signal);
 
       const startArgs = [
         'agent',
         'start',
-        sessionName,
+        uniqueAgentName,
         '--kind',
         harness,
         '--pane',
@@ -1100,7 +1701,7 @@ export class TaskHerdrSessionController {
       } catch (error) {
         const errCode = (error as { herdrErrorCode?: string }).herdrErrorCode;
         if (errCode === 'agent_not_ready') {
-          snapshot = await this.getSessionRaw(sessionName, options.signal);
+          snapshot = await this.getSessionRaw(paneId, options.signal);
         } else {
           throw error;
         }
@@ -1110,7 +1711,7 @@ export class TaskHerdrSessionController {
         options.initialPrompt &&
         (snapshot.status === 'idle' || snapshot.status === 'done')
       ) {
-        snapshot = await this.promptSessionRaw(sessionName, options.initialPrompt, {
+        snapshot = await this.promptSessionRaw(paneId, options.initialPrompt, {
           wait: options.waitForInitialPrompt ?? false,
           timeoutMs: options.promptTimeoutMs,
           signal: options.signal,
@@ -1118,25 +1719,35 @@ export class TaskHerdrSessionController {
       }
 
       const handle: HerdrAgentSessionHandle = {
-        sessionName,
+        sessionName: uniqueAgentName,
+        ...(logicalAlias ? { alias: logicalAlias } : {}),
         slot,
         harness,
         engine: harness,
         cliSessionId,
         freshBlankSession,
         workspaceId,
+        ...(tabId ? { tabId } : {}),
         paneId,
         cliArgs,
         initialSnapshot: snapshot,
       };
-      this.sessionHandles.set(sessionName, handle);
+      this.sessionHandles.set(uniqueAgentName, handle);
+      this.sessionAliases.set(uniqueAgentName, handle);
+      this.sessionAliases.set(paneId, handle);
+      if (logicalAlias) {
+        this.sessionAliases.set(logicalAlias, handle);
+      }
+      if (slot === 'reviewer' && reviewerRound !== undefined) {
+        this.sessionAliases.set(`reviewer-r${reviewerRound}`, handle);
+      }
       return handle;
     });
   }
 
   /**
-   * Executes a rework or initial turn against `Herdr`, transparently restarting the daemon
-   * if it was previously reclaimed during an idle window.
+   * Executes a rework or initial turn against `Herdr`, transparently restarting the shared
+   * global session if it was previously reclaimed during an idle window.
    */
   public async runTurn(options: RunHerdrTurnOptions): Promise<RunHerdrTurnResult> {
     return this.withActivityTracking(async () => {
@@ -1144,13 +1755,17 @@ export class TaskHerdrSessionController {
 
       if (options.slot === 'coder') {
         const targetName = assertValidHerdrAgentName(options.agentName ?? 'coder');
-        const existing = this.sessionHandles.get(targetName);
+        const existing = this.resolveTarget(targetName).handle;
         if (existing) {
-          const snapshot = await this.sendToSessionRaw(targetName, options.prompt, {
-            wait: true,
-            timeoutMs: options.timeoutMs,
-            signal: options.signal,
-          });
+          const snapshot = await this.sendToSessionRaw(
+            existing.paneId || existing.sessionName,
+            options.prompt,
+            {
+              wait: true,
+              timeoutMs: options.timeoutMs,
+              signal: options.signal,
+            },
+          );
           return { handle: existing, snapshot };
         }
       }
@@ -1169,18 +1784,19 @@ export class TaskHerdrSessionController {
         signal: options.signal,
       });
 
-      const snapshot = await this.getSessionRaw(handle.sessionName, options.signal);
+      const snapshot = await this.getSessionRaw(handle.paneId || handle.sessionName, options.signal);
       return { handle, snapshot };
     });
   }
 
   public getSessionHandle(target: string): HerdrAgentSessionHandle | undefined {
-    return this.sessionHandles.get(target);
+    return this.sessionHandles.get(target) ?? this.sessionAliases.get(target);
   }
 
   private async getSessionRaw(target: string, signal?: AbortSignal): Promise<HerdrAgentSnapshot> {
+    const resolved = this.resolveTarget(target).liveTarget;
     const res = await this.runHerdrJsonCommand<{ agent: Record<string, unknown> }>(
-      ['agent', 'get', target],
+      ['agent', 'get', resolved],
       { timeoutMs: 10_000, signal },
     );
     return parseAgentInfoRecord(res.agent);
@@ -1214,8 +1830,9 @@ export class TaskHerdrSessionController {
     if (typeof promptText !== 'string' || promptText.trim().length === 0) {
       throw new AgentRuntimeError('UNSAFE_CLI_ARGUMENT', 'Herdr promptText must be non-empty');
     }
+    const resolved = this.resolveTarget(target).liveTarget;
     const timeoutMs = options?.timeoutMs ?? 300_000;
-    const args = ['agent', 'prompt', target, promptText];
+    const args = ['agent', 'prompt', resolved, promptText];
     if (options?.wait ?? true) {
       args.push('--wait', '--timeout', String(timeoutMs));
     }
@@ -1250,9 +1867,10 @@ export class TaskHerdrSessionController {
     if (typeof text !== 'string' || text.trim().length === 0) {
       throw new AgentRuntimeError('UNSAFE_CLI_ARGUMENT', 'Herdr input text must be non-empty');
     }
-    const current = await this.getSessionRaw(target, options?.signal);
+    const { liveTarget, handle } = this.resolveTarget(target);
+    const current = await this.getSessionRaw(liveTarget, options?.signal);
     if (current.status === 'blocked') {
-      const paneId = current.paneId || this.sessionHandles.get(target)?.paneId;
+      const paneId = current.paneId || handle?.paneId;
       if (!paneId) {
         throw new Error(`Cannot resolve paneId for blocked Herdr agent "${target}"`);
       }
@@ -1266,15 +1884,15 @@ export class TaskHerdrSessionController {
       });
       if (options?.wait ?? true) {
         await new Promise((resolve) => setTimeout(resolve, 60));
-        return this.waitSessionRaw(target, {
+        return this.waitSessionRaw(liveTarget, {
           timeoutMs: options?.timeoutMs,
           signal: options?.signal,
         });
       }
-      return this.getSessionRaw(target, options?.signal);
+      return this.getSessionRaw(liveTarget, options?.signal);
     }
 
-    return this.promptSessionRaw(target, text, options);
+    return this.promptSessionRaw(liveTarget, text, options);
   }
 
   /**
@@ -1304,8 +1922,9 @@ export class TaskHerdrSessionController {
     if (keys.length === 0) {
       return;
     }
+    const resolved = this.resolveTarget(target).liveTarget;
     await this.withActivityTracking(async () => {
-      await this.runHerdrCommand(['agent', 'send-keys', target, ...keys], {
+      await this.runHerdrCommand(['agent', 'send-keys', resolved, ...keys], {
         timeoutMs: 10_000,
         signal,
       });
@@ -1320,8 +1939,9 @@ export class TaskHerdrSessionController {
       readonly signal?: AbortSignal;
     },
   ): Promise<HerdrAgentSnapshot> {
+    const resolved = this.resolveTarget(target).liveTarget;
     const timeoutMs = options?.timeoutMs ?? 300_000;
-    const args = ['agent', 'wait', target, '--timeout', String(timeoutMs)];
+    const args = ['agent', 'wait', resolved, '--timeout', String(timeoutMs)];
     for (const status of options?.until ?? []) {
       args.push('--until', status);
     }
@@ -1343,6 +1963,34 @@ export class TaskHerdrSessionController {
     return this.withActivityTracking(() => this.waitSessionRaw(target, options));
   }
 
+  /**
+   * Reads terminal output directly from a Herdr pane (`herdr --session <sessionName> pane read`).
+   * Accepts either a raw `pane_id` (e.g. `w1:p1`) or a registered agent name/alias.
+   */
+  public async readPaneOutput(
+    paneIdOrTarget: string,
+    options?: {
+      readonly lines?: number;
+      readonly source?: 'visible' | 'recent' | 'recent-unwrapped';
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<string> {
+    return this.withActivityTracking(async () => {
+      const resolved = this.resolveTarget(paneIdOrTarget);
+      const paneId = resolved.handle?.paneId ?? paneIdOrTarget;
+      const lines = String(options?.lines ?? 140);
+      const source = options?.source ?? 'recent-unwrapped';
+      const { stdout } = await this.runHerdrCommand(
+        ['pane', 'read', paneId, '--source', source, '--lines', lines],
+        {
+          timeoutMs: 15_000,
+          signal: options?.signal,
+        },
+      );
+      return stdout;
+    });
+  }
+
   public async readSession(
     target: string,
     options?: {
@@ -1352,11 +2000,12 @@ export class TaskHerdrSessionController {
     },
   ): Promise<string> {
     return this.withActivityTracking(async () => {
+      const { liveTarget, handle } = this.resolveTarget(target);
       const lines = String(options?.lines ?? 140);
       const source = options?.source ?? 'recent-unwrapped';
       try {
         const { stdout } = await this.runHerdrCommand(
-          ['agent', 'read', target, '--source', source, '--lines', lines],
+          ['agent', 'read', liveTarget, '--source', source, '--lines', lines],
           {
             timeoutMs: 15_000,
             signal: options?.signal,
@@ -1364,7 +2013,6 @@ export class TaskHerdrSessionController {
         );
         return stdout;
       } catch (error) {
-        const handle = this.sessionHandles.get(target);
         if (handle && source !== 'detection') {
           const { stdout } = await this.runHerdrCommand(
             ['pane', 'read', handle.paneId, '--source', source, '--lines', lines],
@@ -1380,36 +2028,62 @@ export class TaskHerdrSessionController {
     });
   }
 
+  /**
+   * Closes an individual agent tab/pane inside this workflow's Herdr Workspace without
+   * closing the workflow's entire workspace or other active tabs.
+   */
   public async closeSession(target: string): Promise<void> {
     await this.withActivityTracking(async () => {
-      const handle = this.sessionHandles.get(target);
-      this.sessionHandles.delete(target);
+      const { handle } = this.resolveTarget(target);
       if (handle) {
-        await this.runHerdrCommand(['workspace', 'close', handle.workspaceId]).catch(() => undefined);
+        this.sessionHandles.delete(handle.sessionName);
+        for (const [aliasKey, mapped] of [...this.sessionAliases.entries()]) {
+          if (mapped === handle) {
+            this.sessionAliases.delete(aliasKey);
+          }
+        }
+        if (handle.tabId) {
+          await this.runHerdrCommand(['tab', 'close', handle.tabId]).catch(() => undefined);
+          return;
+        }
+        await this.runHerdrCommand(['pane', 'close', handle.paneId]).catch(() => undefined);
         return;
       }
       const snapshot = await this.getSessionRaw(target).catch(() => undefined);
-      if (snapshot?.workspaceId) {
-        await this.runHerdrCommand(['workspace', 'close', snapshot.workspaceId]).catch(
-          () => undefined,
-        );
+      if (snapshot?.tabId) {
+        await this.runHerdrCommand(['tab', 'close', snapshot.tabId]).catch(() => undefined);
+      } else if (snapshot?.paneId) {
+        await this.runHerdrCommand(['pane', 'close', snapshot.paneId]).catch(() => undefined);
       }
     });
   }
 
-  private async stopServerProcessInternal(): Promise<void> {
-    this.stopIdleMonitor();
-    this.sessionHandles.clear();
-    this.lastPaneSeqs.clear();
-    this.idleSinceMs = null;
+  private async stopSharedServerProcess(): Promise<void> {
+    const session = this.sharedSession;
+    TaskHerdrSessionController.stopSharedIdleMonitor(session);
+    session.lastPaneSeqs.clear();
+    session.idleSinceMs = null;
 
-    if (this.startPromise) {
-      await this.runHerdrCommand(['server', 'stop'], { timeoutMs: 3_000 }).catch(() => undefined);
+    if (this.customSocketPath) {
+      await this.runHerdrCommand(['server', 'stop'], {
+        timeoutMs: 3_000,
+        omitSessionFlag: true,
+      }).catch(() => undefined);
+    } else {
+      await this.runHerdrCommand(['session', 'stop', this.sessionName], {
+        timeoutMs: 4_000,
+        omitSessionFlag: true,
+      }).catch(async () => {
+        await this.runHerdrCommand(['server', 'stop'], { timeoutMs: 3_000 }).catch(
+          () => undefined,
+        );
+      });
     }
 
-    const proc = this.serverProcess;
-    this.serverProcess = null;
-    this.startPromise = null;
+    const proc = session.serverProcess;
+    session.serverProcess = null;
+    session.startPromise = null;
+    session.running = false;
     if (proc && proc.exitCode === null) {
       await new Promise<void>((resolve) => {
         const killTimer = setTimeout(() => {
@@ -1425,39 +2099,67 @@ export class TaskHerdrSessionController {
         proc.kill('SIGTERM');
       });
     }
-
-    await fs.unlink(this.shortRuntimeDir).catch(() => undefined);
   }
 
   /**
-   * Stops the idle `Herdr` daemon to reclaim memory while keeping the controller reusable
-   * for clean lazy re-start on any subsequent rework turn (`ensureStarted()` / `runTurn()`).
+   * Stops the idle global `Herdr` session to reclaim host memory while keeping all live
+   * workflow controllers reusable for clean lazy re-start on any subsequent turn
+   * (`ensureStarted()` / `runTurn()`).
    */
-  private async stopServerForIdle(): Promise<void> {
-    if (this.disposed || !this.serverProcess) {
+  private async stopSharedSessionForIdle(): Promise<void> {
+    const session = this.sharedSession;
+    if (!session.running) {
       return;
     }
-    await this.stopServerProcessInternal();
-    this.idleReclaimed = true;
-    this.idleReclaimedCount += 1;
-    try {
-      this.onIdleReclaimed?.();
-    } catch {
-      // Non-fatal callback error.
+    await this.stopSharedServerProcess();
+
+    for (const ctrl of [...session.controllers]) {
+      ctrl.resetWorkflowHandleCache();
+      if (ctrl.disposed) {
+        continue;
+      }
+      ctrl.idleReclaimed = true;
+      ctrl.idleReclaimedCount += 1;
+      try {
+        ctrl.onIdleReclaimed?.();
+      } catch {
+        // Non-fatal callback error.
+      }
+      ctrl.notifyDaemonStopped();
     }
-    this.notifyDaemonStopped();
   }
 
   /**
-   * Permanently stops the task-scoped `Herdr` server and terminates the outer `bwrap` holder
-   * (`--die-with-parent`), ensuring zero orphan CLI or child processes survive teardown.
+   * Permanently disposes this workflow's controller (called on `specovo-bot finish` or
+   * `[ Abandon ]`): closes **ONLY** this workflow's Herdr Workspace (`<projectId>/<changeSlug>`),
+   * leaving the global `specovo` session and all other active workflows' workspaces alive!
    */
   public async dispose(): Promise<void> {
     if (this.disposed) {
       return;
     }
     this.disposed = true;
-    await this.stopServerProcessInternal();
+
+    const session = this.sharedSession;
+    if (session.running) {
+      let targetWorkspaceId = this._workspaceId;
+      if (!targetWorkspaceId) {
+        const workspaces = await this.listWorkspacesRaw().catch(() => []);
+        targetWorkspaceId =
+          workspaces.find((ws) => ws.label === this.workspaceLabel)?.workspace_id ?? null;
+      }
+      if (targetWorkspaceId) {
+        await this.runHerdrCommand(['workspace', 'close', targetWorkspaceId], {
+          timeoutMs: 5_000,
+        }).catch(() => undefined);
+      }
+    }
+
+    this.resetWorkflowHandleCache();
+    session.controllers.delete(this);
+    if (session.running) {
+      this.reconcileSharedIdleMonitor();
+    }
     this.notifyDaemonStopped();
   }
 }

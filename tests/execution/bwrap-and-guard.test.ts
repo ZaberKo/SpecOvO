@@ -4,11 +4,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   BwrapSandbox,
+  DEFAULT_SPECOVO_HERDR_SESSION,
   ExecutionSecurityError,
   SingleWorktreeManager,
   evaluateMountTableAccess,
   isHostNamespaceSeccompBlocked,
-  resolveShortTaskRuntimeSocketDir,
   runGit,
   type ExecutionChangeState,
   type ExecutionProjectConfig,
@@ -213,7 +213,8 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
         stage: 'coding',
       };
 
-      // 1. `orchestrator`: `skills/workflow` only, `SPECOVO_BOT_SOCK` + `SPECOVO_BOT_TOKEN` preserved, no `HERDR_SOCKET_PATH`
+      // 1. `orchestrator`: `skills/workflow` only, `SPECOVO_BOT_SOCK` + `SPECOVO_BOT_TOKEN` preserved, no Herdr session mount/env
+      const hostHerdrConfigDir = path.join(path.resolve(os.homedir()), '.config', 'herdr');
       const orchSpec = await sandbox.buildCommandSpec({
         specovoHome,
         project: projectA,
@@ -238,8 +239,20 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       expect(orchSpec.env.SPECOVO_BOT_SOCK).toBe(fakeBotSock);
       expect(orchSpec.env.SPECOVO_BOT_TOKEN).toBe('turn-token-123');
       expect(orchSpec.env.HERDR_SOCKET_PATH).toBeUndefined();
+      expect(orchSpec.env.HERDR_SESSION).toBeUndefined();
+      expect(
+        orchSpec.mounts.some((m) => m.kind === 'bind' && m.dest === hostHerdrConfigDir),
+      ).toBe(false);
 
-      // 2. `subagent_internal`: `skills/workflow` + `skills/subagent`, `Herdr` socket env injected, `SPECOVO_BOT_*` stripped!
+      // 2. `subagent_internal`: `skills/workflow` + `skills/subagent`, global host `~/.config/herdr`
+      // bind-mounted + `HERDR_SESSION=specovo` (no forced `/tmp/spv-*` socket), `SPECOVO_BOT_*` stripped!
+      const xdgConfigRoot = path.join(tempRoot, 'xdg-cfg');
+      const xdgStateRoot = path.join(tempRoot, 'xdg-state');
+      const xdgHerdrConfigDir = path.join(xdgConfigRoot, 'herdr');
+      const xdgHerdrStateDir = path.join(xdgStateRoot, 'herdr');
+      await fs.mkdir(xdgHerdrConfigDir, { recursive: true });
+      await fs.mkdir(xdgHerdrStateDir, { recursive: true });
+
       const subSpec = await sandbox.buildCommandSpec({
         specovoHome,
         project: projectA,
@@ -249,6 +262,8 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
         extraEnv: {
           SPECOVO_BOT_SOCK: fakeBotSock,
           SPECOVO_BOT_TOKEN: 'turn-token-123',
+          XDG_CONFIG_HOME: xdgConfigRoot,
+          XDG_STATE_HOME: xdgStateRoot,
         },
       });
       expect(evaluateMountTableAccess(subSpec, store.paths.workflowSkillsDir)).toMatchObject({
@@ -264,15 +279,47 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       });
       expect(subSpec.env.SPECOVO_BOT_SOCK).toBeUndefined();
       expect(subSpec.env.SPECOVO_BOT_TOKEN).toBeUndefined();
-      const expectedShortRuntime = resolveShortTaskRuntimeSocketDir(
-        manager.getTaskRuntimePath('project-a', 'role-check'),
-      );
       expect(subSpec.env.HERDR_ENV).toBe('1');
-      expect(subSpec.env.HERDR_SOCKET_PATH).toBe(path.posix.join(expectedShortRuntime, 'h.sock'));
-      expect(subSpec.env.HC_SOCKET).toBe(path.posix.join(expectedShortRuntime, 'h.sock'));
+      expect(subSpec.env.HERDR_SESSION).toBe(DEFAULT_SPECOVO_HERDR_SESSION);
+      expect(subSpec.env.SPECOVO_HERDR_SESSION).toBe(DEFAULT_SPECOVO_HERDR_SESSION);
+      expect(subSpec.env.HERDR_SOCKET_PATH).toBeUndefined();
+      expect(subSpec.env.HC_SOCKET).toBeUndefined();
       expect(subSpec.env.SPECOVO_PROOF_ARTIFACTS_DIR).toBe(wt.artifactsPath);
+      expect(evaluateMountTableAccess(subSpec, hostHerdrConfigDir)).toMatchObject({
+        visible: true,
+        writable: true,
+      });
+      expect(evaluateMountTableAccess(subSpec, xdgHerdrConfigDir)).toMatchObject({
+        visible: true,
+        writable: true,
+      });
+      expect(evaluateMountTableAccess(subSpec, xdgHerdrStateDir)).toMatchObject({
+        visible: true,
+        writable: true,
+      });
+      // Secrets & sibling projects remain strictly masked even with host Herdr dir bound!
+      expect(evaluateMountTableAccess(subSpec, store.paths.dotEnvPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(subSpec, store.paths.authPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(subSpec, store.paths.feishuConfigPath)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(evaluateMountTableAccess(subSpec, store.paths.projectConfigPath('project-b'))).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(
+        subSpec.mounts.some((m) => m.dest === fakeBotSock),
+      ).toBe(false);
 
-      // 3. `subagent_cli` (external Herdr harness): ONLY `skills/development` read-only, zero `lark-home` / `specovo-bot`
+      // 3. `subagent_cli` (external Herdr harness): ONLY `skills/development` read-only, host Herdr
+      // dir bound, zero `lark-home` / `specovo-bot`
       const cliSpec = await sandbox.buildCommandSpec({
         specovoHome,
         project: projectA,
@@ -297,6 +344,10 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       expect(cliSpec.env.SPECOVO_BOT_SOCK).toBeUndefined();
       expect(cliSpec.env.SPECOVO_BOT_TOKEN).toBeUndefined();
       expect(cliSpec.env.SPECOVO_SKILLS_DIR).toBe(store.paths.developmentSkillsDir);
+      expect(evaluateMountTableAccess(cliSpec, hostHerdrConfigDir)).toMatchObject({
+        visible: true,
+        writable: true,
+      });
       expect(
         cliSpec.mounts.some((m) => m.src && m.src.startsWith(store.paths.larkHomeDir)),
       ).toBe(false);
