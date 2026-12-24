@@ -41,7 +41,7 @@ Compile **100% of settled decisions** into `proposal.md`, `specs/**`, and option
 
 1. **Plan Review Dispatch (Default Before Coding)**:
    - Verify 1:1 `Affected Capabilities` <-> `specs/**` match, stage `spec/changes/<workflow-slug>/` (and moved `spec/grill.md`), and commit: `plan(<workflow-slug>): draft change package` (or `revise change package`).
-   - *(Fast-Track Exception: If a verified group `Maintainer` explicitly asked to skip plan review on a small self-contained change, proceed straight to [../spec-apply/SKILL.md](../spec-apply/SKILL.md) and present the combined plan + verification evidence at final Outcome Acceptance.)*
+   - *(Fast-Track Exception: If the user explicitly asked to skip plan review on a small self-contained change, proceed straight to [../spec-apply/SKILL.md](../spec-apply/SKILL.md).)*
    - Otherwise write the structured TextFold JSON to `/tmp/review-<workflow-slug>.json` (writing human-facing review prose in the thread's conversation language while keeping identifiers/paths in English; flagging any `## Global Updates`, new dependencies, or inferred defaults as `"tier": "yellow"` and routine spec items as `"tier": "green"`) and run:
      ```bash
      specovo-bot card approval --phase plan --file /tmp/review-<workflow-slug>.json

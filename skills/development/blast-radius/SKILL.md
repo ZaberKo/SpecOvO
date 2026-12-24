@@ -32,6 +32,6 @@ Prove the safety fact at the highest reachable level (never over-claim a level):
 1. **`live_app`** *(Highest)*: Exercised end-to-end through the real compiled CLI/service binary against real files/sockets.
 2. **`executed_code`**: Proven by executing an integration test or a disposable `/tmp/blast-probe-$RUN_ID` script importing the real production module (zero mocks on the boundary under proof).
 3. **`trace_walkthrough`**: Line-by-line code trace **only** when an unreachable external system prevents local execution (state the exact external blocker).
-4. **`unproven`**: Could not verify — must be surfaced explicitly for human `Maintainer` sign-off (`🟡` checklist) or fixed before merge.
+4. **`unproven`**: Could not verify — must be surfaced explicitly for human review sign-off (`🟡` checklist) or fixed before merge.
 
 Clean up any `/tmp` probe script/state when done and record `{ safetyFact, proofLevel, commandOrTest, result }` in your verification output.

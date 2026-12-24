@@ -10,7 +10,7 @@ description: >-
 
 # Spec Verify (SpecOvO `Orchestrator`)
 
-Independently verify a completed implementation inside `<worktree>` before `Maintainer` Outcome Acceptance while keeping `Orchestrator` in charge of `Verify ⇄ Apply` transitions, `spec/` integrity, and Feishu Approval Card dispatch.
+Independently verify a completed implementation inside `<worktree>` before human Outcome Acceptance while keeping `Orchestrator` in charge of `Verify ⇄ Apply` transitions, `spec/` integrity, and Feishu Approval Card dispatch.
 
 ## Process
 

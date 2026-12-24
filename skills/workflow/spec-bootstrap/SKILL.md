@@ -11,12 +11,12 @@ description: >-
 
 # Spec Bootstrap (SpecOvO `Orchestrator`)
 
-Establish a clean **Spec-as-Source** baseline inside the workflow's single Git worktree (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/<domain>/<capability>.md`) without freezing accidental bugs, migration residue, or legacy tech debt as permanent rules. Derive observable facts from disk first, align with the user **one focused topic at a time** on top-level scope and governance choices code alone cannot settle, and compile a zero-code baseline change package under `spec/changes/<workflow-slug>/` for `Maintainer` Plan Review before touching living `spec/` files. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and application source code untouched throughout bootstrapping.**
+Establish a clean **Spec-as-Source** baseline inside the workflow's single Git worktree (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/<domain>/<capability>.md`) without freezing accidental bugs, migration residue, or legacy tech debt as permanent rules. Derive observable facts from disk first, align with the user **one focused topic at a time** on top-level scope and governance choices code alone cannot settle, and compile a zero-code baseline change package under `spec/changes/<workflow-slug>/` for user Plan Review before touching living `spec/` files. **Keep `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and application source code untouched throughout bootstrapping.**
 
 ## Core Guardrail: Intent vs. Accidental Implementation
 
 - **Model durable capabilities, not internal code structure**: Organize specs around observable business capabilities (`<domain>/<capability>.md`) and external user/caller contracts — never transcribe private helpers, file layouts, or unrequested internal mechanics into `SHALL`/`MUST` rules.
-- **Never silently bless suspected bugs or ambiguous quirks**: Surface genuine code contradictions or questionable behaviors during the interview (or exclude deprecated legacy modules into `Out of Scope`). When a minor inferred default is left for `Maintainer` confirmation, mark its review item `"tier": "yellow"` when submitting the Plan Review card.
+- **Never silently bless suspected bugs or ambiguous quirks**: Surface genuine code contradictions or questionable behaviors during the interview (or exclude deprecated legacy modules into `Out of Scope`). When a minor inferred default is left for user confirmation, mark its review item `"tier": "yellow"` when submitting the Plan Review card.
 
 ## Process
 

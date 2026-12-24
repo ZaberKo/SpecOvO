@@ -1,17 +1,18 @@
 ---
 name: spec-sync
 description: >-
-  Executed by Orchestrator after verified Maintainer Outcome Acceptance (or Plan
-  Approval on a zero-code baseline/spec change): reconcile concurrent target-branch
-  advances inside the workflow worktree, semantically merge spec/changes/<workflow-slug>/
-  into spec/OVERVIEW.md, spec/CONSTITUTION.md, and spec/specs/**, archive via git mv,
-  merge the worktree branch back onto the target branch (pausing for user confirmation
-  if conflicts require a decision), and finalize via specovo-bot finish.
+  Executed by Orchestrator after Outcome Acceptance (via `[System Approval Verified]`
+  or direct user confirmation in-thread, or after Plan confirmation on a zero-code
+  baseline/spec change): reconcile concurrent target-branch advances inside the
+  workflow worktree, semantically merge spec/changes/<workflow-slug>/ into
+  spec/OVERVIEW.md, spec/CONSTITUTION.md, and spec/specs/**, archive via git mv,
+  merge/deliver the worktree branch onto the requested target branch(es) (pausing for
+  user confirmation if conflicts require a decision), and finalize via specovo-bot finish.
 ---
 
 # Spec Sync & Target-Branch Merge (SpecOvO `Orchestrator`)
 
-Own final Spec synchronization **and** Git merge/delivery once woken by `[System Approval Verified]` (`phase: "acceptance"`, or `phase: "plan"` when `tasks.md` was omitted for a zero-code spec/baseline change), then explicitly close out the workflow via `specovo-bot finish`. **Never call `specovo-bot finish` while any merge conflict or delivery question still needs user confirmation, and never emit magic JSON sentinel blocks in chat replies.**
+Own final Spec synchronization **and** Git merge/delivery once Outcome Acceptance is confirmed (either via `[System Approval Verified]` or direct user confirmation in-thread — including when the user specifies an alternate or additional merge target branch in chat), then explicitly close out the workflow via `specovo-bot finish`. **Never call `specovo-bot finish` while any merge conflict or delivery question still needs user confirmation, and never emit magic JSON sentinel blocks in chat replies.**
 
 ## Process
 
@@ -48,5 +49,5 @@ Own final Spec synchronization **and** Git merge/delivery once woken by `[System
    ```bash
    specovo-bot finish
    ```
-   *(This verifies Maintainer approval, syncs Cloud Docs, removes `worktrees/<workflow-slug>`, unpins and updates the Workflow Card to `Merged`, refreshes the `Project Board`, broadcasts the main-chat `Merged` card, and detaches the workflow so this thread stays ready for follow-up conversation.)*
+   *(This syncs Cloud Docs, locks any unclicked Approval Card, removes `worktrees/<workflow-slug>`, unpins and updates the Workflow Card to `Merged`, refreshes the `Project Board`, broadcasts the main-chat `Merged` card, and detaches the workflow so this thread stays ready for follow-up conversation or additional Git branch merges.)*
 3. Reply concisely in 2 to 3 lines confirming the synced `spec/` paths and `<target-branch>` delivery.

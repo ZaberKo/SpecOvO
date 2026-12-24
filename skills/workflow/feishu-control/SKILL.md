@@ -46,7 +46,7 @@ Run `specovo-bot --help` anytime to inspect usage. Six orthogonal commands:
          {
            "id": "token-ttl",
            "tier": "yellow",
-           "takeaway": "L1 one-sentence decision or verified outcome (always visible; yellow renders a Maintainer confirmation checkbox).",
+           "takeaway": "L1 one-sentence decision or verified outcome (always visible; yellow renders a confirmation checkbox).",
            "key": "L2 rationale, trade-offs, or blast-radius check (expanded by default for yellow, folded for green).",
            "full": "L3 verbatim Spec clauses (plan) or exact executed commands + observed output (acceptance).",
            "screenshots": ["login-flow.png"]
@@ -54,7 +54,7 @@ Run `specovo-bot --help` anytime to inspect usage. Six orthogonal commands:
        ]
      }
      ```
-   - When a `Maintainer` clicks `[ Approve ]` on the card, SpecOvO wakes your session with `[System Approval Verified]`. When someone submits card feedback (`[ Submit Changes ]`), SpecOvO wakes you with `[System Revision Requested]` bundling card text and unresolved Cloud Doc inline comments. If users simply reply in the thread below the card to keep discussing, respond and revise naturally — your next `specovo-bot card approval` call automatically marks the stale card `Superseded`.
+   - Any project group member (all group members are trusted developers; `Maintainer` only holds extra authority over `init` and Project `Config`) can click `[ Approve ]` on the card (waking your session with `[System Approval Verified]`), submit card feedback (`[ Submit Changes ]`, waking you with `[System Revision Requested]` bundling card text and unresolved Cloud Doc inline comments), or simply reply in the thread below the card to approve with custom adjustments (e.g. "approved, merge into `release` instead") or discuss changes — advancing stage or finishing automatically locks any unclicked Approval Card, and publishing a new `card approval` marks the older card `Superseded`.
 
 3. **Initialize a Project Group** (**Unbound Group + Feishu Group `Maintainer` [Group Owner / Group Admin] only**):
    ```bash
@@ -68,7 +68,7 @@ Run `specovo-bot --help` anytime to inspect usage. Six orthogonal commands:
    ```bash
    specovo-bot start <workflow-slug> [--base <ref>]
    ```
-   - Do **not** call this for greetings, capability Q&A, read-only repo inspection, updating `MEMORY.md`, repository-level Git branch housekeeping, or opening config/dashboard cards.
+   - Do **not** call this for greetings, capability Q&A, read-only repo inspection, updating `MEMORY.md`, **direct Git branch operations** (`git merge`, `cherry-pick`, `tag`, `push` across existing branches without new code/spec edits — run those directly in `<repoPath>`), closing another leftover workflow (`specovo-bot finish --abandon <slug>`), or opening config/dashboard cards.
    - Call this as soon as a user proposes building, adding, modifying, refactoring, fixing, or specifying anything in the repository — **including follow-up bug reports or enhancements in the same thread after a previous workflow already merged or closed** (choose a fresh `<workflow-slug>` distinct from prior completed workflows).
    - `<workflow-slug>` is **required** (`^[a-z0-9][a-z0-9-]{1,47}$`, semantic ASCII `kebab-case`). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current repo `HEAD`; if `MEMORY.md` specifies a target development branch such as `dev` that does not exist in the repository yet, create it first via `git branch <branch>` before passing `--base <branch>`). Creates one flattened single Git worktree containing both project code and `spec/`, posts and `Pin`s the in-thread **Workflow Card** (`Grill` stage), and refreshes the pinned `Project Board`; continue directly into `spec-grill` (or `spec-bootstrap` if `spec/OVERVIEW.md` / `spec/CONSTITUTION.md` is uninitialized).
 
@@ -79,21 +79,21 @@ Run `specovo-bot --help` anytime to inspect usage. Six orthogonal commands:
    - Transitions the active workflow's stage on disk (`grill`, `plan`, `apply`, `verify`, `sync`), refreshes `tasks.md` `- [x]` task progress on the pinned in-thread **Workflow Card** (displaying `--note` as the active step summary when provided), and syncs the group's pinned `Project Board` + top `chat_tab` **Project Board Cloud Doc**.
    - Run `specovo-bot stage apply` when entering `Apply` (e.g. fast-track coding or returning from `Verify` for rework) and `specovo-bot stage verify` when `Apply` finishes and independent `Verify` begins (`start`, `card approval`, `[ Approve ]`, and `finish` already update their respective stages automatically).
 
-6. **Finish or Abandon a Workflow** (**Merged Closeout OR Unfinished Abandon, including Cross-Thread Cleanup**):
+6. **Finish or Abandon a Workflow** (**Decoupled Closeout Module — Normal Merged Closeout OR Unfinished Abandon, Including Cross-Thread Cleanup**):
    ```bash
-   # Normal Merged closeout (active workflow in this bound-group thread, after Maintainer [ Approve ] & Git merge):
+   # Normal Merged closeout (active workflow in this bound-group thread, after spec-sync & Git merge/delivery):
    specovo-bot finish [--branch <target-branch>]
 
    # Abandon an unfinished workflow (this thread when <workflow-slug> is omitted, or another thread's workflow by <workflow-slug>):
    specovo-bot finish --abandon [<workflow-slug>] [--project <project>]
    ```
    - **Normal Merged Mode (`specovo-bot finish [--branch <target-branch>]`)**:
-     - Host cryptographically verifies that the workflow received verified `Maintainer` `[ Approve ]` (on `acceptance`, or on `plan` for a zero-code workflow without `tasks.md`), and automatically detects `<target-branch>` and the latest landed commit SHA from Git (pass `--branch <target-branch>` only if merged into a different branch than `start --base`).
-     - Call `specovo-bot finish` **only after** you have completed `spec-sync` AND verified that the worktree's commits are cleanly merged/delivered onto `<target-branch>` (plus any `git push` / PR convention in `MEMORY.md`). If merging hits a conflict requiring user confirmation, **do NOT run `specovo-bot finish` yet** — ask in-thread first.
-     - Syncs the Cloud Docs `spec/` mirror, stops workflow subagents and closes the workflow's `Herdr` workspace, tears down `worktrees/<slug>`, detaches the workflow from this thread (`cwd` returns to `repoPath` while preserving 100% of thread chat history), marks the Workflow Card `Merged` and **`Unpin`s** it, refreshes the pinned `Project Board`, and posts the main-chat `Merged` delivery broadcast.
+     - Pure closeout module (zero rigid backend approval-button lock, so conversational approval without clicking `[ Approve ]`, fast-track small changes, or custom branch/PR deliveries close out cleanly). Automatically detects `<target-branch>` and the latest landed commit SHA from Git (pass `--branch <target-branch>` only if merged/delivered to a different branch than `start --base`).
+     - Call `specovo-bot finish` **only after** you have completed `spec-sync` AND verified that the worktree's commits are cleanly merged/delivered onto the requested branch(es) (plus any `git push` / PR convention in `MEMORY.md`). If merging hits a conflict requiring user confirmation, **do NOT run `specovo-bot finish` yet** — ask in-thread first.
+     - Syncs the Cloud Docs `spec/` mirror, locks any unclicked Approval Card, stops workflow subagents and closes the workflow's `Herdr` workspace, tears down `worktrees/<slug>`, detaches the workflow from this thread (`cwd` returns to `repoPath` while preserving 100% of thread chat history), marks the Workflow Card `Merged` and **`Unpin`s** it, refreshes the pinned `Project Board`, and posts the main-chat `Merged` delivery broadcast.
    - **Abandon Mode (`specovo-bot finish --abandon [<workflow-slug>] [--project <project>]`)**:
-     - Authorized for the workflow's original requester, a Project `Maintainer`, or a `Global Admin` (pass `--project <project>` only in `Global Admin` DM; omit `--project` inside a bound project group). Because `Abandon` permanently deletes unmerged worktree changes, run it only when the user explicitly asks to abandon/close/discard that workflow (otherwise confirm in one short sentence first; when closing another thread's leftover workflow, check `specovo-bot status` first if needed to confirm `<workflow-slug>`).
-     - Identical cleanup to clicking `[ Abandon ]`: stops that workflow's subagents, closes its `Herdr` workspace, deletes `worktrees/<slug>` and its temporary branch, detaches that workflow from its thread, turns its original thread's Workflow Card into the compact `Abandoned` tombstone and **`Unpin`s** it, and refreshes the group's pinned `Project Board` + top `chat_tab` Board Doc (without posting a `Merged` broadcast).
+     - Available to any member of the bound project group (or `Global Admin` in DM with `--project <project>`). Because `Abandon` permanently deletes unmerged worktree changes, run it only when the user explicitly asks to abandon/close/discard that workflow (otherwise confirm in one short sentence first; when closing another thread's leftover workflow, check `specovo-bot status` first if needed to confirm `<workflow-slug>`).
+     - Identical cleanup to clicking `[ Abandon ]`: locks any open Approval Card, stops that workflow's subagents, closes its `Herdr` workspace, deletes `worktrees/<slug>` and its temporary branch, detaches that workflow from its thread, turns its original thread's Workflow Card into the compact `Abandoned` tombstone and **`Unpin`s** it, and refreshes the group's pinned `Project Board` + top `chat_tab` Board Doc (without posting a `Merged` broadcast).
 
 ## Reading Group Chat, Threads & Feishu Docs (`lark-cli --as bot`)
 

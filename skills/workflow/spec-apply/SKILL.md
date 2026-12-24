@@ -17,7 +17,7 @@ Deliver an approved `spec/changes/<workflow-slug>/` package inside `<worktree>` 
 ### 1. Stage Transition (Provisions the Workflow's `Herdr` Workspace) & Zero-Code Check
 
 1. **Zero-Code Shortcut**: Check `<worktree>/spec/changes/<workflow-slug>/tasks.md`. If `tasks.md` is omitted (zero-code `Global Updates` or baseline bootstrap), proceed directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
-2. **Set Workflow Stage to `Apply` FIRST**: Whenever the workflow is not already in `Apply` (for example on a `Maintainer` fast-track skip of Plan Review, or when returning from `Verify` / `Acceptance` for rework or follow-up fixes), **always run `specovo-bot stage apply` before spawning or messaging the coding `Subagent`** — this updates the pinned Workflow Card and ensures the workflow's dedicated `Herdr` workspace (`<project>/<workflow-slug>`) is provisioned:
+2. **Set Workflow Stage to `Apply` FIRST**: Whenever the workflow is not already in `Apply` (for example when the user approves a plan in chat without clicking `[ Approve ]`, asks to fast-track skip Plan Review, or returns from `Verify` / `Acceptance` for rework or follow-up fixes), **always run `specovo-bot stage apply` before spawning or messaging the coding `Subagent`** — this updates the pinned Workflow Card (auto-locking any unclicked Plan Approval Card) and ensures the workflow's dedicated `Herdr` workspace (`<project>/<workflow-slug>`) is provisioned:
    ```bash
    specovo-bot stage apply [--note "<concise rework or coding focus>"]
    ```
