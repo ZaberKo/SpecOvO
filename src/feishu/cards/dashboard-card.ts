@@ -865,6 +865,64 @@ export interface ProjectDashboardControllerOptions {
 
 const CARDKIT_SEQUENCE_EPOCH_MS = 1_700_000_000_000;
 
+const CARD_GONE_ERROR_CODES = new Set([
+  404,
+  230001, // invalid message/param
+  230002, // message not found / recalled
+  230011, // message withdrawn / deleted
+  300309, // card_id not found / expired
+  300310, // card cannot be updated / invalid card
+  300312, // card expired
+]);
+
+function extractFeishuErrorInfo(errorOrRes: unknown): { code?: number; msg: string } {
+  if (errorOrRes && typeof errorOrRes === "object") {
+    const obj = errorOrRes as {
+      code?: unknown;
+      msg?: unknown;
+      message?: unknown;
+      response?: { status?: unknown; data?: { code?: unknown; msg?: unknown } };
+    };
+    const code =
+      typeof obj.code === "number"
+        ? obj.code
+        : typeof obj.response?.data?.code === "number"
+          ? obj.response.data.code
+          : typeof obj.response?.status === "number"
+            ? obj.response.status
+            : undefined;
+    const msg =
+      typeof obj.msg === "string" && obj.msg.trim().length > 0
+        ? obj.msg
+        : typeof obj.response?.data?.msg === "string" && obj.response.data.msg.trim().length > 0
+          ? obj.response.data.msg
+          : typeof obj.message === "string"
+            ? obj.message
+            : "";
+    return { ...(code !== undefined ? { code } : {}), msg };
+  }
+  return { msg: String(errorOrRes ?? "") };
+}
+
+function isSequenceCollisionError(info: { code?: number; msg: string }): boolean {
+  if (info.code === 300301 || info.code === 300317) {
+    return true;
+  }
+  return /\bsequence\b/i.test(info.msg);
+}
+
+function isDeletedOrInvalidCardError(info: { code?: number; msg: string }): boolean {
+  if (isSequenceCollisionError(info)) {
+    return false;
+  }
+  if (info.code !== undefined && CARD_GONE_ERROR_CODES.has(info.code)) {
+    return true;
+  }
+  return /not[\s_-]*found|deleted|recalled|withdrawn|expired|invalid[\s_-]*card|card[\s_-]*(?:id)?[\s_-]*(?:not|does\s+not|no\s+longer|invalid|missing|gone)|message[\s_-]*(?:not|does\s+not|no\s+longer|deleted|recalled|withdrawn|gone)|does\s+not\s+exist|404/i.test(
+    info.msg,
+  );
+}
+
 /**
  * Controller for the auto-maintained pinned **Project Workflows Dashboard Card**
  * paired with the live-synced full-screen **Project Board Cloud Doc** (`chat_tab`).
@@ -936,8 +994,10 @@ export class ProjectDashboardController {
   }
 
   /**
-   * Idempotently ensures the bound project group has 1 pinned Project Workflows Dashboard Card
-   * and an auto-synced full-screen Project Board Cloud Doc mounted on the group's top `chat_tab`.
+   * Idempotently ensures the bound project group has strictly 1 canonical pinned
+   * Project Workflows Dashboard Card (updating in-place when healthy, or self-healing
+   * by creating & pinning a fresh card if the existing pinned card/message was deleted)
+   * paired with an auto-synced full-screen Project Board Cloud Doc on `chat_tab`.
    */
   public async ensureProjectDashboard(
     projectId: string,
@@ -945,44 +1005,15 @@ export class ProjectDashboardController {
     const boardUrl = await this.trySyncBoardDoc(projectId);
     const project = this.store.readProjectConfig(projectId);
     if (project.dashboardCardId && project.dashboardMessageId) {
-      await this.refreshProjectDashboard(projectId);
-      return {
-        cardId: project.dashboardCardId,
-        messageId: project.dashboardMessageId,
-        ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
-      };
+      return this.updateOrHealPinnedDashboard(projectId, boardUrl);
     }
-
-    const card = this.buildCard(projectId, {
-      tab: "active",
-      page: 1,
-      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
-    });
-    const client = this.getClient(projectId);
-    const created = await this.createAndSendCard(client, project.chatId, card);
-
-    this.cardSequences.set(created.cardId, 1);
-    this.pinnedViewState.set(projectId, { tab: "active", page: 1 });
-
-    this.store.updateProjectConfig(projectId, (current) => ({
-      ...current,
-      dashboardCardId: created.cardId,
-      dashboardMessageId: created.messageId,
-    }));
-
-    if (created.messageId) {
-      await this.tryPinMessage(client, created.messageId);
-    }
-
-    return {
-      ...created,
-      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
-    };
+    return this.createAndPinFreshDashboard(projectId, boardUrl);
   }
 
   /**
-   * Updates the project's pinned Project Workflows Dashboard Card in-place and syncs the
-   * full-screen Project Board Cloud Doc + top `chat_tab`.
+   * Updates the project's single canonical pinned Project Workflows Dashboard Card
+   * in-place (self-healing by recreating & pinning if the pinned card was deleted)
+   * and syncs the full-screen Project Board Cloud Doc + top `chat_tab`.
    */
   public async refreshProjectDashboard(projectId: string): Promise<void> {
     const project = this.store.getProject(projectId);
@@ -990,56 +1021,23 @@ export class ProjectDashboardController {
       return;
     }
     const boardUrl = await this.trySyncBoardDoc(projectId);
-    if (!project.dashboardCardId) {
-      await this.ensureProjectDashboard(projectId);
-      return;
-    }
-
-    const view = this.pinnedViewState.get(projectId) ?? { tab: "active", page: 1 };
-    const card = this.buildCard(projectId, {
-      ...view,
-      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
-    });
-    const client = this.getClient(projectId);
-    const nextSeq = this.allocateNextSequence(project.dashboardCardId);
-
-    const res = await client.cardkit.v1.card.update({
-      path: { card_id: project.dashboardCardId },
-      data: {
-        card: {
-          type: "card_json",
-          data: JSON.stringify(card),
-        },
-        sequence: nextSeq,
-        uuid: `dsh_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
-      },
-    });
-    if (res.code !== undefined && res.code !== 0) {
-      throw new Error(
-        `Failed to update pinned Project Dashboard card "${project.dashboardCardId}": ${res.msg ?? String(res.code)}`,
-      );
-    }
+    await this.updateOrHealPinnedDashboard(projectId, boardUrl);
   }
 
   /**
-   * Posts a fresh on-demand interactive Project Dashboard Card to the bound project group.
+   * Ensures and refreshes the single canonical pinned Project Dashboard Card
+   * in the bound project group (self-healing/re-pinning if deleted), rather than
+   * posting extra duplicate Dashboard Cards into sub-threads.
    */
   public async sendDashboardCardToGroup(
     projectId: string,
-    replyToMessageId?: string,
+    _replyToMessageId?: string,
   ): Promise<{ cardId: string; messageId: string }> {
-    const project = this.store.readProjectConfig(projectId);
-    const boardUrl = await this.trySyncBoardDoc(projectId);
-    const card = this.buildCard(projectId, {
-      tab: "active",
-      page: 1,
-      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
-    });
-    const client = this.getClient(projectId);
-    if (replyToMessageId?.trim()) {
-      return this.createAndReplyCard(client, replyToMessageId.trim(), card);
-    }
-    return this.createAndSendCard(client, project.chatId, card);
+    const ensured = await this.ensureProjectDashboard(projectId);
+    return {
+      cardId: ensured.cardId,
+      messageId: ensured.messageId,
+    };
   }
 
   /**
@@ -1147,16 +1145,16 @@ export class ProjectDashboardController {
         };
       }
       const sourceChatId = event.context?.open_chat_id?.trim() || project.chatId;
-      const replyAnchor =
-        event.context?.open_message_id?.trim() || project.dashboardMessageId?.trim();
-      await this.onOpenProjectConfig(projectId, sourceChatId, operatorId, replyAnchor);
       const isDmContext = sourceChatId !== project.chatId;
+      // Never pass dashboardMessageId or open_message_id so clicking [ Config ] on the
+      // pinned Board posts directly in main group chat without turning the Board into a thread.
+      await this.onOpenProjectConfig(projectId, sourceChatId, operatorId, undefined);
       return {
         toast: {
           type: "info",
           content: isDmContext
             ? "Sent Project Config Card to your DM."
-            : "Opened Project Config Card in thread.",
+            : "Opened Project Config Card in group.",
         },
       };
     }
@@ -1463,6 +1461,123 @@ export class ProjectDashboardController {
     return next;
   }
 
+  private bumpSequenceAfterCollision(
+    cardId: string,
+    failedSeq: number,
+    errorMsg: string,
+  ): number {
+    const match = /(?:previous|current|expected|last)[^0-9]*(\d+)/i.exec(errorMsg);
+    const hintedPrev = match ? Number.parseInt(match[1]!, 10) : 0;
+    const bumped = Math.min(
+      2_147_483_647,
+      Math.max(
+        failedSeq + 1,
+        Number.isFinite(hintedPrev) && hintedPrev > 0 ? hintedPrev + 1 : failedSeq + 1,
+        this.allocateNextSequence(cardId),
+      ),
+    );
+    this.cardSequences.set(cardId, bumped);
+    return bumped;
+  }
+
+  private async createAndPinFreshDashboard(
+    projectId: string,
+    boardUrl?: string,
+  ): Promise<{ cardId: string; messageId: string; boardDocUrl?: string }> {
+    const project = this.store.readProjectConfig(projectId);
+    const card = this.buildCard(projectId, {
+      tab: "active",
+      page: 1,
+      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+    });
+    const client = this.getClient(projectId);
+    const created = await this.createAndSendCard(client, project.chatId, card);
+
+    this.cardSequences.set(created.cardId, 1);
+    this.pinnedViewState.set(projectId, { tab: "active", page: 1 });
+
+    this.store.updateProjectConfig(projectId, (current) => ({
+      ...current,
+      dashboardCardId: created.cardId,
+      dashboardMessageId: created.messageId,
+    }));
+
+    if (created.messageId) {
+      await this.tryPinMessage(client, created.messageId);
+    }
+
+    return {
+      ...created,
+      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+    };
+  }
+
+  private async updateOrHealPinnedDashboard(
+    projectId: string,
+    boardUrl?: string,
+  ): Promise<{ cardId: string; messageId: string; boardDocUrl?: string }> {
+    const project = this.store.readProjectConfig(projectId);
+    if (!project.dashboardCardId) {
+      return this.createAndPinFreshDashboard(projectId, boardUrl);
+    }
+
+    const view = this.pinnedViewState.get(projectId) ?? { tab: "active", page: 1 };
+    const card = this.buildCard(projectId, {
+      ...view,
+      ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+    });
+    const client = this.getClient(projectId);
+    const cardId = project.dashboardCardId;
+
+    const attemptUpdate = async (
+      sequence: number,
+    ): Promise<{ ok: true } | { ok: false; info: { code?: number; msg: string } }> => {
+      try {
+        const res = await client.cardkit.v1.card.update({
+          path: { card_id: cardId },
+          data: {
+            card: {
+              type: "card_json",
+              data: JSON.stringify(card),
+            },
+            sequence,
+            uuid: `dsh_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+          },
+        });
+        if (res.code !== undefined && res.code !== 0) {
+          return { ok: false, info: extractFeishuErrorInfo(res) };
+        }
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, info: extractFeishuErrorInfo(error) };
+      }
+    };
+
+    const firstSeq = this.allocateNextSequence(cardId);
+    let outcome = await attemptUpdate(firstSeq);
+
+    if (!outcome.ok && isSequenceCollisionError(outcome.info)) {
+      const bumpedSeq = this.bumpSequenceAfterCollision(cardId, firstSeq, outcome.info.msg);
+      outcome = await attemptUpdate(bumpedSeq);
+    }
+
+    if (outcome.ok) {
+      return {
+        cardId,
+        messageId: project.dashboardMessageId ?? "",
+        ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+      };
+    }
+
+    if (isDeletedOrInvalidCardError(outcome.info)) {
+      return this.createAndPinFreshDashboard(projectId, boardUrl);
+    }
+
+    throw new Error(
+      `Failed to update pinned Project Dashboard card "${cardId}": ${outcome.info.msg || String(outcome.info.code ?? "unknown error")}`,
+    );
+  }
+
   private resolveWebOrigin(): string {
     try {
       return resolveFeishuWebOrigin(this.store.readFeishuConfig());
@@ -1568,48 +1683,6 @@ export class ProjectDashboardController {
     return {
       cardId,
       messageId: sendRes.data?.message_id ?? "",
-    };
-  }
-
-  private async createAndReplyCard(
-    client: FeishuSdkClient,
-    replyToMessageId: string,
-    card: CardKitV2Card,
-  ): Promise<{ cardId: string; messageId: string }> {
-    const createRes = await client.cardkit.v1.card.create({
-      data: {
-        type: "card_json",
-        data: JSON.stringify(card),
-      },
-    });
-    if (createRes.code !== undefined && createRes.code !== 0) {
-      throw new Error(
-        `Failed to create Project Dashboard Card: ${createRes.msg ?? String(createRes.code)}`,
-      );
-    }
-    const cardId = createRes.data?.card_id?.trim();
-    if (!cardId) {
-      throw new Error("CardKit create response missing card_id for Project Dashboard Card");
-    }
-    const replyRes = await client.im.message.reply({
-      path: { message_id: replyToMessageId },
-      data: {
-        msg_type: "interactive",
-        reply_in_thread: true,
-        content: JSON.stringify({
-          type: "card",
-          data: { card_id: cardId },
-        }),
-      },
-    });
-    if (replyRes.code !== undefined && replyRes.code !== 0) {
-      throw new Error(
-        `Failed to reply with Project Dashboard Card: ${replyRes.msg ?? String(replyRes.code)}`,
-      );
-    }
-    return {
-      cardId,
-      messageId: replyRes.data?.message_id ?? "",
     };
   }
 }

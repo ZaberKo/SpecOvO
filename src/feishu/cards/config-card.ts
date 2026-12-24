@@ -49,6 +49,7 @@ export const CONFIG_CARD_ACTIONS = {
   SAVE_ALL: "cfg.save",
   RESET_ALL: "cfg.reset",
   REFRESH: "cfg.refresh",
+  CLOSE: "cfg.close",
 } as const;
 
 export const DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES = 30;
@@ -89,11 +90,11 @@ const UNSET_SENTINEL = "__unset__";
  * Feishu CardKit JSON 2.0 enforces a strict 200-node cap (`code: 300305`)
  * across all `{ tag }` objects in the serialized card tree (including
  * `plain_text` labels inside `select_static.options`, `text_tag` pills,
- * button icons, and Advanced idle timeout inputs).
- * Capping each workflow dropdown at 22 options keeps even worst-case dense
- * Project `+ Advanced` cards strictly <= 195 nodes.
+ * button icons, Advanced idle timeout inputs, and main-chat `[ Close ]`).
+ * Capping each workflow dropdown at 20 options keeps even worst-case dense
+ * Project `+ Advanced` + `dismissible` cards with all 4 roles overridden strictly <= 195 nodes.
  */
-const MAX_WORKFLOW_MODEL_OPTIONS = 22;
+const MAX_WORKFLOW_MODEL_OPTIONS = 20;
 
 const ALLOWED_ADVANCED_WORKFLOW_KEYS = new Set([
   "provider",
@@ -278,6 +279,8 @@ export function createPiAiProviderCatalog(
 
 export interface ConfigCardViewState {
   readonly showAdvanced?: boolean;
+  readonly dismissible?: boolean;
+  readonly openedByOpenId?: string;
 }
 
 export interface BuildConfigCardParams {
@@ -293,6 +296,10 @@ export interface BuildConfigCardParams {
    */
   readonly authenticatedProviders?: readonly string[];
   readonly showAdvanced?: boolean;
+  /** When true (direct main-chat delivery), renders a `[ Close ]` button to delete the temporary card message. */
+  readonly dismissible?: boolean;
+  /** Optional `open_id` of the user who opened a dismissible card (authorized to click `[ Close ]`). */
+  readonly openedByOpenId?: string;
   readonly catalog?: ConfigProviderCatalog;
 }
 
@@ -912,10 +919,14 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       hasNonDefaultIdle,
   );
   const showAdvanced = params.showAdvanced ?? hasExistingAdvanced;
+  const dismissible = Boolean(params.dismissible);
+  const openedByOpenId = params.openedByOpenId?.trim() || undefined;
 
   const basePayload: Record<string, unknown> = {
     scope: params.scope,
     ...(params.projectId ? { projectId: params.projectId } : {}),
+    ...(dismissible ? { dismissible: true } : {}),
+    ...(openedByOpenId ? { openedByOpenId } : {}),
   };
 
   const formElements: CardKitV2NonFormElement[] = [
@@ -1187,6 +1198,34 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
                   },
                 ],
               },
+              ...(dismissible
+                ? [
+                    {
+                      tag: "column" as const,
+                      width: "auto" as const,
+                      vertical_align: "center" as const,
+                      elements: [
+                        {
+                          tag: "button" as const,
+                          element_id: "btn_cfg_cls",
+                          type: "default" as const,
+                          size: "tiny" as const,
+                          text: { tag: "plain_text" as const, content: "Close" },
+                          behaviors: [
+                            {
+                              type: "callback" as const,
+                              value: {
+                                ...basePayload,
+                                action: CONFIG_CARD_ACTIONS.CLOSE,
+                                showAdvanced,
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ]
+                : []),
             ],
           },
         ],
@@ -1505,6 +1544,8 @@ export class ConfigPanelController {
       globalConfig,
       effective,
       ...(viewState?.showAdvanced !== undefined ? { showAdvanced: viewState.showAdvanced } : {}),
+      ...(viewState?.dismissible !== undefined ? { dismissible: viewState.dismissible } : {}),
+      ...(viewState?.openedByOpenId ? { openedByOpenId: viewState.openedByOpenId } : {}),
       catalog: this.catalog,
     });
   }
@@ -1530,6 +1571,8 @@ export class ConfigPanelController {
       ...(projectOverrideConfig ? { projectOverrideConfig } : {}),
       effective,
       ...(viewState?.showAdvanced !== undefined ? { showAdvanced: viewState.showAdvanced } : {}),
+      ...(viewState?.dismissible !== undefined ? { dismissible: viewState.dismissible } : {}),
+      ...(viewState?.openedByOpenId ? { openedByOpenId: viewState.openedByOpenId } : {}),
       catalog: this.catalog,
     });
   }
@@ -1571,22 +1614,47 @@ export class ConfigPanelController {
   }
 
   /**
-   * Posts the interactive Project Config Card inside the active sub-thread
-   * (`replyToMessageId`, or the pinned Dashboard Card's sub-thread `dashboardMessageId`
-   * when omitted) so the main group chat timeline stays clean.
+   * Posts the interactive Project Config Card in a bound project group:
+   * - When `replyToMessageId` is provided (and is not the pinned Dashboard Card itself),
+   *   replies inside that active sub-thread (`reply_in_thread: true`).
+   * - When `replyToMessageId` is omitted (direct main-chat delivery, e.g. from clicking
+   *   `[ Config ]` on the pinned Project Board), posts a full-width dismissible card
+   *   directly to `project.chatId` with a `[ Close ]` button so the pinned board is
+   *   never turned into a Feishu thread.
    */
   public async sendProjectConfigCardToGroup(
     projectId: string,
     replyToMessageId?: string,
+    openedByOpenId?: string,
   ): Promise<{ cardId: string; messageId: string }> {
     const project = this.store.readProjectConfig(projectId);
-    const card = this.buildProjectConfigCard(projectId);
+    const trimmedReply = replyToMessageId?.trim();
+    const replyAnchor =
+      trimmedReply && trimmedReply !== project.dashboardMessageId?.trim()
+        ? trimmedReply
+        : undefined;
+    const isDirectMainChat = !replyAnchor;
+    const cleanOpener = openedByOpenId?.trim() || undefined;
+    const card = this.buildProjectConfigCard(projectId, {
+      ...(isDirectMainChat ? { dismissible: true } : {}),
+      ...(isDirectMainChat && cleanOpener ? { openedByOpenId: cleanOpener } : {}),
+    });
     const client = this.getClient(projectId);
-    const threadAnchor = replyToMessageId?.trim() || project.dashboardMessageId?.trim();
-    if (threadAnchor) {
-      return this.createAndReplyCard(client, threadAnchor, card);
+    if (replyAnchor) {
+      return this.createAndReplyCard(client, replyAnchor, card);
     }
     return this.createAndSendCard(client, "chat_id", project.chatId, card);
+  }
+
+  /**
+   * Convenience wrapper that posts a full-width dismissible Project Config Card
+   * directly to the project's main group chat (`project.chatId`) with a `[ Close ]` button.
+   */
+  public async sendProjectConfigCardDirectToGroup(
+    projectId: string,
+    openedByOpenId?: string,
+  ): Promise<{ cardId: string; messageId: string }> {
+    return this.sendProjectConfigCardToGroup(projectId, undefined, openedByOpenId);
   }
 
   /**
@@ -1612,11 +1680,75 @@ export class ConfigPanelController {
     }
 
     const showAdvanced = parseOptionalBoolean(value.showAdvanced);
+    const dismissible = parseOptionalBoolean(value.dismissible);
+    const openedByOpenId =
+      typeof value.openedByOpenId === "string" && value.openedByOpenId.trim().length > 0
+        ? value.openedByOpenId.trim()
+        : undefined;
 
-    const renderCurrent = (viewState?: ConfigCardViewState): CardKitV2Card =>
-      scope === "global"
-        ? this.buildGlobalConfigCard(viewState)
-        : this.buildProjectConfigCard(projectId!, viewState);
+    const preservedDismissState: ConfigCardViewState = {
+      ...(dismissible ? { dismissible: true } : {}),
+      ...(openedByOpenId ? { openedByOpenId } : {}),
+    };
+
+    const renderCurrent = (viewState?: ConfigCardViewState): CardKitV2Card => {
+      const merged: ConfigCardViewState = {
+        ...preservedDismissState,
+        ...viewState,
+      };
+      return scope === "global"
+        ? this.buildGlobalConfigCard(merged)
+        : this.buildProjectConfigCard(projectId!, merged);
+    };
+
+    if (action === CONFIG_CARD_ACTIONS.CLOSE) {
+      const closeAuthErr = this.verifyCloseAuthority(
+        scope,
+        projectId,
+        operatorId,
+        openedByOpenId,
+      );
+      if (closeAuthErr) {
+        return {
+          toast: { type: "error", content: closeAuthErr },
+        };
+      }
+      const openMessageId = event.context?.open_message_id?.trim();
+      if (openMessageId) {
+        try {
+          const client = this.getClient(scope === "project" ? projectId : undefined);
+          const msgApi = client?.im?.message as
+            | {
+                delete?: (payload: { path: { message_id: string } }) => Promise<unknown>;
+              }
+            | undefined;
+          if (typeof msgApi?.delete === "function") {
+            await msgApi.delete({ path: { message_id: openMessageId } });
+          } else {
+            const reqClient = client as {
+              request?: (req: { method: string; url: string }) => Promise<unknown>;
+            };
+            if (typeof reqClient?.request === "function") {
+              await reqClient.request({
+                method: "DELETE",
+                url: `/open-apis/im/v1/messages/${encodeURIComponent(openMessageId)}`,
+              });
+            }
+          }
+        } catch {
+          // Degrade gracefully if delete is unsupported on a minimal mock client or message is already gone.
+        }
+      }
+      return {
+        toast: {
+          type: "info",
+          content:
+            scope === "project"
+              ? "Closed Project Config Card."
+              : "Closed Global Config Card.",
+        },
+      };
+    }
 
     if (action === CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED) {
       return {
@@ -1675,6 +1807,31 @@ export class ConfigPanelController {
     } catch {
       return false;
     }
+  }
+
+  private verifyCloseAuthority(
+    scope: ConfigCardScope,
+    projectId: string | undefined,
+    operatorId: string,
+    openedByOpenId: string | undefined,
+  ): string | undefined {
+    if (!operatorId) {
+      return "Permission denied: missing Feishu operator open_id.";
+    }
+    if (openedByOpenId && operatorId === openedByOpenId) {
+      return undefined;
+    }
+    if (this.isAuthorizedGlobalAdmin(operatorId)) {
+      return undefined;
+    }
+    if (scope === "project" && projectId) {
+      const project = this.store.getProject(projectId);
+      if (project && isVerifiedMaintainer(project, operatorId)) {
+        return undefined;
+      }
+      return "Permission denied: Only a Project Maintainer, Global Admin, or the user who opened this card may close it.";
+    }
+    return "Permission denied: Only a Global Admin or the user who opened this card may close it.";
   }
 
   private verifyMutationAuthority(

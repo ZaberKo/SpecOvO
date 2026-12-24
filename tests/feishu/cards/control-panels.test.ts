@@ -72,6 +72,8 @@ function createPanelMockClient() {
     text?: string;
   }> = [];
   const pinnedMessageIds: string[] = [];
+  const deletedMessageIds: string[] = [];
+  const deletedCardIds = new Set<string>();
 
   const client = {
     request: async (req: { method?: string; url?: string; data?: Record<string, unknown> }) => {
@@ -82,6 +84,13 @@ function createPanelMockClient() {
         const msgId = String(req.data?.message_id ?? "");
         if (msgId) {
           pinnedMessageIds.push(msgId);
+        }
+        return { code: 0, data: {} };
+      }
+      if (req.method === "DELETE" && req.url?.startsWith("/open-apis/im/v1/messages/")) {
+        const msgId = decodeURIComponent(req.url.slice("/open-apis/im/v1/messages/".length));
+        if (msgId) {
+          deletedMessageIds.push(msgId);
         }
         return { code: 0, data: {} };
       }
@@ -104,6 +113,12 @@ function createPanelMockClient() {
           }) => {
             const parsed = JSON.parse(payload.data.card.data) as CardKitV2Card;
             assertValidCardV2Schema(parsed);
+            if (deletedCardIds.has(payload.path.card_id)) {
+              return {
+                code: 300309,
+                msg: `card "${payload.path.card_id}" not found (deleted)`,
+              };
+            }
             const prevSeq = lastSequenceByCard.get(payload.path.card_id) ?? 0;
             if (
               !Number.isInteger(payload.data.sequence) ||
@@ -216,6 +231,10 @@ function createPanelMockClient() {
           });
           return { code: 0, data: { message_id: messageId } };
         },
+        delete: async (payload: { path: { message_id: string } }) => {
+          deletedMessageIds.push(payload.path.message_id);
+          return { code: 0, data: {} };
+        },
       },
       chat: {
         get: async () => ({
@@ -240,7 +259,17 @@ function createPanelMockClient() {
     },
   } as unknown as FeishuSdkClient;
 
-  return { client, createdCards, updatedCards, sentMessages, repliedMessages, pinnedMessageIds };
+  return {
+    client,
+    createdCards,
+    updatedCards,
+    sentMessages,
+    repliedMessages,
+    pinnedMessageIds,
+    deletedMessageIds,
+    deletedCardIds,
+    lastSequenceByCard,
+  };
 }
 
 function extractRenderedFormDefaults(card: CardKitV2Card): Record<string, string> {
@@ -867,17 +896,42 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(invalidHerdrRes.toast?.type).toBe("error");
     expect(invalidHerdrRes.toast?.content).toContain("Herdr Idle Timeout");
 
+    // Direct main-chat delivery (omitted replyToMessageId or direct helper) posts directly to
+    // project.chatId with `[ Close ]` (NEVER replying onto dashboardMessageId); explicit sub-thread
+    // anchor replies in-thread without `[ Close ]`.
     store.updateProjectConfig("demo-app", (c) => ({
       ...c,
       dashboardMessageId: "om_pinned_dash_1",
     }));
     const repliesBefore = mock.repliedMessages.length;
-    await controller.sendProjectConfigCardToGroup("demo-app");
+    const sentBeforeDirect = mock.sentMessages.length;
+    const directSent = await controller.sendProjectConfigCardDirectToGroup("demo-app", "ou_maint_a");
+    expect(mock.repliedMessages.length).toBe(repliesBefore);
+    expect(mock.sentMessages.length).toBe(sentBeforeDirect + 1);
+    expect(mock.sentMessages.at(-1)?.receiveIdType).toBe("chat_id");
+    expect(mock.sentMessages.at(-1)?.receiveId).toBe("oc_demo_chat");
+    expect(
+      findElementById(mock.createdCards.get(directSent.cardId)!.body.elements, "btn_cfg_cls"),
+    ).toMatchObject({
+      tag: "button",
+      type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "Close" },
+    });
+
+    const threadSent = await controller.sendProjectConfigCardToGroup(
+      "demo-app",
+      "om_active_thread_1",
+    );
     expect(mock.repliedMessages.length).toBe(repliesBefore + 1);
-    expect(mock.repliedMessages.at(-1)?.replyToMessageId).toBe("om_pinned_dash_1");
+    expect(mock.repliedMessages.at(-1)?.replyToMessageId).toBe("om_active_thread_1");
+    expect(
+      findElementById(mock.createdCards.get(threadSent.cardId)!.body.elements, "btn_cfg_cls"),
+    ).toBeUndefined();
 
     // 10. Worst-case dense auth.json (openrouter + amazon-bedrock + openai + deepseek + zai) + `+ Advanced`
-    //     stays strictly <= 200 Feishu CardKit tag nodes AND preserves compact providers (deepseek & zai) fairly!
+    //     + `dismissible: true` with ALL 4 roles overridden stays strictly <= 195 (and <= 200) Feishu CardKit
+    //     tag nodes AND preserves compact providers (deepseek & zai) fairly!
     fs.writeFileSync(
       piAuthPath,
       JSON.stringify({
@@ -900,13 +954,61 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(denseSelect?.options.some((o) => o.value.startsWith("zai/"))).toBe(true);
     expect(denseSelect?.options.some((o) => o.value.startsWith("openrouter/"))).toBe(true);
 
-    const denseProject = controller.buildProjectConfigCard("demo-app", { showAdvanced: true });
+    // Override ALL 4 roles on demo-app to exercise the absolute worst-case tag node count
+    store.writeProjectOverrideConfig("demo-app", {
+      workflow: {
+        orchestrator: {
+          provider: "deepseek",
+          model: "deepseek-reasoner",
+          thinkingLevel: "high",
+          maxTurns: 25,
+        },
+        subagent: {
+          provider: "zai",
+          model: "glm-4.5",
+          thinkingLevel: "medium",
+          maxTurns: 15,
+        },
+        idleTimeoutMinutes: 45,
+      },
+      development: {
+        coder: {
+          harness: "codex",
+          model: "gpt-5-codex",
+          thinkingLevel: "high",
+          permission: "auto",
+          args: ["--full-auto"],
+        },
+        reviewer: {
+          harness: "claude",
+          model: "claude-sonnet-4-5",
+          thinkingLevel: "medium",
+          permission: "ask",
+          args: ["--max-turns", "10"],
+        },
+        herdrIdleTimeoutMinutes: 20,
+      },
+    });
+    const denseProject = controller.buildProjectConfigCard("demo-app", {
+      showAdvanced: true,
+      dismissible: true,
+      openedByOpenId: "ou_maint_a",
+    });
     expect(denseProject.header).toBeUndefined();
     expect(findElementById(denseProject.body.elements, "cfg_title")).toMatchObject({
       tag: "markdown",
       content: expect.stringContaining("<text_tag color='turquoise'>Project Overrides</text_tag>"),
     });
+    expect(findElementById(denseProject.body.elements, "btn_cfg_cls")).toMatchObject({
+      tag: "button",
+      type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "Close" },
+    });
+    expect(countCardKitTagNodes(denseProject)).toBeLessThanOrEqual(195);
     expect(countCardKitTagNodes(denseProject)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+    // Clean up overrides for downstream checks
+    store.writeProjectOverrideConfig("demo-app", {});
 
     // 11. Custom provider/model override via `+ Advanced` saves cleanly and keeps the value selected (tagged not in auth.json)
     const saveNicheRes = await controller.handleCardAction({
@@ -1773,11 +1875,16 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       );
       expect(cfgReply).toBeTruthy();
 
+      const boardRepliesBefore = mock.repliedMessages.filter(
+        (m) =>
+          m.cardId &&
+          JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · demo-app"),
+      ).length;
       faux.setResponses([
         fauxAssistantMessage([fauxToolCall("bash", { command: "specovo-bot card dashboard" })], {
           stopReason: "toolUse",
         }),
-        fauxAssistantMessage("已为你发送项目进度看板。"),
+        fauxAssistantMessage("已为你刷新群内置顶的项目进度看板。"),
       ]);
       await gateway.router.handleIncomingEvent({
         event_id: "evt_grp_board",
@@ -1791,12 +1898,26 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           mentions: [{ key: "@_user_1", id: { open_id: "ou_bot_specovo" }, name: "SpecOvO" }],
         },
       });
-      const boardReply = mock.repliedMessages.find(
+      // Bound-group `specovo-bot card dashboard` ensures/updates the single canonical pinned board
+      // in main group chat (`project.chatId`) rather than creating duplicate Dashboard Cards in sub-threads!
+      const pinnedDemoAfterBoard = store.readProjectConfig("demo-app");
+      expect(pinnedDemoAfterBoard.dashboardCardId).toBeTruthy();
+      expect(pinnedDemoAfterBoard.dashboardMessageId).toBeTruthy();
+      expect(mock.pinnedMessageIds).toContain(pinnedDemoAfterBoard.dashboardMessageId);
+      expect(
+        mock.sentMessages.some(
+          (m) =>
+            m.messageId === pinnedDemoAfterBoard.dashboardMessageId &&
+            m.receiveIdType === "chat_id" &&
+            m.receiveId === "oc_demo_chat",
+        ),
+      ).toBe(true);
+      const boardRepliesAfter = mock.repliedMessages.filter(
         (m) =>
           m.cardId &&
           JSON.stringify(mock.createdCards.get(m.cardId)).includes("Project Dashboard · demo-app"),
-      );
-      expect(boardReply).toBeTruthy();
+      ).length;
+      expect(boardRepliesAfter).toBe(boardRepliesBefore);
 
       // Still ZERO workflow states created for greetings, config, or dashboard!
       expect(store.listWorkflowSlugs("demo-app")).toEqual([]);
@@ -1849,5 +1970,259 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     } finally {
       await daemon.stop();
     }
+  });
+
+  it("posts dismissible Project Config Card directly in main group chat on pinned Board [ Config ], preserves [ Close ] across Save/+Advanced, and deletes on authorized [ Close ]", async () => {
+    const { store } = makeSeededStore("main-chat-config-close");
+    const mock = createPanelMockClient();
+
+    const configPanel = new ConfigPanelController({
+      store,
+      getClient: () => mock.client,
+    });
+
+    const openConfigCalls: Array<{
+      projectId: string;
+      chatId?: string;
+      operatorId?: string;
+      replyToMessageId?: string;
+    }> = [];
+
+    const dashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+      onOpenProjectConfig: async (projectId, chatId, operatorId, replyToMessageId) => {
+        openConfigCalls.push({ projectId, chatId, operatorId, replyToMessageId });
+        const proj = store.getProject(projectId);
+        if (operatorId && chatId && proj && chatId !== proj.chatId) {
+          await configPanel.sendProjectConfigCardDm(projectId, operatorId);
+          return;
+        }
+        await configPanel.sendProjectConfigCardToGroup(projectId, replyToMessageId, operatorId);
+      },
+    });
+
+    const pinned = await dashboard.ensureProjectDashboard("demo-app");
+    const repliesBefore = mock.repliedMessages.length;
+    const sentBefore = mock.sentMessages.length;
+
+    // 1. Clicking `[ Config ]` on the pinned Dashboard Card in main group chat passes `replyToMessageId: undefined`,
+    //    posts directly to `project.chatId` via `im.message.create` (ZERO `im.message.reply` on `dashboardMessageId`!),
+    //    returns group toast, and renders bordered `[ Close ]` (`btn_cfg_cls`).
+    const openRes = await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: pinned.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(openRes.toast).toEqual({
+      type: "info",
+      content: "Opened Project Config Card in group.",
+    });
+    expect(openConfigCalls).toEqual([
+      {
+        projectId: "demo-app",
+        chatId: "oc_demo_chat",
+        operatorId: "ou_member_1",
+        replyToMessageId: undefined,
+      },
+    ]);
+    expect(mock.repliedMessages.length).toBe(repliesBefore);
+    expect(mock.sentMessages.length).toBe(sentBefore + 1);
+    const postedConfigMsg = mock.sentMessages.at(-1)!;
+    expect(postedConfigMsg.receiveIdType).toBe("chat_id");
+    expect(postedConfigMsg.receiveId).toBe("oc_demo_chat");
+
+    const postedConfigCard = mock.createdCards.get(postedConfigMsg.cardId!)!;
+    const closeBtn = findElementById(postedConfigCard.body.elements, "btn_cfg_cls");
+    expect(closeBtn).toMatchObject({
+      tag: "button",
+      type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "Close" },
+    });
+
+    // 2. Toggling `+ Advanced` and clicking `Save` both preserve `[ Close ]` (`btn_cfg_cls`) and `openedByOpenId`!
+    const advBtn = findElementById(postedConfigCard.body.elements, "btn_cfg_adv");
+    expect(advBtn?.tag).toBe("button");
+    const advCallbackVal =
+      advBtn?.tag === "button" && advBtn.behaviors?.[0]?.type === "callback"
+        ? advBtn.behaviors[0].value
+        : {};
+    expect(advCallbackVal).toMatchObject({
+      dismissible: true,
+      openedByOpenId: "ou_member_1",
+    });
+
+    const toggledAdv = await configPanel.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_message_id: postedConfigMsg.messageId },
+      action: { value: advCallbackVal },
+    });
+    const advCard = toggledAdv.card!.data;
+    expect(findElementById(advCard.body.elements, "btn_cfg_cls")).toBeDefined();
+    expect(findElementById(advCard.body.elements, "w_idle")).toBeDefined();
+
+    const saveBtn = findElementById(advCard.body.elements, "btn_cfg_save");
+    const saveCallbackVal =
+      saveBtn?.tag === "button" && saveBtn.behaviors?.[0]?.type === "callback"
+        ? saveBtn.behaviors[0].value
+        : {};
+    const savedRes = await configPanel.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_message_id: postedConfigMsg.messageId },
+      action: {
+        value: saveCallbackVal,
+        form_value: {
+          ...extractRenderedFormDefaults(advCard),
+          c_hrn: "codex",
+          c_mdl: "gpt-5-codex",
+        },
+      },
+    });
+    expect(savedRes.toast?.type).toBe("success");
+    const savedCard = savedRes.card!.data;
+    expect(findElementById(savedCard.body.elements, "btn_cfg_cls")).toBeDefined();
+    const closeAfterSaveBtn = findElementById(savedCard.body.elements, "btn_cfg_cls");
+    const closeAfterSaveVal =
+      closeAfterSaveBtn?.tag === "button" &&
+      closeAfterSaveBtn.behaviors?.[0]?.type === "callback"
+        ? closeAfterSaveBtn.behaviors[0].value
+        : {};
+    expect(closeAfterSaveVal).toMatchObject({
+      action: CONFIG_CARD_ACTIONS.CLOSE,
+      dismissible: true,
+      openedByOpenId: "ou_member_1",
+    });
+
+    // 3. Unrelated member (`ou_member_2`) is blocked from closing `ou_member_1`'s Config Card
+    const unauthorizedClose = await configPanel.handleCardAction({
+      operator: { open_id: "ou_member_2" },
+      context: { open_message_id: postedConfigMsg.messageId },
+      action: { value: closeAfterSaveVal },
+    });
+    expect(unauthorizedClose.toast?.type).toBe("error");
+    expect(mock.deletedMessageIds).toEqual([]);
+
+    // 4. Opener (`ou_member_1`) CAN close the temporary Config Card -> deletes via `im.message.delete`
+    const openerClose = await configPanel.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      context: { open_message_id: postedConfigMsg.messageId },
+      action: { value: closeAfterSaveVal },
+    });
+    expect(openerClose.toast).toEqual({
+      type: "info",
+      content: "Closed Project Config Card.",
+    });
+    expect(mock.deletedMessageIds).toEqual([postedConfigMsg.messageId]);
+
+    // 5. Maintainer (`ou_maint_a`) can also close any project Config Card, and fallback to `client.request(DELETE)` works when `im.message.delete` is absent
+    const requestFallbackDeleted: string[] = [];
+    const fallbackClient = {
+      request: async (req: { method: string; url: string }) => {
+        if (req.method === "DELETE") {
+          requestFallbackDeleted.push(req.url);
+        }
+        return { code: 0, data: {} };
+      },
+      im: { message: {} },
+    } as unknown as FeishuSdkClient;
+    const fallbackController = new ConfigPanelController({
+      store,
+      getClient: () => fallbackClient,
+    });
+    const maintClose = await fallbackController.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_message_id: "om_temp_cfg_2" },
+      action: { value: closeAfterSaveVal },
+    });
+    expect(maintClose.toast).toEqual({
+      type: "info",
+      content: "Closed Project Config Card.",
+    });
+    expect(requestFallbackDeleted).toEqual(["/open-apis/im/v1/messages/om_temp_cfg_2"]);
+  });
+
+  it("enforces strictly 1 canonical pinned Project Board per project and self-heals when the pinned card is deleted", async () => {
+    const { store } = makeSeededStore("single-canonical-board");
+    const mock = createPanelMockClient();
+
+    const dashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+    });
+
+    // 1. First `ensureProjectDashboard` creates & pins 1 board directly in `project.chatId`
+    const first = await dashboard.ensureProjectDashboard("demo-app");
+    expect(first.cardId).toBe("card_1");
+    expect(mock.sentMessages).toHaveLength(1);
+    expect(mock.repliedMessages).toHaveLength(0);
+    expect(mock.pinnedMessageIds).toEqual([first.messageId]);
+
+    // 2. Repeated `ensureProjectDashboard` and `sendDashboardCardToGroup` (even with a sub-thread reply anchor)
+    //    update the SAME pinned board in-place — zero extra messages and zero thread duplicates!
+    const second = await dashboard.ensureProjectDashboard("demo-app");
+    expect(second.cardId).toBe(first.cardId);
+    expect(second.messageId).toBe(first.messageId);
+    expect(mock.sentMessages).toHaveLength(1);
+    expect(mock.repliedMessages).toHaveLength(0);
+    expect(mock.updatedCards.get(first.cardId)?.length).toBe(1);
+
+    const viaGroupSend = await dashboard.sendDashboardCardToGroup("demo-app", "om_some_thread");
+    expect(viaGroupSend.cardId).toBe(first.cardId);
+    expect(viaGroupSend.messageId).toBe(first.messageId);
+    expect(mock.sentMessages).toHaveLength(1);
+    expect(mock.repliedMessages).toHaveLength(0);
+    expect(mock.updatedCards.get(first.cardId)?.length).toBe(2);
+
+    // 3. Transient sequence collision (`code: 300301`) bumps sequence once and recovers in-place WITHOUT duplicating!
+    const currentLastSeq = mock.lastSequenceByCard.get(first.cardId) ?? 2;
+    mock.lastSequenceByCard.set(first.cardId, currentLastSeq + 500);
+    await dashboard.refreshProjectDashboard("demo-app");
+    expect(mock.sentMessages).toHaveLength(1);
+    expect(store.readProjectConfig("demo-app").dashboardCardId).toBe(first.cardId);
+    expect(mock.updatedCards.get(first.cardId)?.length).toBe(3);
+
+    // 4. Simulate the pinned board being deleted in Feishu (`cardkit.v1.card.update` returns `code: 300309`) ->
+    //    `refreshProjectDashboard` automatically self-heals: creates & sends fresh board to `project.chatId`,
+    //    pins it, and persists the new `dashboardCardId` + `dashboardMessageId` into `project.jsonc`!
+    mock.deletedCardIds.add(first.cardId);
+    await dashboard.refreshProjectDashboard("demo-app");
+    const healedAfterRefresh = store.readProjectConfig("demo-app");
+    expect(healedAfterRefresh.dashboardCardId).toBe("card_2");
+    expect(healedAfterRefresh.dashboardMessageId).not.toBe(first.messageId);
+    expect(mock.sentMessages).toHaveLength(2);
+    expect(mock.sentMessages.at(-1)?.receiveIdType).toBe("chat_id");
+    expect(mock.sentMessages.at(-1)?.receiveId).toBe("oc_demo_chat");
+    expect(mock.repliedMessages).toHaveLength(0);
+    expect(mock.pinnedMessageIds).toEqual([first.messageId, healedAfterRefresh.dashboardMessageId]);
+
+    // 5. Simulate `ensureProjectDashboard` / `sendDashboardCardToGroup` hitting a thrown "card deleted" error ->
+    //    also self-heals cleanly and returns the fresh `{ cardId, messageId }`!
+    const origUpdate = mock.client.cardkit.v1.card.update;
+    mock.client.cardkit.v1.card.update = async (payload) => {
+      if (payload?.path?.card_id === healedAfterRefresh.dashboardCardId) {
+        throw new Error("Feishu API error: card has been deleted");
+      }
+      return origUpdate(payload);
+    };
+    const healedEnsure = await dashboard.sendDashboardCardToGroup("demo-app", "om_another_thread");
+    mock.client.cardkit.v1.card.update = origUpdate;
+    expect(healedEnsure.cardId).toBe("card_3");
+    expect(healedEnsure.messageId).not.toBe(healedAfterRefresh.dashboardMessageId);
+    expect(store.readProjectConfig("demo-app")).toMatchObject({
+      dashboardCardId: healedEnsure.cardId,
+      dashboardMessageId: healedEnsure.messageId,
+    });
+    expect(mock.pinnedMessageIds).toContain(healedEnsure.messageId);
+    expect(mock.repliedMessages).toHaveLength(0);
   });
 });
