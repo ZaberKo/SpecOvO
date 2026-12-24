@@ -87,7 +87,10 @@ SpecOvO runs headlessly under the Feishu Bot identity — **always pass `--as bo
   ```bash
   lark-cli im +messages-search --chat-id <chatId> --query "<keyword>" --as bot
   ```
-- **Rules**: `--concise` and `--json` are mutually exclusive; **never** send chat replies via `lark-cli im` (SpecOvO streams your reply card automatically); **never** scrape internal `durable/*.jsonl` logs with Python scripts to inspect Feishu chat; and **never** tell the user you cannot see earlier group conversations when you can pull them directly via `lark-cli im --as bot`.
+- **Rules**: `--concise` and `--json` are mutually exclusive; **never** send chat replies via `lark-cli im` (SpecOvO streams your reply card automatically); and **never** tell the user you cannot see earlier group conversations when you can pull them directly via `lark-cli im --as bot`.
+- **Two Complementary History Sources**:
+  1. **Human Feishu Group & Cross-Thread Conversations**: Prefer `lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions` (fast clean Markdown including un-`@`mentioned main-group messages and all thread replies).
+  2. **This Project's Own `pi-durable` Agent Execution History**: Read-only `<projectDir>/durable/<base64url(threadId)>/main.jsonl` (`pi.user`, `pi.assistant`, `pi.tool-result`) and `<projectDir>/state/<workflow-slug>.jsonc` are mounted inside this project's `bwrap` sandbox (strictly isolated to this project only). Inspect them whenever you need to audit your own past agent reasoning, tool outputs, or subagent runs in this project, while never exposing host filesystem paths or `.jsonl` filenames in user-facing Feishu replies.
 
 ## Shared Project Memory (`MEMORY.md`) & Project Sandbox Freedom
 
