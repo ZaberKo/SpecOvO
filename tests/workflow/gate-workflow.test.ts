@@ -144,7 +144,21 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(zoomRes.card?.data).toBeTruthy();
       expect(JSON.stringify(zoomRes.card?.data)).toContain('uFEFF');
 
-      const memberApproveDenied = await runtime.handleCardAction({
+      // Non-group outsider clicking `[ Approve ]` is deterministically denied!
+      const outsiderApproveDenied = await runtime.handleCardAction({
+        operator: { open_id: 'ou_outsider', name: 'Outsider' },
+        action: {
+          value: {
+            approvalSessionId: planSub.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      expect(outsiderApproveDenied.toast?.type).toBe('error');
+      expect(outsiderApproveDenied.toast?.content).toContain('Permission denied');
+
+      // 4. Both Member and Maintainer pass permission checks, but clicking `[ Approve ]` before ticking `🟡` checker is blocked!
+      const memberUntickedApprove = await runtime.handleCardAction({
         operator: { open_id: 'ou_member_1', name: 'Alice Dev' },
         action: {
           value: {
@@ -153,10 +167,8 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
           },
         },
       });
-      expect(memberApproveDenied.toast?.type).toBe('error');
-      expect(memberApproveDenied.toast?.content).toContain('Maintainer');
+      expect(memberUntickedApprove.toast?.type).toBe('warning');
 
-      // 4. Maintainer clicking `[ Approve ]` before ticking `🟡` checker is blocked!
       const untickedApprove = await runtime.handleCardAction({
         operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
         action: {
@@ -236,15 +248,6 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(codingState.approvalState.gate1?.approvedBy).toBe('ou_maint_a');
       expect(seenWakePrompts[0]).toContain('[System Approval Verified]');
       expect(seenWakePrompts[0]).toContain('phase: plan');
-
-      // 4b. Attempting `finishWorkflow` BEFORE Maintainer acceptance approval (even with gate1 approved + tasks.md present) MUST fail closed!
-      await expect(
-        runtime.gate.finishWorkflow({
-          projectId: 'export-svc',
-          slug: 'add-csv-export',
-          operatorId: 'ou_maint_a',
-        }),
-      ).rejects.toThrow(/verified Project Maintainer approval/);
 
       // 5. Simulate coding commit inside the single flattened worktree and post Outcome Acceptance card
       await fs.writeFile(
@@ -342,23 +345,23 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       // Living `<repo>/spec/` Cloud Docs mirror was synced and change folder moved to archive
       expect(sb.feishu.movedFolders.length).toBeGreaterThanOrEqual(1);
 
-      // 7. Maintainer executes single-repo Revert -> reverts both code and `<repo>/spec/` atomically!
-      const nonMaintRevert = await runtime.gate.revertMergedTask({
+      // 7. Non-group outsider is denied on Revert; bound-group Member (`ou_member_1`) executes single-repo Revert atomically!
+      const outsiderRevert = await runtime.gate.revertMergedTask({
+        projectId: 'export-svc',
+        taskSlug: 'add-csv-export',
+        operatorId: 'ou_outsider',
+        codeCommitSha: mergedState.codeCommitSha,
+      });
+      expect(outsiderRevert.ok).toBe(false);
+
+      const memberRevert = await runtime.gate.revertMergedTask({
         projectId: 'export-svc',
         taskSlug: 'add-csv-export',
         operatorId: 'ou_member_1',
         codeCommitSha: mergedState.codeCommitSha,
       });
-      expect(nonMaintRevert.ok).toBe(false);
-
-      const maintRevert = await runtime.gate.revertMergedTask({
-        projectId: 'export-svc',
-        taskSlug: 'add-csv-export',
-        operatorId: 'ou_maint_a',
-        codeCommitSha: mergedState.codeCommitSha,
-      });
-      expect(maintRevert.ok).toBe(true);
-      expect(maintRevert.revertCodeCommitSha).toBeTruthy();
+      expect(memberRevert.ok).toBe(true);
+      expect(memberRevert.revertCodeCommitSha).toBeTruthy();
       expect(sb.store.readWorkflowState('export-svc', 'add-csv-export').stage).toBe('reverted');
 
       const revertedCode = await fs.readFile(path.join(sb.targetRepoPath, 'src', 'export.ts'), 'utf8');
@@ -628,17 +631,8 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
 
-      // Calling `finishWorkflow` BEFORE Maintainer Plan approval MUST fail closed!
-      await expect(
-        runtime.gate.finishWorkflow({
-          projectId: 'docs-only-proj',
-          slug: 'bootstrap-baseline',
-          operatorId: 'ou_maint_a',
-        }),
-      ).rejects.toThrow(/verified Project Maintainer approval/);
-
       const approved = await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Maintainer A' },
+        operator: { open_id: 'ou_member_1', name: 'Member One' },
         action: {
           value: {
             approvalSessionId: planSub.approvalSessionId,
@@ -736,9 +730,9 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
       expect(directRedApprove.toast?.type).toBe('error');
 
-      // Non-requester Member (`ou_member_2`) cannot Abandon & Close `ou_member_1`'s workflow!
-      const rogueAbandon = await runtime.handleCardAction({
-        operator: { open_id: 'ou_member_2' },
+      // Non-group outsider (`ou_outsider`) cannot Abandon & Close the workflow!
+      const outsiderAbandon = await runtime.handleCardAction({
+        operator: { open_id: 'ou_outsider' },
         action: {
           value: {
             projectId: 'guard-proj',
@@ -747,12 +741,12 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
           },
         },
       });
-      expect(rogueAbandon.toast?.type).toBe('error');
+      expect(outsiderAbandon.toast?.type).toBe('error');
 
-      // Requester (`ou_member_1`) initiates 2-step Abandon -> Step 1 shows confirmation without deleting worktree yet!
+      // Another bound-group Member (`ou_member_2`, NOT the original requester) CAN initiate 2-step Abandon!
       const worktreePath = runtime.worktreeManager.getWorktreePath('guard-proj', 'red-blocker');
       const step1Abandon = await runtime.handleCardAction({
-        operator: { open_id: 'ou_member_1' },
+        operator: { open_id: 'ou_member_2' },
         action: {
           value: {
             projectId: 'guard-proj',
@@ -2916,4 +2910,459 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
     }
   }, 35_000);
+
+  it('decouples finishWorkflow from approvalState and auto-locks dangling unclicked Approval Cards on stage advance, merge, and abandon', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'decoupled-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1', 'ou_member_2'],
+    });
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      // 1. Start workflow and publish a Plan Approval Card (never click its buttons!)
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'decoupled-proj',
+        slug: 'chat-approved-feature',
+        threadId: 'omt_decoupled_1',
+        rootMessageId: 'om_decoupled_1',
+        requesterId: 'ou_member_1',
+      });
+      const planCard = await runtime.gate.submitApprovalFromJson({
+        projectId: 'decoupled-proj',
+        slug: 'chat-approved-feature',
+        phase: 'plan',
+        replyToMessageId: 'om_decoupled_1',
+        submission: {
+          title: 'Chat Approved Feature',
+          goal: 'Verify conversational stage advance locks dangling Plan card.',
+          items: [
+            {
+              id: 'item_1',
+              tier: 'green',
+              takeaway: 'Add helper module',
+              key: 'Simple utility.',
+              full: 'Adds helper.ts.',
+            },
+          ],
+        },
+      });
+      expect(
+        runtime.gate.getActiveApprovalSession('decoupled-proj', 'chat-approved-feature', 'plan'),
+      ).toBeDefined();
+
+      // Advance conversationally via `setWorkflowStage('apply')` -> Plan card auto-locks in-place!
+      await runtime.gate.setWorkflowStage({
+        projectId: 'decoupled-proj',
+        slug: 'chat-approved-feature',
+        senderId: 'ou_member_2',
+        threadId: 'omt_decoupled_1',
+        stageVerb: 'apply',
+      });
+      expect(
+        runtime.gate.getActiveApprovalSession('decoupled-proj', 'chat-approved-feature', 'plan'),
+      ).toBeUndefined();
+      const lockedPlanJson = JSON.stringify(sb.feishu.cards.get(planCard.approvalCardId));
+      expect(lockedPlanJson).toContain("<text_tag color='neutral'>Closed</text_tag>");
+      expect(lockedPlanJson).not.toContain('btn_approve');
+      expect(lockedPlanJson).not.toContain('appr_rev_form');
+
+      // 2. Publish Acceptance Approval Card (never click its buttons!), merge on Git, and call `finishWorkflow` directly!
+      const worktreePath = runtime.worktreeManager.getWorktreePath(
+        'decoupled-proj',
+        'chat-approved-feature',
+      );
+      await fs.mkdir(path.join(worktreePath, 'spec', 'changes', 'chat-approved-feature'), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(worktreePath, 'spec', 'changes', 'chat-approved-feature', 'tasks.md'),
+        '- [x] 1.1 Implement feature\n',
+        'utf8',
+      );
+      await fs.mkdir(path.join(worktreePath, 'src'), { recursive: true });
+      await fs.writeFile(path.join(worktreePath, 'src', 'helper.ts'), 'export const h = 1;\n', 'utf8');
+      await runGit(worktreePath, ['add', '-A']);
+      await runGit(worktreePath, ['commit', '-m', 'Implement chat-approved feature']);
+
+      const acceptCard = await runtime.gate.submitApprovalFromJson({
+        projectId: 'decoupled-proj',
+        slug: 'chat-approved-feature',
+        phase: 'acceptance',
+        replyToMessageId: 'om_decoupled_1',
+        submission: {
+          title: 'Chat Approved Feature',
+          goal: 'Verify finishWorkflow succeeds with zero card approvalState and locks Acceptance card.',
+          items: [
+            {
+              id: 'item_acc',
+              tier: 'green',
+              takeaway: 'Helper tests green',
+              key: 'All assertions pass.',
+              full: 'Unit tests passed.',
+            },
+          ],
+        },
+      });
+      expect(
+        sb.store.readWorkflowState('decoupled-proj', 'chat-approved-feature').approvalState.gate2
+          ?.status,
+      ).toBe('pending');
+
+      await runGit(sb.targetRepoPath, ['checkout', 'develop']);
+      await runGit(sb.targetRepoPath, [
+        'merge',
+        '--no-ff',
+        'specovo/chat-approved-feature',
+        '-m',
+        'merge(chat-approved-feature)',
+      ]);
+
+      // Decoupled `finishWorkflow` MUST succeed with zero prior `[ Approve ]` click!
+      const finished = await runtime.gate.finishWorkflow({
+        projectId: 'decoupled-proj',
+        slug: 'chat-approved-feature',
+        operatorId: 'ou_member_2',
+      });
+      expect(finished.stage).toBe('merged');
+      expect(finished.codeCommitSha).toBeTruthy();
+      expect(
+        runtime.gate.getActiveApprovalSession(
+          'decoupled-proj',
+          'chat-approved-feature',
+          'acceptance',
+        ),
+      ).toBeUndefined();
+      const lockedAcceptJson = JSON.stringify(sb.feishu.cards.get(acceptCard.approvalCardId));
+      expect(lockedAcceptJson).toContain("<text_tag color='neutral'>Closed</text_tag>");
+      expect(lockedAcceptJson).not.toContain('btn_approve');
+      expect(lockedAcceptJson).not.toContain('appr_rev_form');
+
+      // 3. Start a second workflow with a dangling Plan card and abandon it via a non-requester Member -> auto-locks card!
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'decoupled-proj',
+        slug: 'abandon-dangling',
+        threadId: 'omt_decoupled_2',
+        rootMessageId: 'om_decoupled_2',
+        requesterId: 'ou_member_1',
+      });
+      const abandonPlanCard = await runtime.gate.submitApprovalFromJson({
+        projectId: 'decoupled-proj',
+        slug: 'abandon-dangling',
+        phase: 'plan',
+        replyToMessageId: 'om_decoupled_2',
+        submission: {
+          title: 'Abandon Dangling',
+          goal: 'Verify abandon auto-locks dangling Approval Card.',
+          items: [
+            {
+              id: 'ab_1',
+              tier: 'green',
+              takeaway: 'Draft item',
+              key: 'Draft.',
+              full: 'Draft detail.',
+            },
+          ],
+        },
+      });
+      await runtime.gate.abandonTask('decoupled-proj', 'abandon-dangling', 'ou_member_2');
+      expect(sb.store.readWorkflowState('decoupled-proj', 'abandon-dangling').stage).toBe(
+        'abandoned',
+      );
+      expect(
+        runtime.gate.getActiveApprovalSession('decoupled-proj', 'abandon-dangling', 'plan'),
+      ).toBeUndefined();
+      const lockedAbandonJson = JSON.stringify(sb.feishu.cards.get(abandonPlanCard.approvalCardId));
+      expect(lockedAbandonJson).toContain("<text_tag color='neutral'>Closed</text_tag>");
+      expect(lockedAbandonJson).not.toContain('btn_approve');
+      expect(lockedAbandonJson).not.toContain('appr_rev_form');
+    } finally {
+      await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('queues [ Approve ] and [ Submit Changes ] behind an active busy-thread run without interrupting Card 1, posts zero plain-text system bubbles, opens Card 2 upon quiescence, and drops stale queued wakes', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'queue-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1', 'ou_member_2'],
+    });
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'queue-proj',
+        slug: 'busy-approve-queue',
+        threadId: 'omt_queue_1',
+        rootMessageId: 'om_queue_root_1',
+        requesterId: 'ou_member_1',
+      });
+      const worktreePath = runtime.worktreeManager.getWorktreePath(
+        'queue-proj',
+        'busy-approve-queue',
+      );
+      await fs.mkdir(path.join(worktreePath, 'spec', 'changes', 'busy-approve-queue'), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(worktreePath, 'spec', 'changes', 'busy-approve-queue', 'tasks.md'),
+        '- [ ] 1.1 Implement queued feature\n',
+        'utf8',
+      );
+
+      const planCard = await runtime.gate.submitApprovalFromJson({
+        projectId: 'queue-proj',
+        slug: 'busy-approve-queue',
+        phase: 'plan',
+        replyToMessageId: 'om_queue_root_1',
+        submission: {
+          title: 'Busy Queue Feature',
+          goal: 'Verify busy-thread queue mode on [ Approve ].',
+          items: [
+            {
+              id: 'q_item',
+              tier: 'green',
+              takeaway: 'Queue approval wakes cleanly after busy runs',
+              key: 'No mid-run card interruption.',
+              full: 'Wait for quiescence before opening Card 2.',
+            },
+          ],
+        },
+      });
+
+      // Controlled gate to hold Turn 1 (Card 1) open in flight while user clicks `[ Approve ]`!
+      let markTurn1Entered!: () => void;
+      const turn1Entered = new Promise<void>((resolve) => {
+        markTurn1Entered = resolve;
+      });
+      let releaseTurn1!: () => void;
+      const turn1Gate = new Promise<void>((resolve) => {
+        releaseTurn1 = resolve;
+      });
+      const turnPrompts: string[] = [];
+
+      sb.fauxOrch.setResponses([
+        async (ctx) => {
+          turnPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+          markTurn1Entered();
+          await turn1Gate;
+          return fauxAssistantMessage('Turn 1 finished answering your question.');
+        },
+        (ctx) => {
+          turnPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+          return fauxAssistantMessage('Turn 2 received queued approval and started apply.');
+        },
+      ]);
+
+      // Start Turn 1 (a user chat turn opening Streaming Reply Card 1)
+      const turn1Promise = runtime.handleRoutedTurn({
+        projectId: 'queue-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_queue_1',
+        rootMessageId: 'om_queue_root_1',
+        messageId: 'om_user_q1',
+        senderId: 'ou_member_1',
+        senderName: 'Member One',
+        senderRole: 'Member',
+        text: 'Quick question while I review the plan card',
+        rawText: 'Quick question while I review the plan card',
+        isBotMention: true,
+        timestamp: new Date().toISOString(),
+        isInitialization: false,
+      });
+
+      await turn1Entered;
+
+      // Capture active Card 1 ID while Turn 1 is actively running!
+      const activeCard1Session = runtime.gate
+        .getStreamingCardRegistry()
+        .get('queue-proj', 'omt_queue_1');
+      expect(activeCard1Session).toBeDefined();
+      const card1Id = activeCard1Session!.getCardId()!;
+      expect(card1Id).toBeTruthy();
+      expect(activeCard1Session!.isClosed()).toBe(false);
+
+      const repliesCountBeforeApprove = sb.feishu.threadReplies.length;
+
+      // Bound-group Member (`ou_member_2`) clicks `[ Approve ]` WHILE Turn 1 is actively running!
+      const approveRes = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_2', name: 'Member Two' },
+        action: {
+          value: {
+            approvalSessionId: planCard.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+
+      // (1) Synchronously returns locked `Approved` Approval Card UI + `"queued"` toast!
+      expect(approveRes.toast?.type).toBe('success');
+      expect(approveRes.toast?.content).toContain('queued');
+      expect(JSON.stringify(approveRes.card?.data)).toContain('Approved by Member Two');
+
+      // Card 1 MUST remain open and un-interrupted while Turn 1 is still running!
+      expect(activeCard1Session!.isClosed()).toBe(false);
+      expect(
+        runtime.gate.getStreamingCardRegistry().get('queue-proj', 'omt_queue_1')?.getCardId(),
+      ).toBe(card1Id);
+      // Workflow stage has NOT prematurely transitioned & Card 2 has NOT opened yet while Turn 1 is busy!
+      expect(sb.store.readWorkflowState('queue-proj', 'busy-approve-queue').stage).toBe(
+        'plan_review',
+      );
+      expect(sb.feishu.threadReplies.length).toBe(repliesCountBeforeApprove);
+
+      // (2) Release Turn 1 -> Card 1 seals cleanly at `idle`, then queued approval wake dequeues and opens Card 2!
+      releaseTurn1();
+      await turn1Promise;
+      await runtime.gate.whenIdle();
+
+      expect(activeCard1Session!.isClosed()).toBe(true);
+      expect(sb.feishu.cards.get(card1Id)?.config?.streaming_mode).toBe(false);
+      expect(sb.store.readWorkflowState('queue-proj', 'busy-approve-queue').stage).toBe('coding');
+      expect(sb.store.readWorkflowState('queue-proj', 'busy-approve-queue').approvalState.gate1?.approvedBy).toBe(
+        'ou_member_2',
+      );
+
+      // Card 2 was opened as a brand-new streaming card distinct from Card 1!
+      const newRepliesAfterApprove = sb.feishu.threadReplies.slice(repliesCountBeforeApprove);
+      const card2Reply = newRepliesAfterApprove.find(
+        (r) => r.msgType === 'interactive' && r.cardId && r.cardId !== card1Id,
+      );
+      expect(card2Reply).toBeDefined();
+      expect(sb.feishu.cards.get(card2Reply!.cardId!)?.config?.streaming_mode).toBe(false);
+
+      // (3) Zero visible `[System Approval Verified]` plain-text chat messages were posted to Feishu!
+      const textReplies = sb.feishu.threadReplies.filter((r) => r.msgType === 'text');
+      expect(textReplies.some((r) => (r.text ?? '').includes('[System Approval Verified]'))).toBe(
+        false,
+      );
+      expect(turnPrompts).toHaveLength(2);
+      expect(turnPrompts[1]).toContain('[System Approval Verified]');
+      expect(turnPrompts[1]).toContain('Member Two');
+
+      // (4) Stale queued wake drop: if Turn 3 supersedes the Approval Card (Round 2) while Round 1's
+      //     `[ Submit Changes ]` wake is queued, Round 1's stale wake is dropped cleanly without opening a spurious card!
+      const accR1 = await runtime.gate.submitApprovalFromJson({
+        projectId: 'queue-proj',
+        slug: 'busy-approve-queue',
+        phase: 'acceptance',
+        replyToMessageId: 'om_queue_root_1',
+        submission: {
+          title: 'Busy Queue Feature R1',
+          goal: 'Acceptance Round 1.',
+          items: [
+            {
+              id: 'acc_r1',
+              tier: 'green',
+              takeaway: 'Round 1 check',
+              key: 'R1.',
+              full: 'R1 details.',
+            },
+          ],
+        },
+      });
+
+      let markTurn3Entered!: () => void;
+      const turn3Entered = new Promise<void>((resolve) => {
+        markTurn3Entered = resolve;
+      });
+      let releaseTurn3!: () => void;
+      const turn3Gate = new Promise<void>((resolve) => {
+        releaseTurn3 = resolve;
+      });
+
+      sb.fauxOrch.setResponses([
+        async () => {
+          markTurn3Entered();
+          await turn3Gate;
+          // During busy Turn 3, publish Round 2 Approval Card superseding Round 1!
+          await runtime.gate.submitApprovalFromJson({
+            projectId: 'queue-proj',
+            slug: 'busy-approve-queue',
+            phase: 'acceptance',
+            replyToMessageId: 'om_queue_root_1',
+            submission: {
+              title: 'Busy Queue Feature R2',
+              goal: 'Acceptance Round 2.',
+              items: [
+                {
+                  id: 'acc_r2',
+                  tier: 'green',
+                  takeaway: 'Round 2 check',
+                  key: 'R2.',
+                  full: 'R2 details.',
+                },
+              ],
+            },
+          });
+          return fauxAssistantMessage('Published Round 2 acceptance card during Turn 3.');
+        },
+        // If stale wake erroneously fired, this extra response would be consumed — assert it is NOT!
+        fauxAssistantMessage('SHOULD_NOT_RUN_STALE_WAKE'),
+      ]);
+
+      const turn3Promise = runtime.handleRoutedTurn({
+        projectId: 'queue-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_queue_1',
+        rootMessageId: 'om_queue_root_1',
+        messageId: 'om_user_q3',
+        senderId: 'ou_member_1',
+        senderName: 'Member One',
+        senderRole: 'Member',
+        text: 'Publish round 2 acceptance card',
+        rawText: 'Publish round 2 acceptance card',
+        isBotMention: true,
+        timestamp: new Date().toISOString(),
+        isInitialization: false,
+      });
+
+      await turn3Entered;
+
+      // Click `[ Submit Changes ]` on Round 1 while Turn 3 is running -> queued toast immediately!
+      const staleRevisionRes = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Member One' },
+        action: {
+          value: {
+            approvalSessionId: accR1.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
+          },
+          form_value: { feedback: 'Stale R1 feedback' },
+        },
+      });
+      expect(staleRevisionRes.toast?.type).toBe('info');
+      expect(staleRevisionRes.toast?.content).toBe('Feedback queued after current run');
+
+      const repliesBeforeTurn3Done = sb.feishu.threadReplies.length;
+      releaseTurn3();
+      await turn3Promise;
+      await runtime.gate.whenIdle();
+
+      // Only Round 2's Approval Card was posted during Turn 3 — zero spurious streaming reply card from stale Round 1 wake!
+      const repliesAfterTurn3 = sb.feishu.threadReplies.slice(repliesBeforeTurn3Done);
+      expect(repliesAfterTurn3).toHaveLength(1);
+      expect(sb.store.readWorkflowState('queue-proj', 'busy-approve-queue').stage).toBe(
+        'outcome_review',
+      );
+      expect(sb.store.readWorkflowState('queue-proj', 'busy-approve-queue').revisionRound).toBe(2);
+    } finally {
+      await runtime.dispose();
+    }
+  }, 25_000);
 });

@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { SpecovoStore } from '../storage/index.js';
-import { assertVerifiedMaintainer, resolveVerifiedGate2Approver } from './auth-guard.js';
+import {
+  assertProjectMemberOrMaintainer,
+  assertVerifiedMaintainer,
+  resolveVerifiedGate2Approver,
+} from './auth-guard.js';
 import {
   branchExists,
   getCommitParents,
@@ -549,7 +553,7 @@ export class SingleRepoMerger {
     validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(task.slug, 'task.slug');
 
-    assertVerifiedMaintainer(project, maintainerId, 'single-repository git revert');
+    assertProjectMemberOrMaintainer(project, maintainerId, 'single-repository git revert');
 
     if (task.project !== project.name) {
       throw new ExecutionError(

@@ -741,14 +741,30 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       )) as FeishuCardActionResponse;
       expect(JSON.stringify(approvalZoomRes.card?.data)).toContain('appr_zoom_bar');
 
-      // 7. Member clicks `[ Approve ]` -> rejected; Group Owner (`ou_group_owner`) ticks `🟡` & clicks `[ Approve ]`
+      // 7. Non-group outsider clicking `[ Approve ]` -> rejected; bound-group Member passes RBAC
+      //    (blocked only by unticked `🟡` checker), and Group Owner (`ou_group_owner`) ticks `🟡` & clicks `[ Approve ]`
       //    -> wakes Orchestrator -> implements + captures screenshot -> posts Acceptance Approval Card!
       const acceptReviewFile = path.join(os.tmpdir(), `e2e-accept-${Date.now()}.json`);
       const planSessionId = runtimeRef.gate
         .getActiveApprovalSession('export-svc', 'add-csv-export', 'plan')!
         .getThreadCard()!.messageId!;
 
-      const memberDeny = (await dispatcher.invoke(
+      const outsiderDeny = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_outsider_appr', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_outsider', name: 'Outsider' },
+            context: { open_chat_id: 'oc_export_group', open_message_id: planSessionId },
+            action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(outsiderDeny.toast?.type).toBe('error');
+      expect(outsiderDeny.toast?.content).toContain('Permission denied');
+
+      const memberUnticked = (await dispatcher.invoke(
         {
           schema: '2.0',
           header: { event_id: 'evt_e2e_member_appr', event_type: 'card.action.trigger' },
@@ -760,7 +776,7 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
         },
         { needCheck: false },
       )) as FeishuCardActionResponse;
-      expect(memberDeny.toast?.type).toBe('error');
+      expect(memberUnticked.toast?.type).toBe('warning');
 
       faux.setResponses([
         async () => {

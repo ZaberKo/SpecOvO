@@ -419,4 +419,88 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(json).not.toContain("~/.specovo");
     expect(json).not.toContain("config.jsonc");
   });
+
+  it("allows authorized bound-group Members via isAuthorizedApprover while rejecting outsiders, supports queued busy-thread toasts, and locks dangling cards via markSuperseded", async () => {
+    const mock = createMockThreadApprovalClient();
+    const approvedEvents: ApprovalVerifiedWakeEvent[] = [];
+    let threadBusy = true;
+
+    const controller = new ApprovalCardsController({
+      client: mock.client,
+      approvalSessionId: "sess_member_busy",
+      projectId: "demo-app",
+      taskSlug: "busy-approve",
+      phase: "plan",
+      revisionRound: 1,
+      reviewSubmission: SAMPLE_PLAN_SUBMISSION,
+      getMaintainers: () => [{ openId: "ou_maint_alice", name: "Alice" }],
+      isAuthorizedApprover: (openId) => openId === "ou_maint_alice" || openId === "ou_member_bob",
+      isThreadBusy: () => threadBusy,
+      onApproved: (ev) => {
+        approvedEvents.push(ev);
+      },
+    });
+
+    await controller.postToThread("om_thread_root_2");
+
+    // 1. Non-group outsider is rejected on both checker toggle and Approve
+    const outsiderToggle = await controller.handleCardAction({
+      operator: { open_id: "ou_outsider", name: "Stranger" },
+      action: {
+        checked: true,
+        value: { action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER, decisionId: "timeout_policy" },
+      },
+    });
+    expect(outsiderToggle.toast?.type).toBe("error");
+    expect(outsiderToggle.toast?.content).toContain("Only project group members");
+
+    const outsiderApprove = await controller.handleCardAction({
+      operator: { open_id: "ou_outsider", name: "Stranger" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+    });
+    expect(outsiderApprove.toast?.type).toBe("error");
+    expect(outsiderApprove.toast?.content).toContain("Only project group members");
+
+    // 2. Authorized bound-group Member ticks yellow checker and approves while thread is busy -> queued toast!
+    await controller.handleCardAction({
+      operator: { open_id: "ou_member_bob", name: "Bob Dev" },
+      action: {
+        checked: true,
+        value: { action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER, decisionId: "timeout_policy" },
+      },
+    });
+    const memberApprove = await controller.handleCardAction({
+      operator: { open_id: "ou_member_bob", name: "Bob Dev" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+    });
+    expect(memberApprove.toast?.type).toBe("success");
+    expect(memberApprove.toast?.content).toBe("Approved — queued after current run");
+    expect(JSON.stringify(memberApprove.card?.data)).toContain("Approved by Bob Dev");
+    expect(approvedEvents).toHaveLength(1);
+    expect(approvedEvents[0]?.approvedBy).toBe("ou_member_bob");
+
+    // 3. Separate dangling card auto-locked via markSuperseded strips all buttons and renders Closed pill
+    threadBusy = false;
+    const dangling = new ApprovalCardsController({
+      client: mock.client,
+      approvalSessionId: "sess_dangling",
+      projectId: "demo-app",
+      taskSlug: "dangling-slug",
+      phase: "acceptance",
+      revisionRound: 1,
+      reviewSubmission: SAMPLE_PLAN_SUBMISSION,
+      getMaintainers: () => [{ openId: "ou_maint_alice", name: "Alice" }],
+    });
+    const postedDangling = await dangling.postToThread("om_thread_root_3");
+    const locked = await dangling.markSuperseded("Closed — workflow merged");
+    expect(locked).not.toBeNull();
+    expect(dangling.isLocked()).toBe(true);
+    expect(dangling.getClosedReason()).toBe("Closed — workflow merged");
+    const lockedJson = JSON.stringify(locked);
+    expect(lockedJson).toContain("<text_tag color='neutral'>Closed</text_tag>");
+    expect(lockedJson).toContain("Closed — workflow merged");
+    expect(lockedJson).not.toContain("btn_approve");
+    expect(lockedJson).not.toContain("appr_rev_form");
+    expect(mock.updatedCards.get(postedDangling.cardId)?.length).toBe(1);
+  });
 });

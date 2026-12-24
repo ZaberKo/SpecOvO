@@ -1312,7 +1312,22 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(openCfgRes.toast?.type).toBe("info");
     expect(openedConfigFor).toEqual(["demo-app"]);
 
-    // 5. `[ Send Approval Card ]` blocks Member, succeeds for Maintainer
+    // 5. `[ Send Approval Card ]` blocks non-group outsider, succeeds for both Member and Maintainer
+    const outsiderSendAppr = await dashboard.handleCardAction({
+      operator: { open_id: "ou_outsider" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.SEND_APPROVAL,
+          taskSlug: "oauth-login",
+          tab: "approval",
+          page: 1,
+        },
+      },
+    });
+    expect(outsiderSendAppr.toast?.type).toBe("error");
+    expect(sentApprovalCalls).toHaveLength(0);
+
     const memberSendAppr = await dashboard.handleCardAction({
       operator: { open_id: "ou_member_1" },
       action: {
@@ -1325,8 +1340,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         },
       },
     });
-    expect(memberSendAppr.toast?.type).toBe("error");
-    expect(sentApprovalCalls).toHaveLength(0);
+    expect(memberSendAppr.toast?.type).toBe("success");
 
     const maintSendAppr = await dashboard.handleCardAction({
       operator: { open_id: "ou_maint_a" },
@@ -1342,10 +1356,25 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(maintSendAppr.toast?.type).toBe("success");
     expect(sentApprovalCalls).toEqual([
+      { projectId: "demo-app", slug: "oauth-login", operatorId: "ou_member_1" },
       { projectId: "demo-app", slug: "oauth-login", operatorId: "ou_maint_a" },
     ]);
 
-    // 6. `[ Abandon ]`: unrelated Member_2 blocked on Member_1's task; Member_1 succeeds via 2-step confirm!
+    // 6. `[ Abandon ]`: non-group outsider blocked; any bound-group Member (even non-requester Member_2) succeeds via 2-step confirm!
+    const outsiderAbandon = await dashboard.handleCardAction({
+      operator: { open_id: "ou_outsider" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.BEGIN_ABANDON,
+          taskSlug: "active-task-1",
+          tab: "active",
+          page: 2,
+        },
+      },
+    });
+    expect(outsiderAbandon.toast?.type).toBe("error");
+
     const otherMemberAbandon = await dashboard.handleCardAction({
       operator: { open_id: "ou_member_2" },
       action: {
@@ -1358,7 +1387,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         },
       },
     });
-    expect(otherMemberAbandon.toast?.type).toBe("error");
+    expect(JSON.stringify(otherMemberAbandon.card?.data)).toContain("Confirm Abandon");
 
     const beginAbandon = await dashboard.handleCardAction({
       operator: { open_id: "ou_member_1" },
@@ -1390,8 +1419,22 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(abandonedCalls).toHaveLength(1);
     expect(store.readWorkflowState("demo-app", "active-task-1").stage).toBe("abandoned");
 
-    // 7. `History` `[ Revert ]`: Member blocked; Maintainer requires 2-step `[ Revert ]` -> `[ Confirm Revert ]`!
-    const memberRevert = await dashboard.handleCardAction({
+    // 7. `History` `[ Revert ]`: non-group outsider blocked; both Member and Maintainer can execute 2-step `[ Revert ]` -> `[ Confirm Revert ]`!
+    const outsiderRevert = await dashboard.handleCardAction({
+      operator: { open_id: "ou_outsider" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.BEGIN_REVERT,
+          taskSlug: "merged-export",
+          tab: "history",
+          page: 1,
+        },
+      },
+    });
+    expect(outsiderRevert.toast?.type).toBe("error");
+
+    const memberBeginRevert = await dashboard.handleCardAction({
       operator: { open_id: "ou_member_1" },
       action: {
         value: {
@@ -1403,7 +1446,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         },
       },
     });
-    expect(memberRevert.toast?.type).toBe("error");
+    expect(JSON.stringify(memberBeginRevert.card?.data)).toContain("Confirm Revert");
+    expect(revertCalls).toHaveLength(0);
 
     const beginRevert = await dashboard.handleCardAction({
       operator: { open_id: "ou_maint_a" },

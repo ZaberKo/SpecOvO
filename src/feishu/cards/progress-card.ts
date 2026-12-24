@@ -816,6 +816,10 @@ export interface ProgressCardControllerOptions {
   initialCardId?: string;
   initialMessageId?: string;
   getMaintainers: () => string[] | Promise<string[]>;
+  /** Optional list of all project group members (`maintainers` + `members`). */
+  getProjectMembers?: () => string[] | Promise<string[]>;
+  /** Optional predicate authorizing any bound-group member (`Maintainer` or `Member`). */
+  isAuthorizedMember?: (openId: string) => boolean | Promise<boolean>;
   onAbandonAndClose?: (params: { operatorId: string; taskSlug: string }) => void | Promise<void>;
   onRetry?: (params: {
     operatorId: string;
@@ -848,6 +852,8 @@ export class ThreadProgressCardController {
   private state: ThreadProgressCardState;
   private readonly replyToMessageId: string;
   private readonly getMaintainers: () => string[] | Promise<string[]>;
+  private readonly getProjectMembers?: () => string[] | Promise<string[]>;
+  private readonly isAuthorizedMember?: (openId: string) => boolean | Promise<boolean>;
   private readonly onAbandonAndClose?: ProgressCardControllerOptions["onAbandonAndClose"];
   private readonly onRetry?: ProgressCardControllerOptions["onRetry"];
   private readonly heartbeatIntervalMs: number;
@@ -867,6 +873,8 @@ export class ThreadProgressCardController {
     this.state = { ...options.initialState };
     this.replyToMessageId = options.replyToMessageId;
     this.getMaintainers = options.getMaintainers;
+    this.getProjectMembers = options.getProjectMembers;
+    this.isAuthorizedMember = options.isAuthorizedMember;
     this.onAbandonAndClose = options.onAbandonAndClose;
     this.onRetry = options.onRetry;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
@@ -1056,8 +1064,7 @@ export class ThreadProgressCardController {
     const actionValue = event.action?.value ?? {};
     const actionKind = typeof actionValue.action === "string" ? actionValue.action : "";
     const maintainers = await this.getMaintainers();
-    const isMaintainer = maintainers.includes(operatorId);
-    const isRequester = operatorId === this.state.requesterId;
+    const isAuthorized = await this.isAuthorizedGroupMember(operatorId, maintainers);
 
     // Legacy callback support for any pre-upgrade card still carrying Remind Maintainer
     if (actionKind === PROGRESS_CARD_ACTIONS.REMIND_MAINTAINER) {
@@ -1111,12 +1118,12 @@ export class ThreadProgressCardController {
     }
 
     if (actionKind === PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE) {
-      if (!isRequester && !isMaintainer) {
+      if (!isAuthorized) {
         return {
           toast: {
             type: "error",
             content:
-              "Permission denied: Only the task requester or a Project Maintainer may abandon and close this task.",
+              "Permission denied: Only project group members may abandon and close this task.",
           },
         };
       }
@@ -1157,12 +1164,12 @@ export class ThreadProgressCardController {
     }
 
     if (actionKind === PROGRESS_CARD_ACTIONS.CANCEL_ABANDON) {
-      if (!isRequester && !isMaintainer) {
+      if (!isAuthorized) {
         return {
           toast: {
             type: "error",
             content:
-              "Permission denied: Only the task requester or a Project Maintainer may modify this workflow.",
+              "Permission denied: Only project group members may modify this workflow.",
           },
         };
       }
@@ -1183,12 +1190,12 @@ export class ThreadProgressCardController {
     }
 
     if (actionKind === PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON) {
-      if (!isRequester && !isMaintainer) {
+      if (!isAuthorized) {
         return {
           toast: {
             type: "error",
             content:
-              "Permission denied: Only the task requester or a Project Maintainer may abandon and close this task.",
+              "Permission denied: Only project group members may abandon and close this task.",
           },
         };
       }
@@ -1259,11 +1266,11 @@ export class ThreadProgressCardController {
           },
         };
       }
-      if (!isMaintainer) {
+      if (!isAuthorized) {
         return {
           toast: {
             type: "error",
-            content: "Permission denied: Only a Project Maintainer can tap Retry.",
+            content: "Permission denied: Only project group members can tap Retry.",
           },
         };
       }
@@ -1317,7 +1324,7 @@ export class ThreadProgressCardController {
       return false;
     }
     const maintainers = await this.getMaintainers();
-    if (cleanSender !== this.state.requesterId && !maintainers.includes(cleanSender)) {
+    if (!(await this.isAuthorizedGroupMember(cleanSender, maintainers))) {
       return false;
     }
 
@@ -1338,6 +1345,30 @@ export class ThreadProgressCardController {
       });
     }
     return true;
+  }
+
+  private async isAuthorizedGroupMember(
+    operatorId: string,
+    maintainers?: readonly string[],
+  ): Promise<boolean> {
+    const clean = operatorId.trim();
+    if (!clean) {
+      return false;
+    }
+    if (this.isAuthorizedMember) {
+      return Boolean(await this.isAuthorizedMember(clean));
+    }
+    if (this.getProjectMembers) {
+      const members = await this.getProjectMembers();
+      if (members.includes(clean)) {
+        return true;
+      }
+    }
+    const maintList = maintainers ?? (await this.getMaintainers());
+    if (maintList.includes(clean)) {
+      return true;
+    }
+    return clean === this.state.requesterId;
   }
 
   private syncHeartbeatForStage(stage: ChangeLifecycleStage): void {

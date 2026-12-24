@@ -1710,15 +1710,13 @@ export class BotControlServer {
     }
 
     const callerIsGlobalAdmin = isGlobalAdmin(this.store, claims.senderId);
-    const allowed =
-      claims.senderId === targetWf.requesterId ||
-      isVerifiedMaintainer(project, claims.senderId) ||
-      callerIsGlobalAdmin;
+    const callerMembership = resolveProjectMembership(project, claims.senderId);
+    const allowed = callerMembership !== null || callerIsGlobalAdmin;
     if (!allowed) {
       return {
         ok: false,
         stdout: '',
-        stderr: `Permission denied: only the workflow requester, a Project Maintainer, or a Global Admin can abandon workflow "${targetWf.slug}".`,
+        stderr: `Permission denied: only project group members or a Global Admin can abandon workflow "${targetWf.slug}".`,
       };
     }
 
