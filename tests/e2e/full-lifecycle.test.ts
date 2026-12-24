@@ -901,7 +901,8 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       expect(repoSpec).toContain('export/csv.md');
       await expect(fs.access(worktreePath)).rejects.toThrow();
 
-      // 9. Clicking `[ Project Config ]` on the pinned Dashboard Card opens Config Card in `dashboardMessageId` sub-thread!
+      // 9. Clicking `[ Config ]` on the pinned Dashboard Card posts a dismissible Config Card directly to main group chat!
+      const groupMsgCountBeforeCfg = hub.groupMessages.length;
       const openCfgRes = (await dispatcher.invoke(
         {
           schema: '2.0',
@@ -922,12 +923,20 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
         },
         { needCheck: false },
       )) as FeishuCardActionResponse;
-      expect(openCfgRes.toast?.content).toContain('in thread');
+      expect(openCfgRes.toast?.content).toContain('in group');
+      const directCfgMessages = hub.groupMessages.slice(groupMsgCountBeforeCfg);
       expect(
-        hub.threadReplies.some(
-          (r) => r.replyToMessageId === boundProject.dashboardMessageId && r.cardId,
+        directCfgMessages.some(
+          (m) =>
+            m.chatId === 'oc_export_group' &&
+            m.msgType === 'interactive' &&
+            Boolean(m.cardId) &&
+            JSON.stringify(hub.cards.get(m.cardId!)).includes('cfg.close'),
         ),
       ).toBe(true);
+      expect(
+        hub.threadReplies.some((r) => r.replyToMessageId === boundProject.dashboardMessageId),
+      ).toBe(false);
 
       // 10. 2-step Dashboard `[ Revert ]` reverts the merged commit atomically!
       await dispatcher.invoke(

@@ -194,11 +194,11 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       store: sb.store,
       getClient: () => sb.feishu.client,
       getBotName: () => 'SpecOvO',
-      onOpenProjectConfig: async (projectId, _chatId, _opId, replyToMessageId) => {
-        const proj = sb.store.getProject(projectId);
+      onOpenProjectConfig: async (projectId, _chatId, operatorId, replyToMessageId) => {
         await configPanel.sendProjectConfigCardToGroup(
           projectId,
-          replyToMessageId ?? proj?.dashboardMessageId,
+          replyToMessageId,
+          operatorId,
         );
       },
     });
@@ -304,7 +304,8 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         sb.feishu.threadReplies.some((r) => r.replyToMessageId === 'om_ctrl_root' && r.cardId),
       ).toBe(true);
 
-      // Clicking `[ Project Config ]` on the pinned Dashboard Card replies inside `dashboardMessageId` sub-thread!
+      // Clicking `[ Config ]` on the pinned Dashboard Card posts a dismissible Config Card directly to main group chat!
+      const directMsgCountBeforeCfg = sb.feishu.dmMessages.length;
       const openCfgAction = await dashboard.handleCardAction({
         operator: { open_id: 'ou_maint_a' },
         context: {
@@ -318,10 +319,20 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
           },
         },
       });
-      expect(openCfgAction.toast?.content).toContain('in thread');
+      expect(openCfgAction.toast?.content).toContain('in group');
+      const directCfgMessages = sb.feishu.dmMessages.slice(directMsgCountBeforeCfg);
       expect(
-        sb.feishu.threadReplies.some((r) => r.replyToMessageId === pinned.messageId && r.cardId),
+        directCfgMessages.some(
+          (m) =>
+            m.receiveId === 'oc_export_group' &&
+            m.msgType === 'interactive' &&
+            Boolean(m.cardId) &&
+            JSON.stringify(sb.feishu.cards.get(m.cardId)).includes('cfg.close'),
+        ),
       ).toBe(true);
+      expect(
+        sb.feishu.threadReplies.some((r) => r.replyToMessageId === pinned.messageId),
+      ).toBe(false);
 
       // 2b. Bound group `specovo-bot card dashboard` ensures/refreshes the single pinned Project Board
       //     in main chat and NEVER posts duplicate Dashboard Cards inside sub-threads!
