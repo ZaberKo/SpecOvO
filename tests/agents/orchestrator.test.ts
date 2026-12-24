@@ -90,6 +90,13 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     return { promptText: parts.join('\n\n'), toolNames: [...tools].sort() };
   }
 
+  function isSubagentTurn(extracted: { promptText: string; toolNames: string[] }): boolean {
+    return (
+      extracted.promptText.includes('You are a persistent SpecOvO `Subagent`') &&
+      !extracted.toolNames.includes('subagent_spawn')
+    );
+  }
+
   function createTestSetup(overrides?: { idleTimeoutMinutes?: number }) {
     const faux = fauxProvider({
       provider: 'faux-test',
@@ -173,7 +180,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     let subCall = 0;
     const router = (ctx: TranscriptContext) => {
       const extracted = extractPromptAndTools(ctx);
-      const isSubagent = extracted.promptText.includes('You are a blank-context SpecOvO generic');
+      const isSubagent = isSubagentTurn(extracted);
       if (!isSubagent) {
         orchCall += 1;
         if (orchCall === 1) {
@@ -389,8 +396,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     let orchStep = 0;
     let subStep = 0;
     const router = (ctx: TranscriptContext) => {
-      const { promptText } = extractPromptAndTools(ctx);
-      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      const isSub = isSubagentTurn(extractPromptAndTools(ctx));
       if (!isSub) {
         orchStep += 1;
         if (orchStep === 1) {
@@ -614,8 +620,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     let orchStep = 0;
     let subStep = 0;
     const router = (ctx: TranscriptContext) => {
-      const { promptText } = extractPromptAndTools(ctx);
-      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      const isSub = isSubagentTurn(extractPromptAndTools(ctx));
       if (!isSub) {
         orchStep += 1;
         if (orchStep === 1) {
@@ -815,8 +820,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     let orchStep = 0;
     let subStep = 0;
     const router = (ctx: TranscriptContext) => {
-      const { promptText } = extractPromptAndTools(ctx);
-      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      const isSub = isSubagentTurn(extractPromptAndTools(ctx));
       if (!isSub) {
         orchStep += 1;
         if (orchStep === 1) {
@@ -1273,8 +1277,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
       _state: unknown,
       model: { id: string },
     ) => {
-      const { promptText } = extractPromptAndTools(ctx);
-      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      const isSub = isSubagentTurn(extractPromptAndTools(ctx));
       seenModelIds.push({
         role: isSub ? 'subagent' : 'orch',
         modelId: model.id,
@@ -1370,8 +1373,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     let orchStep = 0;
     let subStep = 0;
     const router = (ctx: TranscriptContext) => {
-      const { promptText } = extractPromptAndTools(ctx);
-      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      const isSub = isSubagentTurn(extractPromptAndTools(ctx));
       if (!isSub) {
         orchStep += 1;
         if (orchStep === 1) {
