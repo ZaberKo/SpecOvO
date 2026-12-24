@@ -2205,13 +2205,15 @@ export class ThreadOrchestratorManager {
       const currentResolvedCwd = liveWorktree ?? path.resolve(projectConfig.repoPath);
 
       // Self-healing cross-server migration: dynamically re-anchor persisted `cwd` in
-      // `doc-*.jsonl` on every session open/wake so moved SPECOVO_HOME / repoPath prefixes work immediately.
+      // `doc-*.jsonl` on every session open/wake so moved SPECOVO_HOME / repoPath prefixes work immediately,
+      // and clear any migrated unbound-group `instructions` so only `specovo_orchestrator_contract` applies.
       await conversation.configure(
         {
           model: { provider: initialOrch.provider, modelId: initialOrch.model },
           thinkingLevel: runtimeOpts.thinkingLevel ?? null,
           ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
           compaction: runtimeOpts.compaction ?? null,
+          instructions: null,
           cwd: currentResolvedCwd,
         },
         BACKGROUND_CONTEXT,
@@ -2456,6 +2458,7 @@ export class ThreadOrchestratorManager {
           thinkingLevel: turnRuntimeOpts.thinkingLevel ?? null,
           ...(turnRuntimeOpts.maxTurns !== undefined ? { maxTurns: turnRuntimeOpts.maxTurns } : {}),
           compaction: turnRuntimeOpts.compaction ?? null,
+          instructions: null,
           cwd: currentResolvedCwd,
         },
         BACKGROUND_CONTEXT,

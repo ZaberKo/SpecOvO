@@ -127,6 +127,7 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     const memPath = store.ensureProjectMemoryFile('order-svc');
     expect(memPath).toBe(path.join(specovoHome, 'projects', 'order-svc', 'MEMORY.md'));
     expect(store.readProjectMemory('order-svc')).toContain('# Project Memory');
+    expect(fs.statSync(memPath).mode & 0o777).toBe(0o600);
 
     store.writeWorkflowState({
       slug: 'bootstrap-auth',

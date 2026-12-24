@@ -13,6 +13,7 @@ import {
   defineTool,
   type Conversation,
   type ModelRef,
+  type ToolRegistration,
 } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
@@ -28,6 +29,7 @@ import {
 } from '../agents/prompts.js';
 import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
+import { resolveThreadDurableDirectory } from '../agents/types.js';
 import {
   StreamingReplyCardSession,
   defaultStreamingReplyFoldRegistry,
@@ -41,6 +43,7 @@ import type {
 } from '../feishu/types.js';
 import {
   assertPathWithinBoundary,
+  atomicWriteFileSync,
   resolveEffectiveConfigFromLayers,
   type ResolvedWorkflowRoleConfig,
   type SpecovoStore,
@@ -114,6 +117,15 @@ function decodeSessionKey(encoded: string): string | undefined {
     return raw;
   } catch {
     return undefined;
+  }
+}
+
+async function isRegularFile(filePath: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(filePath);
+    return stat.isFile();
+  } catch {
+    return false;
   }
 }
 
@@ -295,7 +307,7 @@ export class FeishuBotSessionManager {
   private readonly sessionQueues = new Map<string, Promise<unknown>>();
   private readonly unboundSessionsByChat = new Map<
     string,
-    Map<string, { readonly key: string; readonly storageDir: string }>
+    Map<string, { readonly key: string; readonly threadId: string; readonly storageDir: string }>
   >();
   private workflowSkillsDir: string | undefined;
 
@@ -385,11 +397,54 @@ export class FeishuBotSessionManager {
     });
   }
 
+  private resolveScopedUnboundMemoryPath(
+    chatId: string,
+    rawPath: string,
+  ): { ok: true; projectId: string; memoryPath: string } | { ok: false; error: string } {
+    const bound = this.store.findProjectByChatId(chatId);
+    if (!bound) {
+      return {
+        ok: false,
+        error:
+          'Project MEMORY.md is not available yet. Run `specovo-bot init <project> [--repo <git-url>]` first.',
+      };
+    }
+
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed.includes('\0')) {
+      return {
+        ok: false,
+        error: 'Invalid path: use "MEMORY.md" to access the newly initialized project memory file.',
+      };
+    }
+
+    const memoryPath = assertPathWithinBoundary(
+      this.store.paths.projectDir(bound.name),
+      this.store.paths.projectMemoryPath(bound.name),
+    );
+    const isAllowed =
+      trimmed === 'MEMORY.md' ||
+      trimmed === './MEMORY.md' ||
+      (path.isAbsolute(trimmed) && path.resolve(trimmed) === path.resolve(memoryPath));
+
+    if (!isAllowed) {
+      return {
+        ok: false,
+        error:
+          'Access denied: file tools in an initialization thread are strictly scoped to the newly initialized project\'s `MEMORY.md` (use path "MEMORY.md").',
+      };
+    }
+
+    this.store.ensureProjectMemoryFile(bound.name);
+    return { ok: true, projectId: bound.name, memoryPath };
+  }
+
   private async getOrOpenSession(params: {
     readonly key: string;
     readonly storageDir: string;
     readonly instructions: string;
     readonly initialTurnEnv: Record<string, string>;
+    readonly unboundChatId?: string;
   }): Promise<ActiveDurableSession> {
     const cwd = os.tmpdir();
     const existing = this.sessions.get(params.key);
@@ -437,11 +492,131 @@ export class FeishuBotSessionManager {
       },
     });
 
+    const tools: ToolRegistration[] = [bashTool];
+
+    if (params.unboundChatId) {
+      const chatId = params.unboundChatId;
+
+      const scopedReadTool = defineTool({
+        name: 'read',
+        description:
+          'Read the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
+        parameters: Type.Object({
+          path: Type.String({ minLength: 1 }),
+          offset: Type.Optional(Type.Integer({ minimum: 1 })),
+          limit: Type.Optional(Type.Integer({ minimum: 1 })),
+        }),
+        execute: async (rawArgs) => {
+          const args = rawArgs as { path: string; offset?: number; limit?: number };
+          await sessionRef.current?.currentToolStepHandler?.('Reading project MEMORY.md…');
+          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
+          if (!resolved.ok) {
+            return { output: [{ type: 'text', text: resolved.error }], isError: true };
+          }
+          const content = await fs.readFile(resolved.memoryPath, 'utf8');
+          const lines = content.split('\n');
+          const start = args.offset ? Math.max(0, args.offset - 1) : 0;
+          const end = args.limit ? start + args.limit : lines.length;
+          return {
+            output: [{ type: 'text', text: lines.slice(start, end).join('\n') }],
+            isError: false,
+          };
+        },
+      });
+
+      const scopedWriteTool = defineTool({
+        name: 'write',
+        description:
+          'Write or update the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
+        parameters: Type.Object({
+          path: Type.String({ minLength: 1 }),
+          content: Type.String(),
+        }),
+        execute: async (rawArgs) => {
+          const args = rawArgs as { path: string; content: string };
+          await sessionRef.current?.currentToolStepHandler?.('Updating project MEMORY.md…');
+          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
+          if (!resolved.ok) {
+            return { output: [{ type: 'text', text: resolved.error }], isError: true };
+          }
+          atomicWriteFileSync(resolved.memoryPath, args.content, { mode: 0o600 });
+          return {
+            output: [{ type: 'text', text: 'Updated MEMORY.md.' }],
+            isError: false,
+          };
+        },
+      });
+
+      const scopedEditTool = defineTool({
+        name: 'edit',
+        description:
+          'Edit the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
+        parameters: Type.Object({
+          path: Type.String({ minLength: 1 }),
+          edits: Type.Optional(
+            Type.Array(
+              Type.Object({
+                oldText: Type.String({ minLength: 1 }),
+                newText: Type.String(),
+              }),
+              { minItems: 1 },
+            ),
+          ),
+          oldText: Type.Optional(Type.String({ minLength: 1 })),
+          newText: Type.Optional(Type.String()),
+        }),
+        execute: async (rawArgs) => {
+          const args = rawArgs as {
+            path: string;
+            edits?: Array<{ oldText: string; newText: string }>;
+            oldText?: string;
+            newText?: string;
+          };
+          await sessionRef.current?.currentToolStepHandler?.('Editing project MEMORY.md…');
+          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
+          if (!resolved.ok) {
+            return { output: [{ type: 'text', text: resolved.error }], isError: true };
+          }
+          const editList =
+            args.edits && args.edits.length > 0
+              ? args.edits
+              : args.oldText !== undefined && args.newText !== undefined
+                ? [{ oldText: args.oldText, newText: args.newText }]
+                : [];
+          if (editList.length === 0) {
+            return {
+              output: [{ type: 'text', text: 'Missing edits (provide `edits` or `oldText` + `newText`).' }],
+              isError: true,
+            };
+          }
+          let updated = await fs.readFile(resolved.memoryPath, 'utf8');
+          for (const item of editList) {
+            const idx = updated.indexOf(item.oldText);
+            if (idx === -1) {
+              return {
+                output: [{ type: 'text', text: 'Target text not found in MEMORY.md.' }],
+                isError: true,
+              };
+            }
+            updated =
+              updated.slice(0, idx) + item.newText + updated.slice(idx + item.oldText.length);
+          }
+          atomicWriteFileSync(resolved.memoryPath, updated, { mode: 0o600 });
+          return {
+            output: [{ type: 'text', text: 'Edited MEMORY.md.' }],
+            isError: false,
+          };
+        },
+      });
+
+      tools.push(scopedReadTool, scopedWriteTool, scopedEditTool);
+    }
+
     const registry = createRegistry();
     registry.install(
       defineExtension({
         name: 'specovo-feishu-bot-session',
-        tools: [bashTool],
+        tools,
       }),
     );
     registry.install(
@@ -817,7 +992,7 @@ export class FeishuBotSessionManager {
         chatMap = new Map();
         this.unboundSessionsByChat.set(turn.chatId, chatMap);
       }
-      chatMap.set(key, { key, storageDir });
+      chatMap.set(key, { key, threadId: turn.threadId, storageDir });
 
       const tokenPayload: Omit<BotTurnTokenPayload, 'exp'> = {
         scope: 'unbound_group',
@@ -844,6 +1019,7 @@ export class FeishuBotSessionManager {
             storageDir,
             instructions,
             initialTurnEnv: turnEnv,
+            unboundChatId: turn.chatId,
           });
           const replyText = await this.runTurnOnSession(
             session,
@@ -856,7 +1032,7 @@ export class FeishuBotSessionManager {
 
           const boundNow = this.store.findProjectByChatId(turn.chatId);
           if (boundNow) {
-            await this.cleanupUnboundChatSessions(turn.chatId);
+            await this.cleanupUnboundChatSessions(turn.chatId, boundNow.name);
             return {
               text:
                 replyText.trim() ||
@@ -870,26 +1046,52 @@ export class FeishuBotSessionManager {
   }
 
   /**
-   * Closes and deletes all temporary `SPECOVO_HOME/durable/unbound/` session directories
-   * belonging to `chatId` once `specovo-bot init` binds the group.
+   * Closes all active in-memory unbound `Harness` handles for `chatId` (flushing JSONL to disk),
+   * migrates any unbound thread durable session(s) into `projects/<boundProjectId>/durable/<base64url(threadId)>/`
+   * when `boundProjectId` is provided, and deletes the temporary `SPECOVO_HOME/durable/unbound/` directories.
    */
-  public async cleanupUnboundChatSessions(chatId: string): Promise<void> {
+  public async cleanupUnboundChatSessions(
+    chatId: string,
+    boundProjectId?: string,
+  ): Promise<void> {
     const cleanChatId = chatId.trim();
     if (!cleanChatId) {
       return;
     }
+    const cleanProjectId = boundProjectId?.trim() || undefined;
     const unboundRoot = path.join(this.store.paths.globalDurableDir, 'unbound');
     const tracked = this.unboundSessionsByChat.get(cleanChatId);
     this.unboundSessionsByChat.delete(cleanChatId);
 
-    const dirsToDelete = new Set<string>();
+    // 1. Close all active in-memory unbound Harness handles for `chatId` FIRST so all
+    //    `pi-durable` JSONL writes (`main.jsonl`, `doc-*.jsonl`) are flushed cleanly to disk.
+    const dirsToProcess = new Map<string, string | undefined>();
+    const closedKeys = new Set<string>();
     if (tracked) {
       for (const entry of tracked.values()) {
         await this.closeSession(entry.key);
-        dirsToDelete.add(entry.storageDir);
+        closedKeys.add(entry.key);
+        const safeDir = assertPathWithinBoundary(unboundRoot, entry.storageDir);
+        dirsToProcess.set(safeDir, entry.threadId.trim() || undefined);
+      }
+    }
+    const keyPrefix = `unbound:${cleanChatId}:`;
+    for (const key of [...this.sessions.keys()]) {
+      if (key.startsWith(keyPrefix) && !closedKeys.has(key)) {
+        const active = this.sessions.get(key);
+        await this.closeSession(key);
+        closedKeys.add(key);
+        if (active) {
+          const safeDir = assertPathWithinBoundary(unboundRoot, active.storageDir);
+          const threadId = key.slice(keyPrefix.length).trim() || undefined;
+          if (!dirsToProcess.has(safeDir)) {
+            dirsToProcess.set(safeDir, threadId);
+          }
+        }
       }
     }
 
+    // 2. Discover any persisted unbound directories on disk matching `${cleanChatId}:<threadId>`.
     try {
       const entries = await fs.readdir(unboundRoot, { withFileTypes: true });
       for (const entry of entries) {
@@ -902,16 +1104,53 @@ export class FeishuBotSessionManager {
             unboundRoot,
             path.join(unboundRoot, entry.name),
           );
-          dirsToDelete.add(fullDir);
+          const threadId = decoded.slice(cleanChatId.length + 1).trim() || undefined;
+          if (!dirsToProcess.has(fullDir) || (!dirsToProcess.get(fullDir) && threadId)) {
+            dirsToProcess.set(fullDir, threadId);
+          }
         }
       }
     } catch {
       // Unbound root may not exist yet.
     }
 
-    for (const dir of dirsToDelete) {
+    // 3. Migrate each unbound thread session into `projects/<boundProjectId>/durable/<base64url(threadId)>/`
+    //    BEFORE deleting the temporary unbound directory.
+    for (const [safeDir, threadId] of dirsToProcess.entries()) {
+      if (cleanProjectId && threadId) {
+        try {
+          const targetBoundDir = resolveThreadDurableDirectory(
+            this.store.homeDir,
+            cleanProjectId,
+            threadId,
+          );
+          const hasUnboundMain = await isRegularFile(path.join(safeDir, 'main.jsonl'));
+          const hasTargetMain = await isRegularFile(path.join(targetBoundDir, 'main.jsonl'));
+          if (hasUnboundMain && !hasTargetMain) {
+            await fs.mkdir(path.dirname(targetBoundDir), { recursive: true, mode: 0o700 });
+            try {
+              await fs.rename(safeDir, targetBoundDir);
+            } catch (renameErr) {
+              const code = (renameErr as NodeJS.ErrnoException)?.code;
+              if (code === 'EXDEV' || code === 'EEXIST' || code === 'ENOTEMPTY') {
+                await fs.mkdir(targetBoundDir, { recursive: true, mode: 0o700 });
+                await fs.cp(safeDir, targetBoundDir, { recursive: true, force: true });
+              } else {
+                throw renameErr;
+              }
+            }
+          }
+        } catch (error) {
+          this.logger?.warn('Failed to migrate unbound durable session to bound project', {
+            chatId: cleanChatId,
+            projectId: cleanProjectId,
+            threadId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
       try {
-        const safeDir = assertPathWithinBoundary(unboundRoot, dir);
         await fs.rm(safeDir, { recursive: true, force: true });
       } catch (error) {
         this.logger?.warn('Failed to clean temporary unbound durable session directory', {

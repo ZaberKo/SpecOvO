@@ -479,7 +479,7 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
         },
       },
     });
-    expect(orchPrompt).toContain('Language Policy: Default strictly to English for ALL Spec files');
+    expect(orchPrompt).toContain('Language Policy: Default to English for Spec files');
     expect(orchPrompt).toContain('Zero Magic JSON Fences');
     expect(orchPrompt).toContain('specovo-bot card approval --phase <plan|acceptance> --file <json-path>');
     expect(orchPrompt).toContain(`Single workflow Git worktree (code + \`./spec/\` together): \`${worktreeDir}\``);

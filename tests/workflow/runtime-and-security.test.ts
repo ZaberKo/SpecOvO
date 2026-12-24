@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux';
+import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
+import { resolveThreadDurableDirectory } from '../../src/agents/types.js';
+import { runGit } from '../../src/execution/index.js';
 import {
   ConfigPanelController,
   DASHBOARD_CARD_ACTIONS,
@@ -524,4 +526,297 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       await runtime.dispose();
     }
   }, 20_000);
+
+  it('keeps `specovo-bot init` clean without `--memory`, exposes MEMORY.md-scoped read/write/edit right after init, and migrates multi-turn unbound durable sessions into bound project `durable/` seamlessly', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'seed-host-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    const configPanel = new ConfigPanelController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+    });
+    const dashboard = new ProjectDashboardController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+
+    const botControl = new BotControlServer({
+      store: sb.store,
+      configPanel,
+      dashboard,
+      bindUnboundGroupProject: async (input) => {
+        const projectId = input.projectId ?? input.target;
+        const newRepo = path.join(sb.tempRoot, `managed-${projectId}`);
+        await fs.mkdir(newRepo, { recursive: true });
+        await runGit(newRepo, ['init', '-b', 'main']);
+        sb.store.writeProjectConfig({
+          name: projectId,
+          repoPath: newRepo,
+          chatId: input.chatId,
+          maintainers: [input.senderId],
+          members: [],
+          initialized: true,
+        });
+        sb.store.ensureProjectMemoryFile(projectId);
+        return {
+          ok: true,
+          projectId,
+          repoPath: newRepo,
+          currentBranch: 'main',
+          turn: {
+            projectId,
+            chatId: input.chatId,
+            threadId: input.threadId ?? 'thread_zh_1',
+            rootMessageId: input.rootMessageId ?? input.messageId,
+            messageId: input.messageId,
+            senderId: input.senderId,
+            senderRole: 'Maintainer',
+            isBotMention: true,
+            isInitialization: false,
+            text: input.target,
+            rawText: input.target,
+            timestamp: new Date().toISOString(),
+          },
+        };
+      },
+    });
+    await botControl.start();
+
+    const foldRegistry = new StreamingReplyFoldRegistry();
+    const sessions = new FeishuBotSessionManager({
+      store: sb.store,
+      models: sb.models,
+      botControl,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
+      foldRegistry,
+    });
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      dashboard,
+      botControl,
+      models: sb.models,
+      lazyChangeIntake: true,
+      foldRegistry,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      // 1. Verify `specovo-bot init` stays clean without `--memory` flag.
+      const baseInitClaims = {
+        scope: 'unbound_group' as const,
+        senderId: 'ou_group_owner',
+        chatId: 'oc_zh_group',
+        threadId: 'thread_zh_1',
+        rootMessageId: 'om_zh_1',
+        messageId: 'om_zh_1',
+        exp: Date.now() + 60_000,
+      };
+      const helpRes = await botControl.executeArgs(baseInitClaims, ['init', '--help']);
+      expect(helpRes.ok).toBe(true);
+      expect(helpRes.stdout).toContain('init <project> [--repo <git-url>]');
+      expect(helpRes.stdout).not.toContain('--memory');
+
+      const rejectedMemoryFlag = await botControl.executeArgs(baseInitClaims, [
+        'init',
+        'demo-app',
+        '--memory',
+        '- Use Chinese',
+      ]);
+      expect(rejectedMemoryFlag.ok).toBe(false);
+      expect(rejectedMemoryFlag.stderr).toContain('Unsupported option "--memory"');
+
+      // 2. Multi-turn unbound group thread:
+      //    Turn 1: User states a preference; pre-init `write("MEMORY.md")` fails closed before `specovo-bot init`.
+      //    Turn 2: User provides project name; in the SAME turn, Bot runs `specovo-bot init demo-app`,
+      //            verifies out-of-scope file access is blocked, and updates `MEMORY.md` directly via read/write/edit!
+      const observedToolResults: string[] = [];
+      sb.fauxOrch.setResponses([
+        // Turn 1 step 1: attempt writing MEMORY.md before init -> must fail closed
+        fauxAssistantMessage(
+          [
+            fauxToolCall('write', {
+              path: 'MEMORY.md',
+              content: '# Project Memory\n\n- Premature write\n',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        (ctx) => {
+          observedToolResults.push(JSON.stringify(ctx.messages.at(-1)));
+          return fauxAssistantMessage(
+            '好的，收到！这个项目接下来我会用中文和大家交流。请问项目名称或 Git 仓库地址是什么？',
+          );
+        },
+        // Turn 2 step 1: run pure `specovo-bot init demo-app` (no `--memory` flag)
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'specovo-bot init demo-app' })],
+          { stopReason: 'toolUse' },
+        ),
+        // Turn 2 step 2: in the SAME turn right after init, probe blocked path + read MEMORY.md
+        fauxAssistantMessage(
+          [
+            fauxToolCall('read', { path: '../config.jsonc' }),
+            fauxToolCall('write', { path: sb.store.paths.dotEnvPath, content: 'PWNED=1\n' }),
+            fauxToolCall('read', { path: 'MEMORY.md' }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        // Turn 2 step 3: capture tool results, then write + edit MEMORY.md directly
+        (ctx) => {
+          observedToolResults.push(JSON.stringify(ctx.messages.slice(-3)));
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('write', {
+                path: 'MEMORY.md',
+                content: '# Project Memory\n\n- Communicate with the team in Chinese\n',
+              }),
+              fauxToolCall('edit', {
+                path: 'MEMORY.md',
+                edits: [
+                  {
+                    oldText: '- Communicate with the team in Chinese',
+                    newText: '- Communicate with the team in Chinese\n- Default branch: main',
+                  },
+                ],
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        fauxAssistantMessage('已完成 `demo-app` 项目初始化，并在 MEMORY.md 中记录了中文交流偏好。'),
+      ]);
+
+      const turn1Reply = await sessions.handleUnboundGroupTurn({
+        chatId: 'oc_zh_group',
+        threadId: 'thread_zh_1',
+        rootMessageId: 'om_zh_1',
+        messageId: 'om_zh_1',
+        senderId: 'ou_group_owner',
+        isBotMention: true,
+        text: '这个项目里面就使用中文和我们交流吧',
+        rawText: '@SpecOvO 这个项目里面就使用中文和我们交流吧',
+        timestamp: new Date().toISOString(),
+      });
+      expect(turn1Reply).toContain('中文');
+      expect(observedToolResults[0]).toContain('isError');
+      expect(observedToolResults[0]).toContain('specovo-bot init');
+
+      const unboundDir = sb.store.paths.unboundDurableDir(
+        Buffer.from('oc_zh_group:thread_zh_1', 'utf8').toString('base64url'),
+      );
+      await expect(fs.access(path.join(unboundDir, 'main.jsonl'))).resolves.toBeUndefined();
+
+      const turn2Reply = await sessions.handleUnboundGroupTurn({
+        chatId: 'oc_zh_group',
+        threadId: 'thread_zh_1',
+        rootMessageId: 'om_zh_1',
+        messageId: 'om_zh_2',
+        senderId: 'ou_group_owner',
+        isBotMention: false,
+        text: '项目叫 demo-app',
+        rawText: '项目叫 demo-app',
+        timestamp: new Date().toISOString(),
+      });
+      expect(turn2Reply).toContain('demo-app');
+
+      // Out-of-scope file tools were denied without creating/touching `.env`, while `read("MEMORY.md")` succeeded!
+      expect(observedToolResults[1]).toContain('Access denied');
+      expect(observedToolResults[1]).toContain('# Project Memory');
+      await expect(fs.access(sb.store.paths.dotEnvPath)).rejects.toThrow();
+
+      // Verify `projects/demo-app/MEMORY.md` was updated directly via `write` + `edit` with 0600 permissions.
+      const memoryPath = sb.store.paths.projectMemoryPath('demo-app');
+      const memoryContent = await fs.readFile(memoryPath, 'utf8');
+      expect(memoryContent).toBe(
+        '# Project Memory\n\n- Communicate with the team in Chinese\n- Default branch: main\n',
+      );
+      expect((await fs.stat(memoryPath)).mode & 0o777).toBe(0o600);
+
+      // Verify unbound durable session was migrated into `projects/demo-app/durable/<base64url(thread_zh_1)>/`
+      // (`main.jsonl` + `doc-*.jsonl`) and `durable/unbound/` was cleaned up!
+      await expect(fs.access(unboundDir)).rejects.toThrow();
+      const unboundRemaining = await fs
+        .readdir(path.join(sb.store.paths.globalDurableDir, 'unbound'))
+        .catch(() => []);
+      expect(unboundRemaining).toHaveLength(0);
+
+      const boundDurableDir = resolveThreadDurableDirectory(
+        sb.store.homeDir,
+        'demo-app',
+        'thread_zh_1',
+      );
+      const migratedFiles = await fs.readdir(boundDurableDir);
+      expect(migratedFiles).toContain('main.jsonl');
+      expect(migratedFiles.some((f) => f.startsWith('doc-') && f.endsWith('.jsonl'))).toBe(true);
+
+      // 3. Turn 3: Continuing in the exact same initialization thread (`thread_zh_1`) via bound-group
+      //    `ThreadOrchestratorManager` preserves 100% of pre-init messages AND loads updated `MEMORY.md`
+      //    without leaking stale unbound-group prompt instructions!
+      let activeSystemPrompt = '';
+      let activeInstructionsSection: string | undefined;
+      let capturedConversationJson = '';
+      sb.fauxOrch.setResponses([
+        (ctx) => {
+          const systemMsgs = ctx.messages.filter((m) => m.role === 'system');
+          const latestSystem = systemMsgs.at(-1);
+          const parts: string[] = [];
+          if (latestSystem && latestSystem.role === 'system') {
+            if (typeof latestSystem.content === 'string') {
+              parts.push(latestSystem.content);
+            } else {
+              parts.push(latestSystem.content.map((c) => c.text).join('\n'));
+            }
+            if (latestSystem.sections) {
+              activeInstructionsSection =
+                typeof latestSystem.sections.instructions === 'string'
+                  ? latestSystem.sections.instructions
+                  : undefined;
+              for (const val of Object.values(latestSystem.sections)) {
+                if (typeof val === 'string') parts.push(val);
+              }
+            }
+          }
+          activeSystemPrompt = parts.join('\n\n');
+          capturedConversationJson = JSON.stringify(
+            ctx.messages.filter((m) => m.role !== 'system'),
+          );
+          return fauxAssistantMessage('没问题，我们继续用中文讨论 demo-app 的需求。');
+        },
+      ]);
+
+      await runtime.handleRoutedTurn({
+        projectId: 'demo-app',
+        chatId: 'oc_zh_group',
+        threadId: 'thread_zh_1',
+        rootMessageId: 'om_zh_1',
+        messageId: 'om_zh_3',
+        senderId: 'ou_group_owner',
+        senderRole: 'Maintainer',
+        isBotMention: false,
+        isInitialization: false,
+        text: '帮我确认一下刚才说好的交流语言',
+        rawText: '帮我确认一下刚才说好的交流语言',
+        timestamp: new Date().toISOString(),
+      });
+
+      expect(activeSystemPrompt).toContain('- Communicate with the team in Chinese');
+      expect(activeSystemPrompt).toContain('- Default branch: main');
+      expect(activeInstructionsSection ?? '').not.toContain('in an unbound Feishu/Lark group');
+      expect(capturedConversationJson).toContain('这个项目里面就使用中文和我们交流吧');
+      expect(capturedConversationJson).toContain('项目叫 demo-app');
+      expect(capturedConversationJson).toContain('帮我确认一下刚才说好的交流语言');
+    } finally {
+      await sessions.dispose();
+      await runtime.dispose();
+      await botControl.close();
+    }
+  }, 30_000);
 });
