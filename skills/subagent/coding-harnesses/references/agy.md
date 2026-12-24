@@ -17,7 +17,7 @@ herdr --session specovo agent start <agentName> --kind agy --pane "<paneId>" -- 
 ## Field Translation
 
 - **Session (`coder` vs. `reviewer`)**:
-  - Run with `cwd` set to `<worktree>`. For `reviewer`, always use a brand-new `Herdr` workspace/pane and omit `--continue`, `-c`, `--resume`, `-r`, or `--conversation`.
+  - Run with `cwd` set to `<worktree>`. For `coder`, target `"$SPECOVO_HERDR_CODER_PANE_ID"` with `"$SPECOVO_HERDR_CODER_AGENT"`. For `reviewer`, always create a brand-new blank Tab (`reviewer-r<N>`) inside `"$SPECOVO_HERDR_WORKSPACE_ID"` (`"${SPECOVO_HERDR_REVIEWER_PREFIX}<N>"`) and omit `--continue`, `-c`, `--resume`, `-r`, or `--conversation`.
 - **`model`**:
   - When set: `--model "<model>"` (omit if `args` already passes `--model`).
 - **`thinkingLevel`**:

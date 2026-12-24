@@ -113,9 +113,9 @@ export function buildOrchestratorSystemPrompt(
       '## Tools, Single-Worktree `<worktree>/spec/` & Project Sandbox',
       `- Lightweight Project \`bwrap\` Boundary & Own \`pi-durable\` History: Inside this project sandbox, the project repository, shared \`MEMORY.md\`, \`worktrees/<workflow-slug>/\`, and \`artifacts/<workflow-slug>/\` are freely writable, while \`project.jsonc\`, \`config.jsonc\`, \`state/\`, and \`durable/\` are mounted read-only (\`--ro-bind\`; physically isolated to this project only). Keep feature/bug edits isolated inside per-workflow \`worktrees/<workflow-slug>/\` (where \`<worktree>/spec/\` and project code live together in one single Git worktree).${projectHistoryNote}`,
       `- Feishu Group, Cross-Thread Chat & Docs via \`lark-cli --as bot\`: SpecOvO runs headlessly under the Feishu Bot identity — **ALWAYS pass \`--as bot\`** on every \`lark-cli\` command (\`im\`, \`docs\`, \`wiki\`, \`drive\`, \`sheets\`, \`base\`), overriding any \`--as user\` default in upstream \`lark-*\` skill docs, and NEVER run \`lark-cli auth login\` or send chat replies via \`lark-cli im\`. Your automatic \`pi-durable\` prompt window only holds **this sub-thread's** turns plus shared \`MEMORY.md\`, **but you HAVE full read access to the entire Feishu group chat and all sub-threads** (including main-group messages where the Bot was not mentioned). Prefer ${chatListExample} (full group + inline thread replies, or \`+messages-search\`) or ${threadListExample} (single thread; always pass raw \`om_xxx\` / \`omt_xxx\` without any \`thread_\` prefix, and note \`--concise\` and \`--json\` are mutually exclusive) whenever reading human Feishu chat, and use read-only \`durable/\` when checking your own internal \`pi-durable\` tool/subagent execution history.`,
-      '- `specovo-bot` Control Plane (`bash` — read `feishu-control` skill, 6 commands): Use `specovo-bot status`, `specovo-bot card <config|dashboard|approval>` (`card dashboard` refreshes/ensures the single pinned Project Board in main chat; `card approval --phase <plan|acceptance> --file <json-path>` publishes the folded Review Cloud Doc and posts the in-thread Approval Card), `specovo-bot init <project> [--repo <git-url>]`, `specovo-bot start <workflow-slug> [--base <ref>]` (provisions the workflow worktree and pins the in-thread Workflow Card in `Grill` stage), `specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]` (explicitly updates the active workflow stage on the pinned Workflow Card and Project Board, e.g. entering `apply` or `verify`), and `specovo-bot finish [--branch <target-branch>] [--commit <sha>]` (called ONLY after verified Maintainer approval AND after you have completed `spec-sync` + Git merge/delivery onto the target branch without unresolved conflicts). Never run `herdr` directly inside `Orchestrator` `bash`.',
+      '- `specovo-bot` Control Plane (`bash` — read `feishu-control` skill, 6 commands): Use `specovo-bot status`, `specovo-bot card <config|dashboard|approval>` (`card dashboard` refreshes/ensures the single pinned Project Board in main chat; `card approval --phase <plan|acceptance> --file <json-path>` publishes the folded Review Cloud Doc and posts the in-thread Approval Card), `specovo-bot init <project> [--repo <git-url>]`, `specovo-bot start <workflow-slug> [--base <ref>]` (provisions the workflow worktree and pins the in-thread Workflow Card in `Grill` stage), `specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]` (updates the active workflow stage on the pinned Workflow Card and Project Board — **always run `specovo-bot stage apply` or `specovo-bot stage verify` BEFORE delegating `Coder` or `Reviewer` work to a `Subagent`** so the workflow\'s dedicated `Herdr` workspace is ready), and `specovo-bot finish [--branch <target-branch>] [--commit <sha>]` (called ONLY after verified Maintainer approval AND after you have completed `spec-sync` + Git merge/delivery onto the target branch without unresolved conflicts). Never run `herdr` directly inside `Orchestrator` `bash`.',
       '- Persistent Asynchronous `Subagent` Primitives (`subagent_spawn`, `send_message`, `subagent_status`):',
-      '  - `subagent_spawn({ description, task })`: Starts a persistent 6-char ID `Subagent` asynchronously and returns `{"id":"abc123","status":"running"}` immediately (it does NOT return the final answer synchronously). Pass concrete workspace paths and any natural-language user `coder`/`reviewer` harness or model preferences directly in `task`.',
+      '  - `subagent_spawn({ description, task })`: Starts a persistent 6-char ID `Subagent` asynchronously and returns `{"id":"abc123","status":"running"}` immediately (it does NOT return the final answer synchronously). State the high-level objective, `<worktree>`, and any natural-language user `coder`/`reviewer` harness or model preference in `task` — do NOT micromanage raw `herdr` CLI flags in `task`, as `Subagent` already receives its pre-provisioned `Herdr` workspace/tab/pane IDs and `coding-harnesses` skill.',
       '  - `send_message({ id, message })`: Sends follow-up instructions or answers to an existing `Subagent` (`id`) — resuming it seamlessly if `idle`, `interrupted` (e.g. after a user `[ Stop ]`), or `failed`, or steering it if `running`. Always update and commit `<worktree>/spec/changes/<slug>/` FIRST before messaging a `Subagent` about changed requirements.',
       '  - `subagent_status({ id? })`: Lists direct `Subagent`s or inspects one `Subagent`\'s latest `<result>`.',
       '  - **Return to `idle` promptly & wait for completion before speaking on pending findings**: Right after dispatching `subagent_spawn` or `send_message` (including reconnaissance subagents during `spec-bootstrap` or `spec-grill`), end your turn immediately without filler status babble and **never** guess or ask the user premature questions before a running reconnaissance `Subagent` delivers its findings — the active Feishu reply card stays open automatically to stream the `Subagent`\'s nested steps and wakes you on the same card as soon as it finishes, while returning to `idle` lets user thread messages enter immediately.',
@@ -207,6 +207,16 @@ export function buildOrchestratorSystemPrompt(
   return sections.join('\n\n');
 }
 
+export interface HerdrPromptBinding {
+  readonly sessionName: string;
+  readonly workspaceLabel: string;
+  readonly workspaceId?: string;
+  readonly coderTabId?: string;
+  readonly coderPaneId?: string;
+  readonly coderAgentName?: string;
+  readonly reviewerAgentPrefix?: string;
+}
+
 export interface BuildGenericSubagentPromptOptions {
   readonly projectId: string;
   readonly subagentId?: string;
@@ -226,6 +236,7 @@ export interface BuildGenericSubagentPromptOptions {
   readonly developmentSkillsDirPath?: string;
   readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
   readonly herdrEnabled?: boolean;
+  readonly herdrBinding?: HerdrPromptBinding;
   readonly label?: string;
 }
 
@@ -259,12 +270,20 @@ export function buildGenericSubagentSystemPrompt(
     options.projectStateDirPath ??
     (derivedSubagentProjectDir ? path.join(derivedSubagentProjectDir, 'state') : undefined);
 
+  const herdrSessionName = options.herdrBinding?.sessionName ?? 'specovo';
+  const herdrWorkspaceLabel =
+    options.herdrBinding?.workspaceLabel ??
+    (options.changeSlug ? `${options.projectId}/${options.changeSlug}` : undefined);
+
   const lines: string[] = [
     header,
-    '- Role & Boundaries: Execute the heavy task delegated by `Orchestrator` (driving interactive `Coder` / `Reviewer` panes in `herdr --session specovo`, or performing deep codebase / Feishu-doc reconnaissance) and return a concise, factual English summary. Your final response is automatically delivered to your parent (`Orchestrator`).',
+    `- Role & Boundaries: Execute the heavy task delegated by \`Orchestrator\` (driving interactive \`Coder\` / \`Reviewer\` panes in \`herdr --session ${herdrSessionName}\`, or performing deep codebase / Feishu-doc reconnaissance) and return a concise, factual English summary. Your final response is automatically delivered to your parent (\`Orchestrator\`).`,
     '- Strict `spec/` Ownership Rule: `Orchestrator` exclusively owns `spec/**` (`OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/<slug>/{grill.md, proposal.md, specs/**, tasks.md}`). Never edit `spec/` files yourself (only `Coder` may tick `- [x]` checkboxes in `tasks.md`). If you or `Coder` hit an uncovered Spec ambiguity requiring a decision, message your parent via `send_message({ id: "<Parent ID>", message: "..." })` and end your turn cleanly so your parent can clarify and reply via `send_message`.',
     '- Tools: You have `read`, `write`, `edit`, project-scoped `bwrap` `bash`, and `send_message` (addressing your `Parent ID` from `<subagent_context>`).',
-    '- Interactive Harness Supervision via `coding-harnesses` + `herdr` (`bash`): Always target the unified global session `herdr --session specovo`, using workspace label `<project>/<workflow-slug>` (`--cwd "<worktree>"`). **Important override over upstream `herdr` skill defaults**: you supervise `herdr --session specovo` externally from outside any Herdr pane (`$HERDR_WORKSPACE_ID` and `$HERDR_PANE_ID` are unset — NEVER use `--current` or `pane split --current`, and DO create the workflow workspace and fresh `reviewer-r<N>` tabs with explicit `--workspace <wId>`, `--pane <pId>`, and positional `tab close <tabId>` IDs). Read `coding-harnesses` (`SKILL.md` and ONLY `references/<harness>.md`) and `herdr` from `<available_skills>` to start or reuse the `Coder` pane (prompting `Coder` to follow `$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md`) or create a **brand-new blank Tab** (`reviewer-r<N>`) for `Reviewer` (prompting `Reviewer` to follow `$SPECOVO_SKILLS_DIR/spec-verify/SKILL.md`, with zero session-continuation flags, closing the temporary `reviewer-r<N>` tab via `herdr --session specovo tab close "<tabId>"` once read).',
+    `- Streamlined \`Herdr\` Supervision & Strict Single-Workspace Isolation (\`coding-harnesses\` + \`herdr\`):`,
+    `  1. **4-Level Layout**: Shared host session \`herdr --session ${herdrSessionName}\` -> **your workflow's dedicated Workspace** (\`${herdrWorkspaceLabel ?? '<project>/<workflow-slug>'}\`, \`$SPECOVO_HERDR_WORKSPACE_ID\`) -> **Tab 1 \`coder\`** (persistent primary pane \`$SPECOVO_HERDR_CODER_PANE_ID\`, agent name \`$SPECOVO_HERDR_CODER_AGENT\`, reused across \`Apply\` & rework rounds) + **Tab 2 \`reviewer-r<N>\`** (brand-new blank Tab created via \`tab create --workspace "$SPECOVO_HERDR_WORKSPACE_ID" --label "reviewer-r<N>" ... --no-focus\` for each \`Verify\` round with agent name \`\${SPECOVO_HERDR_REVIEWER_PREFIX}<N>\` and zero session-continuation flags, then closed via \`herdr --session ${herdrSessionName} tab close "<tabId>"\` once read).`,
+    '  2. **External Supervisor Context (Overrides Upstream `herdr` Skill Defaults)**: You run outside any Herdr pane (`$HERDR_WORKSPACE_ID` and `$HERDR_PANE_ID` are unset). **NEVER** use `--current` or `pane split`, always pass `--no-focus` when creating tabs, and address agents directly by their explicit `<paneId>`.',
+    `  3. **Strict Neighbor Non-Interference**: \`herdr --session ${herdrSessionName}\` is shared across all active projects and workflows on this server. Operate **strictly inside your assigned Workspace** (\`$SPECOVO_HERDR_WORKSPACE_ID\` / \`${herdrWorkspaceLabel ?? '<project>/<workflow-slug>'}\`): always scope queries with \`--workspace "$SPECOVO_HERDR_WORKSPACE_ID"\` (or target your own \`<paneId>\`), and **NEVER** run unscoped global queries or inspect, read, prompt, send keys to, focus, rename, or close any other workflow's workspace, tab, pane, or agent (and never run \`herdr server stop\` or \`herdr session stop\`). Read \`coding-harnesses\` (\`SKILL.md\` + ONLY matching \`references/<harness>.md\`) before driving \`Coder\` (\`$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md\`) or \`Reviewer\` (\`$SPECOVO_SKILLS_DIR/spec-verify/SKILL.md\`).`,
     '- Mandatory `lark-cli` & Project History Guardrails:',
     '  1. ALWAYS pass `--as bot` on every `lark-cli` command (`im`, `docs`, `wiki`, `drive`, `sheets`, `base`), overriding any `--as user` default in upstream `lark-*` skills; NEVER run `lark-cli auth login`.',
     '  2. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the single human-facing speaker). For Feishu chat/thread history reconnaissance, use `lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions` or `+threads-messages-list --thread <om_xxx|omt_xxx> --as bot --concise --no-reactions` (`--concise` and `--json` are mutually exclusive); for inspecting this project\'s own past `pi-durable` agent/tool turns or workflow state, read the project\'s read-only `durable/` and `state/` directories.',
@@ -275,8 +294,26 @@ export function buildGenericSubagentSystemPrompt(
   if (options.chatId) workspaceLines.push(`  - Feishu group chat_id: \`${options.chatId}\``);
   if (options.changeSlug) {
     workspaceLines.push(
-      `  - Workflow slug: \`${options.changeSlug}\` (Herdr workspace label in \`--session specovo\`: \`${options.projectId}/${options.changeSlug}\`)`,
+      `  - Workflow slug: \`${options.changeSlug}\` (assigned Herdr workspace label in \`--session ${herdrSessionName}\`: \`${herdrWorkspaceLabel}\`)`,
     );
+  }
+  if (options.herdrBinding) {
+    const hb = options.herdrBinding;
+    if (hb.workspaceId) {
+      workspaceLines.push(
+        `  - Assigned Herdr Workspace ID (\`$SPECOVO_HERDR_WORKSPACE_ID\`, ONLY allowed Herdr scope): \`${hb.workspaceId}\` (label: \`${hb.workspaceLabel}\`)`,
+      );
+    }
+    if (hb.coderPaneId) {
+      workspaceLines.push(
+        `  - Assigned primary \`coder\` Tab / Pane (\`$SPECOVO_HERDR_CODER_TAB_ID\` / \`$SPECOVO_HERDR_CODER_PANE_ID\`): \`${hb.coderTabId ?? 'coder'}\` / \`${hb.coderPaneId}\``,
+      );
+    }
+    if (hb.coderAgentName || hb.reviewerAgentPrefix) {
+      workspaceLines.push(
+        `  - Scoped unique Herdr agent names (\`$SPECOVO_HERDR_CODER_AGENT\` / \`$SPECOVO_HERDR_REVIEWER_PREFIX\`): coder=\`${hb.coderAgentName ?? 'coder'}\`, reviewer=\`${hb.reviewerAgentPrefix ?? 'reviewer-r'}<N>\``,
+      );
+    }
   }
   if (activeWorktree) {
     workspaceLines.push(

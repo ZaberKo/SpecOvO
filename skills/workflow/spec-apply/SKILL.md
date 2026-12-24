@@ -10,36 +10,37 @@ description: >-
 
 # Spec Apply (SpecOvO `Orchestrator`)
 
-Deliver an approved `spec/changes/<workflow-slug>/` package inside the workflow's single Git worktree (`projects/<project>/worktrees/<workflow-slug>/`, where `./spec/` and project code live together) while keeping `Orchestrator` exclusively in charge of `spec/` authoring and stage transitions.
+Deliver an approved `spec/changes/<workflow-slug>/` package inside `<worktree>` (`projects/<project>/worktrees/<workflow-slug>/`, where `./spec/` and project code live together) while keeping `Orchestrator` exclusively in charge of `spec/` authoring and stage transitions.
 
 ## Process
 
-### 1. Stage Transition & Zero-Code Check
+### 1. Stage Transition (Provisions the Workflow's `Herdr` Workspace) & Zero-Code Check
 
 1. **Zero-Code Shortcut**: Check `<worktree>/spec/changes/<workflow-slug>/tasks.md`. If `tasks.md` is omitted (zero-code `Global Updates` or baseline bootstrap), proceed directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md).
-2. **Set Workflow Stage to `Apply`**: If the workflow is not already in `Apply` (for example on a `Maintainer` fast-track skip of Plan Review, or when returning from `Verify` / `[System Revision Requested]` for rework), run:
+2. **Set Workflow Stage to `Apply` FIRST**: Whenever the workflow is not already in `Apply` (for example on a `Maintainer` fast-track skip of Plan Review, or when returning from `Verify` / `Acceptance` for rework or follow-up fixes), **always run `specovo-bot stage apply` before spawning or messaging the coding `Subagent`** — this updates the pinned Workflow Card and ensures the workflow's dedicated `Herdr` workspace (`<project>/<workflow-slug>`) is provisioned:
    ```bash
    specovo-bot stage apply [--note "<concise rework or coding focus>"]
    ```
 
 ### 2. Delegate Heavy `Coder` Execution to a Persistent `Subagent`
 
-Never run `herdr` directly inside `Orchestrator` `bash`. Delegate `Coder` supervision to a persistent `Subagent` (either spawning a new one via **`subagent_spawn`** on round 1, or resuming the existing coding `Subagent` via **`send_message`** on incremental rework / follow-up edits so it retains full session context):
+Never run `herdr` directly inside `Orchestrator` `bash`. Delegate `Coder` supervision to a persistent `Subagent` (`subagent_spawn` on round 1, or `send_message` to reuse the existing coding `Subagent` on rework / follow-up edits):
 
-1. **`subagent_spawn({ description, task })` (or `send_message({ id, message })` to reuse an existing coding `Subagent`)**:
-   - Write the `task` / `message` brief in English, specifying:
-     - Project & workflow identifier `<project>/<workflow-slug>` (used as the `Herdr` workspace `--label` inside `herdr --session specovo`), worktree path `<worktree>`, proof artifacts directory `SPECOVO_PROOF_ARTIFACTS_DIR` (`projects/<project>/artifacts/<workflow-slug>/`), and `$SPECOVO_SKILLS_DIR` (`SPECOVO_HOME/skills/development/`).
-     - Any natural-language user `coder` harness/model/thinking preference stated in the thread (`User Request > Project config.jsonc > Global config.jsonc`), plus exact run-proven `Must Fix` defects or revision instructions if this is a rework round.
-     - Clear instructions for the `Subagent`: read `coding-harnesses` (`SKILL.md` + matching `references/<harness>.md`) and `herdr`, ensure workspace `<project>/<workflow-slug>` exists in `herdr --session specovo`, start or reuse the interactive `Coder` pane, prompt `Coder` to read and execute `$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md` against `<worktree>/spec/` (keeping all `spec/` files except `tasks.md` `- [x]` checkboxes strictly read-only; if `Coder` hits an out-of-Spec business ambiguity, `Subagent` immediately messages you via `send_message`), and return a concise completion summary once all `tasks.md` items are `- [x]` and `git status --porcelain` is clean.
+1. **Keep the Brief High-Level & Objective (No Raw `herdr` CLI Flags)**:
+   - The `Subagent` already receives its pre-provisioned `Herdr` Workspace ID, primary `coder` Tab/Pane IDs, `$SPECOVO_PROOF_ARTIFACTS_DIR`, `$SPECOVO_SKILLS_DIR`, effective `development` config, and `coding-harnesses` skill automatically.
+   - In your English `task` / `message`, simply state:
+     - Goal: drive `Coder` via `coding-harnesses` to execute `$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md` for workflow `<workflow-slug>` inside `<worktree>` (keeping all `spec/` files except `tasks.md` `- [x]` checkboxes strictly read-only, escalating any out-of-Spec product ambiguity via `send_message`, and returning a concise summary once all `tasks.md` items are `- [x]` and `git status --porcelain` is clean).
+     - Any natural-language user `coder` harness/model/thinking override (`User Request > Project config.jsonc > Global config.jsonc`).
+     - Exact run-proven `Must Fix` defects or revision instructions if this is an incremental rework round.
 2. **Return to `idle` Immediately**:
-   - Once `subagent_spawn` or `send_message` is dispatched, finish your turn right away without filler chatter. The active Feishu reply card stays open automatically and streams the `Subagent`'s nested steps live until work reaches quiescence, while your `idle` state lets any mid-run user thread message enter immediately.
+   - Finish your turn right after dispatching `subagent_spawn` or `send_message` without filler status chatter. The active Feishu reply card stays open automatically to stream the `Subagent`'s nested steps until quiescence, while your `idle` state lets user thread messages enter immediately.
 
 ### 3. Mid-Run Questions, User Revisions & Handoff to `Verify`
 
 - **`Subagent` Question (`Message from <id>`)**:
-  - If `<worktree>/spec/` or `MEMORY.md` already settles the question, answer the `Subagent` directly via `send_message({ id, message })` and end your turn so the same streaming card continues seamlessly.
-  - If a genuine product decision is needed from the user, ask **one** concise, natural question in-thread (the reply card seals cleanly while waiting for human input); once the user replies, **update and commit `<worktree>/spec/changes/<workflow-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) FIRST**, then resume the `Subagent` via `send_message({ id, message })`.
+  - If `<worktree>/spec/` or `MEMORY.md` already settles it, answer directly via `send_message({ id, message })` and end your turn so the same streaming card continues seamlessly.
+  - If a genuine product decision is needed from the user, ask **one** concise, natural question in-thread; once answered, **update and commit `<worktree>/spec/changes/<workflow-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) FIRST**, then resume the `Subagent` via `send_message({ id, message })`.
 - **Mid-Run User Steering or Post-`[ Stop ]` Adjustment**:
-  - Always update and commit `<worktree>/spec/changes/<workflow-slug>/` FIRST whenever requirements change (`Orchestrator` is the sole author of `spec/`), then call `send_message({ id, message })` to steer or resume the `Subagent` (`[ Stop ]` leaves the `Subagent` `interrupted` and the `Herdr` workspace intact so it resumes cleanly in place).
+  - Always update and commit `<worktree>/spec/changes/<workflow-slug>/` FIRST whenever requirements change (`Orchestrator` is the sole author of `spec/`), then call `send_message({ id, message })` to steer or resume the `Subagent`.
 - **Completion -> `Verify`**:
   - When `Subagent <id> finished` arrives with all `tasks.md` items `- [x]`, immediately follow [../spec-verify/SKILL.md](../spec-verify/SKILL.md).

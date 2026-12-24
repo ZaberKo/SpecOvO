@@ -16,8 +16,8 @@ herdr --session specovo agent start <agentName> --kind pi --pane "<paneId>" -- \
 ## Field Translation
 
 - **Session (`coder` vs. `reviewer`)**:
-  - `coder`: default interactive session in `<worktree>` (or `--session-id <uuid>` when requested).
-  - `reviewer`: **must** pass `--no-session` inside a brand-new `Herdr` workspace/pane and omit `--continue`, `-c`, `--resume`, `-r`, `--session`, `--session-id`, and `--fork`.
+  - `coder`: default interactive session in `"$SPECOVO_HERDR_CODER_PANE_ID"` (`"$SPECOVO_HERDR_CODER_AGENT"`, or `--session-id <uuid>` when requested).
+  - `reviewer`: **must** pass `--no-session` inside a brand-new blank Tab (`reviewer-r<N>`) in `"$SPECOVO_HERDR_WORKSPACE_ID"` (`"${SPECOVO_HERDR_REVIEWER_PREFIX}<N>"`) and omit `--continue`, `-c`, `--resume`, `-r`, `--session`, `--session-id`, and `--fork`.
 - **`model`**:
   - When set: `--model "<model>"` (supports `"provider/id"` such as `"openai-codex/gpt-5"` or `"anthropic/claude-sonnet-4-6"`; omit if `args` already passes `--model` or `--provider`).
 - **`thinkingLevel`** (omit if `args` already passes `--thinking` or embeds `:<thinking>` in `--model`):

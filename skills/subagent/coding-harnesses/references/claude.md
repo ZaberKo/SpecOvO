@@ -17,8 +17,8 @@ herdr --session specovo agent start <agentName> --kind claude --pane "<paneId>" 
 ## Field Translation
 
 - **Session (`coder` vs. `reviewer`)**:
-  - `coder`: optional `--session-id <uuid>` when starting a new tracked session; omit on `reviewer`.
-  - `reviewer`: **must** run in a fresh blank pane with zero `--continue`, `-c`, `--resume`, `-r`, `--session-id`, or `--fork-session` flags.
+  - `coder`: target `"$SPECOVO_HERDR_CODER_PANE_ID"` with agent name `"$SPECOVO_HERDR_CODER_AGENT"` (optional `--session-id <uuid>` on initial start; omit on `reviewer`).
+  - `reviewer`: **must** run in a brand-new blank Tab (`reviewer-r<N>`) inside `"$SPECOVO_HERDR_WORKSPACE_ID"` (`"${SPECOVO_HERDR_REVIEWER_PREFIX}<N>"`) with zero `--continue`, `-c`, `--resume`, `-r`, `--session-id`, or `--fork-session` flags.
 - **`model`**:
   - When set: `--model "<model>"` (omit if `args` already passes `--model`).
 - **`thinkingLevel`**:
