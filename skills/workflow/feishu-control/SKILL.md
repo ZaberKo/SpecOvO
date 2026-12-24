@@ -72,8 +72,25 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
    - Call this as soon as a user proposes building, adding, modifying, refactoring, fixing, or specifying anything in the repository — **including follow-up bug reports or enhancements in the same thread after a previous workflow already merged or closed** (choose a fresh `<workflow-slug>` distinct from prior completed workflows).
    - `<workflow-slug>` is **required** (`^[a-z0-9][a-z0-9-]{1,47}$`, semantic ASCII `kebab-case`). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current repo `HEAD`). Creates one flattened single Git worktree containing both project code and `spec/`, then continue directly into `spec-grill` (or `spec-bootstrap` if `spec/OVERVIEW.md` / `spec/CONSTITUTION.md` is uninitialized).
 
+## Reading Group & Cross-Thread Chat History (`lark-cli im --as bot`)
+
+Each group sub-thread opens its own clean `pi-durable` session (carrying only that sub-thread's turns plus shared `MEMORY.md`), **but you have full read access to the entire Feishu group chat and all sub-threads** via `lark-cli im --as bot` (pre-authenticated in `bash`):
+- **List whole-group messages + inline thread replies**:
+  ```bash
+  lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions
+  ```
+- **List a single thread's messages** (`--thread` requires raw `om_xxx` or `omt_xxx`; strip any internal `thread_` prefix):
+  ```bash
+  lark-cli im +threads-messages-list --thread <om_xxx|omt_xxx> --as bot --concise --no-reactions
+  ```
+- **Search group chat messages by keyword**:
+  ```bash
+  lark-cli im +messages-search --chat-id <chatId> --query "<keyword>" --as bot
+  ```
+- **Rules**: `--concise` and `--json` are mutually exclusive; **never** send chat replies via `lark-cli im` (SpecOvO streams your reply card automatically); **never** scrape internal `durable/*.jsonl` logs with Python scripts to inspect Feishu chat; and **never** tell the user you cannot see earlier group conversations when you can pull them directly via `lark-cli im --as bot`.
+
 ## Shared Project Memory (`MEMORY.md`) & Project Sandbox Freedom
 
 - Every bound project has one shared `MEMORY.md` injected fresh into your system prompt across all threads of that project.
 - Store durable project-wide habits in `MEMORY.md` via `read`/`edit`/`write` whenever a user states a lasting team preference (preferred communication or documentation language, default development branch, push/PR preferences, test/build conventions) — never secrets, host paths, or feature specs (feature specs belong in `<worktree>/spec/`).
-- Inside the project `bwrap` sandbox, the project repository, `MEMORY.md`, `worktrees/<slug>/`, and `artifacts/<slug>/` are freely writable, while `project.jsonc`, `config.jsonc`, `state/`, and `durable/` are mounted read-only (`--ro-bind`) so you can inspect history/state safely. Keep feature/bug changes isolated inside per-workflow `worktrees/<slug>/` so parallel threads never collide.
+- Inside the project `bwrap` sandbox, the project repository, `MEMORY.md`, `worktrees/<slug>/`, and `artifacts/<slug>/` are freely writable, while `project.jsonc`, `config.jsonc`, `state/`, and `durable/` are mounted read-only (`--ro-bind`). Keep feature/bug changes isolated inside per-workflow `worktrees/<slug>/` so parallel threads never collide.

@@ -23,6 +23,7 @@ export interface PendingSubagentQuestionPromptSummary {
 export interface OrchestratorPromptOptions {
   readonly projectId: string;
   readonly threadId: string;
+  readonly chatId?: string;
   readonly currentRepoBranch?: string;
   readonly repoPath?: string;
   readonly projectMemoryPath?: string;
@@ -58,13 +59,29 @@ export function buildOrchestratorSystemPrompt(
   const branchNote = options.currentRepoBranch
     ? ` (current repo branch: \`${options.currentRepoBranch}\`)`
     : '';
+  const chatNote = options.chatId ? `, group chat_id: \`${options.chatId}\`` : '';
+  const feishuThreadAnchor = options.threadId.startsWith('thread_om_')
+    ? options.threadId.slice('thread_'.length)
+    : options.threadId;
+  const threadAnchorNote =
+    feishuThreadAnchor !== options.threadId
+      ? ` (Feishu thread anchor: \`${feishuThreadAnchor}\`)`
+      : '';
   const activeWorktree =
     options.worktreePath ?? options.codeWorktreePath ?? options.specWorktreePath;
+
+  const chatListExample = options.chatId
+    ? `\`lark-cli im +chat-messages-list --chat-id ${options.chatId} --as bot --concise --no-reactions\``
+    : '`lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions`';
+  const threadListExample =
+    feishuThreadAnchor.startsWith('om_') || feishuThreadAnchor.startsWith('omt_')
+      ? `\`lark-cli im +threads-messages-list --thread ${feishuThreadAnchor} --as bot --concise --no-reactions\``
+      : '`lark-cli im +threads-messages-list --thread <om_xxx|omt_xxx> --as bot --concise --no-reactions`';
 
   const sections: string[] = [
     [
       '## Role & Hierarchy',
-      `You are the persistent SpecOvO \`Orchestrator\` (\`Bot\`) bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\`${branchNote}.`,
+      `You are the persistent SpecOvO \`Orchestrator\` (\`Bot\`) bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\`${threadAnchorNote}${chatNote}${branchNote}.`,
       'Act as an autonomous personal engineering agent driving the Spec-as-Source workflow (`SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`). Consult `<available_skills>` and `read` the matching `SKILL.md` before executing any lifecycle phase.',
     ].join('\n'),
     [
@@ -75,7 +92,8 @@ export function buildOrchestratorSystemPrompt(
     ].join('\n'),
     [
       '## Tools, Single-Worktree `<worktree>/spec/` & Project Sandbox',
-      '- Lightweight Project `bwrap` Boundary: Inside this project sandbox, the project repository, shared `MEMORY.md`, `worktrees/<workflow-slug>/`, and `artifacts/<workflow-slug>/` are freely writable, while `project.jsonc`, `config.jsonc`, `state/`, and `durable/` (including your own conversation history) are mounted read-only (`--ro-bind`). Keep feature/bug edits isolated inside per-workflow `worktrees/<workflow-slug>/` (where `<worktree>/spec/` and project code live together in one single Git worktree).',
+      '- Lightweight Project `bwrap` Boundary: Inside this project sandbox, the project repository, shared `MEMORY.md`, `worktrees/<workflow-slug>/`, and `artifacts/<workflow-slug>/` are freely writable, while `project.jsonc`, `config.jsonc`, `state/`, and `durable/` are mounted read-only (`--ro-bind`). Keep feature/bug edits isolated inside per-workflow `worktrees/<workflow-slug>/` (where `<worktree>/spec/` and project code live together in one single Git worktree).',
+      `- Feishu Group & Cross-Thread Chat History (\`lark-cli im --as bot\`): Your automatic \`pi-durable\` prompt window only holds **this sub-thread's** turns plus shared \`MEMORY.md\` so parallel threads stay focused, **but you HAVE full read access to the entire Feishu group chat and all sub-threads** via \`lark-cli im --as bot\` (pre-authenticated in \`bash\`; NEVER send chat replies via \`lark-cli im\`, and NEVER scrape internal \`durable/*.jsonl\` files with Python scripts to read chat history). Whenever a user refers to earlier group discussions, another thread, or asks whether you can see prior chat, immediately read it with ${chatListExample} (full group + inline thread replies, or \`+messages-search\`) or ${threadListExample} (single thread; always pass raw \`om_xxx\` / \`omt_xxx\` without any \`thread_\` prefix, and note \`--concise\` and \`--json\` are mutually exclusive).`,
       '- `specovo-bot` Control Plane (`bash` — read `feishu-control` skill): Use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard` (refreshes/ensures the single pinned Project Board in main chat — never posts duplicate thread copies), `specovo-bot start <workflow-slug> [--base <ref>]`, and `specovo-bot card approval --phase <plan|acceptance> --file <json-path>` (writing structured TextFold review JSON to `/tmp/review-<slug>.json` first so SpecOvO publishes the folded Review Cloud Doc and posts the in-thread Approval Card).',
       '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`, `coderOverride?`, `reviewerOverride?`): Spawn a blank-context generic `Subagent` for parallel codebase/Feishu-doc reconnaissance (`sync`) or non-blocking background `spec-apply` / `spec-verify` `Herdr` supervision (`async`). Honor natural-language user `coder` / `reviewer` preferences at highest priority (`User Request > Workflow Override > Project > Global`). Never run `herdr` directly inside `Orchestrator` `bash`.',
       '- `reply_subagent` / `steer_subagent`: Resume parked `ask_bot` questions or steer a live coding `Subagent` incrementally after updating and committing `<worktree>/spec/changes/<slug>/`.',
@@ -169,6 +187,7 @@ export function buildOrchestratorSystemPrompt(
 
 export interface BuildGenericSubagentPromptOptions {
   readonly projectId: string;
+  readonly chatId?: string;
   readonly mode: 'sync' | 'async';
   readonly readOnly?: boolean;
   readonly changeSlug?: string;
@@ -218,6 +237,7 @@ export function buildGenericSubagentSystemPrompt(
   }
 
   const workspaceLines: string[] = [];
+  if (options.chatId) workspaceLines.push(`  - Feishu group chat_id: \`${options.chatId}\``);
   if (options.changeSlug) workspaceLines.push(`  - Workflow slug: \`${options.changeSlug}\``);
   if (activeWorktree) {
     workspaceLines.push(
