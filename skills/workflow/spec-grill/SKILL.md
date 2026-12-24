@@ -43,7 +43,7 @@ Treat the user's live train of thought as higher priority than any preset questi
 
 ### 4. Persist Every Answer Immediately to `spec/grill.md`
 
-Write updated state to `spec/grill.md` in American English before replying (`## Seed Intent`, `## Settled Decisions` with `[GLOBAL]` prefix for `OVERVIEW.md`/`CONSTITUTION.md` updates, and `## Open Frontier`).
+Write updated state to `spec/grill.md` in American English by default (unless the user, `MEMORY.md`, or `spec/CONSTITUTION.md` explicitly specified another language for `spec/` files) before replying (`## Seed Intent`, `## Settled Decisions` with `[GLOBAL]` prefix for `OVERVIEW.md`/`CONSTITUTION.md` updates, and `## Open Frontier`).
 
 ## Completion Criterion
 

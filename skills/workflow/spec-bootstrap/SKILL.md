@@ -38,17 +38,17 @@ Follow the low-pressure, zero-emoji, TextFold-ready style (`3 to 6 short lines` 
 1. **Layer 1 — Positioning & Capability Scope**: Share a compact 3 to 5 line census snapshot (detected stack, proposed `<domain>/<capability>.md` map, spotted legacy zones), then ask **one** top-level question to align on mission/positioning and active `spec/specs/` vs. `Out of Scope`.
 2. **Layer 2 — Product Contradictions & Boundaries**: Resolve high-impact contradictions (`1.` / `2.` one-liners + a `>` blockquote recommendation in the user's language when disk evidence supports one).
 3. **Layer 3 — Stack Allowlist & Architectural Boundaries**: Confirm `[GLOBAL]` `spec/CONSTITUTION.md` rules (dependencies, architectural/security boundaries, verification commands).
-4. **Persist Every Turn to `spec/grill.md`** in American English (`## Seed Intent`, `## Repository Census`, `## Settled Decisions`, `## Open Frontier`). Once `## Open Frontier` is empty, commit `spec/grill.md` (`git add spec/grill.md && git commit -m "grill: converge baseline spec census"`), present a concise recap, and ask for confirmation to compile the baseline package.
+4. **Persist Every Turn to `spec/grill.md`** in American English by default (unless the user or `MEMORY.md` explicitly requested another language for `spec/` files; sections: `## Seed Intent`, `## Repository Census`, `## Settled Decisions`, `## Open Frontier`). Once `## Open Frontier` is empty, commit `spec/grill.md` (`git add spec/grill.md && git commit -m "grill: converge baseline spec census"`), present a concise recap, and ask for confirmation to compile the baseline package.
 
 ### 3. Compile Zero-Code Baseline Package & Dispatch Plan Approval Card
 
-Once confirmed, compile the baseline under `spec/changes/<workflow-slug>/` in American English:
+Once confirmed, compile the baseline under `spec/changes/<workflow-slug>/` in American English by default (or the user-specified `spec/` language):
 
 1. Move `spec/grill.md` into `spec/changes/<workflow-slug>/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
 2. Write `proposal.md` (`## Why`, `## Affected Capabilities`, `## Out of Scope`, and complete `## Global Updates` for `spec/OVERVIEW.md` and `spec/CONSTITUTION.md`) and 1:1 `specs/<domain>/<capability>.md` files.
 3. **Omit `tasks.md`** (zero source code edits during baseline capture).
 4. Stage `spec/changes/<workflow-slug>/` (and moved `spec/grill.md`) and commit: `plan(<workflow-slug>): draft baseline spec package`.
-5. Write the structured TextFold review JSON to `/tmp/review-<workflow-slug>.json` (marking `[GLOBAL]` constitution boundaries and any inferred assumptions as `"tier": "yellow"`) and run:
+5. Write the structured TextFold review JSON to `/tmp/review-<workflow-slug>.json` (in the thread's conversation language, marking `[GLOBAL]` constitution boundaries and any inferred assumptions as `"tier": "yellow"`) and run:
    ```bash
    specovo-bot card approval --phase plan --file /tmp/review-<workflow-slug>.json
    ```

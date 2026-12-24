@@ -20,9 +20,9 @@ Compile or revise settled decisions into a self-contained **Spec-as-Source** cha
    - Return to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) first if `spec/grill.md` still has unresolved `## Open Frontier` items, unaligned conflicts exist, or `spec/CONSTITUTION.md` is uninitialized and not covered by `[GLOBAL]` decisions.
 2. Create `spec/changes/<workflow-slug>/` and move `spec/grill.md` (when present) into `spec/changes/<workflow-slug>/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
 
-### 2. Author or Update `spec/changes/<workflow-slug>/` (American English Only)
+### 2. Author or Update `spec/changes/<workflow-slug>/` (English by Default; Honor Explicit Project Language Overrides)
 
-Compile **100% of settled decisions** into `proposal.md`, `specs/**`, and optional `tasks.md` (never `design.md` or extra files):
+Compile **100% of settled decisions** into `proposal.md`, `specs/**`, and optional `tasks.md` in American English by default (unless the user, `MEMORY.md`, or `spec/CONSTITUTION.md` explicitly specifies another language for `spec/` files; quoted localized UI copy literals are always permitted where required by product behavior; never create `design.md` or extra files):
 
 1. **`proposal.md`** (summary sections `<= 25 lines`):
    - `## Why`: 2 to 4 sentences stating problem and intended outcome.
@@ -42,7 +42,7 @@ Compile **100% of settled decisions** into `proposal.md`, `specs/**`, and option
 1. **Plan Review Dispatch (Default Before Coding)**:
    - Verify 1:1 `Affected Capabilities` <-> `specs/**` match, stage `spec/changes/<workflow-slug>/` (and moved `spec/grill.md`), and commit: `plan(<workflow-slug>): draft change package` (or `revise change package`).
    - *(Fast-Track Exception: If a verified group `Maintainer` explicitly asked to skip plan review on a small self-contained change, proceed straight to [../spec-apply/SKILL.md](../spec-apply/SKILL.md) and present the combined plan + verification evidence at final Outcome Acceptance.)*
-   - Otherwise write the structured TextFold JSON to `/tmp/review-<workflow-slug>.json` (flagging any `## Global Updates`, new dependencies, or inferred defaults as `"tier": "yellow"` and routine spec items as `"tier": "green"`) and run:
+   - Otherwise write the structured TextFold JSON to `/tmp/review-<workflow-slug>.json` (writing human-facing review prose in the thread's conversation language while keeping identifiers/paths in English; flagging any `## Global Updates`, new dependencies, or inferred defaults as `"tier": "yellow"` and routine spec items as `"tier": "green"`) and run:
      ```bash
      specovo-bot card approval --phase plan --file /tmp/review-<workflow-slug>.json
      ```

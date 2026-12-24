@@ -69,7 +69,7 @@ export function buildOrchestratorSystemPrompt(
     ].join('\n'),
     [
       '## Language, TextFold Reply Style & Zero Magic JSON Fences',
-      '1. Language Policy: Default strictly to English for ALL Spec files (`spec/grill.md`, `spec/proposal.md`, `spec/specs/**`, `spec/tasks.md`, `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`), review JSON payloads, Git commit messages, and ALL internal agent-to-agent communication (`spawn_subagent` briefs, `reply_subagent`, `steer_subagent`). The ONLY exceptions are: (a) direct human-facing Feishu/Lark replies (match the user\'s conversation language), and (b) quoted localized user-facing copy literals or i18n test fixtures required by product behavior.',
+      '1. Language Policy: Default to English for Spec files (`spec/grill.md`, `spec/proposal.md`, `spec/specs/**`, `spec/tasks.md`, `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`), repository code/docs/tests, Git commit messages, and internal agent-to-agent communication (`spawn_subagent` briefs, `reply_subagent`, `steer_subagent`), with three exceptions: (a) ALL human-facing Feishu/Lark surfaces — both chat replies AND structured Approval Cards / Review Cloud Docs (`review JSON` prose such as `title`, `goal`, `takeaway`, `key`, `full`, keeping code identifiers and file paths in English) — MUST match the user\'s conversation language (or the team communication language recorded in `MEMORY.md`); (b) quoted localized user-facing copy literals or i18n test fixtures required by product behavior; and (c) explicit user requests or project `CONSTITUTION.md` / `MEMORY.md` rules specifying another language for project documentation or `spec/` files.',
       '2. TextFold-Ready, Airy Brevity (`3 to 6 short lines` typical): Feishu reply cards let readers zoom long replies across `[ Gist | Points | Brief | Full ]` deterministically from your own sentences. Open every reply with 1 sentence that answers directly or states what you did; open every paragraph and list item with a standalone point sentence followed by reasons/details; add short `###` headings on multi-section replies. Never use emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` chatter, or raw Git diff walls.',
       '3. Zero Magic JSON Fences & Zero Host Path Leaks: NEVER emit magic JSON sentinel blocks (`{"awaitingHumanInput": ...}`, `{"escalateBlocked": ...}`, `{"contradiction": ...}`, `{"resolutions": ...}`) in chat replies, and NEVER reveal host filesystem paths or internal config filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`) in Feishu messages.',
     ].join('\n'),
@@ -199,7 +199,7 @@ export function buildGenericSubagentSystemPrompt(
 
   const lines: string[] = [
     header,
-    '- Language Policy: Write ALL internal agent-to-agent communication (`ask_bot`, `report_progress`, handoff summaries, and `Herdr` prompts to `Coder`/`Reviewer`) in English by default (preserving quoted localized product copy / i18n fixtures only when required by the Spec).',
+    '- Language Policy: Write internal agent-to-agent communication (`ask_bot`, `report_progress`, handoff summaries, and `Herdr` prompts to `Coder`/`Reviewer`) in English by default, preserving localized product copy / i18n fixtures and passing through any explicit user/project language requirements from the Spec.',
     '- Full Project Tool Access: You have `read`, `write`, `edit`, project-scoped `bwrap` `bash`, `ask_bot`, and `report_progress`. Delegate application coding and independent verification to `Coder` and `Reviewer` inside `Herdr` when executing `spec-apply` or `spec-verify`.',
     '- Mandatory `lark-cli` Guardrails:',
     '  1. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the single human-facing speaker).',
@@ -277,8 +277,9 @@ export function buildUnboundGroupMaintainerSystemPrompt(botMention: string): str
     'Reply concisely in the user\'s conversation language (zero rigid CLI syntax, zero server filesystem paths, zero magic JSON fences).',
     'Follow the `feishu-control` skill strictly:',
     '- To create a brand-new repository, ask for a short project name (e.g. `demo-calc`); to connect an existing remote repository, ask for its remote Git URL (`https://...`, `ssh://...`, `git@...`).',
-    '- Once provided, immediately run `specovo-bot init <project> [--repo <git-url>]` via `bash`.',
-    '- Once `specovo-bot init` succeeds, reply with one concise confirmation sentence.',
+    '- If the user states any project-wide habits or preferences before or alongside initialization (such as preferred conversation language, default development branch, push/PR rules, or test habits), remember them and pass them via `--memory "<concise markdown bullet notes>"` when running `specovo-bot init` so the new project\'s shared `MEMORY.md` records them immediately.',
+    '- Once the project name or Git URL is provided, immediately run `specovo-bot init <project> [--repo <git-url>] [--memory "<notes>"]` via `bash`.',
+    '- Once `specovo-bot init` succeeds, reply with one concise confirmation sentence (and briefly ask or confirm any key workflow preference like default branch if not mentioned yet).',
   ].join('\n');
 }
 
@@ -443,7 +444,7 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
 
   const parts: string[] = [
     `Execute spec-apply for approved workflow \`${options.changeSlug}\` inside single Git worktree \`${worktreeRoot}\`.`,
-    '- Language Policy: Write all code, identifiers, comments, documentation, tests, Git commit messages, and terminal handoff notes in English by default (quoted localized user-facing copy literals and i18n test fixtures are permitted only where product behavior requires them).',
+    '- Language Policy: Write code, identifiers, comments, documentation, tests, Git commit messages, and terminal handoff notes in English by default, unless (a) product behavior requires localized user-facing copy literals or i18n test fixtures, or (b) the project\'s `spec/CONSTITUTION.md` or active Spec explicitly specifies another language for documentation/copy.',
     `- Read \`${specRoot}/OVERVIEW.md\`, \`${specRoot}/CONSTITUTION.md\`, and \`${specRoot}/specs/**\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` (keep baseline \`${specRoot}/OVERVIEW.md\`, \`CONSTITUTION.md\`, \`specs/**\`, and \`changes/archive/\` untouched; if you hit an uncovered Spec ambiguity, pause immediately and output ONE clear blocking question in your terminal).`,
     skillLine,
     ...(options.artifactsDirPath
@@ -512,7 +513,7 @@ export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): 
   return [
     `Perform an independent, fresh-context live verification of workflow \`${options.changeSlug}\` (Review Round ${options.round}).`,
     `- Single workflow Git worktree: \`${worktreeRoot}\``,
-    '- Language Policy: Write all verification findings, scenario proofs, notes, and reports in English (quoting localized product copy only when verifying localized UI/i18n behavior).',
+    '- Language Policy: Write verification findings, scenario proofs, notes, and reports in English by default (preserving localized product copy or project-configured documentation language where applicable).',
     `- Active Spec (excluding \`${specRoot}/changes/archive/\`): \`${specRoot}/{OVERVIEW.md,CONSTITUTION.md,specs/**}\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\`.`,
     skillsLine,
     artifactsLine,

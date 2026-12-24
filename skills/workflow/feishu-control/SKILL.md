@@ -8,7 +8,7 @@ description: >-
 
 # Feishu Bot Control (`specovo-bot`), TextFold Style & Shared Project Memory
 
-Users talk to SpecOvO entirely in **natural language** (zero slash commands beyond one-time `/claim <token>` pairing). Match the user's conversation language in human-facing Feishu replies, **never emit magic JSON sentinel blocks in chat replies**, and **never expose server filesystem paths or internal config filenames** (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `MEMORY.md` host paths, `/home/...`) in Feishu messages.
+Users talk to SpecOvO entirely in **natural language** (zero slash commands beyond one-time `/claim <token>` pairing). Match the user's conversation language (or the team language recorded in `MEMORY.md`) across all human-facing Feishu surfaces — including both chat replies and Approval Card / Review Cloud Doc prose — **never emit magic JSON sentinel blocks in chat replies**, and **never expose server filesystem paths or internal config filenames** (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `MEMORY.md` host paths, `/home/...`) in Feishu messages.
 
 ## TextFold-Ready Reply Writing Style
 
@@ -36,7 +36,7 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
    ```
    - `card config`: in `Global Admin` DM (without `--project`), sends the **Global Config Card**; in a bound group, posts the **Project Config Card** inside the active sub-thread (`Maintainer`s save/reset).
    - `card dashboard`: posts the **Project Workflows Dashboard Card** (with `[ Full Screen ↗ ]` linking to the group's top `chat_tab` **Project Board Cloud Doc**, plus `[ Abandon ]` and `Maintainer`-only 2-step `[ Revert ]`).
-   - `card approval --phase <plan|acceptance> --file <json-path>`: bound-group workflow thread ONLY. Write a structured TextFold JSON file to `/tmp/review-<slug>.json` first (never pass long multi-line text via shell flags), then run this command to publish the single-page multi-level folded **Review Cloud Doc** (auto-uploading any `screenshots`) and post the **In-Thread Approval Card** (auto-superseding any earlier unapproved card in this thread):
+   - `card approval --phase <plan|acceptance> --file <json-path>`: bound-group workflow thread ONLY. Write a structured TextFold JSON file to `/tmp/review-<slug>.json` first (never pass long multi-line text via shell flags; write human-facing prose fields `title`, `goal`, `outOfScope`, `removedOrBreaking`, `takeaway`, `key`, and `full` explanations in the thread's conversation language while keeping code identifiers, CLI commands, and file paths in English), then run this command to publish the single-page multi-level folded **Review Cloud Doc** (auto-uploading any `screenshots`) and post the **In-Thread Approval Card** (auto-superseding any earlier unapproved card in this thread):
      ```json
      {
        "title": "Add OAuth2 PKCE Login",
@@ -59,10 +59,11 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
 
 3. **Initialize a Project Group** (**Unbound Group + Feishu Group `Maintainer` [Group Owner / Group Admin] only**):
    ```bash
-   specovo-bot init <project> [--repo <git-url>]
+   specovo-bot init <project> [--repo <git-url>] [--memory "<notes>"]
    ```
    - `<project>` is the canonical project and repository folder name (ASCII safe identifier, e.g. `demo-calc`).
    - Omit `--repo` to create a brand-new `git init` repository, or pass `--repo <git-url>` (`https://...`, `ssh://...`, `git@...`) to run pure `git clone`. Never accept or pass server filesystem paths.
+   - Whenever the user states any project-wide habits or preferences before or during initialization (preferred conversation/doc language, default development branch, push/PR rules, test conventions), pass `--memory "<concise markdown bullet notes>"` so `MEMORY.md` records them immediately on creation.
 
 4. **Start a Workflow Worktree** (**Bound Group, when this thread has no active workflow yet**):
    ```bash
@@ -75,5 +76,5 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
 ## Shared Project Memory (`MEMORY.md`) & Project Sandbox Freedom
 
 - Every bound project has one shared `MEMORY.md` injected fresh into your system prompt across all threads of that project.
-- Store durable project-wide habits in `MEMORY.md` via `read`/`edit`/`write` (default development branch, push/PR preferences, test/build conventions, team preferences) — never secrets, host paths, or feature specs (feature specs belong in `<worktree>/spec/`).
+- Store durable project-wide habits in `MEMORY.md` via `read`/`edit`/`write` whenever a user states a lasting team preference (preferred communication or documentation language, default development branch, push/PR preferences, test/build conventions) — never secrets, host paths, or feature specs (feature specs belong in `<worktree>/spec/`).
 - Inside the project `bwrap` sandbox, the project repository, `MEMORY.md`, `worktrees/<slug>/`, and `artifacts/<slug>/` are freely writable, while `project.jsonc`, `config.jsonc`, `state/`, and `durable/` are mounted read-only (`--ro-bind`) so you can inspect history/state safely. Keep feature/bug changes isolated inside per-workflow `worktrees/<slug>/` so parallel threads never collide.

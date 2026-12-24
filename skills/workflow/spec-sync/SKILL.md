@@ -31,7 +31,7 @@ Finalize an accepted change inside the single workflow worktree (`projects/<proj
 
 ### 3. Semantic In-Place Merge into `spec/specs/**`, `spec/OVERVIEW.md` & `spec/CONSTITUTION.md`
 
-Merge all accepted deltas in American English so `<worktree>/spec/` stands as a self-contained, present-tense blueprint:
+Merge all accepted deltas in American English by default (or the `spec/` language explicitly established in `spec/CONSTITUTION.md` / `MEMORY.md`) so `<worktree>/spec/` stands as a self-contained, present-tense blueprint:
 
 1. **`spec/specs/<domain>/<capability>.md`** (skip when `Affected Capabilities: None`):
    - **New capability**: Write clean present-tense specification without delta labels.
