@@ -48,6 +48,7 @@ import {
   type CodingImplicitDecision,
   type ExternalCliSlot,
   type GlobalAgentConfig,
+  type MailboxDelivery,
   type ProgressHeartbeatEvent,
   type ProjectAgentConfig,
   type ResolvedDevelopmentRoles,
@@ -125,12 +126,15 @@ export interface StartSpecApplySubagentOptions {
   readonly herdrController?: TaskHerdrSessionController;
   readonly herdrBinary?: string;
   /**
-   * Runs the async generic `Subagent` (`read` + `write` + `edit` + `bash` + `report_progress` + `ask_bot`
+   * Runs the async persistent `Subagent` (`read` + `write` + `edit` + `bash` + `send_message`
    * + `<available_skills>`) reading `coding-harnesses` and driving native `herdr` CLI commands
    * over the task-scoped `Herdr` server (`HERDR_ENV=1`, `HERDR_SOCKET_PATH`).
    */
   readonly useHerdrSupervisor?: boolean;
   readonly useOuterBwrapForHerdr?: boolean;
+  readonly subagentId?: string;
+  readonly parentId?: string;
+  readonly durableDir?: string;
   readonly archivedChangeRelativePath?: string;
   /** @deprecated Pre-sync guard is retired; ignored. */
   readonly approvedSpecCommitSha?: string;
@@ -145,6 +149,7 @@ export interface StartSpecApplySubagentOptions {
   readonly onHeartbeat?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
   readonly onProgressReport?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
   readonly onAskBot?: (question: PendingSubagentQuestion) => void | Promise<void>;
+  readonly onSendMessage?: (delivery: MailboxDelivery) => void | Promise<void>;
   readonly gate2BugfixRemark?: string;
   readonly retryGuidance?: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -671,7 +676,7 @@ export async function startSpecApplySubagent(
       ...(options.retryGuidance
         ? [`- Supplemental thread & live steering guidance: ${options.retryGuidance}`]
         : []),
-      'Read `coding-harnesses` (`SKILL.md` and ONLY the matching `references/<harness>.md`), `herdr`, `spec-apply`, and `spec-verify` from `<available_skills>` to translate the injected `development` JSON into interactive `herdr` workspace/agent commands (`args` appended last with highest conflict precedence; never reuse Coder\'s pane for Reviewer). Push milestones via `report_progress`, and relay any out-of-Spec Coder blocker via `ask_bot`. When finished, return a fenced ```json ... ``` summary block with shape: `{"status": "ready_for_gate_2"|"exhausted_rework"|"blocked_error", "roundsUsed": 1, "mustFix": [], "notes": [], "scenarioProofs": [], "blastRadius": {...}, "notVerifiedBoundaries": [], "implicitDecisions": []}`.',
+      'Read `coding-harnesses` (`SKILL.md` and ONLY the matching `references/<harness>.md`) and `herdr` from `<available_skills>` to translate the injected `development` JSON into interactive `herdr` workspace/agent commands (`args` appended last with highest conflict precedence; never reuse Coder\'s pane for Reviewer). Relay any out-of-Spec Coder blocker or question to your parent via `send_message`. When finished, return a fenced ```json ... ``` summary block with shape: `{"status": "ready_for_gate_2"|"exhausted_rework"|"blocked_error", "roundsUsed": 1, "mustFix": [], "notes": [], "scenarioProofs": [], "blastRadius": {...}, "notVerifiedBoundaries": [], "implicitDecisions": []}`.',
     ].join('\n');
 
     const bashExec =
@@ -688,6 +693,10 @@ export async function startSpecApplySubagent(
         : undefined;
 
     const genericHandle: GenericSubagentHandle = await startGenericSubagent({
+      ...(options.subagentId ? { id: options.subagentId } : {}),
+      ...(options.parentId ? { parentId: options.parentId } : {}),
+      ...(options.durableDir ? { durableDir: options.durableDir } : {}),
+      description: `spec-apply (${options.taskState.slug})`,
       projectId: options.projectConfig.name,
       ...(options.projectConfig.chatId ? { chatId: options.projectConfig.chatId } : {}),
       repoPath: options.projectConfig.repoPath,
@@ -713,10 +722,19 @@ export async function startSpecApplySubagent(
       artifactsDirPath: resolvedArtifactsDir,
       herdrController: ownedHerdrController,
       maxTurns: subagentRole.maxTurns ?? 40,
-      heartbeatIntervalMs,
-      onProgressReport: options.onProgressReport,
-      onHeartbeat: options.onHeartbeat,
-      onAskBot: options.onAskBot,
+      onSendMessage: async (delivery) => {
+        await options.onSendMessage?.(delivery);
+        if (options.onAskBot) {
+          await options.onAskBot({
+            questionId: delivery.id,
+            projectId: options.projectConfig.name,
+            changeSlug: options.taskState.slug,
+            threadId: options.taskState.threadId,
+            question: delivery.content,
+            askedAt: delivery.createdAt,
+          });
+        }
+      },
       signal: abortController.signal,
       now: nowFn,
     });

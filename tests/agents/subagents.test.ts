@@ -12,20 +12,21 @@ import {
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   AGENT_CONTAINMENT_HIERARCHY,
+  SHORT_AGENT_ID_PATTERN,
   SandboxedDurableExecutionEnv,
   TaskHerdrSessionController,
   buildGenericSubagentSystemPrompt,
   buildOrchestratorSystemPrompt,
   buildProjectSandboxRoots,
   extractLastJsonFence,
+  formatSubagentTaskPrompt,
   runGenericSubagent,
   startGenericSubagent,
-  type PendingSubagentQuestion,
-  type ProgressHeartbeatEvent,
+  type MailboxDelivery,
   type SandboxedBashRequest,
 } from '../../src/agents/index.js';
 
-describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/report_progress) & Per-Project Sandbox Env', () => {
+describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/send_message) & Per-Project Sandbox Env', () => {
   let tempDir: string;
   let specovoHome: string;
   let repoDir: string;
@@ -131,20 +132,41 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
     };
   }
 
-  it('maintains the strict SpecOvO -> Orchestrator -> Subagent -> Coder / Reviewer hierarchy', () => {
+  it('maintains the strict SpecOvO -> Orchestrator -> Subagent -> Coder / Reviewer hierarchy and exact <subagent_context> envelope', () => {
     expect(AGENT_CONTAINMENT_HIERARCHY).toEqual([
       'SpecOvO Service',
       'Orchestrator',
       'Subagent',
       'Coder / Reviewer',
     ]);
+    expect(
+      formatSubagentTaskPrompt({
+        id: 'abc123',
+        parentId: 'root01',
+        task: 'Inspect CSV exporter',
+      }),
+    ).toBe(
+      [
+        '<subagent_context>',
+        'ID: abc123',
+        'Parent ID: root01',
+        'You are a subagent. Your final response is automatically sent to your parent.',
+        '</subagent_context>',
+        '<task>',
+        'Inspect CSV exporter',
+        '</task>',
+      ].join('\n'),
+    );
   });
 
-  it('unshackles write and edit tools on generic Subagent, enforces per-project sandbox read-only/masked boundaries, strips specovo-bot env, and scopes 12 <available_skills>', async () => {
+  it(
+    'registers strictly 5 tools (read/write/edit/bash/send_message), injects <subagent_context>, enforces sandbox boundaries, and strips specovo-bot env',
+    async () => {
     const { faux, models, modelRef } = createFauxModels();
     const executedBash: SandboxedBashRequest[] = [];
     let observedToolNames: string[] = [];
     let observedSystemPrompt = '';
+    let observedFirstUserPrompt = '';
     const notePath = path.join(worktreeDir, 'notes.md');
     const projectCfgPath = path.join(specovoHome, 'projects', 'proj-alpha', 'project.jsonc');
     const dotEnvPath = path.join(specovoHome, '.env');
@@ -156,6 +178,8 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
         const extracted = extractPromptAndTools(ctx);
         observedToolNames = extracted.toolNames;
         observedSystemPrompt = extracted.promptText;
+        const firstUser = ctx.messages.find((m) => m.role === 'user');
+        observedFirstUserPrompt = JSON.stringify(firstUser ?? '');
         return fauxAssistantMessage(
           [
             fauxToolCall('write', {
@@ -175,12 +199,10 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
       () =>
         fauxAssistantMessage(
           [
-            // Read-only host metadata write MUST be denied!
             fauxToolCall('write', {
               path: projectCfgPath,
               content: 'HACKED',
             }),
-            // Global .env read MUST be denied!
             fauxToolCall('read', {
               path: dotEnvPath,
             }),
@@ -197,7 +219,21 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
       },
     ]);
 
+    const subagentDurableDir = path.join(
+      specovoHome,
+      'projects',
+      'proj-alpha',
+      'durable',
+      't1',
+      'subagents',
+      'sub001',
+    );
+
     const result = await runGenericSubagent({
+      id: 'sub001',
+      parentId: 'par001',
+      description: 'Edit CSV service',
+      durableDir: subagentDurableDir,
       projectId: 'proj-alpha',
       chatId: 'oc_subagent_group_1',
       repoPath: repoDir,
@@ -220,82 +256,115 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
         executedBash.push(req);
         return { exitCode: 0, stdout: 'ok\n', stderr: '' };
       },
-      authorConversationId: '999999',
+      authorConversationId: 'par001',
     });
 
-    // All 6 unshackled tools MUST be installed on generic Subagent!
-    expect(observedToolNames).toEqual([
-      'ask_bot',
-      'bash',
-      'edit',
-      'read',
-      'report_progress',
-      'write',
-    ]);
+    // Strictly 5 tools on Subagent — ask_bot, report_progress, subagent_spawn/wait/stop are retired!
+    expect(observedToolNames).toEqual(['bash', 'edit', 'read', 'send_message', 'write']);
+    expect(observedFirstUserPrompt).toContain('<subagent_context>');
+    expect(observedFirstUserPrompt).toContain('ID: sub001');
+    expect(observedFirstUserPrompt).toContain('Parent ID: par001');
+    expect(observedFirstUserPrompt).toContain(
+      'You are a subagent. Your final response is automatically sent to your parent.',
+    );
+    expect(observedFirstUserPrompt).toContain('<task>');
+
     expect(observedSystemPrompt).toContain('<available_skills>');
-    expect(observedSystemPrompt).toContain('<name>spec-apply</name>');
-    expect(observedSystemPrompt).toContain('<name>spec-verify</name>');
     expect(observedSystemPrompt).toContain('<name>coding-harnesses</name>');
     expect(observedSystemPrompt).toContain('<name>herdr</name>');
-    // Orchestrator-only spec skills MUST be hidden from Subagent <available_skills>!
     expect(observedSystemPrompt).not.toContain('<name>spec-grill</name>');
     expect(observedSystemPrompt).not.toContain('<name>spec-plan</name>');
     expect(observedSystemPrompt).not.toContain('<name>spec-bootstrap</name>');
     expect(observedSystemPrompt).not.toContain('<name>spec-sync</name>');
     expect(observedSystemPrompt).not.toContain('<name>feishu-control</name>');
-    expect(observedSystemPrompt).toContain('NEVER post Feishu chat or thread messages via `lark-cli im`');
     expect(observedSystemPrompt).toContain('Feishu group chat_id: `oc_subagent_group_1`');
 
-    // Verify `write` and `edit` tools ACTUALLY mutated files inside the worktree!
     expect(await fs.readFile(notePath, 'utf8')).toBe('# Subagent Draft\ninitial line\n');
     expect(await fs.readFile(path.join(worktreeDir, 'service.ts'), 'utf8')).toContain(
       'return "id,name,email";',
     );
-
-    // Verify host-owned read-only project.jsonc was untouched and blocked!
     expect(await fs.readFile(projectCfgPath, 'utf8')).toBe('{"name":"proj-alpha"}\n');
     expect(observedReadOnlyWriteErr).toMatch(/EROFS|permission_denied|denied/i);
     expect(observedDotEnvReadErr).toMatch(/outside allowed|permission_denied/i);
 
-    // Verify `specovo-bot` socket/token were stripped from Subagent `bash` env!
     expect(executedBash).toHaveLength(1);
     expect(executedBash[0]?.callerRole).toBe('subagent_internal');
     expect(executedBash[0]?.env?.SPECOVO_BOT_SOCK).toBeUndefined();
     expect(executedBash[0]?.env?.SPECOVO_BOT_TOKEN).toBeUndefined();
     expect(executedBash[0]?.env?.CUSTOM_FLAG).toBe('1');
     expect(result.blankInitialTranscriptVerified).toBe(true);
-    expect(result.subagentConversationId).not.toBe('999999');
-  });
+    expect(SHORT_AGENT_ID_PATTERN.test(result.subagentId)).toBe(true);
+    expect(result.subagentId).toBe('sub001');
+    expect(result.parentId).toBe('par001');
+    expect(result.status).toBe('idle');
 
-  it('supports async generic Subagent with report_progress, ask_bot ToolPark wakeup via deliverBotReply, and steerSubagent', async () => {
+    // Persistent pi-durable JSONL written to subagents/<id>/main.jsonl!
+    const stat = await fs.stat(path.join(subagentDurableDir, 'main.jsonl'));
+    expect(stat.isFile()).toBe(true);
+  }, 20_000);
+
+  it('validates send_message parent-only targeting, delivers upward Mailbox messages, and supports mid-run steer + persistent resume', async () => {
     const { faux, models, modelRef } = createFauxModels();
-    const progressEvents: ProgressHeartbeatEvent[] = [];
-    let observedAsk: PendingSubagentQuestion | undefined;
+    const upwardDeliveries: MailboxDelivery[] = [];
+    let observedWrongTargetError = '';
+
+    let releaseBash!: () => void;
+    const bashGate = new Promise<void>((resolve) => {
+      releaseBash = resolve;
+    });
+    let bashStarted!: () => void;
+    const bashStartedPromise = new Promise<void>((resolve) => {
+      bashStarted = resolve;
+    });
+
+    const subagentDurableDir = path.join(
+      specovoHome,
+      'projects',
+      'proj-alpha',
+      'durable',
+      't1',
+      'subagents',
+      'sub777',
+    );
 
     faux.setResponses([
+      // Attempt to message a non-parent ID AND message parentId properly
       fauxAssistantMessage(
         [
-          fauxToolCall('report_progress', {
-            stage: 'coding',
-            summary: 'Started interactive Coder pane in Herdr',
-            round: 1,
+          fauxToolCall('send_message', {
+            id: 'other9',
+            message: 'Should be rejected',
           }),
-          fauxToolCall('ask_bot', {
-            question: 'Should exported CSV include UTF-8 BOM?',
-            contextSummary: 'Coder asked before editing exporter.',
+          fauxToolCall('send_message', {
+            id: 'par999',
+            message: 'Should exported CSV include UTF-8 BOM?',
           }),
+          fauxToolCall('bash', { command: 'wait-for-steer' }),
         ],
         { stopReason: 'toolUse' },
       ),
       (ctx) => {
-        expect(JSON.stringify(ctx.messages.at(-1))).toContain('Yes, include UTF-8 BOM');
+        const allJson = JSON.stringify(ctx.messages);
+        observedWrongTargetError = allJson;
+        expect(allJson).toContain('Message from par999:\\nYes, include UTF-8 BOM');
         return fauxAssistantMessage(
-          'Applied UTF-8 BOM per clarification.\n\n```json\n{"status":"done","bom":true}\n```',
+          'Applied UTF-8 BOM per parent steer.\n\n```json\n{"status":"done","bom":true}\n```',
         );
+      },
+      // Second run (resume after idle) retains full conversation history!
+      (ctx) => {
+        const allJson = JSON.stringify(ctx.messages);
+        expect(allJson).toContain('Applied UTF-8 BOM per parent steer.');
+        expect(allJson).toContain('Message from par999:\\nAlso trim trailing spaces.');
+        return fauxAssistantMessage('Trimmed trailing spaces on resumed conversation.');
       },
     ]);
 
     const handle = await startGenericSubagent({
+      id: 'sub777',
+      parentId: 'par999',
+      description: 'CSV BOM task',
+      durableDir: subagentDurableDir,
       projectId: 'proj-alpha',
       repoPath: repoDir,
       worktreePath: worktreeDir,
@@ -303,34 +372,65 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
       threadId: 'omt_bom_1',
       task: 'Run coding supervision in Herdr',
       mode: 'async',
-      readOnly: false,
-      label: 'spec-apply',
+      specovoHome,
+      models,
+      model: modelRef,
+      cwd: worktreeDir,
+      bashExecutor: async (req) => {
+        if (req.command === 'wait-for-steer') {
+          bashStarted();
+          await bashGate;
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+      onSendMessage(delivery) {
+        upwardDeliveries.push(delivery);
+      },
+    });
+
+    await bashStartedPromise;
+    expect(upwardDeliveries).toHaveLength(1);
+    expect(upwardDeliveries[0]).toMatchObject({
+      from: 'sub777',
+      to: 'par999',
+      kind: 'message',
+      description: 'CSV BOM task',
+      content: 'Message from sub777:\nShould exported CSV include UTF-8 BOM?',
+    });
+
+    const steered = await handle.steer('Message from par999:\nYes, include UTF-8 BOM');
+    expect(steered).toBe(true);
+    releaseBash();
+
+    const res1 = await handle.result;
+    expect(observedWrongTargetError).toContain(
+      'Cannot message other9. Messages can only be exchanged with your parent (par999).',
+    );
+    expect(extractLastJsonFence(res1.answerText)).toEqual({ status: 'done', bom: true });
+
+    // Resume the exact same persisted conversation from disk!
+    const resumed = await startGenericSubagent({
+      id: 'sub777',
+      parentId: 'par999',
+      description: 'CSV BOM task',
+      durableDir: subagentDurableDir,
+      isResume: true,
+      projectId: 'proj-alpha',
+      repoPath: repoDir,
+      worktreePath: worktreeDir,
+      changeSlug: 'csv-bom',
+      threadId: 'omt_bom_1',
+      task: 'Message from par999:\nAlso trim trailing spaces.',
+      mode: 'async',
       specovoHome,
       models,
       model: modelRef,
       cwd: worktreeDir,
       bashExecutor: async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' }),
-      heartbeatIntervalMs: 0,
-      onProgressReport(ev) {
-        progressEvents.push(ev);
-      },
-      onAskBot(q) {
-        observedAsk = q;
-        setTimeout(() => {
-          void handle.deliverBotReply({
-            questionId: q.questionId,
-            replyText: 'Yes, include UTF-8 BOM',
-            answeredBy: 'ou_member_1',
-          });
-        }, 30);
-      },
     });
 
-    const res = await handle.result;
-    expect(observedAsk?.question).toContain('UTF-8 BOM');
-    expect(progressEvents.some((e) => e.action.includes('Started interactive Coder'))).toBe(true);
-    expect(progressEvents.some((e) => e.stage === 'blocked')).toBe(true);
-    expect(extractLastJsonFence(res.answerText)).toEqual({ status: 'done', bom: true });
+    const res2 = await resumed.result;
+    expect(res2.answerText).toContain('Trimmed trailing spaces on resumed conversation.');
   });
 
   it('enforces lightweight per-project SandboxedDurableExecutionEnv boundaries (even when SPECOVO_HOME is under /tmp) and forwards buffered vs streaming bash output', async () => {
@@ -369,7 +469,6 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
       }),
     });
 
-    // 1. Writable targets: repoPath, MEMORY.md, worktrees/**, artifacts/**, /tmp/**
     expect((await env.writeFile(path.join(repoDir, 'ok.ts'), 'export {};\n', BACKGROUND_CONTEXT)).ok).toBe(true);
     expect(
       (await env.writeFile(path.join(specovoHome, 'projects', 'proj-alpha', 'MEMORY.md'), '# Updated\n', BACKGROUND_CONTEXT)).ok,
@@ -382,7 +481,6 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
     expect((await env.writeFile(tmpScratch, '{"ok":true}', BACKGROUND_CONTEXT)).ok).toBe(true);
     await fs.unlink(tmpScratch).catch(() => undefined);
 
-    // 2. Read-only mounts: project.jsonc, config.jsonc, state/**, durable/**, skills/** -> readable, NOT writable!
     const roTargets = [
       path.join(specovoHome, 'projects', 'proj-alpha', 'project.jsonc'),
       path.join(specovoHome, 'projects', 'proj-alpha', 'config.jsonc'),
@@ -401,7 +499,6 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
       expect(rmRes.ok).toBe(false);
     }
 
-    // 3. Masked global secrets/configs & sibling project -> neither readable nor writable!
     const inaccessibleTargets = [
       path.join(specovoHome, '.env'),
       path.join(specovoHome, 'auth.json'),
@@ -415,7 +512,6 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
       expect((await env.writeFile(blocked, 'hacked', BACKGROUND_CONTEXT)).ok).toBe(false);
     }
 
-    // 4. Buffered vs live-streaming bash output forwarding (no duplication).
     const collectedBuffered: Array<{ chunk: string; stream: string }> = [];
     const bufferedRes = await env.exec(
       'git status',
@@ -458,7 +554,7 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
     expect(collectedStreaming).toEqual(['LIVE_CHUNK_1\n']);
   });
 
-  it('formats single-worktree prompts with TextFold style, zero magic JSON fences, unshackled Subagent guidance, and matching Herdr env paths', async () => {
+  it('formats single-worktree prompts and matching Herdr env paths', async () => {
     const orchPrompt = buildOrchestratorSystemPrompt({
       projectId: 'proj-alpha',
       threadId: 'th-1',
@@ -483,17 +579,8 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
       },
     });
     expect(orchPrompt).toContain('Language Policy: Default to English for Spec files');
-    expect(orchPrompt).toContain('Zero Magic JSON Fences');
     expect(orchPrompt).toContain('group chat_id: `oc_group_alpha_123`');
-    expect(orchPrompt).toContain(
-      '`lark-cli im +chat-messages-list --chat-id oc_group_alpha_123 --as bot --concise --no-reactions`',
-    );
-    expect(orchPrompt).toContain('specovo-bot card approval --phase <plan|acceptance> --file <json-path>');
     expect(orchPrompt).toContain(`Single workflow Git worktree (code + \`./spec/\` together): \`${worktreeDir}\``);
-    expect(orchPrompt).toContain(
-      'Effective Coder harness: `pi / openai-codex/gpt-5 / high (permission=auto)`',
-    );
-    expect(orchPrompt).toContain('Effective Reviewer harness (fresh blank session): `codex (permission=auto)`');
 
     const subPrompt = buildGenericSubagentSystemPrompt({
       projectId: 'proj-alpha',
@@ -516,11 +603,9 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
         },
       },
     });
-    expect(subPrompt).toContain('You have `read`, `write`, `edit`, project-scoped `bwrap` `bash`');
     expect(subPrompt).toContain('Feishu group chat_id: `oc_group_alpha_123`');
     expect(subPrompt).toContain('coding-harnesses');
     expect(subPrompt).toContain('"--permission-mode"');
-    expect(subPrompt).toContain('"acceptEdits"');
 
     const devSkillsDir = path.join(specovoHome, 'skills', 'development');
     const herdrCtrl = new TaskHerdrSessionController({

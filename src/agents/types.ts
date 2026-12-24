@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import type { ConversationId } from '@earendil-works/pi-durable';
 import { Type, type Static } from 'typebox';
@@ -211,12 +212,106 @@ export interface ResolvedDevelopmentRoles {
 
 export type DurableConversationRef = ConversationId | string;
 
+export const SHORT_AGENT_ID_PATTERN = /^[a-z0-9]{6}$/;
+
+const SHORT_AGENT_ID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
+/**
+ * Generates a random 6-character lowercase alphanumeric agent ID (`^[a-z0-9]{6}$`)
+ * matching `@zaberchann/pi-subagents`.
+ */
+export function generateShortAgentId(): string {
+  return Array.from({ length: 6 }, () => {
+    const idx = crypto.randomInt(SHORT_AGENT_ID_ALPHABET.length);
+    return SHORT_AGENT_ID_ALPHABET[idx]!;
+  }).join('');
+}
+
+export function isValidShortAgentId(value: string): boolean {
+  return typeof value === 'string' && SHORT_AGENT_ID_PATTERN.test(value);
+}
+
+export type SubagentStatus = 'running' | 'idle' | 'failed' | 'interrupted' | 'stopped';
+
+export interface SubagentRecord {
+  id: string;
+  parentId: string;
+  description: string;
+  status: SubagentStatus;
+  durableDir?: string;
+  cwd: string;
+  changeSlug?: string;
+  startedAt: number;
+  endedAt?: number;
+  result?: string;
+  creationOrder: number;
+}
+
+export type MailboxDeliveryKind = 'message' | 'completion';
+
+export interface MailboxDelivery {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly kind: MailboxDeliveryKind;
+  readonly description: string;
+  readonly content: string;
+  readonly createdAt: number;
+  readonly changeSlug?: string;
+}
+
+export interface SubagentRegistryFile {
+  readonly version: 1;
+  readonly rootId: string;
+  readonly lastCreated: number;
+  readonly agents: SubagentRecord[];
+  readonly pending: MailboxDelivery[];
+}
+
+export interface NestedSubagentEventMeta {
+  readonly subagentId: string;
+  readonly subagentDescription?: string;
+  readonly parentToolCallId?: string;
+}
+
+export type SubagentLifecycleTurnEvent =
+  | {
+      readonly type: 'subagent_start';
+      readonly subagentId: string;
+      readonly subagentDescription: string;
+      readonly parentToolCallId?: string;
+      readonly isResume?: boolean;
+    }
+  | {
+      readonly type: 'subagent_end';
+      readonly subagentId: string;
+      readonly subagentDescription: string;
+      readonly parentToolCallId?: string;
+      readonly status: SubagentStatus;
+      readonly resultPreview?: string;
+      readonly durationMs?: number;
+    };
+
+export interface MailboxWakeEvent {
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly rootId: string;
+  readonly changeSlug?: string;
+  readonly delivery: MailboxDelivery;
+  readonly subagentStatus: SubagentStatus;
+  readonly elapsedMs: number;
+}
+
 export interface AsyncSubagentCompletionEvent {
   readonly projectId: string;
   readonly threadId: string;
   readonly changeSlug?: string;
   readonly subagentId: string;
   readonly label?: string;
+  readonly description?: string;
+  readonly deliveryId?: string;
+  readonly deliveryKind?: MailboxDeliveryKind;
+  readonly deliveryContent?: string;
   readonly status: 'completed' | 'cancelled' | 'error';
   readonly answerText: string;
   readonly errorMessage?: string;
