@@ -660,7 +660,7 @@ export async function startSpecApplySubagent(
       options.archivedChangeRelativePath ?? `spec/changes/${options.taskState.slug}`;
 
     const kickoffPrompt = [
-      `Supervise interactive \`spec-apply\` and fresh-pane \`spec-verify\` via Herdr for approved workflow \`${options.taskState.slug}\`.`,
+      `Supervise interactive \`spec-apply\` and fresh-tab \`spec-verify\` via Herdr for approved workflow \`${options.taskState.slug}\`.`,
       `- Single workflow Git worktree (code + \`./spec/\` together): \`${resolvedWorktreePath}\` (\`${activeChangeRelDir}/tasks.md\`)`,
       ...(resolvedArtifactsDir
         ? [`- Proof artifacts dir (\`$SPECOVO_PROOF_ARTIFACTS_DIR\`): \`${resolvedArtifactsDir}\``]
@@ -669,14 +669,14 @@ export async function startSpecApplySubagent(
         ? [`- External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 6 skills): \`${resolvedSkillsDir}\``]
         : []),
       `- Effective Coder harness: \`${formatDevelopmentRoleSummary(development.coder)}\``,
-      `- Effective Reviewer harness (fresh blank pane & session): \`${formatDevelopmentRoleSummary(development.reviewer)}\``,
+      `- Effective Reviewer harness (fresh blank \`reviewer-r<N>\` tab & session): \`${formatDevelopmentRoleSummary(development.reviewer)}\``,
       ...(options.gate2BugfixRemark
         ? [`- Revision feedback: ${options.gate2BugfixRemark}`]
         : []),
       ...(options.retryGuidance
         ? [`- Supplemental thread & live steering guidance: ${options.retryGuidance}`]
         : []),
-      'Read `coding-harnesses` and `herdr` from `<available_skills>` to translate the injected `development` JSON into interactive `herdr` workspace/agent commands (`args` appended last with highest conflict precedence; never reuse Coder\'s pane for Reviewer). Relay any out-of-Spec Coder blocker or question to your parent via `send_message`. When finished, return a fenced ```json ... ``` summary block with shape: `{"status": "ready_for_gate_2"|"exhausted_rework"|"blocked_error", "roundsUsed": 1, "mustFix": [], "notes": [], "scenarioProofs": [], "blastRadius": {...}, "notVerifiedBoundaries": [], "implicitDecisions": []}`.',
+      'Read `coding-harnesses` first (which overrides upstream `herdr` defaults — never use `--current` or `pane split`, always isolate to `$SPECOVO_HERDR_WORKSPACE_ID` and run `Reviewer` in a fresh `reviewer-r<N>` tab closed after reading) to translate the injected `development` JSON into interactive `herdr` commands (`args` appended last with highest conflict precedence). Check `<worktree>/spec/` first on `Coder` questions, relaying genuinely uncovered Spec ambiguities to your parent via `send_message`. Iterate `Coder` -> fresh-tab `Reviewer` while run-proven `mustFix` defects make progress; report `"ready_for_gate_2"` once `mustFix` is empty, `"exhausted_rework"` if identical defects repeat without progress, or `"blocked_error"` (adding `"errorMessage": "..."`) on unrecoverable environment blockers. End with a fenced ```json ... ``` summary block: `{"status": "ready_for_gate_2"|"exhausted_rework"|"blocked_error", "roundsUsed": 1, "mustFix": [], "notes": [], "scenarioProofs": [], "blastRadius": {...}, "notVerifiedBoundaries": [], "implicitDecisions": []}`.',
     ].join('\n');
 
     const bashExec =

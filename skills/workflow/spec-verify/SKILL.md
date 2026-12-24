@@ -3,8 +3,8 @@ name: spec-verify
 description: >-
   Orchestrate independent fresh-tab Reviewer verification (`$SPECOVO_SKILLS_DIR/spec-verify`)
   inside the workflow's `herdr --session specovo` workspace: advance stage via
-  `specovo-bot stage verify`, delegate fresh-tab `reviewer-r<N>` execution to a
-  Subagent, triage Must Fix findings, and dispatch the Outcome Acceptance card.
+  `specovo-bot stage verify`, delegate fresh-tab `reviewer-r<N>` execution to the
+  supervision Subagent, critically triage findings, and dispatch Outcome Acceptance.
 ---
 
 # Spec Verify (`Verify` Phase)
@@ -17,21 +17,22 @@ Independently verify a completed implementation inside `<worktree>` before Outco
 
 1. **Advance Stage**:
    ```bash
-   specovo-bot stage verify [--note "Running fresh-tab Reviewer verification (round <N>)"]
+   specovo-bot stage verify [--note "<concise localized verification status, round <N>>"]
    ```
-2. **Delegate to `Subagent` (`subagent_spawn` or `send_message`)**:
-   - Author-judge separation is enforced by launching `Reviewer` in a **brand-new blank `reviewer-r<N>` Tab** inside the workflow's `Herdr` workspace with zero session-continuation flags and zero author narrative.
-   - Pass objective pointers (`<worktree>`, `git log` / `git diff` range against base branch, verification round `<N>`, and any user `reviewer` harness/model override) and instruct `Subagent` to run Round `<N>` fresh-tab verification via `coding-harnesses` + `$SPECOVO_SKILLS_DIR/spec-verify/SKILL.md` (verifying zero unauthorized `Coder` edits to `proposal.md`/`specs/**`, driving real live execution and headless-browser screenshots into `$SPECOVO_PROOF_ARTIFACTS_DIR`, confirming `git status --porcelain` is empty, closing the temporary `reviewer-r<N>` tab once read, and returning the structured report).
+2. **Delegate to the Workflow's `Herdr` Supervision `Subagent`**:
+   - Reuse the post-`Apply` `Herdr` supervision `Subagent` via `send_message` (or `subagent_spawn` if none exists yet). Author-judge separation is enforced inside `herdr --session specovo` by launching `Reviewer` in a **brand-new blank `reviewer-r<N>` Tab** with zero session-continuation flags and zero author narrative.
+   - Pass objective pointers (`<worktree>`, base-branch `git diff` / `git log` range, verification round `<N>`, and any user `reviewer` override such as harness, model, thinking, permission, or CLI args) and instruct `Subagent` to run Round `<N>` fresh-tab verification via `coding-harnesses` + `$SPECOVO_SKILLS_DIR/spec-verify/SKILL.md` and return the structured report once `reviewer-r<N>` is closed.
 
-### 2. Triage Findings vs. Outcome Acceptance Dispatch
+### 2. Critically Triage Findings vs. Outcome Acceptance Dispatch
 
-When `Subagent` returns `Reviewer`'s findings:
-1. **Run-Proven `Must Fix` Defects Remain**:
+When `Subagent` returns `Reviewer`'s report, sanity-check any reported `Must Fix` item against `<worktree>/spec/` and its run-proven evidence (downgrading speculative or out-of-spec nitpicks rather than looping blindly):
+1. **Valid, Run-Proven `Must Fix` Defects Remain**:
    - **Spec Ambiguity / Product Trade-Off**: Ask **one** concise question in-thread; once answered, update and commit `spec/changes/<workflow-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) before dispatching rework.
-   - **Non-Converging Blocker**: If identical `Must Fix` failures repeat across rounds without progress or hit an external environment blocker, stop looping and report the exact blocker in-thread.
-   - **Actionable Code / Test Defects**: Follow [../spec-apply/SKILL.md](../spec-apply/SKILL.md) (`specovo-bot stage apply` + `send_message` to the coding `Subagent`), then re-verify in a fresh `reviewer-r<N+1>` tab.
-2. **Zero `Must Fix` Remain — Publish Outcome Acceptance Card**:
-   - Write `/tmp/acceptance-<workflow-slug>.json` (`"tier": "green"` for verified scenarios, blast-radius proof, and `$SPECOVO_PROOF_ARTIFACTS_DIR` `screenshots` filenames; `"tier": "yellow"` for coding-time `Implicit Decisions`, mid-run `Spec` deltas, or `Not verified` external boundaries — see [../feishu-control/SKILL.md](../feishu-control/SKILL.md)) and run:
+   - **Non-Converging Blocker**: If identical `Must Fix` failures repeat across rounds without progress or hit an unresolvable external environment blocker, stop looping and report the exact blocker in-thread (or, when the team wants formal card review/override, surface it under `blockingFindings` in the `acceptance` review JSON).
+   - **Actionable Code / Test Defects**: Follow [../spec-apply/SKILL.md](../spec-apply/SKILL.md) (`specovo-bot stage apply` + `send_message` to the supervision `Subagent`), then re-verify in a fresh `reviewer-r<N+1>` tab.
+2. **Zero Valid `Must Fix` Remain — Publish Outcome Acceptance Card**:
+   - When responding to `[System Revision Requested]`, reply to and resolve addressed Cloud Doc inline comments via `lark-cli drive +add-reply` / `+resolve-comment --as bot`.
+   - Write `/tmp/acceptance-<workflow-slug>.json` (`"tier": "green"` for verified scenarios, blast-radius proof, and `$SPECOVO_PROOF_ARTIFACTS_DIR` `screenshots`; `"tier": "yellow"` for coding-time `Implicit Decisions`, mid-run `Spec` deltas, or `Not verified` external boundaries; populate `revisionDeltas` + `touchedInCurrentRound` on Round >= 2 — see [../feishu-control/SKILL.md](../feishu-control/SKILL.md)) and run:
      ```bash
      specovo-bot card approval --phase acceptance --file /tmp/acceptance-<workflow-slug>.json
      ```

@@ -1,37 +1,37 @@
 ---
 name: blast-radius
 description: >-
-  Identify the single core cross-caller, wire-format, schema, or concurrency
-  safety invariant of a code change and prove it by executing real code across
-  an explicit certainty ladder.
+  Identify the single core cross-caller, public-API, schema, wire-format, or
+  concurrency safety invariant of a code change and prove it by executing real
+  code across an explicit certainty ladder.
 ---
 
 # Blast-Radius Proof (`Run Code, Don't Argue`)
 
-A `grep` list of callers is reconnaissance, not a proof. Whenever a change touches shared functions, exported types, persisted `.jsonc`/DB schemas, serialized payloads, sandbox mounts, or state-machine ordering, prove that adjacent callers and existing persisted data remain safe by **running real code**.
+A `grep` list of callers is reconnaissance, not a proof. Whenever a change modifies shared functions/types, public exports, persisted schemas or on-disk formats, wire/IPC contracts, configuration boundaries, or concurrency/resource lifecycles, prove that adjacent callers and existing persisted data remain safe by **running real code**.
 
 ## Process
 
 ### 1. Map Exposure Vectors
 
-Inspect the diff across four concrete blast-radius vectors:
-1. **Callers & Return Contracts**: Every internal/external caller depending on argument defaults, error types, or return shapes.
-2. **Persisted State & Backward Compatibility**: Existing files, rows, durable journals, or snapshots written before this change that must still load cleanly without migration loss.
-3. **Wire & IPC Boundaries**: CLI flags, JSON RPC / HTTP payloads, UI or webhook schemas, or IPC/socket protocols shared across components.
-4. **Ordering, Concurrency & Resource Lifecycles**: Lock serialization, idempotent retries, teardown isolation, and child-process/FD cleanup.
+Inspect the diff across four blast-radius vectors:
+1. **Callers & Public Contracts**: Internal callers and external package/API consumers depending on argument defaults, error types, or return shapes.
+2. **Persisted State & Backward Compatibility**: Existing files, database rows, logs, or snapshots written before this change that must still load cleanly without silent data loss.
+3. **Wire, CLI & Serialization Boundaries**: CLI flags, HTTP/RPC/IPC payloads, event/UI schemas, or serialized formats shared across components.
+4. **Ordering, Concurrency & Resource Lifecycles**: Lock serialization, idempotent retries, cancellation/teardown isolation, and process/socket/file-descriptor cleanup.
 
 ### 2. Formulate the Single Core Safety Invariant
 
-Distill the highest-risk exposure into **one falsifiable safety fact** (not vague reassurance):
+Distill the highest-risk exposure into **one falsifiable safety fact** (for brand-new isolated modules with no pre-existing callers or persisted data, state the highest-risk boundary invariant of the new slice itself, such as atomic cleanup on malformed input or idempotency):
 - Bad: *"Checked all callers of `UserStore` and they look fine."*
-- Good: *"Existing user-profile JSON records persisted before adding `mfaEnabled` load with `mfaEnabled: false` and preserve saved OAuth refresh tokens intact across `loadProfile` -> `saveProfile` round-trips."*
+- Good: *"User-profile records persisted before adding `mfaEnabled` load with `mfaEnabled: false` and preserve saved OAuth refresh tokens intact across `loadProfile` -> `saveProfile` round-trips."*
 
 ### 3. Climb the Proof Certainty Ladder
 
 Prove the safety fact at the highest reachable level (never over-claim a level):
-1. **`live_app`** *(Highest)*: Exercised end-to-end through the real compiled CLI/service binary against real files/sockets.
-2. **`executed_code`**: Proven by executing an integration test or a disposable `/tmp/blast-probe-$RUN_ID` script importing the real production module (zero mocks on the boundary under proof).
-3. **`trace_walkthrough`**: Line-by-line code trace **only** when an unreachable external system prevents local execution (state the exact external blocker).
-4. **`unproven`**: Could not verify — must be surfaced explicitly for human review sign-off (`🟡` checklist) or fixed before merge.
+1. **`live_app`** *(Highest)*: Exercised end-to-end through the real built entry surface (running app, UI, service, CLI, or packaged artifact) against real state and I/O.
+2. **`executed_code`**: Proven by running an integration test or a disposable `/tmp/blast-probe-$RUN_ID` harness (initializing e.g. `RUN_ID="$$"`) importing or linking the real production module (zero mocks on the boundary under proof).
+3. **`trace_walkthrough`**: Concrete code trace **only** when an unreachable external system prevents local execution (state the exact external blocker).
+4. **`unproven`**: Not verified — fix before completion if locally testable, or surface explicitly as an unverified risk requiring human sign-off.
 
-Clean up any `/tmp` probe script/state when done and record `{ safetyFact, proofLevel, commandOrTest, result }` in your verification output.
+Keep any disposable probe strictly under `/tmp/blast-probe-$RUN_ID` (leaving the Git working tree untouched), clean it up when finished, and record `{ safetyFact, proofLevel, commandOrTest, result }`.

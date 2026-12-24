@@ -1,31 +1,31 @@
 ---
 name: tdd
 description: >-
-  Scoped Red-Green-Refactor loop strictly reserved for localized bug fixes and
-  small, well-bounded tweaks on mature codebases with fast existing test
-  harnesses — never enforced on 0-to-1 greenfield feature or module builds.
+  Calibrated Red-Green-Refactor workflow for changes with crisp contracts and
+  fast low-mock test loops (reproducible bug fixes, regressions, edge cases, and
+  self-contained contract modules), avoiding brittle mock-heavy upfront tests on
+  exploratory scaffolding.
 ---
 
-# Scoped Test-Driven Development (`tdd`)
+# Calibrated Test-Driven Development (`tdd`)
 
-Apply test-first `Red -> Green -> Refactor` **only where it genuinely pays off**, and never force dogmatic upfront test-first rituals onto 0-to-1 greenfield construction.
+Use test-first `Red -> Green -> Refactor` where fast behavioral feedback genuinely sharpens implementation, without forcing mock-heavy upfront rituals onto exploratory scaffolding. Always honor explicit testing rules in `spec/CONSTITUTION.md` or `tasks.md` first.
 
-## 1. Strict Applicability Gate (Read First)
+## 1. When to Use `Red -> Green -> Refactor` vs. Slice-First
 
-- **USE `tdd` ONLY WHEN BOTH HOLD**:
-  1. **Localized Target**: You are fixing a specific reproducible bug, regression, parser/validator edge case, or making a small, well-bounded behavioral tweak to an existing module whose public interface is already settled.
-  2. **Cheap Existing Harness**: The repository already has a fast (`< few seconds`), low-friction automated test runner covering that module boundary.
-- **DO NOT USE `tdd` WHEN**:
-  - Building **0-to-1 greenfield features**, new subsystems, new CLI/daemon pipelines, or multi-module architectures where types, boundaries, and wiring are still taking shape.
-  - Setting up a test harness upfront would require brittle mocks before the real components exist.
-  - *(For 0-to-1 greenfield slices: build the cohesive implementation slice against the approved `Spec` first, then write behavioral tests exercising the real public surface + verify live via `Launch -> Doctor -> Drive` before committing the checkpoint.)*
+- **Prefer Test-First (`Red -> Green -> Refactor`) when**:
+  - Fixing a reproducible bug, regression, or edge case on an existing public surface.
+  - Implementing or extending a self-contained module with a crisp input/output contract (e.g. parser, validator, compiler pass, state machine, codec, query/rule engine) and a fast (`< few seconds`) test runner requiring minimal or zero mocking.
+- **Prefer Slice-First -> Behavioral Tests + Live Verification when**:
+  - Scaffolding exploratory UI layouts, multi-component wiring, or new service/daemon pipelines where interfaces and component boundaries are still taking shape and upfront tests would require brittle mocks.
+  - *(Build the cohesive slice against `spec/`, then write behavioral tests on the real public surface and verify live before committing the checkpoint.)*
 
-## 2. Focused `Red -> Green -> Refactor` Loop (When Applicable)
+## 2. Focused `Red -> Green -> Refactor` Loop
 
-1. **Red — Reproduce the Exact Symptom on the Public Surface**:
-   - Write **one** minimal test exercising the caller-facing API/CLI input described in the bug report or Spec scenario (zero private-helper assertions, zero self-mocking).
-   - Run the test and confirm it **fails for the exact expected behavioral reason** (not a compile, import, or fixture typo).
-2. **Green — Minimal Root-Cause Fix**:
-   - Fix the underlying root cause (see [../fix-root-causes-and-clean/SKILL.md](../fix-root-causes-and-clean/SKILL.md)) with the smallest clean code change that makes the new test and surrounding suite pass.
-3. **Refactor — Tighten Without Behavioral Drift**:
-   - Remove duplication or temporary scaffolding while keeping every behavioral test green and `git diff` clean.
+1. **Red — Reproduce or Specify on the Public Surface**:
+   - Write a minimal behavioral test exercising the public caller-facing surface (e.g. module export, HTTP/RPC endpoint, CLI command, UI interaction, or state transition) — zero private-helper assertions and zero self-mocking.
+   - Run the test and confirm it **fails for the intended behavioral reason** (not a syntax, import, or fixture setup error).
+2. **Green — Minimal Root-Cause Implementation**:
+   - Implement the clean root-cause fix or contract logic (see [../fix-root-causes-and-clean/SKILL.md](../fix-root-causes-and-clean/SKILL.md)) so the new test and surrounding suite pass.
+3. **Refactor — Tighten Without Drift**:
+   - Clean up duplication or temporary scaffolding while keeping behavioral tests green and `git diff` minimal and clear.
