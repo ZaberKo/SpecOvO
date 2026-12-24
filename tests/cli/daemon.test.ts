@@ -828,4 +828,91 @@ describe('SpecovoDaemon', () => {
 
     await daemon.stop();
   });
+
+  it('seeds persisted bound and unbound durable sub-thread aliases on daemon startup so unmentioned replies route after restart', async () => {
+    const seeded = seedHealthyHome('daemon-thread-alias-recovery');
+
+    // Persist a bound-project durable thread with ZERO `state/*.jsonc` workflows
+    writeDurableSession(seeded, 'thread_om_bound_1');
+    expect(seeded.store.listWorkflowSlugs(PROJECT_ID)).toEqual([]);
+
+    // Persist an unbound-group durable thread under `SPECOVO_HOME/durable/unbound/<base64url(chatId:threadId)>/main.jsonl`
+    const unboundDir = seeded.store.paths.unboundDurableDir(
+      Buffer.from('oc_unbound_group:thread_om_root_1', 'utf8').toString('base64url'),
+    );
+    fs.mkdirSync(unboundDir, { recursive: true });
+    fs.writeFileSync(path.join(unboundDir, 'main.jsonl'), '{"type":"header"}\n');
+
+    const routedBound: Array<{ projectId: string; threadId: string; rootMessageId: string }> = [];
+    const routedUnbound: Array<{ chatId: string; threadId: string; rootMessageId: string }> = [];
+
+    const harness = createHarness(seeded);
+    const daemon = new SpecovoDaemon(
+      harness.options({
+        handlers: {
+          onOrchestratorTurn: (turn) => {
+            routedBound.push({
+              projectId: turn.projectId,
+              threadId: turn.threadId,
+              rootMessageId: turn.rootMessageId,
+            });
+          },
+          onUnboundGroupTurn: (turn) => {
+            routedUnbound.push({
+              chatId: turn.chatId,
+              threadId: turn.threadId,
+              rootMessageId: turn.rootMessageId,
+            });
+          },
+        },
+      }),
+    );
+    await daemon.start();
+
+    const gateway = daemon.getGateway() as unknown as MultiProjectFeishuGateway;
+
+    // Upfront startup seeding populated `om_bound_1` -> `thread_om_bound_1` in memory!
+    expect(gateway.router.isManagedThread(PROJECT_ID, 'thread_om_bound_1')).toBe(true);
+    expect(gateway.router.isManagedThread(PROJECT_ID, 'om_bound_1')).toBe(true);
+
+    // (a) Unmentioned reply inside persisted unbound sub-thread routes as `routed_unbound_group`
+    const unboundOutcome = await gateway.router.handleIncomingEvent({
+      event_id: 'evt_daemon_unbound_restart_1',
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_admin_1' } },
+      message: {
+        message_id: 'om_unbound_followup_1',
+        root_id: 'om_root_1',
+        thread_id: 'omt_feishu_1',
+        chat_id: 'oc_unbound_group',
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: 'create project demo-svc' }),
+      },
+    });
+    expect(unboundOutcome.kind).toBe('routed_unbound_group');
+    expect(routedUnbound).toEqual([
+      { chatId: 'oc_unbound_group', threadId: 'thread_om_root_1', rootMessageId: 'om_root_1' },
+    ]);
+
+    // (b) Unmentioned reply inside persisted bound sub-thread (zero state/*.jsonc) routes as `routed_to_orchestrator`
+    const boundOutcome = await gateway.router.handleIncomingEvent({
+      event_id: 'evt_daemon_bound_restart_1',
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_maint_1' } },
+      message: {
+        message_id: 'om_bound_followup_1',
+        root_id: 'om_bound_1',
+        thread_id: 'omt_bound_1',
+        chat_id: 'oc_alpha_group',
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: 'continue our earlier spec discussion' }),
+      },
+    });
+    expect(boundOutcome.kind).toBe('routed_to_orchestrator');
+    expect(routedBound).toEqual([
+      { projectId: PROJECT_ID, threadId: 'thread_om_bound_1', rootMessageId: 'om_bound_1' },
+    ]);
+
+    await daemon.stop();
+  });
 });

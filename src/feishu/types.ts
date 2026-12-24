@@ -1,4 +1,5 @@
 import type * as Lark from "@larksuiteoapi/node-sdk";
+import type { SpecovoPaths } from "../storage/paths.js";
 
 /**
  * Per-project governance and participation roles derived 1:1 from the bound Feishu group.
@@ -108,6 +109,7 @@ export interface ProjectRoleRoster {
  */
 export interface FeishuProjectStoreAdapter {
   readonly homeDir?: string;
+  readonly paths?: SpecovoPaths;
   readFeishuConfig(): FeishuBotConfig | Promise<FeishuBotConfig>;
   writeFeishuConfig?(config: FeishuBotConfig): FeishuBotConfig | Promise<FeishuBotConfig>;
   getEffectiveEnv?(): NodeJS.ProcessEnv;

@@ -14,7 +14,9 @@ import {
 } from "../../../src/feishu/cards/index.js";
 import {
   DEFAULT_UNBOUND_NON_ADMIN_REPLY,
+  FeishuThreadRouter,
   GlobalFeishuGateway,
+  GroupRoleSynchronizer,
   MultiProjectFeishuGateway,
   validateUnboundBindTarget,
   type DirectMessageEvent,
@@ -1339,5 +1341,234 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
     });
     await expect(overlapGateway.startAll()).rejects.toThrow(/Overlapping repoPath/);
     expect(mockEnv.wsClient.started).toBe(false);
+  });
+
+  it("re-hydrates unbound and bound sub-thread aliases from disk across daemon restarts without requiring @Bot", async () => {
+    store.updateFeishuConfig((curr) => ({ ...curr, botOpenId: "ou_global_bot" }));
+    store.writeProjectConfig({
+      name: "alpha",
+      repoPath: repoAlpha,
+      chatId: "oc_bound_restart",
+      maintainers: ["ou_bound_owner"],
+      members: ["ou_bound_dev"],
+      initialized: true,
+    });
+
+    // Persist durable session files on disk for:
+    // (a) an unbound group sub-thread (`durable/unbound/<base64url(chatId:thread_om_root_1)>/main.jsonl`)
+    // (b) a bound group sub-thread (`projects/alpha/durable/<base64url(thread_om_bound_1)>/main.jsonl`) with ZERO `state/*.jsonc` workflows
+    const unboundKey = Buffer.from("oc_unbound_restart:thread_om_root_1", "utf8").toString(
+      "base64url",
+    );
+    const unboundDurableDir = store.paths.unboundDurableDir(unboundKey);
+    await fs.mkdir(unboundDurableDir, { recursive: true });
+    await fs.writeFile(path.join(unboundDurableDir, "main.jsonl"), '{"type":"header"}\n', "utf8");
+
+    const boundKey = Buffer.from("thread_om_bound_1", "utf8").toString("base64url");
+    const boundDurableDir = path.join(store.paths.durableDir("alpha"), boundKey);
+    await fs.mkdir(boundDurableDir, { recursive: true });
+    await fs.writeFile(path.join(boundDurableDir, "main.jsonl"), '{"type":"header"}\n', "utf8");
+    expect(store.listWorkflowSlugs("alpha")).toEqual([]);
+
+    const mockEnv = createMockGlobalFeishuEnv({
+      botOpenId: "ou_global_bot",
+      chats: {
+        oc_unbound_restart: {
+          ownerId: "ou_unbound_owner",
+          managers: [],
+          members: [
+            { member_id: "ou_unbound_owner", name: "Unbound Owner" },
+            { member_id: "ou_unbound_guest", name: "Unbound Guest" },
+          ],
+        },
+        oc_bound_restart: {
+          ownerId: "ou_bound_owner",
+          managers: [],
+          members: [
+            { member_id: "ou_bound_owner", name: "Bound Owner" },
+            { member_id: "ou_bound_dev", name: "Bound Dev" },
+          ],
+        },
+      },
+    });
+
+    const orchestratorTurns: RoutedOrchestratorTurn[] = [];
+    const unboundTurns: UnboundGroupTurn[] = [];
+    const roleSync = new GroupRoleSynchronizer({
+      store,
+      getClient: () => mockEnv.client,
+      getBotOpenId: () => "ou_global_bot",
+    });
+
+    // Fresh FeishuThreadRouter instance with completely empty in-memory alias maps (simulating daemon restart)
+    const freshRouter = new FeishuThreadRouter({
+      store,
+      roleSync,
+      getClient: () => mockEnv.client,
+      getBotOpenId: () => "ou_global_bot",
+      onOrchestratorTurn: (turn) => {
+        orchestratorTurns.push(turn);
+      },
+      onUnboundGroupTurn: (turn) => {
+        unboundTurns.push(turn);
+      },
+    });
+
+    // (a) Unmentioned reply in unbound group sub-thread recovers `thread_om_root_1` from disk
+    const unboundReplyOutcome = await freshRouter.handleIncomingEvent({
+      event_id: "evt_unbound_restart_1",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_unbound_owner" } },
+      message: {
+        message_id: "om_unbound_reply_1",
+        root_id: "om_root_1",
+        thread_id: "omt_feishu_1",
+        chat_id: "oc_unbound_restart",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "let's name the repo demo-app" }),
+      },
+    });
+    expect(unboundReplyOutcome.kind).toBe("routed_unbound_group");
+    if (unboundReplyOutcome.kind === "routed_unbound_group") {
+      expect(unboundReplyOutcome.turn.threadId).toBe("thread_om_root_1");
+      expect(unboundReplyOutcome.turn.rootMessageId).toBe("om_root_1");
+      expect(unboundReplyOutcome.turn.isBotMention).toBe(false);
+    }
+    expect(unboundTurns).toHaveLength(1);
+
+    // Subsequent reply carrying ONLY `thread_id: "omt_feishu_1"` (no `root_id`) also routes cleanly
+    const unboundFollowUpOutcome = await freshRouter.handleIncomingEvent({
+      event_id: "evt_unbound_restart_2",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_unbound_owner" } },
+      message: {
+        message_id: "om_unbound_reply_2",
+        thread_id: "omt_feishu_1",
+        chat_id: "oc_unbound_restart",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "go ahead and create it" }),
+      },
+    });
+    expect(unboundFollowUpOutcome.kind).toBe("routed_unbound_group");
+    if (unboundFollowUpOutcome.kind === "routed_unbound_group") {
+      expect(unboundFollowUpOutcome.turn.threadId).toBe("thread_om_root_1");
+    }
+    expect(unboundTurns).toHaveLength(2);
+
+    // Non-maintainer replying inside the recovered unbound thread is still rejected fail-closed
+    const unboundNonAdminOutcome = await freshRouter.handleIncomingEvent({
+      event_id: "evt_unbound_restart_non_admin",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_unbound_guest" } },
+      message: {
+        message_id: "om_unbound_reply_guest",
+        root_id: "om_root_1",
+        thread_id: "omt_feishu_1",
+        chat_id: "oc_unbound_restart",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "me too" }),
+      },
+    });
+    expect(unboundNonAdminOutcome.kind).toBe("denied_unbound_non_admin");
+
+    // Unmentioned reply in an unknown unbound thread still returns `ignored_unbound_chat`
+    const unknownUnboundOutcome = await freshRouter.handleIncomingEvent({
+      event_id: "evt_unbound_unknown",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_unbound_owner" } },
+      message: {
+        message_id: "om_unbound_unknown_1",
+        root_id: "om_never_existed",
+        thread_id: "omt_never_existed",
+        chat_id: "oc_unbound_restart",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "random chatter" }),
+      },
+    });
+    expect(unknownUnboundOutcome.kind).toBe("ignored_unbound_chat");
+
+    // (b) Unmentioned reply in bound group sub-thread recovers `thread_om_bound_1` from disk (zero workflows in state/)
+    const boundReplyOutcome = await freshRouter.handleIncomingEvent({
+      event_id: "evt_bound_restart_1",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_bound_dev" } },
+      message: {
+        message_id: "om_bound_reply_1",
+        root_id: "om_bound_1",
+        thread_id: "omt_bound_1",
+        chat_id: "oc_bound_restart",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "please add unit tests too" }),
+      },
+    });
+    expect(boundReplyOutcome.kind).toBe("routed_to_orchestrator");
+    if (boundReplyOutcome.kind === "routed_to_orchestrator") {
+      expect(boundReplyOutcome.turn.projectId).toBe("alpha");
+      expect(boundReplyOutcome.turn.threadId).toBe("thread_om_bound_1");
+      expect(boundReplyOutcome.turn.rootMessageId).toBe("om_bound_1");
+      expect(boundReplyOutcome.turn.isBotMention).toBe(false);
+      expect(boundReplyOutcome.turn.isNewThread).toBe(false);
+    }
+    expect(orchestratorTurns).toHaveLength(1);
+
+    // Subsequent reply carrying ONLY `thread_id: "omt_bound_1"` (no `root_id`) also routes cleanly
+    const boundFollowUpOutcome = await freshRouter.handleIncomingEvent({
+      event_id: "evt_bound_restart_2",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_bound_owner" } },
+      message: {
+        message_id: "om_bound_reply_2",
+        thread_id: "omt_bound_1",
+        chat_id: "oc_bound_restart",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "sounds good" }),
+      },
+    });
+    expect(boundFollowUpOutcome.kind).toBe("routed_to_orchestrator");
+    if (boundFollowUpOutcome.kind === "routed_to_orchestrator") {
+      expect(boundFollowUpOutcome.turn.threadId).toBe("thread_om_bound_1");
+    }
+    expect(orchestratorTurns).toHaveLength(2);
+
+    // Unmentioned main-group chatter in an unknown thread still logs as chatter
+    const boundChatterOutcome = await freshRouter.handleIncomingEvent({
+      event_id: "evt_bound_chatter",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_bound_dev" } },
+      message: {
+        message_id: "om_bound_chatter_1",
+        root_id: "om_unrelated_root",
+        thread_id: "omt_unrelated",
+        chat_id: "oc_bound_restart",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "lunch?" }),
+      },
+    });
+    expect(boundChatterOutcome.kind).toBe("logged_main_group_chatter");
+
+    // (c) `seedActiveThread` and `seedUnboundThread` infer `<rootMessageId>` from `thread_<rootMessageId>` automatically
+    freshRouter.seedActiveThread("alpha", "thread_om_seeded_bound");
+    expect(freshRouter.isManagedThread("alpha", "thread_om_seeded_bound")).toBe(true);
+    expect(freshRouter.isManagedThread("alpha", "om_seeded_bound")).toBe(true);
+
+    freshRouter.seedUnboundThread("oc_unbound_restart", "thread_om_seeded_unbound");
+    const seededUnboundOutcome = await freshRouter.handleIncomingEvent({
+      event_id: "evt_seeded_unbound",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_unbound_owner" } },
+      message: {
+        message_id: "om_seeded_unbound_reply",
+        root_id: "om_seeded_unbound",
+        thread_id: "omt_seeded_unbound",
+        chat_id: "oc_unbound_restart",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "continuing seeded thread" }),
+      },
+    });
+    expect(seededUnboundOutcome.kind).toBe("routed_unbound_group");
+    if (seededUnboundOutcome.kind === "routed_unbound_group") {
+      expect(seededUnboundOutcome.turn.threadId).toBe("thread_om_seeded_unbound");
+      expect(seededUnboundOutcome.turn.rootMessageId).toBe("om_seeded_unbound");
+    }
   });
 });

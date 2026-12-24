@@ -8,8 +8,10 @@ import {
   assertPathWithinBoundary,
   assertSafeIdentifier,
   assertTargetRepoIsolated,
+  createSpecovoPaths,
   resolveReposDir,
   SAFE_IDENTIFIER_PATTERN,
+  type SpecovoPaths,
 } from "../../storage/paths.js";
 import { sanitizeFeishuErrorMessage } from "../safe-error.js";
 import type {
@@ -472,9 +474,44 @@ export class FeishuThreadRouter {
     const aliases = this.getAliasMap(projectId);
     const roots = this.getRootMap(projectId);
     aliases.set(cleanThreadId, cleanThreadId);
-    if (rootMessageId?.trim()) {
-      aliases.set(rootMessageId.trim(), cleanThreadId);
-      roots.set(cleanThreadId, rootMessageId.trim());
+    const cleanRootId = rootMessageId?.trim();
+    if (cleanRootId) {
+      aliases.set(cleanRootId, cleanThreadId);
+      roots.set(cleanThreadId, cleanRootId);
+    } else if (cleanThreadId.startsWith("thread_") && cleanThreadId.length > "thread_".length) {
+      const inferredRootId = cleanThreadId.slice("thread_".length);
+      aliases.set(inferredRootId, cleanThreadId);
+      if (!roots.has(cleanThreadId)) {
+        roots.set(cleanThreadId, inferredRootId);
+      }
+    } else if (!roots.has(cleanThreadId)) {
+      roots.set(cleanThreadId, cleanThreadId);
+    }
+  }
+
+  /**
+   * Seed an unbound-group onboarding `threadId` (e.g. on service restart) so in-thread
+   * replies resume durable unbound sessions seamlessly without requiring `@Bot`.
+   */
+  seedUnboundThread(chatId: string, threadId: string, rootMessageId?: string): void {
+    const cleanChatId = chatId.trim();
+    const cleanThreadId = threadId.trim();
+    if (!cleanChatId || !cleanThreadId) {
+      return;
+    }
+    const aliases = this.getUnboundAliasMap(cleanChatId);
+    const roots = this.getUnboundRootMap(cleanChatId);
+    aliases.set(cleanThreadId, cleanThreadId);
+    const cleanRootId = rootMessageId?.trim();
+    if (cleanRootId) {
+      aliases.set(cleanRootId, cleanThreadId);
+      roots.set(cleanThreadId, cleanRootId);
+    } else if (cleanThreadId.startsWith("thread_") && cleanThreadId.length > "thread_".length) {
+      const inferredRootId = cleanThreadId.slice("thread_".length);
+      aliases.set(inferredRootId, cleanThreadId);
+      if (!roots.has(cleanThreadId)) {
+        roots.set(cleanThreadId, inferredRootId);
+      }
     } else if (!roots.has(cleanThreadId)) {
       roots.set(cleanThreadId, cleanThreadId);
     }
@@ -588,9 +625,20 @@ export class FeishuThreadRouter {
     const rawThreadId = event.message.thread_id?.trim() || undefined;
     const rawRootId = event.message.root_id?.trim() || undefined;
     const unboundAliases = this.getUnboundAliasMap(chatId);
-    const existingUnboundThreadId =
+    let existingUnboundThreadId =
       (rawThreadId ? unboundAliases.get(rawThreadId) : undefined) ??
       (rawRootId ? unboundAliases.get(rawRootId) : undefined);
+
+    if (!existingUnboundThreadId && (rawThreadId || rawRootId)) {
+      const recoveredThreadId = this.findPersistedUnboundThread(chatId, rawThreadId, rawRootId);
+      if (recoveredThreadId) {
+        this.seedUnboundThread(chatId, recoveredThreadId, rawRootId);
+        if (rawThreadId) {
+          this.registerUnboundThreadAlias(chatId, rawThreadId, recoveredThreadId);
+        }
+        existingUnboundThreadId = recoveredThreadId;
+      }
+    }
 
     if (!existingUnboundThreadId && !parsed.isBotMention) {
       return { kind: "ignored_unbound_chat", messageId, chatId };
@@ -729,9 +777,20 @@ export class FeishuThreadRouter {
     const rawThreadId = event.message.thread_id?.trim() || undefined;
     const rawRootId = event.message.root_id?.trim() || undefined;
 
-    const existingCanonicalThreadId =
+    let existingCanonicalThreadId =
       (rawThreadId ? aliases.get(rawThreadId) : undefined) ??
       (rawRootId ? aliases.get(rawRootId) : undefined);
+
+    if (!existingCanonicalThreadId && (rawThreadId || rawRootId)) {
+      const recoveredThreadId = this.findPersistedProjectThread(projectId, rawThreadId, rawRootId);
+      if (recoveredThreadId) {
+        this.seedActiveThread(projectId, recoveredThreadId, rawRootId);
+        if (rawThreadId) {
+          this.registerThreadAlias(projectId, rawThreadId, recoveredThreadId);
+        }
+        existingCanonicalThreadId = recoveredThreadId;
+      }
+    }
 
     const senderName = this.roleSync.getKnownMemberName(projectId, senderId);
 
@@ -1139,6 +1198,92 @@ export class FeishuThreadRouter {
       ...(response.data?.message_id ? { replyMessageId: response.data.message_id } : {}),
       ...(response.data?.thread_id ? { threadId: response.data.thread_id } : {}),
     };
+  }
+
+  private resolveStorePaths(): SpecovoPaths | undefined {
+    const maybePaths = (this.store as { paths?: SpecovoPaths }).paths;
+    if (maybePaths) {
+      return maybePaths;
+    }
+    const homeDir = this.store.homeDir?.trim();
+    if (!homeDir) {
+      return undefined;
+    }
+    try {
+      return createSpecovoPaths(homeDir);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private buildThreadLookupCandidates(rawThreadId?: string, rawRootId?: string): string[] {
+    const candidates: string[] = [];
+    for (const candidate of [
+      rawThreadId,
+      rawRootId ? `thread_${rawRootId}` : undefined,
+      rawRootId,
+    ]) {
+      if (candidate && !candidates.includes(candidate)) {
+        candidates.push(candidate);
+      }
+    }
+    return candidates;
+  }
+
+  private findPersistedUnboundThread(
+    chatId: string,
+    rawThreadId?: string,
+    rawRootId?: string,
+  ): string | undefined {
+    const paths = this.resolveStorePaths();
+    if (!paths) {
+      return undefined;
+    }
+    for (const candidate of this.buildThreadLookupCandidates(rawThreadId, rawRootId)) {
+      try {
+        const encodedKey = Buffer.from(`${chatId}:${candidate}`, "utf8").toString("base64url");
+        const mainJsonl = path.join(paths.unboundDurableDir(encodedKey), "main.jsonl");
+        if (fs.existsSync(mainJsonl)) {
+          return candidate;
+        }
+      } catch {
+        // Ignore invalid durable keys or boundary errors and continue probing.
+      }
+    }
+    return undefined;
+  }
+
+  private findPersistedProjectThread(
+    projectId: string,
+    rawThreadId?: string,
+    rawRootId?: string,
+  ): string | undefined {
+    const paths = this.resolveStorePaths();
+    if (!paths) {
+      return undefined;
+    }
+    let durableRoot: string;
+    try {
+      durableRoot = paths.durableDir(projectId);
+    } catch {
+      return undefined;
+    }
+    for (const candidate of this.buildThreadLookupCandidates(rawThreadId, rawRootId)) {
+      try {
+        const encodedThread = Buffer.from(candidate, "utf8").toString("base64url");
+        const threadDir = assertPathWithinBoundary(
+          durableRoot,
+          path.join(durableRoot, encodedThread),
+        );
+        const mainJsonl = path.join(threadDir, "main.jsonl");
+        if (fs.existsSync(mainJsonl)) {
+          return candidate;
+        }
+      } catch {
+        // Ignore invalid durable keys or boundary errors and continue probing.
+      }
+    }
+    return undefined;
   }
 
   private getAliasMap(projectId: string): Map<string, string> {

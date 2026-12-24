@@ -26,6 +26,7 @@ export function createFeishuStoreAdapter(
 
   return {
     homeDir: store.homeDir,
+    paths: store.paths,
     readFeishuConfig(): FeishuBotConfig {
       return store.readFeishuConfig();
     },

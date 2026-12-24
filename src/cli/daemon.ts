@@ -71,6 +71,7 @@ export function createStreamLogger(stream: { write(chunk: string): unknown }): D
 export interface DaemonGateway {
   readonly router?: {
     seedActiveThread(projectId: string, threadId: string, rootMessageId?: string): void;
+    seedUnboundThread?(chatId: string, threadId: string, rootMessageId?: string): void;
     registerThreadAlias?(projectId: string, aliasId: string, canonicalThreadId: string): void;
     registerUnboundThreadAlias?(chatId: string, aliasId: string, canonicalThreadId?: string): void;
     bindUnboundGroupProject?(
@@ -708,6 +709,47 @@ export class SpecovoDaemon {
           ? task.threadId.slice('thread_'.length)
           : task.progressCardMessageId;
         gateway.router.seedActiveThread(projectId, task.threadId, inferredRootId);
+      }
+
+      const durableRoot = this.store.paths.durableDir(projectId);
+      if (fs.existsSync(durableRoot)) {
+        for (const entry of fs.readdirSync(durableRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) {
+            continue;
+          }
+          const threadId = decodeThreadDirectoryName(entry.name);
+          if (threadId === undefined) {
+            continue;
+          }
+          if (fs.existsSync(path.join(durableRoot, entry.name, 'main.jsonl'))) {
+            gateway.router.seedActiveThread(projectId, threadId);
+          }
+        }
+      }
+    }
+
+    const unboundDurableRoot = path.join(this.store.paths.globalDurableDir, 'unbound');
+    if (fs.existsSync(unboundDurableRoot) && gateway.router.seedUnboundThread) {
+      for (const entry of fs.readdirSync(unboundDurableRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const decoded = decodeThreadDirectoryName(entry.name);
+        if (decoded === undefined) {
+          continue;
+        }
+        const separatorIdx = decoded.indexOf(':');
+        if (separatorIdx <= 0 || separatorIdx === decoded.length - 1) {
+          continue;
+        }
+        const chatId = decoded.slice(0, separatorIdx).trim();
+        const threadId = decoded.slice(separatorIdx + 1).trim();
+        if (!chatId || !threadId) {
+          continue;
+        }
+        if (fs.existsSync(path.join(unboundDurableRoot, entry.name, 'main.jsonl'))) {
+          gateway.router.seedUnboundThread(chatId, threadId);
+        }
       }
     }
   }
