@@ -32,6 +32,7 @@ import {
   STREAMING_CARD_ACTIONS,
   ThreadProgressCardController,
   assertValidCardV2Schema,
+  buildThreadProgressCard,
   defaultStreamingReplyFoldRegistry,
   escapeCardMarkdownText,
   formatMarkdownTextTag,
@@ -808,7 +809,27 @@ export class GateWorkflowEngine {
           : undefined;
       if (!controller && projectId && taskSlug) {
         const task = this.store.getWorkflowState(projectId, taskSlug);
-        if (task && !TERMINAL_STAGES.has(task.stage)) {
+        if (task) {
+          if (TERMINAL_STAGES.has(task.stage)) {
+            const terminalState = this.buildTerminalProgressCardState(projectId, task);
+            const unpinTarget =
+              event.context?.open_message_id?.trim() ||
+              task.progressMessageId?.trim() ||
+              task.progressCardMessageId?.trim();
+            if (unpinTarget) {
+              await this.bestEffortUnpinMessage(projectId, unpinTarget);
+            }
+            return {
+              toast: {
+                type: 'info',
+                content: `Workflow "${taskSlug}" is already ${task.stage}.`,
+              },
+              card: {
+                type: 'raw',
+                data: buildThreadProgressCard(terminalState),
+              },
+            };
+          }
           controller = this.rehydrateProgressCard(projectId, task);
         }
       }
@@ -1604,16 +1625,33 @@ export class GateWorkflowEngine {
         updatedAt: nowIso,
       }));
 
-      await this.updateProgressCard(project.name, input.slug, {
-        stage: 'merged',
-        ...(resolvedTargetBranch ? { targetBranch: resolvedTargetBranch } : {}),
-        ...(resolvedCommitSha ? { codeCommitSha: resolvedCommitSha } : {}),
-        currentAction: undefined,
-        reworkRound: undefined,
-        pendingAbandonConfirm: false,
-        ...(specDocUrl ? { specDocUrl } : {}),
-      });
-      this.progressCards.get(key)?.stopHeartbeat();
+      try {
+        await this.updateProgressCard(project.name, input.slug, {
+          stage: 'merged',
+          ...(resolvedTargetBranch ? { targetBranch: resolvedTargetBranch } : {}),
+          ...(resolvedCommitSha ? { codeCommitSha: resolvedCommitSha } : {}),
+          currentAction: undefined,
+          reworkRound: undefined,
+          pendingAbandonConfirm: false,
+          ...(specDocUrl ? { specDocUrl } : {}),
+        });
+      } catch (err) {
+        this.logger.warn('Progress card update failed during finishWorkflow', {
+          projectId: project.name,
+          slug: input.slug,
+          error: errorMessage(err),
+        });
+      }
+      const progressCard = this.progressCards.get(key);
+      progressCard?.stopHeartbeat();
+      if (progressCard) {
+        await progressCard.tryUnpinMessage();
+      } else {
+        await this.bestEffortUnpinMessage(
+          project.name,
+          mergedTask.progressMessageId?.trim() || mergedTask.progressCardMessageId?.trim(),
+        );
+      }
       await this.syncTaskOutbound(project.name, input.slug);
       await this.postMergedDeliveryBroadcast({
         project,
@@ -2132,12 +2170,30 @@ export class GateWorkflowEngine {
       stage: 'abandoned',
       updatedAt: this.nowFn().toISOString(),
     }));
-    await this.updateProgressCard(projectId, slug, {
-      stage: 'abandoned',
-      currentAction: undefined,
-      reworkRound: undefined,
-    });
-    this.progressCards.get(this.taskKey(projectId, slug))?.stopHeartbeat();
+    try {
+      await this.updateProgressCard(projectId, slug, {
+        stage: 'abandoned',
+        pendingAbandonConfirm: false,
+        currentAction: 'Worktree deleted',
+        reworkRound: undefined,
+      });
+    } catch (err) {
+      this.logger.warn('Progress card update failed during abandonTaskInternal', {
+        projectId,
+        slug,
+        error: errorMessage(err),
+      });
+    }
+    const progressCard = this.progressCards.get(this.taskKey(projectId, slug));
+    progressCard?.stopHeartbeat();
+    if (progressCard) {
+      await progressCard.tryUnpinMessage();
+    } else {
+      await this.bestEffortUnpinMessage(
+        projectId,
+        task.progressMessageId?.trim() || task.progressCardMessageId?.trim(),
+      );
+    }
     await this.syncTaskOutbound(projectId, slug);
   }
 
@@ -2337,6 +2393,57 @@ export class GateWorkflowEngine {
       ...(coderSummary ? { coderSummary } : {}),
       ...(codeCommitSha ? { codeCommitSha } : {}),
     };
+  }
+
+  private buildTerminalProgressCardState(
+    projectId: string,
+    task: WorkflowState,
+  ): ThreadProgressCardState {
+    const reviewToken =
+      task.acceptanceDocToken ??
+      task.gate2DocToken ??
+      task.reviewDocToken ??
+      task.planDocToken ??
+      task.gate1DocToken;
+    const reviewDocUrl = reviewToken ? this.resolveDocUrl(projectId, reviewToken) : undefined;
+    return {
+      projectId,
+      taskSlug: task.slug,
+      ...(task.title ? { title: task.title } : {}),
+      requesterId: task.requesterId,
+      stage: task.stage,
+      ...this.buildProgressCardMeta(projectId, task),
+      ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      pendingAbandonConfirm: false,
+      ...(task.stage === 'abandoned' ? { currentAction: 'Worktree deleted' } : {}),
+    };
+  }
+
+  private async bestEffortUnpinMessage(projectId: string, messageId?: string): Promise<void> {
+    const cleanId = messageId?.trim();
+    if (!cleanId) {
+      return;
+    }
+    try {
+      const client = this.options.getClient(projectId);
+      const pinApi = (
+        client.im as unknown as
+          | { pin?: { delete?: (payload: { path: { message_id: string } }) => Promise<unknown> } }
+          | undefined
+      )?.pin;
+      if (typeof pinApi?.delete === 'function') {
+        await pinApi.delete({ path: { message_id: cleanId } });
+        return;
+      }
+      if (typeof client.request === 'function') {
+        await client.request({
+          method: 'DELETE',
+          url: `/open-apis/im/v1/pins/${encodeURIComponent(cleanId)}`,
+        });
+      }
+    } catch {
+      // Optional best-effort unpin: swallow missing-scope / already-unpinned errors gracefully.
+    }
   }
 
   public async ensureProgressCard(

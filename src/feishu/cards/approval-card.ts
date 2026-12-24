@@ -28,6 +28,7 @@ import {
   escapeCardMarkdownText,
   formatMarkdownTextTag,
   sanitizeCardUrl,
+  updateCardKitWithSequenceRetry,
 } from "./schema-guard.js";
 
 export const APPROVAL_CARD_ACTIONS = {
@@ -1388,6 +1389,7 @@ export class ApprovalCardsController {
 
     // Superseded card lock
     if (this.supersededByRound !== undefined) {
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
       return {
         toast: {
           type: "info",
@@ -1410,6 +1412,7 @@ export class ApprovalCardsController {
             ? `Already approved by ${this.resolution.handledByName}.`
             : `Changes already requested by ${this.resolution.handledByName}.`
           : `Already handled by ${this.resolution.handledByName}: ${this.resolution.decision}.`;
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
       return {
         toast: {
           type: "info",
@@ -1429,8 +1432,9 @@ export class ApprovalCardsController {
       const nextZoom = normalizeZoomLevel(actionValue.zoomLevel);
       this.zoomLevel = nextZoom;
       const updatedCard = isThreadMode
-        ? await this.updateThreadCardInPlace()
+        ? this.buildThreadCard()
         : this.buildCardForMaintainer(operatorId);
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
       return {
         card: {
           type: "raw",
@@ -1494,6 +1498,7 @@ export class ApprovalCardsController {
         cloudDocComments,
         source: isThreadMode ? "thread_card" : "dm_card",
       });
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
 
       return {
         toast: {
@@ -1576,8 +1581,9 @@ export class ApprovalCardsController {
       }
 
       const updatedCard = isThreadMode
-        ? await this.updateThreadCardInPlace()
-        : await this.updateSingleMaintainerCard(operatorId);
+        ? this.buildThreadCard()
+        : this.buildCardForMaintainer(operatorId);
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
       return {
         card: {
           type: "raw",
@@ -1619,6 +1625,7 @@ export class ApprovalCardsController {
         ...(yellowItems.length > 0 ? { checkedDecisionIds: [...checkedSet] } : {}),
         source: isThreadMode ? "thread_card" : "dm_card",
       });
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
 
       return {
         toast: {
@@ -1644,8 +1651,9 @@ export class ApprovalCardsController {
         this.overrideStepByMaintainer.add(operatorId);
       }
       const updatedCard = isThreadMode
-        ? await this.updateThreadCardInPlace()
-        : await this.updateSingleMaintainerCard(operatorId);
+        ? this.buildThreadCard()
+        : this.buildCardForMaintainer(operatorId);
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
       return {
         toast: {
           type: "warning",
@@ -1665,8 +1673,9 @@ export class ApprovalCardsController {
         this.overrideStepByMaintainer.delete(operatorId);
       }
       const updatedCard = isThreadMode
-        ? await this.updateThreadCardInPlace()
-        : await this.updateSingleMaintainerCard(operatorId);
+        ? this.buildThreadCard()
+        : this.buildCardForMaintainer(operatorId);
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
       return {
         card: {
           type: "raw",
@@ -1709,6 +1718,7 @@ export class ApprovalCardsController {
         isRedOverride: true,
         source: isThreadMode ? "thread_card" : "dm_card",
       });
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
 
       return {
         toast: {
@@ -1852,28 +1862,46 @@ export class ApprovalCardsController {
     });
   }
 
+  /**
+   * Account for Feishu CardKit 2.0 advancing server-side `sequence` whenever a
+   * `card.action.trigger` handler returns `{ card: { type: "raw", data } }`.
+   */
+  private accountForCallbackCardReturn(isThreadMode: boolean, operatorId: string): void {
+    if (isThreadMode) {
+      if (this.threadCardRecord) {
+        this.threadCardRecord.sequence += 2;
+      }
+      return;
+    }
+    const primary = this.dmRecords.get(operatorId);
+    if (primary) {
+      primary.sequence += 2;
+    }
+    const extras = this.extraDmRecords.get(operatorId);
+    if (extras) {
+      for (const extra of extras) {
+        extra.sequence += 2;
+      }
+    }
+  }
+
   private async updateThreadCardInPlace(): Promise<CardKitV2Card> {
     const card = this.buildThreadCard();
     if (!this.threadCardRecord) {
       return card;
     }
-    this.threadCardRecord.sequence += 1;
-    const res = await this.client.cardkit.v1.card.update({
-      path: { card_id: this.threadCardRecord.cardId },
-      data: {
-        card: {
-          type: "card_json",
-          data: JSON.stringify(card),
-        },
-        sequence: this.threadCardRecord.sequence,
-        uuid: `appr_${this.threadCardRecord.cardId}_${this.threadCardRecord.sequence}`,
+    const record = this.threadCardRecord;
+    await updateCardKitWithSequenceRetry({
+      client: this.client,
+      cardId: record.cardId,
+      card,
+      getSequence: () => record.sequence,
+      setSequence: (nextSeq) => {
+        record.sequence = nextSeq;
       },
+      uuidPrefix: "appr",
+      errorContext: `Failed to update in-thread approval card "${record.cardId}"`,
     });
-    if (res.code !== undefined && res.code !== 0) {
-      throw new Error(
-        `Failed to update in-thread approval card "${this.threadCardRecord.cardId}": ${res.msg ?? String(res.code)}`,
-      );
-    }
     return card;
   }
 
@@ -1889,23 +1917,17 @@ export class ApprovalCardsController {
       records.push(...extras);
     }
     for (const record of records) {
-      record.sequence += 1;
-      const res = await this.client.cardkit.v1.card.update({
-        path: { card_id: record.cardId },
-        data: {
-          card: {
-            type: "card_json",
-            data: JSON.stringify(card),
-          },
-          sequence: record.sequence,
-          uuid: `appr_${record.cardId}_${record.sequence}`,
+      await updateCardKitWithSequenceRetry({
+        client: this.client,
+        cardId: record.cardId,
+        card,
+        getSequence: () => record.sequence,
+        setSequence: (nextSeq) => {
+          record.sequence = nextSeq;
         },
+        uuidPrefix: "appr",
+        errorContext: `Failed to update Maintainer DM card "${record.cardId}"`,
       });
-      if (res.code !== undefined && res.code !== 0) {
-        throw new Error(
-          `Failed to update Maintainer DM card "${record.cardId}": ${res.msg ?? String(res.code)}`,
-        );
-      }
     }
     return card;
   }

@@ -29,8 +29,11 @@ import {
   assertValidCardV2Schema,
   buildLinearContainer,
   buildStandardIcon,
+  bumpSequenceAfterCollision as bumpCardKitSequenceAfterCollision,
   escapeCardMarkdownText,
+  extractFeishuCardErrorInfo,
   formatMarkdownTextTag,
+  isSequenceCollisionError,
   sanitizeCardUrl,
 } from "./schema-guard.js";
 
@@ -875,42 +878,6 @@ const CARD_GONE_ERROR_CODES = new Set([
   300312, // card expired
 ]);
 
-function extractFeishuErrorInfo(errorOrRes: unknown): { code?: number; msg: string } {
-  if (errorOrRes && typeof errorOrRes === "object") {
-    const obj = errorOrRes as {
-      code?: unknown;
-      msg?: unknown;
-      message?: unknown;
-      response?: { status?: unknown; data?: { code?: unknown; msg?: unknown } };
-    };
-    const code =
-      typeof obj.code === "number"
-        ? obj.code
-        : typeof obj.response?.data?.code === "number"
-          ? obj.response.data.code
-          : typeof obj.response?.status === "number"
-            ? obj.response.status
-            : undefined;
-    const msg =
-      typeof obj.msg === "string" && obj.msg.trim().length > 0
-        ? obj.msg
-        : typeof obj.response?.data?.msg === "string" && obj.response.data.msg.trim().length > 0
-          ? obj.response.data.msg
-          : typeof obj.message === "string"
-            ? obj.message
-            : "";
-    return { ...(code !== undefined ? { code } : {}), msg };
-  }
-  return { msg: String(errorOrRes ?? "") };
-}
-
-function isSequenceCollisionError(info: { code?: number; msg: string }): boolean {
-  if (info.code === 300301 || info.code === 300317) {
-    return true;
-  }
-  return /\bsequence\b/i.test(info.msg);
-}
-
 function isDeletedOrInvalidCardError(info: { code?: number; msg: string }): boolean {
   if (isSequenceCollisionError(info)) {
     return false;
@@ -1063,6 +1030,26 @@ export class ProjectDashboardController {
    * Handles all `dash.*` `card.action.trigger` callbacks with strict `operator.open_id` RBAC.
    */
   public async handleCardAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse> {
+    const response = await this.handleCardActionInternal(event);
+    if (response.card) {
+      const value = event.action?.value ?? {};
+      const projectId =
+        typeof value.projectId === "string" ? value.projectId.trim() : "";
+      const project = projectId ? this.store.getProject(projectId) : undefined;
+      const isPinnedCard =
+        Boolean(project?.dashboardMessageId) &&
+        event.context?.open_message_id?.trim() === project?.dashboardMessageId;
+      if (isPinnedCard && project?.dashboardCardId) {
+        const prev = this.cardSequences.get(project.dashboardCardId) ?? 1;
+        this.cardSequences.set(project.dashboardCardId, prev + 2);
+      }
+    }
+    return response;
+  }
+
+  private async handleCardActionInternal(
     event: FeishuCardActionTriggerEvent,
   ): Promise<FeishuCardActionResponse> {
     const value = event.action?.value ?? {};
@@ -1476,15 +1463,9 @@ export class ProjectDashboardController {
     failedSeq: number,
     errorMsg: string,
   ): number {
-    const match = /(?:previous|current|expected|last)[^0-9]*(\d+)/i.exec(errorMsg);
-    const hintedPrev = match ? Number.parseInt(match[1]!, 10) : 0;
-    const bumped = Math.min(
-      2_147_483_647,
-      Math.max(
-        failedSeq + 1,
-        Number.isFinite(hintedPrev) && hintedPrev > 0 ? hintedPrev + 1 : failedSeq + 1,
-        this.allocateNextSequence(cardId),
-      ),
+    const bumped = Math.max(
+      bumpCardKitSequenceAfterCollision(failedSeq, errorMsg, this.nowFn()),
+      this.allocateNextSequence(cardId),
     );
     this.cardSequences.set(cardId, bumped);
     return bumped;
@@ -1558,11 +1539,11 @@ export class ProjectDashboardController {
           },
         });
         if (res.code !== undefined && res.code !== 0) {
-          return { ok: false, info: extractFeishuErrorInfo(res) };
+          return { ok: false, info: extractFeishuCardErrorInfo(res) };
         }
         return { ok: true };
       } catch (error) {
-        return { ok: false, info: extractFeishuErrorInfo(error) };
+        return { ok: false, info: extractFeishuCardErrorInfo(error) };
       }
     };
 
@@ -1572,6 +1553,10 @@ export class ProjectDashboardController {
     if (!outcome.ok && isSequenceCollisionError(outcome.info)) {
       const bumpedSeq = this.bumpSequenceAfterCollision(cardId, firstSeq, outcome.info.msg);
       outcome = await attemptUpdate(bumpedSeq);
+      if (!outcome.ok && isSequenceCollisionError(outcome.info)) {
+        const bumpedSeq2 = this.bumpSequenceAfterCollision(cardId, bumpedSeq, outcome.info.msg);
+        outcome = await attemptUpdate(bumpedSeq2);
+      }
     }
 
     if (outcome.ok) {

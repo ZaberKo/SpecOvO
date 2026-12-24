@@ -6,10 +6,12 @@ import {
   buildMaintainerApprovalCard,
   buildStreamingReplyCard,
   buildThreadProgressCard,
+  bumpSequenceAfterCollision,
   CardSchemaViolationError,
   escapeCardMarkdownText,
   formatMarkdownTextTag,
   isMarkdownFoldable,
+  isSequenceCollisionError,
   parseTasksMarkdownChecklist,
   PROGRESS_CARD_ACTIONS,
   sanitizeCardUrl,
@@ -595,7 +597,12 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(onAbandonSpy).not.toHaveBeenCalled();
       expect(controller.getState().pendingAbandonConfirm).toBe(true);
       expect(controller.isHeartbeatRunning()).toBe(true);
-      expect(JSON.stringify(step1Abandon.card?.data)).toContain("Confirm Abandon");
+      const step1Json = JSON.stringify(step1Abandon.card?.data);
+      expect(step1Json).toContain("prog_abandon_row");
+      expect(step1Json).not.toContain("prog_abandon_box");
+      expect(step1Json).toContain("Delete worktree and abandon workflow?");
+      expect(step1Json).toContain('"content":"Confirm"');
+      expect(step1Json).toContain('"content":"Cancel"');
 
       // Clicking `[ Cancel ]` clears confirmation without abandoning!
       const cancelAbandon = await controller.handleCardAction({
@@ -612,7 +619,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(controller.getState().pendingAbandonConfirm).toBe(false);
       expect(onAbandonSpy).not.toHaveBeenCalled();
 
-      // Re-click `[ Abandon ]` -> `[ Confirm Abandon ]` executes abandon and Unpins card!
+      // Re-click `[ Abandon ]` -> `[ Confirm ]` executes abandon, Unpins card, and collapses to 2-line tombstone!
       await controller.handleCardAction({
         operator: { open_id: "ou_requester" },
         action: {
@@ -638,6 +645,20 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(controller.getState().stage).toBe("abandoned");
       expect(controller.isHeartbeatRunning()).toBe(false);
       expect(mock.unpinnedMessageIds).toEqual([messageId]);
+
+      const collapsedCard = confirmedAbandon.card!.data;
+      expect(collapsedCard.body.elements).toHaveLength(2);
+      const collapsedJson = JSON.stringify(collapsedCard);
+      expect(collapsedJson).toContain("<text_tag color='neutral'>Workflow</text_tag>");
+      expect(collapsedJson).toContain("~~Add CSV Export~~");
+      expect(collapsedJson).toContain("<text_tag color='neutral'>Abandoned</text_tag>");
+      expect(collapsedJson).toContain(
+        "Worktree deleted · reply in this thread anytime to start a new workflow",
+      );
+      expect(collapsedJson).not.toContain("prog_stepper");
+      expect(collapsedJson).not.toContain("prog_hr");
+      expect(collapsedJson).not.toContain("tasks_check_panel");
+      expect(collapsedJson).not.toContain('"tag":"button"');
 
       controller.dispose();
     });
@@ -1081,6 +1102,327 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         expect(card.config?.summary?.content).toBeTruthy();
         assertValidCardV2Schema(card);
       }
+    });
+  });
+
+  describe("CardKit 2.0 Strict Server-Side Sequence Monotonicity & Retry Recovery", () => {
+    function createStrictSequenceCardKitMock() {
+      let cardSeq = 0;
+      let msgSeq = 0;
+      const serverSeqByCard = new Map<string, number>();
+      const createdCards = new Map<string, CardKitV2Card>();
+      const updatedCards = new Map<string, Array<{ sequence: number; card: CardKitV2Card }>>();
+      const pinnedMessageIds: string[] = [];
+      const unpinnedMessageIds: string[] = [];
+      let collisionCount = 0;
+
+      const advanceServerOnCallbackRawCard = (cardId: string, response: { card?: { type: string; data: CardKitV2Card } }) => {
+        if (response.card?.type === "raw") {
+          const prev = serverSeqByCard.get(cardId) ?? 1;
+          serverSeqByCard.set(cardId, prev + 1);
+          createdCards.set(cardId, response.card.data);
+        }
+      };
+
+      const client = {
+        request: vi.fn(async (req: { method?: string; url?: string; data?: Record<string, unknown> }) => {
+          if (req.method === "POST" && req.url === "/open-apis/im/v1/pins") {
+            const msgId = String(req.data?.message_id ?? "");
+            if (msgId) pinnedMessageIds.push(msgId);
+            return { code: 0, data: {} };
+          }
+          const unpinMatch = req.url ? /^\/open-apis\/im\/v1\/pins\/([^/]+)$/.exec(req.url) : null;
+          if (req.method === "DELETE" && unpinMatch?.[1]) {
+            unpinnedMessageIds.push(decodeURIComponent(unpinMatch[1]));
+            return { code: 0, data: {} };
+          }
+          return { code: 0, data: {} };
+        }),
+        cardkit: {
+          v1: {
+            card: {
+              create: vi.fn(async (payload: { data: { data: string } }) => {
+                const parsed = JSON.parse(payload.data.data) as CardKitV2Card;
+                assertValidCardV2Schema(parsed);
+                const cardId = `strict_card_${++cardSeq}`;
+                serverSeqByCard.set(cardId, 1);
+                createdCards.set(cardId, parsed);
+                return { code: 0, data: { card_id: cardId } };
+              }),
+              update: vi.fn(
+                async (payload: {
+                  path: { card_id: string };
+                  data: { card: { data: string }; sequence: number; uuid: string };
+                }) => {
+                  const parsed = JSON.parse(payload.data.card.data) as CardKitV2Card;
+                  assertValidCardV2Schema(parsed);
+                  const currentSeq = serverSeqByCard.get(payload.path.card_id) ?? 1;
+                  if (payload.data.sequence <= currentSeq) {
+                    collisionCount += 1;
+                    return {
+                      code: 300309,
+                      msg: "ErrMsg: sequence number compare failed;",
+                    };
+                  }
+                  serverSeqByCard.set(payload.path.card_id, payload.data.sequence);
+                  const list = updatedCards.get(payload.path.card_id) ?? [];
+                  list.push({ sequence: payload.data.sequence, card: parsed });
+                  updatedCards.set(payload.path.card_id, list);
+                  createdCards.set(payload.path.card_id, parsed);
+                  return { code: 0, data: {} };
+                },
+              ),
+            },
+          },
+        },
+        im: {
+          message: {
+            reply: vi.fn(async () => ({
+              code: 0,
+              data: { message_id: `om_strict_${++msgSeq}`, thread_id: "omt_strict_1" },
+            })),
+            create: vi.fn(async () => ({
+              code: 0,
+              data: { message_id: `om_strict_dm_${++msgSeq}` },
+            })),
+          },
+        },
+      } as unknown as FeishuSdkClient;
+
+      return {
+        client,
+        serverSeqByCard,
+        createdCards,
+        updatedCards,
+        pinnedMessageIds,
+        unpinnedMessageIds,
+        getCollisionCount: () => collisionCount,
+        advanceServerOnCallbackRawCard,
+      };
+    }
+
+    it("classifies Feishu sequence collision errors across returned responses and thrown SDK/Axios errors without masking deleted-card 300309", () => {
+      expect(
+        isSequenceCollisionError({ code: 300309, msg: "ErrMsg: sequence number compare failed;" }),
+      ).toBe(true);
+      expect(isSequenceCollisionError({ code: 200810, msg: "invalid seq" })).toBe(true);
+      expect(
+        isSequenceCollisionError({
+          response: { data: { code: 300309, msg: "ErrMsg: sequence number compare failed;" } },
+        }),
+      ).toBe(true);
+      expect(isSequenceCollisionError(new Error("ErrMsg: sequence number compare failed;"))).toBe(
+        true,
+      );
+      expect(
+        isSequenceCollisionError({ code: 300309, msg: 'card "card_1" not found (deleted)' }),
+      ).toBe(false);
+
+      const bumped = bumpSequenceAfterCollision(3, "ErrMsg: sequence number compare failed;", 1_798_108_443_000);
+      expect(bumped).toBeGreaterThanOrEqual(53);
+      const parsedHint = bumpSequenceAfterCollision(3, "expected sequence 999999999", 1_798_108_443_000);
+      expect(parsedHint).toBe(1_000_000_000);
+    });
+
+    it("handles Workflow Card [ Abandon ] -> [ Cancel ] -> [ Abandon ] -> [ Confirm ] -> updateProgress under strict server sequence monotonicity and external sequence drift", async () => {
+      const mock = createStrictSequenceCardKitMock();
+      let abandonHookRan = false;
+      let controller!: ThreadProgressCardController;
+
+      controller = new ThreadProgressCardController({
+        client: mock.client,
+        replyToMessageId: "om_root_strict",
+        getMaintainers: () => ["ou_maint_a"],
+        onAbandonAndClose: async () => {
+          abandonHookRan = true;
+        },
+        initialState: {
+          projectId: "evoclass_viewer",
+          taskSlug: "fix-card-seq",
+          title: "Fix CardKit Sequence",
+          requesterId: "ou_requester",
+          stage: "intake",
+          targetBranch: "main",
+          checklist: [{ id: "1.1", label: "Fix sequence retry", completed: false }],
+        },
+      });
+
+      const { cardId, messageId } = await controller.ensureStarted();
+      expect(mock.pinnedMessageIds).toEqual([messageId]);
+
+      // Step 1: [ Abandon ] -> inline single-row confirmation (no redundant card.update, serverSeq increments via callback)
+      const step1 = await controller.handleCardAction({
+        operator: { open_id: "ou_requester" },
+        action: {
+          value: {
+            projectId: "evoclass_viewer",
+            taskSlug: "fix-card-seq",
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+          },
+        },
+      });
+      mock.advanceServerOnCallbackRawCard(cardId, step1);
+      expect(JSON.stringify(step1.card?.data)).toContain("Delete worktree and abandon workflow?");
+      expect(mock.updatedCards.get(cardId) ?? []).toHaveLength(0);
+
+      // Step 2: [ Cancel ] -> returns to active Grill card cleanly
+      const cancelRes = await controller.handleCardAction({
+        operator: { open_id: "ou_requester" },
+        action: {
+          value: {
+            projectId: "evoclass_viewer",
+            taskSlug: "fix-card-seq",
+            action: PROGRESS_CARD_ACTIONS.CANCEL_ABANDON,
+          },
+        },
+      });
+      mock.advanceServerOnCallbackRawCard(cardId, cancelRes);
+      expect(controller.getState().pendingAbandonConfirm).toBe(false);
+
+      // Step 3: [ Abandon ] again -> [ Confirm ]
+      const step3 = await controller.handleCardAction({
+        operator: { open_id: "ou_requester" },
+        action: {
+          value: {
+            projectId: "evoclass_viewer",
+            taskSlug: "fix-card-seq",
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+          },
+        },
+      });
+      mock.advanceServerOnCallbackRawCard(cardId, step3);
+
+      const confirmRes = await controller.handleCardAction({
+        operator: { open_id: "ou_requester" },
+        action: {
+          value: {
+            projectId: "evoclass_viewer",
+            taskSlug: "fix-card-seq",
+            action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
+          },
+        },
+      });
+      mock.advanceServerOnCallbackRawCard(cardId, confirmRes);
+      expect(abandonHookRan).toBe(true);
+      expect(confirmRes.toast?.type).toBe("info");
+      expect(mock.unpinnedMessageIds).toEqual([messageId]);
+      expect(confirmRes.card?.data.body.elements).toHaveLength(2);
+
+      // Step 4: Async background `abandonTaskInternal` calls `updateProgress` AFTER callback incremented serverSeq!
+      await controller.updateProgress({
+        stage: "abandoned",
+        currentAction: "Worktree deleted",
+      });
+      expect(mock.getCollisionCount()).toBe(0);
+      expect(mock.updatedCards.get(cardId)).toHaveLength(1);
+
+      // Step 5: Simulate unexpected external serverSeq drift (+25) -> retry helper catches 300309 and recovers cleanly!
+      mock.serverSeqByCard.set(cardId, (mock.serverSeqByCard.get(cardId) ?? 1) + 25);
+      await controller.updateProgress({
+        stage: "abandoned",
+        currentAction: "Worktree deleted",
+      });
+      expect(mock.getCollisionCount()).toBe(1);
+      expect(mock.updatedCards.get(cardId)).toHaveLength(2);
+    });
+
+    it("handles MaintainerApprovalCard [ Points ] -> [ Full ] -> tick yellow checker -> supersedeApprovalCard and multi-DM sibling lock under strict server sequence monotonicity", async () => {
+      const mock = createStrictSequenceCardKitMock();
+
+      // (a) In-thread approval card: zoom + checker + supersedeApprovalCard
+      const threadController = new ApprovalCardsController({
+        client: mock.client,
+        approvalSessionId: "strict_thread_appr",
+        projectId: "evoclass_viewer",
+        taskSlug: "fix-card-seq",
+        phase: "plan",
+        revisionRound: 1,
+        riskTier: "yellow",
+        flaggedDecisions: [{ id: "dec_1", label: "Confirm CardKit retry policy" }],
+        getMaintainers: () => [{ openId: "ou_maint_a", name: "Alice" }],
+      });
+
+      const threadCard = await threadController.postToThread("om_root_strict");
+      const ptsRes = await threadController.handleCardAction({
+        operator: { open_id: "ou_member_1" },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.SET_ZOOM, zoomLevel: "points" } },
+      });
+      mock.advanceServerOnCallbackRawCard(threadCard.cardId, ptsRes);
+
+      const fullRes = await threadController.handleCardAction({
+        operator: { open_id: "ou_member_1" },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.SET_ZOOM, zoomLevel: "full" } },
+      });
+      mock.advanceServerOnCallbackRawCard(threadCard.cardId, fullRes);
+
+      const tickRes = await threadController.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          checked: true,
+          value: { action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER, decisionId: "dec_1" },
+        },
+      });
+      mock.advanceServerOnCallbackRawCard(threadCard.cardId, tickRes);
+
+      // Supersede after zoom + checker callbacks succeeds cleanly with zero collision errors!
+      const superseded = await threadController.supersedeApprovalCard(2);
+      expect(superseded).not.toBeNull();
+      expect(JSON.stringify(superseded)).toContain("Superseded by Round 2");
+      expect(mock.getCollisionCount()).toBe(0);
+
+      // (b) Multi-maintainer DM cards: zoom + tick checker + forced serverSeq jump + [ Approve ] locking both cards!
+      const dmController = new ApprovalCardsController({
+        client: mock.client,
+        approvalSessionId: "strict_dm_appr",
+        projectId: "evoclass_viewer",
+        taskSlug: "fix-card-seq",
+        gate: "gate_2",
+        revisionRound: 1,
+        riskTier: "yellow",
+        flaggedDecisions: [{ id: "dec_2", label: "Confirm verification report" }],
+        getMaintainers: () => [
+          { openId: "ou_maint_a", name: "Alice" },
+          { openId: "ou_maint_b", name: "Bob" },
+        ],
+      });
+
+      const dispatched = await dmController.dispatchToMaintainers();
+      const cardA = dispatched[0]!.cardId;
+      const cardB = dispatched[1]!.cardId;
+
+      const dmZoom = await dmController.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.SET_ZOOM, zoomLevel: "full" } },
+      });
+      mock.advanceServerOnCallbackRawCard(cardA, dmZoom);
+
+      const dmTick = await dmController.handleCardAction({
+        operator: { open_id: "ou_maint_a" },
+        action: {
+          checked: true,
+          value: { action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER, decisionId: "dec_2" },
+        },
+      });
+      mock.advanceServerOnCallbackRawCard(cardA, dmTick);
+
+      // Force an external server sequence jump on cardB to prove retry recovery works across sibling lock too!
+      mock.serverSeqByCard.set(cardB, (mock.serverSeqByCard.get(cardB) ?? 1) + 12);
+
+      const dmApprove = await dmController.handleCardAction({
+        operator: { open_id: "ou_maint_a", name: "Alice" },
+        action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+      });
+      mock.advanceServerOnCallbackRawCard(cardA, dmApprove);
+
+      expect(dmApprove.toast?.type).toBe("success");
+      expect(dmController.isLocked()).toBe(true);
+      expect(JSON.stringify(mock.updatedCards.get(cardA)?.at(-1)?.card)).toContain(
+        "Handled by Alice: Approved",
+      );
+      expect(JSON.stringify(mock.updatedCards.get(cardB)?.at(-1)?.card)).toContain(
+        "Handled by Alice: Approved",
+      );
+      expect(mock.getCollisionCount()).toBe(1);
     });
   });
 });

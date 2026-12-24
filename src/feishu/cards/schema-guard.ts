@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import type {
   CardKitV2Behavior,
   CardKitV2Card,
@@ -8,6 +9,7 @@ import type {
   CardKitV2StandardIcon,
   CardKitV2TagColor,
   CardKitV2TextTag,
+  FeishuSdkClient,
 } from "../types.js";
 
 export class CardSchemaViolationError extends Error {
@@ -376,4 +378,154 @@ export function buildStyledCollapsiblePanel(params: {
     },
     elements: params.elements,
   };
+}
+
+export interface FeishuCardErrorInfo {
+  readonly code?: number;
+  readonly msg: string;
+}
+
+const CARDKIT_SEQUENCE_COLLISION_EPOCH_MS = 1_770_000_000_000;
+const CARDKIT_MAX_INT32_SEQUENCE = 2_147_483_647;
+
+/**
+ * Normalizes either a returned Feishu OpenAPI response (`{ code, msg }`) or a
+ * thrown SDK/Axios error into `{ code?, msg }` for consistent error classification.
+ */
+export function extractFeishuCardErrorInfo(errorOrRes: unknown): FeishuCardErrorInfo {
+  if (errorOrRes && typeof errorOrRes === "object") {
+    const obj = errorOrRes as {
+      code?: unknown;
+      msg?: unknown;
+      message?: unknown;
+      response?: { status?: unknown; data?: { code?: unknown; msg?: unknown } };
+    };
+    const code =
+      typeof obj.code === "number"
+        ? obj.code
+        : typeof obj.response?.data?.code === "number"
+          ? obj.response.data.code
+          : typeof obj.response?.status === "number"
+            ? obj.response.status
+            : undefined;
+    const msg =
+      typeof obj.msg === "string" && obj.msg.trim().length > 0
+        ? obj.msg
+        : typeof obj.response?.data?.msg === "string" && obj.response.data.msg.trim().length > 0
+          ? obj.response.data.msg
+          : typeof obj.message === "string"
+            ? obj.message
+            : "";
+    return { ...(code !== undefined ? { code } : {}), msg };
+  }
+  return { msg: String(errorOrRes ?? "") };
+}
+
+/**
+ * Detects Feishu CardKit 2.0 `sequence` comparison / ordering collisions from
+ * either returned `{ code, msg }` payloads or thrown SDK/Axios errors.
+ */
+export function isSequenceCollisionError(errorOrInfo: unknown): boolean {
+  const info = extractFeishuCardErrorInfo(errorOrInfo);
+  if (info.code === 300301 || info.code === 300317 || info.code === 200810) {
+    return true;
+  }
+  if (/\bsequence\b/i.test(info.msg)) {
+    return true;
+  }
+  if (info.code === 300309) {
+    // Some legacy/mock deleted-card fixtures reuse code 300309 with "not found"/"deleted"/"expired".
+    return !/not[\s_-]*found|deleted|recalled|withdrawn|expired/i.test(info.msg);
+  }
+  return false;
+}
+
+/**
+ * Computes a safely bumped CardKit 2.0 int32 `sequence` after a sequence-collision
+ * rejection, parsing any server-reported expected sequence if present and advancing
+ * ahead of both `failedSeq + 50` and a wall-clock-derived sequence floor.
+ */
+export function bumpSequenceAfterCollision(
+  failedSeq: number,
+  errorMsg: string,
+  nowMs?: number,
+): number {
+  const match = /(?:previous|current|expected|last|server)[^0-9]*(\d+)/i.exec(errorMsg);
+  const parsed = match ? Number.parseInt(match[1]!, 10) : 0;
+  const wallSeq = Math.floor(
+    ((nowMs ?? Date.now()) - CARDKIT_SEQUENCE_COLLISION_EPOCH_MS) / 100,
+  );
+  const candidate = Math.max(
+    Number.isFinite(parsed) && parsed > 0 ? parsed + 1 : 0,
+    failedSeq + 50,
+    wallSeq,
+  );
+  return Math.min(CARDKIT_MAX_INT32_SEQUENCE, Math.max(failedSeq + 1, candidate));
+}
+
+export interface UpdateCardKitWithSequenceRetryParams {
+  readonly client: FeishuSdkClient;
+  readonly cardId: string;
+  readonly card: CardKitV2Card;
+  readonly getSequence: () => number;
+  readonly setSequence: (nextSeq: number) => void;
+  readonly uuidPrefix: string;
+  readonly maxAttempts?: number;
+  readonly now?: () => number;
+  readonly errorContext?: string;
+}
+
+/**
+ * Updates a Feishu CardKit 2.0 entity in-place with automatic retry (up to 3 attempts
+ * by default) when Feishu rejects `sequence` due to server-side sequence advancement
+ * (e.g., from `card.action.trigger` callback `{ card: { type: "raw" } }` responses).
+ */
+export async function updateCardKitWithSequenceRetry(
+  params: UpdateCardKitWithSequenceRetryParams,
+): Promise<{ sequence: number }> {
+  const maxAttempts = Math.max(1, params.maxAttempts ?? 3);
+  let seq = Math.min(
+    CARDKIT_MAX_INT32_SEQUENCE,
+    Math.max(1, Math.floor(params.getSequence())) + 1,
+  );
+  params.setSequence(seq);
+
+  let lastInfo: FeishuCardErrorInfo = { msg: "unknown error" };
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const uuid = `${params.uuidPrefix}_${seq}_${randomUUID().replace(/-/g, "").slice(0, 12)}`.slice(
+      0,
+      50,
+    );
+    try {
+      const res = await params.client.cardkit.v1.card.update({
+        path: { card_id: params.cardId },
+        data: {
+          card: {
+            type: "card_json",
+            data: JSON.stringify(params.card),
+          },
+          sequence: seq,
+          uuid,
+        },
+      });
+      if (res.code === undefined || res.code === 0) {
+        return { sequence: seq };
+      }
+      lastInfo = extractFeishuCardErrorInfo(res);
+    } catch (error) {
+      lastInfo = extractFeishuCardErrorInfo(error);
+    }
+
+    if (attempt < maxAttempts && isSequenceCollisionError(lastInfo)) {
+      seq = bumpSequenceAfterCollision(seq, lastInfo.msg, params.now?.());
+      params.setSequence(seq);
+      continue;
+    }
+
+    const prefix = params.errorContext ?? `Failed to update card "${params.cardId}"`;
+    throw new Error(`${prefix}: ${lastInfo.msg || String(lastInfo.code ?? "unknown error")}`);
+  }
+
+  const prefix = params.errorContext ?? `Failed to update card "${params.cardId}"`;
+  throw new Error(`${prefix}: ${lastInfo.msg || String(lastInfo.code ?? "unknown error")}`);
 }

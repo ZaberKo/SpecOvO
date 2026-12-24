@@ -18,6 +18,7 @@ import {
   escapeCardMarkdownText,
   formatMarkdownTextTag,
   sanitizeCardUrl,
+  updateCardKitWithSequenceRetry,
 } from "./schema-guard.js";
 
 export const PROGRESS_CARD_ACTIONS = {
@@ -325,6 +326,73 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       ? escapeCardMarkdownText(state.title.trim())
       : "";
   const displayTitle = safeTitle || safeSlug;
+
+  // Compact collapsed tombstone for abandoned workflows: hide dead pipeline steps, hr, checklist, and buttons.
+  if (state.stage === "abandoned") {
+    const abandonedTitle = safeTitle
+      ? `${formatMarkdownTextTag("Workflow", "neutral")} ~~${displayTitle}~~ \`${safeSlug}\``
+      : `${formatMarkdownTextTag("Workflow", "neutral")} ~~${displayTitle}~~`;
+    const abandonedCard: CardKitV2Card = {
+      schema: "2.0",
+      config: {
+        width_mode: "fill",
+        update_multi: true,
+        summary: {
+          content: `Workflow · ${meta.pillLabel}: ${state.taskSlug}`,
+        },
+      },
+      body: {
+        vertical_spacing: "small",
+        elements: [
+          {
+            tag: "column_set",
+            element_id: "prog_topbar",
+            flex_mode: "none",
+            horizontal_spacing: "small",
+            columns: [
+              {
+                tag: "column",
+                width: "weighted",
+                weight: 1,
+                vertical_align: "top",
+                elements: [
+                  {
+                    tag: "markdown",
+                    element_id: "prog_title",
+                    content: abandonedTitle,
+                  },
+                ],
+              },
+              {
+                tag: "column",
+                width: "auto",
+                vertical_align: "top",
+                horizontal_align: "right",
+                elements: [
+                  {
+                    tag: "markdown",
+                    element_id: "prog_stage_tag",
+                    text_align: "right",
+                    content: formatMarkdownTextTag("Abandoned", "neutral"),
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            tag: "markdown",
+            element_id: "prog_abnd_note",
+            text_size: "notation",
+            content:
+              "<font color='grey'>Worktree deleted · reply in this thread anytime to start a new workflow</font>",
+          },
+        ],
+      },
+    };
+    assertValidCardV2Schema(abandonedCard);
+    return abandonedCard;
+  }
+
   const slugSuffix = safeTitle ? `\n\`${safeSlug}\`` : "";
   const topBarTitle = `${formatMarkdownTextTag("Workflow", "indigo")} **${displayTitle}**${slugSuffix}`;
 
@@ -559,76 +627,74 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       projectId: state.projectId,
       taskSlug: state.taskSlug,
     };
-    elements.push(
-      buildLinearContainer({
-        elementId: "prog_abandon_box",
-        borderColor: "red",
-        cornerRadius: "8px",
-        padding: "8px 12px",
-        elements: [
-          {
-            tag: "markdown",
-            element_id: "prog_abandon_msg",
-            text_size: "notation",
-            content: `Abandon workflow \`${safeSlug}\` and permanently delete its worktree?`,
-          },
-          {
-            tag: "column_set",
-            element_id: "prog_abandon_act",
-            flex_mode: "none",
-            horizontal_spacing: "small",
-            columns: [
-              {
-                tag: "column",
-                width: "auto",
-                vertical_align: "center",
-                elements: [
-                  {
-                    tag: "button",
-                    element_id: "btn_cfrm_abandon",
-                    type: "danger",
-                    size: "tiny",
-                    text: { tag: "plain_text", content: "Confirm Abandon" },
-                    behaviors: [
-                      {
-                        type: "callback",
-                        value: {
-                          ...basePayload,
-                          action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
-                        },
-                      },
-                    ],
+    elements.push({
+      tag: "column_set",
+      element_id: "prog_abandon_row",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          vertical_align: "center",
+          elements: [
+            {
+              tag: "markdown",
+              element_id: "prog_abandon_msg",
+              text_size: "notation",
+              content: "<font color='red'>Delete worktree and abandon workflow?</font>",
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_cfrm_abandon",
+              type: "danger",
+              size: "tiny",
+              text: { tag: "plain_text", content: "Confirm" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    ...basePayload,
+                    action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
                   },
-                ],
-              },
-              {
-                tag: "column",
-                width: "auto",
-                vertical_align: "center",
-                elements: [
-                  {
-                    tag: "button",
-                    element_id: "btn_cncl_abandon",
-                    type: "default",
-                    size: "tiny",
-                    text: { tag: "plain_text", content: "Cancel" },
-                    behaviors: [
-                      {
-                        type: "callback",
-                        value: {
-                          ...basePayload,
-                          action: PROGRESS_CARD_ACTIONS.CANCEL_ABANDON,
-                        },
-                      },
-                    ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_cncl_abandon",
+              type: "default",
+              size: "tiny",
+              text: { tag: "plain_text", content: "Cancel" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    ...basePayload,
+                    action: PROGRESS_CARD_ACTIONS.CANCEL_ABANDON,
                   },
-                ],
-              },
-            ],
-          },
-        ],
-      }),
-    );
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
   } else {
     // Stage-specific bordered `tiny` action buttons (clean `Merged` archive exposes ZERO buttons and ZERO Revert button).
     const buttons = buildStageButtons(state, reviewUrl);
@@ -900,10 +966,13 @@ export class ThreadProgressCardController {
     };
 
     this.syncHeartbeatForStage(this.state.stage);
-    const card = await this.pushCardInPlace();
-
-    if (TERMINAL_PROGRESS_STAGES.has(this.state.stage)) {
-      await this.tryUnpinMessage();
+    let card: CardKitV2Card;
+    try {
+      card = await this.pushCardInPlace();
+    } finally {
+      if (TERMINAL_PROGRESS_STAGES.has(this.state.stage)) {
+        await this.tryUnpinMessage();
+      }
     }
 
     if (this.state.stage !== previousStage) {
@@ -1048,7 +1117,19 @@ export class ThreadProgressCardController {
           },
         };
       }
-      if (TERMINAL_PROGRESS_STAGES.has(this.state.stage) || this.state.stage === "merging") {
+      if (TERMINAL_PROGRESS_STAGES.has(this.state.stage)) {
+        this.state = { ...this.state, pendingAbandonConfirm: false };
+        await this.tryUnpinMessage();
+        this.sequence += 2;
+        return {
+          toast: {
+            type: "info",
+            content: `Workflow "${this.state.taskSlug}" is already ${this.state.stage}.`,
+          },
+          card: { type: "raw", data: buildThreadProgressCard(this.state) },
+        };
+      }
+      if (this.state.stage === "merging") {
         return {
           toast: {
             type: "info",
@@ -1061,7 +1142,8 @@ export class ThreadProgressCardController {
         ...this.state,
         pendingAbandonConfirm: true,
       };
-      const updated = await this.pushCardInPlace();
+      const updated = buildThreadProgressCard(this.state);
+      this.sequence += 2;
       return {
         toast: {
           type: "warning",
@@ -1086,7 +1168,8 @@ export class ThreadProgressCardController {
         ...this.state,
         pendingAbandonConfirm: false,
       };
-      const updated = await this.pushCardInPlace();
+      const updated = buildThreadProgressCard(this.state);
+      this.sequence += 2;
       return {
         toast: {
           type: "info",
@@ -1106,7 +1189,19 @@ export class ThreadProgressCardController {
           },
         };
       }
-      if (TERMINAL_PROGRESS_STAGES.has(this.state.stage) || this.state.stage === "merging") {
+      if (TERMINAL_PROGRESS_STAGES.has(this.state.stage)) {
+        this.state = { ...this.state, pendingAbandonConfirm: false };
+        await this.tryUnpinMessage();
+        this.sequence += 2;
+        return {
+          toast: {
+            type: "info",
+            content: `Workflow "${this.state.taskSlug}" is already ${this.state.stage}.`,
+          },
+          card: { type: "raw", data: buildThreadProgressCard(this.state) },
+        };
+      }
+      if (this.state.stage === "merging") {
         return {
           toast: {
             type: "info",
@@ -1127,20 +1222,32 @@ export class ThreadProgressCardController {
         ...this.state,
         stage: "abandoned",
         pendingAbandonConfirm: false,
-        currentAction: "Workflow closed and worktree deleted",
+        currentAction: "Worktree deleted",
       };
-      const updated = await this.pushCardInPlace();
       await this.tryUnpinMessage();
+      this.sequence += 2;
       return {
         toast: {
           type: "info",
           content: "Workflow abandoned and closed.",
         },
-        card: { type: "raw", data: updated },
+        card: { type: "raw", data: buildThreadProgressCard(this.state) },
       };
     }
 
     if (actionKind === PROGRESS_CARD_ACTIONS.RETRY) {
+      if (TERMINAL_PROGRESS_STAGES.has(this.state.stage)) {
+        this.state = { ...this.state, pendingAbandonConfirm: false };
+        await this.tryUnpinMessage();
+        this.sequence += 2;
+        return {
+          toast: {
+            type: "info",
+            content: `Workflow "${this.state.taskSlug}" is already ${this.state.stage}.`,
+          },
+          card: { type: "raw", data: buildThreadProgressCard(this.state) },
+        };
+      }
       if (this.state.stage !== "blocked") {
         return {
           toast: {
@@ -1172,7 +1279,8 @@ export class ThreadProgressCardController {
           taskSlug: this.state.taskSlug,
         });
       }
-      const updated = await this.pushCardInPlace();
+      const updated = buildThreadProgressCard(this.state);
+      this.sequence += 2;
       return {
         toast: {
           type: "success",
@@ -1260,7 +1368,7 @@ export class ThreadProgressCardController {
     }
   }
 
-  private async tryUnpinMessage(): Promise<void> {
+  public async tryUnpinMessage(): Promise<void> {
     const cleanId = this.messageId?.trim();
     if (!cleanId || this.unpinnedMessageId === cleanId) {
       return;
@@ -1288,21 +1396,18 @@ export class ThreadProgressCardController {
     if (!this.cardId) {
       return card;
     }
-    this.sequence += 1;
-    const res = await this.client.cardkit.v1.card.update({
-      path: { card_id: this.cardId },
-      data: {
-        card: {
-          type: "card_json",
-          data: JSON.stringify(card),
-        },
-        sequence: this.sequence,
-        uuid: `prog_${this.cardId}_${this.sequence}`,
+    await updateCardKitWithSequenceRetry({
+      client: this.client,
+      cardId: this.cardId,
+      card,
+      getSequence: () => this.sequence,
+      setSequence: (nextSeq) => {
+        this.sequence = nextSeq;
       },
+      uuidPrefix: "prog",
+      now: this.now,
+      errorContext: "Failed to update progress card in-place",
     });
-    if (res.code !== undefined && res.code !== 0) {
-      throw new Error(`Failed to update progress card in-place: ${res.msg ?? String(res.code)}`);
-    }
     return card;
   }
 

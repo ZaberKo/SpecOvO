@@ -749,10 +749,13 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
       expect(step1Abandon.toast?.type).toBe('warning');
-      expect(JSON.stringify(step1Abandon.card?.data)).toContain('Confirm Abandon');
+      const step1Json = JSON.stringify(step1Abandon.card?.data);
+      expect(step1Json).toContain('prog_abandon_row');
+      expect(step1Json).toContain('Delete worktree and abandon workflow?');
+      expect(step1Json).toContain('"content":"Confirm"');
       await expect(fs.access(worktreePath)).resolves.toBeUndefined();
 
-      // Step 2: Confirm Abandon tears down worktree, marks abandoned, and Unpins Workflow Card!
+      // Step 2: Confirm Abandon tears down worktree, marks abandoned, collapses card, and Unpins Workflow Card!
       const okAbandon = await runtime.handleCardAction({
         operator: { open_id: 'ou_member_1' },
         action: {
@@ -764,6 +767,10 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
       expect(okAbandon.toast?.type).toBe('info');
+      expect(okAbandon.card?.data.body.elements).toHaveLength(2);
+      expect(JSON.stringify(okAbandon.card?.data)).toContain(
+        "<text_tag color='neutral'>Abandoned</text_tag>",
+      );
       await runtime.gate.whenIdle();
 
       const abandonedState = sb.store.readWorkflowState('guard-proj', 'red-blocker');
@@ -1176,7 +1183,10 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
       expect(abandonStep1.toast?.type).toBe('warning');
-      expect(JSON.stringify(abandonStep1.card?.data)).toContain('Confirm Abandon');
+      expect(JSON.stringify(abandonStep1.card?.data)).toContain(
+        'Delete worktree and abandon workflow?',
+      );
+      expect(JSON.stringify(abandonStep1.card?.data)).toContain('"content":"Confirm"');
 
       const abandonAfterRestart = await runtime2.handleCardAction({
         operator: { open_id: 'ou_member_1', name: 'Alice Member' },
@@ -1359,6 +1369,212 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(broadcastJson).toContain('[Review Doc]');
     } finally {
       await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('survives strict Feishu CardKit 2.0 server sequence enforcement across multi-step Abandon -> Cancel -> Abandon -> Confirm, isolates progress-card update faults, and self-heals stale terminal cards', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'seq-heal-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    // Enforce strict Feishu server-side `sequence` monotonicity on `sb.feishu.client.cardkit.v1.card.update`!
+    const serverSeqByCard = new Map<string, number>();
+    const origCreate = sb.feishu.client.cardkit.v1.card.create;
+    const origUpdate = sb.feishu.client.cardkit.v1.card.update;
+    sb.feishu.client.cardkit.v1.card.create = async (payload) => {
+      const res = await origCreate(payload);
+      if (res.data?.card_id) {
+        serverSeqByCard.set(res.data.card_id, 1);
+      }
+      return res;
+    };
+    let forceCardUpdateError = false;
+    sb.feishu.client.cardkit.v1.card.update = async (payload) => {
+      if (forceCardUpdateError) {
+        return { code: 99999, msg: 'Transient CardKit 503 error' };
+      }
+      const cardId = payload?.path.card_id ?? '';
+      const seq = payload?.data.sequence ?? 0;
+      const currentSeq = serverSeqByCard.get(cardId) ?? 1;
+      if (seq <= currentSeq) {
+        return {
+          code: 300309,
+          msg: 'ErrMsg: sequence number compare failed;',
+        };
+      }
+      serverSeqByCard.set(cardId, seq);
+      return origUpdate(payload);
+    };
+
+    const advanceOnCallback = (cardId: string | undefined, res: { card?: { type: string } }) => {
+      if (cardId && res.card?.type === 'raw') {
+        serverSeqByCard.set(cardId, (serverSeqByCard.get(cardId) ?? 1) + 1);
+      }
+    };
+
+    let boardRefreshCount = 0;
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+    runtime.gate.attachDashboard({
+      ensureProjectDashboard: async () => undefined,
+      refreshProjectDashboard: async () => {
+        boardRefreshCount += 1;
+      },
+    });
+
+    try {
+      // 1. Start workflow and exercise full [ Abandon ] -> [ Cancel ] -> [ Abandon ] -> [ Confirm ] under strict serverSeq
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'seq-heal-proj',
+        slug: 'abandon-seq-fix',
+        threadId: 'omt_seq_1',
+        rootMessageId: 'om_seq_root',
+        requesterId: 'ou_member_1',
+        requesterName: 'Alice Dev',
+        title: 'Abandon Sequence Fix',
+      });
+      const initialTask = sb.store.readWorkflowState('seq-heal-proj', 'abandon-seq-fix');
+      const cardId = initialTask.progressCardId;
+      const msgId = initialTask.progressMessageId;
+      expect(cardId).toBeTruthy();
+      expect(msgId).toBeTruthy();
+
+      const boardRefreshesBefore = boardRefreshCount;
+
+      const s1 = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        context: { open_message_id: msgId },
+        action: {
+          value: {
+            projectId: 'seq-heal-proj',
+            taskSlug: 'abandon-seq-fix',
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+          },
+        },
+      });
+      advanceOnCallback(cardId, s1);
+      expect(JSON.stringify(s1.card?.data)).toContain('Delete worktree and abandon workflow?');
+
+      const s2 = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        context: { open_message_id: msgId },
+        action: {
+          value: {
+            projectId: 'seq-heal-proj',
+            taskSlug: 'abandon-seq-fix',
+            action: PROGRESS_CARD_ACTIONS.CANCEL_ABANDON,
+          },
+        },
+      });
+      advanceOnCallback(cardId, s2);
+      expect(JSON.stringify(s2.card?.data)).not.toContain('prog_abandon_row');
+
+      const s3 = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        context: { open_message_id: msgId },
+        action: {
+          value: {
+            projectId: 'seq-heal-proj',
+            taskSlug: 'abandon-seq-fix',
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+          },
+        },
+      });
+      advanceOnCallback(cardId, s3);
+
+      const s4 = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        context: { open_message_id: msgId },
+        action: {
+          value: {
+            projectId: 'seq-heal-proj',
+            taskSlug: 'abandon-seq-fix',
+            action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
+          },
+        },
+      });
+      advanceOnCallback(cardId, s4);
+      await runtime.gate.whenIdle();
+
+      expect(s4.toast?.type).toBe('info');
+      expect(s4.card?.data.body.elements).toHaveLength(2);
+      expect(JSON.stringify(s4.card?.data)).toContain('~~Abandon Sequence Fix~~');
+      expect(JSON.stringify(s4.card?.data)).toContain(
+        'Worktree deleted · reply in this thread anytime to start a new workflow',
+      );
+      expect(sb.store.readWorkflowState('seq-heal-proj', 'abandon-seq-fix').stage).toBe('abandoned');
+      expect(sb.feishu.unpinnedMessageIds).toContain(msgId);
+      expect(boardRefreshCount).toBeGreaterThan(boardRefreshesBefore);
+      expect(runtime.gate.getRecentFailures()).toHaveLength(0);
+
+      // 2. Fault isolation: even if cardkit.v1.card.update fails with a hard error during abandonTask,
+      //    worktree teardown, unpin, and Project Board refresh STILL complete!
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'seq-heal-proj',
+        slug: 'fault-isolated-abandon',
+        threadId: 'omt_seq_2',
+        rootMessageId: 'om_seq_root_2',
+        requesterId: 'ou_member_1',
+        requesterName: 'Alice Dev',
+      });
+      const faultTask = sb.store.readWorkflowState('seq-heal-proj', 'fault-isolated-abandon');
+      const refreshesBeforeFault = boardRefreshCount;
+      forceCardUpdateError = true;
+      await runtime.gate.abandonTask('seq-heal-proj', 'fault-isolated-abandon', 'ou_member_1');
+      forceCardUpdateError = false;
+
+      expect(sb.store.readWorkflowState('seq-heal-proj', 'fault-isolated-abandon').stage).toBe(
+        'abandoned',
+      );
+      expect(sb.feishu.unpinnedMessageIds).toContain(faultTask.progressMessageId);
+      expect(boardRefreshCount).toBeGreaterThan(refreshesBeforeFault);
+    } finally {
+      await runtime.dispose();
+    }
+
+    // 3. Self-healing stale card on a fresh runtime (no in-memory progressCards controller):
+    //    Clicking [ Confirm ] on an already-abandoned workflow returns the collapsed 2-line tombstone & unpins!
+    const runtimeFresh = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+    try {
+      const staleClick = await runtimeFresh.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        context: { open_message_id: 'om_stale_card_msg' },
+        action: {
+          value: {
+            projectId: 'seq-heal-proj',
+            taskSlug: 'abandon-seq-fix',
+            action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
+          },
+        },
+      });
+      expect(staleClick.toast).toEqual({
+        type: 'info',
+        content: 'Workflow "abandon-seq-fix" is already abandoned.',
+      });
+      expect(staleClick.card?.type).toBe('raw');
+      expect(staleClick.card?.data.body.elements).toHaveLength(2);
+      expect(JSON.stringify(staleClick.card?.data)).toContain(
+        "<text_tag color='neutral'>Abandoned</text_tag>",
+      );
+      expect(JSON.stringify(staleClick.card?.data)).toContain('~~Abandon Sequence Fix~~');
+      expect(sb.feishu.unpinnedMessageIds).toContain('om_stale_card_msg');
+    } finally {
+      await runtimeFresh.dispose();
     }
   }, 25_000);
 });

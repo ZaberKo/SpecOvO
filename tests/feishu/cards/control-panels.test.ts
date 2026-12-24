@@ -2381,4 +2381,65 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(topNoticeAttempts).toBe(3);
     expect(retryMock.topNoticeCalls).toHaveLength(2);
   });
+
+  it("handles strict Feishu CardKit 2.0 server sequence increments from callback raw card returns and 300309 sequence collisions on ProjectDashboardController", async () => {
+    const { store } = makeSeededStore("dashboard-strict-seq");
+    const mock = createPanelMockClient();
+    const origUpdate = mock.client.cardkit.v1.card.update;
+    mock.client.cardkit.v1.card.update = async (payload) => {
+      const cardId = payload?.path.card_id ?? "";
+      const prevSeq = mock.lastSequenceByCard.get(cardId) ?? 1;
+      if ((payload?.data.sequence ?? 0) <= prevSeq) {
+        return {
+          code: 300309,
+          msg: "ErrMsg: sequence number compare failed;",
+        };
+      }
+      return origUpdate(payload);
+    };
+
+    const advanceOnCallback = (cardId: string, res: { card?: { type: string } }) => {
+      if (res.card?.type === "raw") {
+        mock.lastSequenceByCard.set(cardId, (mock.lastSequenceByCard.get(cardId) ?? 1) + 1);
+      }
+    };
+
+    store.writeWorkflowState(makeTask({ slug: "seq-wf", stage: "intake" }));
+    const dashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+    });
+
+    const ensured = await dashboard.ensureProjectDashboard("demo-app");
+
+    // Simulate user clicking tabs & Refresh on the pinned card, each advancing serverSeq by +1!
+    for (const tab of ["approval", "history", "active"] as const) {
+      const tabRes = await dashboard.handleCardAction({
+        operator: { open_id: "ou_member_1" },
+        context: { open_chat_id: "oc_demo_chat", open_message_id: ensured.messageId },
+        action: {
+          value: {
+            projectId: "demo-app",
+            action: DASHBOARD_CARD_ACTIONS.SET_TAB,
+            tab,
+            page: 1,
+          },
+        },
+      });
+      advanceOnCallback(ensured.cardId, tabRes);
+    }
+
+    // Force an additional server-side sequence jump returning 300309 (`sequence number compare failed`)
+    mock.lastSequenceByCard.set(
+      ensured.cardId,
+      (mock.lastSequenceByCard.get(ensured.cardId) ?? 1) + 15,
+    );
+
+    // Refresh updates in-place cleanly without recreating the pinned card!
+    await dashboard.refreshProjectDashboard("demo-app");
+    expect(mock.sentMessages).toHaveLength(1);
+    expect(store.readProjectConfig("demo-app").dashboardCardId).toBe(ensured.cardId);
+    expect(mock.updatedCards.get(ensured.cardId)?.length).toBe(1);
+  });
 });

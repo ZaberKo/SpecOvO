@@ -65,12 +65,18 @@ export {
   buildStandardIcon,
   buildStyledCollapsiblePanel,
   buildTextTag,
+  bumpSequenceAfterCollision,
   CardSchemaViolationError,
   countCardKitTagNodes,
   escapeCardMarkdownText,
+  extractFeishuCardErrorInfo,
   formatMarkdownTextTag,
+  isSequenceCollisionError,
   MAX_CARDKIT_V2_TAG_NODES,
   sanitizeCardUrl,
+  updateCardKitWithSequenceRetry,
+  type FeishuCardErrorInfo,
+  type UpdateCardKitWithSequenceRetryParams,
 } from "./schema-guard.js";
 export {
   buildStreamingReplyCard,
