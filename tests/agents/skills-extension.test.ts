@@ -128,16 +128,22 @@ Body`;
         false,
       );
       expect(workflowNames).not.toContain('lark-apps');
-      // Exact 15 Orchestrator skills and 12 Subagent skills when both binaries are present
+      // Exact 15 Orchestrator skills, 10 tool-only Subagent skills, and 6 Development skills
       expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(15);
-      expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(12);
+      expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(10);
+      expect(SUBAGENT_VISIBLE_SKILL_NAMES).not.toContain('spec-apply');
+      expect(SUBAGENT_VISIBLE_SKILL_NAMES).not.toContain('spec-verify');
     }
 
-    // All 7 external development skills discovered cleanly with zero spec-* skills
+    // All 6 self-contained external development skills (including `spec-apply` & `spec-verify`) discovered cleanly
     const devSkills = loadSkillsFromDir(store.paths.developmentSkillsDir);
+    expect(devSkills).toHaveLength(6);
     expect(devSkills.map((s) => s.name)).toEqual(
       [...DEVELOPMENT_SKILL_NAMES].sort((a, b) => a.localeCompare(b)),
     );
+    expect(devSkills.map((s) => s.name)).toContain('spec-apply');
+    expect(devSkills.map((s) => s.name)).toContain('spec-verify');
+    expect(devSkills.map((s) => s.name)).not.toContain('live-verify');
   });
 
   it('formats standard agentskills.io <available_skills> XML, escapes XML entities, and omits disable-model-invocation skills', () => {
@@ -171,10 +177,10 @@ Body`;
     const bashXml = formatSkillsForPrompt(
       [
         {
-          name: 'live-verify',
+          name: 'spec-verify',
           description: 'Run verification.',
-          filePath: '/tmp/live-verify/SKILL.md',
-          baseDir: '/tmp/live-verify',
+          filePath: '/tmp/spec-verify/SKILL.md',
+          baseDir: '/tmp/spec-verify',
           disableModelInvocation: false,
         },
       ],

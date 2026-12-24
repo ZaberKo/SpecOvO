@@ -33,7 +33,7 @@ import {
 } from '../../src/storage/index.js';
 
 describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, development) & Official herdr/lark-cli Skill Extraction', () => {
-  it('loads all 13 bundled skills (7 workflow + 1 subagent coding-harnesses with 4 references + 5 development) without legacy skills/cli/', async () => {
+  it('loads all 14 bundled skills (7 workflow + 1 subagent coding-harnesses with 4 references + 6 development) and enforces 15 / 10 / 6 visibility without legacy skills/cli/', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-skills-'));
     const homeDir = path.join(tmpRoot, 'specovo-home');
     const store = new SpecovoStore({ homeDir });
@@ -51,24 +51,34 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
     expect(SUBAGENT_SKILL_NAMES).toEqual(['coding-harnesses']);
     expect(CODING_HARNESS_REFERENCE_NAMES).toEqual(['claude', 'codex', 'agy', 'pi']);
     expect(DEVELOPMENT_SKILL_NAMES).toEqual([
-      'live-verify',
+      'spec-apply',
+      'spec-verify',
       'blast-radius',
       'benchmark-checklist',
       'tdd',
       'fix-root-causes-and-clean',
     ]);
     expect(CURATED_SKILL_NAMES).toEqual(DEVELOPMENT_SKILL_NAMES);
-    expect(ALL_PLATFORM_SKILLS).toHaveLength(13);
+    expect(ALL_PLATFORM_SKILLS).toHaveLength(14);
     expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(15);
-    expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(12);
+    expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(10);
+    expect(SUBAGENT_VISIBLE_SKILL_NAMES).toEqual([
+      'coding-harnesses',
+      'herdr',
+      ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
+    ]);
+    expect(DEVELOPMENT_SKILL_NAMES).toHaveLength(6);
 
     // Legacy `SPECOVO_HOME/skills/cli/` MUST NOT exist!
     await expect(fs.access(path.join(store.paths.skillsDir, 'cli'))).rejects.toThrow();
 
-    // Zero `spec-*` workflow skills exist in `skills/development/`
-    for (const devName of DEVELOPMENT_SKILL_NAMES) {
-      expect(devName.startsWith('spec-')).toBe(false);
-    }
+    // `skills/development/` includes self-contained `spec-apply` and `spec-verify` (never `spec-grill`/`spec-plan`/`spec-sync`/`spec-bootstrap`)
+    expect(DEVELOPMENT_SKILL_NAMES).toContain('spec-apply');
+    expect(DEVELOPMENT_SKILL_NAMES).toContain('spec-verify');
+    expect(DEVELOPMENT_SKILL_NAMES).not.toContain('live-verify');
+    expect(DEVELOPMENT_SKILL_NAMES).not.toContain('spec-grill');
+    expect(DEVELOPMENT_SKILL_NAMES).not.toContain('spec-plan');
+    expect(DEVELOPMENT_SKILL_NAMES).not.toContain('spec-sync');
 
     const repoSkillsRoot = path.resolve(process.cwd(), 'skills');
 
@@ -133,8 +143,10 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
 
     expect(WORKFLOW_SKILLS['spec-apply']).toContain('coding-harnesses');
     expect(WORKFLOW_SKILLS['spec-apply']).toContain('skills/development');
+    expect(WORKFLOW_SKILLS['spec-apply']).toContain('specovo-bot stage apply');
     expect(WORKFLOW_SKILLS['spec-verify']).toContain('coding-harnesses');
-    expect(WORKFLOW_SKILLS['spec-verify']).toContain('Repeated Non-Converging Blocker');
+    expect(WORKFLOW_SKILLS['spec-verify']).toContain('Non-Converging Blocker');
+    expect(WORKFLOW_SKILLS['spec-verify']).toContain('specovo-bot stage verify');
     expect(WORKFLOW_SKILLS['spec-verify']).toContain('specovo-bot card approval --phase acceptance');
     expect(WORKFLOW_SKILLS['spec-verify']).not.toContain('maxReworkRounds');
   });
@@ -347,7 +359,7 @@ exit 1
       project,
       task,
       callerRole: 'subagent_cli',
-      command: `ls -1 "${store.paths.developmentSkillsDir}" && head -n 3 "${path.join(store.paths.developmentSkillsDir, 'live-verify', 'SKILL.md')}"`,
+      command: `ls -1 "${store.paths.developmentSkillsDir}" && head -n 3 "${path.join(store.paths.developmentSkillsDir, 'spec-apply', 'SKILL.md')}" && head -n 3 "${path.join(store.paths.developmentSkillsDir, 'spec-verify', 'SKILL.md')}"`,
     });
     if (isHostNamespaceSeccompBlocked(readDevRes.stderr, readDevRes.exitCode)) {
       return;
@@ -391,6 +403,10 @@ exit 1
       'spawn_subagent',
       'reply_subagent',
       'steer_subagent',
+      'subagent_spawn',
+      'send_message',
+      'subagent_status',
+      'specovo-bot',
       'lark-cli',
     ];
     for (const devName of DEVELOPMENT_SKILL_NAMES) {
@@ -410,21 +426,22 @@ exit 1
       path.resolve(process.cwd(), 'skills/workflow/spec-apply/SKILL.md'),
       'utf8',
     );
-    expect(specApplyMd).toContain('herdr workspace create');
-    expect(specApplyMd).toContain('herdr agent start coder');
-    expect(specApplyMd).toContain('herdr agent prompt coder');
-    expect(specApplyMd).toContain('subagent/coding-harnesses/SKILL.md');
+    expect(specApplyMd).toContain('specovo-bot stage apply');
+    expect(specApplyMd).toContain('subagent_spawn');
+    expect(specApplyMd).toContain('herdr --session specovo');
+    expect(specApplyMd).toContain('$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md');
+    expect(specApplyMd).toContain('coding-harnesses');
 
     const specVerifyMd = await fs.readFile(
       path.resolve(process.cwd(), 'skills/workflow/spec-verify/SKILL.md'),
       'utf8',
     );
-    expect(specVerifyMd).toContain('herdr workspace create');
-    expect(specVerifyMd).toContain('herdr agent start reviewer-r<N>');
+    expect(specVerifyMd).toContain('specovo-bot stage verify');
+    expect(specVerifyMd).toContain('herdr --session specovo');
+    expect(specVerifyMd).toContain('reviewer-r<N>');
+    expect(specVerifyMd).toContain('$SPECOVO_SKILLS_DIR/spec-verify/SKILL.md');
     expect(specVerifyMd).toContain('specovo-bot card approval --phase acceptance --file');
-    expect(specVerifyMd).toContain('never emit magic JSON sentinel blocks');
-    expect(specVerifyMd).toContain('never post chat messages via `lark-cli im`');
-    expect(specVerifyMd).toContain('subagent/coding-harnesses/SKILL.md');
+    expect(specVerifyMd).toContain('coding-harnesses');
 
     for (const wfName of WORKFLOW_SKILL_NAMES) {
       const md = await fs.readFile(
@@ -436,17 +453,18 @@ exit 1
     }
   });
 
-  it('prunes legacy SPECOVO_HOME/skills/cli/ and pre-upgrade skills/workflow/herdr/ during in-place store initialization and postinstall', async () => {
+  it('prunes legacy SPECOVO_HOME/skills/cli/, pre-upgrade skills/workflow/herdr/, and retired skills/development/{live-verify,create-verification-skill,maintain-verification-skill}/ during store initialization and postinstall', async () => {
     const { execFileSync } = await import('node:child_process');
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-legacy-skills-upgrade-'));
     const homeDir = path.join(tmpRoot, 'specovo-home');
 
     // Seed pre-upgrade layout containing legacy `skills/cli/`, migrated `skills/workflow/herdr/`,
-    // retired `create-verification-skill` / `maintain-verification-skill`, and obsolete subdirectories.
+    // retired `live-verify` / `create-verification-skill` / `maintain-verification-skill`, and obsolete subdirectories.
     const staleDirs = [
       path.join(homeDir, 'skills', 'cli', 'live-verify'),
       path.join(homeDir, 'skills', 'workflow', 'herdr'),
       path.join(homeDir, 'skills', 'subagent', 'obsolete-runner'),
+      path.join(homeDir, 'skills', 'development', 'live-verify'),
       path.join(homeDir, 'skills', 'development', 'obsolete-check'),
       path.join(homeDir, 'skills', 'development', 'create-verification-skill'),
       path.join(homeDir, 'skills', 'development', 'maintain-verification-skill'),
@@ -463,6 +481,9 @@ exit 1
     await expect(fs.access(path.join(homeDir, 'skills', 'workflow', 'herdr'))).rejects.toThrow();
     await expect(
       fs.access(path.join(homeDir, 'skills', 'subagent', 'obsolete-runner')),
+    ).rejects.toThrow();
+    await expect(
+      fs.access(path.join(homeDir, 'skills', 'development', 'live-verify')),
     ).rejects.toThrow();
     await expect(
       fs.access(path.join(homeDir, 'skills', 'development', 'obsolete-check')),
@@ -495,6 +516,14 @@ exit 1
       '# legacy herdr in workflow\n',
       'utf8',
     );
+    await fs.mkdir(path.join(postinstallHome, 'skills', 'development', 'live-verify'), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      path.join(postinstallHome, 'skills', 'development', 'live-verify', 'SKILL.md'),
+      '# legacy live-verify in development\n',
+      'utf8',
+    );
 
     execFileSync(process.execPath, [path.resolve(process.cwd(), 'scripts', 'postinstall.mjs')], {
       env: { ...process.env, SPECOVO_HOME: postinstallHome },
@@ -505,5 +534,14 @@ exit 1
     await expect(
       fs.access(path.join(postinstallHome, 'skills', 'workflow', 'herdr')),
     ).rejects.toThrow();
+    await expect(
+      fs.access(path.join(postinstallHome, 'skills', 'development', 'live-verify')),
+    ).rejects.toThrow();
+    await expect(
+      fs.access(path.join(postinstallHome, 'skills', 'development', 'spec-apply', 'SKILL.md')),
+    ).resolves.toBeUndefined();
+    await expect(
+      fs.access(path.join(postinstallHome, 'skills', 'development', 'spec-verify', 'SKILL.md')),
+    ).resolves.toBeUndefined();
   });
 });

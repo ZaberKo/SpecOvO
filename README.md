@@ -1,6 +1,6 @@
 # SpecOvO
 
-**SpecOvO** is a Linux-hosted, Feishu/Lark-native **Spec-as-Source** software factory. One global Feishu Bot connects outbound via WebSocket (`WSClient`) and routes each dedicated Feishu project group (`chatId`) 1:1 to a Target Code Repository whose `<repo>/spec/` lives natively alongside source code: team members collaborate in `@<bot-name>` sub-threads, `pi-durable` `Orchestrator` and `Subagent` sessions drive local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) inside `Herdr` + lightweight per-project `bwrap` sandboxes, and Group `Maintainer`s approve **Plans** and **verified outcomes** directly in-thread via Linear-grade CardKit 2.0 cards with authentic TextFold zoom.
+**SpecOvO** is a Linux-hosted, Feishu/Lark-native **Spec-as-Source** software factory. One global Feishu Bot connects outbound via WebSocket (`WSClient`) and routes each dedicated Feishu project group (`chatId`) 1:1 to a Target Code Repository whose `<repo>/spec/` lives natively alongside source code: team members collaborate in `@<bot-name>` sub-threads through the 5-verb **`Grill -> Plan -> Apply -> Verify -> Sync`** lifecycle, `pi-durable` `Orchestrator` and persistent `Subagent` sessions (`subagent_spawn` / `send_message` / `subagent_status`) drive local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) inside the unified global host session **`herdr --session specovo`** (`herdr session attach specovo` for live host monitoring) + lightweight per-project `bwrap` sandboxes, and Group `Maintainer`s approve **Plans** and **verified outcomes** directly in-thread via Linear-grade CardKit 2.0 cards with authentic TextFold zoom.
 
 ## Architecture
 
@@ -9,7 +9,8 @@
 - **Single global Bot, 3-role governance**: `Global Admin` (`feishu.jsonc` `globalAdmins`) owns Bot DM (`/claim <token>`, `Global Config Card`, global status). Group `Maintainer`s (Feishu Group Owner + Group Admins, queried live even in unbound groups) own group `init`, `Project Config Card` mutations, in-thread Approval Card `[ Approve ]`, and Dashboard `[ Revert ]`. Group `Member`s are equal trusted developers in bound-group sub-threads.
 - **Native in-repo `<repo>/spec/` & flattened worktrees**: `<repo>/spec/` lives inside `~/specovo-repos/<project>/spec/` (or custom `repoPath`), retiring standalone `~/.specovo/projects/<project>/spec/` repos and dual worktrees. Per-workflow worktrees flatten directly to `~/.specovo/projects/<project>/worktrees/<workflow-slug>/` with sibling `artifacts/<workflow-slug>/` outside Git, while non-project durable conversations live under `~/.specovo/durable/`.
 - **Symmetric configuration & true-idle reclamation**: `~/.specovo/config.jsonc` and `~/.specovo/projects/<project>/config.jsonc` share the exact same `workflow` (`orchestrator`, `subagent`, `idleTimeoutMinutes`) + `development` (`coder`, `reviewer`, `herdrIdleTimeoutMinutes`) schema, with natural-language per-workflow overrides in Feishu chat.
-- **Linear-grade CardKit 2.0 & authentic TextFold UX**: All 5 interactive cards follow restrained Linear-style layout, paired with `[ Gist | Points | Brief | Full ]` AST zoom on long chat replies, structured TextFold Review Cloud Docs + in-thread Approval Cards, and an auto-synced full-screen **Project Board Cloud Doc** mounted on each group's top `chat_tab`.
+- **Linear-grade CardKit 2.0, nested `StreamingReplyCard` & authentic TextFold UX**: All 5 interactive cards follow restrained Linear-style layout, paired with hierarchical nested `StreamingReplyCard` progress panels (live `Subagent` thinking/tool steps + non-destructive `[ Stop ]`), `[ Gist | Points | Brief | Full ]` AST zoom on long chat replies, structured TextFold Review Cloud Docs + in-thread Approval Cards, and an auto-synced full-screen **Project Board Cloud Doc** mounted on each group's top `chat_tab`.
+- **5-verb lifecycle & live `Herdr` host monitoring**: `Orchestrator` drives `Grill -> Plan -> Apply -> Verify -> Sync` explicitly via `specovo-bot stage <grill|plan|apply|verify|sync>`, delegating heavy interactive `Coder` / fresh-tab `Reviewer` execution in global `herdr --session specovo` to persistent `Subagent`s (`15` / `10` / `6` actor-isolated skills). Operators can attach live anytime from the Linux host via `herdr session attach specovo`.
 
 ---
 
@@ -80,7 +81,7 @@ Global `~/.specovo/config.jsonc` and per-project `~/.specovo/projects/<project>/
     "reviewer": {
       "harness": "codex"
     },
-    "herdrIdleTimeoutMinutes": 15   // idle Herdr daemon reclamation (0 disables)
+    "herdrIdleTimeoutMinutes": 15   // idle Herdr workspace/session reclamation (0 disables)
   }
 }
 ```
@@ -125,5 +126,5 @@ Once bound, **all group members** can open `@<bot-name>` sub-threads freely. If 
 ## Docs
 
 - [Feishu / Lark Setup Guide](docs/feishu-setup.md) — Single global Bot scopes (including optional `chat_tab`), 3-role governance, Long Connection events, in-group initialization, and Linear-grade CardKit 2.0 + `chat_tab` Board Doc setup.
-- [Models & Coding Harnesses Guide](docs/models-and-agents.md) — `workflow.{orchestrator,subagent,idleTimeoutMinutes}`, `specovo login`, `development.{coder,reviewer,herdrIdleTimeoutMinutes}`, 3-actor skill visibility (`15` / `12` / `5`), and natural-language overrides.
-- [Architecture, Sandbox & Operations Guide](docs/architecture.md) — In-repo `<repo>/spec/` layout, flattened worktrees, lightweight per-project `bwrap` isolation, Linear TextFold UX, server migration, `systemd`, and troubleshooting.
+- [Models & Coding Harnesses Guide](docs/models-and-agents.md) — `workflow.{orchestrator,subagent,idleTimeoutMinutes}`, `specovo login`, `development.{coder,reviewer,herdrIdleTimeoutMinutes}`, symmetric `subagent_spawn` / `send_message` / `subagent_status` mailbox tools, 3-actor skill visibility (`15` / `10` / `6`), and natural-language overrides.
+- [Architecture, Sandbox & Operations Guide](docs/architecture.md) — In-repo `<repo>/spec/` layout, flattened worktrees, `herdr --session specovo` (`herdr session attach specovo`), 5-verb `Grill -> Plan -> Apply -> Verify -> Sync` flow, lightweight per-project `bwrap` isolation, hierarchical nested `StreamingReplyCard` with `[ Stop ]`, server migration, `systemd`, and troubleshooting.

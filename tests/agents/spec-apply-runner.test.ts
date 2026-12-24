@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import {
 } from '@earendil-works/pi-ai/providers/faux';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  TaskHerdrSessionController,
   buildReviewerCliPrompt,
   resolveHerdrBinary,
   sanitizeInteractiveHarnessArgs,
@@ -110,7 +112,7 @@ describe('Task 4.1: Single-Worktree Spec-Apply Runner, Unshackled Herdr Supervis
     };
   });
 
-  it('resolves 4-layer development.{coder,reviewer} inheritance (including pi harness & herdrIdleTimeoutMinutes), strips Reviewer continuation flags, and points Reviewer to single-worktree <worktree>/spec/ and live-verify/SKILL.md', () => {
+  it('resolves 4-layer development.{coder,reviewer} inheritance (including pi harness & herdrIdleTimeoutMinutes), strips Reviewer continuation flags, and points Reviewer to single-worktree <worktree>/spec/ and development/spec-verify/SKILL.md', () => {
     const resolved = resolveEffectiveConfigFromLayers({
       globalConfig,
       projectOverrideConfig: {
@@ -151,8 +153,8 @@ describe('Task 4.1: Single-Worktree Spec-Apply Runner, Unshackled Herdr Supervis
     });
     expect(reviewerPrompt).toContain(`Single workflow Git worktree: \`${worktreeDir}\``);
     expect(reviewerPrompt).toContain(`${worktreeDir}/spec/changes/add-export`);
-    expect(reviewerPrompt).toContain('skills/development/live-verify/SKILL.md');
-    expect(reviewerPrompt).not.toContain('spec-verify/SKILL.md');
+    expect(reviewerPrompt).toContain('skills/development/spec-verify/SKILL.md');
+    expect(reviewerPrompt).not.toContain('live-verify/SKILL.md');
 
     expect(
       sanitizeInteractiveHarnessArgs(
@@ -293,7 +295,13 @@ describe('Task 4.1: Single-Worktree Spec-Apply Runner, Unshackled Herdr Supervis
     for (const req of bashRequests) {
       expect(req.worktreePath).toBe(worktreeDir);
       expect(req.command).toContain(worktreeDir);
-      expect(req.command).toContain('changes/archive/');
+      if (req.env?.SPECOVO_CLI_SLOT === 'coder') {
+        expect(req.command).toContain('skills/development/spec-apply/SKILL.md');
+        expect(req.command).toContain('never archive changes');
+      } else {
+        expect(req.command).toContain('changes/archive/');
+        expect(req.command).toContain('skills/development/spec-verify/SKILL.md');
+      }
       expect(req.env?.SPECOVO_SKILLS_DIR).toBe(path.join(specovoHome, 'skills', 'development'));
       expect(req.env?.SPECOVO_PROOF_ARTIFACTS_DIR).toBe(artifactsDir);
     }
@@ -671,55 +679,78 @@ rl.on("line", async (line) => {
 
     let observedDelivery: MailboxDelivery | undefined;
 
-    const handle = await startSpecApplySubagent({
+    const testSessionName = `specovo-test-sup-${crypto.randomBytes(4).toString('hex')}`;
+    const testEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${mockBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
+    };
+    const herdrController = new TaskHerdrSessionController({
       specovoHome: supHome,
-      globalConfig: supGlobal,
-      projectConfig: supProj,
-      taskState: task,
+      project: supProj,
+      task,
+      sessionName: testSessionName,
       worktreePath: wt.worktreePath,
-      useHerdrSupervisor: true,
-      useOuterBwrapForHerdr: true,
-      parentId: 'root01',
-      subagentId: 'sub001',
       herdrBinary: herdrBin,
-      models: supModels,
-      subagentModel: { provider: 'faux-sup', modelId: 'faux-sup-v1' },
-      heartbeatIntervalMs: 0,
-      env: {
-        ...process.env,
-        PATH: `${mockBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
-      },
-      onSendMessage(delivery) {
-        observedDelivery = delivery;
-        setTimeout(() => {
-          void handle.deliverBotReply({
-            questionId: delivery.id,
-            replyText: '用本地 5432 测试端口就行',
-            answeredBy: 'ou_member_1',
-          });
-          releaseWaitAfterQuestion();
-        }, 40);
-      },
+      env: testEnv,
     });
 
-    await waitAfterQuestionGate;
-    const outcome = await handle.result;
-    // Generic Subagent exposes strictly 5 clean tools (no ask_bot or report_progress)!
-    expect(observedSubagentTools).toEqual([
-      'bash',
-      'edit',
-      'read',
-      'send_message',
-      'write',
-    ]);
-    expect(observedSubagentPrompt).toContain('<name>coding-harnesses</name>');
-    expect(observedSubagentPrompt).toContain('<name>herdr</name>');
-    expect(observedSubagentPrompt).not.toContain('<name>spec-grill</name>');
-    expect(outcome.status).toBe('ready_for_gate_2');
-    expect(observedDelivery?.content).toContain('5432 or 5433');
-    expect(observedDelivery?.from).toBe('sub001');
-    expect(observedDelivery?.to).toBe('root01');
-    expect(await fs.readFile(path.join(wt.worktreePath, 'port.txt'), 'utf8')).toBe('5432\n');
-    expect(outcome.reviewerReport?.implicitDecisions[0]?.headline).toContain('5432');
+    try {
+      const handle = await startSpecApplySubagent({
+        specovoHome: supHome,
+        globalConfig: supGlobal,
+        projectConfig: supProj,
+        taskState: task,
+        worktreePath: wt.worktreePath,
+        herdrController,
+        useHerdrSupervisor: true,
+        useOuterBwrapForHerdr: true,
+        parentId: 'root01',
+        subagentId: 'sub001',
+        herdrBinary: herdrBin,
+        models: supModels,
+        subagentModel: { provider: 'faux-sup', modelId: 'faux-sup-v1' },
+        heartbeatIntervalMs: 0,
+        env: testEnv,
+        onSendMessage(delivery) {
+          observedDelivery = delivery;
+          setTimeout(() => {
+            void handle.deliverBotReply({
+              questionId: delivery.id,
+              replyText: '用本地 5432 测试端口就行',
+              answeredBy: 'ou_member_1',
+            });
+            releaseWaitAfterQuestion();
+          }, 40);
+        },
+      });
+
+      await waitAfterQuestionGate;
+      const outcome = await handle.result;
+      // Generic Subagent exposes strictly 5 clean tools (no ask_bot or report_progress)!
+      expect(observedSubagentTools).toEqual([
+        'bash',
+        'edit',
+        'read',
+        'send_message',
+        'write',
+      ]);
+      expect(observedSubagentPrompt).toContain('<name>coding-harnesses</name>');
+      expect(observedSubagentPrompt).toContain('<name>herdr</name>');
+      expect(observedSubagentPrompt).not.toContain('<name>spec-grill</name>');
+      expect(observedSubagentPrompt).not.toContain('<name>spec-apply</name>');
+      expect(observedSubagentPrompt).not.toContain('<name>spec-verify</name>');
+      expect(outcome.status).toBe('ready_for_gate_2');
+      expect(observedDelivery?.content).toContain('5432 or 5433');
+      expect(observedDelivery?.from).toBe('sub001');
+      expect(observedDelivery?.to).toBe('root01');
+      expect(await fs.readFile(path.join(wt.worktreePath, 'port.txt'), 'utf8')).toBe('5432\n');
+      expect(outcome.reviewerReport?.implicitDecisions[0]?.headline).toContain('5432');
+    } finally {
+      await herdrController.dispose().catch(() => undefined);
+      await TaskHerdrSessionController.stopGlobalSession(testSessionName, {
+        herdrBinary: herdrBin,
+        deleteSession: true,
+      }).catch(() => undefined);
+    }
   }, 30_000);
 });

@@ -19,11 +19,6 @@ export const WORKFLOW_SKILL_NAMES = [
   'feishu-control',
 ] as const;
 
-export const SUBAGENT_SUPERVISION_WORKFLOW_SKILL_NAMES = [
-  'spec-apply',
-  'spec-verify',
-] as const;
-
 export const SUBAGENT_SKILL_NAMES = [
   'coding-harnesses',
 ] as const;
@@ -36,7 +31,8 @@ export const CODING_HARNESS_REFERENCE_NAMES = [
 ] as const;
 
 export const DEVELOPMENT_SKILL_NAMES = [
-  'live-verify',
+  'spec-apply',
+  'spec-verify',
   'blast-radius',
   'benchmark-checklist',
   'tdd',
@@ -64,7 +60,6 @@ export const ORCHESTRATOR_VISIBLE_SKILL_NAMES = [
 ] as const;
 
 export const SUBAGENT_VISIBLE_SKILL_NAMES = [
-  ...SUBAGENT_SUPERVISION_WORKFLOW_SKILL_NAMES,
   ...SUBAGENT_SKILL_NAMES,
   OFFICIAL_HERDR_SKILL_NAME,
   ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
@@ -741,6 +736,11 @@ const ALLOWED_SUBAGENT_SKILL_DIRS = new Set<string>([
   ...SUBAGENT_SKILL_NAMES,
   OFFICIAL_HERDR_SKILL_NAME,
 ]);
+/**
+ * Allowlist for `SPECOVO_HOME/skills/development/`; pruning against this set automatically
+ * removes retired directories such as `live-verify`, `create-verification-skill`, and
+ * `maintain-verification-skill`.
+ */
 const ALLOWED_DEVELOPMENT_SKILL_DIRS = new Set<string>(DEVELOPMENT_SKILL_NAMES);
 
 function removeManagedSkillEntrySync(boundaryDir: string, targetPath: string): void {
@@ -793,9 +793,9 @@ function pruneLegacyAndStaleSkillDirectoriesSync(paths: PlatformSkillPathsInput)
 
 /**
  * Synchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
- * 1. `skills/workflow/`: 7 workflow skills (6 `spec-*` + `feishu-control`) + 8 curated `lark-*` skills
- * 2. `skills/subagent/`: `coding-harnesses` (+ `references/{claude,codex,agy,pi}.md`) + official `herdr`
- * 3. `skills/development/`: 5 external `Coder`/`Reviewer` engineering & verification skills
+ * 1. `skills/workflow/`: 7 workflow skills (6 `spec-*` + `feishu-control`) + 8 curated `lark-*` skills (15 total for Orchestrator)
+ * 2. `skills/subagent/`: `coding-harnesses` (+ `references/{claude,codex,agy,pi}.md`) + official `herdr` (10 tool-only skills total with 8 `lark-*` for Subagent)
+ * 3. `skills/development/`: 6 self-contained external `Coder`/`Reviewer` execution & verification skills (`spec-apply`, `spec-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`)
  */
 export function emitCuratedSkillsSync(
   paths: PlatformSkillPathsInput,

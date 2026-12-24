@@ -103,7 +103,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(check(report, `config.tasks.${PROJECT_ID}`).message).toContain('1 task state file(s) valid');
     const skillsCheck = check(report, 'config.skills');
     expect(skillsCheck.message).toContain(
-      '13 bundled platform skills (7 workflow + 1 subagent + 5 development)',
+      '14 bundled platform skills (7 workflow + 1 subagent + 6 development)',
     );
     expect(skillsCheck.details?.workflowSkills).toEqual([
       'workflow/spec-bootstrap',
@@ -116,7 +116,8 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     ]);
     expect(skillsCheck.details?.subagentSkills).toEqual(['subagent/coding-harnesses']);
     expect(skillsCheck.details?.developmentSkills).toEqual([
-      'development/live-verify',
+      'development/spec-apply',
+      'development/spec-verify',
       'development/blast-radius',
       'development/benchmark-checklist',
       'development/tdd',

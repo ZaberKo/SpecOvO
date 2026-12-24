@@ -80,6 +80,7 @@ import {
 } from './types.js';
 
 const emittedHomesCache = new Set<string>();
+/** Tool-only allowlist (10 skills: `coding-harnesses`, `herdr`, and 8 curated `lark-*` skills) exposed to `Subagent`. */
 const SUBAGENT_ALLOWED_SKILL_SET: ReadonlySet<string> = new Set(SUBAGENT_VISIBLE_SKILL_NAMES);
 
 export interface StagedPlatformSkillDirs {
@@ -100,15 +101,15 @@ export function ensurePlatformSkillsStaged(specovoHome: string): StagedPlatformS
   const developmentSkillsDir = path.join(skillsDir, 'development');
   const workflowSentinel = path.join(workflowSkillsDir, 'spec-grill', 'SKILL.md');
   const subagentSentinel = path.join(subagentSkillsDir, 'coding-harnesses', 'SKILL.md');
-  const hasDevelopmentSentinel =
-    fsSync.existsSync(path.join(developmentSkillsDir, 'live-verify', 'SKILL.md')) ||
-    fsSync.existsSync(path.join(developmentSkillsDir, 'spec-verify', 'SKILL.md'));
+  const developmentApplySentinel = path.join(developmentSkillsDir, 'spec-apply', 'SKILL.md');
+  const developmentVerifySentinel = path.join(developmentSkillsDir, 'spec-verify', 'SKILL.md');
 
   if (
     !emittedHomesCache.has(resolvedHome) ||
     !fsSync.existsSync(workflowSentinel) ||
     !fsSync.existsSync(subagentSentinel) ||
-    !hasDevelopmentSentinel
+    !fsSync.existsSync(developmentApplySentinel) ||
+    !fsSync.existsSync(developmentVerifySentinel)
   ) {
     emitCuratedSkillsSync({
       homeDir: resolvedHome,
