@@ -128,7 +128,7 @@ export interface StartSpecApplySubagentOptions {
   /**
    * Runs the async persistent `Subagent` (`read` + `write` + `edit` + `bash` + `send_message`
    * + `<available_skills>`) reading `coding-harnesses` and driving native `herdr` CLI commands
-   * over the task-scoped `Herdr` server (`HERDR_ENV=1`, `HERDR_SOCKET_PATH`).
+   * over the global named host `Herdr` session (`herdr --session specovo`, `HERDR_ENV=1`).
    */
   readonly useHerdrSupervisor?: boolean;
   readonly useOuterBwrapForHerdr?: boolean;
@@ -539,8 +539,8 @@ function buildSimulatedPassCommand(params: {
  * Launches background `spec-apply` + fresh-session `spec-verify` execution inside the single
  * flattened workflow worktree (`projects/<project>/worktrees/<slug>/`):
  * - When `useHerdrSupervisor` is enabled, delegates to SpecOvO's single generic `Subagent`
- *   (`startGenericSubagent` with unshackled `read`/`write`/`edit`/`bash`/`report_progress`/`ask_bot`
- *   and 12 scoped `<available_skills>`), injecting the merged `development.{coder,reviewer}` JSON
+ *   (`startGenericSubagent` with unshackled `read`/`write`/`edit`/`bash`/`send_message`
+ *   and scoped `<available_skills>`), injecting the merged `development.{coder,reviewer}` JSON
  *   so `Subagent` reads `coding-harnesses` and drives `herdr` natively in `bash`.
  * - When `useHerdrSupervisor` is false (simulated `bashExecutor` test mode), runs the deterministic
  *   `Coder` + fresh-session `Reviewer` test loop against `bashExecutor`.
