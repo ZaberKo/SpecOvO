@@ -6,8 +6,7 @@
 herdr agent start <sessionName> --kind claude --pane "<paneId>" -- \
   <sessionFlags...> \
   <permissionFlags...> \
-  --add-dir "<codeWorktree>" \
-  --add-dir "<specWorktree>" \
+  --add-dir "<worktree>" \
   --add-dir "$SPECOVO_PROOF_ARTIFACTS_DIR" \
   --add-dir "$SPECOVO_SKILLS_DIR" \
   <modelFlags...> \

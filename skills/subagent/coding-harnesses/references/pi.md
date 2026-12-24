@@ -16,7 +16,7 @@ herdr agent start <sessionName> --kind pi --pane "<paneId>" -- \
 ## Field Translation
 
 - **Session (`coder` vs. `reviewer`)**:
-  - `coder`: default interactive session in `<codeWorktree>` (or `--session-id <uuid>` when requested).
+  - `coder`: default interactive session in `<worktree>` (or `--session-id <uuid>` when requested).
   - `reviewer`: **must** pass `--no-session` inside a brand-new `Herdr` workspace/pane and omit `--continue`, `-c`, `--resume`, `-r`, `--session`, `--session-id`, and `--fork`.
 - **`model`**:
   - When set: `--model "<model>"` (supports `"provider/id"` such as `"openai-codex/gpt-5"` or `"anthropic/claude-sonnet-4-6"`; omit if `args` already passes `--model` or `--provider`).

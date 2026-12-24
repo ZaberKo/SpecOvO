@@ -24,7 +24,7 @@ Inspect the diff across four concrete blast-radius vectors:
 
 Distill the highest-risk exposure into **one falsifiable safety fact** (not vague reassurance):
 - Bad: *"Checked all callers of `SpecovoStore` and they look fine."*
-- Good: *"Existing Tier-3 `state/<slug>.jsonc` files persisted without `reworkRound` or `gate1ApprovedSpecCommitSha` fields validate cleanly and preserve paired merge SHAs across `readTaskState` -> `writeTaskState` round-trips."*
+- Good: *"Existing user-profile JSON records persisted before adding `mfaEnabled` load with `mfaEnabled: false` and preserve saved OAuth refresh tokens intact across `loadProfile` -> `saveProfile` round-trips."*
 
 ### 3. Climb the Proof Certainty Ladder
 

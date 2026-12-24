@@ -39,11 +39,11 @@ Never edit repository source or `spec/` files during verification, and never pos
 When the verification `Subagent` completes and wakes `Orchestrator`:
 
 1. **Run-Proven `Must Fix` Defects Remain**:
-   - **Spec Ambiguity / Product Trade-Off**: Ask **one** concise, zero-emoji question in-thread (`### <Topic>` + `>` blockquote recommendation when grounded) without spawning rework yet; once answered, update/commit `spec/changes/<workflow-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) before dispatching rework.
+   - **Spec Ambiguity / Product Trade-Off**: Ask **one** concise, natural, zero-emoji question in-thread (including a `>` blockquote recommendation when grounded) without spawning rework yet; once answered, update/commit `spec/changes/<workflow-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) before dispatching rework.
    - **Repeated Non-Converging Blocker**: If identical `Must Fix` defects repeat across rounds without progress or hit an external environment blocker, stop looping and report the exact blocker clearly in-thread so the developer/`Maintainer` can guide or adjust.
    - **Actionable Implementation Defects**: Dispatch incremental rework back to `Coder` via [../spec-apply/SKILL.md](../spec-apply/SKILL.md) with the exact run-proven `Must Fix` findings (plus clear low-risk cleanup `Notes`), then re-verify in a **new fresh-context** `spec-verify` round.
 2. **Zero `Must Fix` Remain — Dispatch In-Thread Outcome Acceptance Card**:
-   - Write the structured TextFold JSON to `/tmp/acceptance-<workflow-slug>.json` (mapping verified scenarios and blast-radius proof to `"tier": "green"` items with `takeaway`, `key`, `full` command/output evidence, and `screenshots` filenames from `SPECOVO_PROOF_ARTIFACTS_DIR`, and mapping any coding-time `Implicit Decisions`, mid-run `Spec` deltas, or `Not verified` external boundaries to `"tier": "yellow"` items) and run:
+   - Write the structured TextFold JSON to `/tmp/acceptance-<workflow-slug>.json` (writing human-facing prose fields in the thread's conversation language while keeping code identifiers, CLI commands, and file paths in English; mapping verified scenarios and blast-radius proof to `"tier": "green"` items with `takeaway`, `key`, `full` command/output evidence, and `screenshots` filenames from `SPECOVO_PROOF_ARTIFACTS_DIR`, and mapping any coding-time `Implicit Decisions`, mid-run `Spec` deltas, or `Not verified` external boundaries to `"tier": "yellow"` items) and run:
      ```bash
      specovo-bot card approval --phase acceptance --file /tmp/acceptance-<workflow-slug>.json
      ```

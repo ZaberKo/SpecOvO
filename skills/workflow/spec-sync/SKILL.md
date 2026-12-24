@@ -27,7 +27,7 @@ Finalize an accepted change inside the single workflow worktree (`projects/<proj
 ### 2. Semantic Contradiction Check Against Concurrent Changes
 
 1. Compare `spec/changes/<workflow-slug>/` semantically against current living `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**`.
-2. Reconcile additive or orthogonal concurrent edits seamlessly. If a concurrently merged change introduced a genuine business-rule contradiction that cannot be merged without a product decision, **pause without archiving**, present the two conflicting clauses concisely in-thread (`### <Conflict Topic>` + `1.` / `2.` options + `>` recommendation), and wait for human resolution.
+2. Reconcile additive or orthogonal concurrent edits seamlessly. If a concurrently merged change introduced a genuine business-rule contradiction that cannot be merged without a product decision, **pause without archiving**, present the two conflicting clauses concisely and naturally in-thread (`1.` / `2.` options + `>` recommendation), and wait for human resolution.
 
 ### 3. Semantic In-Place Merge into `spec/specs/**`, `spec/OVERVIEW.md` & `spec/CONSTITUTION.md`
 

@@ -6,7 +6,7 @@
 herdr agent start <sessionName> --kind agy --pane "<paneId>" -- \
   --no-server \
   <permissionFlags...> \
-  --add-dir "<specWorktree>" \
+  --add-dir "<worktree>" \
   --add-dir "$SPECOVO_PROOF_ARTIFACTS_DIR" \
   --add-dir "$SPECOVO_SKILLS_DIR" \
   <modelFlags...> \
@@ -17,7 +17,7 @@ herdr agent start <sessionName> --kind agy --pane "<paneId>" -- \
 ## Field Translation
 
 - **Session (`coder` vs. `reviewer`)**:
-  - Run with `cwd` set to `<codeWorktree>`. For `reviewer`, always use a brand-new `Herdr` workspace/pane and omit `--continue`, `-c`, `--resume`, `-r`, or `--conversation`.
+  - Run with `cwd` set to `<worktree>`. For `reviewer`, always use a brand-new `Herdr` workspace/pane and omit `--continue`, `-c`, `--resume`, `-r`, or `--conversation`.
 - **`model`**:
   - When set: `--model "<model>"` (omit if `args` already passes `--model`).
 - **`thinkingLevel`**:

@@ -6,8 +6,7 @@
 herdr agent start <sessionName> --kind codex --pane "<paneId>" -- \
   --no-alt-screen \
   <permissionFlags...> \
-  -C "<codeWorktree>" \
-  --add-dir "<specWorktree>" \
+  -C "<worktree>" \
   --add-dir "$SPECOVO_PROOF_ARTIFACTS_DIR" \
   --add-dir "$SPECOVO_SKILLS_DIR" \
   <modelFlags...> \

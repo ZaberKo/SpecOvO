@@ -70,11 +70,11 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
    ```
    - Do **not** call this for greetings, capability Q&A, read-only repo inspection, updating `MEMORY.md`, repository-level Git branch housekeeping, or opening config/dashboard cards.
    - Call this as soon as a user proposes building, adding, modifying, refactoring, fixing, or specifying anything in the repository — **including follow-up bug reports or enhancements in the same thread after a previous workflow already merged or closed** (choose a fresh `<workflow-slug>` distinct from prior completed workflows).
-   - `<workflow-slug>` is **required** (`^[a-z0-9][a-z0-9-]{1,47}$`, semantic ASCII `kebab-case`). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current repo `HEAD`). Creates one flattened single Git worktree containing both project code and `spec/`, then continue directly into `spec-grill` (or `spec-bootstrap` if `spec/OVERVIEW.md` / `spec/CONSTITUTION.md` is uninitialized).
+   - `<workflow-slug>` is **required** (`^[a-z0-9][a-z0-9-]{1,47}$`, semantic ASCII `kebab-case`). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current repo `HEAD`; if `MEMORY.md` specifies a target development branch such as `dev` that does not exist in the repository yet, create it first via `git branch <branch>` before passing `--base <branch>`). Creates one flattened single Git worktree containing both project code and `spec/`, then continue directly into `spec-grill` (or `spec-bootstrap` if `spec/OVERVIEW.md` / `spec/CONSTITUTION.md` is uninitialized).
 
-## Reading Group & Cross-Thread Chat History (`lark-cli im --as bot`)
+## Reading Group Chat, Threads & Feishu Docs (`lark-cli --as bot`)
 
-Each group sub-thread opens its own clean `pi-durable` session (carrying only that sub-thread's turns plus shared `MEMORY.md`), **but you have full read access to the entire Feishu group chat and all sub-threads** via `lark-cli im --as bot` (pre-authenticated in `bash`):
+SpecOvO runs headlessly under the Feishu Bot identity — **always pass `--as bot`** on every `lark-cli` command (`im`, `docs`, `wiki`, `drive`, `sheets`, `base`), overriding any `--as user` default in upstream `lark-*` skill docs, and **never** run `lark-cli auth login`. Each group sub-thread opens its own clean `pi-durable` session (carrying only that sub-thread's turns plus shared `MEMORY.md`), **but you have full read access to the entire Feishu group chat and all sub-threads** via `lark-cli im --as bot`:
 - **List whole-group messages + inline thread replies**:
   ```bash
   lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions
