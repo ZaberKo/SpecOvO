@@ -2,47 +2,51 @@
 name: spec-sync
 description: >-
   Executed by Orchestrator after verified Maintainer Outcome Acceptance (or Plan
-  Approval on a zero-code baseline/spec change): merge latest target branch into
-  the single workflow worktree, check for concurrent spec contradictions,
-  semantically merge spec/changes/<workflow-slug>/ into spec/OVERVIEW.md,
-  spec/CONSTITUTION.md, and spec/specs/**, archive via git mv, and deliver to
-  the target branch.
+  Approval on a zero-code baseline/spec change): reconcile concurrent target-branch
+  advances inside the workflow worktree, semantically merge spec/changes/<workflow-slug>/
+  into spec/OVERVIEW.md, spec/CONSTITUTION.md, and spec/specs/**, archive via git mv,
+  merge the worktree branch back onto the target branch (pausing for user confirmation
+  if conflicts require a decision), and finalize via specovo-bot finish.
 ---
 
-# Spec Sync (SpecOvO `Orchestrator`)
+# Spec Sync & Target-Branch Merge (SpecOvO `Orchestrator`)
 
-Finalize an accepted change inside the single workflow worktree (`projects/<project>/worktrees/<workflow-slug>/`) once woken by `[System Approval Verified]` (`phase: "acceptance"`, or `phase: "plan"` when `tasks.md` was omitted for a zero-code spec/baseline change). Semantically merge `spec/changes/<workflow-slug>/` deltas into `<worktree>/spec/`, archive the change via `git mv`, and complete clean single-repository target-branch delivery. **Never emit magic JSON sentinel blocks in chat replies.**
+Own final Spec synchronization **and** Git merge/delivery once woken by `[System Approval Verified]` (`phase: "acceptance"`, or `phase: "plan"` when `tasks.md` was omitted for a zero-code spec/baseline change), then explicitly close out the workflow via `specovo-bot finish`. **Never call `specovo-bot finish` while any merge conflict or delivery question still needs user confirmation, and never emit magic JSON sentinel blocks in chat replies.**
 
 ## Process
 
-### 1. Reconcile Target Branch & Verify Pre-Sync Invariants
+### 1. Reconcile Upstream Target Branch Inside `<worktree>` First
 
-1. Inside `<worktree>`, inspect `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (when present), affected `spec/specs/<domain>/<capability>.md` files, and `spec/changes/<workflow-slug>/{proposal.md, specs/**, tasks.md}` (and pull/merge any concurrent commits from the workflow's `codeTargetBranch` if it advanced while this workflow was running).
-2. Confirm readiness:
+1. Determine the workflow's target branch (`<target-branch>`): by default, merge back onto the **source branch this worktree was forked from** (`targetBranch` shown in `specovo-bot status`, e.g. `dev`), unless the user or `MEMORY.md` explicitly requested a different target branch or PR workflow.
+2. Check whether `<target-branch>` in the main repository (`<repoPath>`) has advanced with newer commits from other threads since `<worktree>` branched (`git merge-base HEAD <target-branch>` vs `git rev-parse <target-branch>`):
+   - If `<target-branch>` has advanced, merge `<target-branch>` into `<worktree>` **first** (`git -C <worktree> merge --no-edit <target-branch>`).
+   - If code or `spec/` conflicts occur:
+     - **Ambiguous / product-impacting conflict**: Abort or pause before finalizing, explain the conflict concisely in-thread (`1.` / `2.` options + `>` recommendation), and **stop here without calling `specovo-bot finish`** until the user confirms in-thread!
+     - **Clear mechanical conflict**: Resolve cleanly inside `<worktree>` (spawning `Subagent` / `Coder` + fresh `Reviewer` if non-trivial code integration is needed) and run the project's test/typecheck suite to verify everything passes.
+3. Confirm pre-sync invariants inside `<worktree>`:
    - `proposal.md` `Affected Capabilities` matches `spec/changes/<workflow-slug>/specs/**` 1:1.
    - **Code-bearing change (`tasks.md` exists)**: `>= 1` `- [x]` items and **zero** `- [ ]` items.
    - **Zero-code spec-only change (`tasks.md` omitted)**: `proposal.md` contains `## Global Updates` and/or `specs/**` deltas.
-3. Compute archive path `spec/changes/archive/<target-name>` (`<workflow-slug>` if already prefixed with `YYYY-MM-DD-`, otherwise `<YYYY-MM-DD>-<workflow-slug>`, appending `-2`, `-3`, ... if that directory already exists).
 
-### 2. Semantic Contradiction Check Against Concurrent Changes
+### 2. Semantic In-Place Merge into `<worktree>/spec/` & Archive (`git mv`)
 
-1. Compare `spec/changes/<workflow-slug>/` semantically against current living `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**`.
-2. Reconcile additive or orthogonal concurrent edits seamlessly. If a concurrently merged change introduced a genuine business-rule contradiction that cannot be merged without a product decision, **pause without archiving**, present the two conflicting clauses concisely and naturally in-thread (`1.` / `2.` options + `>` recommendation), and wait for human resolution.
+1. Compare `spec/changes/<workflow-slug>/` semantically against living `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**`. If a concurrently merged change introduced a genuine business-rule contradiction requiring a human decision, **pause without archiving or calling `specovo-bot finish`**, ask the user concisely in-thread, and resume once answered.
+2. Merge all accepted deltas in American English by default (or the `spec/` language explicitly established in `spec/CONSTITUTION.md` / `MEMORY.md`) so `<worktree>/spec/` stands as a self-contained, present-tense blueprint:
+   - **`spec/specs/<domain>/<capability>.md`** (skip when `Affected Capabilities: None`): write clean present-tense specs without delta labels; apply `ADDED`, `MODIFIED` (replacing superseded prose in-place and honoring `Replaces:`), and `REMOVED` rules (`git rm` for retired capabilities — never bare `rm`), leaving zero changelog prose.
+   - **`spec/OVERVIEW.md` & `spec/CONSTITUTION.md`**: create or merge `## Global Updates` in-place (replacing `(Pending foundational setup)` placeholders) and keep `## 3. Capability Map` in `spec/OVERVIEW.md` 1:1 with `spec/specs/**`.
+3. Compute `<target-name>` (`<workflow-slug>` if prefixed with `YYYY-MM-DD-`, else `<YYYY-MM-DD>-<workflow-slug>`, appending `-2`, `-3`, ... on collision), move `spec/changes/<workflow-slug>` to `spec/changes/archive/<target-name>` via **`git mv`** (never `rm`), confirm tests/checks are green if code merged in Step 1, and commit inside `<worktree>`:
+   `sync(<workflow-slug>): merge spec deltas and archive change`.
 
-### 3. Semantic In-Place Merge into `spec/specs/**`, `spec/OVERVIEW.md` & `spec/CONSTITUTION.md`
+### 3. Merge Back to `<target-branch>` in Main Repository & Run `specovo-bot finish`
 
-Merge all accepted deltas in American English by default (or the `spec/` language explicitly established in `spec/CONSTITUTION.md` / `MEMORY.md`) so `<worktree>/spec/` stands as a self-contained, present-tense blueprint:
-
-1. **`spec/specs/<domain>/<capability>.md`** (skip when `Affected Capabilities: None`):
-   - **New capability**: Write clean present-tense specification without delta labels.
-   - **Modified capability**: Update overview sections and apply `ADDED`, `MODIFIED` (replacing superseded prose in-place without duplicate paragraph clutter and honoring `Replaces:`), and `REMOVED` requirements while preserving untouched rules verbatim. Leave zero relative changelog prose (`"same as before"`, `"see proposal"`).
-   - **Retired capability**: Remove the living file via **`git rm`** (never bare `rm`).
-2. **`spec/OVERVIEW.md` & `spec/CONSTITUTION.md`**:
-   - Create or semantically merge `## Global Updates` in-place (replacing any `(Pending foundational setup)` placeholders), and update `## 3. Capability Map` in `spec/OVERVIEW.md` to match `spec/specs/**` 1:1.
-
-### 4. Non-Destructive Archive (`git mv`), Verification & Delivery
-
-1. Move `spec/changes/<workflow-slug>` to `spec/changes/archive/<target-name>` via **`git mv`** (never `rm`).
-2. If concurrent target-branch code was merged in Step 1, run the project's test/typecheck suite to confirm green status.
-3. Stage `spec/` and commit cleanly: `sync(<workflow-slug>): merge spec deltas and archive change`.
-4. Deliver per project conventions (host single-repo `--no-ff` merge onto `codeTargetBranch`, plus any remote `git push` / PR habit recorded in `MEMORY.md`) and reply concisely in 2 to 3 lines confirming the synced `spec/` paths and target branch delivery.
+1. Land the verified `<worktree>` branch (`specovo/<workflow-slug>`) onto `<target-branch>` in `<repoPath>` (serializing main-repo Git ref updates with `flock <repoPath>/.git/specovo-merge.lock` so concurrent threads never hit `.git/index.lock`):
+   - **Default (`--no-ff` merge onto `<target-branch>`)**:
+     - If `<repoPath>` is currently checked out on `<target-branch>` with a clean working tree, run `git -C <repoPath> merge --no-ff specovo/<workflow-slug> -m "Merge workflow <workflow-slug>"`.
+     - If `<repoPath>` is checked out on a *different* branch (or has unrelated local state), do **not** disturb `<repoPath>`'s checked-out branch — merge via a disposable temporary worktree on `<target-branch>` (cleaning up the temporary worktree right after) so `<target-branch>` advances cleanly!
+   - **Custom Team Delivery (`MEMORY.md` or User Instruction)**: If the user or `MEMORY.md` explicitly requested `git push`, squash/rebase, or pushing a branch + opening a PR, execute that convention and verify it succeeded (if any credential/network/conflict issue arises, report it clearly in-thread before closing the workflow).
+2. Capture the landed commit SHA (`SHA=$(git -C <repoPath> rev-parse <target-branch>)`) and finalize the workflow:
+   ```bash
+   specovo-bot finish --branch <target-branch> --commit "$SHA"
+   ```
+   *(This verifies Maintainer approval, syncs Cloud Docs, removes `worktrees/<workflow-slug>`, unpins and updates the Workflow Card to `Merged`, refreshes the `Project Board`, broadcasts the main-chat `Merged` card, and detaches the workflow so this thread stays ready for follow-up conversation.)*
+3. Reply concisely in 2 to 3 lines confirming the synced `spec/` paths and `<target-branch>` delivery.

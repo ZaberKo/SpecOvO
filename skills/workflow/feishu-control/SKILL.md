@@ -18,7 +18,7 @@ Feishu reply cards already display your full thinking and tool call trace as col
 
 ## `specovo-bot` CLI (`bash`, Automatically Signed to Current Sender & Chat)
 
-Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
+Run `specovo-bot --help` anytime to inspect usage. Five orthogonal commands:
 
 1. **Read-Only Status** (`Global Admin` DM or Bound Group):
    ```bash
@@ -70,7 +70,15 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
    ```
    - Do **not** call this for greetings, capability Q&A, read-only repo inspection, updating `MEMORY.md`, repository-level Git branch housekeeping, or opening config/dashboard cards.
    - Call this as soon as a user proposes building, adding, modifying, refactoring, fixing, or specifying anything in the repository — **including follow-up bug reports or enhancements in the same thread after a previous workflow already merged or closed** (choose a fresh `<workflow-slug>` distinct from prior completed workflows).
-   - `<workflow-slug>` is **required** (`^[a-z0-9][a-z0-9-]{1,47}$`, semantic ASCII `kebab-case`). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current repo `HEAD`; if `MEMORY.md` specifies a target development branch such as `dev` that does not exist in the repository yet, create it first via `git branch <branch>` before passing `--base <branch>`). Creates one flattened single Git worktree containing both project code and `spec/`, then continue directly into `spec-grill` (or `spec-bootstrap` if `spec/OVERVIEW.md` / `spec/CONSTITUTION.md` is uninitialized).
+   - `<workflow-slug>` is **required** (`^[a-z0-9][a-z0-9-]{1,47}$`, semantic ASCII `kebab-case`). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current repo `HEAD`; if `MEMORY.md` specifies a target development branch such as `dev` that does not exist in the repository yet, create it first via `git branch <branch>` before passing `--base <branch>`). Creates one flattened single Git worktree containing both project code and `spec/`, posts and `Pin`s the in-thread **Workflow Card** (`Grill` stage), and refreshes the pinned `Project Board`; continue directly into `spec-grill` (or `spec-bootstrap` if `spec/OVERVIEW.md` / `spec/CONSTITUTION.md` is uninitialized).
+
+5. **Finish & Clean Up a Merged Workflow** (**Bound Group active workflow thread ONLY, after verified `Maintainer` `[ Approve ]` and completed Git merge/delivery**):
+   ```bash
+   specovo-bot finish [--branch <target-branch>] [--commit <sha>]
+   ```
+   - Host cryptographically verifies that the workflow received verified `Maintainer` `[ Approve ]` (on `acceptance`, or on `plan` for a zero-code workflow without `tasks.md`).
+   - Call `specovo-bot finish` **only after** you have completed `spec-sync` AND verified that the worktree's commits are cleanly merged/delivered onto `<target-branch>` (plus any `git push` / PR convention in `MEMORY.md`). If merging hits a conflict or question requiring user confirmation, **do NOT run `specovo-bot finish` yet** — ask the user in-thread, resolve and verify in subsequent turn(s), and run `specovo-bot finish` only once delivery is complete.
+   - `specovo-bot finish` syncs the Cloud Docs `spec/` mirror, tears down `worktrees/<slug>`, detaches the workflow from this thread (returning `cwd` to `repoPath` while preserving 100% of thread chat history), marks the workflow `Merged` and **`Unpin`s** the in-thread Workflow Card, refreshes the pinned `Project Board`, and posts the main-chat `Merged` delivery broadcast.
 
 ## Reading Group Chat, Threads & Feishu Docs (`lark-cli --as bot`)
 

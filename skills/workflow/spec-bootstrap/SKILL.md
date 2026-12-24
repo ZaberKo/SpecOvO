@@ -52,4 +52,4 @@ Once confirmed, compile the baseline under `spec/changes/<workflow-slug>/` in Am
    ```bash
    specovo-bot card approval --phase plan --file /tmp/review-<workflow-slug>.json
    ```
-6. Reply in 2 to 4 concise lines pointing to the in-thread Approval Card. When woken by `[System Approval Verified]` (`phase: "plan"`), proceed directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md) (since `tasks.md` is omitted) to merge the baseline into `<worktree>/spec/` and deliver to the target branch.
+6. Reply in 2 to 4 concise lines pointing to the in-thread Approval Card. When woken by `[System Approval Verified]` (`phase: "plan"`), proceed directly to [../spec-sync/SKILL.md](../spec-sync/SKILL.md) (since `tasks.md` is omitted) to merge the baseline into `<worktree>/spec/`, merge the worktree branch onto the target branch, and finalize via `specovo-bot finish`.
