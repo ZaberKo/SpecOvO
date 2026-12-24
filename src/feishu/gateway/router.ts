@@ -71,6 +71,7 @@ export interface BindUnboundGroupProjectInput {
   readonly senderId: string;
   readonly target: string;
   readonly projectId?: string;
+  readonly initialMemoryNotes?: string;
   readonly originalText?: string;
   readonly rawText?: string;
   readonly timestamp?: string;
@@ -1005,6 +1006,7 @@ export class FeishuThreadRouter {
     };
 
     const createdProject = await this.store.writeProjectConfig(initialBinding);
+    this.store.ensureProjectMemoryFile?.(projectId, input.initialMemoryNotes);
 
     // Sync group roles from Feishu OpenAPI, preserving `senderId` in `maintainers`.
     if (this.getClient(projectId)) {
@@ -1018,6 +1020,7 @@ export class FeishuThreadRouter {
 
     // Clear unbound-group temporary thread aliases and promote into the bound project.
     const priorUnboundAliases = this.unboundThreadAliases.get(input.chatId);
+    const priorUnboundRoots = this.unboundThreadRoots.get(input.chatId);
     this.unboundThreadAliases.delete(input.chatId);
     this.unboundThreadRoots.delete(input.chatId);
 
@@ -1028,8 +1031,13 @@ export class FeishuThreadRouter {
     const aliases = this.getAliasMap(projectId);
     const roots = this.getRootMap(projectId);
     if (priorUnboundAliases) {
-      for (const aliasKey of priorUnboundAliases.keys()) {
-        aliases.set(aliasKey, canonicalThreadId);
+      for (const [aliasKey, mappedThreadId] of priorUnboundAliases.entries()) {
+        aliases.set(aliasKey, mappedThreadId);
+      }
+    }
+    if (priorUnboundRoots) {
+      for (const [threadKey, rootId] of priorUnboundRoots.entries()) {
+        roots.set(threadKey, rootId);
       }
     }
     aliases.set(canonicalThreadId, canonicalThreadId);

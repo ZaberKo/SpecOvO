@@ -859,15 +859,42 @@ export class SpecovoStore {
   // Tier 2b: Per-Project Binding (`projects/<project>/project.jsonc`) & Shared `MEMORY.md`
   // ---------------------------------------------------------------------------
 
-  public ensureProjectMemoryFile(project: string): string {
+  public ensureProjectMemoryFile(project: string, initialNotes?: string): string {
+    const defaultTemplate =
+      '# Project Memory\n\nShared project-wide collaboration habits, branch preferences, and conventions across all threads.\n';
     const filePath = this.paths.projectMemoryPath(project);
+    const trimmedNotes = initialNotes?.trim();
+
     if (!fs.existsSync(filePath)) {
-      atomicWriteFileSync(
-        filePath,
-        '# Project Memory\n\nShared project-wide collaboration habits, branch preferences, and conventions across all threads.\n',
-        { mode: 0o600 },
-      );
+      const content = trimmedNotes
+        ? `# Project Memory\n\n${trimmedNotes}\n`
+        : defaultTemplate;
+      atomicWriteFileSync(filePath, content, { mode: 0o600 });
+      return filePath;
     }
+
+    if (!trimmedNotes) {
+      return filePath;
+    }
+
+    const existing = fs.readFileSync(filePath, 'utf8');
+    const existingTrimmed = existing.trim();
+    if (
+      existingTrimmed.length === 0 ||
+      existingTrimmed === '# Project Memory' ||
+      existingTrimmed === defaultTemplate.trim()
+    ) {
+      atomicWriteFileSync(filePath, `# Project Memory\n\n${trimmedNotes}\n`, { mode: 0o600 });
+      return filePath;
+    }
+
+    if (existing.includes(trimmedNotes)) {
+      return filePath;
+    }
+
+    const base = existing.trimEnd();
+    const prefix = base.startsWith('# Project Memory') ? base : `# Project Memory\n\n${base}`;
+    atomicWriteFileSync(filePath, `${prefix}\n\n${trimmedNotes}\n`, { mode: 0o600 });
     return filePath;
   }
 

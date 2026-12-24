@@ -28,6 +28,7 @@ import {
 } from '../agents/prompts.js';
 import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
+import { resolveThreadDurableDirectory } from '../agents/types.js';
 import {
   StreamingReplyCardSession,
   defaultStreamingReplyFoldRegistry,
@@ -114,6 +115,15 @@ function decodeSessionKey(encoded: string): string | undefined {
     return raw;
   } catch {
     return undefined;
+  }
+}
+
+async function isRegularFile(filePath: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(filePath);
+    return stat.isFile();
+  } catch {
+    return false;
   }
 }
 
@@ -295,7 +305,7 @@ export class FeishuBotSessionManager {
   private readonly sessionQueues = new Map<string, Promise<unknown>>();
   private readonly unboundSessionsByChat = new Map<
     string,
-    Map<string, { readonly key: string; readonly storageDir: string }>
+    Map<string, { readonly key: string; readonly threadId: string; readonly storageDir: string }>
   >();
   private workflowSkillsDir: string | undefined;
 
@@ -817,7 +827,7 @@ export class FeishuBotSessionManager {
         chatMap = new Map();
         this.unboundSessionsByChat.set(turn.chatId, chatMap);
       }
-      chatMap.set(key, { key, storageDir });
+      chatMap.set(key, { key, threadId: turn.threadId, storageDir });
 
       const tokenPayload: Omit<BotTurnTokenPayload, 'exp'> = {
         scope: 'unbound_group',
@@ -856,7 +866,7 @@ export class FeishuBotSessionManager {
 
           const boundNow = this.store.findProjectByChatId(turn.chatId);
           if (boundNow) {
-            await this.cleanupUnboundChatSessions(turn.chatId);
+            await this.cleanupUnboundChatSessions(turn.chatId, boundNow.name);
             return {
               text:
                 replyText.trim() ||
@@ -870,26 +880,52 @@ export class FeishuBotSessionManager {
   }
 
   /**
-   * Closes and deletes all temporary `SPECOVO_HOME/durable/unbound/` session directories
-   * belonging to `chatId` once `specovo-bot init` binds the group.
+   * Closes all active in-memory unbound `Harness` handles for `chatId` (flushing JSONL to disk),
+   * migrates any unbound thread durable session(s) into `projects/<boundProjectId>/durable/<base64url(threadId)>/`
+   * when `boundProjectId` is provided, and deletes the temporary `SPECOVO_HOME/durable/unbound/` directories.
    */
-  public async cleanupUnboundChatSessions(chatId: string): Promise<void> {
+  public async cleanupUnboundChatSessions(
+    chatId: string,
+    boundProjectId?: string,
+  ): Promise<void> {
     const cleanChatId = chatId.trim();
     if (!cleanChatId) {
       return;
     }
+    const cleanProjectId = boundProjectId?.trim() || undefined;
     const unboundRoot = path.join(this.store.paths.globalDurableDir, 'unbound');
     const tracked = this.unboundSessionsByChat.get(cleanChatId);
     this.unboundSessionsByChat.delete(cleanChatId);
 
-    const dirsToDelete = new Set<string>();
+    // 1. Close all active in-memory unbound Harness handles for `chatId` FIRST so all
+    //    `pi-durable` JSONL writes (`main.jsonl`, `doc-*.jsonl`) are flushed cleanly to disk.
+    const dirsToProcess = new Map<string, string | undefined>();
+    const closedKeys = new Set<string>();
     if (tracked) {
       for (const entry of tracked.values()) {
         await this.closeSession(entry.key);
-        dirsToDelete.add(entry.storageDir);
+        closedKeys.add(entry.key);
+        const safeDir = assertPathWithinBoundary(unboundRoot, entry.storageDir);
+        dirsToProcess.set(safeDir, entry.threadId.trim() || undefined);
+      }
+    }
+    const keyPrefix = `unbound:${cleanChatId}:`;
+    for (const key of [...this.sessions.keys()]) {
+      if (key.startsWith(keyPrefix) && !closedKeys.has(key)) {
+        const active = this.sessions.get(key);
+        await this.closeSession(key);
+        closedKeys.add(key);
+        if (active) {
+          const safeDir = assertPathWithinBoundary(unboundRoot, active.storageDir);
+          const threadId = key.slice(keyPrefix.length).trim() || undefined;
+          if (!dirsToProcess.has(safeDir)) {
+            dirsToProcess.set(safeDir, threadId);
+          }
+        }
       }
     }
 
+    // 2. Discover any persisted unbound directories on disk matching `${cleanChatId}:<threadId>`.
     try {
       const entries = await fs.readdir(unboundRoot, { withFileTypes: true });
       for (const entry of entries) {
@@ -902,16 +938,53 @@ export class FeishuBotSessionManager {
             unboundRoot,
             path.join(unboundRoot, entry.name),
           );
-          dirsToDelete.add(fullDir);
+          const threadId = decoded.slice(cleanChatId.length + 1).trim() || undefined;
+          if (!dirsToProcess.has(fullDir) || (!dirsToProcess.get(fullDir) && threadId)) {
+            dirsToProcess.set(fullDir, threadId);
+          }
         }
       }
     } catch {
       // Unbound root may not exist yet.
     }
 
-    for (const dir of dirsToDelete) {
+    // 3. Migrate each unbound thread session into `projects/<boundProjectId>/durable/<base64url(threadId)>/`
+    //    BEFORE deleting the temporary unbound directory.
+    for (const [safeDir, threadId] of dirsToProcess.entries()) {
+      if (cleanProjectId && threadId) {
+        try {
+          const targetBoundDir = resolveThreadDurableDirectory(
+            this.store.homeDir,
+            cleanProjectId,
+            threadId,
+          );
+          const hasUnboundMain = await isRegularFile(path.join(safeDir, 'main.jsonl'));
+          const hasTargetMain = await isRegularFile(path.join(targetBoundDir, 'main.jsonl'));
+          if (hasUnboundMain && !hasTargetMain) {
+            await fs.mkdir(path.dirname(targetBoundDir), { recursive: true, mode: 0o700 });
+            try {
+              await fs.rename(safeDir, targetBoundDir);
+            } catch (renameErr) {
+              const code = (renameErr as NodeJS.ErrnoException)?.code;
+              if (code === 'EXDEV' || code === 'EEXIST' || code === 'ENOTEMPTY') {
+                await fs.mkdir(targetBoundDir, { recursive: true, mode: 0o700 });
+                await fs.cp(safeDir, targetBoundDir, { recursive: true, force: true });
+              } else {
+                throw renameErr;
+              }
+            }
+          }
+        } catch (error) {
+          this.logger?.warn('Failed to migrate unbound durable session to bound project', {
+            chatId: cleanChatId,
+            projectId: cleanProjectId,
+            threadId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
       try {
-        const safeDir = assertPathWithinBoundary(unboundRoot, dir);
         await fs.rm(safeDir, { recursive: true, force: true });
       } catch (error) {
         this.logger?.warn('Failed to clean temporary unbound durable session directory', {
