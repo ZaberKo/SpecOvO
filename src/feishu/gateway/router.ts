@@ -13,9 +13,12 @@ import {
   SAFE_IDENTIFIER_PATTERN,
   type SpecovoPaths,
 } from "../../storage/paths.js";
+import { STREAMING_CARD_ACTIONS } from "../cards/streaming-card.js";
 import { sanitizeFeishuErrorMessage } from "../safe-error.js";
 import type {
   FeishuBotConfig,
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
   FeishuIncomingMessageEvent,
   FeishuProjectBinding,
   FeishuProjectStoreAdapter,
@@ -93,6 +96,16 @@ export type BindUnboundGroupProjectResult =
       readonly reason: string;
     };
 
+export interface StreamingStopRequest {
+  readonly scope: "bound_group" | "dm" | "unbound_group";
+  readonly operatorId: string;
+  readonly projectId?: string;
+  readonly chatId?: string;
+  readonly threadId?: string;
+  readonly openId?: string;
+  readonly event: FeishuCardActionTriggerEvent;
+}
+
 export interface FeishuThreadRouterOptions {
   store: FeishuProjectStoreAdapter;
   roleSync: GroupRoleSynchronizer;
@@ -103,6 +116,9 @@ export interface FeishuThreadRouterOptions {
   onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
   onUnboundGroupTurn?: (turn: UnboundGroupTurn) => void | Promise<void>;
   onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
+  onStreamingStop?: (
+    request: StreamingStopRequest,
+  ) => FeishuCardActionResponse | void | Promise<FeishuCardActionResponse | void>;
   preInitBlockMessage?: string;
   unboundNonAdminReplyMessage?: string;
   dedupMaxEntries?: number;
@@ -432,6 +448,7 @@ export class FeishuThreadRouter {
   private readonly onDirectMessage?: (dm: DirectMessageEvent) => void | Promise<void>;
   private readonly onUnboundGroupTurn?: (turn: UnboundGroupTurn) => void | Promise<void>;
   private readonly onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
+  private readonly onStreamingStop?: FeishuThreadRouterOptions["onStreamingStop"];
   private readonly preInitBlockMessage?: string;
   private readonly unboundNonAdminReplyMessage: string;
   private readonly dedupMaxEntries: number;
@@ -456,6 +473,7 @@ export class FeishuThreadRouter {
     this.onDirectMessage = options.onDirectMessage;
     this.onUnboundGroupTurn = options.onUnboundGroupTurn;
     this.onProjectRegistered = options.onProjectRegistered;
+    this.onStreamingStop = options.onStreamingStop;
     this.preInitBlockMessage = options.preInitBlockMessage;
     this.unboundNonAdminReplyMessage =
       options.unboundNonAdminReplyMessage ?? DEFAULT_UNBOUND_NON_ADMIN_REPLY;
@@ -546,6 +564,158 @@ export class FeishuThreadRouter {
 
   isManagedThread(projectId: string, threadOrRootId: string): boolean {
     return this.getAliasMap(projectId).has(threadOrRootId.trim());
+  }
+
+  /**
+   * Resolves any Feishu `thread_id` or `message_id` alias back to the canonical thread ID
+   * tracked for `projectId` (or returns `threadOrAliasId` trimmed when already canonical).
+   */
+  resolveCanonicalThreadId(projectId: string, threadOrAliasId: string): string | undefined {
+    const clean = threadOrAliasId.trim();
+    if (!clean) {
+      return undefined;
+    }
+    return this.getAliasMap(projectId).get(clean) ?? clean;
+  }
+
+  /**
+   * Routes `STREAMING_CARD_ACTIONS.STOP` (`stream.stop`) callbacks with live RBAC verification
+   * (any bound-group Member/Maintainer in bound groups, Global Admin in DM, Group Maintainer
+   * in unbound groups) and canonical thread resolution.
+   */
+  async handleStreamingStopAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse> {
+    const value = event.action?.value ?? {};
+    const action = typeof value.action === "string" ? value.action : "";
+    if (action !== STREAMING_CARD_ACTIONS.STOP) {
+      return {
+        toast: { type: "warning", content: "Unrecognized streaming card action." },
+      };
+    }
+
+    const operatorId = event.operator?.open_id?.trim() ?? "";
+    if (!operatorId) {
+      return {
+        toast: { type: "error", content: "Cannot verify operator identity." },
+      };
+    }
+
+    const rawScope = typeof value.scope === "string" ? value.scope.trim() : "";
+    const rawProjectId = typeof value.projectId === "string" ? value.projectId.trim() : "";
+    const rawChatId =
+      (typeof value.chatId === "string" ? value.chatId.trim() : "") ||
+      event.context?.open_chat_id?.trim() ||
+      "";
+    const rawThreadId = typeof value.threadId === "string" ? value.threadId.trim() : "";
+    const rawOpenId = typeof value.openId === "string" ? value.openId.trim() : "";
+
+    let scope: "bound_group" | "dm" | "unbound_group";
+    let projectId = rawProjectId;
+    if (rawScope === "dm" || rawScope === "unbound_group" || rawScope === "bound_group") {
+      scope = rawScope;
+    } else if (projectId) {
+      scope = "bound_group";
+    } else if (rawChatId) {
+      const bound = await this.findProjectByChatId(rawChatId);
+      if (bound) {
+        projectId = bound.name;
+        scope = "bound_group";
+      } else {
+        scope = "unbound_group";
+      }
+    } else {
+      scope = "dm";
+    }
+
+    if (scope === "bound_group") {
+      if (!projectId && rawChatId) {
+        projectId = (await this.findProjectByChatId(rawChatId))?.name ?? "";
+      }
+      if (!projectId) {
+        return {
+          toast: { type: "error", content: "Unknown project for streaming stop request." },
+        };
+      }
+      const role = await this.roleSync.resolveUserRole(projectId, operatorId);
+      if (!role) {
+        return {
+          toast: {
+            type: "error",
+            content: "Permission denied: Only project group members may stop execution.",
+          },
+        };
+      }
+      const canonicalThreadId = rawThreadId
+        ? this.resolveCanonicalThreadId(projectId, rawThreadId)
+        : undefined;
+      const customRes = await this.onStreamingStop?.({
+        scope: "bound_group",
+        operatorId,
+        projectId,
+        ...(rawChatId ? { chatId: rawChatId } : {}),
+        ...(canonicalThreadId ? { threadId: canonicalThreadId } : {}),
+        event,
+      });
+      return customRes ?? { toast: { type: "info", content: "Stopped current execution" } };
+    }
+
+    if (scope === "dm") {
+      const feishuConfig = await this.safeReadFeishuConfig();
+      if (!feishuConfig || !isGlobalAdmin(feishuConfig, operatorId)) {
+        return {
+          toast: {
+            type: "error",
+            content: "Permission denied: Only Global Admins may stop DM execution.",
+          },
+        };
+      }
+      const customRes = await this.onStreamingStop?.({
+        scope: "dm",
+        operatorId,
+        ...(rawOpenId ? { openId: rawOpenId } : {}),
+        ...(rawChatId ? { chatId: rawChatId } : {}),
+        event,
+      });
+      return customRes ?? { toast: { type: "info", content: "Stopped current execution" } };
+    }
+
+    // `unbound_group`
+    const isMaintainer = rawChatId
+      ? await this.roleSync.isChatMaintainerLive(rawChatId, operatorId)
+      : false;
+    if (!isMaintainer) {
+      return {
+        toast: {
+          type: "error",
+          content: "Permission denied: Only a Group Maintainer may stop initialization.",
+        },
+      };
+    }
+    const unboundCanonical = rawChatId && rawThreadId
+      ? this.getUnboundAliasMap(rawChatId).get(rawThreadId) ?? rawThreadId
+      : rawThreadId || undefined;
+    const customRes = await this.onStreamingStop?.({
+      scope: "unbound_group",
+      operatorId,
+      ...(rawChatId ? { chatId: rawChatId } : {}),
+      ...(unboundCanonical ? { threadId: unboundCanonical } : {}),
+      event,
+    });
+    return customRes ?? { toast: { type: "info", content: "Stopped current execution" } };
+  }
+
+  /**
+   * Handles streaming card callbacks dispatched through the thread router.
+   */
+  async handleCardAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse | undefined> {
+    const action = typeof event.action?.value?.action === "string" ? event.action.value.action : "";
+    if (action === STREAMING_CARD_ACTIONS.STOP) {
+      return this.handleStreamingStopAction(event);
+    }
+    return undefined;
   }
 
   private getUnboundAliasMap(chatId: string): Map<string, string> {

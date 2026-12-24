@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
+import { BACKGROUND_CONTEXT, withAbortSignal } from '@earendil-works/chord/context';
 import { contentText, type Models } from '@earendil-works/pi-ai';
 import {
   AssistantEntry,
@@ -34,6 +34,7 @@ import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
 import { resolveThreadDurableDirectory } from '../agents/types.js';
 import {
+  STREAMING_CARD_ACTIONS,
   StreamingReplyCardSession,
   defaultStreamingReplyFoldRegistry,
   type StreamingReplyFoldRegistry,
@@ -46,6 +47,8 @@ import {
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import type {
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
   FeishuSdkClient,
   UnboundGroupTurn,
 } from '../feishu/types.js';
@@ -58,6 +61,7 @@ import {
   type SpecovoStore,
 } from '../storage/index.js';
 import type { BotControlServer, BotTurnTokenPayload } from './bot-control.js';
+import { registerAuxStreamingStopHandler } from './thread-messaging.js';
 import type { WorkflowLogger } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -88,10 +92,22 @@ interface ActiveDurableSession {
   cwd: string;
   activeTurns: number;
   idleTimer?: NodeJS.Timeout;
+  activeAbortController?: AbortController;
+  interruptedByStop: boolean;
   currentTurnEnv: Record<string, string>;
   currentToolStepHandler?: (stepDescription: string) => Promise<void>;
   currentTextSnapshotHandler?: (fullTextSoFar: string) => void;
   currentTurnEventHandler?: StreamingTurnEventHandler;
+}
+
+interface ActiveBotStreamingEntry {
+  readonly key: string;
+  readonly scope: 'dm' | 'unbound_group';
+  readonly senderId: string;
+  readonly openId?: string;
+  readonly chatId?: string;
+  readonly threadId?: string;
+  readonly streamSession: StreamingReplyCardSession;
 }
 
 function supportsStreamingCards(client: FeishuSdkClient): boolean {
@@ -353,10 +369,12 @@ export class FeishuBotSessionManager {
 
   private readonly sessions = new Map<string, ActiveDurableSession>();
   private readonly sessionQueues = new Map<string, Promise<unknown>>();
+  private readonly activeStreamingEntries = new Map<string, ActiveBotStreamingEntry>();
   private readonly unboundSessionsByChat = new Map<
     string,
     Map<string, { readonly key: string; readonly threadId: string; readonly storageDir: string }>
   >();
+  private readonly unregisterStopHandler: () => void;
   private workflowSkillsDir: string | undefined;
 
   public constructor(options: FeishuBotSessionManagerOptions) {
@@ -369,6 +387,9 @@ export class FeishuBotSessionManager {
     this.idleTimeoutMsOverride = options.idleTimeoutMs;
     this.foldRegistry = options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
     this.logger = options.logger;
+    this.unregisterStopHandler = registerAuxStreamingStopHandler((event) =>
+      this.tryHandleStreamingStopAction(event),
+    );
   }
 
   public isSessionActiveInMemory(key: string): boolean {
@@ -810,6 +831,7 @@ export class FeishuBotSessionManager {
       conversation,
       cwd,
       activeTurns: 0,
+      interruptedByStop: false,
       currentTurnEnv: params.initialTurnEnv,
     };
     sessionRef.current = active;
@@ -825,7 +847,7 @@ export class FeishuBotSessionManager {
     onToolStep?: (stepDescription: string) => Promise<void>,
     onTextSnapshot?: (fullTextSoFar: string) => void,
     onTurnEvent?: StreamingTurnEventHandler,
-  ): Promise<string> {
+  ): Promise<{ readonly text: string; readonly interrupted: boolean }> {
     this.cancelIdleTimer(session);
     session.activeTurns += 1;
     session.cwd = os.tmpdir();
@@ -833,6 +855,9 @@ export class FeishuBotSessionManager {
     session.currentToolStepHandler = onToolStep;
     session.currentTextSnapshotHandler = onTextSnapshot;
     session.currentTurnEventHandler = onTurnEvent;
+    session.interruptedByStop = false;
+    const turnAbortController = new AbortController();
+    session.activeAbortController = turnAbortController;
 
     // Refresh model, runtime options, and cwd on every turn for Global Config Card updates and host migrations.
     const effective = resolveEffectiveConfigFromLayers({
@@ -854,11 +879,19 @@ export class FeishuBotSessionManager {
         BACKGROUND_CONTEXT,
       );
 
+      const submitCtx = withAbortSignal(turnAbortController.signal, BACKGROUND_CONTEXT);
       const submission = await session.conversation.submit(
         { type: 'input', content: prompt },
-        BACKGROUND_CONTEXT,
+        submitCtx,
       );
       const settled = await submission.wait(BACKGROUND_CONTEXT);
+      if (
+        session.interruptedByStop ||
+        turnAbortController.signal.aborted ||
+        (settled.status === 'unanswered' && settled.reason === 'aborted')
+      ) {
+        return { text: '', interrupted: true };
+      }
       if (settled.status !== 'done' || settled.type !== 'input') {
         const reason =
           'reason' in settled && typeof settled.reason === 'string' && settled.reason.trim()
@@ -886,14 +919,20 @@ export class FeishuBotSessionManager {
         (message.stopReason === 'error' || message.stopReason === 'aborted') &&
         text.length === 0
       ) {
+        if (session.interruptedByStop || message.stopReason === 'aborted') {
+          return { text: '', interrupted: true };
+        }
         const detail =
           typeof message.errorMessage === 'string' && message.errorMessage.trim().length > 0
             ? message.errorMessage.trim()
             : `Model turn ended with stopReason=${message.stopReason}.`;
         throw new Error(detail);
       }
-      return text;
+      return { text, interrupted: false };
     } finally {
+      if (session.activeAbortController === turnAbortController) {
+        session.activeAbortController = undefined;
+      }
       session.activeTurns = Math.max(0, session.activeTurns - 1);
       session.currentToolStepHandler = undefined;
       session.currentTextSnapshotHandler = undefined;
@@ -905,11 +944,130 @@ export class FeishuBotSessionManager {
   }
 
   /**
+   * Handles `[ Stop ]` (`STREAMING_CARD_ACTIONS.STOP`) callbacks targeting an active
+   * DM (`Global Admin`) or unbound-group streaming reply card.
+   */
+  public async handleCardAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse> {
+    const res = await this.tryHandleStreamingStopAction(event);
+    if (res) {
+      return res;
+    }
+    return {
+      toast: { type: 'info', content: 'Stopped current execution' },
+    };
+  }
+
+  private async tryHandleStreamingStopAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse | undefined> {
+    const value = event.action?.value ?? {};
+    const action = typeof value.action === 'string' ? value.action : '';
+    if (action !== STREAMING_CARD_ACTIONS.STOP) {
+      return undefined;
+    }
+
+    const scope = typeof value.scope === 'string' ? value.scope.trim() : '';
+    const rawSessionKey =
+      typeof value.sessionKey === 'string' ? value.sessionKey.trim() : '';
+    const openMessageId = event.context?.open_message_id?.trim() ?? '';
+
+    let entry: ActiveBotStreamingEntry | undefined = rawSessionKey
+      ? this.activeStreamingEntries.get(rawSessionKey)
+      : undefined;
+
+    if (!entry && scope === 'dm' && typeof value.openId === 'string' && value.openId.trim()) {
+      entry = this.activeStreamingEntries.get(`dm:${value.openId.trim()}`);
+    }
+    if (
+      !entry &&
+      scope === 'unbound_group' &&
+      typeof value.chatId === 'string' &&
+      typeof value.threadId === 'string'
+    ) {
+      entry = this.activeStreamingEntries.get(
+        `unbound:${value.chatId.trim()}:${value.threadId.trim()}`,
+      );
+    }
+    if (!entry && openMessageId) {
+      for (const candidate of this.activeStreamingEntries.values()) {
+        if (candidate.streamSession.getMessageId() === openMessageId) {
+          entry = candidate;
+          break;
+        }
+      }
+    }
+
+    if (!entry && scope !== 'dm' && scope !== 'unbound_group') {
+      return undefined;
+    }
+
+    const operatorId = event.operator?.open_id?.trim() ?? '';
+    if (!operatorId) {
+      return {
+        toast: { type: 'error', content: 'Cannot verify operator identity.' },
+      };
+    }
+
+    const effectiveScope = entry?.scope ?? (scope as 'dm' | 'unbound_group');
+    if (effectiveScope === 'dm') {
+      if (!this.isGlobalAdmin(operatorId)) {
+        return {
+          toast: {
+            type: 'error',
+            content: 'Permission denied: Only Global Admins may stop DM execution.',
+          },
+        };
+      }
+    } else if (effectiveScope === 'unbound_group') {
+      const allowed =
+        this.isGlobalAdmin(operatorId) ||
+        (entry !== undefined && operatorId === entry.senderId);
+      if (!allowed) {
+        return {
+          toast: {
+            type: 'error',
+            content: 'Permission denied: Only a Group Maintainer may stop initialization.',
+          },
+        };
+      }
+    }
+
+    if (entry) {
+      this.activeStreamingEntries.delete(entry.key);
+      const durableSession = this.sessions.get(entry.key);
+      if (durableSession) {
+        durableSession.interruptedByStop = true;
+        durableSession.activeAbortController?.abort(new Error('Interrupted by user stop request'));
+        // Race conversation.abort against a short 500ms budget so card.action.trigger always
+        // responds to Feishu well within its 3-second callback limit even if an upstream HTTP
+        // stream is slow to close.
+        await Promise.race([
+          durableSession.conversation
+            .abort(BACKGROUND_CONTEXT, { background: true })
+            .catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 500)),
+        ]);
+      }
+      if (!entry.streamSession.isClosed()) {
+        await entry.streamSession.interrupt().catch(() => undefined);
+      }
+    }
+
+    return {
+      toast: { type: 'info', content: 'Stopped current execution' },
+    };
+  }
+
+  /**
    * Executes a DM or unbound-group turn using the exact same CardKit 2.0 Markdown
-   * `StreamingReplyCardSession` (with authentic TextFold zoom registration) used by
+   * `StreamingReplyCardSession` (with running `[ Stop ]` interrupt support) used by
    * bound project groups, falling back to plain text only on minimal mock clients.
    */
   private async deliverStreamingTurn(params: {
+    readonly sessionKey: string;
+    readonly senderId: string;
     readonly target:
       | { readonly kind: 'dm'; readonly openId: string }
       | {
@@ -922,18 +1080,21 @@ export class FeishuBotSessionManager {
       onToolStep: (stepDescription: string) => Promise<void>,
       onTextSnapshot: (fullTextSoFar: string) => void,
       onTurnEvent: StreamingTurnEventHandler,
-    ) => Promise<{ readonly text: string }>;
+    ) => Promise<{ readonly text: string; readonly interrupted?: boolean }>;
   }): Promise<string> {
     const client = this.getClient();
     const canStream = supportsStreamingCards(client);
 
     if (!canStream) {
       try {
-        const { text } = await params.runTurn(
+        const { text, interrupted } = await params.runTurn(
           async () => undefined,
           () => undefined,
           async () => undefined,
         );
+        if (interrupted) {
+          return '';
+        }
         const clean = text.trim();
         if (clean) {
           if (params.target.kind === 'dm') {
@@ -989,8 +1150,23 @@ export class FeishuBotSessionManager {
       }
     }
 
+    const stopActionPayload: Record<string, unknown> =
+      params.target.kind === 'dm'
+        ? {
+            scope: 'dm',
+            openId: params.target.openId,
+            sessionKey: params.sessionKey,
+          }
+        : {
+            scope: 'unbound_group',
+            chatId: params.target.chatId,
+            threadId: params.target.threadId,
+            sessionKey: params.sessionKey,
+          };
+
     const streamSession = new StreamingReplyCardSession(client, {
       foldRegistry: this.foldRegistry,
+      stopActionPayload,
     });
     const started = await streamSession.start(
       params.target.kind === 'dm'
@@ -998,11 +1174,13 @@ export class FeishuBotSessionManager {
             receiveOpenId: params.target.openId,
             initialStatus: 'Thinking...',
             foldRegistry: this.foldRegistry,
+            stopActionPayload,
           }
         : {
             replyToMessageId: params.target.replyToMessageId,
             initialStatus: 'Thinking...',
             foldRegistry: this.foldRegistry,
+            stopActionPayload,
           },
     );
     if (params.target.kind === 'unbound_thread') {
@@ -1022,8 +1200,19 @@ export class FeishuBotSessionManager {
       }
     }
 
+    const streamingEntry: ActiveBotStreamingEntry = {
+      key: params.sessionKey,
+      scope: params.target.kind === 'dm' ? 'dm' : 'unbound_group',
+      senderId: params.senderId,
+      ...(params.target.kind === 'dm'
+        ? { openId: params.target.openId }
+        : { chatId: params.target.chatId, threadId: params.target.threadId }),
+      streamSession,
+    };
+    this.activeStreamingEntries.set(params.sessionKey, streamingEntry);
+
     try {
-      const { text } = await params.runTurn(
+      const { text, interrupted } = await params.runTurn(
         async (stepDescription: string) => {
           await streamSession.reportToolStep(stepDescription);
         },
@@ -1034,6 +1223,12 @@ export class FeishuBotSessionManager {
           await streamSession.handleTurnEvent(event);
         },
       );
+      if (interrupted || streamSession.isClosed()) {
+        if (!streamSession.isClosed()) {
+          await streamSession.interrupt().catch(() => undefined);
+        }
+        return '';
+      }
       const finalText = text.trim() || 'Completed.';
       if (!streamSession.hasBlocks()) {
         await streamSession.streamText(finalText);
@@ -1046,8 +1241,14 @@ export class FeishuBotSessionManager {
         error: error instanceof Error ? error.message : String(error),
       });
       const fallback = `Sorry, I couldn't process that right now (${sanitizeFeishuErrorMessage(error)}).`;
-      await streamSession.complete(fallback).catch(() => undefined);
+      if (!streamSession.isClosed()) {
+        await streamSession.complete(fallback).catch(() => undefined);
+      }
       return fallback;
+    } finally {
+      if (this.activeStreamingEntries.get(params.sessionKey) === streamingEntry) {
+        this.activeStreamingEntries.delete(params.sessionKey);
+      }
     }
   }
 
@@ -1089,6 +1290,8 @@ export class FeishuBotSessionManager {
       const instructions = buildGlobalAdminDmSystemPrompt(botMention);
 
       return this.deliverStreamingTurn({
+        sessionKey: key,
+        senderId: dm.senderId,
         target: { kind: 'dm', openId: dm.senderId },
         runTurn: async (onToolStep, onTextSnapshot, onTurnEvent) => {
           const session = await this.getOrOpenSession({
@@ -1097,7 +1300,7 @@ export class FeishuBotSessionManager {
             instructions,
             initialTurnEnv: turnEnv,
           });
-          const text = await this.runTurnOnSession(
+          return this.runTurnOnSession(
             session,
             dm.text,
             turnEnv,
@@ -1106,7 +1309,6 @@ export class FeishuBotSessionManager {
             onTextSnapshot,
             onTurnEvent,
           );
-          return { text };
         },
       });
     });
@@ -1145,6 +1347,8 @@ export class FeishuBotSessionManager {
       const instructions = buildUnboundGroupMaintainerSystemPrompt(botMention);
 
       return this.deliverStreamingTurn({
+        sessionKey: key,
+        senderId: turn.senderId,
         target: {
           kind: 'unbound_thread',
           chatId: turn.chatId,
@@ -1159,7 +1363,7 @@ export class FeishuBotSessionManager {
             initialTurnEnv: turnEnv,
             unboundChatId: turn.chatId,
           });
-          const replyText = await this.runTurnOnSession(
+          const { text: replyText, interrupted } = await this.runTurnOnSession(
             session,
             turn.text || 'hi',
             turnEnv,
@@ -1168,6 +1372,9 @@ export class FeishuBotSessionManager {
             onTextSnapshot,
             onTurnEvent,
           );
+          if (interrupted) {
+            return { text: '', interrupted: true };
+          }
 
           const boundNow = this.store.findProjectByChatId(turn.chatId);
           if (boundNow) {
@@ -1310,6 +1517,14 @@ export class FeishuBotSessionManager {
   }
 
   public async dispose(): Promise<void> {
+    this.unregisterStopHandler();
+    const activeEntries = [...this.activeStreamingEntries.values()];
+    this.activeStreamingEntries.clear();
+    await Promise.allSettled(
+      activeEntries.map((e) =>
+        e.streamSession.isClosed() ? Promise.resolve() : e.streamSession.interrupt(),
+      ),
+    );
     const keys = [...this.sessions.keys()];
     await Promise.all(keys.map((key) => this.closeSession(key)));
   }

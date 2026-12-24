@@ -1215,15 +1215,19 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       );
 
       // 1. Thread T1 (`om_t1_root`): Start Workflow #1 (`feat-v1`), record temporary coder override
-      //    via `spawn_subagent({ coderOverride: { harness: 'codex', model: 'o3-mini' } })`, and submit zero-code plan for fast merge.
+      //    on `feat-v1`, run a `subagent_spawn` check, and submit zero-code plan for fast merge.
       faux.setResponses([
         // Orchestrator starts `feat-v1`
         fauxAssistantMessage(
           [fauxToolCall('bash', { command: 'specovo-bot start feat-v1' })],
           { stopReason: 'toolUse' },
         ),
-        // Orchestrator calls sync spawn_subagent with temporary coderOverride -> persists on thread + feat-v1!
+        // Orchestrator authors change files and persists temporary coder override on `feat-v1` before publishing Plan Approval Card
         async () => {
+          store.updateWorkflowState('multi-wf-app', 'feat-v1', (cur) => ({
+            ...cur,
+            coder: { harness: 'codex', model: 'o3-mini' },
+          }));
           await fs.mkdir(path.join(wt1, 'spec', 'changes', 'feat-v1', 'specs', 'core'), {
             recursive: true,
           });
@@ -1241,28 +1245,13 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
           await runGit(wt1, ['commit', '-m', 'plan(feat-v1): author v1 change']);
           return fauxAssistantMessage(
             [
-              fauxToolCall('spawn_subagent', {
-                task: 'Confirm feat-v1 plan layout.',
-                mode: 'sync',
-                readOnly: true,
-                label: 'check-v1',
-                coderOverride: { harness: 'codex', model: 'o3-mini' },
+              fauxToolCall('bash', {
+                command: `specovo-bot card approval --phase plan --file ${plan1File}`,
               }),
             ],
             { stopReason: 'toolUse' },
           );
         },
-        // Sync Subagent response
-        fauxAssistantMessage('Verified feat-v1 change layout.'),
-        // Orchestrator publishes Plan Approval Card
-        fauxAssistantMessage(
-          [
-            fauxToolCall('bash', {
-              command: `specovo-bot card approval --phase plan --file ${plan1File}`,
-            }),
-          ],
-          { stopReason: 'toolUse' },
-        ),
         fauxAssistantMessage('Started `feat-v1` with codex/o3-mini override and posted Plan Review.'),
       ]);
 
@@ -1439,6 +1428,360 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       expect(effWf2.development.coder.harness).toBe('claude');
       expect(effWf2.development.coder.model).toBe('claude-sonnet-4-6');
       await expect(fs.access(wt2)).resolves.toBeUndefined();
+    } finally {
+      if (daemon.state !== 'stopped') {
+        await daemon.stop('cleanup');
+      }
+    }
+  }, 45_000);
+
+  it('exercises SpecovoDaemon end-to-end quiescent single-card streaming, specovo-bot stage apply/verify + automatic tasks.md progress, and [ Stop ] interrupt + send_message resume', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-e2e-quiescent-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const reposDir = path.join(tempRoot, 'repos');
+    const repoPath = path.join(reposDir, 'quiescent-app');
+    await fs.mkdir(repoPath, { recursive: true });
+    await runGit(repoPath, ['init', '-b', 'main']);
+    await runGit(repoPath, ['config', 'user.email', 'test@specovo.dev']);
+    await runGit(repoPath, ['config', 'user.name', 'SpecOvO Test']);
+    await fs.writeFile(path.join(repoPath, 'README.md'), '# Quiescent App\n', 'utf8');
+    await fs.mkdir(path.join(repoPath, 'spec', 'specs'), { recursive: true });
+    await fs.writeFile(path.join(repoPath, 'spec', 'OVERVIEW.md'), '# Overview\n', 'utf8');
+    await fs.writeFile(path.join(repoPath, 'spec', 'CONSTITUTION.md'), '# Constitution\n', 'utf8');
+    await runGit(repoPath, ['add', '-A']);
+    await runGit(repoPath, ['commit', '-m', 'chore: initial commit']);
+
+    const fauxOrch = fauxProvider({
+      provider: 'faux-q-orch',
+      models: [{ id: 'faux-q-orch-model' }],
+    });
+    const fauxSub = fauxProvider({
+      provider: 'faux-q-sub',
+      models: [{ id: 'faux-q-sub-model' }],
+    });
+    const models = createModels();
+    models.setProvider(fauxOrch.provider);
+    models.setProvider(fauxSub.provider);
+
+    const store = new SpecovoStore({
+      homeDir: specovoHome,
+      env: {
+        PATH: process.env.PATH,
+        HOME: tempRoot,
+        FEISHU_APP_SECRET: 'e2e-feishu-secret',
+        FAUX_API_KEY: 'e2e-api-key',
+      },
+    });
+    store.initializeSync(
+      {
+        ...createDefaultGlobalConfig(),
+        workflow: {
+          orchestrator: {
+            provider: 'faux-q-orch',
+            model: 'faux-q-orch-model',
+            apiKeyEnvVar: 'FAUX_API_KEY',
+          },
+          subagent: {
+            provider: 'faux-q-sub',
+            model: 'faux-q-sub-model',
+            apiKeyEnvVar: 'FAUX_API_KEY',
+          },
+          idleTimeoutMinutes: 30,
+        },
+        development: {
+          coder: { harness: 'claude', permission: 'auto' },
+          herdrIdleTimeoutMinutes: 15,
+        },
+      },
+      {
+        appId: 'cli_q_bot',
+        appSecretEnvVar: 'FEISHU_APP_SECRET',
+        domain: 'feishu',
+        reposDir,
+        globalAdmins: ['ou_global_admin'],
+      },
+    );
+    store.writeProjectConfig({
+      name: 'quiescent-app',
+      repoPath,
+      chatId: 'oc_q_group',
+      maintainers: ['ou_group_owner'],
+      members: ['ou_dev_member'],
+      initialized: true,
+    });
+    store.ensureProjectMemoryFile('quiescent-app');
+
+    const hub = createE2EFeishuHub({
+      oc_q_group: {
+        ownerId: 'ou_group_owner',
+        managers: [],
+        members: [
+          { member_id: 'ou_group_owner', name: 'Grace Owner' },
+          { member_id: 'ou_dev_member', name: 'Devon Member' },
+          { member_id: 'ou_global_bot', name: 'SpecOvO' },
+        ],
+      },
+    });
+
+    const signals = new EventEmitter() as EventEmitter & SignalTarget;
+    let runtimeRef!: SpecovoWorkflowRuntime;
+
+    let subagentBlocked!: () => void;
+    const subagentBlockedPromise = new Promise<void>((resolve) => {
+      subagentBlocked = resolve;
+    });
+    let releaseResumedSubagent!: () => void;
+    const resumedSubagentGate = new Promise<void>((resolve) => {
+      releaseResumedSubagent = resolve;
+    });
+
+    const daemon = new SpecovoDaemon({
+      homeDir: specovoHome,
+      env: {
+        PATH: process.env.PATH,
+        HOME: tempRoot,
+        FEISHU_APP_SECRET: 'e2e-feishu-secret',
+        FAUX_API_KEY: 'e2e-api-key',
+      },
+      logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      signals,
+      allowNode24: true,
+      workflow: {
+        models,
+        useHerdrSupervisor: false,
+        lazyChangeIntake: true,
+        progressHeartbeatIntervalMs: 40,
+        bashExecutor: async (req) => {
+          if (req.command === 'pause-for-stop') {
+            subagentBlocked();
+            return new Promise((resolve) => {
+              const abortNow = () =>
+                resolve({ exitCode: 130, stdout: '', stderr: 'aborted', cancelled: true });
+              if (req.signal?.aborted) {
+                abortNow();
+                return;
+              }
+              req.signal?.addEventListener('abort', abortNow, { once: true });
+            });
+          }
+          const { execFile } = await import('node:child_process');
+          const { promisify } = await import('node:util');
+          const execFileAsync = promisify(execFile);
+          try {
+            const { stdout, stderr } = await execFileAsync('/bin/bash', ['-c', req.command], {
+              cwd: req.cwd,
+              env: { ...process.env, ...req.env },
+            });
+            return { exitCode: 0, stdout, stderr };
+          } catch (err) {
+            const e = err as { code?: number; stdout?: string; stderr?: string };
+            return {
+              exitCode: typeof e.code === 'number' ? e.code : 1,
+              stdout: e.stdout ?? '',
+              stderr: e.stderr ?? String(err),
+            };
+          }
+        },
+        onRuntimeCreated: (rt) => {
+          runtimeRef = rt;
+        },
+      },
+      gatewayOverrides: {
+        createSdkClient: () => hub.client,
+        createWsClient: () => hub.wsClient,
+        createEventDispatcher: () =>
+          new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
+      },
+    });
+
+    await daemon.start();
+    const gateway = daemon.getGateway() as unknown as GlobalFeishuGateway;
+    const dispatcher = gateway.getGlobalConnection()!.eventDispatcher;
+
+    try {
+      const worktreePath = store.paths.worktreeDir('quiescent-app', 'stream-stage-e2e');
+      let spawnedId = '';
+
+      // 1. User mentions @Bot -> Orchestrator runs `specovo-bot start`, writes `tasks.md`,
+      //    runs `specovo-bot stage apply --note "Building module"`, and spawns a Subagent that pauses!
+      fauxOrch.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'specovo-bot start stream-stage-e2e' })],
+          { stopReason: 'toolUse' },
+        ),
+        async () => {
+          const changeDir = path.join(worktreePath, 'spec', 'changes', 'stream-stage-e2e');
+          await fs.mkdir(changeDir, { recursive: true });
+          await fs.writeFile(
+            path.join(changeDir, 'tasks.md'),
+            '- [ ] 1.1 Implement core\n- [ ] 1.2 Add verification\n',
+            'utf8',
+          );
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('bash', {
+                command: 'specovo-bot stage apply --note "Building module"',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        fauxAssistantMessage(
+          [
+            fauxToolCall('subagent_spawn', {
+              description: 'Run coder task',
+              task: 'Implement core module.',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        (ctx) => {
+          const match = /"id":"([a-z0-9]{6})"/.exec(JSON.stringify(ctx.messages.at(-1)));
+          if (match?.[1]) {
+            spawnedId = match[1];
+          }
+          return fauxAssistantMessage('Started coder subagent.');
+        },
+      ]);
+
+      fauxSub.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'pause-for-stop' })],
+          { stopReason: 'toolUse' },
+        ),
+        async () => {
+          await resumedSubagentGate;
+          const tasksFile = path.join(
+            worktreePath,
+            'spec',
+            'changes',
+            'stream-stage-e2e',
+            'tasks.md',
+          );
+          await fs.writeFile(
+            tasksFile,
+            '- [x] 1.1 Implement core\n- [x] 1.2 Add verification\n',
+            'utf8',
+          );
+          return fauxAssistantMessage('Implemented core and checked all tasks.');
+        },
+      ]);
+
+      await gateway.router.handleIncomingEvent({
+        event_id: 'evt_q_1',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_dev_member' } },
+        message: {
+          message_id: 'om_q_root',
+          chat_id: 'oc_q_group',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 build stream-stage-e2e' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_global_bot' } }],
+        },
+      });
+
+      await subagentBlockedPromise;
+      expect(spawnedId).toMatch(/^[a-z0-9]{6}$/);
+
+      const wfAfterApply = store.readWorkflowState('quiescent-app', 'stream-stage-e2e');
+      expect(wfAfterApply.stage).toBe('coding');
+      expect(JSON.stringify(hub.cards.get(wfAfterApply.progressCardId!))).toContain(
+        'Apply (0/2 tasks)',
+      );
+      expect(JSON.stringify(hub.cards.get(wfAfterApply.progressCardId!))).toContain(
+        'Building module',
+      );
+
+      // 2. Member clicks `[ Stop ]` via Feishu `card.action.trigger` -> interrupts Subagent non-destructively!
+      const stopRes = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_q_stop', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_dev_member' },
+            context: { open_chat_id: 'oc_q_group' },
+            action: {
+              value: {
+                action: STREAMING_CARD_ACTIONS.STOP,
+                scope: 'bound_group',
+                projectId: 'quiescent-app',
+                threadId: wfAfterApply.threadId,
+              },
+            },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(stopRes.toast).toEqual({ type: 'info', content: 'Stopped current execution' });
+      expect(
+        runtimeRef.orchestrator
+          .getThreadSubagentStatuses('quiescent-app', wfAfterApply.threadId)
+          .find((s) => s.id === spawnedId)?.status,
+      ).toBe('interrupted');
+      await expect(fs.access(worktreePath)).resolves.toBeUndefined();
+
+      // 3. Follow-up user message resumes Subagent via `send_message`, ticks tasks.md, and
+      //    Orchestrator transitions via `specovo-bot stage verify --note "All tasks verified"` on ONE single card!
+      const replyCardsBeforeResume = hub.threadReplies.filter((r) => Boolean(r.cardId)).length;
+      fauxOrch.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall('send_message', {
+              id: spawnedId,
+              message: 'Continue and finish all tasks.',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('Resumed coder subagent.'),
+        fauxAssistantMessage(
+          [
+            fauxToolCall('bash', {
+              command: 'specovo-bot stage verify --note "All tasks verified"',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('All tasks complete and stage moved to Verify.'),
+      ]);
+
+      await gateway.router.handleIncomingEvent({
+        event_id: 'evt_q_2',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_dev_member' } },
+        message: {
+          message_id: 'om_q_resume',
+          root_id: 'om_q_root',
+          thread_id: wfAfterApply.threadId,
+          chat_id: 'oc_q_group',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: 'Resume and finish the tasks' }),
+        },
+      });
+      releaseResumedSubagent();
+      await runtimeRef.gate.whenIdle();
+
+      // Strictly 1 card created for the entire resume -> subagent completion -> stage verify -> final reply flow!
+      const resumeCards = hub.threadReplies
+        .slice(replyCardsBeforeResume)
+        .filter((r) => Boolean(r.cardId));
+      expect(resumeCards).toHaveLength(1);
+      const resumeCardFinal = hub.cards.get(resumeCards[0]!.cardId!)!;
+      expect(resumeCardFinal.config?.streaming_mode).toBe(false);
+      const resumeCardJson = JSON.stringify(resumeCardFinal);
+      expect(resumeCardJson).not.toContain('str_stop_btn');
+      expect(resumeCardJson).toContain('✓ Subagent ');
+      expect(resumeCardJson).toContain(
+        'All tasks complete and stage moved to Verify.',
+      );
+
+      // Workflow Card reflects `verifying`, `Apply (2/2 tasks)`, `Tasks (2 / 2)`, and stage note!
+      const wfAfterVerify = store.readWorkflowState('quiescent-app', 'stream-stage-e2e');
+      expect(wfAfterVerify.stage).toBe('verifying');
+      const wfCardJson = JSON.stringify(hub.cards.get(wfAfterVerify.progressCardId!));
+      expect(wfCardJson).toContain('Apply (2/2 tasks)');
+      expect(wfCardJson).toContain('Tasks (2 / 2)');
+      expect(wfCardJson).toContain('All tasks verified');
     } finally {
       if (daemon.state !== 'stopped') {
         await daemon.stop('cleanup');

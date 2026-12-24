@@ -1032,4 +1032,210 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('handles DM [ Stop ] (stream.stop) with Global Admin RBAC and seals lingering streaming cards when abandoning a workflow', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'stop-dm-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    sb.store.writeProjectOverrideConfig('stop-dm-proj', {
+      workflow: {
+        subagent: {
+          provider: 'faux-auditor',
+          model: 'faux-auditor-model',
+          apiKeyEnvVar: 'FAUX_API_KEY',
+        },
+      },
+    });
+
+    const configPanel = new ConfigPanelController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+    });
+    const dashboard = new ProjectDashboardController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+    const botControl = new BotControlServer({
+      store: sb.store,
+      configPanel,
+      dashboard,
+    });
+    await botControl.start();
+
+    const sessions = new FeishuBotSessionManager({
+      store: sb.store,
+      models: sb.models,
+      botControl,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+
+    let dmTurnRunning!: () => void;
+    const dmTurnRunningPromise = new Promise<void>((resolve) => {
+      dmTurnRunning = resolve;
+    });
+    let releaseDmTurn!: () => void;
+    const dmTurnGate = new Promise<void>((resolve) => {
+      releaseDmTurn = resolve;
+    });
+
+    let subagentRunning!: () => void;
+    const subagentRunningPromise = new Promise<void>((resolve) => {
+      subagentRunning = resolve;
+    });
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      dashboard,
+      botControl,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async (req) => {
+        if (req.command === 'wait-abandon') {
+          subagentRunning();
+          return new Promise((resolve) => {
+            const onAbort = () =>
+              resolve({ exitCode: 130, stdout: '', stderr: 'aborted', cancelled: true });
+            if (req.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            req.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+    });
+
+    try {
+      // 1. DM [ Stop ] callback: non-admin denied, Global Admin interrupts active DM streaming card!
+      sb.fauxOrch.setResponses([
+        async () => {
+          dmTurnRunning();
+          await dmTurnGate;
+          return fauxAssistantMessage('Slow DM response.');
+        },
+      ]);
+
+      const dmPromise = sessions.handleDirectMessage({
+        projectId: '',
+        chatId: 'oc_p2p_admin',
+        messageId: 'om_dm_stop_1',
+        senderId: 'ou_admin_root',
+        text: 'slow status check',
+        timestamp: new Date().toISOString(),
+      });
+      await dmTurnRunningPromise;
+
+      const dmCardId = sb.feishu.dmMessages.at(-1)?.cardId!;
+      expect(JSON.stringify(sb.feishu.cards.get(dmCardId))).toContain('str_stop_btn');
+
+      // Non-admin cannot stop Global Admin's DM card (even routed via runtime.handleCardAction!)
+      const deniedDmStop = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        action: {
+          value: {
+            action: STREAMING_CARD_ACTIONS.STOP,
+            scope: 'dm',
+            openId: 'ou_admin_root',
+          },
+        },
+      });
+      expect(deniedDmStop.toast?.type).toBe('error');
+
+      // Global Admin stops the DM streaming card cleanly!
+      const okDmStop = await runtime.handleCardAction({
+        operator: { open_id: 'ou_admin_root' },
+        action: {
+          value: {
+            action: STREAMING_CARD_ACTIONS.STOP,
+            scope: 'dm',
+            openId: 'ou_admin_root',
+          },
+        },
+      });
+      expect(okDmStop.toast).toEqual({ type: 'info', content: 'Stopped current execution' });
+      releaseDmTurn();
+      await dmPromise;
+
+      const dmCardFinal = sb.feishu.cards.get(dmCardId)!;
+      expect(dmCardFinal.config?.streaming_mode).toBe(false);
+      expect(JSON.stringify(dmCardFinal)).not.toContain('str_stop_btn');
+
+      // 2. Abandoning a workflow stops running Subagents and seals any lingering open streaming card!
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'stop-dm-proj',
+        slug: 'abandon-open-card',
+        threadId: 'omt_abnd_card_1',
+        rootMessageId: 'om_abnd_card_1',
+        requesterId: 'ou_member_1',
+      });
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall('subagent_spawn', {
+              description: 'Pending coding run',
+              task: 'Run wait-abandon.',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('Spawned pending coding run.'),
+      ]);
+      sb.fauxAuditor.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'wait-abandon' })],
+          { stopReason: 'toolUse' },
+        ),
+      ]);
+
+      await runtime.handleRoutedTurn({
+        projectId: 'stop-dm-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_abnd_card_1',
+        rootMessageId: 'om_abnd_card_1',
+        messageId: 'om_abnd_card_1',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'Start coding run',
+        rawText: '@SpecOvO Start coding run',
+        timestamp: new Date().toISOString(),
+      });
+      await subagentRunningPromise;
+
+      const openWorkflowCardId = runtime.gate
+        .getStreamingCardRegistry()
+        .get('stop-dm-proj', 'omt_abnd_card_1')!
+        .getCardId()!;
+      expect(sb.feishu.cards.get(openWorkflowCardId)!.config?.streaming_mode).toBe(true);
+
+      await runtime.gate.abandonTask('stop-dm-proj', 'abandon-open-card', 'ou_member_1');
+
+      expect(
+        runtime.gate.getStreamingCardRegistry().get('stop-dm-proj', 'omt_abnd_card_1'),
+      ).toBeUndefined();
+      const sealedAfterAbandon = sb.feishu.cards.get(openWorkflowCardId)!;
+      expect(sealedAfterAbandon.config?.streaming_mode).toBe(false);
+      expect(JSON.stringify(sealedAfterAbandon)).not.toContain('str_stop_btn');
+      const statuses = runtime.orchestrator.getThreadSubagentStatuses(
+        'stop-dm-proj',
+        'omt_abnd_card_1',
+      );
+      expect(statuses.every((s) => s.status === 'stopped')).toBe(true);
+    } finally {
+      await sessions.dispose();
+      await runtime.dispose();
+      await botControl.close();
+    }
+  }, 25_000);
 });
