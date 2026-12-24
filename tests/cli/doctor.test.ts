@@ -123,12 +123,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
       'development/tdd',
       'development/fix-root-causes-and-clean',
     ]);
-    expect(skillsCheck.details?.harnessReferences).toEqual([
-      'subagent/coding-harnesses/references/claude.md',
-      'subagent/coding-harnesses/references/codex.md',
-      'subagent/coding-harnesses/references/agy.md',
-      'subagent/coding-harnesses/references/pi.md',
-    ]);
+    expect(skillsCheck.details?.harnessReferences).toBeUndefined();
 
     expect(
       probe.commands.some(
@@ -750,9 +745,14 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(fs.existsSync(path.join(postinstallHome, 'config.jsonc'))).toBe(true);
     expect(
       fs.existsSync(
-        path.join(postinstallHome, 'skills', 'subagent', 'coding-harnesses', 'references', 'pi.md'),
+        path.join(postinstallHome, 'skills', 'subagent', 'coding-harnesses', 'SKILL.md'),
       ),
     ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(postinstallHome, 'skills', 'subagent', 'coding-harnesses', 'references'),
+      ),
+    ).toBe(false);
 
     // 2. `specovo setup` writes `feishu.jsonc`, `config.jsonc`, and `0600` `.env` without echoing secrets!
     const setupOut = new MemoryStream();

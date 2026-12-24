@@ -10,7 +10,6 @@ import {
 } from '../../src/execution/index.js';
 import {
   ALL_PLATFORM_SKILLS,
-  CODING_HARNESS_REFERENCE_NAMES,
   CURATED_SKILL_NAMES,
   DEVELOPMENT_SKILLS,
   DEVELOPMENT_SKILL_NAMES,
@@ -33,7 +32,7 @@ import {
 } from '../../src/storage/index.js';
 
 describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, development) & Official herdr/lark-cli Skill Extraction', () => {
-  it('loads all 14 bundled skills (7 workflow + 1 subagent coding-harnesses with 4 references + 6 development) and enforces 15 / 10 / 6 visibility without legacy skills/cli/', async () => {
+  it('loads all 14 bundled skills (7 workflow + 1 single-file subagent coding-harnesses + 6 development) and enforces 15 / 10 / 6 visibility without legacy skills/cli/', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-skills-'));
     const homeDir = path.join(tmpRoot, 'specovo-home');
     const store = new SpecovoStore({ homeDir });
@@ -49,7 +48,6 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
       'feishu-control',
     ]);
     expect(SUBAGENT_SKILL_NAMES).toEqual(['coding-harnesses']);
-    expect(CODING_HARNESS_REFERENCE_NAMES).toEqual(['claude', 'codex', 'agy', 'pi']);
     expect(DEVELOPMENT_SKILL_NAMES).toEqual([
       'spec-apply',
       'spec-verify',
@@ -94,36 +92,31 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
       expect(stagedContent).toMatch(/^---\nname:\s+/);
     }
 
-    // Verify `skills/subagent/coding-harnesses/SKILL.md` + all 4 `references/{claude,codex,agy,pi}.md`
+    // Verify `skills/subagent/coding-harnesses/SKILL.md` is self-contained with no `references/` subdirectory
     const codingHarnessesPath = resolveSubagentSkillFilePath(
       store.paths,
       'coding-harnesses',
     );
-    const codingHarnessesContent = await fs.readFile(codingHarnessesPath, 'utf8');
+    const codingHarnessesRepoPath = path.join(
+      repoSkillsRoot,
+      'subagent',
+      'coding-harnesses',
+      'SKILL.md',
+    );
+    const [codingHarnessesContent, codingHarnessesRepoContent] = await Promise.all([
+      fs.readFile(codingHarnessesPath, 'utf8'),
+      fs.readFile(codingHarnessesRepoPath, 'utf8'),
+    ]);
+    expect(codingHarnessesContent).toBe(codingHarnessesRepoContent);
     expect(codingHarnessesContent).toBe(SUBAGENT_SKILLS['coding-harnesses']);
+    expect(codingHarnessesContent).toMatch(/^---\nname:\s+/);
     expect(codingHarnessesContent).toContain('args` Appended Last with Highest Conflict Precedence');
-
-    for (const refName of CODING_HARNESS_REFERENCE_NAMES) {
-      const stagedRefPath = path.join(
-        store.paths.subagentSkillsDir,
-        'coding-harnesses',
-        'references',
-        `${refName}.md`,
-      );
-      const repoRefPath = path.join(
-        repoSkillsRoot,
-        'subagent',
-        'coding-harnesses',
-        'references',
-        `${refName}.md`,
-      );
-      const [stagedRef, repoRef] = await Promise.all([
-        fs.readFile(stagedRefPath, 'utf8'),
-        fs.readFile(repoRefPath, 'utf8'),
-      ]);
-      expect(stagedRef).toBe(repoRef);
-      expect(stagedRef).toContain(`--kind ${refName}`);
+    for (const harnessFlag of ['--kind claude', '--kind codex', '--kind agy', '--kind pi']) {
+      expect(codingHarnessesContent).toContain(harnessFlag);
     }
+    await expect(
+      fs.access(path.join(store.paths.subagentSkillsDir, 'coding-harnesses', 'references')),
+    ).rejects.toThrow();
 
     for (const devName of DEVELOPMENT_SKILL_NAMES) {
       const stagedPath = resolveDevelopmentSkillFilePath(store.paths, devName);
@@ -464,6 +457,7 @@ exit 1
       path.join(homeDir, 'skills', 'cli', 'live-verify'),
       path.join(homeDir, 'skills', 'workflow', 'herdr'),
       path.join(homeDir, 'skills', 'subagent', 'obsolete-runner'),
+      path.join(homeDir, 'skills', 'subagent', 'coding-harnesses', 'references'),
       path.join(homeDir, 'skills', 'development', 'live-verify'),
       path.join(homeDir, 'skills', 'development', 'obsolete-check'),
       path.join(homeDir, 'skills', 'development', 'create-verification-skill'),
@@ -482,6 +476,12 @@ exit 1
     await expect(
       fs.access(path.join(homeDir, 'skills', 'subagent', 'obsolete-runner')),
     ).rejects.toThrow();
+    await expect(
+      fs.access(path.join(homeDir, 'skills', 'subagent', 'coding-harnesses', 'references')),
+    ).rejects.toThrow();
+    await expect(
+      fs.access(path.join(homeDir, 'skills', 'subagent', 'coding-harnesses', 'SKILL.md')),
+    ).resolves.toBeUndefined();
     await expect(
       fs.access(path.join(homeDir, 'skills', 'development', 'live-verify')),
     ).rejects.toThrow();

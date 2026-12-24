@@ -23,13 +23,6 @@ export const SUBAGENT_SKILL_NAMES = [
   'coding-harnesses',
 ] as const;
 
-export const CODING_HARNESS_REFERENCE_NAMES = [
-  'claude',
-  'codex',
-  'agy',
-  'pi',
-] as const;
-
 export const DEVELOPMENT_SKILL_NAMES = [
   'spec-apply',
   'spec-verify',
@@ -67,7 +60,6 @@ export const SUBAGENT_VISIBLE_SKILL_NAMES = [
 
 export type WorkflowSkillName = (typeof WORKFLOW_SKILL_NAMES)[number];
 export type SubagentSkillName = (typeof SUBAGENT_SKILL_NAMES)[number];
-export type CodingHarnessReferenceName = (typeof CODING_HARNESS_REFERENCE_NAMES)[number];
 export type DevelopmentSkillName = (typeof DEVELOPMENT_SKILL_NAMES)[number];
 export type CuratedSkillName = DevelopmentSkillName;
 export type OfficialHerdrSkillName = typeof OFFICIAL_HERDR_SKILL_NAME;
@@ -127,27 +119,6 @@ function readBundledSkillMarkdownOptional(
     return undefined;
   }
   return fs.readFileSync(sourcePath, 'utf8');
-}
-
-function readBundledSkillReferences(
-  namespace: PlatformSkillNamespace,
-  skillName: string,
-): ReadonlyMap<string, string> {
-  const safeName = assertSafeIdentifier(skillName, 'skillName');
-  const refsDir = path.join(BUNDLED_SKILLS_ROOT, namespace, safeName, 'references');
-  const refs = new Map<string, string>();
-  if (!fs.existsSync(refsDir)) {
-    return refs;
-  }
-  for (const entry of fs.readdirSync(refsDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith('.md')) {
-      continue;
-    }
-    const base = entry.name.slice(0, -'.md'.length);
-    assertSafeIdentifier(base, 'referenceName');
-    refs.set(entry.name, fs.readFileSync(path.join(refsDir, entry.name), 'utf8'));
-  }
-  return refs;
 }
 
 function loadBundledSkillMarkdown(namespace: PlatformSkillNamespace, skillName: string): string {
@@ -704,19 +675,8 @@ function stageBundledSkillsSync(paths: PlatformSkillPathsInput): void {
       continue;
     }
     const filePath = resolveSubagentSkillFilePath(paths, skillName);
-    const skillDir = path.dirname(filePath);
-    fs.mkdirSync(skillDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     atomicWriteFileSync(filePath, content, { mode: 0o644 });
-
-    const refs = readBundledSkillReferences('subagent', skillName);
-    if (refs.size > 0) {
-      const refsDir = assertPathWithinBoundary(skillDir, path.join(skillDir, 'references'));
-      fs.mkdirSync(refsDir, { recursive: true, mode: 0o700 });
-      for (const [fileName, refContent] of refs) {
-        const refPath = assertPathWithinBoundary(refsDir, path.join(refsDir, fileName));
-        atomicWriteFileSync(refPath, refContent, { mode: 0o644 });
-      }
-    }
   }
 
   for (const skillName of DEVELOPMENT_SKILL_NAMES) {
@@ -789,12 +749,17 @@ function pruneLegacyAndStaleSkillDirectoriesSync(paths: PlatformSkillPathsInput)
   pruneDirectoryAgainstAllowlistSync(workflowSkillsDir, ALLOWED_WORKFLOW_SKILL_DIRS);
   pruneDirectoryAgainstAllowlistSync(subagentSkillsDir, ALLOWED_SUBAGENT_SKILL_DIRS);
   pruneDirectoryAgainstAllowlistSync(developmentSkillsDir, ALLOWED_DEVELOPMENT_SKILL_DIRS);
+  const codingHarnessesDir = assertPathWithinBoundary(
+    subagentSkillsDir,
+    path.join(subagentSkillsDir, 'coding-harnesses'),
+  );
+  removeManagedSkillEntrySync(codingHarnessesDir, path.join(codingHarnessesDir, 'references'));
 }
 
 /**
  * Synchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
  * 1. `skills/workflow/`: 7 workflow skills (6 `spec-*` + `feishu-control`) + 8 curated `lark-*` skills (15 total for Orchestrator)
- * 2. `skills/subagent/`: `coding-harnesses` (+ `references/{claude,codex,agy,pi}.md`) + official `herdr` (10 tool-only skills total with 8 `lark-*` for Subagent)
+ * 2. `skills/subagent/`: `coding-harnesses` (single self-contained `SKILL.md`) + official `herdr` (10 tool-only skills total with 8 `lark-*` for Subagent)
  * 3. `skills/development/`: 6 self-contained external `Coder`/`Reviewer` execution & verification skills (`spec-apply`, `spec-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`)
  */
 export function emitCuratedSkillsSync(

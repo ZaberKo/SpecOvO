@@ -604,12 +604,7 @@ rl.on("line", async (line) => {
         return fauxAssistantMessage(
           [
             fauxToolCall('read', {
-              path: path.join(
-                store.paths.subagentSkillsDir,
-                'coding-harnesses',
-                'references',
-                'claude.md',
-              ),
+              path: path.join(store.paths.subagentSkillsDir, 'coding-harnesses', 'SKILL.md'),
             }),
             fauxToolCall('bash', { command: startCoderViaNativeHerdrCmd }),
           ],

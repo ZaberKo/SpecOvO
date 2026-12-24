@@ -6,7 +6,6 @@ import { isHostNamespaceSeccompBlocked } from '../execution/bwrap-sandbox.js';
 import { validateBashBinary, validateBwrapBinary } from '../execution/security.js';
 import {
   ALL_PLATFORM_SKILLS,
-  CODING_HARNESS_REFERENCE_NAMES,
   DEVELOPMENT_SKILL_NAMES,
   OFFICIAL_HERDR_SKILL_NAME,
   OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
@@ -788,16 +787,6 @@ function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
     (skill) => !fs.existsSync(resolvePlatformSkillFilePath(store.paths, skill.namespace, skill.name)),
   ).map((skill) => skill.key);
 
-  const codingHarnessesRefsDir = path.join(
-    path.dirname(resolveSubagentSkillFilePath(store.paths, 'coding-harnesses')),
-    'references',
-  );
-  for (const refName of CODING_HARNESS_REFERENCE_NAMES) {
-    if (!fs.existsSync(path.join(codingHarnessesRefsDir, `${refName}.md`))) {
-      missing.push(`subagent/coding-harnesses/references/${refName}.md`);
-    }
-  }
-
   const extractedOfficialSkills: string[] = [];
   if (fs.existsSync(resolveSubagentSkillFilePath(store.paths, OFFICIAL_HERDR_SKILL_NAME))) {
     extractedOfficialSkills.push(`subagent/${OFFICIAL_HERDR_SKILL_NAME}`);
@@ -827,9 +816,6 @@ function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): void {
       workflowSkills: WORKFLOW_SKILL_NAMES.map((name) => `workflow/${name}`),
       subagentSkills: SUBAGENT_SKILL_NAMES.map((name) => `subagent/${name}`),
       developmentSkills: DEVELOPMENT_SKILL_NAMES.map((name) => `development/${name}`),
-      harnessReferences: CODING_HARNESS_REFERENCE_NAMES.map(
-        (ref) => `subagent/coding-harnesses/references/${ref}.md`,
-      ),
       extractedOfficialSkills,
     },
     ...(missing.length === 0
