@@ -27,6 +27,56 @@ import { SingleWorktreeManager } from './worktree-manager.js';
 
 const requireFromExecution = createRequire(import.meta.url);
 
+export const DEFAULT_SPECOVO_HERDR_SESSION = 'specovo';
+
+const AMBIENT_HERDR_ENV_VARS = [
+  'HERDR_SOCKET_PATH',
+  'HC_SOCKET',
+  'HERDR_CONFIG_PATH',
+  'HERDR_PANE_ID',
+  'HERDR_TAB_ID',
+  'HERDR_WORKSPACE_ID',
+] as const;
+
+function resolveHostHerdrDirs(
+  hostHome: string,
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  readonly primaryConfigDir: string;
+  readonly defaultStateDir: string;
+  readonly extraBindDirs: readonly string[];
+} {
+  const defaultConfigDir = path.join(hostHome, '.config', 'herdr');
+  const defaultStateDir = path.join(hostHome, '.local', 'state', 'herdr');
+  const extra = new Set<string>();
+
+  const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
+  if (xdgConfigHome && path.isAbsolute(xdgConfigHome)) {
+    const candidate = path.join(path.resolve(xdgConfigHome), 'herdr');
+    if (candidate !== defaultConfigDir) {
+      extra.add(candidate);
+    }
+  }
+
+  const xdgStateHome = env.XDG_STATE_HOME?.trim();
+  if (xdgStateHome && path.isAbsolute(xdgStateHome)) {
+    const candidate = path.join(path.resolve(xdgStateHome), 'herdr');
+    if (candidate !== defaultConfigDir) {
+      extra.add(candidate);
+    }
+  }
+
+  if (defaultStateDir !== defaultConfigDir) {
+    extra.add(defaultStateDir);
+  }
+
+  return {
+    primaryConfigDir: defaultConfigDir,
+    defaultStateDir,
+    extraBindDirs: [...extra],
+  };
+}
+
 async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await fs.access(targetPath);
@@ -486,6 +536,83 @@ export class BwrapSandbox {
       }
     }
 
+    // Bind-mount the host Herdr config/state/socket directories (`~/.config/herdr`, plus
+    // `$XDG_CONFIG_HOME/herdr`, `$XDG_STATE_HOME/herdr`, and `~/.local/state/herdr` if present)
+    // for `subagent_internal` and `subagent_cli` so `herdr --session specovo ...` executed inside
+    // `bwrap` reaches the shared host `specovo` session socket cleanly while keeping `SPECOVO_HOME`
+    // secrets, sibling projects, and `SPECOVO_BOT_SOCK` strictly masked.
+    if (callerRole === 'subagent_internal' || callerRole === 'subagent_cli') {
+      const isSafeHerdrHostDir = (dir: string): boolean =>
+        dir !== '/' &&
+        !isPathEqualOrInside(dir, specovoHome) &&
+        !isPathEqualOrInside(specovoHome, dir);
+
+      const hostHerdrDirs = resolveHostHerdrDirs(hostHome, process.env);
+      const mountedHerdrDirs = new Set<string>();
+
+      if (isSafeHerdrHostDir(hostHerdrDirs.primaryConfigDir)) {
+        try {
+          await fs.mkdir(hostHerdrDirs.primaryConfigDir, { recursive: true });
+        } catch {
+          // Ignore if host home is read-only; bind only if present.
+        }
+        if (await pathExists(hostHerdrDirs.primaryConfigDir)) {
+          mountedHerdrDirs.add(hostHerdrDirs.primaryConfigDir);
+          appendMount(mounts, args, {
+            kind: 'bind',
+            src: hostHerdrDirs.primaryConfigDir,
+            dest: hostHerdrDirs.primaryConfigDir,
+          });
+          if (syntheticLarkHome) {
+            appendMount(mounts, args, {
+              kind: 'bind',
+              src: hostHerdrDirs.primaryConfigDir,
+              dest: path.posix.join(syntheticLarkHome, '.config', 'herdr'),
+            });
+          }
+        }
+      }
+
+      const extraHerdrCandidates = new Set<string>(hostHerdrDirs.extraBindDirs);
+      if (
+        options.extraEnv?.XDG_CONFIG_HOME &&
+        path.isAbsolute(options.extraEnv.XDG_CONFIG_HOME)
+      ) {
+        extraHerdrCandidates.add(
+          path.join(path.resolve(options.extraEnv.XDG_CONFIG_HOME), 'herdr'),
+        );
+      }
+      if (
+        options.extraEnv?.XDG_STATE_HOME &&
+        path.isAbsolute(options.extraEnv.XDG_STATE_HOME)
+      ) {
+        extraHerdrCandidates.add(
+          path.join(path.resolve(options.extraEnv.XDG_STATE_HOME), 'herdr'),
+        );
+      }
+
+      for (const candidateDir of extraHerdrCandidates) {
+        if (mountedHerdrDirs.has(candidateDir) || !isSafeHerdrHostDir(candidateDir)) {
+          continue;
+        }
+        if (await pathExists(candidateDir)) {
+          mountedHerdrDirs.add(candidateDir);
+          appendMount(mounts, args, {
+            kind: 'bind',
+            src: candidateDir,
+            dest: candidateDir,
+          });
+          if (syntheticLarkHome && candidateDir === hostHerdrDirs.defaultStateDir) {
+            appendMount(mounts, args, {
+              kind: 'bind',
+              src: candidateDir,
+              dest: path.posix.join(syntheticLarkHome, '.local', 'state', 'herdr'),
+            });
+          }
+        }
+      }
+    }
+
     // Project Workspace Scope (shared across project `Orchestrator`, `Subagent`, and `Herdr` harnesses):
     // - Mount `project.repoPath` writable (`--bind`)
     // - Mount `SPECOVO_HOME/projects/<project>/` strictly read-only (`--ro-bind`) as the base mount
@@ -554,14 +681,21 @@ export class BwrapSandbox {
         taskArtifactsPath = manager.getArtifactsPath(project.name, task.slug);
         taskRuntimePath = manager.getTaskRuntimePath(project.name, task.slug);
         await fs.mkdir(taskArtifactsPath, { recursive: true });
-        await fs.mkdir(taskRuntimePath, { recursive: true });
 
+        // Only mount the legacy short `/tmp/spv-*` socket dir if an explicit custom test
+        // `HERDR_SOCKET_PATH` override targeting it was provided.
         shortRuntimeMount = resolveShortTaskRuntimeSocketDir(taskRuntimePath);
-        appendMount(mounts, args, {
-          kind: 'bind',
-          src: taskRuntimePath,
-          dest: shortRuntimeMount,
-        });
+        if (
+          options.extraEnv?.HERDR_SOCKET_PATH &&
+          isPathEqualOrInside(options.extraEnv.HERDR_SOCKET_PATH, shortRuntimeMount)
+        ) {
+          await fs.mkdir(taskRuntimePath, { recursive: true });
+          appendMount(mounts, args, {
+            kind: 'bind',
+            src: taskRuntimePath,
+            dest: shortRuntimeMount,
+          });
+        }
       }
     }
 
@@ -606,6 +740,14 @@ export class BwrapSandbox {
       discoveredSecretEnvVars.add('SPECOVO_BOT_TOKEN');
     }
 
+    // Strip any ambient parent-shell Herdr socket/pane env vars unless explicitly passed via `extraEnv`,
+    // so `herdr --session specovo` inside `bwrap` always resolves the named host session cleanly.
+    for (const ambientKey of AMBIENT_HERDR_ENV_VARS) {
+      if (options.extraEnv?.[ambientKey] === undefined) {
+        discoveredSecretEnvVars.add(ambientKey);
+      }
+    }
+
     const env = buildSanitizedSandboxEnv(process.env, {
       projectAppSecretEnvVar: project?.appSecretEnvVar,
       blockedEnvVars: discoveredSecretEnvVars,
@@ -634,20 +776,19 @@ export class BwrapSandbox {
       }
     }
 
-    if (callerRole === 'subagent_internal' && shortRuntimeMount) {
-      const defaultHerdrSocket = path.posix.join(shortRuntimeMount, 'h.sock');
-      const defaultHerdrConfig = path.posix.join(shortRuntimeMount, 'c.toml');
+    if (callerRole === 'subagent_internal') {
       if (options.extraEnv?.HERDR_ENV === undefined) {
         env.HERDR_ENV = '1';
       }
-      if (options.extraEnv?.HERDR_SOCKET_PATH === undefined) {
-        env.HERDR_SOCKET_PATH = defaultHerdrSocket;
+      const effectiveHerdrSession =
+        options.extraEnv?.HERDR_SESSION ??
+        options.extraEnv?.SPECOVO_HERDR_SESSION ??
+        DEFAULT_SPECOVO_HERDR_SESSION;
+      if (options.extraEnv?.HERDR_SESSION === undefined) {
+        env.HERDR_SESSION = effectiveHerdrSession;
       }
-      if (options.extraEnv?.HC_SOCKET === undefined) {
-        env.HC_SOCKET = defaultHerdrSocket;
-      }
-      if (options.extraEnv?.HERDR_CONFIG_PATH === undefined) {
-        env.HERDR_CONFIG_PATH = defaultHerdrConfig;
+      if (options.extraEnv?.SPECOVO_HERDR_SESSION === undefined) {
+        env.SPECOVO_HERDR_SESSION = effectiveHerdrSession;
       }
       const hostLocalBinDir = path.join(hostHome, '.local', 'bin');
       if (await pathExists(hostLocalBinDir)) {
