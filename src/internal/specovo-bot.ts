@@ -28,8 +28,10 @@ const SPECOVO_BOT_USAGE = [
   '      Start a new workflow in this bound group thread with a semantic ASCII kebab-case slug and optional Git base ref (branch, tag, or commit; defaults to current HEAD).',
   '  stage <grill|plan|apply|verify|sync> [--note "<short-status>"]',
   '      Explicitly transition the active workflow stage, refresh tasks.md progress, and update the in-thread Workflow Card + Project Board.',
-  '  finish [--branch <target-branch>] [--commit <sha>]',
-  '      Finalize an approved, merged workflow in this bound group thread: sync Cloud Docs spec mirror, tear down worktree, detach thread, Unpin Workflow Card, refresh Project Board, and broadcast Merged delivery.',
+  '  finish [--branch <target-branch>]',
+  '      Finalize an approved, merged workflow in this bound group thread (auto-detecting target branch and commit SHA from Git): sync Cloud Docs spec mirror, tear down worktree, detach thread, Unpin Workflow Card, refresh Project Board, and broadcast Merged delivery.',
+  '  finish --abandon [<workflow-slug>] [--project <project>]',
+  '      Abandon an unfinished workflow (this thread when <workflow-slug> is omitted, another thread in this project by <workflow-slug>, or with --project <project> in Global Admin DM): stop subagents/Herdr, delete worktree, detach thread, Unpin Workflow Card as Abandoned, and refresh Project Board.',
 ].join('\n');
 
 function isValidStageVerb(value: string): value is StageVerb {

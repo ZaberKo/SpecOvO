@@ -2601,10 +2601,12 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     try {
       const binPath = path.join(resolveInternalSpecovoBotBinDir(), "specovo-bot");
 
-      // 1. `--help` lists all 6 flat commands including `stage`
+      // 1. `--help` lists all 6 flat commands including `stage` and unified `finish` / `finish --abandon`
       const helpRes = await execFileAsync(binPath, ["--help"]);
       expect(helpRes.stdout).toContain("stage <grill|plan|apply|verify|sync>");
       expect(helpRes.stdout).toContain("finish [--branch <target-branch>]");
+      expect(helpRes.stdout).toContain("finish --abandon [<workflow-slug>] [--project <project>]");
+      expect(helpRes.stdout).not.toContain("--commit");
 
       // 2. All 5 stage verbs map accurately over the real Unix control socket with optional `--note`
       const boundEnv = {

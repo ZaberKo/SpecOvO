@@ -320,6 +320,24 @@ export function createDaemonWorkflowHandlers(
           return { ok: false, reason: describeError(error) };
         }
       },
+      abandonBoundWorkflow: async (req) => {
+        if (!runtimeRef) {
+          return { ok: false, reason: 'Workflow runtime is not ready yet.' };
+        }
+        try {
+          await runtimeRef.gate.abandonTask(req.projectId, req.slug, req.senderId, {
+            ...(req.callerThreadId ? { callerThreadId: req.callerThreadId } : {}),
+            ...(req.allowGlobalAdmin ? { allowGlobalAdmin: true } : {}),
+          });
+          return {
+            ok: true,
+            slug: req.slug,
+            stage: 'abandoned',
+          };
+        } catch (error) {
+          return { ok: false, reason: describeError(error) };
+        }
+      },
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
     await botControl.start();

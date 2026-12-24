@@ -1238,4 +1238,582 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       await botControl.close();
     }
   }, 25_000);
+
+  it('supports same-thread `specovo-bot finish --abandon` without interrupting caller streaming card, cross-thread & Global Admin DM abandon with RBAC, and zero-flag `specovo-bot finish` Git auto-detection', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'finish-cli-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1', 'ou_member_2'],
+    });
+
+    sb.store.writeProjectOverrideConfig('finish-cli-proj', {
+      workflow: {
+        subagent: {
+          provider: 'faux-auditor',
+          model: 'faux-auditor-model',
+          apiKeyEnvVar: 'FAUX_API_KEY',
+        },
+      },
+    });
+
+    let boardRefreshCount = 0;
+    const configPanel = new ConfigPanelController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+    });
+    const dashboard = new ProjectDashboardController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+
+    // Standalone BotControlServer without abandonBoundWorkflow wired returns clear unavailable error
+    const unwiredBotControl = new BotControlServer({
+      store: sb.store,
+      configPanel,
+      dashboard,
+    });
+
+    let runtimeRef!: ReturnType<typeof createSpecovoWorkflowRuntime>;
+    const botControl = new BotControlServer({
+      store: sb.store,
+      configPanel,
+      dashboard,
+      startBoundWorkflow: async (req) => {
+        const started = await runtimeRef.gate.startWorkflowIntake({
+          projectId: req.projectId,
+          slug: req.slug,
+          threadId: req.threadId,
+          rootMessageId: req.rootMessageId,
+          requesterId: req.senderId,
+          ...(req.baseRef ? { baseRef: req.baseRef } : {}),
+        });
+        const worktreePath = runtimeRef.worktreeManager.getWorktreePath(req.projectId, started.slug);
+        runtimeRef.orchestrator.promoteThreadToChange(
+          req.projectId,
+          req.threadId,
+          started.slug,
+          worktreePath,
+        );
+        return {
+          ok: true,
+          slug: started.slug,
+          worktreePath,
+          ...(started.branch ? { branch: started.branch } : {}),
+          ...(started.codeBaseRef ? { codeBaseRef: started.codeBaseRef } : {}),
+          ...(started.codeTargetBranch ? { codeTargetBranch: started.codeTargetBranch } : {}),
+        };
+      },
+      finishBoundWorkflow: async (req) => {
+        try {
+          const finished = await runtimeRef.gate.finishWorkflow({
+            projectId: req.projectId,
+            slug: req.slug,
+            operatorId: req.senderId,
+            ...(req.targetBranch ? { targetBranch: req.targetBranch } : {}),
+            ...(req.commitSha ? { commitSha: req.commitSha } : {}),
+          });
+          return {
+            ok: true,
+            slug: finished.slug,
+            stage: 'merged',
+            ...(finished.codeTargetBranch ? { targetBranch: finished.codeTargetBranch } : {}),
+            ...(finished.codeCommitSha ? { commitSha: finished.codeCommitSha } : {}),
+          };
+        } catch (err) {
+          return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      // Leave `abandonBoundWorkflow` unset here to also verify `createSpecovoWorkflowRuntime` auto-wires it!
+    });
+    await botControl.start();
+
+    let streamingCardWasOpenDuringSameThreadAbandon = false;
+    let resolveSubagentWaitingA!: () => void;
+    const subagentWaitingAPromise = new Promise<void>((resolve) => {
+      resolveSubagentWaitingA = resolve;
+    });
+
+    runtimeRef = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      dashboard: {
+        ensureProjectDashboard: async () => undefined,
+        refreshProjectDashboard: async () => {
+          boardRefreshCount += 1;
+        },
+      },
+      botControl,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async (input) => {
+        if (input.command.includes('wait-cross-thread')) {
+          resolveSubagentWaitingA();
+          return new Promise((resolve) => {
+            input.signal?.addEventListener(
+              'abort',
+              () => resolve({ exitCode: 130, stdout: '', stderr: 'aborted' }),
+              { once: true },
+            );
+          });
+        }
+        if (input.command.trim().startsWith('specovo-bot ')) {
+          const token = input.env?.SPECOVO_BOT_TOKEN;
+          const claims = token ? botControl.verifyTurnToken(token) : undefined;
+          if (!claims) {
+            return { exitCode: 1, stdout: '', stderr: 'Invalid turn token' };
+          }
+          const argv = input.command.trim().split(/\s+/).slice(1);
+          const res = await botControl.executeArgs(claims, argv);
+          if (argv[0] === 'finish' && argv.includes('--abandon') && argv.length === 2) {
+            const activeCard = runtimeRef.gate
+              .getStreamingCardRegistry()
+              .get('finish-cli-proj', claims.threadId);
+            const activeCardId = activeCard?.getCardId();
+            streamingCardWasOpenDuringSameThreadAbandon = Boolean(
+              activeCard &&
+                activeCardId &&
+                sb.feishu.cards.get(activeCardId)?.config?.streaming_mode === true,
+            );
+          }
+          return {
+            exitCode: res.ok ? 0 : 1,
+            stdout: res.stdout,
+            stderr: res.stderr ?? '',
+          };
+        }
+        return { exitCode: 0, stdout: 'ok', stderr: '' };
+      },
+    });
+
+    try {
+      // Help text lists both clean forms and omits `--commit`
+      const helpRes = await botControl.executeArgs(
+        {
+          scope: 'bound_group',
+          projectId: 'finish-cli-proj',
+          senderId: 'ou_member_1',
+          chatId: 'oc_export_group',
+          threadId: 'omt_help',
+          rootMessageId: 'om_help',
+          messageId: 'om_help',
+          exp: Date.now() + 60_000,
+        },
+        ['finish', '--help'],
+      );
+      expect(helpRes.ok).toBe(true);
+      expect(helpRes.stdout).toContain('finish [--branch <target-branch>]');
+      expect(helpRes.stdout).toContain('finish --abandon [<workflow-slug>] [--project <project>]');
+      expect(helpRes.stdout).not.toContain('--commit');
+
+      // ---------------------------------------------------------------------
+      // (a) Same-thread `specovo-bot finish --abandon` executed mid-turn by Orchestrator:
+      //     - Deletes worktree + branch
+      //     - Detaches thread (so a new `specovo-bot start` works immediately in same thread)
+      //     - Tombstones + Unpins Workflow Card, refreshes Project Board
+      //     - Does NOT post Merged broadcast
+      //     - Does NOT interrupt caller thread's active streaming reply card!
+      // ---------------------------------------------------------------------
+      const threadAClaims = {
+        scope: 'bound_group' as const,
+        projectId: 'finish-cli-proj',
+        senderId: 'ou_member_1',
+        chatId: 'oc_export_group',
+        threadId: 'omt_same_1',
+        rootMessageId: 'om_same_root_1',
+        messageId: 'om_same_root_1',
+        exp: Date.now() + 60_000,
+      };
+      const startSame = await botControl.executeArgs(threadAClaims, ['start', 'same-thread-wf']);
+      expect(startSame.ok).toBe(true);
+      const sameWfBefore = sb.store.readWorkflowState('finish-cli-proj', 'same-thread-wf');
+      expect(sameWfBefore.progressCardId).toBeTruthy();
+      expect(sameWfBefore.progressMessageId).toBeTruthy();
+      await expect(
+        fs.access(sb.store.paths.worktreeDir('finish-cli-proj', 'same-thread-wf')),
+      ).resolves.toBeUndefined();
+
+      // Verify standalone unwired BotControlServer returns unavailable error on abandon
+      const unwiredRes = await unwiredBotControl.executeArgs(threadAClaims, [
+        'finish',
+        '--abandon',
+      ]);
+      expect(unwiredRes.ok).toBe(false);
+      expect(unwiredRes.stderr).toContain('Workflow abandon handler is unavailable.');
+
+      const refreshesBeforeSame = boardRefreshCount;
+      const dmCountBeforeSame = sb.feishu.dmMessages.length;
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'specovo-bot finish --abandon' })],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('Workflow `same-thread-wf` has been abandoned cleanly.'),
+      ]);
+
+      await runtimeRef.handleRoutedTurn({
+        projectId: 'finish-cli-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_same_1',
+        rootMessageId: 'om_same_root_1',
+        messageId: 'om_same_msg_2',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'Please abandon this workflow.',
+        rawText: '@SpecOvO Please abandon this workflow.',
+        timestamp: new Date().toISOString(),
+      });
+
+      // Caller streaming card stayed open mid-turn and delivered the post-tool reply cleanly!
+      expect(streamingCardWasOpenDuringSameThreadAbandon).toBe(true);
+      const replyCardsForSame = sb.feishu.threadReplies
+        .filter((r) => r.replyToMessageId === 'om_same_msg_2' && r.cardId)
+        .map((r) => JSON.stringify(sb.feishu.cards.get(r.cardId!)));
+      expect(
+        replyCardsForSame.some((raw) =>
+          raw.includes('Workflow `same-thread-wf` has been abandoned cleanly.'),
+        ),
+      ).toBe(true);
+
+      // Worktree & temporary branch deleted
+      await expect(
+        fs.access(sb.store.paths.worktreeDir('finish-cli-proj', 'same-thread-wf')),
+      ).rejects.toThrow();
+      const branchesAfterSame = await runGit(sb.targetRepoPath, [
+        'branch',
+        '--list',
+        'specovo/same-thread-wf',
+      ]);
+      expect(branchesAfterSame.stdout.trim()).toBe('');
+
+      // WorkflowState updated to `abandoned`, Workflow Card tombstoned & unpinned, Project Board refreshed
+      expect(sb.store.readWorkflowState('finish-cli-proj', 'same-thread-wf').stage).toBe(
+        'abandoned',
+      );
+      const sameProgressCard = sb.feishu.cards.get(sameWfBefore.progressCardId!)!;
+      expect(sameProgressCard.body.elements).toHaveLength(2);
+      expect(JSON.stringify(sameProgressCard)).toContain('Worktree deleted');
+      expect(sb.feishu.unpinnedMessageIds).toContain(sameWfBefore.progressMessageId);
+      expect(boardRefreshCount).toBeGreaterThan(refreshesBeforeSame);
+
+      // Zero Merged delivery broadcast posted to main chat!
+      expect(sb.feishu.dmMessages.slice(dmCountBeforeSame)).toHaveLength(0);
+
+      // No active workflow remains on thread -> same-thread `finish --abandon` now tells user to pass <workflow-slug>
+      const emptySameAbandon = await botControl.executeArgs(threadAClaims, ['finish', '--abandon']);
+      expect(emptySameAbandon.ok).toBe(false);
+      expect(emptySameAbandon.stderr).toBe(
+        "No active workflow is attached to this thread. Pass <workflow-slug> to abandon another thread's unfinished workflow.",
+      );
+
+      // Thread is detached -> immediately starting a brand-new workflow in the SAME thread succeeds!
+      const startFollowup = await botControl.executeArgs(threadAClaims, [
+        'start',
+        'same-thread-followup',
+      ]);
+      expect(startFollowup.ok).toBe(true);
+      await expect(
+        fs.access(sb.store.paths.worktreeDir('finish-cli-proj', 'same-thread-followup')),
+      ).resolves.toBeUndefined();
+
+      // ---------------------------------------------------------------------
+      // (b) Cross-thread `specovo-bot finish --abandon <other-slug>` from Thread B
+      //     + RBAC (non-requester Member denied; requester, Maintainer, Global Admin DM allowed)
+      //     + Interrupts Thread A's live subagent & open streaming card
+      // ---------------------------------------------------------------------
+      // Spawn a running subagent on Thread A (`same-thread-followup`) so an open streaming card exists
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall('subagent_spawn', {
+              description: 'Long running task on Thread A',
+              task: 'Run wait-cross-thread',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('Spawned Thread A subagent.'),
+      ]);
+      sb.fauxAuditor.setResponses([
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'wait-cross-thread' })],
+          { stopReason: 'toolUse' },
+        ),
+      ]);
+
+      await runtimeRef.handleRoutedTurn({
+        projectId: 'finish-cli-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_same_1',
+        rootMessageId: 'om_same_root_1',
+        messageId: 'om_same_msg_3',
+        senderId: 'ou_member_1',
+        senderRole: 'Member',
+        isBotMention: true,
+        isInitialization: false,
+        text: 'Start coding in Thread A',
+        rawText: '@SpecOvO Start coding in Thread A',
+        timestamp: new Date().toISOString(),
+      });
+      await subagentWaitingAPromise;
+
+      const openThreadACardId = runtimeRef.gate
+        .getStreamingCardRegistry()
+        .get('finish-cli-proj', 'omt_same_1')!
+        .getCardId()!;
+      expect(sb.feishu.cards.get(openThreadACardId)!.config?.streaming_mode).toBe(true);
+
+      // CLI validation guards
+      const badCombo = await botControl.executeArgs(threadAClaims, [
+        'finish',
+        '--abandon',
+        '--branch',
+        'develop',
+      ]);
+      expect(badCombo.ok).toBe(false);
+      expect(badCombo.stderr).toContain('--abandon');
+
+      const badNonAbandonSlug = await botControl.executeArgs(threadAClaims, [
+        'finish',
+        'same-thread-followup',
+      ]);
+      expect(badNonAbandonSlug.ok).toBe(false);
+      expect(badNonAbandonSlug.stderr).toBe(
+        'Usage: specovo-bot finish [--branch <target-branch>] or specovo-bot finish --abandon [<workflow-slug>]',
+      );
+
+      const badCrossProject = await botControl.executeArgs(threadAClaims, [
+        'finish',
+        '--abandon',
+        'same-thread-followup',
+        '--project',
+        'other-proj',
+      ]);
+      expect(badCrossProject.ok).toBe(false);
+      expect(badCrossProject.stderr).toContain('Cross-project access');
+
+      // Non-requester Member in Thread B is DENIED
+      const threadBOtherMemberClaims = {
+        scope: 'bound_group' as const,
+        projectId: 'finish-cli-proj',
+        senderId: 'ou_member_2',
+        chatId: 'oc_export_group',
+        threadId: 'omt_thread_b',
+        rootMessageId: 'om_b_root',
+        messageId: 'om_b_root',
+        exp: Date.now() + 60_000,
+      };
+      const deniedMemberAbandon = await botControl.executeArgs(threadBOtherMemberClaims, [
+        'finish',
+        '--abandon',
+        'same-thread-followup',
+      ]);
+      expect(deniedMemberAbandon.ok).toBe(false);
+      expect(deniedMemberAbandon.stderr).toContain('Permission denied');
+
+      // Non-admin DM is DENIED
+      const nonAdminDmAbandon = await botControl.executeArgs(
+        {
+          scope: 'dm',
+          senderId: 'ou_member_1',
+          chatId: 'oc_p2p_member',
+          threadId: 'oc_p2p_member',
+          rootMessageId: 'om_dm_m1',
+          messageId: 'om_dm_m1',
+          exp: Date.now() + 60_000,
+        },
+        ['finish', '--abandon', 'same-thread-followup', '--project', 'finish-cli-proj'],
+      );
+      expect(nonAdminDmAbandon.ok).toBe(false);
+      expect(nonAdminDmAbandon.stderr).toContain('Global Admin');
+
+      // Global Admin DM without <workflow-slug> asks for `<workflow-slug> --project <project>`
+      const dmMissingSlug = await botControl.executeArgs(
+        {
+          scope: 'dm',
+          senderId: 'ou_admin_root',
+          chatId: 'oc_p2p_admin',
+          threadId: 'oc_p2p_admin',
+          rootMessageId: 'om_dm_a1',
+          messageId: 'om_dm_a1',
+          exp: Date.now() + 60_000,
+        },
+        ['finish', '--abandon', '--project', 'finish-cli-proj'],
+      );
+      expect(dmMissingSlug.ok).toBe(false);
+      expect(dmMissingSlug.stderr).toContain('<workflow-slug>');
+
+      // Original requester in Thread B succeeds cross-thread, interrupting Thread A's running subagent & streaming card!
+      const followupBefore = sb.store.readWorkflowState('finish-cli-proj', 'same-thread-followup');
+      const crossThreadReqRes = await botControl.executeArgs(
+        { ...threadBOtherMemberClaims, senderId: 'ou_member_1' },
+        ['finish', '--abandon', 'same-thread-followup'],
+      );
+      expect(crossThreadReqRes.ok).toBe(true);
+      expect(JSON.parse(crossThreadReqRes.stdout)).toEqual({
+        ok: true,
+        project: 'finish-cli-proj',
+        workflow: 'same-thread-followup',
+        stage: 'abandoned',
+        crossThread: true,
+      });
+
+      // Thread A's streaming card is sealed & its subagent is stopped!
+      expect(
+        runtimeRef.gate.getStreamingCardRegistry().get('finish-cli-proj', 'omt_same_1'),
+      ).toBeUndefined();
+      expect(sb.feishu.cards.get(openThreadACardId)!.config?.streaming_mode).toBe(false);
+      expect(
+        runtimeRef.orchestrator
+          .getThreadSubagentStatuses('finish-cli-proj', 'omt_same_1')
+          .every((s) => s.status === 'stopped'),
+      ).toBe(true);
+      await expect(
+        fs.access(sb.store.paths.worktreeDir('finish-cli-proj', 'same-thread-followup')),
+      ).rejects.toThrow();
+      expect(sb.feishu.unpinnedMessageIds).toContain(followupBefore.progressMessageId);
+      expect(sb.feishu.cards.get(followupBefore.progressCardId!)!.body.elements).toHaveLength(2);
+
+      // Already-abandoned workflow cannot be abandoned again
+      const terminalAgain = await botControl.executeArgs(
+        { ...threadBOtherMemberClaims, senderId: 'ou_maint_a' },
+        ['finish', '--abandon', 'same-thread-followup'],
+      );
+      expect(terminalAgain.ok).toBe(false);
+      expect(terminalAgain.stderr).toContain('already "abandoned"');
+
+      // Project Maintainer can abandon another member's workflow (even from `merging` stage!) cross-thread
+      await botControl.executeArgs(threadAClaims, ['start', 'maint-abandon-merging']);
+      sb.store.updateWorkflowState('finish-cli-proj', 'maint-abandon-merging', (cur) => ({
+        ...cur,
+        stage: 'merging',
+      }));
+      const maintCrossRes = await botControl.executeArgs(
+        { ...threadBOtherMemberClaims, senderId: 'ou_maint_a' },
+        ['finish', '--abandon', 'maint-abandon-merging'],
+      );
+      expect(maintCrossRes.ok).toBe(true);
+      expect(JSON.parse(maintCrossRes.stdout)).toEqual({
+        ok: true,
+        project: 'finish-cli-proj',
+        workflow: 'maint-abandon-merging',
+        stage: 'abandoned',
+        crossThread: true,
+      });
+      expect(sb.store.readWorkflowState('finish-cli-proj', 'maint-abandon-merging').stage).toBe(
+        'abandoned',
+      );
+
+      // Global Admin DM (`ou_admin_root`, neither requester nor Project Maintainer) can abandon with `--project`!
+      await botControl.executeArgs(threadAClaims, ['start', 'admin-dm-abandon']);
+      const adminDmRes = await botControl.executeArgs(
+        {
+          scope: 'dm',
+          senderId: 'ou_admin_root',
+          chatId: 'oc_p2p_admin',
+          threadId: 'oc_p2p_admin',
+          rootMessageId: 'om_dm_a2',
+          messageId: 'om_dm_a2',
+          exp: Date.now() + 60_000,
+        },
+        ['finish', '--abandon', 'admin-dm-abandon', '--project', 'finish-cli-proj'],
+      );
+      expect(adminDmRes.ok).toBe(true);
+      expect(JSON.parse(adminDmRes.stdout)).toEqual({
+        ok: true,
+        project: 'finish-cli-proj',
+        workflow: 'admin-dm-abandon',
+        stage: 'abandoned',
+        crossThread: true,
+      });
+      expect(sb.store.readWorkflowState('finish-cli-proj', 'admin-dm-abandon').stage).toBe(
+        'abandoned',
+      );
+
+      // ---------------------------------------------------------------------
+      // (c) Normal `specovo-bot finish` (ZERO flags!) auto-detects target branch & commit SHA from Git
+      // ---------------------------------------------------------------------
+      const expectedHeadSha = (
+        await runGit(sb.targetRepoPath, ['rev-parse', 'HEAD'])
+      ).stdout.trim();
+
+      const startNormal = await botControl.executeArgs(threadAClaims, ['start', 'zero-flag-merge']);
+      expect(startNormal.ok).toBe(true);
+      sb.store.updateWorkflowState('finish-cli-proj', 'zero-flag-merge', (cur) => ({
+        ...cur,
+        stage: 'merging',
+        approvalState: {
+          ...cur.approvalState,
+          gate1: {
+            status: 'approved',
+            approved: true,
+            approvedBy: 'ou_maint_a',
+            approvedByName: 'Maint A',
+            approvedAt: new Date().toISOString(),
+          },
+        },
+      }));
+
+      const zeroFlagFinish = await botControl.executeArgs(threadAClaims, ['finish']);
+      expect(zeroFlagFinish.ok).toBe(true);
+      const zeroFlagParsed = JSON.parse(zeroFlagFinish.stdout) as {
+        ok: boolean;
+        workflow: string;
+        stage: string;
+        targetBranch?: string;
+        commitSha?: string;
+      };
+      expect(zeroFlagParsed).toEqual({
+        ok: true,
+        workflow: 'zero-flag-merge',
+        stage: 'merged',
+        targetBranch: 'develop',
+        commitSha: expectedHeadSha,
+      });
+      const mergedFinalState = sb.store.readWorkflowState('finish-cli-proj', 'zero-flag-merge');
+      expect(mergedFinalState.stage).toBe('merged');
+      expect(mergedFinalState.codeTargetBranch).toBe('develop');
+      expect(mergedFinalState.codeCommitSha).toBe(expectedHeadSha);
+
+      // Backward-compat: `--commit <sha>` is still silently accepted when `--abandon` is NOT set
+      const startCompat = await botControl.executeArgs(threadAClaims, ['start', 'compat-commit-wf']);
+      expect(startCompat.ok).toBe(true);
+      sb.store.updateWorkflowState('finish-cli-proj', 'compat-commit-wf', (cur) => ({
+        ...cur,
+        stage: 'merging',
+        approvalState: {
+          ...cur.approvalState,
+          gate1: {
+            status: 'approved',
+            approved: true,
+            approvedBy: 'ou_maint_a',
+            approvedByName: 'Maint A',
+            approvedAt: new Date().toISOString(),
+          },
+        },
+      }));
+      const compatFinish = await botControl.executeArgs(threadAClaims, [
+        'finish',
+        '--commit',
+        expectedHeadSha,
+      ]);
+      expect(compatFinish.ok).toBe(true);
+      expect(JSON.parse(compatFinish.stdout)).toMatchObject({
+        ok: true,
+        workflow: 'compat-commit-wf',
+        stage: 'merged',
+        targetBranch: 'develop',
+        commitSha: expectedHeadSha,
+      });
+    } finally {
+      await runtimeRef.dispose();
+      await botControl.close();
+      await unwiredBotControl.close();
+    }
+  }, 30_000);
 });

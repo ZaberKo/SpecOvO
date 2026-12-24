@@ -284,12 +284,13 @@ export function createSpecovoWorkflowRuntime(
   });
   gateRef = gate;
 
-  // Auto-wire `specovo-bot stage` onto the provided `BotControlServer` when unset
-  // so `GateWorkflowEngine.setWorkflowStage` updates WorkflowState, tasks.md checklist,
-  // pinned Workflow Card, and Project Board + top `chat_tab` Board Doc automatically.
+  // Auto-wire `specovo-bot stage` and `specovo-bot finish --abandon` onto the provided
+  // `BotControlServer` when unset so `GateWorkflowEngine` updates WorkflowState, tasks.md
+  // checklist, pinned Workflow Card, worktree teardown, and Project Board + `chat_tab` Board Doc.
   if (options.botControl) {
     const controlInternal = options.botControl as unknown as {
       setWorkflowStage?: BotControlServerOptions['setWorkflowStage'];
+      abandonBoundWorkflow?: BotControlServerOptions['abandonBoundWorkflow'];
     };
     if (!controlInternal.setWorkflowStage) {
       controlInternal.setWorkflowStage = async (req) => {
@@ -310,6 +311,26 @@ export function createSpecovoWorkflowRuntime(
             stageVerb: req.stageVerb,
             workflowStage: updated.stage,
             message: `Updated workflow "${updated.slug}" stage to ${req.stageVerb} (${updated.stage})${req.note ? `: ${req.note}` : ''}.`,
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      };
+    }
+    if (!controlInternal.abandonBoundWorkflow) {
+      controlInternal.abandonBoundWorkflow = async (req) => {
+        try {
+          await gate.abandonTask(req.projectId, req.slug, req.senderId, {
+            ...(req.callerThreadId ? { callerThreadId: req.callerThreadId } : {}),
+            ...(req.allowGlobalAdmin ? { allowGlobalAdmin: true } : {}),
+          });
+          return {
+            ok: true,
+            slug: req.slug,
+            stage: 'abandoned',
           };
         } catch (error) {
           return {

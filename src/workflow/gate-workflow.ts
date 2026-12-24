@@ -2603,7 +2603,12 @@ export class GateWorkflowEngine {
     projectId: string,
     slug: string,
     operatorId: string,
-    options?: { skipProgressCardUpdate?: boolean; deferOutboundSync?: boolean },
+    options?: {
+      skipProgressCardUpdate?: boolean;
+      deferOutboundSync?: boolean;
+      callerThreadId?: string;
+      allowGlobalAdmin?: boolean;
+    },
   ): Promise<void> {
     await this.enqueueTaskJob(projectId, slug, 'abandon', () =>
       this.abandonTaskInternal(projectId, slug, operatorId, options),
@@ -2687,12 +2692,26 @@ export class GateWorkflowEngine {
     projectId: string,
     slug: string,
     operatorId: string,
-    options?: { skipProgressCardUpdate?: boolean; deferOutboundSync?: boolean },
+    options?: {
+      skipProgressCardUpdate?: boolean;
+      deferOutboundSync?: boolean;
+      callerThreadId?: string;
+      allowGlobalAdmin?: boolean;
+    },
   ): Promise<void> {
     const project = this.store.readProjectConfig(projectId);
     const task = this.store.readWorkflowState(projectId, slug);
-    this.assertRequesterOrMaintainer(project, task, operatorId);
-    if (TERMINAL_STAGES.has(task.stage) || task.stage === 'merging') {
+    if (options?.allowGlobalAdmin) {
+      if (!operatorId.trim()) {
+        throw new WorkflowError(
+          'UNAUTHORIZED_OPERATOR',
+          `Operator "${operatorId}" is not authorized to abandon "${task.slug}".`,
+        );
+      }
+    } else {
+      this.assertRequesterOrMaintainer(project, task, operatorId);
+    }
+    if (TERMINAL_STAGES.has(task.stage)) {
       throw new WorkflowError(
         'INVALID_STAGE',
         `Workflow "${slug}" cannot be abandoned from "${task.stage}".`,
@@ -2709,8 +2728,10 @@ export class GateWorkflowEngine {
     }
     await this.orchestrator.stopWorkflowSubagents(projectId, task.threadId);
     await this.stopTaskHerdrController(projectId, slug, task.threadId);
-    this.orchestrator.setThreadTurnEventObserver(projectId, task.threadId, undefined);
-    await this.streamingCards.interruptThread(projectId, task.threadId);
+    if (!options?.callerThreadId || options.callerThreadId !== task.threadId) {
+      this.orchestrator.setThreadTurnEventObserver(projectId, task.threadId, undefined);
+      await this.streamingCards.interruptThread(projectId, task.threadId);
+    }
     await this.worktreeManager.teardownWorktree({ project, slug, deleteBranch: true });
     await this.orchestrator.detachWorkflowFromThread(projectId, task.threadId, slug);
     this.dropApprovalSessions(projectId, slug);
