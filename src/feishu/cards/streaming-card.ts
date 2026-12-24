@@ -683,7 +683,7 @@ function renderTurnBlock(
     return buildTraceCollapsiblePanel({
       panelElementId: `p_${bodyId}`,
       title: block.title,
-      expanded: block.status === "error",
+      expanded: false,
       borderColor: block.status === "error" ? "red" : "grey",
       elements: [
         {
@@ -858,8 +858,9 @@ function resolvePreviewSummary(state: StreamingReplyCardState): string {
  * multi-block streaming reply card:
  * - Omits top-level `card.header` completely (setting `card.config.summary.content`).
  * - Renders chronological `Thinking` (grey collapsible panel, expanded while streaming,
- *   auto-collapsed when done with full verbatim chain-of-thought), typed `Tool` (grey
- *   collapsible panel per tool call with full input + output, expanded only on error),
+ *   auto-collapsed when done with full verbatim chain-of-thought), typed `Tool` (collapsible
+ *   panel per tool call with full input + output, auto-collapsed by default with a red border
+ *   and `✗` prefix on error),
  *   and conversational `Text` blocks directly on the pure white main card canvas.
  * - Zero bottom TextFold zoom bar on conversational chat replies.
  * - Automatically coalesces earlier completed trace blocks if total tagged nodes > 185
@@ -1825,8 +1826,8 @@ export class StreamingReplyCardSession {
 
   /**
    * Finalize the turn: flush pending live updates, ensure the final answer block reflects
-   * `finalText`, mark all blocks `done` (auto-collapsing thinking & successful tools while
-   * keeping failed tools expanded), disable `streaming_mode`, and push the final card.
+   * `finalText`, mark all blocks `done` (auto-collapsing thinking & all tool blocks while
+   * keeping red borders on failed tools), disable `streaming_mode`, and push the final card.
    */
   async complete(finalText?: string): Promise<CardKitV2Card> {
     while (true) {

@@ -327,7 +327,7 @@ describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCar
     expect(toastResp.card).toBeUndefined();
   });
 
-  it("streams chronological pi-style Thinking -> typed Tools (bash/read/edit/write/subagent) -> Answer blocks, auto-collapses completed thinking/tools, and keeps failed tools expanded", async () => {
+  it("streams chronological pi-style Thinking -> typed Tools (bash/read/edit/write/subagent) -> Answer blocks, auto-collapses completed thinking and tools (including failed tools with red border)", async () => {
     const mock = createMockStreamingClient();
     const roots = {
       specovoHome: "/home/zaber/.specovo",
@@ -481,7 +481,7 @@ describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCar
       durationMs: 4200,
     });
 
-    // 4. Failed bash tool call MUST remain expanded so errors jump out immediately
+    // 4. Failed bash tool call auto-collapses while keeping red border & ✗ prefix (during streaming and after completion)
     await session.handleTurnEvent({
       type: "tool_start",
       toolCallId: "tc_bash_err",
@@ -497,6 +497,12 @@ describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCar
       isError: true,
       durationMs: 210,
     });
+    const afterErrToolEnd = mock.updatedCards.get("card_1")!.at(-1)!;
+    const streamingErrPanel = afterErrToolEnd.body.elements.at(-1) as CardKitV2CollapsiblePanel;
+    expect(streamingErrPanel.tag).toBe("collapsible_panel");
+    expect(streamingErrPanel.expanded).toBe(false);
+    expect(streamingErrPanel.border?.color).toBe("red");
+    expect(streamingErrPanel.header.title.content).toBe("✗ $ pnpm test · 210ms");
 
     // 5. Post-tool conversational Answer streams live to txt_* on pure white canvas
     await session.handleTurnEvent({ type: "text_start", contentIndex: 0 });
@@ -534,6 +540,7 @@ describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCar
     expect((elThink as CardKitV2CollapsiblePanel).header.title.content).toBe("Thought · 1.4s");
 
     expect((elBash as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((elBash as CardKitV2CollapsiblePanel).border?.color).toBe("grey");
     expect((elBash as CardKitV2CollapsiblePanel).header.title.content).toContain(
       "✓ $ specovo-bot init evoclass_viewer --repo https://github.com/org/evoclass.git",
     );
@@ -561,7 +568,8 @@ describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCar
       "✓ subagent · repo-census (sync) · 4.2s",
     );
 
-    expect((elErr as CardKitV2CollapsiblePanel).expanded).toBe(true);
+    expect((elErr as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((elErr as CardKitV2CollapsiblePanel).border?.color).toBe("red");
     expect((elErr as CardKitV2CollapsiblePanel).header.title.content).toBe(
       "✗ $ pnpm test · 210ms",
     );

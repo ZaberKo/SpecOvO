@@ -8,6 +8,7 @@ import {
 import { withStreamingTurnObserver } from "../../../src/agents/orchestrator.js";
 import {
   assertValidCardV2Schema,
+  buildStreamingReplyCard,
   StreamingReplyCardSession,
 } from "../../../src/feishu/cards/index.js";
 import type { StreamingTurnEvent } from "../../../src/feishu/cards/streaming-card.js";
@@ -578,6 +579,33 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(finalCard.body.elements[3]?.tag).toBe("markdown");
     if (finalCard.body.elements[3]?.tag === "markdown") {
       expect(finalCard.body.elements[3].content).toBe("Done!");
+    }
+  });
+
+  it("auto-collapses errored tool blocks in both streaming and completed phases while preserving red border and ✗ prefix", () => {
+    const errorToolBlock = {
+      id: "tl_0",
+      kind: "tool" as const,
+      toolCallId: "tc_err_1",
+      toolName: "bash",
+      status: "error" as const,
+      title: "✗ $ pnpm test · 150ms",
+      detailMarkdown: "```text\nAssertionError: expected false to be true\n```",
+      durationMs: 150,
+    };
+
+    for (const phase of ["streaming", "completed"] as const) {
+      const card = buildStreamingReplyCard({
+        phase,
+        blocks: [errorToolBlock],
+        text: "Investigating failure.",
+      });
+      assertValidCardV2Schema(card);
+      const panel = card.body.elements[0] as CardKitV2CollapsiblePanel;
+      expect(panel.tag).toBe("collapsible_panel");
+      expect(panel.expanded).toBe(false);
+      expect(panel.border?.color).toBe("red");
+      expect(panel.header.title.content).toBe("✗ $ pnpm test · 150ms");
     }
   });
 });
