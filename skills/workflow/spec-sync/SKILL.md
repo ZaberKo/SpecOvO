@@ -44,9 +44,9 @@ Own final Spec synchronization **and** Git merge/delivery once woken by `[System
      - If `<repoPath>` is currently checked out on `<target-branch>` with a clean working tree, run `git -C <repoPath> merge --no-ff specovo/<workflow-slug> -m "Merge workflow <workflow-slug>"`.
      - If `<repoPath>` is checked out on a *different* branch (or has unrelated local state), do **not** disturb `<repoPath>`'s checked-out branch — merge via a disposable temporary worktree on `<target-branch>` (cleaning up the temporary worktree right after) so `<target-branch>` advances cleanly!
    - **Custom Team Delivery (`MEMORY.md` or User Instruction)**: If the user or `MEMORY.md` explicitly requested `git push`, squash/rebase, or pushing a branch + opening a PR, execute that convention and verify it succeeded (if any credential/network/conflict issue arises, report it clearly in-thread before closing the workflow).
-2. Capture the landed commit SHA (`SHA=$(git -C <repoPath> rev-parse <target-branch>)`) and finalize the workflow:
+2. Finalize the workflow (SpecOvO automatically detects the target branch and landed commit SHA from Git; pass `--branch <target-branch>` only if you merged onto a different branch than `start --base`):
    ```bash
-   specovo-bot finish --branch <target-branch> --commit "$SHA"
+   specovo-bot finish
    ```
    *(This verifies Maintainer approval, syncs Cloud Docs, removes `worktrees/<workflow-slug>`, unpins and updates the Workflow Card to `Merged`, refreshes the `Project Board`, broadcasts the main-chat `Merged` card, and detaches the workflow so this thread stays ready for follow-up conversation.)*
 3. Reply concisely in 2 to 3 lines confirming the synced `spec/` paths and `<target-branch>` delivery.
