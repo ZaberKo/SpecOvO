@@ -30,10 +30,14 @@ Under **Permissions & Scopes -> Batch import/export permissions -> Import Permis
       "im:message.group_at_msg:readonly",
       "im:message.p2p_msg:readonly",
       "im:message.group_msg",
+      "im:message.pins:read",
+      "im:message.pins:write_only",
       "im:resource",
       "im:chat:readonly",
       "im:chat.members:read",
       "im:chat.members:bot_access",
+      "im:chat.tabs:write_only",
+      "im:chat.top_notice:write_only",
       "cardkit:card:write",
       "cardkit:card:read",
       "docx:document",
@@ -42,7 +46,11 @@ Under **Permissions & Scopes -> Batch import/export permissions -> Import Permis
       "docs:document.comment:create",
       "docs:document.comment:update",
       "docs:permission.member",
-      "docs:permission.setting"
+      "docs:permission.setting",
+      "wiki:wiki:readonly",
+      "sheets:spreadsheet:readonly",
+      "bitable:app:readonly",
+      "contact:contact.base:readonly"
     ],
     "user": []
   }
@@ -51,11 +59,12 @@ Under **Permissions & Scopes -> Batch import/export permissions -> Import Permis
 
 | Feature Area | Scopes (Tenant / App) | Used By |
 | --- | --- | --- |
-| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@<bot-name>` sub-threads, TextFold streaming reply cards, thread progress cards, in-thread Approval Cards, Global/Project Config Cards (sub-thread delivery), and pinned Dashboard Cards. |
+| **Messaging & CardKit** | `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:resource`, `cardkit:card:write`, `cardkit:card:read` | Group `@<bot-name>` sub-threads, `StreamingReplyCard` (`pi`-style `Thinking` + `Tool` + `Answer` blocks), thread progress cards, in-thread `MaintainerApprovalCard`s, Global/Project Config Cards, and the canonical pinned `Project Board` Dashboard Card. |
+| **Group Pinning, Top Notice & Chat Tab** | `im:message.pins:read`, `im:message.pins:write_only`, `im:chat.top_notice:write_only`, `im:chat.tabs:write_only` | Adds the canonical **Project Board** card to the group's Pinned list (`im.v1.pins`), asserts the sticky group **Top Notice** ("群置顶") banner (`im.v1.chats.top_notice.put_top_notice`), and auto-mounts the full-screen **Project Board Cloud Doc** (`tab_type: "doc"`) on the top `chat_tab` (`im.v1.chatTab`). If any of these optional scopes are omitted, SpecOvO degrades gracefully and the board remains accessible via `[ Board ↗ ]` on the Dashboard Card. |
 | **Group Roster & Live Role Checks** | `im:chat:readonly`, `im:chat.members:read`, `im:chat.members:bot_access` | Live `Owner` + `Group Admins` -> `Maintainer` and regular member -> `Member` verification (including unbound-group `init` checks via `im.v1.chat.get`). |
 | **Cloud Docs (`docx`)** | `docx:document` (`docx:document:create`, `docx:document:readonly`) | 1:1 `<repo>/spec/` Cloud Docs mirror, single-page folded Review Cloud Docs, and the full-screen **Project Board Cloud Doc**. |
 | **Drive, Media & Comments** | `drive:drive`, `docs:document.comment:read`, `docs:document.comment:create`, `docs:document.comment:update`, `docs:permission.member`, `docs:permission.setting` | Cloud Docs folders, uploading `artifacts/<slug>/` verification screenshots, batch inline selection comments, and link sharing controls. |
-| **Group Chat Tab *(Optional)*** | `im:chat.chat_tab` *(group tab management permission)* | Auto-mounts the full-screen **Project Board Cloud Doc** (`tab_type: "doc"`) on the top of each bound Feishu group via `im.v1.chatTab`. If omitted, SpecOvO degrades gracefully and the board remains accessible via `[ Full Screen ↗ ]` on the Dashboard Card. |
+| **Bundled `lark-cli` Knowledge & Contact Lookup *(Read-Only)*** | `wiki:wiki:readonly`, `sheets:spreadsheet:readonly`, `bitable:app:readonly`, `contact:contact.base:readonly` | Read-only Feishu Wiki, Sheets, Bitable, and basic contact lookups via the bundled `lark-cli` Bot profile (`~/.specovo/lark-home/`). |
 
 ---
 
@@ -72,7 +81,7 @@ Under **Events & Callbacks**:
    - `im.chat.member.user.deleted_v1` — Member removed from a project group.
    - `im.chat.member.user.withdrawn_v1` — Member left a project group.
 3. Under **Callbacks**, select **Long Connection** and add:
-   - `card.action.trigger` — TextFold zoom bars (`[ Gist | Points | Brief | Full ]`, `[ Points | Brief | Full ]`), Config/Dashboard forms and filters, in-thread Approval Card checklists/feedback, and progress card controls.
+   - `card.action.trigger` — `MaintainerApprovalCard` TextFold zoom bar (`[ Points | Brief | Full ]`), Config/Dashboard forms, filters, and dismissible `[ Close ]`, in-thread Approval Card checklists/feedback, and progress card controls.
 4. Under **Version Management & Release**, publish and approve the app for your team.
 
 ---
@@ -131,7 +140,7 @@ SpecOvO enforces 3 clean roles deterministically via backend `operator.open_id` 
 | Role | Source | Capabilities |
 | --- | --- | --- |
 | **`Global Admin`** | `feishu.jsonc` `globalAdmins` | Bot DM (`/claim <token>`, `Global Config Card`, global multi-project status). |
-| **Group `Maintainer`** | Feishu Group Owner (`owner_id`) + Group Admins (`chat_managers`), queried live even in unbound groups | Unbound-group project `init`, `Project Config Card` edits (posted in sub-threads), in-thread Approval Card `[ Approve ]`, and Dashboard `[ Revert ]`. |
+| **Group `Maintainer`** | Feishu Group Owner (`owner_id`) + Group Admins (`chat_managers`), queried live even in unbound groups | Unbound-group project `init`, `Project Config Card` edits (dismissible `[ Close ]` card in main group chat from the pinned `Project Board`, or in-thread via `specovo-bot card config`), in-thread Approval Card `[ Approve ]`, and Dashboard `[ Revert ]`. |
 | **Group `Member`** | Regular members in a bound project group | Equal trusted developer in bound-group `@<bot-name>` sub-threads (open threads, start workflows, discuss changes, submit revision feedback). |
 
 ### Path A: Initialize Directly from Feishu/Lark Chat (Group `Maintainer`, Zero Host Paths)
@@ -142,7 +151,7 @@ Invite the global Bot to a new unbound group and have the **Group Owner or a Gro
 @<bot-name> Bind this group to a new project called my-app
 ```
 
-SpecOvO verifies the sender live as Group `Maintainer` (`im.v1.chat.get`), creates or clones `<reposDir>/my-app` inside `reposDir` (default `~/specovo-repos`), writes `~/.specovo/projects/my-app/project.jsonc` and `MEMORY.md`, cleans up temporary `~/.specovo/durable/unbound/` state, pins the Dashboard Card, and auto-mounts the top **`chat_tab` Project Board Cloud Doc** (when the optional `im:chat.chat_tab` scope is granted). Non-`Maintainer`s in an unbound group receive a concise notice explaining that initialization requires a Group Owner or Group Admin.
+SpecOvO verifies the sender live as Group `Maintainer` (`im.v1.chat.get`), creates or clones `<reposDir>/my-app` inside `reposDir` (default `~/specovo-repos`), writes `~/.specovo/projects/my-app/project.jsonc` and `MEMORY.md`, cleans up temporary `~/.specovo/durable/unbound/` state, pins the Dashboard Card (asserting both `im.v1.pins` and the sticky group Top Notice when `im:chat.top_notice:write_only` is granted), and auto-mounts the top **`chat_tab` Project Board Cloud Doc** (when `im:chat.tabs:write_only` is granted). Non-`Maintainer`s in an unbound group receive a concise notice explaining that initialization requires a Group Owner or Group Admin.
 
 ### Path B: Register Locally via `pnpm specovo init` (Custom Host Paths)
 
@@ -162,8 +171,8 @@ This creates `~/.specovo/projects/my-app/project.jsonc` (repository + group bind
 
 All governance runs inline inside Feishu via `card.action.trigger` with deterministic `operator.open_id` verification (secrets in `~/.specovo/.env` are never visible to Feishu or sandboxed agents). SpecOvO maintains one `0700` encrypted `lark-cli` Bot profile at `~/.specovo/lark-home/`:
 
-1. **`StreamingReplyCard`**: Auto-collapsing thinking/tool header and authentic TextFold zoom (`[ Gist | Points | Brief | Full ]`) on long chat replies; short replies render unadorned `Full`.
-2. **`ConfigCard` (`Global` & `Project`)**: Unified 4-role single form (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) with `auth.json`-filtered `provider/model` dropdowns and Advanced `idleTimeoutMinutes` / `herdrIdleTimeoutMinutes` inputs. `Global Config Card` runs in Bot DM (`Global Admin`-only -> `~/.specovo/config.jsonc`); `Project Config Card` replies inside bound-group sub-threads (`reply_in_thread: true`, via `@<bot-name>` or Dashboard `[ Project Config ]`, `Maintainer`-only -> `projects/<project>/config.jsonc`).
-3. **`ProjectDashboardCard`** (pinned per bound group + on-demand): Linear-grade rounded `interactive_container` rows with `Active` / `Awaiting Approval` / `History` pills, `[ Full Screen ↗ ]` opening the **Project Board Cloud Doc** (also mounted on the group's top `chat_tab` when `im:chat.chat_tab` is enabled), `[ Abandon ]`, and `Maintainer`-only 2-step single-repo `[ Revert ]`.
+1. **`StreamingReplyCard`**: Renders `pi`-style `Thinking` + `Tool` + `Answer` blocks with auto-collapsing thinking/tool panels while streaming answers in place (TextFold `[ Points | Brief | Full ]` zoom is strictly on `MaintainerApprovalCard` and `Review Cloud Doc`).
+2. **`ConfigCard` (`Global` & `Project`)**: Unified 4-role single form (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) with `auth.json`-filtered `provider/model` dropdowns and Advanced `idleTimeoutMinutes` / `herdrIdleTimeoutMinutes` inputs. `Global Config Card` runs in Bot DM (`Global Admin`-only -> `~/.specovo/config.jsonc`); clicking `[ Config ]` on the pinned `Project Board` posts a dismissible (`[ Close ]`) `Project Config Card` directly in the main group chat, while invoking `specovo-bot card config` inside a thread replies in-thread (`Maintainer`-only -> `projects/<project>/config.jsonc`).
+3. **`ProjectDashboardCard`** (canonical pinned board per bound group + DM preview): Headerless Linear-grade rounded `interactive_container` rows with `Active` / `Review` / `History` pills, `[ Board ↗ ]` opening the **Project Board Cloud Doc** (also mounted on the group's top `chat_tab` when `im:chat.tabs:write_only` is enabled), `[ Config ]`, `[ Refresh ]` (which also re-asserts the sticky group Top Notice when `im:chat.top_notice:write_only` is enabled), `[ Abandon ]`, and `Maintainer`-only 2-step single-repo `[ Revert ]`.
 4. **`ThreadProgressCard`**: Single in-place progress card with ~30s elapsed heartbeat, collapsible `tasks.md` checklist, `[ Abandon & Close ]`, and `[ Retry ]`.
-5. **`ApprovalCard`** (in-thread, separate timeline instances for `plan` and `acceptance`): Paired with a single-page folded Review Cloud Doc, featuring built-in TextFold zoom (`[ Points | Brief | Full ]`), `Maintainer`-only `[ Approve ]`, inline feedback `input` + `[ Submit Changes ]` (bundling Cloud Doc comments), and automatic `Superseded by Round <N>` locking.
+5. **`MaintainerApprovalCard`** (in-thread, separate timeline instances for `plan` and `acceptance`): Paired with a single-page folded **Review Cloud Doc**, featuring built-in TextFold zoom (`[ Points | Brief | Full ]`), `Maintainer`-only `[ Approve ]`, inline feedback `input` + `[ Submit Changes ]` (bundling Cloud Doc comments), and automatic `Superseded by Round <N>` locking.

@@ -72,6 +72,10 @@ function createPanelMockClient() {
     text?: string;
   }> = [];
   const pinnedMessageIds: string[] = [];
+  const topNoticeCalls: Array<{
+    chatId: string;
+    chatTopNotice: Array<{ action_type?: string; message_id?: string }>;
+  }> = [];
   const deletedMessageIds: string[] = [];
   const deletedCardIds = new Set<string>();
 
@@ -85,6 +89,19 @@ function createPanelMockClient() {
         if (msgId) {
           pinnedMessageIds.push(msgId);
         }
+        return { code: 0, data: {} };
+      }
+      const topNoticeMatch =
+        req.method === "POST" && req.url
+          ? /^\/open-apis\/im\/v1\/chats\/([^/]+)\/top_notice\/put_top_notice$/.exec(req.url)
+          : null;
+      if (topNoticeMatch) {
+        topNoticeCalls.push({
+          chatId: decodeURIComponent(topNoticeMatch[1]!),
+          chatTopNotice: Array.isArray(req.data?.chat_top_notice)
+            ? (req.data.chat_top_notice as Array<{ action_type?: string; message_id?: string }>)
+            : [],
+        });
         return { code: 0, data: {} };
       }
       if (req.method === "DELETE" && req.url?.startsWith("/open-apis/im/v1/messages/")) {
@@ -266,6 +283,7 @@ function createPanelMockClient() {
     sentMessages,
     repliedMessages,
     pinnedMessageIds,
+    topNoticeCalls,
     deletedMessageIds,
     deletedCardIds,
     lastSequenceByCard,
@@ -2224,5 +2242,132 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(mock.pinnedMessageIds).toContain(healedEnsure.messageId);
     expect(mock.repliedMessages).toHaveLength(0);
+  });
+
+  it("asserts both im/v1/pins and group top_notice/put_top_notice, degrades gracefully on 99991672 missing scope, and retries on refresh/[ Refresh ]", async () => {
+    const { store } = makeSeededStore("dashboard-top-notice");
+    const mock = createPanelMockClient();
+
+    // (a) Happy path: ensureProjectDashboard calls BOTH im/v1/pins AND top_notice/put_top_notice,
+    //     avoids redundant top_notice calls on subsequent refreshProjectDashboard once synced,
+    //     and explicitly re-asserts top_notice when [ Refresh ] is clicked!
+    const dashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+    });
+
+    const created = await dashboard.ensureProjectDashboard("demo-app");
+    expect(mock.pinnedMessageIds).toEqual([created.messageId]);
+    expect(mock.topNoticeCalls).toEqual([
+      {
+        chatId: "oc_demo_chat",
+        chatTopNotice: [{ action_type: "1", message_id: created.messageId }],
+      },
+    ]);
+
+    // Subsequent refreshProjectDashboard updates the card in-place without redundant put_top_notice
+    await dashboard.refreshProjectDashboard("demo-app");
+    expect(mock.topNoticeCalls).toHaveLength(1);
+
+    // Clicking [ Refresh ] clears synced cache and explicitly re-asserts put_top_notice
+    const refreshActionRes = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: created.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.REFRESH,
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(refreshActionRes.toast?.type).toBe("info");
+    expect(mock.topNoticeCalls).toEqual([
+      {
+        chatId: "oc_demo_chat",
+        chatTopNotice: [{ action_type: "1", message_id: created.messageId }],
+      },
+      {
+        chatId: "oc_demo_chat",
+        chatTopNotice: [{ action_type: "1", message_id: created.messageId }],
+      },
+    ]);
+
+    // (b) Missing-scope graceful degradation (99991672) and retry recovery once scope is granted:
+    const { store: retryStore } = makeSeededStore("dashboard-top-notice-retry");
+    const retryMock = createPanelMockClient();
+    const origRequest = retryMock.client.request;
+    let topNoticeScopeGranted = false;
+    let topNoticeAttempts = 0;
+    retryMock.client.request = (async (req: {
+      method?: string;
+      url?: string;
+      data?: Record<string, unknown>;
+    }) => {
+      if (
+        req.method === "POST" &&
+        req.url === "/open-apis/im/v1/chats/oc_demo_chat/top_notice/put_top_notice"
+      ) {
+        topNoticeAttempts += 1;
+        if (!topNoticeScopeGranted) {
+          return {
+            code: 99991672,
+            msg: "Access denied. One of the following scopes is required: [im:chat.top_notice:write_only].",
+          };
+        }
+      }
+      return origRequest(req as never);
+    }) as FeishuSdkClient["request"];
+
+    const retryDashboard = new ProjectDashboardController({
+      store: retryStore,
+      getClient: () => retryMock.client,
+      getBotName: () => "SpecOvO",
+    });
+
+    // Initial ensureProjectDashboard succeeds without throwing even though put_top_notice returned 99991672
+    const initial = await retryDashboard.ensureProjectDashboard("demo-app");
+    expect(initial.cardId).toBe("card_1");
+    expect(initial.messageId).toBeTruthy();
+    expect(retryMock.pinnedMessageIds).toEqual([initial.messageId]);
+    expect(topNoticeAttempts).toBe(1);
+    expect(retryMock.topNoticeCalls).toEqual([]);
+
+    // Admin enables `im:chat.top_notice:write_only`; subsequent refreshProjectDashboard retries
+    // put_top_notice on the existing canonical board WITHOUT recreating the message!
+    topNoticeScopeGranted = true;
+    await retryDashboard.refreshProjectDashboard("demo-app");
+    expect(retryMock.sentMessages).toHaveLength(1);
+    expect(retryStore.readProjectConfig("demo-app").dashboardMessageId).toBe(initial.messageId);
+    expect(topNoticeAttempts).toBe(2);
+    expect(retryMock.topNoticeCalls).toEqual([
+      {
+        chatId: "oc_demo_chat",
+        chatTopNotice: [{ action_type: "1", message_id: initial.messageId }],
+      },
+    ]);
+
+    // Once synced, another refreshProjectDashboard skips redundant put_top_notice
+    await retryDashboard.refreshProjectDashboard("demo-app");
+    expect(topNoticeAttempts).toBe(2);
+
+    // Explicit [ Refresh ] button click still re-asserts put_top_notice (e.g., if manually unpinned)
+    const manualRefresh = await retryDashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: initial.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.REFRESH,
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(manualRefresh.toast?.type).toBe("info");
+    expect(topNoticeAttempts).toBe(3);
+    expect(retryMock.topNoticeCalls).toHaveLength(2);
   });
 });

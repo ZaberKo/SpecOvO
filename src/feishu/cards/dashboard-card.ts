@@ -940,6 +940,7 @@ export class ProjectDashboardController {
 
   private readonly cardSequences = new Map<string, number>();
   private readonly pinnedViewState = new Map<string, { tab: DashboardTab; page: number }>();
+  private readonly topNoticeSyncedMessages = new Set<string>();
 
   public constructor(options: ProjectDashboardControllerOptions) {
     this.store = options.store;
@@ -1111,6 +1112,15 @@ export class ProjectDashboardController {
     if (action === DASHBOARD_CARD_ACTIONS.REFRESH) {
       recordPinnedView(tab, page);
       const boardUrl = await this.trySyncBoardDoc(projectId);
+      if (project.chatId && project.dashboardMessageId) {
+        this.topNoticeSyncedMessages.delete(`${project.chatId}:${project.dashboardMessageId}`);
+        try {
+          const client = this.getClient(projectId);
+          await this.tryPutTopNotice(client, project.chatId, project.dashboardMessageId);
+        } catch {
+          // Best-effort Top Notice re-assertion must never block card refresh.
+        }
+      }
       return {
         toast: { type: "info", content: "Dashboard refreshed." },
         card: {
@@ -1504,6 +1514,9 @@ export class ProjectDashboardController {
 
     if (created.messageId) {
       await this.tryPinMessage(client, created.messageId);
+      if (project.chatId) {
+        await this.tryPutTopNotice(client, project.chatId, created.messageId);
+      }
     }
 
     return {
@@ -1562,6 +1575,13 @@ export class ProjectDashboardController {
     }
 
     if (outcome.ok) {
+      if (
+        project.chatId &&
+        project.dashboardMessageId &&
+        !this.topNoticeSyncedMessages.has(`${project.chatId}:${project.dashboardMessageId}`)
+      ) {
+        await this.tryPutTopNotice(client, project.chatId, project.dashboardMessageId);
+      }
       return {
         cardId,
         messageId: project.dashboardMessageId ?? "",
@@ -1598,6 +1618,39 @@ export class ProjectDashboardController {
       });
     } catch {
       // Optional best-effort pin: group policy or app scopes may disallow pinning.
+    }
+  }
+
+  private async tryPutTopNotice(
+    client: FeishuSdkClient,
+    chatId: string,
+    messageId: string,
+  ): Promise<boolean> {
+    if (typeof client.request !== "function" || !chatId.trim() || !messageId.trim()) {
+      return false;
+    }
+    try {
+      const res = await client.request<{ code?: number }>({
+        method: "POST",
+        url: `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/top_notice/put_top_notice`,
+        data: {
+          chat_top_notice: [
+            {
+              action_type: "1",
+              message_id: messageId,
+            },
+          ],
+        },
+      });
+      if (res?.code === undefined || res.code === 0) {
+        this.topNoticeSyncedMessages.add(`${chatId}:${messageId}`);
+        return true;
+      }
+      return false;
+    } catch {
+      // Optional best-effort group Top Notice: missing `im:chat.top_notice:write_only` scope (e.g. 99991672)
+      // or group policy may disallow setting the sticky group Top Notice banner.
+      return false;
     }
   }
 
