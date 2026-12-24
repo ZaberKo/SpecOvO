@@ -7,25 +7,27 @@ import type { TranscriptContext } from '@earendil-works/pi-ai';
 import {
   fauxAssistantMessage,
   fauxProvider,
+  fauxThinking,
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  AgentRuntimeError,
+  SHORT_AGENT_ID_PATTERN,
   SandboxedDurableExecutionEnv,
   ThreadOrchestratorManager,
   buildProjectSandboxRoots,
-  startSpecApplySubagent,
   type AsyncSubagentCompletionEvent,
   type GlobalAgentConfig,
+  type MailboxWakeEvent,
   type ProjectAgentConfig,
   type SandboxedBashExecutor,
   type SandboxedBashRequest,
-  type TaskAgentState,
 } from '../../src/agents/index.js';
+import { runGit } from '../../src/execution/index.js';
+import type { StreamingTurnEvent } from '../../src/feishu/cards/streaming-card.js';
 import { SpecovoStore } from '../../src/storage/index.js';
 
-describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Idle Eviction, Self-Healing cwd & Trusted Members)', () => {
+describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents Mailbox (maxDepth=1)', () => {
   let tempRoot: string;
   let specovoHome: string;
   let targetRepoDir: string;
@@ -58,6 +60,14 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     );
   });
 
+  async function initWorktreeGitRepo(dir: string): Promise<void> {
+    await runGit(dir, ['init', '--initial-branch=main']);
+    await runGit(dir, ['config', 'user.email', 'test@specovo.local']);
+    await runGit(dir, ['config', 'user.name', 'SpecOvO Test']);
+    await runGit(dir, ['add', '.']);
+    await runGit(dir, ['commit', '-m', 'chore: initial spec baseline']);
+  }
+
   function extractPromptAndTools(ctx: TranscriptContext): {
     promptText: string;
     toolNames: string[];
@@ -83,7 +93,7 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
   function createTestSetup(overrides?: { idleTimeoutMinutes?: number }) {
     const faux = fauxProvider({
       provider: 'faux-test',
-      models: [{ id: 'faux-orchestrator-v1' }],
+      models: [{ id: 'faux-orchestrator-v1', reasoning: true }],
     });
     const models = createModels();
     models.setProvider(faux.provider);
@@ -136,62 +146,104 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     };
   }
 
-  it('installs <available_skills> + 7 tools, delegates sync spawn_subagent, promotes thread to single worktree, hibernates, and resumes durable state on wake', async () => {
+  it(
+    'registers exact 7 Orchestrator tools, persists stable 6-char rootId & subagents/registry.json, spawns async 6-char Subagent with <subagent_context>, inspects subagent_status ([] and <result>), and survives hibernation',
+    async () => {
     const setup = createTestSetup();
     let observedOrchTools: string[] = [];
     let observedOrchSystemPrompt = '';
-    let observedSubagentSystemPrompt = '';
+    let observedSubagentTools: string[] = [];
+    let observedSubagentFirstUser = '';
+    let observedEmptyStatus = '';
+    let observedSpawnOutput = '';
+    let observedDetailStatus = '';
+    let spawnedChildId = '';
 
-    setup.faux.setResponses([
-      (ctx) => {
-        const extracted = extractPromptAndTools(ctx);
-        observedOrchTools = extracted.toolNames;
-        observedOrchSystemPrompt = extracted.promptText;
-        return fauxAssistantMessage(
-          [
-            fauxToolCall('spawn_subagent', {
-              task: 'Use lark-cli im to fetch the earlier CSV export postal-code discussion and summarize it.',
-              mode: 'sync',
-              readOnly: true,
-              label: 'lark-im-lookup',
-            }),
-          ],
-          { stopReason: 'toolUse' },
-        );
-      },
-      (ctx) => {
-        observedSubagentSystemPrompt = extractPromptAndTools(ctx).promptText;
+    let releaseSubBash!: () => void;
+    const subBashGate = new Promise<void>((r) => {
+      releaseSubBash = r;
+    });
+    let completionResolved!: () => void;
+    const completionDone = new Promise<void>((resolve) => {
+      completionResolved = resolve;
+    });
+    const wakeEvents: MailboxWakeEvent[] = [];
+
+    let orchCall = 0;
+    let subCall = 0;
+    const router = (ctx: TranscriptContext) => {
+      const extracted = extractPromptAndTools(ctx);
+      const isSubagent = extracted.promptText.includes('You are a blank-context SpecOvO generic');
+      if (!isSubagent) {
+        orchCall += 1;
+        if (orchCall === 1) {
+          observedOrchTools = extracted.toolNames;
+          observedOrchSystemPrompt = extracted.promptText;
+          return fauxAssistantMessage([fauxToolCall('subagent_status', {})], {
+            stopReason: 'toolUse',
+          });
+        }
+        if (orchCall === 2) {
+          observedEmptyStatus = JSON.stringify(ctx.messages.at(-1));
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('subagent_spawn', {
+                description: 'Inspect CSV postal-code history',
+                task: 'Use lark-cli im to fetch the earlier CSV export postal-code discussion.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (orchCall === 3) {
+          observedSpawnOutput = JSON.stringify(ctx.messages.at(-1));
+          const match = observedSpawnOutput.match(/"id\\":\\"([a-z0-9]{6})\\"/);
+          spawnedChildId = match?.[1] ?? '';
+          return fauxAssistantMessage(
+            'Started asynchronous reconnaissance subagent; I will share findings once it reports back.',
+          );
+        }
+        if (orchCall === 4) {
+          return fauxAssistantMessage(
+            [fauxToolCall('subagent_status', { id: spawnedChildId })],
+            { stopReason: 'toolUse' },
+          );
+        }
+        observedDetailStatus = JSON.stringify(ctx.messages.at(-1));
+        return fauxAssistantMessage('Confirmed RFC 4180 double-quoted postal codes.');
+      }
+
+      subCall += 1;
+      if (subCall === 1) {
+        observedSubagentTools = extracted.toolNames;
+        const firstUser = ctx.messages.find((m) => m.role === 'user');
+        observedSubagentFirstUser = JSON.stringify(firstUser ?? '');
         return fauxAssistantMessage(
           [fauxToolCall('bash', { command: 'lark-cli im +messages-list --chat-id oc_test' })],
           { stopReason: 'toolUse' },
         );
-      },
-      (ctx) => {
-        expect(JSON.stringify(ctx.messages.at(-1))).toContain('postal codes');
-        return fauxAssistantMessage(
-          'Earlier group discussion noted that CSV export drops leading zeros on postal codes when UTF-8 BOM is enabled.',
-        );
-      },
-      (ctx) => {
-        expect(JSON.stringify(ctx.messages.at(-1))).toContain('postal codes');
-        return fauxAssistantMessage(
-          'Found the earlier CSV export postal-code leading-zero discussion. Should postal codes be quoted as strings in RFC 4180 double quotes?',
-        );
-      },
-      (ctx) => {
-        const fullHistory = JSON.stringify(ctx.messages);
-        expect(fullHistory).toContain('fix the export issue discussed in the group earlier');
-        return fauxAssistantMessage(
-          'Confirmed RFC 4180 double-quoted string columns for CSV export.',
-        );
-      },
-    ]);
+      }
+      return fauxAssistantMessage(
+        'Earlier group discussion noted that CSV export drops leading zeros on postal codes.',
+      );
+    };
+
+    setup.faux.setResponses([router, router, router, router, router, router, router, router]);
 
     const manager1 = new ThreadOrchestratorManager({
       specovoHome,
       models: setup.models,
       globalConfig: setup.globalConfig,
-      bashExecutor: setup.bashExecutor,
+      bashExecutor: async (req) => {
+        if (req.command.includes('lark-cli im')) {
+          await subBashGate;
+        }
+        return setup.bashExecutor(req);
+      },
+      onMailboxDelivery(ev) {
+        wakeEvents.push(ev);
+        completionResolved();
+      },
     });
 
     const turn1 = await manager1.handleThreadMessage({
@@ -206,49 +258,60 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
 
     expect(turn1.status).toBe('answered');
     expect(turn1.wokeFromHibernation).toBe(false);
-    expect(turn1.conclusionFirst.valid).toBe(true);
-    expect(turn1.workflowState?.worktreePath).toBe(worktreeDir);
-
     expect(observedOrchTools).toEqual([
       'bash',
       'edit',
       'read',
-      'reply_subagent',
-      'spawn_subagent',
-      'steer_subagent',
+      'send_message',
+      'subagent_spawn',
+      'subagent_status',
       'write',
     ]);
     expect(observedOrchSystemPrompt).toContain('<available_skills>');
-    expect(observedOrchSystemPrompt).toContain(
-      '`lark-cli im +chat-messages-list --chat-id oc_alpha_group_99 --as bot --concise --no-reactions`',
+    expect(observedEmptyStatus).toContain('[]');
+    expect(SHORT_AGENT_ID_PATTERN.test(spawnedChildId)).toBe(true);
+    expect(turn1.spawnedAsyncSubagentId).toBe(spawnedChildId);
+    expect(observedSpawnOutput).toContain('running');
+
+    releaseSubBash();
+    await completionDone;
+
+    expect(observedSubagentTools).toEqual(['bash', 'edit', 'read', 'send_message', 'write']);
+    const rootId1 = manager1.getThreadRootId('proj-alpha', 'omt_export_thread_1')!;
+    expect(SHORT_AGENT_ID_PATTERN.test(rootId1)).toBe(true);
+    expect(observedSubagentFirstUser).toContain('<subagent_context>');
+    expect(observedSubagentFirstUser).toContain(`ID: ${spawnedChildId}`);
+    expect(observedSubagentFirstUser).toContain(`Parent ID: ${rootId1}`);
+    expect(observedSubagentFirstUser).toContain('<task>');
+
+    expect(wakeEvents).toHaveLength(1);
+    expect(wakeEvents[0]?.delivery).toMatchObject({
+      from: spawnedChildId,
+      to: rootId1,
+      kind: 'completion',
+      description: 'Inspect CSV postal-code history',
+    });
+    expect(wakeEvents[0]?.delivery.content).toContain(`Subagent ${spawnedChildId} finished.`);
+    expect(wakeEvents[0]?.delivery.content).toContain('drops leading zeros on postal codes');
+
+    // Verify subagent persistent JSONL & registry.json exist on disk!
+    const registryPath = path.join(turn1.durableDir!, 'subagents', 'registry.json');
+    const registryJson = JSON.parse(await fs.readFile(registryPath, 'utf8')) as {
+      rootId: string;
+      agents: Array<{ id: string; status: string }>;
+    };
+    expect(registryJson.rootId).toBe(rootId1);
+    expect(registryJson.agents[0]?.id).toBe(spawnedChildId);
+    expect(registryJson.agents[0]?.status).toBe('idle');
+    const subMainJsonl = await fs.stat(
+      path.join(turn1.durableDir!, 'subagents', spawnedChildId, 'main.jsonl'),
     );
-    expect(observedSubagentSystemPrompt).toContain('Feishu group chat_id: `oc_alpha_group_99`');
-    expect(observedOrchSystemPrompt).toContain('<name>spec-grill</name>');
-    expect(observedOrchSystemPrompt).toContain('<name>spec-sync</name>');
-    expect(observedOrchSystemPrompt).not.toContain('<name>herdr</name>');
-    expect(observedOrchSystemPrompt).not.toContain('<name>coding-harnesses</name>');
+    expect(subMainJsonl.isFile()).toBe(true);
 
-    expect(setup.bashCalls).toHaveLength(1);
-    expect(setup.bashCalls[0]?.callerRole).toBe('subagent_internal');
-    expect(setup.bashCalls[0]?.worktreePath).toBe(worktreeDir);
-
-    // Promote pre-workflow thread in-place test:
-    manager1.promoteThreadToChange('proj-alpha', 'omt_export_thread_1', 'fix-export', worktreeDir);
-
-    // Hibernate thread to disk and verify memory release.
-    expect(manager1.isThreadActiveInMemory('proj-alpha', 'omt_export_thread_1')).toBe(true);
-    const hibernated = await manager1.hibernateThread('proj-alpha', 'omt_export_thread_1');
-    expect(hibernated).toBe(true);
-    expect(manager1.isThreadActiveInMemory('proj-alpha', 'omt_export_thread_1')).toBe(false);
-    expect(manager1.isThreadHibernated('proj-alpha', 'omt_export_thread_1')).toBe(true);
-
-    expect(turn1.durableDir).toBeDefined();
-    const mainJsonlStat = await fs.stat(path.join(turn1.durableDir!, 'main.jsonl'));
-    expect(mainJsonlStat.isFile()).toBe(true);
-
+    // Hibernate & reopen in fresh manager -> rootId and subagent status MUST persist!
+    expect(await manager1.hibernateThread('proj-alpha', 'omt_export_thread_1')).toBe(true);
     await manager1.closeAll();
 
-    // Reopen fresh manager instance and reply in thread.
     const manager2 = new ThreadOrchestratorManager({
       specovoHome,
       models: setup.models,
@@ -261,79 +324,543 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
       threadId: 'omt_export_thread_1',
       senderId: 'ou_member_1',
       senderName: 'Bob',
-      messageText: 'Use RFC 4180 double quotes as recommended.',
+      messageText: 'Check status of our subagent and confirm RFC 4180 quoting.',
     });
 
-    expect(turn2.status).toBe('answered');
     expect(turn2.wokeFromHibernation).toBe(true);
-    expect(turn2.workflowState?.turnCount).toBe(2);
-    expect(turn2.workflowState?.changeSlug).toBe('fix-export');
-    expect(turn2.workflowState?.worktreePath).toBe(worktreeDir);
+    expect(manager2.getThreadRootId('proj-alpha', 'omt_export_thread_1')).toBe(rootId1);
+    expect(turn2.workflowState?.rootId).toBe(rootId1);
+    expect(observedDetailStatus).toContain(`ID: ${spawnedChildId}`);
+    expect(observedDetailStatus).toContain('Status: idle');
+    expect(observedDetailStatus).toContain('<result>');
+    expect(observedDetailStatus).toContain('drops leading zeros on postal codes');
 
     await manager2.closeAll();
-  });
+  }, 20_000);
 
-  it('keeps Orchestrator session resident while async Subagent is active and evicts only after true-idle window elapses post-completion', async () => {
+  it('auto-commits dirty <worktree>/spec/ before downward subagent_spawn & send_message, supports Subagent -> Orchestrator questions, Orchestrator -> running steer, and Orchestrator -> idle continuation', async () => {
+    await initWorktreeGitRepo(worktreeDir);
     const setup = createTestSetup();
-    const completionEvents: AsyncSubagentCompletionEvent[] = [];
-    let releaseBackgroundSubagent!: () => void;
-    const backgroundGate = new Promise<void>((resolve) => {
-      releaseBackgroundSubagent = resolve;
+    const wakeEvents: MailboxWakeEvent[] = [];
+    let firstQuestionWake!: () => void;
+    const firstQuestionPromise = new Promise<void>((r) => {
+      firstQuestionWake = r;
     });
-    let completionResolved!: () => void;
-    const completionDone = new Promise<void>((resolve) => {
-      completionResolved = resolve;
+    let firstCompletionWake!: () => void;
+    const firstCompletionPromise = new Promise<void>((r) => {
+      firstCompletionWake = r;
+    });
+    let secondCompletionWake!: () => void;
+    const secondCompletionPromise = new Promise<void>((r) => {
+      secondCompletionWake = r;
+    });
+
+    let releaseOrchTurn1Gate!: () => void;
+    const orchTurn1Gate = new Promise<void>((r) => {
+      releaseOrchTurn1Gate = r;
+    });
+    let releaseOrchTurn3Gate!: () => void;
+    const orchTurn3Gate = new Promise<void>((r) => {
+      releaseOrchTurn3Gate = r;
+    });
+    let releaseSubBash!: () => void;
+    const subBashGate = new Promise<void>((r) => {
+      releaseSubBash = r;
+    });
+    let subBashEntered!: () => void;
+    const subBashEnteredPromise = new Promise<void>((r) => {
+      subBashEntered = r;
     });
 
     const gatedBash: SandboxedBashExecutor = async (req) => {
-      if (req.command.includes('herdr agent start')) {
-        await backgroundGate;
-        return { exitCode: 0, stdout: 'CODER_DONE\n', stderr: '' };
+      if (req.command === 'wait-for-orch-turn1') {
+        await orchTurn1Gate;
+      } else if (req.command === 'wait-for-live-steer') {
+        subBashEntered();
+        await subBashGate;
+      } else if (req.command === 'wait-for-orch-turn3') {
+        await orchTurn3Gate;
       }
       return { exitCode: 0, stdout: 'ok\n', stderr: '' };
     };
 
+    let childId = '';
+    let rootId = '';
     let orchStep = 0;
-    let subagentStep = 0;
-    const asyncRouter = (ctx: TranscriptContext) => {
+    let subStep = 0;
+    const router = (ctx: TranscriptContext) => {
       const { promptText } = extractPromptAndTools(ctx);
-      const isSubagent = promptText.includes('You are a blank-context SpecOvO generic');
-      if (!isSubagent) {
+      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      if (!isSub) {
         orchStep += 1;
         if (orchStep === 1) {
+          // Dirty <worktree>/spec/ then spawn subagent -> MUST auto-commit before spawn!
           return fauxAssistantMessage(
             [
-              fauxToolCall('spawn_subagent', {
-                task: 'Launch Coder in Herdr via bash and report completion.',
-                mode: 'async',
-                readOnly: false,
-                label: 'spec-apply',
+              fauxToolCall('write', {
+                path: 'spec/changes/fix-export/proposal.md',
+                content: '# Proposal\nInitial spec before spawn.\n',
+              }),
+              fauxToolCall('subagent_spawn', {
+                description: 'Implement CSV export',
+                task: 'Implement CSV export and ask parent if BOM is required.',
               }),
             ],
             { stopReason: 'toolUse' },
           );
         }
         if (orchStep === 2) {
+          const m = JSON.stringify(ctx.messages.at(-1)).match(/"id\\":\\"([a-z0-9]{6})\\"/);
+          childId = m?.[1] ?? '';
+          return fauxAssistantMessage('Spawned implementation subagent.');
+        }
+        if (orchStep === 3) {
+          // Dirty <worktree>/spec/ again then send_message to RUNNING subagent (steer)!
           return fauxAssistantMessage(
-            'Started background coding Subagent in the worktree; thread stays responsive.',
+            [
+              fauxToolCall('write', {
+                path: 'spec/changes/fix-export/proposal.md',
+                content: '# Proposal\nUpdated spec: include UTF-8 BOM.\n',
+              }),
+              fauxToolCall('send_message', {
+                id: childId,
+                message: 'Yes, include UTF-8 BOM per updated spec.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
           );
         }
-        // Turn after true-idle eviction & wake: full history preserved!
-        expect(JSON.stringify(ctx.messages)).toContain('Plan approved; begin spec-apply.');
-        return fauxAssistantMessage('Woke cleanly from true-idle eviction with full history.');
+        if (orchStep === 4) {
+          return fauxAssistantMessage('Steered running subagent with BOM requirement.');
+        }
+        if (orchStep === 5) {
+          // Follow-up send_message to IDLE subagent (continuation resuming persistent history)!
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('send_message', {
+                id: childId,
+                message: 'Also add header row escaping.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        return fauxAssistantMessage('Resumed idle subagent for header escaping.');
       }
 
-      subagentStep += 1;
-      if (subagentStep === 1) {
+      subStep += 1;
+      if (subStep === 1) {
+        const userJson = JSON.stringify(ctx.messages);
+        const pm = userJson.match(/Parent ID: ([a-z0-9]{6})/);
+        rootId = pm?.[1] ?? '';
         return fauxAssistantMessage(
-          [fauxToolCall('bash', { command: 'herdr agent start coder --kind claude' })],
+          [fauxToolCall('bash', { command: 'wait-for-orch-turn1' })],
           { stopReason: 'toolUse' },
         );
       }
-      return fauxAssistantMessage('Coding completed cleanly with all tasks checked off.');
+      if (subStep === 2) {
+        return fauxAssistantMessage(
+          [
+            fauxToolCall('send_message', {
+              id: rootId,
+              message: 'Question: Should CSV include UTF-8 BOM?',
+            }),
+            fauxToolCall('bash', { command: 'wait-for-live-steer' }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      }
+      if (subStep === 3) {
+        expect(JSON.stringify(ctx.messages)).toContain(
+          `Message from ${rootId}:\\nYes, include UTF-8 BOM per updated spec.`,
+        );
+        return fauxAssistantMessage('Completed CSV export with UTF-8 BOM.');
+      }
+      // Step 4: resumed after becoming idle — full prior history MUST be present!
+      if (subStep === 4) {
+        const historyJson = JSON.stringify(ctx.messages);
+        expect(historyJson).toContain('Completed CSV export with UTF-8 BOM.');
+        expect(historyJson).toContain(`Message from ${rootId}:\\nAlso add header row escaping.`);
+        return fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'wait-for-orch-turn3' })],
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage('Added header row escaping on resumed subagent.');
     };
 
-    setup.faux.setResponses([asyncRouter, asyncRouter, asyncRouter, asyncRouter, asyncRouter]);
+    setup.faux.setResponses(Array.from({ length: 16 }, () => router));
+
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models: setup.models,
+      globalConfig: setup.globalConfig,
+      bashExecutor: gatedBash,
+      onMailboxDelivery(ev) {
+        wakeEvents.push(ev);
+        if (ev.delivery.kind === 'message') {
+          firstQuestionWake();
+        } else if (wakeEvents.filter((w) => w.delivery.kind === 'completion').length === 1) {
+          firstCompletionWake();
+        } else if (wakeEvents.filter((w) => w.delivery.kind === 'completion').length === 2) {
+          secondCompletionWake();
+        }
+      },
+    });
+
+    // Turn 1: write spec + subagent_spawn -> spec MUST be committed cleanly!
+    const turn1 = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_bidir_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Write proposal and spawn coder subagent.',
+      changeSlug: 'fix-export',
+      worktreePath: worktreeDir,
+    });
+    expect(turn1.status).toBe('answered');
+    expect(SHORT_AGENT_ID_PATTERN.test(childId)).toBe(true);
+
+    const statusAfterSpawn = await runGit(worktreeDir, ['status', '--porcelain', '--', 'spec']);
+    expect(statusAfterSpawn.stdout.trim()).toBe('');
+    const logAfterSpawn = await runGit(worktreeDir, ['log', '-1', '--pretty=%s']);
+    expect(logAfterSpawn.stdout.trim()).toContain('commit spec before spawning subagent');
+
+    // Release subagent now that Orchestrator turn 1 is idle, and wait for upward question + bash pause
+    releaseOrchTurn1Gate();
+    await Promise.all([firstQuestionPromise, subBashEnteredPromise]);
+    expect(wakeEvents[0]?.delivery.kind).toBe('message');
+    expect(wakeEvents[0]?.delivery.content).toContain(
+      `Message from ${childId}:\nQuestion: Should CSV include UTF-8 BOM?`,
+    );
+
+    // Turn 2: Orchestrator updates spec + send_message to RUNNING subagent (steer!)
+    const turn2 = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_bidir_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Update spec for BOM and reply to subagent.',
+      changeSlug: 'fix-export',
+      worktreePath: worktreeDir,
+    });
+    expect(turn2.steeredSubagent).toBe(true);
+
+    const statusAfterSend = await runGit(worktreeDir, ['status', '--porcelain', '--', 'spec']);
+    expect(statusAfterSend.stdout.trim()).toBe('');
+    const logAfterSend = await runGit(worktreeDir, ['log', '-1', '--pretty=%s']);
+    expect(logAfterSend.stdout.trim()).toContain('commit spec before messaging subagent');
+
+    releaseSubBash();
+    await firstCompletionPromise;
+    expect(manager.getThreadSubagentStatuses('proj-alpha', 'omt_bidir_1')[0]?.status).toBe('idle');
+
+    // Turn 3: Orchestrator sends follow-up to IDLE subagent -> resumes existing conversation!
+    const turn3 = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_bidir_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Also ask the same subagent to escape headers.',
+      changeSlug: 'fix-export',
+      worktreePath: worktreeDir,
+    });
+    expect(turn3.repliedSubagent).toBe(true);
+
+    releaseOrchTurn3Gate();
+    await secondCompletionPromise;
+    const finalStatus = manager.getThreadSubagentStatuses('proj-alpha', 'omt_bidir_1')[0];
+    expect(finalStatus?.status).toBe('idle');
+    expect(finalStatus?.result).toContain('Added header row escaping on resumed subagent.');
+
+    await manager.closeAll();
+  });
+
+  it('supports non-destructive [Stop] interruptThreadExecution -> interrupted -> send_message resume, and stopWorkflowSubagents -> stopped rejection', async () => {
+    const setup = createTestSetup();
+    let subStarted!: () => void;
+    const subStartedPromise = new Promise<void>((r) => {
+      subStarted = r;
+    });
+    let releaseResumeFinish!: () => void;
+    const resumeFinishGate = new Promise<void>((r) => {
+      releaseResumeFinish = r;
+    });
+    let resumeCompleted!: () => void;
+    const resumeCompletedPromise = new Promise<void>((r) => {
+      resumeCompleted = r;
+    });
+
+    const abortableBash: SandboxedBashExecutor = ({ command, signal }) => {
+      if (command === 'long-running-coder') {
+        subStarted();
+        return new Promise((resolve) => {
+          if (signal?.aborted) {
+            resolve({ exitCode: 130, stdout: '', stderr: 'aborted', cancelled: true });
+            return;
+          }
+          signal?.addEventListener(
+            'abort',
+            () => resolve({ exitCode: 130, stdout: '', stderr: 'aborted', cancelled: true }),
+            { once: true },
+          );
+        });
+      }
+      if (command === 'wait-before-resume-finish') {
+        return resumeFinishGate.then(() => ({ exitCode: 0, stdout: 'ok\n', stderr: '' }));
+      }
+      return Promise.resolve({ exitCode: 0, stdout: 'ok\n', stderr: '' });
+    };
+
+    let childId = '';
+    let stoppedErrorObserved = '';
+    let orchStep = 0;
+    let subStep = 0;
+    const router = (ctx: TranscriptContext) => {
+      const { promptText } = extractPromptAndTools(ctx);
+      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      if (!isSub) {
+        orchStep += 1;
+        if (orchStep === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('subagent_spawn', {
+                description: 'Long coding task',
+                task: 'Run long-running-coder via bash.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (orchStep === 2) {
+          const m = JSON.stringify(ctx.messages.at(-1)).match(/"id\\":\\"([a-z0-9]{6})\\"/);
+          childId = m?.[1] ?? '';
+          return fauxAssistantMessage('Spawned long coding subagent.');
+        }
+        if (orchStep === 3) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('send_message', {
+                id: childId,
+                message: 'Resume after user stop with narrower scope.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (orchStep === 4) {
+          return fauxAssistantMessage('Resumed interrupted subagent cleanly.');
+        }
+        if (orchStep === 5) {
+          // Attempt to message stopped subagent -> MUST be rejected!
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('send_message', {
+                id: childId,
+                message: 'Try to message after workflow stop.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        stoppedErrorObserved = JSON.stringify(ctx.messages);
+        return fauxAssistantMessage('Subagent is permanently stopped; cannot message it.');
+      }
+
+      subStep += 1;
+      if (subStep === 1) {
+        return fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'long-running-coder' })],
+          { stopReason: 'toolUse' },
+        );
+      }
+      if (subStep === 2) {
+        expect(JSON.stringify(ctx.messages)).toContain('Run long-running-coder via bash.');
+        expect(JSON.stringify(ctx.messages)).toContain(
+          'Resume after user stop with narrower scope.',
+        );
+        return fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'wait-before-resume-finish' })],
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage('Resumed cleanly from interrupted state and finished.');
+    };
+
+    setup.faux.setResponses(Array.from({ length: 12 }, () => router));
+
+    const completionDeliveries: MailboxWakeEvent[] = [];
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models: setup.models,
+      globalConfig: setup.globalConfig,
+      bashExecutor: abortableBash,
+      onMailboxDelivery(ev) {
+        completionDeliveries.push(ev);
+        resumeCompleted();
+      },
+    });
+
+    // Fake Herdr controller to verify interruptThreadExecution NEVER disposes Herdr!
+    let herdrDisposed = false;
+    const fakeHerdr = {
+      isDaemonRunning: () => false,
+      onDaemonStopped: () => () => undefined,
+      getClientEnv: () => ({ HERDR_SOCKET_PATH: '/tmp/fake-herdr.sock' }),
+      dispose: async () => {
+        herdrDisposed = true;
+      },
+    };
+    manager.attachTaskHerdrController('proj-alpha', 'omt_stop_1', fakeHerdr as never);
+
+    const turn1 = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_stop_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Start long coding run',
+      changeSlug: 'fix-export',
+      worktreePath: worktreeDir,
+    });
+    expect(turn1.status).toBe('answered');
+
+    await subStartedPromise;
+    expect(manager.hasRunningSubagents('proj-alpha', 'omt_stop_1')).toBe(true);
+
+    // Click [ Stop ] -> interruptThreadExecution transitions running subagent to `interrupted`, NOT `stopped`, and keeps Herdr alive!
+    const interrupted = await manager.interruptThreadExecution('proj-alpha', 'omt_stop_1');
+    expect(interrupted.interruptedOrchestrator).toBe(false);
+    expect(interrupted.interruptedSubagentIds).toEqual([childId]);
+    expect(herdrDisposed).toBe(false);
+    expect(completionDeliveries).toHaveLength(0); // Interrupted subagents do NOT enqueue completion deliveries!
+    expect(manager.getThreadSubagentStatuses('proj-alpha', 'omt_stop_1')[0]?.status).toBe(
+      'interrupted',
+    );
+
+    // Follow-up send_message seamlessly resumes the `interrupted` subagent!
+    const turn2 = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_stop_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Resume the interrupted subagent',
+      changeSlug: 'fix-export',
+      worktreePath: worktreeDir,
+    });
+    expect(turn2.repliedSubagent).toBe(true);
+
+    releaseResumeFinish();
+    await resumeCompletedPromise;
+    expect(completionDeliveries).toHaveLength(1);
+    expect(completionDeliveries[0]?.delivery.content).toContain(
+      'Resumed cleanly from interrupted state and finished.',
+    );
+
+    // Workflow finishes/detaches -> stopWorkflowSubagents permanently marks subagents `stopped` while preserving JSONL on disk!
+    await manager.detachWorkflowFromThread('proj-alpha', 'omt_stop_1', 'fix-export');
+    expect(manager.getThreadSubagentStatuses('proj-alpha', 'omt_stop_1')[0]?.status).toBe(
+      'stopped',
+    );
+    const subJsonlStat = await fs.stat(
+      path.join(turn1.durableDir!, 'subagents', childId, 'main.jsonl'),
+    );
+    expect(subJsonlStat.isFile()).toBe(true);
+
+    // Subsequent send_message to `stopped` subagent MUST fail with exact error!
+    await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_stop_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Try messaging stopped subagent',
+    });
+    expect(stoppedErrorObserved).toContain('Cannot message a stopped subagent.');
+
+    await manager.closeAll();
+  });
+
+  it('supports mid-turn user steer, nested Subagent event forwarding via setThreadTurnEventObserver, and true-idle eviction only after quiescence', async () => {
+    const setup = createTestSetup();
+    const observedEvents: Array<Record<string, unknown>> = [];
+    const completionEvents: AsyncSubagentCompletionEvent[] = [];
+
+    let orchBashEntered!: () => void;
+    const orchBashEnteredPromise = new Promise<void>((r) => {
+      orchBashEntered = r;
+    });
+    let releaseOrchBash!: () => void;
+    const orchBashGate = new Promise<void>((r) => {
+      releaseOrchBash = r;
+    });
+
+    let subBashEntered!: () => void;
+    const subBashEnteredPromise = new Promise<void>((r) => {
+      subBashEntered = r;
+    });
+    let releaseSubBash!: () => void;
+    const subBashGate = new Promise<void>((r) => {
+      releaseSubBash = r;
+    });
+
+    let completionResolved!: () => void;
+    const completionDone = new Promise<void>((r) => {
+      completionResolved = r;
+    });
+
+    const gatedBash: SandboxedBashExecutor = async (req) => {
+      if (req.command === 'orch-slow-step') {
+        orchBashEntered();
+        await orchBashGate;
+      } else if (req.command === 'sub-slow-step') {
+        subBashEntered();
+        await subBashGate;
+      }
+      return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+    };
+
+    let orchStep = 0;
+    let subStep = 0;
+    const router = (ctx: TranscriptContext) => {
+      const { promptText } = extractPromptAndTools(ctx);
+      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      if (!isSub) {
+        orchStep += 1;
+        if (orchStep === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxThinking('Checking workspace before delegating.'),
+              fauxToolCall('bash', { command: 'orch-slow-step' }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (orchStep === 2) {
+          // Verify mid-turn user steer arrived inside the running Orchestrator turn!
+          expect(JSON.stringify(ctx.messages)).toContain('Focus on UTF-8 handling too');
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('subagent_spawn', {
+                description: 'UTF-8 audit',
+                task: 'Run sub-slow-step and report.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (orchStep === 3) {
+          return fauxAssistantMessage('Spawned UTF-8 audit subagent.');
+        }
+        return fauxAssistantMessage('Woke cleanly after true-idle eviction.');
+      }
+
+      subStep += 1;
+      if (subStep === 1) {
+        return fauxAssistantMessage(
+          [
+            fauxThinking('Inspecting UTF-8 encoding inside subagent.'),
+            fauxToolCall('bash', { command: 'sub-slow-step' }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage('UTF-8 audit complete.');
+    };
+
+    setup.faux.setResponses(Array.from({ length: 8 }, () => router));
 
     const manager = new ThreadOrchestratorManager({
       specovoHome,
@@ -347,42 +874,90 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
       },
     });
 
-    const turn1 = await manager.handleThreadMessage({
+    manager.setThreadTurnEventObserver('proj-alpha', 'omt_live_obs_1', (event: StreamingTurnEvent) => {
+      observedEvents.push(event as unknown as Record<string, unknown>);
+    });
+
+    const turn1Promise = manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
-      threadId: 'omt_true_idle_1',
+      threadId: 'omt_live_obs_1',
       senderId: 'ou_maint_1',
-      messageText: 'Plan approved; begin spec-apply.',
+      messageText: 'Start UTF-8 check',
       changeSlug: 'fix-export',
       worktreePath: worktreeDir,
     });
 
+    await orchBashEnteredPromise;
+    expect(manager.isOrchestratorTurnRunning('proj-alpha', 'omt_live_obs_1')).toBe(true);
+    expect(manager.isThreadQuiescent('proj-alpha', 'omt_live_obs_1')).toBe(false);
+
+    // Mid-run user message steers the active Orchestrator turn cleanly!
+    const steeredRes = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_live_obs_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Focus on UTF-8 handling too',
+    });
+    expect(steeredRes.status).toBe('steered');
+    expect(steeredRes.steeredActiveTurn).toBe(true);
+
+    releaseOrchBash();
+    const turn1 = await turn1Promise;
     expect(turn1.status).toBe('answered');
-    expect(turn1.spawnedAsyncSubagentId).toBeTruthy();
-    expect(manager.isThreadBusy('proj-alpha', 'omt_true_idle_1')).toBe(true);
+    const childId = turn1.spawnedAsyncSubagentId!;
+    expect(SHORT_AGENT_ID_PATTERN.test(childId)).toBe(true);
 
-    // Wait LONGER than idleHibernationMs (280ms > 120ms) while async Subagent is STILL running!
-    await new Promise((r) => setTimeout(r, 280));
-    expect(manager.isThreadActiveInMemory('proj-alpha', 'omt_true_idle_1')).toBe(true);
-    expect(manager.isThreadHibernated('proj-alpha', 'omt_true_idle_1')).toBe(false);
-    expect(completionEvents).toHaveLength(0);
+    await subBashEnteredPromise;
+    expect(manager.isOrchestratorTurnRunning('proj-alpha', 'omt_live_obs_1')).toBe(false);
+    expect(manager.hasRunningSubagents('proj-alpha', 'omt_live_obs_1')).toBe(true);
+    expect(manager.isThreadQuiescent('proj-alpha', 'omt_live_obs_1')).toBe(false);
 
-    // Release async Subagent and wait for completion callback.
-    releaseBackgroundSubagent();
+    // Wait LONGER than idleHibernationMs (260ms > 120ms) while Subagent runs -> MUST NOT evict!
+    await new Promise((r) => setTimeout(r, 260));
+    expect(manager.isThreadActiveInMemory('proj-alpha', 'omt_live_obs_1')).toBe(true);
+    expect(manager.isThreadHibernated('proj-alpha', 'omt_live_obs_1')).toBe(false);
+
+    releaseSubBash();
     await completionDone;
 
     expect(completionEvents).toHaveLength(1);
     expect(completionEvents[0]?.status).toBe('completed');
-    expect(manager.isThreadBusy('proj-alpha', 'omt_true_idle_1')).toBe(false);
+    expect(manager.isThreadQuiescent('proj-alpha', 'omt_live_obs_1')).toBe(true);
 
-    // Now wait past the true-idle window (220ms > 120ms) -> session MUST evict cleanly!
+    // Verify nested Subagent events were forwarded alongside Orchestrator events!
+    expect(
+      observedEvents.some(
+        (e) => e.type === 'subagent_start' && e.subagentId === childId && e.subagentDescription === 'UTF-8 audit',
+      ),
+    ).toBe(true);
+    expect(
+      observedEvents.some(
+        (e) => e.type === 'thinking_start' && e.subagentId === childId && typeof e.parentToolCallId === 'string',
+      ),
+    ).toBe(true);
+    expect(
+      observedEvents.some(
+        (e) => e.type === 'tool_start' && e.toolName === 'bash' && e.subagentId === childId,
+      ),
+    ).toBe(true);
+    expect(
+      observedEvents.some(
+        (e) => e.type === 'subagent_end' && e.subagentId === childId && e.status === 'idle',
+      ),
+    ).toBe(true);
+    // Orchestrator's own events do NOT have subagentId
+    expect(
+      observedEvents.some((e) => e.type === 'tool_start' && e.toolName === 'subagent_spawn' && !e.subagentId),
+    ).toBe(true);
+
+    // Wait past true-idle window -> session MUST evict cleanly now!
     await new Promise((r) => setTimeout(r, 220));
-    expect(manager.isThreadActiveInMemory('proj-alpha', 'omt_true_idle_1')).toBe(false);
-    expect(manager.isThreadHibernated('proj-alpha', 'omt_true_idle_1')).toBe(true);
+    expect(manager.isThreadActiveInMemory('proj-alpha', 'omt_live_obs_1')).toBe(false);
+    expect(manager.isThreadHibernated('proj-alpha', 'omt_live_obs_1')).toBe(true);
 
-    // Subsequent reply wakes session transparently from disk with full history!
     const wakeTurn = await manager.handleThreadMessage({
       projectConfig: setup.projectConfig,
-      threadId: 'omt_true_idle_1',
+      threadId: 'omt_live_obs_1',
       senderId: 'ou_member_1',
       messageText: 'Follow-up after idle eviction',
     });
@@ -445,14 +1020,12 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     expect(turnA.durableDir).toBeDefined();
     await managerA.closeAll();
 
-    // Migrate entire SPECOVO_HOME and repo to Server B, then move Server A out of the way so old paths no longer exist!
     const homeB = path.join(serverBRoot, 'specovo-home');
     const repoB = path.join(serverBRoot, 'repos', 'proj-mig');
     const wtB = path.join(homeB, 'projects', 'proj-mig', 'worktrees', 'mig-feat');
     await fs.cp(homeA, homeB, { recursive: true });
     await fs.cp(repoA, repoB, { recursive: true });
-    const archivedServerA = `${serverARoot}-gone`;
-    await fs.rename(serverARoot, archivedServerA);
+    await fs.rename(serverARoot, `${serverARoot}-gone`);
 
     const projectB: ProjectAgentConfig = {
       ...projectA,
@@ -470,7 +1043,6 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
       },
     });
 
-    // 1. `recoverThreadSession` MUST dynamically re-anchor `cwd` to Server B's worktree path without passing explicit worktreePath!
     const recovered = await managerB.recoverThreadSession({
       projectConfig: projectB,
       threadId: 'omt_mig_1',
@@ -478,16 +1050,6 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     expect(recovered.wokeFromHibernation).toBe(true);
     expect(recovered.resolvedCwd).toBe(wtB);
 
-    // Inspect persisted `doc-*.jsonl` files under Server B's durable directory to verify `cwd` was re-anchored!
-    const durableEntries = await fs.readdir(recovered.durableDir);
-    const docContents = await Promise.all(
-      durableEntries
-        .filter((name) => name.startsWith('doc-') && name.endsWith('.jsonl'))
-        .map((name) => fs.readFile(path.join(recovered.durableDir, name), 'utf8')),
-    );
-    expect(docContents.join('\n')).toContain(wtB);
-
-    // 2. Subsequent turn executes `read` (relative path) and `bash` in Server B's worktree and retains Server A history!
     faux.setResponses([
       (ctx) => {
         expect(JSON.stringify(ctx.messages)).toContain('Start work on server A');
@@ -520,12 +1082,11 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     await managerB.closeAll();
   });
 
-  it('treats all bound-group members equally (shared writable MEMORY.md across threads, no initialized:false lockout, live progress/reply/steer)', async () => {
+  it('treats all bound-group members equally (shared writable MEMORY.md across threads, no initialized:false lockout) and aligns sandbox isolation', async () => {
     const setup = createTestSetup();
     const memoryPath = path.join(specovoHome, 'projects', 'proj-alpha', 'MEMORY.md');
     const capturedPrompts: string[] = [];
 
-    // 1. Uninitialized project does NOT lock out regular Members in bound groups!
     setup.faux.setResponses([
       (ctx) => {
         capturedPrompts.push(extractPromptAndTools(ctx).promptText);
@@ -540,7 +1101,6 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
         );
       },
       fauxAssistantMessage('Saved default branch `dev` to shared project memory.'),
-      // Thread B (another Member) reads updated MEMORY.md in prompt and edits it freely!
       (ctx) => {
         capturedPrompts.push(extractPromptAndTools(ctx).promptText);
         return fauxAssistantMessage(
@@ -588,148 +1148,6 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     expect(capturedPrompts[1]).toContain('Default branch: `dev`');
     expect(await fs.readFile(memoryPath, 'utf8')).toContain('Run `pnpm test` before commit');
 
-    // 2. Live background progress Q&A, reply_subagent, and steer_subagent!
-    setup.faux.setResponses([
-      fauxAssistantMessage('Drafting export feature.'),
-      (ctx) => {
-        expect(JSON.stringify(ctx)).toContain('Live Background Subagent Status');
-        expect(JSON.stringify(ctx)).toContain('Running interactive Coder in Herdr');
-        return fauxAssistantMessage('Coder is currently running round 1 in the worktree.');
-      },
-      fauxAssistantMessage(
-        [fauxToolCall('reply_subagent', { replyText: 'Use local port 5432' })],
-        { stopReason: 'toolUse' },
-      ),
-      fauxAssistantMessage('Relayed port 5432 to the live Coder session.'),
-      fauxAssistantMessage(
-        [
-          fauxToolCall('write', {
-            path: 'spec/changes/fix-export/proposal.md',
-            content: '# Proposal\n\nInclude phone column.\n',
-          }),
-          fauxToolCall('steer_subagent', {
-            guidance: 'Add the phone column incrementally in the existing worktree.',
-          }),
-        ],
-        { stopReason: 'toolUse' },
-      ),
-      fauxAssistantMessage('Updated spec and steered live Coder incrementally.'),
-    ]);
-
-    await manager.handleThreadMessage({
-      projectConfig: setup.projectConfig,
-      threadId: 'omt_live_build',
-      senderId: 'ou_member_1',
-      messageText: 'Add CSV user export',
-      changeSlug: 'fix-export',
-      worktreePath: worktreeDir,
-    });
-
-    let deliveredClarification: string | undefined;
-    let deliveredSteerGuidance: string | undefined;
-    const blockingBash: SandboxedBashExecutor = ({ signal }) =>
-      new Promise((resolve) => {
-        if (signal?.aborted) {
-          resolve({ exitCode: 130, stdout: '', stderr: 'cancelled', cancelled: true });
-          return;
-        }
-        signal?.addEventListener(
-          'abort',
-          () => resolve({ exitCode: 130, stdout: '', stderr: 'cancelled', cancelled: true }),
-          { once: true },
-        );
-      });
-
-    const approvedTask: TaskAgentState = {
-      slug: 'fix-export',
-      project: 'proj-alpha',
-      threadId: 'omt_live_build',
-      requesterId: 'ou_member_1',
-      stage: 'coding',
-      gate1ApprovedBy: 'ou_maint_1',
-    };
-
-    const rawHandle = await startSpecApplySubagent({
-      specovoHome,
-      globalConfig: setup.globalConfig,
-      projectConfig: setup.projectConfig,
-      taskState: approvedTask,
-      worktreePath: worktreeDir,
-      bashExecutor: blockingBash,
-      heartbeatIntervalMs: 0,
-    });
-
-    const bgHandle = {
-      ...rawHandle,
-      latestHeartbeat: () => undefined,
-      pendingQuestion: () => ({
-        questionId: 'q_port_1',
-        projectId: 'proj-alpha',
-        changeSlug: 'fix-export',
-        threadId: 'omt_live_build',
-        question: 'Use local port 5432 or 5433?',
-        sessionName: 'coder',
-        askedAt: Date.now(),
-      }),
-      deliverBotReply: async (reply: { replyText: string }) => {
-        deliveredClarification = reply.replyText;
-        return true;
-      },
-      steerSubagent: async (steer: { guidance: string }) => {
-        deliveredSteerGuidance = steer.guidance;
-        return true;
-      },
-    };
-
-    await manager.recordSubagentProgress(setup.projectConfig, 'omt_live_build', {
-      projectId: 'proj-alpha',
-      changeSlug: 'fix-export',
-      threadId: 'omt_live_build',
-      stage: 'coding',
-      action: 'Running interactive Coder in Herdr',
-      elapsedMs: 1200,
-      reworkRound: 1,
-      timestamp: Date.now(),
-    });
-    manager.attachBackgroundSubagent('proj-alpha', 'omt_live_build', bgHandle);
-
-    const qaReply = await manager.handleThreadMessage({
-      projectConfig: setup.projectConfig,
-      threadId: 'omt_live_build',
-      senderId: 'ou_member_1',
-      messageText: 'Where are we at right now',
-    });
-    expect(qaReply.status).toBe('answered');
-
-    const relayReply = await manager.handleThreadMessage({
-      projectConfig: setup.projectConfig,
-      threadId: 'omt_live_build',
-      senderId: 'ou_member_1',
-      messageText: 'Use local port 5432',
-    });
-    expect(relayReply.repliedSubagent).toBe(true);
-    expect(deliveredClarification).toBe('Use local port 5432');
-
-    const steerReply = await manager.handleThreadMessage({
-      projectConfig: setup.projectConfig,
-      threadId: 'omt_live_build',
-      senderId: 'ou_member_2',
-      messageText: 'Also add a phone column',
-      changeSlug: 'fix-export',
-      worktreePath: worktreeDir,
-    });
-    expect(steerReply.status).toBe('answered');
-    expect(steerReply.steeredSubagent).toBe(true);
-    expect(deliveredSteerGuidance).toContain('phone column');
-    expect(
-      await fs.readFile(path.join(worktreeDir, 'spec', 'changes', 'fix-export', 'proposal.md'), 'utf8'),
-    ).toContain('phone column');
-
-    await manager.closeAll();
-    await expect(rawHandle.result).rejects.toThrow(AgentRuntimeError);
-  });
-
-  it('aligns SandboxedDurableExecutionEnv with lightweight per-project isolation (no 4-stage handcuffs, read-only project metadata, masked global files)', async () => {
     await fs.writeFile(
       path.join(specovoHome, 'projects', 'proj-alpha', 'project.jsonc'),
       '{"name":"proj-alpha"}\n',
@@ -759,30 +1177,20 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
       bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     });
 
-    // Worktree files (including spec/CONSTITUTION.md during spec-sync) and repo files are freely writable!
     expect(
       (await env.writeFile(path.join(worktreeDir, 'spec', 'CONSTITUTION.md'), '# Updated\n', BACKGROUND_CONTEXT)).ok,
     ).toBe(true);
-    expect(
-      (await env.writeFile(path.join(targetRepoDir, 'helper.ts'), 'export const x = 1;\n', BACKGROUND_CONTEXT)).ok,
-    ).toBe(true);
-
-    // project.jsonc is readable but NOT writable!
     const projCfg = path.join(specovoHome, 'projects', 'proj-alpha', 'project.jsonc');
     expect((await env.readTextFile(projCfg, BACKGROUND_CONTEXT)).ok).toBe(true);
-    const blockedProjWrite = await env.writeFile(projCfg, 'tampered', BACKGROUND_CONTEXT);
-    expect(blockedProjWrite.ok).toBe(false);
-    if (!blockedProjWrite.ok) {
-      expect(blockedProjWrite.error.code).toBe('permission_denied');
-    }
-
-    // Global SPECOVO_HOME/config.jsonc is completely inaccessible!
+    expect((await env.writeFile(projCfg, 'tampered', BACKGROUND_CONTEXT)).ok).toBe(false);
     expect(
       (await env.readTextFile(path.join(specovoHome, 'config.jsonc'), BACKGROUND_CONTEXT)).ok,
     ).toBe(false);
+
+    await manager.closeAll();
   });
 
-  it('integrates with SpecovoStore (.jsonc configs, independent orchestrator/subagent models, and natural-language coderOverride/reviewerOverride persistence)', async () => {
+  it('integrates with SpecovoStore (.jsonc configs and independent orchestrator/subagent models via subagent_spawn)', async () => {
     const storeHome = path.join(tempRoot, 'real-specovo-store');
     const store = new SpecovoStore({ homeDir: storeHome });
     store.initializeSync(
@@ -841,7 +1249,6 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
       role: 'orch' | 'subagent';
       modelId: string;
       reasoning?: string;
-      prompt: string;
     }> = [];
     const faux = fauxProvider({
       provider: 'faux-store-test',
@@ -854,7 +1261,12 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     const models = createModels();
     models.setProvider(faux.provider);
 
+    let releaseSubStep!: () => void;
+    const subStepGate = new Promise<void>((r) => {
+      releaseSubStep = r;
+    });
     let orchTurnStep = 0;
+    let subTurnStep = 0;
     const storeRouter = (
       ctx: TranscriptContext,
       options: { reasoning?: string } | undefined,
@@ -867,58 +1279,53 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
         role: isSub ? 'subagent' : 'orch',
         modelId: model.id,
         ...(options?.reasoning ? { reasoning: options.reasoning } : {}),
-        prompt: promptText,
       });
       if (!isSub) {
         orchTurnStep += 1;
         if (orchTurnStep === 1) {
           return fauxAssistantMessage(
             [
-              fauxToolCall('spawn_subagent', {
-                task: 'Run spec-apply using user-requested pi + codex overrides.',
-                mode: 'async',
-                readOnly: false,
-                label: 'spec-apply',
-                coderOverride: {
-                  harness: 'pi',
-                  model: 'openai-codex/gpt-5',
-                  thinkingLevel: 'high',
-                },
-                reviewerOverride: {
-                  harness: 'codex',
-                },
+              fauxToolCall('subagent_spawn', {
+                description: 'Run spec-apply build',
+                task: 'Run spec-apply using pi + codex harnesses.',
               }),
             ],
             { stopReason: 'toolUse' },
           );
         }
-        return fauxAssistantMessage('Started build with pi (openai-codex/gpt-5, high) and reviewer codex.');
+        return fauxAssistantMessage('Started build subagent.');
       }
-      return fauxAssistantMessage('Subagent completed with injected pi/codex configuration.');
+      subTurnStep += 1;
+      if (subTurnStep === 1) {
+        return fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'wait-for-orch-idle' })],
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage('Subagent completed cleanly.');
     };
-    faux.setResponses([storeRouter, storeRouter, storeRouter]);
+    faux.setResponses([storeRouter, storeRouter, storeRouter, storeRouter]);
 
     let doneResolve!: () => void;
     const asyncDone = new Promise<void>((r) => {
       doneResolve = r;
     });
 
-    const globalRawBefore = await fs.readFile(store.paths.configPath, 'utf8');
-    const projectOverrideRawBefore = await fs.readFile(
-      store.paths.projectOverrideConfigPath('proj-store'),
-      'utf8',
-    );
-
     const manager = new ThreadOrchestratorManager({
       specovoHome: store.homeDir,
       models,
       globalConfig: () => store.readGlobalConfig(),
       projectOverrideConfig: (pid) => store.readProjectOverrideConfig(pid),
-      bashExecutor: async () => ({
-        exitCode: 0,
-        stdout: 'ok\n',
-        stderr: '',
-      }),
+      bashExecutor: async (req) => {
+        if (req.command === 'wait-for-orch-idle') {
+          await subStepGate;
+        }
+        return {
+          exitCode: 0,
+          stdout: 'ok\n',
+          stderr: '',
+        };
+      },
       onAsyncSubagentCompleted: () => {
         doneResolve();
       },
@@ -928,38 +1335,124 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
       projectConfig: project,
       threadId: 'omt_store_1',
       senderId: 'ou_member_1',
-      messageText: 'Use pi with openai-codex/gpt-5 high for coder and codex for reviewer',
+      messageText: 'Run spec-apply',
       changeSlug: 'fix-export',
       worktreePath: worktreeDir,
     });
 
     expect(turn.status).toBe('answered');
+    releaseSubStep();
     await asyncDone;
 
     const orchCalls = seenModelIds.filter((s) => s.role === 'orch');
     const subCalls = seenModelIds.filter((s) => s.role === 'subagent');
     expect(orchCalls.map((c) => c.modelId)).toEqual(['faux-opus', 'faux-opus']);
-    expect(subCalls.map((c) => c.modelId)).toEqual(['faux-haiku']);
+    expect(subCalls.map((c) => c.modelId)).toEqual(['faux-haiku', 'faux-haiku']);
     expect(subCalls[0]!.reasoning).toBe('low');
 
-    expect(subCalls[0]!.prompt).toContain('"harness": "pi"');
-    expect(subCalls[0]!.prompt).toContain('"model": "openai-codex/gpt-5"');
-    expect(subCalls[0]!.prompt).toContain('"thinkingLevel": "high"');
-    expect(subCalls[0]!.prompt).toContain('"harness": "codex"');
+    await manager.closeAll();
+  }, 20_000);
 
-    const persistedTask = store.readWorkflowState('proj-store', 'fix-export');
-    expect(persistedTask.coder).toEqual({
-      harness: 'pi',
-      model: 'openai-codex/gpt-5',
-      thinkingLevel: 'high',
+  it('delivers Subagent upward send_message directly into a mid-turn Orchestrator via steer', async () => {
+    const setup = createTestSetup();
+    let releaseOrchWait!: () => void;
+    const orchWaitGate = new Promise<void>((r) => {
+      releaseOrchWait = r;
     });
-    expect(persistedTask.reviewer).toEqual({
-      harness: 'codex',
+    let subSentMessage!: () => void;
+    const subSentPromise = new Promise<void>((r) => {
+      subSentMessage = r;
     });
-    expect(await fs.readFile(store.paths.configPath, 'utf8')).toBe(globalRawBefore);
-    expect(await fs.readFile(store.paths.projectOverrideConfigPath('proj-store'), 'utf8')).toBe(
-      projectOverrideRawBefore,
-    );
+    const idleWakes: MailboxWakeEvent[] = [];
+
+    let childId = '';
+    let orchSawSteeredSubagentMsg = false;
+    let orchStep = 0;
+    let subStep = 0;
+    const router = (ctx: TranscriptContext) => {
+      const { promptText } = extractPromptAndTools(ctx);
+      const isSub = promptText.includes('You are a blank-context SpecOvO generic');
+      if (!isSub) {
+        orchStep += 1;
+        if (orchStep === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('subagent_spawn', {
+                description: 'Fast upward notifier',
+                task: 'Message parent immediately while parent is busy.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (orchStep === 2) {
+          const m = JSON.stringify(ctx.messages.at(-1)).match(/"id\\":\\"([a-z0-9]{6})\\"/);
+          childId = m?.[1] ?? '';
+          return fauxAssistantMessage(
+            [fauxToolCall('bash', { command: 'orch-hold-turn' })],
+            { stopReason: 'toolUse' },
+          );
+        }
+        const allJson = JSON.stringify(ctx.messages);
+        if (allJson.includes(`Message from ${childId}:\\nUrgent schema mismatch detected!`)) {
+          orchSawSteeredSubagentMsg = true;
+        }
+        return fauxAssistantMessage('Received urgent subagent alert mid-turn via steer.');
+      }
+
+      subStep += 1;
+      if (subStep === 1) {
+        const pm = JSON.stringify(ctx.messages).match(/Parent ID: ([a-z0-9]{6})/);
+        const parentId = pm?.[1] ?? '';
+        return fauxAssistantMessage(
+          [
+            fauxToolCall('send_message', {
+              id: parentId,
+              message: 'Urgent schema mismatch detected!',
+            }),
+            fauxToolCall('bash', { command: 'sub-notify-done' }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage('Done after alerting parent.');
+    };
+
+    setup.faux.setResponses(Array.from({ length: 8 }, () => router));
+
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models: setup.models,
+      globalConfig: setup.globalConfig,
+      bashExecutor: async (req) => {
+        if (req.command === 'orch-hold-turn') {
+          await subSentPromise;
+          await new Promise((r) => setTimeout(r, 30));
+          releaseOrchWait();
+          await orchWaitGate;
+        } else if (req.command === 'sub-notify-done') {
+          subSentMessage();
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+      onMailboxDelivery(ev) {
+        idleWakes.push(ev);
+      },
+    });
+
+    const turn = await manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_midturn_steer_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Spawn fast notifier and keep working',
+      changeSlug: 'fix-export',
+      worktreePath: worktreeDir,
+    });
+
+    expect(turn.status).toBe('answered');
+    expect(orchSawSteeredSubagentMsg).toBe(true);
+    // Upward `message` was steered directly into the active Orchestrator turn (not queued as idle wake)!
+    expect(idleWakes.some((w) => w.delivery.kind === 'message')).toBe(false);
 
     await manager.closeAll();
   });

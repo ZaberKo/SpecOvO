@@ -9,11 +9,9 @@ import {
 } from '@earendil-works/chord/context';
 import {
   contentText,
-  createAssistantMessageEventStream,
   ModelsError,
   type AnyModel,
   type Api,
-  type AssistantMessageEventStream,
   type AuthOperationOptions,
   type Context as AiContext,
   type Model,
@@ -35,7 +33,6 @@ import {
   type ConversationStreamOptions,
   type HarnessSettings,
   type ModelRef,
-  type ToolExecutionResult,
 } from '@earendil-works/pi-durable';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
 import {
@@ -48,7 +45,6 @@ import {
   extractTurnEventObserver,
   formatToolBlock,
   type DisplayPathRoots,
-  type StreamingTurnEvent,
   type StreamingTurnEventHandler,
 } from '../feishu/cards/streaming-card.js';
 import {
@@ -58,7 +54,6 @@ import {
   runGit,
 } from '../execution/index.js';
 import {
-  DevelopmentRoleConfigSchema,
   ORCHESTRATOR_VISIBLE_SKILL_NAMES,
   SpecovoStore,
   loadSpecovoDotEnv,
@@ -85,12 +80,15 @@ import {
 } from './prompts.js';
 import { createPiSkillsExtension } from './skills-extension.js';
 import {
+  SendMessageParametersSchema,
+  ThreadSubagentController,
   ensurePlatformSkillsStaged,
-  runGenericSubagent,
-  startGenericSubagent,
-  type GenericSubagentHandle,
+  extractToolResultText,
+  withStreamingTextObserver,
+  withStreamingTurnObserver,
   type GenericSubagentResult,
   type PendingSubagentQuestion,
+  type SubagentRuntimeLaunchContext,
 } from './subagents.js';
 import {
   AgentRuntimeError,
@@ -100,6 +98,8 @@ import {
   type GlobalAgentConfig,
   type LegacyRepoModuleSummary,
   type LegacySpecBootstrapSkillHook,
+  type MailboxDelivery,
+  type MailboxWakeEvent,
   type OrchestratorModelConfig,
   type OrchestratorThinkingLevel,
   type ProgressHeartbeatEvent,
@@ -107,8 +107,11 @@ import {
   type ProvisionedProjectWorkspace,
   type SandboxCeilingStage,
   type SandboxedBashExecutor,
+  type SubagentRecord,
   type WorktreeLifecyclePort,
 } from './types.js';
+
+export { withStreamingTextObserver, withStreamingTurnObserver };
 
 const ORCHESTRATOR_ALLOWED_SKILL_SET: ReadonlySet<string> = new Set(
   ORCHESTRATOR_VISIBLE_SKILL_NAMES,
@@ -496,196 +499,6 @@ export function withRoleBaseUrlModels(
   });
 }
 
-function extractToolResultText(result: ToolExecutionResult): string {
-  const parts: string[] = [];
-  if (Array.isArray(result.output)) {
-    for (const item of result.output) {
-      if (item && typeof item === 'object' && item.type === 'text' && typeof item.text === 'string') {
-        parts.push(item.text);
-      }
-    }
-  }
-  const combined = parts.join('\n').trim();
-  if (combined) {
-    return combined;
-  }
-  if (Array.isArray(result.diagnostics) && result.diagnostics.length > 0) {
-    return result.diagnostics
-      .map((diag) => diag.message)
-      .filter((msg) => typeof msg === 'string' && msg.trim().length > 0)
-      .join('\n');
-  }
-  return '';
-}
-
-let nextStreamObserverSeq = 0;
-
-function teeStreamForTurnEvents(
-  source: AssistantMessageEventStream,
-  onTurnEvent?: StreamingTurnEventHandler,
-  onTextSnapshot?: (fullTextSoFar: string) => void,
-): AssistantMessageEventStream {
-  const out = createAssistantMessageEventStream();
-  const streamId = `stream_${++nextStreamObserverSeq}`;
-  const thinkingStartedAt = new Map<number, number>();
-  const thinkingFrozenDurationMs = new Map<number, number>();
-  const freezeThinkingDurations = (): void => {
-    const now = Date.now();
-    for (const [idx, startedAt] of thinkingStartedAt) {
-      if (!thinkingFrozenDurationMs.has(idx)) {
-        thinkingFrozenDurationMs.set(idx, Math.max(0, now - startedAt));
-      }
-    }
-  };
-  const emitTurnEvent = (event: StreamingTurnEvent): void => {
-    if (!onTurnEvent) {
-      return;
-    }
-    try {
-      const res = onTurnEvent(event);
-      if (res && typeof (res as Promise<void>).catch === 'function') {
-        void (res as Promise<void>).catch(() => undefined);
-      }
-    } catch {
-      // Never fail LLM streaming due to a UI callback error.
-    }
-  };
-
-  void (async () => {
-    try {
-      for await (const event of source) {
-        if (event.type === 'thinking_start') {
-          thinkingStartedAt.set(event.contentIndex, Date.now());
-          thinkingFrozenDurationMs.delete(event.contentIndex);
-          emitTurnEvent({
-            type: 'thinking_start',
-            streamId,
-            contentIndex: event.contentIndex,
-          });
-        } else if (event.type === 'thinking_delta') {
-          const block = event.partial.content[event.contentIndex];
-          const fullThinking =
-            block && block.type === 'thinking' ? block.thinking : undefined;
-          emitTurnEvent({
-            type: 'thinking_delta',
-            streamId,
-            delta: event.delta,
-            ...(fullThinking !== undefined ? { fullThinking } : {}),
-            contentIndex: event.contentIndex,
-          });
-        } else if (event.type === 'thinking_end') {
-          const startedAt = thinkingStartedAt.get(event.contentIndex);
-          const frozenDurationMs = thinkingFrozenDurationMs.get(event.contentIndex);
-          thinkingStartedAt.delete(event.contentIndex);
-          thinkingFrozenDurationMs.delete(event.contentIndex);
-          const durationMs =
-            frozenDurationMs ??
-            (startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined);
-          emitTurnEvent({
-            type: 'thinking_end',
-            streamId,
-            content: event.content,
-            ...(durationMs !== undefined ? { durationMs } : {}),
-            contentIndex: event.contentIndex,
-          });
-        } else if (event.type === 'text_start') {
-          freezeThinkingDurations();
-          emitTurnEvent({
-            type: 'text_start',
-            streamId,
-            contentIndex: event.contentIndex,
-          });
-        } else if (event.type === 'text_delta') {
-          freezeThinkingDurations();
-          const block = event.partial.content[event.contentIndex];
-          const fullText = block && block.type === 'text' ? block.text : undefined;
-          emitTurnEvent({
-            type: 'text_delta',
-            streamId,
-            delta: event.delta,
-            ...(fullText !== undefined ? { fullText } : {}),
-            contentIndex: event.contentIndex,
-          });
-          if (onTextSnapshot) {
-            const partialText = contentText(event.partial.content);
-            if (partialText.trim().length > 0) {
-              try {
-                onTextSnapshot(partialText);
-              } catch {
-                // Never fail LLM streaming due to a UI callback error.
-              }
-            }
-          }
-        } else if (event.type === 'text_end') {
-          emitTurnEvent({
-            type: 'text_end',
-            streamId,
-            content: event.content,
-            contentIndex: event.contentIndex,
-          });
-        } else if (event.type === 'toolcall_start' || event.type === 'toolcall_delta') {
-          freezeThinkingDurations();
-        }
-        out.push(event);
-      }
-      const finalMsg = await source.result().catch(() => undefined);
-      out.end(finalMsg);
-    } catch {
-      out.end();
-    }
-  })();
-  return out;
-}
-
-/**
- * Wraps a `Models` registry so live assistant `thinking_*` and `text_*` events across ALL
- * rounds of a multi-round turn flow incrementally into `getOnTurnEvent()` (and optional
- * legacy `getOnTextSnapshot()`).
- */
-export function withStreamingTurnObserver(
-  baseModels: Models,
-  getOnTurnEvent: () => StreamingTurnEventHandler | undefined,
-  getOnTextSnapshot?: () => ((fullTextSoFar: string) => void) | undefined,
-): Models {
-  return Object.assign(Object.create(Object.getPrototypeOf(baseModels) as object), baseModels, {
-    stream<TApi extends Api>(
-      model: Model<TApi>,
-      context: AiContext,
-      options?: ModelsApiStreamOptions<TApi>,
-    ) {
-      const source = baseModels.stream(model, context, options);
-      const turnHandler = getOnTurnEvent();
-      const textHandler = getOnTextSnapshot?.();
-      return turnHandler || textHandler
-        ? teeStreamForTurnEvents(source, turnHandler, textHandler)
-        : source;
-    },
-    streamSimple(
-      model: Model<Api>,
-      context: Parameters<Models['streamSimple']>[1],
-      options?: Parameters<Models['streamSimple']>[2],
-    ) {
-      const source = baseModels.streamSimple(model, context, options);
-      const turnHandler = getOnTurnEvent();
-      const textHandler = getOnTextSnapshot?.();
-      return turnHandler || textHandler
-        ? teeStreamForTurnEvents(source, turnHandler, textHandler)
-        : source;
-    },
-  });
-}
-
-/**
- * Wraps a `Models` registry so live assistant `text_delta` snapshots across all rounds
- * flow incrementally into `getOnTextSnapshot()`.
- */
-export function withStreamingTextObserver(
-  baseModels: Models,
-  getOnTextSnapshot: () => ((fullTextSoFar: string) => void) | undefined,
-): Models {
-  return withStreamingTurnObserver(baseModels, () => undefined, getOnTextSnapshot);
-}
-
 export type LegacyRepoModuleSummaryJson = {
   modules: string[];
   detectedStack: string[];
@@ -715,6 +528,8 @@ export type PendingSubagentQuestionJson = {
 export type DurableThreadWorkflowState = {
   projectId: string;
   threadId: string;
+  /** Stable 6-char lowercase alphanumeric Orchestrator root ID (`^[a-z0-9]{6}$`). */
+  rootId?: string;
   requesterId: string;
   stage: ChangeLifecycleStage;
   /** @deprecated 4-stage ceilings are retired; kept optional for reading older JSONL checkpoints. */
@@ -760,6 +575,7 @@ function cloneWorkflowDocState(doc: DurableThreadWorkflowState): DurableThreadWo
   return {
     projectId: doc.projectId,
     threadId: doc.threadId,
+    ...(doc.rootId ? { rootId: doc.rootId } : {}),
     requesterId: doc.requesterId,
     stage: doc.stage,
     changeSlug: doc.changeSlug,
@@ -805,6 +621,9 @@ interface ActiveOrchestratorSession {
   readonly durableDir: string;
   readonly harness: Harness;
   readonly conversation: Conversation;
+  readonly subagents: ThreadSubagentController;
+  readonly activeTurnAbortControllers: Set<AbortController>;
+  interruptedByStop: boolean;
   currentSystemPrompt: string;
   currentWorktreePath?: string;
   currentArtifactsDirPath?: string;
@@ -837,6 +656,8 @@ export type AsyncSubagentCompletionHandler = (
   event: AsyncSubagentCompletionEvent,
 ) => void | Promise<void>;
 
+export type MailboxWakeHandler = (event: MailboxWakeEvent) => void | Promise<void>;
+
 export type TaskDevelopmentOverrideRecorder = (input: {
   readonly projectId: string;
   readonly threadId: string;
@@ -863,6 +684,7 @@ export interface ThreadOrchestratorManagerOptions {
   readonly onApprovedSpecCommit?: ApprovedSpecCommitRecorder;
   readonly onTaskDevelopmentOverride?: TaskDevelopmentOverrideRecorder;
   readonly onAsyncSubagentCompleted?: AsyncSubagentCompletionHandler;
+  readonly onMailboxDelivery?: MailboxWakeHandler;
   readonly onSubagentProgress?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
   readonly onSubagentAskBot?: (question: PendingSubagentQuestion) => void | Promise<void>;
   /**
@@ -899,7 +721,12 @@ export interface HandleThreadMessageInput {
 }
 
 export interface OrchestratorTurnResult {
-  readonly status: 'answered' | 'blocked_uninitialized' | 'unauthorized_mid_task_edit';
+  readonly status:
+    | 'answered'
+    | 'steered'
+    | 'interrupted'
+    | 'blocked_uninitialized'
+    | 'unauthorized_mid_task_edit';
   readonly replyText: string;
   readonly conversationId?: string;
   readonly durableDir?: string;
@@ -910,6 +737,7 @@ export interface OrchestratorTurnResult {
   readonly onboardingMode?: 'empty_repo_grill' | 'legacy_bootstrap';
   readonly repliedSubagent?: boolean;
   readonly steeredSubagent?: boolean;
+  readonly steeredActiveTurn?: boolean;
   readonly spawnedAsyncSubagentId?: string;
   readonly updatedSpecCommitSha?: string;
   readonly recordedDevelopmentOverrides?: RuntimeDevelopmentOverrides;
@@ -947,7 +775,7 @@ function isPathInsideDir(candidatePath: string, parentDir: string): boolean {
  * Manages 1:1 persistent per-thread `@earendil-works/pi-durable` `Orchestrator`
  * sessions stored under `<SPECOVO_HOME>/projects/<id>/durable/`, installing
  * 15-skill scoped `createPiSkillsExtension` (`<available_skills>`) and exposing strictly
- * 3 custom inter-agent primitives (`spawn_subagent`, `reply_subagent`, `steer_subagent`)
+ * 3 symmetric Mailbox primitives (`subagent_spawn`, `send_message`, `subagent_status`)
  * alongside built-in `read`, `write`, `edit`, and per-project `bwrap`-wrapped `bash`,
  * with true-idle session eviction (`workflow.idleTimeoutMinutes`) and self-healing `cwd`
  * re-anchoring on wake/recovery.
@@ -956,6 +784,8 @@ export class ThreadOrchestratorManager {
   private readonly options: ThreadOrchestratorManagerOptions;
   private readonly activeSessions = new Map<string, ActiveOrchestratorSession>();
   private readonly sessionOpenLocks = new Map<string, Promise<ActiveOrchestratorSession>>();
+  private readonly subagentControllers = new Map<string, ThreadSubagentController>();
+  private readonly threadTurnEventObservers = new Map<string, StreamingTurnEventHandler>();
   private readonly backgroundRuns = new Map<string, BackgroundSubagentHandle>();
   private readonly activeBackgroundHandles = new Map<string, Set<BackgroundSubagentHandle>>();
   private readonly herdrControllers = new Map<string, TaskHerdrSessionController>();
@@ -967,6 +797,7 @@ export class ThreadOrchestratorManager {
   private approvedSpecCommitRecorder?: ApprovedSpecCommitRecorder;
   private taskDevelopmentOverrideRecorder?: TaskDevelopmentOverrideRecorder;
   private asyncSubagentCompletionHandler?: AsyncSubagentCompletionHandler;
+  private mailboxDeliveryHandler?: MailboxWakeHandler;
 
   public constructor(options: ThreadOrchestratorManagerOptions) {
     this.options = options;
@@ -974,6 +805,7 @@ export class ThreadOrchestratorManager {
     this.approvedSpecCommitRecorder = options.onApprovedSpecCommit;
     this.taskDevelopmentOverrideRecorder = options.onTaskDevelopmentOverride;
     this.asyncSubagentCompletionHandler = options.onAsyncSubagentCompleted;
+    this.mailboxDeliveryHandler = options.onMailboxDelivery;
   }
 
   /**
@@ -1034,6 +866,7 @@ export class ThreadOrchestratorManager {
 
     this.threadDevelopmentOverrides.delete(key);
     this.attachTaskHerdrController(projectId, threadId, undefined);
+    await this.stopWorkflowSubagents(projectId, threadId);
 
     if (!session) {
       this.detachedThreads.set(key, expectedSlug ?? '*');
@@ -1086,6 +919,240 @@ export class ThreadOrchestratorManager {
     handler: AsyncSubagentCompletionHandler | undefined,
   ): void {
     this.asyncSubagentCompletionHandler = handler;
+  }
+
+  public setMailboxDeliveryHandler(handler: MailboxWakeHandler | undefined): void {
+    this.mailboxDeliveryHandler = handler;
+  }
+
+  /**
+   * Registers a live `StreamingTurnEventHandler` observer for a thread so an active
+   * `StreamingReplyCardSession` receives BOTH `Orchestrator`'s own `StreamingTurnEvent`s
+   * and every running `Subagent`'s nested events (`thinking_*`, `tool_*`, `text_*`,
+   * `subagent_start`, `subagent_end`).
+   */
+  public setThreadTurnEventObserver(
+    projectId: string,
+    threadId: string,
+    observer: StreamingTurnEventHandler | undefined,
+  ): void {
+    const key = this.sessionKey(projectId, threadId);
+    if (observer) {
+      this.threadTurnEventObservers.set(key, observer);
+    } else {
+      this.threadTurnEventObservers.delete(key);
+    }
+  }
+
+  private getEffectiveTurnEventObserver(
+    projectId: string,
+    threadId: string,
+  ): StreamingTurnEventHandler | undefined {
+    const key = this.sessionKey(projectId, threadId);
+    const turnObserver = this.activeSessions.get(key)?.currentOnTurnEvent;
+    const threadObserver = this.threadTurnEventObservers.get(key);
+    if (turnObserver && threadObserver && turnObserver !== threadObserver) {
+      return async (event) => {
+        await turnObserver(event);
+        await threadObserver(event);
+      };
+    }
+    return turnObserver ?? threadObserver;
+  }
+
+  private getOrCreateSubagentController(
+    projectId: string,
+    threadId: string,
+    durableDir?: string,
+    preferredRootId?: string,
+  ): ThreadSubagentController {
+    const key = this.sessionKey(projectId, threadId);
+    const existing = this.subagentControllers.get(key);
+    if (existing) {
+      return existing;
+    }
+    const resolvedDir =
+      durableDir ?? resolveThreadDurableDirectory(this.options.specovoHome, projectId, threadId);
+    const controller = new ThreadSubagentController({
+      projectId,
+      threadId,
+      durableDir: resolvedDir,
+      preferredRootId,
+      now: this.nowFn,
+    });
+    this.subagentControllers.set(key, controller);
+    return controller;
+  }
+
+  public getThreadRootId(projectId: string, threadId: string): string | undefined {
+    const key = this.sessionKey(projectId, threadId);
+    return this.activeSessions.get(key)?.subagents.rootId ?? this.subagentControllers.get(key)?.rootId;
+  }
+
+  public getThreadSubagentStatuses(projectId: string, threadId: string): SubagentRecord[] {
+    const key = this.sessionKey(projectId, threadId);
+    const controller = this.activeSessions.get(key)?.subagents ?? this.subagentControllers.get(key);
+    return controller ? controller.status() : [];
+  }
+
+  public isOrchestratorTurnRunning(projectId: string, threadId: string): boolean {
+    const session = this.activeSessions.get(this.sessionKey(projectId, threadId));
+    return Boolean(session && session.activeForegroundTurns > 0);
+  }
+
+  public hasRunningSubagents(projectId: string, threadId: string): boolean {
+    const key = this.sessionKey(projectId, threadId);
+    const controller = this.activeSessions.get(key)?.subagents ?? this.subagentControllers.get(key);
+    if (controller?.hasRunning()) {
+      return true;
+    }
+    const bgSet = this.activeBackgroundHandles.get(key);
+    if (bgSet && bgSet.size > 0) {
+      for (const handle of bgSet) {
+        if (handle.isRunning()) {
+          return true;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  public hasPendingMailboxDeliveries(projectId: string, threadId: string): boolean {
+    const key = this.sessionKey(projectId, threadId);
+    const controller = this.activeSessions.get(key)?.subagents ?? this.subagentControllers.get(key);
+    return Boolean(controller?.hasPendingDeliveries());
+  }
+
+  public isThreadQuiescent(projectId: string, threadId: string): boolean {
+    return (
+      !this.isOrchestratorTurnRunning(projectId, threadId) &&
+      !this.hasRunningSubagents(projectId, threadId) &&
+      !this.hasPendingMailboxDeliveries(projectId, threadId)
+    );
+  }
+
+  /**
+   * Steers an active in-flight `Orchestrator` turn with a new user message (`whenBusy: 'steer'`).
+   * Returns `true` if delivered into the running turn, `false` if no turn is currently running.
+   */
+  public async steerActiveTurn(
+    projectId: string,
+    threadId: string,
+    text: string,
+    options?: {
+      readonly senderId?: string;
+      readonly senderName?: string;
+      readonly messageId?: string;
+    },
+  ): Promise<boolean> {
+    const key = this.sessionKey(projectId, threadId);
+    const session = this.activeSessions.get(key);
+    if (!session || session.activeForegroundTurns <= 0) {
+      return false;
+    }
+    try {
+      await session.conversation.submit(
+        {
+          type: 'input',
+          content: text,
+          whenBusy: 'steer',
+          whenIdle: 'reject',
+          ...(options?.messageId ? { requestId: options.messageId } : {}),
+          entry: {
+            kind: 'specovo.feishu.message',
+            data: {
+              senderId: options?.senderId ?? 'user',
+              senderName: options?.senderName ?? options?.senderId ?? 'user',
+              threadId,
+              steered: true,
+            },
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Non-destructive `[ Stop ]` interrupt: aborts any in-flight `Orchestrator` turn and
+   * aborts any `running` `Subagent`s for that thread into `status = 'interrupted'`
+   * (NEVER `'stopped'`, and NEVER disposing `Herdr`), so a later `send_message` seamlessly
+   * resumes the `interrupted` `Subagent`.
+   */
+  public async interruptThreadExecution(
+    projectId: string,
+    threadId: string,
+  ): Promise<{
+    readonly interruptedOrchestrator: boolean;
+    readonly interruptedSubagentIds: string[];
+  }> {
+    const key = this.sessionKey(projectId, threadId);
+    const session = this.activeSessions.get(key);
+    let interruptedOrchestrator = false;
+
+    if (session && session.activeForegroundTurns > 0) {
+      interruptedOrchestrator = true;
+      session.interruptedByStop = true;
+      for (const ac of session.activeTurnAbortControllers) {
+        if (!ac.signal.aborted) {
+          ac.abort(new Error('Interrupted by user stop request'));
+        }
+      }
+      try {
+        await session.conversation.abort(BACKGROUND_CONTEXT, { background: true });
+      } catch {
+        // Ignore concurrent completion race.
+      }
+    }
+
+    const controller = session?.subagents ?? this.subagentControllers.get(key);
+    const interruptedSubagentIds = controller ? await controller.interruptAllRunning() : [];
+
+    if (session) {
+      this.maybeArmIdleHibernationTimer(session);
+    }
+
+    return {
+      interruptedOrchestrator,
+      interruptedSubagentIds,
+    };
+  }
+
+  /**
+   * Permanently stops (`status = 'stopped'`) all subagents belonging to a finished or abandoned
+   * workflow and clears pending mailbox deliveries from them while preserving JSONL history on disk.
+   */
+  public async stopWorkflowSubagents(projectId: string, threadId: string): Promise<void> {
+    const key = this.sessionKey(projectId, threadId);
+    const session = this.activeSessions.get(key);
+    let controller = session?.subagents ?? this.subagentControllers.get(key);
+    if (!controller) {
+      const durableDir = resolveThreadDurableDirectory(this.options.specovoHome, projectId, threadId);
+      const registryPath = path.join(durableDir, 'subagents', 'registry.json');
+      if (fsSync.existsSync(registryPath)) {
+        controller = this.getOrCreateSubagentController(projectId, threadId, durableDir);
+      }
+    }
+    if (controller) {
+      await controller.stopAll();
+    }
+
+    const bgSet = this.activeBackgroundHandles.get(key);
+    if (bgSet && bgSet.size > 0) {
+      const handles = [...bgSet];
+      bgSet.clear();
+      this.activeBackgroundHandles.delete(key);
+      this.backgroundRuns.delete(key);
+      await Promise.allSettled(handles.map((h) => h.cancel()));
+    }
+
+    if (session) {
+      this.maybeArmIdleHibernationTimer(session);
+    }
   }
 
   public attachTaskHerdrController(
@@ -1341,7 +1408,7 @@ export class ThreadOrchestratorManager {
 
   /**
    * Returns `true` whenever a thread has an active foreground turn, active sync/async `Subagent`,
-   * parked `ask_bot` question, or running attached `Herdr` daemon. A session is eligible for
+   * pending Mailbox deliveries, or running attached `Herdr` daemon. A session is eligible for
    * true-idle eviction ONLY when `isThreadBusy(...) === false`.
    */
   public isThreadBusy(projectId: string, threadId: string): boolean {
@@ -1351,14 +1418,17 @@ export class ThreadOrchestratorManager {
       return true;
     }
 
-    const bgSet = this.activeBackgroundHandles.get(key);
-    if (bgSet && bgSet.size > 0) {
-      for (const handle of bgSet) {
-        if (handle.isRunning() || handle.pendingQuestion() !== undefined) {
-          return true;
-        }
-      }
-      // Keep busy until all attached handles have settled and removed themselves from the set.
+    if (this.hasRunningSubagents(projectId, threadId)) {
+      return true;
+    }
+
+    if (this.hasPendingMailboxDeliveries(projectId, threadId)) {
+      return true;
+    }
+
+    const controller =
+      this.activeSessions.get(key)?.subagents ?? this.subagentControllers.get(key);
+    if (controller?.hasActiveWakeCallbacks()) {
       return true;
     }
 
@@ -1656,6 +1726,9 @@ export class ThreadOrchestratorManager {
     }
     this.cancelIdleHibernationTimer(existing);
     this.activeSessions.delete(key);
+    if (!existing.subagents.hasRunning() && !existing.subagents.hasPendingDeliveries()) {
+      this.subagentControllers.delete(key);
+    }
     this.hibernatedThreads.add(key);
     await existing.harness.close(BACKGROUND_CONTEXT);
     return true;
@@ -1666,6 +1739,11 @@ export class ThreadOrchestratorManager {
       unsub();
     }
     this.herdrStopUnsubscribers.clear();
+
+    const controllers = [...this.subagentControllers.values()];
+    await Promise.allSettled(controllers.map((c) => c.interruptAllRunning()));
+    this.subagentControllers.clear();
+    this.threadTurnEventObservers.clear();
 
     const runningHandles: BackgroundSubagentHandle[] = [];
     for (const set of this.activeBackgroundHandles.values()) {
@@ -1900,54 +1978,204 @@ export class ThreadOrchestratorManager {
       const manager = this;
       const sessionBox: { ref?: ActiveOrchestratorSession } = {};
       const optionsRef = this.options;
-      const getActiveRunFn = (subagentId?: string): BackgroundSubagentHandle | undefined =>
-        manager.getActiveBackgroundSubagent(projectConfig.name, threadId, subagentId);
 
       const commitBotSpecRevisionIfDirty = async (
         active: ActiveOrchestratorSession,
         reasonLabel: string,
       ): Promise<string | undefined> => {
         const worktree = active.currentWorktreePath;
-        const slug = active.currentChangeSlug;
-        if (!worktree || !slug || !(await isGitRepository(worktree))) {
+        if (!worktree || !(await isGitRepository(worktree))) {
           return undefined;
         }
-        const nestedChangeRel = path.posix.join('spec', 'changes', slug);
-        const rootChangeRel = path.posix.join('changes', slug);
-        const changeRel = fsSync.existsSync(path.join(worktree, 'spec', 'changes', slug))
-          ? nestedChangeRel
-          : fsSync.existsSync(path.join(worktree, 'changes', slug))
-            ? rootChangeRel
-            : nestedChangeRel;
+        const slug = active.currentChangeSlug;
+        const specRel = fsSync.existsSync(path.join(worktree, 'spec'))
+          ? 'spec'
+          : slug && fsSync.existsSync(path.join(worktree, 'changes', slug))
+            ? path.posix.join('changes', slug)
+            : undefined;
+        if (!specRel) {
+          return undefined;
+        }
 
-        const statusRes = await runGit(worktree, ['status', '--porcelain', '--', changeRel], {
+        const statusRes = await runGit(worktree, ['status', '--porcelain', '--', specRel], {
           allowFailure: true,
         });
         if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
-          await runGit(worktree, ['add', '-A', '--', changeRel]);
+          await runGit(worktree, ['add', '-A', '--', specRel]);
           const stagedRes = await runGit(
             worktree,
-            ['diff', '--cached', '--name-only', '--', changeRel],
+            ['diff', '--cached', '--name-only', '--', specRel],
             { allowFailure: true },
           );
           if (stagedRes.exitCode === 0 && stagedRes.stdout.trim().length > 0) {
-            await runGit(worktree, [
-              'commit',
-              '-m',
-              `plan(${slug}): ${reasonLabel}`,
-            ]);
+            const commitMsg = slug ? `plan(${slug}): ${reasonLabel}` : `spec: ${reasonLabel}`;
+            await runGit(worktree, ['commit', '-m', commitMsg]);
           }
         }
         const headSha = (await getRefSha(worktree, 'HEAD')) ?? undefined;
         if (headSha) {
           active.turnUpdatedSpecCommitSha = headSha;
-          await this.approvedSpecCommitRecorder?.({
-            projectId: active.currentProjectConfig.name,
-            changeSlug: slug,
-            commitSha: headSha,
-          });
+          if (slug) {
+            await this.approvedSpecCommitRecorder?.({
+              projectId: active.currentProjectConfig.name,
+              changeSlug: slug,
+              commitSha: headSha,
+            });
+          }
         }
         return headSha;
+      };
+
+      const buildSubagentLaunchContext = (
+        active: ActiveOrchestratorSession,
+      ): SubagentRuntimeLaunchContext => {
+        const activeProj = active.currentProjectConfig;
+        const effectiveCfg = manager.resolveEffectiveConfigForThread(
+          activeProj.name,
+          threadId,
+          active.currentChangeSlug,
+          active.currentRuntimeOverrides,
+        );
+        const subagentRole = effectiveCfg.workflow.subagent;
+        const subagentRuntimeOpts = resolveWorkflowRoleRuntimeOptions(subagentRole);
+        const subagentModelRef: ModelRef = {
+          provider: subagentRole.provider,
+          modelId: subagentRole.model,
+        };
+        const subagentModels = withRoleBaseUrlModels(
+          manager.getModels(),
+          subagentRole,
+          () =>
+            loadSpecovoDotEnv(
+              path.join(path.resolve(manager.options.specovoHome), '.env'),
+              process.env,
+            ),
+        );
+        const targetCwd = active.currentWorktreePath ?? activeProj.repoPath;
+        const activeHerdr = manager.getTaskHerdrController(activeProj.name, threadId);
+
+        return {
+          projectId: activeProj.name,
+          ...(activeProj.chatId ? { chatId: activeProj.chatId } : {}),
+          repoPath: activeProj.repoPath,
+          cwd: targetCwd,
+          ...(active.currentWorktreePath ? { worktreePath: active.currentWorktreePath } : {}),
+          ...(active.currentArtifactsDirPath
+            ? { artifactsDirPath: active.currentArtifactsDirPath }
+            : {}),
+          ...(active.currentChangeSlug ? { changeSlug: active.currentChangeSlug } : {}),
+          models: subagentModels,
+          model: subagentModelRef,
+          ...(subagentRuntimeOpts.thinkingLevel
+            ? { thinkingLevel: subagentRuntimeOpts.thinkingLevel }
+            : {}),
+          ...(subagentRuntimeOpts.compaction
+            ? { compaction: subagentRuntimeOpts.compaction }
+            : {}),
+          ...(subagentRuntimeOpts.harnessSettings
+            ? { harnessSettings: subagentRuntimeOpts.harnessSettings }
+            : {}),
+          ...(subagentRuntimeOpts.maxTurns !== undefined
+            ? { maxTurns: subagentRuntimeOpts.maxTurns }
+            : {}),
+          bashExecutor: optionsRef.bashExecutor,
+          specovoHome: optionsRef.specovoHome,
+          workflowSkillsDirPath: workflowSkillsDir,
+          subagentSkillsDirPath: subagentSkillsDir,
+          developmentSkillsDirPath: developmentSkillsDir,
+          effectiveDevelopment: effectiveCfg.development,
+          ...(activeHerdr ? { herdrController: activeHerdr } : {}),
+          getTurnEventObserver: () =>
+            manager.getEffectiveTurnEventObserver(activeProj.name, threadId),
+          deliverToOrchestrator: async (
+            delivery: MailboxDelivery,
+            record: SubagentRecord,
+            acknowledge: () => void,
+            rawResult?: string,
+          ): Promise<'delivered' | 'queued'> => {
+            const liveSession = manager.activeSessions.get(key);
+            if (liveSession && liveSession.activeForegroundTurns > 0) {
+              try {
+                await liveSession.conversation.submit(
+                  {
+                    type: 'input',
+                    content: delivery.content,
+                    whenBusy: 'steer',
+                    whenIdle: 'reject',
+                    entry: {
+                      kind: 'specovo.subagent.mailbox',
+                      data: {
+                        deliveryId: delivery.id,
+                        from: delivery.from,
+                        to: delivery.to,
+                        kind: delivery.kind,
+                        description: delivery.description,
+                      },
+                    },
+                  },
+                  BACKGROUND_CONTEXT,
+                );
+                acknowledge();
+                return 'delivered';
+              } catch {
+                // Race: Orchestrator turn finished right before steer landed; fall through to idle wake.
+              }
+            }
+
+            if (!manager.mailboxDeliveryHandler && !manager.asyncSubagentCompletionHandler) {
+              return 'queued';
+            }
+
+            // Acknowledge before dispatching wake callbacks so `hasPendingMailboxDeliveries()`
+            // and `isThreadQuiescent()` reflect delivery immediately inside the callback, while
+            // `hasActiveWakeCallbacks()` keeps `isThreadBusy()` true until async callbacks settle.
+            acknowledge();
+            const elapsedMs = Math.max(0, manager.nowFn() - record.startedAt);
+            const resolvedSlug = delivery.changeSlug ?? liveSession?.currentChangeSlug;
+            if (manager.mailboxDeliveryHandler) {
+              await manager.mailboxDeliveryHandler({
+                projectId: activeProj.name,
+                threadId,
+                rootId: active.subagents.rootId,
+                ...(resolvedSlug ? { changeSlug: resolvedSlug } : {}),
+                delivery,
+                subagentStatus: record.status,
+                elapsedMs,
+              });
+            }
+            if (manager.asyncSubagentCompletionHandler) {
+              await manager.asyncSubagentCompletionHandler({
+                projectId: activeProj.name,
+                threadId,
+                ...(resolvedSlug ? { changeSlug: resolvedSlug } : {}),
+                subagentId: delivery.from,
+                label: delivery.description,
+                description: delivery.description,
+                deliveryId: delivery.id,
+                deliveryKind: delivery.kind,
+                deliveryContent: delivery.content,
+                status: record.status === 'failed' ? 'error' : 'completed',
+                answerText: rawResult ?? delivery.content,
+                ...(record.status === 'failed'
+                  ? { errorMessage: rawResult ?? delivery.content }
+                  : {}),
+                elapsedMs,
+              });
+            }
+            return 'delivered';
+          },
+          onStateChanged: () => {
+            const liveSession = manager.activeSessions.get(key);
+            if (!liveSession) {
+              return;
+            }
+            if (manager.isThreadBusy(activeProj.name, threadId)) {
+              manager.cancelIdleHibernationTimer(liveSession);
+            } else {
+              manager.maybeArmIdleHibernationTimer(liveSession);
+            }
+          },
+        };
       };
 
       const unifiedBashTool = createUnifiedBwrapBashTool({
@@ -1966,381 +2194,215 @@ export class ThreadOrchestratorManager {
         },
       });
 
-      const spawnSubagentTool = defineTool({
-        name: 'spawn_subagent',
+      const subagentSpawnTool = defineTool({
+        name: 'subagent_spawn',
         description:
-          'Spawn a blank-context generic Subagent (unshackled read/write/edit + per-project bwrap bash + report_progress + ask_bot + 12 scoped <available_skills>). Use mode="sync" (default) for parallel reconnaissance or Feishu Doc/IM reading; use mode="async" for non-blocking background spec-apply/spec-verify Herdr supervision. Pass coderOverride / reviewerOverride whenever the user requested specific coding/review harnesses or models in chat.',
+          'Start one asynchronous persistent subagent in your working directory. Results and messages arrive automatically.',
         parameters: Type.Object(
           {
+            description: Type.String({
+              pattern: '\\S',
+              description: 'Short title for this task.',
+            }),
             task: Type.String({
-              minLength: 1,
-              description:
-                'Focused task brief for the blank-context generic Subagent (include absolute workspace paths and expected output format).',
+              pattern: '\\S',
+              description: 'Instructions, scope, context and expected result.',
             }),
-            mode: Type.Optional(
-              Type.Union([Type.Literal('sync'), Type.Literal('async')], {
-                description:
-                  '"sync" (default) waits for answer; "async" starts in background and returns subagentId immediately.',
-              }),
-            ),
-            readOnly: Type.Optional(
-              Type.Boolean({
-                description:
-                  'Optional reconnaissance mode hint instructing Subagent not to modify tracked repository files.',
-              }),
-            ),
-            label: Type.Optional(
-              Type.String({
-                minLength: 1,
-                description:
-                  'Optional short label (e.g. "explore", "spec-apply", "spec-verify").',
-              }),
-            ),
-            coderOverride: Type.Optional(DevelopmentRoleConfigSchema),
-            reviewerOverride: Type.Optional(DevelopmentRoleConfigSchema),
           },
           { additionalProperties: false },
         ),
         replay: 'unsafe',
-        async execute(rawArgs, _api, toolContext) {
+        async execute(rawArgs, api) {
           const args = rawArgs as {
+            description: string;
             task: string;
-            mode?: 'sync' | 'async';
-            readOnly?: boolean;
-            label?: string;
-            coderOverride?: DevelopmentRoleConfig;
-            reviewerOverride?: DevelopmentRoleConfig;
           };
           const active = sessionBox.ref;
           if (!active) {
-            return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
-          }
-          const activeProj = active.currentProjectConfig;
-          const mode: 'sync' | 'async' = args.mode ?? 'sync';
-          const effectiveReadOnly = args.readOnly ?? false;
-
-          if (
-            hasNonEmptyDevelopmentRoleOverride(args.coderOverride) ||
-            hasNonEmptyDevelopmentRoleOverride(args.reviewerOverride)
-          ) {
-            await manager.persistThreadDevelopmentOverrides({
-              projectId: activeProj.name,
-              threadId,
-              ...(active.currentChangeSlug ? { changeSlug: active.currentChangeSlug } : {}),
-              ...(args.coderOverride ? { coder: args.coderOverride } : {}),
-              ...(args.reviewerOverride ? { reviewer: args.reviewerOverride } : {}),
-            });
-          }
-
-          const effectiveCfg = manager.resolveEffectiveConfigForThread(
-            activeProj.name,
-            threadId,
-            active.currentChangeSlug,
-            {
-              ...(active.currentRuntimeOverrides ?? {}),
-              ...(args.coderOverride ? { coder: args.coderOverride } : {}),
-              ...(args.reviewerOverride ? { reviewer: args.reviewerOverride } : {}),
-            },
-          );
-          const subagentRole = effectiveCfg.workflow.subagent;
-          const subagentRuntimeOpts = resolveWorkflowRoleRuntimeOptions(subagentRole);
-          const subagentModelRef: ModelRef = {
-            provider: subagentRole.provider,
-            modelId: subagentRole.model,
-          };
-          const subagentModels = withRoleBaseUrlModels(
-            manager.getModels(),
-            subagentRole,
-            () =>
-              loadSpecovoDotEnv(
-                path.join(path.resolve(manager.options.specovoHome), '.env'),
-                process.env,
-              ),
-          );
-
-          const targetCwd = active.currentWorktreePath ?? activeProj.repoPath;
-          const activeHerdr = manager.getTaskHerdrController(activeProj.name, threadId);
-
-          if (mode === 'sync') {
-            active.activeSyncSubagents += 1;
-            manager.cancelIdleHibernationTimer(active);
-            try {
-              const result = await runGenericSubagent({
-                projectId: activeProj.name,
-                ...(activeProj.chatId ? { chatId: activeProj.chatId } : {}),
-                repoPath: activeProj.repoPath,
-                threadId,
-                task: args.task,
-                mode: 'sync',
-                readOnly: effectiveReadOnly,
-                label: args.label,
-                models: subagentModels,
-                model: subagentModelRef,
-                ...(subagentRuntimeOpts.thinkingLevel
-                  ? { thinkingLevel: subagentRuntimeOpts.thinkingLevel }
-                  : {}),
-                ...(subagentRuntimeOpts.compaction
-                  ? { compaction: subagentRuntimeOpts.compaction }
-                  : {}),
-                ...(subagentRuntimeOpts.harnessSettings
-                  ? { harnessSettings: subagentRuntimeOpts.harnessSettings }
-                  : {}),
-                ...(subagentRuntimeOpts.maxTurns !== undefined
-                  ? { maxTurns: subagentRuntimeOpts.maxTurns }
-                  : {}),
-                cwd: targetCwd,
-                worktreePath: active.currentWorktreePath,
-                bashExecutor: optionsRef.bashExecutor,
-                specovoHome: optionsRef.specovoHome,
-                workflowSkillsDirPath: workflowSkillsDir,
-                subagentSkillsDirPath: subagentSkillsDir,
-                developmentSkillsDirPath: developmentSkillsDir,
-                effectiveDevelopment: effectiveCfg.development,
-                artifactsDirPath: active.currentArtifactsDirPath,
-                changeSlug: active.currentChangeSlug,
-                herdrController: activeHerdr,
-                authorConversationId: active.conversation.id,
-                context: toolContext,
-                now: manager.nowFn,
-              });
-              assert.equal(
-                result.blankInitialTranscriptVerified,
-                true,
-                'Sync generic Subagent must start with a verified blank initial transcript',
-              );
-              return {
-                output: [{ type: 'text', text: result.answerText }],
-                details: {
-                  subagentId: result.subagentConversationId,
-                  mode: 'sync',
-                  readOnly: effectiveReadOnly,
-                  label: args.label ?? null,
-                },
-              };
-            } finally {
-              active.activeSyncSubagents = Math.max(0, active.activeSyncSubagents - 1);
-            }
-          }
-
-          // mode === 'async'
-          await commitBotSpecRevisionIfDirty(
-            active,
-            'commit change package before spawning async subagent',
-          );
-
-          const handle: GenericSubagentHandle = await startGenericSubagent({
-            projectId: activeProj.name,
-            ...(activeProj.chatId ? { chatId: activeProj.chatId } : {}),
-            repoPath: activeProj.repoPath,
-            threadId,
-            task: args.task,
-            mode: 'async',
-            readOnly: effectiveReadOnly,
-            label: args.label,
-            models: subagentModels,
-            model: subagentModelRef,
-            ...(subagentRuntimeOpts.thinkingLevel
-              ? { thinkingLevel: subagentRuntimeOpts.thinkingLevel }
-              : {}),
-            ...(subagentRuntimeOpts.compaction
-              ? { compaction: subagentRuntimeOpts.compaction }
-              : {}),
-            ...(subagentRuntimeOpts.harnessSettings
-              ? { harnessSettings: subagentRuntimeOpts.harnessSettings }
-              : {}),
-            ...(subagentRuntimeOpts.maxTurns !== undefined
-              ? { maxTurns: subagentRuntimeOpts.maxTurns }
-              : {}),
-            cwd: targetCwd,
-            worktreePath: active.currentWorktreePath,
-            bashExecutor: optionsRef.bashExecutor,
-            specovoHome: optionsRef.specovoHome,
-            workflowSkillsDirPath: workflowSkillsDir,
-            subagentSkillsDirPath: subagentSkillsDir,
-            developmentSkillsDirPath: developmentSkillsDir,
-            effectiveDevelopment: effectiveCfg.development,
-            artifactsDirPath: active.currentArtifactsDirPath,
-            changeSlug: active.currentChangeSlug,
-            herdrController: activeHerdr,
-            authorConversationId: active.conversation.id,
-            onProgressReport: async (ev) => {
-              await manager.recordSubagentProgress(activeProj, threadId, ev);
-              await optionsRef.onSubagentProgress?.(ev);
-            },
-            onAskBot: async (q) => {
-              await manager.recordSubagentQuestion(activeProj, threadId, q);
-              await optionsRef.onSubagentAskBot?.(q);
-            },
-            now: manager.nowFn,
-          });
-
-          manager.attachBackgroundSubagent(activeProj.name, threadId, handle, {
-            notifyOnCompletion: true,
-          });
-          active.turnSpawnedAsyncSubagentId = handle.subagentId;
-
-          return {
-            output: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  subagentId: handle.subagentId,
-                  status: 'started',
-                  mode: 'async',
-                  label: args.label ?? null,
-                }),
-              },
-            ],
-            details: {
-              subagentId: handle.subagentId,
-              mode: 'async',
-              readOnly: effectiveReadOnly,
-              label: args.label ?? null,
-            },
-          };
-        },
-      });
-
-      const replySubagentTool = defineTool({
-        name: 'reply_subagent',
-        description:
-          'Deliver thread clarification back to a parked background Subagent (`ask_bot`) so it resumes and relays the answer into the live Herdr session.',
-        parameters: Type.Object(
-          {
-            replyText: Type.String({
-              minLength: 1,
-              description: 'Clarification text to deliver to the parked background Subagent.',
-            }),
-            questionId: Type.Optional(
-              Type.String({
-                minLength: 1,
-                description: 'Optional pending questionId from ask_bot.',
-              }),
-            ),
-            subagentId: Type.Optional(
-              Type.String({
-                minLength: 1,
-                description: 'Optional target background subagentId.',
-              }),
-            ),
-          },
-          { additionalProperties: false },
-        ),
-        replay: 'unsafe',
-        async execute(rawArgs, api, toolContext) {
-          const args = rawArgs as {
-            replyText: string;
-            questionId?: string;
-            subagentId?: string;
-          };
-          const active = sessionBox.ref;
-          if (!active) {
-            return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
-          }
-          const bgRun = getActiveRunFn(args.subagentId);
-          if (!bgRun) {
             return {
-              output: [
-                { type: 'text', text: 'No matching active background Subagent is currently running.' },
-              ],
+              output: [{ type: 'text', text: 'Orchestrator session is not active.' }],
+              isError: true,
             };
           }
-          const updatedSpecSha = await commitBotSpecRevisionIfDirty(
-            active,
-            'revise change package from thread reply clarification',
-          );
-          const delivered = await bgRun.deliverBotReply({
-            replyText: args.replyText,
-            answeredBy: active.currentTurnSenderId ?? 'user',
-            ...(args.questionId ? { questionId: args.questionId } : {}),
-            ...(updatedSpecSha ? { updatedSpecCommitSha: updatedSpecSha } : {}),
-          });
-          if (!delivered) {
+          try {
+            await commitBotSpecRevisionIfDirty(
+              active,
+              'commit spec before spawning subagent',
+            );
+            const record = await active.subagents.spawn({
+              description: args.description,
+              task: args.task,
+              parentToolCallId: api.callId,
+              runtime: buildSubagentLaunchContext(active),
+            });
+            active.turnSpawnedAsyncSubagentId = record.id;
+            manager.cancelIdleHibernationTimer(active);
             return {
               output: [
                 {
                   type: 'text',
-                  text: 'Background Subagent does not have a matching parked ask_bot question; use steer_subagent if sending proactive mid-run guidance.',
+                  text: JSON.stringify({ id: record.id, status: 'running' }),
                 },
               ],
+              details: {
+                id: record.id,
+                description: record.description,
+                status: 'running',
+              },
+            };
+          } catch (err) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: err instanceof Error ? err.message : String(err),
+                },
+              ],
+              isError: true,
             };
           }
-          active.turnRepliedSubagent = true;
-          await api.commit(async (tx) => {
-            const doc = await tx.doc(ThreadWorkflowDoc, active.conversation.id);
-            doc.pendingSubagentQuestion = null;
-          }, toolContext);
-          return {
-            output: [
-              {
-                type: 'text',
-                text: 'Delivered clarification signal to background Subagent; live Herdr session resumed.',
-              },
-            ],
-          };
         },
       });
 
-      const steerSubagentTool = defineTool({
-        name: 'steer_subagent',
+      const sendMessageTool = defineTool({
+        name: 'send_message',
         description:
-          'Steer the running background Subagent (and its live Herdr session) with incremental guidance or newly committed spec/changes/<slug>/ requirement updates without killing Herdr or rolling back the worktree.',
+          'Send a message to a direct subagent. A running subagent receives it via steer after its current step. An idle, failed, or interrupted subagent resumes its persistent conversation. Stopped subagents cannot resume.',
+        parameters: SendMessageParametersSchema,
+        replay: 'unsafe',
+        async execute(rawArgs, api) {
+          const args = rawArgs as {
+            id: string;
+            message: string;
+          };
+          const active = sessionBox.ref;
+          if (!active) {
+            return {
+              output: [{ type: 'text', text: 'Orchestrator session is not active.' }],
+              isError: true,
+            };
+          }
+          try {
+            // Validate target child & non-stopped state before committing spec files.
+            const [target] = active.subagents.status(args.id);
+            if (!target) {
+              throw new Error(
+                `Not a direct subagent: ${args.id}. Call subagent_status without an ID to list your direct subagents.`,
+              );
+            }
+            if (target.status === 'stopped') {
+              throw new Error('Cannot message a stopped subagent.');
+            }
+            await commitBotSpecRevisionIfDirty(
+              active,
+              'commit spec before messaging subagent',
+            );
+            const { record, mode } = await active.subagents.sendToChild({
+              id: args.id,
+              message: args.message,
+              parentToolCallId: api.callId,
+              runtime: buildSubagentLaunchContext(active),
+            });
+            if (mode === 'steered') {
+              active.turnSteeredSubagent = true;
+            } else {
+              active.turnRepliedSubagent = true;
+            }
+            manager.cancelIdleHibernationTimer(active);
+            return {
+              output: [{ type: 'text', text: `Message sent to ${args.id}.` }],
+              details: {
+                id: args.id,
+                to: args.id,
+                description: record.description,
+                status: 'running',
+              },
+            };
+          } catch (err) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: err instanceof Error ? err.message : String(err),
+                },
+              ],
+              isError: true,
+            };
+          }
+        },
+      });
+
+      const subagentStatusTool = defineTool({
+        name: 'subagent_status',
+        description:
+          'List direct subagents or inspect one by ID, including its latest result.',
         parameters: Type.Object(
           {
-            guidance: Type.String({
-              minLength: 1,
-              description:
-                'Concise incremental guidance for the background Subagent / live Coder (if requirements changed, update spec/changes/<slug>/ files FIRST before calling steer_subagent).',
-            }),
-            subagentId: Type.Optional(
+            id: Type.Optional(
               Type.String({
-                minLength: 1,
-                description: 'Optional target background subagentId.',
+                pattern: '^[a-z0-9]{6}$',
+                description: 'Six-character agent ID.',
               }),
             ),
           },
           { additionalProperties: false },
         ),
-        replay: 'unsafe',
+        replay: 'safe',
         async execute(rawArgs) {
-          const { guidance, subagentId } = rawArgs as {
-            guidance: string;
-            subagentId?: string;
-          };
+          const args = rawArgs as { id?: string };
           const active = sessionBox.ref;
           if (!active) {
-            return { output: [{ type: 'text', text: 'Orchestrator session is not active.' }] };
-          }
-          const bgRun = getActiveRunFn(subagentId);
-          if (!bgRun) {
             return {
-              output: [
-                { type: 'text', text: 'No matching active background Subagent is currently running.' },
-              ],
+              output: [{ type: 'text', text: 'Orchestrator session is not active.' }],
+              isError: true,
             };
           }
-          const updatedSpecSha = await commitBotSpecRevisionIfDirty(
-            active,
-            'revise change package from live thread steer',
-          );
-          const ok = await bgRun.steerSubagent({
-            guidance,
-            steeredBy: active.currentTurnSenderId ?? 'user',
-            ...(updatedSpecSha ? { updatedSpecCommitSha: updatedSpecSha } : {}),
-          });
-          if (ok) {
-            active.turnSteeredSubagent = true;
-          }
-          return {
-            output: [
-              {
-                type: 'text',
-                text: ok
-                  ? 'Committed any spec/changes/<slug>/ revision and delivered live steering guidance to background Subagent.'
-                  : 'Could not steer background Subagent (run already finishing).',
+          try {
+            const children = active.subagents.status(args.id);
+            if (!args.id) {
+              return {
+                output: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify(
+                      children.map(({ id, status, description }) => ({
+                        id,
+                        status,
+                        description,
+                      })),
+                    ),
+                  },
+                ],
+              };
+            }
+            const c = children[0]!;
+            const lines = [
+              `ID: ${c.id}`,
+              `Status: ${c.status}`,
+              `Description: ${c.description}`,
+            ];
+            if (c.result) {
+              lines.push('Result:', '<result>', c.result, '</result>');
+            }
+            return {
+              output: [{ type: 'text', text: lines.join('\n') }],
+              details: {
+                id: c.id,
+                status: c.status,
+                description: c.description,
               },
-            ],
-          };
+            };
+          } catch (err) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: err instanceof Error ? err.message : String(err),
+                },
+              ],
+              isError: true,
+            };
+          }
         },
       });
 
@@ -2371,9 +2433,9 @@ export class ThreadOrchestratorManager {
           createWriteTool(),
           createEditTool(),
           unifiedBashTool,
-          spawnSubagentTool,
-          replySubagentTool,
-          steerSubagentTool,
+          subagentSpawnTool,
+          sendMessageTool,
+          subagentStatusTool,
         ],
         hooks: [
           hook(ToolTask, {
@@ -2384,9 +2446,13 @@ export class ThreadOrchestratorManager {
               toolStartTimes.set(call.id, Date.now());
               const active = sessionBox.ref;
               const pathRoots = buildDisplayPathRoots();
-              if (active?.currentOnTurnEvent) {
+              const observer = manager.getEffectiveTurnEventObserver(
+                active?.currentProjectConfig.name ?? projectConfig.name,
+                threadId,
+              );
+              if (observer) {
                 try {
-                  await active.currentOnTurnEvent({
+                  await observer({
                     type: 'tool_start',
                     toolCallId: call.id,
                     toolName: call.name,
@@ -2420,9 +2486,13 @@ export class ThreadOrchestratorManager {
               const durationMs =
                 startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
               const active = sessionBox.ref;
-              if (active?.currentOnTurnEvent) {
+              const observer = manager.getEffectiveTurnEventObserver(
+                active?.currentProjectConfig.name ?? projectConfig.name,
+                threadId,
+              );
+              if (observer) {
                 try {
-                  await active.currentOnTurnEvent({
+                  await observer({
                     type: 'tool_end',
                     toolCallId: call.id,
                     toolName: call.name,
@@ -2470,7 +2540,7 @@ export class ThreadOrchestratorManager {
             );
             return withStreamingTurnObserver(
               scoped,
-              () => sessionBox.ref?.currentOnTurnEvent,
+              () => this.getEffectiveTurnEventObserver(activeProjId, threadId),
               () => sessionBox.ref?.currentOnTextSnapshot,
             );
           },
@@ -2609,6 +2679,20 @@ export class ThreadOrchestratorManager {
         BACKGROUND_CONTEXT,
       );
 
+      const subagents = this.getOrCreateSubagentController(
+        projectConfig.name,
+        threadId,
+        durableDir,
+        existingDoc?.rootId,
+      );
+
+      if (existingDoc?.rootId !== subagents.rootId) {
+        await conversation.commit(async (tx) => {
+          const doc = await tx.doc(ThreadWorkflowDoc, conversation.id);
+          doc.rootId = subagents.rootId;
+        }, BACKGROUND_CONTEXT);
+      }
+
       const sessionObj: ActiveOrchestratorSession = {
         key,
         projectId: projectConfig.name,
@@ -2616,6 +2700,9 @@ export class ThreadOrchestratorManager {
         durableDir,
         harness,
         conversation,
+        subagents,
+        activeTurnAbortControllers: new Set<AbortController>(),
+        interruptedByStop: false,
         currentSystemPrompt: '',
         currentWorktreePath: liveWorktree,
         currentArtifactsDirPath: resolvedSlug
@@ -2660,6 +2747,35 @@ export class ThreadOrchestratorManager {
       this.attachTaskHerdrController(projectConfig.name, threadId, input.herdrController);
     }
 
+    // Mid-run user `steer`: if an Orchestrator turn is already running in this thread,
+    // steer it cleanly instead of queuing a conflicting foreground turn.
+    if (this.isOrchestratorTurnRunning(projectConfig.name, threadId)) {
+      const steered = await this.steerActiveTurn(projectConfig.name, threadId, messageText, {
+        senderId,
+        senderName: input.senderName,
+        messageId: input.messageId,
+      });
+      if (steered) {
+        const activeSession = this.activeSessions.get(
+          this.sessionKey(projectConfig.name, threadId),
+        );
+        return {
+          status: 'steered',
+          replyText: '',
+          ...(activeSession
+            ? {
+                conversationId: String(activeSession.conversation.id),
+                durableDir: activeSession.durableDir,
+              }
+            : {}),
+          wokeFromHibernation: false,
+          steeredActiveTurn: true,
+          conclusionFirst: inspectConclusionFirstReply(''),
+          interviewQuestionCount: 0,
+        };
+      }
+    }
+
     const activeRun = this.getActiveBackgroundSubagent(projectConfig.name, threadId);
     let activeRunStatusNote: string | undefined;
 
@@ -2669,6 +2785,23 @@ export class ThreadOrchestratorManager {
       explicitWorktree,
       input.changeSlug,
     );
+
+    const turnAbortController = new AbortController();
+    session.activeTurnAbortControllers.add(turnAbortController);
+    session.interruptedByStop = false;
+    const onExternalSignalAbort = (): void => {
+      if (!turnAbortController.signal.aborted) {
+        turnAbortController.abort(input.signal?.reason);
+      }
+      void session.conversation.abort(BACKGROUND_CONTEXT, { background: true }).catch(() => undefined);
+    };
+    if (input.signal) {
+      if (input.signal.aborted) {
+        onExternalSignalAbort();
+      } else {
+        input.signal.addEventListener('abort', onExternalSignalAbort, { once: true });
+      }
+    }
 
     session.activeForegroundTurns += 1;
     this.cancelIdleHibernationTimer(session);
@@ -2746,6 +2879,7 @@ export class ThreadOrchestratorManager {
         const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
         doc.projectId = projectConfig.name;
         doc.threadId = threadId;
+        doc.rootId = session.subagents.rootId;
         if (!doc.requesterId) {
           doc.requesterId = senderId;
         }
@@ -2864,12 +2998,20 @@ export class ThreadOrchestratorManager {
         BACKGROUND_CONTEXT,
       );
 
-      const effectiveContent = activeRunStatusNote
-        ? `${activeRunStatusNote}\n\n${messageText}`
-        : messageText;
+      // Drain any unclaimed mailbox deliveries targeting this Orchestrator's rootId.
+      const queuedDeliveries = session.subagents.drainPendingForOrchestrator();
+      const contentParts: string[] = [];
+      if (queuedDeliveries.length > 0) {
+        contentParts.push(queuedDeliveries.map((d) => d.content).join('\n\n'));
+      }
+      if (activeRunStatusNote) {
+        contentParts.push(activeRunStatusNote);
+      }
+      contentParts.push(messageText);
+      const effectiveContent = contentParts.join('\n\n');
 
       const baseCtx = input.context ?? BACKGROUND_CONTEXT;
-      const turnCtx = input.signal ? withAbortSignal(input.signal, baseCtx) : baseCtx;
+      const submitCtx = withAbortSignal(turnAbortController.signal, baseCtx);
 
       const submission = await session.conversation.submit(
         {
@@ -2885,10 +3027,31 @@ export class ThreadOrchestratorManager {
             },
           },
         },
-        turnCtx,
+        submitCtx,
       );
 
-      const settled = await submission.wait(turnCtx);
+      const settled = await submission.wait(baseCtx);
+      if (
+        session.interruptedByStop ||
+        turnAbortController.signal.aborted ||
+        (settled.status === 'unanswered' && settled.reason === 'aborted')
+      ) {
+        const latestWorkflow = await session.harness.snapshot(
+          ThreadWorkflowDoc,
+          session.conversation.id,
+          BACKGROUND_CONTEXT,
+        );
+        return {
+          status: 'interrupted',
+          replyText: '',
+          conversationId: String(session.conversation.id),
+          durableDir: session.durableDir,
+          wokeFromHibernation,
+          conclusionFirst: inspectConclusionFirstReply(''),
+          interviewQuestionCount: 0,
+          workflowState: latestWorkflow,
+        };
+      }
       if (settled.status !== 'done' || settled.type !== 'input') {
         throw new Error(
           `Orchestrator turn settled without answer (settled=${JSON.stringify(settled)})`,
@@ -2961,6 +3124,8 @@ export class ThreadOrchestratorManager {
         workflowState: latestWorkflow,
       };
     } finally {
+      input.signal?.removeEventListener('abort', onExternalSignalAbort);
+      session.activeTurnAbortControllers.delete(turnAbortController);
       session.activeForegroundTurns = Math.max(0, session.activeForegroundTurns - 1);
       session.currentOnToolStep = undefined;
       session.currentOnTextSnapshot = undefined;

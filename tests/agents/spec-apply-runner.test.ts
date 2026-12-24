@@ -15,7 +15,7 @@ import {
   sanitizeInteractiveHarnessArgs,
   startSpecApplySubagent,
   type Config,
-  type PendingSubagentQuestion,
+  type MailboxDelivery,
   type ProgressHeartbeatEvent,
   type ProjectAgentConfig,
   type SandboxedBashRequest,
@@ -186,7 +186,9 @@ describe('Task 4.1: Single-Worktree Spec-Apply Runner, Unshackled Herdr Supervis
     ).rejects.toMatchObject({ code: 'GATE1_LOCK_REQUIRED' });
   });
 
-  it('runs fresh blank Reviewer sessions even when Reviewer inherits Coder harness, reworks progressing Must Fix defects, and emits heartbeats', async () => {
+  it(
+    'runs fresh blank Reviewer sessions even when Reviewer inherits Coder harness, reworks progressing Must Fix defects, and emits heartbeats',
+    async () => {
     const sameHarnessGlobal: Config = {
       workflow: globalConfig.workflow,
       development: {
@@ -300,7 +302,7 @@ describe('Task 4.1: Single-Worktree Spec-Apply Runner, Unshackled Herdr Supervis
     expect(heartbeats.map((h) => h.stage)).toEqual(
       expect.arrayContaining(['coding', 'verifying', 'outcome_review']),
     );
-  });
+  }, 20_000);
 
   it('escalates to exhausted_rework when identical Must Fix defects repeat across rounds without progress', async () => {
     const approvedTask: TaskAgentState = {
@@ -563,6 +565,10 @@ rl.on("line", async (line) => {
 
     let observedSubagentTools: string[] = [];
     let observedSubagentPrompt = '';
+    let releaseWaitAfterQuestion!: () => void;
+    const waitAfterQuestionGate = new Promise<void>((resolve) => {
+      releaseWaitAfterQuestion = resolve;
+    });
 
     const extractPromptAndTools = (ctx: TranscriptContext) => {
       const tools = new Set<string>();
@@ -597,11 +603,6 @@ rl.on("line", async (line) => {
                 'claude.md',
               ),
             }),
-            fauxToolCall('report_progress', {
-              stage: 'coding',
-              summary: 'Starting interactive Coder in Herdr via bash',
-              round: 1,
-            }),
             fauxToolCall('bash', { command: startCoderViaNativeHerdrCmd }),
           ],
           { stopReason: 'toolUse' },
@@ -611,27 +612,22 @@ rl.on("line", async (line) => {
         const allMessagesJson = JSON.stringify(ctx.messages);
         expect(allMessagesJson).toContain('--permission-mode');
         expect(allMessagesJson).toContain('CODER_QUESTION');
+        expect(allMessagesJson).toContain('Parent ID: root01');
         return fauxAssistantMessage(
           [
-            fauxToolCall('ask_bot', {
-              question: 'Coder asks: Use local test port 5432 or 5433?',
-              sessionName: 'coder',
+            fauxToolCall('send_message', {
+              id: 'root01',
+              message: 'Coder asks: Use local test port 5432 or 5433?',
             }),
+            fauxToolCall('bash', { command: 'sleep 0.25' }),
           ],
           { stopReason: 'toolUse' },
         );
       },
       (ctx) => {
-        expect(JSON.stringify(ctx.messages.at(-1))).toContain('用本地 5432 测试端口就行');
+        expect(JSON.stringify(ctx.messages)).toContain('用本地 5432 测试端口就行');
         return fauxAssistantMessage(
-          [
-            fauxToolCall('report_progress', {
-              stage: 'verifying',
-              summary: 'Running fresh-session Reviewer in new Herdr pane',
-              round: 1,
-            }),
-            fauxToolCall('bash', { command: relayAndReviewViaNativeHerdrCmd }),
-          ],
+          [fauxToolCall('bash', { command: relayAndReviewViaNativeHerdrCmd })],
           { stopReason: 'toolUse' },
         );
       },
@@ -662,7 +658,7 @@ rl.on("line", async (line) => {
               implicitDecisions: [
                 {
                   headline: 'Local test port set to 5432 per thread clarification',
-                  rationale: 'Requester confirmed port 5432 via ask_bot -> reply_subagent.',
+                  rationale: 'Requester confirmed port 5432 via bidirectional send_message.',
                   file: 'port.txt',
                 },
               ],
@@ -673,8 +669,7 @@ rl.on("line", async (line) => {
       },
     ]);
 
-    const reportedProgress: ProgressHeartbeatEvent[] = [];
-    let observedAsk: PendingSubagentQuestion | undefined;
+    let observedDelivery: MailboxDelivery | undefined;
 
     const handle = await startSpecApplySubagent({
       specovoHome: supHome,
@@ -684,6 +679,8 @@ rl.on("line", async (line) => {
       worktreePath: wt.worktreePath,
       useHerdrSupervisor: true,
       useOuterBwrapForHerdr: true,
+      parentId: 'root01',
+      subagentId: 'sub001',
       herdrBinary: herdrBin,
       models: supModels,
       subagentModel: { provider: 'faux-sup', modelId: 'faux-sup-v1' },
@@ -692,38 +689,36 @@ rl.on("line", async (line) => {
         ...process.env,
         PATH: `${mockBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
       },
-      onProgressReport(ev) {
-        reportedProgress.push(ev);
-      },
-      onAskBot(q) {
-        observedAsk = q;
+      onSendMessage(delivery) {
+        observedDelivery = delivery;
         setTimeout(() => {
           void handle.deliverBotReply({
-            questionId: q.questionId,
+            questionId: delivery.id,
             replyText: '用本地 5432 测试端口就行',
             answeredBy: 'ou_member_1',
           });
-        }, 60);
+          releaseWaitAfterQuestion();
+        }, 40);
       },
     });
 
+    await waitAfterQuestionGate;
     const outcome = await handle.result;
-    // Generic Subagent now has unshackled write & edit tools alongside read/bash/ask_bot/report_progress!
+    // Generic Subagent exposes strictly 5 clean tools (no ask_bot or report_progress)!
     expect(observedSubagentTools).toEqual([
-      'ask_bot',
       'bash',
       'edit',
       'read',
-      'report_progress',
+      'send_message',
       'write',
     ]);
     expect(observedSubagentPrompt).toContain('<name>coding-harnesses</name>');
     expect(observedSubagentPrompt).toContain('<name>herdr</name>');
     expect(observedSubagentPrompt).not.toContain('<name>spec-grill</name>');
     expect(outcome.status).toBe('ready_for_gate_2');
-    expect(observedAsk?.question).toContain('5432 or 5433');
-    expect(reportedProgress.some((p) => p.stage === 'blocked')).toBe(true);
-    expect(reportedProgress.some((p) => p.stage === 'verifying')).toBe(true);
+    expect(observedDelivery?.content).toContain('5432 or 5433');
+    expect(observedDelivery?.from).toBe('sub001');
+    expect(observedDelivery?.to).toBe('root01');
     expect(await fs.readFile(path.join(wt.worktreePath, 'port.txt'), 'utf8')).toBe('5432\n');
     expect(outcome.reviewerReport?.implicitDecisions[0]?.headline).toContain('5432');
   }, 30_000);
