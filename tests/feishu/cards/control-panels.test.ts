@@ -419,24 +419,50 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       form_action_type: "submit",
     });
 
-    // Utility toolbar sits OUTSIDE `form` and every button uses bordered `type: "default"`
-    expect(initialCard.body.elements[0]?.tag).toBe("form");
-    expect(initialCard.body.elements[1]).toMatchObject({
+    // Headerless pure-white Linear structure: `card.header` omitted, top bar sits OUTSIDE `form`,
+    // thin `hr` separates top bar from `form`, and every utility button uses bordered `type: "default"`, `size: "tiny"`
+    expect(initialCard.header).toBeUndefined();
+    expect(initialCard.config?.summary?.content).toBe("SpecOvO Global Config");
+    expect(initialCard.body.elements[0]).toMatchObject({
       tag: "column_set",
-      element_id: "cfg_tools",
+      element_id: "cfg_topbar",
+    });
+    expect(initialCard.body.elements[1]).toMatchObject({
+      tag: "hr",
+      element_id: "cfg_hr_top",
+    });
+    expect(initialCard.body.elements[2]?.tag).toBe("form");
+    expect(findElementById(initialCard.body.elements, "cfg_scope_tag")).toMatchObject({
+      tag: "text_tag",
+      text: { tag: "plain_text", content: "Global Defaults" },
     });
     expect(findElementById(initialCard.body.elements, "btn_cfg_ref")).toMatchObject({
       tag: "button",
       type: "default",
+      size: "tiny",
+      icon: { tag: "standard_icon", token: "refresh_outlined" },
     });
     expect(findElementById(initialCard.body.elements, "btn_cfg_adv")).toMatchObject({
       tag: "button",
       type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "+ Advanced" },
     });
     expect(findElementById(initialCard.body.elements, "btn_cfg_rst")).toMatchObject({
       tag: "button",
       type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "Reset" },
     });
+    // Coder & Reviewer have 2-row breathing room (`row_c1` + `row_c2`, `row_r1` + `row_r2`),
+    // zero redundant `[global]` role pills, and zero bottom `cfg_note` clutter when providers are authenticated
+    expect(findElementById(initialCard.body.elements, "row_c1")).toBeDefined();
+    expect(findElementById(initialCard.body.elements, "row_c2")).toBeDefined();
+    expect(findElementById(initialCard.body.elements, "row_r1")).toBeDefined();
+    expect(findElementById(initialCard.body.elements, "row_r2")).toBeDefined();
+    expect(findElementById(initialCard.body.elements, "cfg_note")).toBeUndefined();
+    expect(JSON.stringify(initialCard)).not.toContain('"type":"text"');
+    expect(JSON.stringify(initialCard)).not.toContain('"content":"global"');
 
     // 2. Adding a new provider to auth.json and clicking `[ Refresh ]` immediately surfaces it!
     fs.writeFileSync(
@@ -477,6 +503,12 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
     });
     expect(findElementById(advRes.card!.data.body.elements, "o_adv")?.tag).toBe("input");
+    expect(findElementById(advRes.card!.data.body.elements, "btn_cfg_adv")).toMatchObject({
+      tag: "button",
+      type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "− Advanced" },
+    });
 
     // 4. Global Admin edits ONLY Orchestrator (Anthropic) + Coder (codex/gpt-5-codex), leaving
     //    Subagent & Reviewer untouched at their rendered pre-edit defaults (`deepseek/deepseek-chat` / `claude`),
@@ -627,6 +659,9 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       args: ["--thinking", "high"],
     });
     expect(projOverrides?.development?.reviewer).toBeUndefined();
+    // Only the actually overridden Coder role gets the `override` tag (no redundant `global` pills!)
+    expect(JSON.stringify(saveProjAll.card?.data)).toContain('"content":"override"');
+    expect(JSON.stringify(saveProjAll.card?.data)).not.toContain('"content":"global"');
 
     // 9. `[ Reset to Global ]` clears all project overrides cleanly
     const resetProjAll = await controller.handleCardAction({
@@ -641,8 +676,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(resetProjAll.toast?.type).toBe("success");
     expect(store.readProjectOverrideConfig("demo-app")?.development).toBeUndefined();
-    expect(JSON.stringify(resetProjAll.card?.data)).toContain('"tag":"text_tag"');
-    expect(JSON.stringify(resetProjAll.card?.data)).toContain('"content":"global"');
+    expect(JSON.stringify(resetProjAll.card?.data)).not.toContain('"content":"override"');
+    expect(JSON.stringify(resetProjAll.card?.data)).not.toContain('"content":"global"');
 
     // 9b. Advanced Config Card exposes idleTimeoutMinutes (default 30) and herdrIdleTimeoutMinutes (default 15),
     //     accepts 0 to disable idle eviction (and re-saves cleanly with 0 on disk), validates invalid values,
@@ -851,6 +886,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       "utf8",
     );
     const denseGlobal = controller.buildGlobalConfigCard({ showAdvanced: true });
+    expect(denseGlobal.header).toBeUndefined();
     expect(countCardKitTagNodes(denseGlobal)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
     const denseSelect = findElementById(
       denseGlobal.body.elements,
@@ -861,6 +897,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(denseSelect?.options.some((o) => o.value.startsWith("openrouter/"))).toBe(true);
 
     const denseProject = controller.buildProjectConfigCard("demo-app", { showAdvanced: true });
+    expect(denseProject.header).toBeUndefined();
+    expect(findElementById(denseProject.body.elements, "cfg_scope_tag")).toMatchObject({
+      tag: "text_tag",
+      text: { tag: "plain_text", content: "Project Overrides" },
+    });
     expect(countCardKitTagNodes(denseProject)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
 
     // 11. Custom provider/model override via `+ Advanced` saves cleanly and keeps the value selected (tagged not in auth.json)
@@ -1015,20 +1056,80 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       dashboardMessageId: pinned.messageId,
     });
 
-    // 2. Active page 1 has 5 Linear-grade `interactive_container` rows + Full Screen board button + pagination + Review Doc open_url + override badge + NO legacy DM "Send Approval Card" button!
+    // 2. Active page 1 is headerless pure-white Linear: Row 1 top bar with bold project name & bordered icon buttons
+    //    (Board ↗, Config, Refresh — NEVER type:"text"), Row 2 segmented tabs (`Active · 6`, `Review · 2`, `History · 1`),
+    //    Row 3 thin `hr`, 5 Linear-grade `interactive_container` rows, pagination, Review Doc open_url, override badge,
+    //    NO legacy DM "Send Approval Card" button, and NO duplicate bottom footer!
     const page1Card = mock.createdCards.get(pinned.cardId)!;
+    expect(page1Card.header).toBeUndefined();
+    expect(page1Card.config?.summary?.content).toContain("Project Dashboard · demo-app");
+    expect(page1Card.body.elements[0]).toMatchObject({
+      tag: "column_set",
+      element_id: "dsh_topbar",
+    });
+    expect(page1Card.body.elements[1]).toMatchObject({
+      tag: "column_set",
+      element_id: "dsh_tabs",
+    });
+    expect(page1Card.body.elements[2]).toMatchObject({
+      tag: "hr",
+      element_id: "dsh_hr",
+    });
+    expect(findElementById(page1Card.body.elements, "btn_fullscr")).toMatchObject({
+      tag: "button",
+      type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "Board ↗" },
+      icon: { tag: "standard_icon", token: "share_outlined" },
+    });
+    expect(findElementById(page1Card.body.elements, "btn_proj_cfg")).toMatchObject({
+      tag: "button",
+      type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "Config" },
+      icon: { tag: "standard_icon", token: "setting_outlined" },
+    });
+    expect(findElementById(page1Card.body.elements, "btn_dsh_ref")).toMatchObject({
+      tag: "button",
+      type: "default",
+      size: "tiny",
+      text: { tag: "plain_text", content: "Refresh" },
+      icon: { tag: "standard_icon", token: "refresh_outlined" },
+    });
     const page1Json = JSON.stringify(page1Card);
-    expect(page1Json).toContain("Active (6)");
-    expect(page1Json).toContain("Awaiting Approval (2)");
-    expect(page1Json).toContain("History (1)");
+    expect(page1Json).not.toContain('"type":"text"');
+    expect(page1Json).not.toContain('"type":"danger_text"');
+    expect(page1Json).not.toContain("dsh_note");
+    expect(page1Json).toContain("Active · 6");
+    expect(page1Json).toContain("Review · 2");
+    expect(page1Json).toContain("History · 1");
     expect(page1Json).toContain("Page **1** / 2");
     expect(page1Json).toContain("https://feishu.cn/docx/doxcn_oauth");
     expect(page1Json).toContain("Coder=pi/openai-codex/gpt-5");
-    expect(page1Json).toContain("Full Screen ↗");
+    expect(page1Json).toContain("Board ↗");
     expect(page1Json).not.toContain("Send Approval Card");
     expect(
       page1Card.body.elements.filter((el) => el.tag === "interactive_container"),
     ).toHaveLength(5);
+    expect(countCardKitTagNodes(page1Card)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+
+    // 2b. Empty dashboard renders ONE quiet notation line (zero empty outer box, zero duplicate footer)
+    const emptyDashCard = buildProjectDashboardCard({
+      project: store.readProjectConfig("demo-app"),
+      tasks: [],
+      tab: "active",
+      page: 1,
+      webOrigin: "https://feishu.cn",
+      botName: "SpecOvO",
+    });
+    expect(emptyDashCard.header).toBeUndefined();
+    expect(emptyDashCard.body.elements.some((el) => el.tag === "interactive_container")).toBe(false);
+    expect(findElementById(emptyDashCard.body.elements, "dsh_empty")).toMatchObject({
+      tag: "markdown",
+      text_size: "notation",
+    });
+    expect(JSON.stringify(emptyDashCard)).not.toContain("dsh_note");
+    expect(JSON.stringify(emptyDashCard)).not.toContain("dsh_empty_box");
 
     // 3. Regular Member switches to page 2 cleanly (including stringified Feishu callback values like `"2"`)
     const page2Res = await dashboard.handleCardAction({

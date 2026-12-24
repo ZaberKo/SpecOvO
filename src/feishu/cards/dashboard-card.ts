@@ -28,6 +28,7 @@ import {
 import {
   assertValidCardV2Schema,
   buildLinearContainer,
+  buildStandardIcon,
   buildTextTag,
   escapeCardMarkdownText,
   sanitizeCardUrl,
@@ -197,15 +198,16 @@ export interface BuildProjectDashboardCardParams {
 }
 
 /**
- * Builds a Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`) **Project Workflows Dashboard Card**:
- * - Filter tabs (`Active`, `Awaiting Approval`, `History`) with live counts
- * - Header/toolbar `[ Full Screen ↗ ]` button opening the live-synced Project Board Cloud Doc
- *   directly in Feishu alongside `[ Project Config ]` (opening in sub-thread) and `[ Refresh ]`
- * - Each workflow rendered inside its own rounded bordered `interactive_container` (`8px` radius)
- *   with left title/slug, right-aligned low-saturation `text_tag` stage & risk pills, compact
- *   `notation` branch/base/requester/override metadata, Review Doc link, 2-step `[ Abandon ]`,
- *   and `Maintainer`-only 2-step single-repo `[ Revert ]`
- * - Obsolete DM `[ Send Approval Card ]` button removed (Approval Cards now live directly in-thread)
+ * Builds a headerless pure-white Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`)
+ * **Project Workflows Dashboard Card**:
+ * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
+ * - Row 1 top bar (`column_set`): bold project name on the left, right-aligned bordered `tiny`
+ *   icon buttons (`[ Board ↗ ]`, `[ Config ]`, `[ Refresh ]`) on the right
+ * - Row 2 segmented filter bar (`Active · N`, `Review · N`, `History · N`) + Row 3 thin `hr`
+ * - Quiet 1-line `notation` empty state (zero redundant outer box or duplicate footer)
+ * - Populated workflow rows rendered in rounded bordered `interactive_container` (`8px` radius,
+ *   `padding: "8px 12px 8px 12px"`) with Row A title/slug + right-aligned `text_tag` pills,
+ *   Row B `notation` metadata, and compact bordered `tiny` inline buttons
  * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, `<= 200` tagged nodes).
  */
 export function buildProjectDashboardCard(
@@ -260,7 +262,8 @@ export function buildProjectDashboardCard(
           element_id: "btn_fullscr",
           type: "default",
           size: "tiny",
-          text: { tag: "plain_text", content: "Full Screen ↗" },
+          icon: buildStandardIcon("share_outlined"),
+          text: { tag: "plain_text", content: "Board ↗" },
           behaviors: [{ type: "open_url", default_url: resolvedBoardDocUrl }],
         },
       ],
@@ -278,7 +281,8 @@ export function buildProjectDashboardCard(
           element_id: "btn_proj_cfg",
           type: "default",
           size: "tiny",
-          text: { tag: "plain_text", content: "Project Config" },
+          icon: buildStandardIcon("setting_outlined"),
+          text: { tag: "plain_text", content: "Config" },
           behaviors: [
             {
               type: "callback",
@@ -299,8 +303,9 @@ export function buildProjectDashboardCard(
         {
           tag: "button",
           element_id: "btn_dsh_ref",
-          type: "text",
+          type: "default",
           size: "tiny",
+          icon: buildStandardIcon("refresh_outlined"),
           text: { tag: "plain_text", content: "Refresh" },
           behaviors: [
             {
@@ -317,7 +322,45 @@ export function buildProjectDashboardCard(
   );
 
   const elements: CardKitV2Element[] = [
-    // Filter pills
+    // Row 1 — Headerless Linear Top Bar
+    {
+      tag: "column_set",
+      element_id: "dsh_topbar",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          vertical_align: "center",
+          elements: [
+            {
+              tag: "markdown",
+              element_id: "dsh_title",
+              content: `**${escapeCardMarkdownText(projectLabel)}**`,
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          horizontal_align: "right",
+          elements: [
+            {
+              tag: "column_set",
+              element_id: "dsh_tools",
+              flex_mode: "none",
+              horizontal_spacing: "small",
+              horizontal_align: "right",
+              columns: toolbarColumns,
+            },
+          ],
+        },
+      ],
+    },
+    // Row 2 — Segmented Filter Bar
     {
       tag: "column_set",
       element_id: "dsh_tabs",
@@ -333,7 +376,7 @@ export function buildProjectDashboardCard(
               element_id: "tab_active",
               type: tab === "active" ? "primary" : "default",
               size: "tiny",
-              text: { tag: "plain_text", content: `Active (${activeTasks.length})` },
+              text: { tag: "plain_text", content: `Active · ${activeTasks.length}` },
               behaviors: [
                 {
                   type: "callback",
@@ -359,7 +402,7 @@ export function buildProjectDashboardCard(
               size: "tiny",
               text: {
                 tag: "plain_text",
-                content: `Awaiting Approval (${approvalTasks.length})`,
+                content: `Review · ${approvalTasks.length}`,
               },
               behaviors: [
                 {
@@ -384,7 +427,7 @@ export function buildProjectDashboardCard(
               element_id: "tab_hist",
               type: tab === "history" ? "primary" : "default",
               size: "tiny",
-              text: { tag: "plain_text", content: `History (${historyTasks.length})` },
+              text: { tag: "plain_text", content: `History · ${historyTasks.length}` },
               behaviors: [
                 {
                   type: "callback",
@@ -401,36 +444,26 @@ export function buildProjectDashboardCard(
         },
       ],
     },
-    // Secondary toolbar: Full Screen Board Doc + Project Config + Refresh
+    // Row 3 — Thin Divider
     {
-      tag: "column_set",
-      element_id: "dsh_tools",
-      flex_mode: "none",
-      horizontal_spacing: "small",
-      columns: toolbarColumns,
+      tag: "hr",
+      element_id: "dsh_hr",
     },
   ];
 
   if (pageItems.length === 0) {
     const emptyCopy =
       tab === "approval"
-        ? "All clear — no workflows are currently awaiting approval."
+        ? "No workflows awaiting review."
         : tab === "history"
-          ? "No merged, abandoned, or reverted workflows yet."
-          : `No active workflows right now. Mention \`${escapeCardMarkdownText(botMention)}\` in this group to propose a feature or report a bug.`;
-    elements.push(
-      buildLinearContainer({
-        elementId: "dsh_empty_box",
-        elements: [
-          {
-            tag: "markdown",
-            element_id: "dsh_empty",
-            text_size: "notation",
-            content: emptyCopy,
-          },
-        ],
-      }),
-    );
+          ? "No completed workflows yet."
+          : `No active workflows — mention \`${escapeCardMarkdownText(botMention)}\` in this group to build a feature or fix a bug.`;
+    elements.push({
+      tag: "markdown",
+      element_id: "dsh_empty",
+      text_size: "notation",
+      content: emptyCopy,
+    });
   } else {
     for (let idx = 0; idx < pageItems.length; idx += 1) {
       const task = pageItems[idx]!;
@@ -458,14 +491,49 @@ export function buildProjectDashboardCard(
           : "";
 
       const headline = distinctTitle
-        ? `**${distinctTitle}**  \`${slugText}\``
+        ? `**${distinctTitle}** \`${slugText}\``
         : `**\`${slugText}\`**`;
       const metaLine = `${resolveBranchSummary(task)} · ${requester} · ${updated}${overrideSuffix}`;
 
-      const tagElements: CardKitV2NonFormElement[] = [
-        buildTextTag(`${stageMeta.label}${roundSuffix}`, stageMeta.color),
-        ...(riskMeta ? [buildTextTag(riskMeta.label, riskMeta.color)] : []),
+      const headerColumns: Array<{
+        tag: "column";
+        width: "weighted" | "auto";
+        weight?: number;
+        vertical_align: "center";
+        horizontal_align?: "right";
+        elements: CardKitV2NonFormElement[];
+      }> = [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 3,
+          vertical_align: "center",
+          elements: [
+            {
+              tag: "markdown",
+              element_id: `itm_${idx}_md`,
+              content: headline,
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          horizontal_align: "right",
+          elements: [buildTextTag(`${stageMeta.label}${roundSuffix}`, stageMeta.color)],
+        },
       ];
+
+      if (riskMeta) {
+        headerColumns.push({
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          horizontal_align: "right",
+          elements: [buildTextTag(riskMeta.label, riskMeta.color)],
+        });
+      }
 
       const rowElements: CardKitV2NonFormElement[] = [
         {
@@ -473,28 +541,7 @@ export function buildProjectDashboardCard(
           element_id: `itm_${idx}_hdr`,
           flex_mode: "none",
           horizontal_spacing: "small",
-          columns: [
-            {
-              tag: "column",
-              width: "weighted",
-              weight: 3,
-              vertical_align: "center",
-              elements: [
-                {
-                  tag: "markdown",
-                  element_id: `itm_${idx}_md`,
-                  content: headline,
-                },
-              ],
-            },
-            {
-              tag: "column",
-              width: "auto",
-              vertical_align: "center",
-              horizontal_align: "right",
-              elements: tagElements,
-            },
-          ],
+          columns: headerColumns,
         },
         {
           tag: "markdown",
@@ -611,7 +658,7 @@ export function buildProjectDashboardCard(
           rowButtons.push({
             tag: "button",
             element_id: `itm_${idx}_abnd`,
-            type: "danger_text",
+            type: "default",
             size: "tiny",
             text: { tag: "plain_text", content: "Abandon" },
             behaviors: [
@@ -630,7 +677,7 @@ export function buildProjectDashboardCard(
           rowButtons.push({
             tag: "button",
             element_id: `itm_${idx}_rev`,
-            type: "danger_text",
+            type: "default",
             size: "tiny",
             text: { tag: "plain_text", content: "Revert" },
             behaviors: [
@@ -664,6 +711,7 @@ export function buildProjectDashboardCard(
       elements.push(
         buildLinearContainer({
           elementId: `itm_${idx}_box`,
+          padding: "8px 12px 8px 12px",
           borderColor:
             isConfirmingAbandon || isConfirmingRevert
               ? "red"
@@ -752,42 +800,14 @@ export function buildProjectDashboardCard(
     });
   }
 
-  elements.push({
-    tag: "markdown",
-    element_id: "dsh_note",
-    text_size: "notation",
-    content: `Approvals post directly in each workflow thread · Open **Project Board** tab above for full-screen view · Mention ${escapeCardMarkdownText(botMention)} anytime`,
-  });
-
-  const subtitle = `${activeTasks.length} active · ${approvalTasks.length} awaiting approval · ${historyTasks.length} history`;
-
   const card: CardKitV2Card = {
     schema: "2.0",
     config: {
       width_mode: "fill",
       update_multi: true,
       summary: {
-        content: `Project Dashboard · ${projectLabel} (${activeTasks.length} active, ${approvalTasks.length} awaiting approval)`,
+        content: `Project Dashboard · ${projectLabel} (${activeTasks.length} active, ${approvalTasks.length} review)`,
       },
-    },
-    header: {
-      title: {
-        tag: "plain_text",
-        content: `Project Board · ${projectLabel}`,
-      },
-      subtitle: {
-        tag: "plain_text",
-        content: subtitle,
-      },
-      template: approvalTasks.length > 0 ? "orange" : "blue",
-      ud_icon: {
-        token: "kanban_outlined",
-      },
-      text_tag_list: [
-        approvalTasks.length > 0
-          ? buildTextTag(`${approvalTasks.length} Pending`, "orange")
-          : buildTextTag("Active", "blue"),
-      ],
     },
     body: {
       vertical_spacing: "small",

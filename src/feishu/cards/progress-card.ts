@@ -1,7 +1,7 @@
 import type {
-  CardHeaderTemplate,
   CardKitV2Button,
   CardKitV2Card,
+  CardKitV2Column,
   CardKitV2Element,
   CardKitV2NonFormElement,
   CardKitV2TagColor,
@@ -13,6 +13,7 @@ import type {
 import {
   assertValidCardV2Schema,
   buildLinearContainer,
+  buildStandardIcon,
   buildStyledCollapsiblePanel,
   buildTextTag,
   escapeCardMarkdownText,
@@ -97,8 +98,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
   badge: string;
   pillLabel: string;
   pillColor: CardKitV2TagColor;
-  template: CardHeaderTemplate;
-  borderColor: string;
   defaultStatus: string;
 } {
   switch (stage) {
@@ -107,8 +106,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Initializing Baseline Spec",
         pillLabel: "Initializing",
         pillColor: "blue",
-        template: "blue",
-        borderColor: "grey",
         defaultStatus: "Preparing project specification workspace",
       };
     case "intake":
@@ -116,8 +113,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Spec Intake & Planning",
         pillLabel: "Spec Intake",
         pillColor: "blue",
-        template: "blue",
-        borderColor: "grey",
         defaultStatus: "Refining requirements inside the workflow worktree",
       };
     case "plan_review":
@@ -125,8 +120,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Plan Review",
         pillLabel: "Plan Review",
         pillColor: "yellow",
-        template: "orange",
-        borderColor: "orange",
         defaultStatus: "Approval Card posted in-thread — awaiting Project Maintainer sign-off",
       };
     case "coding":
@@ -134,8 +127,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Coding in Progress",
         pillLabel: "Coding",
         pillColor: "blue",
-        template: "blue",
-        borderColor: "grey",
         defaultStatus: "Running Coder inside sandboxed workflow worktree",
       };
     case "verifying":
@@ -143,8 +134,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Independent Verification",
         pillLabel: "Verifying",
         pillColor: "indigo",
-        template: "indigo",
-        borderColor: "grey",
         defaultStatus: "Running fresh-session Reviewer verification",
       };
     case "outcome_review":
@@ -152,8 +141,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Outcome Acceptance",
         pillLabel: "Acceptance",
         pillColor: "orange",
-        template: "orange",
-        borderColor: "orange",
         defaultStatus: "Acceptance Card posted in-thread — awaiting Project Maintainer sign-off",
       };
     case "merging":
@@ -161,8 +148,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Merging",
         pillLabel: "Merging",
         pillColor: "turquoise",
-        template: "turquoise",
-        borderColor: "grey",
         defaultStatus: "Merging specification and code changes into target branch",
       };
     case "merged":
@@ -170,8 +155,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Merged",
         pillLabel: "Merged",
         pillColor: "green",
-        template: "green",
-        borderColor: "grey",
         defaultStatus: "Specification synced and changes merged cleanly into target branch",
       };
     case "abandoned":
@@ -179,8 +162,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Abandoned & Closed",
         pillLabel: "Abandoned",
         pillColor: "neutral",
-        template: "grey",
-        borderColor: "grey",
         defaultStatus: "Workflow closed without modifying target branch",
       };
     case "reverted":
@@ -188,8 +169,6 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Reverted",
         pillLabel: "Reverted",
         pillColor: "neutral",
-        template: "grey",
-        borderColor: "grey",
         defaultStatus: "Merged commit reverted cleanly via Project Dashboard",
       };
     case "blocked":
@@ -197,27 +176,29 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Blocked — Action Required",
         pillLabel: "Blocked",
         pillColor: "red",
-        template: "red",
-        borderColor: "red",
         defaultStatus: "Execution halted; Maintainer can tap Retry or reply in-thread with guidance",
       };
   }
 }
 
 /**
- * Build the Linear-grade single persistent CardKit JSON 2.0 (`"schema": "2.0"`) progress card:
- * - Rounded bordered `interactive_container` status block with low-saturation `text_tag` badge
- * - Subtle `notation` ~30s elapsed heartbeat, rework round counter, and Cloud Doc links
- * - Clean collapsible `tasks.md` checklist (`expanded: false`)
- * - Requester/`Maintainer` `[ Abandon & Close ]`, `Maintainer` `[ Retry ]`, and clean `Merged`
- *   archive state (zero buttons, zero Revert button, zero DM-reminder clutter).
+ * Build the headerless pure-white Linear-grade single persistent CardKit JSON 2.0 (`"schema": "2.0"`)
+ * progress card:
+ * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
+ * - Top bar (`column_set`): bold title/slug on the left, right-aligned `text_tag` stage pill +
+ *   `notation` elapsed timer (`1m 24s`)
+ * - Clean status line (or red-bordered error container when `blocked`), collapsible `Tasks (done / total)`
+ *   panel (`expanded: false`) when `checklist` exists, and compact bordered `tiny` action buttons
+ *   (`[ Review Doc ↗ ]`, `[ Retry ]`, `[ Abandon ]`); clean `Merged` archive exposes zero buttons.
  */
 export function buildThreadProgressCard(state: ThreadProgressCardState): CardKitV2Card {
   const meta = stagePresentation(state.stage);
+  const safeSlug = escapeCardMarkdownText(state.taskSlug);
   const safeTitle =
     state.title?.trim() && state.title.trim() !== state.taskSlug
       ? escapeCardMarkdownText(state.title.trim())
       : "";
+  const topBarTitle = safeTitle ? `**${safeTitle}** \`${safeSlug}\`` : `**${safeSlug}**`;
 
   const statusText =
     state.stage === "blocked" && state.errorSummary?.trim()
@@ -226,18 +207,42 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
         ? escapeCardMarkdownText(state.currentAction.trim())
         : meta.defaultStatus;
 
-  const metaParts: string[] = [];
-  if (
+  const showElapsed =
     state.elapsedSeconds !== undefined &&
-    (state.stage === "coding" || state.stage === "verifying" || state.stage === "merging")
-  ) {
-    metaParts.push(`Elapsed: ${formatElapsedDuration(state.elapsedSeconds)}`);
+    (state.stage === "coding" || state.stage === "verifying" || state.stage === "merging");
+
+  const topBarColumns: CardKitV2Column[] = [
+    {
+      tag: "column",
+      width: "weighted",
+      weight: 1,
+      vertical_align: "center",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: "prog_title",
+          content: topBarTitle,
+        },
+      ],
+    },
+    {
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      horizontal_align: "right",
+      elements: [buildTextTag(meta.pillLabel, meta.pillColor, "prog_stage_tag")],
+    },
+  ];
+
+  const metaParts: string[] = [];
+  if (showElapsed && state.elapsedSeconds !== undefined) {
+    metaParts.push(formatElapsedDuration(state.elapsedSeconds));
   }
   if (state.reworkRound && state.reworkRound.current > 0) {
     metaParts.push(
       state.reworkRound.max !== undefined
         ? `Reviewer auto-rework ${state.reworkRound.current}/${state.reworkRound.max}`
-        : `Verification round ${state.reworkRound.current}`,
+        : `Round ${state.reworkRound.current}`,
     );
   }
 
@@ -256,9 +261,6 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       docLinks.push(`[Final Review Doc](${reviewUrl})`);
     }
   } else {
-    if (reviewUrl) {
-      docLinks.push(`[Review Cloud Doc](${reviewUrl})`);
-    }
     if (specUrl && specUrl !== reviewUrl) {
       docLinks.push(`[Spec Folder](${specUrl})`);
     }
@@ -270,38 +272,65 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     metaParts.push("Tap **Retry** (Maintainer) or reply in-thread with guidance");
   }
 
-  const containerElements: CardKitV2NonFormElement[] = [
+  const elements: CardKitV2Element[] = [
     {
-      tag: "markdown",
-      element_id: "progress_summary",
-      content: safeTitle ? `**${safeTitle}**\n${statusText}` : statusText,
+      tag: "column_set",
+      element_id: "prog_topbar",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: topBarColumns,
+    },
+    {
+      tag: "hr",
+      element_id: "prog_hr",
     },
   ];
-  if (metaParts.length > 0) {
-    containerElements.push({
-      tag: "markdown",
-      element_id: "progress_meta",
-      text_size: "notation",
-      content: metaParts.join(" · "),
-    });
-  }
 
-  const elements: CardKitV2Element[] = [
-    buildLinearContainer({
-      elementId: "prog_status_box",
-      borderColor: meta.borderColor,
-      elements: containerElements,
-    }),
-  ];
+  if (state.stage === "blocked") {
+    const errorElements: CardKitV2NonFormElement[] = [
+      {
+        tag: "markdown",
+        element_id: "progress_summary",
+        content: statusText,
+      },
+    ];
+    if (metaParts.length > 0) {
+      errorElements.push({
+        tag: "markdown",
+        element_id: "progress_meta",
+        text_size: "notation",
+        content: metaParts.join(" · "),
+      });
+    }
+    elements.push(
+      buildLinearContainer({
+        elementId: "prog_error_box",
+        borderColor: "red",
+        padding: "8px 12px 8px 12px",
+        elements: errorElements,
+      }),
+    );
+  } else {
+    elements.push({
+      tag: "markdown",
+      element_id: "progress_summary",
+      content: statusText,
+    });
+    if (metaParts.length > 0) {
+      elements.push({
+        tag: "markdown",
+        element_id: "progress_meta",
+        text_size: "notation",
+        content: metaParts.join(" · "),
+      });
+    }
+  }
 
   // Collapsed `tasks.md` checklist in `collapsible_panel` (NEVER containing a `form`).
   const checklist = state.checklist ?? [];
   if (checklist.length > 0) {
     const doneCount = checklist.filter((item) => item.completed).length;
-    const panelTitle =
-      state.stage === "merged"
-        ? `Archived Execution Summary (${doneCount}/${checklist.length} tasks completed)`
-        : `Tasks Checklist (${doneCount}/${checklist.length} completed)`;
+    const panelTitle = `Tasks (${doneCount} / ${checklist.length})`;
     const checklistLines = checklist
       .map((item) => {
         const mark = item.completed ? "[x]" : "[ ]";
@@ -327,8 +356,8 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     );
   }
 
-  // Stage-specific action buttons (clean `Merged` archive exposes ZERO buttons and ZERO Revert button).
-  const buttons = buildStageButtons(state);
+  // Stage-specific bordered `tiny` action buttons (clean `Merged` archive exposes ZERO buttons and ZERO Revert button).
+  const buttons = buildStageButtons(state, reviewUrl);
   if (buttons.length > 0) {
     elements.push({
       tag: "column_set",
@@ -353,21 +382,6 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
         content: `${meta.badge}: ${state.taskSlug}`,
       },
     },
-    header: {
-      title: {
-        tag: "plain_text",
-        content: state.title?.trim() || state.taskSlug,
-      },
-      subtitle: {
-        tag: "plain_text",
-        content: `${state.projectId} · ${state.taskSlug}`,
-      },
-      template: meta.template,
-      ud_icon: {
-        token: state.stage === "merged" ? "check-circle_outlined" : "time_outlined",
-      },
-      text_tag_list: [buildTextTag(meta.pillLabel, meta.pillColor)],
-    },
     body: {
       vertical_spacing: "small",
       elements,
@@ -378,7 +392,10 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
   return card;
 }
 
-function buildStageButtons(state: ThreadProgressCardState): CardKitV2Button[] {
+function buildStageButtons(
+  state: ThreadProgressCardState,
+  reviewUrl?: string,
+): CardKitV2Button[] {
   // Terminal / archived states expose ZERO chat action buttons (and strictly NO `[ Revert ]` button).
   if (
     state.stage === "merged" ||
@@ -395,6 +412,18 @@ function buildStageButtons(state: ThreadProgressCardState): CardKitV2Button[] {
   };
 
   const buttons: CardKitV2Button[] = [];
+
+  if (reviewUrl) {
+    buttons.push({
+      tag: "button",
+      element_id: "btn_prog_doc",
+      type: "default",
+      size: "tiny",
+      icon: buildStandardIcon("share_outlined"),
+      text: { tag: "plain_text", content: "Review Doc ↗" },
+      behaviors: [{ type: "open_url", default_url: reviewUrl }],
+    });
+  }
 
   if (state.stage === "blocked") {
     buttons.push({
@@ -413,11 +442,11 @@ function buildStageButtons(state: ThreadProgressCardState): CardKitV2Button[] {
   buttons.push({
     tag: "button",
     element_id: "btn_abandon_close",
-    type: "danger_text",
+    type: "default",
     size: "tiny",
-    text: { tag: "plain_text", content: "Abandon & Close" },
+    text: { tag: "plain_text", content: "Abandon" },
     confirm: {
-      title: { tag: "plain_text", content: "Abandon & Close Workflow?" },
+      title: { tag: "plain_text", content: "Abandon Workflow?" },
       text: {
         tag: "plain_text",
         content:

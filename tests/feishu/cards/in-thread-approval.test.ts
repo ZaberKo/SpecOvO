@@ -147,11 +147,17 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(mock.threadReplies[0]?.replyInThread).toBe(true);
     expect(mock.threadReplies[0]?.replyToMessageId).toBe("om_thread_root_1");
 
-    // Default risk-asymmetric `Brief` view:
-    // - Yellow item shows takeaway + key rationale
-    // - Green items show compact 1-line takeaways (not `full` verbatim clauses)
+    // Headerless pure-white Linear Approval Card with risk-asymmetric `Brief` default:
+    // - `card.header` omitted (`config.summary.content` set)
+    // - Row 0 top bar (`appr_topbar`) with phase/slug/round, `Decision Required` pill, and bordered `Review Doc ↗` button
+    // - Row 1 thin `hr`
+    // - Yellow item shows takeaway + key rationale; Green items show compact 1-line takeaways
     const briefCard = mock.createdCards.get(posted.cardId)!;
     assertValidCardV2Schema(briefCard);
+    expect(briefCard.header).toBeUndefined();
+    expect(briefCard.config?.summary?.content).toContain("in-thread-approvals");
+    expect(briefCard.body.elements[0]?.element_id).toBe("appr_topbar");
+    expect(briefCard.body.elements[1]).toMatchObject({ tag: "hr", element_id: "appr_hr" });
     expect(countCardKitTagNodes(briefCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
     const briefJson = JSON.stringify(briefCard);
     expect(briefJson).toContain("Default workflow idle eviction timeout to 30 minutes");
@@ -159,11 +165,13 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(briefJson).toContain("Expose Points / Brief / Full zoom buttons");
     expect(briefJson).not.toContain("Workflow sessions SHALL evict");
     expect(briefJson).not.toContain("Approval Cards MUST support Points");
-    expect(briefCard.header?.text_tag_list?.map((t) => t.text.content)).toEqual([
-      "Plan",
-      "R1",
-      "Confirm Required",
-    ]);
+    expect(JSON.stringify(briefCard.body.elements[0])).toContain("**Plan Review** · `in-thread-approvals` · R1");
+    expect(JSON.stringify(briefCard.body.elements[0])).toContain('"content":"Decision Required"');
+    expect(JSON.stringify(briefCard.body.elements[0])).toContain('"content":"Review Doc ↗"');
+    expect(JSON.stringify(briefCard.body.elements[0])).toContain('"type":"default"');
+    // Zero traffic-light emoji spam and Review Doc ↗ appears strictly ONCE (in top bar)
+    expect(briefJson).not.toMatch(/[🔴🟡🟢]/u);
+    expect(briefJson.split("Review Doc ↗")).toHaveLength(2);
 
     // 1. Maintainer ticks the yellow `checker`
     await controller.handleCardAction({
@@ -236,6 +244,8 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     });
     expect(maintApprove.toast?.type).toBe("success");
     expect(controller.isLocked()).toBe(true);
+    expect(maintApprove.card?.data.header).toBeUndefined();
+    expect(JSON.stringify(maintApprove.card?.data.body.elements[0])).toContain('"content":"Approved"');
     expect(JSON.stringify(maintApprove.card?.data)).toContain("Approved by Alice");
     expect(approvedEvents).toEqual([
       expect.objectContaining({
@@ -296,6 +306,8 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(submitRes.toast?.type).toBe("info");
     expect(submitRes.toast?.content).toContain("1 Cloud Doc comment");
     expect(controller.isLocked()).toBe(true);
+    expect(submitRes.card?.data.header).toBeUndefined();
+    expect(JSON.stringify(submitRes.card?.data.body.elements[0])).toContain('"content":"Changes Requested"');
     expect(JSON.stringify(submitRes.card?.data)).toContain("Changes Requested by Dev Charlie");
     expect(revisionEvents).toHaveLength(1);
     expect(revisionEvents[0]).toMatchObject({
@@ -332,6 +344,8 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     const supersededCard = await round1.supersedeApprovalCard(2);
     expect(supersededCard).not.toBeNull();
     assertValidCardV2Schema(supersededCard!);
+    expect(supersededCard!.header).toBeUndefined();
+    expect(JSON.stringify(supersededCard!.body.elements[0])).toContain('"content":"Superseded by R2"');
     expect(round1.isLocked()).toBe(true);
     expect(round1.getSupersededByRound()).toBe(2);
     expect(JSON.stringify(supersededCard)).toContain("Superseded by Round 2");
@@ -368,6 +382,8 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     });
 
     assertValidCardV2Schema(card);
+    expect(card.header).toBeUndefined();
+    expect(card.config?.summary?.content).toContain("clean-slug");
     expect(countCardKitTagNodes(card)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
     const json = JSON.stringify(card);
     expect(json).not.toContain("/home/");

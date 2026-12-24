@@ -7,9 +7,9 @@ import {
 } from "../docs/review-renderer.js";
 import type {
   BatchDocumentComment,
-  CardHeaderTemplate,
   CardKitV2Card,
   CardKitV2Checker,
+  CardKitV2Column,
   CardKitV2Element,
   CardKitV2Form,
   CardKitV2NonFormElement,
@@ -23,6 +23,7 @@ import type {
 import {
   assertValidCardV2Schema,
   buildLinearContainer,
+  buildStandardIcon,
   buildStyledCollapsiblePanel,
   buildTextTag,
   escapeCardMarkdownText,
@@ -249,7 +250,7 @@ function resolveGreenItems(params: {
     }));
 }
 
-function buildHeaderPresentation(params: {
+function buildTopBarPresentation(params: {
   phase: ApprovalPhase;
   title?: string;
   taskSlug: string;
@@ -258,29 +259,26 @@ function buildHeaderPresentation(params: {
   resolution?: GateApprovalResolution;
   supersededByRound?: number;
 }): {
-  title: string;
-  subtitle: string;
-  template: CardHeaderTemplate;
+  phaseTitle: string;
+  summaryTitle: string;
   statusTag: { label: string; color: CardKitV2TagColor };
 } {
   const phaseTitle = phaseDisplayTitle(params.phase);
   const subject = params.title?.trim() || params.taskSlug;
-  const subtitle = `Workflow: ${params.taskSlug} · Round ${params.revisionRound}`;
+  const summaryTitle = `${phaseTitle} · ${subject}`;
 
   if (params.supersededByRound !== undefined) {
     return {
-      title: `${phaseTitle} · ${subject}`,
-      subtitle,
-      template: "grey",
-      statusTag: { label: `Superseded (R${params.supersededByRound})`, color: "neutral" },
+      phaseTitle,
+      summaryTitle,
+      statusTag: { label: `Superseded by R${params.supersededByRound}`, color: "neutral" },
     };
   }
   if (params.resolution) {
     const approved = params.resolution.decision === "Approved";
     return {
-      title: `${phaseTitle} · ${subject}`,
-      subtitle,
-      template: approved ? "green" : "grey",
+      phaseTitle,
+      summaryTitle,
       statusTag: approved
         ? { label: "Approved", color: "green" }
         : { label: "Changes Requested", color: "orange" },
@@ -289,31 +287,32 @@ function buildHeaderPresentation(params: {
   switch (params.riskTier) {
     case "red":
       return {
-        title: `${phaseTitle} · ${subject}`,
-        subtitle,
-        template: "red",
-        statusTag: { label: "Blocking Issue", color: "red" },
+        phaseTitle,
+        summaryTitle,
+        statusTag: { label: "Blocking", color: "red" },
       };
     case "yellow":
       return {
-        title: `${phaseTitle} · ${subject}`,
-        subtitle,
-        template: "yellow",
-        statusTag: { label: "Confirm Required", color: "yellow" },
+        phaseTitle,
+        summaryTitle,
+        statusTag: { label: "Decision Required", color: "yellow" },
       };
     case "green":
       return {
-        title: `${phaseTitle} · ${subject}`,
-        subtitle,
-        template: "green",
+        phaseTitle,
+        summaryTitle,
         statusTag: { label: "Routine", color: "green" },
       };
   }
 }
 
 /**
- * Build a Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`) **In-Thread TextFold Approval Card**:
- * - Supports `ReviewSubmission` JSON directly with built-in `[ Points ] [ Brief ] [ Full ]` zoom
+ * Build a headerless pure-white Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`)
+ * **In-Thread TextFold Approval Card**:
+ * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
+ * - Top bar (`column_set`): `**${phaseTitle}** · \`${taskSlug}\` · R${revisionRound}` on the left,
+ *   right-aligned `text_tag` risk/status pill + bordered `tiny` `[ Review Doc ↗ ]` button when present
+ * - Thin `hr`, crisp `goal` lead, built-in `[ Points ] [ Brief ] [ Full ]` TextFold zoom bar
  *   (defaulting to risk-asymmetric `Brief`: `🟡` shows `takeaway + key`, `🟢` shows 1-line `takeaway`)
  * - Preserves ticked `🟡` `checker` state across zoom toggles
  * - Enforces `Maintainer`-only `[ Approve ]`, clean inline revision `form` with feedback `input`
@@ -332,7 +331,7 @@ export function buildMaintainerApprovalCard(
   const blockingFindings =
     params.blockingFindings ?? params.reviewSubmission?.blockingFindings ?? [];
 
-  const headerMeta = buildHeaderPresentation({
+  const topMeta = buildTopBarPresentation({
     phase,
     title: params.reviewSubmission?.title,
     taskSlug: params.taskSlug,
@@ -342,13 +341,79 @@ export function buildMaintainerApprovalCard(
     supersededByRound: params.supersededByRound,
   });
 
-  const elements: CardKitV2Element[] = [];
+  const topBarColumns: CardKitV2Column[] = [
+    {
+      tag: "column",
+      width: "weighted",
+      weight: 1,
+      vertical_align: "center",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: "appr_title",
+          content: `**${topMeta.phaseTitle}** · \`${escapeCardMarkdownText(params.taskSlug)}\` · R${params.revisionRound}`,
+        },
+      ],
+    },
+    {
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      horizontal_align: "right",
+      elements: [
+        buildTextTag(
+          topMeta.statusTag.label,
+          topMeta.statusTag.color,
+          "appr_status_tag",
+        ),
+      ],
+    },
+  ];
 
-  // 1. Pinned Top Lead Container (`interactive_container`, 8px rounded grey border)
+  if (safeDocUrl) {
+    topBarColumns.push({
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      horizontal_align: "right",
+      elements: [
+        {
+          tag: "button",
+          element_id: "btn_open_rev_doc",
+          type: "default",
+          size: "tiny",
+          icon: buildStandardIcon("share_outlined"),
+          text: { tag: "plain_text", content: "Review Doc ↗" },
+          behaviors: [{ type: "open_url", default_url: safeDocUrl }],
+        },
+      ],
+    });
+  }
+
+  const elements: CardKitV2Element[] = [
+    {
+      tag: "column_set",
+      element_id: "appr_topbar",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: topBarColumns,
+    },
+    {
+      tag: "hr",
+      element_id: "appr_hr",
+    },
+  ];
+
+  // 1. Crisp Goal Lead Container (`interactive_container`, 8px rounded border)
   const leadText =
     params.reviewSubmission?.goal?.trim() ||
     params.verdictSummary?.trim() ||
     `Round ${params.revisionRound} ${phaseDisplayTitle(phase)} ready for review.`;
+  const distinctSubmissionTitle =
+    params.reviewSubmission?.title?.trim() &&
+    params.reviewSubmission.title.trim() !== params.taskSlug
+      ? escapeCardMarkdownText(params.reviewSubmission.title.trim())
+      : "";
 
   const leadMetaParts: string[] = [];
   if (params.reviewSubmission?.outOfScope?.length) {
@@ -361,15 +426,14 @@ export function buildMaintainerApprovalCard(
       `Removed/Breaking: ${escapeCardMarkdownText(params.reviewSubmission.removedOrBreaking.join("; "))}`,
     );
   }
-  if (safeDocUrl) {
-    leadMetaParts.push(`[Open Review Cloud Doc ↗](${safeDocUrl})`);
-  }
 
   const leadElements: CardKitV2NonFormElement[] = [
     {
       tag: "markdown",
       element_id: "approval_lead",
-      content: escapeCardMarkdownText(leadText),
+      content: distinctSubmissionTitle
+        ? `**${distinctSubmissionTitle}**\n${escapeCardMarkdownText(leadText)}`
+        : escapeCardMarkdownText(leadText),
     },
   ];
   if (leadMetaParts.length > 0) {
@@ -399,6 +463,7 @@ export function buildMaintainerApprovalCard(
   elements.push(
     buildLinearContainer({
       elementId: "appr_lead_box",
+      padding: "8px 12px 8px 12px",
       borderColor:
         params.supersededByRound !== undefined
           ? "grey"
@@ -444,9 +509,6 @@ export function buildMaintainerApprovalCard(
     });
 
     return finalizeApprovalCard({
-      headerMeta,
-      phase,
-      revisionRound: params.revisionRound,
       summary: `${supersededText} (${params.taskSlug})`,
       elements,
     });
@@ -503,9 +565,6 @@ export function buildMaintainerApprovalCard(
     });
 
     return finalizeApprovalCard({
-      headerMeta,
-      phase,
-      revisionRound: params.revisionRound,
       summary: `${lockLabel} (${params.taskSlug})`,
       elements,
     });
@@ -588,15 +647,16 @@ export function buildMaintainerApprovalCard(
     });
   }
 
-  // 5. Blocking Findings (`🔴`)
+  // 5. Blocking Findings
   if (blockingFindings.length > 0) {
     const findingBullets = blockingFindings
-      .map((f) => `- 🔴 ${escapeCardMarkdownText(f)}`)
+      .map((f) => `- ${escapeCardMarkdownText(f.replace(/^🔴\s*/u, ""))}`)
       .join("\n");
     elements.push(
       buildLinearContainer({
         elementId: "red_block_box",
         borderColor: "red",
+        padding: "8px 12px 8px 12px",
         elements: [
           {
             tag: "markdown",
@@ -608,19 +668,20 @@ export function buildMaintainerApprovalCard(
     );
   }
 
-  // 6. Yellow (`🟡`) Uncollapsed `checker` Items (state preserved across every zoom level)
+  // 6. Flagged Decision Uncollapsed `checker` Items (state preserved across every zoom level)
   if (yellowItems.length > 0) {
     const checkedSet = new Set(params.checkedDecisionIds ?? []);
     elements.push({
       tag: "markdown",
       element_id: "yellow_instruction",
       text_size: "notation",
-      content: `**Confirm all ${yellowItems.length} flagged ${yellowItems.length === 1 ? "decision" : "decisions"} to unlock [ Approve ]:**`,
+      content: `**Confirm all ${yellowItems.length} flagged ${yellowItems.length === 1 ? "decision" : "decisions"} to unlock Approve:**`,
     });
 
     for (let idx = 0; idx < yellowItems.length; idx += 1) {
       const item = yellowItems[idx]!;
       const checkerElementId = buildCheckerElementId(idx, item.id);
+      const cleanLabel = item.label.replace(/^[🔴🟡🟢]\s*/u, "");
       const checker: CardKitV2Checker = {
         tag: "checker",
         element_id: checkerElementId,
@@ -629,7 +690,7 @@ export function buildMaintainerApprovalCard(
         overall_checkable: true,
         text: {
           tag: "plain_text",
-          content: `🟡 ${item.label}`,
+          content: cleanLabel,
         },
         behaviors: [
           {
@@ -672,26 +733,27 @@ export function buildMaintainerApprovalCard(
     }
   }
 
-  // 7. Green (`🟢`) Routine Items rendered according to active TextFold zoom level
+  // 7. Routine Items rendered according to active TextFold zoom level
   if (greenItems.length > 0) {
     const greenLines = greenItems.map((item) => {
-      const headline = escapeCardMarkdownText(item.takeaway);
+      const headline = escapeCardMarkdownText(item.takeaway.replace(/^[🔴🟡🟢]\s*/u, ""));
       if (zoomLevel === "full") {
         const extraParts = [
           item.key?.trim() ? escapeCardMarkdownText(item.key.trim()) : "",
           item.full?.trim() ? escapeCardMarkdownText(truncateInlineFull(item.full, 450)) : "",
         ].filter(Boolean);
         return extraParts.length > 0
-          ? `- 🟢 **${headline}**\n  ${extraParts.join("\n  ")}`
-          : `- 🟢 **${headline}**`;
+          ? `- **${headline}**\n  ${extraParts.join("\n  ")}`
+          : `- **${headline}**`;
       }
       // `points` and `brief` (risk-asymmetric default): compact 1-line `takeaway` bullets
-      return `- 🟢 ${headline}`;
+      return `- ${headline}`;
     });
 
     elements.push(
       buildLinearContainer({
         elementId: "green_items_box",
+        padding: "8px 12px 8px 12px",
         elements: [
           {
             tag: "markdown",
@@ -704,7 +766,7 @@ export function buildMaintainerApprovalCard(
     );
   } else if (!params.reviewSubmission && (params.l1DecisionHeadlines?.length ?? 0) > 0) {
     const headlinesMd = (params.l1DecisionHeadlines ?? [])
-      .map((headline) => `- ${escapeCardMarkdownText(headline)}`)
+      .map((headline) => `- ${escapeCardMarkdownText(headline.replace(/^[🔴🟡🟢]\s*/u, ""))}`)
       .join("\n");
     elements.push(
       buildStyledCollapsiblePanel({
@@ -879,23 +941,6 @@ export function buildMaintainerApprovalCard(
       });
     }
 
-    if (safeDocUrl) {
-      primaryActionColumns.push({
-        tag: "column",
-        width: "auto",
-        elements: [
-          {
-            tag: "button",
-            element_id: "btn_open_rev_doc",
-            type: "default",
-            size: "small",
-            text: { tag: "plain_text", content: "Review Doc ↗" },
-            behaviors: [{ type: "open_url", default_url: safeDocUrl }],
-          },
-        ],
-      });
-    }
-
     elements.push({
       tag: "column_set",
       element_id: "appr_primary_row",
@@ -904,32 +949,41 @@ export function buildMaintainerApprovalCard(
       columns: primaryActionColumns,
     });
 
-    // Clean inline revision `form` directly below `[ Approve ]`
+    // Clean compact inline revision `form` directly below `[ Approve ]`
     const feedbackForm: CardKitV2Form = {
       tag: "form",
       element_id: "appr_rev_form",
       name: "appr_rev_form",
       elements: [
         {
-          tag: "input",
-          element_id: "in_rev_feedback",
-          name: "feedback",
-          width: "fill",
-          placeholder: {
-            tag: "plain_text",
-            content:
-              "Describe requested changes (optional if you commented in the Cloud Doc)...",
-          },
-        },
-        {
           tag: "column_set",
-          element_id: "appr_rev_btns",
+          element_id: "appr_rev_row",
           flex_mode: "none",
           horizontal_spacing: "small",
           columns: [
             {
               tag: "column",
+              width: "weighted",
+              weight: 1,
+              vertical_align: "center",
+              elements: [
+                {
+                  tag: "input",
+                  element_id: "in_rev_feedback",
+                  name: "feedback",
+                  width: "fill",
+                  placeholder: {
+                    tag: "plain_text",
+                    content:
+                      "Describe requested changes (optional if you commented in the Cloud Doc)...",
+                  },
+                },
+              ],
+            },
+            {
+              tag: "column",
               width: "auto",
+              vertical_align: "center",
               elements: [
                 {
                   tag: "button",
@@ -963,23 +1017,12 @@ export function buildMaintainerApprovalCard(
   }
 
   return finalizeApprovalCard({
-    headerMeta,
-    phase,
-    revisionRound: params.revisionRound,
-    summary: `${headerMeta.title} (${params.taskSlug})`,
+    summary: `${topMeta.summaryTitle} (${params.taskSlug})`,
     elements,
   });
 }
 
 function finalizeApprovalCard(params: {
-  headerMeta: {
-    title: string;
-    subtitle: string;
-    template: CardHeaderTemplate;
-    statusTag: { label: string; color: CardKitV2TagColor };
-  };
-  phase: ApprovalPhase;
-  revisionRound: number;
   summary: string;
   elements: CardKitV2Element[];
 }): CardKitV2Card {
@@ -991,28 +1034,6 @@ function finalizeApprovalCard(params: {
       summary: {
         content: params.summary,
       },
-    },
-    header: {
-      title: {
-        tag: "plain_text",
-        content: params.headerMeta.title,
-      },
-      subtitle: {
-        tag: "plain_text",
-        content: params.headerMeta.subtitle,
-      },
-      template: params.headerMeta.template,
-      ud_icon: {
-        token: params.phase === "plan" ? "doc_outlined" : "check-circle_outlined",
-      },
-      text_tag_list: [
-        buildTextTag(
-          params.phase === "plan" ? "Plan" : "Acceptance",
-          params.phase === "plan" ? "blue" : "indigo",
-        ),
-        buildTextTag(`R${params.revisionRound}`, "neutral"),
-        buildTextTag(params.headerMeta.statusTag.label, params.headerMeta.statusTag.color),
-      ],
     },
     body: {
       vertical_spacing: "small",

@@ -370,23 +370,29 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mock.threadReplies).toHaveLength(1);
       expect(controller.isHeartbeatRunning()).toBe(true);
 
-      // Verify Linear-grade rounded `interactive_container` status block + collapsed `tasks.md` checklist + zero Pause/DM-reminder clutter
+      // Verify headerless pure-white Linear progress card: omitted header, topbar with stage pill,
+      // clean status + rework meta, collapsed `tasks.md` checklist (`Tasks (1 / 3)`), and bordered tiny buttons
       const initialCard = mock.createdCards.get(cardId)!;
+      expect(initialCard.header).toBeUndefined();
+      expect(initialCard.config?.summary?.content).toContain("add-export");
       expect(JSON.stringify(initialCard)).not.toContain("Pause & Revise Requirement");
       expect(JSON.stringify(initialCard)).not.toContain("Remind Maintainer");
-      const statusBox = initialCard.body.elements[0];
-      expect(statusBox?.tag).toBe("interactive_container");
-      if (statusBox?.tag === "interactive_container") {
-        expect(statusBox.corner_radius).toBe("8px");
-        expect(statusBox.has_border).toBe(true);
-        expect(JSON.stringify(statusBox)).toContain("Reviewer auto-rework 1/3");
-      }
-      expect(initialCard.header?.text_tag_list?.[0]?.text.content).toBe("Coding");
+      expect(initialCard.body.elements[0]?.element_id).toBe("prog_topbar");
+      expect(initialCard.body.elements[1]).toMatchObject({ tag: "hr", element_id: "prog_hr" });
+      expect(JSON.stringify(initialCard.body.elements[0])).toContain('"content":"Coding"');
+      expect(JSON.stringify(initialCard)).toContain("Reviewer auto-rework 1/3");
+      const actionsRow = initialCard.body.elements.find(
+        (el) => el.element_id === "progress_actions",
+      );
+      expect(JSON.stringify(actionsRow)).toContain("Review Doc ↗");
+      expect(JSON.stringify(actionsRow)).toContain('"type":"default"');
+      expect(JSON.stringify(actionsRow)).not.toContain('"type":"danger_text"');
+      expect(JSON.stringify(actionsRow)).not.toContain('"type":"text"');
       const checklistPanel = initialCard.body.elements.find(
         (el) => el.tag === "collapsible_panel" && el.element_id === "tasks_check_panel",
       ) as CardKitV2CollapsiblePanel;
       expect(checklistPanel.expanded).toBe(false);
-      expect(checklistPanel.header.title.content).toBe("Tasks Checklist (1/3 completed)");
+      expect(checklistPanel.header.title.content).toBe("Tasks (1 / 3)");
 
       // Simulate Coder running for 4 minutes (8 x 30s silent heartbeats)
       for (let tick = 1; tick <= 8; tick += 1) {
@@ -398,7 +404,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mock.updatedCards.get(cardId)?.length).toBe(8);
       expect(mock.threadReplies).toHaveLength(1);
       const fourMinCard = mock.updatedCards.get(cardId)!.at(-1)!;
-      expect(JSON.stringify(fourMinCard)).toContain("Elapsed: 4m 00s");
+      expect(fourMinCard.header).toBeUndefined();
+      expect(JSON.stringify(fourMinCard)).toContain("4m 00s");
 
       // WHEN an unrelated group member (neither requester nor Maintainer) clicks `[ Abandon & Close ]`
       const unauthorizedRes = await controller.handleCardAction({
@@ -478,12 +485,18 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(remind2.toast?.content).toContain("25m");
       expect(mock.dmsCreated).toHaveLength(2);
 
-      // 3. Transition to `blocked`: card turns red and sends 1 single alert message
+      // 3. Transition to `blocked`: headerless card renders red error container + Blocked pill and sends 1 single alert message
       const blockedCard = await controller.updateProgress({
         stage: "blocked",
         errorSummary: "Auto-rework exhausted (3/3 rounds): CSV header timezone mismatch",
       });
-      expect(blockedCard.header?.template).toBe("red");
+      expect(blockedCard.header).toBeUndefined();
+      const errorBox = blockedCard.body.elements.find((el) => el.element_id === "prog_error_box");
+      expect(errorBox?.tag).toBe("interactive_container");
+      if (errorBox?.tag === "interactive_container") {
+        expect(errorBox.border_color).toBe("red");
+      }
+      expect(JSON.stringify(blockedCard.body.elements[0])).toContain('"content":"Blocked"');
       // 1 initial card reply + 1 blocked alert message = 2 thread replies total
       expect(mock.threadReplies).toHaveLength(2);
 
@@ -508,20 +521,20 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       });
       expect(controller.getState().stage).toBe("coding");
 
-      // 4. Gate-2 Merge archives card cleanly with final Cloud Doc links and ZERO `[ Revert ]` button!
+      // 4. Gate-2 Merge archives card cleanly with final Cloud Doc links and ZERO buttons / ZERO `[ Revert ]` button!
       const mergedCard = await controller.updateProgress({
         stage: "merged",
         specDocUrl: "https://feishu.cn/docx/spec_export",
         verificationDocUrl: "https://feishu.cn/docx/gate2_report",
       });
-      expect(mergedCard.header?.template).toBe("green");
+      expect(mergedCard.header).toBeUndefined();
+      expect(JSON.stringify(mergedCard.body.elements[0])).toContain('"content":"Merged"');
       const mergedSerialized = JSON.stringify(mergedCard);
       expect(mergedSerialized).toContain("https://feishu.cn/docx/spec_export");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/gate2_report");
       expect(mergedSerialized).not.toMatch(/revert/i);
-      expect(
-        mergedCard.body.elements.some((el) => el.tag === "button" || el.tag === "column_set"),
-      ).toBe(false);
+      expect(mergedSerialized).not.toContain('"tag":"button"');
+      expect(mergedCard.body.elements.some((el) => el.element_id === "progress_actions")).toBe(false);
 
       controller.dispose();
     });
@@ -702,7 +715,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const [record] = await controller.dispatchToMaintainers();
       const redCard = mock.createdCards.get(record!.cardId)!;
       assertValidCardV2Schema(redCard);
-      expect(redCard.header?.template).toBe("red");
+      expect(redCard.header).toBeUndefined();
+      expect(JSON.stringify(redCard.body.elements[0])).toContain('"content":"Blocking"');
       expect(JSON.stringify(redCard)).toContain("Submit Changes");
       expect(JSON.stringify(redCard)).toContain("Override Blocking Issue...");
 
@@ -831,7 +845,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(singleDispatched.maintainerId).toBe("ou_maint_b");
       expect(singleDispatched.cardId).toBeTruthy();
 
-      // Ensure static card builders for all 3 tiers pass Card 2.0 schema check
+      // Ensure static card builders for all 3 tiers omit card.header and pass Card 2.0 schema check
       for (const tier of ["green", "yellow", "red"] as const) {
         const card = buildMaintainerApprovalCard({
           approvalSessionId: "s",
@@ -846,6 +860,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
           flaggedDecisions: [{ id: "f1", label: "Flagged item" }],
           blockingFindings: ["Blocking defect"],
         });
+        expect(card.header).toBeUndefined();
+        expect(card.config?.summary?.content).toBeTruthy();
         assertValidCardV2Schema(card);
       }
     });

@@ -37,7 +37,12 @@ import type {
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
 } from "../types.js";
-import { assertValidCardV2Schema, buildTextTag } from "./schema-guard.js";
+import {
+  assertValidCardV2Schema,
+  buildStandardIcon,
+  buildTextTag,
+  escapeCardMarkdownText,
+} from "./schema-guard.js";
 
 export const CONFIG_CARD_ACTIONS = {
   TOGGLE_ADVANCED: "cfg.advanced",
@@ -83,12 +88,12 @@ const UNSET_SENTINEL = "__unset__";
 /**
  * Feishu CardKit JSON 2.0 enforces a strict 200-node cap (`code: 300305`)
  * across all `{ tag }` objects in the serialized card tree (including
- * `plain_text` labels inside `select_static.options`, `text_tag` pills, and
- * Advanced idle timeout inputs).
- * Capping each workflow dropdown at 25 options keeps even worst-case dense
- * Project `+ Advanced` cards strictly <= 190 nodes.
+ * `plain_text` labels inside `select_static.options`, `text_tag` pills,
+ * button icons, and Advanced idle timeout inputs).
+ * Capping each workflow dropdown at 22 options keeps even worst-case dense
+ * Project `+ Advanced` cards strictly <= 195 nodes.
  */
-const MAX_WORKFLOW_MODEL_OPTIONS = 25;
+const MAX_WORKFLOW_MODEL_OPTIONS = 22;
 
 const ALLOWED_ADVANCED_WORKFLOW_KEYS = new Set([
   "provider",
@@ -636,7 +641,7 @@ function buildRoleHeadingElement(params: {
   readonly scope: ConfigCardScope;
   readonly isProjectOverride: boolean;
 }): CardKitV2NonFormElement {
-  if (params.scope !== "project") {
+  if (params.scope !== "project" || !params.isProjectOverride) {
     return {
       tag: "markdown",
       element_id: `hdr_${params.prefix}`,
@@ -665,12 +670,7 @@ function buildRoleHeadingElement(params: {
         tag: "column",
         width: "auto",
         vertical_align: "center",
-        elements: [
-          buildTextTag(
-            params.isProjectOverride ? "project" : "global",
-            params.isProjectOverride ? "turquoise" : "neutral",
-          ),
-        ],
+        elements: [buildTextTag("override", "turquoise")],
       },
     ],
   };
@@ -815,7 +815,7 @@ function buildDevelopmentRoleElements(params: {
         {
           tag: "column",
           width: "weighted",
-          weight: 3,
+          weight: 4,
           elements: [
             {
               tag: "input",
@@ -827,10 +827,18 @@ function buildDevelopmentRoleElements(params: {
             },
           ],
         },
+      ],
+    },
+    {
+      tag: "column_set",
+      element_id: `row_${prefix}2`,
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
         {
           tag: "column",
           width: "weighted",
-          weight: 2,
+          weight: 1,
           elements: [
             {
               tag: "select_static",
@@ -845,7 +853,7 @@ function buildDevelopmentRoleElements(params: {
         {
           tag: "column",
           width: "weighted",
-          weight: 2,
+          weight: 1,
           elements: [
             {
               tag: "select_static",
@@ -882,14 +890,16 @@ function buildDevelopmentRoleElements(params: {
 }
 
 /**
- * Builds a Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`) Global or Project Config Card:
- * - Clean Linear typography, low-saturation `text_tag` scope & inheritance pills, `ud_icon` header
+ * Builds a headerless pure-white Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`)
+ * Global or Project Config Card:
+ * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
+ * - Top bar (`column_set`): bold title + low-saturation `text_tag` scope pill on the left,
+ *   right-aligned bordered `tiny` utility buttons (`[ + Advanced ]`/`[ − Advanced ]`, `[ Reset ]`,
+ *   `[ Refresh ]` with `refresh_outlined` icon) outside `form`, followed by a thin `hr`
  * - Loads all 4 roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) in ONE unified `form`
  *   with ONE `[ Save ]` submit button
  * - Expandable Advanced view exposes `workflow.idleTimeoutMinutes` (default 30) and
  *   `development.herdrIdleTimeoutMinutes` (default 15), plus per-role Advanced JSON & Extra CLI Args
- * - Bordered utility buttons (`[ Refresh ]`, `[ + Advanced ]`, `[ Reset to Global / Reset Inherited ]`)
- *   sit cleanly outside `form`
  * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, total nodes `<= 200`,
  *   zero `form` inside `collapsible_panel`, zero host path leaks).
  */
@@ -1083,82 +1093,130 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     elements: formElements,
   };
 
-  const toolsBar: CardKitV2Element = {
+  const topBar: CardKitV2Element = {
     tag: "column_set",
-    element_id: "cfg_tools",
+    element_id: "cfg_topbar",
     flex_mode: "none",
     horizontal_spacing: "small",
     columns: [
       {
         tag: "column",
-        width: "auto",
+        width: "weighted",
+        weight: 1,
+        vertical_align: "center",
         elements: [
           {
-            tag: "button",
-            element_id: "btn_cfg_ref",
-            type: "default",
-            size: "small",
-            text: { tag: "plain_text", content: "Refresh" },
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  ...basePayload,
-                  action: CONFIG_CARD_ACTIONS.REFRESH,
-                  showAdvanced,
-                },
-              },
-            ],
+            tag: "markdown",
+            element_id: "cfg_title",
+            content: isGlobal
+              ? "**Global Config**"
+              : `**Project Config** · \`${escapeCardMarkdownText(projectLabel)}\``,
           },
         ],
       },
       {
         tag: "column",
         width: "auto",
+        vertical_align: "center",
         elements: [
-          {
-            tag: "button",
-            element_id: "btn_cfg_adv",
-            type: "default",
-            size: "small",
-            text: {
-              tag: "plain_text",
-              content: showAdvanced ? "Hide Advanced" : "+ Advanced",
-            },
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  ...basePayload,
-                  action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
-                  showAdvanced: !showAdvanced,
-                },
-              },
-            ],
-          },
+          buildTextTag(
+            isGlobal ? "Global Defaults" : "Project Overrides",
+            isGlobal ? "indigo" : "turquoise",
+            "cfg_scope_tag",
+          ),
         ],
       },
       {
         tag: "column",
         width: "auto",
+        vertical_align: "center",
+        horizontal_align: "right",
         elements: [
           {
-            tag: "button",
-            element_id: "btn_cfg_rst",
-            type: "default",
-            size: "small",
-            text: {
-              tag: "plain_text",
-              content: isGlobal ? "Reset Inherited" : "Reset to Global",
-            },
-            behaviors: [
+            tag: "column_set",
+            element_id: "cfg_tools",
+            flex_mode: "none",
+            horizontal_spacing: "small",
+            horizontal_align: "right",
+            columns: [
               {
-                type: "callback",
-                value: {
-                  ...basePayload,
-                  action: CONFIG_CARD_ACTIONS.RESET_ALL,
-                  showAdvanced,
-                },
+                tag: "column",
+                width: "auto",
+                vertical_align: "center",
+                elements: [
+                  {
+                    tag: "button",
+                    element_id: "btn_cfg_adv",
+                    type: "default",
+                    size: "tiny",
+                    text: {
+                      tag: "plain_text",
+                      content: showAdvanced ? "− Advanced" : "+ Advanced",
+                    },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: {
+                          ...basePayload,
+                          action: CONFIG_CARD_ACTIONS.TOGGLE_ADVANCED,
+                          showAdvanced: !showAdvanced,
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                tag: "column",
+                width: "auto",
+                vertical_align: "center",
+                elements: [
+                  {
+                    tag: "button",
+                    element_id: "btn_cfg_rst",
+                    type: "default",
+                    size: "tiny",
+                    text: {
+                      tag: "plain_text",
+                      content: "Reset",
+                    },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: {
+                          ...basePayload,
+                          action: CONFIG_CARD_ACTIONS.RESET_ALL,
+                          showAdvanced,
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                tag: "column",
+                width: "auto",
+                vertical_align: "center",
+                elements: [
+                  {
+                    tag: "button",
+                    element_id: "btn_cfg_ref",
+                    type: "default",
+                    size: "tiny",
+                    icon: buildStandardIcon("refresh_outlined"),
+                    text: { tag: "plain_text", content: "Refresh" },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: {
+                          ...basePayload,
+                          action: CONFIG_CARD_ACTIONS.REFRESH,
+                          showAdvanced,
+                        },
+                      },
+                    ],
+                  },
+                ],
               },
             ],
           },
@@ -1167,22 +1225,21 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     ],
   };
 
-  const authSummary =
-    authenticatedProviders.length > 0
-      ? `Providers: \`${authenticatedProviders.join("`, `")}\``
-      : "No logged-in model providers yet — sign in on the host then click Refresh";
-
   const elements: CardKitV2Element[] = [
+    topBar,
+    { tag: "hr", element_id: "cfg_hr_top" },
     form,
-    toolsBar,
-    {
-      tag: "markdown",
-      element_id: "cfg_note",
-      text_size: "notation",
-      content: isGlobal
-        ? `${authSummary} · Idle: ${idleTimeouts.workflowIdleTimeoutMinutes}m / ${idleTimeouts.herdrIdleTimeoutMinutes}m · Global Admins only`
-        : `${authSummary} · Idle: ${idleTimeouts.workflowIdleTimeoutMinutes}m / ${idleTimeouts.herdrIdleTimeoutMinutes}m · Project Maintainers only`,
-    },
+    ...(authenticatedProviders.length === 0
+      ? [
+          {
+            tag: "markdown" as const,
+            element_id: "cfg_note",
+            text_size: "notation" as const,
+            content:
+              "No logged-in model providers yet — sign in on the host then click Refresh.",
+          },
+        ]
+      : []),
   ];
 
   const card: CardKitV2Card = {
@@ -1195,27 +1252,6 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
           ? "SpecOvO Global Config"
           : `Project Config · ${projectLabel}`,
       },
-    },
-    header: {
-      title: {
-        tag: "plain_text",
-        content: isGlobal
-          ? "Global Config"
-          : `Project Config · ${projectLabel}`,
-      },
-      subtitle: {
-        tag: "plain_text",
-        content: isGlobal
-          ? "Default workflow & development roles across all projects"
-          : `Per-project overrides inheriting from Global Config`,
-      },
-      template: isGlobal ? "indigo" : "turquoise",
-      ud_icon: {
-        token: "setting_outlined",
-      },
-      text_tag_list: [
-        buildTextTag(isGlobal ? "Global" : "Project", isGlobal ? "indigo" : "turquoise"),
-      ],
     },
     body: {
       vertical_spacing: "small",
