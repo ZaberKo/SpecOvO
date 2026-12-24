@@ -6,16 +6,12 @@ import {
   AgentRuntimeError,
   INTERNAL_REWORK_SAFETY_CEILING,
   TaskHerdrSessionController,
-  startSpecApplySubagent,
-  withRoleBaseUrlModels,
   type AsyncSubagentCompletionEvent,
-  type GlobalAgentConfig,
   type PendingSubagentQuestion,
   type ProgressHeartbeatEvent,
   type SandboxedBashExecutor,
   type SpecApplyExecutionHandle,
   type ThreadOrchestratorManager,
-  type WorktreeLifecyclePort,
 } from '../agents/index.js';
 import {
   buildApprovalVerifiedWakePrompt,
@@ -26,12 +22,8 @@ import {
   KeyedAsyncMutex,
   getRefSha,
   getSymbolicHeadBranch,
-  isGitRepository,
   isVerifiedMaintainer,
   resolveSpecTreeRoot,
-  type CodeReconciliationContext,
-  type CodeReconciliationResult,
-  type PairedMergeResult,
   type SingleRepoMerger,
   type SingleWorktreeManager,
 } from '../execution/index.js';
@@ -124,10 +116,6 @@ interface HydratableApprovalController {
     sequence: number;
   } | null;
   threadCheckedSet?: Set<string>;
-}
-
-interface HydratableProgressController {
-  messageId?: string | null;
 }
 
 function buildMergedDeliveryCard(params: {
@@ -1070,6 +1058,7 @@ export class GateWorkflowEngine {
       task.planDocToken ??
       task.gate1DocToken;
     const reviewDocUrl = reviewToken ? this.resolveDocUrl(projectId, reviewToken) : undefined;
+    const existingMessageId = task.progressMessageId?.trim() || task.progressCardMessageId?.trim();
     const controller = new ThreadProgressCardController({
       client: this.options.getClient(projectId),
       initialState: {
@@ -1078,9 +1067,12 @@ export class GateWorkflowEngine {
         ...(task.title ? { title: task.title } : {}),
         requesterId: task.requesterId,
         stage: task.stage,
+        ...this.buildProgressCardMeta(projectId, task),
         ...(reviewDocUrl ? { reviewDocUrl } : {}),
       },
       replyToMessageId: anchor,
+      ...(task.progressCardId?.trim() ? { initialCardId: task.progressCardId.trim() } : {}),
+      ...(existingMessageId ? { initialMessageId: existingMessageId } : {}),
       getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
       onAbandonAndClose: ({ operatorId }) => {
         this.deferTaskJob(projectId, task.slug, 'abandon', () =>
@@ -1100,10 +1092,6 @@ export class GateWorkflowEngine {
         : {}),
       now: () => this.nowFn().getTime(),
     });
-    if (task.progressCardMessageId?.trim()) {
-      (controller as unknown as HydratableProgressController).messageId =
-        task.progressCardMessageId.trim();
-    }
     this.progressCards.set(key, controller);
     return controller;
   }
@@ -1256,23 +1244,8 @@ export class GateWorkflowEngine {
       this.trackAsyncSubagent(project.name, updatedTask.threadId, turn.spawnedAsyncSubagentId);
     }
 
-    if (!shouldMergeAfterSync) {
-      return;
-    }
-
-    // Once Orchestrator's `spec-sync` turn has archived `spec/changes/<slug>/` -> `spec/changes/archive/...`,
-    // acquire the per-project merge lock, merge via `SingleRepoMerger`, sync `<repo>/spec/` Cloud Docs,
-    // tear down `worktrees/<slug>/`, mark `merged`, and refresh all cards/board doc!
-    const archivedReady = await this.isChangeArchivedInWorktree(worktreePath, updatedTask.slug);
-    if (!archivedReady) {
-      this.logger.info(
-        'Orchestrator did not archive spec/changes/<slug>/ during spec-sync turn; awaiting follow-up in-thread',
-        { projectId: project.name, slug: updatedTask.slug },
-      );
-      return;
-    }
-
-    await this.runSingleRepoMerge(project, updatedTask.slug, wakeEvent.approvedBy);
+    // Orchestrator owns `spec-sync`, Git merging onto the target branch (including any
+    // multi-turn conflict confirmation in-thread), and explicit finalization via `specovo-bot finish`.
   }
 
   private async processRevisionRequested(
@@ -1421,226 +1394,236 @@ export class GateWorkflowEngine {
     }
   }
 
-  private async isChangeArchivedInWorktree(
+  private async directoryHasArchivedTasksMarkdown(
+    rootDir: string,
+    slug: string,
+  ): Promise<boolean> {
+    try {
+      const { specRootPath } = await resolveSpecTreeRoot(rootDir);
+      const archiveDir = path.join(specRootPath, 'changes', 'archive');
+      const entries = await fs.readdir(archiveDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        if (
+          entry.name === slug ||
+          entry.name.endsWith(`-${slug}`) ||
+          entry.name.includes(`-${slug}-`)
+        ) {
+          try {
+            await fs.access(path.join(archiveDir, entry.name, 'tasks.md'));
+            return true;
+          } catch {
+            // No tasks.md inside this archive folder.
+          }
+        }
+      }
+    } catch {
+      // Archive directory does not exist.
+    }
+    return false;
+  }
+
+  private async workflowHasTasksMarkdown(
+    repoPath: string,
     worktreePath: string,
     slug: string,
   ): Promise<boolean> {
-    if (!(await isGitRepository(worktreePath))) {
-      return false;
-    }
-    const { specRootPath } = await resolveSpecTreeRoot(worktreePath);
-    const activeChangeDir = path.join(specRootPath, 'changes', slug);
     try {
-      await fs.access(activeChangeDir);
-      return false;
+      const changeDir = resolveChangeDir(worktreePath, slug);
+      await fs.access(path.join(changeDir, 'tasks.md'));
+      return true;
     } catch {
+      // Not present in active worktree change dir.
+    }
+    if (await this.directoryHasArchivedTasksMarkdown(repoPath, slug)) {
       return true;
     }
+    if (await this.directoryHasArchivedTasksMarkdown(worktreePath, slug)) {
+      return true;
+    }
+    return false;
+  }
+
+  private async detectArchivedChangeFolderName(
+    repoPath: string,
+    slug: string,
+  ): Promise<string> {
+    try {
+      const { specRootPath } = await resolveSpecTreeRoot(repoPath);
+      const archiveDir = path.join(specRootPath, 'changes', 'archive');
+      const entries = await fs.readdir(archiveDir, { withFileTypes: true });
+      const matches = entries
+        .filter(
+          (entry) =>
+            entry.isDirectory() &&
+            (entry.name === slug ||
+              entry.name.endsWith(`-${slug}`) ||
+              entry.name.includes(`-${slug}-`)),
+        )
+        .map((entry) => entry.name)
+        .sort()
+        .reverse();
+      if (matches[0]) {
+        return matches[0];
+      }
+    } catch {
+      // Archive folder may not exist.
+    }
+    return slug;
   }
 
   /**
-   * Completes a pending `merging` workflow after an in-thread `spec-sync` arbitration turn
-   * once `Orchestrator` has archived `spec/changes/<slug>/` inside the workflow worktree.
+   * @deprecated Host auto-merge after Orchestrator turns is retired; Orchestrator owns Git merging
+   * and explicitly closes approved workflows via `specovo-bot finish` (`finishWorkflow`).
    */
   public async tryCompletePendingMergeAfterTurn(
-    projectId: string,
-    slug: string,
-    operatorId: string,
+    _projectId: string,
+    _slug: string,
+    _operatorId: string,
   ): Promise<boolean> {
-    assertSafeIdentifier(projectId, 'projectId');
-    assertSafeIdentifier(slug, 'slug');
-    const project = this.store.readProjectConfig(projectId);
-    const task = this.store.getWorkflowState(project.name, slug);
-    if (!task || task.stage !== 'merging') {
-      return false;
-    }
-    const worktreePath = this.worktreeManager.getWorktreePath(project.name, slug);
-    const archivedReady = await this.isChangeArchivedInWorktree(worktreePath, slug);
-    if (!archivedReady) {
-      return false;
-    }
-    return this.enqueueTaskJob(project.name, slug, 'post-arbitration-merge', async () => {
-      const latest = this.store.getWorkflowState(project.name, slug);
-      if (!latest || latest.stage !== 'merging') {
-        return false;
-      }
-      if (!(await this.isChangeArchivedInWorktree(worktreePath, slug))) {
-        return false;
-      }
-      const effectiveMaintainerId =
-        latest.approvalState.gate2?.approvedBy?.trim() ||
-        latest.approvalState.gate1?.approvedBy?.trim() ||
-        operatorId;
-      await this.runSingleRepoMerge(project, slug, effectiveMaintainerId);
-      return true;
-    });
+    return false;
   }
 
-  private async runSingleRepoMerge(
-    project: ProjectConfig,
-    slug: string,
-    maintainerId: string,
-  ): Promise<void> {
-    await this.projectMergeMutex.runExclusive(project.name, async () => {
-      const currentTask = this.store.readWorkflowState(project.name, slug);
-      const targetBranch =
-        currentTask.codeTargetBranch ??
-        (await getSymbolicHeadBranch(project.repoPath)) ??
+  /**
+   * Explicit workflow finalizer invoked by `specovo-bot finish [--branch <target-branch>] [--commit <sha>]`
+   * after `Orchestrator` completes `spec-sync` and merges the workflow onto the target branch.
+   *
+   * Enforces a hard cryptographic Project Maintainer approval guard (`gate2` approved, or `gate1` approved
+   * for a zero-code workflow with no `tasks.md`), syncs the Cloud Docs `spec/` mirror, tears down the
+   * workflow worktree, detaches the thread, marks `WorkflowState` `merged`, `Unpin`s the Workflow Card,
+   * refreshes the pinned Project Board + top `chat_tab` Board Doc, and broadcasts the main-group
+   * `Merged` Delivery Card.
+   */
+  public async finishWorkflow(input: {
+    projectId: string;
+    slug: string;
+    operatorId: string;
+    targetBranch?: string;
+    commitSha?: string;
+  }): Promise<WorkflowState> {
+    assertSafeIdentifier(input.projectId, 'projectId');
+    assertSafeIdentifier(input.slug, 'slug');
+
+    return this.projectMergeMutex.runExclusive(input.projectId, async () => {
+      const project = this.store.readProjectConfig(input.projectId);
+      const task = this.store.readWorkflowState(project.name, input.slug);
+
+      if (TERMINAL_STAGES.has(task.stage)) {
+        throw new WorkflowError(
+          'INVALID_STAGE',
+          `Workflow "${input.slug}" is already "${task.stage}" and cannot be finished again.`,
+        );
+      }
+
+      // Hard Cryptographic Approval Guard: require verified Maintainer approval before closing.
+      const worktreePath = this.worktreeManager.getWorktreePath(project.name, input.slug);
+      const hasGate2Approved = task.approvalState.gate2?.status === 'approved';
+      const hasGate1Approved = task.approvalState.gate1?.status === 'approved';
+      const isZeroCodeApproved =
+        hasGate1Approved &&
+        !(await this.workflowHasTasksMarkdown(project.repoPath, worktreePath, input.slug));
+
+      if (!hasGate2Approved && !isZeroCodeApproved) {
+        throw new WorkflowError(
+          'INVALID_STAGE',
+          'Workflow cannot be finished before verified Project Maintainer approval.',
+        );
+      }
+
+      const resolvedTargetBranch =
+        input.targetBranch?.trim() ||
+        task.codeTargetBranch?.trim() ||
+        (await getSymbolicHeadBranch(project.repoPath)) ||
         undefined;
-      const preMergeSha = targetBranch
-        ? await getRefSha(project.repoPath, `refs/heads/${targetBranch}`)
-        : null;
 
-      let result: PairedMergeResult;
+      const resolvedCommitSha =
+        input.commitSha?.trim() ||
+        (resolvedTargetBranch
+          ? await getRefSha(project.repoPath, `refs/heads/${resolvedTargetBranch}`)
+          : null) ||
+        (await getRefSha(project.repoPath, 'HEAD')) ||
+        undefined;
+
+      // Best-effort Cloud Docs `spec/` mirror sync.
+      let specDocUrl: string | undefined;
       try {
-        result = await this.merger.mergeAcceptedTask({
-          project,
-          task: currentTask,
-          maintainerId,
-          reconcileCode: (context) =>
-            this.reconcileWithCoderAndReviewer(project.name, slug, context),
-          cleanupWorktreesOnMerge: true,
-          now: this.nowFn(),
+        const { specRootPath: specRoot } = await resolveSpecTreeRoot(project.repoPath);
+        const archivedFolderName = await this.detectArchivedChangeFolderName(
+          project.repoPath,
+          input.slug,
+        );
+        let modified: string[] = [];
+        if (resolvedCommitSha) {
+          const fromRef = task.codeBaseSha?.trim() || `${resolvedCommitSha}~1`;
+          try {
+            modified = await listChangedLivingSpecPaths(
+              project.repoPath,
+              fromRef,
+              resolvedCommitSha,
+            );
+          } catch {
+            modified = [];
+          }
+        }
+        const mirror = this.getMirror(project.name);
+        const archived = await mirror.syncGate2MergeAndArchive({
+          specRootDir: specRoot,
+          changeSlug: input.slug,
+          archivedFolderName,
+          modifiedLivingSpecPaths: modified,
         });
+        specDocUrl = archived.archivedFolderToken
+          ? mirror.getFolderUrl(archived.archivedFolderToken)
+          : undefined;
       } catch (error) {
-        this.recordFailure(project.name, slug, 'single-repo-merge', error);
-        await this.markTaskBlocked(
-          project.name,
-          slug,
-          `Single-repository merge failed: ${errorMessage(error)}`,
-        );
-        return;
+        this.recordFailure(project.name, input.slug, 'cloud-docs-archive', error);
       }
 
-      if (result.status !== 'merged') {
-        await this.markTaskBlocked(
-          project.name,
-          slug,
-          `Merge paused: ${(result.contradictions ?? []).map((c) => c.reason).join('; ') || result.status}`,
-        );
-        return;
-      }
-
-      await this.finalizeMerged(project, slug, preMergeSha, result, targetBranch);
-    });
-  }
-
-  private async reconcileWithCoderAndReviewer(
-    projectId: string,
-    slug: string,
-    context: CodeReconciliationContext,
-  ): Promise<CodeReconciliationResult> {
-    const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readWorkflowState(projectId, slug);
-    const worktreePath = context.worktreePath;
-    await this.updateProgressCard(projectId, slug, {
-      stage: 'merging',
-      currentAction: `Reconciling with advanced ${context.targetBranch} via Coder + fresh Reviewer`,
-    });
-    const remark = [
-      `Post-advance merge reconciliation for workflow ${slug}.`,
-      `Target branch "${context.targetBranch}" advanced from ${context.previousMergeBaseSha} to ${context.latestBaseSha}.`,
-      context.hasGitConflicts
-        ? `Resolve Git conflicts in: ${context.conflictedFiles.join(', ')}.`
-        : 'No textual Git conflicts; re-verify every scenario against the merged code.',
-      'Reconcile strictly against the synced authoritative `<worktree>/spec/` and latest target-branch code, then re-run all tests until green.',
-    ].join('\n');
-
-    const projectOverrideConfig = this.store.readProjectOverrideConfig(projectId);
-    const effective = this.store.resolveEffectiveConfig(projectId, slug);
-    const handle = await startSpecApplySubagent({
-      specovoHome: this.store.homeDir,
-      globalConfig: this.globalAgentConfig(),
-      ...(projectOverrideConfig ? { projectOverrideConfig } : {}),
-      projectConfig: project,
-      taskState: task,
-      globalAdmins: this.store.readFeishuConfig().globalAdmins,
-      worktreePath,
-      bashExecutor: this.bashExecutor,
-      useHerdrSupervisor: this.options.useHerdrSupervisor ?? false,
-      ...(context.archiveRelativePath
-        ? { archivedChangeRelativePath: context.archiveRelativePath }
-        : {}),
-      models: withRoleBaseUrlModels(this.options.models, effective.workflow.subagent, () =>
-        this.store.getEffectiveEnv(),
-      ),
-      ...(this.options.subagentModel ? { subagentModel: this.options.subagentModel } : {}),
-      ...(this.options.safetyMaxRounds ? { safetyMaxRounds: this.options.safetyMaxRounds } : {}),
-      ...(this.options.heartbeatIntervalMs !== undefined
-        ? { heartbeatIntervalMs: this.options.heartbeatIntervalMs }
-        : {}),
-      onHeartbeat: (heartbeat) => this.onExecutionHeartbeat(projectId, slug, heartbeat, false),
-      gate2BugfixRemark: remark,
-    });
-    const result = await handle.result;
-    const verified =
-      result.status === 'ready_for_gate_2' && (result.reviewerReport?.passed ?? false);
-    return {
-      resolved: result.status === 'ready_for_gate_2',
-      verifiedByReviewer: verified,
-      summary:
-        result.status === 'ready_for_gate_2'
-          ? `Reconciled and re-verified by fresh Reviewer in ${result.roundsUsed} round(s).`
-          : `Reconciliation ${result.status}: ${result.errorMessage ?? `${result.reviewerReport?.mustFix.length ?? 0} Must Fix remaining`}`,
-    };
-  }
-
-  private async finalizeMerged(
-    project: ProjectConfig,
-    slug: string,
-    preMergeSha: string | null,
-    result: PairedMergeResult,
-    resolvedTargetBranch?: string,
-  ): Promise<void> {
-    const { specRootPath: specRoot } = await resolveSpecTreeRoot(project.repoPath);
-    let specDocUrl: string | undefined;
-    try {
-      const modified =
-        preMergeSha && result.codeCommitSha
-          ? await listChangedLivingSpecPaths(project.repoPath, preMergeSha, result.codeCommitSha)
-          : [];
-      const mirror = this.getMirror(project.name);
-      const archived = await mirror.syncGate2MergeAndArchive({
-        specRootDir: specRoot,
-        changeSlug: slug,
-        archivedFolderName: path.posix.basename(result.archiveRelativePath ?? slug),
-        modifiedLivingSpecPaths: modified,
+      await this.worktreeManager.teardownWorktree({
+        project,
+        slug: input.slug,
+        deleteBranch: true,
       });
-      specDocUrl = archived.archivedFolderToken
-        ? mirror.getFolderUrl(archived.archivedFolderToken)
-        : undefined;
-    } catch (error) {
-      this.recordFailure(project.name, slug, 'cloud-docs-archive', error);
-    }
 
-    const mergedTask = this.store.updateWorkflowState(project.name, slug, (current) => ({
-      ...current,
-      stage: 'merged',
-      ...(result.codeCommitSha ? { codeCommitSha: result.codeCommitSha } : {}),
-      updatedAt: this.nowFn().toISOString(),
-    }));
-    await this.stopTaskHerdrController(project.name, slug, mergedTask.threadId);
-    await this.orchestrator.detachWorkflowFromThread(project.name, mergedTask.threadId, slug);
-    const key = this.taskKey(project.name, slug);
-    this.botVerificationRounds.delete(key);
-    await this.updateProgressCard(project.name, slug, {
-      stage: 'merged',
-      currentAction: undefined,
-      reworkRound: undefined,
-      ...(specDocUrl ? { specDocUrl } : {}),
-    });
-    this.progressCards.get(key)?.stopHeartbeat();
-    await this.syncTaskOutbound(project.name, slug);
-    await this.postMergedDeliveryBroadcast({
-      project,
-      task: mergedTask,
-      targetBranch:
-        resolvedTargetBranch ??
-        mergedTask.codeTargetBranch ??
-        (await getSymbolicHeadBranch(project.repoPath)) ??
-        undefined,
-      codeCommitSha: result.codeCommitSha ?? mergedTask.codeCommitSha,
-      specDocUrl,
+      await this.stopTaskHerdrController(project.name, input.slug, task.threadId);
+      await this.orchestrator.detachWorkflowFromThread(project.name, task.threadId, input.slug);
+      this.dropApprovalSessions(project.name, input.slug);
+
+      const key = this.taskKey(project.name, input.slug);
+      this.botVerificationRounds.delete(key);
+
+      const nowIso = this.nowFn().toISOString();
+      const mergedTask = this.store.updateWorkflowState(project.name, input.slug, (current) => ({
+        ...current,
+        stage: 'merged',
+        ...(resolvedTargetBranch ? { codeTargetBranch: resolvedTargetBranch } : {}),
+        ...(resolvedCommitSha ? { codeCommitSha: resolvedCommitSha } : {}),
+        mergedAt: nowIso,
+        updatedAt: nowIso,
+      }));
+
+      await this.updateProgressCard(project.name, input.slug, {
+        stage: 'merged',
+        ...(resolvedTargetBranch ? { targetBranch: resolvedTargetBranch } : {}),
+        ...(resolvedCommitSha ? { codeCommitSha: resolvedCommitSha } : {}),
+        currentAction: undefined,
+        reworkRound: undefined,
+        pendingAbandonConfirm: false,
+        ...(specDocUrl ? { specDocUrl } : {}),
+      });
+      this.progressCards.get(key)?.stopHeartbeat();
+      await this.syncTaskOutbound(project.name, input.slug);
+      await this.postMergedDeliveryBroadcast({
+        project,
+        task: mergedTask,
+        ...(resolvedTargetBranch ? { targetBranch: resolvedTargetBranch } : {}),
+        ...(resolvedCommitSha ? { codeCommitSha: resolvedCommitSha } : {}),
+        ...(specDocUrl ? { specDocUrl } : {}),
+      });
+
+      return mergedTask;
     });
   }
 
@@ -1743,10 +1726,6 @@ export class GateWorkflowEngine {
   // ---------------------------------------------------------------------------
   // Async Subagent Completion & Herdr Supervision
   // ---------------------------------------------------------------------------
-
-  private globalAgentConfig(): GlobalAgentConfig {
-    return this.store.readGlobalConfig();
-  }
 
   private async ensureTaskHerdrController(
     project: ProjectConfig,
@@ -2182,26 +2161,14 @@ export class GateWorkflowEngine {
         `Workflow "${slug}" is not blocked (stage "${task.stage}").`,
       );
     }
-    if (task.approvalState.gate2?.status === 'approved') {
-      this.store.updateWorkflowState(projectId, slug, (current) => ({
-        ...current,
-        stage: 'merging',
-        updatedAt: this.nowFn().toISOString(),
-      }));
-      await this.updateProgressCard(projectId, slug, {
-        stage: 'merging',
-        errorSummary: undefined,
-        currentAction: 'Retrying single-repository merge',
-      });
-      await this.syncTaskOutbound(projectId, slug);
-      await this.runSingleRepoMerge(project, slug, task.approvalState.gate2.approvedBy ?? operatorId);
-      return;
-    }
-
     const worktreePath = this.worktreeManager.getWorktreePath(project.name, slug);
     const artifactsDirPath = this.worktreeManager.getArtifactsPath(project.name, slug);
-    const nextStage: WorkflowStage =
-      task.approvalState.gate1?.status === 'approved' ? 'coding' : 'intake';
+    const isPostAcceptanceMergeRetry = task.approvalState.gate2?.status === 'approved';
+    const nextStage: WorkflowStage = isPostAcceptanceMergeRetry
+      ? 'merging'
+      : task.approvalState.gate1?.status === 'approved'
+        ? 'coding'
+        : 'intake';
     this.store.updateWorkflowState(projectId, slug, (current) => ({
       ...current,
       stage: nextStage,
@@ -2210,9 +2177,11 @@ export class GateWorkflowEngine {
     await this.updateProgressCard(projectId, slug, {
       stage: nextStage,
       errorSummary: undefined,
-      currentAction: cleanGuidance
-        ? 'Retrying with supplemental thread guidance...'
-        : 'Retrying workflow execution...',
+      currentAction: isPostAcceptanceMergeRetry
+        ? 'Retrying spec-sync & merge via Orchestrator...'
+        : cleanGuidance
+          ? 'Retrying with supplemental thread guidance...'
+          : 'Retrying workflow execution...',
     });
     await this.syncTaskOutbound(projectId, slug);
 
@@ -2227,9 +2196,11 @@ export class GateWorkflowEngine {
     const retryPrompt = [
       `[System Retry Triggered for workflow \`${slug}\`]`,
       ...(cleanGuidance ? [`Guidance: ${cleanGuidance}`] : []),
-      nextStage === 'coding'
-        ? 'Resume implementation/verification in the existing worktree and submit the acceptance approval card when ready.'
-        : 'Resume planning in the existing worktree and submit the plan approval card when ready.',
+      nextStage === 'merging'
+        ? 'Complete spec-sync, merge onto the target branch cleanly, and call `specovo-bot finish` once verified.'
+        : nextStage === 'coding'
+          ? 'Resume implementation/verification in the existing worktree and submit the acceptance approval card when ready.'
+          : 'Resume planning in the existing worktree and submit the plan approval card when ready.',
     ].join('\n');
 
     const turn = await streamOrchestratorTurnInThread({
@@ -2339,6 +2310,35 @@ export class GateWorkflowEngine {
   // Progress card, thread replies & Dashboard helpers
   // ---------------------------------------------------------------------------
 
+  private buildProgressCardMeta(
+    projectId: string,
+    task: WorkflowState,
+  ): Partial<Omit<ThreadProgressCardState, 'projectId' | 'taskSlug' | 'requesterId'>> {
+    let coderSummary: string | undefined;
+    try {
+      const effective = this.store.resolveEffectiveConfig(projectId, task.slug);
+      const coder = effective.development.coder;
+      coderSummary = coder.model?.trim()
+        ? `${coder.harness}/${coder.model.trim()}`
+        : coder.harness;
+    } catch {
+      coderSummary = undefined;
+    }
+
+    const targetBranch = task.codeTargetBranch?.trim() || undefined;
+    const branch = task.branch?.trim() || task.codeBranch?.trim() || undefined;
+    const requesterLabel = task.requesterName?.trim() || undefined;
+    const codeCommitSha = task.codeCommitSha?.trim() || undefined;
+
+    return {
+      ...(targetBranch ? { targetBranch } : {}),
+      ...(branch ? { branch } : {}),
+      ...(requesterLabel ? { requesterLabel } : {}),
+      ...(coderSummary ? { coderSummary } : {}),
+      ...(codeCommitSha ? { codeCommitSha } : {}),
+    };
+  }
+
   public async ensureProgressCard(
     projectId: string,
     slug: string,
@@ -2349,7 +2349,9 @@ export class GateWorkflowEngine {
       return existing;
     }
     const task = this.store.readWorkflowState(projectId, slug);
-    const anchor = this.threadAnchors.get(key) ?? task.progressCardMessageId;
+    const persistedMessageId =
+      task.progressMessageId?.trim() || task.progressCardMessageId?.trim();
+    const anchor = this.threadAnchors.get(key) ?? persistedMessageId;
     if (!anchor) {
       this.logger.warn('No thread anchor registered for progress card', { projectId, slug });
       return undefined;
@@ -2362,8 +2364,11 @@ export class GateWorkflowEngine {
         ...(task.title ? { title: task.title } : {}),
         requesterId: task.requesterId,
         stage: task.stage,
+        ...this.buildProgressCardMeta(projectId, task),
       },
       replyToMessageId: anchor,
+      ...(task.progressCardId?.trim() ? { initialCardId: task.progressCardId.trim() } : {}),
+      ...(persistedMessageId ? { initialMessageId: persistedMessageId } : {}),
       getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
       onAbandonAndClose: ({ operatorId }) => {
         this.deferTaskJob(projectId, slug, 'abandon', () =>
@@ -2385,10 +2390,21 @@ export class GateWorkflowEngine {
     });
     this.progressCards.set(key, controller);
     const started = await controller.ensureStarted();
-    if (started.messageId && !task.progressCardMessageId) {
+    if (
+      (started.cardId && task.progressCardId !== started.cardId) ||
+      (started.messageId &&
+        (task.progressMessageId !== started.messageId ||
+          task.progressCardMessageId !== started.messageId))
+    ) {
       this.store.updateWorkflowState(projectId, slug, (current) => ({
         ...current,
-        progressCardMessageId: started.messageId,
+        ...(started.cardId ? { progressCardId: started.cardId } : {}),
+        ...(started.messageId
+          ? {
+              progressMessageId: started.messageId,
+              progressCardMessageId: started.messageId,
+            }
+          : {}),
       }));
     }
     return controller;
@@ -2400,8 +2416,12 @@ export class GateWorkflowEngine {
     patch: Partial<Omit<ThreadProgressCardState, 'projectId' | 'taskSlug' | 'requesterId'>>,
   ): Promise<void> {
     try {
+      const task = this.store.getWorkflowState(projectId, slug);
       const card = await this.ensureProgressCard(projectId, slug);
-      await card?.updateProgress(patch);
+      await card?.updateProgress({
+        ...(task ? this.buildProgressCardMeta(projectId, task) : {}),
+        ...patch,
+      });
     } catch (error) {
       this.logger.warn('Progress card update failed', {
         projectId,

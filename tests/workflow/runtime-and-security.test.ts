@@ -236,6 +236,26 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
           ...(started.codeTargetBranch ? { codeTargetBranch: started.codeTargetBranch } : {}),
         };
       },
+      finishBoundWorkflow: async (req) => {
+        try {
+          const finished = await runtimeRef.gate.finishWorkflow({
+            projectId: req.projectId,
+            slug: req.slug,
+            operatorId: req.senderId,
+            ...(req.targetBranch ? { targetBranch: req.targetBranch } : {}),
+            ...(req.commitSha ? { commitSha: req.commitSha } : {}),
+          });
+          return {
+            ok: true,
+            slug: finished.slug,
+            stage: 'merged',
+            ...(finished.codeTargetBranch ? { targetBranch: finished.codeTargetBranch } : {}),
+            ...(finished.codeCommitSha ? { commitSha: finished.codeCommitSha } : {}),
+          };
+        } catch (err) {
+          return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+      },
     });
     await botControl.start();
 
@@ -437,6 +457,64 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         ['card', 'approval', '--phase', 'plan', '--file', reviewJsonPath],
       );
       expect(dmAppr.ok).toBe(false);
+
+      // 5. `specovo-bot finish`: rejects DM scope, rejects unapproved workflow, and succeeds once approved!
+      const dmFinish = await botControl.executeArgs(
+        {
+          scope: 'dm',
+          senderId: 'ou_admin_root',
+          chatId: 'oc_p2p_admin',
+          threadId: 'oc_p2p_admin',
+          rootMessageId: 'om_dm_1',
+          messageId: 'om_dm_1',
+          exp: Date.now() + 60_000,
+        },
+        ['finish'],
+      );
+      expect(dmFinish.ok).toBe(false);
+
+      const unapprovedFinish = await botControl.executeArgs(boundClaims, ['finish']);
+      expect(unapprovedFinish.ok).toBe(false);
+      expect(unapprovedFinish.stderr).toContain('verified Project Maintainer approval');
+
+      // Record verified zero-code gate1 approval (no tasks.md) and call `specovo-bot finish --branch develop`
+      sb.store.updateWorkflowState('ctrl-proj', 'add-oauth', (cur) => ({
+        ...cur,
+        stage: 'merging',
+        approvalState: {
+          ...cur.approvalState,
+          gate1: {
+            status: 'approved',
+            approved: true,
+            approvedBy: 'ou_maint_a',
+            approvedByName: 'Maint A',
+            approvedAt: new Date().toISOString(),
+          },
+        },
+      }));
+      const finishOk = await botControl.executeArgs(boundClaims, [
+        'finish',
+        '--branch',
+        'develop',
+      ]);
+      expect(finishOk.ok).toBe(true);
+      const finishParsed = JSON.parse(finishOk.stdout) as {
+        ok: boolean;
+        workflow: string;
+        stage: string;
+        targetBranch?: string;
+        commitSha?: string;
+      };
+      expect(finishParsed.ok).toBe(true);
+      expect(finishParsed.workflow).toBe('add-oauth');
+      expect(finishParsed.stage).toBe('merged');
+      expect(finishParsed.targetBranch).toBe('develop');
+      expect(finishParsed.commitSha).toBeTruthy();
+
+      // Calling `specovo-bot finish` again when no active workflow remains returns a clean error!
+      const noActiveFinish = await botControl.executeArgs(boundClaims, ['finish']);
+      expect(noActiveFinish.ok).toBe(false);
+      expect(noActiveFinish.stderr).toContain('No active workflow');
     } finally {
       await runtimeRef.dispose();
       await botControl.close();

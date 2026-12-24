@@ -224,6 +224,15 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(seenWakePrompts[0]).toContain('[System Approval Verified]');
       expect(seenWakePrompts[0]).toContain('phase: plan');
 
+      // 4b. Attempting `finishWorkflow` BEFORE Maintainer acceptance approval (even with gate1 approved + tasks.md present) MUST fail closed!
+      await expect(
+        runtime.gate.finishWorkflow({
+          projectId: 'export-svc',
+          slug: 'add-csv-export',
+          operatorId: 'ou_maint_a',
+        }),
+      ).rejects.toThrow(/verified Project Maintainer approval/);
+
       // 5. Simulate coding commit inside the single flattened worktree and post Outcome Acceptance card
       await fs.writeFile(
         path.join(worktreePath, 'src', 'export.ts'),
@@ -260,8 +269,8 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(acceptSub.phase).toBe('acceptance');
       expect(acceptSub.approvalCardId).not.toBe(planSub.approvalCardId);
 
-      // 6. Maintainer clicks `[ Approve ]` on Acceptance Card -> Orchestrator runs `spec-sync`,
-      //    SingleRepoMerger merges onto `develop`, tears down worktree, and syncs `<repo>/spec/` Cloud Docs!
+      // 6. Maintainer clicks `[ Approve ]` on Acceptance Card -> transitions to `merging` and wakes Orchestrator
+      //    (Host does NOT auto-merge!). Orchestrator runs `spec-sync`, merges onto `develop`, and calls `finishWorkflow`!
       const acceptApproved = await runtime.handleCardAction({
         operator: { open_id: 'ou_maint_b', name: 'Carol Maintainer' },
         action: {
@@ -277,9 +286,33 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(seenWakePrompts[1]).toContain('[System Approval Verified]');
       expect(seenWakePrompts[1]).toContain('phase: acceptance');
 
+      // Host retired auto-merge: workflow stays `merging` until Orchestrator merges & invokes `specovo-bot finish`!
+      expect(sb.store.readWorkflowState('export-svc', 'add-csv-export').stage).toBe('merging');
+
+      // Orchestrator merges `specovo/add-csv-export` onto `develop` and calls `finishWorkflow` (`specovo-bot finish`)!
+      await runGit(sb.targetRepoPath, ['checkout', 'develop']);
+      await runGit(sb.targetRepoPath, [
+        'merge',
+        '--no-ff',
+        'specovo/add-csv-export',
+        '-m',
+        'merge(add-csv-export): merge approved change into develop',
+      ]);
+      const finishedState = await runtime.gate.finishWorkflow({
+        projectId: 'export-svc',
+        slug: 'add-csv-export',
+        operatorId: 'ou_maint_b',
+      });
+
       const mergedState = sb.store.readWorkflowState('export-svc', 'add-csv-export');
+      expect(finishedState.stage).toBe('merged');
       expect(mergedState.stage).toBe('merged');
+      expect(mergedState.mergedAt).toBeTruthy();
       expect(mergedState.codeCommitSha).toBeTruthy();
+      expect(mergedState.progressCardId).toBeTruthy();
+      expect(mergedState.progressMessageId).toBeTruthy();
+      expect(sb.feishu.pinnedMessageIds).toContain(mergedState.progressMessageId);
+      expect(sb.feishu.unpinnedMessageIds).toContain(mergedState.progressMessageId);
 
       // Target repository `develop` now carries BOTH the implemented code AND `<repo>/spec/` atomically!
       const targetCode = await fs.readFile(path.join(sb.targetRepoPath, 'src', 'export.ts'), 'utf8');
@@ -582,6 +615,15 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
 
+      // Calling `finishWorkflow` BEFORE Maintainer Plan approval MUST fail closed!
+      await expect(
+        runtime.gate.finishWorkflow({
+          projectId: 'docs-only-proj',
+          slug: 'bootstrap-baseline',
+          operatorId: 'ou_maint_a',
+        }),
+      ).rejects.toThrow(/verified Project Maintainer approval/);
+
       const approved = await runtime.handleCardAction({
         operator: { open_id: 'ou_maint_a', name: 'Maintainer A' },
         action: {
@@ -593,6 +635,22 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
       expect(approved.toast?.type).toBe('success');
       await runtime.gate.whenIdle();
+
+      // Zero-code approval transitions to `merging`; Orchestrator merges into `main` and calls `finishWorkflow`!
+      expect(sb.store.readWorkflowState('docs-only-proj', 'bootstrap-baseline').stage).toBe('merging');
+      await runGit(sb.targetRepoPath, ['checkout', 'main']);
+      await runGit(sb.targetRepoPath, [
+        'merge',
+        '--no-ff',
+        'specovo/bootstrap-baseline',
+        '-m',
+        'merge(bootstrap-baseline): merge zero-code baseline spec',
+      ]);
+      await runtime.gate.finishWorkflow({
+        projectId: 'docs-only-proj',
+        slug: 'bootstrap-baseline',
+        operatorId: 'ou_maint_a',
+      });
 
       const finalState = sb.store.readWorkflowState('docs-only-proj', 'bootstrap-baseline');
       expect(finalState.stage).toBe('merged');
@@ -678,9 +736,9 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
       expect(rogueAbandon.toast?.type).toBe('error');
 
-      // Requester (`ou_member_1`) CAN Abandon & Close, tearing down the flattened worktree cleanly!
+      // Requester (`ou_member_1`) initiates 2-step Abandon -> Step 1 shows confirmation without deleting worktree yet!
       const worktreePath = runtime.worktreeManager.getWorktreePath('guard-proj', 'red-blocker');
-      const okAbandon = await runtime.handleCardAction({
+      const step1Abandon = await runtime.handleCardAction({
         operator: { open_id: 'ou_member_1' },
         action: {
           value: {
@@ -690,10 +748,27 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
           },
         },
       });
+      expect(step1Abandon.toast?.type).toBe('warning');
+      expect(JSON.stringify(step1Abandon.card?.data)).toContain('Confirm Abandon');
+      await expect(fs.access(worktreePath)).resolves.toBeUndefined();
+
+      // Step 2: Confirm Abandon tears down worktree, marks abandoned, and Unpins Workflow Card!
+      const okAbandon = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        action: {
+          value: {
+            projectId: 'guard-proj',
+            taskSlug: 'red-blocker',
+            action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
+          },
+        },
+      });
       expect(okAbandon.toast?.type).toBe('info');
       await runtime.gate.whenIdle();
 
-      expect(sb.store.readWorkflowState('guard-proj', 'red-blocker').stage).toBe('abandoned');
+      const abandonedState = sb.store.readWorkflowState('guard-proj', 'red-blocker');
+      expect(abandonedState.stage).toBe('abandoned');
+      expect(sb.feishu.unpinnedMessageIds).toContain(abandonedState.progressMessageId);
       await expect(fs.access(worktreePath)).rejects.toThrow();
     } finally {
       await runtime.dispose();
@@ -1088,9 +1163,9 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(sb.store.readWorkflowState('restart-proj', 'restart-retry').stage).toBe('intake');
       expect(seenPrompts.some((p) => p.includes('[System Retry Triggered'))).toBe(true);
 
-      // 4. Requester clicks [ Abandon ] on pre-restart blocked Progress Card -> lazily re-hydrates, tears down worktree & marks abandoned!
+      // 4. Requester clicks 2-step [ Abandon ] -> [ Confirm Abandon ] on pre-restart blocked Workflow Card -> lazily re-hydrates, tears down worktree, marks abandoned & Unpins!
       const abandonWt = runtime2.worktreeManager.getWorktreePath('restart-proj', 'restart-abandon');
-      const abandonAfterRestart = await runtime2.handleCardAction({
+      const abandonStep1 = await runtime2.handleCardAction({
         operator: { open_id: 'ou_member_1', name: 'Alice Member' },
         action: {
           value: {
@@ -1100,9 +1175,24 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
           },
         },
       });
+      expect(abandonStep1.toast?.type).toBe('warning');
+      expect(JSON.stringify(abandonStep1.card?.data)).toContain('Confirm Abandon');
+
+      const abandonAfterRestart = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Alice Member' },
+        action: {
+          value: {
+            projectId: 'restart-proj',
+            taskSlug: 'restart-abandon',
+            action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
+          },
+        },
+      });
       expect(abandonAfterRestart.toast?.type).toBe('info');
       await runtime2.gate.whenIdle();
-      expect(sb.store.readWorkflowState('restart-proj', 'restart-abandon').stage).toBe('abandoned');
+      const restartAbandoned = sb.store.readWorkflowState('restart-proj', 'restart-abandon');
+      expect(restartAbandoned.stage).toBe('abandoned');
+      expect(sb.feishu.unpinnedMessageIds).toContain(restartAbandoned.progressMessageId);
       await expect(fs.access(abandonWt)).rejects.toThrow();
     } finally {
       await runtime2.dispose();
@@ -1208,7 +1298,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       // Still `merging` awaiting user arbitration because spec/changes/arb-sync-fix/ was not archived yet!
       expect(sb.store.readWorkflowState('arb-proj', 'arb-sync-fix').stage).toBe('merging');
 
-      // Requester replies in-thread with arbitration -> handleRoutedTurn auto-completes the pending merge!
+      // Requester replies in-thread with arbitration -> Orchestrator resolves & archives across turns WITHOUT premature host auto-merge!
       await runtime.handleRoutedTurn({
         projectId: 'arb-proj',
         chatId: 'oc_export_group',
@@ -1226,9 +1316,27 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
       await runtime.gate.whenIdle();
 
+      // Still `merging` until Orchestrator finishes Git merge onto `develop` and invokes `finishWorkflow`!
+      expect(sb.store.readWorkflowState('arb-proj', 'arb-sync-fix').stage).toBe('merging');
+
+      await runGit(sb.targetRepoPath, ['checkout', 'develop']);
+      await runGit(sb.targetRepoPath, [
+        'merge',
+        '--no-ff',
+        'specovo/arb-sync-fix',
+        '-m',
+        'merge(arb-sync-fix): merge arbitrated spec fix',
+      ]);
+      await runtime.gate.finishWorkflow({
+        projectId: 'arb-proj',
+        slug: 'arb-sync-fix',
+        operatorId: 'ou_maint_a',
+      });
+
       const merged = sb.store.readWorkflowState('arb-proj', 'arb-sync-fix');
       expect(merged.stage).toBe('merged');
       expect(merged.codeCommitSha).toBeTruthy();
+      expect(sb.feishu.unpinnedMessageIds).toContain(merged.progressMessageId);
       await expect(fs.access(wt)).rejects.toThrow();
 
       // Main-group headerless Merged Delivery Card was broadcast to project.chatId (`oc_export_group`)!

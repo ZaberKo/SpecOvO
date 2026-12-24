@@ -76,6 +76,26 @@ export type WorkflowStartResult =
     }
   | { readonly ok: false; readonly reason: string };
 
+export interface WorkflowFinishRequest {
+  readonly projectId: string;
+  readonly slug: string;
+  readonly chatId: string;
+  readonly threadId: string;
+  readonly senderId: string;
+  readonly targetBranch?: string;
+  readonly commitSha?: string;
+}
+
+export type WorkflowFinishResult =
+  | {
+      readonly ok: true;
+      readonly slug: string;
+      readonly stage: 'merged';
+      readonly targetBranch?: string;
+      readonly commitSha?: string;
+    }
+  | { readonly ok: false; readonly reason: string };
+
 export interface BotControlServerOptions {
   readonly store: SpecovoStore;
   readonly configPanel: ConfigPanelController;
@@ -89,6 +109,9 @@ export interface BotControlServerOptions {
   readonly startBoundWorkflow?: (
     request: WorkflowStartRequest,
   ) => Promise<WorkflowStartResult>;
+  readonly finishBoundWorkflow?: (
+    request: WorkflowFinishRequest,
+  ) => Promise<WorkflowFinishResult>;
   readonly logger?: WorkflowLogger;
 }
 
@@ -118,6 +141,8 @@ const SPECOVO_BOT_HELP = [
   '      Initialize/connect a project repository for this unbound group (Group Owner / Group Admin only).',
   '  start <workflow-slug> [--base <ref>]',
   '      Start a new workflow in this bound group thread with a semantic ASCII kebab-case slug and optional Git base ref (branch, tag, or commit; defaults to current HEAD).',
+  '  finish [--branch <target-branch>] [--commit <sha>]',
+  '      Finalize an approved, merged workflow in this bound group thread: sync Cloud Docs spec mirror, tear down worktree, detach thread, Unpin Workflow Card, refresh Project Board, and broadcast Merged delivery.',
 ].join('\n');
 
 export function resolveInternalSpecovoBotBinDir(): string {
@@ -412,6 +437,7 @@ export class BotControlServer {
   private readonly submitApprovalCard?: BotControlServerOptions['submitApprovalCard'];
   private readonly bindUnboundGroupProject?: BotControlServerOptions['bindUnboundGroupProject'];
   private readonly startBoundWorkflow?: BotControlServerOptions['startBoundWorkflow'];
+  private readonly finishBoundWorkflow?: BotControlServerOptions['finishBoundWorkflow'];
   private readonly logger?: WorkflowLogger;
 
   private readonly secretKey: Buffer = crypto.randomBytes(32);
@@ -425,6 +451,7 @@ export class BotControlServer {
     this.submitApprovalCard = options.submitApprovalCard;
     this.bindUnboundGroupProject = options.bindUnboundGroupProject;
     this.startBoundWorkflow = options.startBoundWorkflow;
+    this.finishBoundWorkflow = options.finishBoundWorkflow;
     this.logger = options.logger;
 
     const suffix = crypto.randomBytes(6).toString('hex');
@@ -580,7 +607,7 @@ export class BotControlServer {
   }
 
   /**
-   * Executes one of the 4 flat symmetric `specovo-bot` commands (`status`, `card`, `init`, `start`)
+   * Executes one of the 5 flat symmetric `specovo-bot` commands (`status`, `card`, `init`, `start`, `finish`)
    * with strict scope and deterministic `senderId` RBAC enforcement.
    */
   public async executeArgs(
@@ -603,6 +630,9 @@ export class BotControlServer {
       }
       if (cmd === 'start') {
         return await this.handleStart(claims, rest);
+      }
+      if (cmd === 'finish') {
+        return await this.handleFinish(claims, rest);
       }
       return {
         ok: false,
@@ -1251,6 +1281,87 @@ export class BotControlServer {
         ...(res.branch ? { branch: res.branch } : {}),
         ...(res.codeBaseRef ? { baseRef: res.codeBaseRef } : {}),
         ...(res.codeTargetBranch ? { targetBranch: res.codeTargetBranch } : {}),
+      }),
+    };
+  }
+
+  private async handleFinish(
+    claims: BotTurnTokenPayload,
+    args: readonly string[],
+  ): Promise<BotControlExecResult> {
+    if (claims.scope !== 'bound_group' || !claims.projectId) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr:
+          '`specovo-bot finish [--branch <target-branch>] [--commit <sha>]` can only be run inside a bound project group workflow thread.',
+      };
+    }
+    if (!this.finishBoundWorkflow) {
+      return { ok: false, stdout: '', stderr: 'Workflow finalizer is unavailable.' };
+    }
+
+    let targetBranch: string | undefined;
+    let commitSha: string | undefined;
+    for (let i = 0; i < args.length; ) {
+      const branchFlag = parseFlagOption(args, i, '--branch');
+      if (branchFlag) {
+        if ('error' in branchFlag) return { ok: false, stdout: '', stderr: branchFlag.error };
+        targetBranch = branchFlag.value;
+        i = branchFlag.nextIndex;
+        continue;
+      }
+      const commitFlag = parseFlagOption(args, i, '--commit');
+      if (commitFlag) {
+        if ('error' in commitFlag) return { ok: false, stdout: '', stderr: commitFlag.error };
+        commitSha = commitFlag.value;
+        i = commitFlag.nextIndex;
+        continue;
+      }
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Unexpected argument "${args[i]}". Usage: specovo-bot finish [--branch <target-branch>] [--commit <sha>]`,
+      };
+    }
+
+    const projectId = claims.projectId.trim();
+    const activeThreadWf = this.store
+      .listWorkflows(projectId)
+      .find(
+        (wf) =>
+          wf.threadId === claims.threadId &&
+          !TERMINAL_WORKFLOW_STAGES.has(wf.stage),
+      );
+    if (!activeThreadWf) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr:
+          'No active workflow is attached to this thread. Nothing to finish.',
+      };
+    }
+
+    const res = await this.finishBoundWorkflow({
+      projectId,
+      slug: activeThreadWf.slug,
+      chatId: claims.chatId,
+      threadId: claims.threadId,
+      senderId: claims.senderId,
+      ...(targetBranch ? { targetBranch } : {}),
+      ...(commitSha ? { commitSha } : {}),
+    });
+    if (!res.ok) {
+      return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
+    }
+    return {
+      ok: true,
+      stdout: JSON.stringify({
+        ok: true,
+        workflow: res.slug,
+        stage: res.stage,
+        ...(res.targetBranch ? { targetBranch: res.targetBranch } : {}),
+        ...(res.commitSha ? { commitSha: res.commitSha } : {}),
       }),
     };
   }

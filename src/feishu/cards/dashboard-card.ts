@@ -77,7 +77,7 @@ function stageBadge(stage: WorkflowStage): { label: string; color: CardKitV2TagC
     case "initializing":
       return { label: "Init", color: "neutral" };
     case "intake":
-      return { label: "Spec Intake", color: "blue" };
+      return { label: "Grill", color: "blue" };
     case "plan_review":
       return { label: "Plan Review", color: "yellow" };
     case "coding":

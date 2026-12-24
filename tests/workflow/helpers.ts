@@ -71,6 +71,7 @@ export interface FakeFeishuEnvironment {
   }>;
   readonly chatTabs: Map<string, Array<{ tab_id: string; tab_name: string; tab_type: string; doc?: string }>>;
   readonly pinnedMessageIds: string[];
+  readonly unpinnedMessageIds: string[];
   seedDocComments(fileToken: string, comments: StoredFakeComment[]): void;
   extractDocPlainText(docId: string): string;
 }
@@ -112,6 +113,7 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     Array<{ tab_id: string; tab_name: string; tab_type: string; doc?: string }>
   >();
   const pinnedMessageIds: string[] = [];
+  const unpinnedMessageIds: string[] = [];
 
   const client = {
     cardkit: {
@@ -416,6 +418,12 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
         return { code: 0, data: {} };
       }
 
+      const deletePinMatch = /^\/open-apis\/im\/v1\/pins\/([^/]+)$/.exec(req.url);
+      if (req.method === 'DELETE' && deletePinMatch?.[1]) {
+        unpinnedMessageIds.push(decodeURIComponent(deletePinMatch[1]));
+        return { code: 0, data: {} };
+      }
+
       const listTabsMatch = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/chat_tabs\/list_tabs$/.exec(req.url);
       if (req.method === 'GET' && listTabsMatch?.[1]) {
         const chatId = decodeURIComponent(listTabsMatch[1]);
@@ -517,6 +525,7 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     uploadedMedia,
     chatTabs,
     pinnedMessageIds,
+    unpinnedMessageIds,
     seedDocComments(fileToken, comments) {
       commentsByDoc.set(
         fileToken,

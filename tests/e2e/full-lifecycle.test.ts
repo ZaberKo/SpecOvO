@@ -67,6 +67,7 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
   const docs = new Map<string, { title: string; folderToken?: string; blocks: DocxBlockNode[] }>();
   const chatTabs = new Map<string, Array<{ tab_id: string; tab_name: string; tab_type: string; doc?: string }>>();
   const pinnedMessageIds: string[] = [];
+  const unpinnedMessageIds: string[] = [];
   const uploadedMedia: Array<{ fileToken: string; fileName: string; size: number }> = [];
 
   const wsClient: FeishuWsClientLike & { started: boolean; closed: boolean } = {
@@ -269,6 +270,11 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
         if (msgId) pinnedMessageIds.push(msgId);
         return { code: 0, data: {} };
       }
+      const unpinMatch = /^\/open-apis\/im\/v1\/pins\/([^/]+)$/.exec(req.url);
+      if (req.method === 'DELETE' && unpinMatch?.[1]) {
+        unpinnedMessageIds.push(decodeURIComponent(unpinMatch[1]));
+        return { code: 0, data: {} };
+      }
       const listTabs = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/chat_tabs\/list_tabs$/.exec(req.url);
       if (req.method === 'GET' && listTabs?.[1]) {
         const list = chatTabs.get(decodeURIComponent(listTabs[1])) ?? [];
@@ -364,6 +370,7 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
     docs,
     chatTabs,
     pinnedMessageIds,
+    unpinnedMessageIds,
     uploadedMedia,
   };
 }
@@ -840,7 +847,8 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       expect(hub.uploadedMedia).toHaveLength(1);
 
       // 8. Group Owner clicks `[ Approve ]` on Acceptance Card -> Orchestrator runs `spec-sync`,
-      //    SingleRepoMerger merges onto `main`, tears down worktree, updates Progress + Dashboard + Board Doc!
+      //    merges onto `main`, and runs `specovo-bot finish` to tear down worktree, Unpin Workflow Card,
+      //    update Dashboard + Board Doc, and broadcast Merged Delivery Card!
       faux.setResponses([
         async () => {
           await fs.mkdir(path.join(worktreePath, 'spec', 'specs', 'export'), { recursive: true });
@@ -866,8 +874,20 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
             '-m',
             'sync(add-csv-export): merge spec and archive change',
           ]);
-          return fauxAssistantMessage('Spec synced and merged cleanly into main.');
+          await runGit(boundProject.repoPath, ['checkout', 'main']);
+          await runGit(boundProject.repoPath, [
+            'merge',
+            '--no-ff',
+            'specovo/add-csv-export',
+            '-m',
+            'merge(add-csv-export): merge approved change into main',
+          ]);
+          return fauxAssistantMessage(
+            [fauxToolCall('bash', { command: 'specovo-bot finish --branch main' })],
+            { stopReason: 'toolUse' },
+          );
         },
+        fauxAssistantMessage('Spec synced, merged cleanly into main, and finished.'),
       ]);
 
       const acceptMsgId = runtimeRef.gate
@@ -890,7 +910,10 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
 
       const mergedState = store.readWorkflowState('export-svc', 'add-csv-export');
       expect(mergedState.stage).toBe('merged');
+      expect(mergedState.mergedAt).toBeTruthy();
       expect(mergedState.codeCommitSha).toBeTruthy();
+      expect(hub.pinnedMessageIds).toContain(mergedState.progressMessageId);
+      expect(hub.unpinnedMessageIds).toContain(mergedState.progressMessageId);
 
       const repoCsv = await fs.readFile(path.join(boundProject.repoPath, 'src', 'csv.ts'), 'utf8');
       expect(repoCsv).toContain('\\uFEFF');
@@ -1263,7 +1286,7 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       expect(wf1BeforeMerge.coder).toEqual({ harness: 'codex', model: 'o3-mini' });
       const canonicalThreadT1 = wf1BeforeMerge.threadId;
 
-      // 2. Maintainer approves `feat-v1` (zero-code -> direct spec-sync + merge!)
+      // 2. Maintainer approves `feat-v1` (zero-code -> Orchestrator runs spec-sync, merges into `main`, and runs `specovo-bot finish`!)
       faux.setResponses([
         async () => {
           await fs.mkdir(path.join(wt1, 'spec', 'specs', 'core'), { recursive: true });
@@ -1280,8 +1303,20 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
           ]);
           await runGit(wt1, ['add', '-A']);
           await runGit(wt1, ['commit', '-m', 'sync(feat-v1): merge v1 spec and archive']);
-          return fauxAssistantMessage('Synced and archived `feat-v1`.');
+          await runGit(repoPath, ['checkout', 'main']);
+          await runGit(repoPath, [
+            'merge',
+            '--no-ff',
+            'specovo/feat-v1',
+            '-m',
+            'merge(feat-v1): merge zero-code v1 spec into main',
+          ]);
+          return fauxAssistantMessage(
+            [fauxToolCall('bash', { command: 'specovo-bot finish --branch main' })],
+            { stopReason: 'toolUse' },
+          );
         },
+        fauxAssistantMessage('Synced, merged, and finished `feat-v1`.'),
       ]);
 
       const plan1MsgId = runtimeRef.gate
@@ -1305,6 +1340,8 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       const wf1Merged = store.readWorkflowState('multi-wf-app', 'feat-v1');
       expect(wf1Merged.stage).toBe('merged');
       expect(wf1Merged.codeCommitSha).toBeTruthy();
+      expect(hub.pinnedMessageIds).toContain(wf1Merged.progressMessageId);
+      expect(hub.unpinnedMessageIds).toContain(wf1Merged.progressMessageId);
 
       // Assert #1: Old worktree was removed cleanly!
       await expect(fs.access(wt1)).rejects.toThrow();

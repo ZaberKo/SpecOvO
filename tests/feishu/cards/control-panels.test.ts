@@ -1273,6 +1273,17 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(JSON.stringify(page2Res.card?.data)).toContain("Page **2** / 2");
     expect(JSON.stringify(page2Res.card?.data)).toContain("active-task-1");
 
+    // Verify `intake` stage renders "Grill" badge (never "Spec Intake") on the Project Board Card
+    const grillDash = buildProjectDashboardCard({
+      project: store.readProjectConfig("demo-app"),
+      tasks: [makeTask({ slug: "grill-req", stage: "intake" })],
+      tab: "active",
+      page: 1,
+      webOrigin: "https://feishu.cn",
+    });
+    expect(JSON.stringify(grillDash)).toContain("<text_tag color='blue'>Grill</text_tag>");
+    expect(JSON.stringify(grillDash)).not.toContain("Spec Intake");
+
     // 4. `[ Project Config ]` shortcut triggers callback
     const openCfgRes = await dashboard.handleCardAction({
       operator: { open_id: "ou_member_1" },

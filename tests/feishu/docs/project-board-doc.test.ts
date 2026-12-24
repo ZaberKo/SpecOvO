@@ -189,6 +189,12 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
         coder: { harness: "claude", model: "claude-sonnet-4-6" },
       }),
       makeWorkflow({
+        slug: "grill-intake",
+        title: "Voice Notes Grill",
+        stage: "intake",
+        codeBranch: "specovo/grill-intake",
+      }),
+      makeWorkflow({
         slug: "csv-export",
         title: "Streaming CSV Export",
         stage: "merged",
@@ -208,8 +214,10 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
     expect(built.title).toBe("Project Board · evoclass-viewer");
     const serialized = JSON.stringify(built.blocks);
     expect(serialized).toContain("Awaiting Approval (1)");
-    expect(serialized).toContain("Active Workflows (1)");
+    expect(serialized).toContain("Active Workflows (2)");
     expect(serialized).toContain("Recent History (1)");
+    expect(serialized).toContain("[Grill]");
+    expect(serialized).not.toContain("Spec Intake");
     expect(serialized).toContain("https://feishu.cn/docx/doxcn_oauth_plan");
     expect(serialized).toContain("https://feishu.cn/docx/doxcn_csv_gate2");
     expect(serialized).toContain("specovo/oauth-login (base: main)");

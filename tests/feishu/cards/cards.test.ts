@@ -31,8 +31,23 @@ function createMockCardKitClient() {
   const streamedContents: Array<{ cardId: string; elementId: string; content: string }> = [];
   const threadReplies: Array<{ messageId: string; msgType: string; content: string }> = [];
   const dmsCreated: Array<{ receiveId: string; msgType: string; content: string }> = [];
+  const pinnedMessageIds: string[] = [];
+  const unpinnedMessageIds: string[] = [];
 
   const client = {
+    request: vi.fn(async (req: { method?: string; url?: string; data?: Record<string, unknown> }) => {
+      if (req.method === "POST" && req.url === "/open-apis/im/v1/pins") {
+        const msgId = String(req.data?.message_id ?? "");
+        if (msgId) pinnedMessageIds.push(msgId);
+        return { code: 0, data: {} };
+      }
+      const unpinMatch = req.url ? /^\/open-apis\/im\/v1\/pins\/([^/]+)$/.exec(req.url) : null;
+      if (req.method === "DELETE" && unpinMatch?.[1]) {
+        unpinnedMessageIds.push(decodeURIComponent(unpinMatch[1]));
+        return { code: 0, data: {} };
+      }
+      return { code: 0, data: {} };
+    }),
     cardkit: {
       v1: {
         card: {
@@ -128,6 +143,8 @@ function createMockCardKitClient() {
     streamedContents,
     threadReplies,
     dmsCreated,
+    pinnedMessageIds,
+    unpinnedMessageIds,
   };
 }
 
@@ -464,7 +481,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(checklist[0]?.completed).toBe(true);
       expect(checklist[1]?.completed).toBe(false);
 
-      const onPauseSpy = vi.fn();
       const onAbandonSpy = vi.fn();
 
       const controller = new ThreadProgressCardController({
@@ -476,33 +492,49 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         initialState: {
           projectId: "order-svc",
           taskSlug: "add-export",
+          title: "Add CSV Export",
           requesterId: "ou_requester",
+          requesterLabel: "Alice Dev",
+          targetBranch: "dev",
+          coderSummary: "claude/sonnet-4-6",
           stage: "coding",
           currentAction: "Running Coder (cc)",
-          reworkRound: { current: 1, max: 3 },
+          reworkRound: { current: 2, max: 3 },
           reviewDocUrl: "https://feishu.cn/docx/gate1_doc",
           checklist,
         },
       });
 
-      const { cardId } = await controller.ensureStarted();
-      // Strictly 1 thread message sent (the single persistent progress card)
+      const { cardId, messageId } = await controller.ensureStarted();
+      // Strictly 1 thread message sent (the single persistent Workflow Card) and auto-Pinned!
       expect(mock.threadReplies).toHaveLength(1);
+      expect(messageId).toBeTruthy();
+      expect(mock.pinnedMessageIds).toEqual([messageId]);
       expect(controller.isHeartbeatRunning()).toBe(true);
 
-      // Verify headerless pure-white Linear progress card: omitted header, topbar with stage pill,
-      // clean status + rework meta, collapsed `tasks.md` checklist (`Tasks (1 / 3)`), and bordered tiny buttons
+      // Verify headerless pure-white vertical Linear Workflow Card: omitted header, topbar with
+      // Workflow + Coding pills, compact metadata subtitle, vertical 5-step stepper container,
+      // collapsed `tasks.md` checklist (`Tasks (1 / 3)`), and bordered tiny buttons
       const initialCard = mock.createdCards.get(cardId)!;
       expect(initialCard.header).toBeUndefined();
       expect(initialCard.config?.summary?.content).toContain("add-export");
       expect(JSON.stringify(initialCard)).not.toContain("Pause & Revise Requirement");
       expect(JSON.stringify(initialCard)).not.toContain("Remind Maintainer");
+      expect(JSON.stringify(initialCard)).not.toContain("Spec Intake");
       expect(initialCard.body.elements[0]?.element_id).toBe("prog_topbar");
-      expect(initialCard.body.elements[1]).toMatchObject({ tag: "hr", element_id: "prog_hr" });
+      expect(initialCard.body.elements.some((el) => el.tag === "hr" && el.element_id === "prog_hr")).toBe(true);
+      expect(JSON.stringify(initialCard.body.elements[0])).toContain(
+        "<text_tag color='indigo'>Workflow</text_tag>",
+      );
       expect(JSON.stringify(initialCard.body.elements[0])).toContain(
         "<text_tag color='blue'>Coding</text_tag>",
       );
-      expect(JSON.stringify(initialCard)).toContain("Reviewer auto-rework 1/3");
+      expect(JSON.stringify(initialCard)).toContain("target `dev`");
+      expect(JSON.stringify(initialCard)).toContain("coder `claude/sonnet-4-6`");
+      expect(JSON.stringify(initialCard)).toContain("rework r2/3");
+      expect(JSON.stringify(initialCard)).toContain("Coding (1/3 tasks)");
+      expect(JSON.stringify(initialCard)).toContain("Grill");
+      expect(JSON.stringify(initialCard)).toContain("Acceptance & Merge");
       const actionsRow = initialCard.body.elements.find(
         (el) => el.element_id === "progress_actions",
       );
@@ -529,7 +561,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(fourMinCard.header).toBeUndefined();
       expect(JSON.stringify(fourMinCard)).toContain("4m 00s");
 
-      // WHEN an unrelated group member (neither requester nor Maintainer) clicks `[ Abandon & Close ]`
+      // WHEN an unrelated group member (neither requester nor Maintainer) clicks `[ Abandon ]`
       const unauthorizedRes = await controller.handleCardAction({
         operator: { open_id: "ou_unrelated_member" },
         action: {
@@ -548,8 +580,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(controller.getState().stage).toBe("coding");
       expect(controller.isHeartbeatRunning()).toBe(true);
 
-      // WHEN the authorized requester clicks `[ Abandon & Close ]`
-      const authorizedAbandon = await controller.handleCardAction({
+      // WHEN the authorized requester clicks `[ Abandon ]` (Step 1 of 2-step confirmation)
+      const step1Abandon = await controller.handleCardAction({
         operator: { open_id: "ou_requester" },
         action: {
           value: {
@@ -559,10 +591,53 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
           },
         },
       });
-      expect(authorizedAbandon.toast?.type).toBe("info");
+      expect(step1Abandon.toast?.type).toBe("warning");
+      expect(onAbandonSpy).not.toHaveBeenCalled();
+      expect(controller.getState().pendingAbandonConfirm).toBe(true);
+      expect(controller.isHeartbeatRunning()).toBe(true);
+      expect(JSON.stringify(step1Abandon.card?.data)).toContain("Confirm Abandon");
+
+      // Clicking `[ Cancel ]` clears confirmation without abandoning!
+      const cancelAbandon = await controller.handleCardAction({
+        operator: { open_id: "ou_requester" },
+        action: {
+          value: {
+            projectId: "order-svc",
+            taskSlug: "add-export",
+            action: PROGRESS_CARD_ACTIONS.CANCEL_ABANDON,
+          },
+        },
+      });
+      expect(cancelAbandon.toast?.type).toBe("info");
+      expect(controller.getState().pendingAbandonConfirm).toBe(false);
+      expect(onAbandonSpy).not.toHaveBeenCalled();
+
+      // Re-click `[ Abandon ]` -> `[ Confirm Abandon ]` executes abandon and Unpins card!
+      await controller.handleCardAction({
+        operator: { open_id: "ou_requester" },
+        action: {
+          value: {
+            projectId: "order-svc",
+            taskSlug: "add-export",
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+          },
+        },
+      });
+      const confirmedAbandon = await controller.handleCardAction({
+        operator: { open_id: "ou_requester" },
+        action: {
+          value: {
+            projectId: "order-svc",
+            taskSlug: "add-export",
+            action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
+          },
+        },
+      });
+      expect(confirmedAbandon.toast?.type).toBe("info");
       expect(onAbandonSpy).toHaveBeenCalledOnce();
       expect(controller.getState().stage).toBe("abandoned");
       expect(controller.isHeartbeatRunning()).toBe(false);
+      expect(mock.unpinnedMessageIds).toEqual([messageId]);
 
       controller.dispose();
     });
@@ -645,9 +720,11 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       });
       expect(controller.getState().stage).toBe("coding");
 
-      // 4. Gate-2 Merge archives card cleanly with final Cloud Doc links and ZERO buttons / ZERO `[ Revert ]` button!
+      // 4. Gate-2 Merge archives card cleanly with final Cloud Doc links, Unpins, and ZERO buttons / ZERO `[ Revert ]` button!
       const mergedCard = await controller.updateProgress({
         stage: "merged",
+        targetBranch: "dev",
+        codeCommitSha: "a1b2c3d4e5f6",
         specDocUrl: "https://feishu.cn/docx/spec_export",
         verificationDocUrl: "https://feishu.cn/docx/gate2_report",
       });
@@ -656,11 +733,23 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         "<text_tag color='green'>Merged</text_tag>",
       );
       const mergedSerialized = JSON.stringify(mergedCard);
+      expect(mergedSerialized).toContain("merged `dev` @ `a1b2c3d`");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/spec_export");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/gate2_report");
       expect(mergedSerialized).not.toMatch(/revert/i);
       expect(mergedSerialized).not.toContain('"tag":"button"');
       expect(mergedCard.body.elements.some((el) => el.element_id === "progress_actions")).toBe(false);
+      expect(mock.unpinnedMessageIds).toEqual([controller.getMessageId()]);
+
+      // Verify Grill stage renders "Grill" pill and never "Spec Intake"
+      const grillCard = buildThreadProgressCard({
+        projectId: "order-svc",
+        taskSlug: "add-export",
+        requesterId: "ou_req",
+        stage: "intake",
+      });
+      expect(JSON.stringify(grillCard)).toContain("<text_tag color='blue'>Grill</text_tag>");
+      expect(JSON.stringify(grillCard)).not.toContain("Spec Intake");
 
       controller.dispose();
     });

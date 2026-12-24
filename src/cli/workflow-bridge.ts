@@ -295,6 +295,29 @@ export function createDaemonWorkflowHandlers(
           startingWorkflowThreads.delete(threadLockKey);
         }
       },
+      finishBoundWorkflow: async (req) => {
+        if (!runtimeRef) {
+          return { ok: false, reason: 'Workflow runtime is not ready yet.' };
+        }
+        try {
+          const finished = await runtimeRef.gate.finishWorkflow({
+            projectId: req.projectId,
+            slug: req.slug,
+            operatorId: req.senderId,
+            ...(req.targetBranch ? { targetBranch: req.targetBranch } : {}),
+            ...(req.commitSha ? { commitSha: req.commitSha } : {}),
+          });
+          return {
+            ok: true,
+            slug: finished.slug,
+            stage: 'merged',
+            ...(finished.codeTargetBranch ? { targetBranch: finished.codeTargetBranch } : {}),
+            ...(finished.codeCommitSha ? { commitSha: finished.codeCommitSha } : {}),
+          };
+        } catch (error) {
+          return { ok: false, reason: describeError(error) };
+        }
+      },
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
     await botControl.start();

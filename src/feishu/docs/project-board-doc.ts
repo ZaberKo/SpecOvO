@@ -103,7 +103,7 @@ function stageDisplayName(stage: WorkflowStage): string {
     case "initializing":
       return "Initializing";
     case "intake":
-      return "Spec Intake";
+      return "Grill";
     case "plan_review":
       return "Plan Review";
     case "coding":
@@ -111,7 +111,7 @@ function stageDisplayName(stage: WorkflowStage): string {
     case "verifying":
       return "Verifying";
     case "outcome_review":
-      return "Outcome Review";
+      return "Acceptance";
     case "merging":
       return "Merging";
     case "merged":

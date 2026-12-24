@@ -24,11 +24,21 @@ export const PROGRESS_CARD_ACTIONS = {
   /** @deprecated Retained for legacy card callbacks; Approvals now post directly in-thread. */
   REMIND_MAINTAINER: "progress.remind_maintainer",
   ABANDON_AND_CLOSE: "progress.abandon_and_close",
+  CONFIRM_ABANDON: "progress.confirm_abandon",
+  CANCEL_ABANDON: "progress.cancel_abandon",
   RETRY: "progress.retry",
 } as const;
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 export const DEFAULT_REMIND_COOLDOWN_MS = 30 * 60_000;
+
+const TERMINAL_PROGRESS_STAGES: ReadonlySet<ChangeLifecycleStage> = new Set([
+  "merged",
+  "abandoned",
+  "reverted",
+]);
+
+const CARDKIT_REHYDRATE_SEQUENCE_EPOCH_MS = 1_700_000_000_000;
 
 export interface TaskChecklistItem {
   id?: string;
@@ -41,7 +51,13 @@ export interface ThreadProgressCardState {
   taskSlug: string;
   title?: string;
   requesterId: string;
+  requesterLabel?: string;
   stage: ChangeLifecycleStage;
+  targetBranch?: string;
+  branch?: string;
+  coderSummary?: string;
+  codeCommitSha?: string;
+  pendingAbandonConfirm?: boolean;
   currentAction?: string;
   elapsedSeconds?: number;
   reworkRound?: {
@@ -110,17 +126,17 @@ function stagePresentation(stage: ChangeLifecycleStage): {
       };
     case "intake":
       return {
-        badge: "Spec Intake & Planning",
-        pillLabel: "Spec Intake",
+        badge: "Grill",
+        pillLabel: "Grill",
         pillColor: "blue",
-        defaultStatus: "Refining requirements inside the workflow worktree",
+        defaultStatus: "Aligning requirements inside workflow worktree",
       };
     case "plan_review":
       return {
         badge: "Plan Review",
         pillLabel: "Plan Review",
         pillColor: "yellow",
-        defaultStatus: "Approval Card posted in-thread — awaiting Project Maintainer sign-off",
+        defaultStatus: "Approval Card posted in-thread — awaiting Maintainer sign-off",
       };
     case "coding":
       return {
@@ -141,14 +157,14 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Outcome Acceptance",
         pillLabel: "Acceptance",
         pillColor: "orange",
-        defaultStatus: "Acceptance Card posted in-thread — awaiting Project Maintainer sign-off",
+        defaultStatus: "Acceptance Card posted in-thread — awaiting Maintainer sign-off",
       };
     case "merging":
       return {
         badge: "Merging",
         pillLabel: "Merging",
         pillColor: "turquoise",
-        defaultStatus: "Merging specification and code changes into target branch",
+        defaultStatus: "Syncing specification and merging into target branch",
       };
     case "merged":
       return {
@@ -162,14 +178,14 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Abandoned & Closed",
         pillLabel: "Abandoned",
         pillColor: "neutral",
-        defaultStatus: "Workflow closed without modifying target branch",
+        defaultStatus: "Workflow closed and worktree deleted",
       };
     case "reverted":
       return {
         badge: "Reverted",
         pillLabel: "Reverted",
         pillColor: "neutral",
-        defaultStatus: "Merged commit reverted cleanly via Project Dashboard",
+        defaultStatus: "Merged commit reverted cleanly via Project Board",
       };
     case "blocked":
       return {
@@ -181,15 +197,125 @@ function stagePresentation(stage: ChangeLifecycleStage): {
   }
 }
 
+function resolveBlockedStepIndex(state: ThreadProgressCardState): number {
+  const errLower = (state.errorSummary ?? "").toLowerCase();
+  if (errLower.includes("merge") || errLower.includes("sync")) {
+    return 4;
+  }
+  if (errLower.includes("verif") || errLower.includes("review")) {
+    return 3;
+  }
+  if (
+    (state.checklist && state.checklist.length > 0) ||
+    (state.reworkRound && state.reworkRound.current > 0)
+  ) {
+    return 2;
+  }
+  return 2;
+}
+
+function buildVerticalStepperMarkdown(
+  state: ThreadProgressCardState,
+  statusText: string,
+): string {
+  const checklist = state.checklist ?? [];
+  const doneCount = checklist.filter((item) => item.completed).length;
+  const codingStepLabel =
+    checklist.length > 0 ? `Coding (${doneCount}/${checklist.length} tasks)` : "Coding";
+
+  const stepLabels = [
+    "Grill",
+    "Plan Review",
+    codingStepLabel,
+    "Verifying",
+    "Acceptance & Merge",
+  ] as const;
+
+  if (state.stage === "abandoned") {
+    return "<font color='grey'>✕</font> **Abandoned** — Workflow closed and worktree deleted";
+  }
+
+  if (state.stage === "merged") {
+    return [
+      `<font color='green'>✓</font> <font color='grey'>${stepLabels[0]}</font>`,
+      `<font color='green'>✓</font> <font color='grey'>${stepLabels[1]}</font>`,
+      `<font color='green'>✓</font> <font color='grey'>${stepLabels[2]}</font>`,
+      `<font color='green'>✓</font> <font color='grey'>${stepLabels[3]}</font>`,
+      `<font color='green'>✓</font> **Merged** — ${statusText}`,
+    ].join("\n");
+  }
+
+  if (state.stage === "reverted") {
+    return [
+      `<font color='green'>✓</font> <font color='grey'>${stepLabels[0]}</font>`,
+      `<font color='green'>✓</font> <font color='grey'>${stepLabels[1]}</font>`,
+      `<font color='green'>✓</font> <font color='grey'>${stepLabels[2]}</font>`,
+      `<font color='green'>✓</font> <font color='grey'>${stepLabels[3]}</font>`,
+      `<font color='grey'>↺</font> **Reverted** — ${statusText}`,
+    ].join("\n");
+  }
+
+  if (state.stage === "blocked") {
+    const blockedIdx = resolveBlockedStepIndex(state);
+    return stepLabels
+      .map((label, idx) => {
+        if (idx < blockedIdx) {
+          return `<font color='green'>✓</font> <font color='grey'>${label}</font>`;
+        }
+        if (idx === blockedIdx) {
+          return `<font color='red'>▲</font> **${label} (Blocked)**`;
+        }
+        return `<font color='grey'>○ ${label}</font>`;
+      })
+      .join("\n");
+  }
+
+  let activeIdx = 0;
+  switch (state.stage) {
+    case "initializing":
+    case "intake":
+      activeIdx = 0;
+      break;
+    case "plan_review":
+      activeIdx = 1;
+      break;
+    case "coding":
+      activeIdx = 2;
+      break;
+    case "verifying":
+      activeIdx = 3;
+      break;
+    case "outcome_review":
+    case "merging":
+      activeIdx = 4;
+      break;
+  }
+
+  return stepLabels
+    .map((label, idx) => {
+      if (idx < activeIdx) {
+        return `<font color='green'>✓</font> <font color='grey'>${label}</font>`;
+      }
+      if (idx === activeIdx) {
+        return `<font color='blue'>●</font> **${label}** — ${statusText}`;
+      }
+      return `<font color='grey'>○ ${label}</font>`;
+    })
+    .join("\n");
+}
+
 /**
  * Build the headerless pure-white Linear-grade single persistent CardKit JSON 2.0 (`"schema": "2.0"`)
- * progress card:
+ * **Workflow Card**:
  * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
- * - Top bar (`column_set`): bold title/slug on the left, right-aligned inline `<text_tag>` stage pill +
- *   `notation` elapsed timer (`1m 24s`)
- * - Clean status line (or red-bordered error container when `blocked`), collapsible `Tasks (done / total)`
- *   panel (`expanded: false`) when `checklist` exists, and compact bordered `tiny` action buttons
- *   (`[ Review Doc ↗ ]`, `[ Retry ]`, `[ Abandon ]`); clean `Merged` archive exposes zero buttons.
+ * - Top bar (`column_set`): inline `Workflow` `<text_tag>` badge + bold title/slug on the left,
+ *   right-aligned `notation` elapsed timer (`1m 24s`, when running) + stage `<text_tag>` pill
+ * - Compact `notation` metadata subtitle (`target \`dev\``, requester, coder summary, rework round, doc links)
+ * - Vertical Linear 5-step progression container (`Grill`, `Plan Review`, `Coding`, `Verifying`,
+ *   `Acceptance & Merge`) designed for narrow ~380-420px Feishu sub-thread sidebars
+ * - Red-bordered error container when `blocked`, collapsible `Tasks (done / total)` panel (`expanded: false`)
+ *   when `checklist` exists, 2-step inline `[ Abandon ]` -> `[ Confirm Abandon ]` / `[ Cancel ]` confirmation box,
+ *   and compact bordered `tiny` buttons; clean `Merged` archive exposes zero buttons.
  */
 export function buildThreadProgressCard(state: ThreadProgressCardState): CardKitV2Card {
   const meta = stagePresentation(state.stage);
@@ -198,7 +324,9 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     state.title?.trim() && state.title.trim() !== state.taskSlug
       ? escapeCardMarkdownText(state.title.trim())
       : "";
-  const topBarTitle = safeTitle ? `**${safeTitle}** \`${safeSlug}\`` : `**${safeSlug}**`;
+  const displayTitle = safeTitle || safeSlug;
+  const slugSuffix = safeTitle ? `\n\`${safeSlug}\`` : "";
+  const topBarTitle = `${formatMarkdownTextTag("Workflow", "indigo")} **${displayTitle}**${slugSuffix}`;
 
   const statusText =
     state.stage === "blocked" && state.errorSummary?.trim()
@@ -216,7 +344,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       tag: "column",
       width: "weighted",
       weight: 1,
-      vertical_align: "center",
+      vertical_align: "top",
       elements: [
         {
           tag: "markdown",
@@ -230,7 +358,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
           {
             tag: "column" as const,
             width: "auto" as const,
-            vertical_align: "center" as const,
+            vertical_align: "top" as const,
             horizontal_align: "right" as const,
             elements: [
               {
@@ -247,7 +375,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     {
       tag: "column",
       width: "auto",
-      vertical_align: "center",
+      vertical_align: "top",
       horizontal_align: "right",
       elements: [
         {
@@ -260,12 +388,43 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     },
   ];
 
+  // Compact ` · `-joined metadata subtitle
   const metaParts: string[] = [];
-  if (state.reworkRound && state.reworkRound.current > 0) {
+  const cleanTarget = state.targetBranch?.trim();
+  const cleanBranch = state.branch?.trim();
+  const cleanSha = state.codeCommitSha?.trim();
+  if (state.stage === "merged") {
+    if (cleanTarget && cleanSha) {
+      metaParts.push(
+        `merged \`${escapeCardMarkdownText(cleanTarget)}\` @ \`${escapeCardMarkdownText(cleanSha.slice(0, 7))}\``,
+      );
+    } else if (cleanTarget) {
+      metaParts.push(`merged \`${escapeCardMarkdownText(cleanTarget)}\``);
+    } else if (cleanSha) {
+      metaParts.push(`merged @ \`${escapeCardMarkdownText(cleanSha.slice(0, 7))}\``);
+    }
+  } else if (cleanTarget) {
+    metaParts.push(`target \`${escapeCardMarkdownText(cleanTarget)}\``);
+  } else if (cleanBranch) {
+    metaParts.push(`branch \`${escapeCardMarkdownText(cleanBranch)}\``);
+  }
+
+  if (state.requesterLabel?.trim()) {
+    metaParts.push(escapeCardMarkdownText(state.requesterLabel.trim()));
+  }
+
+  if (
+    state.coderSummary?.trim() &&
+    (state.stage === "coding" || state.stage === "verifying")
+  ) {
+    metaParts.push(`coder \`${escapeCardMarkdownText(state.coderSummary.trim())}\``);
+  }
+
+  if (state.reworkRound && state.reworkRound.current > 1) {
     metaParts.push(
       state.reworkRound.max !== undefined
-        ? `Reviewer auto-rework ${state.reworkRound.current}/${state.reworkRound.max}`
-        : `Round ${state.reworkRound.current}`,
+        ? `rework r${state.reworkRound.current}/${state.reworkRound.max}`
+        : `rework r${state.reworkRound.current}`,
     );
   }
 
@@ -283,16 +442,12 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     } else if (reviewUrl) {
       docLinks.push(`[Final Review Doc](${reviewUrl})`);
     }
-  } else {
-    if (specUrl && specUrl !== reviewUrl) {
-      docLinks.push(`[Spec Folder](${specUrl})`);
-    }
+  } else if (specUrl && specUrl !== reviewUrl) {
+    docLinks.push(`[Spec Folder](${specUrl})`);
   }
 
-  if (docLinks.length > 0) {
+  if (state.stage !== "merged" && docLinks.length > 0) {
     metaParts.push(docLinks.join(" · "));
-  } else if (state.stage === "blocked") {
-    metaParts.push("Tap **Retry** (Maintainer) or reply in-thread with guidance");
   }
 
   const elements: CardKitV2Element[] = [
@@ -303,50 +458,67 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       horizontal_spacing: "small",
       columns: topBarColumns,
     },
+    ...(metaParts.length > 0
+      ? [
+          {
+            tag: "markdown" as const,
+            element_id: "progress_meta",
+            text_size: "notation" as const,
+            content: metaParts.join(" · "),
+          },
+        ]
+      : []),
     {
       tag: "hr",
       element_id: "prog_hr",
     },
+    buildLinearContainer({
+      elementId: "prog_stepper",
+      borderColor: state.stage === "merged" ? "green" : "grey",
+      cornerRadius: "8px",
+      padding: "8px 12px",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: "progress_summary",
+          content: buildVerticalStepperMarkdown(state, statusText),
+        },
+      ],
+    }),
+    ...(state.stage === "merged" && docLinks.length > 0
+      ? [
+          {
+            tag: "markdown" as const,
+            element_id: "prog_doc_links",
+            text_size: "notation" as const,
+            content: docLinks.join(" · "),
+          },
+        ]
+      : []),
   ];
 
   if (state.stage === "blocked") {
-    const errorElements: CardKitV2NonFormElement[] = [
-      {
-        tag: "markdown",
-        element_id: "progress_summary",
-        content: statusText,
-      },
-    ];
-    if (metaParts.length > 0) {
-      errorElements.push({
-        tag: "markdown",
-        element_id: "progress_meta",
-        text_size: "notation",
-        content: metaParts.join(" · "),
-      });
-    }
     elements.push(
       buildLinearContainer({
         elementId: "prog_error_box",
         borderColor: "red",
-        padding: "8px 12px 8px 12px",
-        elements: errorElements,
+        cornerRadius: "8px",
+        padding: "8px 12px",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "prog_error_md",
+            content: statusText,
+          },
+          {
+            tag: "markdown",
+            element_id: "prog_error_hint",
+            text_size: "notation",
+            content: "Tap **Retry** (Maintainer) or reply in-thread with guidance",
+          },
+        ],
       }),
     );
-  } else {
-    elements.push({
-      tag: "markdown",
-      element_id: "progress_summary",
-      content: statusText,
-    });
-    if (metaParts.length > 0) {
-      elements.push({
-        tag: "markdown",
-        element_id: "progress_meta",
-        text_size: "notation",
-        content: metaParts.join(" · "),
-      });
-    }
   }
 
   // Collapsed `tasks.md` checklist in `collapsible_panel` (NEVER containing a `form`).
@@ -379,21 +551,101 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     );
   }
 
-  // Stage-specific bordered `tiny` action buttons (clean `Merged` archive exposes ZERO buttons and ZERO Revert button).
-  const buttons = buildStageButtons(state, reviewUrl);
-  if (buttons.length > 0) {
-    elements.push({
-      tag: "column_set",
-      element_id: "progress_actions",
-      flex_mode: "none",
-      horizontal_spacing: "small",
-      columns: buttons.map((btn) => ({
-        tag: "column",
-        width: "auto",
-        vertical_align: "center",
-        elements: [btn],
-      })),
-    });
+  const isActionableStage =
+    !TERMINAL_PROGRESS_STAGES.has(state.stage) && state.stage !== "merging";
+
+  if (isActionableStage && state.pendingAbandonConfirm) {
+    const basePayload = {
+      projectId: state.projectId,
+      taskSlug: state.taskSlug,
+    };
+    elements.push(
+      buildLinearContainer({
+        elementId: "prog_abandon_box",
+        borderColor: "red",
+        cornerRadius: "8px",
+        padding: "8px 12px",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "prog_abandon_msg",
+            text_size: "notation",
+            content: `Abandon workflow \`${safeSlug}\` and permanently delete its worktree?`,
+          },
+          {
+            tag: "column_set",
+            element_id: "prog_abandon_act",
+            flex_mode: "none",
+            horizontal_spacing: "small",
+            columns: [
+              {
+                tag: "column",
+                width: "auto",
+                vertical_align: "center",
+                elements: [
+                  {
+                    tag: "button",
+                    element_id: "btn_cfrm_abandon",
+                    type: "danger",
+                    size: "tiny",
+                    text: { tag: "plain_text", content: "Confirm Abandon" },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: {
+                          ...basePayload,
+                          action: PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON,
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                tag: "column",
+                width: "auto",
+                vertical_align: "center",
+                elements: [
+                  {
+                    tag: "button",
+                    element_id: "btn_cncl_abandon",
+                    type: "default",
+                    size: "tiny",
+                    text: { tag: "plain_text", content: "Cancel" },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: {
+                          ...basePayload,
+                          action: PROGRESS_CARD_ACTIONS.CANCEL_ABANDON,
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+  } else {
+    // Stage-specific bordered `tiny` action buttons (clean `Merged` archive exposes ZERO buttons and ZERO Revert button).
+    const buttons = buildStageButtons(state, reviewUrl);
+    if (buttons.length > 0) {
+      elements.push({
+        tag: "column_set",
+        element_id: "progress_actions",
+        flex_mode: "none",
+        horizontal_spacing: "small",
+        columns: buttons.map((btn) => ({
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          elements: [btn],
+        })),
+      });
+    }
   }
 
   const card: CardKitV2Card = {
@@ -402,7 +654,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       width_mode: "fill",
       update_multi: true,
       summary: {
-        content: `${meta.badge}: ${state.taskSlug}`,
+        content: `Workflow · ${meta.pillLabel}: ${state.taskSlug}`,
       },
     },
     body: {
@@ -420,12 +672,7 @@ function buildStageButtons(
   reviewUrl?: string,
 ): CardKitV2Button[] {
   // Terminal / archived states expose ZERO chat action buttons (and strictly NO `[ Revert ]` button).
-  if (
-    state.stage === "merged" ||
-    state.stage === "abandoned" ||
-    state.stage === "reverted" ||
-    state.stage === "merging"
-  ) {
+  if (TERMINAL_PROGRESS_STAGES.has(state.stage) || state.stage === "merging") {
     return [];
   }
 
@@ -455,10 +702,15 @@ function buildStageButtons(
       type: "primary",
       size: "tiny",
       text: { tag: "plain_text", content: "Retry" },
-      value: {
-        ...basePayload,
-        action: PROGRESS_CARD_ACTIONS.RETRY,
-      },
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            ...basePayload,
+            action: PROGRESS_CARD_ACTIONS.RETRY,
+          },
+        },
+      ],
     });
   }
 
@@ -468,18 +720,15 @@ function buildStageButtons(
     type: "default",
     size: "tiny",
     text: { tag: "plain_text", content: "Abandon" },
-    confirm: {
-      title: { tag: "plain_text", content: "Abandon Workflow?" },
-      text: {
-        tag: "plain_text",
-        content:
-          "This permanently closes the current workflow and cleans up its worktree without merging.",
+    behaviors: [
+      {
+        type: "callback",
+        value: {
+          ...basePayload,
+          action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+        },
       },
-    },
-    value: {
-      ...basePayload,
-      action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
-    },
+    ],
   });
 
   return buttons;
@@ -489,6 +738,8 @@ export interface ProgressCardControllerOptions {
   client: FeishuSdkClient;
   initialState: ThreadProgressCardState;
   replyToMessageId: string;
+  initialCardId?: string;
+  initialMessageId?: string;
   getMaintainers: () => string[] | Promise<string[]>;
   onAbandonAndClose?: (params: { operatorId: string; taskSlug: string }) => void | Promise<void>;
   onRetry?: (params: {
@@ -501,11 +752,21 @@ export interface ProgressCardControllerOptions {
   now?: () => number;
 }
 
+interface OptionalPinSdkApi {
+  pin?: {
+    create?: (payload: { data: { message_id: string } }) => Promise<unknown>;
+    delete?: (payload: { path: { message_id: string } }) => Promise<unknown>;
+  };
+}
+
 /**
- * Stateful lifecycle controller for a task thread's single in-place progress card.
+ * Stateful lifecycle controller for a task thread's single in-place **Workflow Card**:
  * - Maintains 1 CardKit 2.0 entity updated in-place (zero chat message spam during ~30s heartbeats).
+ * - Best-effort `Pin`s (`POST /open-apis/im/v1/pins`) on creation and `Unpin`s (`DELETE /open-apis/im/v1/pins/:message_id`)
+ *   automatically upon transitioning to a terminal stage (`merged`, `abandoned`, `reverted`).
  * - Sends new thread alert messages ONLY on completion (`merged`) or blocking error (`blocked`).
- * - Enforces requester/`Maintainer` permissions on `[ Abandon & Close ]` and `Maintainer`-only `[ Retry ]`.
+ * - Enforces requester/`Maintainer` permissions on 2-step `[ Abandon ]` -> `[ Confirm Abandon ]` / `[ Cancel ]`
+ *   and `Maintainer`-only `[ Retry ]`.
  */
 export class ThreadProgressCardController {
   private readonly client: FeishuSdkClient;
@@ -524,6 +785,7 @@ export class ThreadProgressCardController {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private activeRunStartedAtMs: number | null = null;
   private lastRemindedAtMs: number | null = null;
+  private unpinnedMessageId: string | null = null;
 
   constructor(options: ProgressCardControllerOptions) {
     this.client = options.client;
@@ -535,6 +797,17 @@ export class ThreadProgressCardController {
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.remindCooldownMs = options.remindCooldownMs ?? DEFAULT_REMIND_COOLDOWN_MS;
     this.now = options.now ?? (() => Date.now());
+
+    if (options.initialCardId?.trim()) {
+      this.cardId = options.initialCardId.trim();
+      this.sequence = Math.max(
+        10,
+        Math.floor((this.now() - CARDKIT_REHYDRATE_SEQUENCE_EPOCH_MS) / 1000),
+      );
+    }
+    if (options.initialMessageId?.trim()) {
+      this.messageId = options.initialMessageId.trim();
+    }
   }
 
   getState(): Readonly<ThreadProgressCardState> {
@@ -554,7 +827,7 @@ export class ThreadProgressCardController {
   }
 
   /**
-   * Create and post the single in-place progress card into the sub-thread once.
+   * Create, post, and best-effort `Pin` the single in-place Workflow Card into the sub-thread once.
    */
   async ensureStarted(): Promise<{ cardId: string; messageId?: string }> {
     if (this.cardId) {
@@ -597,6 +870,10 @@ export class ThreadProgressCardController {
     }
     this.messageId = replyRes.data?.message_id ?? null;
 
+    if (this.messageId && !TERMINAL_PROGRESS_STAGES.has(this.state.stage)) {
+      await this.tryPinMessage(this.messageId);
+    }
+
     this.syncHeartbeatForStage(this.state.stage);
     return {
       cardId,
@@ -605,27 +882,36 @@ export class ThreadProgressCardController {
   }
 
   /**
-   * Update progress card state in-place.
+   * Update Workflow Card state in-place.
+   * Automatically best-effort `Unpin`s on terminal stages (`merged`, `abandoned`, `reverted`).
    * Sends a separate thread alert ONLY when entering `blocked` or `merged` (never on routine updates).
    */
   async updateProgress(
     patch: Partial<Omit<ThreadProgressCardState, "projectId" | "taskSlug" | "requesterId">>,
   ): Promise<CardKitV2Card> {
     const previousStage = this.state.stage;
+    const nextStage = patch.stage ?? previousStage;
     this.state = {
       ...this.state,
       ...patch,
+      ...(TERMINAL_PROGRESS_STAGES.has(nextStage) || nextStage === "merging"
+        ? { pendingAbandonConfirm: false }
+        : {}),
     };
 
     this.syncHeartbeatForStage(this.state.stage);
     const card = await this.pushCardInPlace();
+
+    if (TERMINAL_PROGRESS_STAGES.has(this.state.stage)) {
+      await this.tryUnpinMessage();
+    }
 
     if (this.state.stage !== previousStage) {
       if (this.state.stage === "blocked") {
         const errDetail =
           this.state.errorSummary?.trim() || "Execution halted with a blocking error.";
         await this.sendSingleThreadAlert(
-          `Blocked on \`${this.state.taskSlug}\`: ${errDetail} A Project Maintainer can tap Retry on the progress card or reply in-thread with supplemental guidance.`,
+          `Blocked on \`${this.state.taskSlug}\`: ${errDetail} A Project Maintainer can tap Retry on the workflow card or reply in-thread with supplemental guidance.`,
         );
       } else if (this.state.stage === "merged") {
         await this.sendSingleThreadAlert(
@@ -680,7 +966,7 @@ export class ThreadProgressCardController {
   }
 
   /**
-   * Handle CardKit 2.0 button callbacks on this progress card.
+   * Handle CardKit 2.0 button callbacks on this Workflow Card.
    */
   async handleCardAction(
     event: FeishuCardActionTriggerEvent,
@@ -762,6 +1048,72 @@ export class ThreadProgressCardController {
           },
         };
       }
+      if (TERMINAL_PROGRESS_STAGES.has(this.state.stage) || this.state.stage === "merging") {
+        return {
+          toast: {
+            type: "info",
+            content: "This workflow can no longer be abandoned.",
+          },
+        };
+      }
+
+      this.state = {
+        ...this.state,
+        pendingAbandonConfirm: true,
+      };
+      const updated = await this.pushCardInPlace();
+      return {
+        toast: {
+          type: "warning",
+          content: "Confirm abandoning this workflow on the card.",
+        },
+        card: { type: "raw", data: updated },
+      };
+    }
+
+    if (actionKind === PROGRESS_CARD_ACTIONS.CANCEL_ABANDON) {
+      if (!isRequester && !isMaintainer) {
+        return {
+          toast: {
+            type: "error",
+            content:
+              "Permission denied: Only the task requester or a Project Maintainer may modify this workflow.",
+          },
+        };
+      }
+
+      this.state = {
+        ...this.state,
+        pendingAbandonConfirm: false,
+      };
+      const updated = await this.pushCardInPlace();
+      return {
+        toast: {
+          type: "info",
+          content: "Abandon cancelled.",
+        },
+        card: { type: "raw", data: updated },
+      };
+    }
+
+    if (actionKind === PROGRESS_CARD_ACTIONS.CONFIRM_ABANDON) {
+      if (!isRequester && !isMaintainer) {
+        return {
+          toast: {
+            type: "error",
+            content:
+              "Permission denied: Only the task requester or a Project Maintainer may abandon and close this task.",
+          },
+        };
+      }
+      if (TERMINAL_PROGRESS_STAGES.has(this.state.stage) || this.state.stage === "merging") {
+        return {
+          toast: {
+            type: "info",
+            content: "This workflow can no longer be abandoned.",
+          },
+        };
+      }
 
       this.stopHeartbeat();
 
@@ -774,9 +1126,11 @@ export class ThreadProgressCardController {
       this.state = {
         ...this.state,
         stage: "abandoned",
-        currentAction: "Workflow abandoned and closed",
+        pendingAbandonConfirm: false,
+        currentAction: "Workflow closed and worktree deleted",
       };
       const updated = await this.pushCardInPlace();
+      await this.tryUnpinMessage();
       return {
         toast: {
           type: "info",
@@ -807,6 +1161,7 @@ export class ThreadProgressCardController {
       this.state = {
         ...this.state,
         stage: "coding",
+        pendingAbandonConfirm: false,
         errorSummary: undefined,
         currentAction: "Retrying execution...",
       };
@@ -858,6 +1213,7 @@ export class ThreadProgressCardController {
     this.state = {
       ...this.state,
       stage: "coding",
+      pendingAbandonConfirm: false,
       errorSummary: undefined,
       currentAction: "Retrying with supplemental thread guidance...",
     };
@@ -878,6 +1234,52 @@ export class ThreadProgressCardController {
       this.startHeartbeat();
     } else {
       this.stopHeartbeat();
+    }
+  }
+
+  private async tryPinMessage(messageId: string): Promise<void> {
+    const cleanId = messageId.trim();
+    if (!cleanId) {
+      return;
+    }
+    try {
+      const pinApi = (this.client.im as unknown as OptionalPinSdkApi | undefined)?.pin;
+      if (typeof pinApi?.create === "function") {
+        await pinApi.create({ data: { message_id: cleanId } });
+        return;
+      }
+      if (typeof this.client.request === "function") {
+        await this.client.request({
+          method: "POST",
+          url: "/open-apis/im/v1/pins",
+          data: { message_id: cleanId },
+        });
+      }
+    } catch {
+      // Optional best-effort pin: group policy or app scopes may disallow pinning.
+    }
+  }
+
+  private async tryUnpinMessage(): Promise<void> {
+    const cleanId = this.messageId?.trim();
+    if (!cleanId || this.unpinnedMessageId === cleanId) {
+      return;
+    }
+    this.unpinnedMessageId = cleanId;
+    try {
+      const pinApi = (this.client.im as unknown as OptionalPinSdkApi | undefined)?.pin;
+      if (typeof pinApi?.delete === "function") {
+        await pinApi.delete({ path: { message_id: cleanId } });
+        return;
+      }
+      if (typeof this.client.request === "function") {
+        await this.client.request({
+          method: "DELETE",
+          url: `/open-apis/im/v1/pins/${encodeURIComponent(cleanId)}`,
+        });
+      }
+    } catch {
+      // Optional best-effort unpin: swallow missing-scope / already-unpinned errors gracefully.
     }
   }
 

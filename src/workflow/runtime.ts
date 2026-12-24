@@ -372,11 +372,6 @@ export function createSpecovoWorkflowRuntime(
     if (wasBlockedBeforeTurn) {
       await gate.tryContextualThreadRetry(project.name, task.slug, turn.senderId, turn.text);
     }
-
-    const latestTask = options.store.getWorkflowState(project.name, task.slug);
-    if (latestTask?.stage === 'merging') {
-      await gate.tryCompletePendingMergeAfterTurn(project.name, task.slug, turn.senderId);
-    }
   };
 
   return {
