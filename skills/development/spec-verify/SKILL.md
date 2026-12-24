@@ -1,5 +1,5 @@
 ---
-name: live-verify
+name: spec-verify
 description: >-
   Independently verify a completed Spec-as-Source implementation in a fresh
   blank Reviewer CLI session inside the single workflow worktree before Outcome
@@ -10,7 +10,7 @@ description: >-
   test, and prove the blast-radius safety invariant by executing code.
 ---
 
-# Live Verify (Fresh-Session Reviewer CLI)
+# Spec Verify (Fresh-Session Reviewer Execution Skill)
 
 Act as an independent, fresh-context verifier judging an implementation strictly against the authoritative **Spec-as-Source** ledger (`spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, and `spec/specs/**` overlaid with `spec/changes/<workflow-slug>/`, excluding `spec/changes/archive/`) inside the workflow's single Git worktree. **"It compiles", "bundle builds", or "mocked unit tests pass" is never proof — human reviewers rely on your live execution evidence rather than reading raw code.** Never edit, stage, or commit repository files during verification.
 
@@ -29,7 +29,7 @@ Act as an independent, fresh-context verifier judging an implementation strictly
 1. Read `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (when present), `spec/changes/<workflow-slug>/proposal.md` (treating `## Global Updates` as active rules), `spec/changes/<workflow-slug>/specs/**`, and `spec/changes/<workflow-slug>/tasks.md`.
 2. **Completeness & Boundary Guards** (any violation is **`Must Fix`**):
    - Every item in `tasks.md` is `- [x]`, `git status` is clean, and `proposal.md` `Affected Capabilities` matches `spec/changes/<workflow-slug>/specs/**` 1:1.
-   - Zero `Out of Scope` creep, zero unapproved dependencies outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, and zero premature edits to baseline `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, or `spec/changes/archive/`.
+   - Zero `Out of Scope` creep, zero unapproved dependencies outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, zero unauthorized `Coder` edits to `spec/changes/<workflow-slug>/{proposal.md, grill.md, specs/**}`, and zero premature edits to baseline `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, or `spec/changes/archive/`.
    - Every enforced business rule in the diff is recorded in `spec/changes/<workflow-slug>/` (record notable coding-time defaults such as retry intervals or buffer sizes under **`Implicit Decisions`**).
 3. **Direction-Aware Requirement Checks**:
    - **`ADDED` / `MODIFIED`**: Verify real implementation and behavioral test coverage for every `SHALL`/`MUST` clause and `WHEN ... -> THEN ...` normal and error scenario.

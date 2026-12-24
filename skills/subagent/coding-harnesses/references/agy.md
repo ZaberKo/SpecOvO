@@ -3,7 +3,7 @@
 ## `Herdr` Launch Command
 
 ```bash
-herdr agent start <sessionName> --kind agy --pane "<paneId>" -- \
+herdr --session specovo agent start <agentName> --kind agy --pane "<paneId>" -- \
   --no-server \
   <permissionFlags...> \
   --add-dir "<worktree>" \

@@ -4,8 +4,8 @@ description: >-
   Compile or revise a structured Spec-as-Source change package under
   spec/changes/<workflow-slug>/ (proposal.md, delta specs/**, and optional
   tasks.md) inside the single workflow worktree, dispatch the in-thread Plan
-  Approval Card via specovo-bot, or commit mid-run Spec updates before steering
-  a live Subagent.
+  Approval Card via specovo-bot, or commit mid-run Spec updates before messaging
+  a Subagent.
 ---
 
 # Spec Plan (SpecOvO `Orchestrator`)
@@ -52,5 +52,5 @@ Compile **100% of settled decisions** into `proposal.md`, `specs/**`, and option
 2. **Handling Revision Requests (`[System Revision Requested]` or Follow-Up Thread Discussion)**:
    - Apply all spec/requirement updates (including any quoted Cloud Doc inline comments; reply to and resolve addressed Cloud Doc comment threads via `lark-cli drive` when `docToken` / comment IDs are present) directly to `spec/changes/<workflow-slug>/`, commit `plan(<workflow-slug>): revise change package`, and either post the updated Plan Approval Card (`phase === "plan"`) or proceed into incremental [../spec-apply/SKILL.md](../spec-apply/SKILL.md) rework (`phase === "acceptance"`).
 
-3. **Mid-Execution Requirement Steer (While Background `Coder` Is Running)**:
-   - Update `spec/changes/<workflow-slug>/{proposal.md, specs/**, tasks.md}`, commit `plan(<workflow-slug>): revise <summary>`, and call **`steer_subagent`** so the running `Subagent` steers the live `Coder` incrementally inside the existing worktree.
+3. **Mid-Execution Requirement Update (While a Coding `Subagent` Is Active or Interrupted)**:
+   - Update `spec/changes/<workflow-slug>/{proposal.md, specs/**, tasks.md}` FIRST (since `Orchestrator` exclusively owns `spec/`), commit `plan(<workflow-slug>): revise <summary>`, and call **`send_message({ id, message })`** so the persistent `Subagent` applies the update incrementally inside the existing worktree.

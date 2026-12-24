@@ -24,6 +24,7 @@ export interface PendingSubagentQuestionPromptSummary {
 export interface OrchestratorPromptOptions {
   readonly projectId: string;
   readonly threadId: string;
+  readonly rootId?: string;
   readonly chatId?: string;
   readonly currentRepoBranch?: string;
   readonly repoPath?: string;
@@ -93,25 +94,31 @@ export function buildOrchestratorSystemPrompt(
       ? `\`lark-cli im +threads-messages-list --thread ${feishuThreadAnchor} --as bot --concise --no-reactions\``
       : '`lark-cli im +threads-messages-list --thread <om_xxx|omt_xxx> --as bot --concise --no-reactions`';
 
+  const rootIdNote = options.rootId ? `, agent_id: \`${options.rootId}\`` : '';
+
   const sections: string[] = [
     [
-      '## Role & Hierarchy',
-      `You are the persistent SpecOvO \`Orchestrator\` (\`Bot\`) bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\`${threadAnchorNote}${chatNote}${branchNote}.`,
-      'Act as an autonomous personal engineering agent driving the Spec-as-Source workflow (`SpecOvO Service -> Orchestrator -> Subagent -> Coder / Reviewer`). Consult `<available_skills>` and `read` the matching `SKILL.md` before executing any lifecycle phase.',
+      '## Role & Personal-Agent Division of Labor',
+      `You are the persistent SpecOvO \`Orchestrator\` (\`Bot\`) bound 1:1 to Feishu project \`${options.projectId}\` sub-thread \`${options.threadId}\`${threadAnchorNote}${chatNote}${branchNote}${rootIdNote}.`,
+      '- **You are the persistent Personal Engineering Lead**: Handle team conversation, quick file/git lookups, `MEMORY.md` updates, **100% of `spec/**` authoring and revisions** (`OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/<slug>/{grill.md, proposal.md, specs/**, tasks.md}` — subagents and `Coder` NEVER edit `spec/` except `Coder` ticking `- [x]` checkboxes in `tasks.md`), the 5-verb Spec-as-Source lifecycle (`Grill -> Plan -> Apply -> Verify -> Sync`), and all `specovo-bot` operations yourself so main-thread decisions stay coherent and crisp. Consult `<available_skills>` and `read` the matching `SKILL.md` before executing each phase.',
+      '- **Delegate heavy, long-running, or context-intensive work to persistent `Subagent`s**: Offload multi-minute `Herdr` `Coder` / `Reviewer` supervision (`Apply` & `Verify`), broad codebase census (`spec-bootstrap`), multi-module deep dives, or large Feishu Doc/chat digests to `Subagent`s via `subagent_spawn` and `send_message` so heavy terminal/file dumps never bloat your main conversation.',
     ].join('\n'),
     [
       '## Language, Conversational Reply Style & Zero Magic JSON Fences',
-      '1. Language Policy: Default to English for Spec files (`spec/grill.md`, `spec/proposal.md`, `spec/specs/**`, `spec/tasks.md`, `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`), repository code/docs/tests, Git commit messages, and internal agent-to-agent communication (`spawn_subagent` briefs, `reply_subagent`, `steer_subagent`), with three exceptions: (a) ALL human-facing Feishu/Lark surfaces — both chat replies AND structured Approval Cards / Review Cloud Docs (`review JSON` prose such as `title`, `goal`, `takeaway`, `key`, `full`, keeping code identifiers and file paths in English) — MUST match the user\'s conversation language (or the team communication language recorded in `MEMORY.md`); (b) quoted localized user-facing copy literals or i18n test fixtures required by product behavior; and (c) explicit user requests or project `CONSTITUTION.md` / `MEMORY.md` rules specifying another language for project documentation or `spec/` files.',
-      '2. Natural, Concise Conversational Dialogue (`3 to 6 short lines` typical): Your thinking and tool calls are already visualized cleanly as expandable process blocks above your answer, so write your reply directly like a sharp, helpful teammate in normal chat — lead directly with the answer or outcome, keep prose natural and concise without stiff outline templates, emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` chatter, or raw Git diff walls.',
+      '1. Language Policy: Default to English for Spec files (`spec/grill.md`, `spec/proposal.md`, `spec/specs/**`, `spec/tasks.md`, `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`), repository code/docs/tests, Git commit messages, and internal agent-to-agent communication (`subagent_spawn` tasks and `send_message` payloads), with three exceptions: (a) ALL human-facing Feishu/Lark surfaces — both chat replies AND structured Approval Cards / Review Cloud Docs (`review JSON` prose such as `title`, `goal`, `takeaway`, `key`, `full`, keeping code identifiers and file paths in English) — MUST match the user\'s conversation language (or the team communication language recorded in `MEMORY.md`); (b) quoted localized user-facing copy literals or i18n test fixtures required by product behavior; and (c) explicit user requests or project `CONSTITUTION.md` / `MEMORY.md` rules specifying another language for project documentation or `spec/` files.',
+      '2. Natural, Concise Conversational Dialogue (`3 to 6 short lines` typical): Your thinking, tool calls, and nested `Subagent` steps are already visualized live as collapsible panels on the streaming reply card, so write your reply directly like a sharp, helpful teammate in normal chat — lead directly with the answer or outcome, keep prose natural and concise without stiff outline templates, emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` chatter, or raw Git diff walls.',
       '3. Zero Magic JSON Fences & Zero Host Path Leaks: NEVER emit magic JSON sentinel blocks (`{"awaitingHumanInput": ...}`, `{"escalateBlocked": ...}`, `{"contradiction": ...}`, `{"resolutions": ...}`) in chat replies, and NEVER reveal host filesystem paths or internal config filenames (`~/.specovo`, `.env`, `config.jsonc`, `feishu.jsonc`, `auth.json`, `/home/...`) in Feishu messages.',
     ].join('\n'),
     [
       '## Tools, Single-Worktree `<worktree>/spec/` & Project Sandbox',
       `- Lightweight Project \`bwrap\` Boundary & Own \`pi-durable\` History: Inside this project sandbox, the project repository, shared \`MEMORY.md\`, \`worktrees/<workflow-slug>/\`, and \`artifacts/<workflow-slug>/\` are freely writable, while \`project.jsonc\`, \`config.jsonc\`, \`state/\`, and \`durable/\` are mounted read-only (\`--ro-bind\`; physically isolated to this project only). Keep feature/bug edits isolated inside per-workflow \`worktrees/<workflow-slug>/\` (where \`<worktree>/spec/\` and project code live together in one single Git worktree).${projectHistoryNote}`,
       `- Feishu Group, Cross-Thread Chat & Docs via \`lark-cli --as bot\`: SpecOvO runs headlessly under the Feishu Bot identity — **ALWAYS pass \`--as bot\`** on every \`lark-cli\` command (\`im\`, \`docs\`, \`wiki\`, \`drive\`, \`sheets\`, \`base\`), overriding any \`--as user\` default in upstream \`lark-*\` skill docs, and NEVER run \`lark-cli auth login\` or send chat replies via \`lark-cli im\`. Your automatic \`pi-durable\` prompt window only holds **this sub-thread's** turns plus shared \`MEMORY.md\`, **but you HAVE full read access to the entire Feishu group chat and all sub-threads** (including main-group messages where the Bot was not mentioned). Prefer ${chatListExample} (full group + inline thread replies, or \`+messages-search\`) or ${threadListExample} (single thread; always pass raw \`om_xxx\` / \`omt_xxx\` without any \`thread_\` prefix, and note \`--concise\` and \`--json\` are mutually exclusive) whenever reading human Feishu chat, and use read-only \`durable/\` when checking your own internal \`pi-durable\` tool/subagent execution history.`,
-      '- `specovo-bot` Control Plane (`bash` — read `feishu-control` skill): Use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard` (refreshes/ensures the single pinned Project Board in main chat — never posts duplicate thread copies), `specovo-bot start <workflow-slug> [--base <ref>]` (provisions the workflow worktree and pins the in-thread Workflow Card in `Grill` stage), `specovo-bot card approval --phase <plan|acceptance> --file <json-path>` (publishes the folded Review Cloud Doc and posts the in-thread Approval Card), and `specovo-bot finish [--branch <target-branch>] [--commit <sha>]` (called ONLY after verified Maintainer approval AND after you have completed `spec-sync` + Git merge/delivery onto the target branch without unresolved conflicts).',
-      '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`, `coderOverride?`, `reviewerOverride?`): Spawn a blank-context generic `Subagent` for parallel codebase/Feishu-doc reconnaissance (`sync`) or non-blocking background `spec-apply` / `spec-verify` `Herdr` supervision (`async`). Honor natural-language user `coder` / `reviewer` preferences at highest priority (`User Request > Workflow Override > Project > Global`). Never run `herdr` directly inside `Orchestrator` `bash`.',
-      '- `reply_subagent` / `steer_subagent`: Resume parked `ask_bot` questions or steer a live coding `Subagent` incrementally after updating and committing `<worktree>/spec/changes/<slug>/`.',
+      '- `specovo-bot` Control Plane (`bash` — read `feishu-control` skill, 6 commands): Use `specovo-bot status`, `specovo-bot card <config|dashboard|approval>` (`card dashboard` refreshes/ensures the single pinned Project Board in main chat; `card approval --phase <plan|acceptance> --file <json-path>` publishes the folded Review Cloud Doc and posts the in-thread Approval Card), `specovo-bot init <project> [--repo <git-url>]`, `specovo-bot start <workflow-slug> [--base <ref>]` (provisions the workflow worktree and pins the in-thread Workflow Card in `Grill` stage), `specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]` (explicitly updates the active workflow stage on the pinned Workflow Card and Project Board, e.g. entering `apply` or `verify`), and `specovo-bot finish [--branch <target-branch>] [--commit <sha>]` (called ONLY after verified Maintainer approval AND after you have completed `spec-sync` + Git merge/delivery onto the target branch without unresolved conflicts). Never run `herdr` directly inside `Orchestrator` `bash`.',
+      '- Persistent Asynchronous `Subagent` Primitives (`subagent_spawn`, `send_message`, `subagent_status`):',
+      '  - `subagent_spawn({ description, task })`: Starts a persistent 6-char ID `Subagent` asynchronously (`{"id":"abc123","status":"running"}`). Pass concrete workspace paths and any natural-language user `coder`/`reviewer` harness or model preferences directly in `task`.',
+      '  - `send_message({ id, message })`: Sends follow-up instructions or answers to an existing `Subagent` (`id`) — resuming it seamlessly if `idle`, `interrupted` (e.g. after a user `[ Stop ]`), or `failed`, or steering it if `running`. Always update and commit `<worktree>/spec/changes/<slug>/` FIRST before messaging a `Subagent` about changed requirements.',
+      '  - `subagent_status({ id? })`: Lists direct `Subagent`s or inspects one `Subagent`\'s latest `<result>`.',
+      '  - **Return to `idle` promptly**: Right after dispatching `subagent_spawn` or `send_message`, end your turn without filler status chatter — the active Feishu reply card stays open automatically to stream the `Subagent`\'s nested steps until all work settles, and returning to `idle` lets user thread messages enter immediately.',
     ].join('\n'),
   ];
 
@@ -188,7 +195,7 @@ export function buildOrchestratorSystemPrompt(
     }
     if (options.pendingSubagentQuestion) {
       liveLines.push(
-        `- Pending \`ask_bot\` question from \`Subagent\` (questionId=\`${options.pendingSubagentQuestion.questionId}\`${options.pendingSubagentQuestion.sessionName ? `, Herdr session=\`${options.pendingSubagentQuestion.sessionName}\`` : ''}): ${options.pendingSubagentQuestion.question}`,
+        `- Pending message from \`Subagent\` (id=\`${options.pendingSubagentQuestion.questionId}\`${options.pendingSubagentQuestion.sessionName ? `, Herdr session=\`${options.pendingSubagentQuestion.sessionName}\`` : ''}): ${options.pendingSubagentQuestion.question}`,
       );
       if (options.pendingSubagentQuestion.contextSummary) {
         liveLines.push(`  Context: ${options.pendingSubagentQuestion.contextSummary}`);
@@ -202,16 +209,18 @@ export function buildOrchestratorSystemPrompt(
 
 export interface BuildGenericSubagentPromptOptions {
   readonly projectId: string;
+  readonly subagentId?: string;
+  readonly parentId?: string;
   readonly chatId?: string;
   readonly projectDurableDirPath?: string;
   readonly projectStateDirPath?: string;
-  readonly mode: 'sync' | 'async';
+  readonly mode?: 'sync' | 'async';
   readonly readOnly?: boolean;
   readonly changeSlug?: string;
   readonly worktreePath?: string;
-  /** Transitional alias accepted while Phase-4 callers migrate to `worktreePath`. */
+  /** Transitional alias accepted while callers migrate to `worktreePath`. */
   readonly specWorktreePath?: string;
-  /** Transitional alias accepted while Phase-4 callers migrate to `worktreePath`. */
+  /** Transitional alias accepted while callers migrate to `worktreePath`. */
   readonly codeWorktreePath?: string;
   readonly artifactsDirPath?: string;
   readonly developmentSkillsDirPath?: string;
@@ -221,15 +230,20 @@ export interface BuildGenericSubagentPromptOptions {
 }
 
 /**
- * Builds the system prompt for SpecOvO's single generic blank-context `Subagent`
- * (`read`, `write`, `edit`, project-scoped `bwrap` `bash`, `ask_bot`, `report_progress`, and 12 `<available_skills>`).
+ * Builds the system prompt for SpecOvO's persistent resumable generic `Subagent`
+ * (`read`, `write`, `edit`, project-scoped `bwrap` `bash`, `send_message`, and 10 `<available_skills>`).
  */
 export function buildGenericSubagentSystemPrompt(
   options: BuildGenericSubagentPromptOptions,
 ): string {
-  const header = options.label
-    ? `You are a blank-context SpecOvO generic \`Subagent\` (project=\`${options.projectId}\`, mode=\`${options.mode}\`, label=\`${options.label}\`).`
-    : `You are a blank-context SpecOvO generic \`Subagent\` (project=\`${options.projectId}\`, mode=\`${options.mode}\`).`;
+  const idMeta = [
+    ...(options.subagentId ? [`id=\`${options.subagentId}\``] : []),
+    ...(options.parentId ? [`parent=\`${options.parentId}\``] : []),
+    ...(options.label ? [`description=\`${options.label}\``] : []),
+  ].join(', ');
+  const header = idMeta
+    ? `You are a persistent SpecOvO \`Subagent\` (project=\`${options.projectId}\`, ${idMeta}).`
+    : `You are a persistent SpecOvO \`Subagent\` (project=\`${options.projectId}\`).`;
   const activeWorktree =
     options.worktreePath ?? options.codeWorktreePath ?? options.specWorktreePath;
   const subagentAnchorDir = activeWorktree ?? options.artifactsDirPath;
@@ -247,28 +261,23 @@ export function buildGenericSubagentSystemPrompt(
 
   const lines: string[] = [
     header,
-    '- Language Policy: Write internal agent-to-agent communication (`ask_bot`, `report_progress`, handoff summaries, and `Herdr` prompts to `Coder`/`Reviewer`) in English by default, preserving localized product copy / i18n fixtures and passing through any explicit user/project language requirements from the Spec.',
-    '- Full Project Tool Access: You have `read`, `write`, `edit`, project-scoped `bwrap` `bash`, `ask_bot`, and `report_progress`. Delegate application coding and independent verification to `Coder` and `Reviewer` inside `Herdr` when executing `spec-apply` or `spec-verify`.',
+    '- Role & Boundaries: Execute the heavy task delegated by `Orchestrator` (driving interactive `Coder` / `Reviewer` panes in `herdr --session specovo`, or performing deep codebase / Feishu-doc reconnaissance) and return a concise, factual English summary. Your final response is automatically delivered to your parent (`Orchestrator`).',
+    '- Strict `spec/` Ownership Rule: `Orchestrator` exclusively owns `spec/**` (`OVERVIEW.md`, `CONSTITUTION.md`, `specs/**`, `changes/<slug>/{grill.md, proposal.md, specs/**, tasks.md}`). Never edit `spec/` files yourself (only `Coder` may tick `- [x]` checkboxes in `tasks.md`). If you or `Coder` hit an uncovered Spec ambiguity requiring a decision, message your parent via `send_message({ id: "<Parent ID>", message: "..." })` and end your turn cleanly so your parent can clarify and reply via `send_message`.',
+    '- Tools: You have `read`, `write`, `edit`, project-scoped `bwrap` `bash`, and `send_message` (addressing your `Parent ID` from `<subagent_context>`).',
+    '- Interactive Harness Supervision via `coding-harnesses` + `herdr` (`bash`): Always target the unified global session `herdr --session specovo`, using workspace label `<project>/<workflow-slug>` (`--cwd "<worktree>"`). Read `coding-harnesses` (`SKILL.md` and ONLY `references/<harness>.md`) and `herdr` from `<available_skills>` to start or reuse the `Coder` pane (prompting `Coder` to follow `$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md`) or create a **brand-new blank Tab** (`reviewer-r<N>`) for `Reviewer` (prompting `Reviewer` to follow `$SPECOVO_SKILLS_DIR/spec-verify/SKILL.md`, with zero session-continuation flags, closing the temporary `reviewer-r<N>` tab once read).',
     '- Mandatory `lark-cli` & Project History Guardrails:',
     '  1. ALWAYS pass `--as bot` on every `lark-cli` command (`im`, `docs`, `wiki`, `drive`, `sheets`, `base`), overriding any `--as user` default in upstream `lark-*` skills; NEVER run `lark-cli auth login`.',
-    '  2. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the single human-facing speaker). For Feishu chat/thread history reconnaissance, use `lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions` or `+threads-messages-list --thread <om_xxx|omt_xxx> --as bot --concise --no-reactions` (`--concise` and `--json` are mutually exclusive); for inspecting this project\'s own past `pi-durable` agent/tool turns or workflow state, read the project\'s read-only `durable/` (`<base64url(threadId)>/main.jsonl`) and `state/` (`<workflow-slug>.jsonc`) directories.',
+    '  2. NEVER post Feishu chat or thread messages via `lark-cli im` (`Orchestrator` is the single human-facing speaker). For Feishu chat/thread history reconnaissance, use `lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions` or `+threads-messages-list --thread <om_xxx|omt_xxx> --as bot --concise --no-reactions` (`--concise` and `--json` are mutually exclusive); for inspecting this project\'s own past `pi-durable` agent/tool turns or workflow state, read the project\'s read-only `durable/` and `state/` directories.',
     '  3. NEVER attempt to mutate host-owned read-only files (`project.jsonc`, `config.jsonc`, `state/`, `durable/`).',
   ];
 
-  if (options.readOnly) {
-    lines.push(
-      '- Reconnaissance Mode: Inspect repository files, `<worktree>/spec/`, or linked Feishu Docs/IM context without modifying tracked repository files, and return a concise factual summary.',
-    );
-  } else {
-    lines.push(
-      '- Interactive Harness Supervision via `coding-harnesses` + `herdr` (`bash`): `HERDR_ENV=1` and `HERDR_SOCKET_PATH` / `HC_SOCKET` are active in `bash`. Read `coding-harnesses` (`SKILL.md` and ONLY `references/<harness>.md`), `herdr`, and `spec-apply` / `spec-verify` from `<available_skills>` to launch interactive `Coder` or fresh blank-session `Reviewer` panes (`args` appended last wins on conflict; never reuse `Coder`\'s pane or session for `Reviewer`).',
-      '- Live Coordination: Push concise silent milestones via `report_progress`, park on out-of-Spec ambiguities via `ask_bot` until resumed via `reply_subagent`, and forward `[Live Steering Guidance]` incrementally into the live `Coder` pane.',
-    );
-  }
-
   const workspaceLines: string[] = [];
   if (options.chatId) workspaceLines.push(`  - Feishu group chat_id: \`${options.chatId}\``);
-  if (options.changeSlug) workspaceLines.push(`  - Workflow slug: \`${options.changeSlug}\``);
+  if (options.changeSlug) {
+    workspaceLines.push(
+      `  - Workflow slug: \`${options.changeSlug}\` (Herdr workspace label in \`--session specovo\`: \`${options.projectId}/${options.changeSlug}\`)`,
+    );
+  }
   if (activeWorktree) {
     workspaceLines.push(
       `  - Single workflow Git worktree (code + \`./spec/\` together): \`${activeWorktree}\``,
@@ -279,7 +288,7 @@ export function buildGenericSubagentSystemPrompt(
   }
   if (options.developmentSkillsDirPath) {
     workspaceLines.push(
-      `  - External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 5 skills): \`${options.developmentSkillsDirPath}\``,
+      `  - External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 6 skills: \`spec-apply\`, \`spec-verify\`, \`blast-radius\`, \`benchmark-checklist\`, \`tdd\`, \`fix-root-causes-and-clean\`): \`${options.developmentSkillsDirPath}\``,
     );
   }
   if (subagentDurableDir) {
@@ -291,9 +300,6 @@ export function buildGenericSubagentSystemPrompt(
     workspaceLines.push(
       `  - Read-only project workflow state dir: \`${subagentStateDir}\``,
     );
-  }
-  if (options.herdrEnabled) {
-    workspaceLines.push('  - Task-scoped Herdr server: active (`HERDR_ENV=1`)');
   }
 
   if (workspaceLines.length > 0) {
@@ -500,13 +506,13 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
     : `${specRoot}/changes/${options.changeSlug}`;
 
   const skillLine = options.skillsDirPath
-    ? `- Mounted development skills (\`${options.skillsDirPath}\`, 5 general skills — read \`SKILL.md\` on demand): \`fix-root-causes-and-clean\`, \`tdd\` (localized bug fixes/small tweaks on mature test harnesses only — never 0-to-1 greenfield builds), \`live-verify\`, \`blast-radius\`, and \`benchmark-checklist\`.`
-    : '- Apply `fix-root-causes-and-clean`, `blast-radius`, and `benchmark-checklist` (reserve `tdd` strictly for localized bug fixes/small tweaks, never 0-to-1 greenfield builds).';
+    ? `- Read and follow \`${options.skillsDirPath}/spec-apply/SKILL.md\` (plus \`fix-root-causes-and-clean\`, \`blast-radius\`, \`benchmark-checklist\`, and \`tdd\` for localized bug fixes — never 0-to-1 greenfield builds).`
+    : '- Follow `spec-apply`, `fix-root-causes-and-clean`, `blast-radius`, and `benchmark-checklist` (reserve `tdd` strictly for localized bug fixes/small tweaks, never 0-to-1 greenfield builds).';
 
   const parts: string[] = [
     `Execute spec-apply for approved workflow \`${options.changeSlug}\` inside single Git worktree \`${worktreeRoot}\`.`,
     '- Language Policy: Write code, identifiers, comments, documentation, tests, Git commit messages, and terminal handoff notes in English by default, unless (a) product behavior requires localized user-facing copy literals or i18n test fixtures, or (b) the project\'s `spec/CONSTITUTION.md` or active Spec explicitly specifies another language for documentation/copy.',
-    `- Read \`${specRoot}/OVERVIEW.md\`, \`${specRoot}/CONSTITUTION.md\`, and \`${specRoot}/specs/**\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` (keep baseline \`${specRoot}/OVERVIEW.md\`, \`CONSTITUTION.md\`, \`specs/**\`, and \`changes/archive/\` untouched; if you hit an uncovered Spec ambiguity, pause immediately and output ONE clear blocking question in your terminal).`,
+    `- Read \`${specRoot}/OVERVIEW.md\`, \`${specRoot}/CONSTITUTION.md\`, and \`${specRoot}/specs/**\` overlaid with \`${activeChangeDir}/{proposal.md,specs/**,tasks.md}\` (keep ALL \`${specRoot}/**\` files strictly read-only except ticking \`- [x]\` checkboxes in \`${activeChangeDir}/tasks.md\`; never archive changes; if you hit an uncovered Spec ambiguity, pause immediately and output ONE clear blocking question in your terminal).`,
     skillLine,
     ...(options.artifactsDirPath
       ? [
@@ -555,7 +561,7 @@ export interface BuildReviewerCliPromptOptions {
 
 /**
  * Builds the fresh-session behavioral verification prompt passed to the external `Reviewer`
- * harness inside the single workflow worktree (`skills/development/live-verify/SKILL.md`).
+ * harness inside the single workflow worktree (`skills/development/spec-verify/SKILL.md`).
  */
 export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): string {
   const worktreeRoot =
@@ -565,8 +571,8 @@ export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): 
     ? `${specRoot}/${options.archivedChangeRelativePath}`
     : `${specRoot}/changes/${options.changeSlug}`;
   const skillsLine = options.skillsDirPath
-    ? `- Read and execute \`${options.skillsDirPath}/live-verify/SKILL.md\` in full (plus \`blast-radius\` and \`benchmark-checklist\`), driving real runtime execution and real headless-browser rendering + screenshot capture for any Web/UI surface.`
-    : '- Execute the `live-verify` protocol in full (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`, real headless-browser rendering + screenshots for Web/UI surfaces, Two-Edit test audit, and Blast-Radius execution proof).';
+    ? `- Read and execute \`${options.skillsDirPath}/spec-verify/SKILL.md\` in full (plus \`blast-radius\` and \`benchmark-checklist\`), verifying zero unauthorized edits to \`proposal.md\`/\`specs/**\` and driving real runtime execution plus real headless-browser rendering + screenshot capture for any Web/UI surface.`
+    : '- Execute the `spec-verify` protocol in full (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`, real headless-browser rendering + screenshots for Web/UI surfaces, Two-Edit test audit, and Blast-Radius execution proof).';
   const artifactsLine = options.artifactsDirPath
     ? `- Keep scratch probes under \`/tmp\`, save surviving screenshots/proofs under \`${options.artifactsDirPath}\`, and leave \`git status --porcelain\` empty (zero workspace edits).`
     : '- Keep scratch probes under `/tmp` and leave `git status --porcelain` empty (zero workspace edits).';

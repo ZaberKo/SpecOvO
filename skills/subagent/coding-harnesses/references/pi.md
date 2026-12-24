@@ -3,7 +3,7 @@
 ## `Herdr` Launch Command
 
 ```bash
-herdr agent start <sessionName> --kind pi --pane "<paneId>" -- \
+herdr --session specovo agent start <agentName> --kind pi --pane "<paneId>" -- \
   --no-mcp \
   <sessionFlags...> \
   <permissionFlags...> \

@@ -3,7 +3,7 @@
 ## `Herdr` Launch Command
 
 ```bash
-herdr agent start <sessionName> --kind codex --pane "<paneId>" -- \
+herdr --session specovo agent start <agentName> --kind codex --pane "<paneId>" -- \
   --no-alt-screen \
   <permissionFlags...> \
   -C "<worktree>" \

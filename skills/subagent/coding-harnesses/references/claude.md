@@ -3,7 +3,7 @@
 ## `Herdr` Launch Command
 
 ```bash
-herdr agent start <sessionName> --kind claude --pane "<paneId>" -- \
+herdr --session specovo agent start <agentName> --kind claude --pane "<paneId>" -- \
   <sessionFlags...> \
   <permissionFlags...> \
   --add-dir "<worktree>" \
