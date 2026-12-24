@@ -29,8 +29,8 @@ import {
   assertValidCardV2Schema,
   buildLinearContainer,
   buildStandardIcon,
-  buildTextTag,
   escapeCardMarkdownText,
+  formatMarkdownTextTag,
   sanitizeCardUrl,
 } from "./schema-guard.js";
 
@@ -206,7 +206,7 @@ export interface BuildProjectDashboardCardParams {
  * - Row 2 segmented filter bar (`Active · N`, `Review · N`, `History · N`) + Row 3 thin `hr`
  * - Quiet 1-line `notation` empty state (zero redundant outer box or duplicate footer)
  * - Populated workflow rows rendered in rounded bordered `interactive_container` (`8px` radius,
- *   `padding: "8px 12px 8px 12px"`) with Row A title/slug + right-aligned `text_tag` pills,
+ *   `padding: "8px 12px 8px 12px"`) with Row A title/slug + right-aligned inline `<text_tag>` pills,
  *   Row B `notation` metadata, and compact bordered `tiny` inline buttons
  * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, `<= 200` tagged nodes).
  */
@@ -495,6 +495,15 @@ export function buildProjectDashboardCard(
         : `**\`${slugText}\`**`;
       const metaLine = `${resolveBranchSummary(task)} · ${requester} · ${updated}${overrideSuffix}`;
 
+      const stageTag = formatMarkdownTextTag(
+        `${stageMeta.label}${roundSuffix}`,
+        stageMeta.color,
+      );
+      const riskTag = riskMeta
+        ? formatMarkdownTextTag(riskMeta.label, riskMeta.color)
+        : undefined;
+      const statusPills = riskTag ? `${stageTag} ${riskTag}` : stageTag;
+
       const headerColumns: Array<{
         tag: "column";
         width: "weighted" | "auto";
@@ -521,19 +530,15 @@ export function buildProjectDashboardCard(
           width: "auto",
           vertical_align: "center",
           horizontal_align: "right",
-          elements: [buildTextTag(`${stageMeta.label}${roundSuffix}`, stageMeta.color)],
+          elements: [
+            {
+              tag: "markdown",
+              text_align: "right",
+              content: statusPills,
+            },
+          ],
         },
       ];
-
-      if (riskMeta) {
-        headerColumns.push({
-          tag: "column",
-          width: "auto",
-          vertical_align: "center",
-          horizontal_align: "right",
-          elements: [buildTextTag(riskMeta.label, riskMeta.color)],
-        });
-      }
 
       const rowElements: CardKitV2NonFormElement[] = [
         {

@@ -120,6 +120,12 @@ function inspectElementTree(
     }
     validateElementId(record.element_id, currentPath);
 
+    if (tag === "text_tag") {
+      throw new CardSchemaViolationError(
+        'Card 2.0 violation: standalone { tag: "text_tag" } is not supported inside body; use <text_tag color="...">...</text_tag> inside a markdown element.',
+      );
+    }
+
     if (tag === "form") {
       if (ancestors.insideCollapsiblePanel) {
         throw new CardSchemaViolationError(
@@ -200,7 +206,9 @@ function inspectElementTree(
  * 2. `config.update_multi` is never `false` (prohibited by CardKit v1 OpenAPI)
  * 3. `form` is NEVER nested inside `collapsible_panel` at any depth
  * 4. Every `element_id` strictly conforms to `^[a-zA-Z][a-zA-Z0-9_]{0,19}$` (<= 20 chars)
- * 5. Total tagged nodes across the card tree strictly `<= 200` (`MAX_CARDKIT_V2_TAG_NODES`).
+ * 5. Standalone `{ tag: "text_tag" }` is NEVER placed inside `body` (only valid in `header.text_tag_list`;
+ *    body pills MUST use inline `<text_tag color='...'>...</text_tag>` inside a `markdown` element)
+ * 6. Total tagged nodes across the card tree strictly `<= 200` (`MAX_CARDKIT_V2_TAG_NODES`).
  */
 export function assertValidCardV2Schema(card: unknown): asserts card is CardKitV2Card {
   if (!card || typeof card !== "object") {
@@ -283,7 +291,20 @@ export function buildLinearContainer(params: {
 }
 
 /**
- * Low-saturation Linear-style CardKit JSON 2.0 `text_tag` status/risk pill.
+ * Formats a Feishu CardKit JSON 2.0 inline `<text_tag>` pill for use inside a `markdown` element.
+ * Feishu's production CardKit 2.0 server rejects standalone `{ tag: "text_tag" }` inside `body`
+ * (`code=10002`), while natively rendering inline `<text_tag color='...'>...</text_tag>` in markdown.
+ */
+export function formatMarkdownTextTag(
+  label: string,
+  color: CardKitV2TagColor = "neutral",
+): string {
+  return `<text_tag color='${color}'>${escapeCardMarkdownText(label)}</text_tag>`;
+}
+
+/**
+ * Low-saturation Linear-style CardKit JSON 2.0 `text_tag` pill.
+ * @deprecated Valid ONLY inside `card.header.text_tag_list`. For body pills, use `formatMarkdownTextTag` inside a `markdown` element.
  */
 export function buildTextTag(
   content: string,

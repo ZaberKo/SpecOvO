@@ -40,8 +40,8 @@ import type {
 import {
   assertValidCardV2Schema,
   buildStandardIcon,
-  buildTextTag,
   escapeCardMarkdownText,
+  formatMarkdownTextTag,
 } from "./schema-guard.js";
 
 export const CONFIG_CARD_ACTIONS = {
@@ -649,30 +649,9 @@ function buildRoleHeadingElement(params: {
     };
   }
   return {
-    tag: "column_set",
+    tag: "markdown",
     element_id: `hdr_${params.prefix}`,
-    flex_mode: "none",
-    horizontal_spacing: "small",
-    columns: [
-      {
-        tag: "column",
-        width: "weighted",
-        weight: 1,
-        vertical_align: "center",
-        elements: [
-          {
-            tag: "markdown",
-            content: `**${params.title}**`,
-          },
-        ],
-      },
-      {
-        tag: "column",
-        width: "auto",
-        vertical_align: "center",
-        elements: [buildTextTag("override", "turquoise")],
-      },
-    ],
+    content: `**${params.title}** ${formatMarkdownTextTag("override", "turquoise")}`,
   };
 }
 
@@ -893,7 +872,7 @@ function buildDevelopmentRoleElements(params: {
  * Builds a headerless pure-white Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`)
  * Global or Project Config Card:
  * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
- * - Top bar (`column_set`): bold title + low-saturation `text_tag` scope pill on the left,
+ * - Top bar (`column_set`): bold title + inline `<text_tag>` scope pill on the left,
  *   right-aligned bordered `tiny` utility buttons (`[ + Advanced ]`/`[ − Advanced ]`, `[ Reset ]`,
  *   `[ Refresh ]` with `refresh_outlined` icon) outside `form`, followed by a thin `hr`
  * - Loads all 4 roles (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) in ONE unified `form`
@@ -1093,6 +1072,10 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     elements: formElements,
   };
 
+  const topBarTitle = isGlobal
+    ? `**Global Config** ${formatMarkdownTextTag("Global Defaults", "indigo")}`
+    : `**${escapeCardMarkdownText(projectLabel)}** ${formatMarkdownTextTag("Project Overrides", "turquoise")}`;
+
   const topBar: CardKitV2Element = {
     tag: "column_set",
     element_id: "cfg_topbar",
@@ -1101,30 +1084,15 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     columns: [
       {
         tag: "column",
-        width: "auto",
+        width: "weighted",
+        weight: 1,
         vertical_align: "center",
         elements: [
           {
             tag: "markdown",
             element_id: "cfg_title",
-            content: isGlobal
-              ? "**Global Config**"
-              : `**${escapeCardMarkdownText(projectLabel)}**`,
+            content: topBarTitle,
           },
-        ],
-      },
-      {
-        tag: "column",
-        width: "weighted",
-        weight: 1,
-        vertical_align: "center",
-        horizontal_align: "left",
-        elements: [
-          buildTextTag(
-            isGlobal ? "Global Defaults" : "Project Overrides",
-            isGlobal ? "indigo" : "turquoise",
-            "cfg_scope_tag",
-          ),
         ],
       },
       {

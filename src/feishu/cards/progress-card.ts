@@ -15,8 +15,8 @@ import {
   buildLinearContainer,
   buildStandardIcon,
   buildStyledCollapsiblePanel,
-  buildTextTag,
   escapeCardMarkdownText,
+  formatMarkdownTextTag,
   sanitizeCardUrl,
 } from "./schema-guard.js";
 
@@ -185,7 +185,7 @@ function stagePresentation(stage: ChangeLifecycleStage): {
  * Build the headerless pure-white Linear-grade single persistent CardKit JSON 2.0 (`"schema": "2.0"`)
  * progress card:
  * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
- * - Top bar (`column_set`): bold title/slug on the left, right-aligned `text_tag` stage pill +
+ * - Top bar (`column_set`): bold title/slug on the left, right-aligned inline `<text_tag>` stage pill +
  *   `notation` elapsed timer (`1m 24s`)
  * - Clean status line (or red-bordered error container when `blocked`), collapsible `Tasks (done / total)`
  *   panel (`expanded: false`) when `checklist` exists, and compact bordered `tiny` action buttons
@@ -249,7 +249,14 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
       width: "auto",
       vertical_align: "center",
       horizontal_align: "right",
-      elements: [buildTextTag(meta.pillLabel, meta.pillColor, "prog_stage_tag")],
+      elements: [
+        {
+          tag: "markdown",
+          element_id: "prog_stage_tag",
+          text_align: "right",
+          content: formatMarkdownTextTag(meta.pillLabel, meta.pillColor),
+        },
+      ],
     },
   ];
 

@@ -432,9 +432,9 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       element_id: "cfg_hr_top",
     });
     expect(initialCard.body.elements[2]?.tag).toBe("form");
-    expect(findElementById(initialCard.body.elements, "cfg_scope_tag")).toMatchObject({
-      tag: "text_tag",
-      text: { tag: "plain_text", content: "Global Defaults" },
+    expect(findElementById(initialCard.body.elements, "cfg_title")).toMatchObject({
+      tag: "markdown",
+      content: "**Global Config** <text_tag color='indigo'>Global Defaults</text_tag>",
     });
     expect(findElementById(initialCard.body.elements, "btn_cfg_ref")).toMatchObject({
       tag: "button",
@@ -462,7 +462,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(findElementById(initialCard.body.elements, "row_r2")).toBeDefined();
     expect(findElementById(initialCard.body.elements, "cfg_note")).toBeUndefined();
     expect(JSON.stringify(initialCard)).not.toContain('"type":"text"');
-    expect(JSON.stringify(initialCard)).not.toContain('"content":"global"');
+    expect(JSON.stringify(initialCard)).not.toContain(">global</text_tag>");
 
     // 2. Adding a new provider to auth.json and clicking `[ Refresh ]` immediately surfaces it!
     fs.writeFileSync(
@@ -659,9 +659,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       args: ["--thinking", "high"],
     });
     expect(projOverrides?.development?.reviewer).toBeUndefined();
-    // Only the actually overridden Coder role gets the `override` tag (no redundant `global` pills!)
-    expect(JSON.stringify(saveProjAll.card?.data)).toContain('"content":"override"');
-    expect(JSON.stringify(saveProjAll.card?.data)).not.toContain('"content":"global"');
+    // Only the actually overridden Coder role gets the inline `override` tag (no redundant `global` pills!)
+    expect(JSON.stringify(saveProjAll.card?.data)).toContain(
+      "<text_tag color='turquoise'>override</text_tag>",
+    );
+    expect(JSON.stringify(saveProjAll.card?.data)).not.toContain(">global</text_tag>");
 
     // 9. `[ Reset to Global ]` clears all project overrides cleanly
     const resetProjAll = await controller.handleCardAction({
@@ -676,8 +678,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(resetProjAll.toast?.type).toBe("success");
     expect(store.readProjectOverrideConfig("demo-app")?.development).toBeUndefined();
-    expect(JSON.stringify(resetProjAll.card?.data)).not.toContain('"content":"override"');
-    expect(JSON.stringify(resetProjAll.card?.data)).not.toContain('"content":"global"');
+    expect(JSON.stringify(resetProjAll.card?.data)).not.toContain(
+      "<text_tag color='turquoise'>override</text_tag>",
+    );
+    expect(JSON.stringify(resetProjAll.card?.data)).not.toContain(">global</text_tag>");
 
     // 9b. Advanced Config Card exposes idleTimeoutMinutes (default 30) and herdrIdleTimeoutMinutes (default 15),
     //     accepts 0 to disable idle eviction (and re-saves cleanly with 0 on disk), validates invalid values,
@@ -898,9 +902,9 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
 
     const denseProject = controller.buildProjectConfigCard("demo-app", { showAdvanced: true });
     expect(denseProject.header).toBeUndefined();
-    expect(findElementById(denseProject.body.elements, "cfg_scope_tag")).toMatchObject({
-      tag: "text_tag",
-      text: { tag: "plain_text", content: "Project Overrides" },
+    expect(findElementById(denseProject.body.elements, "cfg_title")).toMatchObject({
+      tag: "markdown",
+      content: expect.stringContaining("<text_tag color='turquoise'>Project Overrides</text_tag>"),
     });
     expect(countCardKitTagNodes(denseProject)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
 
@@ -1107,6 +1111,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(page1Json).toContain("https://feishu.cn/docx/doxcn_oauth");
     expect(page1Json).toContain("Coder=pi/openai-codex/gpt-5");
     expect(page1Json).toContain('"content":"Board"');
+    expect(page1Json).toContain("<text_tag color=");
+    expect(page1Json).not.toContain('"tag":"text_tag"');
     expect(page1Json).not.toContain("Send Approval Card");
     expect(
       page1Card.body.elements.filter((el) => el.tag === "interactive_container"),

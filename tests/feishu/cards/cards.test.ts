@@ -8,6 +8,7 @@ import {
   buildThreadProgressCard,
   CardSchemaViolationError,
   escapeCardMarkdownText,
+  formatMarkdownTextTag,
   isMarkdownFoldable,
   parseTasksMarkdownChecklist,
   PROGRESS_CARD_ACTIONS,
@@ -221,10 +222,132 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(escapeCardMarkdownText("<script>alert(1)</script>")).toBe(
         "&lt;script&gt;alert(1)&lt;/script&gt;",
       );
+      expect(formatMarkdownTextTag("Plan <Review>", "yellow")).toBe(
+        "<text_tag color='yellow'>Plan &lt;Review&gt;</text_tag>",
+      );
       expect(sanitizeCardUrl("javascript:alert(1)")).toBeUndefined();
       expect(sanitizeCardUrl("https://feishu.cn/docx/abc123")).toBe(
         "https://feishu.cn/docx/abc123",
       );
+    });
+
+    it("rejects standalone { tag: 'text_tag' } anywhere inside body while permitting header.text_tag_list and inline markdown <text_tag>", () => {
+      const expectedErr =
+        'Card 2.0 violation: standalone { tag: "text_tag" } is not supported inside body; use <text_tag color="...">...</text_tag> inside a markdown element.';
+
+      // Direct body.elements
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          body: {
+            elements: [
+              {
+                tag: "text_tag",
+                text: { tag: "plain_text", content: "Illegal" },
+                color: "blue",
+              },
+            ],
+          },
+        }),
+      ).toThrowError(new CardSchemaViolationError(expectedErr));
+
+      // Nested inside column_set -> column -> interactive_container
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          body: {
+            elements: [
+              {
+                tag: "interactive_container",
+                elements: [
+                  {
+                    tag: "column_set",
+                    columns: [
+                      {
+                        tag: "column",
+                        elements: [
+                          {
+                            tag: "text_tag",
+                            text: { tag: "plain_text", content: "Nested Illegal" },
+                            color: "red",
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      ).toThrowError(new CardSchemaViolationError(expectedErr));
+
+      // Nested inside form and collapsible_panel
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          body: {
+            elements: [
+              {
+                tag: "form",
+                name: "f1",
+                elements: [
+                  {
+                    tag: "text_tag",
+                    text: { tag: "plain_text", content: "Form Illegal" },
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      ).toThrowError(new CardSchemaViolationError(expectedErr));
+
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          body: {
+            elements: [
+              {
+                tag: "collapsible_panel",
+                expanded: false,
+                header: { title: { tag: "plain_text", content: "Panel" } },
+                elements: [
+                  {
+                    tag: "text_tag",
+                    text: { tag: "plain_text", content: "Panel Illegal" },
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      ).toThrowError(new CardSchemaViolationError(expectedErr));
+
+      // Valid: header.text_tag_list + inline <text_tag> inside body markdown
+      expect(() =>
+        assertValidCardV2Schema({
+          schema: "2.0",
+          header: {
+            title: { tag: "plain_text", content: "Header" },
+            text_tag_list: [
+              {
+                tag: "text_tag",
+                text: { tag: "plain_text", content: "Allowed in Header" },
+                color: "blue",
+              },
+            ],
+          },
+          body: {
+            elements: [
+              {
+                tag: "markdown",
+                content: `**Status** ${formatMarkdownTextTag("Allowed in Body", "green")}`,
+              },
+            ],
+          },
+        }),
+      ).not.toThrow();
     });
   });
 
@@ -376,7 +499,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(JSON.stringify(initialCard)).not.toContain("Remind Maintainer");
       expect(initialCard.body.elements[0]?.element_id).toBe("prog_topbar");
       expect(initialCard.body.elements[1]).toMatchObject({ tag: "hr", element_id: "prog_hr" });
-      expect(JSON.stringify(initialCard.body.elements[0])).toContain('"content":"Coding"');
+      expect(JSON.stringify(initialCard.body.elements[0])).toContain(
+        "<text_tag color='blue'>Coding</text_tag>",
+      );
       expect(JSON.stringify(initialCard)).toContain("Reviewer auto-rework 1/3");
       const actionsRow = initialCard.body.elements.find(
         (el) => el.element_id === "progress_actions",
@@ -493,7 +618,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       if (errorBox?.tag === "interactive_container") {
         expect(errorBox.border_color).toBe("red");
       }
-      expect(JSON.stringify(blockedCard.body.elements[0])).toContain('"content":"Blocked"');
+      expect(JSON.stringify(blockedCard.body.elements[0])).toContain(
+        "<text_tag color='red'>Blocked</text_tag>",
+      );
       // 1 initial card reply + 1 blocked alert message = 2 thread replies total
       expect(mock.threadReplies).toHaveLength(2);
 
@@ -525,7 +652,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         verificationDocUrl: "https://feishu.cn/docx/gate2_report",
       });
       expect(mergedCard.header).toBeUndefined();
-      expect(JSON.stringify(mergedCard.body.elements[0])).toContain('"content":"Merged"');
+      expect(JSON.stringify(mergedCard.body.elements[0])).toContain(
+        "<text_tag color='green'>Merged</text_tag>",
+      );
       const mergedSerialized = JSON.stringify(mergedCard);
       expect(mergedSerialized).toContain("https://feishu.cn/docx/spec_export");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/gate2_report");
@@ -713,7 +842,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const redCard = mock.createdCards.get(record!.cardId)!;
       assertValidCardV2Schema(redCard);
       expect(redCard.header).toBeUndefined();
-      expect(JSON.stringify(redCard.body.elements[0])).toContain('"content":"Blocking"');
+      expect(JSON.stringify(redCard.body.elements[0])).toContain(
+        "<text_tag color='red'>Blocking</text_tag>",
+      );
       expect(JSON.stringify(redCard)).toContain("Submit Changes");
       expect(JSON.stringify(redCard)).toContain("Override Blocking Issue...");
 

@@ -166,7 +166,9 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(briefJson).not.toContain("Workflow sessions SHALL evict");
     expect(briefJson).not.toContain("Approval Cards MUST support Points");
     expect(JSON.stringify(briefCard.body.elements[0])).toContain("**Plan Review** · R1");
-    expect(JSON.stringify(briefCard.body.elements[0])).toContain('"content":"Decision Required"');
+    expect(JSON.stringify(briefCard.body.elements[0])).toContain(
+      "<text_tag color='yellow'>Decision Required</text_tag>",
+    );
     expect(JSON.stringify(briefCard.body.elements[0])).toContain('"content":"Review Doc"');
     expect(JSON.stringify(briefCard.body.elements[0])).toContain('"type":"default"');
     expect(briefJson).toContain("`in-thread-approvals`");
@@ -246,7 +248,9 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(maintApprove.toast?.type).toBe("success");
     expect(controller.isLocked()).toBe(true);
     expect(maintApprove.card?.data.header).toBeUndefined();
-    expect(JSON.stringify(maintApprove.card?.data.body.elements[0])).toContain('"content":"Approved"');
+    expect(JSON.stringify(maintApprove.card?.data.body.elements[0])).toContain(
+      "<text_tag color='green'>Approved</text_tag>",
+    );
     expect(JSON.stringify(maintApprove.card?.data)).toContain("Approved by Alice");
     expect(approvedEvents).toEqual([
       expect.objectContaining({
@@ -308,7 +312,9 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(submitRes.toast?.content).toContain("1 Cloud Doc comment");
     expect(controller.isLocked()).toBe(true);
     expect(submitRes.card?.data.header).toBeUndefined();
-    expect(JSON.stringify(submitRes.card?.data.body.elements[0])).toContain('"content":"Changes Requested"');
+    expect(JSON.stringify(submitRes.card?.data.body.elements[0])).toContain(
+      "<text_tag color='orange'>Changes Requested</text_tag>",
+    );
     expect(JSON.stringify(submitRes.card?.data)).toContain("Changes Requested by Dev Charlie");
     expect(revisionEvents).toHaveLength(1);
     expect(revisionEvents[0]).toMatchObject({
@@ -346,7 +352,9 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(supersededCard).not.toBeNull();
     assertValidCardV2Schema(supersededCard!);
     expect(supersededCard!.header).toBeUndefined();
-    expect(JSON.stringify(supersededCard!.body.elements[0])).toContain('"content":"Superseded by R2"');
+    expect(JSON.stringify(supersededCard!.body.elements[0])).toContain(
+      "<text_tag color='neutral'>Superseded by R2</text_tag>",
+    );
     expect(round1.isLocked()).toBe(true);
     expect(round1.getSupersededByRound()).toBe(2);
     expect(JSON.stringify(supersededCard)).toContain("Superseded by Round 2");

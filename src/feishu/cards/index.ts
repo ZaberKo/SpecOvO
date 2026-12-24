@@ -68,6 +68,7 @@ export {
   CardSchemaViolationError,
   countCardKitTagNodes,
   escapeCardMarkdownText,
+  formatMarkdownTextTag,
   MAX_CARDKIT_V2_TAG_NODES,
   sanitizeCardUrl,
 } from "./schema-guard.js";

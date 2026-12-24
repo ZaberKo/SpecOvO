@@ -25,8 +25,8 @@ import {
   buildLinearContainer,
   buildStandardIcon,
   buildStyledCollapsiblePanel,
-  buildTextTag,
   escapeCardMarkdownText,
+  formatMarkdownTextTag,
   sanitizeCardUrl,
 } from "./schema-guard.js";
 
@@ -311,7 +311,7 @@ function buildTopBarPresentation(params: {
  * **In-Thread TextFold Approval Card**:
  * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
  * - Top bar (`column_set`): `**${phaseTitle}** · \`${taskSlug}\` · R${revisionRound}` on the left,
- *   right-aligned `text_tag` risk/status pill + bordered `tiny` `[ Review Doc ↗ ]` button when present
+ *   right-aligned inline `<text_tag>` risk/status pill + bordered `tiny` `[ Review Doc ↗ ]` button when present
  * - Thin `hr`, crisp `goal` lead, built-in `[ Points ] [ Brief ] [ Full ]` TextFold zoom bar
  *   (defaulting to risk-asymmetric `Brief`: `🟡` shows `takeaway + key`, `🟢` shows 1-line `takeaway`)
  * - Preserves ticked `🟡` `checker` state across zoom toggles
@@ -361,11 +361,15 @@ export function buildMaintainerApprovalCard(
       vertical_align: "center",
       horizontal_align: "right",
       elements: [
-        buildTextTag(
-          topMeta.statusTag.label,
-          topMeta.statusTag.color,
-          "appr_status_tag",
-        ),
+        {
+          tag: "markdown",
+          element_id: "appr_status_tag",
+          text_align: "right",
+          content: formatMarkdownTextTag(
+            topMeta.statusTag.label,
+            topMeta.statusTag.color,
+          ),
+        },
       ],
     },
   ];
