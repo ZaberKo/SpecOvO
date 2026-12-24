@@ -641,6 +641,11 @@ export class GateWorkflowEngine {
       updatedAt: nowIso,
     }));
 
+    if ((nextStage === 'coding' || nextStage === 'verifying') && this.options.useHerdrSupervisor) {
+      const project = this.store.readProjectConfig(input.projectId);
+      await this.ensureTaskHerdrController(project, updated);
+    }
+
     const checklist = await this.readWorktreeTasksChecklist(input.projectId, activeWf.slug);
     const trimmedNote = input.note?.trim();
     await this.updateProgressCard(input.projectId, activeWf.slug, {
@@ -2229,6 +2234,29 @@ export class GateWorkflowEngine {
   // Async Subagent Completion & Herdr Supervision
   // ---------------------------------------------------------------------------
 
+  /**
+   * Ensures a live `TaskHerdrSessionController` (`herdr --session specovo`) is started and
+   * attached to `Orchestrator` whenever the given workflow is actively in `coding` or
+   * `verifying` and `useHerdrSupervisor` is enabled (including after daemon restarts or
+   * Herdr idle reclamation).
+   */
+  public async ensureHerdrControllerIfActive(
+    projectId: string,
+    slug: string,
+  ): Promise<TaskHerdrSessionController | undefined> {
+    if (!this.options.useHerdrSupervisor) {
+      return undefined;
+    }
+    assertSafeIdentifier(projectId, 'projectId');
+    assertSafeIdentifier(slug, 'slug');
+    const task = this.store.getWorkflowState(projectId, slug);
+    if (!task || (task.stage !== 'coding' && task.stage !== 'verifying')) {
+      return undefined;
+    }
+    const project = this.store.readProjectConfig(projectId);
+    return this.ensureTaskHerdrController(project, task);
+  }
+
   private async ensureTaskHerdrController(
     project: ProjectConfig,
     task: WorkflowState,
@@ -2242,6 +2270,9 @@ export class GateWorkflowEngine {
     const existing = this.taskHerdrControllers.get(key);
     if (existing) {
       existing.setIdleTimeoutMinutes(herdrIdleTimeoutMinutes);
+      if (!existing.isDaemonRunning()) {
+        await existing.ensureStarted();
+      }
       this.orchestrator.attachTaskHerdrController(project.name, task.threadId, existing);
       return existing;
     }
@@ -2385,10 +2416,19 @@ export class GateWorkflowEngine {
     const artifactsDirPath = slug
       ? this.worktreeManager.getArtifactsPath(project.name, slug)
       : undefined;
-    const herdrController = key ? this.taskHerdrControllers.get(key) : undefined;
-    if (herdrController && slug) {
-      const effective = this.store.resolveEffectiveConfig(project.name, slug);
-      herdrController.setIdleTimeoutMinutes(effective.development.herdrIdleTimeoutMinutes);
+    let herdrController: TaskHerdrSessionController | undefined;
+    if (
+      activeTask &&
+      (activeTask.stage === 'coding' || activeTask.stage === 'verifying') &&
+      this.options.useHerdrSupervisor
+    ) {
+      herdrController = await this.ensureTaskHerdrController(project, activeTask);
+    } else if (key) {
+      herdrController = this.taskHerdrControllers.get(key);
+      if (herdrController && slug) {
+        const effective = this.store.resolveEffectiveConfig(project.name, slug);
+        herdrController.setIdleTimeoutMinutes(effective.development.herdrIdleTimeoutMinutes);
+      }
     }
 
     const wakeSenderId =

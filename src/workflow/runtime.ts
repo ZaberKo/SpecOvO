@@ -357,6 +357,10 @@ export function createSpecovoWorkflowRuntime(
     const artifactsDirPath = task
       ? worktreeManager.getArtifactsPath(project.name, task.slug)
       : undefined;
+    const herdrController =
+      task && (task.stage === 'coding' || task.stage === 'verifying')
+        ? await gate.ensureHerdrControllerIfActive(project.name, task.slug)
+        : undefined;
     const effectiveMessageText =
       task && wasBlockedBeforeTurn
         ? `[System Notice: Workflow "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
@@ -391,6 +395,7 @@ export function createSpecovoWorkflowRuntime(
           changeSlug: task ? task.slug : null,
           worktreePath: worktreePath ?? null,
           ...(artifactsDirPath ? { artifactsDirPath } : {}),
+          ...(herdrController ? { herdrController } : {}),
           ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
           onToolStep,
           onTextSnapshot,

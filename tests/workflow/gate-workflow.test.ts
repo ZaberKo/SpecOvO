@@ -2432,4 +2432,191 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await botControl.close();
     }
   }, 20_000);
+
+  it('attaches a live TaskHerdrSessionController on fast-track `specovo-bot stage apply` (without Plan Approve) and lazily re-ensures it on post-restart user turns and mailbox wakeups', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'fast-herdr-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    const configPanel = new ConfigPanelController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+    });
+    const dashboard = new ProjectDashboardController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+    await dashboard.ensureProjectDashboard('fast-herdr-proj');
+
+    const botControl = new BotControlServer({
+      store: sb.store,
+      configPanel,
+      dashboard,
+    });
+    await botControl.start();
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      dashboard,
+      botControl,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+      useHerdrSupervisor: true,
+    });
+
+    let restartedUserRuntime: ReturnType<typeof createSpecovoWorkflowRuntime> | undefined;
+    let restartedMailboxRuntime: ReturnType<typeof createSpecovoWorkflowRuntime> | undefined;
+
+    try {
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'fast-herdr-proj',
+        slug: 'fast-apply-herdr',
+        threadId: 'omt_fast_herdr_1',
+        rootMessageId: 'om_fast_herdr_root',
+        requesterId: 'ou_maint_a',
+        title: 'Fast-Track Apply Herdr Bridge',
+      });
+
+      // Before stage transition, no Herdr controller is attached yet.
+      expect(
+        runtime.orchestrator.getTaskHerdrController('fast-herdr-proj', 'omt_fast_herdr_1'),
+      ).toBeUndefined();
+
+      const claims = {
+        scope: 'bound_group' as const,
+        projectId: 'fast-herdr-proj',
+        senderId: 'ou_maint_a',
+        chatId: 'oc_export_group',
+        threadId: 'omt_fast_herdr_1',
+        rootMessageId: 'om_fast_herdr_root',
+        messageId: 'om_fast_herdr_root',
+        exp: Date.now() + 60_000,
+      };
+
+      // Maintainer fast-tracks directly via `specovo-bot stage apply` WITHOUT clicking Plan [ Approve ]!
+      const applyRes = await botControl.executeArgs(claims, [
+        'stage',
+        'apply',
+        '--note',
+        'Fast-track implementation',
+      ]);
+      expect(applyRes.ok).toBe(true);
+      expect(sb.store.readWorkflowState('fast-herdr-proj', 'fast-apply-herdr').stage).toBe(
+        'coding',
+      );
+
+      const ctrl = runtime.orchestrator.getTaskHerdrController(
+        'fast-herdr-proj',
+        'omt_fast_herdr_1',
+      );
+      expect(ctrl).toBeDefined();
+      expect(ctrl!.isDaemonRunning()).toBe(true);
+      const clientEnv = ctrl!.getClientEnv();
+      expect(clientEnv.HERDR_ENV).toBe('1');
+      expect(clientEnv.SPECOVO_SKILLS_DIR).toBe(sb.store.paths.developmentSkillsDir);
+      expect(clientEnv.SPECOVO_PROOF_ARTIFACTS_DIR).toBe(
+        runtime.worktreeManager.getArtifactsPath('fast-herdr-proj', 'fast-apply-herdr'),
+      );
+
+      // Simulate daemon restart: a fresh runtime over the same store has no in-memory Herdr controller
+      // until a mid-run user turn (`handleRoutedTurn`) arrives while stage === 'coding'.
+      restartedUserRuntime = createSpecovoWorkflowRuntime({
+        store: sb.store,
+        getClient: () => sb.feishu.client,
+        models: sb.models,
+        bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+        useHerdrSupervisor: true,
+      });
+      expect(
+        restartedUserRuntime.orchestrator.getTaskHerdrController(
+          'fast-herdr-proj',
+          'omt_fast_herdr_1',
+        ),
+      ).toBeUndefined();
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage('Continuing mid-run coding after daemon restart.'),
+      ]);
+      await restartedUserRuntime.handleRoutedTurn({
+        projectId: 'fast-herdr-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_fast_herdr_1',
+        rootMessageId: 'om_fast_herdr_root',
+        messageId: 'om_fast_herdr_msg_2',
+        senderId: 'ou_maint_a',
+        senderRole: 'Maintainer',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Please also cover edge case X.',
+        rawText: 'Please also cover edge case X.',
+        timestamp: new Date().toISOString(),
+      });
+      const restartedUserCtrl = restartedUserRuntime.orchestrator.getTaskHerdrController(
+        'fast-herdr-proj',
+        'omt_fast_herdr_1',
+      );
+      expect(restartedUserCtrl).toBeDefined();
+      expect(restartedUserCtrl!.isDaemonRunning()).toBe(true);
+
+      // Simulate daemon restart before a Mailbox completion wakeup while stage === 'verifying'.
+      sb.store.updateWorkflowState('fast-herdr-proj', 'fast-apply-herdr', (cur) => ({
+        ...cur,
+        stage: 'verifying',
+      }));
+      restartedMailboxRuntime = createSpecovoWorkflowRuntime({
+        store: sb.store,
+        getClient: () => sb.feishu.client,
+        models: sb.models,
+        bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+        useHerdrSupervisor: true,
+      });
+      expect(
+        restartedMailboxRuntime.orchestrator.getTaskHerdrController(
+          'fast-herdr-proj',
+          'omt_fast_herdr_1',
+        ),
+      ).toBeUndefined();
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage('Processed subagent verification update after restart.'),
+      ]);
+      await restartedMailboxRuntime.gate.handleMailboxDelivery({
+        projectId: 'fast-herdr-proj',
+        threadId: 'omt_fast_herdr_1',
+        rootId: 'root00',
+        changeSlug: 'fast-apply-herdr',
+        delivery: {
+          id: 'mbx-post-restart-1',
+          from: 'sub123',
+          to: 'root00',
+          kind: 'completion',
+          description: 'Verification subagent',
+          content: 'Verification completed cleanly.',
+          createdAt: Date.now(),
+          changeSlug: 'fast-apply-herdr',
+        },
+        subagentStatus: 'idle',
+        elapsedMs: 100,
+      });
+      await restartedMailboxRuntime.gate.whenIdle();
+
+      const restartedMailboxCtrl = restartedMailboxRuntime.orchestrator.getTaskHerdrController(
+        'fast-herdr-proj',
+        'omt_fast_herdr_1',
+      );
+      expect(restartedMailboxCtrl).toBeDefined();
+      expect(restartedMailboxCtrl!.isDaemonRunning()).toBe(true);
+    } finally {
+      await restartedMailboxRuntime?.dispose();
+      await restartedUserRuntime?.dispose();
+      await runtime.dispose();
+      await botControl.close();
+    }
+  }, 25_000);
 });
