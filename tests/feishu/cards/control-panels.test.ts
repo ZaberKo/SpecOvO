@@ -45,6 +45,12 @@ import {
   SpecovoStore,
   type WorkflowState,
 } from "../../../src/storage/index.js";
+import {
+  BotControlServer,
+  resolveInternalSpecovoBotBinDir,
+  WORKFLOW_STAGE_VERB_TO_LIFECYCLE,
+  type WorkflowStageRequest,
+} from "../../../src/workflow/bot-control.js";
 
 function createPanelMockClient() {
   let cardSeq = 0;
@@ -2538,5 +2544,223 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(JSON.stringify(revertRes.card?.data)).toContain("https://feishu.cn/docx/cached_board_doc");
     expect(slowSyncStarted).toBe(3);
     releaseSlowSync();
+  });
+
+  it("supports `specovo-bot stage <grill|plan|apply|verify|sync> [--note]` CLI parsing, Unix socket protocol, stage verb mapping, and bound-group active-workflow authorization", async () => {
+    const execFileAsync = promisify(execFile);
+    const { store } = makeSeededStore("bot-stage-cli");
+    const mock = createPanelMockClient();
+
+    store.writeWorkflowState(
+      makeTask({
+        slug: "nested-stream",
+        threadId: "omt_stage_thread",
+        stage: "intake",
+      }),
+    );
+    store.writeWorkflowState(
+      makeTask({
+        slug: "already-merged",
+        threadId: "omt_merged_thread",
+        stage: "merged",
+      }),
+    );
+
+    const configPanel = new ConfigPanelController({
+      store,
+      getClient: () => mock.client,
+    });
+    const dashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+    });
+
+    const stageCalls: WorkflowStageRequest[] = [];
+    const botControl = new BotControlServer({
+      store,
+      configPanel,
+      dashboard,
+      setWorkflowStage: async (req) => {
+        stageCalls.push(req);
+        store.updateWorkflowState(req.projectId, req.slug ?? "nested-stream", (cur) => ({
+          ...cur,
+          stage: req.workflowStage,
+        }));
+        return {
+          ok: true,
+          slug: req.slug,
+          stageVerb: req.stageVerb,
+          workflowStage: req.workflowStage,
+          message: `Stage transitioned to ${req.stageVerb} (${req.workflowStage})${req.note ? ` — ${req.note}` : ""}`,
+        };
+      },
+    });
+
+    await botControl.start();
+    try {
+      const binPath = path.join(resolveInternalSpecovoBotBinDir(), "specovo-bot");
+
+      // 1. `--help` lists all 6 flat commands including `stage`
+      const helpRes = await execFileAsync(binPath, ["--help"]);
+      expect(helpRes.stdout).toContain("stage <grill|plan|apply|verify|sync>");
+      expect(helpRes.stdout).toContain("finish [--branch <target-branch>]");
+
+      // 2. All 5 stage verbs map accurately over the real Unix control socket with optional `--note`
+      const boundEnv = {
+        ...process.env,
+        ...botControl.buildOrchestratorTurnEnv({
+          scope: "bound_group",
+          projectId: "demo-app",
+          senderId: "ou_member_1",
+          chatId: "oc_demo_chat",
+          threadId: "omt_stage_thread",
+          rootMessageId: "om_root_stage",
+          messageId: "om_msg_stage",
+        }),
+      };
+
+      const expectedPairs = [
+        ["grill", "intake", "Clarifying scope"],
+        ["plan", "plan_review", "Drafting delta specs"],
+        ["apply", "coding", "Running Coder in Herdr"],
+        ["verify", "verifying", "Running fresh Reviewer verification"],
+        ["sync", "merging", "Archiving spec changes"],
+      ] as const;
+
+      for (const [verb, expectedLifecycle, note] of expectedPairs) {
+        expect(WORKFLOW_STAGE_VERB_TO_LIFECYCLE[verb]).toBe(expectedLifecycle);
+        const { stdout } = await execFileAsync(
+          binPath,
+          ["stage", verb, "--note", note],
+          { env: boundEnv },
+        );
+        const parsed = JSON.parse(stdout) as {
+          ok: boolean;
+          workflow: string;
+          stageVerb: string;
+          workflowStage: string;
+          note?: string;
+          message: string;
+        };
+        expect(parsed).toMatchObject({
+          ok: true,
+          workflow: "nested-stream",
+          stageVerb: verb,
+          workflowStage: expectedLifecycle,
+          note,
+        });
+        expect(parsed.message).toContain(verb);
+        expect(store.readWorkflowState("demo-app", "nested-stream").stage).toBe(expectedLifecycle);
+      }
+
+      expect(stageCalls).toHaveLength(5);
+      expect(stageCalls[2]).toMatchObject({
+        projectId: "demo-app",
+        senderId: "ou_member_1",
+        threadId: "omt_stage_thread",
+        rootMessageId: "om_root_stage",
+        stageVerb: "apply",
+        workflowStage: "coding",
+        note: "Running Coder in Herdr",
+      });
+
+      // 3. Invalid / missing stage verbs fail cleanly
+      await expect(
+        execFileAsync(binPath, ["stage", "invalid_stage"], { env: boundEnv }),
+      ).rejects.toMatchObject({
+        stderr: expect.stringContaining("Invalid stage"),
+      });
+      await expect(
+        execFileAsync(binPath, ["stage"], { env: boundEnv }),
+      ).rejects.toMatchObject({
+        stderr: expect.stringContaining("Missing <stage>"),
+      });
+
+      // 4. Scope enforcement: DM scope and unbound_group scope are strictly rejected
+      const dmEnv = {
+        ...process.env,
+        ...botControl.buildOrchestratorTurnEnv({
+          scope: "dm",
+          senderId: "ou_global_admin",
+          chatId: "oc_p2p",
+          threadId: "dm_1",
+          rootMessageId: "om_dm_1",
+          messageId: "om_dm_1",
+        }),
+      };
+      await expect(
+        execFileAsync(binPath, ["stage", "apply"], { env: dmEnv }),
+      ).rejects.toMatchObject({
+        stderr: expect.stringContaining("bound project group workflow thread"),
+      });
+
+      const unboundEnv = {
+        ...process.env,
+        ...botControl.buildOrchestratorTurnEnv({
+          scope: "unbound_group",
+          senderId: "ou_maint_a",
+          chatId: "oc_unbound",
+          threadId: "omt_unbound",
+          rootMessageId: "om_unbound",
+          messageId: "om_unbound",
+        }),
+      };
+      await expect(
+        execFileAsync(binPath, ["stage", "apply"], { env: unboundEnv }),
+      ).rejects.toMatchObject({
+        stderr: expect.stringContaining("bound project group workflow thread"),
+      });
+
+      // 5. Active-workflow enforcement: bound group thread with only terminal merged workflow is rejected
+      const mergedThreadEnv = {
+        ...process.env,
+        ...botControl.buildOrchestratorTurnEnv({
+          scope: "bound_group",
+          projectId: "demo-app",
+          senderId: "ou_member_1",
+          chatId: "oc_demo_chat",
+          threadId: "omt_merged_thread",
+          rootMessageId: "om_root_merged",
+          messageId: "om_msg_merged",
+        }),
+      };
+      await expect(
+        execFileAsync(binPath, ["stage", "apply"], { env: mergedThreadEnv }),
+      ).rejects.toMatchObject({
+        stderr: expect.stringContaining("No active workflow"),
+      });
+
+      // 6. Optional `setWorkflowStage` handler omitted: server still compiles, validates, updates store, and confirms
+      const fallbackControl = new BotControlServer({
+        store,
+        configPanel,
+        dashboard,
+      });
+      const fallbackRes = await fallbackControl.executeArgs(
+        {
+          scope: "bound_group",
+          projectId: "demo-app",
+          senderId: "ou_member_1",
+          chatId: "oc_demo_chat",
+          threadId: "omt_stage_thread",
+          rootMessageId: "om_root_stage",
+          messageId: "om_msg_stage",
+          exp: Date.now() + 60_000,
+        },
+        ["stage", "verify", "--note=Fallback check"],
+      );
+      expect(fallbackRes.ok).toBe(true);
+      expect(JSON.parse(fallbackRes.stdout)).toMatchObject({
+        ok: true,
+        workflow: "nested-stream",
+        stageVerb: "verify",
+        workflowStage: "verifying",
+        note: "Fallback check",
+      });
+      expect(store.readWorkflowState("demo-app", "nested-stream").stage).toBe("verifying");
+    } finally {
+      await botControl.close();
+    }
   });
 });

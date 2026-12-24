@@ -20,7 +20,11 @@ import type {
   BindUnboundGroupProjectResult,
 } from '../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
-import { resolveFeishuWebOrigin } from '../feishu/types.js';
+import {
+  resolveFeishuWebOrigin,
+  type ChangeLifecycleStage,
+  type WorkflowStageVerb,
+} from '../feishu/types.js';
 import {
   SAFE_IDENTIFIER_PATTERN,
   resolveEffectiveConfigFromLayers,
@@ -96,6 +100,40 @@ export type WorkflowFinishResult =
     }
   | { readonly ok: false; readonly reason: string };
 
+export const WORKFLOW_STAGE_VERBS = ['grill', 'plan', 'apply', 'verify', 'sync'] as const;
+
+export const WORKFLOW_STAGE_VERB_TO_LIFECYCLE: Readonly<
+  Record<WorkflowStageVerb, ChangeLifecycleStage>
+> = {
+  grill: 'intake',
+  plan: 'plan_review',
+  apply: 'coding',
+  verify: 'verifying',
+  sync: 'merging',
+};
+
+export interface WorkflowStageRequest {
+  readonly projectId: string;
+  readonly slug?: string;
+  readonly chatId?: string;
+  readonly senderId: string;
+  readonly threadId: string;
+  readonly rootMessageId: string;
+  readonly stageVerb: WorkflowStageVerb;
+  readonly workflowStage: ChangeLifecycleStage;
+  readonly note?: string;
+}
+
+export type WorkflowStageResult =
+  | {
+      readonly ok: true;
+      readonly slug?: string;
+      readonly stageVerb?: WorkflowStageVerb;
+      readonly workflowStage?: ChangeLifecycleStage;
+      readonly message?: string;
+    }
+  | { readonly ok: false; readonly reason: string };
+
 export interface BotControlServerOptions {
   readonly store: SpecovoStore;
   readonly configPanel: ConfigPanelController;
@@ -109,11 +147,16 @@ export interface BotControlServerOptions {
   readonly startBoundWorkflow?: (
     request: WorkflowStartRequest,
   ) => Promise<WorkflowStartResult>;
+  readonly setWorkflowStage?: (
+    request: WorkflowStageRequest,
+  ) => Promise<WorkflowStageResult | void> | WorkflowStageResult | void;
   readonly finishBoundWorkflow?: (
     request: WorkflowFinishRequest,
   ) => Promise<WorkflowFinishResult>;
   readonly logger?: WorkflowLogger;
 }
+
+export type BotControlHandlers = BotControlServerOptions;
 
 /**
  * Semantic ASCII `kebab-case` workflow slug required by `specovo-bot start <workflow-slug>`
@@ -141,6 +184,8 @@ const SPECOVO_BOT_HELP = [
   '      Initialize/connect a project repository for this unbound group (Group Owner / Group Admin only).',
   '  start <workflow-slug> [--base <ref>]',
   '      Start a new workflow in this bound group thread with a semantic ASCII kebab-case slug and optional Git base ref (branch, tag, or commit; defaults to current HEAD).',
+  '  stage <grill|plan|apply|verify|sync> [--note "<short-status>"]',
+  '      Explicitly transition the active workflow stage, refresh tasks.md progress, and update the in-thread Workflow Card + Project Board.',
   '  finish [--branch <target-branch>] [--commit <sha>]',
   '      Finalize an approved, merged workflow in this bound group thread: sync Cloud Docs spec mirror, tear down worktree, detach thread, Unpin Workflow Card, refresh Project Board, and broadcast Merged delivery.',
 ].join('\n');
@@ -437,6 +482,7 @@ export class BotControlServer {
   private readonly submitApprovalCard?: BotControlServerOptions['submitApprovalCard'];
   private readonly bindUnboundGroupProject?: BotControlServerOptions['bindUnboundGroupProject'];
   private readonly startBoundWorkflow?: BotControlServerOptions['startBoundWorkflow'];
+  private readonly setWorkflowStage?: BotControlServerOptions['setWorkflowStage'];
   private readonly finishBoundWorkflow?: BotControlServerOptions['finishBoundWorkflow'];
   private readonly logger?: WorkflowLogger;
 
@@ -451,6 +497,7 @@ export class BotControlServer {
     this.submitApprovalCard = options.submitApprovalCard;
     this.bindUnboundGroupProject = options.bindUnboundGroupProject;
     this.startBoundWorkflow = options.startBoundWorkflow;
+    this.setWorkflowStage = options.setWorkflowStage;
     this.finishBoundWorkflow = options.finishBoundWorkflow;
     this.logger = options.logger;
 
@@ -589,25 +636,50 @@ export class BotControlServer {
   }
 
   private async handleRawRequest(line: string): Promise<BotControlExecResult> {
-    let parsed: { token?: unknown; argv?: unknown };
+    let parsed: {
+      token?: unknown;
+      argv?: unknown;
+      command?: unknown;
+      stage?: unknown;
+      note?: unknown;
+    };
     try {
-      parsed = JSON.parse(line) as { token?: unknown; argv?: unknown };
+      parsed = JSON.parse(line) as {
+        token?: unknown;
+        argv?: unknown;
+        command?: unknown;
+        stage?: unknown;
+        note?: unknown;
+      };
     } catch {
       return { ok: false, stdout: '', stderr: 'Malformed control request.' };
     }
-    if (typeof parsed.token !== 'string' || !Array.isArray(parsed.argv)) {
+    if (typeof parsed.token !== 'string') {
       return { ok: false, stdout: '', stderr: 'Missing turn token or arguments.' };
     }
     const claims = this.verifyTurnToken(parsed.token);
     if (!claims) {
       return { ok: false, stdout: '', stderr: 'Invalid or expired turn token.' };
     }
+    if (parsed.command === 'stage') {
+      const stageArgs: string[] = [];
+      if (typeof parsed.stage === 'string' && parsed.stage.trim()) {
+        stageArgs.push(parsed.stage.trim());
+      }
+      if (typeof parsed.note === 'string' && parsed.note.trim()) {
+        stageArgs.push('--note', parsed.note.trim());
+      }
+      return this.executeArgs(claims, ['stage', ...stageArgs]);
+    }
+    if (!Array.isArray(parsed.argv)) {
+      return { ok: false, stdout: '', stderr: 'Missing turn token or arguments.' };
+    }
     const argv = parsed.argv.map((item) => String(item));
     return this.executeArgs(claims, argv);
   }
 
   /**
-   * Executes one of the 5 flat symmetric `specovo-bot` commands (`status`, `card`, `init`, `start`, `finish`)
+   * Executes one of the 6 flat symmetric `specovo-bot` commands (`status`, `card`, `init`, `start`, `stage`, `finish`)
    * with strict scope and deterministic `senderId` RBAC enforcement.
    */
   public async executeArgs(
@@ -630,6 +702,9 @@ export class BotControlServer {
       }
       if (cmd === 'start') {
         return await this.handleStart(claims, rest);
+      }
+      if (cmd === 'stage') {
+        return await this.handleStage(claims, rest);
       }
       if (cmd === 'finish') {
         return await this.handleFinish(claims, rest);
@@ -1281,6 +1356,146 @@ export class BotControlServer {
         ...(res.branch ? { branch: res.branch } : {}),
         ...(res.codeBaseRef ? { baseRef: res.codeBaseRef } : {}),
         ...(res.codeTargetBranch ? { targetBranch: res.codeTargetBranch } : {}),
+      }),
+    };
+  }
+
+  private async handleStage(
+    claims: BotTurnTokenPayload,
+    args: readonly string[],
+  ): Promise<BotControlExecResult> {
+    if (claims.scope !== 'bound_group' || !claims.projectId) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr:
+          '`specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]` can only be run inside a bound project group workflow thread.',
+      };
+    }
+
+    let stageVerb: WorkflowStageVerb | undefined;
+    let note: string | undefined;
+    for (let i = 0; i < args.length; ) {
+      const token = args[i]!;
+      if (token === '--note') {
+        const val = args[i + 1]?.trim();
+        if (!val) {
+          return { ok: false, stdout: '', stderr: 'Missing value for --note' };
+        }
+        note = val;
+        i += 2;
+        continue;
+      }
+      if (token.startsWith('--note=')) {
+        const val = token.slice('--note='.length).trim();
+        if (!val) {
+          return { ok: false, stdout: '', stderr: 'Missing value for --note=' };
+        }
+        note = val;
+        i += 1;
+        continue;
+      }
+      if (token.startsWith('-')) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr: `Unsupported option "${token}". Usage: specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]`,
+        };
+      }
+      if (!stageVerb) {
+        const normalized = token.trim().toLowerCase();
+        if (!(WORKFLOW_STAGE_VERBS as readonly string[]).includes(normalized)) {
+          return {
+            ok: false,
+            stdout: '',
+            stderr: `Invalid stage "${token}". Expected one of: ${WORKFLOW_STAGE_VERBS.join(', ')}. Usage: specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]`,
+          };
+        }
+        stageVerb = normalized as WorkflowStageVerb;
+        i += 1;
+        continue;
+      }
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Unexpected extra argument "${token}". Usage: specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]`,
+      };
+    }
+
+    if (!stageVerb) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr:
+          'Missing <stage>. Expected one of: grill, plan, apply, verify, sync. Usage: specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]',
+      };
+    }
+
+    const projectId = claims.projectId.trim();
+    const activeThreadWf = this.store
+      .listWorkflows(projectId)
+      .find(
+        (wf) =>
+          wf.threadId === claims.threadId &&
+          !TERMINAL_WORKFLOW_STAGES.has(wf.stage),
+      );
+    if (!activeThreadWf) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr:
+          'No active workflow is attached to this thread. Run `specovo-bot start <workflow-slug>` first.',
+      };
+    }
+
+    const workflowStage = WORKFLOW_STAGE_VERB_TO_LIFECYCLE[stageVerb];
+    const handlerRes = this.setWorkflowStage
+      ? await this.setWorkflowStage({
+          projectId,
+          slug: activeThreadWf.slug,
+          chatId: claims.chatId,
+          senderId: claims.senderId,
+          threadId: claims.threadId,
+          rootMessageId: claims.rootMessageId,
+          stageVerb,
+          workflowStage,
+          ...(note !== undefined ? { note } : {}),
+        })
+      : undefined;
+
+    if (handlerRes && handlerRes.ok === false) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: sanitizeFeishuErrorMessage(handlerRes.reason),
+      };
+    }
+
+    if (!this.setWorkflowStage) {
+      try {
+        this.store.updateWorkflowState(projectId, activeThreadWf.slug, (cur) => ({
+          ...cur,
+          stage: workflowStage,
+          updatedAt: new Date().toISOString(),
+        }));
+      } catch {
+        // Best-effort fallback when no stage handler is wired yet.
+      }
+    }
+
+    const message =
+      (handlerRes && handlerRes.ok && handlerRes.message) ||
+      `Updated workflow "${activeThreadWf.slug}" stage to ${stageVerb} (${workflowStage})${note ? `: ${note}` : ''}.`;
+
+    return {
+      ok: true,
+      stdout: JSON.stringify({
+        ok: true,
+        workflow: activeThreadWf.slug,
+        stageVerb,
+        workflowStage,
+        ...(note !== undefined ? { note } : {}),
+        message,
       }),
     };
   }
