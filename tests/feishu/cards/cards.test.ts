@@ -8,16 +8,20 @@ import {
   buildThreadProgressCard,
   bumpSequenceAfterCollision,
   CardSchemaViolationError,
+  countCardKitTagNodes,
   escapeCardMarkdownText,
   formatMarkdownTextTag,
   isMarkdownFoldable,
   isSequenceCollisionError,
+  MAX_CARDKIT_V2_TAG_NODES,
   parseTasksMarkdownChecklist,
   PROGRESS_CARD_ACTIONS,
   sanitizeCardUrl,
+  STREAMING_CARD_ACTIONS,
   StreamingReplyCardSession,
   ThreadProgressCardController,
 } from "../../../src/feishu/cards/index.js";
+import type { StreamingSubagentBlock } from "../../../src/feishu/cards/streaming-card.js";
 import type {
   CardKitV2Card,
   CardKitV2CollapsiblePanel,
@@ -1487,6 +1491,440 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         "Handled by Alice: Approved",
       );
       expect(mock.getCollisionCount()).toBe(1);
+    });
+  });
+
+  describe("Task 5.3: 1-Level Nested Subagent Streaming Cards, 200-Tag Coalescing, [ Stop ] Interrupt & >10m Fallback", () => {
+    it("renders subagent_spawn and downward send_message directly as 1-level nested indigo Subagent panels without duplicate grey tool blocks, while keeping upward child send_message inside children", async () => {
+      const mock = createMockCardKitClient();
+      const session = new StreamingReplyCardSession(mock.client);
+      await session.start({
+        replyToMessageId: "om_nested_1",
+        stopActionPayload: { projectId: "demo-app", threadId: "omt_1" },
+      });
+
+      // Root thought -> collapsed when subagent_spawn starts
+      await session.handleTurnEvent({
+        type: "thinking_start",
+        streamId: "orch_1",
+        contentIndex: 0,
+      });
+      await session.handleTurnEvent({
+        type: "thinking_end",
+        streamId: "orch_1",
+        contentIndex: 0,
+        content: "Delegate coding to a subagent running Herdr.",
+        durationMs: 420,
+      });
+
+      // Orchestrator calls `subagent_spawn` (without subagentId) -> creates running indigo Subagent panel
+      await session.handleTurnEvent({
+        type: "tool_start",
+        toolCallId: "tc_spawn_1",
+        toolName: "subagent_spawn",
+        arguments: {
+          description: "Run Coder in Herdr",
+          task: "Implement nested subagent streaming card and run unit tests.",
+        },
+      });
+      // Immediately after tool_start, 0 children -> outer panel shows `_Working…_` or prompt without empty elements
+      const afterSpawnStart = mock.updatedCards.get("card_1")!.at(-1)!;
+      assertValidCardV2Schema(afterSpawnStart);
+      const spawnPanelsBeforeId = afterSpawnStart.body.elements.filter(
+        (el) => el.tag === "collapsible_panel",
+      ) as CardKitV2CollapsiblePanel[];
+      // Only 2 collapsible panels: root Thought + Subagent (NO duplicate grey subagent_spawn tool panel!)
+      expect(spawnPanelsBeforeId).toHaveLength(2);
+      expect(spawnPanelsBeforeId[1]!.expanded).toBe(true);
+      expect(spawnPanelsBeforeId[1]!.border?.color).toBe("indigo");
+      expect(spawnPanelsBeforeId[1]!.header.background_color).toBe("indigo-50");
+      expect(spawnPanelsBeforeId[1]!.header.title.content).toContain("Running…");
+
+      // `tool_end` returns JSON {"id":"a3f9k2","status":"running"} -> binds subagentId in place!
+      await session.handleTurnEvent({
+        type: "tool_end",
+        toolCallId: "tc_spawn_1",
+        toolName: "subagent_spawn",
+        arguments: {
+          description: "Run Coder in Herdr",
+          task: "Implement nested subagent streaming card and run unit tests.",
+        },
+        outputText: JSON.stringify({ id: "a3f9k2", status: "running" }),
+        isError: false,
+        durationMs: 35,
+      });
+
+      // Child subagent `a3f9k2` streams inner thinking + running bash + upward send_message
+      await session.handleTurnEvent({
+        type: "thinking_start",
+        subagentId: "a3f9k2",
+        streamId: "sub_1",
+        contentIndex: 0,
+      });
+      await session.handleTurnEvent({
+        type: "thinking_delta",
+        subagentId: "a3f9k2",
+        streamId: "sub_1",
+        contentIndex: 0,
+        delta: "Checking Herdr session pane w1:p1.",
+        fullThinking: "Checking Herdr session pane w1:p1.",
+      });
+      await session.handleTurnEvent({
+        type: "thinking_end",
+        subagentId: "a3f9k2",
+        streamId: "sub_1",
+        contentIndex: 0,
+        content: "Checking Herdr session pane w1:p1.",
+        durationMs: 310,
+      });
+      await session.handleTurnEvent({
+        type: "tool_start",
+        subagentId: "a3f9k2",
+        toolCallId: "sub_tc_1",
+        toolName: "bash",
+        arguments: { command: "herdr --session specovo agent prompt w1:p1 'Run coder'" },
+      });
+
+      const runningCard = mock.updatedCards.get("card_1")!.at(-1)!;
+      assertValidCardV2Schema(runningCard);
+      const runningSubPanel = runningCard.body.elements.find(
+        (el) => el.tag === "collapsible_panel" && el.element_id?.startsWith("sa_"),
+      ) as CardKitV2CollapsiblePanel;
+      expect(runningSubPanel).toBeDefined();
+      expect(runningSubPanel.expanded).toBe(true);
+      expect(runningSubPanel.header.title.content).toBe(
+        "● Subagent a3f9k2 · Run Coder in Herdr · Running…",
+      );
+      const childPanels = runningSubPanel.elements.filter(
+        (el) => el.tag === "collapsible_panel",
+      ) as CardKitV2CollapsiblePanel[];
+      expect(childPanels).toHaveLength(2);
+      expect(childPanels[0]!.element_id).toMatch(/^sa_thk_/);
+      expect(childPanels[0]!.expanded).toBe(false);
+      expect(childPanels[0]!.header.title.content).toBe("Thought · 310ms");
+      expect(childPanels[1]!.element_id).toMatch(/^sa_tl_/);
+      expect(childPanels[1]!.expanded).toBe(true);
+      expect(childPanels[1]!.header.title.content).toContain("herdr --session specovo");
+
+      // Running card includes `[ Stop ]` button (`str_stop_btn`) with STREAMING_CARD_ACTIONS.STOP
+      const runningJson = JSON.stringify(runningCard);
+      expect(runningJson).toContain('"element_id":"str_stop_btn"');
+      expect(runningJson).toContain(`"action":"${STREAMING_CARD_ACTIONS.STOP}"`);
+      expect(runningJson).toContain('"projectId":"demo-app"');
+
+      // Child finishes bash + sends upward `send_message` (has `subagentId: "a3f9k2"`) -> stays inside children!
+      await session.handleTurnEvent({
+        type: "tool_end",
+        subagentId: "a3f9k2",
+        toolCallId: "sub_tc_1",
+        toolName: "bash",
+        arguments: { command: "herdr --session specovo agent prompt w1:p1 'Run coder'" },
+        outputText: "Coder finished all tasks.",
+        isError: false,
+        durationMs: 1200,
+      });
+      await session.handleTurnEvent({
+        type: "tool_start",
+        subagentId: "a3f9k2",
+        toolCallId: "sub_tc_2",
+        toolName: "send_message",
+        arguments: { to: "orchestrator", message: "Coder done, tests green." },
+      });
+      await session.handleTurnEvent({
+        type: "tool_end",
+        subagentId: "a3f9k2",
+        toolCallId: "sub_tc_2",
+        toolName: "send_message",
+        arguments: { to: "orchestrator", message: "Coder done, tests green." },
+        outputText: "delivered",
+        isError: false,
+        durationMs: 12,
+      });
+      await session.handleTurnEvent({
+        type: "subagent_end",
+        subagentId: "a3f9k2",
+        status: "done",
+        summary: "Implemented nested panels and verified tests.",
+        durationMs: 78_000,
+      });
+
+      // Downward `send_message` from Orchestrator (NO `subagentId`) creates a new Subagent panel at that call site
+      await session.handleTurnEvent({
+        type: "tool_start",
+        toolCallId: "tc_down_msg",
+        toolName: "send_message",
+        arguments: { to: "a3f9k2", message: "Please also check dark-mode borders." },
+      });
+      await session.handleTurnEvent({
+        type: "tool_end",
+        toolCallId: "tc_down_msg",
+        toolName: "send_message",
+        arguments: { to: "a3f9k2", message: "Please also check dark-mode borders." },
+        outputText: JSON.stringify({ id: "a3f9k2", status: "running" }),
+        isError: false,
+        durationMs: 10,
+      });
+      await session.handleTurnEvent({
+        type: "subagent_end",
+        subagentId: "a3f9k2",
+        status: "done",
+        summary: "Verified borders.",
+        durationMs: 4000,
+      });
+
+      const finalCard = await session.complete("已完成编码与自检，全部测试通过。");
+      assertValidCardV2Schema(finalCard);
+      expect(finalCard.config?.streaming_mode).toBe(false);
+      // Zero `[ Stop ]` button on completed card
+      expect(JSON.stringify(finalCard)).not.toContain("str_stop_btn");
+
+      const finalSubPanels = finalCard.body.elements.filter(
+        (el) => el.tag === "collapsible_panel" && el.element_id?.startsWith("sa_"),
+      ) as CardKitV2CollapsiblePanel[];
+      expect(finalSubPanels).toHaveLength(2);
+      expect(finalSubPanels[0]!.expanded).toBe(false);
+      expect(finalSubPanels[0]!.header.title.content).toBe(
+        "✓ Subagent a3f9k2 · Run Coder in Herdr · 1m 18s",
+      );
+      // Upward `send_message` is inside first subagent's children (3 child panels: Thought + bash + send_message)
+      expect(
+        finalSubPanels[0]!.elements.filter((el) => el.tag === "collapsible_panel"),
+      ).toHaveLength(3);
+      expect(JSON.stringify(finalSubPanels[0]!)).toContain("send_message → orchestrator");
+      expect(finalSubPanels[1]!.expanded).toBe(false);
+      expect(finalSubPanels[1]!.header.title.content).toContain("✓ Subagent a3f9k2 ·");
+      // Final Chinese answer is rendered on the white canvas
+      const lastEl = finalCard.body.elements.at(-1);
+      expect(lastEl?.tag).toBe("markdown");
+      if (lastEl?.tag === "markdown") {
+        expect(lastEl.content).toBe("已完成编码与自检，全部测试通过。");
+      }
+    });
+
+    it("coalesces older completed nested subagent children first before hitting the 200-tag Feishu CardKit ceiling (55+ nested calls)", () => {
+      const makeChildTool = (idx: number, status: "done" | "running" | "error" = "done") => ({
+        id: `sa_tl_${idx}`,
+        kind: "tool" as const,
+        toolCallId: `tc_${idx}`,
+        toolName: "bash",
+        status,
+        title: `${status === "error" ? "✗" : status === "running" ? "⋯" : "✓"} $ step-${idx} · 50ms`,
+        detailMarkdown: `\`\`\`text\noutput-${idx}\n\`\`\``,
+        durationMs: 50,
+      });
+
+      const completedSubagent: StreamingSubagentBlock = {
+        id: "sa_0",
+        kind: "subagent",
+        subagentId: "a3f9k2",
+        description: "Run Coder in Herdr",
+        prompt: "Implement all tasks",
+        status: "done",
+        children: Array.from({ length: 35 }, (_, idx) => makeChildTool(idx, "done")),
+        summary: "All 35 steps finished.",
+        durationMs: 65_000,
+      };
+
+      const activeSubagent: StreamingSubagentBlock = {
+        id: "sa_1",
+        kind: "subagent",
+        subagentId: "d8k1m4",
+        description: "Verify in Reviewer tab",
+        prompt: "Run full verification suite",
+        status: "running",
+        children: [
+          ...Array.from({ length: 20 }, (_, idx) => makeChildTool(100 + idx, "done")),
+          makeChildTool(999, "running"),
+        ],
+      };
+
+      const card = buildStreamingReplyCard({
+        phase: "streaming",
+        blocks: [
+          {
+            id: "thk_0",
+            kind: "thinking",
+            status: "done",
+            content: "Orchestrating Coder and Reviewer.",
+            durationMs: 250,
+          },
+          completedSubagent,
+          activeSubagent,
+        ],
+        text: "",
+        stopActionPayload: { projectId: "demo-app", threadId: "omt_coalesce" },
+      });
+
+      assertValidCardV2Schema(card);
+      const totalTags = countCardKitTagNodes(card);
+      expect(totalTags).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+      expect(totalTags).toBeLessThanOrEqual(189);
+
+      // Completed subagent's children were coalesced into a compact markdown log (`sa_col_*`) first
+      const sa0 = card.body.elements.find(
+        (el) => el.tag === "collapsible_panel" && el.element_id === "sa_0",
+      ) as CardKitV2CollapsiblePanel;
+      expect(sa0).toBeDefined();
+      expect(JSON.stringify(sa0)).toContain("Earlier steps");
+
+      // Active subagent's currently running child tool (`step-999`) is preserved expanded!
+      const sa1 = card.body.elements.find(
+        (el) => el.tag === "collapsible_panel" && el.element_id === "sa_1",
+      ) as CardKitV2CollapsiblePanel;
+      expect(sa1).toBeDefined();
+      expect(sa1.expanded).toBe(true);
+      const activeRunningChild = sa1.elements.find(
+        (el) =>
+          el.tag === "collapsible_panel" &&
+          el.header.title.content.includes("step-999"),
+      ) as CardKitV2CollapsiblePanel | undefined;
+      expect(activeRunningChild).toBeDefined();
+      expect(activeRunningChild?.expanded).toBe(true);
+
+      // Stop button still present
+      expect(JSON.stringify(card)).toContain('"element_id":"str_stop_btn"');
+    });
+
+    it("supports session.interrupt(note) marking running subagents interrupted (■ Stopped), closing streaming mode, and removing [ Stop ]", async () => {
+      const mock = createMockCardKitClient();
+      const session = new StreamingReplyCardSession(mock.client);
+      await session.start({
+        replyToMessageId: "om_stop_1",
+        stopActionPayload: { projectId: "demo-app", threadId: "omt_stop" },
+      });
+
+      await session.handleTurnEvent({
+        type: "subagent_start",
+        subagentId: "a3f9k2",
+        description: "Run Coder in Herdr",
+        prompt: "Implement feature",
+      });
+      await session.handleTurnEvent({
+        type: "tool_start",
+        subagentId: "a3f9k2",
+        toolCallId: "tc_run",
+        toolName: "bash",
+        arguments: { command: "herdr --session specovo agent prompt w1:p1 'Code'" },
+      });
+
+      // Before interrupt, Stop button is rendered and subagent is expanded
+      const beforeStop = mock.updatedCards.get("card_1")!.at(-1)!;
+      expect(JSON.stringify(beforeStop)).toContain("str_stop_btn");
+
+      await session.interrupt("已按你的要求暂停当前执行；worktree 与 Herdr 会话已保留，可随时继续。");
+      expect(session.isClosed()).toBe(true);
+      expect(session.isInterrupted()).toBe(true);
+
+      const stoppedCard = mock.updatedCards.get("card_1")!.at(-1)!;
+      assertValidCardV2Schema(stoppedCard);
+      expect(stoppedCard.config?.streaming_mode).toBe(false);
+      expect(JSON.stringify(stoppedCard)).not.toContain("str_stop_btn");
+
+      const subPanel = stoppedCard.body.elements.find(
+        (el) => el.tag === "collapsible_panel" && el.element_id?.startsWith("sa_"),
+      ) as CardKitV2CollapsiblePanel;
+      expect(subPanel).toBeDefined();
+      expect(subPanel.expanded).toBe(false);
+      expect(subPanel.border?.color).toBe("grey-300");
+      expect(subPanel.header.background_color).toBe("grey-100");
+      expect(subPanel.header.title.content).toBe(
+        "■ Subagent a3f9k2 · Run Coder in Herdr · Stopped",
+      );
+      expect(JSON.stringify(stoppedCard)).toContain("已按你的要求暂停当前执行");
+
+      // Idempotent second interrupt call does not throw or emit extra updates
+      const updatesAfterFirstInterrupt = mock.updatedCards.get("card_1")!.length;
+      await session.interrupt("ignored second call");
+      expect(mock.updatedCards.get("card_1")!.length).toBe(updatesAfterFirstInterrupt);
+    });
+
+    it("falls back transparently from cardElement.content and card.settings to updateCardKitWithSequenceRetry when Feishu >10 min streaming_mode expires", async () => {
+      const mock = createMockCardKitClient();
+      let serverSeq = 1;
+      let forceCollisionOnce = true;
+
+      // Simulate Feishu's ~10-min streaming timeout on cardElement.content and card.settings
+      (mock.client.cardkit.v1.cardElement.content as ReturnType<typeof vi.fn>).mockImplementation(
+        async () => ({
+          code: 300315,
+          msg: "streaming mode expired after 10 minutes",
+        }),
+      );
+      (mock.client.cardkit.v1.card.settings as ReturnType<typeof vi.fn>).mockImplementation(
+        async () => {
+          throw new Error("streaming_mode already closed");
+        },
+      );
+      (mock.client.cardkit.v1.card.update as ReturnType<typeof vi.fn>).mockImplementation(
+        async (payload: {
+          path: { card_id: string };
+          data: { card: { data: string }; sequence: number };
+        }) => {
+          if (forceCollisionOnce) {
+            forceCollisionOnce = false;
+            serverSeq = payload.data.sequence + 10;
+            return {
+              code: 300309,
+              msg: `ErrMsg: sequence number compare failed; server=${serverSeq}`,
+            };
+          }
+          if (payload.data.sequence <= serverSeq) {
+            return {
+              code: 300309,
+              msg: `ErrMsg: sequence number compare failed; server=${serverSeq}`,
+            };
+          }
+          serverSeq = payload.data.sequence;
+          const parsed = JSON.parse(payload.data.card.data) as CardKitV2Card;
+          assertValidCardV2Schema(parsed);
+          const list = mock.updatedCards.get(payload.path.card_id) ?? [];
+          list.push(parsed);
+          mock.updatedCards.set(payload.path.card_id, list);
+          return { code: 0, data: {} };
+        },
+      );
+
+      const session = new StreamingReplyCardSession(mock.client);
+      await session.start({
+        replyToMessageId: "om_timeout_1",
+        stopActionPayload: { projectId: "demo-app", threadId: "omt_long" },
+      });
+      expect(session.isStreamingModeActive()).toBe(true);
+
+      // First text stream hits expired cardElement.content -> catches without throwing,
+      // flips streamingModeActive=false, and pushes via updateCardKitWithSequenceRetry (recovering from 300309!)
+      await session.streamText("Working through long task (minute 11)...");
+      expect(session.isStreamingModeActive()).toBe(false);
+      expect(mock.client.cardkit.v1.cardElement.content).toHaveBeenCalledTimes(1);
+      const updatesAfterFallback = mock.updatedCards.get("card_1") ?? [];
+      expect(updatesAfterFallback.length).toBeGreaterThanOrEqual(1);
+      expect(updatesAfterFallback.at(-1)!.config?.streaming_mode).toBe(false);
+      expect(JSON.stringify(updatesAfterFallback.at(-1)!)).toContain("minute 11");
+      expect(JSON.stringify(updatesAfterFallback.at(-1)!)).toContain("str_stop_btn");
+
+      // Subsequent streamText calls skip cardElement.content entirely and route straight to card.update
+      await session.streamText("Minute 12 update...");
+      expect(mock.client.cardkit.v1.cardElement.content).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(mock.updatedCards.get("card_1")!.at(-1)!)).toContain("Minute 12");
+
+      // complete() skips failing card.settings when already fallen back and seals via card.update
+      const finalCard = await session.complete("Completed cleanly after 14 minutes.");
+      expect(mock.client.cardkit.v1.card.settings).not.toHaveBeenCalled();
+      expect(finalCard.config?.streaming_mode).toBe(false);
+      expect(JSON.stringify(finalCard)).toContain("Completed cleanly after 14 minutes.");
+      expect(JSON.stringify(finalCard)).not.toContain("str_stop_btn");
+
+      // Also verify direct card.settings failure during complete() without prior cardElement failure
+      const mock2 = createMockCardKitClient();
+      (mock2.client.cardkit.v1.card.settings as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+        new Error("streaming channel expired"),
+      );
+      const session2 = new StreamingReplyCardSession(mock2.client);
+      await session2.start({ replyToMessageId: "om_timeout_2" });
+      const finalCard2 = await session2.complete("Done despite expired settings.");
+      expect(session2.isStreamingModeActive()).toBe(false);
+      expect(JSON.stringify(finalCard2)).toContain("Done despite expired settings.");
+      expect(mock2.updatedCards.get("card_1")!.length).toBeGreaterThanOrEqual(1);
     });
   });
 });

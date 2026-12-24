@@ -35,6 +35,11 @@ export type ChangeLifecycleStage =
   | "blocked";
 
 /**
+ * Canonical 5-verb Spec-as-Source workflow stage names accepted by `specovo-bot stage`.
+ */
+export type WorkflowStageVerb = "grill" | "plan" | "apply" | "verify" | "sync";
+
+/**
  * Supported Feishu Open Platform domains.
  */
 export type FeishuDomainKind = "feishu" | "lark";

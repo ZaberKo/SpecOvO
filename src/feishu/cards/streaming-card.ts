@@ -13,11 +13,13 @@ import {
   assertValidCardV2Schema,
   countCardKitTagNodes,
   escapeCardMarkdownText,
+  updateCardKitWithSequenceRetry,
 } from "./schema-guard.js";
 import type { TextFoldLevelNumber } from "./textfold.js";
 
 export const STREAMING_CARD_ACTIONS = {
   SET_FOLD_LEVEL: "stream.fold",
+  STOP: "stream.stop",
 } as const;
 
 export const STREAMING_ZOOM_LEVELS = [
@@ -54,6 +56,19 @@ export interface StreamingToolBlock {
   readonly durationMs?: number;
 }
 
+export interface StreamingSubagentBlock {
+  readonly id: string;
+  readonly kind: "subagent";
+  readonly subagentId: string;
+  readonly toolCallId?: string;
+  readonly description: string;
+  readonly prompt?: string;
+  readonly status: "running" | "done" | "error" | "interrupted";
+  readonly children: readonly (StreamingThinkingBlock | StreamingToolBlock)[];
+  readonly summary?: string;
+  readonly durationMs?: number;
+}
+
 export interface StreamingTextBlock {
   readonly id: string;
   readonly kind: "text";
@@ -64,6 +79,7 @@ export interface StreamingTextBlock {
 export type StreamingTurnBlock =
   | StreamingThinkingBlock
   | StreamingToolBlock
+  | StreamingSubagentBlock
   | StreamingTextBlock;
 
 export type StreamingTurnEvent =
@@ -71,6 +87,9 @@ export type StreamingTurnEvent =
       readonly type: "thinking_start";
       readonly streamId?: string;
       readonly contentIndex?: number;
+      readonly subagentId?: string;
+      readonly subagentDescription?: string;
+      readonly parentToolCallId?: string;
     }
   | {
       readonly type: "thinking_delta";
@@ -78,6 +97,9 @@ export type StreamingTurnEvent =
       readonly fullThinking?: string;
       readonly streamId?: string;
       readonly contentIndex?: number;
+      readonly subagentId?: string;
+      readonly subagentDescription?: string;
+      readonly parentToolCallId?: string;
     }
   | {
       readonly type: "thinking_end";
@@ -85,6 +107,9 @@ export type StreamingTurnEvent =
       readonly durationMs?: number;
       readonly streamId?: string;
       readonly contentIndex?: number;
+      readonly subagentId?: string;
+      readonly subagentDescription?: string;
+      readonly parentToolCallId?: string;
     }
   | {
       readonly type: "text_start";
@@ -110,6 +135,9 @@ export type StreamingTurnEvent =
       readonly toolName: string;
       readonly arguments: Record<string, unknown>;
       readonly pathRoots?: DisplayPathRoots;
+      readonly subagentId?: string;
+      readonly subagentDescription?: string;
+      readonly parentToolCallId?: string;
     }
   | {
       readonly type: "tool_end";
@@ -118,6 +146,26 @@ export type StreamingTurnEvent =
       readonly arguments: Record<string, unknown>;
       readonly outputText: string;
       readonly isError: boolean;
+      readonly durationMs?: number;
+      readonly pathRoots?: DisplayPathRoots;
+      readonly subagentId?: string;
+      readonly subagentDescription?: string;
+      readonly parentToolCallId?: string;
+    }
+  | {
+      readonly type: "subagent_start";
+      readonly subagentId: string;
+      readonly description: string;
+      readonly prompt?: string;
+      readonly toolCallId?: string;
+      readonly pathRoots?: DisplayPathRoots;
+    }
+  | {
+      readonly type: "subagent_end";
+      readonly subagentId: string;
+      readonly toolCallId?: string;
+      readonly status: "done" | "error" | "interrupted";
+      readonly summary?: string;
       readonly durationMs?: number;
       readonly pathRoots?: DisplayPathRoots;
     };
@@ -151,11 +199,20 @@ export function extractTurnEventObserver(
 export interface StreamingReplyCardState {
   phase: "streaming" | "completed";
   currentStatus?: string;
-  /** Ordered chronological `pi`-style execution timeline blocks (`Thinking` / `Tool` / `Text`). */
+  /** Ordered chronological `pi`-style execution timeline blocks (`Thinking` / `Tool` / `Subagent` / `Text`). */
   blocks?: readonly StreamingTurnBlock[];
   /** Legacy step descriptions kept for backward compatibility when `blocks` is omitted. */
   toolSteps?: string[];
   text: string;
+  /** Optional callback payload enabling the running `[ Stop ]` interrupt button while `phase === "streaming"`. */
+  stopActionPayload?: Record<string, unknown>;
+  /** Marks a card finalized via user `[ Stop ]` interruption. */
+  interrupted?: boolean;
+  /**
+   * Override for `card.config.streaming_mode` (defaults to `phase === "streaming"`).
+   * Used when falling back to `card.update` after Feishu's ~10-minute streaming channel timeout.
+   */
+  streamingMode?: boolean;
   /** @deprecated Zoom bar removed from conversational chat replies; kept optional for compatibility. */
   foldLevel?: TextFoldLevelNumber;
   /** Stable identifier carried for compatibility with existing callers. */
@@ -168,8 +225,14 @@ const RAW_UNFENCED_DIFF_LINE_RE =
   /^(?:diff --git |index [0-9a-f]{7,}\.\.[0-9a-f]{7,}|--- a\/|\+\+\+ b\/|@@ -\d+)/m;
 
 const MAX_TOOL_DETAIL_CHARS = 3500;
+const MAX_SUBAGENT_PROMPT_CHARS = 360;
+const MAX_COALESCED_LOG_CHARS = 3200;
 const CARD_COALESCE_TAG_THRESHOLD = 185;
+const STOP_BUTTON_TAG_NODES = 4;
 const VALID_STREAM_ELEMENT_ID_RE = /^(?:thk|tl|txt)_[0-9]+$/;
+const VALID_SUBAGENT_PANEL_ID_RE = /^sa_[0-9]+$/;
+const VALID_SUBAGENT_CHILD_THK_ID_RE = /^sa_thk_([0-9]+)$/;
+const VALID_SUBAGENT_CHILD_TL_ID_RE = /^sa_tl_([0-9]+)$/;
 
 /**
  * Strip accidental raw Git diff walls so Feishu threads never expose raw source-code diffs
@@ -309,6 +372,9 @@ export function formatDuration(durationMs?: number): string {
   }
   const mins = Math.floor(durationMs / 60_000);
   const secs = Math.round((durationMs % 60_000) / 1000);
+  if (secs === 60) {
+    return `${mins + 1}m`;
+  }
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
@@ -332,7 +398,10 @@ function boundSectionText(raw: string, maxChars = MAX_TOOL_DETAIL_CHARS): string
   }
   const head = cleaned.slice(0, cutIndex);
   const remainder = cleaned.slice(cutIndex);
-  const extraLines = Math.max(1, remainder.split("\n").length - (remainder.startsWith("\n") ? 1 : 0));
+  const extraLines = Math.max(
+    1,
+    remainder.split("\n").length - (remainder.startsWith("\n") ? 1 : 0),
+  );
   return `${head}\n… (${extraLines} more ${extraLines === 1 ? "line" : "lines"})`;
 }
 
@@ -527,6 +596,62 @@ export function formatToolBlock(params: {
     return { title, detailMarkdown: parts.join("\n\n") || `\`${displayPath}\`` };
   }
 
+  if (toolName === "send_message") {
+    const to =
+      typeof args.to === "string" && args.to.trim()
+        ? args.to.trim()
+        : typeof args.id === "string" && args.id.trim()
+          ? args.id.trim()
+          : "orchestrator";
+    const title = `${statusIcon} send_message → ${clipSingleLine(to, 48)}${durSuffix}`;
+    const msgBody =
+      typeof args.message === "string"
+        ? args.message
+        : typeof args.text === "string"
+          ? args.text
+          : typeof args.content === "string"
+            ? args.content
+            : "";
+    const parts: string[] = [];
+    if (msgBody.trim()) {
+      parts.push(
+        buildCodeFence(
+          "text",
+          normalizeDisplayPaths(msgBody.trim(), pathRoots),
+          1800,
+        ),
+      );
+    }
+    if (status !== "running" && normalizedOutput.trim()) {
+      parts.push(buildCodeFence("text", normalizedOutput.trim(), 1200));
+    }
+    return { title, detailMarkdown: parts.join("\n\n") || " " };
+  }
+
+  if (toolName === "subagent_status") {
+    const target =
+      typeof args.id === "string" && args.id.trim()
+        ? ` ${args.id.trim()}`
+        : typeof args.subagentId === "string" && args.subagentId.trim()
+          ? ` ${args.subagentId.trim()}`
+          : "";
+    const title = `${statusIcon} subagent_status${clipSingleLine(target, 48)}${durSuffix}`;
+    const parts: string[] = [];
+    if (Object.keys(args).length > 0) {
+      parts.push(
+        buildCodeFence(
+          "json",
+          normalizeDisplayPaths(JSON.stringify(args, null, 2), pathRoots),
+          1200,
+        ),
+      );
+    }
+    if (status !== "running" && normalizedOutput.trim()) {
+      parts.push(buildCodeFence("text", normalizedOutput.trim(), 1800));
+    }
+    return { title, detailMarkdown: parts.join("\n\n") || " " };
+  }
+
   if (toolName === "spawn_subagent") {
     const label =
       typeof args.label === "string" && args.label.trim()
@@ -601,6 +726,8 @@ function buildTraceCollapsiblePanel(params: {
   readonly title: string;
   readonly expanded: boolean;
   readonly borderColor?: string;
+  readonly cornerRadius?: string;
+  readonly headerBackgroundColor?: string;
   readonly elements: CardKitV2NonFormElement[];
 }): CardKitV2CollapsiblePanel {
   return {
@@ -611,14 +738,14 @@ function buildTraceCollapsiblePanel(params: {
     vertical_spacing: "small",
     border: {
       color: params.borderColor ?? "grey",
-      corner_radius: "6px",
+      corner_radius: params.cornerRadius ?? "6px",
     },
     header: {
       title: {
         tag: "plain_text",
         content: params.title,
       },
-      background_color: "grey",
+      background_color: params.headerBackgroundColor ?? "grey",
       vertical_align: "center",
       icon: {
         tag: "standard_icon",
@@ -632,18 +759,6 @@ function buildTraceCollapsiblePanel(params: {
   };
 }
 
-function resolveBlockElementId(
-  block: StreamingTurnBlock,
-  index: number,
-): string {
-  if (VALID_STREAM_ELEMENT_ID_RE.test(block.id)) {
-    return block.id;
-  }
-  const prefix =
-    block.kind === "thinking" ? "thk" : block.kind === "tool" ? "tl" : "txt";
-  return `${prefix}_${index}`;
-}
-
 function formatThinkingHeader(block: StreamingThinkingBlock): string {
   if (block.status === "streaming") {
     return "Thinking…";
@@ -652,20 +767,325 @@ function formatThinkingHeader(block: StreamingThinkingBlock): string {
   return dur ? `Thought · ${dur}` : "Thought";
 }
 
+function formatSubagentHeader(block: StreamingSubagentBlock): {
+  readonly title: string;
+  readonly borderColor: string;
+  readonly headerBackgroundColor: string;
+} {
+  const subLabel = block.subagentId.trim()
+    ? `Subagent ${block.subagentId.trim()}`
+    : "Subagent";
+  const titleDesc = clipSingleLine(block.description.trim() || "Subagent", 48);
+  const dur = formatDuration(block.durationMs);
+  const durSuffix = dur ? ` · ${dur}` : "";
+
+  if (block.status === "running") {
+    return {
+      title: `● ${subLabel} · ${titleDesc} · Running…`,
+      borderColor: "indigo",
+      headerBackgroundColor: "indigo-50",
+    };
+  }
+  if (block.status === "done") {
+    return {
+      title: `✓ ${subLabel} · ${titleDesc}${durSuffix}`,
+      borderColor: "indigo",
+      headerBackgroundColor: "indigo-50",
+    };
+  }
+  if (block.status === "interrupted") {
+    return {
+      title: `■ ${subLabel} · ${titleDesc} · Stopped`,
+      borderColor: "grey-300",
+      headerBackgroundColor: "grey-100",
+    };
+  }
+  return {
+    title: `✕ ${subLabel} · ${titleDesc}${durSuffix}`,
+    borderColor: "red",
+    headerBackgroundColor: "red-50",
+  };
+}
+
+function resolveChildThinkingMarkdownId(panelId: string): string {
+  const match = VALID_SUBAGENT_CHILD_THK_ID_RE.exec(panelId);
+  if (match?.[1]) {
+    return `sa_tm_${match[1]}`;
+  }
+  return `sa_tm_${panelId.replace(/[^a-zA-Z0-9]/g, "").slice(-10) || "0"}`;
+}
+
+function resolveChildToolMarkdownId(panelId: string): string {
+  const match = VALID_SUBAGENT_CHILD_TL_ID_RE.exec(panelId);
+  if (match?.[1]) {
+    return `sa_lm_${match[1]}`;
+  }
+  return `sa_lm_${panelId.replace(/[^a-zA-Z0-9]/g, "").slice(-10) || "0"}`;
+}
+
+interface RenderIdAllocator {
+  readonly usedIds: Set<string>;
+  rootCounter: number;
+  subagentCounter: number;
+  childCounter: number;
+}
+
+function claimUniqueId(
+  alloc: RenderIdAllocator,
+  preferred: string | undefined,
+  prefix: string,
+  nextSeq: () => number,
+): string {
+  if (preferred && !alloc.usedIds.has(preferred)) {
+    alloc.usedIds.add(preferred);
+    return preferred;
+  }
+  while (true) {
+    const candidate = `${prefix}_${nextSeq()}`;
+    if (!alloc.usedIds.has(candidate)) {
+      alloc.usedIds.add(candidate);
+      return candidate;
+    }
+  }
+}
+
+function buildCompactChildLogMarkdown(
+  foldedChildren: readonly (StreamingThinkingBlock | StreamingToolBlock)[],
+): string {
+  const lines: string[] = [
+    `**Earlier steps (${foldedChildren.length})**`,
+  ];
+  for (const child of foldedChildren) {
+    if (child.kind === "thinking") {
+      const header = formatThinkingHeader(child);
+      const preview = clipSingleLine(child.content, 90);
+      lines.push(
+        preview
+          ? `- ${escapeCardMarkdownText(header)} — ${escapeCardMarkdownText(preview)}`
+          : `- ${escapeCardMarkdownText(header)}`,
+      );
+    } else {
+      lines.push(`- ${escapeCardMarkdownText(child.title)}`);
+    }
+  }
+  return boundSectionText(lines.join("\n"), MAX_COALESCED_LOG_CHARS);
+}
+
+function renderSubagentBlock(
+  block: StreamingSubagentBlock,
+  isStreamingPhase: boolean,
+  foldedChildIndices: ReadonlySet<number> | undefined,
+  alloc: RenderIdAllocator,
+): CardKitV2CollapsiblePanel {
+  const preferredPanelId = VALID_SUBAGENT_PANEL_ID_RE.test(block.id)
+    ? block.id
+    : undefined;
+  const panelId = claimUniqueId(
+    alloc,
+    preferredPanelId,
+    "sa",
+    () => alloc.subagentCounter++,
+  );
+  const saSuffix = panelId.startsWith("sa_") ? panelId.slice(3) : String(alloc.subagentCounter++);
+  const style = formatSubagentHeader(block);
+
+  const innerElements: CardKitV2NonFormElement[] = [];
+
+  if (block.prompt?.trim()) {
+    const compactPrompt = boundSectionText(block.prompt.trim(), MAX_SUBAGENT_PROMPT_CHARS);
+    innerElements.push({
+      tag: "markdown",
+      element_id: claimUniqueId(alloc, `sa_p_${saSuffix}`, "sa_p", () => alloc.subagentCounter++),
+      text_size: "notation",
+      content: escapeCardMarkdownText(compactPrompt),
+    });
+  }
+
+  const foldedChildren: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
+  const visibleChildren: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
+  for (let i = 0; i < block.children.length; i += 1) {
+    const child = block.children[i]!;
+    if (foldedChildIndices?.has(i)) {
+      foldedChildren.push(child);
+    } else {
+      visibleChildren.push(child);
+    }
+  }
+
+  if (foldedChildren.length > 0) {
+    innerElements.push({
+      tag: "markdown",
+      element_id: claimUniqueId(
+        alloc,
+        `sa_col_${saSuffix}`,
+        "sa_col",
+        () => alloc.subagentCounter++,
+      ),
+      text_size: "notation",
+      content: buildCompactChildLogMarkdown(foldedChildren),
+    });
+  }
+
+  for (const child of visibleChildren) {
+    if (child.kind === "thinking") {
+      const safeContent = escapeCardMarkdownText(child.content);
+      if (!isStreamingPhase && !safeContent.trim()) {
+        continue;
+      }
+      const preferredChildPanel = VALID_SUBAGENT_CHILD_THK_ID_RE.test(child.id)
+        ? child.id
+        : undefined;
+      const childPanelId = claimUniqueId(
+        alloc,
+        preferredChildPanel,
+        "sa_thk",
+        () => alloc.childCounter++,
+      );
+      const childBodyId = claimUniqueId(
+        alloc,
+        resolveChildThinkingMarkdownId(childPanelId),
+        "sa_tm",
+        () => alloc.childCounter++,
+      );
+      innerElements.push(
+        buildTraceCollapsiblePanel({
+          panelElementId: childPanelId,
+          title: formatThinkingHeader(child),
+          expanded: isStreamingPhase && child.status === "streaming",
+          borderColor: "grey",
+          cornerRadius: "6px",
+          headerBackgroundColor: "grey",
+          elements: [
+            {
+              tag: "markdown",
+              element_id: childBodyId,
+              text_size: "notation",
+              content: safeContent || " ",
+            },
+          ],
+        }),
+      );
+      continue;
+    }
+
+    // child.kind === "tool"
+    const preferredToolPanel = VALID_SUBAGENT_CHILD_TL_ID_RE.test(child.id)
+      ? child.id
+      : undefined;
+    const childPanelId = claimUniqueId(
+      alloc,
+      preferredToolPanel,
+      "sa_tl",
+      () => alloc.childCounter++,
+    );
+    const childBodyId = claimUniqueId(
+      alloc,
+      resolveChildToolMarkdownId(childPanelId),
+      "sa_lm",
+      () => alloc.childCounter++,
+    );
+    innerElements.push(
+      buildTraceCollapsiblePanel({
+        panelElementId: childPanelId,
+        title: child.title,
+        expanded: isStreamingPhase && child.status === "running",
+        borderColor: child.status === "error" ? "red" : "grey",
+        cornerRadius: "6px",
+        headerBackgroundColor: "grey",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: childBodyId,
+            text_size: "notation",
+            content: child.detailMarkdown || " ",
+          },
+        ],
+      }),
+    );
+  }
+
+  if (block.summary?.trim()) {
+    const cleanedSummary = stripRawDiffWalls(block.summary.trim());
+    if (cleanedSummary) {
+      innerElements.push({
+        tag: "markdown",
+        element_id: claimUniqueId(
+          alloc,
+          `sa_s_${saSuffix}`,
+          "sa_s",
+          () => alloc.subagentCounter++,
+        ),
+        text_size: "notation",
+        content: cleanedSummary,
+      });
+    }
+  }
+
+  if (innerElements.length === 0) {
+    innerElements.push({
+      tag: "markdown",
+      element_id: claimUniqueId(
+        alloc,
+        `sa_w_${saSuffix}`,
+        "sa_w",
+        () => alloc.subagentCounter++,
+      ),
+      text_size: "notation",
+      content:
+        block.status === "running"
+          ? "_Working…_"
+          : block.status === "interrupted"
+            ? "_Stopped._"
+            : "_(No details)_",
+    });
+  }
+
+  return buildTraceCollapsiblePanel({
+    panelElementId: panelId,
+    title: style.title,
+    expanded: isStreamingPhase && block.status === "running",
+    borderColor: style.borderColor,
+    cornerRadius: "8px",
+    headerBackgroundColor: style.headerBackgroundColor,
+    elements: innerElements,
+  });
+}
+
 function renderTurnBlock(
   block: StreamingTurnBlock,
-  index: number,
   isStreamingPhase: boolean,
+  foldedChildIndices: ReadonlySet<number> | undefined,
+  alloc: RenderIdAllocator,
 ): CardKitV2Element | null {
-  const bodyId = resolveBlockElementId(block, index);
+  if (block.kind === "subagent") {
+    return renderSubagentBlock(block, isStreamingPhase, foldedChildIndices, alloc);
+  }
+
+  const prefix =
+    block.kind === "thinking" ? "thk" : block.kind === "tool" ? "tl" : "txt";
+  const preferredBodyId = VALID_STREAM_ELEMENT_ID_RE.test(block.id)
+    ? block.id
+    : undefined;
+  const bodyId = claimUniqueId(
+    alloc,
+    preferredBodyId,
+    prefix,
+    () => alloc.rootCounter++,
+  );
 
   if (block.kind === "thinking") {
     const safeContent = escapeCardMarkdownText(block.content);
     if (!isStreamingPhase && !safeContent.trim()) {
       return null;
     }
+    const panelId = claimUniqueId(
+      alloc,
+      `p_${bodyId}`,
+      "p_thk",
+      () => alloc.rootCounter++,
+    );
     return buildTraceCollapsiblePanel({
-      panelElementId: `p_${bodyId}`,
+      panelElementId: panelId,
       title: formatThinkingHeader(block),
       expanded: isStreamingPhase && block.status === "streaming",
       elements: [
@@ -680,8 +1100,14 @@ function renderTurnBlock(
   }
 
   if (block.kind === "tool") {
+    const panelId = claimUniqueId(
+      alloc,
+      `p_${bodyId}`,
+      "p_tl",
+      () => alloc.rootCounter++,
+    );
     return buildTraceCollapsiblePanel({
-      panelElementId: `p_${bodyId}`,
+      panelElementId: panelId,
       title: block.title,
       expanded: false,
       borderColor: block.status === "error" ? "red" : "grey",
@@ -708,25 +1134,47 @@ function renderTurnBlock(
   };
 }
 
+type CoalesceableRootBlock =
+  | StreamingThinkingBlock
+  | StreamingToolBlock
+  | StreamingSubagentBlock;
+
 function buildCoalescedTracePanel(
-  blocks: readonly (StreamingThinkingBlock | StreamingToolBlock)[],
+  blocks: readonly CoalesceableRootBlock[],
 ): CardKitV2CollapsiblePanel {
   const sections: string[] = [];
   for (const block of blocks) {
     if (block.kind === "thinking") {
       const header = formatThinkingHeader(block);
       const body = escapeCardMarkdownText(block.content).trim();
-      sections.push(body ? `**${escapeCardMarkdownText(header)}**\n\n${body}` : `**${escapeCardMarkdownText(header)}**`);
-    } else {
+      sections.push(
+        body
+          ? `**${escapeCardMarkdownText(header)}**\n\n${body}`
+          : `**${escapeCardMarkdownText(header)}**`,
+      );
+    } else if (block.kind === "tool") {
       const body = block.detailMarkdown.trim();
       sections.push(
         body
           ? `**${escapeCardMarkdownText(block.title)}**\n\n${body}`
           : `**${escapeCardMarkdownText(block.title)}**`,
       );
+    } else {
+      const { title } = formatSubagentHeader(block);
+      const subParts: string[] = [`**${escapeCardMarkdownText(title)}**`];
+      if (block.children.length > 0) {
+        subParts.push(buildCompactChildLogMarkdown(block.children));
+      }
+      if (block.summary?.trim()) {
+        const cleaned = stripRawDiffWalls(block.summary.trim());
+        if (cleaned) {
+          subParts.push(cleaned);
+        }
+      }
+      sections.push(subParts.join("\n\n"));
     }
   }
-  const combined = sections.join("\n\n---\n\n");
+  const combined = boundSectionText(sections.join("\n\n---\n\n"), MAX_COALESCED_LOG_CHARS * 2);
   return buildTraceCollapsiblePanel({
     panelElementId: "trace_col",
     title: `Earlier trace (${blocks.length} ${blocks.length === 1 ? "step" : "steps"})`,
@@ -745,17 +1193,36 @@ function buildCoalescedTracePanel(
 function buildElementsFromBlocks(
   rawBlocks: readonly StreamingTurnBlock[],
   isStreaming: boolean,
+  reservedFooterTagNodes = 0,
 ): CardKitV2Element[] {
-  const renderAll = (
-    list: readonly StreamingTurnBlock[],
-    coalescedPrefix?: readonly (StreamingThinkingBlock | StreamingToolBlock)[],
-  ): CardKitV2Element[] => {
+  const tagCeiling = Math.max(20, CARD_COALESCE_TAG_THRESHOLD - reservedFooterTagNodes);
+  const foldedChildrenByBlock = new Map<number, Set<number>>();
+  const coalescedRoot: CoalesceableRootBlock[] = [];
+  const keptRootIndices = new Set<number>(rawBlocks.map((_, idx) => idx));
+
+  const renderCurrent = (): CardKitV2Element[] => {
+    const alloc: RenderIdAllocator = {
+      usedIds: new Set<string>(),
+      rootCounter: 0,
+      subagentCounter: 0,
+      childCounter: 0,
+    };
     const out: CardKitV2Element[] = [];
-    if (coalescedPrefix && coalescedPrefix.length > 0) {
-      out.push(buildCoalescedTracePanel(coalescedPrefix));
+    if (coalescedRoot.length > 0) {
+      alloc.usedIds.add("trace_col");
+      alloc.usedIds.add("trace_col_md");
+      out.push(buildCoalescedTracePanel(coalescedRoot));
     }
-    for (let i = 0; i < list.length; i += 1) {
-      const rendered = renderTurnBlock(list[i]!, i, isStreaming);
+    for (let i = 0; i < rawBlocks.length; i += 1) {
+      if (!keptRootIndices.has(i)) {
+        continue;
+      }
+      const rendered = renderTurnBlock(
+        rawBlocks[i]!,
+        isStreaming,
+        foldedChildrenByBlock.get(i),
+        alloc,
+      );
       if (rendered) {
         out.push(rendered);
       }
@@ -763,56 +1230,138 @@ function buildElementsFromBlocks(
     return out;
   };
 
-  let elements = renderAll(rawBlocks);
-  const tagCount = countCardKitTagNodes({ body: { elements } });
-  if (tagCount <= CARD_COALESCE_TAG_THRESHOLD) {
+  let elements = renderCurrent();
+  const fitsBudget = (): boolean =>
+    countCardKitTagNodes({ body: { elements } }) <= tagCeiling;
+
+  if (fitsBudget()) {
     return elements;
   }
 
-  // Coalesce earliest completed thinking/tool blocks (preserving active streaming/running/error blocks
-  // and preserving recent blocks) until the card comfortably fits under the 200-tag Feishu ceiling.
-  const coalesced: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
-  const keptIndices = new Set<number>(rawBlocks.map((_, idx) => idx));
-
-  const tryCoalesceCandidate = (idx: number): boolean => {
-    const block = rawBlocks[idx]!;
-    if (block.kind === "thinking" && block.status === "done") {
-      coalesced.push(block);
-      keptIndices.delete(idx);
-      return true;
+  const foldChild = (blockIdx: number, childIdx: number): void => {
+    let set = foldedChildrenByBlock.get(blockIdx);
+    if (!set) {
+      set = new Set<number>();
+      foldedChildrenByBlock.set(blockIdx, set);
     }
-    if (block.kind === "tool" && block.status === "done") {
-      coalesced.push(block);
-      keptIndices.delete(idx);
-      return true;
-    }
-    return false;
+    set.add(childIdx);
   };
 
+  // Stage 1: Coalesce older completed children inside completed (`status !== "running"`)
+  // StreamingSubagentBlocks into a single compact markdown log block first.
   for (let i = 0; i < rawBlocks.length; i += 1) {
-    if (!tryCoalesceCandidate(i)) {
+    const block = rawBlocks[i]!;
+    if (block.kind !== "subagent" || block.status === "running") {
       continue;
     }
-    const remaining = rawBlocks.filter((_, idx) => keptIndices.has(idx));
-    elements = renderAll(remaining, coalesced);
-    if (countCardKitTagNodes({ body: { elements } }) <= CARD_COALESCE_TAG_THRESHOLD) {
-      return elements;
+    for (let c = 0; c < block.children.length; c += 1) {
+      const child = block.children[c]!;
+      if (child.status !== "done") {
+        continue;
+      }
+      foldChild(i, c);
+      elements = renderCurrent();
+      if (fitsBudget()) {
+        return elements;
+      }
     }
   }
 
-  // Last-resort safety if there are still >185 tags (e.g. >40 errored tools or >185 text blocks):
-  // also fold earlier non-streaming tool/thinking blocks (except the final active block).
-  for (let i = 0; i < rawBlocks.length - 1; i += 1) {
-    if (!keptIndices.has(i)) {
+  // Stage 2: Coalesce older completed children inside active (`status === "running"`)
+  // StreamingSubagentBlocks (never folding currently streaming/running children).
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    const block = rawBlocks[i]!;
+    if (block.kind !== "subagent" || block.status !== "running") {
+      continue;
+    }
+    for (let c = 0; c < block.children.length; c += 1) {
+      const child = block.children[c]!;
+      if (child.status !== "done") {
+        continue;
+      }
+      foldChild(i, c);
+      elements = renderCurrent();
+      if (fitsBudget()) {
+        return elements;
+      }
+    }
+  }
+
+  // Stage 3: Coalesce older completed root thinking/tool blocks.
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    if (!keptRootIndices.has(i)) {
       continue;
     }
     const block = rawBlocks[i]!;
-    if (block.kind === "thinking" || block.kind === "tool") {
-      coalesced.push(block);
-      keptIndices.delete(i);
-      const remaining = rawBlocks.filter((_, idx) => keptIndices.has(idx));
-      elements = renderAll(remaining, coalesced);
-      if (countCardKitTagNodes({ body: { elements } }) <= CARD_COALESCE_TAG_THRESHOLD) {
+    if (
+      (block.kind === "thinking" && block.status === "done") ||
+      (block.kind === "tool" && block.status === "done")
+    ) {
+      coalescedRoot.push(block);
+      keptRootIndices.delete(i);
+      elements = renderCurrent();
+      if (fitsBudget()) {
+        return elements;
+      }
+    }
+  }
+
+  // Stage 4: Coalesce older completed root subagent blocks into trace_col.
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    if (!keptRootIndices.has(i)) {
+      continue;
+    }
+    const block = rawBlocks[i]!;
+    if (block.kind === "subagent" && block.status !== "running") {
+      coalescedRoot.push(block);
+      keptRootIndices.delete(i);
+      elements = renderCurrent();
+      if (fitsBudget()) {
+        return elements;
+      }
+    }
+  }
+
+  // Stage 5: Last-resort safety — fold non-running errored children inside subagents,
+  // then earlier non-running root blocks (except the final block).
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    if (!keptRootIndices.has(i)) {
+      continue;
+    }
+    const block = rawBlocks[i]!;
+    if (block.kind !== "subagent") {
+      continue;
+    }
+    for (let c = 0; c < block.children.length; c += 1) {
+      const child = block.children[c]!;
+      if (child.status === "streaming" || child.status === "running") {
+        continue;
+      }
+      if (foldedChildrenByBlock.get(i)?.has(c)) {
+        continue;
+      }
+      foldChild(i, c);
+      elements = renderCurrent();
+      if (fitsBudget()) {
+        return elements;
+      }
+    }
+  }
+
+  for (let i = 0; i < rawBlocks.length - 1; i += 1) {
+    if (!keptRootIndices.has(i)) {
+      continue;
+    }
+    const block = rawBlocks[i]!;
+    if (
+      block.kind === "thinking" ||
+      block.kind === "tool" ||
+      block.kind === "subagent"
+    ) {
+      coalescedRoot.push(block);
+      keptRootIndices.delete(i);
+      elements = renderCurrent();
+      if (fitsBudget()) {
         return elements;
       }
     }
@@ -821,9 +1370,53 @@ function buildElementsFromBlocks(
   return elements;
 }
 
+function buildStopActionRow(
+  stopActionPayload: Record<string, unknown>,
+): CardKitV2Element {
+  return {
+    tag: "column_set",
+    element_id: "str_stop_row",
+    flex_mode: "none",
+    horizontal_spacing: "small",
+    horizontal_align: "right",
+    columns: [
+      {
+        tag: "column",
+        width: "auto",
+        vertical_align: "center",
+        elements: [
+          {
+            tag: "button",
+            element_id: "str_stop_btn",
+            type: "default",
+            size: "tiny",
+            text: {
+              tag: "plain_text",
+              content: "Stop",
+            },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  ...stopActionPayload,
+                  action: STREAMING_CARD_ACTIONS.STOP,
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
 function resolvePreviewSummary(state: StreamingReplyCardState): string {
   const isStreaming = state.phase === "streaming";
-  const fallback = isStreaming ? "[Generating...]" : "SpecOvO reply";
+  const fallback = isStreaming
+    ? "[Generating...]"
+    : state.interrupted
+      ? "Stopped"
+      : "SpecOvO reply";
 
   if (state.blocks && state.blocks.length > 0) {
     for (let i = state.blocks.length - 1; i >= 0; i -= 1) {
@@ -835,9 +1428,12 @@ function resolvePreviewSummary(state: StreamingReplyCardState): string {
         }
       }
     }
-    if (isStreaming) {
-      for (let i = state.blocks.length - 1; i >= 0; i -= 1) {
-        const b = state.blocks[i]!;
+    for (let i = state.blocks.length - 1; i >= 0; i -= 1) {
+      const b = state.blocks[i]!;
+      if (b.kind === "subagent") {
+        return summarizeCardPreview(formatSubagentHeader(b).title, fallback);
+      }
+      if (isStreaming) {
         if (b.kind === "tool") {
           return summarizeCardPreview(b.title, fallback);
         }
@@ -860,26 +1456,35 @@ function resolvePreviewSummary(state: StreamingReplyCardState): string {
  * - Renders chronological `Thinking` (grey collapsible panel, expanded while streaming,
  *   auto-collapsed when done with full verbatim chain-of-thought), typed `Tool` (collapsible
  *   panel per tool call with full input + output, auto-collapsed by default with a red border
- *   and `✗` prefix on error),
- *   and conversational `Text` blocks directly on the pure white main card canvas.
- * - Zero bottom TextFold zoom bar on conversational chat replies.
- * - Automatically coalesces earlier completed trace blocks if total tagged nodes > 185
- *   so `countCardKitTagNodes(card)` is strictly `<= 200`.
+ *   and `✗` prefix on error), 1-level nested indigo `Subagent` panels (expanded while running
+ *   with live inner `Thinking` / `Tool` panels, auto-collapsing on `done` / `error` / `interrupted`),
+ *   conversational `Text` blocks directly on the pure white main card canvas, and an optional
+ *   compact bordered `[ Stop ]` button while `phase === "streaming"`.
+ * - Automatically coalesces older completed subagent children first and older completed root
+ *   blocks second before hitting 185 tagged nodes so `countCardKitTagNodes(card)` is strictly `<= 200`.
  */
 export function buildStreamingReplyCard(
   state: StreamingReplyCardState,
 ): CardKitV2Card {
   const isStreaming = state.phase === "streaming";
+  const effectiveStreamingMode = state.streamingMode ?? isStreaming;
+  const includeStopButton = isStreaming && state.stopActionPayload !== undefined;
   let elements: CardKitV2Element[] = [];
 
   if (state.blocks && state.blocks.length > 0) {
-    elements = buildElementsFromBlocks(state.blocks, isStreaming);
+    elements = buildElementsFromBlocks(
+      state.blocks,
+      isStreaming,
+      includeStopButton ? STOP_BUTTON_TAG_NODES : 0,
+    );
     if (elements.length === 0) {
       const fallbackText = stripRawDiffWalls(state.text);
       elements.push({
         tag: "markdown",
         element_id: "txt_0",
-        content: fallbackText || (isStreaming ? " " : "_(No content)_"),
+        content:
+          fallbackText ||
+          (isStreaming ? " " : state.interrupted ? "_(Stopped)_" : "_(No content)_"),
       });
     }
   } else {
@@ -920,8 +1525,14 @@ export function buildStreamingReplyCard(
     elements.push({
       tag: "markdown",
       element_id: "reply_content",
-      content: cleaned || (isStreaming ? " " : "_(No content)_"),
+      content:
+        cleaned ||
+        (isStreaming ? " " : state.interrupted ? "_(Stopped)_" : "_(No content)_"),
     });
+  }
+
+  if (includeStopButton && state.stopActionPayload) {
+    elements.push(buildStopActionRow(state.stopActionPayload));
   }
 
   const card: CardKitV2Card = {
@@ -929,11 +1540,11 @@ export function buildStreamingReplyCard(
     config: {
       width_mode: "fill",
       update_multi: true,
-      streaming_mode: isStreaming,
+      streaming_mode: effectiveStreamingMode,
       summary: {
         content: resolvePreviewSummary(state),
       },
-      ...(isStreaming
+      ...(effectiveStreamingMode
         ? {
             streaming_config: {
               print_frequency_ms: { default: 50 },
@@ -1047,11 +1658,15 @@ export interface StreamingReplySessionStartParams {
   initialStatus?: string;
   /** Optional host path roots used to normalize displayed tool paths cleanly. */
   pathRoots?: DisplayPathRoots;
+  /** Optional callback payload enabling the running `[ Stop ]` interrupt button. */
+  stopActionPayload?: Record<string, unknown>;
   /** @deprecated Compatibility option retained for existing callers. */
   foldRegistry?: StreamingReplyFoldRegistry;
   /** @deprecated Compatibility option retained for existing callers. */
   defaultFoldLevel?: TextFoldLevelNumber;
 }
+
+export type StreamingReplyCardStartOptions = StreamingReplySessionStartParams;
 
 type MutableThinkingBlock = {
   id: string;
@@ -1072,6 +1687,19 @@ type MutableToolBlock = {
   durationMs?: number;
 };
 
+type MutableSubagentBlock = {
+  id: string;
+  kind: "subagent";
+  subagentId: string;
+  toolCallId?: string;
+  description: string;
+  prompt?: string;
+  status: "running" | "done" | "error" | "interrupted";
+  children: (MutableThinkingBlock | MutableToolBlock)[];
+  summary?: string;
+  durationMs?: number;
+};
+
 type MutableTextBlock = {
   id: string;
   kind: "text";
@@ -1079,10 +1707,57 @@ type MutableTextBlock = {
   content: string;
 };
 
-type MutableTurnBlock = MutableThinkingBlock | MutableToolBlock | MutableTextBlock;
+type MutableTurnBlock =
+  | MutableThinkingBlock
+  | MutableToolBlock
+  | MutableSubagentBlock
+  | MutableTextBlock;
+
+function readFirstNonEmptyString(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function parseSubagentToolOutputJson(
+  raw: string,
+): Record<string, unknown> | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Non-JSON tool output
+  }
+  return undefined;
+}
+
+function isDownwardSubagentToolCall(
+  toolName: string,
+  subagentId: string | undefined,
+): boolean {
+  if (subagentId) {
+    return false;
+  }
+  return toolName === "subagent_spawn" || toolName === "send_message";
+}
 
 /**
- * Stateful CardKit 2.0 `pi`-style multi-block streaming reply controller over `@larksuiteoapi/node-sdk`.
+ * Stateful CardKit 2.0 `pi`-style multi-block streaming reply controller over `@larksuiteoapi/node-sdk`,
+ * supporting 1-level nested `Subagent` panels, 200-tag coalescing, running `[ Stop ]` interrupt,
+ * and transparent `> 10 min` streaming channel fallback to `cardkit.v1.card.update`.
  */
 export class StreamingReplyCardSession {
   private readonly client: FeishuSdkClient;
@@ -1092,8 +1767,11 @@ export class StreamingReplyCardSession {
   private threadId: string | null = null;
   private sequence = 1;
   private closed = false;
+  private interrupted = false;
+  private streamingModeActive = true;
   private currentStatus?: string;
   private pathRoots?: DisplayPathRoots;
+  private stopActionPayload?: Record<string, unknown>;
   private readonly toolSteps: string[] = [];
   private readonly blocks: MutableTurnBlock[] = [];
   private readonly blocksByContentKey = new Map<
@@ -1102,13 +1780,16 @@ export class StreamingReplyCardSession {
   >();
   private currentImplicitRound = 0;
   private nextBlockSeq = 0;
+  private nextSubagentSeq = 0;
+  private nextChildSeq = 0;
   private readonly thinkingStartMs = new Map<string, number>();
+  private readonly subagentStartMs = new Map<string, number>();
   private currentText = "";
   private eventQueue: Promise<void> = Promise.resolve();
   private writeQueue: Promise<void> = Promise.resolve();
   private lastElementPushAtMs = 0;
   private pendingElementTimer: NodeJS.Timeout | null = null;
-  private pendingElementPush: { elementId: string; content: string } | null = null;
+  private readonly pendingElementPushes = new Map<string, string>();
 
   constructor(
     client: FeishuSdkClient,
@@ -1116,11 +1797,13 @@ export class StreamingReplyCardSession {
       replyId?: string;
       foldRegistry?: StreamingReplyFoldRegistry;
       pathRoots?: DisplayPathRoots;
+      stopActionPayload?: Record<string, unknown>;
     },
   ) {
     this.client = client;
     this.replyId = options?.replyId ?? `sr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     this.pathRoots = options?.pathRoots;
+    this.stopActionPayload = options?.stopActionPayload;
   }
 
   private enqueueWrite(work: () => Promise<void>): Promise<void> {
@@ -1134,11 +1817,19 @@ export class StreamingReplyCardSession {
       clearTimeout(this.pendingElementTimer);
       this.pendingElementTimer = null;
     }
-    this.pendingElementPush = null;
+    this.pendingElementPushes.clear();
   }
 
   private snapshotBlocks(): StreamingTurnBlock[] {
-    return this.blocks.map((block) => ({ ...block }));
+    return this.blocks.map((block) => {
+      if (block.kind === "subagent") {
+        return {
+          ...block,
+          children: block.children.map((child) => ({ ...child })),
+        };
+      }
+      return { ...block };
+    });
   }
 
   getReplyId(): string {
@@ -1161,6 +1852,18 @@ export class StreamingReplyCardSession {
     return this.blocks.length > 0;
   }
 
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  isInterrupted(): boolean {
+    return this.interrupted;
+  }
+
+  isStreamingModeActive(): boolean {
+    return this.streamingModeActive;
+  }
+
   setPathRoots(roots: DisplayPathRoots | undefined): void {
     this.pathRoots = roots;
   }
@@ -1181,6 +1884,9 @@ export class StreamingReplyCardSession {
     if (params.pathRoots) {
       this.pathRoots = params.pathRoots;
     }
+    if (params.stopActionPayload) {
+      this.stopActionPayload = params.stopActionPayload;
+    }
     if (params.initialStatus?.trim()) {
       this.currentStatus = params.initialStatus.trim();
     }
@@ -1191,6 +1897,8 @@ export class StreamingReplyCardSession {
       blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
       toolSteps: this.toolSteps,
       text: this.currentText,
+      stopActionPayload: this.stopActionPayload,
+      streamingMode: this.streamingModeActive,
       replyId: this.replyId,
     });
 
@@ -1285,11 +1993,13 @@ export class StreamingReplyCardSession {
     kind: "thinking" | "text",
     streamId: string | undefined,
     contentIndex: number | undefined,
+    subagentScope?: string,
   ): string | undefined {
     if (contentIndex === undefined) {
       return undefined;
     }
-    return `${streamId ?? `round_${this.currentImplicitRound}`}:${kind}:${contentIndex}`;
+    const prefix = subagentScope ? `sa:${subagentScope}:` : "";
+    return `${prefix}${streamId ?? `round_${this.currentImplicitRound}`}:${kind}:${contentIndex}`;
   }
 
   private closeOpenStreamingBlocks(exceptId?: string): void {
@@ -1309,6 +2019,24 @@ export class StreamingReplyCardSession {
     }
   }
 
+  private closeOpenSubagentThinking(
+    subagent: MutableSubagentBlock,
+    exceptId?: string,
+  ): void {
+    for (const child of subagent.children) {
+      if (exceptId && child.id === exceptId) {
+        continue;
+      }
+      if (child.kind === "thinking" && child.status === "streaming") {
+        child.status = "done";
+        const started = this.thinkingStartMs.get(child.id);
+        if (started !== undefined && child.durationMs === undefined) {
+          child.durationMs = Math.max(0, Date.now() - started);
+        }
+      }
+    }
+  }
+
   private findActiveStreamingBlock<K extends "thinking" | "text">(
     kind: K,
   ): Extract<MutableTurnBlock, { kind: K }> | undefined {
@@ -1321,6 +2049,112 @@ export class StreamingReplyCardSession {
     return undefined;
   }
 
+  private findActiveSubagentThinking(
+    subagent: MutableSubagentBlock,
+  ): MutableThinkingBlock | undefined {
+    for (let i = subagent.children.length - 1; i >= 0; i -= 1) {
+      const child = subagent.children[i]!;
+      if (child.kind === "thinking" && child.status === "streaming") {
+        return child;
+      }
+    }
+    return undefined;
+  }
+
+  private findSubagentBlock(params: {
+    readonly subagentId?: string;
+    readonly toolCallId?: string;
+    readonly preferRunning?: boolean;
+  }): MutableSubagentBlock | undefined {
+    const { subagentId, toolCallId, preferRunning = true } = params;
+
+    if (toolCallId) {
+      for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+        const b = this.blocks[i]!;
+        if (b.kind === "subagent" && b.toolCallId === toolCallId) {
+          return b;
+        }
+      }
+    }
+
+    if (subagentId) {
+      if (preferRunning) {
+        for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+          const b = this.blocks[i]!;
+          if (
+            b.kind === "subagent" &&
+            b.subagentId === subagentId &&
+            b.status === "running"
+          ) {
+            return b;
+          }
+        }
+      }
+      for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+        const b = this.blocks[i]!;
+        if (b.kind === "subagent" && b.subagentId === subagentId) {
+          return b;
+        }
+      }
+    }
+
+    return undefined;
+  }
+
+  private findOrCreateSubagentForChildEvent(params: {
+    readonly subagentId: string;
+    readonly subagentDescription?: string;
+    readonly parentToolCallId?: string;
+  }): MutableSubagentBlock {
+    const matched = this.findSubagentBlock({
+      subagentId: params.subagentId,
+      toolCallId: params.parentToolCallId,
+      preferRunning: true,
+    });
+    if (matched) {
+      if (!matched.subagentId) {
+        matched.subagentId = params.subagentId;
+      }
+      if (
+        params.subagentDescription?.trim() &&
+        (!matched.description || matched.description === "Subagent")
+      ) {
+        matched.description = params.subagentDescription.trim();
+      }
+      return matched;
+    }
+
+    // Bind an unbound running subagent_spawn panel if one exists.
+    for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+      const b = this.blocks[i]!;
+      if (b.kind === "subagent" && b.status === "running" && !b.subagentId) {
+        b.subagentId = params.subagentId;
+        if (
+          params.subagentDescription?.trim() &&
+          (!b.description || b.description === "Subagent")
+        ) {
+          b.description = params.subagentDescription.trim();
+        }
+        return b;
+      }
+    }
+
+    this.closeOpenStreamingBlocks();
+    const id = `sa_${this.nextSubagentSeq++}`;
+    this.subagentStartMs.set(id, Date.now());
+    const created: MutableSubagentBlock = {
+      id,
+      kind: "subagent",
+      subagentId: params.subagentId,
+      ...(params.parentToolCallId ? { toolCallId: params.parentToolCallId } : {}),
+      description: params.subagentDescription?.trim() || params.subagentId,
+      status: "running",
+      children: [],
+    };
+    this.blocks.push(created);
+    return created;
+  }
+
   private scheduleElementContentPush(
     elementId: string,
     content: string,
@@ -1329,60 +2163,74 @@ export class StreamingReplyCardSession {
     if (!this.cardId || this.closed) {
       return;
     }
+    const effectiveInterval = this.streamingModeActive
+      ? minIntervalMs
+      : Math.max(minIntervalMs, 400);
     const safeContent = content || " ";
-    this.pendingElementPush = { elementId, content: safeContent };
-    const elapsed = Date.now() - this.lastElementPushAtMs;
-    if (elapsed >= minIntervalMs && !this.pendingElementTimer) {
-      const payload = this.pendingElementPush;
-      this.pendingElementPush = null;
+    this.pendingElementPushes.set(elementId, safeContent);
+
+    const flushAll = (): void => {
+      if (this.closed || this.pendingElementPushes.size === 0) {
+        this.pendingElementPushes.clear();
+        return;
+      }
+      const entries = [...this.pendingElementPushes.entries()];
+      this.pendingElementPushes.clear();
       this.lastElementPushAtMs = Date.now();
-      void this.pushElementContent(payload.elementId, payload.content).catch(
-        () => undefined,
-      );
+      if (!this.streamingModeActive) {
+        void this.enqueueStructuralCardUpdate().catch(() => undefined);
+        return;
+      }
+      for (const [elId, elContent] of entries) {
+        void this.pushElementContent(elId, elContent).catch(() => undefined);
+      }
+    };
+
+    const elapsed = Date.now() - this.lastElementPushAtMs;
+    if (elapsed >= effectiveInterval && !this.pendingElementTimer) {
+      flushAll();
       return;
     }
     if (!this.pendingElementTimer) {
-      const delay = Math.max(20, minIntervalMs - elapsed);
+      const delay = Math.max(20, effectiveInterval - elapsed);
       this.pendingElementTimer = setTimeout(() => {
         this.pendingElementTimer = null;
-        if (this.closed || !this.pendingElementPush) {
-          this.pendingElementPush = null;
-          return;
-        }
-        const payload = this.pendingElementPush;
-        this.pendingElementPush = null;
-        this.lastElementPushAtMs = Date.now();
-        void this.pushElementContent(payload.elementId, payload.content).catch(
-          () => undefined,
-        );
+        flushAll();
       }, delay);
       this.pendingElementTimer.unref?.();
     }
+  }
+
+  private buildLiveStreamingCard(snapshot?: readonly StreamingTurnBlock[]): CardKitV2Card {
+    const blocks = snapshot ?? (this.blocks.length > 0 ? this.snapshotBlocks() : undefined);
+    return buildStreamingReplyCard({
+      phase: "streaming",
+      currentStatus: this.currentStatus,
+      blocks,
+      toolSteps: this.toolSteps,
+      text: this.currentText,
+      stopActionPayload: this.stopActionPayload,
+      streamingMode: this.streamingModeActive,
+      replyId: this.replyId,
+    });
   }
 
   private enqueueStructuralCardUpdate(): Promise<void> {
     if (!this.cardId || this.closed) {
       return Promise.resolve();
     }
-    const snapshot = this.snapshotBlocks();
+    const snapshot = this.blocks.length > 0 ? this.snapshotBlocks() : undefined;
     return this.enqueueWrite(async () => {
       if (!this.cardId || this.closed) {
         return;
       }
-      const updatedCard = buildStreamingReplyCard({
-        phase: "streaming",
-        currentStatus: this.currentStatus,
-        blocks: snapshot,
-        toolSteps: this.toolSteps,
-        text: this.currentText,
-        replyId: this.replyId,
-      });
+      const updatedCard = this.buildLiveStreamingCard(snapshot);
       await this.pushFullCardUpdate(updatedCard);
     });
   }
 
   /**
-   * Process a chronological `pi`-style turn event (`thinking_*`, `tool_*`, `text_*`),
+   * Process a chronological `pi`-style turn event (`thinking_*`, `tool_*`, `subagent_*`, `text_*`),
    * issuing structural `card.update` calls on block transitions and throttled
    * `cardElement.content` calls on live thinking/text deltas.
    */
@@ -1399,7 +2247,165 @@ export class StreamingReplyCardSession {
       return;
     }
 
+    if (event.type === "subagent_start") {
+      this.clearPendingElementTimer();
+      const effectiveRoots = event.pathRoots ?? this.pathRoots;
+      const normalizedPrompt = event.prompt?.trim()
+        ? normalizeDisplayPaths(event.prompt.trim(), effectiveRoots)
+        : undefined;
+
+      let existing = this.findSubagentBlock({
+        toolCallId: event.toolCallId,
+        subagentId: event.subagentId,
+        preferRunning: true,
+      });
+      if (existing && existing.status !== "running" && !event.toolCallId) {
+        existing = undefined;
+      }
+      if (!existing) {
+        for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+          const b = this.blocks[i]!;
+          if (b.kind === "subagent" && b.status === "running" && !b.subagentId) {
+            existing = b;
+            break;
+          }
+        }
+      }
+
+      if (existing) {
+        existing.subagentId = event.subagentId;
+        if (event.description.trim()) {
+          existing.description = event.description.trim();
+        }
+        if (normalizedPrompt && !existing.prompt) {
+          existing.prompt = normalizedPrompt;
+        }
+        if (event.toolCallId && !existing.toolCallId) {
+          existing.toolCallId = event.toolCallId;
+        }
+        existing.status = "running";
+        if (!this.subagentStartMs.has(existing.id)) {
+          this.subagentStartMs.set(existing.id, Date.now());
+        }
+      } else {
+        this.closeOpenStreamingBlocks();
+        this.currentImplicitRound += 1;
+        const id = `sa_${this.nextSubagentSeq++}`;
+        this.subagentStartMs.set(id, Date.now());
+        this.blocks.push({
+          id,
+          kind: "subagent",
+          subagentId: event.subagentId,
+          ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+          description: event.description.trim() || event.subagentId,
+          ...(normalizedPrompt ? { prompt: normalizedPrompt } : {}),
+          status: "running",
+          children: [],
+        });
+      }
+      await this.enqueueStructuralCardUpdate();
+      return;
+    }
+
+    if (event.type === "subagent_end") {
+      this.clearPendingElementTimer();
+      const effectiveRoots = event.pathRoots ?? this.pathRoots;
+      const normalizedSummary = event.summary?.trim()
+        ? normalizeDisplayPaths(event.summary.trim(), effectiveRoots)
+        : undefined;
+
+      const existing = this.findSubagentBlock({
+        toolCallId: event.toolCallId,
+        subagentId: event.subagentId,
+        preferRunning: true,
+      });
+
+      if (existing) {
+        for (const child of existing.children) {
+          if (child.kind === "thinking" && child.status === "streaming") {
+            child.status = "done";
+            const started = this.thinkingStartMs.get(child.id);
+            if (started !== undefined && child.durationMs === undefined) {
+              child.durationMs = Math.max(0, Date.now() - started);
+            }
+          } else if (child.kind === "tool" && child.status === "running") {
+            child.status = event.status === "error" ? "error" : "done";
+          }
+        }
+        for (let i = existing.children.length - 1; i >= 0; i -= 1) {
+          const child = existing.children[i]!;
+          if (child.kind === "thinking" && !child.content.trim()) {
+            existing.children.splice(i, 1);
+          }
+        }
+        existing.status = event.status;
+        if (normalizedSummary !== undefined) {
+          existing.summary = normalizedSummary;
+        }
+        const started = this.subagentStartMs.get(existing.id);
+        existing.durationMs =
+          event.durationMs ??
+          (started !== undefined ? Math.max(0, Date.now() - started) : existing.durationMs);
+        await this.enqueueStructuralCardUpdate();
+      } else if (normalizedSummary) {
+        const id = `sa_${this.nextSubagentSeq++}`;
+        this.blocks.push({
+          id,
+          kind: "subagent",
+          subagentId: event.subagentId,
+          ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+          description: event.subagentId,
+          status: event.status,
+          children: [],
+          summary: normalizedSummary,
+          ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+        });
+        await this.enqueueStructuralCardUpdate();
+      }
+      return;
+    }
+
     if (event.type === "thinking_start") {
+      if (event.subagentId) {
+        this.clearPendingElementTimer();
+        const subagent = this.findOrCreateSubagentForChildEvent({
+          subagentId: event.subagentId,
+          subagentDescription: event.subagentDescription,
+          parentToolCallId: event.parentToolCallId,
+        });
+        const key = this.resolveBlockKey(
+          "thinking",
+          event.streamId,
+          event.contentIndex,
+          subagent.id,
+        );
+        const existing = key ? this.blocksByContentKey.get(key) : undefined;
+        if (existing && existing.kind === "thinking") {
+          this.closeOpenSubagentThinking(subagent, existing.id);
+          existing.status = "streaming";
+          if (!this.thinkingStartMs.has(existing.id)) {
+            this.thinkingStartMs.set(existing.id, Date.now());
+          }
+          await this.enqueueStructuralCardUpdate();
+          return;
+        }
+        this.closeOpenSubagentThinking(subagent);
+        const id = `sa_thk_${this.nextChildSeq++}`;
+        this.thinkingStartMs.set(id, Date.now());
+        const block: MutableThinkingBlock = {
+          id,
+          kind: "thinking",
+          status: "streaming",
+          content: "",
+        };
+        if (key) {
+          this.blocksByContentKey.set(key, block);
+        }
+        subagent.children.push(block);
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
+
       this.clearPendingElementTimer();
       const key = this.resolveBlockKey(
         "thinking",
@@ -1434,6 +2440,58 @@ export class StreamingReplyCardSession {
     }
 
     if (event.type === "thinking_delta") {
+      if (event.subagentId) {
+        const subagent = this.findOrCreateSubagentForChildEvent({
+          subagentId: event.subagentId,
+          subagentDescription: event.subagentDescription,
+          parentToolCallId: event.parentToolCallId,
+        });
+        const key = this.resolveBlockKey(
+          "thinking",
+          event.streamId,
+          event.contentIndex,
+          subagent.id,
+        );
+        const keyed = key ? this.blocksByContentKey.get(key) : undefined;
+        let active: MutableThinkingBlock | undefined =
+          keyed && keyed.kind === "thinking"
+            ? keyed
+            : event.contentIndex === undefined
+              ? this.findActiveSubagentThinking(subagent)
+              : undefined;
+        let needsStructuralPush = false;
+        if (!active) {
+          this.clearPendingElementTimer();
+          this.closeOpenSubagentThinking(subagent);
+          const id = `sa_thk_${this.nextChildSeq++}`;
+          this.thinkingStartMs.set(id, Date.now());
+          active = {
+            id,
+            kind: "thinking",
+            status: "streaming",
+            content: "",
+          };
+          if (key) {
+            this.blocksByContentKey.set(key, active);
+          }
+          subagent.children.push(active);
+          needsStructuralPush = true;
+        }
+        active.content =
+          event.fullThinking !== undefined
+            ? event.fullThinking
+            : active.content + event.delta;
+        if (needsStructuralPush) {
+          await this.enqueueStructuralCardUpdate();
+        } else {
+          this.scheduleElementContentPush(
+            resolveChildThinkingMarkdownId(active.id),
+            escapeCardMarkdownText(active.content) || " ",
+          );
+        }
+        return;
+      }
+
       const key = this.resolveBlockKey(
         "thinking",
         event.streamId,
@@ -1480,6 +2538,67 @@ export class StreamingReplyCardSession {
     }
 
     if (event.type === "thinking_end") {
+      if (event.subagentId) {
+        this.clearPendingElementTimer();
+        const subagent = this.findOrCreateSubagentForChildEvent({
+          subagentId: event.subagentId,
+          subagentDescription: event.subagentDescription,
+          parentToolCallId: event.parentToolCallId,
+        });
+        const key = this.resolveBlockKey(
+          "thinking",
+          event.streamId,
+          event.contentIndex,
+          subagent.id,
+        );
+        const keyed = key ? this.blocksByContentKey.get(key) : undefined;
+        let active: MutableThinkingBlock | undefined =
+          keyed && keyed.kind === "thinking"
+            ? keyed
+            : event.contentIndex === undefined
+              ? this.findActiveSubagentThinking(subagent)
+              : undefined;
+        if (!active) {
+          if (!event.content.trim()) {
+            return;
+          }
+          const id = `sa_thk_${this.nextChildSeq++}`;
+          active = {
+            id,
+            kind: "thinking",
+            status: "done",
+            content: event.content,
+            ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+          };
+          if (key) {
+            this.blocksByContentKey.set(key, active);
+          }
+          subagent.children.push(active);
+        } else {
+          if (event.content) {
+            active.content = event.content;
+          }
+          active.status = "done";
+          if (active.durationMs === undefined) {
+            const started = this.thinkingStartMs.get(active.id);
+            active.durationMs =
+              event.durationMs ??
+              (started !== undefined ? Math.max(0, Date.now() - started) : undefined);
+          }
+          if (!active.content.trim()) {
+            const idx = subagent.children.indexOf(active);
+            if (idx !== -1) {
+              subagent.children.splice(idx, 1);
+            }
+            if (key) {
+              this.blocksByContentKey.delete(key);
+            }
+          }
+        }
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
+
       this.clearPendingElementTimer();
       const key = this.resolveBlockKey(
         "thinking",
@@ -1536,9 +2655,90 @@ export class StreamingReplyCardSession {
 
     if (event.type === "tool_start") {
       this.clearPendingElementTimer();
+      const effectiveRoots = event.pathRoots ?? this.pathRoots;
+
+      // Child subagent tool call (including upward `send_message` from a subagent).
+      if (event.subagentId) {
+        const subagent = this.findOrCreateSubagentForChildEvent({
+          subagentId: event.subagentId,
+          subagentDescription: event.subagentDescription,
+          parentToolCallId: event.parentToolCallId,
+        });
+        this.closeOpenSubagentThinking(subagent);
+        const formatted = formatToolBlock({
+          toolName: event.toolName,
+          arguments: event.arguments,
+          status: "running",
+          pathRoots: effectiveRoots,
+        });
+        subagent.children.push({
+          id: `sa_tl_${this.nextChildSeq++}`,
+          kind: "tool",
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          status: "running",
+          title: formatted.title,
+          detailMarkdown: formatted.detailMarkdown,
+        });
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
+
+      // Orchestrator downward `subagent_spawn` or `send_message`: bind directly into
+      // a `StreamingSubagentBlock` at this exact chronological call site (never a duplicate grey tool block).
+      if (isDownwardSubagentToolCall(event.toolName, event.subagentId)) {
+        this.closeOpenStreamingBlocks();
+        this.currentImplicitRound += 1;
+        const args = event.arguments ?? {};
+        const extractedId =
+          readFirstNonEmptyString(args, ["id", "subagentId", "to", "target", "recipient"]) ??
+          "";
+        const rawPrompt = readFirstNonEmptyString(args, [
+          "task",
+          "message",
+          "prompt",
+          "text",
+          "content",
+        ]);
+        const normalizedPrompt = rawPrompt
+          ? normalizeDisplayPaths(rawPrompt, effectiveRoots)
+          : undefined;
+        const rawDesc =
+          readFirstNonEmptyString(args, ["description", "label"]) ??
+          (normalizedPrompt ? clipSingleLine(normalizedPrompt, 52) : undefined) ??
+          (event.toolName === "send_message" ? "Follow-up message" : "Subagent");
+
+        const existingByCall = this.findSubagentBlock({ toolCallId: event.toolCallId });
+        if (existingByCall) {
+          if (extractedId && !existingByCall.subagentId) {
+            existingByCall.subagentId = extractedId;
+          }
+          if (rawDesc) {
+            existingByCall.description = rawDesc;
+          }
+          if (normalizedPrompt && !existingByCall.prompt) {
+            existingByCall.prompt = normalizedPrompt;
+          }
+        } else {
+          const id = `sa_${this.nextSubagentSeq++}`;
+          this.subagentStartMs.set(id, Date.now());
+          this.blocks.push({
+            id,
+            kind: "subagent",
+            subagentId: extractedId,
+            toolCallId: event.toolCallId,
+            description: rawDesc,
+            ...(normalizedPrompt ? { prompt: normalizedPrompt } : {}),
+            status: "running",
+            children: [],
+          });
+        }
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
+
       this.closeOpenStreamingBlocks();
       this.currentImplicitRound += 1;
-      const effectiveRoots = event.pathRoots ?? this.pathRoots;
       const formatted = formatToolBlock({
         toolName: event.toolName,
         arguments: event.arguments,
@@ -1561,6 +2761,154 @@ export class StreamingReplyCardSession {
     if (event.type === "tool_end") {
       this.clearPendingElementTimer();
       const effectiveRoots = event.pathRoots ?? this.pathRoots;
+
+      // Child subagent tool completion.
+      if (event.subagentId) {
+        const subagent = this.findOrCreateSubagentForChildEvent({
+          subagentId: event.subagentId,
+          subagentDescription: event.subagentDescription,
+          parentToolCallId: event.parentToolCallId,
+        });
+        const status: "done" | "error" = event.isError ? "error" : "done";
+        const formatted = formatToolBlock({
+          toolName: event.toolName,
+          arguments: event.arguments,
+          status,
+          outputText: event.outputText,
+          durationMs: event.durationMs,
+          pathRoots: effectiveRoots,
+        });
+        let existing: MutableToolBlock | undefined;
+        for (let i = subagent.children.length - 1; i >= 0; i -= 1) {
+          const candidate = subagent.children[i]!;
+          if (candidate.kind === "tool" && candidate.toolCallId === event.toolCallId) {
+            existing = candidate;
+            break;
+          }
+        }
+        if (existing) {
+          existing.status = status;
+          existing.title = formatted.title;
+          existing.detailMarkdown = formatted.detailMarkdown;
+          existing.durationMs = event.durationMs;
+        } else {
+          this.closeOpenSubagentThinking(subagent);
+          subagent.children.push({
+            id: `sa_tl_${this.nextChildSeq++}`,
+            kind: "tool",
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            status,
+            title: formatted.title,
+            detailMarkdown: formatted.detailMarkdown,
+            durationMs: event.durationMs,
+          });
+        }
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
+
+      // Orchestrator downward `subagent_spawn` or `send_message` completion:
+      // Bind returned JSON `{"id":"abc123","status":"running"}` to the existing Subagent block!
+      if (isDownwardSubagentToolCall(event.toolName, event.subagentId)) {
+        const args = event.arguments ?? {};
+        const parsedJson = parseSubagentToolOutputJson(event.outputText);
+        const extractedId =
+          (parsedJson
+            ? readFirstNonEmptyString(parsedJson, ["id", "subagentId", "agentId"])
+            : undefined) ??
+          readFirstNonEmptyString(args, ["id", "subagentId", "to", "target", "recipient"]) ??
+          "";
+        const rawPrompt = readFirstNonEmptyString(args, [
+          "task",
+          "message",
+          "prompt",
+          "text",
+          "content",
+        ]);
+        const normalizedPrompt = rawPrompt
+          ? normalizeDisplayPaths(rawPrompt, effectiveRoots)
+          : undefined;
+        const normalizedOutput = normalizeDisplayPaths(event.outputText, effectiveRoots).trim();
+
+        let existing = this.findSubagentBlock({
+          toolCallId: event.toolCallId,
+          subagentId: extractedId || undefined,
+          preferRunning: true,
+        });
+
+        if (!existing) {
+          this.closeOpenStreamingBlocks();
+          const rawDesc =
+            readFirstNonEmptyString(args, ["description", "label"]) ??
+            (parsedJson ? readFirstNonEmptyString(parsedJson, ["description"]) : undefined) ??
+            (normalizedPrompt ? clipSingleLine(normalizedPrompt, 52) : undefined) ??
+            (event.toolName === "send_message" ? "Follow-up message" : "Subagent");
+          const id = `sa_${this.nextSubagentSeq++}`;
+          this.subagentStartMs.set(id, Date.now());
+          existing = {
+            id,
+            kind: "subagent",
+            subagentId: extractedId,
+            toolCallId: event.toolCallId,
+            description: rawDesc,
+            ...(normalizedPrompt ? { prompt: normalizedPrompt } : {}),
+            status: "running",
+            children: [],
+          };
+          this.blocks.push(existing);
+        } else if (extractedId) {
+          existing.subagentId = extractedId;
+        }
+
+        if (event.isError) {
+          existing.status = "error";
+          if (normalizedOutput) {
+            existing.summary = normalizedOutput;
+          }
+          existing.durationMs = event.durationMs;
+        } else if (parsedJson) {
+          const outStatus =
+            typeof parsedJson.status === "string"
+              ? parsedJson.status.trim().toLowerCase()
+              : undefined;
+          const outSummary = readFirstNonEmptyString(parsedJson, [
+            "summary",
+            "result",
+            "error",
+          ]);
+          if (outStatus === "error" || outStatus === "failed") {
+            existing.status = "error";
+            if (outSummary) {
+              existing.summary = normalizeDisplayPaths(outSummary, effectiveRoots);
+            }
+            existing.durationMs =
+              typeof parsedJson.durationMs === "number"
+                ? parsedJson.durationMs
+                : event.durationMs;
+          } else if (outStatus === "done" || outStatus === "completed") {
+            existing.status = "done";
+            if (outSummary) {
+              existing.summary = normalizeDisplayPaths(outSummary, effectiveRoots);
+            }
+            existing.durationMs =
+              typeof parsedJson.durationMs === "number"
+                ? parsedJson.durationMs
+                : event.durationMs;
+          } else if (outStatus === "interrupted" || outStatus === "stopped") {
+            existing.status = "interrupted";
+            existing.durationMs =
+              typeof parsedJson.durationMs === "number"
+                ? parsedJson.durationMs
+                : event.durationMs;
+          }
+          // For `"running"` or omitted status, keep `existing.status === "running"` so child events stream inside!
+        }
+
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
+
       const status: "done" | "error" = event.isError ? "error" : "done";
       const formatted = formatToolBlock({
         toolName: event.toolName,
@@ -1737,14 +3085,7 @@ export class StreamingReplyCardSession {
       if (!this.cardId || this.closed) {
         return;
       }
-      const updatedCard = buildStreamingReplyCard({
-        phase: "streaming",
-        currentStatus: this.currentStatus,
-        blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
-        toolSteps: this.toolSteps,
-        text: this.currentText,
-        replyId: this.replyId,
-      });
+      const updatedCard = this.buildLiveStreamingCard();
       await this.pushFullCardUpdate(updatedCard);
     });
   }
@@ -1778,7 +3119,8 @@ export class StreamingReplyCardSession {
   }
 
   /**
-   * Stream incremental reply text via CardKit typewriter element update.
+   * Stream incremental reply text via CardKit typewriter element update
+   * (transparently falling back to `card.update` if Feishu's streaming channel expired).
    */
   async streamText(fullTextSoFar: string): Promise<void> {
     if (!this.cardId || this.closed) {
@@ -1806,30 +3148,45 @@ export class StreamingReplyCardSession {
       if (!this.cardId || this.closed) {
         return;
       }
+
+      if (!this.streamingModeActive) {
+        const fallbackCard = this.buildLiveStreamingCard();
+        await this.pushFullCardUpdate(fallbackCard);
+        return;
+      }
+
+      let failedStreamingPush = false;
       this.sequence += 1;
-      const res = await this.client.cardkit.v1.cardElement.content({
-        path: {
-          card_id: this.cardId,
-          element_id: elementId,
-        },
-        data: {
-          content: content || " ",
-          sequence: this.sequence,
-          uuid: `stream_${this.cardId}_${this.sequence}`,
-        },
-      });
-      if (res.code !== undefined && res.code !== 0) {
-        throw new Error(`CardKit element stream failed: ${res.msg ?? String(res.code)}`);
+      try {
+        const res = await this.client.cardkit.v1.cardElement.content({
+          path: {
+            card_id: this.cardId,
+            element_id: elementId,
+          },
+          data: {
+            content: content || " ",
+            sequence: this.sequence,
+            uuid: `stream_${this.cardId}_${this.sequence}`,
+          },
+        });
+        if (res.code !== undefined && res.code !== 0) {
+          failedStreamingPush = true;
+        }
+      } catch {
+        failedStreamingPush = true;
+      }
+
+      if (failedStreamingPush) {
+        // Feishu's ~10-minute `streaming_mode` window expired or rejected streaming push:
+        // transparently switch to `cardkit.v1.card.update` without failing the turn.
+        this.streamingModeActive = false;
+        const fallbackCard = this.buildLiveStreamingCard();
+        await this.pushFullCardUpdate(fallbackCard);
       }
     });
   }
 
-  /**
-   * Finalize the turn: flush pending live updates, ensure the final answer block reflects
-   * `finalText`, mark all blocks `done` (auto-collapsing thinking & all tool blocks while
-   * keeping red borders on failed tools), disable `streaming_mode`, and push the final card.
-   */
-  async complete(finalText?: string): Promise<CardKitV2Card> {
+  private async drainEventQueue(): Promise<void> {
     while (true) {
       const pending = this.eventQueue;
       await pending.catch(() => undefined);
@@ -1837,6 +3194,141 @@ export class StreamingReplyCardSession {
         break;
       }
     }
+  }
+
+  private async closeStreamingModeAndPushFinalCard(
+    finalCard: CardKitV2Card,
+  ): Promise<void> {
+    await this.enqueueWrite(async () => {
+      if (!this.cardId) {
+        return;
+      }
+      if (this.streamingModeActive) {
+        this.sequence += 1;
+        try {
+          const settingsRes = await this.client.cardkit.v1.card.settings({
+            path: { card_id: this.cardId },
+            data: {
+              settings: JSON.stringify({
+                config: {
+                  streaming_mode: false,
+                  summary: finalCard.config?.summary ?? { content: "SpecOvO reply" },
+                },
+              }),
+              sequence: this.sequence,
+              uuid: `close_${this.cardId}_${this.sequence}`,
+            },
+          });
+          if (settingsRes.code !== undefined && settingsRes.code !== 0) {
+            // Streaming channel likely timed out after >10 min; fall through to card.update.
+            this.streamingModeActive = false;
+          }
+        } catch {
+          this.streamingModeActive = false;
+        }
+      }
+
+      await this.pushFullCardUpdate(finalCard);
+    });
+  }
+
+  /**
+   * Interrupt an in-flight turn cleanly: marks any running `Thinking` / `Tool` blocks completed
+   * and any running `Subagent` blocks `interrupted`, removes `[ Stop ]`, closes streaming mode
+   * if open (falling back seamlessly if expired), and pushes the final card.
+   */
+  async interrupt(note?: string): Promise<void> {
+    await this.drainEventQueue();
+    this.clearPendingElementTimer();
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.interrupted = true;
+
+    if (this.blocks.length > 0) {
+      for (const block of this.blocks) {
+        if (block.kind === "thinking" && block.status === "streaming") {
+          block.status = "done";
+          const started = this.thinkingStartMs.get(block.id);
+          if (started !== undefined && block.durationMs === undefined) {
+            block.durationMs = Math.max(0, Date.now() - started);
+          }
+        } else if (block.kind === "tool" && block.status === "running") {
+          block.status = "done";
+        } else if (block.kind === "text" && block.status === "streaming") {
+          block.status = "done";
+        } else if (block.kind === "subagent" && block.status === "running") {
+          for (const child of block.children) {
+            if (child.kind === "thinking" && child.status === "streaming") {
+              child.status = "done";
+              const started = this.thinkingStartMs.get(child.id);
+              if (started !== undefined && child.durationMs === undefined) {
+                child.durationMs = Math.max(0, Date.now() - started);
+              }
+            } else if (child.kind === "tool" && child.status === "running") {
+              child.status = "done";
+            }
+          }
+          for (let i = block.children.length - 1; i >= 0; i -= 1) {
+            const child = block.children[i]!;
+            if (child.kind === "thinking" && !child.content.trim()) {
+              block.children.splice(i, 1);
+            }
+          }
+          block.status = "interrupted";
+          const started = this.subagentStartMs.get(block.id);
+          if (started !== undefined && block.durationMs === undefined) {
+            block.durationMs = Math.max(0, Date.now() - started);
+          }
+        }
+      }
+
+      for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+        const b = this.blocks[i]!;
+        if (b.kind === "thinking" && !b.content.trim()) {
+          this.blocks.splice(i, 1);
+        }
+      }
+
+      const trimmedNote = note?.trim();
+      if (trimmedNote) {
+        this.blocks.push({
+          id: `txt_${this.nextBlockSeq++}`,
+          kind: "text",
+          status: "done",
+          content: trimmedNote,
+        });
+        this.currentText = trimmedNote;
+      }
+    } else if (note?.trim()) {
+      const trimmedNote = note.trim();
+      this.currentText = this.currentText.trim()
+        ? `${this.currentText.trim()}\n\n${trimmedNote}`
+        : trimmedNote;
+    }
+
+    const finalCard = buildStreamingReplyCard({
+      phase: "completed",
+      interrupted: true,
+      streamingMode: false,
+      blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
+      toolSteps: this.toolSteps,
+      text: this.currentText,
+      replyId: this.replyId,
+    });
+
+    await this.closeStreamingModeAndPushFinalCard(finalCard);
+  }
+
+  /**
+   * Finalize the turn: flush pending live updates, ensure the final answer block reflects
+   * `finalText`, mark all blocks `done` (auto-collapsing thinking, tool, and subagent blocks
+   * while keeping red borders on failed tools), remove `[ Stop ]`, disable `streaming_mode`
+   * (with transparent `>10 min` fallback), and push the final card.
+   */
+  async complete(finalText?: string): Promise<CardKitV2Card> {
+    await this.drainEventQueue();
     this.clearPendingElementTimer();
     if (finalText !== undefined) {
       this.currentText = finalText;
@@ -1855,6 +3347,29 @@ export class StreamingReplyCardSession {
           block.status = "done";
         } else if (block.kind === "text" && block.status === "streaming") {
           block.status = "done";
+        } else if (block.kind === "subagent" && block.status === "running") {
+          for (const child of block.children) {
+            if (child.kind === "thinking" && child.status === "streaming") {
+              child.status = "done";
+              const started = this.thinkingStartMs.get(child.id);
+              if (started !== undefined && child.durationMs === undefined) {
+                child.durationMs = Math.max(0, Date.now() - started);
+              }
+            } else if (child.kind === "tool" && child.status === "running") {
+              child.status = "done";
+            }
+          }
+          for (let i = block.children.length - 1; i >= 0; i -= 1) {
+            const child = block.children[i]!;
+            if (child.kind === "thinking" && !child.content.trim()) {
+              block.children.splice(i, 1);
+            }
+          }
+          block.status = "done";
+          const started = this.subagentStartMs.get(block.id);
+          if (started !== undefined && block.durationMs === undefined) {
+            block.durationMs = Math.max(0, Date.now() - started);
+          }
         }
       }
 
@@ -1867,15 +3382,16 @@ export class StreamingReplyCardSession {
       }
 
       if (finalText !== undefined && finalText.trim().length > 0) {
-        let lastToolIdx = -1;
+        let lastActionIdx = -1;
         for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
-          if (this.blocks[i]!.kind === "tool") {
-            lastToolIdx = i;
+          const k = this.blocks[i]!.kind;
+          if (k === "tool" || k === "subagent") {
+            lastActionIdx = i;
             break;
           }
         }
         let finalTextBlock: MutableTextBlock | undefined;
-        for (let i = this.blocks.length - 1; i > lastToolIdx; i -= 1) {
+        for (let i = this.blocks.length - 1; i > lastActionIdx; i -= 1) {
           const candidate = this.blocks[i]!;
           if (candidate.kind === "text") {
             finalTextBlock = candidate;
@@ -1898,39 +3414,15 @@ export class StreamingReplyCardSession {
 
     const finalCard = buildStreamingReplyCard({
       phase: "completed",
+      interrupted: this.interrupted || undefined,
+      streamingMode: false,
       blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
       toolSteps: this.toolSteps,
       text: this.currentText,
       replyId: this.replyId,
     });
 
-    await this.enqueueWrite(async () => {
-      if (!this.cardId) {
-        return;
-      }
-      this.sequence += 1;
-      const settingsRes = await this.client.cardkit.v1.card.settings({
-        path: { card_id: this.cardId },
-        data: {
-          settings: JSON.stringify({
-            config: {
-              streaming_mode: false,
-              summary: finalCard.config?.summary ?? { content: "SpecOvO reply" },
-            },
-          }),
-          sequence: this.sequence,
-          uuid: `close_${this.cardId}_${this.sequence}`,
-        },
-      });
-      if (settingsRes.code !== undefined && settingsRes.code !== 0) {
-        throw new Error(
-          `CardKit close streaming_mode failed: ${settingsRes.msg ?? String(settingsRes.code)}`,
-        );
-      }
-
-      await this.pushFullCardUpdate(finalCard);
-    });
-
+    await this.closeStreamingModeAndPushFinalCard(finalCard);
     return finalCard;
   }
 
@@ -1964,20 +3456,17 @@ export class StreamingReplyCardSession {
     if (!this.cardId) {
       return;
     }
-    this.sequence += 1;
-    const res = await this.client.cardkit.v1.card.update({
-      path: { card_id: this.cardId },
-      data: {
-        card: {
-          type: "card_json",
-          data: JSON.stringify(card),
-        },
-        sequence: this.sequence,
-        uuid: `upd_${this.cardId}_${this.sequence}`,
+    const cardId = this.cardId;
+    await updateCardKitWithSequenceRetry({
+      client: this.client,
+      cardId,
+      card,
+      getSequence: () => this.sequence,
+      setSequence: (nextSeq) => {
+        this.sequence = nextSeq;
       },
+      uuidPrefix: `upd_${cardId.replace(/[^a-zA-Z0-9]/g, "").slice(-12)}`,
+      errorContext: `CardKit update failed for "${cardId}"`,
     });
-    if (res.code !== undefined && res.code !== 0) {
-      throw new Error(`CardKit update failed: ${res.msg ?? String(res.code)}`);
-    }
   }
 }
