@@ -102,5 +102,5 @@ Every `Verify` round `<N>` MUST run in a brand-new blank Tab inside `$SPECOVO_HE
 3. **Interactive Mode & Fresh `Reviewer` Session**:
    - Never pass non-interactive one-shot flags (`-p`, `--print`, `exec`).
    - On `Reviewer`, strip all continuation flags (`--continue`, `-c`, `--resume`, `-r`, `--session`, `--session-id`, `--fork`, `--fork-session`, `--conversation`) and pass `--no-session` for `pi`.
-4. **Mount `$SPECOVO_SKILLS_DIR` (`6` Development Skills) & Append `args` Last**:
-   - Expose `$SPECOVO_SKILLS_DIR` (`--add-dir` or `--skill`) so `Coder` reads `spec-apply/SKILL.md` and `Reviewer` reads `spec-verify/SKILL.md`. Append user `args` last so explicit flags override translated defaults.
+4. **Mount `$SPECOVO_SKILLS_DIR` (`6` Development Skills) & `args` Appended Last with Highest Conflict Precedence**:
+   - Expose `$SPECOVO_SKILLS_DIR` (`--add-dir` or `--skill`) so `Coder` reads `spec-apply/SKILL.md` and `Reviewer` reads `spec-verify/SKILL.md`. Append user `args` verbatim at the end so explicit flags override translated defaults.

@@ -4,7 +4,7 @@ description: >-
   Orchestrate independent fresh-tab Reviewer verification (`$SPECOVO_SKILLS_DIR/spec-verify`)
   once coding finishes inside the single workflow worktree: advance stage via
   `specovo-bot stage verify`, delegate fresh-tab Reviewer execution inside the
-  workflow's Herdr workspace to a Subagent, triage Must Fix findings vs. Spec
+  workflow's Herdr workspace (`herdr --session specovo`) to a Subagent, triage Must Fix findings vs. Spec
   updates, and dispatch the Outcome Acceptance Approval Card via `specovo-bot`.
 ---
 

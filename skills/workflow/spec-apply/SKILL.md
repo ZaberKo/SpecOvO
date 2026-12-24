@@ -27,7 +27,7 @@ Deliver an approved `spec/changes/<workflow-slug>/` package inside `<worktree>` 
 Never run `herdr` directly inside `Orchestrator` `bash`. Delegate `Coder` supervision to a persistent `Subagent` (`subagent_spawn` on round 1, or `send_message` to reuse the existing coding `Subagent` on rework / follow-up edits):
 
 1. **Keep the Brief High-Level & Objective (No Raw `herdr` CLI Flags)**:
-   - The `Subagent` already receives its pre-provisioned `Herdr` Workspace ID, primary `coder` Tab/Pane IDs, `$SPECOVO_PROOF_ARTIFACTS_DIR`, `$SPECOVO_SKILLS_DIR`, effective `development` config, and `coding-harnesses` skill automatically.
+   - The `Subagent` already receives its pre-provisioned `Herdr` Workspace ID, primary `coder` Tab/Pane IDs, `$SPECOVO_PROOF_ARTIFACTS_DIR`, `$SPECOVO_SKILLS_DIR` (`SPECOVO_HOME/skills/development/`), effective `development` config, and `coding-harnesses` skill automatically.
    - In your English `task` / `message`, simply state:
      - Goal: drive `Coder` via `coding-harnesses` to execute `$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md` for workflow `<workflow-slug>` inside `<worktree>` (keeping all `spec/` files except `tasks.md` `- [x]` checkboxes strictly read-only, escalating any out-of-Spec product ambiguity via `send_message`, and returning a concise summary once all `tasks.md` items are `- [x]` and `git status --porcelain` is clean).
      - Any natural-language user `coder` harness/model/thinking override (`User Request > Project config.jsonc > Global config.jsonc`).
