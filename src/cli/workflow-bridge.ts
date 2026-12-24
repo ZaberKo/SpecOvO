@@ -194,11 +194,7 @@ export function createDaemonWorkflowHandlers(
           await configPanel.sendProjectConfigCardDm(projectId, operatorId);
           return;
         }
-        // Reply inside the pinned Dashboard Card's sub-thread (or explicit anchor) so main chat stays clean.
-        await configPanel.sendProjectConfigCardToGroup(
-          projectId,
-          replyToMessageId ?? project?.dashboardMessageId,
-        );
+        await configPanel.sendProjectConfigCardToGroup(projectId, replyToMessageId);
       },
       onAbandonTask: async (projectId, taskSlug, operatorId) => {
         if (!runtimeRef) {

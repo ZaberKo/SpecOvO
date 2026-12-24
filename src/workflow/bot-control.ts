@@ -111,7 +111,7 @@ const SPECOVO_BOT_HELP = [
   '  card config [--project <project>]',
   '      Send Global Config Card (Global Admin DM without --project) or Project Config Card (in-thread in bound groups).',
   '  card dashboard [--project <project>]',
-  '      Send the interactive Linear-grade Project Dashboard Card and refresh the pinned Dashboard + chat_tab Board Doc.',
+  '      Ensure and refresh the single pinned Project Board in main chat + chat_tab Board Doc (or send Project Dashboard Card in Global Admin DM).',
   '  card approval --phase <plan|acceptance> --file <json-path>',
   '      Validate ReviewSubmission JSON, publish the single-page folded Review Cloud Doc, supersede any prior pending card, and post a new in-thread Approval Card.',
   '  init <project> [--repo <git-url>]',
@@ -923,18 +923,20 @@ export class BotControlServer {
           }),
         };
       }
-      const sent = await this.dashboard.sendDashboardCardToGroup(
-        resolved.project.name,
-        claims.rootMessageId,
-      );
+      const ensured = await this.dashboard.ensureProjectDashboard(resolved.project.name);
       await this.dashboard.refreshProjectDashboard(resolved.project.name).catch(() => undefined);
+      const boardDocUrl =
+        ensured.boardDocUrl ??
+        this.dashboard.getBoardDocSynchronizer?.()?.getBoardDocUrl(resolved.project.name);
       return {
         ok: true,
         stdout: JSON.stringify({
           ok: true,
           card: 'project_dashboard',
           project: resolved.project.name,
-          cardId: sent.cardId,
+          pinnedInMainChat: true,
+          ...(ensured.cardId ? { cardId: ensured.cardId } : {}),
+          ...(boardDocUrl ? { boardDocUrl } : {}),
         }),
       };
     }

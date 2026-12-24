@@ -342,8 +342,8 @@ export function createSpecovoWorkflowRuntime(
           ...(turn.senderName ? { senderName: turn.senderName } : {}),
           messageText: effectiveMessageText,
           messageId: turn.messageId,
-          ...(task ? { changeSlug: task.slug } : {}),
-          ...(worktreePath ? { worktreePath } : {}),
+          changeSlug: task ? task.slug : null,
+          worktreePath: worktreePath ?? null,
           ...(artifactsDirPath ? { artifactsDirPath } : {}),
           ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
           onToolStep,
@@ -371,6 +371,11 @@ export function createSpecovoWorkflowRuntime(
 
     if (wasBlockedBeforeTurn) {
       await gate.tryContextualThreadRetry(project.name, task.slug, turn.senderId, turn.text);
+    }
+
+    const latestTask = options.store.getWorkflowState(project.name, task.slug);
+    if (latestTask?.stage === 'merging') {
+      await gate.tryCompletePendingMergeAfterTurn(project.name, task.slug, turn.senderId);
     }
   };
 

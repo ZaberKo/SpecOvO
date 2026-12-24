@@ -1020,4 +1020,383 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       }
     }
   }, 45_000);
+
+  it('supports 1 Thread -> 0..N sequential workflows: feat-v1 with temporary coder override merges with main-group Merged Delivery Card broadcast, cleanly detaches thread back to repoPath with overrides cleared, and runs follow-up fix-v1-bug in the exact same thread with preserved history and zero override leak', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-e2e-multi-wf-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const reposDir = path.join(tempRoot, 'repos');
+    const repoPath = path.join(reposDir, 'multi-wf-app');
+    await fs.mkdir(repoPath, { recursive: true });
+    await runGit(repoPath, ['init', '-b', 'main']);
+    await runGit(repoPath, ['config', 'user.email', 'test@specovo.dev']);
+    await runGit(repoPath, ['config', 'user.name', 'SpecOvO Test']);
+    await fs.writeFile(path.join(repoPath, 'README.md'), '# Multi-Workflow App\n', 'utf8');
+    await fs.mkdir(path.join(repoPath, 'spec', 'specs'), { recursive: true });
+    await fs.writeFile(path.join(repoPath, 'spec', 'OVERVIEW.md'), '# Overview\n', 'utf8');
+    await fs.writeFile(path.join(repoPath, 'spec', 'CONSTITUTION.md'), '# Constitution\n', 'utf8');
+    await runGit(repoPath, ['add', '-A']);
+    await runGit(repoPath, ['commit', '-m', 'chore: initial commit']);
+
+    const faux = fauxProvider({
+      provider: 'faux-multi',
+      models: [{ id: 'faux-multi-model' }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const store = new SpecovoStore({
+      homeDir: specovoHome,
+      env: {
+        PATH: process.env.PATH,
+        HOME: tempRoot,
+        FEISHU_APP_SECRET: 'e2e-feishu-secret',
+        FAUX_API_KEY: 'e2e-api-key',
+      },
+    });
+    store.initializeSync(
+      {
+        ...createDefaultGlobalConfig(),
+        workflow: {
+          orchestrator: {
+            provider: 'faux-multi',
+            model: 'faux-multi-model',
+            apiKeyEnvVar: 'FAUX_API_KEY',
+          },
+          idleTimeoutMinutes: 30,
+        },
+        development: {
+          coder: { harness: 'claude', model: 'claude-sonnet-4-6', permission: 'auto' },
+          reviewer: { harness: 'codex', permission: 'auto' },
+          herdrIdleTimeoutMinutes: 15,
+        },
+      },
+      {
+        appId: 'cli_multi_wf_bot',
+        appSecretEnvVar: 'FEISHU_APP_SECRET',
+        domain: 'feishu',
+        reposDir,
+        globalAdmins: ['ou_global_admin'],
+      },
+    );
+    store.writeProjectConfig({
+      name: 'multi-wf-app',
+      repoPath,
+      chatId: 'oc_multi_group',
+      maintainers: ['ou_group_owner'],
+      members: ['ou_dev_member'],
+      initialized: true,
+    });
+    store.ensureProjectMemoryFile('multi-wf-app');
+
+    const hub = createE2EFeishuHub({
+      oc_multi_group: {
+        ownerId: 'ou_group_owner',
+        managers: [],
+        members: [
+          { member_id: 'ou_group_owner', name: 'Grace Owner' },
+          { member_id: 'ou_dev_member', name: 'Devon Member' },
+          { member_id: 'ou_global_bot', name: 'SpecOvO' },
+        ],
+      },
+    });
+
+    const logger: DaemonLogger = {
+      info: () => undefined,
+      warn: () => undefined,
+      error: () => undefined,
+    };
+    const signals = new EventEmitter() as EventEmitter & SignalTarget;
+    let runtimeRef!: SpecovoWorkflowRuntime;
+    const observedBashCwds: Array<{ command: string; cwd: string }> = [];
+
+    const daemon = new SpecovoDaemon({
+      homeDir: specovoHome,
+      env: {
+        PATH: process.env.PATH,
+        HOME: tempRoot,
+        FEISHU_APP_SECRET: 'e2e-feishu-secret',
+        FAUX_API_KEY: 'e2e-api-key',
+      },
+      logger,
+      signals,
+      allowNode24: true,
+      workflow: {
+        models,
+        useHerdrSupervisor: false,
+        lazyChangeIntake: true,
+        bashExecutor: async (req) => {
+          observedBashCwds.push({ command: req.command, cwd: req.cwd });
+          const { execFile } = await import('node:child_process');
+          const { promisify } = await import('node:util');
+          const execFileAsync = promisify(execFile);
+          try {
+            const { stdout, stderr } = await execFileAsync('/bin/bash', ['-c', req.command], {
+              cwd: req.cwd,
+              env: { ...process.env, ...req.env },
+            });
+            return { exitCode: 0, stdout, stderr };
+          } catch (err) {
+            const e = err as { code?: number; stdout?: string; stderr?: string };
+            return {
+              exitCode: typeof e.code === 'number' ? e.code : 1,
+              stdout: e.stdout ?? '',
+              stderr: e.stderr ?? String(err),
+            };
+          }
+        },
+        onRuntimeCreated: (rt) => {
+          runtimeRef = rt;
+        },
+      },
+      gatewayOverrides: {
+        createSdkClient: () => hub.client,
+        createWsClient: () => hub.wsClient,
+        createEventDispatcher: () =>
+          new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
+      },
+    });
+
+    await daemon.start();
+    const gateway = daemon.getGateway() as unknown as GlobalFeishuGateway;
+    const dispatcher = gateway.getGlobalConnection()!.eventDispatcher;
+
+    try {
+      const wt1 = store.paths.worktreeDir('multi-wf-app', 'feat-v1');
+      const wt2 = store.paths.worktreeDir('multi-wf-app', 'fix-v1-bug');
+      const plan1File = path.join(os.tmpdir(), `multi-wf-plan1-${Date.now()}.json`);
+      await fs.writeFile(
+        plan1File,
+        JSON.stringify({
+          title: 'Feature V1',
+          goal: 'Deliver Feature V1 with temporary codex coder override.',
+          items: [
+            {
+              id: 'v1_core',
+              tier: 'green',
+              takeaway: 'Add feature v1 module',
+              key: 'Clean additive feature.',
+              full: 'Adds src/v1.ts and spec/specs/core/v1.md.',
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      // 1. Thread T1 (`om_t1_root`): Start Workflow #1 (`feat-v1`), record temporary coder override
+      //    via `spawn_subagent({ coderOverride: { harness: 'codex', model: 'o3-mini' } })`, and submit zero-code plan for fast merge.
+      faux.setResponses([
+        // Orchestrator starts `feat-v1`
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'specovo-bot start feat-v1' })],
+          { stopReason: 'toolUse' },
+        ),
+        // Orchestrator calls sync spawn_subagent with temporary coderOverride -> persists on thread + feat-v1!
+        async () => {
+          await fs.mkdir(path.join(wt1, 'spec', 'changes', 'feat-v1', 'specs', 'core'), {
+            recursive: true,
+          });
+          await fs.writeFile(
+            path.join(wt1, 'spec', 'changes', 'feat-v1', 'proposal.md'),
+            '# Proposal: Feature V1\n\nBuild feature V1.\n',
+            'utf8',
+          );
+          await fs.writeFile(
+            path.join(wt1, 'spec', 'changes', 'feat-v1', 'specs', 'core', 'v1.md'),
+            '# Feature V1\n\nSupports V1 behavior.\n',
+            'utf8',
+          );
+          await runGit(wt1, ['add', '-A']);
+          await runGit(wt1, ['commit', '-m', 'plan(feat-v1): author v1 change']);
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('spawn_subagent', {
+                task: 'Confirm feat-v1 plan layout.',
+                mode: 'sync',
+                readOnly: true,
+                label: 'check-v1',
+                coderOverride: { harness: 'codex', model: 'o3-mini' },
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        // Sync Subagent response
+        fauxAssistantMessage('Verified feat-v1 change layout.'),
+        // Orchestrator publishes Plan Approval Card
+        fauxAssistantMessage(
+          [
+            fauxToolCall('bash', {
+              command: `specovo-bot card approval --phase plan --file ${plan1File}`,
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('Started `feat-v1` with codex/o3-mini override and posted Plan Review.'),
+      ]);
+
+      await gateway.router.handleIncomingEvent({
+        event_id: 'evt_multi_1',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_dev_member' } },
+        message: {
+          message_id: 'om_t1_root',
+          chat_id: 'oc_multi_group',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({
+            text: '@_user_1 build feat-v1 and use codex o3-mini as coder for this one',
+          }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_global_bot' } }],
+        },
+      });
+
+      const wf1BeforeMerge = store.readWorkflowState('multi-wf-app', 'feat-v1');
+      expect(wf1BeforeMerge.stage).toBe('plan_review');
+      expect(wf1BeforeMerge.coder).toEqual({ harness: 'codex', model: 'o3-mini' });
+      const canonicalThreadT1 = wf1BeforeMerge.threadId;
+
+      // 2. Maintainer approves `feat-v1` (zero-code -> direct spec-sync + merge!)
+      faux.setResponses([
+        async () => {
+          await fs.mkdir(path.join(wt1, 'spec', 'specs', 'core'), { recursive: true });
+          await fs.writeFile(
+            path.join(wt1, 'spec', 'specs', 'core', 'v1.md'),
+            '# Feature V1\n\nSupports V1 behavior.\n',
+            'utf8',
+          );
+          await fs.mkdir(path.join(wt1, 'spec', 'changes', 'archive'), { recursive: true });
+          await runGit(wt1, [
+            'mv',
+            'spec/changes/feat-v1',
+            'spec/changes/archive/2026-12-24-feat-v1',
+          ]);
+          await runGit(wt1, ['add', '-A']);
+          await runGit(wt1, ['commit', '-m', 'sync(feat-v1): merge v1 spec and archive']);
+          return fauxAssistantMessage('Synced and archived `feat-v1`.');
+        },
+      ]);
+
+      const plan1MsgId = runtimeRef.gate
+        .getActiveApprovalSession('multi-wf-app', 'feat-v1', 'plan')!
+        .getThreadCard()!.messageId!;
+      const approve1 = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_multi_appr_1', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_group_owner', name: 'Grace Owner' },
+            context: { open_chat_id: 'oc_multi_group', open_message_id: plan1MsgId },
+            action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(approve1.toast?.type).toBe('success');
+      await runtimeRef.gate.whenIdle();
+
+      const wf1Merged = store.readWorkflowState('multi-wf-app', 'feat-v1');
+      expect(wf1Merged.stage).toBe('merged');
+      expect(wf1Merged.codeCommitSha).toBeTruthy();
+
+      // Assert #1: Old worktree was removed cleanly!
+      await expect(fs.access(wt1)).rejects.toThrow();
+
+      // Assert #2: Main-group headerless Merged Delivery Card broadcast was posted directly to `oc_multi_group`!
+      const mergedBroadcast = hub.groupMessages.find(
+        (m) =>
+          m.chatId === 'oc_multi_group' &&
+          m.cardId &&
+          JSON.stringify(hub.cards.get(m.cardId)).includes("<text_tag color='green'>Merged</text_tag>"),
+      );
+      expect(mergedBroadcast).toBeDefined();
+      const broadcastCard = hub.cards.get(mergedBroadcast!.cardId!)!;
+      expect(broadcastCard.schema).toBe('2.0');
+      expect(broadcastCard.header).toBeUndefined();
+      const broadcastJson = JSON.stringify(broadcastCard);
+      expect(broadcastJson).toContain('Feature V1');
+      expect(broadcastJson).toContain('`feat-v1`');
+      expect(broadcastJson).toContain('`main`');
+      expect(broadcastJson).toContain(wf1Merged.codeCommitSha!.slice(0, 7));
+
+      // Assert #3: Thread T1's Orchestrator detached cleanly back to `repoPath` and cleared temporary overrides!
+      const effAfterDetach = runtimeRef.orchestrator.resolveEffectiveConfigForThread(
+        'multi-wf-app',
+        canonicalThreadT1,
+      );
+      expect(effAfterDetach.development.coder.harness).toBe('claude');
+      expect(effAfterDetach.development.coder.model).toBe('claude-sonnet-4-6');
+
+      // 3. Immediately reply in the EXACT SAME Thread T1 reporting a follow-up bug!
+      //    Orchestrator runs `pwd` (must be `repoPath`, NOT deleted `wt1`!), then `specovo-bot start fix-v1-bug`,
+      //    then `pwd` again (now inside `wt2`!), while preserving 100% of Thread T1's `feat-v1` conversation history!
+      let capturedFollowUpHistory = '';
+      let capturedFollowUpSystemPrompt = '';
+      observedBashCwds.length = 0;
+
+      faux.setResponses([
+        (ctx) => {
+          capturedFollowUpHistory = JSON.stringify(ctx.messages.filter((m) => m.role !== 'system'));
+          capturedFollowUpSystemPrompt = JSON.stringify(
+            ctx.messages.filter((m) => m.role === 'system').at(-1),
+          );
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('bash', { command: 'pwd' }),
+              fauxToolCall('bash', { command: 'specovo-bot start fix-v1-bug' }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'pwd' })],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('Opened follow-up workflow `fix-v1-bug` in this same thread.'),
+      ]);
+
+      await gateway.router.handleIncomingEvent({
+        event_id: 'evt_multi_2',
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_dev_member' } },
+        message: {
+          message_id: 'om_t1_followup_bug',
+          root_id: 'om_t1_root',
+          thread_id: canonicalThreadT1,
+          chat_id: 'oc_multi_group',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({
+            text: 'Found a follow-up bug in feat-v1, please start a bugfix workflow here',
+          }),
+        },
+      });
+
+      // Thread T1's prior conversation history from `feat-v1` is preserved!
+      expect(capturedFollowUpHistory).toContain('build feat-v1 and use codex o3-mini as coder');
+      expect(capturedFollowUpHistory).toContain('Found a follow-up bug in feat-v1');
+      // Pre-start prompt shows default coder (claude), NOT leaked codex/o3-mini!
+      expect(capturedFollowUpSystemPrompt).not.toContain('o3-mini');
+
+      // First `pwd` before `specovo-bot start fix-v1-bug` ran in primary `repoPath` (NOT deleted `wt1`)!
+      expect(observedBashCwds[0]?.cwd).toBe(path.resolve(repoPath));
+      // `pwd` after `specovo-bot start fix-v1-bug` ran in new Workflow #2 worktree `wt2`!
+      expect(observedBashCwds.at(-1)?.cwd).toBe(path.resolve(wt2));
+
+      // Workflow #2 (`fix-v1-bug`) exists in the same Thread T1 with ZERO leaked coder override!
+      const wf2 = store.readWorkflowState('multi-wf-app', 'fix-v1-bug');
+      expect(wf2.threadId).toBe(canonicalThreadT1);
+      expect(wf2.stage).toBe('intake');
+      expect(wf2.coder).toBeUndefined();
+      const effWf2 = runtimeRef.orchestrator.resolveEffectiveConfigForThread(
+        'multi-wf-app',
+        canonicalThreadT1,
+        'fix-v1-bug',
+      );
+      expect(effWf2.development.coder.harness).toBe('claude');
+      expect(effWf2.development.coder.model).toBe('claude-sonnet-4-6');
+      await expect(fs.access(wt2)).resolves.toBeUndefined();
+    } finally {
+      if (daemon.state !== 'stopped') {
+        await daemon.stop('cleanup');
+      }
+    }
+  }, 45_000);
 });

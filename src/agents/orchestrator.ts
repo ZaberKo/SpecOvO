@@ -854,9 +854,9 @@ export interface HandleThreadMessageInput {
   readonly senderName?: string;
   readonly messageText: string;
   readonly messageId?: string;
-  readonly changeSlug?: string;
+  readonly changeSlug?: string | null;
   /** Flattened single workflow Git worktree (`projects/<project>/worktrees/<slug>/`). */
-  readonly worktreePath?: string;
+  readonly worktreePath?: string | null;
   readonly artifactsDirPath?: string;
   /** @deprecated Pre-sync guard is retired; ignored. */
   readonly approvedSpecCommitSha?: string;
@@ -935,6 +935,7 @@ export class ThreadOrchestratorManager {
   private readonly herdrControllers = new Map<string, TaskHerdrSessionController>();
   private readonly herdrStopUnsubscribers = new Map<string, () => void>();
   private readonly threadDevelopmentOverrides = new Map<string, RuntimeDevelopmentOverrides>();
+  private readonly detachedThreads = new Map<string, string>();
   private readonly hibernatedThreads = new Set<string>();
   private readonly nowFn: () => number;
   private approvedSpecCommitRecorder?: ApprovedSpecCommitRecorder;
@@ -960,9 +961,15 @@ export class ThreadOrchestratorManager {
     worktreePath: string,
   ): void {
     const key = this.sessionKey(projectId, threadId);
+    this.detachedThreads.delete(key);
     const session = this.activeSessions.get(key);
     if (!session) {
+      this.threadDevelopmentOverrides.delete(key);
       return;
+    }
+    if (session.currentChangeSlug !== changeSlug) {
+      this.threadDevelopmentOverrides.delete(key);
+      session.currentRuntimeOverrides = undefined;
     }
     const resolvedWorktree = path.resolve(worktreePath);
     session.currentChangeSlug = changeSlug;
@@ -977,6 +984,64 @@ export class ThreadOrchestratorManager {
     void session.conversation
       .configure({ cwd: resolvedWorktree }, BACKGROUND_CONTEXT)
       .catch(() => undefined);
+  }
+
+  /**
+   * Cleanly detaches a completed/abandoned workflow from its persistent Feishu thread session
+   * while preserving 100% of the conversation history so the same thread can host 0..N
+   * sequential workflows without leaking worktree `cwd` or per-workflow development overrides.
+   */
+  public async detachWorkflowFromThread(
+    projectId: string,
+    threadId: string,
+    expectedSlug?: string,
+  ): Promise<void> {
+    const key = this.sessionKey(projectId, threadId);
+    const session = this.activeSessions.get(key);
+    if (
+      expectedSlug &&
+      session?.currentChangeSlug &&
+      session.currentChangeSlug !== expectedSlug
+    ) {
+      return;
+    }
+
+    this.threadDevelopmentOverrides.delete(key);
+    this.attachTaskHerdrController(projectId, threadId, undefined);
+
+    if (!session) {
+      this.detachedThreads.set(key, expectedSlug ?? '*');
+      return;
+    }
+
+    this.detachedThreads.delete(key);
+    session.currentChangeSlug = undefined;
+    session.currentWorktreePath = undefined;
+    session.currentArtifactsDirPath = undefined;
+    session.currentRuntimeOverrides = undefined;
+
+    try {
+      await session.conversation.commit(async (tx) => {
+        const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
+        doc.changeSlug = null;
+        doc.worktreePath = null;
+        doc.codeWorktreePath = null;
+        doc.specWorktreePath = null;
+        doc.liveProgress = null;
+        doc.pendingSubagentQuestion = null;
+      }, BACKGROUND_CONTEXT);
+    } catch {
+      // Best-effort durable doc reset; acquireOrWakeSession/handleThreadMessage also enforce clean detachment.
+    }
+
+    try {
+      await session.conversation.configure(
+        { cwd: path.resolve(session.currentTargetRepoPath) },
+        BACKGROUND_CONTEXT,
+      );
+    } catch {
+      // Best-effort cwd re-anchor back to primary project repo.
+    }
   }
 
   public setApprovedSpecCommitRecorder(
@@ -1106,6 +1171,33 @@ export class ThreadOrchestratorManager {
       // Optional when standalone tests omit state/<slug>.jsonc.
     }
     return undefined;
+  }
+
+  private isWorkflowTerminalOnDisk(projectId: string, changeSlug?: string): boolean {
+    if (!changeSlug) {
+      return false;
+    }
+    try {
+      const statePath = path.join(
+        path.resolve(this.options.specovoHome),
+        'projects',
+        projectId,
+        'state',
+        `${changeSlug}.jsonc`,
+      );
+      if (!fsSync.existsSync(statePath)) {
+        return false;
+      }
+      const store = new SpecovoStore({ homeDir: this.options.specovoHome });
+      const task = store.readWorkflowState(projectId, changeSlug);
+      return (
+        task.stage === 'merged' ||
+        task.stage === 'abandoned' ||
+        task.stage === 'reverted'
+      );
+    } catch {
+      return false;
+    }
   }
 
   private mergeRuntimeOverrides(
@@ -1645,23 +1737,61 @@ export class ThreadOrchestratorManager {
   private async acquireOrWakeSession(
     projectConfig: ProjectAgentConfig,
     threadId: string,
-    explicitWorktreePath?: string,
-    changeSlug?: string,
+    explicitWorktreePath?: string | null,
+    changeSlug?: string | null,
   ): Promise<{ session: ActiveOrchestratorSession; wokeFromHibernation: boolean }> {
     const key = this.sessionKey(projectConfig.name, threadId);
+    const explicitDetach = changeSlug === null;
+    const normalizedSlug = typeof changeSlug === 'string' && changeSlug.trim() ? changeSlug : undefined;
+    const normalizedWorktree =
+      typeof explicitWorktreePath === 'string' && explicitWorktreePath.trim()
+        ? explicitWorktreePath
+        : undefined;
+    const detachedExpected = this.detachedThreads.get(key);
+    const matchesDetached = (candidateSlug?: string): boolean =>
+      detachedExpected !== undefined &&
+      (detachedExpected === '*' || !candidateSlug || candidateSlug === detachedExpected);
+
     const inMemory = this.activeSessions.get(key);
     if (inMemory) {
-      if (changeSlug) inMemory.currentChangeSlug = changeSlug;
-      const liveWorktree = this.resolveLiveWorktreePath(
-        projectConfig.name,
-        explicitWorktreePath,
-        inMemory.currentChangeSlug,
-        inMemory.currentWorktreePath,
-      );
-      if (liveWorktree) {
+      const shouldDetachInMemory =
+        explicitDetach ||
+        (!normalizedSlug &&
+          !normalizedWorktree &&
+          (matchesDetached(inMemory.currentChangeSlug) ||
+            (Boolean(inMemory.currentChangeSlug) &&
+              this.isWorkflowTerminalOnDisk(projectConfig.name, inMemory.currentChangeSlug)) ||
+            (Boolean(inMemory.currentChangeSlug) &&
+              !this.getActiveBackgroundSubagent(projectConfig.name, threadId) &&
+              !this.resolveLiveWorktreePath(
+                projectConfig.name,
+                undefined,
+                inMemory.currentChangeSlug,
+                inMemory.currentWorktreePath,
+              ))));
+
+      if (shouldDetachInMemory) {
+        this.detachedThreads.delete(key);
+        this.threadDevelopmentOverrides.delete(key);
+        inMemory.currentChangeSlug = undefined;
+        inMemory.currentWorktreePath = undefined;
+        inMemory.currentArtifactsDirPath = undefined;
+        inMemory.currentRuntimeOverrides = undefined;
+      } else if (normalizedSlug) {
+        this.detachedThreads.delete(key);
+        if (inMemory.currentChangeSlug && inMemory.currentChangeSlug !== normalizedSlug) {
+          this.threadDevelopmentOverrides.delete(key);
+          inMemory.currentRuntimeOverrides = undefined;
+        }
+        const slugChanged = inMemory.currentChangeSlug !== normalizedSlug;
+        inMemory.currentChangeSlug = normalizedSlug;
+        const liveWorktree = this.resolveLiveWorktreePath(
+          projectConfig.name,
+          normalizedWorktree,
+          inMemory.currentChangeSlug,
+          slugChanged ? undefined : inMemory.currentWorktreePath,
+        );
         inMemory.currentWorktreePath = liveWorktree;
-      }
-      if (inMemory.currentChangeSlug && !inMemory.currentArtifactsDirPath) {
         inMemory.currentArtifactsDirPath = path.join(
           path.resolve(this.options.specovoHome),
           'projects',
@@ -1669,6 +1799,25 @@ export class ThreadOrchestratorManager {
           'artifacts',
           inMemory.currentChangeSlug,
         );
+      } else {
+        const liveWorktree = this.resolveLiveWorktreePath(
+          projectConfig.name,
+          normalizedWorktree,
+          inMemory.currentChangeSlug,
+          inMemory.currentWorktreePath,
+        );
+        if (liveWorktree) {
+          inMemory.currentWorktreePath = liveWorktree;
+        }
+        if (inMemory.currentChangeSlug && !inMemory.currentArtifactsDirPath) {
+          inMemory.currentArtifactsDirPath = path.join(
+            path.resolve(this.options.specovoHome),
+            'projects',
+            projectConfig.name,
+            'artifacts',
+            inMemory.currentChangeSlug,
+          );
+        }
       }
       inMemory.currentTargetRepoPath = path.resolve(projectConfig.repoPath);
       inMemory.currentProjectConfig = projectConfig;
@@ -2280,7 +2429,7 @@ export class ThreadOrchestratorManager {
         {
           models: () => {
             const activeProjId = sessionBox.ref?.currentProjectConfig.name ?? projectConfig.name;
-            const activeSlug = sessionBox.ref?.currentChangeSlug ?? changeSlug;
+            const activeSlug = sessionBox.ref?.currentChangeSlug ?? normalizedSlug;
             const eff = this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
             const scoped = withRoleBaseUrlModels(
               this.getModels(),
@@ -2300,7 +2449,7 @@ export class ThreadOrchestratorManager {
           registry,
           settings: () => {
             const activeProjId = sessionBox.ref?.currentProjectConfig.name ?? projectConfig.name;
-            const activeSlug = sessionBox.ref?.currentChangeSlug ?? changeSlug;
+            const activeSlug = sessionBox.ref?.currentChangeSlug ?? normalizedSlug;
             const eff = this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
             return resolveWorkflowRoleRuntimeOptions(eff.workflow.orchestrator).harnessSettings;
           },
@@ -2343,12 +2492,12 @@ export class ThreadOrchestratorManager {
       const initialEffective = this.resolveEffectiveConfigForThread(
         projectConfig.name,
         threadId,
-        changeSlug,
+        normalizedSlug,
       );
       const initialOrch = initialEffective.workflow.orchestrator;
       const runtimeOpts = resolveWorkflowRoleRuntimeOptions(initialOrch);
-      const initialFallbackCwd = explicitWorktreePath
-        ? path.resolve(explicitWorktreePath)
+      const initialFallbackCwd = normalizedWorktree
+        ? path.resolve(normalizedWorktree)
         : path.resolve(projectConfig.repoPath);
 
       const conversation = await harness.root(BACKGROUND_CONTEXT, {
@@ -2368,18 +2517,53 @@ export class ThreadOrchestratorManager {
         BACKGROUND_CONTEXT,
       );
 
-      const resolvedSlug = changeSlug ?? existingDoc?.changeSlug ?? undefined;
+      const docSlug = existingDoc?.changeSlug ?? undefined;
       const docWorktree =
         existingDoc?.worktreePath ??
         existingDoc?.codeWorktreePath ??
         existingDoc?.specWorktreePath ??
         undefined;
-      const liveWorktree = this.resolveLiveWorktreePath(
-        projectConfig.name,
-        explicitWorktreePath,
-        resolvedSlug,
-        docWorktree,
-      );
+
+      let resolvedSlug: string | undefined;
+      let liveWorktree: string | undefined;
+      if (explicitDetach) {
+        this.detachedThreads.delete(key);
+        this.threadDevelopmentOverrides.delete(key);
+        resolvedSlug = undefined;
+        liveWorktree = undefined;
+      } else if (normalizedSlug) {
+        this.detachedThreads.delete(key);
+        if (docSlug && docSlug !== normalizedSlug) {
+          this.threadDevelopmentOverrides.delete(key);
+        }
+        resolvedSlug = normalizedSlug;
+        liveWorktree = this.resolveLiveWorktreePath(
+          projectConfig.name,
+          normalizedWorktree,
+          resolvedSlug,
+          docSlug === normalizedSlug ? docWorktree : undefined,
+        );
+      } else {
+        const candidateLiveWorktree = this.resolveLiveWorktreePath(
+          projectConfig.name,
+          normalizedWorktree,
+          docSlug,
+          docWorktree,
+        );
+        const shouldDetachOnWake =
+          matchesDetached(docSlug) ||
+          (Boolean(docSlug) && this.isWorkflowTerminalOnDisk(projectConfig.name, docSlug)) ||
+          (Boolean(docSlug) && !normalizedWorktree && !candidateLiveWorktree);
+        if (shouldDetachOnWake) {
+          this.detachedThreads.delete(key);
+          this.threadDevelopmentOverrides.delete(key);
+          resolvedSlug = undefined;
+          liveWorktree = undefined;
+        } else {
+          resolvedSlug = docSlug;
+          liveWorktree = candidateLiveWorktree;
+        }
+      }
       const currentResolvedCwd = liveWorktree ?? path.resolve(projectConfig.repoPath);
 
       // Self-healing cross-server migration: dynamically re-anchor persisted `cwd` in
@@ -2539,8 +2723,15 @@ export class ThreadOrchestratorManager {
         }
         if (session.currentChangeSlug) {
           doc.changeSlug = session.currentChangeSlug;
+          doc.worktreePath = session.currentWorktreePath ?? null;
+        } else {
+          doc.changeSlug = null;
+          doc.worktreePath = null;
+          doc.codeWorktreePath = null;
+          doc.specWorktreePath = null;
+          doc.liveProgress = null;
+          doc.pendingSubagentQuestion = null;
         }
-        doc.worktreePath = session.currentWorktreePath ?? null;
         doc.turnCount += 1;
         return cloneWorkflowDocState(doc);
       }, BACKGROUND_CONTEXT);
@@ -2701,6 +2892,18 @@ export class ThreadOrchestratorManager {
             commitSha: postTurnHead,
           });
         }
+      }
+
+      // If `specovo-bot start <slug>` promoted this thread mid-turn, persist the new attachment into ThreadWorkflowDoc.
+      if (
+        session.currentChangeSlug &&
+        session.currentChangeSlug !== committedWorkflow.changeSlug
+      ) {
+        await session.conversation.commit(async (tx) => {
+          const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
+          doc.changeSlug = session.currentChangeSlug ?? null;
+          doc.worktreePath = session.currentWorktreePath ?? null;
+        }, BACKGROUND_CONTEXT);
       }
 
       const latestWorkflow = await session.harness.snapshot(
