@@ -18,7 +18,7 @@ Compile or revise settled decisions into a self-contained **Spec-as-Source** cha
 
 1. Read `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (when present), plus `spec/grill.md` or existing `spec/changes/<workflow-slug>/{grill.md, proposal.md, specs/**, tasks.md}`.
    - Return to [../spec-grill/SKILL.md](../spec-grill/SKILL.md) first if `spec/grill.md` still has unresolved `## Open Frontier` items, unaligned conflicts exist, or `spec/CONSTITUTION.md` is uninitialized and not covered by `[GLOBAL]` decisions.
-2. Create `spec/changes/<workflow-slug>/` and move `spec/grill.md` (when present) into `spec/changes/<workflow-slug>/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
+2. Run `specovo-bot stage plan` (if the workflow is still in `Grill`), create `spec/changes/<workflow-slug>/`, and move `spec/grill.md` (when present) into `spec/changes/<workflow-slug>/grill.md` (`git mv` if tracked, `mv` if untracked — never `rm`).
 
 ### 2. Author or Update `spec/changes/<workflow-slug>/` (English by Default; Honor Explicit Project Language Overrides)
 

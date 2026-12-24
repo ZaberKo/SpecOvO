@@ -22,7 +22,7 @@ Establish a clean **Spec-as-Source** baseline inside the workflow's single Git w
 
 ### 1. Silent Repository Census (Zero Questions Before Disk Inspection)
 
-Ensure a workflow worktree is active (`specovo-bot start <workflow-slug> [--base <ref>]`, e.g. `bootstrap-baseline-specs`), then inspect the worktree silently using `read` and `bash` for quick manifest checks, offloading heavy multi-directory census or large Feishu Docs/Wiki/IM digests to `subagent_spawn` so raw file dumps stay out of your main conversation:
+Ensure a workflow worktree is active (`specovo-bot start <workflow-slug> [--base <ref>]`, e.g. `bootstrap-baseline-specs`), then inspect the worktree silently using `read` and `bash` for quick manifest checks, offloading heavy multi-directory census or large Feishu Docs/Wiki/IM digests to `subagent_spawn` so raw file dumps stay out of your main conversation (**remember `subagent_spawn` is asynchronous**: if you spawn reconnaissance subagent(s), end your turn immediately without asking premature user questions, and synthesize the census question once their completion reports arrive on the same streaming card):
 
 1. **Precondition & Resume Check**:
    - Check `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` inside the worktree. If both already exist without `(Pending foundational setup)` placeholders and `spec/specs/` is populated, hand off to [../spec-grill/SKILL.md](../spec-grill/SKILL.md).

@@ -17,7 +17,7 @@ Act as the single entry point for new unplanned requests inside this thread's si
 ### 1. Ensure Worktree, Orient from Disk & Check Phase Handoffs First
 
 1. **Lazy Worktree Provisioning (`1 Thread -> 0..N` Sequential Workflows)**: If this thread currently has no active non-terminal workflow worktree (whether brand-new or continuing in the same thread after an earlier workflow merged/abandoned), read [../feishu-control/SKILL.md](../feishu-control/SKILL.md) and run `specovo-bot start <workflow-slug> [--base <ref>]` first (choosing a fresh semantic `kebab-case` `<workflow-slug>` distinct from completed workflows and honoring any branch/ref specified by the user or `MEMORY.md`).
-2. **Silent Fact Inspection**: Inspect facts silently using `read`, `bash` (for quick targeted checks), or `subagent_spawn` (for heavy multi-module codebase or `lark-cli` doc/chat reconnaissance so raw dumps never bloat your main conversation). Never ask the user for facts verifiable on disk:
+2. **Silent Fact Inspection**: Inspect facts silently using `read` and `bash` (for quick targeted checks), or `subagent_spawn` (for heavy multi-module codebase or `lark-cli` doc/chat reconnaissance so raw dumps never bloat your main conversation — **note `subagent_spawn` is asynchronous**, so if you dispatch reconnaissance subagent(s), end your turn immediately without asking premature questions and formulate your grounded reply once their completion report wakes you on the same streaming card). Never ask the user for facts verifiable on disk:
    - Check `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` inside the worktree:
      - If either is missing or holds `(Pending foundational setup)` placeholders AND the repository already has source code, read and follow [../spec-bootstrap/SKILL.md](../spec-bootstrap/SKILL.md) immediately.
      - If the repository is empty (greenfield), start from top-level mission and user workflow first, then establish core glossary terms, stack/dependency allowlist, and architectural boundaries for `spec/OVERVIEW.md` and `spec/CONSTITUTION.md`.
@@ -47,6 +47,6 @@ Write updated state to `spec/grill.md` in American English by default (unless th
 
 ## Completion Criterion
 
-Once `## Open Frontier` in `spec/grill.md` is empty:
-1. **Dropped Idea**: If `spec/grill.md` exists and the user drops the idea, record `Status: Dropped (<reason>)`, move it to `spec/changes/archive/<YYYY-MM-DD>-<slug>-dropped/grill.md` (`git mv` / `mv`, never `rm`), and commit cleanly.
+Once `## Open Frontier` in `spec/grill.md` is empty (or if the user decides to drop the request):
+1. **Dropped / Cancelled Request**: If the user decides not to pursue the active workflow, acknowledge concisely and let them click **`[ Abandon ]` -> `[ Confirm Abandon ]`** on the pinned Workflow Card above to close the workflow and delete its temporary worktree cleanly (never archive dropped drafts inside an unmerged worktree).
 2. **Converged Scope**: Commit `spec/grill.md` (`git add spec/grill.md && git commit -m "grill: converge <workflow-slug> decisions"`), share a concise recap in the user's conversation language, and ask for confirmation to compile the change plan (or proceed straight into [../spec-plan/SKILL.md](../spec-plan/SKILL.md) when the user's message just confirmed final convergence).

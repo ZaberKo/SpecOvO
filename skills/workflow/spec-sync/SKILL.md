@@ -22,7 +22,7 @@ Own final Spec synchronization **and** Git merge/delivery once woken by `[System
    - If `<target-branch>` has advanced, merge `<target-branch>` into `<worktree>` **first** (`git -C <worktree> merge --no-edit <target-branch>`).
    - If code or `spec/` conflicts occur:
      - **Ambiguous / product-impacting conflict**: Abort or pause before finalizing, explain the conflict concisely in-thread (`1.` / `2.` options + `>` recommendation), and **stop here without calling `specovo-bot finish`** until the user confirms in-thread!
-     - **Clear mechanical conflict**: Resolve cleanly inside `<worktree>` (spawning `Subagent` / `Coder` + fresh `Reviewer` if non-trivial code integration is needed) and run the project's test/typecheck suite to verify everything passes.
+     - **Clear mechanical conflict**: Resolve cleanly inside `<worktree>` (delegating non-trivial code conflict resolution + fresh-tab `Reviewer` verification via `subagent_spawn` / `send_message` if needed while keeping `Orchestrator` in charge of `spec/`) and run the project's test/typecheck suite to verify everything passes.
 3. Confirm pre-sync invariants inside `<worktree>`:
    - `proposal.md` `Affected Capabilities` matches `spec/changes/<workflow-slug>/specs/**` 1:1.
    - **Code-bearing change (`tasks.md` exists)**: `>= 1` `- [x]` items and **zero** `- [ ]` items.

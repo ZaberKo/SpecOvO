@@ -12,7 +12,9 @@ description: >-
 
 Translate the merged `development.coder` or `development.reviewer` JSON configuration (plus any higher-priority natural-language user preference passed in `Orchestrator`'s task brief) into exact interactive arguments inside the global **`herdr --session specovo`** session.
 
-## Global `herdr --session specovo` Topology
+## Global `herdr --session specovo` Topology (Overrides Upstream `herdr` Skill Defaults)
+
+> **Important Supervisor Override**: You supervise `herdr --session specovo` externally from outside any Herdr pane, so `$HERDR_WORKSPACE_ID` and `$HERDR_PANE_ID` are unset. **Never** use `--current` or `herdr pane split --current`, and **do** create the workflow's dedicated Workspace and fresh `reviewer-r<N>` Tabs using explicit `--workspace <workspaceId>`, `--pane <paneId>`, and positional `<tabId>` arguments as shown below.
 
 1. **Always Target `--session specovo`**:
    - Pass `--session specovo` on every `herdr` command so all running projects and workflows appear together inside one unified host session (`herdr session attach specovo`).
@@ -29,8 +31,21 @@ Translate the merged `development.coder` or `development.reviewer` JSON configur
    - Read `.result.workspace.workspace_id` (`w1`, `w2`, ...) and `.result.root_pane.pane_id` (`w1:p1`, ...) from the JSON response.
 3. **`Coder` Tab vs. Brand-New Blank `Reviewer` Tab (Address by `pane_id`)**:
    - **`Coder`**: Run in the workflow workspace's primary `coder` pane (reusing it across incremental rework rounds when still alive).
-   - **`Reviewer`**: Every verification round MUST create a **brand-new blank Tab** inside that workflow's workspace (`herdr --session specovo tab create --workspace "<workspaceId>" --label "reviewer-r<N>" --cwd "<worktree>" --env "SPECOVO_PROOF_ARTIFACTS_DIR=<artifactsDir>" --env "SPECOVO_SKILLS_DIR=$SPECOVO_SKILLS_DIR" --no-focus`), start `Reviewer` with zero session-continuation flags, read its output when finished, and close that temporary `reviewer-r<N>` tab (`herdr --session specovo tab close --tab "<tabId>"`).
-   - Address live agents by their unique **`<paneId>`** (or a workflow-unique `<= 32`-char `<agentName>` such as `<slug>-coder` / `<slug>-rev-r1`) so parallel workflows in `specovo` never collide on agent names.
+   - **`Reviewer`**: Every verification round MUST create a **brand-new blank Tab** inside that workflow's workspace:
+     ```bash
+     herdr --session specovo tab create \
+       --workspace "<workspaceId>" \
+       --label "reviewer-r<N>" \
+       --cwd "<worktree>" \
+       --env "SPECOVO_PROOF_ARTIFACTS_DIR=<artifactsDir>" \
+       --env "SPECOVO_SKILLS_DIR=$SPECOVO_SKILLS_DIR" \
+       --no-focus
+     ```
+     Extract `.result.tab.tab_id` (`<tabId>`) and `.result.root_pane.pane_id` (`<reviewerPaneId>`), start `Reviewer` on `<reviewerPaneId>` with zero session-continuation flags, submit the verification prompt (`herdr --session specovo agent prompt "<reviewerPaneId>" "<prompt>" --wait --timeout 300000`), read its output (`herdr --session specovo agent read "<reviewerPaneId>" --source recent-unwrapped --lines 160`), and close the temporary tab via positional `<tabId>`:
+     ```bash
+     herdr --session specovo tab close "<tabId>"
+     ```
+   - Address live agents by their unique **`<paneId>`** (or a workflow-unique `<= 32`-char `<agentName>` matching `^[a-z][a-z0-9_-]{0,31}$`) so parallel workflows in `specovo` never collide on agent names.
 
 ## Universal Flag Translation Rules
 
