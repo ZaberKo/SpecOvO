@@ -114,8 +114,8 @@ const SPECOVO_BOT_HELP = [
   '      Send the interactive Linear-grade Project Dashboard Card and refresh the pinned Dashboard + chat_tab Board Doc.',
   '  card approval --phase <plan|acceptance> --file <json-path>',
   '      Validate ReviewSubmission JSON, publish the single-page folded Review Cloud Doc, supersede any prior pending card, and post a new in-thread Approval Card.',
-  '  init <project> [--repo <git-url>] [--memory <notes>]',
-  '      Initialize/connect a project repository for this unbound group (Group Owner / Group Admin only) and optionally seed shared MEMORY.md.',
+  '  init <project> [--repo <git-url>]',
+  '      Initialize/connect a project repository for this unbound group (Group Owner / Group Admin only).',
   '  start <workflow-slug> [--base <ref>]',
   '      Start a new workflow in this bound group thread with a semantic ASCII kebab-case slug and optional Git base ref (branch, tag, or commit; defaults to current HEAD).',
 ].join('\n');
@@ -322,34 +322,6 @@ function parseFlagOption(
     const val = token.slice(flagName.length + 1).trim();
     if (!val || val.startsWith('-')) {
       return { error: `Missing value for ${flagName}=` };
-    }
-    return { value: val, nextIndex: startIndex + 1 };
-  }
-  return undefined;
-}
-
-function parseMemoryFlagOption(
-  args: readonly string[],
-  startIndex: number,
-): { value: string; nextIndex: number } | { error: string } | undefined {
-  const token = args[startIndex];
-  if (token === '--memory') {
-    const val = args[startIndex + 1]?.trim();
-    if (
-      !val ||
-      val === '--repo' ||
-      val.startsWith('--repo=') ||
-      val === '--memory' ||
-      val.startsWith('--memory=')
-    ) {
-      return { error: 'Missing value for --memory' };
-    }
-    return { value: val, nextIndex: startIndex + 2 };
-  }
-  if (token?.startsWith('--memory=')) {
-    const val = token.slice('--memory='.length).trim();
-    if (!val) {
-      return { error: 'Missing value for --memory=' };
     }
     return { value: val, nextIndex: startIndex + 1 };
   }
@@ -1127,7 +1099,6 @@ export class BotControlServer {
 
     let project: string | undefined;
     let repoUrl: string | undefined;
-    const memoryNotesParts: string[] = [];
     for (let i = 0; i < args.length; ) {
       const repoFlag = parseFlagOption(args, i, '--repo');
       if (repoFlag) {
@@ -1136,19 +1107,12 @@ export class BotControlServer {
         i = repoFlag.nextIndex;
         continue;
       }
-      const memoryFlag = parseMemoryFlagOption(args, i);
-      if (memoryFlag) {
-        if ('error' in memoryFlag) return { ok: false, stdout: '', stderr: memoryFlag.error };
-        memoryNotesParts.push(memoryFlag.value);
-        i = memoryFlag.nextIndex;
-        continue;
-      }
       const tok = args[i]!;
       if (tok.startsWith('-')) {
         return {
           ok: false,
           stdout: '',
-          stderr: `Unsupported option "${tok}". Usage: specovo-bot init <project> [--repo <git-url>] [--memory <notes>]`,
+          stderr: `Unsupported option "${tok}". Usage: specovo-bot init <project> [--repo <git-url>]`,
         };
       }
       if (!project) {
@@ -1163,7 +1127,7 @@ export class BotControlServer {
       return {
         ok: false,
         stdout: '',
-        stderr: 'Usage: specovo-bot init <project> [--repo <git-url>] [--memory <notes>]',
+        stderr: 'Usage: specovo-bot init <project> [--repo <git-url>]',
       };
     }
     if (!SAFE_IDENTIFIER_PATTERN.test(project)) {
@@ -1182,9 +1146,6 @@ export class BotControlServer {
       };
     }
 
-    const initialMemoryNotes =
-      memoryNotesParts.length > 0 ? memoryNotesParts.join('\n') : undefined;
-
     const res = await this.bindUnboundGroupProject({
       chatId: claims.chatId,
       messageId: claims.messageId,
@@ -1194,13 +1155,12 @@ export class BotControlServer {
       senderId: claims.senderId,
       target: repoUrl ?? project,
       projectId: project,
-      ...(initialMemoryNotes ? { initialMemoryNotes } : {}),
       deferOnboardingTurn: true,
     });
     if (!res.ok) {
       return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
     }
-    this.store.ensureProjectMemoryFile(res.projectId, initialMemoryNotes);
+    this.store.ensureProjectMemoryFile(res.projectId);
     // Never leak host `repoPath` back into Feishu conversation context!
     return {
       ok: true,
@@ -1208,7 +1168,6 @@ export class BotControlServer {
         ok: true,
         project: res.projectId,
         ...(res.currentBranch ? { currentBranch: res.currentBranch } : {}),
-        ...(initialMemoryNotes ? { memorySeeded: true } : {}),
       }),
     };
   }

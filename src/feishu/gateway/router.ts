@@ -71,7 +71,6 @@ export interface BindUnboundGroupProjectInput {
   readonly senderId: string;
   readonly target: string;
   readonly projectId?: string;
-  readonly initialMemoryNotes?: string;
   readonly originalText?: string;
   readonly rawText?: string;
   readonly timestamp?: string;
@@ -1006,7 +1005,6 @@ export class FeishuThreadRouter {
     };
 
     const createdProject = await this.store.writeProjectConfig(initialBinding);
-    this.store.ensureProjectMemoryFile?.(projectId, input.initialMemoryNotes);
 
     // Sync group roles from Feishu OpenAPI, preserving `senderId` in `maintainers`.
     if (this.getClient(projectId)) {

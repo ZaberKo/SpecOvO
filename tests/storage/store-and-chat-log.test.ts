@@ -129,20 +129,6 @@ describe('SpecovoStore decoupled files, 0600 .env loader, symmetric config.jsonc
     expect(store.readProjectMemory('order-svc')).toContain('# Project Memory');
     expect(fs.statSync(memPath).mode & 0o777).toBe(0o600);
 
-    // Seeding initial notes replaces empty template boilerplate cleanly without duplicating.
-    store.ensureProjectMemoryFile('order-svc', '- Communicate with the team in Chinese');
-    expect(store.readProjectMemory('order-svc')).toBe(
-      '# Project Memory\n\n- Communicate with the team in Chinese\n',
-    );
-    expect(fs.statSync(memPath).mode & 0o777).toBe(0o600);
-
-    // Repeating identical notes is idempotent; new notes append cleanly without losing existing notes.
-    store.ensureProjectMemoryFile('order-svc', '- Communicate with the team in Chinese');
-    store.ensureProjectMemoryFile('order-svc', '- Default branch: develop');
-    expect(store.readProjectMemory('order-svc')).toBe(
-      '# Project Memory\n\n- Communicate with the team in Chinese\n\n- Default branch: develop\n',
-    );
-
     store.writeWorkflowState({
       slug: 'bootstrap-auth',
       project: 'order-svc',

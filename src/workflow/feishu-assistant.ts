@@ -13,6 +13,7 @@ import {
   defineTool,
   type Conversation,
   type ModelRef,
+  type ToolRegistration,
 } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
@@ -42,6 +43,7 @@ import type {
 } from '../feishu/types.js';
 import {
   assertPathWithinBoundary,
+  atomicWriteFileSync,
   resolveEffectiveConfigFromLayers,
   type ResolvedWorkflowRoleConfig,
   type SpecovoStore,
@@ -395,11 +397,54 @@ export class FeishuBotSessionManager {
     });
   }
 
+  private resolveScopedUnboundMemoryPath(
+    chatId: string,
+    rawPath: string,
+  ): { ok: true; projectId: string; memoryPath: string } | { ok: false; error: string } {
+    const bound = this.store.findProjectByChatId(chatId);
+    if (!bound) {
+      return {
+        ok: false,
+        error:
+          'Project MEMORY.md is not available yet. Run `specovo-bot init <project> [--repo <git-url>]` first.',
+      };
+    }
+
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed.includes('\0')) {
+      return {
+        ok: false,
+        error: 'Invalid path: use "MEMORY.md" to access the newly initialized project memory file.',
+      };
+    }
+
+    const memoryPath = assertPathWithinBoundary(
+      this.store.paths.projectDir(bound.name),
+      this.store.paths.projectMemoryPath(bound.name),
+    );
+    const isAllowed =
+      trimmed === 'MEMORY.md' ||
+      trimmed === './MEMORY.md' ||
+      (path.isAbsolute(trimmed) && path.resolve(trimmed) === path.resolve(memoryPath));
+
+    if (!isAllowed) {
+      return {
+        ok: false,
+        error:
+          'Access denied: file tools in an initialization thread are strictly scoped to the newly initialized project\'s `MEMORY.md` (use path "MEMORY.md").',
+      };
+    }
+
+    this.store.ensureProjectMemoryFile(bound.name);
+    return { ok: true, projectId: bound.name, memoryPath };
+  }
+
   private async getOrOpenSession(params: {
     readonly key: string;
     readonly storageDir: string;
     readonly instructions: string;
     readonly initialTurnEnv: Record<string, string>;
+    readonly unboundChatId?: string;
   }): Promise<ActiveDurableSession> {
     const cwd = os.tmpdir();
     const existing = this.sessions.get(params.key);
@@ -447,11 +492,131 @@ export class FeishuBotSessionManager {
       },
     });
 
+    const tools: ToolRegistration[] = [bashTool];
+
+    if (params.unboundChatId) {
+      const chatId = params.unboundChatId;
+
+      const scopedReadTool = defineTool({
+        name: 'read',
+        description:
+          'Read the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
+        parameters: Type.Object({
+          path: Type.String({ minLength: 1 }),
+          offset: Type.Optional(Type.Integer({ minimum: 1 })),
+          limit: Type.Optional(Type.Integer({ minimum: 1 })),
+        }),
+        execute: async (rawArgs) => {
+          const args = rawArgs as { path: string; offset?: number; limit?: number };
+          await sessionRef.current?.currentToolStepHandler?.('Reading project MEMORY.md…');
+          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
+          if (!resolved.ok) {
+            return { output: [{ type: 'text', text: resolved.error }], isError: true };
+          }
+          const content = await fs.readFile(resolved.memoryPath, 'utf8');
+          const lines = content.split('\n');
+          const start = args.offset ? Math.max(0, args.offset - 1) : 0;
+          const end = args.limit ? start + args.limit : lines.length;
+          return {
+            output: [{ type: 'text', text: lines.slice(start, end).join('\n') }],
+            isError: false,
+          };
+        },
+      });
+
+      const scopedWriteTool = defineTool({
+        name: 'write',
+        description:
+          'Write or update the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
+        parameters: Type.Object({
+          path: Type.String({ minLength: 1 }),
+          content: Type.String(),
+        }),
+        execute: async (rawArgs) => {
+          const args = rawArgs as { path: string; content: string };
+          await sessionRef.current?.currentToolStepHandler?.('Updating project MEMORY.md…');
+          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
+          if (!resolved.ok) {
+            return { output: [{ type: 'text', text: resolved.error }], isError: true };
+          }
+          atomicWriteFileSync(resolved.memoryPath, args.content, { mode: 0o600 });
+          return {
+            output: [{ type: 'text', text: 'Updated MEMORY.md.' }],
+            isError: false,
+          };
+        },
+      });
+
+      const scopedEditTool = defineTool({
+        name: 'edit',
+        description:
+          'Edit the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
+        parameters: Type.Object({
+          path: Type.String({ minLength: 1 }),
+          edits: Type.Optional(
+            Type.Array(
+              Type.Object({
+                oldText: Type.String({ minLength: 1 }),
+                newText: Type.String(),
+              }),
+              { minItems: 1 },
+            ),
+          ),
+          oldText: Type.Optional(Type.String({ minLength: 1 })),
+          newText: Type.Optional(Type.String()),
+        }),
+        execute: async (rawArgs) => {
+          const args = rawArgs as {
+            path: string;
+            edits?: Array<{ oldText: string; newText: string }>;
+            oldText?: string;
+            newText?: string;
+          };
+          await sessionRef.current?.currentToolStepHandler?.('Editing project MEMORY.md…');
+          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
+          if (!resolved.ok) {
+            return { output: [{ type: 'text', text: resolved.error }], isError: true };
+          }
+          const editList =
+            args.edits && args.edits.length > 0
+              ? args.edits
+              : args.oldText !== undefined && args.newText !== undefined
+                ? [{ oldText: args.oldText, newText: args.newText }]
+                : [];
+          if (editList.length === 0) {
+            return {
+              output: [{ type: 'text', text: 'Missing edits (provide `edits` or `oldText` + `newText`).' }],
+              isError: true,
+            };
+          }
+          let updated = await fs.readFile(resolved.memoryPath, 'utf8');
+          for (const item of editList) {
+            const idx = updated.indexOf(item.oldText);
+            if (idx === -1) {
+              return {
+                output: [{ type: 'text', text: 'Target text not found in MEMORY.md.' }],
+                isError: true,
+              };
+            }
+            updated =
+              updated.slice(0, idx) + item.newText + updated.slice(idx + item.oldText.length);
+          }
+          atomicWriteFileSync(resolved.memoryPath, updated, { mode: 0o600 });
+          return {
+            output: [{ type: 'text', text: 'Edited MEMORY.md.' }],
+            isError: false,
+          };
+        },
+      });
+
+      tools.push(scopedReadTool, scopedWriteTool, scopedEditTool);
+    }
+
     const registry = createRegistry();
     registry.install(
       defineExtension({
         name: 'specovo-feishu-bot-session',
-        tools: [bashTool],
+        tools,
       }),
     );
     registry.install(
@@ -854,6 +1019,7 @@ export class FeishuBotSessionManager {
             storageDir,
             instructions,
             initialTurnEnv: turnEnv,
+            unboundChatId: turn.chatId,
           });
           const replyText = await this.runTurnOnSession(
             session,

@@ -527,7 +527,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
     }
   }, 20_000);
 
-  it('seeds projects/<project>/MEMORY.md via `specovo-bot init --memory` and migrates multi-turn unbound durable sessions into bound project `durable/` seamlessly', async () => {
+  it('keeps `specovo-bot init` clean without `--memory`, exposes MEMORY.md-scoped read/write/edit right after init, and migrates multi-turn unbound durable sessions into bound project `durable/` seamlessly', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'seed-host-proj',
       baseBranch: 'develop',
@@ -546,16 +546,11 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       getBotName: () => 'SpecOvO',
     });
 
-    const receivedInitInputs: Array<{ projectId?: string; initialMemoryNotes?: string }> = [];
     const botControl = new BotControlServer({
       store: sb.store,
       configPanel,
       dashboard,
       bindUnboundGroupProject: async (input) => {
-        receivedInitInputs.push({
-          projectId: input.projectId,
-          initialMemoryNotes: input.initialMemoryNotes,
-        });
         const projectId = input.projectId ?? input.target;
         const newRepo = path.join(sb.tempRoot, `managed-${projectId}`);
         await fs.mkdir(newRepo, { recursive: true });
@@ -568,7 +563,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
           members: [],
           initialized: true,
         });
-        sb.store.ensureProjectMemoryFile(projectId, input.initialMemoryNotes);
+        sb.store.ensureProjectMemoryFile(projectId);
         return {
           ok: true,
           projectId,
@@ -614,7 +609,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
     });
 
     try {
-      // 1. Verify `--help` documents `--memory <notes>` and missing values fail cleanly.
+      // 1. Verify `specovo-bot init` stays clean without `--memory` flag.
       const baseInitClaims = {
         scope: 'unbound_group' as const,
         senderId: 'ou_group_owner',
@@ -626,41 +621,77 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       };
       const helpRes = await botControl.executeArgs(baseInitClaims, ['init', '--help']);
       expect(helpRes.ok).toBe(true);
-      expect(helpRes.stdout).toContain('--memory <notes>');
+      expect(helpRes.stdout).toContain('init <project> [--repo <git-url>]');
+      expect(helpRes.stdout).not.toContain('--memory');
 
-      const missingMemVal = await botControl.executeArgs(baseInitClaims, [
+      const rejectedMemoryFlag = await botControl.executeArgs(baseInitClaims, [
         'init',
         'demo-app',
         '--memory',
+        '- Use Chinese',
       ]);
-      expect(missingMemVal.ok).toBe(false);
-      expect(missingMemVal.stderr).toContain('--memory');
-
-      const missingMemBeforeRepo = await botControl.executeArgs(baseInitClaims, [
-        'init',
-        'demo-app',
-        '--memory',
-        '--repo',
-        'https://github.com/acme/demo-app.git',
-      ]);
-      expect(missingMemBeforeRepo.ok).toBe(false);
-      expect(missingMemBeforeRepo.stderr).toContain('--memory');
+      expect(rejectedMemoryFlag.ok).toBe(false);
+      expect(rejectedMemoryFlag.stderr).toContain('Unsupported option "--memory"');
 
       // 2. Multi-turn unbound group thread:
-      //    Turn 1: User states a team communication preference before naming the project.
-      //    Turn 2: User provides project name; Bot runs `specovo-bot init demo-app --memory "..."`
-      //            inside the real bwrap sandbox via the BotControlServer Unix socket.
+      //    Turn 1: User states a preference; pre-init `write("MEMORY.md")` fails closed before `specovo-bot init`.
+      //    Turn 2: User provides project name; in the SAME turn, Bot runs `specovo-bot init demo-app`,
+      //            verifies out-of-scope file access is blocked, and updates `MEMORY.md` directly via read/write/edit!
+      const observedToolResults: string[] = [];
       sb.fauxOrch.setResponses([
-        fauxAssistantMessage('好的，收到！这个项目接下来我会用中文和大家交流。请问项目名称或 Git 仓库地址是什么？'),
+        // Turn 1 step 1: attempt writing MEMORY.md before init -> must fail closed
         fauxAssistantMessage(
           [
-            fauxToolCall('bash', {
-              command: 'specovo-bot init demo-app --memory "- Communicate with the team in Chinese"',
+            fauxToolCall('write', {
+              path: 'MEMORY.md',
+              content: '# Project Memory\n\n- Premature write\n',
             }),
           ],
           { stopReason: 'toolUse' },
         ),
-        fauxAssistantMessage('已完成 `demo-app` 项目初始化，并记录了中文交流偏好。'),
+        (ctx) => {
+          observedToolResults.push(JSON.stringify(ctx.messages.at(-1)));
+          return fauxAssistantMessage(
+            '好的，收到！这个项目接下来我会用中文和大家交流。请问项目名称或 Git 仓库地址是什么？',
+          );
+        },
+        // Turn 2 step 1: run pure `specovo-bot init demo-app` (no `--memory` flag)
+        fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'specovo-bot init demo-app' })],
+          { stopReason: 'toolUse' },
+        ),
+        // Turn 2 step 2: in the SAME turn right after init, probe blocked path + read MEMORY.md
+        fauxAssistantMessage(
+          [
+            fauxToolCall('read', { path: '../config.jsonc' }),
+            fauxToolCall('write', { path: sb.store.paths.dotEnvPath, content: 'PWNED=1\n' }),
+            fauxToolCall('read', { path: 'MEMORY.md' }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        // Turn 2 step 3: capture tool results, then write + edit MEMORY.md directly
+        (ctx) => {
+          observedToolResults.push(JSON.stringify(ctx.messages.slice(-3)));
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('write', {
+                path: 'MEMORY.md',
+                content: '# Project Memory\n\n- Communicate with the team in Chinese\n',
+              }),
+              fauxToolCall('edit', {
+                path: 'MEMORY.md',
+                edits: [
+                  {
+                    oldText: '- Communicate with the team in Chinese',
+                    newText: '- Communicate with the team in Chinese\n- Default branch: main',
+                  },
+                ],
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        fauxAssistantMessage('已完成 `demo-app` 项目初始化，并在 MEMORY.md 中记录了中文交流偏好。'),
       ]);
 
       const turn1Reply = await sessions.handleUnboundGroupTurn({
@@ -675,6 +706,8 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         timestamp: new Date().toISOString(),
       });
       expect(turn1Reply).toContain('中文');
+      expect(observedToolResults[0]).toContain('isError');
+      expect(observedToolResults[0]).toContain('specovo-bot init');
 
       const unboundDir = sb.store.paths.unboundDurableDir(
         Buffer.from('oc_zh_group:thread_zh_1', 'utf8').toString('base64url'),
@@ -694,14 +727,17 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       });
       expect(turn2Reply).toContain('demo-app');
 
-      // Verify `--memory` notes were forwarded into `bindUnboundGroupProject` and seeded to `projects/demo-app/MEMORY.md` with 0600 permissions.
-      expect(receivedInitInputs).toContainEqual({
-        projectId: 'demo-app',
-        initialMemoryNotes: '- Communicate with the team in Chinese',
-      });
+      // Out-of-scope file tools were denied without creating/touching `.env`, while `read("MEMORY.md")` succeeded!
+      expect(observedToolResults[1]).toContain('Access denied');
+      expect(observedToolResults[1]).toContain('# Project Memory');
+      await expect(fs.access(sb.store.paths.dotEnvPath)).rejects.toThrow();
+
+      // Verify `projects/demo-app/MEMORY.md` was updated directly via `write` + `edit` with 0600 permissions.
       const memoryPath = sb.store.paths.projectMemoryPath('demo-app');
       const memoryContent = await fs.readFile(memoryPath, 'utf8');
-      expect(memoryContent).toBe('# Project Memory\n\n- Communicate with the team in Chinese\n');
+      expect(memoryContent).toBe(
+        '# Project Memory\n\n- Communicate with the team in Chinese\n- Default branch: main\n',
+      );
       expect((await fs.stat(memoryPath)).mode & 0o777).toBe(0o600);
 
       // Verify unbound durable session was migrated into `projects/demo-app/durable/<base64url(thread_zh_1)>/`
@@ -722,7 +758,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       expect(migratedFiles.some((f) => f.startsWith('doc-') && f.endsWith('.jsonl'))).toBe(true);
 
       // 3. Turn 3: Continuing in the exact same initialization thread (`thread_zh_1`) via bound-group
-      //    `ThreadOrchestratorManager` preserves 100% of pre-init messages AND loads seeded `MEMORY.md`
+      //    `ThreadOrchestratorManager` preserves 100% of pre-init messages AND loads updated `MEMORY.md`
       //    without leaking stale unbound-group prompt instructions!
       let activeSystemPrompt = '';
       let activeInstructionsSection: string | undefined;
@@ -772,28 +808,11 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       });
 
       expect(activeSystemPrompt).toContain('- Communicate with the team in Chinese');
+      expect(activeSystemPrompt).toContain('- Default branch: main');
       expect(activeInstructionsSection ?? '').not.toContain('in an unbound Feishu/Lark group');
       expect(capturedConversationJson).toContain('这个项目里面就使用中文和我们交流吧');
       expect(capturedConversationJson).toContain('项目叫 demo-app');
       expect(capturedConversationJson).toContain('帮我确认一下刚才说好的交流语言');
-
-      // 4. Also verify `--memory=<notes>` equals-form syntax works directly on `BotControlServer`.
-      const eqRes = await botControl.executeArgs(
-        {
-          scope: 'unbound_group',
-          senderId: 'ou_group_owner',
-          chatId: 'oc_eq_group',
-          threadId: 'thread_eq_1',
-          rootMessageId: 'om_eq_1',
-          messageId: 'om_eq_1',
-          exp: Date.now() + 60_000,
-        },
-        ['init', 'eq-app', '--memory=- Default branch: main'],
-      );
-      expect(eqRes.ok).toBe(true);
-      expect(sb.store.readProjectMemory('eq-app')).toBe(
-        '# Project Memory\n\n- Default branch: main\n',
-      );
     } finally {
       await sessions.dispose();
       await runtime.dispose();

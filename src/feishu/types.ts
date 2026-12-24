@@ -115,7 +115,6 @@ export interface FeishuProjectStoreAdapter {
   findProjectByChatId?(chatId: string): FeishuProjectBinding | undefined | Promise<FeishuProjectBinding | undefined>;
   listProjects(): FeishuProjectBinding[] | Promise<FeishuProjectBinding[]>;
   writeProjectConfig?(project: FeishuProjectBinding): FeishuProjectBinding | Promise<FeishuProjectBinding>;
-  ensureProjectMemoryFile?(project: string, initialNotes?: string): string;
   updateProjectRoles(
     projectId: string,
     roles: { readonly maintainers: readonly string[]; readonly members: readonly string[] },
