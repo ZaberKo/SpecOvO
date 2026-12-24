@@ -22,6 +22,7 @@ import {
   FeishuBotSessionManager,
   createSpecovoWorkflowRuntime,
   deriveTaskSlugFromPrompt,
+  executeScopedControlBash,
 } from '../../src/workflow/index.js';
 import { createWorkflowTestSandbox } from './helpers.js';
 
@@ -266,11 +267,12 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       expect(dmStatus.stdout).not.toContain(sb.specovoHome);
       const dmParsed = JSON.parse(dmStatus.stdout) as {
         globalDefaults: { idleTimeoutMinutes: number; herdrIdleTimeoutMinutes: number };
-        projects: Array<{ project: string }>;
+        projects: Array<{ project: string; chatId?: string }>;
       };
       expect(dmParsed.globalDefaults.idleTimeoutMinutes).toBe(30);
       expect(dmParsed.globalDefaults.herdrIdleTimeoutMinutes).toBe(15);
       expect(dmParsed.projects.map((p) => p.project)).toEqual(['ctrl-proj']);
+      expect(dmParsed.projects[0]?.chatId).toBe('oc_export_group');
 
       // Non-admin DM `status` fails closed
       const rogueDmStatus = await botControl.executeArgs(
@@ -891,6 +893,9 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
 
       expect(activeSystemPrompt).toContain('- Communicate with the team in Chinese');
       expect(activeSystemPrompt).toContain('- Default branch: main');
+      expect(activeSystemPrompt).toContain(
+        '`lark-cli im +chat-messages-list --chat-id oc_zh_group --as bot --concise --no-reactions`',
+      );
       expect(activeInstructionsSection ?? '').not.toContain('in an unbound Feishu/Lark group');
       expect(capturedConversationJson).toContain('这个项目里面就使用中文和我们交流吧');
       expect(capturedConversationJson).toContain('项目叫 demo-app');
@@ -901,4 +906,52 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       await botControl.close();
     }
   }, 30_000);
+
+  it('sets HOME and XDG paths in executeScopedControlBash to global lark-home when present while keeping SPECOVO_HOME secrets masked', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-scoped-ctrl-'));
+    try {
+      const specovoHome = path.join(tmpRoot, 'specovo-home');
+      const larkHomeDir = path.join(specovoHome, 'lark-home');
+      await fs.mkdir(path.join(larkHomeDir, '.lark-cli'), { recursive: true });
+      await fs.writeFile(
+        path.join(larkHomeDir, '.lark-cli', 'config.json'),
+        JSON.stringify({ apps: [{ appId: 'cli_test_bot' }] }),
+        'utf8',
+      );
+      const dotEnvPath = path.join(specovoHome, '.env');
+      await fs.writeFile(dotEnvPath, 'FEISHU_APP_SECRET=top-secret\n', 'utf8');
+
+      const withLarkHome = await executeScopedControlBash({
+        command: `printf "HOME=%s\\nXDG_DATA_HOME=%s\\nCFG=%s\\nENV_EXISTS=%s\\n" "$HOME" "$XDG_DATA_HOME" "$(cat "$HOME/.lark-cli/config.json")" "$(test -e '${dotEnvPath}' && echo yes || echo no)"`,
+        specovoHome,
+        turnEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      });
+      // Skip strict bwrap assertions only when host seccomp blocks bwrap user namespaces.
+      if (withLarkHome.exitCode === 0) {
+        expect(withLarkHome.stdout).toContain(`HOME=${larkHomeDir}`);
+        expect(withLarkHome.stdout).toContain(
+          `XDG_DATA_HOME=${path.join(larkHomeDir, '.local', 'share')}`,
+        );
+        expect(withLarkHome.stdout).toContain('cli_test_bot');
+        expect(withLarkHome.stdout).toContain('ENV_EXISTS=no');
+      } else {
+        expect(withLarkHome.stderr).toMatch(/namespace|uid map/i);
+      }
+
+      const specovoHomeWithoutLark = path.join(tmpRoot, 'specovo-home-no-lark');
+      await fs.mkdir(specovoHomeWithoutLark, { recursive: true });
+      const withoutLarkHome = await executeScopedControlBash({
+        command: 'printf "HOME=%s\\n" "$HOME"',
+        specovoHome: specovoHomeWithoutLark,
+        turnEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      });
+      if (withoutLarkHome.exitCode === 0) {
+        expect(withoutLarkHome.stdout.trim()).toBe('HOME=/tmp');
+      } else {
+        expect(withoutLarkHome.stderr).toMatch(/namespace|uid map/i);
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

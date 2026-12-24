@@ -107,6 +107,7 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     const projectConfig: ProjectAgentConfig = {
       name: 'proj-alpha',
       repoPath: targetRepoDir,
+      chatId: 'oc_alpha_group_99',
       initialized: true,
       maintainers: ['ou_maint_1'],
       members: ['ou_member_1', 'ou_member_2'],
@@ -139,6 +140,7 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
     const setup = createTestSetup();
     let observedOrchTools: string[] = [];
     let observedOrchSystemPrompt = '';
+    let observedSubagentSystemPrompt = '';
 
     setup.faux.setResponses([
       (ctx) => {
@@ -157,10 +159,13 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
           { stopReason: 'toolUse' },
         );
       },
-      fauxAssistantMessage(
-        [fauxToolCall('bash', { command: 'lark-cli im +messages-list --chat-id oc_test' })],
-        { stopReason: 'toolUse' },
-      ),
+      (ctx) => {
+        observedSubagentSystemPrompt = extractPromptAndTools(ctx).promptText;
+        return fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'lark-cli im +messages-list --chat-id oc_test' })],
+          { stopReason: 'toolUse' },
+        );
+      },
       (ctx) => {
         expect(JSON.stringify(ctx.messages.at(-1))).toContain('postal codes');
         return fauxAssistantMessage(
@@ -214,6 +219,10 @@ describe('Task 4.1: Persistent Per-Thread Orchestrator (Single Worktree, True-Id
       'write',
     ]);
     expect(observedOrchSystemPrompt).toContain('<available_skills>');
+    expect(observedOrchSystemPrompt).toContain(
+      '`lark-cli im +chat-messages-list --chat-id oc_alpha_group_99 --as bot --concise --no-reactions`',
+    );
+    expect(observedSubagentSystemPrompt).toContain('Feishu group chat_id: `oc_alpha_group_99`');
     expect(observedOrchSystemPrompt).toContain('<name>spec-grill</name>');
     expect(observedOrchSystemPrompt).toContain('<name>spec-sync</name>');
     expect(observedOrchSystemPrompt).not.toContain('<name>herdr</name>');

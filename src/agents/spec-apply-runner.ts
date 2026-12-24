@@ -689,6 +689,7 @@ export async function startSpecApplySubagent(
 
     const genericHandle: GenericSubagentHandle = await startGenericSubagent({
       projectId: options.projectConfig.name,
+      ...(options.projectConfig.chatId ? { chatId: options.projectConfig.chatId } : {}),
       repoPath: options.projectConfig.repoPath,
       changeSlug: options.taskState.slug,
       threadId: options.taskState.threadId,

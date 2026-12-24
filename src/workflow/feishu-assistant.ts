@@ -53,6 +53,7 @@ import {
   assertPathWithinBoundary,
   atomicWriteFileSync,
   resolveEffectiveConfigFromLayers,
+  resolvePackagedLarkCliBinary,
   type ResolvedWorkflowRoleConfig,
   type SpecovoStore,
 } from '../storage/index.js';
@@ -199,7 +200,7 @@ function resolveOrchestratorModel(
  *   and host `~/.pi` (`~/.pi/agent/auth.json`) are masked by read-only `tmpfs`
  * - Fails closed if `bwrap` cannot run (never falls back to unsandboxed host `/bin/bash`).
  */
-async function executeScopedControlBash(params: {
+export async function executeScopedControlBash(params: {
   readonly command: string;
   readonly specovoHome: string;
   readonly turnEnv: Readonly<Record<string, string>>;
@@ -213,6 +214,14 @@ async function executeScopedControlBash(params: {
   const resolvedSock = params.turnEnv.SPECOVO_BOT_SOCK
     ? path.resolve(params.turnEnv.SPECOVO_BOT_SOCK)
     : undefined;
+
+  let hasGlobalLarkHome = false;
+  try {
+    await fs.access(globalLarkHomeDir);
+    hasGlobalLarkHome = true;
+  } catch {
+    // Absent on host; fall back to /tmp as HOME.
+  }
 
   const bwrapArgs: string[] = [
     '--die-with-parent',
@@ -279,11 +288,26 @@ async function executeScopedControlBash(params: {
   bwrapArgs.push('--chdir', '/tmp', '--', '/bin/bash', '-c', params.command);
 
   const safeEnv: Record<string, string> = {
-    HOME: '/tmp',
+    HOME: hasGlobalLarkHome ? globalLarkHomeDir : '/tmp',
+    ...(hasGlobalLarkHome
+      ? {
+          XDG_DATA_HOME: path.join(globalLarkHomeDir, '.local', 'share'),
+          XDG_CONFIG_HOME: path.join(globalLarkHomeDir, '.config'),
+        }
+      : {}),
     LANG: process.env.LANG ?? 'C.UTF-8',
     GIT_TERMINAL_PROMPT: '0',
     ...params.turnEnv,
   };
+  const packagedLarkCli = resolvePackagedLarkCliBinary();
+  if (packagedLarkCli) {
+    const larkCliBinDir = path.dirname(packagedLarkCli);
+    const pathEntries = (safeEnv.PATH ?? process.env.PATH ?? '')
+      .split(path.delimiter)
+      .map((segment) => segment.trim())
+      .filter((segment) => segment.length > 0 && segment !== larkCliBinDir);
+    safeEnv.PATH = [larkCliBinDir, ...pathEntries].join(path.delimiter);
+  }
   try {
     const { stdout, stderr } = await execFileAsync('/usr/bin/bwrap', bwrapArgs, {
       cwd: '/tmp',

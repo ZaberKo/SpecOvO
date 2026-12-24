@@ -199,6 +199,7 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
 
     const result = await runGenericSubagent({
       projectId: 'proj-alpha',
+      chatId: 'oc_subagent_group_1',
       repoPath: repoDir,
       worktreePath: worktreeDir,
       artifactsDirPath: artifactsDir,
@@ -243,6 +244,7 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
     expect(observedSystemPrompt).not.toContain('<name>spec-sync</name>');
     expect(observedSystemPrompt).not.toContain('<name>feishu-control</name>');
     expect(observedSystemPrompt).toContain('NEVER post Feishu chat or thread messages via `lark-cli im`');
+    expect(observedSystemPrompt).toContain('Feishu group chat_id: `oc_subagent_group_1`');
 
     // Verify `write` and `edit` tools ACTUALLY mutated files inside the worktree!
     expect(await fs.readFile(notePath, 'utf8')).toBe('# Subagent Draft\ninitial line\n');
@@ -460,6 +462,7 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
     const orchPrompt = buildOrchestratorSystemPrompt({
       projectId: 'proj-alpha',
       threadId: 'th-1',
+      chatId: 'oc_group_alpha_123',
       currentRepoBranch: 'main',
       activeChangeSlug: 'fix-csv',
       worktreePath: worktreeDir,
@@ -481,6 +484,10 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
     });
     expect(orchPrompt).toContain('Language Policy: Default to English for Spec files');
     expect(orchPrompt).toContain('Zero Magic JSON Fences');
+    expect(orchPrompt).toContain('group chat_id: `oc_group_alpha_123`');
+    expect(orchPrompt).toContain(
+      '`lark-cli im +chat-messages-list --chat-id oc_group_alpha_123 --as bot --concise --no-reactions`',
+    );
     expect(orchPrompt).toContain('specovo-bot card approval --phase <plan|acceptance> --file <json-path>');
     expect(orchPrompt).toContain(`Single workflow Git worktree (code + \`./spec/\` together): \`${worktreeDir}\``);
     expect(orchPrompt).toContain(
@@ -490,6 +497,7 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
 
     const subPrompt = buildGenericSubagentSystemPrompt({
       projectId: 'proj-alpha',
+      chatId: 'oc_group_alpha_123',
       mode: 'async',
       readOnly: false,
       worktreePath: worktreeDir,
@@ -509,6 +517,7 @@ describe('Task 4.1: Unshackled Generic Subagent (read/write/edit/bash/ask_bot/re
       },
     });
     expect(subPrompt).toContain('You have `read`, `write`, `edit`, project-scoped `bwrap` `bash`');
+    expect(subPrompt).toContain('Feishu group chat_id: `oc_group_alpha_123`');
     expect(subPrompt).toContain('coding-harnesses');
     expect(subPrompt).toContain('"--permission-mode"');
     expect(subPrompt).toContain('"acceptEdits"');

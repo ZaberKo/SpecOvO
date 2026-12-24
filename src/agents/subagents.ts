@@ -136,6 +136,7 @@ export interface PendingSubagentQuestion {
 
 export interface GenericSubagentOptions {
   readonly projectId: string;
+  readonly chatId?: string;
   readonly task: string;
   readonly mode?: 'sync' | 'async';
   /** Prompt-level reconnaissance hint; does NOT cripple `write`/`edit` tools inside the project sandbox. */
@@ -532,6 +533,7 @@ export async function startGenericSubagent(
           maxTurns: options.maxTurns ?? (mode === 'async' ? 32 : 16),
           instructions: buildGenericSubagentSystemPrompt({
             projectId: options.projectId,
+            ...(options.chatId ? { chatId: options.chatId } : {}),
             mode,
             readOnly: effectiveReadOnly,
             changeSlug: options.changeSlug,

@@ -2067,6 +2067,7 @@ export class ThreadOrchestratorManager {
             try {
               const result = await runGenericSubagent({
                 projectId: activeProj.name,
+                ...(activeProj.chatId ? { chatId: activeProj.chatId } : {}),
                 repoPath: activeProj.repoPath,
                 threadId,
                 task: args.task,
@@ -2129,6 +2130,7 @@ export class ThreadOrchestratorManager {
 
           const handle: GenericSubagentHandle = await startGenericSubagent({
             projectId: activeProj.name,
+            ...(activeProj.chatId ? { chatId: activeProj.chatId } : {}),
             repoPath: activeProj.repoPath,
             threadId,
             task: args.task,
@@ -2818,6 +2820,7 @@ export class ThreadOrchestratorManager {
       session.currentSystemPrompt = buildOrchestratorSystemPrompt({
         projectId: projectConfig.name,
         threadId,
+        ...(projectConfig.chatId ? { chatId: projectConfig.chatId } : {}),
         ...(currentRepoBranch ? { currentRepoBranch } : {}),
         repoPath: projectConfig.repoPath,
         projectMemoryPath,

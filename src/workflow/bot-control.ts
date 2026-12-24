@@ -291,6 +291,7 @@ async function summarizeProjectForCaller(
 
   return {
     project: project.name,
+    ...(project.chatId ? { chatId: project.chatId } : {}),
     yourRole: role,
     initialized: project.initialized,
     ...(currentBranch ? { currentBranch } : {}),
