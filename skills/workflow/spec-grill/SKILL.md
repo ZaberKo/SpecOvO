@@ -36,10 +36,10 @@ Treat the user's live train of thought as higher priority than any preset questi
 2. **Layer 2 — Key Product Branches & Conflict Resolution (Grounded Convergence)**: Surface any contradiction with `spec/CONSTITUTION.md` or `spec/specs/` immediately. Include a grounded `>` blockquote recommendation when codebase facts or clear trade-offs support one.
 3. **Layer 3 — Technical Architecture & Key Implementation Choices (Opt-In Gate)**: If the user has not already been discussing technical details, ask once whether they want to discuss key technical/architectural choices or leave implementation details to `Coder`.
 
-### 3. Low-Pressure, Zero-Emoji, TextFold-Ready Turn Ergonomics
+### 3. Low-Pressure, Zero-Emoji, Natural Conversational Turn Ergonomics
 
 - **Zero-question fast handoff**: If `spec/grill.md` was not started yet, `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` are initialized, zero conflicts exist, and zero unstated product/UX/boundary/dependency assumptions are needed, skip filler questions and proceed straight to [../spec-plan/SKILL.md](../spec-plan/SKILL.md).
-- **Clean typography (`3 to 6 short lines` typical)**: Open replies, paragraphs, and bullets with standalone point sentences. Never use emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` chatter, or magic JSON fences.
+- **Natural conversational brevity (`3 to 6 short lines` typical)**: Write directly and naturally without rigid templates, emoji question/arrow prefixes, hardcoded English `Recommended:` labels in non-English chats, `"saved to grill.md"` chatter, or magic JSON fences.
 
 ### 4. Persist Every Answer Immediately to `spec/grill.md`
 

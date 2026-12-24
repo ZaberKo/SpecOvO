@@ -2,7 +2,7 @@
 
 ## Purpose & Scope
 
-Owns the single global Feishu `WSClient` long connection (`~/.specovo/feishu.jsonc` + `~/.specovo/.env`), 1:1 Feishu-Group-to-Target-Repository routing (`chatId`), initial `/claim <token>` Global Admin DM pairing, `Global Admin`-only Bot DM conversation (`~/.specovo/durable/dm/`), live Group-`Maintainer`-authorized zero-path new-project initialization in unbound groups (`~/.specovo/durable/unbound/`, cleaned up on `init`), open trusted-developer sub-thread entry in bound groups, unified `specovo-bot` 4-command control plane (`status`, `card`, `init`, `start`), Linear-grade CardKit JSON 2.0 streaming reply cards with authentic `fold.ts` Markdown AST zoom (`[ Gist | Points | Brief | Full ]`), CardKit 2.0 wire-format validation, and Linear-grade single in-place thread progress cards.
+Owns the single global Feishu `WSClient` long connection (`~/.specovo/feishu.jsonc` + `~/.specovo/.env`), 1:1 Feishu-Group-to-Target-Repository routing (`chatId`), initial `/claim <token>` Global Admin DM pairing, `Global Admin`-only Bot DM conversation (`~/.specovo/durable/dm/`), live Group-`Maintainer`-authorized zero-path new-project initialization in unbound groups (`~/.specovo/durable/unbound/`, migrated on `init`), open trusted-developer sub-thread entry in bound groups, unified `specovo-bot` 4-command control plane (`status`, `card`, `init`, `start`), headerless Linear-grade CardKit JSON 2.0 **`pi`-style multi-block streaming reply cards** (chronological `Thinking` + `Tool` + conversational `Answer` blocks, zero TextFold zoom bar on chat replies), CardKit 2.0 wire-format validation, and headerless Linear-grade single in-place thread progress cards.
 
 ## Concepts & State
 
@@ -36,18 +36,17 @@ All operations in bound project groups MUST enter via bot-mention sub-threads (`
   - **WHEN** a developer mentions `@SpecOvO 打开项目配置` in a bound group
   - **THEN** `Orchestrator` runs `specovo-bot card config` and the Linear-grade Project Config Card is posted as a reply inside that `@SpecOvO` sub-thread rather than polluting the main group timeline.
 
-### Streaming Reply Cards with Authentic TextFold Multi-Level AST Zoom
+### `pi`-Style Multi-Block Streaming Reply Cards (Full Thinking, Full Typed Tool Calls/Outputs & Clean Conversational Answer)
 Replaces: ### Streaming Reply Cards with Auto-Collapsing Status & Conclusion-First Folding
 
-Interactive `Orchestrator` turns MUST render as Linear-grade Feishu CardKit JSON 2.0 (`"schema": "2.0"`) streaming cards (`streaming_mode: true`) with a compact subtle thinking/tool step header that auto-collapses when streaming finishes, paired with **authentic TextFold Markdown AST folding** (ported from `textfold` `fold.ts` — zero paragraph-1 brute-force truncation into `"More details"` boxes and zero secondary LLM call):
-- System instructions guide `Orchestrator` to write foldable Markdown (1-sentence answer lead, standalone 1st point sentence on every paragraph and list item, short `#` headings on multi-section replies).
-- Upon turn completion:
-  - **Short or non-foldable replies** (`!worthFolding`: `< 80` weighted reading words or folding hides `< 25%` of reading effort) render at `Full` as clean unadorned Markdown with **zero fold buttons or extra panels**.
-  - **Long foldable replies** (`worthFolding === true`) render with a clean Linear-style bottom zoom bar (`[ Gist ] [ Points ] [ Brief ] [ Full ]`, defaulting to `Brief` or `Full` without cutting mid-sentence or losing headings/tables/short code blocks) whose `card.action.trigger` callback switches the displayed zoom level in-place deterministically via `fold(fullMarkdown, level)`.
+Interactive `Orchestrator` turns across Bot DM, unbound groups, and bound project groups MUST render as headerless pure-white CardKit JSON 2.0 (`"schema": "2.0"`) streaming cards (`streaming_mode: true`) visualizing the agent's full multi-round execution timeline as ordered `pi`-style typed blocks (zero abbreviated `"Completed N steps"` command truncation, zero `<path>` regex smudging, and zero TextFold zoom bar on conversational chat replies):
+1. **`Thinking` Block (`ThinkingContent`)**: Streams the model's **complete verbatim chain-of-thought (`thinking_delta`)** live inside an expanded subtle grey `collapsible_panel` (`ud_icon` thought indicator), automatically collapsing to `Thought · <duration>` once that thinking segment finishes while retaining 100% of the verbatim reasoning text when clicked open.
+2. **`Tool` Block (`ToolCall` + `ToolResult` via `pi-durable` `beforeTool` / `afterTool` hooks)**: Renders each tool invocation in chronological order as its own typed `collapsible_panel` with a tool-specific icon, clean workspace-relative header + status/duration (`bash`: `$ <command>`, `read`: `read <relPath>`, `edit`/`write`: `edit <relPath>`, `spawn_subagent`/`reply_subagent`/`steer_subagent`: `subagent · <label>`), and full structured body (full command + `stdout`/`stderr`, read excerpt, `- / +` edit diff or written content, or subagent brief + result), normalizing host directory prefixes (`$REPO/`, `$PROJECT/`, `$SKILLS/`) cleanly without `<path>` placeholders. Successful tool blocks auto-collapse upon completion while failed (`isError: true`) tool blocks remain expanded so errors are immediately visible.
+3. **`Answer` Block (`TextContent`)**: Streams live `text_delta` updates across **every** generation round (including post-tool rounds) directly onto the pure white main card canvas as natural, concise conversational Markdown (`stripRawDiffWalls`), with zero bottom zoom bar (coalescing older process blocks only if needed so total CardKit 2.0 tagged nodes always stay `<= 200`).
 
-- **Scenario: Short reply stays clean at `Full`; long structured reply zooms across `Gist / Points / Brief / Full` in-place**
-  - **WHEN** `Orchestrator` sends a 30-word confirmation reply vs. a 260-word multi-section architectural explanation, and a user clicks `[ Points ]` then `[ Full ]` on the long card
-  - **THEN** the 30-word card renders plain Markdown with zero fold chrome, while the 260-word card exposes the zoom bar and switches in-place between every paragraph/item's first sentence (`Points`) and full text (`Full`) without calling an LLM or wrapping paragraphs 2..N in a `"More details"` box.
+- **Scenario: Multi-round turn streams full thinking, full typed tool call + output, and live post-tool conversational answer without `<path>` noise or zoom buttons**
+  - **WHEN** `Orchestrator` thinks, runs `bash` (`git checkout -b dev`) and `edit` (`MEMORY.md`), thinks again, and streams its conversational reply
+  - **THEN** the headerless CardKit 2.0 card streams the verbatim `Thinking` block (collapsing to `Thought · <duration>`), renders typed `bash` (full command + stdout + exit/duration) and `edit MEMORY.md` (with diff) collapsible blocks without `<path>` artifacts, and streams the post-tool conversational answer live on the white canvas with zero TextFold zoom buttons.
 
 ### Single In-Place Live Progress Card, Silent Heartbeat & Action Controls
 

@@ -33,7 +33,7 @@ Ensure a workflow worktree is active (`specovo-bot start <workflow-slug> [--base
 
 ### 2. Top-Down Low-Pressure Interview (`spec/grill.md`)
 
-Follow the low-pressure, zero-emoji, TextFold-ready style (`3 to 6 short lines` typical, silent persistence to `spec/grill.md`, never repeating the user's last answer or announcing file saves):
+Follow a natural, low-pressure, zero-emoji conversational style (`3 to 6 short lines` typical, silent persistence to `spec/grill.md`, never repeating the user's last answer or announcing file saves):
 
 1. **Layer 1 — Positioning & Capability Scope**: Share a compact 3 to 5 line census snapshot (detected stack, proposed `<domain>/<capability>.md` map, spotted legacy zones), then ask **one** top-level question to align on mission/positioning and active `spec/specs/` vs. `Out of Scope`.
 2. **Layer 2 — Product Contradictions & Boundaries**: Resolve high-impact contradictions (`1.` / `2.` one-liners + a `>` blockquote recommendation in the user's language when disk evidence supports one).
