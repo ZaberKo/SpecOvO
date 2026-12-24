@@ -323,6 +323,23 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         sb.feishu.threadReplies.some((r) => r.replyToMessageId === pinned.messageId && r.cardId),
       ).toBe(true);
 
+      // 2b. Bound group `specovo-bot card dashboard` ensures/refreshes the single pinned Project Board
+      //     in main chat and NEVER posts duplicate Dashboard Cards inside sub-threads!
+      const threadReplyCountBeforeDash = sb.feishu.threadReplies.length;
+      const dashRes = await botControl.executeArgs(boundClaims, ['card', 'dashboard']);
+      expect(dashRes.ok).toBe(true);
+      const dashParsed = JSON.parse(dashRes.stdout) as {
+        ok: boolean;
+        card: string;
+        project: string;
+        pinnedInMainChat: boolean;
+      };
+      expect(dashParsed.ok).toBe(true);
+      expect(dashParsed.card).toBe('project_dashboard');
+      expect(dashParsed.project).toBe('ctrl-proj');
+      expect(dashParsed.pinnedInMainChat).toBe(true);
+      expect(sb.feishu.threadReplies.length).toBe(threadReplyCountBeforeDash);
+
       // 3. `specovo-bot start add-oauth --base develop` provisions flattened worktree + portable WorkflowState
       const startRes = await botControl.executeArgs(boundClaims, [
         'start',

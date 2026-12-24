@@ -39,9 +39,13 @@ import {
   ApprovalCardsController,
   STREAMING_CARD_ACTIONS,
   ThreadProgressCardController,
+  assertValidCardV2Schema,
   defaultStreamingReplyFoldRegistry,
+  escapeCardMarkdownText,
+  formatMarkdownTextTag,
   handleStreamingReplyFoldAction,
   parseTasksMarkdownChecklist,
+  sanitizeCardUrl,
   type ApprovalVerifiedWakeEvent,
   type FlaggedDecisionItem,
   type MaintainerRecipient,
@@ -55,11 +59,13 @@ import {
   approvalPhaseToGateKind,
   publishSinglePageReviewDoc,
   reviewSubmissionToSinglePageDocInput,
+  validateReviewSubmission,
   type ApprovalPhase,
   type ReviewSubmission,
 } from '../feishu/docs/index.js';
 import {
   resolveFeishuWebOrigin,
+  type CardKitV2Card,
   type FeishuCardActionResponse,
   type FeishuCardActionTriggerEvent,
   type FeishuSdkClient,
@@ -68,6 +74,7 @@ import {
 } from '../feishu/types.js';
 import {
   assertSafeIdentifier,
+  atomicWriteFile,
   type GateApprovalRecord,
   type ProjectConfig,
   type SpecovoStore,
@@ -105,6 +112,123 @@ interface ApprovalSessionRecord {
 }
 
 const TERMINAL_STAGES = new Set<WorkflowStage>(['merged', 'abandoned', 'reverted']);
+const CARDKIT_REHYDRATE_SEQUENCE_EPOCH_MS = 1_700_000_000_000;
+
+interface HydratableApprovalController {
+  threadCardRecord?: {
+    cardId: string;
+    messageId?: string;
+    replyToMessageId: string;
+    phase: ApprovalPhase;
+    revisionRound: number;
+    sequence: number;
+  } | null;
+  threadCheckedSet?: Set<string>;
+}
+
+interface HydratableProgressController {
+  messageId?: string | null;
+}
+
+function buildMergedDeliveryCard(params: {
+  readonly slug: string;
+  readonly title?: string;
+  readonly targetBranch?: string;
+  readonly codeCommitSha?: string;
+  readonly requesterLabel?: string;
+  readonly specDocUrl?: string;
+  readonly reviewDocUrl?: string;
+}): CardKitV2Card {
+  const safeSlug = escapeCardMarkdownText(params.slug);
+  const cleanTitle = params.title?.trim();
+  const titleMarkdown =
+    cleanTitle && cleanTitle !== params.slug
+      ? `**${escapeCardMarkdownText(cleanTitle)}** \`${safeSlug}\``
+      : `**${safeSlug}** \`${safeSlug}\``;
+
+  const metaParts: string[] = [];
+  if (params.targetBranch?.trim()) {
+    metaParts.push(`\`${escapeCardMarkdownText(params.targetBranch.trim())}\``);
+  }
+  if (params.codeCommitSha?.trim()) {
+    metaParts.push(`\`${escapeCardMarkdownText(params.codeCommitSha.trim().slice(0, 7))}\``);
+  }
+  if (params.requesterLabel?.trim()) {
+    metaParts.push(escapeCardMarkdownText(params.requesterLabel.trim()));
+  }
+  const safeSpecUrl = sanitizeCardUrl(params.specDocUrl);
+  if (safeSpecUrl) {
+    metaParts.push(`[Synced Spec](${safeSpecUrl})`);
+  }
+  const safeReviewUrl = sanitizeCardUrl(params.reviewDocUrl);
+  if (safeReviewUrl) {
+    metaParts.push(`[Review Doc](${safeReviewUrl})`);
+  }
+
+  const card: CardKitV2Card = {
+    schema: '2.0',
+    config: {
+      width_mode: 'fill',
+      update_multi: true,
+      summary: {
+        content: `Merged: ${cleanTitle || params.slug}`,
+      },
+    },
+    body: {
+      vertical_spacing: 'small',
+      elements: [
+        {
+          tag: 'column_set',
+          element_id: 'mrg_row_top',
+          flex_mode: 'none',
+          horizontal_spacing: 'small',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              vertical_align: 'center',
+              elements: [
+                {
+                  tag: 'markdown',
+                  element_id: 'mrg_title',
+                  content: titleMarkdown,
+                },
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'auto',
+              vertical_align: 'center',
+              horizontal_align: 'right',
+              elements: [
+                {
+                  tag: 'markdown',
+                  element_id: 'mrg_badge',
+                  text_align: 'right',
+                  content: formatMarkdownTextTag('Merged', 'green'),
+                },
+              ],
+            },
+          ],
+        },
+        ...(metaParts.length > 0
+          ? [
+              {
+                tag: 'markdown' as const,
+                element_id: 'mrg_meta',
+                text_size: 'notation' as const,
+                content: metaParts.join(' · '),
+              },
+            ]
+          : []),
+      ],
+    },
+  };
+
+  assertValidCardV2Schema(card);
+  return card;
+}
 
 function gateRecordKey(gate: GateKind): 'gate1' | 'gate2' {
   return gate === 'gate_1' ? 'gate1' : 'gate2';
@@ -441,13 +565,15 @@ export class GateWorkflowEngine {
       (task.stage === stage && task.revisionRound > 0 ? task.revisionRound : 0);
     const round = prevRound + 1;
 
-    // 1. Auto-supersede any prior unapproved Approval Card in this workflow thread!
+    // 1. Auto-supersede any prior unapproved Approval Card in this workflow thread (including across daemon restarts)!
+    let supersededInMemory = false;
     for (const existing of this.approvalSessions.values()) {
       if (
         existing.projectId === project.name &&
         existing.slug === input.slug &&
         !existing.controller.isLocked()
       ) {
+        supersededInMemory = true;
         try {
           await existing.controller.supersedeApprovalCard(round);
         } catch (err) {
@@ -456,6 +582,23 @@ export class GateWorkflowEngine {
             error: errorMessage(err),
           });
         }
+      }
+    }
+    if (
+      !supersededInMemory &&
+      (task.stage === 'plan_review' || task.stage === 'outcome_review') &&
+      task.approvalCardId?.trim()
+    ) {
+      try {
+        const priorSession = await this.rehydrateApprovalSession(project.name, task);
+        await priorSession.controller.supersedeApprovalCard(round);
+      } catch (err) {
+        this.logger.warn('Failed to supersede pre-restart approval card in-place', {
+          projectId: project.name,
+          slug: input.slug,
+          cardId: task.approvalCardId,
+          error: errorMessage(err),
+        });
       }
     }
 
@@ -476,6 +619,12 @@ export class GateWorkflowEngine {
             ],
           }
         : input.submission;
+
+    // Persist normalized submission JSON so post-restart approval card actions can lazily re-hydrate full TextFold content.
+    await atomicWriteFile(
+      path.join(artifactsDir, `review-${phase}-r${round}.json`),
+      `${JSON.stringify(normalizedSubmission, null, 2)}\n`,
+    );
 
     const reviewInput = reviewSubmissionToSinglePageDocInput({
       phase,
@@ -551,6 +700,17 @@ export class GateWorkflowEngine {
         ).fetchUnresolvedComments(docToken),
       onApproved: (wakeEvent) => this.onApprovalVerified(sessionId, wakeEvent),
       onRevisionRequested: (wakeEvent) => this.onRevisionRequested(sessionId, wakeEvent),
+      onCheckerStateChanged: ({ checkedDecisionIds }) => {
+        try {
+          this.store.updateWorkflowState(project.name, input.slug, (current) => ({
+            ...current,
+            checkedDecisions: [...checkedDecisionIds],
+            updatedAt: this.nowFn().toISOString(),
+          }));
+        } catch {
+          // Best-effort persistence of ticked yellow checkers.
+        }
+      },
       nowIso: () => this.nowFn().toISOString(),
     });
 
@@ -652,9 +812,18 @@ export class GateWorkflowEngine {
     }
 
     if (action.startsWith('progress.')) {
-      const projectId = typeof value.projectId === 'string' ? value.projectId : '';
-      const taskSlug = typeof value.taskSlug === 'string' ? value.taskSlug : '';
-      const controller = this.progressCards.get(this.taskKey(projectId, taskSlug));
+      const projectId = typeof value.projectId === 'string' ? value.projectId.trim() : '';
+      const taskSlug = typeof value.taskSlug === 'string' ? value.taskSlug.trim() : '';
+      let controller =
+        projectId && taskSlug
+          ? this.progressCards.get(this.taskKey(projectId, taskSlug))
+          : undefined;
+      if (!controller && projectId && taskSlug) {
+        const task = this.store.getWorkflowState(projectId, taskSlug);
+        if (task && !TERMINAL_STAGES.has(task.stage)) {
+          controller = this.rehydrateProgressCard(projectId, task);
+        }
+      }
       if (!controller) {
         return { toast: { type: 'warning', content: 'This progress card is no longer active.' } };
       }
@@ -671,12 +840,68 @@ export class GateWorkflowEngine {
     const sessionId = typeof value.approvalSessionId === 'string' ? value.approvalSessionId : '';
     let session = sessionId ? this.approvalSessions.get(sessionId) : undefined;
 
-    if (!session && event.context?.open_message_id?.trim()) {
-      const msgId = event.context.open_message_id.trim();
+    const openMessageId = event.context?.open_message_id?.trim() ?? '';
+    if (!session && openMessageId) {
       for (const candidate of this.approvalSessions.values()) {
-        if (candidate.controller.getThreadCard()?.messageId === msgId) {
+        if (candidate.controller.getThreadCard()?.messageId === openMessageId) {
           session = candidate;
           break;
+        }
+      }
+    }
+
+    // Lazy post-restart re-hydration from persisted WorkflowState + artifacts/<slug>/review-<phase>-r<round>.json.
+    if (!session) {
+      let projectId = typeof value.projectId === 'string' ? value.projectId.trim() : '';
+      let taskSlug = typeof value.taskSlug === 'string' ? value.taskSlug.trim() : '';
+
+      if ((!projectId || !taskSlug) && openMessageId) {
+        for (const pid of this.store.listProjectIds()) {
+          const matched = this.store
+            .listWorkflows(pid)
+            .find((wf) => wf.approvalCardMessageId === openMessageId);
+          if (matched) {
+            projectId = pid;
+            taskSlug = matched.slug;
+            break;
+          }
+        }
+      }
+
+      if ((!projectId || !taskSlug) && sessionId) {
+        const match = /^(.+?)--(.+?)--(plan|acceptance)--r(\d+)--/.exec(sessionId);
+        if (match?.[1] && match[2]) {
+          projectId = match[1];
+          taskSlug = match[2];
+        }
+      }
+
+      if (projectId && taskSlug) {
+        const task = this.store.getWorkflowState(projectId, taskSlug);
+        if (task && (task.stage === 'plan_review' || task.stage === 'outcome_review')) {
+          const eventRound =
+            typeof value.revisionRound === 'number' ? value.revisionRound : undefined;
+          if (eventRound !== undefined && task.revisionRound > 0 && eventRound < task.revisionRound) {
+            return {
+              toast: {
+                type: 'info',
+                content: `Superseded by Round ${task.revisionRound}. Please use the latest approval card.`,
+              },
+            };
+          }
+          if (
+            openMessageId &&
+            task.approvalCardMessageId?.trim() &&
+            openMessageId !== task.approvalCardMessageId.trim()
+          ) {
+            return {
+              toast: {
+                type: 'info',
+                content: 'This approval card has been superseded by a newer card.',
+              },
+            };
+          }
+          session = await this.rehydrateApprovalSession(projectId, task, sessionId || undefined);
         }
       }
     }
@@ -690,6 +915,197 @@ export class GateWorkflowEngine {
     // - `SUBMIT_CHANGES`: allowed for verified Maintainers and group Members
     // - `APPROVE`, `TOGGLE_CHECKER`, `BEGIN_OVERRIDE`, `CONFIRM_OVERRIDE`: strictly verified Maintainers only
     return session.controller.handleCardAction(event);
+  }
+
+  private resolveDocUrl(projectId: string, token: string): string {
+    const trimmed = token.trim();
+    if (/^https?:\/\//i.test(trimmed)) {
+      return trimmed;
+    }
+    try {
+      return this.getMirror(projectId).getDocUrl(trimmed);
+    } catch {
+      const origin = this.options.cloudDocsDomainOrigin ?? 'https://feishu.cn';
+      return `${origin.replace(/\/+$/, '')}/docx/${encodeURIComponent(trimmed)}`;
+    }
+  }
+
+  private async rehydrateApprovalSession(
+    projectId: string,
+    task: WorkflowState,
+    explicitSessionId?: string,
+  ): Promise<ApprovalSessionRecord> {
+    const phase: ApprovalPhase = task.stage === 'outcome_review' ? 'acceptance' : 'plan';
+    const gate: GateKind = approvalPhaseToGateKind(phase);
+    const round = Math.max(1, task.revisionRound || 1);
+    const sessionId =
+      explicitSessionId?.trim() || `${projectId}--${task.slug}--${phase}--r${round}--rehydrated`;
+
+    let reviewSubmission: ReviewSubmission | undefined;
+    try {
+      const submissionPath = path.join(
+        this.worktreeManager.getArtifactsPath(projectId, task.slug),
+        `review-${phase}-r${round}.json`,
+      );
+      const raw = await fs.readFile(submissionPath, 'utf8');
+      reviewSubmission = validateReviewSubmission(JSON.parse(raw));
+    } catch {
+      reviewSubmission = undefined;
+    }
+
+    const flaggedDecisions: FlaggedDecisionItem[] = reviewSubmission
+      ? extractYellowFlaggedDecisions(reviewSubmission)
+      : task.flaggedDecisions.map((id) => ({ id, label: id }));
+
+    let riskTier: RiskTier =
+      task.riskTier ??
+      (reviewSubmission
+        ? deriveRiskTierFromSubmission(reviewSubmission)
+        : flaggedDecisions.length > 0
+          ? 'yellow'
+          : 'green');
+    if (riskTier === 'yellow' && flaggedDecisions.length === 0) {
+      riskTier = 'green';
+    }
+
+    const reviewDocToken =
+      (phase === 'plan'
+        ? (task.planDocToken ?? task.gate1DocToken)
+        : (task.acceptanceDocToken ?? task.gate2DocToken)) ?? task.reviewDocToken;
+    const reviewDocUrl = reviewDocToken
+      ? this.resolveDocUrl(projectId, reviewDocToken)
+      : undefined;
+
+    const controller = new ApprovalCardsController({
+      client: this.options.getClient(projectId),
+      approvalSessionId: sessionId,
+      projectId,
+      taskSlug: task.slug,
+      phase,
+      gate,
+      revisionRound: round,
+      riskTier,
+      ...(reviewSubmission ? { reviewSubmission } : {}),
+      ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      ...(reviewDocToken ? { reviewDocToken } : {}),
+      ...(flaggedDecisions.length > 0 ? { flaggedDecisions } : {}),
+      ...(reviewSubmission?.blockingFindings?.length
+        ? { blockingFindings: reviewSubmission.blockingFindings }
+        : {}),
+      getMaintainers: () => this.listMaintainerRecipients(projectId),
+      isAuthorizedReviewer: (openId) => this.isProjectMemberOrMaintainer(projectId, openId),
+      fetchCloudDocComments: (docToken) =>
+        new CloudDocBatchCommentsClient(
+          this.options.getClient(projectId),
+        ).fetchUnresolvedComments(docToken),
+      onApproved: (wakeEvent) => this.onApprovalVerified(sessionId, wakeEvent),
+      onRevisionRequested: (wakeEvent) => this.onRevisionRequested(sessionId, wakeEvent),
+      onCheckerStateChanged: ({ checkedDecisionIds }) => {
+        try {
+          this.store.updateWorkflowState(projectId, task.slug, (current) => ({
+            ...current,
+            checkedDecisions: [...checkedDecisionIds],
+            updatedAt: this.nowFn().toISOString(),
+          }));
+        } catch {
+          // Best-effort persistence of ticked yellow checkers.
+        }
+      },
+      nowIso: () => this.nowFn().toISOString(),
+    });
+
+    const hydratable = controller as unknown as HydratableApprovalController;
+    if (task.approvalCardId?.trim()) {
+      const wallSeq = Math.max(
+        10,
+        Math.floor((this.nowFn().getTime() - CARDKIT_REHYDRATE_SEQUENCE_EPOCH_MS) / 1000),
+      );
+      hydratable.threadCardRecord = {
+        cardId: task.approvalCardId.trim(),
+        ...(task.approvalCardMessageId?.trim()
+          ? { messageId: task.approvalCardMessageId.trim() }
+          : {}),
+        replyToMessageId: this.resolveThreadReplyAnchor(projectId, task),
+        phase,
+        revisionRound: round,
+        sequence: wallSeq,
+      };
+    }
+    if (hydratable.threadCheckedSet instanceof Set && task.checkedDecisions.length > 0) {
+      for (const decisionId of task.checkedDecisions) {
+        hydratable.threadCheckedSet.add(decisionId);
+      }
+    }
+
+    const session: ApprovalSessionRecord = {
+      id: sessionId,
+      projectId,
+      slug: task.slug,
+      phase,
+      gate,
+      round,
+      controller,
+    };
+    const gateKey = this.gateKey(projectId, task.slug, gate);
+    this.approvalSessions.set(sessionId, session);
+    this.activeSessionByGate.set(gateKey, sessionId);
+    this.lastRoundByGate.set(gateKey, Math.max(this.lastRoundByGate.get(gateKey) ?? 0, round));
+    return session;
+  }
+
+  private rehydrateProgressCard(
+    projectId: string,
+    task: WorkflowState,
+  ): ThreadProgressCardController {
+    const key = this.taskKey(projectId, task.slug);
+    const existing = this.progressCards.get(key);
+    if (existing) {
+      return existing;
+    }
+    const anchor = this.resolveThreadReplyAnchor(projectId, task);
+    const reviewToken =
+      task.acceptanceDocToken ??
+      task.gate2DocToken ??
+      task.reviewDocToken ??
+      task.planDocToken ??
+      task.gate1DocToken;
+    const reviewDocUrl = reviewToken ? this.resolveDocUrl(projectId, reviewToken) : undefined;
+    const controller = new ThreadProgressCardController({
+      client: this.options.getClient(projectId),
+      initialState: {
+        projectId,
+        taskSlug: task.slug,
+        ...(task.title ? { title: task.title } : {}),
+        requesterId: task.requesterId,
+        stage: task.stage,
+        ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      },
+      replyToMessageId: anchor,
+      getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
+      onAbandonAndClose: ({ operatorId }) => {
+        this.deferTaskJob(projectId, task.slug, 'abandon', () =>
+          this.abandonTaskInternal(projectId, task.slug, operatorId),
+        );
+      },
+      onRetry: ({ operatorId, guidanceText }) => {
+        this.deferTaskJob(projectId, task.slug, 'retry', () =>
+          this.retryTaskInternal(projectId, task.slug, operatorId, guidanceText),
+        );
+      },
+      ...(this.options.progressHeartbeatIntervalMs !== undefined
+        ? { heartbeatIntervalMs: this.options.progressHeartbeatIntervalMs }
+        : {}),
+      ...(this.options.remindCooldownMs !== undefined
+        ? { remindCooldownMs: this.options.remindCooldownMs }
+        : {}),
+      now: () => this.nowFn().getTime(),
+    });
+    if (task.progressCardMessageId?.trim()) {
+      (controller as unknown as HydratableProgressController).messageId =
+        task.progressCardMessageId.trim();
+    }
+    this.progressCards.set(key, controller);
+    return controller;
   }
 
   // ---------------------------------------------------------------------------
@@ -1022,6 +1438,44 @@ export class GateWorkflowEngine {
     }
   }
 
+  /**
+   * Completes a pending `merging` workflow after an in-thread `spec-sync` arbitration turn
+   * once `Orchestrator` has archived `spec/changes/<slug>/` inside the workflow worktree.
+   */
+  public async tryCompletePendingMergeAfterTurn(
+    projectId: string,
+    slug: string,
+    operatorId: string,
+  ): Promise<boolean> {
+    assertSafeIdentifier(projectId, 'projectId');
+    assertSafeIdentifier(slug, 'slug');
+    const project = this.store.readProjectConfig(projectId);
+    const task = this.store.getWorkflowState(project.name, slug);
+    if (!task || task.stage !== 'merging') {
+      return false;
+    }
+    const worktreePath = this.worktreeManager.getWorktreePath(project.name, slug);
+    const archivedReady = await this.isChangeArchivedInWorktree(worktreePath, slug);
+    if (!archivedReady) {
+      return false;
+    }
+    return this.enqueueTaskJob(project.name, slug, 'post-arbitration-merge', async () => {
+      const latest = this.store.getWorkflowState(project.name, slug);
+      if (!latest || latest.stage !== 'merging') {
+        return false;
+      }
+      if (!(await this.isChangeArchivedInWorktree(worktreePath, slug))) {
+        return false;
+      }
+      const effectiveMaintainerId =
+        latest.approvalState.gate2?.approvedBy?.trim() ||
+        latest.approvalState.gate1?.approvedBy?.trim() ||
+        operatorId;
+      await this.runSingleRepoMerge(project, slug, effectiveMaintainerId);
+      return true;
+    });
+  }
+
   private async runSingleRepoMerge(
     project: ProjectConfig,
     slug: string,
@@ -1067,7 +1521,7 @@ export class GateWorkflowEngine {
         return;
       }
 
-      await this.finalizeMerged(project, slug, preMergeSha, result);
+      await this.finalizeMerged(project, slug, preMergeSha, result, targetBranch);
     });
   }
 
@@ -1136,6 +1590,7 @@ export class GateWorkflowEngine {
     slug: string,
     preMergeSha: string | null,
     result: PairedMergeResult,
+    resolvedTargetBranch?: string,
   ): Promise<void> {
     const { specRootPath: specRoot } = await resolveSpecTreeRoot(project.repoPath);
     let specDocUrl: string | undefined;
@@ -1165,6 +1620,7 @@ export class GateWorkflowEngine {
       updatedAt: this.nowFn().toISOString(),
     }));
     await this.stopTaskHerdrController(project.name, slug, mergedTask.threadId);
+    await this.orchestrator.detachWorkflowFromThread(project.name, mergedTask.threadId, slug);
     const key = this.taskKey(project.name, slug);
     this.botVerificationRounds.delete(key);
     await this.updateProgressCard(project.name, slug, {
@@ -1175,6 +1631,113 @@ export class GateWorkflowEngine {
     });
     this.progressCards.get(key)?.stopHeartbeat();
     await this.syncTaskOutbound(project.name, slug);
+    await this.postMergedDeliveryBroadcast({
+      project,
+      task: mergedTask,
+      targetBranch:
+        resolvedTargetBranch ??
+        mergedTask.codeTargetBranch ??
+        (await getSymbolicHeadBranch(project.repoPath)) ??
+        undefined,
+      codeCommitSha: result.codeCommitSha ?? mergedTask.codeCommitSha,
+      specDocUrl,
+    });
+  }
+
+  private async postMergedDeliveryBroadcast(params: {
+    readonly project: ProjectConfig;
+    readonly task: WorkflowState;
+    readonly targetBranch?: string;
+    readonly codeCommitSha?: string;
+    readonly specDocUrl?: string;
+  }): Promise<void> {
+    const { project, task } = params;
+    const chatId = project.chatId?.trim();
+    if (!chatId) {
+      return;
+    }
+    try {
+      const client = this.options.getClient(project.name);
+      const createCard = client?.cardkit?.v1?.card?.create;
+      const createMessage = client?.im?.message?.create;
+      if (typeof createCard !== 'function' || typeof createMessage !== 'function') {
+        this.logger.warn(
+          'Skipping main-group Merged Delivery Card broadcast: Feishu client lacks cardkit/im.message.create',
+          { projectId: project.name, slug: task.slug },
+        );
+        return;
+      }
+
+      const requesterLabel =
+        task.requesterName?.trim() || (await this.resolveName(project.name, task.requesterId));
+      const reviewToken =
+        task.acceptanceDocToken ??
+        task.gate2DocToken ??
+        task.reviewDocToken ??
+        task.planDocToken ??
+        task.gate1DocToken;
+      const reviewDocUrl = reviewToken ? this.resolveDocUrl(project.name, reviewToken) : undefined;
+
+      const card = buildMergedDeliveryCard({
+        slug: task.slug,
+        ...(task.title ? { title: task.title } : {}),
+        ...(params.targetBranch ? { targetBranch: params.targetBranch } : {}),
+        ...(params.codeCommitSha ? { codeCommitSha: params.codeCommitSha } : {}),
+        ...(requesterLabel ? { requesterLabel } : {}),
+        ...(params.specDocUrl ? { specDocUrl: params.specDocUrl } : {}),
+        ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      });
+
+      const createRes = await createCard({
+        data: {
+          type: 'card_json',
+          data: JSON.stringify(card),
+        },
+      });
+      if (createRes?.code !== undefined && createRes.code !== 0) {
+        this.logger.warn('Failed to create main-group Merged Delivery Card', {
+          projectId: project.name,
+          slug: task.slug,
+          code: createRes.code,
+          msg: createRes.msg,
+        });
+        return;
+      }
+      const cardId = createRes?.data?.card_id?.trim();
+      if (!cardId) {
+        this.logger.warn('Main-group Merged Delivery Card creation returned no card_id', {
+          projectId: project.name,
+          slug: task.slug,
+        });
+        return;
+      }
+
+      const sendRes = await createMessage({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'interactive',
+          content: JSON.stringify({
+            type: 'card',
+            data: { card_id: cardId },
+          }),
+        },
+      });
+      if (sendRes?.code !== undefined && sendRes.code !== 0) {
+        this.logger.warn('Failed to send main-group Merged Delivery Card', {
+          projectId: project.name,
+          slug: task.slug,
+          code: sendRes.code,
+          msg: sendRes.msg,
+        });
+      }
+    } catch (error) {
+      this.logger.warn('Main-group Merged Delivery Card broadcast failed', {
+        projectId: project.name,
+        slug: task.slug,
+        error: errorMessage(error),
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1583,6 +2146,7 @@ export class GateWorkflowEngine {
     await this.stopTaskHerdrController(projectId, slug, task.threadId);
     this.botVerificationRounds.delete(this.taskKey(projectId, slug));
     await this.worktreeManager.teardownWorktree({ project, slug, deleteBranch: true });
+    await this.orchestrator.detachWorkflowFromThread(projectId, task.threadId, slug);
     this.dropApprovalSessions(projectId, slug);
     this.store.updateWorkflowState(projectId, slug, (current) => ({
       ...current,

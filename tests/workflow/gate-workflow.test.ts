@@ -891,4 +891,366 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runtime.dispose();
     }
   }, 30_000);
+
+  it('lazily re-hydrates in-thread Approval Cards ([ Points | Brief | Full ] + [ Approve ]) and Thread Progress Cards ([ Retry ] + [ Abandon ]) on a fresh GateWorkflowEngine after daemon restart', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'restart-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    // Engine #1 (pre-restart): create 3 workflows — 1 pending plan_review with yellow checker ticked,
+    // 1 blocked for [ Retry ], and 1 blocked for [ Abandon ].
+    const runtime1 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    let planApprovalSessionId = '';
+    let planApprovalCardId = '';
+    let planApprovalMsgId = '';
+    try {
+      await runtime1.gate.startWorkflowIntake({
+        projectId: 'restart-proj',
+        slug: 'restart-plan',
+        threadId: 'omt_restart_plan',
+        rootMessageId: 'om_restart_plan',
+        requesterId: 'ou_member_1',
+        title: 'Survive Restart Plan',
+      });
+      const planWt = runtime1.worktreeManager.getWorktreePath('restart-proj', 'restart-plan');
+      await writeChangeFilesInWorktree({
+        worktreePath: planWt,
+        slug: 'restart-plan',
+        proposalMd: '# Proposal\n\nSurvive daemon restart cleanly.\n',
+        tasksMd: '- [ ] 1.1 Implement restart support\n',
+      });
+      await runGit(planWt, ['add', '-A']);
+      await runGit(planWt, ['commit', '-m', 'plan(restart-plan): seed']);
+
+      const planSub = await runtime1.gate.submitApprovalFromJson({
+        projectId: 'restart-proj',
+        slug: 'restart-plan',
+        phase: 'plan',
+        replyToMessageId: 'om_restart_plan',
+        submission: {
+          title: 'Survive Restart Plan',
+          goal: 'Verify Approval Card re-hydration across restarts.',
+          items: [
+            {
+              id: 'yellow_opt',
+              tier: 'yellow',
+              takeaway: 'Persist normalized review JSON to artifacts dir',
+              key: 'Allows full TextFold zoom after daemon restart.',
+              full: 'Full detail: review-plan-r1.json is written atomically under artifacts/restart-plan/.',
+            },
+          ],
+        },
+      });
+      planApprovalSessionId = planSub.approvalSessionId;
+      planApprovalCardId = planSub.approvalCardId;
+      planApprovalMsgId = planSub.approvalCardMessageId ?? '';
+
+      // Verify normalized submission JSON was persisted under artifacts/<slug>/review-plan-r1.json!
+      const persistedReviewPath = path.join(
+        runtime1.worktreeManager.getArtifactsPath('restart-proj', 'restart-plan'),
+        'review-plan-r1.json',
+      );
+      const persistedJson = JSON.parse(await fs.readFile(persistedReviewPath, 'utf8')) as {
+        title: string;
+      };
+      expect(persistedJson.title).toBe('Survive Restart Plan');
+
+      // Maintainer ticks the yellow checker BEFORE restart -> persisted in WorkflowState.checkedDecisions!
+      await runtime1.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        action: {
+          checked: true,
+          value: {
+            approvalSessionId: planApprovalSessionId,
+            projectId: 'restart-proj',
+            taskSlug: 'restart-plan',
+            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
+            decisionId: 'yellow_opt',
+          },
+        },
+      });
+      expect(sb.store.readWorkflowState('restart-proj', 'restart-plan').checkedDecisions).toEqual([
+        'yellow_opt',
+      ]);
+
+      // Seed two blocked workflows for post-restart Progress Card [ Retry ] and [ Abandon ]
+      await runtime1.gate.startWorkflowIntake({
+        projectId: 'restart-proj',
+        slug: 'restart-retry',
+        threadId: 'omt_restart_retry',
+        rootMessageId: 'om_restart_retry',
+        requesterId: 'ou_member_1',
+        title: 'Blocked Retry Task',
+      });
+      sb.store.updateWorkflowState('restart-proj', 'restart-retry', (cur) => ({
+        ...cur,
+        stage: 'blocked',
+      }));
+
+      await runtime1.gate.startWorkflowIntake({
+        projectId: 'restart-proj',
+        slug: 'restart-abandon',
+        threadId: 'omt_restart_abandon',
+        rootMessageId: 'om_restart_abandon',
+        requesterId: 'ou_member_1',
+        title: 'Blocked Abandon Task',
+      });
+      sb.store.updateWorkflowState('restart-proj', 'restart-abandon', (cur) => ({
+        ...cur,
+        stage: 'blocked',
+      }));
+    } finally {
+      await runtime1.dispose();
+    }
+
+    // Engine #2 (fresh post-restart instance over the exact same SPECOVO_HOME, empty in-memory maps!)
+    const seenPrompts: string[] = [];
+    sb.fauxOrch.setResponses([
+      (ctx) => {
+        seenPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+        return fauxAssistantMessage('Resumed coding after post-restart approval.');
+      },
+      (ctx) => {
+        seenPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+        return fauxAssistantMessage('Resumed planning after post-restart retry.');
+      },
+    ]);
+
+    const runtime2 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      // 1. Regular Member clicks [ Full ] zoom on pre-restart Approval Card -> re-hydrates from review-plan-r1.json!
+      const zoomAfterRestart = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Alice Member' },
+        context: { open_message_id: planApprovalMsgId },
+        action: {
+          value: {
+            approvalSessionId: planApprovalSessionId,
+            projectId: 'restart-proj',
+            taskSlug: 'restart-plan',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.SET_ZOOM,
+            zoomLevel: 'full',
+          },
+        },
+      });
+      expect(JSON.stringify(zoomAfterRestart.card?.data)).toContain(
+        'review-plan-r1.json is written atomically',
+      );
+
+      // 2. Maintainer clicks [ Approve ] on pre-restart Approval Card (yellow checker already restored!) -> wakes Orchestrator!
+      const approveAfterRestart = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        context: { open_message_id: planApprovalMsgId },
+        action: {
+          value: {
+            approvalSessionId: planApprovalSessionId,
+            projectId: 'restart-proj',
+            taskSlug: 'restart-plan',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      expect(approveAfterRestart.toast?.type).toBe('success');
+      await runtime2.gate.whenIdle();
+      expect(sb.store.readWorkflowState('restart-proj', 'restart-plan').stage).toBe('coding');
+      expect(JSON.stringify(sb.feishu.cards.get(planApprovalCardId))).toContain('Approved by');
+
+      // 3. Maintainer clicks [ Retry ] on pre-restart blocked Progress Card -> lazily re-hydrates & retries!
+      const retryAfterRestart = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        action: {
+          value: {
+            projectId: 'restart-proj',
+            taskSlug: 'restart-retry',
+            action: PROGRESS_CARD_ACTIONS.RETRY,
+          },
+        },
+      });
+      expect(retryAfterRestart.toast?.type).toBe('success');
+      await runtime2.gate.whenIdle();
+      expect(sb.store.readWorkflowState('restart-proj', 'restart-retry').stage).toBe('intake');
+      expect(seenPrompts.some((p) => p.includes('[System Retry Triggered'))).toBe(true);
+
+      // 4. Requester clicks [ Abandon ] on pre-restart blocked Progress Card -> lazily re-hydrates, tears down worktree & marks abandoned!
+      const abandonWt = runtime2.worktreeManager.getWorktreePath('restart-proj', 'restart-abandon');
+      const abandonAfterRestart = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Alice Member' },
+        action: {
+          value: {
+            projectId: 'restart-proj',
+            taskSlug: 'restart-abandon',
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+          },
+        },
+      });
+      expect(abandonAfterRestart.toast?.type).toBe('info');
+      await runtime2.gate.whenIdle();
+      expect(sb.store.readWorkflowState('restart-proj', 'restart-abandon').stage).toBe('abandoned');
+      await expect(fs.access(abandonWt)).rejects.toThrow();
+    } finally {
+      await runtime2.dispose();
+    }
+  }, 25_000);
+
+  it('completes a pending merging workflow after an in-thread spec-sync arbitration turn and broadcasts the headerless Merged Delivery Card to the main group chat', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'arb-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'arb-proj',
+        slug: 'arb-sync-fix',
+        threadId: 'omt_arb_1',
+        rootMessageId: 'om_arb_root',
+        requesterId: 'ou_member_1',
+        requesterName: 'Alice Dev',
+        title: 'Arbitrated Spec Sync Fix',
+      });
+      const wt = runtime.worktreeManager.getWorktreePath('arb-proj', 'arb-sync-fix');
+      await writeChangeFilesInWorktree({
+        worktreePath: wt,
+        slug: 'arb-sync-fix',
+        proposalMd: '# Proposal\n\nFix rate limit window.\n',
+        deltaSpecs: {
+          'api/limits.md': '# Rate Limits\n\nLimit requests to 120 rpm.\n',
+        },
+      });
+      await runGit(wt, ['add', '-A']);
+      await runGit(wt, ['commit', '-m', 'plan(arb-sync-fix): zero-code spec delta']);
+
+      // Turn 1 (on Plan [ Approve ]): Orchestrator pauses for spec contradiction arbitration WITHOUT archiving!
+      // Turn 2 (user replies in-thread with arbitration): Orchestrator archives spec/changes/arb-sync-fix/ -> runtime finishes merge!
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage(
+          'Found a contradiction between existing 60 rpm limit and proposed 120 rpm limit. Should we keep 120 rpm?',
+        ),
+        async () => {
+          await fs.mkdir(path.join(wt, 'spec', 'specs', 'api'), { recursive: true });
+          await fs.writeFile(
+            path.join(wt, 'spec', 'specs', 'api', 'limits.md'),
+            '# Rate Limits\n\nLimit requests to 120 rpm (arbitrated).\n',
+            'utf8',
+          );
+          await fs.mkdir(path.join(wt, 'spec', 'changes', 'archive'), { recursive: true });
+          await runGit(wt, [
+            'mv',
+            'spec/changes/arb-sync-fix',
+            'spec/changes/archive/2026-12-24-arb-sync-fix',
+          ]);
+          await runGit(wt, ['add', '-A']);
+          await runGit(wt, ['commit', '-m', 'sync(arb-sync-fix): resolve contradiction and archive']);
+          return fauxAssistantMessage('Resolved contradiction and archived spec/changes/arb-sync-fix/.');
+        },
+      ]);
+
+      const planSub = await runtime.gate.submitApprovalFromJson({
+        projectId: 'arb-proj',
+        slug: 'arb-sync-fix',
+        phase: 'plan',
+        replyToMessageId: 'om_arb_root',
+        submission: {
+          title: 'Arbitrated Spec Sync Fix',
+          goal: 'Update API rate limit spec to 120 rpm.',
+          items: [
+            {
+              id: 'rpm_120',
+              tier: 'green',
+              takeaway: 'Raise rate limit to 120 rpm',
+              key: 'Zero-code spec update.',
+              full: 'Updates api/limits.md to 120 rpm.',
+            },
+          ],
+        },
+      });
+
+      const appr = await runtime.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        action: {
+          value: {
+            approvalSessionId: planSub.approvalSessionId,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      expect(appr.toast?.type).toBe('success');
+      await runtime.gate.whenIdle();
+
+      // Still `merging` awaiting user arbitration because spec/changes/arb-sync-fix/ was not archived yet!
+      expect(sb.store.readWorkflowState('arb-proj', 'arb-sync-fix').stage).toBe('merging');
+
+      // Requester replies in-thread with arbitration -> handleRoutedTurn auto-completes the pending merge!
+      await runtime.handleRoutedTurn({
+        projectId: 'arb-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_arb_1',
+        rootMessageId: 'om_arb_root',
+        messageId: 'om_arb_reply_1',
+        senderId: 'ou_member_1',
+        senderName: 'Alice Dev',
+        senderRole: 'Member',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Yes, use 120 rpm and archive it.',
+        rawText: 'Yes, use 120 rpm and archive it.',
+        timestamp: new Date().toISOString(),
+      });
+      await runtime.gate.whenIdle();
+
+      const merged = sb.store.readWorkflowState('arb-proj', 'arb-sync-fix');
+      expect(merged.stage).toBe('merged');
+      expect(merged.codeCommitSha).toBeTruthy();
+      await expect(fs.access(wt)).rejects.toThrow();
+
+      // Main-group headerless Merged Delivery Card was broadcast to project.chatId (`oc_export_group`)!
+      const mergedBroadcast = sb.feishu.dmMessages.find(
+        (m) =>
+          m.receiveId === 'oc_export_group' &&
+          m.cardId &&
+          JSON.stringify(sb.feishu.cards.get(m.cardId)).includes("<text_tag color='green'>Merged</text_tag>"),
+      );
+      expect(mergedBroadcast).toBeDefined();
+      const broadcastCard = sb.feishu.cards.get(mergedBroadcast!.cardId)!;
+      expect(broadcastCard.schema).toBe('2.0');
+      expect(broadcastCard.header).toBeUndefined();
+      const broadcastJson = JSON.stringify(broadcastCard);
+      expect(broadcastJson).toContain('Arbitrated Spec Sync Fix');
+      expect(broadcastJson).toContain('`arb-sync-fix`');
+      expect(broadcastJson).toContain('`develop`');
+      expect(broadcastJson).toContain(merged.codeCommitSha!.slice(0, 7));
+      expect(broadcastJson).toContain('Alice Dev');
+      expect(broadcastJson).toContain('[Review Doc]');
+    } finally {
+      await runtime.dispose();
+    }
+  }, 25_000);
 });
