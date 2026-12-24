@@ -19,13 +19,34 @@ import {
   words,
   worthFolding,
 } from "../../../src/feishu/cards/index.js";
-import type { CardKitV2Card, FeishuSdkClient } from "../../../src/feishu/types.js";
+import {
+  formatDuration,
+  formatToolBlock,
+  normalizeDisplayPaths,
+  type StreamingTurnBlock,
+} from "../../../src/feishu/cards/streaming-card.js";
+import type {
+  CardKitV2Card,
+  CardKitV2CollapsiblePanel,
+  FeishuSdkClient,
+} from "../../../src/feishu/types.js";
 
 function createMockStreamingClient() {
   let cardSeq = 0;
   let msgSeq = 0;
   const createdCards = new Map<string, CardKitV2Card>();
   const updatedCards = new Map<string, CardKitV2Card[]>();
+  const streamedElements: Array<{
+    cardId: string;
+    elementId: string;
+    content: string;
+    sequence: number;
+  }> = [];
+  const settingsPatches: Array<{
+    cardId: string;
+    settings: Record<string, unknown>;
+    sequence: number;
+  }> = [];
 
   const client = {
     cardkit: {
@@ -48,10 +69,35 @@ function createMockStreamingClient() {
               return { code: 0, data: {} };
             },
           ),
-          settings: vi.fn(async () => ({ code: 0, data: {} })),
+          settings: vi.fn(
+            async (payload: {
+              path: { card_id: string };
+              data: { settings: string; sequence: number };
+            }) => {
+              settingsPatches.push({
+                cardId: payload.path.card_id,
+                settings: JSON.parse(payload.data.settings) as Record<string, unknown>,
+                sequence: payload.data.sequence,
+              });
+              return { code: 0, data: {} };
+            },
+          ),
         },
         cardElement: {
-          content: vi.fn(async () => ({ code: 0, data: {} })),
+          content: vi.fn(
+            async (payload: {
+              path: { card_id: string; element_id: string };
+              data: { content: string; sequence: number };
+            }) => {
+              streamedElements.push({
+                cardId: payload.path.card_id,
+                elementId: payload.path.element_id,
+                content: payload.data.content,
+                sequence: payload.data.sequence,
+              });
+              return { code: 0, data: {} };
+            },
+          ),
         },
       },
     },
@@ -69,7 +115,7 @@ function createMockStreamingClient() {
     },
   } as unknown as FeishuSdkClient;
 
-  return { client, createdCards, updatedCards };
+  return { client, createdCards, updatedCards, streamedElements, settingsPatches };
 }
 
 const LONG_MULTISECTION_MARKDOWN = [
@@ -102,7 +148,7 @@ const LONG_MULTISECTION_MARKDOWN = [
   "```",
 ].join("\n");
 
-describe("Authentic TextFold AST Engine & StreamingReplyCard Zoom", () => {
+describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCard", () => {
   it("exports canonical TextFold levels and thresholds", () => {
     expect(TEXTFOLD_LEVELS).toEqual(["Full", "Brief", "Points", "Outline", "Gist"]);
     expect(MIN_WORDS).toBe(80);
@@ -146,7 +192,6 @@ describe("Authentic TextFold AST Engine & StreamingReplyCard Zoom", () => {
   });
 
   it("splits firstSentence preserving inline code, abbreviations, decimals, CJK stops, and balanced formatting", () => {
-    // Inline code containing periods is never cut
     const codeSent = firstSentence(
       "Call `config.v1.save()` e.g. with version 3.5 enabled. Second sentence follows.",
     );
@@ -154,13 +199,11 @@ describe("Authentic TextFold AST Engine & StreamingReplyCard Zoom", () => {
     expect(codeSent.more).toBe(true);
     expect(codeSent.rest).toBe("Second sentence follows.");
 
-    // CJK stop ends a sentence without requiring a trailing space
     const cjk = firstSentence("我们统一采用单仓工作树方案。这样可以显著减少合并冲突。");
     expect(cjk.head).toBe("我们统一采用单仓工作树方案。");
     expect(cjk.more).toBe(true);
     expect(cjk.rest).toBe("这样可以显著减少合并冲突。");
 
-    // Unclosed bold span gets balanced automatically
     const boldCut = firstSentence("**First point is critical. Second detail** stays hidden.");
     expect(boldCut.head).toBe("**First point is critical.**");
     expect(boldCut.more).toBe(true);
@@ -171,7 +214,6 @@ describe("Authentic TextFold AST Engine & StreamingReplyCard Zoom", () => {
     expect(words(shortReply)).toBeLessThan(MIN_WORDS);
     expect(isMarkdownFoldable(shortReply)).toBe(false);
 
-    // Long reply is foldable
     expect(readingWords(LONG_MULTISECTION_MARKDOWN)).toBeGreaterThanOrEqual(MIN_WORDS);
     const full = fold(LONG_MULTISECTION_MARKDOWN, 1);
     const brief = fold(LONG_MULTISECTION_MARKDOWN, 2);
@@ -183,29 +225,24 @@ describe("Authentic TextFold AST Engine & StreamingReplyCard Zoom", () => {
     expect(worthFolding(LONG_MULTISECTION_MARKDOWN, points.text)).toBe(true);
     expect(isMarkdownFoldable(LONG_MULTISECTION_MARKDOWN)).toBe(true);
 
-    // Brief keeps 2 sentences, nested list items, table, and collapses >6-line code block
     expect(brief.text).toContain("Keeping two separate Git repositories");
     expect(brief.text).not.toContain("It also simplifies sandbox mounts");
     expect(brief.text).toContain("Keep nested checklist items visible");
     expect(brief.text).toContain("| Surface | Strategy | Target |");
     expect(brief.text).toContain("`⋯ 8 lines of code`");
 
-    // Points keeps 1 sentence per paragraph/top-level item, drops nested list items
     expect(points.text).toContain("We should flatten per-workflow worktrees");
     expect(points.text).not.toContain("Keeping two separate Git repositories");
     expect(points.text).not.toContain("Keep nested checklist items visible");
 
-    // Outline keeps headings + first sentence under each heading
     expect(outline.text).toContain("# Architecture Decision");
     expect(outline.text).toContain("## Rollout Plan");
     expect(outline.text).not.toContain("| Surface | Strategy | Target |");
 
-    // Gist keeps ONLY the reply's single leading sentence
     expect(gist.text).toContain("We should flatten per-workflow worktrees");
     expect(gist.text).not.toContain("## Rollout Plan");
     expect(gist.shown).toBeLessThan(outline.shown);
 
-    // Outline falls back to Points when the reply has no headings
     const noHeadingLong = [
       "First paragraph opens with its point. Second sentence elaborates further. Third sentence adds detail.",
       "Second paragraph makes another point. Extra detail follows here. More background context.",
@@ -213,84 +250,390 @@ describe("Authentic TextFold AST Engine & StreamingReplyCard Zoom", () => {
     expect(fold(noHeadingLong, 4).text).toBe(fold(noHeadingLong, 3).text);
   });
 
-  it("renders short completed replies cleanly with zero fold buttons and zero 'More details' panels", () => {
-    const shortCard = buildStreamingReplyCard({
-      phase: "completed",
-      text: "Updated the schema and ran `pnpm test` — all 42 tests passed.",
-    });
-    assertValidCardV2Schema(shortCard);
-    expect(countCardKitTagNodes(shortCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
-    const json = JSON.stringify(shortCard);
-    expect(json).not.toContain("More details");
-    expect(json).not.toContain("tf_zoom_bar");
-    expect(shortCard.body.elements).toHaveLength(1);
-    expect(shortCard.body.elements[0]?.tag).toBe("markdown");
+  it("normalizes host workspace/project/skills prefixes cleanly without ever producing <path> artifacts", () => {
+    const roots = {
+      specovoHome: "/home/zaber/.specovo",
+      skillsDir: "/home/zaber/.specovo/skills",
+      projectDir: "/home/zaber/.specovo/projects/evoclass_viewer",
+      repoPath: "/home/zaber/repos/evoclass_viewer",
+      worktreePath: "/home/zaber/.specovo/projects/evoclass_viewer/worktrees/add-csv",
+    };
+
+    expect(
+      normalizeDisplayPaths(
+        "/home/zaber/.specovo/projects/evoclass_viewer/MEMORY.md",
+        roots,
+      ),
+    ).toBe("MEMORY.md");
+    expect(
+      normalizeDisplayPaths(
+        "/home/zaber/.specovo/skills/workflow/feishu-control/SKILL.md",
+        roots,
+      ),
+    ).toBe("$SKILLS/workflow/feishu-control/SKILL.md");
+    expect(
+      normalizeDisplayPaths(
+        "/home/zaber/.specovo/projects/evoclass_viewer/worktrees/add-csv/spec/grill.md",
+        roots,
+      ),
+    ).toBe("./spec/grill.md");
+    expect(
+      normalizeDisplayPaths("/home/zaber/.specovo/config.jsonc", roots),
+    ).toBe("$SPECOVO/config.jsonc");
+
+    const cmd =
+      "specovo-bot init evoclass_viewer --repo https://github.com/org/repo.git && cat /tmp/out.log 2>/dev/null && git clone ssh://git@host/repo.git && git remote add origin git@github.com:org/repo.git";
+    const normalizedCmd = normalizeDisplayPaths(cmd, roots);
+    expect(normalizedCmd).toBe(cmd);
+    expect(normalizedCmd).not.toContain("<path>");
+
+    expect(formatDuration(12)).toBe("12ms");
+    expect(formatDuration(640)).toBe("640ms");
+    expect(formatDuration(4200)).toBe("4.2s");
+    expect(formatDuration(72_000)).toBe("1m 12s");
   });
 
-  it("renders long foldable replies with Linear-style [ Gist | Points | Brief | Full ] zoom bar and switches zoom in-place via callback", async () => {
-    const mock = createMockStreamingClient();
-    const registry = new StreamingReplyFoldRegistry();
-    const session = new StreamingReplyCardSession(mock.client, { foldRegistry: registry });
-
-    await session.start({
-      replyToMessageId: "om_root_tf",
-      initialStatus: "Inspecting architecture...",
+  it("renders headerless pure-white chat replies in full conversational Markdown with ZERO TextFold zoom bar", () => {
+    const card = buildStreamingReplyCard({
+      phase: "completed",
+      text: LONG_MULTISECTION_MARKDOWN,
     });
-    await session.reportToolStep("Read src/feishu/cards/streaming-card.ts");
+    assertValidCardV2Schema(card);
+    expect(card.header).toBeUndefined();
+    expect(card.config?.summary?.content).toContain("Architecture Decision");
+    expect(countCardKitTagNodes(card)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
 
-    const completedCard = await session.complete(LONG_MULTISECTION_MARKDOWN);
-    assertValidCardV2Schema(completedCard);
-    expect(countCardKitTagNodes(completedCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+    const json = JSON.stringify(card);
+    expect(json).not.toContain("tf_zoom_bar");
+    expect(json).not.toContain("tf_lv_gist");
+    expect(json).not.toContain("More details");
+    expect(card.body.elements).toHaveLength(1);
+    expect(card.body.elements[0]?.tag).toBe("markdown");
+    if (card.body.elements[0]?.tag === "markdown") {
+      expect(card.body.elements[0].content).toBe(LONG_MULTISECTION_MARKDOWN);
+    }
 
-    const completedJson = JSON.stringify(completedCard);
-    expect(completedJson).not.toContain("More details");
-    expect(completedJson).toContain("tf_zoom_bar");
-    expect(completedJson).toContain("Gist");
-    expect(completedJson).toContain("Points");
-    expect(completedJson).toContain("Brief");
-    expect(completedJson).toContain("Full");
-    expect(completedJson).toContain("Completed 1 step");
-
-    // Click `[ Gist ]` via registry callback handler -> switches in-place to single leading sentence
-    const gistResp = handleStreamingReplyFoldAction(
+    // Legacy stream.fold compatibility shim returns clean info toast
+    const registry = new StreamingReplyFoldRegistry();
+    const toastResp = handleStreamingReplyFoldAction(
       {
         action: {
-          value: {
-            action: STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL,
-            replyId: session.getReplyId(),
-            level: "5" as unknown as number,
-          },
+          value: { action: STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL, level: 5 },
         },
       },
       registry,
     );
-    expect(gistResp.card?.data).toBeDefined();
-    assertValidCardV2Schema(gistResp.card!.data);
-    const gistContent = gistResp.card!.data.body.elements.find(
-      (el) => el.tag === "markdown" && el.element_id === "reply_content",
-    );
-    expect(gistContent?.tag).toBe("markdown");
-    if (gistContent?.tag === "markdown") {
-      expect(gistContent.content).toContain("We should flatten per-workflow worktrees");
-      expect(gistContent.content).not.toContain("## Rollout Plan");
-    }
+    expect(toastResp.toast?.type).toBe("info");
+    expect(toastResp.card).toBeUndefined();
+  });
 
-    // Click `[ Full ]` via session.handleCardAction -> restores complete verbatim Markdown
-    const fullResp = await session.handleCardAction({
-      action: {
-        value: {
-          action: STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL,
-          replyId: session.getReplyId(),
-          level: 1,
-        },
+  it("streams chronological pi-style Thinking -> typed Tools (bash/read/edit/write/subagent) -> Answer blocks, auto-collapses completed thinking/tools, and keeps failed tools expanded", async () => {
+    const mock = createMockStreamingClient();
+    const roots = {
+      specovoHome: "/home/zaber/.specovo",
+      skillsDir: "/home/zaber/.specovo/skills",
+      projectDir: "/home/zaber/.specovo/projects/evoclass_viewer",
+      repoPath: "/home/zaber/repos/evoclass_viewer",
+      worktreePath: "/home/zaber/.specovo/projects/evoclass_viewer/worktrees/add-csv",
+    };
+
+    const session = new StreamingReplyCardSession(mock.client, { pathRoots: roots });
+    await session.start({ replyToMessageId: "om_root_pi", initialStatus: "Thinking..." });
+
+    // 1. Thinking segment opens expanded and streams verbatim deltas to thk_0
+    await session.handleTurnEvent({ type: "thinking_start", contentIndex: 0 });
+    const afterThinkStart = mock.updatedCards.get("card_1")!.at(-1)!;
+    expect(afterThinkStart.header).toBeUndefined();
+    const openThinkPanel = afterThinkStart.body.elements[0] as CardKitV2CollapsiblePanel;
+    expect(openThinkPanel.tag).toBe("collapsible_panel");
+    expect(openThinkPanel.expanded).toBe(true);
+    expect(openThinkPanel.header.title.content).toBe("Thinking…");
+
+    const fullThought =
+      "Step 1: check git status and inspect MEMORY.md.\nStep 2: verify skills and update branch rules verbatim.";
+    await session.handleTurnEvent({
+      type: "thinking_delta",
+      delta: fullThought,
+      fullThinking: fullThought,
+      contentIndex: 0,
+    });
+    await session.handleTurnEvent({
+      type: "thinking_end",
+      content: fullThought,
+      durationMs: 1400,
+      contentIndex: 0,
+    });
+    const afterThinkEnd = mock.updatedCards.get("card_1")!.at(-1)!;
+    const closedThinkPanel = afterThinkEnd.body.elements[0] as CardKitV2CollapsiblePanel;
+    expect(closedThinkPanel.expanded).toBe(false);
+    expect(closedThinkPanel.header.title.content).toBe("Thought · 1.4s");
+    expect(JSON.stringify(closedThinkPanel)).toContain(
+      "Step 2: verify skills and update branch rules verbatim.",
+    );
+
+    // 2. Successful bash tool call (auto-collapsed, full command + stdout, ZERO <path>)
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_bash_1",
+      toolName: "bash",
+      arguments: {
+        command: "specovo-bot init evoclass_viewer --repo https://github.com/org/evoclass.git 2>/dev/null",
       },
     });
-    expect(fullResp.card?.data).toBeDefined();
-    const fullContent = fullResp.card!.data.body.elements.find(
-      (el) => el.tag === "markdown" && el.element_id === "reply_content",
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_bash_1",
+      toolName: "bash",
+      arguments: {
+        command: "specovo-bot init evoclass_viewer --repo https://github.com/org/evoclass.git 2>/dev/null",
+      },
+      outputText: "Initialized project evoclass_viewer in /home/zaber/repos/evoclass_viewer",
+      isError: false,
+      durationMs: 620,
+    });
+
+    // 3. Read skill & Edit MEMORY.md & Write spec/grill.md & Subagent
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_read_1",
+      toolName: "read",
+      arguments: {
+        path: "/home/zaber/.specovo/skills/workflow/feishu-control/SKILL.md",
+      },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_read_1",
+      toolName: "read",
+      arguments: {
+        path: "/home/zaber/.specovo/skills/workflow/feishu-control/SKILL.md",
+      },
+      outputText: "# Feishu Control Skill\nRun specovo-bot status.",
+      isError: false,
+      durationMs: 12,
+    });
+
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_edit_1",
+      toolName: "edit",
+      arguments: {
+        path: "/home/zaber/.specovo/projects/evoclass_viewer/MEMORY.md",
+        edits: [{ oldText: "- Branch: main", newText: "- Branch: dev" }],
+      },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_edit_1",
+      toolName: "edit",
+      arguments: {
+        path: "/home/zaber/.specovo/projects/evoclass_viewer/MEMORY.md",
+        edits: [{ oldText: "- Branch: main", newText: "- Branch: dev" }],
+      },
+      outputText: "Edited MEMORY.md.",
+      isError: false,
+      durationMs: 8,
+    });
+
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_write_1",
+      toolName: "write",
+      arguments: {
+        path: "/home/zaber/.specovo/projects/evoclass_viewer/worktrees/add-csv/spec/grill.md",
+        content: "# Grill\n- Question 1: CSV delimiter?",
+      },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_write_1",
+      toolName: "write",
+      arguments: {
+        path: "/home/zaber/.specovo/projects/evoclass_viewer/worktrees/add-csv/spec/grill.md",
+        content: "# Grill\n- Question 1: CSV delimiter?",
+      },
+      outputText: "Wrote spec/grill.md.",
+      isError: false,
+      durationMs: 9,
+    });
+
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_sub_1",
+      toolName: "spawn_subagent",
+      arguments: {
+        label: "repo-census",
+        mode: "sync",
+        task: "Inspect /home/zaber/repos/evoclass_viewer/src structure",
+      },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_sub_1",
+      toolName: "spawn_subagent",
+      arguments: {
+        label: "repo-census",
+        mode: "sync",
+        task: "Inspect /home/zaber/repos/evoclass_viewer/src structure",
+      },
+      outputText: "Detected TypeScript + Vite stack.",
+      isError: false,
+      durationMs: 4200,
+    });
+
+    // 4. Failed bash tool call MUST remain expanded so errors jump out immediately
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_bash_err",
+      toolName: "bash",
+      arguments: { command: "pnpm test" },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_bash_err",
+      toolName: "bash",
+      arguments: { command: "pnpm test" },
+      outputText: "FAIL tests/csv.test.ts: expected BOM header",
+      isError: true,
+      durationMs: 210,
+    });
+
+    // 5. Post-tool conversational Answer streams live to txt_* on pure white canvas
+    await session.handleTurnEvent({ type: "text_start", contentIndex: 0 });
+    await session.handleTurnEvent({
+      type: "text_delta",
+      delta: "Initialized `evoclass_viewer` and updated `MEMORY.md`.",
+      fullText: "Initialized `evoclass_viewer` and updated `MEMORY.md`.",
+      contentIndex: 0,
+    });
+    await session.handleTurnEvent({
+      type: "text_end",
+      content: "Initialized `evoclass_viewer` and updated `MEMORY.md`.",
+      contentIndex: 0,
+    });
+
+    const finalCard = await session.complete(
+      "Initialized `evoclass_viewer` and updated `MEMORY.md`.",
     );
-    if (fullContent?.tag === "markdown") {
-      expect(fullContent.content).toBe(LONG_MULTISECTION_MARKDOWN);
+    assertValidCardV2Schema(finalCard);
+    expect(finalCard.header).toBeUndefined();
+    expect(finalCard.config?.streaming_mode).toBe(false);
+    expect(finalCard.config?.summary?.content).toContain("Initialized");
+
+    const finalJson = JSON.stringify(finalCard);
+    expect(finalJson).not.toContain("<path>");
+    expect(finalJson).not.toContain("tf_zoom_bar");
+    expect(finalJson).not.toContain("/home/zaber/");
+
+    // Chronological order: Thinking -> bash -> read -> edit -> write -> subagent -> error bash -> Answer
+    expect(finalCard.body.elements).toHaveLength(8);
+    const [elThink, elBash, elRead, elEdit, elWrite, elSub, elErr, elAnswer] =
+      finalCard.body.elements;
+
+    expect((elThink as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((elThink as CardKitV2CollapsiblePanel).header.title.content).toBe("Thought · 1.4s");
+
+    expect((elBash as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((elBash as CardKitV2CollapsiblePanel).header.title.content).toContain(
+      "✓ $ specovo-bot init evoclass_viewer --repo https://github.com/org/evoclass.git",
+    );
+    expect(JSON.stringify(elBash)).toContain("2>/dev/null");
+
+    expect((elRead as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((elRead as CardKitV2CollapsiblePanel).header.title.content).toBe(
+      "✓ read  $SKILLS/workflow/feishu-control/SKILL.md · 12ms",
+    );
+
+    expect((elEdit as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((elEdit as CardKitV2CollapsiblePanel).header.title.content).toBe(
+      "✓ edit  MEMORY.md · 8ms",
+    );
+    expect(JSON.stringify(elEdit)).toContain("- - Branch: main");
+    expect(JSON.stringify(elEdit)).toContain("+ - Branch: dev");
+
+    expect((elWrite as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((elWrite as CardKitV2CollapsiblePanel).header.title.content).toBe(
+      "✓ write  spec/grill.md · 9ms",
+    );
+
+    expect((elSub as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((elSub as CardKitV2CollapsiblePanel).header.title.content).toBe(
+      "✓ subagent · repo-census (sync) · 4.2s",
+    );
+
+    expect((elErr as CardKitV2CollapsiblePanel).expanded).toBe(true);
+    expect((elErr as CardKitV2CollapsiblePanel).header.title.content).toBe(
+      "✗ $ pnpm test · 210ms",
+    );
+    expect(JSON.stringify(elErr)).toContain("FAIL tests/csv.test.ts");
+
+    expect(elAnswer?.tag).toBe("markdown");
+    if (elAnswer?.tag === "markdown") {
+      expect(elAnswer.content).toBe(
+        "Initialized `evoclass_viewer` and updated `MEMORY.md`.",
+      );
     }
+
+    // Verify element-level delta streaming hit the thinking and text element_ids
+    expect(mock.streamedElements.some((s) => s.elementId === "thk_0")).toBe(true);
+    expect(mock.streamedElements.some((s) => s.elementId.startsWith("txt_"))).toBe(true);
+  });
+
+  it("coalesces earlier completed trace blocks when >50 blocks would exceed Feishu's 200-tag ceiling without losing trace content", () => {
+    const manyBlocks: StreamingTurnBlock[] = [];
+    for (let i = 0; i < 55; i += 1) {
+      manyBlocks.push({
+        id: `thk_${i * 2}`,
+        kind: "thinking",
+        status: "done",
+        content: `Reasoning trace step #${i + 1}`,
+        durationMs: 120,
+      });
+      const formatted = formatToolBlock({
+        toolName: "bash",
+        arguments: { command: `echo step-${i + 1}` },
+        outputText: `step-${i + 1}`,
+        status: "done",
+        durationMs: 25,
+      });
+      manyBlocks.push({
+        id: `tl_${i * 2 + 1}`,
+        kind: "tool",
+        toolCallId: `tc_${i}`,
+        toolName: "bash",
+        status: "done",
+        title: formatted.title,
+        detailMarkdown: formatted.detailMarkdown,
+        durationMs: 25,
+      });
+    }
+    manyBlocks.push({
+      id: "txt_999",
+      kind: "text",
+      status: "done",
+      content: "All 55 diagnostic commands succeeded.",
+    });
+
+    const card = buildStreamingReplyCard({
+      phase: "completed",
+      blocks: manyBlocks,
+      text: "All 55 diagnostic commands succeeded.",
+    });
+
+    assertValidCardV2Schema(card);
+    expect(countCardKitTagNodes(card)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+
+    const firstPanel = card.body.elements[0] as CardKitV2CollapsiblePanel;
+    expect(firstPanel.tag).toBe("collapsible_panel");
+    expect(firstPanel.element_id).toBe("trace_col");
+    expect(firstPanel.expanded).toBe(false);
+    expect(firstPanel.header.title.content).toMatch(/^Earlier trace \(\d+ steps\)$/);
+
+    // Earlier content is preserved inside the coalesced trace panel, not discarded!
+    const serialized = JSON.stringify(card);
+    expect(serialized).toContain("Reasoning trace step #1");
+    expect(serialized).toContain("echo step-1");
+    expect(serialized).toContain("echo step-55");
+    expect(serialized).toContain("All 55 diagnostic commands succeeded.");
   });
 });

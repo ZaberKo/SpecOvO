@@ -8,11 +8,14 @@ import { contentText, type Models } from '@earendil-works/pi-ai';
 import {
   AssistantEntry,
   Harness,
+  ToolTask,
   createRegistry,
   defineExtension,
   defineTool,
+  hook,
   type Conversation,
   type ModelRef,
+  type ToolExecutionResult,
   type ToolRegistration,
 } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
@@ -21,7 +24,7 @@ import { Type } from 'typebox';
 import {
   resolveWorkflowRoleRuntimeOptions,
   withRoleBaseUrlModels,
-  withStreamingTextObserver,
+  withStreamingTurnObserver,
 } from '../agents/orchestrator.js';
 import {
   buildGlobalAdminDmSystemPrompt,
@@ -35,6 +38,11 @@ import {
   defaultStreamingReplyFoldRegistry,
   type StreamingReplyFoldRegistry,
 } from '../feishu/cards/index.js';
+import {
+  formatToolBlock,
+  type DisplayPathRoots,
+  type StreamingTurnEventHandler,
+} from '../feishu/cards/streaming-card.js';
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import type {
@@ -82,6 +90,7 @@ interface ActiveDurableSession {
   currentTurnEnv: Record<string, string>;
   currentToolStepHandler?: (stepDescription: string) => Promise<void>;
   currentTextSnapshotHandler?: (fullTextSoFar: string) => void;
+  currentTurnEventHandler?: StreamingTurnEventHandler;
 }
 
 function supportsStreamingCards(client: FeishuSdkClient): boolean {
@@ -94,11 +103,26 @@ function supportsStreamingCards(client: FeishuSdkClient): boolean {
   );
 }
 
-function formatSafeToolStep(command: string): string {
-  const firstLine = command.split(/\r?\n/, 1)[0]?.trim() ?? '';
-  const sanitized = sanitizeFeishuErrorMessage(firstLine);
-  const clipped = sanitized.length > 72 ? `${sanitized.slice(0, 71)}…` : sanitized;
-  return clipped ? `Running: ${clipped}` : 'Running control command…';
+function extractBotToolResultText(result: ToolExecutionResult): string {
+  const parts: string[] = [];
+  if (Array.isArray(result.output)) {
+    for (const item of result.output) {
+      if (item && typeof item === 'object' && item.type === 'text' && typeof item.text === 'string') {
+        parts.push(item.text);
+      }
+    }
+  }
+  const combined = parts.join('\n').trim();
+  if (combined) {
+    return combined;
+  }
+  if (Array.isArray(result.diagnostics) && result.diagnostics.length > 0) {
+    return result.diagnostics
+      .map((diag) => diag.message)
+      .filter((msg) => typeof msg === 'string' && msg.trim().length > 0)
+      .join('\n');
+  }
+  return '';
 }
 
 function encodeSessionKey(raw: string): string {
@@ -477,7 +501,6 @@ export class FeishuBotSessionManager {
       }),
       execute: async (rawArgs) => {
         const args = rawArgs as { command: string; timeoutMs?: number };
-        await sessionRef.current?.currentToolStepHandler?.(formatSafeToolStep(args.command));
         const res = await executeScopedControlBash({
           command: args.command,
           specovoHome: this.store.homeDir,
@@ -508,7 +531,6 @@ export class FeishuBotSessionManager {
         }),
         execute: async (rawArgs) => {
           const args = rawArgs as { path: string; offset?: number; limit?: number };
-          await sessionRef.current?.currentToolStepHandler?.('Reading project MEMORY.md…');
           const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
           if (!resolved.ok) {
             return { output: [{ type: 'text', text: resolved.error }], isError: true };
@@ -534,7 +556,6 @@ export class FeishuBotSessionManager {
         }),
         execute: async (rawArgs) => {
           const args = rawArgs as { path: string; content: string };
-          await sessionRef.current?.currentToolStepHandler?.('Updating project MEMORY.md…');
           const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
           if (!resolved.ok) {
             return { output: [{ type: 'text', text: resolved.error }], isError: true };
@@ -572,7 +593,6 @@ export class FeishuBotSessionManager {
             oldText?: string;
             newText?: string;
           };
-          await sessionRef.current?.currentToolStepHandler?.('Editing project MEMORY.md…');
           const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
           if (!resolved.ok) {
             return { output: [{ type: 'text', text: resolved.error }], isError: true };
@@ -612,11 +632,94 @@ export class FeishuBotSessionManager {
       tools.push(scopedReadTool, scopedWriteTool, scopedEditTool);
     }
 
+    const toolStartTimes = new Map<string, number>();
+    const buildSessionPathRoots = (): DisplayPathRoots => {
+      const resolvedHome = path.resolve(this.store.homeDir);
+      const bound = params.unboundChatId
+        ? this.store.findProjectByChatId(params.unboundChatId)
+        : undefined;
+      return {
+        specovoHome: resolvedHome,
+        skillsDir: path.join(resolvedHome, 'skills'),
+        ...(bound
+          ? {
+              projectDir: this.store.paths.projectDir(bound.name),
+              repoPath: bound.repoPath,
+            }
+          : {}),
+      };
+    };
+
     const registry = createRegistry();
     registry.install(
       defineExtension({
         name: 'specovo-feishu-bot-session',
         tools,
+        hooks: [
+          hook(ToolTask, {
+            beforeTool: async (call) => {
+              if (call.parent) {
+                return undefined;
+              }
+              toolStartTimes.set(call.id, Date.now());
+              const active = sessionRef.current;
+              const pathRoots = buildSessionPathRoots();
+              if (active?.currentTurnEventHandler) {
+                try {
+                  await active.currentTurnEventHandler({
+                    type: 'tool_start',
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    arguments: call.arguments as Record<string, unknown>,
+                    pathRoots,
+                  });
+                } catch {
+                  // Never block tool execution due to a UI observer error.
+                }
+              } else if (active?.currentToolStepHandler) {
+                try {
+                  const formatted = formatToolBlock({
+                    toolName: call.name,
+                    arguments: call.arguments as Record<string, unknown>,
+                    status: 'running',
+                    pathRoots,
+                  });
+                  await active.currentToolStepHandler(formatted.title);
+                } catch {
+                  // Never block tool execution due to a UI observer error.
+                }
+              }
+              return undefined;
+            },
+            afterTool: async (call, result) => {
+              if (call.parent) {
+                return undefined;
+              }
+              const startedAt = toolStartTimes.get(call.id);
+              toolStartTimes.delete(call.id);
+              const durationMs =
+                startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
+              const active = sessionRef.current;
+              if (active?.currentTurnEventHandler) {
+                try {
+                  await active.currentTurnEventHandler({
+                    type: 'tool_end',
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    arguments: call.arguments as Record<string, unknown>,
+                    outputText: extractBotToolResultText(result),
+                    isError: Boolean(result.isError),
+                    ...(durationMs !== undefined ? { durationMs } : {}),
+                    pathRoots: buildSessionPathRoots(),
+                  });
+                } catch {
+                  // Never alter tool execution result due to a UI observer error.
+                }
+              }
+              return undefined;
+            },
+          }),
+        ],
       }),
     );
     registry.install(
@@ -636,8 +739,9 @@ export class FeishuBotSessionManager {
             globalConfig: this.store.readGlobalConfig(),
           });
           const resolved = resolveOrchestratorModel(this.models, eff.workflow.orchestrator).models;
-          return withStreamingTextObserver(
+          return withStreamingTurnObserver(
             resolved,
+            () => sessionRef.current?.currentTurnEventHandler,
             () => sessionRef.current?.currentTextSnapshotHandler,
           );
         },
@@ -696,6 +800,7 @@ export class FeishuBotSessionManager {
     instructions: string,
     onToolStep?: (stepDescription: string) => Promise<void>,
     onTextSnapshot?: (fullTextSoFar: string) => void,
+    onTurnEvent?: StreamingTurnEventHandler,
   ): Promise<string> {
     this.cancelIdleTimer(session);
     session.activeTurns += 1;
@@ -703,6 +808,7 @@ export class FeishuBotSessionManager {
     session.currentTurnEnv = turnEnv;
     session.currentToolStepHandler = onToolStep;
     session.currentTextSnapshotHandler = onTextSnapshot;
+    session.currentTurnEventHandler = onTurnEvent;
 
     // Refresh model, runtime options, and cwd on every turn for Global Config Card updates and host migrations.
     const effective = resolveEffectiveConfigFromLayers({
@@ -767,6 +873,7 @@ export class FeishuBotSessionManager {
       session.activeTurns = Math.max(0, session.activeTurns - 1);
       session.currentToolStepHandler = undefined;
       session.currentTextSnapshotHandler = undefined;
+      session.currentTurnEventHandler = undefined;
       if (this.sessions.get(session.key) === session) {
         this.armIdleTimer(session);
       }
@@ -790,6 +897,7 @@ export class FeishuBotSessionManager {
     readonly runTurn: (
       onToolStep: (stepDescription: string) => Promise<void>,
       onTextSnapshot: (fullTextSoFar: string) => void,
+      onTurnEvent: StreamingTurnEventHandler,
     ) => Promise<{ readonly text: string }>;
   }): Promise<string> {
     const client = this.getClient();
@@ -800,6 +908,7 @@ export class FeishuBotSessionManager {
         const { text } = await params.runTurn(
           async () => undefined,
           () => undefined,
+          async () => undefined,
         );
         const clean = text.trim();
         if (clean) {
@@ -897,9 +1006,14 @@ export class FeishuBotSessionManager {
         (fullTextSoFar: string) => {
           streamSession.streamTextThrottled(fullTextSoFar);
         },
+        async (event) => {
+          await streamSession.handleTurnEvent(event);
+        },
       );
       const finalText = text.trim() || 'Completed.';
-      await streamSession.streamText(finalText);
+      if (!streamSession.hasBlocks()) {
+        await streamSession.streamText(finalText);
+      }
       await streamSession.complete(finalText);
       return finalText;
     } catch (error) {
@@ -908,7 +1022,6 @@ export class FeishuBotSessionManager {
         error: error instanceof Error ? error.message : String(error),
       });
       const fallback = `Sorry, I couldn't process that right now (${sanitizeFeishuErrorMessage(error)}).`;
-      await streamSession.streamText(fallback).catch(() => undefined);
       await streamSession.complete(fallback).catch(() => undefined);
       return fallback;
     }
@@ -953,7 +1066,7 @@ export class FeishuBotSessionManager {
 
       return this.deliverStreamingTurn({
         target: { kind: 'dm', openId: dm.senderId },
-        runTurn: async (onToolStep, onTextSnapshot) => {
+        runTurn: async (onToolStep, onTextSnapshot, onTurnEvent) => {
           const session = await this.getOrOpenSession({
             key,
             storageDir,
@@ -967,6 +1080,7 @@ export class FeishuBotSessionManager {
             instructions,
             onToolStep,
             onTextSnapshot,
+            onTurnEvent,
           );
           return { text };
         },
@@ -1013,7 +1127,7 @@ export class FeishuBotSessionManager {
           threadId: turn.threadId,
           replyToMessageId: turn.rootMessageId,
         },
-        runTurn: async (onToolStep, onTextSnapshot) => {
+        runTurn: async (onToolStep, onTextSnapshot, onTurnEvent) => {
           const session = await this.getOrOpenSession({
             key,
             storageDir,
@@ -1028,6 +1142,7 @@ export class FeishuBotSessionManager {
             instructions,
             onToolStep,
             onTextSnapshot,
+            onTurnEvent,
           );
 
           const boundNow = this.store.findProjectByChatId(turn.chatId);

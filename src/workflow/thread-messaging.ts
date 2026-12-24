@@ -3,6 +3,10 @@ import {
   defaultStreamingReplyFoldRegistry,
   type StreamingReplyFoldRegistry,
 } from '../feishu/cards/index.js';
+import {
+  attachTurnEventObserver,
+  type StreamingTurnEventHandler,
+} from '../feishu/cards/streaming-card.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
 
@@ -59,6 +63,7 @@ export interface StreamOrchestratorTurnOptions<T extends { readonly replyText: s
   readonly runTurn: (
     onToolStep: (stepDescription: string) => Promise<void>,
     onTextSnapshot: (fullTextSoFar: string) => void,
+    onTurnEvent: StreamingTurnEventHandler,
   ) => Promise<T>;
 }
 
@@ -87,6 +92,7 @@ export async function streamOrchestratorTurnInThread<
     const result = await options.runTurn(
       async () => undefined,
       () => undefined,
+      async () => undefined,
     );
     if (anchorId && result.replyText.trim().length > 0) {
       await replyInThread(options.client, anchorId, result.replyText);
@@ -117,16 +123,22 @@ export async function streamOrchestratorTurnInThread<
     );
   }
 
+  const onTurnEvent: StreamingTurnEventHandler = async (event) => {
+    await session.handleTurnEvent(event);
+  };
+  const onToolStep = attachTurnEventObserver(
+    async (stepDescription: string) => {
+      await session.reportToolStep(stepDescription);
+    },
+    onTurnEvent,
+  );
+  const onTextSnapshot = (fullTextSoFar: string) => {
+    session.streamTextThrottled(fullTextSoFar);
+  };
+
   let result: T;
   try {
-    result = await options.runTurn(
-      async (stepDescription: string) => {
-        await session.reportToolStep(stepDescription);
-      },
-      (fullTextSoFar: string) => {
-        session.streamTextThrottled(fullTextSoFar);
-      },
-    );
+    result = await options.runTurn(onToolStep, onTextSnapshot, onTurnEvent);
   } catch (error) {
     const safeReason = sanitizeFeishuErrorMessage(error);
     await session
@@ -140,7 +152,9 @@ export async function streamOrchestratorTurnInThread<
   }
 
   const finalText = result.replyText.trim() || 'Completed.';
-  await session.streamText(finalText);
+  if (!session.hasBlocks()) {
+    await session.streamText(finalText);
+  }
   await session.complete(finalText);
   return result;
 }
