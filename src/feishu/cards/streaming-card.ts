@@ -69,33 +69,39 @@ export type StreamingTurnBlock =
 export type StreamingTurnEvent =
   | {
       readonly type: "thinking_start";
+      readonly streamId?: string;
       readonly contentIndex?: number;
     }
   | {
       readonly type: "thinking_delta";
       readonly delta: string;
       readonly fullThinking?: string;
+      readonly streamId?: string;
       readonly contentIndex?: number;
     }
   | {
       readonly type: "thinking_end";
       readonly content: string;
       readonly durationMs?: number;
+      readonly streamId?: string;
       readonly contentIndex?: number;
     }
   | {
       readonly type: "text_start";
+      readonly streamId?: string;
       readonly contentIndex?: number;
     }
   | {
       readonly type: "text_delta";
       readonly delta: string;
       readonly fullText?: string;
+      readonly streamId?: string;
       readonly contentIndex?: number;
     }
   | {
       readonly type: "text_end";
       readonly content: string;
+      readonly streamId?: string;
       readonly contentIndex?: number;
     }
   | {
@@ -1089,9 +1095,15 @@ export class StreamingReplyCardSession {
   private pathRoots?: DisplayPathRoots;
   private readonly toolSteps: string[] = [];
   private readonly blocks: MutableTurnBlock[] = [];
+  private readonly blocksByContentKey = new Map<
+    string,
+    MutableThinkingBlock | MutableTextBlock
+  >();
+  private currentImplicitRound = 0;
   private nextBlockSeq = 0;
   private readonly thinkingStartMs = new Map<string, number>();
   private currentText = "";
+  private eventQueue: Promise<void> = Promise.resolve();
   private writeQueue: Promise<void> = Promise.resolve();
   private lastElementPushAtMs = 0;
   private pendingElementTimer: NodeJS.Timeout | null = null;
@@ -1268,8 +1280,22 @@ export class StreamingReplyCardSession {
     };
   }
 
-  private closeOpenStreamingBlocks(): void {
+  private resolveBlockKey(
+    kind: "thinking" | "text",
+    streamId: string | undefined,
+    contentIndex: number | undefined,
+  ): string | undefined {
+    if (contentIndex === undefined) {
+      return undefined;
+    }
+    return `${streamId ?? `round_${this.currentImplicitRound}`}:${kind}:${contentIndex}`;
+  }
+
+  private closeOpenStreamingBlocks(exceptId?: string): void {
     for (const block of this.blocks) {
+      if (exceptId && block.id === exceptId) {
+        continue;
+      }
       if (block.kind === "thinking" && block.status === "streaming") {
         block.status = "done";
         const started = this.thinkingStartMs.get(block.id);
@@ -1360,27 +1386,65 @@ export class StreamingReplyCardSession {
    * `cardElement.content` calls on live thinking/text deltas.
    */
   async handleTurnEvent(event: StreamingTurnEvent): Promise<void> {
+    const next = this.eventQueue
+      .catch(() => undefined)
+      .then(() => this.processTurnEvent(event));
+    this.eventQueue = next;
+    return next;
+  }
+
+  private async processTurnEvent(event: StreamingTurnEvent): Promise<void> {
     if (!this.cardId || this.closed) {
       return;
     }
 
     if (event.type === "thinking_start") {
       this.clearPendingElementTimer();
+      const key = this.resolveBlockKey(
+        "thinking",
+        event.streamId,
+        event.contentIndex,
+      );
+      const existing = key ? this.blocksByContentKey.get(key) : undefined;
+      if (existing && existing.kind === "thinking") {
+        this.closeOpenStreamingBlocks(existing.id);
+        existing.status = "streaming";
+        if (!this.thinkingStartMs.has(existing.id)) {
+          this.thinkingStartMs.set(existing.id, Date.now());
+        }
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
       this.closeOpenStreamingBlocks();
       const id = `thk_${this.nextBlockSeq++}`;
       this.thinkingStartMs.set(id, Date.now());
-      this.blocks.push({
+      const block: MutableThinkingBlock = {
         id,
         kind: "thinking",
         status: "streaming",
         content: "",
-      });
+      };
+      if (key) {
+        this.blocksByContentKey.set(key, block);
+      }
+      this.blocks.push(block);
       await this.enqueueStructuralCardUpdate();
       return;
     }
 
     if (event.type === "thinking_delta") {
-      let active = this.findActiveStreamingBlock("thinking");
+      const key = this.resolveBlockKey(
+        "thinking",
+        event.streamId,
+        event.contentIndex,
+      );
+      const keyed = key ? this.blocksByContentKey.get(key) : undefined;
+      let active: MutableThinkingBlock | undefined =
+        keyed && keyed.kind === "thinking"
+          ? keyed
+          : event.contentIndex === undefined
+            ? this.findActiveStreamingBlock("thinking")
+            : undefined;
       let needsStructuralPush = false;
       if (!active) {
         this.clearPendingElementTimer();
@@ -1393,6 +1457,9 @@ export class StreamingReplyCardSession {
           status: "streaming",
           content: "",
         };
+        if (key) {
+          this.blocksByContentKey.set(key, active);
+        }
         this.blocks.push(active);
         needsStructuralPush = true;
       }
@@ -1413,7 +1480,18 @@ export class StreamingReplyCardSession {
 
     if (event.type === "thinking_end") {
       this.clearPendingElementTimer();
-      let active = this.findActiveStreamingBlock("thinking");
+      const key = this.resolveBlockKey(
+        "thinking",
+        event.streamId,
+        event.contentIndex,
+      );
+      const keyed = key ? this.blocksByContentKey.get(key) : undefined;
+      let active: MutableThinkingBlock | undefined =
+        keyed && keyed.kind === "thinking"
+          ? keyed
+          : event.contentIndex === undefined
+            ? this.findActiveStreamingBlock("thinking")
+            : undefined;
       if (!active) {
         if (!event.content.trim()) {
           return;
@@ -1426,20 +1504,28 @@ export class StreamingReplyCardSession {
           content: event.content,
           ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
         };
+        if (key) {
+          this.blocksByContentKey.set(key, active);
+        }
         this.blocks.push(active);
       } else {
         if (event.content) {
           active.content = event.content;
         }
         active.status = "done";
-        const started = this.thinkingStartMs.get(active.id);
-        active.durationMs =
-          event.durationMs ??
-          (started !== undefined ? Math.max(0, Date.now() - started) : undefined);
+        if (active.durationMs === undefined) {
+          const started = this.thinkingStartMs.get(active.id);
+          active.durationMs =
+            event.durationMs ??
+            (started !== undefined ? Math.max(0, Date.now() - started) : undefined);
+        }
         if (!active.content.trim()) {
           const idx = this.blocks.indexOf(active);
           if (idx !== -1) {
             this.blocks.splice(idx, 1);
+          }
+          if (key) {
+            this.blocksByContentKey.delete(key);
           }
         }
       }
@@ -1450,6 +1536,7 @@ export class StreamingReplyCardSession {
     if (event.type === "tool_start") {
       this.clearPendingElementTimer();
       this.closeOpenStreamingBlocks();
+      this.currentImplicitRound += 1;
       const effectiveRoots = event.pathRoots ?? this.pathRoots;
       const formatted = formatToolBlock({
         toolName: event.toolName,
@@ -1514,20 +1601,47 @@ export class StreamingReplyCardSession {
 
     if (event.type === "text_start") {
       this.clearPendingElementTimer();
+      const key = this.resolveBlockKey(
+        "text",
+        event.streamId,
+        event.contentIndex,
+      );
+      const existing = key ? this.blocksByContentKey.get(key) : undefined;
+      if (existing && existing.kind === "text") {
+        this.closeOpenStreamingBlocks(existing.id);
+        existing.status = "streaming";
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
       this.closeOpenStreamingBlocks();
       const id = `txt_${this.nextBlockSeq++}`;
-      this.blocks.push({
+      const block: MutableTextBlock = {
         id,
         kind: "text",
         status: "streaming",
         content: "",
-      });
+      };
+      if (key) {
+        this.blocksByContentKey.set(key, block);
+      }
+      this.blocks.push(block);
       await this.enqueueStructuralCardUpdate();
       return;
     }
 
     if (event.type === "text_delta") {
-      let active = this.findActiveStreamingBlock("text");
+      const key = this.resolveBlockKey(
+        "text",
+        event.streamId,
+        event.contentIndex,
+      );
+      const keyed = key ? this.blocksByContentKey.get(key) : undefined;
+      let active: MutableTextBlock | undefined =
+        keyed && keyed.kind === "text"
+          ? keyed
+          : event.contentIndex === undefined
+            ? this.findActiveStreamingBlock("text")
+            : undefined;
       let needsStructuralPush = false;
       if (!active) {
         this.clearPendingElementTimer();
@@ -1539,6 +1653,9 @@ export class StreamingReplyCardSession {
           status: "streaming",
           content: "",
         };
+        if (key) {
+          this.blocksByContentKey.set(key, active);
+        }
         this.blocks.push(active);
         needsStructuralPush = true;
       }
@@ -1558,7 +1675,18 @@ export class StreamingReplyCardSession {
 
     if (event.type === "text_end") {
       this.clearPendingElementTimer();
-      let active = this.findActiveStreamingBlock("text");
+      const key = this.resolveBlockKey(
+        "text",
+        event.streamId,
+        event.contentIndex,
+      );
+      const keyed = key ? this.blocksByContentKey.get(key) : undefined;
+      let active: MutableTextBlock | undefined =
+        keyed && keyed.kind === "text"
+          ? keyed
+          : event.contentIndex === undefined
+            ? this.findActiveStreamingBlock("text")
+            : undefined;
       if (!active) {
         if (!event.content.trim()) {
           return;
@@ -1570,6 +1698,9 @@ export class StreamingReplyCardSession {
           status: "done",
           content: event.content,
         };
+        if (key) {
+          this.blocksByContentKey.set(key, active);
+        }
         this.blocks.push(active);
         this.currentText = event.content;
         await this.enqueueStructuralCardUpdate();
@@ -1698,6 +1829,13 @@ export class StreamingReplyCardSession {
    * keeping failed tools expanded), disable `streaming_mode`, and push the final card.
    */
   async complete(finalText?: string): Promise<CardKitV2Card> {
+    while (true) {
+      const pending = this.eventQueue;
+      await pending.catch(() => undefined);
+      if (this.eventQueue === pending) {
+        break;
+      }
+    }
     this.clearPendingElementTimer();
     if (finalText !== undefined) {
       this.currentText = finalText;
@@ -1728,10 +1866,24 @@ export class StreamingReplyCardSession {
       }
 
       if (finalText !== undefined && finalText.trim().length > 0) {
-        const last = this.blocks[this.blocks.length - 1];
-        if (last && last.kind === "text") {
-          last.content = finalText;
-          last.status = "done";
+        let lastToolIdx = -1;
+        for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+          if (this.blocks[i]!.kind === "tool") {
+            lastToolIdx = i;
+            break;
+          }
+        }
+        let finalTextBlock: MutableTextBlock | undefined;
+        for (let i = this.blocks.length - 1; i > lastToolIdx; i -= 1) {
+          const candidate = this.blocks[i]!;
+          if (candidate.kind === "text") {
+            finalTextBlock = candidate;
+            break;
+          }
+        }
+        if (finalTextBlock) {
+          finalTextBlock.content = finalText;
+          finalTextBlock.status = "done";
         } else {
           this.blocks.push({
             id: `txt_${this.nextBlockSeq++}`,

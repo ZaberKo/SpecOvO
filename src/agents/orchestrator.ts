@@ -518,13 +518,25 @@ function extractToolResultText(result: ToolExecutionResult): string {
   return '';
 }
 
+let nextStreamObserverSeq = 0;
+
 function teeStreamForTurnEvents(
   source: AssistantMessageEventStream,
   onTurnEvent?: StreamingTurnEventHandler,
   onTextSnapshot?: (fullTextSoFar: string) => void,
 ): AssistantMessageEventStream {
   const out = createAssistantMessageEventStream();
+  const streamId = `stream_${++nextStreamObserverSeq}`;
   const thinkingStartedAt = new Map<number, number>();
+  const thinkingFrozenDurationMs = new Map<number, number>();
+  const freezeThinkingDurations = (): void => {
+    const now = Date.now();
+    for (const [idx, startedAt] of thinkingStartedAt) {
+      if (!thinkingFrozenDurationMs.has(idx)) {
+        thinkingFrozenDurationMs.set(idx, Math.max(0, now - startedAt));
+      }
+    }
+  };
   const emitTurnEvent = (event: StreamingTurnEvent): void => {
     if (!onTurnEvent) {
       return;
@@ -544,8 +556,10 @@ function teeStreamForTurnEvents(
       for await (const event of source) {
         if (event.type === 'thinking_start') {
           thinkingStartedAt.set(event.contentIndex, Date.now());
+          thinkingFrozenDurationMs.delete(event.contentIndex);
           emitTurnEvent({
             type: 'thinking_start',
+            streamId,
             contentIndex: event.contentIndex,
           });
         } else if (event.type === 'thinking_delta') {
@@ -554,31 +568,40 @@ function teeStreamForTurnEvents(
             block && block.type === 'thinking' ? block.thinking : undefined;
           emitTurnEvent({
             type: 'thinking_delta',
+            streamId,
             delta: event.delta,
             ...(fullThinking !== undefined ? { fullThinking } : {}),
             contentIndex: event.contentIndex,
           });
         } else if (event.type === 'thinking_end') {
           const startedAt = thinkingStartedAt.get(event.contentIndex);
+          const frozenDurationMs = thinkingFrozenDurationMs.get(event.contentIndex);
           thinkingStartedAt.delete(event.contentIndex);
+          thinkingFrozenDurationMs.delete(event.contentIndex);
           const durationMs =
-            startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
+            frozenDurationMs ??
+            (startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined);
           emitTurnEvent({
             type: 'thinking_end',
+            streamId,
             content: event.content,
             ...(durationMs !== undefined ? { durationMs } : {}),
             contentIndex: event.contentIndex,
           });
         } else if (event.type === 'text_start') {
+          freezeThinkingDurations();
           emitTurnEvent({
             type: 'text_start',
+            streamId,
             contentIndex: event.contentIndex,
           });
         } else if (event.type === 'text_delta') {
+          freezeThinkingDurations();
           const block = event.partial.content[event.contentIndex];
           const fullText = block && block.type === 'text' ? block.text : undefined;
           emitTurnEvent({
             type: 'text_delta',
+            streamId,
             delta: event.delta,
             ...(fullText !== undefined ? { fullText } : {}),
             contentIndex: event.contentIndex,
@@ -596,9 +619,12 @@ function teeStreamForTurnEvents(
         } else if (event.type === 'text_end') {
           emitTurnEvent({
             type: 'text_end',
+            streamId,
             content: event.content,
             contentIndex: event.contentIndex,
           });
+        } else if (event.type === 'toolcall_start' || event.type === 'toolcall_delta') {
+          freezeThinkingDurations();
         }
         out.push(event);
       }
