@@ -52,6 +52,7 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly sandbox?: BwrapSandbox;
   readonly bashExecutor?: SandboxedBashExecutor;
   readonly useHerdrSupervisor?: boolean;
+  readonly herdrSessionName?: string;
   readonly orchestrateLifecycleViaBot?: boolean;
   readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
@@ -259,6 +260,7 @@ export function createSpecovoWorkflowRuntime(
     ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
     bashExecutor,
     useHerdrSupervisor: effectiveUseHerdrSupervisor,
+    ...(options.herdrSessionName ? { herdrSessionName: options.herdrSessionName } : {}),
     orchestrateLifecycleViaBot: effectiveOrchestrateLifecycleViaBot,
     ...(options.dashboard ? { dashboard: options.dashboard } : {}),
     ...(options.getMirror ? { getMirror: options.getMirror } : {}),
@@ -358,7 +360,10 @@ export function createSpecovoWorkflowRuntime(
       ? worktreeManager.getArtifactsPath(project.name, task.slug)
       : undefined;
     const herdrController =
-      task && (task.stage === 'coding' || task.stage === 'verifying')
+      task &&
+      (task.stage === 'coding' ||
+        task.stage === 'verifying' ||
+        task.stage === 'outcome_review')
         ? await gate.ensureHerdrControllerIfActive(project.name, task.slug)
         : undefined;
     const effectiveMessageText =

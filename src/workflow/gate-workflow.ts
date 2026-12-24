@@ -2236,9 +2236,9 @@ export class GateWorkflowEngine {
 
   /**
    * Ensures a live `TaskHerdrSessionController` (`herdr --session specovo`) is started and
-   * attached to `Orchestrator` whenever the given workflow is actively in `coding` or
-   * `verifying` and `useHerdrSupervisor` is enabled (including after daemon restarts or
-   * Herdr idle reclamation).
+   * attached to `Orchestrator` whenever the given workflow is actively in `coding`,
+   * `verifying`, or `outcome_review` and `useHerdrSupervisor` is enabled (including after
+   * daemon restarts or Herdr idle reclamation).
    */
   public async ensureHerdrControllerIfActive(
     projectId: string,
@@ -2250,7 +2250,12 @@ export class GateWorkflowEngine {
     assertSafeIdentifier(projectId, 'projectId');
     assertSafeIdentifier(slug, 'slug');
     const task = this.store.getWorkflowState(projectId, slug);
-    if (!task || (task.stage !== 'coding' && task.stage !== 'verifying')) {
+    if (
+      !task ||
+      (task.stage !== 'coding' &&
+        task.stage !== 'verifying' &&
+        task.stage !== 'outcome_review')
+    ) {
       return undefined;
     }
     const project = this.store.readProjectConfig(projectId);
@@ -2270,9 +2275,7 @@ export class GateWorkflowEngine {
     const existing = this.taskHerdrControllers.get(key);
     if (existing) {
       existing.setIdleTimeoutMinutes(herdrIdleTimeoutMinutes);
-      if (!existing.isDaemonRunning()) {
-        await existing.ensureStarted();
-      }
+      await existing.ensureStarted();
       this.orchestrator.attachTaskHerdrController(project.name, task.threadId, existing);
       return existing;
     }
@@ -2281,6 +2284,7 @@ export class GateWorkflowEngine {
       specovoHome: this.store.homeDir,
       project,
       task,
+      ...(this.options.herdrSessionName ? { sessionName: this.options.herdrSessionName } : {}),
       worktreePath,
       artifactsDirPath: this.worktreeManager.getArtifactsPath(project.name, task.slug),
       skillsDirPath: this.store.paths.developmentSkillsDir,
@@ -2419,7 +2423,9 @@ export class GateWorkflowEngine {
     let herdrController: TaskHerdrSessionController | undefined;
     if (
       activeTask &&
-      (activeTask.stage === 'coding' || activeTask.stage === 'verifying') &&
+      (activeTask.stage === 'coding' ||
+        activeTask.stage === 'verifying' ||
+        activeTask.stage === 'outcome_review') &&
       this.options.useHerdrSupervisor
     ) {
       herdrController = await this.ensureTaskHerdrController(project, activeTask);

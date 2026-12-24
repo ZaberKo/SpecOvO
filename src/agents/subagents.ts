@@ -1080,6 +1080,10 @@ export async function startGenericSubagent(
       ? { effectiveDevelopment: options.effectiveDevelopment }
       : {}),
     herdrEnabled: Boolean(options.herdrController),
+    ...(options.herdrController &&
+    typeof options.herdrController.getWorkspaceBinding === 'function'
+      ? { herdrBinding: options.herdrController.getWorkspaceBinding() }
+      : {}),
     label: options.label ?? normalizedDescription,
   });
 

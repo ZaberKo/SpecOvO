@@ -1,16 +1,21 @@
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   GLOBAL_SPECOVO_HERDR_SESSION,
   TaskHerdrSessionController,
   buildUniqueHerdrAgentName,
+  buildUniqueHerdrReviewerPrefix,
   resolveHerdrBinary,
   type Config,
   type TaskAgentState,
 } from '../../src/agents/index.js';
+
+const execFileAsync = promisify(execFile);
 import {
   BwrapSandbox,
   SingleWorktreeManager,
@@ -211,17 +216,312 @@ describe('Task 5.1: Global Named Host Herdr Session (specovo), Per-Workflow Work
         slot: 'reviewer',
         reviewerRound: 2,
       });
+      const reviewerPrefix = buildUniqueHerdrReviewerPrefix({
+        projectId: 'very-long-project-alpha-service',
+        changeSlug: 'very-long-workflow-slug-feature-one',
+      });
 
       expect(coderNameA.length).toBeLessThanOrEqual(32);
       expect(coderNameB.length).toBeLessThanOrEqual(32);
       expect(reviewerName.length).toBeLessThanOrEqual(32);
       expect(coderNameA).not.toBe(coderNameB);
       expect(reviewerName).toMatch(/-r2$/);
+      expect(reviewerName).toBe(`${reviewerPrefix}2`);
+      expect(reviewerPrefix).toMatch(/^[a-z][a-z0-9_-]{0,31}$/);
       expect(coderNameA).toMatch(/^[a-z][a-z0-9_-]{0,31}$/);
+
+      expect(clientEnv).toMatchObject({
+        SPECOVO_HERDR_WORKSPACE_LABEL: `${project.name}/${wt.slug}`,
+        SPECOVO_HERDR_CODER_AGENT: coderNameA,
+        SPECOVO_HERDR_REVIEWER_PREFIX: reviewerPrefix,
+      });
+      expect(ctrl.getWorkspaceBinding()).toEqual({
+        sessionName: 'specovo',
+        workspaceLabel: `${project.name}/${wt.slug}`,
+        coderAgentName: coderNameA,
+        reviewerAgentPrefix: reviewerPrefix,
+      });
+
+      // Constructor resolves SPECOVO_HERDR_SESSION from env when options.sessionName is omitted.
+      const envScopedCtrl = new TaskHerdrSessionController({
+        specovoHome,
+        project,
+        task: {
+          slug: wt.slug,
+          project: project.name,
+          stage: 'coding',
+          threadId: 'omt_meta_env',
+          requesterId: 'ou_maint_1',
+        },
+        worktreePath: wt.worktreePath,
+        env: {
+          ...process.env,
+          SPECOVO_HERDR_SESSION: '  custom-env-session  ',
+        },
+      });
+      expect(envScopedCtrl.sessionName).toBe('custom-env-session');
+      expect(envScopedCtrl.getWorkspaceBinding().sessionName).toBe('custom-env-session');
     } finally {
       await fs.rm(tempRoot, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it('renames Tab 1 to "coder", populates getWorkspaceBinding() & getClientEnv() IDs, and self-heals after external workspace closure or external server stop/restart', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-herdr-heal-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const targetRepo = path.join(tempRoot, 'target-repo');
+    await initFixtureCodeRepo(targetRepo, 'main');
+
+    const herdrBin = resolveHerdrBinary();
+    const testSession = makeIsolatedSessionName('heal-ws');
+    const extSession = makeIsolatedSessionName('heal-ext');
+
+    const store = new SpecovoStore({ homeDir: specovoHome });
+    await store.initialize(
+      {
+        workflow: { orchestrator: { provider: 'anthropic', model: 'claude-sonnet-4-6' } },
+        development: { coder: { harness: 'claude', permission: 'auto' } },
+      },
+      { appId: 'cli_heal', globalAdmins: ['ou_admin_1'] },
+    );
+    const project = store.writeProjectConfig({
+      name: 'proj-heal',
+      repoPath: targetRepo,
+      chatId: 'oc_heal',
+      initialized: true,
+      maintainers: ['ou_maint_1'],
+      members: [],
+    });
+    const worktrees = new SingleWorktreeManager({ store });
+    const wt = await worktrees.provisionWorktree({ project, slug: 'heal-flow' });
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of [
+      'HERDR_SOCKET_PATH',
+      'HC_SOCKET',
+      'HERDR_CONFIG_PATH',
+      'HERDR_PANE_ID',
+      'HERDR_TAB_ID',
+      'HERDR_WORKSPACE_ID',
+      'HERDR_SESSION',
+    ]) {
+      delete cleanEnv[k];
+    }
+
+    const ctrl = new TaskHerdrSessionController({
+      specovoHome,
+      project,
+      task: {
+        slug: wt.slug,
+        project: project.name,
+        stage: 'coding',
+        threadId: 'omt_heal_1',
+        requesterId: 'ou_maint_1',
+      },
+      sessionName: testSession,
+      worktreePath: wt.worktreePath,
+      herdrBinary: herdrBin,
+      herdrIdleTimeoutMinutes: 0,
+      env: cleanEnv,
+    });
+
+    const extCtrl = new TaskHerdrSessionController({
+      specovoHome,
+      project,
+      task: {
+        slug: wt.slug,
+        project: project.name,
+        stage: 'coding',
+        threadId: 'omt_heal_ext',
+        requesterId: 'ou_maint_1',
+      },
+      sessionName: extSession,
+      worktreePath: wt.worktreePath,
+      herdrBinary: herdrBin,
+      herdrIdleTimeoutMinutes: 0,
+      env: cleanEnv,
+    });
+
+    let externalServerProc: ReturnType<typeof spawn> | undefined;
+
+    try {
+      // 1. ensureStarted() creates workspace, renames Tab 1 to 'coder', and populates binding & env.
+      const started = await ctrl.ensureStarted();
+      expect(started.workspaceId).toBeTruthy();
+
+      const binding1 = ctrl.getWorkspaceBinding();
+      const expectedCoderAgent = buildUniqueHerdrAgentName({
+        projectId: project.name,
+        changeSlug: wt.slug,
+        slot: 'coder',
+      });
+      const expectedReviewerPrefix = buildUniqueHerdrReviewerPrefix({
+        projectId: project.name,
+        changeSlug: wt.slug,
+      });
+      expect(binding1).toMatchObject({
+        sessionName: testSession,
+        workspaceLabel: `${project.name}/${wt.slug}`,
+        workspaceId: started.workspaceId,
+        coderAgentName: expectedCoderAgent,
+        reviewerAgentPrefix: expectedReviewerPrefix,
+      });
+      expect(binding1.coderTabId).toBeTruthy();
+      expect(binding1.coderPaneId).toBeTruthy();
+
+      expect(ctrl.getClientEnv()).toMatchObject({
+        HERDR_SESSION: testSession,
+        SPECOVO_HERDR_SESSION: testSession,
+        SPECOVO_HERDR_WORKSPACE_LABEL: `${project.name}/${wt.slug}`,
+        SPECOVO_HERDR_WORKSPACE_ID: binding1.workspaceId,
+        SPECOVO_HERDR_CODER_TAB_ID: binding1.coderTabId,
+        SPECOVO_HERDR_CODER_PANE_ID: binding1.coderPaneId,
+        SPECOVO_HERDR_CODER_AGENT: expectedCoderAgent,
+        SPECOVO_HERDR_REVIEWER_PREFIX: expectedReviewerPrefix,
+      });
+
+      const tabList1 = await execFileAsync(
+        herdrBin,
+        ['--session', testSession, 'tab', 'list', '--workspace', binding1.workspaceId!],
+        { env: cleanEnv, timeout: 5_000 },
+      );
+      const parsedTabs1 = JSON.parse(tabList1.stdout) as {
+        result?: { tabs?: Array<{ tab_id: string; label?: string }> };
+      };
+      const primaryTab1 = parsedTabs1.result?.tabs?.find((t) => t.tab_id === binding1.coderTabId);
+      expect(primaryTab1?.label).toBe('coder');
+
+      // 2. Self-heal if workspace is closed externally while the Herdr server remains running!
+      await execFileAsync(
+        herdrBin,
+        ['--session', testSession, 'workspace', 'close', binding1.workspaceId!],
+        { env: cleanEnv, timeout: 5_000 },
+      );
+      const healedWs = await ctrl.ensureStarted();
+      expect(healedWs.workspaceId).toBeTruthy();
+      expect(healedWs.workspaceId).not.toBe(binding1.workspaceId);
+
+      const binding2 = ctrl.getWorkspaceBinding();
+      expect(binding2.workspaceId).toBe(healedWs.workspaceId);
+      expect(binding2.coderTabId).toBeTruthy();
+      expect(binding2.coderPaneId).toBeTruthy();
+      expect(binding2.coderPaneId).not.toBe(binding1.coderPaneId);
+      expect(ctrl.getClientEnv()).toMatchObject({
+        SPECOVO_HERDR_WORKSPACE_ID: binding2.workspaceId,
+        SPECOVO_HERDR_CODER_TAB_ID: binding2.coderTabId,
+        SPECOVO_HERDR_CODER_PANE_ID: binding2.coderPaneId,
+      });
+
+      const tabList2 = await execFileAsync(
+        herdrBin,
+        ['--session', testSession, 'tab', 'list', '--workspace', binding2.workspaceId!],
+        { env: cleanEnv, timeout: 5_000 },
+      );
+      const parsedTabs2 = JSON.parse(tabList2.stdout) as {
+        result?: { tabs?: Array<{ tab_id: string; label?: string }> };
+      };
+      expect(
+        parsedTabs2.result?.tabs?.find((t) => t.tab_id === binding2.coderTabId)?.label,
+      ).toBe('coder');
+
+      // 3. Attach to an already-running external Herdr server (serverProcess === null),
+      // pre-create an unlabeled ('1') matching workspace to verify reuse renames it to 'coder',
+      // then stop that external server externally and verify ensureStarted() detects & recovers!
+      externalServerProc = spawn(herdrBin, ['--session', extSession, 'server'], {
+        cwd: os.tmpdir(),
+        env: cleanEnv,
+        detached: true,
+        stdio: 'ignore',
+      });
+      externalServerProc.unref();
+
+      const waitDeadline = Date.now() + 8_000;
+      while (Date.now() < waitDeadline) {
+        const statusRes = await execFileAsync(herdrBin, ['--session', extSession, 'status'], {
+          env: cleanEnv,
+          timeout: 2_000,
+        }).catch(() => ({ stdout: '' }));
+        if (statusRes.stdout.includes('status: running')) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 60));
+      }
+
+      // Pre-create workspace with default tab label '1' so extCtrl reuses it and renames tab to 'coder'.
+      await execFileAsync(
+        herdrBin,
+        [
+          '--session',
+          extSession,
+          'workspace',
+          'create',
+          '--label',
+          `${project.name}/${wt.slug}`,
+          '--cwd',
+          wt.worktreePath,
+          '--no-focus',
+        ],
+        { env: cleanEnv, timeout: 5_000 },
+      );
+
+      const extAttached = await extCtrl.ensureStarted();
+      expect(extAttached.workspaceId).toBeTruthy();
+      const extBinding1 = extCtrl.getWorkspaceBinding();
+      expect(extBinding1.coderTabId).toBeTruthy();
+      const extTabs1 = await execFileAsync(
+        herdrBin,
+        ['--session', extSession, 'tab', 'list', '--workspace', extBinding1.workspaceId!],
+        { env: cleanEnv, timeout: 5_000 },
+      );
+      const parsedExtTabs1 = JSON.parse(extTabs1.stdout) as {
+        result?: { tabs?: Array<{ tab_id: string; label?: string }> };
+      };
+      expect(
+        parsedExtTabs1.result?.tabs?.find((t) => t.tab_id === extBinding1.coderTabId)?.label,
+      ).toBe('coder');
+
+      // Externally stop the attached server while extCtrl still has cached startPromise & serverProcess === null.
+      await execFileAsync(herdrBin, ['session', 'stop', extSession], {
+        env: cleanEnv,
+        timeout: 5_000,
+      });
+
+      // Calling ensureStarted() MUST detect the dead external server, reset caches, restart, and re-provision!
+      const extHealed = await extCtrl.ensureStarted();
+      expect(extHealed.workspaceId).toBeTruthy();
+      expect(extCtrl.isDaemonRunning()).toBe(true);
+      const extBinding2 = extCtrl.getWorkspaceBinding();
+      expect(extBinding2.workspaceId).toBe(extHealed.workspaceId);
+      expect(extBinding2.coderTabId).toBeTruthy();
+      expect(extBinding2.coderPaneId).toBeTruthy();
+      const extTabs2 = await execFileAsync(
+        herdrBin,
+        ['--session', extSession, 'tab', 'list', '--workspace', extBinding2.workspaceId!],
+        { env: cleanEnv, timeout: 5_000 },
+      );
+      const parsedExtTabs2 = JSON.parse(extTabs2.stdout) as {
+        result?: { tabs?: Array<{ tab_id: string; label?: string }> };
+      };
+      expect(
+        parsedExtTabs2.result?.tabs?.find((t) => t.tab_id === extBinding2.coderTabId)?.label,
+      ).toBe('coder');
+    } finally {
+      await ctrl.dispose().catch(() => undefined);
+      await extCtrl.dispose().catch(() => undefined);
+      await TaskHerdrSessionController.stopGlobalSession(testSession, {
+        herdrBinary: herdrBin,
+        deleteSession: true,
+      });
+      await TaskHerdrSessionController.stopGlobalSession(extSession, {
+        herdrBinary: herdrBin,
+        deleteSession: true,
+      });
+      if (externalServerProc && externalServerProc.exitCode === null) {
+        externalServerProc.kill('SIGTERM');
+      }
+      await fs.rm(tempRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
 
   it('coordinates parallel workflows over one shared named host Herdr session, isolates each workflow into its own Workspace with Coder primary pane + fresh Reviewer tabs, allows bwrap Subagent to query it, and closes ONLY the disposed workflow Workspace', async () => {
     const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-herdr-shared-'));

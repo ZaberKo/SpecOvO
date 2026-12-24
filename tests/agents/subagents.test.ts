@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -628,9 +629,109 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       skillsDirPath: devSkillsDir,
     });
     expect(herdrCtrl.getClientEnv()).toMatchObject({
+      SPECOVO_HERDR_WORKSPACE_LABEL: 'proj-alpha/feat-csv',
       SPECOVO_ACTIVE_SPEC_ROOT: path.join(worktreeDir, 'spec'),
       SPECOVO_PROOF_ARTIFACTS_DIR: artifactsDir,
       SPECOVO_SKILLS_DIR: devSkillsDir,
     });
   });
+
+  it('injects live herdrBinding workspace/tab/pane/agent handles into Subagent system prompt and bash env', async () => {
+    const { faux, models, modelRef } = createFauxModels();
+    const testSession = `specovo-test-sub-bind-${crypto.randomBytes(4).toString('hex')}`;
+    const devSkillsDir = path.join(specovoHome, 'skills', 'development');
+    const herdrCtrl = new TaskHerdrSessionController({
+      specovoHome,
+      project: {
+        name: 'proj-alpha',
+        repoPath: repoDir,
+        maintainers: ['ou_m1'],
+        initialized: true,
+      },
+      task: {
+        slug: 'feat-csv',
+        project: 'proj-alpha',
+        stage: 'coding',
+        threadId: 'th-bind-1',
+        requesterId: 'ou_m1',
+      },
+      sessionName: testSession,
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
+      skillsDirPath: devSkillsDir,
+      herdrIdleTimeoutMinutes: 0,
+    });
+
+    const executedBash: SandboxedBashRequest[] = [];
+    let observedSystemPrompt = '';
+
+    faux.setResponses([
+      (ctx) => {
+        observedSystemPrompt = extractPromptAndTools(ctx).promptText;
+        return fauxAssistantMessage([fauxToolCall('bash', { command: 'echo check-herdr-env' })], {
+          stopReason: 'toolUse',
+        });
+      },
+      fauxAssistantMessage('Verified Herdr binding in prompt and bash env.'),
+    ]);
+
+    try {
+      await herdrCtrl.ensureStarted();
+      const binding = herdrCtrl.getWorkspaceBinding();
+      expect(binding.workspaceId).toBeTruthy();
+      expect(binding.coderTabId).toBeTruthy();
+      expect(binding.coderPaneId).toBeTruthy();
+      expect(binding.coderAgentName).toBeTruthy();
+      expect(binding.reviewerAgentPrefix).toBeTruthy();
+
+      const res = await runGenericSubagent({
+        id: 'sub888',
+        parentId: 'par888',
+        description: 'Inspect Herdr binding',
+        projectId: 'proj-alpha',
+        repoPath: repoDir,
+        worktreePath: worktreeDir,
+        artifactsDirPath: artifactsDir,
+        changeSlug: 'feat-csv',
+        task: 'Verify pre-provisioned Herdr workspace handles.',
+        mode: 'sync',
+        specovoHome,
+        models,
+        model: modelRef,
+        cwd: worktreeDir,
+        herdrController: herdrCtrl,
+        bashExecutor: async (req) => {
+          executedBash.push(req);
+          return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+        },
+      });
+
+      expect(res.answerText).toContain('Verified Herdr binding');
+      expect(observedSystemPrompt).toContain(`--session ${testSession}`);
+      expect(observedSystemPrompt).toContain(binding.workspaceId!);
+      expect(observedSystemPrompt).toContain(binding.workspaceLabel);
+      expect(observedSystemPrompt).toContain(binding.coderTabId!);
+      expect(observedSystemPrompt).toContain(binding.coderPaneId!);
+      expect(observedSystemPrompt).toContain(binding.coderAgentName!);
+      expect(observedSystemPrompt).toContain(binding.reviewerAgentPrefix!);
+
+      expect(executedBash).toHaveLength(1);
+      expect(executedBash[0]?.env).toMatchObject({
+        HERDR_ENV: '1',
+        HERDR_SESSION: testSession,
+        SPECOVO_HERDR_SESSION: testSession,
+        SPECOVO_HERDR_WORKSPACE_LABEL: binding.workspaceLabel,
+        SPECOVO_HERDR_WORKSPACE_ID: binding.workspaceId,
+        SPECOVO_HERDR_CODER_TAB_ID: binding.coderTabId,
+        SPECOVO_HERDR_CODER_PANE_ID: binding.coderPaneId,
+        SPECOVO_HERDR_CODER_AGENT: binding.coderAgentName,
+        SPECOVO_HERDR_REVIEWER_PREFIX: binding.reviewerAgentPrefix,
+      });
+    } finally {
+      await herdrCtrl.dispose().catch(() => undefined);
+      await TaskHerdrSessionController.stopGlobalSession(testSession, {
+        deleteSession: true,
+      });
+    }
+  }, 25_000);
 });

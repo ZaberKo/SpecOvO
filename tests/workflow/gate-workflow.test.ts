@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -7,7 +8,7 @@ import {
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
-import type { TaskHerdrSessionController } from '../../src/agents/index.js';
+import { TaskHerdrSessionController, type SandboxedBashRequest } from '../../src/agents/index.js';
 import { runGit } from '../../src/execution/index.js';
 import {
   APPROVAL_CARD_ACTIONS,
@@ -811,12 +812,14 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     });
     expect(sb.store.resolveEffectiveConfig('herdr-idle-proj').development.herdrIdleTimeoutMinutes).toBe(42);
 
+    const testSession = `specovo-test-gw-idle-${crypto.randomBytes(4).toString('hex')}`;
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
       models: sb.models,
       bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
       useHerdrSupervisor: true,
+      herdrSessionName: testSession,
     });
 
     try {
@@ -983,6 +986,9 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(ctrl2!.idleTimeoutMs).toBe(0);
     } finally {
       await runtime.dispose();
+      await TaskHerdrSessionController.stopGlobalSession(testSession, {
+        deleteSession: true,
+      });
     }
   }, 30_000);
 
@@ -2460,6 +2466,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     });
     await botControl.start();
 
+    const testSession = `specovo-test-gw-fast-${crypto.randomBytes(4).toString('hex')}`;
     const runtime = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
@@ -2468,6 +2475,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       models: sb.models,
       bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
       useHerdrSupervisor: true,
+      herdrSessionName: testSession,
     });
 
     let restartedUserRuntime: ReturnType<typeof createSpecovoWorkflowRuntime> | undefined;
@@ -2532,6 +2540,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         models: sb.models,
         bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
         useHerdrSupervisor: true,
+        herdrSessionName: testSession,
       });
       expect(
         restartedUserRuntime.orchestrator.getTaskHerdrController(
@@ -2575,6 +2584,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         models: sb.models,
         bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
         useHerdrSupervisor: true,
+        herdrSessionName: testSession,
       });
       expect(
         restartedMailboxRuntime.orchestrator.getTaskHerdrController(
@@ -2617,6 +2627,293 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await restartedUserRuntime?.dispose();
       await runtime.dispose();
       await botControl.close();
+      await TaskHerdrSessionController.stopGlobalSession(testSession, {
+        deleteSession: true,
+      });
     }
   }, 25_000);
+
+  it('wakes Herdr on outcome_review user turns (never intake/plan_review) and re-populates live Herdr workspace IDs before post-idle subagent_spawn & send_message', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'outcome-herdr-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    sb.store.writeProjectOverrideConfig('outcome-herdr-proj', {
+      workflow: {
+        subagent: {
+          provider: 'faux-auditor',
+          model: 'faux-auditor-model',
+          apiKeyEnvVar: 'FAUX_API_KEY',
+        },
+      },
+    });
+
+    const testSession = `specovo-test-gw-outcome-${crypto.randomBytes(4).toString('hex')}`;
+    const observedSubagentBashEnvs: Array<Readonly<Record<string, string>> | undefined> = [];
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async (req: SandboxedBashRequest) => {
+        if (req.callerRole === 'subagent_internal') {
+          observedSubagentBashEnvs.push(req.env);
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+      useHerdrSupervisor: true,
+      herdrSessionName: testSession,
+    });
+
+    let restartedOutcomeRuntime: ReturnType<typeof createSpecovoWorkflowRuntime> | undefined;
+
+    try {
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'outcome-herdr-proj',
+        slug: 'outcome-tweak',
+        threadId: 'omt_outcome_1',
+        rootMessageId: 'om_outcome_root',
+        requesterId: 'ou_maint_a',
+        title: 'Outcome Review Herdr Wake',
+      });
+
+      // 1. Pre-Apply turns (`intake` & `plan_review`) MUST NOT eagerly attach a Herdr controller.
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage('Answering intake question without Herdr.'),
+        fauxAssistantMessage('Answering plan review question without Herdr.'),
+      ]);
+
+      await runtime.handleRoutedTurn({
+        projectId: 'outcome-herdr-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_outcome_1',
+        rootMessageId: 'om_outcome_root',
+        messageId: 'om_outcome_intake_1',
+        senderId: 'ou_maint_a',
+        senderRole: 'Maintainer',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Clarifying scope during intake.',
+        rawText: 'Clarifying scope during intake.',
+        timestamp: new Date().toISOString(),
+      });
+      expect(
+        runtime.orchestrator.getTaskHerdrController('outcome-herdr-proj', 'omt_outcome_1'),
+      ).toBeUndefined();
+
+      sb.store.updateWorkflowState('outcome-herdr-proj', 'outcome-tweak', (cur) => ({
+        ...cur,
+        stage: 'plan_review',
+      }));
+      await runtime.handleRoutedTurn({
+        projectId: 'outcome-herdr-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_outcome_1',
+        rootMessageId: 'om_outcome_root',
+        messageId: 'om_outcome_plan_1',
+        senderId: 'ou_maint_a',
+        senderRole: 'Maintainer',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Tweaking plan wording.',
+        rawText: 'Tweaking plan wording.',
+        timestamp: new Date().toISOString(),
+      });
+      expect(
+        runtime.orchestrator.getTaskHerdrController('outcome-herdr-proj', 'omt_outcome_1'),
+      ).toBeUndefined();
+
+      // 2. Move workflow to `outcome_review` on disk and simulate a fresh post-restart runtime:
+      //    user turn MUST lazily attach & start Herdr with populated workspace IDs!
+      sb.store.updateWorkflowState('outcome-herdr-proj', 'outcome-tweak', (cur) => ({
+        ...cur,
+        stage: 'outcome_review',
+      }));
+
+      restartedOutcomeRuntime = createSpecovoWorkflowRuntime({
+        store: sb.store,
+        getClient: () => sb.feishu.client,
+        models: sb.models,
+        bashExecutor: async (req: SandboxedBashRequest) => {
+          if (req.callerRole === 'subagent_internal') {
+            observedSubagentBashEnvs.push(req.env);
+          }
+          return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+        },
+        useHerdrSupervisor: true,
+        herdrSessionName: testSession,
+      });
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage('Ready to inspect outcome review feedback.'),
+      ]);
+      await restartedOutcomeRuntime.handleRoutedTurn({
+        projectId: 'outcome-herdr-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_outcome_1',
+        rootMessageId: 'om_outcome_root',
+        messageId: 'om_outcome_rev_1',
+        senderId: 'ou_maint_a',
+        senderRole: 'Maintainer',
+        isBotMention: false,
+        isInitialization: false,
+        text: 'Can you tweak one edge case before I click Approve?',
+        rawText: 'Can you tweak one edge case before I click Approve?',
+        timestamp: new Date().toISOString(),
+      });
+
+      const outcomeCtrl = restartedOutcomeRuntime.orchestrator.getTaskHerdrController(
+        'outcome-herdr-proj',
+        'omt_outcome_1',
+      );
+      expect(outcomeCtrl).toBeDefined();
+      expect(outcomeCtrl!.isDaemonRunning()).toBe(true);
+      const initialBinding = outcomeCtrl!.getWorkspaceBinding();
+      expect(initialBinding.workspaceId).toBeTruthy();
+      expect(initialBinding.coderTabId).toBeTruthy();
+      expect(initialBinding.coderPaneId).toBeTruthy();
+
+      // 3. Simulate idle reclamation / external stop of the shared Herdr session, then run an
+      //    Orchestrator turn that calls `subagent_spawn`: `subagent_spawn` MUST call
+      //    `activeHerdr.ensureStarted()` BEFORE launching Subagent so Subagent gets live IDs!
+      await TaskHerdrSessionController.stopGlobalSession(testSession);
+      expect(outcomeCtrl!.isDaemonRunning()).toBe(false);
+
+      let spawnedSubagentId = '';
+      let subagentSystemPrompt1 = '';
+      let subagentSystemPrompt2 = '';
+
+      sb.fauxOrch.setResponses([
+        // Orchestrator turn 1: spawns Subagent after Herdr was stopped
+        fauxAssistantMessage(
+          [
+            fauxToolCall('subagent_spawn', {
+              description: 'Post-idle Coder tweak',
+              task: 'Apply quick edge-case tweak inside Herdr.',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        (ctx) => {
+          const toolMsg = JSON.stringify(ctx.messages.slice(-2));
+          const match = /\\"id\\":\\"([a-z0-9]{6})\\"/.exec(toolMsg);
+          if (match?.[1]) {
+            spawnedSubagentId = match[1];
+          }
+          return fauxAssistantMessage('Spawned subagent for tweak.');
+        },
+        // Mailbox completion wakeup for Subagent run 1
+        fauxAssistantMessage('Subagent finished first tweak.'),
+      ]);
+      sb.fauxAuditor.setResponses([
+        // Subagent run 1: captures prompt and executes bash
+        (ctx) => {
+          subagentSystemPrompt1 = JSON.stringify(ctx.messages.filter((m) => m.role === 'system'));
+          return fauxAssistantMessage([fauxToolCall('bash', { command: 'echo run1' })], {
+            stopReason: 'toolUse',
+          });
+        },
+        fauxAssistantMessage('Run 1 completed with live Herdr env.'),
+      ]);
+
+      await restartedOutcomeRuntime.orchestrator.handleThreadMessage({
+        projectConfig: sb.store.readProjectConfig('outcome-herdr-proj'),
+        threadId: 'omt_outcome_1',
+        senderId: 'ou_maint_a',
+        messageText: 'Spawn a subagent to apply the tweak.',
+        changeSlug: 'outcome-tweak',
+        worktreePath: restartedOutcomeRuntime.worktreeManager.getWorktreePath(
+          'outcome-herdr-proj',
+          'outcome-tweak',
+        ),
+      });
+      await restartedOutcomeRuntime.gate.whenIdle();
+
+      expect(spawnedSubagentId).toMatch(/^[a-z0-9]{6}$/);
+      expect(outcomeCtrl!.isDaemonRunning()).toBe(true);
+      const bindingAfterSpawn = outcomeCtrl!.getWorkspaceBinding();
+      expect(bindingAfterSpawn.workspaceId).toBeTruthy();
+      expect(bindingAfterSpawn.coderTabId).toBeTruthy();
+      expect(bindingAfterSpawn.coderPaneId).toBeTruthy();
+      expect(subagentSystemPrompt1).toContain(bindingAfterSpawn.workspaceId!);
+      expect(subagentSystemPrompt1).toContain(bindingAfterSpawn.coderPaneId!);
+      expect(observedSubagentBashEnvs).toHaveLength(1);
+      expect(observedSubagentBashEnvs[0]).toMatchObject({
+        HERDR_SESSION: testSession,
+        SPECOVO_HERDR_WORKSPACE_ID: bindingAfterSpawn.workspaceId,
+        SPECOVO_HERDR_CODER_TAB_ID: bindingAfterSpawn.coderTabId,
+        SPECOVO_HERDR_CODER_PANE_ID: bindingAfterSpawn.coderPaneId,
+        SPECOVO_HERDR_CODER_AGENT: bindingAfterSpawn.coderAgentName,
+        SPECOVO_HERDR_REVIEWER_PREFIX: bindingAfterSpawn.reviewerAgentPrefix,
+      });
+
+      // 4. Stop Herdr again, then have Orchestrator call `send_message` to resume the idle Subagent:
+      //    `send_message` MUST ALSO wake `activeHerdr.ensureStarted()` BEFORE resuming Subagent!
+      await TaskHerdrSessionController.stopGlobalSession(testSession);
+      expect(outcomeCtrl!.isDaemonRunning()).toBe(false);
+
+      sb.fauxOrch.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall('send_message', {
+              id: spawnedSubagentId,
+              message: 'Please run one more verification check in Herdr.',
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        fauxAssistantMessage('Sent follow-up message to subagent.'),
+        fauxAssistantMessage('Subagent finished resumed verification.'),
+      ]);
+      sb.fauxAuditor.setResponses([
+        (ctx) => {
+          subagentSystemPrompt2 = JSON.stringify(ctx.messages.filter((m) => m.role === 'system'));
+          return fauxAssistantMessage([fauxToolCall('bash', { command: 'echo run2' })], {
+            stopReason: 'toolUse',
+          });
+        },
+        fauxAssistantMessage('Run 2 completed after send_message Herdr wake.'),
+      ]);
+
+      await restartedOutcomeRuntime.orchestrator.handleThreadMessage({
+        projectConfig: sb.store.readProjectConfig('outcome-herdr-proj'),
+        threadId: 'omt_outcome_1',
+        senderId: 'ou_maint_a',
+        messageText: 'Ask the subagent to do one more check.',
+        changeSlug: 'outcome-tweak',
+        worktreePath: restartedOutcomeRuntime.worktreeManager.getWorktreePath(
+          'outcome-herdr-proj',
+          'outcome-tweak',
+        ),
+      });
+      await restartedOutcomeRuntime.gate.whenIdle();
+
+      expect(outcomeCtrl!.isDaemonRunning()).toBe(true);
+      const bindingAfterSend = outcomeCtrl!.getWorkspaceBinding();
+      expect(bindingAfterSend.workspaceId).toBeTruthy();
+      expect(bindingAfterSend.coderTabId).toBeTruthy();
+      expect(bindingAfterSend.coderPaneId).toBeTruthy();
+      expect(subagentSystemPrompt2).toContain(bindingAfterSend.workspaceId!);
+      expect(subagentSystemPrompt2).toContain(bindingAfterSend.coderPaneId!);
+      expect(observedSubagentBashEnvs).toHaveLength(2);
+      expect(observedSubagentBashEnvs[1]).toMatchObject({
+        HERDR_SESSION: testSession,
+        SPECOVO_HERDR_WORKSPACE_ID: bindingAfterSend.workspaceId,
+        SPECOVO_HERDR_CODER_TAB_ID: bindingAfterSend.coderTabId,
+        SPECOVO_HERDR_CODER_PANE_ID: bindingAfterSend.coderPaneId,
+        SPECOVO_HERDR_CODER_AGENT: bindingAfterSend.coderAgentName,
+        SPECOVO_HERDR_REVIEWER_PREFIX: bindingAfterSend.reviewerAgentPrefix,
+      });
+    } finally {
+      await restartedOutcomeRuntime?.dispose();
+      await runtime.dispose();
+      await TaskHerdrSessionController.stopGlobalSession(testSession, {
+        deleteSession: true,
+      });
+    }
+  }, 35_000);
 });

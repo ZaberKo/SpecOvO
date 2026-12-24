@@ -2229,6 +2229,13 @@ export class ThreadOrchestratorManager {
               active,
               'commit spec before spawning subagent',
             );
+            const activeHerdr = manager.getTaskHerdrController(
+              active.currentProjectConfig.name,
+              threadId,
+            );
+            if (activeHerdr && typeof activeHerdr.ensureStarted === 'function') {
+              await activeHerdr.ensureStarted();
+            }
             const record = await active.subagents.spawn({
               description: args.description,
               task: args.task,
@@ -2297,6 +2304,13 @@ export class ThreadOrchestratorManager {
               active,
               'commit spec before messaging subagent',
             );
+            const activeHerdr = manager.getTaskHerdrController(
+              active.currentProjectConfig.name,
+              threadId,
+            );
+            if (activeHerdr && typeof activeHerdr.ensureStarted === 'function') {
+              await activeHerdr.ensureStarted();
+            }
             const { record, mode } = await active.subagents.sendToChild({
               id: args.id,
               message: args.message,

@@ -26,6 +26,7 @@ import {
   type ResolvedDevelopmentRoleConfig,
   type TaskAgentState,
 } from './types.js';
+import type { HerdrPromptBinding } from './prompts.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -356,6 +357,33 @@ function sanitizeShortToken(raw: string, maxLen: number, fallback: string): stri
   return base;
 }
 
+function buildHerdrAgentBasePrefix(params: {
+  readonly projectId: string;
+  readonly changeSlug: string;
+}): string {
+  const rawProj = sanitizeShortToken(params.projectId, 6, 'proj');
+  const shortProj = /^[a-z]/.test(rawProj) ? rawProj : `p${rawProj.slice(0, 5)}`;
+  const shortSlug = sanitizeShortToken(params.changeSlug, 8, 'wf');
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${params.projectId}\0${params.changeSlug}`)
+    .digest('hex')
+    .slice(0, 4);
+  return `${shortProj}-${shortSlug}-${digest}`;
+}
+
+/**
+ * Generates the globally unique reviewer agent name prefix (`<shortProj>-<shortSlug>-<hash4>-r`)
+ * matching `buildUniqueHerdrAgentName(..., { slot: 'reviewer', reviewerRound: N })` so
+ * `${prefix}<N>` is always valid `[a-z][a-z0-9_-]{0,31}` and `<= 32` chars.
+ */
+export function buildUniqueHerdrReviewerPrefix(params: {
+  readonly projectId: string;
+  readonly changeSlug: string;
+}): string {
+  return assertValidHerdrAgentName(`${buildHerdrAgentBasePrefix(params)}-r`);
+}
+
 /**
  * Generates a globally unique `<= 32`-character live Herdr agent name
  * (`<shortProj>-<shortSlug>-<hash4>-c` / `-r<N>`) so parallel projects and workflows
@@ -369,15 +397,7 @@ export function buildUniqueHerdrAgentName(params: {
   readonly customName?: string;
   readonly disambiguator?: string;
 }): string {
-  const rawProj = sanitizeShortToken(params.projectId, 6, 'proj');
-  const shortProj = /^[a-z]/.test(rawProj) ? rawProj : `p${rawProj.slice(0, 5)}`;
-  const shortSlug = sanitizeShortToken(params.changeSlug, 8, 'wf');
-  const digest = crypto
-    .createHash('sha256')
-    .update(`${params.projectId}\0${params.changeSlug}`)
-    .digest('hex')
-    .slice(0, 4);
-  const prefix = `${shortProj}-${shortSlug}-${digest}`;
+  const prefix = buildHerdrAgentBasePrefix(params);
 
   let suffix: string;
   if (params.slot === 'reviewer') {
@@ -557,6 +577,8 @@ export class TaskHerdrSessionController {
   private readonly specRootPath: string;
   private readonly artifactsDirPath: string;
   private readonly skillsDirPath: string;
+  private readonly defaultCoderAgentName: string;
+  private readonly reviewerAgentPrefix: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly startupTimeoutMs: number;
   private readonly explicitIdleCheckIntervalMs?: number;
@@ -586,11 +608,21 @@ export class TaskHerdrSessionController {
     this.specovoHome = path.resolve(options.specovoHome);
     this.projectId = assertSafeSegment(options.project.name, 'project.name');
     this.changeSlug = assertSafeSegment(options.task.slug, 'task.slug');
+    this.baseEnv = options.env ?? process.env;
     this.sessionName = assertValidHerdrSessionName(
-      options.sessionName ?? GLOBAL_SPECOVO_HERDR_SESSION,
+      options.sessionName ??
+        (this.baseEnv.SPECOVO_HERDR_SESSION?.trim() || GLOBAL_SPECOVO_HERDR_SESSION),
     );
     this.workspaceLabel = `${this.projectId}/${this.changeSlug}`;
-    this.baseEnv = options.env ?? process.env;
+    this.defaultCoderAgentName = buildUniqueHerdrAgentName({
+      projectId: this.projectId,
+      changeSlug: this.changeSlug,
+      slot: 'coder',
+    });
+    this.reviewerAgentPrefix = buildUniqueHerdrReviewerPrefix({
+      projectId: this.projectId,
+      changeSlug: this.changeSlug,
+    });
     this.herdrBinary = resolveHerdrBinary(options.herdrBinary, this.baseEnv);
     this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
     this.explicitIdleCheckIntervalMs =
@@ -983,6 +1015,22 @@ export class TaskHerdrSessionController {
   }
 
   /**
+   * Returns the structured Herdr workspace/tab/pane/agent binding injected into `Subagent`'s
+   * system prompt so `Subagent` operates strictly within its pre-provisioned workspace scope.
+   */
+  public getWorkspaceBinding(): HerdrPromptBinding {
+    return {
+      sessionName: this.sessionName,
+      workspaceLabel: this.workspaceLabel,
+      ...(this._workspaceId ? { workspaceId: this._workspaceId } : {}),
+      ...(this.primaryTabId ? { coderTabId: this.primaryTabId } : {}),
+      ...(this.primaryPaneId ? { coderPaneId: this.primaryPaneId } : {}),
+      coderAgentName: this.defaultCoderAgentName,
+      reviewerAgentPrefix: this.reviewerAgentPrefix,
+    };
+  }
+
+  /**
    * Environment variables propagated to `Herdr` client calls, workflow workspaces/tabs, and
    * `Subagent`'s sandboxed `bash` tool so `herdr --session <sessionName>` reaches the shared
    * host session without forcing hidden `/tmp/spv-*` sockets (unless a custom test `socketPath`
@@ -993,6 +1041,12 @@ export class TaskHerdrSessionController {
       HERDR_ENV: '1',
       HERDR_SESSION: this.sessionName,
       SPECOVO_HERDR_SESSION: this.sessionName,
+      SPECOVO_HERDR_WORKSPACE_LABEL: this.workspaceLabel,
+      SPECOVO_HERDR_CODER_AGENT: this.defaultCoderAgentName,
+      SPECOVO_HERDR_REVIEWER_PREFIX: this.reviewerAgentPrefix,
+      ...(this._workspaceId ? { SPECOVO_HERDR_WORKSPACE_ID: this._workspaceId } : {}),
+      ...(this.primaryTabId ? { SPECOVO_HERDR_CODER_TAB_ID: this.primaryTabId } : {}),
+      ...(this.primaryPaneId ? { SPECOVO_HERDR_CODER_PANE_ID: this.primaryPaneId } : {}),
       SPECOVO_ACTIVE_SPEC_ROOT: this.specRootPath,
       SPECOVO_PROOF_ARTIFACTS_DIR: this.artifactsDirPath,
       SPECOVO_SKILLS_DIR: this.skillsDirPath,
@@ -1199,6 +1253,22 @@ export class TaskHerdrSessionController {
     }
 
     await session.startPromise;
+
+    if (!(await this.isSessionServerResponding(signal))) {
+      session.running = false;
+      session.startPromise = null;
+      session.serverProcess = null;
+      for (const ctrl of session.controllers) {
+        ctrl.resetWorkflowHandleCache();
+      }
+      session.startPromise = this.startOrAttachSharedServer(signal).catch((err) => {
+        session.startPromise = null;
+        session.running = false;
+        throw err;
+      });
+      await session.startPromise;
+    }
+
     this.idleReclaimed = false;
     this.reconcileSharedIdleMonitor();
 
@@ -1339,6 +1409,7 @@ export class TaskHerdrSessionController {
 
   private async listPanesRaw(
     signal?: AbortSignal,
+    workspaceId?: string,
   ): Promise<
     Array<{
       pane_id: string;
@@ -1354,27 +1425,60 @@ export class TaskHerdrSessionController {
         workspace_id?: string;
         agent_status?: string;
       }>;
-    }>(['pane', 'list'], {
+    }>(['pane', 'list', ...(workspaceId ? ['--workspace', workspaceId] : [])], {
       timeoutMs: 10_000,
       signal,
     });
     return res.panes ?? [];
   }
 
+  private async listTabsRaw(
+    signal?: AbortSignal,
+    workspaceId?: string,
+  ): Promise<
+    Array<{
+      tab_id: string;
+      label?: string;
+      workspace_id?: string;
+    }>
+  > {
+    const res = await this.runHerdrJsonCommand<{
+      tabs?: Array<{
+        tab_id: string;
+        label?: string;
+        workspace_id?: string;
+      }>;
+    }>(['tab', 'list', ...(workspaceId ? ['--workspace', workspaceId] : [])], {
+      timeoutMs: 10_000,
+      signal,
+    });
+    return res.tabs ?? [];
+  }
+
   /**
    * Ensures this workflow's dedicated Herdr Workspace (`--label "${projectId}/${changeSlug}"`)
-   * exists inside the shared `Herdr` session, reusing an already-open matching workspace when present.
+   * exists inside the shared `Herdr` session, reusing an already-open matching workspace when present,
+   * verifying cached handles against live panes, and labeling Tab 1 `'coder'`.
    */
   public async ensureWorkspace(
     signal?: AbortSignal,
     initialEnv?: Readonly<Record<string, string>>,
   ): Promise<{ workspaceId: string; primaryPaneId: string; primaryTabId?: string }> {
     if (this._workspaceId && this.primaryPaneId) {
-      return {
-        workspaceId: this._workspaceId,
-        primaryPaneId: this.primaryPaneId,
-        ...(this.primaryTabId ? { primaryTabId: this.primaryTabId } : {}),
-      };
+      const livePanes = await this.listPanesRaw(signal, this._workspaceId).catch(() => []);
+      if (livePanes.some((p) => p.pane_id === this.primaryPaneId)) {
+        return {
+          workspaceId: this._workspaceId,
+          primaryPaneId: this.primaryPaneId,
+          ...(this.primaryTabId ? { primaryTabId: this.primaryTabId } : {}),
+        };
+      }
+      this._workspaceId = null;
+      this.primaryPaneId = null;
+      this.primaryTabId = null;
+      this.primaryPaneClaimed = false;
+      this.sessionHandles.clear();
+      this.sessionAliases.clear();
     }
     if (this.workspacePromise) {
       return this.workspacePromise;
@@ -1388,12 +1492,27 @@ export class TaskHerdrSessionController {
       const existingWorkspaces = await this.listWorkspacesRaw(signal);
       const matching = existingWorkspaces.find((ws) => ws.label === this.workspaceLabel);
       if (matching?.workspace_id) {
-        const panes = await this.listPanesRaw(signal);
-        const wsPane = panes.find((p) => p.workspace_id === matching.workspace_id);
+        const panes = await this.listPanesRaw(signal, matching.workspace_id);
+        const tabs = await this.listTabsRaw(signal, matching.workspace_id).catch(() => []);
+        const preferredTab =
+          tabs.find((t) => t.label === 'coder') ?? tabs.find((t) => t.label === '1');
+        const wsPane =
+          (preferredTab ? panes.find((p) => p.tab_id === preferredTab.tab_id) : undefined) ??
+          panes.find((p) => p.workspace_id === matching.workspace_id) ??
+          panes[0];
         if (wsPane?.pane_id) {
           this._workspaceId = matching.workspace_id;
           this.primaryPaneId = wsPane.pane_id;
           this.primaryTabId = wsPane.tab_id ?? null;
+          if (wsPane.tab_id) {
+            const matchedTab = tabs.find((t) => t.tab_id === wsPane.tab_id);
+            if (matchedTab && matchedTab.label === '1') {
+              await this.runHerdrCommand(['tab', 'rename', wsPane.tab_id, 'coder'], {
+                timeoutMs: 5_000,
+                signal,
+              }).catch(() => undefined);
+            }
+          }
           return {
             workspaceId: matching.workspace_id,
             primaryPaneId: wsPane.pane_id,
@@ -1434,9 +1553,17 @@ export class TaskHerdrSessionController {
         signal,
       });
 
+      const createdTabId = created.tab?.tab_id ?? created.root_pane.tab_id;
+      if (createdTabId) {
+        await this.runHerdrCommand(['tab', 'rename', createdTabId, 'coder'], {
+          timeoutMs: 5_000,
+          signal,
+        }).catch(() => undefined);
+      }
+
       this._workspaceId = created.workspace.workspace_id;
       this.primaryPaneId = created.root_pane.pane_id;
-      this.primaryTabId = created.tab?.tab_id ?? created.root_pane.tab_id ?? null;
+      this.primaryTabId = createdTabId ?? null;
       this.primaryPaneClaimed = false;
 
       return {

@@ -188,6 +188,8 @@ export interface GateWorkflowEngineOptions {
   readonly bashExecutor?: SandboxedBashExecutor;
   /** Runs the generic `pi-durable` `Subagent` driving task-scoped `Herdr` panes. */
   readonly useHerdrSupervisor?: boolean;
+  /** Optional named host `Herdr` session override (defaults to `'specovo'`; useful for test isolation). */
+  readonly herdrSessionName?: string;
   /**
    * When true (default), `Orchestrator` drives the full post-approval lifecycle
    * (`spec-apply` -> `spec-verify` -> `specovo-bot card approval` -> `spec-sync`).
