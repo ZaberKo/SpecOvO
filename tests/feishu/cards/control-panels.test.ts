@@ -2442,4 +2442,89 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(store.readProjectConfig("demo-app").dashboardCardId).toBe(ensured.cardId);
     expect(mock.updatedCards.get(ensured.cardId)?.length).toBe(1);
   });
+
+  it("never blocks CONFIRM_ABANDON or CONFIRM_REVERT card callbacks on slow Board Cloud Doc syncs and bumps pinned sequence", async () => {
+    const { store } = makeSeededStore("dashboard-nonblocking-sync");
+    const mock = createPanelMockClient();
+
+    let releaseSlowSync!: () => void;
+    let slowSyncStarted = 0;
+    let blockDocSync = false;
+
+    const fakeBoardDocSync = {
+      getBoardDocUrl: () => "https://feishu.cn/docx/cached_board_doc",
+      syncProjectBoard: vi.fn(async () => {
+        slowSyncStarted += 1;
+        if (blockDocSync) {
+          await new Promise<void>((resolve) => {
+            releaseSlowSync = resolve;
+          });
+        }
+        return {
+          boardDocToken: "cached_board_doc",
+          boardDocUrl: "https://feishu.cn/docx/cached_board_doc",
+        };
+      }),
+    };
+
+    store.writeWorkflowState(makeTask({ slug: "fast-abandon", stage: "intake" }));
+    store.writeWorkflowState(
+      makeTask({ slug: "fast-revert", stage: "merged", codeCommitSha: "abcdef123456" }),
+    );
+
+    const dashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+      boardDocSync: fakeBoardDocSync as never,
+      onAbandonTask: async (projectId, slug) => {
+        store.updateWorkflowState(projectId, slug, (cur) => ({ ...cur, stage: "abandoned" }));
+      },
+      onPairedRevert: async ({ projectId, taskSlug }) => {
+        store.updateWorkflowState(projectId, taskSlug, (cur) => ({ ...cur, stage: "reverted" }));
+        return { ok: true, revertCodeCommitSha: "rev987654" };
+      },
+    });
+
+    const ensured = await dashboard.ensureProjectDashboard("demo-app");
+    blockDocSync = true;
+
+    // CONFIRM_ABANDON must resolve immediately without waiting for slow Board Cloud Doc sync!
+    const abandonRes = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: ensured.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.CONFIRM_ABANDON,
+          taskSlug: "fast-abandon",
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(abandonRes.toast?.type).toBe("success");
+    expect(JSON.stringify(abandonRes.card?.data)).toContain("https://feishu.cn/docx/cached_board_doc");
+    expect(slowSyncStarted).toBe(2);
+    releaseSlowSync();
+
+    // CONFIRM_REVERT must also resolve immediately without waiting for slow Board Cloud Doc sync!
+    const revertRes = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: ensured.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.CONFIRM_REVERT,
+          taskSlug: "fast-revert",
+          tab: "history",
+          page: 1,
+        },
+      },
+    });
+    expect(revertRes.toast?.type).toBe("success");
+    expect(JSON.stringify(revertRes.card?.data)).toContain("https://feishu.cn/docx/cached_board_doc");
+    expect(slowSyncStarted).toBe(3);
+    releaseSlowSync();
+  });
 });

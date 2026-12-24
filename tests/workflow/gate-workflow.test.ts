@@ -1150,9 +1150,9 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
       expect(approveAfterRestart.toast?.type).toBe('success');
+      expect(JSON.stringify(approveAfterRestart.card?.data)).toContain('Approved by');
       await runtime2.gate.whenIdle();
       expect(sb.store.readWorkflowState('restart-proj', 'restart-plan').stage).toBe('coding');
-      expect(JSON.stringify(sb.feishu.cards.get(planApprovalCardId))).toContain('Approved by');
 
       // 3. Maintainer clicks [ Retry ] on pre-restart blocked Progress Card -> lazily re-hydrates & retries!
       const retryAfterRestart = await runtime2.handleCardAction({
@@ -1348,6 +1348,17 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(merged.codeCommitSha).toBeTruthy();
       expect(sb.feishu.unpinnedMessageIds).toContain(merged.progressMessageId);
       await expect(fs.access(wt)).rejects.toThrow();
+
+      // Zero-code spec-only Workflow Card accurately renders spec-only stepper and emits ZERO hardcoded English text spam
+      const mergedProgressCardJson = JSON.stringify(sb.feishu.cards.get(merged.progressCardId!));
+      expect(mergedProgressCardJson).toContain(
+        "<font color='grey'>– Coding & Verification (spec-only)</font>",
+      );
+      expect(
+        sb.feishu.threadReplies.some((r) =>
+          (r.text ?? '').includes('has been synced and merged cleanly'),
+        ),
+      ).toBe(false);
 
       // Main-group headerless Merged Delivery Card was broadcast to project.chatId (`oc_export_group`)!
       const mergedBroadcast = sb.feishu.dmMessages.find(
@@ -1575,6 +1586,169 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(sb.feishu.unpinnedMessageIds).toContain('om_stale_card_msg');
     } finally {
       await runtimeFresh.dispose();
+    }
+  }, 25_000);
+
+  it('preserves tasks.md checklist on code-bearing Merged Workflow Card and self-heals post-restart clicks on already-resolved Approval Cards', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'merged-heal-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    const runtime1 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    let planSessionId = '';
+    let planMsgId = '';
+
+    try {
+      await runtime1.gate.startWorkflowIntake({
+        projectId: 'merged-heal-proj',
+        slug: 'code-checklist-merge',
+        threadId: 'omt_merge_chk_1',
+        rootMessageId: 'om_merge_chk_root',
+        requesterId: 'ou_member_1',
+        requesterName: 'Alice Dev',
+        title: 'Add Waveform Zoom',
+      });
+      const wt = runtime1.worktreeManager.getWorktreePath(
+        'merged-heal-proj',
+        'code-checklist-merge',
+      );
+      await writeChangeFilesInWorktree({
+        worktreePath: wt,
+        slug: 'code-checklist-merge',
+        proposalMd: '# Proposal\n\nAdd waveform zoom.\n',
+        tasksMd: [
+          '# Tasks',
+          '- [x] 1.1 Build zoom state store',
+          '- [x] 1.2 Wire wheel & pinch gestures',
+          '- [x] 1.3 Render zoomed waveform canvas',
+          '- [x] 1.4 Verify 60fps zoom tests',
+        ].join('\n'),
+        deltaSpecs: {
+          'ui/waveform.md': '# Waveform\n\nSupport 1x-16x zoom.\n',
+        },
+      });
+      await runGit(wt, ['add', '-A']);
+      await runGit(wt, ['commit', '-m', 'feat(code-checklist-merge): complete tasks']);
+
+      const planRes = await runtime1.gate.submitApprovalFromJson({
+        projectId: 'merged-heal-proj',
+        slug: 'code-checklist-merge',
+        phase: 'plan',
+        replyToMessageId: 'om_merge_chk_root',
+        submission: {
+          title: 'Add Waveform Zoom',
+          goal: 'Add smooth 1x-16x zoom controls to the waveform timeline.',
+          items: [
+            {
+              id: 'zoom_cap',
+              tier: 'green',
+              takeaway: 'Cap waveform zoom between 1x and 16x',
+              key: 'Keeps canvas memory bounded.',
+              full: 'Zoom clamps cleanly to [1, 16].',
+            },
+          ],
+        },
+      });
+      planSessionId = planRes.approvalSessionId;
+      planMsgId = planRes.approvalCardMessageId ?? '';
+
+      // Mark gate1 & gate2 approved and merge into develop, then call finishWorkflow
+      sb.store.updateWorkflowState('merged-heal-proj', 'code-checklist-merge', (cur) => ({
+        ...cur,
+        stage: 'merging',
+        approvalState: {
+          gate1: {
+            status: 'approved',
+            approved: true,
+            approvedBy: 'ou_maint_a',
+            approvedByName: 'Bob Maintainer',
+            approvedAt: new Date().toISOString(),
+          },
+          gate2: {
+            status: 'approved',
+            approved: true,
+            approvedBy: 'ou_maint_a',
+            approvedByName: 'Bob Maintainer',
+            approvedAt: new Date().toISOString(),
+          },
+        },
+      }));
+
+      await runGit(sb.targetRepoPath, ['checkout', 'develop']);
+      await runGit(sb.targetRepoPath, [
+        'merge',
+        '--no-ff',
+        'specovo/code-checklist-merge',
+        '-m',
+        'merge(code-checklist-merge): merge waveform zoom',
+      ]);
+
+      const merged = await runtime1.gate.finishWorkflow({
+        projectId: 'merged-heal-proj',
+        slug: 'code-checklist-merge',
+        operatorId: 'ou_maint_a',
+      });
+      expect(merged.stage).toBe('merged');
+
+      const mergedCardJson = JSON.stringify(sb.feishu.cards.get(merged.progressCardId!));
+      expect(mergedCardJson).toContain('Coding (4/4 tasks)');
+      expect(mergedCardJson).toContain('Tasks (4 / 4)');
+      expect(mergedCardJson).not.toContain('spec-only');
+      expect(
+        sb.feishu.threadReplies.some((r) =>
+          (r.text ?? '').includes('has been synced and merged cleanly'),
+        ),
+      ).toBe(false);
+    } finally {
+      await runtime1.dispose();
+    }
+
+    // Fresh post-restart runtime: clicking the old Plan Approval Card on an already-merged workflow
+    // self-heals by returning the locked Approved card from review-plan-r1.json on disk!
+    const runtime2 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      lazyChangeIntake: true,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+    try {
+      const healed = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
+        context: { open_message_id: planMsgId },
+        action: {
+          value: {
+            approvalSessionId: planSessionId,
+            projectId: 'merged-heal-proj',
+            taskSlug: 'code-checklist-merge',
+            phase: 'plan',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
+          },
+        },
+      });
+      expect(healed.toast?.type).toBe('info');
+      expect(healed.toast?.content).toContain('Already approved by Bob Maintainer');
+      expect(healed.card?.type).toBe('raw');
+      const healedJson = JSON.stringify(healed.card?.data);
+      expect(healedJson).toContain("<text_tag color='green'>Approved</text_tag>");
+      expect(healedJson).toContain('Reviewed Items (1)');
+      expect(healedJson).toContain("<font color='green'>✓</font> **Approved by Bob Maintainer**");
+      expect(healedJson).not.toContain('btn_locked_status');
+      expect(healedJson).not.toContain('btn_approve');
+    } finally {
+      await runtime2.dispose();
     }
   }, 25_000);
 });

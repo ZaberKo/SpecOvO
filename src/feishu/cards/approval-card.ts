@@ -272,7 +272,7 @@ function buildTopBarPresentation(params: {
     return {
       phaseTitle,
       summaryTitle,
-      statusTag: { label: `Superseded by R${params.supersededByRound}`, color: "neutral" },
+      statusTag: { label: "Superseded", color: "neutral" },
     };
   }
   if (params.resolution) {
@@ -475,45 +475,36 @@ export function buildMaintainerApprovalCard(
       borderColor:
         params.supersededByRound !== undefined
           ? "grey"
-          : riskTier === "red"
-            ? "red"
-            : riskTier === "yellow"
-              ? "orange"
-              : "grey",
+          : params.resolution
+            ? params.resolution.decision === "Approved"
+              ? "green"
+              : "orange"
+            : riskTier === "red"
+              ? "red"
+              : riskTier === "yellow"
+                ? "orange"
+                : "grey",
       elements: leadElements,
     }),
   );
 
-  // 2. Superseded State (buttons disabled, stale card permanently locked)
+  const yellowItems = resolveYellowCheckerItems({
+    reviewSubmission: params.reviewSubmission,
+    flaggedDecisions: params.flaggedDecisions,
+  });
+  const greenItems = resolveGreenItems({
+    reviewSubmission: params.reviewSubmission,
+    l1DecisionHeadlines: params.l1DecisionHeadlines,
+  });
+
+  // 2. Superseded State (clean 1-line pointer; zero interactive buttons or redundant disabled button)
   if (params.supersededByRound !== undefined) {
     const supersededText = `Superseded by Round ${params.supersededByRound}`;
     elements.push({
       tag: "markdown",
       element_id: "appr_sup_msg",
       text_size: "notation",
-      content: `**${supersededText}** — review and act on the latest approval card below.`,
-    });
-    elements.push({
-      tag: "column_set",
-      element_id: "appr_sup_row",
-      flex_mode: "none",
-      horizontal_spacing: "small",
-      columns: [
-        {
-          tag: "column",
-          width: "auto",
-          elements: [
-            {
-              tag: "button",
-              element_id: "btn_superseded",
-              disabled: true,
-              type: "default",
-              size: "tiny",
-              text: { tag: "plain_text", content: supersededText },
-            },
-          ],
-        },
-      ],
+      content: `<font color='grey'>${supersededText} — use the latest approval card below</font>`,
     });
 
     return finalizeApprovalCard({
@@ -522,17 +513,52 @@ export function buildMaintainerApprovalCard(
     });
   }
 
-  // 3. Resolved / Locked State
+  // 3. Resolved / Locked State (collapsed Reviewed Items + crisp status line; zero duplicate disabled button)
   if (params.resolution) {
+    const reviewedBullets: string[] = [];
+    for (const item of yellowItems) {
+      const clean = item.label.replace(/^[🔴🟡🟢]\s*/u, "").trim();
+      if (clean) {
+        reviewedBullets.push(`- ${escapeCardMarkdownText(clean)}`);
+      }
+    }
+    for (const item of greenItems) {
+      const clean = item.takeaway.replace(/^[🔴🟡🟢]\s*/u, "").trim();
+      if (clean) {
+        reviewedBullets.push(`- ${escapeCardMarkdownText(clean)}`);
+      }
+    }
+    if (reviewedBullets.length > 0) {
+      elements.push(
+        buildStyledCollapsiblePanel({
+          elementId: "appr_rev_items",
+          title: `Reviewed Items (${reviewedBullets.length})`,
+          expanded: false,
+          elements: [
+            {
+              tag: "markdown",
+              element_id: "appr_rev_items_md",
+              text_size: "notation",
+              content: reviewedBullets.join("\n"),
+            },
+          ],
+        }),
+      );
+    }
+
     const isLegacyDm =
       params.resolution.source === "dm_card" ||
       (params.resolution.source === undefined && deliveryMode === "dm");
+    const isApproved = params.resolution.decision === "Approved";
     const lockLabel = isLegacyDm
       ? `Handled by ${params.resolution.handledByName}: ${params.resolution.decision}`
-      : params.resolution.decision === "Approved"
+      : isApproved
         ? `Approved by ${params.resolution.handledByName}`
         : `Changes Requested by ${params.resolution.handledByName}`;
 
+    const statusIcon = isApproved
+      ? "<font color='green'>✓</font>"
+      : "<font color='orange'>↺</font>";
     const remarkLine = params.resolution.remark?.trim()
       ? `\nNote: ${escapeCardMarkdownText(params.resolution.remark.trim())}`
       : "";
@@ -544,32 +570,7 @@ export function buildMaintainerApprovalCard(
     elements.push({
       tag: "markdown",
       element_id: "approval_locked_msg",
-      content: `**${escapeCardMarkdownText(lockLabel)}**${remarkLine}${commentsLine}`,
-    });
-    elements.push({
-      tag: "column_set",
-      element_id: "approval_locked_row",
-      flex_mode: "none",
-      horizontal_spacing: "small",
-      columns: [
-        {
-          tag: "column",
-          width: "auto",
-          elements: [
-            {
-              tag: "button",
-              element_id: "btn_locked_status",
-              disabled: true,
-              type: "default",
-              size: "tiny",
-              text: {
-                tag: "plain_text",
-                content: lockLabel,
-              },
-            },
-          ],
-        },
-      ],
+      content: `${statusIcon} **${escapeCardMarkdownText(lockLabel)}**${remarkLine}${commentsLine}`,
     });
 
     return finalizeApprovalCard({
@@ -588,14 +589,6 @@ export function buildMaintainerApprovalCard(
   };
 
   // 4. Built-In TextFold Multi-Level Zoom Bar (`[ Points ] [ Brief ] [ Full ]`)
-  const yellowItems = resolveYellowCheckerItems({
-    reviewSubmission: params.reviewSubmission,
-    flaggedDecisions: params.flaggedDecisions,
-  });
-  const greenItems = resolveGreenItems({
-    reviewSubmission: params.reviewSubmission,
-    l1DecisionHeadlines: params.l1DecisionHeadlines,
-  });
 
   if (yellowItems.length > 0 || greenItems.length > 0) {
     const zoomHint =
@@ -1497,6 +1490,7 @@ export class ApprovalCardsController {
         ...(feedback ? { remark: feedback } : {}),
         cloudDocComments,
         source: isThreadMode ? "thread_card" : "dm_card",
+        skipImmediateThreadPush: isThreadMode,
       });
       this.accountForCallbackCardReturn(isThreadMode, operatorId);
 
@@ -1624,6 +1618,7 @@ export class ApprovalCardsController {
         ...(remark ? { remark } : {}),
         ...(yellowItems.length > 0 ? { checkedDecisionIds: [...checkedSet] } : {}),
         source: isThreadMode ? "thread_card" : "dm_card",
+        skipImmediateThreadPush: isThreadMode,
       });
       this.accountForCallbackCardReturn(isThreadMode, operatorId);
 
@@ -1717,6 +1712,7 @@ export class ApprovalCardsController {
         ...(yellowItems.length > 0 ? { checkedDecisionIds: [...checkedSet] } : {}),
         isRedOverride: true,
         source: isThreadMode ? "thread_card" : "dm_card",
+        skipImmediateThreadPush: isThreadMode,
       });
       this.accountForCallbackCardReturn(isThreadMode, operatorId);
 
@@ -1941,6 +1937,7 @@ export class ApprovalCardsController {
     cloudDocComments?: BatchDocumentComment[];
     isRedOverride?: boolean;
     source: "thread_card" | "dm_card";
+    skipImmediateThreadPush?: boolean;
   }): Promise<CardKitV2Card> {
     const resolvedAt = this.nowIso();
     this.resolution = {
@@ -1962,7 +1959,9 @@ export class ApprovalCardsController {
 
     let actingCard: CardKitV2Card | undefined;
     if (this.threadCardRecord) {
-      actingCard = await this.updateThreadCardInPlace();
+      actingCard = params.skipImmediateThreadPush
+        ? this.buildThreadCard()
+        : await this.updateThreadCardInPlace();
     } else {
       for (const maintainerId of this.dmRecords.keys()) {
         const updated = await this.updateSingleMaintainerCard(maintainerId);

@@ -69,6 +69,7 @@ export interface ThreadProgressCardState {
   specDocUrl?: string;
   verificationDocUrl?: string;
   checklist?: TaskChecklistItem[];
+  isZeroCode?: boolean;
   errorSummary?: string;
 }
 
@@ -237,6 +238,14 @@ function buildVerticalStepperMarkdown(
   }
 
   if (state.stage === "merged") {
+    if (state.isZeroCode) {
+      return [
+        `<font color='green'>✓</font> <font color='grey'>${stepLabels[0]}</font>`,
+        `<font color='green'>✓</font> <font color='grey'>${stepLabels[1]}</font>`,
+        `<font color='grey'>– Coding & Verification (spec-only)</font>`,
+        `<font color='green'>✓</font> **Merged** — ${statusText}`,
+      ].join("\n");
+    }
     return [
       `<font color='green'>✓</font> <font color='grey'>${stepLabels[0]}</font>`,
       `<font color='green'>✓</font> <font color='grey'>${stepLabels[1]}</font>`,
@@ -830,7 +839,7 @@ interface OptionalPinSdkApi {
  * - Maintains 1 CardKit 2.0 entity updated in-place (zero chat message spam during ~30s heartbeats).
  * - Best-effort `Pin`s (`POST /open-apis/im/v1/pins`) on creation and `Unpin`s (`DELETE /open-apis/im/v1/pins/:message_id`)
  *   automatically upon transitioning to a terminal stage (`merged`, `abandoned`, `reverted`).
- * - Sends new thread alert messages ONLY on completion (`merged`) or blocking error (`blocked`).
+ * - Sends a separate thread alert message ONLY on blocking error (`blocked`) (never on routine updates or `merged`).
  * - Enforces requester/`Maintainer` permissions on 2-step `[ Abandon ]` -> `[ Confirm Abandon ]` / `[ Cancel ]`
  *   and `Maintainer`-only `[ Retry ]`.
  */
@@ -950,7 +959,7 @@ export class ThreadProgressCardController {
   /**
    * Update Workflow Card state in-place.
    * Automatically best-effort `Unpin`s on terminal stages (`merged`, `abandoned`, `reverted`).
-   * Sends a separate thread alert ONLY when entering `blocked` or `merged` (never on routine updates).
+   * Sends a separate thread alert ONLY when entering `blocked` (never on routine updates or `merged`).
    */
   async updateProgress(
     patch: Partial<Omit<ThreadProgressCardState, "projectId" | "taskSlug" | "requesterId">>,
@@ -975,18 +984,12 @@ export class ThreadProgressCardController {
       }
     }
 
-    if (this.state.stage !== previousStage) {
-      if (this.state.stage === "blocked") {
-        const errDetail =
-          this.state.errorSummary?.trim() || "Execution halted with a blocking error.";
-        await this.sendSingleThreadAlert(
-          `Blocked on \`${this.state.taskSlug}\`: ${errDetail} A Project Maintainer can tap Retry on the workflow card or reply in-thread with supplemental guidance.`,
-        );
-      } else if (this.state.stage === "merged") {
-        await this.sendSingleThreadAlert(
-          `Completed: \`${this.state.taskSlug}\` has been synced and merged cleanly into the target branch.`,
-        );
-      }
+    if (this.state.stage !== previousStage && this.state.stage === "blocked") {
+      const errDetail =
+        this.state.errorSummary?.trim() || "Execution halted with a blocking error.";
+      await this.sendSingleThreadAlert(
+        `Blocked on \`${this.state.taskSlug}\`: ${errDetail} A Project Maintainer can tap Retry on the workflow card or reply in-thread with supplemental guidance.`,
+      );
     }
 
     return card;

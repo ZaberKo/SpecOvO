@@ -238,7 +238,9 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(controller.isLocked()).toBe(false);
     expect(approvedEvents).toHaveLength(0);
 
-    // 4. Verified Maintainer clicks `[ Approve ]` -> locks card in-place to `Approved by Alice` & emits structured wake event
+    // 4. Verified Maintainer clicks `[ Approve ]` -> locks card in-place to `Approved by Alice`,
+    //    returns raw card directly without redundant cardkit.v1.card.update, keeps collapsed Reviewed Items,
+    //    omits duplicate disabled button, and emits structured wake event
     const maintApprove = await controller.handleCardAction({
       operator: { open_id: "ou_maint_alice", name: "Alice" },
       action: {
@@ -247,11 +249,19 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     });
     expect(maintApprove.toast?.type).toBe("success");
     expect(controller.isLocked()).toBe(true);
+    // Thread-mode callback returns `{ card: { type: "raw", data } }` directly — zero redundant card.update HTTP call!
+    expect(mock.updatedCards.get(posted.cardId) ?? []).toHaveLength(0);
     expect(maintApprove.card?.data.header).toBeUndefined();
     expect(JSON.stringify(maintApprove.card?.data.body.elements[0])).toContain(
       "<text_tag color='green'>Approved</text_tag>",
     );
-    expect(JSON.stringify(maintApprove.card?.data)).toContain("Approved by Alice");
+    const approvedJson = JSON.stringify(maintApprove.card?.data);
+    expect(approvedJson).toContain("<font color='green'>✓</font> **Approved by Alice**");
+    expect(approvedJson).toContain("Reviewed Items (3)");
+    expect(approvedJson).toContain('"expanded":false');
+    expect(approvedJson).not.toContain("btn_locked_status");
+    expect(approvedJson).not.toContain("btn_approve");
+    expect(approvedJson).not.toContain("appr_rev_form");
     expect(approvedEvents).toEqual([
       expect.objectContaining({
         kind: "approval_verified",
@@ -311,11 +321,16 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(submitRes.toast?.type).toBe("info");
     expect(submitRes.toast?.content).toContain("1 Cloud Doc comment");
     expect(controller.isLocked()).toBe(true);
+    expect(mock.updatedCards.get(posted.cardId) ?? []).toHaveLength(0);
     expect(submitRes.card?.data.header).toBeUndefined();
     expect(JSON.stringify(submitRes.card?.data.body.elements[0])).toContain(
       "<text_tag color='orange'>Changes Requested</text_tag>",
     );
-    expect(JSON.stringify(submitRes.card?.data)).toContain("Changes Requested by Dev Charlie");
+    const submitJson = JSON.stringify(submitRes.card?.data);
+    expect(submitJson).toContain("<font color='orange'>↺</font> **Changes Requested by Dev Charlie**");
+    expect(submitJson).toContain("Reviewed Items (3)");
+    expect(submitJson).not.toContain("btn_locked_status");
+    expect(submitJson).not.toContain("appr_rev_form");
     expect(revisionEvents).toHaveLength(1);
     expect(revisionEvents[0]).toMatchObject({
       kind: "revision_requested",
@@ -329,7 +344,7 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     });
   });
 
-  it("auto-supersedes stale pending Approval Cards in-place to 'Superseded by Round <N>' with buttons disabled", async () => {
+  it("auto-supersedes stale pending Approval Cards in-place to 'Superseded by Round <N>' with neutral pill and clean 1-line pointer", async () => {
     const mock = createMockThreadApprovalClient();
 
     const round1 = new ApprovalCardsController({
@@ -353,12 +368,17 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     assertValidCardV2Schema(supersededCard!);
     expect(supersededCard!.header).toBeUndefined();
     expect(JSON.stringify(supersededCard!.body.elements[0])).toContain(
-      "<text_tag color='neutral'>Superseded by R2</text_tag>",
+      "<text_tag color='neutral'>Superseded</text_tag>",
     );
     expect(round1.isLocked()).toBe(true);
     expect(round1.getSupersededByRound()).toBe(2);
-    expect(JSON.stringify(supersededCard)).toContain("Superseded by Round 2");
-    expect(JSON.stringify(supersededCard)).toContain('"disabled":true');
+    const supersededJson = JSON.stringify(supersededCard);
+    expect(supersededJson).toContain(
+      "<font color='grey'>Superseded by Round 2 — use the latest approval card below</font>",
+    );
+    expect(supersededJson).not.toContain("btn_superseded");
+    expect(supersededJson).not.toContain("btn_approve");
+    expect(supersededJson).not.toContain("appr_rev_form");
 
     // Subsequent click on stale Round 1 card is safely ignored
     const staleClick = await round1.handleCardAction({

@@ -32,6 +32,7 @@ import {
   STREAMING_CARD_ACTIONS,
   ThreadProgressCardController,
   assertValidCardV2Schema,
+  buildMaintainerApprovalCard,
   buildThreadProgressCard,
   defaultStreamingReplyFoldRegistry,
   escapeCardMarkdownText,
@@ -41,6 +42,7 @@ import {
   sanitizeCardUrl,
   type ApprovalVerifiedWakeEvent,
   type FlaggedDecisionItem,
+  type GateApprovalResolution,
   type MaintainerRecipient,
   type RevisionRequestedWakeEvent,
   type StreamingReplyFoldRegistry,
@@ -863,6 +865,39 @@ export class GateWorkflowEngine {
     if (!session) {
       let projectId = typeof value.projectId === 'string' ? value.projectId.trim() : '';
       let taskSlug = typeof value.taskSlug === 'string' ? value.taskSlug.trim() : '';
+      let cardPhase: ApprovalPhase | undefined =
+        value.phase === 'plan' || value.phase === 'acceptance'
+          ? value.phase
+          : value.gate === 'gate_2'
+            ? 'acceptance'
+            : value.gate === 'gate_1'
+              ? 'plan'
+              : undefined;
+      let eventRound =
+        typeof value.revisionRound === 'number' && Number.isFinite(value.revisionRound)
+          ? Math.max(1, Math.floor(value.revisionRound))
+          : undefined;
+
+      if (sessionId) {
+        const match = /^(.+?)--(.+?)--(plan|acceptance)--r(\d+)--/.exec(sessionId);
+        if (match) {
+          if (!projectId && match[1]) {
+            projectId = match[1];
+          }
+          if (!taskSlug && match[2]) {
+            taskSlug = match[2];
+          }
+          if (!cardPhase && (match[3] === 'plan' || match[3] === 'acceptance')) {
+            cardPhase = match[3];
+          }
+          if (eventRound === undefined && match[4]) {
+            const parsed = Number.parseInt(match[4], 10);
+            if (Number.isFinite(parsed) && parsed >= 1) {
+              eventRound = parsed;
+            }
+          }
+        }
+      }
 
       if ((!projectId || !taskSlug) && openMessageId) {
         for (const pid of this.store.listProjectIds()) {
@@ -877,40 +912,64 @@ export class GateWorkflowEngine {
         }
       }
 
-      if ((!projectId || !taskSlug) && sessionId) {
-        const match = /^(.+?)--(.+?)--(plan|acceptance)--r(\d+)--/.exec(sessionId);
-        if (match?.[1] && match[2]) {
-          projectId = match[1];
-          taskSlug = match[2];
-        }
-      }
-
       if (projectId && taskSlug) {
         const task = this.store.getWorkflowState(projectId, taskSlug);
-        if (task && (task.stage === 'plan_review' || task.stage === 'outcome_review')) {
-          const eventRound =
-            typeof value.revisionRound === 'number' ? value.revisionRound : undefined;
-          if (eventRound !== undefined && task.revisionRound > 0 && eventRound < task.revisionRound) {
-            return {
-              toast: {
-                type: 'info',
-                content: `Superseded by Round ${task.revisionRound}. Please use the latest approval card.`,
-              },
-            };
+        if (task) {
+          const activePhase: ApprovalPhase | undefined =
+            task.stage === 'plan_review'
+              ? 'plan'
+              : task.stage === 'outcome_review'
+                ? 'acceptance'
+                : undefined;
+
+          if (activePhase && (!cardPhase || cardPhase === activePhase)) {
+            if (
+              eventRound !== undefined &&
+              task.revisionRound > 0 &&
+              eventRound < task.revisionRound
+            ) {
+              const healed = await this.buildRehydratedLockedApprovalCard(projectId, task, {
+                sessionId,
+                phase: activePhase,
+                round: eventRound,
+                supersededByRound: task.revisionRound,
+              });
+              return {
+                toast: {
+                  type: 'info',
+                  content: `Superseded by Round ${task.revisionRound}. Please use the latest approval card.`,
+                },
+                ...(healed ? { card: { type: 'raw', data: healed } } : {}),
+              };
+            }
+            if (
+              openMessageId &&
+              task.approvalCardMessageId?.trim() &&
+              openMessageId !== task.approvalCardMessageId.trim()
+            ) {
+              const nextRound = Math.max((eventRound ?? 1) + 1, task.revisionRound || 2);
+              const healed = await this.buildRehydratedLockedApprovalCard(projectId, task, {
+                sessionId,
+                phase: activePhase,
+                round: eventRound ?? 1,
+                supersededByRound: nextRound,
+              });
+              return {
+                toast: {
+                  type: 'info',
+                  content: 'This approval card has been superseded by a newer card.',
+                },
+                ...(healed ? { card: { type: 'raw', data: healed } } : {}),
+              };
+            }
+            session = await this.rehydrateApprovalSession(projectId, task, sessionId || undefined);
+          } else {
+            return this.buildSelfHealedStaleApprovalResponse(projectId, task, {
+              sessionId,
+              ...(cardPhase ? { cardPhase } : {}),
+              ...(eventRound !== undefined ? { eventRound } : {}),
+            });
           }
-          if (
-            openMessageId &&
-            task.approvalCardMessageId?.trim() &&
-            openMessageId !== task.approvalCardMessageId.trim()
-          ) {
-            return {
-              toast: {
-                type: 'info',
-                content: 'This approval card has been superseded by a newer card.',
-              },
-            };
-          }
-          session = await this.rehydrateApprovalSession(projectId, task, sessionId || undefined);
         }
       }
     }
@@ -924,6 +983,143 @@ export class GateWorkflowEngine {
     // - `SUBMIT_CHANGES`: allowed for verified Maintainers and group Members
     // - `APPROVE`, `TOGGLE_CHECKER`, `BEGIN_OVERRIDE`, `CONFIRM_OVERRIDE`: strictly verified Maintainers only
     return session.controller.handleCardAction(event);
+  }
+
+  private async loadReviewSubmissionArtifact(
+    projectId: string,
+    slug: string,
+    phase: ApprovalPhase,
+    round: number,
+  ): Promise<ReviewSubmission | undefined> {
+    try {
+      const submissionPath = path.join(
+        this.worktreeManager.getArtifactsPath(projectId, slug),
+        `review-${phase}-r${round}.json`,
+      );
+      const raw = await fs.readFile(submissionPath, 'utf8');
+      return validateReviewSubmission(JSON.parse(raw));
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async buildRehydratedLockedApprovalCard(
+    projectId: string,
+    task: WorkflowState,
+    params: {
+      sessionId?: string;
+      phase: ApprovalPhase;
+      round: number;
+      supersededByRound?: number;
+      resolution?: GateApprovalResolution;
+    },
+  ): Promise<CardKitV2Card | undefined> {
+    const reviewSubmission = await this.loadReviewSubmissionArtifact(
+      projectId,
+      task.slug,
+      params.phase,
+      params.round,
+    );
+    if (!reviewSubmission) {
+      return undefined;
+    }
+    const reviewDocToken =
+      (params.phase === 'plan'
+        ? (task.planDocToken ?? task.gate1DocToken)
+        : (task.acceptanceDocToken ?? task.gate2DocToken)) ?? task.reviewDocToken;
+    const reviewDocUrl = reviewDocToken
+      ? this.resolveDocUrl(projectId, reviewDocToken)
+      : undefined;
+    const gate = approvalPhaseToGateKind(params.phase);
+    return buildMaintainerApprovalCard({
+      approvalSessionId:
+        params.sessionId?.trim() ||
+        `${projectId}--${task.slug}--${params.phase}--r${params.round}--healed`,
+      projectId,
+      taskSlug: task.slug,
+      phase: params.phase,
+      gate,
+      revisionRound: params.round,
+      reviewSubmission,
+      ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      ...(params.supersededByRound !== undefined
+        ? { supersededByRound: params.supersededByRound }
+        : {}),
+      ...(params.resolution ? { resolution: params.resolution } : {}),
+      deliveryMode: 'thread',
+    });
+  }
+
+  private async buildSelfHealedStaleApprovalResponse(
+    projectId: string,
+    task: WorkflowState,
+    params: {
+      sessionId?: string;
+      cardPhase?: ApprovalPhase;
+      eventRound?: number;
+    },
+  ): Promise<FeishuCardActionResponse> {
+    const phase: ApprovalPhase =
+      params.cardPhase ?? (task.approvalState.gate2 ? 'acceptance' : 'plan');
+    const gate = approvalPhaseToGateKind(phase);
+    const round = params.eventRound ?? Math.max(1, task.revisionRound || 1);
+    const gateRecord = phase === 'plan' ? task.approvalState.gate1 : task.approvalState.gate2;
+
+    const hasMovedPastGate =
+      gateRecord?.status === 'approved' ||
+      task.stage === 'merged' ||
+      task.stage === 'reverted' ||
+      (phase === 'plan' &&
+        (task.stage === 'coding' ||
+          task.stage === 'verifying' ||
+          task.stage === 'outcome_review' ||
+          task.stage === 'merging')) ||
+      (phase === 'acceptance' && task.stage === 'merging');
+
+    const wasChangesRequested = gateRecord?.status === 'changes_requested';
+
+    let resolution: GateApprovalResolution | undefined;
+    if (hasMovedPastGate || wasChangesRequested) {
+      const handledById = gateRecord?.approvedBy ?? task.requesterId;
+      const handledByName =
+        gateRecord?.approvedByName?.trim() || gateRecord?.approvedBy?.trim() || 'Maintainer';
+      resolution = {
+        gate,
+        phase,
+        projectId,
+        taskSlug: task.slug,
+        revisionRound: round,
+        decision: wasChangesRequested ? 'Rejected' : 'Approved',
+        handledById,
+        handledByName,
+        ...(gateRecord?.remark ? { remark: gateRecord.remark } : {}),
+        source: 'thread_card',
+        resolvedAt: gateRecord?.approvedAt ?? gateRecord?.decidedAt ?? task.updatedAt,
+      };
+    }
+
+    const rehydratedLockedCard = resolution
+      ? await this.buildRehydratedLockedApprovalCard(projectId, task, {
+          ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+          phase,
+          round,
+          resolution,
+        })
+      : undefined;
+
+    const toastContent = resolution
+      ? resolution.decision === 'Approved'
+        ? `Already approved by ${resolution.handledByName}.`
+        : `Changes already requested by ${resolution.handledByName}.`
+      : `Workflow "${task.slug}" is already ${task.stage}.`;
+
+    return {
+      toast: {
+        type: 'info',
+        content: toastContent,
+      },
+      ...(rehydratedLockedCard ? { card: { type: 'raw', data: rehydratedLockedCard } } : {}),
+    };
   }
 
   private resolveDocUrl(projectId: string, token: string): string {
@@ -1097,7 +1293,9 @@ export class GateWorkflowEngine {
       getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
       onAbandonAndClose: ({ operatorId }) => {
         this.deferTaskJob(projectId, task.slug, 'abandon', () =>
-          this.abandonTaskInternal(projectId, task.slug, operatorId),
+          this.abandonTaskInternal(projectId, task.slug, operatorId, {
+            skipProgressCardUpdate: true,
+          }),
         );
       },
       onRetry: ({ operatorId, guidanceText }) => {
@@ -1415,56 +1613,56 @@ export class GateWorkflowEngine {
     }
   }
 
-  private async directoryHasArchivedTasksMarkdown(
+  private async readArchivedTasksMarkdown(
     rootDir: string,
     slug: string,
-  ): Promise<boolean> {
+  ): Promise<{ found: boolean; content?: string }> {
     try {
       const { specRootPath } = await resolveSpecTreeRoot(rootDir);
       const archiveDir = path.join(specRootPath, 'changes', 'archive');
       const entries = await fs.readdir(archiveDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) {
-          continue;
-        }
-        if (
-          entry.name === slug ||
-          entry.name.endsWith(`-${slug}`) ||
-          entry.name.includes(`-${slug}-`)
-        ) {
-          try {
-            await fs.access(path.join(archiveDir, entry.name, 'tasks.md'));
-            return true;
-          } catch {
-            // No tasks.md inside this archive folder.
-          }
+      const matchingDirs = entries
+        .filter(
+          (entry) =>
+            entry.isDirectory() &&
+            (entry.name === slug ||
+              entry.name.endsWith(`-${slug}`) ||
+              entry.name.includes(`-${slug}-`)),
+        )
+        .map((entry) => entry.name)
+        .sort()
+        .reverse();
+      for (const dirName of matchingDirs) {
+        try {
+          const content = await fs.readFile(path.join(archiveDir, dirName, 'tasks.md'), 'utf8');
+          return { found: true, content };
+        } catch {
+          // No tasks.md inside this archive folder.
         }
       }
     } catch {
       // Archive directory does not exist.
     }
-    return false;
+    return { found: false };
   }
 
-  private async workflowHasTasksMarkdown(
+  private async readWorkflowTasksMarkdown(
     repoPath: string,
     worktreePath: string,
     slug: string,
-  ): Promise<boolean> {
+  ): Promise<{ found: boolean; content?: string }> {
     try {
       const changeDir = resolveChangeDir(worktreePath, slug);
-      await fs.access(path.join(changeDir, 'tasks.md'));
-      return true;
+      const content = await fs.readFile(path.join(changeDir, 'tasks.md'), 'utf8');
+      return { found: true, content };
     } catch {
       // Not present in active worktree change dir.
     }
-    if (await this.directoryHasArchivedTasksMarkdown(repoPath, slug)) {
-      return true;
+    const fromRepoArchive = await this.readArchivedTasksMarkdown(repoPath, slug);
+    if (fromRepoArchive.found) {
+      return fromRepoArchive;
     }
-    if (await this.directoryHasArchivedTasksMarkdown(worktreePath, slug)) {
-      return true;
-    }
-    return false;
+    return this.readArchivedTasksMarkdown(worktreePath, slug);
   }
 
   private async detectArchivedChangeFolderName(
@@ -1539,12 +1737,20 @@ export class GateWorkflowEngine {
       }
 
       // Hard Cryptographic Approval Guard: require verified Maintainer approval before closing.
+      // Read tasks.md BEFORE teardownWorktree so the final Merged card preserves completed tasks or spec-only status.
       const worktreePath = this.worktreeManager.getWorktreePath(project.name, input.slug);
+      const tasksMdInfo = await this.readWorkflowTasksMarkdown(
+        project.repoPath,
+        worktreePath,
+        input.slug,
+      );
+      const hadTasksMd = tasksMdInfo.found;
+      const checklist = tasksMdInfo.content ? parseTasksMarkdownChecklist(tasksMdInfo.content) : [];
+      const isZeroCode = checklist.length === 0 && !hadTasksMd;
+
       const hasGate2Approved = task.approvalState.gate2?.status === 'approved';
       const hasGate1Approved = task.approvalState.gate1?.status === 'approved';
-      const isZeroCodeApproved =
-        hasGate1Approved &&
-        !(await this.workflowHasTasksMarkdown(project.repoPath, worktreePath, input.slug));
+      const isZeroCodeApproved = hasGate1Approved && !hadTasksMd;
 
       if (!hasGate2Approved && !isZeroCodeApproved) {
         throw new WorkflowError(
@@ -1633,6 +1839,8 @@ export class GateWorkflowEngine {
           currentAction: undefined,
           reworkRound: undefined,
           pendingAbandonConfirm: false,
+          ...(checklist.length > 0 ? { checklist } : {}),
+          ...(isZeroCode ? { isZeroCode: true } : {}),
           ...(specDocUrl ? { specDocUrl } : {}),
         });
       } catch (err) {
@@ -2059,9 +2267,14 @@ export class GateWorkflowEngine {
   // Lifecycle actions: abandon, retry, single-repo revert
   // ---------------------------------------------------------------------------
 
-  public async abandonTask(projectId: string, slug: string, operatorId: string): Promise<void> {
+  public async abandonTask(
+    projectId: string,
+    slug: string,
+    operatorId: string,
+    options?: { skipProgressCardUpdate?: boolean; deferOutboundSync?: boolean },
+  ): Promise<void> {
     await this.enqueueTaskJob(projectId, slug, 'abandon', () =>
-      this.abandonTaskInternal(projectId, slug, operatorId),
+      this.abandonTaskInternal(projectId, slug, operatorId, options),
     );
   }
 
@@ -2142,6 +2355,7 @@ export class GateWorkflowEngine {
     projectId: string,
     slug: string,
     operatorId: string,
+    options?: { skipProgressCardUpdate?: boolean; deferOutboundSync?: boolean },
   ): Promise<void> {
     const project = this.store.readProjectConfig(projectId);
     const task = this.store.readWorkflowState(projectId, slug);
@@ -2170,31 +2384,51 @@ export class GateWorkflowEngine {
       stage: 'abandoned',
       updatedAt: this.nowFn().toISOString(),
     }));
-    try {
-      await this.updateProgressCard(projectId, slug, {
-        stage: 'abandoned',
-        pendingAbandonConfirm: false,
-        currentAction: 'Worktree deleted',
-        reworkRound: undefined,
-      });
-    } catch (err) {
-      this.logger.warn('Progress card update failed during abandonTaskInternal', {
-        projectId,
-        slug,
-        error: errorMessage(err),
-      });
-    }
     const progressCard = this.progressCards.get(this.taskKey(projectId, slug));
     progressCard?.stopHeartbeat();
-    if (progressCard) {
-      await progressCard.tryUnpinMessage();
-    } else {
-      await this.bestEffortUnpinMessage(
-        projectId,
-        task.progressMessageId?.trim() || task.progressCardMessageId?.trim(),
+
+    const runOutboundEffects = async (): Promise<void> => {
+      if (!options?.skipProgressCardUpdate) {
+        try {
+          await this.updateProgressCard(projectId, slug, {
+            stage: 'abandoned',
+            pendingAbandonConfirm: false,
+            currentAction: 'Worktree deleted',
+            reworkRound: undefined,
+          });
+        } catch (err) {
+          this.logger.warn('Progress card update failed during abandonTaskInternal', {
+            projectId,
+            slug,
+            error: errorMessage(err),
+          });
+        }
+      }
+      const activeProgressCard = this.progressCards.get(this.taskKey(projectId, slug));
+      if (activeProgressCard) {
+        await activeProgressCard.tryUnpinMessage();
+      } else {
+        await this.bestEffortUnpinMessage(
+          projectId,
+          task.progressMessageId?.trim() || task.progressCardMessageId?.trim(),
+        );
+      }
+      await this.syncTaskOutbound(projectId, slug);
+    };
+
+    if (options?.deferOutboundSync) {
+      this.track(
+        runOutboundEffects().catch((err) => {
+          this.logger.warn('Deferred abandon outbound sync failed', {
+            projectId,
+            slug,
+            error: errorMessage(err),
+          });
+        }),
       );
+    } else {
+      await runOutboundEffects();
     }
-    await this.syncTaskOutbound(projectId, slug);
   }
 
   private async retryTaskInternal(
@@ -2296,7 +2530,10 @@ export class GateWorkflowEngine {
    * `Maintainer`-only 2-step confirmed single-repository `git revert` triggered from the
    * Project Workflows Dashboard Card.
    */
-  public async revertMergedTask(request: PairedRevertRequest): Promise<PairedRevertResult> {
+  public async revertMergedTask(
+    request: PairedRevertRequest,
+    options?: { deferOutboundSync?: boolean },
+  ): Promise<PairedRevertResult> {
     const project = this.store.readProjectConfig(request.projectId);
     if (!isVerifiedMaintainer(project, request.operatorId)) {
       return { ok: false, reason: `Operator "${request.operatorId}" is not a verified Maintainer.` };
@@ -2343,11 +2580,26 @@ export class GateWorkflowEngine {
         ...(result.codeRevertCommitSha ? { revertCodeCommitSha: result.codeRevertCommitSha } : {}),
         updatedAt: this.nowFn().toISOString(),
       }));
-      await this.updateProgressCard(request.projectId, request.taskSlug, {
-        stage: 'reverted',
-        currentAction: undefined,
-      });
-      await this.syncTaskOutbound(request.projectId, request.taskSlug);
+      const runOutboundEffects = async (): Promise<void> => {
+        await this.updateProgressCard(request.projectId, request.taskSlug, {
+          stage: 'reverted',
+          currentAction: undefined,
+        });
+        await this.syncTaskOutbound(request.projectId, request.taskSlug);
+      };
+      if (options?.deferOutboundSync) {
+        this.track(
+          runOutboundEffects().catch((err) => {
+            this.logger.warn('Deferred revert outbound sync failed', {
+              projectId: request.projectId,
+              slug: request.taskSlug,
+              error: errorMessage(err),
+            });
+          }),
+        );
+      } else {
+        await runOutboundEffects();
+      }
       return {
         ok: true,
         ...(result.codeRevertCommitSha
@@ -2479,7 +2731,9 @@ export class GateWorkflowEngine {
       getMaintainers: () => this.store.readProjectConfig(projectId).maintainers,
       onAbandonAndClose: ({ operatorId }) => {
         this.deferTaskJob(projectId, slug, 'abandon', () =>
-          this.abandonTaskInternal(projectId, slug, operatorId),
+          this.abandonTaskInternal(projectId, slug, operatorId, {
+            skipProgressCardUpdate: true,
+          }),
         );
       },
       onRetry: ({ operatorId, guidanceText }) => {

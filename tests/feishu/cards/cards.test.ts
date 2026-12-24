@@ -741,26 +741,60 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       });
       expect(controller.getState().stage).toBe("coding");
 
-      // 4. Gate-2 Merge archives card cleanly with final Cloud Doc links, Unpins, and ZERO buttons / ZERO `[ Revert ]` button!
+      // 4. Gate-2 Merge archives card cleanly with final Cloud Doc links, preserved checklist, Unpins,
+      //    ZERO duplicate English text reply spam, and ZERO buttons / ZERO `[ Revert ]` button!
       const mergedCard = await controller.updateProgress({
         stage: "merged",
         targetBranch: "dev",
         codeCommitSha: "a1b2c3d4e5f6",
         specDocUrl: "https://feishu.cn/docx/spec_export",
         verificationDocUrl: "https://feishu.cn/docx/gate2_report",
+        checklist: [
+          { id: "1.1", label: "Implement CSV streaming serializer", completed: true },
+          { id: "1.2", label: "Add UTF-8 BOM & timezone unit tests", completed: true },
+        ],
       });
       expect(mergedCard.header).toBeUndefined();
       expect(JSON.stringify(mergedCard.body.elements[0])).toContain(
         "<text_tag color='green'>Merged</text_tag>",
       );
+      const mergedStepper = mergedCard.body.elements.find((el) => el.element_id === "prog_stepper");
+      expect(mergedStepper?.tag).toBe("interactive_container");
+      if (mergedStepper?.tag === "interactive_container") {
+        expect(mergedStepper.border_color).toBe("green");
+      }
       const mergedSerialized = JSON.stringify(mergedCard);
       expect(mergedSerialized).toContain("merged `dev` @ `a1b2c3d`");
+      expect(mergedSerialized).toContain("Coding (2/2 tasks)");
+      expect(mergedSerialized).toContain("Tasks (2 / 2)");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/spec_export");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/gate2_report");
       expect(mergedSerialized).not.toMatch(/revert/i);
       expect(mergedSerialized).not.toContain('"tag":"button"');
       expect(mergedCard.body.elements.some((el) => el.element_id === "progress_actions")).toBe(false);
       expect(mock.unpinnedMessageIds).toEqual([controller.getMessageId()]);
+      // Still strictly 2 thread replies (initial card + blocked alert) — zero hardcoded English merged reply spam!
+      expect(mock.threadReplies).toHaveLength(2);
+
+      // Verify zero-code spec-only Merged card accurately marks Coding & Verification as spec-only
+      const zeroCodeMerged = buildThreadProgressCard({
+        projectId: "order-svc",
+        taskSlug: "baseline-spec-sync",
+        title: "Update Rate Limit Spec",
+        requesterId: "ou_req",
+        stage: "merged",
+        targetBranch: "main",
+        codeCommitSha: "f0e1d2c3b4a5",
+        isZeroCode: true,
+        specDocUrl: "https://feishu.cn/docx/spec_baseline",
+      });
+      const zeroCodeJson = JSON.stringify(zeroCodeMerged);
+      expect(zeroCodeJson).toContain("<font color='grey'>– Coding & Verification (spec-only)</font>");
+      expect(zeroCodeJson).toContain("<font color='green'>✓</font> <font color='grey'>Grill</font>");
+      expect(zeroCodeJson).toContain("<font color='green'>✓</font> <font color='grey'>Plan Review</font>");
+      expect(zeroCodeJson).toContain("<font color='green'>✓</font> **Merged**");
+      expect(zeroCodeJson).not.toContain("tasks_check_panel");
+      expect(zeroCodeJson).not.toContain('"tag":"button"');
 
       // Verify Grill stage renders "Grill" pill and never "Spec Intake"
       const grillCard = buildThreadProgressCard({
@@ -1049,12 +1083,15 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       });
       expect(approveRes.toast?.type).toBe("success");
 
-      // Maintainer B's DM card updates in-place immediately to "Handled by Maintainer A: Approved"
+      // Maintainer B's DM card updates in-place immediately to "Handled by Maintainer A: Approved" with zero duplicate disabled button
       const siblingBUpdates = mock.updatedCards.get(cardIdB) ?? [];
       expect(siblingBUpdates).toHaveLength(1);
       const siblingBJson = JSON.stringify(siblingBUpdates[0]);
-      expect(siblingBJson).toContain("Handled by Maintainer A: Approved");
-      expect(siblingBJson).toContain('"disabled":true');
+      expect(siblingBJson).toContain("<font color='green'>✓</font> **Handled by Maintainer A: Approved**");
+      expect(siblingBJson).toContain("Reviewed Items (1)");
+      expect(siblingBJson).not.toContain("btn_locked_status");
+      expect(siblingBJson).not.toContain("btn_approve");
+      expect(siblingBJson).not.toContain("appr_rev_form");
 
       // Maintainer A's card also updated to locked state
       expect(JSON.stringify(mock.updatedCards.get(cardIdA)?.[0])).toContain(

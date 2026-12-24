@@ -200,13 +200,15 @@ export function createDaemonWorkflowHandlers(
         if (!runtimeRef) {
           throw new Error('Workflow runtime is not ready yet.');
         }
-        await runtimeRef.gate.abandonTask(projectId, taskSlug, operatorId);
+        await runtimeRef.gate.abandonTask(projectId, taskSlug, operatorId, {
+          deferOutboundSync: true,
+        });
       },
       onPairedRevert: async (request) => {
         if (!runtimeRef) {
           return { ok: false, reason: 'Workflow runtime is not ready yet.' };
         }
-        return runtimeRef.gate.revertMergedTask(request);
+        return runtimeRef.gate.revertMergedTask(request, { deferOutboundSync: true });
       },
     });
 

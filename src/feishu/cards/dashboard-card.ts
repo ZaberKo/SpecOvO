@@ -1098,7 +1098,8 @@ export class ProjectDashboardController {
 
     if (action === DASHBOARD_CARD_ACTIONS.REFRESH) {
       recordPinnedView(tab, page);
-      const boardUrl = await this.trySyncBoardDoc(projectId);
+      const cachedBoardUrl = this.boardDocSync?.getBoardDocUrl(projectId);
+      void this.trySyncBoardDoc(projectId);
       if (project.chatId && project.dashboardMessageId) {
         this.topNoticeSyncedMessages.delete(`${project.chatId}:${project.dashboardMessageId}`);
         try {
@@ -1115,7 +1116,7 @@ export class ProjectDashboardController {
           data: this.buildCard(projectId, {
             tab,
             page,
-            ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+            ...(cachedBoardUrl ? { boardDocUrl: cachedBoardUrl } : {}),
           }),
         },
       };
@@ -1263,7 +1264,8 @@ export class ProjectDashboardController {
       }
       try {
         await this.onAbandonTask(projectId, taskSlug, operatorId);
-        const boardUrl = await this.trySyncBoardDoc(projectId);
+        const cachedBoardUrl = this.boardDocSync?.getBoardDocUrl(projectId);
+        void this.trySyncBoardDoc(projectId);
         return {
           toast: { type: "success", content: `Abandoned workflow "${taskSlug}".` },
           card: {
@@ -1271,7 +1273,7 @@ export class ProjectDashboardController {
             data: this.buildCard(projectId, {
               tab,
               page,
-              ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+              ...(cachedBoardUrl ? { boardDocUrl: cachedBoardUrl } : {}),
             }),
           },
         };
@@ -1362,7 +1364,8 @@ export class ProjectDashboardController {
             card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
           };
         }
-        const boardUrl = await this.trySyncBoardDoc(projectId);
+        const cachedBoardUrl = this.boardDocSync?.getBoardDocUrl(projectId);
+        void this.trySyncBoardDoc(projectId);
         return {
           toast: {
             type: "success",
@@ -1373,7 +1376,7 @@ export class ProjectDashboardController {
             data: this.buildCard(projectId, {
               tab,
               page,
-              ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+              ...(cachedBoardUrl ? { boardDocUrl: cachedBoardUrl } : {}),
             }),
           },
         };
