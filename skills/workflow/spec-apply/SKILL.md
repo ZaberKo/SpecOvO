@@ -40,7 +40,10 @@ Never run `herdr` directly inside `Orchestrator` `bash`. Delegate `Coder` superv
 - **`Subagent` Question (`Message from <id>`)**:
   - If `<worktree>/spec/` or `MEMORY.md` already settles it, answer directly via `send_message({ id, message })` and end your turn so the same streaming card continues seamlessly.
   - If a genuine product decision is needed from the user, ask **one** concise, natural question in-thread; once answered, **update and commit `<worktree>/spec/changes/<workflow-slug>/` via [../spec-plan/SKILL.md](../spec-plan/SKILL.md) FIRST**, then resume the `Subagent` via `send_message({ id, message })`.
-- **Mid-Run User Steering or Post-`[ Stop ]` Adjustment**:
-  - Always update and commit `<worktree>/spec/changes/<workflow-slug>/` FIRST whenever requirements change (`Orchestrator` is the sole author of `spec/`), then call `send_message({ id, message })` to steer or resume the `Subagent`.
+- **Mid-Run User Steering or Post-`[ Stop ]` Pivot (4-Case Triage)**:
+  1. **Runtime / execution guidance only (zero Spec change)**: Relay directly via `send_message({ id, message })` without editing `spec/`.
+  2. **Incremental requirement change on the same goal**: Keep `<worktree>`, **update and commit `<worktree>/spec/changes/<workflow-slug>/` FIRST** (`Orchestrator` is the sole author of `spec/`), then call `send_message({ id, message })` to steer or resume the `Subagent`.
+  3. **Complete goal replacement or base-branch reset**: Confirm briefly if discarding unmerged work wasn't explicit, run `specovo-bot finish --abandon` to tear down the old worktree/Herdr workspace, and start a fresh workflow via `specovo-bot start <new-slug> [--base <ref>]`.
+  4. **Separate parallel feature while keeping this workflow running**: Leave the current `Subagent` running and suggest opening a new `@Bot` thread for the parallel task.
 - **Completion -> `Verify`**:
   - When `Subagent <id> finished` arrives with all `tasks.md` items `- [x]`, immediately follow [../spec-verify/SKILL.md](../spec-verify/SKILL.md).
