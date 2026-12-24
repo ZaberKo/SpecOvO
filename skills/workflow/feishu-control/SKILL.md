@@ -33,8 +33,8 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
    specovo-bot card dashboard [--project <project>]
    specovo-bot card approval --phase <plan|acceptance> --file <json-path>
    ```
-   - `card config`: in `Global Admin` DM (without `--project`), sends the **Global Config Card**; in a bound group, posts the **Project Config Card** inside the active sub-thread (`Maintainer`s save/reset).
-   - `card dashboard`: posts the **Project Workflows Dashboard Card** (with `[ Full Screen ↗ ]` linking to the group's top `chat_tab` **Project Board Cloud Doc**, plus `[ Abandon ]` and `Maintainer`-only 2-step `[ Revert ]`).
+   - `card config`: in `Global Admin` DM (without `--project`), sends the **Global Config Card**; in a bound group thread, posts the **Project Config Card** inside the active thread (`Maintainer`s save/reset; clicking `[ Config ]` on the group's pinned `Project Board` posts a dismissible `[ Close ]` Config Card directly in main group chat).
+   - `card dashboard`: refreshes (or re-creates and pins in main chat if missing/deleted) the **single canonical pinned Project Workflows Dashboard Card** and syncs the group's top `chat_tab` **Project Board Cloud Doc** (never creating duplicate Dashboard Cards inside threads; in `Global Admin` DM, `--project <project>` sends a DM preview).
    - `card approval --phase <plan|acceptance> --file <json-path>`: bound-group workflow thread ONLY. Write a structured TextFold JSON file to `/tmp/review-<slug>.json` first (never pass long multi-line text via shell flags; write human-facing prose fields `title`, `goal`, `outOfScope`, `removedOrBreaking`, `takeaway`, `key`, and `full` explanations in the thread's conversation language while keeping code identifiers, CLI commands, and file paths in English), then run this command to publish the single-page multi-level folded **Review Cloud Doc** (auto-uploading any `screenshots`) and post the **In-Thread Approval Card** (auto-superseding any earlier unapproved card in this thread):
      ```json
      {
@@ -64,12 +64,12 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
    - Omit `--repo` to create a brand-new `git init` repository, or pass `--repo <git-url>` (`https://...`, `ssh://...`, `git@...`) to run pure `git clone`. Never accept or pass server filesystem paths.
    - `specovo-bot init` automatically creates `MEMORY.md` with a clean starter template. Right after `specovo-bot init` succeeds, if the user already stated any project-wide habits or preferences earlier in the thread or alongside initialization (preferred conversation/doc language, default development branch, push/PR rules, test conventions), immediately write them into `MEMORY.md` via `read`/`edit`/`write`.
 
-4. **Start a Workflow Worktree** (**Bound Group, when this thread has no active workflow yet**):
+4. **Start a Workflow Worktree** (**Bound Group, whenever this thread currently has no active non-terminal workflow — supports `1 Thread -> 0..N` sequential workflows**):
    ```bash
    specovo-bot start <workflow-slug> [--base <ref>]
    ```
    - Do **not** call this for greetings, capability Q&A, read-only repo inspection, updating `MEMORY.md`, repository-level Git branch housekeeping, or opening config/dashboard cards.
-   - Call this as soon as a user proposes building, adding, modifying, refactoring, fixing, or specifying anything in the repository.
+   - Call this as soon as a user proposes building, adding, modifying, refactoring, fixing, or specifying anything in the repository — **including follow-up bug reports or enhancements in the same thread after a previous workflow already merged or closed** (choose a fresh `<workflow-slug>` distinct from prior completed workflows).
    - `<workflow-slug>` is **required** (`^[a-z0-9][a-z0-9-]{1,47}$`, semantic ASCII `kebab-case`). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current repo `HEAD`). Creates one flattened single Git worktree containing both project code and `spec/`, then continue directly into `spec-grill` (or `spec-bootstrap` if `spec/OVERVIEW.md` / `spec/CONSTITUTION.md` is uninitialized).
 
 ## Shared Project Memory (`MEMORY.md`) & Project Sandbox Freedom

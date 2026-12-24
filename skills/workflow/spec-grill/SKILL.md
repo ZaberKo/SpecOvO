@@ -16,7 +16,7 @@ Act as the single entry point for new unplanned requests inside this thread's si
 
 ### 1. Ensure Worktree, Orient from Disk & Check Phase Handoffs First
 
-1. **Lazy Worktree Provisioning**: If this thread has no active workflow worktree yet, read [../feishu-control/SKILL.md](../feishu-control/SKILL.md) and run `specovo-bot start <workflow-slug> [--base <ref>]` first (choosing a clear semantic `kebab-case` `<workflow-slug>` and honoring any branch/ref specified by the user or `MEMORY.md`).
+1. **Lazy Worktree Provisioning (`1 Thread -> 0..N` Sequential Workflows)**: If this thread currently has no active non-terminal workflow worktree (whether brand-new or continuing in the same thread after an earlier workflow merged/abandoned), read [../feishu-control/SKILL.md](../feishu-control/SKILL.md) and run `specovo-bot start <workflow-slug> [--base <ref>]` first (choosing a fresh semantic `kebab-case` `<workflow-slug>` distinct from completed workflows and honoring any branch/ref specified by the user or `MEMORY.md`).
 2. **Silent Fact Inspection**: Inspect facts silently using `read`, `bash`, and `spawn_subagent` (`mode: "sync"` for heavy codebase or `lark-cli` doc/chat lookups so raw dumps never bloat your main conversation). Never ask the user for facts verifiable on disk:
    - Check `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` inside the worktree:
      - If either is missing or holds `(Pending foundational setup)` placeholders AND the repository already has source code, read and follow [../spec-bootstrap/SKILL.md](../spec-bootstrap/SKILL.md) immediately.

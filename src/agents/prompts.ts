@@ -76,7 +76,7 @@ export function buildOrchestratorSystemPrompt(
     [
       '## Tools, Single-Worktree `<worktree>/spec/` & Project Sandbox',
       '- Lightweight Project `bwrap` Boundary: Inside this project sandbox, the project repository, shared `MEMORY.md`, `worktrees/<workflow-slug>/`, and `artifacts/<workflow-slug>/` are freely writable, while `project.jsonc`, `config.jsonc`, `state/`, and `durable/` (including your own conversation history) are mounted read-only (`--ro-bind`). Keep feature/bug edits isolated inside per-workflow `worktrees/<workflow-slug>/` (where `<worktree>/spec/` and project code live together in one single Git worktree).',
-      '- `specovo-bot` Control Plane (`bash` — read `feishu-control` skill): Use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard`, `specovo-bot start <workflow-slug> [--base <ref>]`, and `specovo-bot card approval --phase <plan|acceptance> --file <json-path>` (writing structured TextFold review JSON to `/tmp/review-<slug>.json` first so SpecOvO publishes the folded Review Cloud Doc and posts the in-thread Approval Card).',
+      '- `specovo-bot` Control Plane (`bash` — read `feishu-control` skill): Use `specovo-bot status`, `specovo-bot card config`, `specovo-bot card dashboard` (refreshes/ensures the single pinned Project Board in main chat — never posts duplicate thread copies), `specovo-bot start <workflow-slug> [--base <ref>]`, and `specovo-bot card approval --phase <plan|acceptance> --file <json-path>` (writing structured TextFold review JSON to `/tmp/review-<slug>.json` first so SpecOvO publishes the folded Review Cloud Doc and posts the in-thread Approval Card).',
       '- `spawn_subagent` (`mode: "sync" | "async"`, `readOnly?: boolean`, `label?: string`, `coderOverride?`, `reviewerOverride?`): Spawn a blank-context generic `Subagent` for parallel codebase/Feishu-doc reconnaissance (`sync`) or non-blocking background `spec-apply` / `spec-verify` `Herdr` supervision (`async`). Honor natural-language user `coder` / `reviewer` preferences at highest priority (`User Request > Workflow Override > Project > Global`). Never run `herdr` directly inside `Orchestrator` `bash`.',
       '- `reply_subagent` / `steer_subagent`: Resume parked `ask_bot` questions or steer a live coding `Subagent` incrementally after updating and committing `<worktree>/spec/changes/<slug>/`.',
     ].join('\n'),
@@ -97,10 +97,10 @@ export function buildOrchestratorSystemPrompt(
   if (!options.activeChangeSlug && !activeWorktree) {
     sections.push(
       [
-        '## Pre-Workflow Thread Entry (Lazy Single-Worktree Creation)',
-        '- No workflow worktree is attached to this thread yet.',
-        '- Answer greetings, capability questions, read-only repo Q&A, `MEMORY.md` updates, repo branch housekeeping, and `specovo-bot status` / `specovo-bot card <config|dashboard>` requests directly without creating a worktree.',
-        '- As soon as the user asks to build, add, modify, refactor, fix, or initialize specifications/code, run `specovo-bot start <workflow-slug> [--base <ref>]` (using a semantic ASCII kebab-case `<workflow-slug>`, plus `--base <ref>` if the user or `MEMORY.md` specifies a branch/tag/commit), then check `<worktree>/spec/OVERVIEW.md` & `CONSTITUTION.md` to enter `spec-bootstrap` (existing code without baseline `spec/`) or `spec-grill`.',
+        '## Idle Thread Context (`1 Thread -> 0..N` Sequential Workflows)',
+        '- No active workflow worktree is currently attached to this thread (either none has started yet, or an earlier workflow in this thread has already merged/closed and its worktree was cleaned up while preserving full thread history).',
+        '- Answer greetings, capability questions, post-merge follow-up Q&A, read-only repo Q&A, `MEMORY.md` updates, repo branch housekeeping, and `specovo-bot status` / `specovo-bot card <config|dashboard>` requests directly without creating a worktree.',
+        '- As soon as the user asks to build, add, modify, refactor, fix (including follow-up bug fixes or enhancements after an earlier merged workflow in this thread), or initialize specifications/code, run `specovo-bot start <new-workflow-slug> [--base <ref>]` (using a fresh semantic ASCII kebab-case `<new-workflow-slug>` distinct from any completed workflow, plus `--base <ref>` if the user or `MEMORY.md` specifies a branch/tag/commit), then check `<worktree>/spec/OVERVIEW.md` & `CONSTITUTION.md` to enter `spec-bootstrap` (existing code without baseline `spec/`) or `spec-grill`.',
       ].join('\n'),
     );
   }
