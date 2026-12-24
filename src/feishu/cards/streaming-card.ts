@@ -1,24 +1,20 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import type {
   CardKitV2Card,
-  CardKitV2Column,
+  CardKitV2CollapsiblePanel,
   CardKitV2Element,
+  CardKitV2NonFormElement,
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
 } from "../types.js";
 import {
   assertValidCardV2Schema,
-  buildStyledCollapsiblePanel,
+  countCardKitTagNodes,
   escapeCardMarkdownText,
 } from "./schema-guard.js";
-import {
-  fold,
-  isMarkdownFoldable,
-  normalizeTextFoldLevel,
-  worthFolding,
-  type TextFoldLevelNumber,
-} from "./textfold.js";
+import type { TextFoldLevelNumber } from "./textfold.js";
 
 export const STREAMING_CARD_ACTIONS = {
   SET_FOLD_LEVEL: "stream.fold",
@@ -31,14 +27,132 @@ export const STREAMING_ZOOM_LEVELS = [
   { level: 1 as TextFoldLevelNumber, label: "Full", elementId: "tf_lv_full" },
 ] as const;
 
+export interface DisplayPathRoots {
+  readonly worktreePath?: string;
+  readonly repoPath?: string;
+  readonly projectDir?: string;
+  readonly skillsDir?: string;
+  readonly specovoHome?: string;
+}
+
+export interface StreamingThinkingBlock {
+  readonly id: string;
+  readonly kind: "thinking";
+  readonly status: "streaming" | "done";
+  readonly content: string;
+  readonly durationMs?: number;
+}
+
+export interface StreamingToolBlock {
+  readonly id: string;
+  readonly kind: "tool";
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly status: "running" | "done" | "error";
+  readonly title: string;
+  readonly detailMarkdown: string;
+  readonly durationMs?: number;
+}
+
+export interface StreamingTextBlock {
+  readonly id: string;
+  readonly kind: "text";
+  readonly status: "streaming" | "done";
+  readonly content: string;
+}
+
+export type StreamingTurnBlock =
+  | StreamingThinkingBlock
+  | StreamingToolBlock
+  | StreamingTextBlock;
+
+export type StreamingTurnEvent =
+  | {
+      readonly type: "thinking_start";
+      readonly contentIndex?: number;
+    }
+  | {
+      readonly type: "thinking_delta";
+      readonly delta: string;
+      readonly fullThinking?: string;
+      readonly contentIndex?: number;
+    }
+  | {
+      readonly type: "thinking_end";
+      readonly content: string;
+      readonly durationMs?: number;
+      readonly contentIndex?: number;
+    }
+  | {
+      readonly type: "text_start";
+      readonly contentIndex?: number;
+    }
+  | {
+      readonly type: "text_delta";
+      readonly delta: string;
+      readonly fullText?: string;
+      readonly contentIndex?: number;
+    }
+  | {
+      readonly type: "text_end";
+      readonly content: string;
+      readonly contentIndex?: number;
+    }
+  | {
+      readonly type: "tool_start";
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly arguments: Record<string, unknown>;
+      readonly pathRoots?: DisplayPathRoots;
+    }
+  | {
+      readonly type: "tool_end";
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly arguments: Record<string, unknown>;
+      readonly outputText: string;
+      readonly isError: boolean;
+      readonly durationMs?: number;
+      readonly pathRoots?: DisplayPathRoots;
+    };
+
+export type StreamingTurnEventHandler = (
+  event: StreamingTurnEvent,
+) => void | Promise<void>;
+
+export const TURN_EVENT_OBSERVER_SYMBOL = Symbol.for(
+  "specovo.streaming.turnEventObserver",
+);
+
+export function attachTurnEventObserver<T extends object>(
+  target: T,
+  handler: StreamingTurnEventHandler,
+): T {
+  (target as Record<symbol, unknown>)[TURN_EVENT_OBSERVER_SYMBOL] = handler;
+  return target;
+}
+
+export function extractTurnEventObserver(
+  candidate: unknown,
+): StreamingTurnEventHandler | undefined {
+  if (!candidate || (typeof candidate !== "object" && typeof candidate !== "function")) {
+    return undefined;
+  }
+  const fn = (candidate as Record<symbol, unknown>)[TURN_EVENT_OBSERVER_SYMBOL];
+  return typeof fn === "function" ? (fn as StreamingTurnEventHandler) : undefined;
+}
+
 export interface StreamingReplyCardState {
   phase: "streaming" | "completed";
   currentStatus?: string;
+  /** Ordered chronological `pi`-style execution timeline blocks (`Thinking` / `Tool` / `Text`). */
+  blocks?: readonly StreamingTurnBlock[];
+  /** Legacy step descriptions kept for backward compatibility when `blocks` is omitted. */
   toolSteps?: string[];
   text: string;
-  /** Active TextFold zoom level (`1=Full`, `2=Brief`, `3=Points`, `4=Outline`, `5=Gist`). */
+  /** @deprecated Zoom bar removed from conversational chat replies; kept optional for compatibility. */
   foldLevel?: TextFoldLevelNumber;
-  /** Stable identifier carried in zoom button callbacks to re-fold in-place. */
+  /** Stable identifier carried for compatibility with existing callers. */
   replyId?: string;
 }
 
@@ -47,8 +161,13 @@ const RAW_GIT_DIFF_FENCE_RE =
 const RAW_UNFENCED_DIFF_LINE_RE =
   /^(?:diff --git |index [0-9a-f]{7,}\.\.[0-9a-f]{7,}|--- a\/|\+\+\+ b\/|@@ -\d+)/m;
 
+const MAX_TOOL_DETAIL_CHARS = 3500;
+const CARD_COALESCE_TAG_THRESHOLD = 185;
+const VALID_STREAM_ELEMENT_ID_RE = /^(?:thk|tl|txt)_[0-9]+$/;
+
 /**
- * Strip accidental raw Git diff walls so Feishu threads never expose raw source-code diffs.
+ * Strip accidental raw Git diff walls so Feishu threads never expose raw source-code diffs
+ * in conversational assistant prose.
  */
 export function stripRawDiffWalls(text: string): string {
   let sanitized = text.replace(
@@ -80,12 +199,387 @@ export function stripRawDiffWalls(text: string): string {
   return sanitized.trim();
 }
 
-function resolveDefaultCompletedFoldLevel(cleanedMarkdown: string): TextFoldLevelNumber {
-  const brief = fold(cleanedMarkdown, 2);
-  if (worthFolding(cleanedMarkdown, brief.text)) {
-    return 2;
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function cleanPosixRoot(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
   }
-  return 3;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const resolved = path.resolve(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+  return resolved.length > 1 ? resolved : undefined;
+}
+
+/**
+ * Normalizes known host workspace/project/skill directory prefixes into clean
+ * workspace-relative or symbolic display paths (`./`, ``, `$SKILLS`, `$SPECOVO`)
+ * without ever emitting `<path>` placeholders or corrupting `/tmp/...`, `2>/dev/null`,
+ * `https://...`, `ssh://...`, or `git@...`.
+ */
+export function normalizeDisplayPaths(
+  text: string,
+  roots?: DisplayPathRoots,
+): string {
+  if (!text || !roots) {
+    return text;
+  }
+
+  const mappings: Array<{
+    readonly prefix: string;
+    readonly withSlash: string;
+    readonly exact: string;
+  }> = [];
+
+  const pushMapping = (
+    rawRoot: string | undefined,
+    withSlash: string,
+    exact: string,
+  ): void => {
+    const clean = cleanPosixRoot(rawRoot);
+    if (!clean) {
+      return;
+    }
+    if (!mappings.some((entry) => entry.prefix === clean)) {
+      mappings.push({ prefix: clean, withSlash, exact });
+    }
+  };
+
+  pushMapping(roots.worktreePath, "./", ".");
+  pushMapping(roots.repoPath, "./", ".");
+  pushMapping(roots.projectDir, "", "$PROJECT");
+  pushMapping(roots.skillsDir, "$SKILLS/", "$SKILLS");
+  pushMapping(roots.specovoHome, "$SPECOVO/", "$SPECOVO");
+
+  if (mappings.length === 0) {
+    return text;
+  }
+
+  // Longest prefix first so worktree/project/skills win over parent specovoHome.
+  mappings.sort((a, b) => b.prefix.length - a.prefix.length);
+
+  let normalized = text;
+  for (const mapping of mappings) {
+    const escaped = escapeRegExp(mapping.prefix);
+    const withSlashRe = new RegExp(`${escaped}/`, "g");
+    normalized = normalized.replace(withSlashRe, mapping.withSlash);
+
+    // Replace exact root only when followed by non-path-word boundary so sibling dirs
+    // like `/home/zaber/.specovo-other` are untouched.
+    const exactRe = new RegExp(`${escaped}(?=$|[\\s"'\\)\\],;:?&#])`, "g");
+    normalized = normalized.replace(exactRe, mapping.exact);
+  }
+
+  return normalized;
+}
+
+function formatToolDisplayPath(
+  rawPath: unknown,
+  roots?: DisplayPathRoots,
+): string {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    return "(file)";
+  }
+  const trimmed = rawPath.trim();
+  const normalized = normalizeDisplayPaths(trimmed, roots);
+  return normalized.startsWith("./") && normalized.length > 2
+    ? normalized.slice(2)
+    : normalized;
+}
+
+export function formatDuration(durationMs?: number): string {
+  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
+    return "";
+  }
+  if (durationMs < 1000) {
+    return `${Math.round(durationMs)}ms`;
+  }
+  if (durationMs < 60_000) {
+    return `${(durationMs / 1000).toFixed(1)}s`;
+  }
+  const mins = Math.floor(durationMs / 60_000);
+  const secs = Math.round((durationMs % 60_000) / 1000);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function clipSingleLine(raw: string, maxLen = 88): string {
+  const single = raw.replace(/\s+/g, " ").trim();
+  if (single.length <= maxLen) {
+    return single;
+  }
+  return `${single.slice(0, Math.max(1, maxLen - 1))}…`;
+}
+
+function boundSectionText(raw: string, maxChars = MAX_TOOL_DETAIL_CHARS): string {
+  const cleaned = raw.replace(/\r\n/g, "\n").replace(/\0/g, "");
+  if (cleaned.length <= maxChars) {
+    return cleaned;
+  }
+  let cutIndex = maxChars;
+  const lastNewline = cleaned.lastIndexOf("\n", maxChars);
+  if (lastNewline > maxChars - 240 && lastNewline > 0) {
+    cutIndex = lastNewline;
+  }
+  const head = cleaned.slice(0, cutIndex);
+  const remainder = cleaned.slice(cutIndex);
+  const extraLines = Math.max(1, remainder.split("\n").length - (remainder.startsWith("\n") ? 1 : 0));
+  return `${head}\n… (${extraLines} more ${extraLines === 1 ? "line" : "lines"})`;
+}
+
+function buildCodeFence(
+  lang: string,
+  content: string,
+  maxChars = MAX_TOOL_DETAIL_CHARS,
+): string {
+  const bounded = boundSectionText(content, maxChars);
+  const fence = bounded.includes("```") ? "~~~~" : "```";
+  return `${fence}${lang}\n${bounded}\n${fence}`;
+}
+
+function inferFenceLangFromPath(displayPath: string): string {
+  const ext = path.extname(displayPath).toLowerCase();
+  switch (ext) {
+    case ".md":
+    case ".mdx":
+      return "markdown";
+    case ".ts":
+    case ".mts":
+    case ".cts":
+      return "ts";
+    case ".js":
+    case ".mjs":
+    case ".cjs":
+      return "js";
+    case ".json":
+    case ".jsonc":
+      return "json";
+    case ".sh":
+    case ".bash":
+      return "bash";
+    case ".yaml":
+    case ".yml":
+      return "yaml";
+    default:
+      return "text";
+  }
+}
+
+function formatEditDiff(
+  args: Record<string, unknown>,
+  roots?: DisplayPathRoots,
+): string | undefined {
+  const pairs: Array<{ oldText: string; newText: string }> = [];
+  if (Array.isArray(args.edits)) {
+    for (const item of args.edits) {
+      if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.oldText === "string" && typeof rec.newText === "string") {
+          pairs.push({ oldText: rec.oldText, newText: rec.newText });
+        }
+      }
+    }
+  } else if (typeof args.oldText === "string" && typeof args.newText === "string") {
+    pairs.push({ oldText: args.oldText, newText: args.newText });
+  }
+  if (pairs.length === 0) {
+    return undefined;
+  }
+  const chunks: string[] = [];
+  for (const pair of pairs) {
+    const oldNorm = normalizeDisplayPaths(pair.oldText, roots).replace(/\r\n/g, "\n");
+    const newNorm = normalizeDisplayPaths(pair.newText, roots).replace(/\r\n/g, "\n");
+    const oldLines = oldNorm.split("\n").map((line) => `- ${line}`);
+    const newLines = newNorm.split("\n").map((line) => `+ ${line}`);
+    chunks.push([...oldLines, ...newLines].join("\n"));
+  }
+  return chunks.join("\n...\n");
+}
+
+export function formatToolBlock(params: {
+  readonly toolName: string;
+  readonly arguments: Record<string, unknown>;
+  readonly status: "running" | "done" | "error";
+  readonly outputText?: string;
+  readonly durationMs?: number;
+  readonly pathRoots?: DisplayPathRoots;
+}): { readonly title: string; readonly detailMarkdown: string } {
+  const { toolName, status, durationMs, pathRoots } = params;
+  const args = params.arguments ?? {};
+  const statusIcon = status === "running" ? "⋯" : status === "error" ? "✗" : "✓";
+  const dur = status === "running" ? "" : formatDuration(durationMs);
+  const durSuffix = dur ? ` · ${dur}` : "";
+  const rawOutput = params.outputText ?? "";
+  const normalizedOutput = normalizeDisplayPaths(rawOutput, pathRoots);
+
+  if (toolName === "bash") {
+    const rawCmd = typeof args.command === "string" ? args.command : "";
+    const normalizedCmd = normalizeDisplayPaths(rawCmd, pathRoots).trim();
+    const firstNonEmpty =
+      normalizedCmd
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? "(bash)";
+    const isMultiline = normalizedCmd.includes("\n");
+    const cmdHeader = clipSingleLine(
+      isMultiline ? `${firstNonEmpty} …` : firstNonEmpty,
+      78,
+    );
+    const title = `${statusIcon} $ ${cmdHeader}${durSuffix}`;
+
+    const parts: string[] = [];
+    if (normalizedCmd) {
+      parts.push(buildCodeFence("bash", normalizedCmd, 1800));
+    }
+    if (status !== "running") {
+      const trimmedOut = normalizedOutput.trim();
+      if (trimmedOut) {
+        parts.push(buildCodeFence("text", trimmedOut, MAX_TOOL_DETAIL_CHARS));
+      } else {
+        parts.push("_(no output)_");
+      }
+    }
+    return { title, detailMarkdown: parts.join("\n\n") || " " };
+  }
+
+  if (toolName === "read") {
+    const displayPath = formatToolDisplayPath(args.path, pathRoots);
+    const offset = typeof args.offset === "number" ? args.offset : undefined;
+    const limit = typeof args.limit === "number" ? args.limit : undefined;
+    const rangeTag =
+      offset !== undefined && limit !== undefined
+        ? `:${offset}-${offset + limit - 1}`
+        : offset !== undefined
+          ? `:${offset}+`
+          : "";
+    const title = `${statusIcon} read  ${clipSingleLine(`${displayPath}${rangeTag}`, 74)}${durSuffix}`;
+
+    const parts: string[] = [
+      rangeTag
+        ? `\`${displayPath}\` _(lines ${rangeTag.slice(1)})_`
+        : `\`${displayPath}\``,
+    ];
+    if (status !== "running") {
+      const trimmedOut = normalizedOutput.trim();
+      if (trimmedOut) {
+        parts.push(buildCodeFence("text", trimmedOut, MAX_TOOL_DETAIL_CHARS));
+      } else {
+        parts.push("_(empty file)_");
+      }
+    }
+    return { title, detailMarkdown: parts.join("\n\n") };
+  }
+
+  if (toolName === "edit") {
+    const displayPath = formatToolDisplayPath(args.path, pathRoots);
+    const title = `${statusIcon} edit  ${clipSingleLine(displayPath, 74)}${durSuffix}`;
+    const parts: string[] = [`\`${displayPath}\``];
+    const diffText = formatEditDiff(args, pathRoots);
+    if (diffText) {
+      parts.push(buildCodeFence("diff", diffText, 2400));
+    }
+    if (status !== "running") {
+      const trimmedOut = normalizedOutput.trim();
+      if (trimmedOut) {
+        if (status === "error" || trimmedOut.includes("\n")) {
+          parts.push(buildCodeFence("text", trimmedOut, 1500));
+        } else {
+          parts.push(escapeCardMarkdownText(trimmedOut));
+        }
+      }
+    }
+    return { title, detailMarkdown: parts.join("\n\n") };
+  }
+
+  if (toolName === "write") {
+    const displayPath = formatToolDisplayPath(args.path, pathRoots);
+    const title = `${statusIcon} write  ${clipSingleLine(displayPath, 73)}${durSuffix}`;
+    const parts: string[] = [`\`${displayPath}\``];
+    if (typeof args.content === "string") {
+      const normalizedContent = normalizeDisplayPaths(args.content, pathRoots);
+      parts.push(
+        buildCodeFence(
+          inferFenceLangFromPath(displayPath),
+          normalizedContent,
+          2400,
+        ),
+      );
+    }
+    if (status !== "running") {
+      const trimmedOut = normalizedOutput.trim();
+      if (trimmedOut) {
+        if (status === "error" || trimmedOut.includes("\n")) {
+          parts.push(buildCodeFence("text", trimmedOut, 1200));
+        } else {
+          parts.push(escapeCardMarkdownText(trimmedOut));
+        }
+      }
+    }
+    return { title, detailMarkdown: parts.join("\n\n") };
+  }
+
+  if (toolName === "spawn_subagent") {
+    const label =
+      typeof args.label === "string" && args.label.trim()
+        ? args.label.trim()
+        : args.readOnly
+          ? "recon"
+          : "subagent";
+    const mode = args.mode === "async" ? "async" : "sync";
+    const title = `${statusIcon} subagent · ${clipSingleLine(label, 52)} (${mode})${durSuffix}`;
+    const parts: string[] = [];
+    if (typeof args.task === "string" && args.task.trim()) {
+      const normTask = normalizeDisplayPaths(args.task.trim(), pathRoots);
+      parts.push(`**Brief**\n${buildCodeFence("text", normTask, 1800)}`);
+    }
+    if (status !== "running") {
+      const trimmedOut = normalizedOutput.trim();
+      if (trimmedOut) {
+        parts.push(`**Output**\n${buildCodeFence("text", trimmedOut, 2400)}`);
+      }
+    }
+    return { title, detailMarkdown: parts.join("\n\n") || " " };
+  }
+
+  if (toolName === "reply_subagent" || toolName === "steer_subagent") {
+    const title = `${statusIcon} ${toolName}${durSuffix}`;
+    const primaryInput =
+      toolName === "reply_subagent"
+        ? typeof args.replyText === "string"
+          ? args.replyText
+          : ""
+        : typeof args.guidance === "string"
+          ? args.guidance
+          : "";
+    const parts: string[] = [];
+    if (primaryInput.trim()) {
+      parts.push(
+        buildCodeFence(
+          "text",
+          normalizeDisplayPaths(primaryInput.trim(), pathRoots),
+          1500,
+        ),
+      );
+    }
+    if (status !== "running" && normalizedOutput.trim()) {
+      parts.push(buildCodeFence("text", normalizedOutput.trim(), 1500));
+    }
+    return { title, detailMarkdown: parts.join("\n\n") || " " };
+  }
+
+  const title = `${statusIcon} ${clipSingleLine(toolName, 76)}${durSuffix}`;
+  const parts: string[] = [];
+  if (Object.keys(args).length > 0) {
+    const argsJson = normalizeDisplayPaths(JSON.stringify(args, null, 2), pathRoots);
+    parts.push(buildCodeFence("json", argsJson, 1500));
+  }
+  if (status !== "running" && normalizedOutput.trim()) {
+    parts.push(buildCodeFence("text", normalizedOutput.trim(), 2400));
+  }
+  return { title, detailMarkdown: parts.join("\n\n") || " " };
 }
 
 function summarizeCardPreview(text: string, fallback: string): string {
@@ -96,149 +590,329 @@ function summarizeCardPreview(text: string, fallback: string): string {
   return singleLine.length <= 60 ? singleLine : `${singleLine.slice(0, 57)}...`;
 }
 
-/**
- * Build a Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`) streaming reply card:
- * - While `phase === "streaming"`: `streaming_mode: true` with a compact subtle tool-step
- *   header (auto-collapsed on completion; omitted completely when zero tools ran).
- * - On `phase === "completed"`:
- *   - Short or non-foldable replies (`!worthFolding(text, fold(text, 3).text)`) render at `Full`
- *     as unadorned Markdown with zero fold buttons or extra panels.
- *   - Long foldable replies render via authentic TextFold AST folding with a clean Linear-style
- *     bottom zoom bar (`[ Gist ] [ Points ] [ Brief ] [ Full ]`) that updates the card in-place.
- */
-export function buildStreamingReplyCard(state: StreamingReplyCardState): CardKitV2Card {
-  const isStreaming = state.phase === "streaming";
-  const toolSteps = state.toolSteps ?? [];
-  const elements: CardKitV2Element[] = [];
+function buildTraceCollapsiblePanel(params: {
+  readonly panelElementId: string;
+  readonly title: string;
+  readonly expanded: boolean;
+  readonly elements: CardKitV2NonFormElement[];
+}): CardKitV2CollapsiblePanel {
+  return {
+    tag: "collapsible_panel",
+    element_id: params.panelElementId,
+    expanded: params.expanded,
+    padding: "8px 12px",
+    vertical_spacing: "small",
+    border: {
+      color: "grey",
+      corner_radius: "6px",
+    },
+    header: {
+      title: {
+        tag: "plain_text",
+        content: params.title,
+      },
+      background_color: "grey",
+      vertical_align: "center",
+      icon: {
+        tag: "standard_icon",
+        token: "down-small-ccm_outlined",
+        size: "14px 14px",
+      },
+      icon_position: "right",
+      icon_expanded_angle: -180,
+    },
+    elements: params.elements,
+  };
+}
 
-  if (toolSteps.length > 0) {
-    const headerTitle = isStreaming
-      ? state.currentStatus?.trim() || toolSteps[toolSteps.length - 1] || "Working..."
-      : `Completed ${toolSteps.length} ${toolSteps.length === 1 ? "step" : "steps"}`;
+function resolveBlockElementId(
+  block: StreamingTurnBlock,
+  index: number,
+): string {
+  if (VALID_STREAM_ELEMENT_ID_RE.test(block.id)) {
+    return block.id;
+  }
+  const prefix =
+    block.kind === "thinking" ? "thk" : block.kind === "tool" ? "tl" : "txt";
+  return `${prefix}_${index}`;
+}
 
-    const stepLines = toolSteps
-      .map((step, idx) => `${idx + 1}. ${escapeCardMarkdownText(step)}`)
-      .join("\n");
+function formatThinkingHeader(block: StreamingThinkingBlock): string {
+  if (block.status === "streaming") {
+    return "Thinking…";
+  }
+  const dur = formatDuration(block.durationMs);
+  return dur ? `Thought · ${dur}` : "Thought";
+}
 
-    elements.push(
-      buildStyledCollapsiblePanel({
-        elementId: "thinking_panel",
-        title: headerTitle,
-        expanded: isStreaming,
-        elements: [
-          {
-            tag: "markdown",
-            element_id: "thinking_steps",
-            text_size: "notation",
-            content: stepLines,
-          },
-        ],
-      }),
-    );
-  } else if (isStreaming && state.currentStatus?.trim()) {
-    // Quiet single-line status while thinking before any tool runs; disappears cleanly when done.
-    elements.push({
-      tag: "markdown",
-      element_id: "thinking_status",
-      text_size: "notation",
-      content: `*${escapeCardMarkdownText(state.currentStatus.trim())}*`,
+function renderTurnBlock(
+  block: StreamingTurnBlock,
+  index: number,
+  isStreamingPhase: boolean,
+): CardKitV2Element | null {
+  const bodyId = resolveBlockElementId(block, index);
+
+  if (block.kind === "thinking") {
+    const safeContent = escapeCardMarkdownText(block.content);
+    if (!isStreamingPhase && !safeContent.trim()) {
+      return null;
+    }
+    return buildTraceCollapsiblePanel({
+      panelElementId: `p_${bodyId}`,
+      title: formatThinkingHeader(block),
+      expanded: isStreamingPhase && block.status === "streaming",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: bodyId,
+          text_size: "notation",
+          content: safeContent || " ",
+        },
+      ],
     });
   }
 
-  const cleaned = stripRawDiffWalls(state.text);
-  let previewSource = state.currentStatus || cleaned;
+  if (block.kind === "tool") {
+    return buildTraceCollapsiblePanel({
+      panelElementId: `p_${bodyId}`,
+      title: block.title,
+      expanded: block.status === "error",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: bodyId,
+          text_size: "notation",
+          content: block.detailMarkdown || " ",
+        },
+      ],
+    });
+  }
 
-  if (isStreaming) {
+  // kind === "text": render directly on the pure white main card canvas
+  const cleaned = stripRawDiffWalls(block.content);
+  if (!isStreamingPhase && !cleaned) {
+    return null;
+  }
+  return {
+    tag: "markdown",
+    element_id: bodyId,
+    content: cleaned || " ",
+  };
+}
+
+function buildCoalescedTracePanel(
+  blocks: readonly (StreamingThinkingBlock | StreamingToolBlock)[],
+): CardKitV2CollapsiblePanel {
+  const sections: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "thinking") {
+      const header = formatThinkingHeader(block);
+      const body = escapeCardMarkdownText(block.content).trim();
+      sections.push(body ? `**${escapeCardMarkdownText(header)}**\n\n${body}` : `**${escapeCardMarkdownText(header)}**`);
+    } else {
+      const body = block.detailMarkdown.trim();
+      sections.push(
+        body
+          ? `**${escapeCardMarkdownText(block.title)}**\n\n${body}`
+          : `**${escapeCardMarkdownText(block.title)}**`,
+      );
+    }
+  }
+  const combined = sections.join("\n\n---\n\n");
+  return buildTraceCollapsiblePanel({
+    panelElementId: "trace_col",
+    title: `Earlier trace (${blocks.length} ${blocks.length === 1 ? "step" : "steps"})`,
+    expanded: false,
+    elements: [
+      {
+        tag: "markdown",
+        element_id: "trace_col_md",
+        text_size: "notation",
+        content: combined || " ",
+      },
+    ],
+  });
+}
+
+function buildElementsFromBlocks(
+  rawBlocks: readonly StreamingTurnBlock[],
+  isStreaming: boolean,
+): CardKitV2Element[] {
+  const renderAll = (
+    list: readonly StreamingTurnBlock[],
+    coalescedPrefix?: readonly (StreamingThinkingBlock | StreamingToolBlock)[],
+  ): CardKitV2Element[] => {
+    const out: CardKitV2Element[] = [];
+    if (coalescedPrefix && coalescedPrefix.length > 0) {
+      out.push(buildCoalescedTracePanel(coalescedPrefix));
+    }
+    for (let i = 0; i < list.length; i += 1) {
+      const rendered = renderTurnBlock(list[i]!, i, isStreaming);
+      if (rendered) {
+        out.push(rendered);
+      }
+    }
+    return out;
+  };
+
+  let elements = renderAll(rawBlocks);
+  const tagCount = countCardKitTagNodes({ body: { elements } });
+  if (tagCount <= CARD_COALESCE_TAG_THRESHOLD) {
+    return elements;
+  }
+
+  // Coalesce earliest completed thinking/tool blocks (preserving active streaming/running/error blocks
+  // and preserving recent blocks) until the card comfortably fits under the 200-tag Feishu ceiling.
+  const coalesced: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
+  const keptIndices = new Set<number>(rawBlocks.map((_, idx) => idx));
+
+  const tryCoalesceCandidate = (idx: number): boolean => {
+    const block = rawBlocks[idx]!;
+    if (block.kind === "thinking" && block.status === "done") {
+      coalesced.push(block);
+      keptIndices.delete(idx);
+      return true;
+    }
+    if (block.kind === "tool" && block.status === "done") {
+      coalesced.push(block);
+      keptIndices.delete(idx);
+      return true;
+    }
+    return false;
+  };
+
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    if (!tryCoalesceCandidate(i)) {
+      continue;
+    }
+    const remaining = rawBlocks.filter((_, idx) => keptIndices.has(idx));
+    elements = renderAll(remaining, coalesced);
+    if (countCardKitTagNodes({ body: { elements } }) <= CARD_COALESCE_TAG_THRESHOLD) {
+      return elements;
+    }
+  }
+
+  // Last-resort safety if there are still >185 tags (e.g. >40 errored tools or >185 text blocks):
+  // also fold earlier non-streaming tool/thinking blocks (except the final active block).
+  for (let i = 0; i < rawBlocks.length - 1; i += 1) {
+    if (!keptIndices.has(i)) {
+      continue;
+    }
+    const block = rawBlocks[i]!;
+    if (block.kind === "thinking" || block.kind === "tool") {
+      coalesced.push(block);
+      keptIndices.delete(i);
+      const remaining = rawBlocks.filter((_, idx) => keptIndices.has(idx));
+      elements = renderAll(remaining, coalesced);
+      if (countCardKitTagNodes({ body: { elements } }) <= CARD_COALESCE_TAG_THRESHOLD) {
+        return elements;
+      }
+    }
+  }
+
+  return elements;
+}
+
+function resolvePreviewSummary(state: StreamingReplyCardState): string {
+  const isStreaming = state.phase === "streaming";
+  const fallback = isStreaming ? "[Generating...]" : "SpecOvO reply";
+
+  if (state.blocks && state.blocks.length > 0) {
+    for (let i = state.blocks.length - 1; i >= 0; i -= 1) {
+      const b = state.blocks[i]!;
+      if (b.kind === "text") {
+        const cleaned = stripRawDiffWalls(b.content);
+        if (cleaned) {
+          return summarizeCardPreview(cleaned, fallback);
+        }
+      }
+    }
+    if (isStreaming) {
+      for (let i = state.blocks.length - 1; i >= 0; i -= 1) {
+        const b = state.blocks[i]!;
+        if (b.kind === "tool") {
+          return summarizeCardPreview(b.title, fallback);
+        }
+        if (b.kind === "thinking") {
+          return summarizeCardPreview(formatThinkingHeader(b), fallback);
+        }
+      }
+    }
+  }
+
+  const cleaned = stripRawDiffWalls(state.text);
+  const source = cleaned || state.currentStatus || "";
+  return summarizeCardPreview(source, fallback);
+}
+
+/**
+ * Build a headerless pure-white CardKit JSON 2.0 (`"schema": "2.0"`) `pi`-style
+ * multi-block streaming reply card:
+ * - Omits top-level `card.header` completely (setting `card.config.summary.content`).
+ * - Renders chronological `Thinking` (grey collapsible panel, expanded while streaming,
+ *   auto-collapsed when done with full verbatim chain-of-thought), typed `Tool` (grey
+ *   collapsible panel per tool call with full input + output, expanded only on error),
+ *   and conversational `Text` blocks directly on the pure white main card canvas.
+ * - Zero bottom TextFold zoom bar on conversational chat replies.
+ * - Automatically coalesces earlier completed trace blocks if total tagged nodes > 185
+ *   so `countCardKitTagNodes(card)` is strictly `<= 200`.
+ */
+export function buildStreamingReplyCard(
+  state: StreamingReplyCardState,
+): CardKitV2Card {
+  const isStreaming = state.phase === "streaming";
+  let elements: CardKitV2Element[] = [];
+
+  if (state.blocks && state.blocks.length > 0) {
+    elements = buildElementsFromBlocks(state.blocks, isStreaming);
+    if (elements.length === 0) {
+      const fallbackText = stripRawDiffWalls(state.text);
+      elements.push({
+        tag: "markdown",
+        element_id: "txt_0",
+        content: fallbackText || (isStreaming ? " " : "_(No content)_"),
+      });
+    }
+  } else {
+    // Legacy compatibility mode for callers passing only `toolSteps` + `text`.
+    const toolSteps = state.toolSteps ?? [];
+    if (toolSteps.length > 0) {
+      const headerTitle = isStreaming
+        ? state.currentStatus?.trim() || toolSteps[toolSteps.length - 1] || "Working..."
+        : `Completed ${toolSteps.length} ${toolSteps.length === 1 ? "step" : "steps"}`;
+      const stepLines = toolSteps
+        .map((step, idx) => `${idx + 1}. ${escapeCardMarkdownText(step)}`)
+        .join("\n");
+      elements.push(
+        buildTraceCollapsiblePanel({
+          panelElementId: "thinking_panel",
+          title: headerTitle,
+          expanded: isStreaming,
+          elements: [
+            {
+              tag: "markdown",
+              element_id: "thinking_steps",
+              text_size: "notation",
+              content: stepLines,
+            },
+          ],
+        }),
+      );
+    } else if (isStreaming && state.currentStatus?.trim()) {
+      elements.push({
+        tag: "markdown",
+        element_id: "thinking_status",
+        text_size: "notation",
+        content: `*${escapeCardMarkdownText(state.currentStatus.trim())}*`,
+      });
+    }
+
+    const cleaned = stripRawDiffWalls(state.text);
     elements.push({
       tag: "markdown",
       element_id: "reply_content",
-      content: cleaned || " ",
+      content: cleaned || (isStreaming ? " " : "_(No content)_"),
     });
-  } else {
-    const foldable = cleaned.length > 0 && isMarkdownFoldable(cleaned);
-
-    if (!foldable) {
-      elements.push({
-        tag: "markdown",
-        element_id: "reply_content",
-        content: cleaned || "_(No content)_",
-      });
-      previewSource = cleaned;
-    } else {
-      const activeLevel: TextFoldLevelNumber =
-        state.foldLevel ?? resolveDefaultCompletedFoldLevel(cleaned);
-      const folded = fold(cleaned, activeLevel);
-
-      elements.push({
-        tag: "markdown",
-        element_id: "reply_content",
-        content: folded.text || cleaned,
-      });
-
-      const zoomColumns: CardKitV2Column[] = STREAMING_ZOOM_LEVELS.map((entry) => ({
-        tag: "column",
-        width: "auto",
-        vertical_align: "center",
-        elements: [
-          {
-            tag: "button",
-            element_id: entry.elementId,
-            type: activeLevel === entry.level ? "primary" : "default",
-            size: "tiny",
-            text: {
-              tag: "plain_text",
-              content: entry.label,
-            },
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  action: STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL,
-                  level: entry.level,
-                  ...(state.replyId ? { replyId: state.replyId } : {}),
-                },
-              },
-            ],
-          },
-        ],
-      }));
-
-      const ratioLabel =
-        activeLevel === 1
-          ? `Full · ${folded.total}w`
-          : `${folded.shown} / ${folded.total}w`;
-
-      zoomColumns.push({
-        tag: "column",
-        width: "weighted",
-        weight: 1,
-        vertical_align: "center",
-        horizontal_align: "right",
-        elements: [
-          {
-            tag: "markdown",
-            element_id: "tf_ratio_note",
-            text_size: "notation",
-            text_align: "right",
-            content: ratioLabel,
-          },
-        ],
-      });
-
-      elements.push({
-        tag: "hr",
-        element_id: "tf_zoom_hr",
-      });
-      elements.push({
-        tag: "column_set",
-        element_id: "tf_zoom_bar",
-        flex_mode: "none",
-        horizontal_spacing: "small",
-        columns: zoomColumns,
-      });
-
-      previewSource = fold(cleaned, 5).text || folded.text;
-    }
   }
 
   const card: CardKitV2Card = {
@@ -248,10 +922,7 @@ export function buildStreamingReplyCard(state: StreamingReplyCardState): CardKit
       update_multi: true,
       streaming_mode: isStreaming,
       summary: {
-        content: summarizeCardPreview(
-          previewSource ?? "",
-          isStreaming ? "[Generating...]" : "SpecOvO reply",
-        ),
+        content: resolvePreviewSummary(state),
       },
       ...(isStreaming
         ? {
@@ -282,9 +953,9 @@ export interface StoredFoldableReply {
 }
 
 /**
- * Bounded in-memory registry storing completed foldable streaming replies so
- * `STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL` callbacks can re-fold any recent card
- * in-place deterministically via `fold(fullText, level)` without calling an LLM.
+ * Compatibility shim retained for imports from `src/index.ts`, `workflow-bridge.ts`,
+ * `gate-workflow.ts`, and `runtime.ts`. Conversational chat replies now render in full
+ * without a bottom zoom bar; legacy `stream.fold` callbacks return an informative toast.
  */
 export class StreamingReplyFoldRegistry {
   private readonly maxEntries: number;
@@ -339,36 +1010,10 @@ export class StreamingReplyFoldRegistry {
       };
     }
 
-    const replyId = typeof value.replyId === "string" ? value.replyId.trim() : "";
-    const messageId = event.context?.open_message_id?.trim() ?? "";
-    const record =
-      (replyId ? this.entries.get(replyId) : undefined) ??
-      (messageId ? this.getByMessageId(messageId) : undefined);
-
-    if (!record) {
-      return {
-        toast: {
-          type: "info",
-          content: "This reply is no longer cached for zoom changes.",
-        },
-      };
-    }
-
-    const nextLevel = normalizeTextFoldLevel(value.level, record.activeLevel);
-    record.activeLevel = nextLevel;
-
-    const updatedCard = buildStreamingReplyCard({
-      phase: "completed",
-      toolSteps: [...record.toolSteps],
-      text: record.fullText,
-      foldLevel: nextLevel,
-      replyId: record.replyId,
-    });
-
     return {
-      card: {
-        type: "raw",
-        data: updatedCard,
+      toast: {
+        type: "info",
+        content: "Chat replies render in full without zoom controls.",
       },
     };
   }
@@ -377,7 +1022,7 @@ export class StreamingReplyFoldRegistry {
 export const defaultStreamingReplyFoldRegistry = new StreamingReplyFoldRegistry();
 
 /**
- * Convenience handler for gateway `card.action.trigger` routing of `stream.fold` callbacks.
+ * Compatibility handler for legacy `stream.fold` callbacks.
  */
 export function handleStreamingReplyFoldAction(
   event: FeishuCardActionTriggerEvent,
@@ -391,40 +1036,76 @@ export interface StreamingReplySessionStartParams {
   chatId?: string;
   receiveOpenId?: string;
   initialStatus?: string;
-  /** Optional custom fold registry (defaults to `defaultStreamingReplyFoldRegistry`). */
+  /** Optional host path roots used to normalize displayed tool paths cleanly. */
+  pathRoots?: DisplayPathRoots;
+  /** @deprecated Compatibility option retained for existing callers. */
   foldRegistry?: StreamingReplyFoldRegistry;
-  /** Optional explicit initial completed zoom level override. */
+  /** @deprecated Compatibility option retained for existing callers. */
   defaultFoldLevel?: TextFoldLevelNumber;
 }
 
+type MutableThinkingBlock = {
+  id: string;
+  kind: "thinking";
+  status: "streaming" | "done";
+  content: string;
+  durationMs?: number;
+};
+
+type MutableToolBlock = {
+  id: string;
+  kind: "tool";
+  toolCallId: string;
+  toolName: string;
+  status: "running" | "done" | "error";
+  title: string;
+  detailMarkdown: string;
+  durationMs?: number;
+};
+
+type MutableTextBlock = {
+  id: string;
+  kind: "text";
+  status: "streaming" | "done";
+  content: string;
+};
+
+type MutableTurnBlock = MutableThinkingBlock | MutableToolBlock | MutableTextBlock;
+
 /**
- * Stateful CardKit 2.0 streaming reply controller over `@larksuiteoapi/node-sdk`.
+ * Stateful CardKit 2.0 `pi`-style multi-block streaming reply controller over `@larksuiteoapi/node-sdk`.
  */
 export class StreamingReplyCardSession {
   private readonly client: FeishuSdkClient;
   private readonly replyId: string;
-  private foldRegistry: StreamingReplyFoldRegistry;
   private cardId: string | null = null;
   private messageId: string | null = null;
   private threadId: string | null = null;
   private sequence = 1;
   private closed = false;
   private currentStatus?: string;
+  private pathRoots?: DisplayPathRoots;
   private readonly toolSteps: string[] = [];
+  private readonly blocks: MutableTurnBlock[] = [];
+  private nextBlockSeq = 0;
+  private readonly thinkingStartMs = new Map<string, number>();
   private currentText = "";
-  private activeFoldLevel?: TextFoldLevelNumber;
   private writeQueue: Promise<void> = Promise.resolve();
-  private lastStreamPushAtMs = 0;
-  private pendingStreamTimer: NodeJS.Timeout | null = null;
-  private pendingStreamText: string | null = null;
+  private lastElementPushAtMs = 0;
+  private pendingElementTimer: NodeJS.Timeout | null = null;
+  private pendingElementPush: { elementId: string; content: string } | null = null;
 
   constructor(
     client: FeishuSdkClient,
-    options?: { replyId?: string; foldRegistry?: StreamingReplyFoldRegistry },
+    options?: {
+      replyId?: string;
+      foldRegistry?: StreamingReplyFoldRegistry;
+      pathRoots?: DisplayPathRoots;
+    },
   ) {
     this.client = client;
     this.replyId = options?.replyId ?? `sr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-    this.foldRegistry = options?.foldRegistry ?? defaultStreamingReplyFoldRegistry;
+    this.pathRoots = options?.pathRoots;
   }
 
   private enqueueWrite(work: () => Promise<void>): Promise<void> {
@@ -433,12 +1114,16 @@ export class StreamingReplyCardSession {
     return next;
   }
 
-  private clearPendingStreamTimer(): void {
-    if (this.pendingStreamTimer) {
-      clearTimeout(this.pendingStreamTimer);
-      this.pendingStreamTimer = null;
+  private clearPendingElementTimer(): void {
+    if (this.pendingElementTimer) {
+      clearTimeout(this.pendingElementTimer);
+      this.pendingElementTimer = null;
     }
-    this.pendingStreamText = null;
+    this.pendingElementPush = null;
+  }
+
+  private snapshotBlocks(): StreamingTurnBlock[] {
+    return this.blocks.map((block) => ({ ...block }));
   }
 
   getReplyId(): string {
@@ -457,6 +1142,14 @@ export class StreamingReplyCardSession {
     return this.threadId;
   }
 
+  hasBlocks(): boolean {
+    return this.blocks.length > 0;
+  }
+
+  setPathRoots(roots: DisplayPathRoots | undefined): void {
+    this.pathRoots = roots;
+  }
+
   async start(params: StreamingReplySessionStartParams): Promise<{
     cardId: string;
     messageId?: string;
@@ -470,10 +1163,9 @@ export class StreamingReplyCardSession {
       };
     }
 
-    if (params.foldRegistry) {
-      this.foldRegistry = params.foldRegistry;
+    if (params.pathRoots) {
+      this.pathRoots = params.pathRoots;
     }
-    this.activeFoldLevel = params.defaultFoldLevel;
     if (params.initialStatus?.trim()) {
       this.currentStatus = params.initialStatus.trim();
     }
@@ -481,6 +1173,7 @@ export class StreamingReplyCardSession {
     const initialCard = buildStreamingReplyCard({
       phase: "streaming",
       currentStatus: this.currentStatus,
+      blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
       toolSteps: this.toolSteps,
       text: this.currentText,
       replyId: this.replyId,
@@ -573,8 +1266,327 @@ export class StreamingReplyCardSession {
     };
   }
 
+  private closeOpenStreamingBlocks(): void {
+    for (const block of this.blocks) {
+      if (block.kind === "thinking" && block.status === "streaming") {
+        block.status = "done";
+        const started = this.thinkingStartMs.get(block.id);
+        if (started !== undefined && block.durationMs === undefined) {
+          block.durationMs = Math.max(0, Date.now() - started);
+        }
+      } else if (block.kind === "text" && block.status === "streaming") {
+        block.status = "done";
+      }
+    }
+  }
+
+  private findActiveStreamingBlock<K extends "thinking" | "text">(
+    kind: K,
+  ): Extract<MutableTurnBlock, { kind: K }> | undefined {
+    for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+      const b = this.blocks[i]!;
+      if (b.kind === kind && b.status === "streaming") {
+        return b as Extract<MutableTurnBlock, { kind: K }>;
+      }
+    }
+    return undefined;
+  }
+
+  private scheduleElementContentPush(
+    elementId: string,
+    content: string,
+    minIntervalMs = 140,
+  ): void {
+    if (!this.cardId || this.closed) {
+      return;
+    }
+    const safeContent = content || " ";
+    this.pendingElementPush = { elementId, content: safeContent };
+    const elapsed = Date.now() - this.lastElementPushAtMs;
+    if (elapsed >= minIntervalMs && !this.pendingElementTimer) {
+      const payload = this.pendingElementPush;
+      this.pendingElementPush = null;
+      this.lastElementPushAtMs = Date.now();
+      void this.pushElementContent(payload.elementId, payload.content).catch(
+        () => undefined,
+      );
+      return;
+    }
+    if (!this.pendingElementTimer) {
+      const delay = Math.max(20, minIntervalMs - elapsed);
+      this.pendingElementTimer = setTimeout(() => {
+        this.pendingElementTimer = null;
+        if (this.closed || !this.pendingElementPush) {
+          this.pendingElementPush = null;
+          return;
+        }
+        const payload = this.pendingElementPush;
+        this.pendingElementPush = null;
+        this.lastElementPushAtMs = Date.now();
+        void this.pushElementContent(payload.elementId, payload.content).catch(
+          () => undefined,
+        );
+      }, delay);
+      this.pendingElementTimer.unref?.();
+    }
+  }
+
+  private enqueueStructuralCardUpdate(): Promise<void> {
+    if (!this.cardId || this.closed) {
+      return Promise.resolve();
+    }
+    const snapshot = this.snapshotBlocks();
+    return this.enqueueWrite(async () => {
+      if (!this.cardId || this.closed) {
+        return;
+      }
+      const updatedCard = buildStreamingReplyCard({
+        phase: "streaming",
+        currentStatus: this.currentStatus,
+        blocks: snapshot,
+        toolSteps: this.toolSteps,
+        text: this.currentText,
+        replyId: this.replyId,
+      });
+      await this.pushFullCardUpdate(updatedCard);
+    });
+  }
+
   /**
-   * Push a live tool/search status step to the card header while streaming.
+   * Process a chronological `pi`-style turn event (`thinking_*`, `tool_*`, `text_*`),
+   * issuing structural `card.update` calls on block transitions and throttled
+   * `cardElement.content` calls on live thinking/text deltas.
+   */
+  async handleTurnEvent(event: StreamingTurnEvent): Promise<void> {
+    if (!this.cardId || this.closed) {
+      return;
+    }
+
+    if (event.type === "thinking_start") {
+      this.clearPendingElementTimer();
+      this.closeOpenStreamingBlocks();
+      const id = `thk_${this.nextBlockSeq++}`;
+      this.thinkingStartMs.set(id, Date.now());
+      this.blocks.push({
+        id,
+        kind: "thinking",
+        status: "streaming",
+        content: "",
+      });
+      await this.enqueueStructuralCardUpdate();
+      return;
+    }
+
+    if (event.type === "thinking_delta") {
+      let active = this.findActiveStreamingBlock("thinking");
+      let needsStructuralPush = false;
+      if (!active) {
+        this.clearPendingElementTimer();
+        this.closeOpenStreamingBlocks();
+        const id = `thk_${this.nextBlockSeq++}`;
+        this.thinkingStartMs.set(id, Date.now());
+        active = {
+          id,
+          kind: "thinking",
+          status: "streaming",
+          content: "",
+        };
+        this.blocks.push(active);
+        needsStructuralPush = true;
+      }
+      active.content =
+        event.fullThinking !== undefined
+          ? event.fullThinking
+          : active.content + event.delta;
+      if (needsStructuralPush) {
+        await this.enqueueStructuralCardUpdate();
+      } else {
+        this.scheduleElementContentPush(
+          active.id,
+          escapeCardMarkdownText(active.content) || " ",
+        );
+      }
+      return;
+    }
+
+    if (event.type === "thinking_end") {
+      this.clearPendingElementTimer();
+      let active = this.findActiveStreamingBlock("thinking");
+      if (!active) {
+        if (!event.content.trim()) {
+          return;
+        }
+        const id = `thk_${this.nextBlockSeq++}`;
+        active = {
+          id,
+          kind: "thinking",
+          status: "done",
+          content: event.content,
+          ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+        };
+        this.blocks.push(active);
+      } else {
+        if (event.content) {
+          active.content = event.content;
+        }
+        active.status = "done";
+        const started = this.thinkingStartMs.get(active.id);
+        active.durationMs =
+          event.durationMs ??
+          (started !== undefined ? Math.max(0, Date.now() - started) : undefined);
+        if (!active.content.trim()) {
+          const idx = this.blocks.indexOf(active);
+          if (idx !== -1) {
+            this.blocks.splice(idx, 1);
+          }
+        }
+      }
+      await this.enqueueStructuralCardUpdate();
+      return;
+    }
+
+    if (event.type === "tool_start") {
+      this.clearPendingElementTimer();
+      this.closeOpenStreamingBlocks();
+      const effectiveRoots = event.pathRoots ?? this.pathRoots;
+      const formatted = formatToolBlock({
+        toolName: event.toolName,
+        arguments: event.arguments,
+        status: "running",
+        pathRoots: effectiveRoots,
+      });
+      this.blocks.push({
+        id: `tl_${this.nextBlockSeq++}`,
+        kind: "tool",
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        status: "running",
+        title: formatted.title,
+        detailMarkdown: formatted.detailMarkdown,
+      });
+      await this.enqueueStructuralCardUpdate();
+      return;
+    }
+
+    if (event.type === "tool_end") {
+      this.clearPendingElementTimer();
+      const effectiveRoots = event.pathRoots ?? this.pathRoots;
+      const status: "done" | "error" = event.isError ? "error" : "done";
+      const formatted = formatToolBlock({
+        toolName: event.toolName,
+        arguments: event.arguments,
+        status,
+        outputText: event.outputText,
+        durationMs: event.durationMs,
+        pathRoots: effectiveRoots,
+      });
+      let existing: MutableToolBlock | undefined;
+      for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+        const candidate = this.blocks[i]!;
+        if (candidate.kind === "tool" && candidate.toolCallId === event.toolCallId) {
+          existing = candidate;
+          break;
+        }
+      }
+      if (existing) {
+        existing.status = status;
+        existing.title = formatted.title;
+        existing.detailMarkdown = formatted.detailMarkdown;
+        existing.durationMs = event.durationMs;
+      } else {
+        this.closeOpenStreamingBlocks();
+        this.blocks.push({
+          id: `tl_${this.nextBlockSeq++}`,
+          kind: "tool",
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          status,
+          title: formatted.title,
+          detailMarkdown: formatted.detailMarkdown,
+          durationMs: event.durationMs,
+        });
+      }
+      await this.enqueueStructuralCardUpdate();
+      return;
+    }
+
+    if (event.type === "text_start") {
+      this.clearPendingElementTimer();
+      this.closeOpenStreamingBlocks();
+      const id = `txt_${this.nextBlockSeq++}`;
+      this.blocks.push({
+        id,
+        kind: "text",
+        status: "streaming",
+        content: "",
+      });
+      await this.enqueueStructuralCardUpdate();
+      return;
+    }
+
+    if (event.type === "text_delta") {
+      let active = this.findActiveStreamingBlock("text");
+      let needsStructuralPush = false;
+      if (!active) {
+        this.clearPendingElementTimer();
+        this.closeOpenStreamingBlocks();
+        const id = `txt_${this.nextBlockSeq++}`;
+        active = {
+          id,
+          kind: "text",
+          status: "streaming",
+          content: "",
+        };
+        this.blocks.push(active);
+        needsStructuralPush = true;
+      }
+      active.content =
+        event.fullText !== undefined
+          ? event.fullText
+          : active.content + event.delta;
+      this.currentText = active.content;
+      const sanitized = stripRawDiffWalls(active.content);
+      if (needsStructuralPush) {
+        await this.enqueueStructuralCardUpdate();
+      } else {
+        this.scheduleElementContentPush(active.id, sanitized || " ");
+      }
+      return;
+    }
+
+    if (event.type === "text_end") {
+      this.clearPendingElementTimer();
+      let active = this.findActiveStreamingBlock("text");
+      if (!active) {
+        if (!event.content.trim()) {
+          return;
+        }
+        const id = `txt_${this.nextBlockSeq++}`;
+        active = {
+          id,
+          kind: "text",
+          status: "done",
+          content: event.content,
+        };
+        this.blocks.push(active);
+        this.currentText = event.content;
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
+      if (event.content) {
+        active.content = event.content;
+      }
+      active.status = "done";
+      this.currentText = active.content;
+      const sanitized = stripRawDiffWalls(active.content);
+      if (sanitized) {
+        await this.pushElementContent(active.id, sanitized).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Legacy step reporting retained for older callers/tests that do not emit `StreamingTurnEvent`s.
    */
   async reportToolStep(stepDescription: string): Promise<void> {
     if (!this.cardId || this.closed) {
@@ -594,6 +1606,7 @@ export class StreamingReplyCardSession {
       const updatedCard = buildStreamingReplyCard({
         phase: "streaming",
         currentStatus: this.currentStatus,
+        blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
         toolSteps: this.toolSteps,
         text: this.currentText,
         replyId: this.replyId,
@@ -603,42 +1616,31 @@ export class StreamingReplyCardSession {
   }
 
   /**
-   * Coalesced live text streaming for high-frequency LLM `text_delta` callbacks:
-   * pushes incremental text snapshots at most once every `minIntervalMs` (default 180ms)
-   * over the strictly serialized write queue so CardKit sequences stay strictly ordered.
+   * Coalesced live text streaming for legacy `onTextSnapshot` callbacks.
    */
   streamTextThrottled(fullTextSoFar: string, minIntervalMs = 180): void {
     if (!this.cardId || this.closed) {
+      return;
+    }
+    if (this.blocks.length > 0) {
+      const activeText = this.findActiveStreamingBlock("text");
+      if (activeText) {
+        activeText.content = fullTextSoFar;
+        this.currentText = fullTextSoFar;
+        this.scheduleElementContentPush(
+          activeText.id,
+          stripRawDiffWalls(fullTextSoFar) || " ",
+          minIntervalMs,
+        );
+      }
       return;
     }
     const sanitized = stripRawDiffWalls(fullTextSoFar);
     if (!sanitized || sanitized === this.currentText) {
       return;
     }
-    this.pendingStreamText = sanitized;
-    const elapsed = Date.now() - this.lastStreamPushAtMs;
-    if (elapsed >= minIntervalMs && !this.pendingStreamTimer) {
-      const textToPush = this.pendingStreamText;
-      this.pendingStreamText = null;
-      this.lastStreamPushAtMs = Date.now();
-      void this.streamText(textToPush).catch(() => undefined);
-      return;
-    }
-    if (!this.pendingStreamTimer) {
-      const delay = Math.max(20, minIntervalMs - elapsed);
-      this.pendingStreamTimer = setTimeout(() => {
-        this.pendingStreamTimer = null;
-        if (this.closed || !this.pendingStreamText) {
-          this.pendingStreamText = null;
-          return;
-        }
-        const textToPush = this.pendingStreamText;
-        this.pendingStreamText = null;
-        this.lastStreamPushAtMs = Date.now();
-        void this.streamText(textToPush).catch(() => undefined);
-      }, delay);
-      this.pendingStreamTimer.unref?.();
-    }
+    this.currentText = sanitized;
+    this.scheduleElementContentPush("reply_content", sanitized, minIntervalMs);
   }
 
   /**
@@ -649,19 +1651,35 @@ export class StreamingReplyCardSession {
       return;
     }
     const nextText = stripRawDiffWalls(fullTextSoFar);
+    if (this.blocks.length > 0) {
+      const lastBlock = this.blocks[this.blocks.length - 1];
+      if (lastBlock && lastBlock.kind === "text") {
+        lastBlock.content = fullTextSoFar;
+        this.currentText = nextText;
+        await this.pushElementContent(lastBlock.id, nextText || " ");
+      }
+      return;
+    }
+    this.currentText = nextText;
+    await this.pushElementContent("reply_content", nextText || " ");
+  }
+
+  private async pushElementContent(
+    elementId: string,
+    content: string,
+  ): Promise<void> {
     await this.enqueueWrite(async () => {
       if (!this.cardId || this.closed) {
         return;
       }
-      this.currentText = nextText;
       this.sequence += 1;
       const res = await this.client.cardkit.v1.cardElement.content({
         path: {
           card_id: this.cardId,
-          element_id: "reply_content",
+          element_id: elementId,
         },
         data: {
-          content: this.currentText || " ",
+          content: content || " ",
           sequence: this.sequence,
           uuid: `stream_${this.cardId}_${this.sequence}`,
         },
@@ -673,40 +1691,61 @@ export class StreamingReplyCardSession {
   }
 
   /**
-   * Finalize the turn: flush pending live updates, auto-collapse tool steps,
-   * apply authentic TextFold progressive disclosure when `worthFolding === true`
-   * (registering the reply for in-place zoom callbacks), and disable `streaming_mode`.
+   * Finalize the turn: flush pending live updates, ensure the final answer block reflects
+   * `finalText`, mark all blocks `done` (auto-collapsing thinking & successful tools while
+   * keeping failed tools expanded), disable `streaming_mode`, and push the final card.
    */
   async complete(finalText?: string): Promise<CardKitV2Card> {
-    this.clearPendingStreamTimer();
+    this.clearPendingElementTimer();
     if (finalText !== undefined) {
       this.currentText = finalText;
     }
     this.closed = true;
 
-    const cleaned = stripRawDiffWalls(this.currentText);
-    const foldable = cleaned.length > 0 && isMarkdownFoldable(cleaned);
-    const resolvedLevel: TextFoldLevelNumber = foldable
-      ? (this.activeFoldLevel ?? resolveDefaultCompletedFoldLevel(cleaned))
-      : 1;
-    this.activeFoldLevel = resolvedLevel;
+    if (this.blocks.length > 0) {
+      for (const block of this.blocks) {
+        if (block.kind === "thinking" && block.status === "streaming") {
+          block.status = "done";
+          const started = this.thinkingStartMs.get(block.id);
+          if (started !== undefined && block.durationMs === undefined) {
+            block.durationMs = Math.max(0, Date.now() - started);
+          }
+        } else if (block.kind === "tool" && block.status === "running") {
+          block.status = "done";
+        } else if (block.kind === "text" && block.status === "streaming") {
+          block.status = "done";
+        }
+      }
 
-    if (foldable) {
-      this.foldRegistry.register({
-        replyId: this.replyId,
-        ...(this.cardId ? { cardId: this.cardId } : {}),
-        ...(this.messageId ? { messageId: this.messageId } : {}),
-        fullText: cleaned,
-        toolSteps: [...this.toolSteps],
-        activeLevel: resolvedLevel,
-      });
+      // Drop empty thinking blocks before rendering final card.
+      for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+        const b = this.blocks[i]!;
+        if (b.kind === "thinking" && !b.content.trim()) {
+          this.blocks.splice(i, 1);
+        }
+      }
+
+      if (finalText !== undefined && finalText.trim().length > 0) {
+        const last = this.blocks[this.blocks.length - 1];
+        if (last && last.kind === "text") {
+          last.content = finalText;
+          last.status = "done";
+        } else {
+          this.blocks.push({
+            id: `txt_${this.nextBlockSeq++}`,
+            kind: "text",
+            status: "done",
+            content: finalText,
+          });
+        }
+      }
     }
 
     const finalCard = buildStreamingReplyCard({
       phase: "completed",
+      blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
       toolSteps: this.toolSteps,
       text: this.currentText,
-      foldLevel: resolvedLevel,
       replyId: this.replyId,
     });
 
@@ -714,7 +1753,6 @@ export class StreamingReplyCardSession {
       if (!this.cardId) {
         return;
       }
-      // Turn off streaming_mode first so CardKit accepts the final structural card update cleanly.
       this.sequence += 1;
       const settingsRes = await this.client.cardkit.v1.card.settings({
         path: { card_id: this.cardId },
@@ -741,9 +1779,13 @@ export class StreamingReplyCardSession {
     return finalCard;
   }
 
+  /** Alias for `complete(finalText)`. */
+  async finish(finalText?: string): Promise<CardKitV2Card> {
+    return this.complete(finalText);
+  }
+
   /**
-   * Handle a `STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL` callback directly on this session,
-   * updating the card in-place both via callback response and (if active) CardKit update.
+   * Compatibility shim for legacy `stream.fold` card actions.
    */
   async handleCardAction(
     event: FeishuCardActionTriggerEvent,
@@ -755,33 +1797,10 @@ export class StreamingReplyCardSession {
         toast: { type: "warning", content: "Unrecognized streaming reply card action." },
       };
     }
-
-    const nextLevel = normalizeTextFoldLevel(value.level, this.activeFoldLevel ?? 1);
-    this.activeFoldLevel = nextLevel;
-
-    const stored = this.foldRegistry.get(this.replyId);
-    if (stored) {
-      stored.activeLevel = nextLevel;
-    }
-
-    const updatedCard = buildStreamingReplyCard({
-      phase: "completed",
-      toolSteps: this.toolSteps,
-      text: this.currentText,
-      foldLevel: nextLevel,
-      replyId: this.replyId,
-    });
-
-    if (this.cardId) {
-      await this.enqueueWrite(async () => {
-        await this.pushFullCardUpdate(updatedCard);
-      });
-    }
-
     return {
-      card: {
-        type: "raw",
-        data: updatedCard,
+      toast: {
+        type: "info",
+        content: "Chat replies render in full without zoom controls.",
       },
     };
   }
@@ -803,7 +1822,7 @@ export class StreamingReplyCardSession {
       },
     });
     if (res.code !== undefined && res.code !== 0) {
-      throw new Error(`CardKit full update failed: ${res.msg ?? String(res.code)}`);
+      throw new Error(`CardKit update failed: ${res.msg ?? String(res.code)}`);
     }
   }
 }

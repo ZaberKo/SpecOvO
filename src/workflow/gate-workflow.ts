@@ -815,7 +815,7 @@ export class GateWorkflowEngine {
         : 'Starting implementation...',
       foldRegistry: this.foldRegistry,
       ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
-      runTurn: (onToolStep, onTextSnapshot) =>
+      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
         this.orchestrator.handleThreadMessage({
           projectConfig: project,
           threadId: updatedTask.threadId,
@@ -832,6 +832,7 @@ export class GateWorkflowEngine {
           allowBatchQuestions: true,
           onToolStep,
           onTextSnapshot,
+          onTurnEvent,
         }),
     });
 
@@ -939,7 +940,7 @@ export class GateWorkflowEngine {
       initialStatus: 'Applying requested revisions...',
       foldRegistry: this.foldRegistry,
       ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
-      runTurn: (onToolStep, onTextSnapshot) =>
+      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
         this.orchestrator.handleThreadMessage({
           projectConfig: project,
           threadId: updatedTask.threadId,
@@ -956,6 +957,7 @@ export class GateWorkflowEngine {
           allowBatchQuestions: true,
           onToolStep,
           onTextSnapshot,
+          onTurnEvent,
         }),
     });
 
@@ -1368,7 +1370,7 @@ export class GateWorkflowEngine {
         : 'Preparing independent verification...',
       foldRegistry: this.foldRegistry,
       ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
-      runTurn: (onToolStep, onTextSnapshot) =>
+      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
         this.orchestrator.handleThreadMessage({
           projectConfig: project,
           threadId: task.threadId,
@@ -1384,6 +1386,7 @@ export class GateWorkflowEngine {
           allowBatchQuestions: true,
           onToolStep,
           onTextSnapshot,
+          onTurnEvent,
         }),
     });
 
@@ -1673,7 +1676,7 @@ export class GateWorkflowEngine {
       initialStatus: 'Retrying workflow...',
       foldRegistry: this.foldRegistry,
       ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
-      runTurn: (onToolStep, onTextSnapshot) =>
+      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
         this.orchestrator.handleThreadMessage({
           projectConfig: project,
           threadId: updatedTask.threadId,
@@ -1689,6 +1692,7 @@ export class GateWorkflowEngine {
           allowBatchQuestions: true,
           onToolStep,
           onTextSnapshot,
+          onTurnEvent,
         }),
     });
 

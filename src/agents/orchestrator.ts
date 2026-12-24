@@ -24,15 +24,18 @@ import {
 import {
   AssistantEntry,
   Harness,
+  ToolTask,
   createRegistry,
   defineDoc,
   defineExtension,
   defineTool,
+  hook,
   section,
   type Conversation,
   type ConversationStreamOptions,
   type HarnessSettings,
   type ModelRef,
+  type ToolExecutionResult,
 } from '@earendil-works/pi-durable';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
 import {
@@ -41,6 +44,13 @@ import {
   createWriteTool,
 } from '@earendil-works/pi-durable/tools';
 import { Type } from 'typebox';
+import {
+  extractTurnEventObserver,
+  formatToolBlock,
+  type DisplayPathRoots,
+  type StreamingTurnEvent,
+  type StreamingTurnEventHandler,
+} from '../feishu/cards/streaming-card.js';
 import {
   getRefSha,
   getSymbolicHeadBranch,
@@ -486,27 +496,109 @@ export function withRoleBaseUrlModels(
   });
 }
 
-function teeStreamForTextDeltas(
+function extractToolResultText(result: ToolExecutionResult): string {
+  const parts: string[] = [];
+  if (Array.isArray(result.output)) {
+    for (const item of result.output) {
+      if (item && typeof item === 'object' && item.type === 'text' && typeof item.text === 'string') {
+        parts.push(item.text);
+      }
+    }
+  }
+  const combined = parts.join('\n').trim();
+  if (combined) {
+    return combined;
+  }
+  if (Array.isArray(result.diagnostics) && result.diagnostics.length > 0) {
+    return result.diagnostics
+      .map((diag) => diag.message)
+      .filter((msg) => typeof msg === 'string' && msg.trim().length > 0)
+      .join('\n');
+  }
+  return '';
+}
+
+function teeStreamForTurnEvents(
   source: AssistantMessageEventStream,
-  onTextSnapshot: (fullTextSoFar: string) => void,
+  onTurnEvent?: StreamingTurnEventHandler,
+  onTextSnapshot?: (fullTextSoFar: string) => void,
 ): AssistantMessageEventStream {
   const out = createAssistantMessageEventStream();
+  const thinkingStartedAt = new Map<number, number>();
+  const emitTurnEvent = (event: StreamingTurnEvent): void => {
+    if (!onTurnEvent) {
+      return;
+    }
+    try {
+      const res = onTurnEvent(event);
+      if (res && typeof (res as Promise<void>).catch === 'function') {
+        void (res as Promise<void>).catch(() => undefined);
+      }
+    } catch {
+      // Never fail LLM streaming due to a UI callback error.
+    }
+  };
+
   void (async () => {
-    let sawToolCall = false;
     try {
       for await (const event of source) {
-        if (event.type === 'toolcall_start') {
-          sawToolCall = true;
-        }
-        if (event.type === 'text_delta' && !sawToolCall) {
-          const partialText = contentText(event.partial.content);
-          if (partialText.trim().length > 0) {
-            try {
-              onTextSnapshot(partialText);
-            } catch {
-              // Never fail LLM streaming due to a UI callback error.
+        if (event.type === 'thinking_start') {
+          thinkingStartedAt.set(event.contentIndex, Date.now());
+          emitTurnEvent({
+            type: 'thinking_start',
+            contentIndex: event.contentIndex,
+          });
+        } else if (event.type === 'thinking_delta') {
+          const block = event.partial.content[event.contentIndex];
+          const fullThinking =
+            block && block.type === 'thinking' ? block.thinking : undefined;
+          emitTurnEvent({
+            type: 'thinking_delta',
+            delta: event.delta,
+            ...(fullThinking !== undefined ? { fullThinking } : {}),
+            contentIndex: event.contentIndex,
+          });
+        } else if (event.type === 'thinking_end') {
+          const startedAt = thinkingStartedAt.get(event.contentIndex);
+          thinkingStartedAt.delete(event.contentIndex);
+          const durationMs =
+            startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
+          emitTurnEvent({
+            type: 'thinking_end',
+            content: event.content,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            contentIndex: event.contentIndex,
+          });
+        } else if (event.type === 'text_start') {
+          emitTurnEvent({
+            type: 'text_start',
+            contentIndex: event.contentIndex,
+          });
+        } else if (event.type === 'text_delta') {
+          const block = event.partial.content[event.contentIndex];
+          const fullText = block && block.type === 'text' ? block.text : undefined;
+          emitTurnEvent({
+            type: 'text_delta',
+            delta: event.delta,
+            ...(fullText !== undefined ? { fullText } : {}),
+            contentIndex: event.contentIndex,
+          });
+          if (onTextSnapshot) {
+            const partialText = contentText(event.partial.content);
+            if (partialText.trim().length > 0) {
+              try {
+                onTextSnapshot(partialText);
+              } catch {
+                // Never fail LLM streaming due to a UI callback error.
+              }
             }
           }
+        } else if (event.type === 'text_end') {
+          emitTurnEvent({
+            type: 'text_end',
+            content: event.content,
+            contentIndex: event.contentIndex,
+          });
         }
         out.push(event);
       }
@@ -520,12 +612,14 @@ function teeStreamForTextDeltas(
 }
 
 /**
- * Wraps a `Models` registry so live assistant `text_delta` snapshots (excluding raw `thinking_delta`
- * chain-of-thought and excluding tool-call turns) flow incrementally into `getOnTextSnapshot()`.
+ * Wraps a `Models` registry so live assistant `thinking_*` and `text_*` events across ALL
+ * rounds of a multi-round turn flow incrementally into `getOnTurnEvent()` (and optional
+ * legacy `getOnTextSnapshot()`).
  */
-export function withStreamingTextObserver(
+export function withStreamingTurnObserver(
   baseModels: Models,
-  getOnTextSnapshot: () => ((fullTextSoFar: string) => void) | undefined,
+  getOnTurnEvent: () => StreamingTurnEventHandler | undefined,
+  getOnTextSnapshot?: () => ((fullTextSoFar: string) => void) | undefined,
 ): Models {
   return Object.assign(Object.create(Object.getPrototypeOf(baseModels) as object), baseModels, {
     stream<TApi extends Api>(
@@ -534,8 +628,11 @@ export function withStreamingTextObserver(
       options?: ModelsApiStreamOptions<TApi>,
     ) {
       const source = baseModels.stream(model, context, options);
-      const handler = getOnTextSnapshot();
-      return handler ? teeStreamForTextDeltas(source, handler) : source;
+      const turnHandler = getOnTurnEvent();
+      const textHandler = getOnTextSnapshot?.();
+      return turnHandler || textHandler
+        ? teeStreamForTurnEvents(source, turnHandler, textHandler)
+        : source;
     },
     streamSimple(
       model: Model<Api>,
@@ -543,10 +640,24 @@ export function withStreamingTextObserver(
       options?: Parameters<Models['streamSimple']>[2],
     ) {
       const source = baseModels.streamSimple(model, context, options);
-      const handler = getOnTextSnapshot();
-      return handler ? teeStreamForTextDeltas(source, handler) : source;
+      const turnHandler = getOnTurnEvent();
+      const textHandler = getOnTextSnapshot?.();
+      return turnHandler || textHandler
+        ? teeStreamForTurnEvents(source, turnHandler, textHandler)
+        : source;
     },
   });
+}
+
+/**
+ * Wraps a `Models` registry so live assistant `text_delta` snapshots across all rounds
+ * flow incrementally into `getOnTextSnapshot()`.
+ */
+export function withStreamingTextObserver(
+  baseModels: Models,
+  getOnTextSnapshot: () => ((fullTextSoFar: string) => void) | undefined,
+): Models {
+  return withStreamingTurnObserver(baseModels, () => undefined, getOnTextSnapshot);
 }
 
 export type LegacyRepoModuleSummaryJson = {
@@ -679,6 +790,7 @@ interface ActiveOrchestratorSession {
   currentExtraBashEnv?: Readonly<Record<string, string>>;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
   currentOnTextSnapshot?: (fullTextSoFar: string) => void;
+  currentOnTurnEvent?: StreamingTurnEventHandler;
   turnRepliedSubagent: boolean;
   turnSteeredSubagent: boolean;
   turnSpawnedAsyncSubagentId?: string;
@@ -755,6 +867,7 @@ export interface HandleThreadMessageInput {
   readonly allowBatchQuestions?: boolean;
   readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
   readonly onTextSnapshot?: (fullTextSoFar: string) => void;
+  readonly onTurnEvent?: StreamingTurnEventHandler;
   readonly signal?: AbortSignal;
   readonly context?: Context;
 }
@@ -1664,9 +1777,6 @@ export class ThreadOrchestratorManager {
 
       const unifiedBashTool = createUnifiedBwrapBashTool({
         bashExecutor: this.options.bashExecutor,
-        onStep: async () => {
-          await sessionBox.ref?.currentOnToolStep?.('Running sandboxed bash command...');
-        },
         getExecutionTarget: () => {
           const active = sessionBox.ref;
           const activeWorktree = active?.currentWorktreePath;
@@ -1777,11 +1887,6 @@ export class ThreadOrchestratorManager {
           const activeHerdr = manager.getTaskHerdrController(activeProj.name, threadId);
 
           if (mode === 'sync') {
-            await active.currentOnToolStep?.(
-              args.label
-                ? `Running blank-context Subagent (${args.label})...`
-                : 'Running blank-context Subagent...',
-            );
             active.activeSyncSubagents += 1;
             manager.cancelIdleHibernationTimer(active);
             try {
@@ -1845,12 +1950,6 @@ export class ThreadOrchestratorManager {
           await commitBotSpecRevisionIfDirty(
             active,
             'commit change package before spawning async subagent',
-          );
-
-          await active.currentOnToolStep?.(
-            args.label
-              ? `Launching background Subagent (${args.label})...`
-              : 'Launching background async Subagent...',
           );
 
           const handle: GenericSubagentHandle = await startGenericSubagent({
@@ -2068,6 +2167,19 @@ export class ThreadOrchestratorManager {
         },
       });
 
+      const toolStartTimes = new Map<string, number>();
+      const buildDisplayPathRoots = (): DisplayPathRoots => {
+        const active = sessionBox.ref;
+        const projName = active?.currentProjectConfig.name ?? projectConfig.name;
+        return {
+          specovoHome: resolvedHome,
+          skillsDir: path.join(resolvedHome, 'skills'),
+          projectDir: path.join(resolvedHome, 'projects', projName),
+          repoPath: active?.currentTargetRepoPath ?? path.resolve(projectConfig.repoPath),
+          ...(active?.currentWorktreePath ? { worktreePath: active.currentWorktreePath } : {}),
+        };
+      };
+
       const OrchestratorExtension = defineExtension({
         name: 'specovo-orchestrator',
         sections: [
@@ -2085,6 +2197,71 @@ export class ThreadOrchestratorManager {
           spawnSubagentTool,
           replySubagentTool,
           steerSubagentTool,
+        ],
+        hooks: [
+          hook(ToolTask, {
+            beforeTool: async (call) => {
+              if (call.parent) {
+                return undefined;
+              }
+              toolStartTimes.set(call.id, Date.now());
+              const active = sessionBox.ref;
+              const pathRoots = buildDisplayPathRoots();
+              if (active?.currentOnTurnEvent) {
+                try {
+                  await active.currentOnTurnEvent({
+                    type: 'tool_start',
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    arguments: call.arguments as Record<string, unknown>,
+                    pathRoots,
+                  });
+                } catch {
+                  // Never block tool execution due to a UI observer error.
+                }
+              } else if (active?.currentOnToolStep) {
+                try {
+                  const formatted = formatToolBlock({
+                    toolName: call.name,
+                    arguments: call.arguments as Record<string, unknown>,
+                    status: 'running',
+                    pathRoots,
+                  });
+                  await active.currentOnToolStep(formatted.title);
+                } catch {
+                  // Never block tool execution due to a UI observer error.
+                }
+              }
+              return undefined;
+            },
+            afterTool: async (call, result) => {
+              if (call.parent) {
+                return undefined;
+              }
+              const startedAt = toolStartTimes.get(call.id);
+              toolStartTimes.delete(call.id);
+              const durationMs =
+                startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
+              const active = sessionBox.ref;
+              if (active?.currentOnTurnEvent) {
+                try {
+                  await active.currentOnTurnEvent({
+                    type: 'tool_end',
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    arguments: call.arguments as Record<string, unknown>,
+                    outputText: extractToolResultText(result),
+                    isError: Boolean(result.isError),
+                    ...(durationMs !== undefined ? { durationMs } : {}),
+                    pathRoots: buildDisplayPathRoots(),
+                  });
+                } catch {
+                  // Never alter tool execution result due to a UI observer error.
+                }
+              }
+              return undefined;
+            },
+          }),
         ],
       });
 
@@ -2114,8 +2291,9 @@ export class ThreadOrchestratorManager {
                   process.env,
                 ),
             );
-            return withStreamingTextObserver(
+            return withStreamingTurnObserver(
               scoped,
+              () => sessionBox.ref?.currentOnTurnEvent,
               () => sessionBox.ref?.currentOnTextSnapshot,
             );
           },
@@ -2285,6 +2463,8 @@ export class ThreadOrchestratorManager {
 
     session.currentOnToolStep = input.onToolStep;
     session.currentOnTextSnapshot = input.onTextSnapshot;
+    session.currentOnTurnEvent =
+      input.onTurnEvent ?? extractTurnEventObserver(input.onToolStep);
     session.turnRepliedSubagent = false;
     session.turnSteeredSubagent = false;
     session.turnSpawnedAsyncSubagentId = undefined;
@@ -2552,6 +2732,7 @@ export class ThreadOrchestratorManager {
       session.activeForegroundTurns = Math.max(0, session.activeForegroundTurns - 1);
       session.currentOnToolStep = undefined;
       session.currentOnTextSnapshot = undefined;
+      session.currentOnTurnEvent = undefined;
       this.maybeArmIdleHibernationTimer(session);
     }
   }

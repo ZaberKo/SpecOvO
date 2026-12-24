@@ -1,7 +1,12 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
+import {
+  fauxAssistantMessage,
+  fauxText,
+  fauxThinking,
+  fauxToolCall,
+} from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
 import { resolveThreadDurableDirectory } from '../../src/agents/types.js';
 import { runGit } from '../../src/execution/index.js';
@@ -408,7 +413,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
     }
   }, 20_000);
 
-  it('streams CardKit 2.0 replies with authentic TextFold zoom callbacks (`stream.fold`), thread alias binding, and collision-proof slug derivation', async () => {
+  it('streams headerless pi-style multi-block CardKit 2.0 replies (Thinking + typed Tools via beforeTool/afterTool hooks + live post-tool Answer, zero zoom bar), thread alias binding, and collision-proof slug derivation', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'stream-proj',
       baseBranch: 'develop',
@@ -417,7 +422,10 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       members: ['ou_member_1'],
     });
 
-    const longFoldableReply = [
+    const projectMemoryPath = sb.store.paths.projectMemoryPath('stream-proj');
+    sb.store.ensureProjectMemoryFile('stream-proj');
+
+    const longConversationalReply = [
       '### Root Cause Summary',
       'The CSV exporter omitted the UTF-8 byte order mark when generating spreadsheet downloads on Windows hosts. Because desktop spreadsheet applications sniff legacy encodings whenever the BOM is absent, non-ASCII customer names rendered as garbled mojibake across regional deployments.',
       '',
@@ -429,8 +437,29 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
     ].join('\n');
 
     sb.fauxOrch.setResponses([
+      // Turn 1: short unadorned reply
       fauxAssistantMessage('Short confirmation reply.'),
-      fauxAssistantMessage(longFoldableReply),
+      // Turn 2: full multi-round pi turn: Thinking -> bash + edit MEMORY.md -> Thinking -> post-tool long Answer
+      fauxAssistantMessage(
+        [
+          fauxThinking('First check git branch and record the branch convention in MEMORY.md.'),
+          fauxToolCall('bash', { command: 'git checkout -b dev 2>/dev/null' }),
+          fauxToolCall('edit', {
+            path: projectMemoryPath,
+            edits: [
+              {
+                oldText: '# Project Memory',
+                newText: '# Project Memory\n\n- Preferred working branch: dev',
+              },
+            ],
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      ),
+      fauxAssistantMessage([
+        fauxThinking('Both tools finished cleanly. Now present the full root-cause summary.'),
+        fauxText(longConversationalReply),
+      ]),
     ]);
 
     const aliases: Array<{ projectId: string; aliasId: string; canonicalThreadId: string }> = [];
@@ -441,14 +470,14 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       models: sb.models,
       lazyChangeIntake: true,
       foldRegistry,
-      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+      bashExecutor: async () => ({ exitCode: 0, stdout: "Switched to a new branch 'dev'\n", stderr: '' }),
       onThreadAlias: (projectId, aliasId, canonicalThreadId) => {
         aliases.push({ projectId, aliasId, canonicalThreadId });
       },
     });
 
     try {
-      // 1. Short reply renders unadorned at Full (zero zoom bar)
+      // 1. Short reply renders headerless unadorned at Full (zero zoom bar)
       await runtime.handleRoutedTurn({
         projectId: 'stream-proj',
         chatId: 'oc_export_group',
@@ -465,11 +494,12 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       });
       const shortCardId = sb.feishu.threadReplies.at(-1)?.cardId!;
       const shortCard = sb.feishu.cards.get(shortCardId)!;
+      expect(shortCard.header).toBeUndefined();
       expect(JSON.stringify(shortCard)).toContain('Short confirmation reply.');
       expect(JSON.stringify(shortCard)).not.toContain('tf_zoom_bar');
       expect(aliases.some((a) => a.canonicalThreadId === 'thread_short_1')).toBe(true);
 
-      // 2. Long foldable reply registers in `foldRegistry` and zooms in-place via `runtime.handleCardAction`!
+      // 2. Multi-round turn renders chronological Thinking -> bash + edit MEMORY.md -> Thinking -> full Answer without zoom bar or <path>
       await runtime.handleRoutedTurn({
         projectId: 'stream-proj',
         chatId: 'oc_export_group',
@@ -480,15 +510,37 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         senderRole: 'Member',
         isBotMention: true,
         isInitialization: false,
-        text: 'explain the CSV fix',
-        rawText: '@SpecOvO explain the CSV fix',
+        text: 'explain the CSV fix and set dev branch',
+        rawText: '@SpecOvO explain the CSV fix and set dev branch',
         timestamp: new Date().toISOString(),
       });
       const longReplyMsg = sb.feishu.threadReplies.at(-1)!;
       const longCard = sb.feishu.cards.get(longReplyMsg.cardId!)!;
-      expect(JSON.stringify(longCard)).toContain('tf_zoom_bar');
+      const longJson = JSON.stringify(longCard);
 
-      const gistAction = await runtime.handleCardAction({
+      expect(longCard.header).toBeUndefined();
+      expect(longJson).not.toContain('tf_zoom_bar');
+      expect(longJson).not.toContain('<path>');
+      expect(longJson).not.toContain(sb.store.homeDir);
+
+      // Verbatim Thinking blocks auto-collapsed
+      expect(longJson).toContain('First check git branch and record the branch convention in MEMORY.md.');
+      expect(longJson).toContain('Both tools finished cleanly. Now present the full root-cause summary.');
+      expect(longJson).toContain('Thought');
+
+      // Typed bash & edit MEMORY.md blocks with full command/stdout/diff
+      expect(longJson).toContain('✓ $ git checkout -b dev 2>/dev/null');
+      expect(longJson).toContain("Switched to a new branch 'dev'");
+      expect(longJson).toContain('✓ edit  MEMORY.md');
+      expect(longJson).toContain('+ - Preferred working branch: dev');
+
+      // Full post-tool conversational Markdown rendered directly on pure white canvas
+      expect(longJson).toContain('garbled mojibake');
+      const finalEl = longCard.body.elements.at(-1);
+      expect(finalEl?.tag).toBe('markdown');
+
+      // Legacy `stream.fold` callback returns clean info toast shim
+      const legacyFoldRes = await runtime.handleCardAction({
         operator: { open_id: 'ou_member_1' },
         context: { open_message_id: longReplyMsg.messageId },
         action: {
@@ -498,19 +550,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
           },
         },
       });
-      expect(gistAction.card?.data).toBeTruthy();
-
-      const fullAction = await runtime.handleCardAction({
-        operator: { open_id: 'ou_member_1' },
-        context: { open_message_id: longReplyMsg.messageId },
-        action: {
-          value: {
-            action: STREAMING_CARD_ACTIONS.SET_FOLD_LEVEL,
-            level: 1,
-          },
-        },
-      });
-      expect(JSON.stringify(fullAction.card?.data)).toContain('garbled mojibake');
+      expect(legacyFoldRes.toast?.type).toBe('info');
 
       // 3. Collision-proof slug derivation for ASCII and pure CJK prompts
       const existing = new Set(['fix-auth']);
@@ -726,6 +766,20 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         timestamp: new Date().toISOString(),
       });
       expect(turn2Reply).toContain('demo-app');
+
+      // Verify FeishuBotSessionManager emitted pi-style typed tool blocks via beforeTool/afterTool hooks
+      const turn2CardId = sb.feishu.threadReplies.at(-1)?.cardId!;
+      const turn2Card = sb.feishu.cards.get(turn2CardId)!;
+      const turn2CardJson = JSON.stringify(turn2Card);
+      expect(turn2Card.header).toBeUndefined();
+      expect(turn2CardJson).not.toContain('<path>');
+      expect(turn2CardJson).not.toContain('tf_zoom_bar');
+      expect(turn2CardJson).toContain('✓ $ specovo-bot init demo-app');
+      expect(turn2CardJson).toContain('✗ read  ../config.jsonc');
+      expect(turn2CardJson).toContain('✓ read  MEMORY.md');
+      expect(turn2CardJson).toContain('✓ write  MEMORY.md');
+      expect(turn2CardJson).toContain('✓ edit  MEMORY.md');
+      expect(turn2CardJson).toContain('+ - Default branch: main');
 
       // Out-of-scope file tools were denied without creating/touching `.env`, while `read("MEMORY.md")` succeeded!
       expect(observedToolResults[1]).toContain('Access denied');
