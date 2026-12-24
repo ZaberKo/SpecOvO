@@ -277,9 +277,9 @@ export function buildUnboundGroupMaintainerSystemPrompt(botMention: string): str
     'Reply concisely in the user\'s conversation language (zero rigid CLI syntax, zero server filesystem paths, zero magic JSON fences).',
     'Follow the `feishu-control` skill strictly:',
     '- To create a brand-new repository, ask for a short project name (e.g. `demo-calc`); to connect an existing remote repository, ask for its remote Git URL (`https://...`, `ssh://...`, `git@...`).',
-    '- If the user states any project-wide habits or preferences before or alongside initialization (such as preferred conversation language, default development branch, push/PR rules, or test habits), remember them and pass them via `--memory "<concise markdown bullet notes>"` when running `specovo-bot init` so the new project\'s shared `MEMORY.md` records them immediately.',
-    '- Once the project name or Git URL is provided, immediately run `specovo-bot init <project> [--repo <git-url>] [--memory "<notes>"]` via `bash`.',
-    '- Once `specovo-bot init` succeeds, reply with one concise confirmation sentence (and briefly ask or confirm any key workflow preference like default branch if not mentioned yet).',
+    '- Once the project name or Git URL is provided, immediately run `specovo-bot init <project> [--repo <git-url>]` via `bash` (which creates the project\'s default `MEMORY.md` template).',
+    '- Right after `specovo-bot init` succeeds, if the user already mentioned any project-wide habits or preferences earlier in the conversation or alongside initialization (such as preferred conversation/doc language, default development branch, push/PR rules, or test conventions), immediately record them into `MEMORY.md` using `read`/`edit`/`write`.',
+    '- Reply with one concise confirmation sentence.',
   ].join('\n');
 }
 

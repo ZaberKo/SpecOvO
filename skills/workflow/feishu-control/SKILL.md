@@ -59,11 +59,11 @@ Run `specovo-bot --help` anytime to inspect usage. Four orthogonal commands:
 
 3. **Initialize a Project Group** (**Unbound Group + Feishu Group `Maintainer` [Group Owner / Group Admin] only**):
    ```bash
-   specovo-bot init <project> [--repo <git-url>] [--memory "<notes>"]
+   specovo-bot init <project> [--repo <git-url>]
    ```
    - `<project>` is the canonical project and repository folder name (ASCII safe identifier, e.g. `demo-calc`).
    - Omit `--repo` to create a brand-new `git init` repository, or pass `--repo <git-url>` (`https://...`, `ssh://...`, `git@...`) to run pure `git clone`. Never accept or pass server filesystem paths.
-   - Whenever the user states any project-wide habits or preferences before or during initialization (preferred conversation/doc language, default development branch, push/PR rules, test conventions), pass `--memory "<concise markdown bullet notes>"` so `MEMORY.md` records them immediately on creation.
+   - `specovo-bot init` automatically creates `MEMORY.md` with a clean starter template. Right after `specovo-bot init` succeeds, if the user already stated any project-wide habits or preferences earlier in the thread or alongside initialization (preferred conversation/doc language, default development branch, push/PR rules, test conventions), immediately write them into `MEMORY.md` via `read`/`edit`/`write`.
 
 4. **Start a Workflow Worktree** (**Bound Group, when this thread has no active workflow yet**):
    ```bash
