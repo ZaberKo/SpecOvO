@@ -17,7 +17,7 @@ Ship durable root-cause engineering and human-grade clean diffs at every checkpo
    - Never mask root causes with silent `try { ... } catch {}`, arbitrary `sleep()` padding, regex string-scraping workarounds, or redundant late fallback branches.
 2. **Question Accreted Code Premises (Within Active Spec Bounds)**:
    - If an internal abstraction or helper forces convoluted workarounds, simplify the internal design directly.
-   - **Strict `spec/` Read-Only Boundary**: Keep ALL `spec/**` files — both baseline `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, `spec/changes/archive/` AND `spec/changes/<workflow-slug>/{proposal.md, grill.md, specs/**}` — strictly untouched during implementation (updating only `- [x]` checkboxes in `spec/changes/<workflow-slug>/tasks.md` as checkpoints pass, and re-reading `spec/changes/<workflow-slug>/` whenever follow-up instructions arrive after `Orchestrator` updates `spec/`). If root-cause investigation reveals a genuine Spec contradiction or an uncovered product question, pause immediately and output **one** clear blocking question directly in your interactive terminal so the supervising `Subagent` relays it to `Orchestrator` — never silently alter product requirements in code or edit `proposal.md`/`specs/**` yourself.
+   - **Strict `spec/` Read-Only Boundary**: Simplify internal abstractions freely within active Spec bounds, keeping all `spec/**` files untouched except `- [x]` checkboxes in `spec/changes/<workflow-slug>/tasks.md` (see [../spec-apply/SKILL.md](../spec-apply/SKILL.md)). If root-cause investigation exposes a genuine Spec contradiction or uncovered product question, pause immediately and output **one** clear blocking question in your terminal rather than guessing or editing `proposal.md` / `specs/**`.
 
 ## 2. Complete Internal Caller Migration (Zero Dead Shims)
 
@@ -29,5 +29,5 @@ Ship durable root-cause engineering and human-grade clean diffs at every checkpo
 - Organize work into **multiple cohesive verified Git commits at natural checkpoints** (`<workflow-slug>: <checkpoint summary>`) paired with `- [x]` updates in `spec/changes/<workflow-slug>/tasks.md`, rather than one giant end-of-run commit.
 - Before creating each checkpoint commit, inspect `git diff` line-by-line and remove:
   - **Narrating comments**: Comments that restate obvious syntax or reference transient task IDs (`// Task 3.2`, `// Check if null`). Keep comments strictly for non-obvious *why* invariants.
-  - **Speculative dead guards**: Defensive branches handling types/states already ruled out by `typebox` boundary validation or `node:assert` checks.
+  - **Speculative dead guards**: Defensive branches handling types/states already ruled out by schema/type validation or boundary assertions.
   - **Leftover artifacts**: Debug `console.log` statements, unused imports, scratch scripts, or test captures inside the Git working tree.

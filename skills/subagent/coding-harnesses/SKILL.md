@@ -1,106 +1,71 @@
 ---
 name: coding-harnesses
 description: >-
-  Drive interactive Coder and fresh-tab Reviewer harnesses (claude, codex, agy,
-  pi) inside this workflow's pre-provisioned Herdr workspace in `herdr --session
-  specovo`, translating effective development.{coder,reviewer} configuration
-  into exact CLI arguments while isolating strictly to `$SPECOVO_HERDR_WORKSPACE_ID`.
+  Drive interactive Coder and fresh-tab Reviewer agents (codex, claude, agy, pi)
+  inside this workflow's pre-provisioned Herdr workspace (`herdr --session
+  specovo`), isolating strictly to `$SPECOVO_HERDR_WORKSPACE_ID` and applying
+  SpecOvO-specific CLI caveats.
 ---
 
 # Coding Harnesses (`Subagent` Playbook for `herdr --session specovo`)
 
-Drive `Coder` and `Reviewer` inside your workflow's dedicated `Herdr` Workspace while translating `development.coder` / `development.reviewer` (plus any higher-priority user preference from `Orchestrator`'s task brief) into interactive CLI flags.
+Drive `Coder` and `Reviewer` inside your workflow's dedicated `Herdr` Workspace while translating `development.{coder,reviewer}` (plus any higher-priority user request from `Orchestrator`'s brief) into interactive CLI flags.
 
-## 1. Pre-Provisioned Scope & Strict Neighbor Non-Interference
+## 1. Pre-Provisioned Scope & Strict Non-Interference
 
-> **External Supervisor Override**: You supervise `herdr --session specovo` externally from outside any Herdr pane (`$HERDR_WORKSPACE_ID` and `$HERDR_PANE_ID` are unset). **Never** pass `--current`, **never** use `pane split` (each role uses its own full-width Tab), and **always** pass `--no-focus` when creating tabs.
+> **External Supervisor Context (Overrides Upstream `herdr` Defaults)**: `$HERDR_ENV=1` and `$HERDR_SESSION=specovo` are set, while `$HERDR_WORKSPACE_ID` and `$HERDR_PANE_ID` are unset because you supervise from outside any Herdr pane. Always pass `--session "$HERDR_SESSION"` (`--session specovo`), **never** use `--current` or `pane split`, and **always** pass `--no-focus` when creating tabs.
 
-SpecOvO pre-provisions your workflow's dedicated Workspace inside `herdr --session specovo` and injects its handles into your prompt and `bash` environment:
+Injected handles in your prompt and `bash` environment:
+- `$SPECOVO_HERDR_WORKSPACE_ID` & `$SPECOVO_HERDR_WORKSPACE_LABEL` (`<project>/<workflow-slug>`) — **your ONLY allowed Workspace**.
+- `$SPECOVO_HERDR_CODER_TAB_ID` (`coder`) & `$SPECOVO_HERDR_CODER_PANE_ID` — persistent primary `Coder` Tab and Pane.
+- `$SPECOVO_HERDR_CODER_AGENT` & `${SPECOVO_HERDR_REVIEWER_PREFIX}<N>` — unique `<= 32`-char agent names across concurrent workflows.
 
-- `$HERDR_SESSION` (`specovo`) — pass `--session "$HERDR_SESSION"` (i.e. `--session specovo`) on every `herdr` command.
-- `$SPECOVO_HERDR_WORKSPACE_ID` (e.g. `w1`) & `$SPECOVO_HERDR_WORKSPACE_LABEL` (`<project>/<workflow-slug>`) — **your ONLY allowed Workspace**.
-- `$SPECOVO_HERDR_CODER_TAB_ID` (e.g. `w1:t1`, label `coder`) & `$SPECOVO_HERDR_CODER_PANE_ID` (e.g. `w1:p1`) — persistent primary `Coder` Tab and root Pane.
-- `$SPECOVO_HERDR_CODER_AGENT` & `${SPECOVO_HERDR_REVIEWER_PREFIX}<N>` — globally unique `<= 32`-char agent names (`[a-z][a-z0-9_-]{0,31}`) that never collide across concurrent projects/workflows.
+**Boundaries**:
+1. **Stay 100% Inside `$SPECOVO_HERDR_WORKSPACE_ID`**: `herdr --session specovo` is shared across all active projects and workflows. Always scope queries with `--workspace "$SPECOVO_HERDR_WORKSPACE_ID"` or your explicit `<paneId>` — never run unscoped global listings or touch/close any other workflow's workspace, tab, pane, or agent.
+2. **Lifecycle Ownership**: Never run `herdr server stop`, `herdr session stop`, or `herdr workspace close` (SpecOvO closes your workspace automatically on `finish` / `abandon`).
+3. **Fallback if `$SPECOVO_HERDR_WORKSPACE_ID` is Unset**: Check `herdr --session specovo status`; if the server is not running, ask `Orchestrator` via `send_message` to run `specovo-bot stage apply` first, otherwise run `herdr --session specovo workspace create --label "$SPECOVO_HERDR_WORKSPACE_LABEL" --cwd "<worktree>" --env "SPECOVO_PROOF_ARTIFACTS_DIR=$SPECOVO_PROOF_ARTIFACTS_DIR" --env "SPECOVO_SKILLS_DIR=$SPECOVO_SKILLS_DIR" --no-focus`.
 
-**Strict Non-Interference Rules**:
-1. **Stay 100% Inside `$SPECOVO_HERDR_WORKSPACE_ID`**: `herdr --session specovo` is shared across multiple projects and workflows. Always scope inspection to `--workspace "$SPECOVO_HERDR_WORKSPACE_ID"` or your own `<paneId>`. **Never** run unscoped `herdr agent list` / `herdr pane list` / `herdr tab list` / `herdr workspace list` to browse other workflows, and **never** read, prompt, send keys to, focus, rename, or close any workspace, tab, pane, or agent outside `$SPECOVO_HERDR_WORKSPACE_ID`.
-2. **Never Stop the Shared Session or Close Your Workspace**: Never run `herdr server stop`, `herdr session stop`, or `herdr workspace close` (SpecOvO closes your workspace automatically on `specovo-bot finish` or `[ Abandon ]`).
-3. **Self-Healing Fallback**: Only if `$SPECOVO_HERDR_WORKSPACE_ID` is unset (e.g. `Orchestrator` forgot `specovo-bot stage apply`), check `herdr --session specovo status` — if the server is `not running`, message `Orchestrator` via `send_message` to run `specovo-bot stage apply` first; otherwise create your single workspace (`herdr --session specovo workspace create --label "$SPECOVO_HERDR_WORKSPACE_LABEL" --cwd "<worktree>" --env "SPECOVO_PROOF_ARTIFACTS_DIR=$SPECOVO_PROOF_ARTIFACTS_DIR" --env "SPECOVO_SKILLS_DIR=$SPECOVO_SKILLS_DIR" --no-focus`) and use its returned `workspace_id` and `root_pane.pane_id`.
-
-## 2. Minimal 2-Flow Execution Playbook
+## 2. Two-Flow `Herdr` Playbook
 
 ### Flow A — `Coder` (Persistent `coder` Tab: `$SPECOVO_HERDR_CODER_PANE_ID`)
 
-1. **Check Your `coder` Pane State**:
+1. **Inspect `$SPECOVO_HERDR_CODER_PANE_ID`**:
    ```bash
    herdr --session specovo pane list --workspace "$SPECOVO_HERDR_WORKSPACE_ID"
    ```
-   Locate `$SPECOVO_HERDR_CODER_PANE_ID` in `.result.panes`:
-   - **No `"agent"` field (bare shell prompt — initial run or post-idle restart)**: Start `Coder` directly in `$SPECOVO_HERDR_CODER_PANE_ID`:
-     ```bash
-     herdr --session specovo agent start "$SPECOVO_HERDR_CODER_AGENT" \
-       --kind <harness> \
-       --pane "$SPECOVO_HERDR_CODER_PANE_ID" \
-       -- <translated-flags...>
-     ```
-   - **`"agent_status"` is `"idle"` or `"done"`**: Reuse the live `Coder` pane directly so it retains full session context across rework rounds.
-   - **`"agent_status"` is `"working"`**:
-     - If waiting for the current task to finish: run `herdr --session specovo agent wait "$SPECOVO_HERDR_CODER_PANE_ID" --timeout 300000` (do **not** re-submit the prompt on a wait timeout while still `"working"`).
-     - If redirecting `Coder` after a user `[ Stop ]` or changed Spec: send `herdr --session specovo agent send-keys "$SPECOVO_HERDR_CODER_PANE_ID" esc` (or `ctrl+c`) and `herdr --session specovo agent wait "$SPECOVO_HERDR_CODER_PANE_ID" --timeout 30000` until `"idle"`.
-   - **`"agent_status"` is `"blocked"`**: Read terminal output (`herdr --session specovo agent read "$SPECOVO_HERDR_CODER_PANE_ID" --source recent-unwrapped --lines 80`). Note that `agent prompt` rejects `blocked` panes with `agent_blocked`: once you have the answer (from `<worktree>/spec/` or after asking `Orchestrator` via `send_message`), deliver it via:
-     ```bash
-     herdr --session specovo pane send-text "$SPECOVO_HERDR_CODER_PANE_ID" "<answer>"
-     herdr --session specovo pane send-keys "$SPECOVO_HERDR_CODER_PANE_ID" enter
-     herdr --session specovo agent wait "$SPECOVO_HERDR_CODER_PANE_ID" --timeout 300000
-     ```
-
-2. **Prompt `Coder` & Read Result (Leave `coder` Tab Open When Done)**:
+   - **No `"agent"` (bare shell)**: `herdr --session specovo agent start "$SPECOVO_HERDR_CODER_AGENT" --kind <harness> --pane "$SPECOVO_HERDR_CODER_PANE_ID" -- <flags...>`
+   - **`"idle"` / `"done"`**: Reuse live `Coder` directly so session context carries across rework rounds.
+   - **`"working"`**: `herdr --session specovo agent wait "$SPECOVO_HERDR_CODER_PANE_ID" --timeout 300000` (never re-send a prompt on wait timeout while still `"working"`; if interrupting after user `[ Stop ]` or a Spec change, run `agent send-keys "$SPECOVO_HERDR_CODER_PANE_ID" esc` then `agent wait`).
+   - **`"blocked"`** (`agent prompt` fails with `agent_blocked` at an interactive dialog): inspect `herdr --session specovo agent read "$SPECOVO_HERDR_CODER_PANE_ID" --source recent-unwrapped --lines 80`, resolve from `<worktree>/spec/` (or ask `Orchestrator` via `send_message`), then answer via `pane send-text "$SPECOVO_HERDR_CODER_PANE_ID" "<answer>"` + `pane send-keys "$SPECOVO_HERDR_CODER_PANE_ID" enter` + `agent wait`.
+2. **Prompt & Read (Keep `coder` Tab Open When Finished)**:
    ```bash
    herdr --session specovo agent prompt "$SPECOVO_HERDR_CODER_PANE_ID" "<prompt>" --wait --timeout 300000
    herdr --session specovo agent read "$SPECOVO_HERDR_CODER_PANE_ID" --source recent-unwrapped --lines 140
    ```
-   *(If `--timeout` expires while `agent get "$SPECOVO_HERDR_CODER_PANE_ID"` still shows `"working"`, loop `agent wait` — never re-send the prompt.)*
 
 ### Flow B — `Reviewer` (Fresh Blank `reviewer-r<N>` Tab Inside `$SPECOVO_HERDR_WORKSPACE_ID`)
 
-Every `Verify` round `<N>` MUST run in a brand-new blank Tab inside `$SPECOVO_HERDR_WORKSPACE_ID` (never a separate Workspace, and never reusing `Coder`'s pane):
+Run every `Verify` round `<N>` in a brand-new blank Tab inside `$SPECOVO_HERDR_WORKSPACE_ID` (never reuse `Coder`'s pane and never open a second Workspace):
+```bash
+herdr --session specovo tab create \
+  --workspace "$SPECOVO_HERDR_WORKSPACE_ID" \
+  --label "reviewer-r<N>" \
+  --cwd "<worktree>" \
+  --env "SPECOVO_PROOF_ARTIFACTS_DIR=$SPECOVO_PROOF_ARTIFACTS_DIR" \
+  --env "SPECOVO_SKILLS_DIR=$SPECOVO_SKILLS_DIR" \
+  --no-focus
+```
+Start `${SPECOVO_HERDR_REVIEWER_PREFIX}<N>` on `.result.root_pane.pane_id` with **zero** session-continuation flags, run `agent prompt ... --wait --timeout 300000` and `agent read ... --source recent-unwrapped --lines 180`, then close **only** `.result.tab.tab_id` (`herdr --session specovo tab close "<reviewerTabId>"`).
 
-1. **Create Blank `reviewer-r<N>` Tab**:
-   ```bash
-   herdr --session specovo tab create \
-     --workspace "$SPECOVO_HERDR_WORKSPACE_ID" \
-     --label "reviewer-r<N>" \
-     --cwd "<worktree>" \
-     --env "SPECOVO_PROOF_ARTIFACTS_DIR=$SPECOVO_PROOF_ARTIFACTS_DIR" \
-     --env "SPECOVO_SKILLS_DIR=$SPECOVO_SKILLS_DIR" \
-     --no-focus
-   ```
-   Parse `<reviewerTabId>` (`.result.tab.tab_id`) and `<reviewerPaneId>` (`.result.root_pane.pane_id`) from the JSON output.
-2. **Start Fresh `Reviewer`, Prompt & Read**:
-   ```bash
-   herdr --session specovo agent start "${SPECOVO_HERDR_REVIEWER_PREFIX}<N>" \
-     --kind <harness> \
-     --pane "<reviewerPaneId>" \
-     -- <translated-flags-with-zero-continuation...>
-   herdr --session specovo agent prompt "<reviewerPaneId>" "<prompt>" --wait --timeout 300000
-   herdr --session specovo agent read "<reviewerPaneId>" --source recent-unwrapped --lines 180
-   ```
-3. **Close ONLY `<reviewerTabId>` Once Read**:
-   ```bash
-   herdr --session specovo tab close "<reviewerTabId>"
-   ```
+## 3. Coding Agent Notes (SpecOvO-Specific Caveats Only)
 
-## 3. Universal Harness Flag Translation Rules
-
-1. **Precedence (`User Request > Workflow Override > Project config.jsonc > Global config.jsonc`)**:
-   - Start from the effective `coder` or `reviewer` JSON in your system prompt; layer any natural-language user preference from `Orchestrator`'s brief on top (do not carry over model IDs or flags from a different harness when switching `harness`).
-2. **Read Only the Single Matching Reference File**:
-   - `claude` -> [references/claude.md](references/claude.md)
-   - `codex` -> [references/codex.md](references/codex.md)
-   - `agy` -> [references/agy.md](references/agy.md)
-   - `pi` -> [references/pi.md](references/pi.md)
-3. **Interactive Mode & Fresh `Reviewer` Session**:
-   - Never pass non-interactive one-shot flags (`-p`, `--print`, `exec`).
-   - On `Reviewer`, strip all continuation flags (`--continue`, `-c`, `--resume`, `-r`, `--session`, `--session-id`, `--fork`, `--fork-session`, `--conversation`) and pass `--no-session` for `pi`.
-4. **Mount `$SPECOVO_SKILLS_DIR` (`6` Development Skills) & `args` Appended Last with Highest Conflict Precedence**:
-   - Expose `$SPECOVO_SKILLS_DIR` (`--add-dir` or `--skill`) so `Coder` reads `spec-apply/SKILL.md` and `Reviewer` reads `spec-verify/SKILL.md`. Append user `args` verbatim at the end so explicit flags override translated defaults.
+1. **Shared Launch Rules (`args` Appended Last with Highest Conflict Precedence)**:
+   - **Interactive TUI only**: Never pass one-shot non-interactive flags (`-p`, `--print`, `codex exec`).
+   - **External directories**: Both `$SPECOVO_SKILLS_DIR` (`6` dev skills: `spec-apply`, `spec-verify`, etc.) and `$SPECOVO_PROOF_ARTIFACTS_DIR` (surviving screenshots/proofs) sit outside `<worktree>`, so expose them at launch.
+   - **Fresh `Reviewer` isolation**: Strip all resume/continuation flags (`--continue`, `-c`, `--resume`, `-r`, `--session*`, `--fork*`, `--conversation`) on `Reviewer`.
+   - **Precedence**: `User request > workflow override > project/global config.jsonc` (when switching `harness`, drop model IDs/flags belonging to another CLI). Translate `{ model, thinkingLevel, permission }` and append explicit `args` last so user `args` win on conflict.
+2. **Per-Agent SpecOvO Caveats**:
+   - **`codex` (`--kind codex`)**: Pass `--no-alt-screen` (required so `herdr agent read` captures full scrollback), `-C "<worktree>"`, and `--add-dir "$SPECOVO_PROOF_ARTIFACTS_DIR" --add-dir "$SPECOVO_SKILLS_DIR"`. `permission`: `"auto"` -> `--sandbox workspace-write --ask-for-approval never`; `"ask"` -> `--sandbox workspace-write --ask-for-approval on-request`; `"bypass"` -> `--dangerously-bypass-approvals-and-sandbox`. `thinkingLevel`: `-c 'model_reasoning_effort="<minimal|low|medium|high>"'` (`xhigh`/`max` cap at `"high"`).
+   - **`claude` (`--kind claude`)**: Pass `--add-dir "<worktree>" --add-dir "$SPECOVO_PROOF_ARTIFACTS_DIR" --add-dir "$SPECOVO_SKILLS_DIR"`. `permission` inside `bwrap`: `"auto"` -> `--settings '{"sandbox":{"enabled":true}}' --permission-mode auto`; `"ask"` -> `--settings '{"sandbox":{"enabled":true}}' --permission-mode default`; `"bypass"` -> `--dangerously-skip-permissions`. `thinkingLevel`: `--effort <low|medium|high>` (`minimal` -> `low`; `xhigh`/`max` -> `high`).
+   - **`agy` (`--kind agy`)**: Pass `--no-server` (headless CLI inside `bwrap`) and `--add-dir "<worktree>" --add-dir "$SPECOVO_PROOF_ARTIFACTS_DIR" --add-dir "$SPECOVO_SKILLS_DIR"`. `permission`: `"auto"` -> `--sandbox --mode auto`; `"ask"` -> `--sandbox --mode ask`; `"bypass"` -> `--mode auto` (outer `bwrap` enforces sandbox). Caveat: `agy` can report `idle` while internal background tasks/subagents are still running — inspect terminal output before concluding a turn finished.
+   - **`pi` (`--kind pi`)**: Pass `--no-mcp` and `--skill "$SPECOVO_SKILLS_DIR"` (uses `--skill`, not `--add-dir`); on `Reviewer`, **must** pass `--no-session`. `permission`: `"auto"` | `"bypass"` -> `--approve`; `"ask"` -> `--no-approve`. `thinkingLevel`: 1:1 `--thinking <level>`.

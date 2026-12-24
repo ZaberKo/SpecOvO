@@ -666,7 +666,7 @@ export async function startSpecApplySubagent(
         ? [`- Proof artifacts dir (\`$SPECOVO_PROOF_ARTIFACTS_DIR\`): \`${resolvedArtifactsDir}\``]
         : []),
       ...(resolvedSkillsDir
-        ? [`- External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 5 skills): \`${resolvedSkillsDir}\``]
+        ? [`- External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 6 skills): \`${resolvedSkillsDir}\``]
         : []),
       `- Effective Coder harness: \`${formatDevelopmentRoleSummary(development.coder)}\``,
       `- Effective Reviewer harness (fresh blank pane & session): \`${formatDevelopmentRoleSummary(development.reviewer)}\``,
@@ -676,7 +676,7 @@ export async function startSpecApplySubagent(
       ...(options.retryGuidance
         ? [`- Supplemental thread & live steering guidance: ${options.retryGuidance}`]
         : []),
-      'Read `coding-harnesses` (`SKILL.md` and ONLY the matching `references/<harness>.md`) and `herdr` from `<available_skills>` to translate the injected `development` JSON into interactive `herdr` workspace/agent commands (`args` appended last with highest conflict precedence; never reuse Coder\'s pane for Reviewer). Relay any out-of-Spec Coder blocker or question to your parent via `send_message`. When finished, return a fenced ```json ... ``` summary block with shape: `{"status": "ready_for_gate_2"|"exhausted_rework"|"blocked_error", "roundsUsed": 1, "mustFix": [], "notes": [], "scenarioProofs": [], "blastRadius": {...}, "notVerifiedBoundaries": [], "implicitDecisions": []}`.',
+      'Read `coding-harnesses` and `herdr` from `<available_skills>` to translate the injected `development` JSON into interactive `herdr` workspace/agent commands (`args` appended last with highest conflict precedence; never reuse Coder\'s pane for Reviewer). Relay any out-of-Spec Coder blocker or question to your parent via `send_message`. When finished, return a fenced ```json ... ``` summary block with shape: `{"status": "ready_for_gate_2"|"exhausted_rework"|"blocked_error", "roundsUsed": 1, "mustFix": [], "notes": [], "scenarioProofs": [], "blastRadius": {...}, "notVerifiedBoundaries": [], "implicitDecisions": []}`.',
     ].join('\n');
 
     const bashExec =

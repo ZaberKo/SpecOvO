@@ -17,13 +17,13 @@ A `grep` list of callers is reconnaissance, not a proof. Whenever a change touch
 Inspect the diff across four concrete blast-radius vectors:
 1. **Callers & Return Contracts**: Every internal/external caller depending on argument defaults, error types, or return shapes.
 2. **Persisted State & Backward Compatibility**: Existing files, rows, durable journals, or snapshots written before this change that must still load cleanly without migration loss.
-3. **Wire & IPC Boundaries**: CLI flags, JSON RPC / HTTP payloads, Feishu Card/Doc schemas, or Unix socket protocols shared across components.
+3. **Wire & IPC Boundaries**: CLI flags, JSON RPC / HTTP payloads, UI or webhook schemas, or IPC/socket protocols shared across components.
 4. **Ordering, Concurrency & Resource Lifecycles**: Lock serialization, idempotent retries, teardown isolation, and child-process/FD cleanup.
 
 ### 2. Formulate the Single Core Safety Invariant
 
 Distill the highest-risk exposure into **one falsifiable safety fact** (not vague reassurance):
-- Bad: *"Checked all callers of `SpecovoStore` and they look fine."*
+- Bad: *"Checked all callers of `UserStore` and they look fine."*
 - Good: *"Existing user-profile JSON records persisted before adding `mfaEnabled` load with `mfaEnabled: false` and preserve saved OAuth refresh tokens intact across `loadProfile` -> `saveProfile` round-trips."*
 
 ### 3. Climb the Proof Certainty Ladder
