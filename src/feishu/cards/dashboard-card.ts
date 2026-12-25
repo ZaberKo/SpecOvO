@@ -1101,12 +1101,11 @@ export class ProjectDashboardController {
       const cachedBoardUrl = this.boardDocSync?.getBoardDocUrl(projectId);
       void this.trySyncBoardDoc(projectId);
       if (project.chatId && project.dashboardMessageId) {
-        this.topNoticeSyncedMessages.delete(`${project.chatId}:${project.dashboardMessageId}`);
         try {
           const client = this.getClient(projectId);
-          await this.tryPutTopNotice(client, project.chatId, project.dashboardMessageId);
+          await this.syncPendingTopNoticeIfNeeded(projectId, project, client);
         } catch {
-          // Best-effort Top Notice re-assertion must never block card refresh.
+          // Best-effort Top Notice retry must never block card refresh.
         }
       }
       return {
@@ -1476,16 +1475,28 @@ export class ProjectDashboardController {
     this.cardSequences.set(created.cardId, 1);
     this.pinnedViewState.set(projectId, { tab: "active", page: 1 });
 
-    this.store.updateProjectConfig(projectId, (current) => ({
-      ...current,
-      dashboardCardId: created.cardId,
-      dashboardMessageId: created.messageId,
-    }));
+    this.store.updateProjectConfig(projectId, (current) => {
+      const {
+        dashboardTopNoticeMessageId: _removedTopNoticeId,
+        dashboardTopNoticePending: _removedTopNoticePending,
+        ...rest
+      } = current;
+      return {
+        ...rest,
+        dashboardCardId: created.cardId,
+        dashboardMessageId: created.messageId,
+      };
+    });
 
     if (created.messageId) {
-      await this.tryPinMessage(client, created.messageId);
+      await this.tryPinMessage(client, created.messageId, project.chatId);
       if (project.chatId) {
-        await this.tryPutTopNotice(client, project.chatId, created.messageId);
+        const synced = await this.tryPutTopNotice(client, project.chatId, created.messageId);
+        if (synced) {
+          this.persistTopNoticeSynced(projectId, project.chatId, created.messageId);
+        } else {
+          this.persistTopNoticePending(projectId);
+        }
       }
     }
 
@@ -1549,13 +1560,7 @@ export class ProjectDashboardController {
     }
 
     if (outcome.ok) {
-      if (
-        project.chatId &&
-        project.dashboardMessageId &&
-        !this.topNoticeSyncedMessages.has(`${project.chatId}:${project.dashboardMessageId}`)
-      ) {
-        await this.tryPutTopNotice(client, project.chatId, project.dashboardMessageId);
-      }
+      await this.syncPendingTopNoticeIfNeeded(projectId, project, client);
       return {
         cardId,
         messageId: project.dashboardMessageId ?? "",
@@ -1580,15 +1585,97 @@ export class ProjectDashboardController {
     }
   }
 
-  private async tryPinMessage(client: FeishuSdkClient, messageId: string): Promise<void> {
-    if (typeof client.request !== "function") {
+  private persistTopNoticeSynced(projectId: string, chatId: string, messageId: string): void {
+    this.topNoticeSyncedMessages.add(`${chatId}:${messageId}`);
+    this.store.updateProjectConfig(projectId, (current) => {
+      const { dashboardTopNoticePending: _removedPending, ...rest } = current;
+      return {
+        ...rest,
+        dashboardTopNoticeMessageId: messageId,
+      };
+    });
+  }
+
+  private persistTopNoticePending(projectId: string): void {
+    this.store.updateProjectConfig(projectId, (current) => {
+      const { dashboardTopNoticeMessageId: _removedId, ...rest } = current;
+      return {
+        ...rest,
+        dashboardTopNoticePending: true,
+      };
+    });
+  }
+
+  private async syncPendingTopNoticeIfNeeded(
+    projectId: string,
+    project: ProjectConfig,
+    client: FeishuSdkClient,
+  ): Promise<void> {
+    const chatId = project.chatId?.trim();
+    const messageId = project.dashboardMessageId?.trim();
+    if (!chatId || !messageId) {
       return;
+    }
+    const cacheKey = `${chatId}:${messageId}`;
+    if (
+      project.dashboardTopNoticeMessageId === messageId ||
+      this.topNoticeSyncedMessages.has(cacheKey)
+    ) {
+      this.topNoticeSyncedMessages.add(cacheKey);
+      return;
+    }
+    if (
+      project.dashboardTopNoticeMessageId === undefined &&
+      project.dashboardTopNoticePending !== true
+    ) {
+      this.persistTopNoticeSynced(projectId, chatId, messageId);
+      return;
+    }
+    if (project.dashboardTopNoticePending === true) {
+      const synced = await this.tryPutTopNotice(client, chatId, messageId);
+      if (synced) {
+        this.persistTopNoticeSynced(projectId, chatId, messageId);
+      }
+    }
+  }
+
+  private async tryPinMessage(
+    client: FeishuSdkClient,
+    messageId: string,
+    chatId?: string,
+  ): Promise<void> {
+    const cleanMessageId = messageId.trim();
+    if (typeof client.request !== "function" || !cleanMessageId) {
+      return;
+    }
+    const cleanChatId = chatId?.trim();
+    if (cleanChatId) {
+      try {
+        const listRes = await client.request<{
+          code?: number;
+          data?: { items?: Array<{ message_id?: string }> };
+        }>({
+          method: "GET",
+          url: "/open-apis/im/v1/pins",
+          params: { chat_id: cleanChatId },
+        });
+        if (
+          listRes &&
+          (listRes.code === undefined || listRes.code === 0) &&
+          Array.isArray(listRes.data?.items) &&
+          listRes.data.items.some((item) => item?.message_id?.trim() === cleanMessageId)
+        ) {
+          return;
+        }
+      } catch {
+        // Best-effort pin check: proceed cleanly to POST /open-apis/im/v1/pins if unsupported or lacking scope.
+      }
     }
     try {
       await client.request({
         method: "POST",
         url: "/open-apis/im/v1/pins",
-        data: { message_id: messageId },
+        data: { message_id: cleanMessageId },
       });
     } catch {
       // Optional best-effort pin: group policy or app scopes may disallow pinning.

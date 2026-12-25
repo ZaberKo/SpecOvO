@@ -427,8 +427,65 @@ export async function ensureGroupBoardChatTab(
   const existingTabId = params.existingTabId?.trim();
 
   try {
-    // If we already have a tab ID, try updating it in-place first.
-    if (existingTabId) {
+    // Check existing chat tabs first so an already-correct tab never triggers a redundant update_tabs call.
+    let listSucceeded = false;
+    try {
+      const listRes = await client.request<RawChatTabResponse>({
+        method: "GET",
+        url: `/open-apis/im/v1/chats/${encodedChatId}/chat_tabs/list_tabs`,
+      });
+      if (listRes && (listRes.code === undefined || listRes.code === 0)) {
+        listSucceeded = true;
+        const tabs = listRes.data?.chat_tabs ?? [];
+        const existing =
+          (existingTabId
+            ? tabs.find((t) => t.tab_type === "doc" && t.tab_id?.trim() === existingTabId)
+            : undefined) ??
+          tabs.find(
+            (t) =>
+              t.tab_type === "doc" &&
+              (t.tab_content?.doc === boardDocUrl || t.tab_name === tabName),
+          );
+        if (existing?.tab_id?.trim()) {
+          const resolvedTabId = existing.tab_id.trim();
+          if (existing.tab_name === tabName && existing.tab_content?.doc === boardDocUrl) {
+            return { mounted: true, tabId: resolvedTabId };
+          }
+          const updateRes = await client.request<RawChatTabResponse>({
+            method: "POST",
+            url: `/open-apis/im/v1/chats/${encodedChatId}/chat_tabs/update_tabs`,
+            data: {
+              chat_tabs: [
+                {
+                  tab_id: resolvedTabId,
+                  tab_name: tabName,
+                  tab_type: "doc",
+                  tab_content: { doc: boardDocUrl },
+                },
+              ],
+            },
+          });
+          if (!updateRes || (updateRes.code !== undefined && updateRes.code !== 0)) {
+            return {
+              mounted: false,
+              error: updateRes?.msg ?? `chat_tab API returned code ${String(updateRes?.code)}`,
+            };
+          }
+          const matched = updateRes.data?.chat_tabs?.find(
+            (t) => t.tab_id?.trim() === resolvedTabId || t.tab_name === tabName,
+          );
+          return {
+            mounted: true,
+            tabId: matched?.tab_id?.trim() || resolvedTabId,
+          };
+        }
+      }
+    } catch {
+      // Fall through to existingTabId update fallback or create when list_tabs is unavailable.
+    }
+
+    // Fallback when list_tabs failed/was unavailable and we already know the existingTabId.
+    if (!listSucceeded && existingTabId) {
       const updateRes = await client.request<RawChatTabResponse>({
         method: "POST",
         url: `/open-apis/im/v1/chats/${encodedChatId}/chat_tabs/update_tabs`,
@@ -447,44 +504,12 @@ export async function ensureGroupBoardChatTab(
       });
       if (updateRes && (updateRes.code === undefined || updateRes.code === 0)) {
         const matched = updateRes.data?.chat_tabs?.find(
-          (t) => t.tab_id === existingTabId || t.tab_name === tabName,
+          (t) => t.tab_id?.trim() === existingTabId || t.tab_name === tabName,
         );
         return {
           mounted: true,
           tabId: matched?.tab_id?.trim() || existingTabId,
         };
-      }
-    }
-
-    // Check existing chat tabs so we never create duplicate "Project Board" tabs.
-    const listRes = await client.request<RawChatTabResponse>({
-      method: "GET",
-      url: `/open-apis/im/v1/chats/${encodedChatId}/chat_tabs/list_tabs`,
-    });
-    if (listRes && (listRes.code === undefined || listRes.code === 0)) {
-      const existing = listRes.data?.chat_tabs?.find(
-        (t) =>
-          t.tab_type === "doc" &&
-          (t.tab_content?.doc === boardDocUrl || t.tab_name === tabName),
-      );
-      if (existing?.tab_id) {
-        if (existing.tab_content?.doc !== boardDocUrl) {
-          await client.request<RawChatTabResponse>({
-            method: "POST",
-            url: `/open-apis/im/v1/chats/${encodedChatId}/chat_tabs/update_tabs`,
-            data: {
-              chat_tabs: [
-                {
-                  tab_id: existing.tab_id,
-                  tab_name: tabName,
-                  tab_type: "doc",
-                  tab_content: { doc: boardDocUrl },
-                },
-              ],
-            },
-          });
-        }
-        return { mounted: true, tabId: existing.tab_id.trim() };
       }
     }
 

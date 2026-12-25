@@ -2317,13 +2317,12 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(mock.repliedMessages).toHaveLength(0);
   });
 
-  it("asserts both im/v1/pins and group top_notice/put_top_notice, degrades gracefully on 99991672 missing scope, and retries on refresh/[ Refresh ]", async () => {
+  it("persists dashboardTopNoticeMessageId to prevent repeated put_top_notice spam across refreshes, [ Refresh ], restarts, pre-upgrade configs, and 99991672 pending retries", async () => {
     const { store } = makeSeededStore("dashboard-top-notice");
     const mock = createPanelMockClient();
 
-    // (a) Happy path: ensureProjectDashboard calls BOTH im/v1/pins AND top_notice/put_top_notice,
-    //     avoids redundant top_notice calls on subsequent refreshProjectDashboard once synced,
-    //     and explicitly re-asserts top_notice when [ Refresh ] is clicked!
+    // (a) Initial ensureProjectDashboard calls im/v1/pins and put_top_notice once,
+    //     and persists dashboardTopNoticeMessageId (with no dashboardTopNoticePending) to project.jsonc.
     const dashboard = new ProjectDashboardController({
       store,
       getClient: () => mock.client,
@@ -2338,12 +2337,15 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         chatTopNotice: [{ action_type: "1", message_id: created.messageId }],
       },
     ]);
+    const persistedAfterCreate = store.readProjectConfig("demo-app");
+    expect(persistedAfterCreate.dashboardTopNoticeMessageId).toBe(created.messageId);
+    expect(persistedAfterCreate.dashboardTopNoticePending).toBeUndefined();
 
-    // Subsequent refreshProjectDashboard updates the card in-place without redundant put_top_notice
+    // (b) Subsequent refreshProjectDashboard, [ Refresh ] button clicks, AND a restarted
+    //     ProjectDashboardController instance make ZERO additional put_top_notice calls!
     await dashboard.refreshProjectDashboard("demo-app");
     expect(mock.topNoticeCalls).toHaveLength(1);
 
-    // Clicking [ Refresh ] clears synced cache and explicitly re-asserts put_top_notice
     const refreshActionRes = await dashboard.handleCardAction({
       operator: { open_id: "ou_maint_a" },
       context: { open_chat_id: "oc_demo_chat", open_message_id: created.messageId },
@@ -2357,18 +2359,73 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
     });
     expect(refreshActionRes.toast?.type).toBe("info");
-    expect(mock.topNoticeCalls).toEqual([
-      {
-        chatId: "oc_demo_chat",
-        chatTopNotice: [{ action_type: "1", message_id: created.messageId }],
-      },
-      {
-        chatId: "oc_demo_chat",
-        chatTopNotice: [{ action_type: "1", message_id: created.messageId }],
-      },
-    ]);
+    expect(mock.topNoticeCalls).toHaveLength(1);
 
-    // (b) Missing-scope graceful degradation (99991672) and retry recovery once scope is granted:
+    const restartedDashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      getBotName: () => "SpecOvO",
+      now: () => Date.now() + 5_000,
+    });
+    await restartedDashboard.ensureProjectDashboard("demo-app");
+    await restartedDashboard.refreshProjectDashboard("demo-app");
+    const restartedRefreshClick = await restartedDashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: created.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.REFRESH,
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(restartedRefreshClick.toast?.type).toBe("info");
+    expect(mock.topNoticeCalls).toHaveLength(1);
+
+    // (c) Pre-upgrade project.jsonc that already has dashboardCardId + dashboardMessageId
+    //     (without dashboardTopNoticeMessageId or dashboardTopNoticePending) backfills
+    //     dashboardTopNoticeMessageId on ensureProjectDashboard / refreshProjectDashboard
+    //     with ZERO put_top_notice calls!
+    const { store: legacyStore } = makeSeededStore("dashboard-top-notice-legacy");
+    const legacyMock = createPanelMockClient();
+    const seededCard = await legacyMock.client.cardkit.v1.card.create({
+      data: {
+        type: "card_json",
+        data: JSON.stringify(
+          buildProjectDashboardCard({
+            project: legacyStore.readProjectConfig("demo-app"),
+            tasks: [],
+            tab: "active",
+            page: 1,
+            webOrigin: "https://feishu.cn",
+            botName: "SpecOvO",
+          }),
+        ),
+      },
+    });
+    legacyStore.updateProjectConfig("demo-app", (current) => ({
+      ...current,
+      dashboardCardId: seededCard.data!.card_id!,
+      dashboardMessageId: "om_legacy_board_1",
+    }));
+
+    const legacyDashboard = new ProjectDashboardController({
+      store: legacyStore,
+      getClient: () => legacyMock.client,
+      getBotName: () => "SpecOvO",
+    });
+    await legacyDashboard.ensureProjectDashboard("demo-app");
+    await legacyDashboard.refreshProjectDashboard("demo-app");
+    expect(legacyMock.topNoticeCalls).toHaveLength(0);
+    const migratedProject = legacyStore.readProjectConfig("demo-app");
+    expect(migratedProject.dashboardTopNoticeMessageId).toBe("om_legacy_board_1");
+    expect(migratedProject.dashboardTopNoticePending).toBeUndefined();
+
+    // (d) Missing-scope graceful degradation (99991672): persists dashboardTopNoticePending: true,
+    //     retries put_top_notice ONCE once scope is granted, persists dashboardTopNoticeMessageId,
+    //     clears dashboardTopNoticePending, and subsequent [ Refresh ] / restarts make ZERO extra calls.
     const { store: retryStore } = makeSeededStore("dashboard-top-notice-retry");
     const retryMock = createPanelMockClient();
     const origRequest = retryMock.client.request;
@@ -2407,13 +2464,25 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(retryMock.pinnedMessageIds).toEqual([initial.messageId]);
     expect(topNoticeAttempts).toBe(1);
     expect(retryMock.topNoticeCalls).toEqual([]);
+    expect(retryStore.readProjectConfig("demo-app").dashboardTopNoticePending).toBe(true);
+    expect(retryStore.readProjectConfig("demo-app").dashboardTopNoticeMessageId).toBeUndefined();
 
-    // Admin enables `im:chat.top_notice:write_only`; subsequent refreshProjectDashboard retries
-    // put_top_notice on the existing canonical board WITHOUT recreating the message!
+    // Admin enables `im:chat.top_notice:write_only`; a restarted controller retries put_top_notice
+    // ONCE on refreshProjectDashboard without recreating the message, persists dashboardTopNoticeMessageId,
+    // and clears dashboardTopNoticePending.
     topNoticeScopeGranted = true;
-    await retryDashboard.refreshProjectDashboard("demo-app");
+    const restartedRetryDashboard = new ProjectDashboardController({
+      store: retryStore,
+      getClient: () => retryMock.client,
+      getBotName: () => "SpecOvO",
+      now: () => Date.now() + 5_000,
+    });
+    await restartedRetryDashboard.refreshProjectDashboard("demo-app");
     expect(retryMock.sentMessages).toHaveLength(1);
-    expect(retryStore.readProjectConfig("demo-app").dashboardMessageId).toBe(initial.messageId);
+    const syncedAfterRetry = retryStore.readProjectConfig("demo-app");
+    expect(syncedAfterRetry.dashboardMessageId).toBe(initial.messageId);
+    expect(syncedAfterRetry.dashboardTopNoticeMessageId).toBe(initial.messageId);
+    expect(syncedAfterRetry.dashboardTopNoticePending).toBeUndefined();
     expect(topNoticeAttempts).toBe(2);
     expect(retryMock.topNoticeCalls).toEqual([
       {
@@ -2422,12 +2491,9 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
     ]);
 
-    // Once synced, another refreshProjectDashboard skips redundant put_top_notice
-    await retryDashboard.refreshProjectDashboard("demo-app");
-    expect(topNoticeAttempts).toBe(2);
-
-    // Explicit [ Refresh ] button click still re-asserts put_top_notice (e.g., if manually unpinned)
-    const manualRefresh = await retryDashboard.handleCardAction({
+    // Once synced, subsequent refreshProjectDashboard, [ Refresh ], and restarts make ZERO additional calls
+    await restartedRetryDashboard.refreshProjectDashboard("demo-app");
+    const manualRefresh = await restartedRetryDashboard.handleCardAction({
       operator: { open_id: "ou_member_1" },
       context: { open_chat_id: "oc_demo_chat", open_message_id: initial.messageId },
       action: {
@@ -2440,8 +2506,114 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
     });
     expect(manualRefresh.toast?.type).toBe("info");
-    expect(topNoticeAttempts).toBe(3);
-    expect(retryMock.topNoticeCalls).toHaveLength(2);
+    const thirdController = new ProjectDashboardController({
+      store: retryStore,
+      getClient: () => retryMock.client,
+      getBotName: () => "SpecOvO",
+      now: () => Date.now() + 10_000,
+    });
+    await thirdController.ensureProjectDashboard("demo-app");
+    expect(topNoticeAttempts).toBe(2);
+    expect(retryMock.topNoticeCalls).toHaveLength(1);
+
+    // (e) [ Refresh ] also retries put_top_notice once when dashboardTopNoticePending is true
+    const { store: clickRetryStore } = makeSeededStore("dashboard-top-notice-click-retry");
+    const clickRetryMock = createPanelMockClient();
+    const clickOrigRequest = clickRetryMock.client.request;
+    let clickScopeGranted = false;
+    let clickAttempts = 0;
+    clickRetryMock.client.request = (async (req: {
+      method?: string;
+      url?: string;
+      data?: Record<string, unknown>;
+    }) => {
+      if (
+        req.method === "POST" &&
+        req.url === "/open-apis/im/v1/chats/oc_demo_chat/top_notice/put_top_notice"
+      ) {
+        clickAttempts += 1;
+        if (!clickScopeGranted) {
+          return { code: 99991672, msg: "missing scope" };
+        }
+      }
+      return clickOrigRequest(req as never);
+    }) as FeishuSdkClient["request"];
+
+    const clickDashboard = new ProjectDashboardController({
+      store: clickRetryStore,
+      getClient: () => clickRetryMock.client,
+      getBotName: () => "SpecOvO",
+    });
+    const clickInitial = await clickDashboard.ensureProjectDashboard("demo-app");
+    expect(clickAttempts).toBe(1);
+    expect(clickRetryStore.readProjectConfig("demo-app").dashboardTopNoticePending).toBe(true);
+
+    clickScopeGranted = true;
+    const clickRefreshRes = await clickDashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: clickInitial.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.REFRESH,
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(clickRefreshRes.toast?.type).toBe("info");
+    expect(clickAttempts).toBe(2);
+    expect(clickRetryStore.readProjectConfig("demo-app").dashboardTopNoticeMessageId).toBe(
+      clickInitial.messageId,
+    );
+    expect(clickRetryStore.readProjectConfig("demo-app").dashboardTopNoticePending).toBeUndefined();
+
+    // A second [ Refresh ] click makes ZERO additional put_top_notice calls
+    await clickDashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: clickInitial.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.REFRESH,
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(clickAttempts).toBe(2);
+
+    // (f) GET /open-apis/im/v1/pins pre-check skips POST /open-apis/im/v1/pins when already pinned
+    const { store: pinCheckStore } = makeSeededStore("dashboard-pin-precheck");
+    const pinCheckMock = createPanelMockClient();
+    const pinOrigRequest = pinCheckMock.client.request;
+    let getPinsCalls = 0;
+    pinCheckMock.client.request = (async (req: {
+      method?: string;
+      url?: string;
+      params?: Record<string, unknown>;
+      data?: Record<string, unknown>;
+    }) => {
+      if (req.method === "GET" && req.url === "/open-apis/im/v1/pins") {
+        getPinsCalls += 1;
+        expect(req.params).toEqual({ chat_id: "oc_demo_chat" });
+        return {
+          code: 0,
+          data: { items: [{ message_id: "om_1" }] },
+        };
+      }
+      return pinOrigRequest(req as never);
+    }) as FeishuSdkClient["request"];
+
+    const pinCheckDashboard = new ProjectDashboardController({
+      store: pinCheckStore,
+      getClient: () => pinCheckMock.client,
+      getBotName: () => "SpecOvO",
+    });
+    const pinChecked = await pinCheckDashboard.ensureProjectDashboard("demo-app");
+    expect(pinChecked.messageId).toBe("om_1");
+    expect(getPinsCalls).toBe(1);
+    expect(pinCheckMock.pinnedMessageIds).toEqual([]);
   });
 
   it("handles strict Feishu CardKit 2.0 server sequence increments from callback raw card returns and 300309 sequence collisions on ProjectDashboardController", async () => {

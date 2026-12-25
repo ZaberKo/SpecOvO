@@ -271,7 +271,7 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
     });
     expect(persisted).toHaveLength(1);
 
-    // Second sync reuses existing doc token + updates existing chat_tab in-place (zero duplicate docs or tabs!)
+    // Second sync reuses existing doc token and skips redundant chat_tabs/update_tabs when tab_name & doc URL already match!
     store.updateWorkflowState("evoclass-viewer", "add-dark-mode", (c) => ({
       ...c,
       stage: "merged",
@@ -280,9 +280,23 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
     const second = await sync.syncProjectBoard("evoclass-viewer");
     expect(second.boardDocToken).toBe("doc_board_1");
     expect(second.chatTabMounted).toBe(true);
+    expect(second.boardChatTabId).toBe("tab_1");
     expect(mock.createdDocs).toHaveLength(1);
     expect(mock.getChatTabs()).toHaveLength(1);
+    expect(mock.requestCalls.filter((r) => r.url.endsWith("/update_tabs"))).toHaveLength(0);
     expect(JSON.stringify(mock.writtenBlocks.get("doc_board_1"))).toContain("Recent History (1)");
+
+    // Updating when tab_name or boardDocUrl differs triggers update_tabs once
+    const updatedTab = await ensureGroupBoardChatTab({
+      client: mock.client,
+      chatId: "oc_evoclass",
+      boardDocUrl: "https://feishu.cn/docx/doc_board_2",
+      existingTabId: "tab_1",
+      tabName: "Project Board",
+    });
+    expect(updatedTab).toEqual({ mounted: true, tabId: "tab_1" });
+    expect(mock.requestCalls.filter((r) => r.url.endsWith("/update_tabs"))).toHaveLength(1);
+    expect(mock.getChatTabs()[0]?.tab_content?.doc).toBe("https://feishu.cn/docx/doc_board_2");
   });
 
   it("degrades gracefully without throwing when im.v1.chatTab permission or API is unavailable", async () => {

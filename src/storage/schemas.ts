@@ -293,6 +293,8 @@ export const ProjectConfigSchema = Type.Object(
     cloudDocsRootToken: Type.Optional(Type.String({ minLength: 1 })),
     dashboardCardId: Type.Optional(Type.String({ minLength: 1 })),
     dashboardMessageId: Type.Optional(Type.String({ minLength: 1 })),
+    dashboardTopNoticeMessageId: Type.Optional(Type.String({ minLength: 1 })),
+    dashboardTopNoticePending: Type.Optional(Type.Boolean()),
     boardDocToken: Type.Optional(Type.String({ minLength: 1 })),
     boardChatTabId: Type.Optional(Type.String({ minLength: 1 })),
   },

@@ -1054,7 +1054,6 @@ export class BotControlServer {
         };
       }
       const ensured = await this.dashboard.ensureProjectDashboard(resolved.project.name);
-      await this.dashboard.refreshProjectDashboard(resolved.project.name).catch(() => undefined);
       const boardDocUrl =
         ensured.boardDocUrl ??
         this.dashboard.getBoardDocSynchronizer?.()?.getBoardDocUrl(resolved.project.name);

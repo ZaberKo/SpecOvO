@@ -866,6 +866,7 @@ export class ThreadProgressCardController {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private activeRunStartedAtMs: number | null = null;
   private lastRemindedAtMs: number | null = null;
+  private pinnedMessageId: string | null = null;
   private unpinnedMessageId: string | null = null;
 
   constructor(options: ProgressCardControllerOptions) {
@@ -890,6 +891,7 @@ export class ThreadProgressCardController {
     }
     if (options.initialMessageId?.trim()) {
       this.messageId = options.initialMessageId.trim();
+      this.pinnedMessageId = this.messageId;
     }
   }
 
@@ -1381,9 +1383,10 @@ export class ThreadProgressCardController {
 
   private async tryPinMessage(messageId: string): Promise<void> {
     const cleanId = messageId.trim();
-    if (!cleanId) {
+    if (!cleanId || this.pinnedMessageId === cleanId) {
       return;
     }
+    this.pinnedMessageId = cleanId;
     try {
       const pinApi = (this.client.im as unknown as OptionalPinSdkApi | undefined)?.pin;
       if (typeof pinApi?.create === "function") {
