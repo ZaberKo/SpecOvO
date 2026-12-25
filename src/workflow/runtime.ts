@@ -3,6 +3,8 @@ import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import {
   ThreadOrchestratorManager,
+  buildBlockedWorkflowTurnContext,
+  buildReviewDocCommentsTurnContext,
   type SandboxedBashExecutor,
 } from '../agents/index.js';
 import {
@@ -409,10 +411,39 @@ export function createSpecovoWorkflowRuntime(
         task.stage === 'outcome_review')
         ? await gate.ensureHerdrControllerIfActive(project.name, task.slug)
         : undefined;
-    const effectiveMessageText =
-      task && wasBlockedBeforeTurn
-        ? `[System Notice: Workflow "${task.slug}" is currently BLOCKED. If the sender is the requester or a Project Maintainer supplying recovery guidance, acknowledge it concisely — SpecOvO will automatically retry execution with their supplemental guidance.]\n\n${turn.text}`
-        : turn.text;
+
+    let effectiveMessageText = turn.text;
+    if (task && wasBlockedBeforeTurn) {
+      const blockedErrorSummary = gate
+        .getProgressCard(project.name, task.slug)
+        ?.getState().errorSummary;
+      effectiveMessageText = buildBlockedWorkflowTurnContext({
+        workflowSlug: task.slug,
+        ...(blockedErrorSummary ? { errorSummary: blockedErrorSummary } : {}),
+        userMessageText: turn.text,
+      });
+    } else if (
+      task &&
+      (task.stage === 'plan_review' || task.stage === 'outcome_review')
+    ) {
+      const activeReviewComments = await gate.fetchActiveReviewDocComments(
+        project.name,
+        task,
+      );
+      if (activeReviewComments) {
+        effectiveMessageText = buildReviewDocCommentsTurnContext({
+          phase: activeReviewComments.phase,
+          workflowSlug: task.slug,
+          cloudDocToken: activeReviewComments.docToken,
+          cloudDocComments: activeReviewComments.comments.map((comment) => ({
+            commentId: comment.commentId,
+            ...(comment.quote ? { quote: comment.quote } : {}),
+            replies: comment.replies.map((r) => r.text),
+          })),
+          userMessageText: turn.text,
+        });
+      }
+    }
 
     const result = await streamOrchestratorTurnInThread({
       client: options.getClient(project.name),
@@ -429,9 +460,7 @@ export function createSpecovoWorkflowRuntime(
         projectId: project.name,
         threadId: turn.threadId,
       },
-      initialStatus: wasBlockedBeforeTurn
-        ? 'Processing recovery guidance...'
-        : 'Analyzing request...',
+      initialStatus: 'Analyzing request...',
       foldRegistry,
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
       onOutboundCardMessage: (info) => {
@@ -493,10 +522,6 @@ export function createSpecovoWorkflowRuntime(
       });
       await gate.refreshProjectDashboard(project.name);
       return;
-    }
-
-    if (wasBlockedBeforeTurn) {
-      await gate.tryContextualThreadRetry(project.name, task.slug, turn.senderId, turn.text);
     }
   };
 

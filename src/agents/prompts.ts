@@ -424,11 +424,14 @@ export interface ApprovalVerifiedWakePromptOptions {
   readonly approvedById: string;
   readonly revisionRound: number;
   readonly checkedItems?: readonly string[];
+  readonly isRedOverride?: boolean;
+  readonly remark?: string;
 }
 
 /**
  * Builds the deterministic system wake prompt injected into `Orchestrator` when a bound-group
- * member clicks `[ Approve ]` on an in-thread Approval Card.
+ * member clicks `[ Approve ]` (or confirms a 2-step `red` `blockingFindings` override)
+ * on an in-thread Approval Card.
  */
 export function buildApprovalVerifiedWakePrompt(
   options: ApprovalVerifiedWakePromptOptions,
@@ -437,10 +440,11 @@ export function buildApprovalVerifiedWakePrompt(
     options.checkedItems && options.checkedItems.length > 0
       ? `checkedItems: ${JSON.stringify(options.checkedItems)}`
       : 'checkedItems: []';
+  const overrideLabel = options.isRedOverride ? ' (blocking findings overridden)' : '';
   const instruction =
     options.phase === 'plan'
-      ? `Instruction: Plan Review was approved by ${options.approvedByName}. Honor any recent in-thread instructions or \`MEMORY.md\` conventions: if \`spec/changes/${options.workflowSlug}/tasks.md\` is omitted (zero-code change), read and follow \`spec-sync\`; otherwise read and follow \`spec-apply\`.`
-      : `Instruction: Outcome Acceptance was approved by ${options.approvedByName}. Read and follow \`spec-sync\` to reconcile target-branch advances, merge \`spec/changes/${options.workflowSlug}/\` into \`<worktree>/spec/\` and archive via \`git mv\`, deliver according to thread instructions and \`MEMORY.md\` (pausing in-thread before \`specovo-bot finish\` if any conflict or delivery question needs user input), and close out.`;
+      ? `Instruction: Plan Review was approved${overrideLabel} by ${options.approvedByName}. Honor any recent in-thread instructions or \`MEMORY.md\` conventions: if \`spec/changes/${options.workflowSlug}/tasks.md\` is omitted (zero-code change), read and follow \`spec-sync\`; otherwise read and follow \`spec-apply\`.`
+      : `Instruction: Outcome Acceptance was approved${overrideLabel} by ${options.approvedByName}. Read and follow \`spec-sync\` to reconcile target-branch advances, merge \`spec/changes/${options.workflowSlug}/\` into \`<worktree>/spec/\` and archive via \`git mv\`, deliver according to thread instructions and \`MEMORY.md\` (pausing in-thread before \`specovo-bot finish\` if any conflict or delivery question needs user input), and close out.`;
 
   return [
     '[System Approval Verified]',
@@ -448,8 +452,70 @@ export function buildApprovalVerifiedWakePrompt(
     `workflow: ${options.workflowSlug}`,
     `round: ${options.revisionRound}`,
     `approvedBy: ${options.approvedByName} (${options.approvedById})`,
+    ...(options.isRedOverride ? ['isRedOverride: true'] : []),
+    ...(options.remark?.trim() ? [`remark: ${JSON.stringify(options.remark.trim())}`] : []),
     checkedLine,
     instruction,
+  ].join('\n');
+}
+
+export interface ReviewDocCommentsTurnContextOptions {
+  readonly phase: 'plan' | 'acceptance';
+  readonly workflowSlug: string;
+  readonly cloudDocToken: string;
+  readonly cloudDocComments: ReadonlyArray<{
+    readonly commentId: string;
+    readonly quote?: string;
+    readonly replies: readonly string[];
+  }>;
+  readonly userMessageText: string;
+}
+
+/**
+ * Wraps an in-thread user message sent during `plan_review` or `outcome_review` with any
+ * unresolved inline selection comments fetched best-effort from the active Review Cloud Doc.
+ */
+export function buildReviewDocCommentsTurnContext(
+  options: ReviewDocCommentsTurnContextOptions,
+): string {
+  if (options.cloudDocComments.length === 0) {
+    return options.userMessageText;
+  }
+  return [
+    '[System Context — Unresolved Review Cloud Doc Comments]',
+    `phase: ${options.phase}`,
+    `workflow: ${options.workflowSlug}`,
+    `cloudDocToken: ${options.cloudDocToken.trim()}`,
+    `cloudDocComments: ${JSON.stringify(options.cloudDocComments, null, 2)}`,
+    `Instruction: Combine the user's message below with these unresolved Review Cloud Doc selection comments. If revising \`spec/changes/${options.workflowSlug}/\` or code, reply to and resolve addressed comment threads via \`lark-cli drive --as bot\` (\`+add-reply\` / \`+resolve-comment\`) so resolved comments do not repeat on subsequent turns.`,
+    '',
+    options.userMessageText,
+  ].join('\n');
+}
+
+export interface BlockedWorkflowTurnContextOptions {
+  readonly workflowSlug: string;
+  readonly errorSummary?: string;
+  readonly userMessageText: string;
+}
+
+/**
+ * Wraps an in-thread user message sent while a workflow is in `blocked` stage so `Orchestrator`
+ * handles questions, cancellations, or recovery instructions directly in a single turn.
+ */
+export function buildBlockedWorkflowTurnContext(
+  options: BlockedWorkflowTurnContextOptions,
+): string {
+  return [
+    '[System Context — Workflow Blocked]',
+    `workflow: ${options.workflowSlug}`,
+    'stage: blocked',
+    ...(options.errorSummary?.trim()
+      ? [`errorSummary: ${JSON.stringify(options.errorSummary.trim())}`]
+      : []),
+    'Instruction: Address the user\'s message directly in this turn (no automatic retry turn runs afterward). If they are asking why it blocked or discussing options, answer without resuming execution; if they ask to cancel, run `specovo-bot finish --abandon`; if they provide guidance or ask to continue/retry, transition out of `blocked` via `specovo-bot stage <grill|plan|apply|verify|sync>` (updating `<worktree>/spec/` first if target behavior changed) and continue execution.',
+    '',
+    options.userMessageText,
   ].join('\n');
 }
 

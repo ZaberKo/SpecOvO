@@ -59,6 +59,7 @@ import {
 } from '../feishu/docs/index.js';
 import {
   resolveFeishuWebOrigin,
+  type BatchDocumentComment,
   type CardKitV2Card,
   type FeishuCardActionResponse,
   type FeishuCardActionTriggerEvent,
@@ -673,6 +674,7 @@ export class GateWorkflowEngine {
     const trimmedNote = input.note?.trim();
     await this.updateProgressCard(input.projectId, activeWf.slug, {
       stage: nextStage,
+      ...(nextStage !== 'blocked' ? { errorSummary: undefined } : {}),
       ...(trimmedNote !== undefined ? { currentAction: trimmedNote || undefined } : {}),
       ...(checklist.length > 0 ? { checklist } : {}),
     });
@@ -1240,9 +1242,8 @@ export class GateWorkflowEngine {
     }
 
     // `ApprovalCardsController.handleCardAction` enforces:
-    // - `SET_ZOOM`: allowed for any thread viewer (preserves ticked checkers)
-    // - `SUBMIT_CHANGES`: allowed for verified Maintainers and group Members
-    // - `APPROVE`, `TOGGLE_CHECKER`, `BEGIN_OVERRIDE`, `CONFIRM_OVERRIDE`: strictly verified Maintainers only
+    // - `SET_ZOOM`: allowed for any thread viewer
+    // - `APPROVE`, `BEGIN_OVERRIDE`, `CANCEL_OVERRIDE`, `CONFIRM_OVERRIDE`: verified bound-group members (`Maintainer` or `Member`)
     return session.controller.handleCardAction(event);
   }
 
@@ -1828,6 +1829,8 @@ export class GateWorkflowEngine {
       approvedById: wakeEvent.approvedBy,
       revisionRound: wakeEvent.revisionRound,
       checkedItems: wakeEvent.checkedItems,
+      ...(wakeEvent.isRedOverride ? { isRedOverride: true } : {}),
+      ...(wakeEvent.remark ? { remark: wakeEvent.remark } : {}),
     });
 
     const anchor = this.resolveThreadReplyAnchor(project.name, updatedTask);
@@ -2781,31 +2784,60 @@ export class GateWorkflowEngine {
     );
   }
 
-  public async tryContextualThreadRetry(
+  /**
+   * Best-effort fetches unresolved inline selection comments from the active phase's
+   * Review Cloud Doc whenever a user replies in-thread during `plan_review` or `outcome_review`.
+   * Failures are logged non-fatally so thread chat is never blocked by Drive API errors.
+   */
+  public async fetchActiveReviewDocComments(
     projectId: string,
-    slug: string,
-    senderId: string,
-    guidanceText: string,
-  ): Promise<boolean> {
-    const cleanSender = senderId.trim();
-    const cleanGuidance = guidanceText.trim();
-    if (!cleanSender || !cleanGuidance) {
-      return false;
+    task: WorkflowState,
+  ): Promise<
+    | {
+        readonly phase: ApprovalPhase;
+        readonly docToken: string;
+        readonly comments: BatchDocumentComment[];
+      }
+    | undefined
+  > {
+    const phase: ApprovalPhase | undefined =
+      task.stage === 'plan_review'
+        ? 'plan'
+        : task.stage === 'outcome_review'
+          ? 'acceptance'
+          : undefined;
+    if (!phase) {
+      return undefined;
     }
-    const project = this.store.readProjectConfig(projectId);
-    const task = this.store.readWorkflowState(projectId, slug);
-    if (task.stage !== 'blocked') {
-      return false;
+    const rawToken =
+      phase === 'plan'
+        ? (task.planDocToken ?? task.gate1DocToken ?? task.reviewDocToken)
+        : (task.acceptanceDocToken ?? task.gate2DocToken ?? task.reviewDocToken);
+    const docToken = rawToken?.trim();
+    if (!docToken) {
+      return undefined;
     }
-    if (!this.isProjectMemberOrMaintainer(project.name, cleanSender)) {
-      return false;
+    try {
+      const comments = await new CloudDocBatchCommentsClient(
+        this.options.getClient(projectId),
+      ).fetchUnresolvedComments(docToken);
+      if (comments.length === 0) {
+        return undefined;
+      }
+      return {
+        phase,
+        docToken,
+        comments,
+      };
+    } catch (error) {
+      this.logger.warn('Best-effort Review Cloud Doc comment fetch failed during thread turn', {
+        projectId,
+        slug: task.slug,
+        phase,
+        error: errorMessage(error),
+      });
+      return undefined;
     }
-    const card = await this.ensureProgressCard(projectId, slug);
-    if (card) {
-      return card.handleThreadGuidanceReply(cleanSender, cleanGuidance);
-    }
-    await this.retryTask(projectId, slug, cleanSender, cleanGuidance);
-    return true;
   }
 
   public async refreshProjectDashboard(projectId: string): Promise<void> {

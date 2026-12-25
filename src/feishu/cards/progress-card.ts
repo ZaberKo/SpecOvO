@@ -969,7 +969,7 @@ export class ThreadProgressCardController {
   /**
    * Update Workflow Card state in-place.
    * Automatically best-effort `Unpin`s on terminal stages (`merged`, `abandoned`, `reverted`).
-   * Sends a separate thread alert ONLY when entering `blocked` (never on routine updates or `merged`).
+   * Emits zero separate plain-text thread alert messages across all stage transitions (including `blocked` and `merged`).
    */
   async updateProgress(
     patch: Partial<Omit<ThreadProgressCardState, "projectId" | "taskSlug" | "requesterId">>,
@@ -992,14 +992,6 @@ export class ThreadProgressCardController {
       if (TERMINAL_PROGRESS_STAGES.has(this.state.stage)) {
         await this.tryUnpinMessage();
       }
-    }
-
-    if (this.state.stage !== previousStage && this.state.stage === "blocked") {
-      const errDetail =
-        this.state.errorSummary?.trim() || "Execution halted with a blocking error.";
-      await this.sendSingleThreadAlert(
-        `Blocked on \`${this.state.taskSlug}\`: ${errDetail} Tap Retry on the workflow card or reply in-thread with supplemental guidance.`,
-      );
     }
 
     return card;
@@ -1310,45 +1302,6 @@ export class ThreadProgressCardController {
     };
   }
 
-  /**
-   * Contextual recovery when a user replies in-thread with supplemental guidance text while `blocked`.
-   */
-  async handleThreadGuidanceReply(
-    senderId: string,
-    guidanceText: string,
-  ): Promise<boolean> {
-    if (this.state.stage !== "blocked") {
-      return false;
-    }
-    const cleanSender = senderId.trim();
-    const cleanGuidance = guidanceText.trim();
-    if (!cleanSender || !cleanGuidance) {
-      return false;
-    }
-    const maintainers = await this.getMaintainers();
-    if (!(await this.isAuthorizedGroupMember(cleanSender, maintainers))) {
-      return false;
-    }
-
-    this.state = {
-      ...this.state,
-      stage: "coding",
-      pendingAbandonConfirm: false,
-      errorSummary: undefined,
-      currentAction: "Retrying with supplemental thread guidance...",
-    };
-    this.syncHeartbeatForStage("coding");
-    await this.pushCardInPlace();
-    if (this.onRetry) {
-      await this.onRetry({
-        operatorId: cleanSender,
-        taskSlug: this.state.taskSlug,
-        guidanceText: cleanGuidance,
-      });
-    }
-    return true;
-  }
-
   private async isAuthorizedGroupMember(
     operatorId: string,
     maintainers?: readonly string[],
@@ -1446,16 +1399,5 @@ export class ThreadProgressCardController {
       errorContext: "Failed to update progress card in-place",
     });
     return card;
-  }
-
-  private async sendSingleThreadAlert(text: string): Promise<void> {
-    await this.client.im.message.reply({
-      path: { message_id: this.replyToMessageId },
-      data: {
-        msg_type: "text",
-        reply_in_thread: true,
-        content: JSON.stringify({ text }),
-      },
-    });
   }
 }

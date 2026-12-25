@@ -726,10 +726,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       );
       expect(JSON.stringify(blockedCard)).toContain("Tap **Retry** or reply in-thread with guidance");
       expect(JSON.stringify(blockedCard)).not.toContain("Maintainer");
-      // 1 initial card reply + 1 blocked alert message = 2 thread replies total
-      expect(mock.threadReplies).toHaveLength(2);
-      expect(mock.threadReplies[1]?.content).toContain("Tap Retry on the workflow card");
-      expect(mock.threadReplies[1]?.content).not.toContain("Maintainer");
+      // Strictly 1 thread reply (the pinned Workflow Card itself) — zero duplicate plain-text `Blocked on ...` alert spam!
+      expect(mock.threadReplies).toHaveLength(1);
 
       // Non-group outsider cannot tap `[ Retry ]` button
       const outsiderRetry = await controller.handleCardAction({
@@ -751,23 +749,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         taskSlug: "add-export",
       });
       expect(controller.getState().stage).toBe("coding");
-
-      // Re-block to verify contextual in-thread guidance recovery also works for group members
-      await controller.updateProgress({
-        stage: "blocked",
-        errorSummary: "Timezone mismatch persists",
-      });
-      const recovered = await controller.handleThreadGuidanceReply(
-        "ou_req",
-        "Use UTC offset +00:00 via Date.toISOString()",
-      );
-      expect(recovered).toBe(true);
-      expect(onRetrySpy).toHaveBeenCalledWith({
-        operatorId: "ou_req",
-        taskSlug: "add-export",
-        guidanceText: "Use UTC offset +00:00 via Date.toISOString()",
-      });
-      expect(controller.getState().stage).toBe("coding");
+      expect(controller.getState().errorSummary).toBeUndefined();
 
       // 4. Gate-2 Merge archives card cleanly with final Cloud Doc links, preserved checklist, Unpins,
       //    ZERO duplicate English text reply spam, and ZERO buttons / ZERO `[ Revert ]` button!
@@ -802,8 +784,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mergedSerialized).not.toContain('"tag":"button"');
       expect(mergedCard.body.elements.some((el) => el.element_id === "progress_actions")).toBe(false);
       expect(mock.unpinnedMessageIds).toEqual([controller.getMessageId()]);
-      // Still strictly 3 thread replies (initial card + 2 blocked alerts) — zero hardcoded English merged reply spam!
-      expect(mock.threadReplies).toHaveLength(3);
+      // Still strictly 1 thread reply (the single pinned Workflow Card) — zero plain-text blocked or merged reply spam!
+      expect(mock.threadReplies).toHaveLength(1);
 
       // Verify zero-code spec-only Merged card accurately marks Apply & Verify as spec-only
       const zeroCodeMerged = buildThreadProgressCard({
