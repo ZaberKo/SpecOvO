@@ -1,0 +1,996 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { SingleWorktreeManager } from '../execution/index.js';
+import {
+  ApprovalCardsController,
+  buildMaintainerApprovalCard,
+  parseTasksMarkdownChecklist,
+  type ApprovalVerifiedWakeEvent,
+  type FlaggedDecisionItem,
+  type GateApprovalResolution,
+  type MaintainerRecipient,
+  type ThreadProgressCardState,
+} from '../feishu/cards/index.js';
+import {
+  CloudDocBatchCommentsClient,
+  approvalPhaseToGateKind,
+  publishSinglePageReviewDoc,
+  reviewSubmissionToSinglePageDocInput,
+  validateReviewSubmission,
+  type ApprovalPhase,
+  type ReviewSubmission,
+  type SpecCloudDocsMirror,
+} from '../feishu/docs/index.js';
+import type {
+  BatchDocumentComment,
+  CardKitV2Card,
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
+  FeishuSdkClient,
+  GateKind,
+  RiskTier,
+} from '../feishu/types.js';
+import {
+  assertSafeIdentifier,
+  atomicWriteFile,
+  isActiveChangeStage,
+  isPathEqualOrInside,
+  type GateApprovalRecord,
+  type SpecovoStore,
+  type WorkflowStage,
+  type WorkflowState,
+} from '../storage/index.js';
+import { assertNoSpecovoHomeScreenshotEscape } from './bot-control/command-handlers.js';
+import { resolveChangeDir } from './change-package.js';
+import { WorkflowError } from './errors.js';
+import type {
+  ApprovalCardSubmissionInput,
+  ApprovalCardSubmissionResult,
+  WorkflowLogger,
+} from './types.js';
+
+const CARDKIT_REHYDRATE_SEQUENCE_EPOCH_MS = 1_700_000_000_000;
+
+export interface ApprovalSessionRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly slug: string;
+  readonly phase: ApprovalPhase;
+  readonly gate: GateKind;
+  readonly round: number;
+  readonly controller: ApprovalCardsController;
+}
+
+export interface ApprovalLifecycleDeps {
+  readonly store: SpecovoStore;
+  readonly worktreeManager: SingleWorktreeManager;
+  readonly getClient: (projectId: string) => FeishuSdkClient;
+  readonly getMirror: (projectId: string) => SpecCloudDocsMirror;
+  readonly resolveDocUrl: (projectId: string, token: string) => string;
+  readonly registerThreadAnchor: (
+    projectId: string,
+    slug: string,
+    rootMessageId: string,
+  ) => void;
+  readonly getThreadAnchor: (projectId: string, slug: string) => string | undefined;
+  readonly resolveThreadReplyAnchor: (projectId: string, task: WorkflowState) => string;
+  readonly listMaintainerRecipients: (projectId: string) => Promise<MaintainerRecipient[]>;
+  readonly isProjectMemberOrMaintainer: (projectId: string, openId: string) => boolean;
+  readonly isWorkflowThreadBusy: (projectId: string, slug: string) => boolean;
+  readonly onApprovalVerified: (
+    session: ApprovalSessionRecord,
+    wakeEvent: ApprovalVerifiedWakeEvent,
+  ) => void;
+  readonly updateProgressCard: (
+    projectId: string,
+    slug: string,
+    patch: Partial<Omit<ThreadProgressCardState, 'projectId' | 'taskSlug' | 'requesterId'>>,
+  ) => Promise<void>;
+  readonly syncTaskOutbound: (projectId: string, slug: string) => Promise<void>;
+  readonly enqueueApprovalJob: <T>(
+    queues: Map<string, Promise<void>>,
+    projectId: string,
+    slug: string,
+    label: string,
+    fn: () => Promise<T>,
+  ) => Promise<T>;
+  readonly now: () => Date;
+  readonly logger: WorkflowLogger;
+}
+
+export function gateRecordKey(gate: GateKind): 'gate1' | 'gate2' {
+  return gate === 'gate_1' ? 'gate1' : 'gate2';
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function deriveRiskTierFromSubmission(submission: ReviewSubmission): RiskTier {
+  if (submission.blockingFindings && submission.blockingFindings.length > 0) {
+    return 'red';
+  }
+  if (submission.items.some((item) => item.tier === 'yellow')) {
+    return 'yellow';
+  }
+  return 'green';
+}
+
+function extractYellowFlaggedDecisions(submission: ReviewSubmission): FlaggedDecisionItem[] {
+  return submission.items
+    .filter((item) => item.tier === 'yellow')
+    .map((item) => ({
+      id: item.id,
+      label: item.takeaway,
+    }));
+}
+
+function submissionHasExternalScreenshots(
+  submission: ReviewSubmission,
+  artifactsDir: string,
+): boolean {
+  const resolvedArtifacts = path.resolve(artifactsDir);
+  for (const item of submission.items) {
+    for (const shot of item.screenshots ?? []) {
+      const rawPath = typeof shot === 'string' ? shot : shot.filePath;
+      const trimmed = rawPath.trim();
+      if (!trimmed) {
+        continue;
+      }
+      if (path.isAbsolute(trimmed)) {
+        const resolved = path.resolve(trimmed);
+        if (
+          resolved === resolvedArtifacts ||
+          !isPathEqualOrInside(resolved, resolvedArtifacts)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Encapsulates Approval Card & single-page Review Cloud Doc publishing,
+ * `review-<phase>-r<round>.json` persistence, lazy post-restart re-hydration via
+ * `ApprovalCardsController.hydrateThreadCard(...)`, dangling-card locking, and
+ * unresolved Cloud Doc comment fetching.
+ */
+export class ApprovalLifecycleManager {
+  private readonly deps: ApprovalLifecycleDeps;
+  private readonly approvalSessions = new Map<string, ApprovalSessionRecord>();
+  private readonly activeSessionByGate = new Map<string, string>();
+  private readonly lastRoundByGate = new Map<string, number>();
+  private readonly approvalPublishQueues = new Map<string, Promise<void>>();
+
+  public constructor(deps: ApprovalLifecycleDeps) {
+    this.deps = deps;
+  }
+
+  private gateKey(projectId: string, slug: string, gate: GateKind): string {
+    return `${projectId}/${slug}/${gate}`;
+  }
+
+  public getActiveApprovalSession(
+    projectId: string,
+    slug: string,
+    gateOrPhase: GateKind | ApprovalPhase,
+  ): ApprovalCardsController | undefined {
+    const gate: GateKind =
+      gateOrPhase === 'plan' || gateOrPhase === 'acceptance'
+        ? approvalPhaseToGateKind(gateOrPhase)
+        : gateOrPhase;
+    const id = this.activeSessionByGate.get(this.gateKey(projectId, slug, gate));
+    return id ? this.approvalSessions.get(id)?.controller : undefined;
+  }
+
+  public async submitApprovalFromJson(
+    input: ApprovalCardSubmissionInput,
+  ): Promise<ApprovalCardSubmissionResult> {
+    assertSafeIdentifier(input.projectId, 'projectId');
+    assertSafeIdentifier(input.slug, 'slug');
+    return this.deps.enqueueApprovalJob(
+      this.approvalPublishQueues,
+      input.projectId,
+      input.slug,
+      `approval-${input.phase}`,
+      () => this.submitApprovalFromJsonInternal(input),
+    );
+  }
+
+  private async submitApprovalFromJsonInternal(
+    input: ApprovalCardSubmissionInput,
+  ): Promise<ApprovalCardSubmissionResult> {
+    const project = this.deps.store.readProjectConfig(input.projectId);
+    const task = this.deps.store.readWorkflowState(input.projectId, input.slug);
+    if (!isActiveChangeStage(task.stage)) {
+      throw new WorkflowError(
+        'INVALID_STAGE',
+        `Workflow "${input.slug}" is already "${task.stage}" and cannot publish a new approval card.`,
+      );
+    }
+
+    const phase = input.phase;
+    const gate = approvalPhaseToGateKind(phase);
+    const stage: WorkflowStage = phase === 'plan' ? 'plan_review' : 'outcome_review';
+    const gateKey = this.gateKey(project.name, input.slug, gate);
+    const prevRound =
+      this.lastRoundByGate.get(gateKey) ??
+      (task.stage === stage && task.revisionRound > 0 ? task.revisionRound : 0);
+    const round = prevRound + 1;
+
+    // 1. Auto-supersede any prior unapproved Approval Card in this workflow thread (including across daemon restarts).
+    let supersededInMemory = false;
+    for (const existing of this.approvalSessions.values()) {
+      if (
+        existing.projectId === project.name &&
+        existing.slug === input.slug &&
+        !existing.controller.isLocked()
+      ) {
+        supersededInMemory = true;
+        try {
+          await existing.controller.supersedeApprovalCard(round);
+        } catch (err) {
+          this.deps.logger.warn('Failed to supersede prior approval card in-place', {
+            sessionId: existing.id,
+            error: errorMessage(err),
+          });
+        }
+      }
+    }
+    if (
+      !supersededInMemory &&
+      (task.stage === 'plan_review' || task.stage === 'outcome_review') &&
+      task.approvalCardId?.trim()
+    ) {
+      try {
+        const priorSession = await this.rehydrateApprovalSession(project.name, task);
+        await priorSession.controller.supersedeApprovalCard(round);
+      } catch (err) {
+        this.deps.logger.warn('Failed to supersede pre-restart approval card in-place', {
+          projectId: project.name,
+          slug: input.slug,
+          cardId: task.approvalCardId,
+          error: errorMessage(err),
+        });
+      }
+    }
+
+    // 2. Publish single-page folded Review Cloud Doc (with screenshot uploads from artifacts or /tmp).
+    const artifactsDir = this.deps.worktreeManager.getArtifactsPath(project.name, input.slug);
+    const scratchTmpDir = this.deps.store.ensureProjectScratchTmpDir(project.name);
+    await fs.mkdir(artifactsDir, { recursive: true });
+    await assertNoSpecovoHomeScreenshotEscape({
+      specovoHome: this.deps.store.homeDir,
+      submission: input.submission,
+      allowedSpecovoDirs: [artifactsDir, scratchTmpDir],
+    });
+
+    const normalizedSubmission: ReviewSubmission =
+      round >= 2 &&
+      (!input.submission.revisionDeltas || input.submission.revisionDeltas.length === 0)
+        ? {
+            ...input.submission,
+            revisionDeltas: [
+              {
+                priorFeedback:
+                  'Updated based on follow-up thread discussion or requested changes.',
+                resolutionSummary: `Re-published for Round ${round}.`,
+              },
+            ],
+          }
+        : input.submission;
+
+    await atomicWriteFile(
+      path.join(artifactsDir, `review-${phase}-r${round}.json`),
+      `${JSON.stringify(normalizedSubmission, null, 2)}\n`,
+    );
+
+    const reviewInput = reviewSubmissionToSinglePageDocInput({
+      phase,
+      taskSlug: input.slug,
+      revisionRound: round,
+      submission: normalizedSubmission,
+    });
+
+    const mirror = this.deps.getMirror(project.name);
+    let documentId: string;
+    let reviewDocUrl: string;
+    if (submissionHasExternalScreenshots(normalizedSubmission, artifactsDir)) {
+      const changeFolderToken = await mirror.ensureChangeFolder(input.slug);
+      const existingDocToken =
+        phase === 'plan'
+          ? (task.planDocToken ?? task.gate1DocToken)
+          : (task.acceptanceDocToken ?? task.gate2DocToken);
+      const published = await publishSinglePageReviewDoc({
+        client: this.deps.getClient(project.name),
+        folderToken: changeFolderToken,
+        ...(existingDocToken ? { existingDocToken } : {}),
+        reviewInput,
+        screenshotAllowedRootDirs: [artifactsDir, scratchTmpDir, os.tmpdir(), '/tmp'],
+      });
+      documentId = published.documentId;
+      reviewDocUrl = mirror.getDocUrl(documentId);
+    } else {
+      const published = await mirror.publishReviewDocForGate({
+        changeSlug: input.slug,
+        reviewInput,
+        screenshotAllowedRootDir: artifactsDir,
+        screenshotAllowedRootDirs: [artifactsDir, scratchTmpDir],
+        allowUnlockForNextRound: true,
+      });
+      documentId = published.documentId;
+      reviewDocUrl = published.url;
+    }
+
+    // 3. Post new Linear-grade TextFold-zoomable Approval Card directly inside the workflow thread.
+    const riskTier = deriveRiskTierFromSubmission(normalizedSubmission);
+    const flagged = extractYellowFlaggedDecisions(normalizedSubmission);
+    const sessionId = `${project.name}--${input.slug}--${phase}--r${round}--${randomUUID().slice(0, 8)}`;
+
+    if (input.replyToMessageId?.trim()) {
+      this.deps.registerThreadAnchor(project.name, input.slug, input.replyToMessageId.trim());
+    }
+    const anchor =
+      input.replyToMessageId?.trim() ||
+      this.deps.getThreadAnchor(project.name, input.slug) ||
+      task.progressCardMessageId ||
+      task.threadId;
+
+    const controller = new ApprovalCardsController({
+      client: this.deps.getClient(project.name),
+      approvalSessionId: sessionId,
+      projectId: project.name,
+      taskSlug: input.slug,
+      phase,
+      gate,
+      revisionRound: round,
+      riskTier,
+      reviewSubmission: normalizedSubmission,
+      reviewDocUrl,
+      reviewDocToken: documentId,
+      ...(flagged.length > 0 ? { flaggedDecisions: flagged } : {}),
+      ...(normalizedSubmission.blockingFindings?.length
+        ? { blockingFindings: normalizedSubmission.blockingFindings }
+        : {}),
+      getMaintainers: () => this.deps.listMaintainerRecipients(project.name),
+      isAuthorizedReviewer: (openId) =>
+        this.deps.isProjectMemberOrMaintainer(project.name, openId),
+      isAuthorizedApprover: (openId) =>
+        this.deps.isProjectMemberOrMaintainer(project.name, openId),
+      isThreadBusy: () => this.deps.isWorkflowThreadBusy(project.name, input.slug),
+      onApproved: (wakeEvent) => {
+        const currentSession = this.approvalSessions.get(sessionId);
+        if (currentSession) {
+          this.deps.onApprovalVerified(currentSession, wakeEvent);
+        }
+      },
+      nowIso: () => this.deps.now().toISOString(),
+    });
+
+    const threadCard = await controller.postToThread(anchor);
+
+    const session: ApprovalSessionRecord = {
+      id: sessionId,
+      projectId: project.name,
+      slug: input.slug,
+      phase,
+      gate,
+      round,
+      controller,
+    };
+    this.approvalSessions.set(sessionId, session);
+    this.activeSessionByGate.set(gateKey, sessionId);
+    this.lastRoundByGate.set(gateKey, round);
+
+    // 4. Persist portable `WorkflowState` (clearing any stale post-rewind `acceptanceDocToken`/`gate2DocToken` when publishing `plan`).
+    const recordKey = gateRecordKey(gate);
+    const nowIso = this.deps.now().toISOString();
+    this.deps.store.updateWorkflowState(project.name, input.slug, (current) => {
+      const nextBase: WorkflowState = {
+        ...current,
+        title: normalizedSubmission.title.trim() || current.title,
+        stage,
+        revisionRound: round,
+        riskTier,
+        flaggedDecisions: flagged.map((f) => f.id),
+        checkedDecisions: [],
+        approvalCardId: threadCard.cardId,
+        ...(threadCard.messageId ? { approvalCardMessageId: threadCard.messageId } : {}),
+        reviewDocToken: documentId,
+        ...(phase === 'plan'
+          ? { planDocToken: documentId, gate1DocToken: documentId }
+          : { acceptanceDocToken: documentId, gate2DocToken: documentId }),
+        approvalState: {
+          ...current.approvalState,
+          [recordKey]: { status: 'pending' } satisfies GateApprovalRecord,
+        },
+        updatedAt: nowIso,
+      };
+      if (phase === 'plan') {
+        delete nextBase.acceptanceDocToken;
+        delete nextBase.gate2DocToken;
+      }
+      return nextBase;
+    });
+
+    // 5. Update ThreadProgressCard + refresh pinned Dashboard Card + top `chat_tab` Board Doc.
+    let checklistMarkdown: string | undefined;
+    try {
+      const worktreePath = this.deps.worktreeManager.getWorktreePath(project.name, input.slug);
+      const changeDir = resolveChangeDir(worktreePath, input.slug);
+      checklistMarkdown = await fs.readFile(path.join(changeDir, 'tasks.md'), 'utf8');
+    } catch {
+      // tasks.md is optional (e.g. zero-code spec/baseline change).
+    }
+
+    await this.deps.updateProgressCard(project.name, input.slug, {
+      stage,
+      title: normalizedSubmission.title.trim() || task.title,
+      reviewDocUrl,
+      currentAction: `Round ${round} ${phase === 'plan' ? 'Plan Review' : 'Outcome Acceptance'} posted in-thread`,
+      ...(checklistMarkdown
+        ? { checklist: parseTasksMarkdownChecklist(checklistMarkdown) }
+        : {}),
+    });
+    await this.deps.syncTaskOutbound(project.name, input.slug);
+
+    return {
+      projectId: project.name,
+      slug: input.slug,
+      phase,
+      gate,
+      round,
+      riskTier,
+      reviewDocToken: documentId,
+      reviewDocUrl,
+      approvalSessionId: sessionId,
+      approvalCardId: threadCard.cardId,
+      ...(threadCard.messageId ? { approvalCardMessageId: threadCard.messageId } : {}),
+    };
+  }
+
+  public async handleApprovalCardAction(
+    event: FeishuCardActionTriggerEvent,
+  ): Promise<FeishuCardActionResponse> {
+    const value = event.action?.value ?? {};
+    const sessionId =
+      typeof value.approvalSessionId === 'string' ? value.approvalSessionId : '';
+    let session = sessionId ? this.approvalSessions.get(sessionId) : undefined;
+
+    const openMessageId = event.context?.open_message_id?.trim() ?? '';
+    if (!session && openMessageId) {
+      for (const candidate of this.approvalSessions.values()) {
+        if (candidate.controller.getThreadCard()?.messageId === openMessageId) {
+          session = candidate;
+          break;
+        }
+      }
+    }
+
+    // Lazy post-restart re-hydration from persisted WorkflowState + artifacts/<slug>/review-<phase>-r<round>.json.
+    if (!session) {
+      let projectId = typeof value.projectId === 'string' ? value.projectId.trim() : '';
+      let taskSlug = typeof value.taskSlug === 'string' ? value.taskSlug.trim() : '';
+      let cardPhase: ApprovalPhase | undefined =
+        value.phase === 'plan' || value.phase === 'acceptance'
+          ? value.phase
+          : value.gate === 'gate_2'
+            ? 'acceptance'
+            : value.gate === 'gate_1'
+              ? 'plan'
+              : undefined;
+      let eventRound =
+        typeof value.revisionRound === 'number' && Number.isFinite(value.revisionRound)
+          ? Math.max(1, Math.floor(value.revisionRound))
+          : undefined;
+
+      if (sessionId) {
+        const match = /^(.+?)--(.+?)--(plan|acceptance)--r(\d+)--/.exec(sessionId);
+        if (match) {
+          if (!projectId && match[1]) {
+            projectId = match[1];
+          }
+          if (!taskSlug && match[2]) {
+            taskSlug = match[2];
+          }
+          if (!cardPhase && (match[3] === 'plan' || match[3] === 'acceptance')) {
+            cardPhase = match[3];
+          }
+          if (eventRound === undefined && match[4]) {
+            const parsed = Number.parseInt(match[4], 10);
+            if (Number.isFinite(parsed) && parsed >= 1) {
+              eventRound = parsed;
+            }
+          }
+        }
+      }
+
+      if ((!projectId || !taskSlug) && openMessageId) {
+        for (const pid of this.deps.store.listProjectIds()) {
+          const matched = this.deps.store
+            .listWorkflows(pid)
+            .find((wf) => wf.approvalCardMessageId === openMessageId);
+          if (matched) {
+            projectId = pid;
+            taskSlug = matched.slug;
+            break;
+          }
+        }
+      }
+
+      if (projectId && taskSlug) {
+        const task = this.deps.store.getWorkflowState(projectId, taskSlug);
+        if (task) {
+          const activePhase: ApprovalPhase | undefined =
+            task.stage === 'plan_review'
+              ? 'plan'
+              : task.stage === 'outcome_review'
+                ? 'acceptance'
+                : undefined;
+
+          if (activePhase && (!cardPhase || cardPhase === activePhase)) {
+            if (
+              eventRound !== undefined &&
+              task.revisionRound > 0 &&
+              eventRound < task.revisionRound
+            ) {
+              const healed = await this.buildRehydratedLockedApprovalCard(projectId, task, {
+                sessionId,
+                phase: activePhase,
+                round: eventRound,
+                supersededByRound: task.revisionRound,
+              });
+              return {
+                toast: {
+                  type: 'info',
+                  content: `Superseded by Round ${task.revisionRound}. Please use the latest approval card.`,
+                },
+                ...(healed ? { card: { type: 'raw', data: healed } } : {}),
+              };
+            }
+            if (
+              openMessageId &&
+              task.approvalCardMessageId?.trim() &&
+              openMessageId !== task.approvalCardMessageId.trim()
+            ) {
+              const nextRound = Math.max((eventRound ?? 1) + 1, task.revisionRound || 2);
+              const healed = await this.buildRehydratedLockedApprovalCard(projectId, task, {
+                sessionId,
+                phase: activePhase,
+                round: eventRound ?? 1,
+                supersededByRound: nextRound,
+              });
+              return {
+                toast: {
+                  type: 'info',
+                  content: 'This approval card has been superseded by a newer card.',
+                },
+                ...(healed ? { card: { type: 'raw', data: healed } } : {}),
+              };
+            }
+            session = await this.rehydrateApprovalSession(
+              projectId,
+              task,
+              sessionId || undefined,
+            );
+          } else {
+            return this.buildSelfHealedStaleApprovalResponse(projectId, task, {
+              sessionId,
+              ...(cardPhase ? { cardPhase } : {}),
+              ...(eventRound !== undefined ? { eventRound } : {}),
+            });
+          }
+        }
+      }
+    }
+
+    if (!session) {
+      return { toast: { type: 'error', content: 'This approval card is no longer active.' } };
+    }
+
+    return session.controller.handleCardAction(event);
+  }
+
+  private async loadReviewSubmissionArtifact(
+    projectId: string,
+    slug: string,
+    phase: ApprovalPhase,
+    round: number,
+  ): Promise<ReviewSubmission | undefined> {
+    try {
+      const submissionPath = path.join(
+        this.deps.worktreeManager.getArtifactsPath(projectId, slug),
+        `review-${phase}-r${round}.json`,
+      );
+      const raw = await fs.readFile(submissionPath, 'utf8');
+      return validateReviewSubmission(JSON.parse(raw));
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async buildRehydratedLockedApprovalCard(
+    projectId: string,
+    task: WorkflowState,
+    params: {
+      sessionId?: string;
+      phase: ApprovalPhase;
+      round: number;
+      supersededByRound?: number;
+      resolution?: GateApprovalResolution;
+    },
+  ): Promise<CardKitV2Card | undefined> {
+    const reviewSubmission = await this.loadReviewSubmissionArtifact(
+      projectId,
+      task.slug,
+      params.phase,
+      params.round,
+    );
+    if (!reviewSubmission) {
+      return undefined;
+    }
+    const reviewDocToken =
+      (params.phase === 'plan'
+        ? (task.planDocToken ?? task.gate1DocToken)
+        : (task.acceptanceDocToken ?? task.gate2DocToken)) ?? task.reviewDocToken;
+    const reviewDocUrl = reviewDocToken
+      ? this.deps.resolveDocUrl(projectId, reviewDocToken)
+      : undefined;
+    const gate = approvalPhaseToGateKind(params.phase);
+    return buildMaintainerApprovalCard({
+      approvalSessionId:
+        params.sessionId?.trim() ||
+        `${projectId}--${task.slug}--${params.phase}--r${params.round}--healed`,
+      projectId,
+      taskSlug: task.slug,
+      phase: params.phase,
+      gate,
+      revisionRound: params.round,
+      reviewSubmission,
+      ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      ...(params.supersededByRound !== undefined
+        ? { supersededByRound: params.supersededByRound }
+        : {}),
+      ...(params.resolution ? { resolution: params.resolution } : {}),
+      deliveryMode: 'thread',
+    });
+  }
+
+  private async buildSelfHealedStaleApprovalResponse(
+    projectId: string,
+    task: WorkflowState,
+    params: {
+      sessionId?: string;
+      cardPhase?: ApprovalPhase;
+      eventRound?: number;
+    },
+  ): Promise<FeishuCardActionResponse> {
+    const phase: ApprovalPhase =
+      params.cardPhase ?? (task.approvalState.gate2 ? 'acceptance' : 'plan');
+    const gate = approvalPhaseToGateKind(phase);
+    const round = params.eventRound ?? Math.max(1, task.revisionRound || 1);
+    const gateRecord = phase === 'plan' ? task.approvalState.gate1 : task.approvalState.gate2;
+
+    const hasMovedPastGate =
+      gateRecord?.status === 'approved' ||
+      task.stage === 'merged' ||
+      task.stage === 'reverted' ||
+      (phase === 'plan' &&
+        (task.stage === 'coding' ||
+          task.stage === 'verifying' ||
+          task.stage === 'outcome_review' ||
+          task.stage === 'merging')) ||
+      (phase === 'acceptance' && task.stage === 'merging');
+
+    const wasChangesRequested = gateRecord?.status === 'changes_requested';
+
+    let resolution: GateApprovalResolution | undefined;
+    if (hasMovedPastGate || wasChangesRequested) {
+      const handledById = gateRecord?.approvedBy ?? task.requesterId;
+      const handledByName =
+        gateRecord?.approvedByName?.trim() || gateRecord?.approvedBy?.trim() || 'Maintainer';
+      resolution = {
+        gate,
+        phase,
+        projectId,
+        taskSlug: task.slug,
+        revisionRound: round,
+        decision: wasChangesRequested ? 'Rejected' : 'Approved',
+        handledById,
+        handledByName,
+        ...(gateRecord?.remark ? { remark: gateRecord.remark } : {}),
+        source: 'thread_card',
+        resolvedAt: gateRecord?.approvedAt ?? gateRecord?.decidedAt ?? task.updatedAt,
+      };
+    }
+
+    const rehydratedLockedCard = resolution
+      ? await this.buildRehydratedLockedApprovalCard(projectId, task, {
+          ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+          phase,
+          round,
+          resolution,
+        })
+      : undefined;
+
+    const toastContent = resolution
+      ? resolution.decision === 'Approved'
+        ? `Already approved by ${resolution.handledByName}.`
+        : `Changes already requested by ${resolution.handledByName}.`
+      : `Workflow "${task.slug}" is already ${task.stage}.`;
+
+    return {
+      toast: {
+        type: 'info',
+        content: toastContent,
+      },
+      ...(rehydratedLockedCard ? { card: { type: 'raw', data: rehydratedLockedCard } } : {}),
+    };
+  }
+
+  public async rehydrateApprovalSession(
+    projectId: string,
+    task: WorkflowState,
+    explicitSessionId?: string,
+  ): Promise<ApprovalSessionRecord> {
+    const phase: ApprovalPhase = task.stage === 'outcome_review' ? 'acceptance' : 'plan';
+    const gate: GateKind = approvalPhaseToGateKind(phase);
+    const round = Math.max(1, task.revisionRound || 1);
+    const sessionId =
+      explicitSessionId?.trim() ||
+      `${projectId}--${task.slug}--${phase}--r${round}--rehydrated`;
+
+    const reviewSubmission = await this.loadReviewSubmissionArtifact(
+      projectId,
+      task.slug,
+      phase,
+      round,
+    );
+
+    const flaggedDecisions: FlaggedDecisionItem[] = reviewSubmission
+      ? extractYellowFlaggedDecisions(reviewSubmission)
+      : task.flaggedDecisions.map((id) => ({ id, label: id }));
+
+    let riskTier: RiskTier =
+      task.riskTier ??
+      (reviewSubmission
+        ? deriveRiskTierFromSubmission(reviewSubmission)
+        : flaggedDecisions.length > 0
+          ? 'yellow'
+          : 'green');
+    if (riskTier === 'yellow' && flaggedDecisions.length === 0) {
+      riskTier = 'green';
+    }
+
+    const reviewDocToken =
+      (phase === 'plan'
+        ? (task.planDocToken ?? task.gate1DocToken)
+        : (task.acceptanceDocToken ?? task.gate2DocToken)) ?? task.reviewDocToken;
+    const reviewDocUrl = reviewDocToken
+      ? this.deps.resolveDocUrl(projectId, reviewDocToken)
+      : undefined;
+
+    const controller = new ApprovalCardsController({
+      client: this.deps.getClient(projectId),
+      approvalSessionId: sessionId,
+      projectId,
+      taskSlug: task.slug,
+      phase,
+      gate,
+      revisionRound: round,
+      riskTier,
+      ...(reviewSubmission ? { reviewSubmission } : {}),
+      ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      ...(reviewDocToken ? { reviewDocToken } : {}),
+      ...(flaggedDecisions.length > 0 ? { flaggedDecisions } : {}),
+      ...(reviewSubmission?.blockingFindings?.length
+        ? { blockingFindings: reviewSubmission.blockingFindings }
+        : {}),
+      getMaintainers: () => this.deps.listMaintainerRecipients(projectId),
+      isAuthorizedReviewer: (openId) =>
+        this.deps.isProjectMemberOrMaintainer(projectId, openId),
+      isAuthorizedApprover: (openId) =>
+        this.deps.isProjectMemberOrMaintainer(projectId, openId),
+      isThreadBusy: () => this.deps.isWorkflowThreadBusy(projectId, task.slug),
+      onApproved: (wakeEvent) => {
+        const currentSession = this.approvalSessions.get(sessionId);
+        if (currentSession) {
+          this.deps.onApprovalVerified(currentSession, wakeEvent);
+        }
+      },
+      nowIso: () => this.deps.now().toISOString(),
+    });
+
+    if (task.approvalCardId?.trim()) {
+      const wallSeq = Math.max(
+        10,
+        Math.floor(
+          (this.deps.now().getTime() - CARDKIT_REHYDRATE_SEQUENCE_EPOCH_MS) / 1000,
+        ),
+      );
+      controller.hydrateThreadCard(
+        {
+          cardId: task.approvalCardId.trim(),
+          ...(task.approvalCardMessageId?.trim()
+            ? { messageId: task.approvalCardMessageId.trim() }
+            : {}),
+          replyToMessageId: this.deps.resolveThreadReplyAnchor(projectId, task),
+          phase,
+          revisionRound: round,
+          sequence: wallSeq,
+        },
+        task.checkedDecisions,
+      );
+    }
+
+    const session: ApprovalSessionRecord = {
+      id: sessionId,
+      projectId,
+      slug: task.slug,
+      phase,
+      gate,
+      round,
+      controller,
+    };
+    const gateKey = this.gateKey(projectId, task.slug, gate);
+    this.approvalSessions.set(sessionId, session);
+    this.activeSessionByGate.set(gateKey, sessionId);
+    this.lastRoundByGate.set(
+      gateKey,
+      Math.max(this.lastRoundByGate.get(gateKey) ?? 0, round),
+    );
+    return session;
+  }
+
+  public async lockOpenApprovalCards(
+    projectId: string,
+    slug: string,
+    reason: string,
+    options?: {
+      readonly exceptPhase?: ApprovalPhase;
+      readonly previousTask?: WorkflowState;
+    },
+  ): Promise<void> {
+    let matchedInMemory = false;
+    for (const existing of [...this.approvalSessions.values()]) {
+      if (existing.projectId !== projectId || existing.slug !== slug) {
+        continue;
+      }
+      if (options?.exceptPhase && existing.phase === options.exceptPhase) {
+        continue;
+      }
+      matchedInMemory = true;
+      if (!existing.controller.isLocked()) {
+        try {
+          await existing.controller.markSuperseded(reason);
+        } catch (err) {
+          this.deps.logger.warn('Failed to auto-lock dangling approval card in-place', {
+            projectId,
+            slug,
+            sessionId: existing.id,
+            error: errorMessage(err),
+          });
+        }
+      }
+      this.approvalSessions.delete(existing.id);
+      const gk = this.gateKey(projectId, slug, existing.gate);
+      if (this.activeSessionByGate.get(gk) === existing.id) {
+        this.activeSessionByGate.delete(gk);
+      }
+    }
+
+    const candidateTask =
+      options?.previousTask ?? this.deps.store.getWorkflowState(projectId, slug);
+    const hasPendingPersistedCard =
+      !matchedInMemory &&
+      Boolean(candidateTask?.approvalCardId?.trim()) &&
+      ((candidateTask?.stage === 'plan_review' &&
+        options?.exceptPhase !== 'plan' &&
+        candidateTask.approvalState.gate1?.status !== 'approved' &&
+        candidateTask.approvalState.gate1?.status !== 'changes_requested') ||
+        (candidateTask?.stage === 'outcome_review' &&
+          options?.exceptPhase !== 'acceptance' &&
+          candidateTask.approvalState.gate2?.status !== 'approved' &&
+          candidateTask.approvalState.gate2?.status !== 'changes_requested'));
+
+    if (hasPendingPersistedCard && candidateTask) {
+      try {
+        const rehydrated = await this.rehydrateApprovalSession(projectId, candidateTask);
+        await rehydrated.controller.markSuperseded(reason);
+        this.approvalSessions.delete(rehydrated.id);
+        const gk = this.gateKey(projectId, slug, rehydrated.gate);
+        if (this.activeSessionByGate.get(gk) === rehydrated.id) {
+          this.activeSessionByGate.delete(gk);
+        }
+      } catch (err) {
+        this.deps.logger.warn(
+          'Failed to auto-lock pre-restart dangling approval card in-place',
+          {
+            projectId,
+            slug,
+            cardId: candidateTask.approvalCardId,
+            error: errorMessage(err),
+          },
+        );
+      }
+    }
+  }
+
+  public dropApprovalSessions(
+    projectId: string,
+    slug: string,
+    options?: { readonly pruneRoundHistory?: boolean },
+  ): void {
+    for (const [id, session] of [...this.approvalSessions.entries()]) {
+      if (session.projectId === projectId && session.slug === slug) {
+        this.approvalSessions.delete(id);
+      }
+    }
+    const gate1Key = this.gateKey(projectId, slug, 'gate_1');
+    const gate2Key = this.gateKey(projectId, slug, 'gate_2');
+    this.activeSessionByGate.delete(gate1Key);
+    this.activeSessionByGate.delete(gate2Key);
+    if (options?.pruneRoundHistory) {
+      this.lastRoundByGate.delete(gate1Key);
+      this.lastRoundByGate.delete(gate2Key);
+    }
+  }
+
+  public async fetchActiveReviewDocComments(
+    projectId: string,
+    task: WorkflowState,
+  ): Promise<
+    | {
+        readonly phase: ApprovalPhase;
+        readonly docToken: string;
+        readonly comments: BatchDocumentComment[];
+      }
+    | undefined
+  > {
+    const phase: ApprovalPhase | undefined =
+      task.stage === 'plan_review'
+        ? 'plan'
+        : task.stage === 'outcome_review'
+          ? 'acceptance'
+          : undefined;
+    if (!phase) {
+      return undefined;
+    }
+    const rawToken =
+      phase === 'plan'
+        ? (task.planDocToken ?? task.gate1DocToken ?? task.reviewDocToken)
+        : (task.acceptanceDocToken ?? task.gate2DocToken ?? task.reviewDocToken);
+    const docToken = rawToken?.trim();
+    if (!docToken) {
+      return undefined;
+    }
+    try {
+      const comments = await new CloudDocBatchCommentsClient(
+        this.deps.getClient(projectId),
+      ).fetchUnresolvedComments(docToken);
+      if (comments.length === 0) {
+        return undefined;
+      }
+      return {
+        phase,
+        docToken,
+        comments,
+      };
+    } catch (error) {
+      this.deps.logger.warn(
+        'Best-effort Review Cloud Doc comment fetch failed during thread turn',
+        {
+          projectId,
+          slug: task.slug,
+          phase,
+          error: errorMessage(error),
+        },
+      );
+      return undefined;
+    }
+  }
+}

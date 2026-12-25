@@ -2312,7 +2312,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
           stageVerb: 'apply',
         }),
       ).rejects.toSatisfy(
-        (err: unknown) => err instanceof WorkflowError && err.code === ('WORKFLOW_NOT_FOUND' as never),
+        (err: unknown) => err instanceof WorkflowError && err.code === 'WORKFLOW_NOT_FOUND',
       );
 
       await runtime.gate.startWorkflowIntake({

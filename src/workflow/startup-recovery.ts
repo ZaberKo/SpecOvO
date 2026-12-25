@@ -20,20 +20,25 @@ import {
 import type { FeishuSdkClient, ProjectRole } from '../feishu/types.js';
 import {
   assertPathWithinBoundary,
+  decodeDurableSessionKey,
+  isActiveChangeStage,
   type ProjectConfig,
+  type SessionFeishuCursor,
   type SpecovoStore,
   type WorkflowState,
 } from '../storage/index.js';
 import { resolveChangeDir } from './change-package.js';
 import type { FeishuBotSessionManager } from './feishu-assistant.js';
 import type { SpecovoWorkflowRuntime } from './runtime.js';
+import {
+  extractThreadPrefixedRootMessageId,
+  normalizeFeishuThreadContainerId,
+} from './thread-messaging.js';
 import type { WorkflowLogger } from './types.js';
 
 export const MAX_OFFLINE_CATCHUP_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_CATCHUP_PAGES = 10;
 const CATCHUP_PAGE_SIZE = 50;
-
-const TERMINAL_WORKFLOW_STAGES = new Set<string>(['merged', 'abandoned', 'reverted']);
 
 interface FeishuListedMessageItem {
   readonly message_id?: string;
@@ -133,21 +138,6 @@ export interface StartupRecoverySummary {
   readonly wokenAdminDms: number;
   readonly silentBoundThreads: number;
   readonly silentAdminDms: number;
-}
-
-function decodeBase64UrlKey(encoded: string): string | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) {
-    return undefined;
-  }
-  try {
-    const raw = Buffer.from(encoded, 'base64url').toString('utf8');
-    if (!raw || Buffer.from(raw, 'utf8').toString('base64url') !== encoded) {
-      return undefined;
-    }
-    return raw;
-  } catch {
-    return undefined;
-  }
 }
 
 function resolveMessageListFn(client: FeishuSdkClient | undefined): FeishuListFn | undefined {
@@ -259,7 +249,9 @@ async function collectWorktreeRecoverySnapshot(
   const branch = (await getSymbolicHeadBranch(worktreePath)) ?? undefined;
   const fullSha = (await getRefSha(worktreePath, 'HEAD')) ?? undefined;
   const headSha = fullSha ? fullSha.slice(0, 7) : undefined;
-  const statusRes = await runGit(worktreePath, ['status', '--short'], { allowFailure: true });
+  const statusRes = await runGit(worktreePath, ['status', '--short'], {
+    allowFailure: true,
+  });
   let dirtySummary = 'clean';
   if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
     const lines = statusRes.stdout
@@ -304,9 +296,7 @@ async function resolveBoundThreadContainerId(params: {
     return fromCursor;
   }
 
-  const strippedThreadId = params.threadId.startsWith('thread_')
-    ? params.threadId.slice('thread_'.length).trim()
-    : params.threadId.trim();
+  const strippedThreadId = normalizeFeishuThreadContainerId(params.threadId);
   if (strippedThreadId.startsWith('omt_')) {
     return strippedThreadId;
   }
@@ -328,7 +318,11 @@ async function resolveBoundThreadContainerId(params: {
       });
       const discovered = getRes.data?.items?.[0]?.thread_id?.trim();
       if (discovered) {
-        params.router?.registerThreadAlias?.(params.projectId, discovered, params.threadId);
+        params.router?.registerThreadAlias?.(
+          params.projectId,
+          discovered,
+          params.threadId,
+        );
         return discovered;
       }
     } catch {
@@ -337,6 +331,192 @@ async function resolveBoundThreadContainerId(params: {
   }
 
   return candidateMessageId;
+}
+
+interface AcceptedOfflineMessageEntry {
+  readonly message: MissedOfflineFeishuMessage;
+  readonly createTimeMs: number;
+  readonly threadId?: string;
+}
+
+interface SeenWatermarkHeadItem {
+  readonly messageId: string;
+  readonly createTimeMs: number;
+  readonly threadId?: string;
+}
+
+/**
+ * Generic reverse-chronological (`ByCreateTimeDesc`) Feishu offline message paginator shared
+ * across bound-group threads (`container_id_type: 'thread'`) and `Global Admin` DMs (`container_id_type: 'chat'`):
+ * - Fast-forwards missing or `>24h` stale cursors to the current container head without replay.
+ * - Paginates up to `MAX_CATCHUP_PAGES` pages until reaching the persisted watermark (`lastMessageId` or `lastCreateTimeMs`),
+ *   skipping recalled (`deleted: true`), bot/app, empty/interactive, or router-deduped messages.
+ */
+async function paginateOfflineWatermarkMessages(params: {
+  readonly listFn: FeishuListFn;
+  readonly containerIdType: 'thread' | 'chat';
+  readonly containerId: string;
+  readonly cursor: SessionFeishuCursor | undefined;
+  readonly nowMs: number;
+  readonly botOpenId?: string;
+  readonly dedupScopeKey: string;
+  readonly router?: StartupRecoveryRouterPort;
+  readonly onFastForwardHead: (head: SeenWatermarkHeadItem) => void;
+  readonly onFastForwardError: (error: unknown) => void;
+  readonly onPollError: (error: unknown) => void;
+  readonly acceptItem: (
+    item: FeishuListedMessageItem,
+    meta: { readonly senderId: string; readonly text: string },
+  ) =>
+    | Promise<{ readonly accepted: boolean; readonly senderName?: string }>
+    | { readonly accepted: boolean; readonly senderName?: string };
+}): Promise<{
+  readonly fastForwarded: boolean;
+  readonly orderedEntries: readonly AcceptedOfflineMessageEntry[];
+  readonly newestSeenItem?: SeenWatermarkHeadItem;
+}> {
+  if (
+    !params.cursor ||
+    params.nowMs - params.cursor.lastCreateTimeMs > MAX_OFFLINE_CATCHUP_WINDOW_MS
+  ) {
+    try {
+      const headRes = await params.listFn({
+        params: {
+          container_id_type: params.containerIdType,
+          container_id: params.containerId,
+          sort_type: 'ByCreateTimeDesc',
+          page_size: 1,
+          with_sender_name: true,
+        },
+      });
+      const head = headRes.data?.items?.[0];
+      const headMsgId =
+        head?.message_id?.trim() || params.cursor?.lastMessageId || params.containerId;
+      const headTimeMs = head?.create_time
+        ? parseFeishuCreateTimeMs(head.create_time, undefined, params.nowMs)
+        : params.nowMs;
+      const headThreadId = head?.thread_id?.trim() || undefined;
+      params.onFastForwardHead({
+        messageId: headMsgId,
+        createTimeMs: headTimeMs,
+        ...(headThreadId ? { threadId: headThreadId } : {}),
+      });
+    } catch (error) {
+      params.onFastForwardError(error);
+    }
+    return { fastForwarded: true, orderedEntries: [] };
+  }
+
+  const cursor = params.cursor;
+  const collectedNewestFirst: AcceptedOfflineMessageEntry[] = [];
+  let newestSeenItem: SeenWatermarkHeadItem | undefined;
+  let pageToken: string | undefined;
+  let reachedWatermark = false;
+
+  for (let page = 0; page < MAX_CATCHUP_PAGES && !reachedWatermark; page += 1) {
+    let listRes: FeishuMessageListResponse;
+    try {
+      listRes = await params.listFn({
+        params: {
+          container_id_type: params.containerIdType,
+          container_id: params.containerId,
+          sort_type: 'ByCreateTimeDesc',
+          page_size: CATCHUP_PAGE_SIZE,
+          ...(pageToken ? { page_token: pageToken } : {}),
+          with_sender_name: true,
+        },
+      });
+    } catch (error) {
+      params.onPollError(error);
+      break;
+    }
+
+    const items = listRes.data?.items ?? [];
+    if (items.length === 0) {
+      break;
+    }
+
+    for (const item of items) {
+      const msgId = item.message_id?.trim() ?? '';
+      if (!msgId) {
+        continue;
+      }
+      const itemTimeMs = parseFeishuCreateTimeMs(
+        item.create_time,
+        undefined,
+        params.nowMs,
+      );
+      if (msgId === cursor.lastMessageId || itemTimeMs < cursor.lastCreateTimeMs) {
+        reachedWatermark = true;
+        break;
+      }
+
+      const itemThreadId = item.thread_id?.trim() || undefined;
+      if (!newestSeenItem) {
+        newestSeenItem = {
+          messageId: msgId,
+          createTimeMs: itemTimeMs,
+          ...(itemThreadId ? { threadId: itemThreadId } : {}),
+        };
+      }
+
+      if (item.deleted === true) {
+        continue;
+      }
+      const senderId = extractSenderOpenId(item);
+      if (
+        !senderId ||
+        item.sender?.sender_type === 'app' ||
+        (params.botOpenId && senderId === params.botOpenId)
+      ) {
+        continue;
+      }
+      if (params.router?.hasProcessedMessage?.(params.dedupScopeKey, msgId)) {
+        continue;
+      }
+
+      const text = extractItemText(item, params.botOpenId);
+      if (!text) {
+        continue;
+      }
+
+      const decision = await params.acceptItem(item, { senderId, text });
+      if (!decision.accepted) {
+        continue;
+      }
+
+      collectedNewestFirst.push({
+        message: {
+          messageId: msgId,
+          senderId,
+          ...(decision.senderName ? { senderName: decision.senderName } : {}),
+          timestamp: new Date(itemTimeMs).toISOString(),
+          text,
+        },
+        createTimeMs: itemTimeMs,
+        ...(itemThreadId ? { threadId: itemThreadId } : {}),
+      });
+    }
+
+    if (!listRes.data?.has_more || !listRes.data.page_token) {
+      break;
+    }
+    pageToken = listRes.data.page_token;
+  }
+
+  const orderedEntries = collectedNewestFirst.reverse();
+  for (const entry of orderedEntries) {
+    params.router?.recordProcessedMessage?.(
+      params.dedupScopeKey,
+      entry.message.messageId,
+    );
+  }
+
+  return {
+    fastForwarded: false,
+    orderedEntries,
+    ...(newestSeenItem ? { newestSeenItem } : {}),
+  };
 }
 
 async function pollBoundThreadOfflineMessages(params: {
@@ -374,124 +554,53 @@ async function pollBoundThreadOfflineMessages(params: {
     return { missedMessages: [] };
   }
 
-  // Case 1 (no baseline cursor yet) or Case 2 (>24h stale cursor): fast-forward cursor to current head without replay.
-  if (!cursor || params.nowMs - cursor.lastCreateTimeMs > MAX_OFFLINE_CATCHUP_WINDOW_MS) {
-    try {
-      const headRes = await listFn({
-        params: {
-          container_id_type: 'thread',
-          container_id: containerId,
-          sort_type: 'ByCreateTimeDesc',
-          page_size: 1,
-          with_sender_name: true,
-        },
-      });
-      const head = headRes.data?.items?.[0];
-      const headMsgId = head?.message_id?.trim() || cursor?.lastMessageId || containerId;
-      const headTimeMs = head?.create_time
-        ? parseFeishuCreateTimeMs(head.create_time, undefined, params.nowMs)
-        : params.nowMs;
-      const headThreadId = head?.thread_id?.trim() || containerId;
+  const pageResult = await paginateOfflineWatermarkMessages({
+    listFn,
+    containerIdType: 'thread',
+    containerId,
+    cursor,
+    nowMs: params.nowMs,
+    botOpenId: params.botOpenId,
+    dedupScopeKey: params.project.name,
+    router: params.router,
+    onFastForwardHead: (head) => {
+      const headThreadId = head.threadId || containerId;
       if (headThreadId.startsWith('omt_')) {
-        params.router?.registerThreadAlias?.(params.project.name, headThreadId, params.threadId);
+        params.router?.registerThreadAlias?.(
+          params.project.name,
+          headThreadId,
+          params.threadId,
+        );
       }
       params.store.writeThreadCursor(params.project.name, params.threadId, {
-        lastMessageId: headMsgId,
-        lastCreateTimeMs: headTimeMs,
+        lastMessageId: head.messageId,
+        lastCreateTimeMs: head.createTimeMs,
         chatId: params.project.chatId,
         feishuThreadId: headThreadId,
       });
-    } catch (error) {
+    },
+    onFastForwardError: (error) => {
       params.logger?.warn('Failed to initialize/advance baseline thread Feishu cursor', {
         projectId: params.project.name,
         threadId: params.threadId,
         error: error instanceof Error ? error.message : String(error),
       });
-    }
-    return { missedMessages: [], resolvedContainerId: containerId };
-  }
-
-  // Case 3: Within 24h window — paginate reverse-chronologically until hitting watermark.
-  const collectedNewestFirst: Array<{
-    readonly message: MissedOfflineFeishuMessage;
-    readonly createTimeMs: number;
-    readonly threadId?: string;
-  }> = [];
-  let newestSeenItem:
-    | { readonly messageId: string; readonly createTimeMs: number; readonly threadId?: string }
-    | undefined;
-  let pageToken: string | undefined;
-  let reachedWatermark = false;
-
-  for (let page = 0; page < MAX_CATCHUP_PAGES && !reachedWatermark; page += 1) {
-    let listRes: FeishuMessageListResponse;
-    try {
-      listRes = await listFn({
-        params: {
-          container_id_type: 'thread',
-          container_id: containerId,
-          sort_type: 'ByCreateTimeDesc',
-          page_size: CATCHUP_PAGE_SIZE,
-          ...(pageToken ? { page_token: pageToken } : {}),
-          with_sender_name: true,
-        },
-      });
-    } catch (error) {
+    },
+    onPollError: (error) => {
       params.logger?.warn('Offline thread message catch-up poll failed', {
         projectId: params.project.name,
         threadId: params.threadId,
         containerId,
         error: error instanceof Error ? error.message : String(error),
       });
-      break;
-    }
-
-    const items = listRes.data?.items ?? [];
-    if (items.length === 0) {
-      break;
-    }
-
-    for (const item of items) {
-      const msgId = item.message_id?.trim() ?? '';
-      if (!msgId) {
-        continue;
-      }
-      const itemTimeMs = parseFeishuCreateTimeMs(item.create_time, undefined, params.nowMs);
-      if (msgId === cursor.lastMessageId || itemTimeMs < cursor.lastCreateTimeMs) {
-        reachedWatermark = true;
-        break;
-      }
-
-      const itemThreadId = item.thread_id?.trim() || undefined;
-      if (!newestSeenItem) {
-        newestSeenItem = {
-          messageId: msgId,
-          createTimeMs: itemTimeMs,
-          ...(itemThreadId ? { threadId: itemThreadId } : {}),
-        };
-      }
-
-      // Skip recalled offline unread messages (`deleted: true`).
-      if (item.deleted === true) {
-        continue;
-      }
-      const senderId = extractSenderOpenId(item);
-      if (
-        !senderId ||
-        item.sender?.sender_type === 'app' ||
-        (params.botOpenId && senderId === params.botOpenId)
-      ) {
-        continue;
-      }
-      if (params.router?.hasProcessedMessage?.(params.project.name, msgId)) {
-        continue;
-      }
-
-      // Verify live or persisted bound-group membership.
+    },
+    acceptItem: async (item, { senderId }) => {
       let authorized = false;
       if (params.roleSync) {
         try {
-          authorized = (await params.roleSync.resolveUserRole(params.project.name, senderId)) !== null;
+          authorized =
+            (await params.roleSync.resolveUserRole(params.project.name, senderId)) !==
+            null;
         } catch {
           authorized = isStaticProjectMember(params.project, senderId);
         }
@@ -499,49 +608,33 @@ async function pollBoundThreadOfflineMessages(params: {
         authorized = isStaticProjectMember(params.project, senderId);
       }
       if (!authorized) {
-        continue;
+        return { accepted: false };
       }
-
-      const text = extractItemText(item, params.botOpenId);
-      if (!text) {
-        continue;
-      }
-
       const senderName =
         item.sender?.sender_name?.trim() ||
         params.roleSync?.getKnownMemberName?.(params.project.name, senderId);
+      return {
+        accepted: true,
+        ...(senderName ? { senderName } : {}),
+      };
+    },
+  });
 
-      collectedNewestFirst.push({
-        message: {
-          messageId: msgId,
-          senderId,
-          ...(senderName ? { senderName } : {}),
-          timestamp: new Date(itemTimeMs).toISOString(),
-          text,
-        },
-        createTimeMs: itemTimeMs,
-        ...(itemThreadId ? { threadId: itemThreadId } : {}),
-      });
-    }
-
-    if (!listRes.data?.has_more || !listRes.data.page_token) {
-      break;
-    }
-    pageToken = listRes.data.page_token;
+  if (pageResult.fastForwarded || !cursor) {
+    return { missedMessages: [], resolvedContainerId: containerId };
   }
 
-  const ordered = collectedNewestFirst.reverse();
-  for (const entry of ordered) {
-    params.router?.recordProcessedMessage?.(params.project.name, entry.message.messageId);
-  }
-
-  const latestUser = ordered.at(-1);
+  const latestUser = pageResult.orderedEntries.at(-1);
   const discoveredOmt =
     latestUser?.threadId ??
-    newestSeenItem?.threadId ??
+    pageResult.newestSeenItem?.threadId ??
     (containerId.startsWith('omt_') ? containerId : undefined);
   if (discoveredOmt?.startsWith('omt_')) {
-    params.router?.registerThreadAlias?.(params.project.name, discoveredOmt, params.threadId);
+    params.router?.registerThreadAlias?.(
+      params.project.name,
+      discoveredOmt,
+      params.threadId,
+    );
   }
 
   if (latestUser) {
@@ -551,10 +644,10 @@ async function pollBoundThreadOfflineMessages(params: {
       chatId: params.project.chatId,
       ...(discoveredOmt ? { feishuThreadId: discoveredOmt } : {}),
     });
-  } else if (newestSeenItem) {
+  } else if (pageResult.newestSeenItem) {
     params.store.advanceThreadCursor(params.project.name, params.threadId, {
-      lastMessageId: newestSeenItem.messageId,
-      lastCreateTimeMs: newestSeenItem.createTimeMs,
+      lastMessageId: pageResult.newestSeenItem.messageId,
+      lastCreateTimeMs: pageResult.newestSeenItem.createTimeMs,
       chatId: params.project.chatId,
       ...(discoveredOmt ? { feishuThreadId: discoveredOmt } : {}),
     });
@@ -568,7 +661,7 @@ async function pollBoundThreadOfflineMessages(params: {
   }
 
   return {
-    missedMessages: ordered.map((entry) => entry.message),
+    missedMessages: pageResult.orderedEntries.map((entry) => entry.message),
     resolvedContainerId: discoveredOmt ?? containerId,
   };
 }
@@ -586,13 +679,11 @@ async function pollAdminDmOfflineMessages(params: {
   readonly chatId?: string;
   readonly fallbackAnchorId?: string;
 }> {
-  const cursor = params.store.readDmCursor(params.openId, (msg) => params.logger?.warn(msg));
+  const cursor = params.store.readDmCursor(params.openId, (msg) =>
+    params.logger?.warn(msg),
+  );
   const chatId = cursor?.chatId?.trim();
   const listFn = resolveMessageListFn(params.client);
-  // Bot identity (`tenant_access_token`) requires the P2P `chat_id` (`oc_xxx`) for
-  // `im.v1.message.list` (`container_id_type: "chat"`), whereas DM durable directories
-  // key by `open_id` (`ou_xxx`). Pre-upgrade DM directories without `cursor.json.chatId`
-  // skip historical polling on first boot until the next live DM records `chatId`.
   if (!listFn || !cursor || !chatId) {
     return {
       missedMessages: [],
@@ -601,160 +692,79 @@ async function pollAdminDmOfflineMessages(params: {
     };
   }
 
-  if (params.nowMs - cursor.lastCreateTimeMs > MAX_OFFLINE_CATCHUP_WINDOW_MS) {
-    try {
-      const headRes = await listFn({
-        params: {
-          container_id_type: 'chat',
-          container_id: chatId,
-          sort_type: 'ByCreateTimeDesc',
-          page_size: 1,
-          with_sender_name: true,
-        },
-      });
-      const head = headRes.data?.items?.[0];
+  const pageResult = await paginateOfflineWatermarkMessages({
+    listFn,
+    containerIdType: 'chat',
+    containerId: chatId,
+    cursor,
+    nowMs: params.nowMs,
+    botOpenId: params.botOpenId,
+    dedupScopeKey: 'p2p',
+    router: params.router,
+    onFastForwardHead: (head) => {
       params.store.writeDmCursor(params.openId, {
-        lastMessageId: head?.message_id?.trim() || cursor.lastMessageId,
-        lastCreateTimeMs: head?.create_time
-          ? parseFeishuCreateTimeMs(head.create_time, undefined, params.nowMs)
-          : params.nowMs,
+        lastMessageId: head.messageId || cursor.lastMessageId,
+        lastCreateTimeMs: head.createTimeMs,
         chatId,
       });
-    } catch (error) {
+    },
+    onFastForwardError: (error) => {
       params.logger?.warn('Failed to advance stale Admin DM Feishu cursor', {
         openId: params.openId,
         error: error instanceof Error ? error.message : String(error),
       });
-    }
-    return { missedMessages: [], chatId, fallbackAnchorId: cursor.lastMessageId };
-  }
-
-  const collectedNewestFirst: Array<{
-    readonly message: MissedOfflineFeishuMessage;
-    readonly createTimeMs: number;
-  }> = [];
-  let newestSeenItem: { readonly messageId: string; readonly createTimeMs: number } | undefined;
-  let pageToken: string | undefined;
-  let reachedWatermark = false;
-
-  for (let page = 0; page < MAX_CATCHUP_PAGES && !reachedWatermark; page += 1) {
-    let listRes: FeishuMessageListResponse;
-    try {
-      listRes = await listFn({
-        params: {
-          container_id_type: 'chat',
-          container_id: chatId,
-          sort_type: 'ByCreateTimeDesc',
-          page_size: CATCHUP_PAGE_SIZE,
-          ...(pageToken ? { page_token: pageToken } : {}),
-          with_sender_name: true,
-        },
-      });
-    } catch (error) {
+    },
+    onPollError: (error) => {
       params.logger?.warn('Offline Admin DM message catch-up poll failed', {
         openId: params.openId,
         chatId,
         error: error instanceof Error ? error.message : String(error),
       });
-      break;
-    }
-
-    const items = listRes.data?.items ?? [];
-    if (items.length === 0) {
-      break;
-    }
-
-    for (const item of items) {
-      const msgId = item.message_id?.trim() ?? '';
-      if (!msgId) {
-        continue;
+    },
+    acceptItem: (item, { senderId, text }) => {
+      if (senderId !== params.openId || /^\/claim(?:\s|$)/i.test(text)) {
+        return { accepted: false };
       }
-      const itemTimeMs = parseFeishuCreateTimeMs(item.create_time, undefined, params.nowMs);
-      if (msgId === cursor.lastMessageId || itemTimeMs < cursor.lastCreateTimeMs) {
-        reachedWatermark = true;
-        break;
-      }
-
-      if (!newestSeenItem) {
-        newestSeenItem = { messageId: msgId, createTimeMs: itemTimeMs };
-      }
-
-      if (item.deleted === true) {
-        continue;
-      }
-      const senderId = extractSenderOpenId(item);
-      if (
-        !senderId ||
-        item.sender?.sender_type === 'app' ||
-        (params.botOpenId && senderId === params.botOpenId) ||
-        senderId !== params.openId
-      ) {
-        continue;
-      }
-      if (params.router?.hasProcessedMessage?.('p2p', msgId)) {
-        continue;
-      }
-
-      const text = extractItemText(item, params.botOpenId);
-      if (!text || /^\/claim(?:\s|$)/i.test(text)) {
-        continue;
-      }
-
       const senderName = item.sender?.sender_name?.trim();
-      collectedNewestFirst.push({
-        message: {
-          messageId: msgId,
-          senderId,
-          ...(senderName ? { senderName } : {}),
-          timestamp: new Date(itemTimeMs).toISOString(),
-          text,
-        },
-        createTimeMs: itemTimeMs,
-      });
-    }
+      return {
+        accepted: true,
+        ...(senderName ? { senderName } : {}),
+      };
+    },
+  });
 
-    if (!listRes.data?.has_more || !listRes.data.page_token) {
-      break;
-    }
-    pageToken = listRes.data.page_token;
+  if (pageResult.fastForwarded) {
+    return {
+      missedMessages: [],
+      chatId,
+      fallbackAnchorId: cursor.lastMessageId,
+    };
   }
 
-  const ordered = collectedNewestFirst.reverse();
-  for (const entry of ordered) {
-    params.router?.recordProcessedMessage?.('p2p', entry.message.messageId);
-  }
-
-  const latestUser = ordered.at(-1);
+  const latestUser = pageResult.orderedEntries.at(-1);
   if (latestUser) {
     params.store.advanceDmCursor(params.openId, {
       lastMessageId: latestUser.message.messageId,
       lastCreateTimeMs: latestUser.createTimeMs,
       chatId,
     });
-  } else if (newestSeenItem) {
+  } else if (pageResult.newestSeenItem) {
     params.store.advanceDmCursor(params.openId, {
-      lastMessageId: newestSeenItem.messageId,
-      lastCreateTimeMs: newestSeenItem.createTimeMs,
+      lastMessageId: pageResult.newestSeenItem.messageId,
+      lastCreateTimeMs: pageResult.newestSeenItem.createTimeMs,
       chatId,
     });
   }
 
   return {
-    missedMessages: ordered.map((entry) => entry.message),
+    missedMessages: pageResult.orderedEntries.map((entry) => entry.message),
     chatId,
     fallbackAnchorId: latestUser?.message.messageId ?? cursor.lastMessageId,
   };
 }
 
 /**
- * Unified `SpecovoDaemon` startup crash/reboot recovery & session-scoped offline Feishu catch-up:
- * 1. Seals any pre-crash zombie streaming cards recorded in `SPECOVO_HOME/run/active-streams.json`
- *    (`streaming_mode: false`, dead `[ Stop ]` button removed) and clears `active-streams.json`.
- * 2. Inspects existing durable bound-group threads and existing `Global Admin` DM sessions ONLY
- *    (zero main-group new-thread history scanning), aborts any half-open `pi.live.run` before waking,
- *    polls missed offline Feishu messages (`ByCreateTimeDesc`, `24h` cap, `deleted: true` skip,
- *    router `messageId` deduplication), and wakes `Orchestrator` / Admin DM with a single
- *    `[System Recovery Notice]` streaming turn ONLY when `wasInterruptedMidTurn` or missed messages exist.
+ * Unified `SpecovoDaemon` startup crash/reboot recovery & session-scoped offline Feishu catch-up.
  */
 export async function runStartupCrashAndOfflineRecovery(
   options: RunStartupCrashAndOfflineRecoveryOptions,
@@ -766,8 +776,9 @@ export async function runStartupCrashAndOfflineRecovery(
       ? options.store.readFeishuConfig().botOpenId?.trim()
       : undefined);
 
-  // 1. Seal pre-crash zombie streaming cards from `run/active-streams.json`.
-  const leftoverStreams = options.store.readActiveStreams((msg) => options.logger?.warn(msg));
+  const leftoverStreams = options.store.readActiveStreams((msg) =>
+    options.logger?.warn(msg),
+  );
   const interruptedBoundThreads = new Set<string>();
   const interruptedAdminDms = new Set<string>();
   let sealedZombieCards = 0;
@@ -812,7 +823,6 @@ export async function runStartupCrashAndOfflineRecovery(
   let wokenAdminDms = 0;
   let silentAdminDms = 0;
 
-  // 2. Recover existing bound-group durable thread sessions.
   const projectIds = options.activeProjectIds
     ? [...options.activeProjectIds]
     : options.store.listProjectIds();
@@ -829,7 +839,7 @@ export async function runStartupCrashAndOfflineRecovery(
 
     const activeTasksByThread = new Map<string, WorkflowState>();
     for (const wf of options.store.listWorkflows(projectId)) {
-      if (!TERMINAL_WORKFLOW_STAGES.has(wf.stage)) {
+      if (isActiveChangeStage(wf.stage)) {
         activeTasksByThread.set(wf.threadId, wf);
       }
     }
@@ -840,7 +850,7 @@ export async function runStartupCrashAndOfflineRecovery(
       .sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of dirEntries) {
-      const threadId = decodeBase64UrlKey(entry.name);
+      const threadId = decodeDurableSessionKey(entry.name);
       if (!threadId) {
         continue;
       }
@@ -856,19 +866,23 @@ export async function runStartupCrashAndOfflineRecovery(
       const worktreePath = activeTask
         ? options.runtime.worktreeManager.getWorktreePath(projectId, activeTask.slug)
         : undefined;
-      const inferredRootId = threadId.startsWith('thread_')
-        ? threadId.slice('thread_'.length)
-        : activeTask?.progressCardMessageId;
+      const inferredRootId =
+        extractThreadPrefixedRootMessageId(threadId) ??
+        activeTask?.progressCardMessageId;
       options.router?.seedActiveThread?.(projectId, threadId, inferredRootId);
 
       try {
-        const startupState = await options.runtime.orchestrator.consumeThreadStartupRecoveryState({
-          projectConfig: project,
-          threadId,
-          ...(activeTask ? { changeSlug: activeTask.slug, worktreePath } : {}),
-        });
-        const streamInterrupted = interruptedBoundThreads.has(`${projectId}::${threadId}`);
-        const orchestratorTurnInterrupted = streamInterrupted || startupState.hadUnfinishedRun;
+        const startupState =
+          await options.runtime.orchestrator.consumeThreadStartupRecoveryState({
+            projectConfig: project,
+            threadId,
+            ...(activeTask ? { changeSlug: activeTask.slug, worktreePath } : {}),
+          });
+        const streamInterrupted = interruptedBoundThreads.has(
+          `${projectId}::${threadId}`,
+        );
+        const orchestratorTurnInterrupted =
+          streamInterrupted || startupState.hadUnfinishedRun;
         const wasInterruptedMidTurn =
           orchestratorTurnInterrupted ||
           startupState.interruptedSubagents.length > 0 ||
@@ -957,7 +971,6 @@ export async function runStartupCrashAndOfflineRecovery(
     }
   }
 
-  // 3. Recover existing `Global Admin` DM durable sessions.
   const globalAdmins = new Set<string>(
     options.store.hasFeishuConfig()
       ? options.store
@@ -974,11 +987,14 @@ export async function runStartupCrashAndOfflineRecovery(
       .sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of dmEntries) {
-      const openId = decodeBase64UrlKey(entry.name);
+      const openId = decodeDurableSessionKey(entry.name);
       if (!openId || !globalAdmins.has(openId)) {
         continue;
       }
-      const dmDir = assertPathWithinBoundary(dmDurableRoot, path.join(dmDurableRoot, entry.name));
+      const dmDir = assertPathWithinBoundary(
+        dmDurableRoot,
+        path.join(dmDurableRoot, entry.name),
+      );
       if (!fsSync.existsSync(path.join(dmDir, 'main.jsonl'))) {
         continue;
       }
@@ -1005,17 +1021,22 @@ export async function runStartupCrashAndOfflineRecovery(
         await options.botSessions.recoverAdminDmSession({
           openId,
           ...(polledDm.chatId ? { chatId: polledDm.chatId } : {}),
-          ...(polledDm.fallbackAnchorId ? { anchorMessageId: polledDm.fallbackAnchorId } : {}),
+          ...(polledDm.fallbackAnchorId
+            ? { anchorMessageId: polledDm.fallbackAnchorId }
+            : {}),
           wasInterruptedMidTurn,
           orchestratorTurnInterrupted: wasInterruptedMidTurn,
           missedMessages: polledDm.missedMessages,
         });
         wokenAdminDms += 1;
       } catch (error) {
-        options.logger?.warn('Startup recovery skipped/failed for Global Admin DM session', {
-          openId,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        options.logger?.warn(
+          'Startup recovery skipped/failed for Global Admin DM session',
+          {
+            openId,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        );
       }
     }
   }

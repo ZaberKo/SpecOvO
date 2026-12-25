@@ -1,0 +1,668 @@
+import type { ThreadOrchestratorManager } from '../agents/index.js';
+import {
+  KeyedAsyncMutex,
+  getRefSha,
+  getSymbolicHeadBranch,
+  resolveSpecTreeRoot,
+  type SingleRepoMerger,
+  type SingleWorktreeManager,
+} from '../execution/index.js';
+import {
+  buildMergedDeliveryCard,
+  parseTasksMarkdownChecklist,
+} from '../feishu/cards/index.js';
+import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
+import {
+  resolveActiveReviewDocToken,
+  type FeishuSdkClient,
+} from '../feishu/types.js';
+import {
+  assertSafeIdentifier,
+  isActiveChangeStage,
+  type ProjectConfig,
+  type SpecovoStore,
+  type WorkflowStage,
+  type WorkflowState,
+} from '../storage/index.js';
+import type { ApprovalLifecycleManager } from './approval-lifecycle.js';
+import {
+  detectArchivedChangeFolderName,
+  listChangedLivingSpecPaths,
+  readWorkflowTasksMarkdown,
+} from './change-package.js';
+import { WorkflowError } from './errors.js';
+import type { HerdrLifecycleManager } from './herdr-lifecycle.js';
+import type { ProgressCardLifecycleManager } from './progress-lifecycle.js';
+import type { ThreadStreamingCardRegistry } from './thread-messaging.js';
+import type { WorkflowTurnDispatcher } from './turn-dispatcher.js';
+import type {
+  PairedRevertRequest,
+  PairedRevertResult,
+  WorkflowLogger,
+} from './types.js';
+
+export interface CloseoutLifecycleDeps {
+  readonly store: SpecovoStore;
+  readonly worktreeManager: SingleWorktreeManager;
+  readonly merger: SingleRepoMerger;
+  readonly orchestrator: ThreadOrchestratorManager;
+  readonly streamingCards: ThreadStreamingCardRegistry;
+  readonly approvalLifecycle: ApprovalLifecycleManager;
+  readonly progressLifecycle: ProgressCardLifecycleManager;
+  readonly herdrLifecycle: HerdrLifecycleManager;
+  readonly turnDispatcher: WorkflowTurnDispatcher;
+  readonly getClient: (projectId: string) => FeishuSdkClient;
+  readonly getMirror: (projectId: string) => SpecCloudDocsMirror;
+  readonly resolveDocUrl: (projectId: string, token: string) => string;
+  readonly resolveName: (projectId: string, openId: string) => Promise<string>;
+  readonly resolveThreadReplyAnchor: (projectId: string, task: WorkflowState) => string;
+  readonly isProjectMemberOrMaintainer: (projectId: string, openId: string) => boolean;
+  readonly syncTaskOutbound: (projectId: string, slug: string) => Promise<void>;
+  readonly pruneTerminalAnchors: (projectId: string, slug: string, threadId: string) => void;
+  readonly track: <T>(promise: Promise<T>) => Promise<T>;
+  readonly recordFailure: (
+    projectId: string,
+    slug: string,
+    job: string,
+    error: unknown,
+  ) => void;
+  readonly now: () => Date;
+  readonly logger: WorkflowLogger;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Owns terminal workflow closeout (`finishWorkflow` + main-group `Merged` Delivery Card broadcast),
+ * non-terminal workflow abandonment (`abandonTaskInternal`), blocked-workflow retry (`retryTaskInternal`),
+ * and 2-step `git revert` (`revertMergedTask`), pruning per-workflow maps on terminal transitions.
+ */
+export class CloseoutLifecycleManager {
+  private readonly deps: CloseoutLifecycleDeps;
+  private readonly projectMergeMutex = new KeyedAsyncMutex();
+
+  public constructor(deps: CloseoutLifecycleDeps) {
+    this.deps = deps;
+  }
+
+  private assertAuthorizedProjectMember(
+    project: ProjectConfig,
+    operatorId: string,
+    slug: string,
+  ): void {
+    const trimmed = operatorId.trim();
+    if (!trimmed || !this.deps.isProjectMemberOrMaintainer(project.name, trimmed)) {
+      throw new WorkflowError(
+        'UNAUTHORIZED_OPERATOR',
+        `Operator "${operatorId}" is not a member of project "${project.name}" for workflow "${slug}".`,
+      );
+    }
+  }
+
+  public async finishWorkflow(input: {
+    projectId: string;
+    slug: string;
+    operatorId: string;
+    targetBranch?: string;
+    commitSha?: string;
+  }): Promise<WorkflowState> {
+    assertSafeIdentifier(input.projectId, 'projectId');
+    assertSafeIdentifier(input.slug, 'slug');
+
+    return this.projectMergeMutex.runExclusive(input.projectId, async () => {
+      const project = this.deps.store.readProjectConfig(input.projectId);
+      const task = this.deps.store.readWorkflowState(project.name, input.slug);
+
+      if (!isActiveChangeStage(task.stage)) {
+        throw new WorkflowError(
+          'INVALID_STAGE',
+          `Workflow "${input.slug}" is already "${task.stage}" and cannot be finished again.`,
+        );
+      }
+
+      const worktreePath = this.deps.worktreeManager.getWorktreePath(
+        project.name,
+        input.slug,
+      );
+      const tasksMdInfo = await readWorkflowTasksMarkdown(
+        project.repoPath,
+        worktreePath,
+        input.slug,
+      );
+      const hadTasksMd = tasksMdInfo.found;
+      const checklist = tasksMdInfo.content
+        ? parseTasksMarkdownChecklist(tasksMdInfo.content)
+        : [];
+      const isZeroCode = checklist.length === 0 && !hadTasksMd;
+
+      const resolvedTargetBranch =
+        input.targetBranch?.trim() ||
+        task.codeTargetBranch?.trim() ||
+        (await getSymbolicHeadBranch(project.repoPath)) ||
+        undefined;
+
+      const resolvedCommitSha =
+        input.commitSha?.trim() ||
+        (resolvedTargetBranch
+          ? await getRefSha(project.repoPath, `refs/heads/${resolvedTargetBranch}`)
+          : null) ||
+        (await getRefSha(project.repoPath, 'HEAD')) ||
+        undefined;
+
+      let specDocUrl: string | undefined;
+      try {
+        const { specRootPath: specRoot } = await resolveSpecTreeRoot(project.repoPath);
+        const archivedFolderName = await detectArchivedChangeFolderName(
+          project.repoPath,
+          input.slug,
+        );
+        let modified: string[] = [];
+        if (resolvedCommitSha) {
+          const fromRef = task.codeBaseSha?.trim() || `${resolvedCommitSha}~1`;
+          try {
+            modified = await listChangedLivingSpecPaths(
+              project.repoPath,
+              fromRef,
+              resolvedCommitSha,
+            );
+          } catch {
+            modified = [];
+          }
+        }
+        const mirror = this.deps.getMirror(project.name);
+        const archived = await mirror.syncGate2MergeAndArchive({
+          specRootDir: specRoot,
+          changeSlug: input.slug,
+          archivedFolderName,
+          modifiedLivingSpecPaths: modified,
+        });
+        specDocUrl = archived.archivedFolderToken
+          ? mirror.getFolderUrl(archived.archivedFolderToken)
+          : undefined;
+      } catch (error) {
+        this.deps.recordFailure(project.name, input.slug, 'cloud-docs-archive', error);
+      }
+
+      this.deps.progressLifecycle.stopTasksPolling(project.name, input.slug);
+      await this.deps.orchestrator.stopWorkflowSubagents(project.name, task.threadId);
+      await this.deps.herdrLifecycle.stopTaskHerdrController(
+        project.name,
+        input.slug,
+        task.threadId,
+      );
+
+      await this.deps.worktreeManager.teardownWorktree({
+        project,
+        slug: input.slug,
+        deleteBranch: true,
+        preserveBranch: !resolvedTargetBranch,
+      });
+
+      await this.deps.orchestrator.detachWorkflowFromThread(
+        project.name,
+        task.threadId,
+        input.slug,
+      );
+      await this.deps.approvalLifecycle.lockOpenApprovalCards(
+        project.name,
+        input.slug,
+        'Closed — workflow merged',
+        { previousTask: task },
+      );
+      this.deps.approvalLifecycle.dropApprovalSessions(project.name, input.slug, {
+        pruneRoundHistory: true,
+      });
+
+      const nowIso = this.deps.now().toISOString();
+      const mergedTask = this.deps.store.updateWorkflowState(
+        project.name,
+        input.slug,
+        (current) => ({
+          ...current,
+          stage: 'merged',
+          ...(resolvedTargetBranch ? { codeTargetBranch: resolvedTargetBranch } : {}),
+          ...(resolvedCommitSha ? { codeCommitSha: resolvedCommitSha } : {}),
+          mergedAt: nowIso,
+          updatedAt: nowIso,
+        }),
+      );
+
+      try {
+        await this.deps.progressLifecycle.updateProgressCard(project.name, input.slug, {
+          stage: 'merged',
+          ...(resolvedTargetBranch ? { targetBranch: resolvedTargetBranch } : {}),
+          ...(resolvedCommitSha ? { codeCommitSha: resolvedCommitSha } : {}),
+          currentAction: undefined,
+          reworkRound: undefined,
+          pendingAbandonConfirm: false,
+          ...(checklist.length > 0 ? { checklist } : {}),
+          ...(isZeroCode ? { isZeroCode: true } : {}),
+          ...(specDocUrl ? { specDocUrl } : {}),
+        });
+      } catch (err) {
+        this.deps.logger.warn('Progress card update failed during finishWorkflow', {
+          projectId: project.name,
+          slug: input.slug,
+          error: errorMessage(err),
+        });
+      }
+
+      await this.deps.progressLifecycle.unpinAndPruneTerminalCard(
+        project.name,
+        input.slug,
+        mergedTask.progressMessageId?.trim() || mergedTask.progressCardMessageId?.trim(),
+      );
+      this.deps.pruneTerminalAnchors(project.name, input.slug, mergedTask.threadId);
+
+      await this.deps.syncTaskOutbound(project.name, input.slug);
+      await this.postMergedDeliveryBroadcast({
+        project,
+        task: mergedTask,
+        ...(resolvedTargetBranch ? { targetBranch: resolvedTargetBranch } : {}),
+        ...(resolvedCommitSha ? { codeCommitSha: resolvedCommitSha } : {}),
+        ...(specDocUrl ? { specDocUrl } : {}),
+      });
+
+      return mergedTask;
+    });
+  }
+
+  public async postMergedDeliveryBroadcast(params: {
+    readonly project: ProjectConfig;
+    readonly task: WorkflowState;
+    readonly targetBranch?: string;
+    readonly codeCommitSha?: string;
+    readonly specDocUrl?: string;
+  }): Promise<void> {
+    const { project, task } = params;
+    const chatId = project.chatId?.trim();
+    if (!chatId) {
+      return;
+    }
+    try {
+      const client = this.deps.getClient(project.name);
+      const createCard = client?.cardkit?.v1?.card?.create;
+      const createMessage = client?.im?.message?.create;
+      if (typeof createCard !== 'function' || typeof createMessage !== 'function') {
+        this.deps.logger.warn(
+          'Skipping main-group Merged Delivery Card broadcast: Feishu client lacks cardkit/im.message.create',
+          { projectId: project.name, slug: task.slug },
+        );
+        return;
+      }
+
+      const requesterLabel =
+        task.requesterName?.trim() ||
+        (await this.deps.resolveName(project.name, task.requesterId));
+      const reviewToken = resolveActiveReviewDocToken(task);
+      const reviewDocUrl = reviewToken
+        ? this.deps.resolveDocUrl(project.name, reviewToken)
+        : undefined;
+
+      const card = buildMergedDeliveryCard({
+        slug: task.slug,
+        ...(task.title ? { title: task.title } : {}),
+        ...(params.targetBranch ? { targetBranch: params.targetBranch } : {}),
+        ...(params.codeCommitSha ? { codeCommitSha: params.codeCommitSha } : {}),
+        ...(requesterLabel ? { requesterLabel } : {}),
+        ...(params.specDocUrl ? { specDocUrl: params.specDocUrl } : {}),
+        ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      });
+
+      const createRes = await createCard({
+        data: {
+          type: 'card_json',
+          data: JSON.stringify(card),
+        },
+      });
+      if (createRes?.code !== undefined && createRes.code !== 0) {
+        this.deps.logger.warn('Failed to create main-group Merged Delivery Card', {
+          projectId: project.name,
+          slug: task.slug,
+          code: createRes.code,
+          msg: createRes.msg,
+        });
+        return;
+      }
+      const cardId = createRes?.data?.card_id?.trim();
+      if (!cardId) {
+        this.deps.logger.warn(
+          'Main-group Merged Delivery Card creation returned no card_id',
+          {
+            projectId: project.name,
+            slug: task.slug,
+          },
+        );
+        return;
+      }
+
+      const sendRes = await createMessage({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'interactive',
+          content: JSON.stringify({
+            type: 'card',
+            data: { card_id: cardId },
+          }),
+        },
+      });
+      if (sendRes?.code !== undefined && sendRes.code !== 0) {
+        this.deps.logger.warn('Failed to send main-group Merged Delivery Card', {
+          projectId: project.name,
+          slug: task.slug,
+          code: sendRes.code,
+          msg: sendRes.msg,
+        });
+      }
+    } catch (error) {
+      this.deps.logger.warn('Main-group Merged Delivery Card broadcast failed', {
+        projectId: project.name,
+        slug: task.slug,
+        error: errorMessage(error),
+      });
+    }
+  }
+
+  public async abandonTaskInternal(
+    projectId: string,
+    slug: string,
+    operatorId: string,
+    options?: {
+      skipProgressCardUpdate?: boolean;
+      deferOutboundSync?: boolean;
+      callerThreadId?: string;
+      allowGlobalAdmin?: boolean;
+    },
+  ): Promise<void> {
+    const project = this.deps.store.readProjectConfig(projectId);
+    const task = this.deps.store.readWorkflowState(projectId, slug);
+    if (options?.allowGlobalAdmin) {
+      if (!operatorId.trim()) {
+        throw new WorkflowError(
+          'UNAUTHORIZED_OPERATOR',
+          `Operator "${operatorId}" is not authorized to abandon "${task.slug}".`,
+        );
+      }
+    } else {
+      this.assertAuthorizedProjectMember(project, operatorId, task.slug);
+    }
+    if (!isActiveChangeStage(task.stage)) {
+      throw new WorkflowError(
+        'INVALID_STAGE',
+        `Workflow "${slug}" cannot be abandoned from "${task.stage}".`,
+      );
+    }
+    this.deps.progressLifecycle.stopTasksPolling(projectId, slug);
+    const activeBg = this.deps.orchestrator.getActiveBackgroundSubagent(
+      projectId,
+      task.threadId,
+    );
+    if (activeBg?.isRunning()) {
+      await activeBg.cancel();
+    }
+    await this.deps.orchestrator.stopWorkflowSubagents(projectId, task.threadId);
+    await this.deps.herdrLifecycle.stopTaskHerdrController(
+      projectId,
+      slug,
+      task.threadId,
+    );
+    if (!options?.callerThreadId || options.callerThreadId !== task.threadId) {
+      this.deps.orchestrator.setThreadTurnEventObserver(
+        projectId,
+        task.threadId,
+        undefined,
+      );
+      await this.deps.streamingCards.interruptThread(projectId, task.threadId);
+    }
+    await this.deps.worktreeManager.teardownWorktree({
+      project,
+      slug,
+      deleteBranch: true,
+    });
+    await this.deps.orchestrator.detachWorkflowFromThread(
+      projectId,
+      task.threadId,
+      slug,
+    );
+    await this.deps.approvalLifecycle.lockOpenApprovalCards(
+      projectId,
+      slug,
+      'Closed — workflow abandoned',
+      { previousTask: task },
+    );
+    this.deps.approvalLifecycle.dropApprovalSessions(projectId, slug, {
+      pruneRoundHistory: true,
+    });
+    this.deps.store.updateWorkflowState(projectId, slug, (current) => ({
+      ...current,
+      stage: 'abandoned',
+      updatedAt: this.deps.now().toISOString(),
+    }));
+    this.deps.progressLifecycle.stopHeartbeat(projectId, slug);
+
+    const runOutboundEffects = async (): Promise<void> => {
+      if (!options?.skipProgressCardUpdate) {
+        try {
+          await this.deps.progressLifecycle.updateProgressCard(projectId, slug, {
+            stage: 'abandoned',
+            pendingAbandonConfirm: false,
+            currentAction: 'Worktree deleted',
+            reworkRound: undefined,
+          });
+        } catch (err) {
+          this.deps.logger.warn('Progress card update failed during abandonTaskInternal', {
+            projectId,
+            slug,
+            error: errorMessage(err),
+          });
+        }
+      }
+      await this.deps.progressLifecycle.unpinAndPruneTerminalCard(
+        projectId,
+        slug,
+        task.progressMessageId?.trim() || task.progressCardMessageId?.trim(),
+      );
+      this.deps.pruneTerminalAnchors(projectId, slug, task.threadId);
+      await this.deps.syncTaskOutbound(projectId, slug);
+    };
+
+    if (options?.deferOutboundSync) {
+      this.deps.track(
+        runOutboundEffects().catch((err) => {
+          this.deps.logger.warn('Deferred abandon outbound sync failed', {
+            projectId,
+            slug,
+            error: errorMessage(err),
+          });
+        }),
+      );
+    } else {
+      await runOutboundEffects();
+    }
+  }
+
+  public async retryTaskInternal(
+    projectId: string,
+    slug: string,
+    operatorId: string,
+    guidanceText?: string,
+  ): Promise<void> {
+    const project = this.deps.store.readProjectConfig(projectId);
+    const task = this.deps.store.readWorkflowState(projectId, slug);
+    const cleanGuidance = guidanceText?.trim();
+    this.assertAuthorizedProjectMember(project, operatorId, task.slug);
+    if (task.stage !== 'blocked') {
+      throw new WorkflowError(
+        'INVALID_STAGE',
+        `Workflow "${slug}" is not blocked (stage "${task.stage}").`,
+      );
+    }
+    const worktreePath = this.deps.worktreeManager.getWorktreePath(project.name, slug);
+    const artifactsDirPath = this.deps.worktreeManager.getArtifactsPath(
+      project.name,
+      slug,
+    );
+    const isPostAcceptanceMergeRetry = task.approvalState.gate2?.status === 'approved';
+    const nextStage: WorkflowStage = isPostAcceptanceMergeRetry
+      ? 'merging'
+      : task.approvalState.gate1?.status === 'approved'
+        ? 'coding'
+        : 'intake';
+    this.deps.store.updateWorkflowState(projectId, slug, (current) => ({
+      ...current,
+      stage: nextStage,
+      updatedAt: this.deps.now().toISOString(),
+    }));
+    await this.deps.progressLifecycle.updateProgressCard(projectId, slug, {
+      stage: nextStage,
+      errorSummary: undefined,
+      currentAction: isPostAcceptanceMergeRetry
+        ? 'Retrying spec-sync & merge via Orchestrator...'
+        : cleanGuidance
+          ? 'Retrying with supplemental thread guidance...'
+          : 'Retrying workflow execution...',
+    });
+    await this.deps.syncTaskOutbound(projectId, slug);
+
+    const updatedTask = this.deps.store.readWorkflowState(projectId, slug);
+    const anchor = this.deps.resolveThreadReplyAnchor(project.name, updatedTask);
+    const herdrController =
+      nextStage === 'coding'
+        ? await this.deps.herdrLifecycle.ensureTaskHerdrController(project, updatedTask)
+        : undefined;
+
+    const retryPrompt = [
+      `[System Retry Triggered for workflow \`${slug}\`]`,
+      ...(cleanGuidance ? [`Guidance: ${cleanGuidance}`] : []),
+      nextStage === 'merging'
+        ? 'Complete spec-sync, merge onto the target branch cleanly, and call `specovo-bot finish` once verified.'
+        : nextStage === 'coding'
+          ? 'Resume implementation/verification in the existing worktree and submit the acceptance approval card when ready.'
+          : 'Resume planning in the existing worktree and submit the plan approval card when ready.',
+    ].join('\n');
+
+    await this.deps.turnDispatcher.dispatchBoundThreadTurn({
+      project,
+      threadId: updatedTask.threadId,
+      replyToMessageId: anchor,
+      rootMessageId: anchor,
+      senderId: operatorId,
+      messageText: retryPrompt,
+      origin: 'system',
+      initialStatus: 'Retrying workflow...',
+      task: updatedTask,
+      worktreePath,
+      artifactsDirPath,
+      ...(herdrController ? { herdrController } : {}),
+      includeRoleOverrides: true,
+      allowBatchQuestions: true,
+    });
+  }
+
+  public async revertMergedTask(
+    request: PairedRevertRequest,
+    options?: { deferOutboundSync?: boolean },
+  ): Promise<PairedRevertResult> {
+    const project = this.deps.store.readProjectConfig(request.projectId);
+    if (!this.deps.isProjectMemberOrMaintainer(project.name, request.operatorId)) {
+      return {
+        ok: false,
+        reason: `Permission denied: Operator "${request.operatorId}" is not a member of "${project.name}".`,
+      };
+    }
+    const task = this.deps.store.getWorkflowState(request.projectId, request.taskSlug);
+    if (!task) {
+      return { ok: false, reason: `Workflow "${request.taskSlug}" was not found.` };
+    }
+    if (task.stage !== 'merged') {
+      return {
+        ok: false,
+        reason: `Workflow "${request.taskSlug}" is in stage "${task.stage}" and cannot be reverted.`,
+      };
+    }
+    const commitSha =
+      task.codeCommitSha ?? request.codeCommitSha ?? request.specCommitSha;
+    if (!commitSha) {
+      return {
+        ok: false,
+        reason: `Workflow "${request.taskSlug}" has no recorded commit SHA to revert.`,
+      };
+    }
+    try {
+      const result = await this.deps.merger.revertMergedTask({
+        project,
+        task: {
+          slug: request.taskSlug,
+          project: request.projectId,
+          ...(task.branch ? { branch: task.branch } : {}),
+          ...(task.codeTargetBranch ? { codeTargetBranch: task.codeTargetBranch } : {}),
+          ...(task.codeBranch ? { codeBranch: task.codeBranch } : {}),
+          codeCommitSha: commitSha,
+        },
+        maintainerId: request.operatorId,
+      });
+      if (result.status !== 'reverted') {
+        return {
+          ok: false,
+          reason: `Revert aborted safely (${result.conflictRepo ?? 'repo'} conflict): ${result.conflictDetails ?? 'subsequent commits conflict'}`,
+        };
+      }
+      this.deps.store.updateWorkflowState(
+        request.projectId,
+        request.taskSlug,
+        (current) => ({
+          ...current,
+          stage: 'reverted',
+          ...(result.codeRevertCommitSha
+            ? { revertCodeCommitSha: result.codeRevertCommitSha }
+            : {}),
+          updatedAt: this.deps.now().toISOString(),
+        }),
+      );
+      const runOutboundEffects = async (): Promise<void> => {
+        await this.deps.progressLifecycle.updateProgressCard(
+          request.projectId,
+          request.taskSlug,
+          {
+            stage: 'reverted',
+            currentAction: undefined,
+          },
+        );
+        this.deps.progressLifecycle.pruneCard(request.projectId, request.taskSlug);
+        this.deps.pruneTerminalAnchors(
+          request.projectId,
+          request.taskSlug,
+          task.threadId,
+        );
+        await this.deps.syncTaskOutbound(request.projectId, request.taskSlug);
+      };
+      if (options?.deferOutboundSync) {
+        this.deps.track(
+          runOutboundEffects().catch((err) => {
+            this.deps.logger.warn('Deferred revert outbound sync failed', {
+              projectId: request.projectId,
+              slug: request.taskSlug,
+              error: errorMessage(err),
+            });
+          }),
+        );
+      } else {
+        await runOutboundEffects();
+      }
+      return {
+        ok: true,
+        ...(result.codeRevertCommitSha
+          ? {
+              revertCodeCommitSha: result.codeRevertCommitSha,
+              revertSpecCommitSha: result.codeRevertCommitSha,
+            }
+          : {}),
+      };
+    } catch (error) {
+      return { ok: false, reason: errorMessage(error) };
+    }
+  }
+}
