@@ -62,6 +62,7 @@ export interface DirectMessageEvent {
   projectId: string;
   chatId: string;
   messageId: string;
+  createTimeMs?: number;
   senderId: string;
   text: string;
   timestamp: string;
@@ -351,32 +352,50 @@ function extractPostPlainText(parsed: Record<string, unknown>): string {
   return parts.join("\n").trim();
 }
 
-function parseIncomingMessage(
-  event: FeishuIncomingMessageEvent,
+export interface ParsedFeishuMessageContent {
+  rawText: string;
+  cleanText: string;
+  isBotMention: boolean;
+}
+
+export function parseFeishuMessageContent(
+  input: {
+    readonly messageType?: string;
+    readonly content?: string;
+    readonly mentions?: ReadonlyArray<{
+      readonly key?: string;
+      readonly id?: string | { readonly open_id?: string };
+      readonly name?: string;
+    }>;
+  },
   botOpenId?: string,
-): ParsedMessageContent {
+): ParsedFeishuMessageContent {
   let rawText = "";
+  const rawContent = input.content ?? "";
   try {
-    const parsed = JSON.parse(event.message.content) as Record<string, unknown>;
+    const parsed = JSON.parse(rawContent) as Record<string, unknown>;
     if (typeof parsed.text === "string") {
       rawText = parsed.text;
-    } else if (event.message.message_type === "post") {
+    } else if (input.messageType === "post") {
       rawText = extractPostPlainText(parsed);
     }
   } catch {
-    rawText = event.message.content ?? "";
+    rawText = rawContent;
   }
 
   // Strip ASCII NUL bytes while preserving normal whitespace/newlines.
   rawText = rawText.replace(/\0/g, "").trim();
 
-  const mentions = event.message.mentions ?? [];
+  const mentions = input.mentions ?? [];
   const normalizedBotId = botOpenId?.trim();
   const matchedMentionKeys = new Set<string>();
   let isBotMention = false;
 
   for (const mention of mentions) {
-    const mentionOpenId = mention.id?.open_id?.trim();
+    const mentionOpenId =
+      typeof mention.id === "string"
+        ? mention.id.trim()
+        : mention.id?.open_id?.trim();
     const matchesConfiguredBot =
       normalizedBotId !== undefined && normalizedBotId.length > 0
         ? mentionOpenId === normalizedBotId
@@ -415,15 +434,42 @@ function parseIncomingMessage(
   };
 }
 
-function toIsoTimestamp(createTime?: string): string {
+function parseIncomingMessage(
+  event: FeishuIncomingMessageEvent,
+  botOpenId?: string,
+): ParsedFeishuMessageContent {
+  return parseFeishuMessageContent(
+    {
+      messageType: event.message.message_type,
+      content: event.message.content,
+      mentions: event.message.mentions,
+    },
+    botOpenId,
+  );
+}
+
+export function parseFeishuCreateTimeMs(
+  createTime?: string,
+  fallbackIso?: string,
+  fallbackNowMs: number = Date.now(),
+): number {
   if (createTime) {
     const numeric = Number(createTime);
     if (Number.isFinite(numeric) && numeric > 0) {
-      const ms = numeric < 10_000_000_000 ? numeric * 1000 : numeric;
-      return new Date(ms).toISOString();
+      return Math.floor(numeric < 10_000_000_000 ? numeric * 1000 : numeric);
     }
   }
-  return new Date().toISOString();
+  if (fallbackIso) {
+    const parsed = Date.parse(fallbackIso);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return Math.max(0, Math.floor(fallbackNowMs));
+}
+
+function toIsoTimestamp(createTime?: string): string {
+  return new Date(parseFeishuCreateTimeMs(createTime)).toISOString();
 }
 
 function isGlobalAdmin(feishuConfig: FeishuBotConfig, senderId: string): boolean {
@@ -760,7 +806,8 @@ export class FeishuThreadRouter {
     }
 
     const chatId = event.message.chat_id?.trim() ?? "";
-    const timestamp = toIsoTimestamp(event.message.create_time);
+    const createTimeMs = parseFeishuCreateTimeMs(event.message.create_time);
+    const timestamp = new Date(createTimeMs).toISOString();
 
     if (event.message.chat_type === "p2p") {
       if (this.checkAndRecordDedup("p2p", event.event_id, messageId)) {
@@ -772,6 +819,7 @@ export class FeishuThreadRouter {
           projectId: "",
           chatId,
           messageId,
+          createTimeMs,
           senderId,
           text: parsed.cleanText || parsed.rawText,
           timestamp,
@@ -919,7 +967,8 @@ export class FeishuThreadRouter {
     }
 
     const parsed = parseIncomingMessage(event, botOpenId);
-    const timestamp = toIsoTimestamp(event.message.create_time);
+    const createTimeMs = parseFeishuCreateTimeMs(event.message.create_time);
+    const timestamp = new Date(createTimeMs).toISOString();
     const chatId = event.message.chat_id?.trim() ?? "";
 
     // Route P2P direct messages separately from project group chat.
@@ -929,6 +978,7 @@ export class FeishuThreadRouter {
           projectId,
           chatId,
           messageId,
+          createTimeMs,
           senderId,
           text: parsed.cleanText || parsed.rawText,
           timestamp,
@@ -1004,8 +1054,10 @@ export class FeishuThreadRouter {
       projectId,
       chatId,
       threadId: canonicalThreadId,
+      ...(rawThreadId ? { feishuThreadId: rawThreadId } : {}),
       rootMessageId,
       messageId,
+      createTimeMs,
       senderId,
       ...(senderName ? { senderName } : {}),
       senderRole,
@@ -1274,12 +1326,17 @@ export class FeishuThreadRouter {
 
     const senderName = this.roleSync.getKnownMemberName(projectId, input.senderId);
     const text = input.originalText?.trim() || input.target;
+    const resolvedTimestamp = input.timestamp ?? new Date().toISOString();
     const turn: RoutedOrchestratorTurn = {
       projectId,
       chatId: input.chatId,
       threadId: canonicalThreadId,
+      ...(input.threadId?.trim().startsWith("omt_")
+        ? { feishuThreadId: input.threadId.trim() }
+        : {}),
       rootMessageId,
       messageId: input.messageId,
+      createTimeMs: parseFeishuCreateTimeMs(undefined, resolvedTimestamp),
       senderId: input.senderId,
       ...(senderName ? { senderName } : {}),
       senderRole: "Maintainer",
@@ -1288,7 +1345,7 @@ export class FeishuThreadRouter {
       isNewThread: false,
       text,
       rawText: input.rawText ?? text,
-      timestamp: input.timestamp ?? new Date().toISOString(),
+      timestamp: resolvedTimestamp,
     };
 
     if (!input.deferOnboardingTurn) {
@@ -1472,6 +1529,33 @@ export class FeishuThreadRouter {
       this.projectThreadRoots.set(projectId, map);
     }
     return map;
+  }
+
+  /**
+   * Checks whether `messageId` was already processed for `scopeKey` (`projectId` or `"p2p"`).
+   */
+  hasProcessedMessage(scopeKey: string, messageId: string): boolean {
+    const cleanMsg = messageId.trim();
+    if (!cleanMsg) {
+      return false;
+    }
+    return (
+      this.seenMessageIds.has(`${scopeKey}:${cleanMsg}`) ||
+      this.seenMessageIds.has(`${scopeKey}:msg:${cleanMsg}`)
+    );
+  }
+
+  /**
+   * Marks `messageId` as processed for `scopeKey` (`projectId` or `"p2p"`) so any delayed
+   * duplicate `WSClient` event is ignored after startup offline catch-up.
+   */
+  recordProcessedMessage(scopeKey: string, messageId: string): void {
+    const cleanMsg = messageId.trim();
+    if (!cleanMsg) {
+      return;
+    }
+    this.recordDedup(`${scopeKey}:${cleanMsg}`);
+    this.recordDedup(`${scopeKey}:msg:${cleanMsg}`);
   }
 
   private checkAndRecordDedup(

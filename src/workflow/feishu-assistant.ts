@@ -8,6 +8,7 @@ import { contentText, type Models } from '@earendil-works/pi-ai';
 import {
   AssistantEntry,
   Harness,
+  LiveDoc,
   ToolTask,
   createRegistry,
   defineExtension,
@@ -28,7 +29,9 @@ import {
 } from '../agents/orchestrator.js';
 import {
   buildGlobalAdminDmSystemPrompt,
+  buildRecoveryWakePrompt,
   buildUnboundGroupMaintainerSystemPrompt,
+  type MissedOfflineFeishuMessage,
 } from '../agents/prompts.js';
 import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
@@ -369,6 +372,8 @@ export class FeishuBotSessionManager {
   private readonly logger?: WorkflowLogger;
 
   private readonly sessions = new Map<string, ActiveDurableSession>();
+  private readonly evictedSessionKeys = new Set<string>();
+  private readonly pendingStartupUnfinishedKeys = new Set<string>();
   private readonly sessionQueues = new Map<string, Promise<unknown>>();
   private readonly activeStreamingEntries = new Map<string, ActiveBotStreamingEntry>();
   private readonly unboundSessionsByChat = new Map<
@@ -525,6 +530,7 @@ export class FeishuBotSessionManager {
       return existing;
     }
 
+    const existedOnDisk = await isRegularFile(path.join(params.storageDir, 'main.jsonl'));
     await fs.mkdir(params.storageDir, { recursive: true, mode: 0o700 });
     const workflowSkillsDir = await this.ensureWorkflowSkillsDir();
 
@@ -813,6 +819,23 @@ export class FeishuBotSessionManager {
         instructions: params.instructions,
       },
     });
+    if (existedOnDisk && !this.evictedSessionKeys.has(params.key)) {
+      const preResumeLive = await harness.snapshot(
+        LiveDoc,
+        conversation.id,
+        BACKGROUND_CONTEXT,
+      );
+      const preResumeInspect = await harness.inspect(BACKGROUND_CONTEXT);
+      const hadUnfinishedPiRun =
+        preResumeLive?.run !== undefined ||
+        preResumeInspect.tasks.length > 0 ||
+        preResumeInspect.submissions.length > 0;
+      if (hadUnfinishedPiRun) {
+        this.pendingStartupUnfinishedKeys.add(params.key);
+        await conversation.abort(BACKGROUND_CONTEXT, { background: true });
+      }
+    }
+    this.evictedSessionKeys.delete(params.key);
     harness.resume();
     await conversation.configure(
       {
@@ -1231,6 +1254,15 @@ export class FeishuBotSessionManager {
             stopActionPayload,
           },
     );
+    if (params.target.kind === 'dm' && started.messageId) {
+      const existingDmCursor = this.store.readDmCursor(params.target.openId);
+      if (!existingDmCursor) {
+        this.store.advanceDmCursor(params.target.openId, {
+          lastMessageId: started.messageId,
+          lastCreateTimeMs: Date.now(),
+        });
+      }
+    }
     if (params.target.kind === 'unbound_thread') {
       if (started.threadId) {
         this.registerUnboundThreadAlias?.(
@@ -1323,6 +1355,15 @@ export class FeishuBotSessionManager {
     }
 
     const key = `dm:${dm.senderId}`;
+    const dmCreateTimeMs =
+      dm.createTimeMs ??
+      (Number.isFinite(Date.parse(dm.timestamp)) ? Date.parse(dm.timestamp) : Date.now());
+    this.store.advanceDmCursor(dm.senderId, {
+      lastMessageId: dm.messageId,
+      lastCreateTimeMs: dmCreateTimeMs,
+      ...(dm.chatId.trim() ? { chatId: dm.chatId.trim() } : {}),
+    });
+
     return this.enqueue(key, async () => {
       const botMention = formatBotMention(this.getBotName?.());
       const storageDir = this.store.paths.dmDurableDir(encodeSessionKey(dm.senderId));
@@ -1427,6 +1468,22 @@ export class FeishuBotSessionManager {
           const boundNow = this.store.findProjectByChatId(turn.chatId);
           if (boundNow) {
             await this.cleanupUnboundChatSessions(turn.chatId, boundNow.name);
+            try {
+              const turnTimeMs = Number.isFinite(Date.parse(turn.timestamp))
+                ? Date.parse(turn.timestamp)
+                : Date.now();
+              const inferredFeishuThreadId = turn.threadId.startsWith('thread_')
+                ? turn.threadId.slice('thread_'.length)
+                : turn.threadId;
+              this.store.advanceThreadCursor(boundNow.name, turn.threadId, {
+                lastMessageId: turn.messageId,
+                lastCreateTimeMs: turnTimeMs,
+                chatId: turn.chatId,
+                ...(inferredFeishuThreadId ? { feishuThreadId: inferredFeishuThreadId } : {}),
+              });
+            } catch {
+              // Non-fatal cursor initialization after unbound -> bound promotion.
+            }
             return {
               text:
                 replyText.trim() ||
@@ -1555,10 +1612,114 @@ export class FeishuBotSessionManager {
     }
   }
 
+  /**
+   * Inspects an existing `Global Admin` DM durable session on daemon startup, aborting
+   * any pre-crash unfinished `pi.live.run` so no cardless background replay occurs.
+   */
+  public async inspectAndAbortDmStartupState(
+    openId: string,
+  ): Promise<{ readonly hadUnfinishedRun: boolean }> {
+    const cleanOpenId = openId.trim();
+    if (!cleanOpenId || !this.isGlobalAdmin(cleanOpenId)) {
+      return { hadUnfinishedRun: false };
+    }
+    const storageDir = this.store.paths.dmDurableDir(encodeSessionKey(cleanOpenId));
+    if (!(await isRegularFile(path.join(storageDir, 'main.jsonl')))) {
+      return { hadUnfinishedRun: false };
+    }
+    const key = `dm:${cleanOpenId}`;
+    const botMention = formatBotMention(this.getBotName?.());
+    const instructions = buildGlobalAdminDmSystemPrompt(botMention);
+    const turnEnv = this.botControl.buildOrchestratorTurnEnv({
+      scope: 'dm',
+      senderId: cleanOpenId,
+      chatId: cleanOpenId,
+      threadId: cleanOpenId,
+      rootMessageId: cleanOpenId,
+      messageId: cleanOpenId,
+    });
+    const session = await this.getOrOpenSession({
+      key,
+      storageDir,
+      instructions,
+      initialTurnEnv: turnEnv,
+    });
+    const hadUnfinishedRun = this.pendingStartupUnfinishedKeys.delete(key);
+    this.armIdleTimer(session);
+    return { hadUnfinishedRun };
+  }
+
+  /**
+   * Wakes an existing `Global Admin` DM session once on startup with `[System Recovery Notice]`
+   * when an in-flight DM turn crashed or offline DM messages arrived during downtime.
+   */
+  public async recoverAdminDmSession(input: {
+    readonly openId: string;
+    readonly chatId?: string;
+    readonly anchorMessageId?: string;
+    readonly wasInterruptedMidTurn: boolean;
+    readonly orchestratorTurnInterrupted: boolean;
+    readonly missedMessages: readonly MissedOfflineFeishuMessage[];
+  }): Promise<string> {
+    if (!this.isGlobalAdmin(input.openId)) {
+      return '';
+    }
+    const key = `dm:${input.openId}`;
+    return this.enqueue(key, async () => {
+      const botMention = formatBotMention(this.getBotName?.());
+      const storageDir = this.store.paths.dmDurableDir(encodeSessionKey(input.openId));
+      const effectiveChatId = input.chatId?.trim() || input.openId;
+      const effectiveAnchor =
+        input.missedMessages.at(-1)?.messageId ||
+        input.anchorMessageId?.trim() ||
+        effectiveChatId;
+      const turnEnv = this.botControl.buildOrchestratorTurnEnv({
+        scope: 'dm',
+        senderId: input.openId,
+        chatId: effectiveChatId,
+        threadId: effectiveChatId,
+        rootMessageId: effectiveAnchor,
+        messageId: effectiveAnchor,
+      });
+      const instructions = buildGlobalAdminDmSystemPrompt(botMention);
+      const wakePrompt = buildRecoveryWakePrompt({
+        scope: 'dm',
+        wasInterruptedMidTurn: input.wasInterruptedMidTurn,
+        orchestratorTurnInterrupted: input.orchestratorTurnInterrupted,
+        missedMessages: input.missedMessages,
+      });
+
+      return this.deliverStreamingTurn({
+        sessionKey: key,
+        senderId: input.openId,
+        target: { kind: 'dm', openId: input.openId },
+        runTurn: async (onToolStep, onTextSnapshot, onTurnEvent) => {
+          const session = await this.getOrOpenSession({
+            key,
+            storageDir,
+            instructions,
+            initialTurnEnv: turnEnv,
+          });
+          this.pendingStartupUnfinishedKeys.delete(key);
+          return this.runTurnOnSession(
+            session,
+            wakePrompt,
+            turnEnv,
+            instructions,
+            onToolStep,
+            onTextSnapshot,
+            onTurnEvent,
+          );
+        },
+      });
+    });
+  }
+
   private async closeSession(key: string): Promise<void> {
     const active = this.sessions.get(key);
     this.sessions.delete(key);
     if (active) {
+      this.evictedSessionKeys.add(key);
       this.cancelIdleTimer(active);
       await active.harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
     }
@@ -1566,6 +1727,7 @@ export class FeishuBotSessionManager {
 
   public async dispose(): Promise<void> {
     this.unregisterStopHandler();
+    this.pendingStartupUnfinishedKeys.clear();
     const activeEntries = [...this.activeStreamingEntries.values()];
     this.activeStreamingEntries.clear();
     await Promise.allSettled(

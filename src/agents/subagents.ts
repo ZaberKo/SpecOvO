@@ -21,6 +21,7 @@ import {
 import {
   AssistantEntry,
   Harness,
+  LiveDoc,
   MemoryStorage,
   ToolTask,
   createRegistry,
@@ -58,7 +59,10 @@ import {
   createUnifiedBwrapBashTool,
 } from './durable-env.js';
 import type { TaskHerdrSessionController } from './herdr-runtime.js';
-import { buildGenericSubagentSystemPrompt } from './prompts.js';
+import {
+  buildGenericSubagentSystemPrompt,
+  type InterruptedSubagentSummary,
+} from './prompts.js';
 import { createPiSkillsExtension } from './skills-extension.js';
 import {
   AgentRuntimeError,
@@ -71,6 +75,7 @@ import {
   type ProgressHeartbeatEvent,
   type ResolvedDevelopmentRoles,
   type SandboxedBashExecutor,
+  type SubagentInterruptionSource,
   type SubagentLifecycleTurnEvent,
   type SubagentRecord,
   type SubagentRegistryFile,
@@ -559,15 +564,23 @@ export function loadSubagentRegistry(
             : ++legacyOrder;
         lastCreated = Math.max(lastCreated, creationOrder);
         // Any subagent persisted as `running` before a restart is now `interrupted` and resumable.
-        const status: SubagentStatus =
-          candidate.status === 'running'
-            ? 'interrupted'
-            : candidate.status === 'idle' ||
-                candidate.status === 'failed' ||
-                candidate.status === 'interrupted' ||
-                candidate.status === 'stopped'
-              ? candidate.status
-              : 'interrupted';
+        const wasRunningBeforeCrash = candidate.status === 'running';
+        const status: SubagentStatus = wasRunningBeforeCrash
+          ? 'interrupted'
+          : candidate.status === 'idle' ||
+              candidate.status === 'failed' ||
+              candidate.status === 'interrupted' ||
+              candidate.status === 'stopped'
+            ? candidate.status
+            : 'interrupted';
+        const interruptedBy: SubagentInterruptionSource | undefined = wasRunningBeforeCrash
+          ? 'crash_recovery'
+          : status === 'interrupted' &&
+              (candidate.interruptedBy === 'user_stop' ||
+                candidate.interruptedBy === 'daemon_shutdown' ||
+                candidate.interruptedBy === 'crash_recovery')
+            ? candidate.interruptedBy
+            : undefined;
         if (status === 'stopped') {
           stoppedIds.add(candidate.id);
         }
@@ -582,6 +595,7 @@ export function loadSubagentRegistry(
               ? candidate.description.trim()
               : 'Subagent task',
           status,
+          ...(interruptedBy ? { interruptedBy } : {}),
           durableDir: resolveSubagentDurableDir(threadDurableDir, candidate.id),
           cwd: typeof candidate.cwd === 'string' ? candidate.cwd : '',
           ...(typeof candidate.changeSlug === 'string'
@@ -1126,6 +1140,22 @@ export async function startGenericSubagent(
         instructions: systemInstructions,
       },
     });
+
+    if (isResume) {
+      const preResumeLive = await harness.snapshot(
+        LiveDoc,
+        conversation.id,
+        BACKGROUND_CONTEXT,
+      );
+      const preResumeInspect = await harness.inspect(BACKGROUND_CONTEXT);
+      if (
+        preResumeLive?.run !== undefined ||
+        preResumeInspect.tasks.length > 0 ||
+        preResumeInspect.submissions.length > 0
+      ) {
+        await conversation.abort(BACKGROUND_CONTEXT, { background: true });
+      }
+    }
     harness.resume();
 
     if (isResume) {
@@ -1491,6 +1521,49 @@ export class ThreadSubagentController {
     return this.mailbox.hasPendingFor(this.rootId);
   }
 
+  public pendingDeliveriesCount(): number {
+    return this.mailbox.pending.filter((d) => d.to === this.rootId).length;
+  }
+
+  public getStartupInterruptedSubagents(): InterruptedSubagentSummary[] {
+    return [...this.agents.values()]
+      .filter(
+        (a) =>
+          a.parentId === this.rootId &&
+          a.status === 'interrupted' &&
+          (a.interruptedBy === 'crash_recovery' || a.interruptedBy === 'daemon_shutdown'),
+      )
+      .sort((a, b) => a.creationOrder - b.creationOrder)
+      .map((a) => ({
+        id: a.id,
+        description: a.description,
+        ...(a.result && a.result !== 'Interrupted by user.'
+          ? { lastResultPreview: a.result.slice(0, 240) }
+          : {}),
+      }));
+  }
+
+  public consumeStartupInterruptedSubagents(): InterruptedSubagentSummary[] {
+    const summaries = this.getStartupInterruptedSubagents();
+    if (summaries.length === 0) {
+      return [];
+    }
+    let changed = false;
+    for (const agent of this.agents.values()) {
+      if (
+        agent.status === 'interrupted' &&
+        (agent.interruptedBy === 'crash_recovery' || agent.interruptedBy === 'daemon_shutdown')
+      ) {
+        delete agent.interruptedBy;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persist();
+    }
+    return summaries;
+  }
+
   public hasActiveWakeCallbacks(): boolean {
     return this.activeWakeCallbacks > 0;
   }
@@ -1591,6 +1664,7 @@ export class ThreadSubagentController {
 
     // Resume existing persistent conversation (`idle`, `failed`, or `interrupted`).
     record.status = 'running';
+    delete record.interruptedBy;
     record.startedAt = this.nowFn();
     record.endedAt = undefined;
     record.result = undefined;
@@ -1700,6 +1774,7 @@ export class ThreadSubagentController {
 
           const answer = res.answerText.trim() || 'No final response was returned.';
           record.status = 'idle';
+          delete record.interruptedBy;
           record.result = answer;
           record.endedAt = this.nowFn();
           this.persist();
@@ -1733,6 +1808,7 @@ export class ThreadSubagentController {
 
           const errMsg = err instanceof Error ? err.message : String(err);
           record.status = 'failed';
+          delete record.interruptedBy;
           record.result = errMsg;
           record.endedAt = this.nowFn();
           this.persist();
@@ -1806,7 +1882,9 @@ export class ThreadSubagentController {
    * Aborts all currently running subagents into `interrupted` state (never `stopped`,
    * never disposes Herdr, preserves JSONL history) so a subsequent `send_message` resumes them.
    */
-  public async interruptAllRunning(): Promise<string[]> {
+  public async interruptAllRunning(
+    source: SubagentInterruptionSource = 'user_stop',
+  ): Promise<string[]> {
     const entries = [...this.runs.entries()];
     const interruptedIds: string[] = [];
     for (const [id, run] of entries) {
@@ -1821,9 +1899,14 @@ export class ThreadSubagentController {
     ]);
     for (const id of interruptedIds) {
       const rec = this.agents.get(id);
-      if (rec && rec.status === 'running') {
-        rec.status = 'interrupted';
-        rec.endedAt = this.nowFn();
+      if (rec) {
+        if (rec.status === 'running') {
+          rec.status = 'interrupted';
+          rec.endedAt = this.nowFn();
+        }
+        if (rec.status === 'interrupted') {
+          rec.interruptedBy = source;
+        }
       }
     }
     this.persist();
@@ -1845,6 +1928,7 @@ export class ThreadSubagentController {
     ]);
     const now = this.nowFn();
     for (const agent of this.agents.values()) {
+      delete agent.interruptedBy;
       if (agent.status !== 'stopped') {
         agent.status = 'stopped';
         agent.endedAt = agent.endedAt ?? now;

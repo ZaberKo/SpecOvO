@@ -79,6 +79,15 @@ export interface SpecovoWorkflowRuntime {
   readonly gate: GateWorkflowEngine;
   readonly foldRegistry: StreamingReplyFoldRegistry;
   handleRoutedTurn(turn: RoutedOrchestratorTurn): Promise<void>;
+  recoverBoundThreadSessionTurn(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly replyToMessageId: string;
+    readonly senderId: string;
+    readonly senderName?: string;
+    readonly wakePrompt: string;
+    readonly initialStatus?: string;
+  }): Promise<void>;
   handleCardAction(event: FeishuCardActionTriggerEvent): Promise<FeishuCardActionResponse>;
   dispose(): Promise<void>;
 }
@@ -350,6 +359,25 @@ export function createSpecovoWorkflowRuntime(
     });
 
     gate.registerThreadAnchorByThread(project.name, turn.threadId, turn.rootMessageId);
+    const inboundCreateTimeMs =
+      turn.createTimeMs ??
+      (Number.isFinite(Date.parse(turn.timestamp))
+        ? Date.parse(turn.timestamp)
+        : nowFn().getTime());
+    const inferredFeishuThreadId =
+      turn.feishuThreadId ??
+      (turn.threadId.startsWith('omt_')
+        ? turn.threadId
+        : turn.threadId.startsWith('thread_')
+          ? turn.threadId.slice('thread_'.length)
+          : turn.rootMessageId);
+    options.store.advanceThreadCursor(project.name, turn.threadId, {
+      lastMessageId: turn.messageId,
+      lastCreateTimeMs: inboundCreateTimeMs,
+      chatId: turn.chatId,
+      ...(inferredFeishuThreadId ? { feishuThreadId: inferredFeishuThreadId } : {}),
+    });
+
     let task = findActiveChangeByThread(options.store.listWorkflows(project.name), turn.threadId);
     if (!task && !lazyIntake) {
       const existingSlugs = new Set(options.store.listWorkflowSlugs(project.name));
@@ -391,6 +419,8 @@ export function createSpecovoWorkflowRuntime(
       replyToMessageId: turn.messageId,
       projectId: project.name,
       canonicalThreadId: turn.threadId,
+      specovoHome: options.store.homeDir,
+      chatId: turn.chatId,
       origin: 'user',
       orchestrator,
       registry: gate.getStreamingCardRegistry(),
@@ -404,6 +434,19 @@ export function createSpecovoWorkflowRuntime(
         : 'Analyzing request...',
       foldRegistry,
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
+      onOutboundCardMessage: (info) => {
+        if (info.threadId) {
+          const cur = options.store.readThreadCursor(project.name, turn.threadId);
+          if (cur) {
+            options.store.advanceThreadCursor(project.name, turn.threadId, {
+              lastMessageId: cur.lastMessageId,
+              lastCreateTimeMs: cur.lastCreateTimeMs,
+              chatId: turn.chatId,
+              feishuThreadId: info.threadId,
+            });
+          }
+        }
+      },
       runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
         orchestrator.handleThreadMessage({
           projectConfig: project,
@@ -457,6 +500,99 @@ export function createSpecovoWorkflowRuntime(
     }
   };
 
+  const recoverBoundThreadSessionTurn = async (input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly replyToMessageId: string;
+    readonly senderId: string;
+    readonly senderName?: string;
+    readonly wakePrompt: string;
+    readonly initialStatus?: string;
+  }): Promise<void> => {
+    const project = options.store.readProjectConfig(input.projectId);
+    const task = findActiveChangeByThread(
+      options.store.listWorkflows(project.name),
+      input.threadId,
+    );
+    const rootMessageId = input.threadId.startsWith('thread_')
+      ? input.threadId.slice('thread_'.length)
+      : (task?.progressCardMessageId ?? input.replyToMessageId);
+    gate.registerThreadAnchorByThread(project.name, input.threadId, rootMessageId);
+    if (task) {
+      gate.registerThreadAnchor(project.name, task.slug, rootMessageId);
+    }
+
+    const botTurnEnv = options.botControl?.buildOrchestratorTurnEnv({
+      scope: 'bound_group',
+      projectId: project.name,
+      chatId: project.chatId,
+      threadId: input.threadId,
+      rootMessageId,
+      messageId: input.replyToMessageId,
+      senderId: input.senderId,
+    });
+    const worktreePath = task
+      ? worktreeManager.getWorktreePath(project.name, task.slug)
+      : undefined;
+    const artifactsDirPath = task
+      ? worktreeManager.getArtifactsPath(project.name, task.slug)
+      : undefined;
+    const herdrController =
+      task &&
+      (task.stage === 'coding' ||
+        task.stage === 'verifying' ||
+        task.stage === 'outcome_review')
+        ? await gate.ensureHerdrControllerIfActive(project.name, task.slug)
+        : undefined;
+
+    const result = await streamOrchestratorTurnInThread({
+      client: options.getClient(project.name),
+      replyToMessageId: input.replyToMessageId,
+      projectId: project.name,
+      canonicalThreadId: input.threadId,
+      specovoHome: options.store.homeDir,
+      chatId: project.chatId,
+      origin: 'system',
+      orchestrator,
+      registry: gate.getStreamingCardRegistry(),
+      stopActionPayload: {
+        scope: 'bound_group',
+        projectId: project.name,
+        threadId: input.threadId,
+      },
+      initialStatus: input.initialStatus ?? 'Recovering session...',
+      foldRegistry,
+      ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
+      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
+        orchestrator.handleThreadMessage({
+          projectConfig: project,
+          threadId: input.threadId,
+          senderId: input.senderId,
+          ...(input.senderName ? { senderName: input.senderName } : {}),
+          messageText: input.wakePrompt,
+          messageId: input.replyToMessageId,
+          changeSlug: task ? task.slug : null,
+          worktreePath: worktreePath ?? null,
+          ...(artifactsDirPath ? { artifactsDirPath } : {}),
+          ...(task?.coder ? { coderOverride: task.coder } : {}),
+          ...(task?.reviewer ? { reviewerOverride: task.reviewer } : {}),
+          ...(herdrController ? { herdrController } : {}),
+          ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
+          allowBatchQuestions: true,
+          onToolStep,
+          onTextSnapshot,
+          onTurnEvent,
+        }),
+    });
+
+    if (
+      result.spawnedAsyncSubagentId ||
+      !orchestrator.isThreadQuiescent(project.name, input.threadId)
+    ) {
+      gate.trackThreadQuiescence(project.name, input.threadId);
+    }
+  };
+
   return {
     store: options.store,
     worktreeManager,
@@ -468,6 +604,7 @@ export function createSpecovoWorkflowRuntime(
     gate,
     foldRegistry,
     handleRoutedTurn,
+    recoverBoundThreadSessionTurn,
     handleCardAction: (event) => gate.handleCardAction(event),
     dispose: async () => {
       await gate.dispose();

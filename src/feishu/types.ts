@@ -135,8 +135,12 @@ export interface RoutedOrchestratorTurn {
   projectId: string;
   chatId: string;
   threadId: string;
+  /** Raw Feishu `thread_id` (`omt_xxx`) when provided on the incoming event. */
+  feishuThreadId?: string;
   rootMessageId: string;
   messageId: string;
+  /** Authoritative Feishu server timestamp in milliseconds when available. */
+  createTimeMs?: number;
   senderId: string;
   senderName?: string;
   senderRole: ProjectRole;

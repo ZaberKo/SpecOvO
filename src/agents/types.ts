@@ -233,11 +233,14 @@ export function isValidShortAgentId(value: string): boolean {
 
 export type SubagentStatus = 'running' | 'idle' | 'failed' | 'interrupted' | 'stopped';
 
+export type SubagentInterruptionSource = 'user_stop' | 'daemon_shutdown' | 'crash_recovery';
+
 export interface SubagentRecord {
   id: string;
   parentId: string;
   description: string;
   status: SubagentStatus;
+  interruptedBy?: SubagentInterruptionSource;
   durableDir?: string;
   cwd: string;
   changeSlug?: string;

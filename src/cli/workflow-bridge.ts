@@ -26,6 +26,7 @@ import {
   BotControlServer,
   createSpecovoWorkflowRuntime,
   FeishuBotSessionManager,
+  runStartupCrashAndOfflineRecovery,
   type ProjectDashboardPort,
   type SpecovoWorkflowRuntime,
   type WorkflowLogger,
@@ -498,6 +499,26 @@ export function createDaemonWorkflowHandlers(
               `Best-effort Dashboard refresh skipped on startup for "${projectId}": ${describeError(error)}`,
             );
           }
+        }
+        try {
+          refreshConfiguredModels();
+          await runStartupCrashAndOfflineRecovery({
+            store: startedCtx.store,
+            runtime,
+            botSessions,
+            getClient: (projectId) =>
+              startedCtx.getProjectClient(projectId) ?? startedCtx.getProjectClient(),
+            activeProjectIds: startedCtx.gateway.listActiveProjectIds(),
+            router: startedCtx.gateway.router,
+            roleSync: startedCtx.gateway.roleSync,
+            getBotOpenId: () => startedCtx.gateway.getBotOpenId?.(),
+            ...(options.now ? { now: options.now } : {}),
+            logger: createWorkflowLoggerAdapter(startedCtx.logger),
+          });
+        } catch (error) {
+          startedCtx.logger.warn(
+            `Best-effort startup crash/offline recovery encountered an error: ${describeError(error)}`,
+          );
         }
       },
       recoverThreadSession: async (session) => {

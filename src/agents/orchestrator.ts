@@ -22,6 +22,7 @@ import {
 import {
   AssistantEntry,
   Harness,
+  LiveDoc,
   ToolTask,
   createRegistry,
   defineDoc,
@@ -77,6 +78,7 @@ import {
   countInterviewQuestions,
   inspectConclusionFirstReply,
   type ConclusionFirstInspection,
+  type InterruptedSubagentSummary,
 } from './prompts.js';
 import { createPiSkillsExtension } from './skills-extension.js';
 import {
@@ -793,6 +795,7 @@ export class ThreadOrchestratorManager {
   private readonly threadDevelopmentOverrides = new Map<string, RuntimeDevelopmentOverrides>();
   private readonly detachedThreads = new Map<string, string>();
   private readonly hibernatedThreads = new Set<string>();
+  private readonly pendingStartupUnfinishedRuns = new Set<string>();
   private readonly nowFn: () => number;
   private approvedSpecCommitRecorder?: ApprovedSpecCommitRecorder;
   private taskDevelopmentOverrideRecorder?: TaskDevelopmentOverrideRecorder;
@@ -1645,9 +1648,10 @@ export class ThreadOrchestratorManager {
     this.herdrStopUnsubscribers.clear();
 
     const controllers = [...this.subagentControllers.values()];
-    await Promise.allSettled(controllers.map((c) => c.interruptAllRunning()));
+    await Promise.allSettled(controllers.map((c) => c.interruptAllRunning('daemon_shutdown')));
     this.subagentControllers.clear();
     this.threadTurnEventObservers.clear();
+    this.pendingStartupUnfinishedRuns.clear();
 
     const runningHandles: BackgroundSubagentHandle[] = [];
     for (const set of this.activeBackgroundHandles.values()) {
@@ -1717,8 +1721,12 @@ export class ThreadOrchestratorManager {
     readonly durableDir: string;
     readonly wokeFromHibernation: boolean;
     readonly resolvedCwd: string;
+    readonly hadUnfinishedRun: boolean;
+    readonly interruptedSubagents: readonly InterruptedSubagentSummary[];
+    readonly pendingMailboxCount: number;
     readonly workflowState?: Readonly<DurableThreadWorkflowState>;
   }> {
+    const key = this.sessionKey(input.projectConfig.name, input.threadId);
     const explicitWorktree = input.worktreePath;
     const { session, wokeFromHibernation } = await this.acquireOrWakeSession(
       input.projectConfig,
@@ -1732,12 +1740,64 @@ export class ThreadOrchestratorManager {
       BACKGROUND_CONTEXT,
     );
     const resolvedCwd = session.currentWorktreePath ?? path.resolve(input.projectConfig.repoPath);
+    const hadUnfinishedRun = this.pendingStartupUnfinishedRuns.has(key);
+    const interruptedSubagents = session.subagents.getStartupInterruptedSubagents();
+    const pendingMailboxCount = session.subagents.pendingDeliveriesCount();
     this.maybeArmIdleHibernationTimer(session);
     return {
       conversationId: String(session.conversation.id),
       durableDir: session.durableDir,
       wokeFromHibernation,
       resolvedCwd,
+      hadUnfinishedRun,
+      interruptedSubagents,
+      pendingMailboxCount,
+      ...(workflowState ? { workflowState } : {}),
+    };
+  }
+
+  /**
+   * Inspects and consumes one-time startup crash/restart markers for an existing bound-group
+   * durable thread session (aborting any half-open `pi.live.run` on open if not already opened).
+   */
+  public async consumeThreadStartupRecoveryState(input: {
+    readonly projectConfig: ProjectAgentConfig;
+    readonly threadId: string;
+    readonly changeSlug?: string;
+    readonly worktreePath?: string;
+  }): Promise<{
+    readonly conversationId: string;
+    readonly durableDir: string;
+    readonly resolvedCwd: string;
+    readonly hadUnfinishedRun: boolean;
+    readonly interruptedSubagents: readonly InterruptedSubagentSummary[];
+    readonly pendingMailboxCount: number;
+    readonly workflowState?: Readonly<DurableThreadWorkflowState>;
+  }> {
+    const key = this.sessionKey(input.projectConfig.name, input.threadId);
+    const { session } = await this.acquireOrWakeSession(
+      input.projectConfig,
+      input.threadId,
+      input.worktreePath,
+      input.changeSlug,
+    );
+    const workflowState = await session.harness.snapshot(
+      ThreadWorkflowDoc,
+      session.conversation.id,
+      BACKGROUND_CONTEXT,
+    );
+    const resolvedCwd = session.currentWorktreePath ?? path.resolve(input.projectConfig.repoPath);
+    const hadUnfinishedRun = this.pendingStartupUnfinishedRuns.delete(key);
+    const interruptedSubagents = session.subagents.consumeStartupInterruptedSubagents();
+    const pendingMailboxCount = session.subagents.pendingDeliveriesCount();
+    this.maybeArmIdleHibernationTimer(session);
+    return {
+      conversationId: String(session.conversation.id),
+      durableDir: session.durableDir,
+      resolvedCwd,
+      hadUnfinishedRun,
+      interruptedSubagents,
+      pendingMailboxCount,
       ...(workflowState ? { workflowState } : {}),
     };
   }
@@ -2530,6 +2590,22 @@ export class ThreadOrchestratorManager {
           cwd: initialFallbackCwd,
         },
       });
+      if (existedOnDisk && !this.hibernatedThreads.has(key)) {
+        const preResumeLive = await harness.snapshot(
+          LiveDoc,
+          conversation.id,
+          BACKGROUND_CONTEXT,
+        );
+        const preResumeInspect = await harness.inspect(BACKGROUND_CONTEXT);
+        const hadUnfinishedPiRun =
+          preResumeLive?.run !== undefined ||
+          preResumeInspect.tasks.length > 0 ||
+          preResumeInspect.submissions.length > 0;
+        if (hadUnfinishedPiRun) {
+          this.pendingStartupUnfinishedRuns.add(key);
+          await conversation.abort(BACKGROUND_CONTEXT, { background: true });
+        }
+      }
       harness.resume();
 
       const existingDoc = await harness.snapshot(

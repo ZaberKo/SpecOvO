@@ -1429,7 +1429,13 @@ export function advanceSessionCursorAtPath(
     ? Math.max(existing.lastCreateTimeMs, incomingTime)
     : incomingTime;
   const nextChatId = patch.chatId?.trim() || existing?.chatId;
-  const nextFeishuThreadId = patch.feishuThreadId?.trim() || existing?.feishuThreadId;
+  const incomingThreadId = patch.feishuThreadId?.trim();
+  const nextFeishuThreadId =
+    existing?.feishuThreadId?.startsWith('omt_') &&
+    incomingThreadId &&
+    !incomingThreadId.startsWith('omt_')
+      ? existing.feishuThreadId
+      : incomingThreadId || existing?.feishuThreadId;
   return writeSessionCursorAtPath(cursorPath, {
     lastMessageId: nextMessageId,
     lastCreateTimeMs: nextCreateTimeMs,

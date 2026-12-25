@@ -74,14 +74,21 @@ export interface DaemonGateway {
     seedUnboundThread?(chatId: string, threadId: string, rootMessageId?: string): void;
     registerThreadAlias?(projectId: string, aliasId: string, canonicalThreadId: string): void;
     registerUnboundThreadAlias?(chatId: string, aliasId: string, canonicalThreadId?: string): void;
+    hasProcessedMessage?(scopeKey: string, messageId: string): boolean;
+    recordProcessedMessage?(scopeKey: string, messageId: string): void;
     bindUnboundGroupProject?(
       input: BindUnboundGroupProjectInput,
     ): Promise<BindUnboundGroupProjectResult>;
+  };
+  readonly roleSync?: {
+    resolveUserRole(projectId: string, openId: string): Promise<'Maintainer' | 'Member' | null>;
+    getKnownMemberName?(projectId: string, openId: string): string | undefined;
   };
   startAll?(): Promise<unknown>;
   startProject(projectId: string): Promise<unknown>;
   stopAll(): void;
   getClient(projectId?: string): FeishuSdkClient | undefined;
+  getBotOpenId?(): string | undefined;
   getBotName?(): string | undefined;
   listActiveProjectIds(): string[];
 }

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   StreamingReplyCardSession,
   defaultStreamingReplyFoldRegistry,
@@ -17,7 +19,9 @@ import type {
   FeishuSdkClient,
 } from '../feishu/types.js';
 import {
+  advanceSessionCursorAtPath,
   createSpecovoPaths,
+  readSessionCursorAtPath,
   removeActiveStreamAtPath,
   upsertActiveStreamAtPath,
 } from '../storage/index.js';
@@ -605,9 +609,60 @@ export async function streamOrchestratorTurnInThread<
   const foldRegistry = options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
   const { registry, orchestrator } = options;
   const effectiveSpecovoHome = options.specovoHome ?? registry?.getSpecovoHome();
-  const activeStreamsPath = effectiveSpecovoHome
-    ? createSpecovoPaths(effectiveSpecovoHome).activeStreamsPath
+  const resolvedPaths = effectiveSpecovoHome
+    ? createSpecovoPaths(effectiveSpecovoHome)
     : undefined;
+  const activeStreamsPath = resolvedPaths?.activeStreamsPath;
+  const threadCursorPath = resolvedPaths
+    ? (() => {
+        try {
+          return resolvedPaths.threadCursorPath(options.projectId, options.canonicalThreadId);
+        } catch {
+          return undefined;
+        }
+      })()
+    : undefined;
+  let latestOutboundStarted:
+    | { readonly cardId: string; readonly messageId?: string; readonly threadId?: string }
+    | undefined;
+  const syncOutboundCursorMetadata = (info?: {
+    readonly cardId: string;
+    readonly messageId?: string;
+    readonly threadId?: string;
+  }): void => {
+    if (!threadCursorPath || !info) {
+      return;
+    }
+    const durableDir = path.dirname(threadCursorPath);
+    if (!fs.existsSync(path.join(durableDir, 'main.jsonl'))) {
+      return;
+    }
+    const existing = readSessionCursorAtPath(threadCursorPath);
+    if (existing) {
+      const wantThreadId = info.threadId?.trim();
+      const wantChatId = options.chatId?.trim();
+      if (
+        (wantThreadId && wantThreadId !== existing.feishuThreadId) ||
+        (wantChatId && wantChatId !== existing.chatId)
+      ) {
+        advanceSessionCursorAtPath(threadCursorPath, {
+          lastMessageId: existing.lastMessageId,
+          lastCreateTimeMs: existing.lastCreateTimeMs,
+          ...(wantChatId ? { chatId: wantChatId } : {}),
+          ...(wantThreadId ? { feishuThreadId: wantThreadId } : {}),
+        });
+      }
+      return;
+    }
+    if (info.messageId?.trim()) {
+      advanceSessionCursorAtPath(threadCursorPath, {
+        lastMessageId: info.messageId.trim(),
+        lastCreateTimeMs: Date.now(),
+        ...(options.chatId?.trim() ? { chatId: options.chatId.trim() } : {}),
+        ...(info.threadId?.trim() ? { feishuThreadId: info.threadId.trim() } : {}),
+      });
+    }
+  };
   const buildLifecycleCallbacks = (): StreamingCardLifecycleCallbacks | undefined => {
     if (!activeStreamsPath) {
       return undefined;
@@ -673,6 +728,8 @@ export async function streamOrchestratorTurnInThread<
       ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
     });
+    latestOutboundStarted = started;
+    syncOutboundCursorMetadata(started);
     options.onOutboundCardMessage?.(started);
 
     if (started.threadId && started.threadId !== options.canonicalThreadId) {
@@ -706,6 +763,7 @@ export async function streamOrchestratorTurnInThread<
     let result: T;
     try {
       result = await options.runTurn(onToolStep, onTextSnapshot, onTurnEvent);
+      syncOutboundCursorMetadata(latestOutboundStarted);
     } catch (error) {
       const safeReason = sanitizeFeishuErrorMessage(error);
       await session
@@ -760,6 +818,8 @@ export async function streamOrchestratorTurnInThread<
       stopActionPayload,
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
     });
+    latestOutboundStarted = started;
+    syncOutboundCursorMetadata(started);
     options.onOutboundCardMessage?.(started);
     if (started.threadId && started.threadId !== options.canonicalThreadId) {
       options.onThreadAlias?.(
@@ -843,6 +903,7 @@ export async function streamOrchestratorTurnInThread<
   let result: T;
   try {
     result = await options.runTurn(onToolStep, onTextSnapshot, observer);
+    syncOutboundCursorMetadata(latestOutboundStarted);
   } catch (error) {
     releaseRun();
     options.releaseMailboxWake?.();
