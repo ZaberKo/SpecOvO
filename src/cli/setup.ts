@@ -1,7 +1,14 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { Writable } from 'node:stream';
+import { promisify } from 'node:util';
+import {
+  HERDR_INTEGRATION_TARGETS,
+  parseHerdrIntegrationStatus,
+  resolveHerdrBinary,
+} from '../agents/herdr-runtime.js';
 import {
   CODING_HARNESS_VALUES,
   DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
@@ -15,6 +22,8 @@ import {
 } from '../storage/index.js';
 import { sanitizeTerminalText } from './format.js';
 import { createConfiguredModels } from './models-auth.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface SelectOption {
   readonly value: string;
@@ -59,6 +68,8 @@ export interface RunSetupOptions {
   readonly apiKey?: string;
   readonly coderHarness?: CodingHarness;
   readonly larkCliBinary?: string | null;
+  readonly herdrBinary?: string | null;
+  readonly installHerdrIntegration?: boolean;
 }
 
 export interface SetupReport {
@@ -81,6 +92,8 @@ export interface SetupReport {
   readonly workflowAuthenticated: boolean;
   readonly coderHarness: CodingHarness;
   readonly larkProfileConfigured: boolean;
+  readonly herdrIntegrationTarget: string;
+  readonly herdrIntegrationInstalled: boolean;
 }
 
 const KEYPRESS_INITIALIZED = new WeakSet<NodeJS.ReadableStream>();
@@ -1067,6 +1080,44 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       }
     }
 
+    const herdrIntegrationTarget = HERDR_INTEGRATION_TARGETS[coderHarness];
+    let herdrIntegrationInstalled = false;
+    if (options.herdrBinary !== null) {
+      try {
+        const resolvedHerdr = resolveHerdrBinary(
+          options.herdrBinary ?? undefined,
+          effectiveEnvAfter,
+        );
+        const checkStatus = async (): Promise<boolean> => {
+          const { stdout } = await execFileAsync(resolvedHerdr, ['integration', 'status'], {
+            env: effectiveEnvAfter,
+            timeout: 5_000,
+          });
+          return parseHerdrIntegrationStatus(stdout).get(herdrIntegrationTarget) === 'installed';
+        };
+        herdrIntegrationInstalled = await checkStatus().catch(() => false);
+        const shouldInstall =
+          options.installHerdrIntegration === true ||
+          (options.installHerdrIntegration === undefined &&
+            interactive &&
+            !options.prompter &&
+            !herdrIntegrationInstalled);
+        if (shouldInstall && !herdrIntegrationInstalled) {
+          await execFileAsync(
+            resolvedHerdr,
+            ['integration', 'install', herdrIntegrationTarget],
+            {
+              env: effectiveEnvAfter,
+              timeout: 8_000,
+            },
+          ).catch(() => undefined);
+          herdrIntegrationInstalled = await checkStatus().catch(() => false);
+        }
+      } catch {
+        // Best-effort: `specovo doctor` reports actionable `herdr integration install` hints.
+      }
+    }
+
     return {
       specovoHome: store.homeDir,
       feishuConfigPath: store.paths.feishuConfigPath,
@@ -1087,6 +1138,8 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       workflowAuthenticated,
       coderHarness,
       larkProfileConfigured,
+      herdrIntegrationTarget,
+      herdrIntegrationInstalled,
     };
   } finally {
     ownedPrompter?.close?.();
@@ -1104,6 +1157,11 @@ export function formatSetupReport(report: SetupReport): string {
   nextSteps.push(
     `Ensure your coding harness (\`${report.coderHarness}\`) is signed in on this host.`,
   );
+  if (!report.herdrIntegrationInstalled) {
+    nextSteps.push(
+      `Enable Herdr session auto-restore for \`${report.coderHarness}\`: run \`herdr integration install ${s(report.herdrIntegrationTarget)}\`.`,
+    );
+  }
   nextSteps.push(
     'Run `pnpm specovo doctor`, then `pnpm specovo start` (chat naturally with the bot in DM or mention `@<bot-name>` in a Feishu/Lark group with a project name or Git URL, or locally run `pnpm specovo init --repo /path/to/repo`).',
   );

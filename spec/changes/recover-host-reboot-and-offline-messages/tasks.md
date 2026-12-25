@@ -7,8 +7,8 @@
 
 ## 2. Coupled `herdr --session specovo` Snapshot Lifecycle & `doctor` / `setup` Readiness
 
-- [ ] 2.1 Update `src/agents/herdr-runtime.ts` and `src/workflow/gate-workflow.ts` so `buildHerdrServerConfigToml` sets `[session] resume_agents_on_restore = true`, `TaskHerdrSessionController` separates non-destructive daemon-shutdown `detach()` + `herdr session stop` (preserving workspace snapshots and terminating child CLI processes) from terminal `closeWorkspace()` (`finishWorkflow` / `abandonTask`), and `ensureWorkspace()` re-attaches to restored `<project>/<slug>` workspaces while pruning any leftover `reviewer-r*` tabs from interrupted verification runs.
-- [ ] 2.2 Update `src/cli/doctor.ts` and `src/cli/setup.ts` to inspect `herdr integration status` for configured `development.{coder,reviewer}` harnesses (`claude`, `codex`, `pi`, `agy` -> `antigravity-cli`), reporting actionable `herdr integration install <target>` hints in `specovo doctor` and best-effort installing/surfacing integration readiness during `specovo setup`.
+- [x] 2.1 Update `src/agents/herdr-runtime.ts` and `src/workflow/gate-workflow.ts` so `buildHerdrServerConfigToml` sets `[session] resume_agents_on_restore = true`, `TaskHerdrSessionController` separates non-destructive daemon-shutdown `detach()` + `herdr session stop` (preserving workspace snapshots and terminating child CLI processes) from terminal `closeWorkspace()` (`finishWorkflow` / `abandonTask`), and `ensureWorkspace()` re-attaches to restored `<project>/<slug>` workspaces while pruning any leftover `reviewer-r*` tabs from interrupted verification runs.
+- [x] 2.2 Update `src/cli/doctor.ts` and `src/cli/setup.ts` to inspect `herdr integration status` for configured `development.{coder,reviewer}` harnesses (`claude`, `codex`, `pi`, `agy` -> `antigravity-cli`), reporting actionable `herdr integration install <target>` hints in `specovo doctor` and best-effort installing/surfacing integration readiness during `specovo setup`.
 
 ## 3. Calibrated `Orchestrator`, `Subagent` & `[System Recovery Notice]` Prompts
 

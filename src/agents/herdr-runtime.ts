@@ -148,6 +148,51 @@ export interface RunHerdrTurnResult {
 const HERDR_AGENT_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 const HERDR_SESSION_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
+/**
+ * Maps SpecOvO coding harness identifiers to official `herdr integration install <target>` names
+ * so `Herdr` (`resume_agents_on_restore = true`) can track and auto-restore interrupted `Coder` sessions.
+ */
+export const HERDR_INTEGRATION_TARGETS: Readonly<Record<AllowedCodingHarness, string>> = {
+  claude: 'claude',
+  codex: 'codex',
+  pi: 'pi',
+  agy: 'antigravity-cli',
+};
+
+export type HerdrIntegrationInstallState = 'installed' | 'not_installed' | 'outdated' | 'unknown';
+
+/**
+ * Parses `herdr integration status` stdout lines (e.g. `claude: installed (...)`,
+ * `antigravity-cli: not installed (...)`, `pi: outdated (...)`).
+ */
+export function parseHerdrIntegrationStatus(
+  stdout: string,
+): Map<string, HerdrIntegrationInstallState> {
+  const result = new Map<string, HerdrIntegrationInstallState>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const match = /^([a-z0-9_-]+)(?:\s*\([^)]*\))?:\s*(.+)$/i.exec(line);
+    if (!match) {
+      continue;
+    }
+    const target = match[1]!.toLowerCase();
+    const rhs = match[2]!.trim().toLowerCase();
+    if (rhs.startsWith('not installed')) {
+      result.set(target, 'not_installed');
+    } else if (rhs.startsWith('outdated')) {
+      result.set(target, 'outdated');
+    } else if (rhs.startsWith('installed')) {
+      result.set(target, 'installed');
+    } else {
+      result.set(target, 'unknown');
+    }
+  }
+  return result;
+}
+
 const AMBIENT_HERDR_ENV_VARS = [
   'HERDR_SOCKET_PATH',
   'HC_SOCKET',
@@ -248,7 +293,7 @@ function buildHerdrServerConfigToml(shellScriptPath: string): string {
     'enabled = false',
     '',
     '[session]',
-    'resume_agents_on_restore = false',
+    'resume_agents_on_restore = true',
     '',
     '[experimental]',
     'pane_history = false',
@@ -1307,13 +1352,6 @@ export class TaskHerdrSessionController {
       skillsDir: path.join(this.specovoHome, 'skills'),
     });
 
-    // If the host `specovo` session is already running (started by another workflow or operator),
-    // reuse it directly without spawning a duplicate server.
-    if (await this.isSessionServerResponding(signal)) {
-      session.running = true;
-      return;
-    }
-
     const sessionConfigDir = path.dirname(this.configPath);
     await fs.mkdir(sessionConfigDir, { recursive: true });
     const shellWrapperPath = path.join(sessionConfigDir, 'shell.sh');
@@ -1327,6 +1365,13 @@ export class TaskHerdrSessionController {
       buildHerdrServerConfigToml(shellWrapperPath),
       'utf8',
     );
+
+    // If the host `specovo` session is already running (started by another workflow or operator),
+    // reuse it directly without spawning a duplicate server while still recording `this.configPath`.
+    if (await this.isSessionServerResponding(signal)) {
+      session.running = true;
+      return;
+    }
 
     const stderrLogPath = path.join(sessionConfigDir, 'server-stderr.log');
     const stderrFd = fsSync.openSync(stderrLogPath, 'w');
@@ -1508,6 +1553,21 @@ export class TaskHerdrSessionController {
             const matchedTab = tabs.find((t) => t.tab_id === wsPane.tab_id);
             if (matchedTab && matchedTab.label === '1') {
               await this.runHerdrCommand(['tab', 'rename', wsPane.tab_id, 'coder'], {
+                timeoutMs: 5_000,
+                signal,
+              }).catch(() => undefined);
+            }
+          }
+          // Prune any leftover `reviewer-r*` tabs from an interrupted verification run
+          // when re-attaching to a restored workspace, keeping the `coder` tab intact.
+          for (const t of tabs) {
+            if (
+              t.tab_id &&
+              t.tab_id !== wsPane.tab_id &&
+              typeof t.label === 'string' &&
+              /^reviewer(?:-r\d+|$)/i.test(t.label.trim())
+            ) {
+              await this.runHerdrCommand(['tab', 'close', t.tab_id], {
                 timeoutMs: 5_000,
                 signal,
               }).catch(() => undefined);
@@ -2260,6 +2320,29 @@ export class TaskHerdrSessionController {
    * Permanently disposes this workflow's controller (called on `specovo-bot finish` or
    * `[ Abandon ]`): closes **ONLY** this workflow's Herdr Workspace (`<projectId>/<changeSlug>`),
    * leaving the global `specovo` session and all other active workflows' workspaces alive!
+   */
+  /**
+   * Non-destructively detaches this in-memory controller on `SpecovoDaemon` shutdown
+   * WITHOUT calling `herdr workspace close`, preserving the workflow's workspace/tab/agent
+   * snapshot inside `Herdr` so the next startup restores it cleanly.
+   */
+  public detach(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    const session = this.sharedSession;
+    this.resetWorkflowHandleCache();
+    session.controllers.delete(this);
+    if (session.running) {
+      this.reconcileSharedIdleMonitor();
+    }
+    this.notifyDaemonStopped();
+  }
+
+  /**
+   * Permanently closes this workflow's Herdr Workspace (`herdr workspace close`) on
+   * terminal workflow closeout (`finishWorkflow` / `abandonTask`) or isolated test teardown.
    */
   public async dispose(): Promise<void> {
     if (this.disposed) {

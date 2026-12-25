@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
   AgentRuntimeError,
+  GLOBAL_SPECOVO_HERDR_SESSION,
   TaskHerdrSessionController,
   type AsyncSubagentCompletionEvent,
   type MailboxWakeEvent,
@@ -513,7 +515,25 @@ export class GateWorkflowEngine {
     this.pendingAsyncSubagentResolvers.clear();
     const controllers = [...this.taskHerdrControllers.values()];
     this.taskHerdrControllers.clear();
-    await Promise.allSettled(controllers.map((ctrl) => ctrl.dispose()));
+    for (const ctrl of controllers) {
+      ctrl.detach();
+    }
+    if (this.options.useHerdrSupervisor) {
+      const targetSessionName =
+        this.options.herdrSessionName?.trim() || GLOBAL_SPECOVO_HERDR_SESSION;
+      const managedConfigPath = path.join(
+        this.store.homeDir,
+        'run',
+        'herdr',
+        targetSessionName,
+        'herdr.toml',
+      );
+      if (controllers.length > 0 || fsSync.existsSync(managedConfigPath)) {
+        await TaskHerdrSessionController.stopGlobalSession(targetSessionName).catch(
+          () => undefined,
+        );
+      }
+    }
     for (const card of this.progressCards.values()) {
       card.dispose();
     }

@@ -1065,4 +1065,115 @@ describe('Task 5.1: Global Named Host Herdr Session (specovo), Per-Workflow Work
       await fs.rm(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it('enables resume_agents_on_restore=true, preserves workspace snapshots across detach + session stop, and prunes leftover reviewer-r* tabs on restore', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-herdr-restore-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const targetRepo = path.join(tempRoot, 'target-repo');
+    const sessionName = makeIsolatedSessionName('restore');
+    const herdrBin = resolveHerdrBinary();
+    await initFixtureCodeRepo(targetRepo, 'main');
+
+    const store = new SpecovoStore({ homeDir: specovoHome });
+    await store.initialize(
+      {
+        workflow: { orchestrator: { provider: 'anthropic', model: 'claude-sonnet-4-6' } },
+        development: { coder: { harness: 'claude', permission: 'auto' } },
+      },
+      { appId: 'cli_restore', globalAdmins: ['ou_admin_1'] },
+    );
+    const project = store.writeProjectConfig({
+      name: 'proj-restore',
+      repoPath: targetRepo,
+      chatId: 'oc_restore',
+      initialized: true,
+      maintainers: ['ou_maint_1'],
+      members: [],
+    });
+    const worktrees = new SingleWorktreeManager({ store });
+    const wt = await worktrees.provisionWorktree({ project, slug: 'feat-restore' });
+
+    const taskState: TaskAgentState = {
+      slug: wt.slug,
+      project: project.name,
+      threadId: 'omt_restore_1',
+      requesterId: 'ou_maint_1',
+      stage: 'verifying',
+    };
+
+    try {
+      const ctrl1 = new TaskHerdrSessionController({
+        specovoHome,
+        project,
+        task: taskState,
+        sessionName,
+        worktreePath: wt.worktreePath,
+        artifactsDirPath: wt.artifactsPath,
+        skillsDirPath: store.paths.developmentSkillsDir,
+      });
+      await ctrl1.ensureStarted();
+
+      const generatedToml = await fs.readFile(ctrl1.configPath, 'utf8');
+      expect(generatedToml).toContain('resume_agents_on_restore = true');
+
+      const binding1 = ctrl1.getWorkspaceBinding();
+      expect(binding1.workspaceId).toBeTruthy();
+
+      // Simulate an interrupted Reviewer tab left open inside the workspace before shutdown/reboot
+      await execFileAsync(herdrBin, [
+        '--session',
+        sessionName,
+        'tab',
+        'create',
+        '--workspace',
+        binding1.workspaceId!,
+        '--label',
+        'reviewer-r1',
+        '--cwd',
+        wt.worktreePath,
+        '--no-focus',
+      ]);
+
+      // Detach without closing workspace and stop the Herdr session snapshot (daemon shutdown / host reboot)
+      ctrl1.detach();
+      await TaskHerdrSessionController.stopGlobalSession(sessionName);
+
+      // Restart via a fresh controller instance and verify workspace + coder tab survived while reviewer-r1 was pruned
+      const ctrl2 = new TaskHerdrSessionController({
+        specovoHome,
+        project,
+        task: taskState,
+        sessionName,
+        worktreePath: wt.worktreePath,
+        artifactsDirPath: wt.artifactsPath,
+        skillsDirPath: store.paths.developmentSkillsDir,
+      });
+      await ctrl2.ensureStarted();
+      const binding2 = ctrl2.getWorkspaceBinding();
+      expect(binding2.workspaceId).toBeTruthy();
+      expect(binding2.coderPaneId).toBeTruthy();
+
+      const { stdout: tabsStdout } = await execFileAsync(herdrBin, [
+        '--session',
+        sessionName,
+        'tab',
+        'list',
+        '--workspace',
+        binding2.workspaceId!,
+      ]);
+      const parsedTabs = JSON.parse(tabsStdout) as {
+        result?: { tabs?: Array<{ label?: string }> };
+        tabs?: Array<{ label?: string }>;
+      };
+      const tabLabels = (parsedTabs.result?.tabs ?? parsedTabs.tabs ?? []).map((t) => t.label);
+      expect(tabLabels).toContain('coder');
+      expect(tabLabels.some((l) => l?.startsWith('reviewer'))).toBe(false);
+
+      await ctrl2.dispose();
+    } finally {
+      await TaskHerdrSessionController.stopGlobalSession(sessionName, {
+        deleteSession: true,
+      });
+    }
+  }, 25_000);
 });

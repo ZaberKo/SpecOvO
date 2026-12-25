@@ -150,6 +150,7 @@ export interface FakeProbeConfig {
   larkPackageDir?: string | null;
   larkNativeInstalled?: boolean;
   realPaths?: Record<string, string>;
+  herdrIntegrationStatusStdout?: string;
 }
 
 export const DEFAULT_FAKE_BINARIES: Readonly<Record<string, string>> = {
@@ -220,6 +221,15 @@ export class FakeHostProbe extends NodeHostProbe {
       return this.config.bwrapProbe ?? { exitCode: 0, stdout: '', stderr: '' };
     }
     if (absoluteBinary === '/opt/fake-bin/herdr' || absoluteBinary === '/opt/fake-bin/hc') {
+      if (args[0] === 'integration' && args[1] === 'status') {
+        return {
+          exitCode: 0,
+          stdout:
+            this.config.herdrIntegrationStatusStdout ??
+            'claude: installed\ncodex: installed\npi: installed\nantigravity-cli: installed\n',
+          stderr: '',
+        };
+      }
       return { exitCode: 0, stdout: 'herdr 0.9.5\n', stderr: '' };
     }
     return super.runCommand(absoluteBinary, args, options);

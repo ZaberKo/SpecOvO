@@ -26,7 +26,7 @@ import {
 } from '../../src/cli/models-auth.js';
 import { assessNodeRuntime } from '../../src/cli/node-runtime.js';
 import { runSpecovoCli } from '../../src/cli/run-cli.js';
-import { type SetupReport } from '../../src/cli/setup.js';
+import { formatSetupReport, runSetup, type SetupReport } from '../../src/cli/setup.js';
 import { resolveFeishuWebOrigin } from '../../src/feishu/types.js';
 import { SpecovoStore } from '../../src/storage/store.js';
 import {
@@ -1263,5 +1263,47 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
       await serverA.close();
       await serverB.close();
     }
+  });
+
+  it('checks herdr integration status for configured harnesses in doctor and surfaces install hint in setup report', async () => {
+    const seeded = seedHealthyHome('doctor-herdr-integration', {
+      projectOverride: {
+        development: {
+          coder: { harness: 'agy' },
+        },
+      },
+    });
+    const probe = new FakeHostProbe({
+      herdrIntegrationStatusStdout: [
+        'claude: not installed (/home/test/.claude/hooks/herdr-agent-state.sh)',
+        'codex: installed (/home/test/.codex/herdr-agent-state.sh)',
+        'pi: installed (/home/test/.pi/agent/extensions/herdr-agent-state.ts)',
+        'antigravity-cli: outdated (/home/test/.gemini/config/hooks/herdr-agent-state.sh)',
+      ].join('\n'),
+    });
+
+    const report = await runDoctor({ homeDir: seeded.home, env: seeded.env, probe });
+    expect(report.ok).toBe(true);
+    const integrationCheck = check(report, 'agents.herdr_integrations');
+    expect(integrationCheck.status).toBe('warn');
+    expect(integrationCheck.hint).toContain('herdr integration install claude');
+    expect(integrationCheck.hint).toContain('herdr integration install antigravity-cli');
+
+    const setupHome = path.join(makeTempRoot('setup-herdr-hint'), 'specovo-home');
+    const setupRes = await runSetup({
+      homeDir: setupHome,
+      nonInteractive: true,
+      appId: 'cli_setup_hint',
+      appSecret: 'sec_setup_hint',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      apiKey: 'sk-ant-test',
+      coderHarness: 'agy',
+      larkCliBinary: null,
+      herdrBinary: null,
+    });
+    expect(setupRes.herdrIntegrationTarget).toBe('antigravity-cli');
+    expect(setupRes.herdrIntegrationInstalled).toBe(false);
+    expect(formatSetupReport(setupRes)).toContain('herdr integration install antigravity-cli');
   });
 });

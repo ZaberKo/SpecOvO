@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Models } from '@earendil-works/pi-ai';
+import {
+  HERDR_INTEGRATION_TARGETS,
+  parseHerdrIntegrationStatus,
+} from '../agents/herdr-runtime.js';
 import { withRoleBaseUrlModels } from '../agents/orchestrator.js';
 import { isHostNamespaceSeccompBlocked } from '../execution/bwrap-sandbox.js';
 import { validateBashBinary, validateBwrapBinary } from '../execution/security.js';
@@ -1433,6 +1437,99 @@ async function checkDevelopmentHarnesses(
   }
 }
 
+async function checkHerdrIntegrations(
+  probe: HostProbe,
+  herdrPath: string | undefined,
+  globalConfig: Config | undefined,
+  referencedHarnesses: ReadonlyMap<CodingHarness, ReadonlySet<string>>,
+  out: CheckCollector,
+): Promise<void> {
+  if (!herdrPath || !globalConfig) {
+    out.add({
+      id: 'agents.herdr_integrations',
+      category: 'agents',
+      title: 'Herdr session-restore integrations',
+      status: 'skip',
+      message: !herdrPath
+        ? 'Skipped because herdr is unavailable'
+        : 'Skipped because config.jsonc is invalid or missing',
+    });
+    return;
+  }
+
+  const activeHarnesses = CODING_HARNESS_VALUES.filter(
+    (h) => (referencedHarnesses.get(h)?.size ?? 0) > 0,
+  );
+  if (activeHarnesses.length === 0) {
+    out.add({
+      id: 'agents.herdr_integrations',
+      category: 'agents',
+      title: 'Herdr session-restore integrations',
+      status: 'skip',
+      message: 'No active coding harnesses referenced in configuration',
+    });
+    return;
+  }
+
+  const statusRes = await probe.runCommand(herdrPath, ['integration', 'status']);
+  if (statusRes.exitCode !== 0) {
+    out.add({
+      id: 'agents.herdr_integrations',
+      category: 'agents',
+      title: 'Herdr session-restore integrations',
+      status: 'warn',
+      message: `Unable to query \`herdr integration status\`: ${firstLine(statusRes.stderr) || statusRes.spawnError || 'non-zero exit'}`,
+      hint: `Run \`herdr integration status\` to verify session-restore hooks for ${activeHarnesses.map((h) => HERDR_INTEGRATION_TARGETS[h]).join(', ')}.`,
+    });
+    return;
+  }
+
+  const parsed = parseHerdrIntegrationStatus(statusRes.stdout);
+  const missingTargets: string[] = [];
+  const installedTargets: string[] = [];
+  for (const harness of activeHarnesses) {
+    const target = HERDR_INTEGRATION_TARGETS[harness];
+    const state = parsed.get(target);
+    if (state === 'not_installed' || state === 'outdated') {
+      if (!missingTargets.includes(target)) {
+        missingTargets.push(target);
+      }
+    } else {
+      if (!installedTargets.includes(target)) {
+        installedTargets.push(target);
+      }
+    }
+  }
+
+  if (missingTargets.length > 0) {
+    const commands = missingTargets.map((t) => `herdr integration install ${t}`).join(' && ');
+    out.add({
+      id: 'agents.herdr_integrations',
+      category: 'agents',
+      title: 'Herdr session-restore integrations',
+      status: 'warn',
+      message: `Herdr session-restore hook not installed/up-to-date for: ${missingTargets.join(', ')}`,
+      hint: `Run \`${commands}\` so Herdr can auto-restore interrupted Coder sessions into idle state across restarts and reboots.`,
+      details: {
+        missingTargets,
+        installedTargets,
+      },
+    });
+    return;
+  }
+
+  out.add({
+    id: 'agents.herdr_integrations',
+    category: 'agents',
+    title: 'Herdr session-restore integrations',
+    status: 'pass',
+    message: `Herdr session-restore hooks ready for configured harness(es): ${installedTargets.join(', ')}`,
+    details: {
+      installedTargets,
+    },
+  });
+}
+
 export function summarizeChecks(checks: readonly DiagnosticCheck[]): DoctorSummary {
   const summary = { pass: 0, warn: 0, fail: 0, skip: 0 };
   for (const check of checks) {
@@ -1455,7 +1552,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const gitPath = await checkGit(probe, out);
   await checkBash(probe, out);
   await checkBwrap(probe, options, out);
-  await checkHerdr(probe, out);
+  const herdrPath = await checkHerdr(probe, out);
   await checkLarkCli(probe, out);
 
   let specovoHome: string;
@@ -1568,6 +1665,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   }
 
   await checkDevelopmentHarnesses(probe, globalConfig, referencedHarnesses, out);
+  await checkHerdrIntegrations(probe, herdrPath, globalConfig, referencedHarnesses, out);
 
   const checks = out.checks;
   const summary = summarizeChecks(checks);
