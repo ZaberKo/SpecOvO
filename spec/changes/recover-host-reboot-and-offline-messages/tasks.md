@@ -2,8 +2,8 @@
 
 ## 1. Co-Located Session Cursors & Active Streaming-Card Crash Ledger
 
-- [ ] 1.1 Add `TypeBox`-validated `SessionFeishuCursorSchema` (`cursor.json` co-located under `projects/<project>/durable/<base64url(threadId)>/cursor.json` and `SPECOVO_HOME/durable/dm/<base64url(openId)>/cursor.json`) and `ActiveStreamsLedgerSchema` (`SPECOVO_HOME/run/active-streams.json`) with atomic `0600` read/write/remove helpers and corrupt-file fail-safe fallback in `src/storage/` and `src/cli/runtime-files.ts`.
-- [ ] 1.2 Wire `StreamingReplyCardSession` / `ThreadStreamingCardRegistry` and DM/unbound streaming sessions (`src/feishu/cards/streaming-card.ts`, `src/workflow/thread-messaging.ts`, `src/feishu/gateway/bot-session.ts`) to register live `{ cardId, messageId, lastSequence }` entries in `run/active-streams.json` upon card creation, unregister cleanly on `complete` / `interrupt`, and expose a startup zombie-card sealer that disables `streaming_mode` and removes dead `[ Stop ]` buttons via `updateCardKitWithSequenceRetry`.
+- [x] 1.1 Add `TypeBox`-validated `SessionFeishuCursorSchema` (`cursor.json` co-located under `projects/<project>/durable/<base64url(threadId)>/cursor.json` and `SPECOVO_HOME/durable/dm/<base64url(openId)>/cursor.json`) and `ActiveStreamsLedgerSchema` (`SPECOVO_HOME/run/active-streams.json`) with atomic `0600` read/write/remove helpers and corrupt-file fail-safe fallback in `src/storage/` and `src/cli/runtime-files.ts`.
+- [x] 1.2 Wire `StreamingReplyCardSession` / `ThreadStreamingCardRegistry` and DM/unbound streaming sessions (`src/feishu/cards/streaming-card.ts`, `src/workflow/thread-messaging.ts`, `src/feishu/gateway/bot-session.ts`) to register live `{ cardId, messageId, lastSequence }` entries in `run/active-streams.json` upon card creation, unregister cleanly on `complete` / `interrupt`, and expose a startup zombie-card sealer that disables `streaming_mode` and removes dead `[ Stop ]` buttons via `updateCardKitWithSequenceRetry`.
 
 ## 2. Coupled `herdr --session specovo` Snapshot Lifecycle & `doctor` / `setup` Readiness
 

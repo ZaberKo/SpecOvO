@@ -5,15 +5,41 @@ import { Type, type Static } from 'typebox';
 import { Value } from 'typebox/value';
 import { assertPathWithinBoundary } from '../storage/paths.js';
 import { atomicWriteFileSync } from '../storage/jsonc.js';
+import {
+  ActiveStreamEntrySchema,
+  ActiveStreamsLedgerSchema,
+  ActiveStreamScopeSchema,
+  type ActiveStreamEntry,
+  type ActiveStreamsLedger,
+  type ActiveStreamScope,
+} from '../storage/schemas.js';
+import {
+  clearActiveStreamsAtPath,
+  readActiveStreamsAtPath,
+  removeActiveStreamAtPath,
+  upsertActiveStreamAtPath,
+  writeActiveStreamsAtPath,
+} from '../storage/store.js';
+
+export {
+  ActiveStreamEntrySchema,
+  ActiveStreamsLedgerSchema,
+  ActiveStreamScopeSchema,
+  type ActiveStreamEntry,
+  type ActiveStreamsLedger,
+  type ActiveStreamScope,
+};
 
 export const DAEMON_RUN_DIR_NAME = 'run';
 export const DAEMON_LOCK_FILE_NAME = 'daemon.lock';
 export const DAEMON_STATUS_FILE_NAME = 'daemon-status.json';
+export const DAEMON_ACTIVE_STREAMS_FILE_NAME = 'active-streams.json';
 
 export interface DaemonRuntimePaths {
   readonly runDir: string;
   readonly lockPath: string;
   readonly statusPath: string;
+  readonly activeStreamsPath: string;
 }
 
 export function resolveDaemonRuntimePaths(specovoHome: string): DaemonRuntimePaths {
@@ -23,6 +49,10 @@ export function resolveDaemonRuntimePaths(specovoHome: string): DaemonRuntimePat
     runDir,
     lockPath: assertPathWithinBoundary(runDir, path.join(runDir, DAEMON_LOCK_FILE_NAME)),
     statusPath: assertPathWithinBoundary(runDir, path.join(runDir, DAEMON_STATUS_FILE_NAME)),
+    activeStreamsPath: assertPathWithinBoundary(
+      runDir,
+      path.join(runDir, DAEMON_ACTIVE_STREAMS_FILE_NAME),
+    ),
   };
 }
 
@@ -164,6 +194,35 @@ export function readDaemonStatus(
 export function writeDaemonStatus(paths: DaemonRuntimePaths, status: DaemonRuntimeStatus): void {
   fs.mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
   atomicWriteFileSync(paths.statusPath, `${JSON.stringify(status, null, 2)}\n`, { mode: 0o600 });
+}
+
+export function readActiveStreams(
+  paths: DaemonRuntimePaths,
+  onCorrupt?: (message: string) => void,
+): ActiveStreamEntry[] {
+  return readActiveStreamsAtPath(paths.activeStreamsPath, onCorrupt);
+}
+
+export function writeActiveStreams(
+  paths: DaemonRuntimePaths,
+  streams: readonly ActiveStreamEntry[],
+): ActiveStreamsLedger {
+  return writeActiveStreamsAtPath(paths.activeStreamsPath, streams);
+}
+
+export function upsertActiveStream(paths: DaemonRuntimePaths, entry: ActiveStreamEntry): void {
+  upsertActiveStreamAtPath(paths.activeStreamsPath, entry);
+}
+
+export function removeActiveStream(
+  paths: DaemonRuntimePaths,
+  filter: { readonly key?: string; readonly cardId?: string },
+): void {
+  removeActiveStreamAtPath(paths.activeStreamsPath, filter);
+}
+
+export function clearActiveStreams(paths: DaemonRuntimePaths): void {
+  clearActiveStreamsAtPath(paths.activeStreamsPath);
 }
 
 /**

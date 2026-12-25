@@ -9,6 +9,7 @@ import { withStreamingTurnObserver } from "../../../src/agents/orchestrator.js";
 import {
   assertValidCardV2Schema,
   buildStreamingReplyCard,
+  sealZombieStreamingCard,
   StreamingReplyCardSession,
 } from "../../../src/feishu/cards/index.js";
 import type { StreamingTurnEvent } from "../../../src/feishu/cards/streaming-card.js";
@@ -607,5 +608,87 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       expect(panel.border?.color).toBe("red");
       expect(panel.header.title.content).toBe("✗ $ pnpm test · 150ms");
     }
+  });
+
+  it("invokes lifecycleCallbacks across start/update/complete and seals pre-crash zombie streaming cards cleanly", async () => {
+    const mock = createMockStreamingClient();
+    const opened: Array<{ cardId: string; messageId?: string; sequence: number }> = [];
+    const seqUpdates: number[] = [];
+    const closed: string[] = [];
+
+    const session = new StreamingReplyCardSession(mock.client, {
+      stopActionPayload: { scope: "bound_group", projectId: "alpha", threadId: "omt_1" },
+      lifecycleCallbacks: {
+        onStreamOpened: (info) => opened.push(info),
+        onStreamSequenceUpdated: (info) => seqUpdates.push(info.sequence),
+        onStreamClosed: (info) => closed.push(info.cardId),
+      },
+    });
+
+    const started = await session.start({ replyToMessageId: "om_root_1" });
+    expect(opened.length).toBeGreaterThanOrEqual(1);
+    expect(opened.at(-1)?.cardId).toBe(started.cardId);
+    expect(opened.at(-1)?.messageId).toBeTruthy();
+
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_1",
+      toolName: "bash",
+      arguments: { command: "echo ok" },
+    });
+    expect(seqUpdates.length).toBeGreaterThanOrEqual(1);
+
+    await session.complete("Finished cleanly.");
+    expect(closed).toEqual([started.cardId]);
+
+    // Simulate a second card that crashed mid-stream before complete() ran:
+    // 1) Fallback path (without cardElement.update) seals card with streaming_mode=false and zero [ Stop ] button
+    const zombieMockFallback = createMockStreamingClient();
+    const zombie1 = new StreamingReplyCardSession(zombieMockFallback.client, {
+      stopActionPayload: { scope: "bound_group", projectId: "alpha", threadId: "omt_z1" },
+    });
+    const z1Started = await zombie1.start({ replyToMessageId: "om_root_z1" });
+    const sealed1 = await sealZombieStreamingCard({
+      client: zombieMockFallback.client,
+      cardId: z1Started.cardId,
+      lastSequence: 5,
+    });
+    expect(sealed1).toBe(true);
+    expect(zombieMockFallback.settingsPatches.at(-1)?.settings).toMatchObject({
+      config: { streaming_mode: false },
+    });
+    const lastPushedCard = zombieMockFallback.updatedCards.get(z1Started.cardId)?.at(-1);
+    expect(lastPushedCard?.config?.streaming_mode).toBe(false);
+    expect(JSON.stringify(lastPushedCard)).not.toContain("str_stop_btn");
+
+    // 2) In-place cardElement.update path replaces str_stop_row without wiping streamed blocks
+    const elementUpdates: Array<{ cardId: string; elementId: string; element: string }> = [];
+    const zombieMockInPlace = createMockStreamingClient();
+    (
+      zombieMockInPlace.client.cardkit.v1.cardElement as unknown as {
+        update: (p: {
+          path: { card_id: string; element_id: string };
+          data: { element: string; sequence: number };
+        }) => Promise<{ code: number }>;
+      }
+    ).update = vi.fn(async (p) => {
+      elementUpdates.push({
+        cardId: p.path.card_id,
+        elementId: p.path.element_id,
+        element: p.data.element,
+      });
+      return { code: 0 };
+    });
+
+    const sealed2 = await sealZombieStreamingCard({
+      client: zombieMockInPlace.client,
+      cardId: "card_zombie_inplace",
+      lastSequence: 12,
+    });
+    expect(sealed2).toBe(true);
+    expect(elementUpdates).toHaveLength(1);
+    expect(elementUpdates[0]?.elementId).toBe("str_stop_row");
+    expect(elementUpdates[0]?.element).toContain("Interrupted by service restart");
+    expect(zombieMockInPlace.updatedCards.has("card_zombie_inplace")).toBe(false);
   });
 });

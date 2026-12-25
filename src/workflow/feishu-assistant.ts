@@ -42,6 +42,7 @@ import {
 import {
   formatToolBlock,
   type DisplayPathRoots,
+  type StreamingCardLifecycleCallbacks,
   type StreamingTurnEventHandler,
 } from '../feishu/cards/streaming-card.js';
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
@@ -1164,9 +1165,56 @@ export class FeishuBotSessionManager {
             sessionKey: params.sessionKey,
           };
 
+    const activeStreamsPath = this.store.paths.activeStreamsPath;
+    let streamStartedAtIso: string | undefined;
+    let recordedStreamMessageId: string | undefined;
+    const lifecycleCallbacks: StreamingCardLifecycleCallbacks = {
+      onStreamOpened: (info) => {
+        const nowIso = new Date().toISOString();
+        streamStartedAtIso = streamStartedAtIso ?? nowIso;
+        if (info.messageId) {
+          recordedStreamMessageId = info.messageId;
+        }
+        this.store.upsertActiveStream({
+          key: params.sessionKey,
+          scope: params.target.kind === 'dm' ? 'dm' : 'unbound_group',
+          ...(params.target.kind === 'dm'
+            ? { dmSenderId: params.target.openId }
+            : { chatId: params.target.chatId, threadId: params.target.threadId }),
+          cardId: info.cardId,
+          ...(recordedStreamMessageId ? { messageId: recordedStreamMessageId } : {}),
+          lastSequence: Math.max(1, info.sequence),
+          startedAt: streamStartedAtIso,
+          updatedAt: nowIso,
+        });
+      },
+      onStreamSequenceUpdated: (info) => {
+        const nowIso = new Date().toISOString();
+        streamStartedAtIso = streamStartedAtIso ?? nowIso;
+        this.store.upsertActiveStream({
+          key: params.sessionKey,
+          scope: params.target.kind === 'dm' ? 'dm' : 'unbound_group',
+          ...(params.target.kind === 'dm'
+            ? { dmSenderId: params.target.openId }
+            : { chatId: params.target.chatId, threadId: params.target.threadId }),
+          cardId: info.cardId,
+          ...(recordedStreamMessageId ? { messageId: recordedStreamMessageId } : {}),
+          lastSequence: Math.max(1, info.sequence),
+          startedAt: streamStartedAtIso,
+          updatedAt: nowIso,
+        });
+      },
+      onStreamClosed: (info) => {
+        if (activeStreamsPath) {
+          this.store.removeActiveStream({ cardId: info.cardId });
+        }
+      },
+    };
+
     const streamSession = new StreamingReplyCardSession(client, {
       foldRegistry: this.foldRegistry,
       stopActionPayload,
+      lifecycleCallbacks,
     });
     const started = await streamSession.start(
       params.target.kind === 'dm'

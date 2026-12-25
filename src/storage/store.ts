@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import path from 'node:path';
 import {
   emitCuratedSkills,
   emitCuratedSkillsSync,
@@ -21,6 +22,8 @@ import {
   type SpecovoPaths,
 } from './paths.js';
 import {
+  ActiveStreamEntrySchema,
+  ActiveStreamsLedgerSchema,
   assertGlobalBaselineConfig,
   ConfigSchema,
   DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES,
@@ -29,14 +32,18 @@ import {
   emitJsonSchemasSync,
   FeishuConfigSchema,
   ProjectConfigSchema,
+  SessionFeishuCursorSchema,
   WorkflowStateSchema,
   validateWithSchema,
+  type ActiveStreamEntry,
+  type ActiveStreamsLedger,
   type CodingHarness,
   type Config,
   type DevelopmentPermission,
   type DevelopmentRoleConfig,
   type FeishuConfig,
   type ProjectConfig,
+  type SessionFeishuCursor,
   type WorkflowState,
   type ThinkingLevel,
   type WorkflowCompactionPolicyOverride,
@@ -1269,4 +1276,294 @@ export class SpecovoStore {
     const effective = this.resolveEffectiveConfig(projectId);
     return resolveWorkflowRoleApiKey(effective.workflow[role], this.getEffectiveEnv());
   }
+
+  // ---------------------------------------------------------------------------
+  // Co-Located Per-Session Feishu Cursors (`cursor.json`) & Active Streams (`run/active-streams.json`)
+  // ---------------------------------------------------------------------------
+
+  public readThreadCursor(
+    projectId: string,
+    threadId: string,
+    onCorrupt?: (message: string) => void,
+  ): SessionFeishuCursor | undefined {
+    return readSessionCursorAtPath(this.paths.threadCursorPath(projectId, threadId), onCorrupt);
+  }
+
+  public writeThreadCursor(
+    projectId: string,
+    threadId: string,
+    cursor: Omit<SessionFeishuCursor, 'updatedAt'> & { readonly updatedAt?: string },
+  ): SessionFeishuCursor {
+    const targetPath = this.paths.threadCursorPath(projectId, threadId);
+    assertPathWithinBoundary(this.homeDir, targetPath);
+    return writeSessionCursorAtPath(targetPath, cursor);
+  }
+
+  public advanceThreadCursor(
+    projectId: string,
+    threadId: string,
+    patch: {
+      readonly lastMessageId: string;
+      readonly lastCreateTimeMs: number;
+      readonly chatId?: string;
+      readonly feishuThreadId?: string;
+      readonly updatedAt?: string;
+    },
+  ): SessionFeishuCursor {
+    const targetPath = this.paths.threadCursorPath(projectId, threadId);
+    assertPathWithinBoundary(this.homeDir, targetPath);
+    return advanceSessionCursorAtPath(targetPath, patch);
+  }
+
+  public readDmCursor(
+    openId: string,
+    onCorrupt?: (message: string) => void,
+  ): SessionFeishuCursor | undefined {
+    return readSessionCursorAtPath(this.paths.dmCursorPath(openId), onCorrupt);
+  }
+
+  public writeDmCursor(
+    openId: string,
+    cursor: Omit<SessionFeishuCursor, 'updatedAt'> & { readonly updatedAt?: string },
+  ): SessionFeishuCursor {
+    const targetPath = this.paths.dmCursorPath(openId);
+    assertPathWithinBoundary(this.homeDir, targetPath);
+    return writeSessionCursorAtPath(targetPath, cursor);
+  }
+
+  public advanceDmCursor(
+    openId: string,
+    patch: {
+      readonly lastMessageId: string;
+      readonly lastCreateTimeMs: number;
+      readonly chatId?: string;
+      readonly updatedAt?: string;
+    },
+  ): SessionFeishuCursor {
+    const targetPath = this.paths.dmCursorPath(openId);
+    assertPathWithinBoundary(this.homeDir, targetPath);
+    return advanceSessionCursorAtPath(targetPath, patch);
+  }
+
+  public readActiveStreams(onCorrupt?: (message: string) => void): ActiveStreamEntry[] {
+    return readActiveStreamsAtPath(this.paths.activeStreamsPath, onCorrupt);
+  }
+
+  public upsertActiveStream(entry: ActiveStreamEntry): void {
+    upsertActiveStreamAtPath(this.paths.activeStreamsPath, entry);
+  }
+
+  public removeActiveStream(filter: { readonly key?: string; readonly cardId?: string }): void {
+    removeActiveStreamAtPath(this.paths.activeStreamsPath, filter);
+  }
+
+  public clearActiveStreams(): void {
+    clearActiveStreamsAtPath(this.paths.activeStreamsPath);
+  }
+}
+
+export function readSessionCursorAtPath(
+  cursorPath: string,
+  onCorrupt?: (message: string) => void,
+): SessionFeishuCursor | undefined {
+  if (!fs.existsSync(cursorPath)) {
+    return undefined;
+  }
+  try {
+    const raw = fs.readFileSync(cursorPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    return validateWithSchema(
+      SessionFeishuCursorSchema,
+      parsed,
+      'SessionFeishuCursor',
+      cursorPath,
+    );
+  } catch (error) {
+    onCorrupt?.(
+      `Corrupt or invalid session cursor at "${cursorPath}": ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return undefined;
+  }
+}
+
+export function writeSessionCursorAtPath(
+  cursorPath: string,
+  cursor: Omit<SessionFeishuCursor, 'updatedAt'> & { readonly updatedAt?: string },
+): SessionFeishuCursor {
+  const payload: SessionFeishuCursor = {
+    lastMessageId: cursor.lastMessageId.trim(),
+    lastCreateTimeMs: Math.max(0, Math.floor(cursor.lastCreateTimeMs)),
+    ...(cursor.chatId?.trim() ? { chatId: cursor.chatId.trim() } : {}),
+    ...(cursor.feishuThreadId?.trim() ? { feishuThreadId: cursor.feishuThreadId.trim() } : {}),
+    updatedAt: cursor.updatedAt?.trim() || new Date().toISOString(),
+  };
+  const validated = validateWithSchema(
+    SessionFeishuCursorSchema,
+    payload,
+    'SessionFeishuCursor',
+    cursorPath,
+  );
+  fs.mkdirSync(path.dirname(cursorPath), { recursive: true, mode: 0o700 });
+  atomicWriteFileSync(cursorPath, `${JSON.stringify(validated, null, 2)}\n`, { mode: 0o600 });
+  return validated;
+}
+
+export function advanceSessionCursorAtPath(
+  cursorPath: string,
+  patch: {
+    readonly lastMessageId: string;
+    readonly lastCreateTimeMs: number;
+    readonly chatId?: string;
+    readonly feishuThreadId?: string;
+    readonly updatedAt?: string;
+  },
+): SessionFeishuCursor {
+  const existing = readSessionCursorAtPath(cursorPath);
+  const incomingTime = Math.max(0, Math.floor(patch.lastCreateTimeMs));
+  const shouldAdvanceMessage =
+    !existing || incomingTime >= existing.lastCreateTimeMs || !existing.lastMessageId;
+  const nextMessageId = shouldAdvanceMessage
+    ? patch.lastMessageId.trim()
+    : existing.lastMessageId;
+  const nextCreateTimeMs = existing
+    ? Math.max(existing.lastCreateTimeMs, incomingTime)
+    : incomingTime;
+  const nextChatId = patch.chatId?.trim() || existing?.chatId;
+  const nextFeishuThreadId = patch.feishuThreadId?.trim() || existing?.feishuThreadId;
+  return writeSessionCursorAtPath(cursorPath, {
+    lastMessageId: nextMessageId,
+    lastCreateTimeMs: nextCreateTimeMs,
+    ...(nextChatId ? { chatId: nextChatId } : {}),
+    ...(nextFeishuThreadId ? { feishuThreadId: nextFeishuThreadId } : {}),
+    ...(patch.updatedAt ? { updatedAt: patch.updatedAt } : {}),
+  });
+}
+
+export function readActiveStreamsAtPath(
+  activeStreamsPath: string,
+  onCorrupt?: (message: string) => void,
+): ActiveStreamEntry[] {
+  if (!fs.existsSync(activeStreamsPath)) {
+    return [];
+  }
+  try {
+    const raw = fs.readFileSync(activeStreamsPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Array.isArray((parsed as { streams?: unknown }).streams)
+    ) {
+      try {
+        const validated = validateWithSchema(
+          ActiveStreamsLedgerSchema,
+          parsed,
+          'ActiveStreamsLedger',
+          activeStreamsPath,
+        );
+        return [...validated.streams];
+      } catch (err) {
+        onCorrupt?.(
+          `Partially malformed active-streams ledger at "${activeStreamsPath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+        const rawStreams = (parsed as { streams: unknown[] }).streams;
+        const salvaged: ActiveStreamEntry[] = [];
+        for (const item of rawStreams) {
+          try {
+            salvaged.push(
+              validateWithSchema(
+                ActiveStreamEntrySchema,
+                item,
+                'ActiveStreamEntry',
+                activeStreamsPath,
+              ),
+            );
+          } catch {
+            // Skip malformed individual stream entry while preserving valid sibling entries.
+          }
+        }
+        return salvaged;
+      }
+    }
+    onCorrupt?.(`Invalid active-streams ledger format at "${activeStreamsPath}"`);
+    return [];
+  } catch (error) {
+    onCorrupt?.(
+      `Corrupt active-streams ledger at "${activeStreamsPath}": ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return [];
+  }
+}
+
+export function writeActiveStreamsAtPath(
+  activeStreamsPath: string,
+  streams: readonly ActiveStreamEntry[],
+): ActiveStreamsLedger {
+  const payload: ActiveStreamsLedger = {
+    version: 1,
+    streams: [...streams],
+  };
+  const validated = validateWithSchema(
+    ActiveStreamsLedgerSchema,
+    payload,
+    'ActiveStreamsLedger',
+    activeStreamsPath,
+  );
+  fs.mkdirSync(path.dirname(activeStreamsPath), { recursive: true, mode: 0o700 });
+  atomicWriteFileSync(activeStreamsPath, `${JSON.stringify(validated, null, 2)}\n`, {
+    mode: 0o600,
+  });
+  return validated;
+}
+
+export function upsertActiveStreamAtPath(
+  activeStreamsPath: string,
+  entry: ActiveStreamEntry,
+): void {
+  const validated = validateWithSchema(
+    ActiveStreamEntrySchema,
+    entry,
+    'ActiveStreamEntry',
+    activeStreamsPath,
+  );
+  const current = readActiveStreamsAtPath(activeStreamsPath);
+  const filtered = current.filter(
+    (item) => item.key !== validated.key && item.cardId !== validated.cardId,
+  );
+  filtered.push(validated);
+  writeActiveStreamsAtPath(activeStreamsPath, filtered);
+}
+
+export function removeActiveStreamAtPath(
+  activeStreamsPath: string,
+  filter: { readonly key?: string; readonly cardId?: string },
+): void {
+  if (!fs.existsSync(activeStreamsPath)) {
+    return;
+  }
+  if (!filter.key && !filter.cardId) {
+    return;
+  }
+  const current = readActiveStreamsAtPath(activeStreamsPath);
+  const remaining = current.filter((item) => {
+    if (filter.key && item.key === filter.key) {
+      return false;
+    }
+    if (filter.cardId && item.cardId === filter.cardId) {
+      return false;
+    }
+    return true;
+  });
+  if (remaining.length === current.length) {
+    return;
+  }
+  writeActiveStreamsAtPath(activeStreamsPath, remaining);
+}
+
+export function clearActiveStreamsAtPath(activeStreamsPath: string): void {
+  if (!fs.existsSync(activeStreamsPath)) {
+    return;
+  }
+  writeActiveStreamsAtPath(activeStreamsPath, []);
 }

@@ -6,6 +6,7 @@ import {
 import {
   attachTurnEventObserver,
   type DisplayPathRoots,
+  type StreamingCardLifecycleCallbacks,
   type StreamingTurnEvent,
   type StreamingTurnEventHandler,
 } from '../feishu/cards/streaming-card.js';
@@ -15,6 +16,11 @@ import type {
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
 } from '../feishu/types.js';
+import {
+  createSpecovoPaths,
+  removeActiveStreamAtPath,
+  upsertActiveStreamAtPath,
+} from '../storage/index.js';
 
 const MAX_THREAD_TEXT_LENGTH = 4000;
 
@@ -150,6 +156,15 @@ function normalizeTurnEventForCard(event: StreamingTurnEvent): StreamingTurnEven
 export class ThreadStreamingCardRegistry {
   private readonly entries = new Map<string, ThreadCardState>();
   private readonly settledListeners = new Map<string, Set<() => void>>();
+  private readonly specovoHome?: string;
+
+  public constructor(options?: { readonly specovoHome?: string }) {
+    this.specovoHome = options?.specovoHome;
+  }
+
+  public getSpecovoHome(): string | undefined {
+    return this.specovoHome;
+  }
 
   private key(projectId: string, threadId: string): string {
     return `${projectId}::${threadId}`;
@@ -523,6 +538,13 @@ export interface StreamOrchestratorTurnOptions<
   readonly releaseMailboxWake?: () => void;
   readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly onThreadAlias?: ThreadAliasRegistrar;
+  readonly specovoHome?: string;
+  readonly chatId?: string;
+  readonly onOutboundCardMessage?: (info: {
+    readonly cardId: string;
+    readonly messageId?: string;
+    readonly threadId?: string;
+  }) => void;
   readonly runTurn: (
     onToolStep: (stepDescription: string) => Promise<void>,
     onTextSnapshot: (fullTextSoFar: string) => void,
@@ -582,13 +604,67 @@ export async function streamOrchestratorTurnInThread<
 
   const foldRegistry = options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
   const { registry, orchestrator } = options;
+  const effectiveSpecovoHome = options.specovoHome ?? registry?.getSpecovoHome();
+  const activeStreamsPath = effectiveSpecovoHome
+    ? createSpecovoPaths(effectiveSpecovoHome).activeStreamsPath
+    : undefined;
+  const buildLifecycleCallbacks = (): StreamingCardLifecycleCallbacks | undefined => {
+    if (!activeStreamsPath) {
+      return undefined;
+    }
+    const streamKey = `bound_group:${options.projectId}:${options.canonicalThreadId}`;
+    let startedAtIso: string | undefined;
+    let recordedMessageId: string | undefined;
+    return {
+      onStreamOpened: (info) => {
+        const nowIso = new Date().toISOString();
+        startedAtIso = startedAtIso ?? nowIso;
+        if (info.messageId) {
+          recordedMessageId = info.messageId;
+        }
+        upsertActiveStreamAtPath(activeStreamsPath, {
+          key: streamKey,
+          scope: 'bound_group',
+          projectId: options.projectId,
+          threadId: options.canonicalThreadId,
+          ...(options.chatId ? { chatId: options.chatId } : {}),
+          cardId: info.cardId,
+          ...(recordedMessageId ? { messageId: recordedMessageId } : {}),
+          lastSequence: Math.max(1, info.sequence),
+          startedAt: startedAtIso,
+          updatedAt: nowIso,
+        });
+      },
+      onStreamSequenceUpdated: (info) => {
+        const nowIso = new Date().toISOString();
+        startedAtIso = startedAtIso ?? nowIso;
+        upsertActiveStreamAtPath(activeStreamsPath, {
+          key: streamKey,
+          scope: 'bound_group',
+          projectId: options.projectId,
+          threadId: options.canonicalThreadId,
+          ...(options.chatId ? { chatId: options.chatId } : {}),
+          cardId: info.cardId,
+          ...(recordedMessageId ? { messageId: recordedMessageId } : {}),
+          lastSequence: Math.max(1, info.sequence),
+          startedAt: startedAtIso,
+          updatedAt: nowIso,
+        });
+      },
+      onStreamClosed: (info) => {
+        removeActiveStreamAtPath(activeStreamsPath, { cardId: info.cardId });
+      },
+    };
+  };
 
   // Legacy single-turn mode when no quiescent registry/orchestrator is supplied.
   if (!registry || !orchestrator) {
+    const lifecycleCallbacks = buildLifecycleCallbacks();
     const session = new StreamingReplyCardSession(options.client, {
       foldRegistry,
       ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
+      ...(lifecycleCallbacks ? { lifecycleCallbacks } : {}),
     });
     const started = await session.start({
       replyToMessageId: anchorId,
@@ -597,6 +673,7 @@ export async function streamOrchestratorTurnInThread<
       ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
     });
+    options.onOutboundCardMessage?.(started);
 
     if (started.threadId && started.threadId !== options.canonicalThreadId) {
       options.onThreadAlias?.(
@@ -669,10 +746,12 @@ export async function streamOrchestratorTurnInThread<
   const observer = registry.getOrCreateObserver(options.projectId, options.canonicalThreadId);
 
   const openFreshSession = async (): Promise<StreamingReplyCardSession> => {
+    const lifecycleCallbacks = buildLifecycleCallbacks();
     const fresh = new StreamingReplyCardSession(options.client, {
       foldRegistry,
       stopActionPayload,
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
+      ...(lifecycleCallbacks ? { lifecycleCallbacks } : {}),
     });
     const started = await fresh.start({
       replyToMessageId: anchorId,
@@ -681,6 +760,7 @@ export async function streamOrchestratorTurnInThread<
       stopActionPayload,
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
     });
+    options.onOutboundCardMessage?.(started);
     if (started.threadId && started.threadId !== options.canonicalThreadId) {
       options.onThreadAlias?.(
         options.projectId,

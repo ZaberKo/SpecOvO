@@ -15,6 +15,8 @@ import {
   parseJsonc,
   ProjectConfigSchema,
   SchemaValidationError,
+  SessionFeishuCursorSchema,
+  SpecovoStore,
   serializeJsonc,
   stripJsoncComments,
   WORKFLOW_STAGES,
@@ -421,5 +423,81 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
     expect(() => atomicWriteFileSync(conflictDirTarget, '{"bad": true}\n')).toThrow();
     const rootEntries = fs.readdirSync(tempDir);
     expect(rootEntries.some((name) => name.includes('.tmp-'))).toBe(false);
+  });
+
+  it('persists co-located 0600 cursor.json and run/active-streams.json without message bodies and fails safe on corruption', () => {
+    const store = new SpecovoStore({ homeDir: tempDir });
+
+    const threadCursor = store.advanceThreadCursor('alpha', 'thread_om_root_1', {
+      lastMessageId: 'om_101',
+      lastCreateTimeMs: 1_766_650_000_000,
+      feishuThreadId: 'omt_thread_1',
+    });
+    expect(threadCursor.lastMessageId).toBe('om_101');
+    expect(threadCursor.feishuThreadId).toBe('omt_thread_1');
+    const threadCursorPath = store.paths.threadCursorPath('alpha', 'thread_om_root_1');
+    expect(fs.statSync(threadCursorPath).mode & 0o777).toBe(0o600);
+
+    // Reject extra fields such as message body text in SessionFeishuCursorSchema
+    expect(() =>
+      validateWithSchema(
+        SessionFeishuCursorSchema,
+        {
+          lastMessageId: 'om_101',
+          lastCreateTimeMs: 1_766_650_000_000,
+          updatedAt: new Date().toISOString(),
+          text: 'forbidden body storage',
+        },
+        'SessionFeishuCursor',
+      ),
+    ).toThrowError(SchemaValidationError);
+
+    // Out-of-order older timestamp does not regress cursor watermark while preserving feishuThreadId
+    const nonRegressed = store.advanceThreadCursor('alpha', 'thread_om_root_1', {
+      lastMessageId: 'om_100',
+      lastCreateTimeMs: 1_766_649_000_000,
+    });
+    expect(nonRegressed.lastMessageId).toBe('om_101');
+    expect(nonRegressed.lastCreateTimeMs).toBe(1_766_650_000_000);
+    expect(nonRegressed.feishuThreadId).toBe('omt_thread_1');
+
+    // DM cursor co-locates inside durable/dm/<base64url(openId)>/cursor.json
+    const dmCursor = store.advanceDmCursor('ou_admin_1', {
+      lastMessageId: 'om_dm_1',
+      lastCreateTimeMs: 1_766_650_100_000,
+      chatId: 'oc_p2p_admin_1',
+    });
+    expect(dmCursor.chatId).toBe('oc_p2p_admin_1');
+    expect(store.readDmCursor('ou_admin_1')?.lastMessageId).toBe('om_dm_1');
+
+    // Corrupt cursor fails safe (undefined + warning callback)
+    fs.writeFileSync(threadCursorPath, '{truncated-json', { mode: 0o600 });
+    const warnings: string[] = [];
+    expect(store.readThreadCursor('alpha', 'thread_om_root_1', (w) => warnings.push(w))).toBeUndefined();
+    expect(warnings).toHaveLength(1);
+
+    // Active-streams ledger upsert, 0600 permissions, partial salvage, and removal
+    store.upsertActiveStream({
+      key: 'bound_group:alpha:omt_thread_1',
+      scope: 'bound_group',
+      projectId: 'alpha',
+      threadId: 'omt_thread_1',
+      cardId: 'card_live_1',
+      messageId: 'om_reply_1',
+      lastSequence: 4,
+      startedAt: '2026-12-25T10:00:00.000Z',
+      updatedAt: '2026-12-25T10:00:05.000Z',
+    });
+    expect(fs.statSync(store.paths.activeStreamsPath).mode & 0o777).toBe(0o600);
+    expect(store.readActiveStreams()).toHaveLength(1);
+
+    store.removeActiveStream({ cardId: 'card_live_1' });
+    expect(store.readActiveStreams()).toEqual([]);
+
+    // Truncated active-streams.json fails safe with []
+    fs.writeFileSync(store.paths.activeStreamsPath, '{"version":1,"streams":[{broken', { mode: 0o600 });
+    const streamWarnings: string[] = [];
+    expect(store.readActiveStreams((w) => streamWarnings.push(w))).toEqual([]);
+    expect(streamWarnings).toHaveLength(1);
   });
 });

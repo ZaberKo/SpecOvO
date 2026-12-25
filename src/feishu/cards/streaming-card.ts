@@ -11,8 +11,11 @@ import type {
 } from "../types.js";
 import {
   assertValidCardV2Schema,
+  bumpSequenceAfterCollision,
   countCardKitTagNodes,
   escapeCardMarkdownText,
+  extractFeishuCardErrorInfo,
+  isSequenceCollisionError,
   updateCardKitWithSequenceRetry,
 } from "./schema-guard.js";
 import type { TextFoldLevelNumber } from "./textfold.js";
@@ -1706,6 +1709,159 @@ function isDownwardSubagentToolCall(
   return toolName === "subagent_spawn" || toolName === "send_message";
 }
 
+export interface StreamingCardLifecycleCallbacks {
+  readonly onStreamOpened?: (info: {
+    readonly cardId: string;
+    readonly messageId?: string;
+    readonly threadId?: string;
+    readonly sequence: number;
+  }) => void;
+  readonly onStreamSequenceUpdated?: (info: {
+    readonly cardId: string;
+    readonly sequence: number;
+  }) => void;
+  readonly onStreamClosed?: (info: {
+    readonly cardId: string;
+  }) => void;
+}
+
+/**
+ * Seals a pre-crash zombie Feishu CardKit 2.0 streaming reply card found in
+ * `run/active-streams.json` upon daemon startup:
+ * 1. Best-effort disables `streaming_mode` via `cardkit.v1.card.settings` (with sequence-collision retry).
+ * 2. Replaces `str_stop_row` (`[ Stop ]` button) in-place via `cardkit.v1.cardElement.update`
+ *    when supported so all previously streamed `Thinking` / `Tool` / `Subagent` / `Answer`
+ *    blocks on the card remain 100% intact.
+ * 3. Falls back to `updateCardKitWithSequenceRetry` pushing a clean sealed card if
+ *    `cardElement.update` is unavailable or fails.
+ */
+export async function sealZombieStreamingCard(params: {
+  readonly client: FeishuSdkClient;
+  readonly cardId: string;
+  readonly lastSequence?: number;
+  readonly note?: string;
+}): Promise<boolean> {
+  const cardId = params.cardId.trim();
+  if (!cardId) {
+    return false;
+  }
+  const note = params.note?.trim() || "Interrupted by service restart";
+  let seq = Math.max(2, Math.floor(params.lastSequence ?? 1) + 50);
+
+  const settingsFn = params.client.cardkit?.v1?.card?.settings;
+  if (typeof settingsFn === "function") {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const res = await settingsFn({
+          path: { card_id: cardId },
+          data: {
+            settings: JSON.stringify({
+              config: {
+                streaming_mode: false,
+                summary: { content: note },
+              },
+            }),
+            sequence: seq,
+            uuid: `zset_${cardId.replace(/[^a-zA-Z0-9]/g, "").slice(-12)}_${seq}`,
+          },
+        });
+        if (res.code === undefined || res.code === 0) {
+          break;
+        }
+        const info = extractFeishuCardErrorInfo(res);
+        if (attempt < 2 && isSequenceCollisionError(info)) {
+          seq = bumpSequenceAfterCollision(seq, info.msg);
+          continue;
+        }
+        break;
+      } catch (err) {
+        const info = extractFeishuCardErrorInfo(err);
+        if (attempt < 2 && isSequenceCollisionError(info)) {
+          seq = bumpSequenceAfterCollision(seq, info.msg);
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  const updateElementFn = (
+    params.client.cardkit?.v1?.cardElement as
+      | {
+          update?: (payload: {
+            path: { card_id: string; element_id: string };
+            data: { element: string; sequence: number; uuid?: string };
+          }) => Promise<{ code?: number; msg?: string }>;
+        }
+      | undefined
+  )?.update;
+
+  if (typeof updateElementFn === "function") {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      seq += 1;
+      try {
+        const res = await updateElementFn({
+          path: { card_id: cardId, element_id: "str_stop_row" },
+          data: {
+            element: JSON.stringify({
+              tag: "markdown",
+              element_id: "str_stop_row",
+              text_size: "notation",
+              content: `*${escapeCardMarkdownText(note)}*`,
+            }),
+            sequence: seq,
+            uuid: `zelm_${cardId.replace(/[^a-zA-Z0-9]/g, "").slice(-12)}_${seq}`,
+          },
+        });
+        if (res.code === undefined || res.code === 0) {
+          return true;
+        }
+        const info = extractFeishuCardErrorInfo(res);
+        if (attempt < 2 && isSequenceCollisionError(info)) {
+          seq = bumpSequenceAfterCollision(seq, info.msg);
+          continue;
+        }
+        break;
+      } catch (err) {
+        const info = extractFeishuCardErrorInfo(err);
+        if (attempt < 2 && isSequenceCollisionError(info)) {
+          seq = bumpSequenceAfterCollision(seq, info.msg);
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  const updateCardFn = params.client.cardkit?.v1?.card?.update;
+  if (typeof updateCardFn !== "function") {
+    return false;
+  }
+
+  try {
+    const fallbackCard = buildStreamingReplyCard({
+      phase: "completed",
+      interrupted: true,
+      streamingMode: false,
+      text: `_${note}_`,
+    });
+    await updateCardKitWithSequenceRetry({
+      client: params.client,
+      cardId,
+      card: fallbackCard,
+      getSequence: () => seq,
+      setSequence: (nextSeq) => {
+        seq = nextSeq;
+      },
+      uuidPrefix: `zupd_${cardId.replace(/[^a-zA-Z0-9]/g, "").slice(-12)}`,
+      errorContext: `Zombie streaming card seal failed for "${cardId}"`,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Stateful CardKit 2.0 `pi`-style multi-block streaming reply controller over `@larksuiteoapi/node-sdk`,
  * supporting 1-level nested `Subagent` panels, 200-tag coalescing, running `[ Stop ]` interrupt,
@@ -1724,6 +1880,8 @@ export class StreamingReplyCardSession {
   private currentStatus?: string;
   private pathRoots?: DisplayPathRoots;
   private stopActionPayload?: Record<string, unknown>;
+  private lifecycleCallbacks?: StreamingCardLifecycleCallbacks;
+  private streamClosedNotified = false;
   private readonly toolSteps: string[] = [];
   private readonly blocks: MutableTurnBlock[] = [];
   private readonly blocksByContentKey = new Map<
@@ -1750,12 +1908,26 @@ export class StreamingReplyCardSession {
       foldRegistry?: StreamingReplyFoldRegistry;
       pathRoots?: DisplayPathRoots;
       stopActionPayload?: Record<string, unknown>;
+      lifecycleCallbacks?: StreamingCardLifecycleCallbacks;
     },
   ) {
     this.client = client;
     this.replyId = options?.replyId ?? `sr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     this.pathRoots = options?.pathRoots;
     this.stopActionPayload = options?.stopActionPayload;
+    this.lifecycleCallbacks = options?.lifecycleCallbacks;
+  }
+
+  private notifyStreamClosedOnce(): void {
+    if (this.streamClosedNotified || !this.cardId) {
+      return;
+    }
+    this.streamClosedNotified = true;
+    try {
+      this.lifecycleCallbacks?.onStreamClosed?.({ cardId: this.cardId });
+    } catch {
+      // Never fail card finalization due to local ledger callback errors.
+    }
   }
 
   private enqueueWrite(work: () => Promise<void>): Promise<void> {
@@ -1868,6 +2040,14 @@ export class StreamingReplyCardSession {
       throw new Error("CardKit create did not return card_id");
     }
     this.cardId = cardId;
+    try {
+      this.lifecycleCallbacks?.onStreamOpened?.({
+        cardId,
+        sequence: this.sequence,
+      });
+    } catch {
+      // Never fail card creation due to local ledger callback errors.
+    }
 
     const cardMsgContent = JSON.stringify({
       type: "card",
@@ -1932,6 +2112,17 @@ export class StreamingReplyCardSession {
       this.threadId = sendRes.data?.thread_id ?? null;
     } else {
       throw new Error("StreamingReplyCardSession.start requires replyToMessageId or chatId");
+    }
+
+    try {
+      this.lifecycleCallbacks?.onStreamOpened?.({
+        cardId,
+        ...(this.messageId ? { messageId: this.messageId } : {}),
+        ...(this.threadId ? { threadId: this.threadId } : {}),
+        sequence: this.sequence,
+      });
+    } catch {
+      // Never fail card start due to local ledger callback errors.
     }
 
     return {
@@ -3270,7 +3461,11 @@ export class StreamingReplyCardSession {
       replyId: this.replyId,
     });
 
-    await this.closeStreamingModeAndPushFinalCard(finalCard);
+    try {
+      await this.closeStreamingModeAndPushFinalCard(finalCard);
+    } finally {
+      this.notifyStreamClosedOnce();
+    }
   }
 
   /**
@@ -3374,7 +3569,11 @@ export class StreamingReplyCardSession {
       replyId: this.replyId,
     });
 
-    await this.closeStreamingModeAndPushFinalCard(finalCard);
+    try {
+      await this.closeStreamingModeAndPushFinalCard(finalCard);
+    } finally {
+      this.notifyStreamClosedOnce();
+    }
     return finalCard;
   }
 
@@ -3420,5 +3619,13 @@ export class StreamingReplyCardSession {
       uuidPrefix: `upd_${cardId.replace(/[^a-zA-Z0-9]/g, "").slice(-12)}`,
       errorContext: `CardKit update failed for "${cardId}"`,
     });
+    try {
+      this.lifecycleCallbacks?.onStreamSequenceUpdated?.({
+        cardId,
+        sequence: this.sequence,
+      });
+    } catch {
+      // Ignore local ledger update errors.
+    }
   }
 }

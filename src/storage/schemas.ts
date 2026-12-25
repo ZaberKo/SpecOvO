@@ -432,6 +432,56 @@ export const WorkflowStateSchema = Type.Object(
 );
 export type WorkflowState = Static<typeof WorkflowStateSchema>;
 
+// ---------------------------------------------------------------------------
+// Co-Located Per-Session Feishu Cursor (`cursor.json`) & Active Streams Ledger (`run/active-streams.json`)
+// ---------------------------------------------------------------------------
+
+export const SessionFeishuCursorSchema = Type.Object(
+  {
+    lastMessageId: Type.String({ minLength: 1 }),
+    lastCreateTimeMs: Type.Number({ minimum: 0 }),
+    chatId: Type.Optional(Type.String({ minLength: 1 })),
+    feishuThreadId: Type.Optional(Type.String({ minLength: 1 })),
+    updatedAt: Type.String({ minLength: 1 }),
+  },
+  { additionalProperties: false },
+);
+export type SessionFeishuCursor = Static<typeof SessionFeishuCursorSchema>;
+
+export const ActiveStreamScopeSchema = Type.Union([
+  Type.Literal('bound_group'),
+  Type.Literal('dm'),
+  Type.Literal('unbound_group'),
+]);
+export type ActiveStreamScope = Static<typeof ActiveStreamScopeSchema>;
+
+export const ActiveStreamEntrySchema = Type.Object(
+  {
+    key: Type.String({ minLength: 1 }),
+    scope: ActiveStreamScopeSchema,
+    projectId: Type.Optional(Type.String({ minLength: 1 })),
+    threadId: Type.Optional(Type.String({ minLength: 1 })),
+    dmSenderId: Type.Optional(Type.String({ minLength: 1 })),
+    chatId: Type.Optional(Type.String({ minLength: 1 })),
+    cardId: Type.String({ minLength: 1 }),
+    messageId: Type.Optional(Type.String({ minLength: 1 })),
+    lastSequence: Type.Integer({ minimum: 1 }),
+    startedAt: Type.String({ minLength: 1 }),
+    updatedAt: Type.String({ minLength: 1 }),
+  },
+  { additionalProperties: false },
+);
+export type ActiveStreamEntry = Static<typeof ActiveStreamEntrySchema>;
+
+export const ActiveStreamsLedgerSchema = Type.Object(
+  {
+    version: Type.Literal(1),
+    streams: Type.Array(ActiveStreamEntrySchema),
+  },
+  { additionalProperties: false },
+);
+export type ActiveStreamsLedger = Static<typeof ActiveStreamsLedgerSchema>;
+
 /**
  * Verifies that global `~/.specovo/config.jsonc` provides the baseline required
  * defaults (`workflow.orchestrator.{provider,model}` and `development.coder.harness`),

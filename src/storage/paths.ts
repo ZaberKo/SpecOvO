@@ -6,6 +6,15 @@ import { PathSecurityError } from './errors.js';
 export const SAFE_IDENTIFIER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 export const SAFE_DURABLE_KEY_PATTERN = /^[a-zA-Z0-9._-]{1,255}$/;
 export const DEFAULT_REPOS_DIR_NAME = 'specovo-repos';
+export const SESSION_CURSOR_FILE_NAME = 'cursor.json';
+export const ACTIVE_STREAMS_FILE_NAME = 'active-streams.json';
+
+export function encodeDurableSessionKey(rawKey: string, label = 'sessionKey'): string {
+  if (typeof rawKey !== 'string' || rawKey.trim().length === 0) {
+    throw new PathSecurityError(`Invalid ${label}: must be a non-empty string`);
+  }
+  return Buffer.from(rawKey.trim(), 'utf8').toString('base64url');
+}
 
 function expandLeadingTilde(inputPath: string, homeDir: string): string {
   if (inputPath === '~') {
@@ -184,8 +193,11 @@ export interface SpecovoPaths {
   readonly subagentSkillsDir: string;
   readonly developmentSkillsDir: string;
   readonly globalDurableDir: string;
+  readonly runDir: string;
+  readonly activeStreamsPath: string;
   readonly projectsDir: string;
   dmDurableDir(openIdBase64OrSafe: string): string;
+  dmCursorPath(openId: string): string;
   unboundDurableDir(key: string): string;
   projectDir(project: string): string;
   projectConfigPath(project: string): string;
@@ -205,6 +217,8 @@ export interface SpecovoPaths {
   taskArtifactsDir(projectId: string, slug: string): string;
   taskRuntimeDir(projectId: string, slug: string): string;
   durableDir(projectId: string): string;
+  threadDurableDir(projectId: string, threadId: string): string;
+  threadCursorPath(projectId: string, threadId: string): string;
 }
 
 export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
@@ -224,6 +238,11 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     path.join(skillsDir, 'development'),
   );
   const globalDurableDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'durable'));
+  const runDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'run'));
+  const activeStreamsPath = assertPathWithinBoundary(
+    runDir,
+    path.join(runDir, ACTIVE_STREAMS_FILE_NAME),
+  );
   const dmDurableRootDir = assertPathWithinBoundary(
     globalDurableDir,
     path.join(globalDurableDir, 'dm'),
@@ -310,8 +329,14 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     subagentSkillsDir,
     developmentSkillsDir,
     globalDurableDir,
+    runDir,
+    activeStreamsPath,
     projectsDir,
     dmDurableDir,
+    dmCursorPath(openId: string): string {
+      const dir = dmDurableDir(encodeDurableSessionKey(openId, 'openId'));
+      return assertPathWithinBoundary(dir, path.join(dir, SESSION_CURSOR_FILE_NAME));
+    },
     unboundDurableDir,
     projectDir,
     projectConfigPath(projectId: string): string {
@@ -357,6 +382,38 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
       return assertPathWithinBoundary(
         homeDir,
         path.join(projectDir(projectId), 'durable'),
+      );
+    },
+    threadDurableDir(projectId: string, threadId: string): string {
+      const projectDurableRoot = assertPathWithinBoundary(
+        homeDir,
+        path.join(projectDir(projectId), 'durable'),
+      );
+      const encoded = assertSafeDurableKey(
+        encodeDurableSessionKey(threadId, 'threadId'),
+        'threadDurableKey',
+      );
+      return assertPathWithinBoundary(
+        projectDurableRoot,
+        path.join(projectDurableRoot, encoded),
+      );
+    },
+    threadCursorPath(projectId: string, threadId: string): string {
+      const projectDurableRoot = assertPathWithinBoundary(
+        homeDir,
+        path.join(projectDir(projectId), 'durable'),
+      );
+      const encoded = assertSafeDurableKey(
+        encodeDurableSessionKey(threadId, 'threadId'),
+        'threadDurableKey',
+      );
+      const threadDir = assertPathWithinBoundary(
+        projectDurableRoot,
+        path.join(projectDurableRoot, encoded),
+      );
+      return assertPathWithinBoundary(
+        threadDir,
+        path.join(threadDir, SESSION_CURSOR_FILE_NAME),
       );
     },
   };

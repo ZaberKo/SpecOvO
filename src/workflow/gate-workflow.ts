@@ -303,7 +303,7 @@ export class GateWorkflowEngine {
   private readonly progressCards = new Map<string, ThreadProgressCardController>();
   private readonly threadAnchors = new Map<string, string>();
   private readonly threadAnchorsByThread = new Map<string, string>();
-  private readonly streamingCards = new ThreadStreamingCardRegistry();
+  private readonly streamingCards: ThreadStreamingCardRegistry;
   private readonly approvalSessions = new Map<string, ApprovalSessionRecord>();
   private readonly activeSessionByGate = new Map<string, string>();
   private readonly lastRoundByGate = new Map<string, number>();
@@ -339,6 +339,9 @@ export class GateWorkflowEngine {
     this.logger = options.logger ?? SILENT_WORKFLOW_LOGGER;
     this.nowFn = options.now ?? (() => new Date());
     this.dashboard = options.dashboard;
+    this.streamingCards = new ThreadStreamingCardRegistry({
+      specovoHome: options.store.homeDir,
+    });
 
     this.orchestrator.setMailboxDeliveryHandler((event) =>
       this.handleMailboxDelivery(event),
