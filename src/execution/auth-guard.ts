@@ -186,8 +186,8 @@ export function resolveVerifiedGate1Approver(
 }
 
 /**
- * Deterministically verifies that a Project Maintainer has approved Gate 2 for `task`
- * before unlocking `post_gate_2_sync` or running paired base-branch merge.
+ * Deterministically verifies that an authorized project group member (`Maintainer` or `Member`)
+ * has approved Gate 2 for `task` before running single-repository base-branch merge.
  */
 export function resolveVerifiedGate2Approver(
   project: ExecutionProjectConfig,
@@ -232,10 +232,10 @@ export function resolveVerifiedGate2Approver(
       ? obj?.approvedBy
       : undefined);
 
-  if (!isVerifiedMaintainer(project, candidateApprover)) {
+  if (!isProjectMemberOrMaintainer(project, candidateApprover)) {
     throw new GateAuthorizationError(
       'GATE2_NOT_APPROVED',
-      `Task "${task.slug}" lacks a verified Project Maintainer Gate-2 approval record.`,
+      `Task "${task.slug}" lacks a verified project member Gate-2 approval record.`,
     );
   }
 

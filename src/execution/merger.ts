@@ -5,7 +5,6 @@ import path from 'node:path';
 import type { SpecovoStore } from '../storage/index.js';
 import {
   assertProjectMemberOrMaintainer,
-  assertVerifiedMaintainer,
   resolveVerifiedGate2Approver,
 } from './auth-guard.js';
 import {
@@ -228,7 +227,7 @@ async function detectArchivedChangePath(
 
 /**
  * Implements single-repository serialized merging (`specovo/<slug>` onto `codeTargetBranch`
- * via `--no-ff`, carrying both project code and `<repo>/spec/` atomically) and `Maintainer`-only
+ * via `--no-ff`, carrying both project code and `<repo>/spec/` atomically) and bound-group member
  * single-repository `git revert -m 1 <codeCommitSha>`.
  */
 export class SingleRepoMerger {
@@ -252,7 +251,7 @@ export class SingleRepoMerger {
 
   /**
    * Executes the per-project mutex-serialized single-repository merge:
-   * 1. Verifies `Maintainer` Feishu ID & Outcome Acceptance approval;
+   * 1. Verifies bound-group member (`Maintainer` or `Member`) Feishu ID & Outcome Acceptance approval;
    * 2. When `codeTargetBranch` is set and has advanced since branching, pulls latest
    *    `codeTargetBranch` into `projects/<project>/worktrees/<slug>/` (invoking `reconcileCode`
    *    if provided or aborting cleanly on Git conflicts);
@@ -268,7 +267,7 @@ export class SingleRepoMerger {
     validateSafeIdentifier(project.name, 'project.name');
     validateSafeIdentifier(task.slug, 'task.slug');
 
-    assertVerifiedMaintainer(project, maintainerId, 'Outcome Acceptance single-repo merge');
+    assertProjectMemberOrMaintainer(project, maintainerId, 'Outcome Acceptance single-repo merge');
     resolveVerifiedGate2Approver(project, task, maintainerId);
 
     return this.projectMutex.runExclusive(project.name, async () => {
@@ -542,7 +541,7 @@ export class SingleRepoMerger {
   }
 
   /**
-   * Executes `Maintainer`-only single-repository `git revert -m 1 <codeCommitSha>` (reverting
+   * Executes bound-group member single-repository `git revert -m 1 <codeCommitSha>` (reverting
    * both code and `<repo>/spec/` atomically in one commit via direct checkout or temporary
    * revert worktree when primary checkout is on another branch), aborting cleanly on conflict.
    */

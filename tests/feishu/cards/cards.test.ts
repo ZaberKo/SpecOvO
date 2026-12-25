@@ -724,8 +724,12 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(JSON.stringify(blockedCard.body.elements[0])).toContain(
         "<text_tag color='red'>Blocked</text_tag>",
       );
+      expect(JSON.stringify(blockedCard)).toContain("Tap **Retry** or reply in-thread with guidance");
+      expect(JSON.stringify(blockedCard)).not.toContain("Maintainer");
       // 1 initial card reply + 1 blocked alert message = 2 thread replies total
       expect(mock.threadReplies).toHaveLength(2);
+      expect(mock.threadReplies[1]?.content).toContain("Tap Retry on the workflow card");
+      expect(mock.threadReplies[1]?.content).not.toContain("Maintainer");
 
       // Non-group outsider cannot tap `[ Retry ]` button
       const outsiderRetry = await controller.handleCardAction({
@@ -832,6 +836,16 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(JSON.stringify(grillCard)).toContain("<text_tag color='blue'>Grill</text_tag>");
       expect(JSON.stringify(grillCard)).not.toContain("Spec Intake");
 
+      const planReviewCard = buildThreadProgressCard({
+        projectId: "order-svc",
+        taskSlug: "add-export",
+        requesterId: "ou_req",
+        stage: "plan_review",
+      });
+      const planReviewJson = JSON.stringify(planReviewCard);
+      expect(planReviewJson).toContain("awaiting team sign-off");
+      expect(planReviewJson).not.toContain("Maintainer");
+
       const acceptanceCard = buildThreadProgressCard({
         projectId: "order-svc",
         taskSlug: "add-export",
@@ -842,6 +856,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(acceptanceJson).toContain("<text_tag color='orange'>Acceptance</text_tag>");
       expect(acceptanceJson).toContain("<font color='blue'>●</font> **Verify** —");
       expect(acceptanceJson).toContain("<font color='grey'>○ Sync</font>");
+      expect(acceptanceJson).toContain("awaiting team sign-off");
+      expect(acceptanceJson).not.toContain("Maintainer");
 
       const syncCard = buildThreadProgressCard({
         projectId: "order-svc",

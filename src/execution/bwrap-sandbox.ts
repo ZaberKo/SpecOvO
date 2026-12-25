@@ -36,6 +36,15 @@ const AMBIENT_HERDR_ENV_VARS = [
   'HERDR_PANE_ID',
   'HERDR_TAB_ID',
   'HERDR_WORKSPACE_ID',
+  'HERDR_SESSION',
+  'HERDR_ENV',
+  'SPECOVO_HERDR_SESSION',
+  'SPECOVO_HERDR_WORKSPACE_ID',
+  'SPECOVO_HERDR_WORKSPACE_LABEL',
+  'SPECOVO_HERDR_CODER_TAB_ID',
+  'SPECOVO_HERDR_CODER_PANE_ID',
+  'SPECOVO_HERDR_CODER_AGENT',
+  'SPECOVO_HERDR_REVIEWER_PREFIX',
 ] as const;
 
 function resolveHostHerdrDirs(
@@ -740,11 +749,21 @@ export class BwrapSandbox {
       discoveredSecretEnvVars.add('SPECOVO_BOT_TOKEN');
     }
 
-    // Strip any ambient parent-shell Herdr socket/pane env vars unless explicitly passed via `extraEnv`,
-    // so `herdr --session specovo` inside `bwrap` always resolves the named host session cleanly.
+    // Strip any ambient parent-shell Herdr env vars (including `HERDR_SESSION`, `HERDR_ENV`, and
+    // any `SPECOVO_HERDR_*` vars) unless explicitly passed via `extraEnv`, so ambient host Herdr
+    // state never leaks into `orchestrator` or `subagent_cli` sandboxes while `subagent_internal`
+    // explicitly receives its configured session and `$SPECOVO_HERDR_*` bindings below.
     for (const ambientKey of AMBIENT_HERDR_ENV_VARS) {
       if (options.extraEnv?.[ambientKey] === undefined) {
         discoveredSecretEnvVars.add(ambientKey);
+      }
+    }
+    for (const hostEnvKey of Object.keys(process.env)) {
+      if (
+        hostEnvKey.startsWith('SPECOVO_HERDR_') &&
+        options.extraEnv?.[hostEnvKey] === undefined
+      ) {
+        discoveredSecretEnvVars.add(hostEnvKey);
       }
     }
 

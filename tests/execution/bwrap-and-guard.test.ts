@@ -596,4 +596,133 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
     expect(readRes.stdout).toContain('fresh-task');
     expect(readRes.stdout).toContain('fresh-durable');
   });
+
+  it('strips ambient host HERDR_SESSION, HERDR_ENV, and SPECOVO_HERDR_* from orchestrator and subagent_cli while setting bound session cleanly on subagent_internal', async () => {
+    const wt = await manager.provisionWorktree({ project: projectA, slug: 'ambient-herdr-check' });
+    const task: ExecutionChangeState = {
+      slug: 'ambient-herdr-check',
+      project: 'project-a',
+      stage: 'coding',
+      branch: wt.branch,
+    };
+
+    const ambientKeys = [
+      'HERDR_SESSION',
+      'SPECOVO_HERDR_SESSION',
+      'HERDR_ENV',
+      'SPECOVO_HERDR_WORKSPACE_ID',
+      'SPECOVO_HERDR_CODER_TAB_ID',
+      'SPECOVO_HERDR_CUSTOM_LEAK',
+    ] as const;
+    const savedEnv = new Map<string, string | undefined>();
+    for (const key of ambientKeys) {
+      savedEnv.set(key, process.env[key]);
+    }
+
+    process.env.HERDR_SESSION = 'ambient-host-leak';
+    process.env.SPECOVO_HERDR_SESSION = 'ambient-specovo-leak';
+    process.env.HERDR_ENV = 'ambient-env-leak';
+    process.env.SPECOVO_HERDR_WORKSPACE_ID = 'ws-ambient-leak';
+    process.env.SPECOVO_HERDR_CODER_TAB_ID = 'tab-ambient-leak';
+    process.env.SPECOVO_HERDR_CUSTOM_LEAK = 'custom-ambient-leak';
+
+    try {
+      // 1. `orchestrator` and `subagent_cli` MUST strip all ambient Herdr vars in spec.env
+      for (const role of ['orchestrator', 'subagent_cli'] as const) {
+        const spec = await sandbox.buildCommandSpec({
+          specovoHome,
+          project: projectA,
+          task,
+          callerRole: role,
+          command: 'echo check',
+        });
+        for (const key of ambientKeys) {
+          expect(spec.env[key], `${role} must strip ambient ${key}`).toBeUndefined();
+        }
+      }
+
+      // 2. `subagent_internal` MUST ignore host ambient leak and default cleanly to `specovo`
+      const defaultSubSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        callerRole: 'subagent_internal',
+        command: 'echo sub-default',
+      });
+      expect(defaultSubSpec.env.HERDR_ENV).toBe('1');
+      expect(defaultSubSpec.env.HERDR_SESSION).toBe(DEFAULT_SPECOVO_HERDR_SESSION);
+      expect(defaultSubSpec.env.SPECOVO_HERDR_SESSION).toBe(DEFAULT_SPECOVO_HERDR_SESSION);
+      expect(defaultSubSpec.env.SPECOVO_HERDR_WORKSPACE_ID).toBeUndefined();
+      expect(defaultSubSpec.env.SPECOVO_HERDR_CODER_TAB_ID).toBeUndefined();
+      expect(defaultSubSpec.env.SPECOVO_HERDR_CUSTOM_LEAK).toBeUndefined();
+
+      // 3. `subagent_internal` with explicit `extraEnv` bindings sets bound session + `$SPECOVO_HERDR_*` cleanly
+      const boundSubSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        callerRole: 'subagent_internal',
+        command: 'echo sub-bound',
+        extraEnv: {
+          SPECOVO_HERDR_SESSION: 'bound-session-42',
+          SPECOVO_HERDR_WORKSPACE_ID: 'ws-bound-42',
+          SPECOVO_HERDR_CODER_TAB_ID: 'tab-bound-42',
+        },
+      });
+      expect(boundSubSpec.env.HERDR_ENV).toBe('1');
+      expect(boundSubSpec.env.HERDR_SESSION).toBe('bound-session-42');
+      expect(boundSubSpec.env.SPECOVO_HERDR_SESSION).toBe('bound-session-42');
+      expect(boundSubSpec.env.SPECOVO_HERDR_WORKSPACE_ID).toBe('ws-bound-42');
+      expect(boundSubSpec.env.SPECOVO_HERDR_CODER_TAB_ID).toBe('tab-bound-42');
+      expect(boundSubSpec.env.SPECOVO_HERDR_CUSTOM_LEAK).toBeUndefined();
+
+      // 4. Verify live `/usr/bin/bwrap` process environment matches when namespaces are permitted
+      const printEnvCmd =
+        'printf "%s|%s|%s|%s|%s" "${HERDR_SESSION:-}" "${SPECOVO_HERDR_SESSION:-}" "${HERDR_ENV:-}" "${SPECOVO_HERDR_WORKSPACE_ID:-}" "${SPECOVO_HERDR_CUSTOM_LEAK:-}"';
+      const orchLive = await sandbox.executeBash({
+        specovoHome,
+        project: projectA,
+        task,
+        callerRole: 'orchestrator',
+        command: printEnvCmd,
+      });
+      if (!isHostNamespaceSeccompBlocked(orchLive.stderr, orchLive.exitCode)) {
+        expect(orchLive.exitCode).toBe(0);
+        expect(orchLive.stdout).toBe('||||');
+
+        const cliLive = await sandbox.executeBash({
+          specovoHome,
+          project: projectA,
+          task,
+          callerRole: 'subagent_cli',
+          command: printEnvCmd,
+        });
+        expect(cliLive.exitCode).toBe(0);
+        expect(cliLive.stdout).toBe('||||');
+
+        const subLive = await sandbox.executeBash({
+          specovoHome,
+          project: projectA,
+          task,
+          callerRole: 'subagent_internal',
+          command: printEnvCmd,
+          extraEnv: {
+            SPECOVO_HERDR_SESSION: 'bound-session-42',
+            SPECOVO_HERDR_WORKSPACE_ID: 'ws-bound-42',
+          },
+        });
+        expect(subLive.exitCode).toBe(0);
+        expect(subLive.stdout).toBe('bound-session-42|bound-session-42|1|ws-bound-42|');
+      }
+    } finally {
+      for (const key of ambientKeys) {
+        const previous = savedEnv.get(key);
+        if (previous === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = previous;
+        }
+      }
+    }
+  });
 });

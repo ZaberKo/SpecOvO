@@ -138,7 +138,7 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Plan Review",
         pillLabel: "Plan Review",
         pillColor: "yellow",
-        defaultStatus: "Approval Card posted in-thread — awaiting Maintainer sign-off",
+        defaultStatus: "Approval Card posted in-thread — awaiting team sign-off",
       };
     case "coding":
       return {
@@ -159,7 +159,7 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Acceptance",
         pillLabel: "Acceptance",
         pillColor: "orange",
-        defaultStatus: "Acceptance Card posted in-thread — awaiting Maintainer sign-off",
+        defaultStatus: "Acceptance Card posted in-thread — awaiting team sign-off",
       };
     case "merging":
       return {
@@ -194,7 +194,7 @@ function stagePresentation(stage: ChangeLifecycleStage): {
         badge: "Blocked — Action Required",
         pillLabel: "Blocked",
         pillColor: "red",
-        defaultStatus: "Execution halted; Maintainer can tap Retry or reply in-thread with guidance",
+        defaultStatus: "Execution halted; tap Retry or reply in-thread with guidance",
       };
   }
 }
@@ -591,7 +591,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
             tag: "markdown",
             element_id: "prog_error_hint",
             text_size: "notation",
-            content: "Tap **Retry** (Maintainer) or reply in-thread with guidance",
+            content: "Tap **Retry** or reply in-thread with guidance",
           },
         ],
       }),
@@ -844,8 +844,8 @@ interface OptionalPinSdkApi {
  * - Best-effort `Pin`s (`POST /open-apis/im/v1/pins`) on creation and `Unpin`s (`DELETE /open-apis/im/v1/pins/:message_id`)
  *   automatically upon transitioning to a terminal stage (`merged`, `abandoned`, `reverted`).
  * - Sends a separate thread alert message ONLY on blocking error (`blocked`) (never on routine updates or `merged`).
- * - Enforces requester/`Maintainer` permissions on 2-step `[ Abandon ]` -> `[ Confirm Abandon ]` / `[ Cancel ]`
- *   and `Maintainer`-only `[ Retry ]`.
+ * - Enforces bound-group member permissions on 2-step `[ Abandon ]` -> `[ Confirm Abandon ]` / `[ Cancel ]`
+ *   and `[ Retry ]`.
  */
 export class ThreadProgressCardController {
   private readonly client: FeishuSdkClient;
@@ -998,7 +998,7 @@ export class ThreadProgressCardController {
       const errDetail =
         this.state.errorSummary?.trim() || "Execution halted with a blocking error.";
       await this.sendSingleThreadAlert(
-        `Blocked on \`${this.state.taskSlug}\`: ${errDetail} A Project Maintainer can tap Retry on the workflow card or reply in-thread with supplemental guidance.`,
+        `Blocked on \`${this.state.taskSlug}\`: ${errDetail} Tap Retry on the workflow card or reply in-thread with supplemental guidance.`,
       );
     }
 

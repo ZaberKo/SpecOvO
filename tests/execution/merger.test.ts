@@ -318,7 +318,7 @@ describe('SingleRepoMerger & single-repo git revert (Task 2.1)', () => {
     expect(statusAfterAbort.stdout.trim()).toBe('');
   });
 
-  it('reconciles concurrent target-branch commits, enforces Maintainer authorization, and serializes per-project merges', async () => {
+  it('reconciles concurrent target-branch commits, enforces project group member authorization, and serializes per-project merges', async () => {
     const wt = await manager.provisionWorktree({ project, slug: 'reconcile-me' });
     await fs.writeFile(
       path.join(wt.worktreePath, 'src', 'auth.ts'),
@@ -342,16 +342,24 @@ describe('SingleRepoMerger & single-repo git revert (Task 2.1)', () => {
       branch: wt.branch,
       codeTargetBranch: 'develop',
       approvalState: {
-        gate2: { status: 'approved', approvedBy: 'ou_maint_lead' },
+        gate2: { status: 'approved', approvedBy: 'ou_member_dev' },
       },
     };
 
-    // 1. Non-maintainer cannot merge or revert
+    // 1. Non-group outsider cannot merge or revert
     await expect(
       merger.mergeAcceptedTask({
         project,
         task: baseTask,
-        maintainerId: 'ou_member_dev',
+        maintainerId: 'ou_outsider',
+      }),
+    ).rejects.toThrow(GateAuthorizationError);
+
+    await expect(
+      merger.revertMergedTask({
+        project,
+        task: { ...baseTask, codeCommitSha: '0000000' },
+        maintainerId: 'ou_outsider',
       }),
     ).rejects.toThrow(GateAuthorizationError);
 
@@ -360,15 +368,15 @@ describe('SingleRepoMerger & single-repo git revert (Task 2.1)', () => {
       merger.mergeAcceptedTask({
         project,
         task: baseTask,
-        maintainerId: 'ou_maint_lead',
+        maintainerId: 'ou_member_dev',
       }),
     ).rejects.toThrow(ExecutionError);
 
-    // 3. With `reconcileCode` resolving the conflict and passing reviewer verification, merge succeeds!
+    // 3. Bound-group Member (as well as Maintainer) can merge when `reconcileCode` resolves the conflict!
     const reconciledMerge = await merger.mergeAcceptedTask({
       project,
       task: baseTask,
-      maintainerId: 'ou_maint_lead',
+      maintainerId: 'ou_member_dev',
       reconcileCode: async (ctx) => {
         expect(ctx.hasGitConflicts).toBe(true);
         expect(ctx.conflictedFiles).toContain('src/auth.ts');
@@ -386,6 +394,17 @@ describe('SingleRepoMerger & single-repo git revert (Task 2.1)', () => {
     expect(await fs.readFile(path.join(targetRepoPath, 'src', 'auth.ts'), 'utf8')).toContain(
       'merged-both',
     );
+
+    // Bound-group Member can also revert the merged commit cleanly
+    const memberRevert = await merger.revertMergedTask({
+      project,
+      task: {
+        ...baseTask,
+        codeCommitSha: reconciledMerge.codeCommitSha,
+      },
+      maintainerId: 'ou_member_dev',
+    });
+    expect(memberRevert.status).toBe('reverted');
 
     // 4. Verify KeyedAsyncMutex serializes execution in FIFO order per project
     const mutex = new KeyedAsyncMutex();
