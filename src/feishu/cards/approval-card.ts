@@ -8,10 +8,8 @@ import {
 import type {
   BatchDocumentComment,
   CardKitV2Card,
-  CardKitV2Checker,
   CardKitV2Column,
   CardKitV2Element,
-  CardKitV2Form,
   CardKitV2NonFormElement,
   CardKitV2TagColor,
   FeishuCardActionResponse,
@@ -199,8 +197,8 @@ function truncateInlineFull(text: string, maxChars = 650): string {
 }
 
 /**
- * Builds a deterministic CardKit 2.0 `element_id` / `name` for a flagged-decision `checker`
- * strictly conforming to Feishu's `^[a-zA-Z][a-zA-Z0-9_]{0,19}$` (max 20 chars) constraint.
+ * Builds a deterministic CardKit 2.0 `element_id` (`<= 20` chars, `^[a-zA-Z][a-zA-Z0-9_]{0,19}$`)
+ * for a numbered yellow decision item block (retained under the legacy helper name for export compatibility).
  */
 export function buildCheckerElementId(index: number, decisionId: string): string {
   const safeSuffix = decisionId.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 12);
@@ -321,13 +319,14 @@ function buildTopBarPresentation(params: {
  * Build a headerless pure-white Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`)
  * **In-Thread TextFold Approval Card**:
  * - Omits Feishu's pastel top-level `header` banner completely (`config.summary` carries preview)
- * - Top bar (`column_set`): `**${phaseTitle}** · \`${taskSlug}\` · R${revisionRound}` on the left,
- *   right-aligned inline `<text_tag>` risk/status pill + bordered `tiny` `[ Review Doc ↗ ]` button when present
+ * - Top bar (`column_set`): `**${phaseTitle}** · R${revisionRound}` on the left,
+ *   right-aligned inline `<text_tag>` risk/status pill + bordered `tiny` `[ Review Doc ]` button when present
  * - Thin `hr`, crisp `goal` lead, built-in `[ Points ] [ Brief ] [ Full ]` TextFold zoom bar
- *   (defaulting to risk-asymmetric `Brief`: `🟡` shows `takeaway + key`, `🟢` shows 1-line `takeaway`)
- * - Preserves ticked `🟡` `checker` state across zoom toggles
- * - Enforces `Maintainer`-only `[ Approve ]`, clean inline revision `form` with feedback `input`
- *   + `[ Submit Changes ]` directly below `[ Approve ]`, and `Superseded by Round <N>` locking
+ *   (defaulting to risk-asymmetric `Brief`: numbered `1..N` `🟡` items show `takeaway + key`, `🟢` items show 1-line `takeaway`)
+ * - Zero `checker` checkboxes and zero inline `<input>` / `form` elements:
+ *   bound-group members approve in 1 click via `[ Approve ]` (or a 1-row 2-step inline button confirmation
+ *   `[ Override & Approve... ]` -> `[ Confirm Approve ]` / `[ Cancel ]` when `blockingFindings` are present),
+ *   and request changes or confirm specific numbered items naturally in thread chat
  * - Strictly validated via `assertValidCardV2Schema` (`element_id <= 20`, `<= 200` tagged nodes,
  *   zero `form` inside `collapsible_panel`).
  */
@@ -543,10 +542,10 @@ export function buildMaintainerApprovalCard(
   // 3. Resolved / Locked State (collapsed Reviewed Items + crisp status line; zero duplicate disabled button)
   if (params.resolution) {
     const reviewedBullets: string[] = [];
-    for (const item of yellowItems) {
-      const clean = item.label.replace(/^[🔴🟡🟢]\s*/u, "").trim();
+    for (let idx = 0; idx < yellowItems.length; idx += 1) {
+      const clean = yellowItems[idx]!.label.replace(/^[🔴🟡🟢]\s*/u, "").trim();
       if (clean) {
-        reviewedBullets.push(`- ${escapeCardMarkdownText(clean)}`);
+        reviewedBullets.push(`${idx + 1}. ${escapeCardMarkdownText(clean)}`);
       }
     }
     for (const item of greenItems) {
@@ -696,69 +695,95 @@ export function buildMaintainerApprovalCard(
     );
   }
 
-  // 6. Flagged Decision Uncollapsed `checker` Items (state preserved across every zoom level)
+  // 6. Numbered `1..N` Flagged Decision / Attention Items (zero `checker` checkboxes)
   if (yellowItems.length > 0) {
-    const checkedSet = new Set(params.checkedDecisionIds ?? []);
-    elements.push({
-      tag: "markdown",
-      element_id: "yellow_instruction",
-      text_size: "notation",
-      content: `**Confirm all ${yellowItems.length} flagged ${yellowItems.length === 1 ? "decision" : "decisions"} to unlock Approve:**`,
-    });
+    const coalesceForTagBudget = yellowItems.length > 30;
+    const yellowElements: CardKitV2NonFormElement[] = [];
 
-    for (let idx = 0; idx < yellowItems.length; idx += 1) {
-      const item = yellowItems[idx]!;
-      const checkerElementId = buildCheckerElementId(idx, item.id);
-      const cleanLabel = item.label.replace(/^[🔴🟡🟢]\s*/u, "");
-      const checker: CardKitV2Checker = {
-        tag: "checker",
-        element_id: checkerElementId,
-        name: checkerElementId,
-        checked: checkedSet.has(item.id),
-        overall_checkable: true,
-        text: {
-          tag: "plain_text",
-          content: cleanLabel,
-        },
-        behaviors: [
-          {
-            type: "callback",
-            value: {
-              ...basePayload,
-              action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-              decisionId: item.id,
-            },
-          },
-        ],
-      };
-      elements.push(checker);
-
-      // Show `key` at `brief` and `full`, plus `full` details at `full`.
-      if (zoomLevel === "brief" && item.key?.trim()) {
-        elements.push({
-          tag: "markdown",
-          element_id: `y_key_${idx}`.slice(0, 20),
-          text_size: "notation",
-          content: `${escapeCardMarkdownText(item.key.trim())}${item.sourcePath ? `  \`${escapeCardMarkdownText(item.sourcePath)}\`` : ""}`,
-        });
-      } else if (zoomLevel === "full") {
+    if (zoomLevel === "points" || coalesceForTagBudget) {
+      const lines = yellowItems.map((item, idx) => {
+        const num = idx + 1;
+        const cleanLabel = escapeCardMarkdownText(
+          item.label.replace(/^[🔴🟡🟢]\s*/u, "").trim(),
+        );
+        if (zoomLevel === "points") {
+          return `${num}. ${cleanLabel}`;
+        }
         const detailParts: string[] = [];
         if (item.key?.trim()) {
-          detailParts.push(escapeCardMarkdownText(item.key.trim()));
+          detailParts.push(
+            `${escapeCardMarkdownText(item.key.trim())}${item.sourcePath ? `  \`${escapeCardMarkdownText(item.sourcePath)}\`` : ""}`,
+          );
         }
-        if (item.full?.trim()) {
+        if (zoomLevel === "full" && item.full?.trim()) {
           detailParts.push(escapeCardMarkdownText(truncateInlineFull(item.full)));
         }
-        if (detailParts.length > 0) {
-          elements.push({
+        return detailParts.length > 0
+          ? `${num}. **${cleanLabel}**\n   ${detailParts.join("\n   ")}`
+          : `${num}. **${cleanLabel}**`;
+      });
+      yellowElements.push({
+        tag: "markdown",
+        element_id: "yellow_items_md",
+        text_size: zoomLevel === "points" ? "notation" : "normal",
+        content: lines.join("\n"),
+      });
+    } else {
+      for (let idx = 0; idx < yellowItems.length; idx += 1) {
+        const item = yellowItems[idx]!;
+        const num = idx + 1;
+        const cleanLabel = escapeCardMarkdownText(
+          item.label.replace(/^[🔴🟡🟢]\s*/u, "").trim(),
+        );
+        yellowElements.push({
+          tag: "markdown",
+          element_id: `y_item_${idx}`.slice(0, 20),
+          content: `${num}. **${cleanLabel}**`,
+        });
+
+        if (zoomLevel === "brief" && (item.key?.trim() || item.sourcePath?.trim())) {
+          const rationale = item.key?.trim() ? escapeCardMarkdownText(item.key.trim()) : "";
+          const sourceBadge = item.sourcePath?.trim()
+            ? `${rationale ? "  " : ""}\`${escapeCardMarkdownText(item.sourcePath.trim())}\``
+            : "";
+          yellowElements.push({
             tag: "markdown",
-            element_id: `y_full_${idx}`.slice(0, 20),
+            element_id: `y_key_${idx}`.slice(0, 20),
             text_size: "notation",
-            content: detailParts.join("\n"),
+            content: `${rationale}${sourceBadge}`,
           });
+        } else if (zoomLevel === "full") {
+          const detailParts: string[] = [];
+          if (item.key?.trim() || item.sourcePath?.trim()) {
+            const rationale = item.key?.trim() ? escapeCardMarkdownText(item.key.trim()) : "";
+            const sourceBadge = item.sourcePath?.trim()
+              ? `${rationale ? "  " : ""}\`${escapeCardMarkdownText(item.sourcePath.trim())}\``
+              : "";
+            detailParts.push(`${rationale}${sourceBadge}`);
+          }
+          if (item.full?.trim()) {
+            detailParts.push(escapeCardMarkdownText(truncateInlineFull(item.full)));
+          }
+          if (detailParts.length > 0) {
+            yellowElements.push({
+              tag: "markdown",
+              element_id: `y_full_${idx}`.slice(0, 20),
+              text_size: "notation",
+              content: detailParts.join("\n"),
+            });
+          }
         }
       }
     }
+
+    elements.push(
+      buildLinearContainer({
+        elementId: "yellow_items_box",
+        borderColor: "orange",
+        padding: "8px 12px 8px 12px",
+        elements: yellowElements,
+      }),
+    );
   }
 
   // 7. Routine Items rendered according to active TextFold zoom level
@@ -813,57 +838,48 @@ export function buildMaintainerApprovalCard(
     );
   }
 
-  // 8. Action Controls: `Maintainer`-only `[ Approve ]` + clean inline Revision `form` directly below
-  //    (NEVER nested inside any `collapsible_panel`!)
+  // 8. Action Controls: 1-click `[ Approve ]` (green/yellow) or 1-row 2-step inline `[ Override & Approve... ]` (red).
+  //    Zero `<input>` or `form` elements — change requests and discussion happen naturally via thread messages.
   if (riskTier === "red" && params.overrideConfirmStep) {
     elements.push({
-      tag: "markdown",
-      element_id: "red_override_warning",
-      content:
-        "**Secondary Override Confirmation**: Overriding a `Blocking Issue` requires an explicit non-empty reason.",
-    });
-    const overrideForm: CardKitV2Form = {
-      tag: "form",
-      element_id: "red_override_form",
-      name: "red_override_form",
-      elements: [
+      tag: "column_set",
+      element_id: "red_override_row",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
         {
-          tag: "input",
-          element_id: "in_override_reason",
-          name: "override_reason",
-          width: "fill",
-          required: true,
-          label: { tag: "plain_text", content: "Mandatory Override Reason" },
-          placeholder: {
-            tag: "plain_text",
-            content: "Explain why this blocking finding is safe to override...",
-          },
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          vertical_align: "center",
+          elements: [
+            {
+              tag: "markdown",
+              element_id: "red_override_warning",
+              text_size: "notation",
+              content: "<font color='red'>Override blocking findings and approve?</font>",
+            },
+          ],
         },
         {
-          tag: "column_set",
-          flex_mode: "none",
-          horizontal_spacing: "small",
-          columns: [
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          elements: [
             {
-              tag: "column",
-              width: "auto",
-              elements: [
+              tag: "button",
+              element_id: "btn_confirm_override",
+              name: "btn_confirm_override",
+              type: "danger",
+              size: "tiny",
+              text: { tag: "plain_text", content: "Confirm Approve" },
+              value: {
+                ...basePayload,
+                action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE,
+              },
+              behaviors: [
                 {
-                  tag: "button",
-                  element_id: "btn_confirm_override",
-                  name: "btn_confirm_override",
-                  type: "danger",
-                  size: "small",
-                  form_action_type: "submit",
-                  text: { tag: "plain_text", content: "Confirm Override & Approve" },
-                  confirm: {
-                    title: { tag: "plain_text", content: "Override Blocking Issue?" },
-                    text: {
-                      tag: "plain_text",
-                      content:
-                        "Confirm that you accept responsibility for overriding the flagged blocking issue.",
-                    },
-                  },
+                  type: "callback",
                   value: {
                     ...basePayload,
                     action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE,
@@ -871,40 +887,39 @@ export function buildMaintainerApprovalCard(
                 },
               ],
             },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          vertical_align: "center",
+          elements: [
             {
-              tag: "column",
-              width: "auto",
-              elements: [
+              tag: "button",
+              element_id: "btn_cancel_override",
+              name: "btn_cancel_override",
+              type: "default",
+              size: "tiny",
+              text: { tag: "plain_text", content: "Cancel" },
+              value: {
+                ...basePayload,
+                action: APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE,
+              },
+              behaviors: [
                 {
-                  tag: "button",
-                  element_id: "btn_cancel_override",
-                  name: "btn_cancel_override",
-                  type: "default",
-                  size: "small",
-                  text: { tag: "plain_text", content: "Cancel Override" },
+                  type: "callback",
                   value: {
                     ...basePayload,
                     action: APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE,
                   },
-                  behaviors: [
-                    {
-                      type: "callback",
-                      value: {
-                        ...basePayload,
-                        action: APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE,
-                      },
-                    },
-                  ],
                 },
               ],
             },
           ],
         },
       ],
-    };
-    elements.push(overrideForm);
+    });
   } else {
-    // Primary Maintainer approval action bar
     const primaryActionColumns: Array<{
       tag: "column";
       width: "auto";
@@ -922,7 +937,7 @@ export function buildMaintainerApprovalCard(
             name: "btn_begin_override",
             type: "danger",
             size: "small",
-            text: { tag: "plain_text", content: "Override Blocking Issue..." },
+            text: { tag: "plain_text", content: "Override & Approve..." },
             value: {
               ...basePayload,
               action: APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE,
@@ -976,72 +991,6 @@ export function buildMaintainerApprovalCard(
       horizontal_spacing: "small",
       columns: primaryActionColumns,
     });
-
-    // Clean compact inline revision `form` directly below `[ Approve ]`
-    const feedbackForm: CardKitV2Form = {
-      tag: "form",
-      element_id: "appr_rev_form",
-      name: "appr_rev_form",
-      elements: [
-        {
-          tag: "column_set",
-          element_id: "appr_rev_row",
-          flex_mode: "none",
-          horizontal_spacing: "small",
-          columns: [
-            {
-              tag: "column",
-              width: "weighted",
-              weight: 1,
-              vertical_align: "center",
-              elements: [
-                {
-                  tag: "input",
-                  element_id: "in_rev_feedback",
-                  name: "feedback",
-                  width: "fill",
-                  placeholder: {
-                    tag: "plain_text",
-                    content:
-                      "Request changes (optional if commented in Doc)...",
-                  },
-                },
-              ],
-            },
-            {
-              tag: "column",
-              width: "auto",
-              vertical_align: "center",
-              elements: [
-                {
-                  tag: "button",
-                  element_id: "btn_submit_chg",
-                  name: "btn_submit_chg",
-                  type: "default",
-                  size: "small",
-                  form_action_type: "submit",
-                  text: { tag: "plain_text", content: "Submit Changes" },
-                  value: {
-                    ...basePayload,
-                    action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
-                  },
-                  behaviors: [
-                    {
-                      type: "callback",
-                      value: {
-                        ...basePayload,
-                        action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
-                      },
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    elements.push(feedbackForm);
   }
 
   return finalizeApprovalCard({
@@ -1427,8 +1376,9 @@ export class ApprovalCardsController {
   }
 
   /**
-   * Handle an incoming CardKit 2.0 callback (`SET_ZOOM`, `TOGGLE_CHECKER`, `APPROVE`,
-   * `SUBMIT_CHANGES`, `BEGIN_OVERRIDE`, `CANCEL_OVERRIDE`, `CONFIRM_OVERRIDE`, plus legacy aliases).
+   * Handle an incoming CardKit 2.0 callback (`SET_ZOOM`, `APPROVE`,
+   * `BEGIN_OVERRIDE`, `CANCEL_OVERRIDE`, `CONFIRM_OVERRIDE`, plus graceful in-place self-healing
+   * for any legacy pre-upgrade `TOGGLE_CHECKER` or `SUBMIT_CHANGES` card callbacks).
    */
   async handleCardAction(
     event: FeishuCardActionTriggerEvent,
@@ -1526,79 +1476,7 @@ export class ApprovalCardsController {
     const operatorDisplayName =
       matchedMaintainer?.name.trim() || event.operator?.name?.trim() || operatorId;
 
-    // 2. Inline `[ Submit Changes ]` (allowed for any authorized project group member)
-    if (
-      actionKind === APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES ||
-      actionKind === APPROVAL_CARD_ACTIONS.REQUEST_CHANGES ||
-      actionKind === APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON
-    ) {
-      if (!matchedMaintainer) {
-        const memberChecker =
-          this.options.isAuthorizedApprover ?? this.options.isAuthorizedReviewer;
-        if (memberChecker) {
-          const allowed = await memberChecker(operatorId);
-          if (!allowed) {
-            return {
-              toast: {
-                type: "error",
-                content:
-                  "Permission denied: Only project group members may submit review changes.",
-              },
-            };
-          }
-        } else if (!isThreadMode) {
-          return {
-            toast: {
-              type: "error",
-              content: "Permission denied: Only project group members may act on approvals.",
-            },
-          };
-        }
-      }
-
-      const feedback = readStringField(formValue, actionValue, ["feedback", "remark"]);
-      let cloudDocComments: BatchDocumentComment[] = [];
-      if (this.options.fetchCloudDocComments && this.options.reviewDocToken?.trim()) {
-        try {
-          cloudDocComments = await this.options.fetchCloudDocComments(
-            this.options.reviewDocToken.trim(),
-          );
-        } catch {
-          // Best-effort comment fetch; still deliver card feedback to Orchestrator.
-          cloudDocComments = [];
-        }
-      }
-
-      const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
-      const lockedCard = await this.commitResolution({
-        decision: "Rejected",
-        handledById: operatorId,
-        handledByName: operatorDisplayName,
-        ...(feedback ? { remark: feedback } : {}),
-        cloudDocComments,
-        source: isThreadMode ? "thread_card" : "dm_card",
-        skipImmediateThreadPush: isThreadMode,
-      });
-      this.accountForCallbackCardReturn(isThreadMode, operatorId);
-
-      return {
-        toast: {
-          type: "info",
-          content: queuedBehindBusyThread
-            ? "Feedback queued after current run"
-            : cloudDocComments.length > 0
-              ? `Submitted changes with ${cloudDocComments.length} Cloud Doc comment${cloudDocComments.length === 1 ? "" : "s"}.`
-              : "Changes requested. Waking Orchestrator to revise...",
-        },
-        card: {
-          type: "raw",
-          data: lockedCard,
-        },
-      };
-    }
-
-    // 3. All remaining actions (`TOGGLE_CHECKER`, `APPROVE`, `BEGIN_OVERRIDE`, `CANCEL_OVERRIDE`, `CONFIRM_OVERRIDE`)
-    //    require an authorized project group member (`Maintainer` or `Member`), still rejecting outsiders!
+    // 2. All mutating card actions require an authorized project group member (`Maintainer` or `Member`), rejecting outsiders!
     let isAuthorizedApprover = Boolean(matchedMaintainer);
     if (!isAuthorizedApprover) {
       const approverChecker =
@@ -1612,75 +1490,38 @@ export class ApprovalCardsController {
         toast: {
           type: "error",
           content:
-            "Permission denied: Only project group members may approve or confirm items.",
+            "Permission denied: Only project group members may approve or act on this card.",
+        },
+      };
+    }
+
+    // 3. Self-heal any legacy pre-upgrade `TOGGLE_CHECKER` or `SUBMIT_CHANGES` callback in-place
+    //    (checkbox gating and inline feedback forms are retired in favor of 1-click Approve and thread chat).
+    if (
+      actionKind === APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER ||
+      actionKind === APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES ||
+      actionKind === APPROVAL_CARD_ACTIONS.REQUEST_CHANGES ||
+      actionKind === APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON
+    ) {
+      const refreshedCard = isThreadMode
+        ? this.buildThreadCard()
+        : this.buildCardForMaintainer(operatorId);
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
+      return {
+        toast: {
+          type: "info",
+          content:
+            "Approval card updated — tap Approve directly or send a message in the thread to request changes.",
+        },
+        card: {
+          type: "raw",
+          data: refreshedCard,
         },
       };
     }
 
     const yellowItems = resolveYellowCheckerItems(this.options);
-    const checkedSet = isThreadMode
-      ? this.threadCheckedSet
-      : this.getOrCreateCheckedSet(operatorId);
-
-    // Sync any boolean checker states included in `form_value`.
-    if (formValue) {
-      for (let idx = 0; idx < yellowItems.length; idx += 1) {
-        const item = yellowItems[idx]!;
-        const elementId = buildCheckerElementId(idx, item.id);
-        const formVal = formValue[elementId] ?? formValue[`checker_${item.id}`];
-        if (typeof formVal === "boolean") {
-          if (formVal) {
-            checkedSet.add(item.id);
-          } else {
-            checkedSet.delete(item.id);
-          }
-        }
-      }
-    }
-
-    if (actionKind === APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER) {
-      const decisionId =
-        typeof actionValue.decisionId === "string" ? actionValue.decisionId.trim() : "";
-      const validDecision = yellowItems.some((d) => d.id === decisionId);
-      if (!validDecision) {
-        return {
-          toast: {
-            type: "warning",
-            content: "Unknown decision checklist item.",
-          },
-        };
-      }
-
-      if (typeof event.action?.checked === "boolean") {
-        if (event.action.checked) {
-          checkedSet.add(decisionId);
-        } else {
-          checkedSet.delete(decisionId);
-        }
-      } else if (checkedSet.has(decisionId)) {
-        checkedSet.delete(decisionId);
-      } else {
-        checkedSet.add(decisionId);
-      }
-
-      if (this.options.onCheckerStateChanged) {
-        await this.options.onCheckerStateChanged({
-          maintainerId: operatorId,
-          checkedDecisionIds: [...checkedSet],
-        });
-      }
-
-      const updatedCard = isThreadMode
-        ? this.buildThreadCard()
-        : this.buildCardForMaintainer(operatorId);
-      this.accountForCallbackCardReturn(isThreadMode, operatorId);
-      return {
-        card: {
-          type: "raw",
-          data: updatedCard,
-        },
-      };
-    }
+    const yellowDecisionIds = yellowItems.map((item) => item.id);
 
     if (actionKind === APPROVAL_CARD_ACTIONS.APPROVE) {
       if (this.riskTier === "red") {
@@ -1688,22 +1529,9 @@ export class ApprovalCardsController {
           toast: {
             type: "error",
             content:
-              "Direct approval is disabled for Blocking Issues. Use secondary override confirmation with an explicit reason.",
+              "Direct approval is disabled for Blocking Findings. Use the 2-step override confirmation on the card.",
           },
         };
-      }
-
-      if (yellowItems.length > 0) {
-        const unconfirmed = yellowItems.filter((item) => !checkedSet.has(item.id));
-        if (unconfirmed.length > 0) {
-          const missingLabels = unconfirmed.map((u) => `"${u.label}"`).join(", ");
-          return {
-            toast: {
-              type: "warning",
-              content: `Please confirm all flagged items before approving. Missing (${unconfirmed.length}): ${missingLabels}`,
-            },
-          };
-        }
       }
 
       const remark = readStringField(formValue, actionValue, ["remark", "feedback"]);
@@ -1713,7 +1541,7 @@ export class ApprovalCardsController {
         handledById: operatorId,
         handledByName: operatorDisplayName,
         ...(remark ? { remark } : {}),
-        ...(yellowItems.length > 0 ? { checkedDecisionIds: [...checkedSet] } : {}),
+        ...(yellowDecisionIds.length > 0 ? { checkedDecisionIds: yellowDecisionIds } : {}),
         source: isThreadMode ? "thread_card" : "dm_card",
         skipImmediateThreadPush: isThreadMode,
       });
@@ -1736,7 +1564,7 @@ export class ApprovalCardsController {
     if (actionKind === APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE) {
       if (this.riskTier !== "red") {
         return {
-          toast: { type: "info", content: "Override applies only to Blocking Issues." },
+          toast: { type: "info", content: "Override applies only to Blocking Findings." },
         };
       }
       if (isThreadMode) {
@@ -1751,7 +1579,7 @@ export class ApprovalCardsController {
       return {
         toast: {
           type: "warning",
-          content: "Enter a mandatory override reason and confirm to override this blocking issue.",
+          content: "Confirm overriding blocking findings on the card.",
         },
         card: {
           type: "raw",
@@ -1771,6 +1599,10 @@ export class ApprovalCardsController {
         : this.buildCardForMaintainer(operatorId);
       this.accountForCallbackCardReturn(isThreadMode, operatorId);
       return {
+        toast: {
+          type: "info",
+          content: "Override cancelled.",
+        },
         card: {
           type: "raw",
           data: updatedCard,
@@ -1790,26 +1622,17 @@ export class ApprovalCardsController {
           },
         };
       }
-      const overrideReason =
-        readStringField(formValue, actionValue, ["override_reason"]) ||
+      const optionalReason =
+        readStringField(formValue, actionValue, ["override_reason", "remark"]) ||
         (typeof event.action?.input_value === "string" ? event.action.input_value.trim() : "");
-      if (!overrideReason) {
-        return {
-          toast: {
-            type: "warning",
-            content:
-              "An explicit non-empty override reason is required to override a Blocking Issue.",
-          },
-        };
-      }
 
       const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
       const lockedCard = await this.commitResolution({
         decision: "Approved",
         handledById: operatorId,
         handledByName: operatorDisplayName,
-        remark: overrideReason,
-        ...(yellowItems.length > 0 ? { checkedDecisionIds: [...checkedSet] } : {}),
+        ...(optionalReason ? { remark: optionalReason } : {}),
+        ...(yellowDecisionIds.length > 0 ? { checkedDecisionIds: yellowDecisionIds } : {}),
         isRedOverride: true,
         source: isThreadMode ? "thread_card" : "dm_card",
         skipImmediateThreadPush: isThreadMode,
@@ -1821,7 +1644,7 @@ export class ApprovalCardsController {
           type: "success",
           content: queuedBehindBusyThread
             ? "Approved — queued after current run"
-            : "Blocking issue overridden with recorded rationale.",
+            : `${phaseDisplayTitle(this.phase)} approved (blocking findings overridden).`,
         },
         card: {
           type: "raw",
@@ -1893,15 +1716,6 @@ export class ApprovalCardsController {
     }
     this.dmRecords.set(cleanId, record);
     return record;
-  }
-
-  private getOrCreateCheckedSet(maintainerId: string): Set<string> {
-    let set = this.checkedByMaintainer.get(maintainerId);
-    if (!set) {
-      set = new Set<string>();
-      this.checkedByMaintainer.set(maintainerId, set);
-    }
-    return set;
   }
 
   private buildThreadCard(): CardKitV2Card {

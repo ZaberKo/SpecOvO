@@ -151,10 +151,16 @@ function formatRoleOverrideTag(
 
 function resolveReviewDocUrl(task: WorkflowState, webOrigin: string): string | undefined {
   const token =
-    (task.stage === "outcome_review" ? task.gate2DocToken : undefined) ??
-    (task.stage === "plan_review" ? task.gate1DocToken : undefined) ??
+    (task.stage === "outcome_review"
+      ? (task.acceptanceDocToken ?? task.gate2DocToken)
+      : undefined) ??
+    (task.stage === "plan_review"
+      ? (task.planDocToken ?? task.gate1DocToken)
+      : undefined) ??
     task.reviewDocToken ??
+    task.acceptanceDocToken ??
     task.gate2DocToken ??
+    task.planDocToken ??
     task.gate1DocToken;
   if (!token?.trim()) {
     return undefined;
