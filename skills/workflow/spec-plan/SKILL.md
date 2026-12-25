@@ -26,7 +26,7 @@ Compile or revise settled decisions into a self-contained **Spec-as-Source** cha
    - `## Out of Scope`: Crisp explicit non-goals.
    - `## Global Updates` *(optional)*: Proposed updates under `### spec/OVERVIEW.md` and/or `### spec/CONSTITUTION.md`.
 2. **`specs/<domain>/<capability>.md` (1:1 Match with `Affected Capabilities`; omit `specs/` when `None`)**:
-   - **New capability**: `## Purpose & Scope`, optional `## Concepts & State`, `## Requirements & Scenarios` (`### <Requirement Name>` with `SHALL`/`MUST` clauses and observable `WHEN ... -> THEN ...` normal and error scenarios), optional `## UX & Taste Constraints`.
+   - **New capability**: `## Purpose & Scope`, optional `## Concepts & State`, `## Requirements & Scenarios` (`### <Requirement Name>` with `SHALL`/`MUST` clauses and observable `WHEN ... -> THEN ...` scenarios covering key flows and any applicable edge/error conditions — omit contrived error scenarios on purely declarative or static rules), optional `## UX & Taste Constraints`.
    - **Modified capability**: Read baseline `spec/specs/<domain>/<capability>.md` in full first; emit `## ADDED Requirements`, `## MODIFIED Requirements` (**writing each modified `### <Requirement Name>` block in full**, including retained clauses/scenarios, ready for in-place replacement at `spec-sync`; add `Replaces: ### <Old Name>` immediately under the heading when renaming), and/or `## REMOVED Requirements`.
    - **Retired capability**: Mark `(retired)` in `proposal.md` and list retired headings under `## REMOVED Requirements`.
 3. **`tasks.md` — Implementation Checklist**:
@@ -37,7 +37,7 @@ Compile or revise settled decisions into a self-contained **Spec-as-Source** cha
 1. Verify 1:1 `Affected Capabilities` <-> `specs/**` parity, stage `spec/changes/<workflow-slug>/`, and commit `plan(<workflow-slug>): draft change package` (or `revise <summary>`; when addressing Cloud Doc inline comments from `[System Revision Requested]`, reply to and resolve addressed threads via `lark-cli drive +add-reply` / `+resolve-comment --as bot`).
 2. **Next Step by Context**:
    - **Mid-flight spec update for an active or interrupted `Subagent`**: Now that `spec/changes/<workflow-slug>/` is committed, message the `Subagent` via `send_message({ id, message })`.
-   - **User asked to fast-track without Plan Review**: Proceed directly to [../spec-apply/SKILL.md](../spec-apply/SKILL.md).
+   - **Fast-track (user requested skipping Plan Review, or already confirmed a small, unambiguous single-step fix in chat)**: Proceed directly to [../spec-apply/SKILL.md](../spec-apply/SKILL.md) (or [../spec-sync/SKILL.md](../spec-sync/SKILL.md) if zero-code).
    - **Standard Plan Review**: Write `/tmp/review-<workflow-slug>.json` (flagging decisions that warrant explicit human sign-off — e.g. `## Global Updates`, breaking/`REMOVED` behavior, new dependencies, security/schema boundaries, resolved spec conflicts, or inferred defaults — as `"tier": "yellow"`, routine items as `"tier": "green"`, and populating `revisionDeltas` + `touchedInCurrentRound` on Round >= 2; see [../feishu-control/SKILL.md](../feishu-control/SKILL.md)) and run:
      ```bash
      specovo-bot card approval --phase plan --file /tmp/review-<workflow-slug>.json

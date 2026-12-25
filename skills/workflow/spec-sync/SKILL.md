@@ -9,14 +9,14 @@ description: >-
 
 # Spec Sync & Delivery (`Sync` Phase)
 
-Execute final Spec synchronization, Git delivery, and workflow closeout once Outcome Acceptance (or zero-code Plan Review) is confirmed. **Never call `specovo-bot finish` while any merge conflict, unmerged PR review, or delivery question still awaits resolution.**
+Execute final Spec synchronization, Git delivery, and workflow closeout once Outcome Acceptance (or zero-code Plan Review) is confirmed. **Never call `specovo-bot finish` while any merge conflict or delivery question awaits resolution (or while an unmerged PR remains open, unless `MEMORY.md` or the user specifies closing out upon PR creation).**
 
 ## Process
 
 ### 1. Enter `Sync` Stage & Reconcile Target Branch Inside `<worktree>`
 
 1. Run `specovo-bot stage sync [--note "<concise localized sync status>"]` (if not already in `Sync`) and determine `<target-branch>` (defaulting to the source branch `<worktree>` forked from in `specovo-bot status`, unless the user or `MEMORY.md` specifies custom target branch(es) or a PR workflow).
-2. When remote push/PR delivery is active, run `git -C <worktree> fetch origin <target-branch>` first so remote advances are visible. If `<target-branch>` (or fetched `origin/<target-branch>`) has advanced since `<worktree>` branched, reconcile inside `<worktree>` against that latest target ref (`git -C <worktree> merge --no-edit <target-or-origin-ref>` by default, or `rebase` when `MEMORY.md` / user conventions specify linear history):
+2. When remote push/PR delivery is active, run `git -C <worktree> fetch origin <target-branch>` first so remote advances are visible. If `<target-branch>` (or fetched `origin/<target-branch>`) has advanced since `<worktree>` branched, reconcile inside `<worktree>` against that latest target ref (`git -C <worktree> merge --no-edit <target-or-origin-ref>` or `rebase` matching `MEMORY.md`, user instructions, and the repository's observable `git log` / `git config` history convention):
    - **Ambiguous / product-impacting conflict**: Pause before archiving and confirm resolution options in-thread.
    - **Mechanical conflict**: Resolve cleanly inside `<worktree>` (delegating non-trivial code resolution + test verification to a `Subagent` if helpful while keeping `Orchestrator` in charge of `spec/`) and verify project checks pass.
 3. Verify pre-sync invariants: sweep any leftover root `spec/grill.md` from fast-track flows into `spec/changes/<workflow-slug>/grill.md`, confirm 1:1 `Affected Capabilities` <-> `spec/changes/<workflow-slug>/specs/**` parity, and confirm all `tasks.md` items are `- [x]` (when `tasks.md` exists).
@@ -34,11 +34,11 @@ Execute final Spec synchronization, Git delivery, and workflow closeout once Out
 
 1. **Local Branch Merge (with optional `git push` per `MEMORY.md` / user request)**:
    - Acquire `flock <repoPath>/.git/specovo-merge.lock` when updating local refs in `<repoPath>`:
-     - If `<repoPath>` is checked out on `<target-branch>` with a clean working tree, merge directly (`--no-ff` by default, or fast-forward/squash per team convention; if `<repoPath>` has dirty uncommitted edits on `<target-branch>`, pause and ask before touching them).
+     - If `<repoPath>` is checked out on `<target-branch>` with a clean working tree, merge matching `MEMORY.md`, user instructions, and the repository's history convention (e.g. `--no-ff`, fast-forward on linear-history repos, or `--squash`; if `<repoPath>` has dirty uncommitted edits on `<target-branch>`, pause and ask before touching them).
      - If `<repoPath>` is checked out on a different branch, use a disposable worktree under `/tmp/specovo-merge-<workflow-slug>` on `<target-branch>` to merge, then clean it up via `git -C <repoPath> worktree remove --force /tmp/specovo-merge-<workflow-slug>`.
    - Once `<target-branch>` is merged in `<repoPath>` (and pushed if requested), run:
      ```bash
      specovo-bot finish [--branch <target-branch>]
      ```
 2. **PR-Branch Delivery (When `<target-branch>` Is Not Merged Locally Yet)**:
-   - Push the synced feature/PR branch (and open or update the PR if tooling is configured), report the branch/PR in-thread, and **hold off on `specovo-bot finish`** until the PR lands onto `<target-branch>` (unless the user explicitly asks to close out the SpecOvO workflow immediately).
+   - Push the synced feature/PR branch (and open or update the PR if tooling is configured), report the branch/PR in-thread, and **hold off on `specovo-bot finish`** until the PR lands onto `<target-branch>` (unless `MEMORY.md` or the user specifies closing out upon PR creation).

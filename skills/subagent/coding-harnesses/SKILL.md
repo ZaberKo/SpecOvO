@@ -38,7 +38,7 @@ Pass prompts via a single-quoted heredoc (`PROMPT=$(cat <<'EOF' ... EOF)`) so `b
      `herdr --session "$HERDR_SESSION" agent start "$SPECOVO_HERDR_CODER_AGENT" --kind <harness> --pane "$SPECOVO_HERDR_CODER_PANE_ID" -- <flags...>`
    - **`"idle"` / `"done"`**: Reuse live `Coder` directly so context carries across rework rounds (if the user switched `coder.harness`, exit the old TUI cleanly before starting the new `<harness>`).
    - **`"working"` / `"unknown"`**: Inspect `agent get` / `agent read` and run `herdr --session "$HERDR_SESSION" agent wait "$SPECOVO_HERDR_CODER_PANE_ID" --timeout 300000` (never re-submit a prompt on wait timeout while still `"working"`; to interrupt after user `[ Stop ]` or a Spec change, run `agent send-keys "$SPECOVO_HERDR_CODER_PANE_ID" esc` then `agent wait`).
-   - **`"blocked"`** (`agent prompt` rejects with `agent_blocked` at an interactive dialog): Read terminal output (`agent read "$SPECOVO_HERDR_CODER_PANE_ID" --source recent-unwrapped --lines 100`). Use `agent send-keys` for key-driven TUI permission/menu selectors, or `pane send-text "$SPECOVO_HERDR_CODER_PANE_ID" "$ANSWER"` + `pane send-keys "$SPECOVO_HERDR_CODER_PANE_ID" enter` for free-text questions (checking `<worktree>/spec/` first, or asking `Orchestrator` via `send_message` on uncovered Spec decisions), followed by `agent wait`.
+   - **`"blocked"`** (`agent prompt` rejects with `agent_blocked` at an interactive dialog): Read terminal output (`agent read "$SPECOVO_HERDR_CODER_PANE_ID" --source recent-unwrapped --lines 100`). Use `agent send-keys` for key-driven TUI permission/menu selectors, or `pane send-text "$SPECOVO_HERDR_CODER_PANE_ID" "$ANSWER"` + `pane send-keys "$SPECOVO_HERDR_CODER_PANE_ID" enter` for free-text questions (answering from `<worktree>/spec/` and existing `<worktree>` conventions or instructing `Coder` to record minor repo-consistent defaults under `Implicit Decisions`, and asking `Orchestrator` via `send_message` only on material product/Spec forks or unapproved dependencies), followed by `agent wait`.
 2. **Prompt, Read & Verify Disk State (Keep `coder` Tab Open When Finished)**:
    ```bash
    PROMPT=$(cat <<'EOF'
@@ -48,7 +48,7 @@ Pass prompts via a single-quoted heredoc (`PROMPT=$(cat <<'EOF' ... EOF)`) so `b
    herdr --session "$HERDR_SESSION" agent prompt "$SPECOVO_HERDR_CODER_PANE_ID" "$PROMPT" --wait --timeout 300000
    herdr --session "$HERDR_SESSION" agent read "$SPECOVO_HERDR_CODER_PANE_ID" --source recent-unwrapped --lines 200
    ```
-   Loop `agent wait` if `--timeout` expired while still `"working"`. Increase `--lines` if output was clipped, and cross-check `tasks.md` + `git status --porcelain` (if `Coder` stopped in `"idle"` with a blocking prose question while `- [ ]` items remain, answer from `<worktree>/spec/` or escalate via `send_message`, then resume via `agent prompt`).
+   Loop `agent wait` if `--timeout` expired while still `"working"`. Increase `--lines` if output was clipped, and cross-check `tasks.md` + `git status --porcelain` (if `Coder` stopped in `"idle"` with a blocking prose question while `- [ ]` items remain, answer from `<worktree>/spec/` and existing `<worktree>` conventions or instruct `Coder` to apply a repo-consistent default under `Implicit Decisions`, escalating via `send_message` only on material product/Spec forks, then resume via `agent prompt`).
 
 ### Flow B — `Reviewer` (Fresh Blank `reviewer-r<N>` Tab Inside `$SPECOVO_HERDR_WORKSPACE_ID`)
 

@@ -19,9 +19,9 @@ Implement or revise an approved `spec/changes/<workflow-slug>/` package inside t
   - Keep baseline `spec/OVERVIEW.md`, `spec/CONSTITUTION.md`, `spec/specs/**`, and `spec/changes/archive/` strictly untouched.
   - Keep `spec/changes/<workflow-slug>/proposal.md`, `grill.md`, and `spec/changes/<workflow-slug>/specs/**` strictly read-only — **never** edit `proposal.md` or `specs/**` yourself and **never** archive changes into `spec/changes/archive/`.
   - The **only** file under `spec/` you may update is `spec/changes/<workflow-slug>/tasks.md`, strictly to tick `- [ ]` items to `- [x]` as each task is implemented and verified.
-- **Ambiguities vs. `Implicit Decisions`**:
-  - **Pause on contract ambiguities**: If implementation hits an uncovered business-rule ambiguity, a contradiction affecting externally observable behavior, or requires a third-party dependency outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, **stop immediately without guessing or editing `proposal.md` / `specs/**`** and output **one** clear blocking question in your terminal so `spec/` can be updated first.
-  - **Decide unconstrained internals**: Choose internal architecture, data structures, algorithms, diagnostics, and unconstrained UI styling freely within `spec/CONSTITUTION.md` bounds, listing notable engineering defaults (e.g. buffer sizes, retry intervals, timeout floors) under `Implicit Decisions:` in your summary.
+- **Blocking Spec Forks vs. `Implicit Decisions`**:
+  - **Pause only on high-impact contract forks**: If implementation hits a material product ambiguity, a direct `spec/` contradiction, an irreversible schema/public-API fork, or needs an unapproved third-party dependency outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, pause without editing `proposal.md` / `specs/**` and output concise blocking question(s) in your terminal (grouping tightly coupled blockers if more than one).
+  - **Resolve minor omissions & internals via repo conventions**: Choose internal architecture, data structures, algorithms, diagnostics, and minor unspecified observable defaults (e.g. status codes, error wording, UI micro-states, or CLI formatting where existing repository conventions establish a clear, reversible pattern) within `spec/CONSTITUTION.md` bounds, recording notable defaults under `Implicit Decisions:` in your summary for human review.
 - **`/tmp` vs. `$SPECOVO_PROOF_ARTIFACTS_DIR`**:
   - Keep scratch probes, temporary databases, and disposable server runtime files under `/tmp`.
   - Write any surviving proof screenshots or captures under `$SPECOVO_PROOF_ARTIFACTS_DIR` (outside the Git worktree) so `git status` stays clean.
@@ -32,7 +32,7 @@ Implement or revise an approved `spec/changes/<workflow-slug>/` package inside t
 
 1. Read `spec/OVERVIEW.md` and `spec/CONSTITUTION.md` (when present) plus `spec/changes/<workflow-slug>/proposal.md` (treating `## Global Updates` as active rules), `spec/changes/<workflow-slug>/specs/**`, and `spec/changes/<workflow-slug>/tasks.md` (ignoring `spec/changes/archive/` and uncompiled raw `grill.md` notes).
 2. Read each affected baseline `spec/specs/<domain>/<capability>.md` (when present) and apply direction-aware delta rules:
-   - **`ADDED Requirements`** (and new capability files): Deliver all `SHALL`/`MUST` clauses and `WHEN ... -> THEN ...` normal and error scenarios.
+   - **`ADDED Requirements`** (and new capability files): Deliver all `SHALL`/`MUST` clauses and declared `WHEN ... -> THEN ...` scenarios (including applicable edge/error paths).
    - **`MODIFIED Requirements`** & **`RENAMED` (`Replaces: ### <Old Heading>`)**: Deliver the updated contract in place of the superseded heading without regressing untouched baseline rules in that capability.
    - **`REMOVED Requirements`** (and `(retired)` capabilities): Remove retired behavior and obsolete internal code paths cleanly without leaving dead shims.
 3. Check `git status`, `git log -n 5`, and existing project checks/tests to orient on current progress.
@@ -42,7 +42,7 @@ Implement or revise an approved `spec/changes/<workflow-slug>/` package inside t
 Work through pending `- [ ]` items in `spec/changes/<workflow-slug>/tasks.md` (or, on a post-verification rework / revision round where items are already `- [x]`, re-read any updated `spec/changes/<workflow-slug>/` deltas and resolve every reported defect at its root cause):
 
 1. **Implement & Test Real Behavior** (see [../fix-root-causes-and-clean/SKILL.md](../fix-root-causes-and-clean/SKILL.md), [../blast-radius/SKILL.md](../blast-radius/SKILL.md), and [../tdd/SKILL.md](../tdd/SKILL.md)):
-   - Fix root causes cleanly, migrate internal callers, and write or update behavioral tests exercising public normal and error scenarios.
+   - Fix root causes cleanly, migrate affected in-scope callers, and write or update proportional behavioral tests where runtime logic or contracts changed.
 2. **Run Project-Native Checks**:
    - Run the verification commands appropriate to the stack and `spec/CONSTITUTION.md` (e.g. unit/integration tests, typecheck/compile, lint, build, and targeted smoke checks; see [../benchmark-checklist/SKILL.md](../benchmark-checklist/SKILL.md) when performance is in scope).
 3. **Cohesive Checkpoint Commits**:
