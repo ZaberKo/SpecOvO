@@ -764,20 +764,6 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       expect(outsiderDeny.toast?.type).toBe('error');
       expect(outsiderDeny.toast?.content).toContain('Permission denied');
 
-      const memberUnticked = (await dispatcher.invoke(
-        {
-          schema: '2.0',
-          header: { event_id: 'evt_e2e_member_appr', event_type: 'card.action.trigger' },
-          event: {
-            operator: { open_id: 'ou_dev_member', name: 'Devon Member' },
-            context: { open_chat_id: 'oc_export_group', open_message_id: planSessionId },
-            action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
-          },
-        },
-        { needCheck: false },
-      )) as FeishuCardActionResponse;
-      expect(memberUnticked.toast?.type).toBe('warning');
-
       faux.setResponses([
         async () => {
           // Implement code + screenshot inside sibling `artifacts/add-csv-export/`
@@ -827,25 +813,26 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
         fauxAssistantMessage('Implementation verified and Acceptance Card posted in-thread.'),
       ]);
 
-      await dispatcher.invoke(
-        {
-          schema: '2.0',
-          header: { event_id: 'evt_e2e_tick', event_type: 'card.action.trigger' },
-          event: {
-            operator: { open_id: 'ou_group_owner', name: 'Grace Owner' },
-            context: { open_chat_id: 'oc_export_group', open_message_id: planSessionId },
-            action: {
-              checked: true,
-              value: { action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER, decisionId: 'utf8_bom' },
-            },
-          },
-        },
-        { needCheck: false },
-      );
+      // Bound-group Member (`ou_dev_member`) approves the yellow Plan Review card directly in 1 click!
       const planApproveRes = (await dispatcher.invoke(
         {
           schema: '2.0',
           header: { event_id: 'evt_e2e_plan_appr', event_type: 'card.action.trigger' },
+          event: {
+            operator: { open_id: 'ou_dev_member', name: 'Devon Member' },
+            context: { open_chat_id: 'oc_export_group', open_message_id: planSessionId },
+            action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+          },
+        },
+        { needCheck: false },
+      )) as FeishuCardActionResponse;
+      expect(planApproveRes.toast?.type).toBe('success');
+
+      // Subsequent click on the already-approved card returns locked info toast without double-firing
+      const duplicatePlanApprove = (await dispatcher.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_e2e_plan_dup', event_type: 'card.action.trigger' },
           event: {
             operator: { open_id: 'ou_group_owner', name: 'Grace Owner' },
             context: { open_chat_id: 'oc_export_group', open_message_id: planSessionId },
@@ -854,7 +841,8 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
         },
         { needCheck: false },
       )) as FeishuCardActionResponse;
-      expect(planApproveRes.toast?.type).toBe('success');
+      expect(duplicatePlanApprove.toast?.type).toBe('info');
+      expect(duplicatePlanApprove.toast?.content).toContain('Already approved by Devon Member');
       await runtimeRef.gate.whenIdle();
 
       const acceptState = store.readWorkflowState('export-svc', 'add-csv-export');

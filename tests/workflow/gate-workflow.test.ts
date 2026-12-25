@@ -157,30 +157,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(outsiderApproveDenied.toast?.type).toBe('error');
       expect(outsiderApproveDenied.toast?.content).toContain('Permission denied');
 
-      // 4. Both Member and Maintainer pass permission checks, but clicking `[ Approve ]` before ticking `🟡` checker is blocked!
-      const memberUntickedApprove = await runtime.handleCardAction({
-        operator: { open_id: 'ou_member_1', name: 'Alice Dev' },
-        action: {
-          value: {
-            approvalSessionId: planSub.approvalSessionId,
-            action: APPROVAL_CARD_ACTIONS.APPROVE,
-          },
-        },
-      });
-      expect(memberUntickedApprove.toast?.type).toBe('warning');
-
-      const untickedApprove = await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
-        action: {
-          value: {
-            approvalSessionId: planSub.approvalSessionId,
-            action: APPROVAL_CARD_ACTIONS.APPROVE,
-          },
-        },
-      });
-      expect(untickedApprove.toast?.type).toBe('warning');
-
-      // Queue Orchestrator wake response for Plan approval!
+      // 4. Queue Orchestrator wake responses, then verify 1-click `[ Approve ]` succeeds directly on `🟡` Plan Review card without checkbox gating!
       sb.fauxOrch.setResponses([
         (ctx) => {
           const lastUser = JSON.stringify(ctx.messages.at(-1));
@@ -218,18 +195,6 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       ]);
 
-      // Maintainer ticks `🟡` checker and clicks `[ Approve ]`!
-      await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
-        action: {
-          checked: true,
-          value: {
-            approvalSessionId: planSub.approvalSessionId,
-            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-            decisionId: 'bom_default',
-          },
-        },
-      });
       const planApproved = await runtime.handleCardAction({
         operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
         action: {
@@ -371,7 +336,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     }
   }, 25_000);
 
-  it('bundles Cloud Doc inline comments on [ Submit Changes ] into [System Revision Requested] wake, and auto-supersedes stale pending Approval Cards on follow-up rounds', async () => {
+  it('automatically attaches unresolved Review Cloud Doc comments to in-thread user messages during plan_review/outcome_review (isolating API failures non-fatally) and auto-supersedes stale Approval Cards on follow-up rounds', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'rev-proj',
       baseBranch: 'develop',
@@ -380,11 +345,15 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       members: ['ou_member_1'],
     });
 
-    const seenWakePrompts: string[] = [];
+    const seenTurnPrompts: string[] = [];
     sb.fauxOrch.setResponses([
       (ctx) => {
-        seenWakePrompts.push(JSON.stringify(ctx.messages.at(-1)));
-        return fauxAssistantMessage('Got your inline feedback; updating the plan now.');
+        seenTurnPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+        return fauxAssistantMessage('Got your thread feedback and Cloud Doc comments; updating the plan now.');
+      },
+      (ctx) => {
+        seenTurnPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+        return fauxAssistantMessage('Drive comments API failed transiently, handled your thread reply directly.');
       },
     ]);
 
@@ -416,7 +385,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
           items: [
             {
               id: 'ttl_15m',
-              tier: 'green',
+              tier: 'yellow',
               takeaway: 'Set access token TTL to 15 minutes',
               key: 'Reduces exposure window.',
               full: 'Access tokens SHALL expire after 15 minutes.',
@@ -445,31 +414,63 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       ]);
 
-      // Reviewer clicks `[ Submit Changes ]` with inline card feedback
-      const submitRes = await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
-        action: {
-          value: {
-            approvalSessionId: r1.approvalSessionId,
-            action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
-          },
-          form_value: {
-            feedback: 'Also align the logout invalidation section.',
-          },
-        },
+      // Reviewer sends a normal in-thread message (zero card `<input>` form needed!) ->
+      // runtime automatically fetches and attaches the 2 unresolved Review Cloud Doc comments!
+      await runtime.handleRoutedTurn({
+        projectId: 'rev-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_rev_1',
+        rootMessageId: 'om_rev_root',
+        messageId: 'om_rev_reply_1',
+        senderId: 'ou_maint_a',
+        senderName: 'Bob Maintainer',
+        senderRole: 'Maintainer',
+        text: '1 可以，另外按文档评论再补上 logout 失效说明',
+        rawText: '1 可以，另外按文档评论再补上 logout 失效说明',
+        isBotMention: false,
+        timestamp: new Date().toISOString(),
+        isInitialization: false,
       });
-      expect(submitRes.toast?.type).toBe('info');
-      expect(submitRes.toast?.content).toContain('2 Cloud Doc comments');
-      await runtime.gate.whenIdle();
 
-      expect(seenWakePrompts).toHaveLength(1);
-      expect(seenWakePrompts[0]).toContain('[System Revision Requested]');
-      expect(seenWakePrompts[0]).toContain('Also align the logout invalidation section.');
-      expect(seenWakePrompts[0]).toContain('Make TTL 30 minutes instead.');
-      expect(seenWakePrompts[0]).toContain('Document refresh-token rotation too.');
-      expect(sb.store.readWorkflowState('rev-proj', 'refine-auth').stage).toBe('intake');
+      expect(seenTurnPrompts).toHaveLength(1);
+      expect(seenTurnPrompts[0]).toContain('[System Context — Unresolved Review Cloud Doc Comments]');
+      expect(seenTurnPrompts[0]).toContain(r1.reviewDocToken);
+      expect(seenTurnPrompts[0]).toContain('1 可以，另外按文档评论再补上 logout 失效说明');
+      expect(seenTurnPrompts[0]).toContain('Make TTL 30 minutes instead.');
+      expect(seenTurnPrompts[0]).toContain('Document refresh-token rotation too.');
 
-      // Orchestrator posts Round 2
+      // Simulate transient Drive comments API failure -> thread reply MUST still succeed non-fatally!
+      const originalRequest = sb.feishu.client.request;
+      sb.feishu.client.request = (async (req: { method?: string; url?: string }) => {
+        if (req.method === 'GET' && req.url?.includes('/comments')) {
+          throw new Error('Drive API 503 Service Unavailable');
+        }
+        return originalRequest(req as never);
+      }) as typeof sb.feishu.client.request;
+      try {
+        await runtime.handleRoutedTurn({
+          projectId: 'rev-proj',
+          chatId: 'oc_export_group',
+          threadId: 'omt_rev_1',
+          rootMessageId: 'om_rev_root',
+          messageId: 'om_rev_reply_2',
+          senderId: 'ou_member_1',
+          senderName: 'Member One',
+          senderRole: 'Member',
+          text: '顺便问一下 refresh token 存在哪里？',
+          rawText: '顺便问一下 refresh token 存在哪里？',
+          isBotMention: false,
+          timestamp: new Date().toISOString(),
+          isInitialization: false,
+        });
+      } finally {
+        sb.feishu.client.request = originalRequest;
+      }
+      expect(seenTurnPrompts).toHaveLength(2);
+      expect(seenTurnPrompts[1]).toContain('顺便问一下 refresh token 存在哪里？');
+      expect(seenTurnPrompts[1]).not.toContain('[System Context — Unresolved Review Cloud Doc Comments]');
+
+      // Orchestrator posts Round 2 -> Round 1 card is automatically superseded in-place!
       const r2 = await runtime.gate.submitApprovalFromJson({
         projectId: 'rev-proj',
         slug: 'refine-auth',
@@ -496,6 +497,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
       expect(r2.round).toBe(2);
+      expect(JSON.stringify(sb.feishu.cards.get(r1.approvalCardId))).toContain('Superseded by Round 2');
 
       // Instead of clicking R2's buttons, user discusses in-thread and Orchestrator posts Round 3 ->
       // R2 card MUST be automatically superseded in-place!
@@ -887,7 +889,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
       expect(sb.store.resolveEffectiveConfig('herdr-idle-proj').development.herdrIdleTimeoutMinutes).toBe(0);
 
-      const acc1 = await runtime.gate.submitApprovalFromJson({
+      await runtime.gate.submitApprovalFromJson({
         projectId: 'herdr-idle-proj',
         slug: 'herdr-override',
         phase: 'acceptance',
@@ -907,17 +909,21 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
 
-      const reviseRes = await runtime.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
-        action: {
-          value: {
-            approvalSessionId: acc1.approvalSessionId,
-            action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
-          },
-          form_value: { feedback: 'Please refine edge-case handling.' },
-        },
+      await runtime.handleRoutedTurn({
+        projectId: 'herdr-idle-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_herdr_1',
+        rootMessageId: 'om_herdr_root_1',
+        messageId: 'om_herdr_rev_msg',
+        senderId: 'ou_maint_a',
+        senderName: 'Bob Maintainer',
+        senderRole: 'Maintainer',
+        text: 'Please refine edge-case handling.',
+        rawText: 'Please refine edge-case handling.',
+        isBotMention: false,
+        timestamp: new Date().toISOString(),
+        isInitialization: false,
       });
-      expect(reviseRes.toast?.type).toBe('info');
       await runtime.gate.whenIdle();
 
       const ctrl1AfterUpdate = runtime.orchestrator.getTaskHerdrController('herdr-idle-proj', 'omt_herdr_1');
@@ -1058,24 +1064,6 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         title: string;
       };
       expect(persistedJson.title).toBe('Survive Restart Plan');
-
-      // Maintainer ticks the yellow checker BEFORE restart -> persisted in WorkflowState.checkedDecisions!
-      await runtime1.handleCardAction({
-        operator: { open_id: 'ou_maint_a', name: 'Bob Maintainer' },
-        action: {
-          checked: true,
-          value: {
-            approvalSessionId: planApprovalSessionId,
-            projectId: 'restart-proj',
-            taskSlug: 'restart-plan',
-            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-            decisionId: 'yellow_opt',
-          },
-        },
-      });
-      expect(sb.store.readWorkflowState('restart-proj', 'restart-plan').checkedDecisions).toEqual([
-        'yellow_opt',
-      ]);
 
       // Seed two blocked workflows for post-restart Progress Card [ Retry ] and [ Abandon ]
       await runtime1.gate.startWorkflowIntake({
@@ -3335,19 +3323,18 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
 
       await turn3Entered;
 
-      // Click `[ Submit Changes ]` on Round 1 while Turn 3 is running -> queued toast immediately!
-      const staleRevisionRes = await runtime.handleCardAction({
+      // Click `[ Approve ]` on Round 1 while Turn 3 is running (and about to publish Round 2) -> queued toast immediately!
+      const staleApproveRes = await runtime.handleCardAction({
         operator: { open_id: 'ou_member_1', name: 'Member One' },
         action: {
           value: {
             approvalSessionId: accR1.approvalSessionId,
-            action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES,
+            action: APPROVAL_CARD_ACTIONS.APPROVE,
           },
-          form_value: { feedback: 'Stale R1 feedback' },
         },
       });
-      expect(staleRevisionRes.toast?.type).toBe('info');
-      expect(staleRevisionRes.toast?.content).toBe('Feedback queued after current run');
+      expect(staleApproveRes.toast?.type).toBe('success');
+      expect(staleApproveRes.toast?.content).toBe('Approved — queued after current run');
 
       const repliesBeforeTurn3Done = sb.feishu.threadReplies.length;
       releaseTurn3();
@@ -3361,6 +3348,150 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         'outcome_review',
       );
       expect(sb.store.readWorkflowState('queue-proj', 'busy-approve-queue').revisionRound).toBe(2);
+    } finally {
+      await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('handles blocked workflows in a single turn without duplicate plain-text alerts or automatic post-turn retry, while preserving explicit [ Retry ] button recovery and stage-transition error clearing', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'blocked-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    const seenPrompts: string[] = [];
+    sb.fauxOrch.setResponses([
+      (ctx) => {
+        seenPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+        return fauxAssistantMessage('这是因为上游 staging 数据库连接超时，你希望重试还是先跳过该检查？');
+      },
+      async (ctx) => {
+        seenPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+        await runtime.gate.setWorkflowStage({
+          projectId: 'blocked-proj',
+          slug: 'blocked-flow',
+          senderId: 'ou_member_1',
+          threadId: 'omt_blocked_1',
+          rootMessageId: 'om_blocked_root_1',
+          stageVerb: 'apply',
+          note: '按本地 mock 方案继续实现',
+        });
+        return fauxAssistantMessage('已切回 Apply 阶段并按本地 mock 方案继续。');
+      },
+      (ctx) => {
+        seenPrompts.push(JSON.stringify(ctx.messages.at(-1)));
+        return fauxAssistantMessage('收到按钮重试指令，继续执行。');
+      },
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    try {
+      await runtime.gate.startWorkflowIntake({
+        projectId: 'blocked-proj',
+        slug: 'blocked-flow',
+        threadId: 'omt_blocked_1',
+        rootMessageId: 'om_blocked_root_1',
+        requesterId: 'ou_member_1',
+      });
+
+      // Transition workflow to `blocked` with an errorSummary on the pinned Workflow Card
+      sb.store.updateWorkflowState('blocked-proj', 'blocked-flow', (cur) => ({
+        ...cur,
+        stage: 'blocked',
+      }));
+      const progressCard = runtime.gate.getProgressCard('blocked-proj', 'blocked-flow')!;
+      await progressCard.updateProgress({
+        stage: 'blocked',
+        errorSummary: 'Staging DB connection timed out after 30s',
+      });
+
+      // Zero hardcoded English plain-text `Blocked on ...` chat bubbles!
+      const plainTextAlerts = sb.feishu.threadReplies.filter((r) => r.msgType === 'text');
+      expect(plainTextAlerts).toHaveLength(0);
+
+      // 1. User asks `"为什么报错了？"` in-thread -> strictly ONE turn / ONE streaming card, stage remains `blocked`!
+      const repliesBeforeQuestion = sb.feishu.threadReplies.length;
+      await runtime.handleRoutedTurn({
+        projectId: 'blocked-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_blocked_1',
+        rootMessageId: 'om_blocked_root_1',
+        messageId: 'om_blocked_q1',
+        senderId: 'ou_member_1',
+        senderName: 'Member One',
+        senderRole: 'Member',
+        text: '为什么报错了？',
+        rawText: '为什么报错了？',
+        isBotMention: false,
+        timestamp: new Date().toISOString(),
+        isInitialization: false,
+      });
+      await runtime.gate.whenIdle();
+
+      expect(seenPrompts).toHaveLength(1);
+      expect(seenPrompts[0]).toContain('[System Context — Workflow Blocked]');
+      expect(seenPrompts[0]).toContain('Staging DB connection timed out after 30s');
+      expect(seenPrompts[0]).not.toContain('automatically retry execution');
+      // Strictly 1 reply card opened (zero post-turn `tryContextualThreadRetry` second card!), and stage stays `blocked`!
+      expect(sb.feishu.threadReplies.length - repliesBeforeQuestion).toBe(1);
+      expect(sb.store.readWorkflowState('blocked-proj', 'blocked-flow').stage).toBe('blocked');
+
+      // 2. User provides guidance -> Orchestrator transitions out of `blocked` via `setWorkflowStage` (`specovo-bot stage apply`), clearing `errorSummary` in 1 single turn!
+      const repliesBeforeResume = sb.feishu.threadReplies.length;
+      await runtime.handleRoutedTurn({
+        projectId: 'blocked-proj',
+        chatId: 'oc_export_group',
+        threadId: 'omt_blocked_1',
+        rootMessageId: 'om_blocked_root_1',
+        messageId: 'om_blocked_q2',
+        senderId: 'ou_member_1',
+        senderName: 'Member One',
+        senderRole: 'Member',
+        text: '先改成本地 mock 继续做',
+        rawText: '先改成本地 mock 继续做',
+        isBotMention: false,
+        timestamp: new Date().toISOString(),
+        isInitialization: false,
+      });
+      await runtime.gate.whenIdle();
+
+      expect(seenPrompts).toHaveLength(2);
+      expect(sb.feishu.threadReplies.length - repliesBeforeResume).toBe(1);
+      expect(sb.store.readWorkflowState('blocked-proj', 'blocked-flow').stage).toBe('coding');
+      expect(progressCard.getState().errorSummary).toBeUndefined();
+
+      // 3. Explicit `[ Retry ]` button on a `blocked` Workflow Card still triggers `[System Retry Triggered]` cleanly!
+      sb.store.updateWorkflowState('blocked-proj', 'blocked-flow', (cur) => ({
+        ...cur,
+        stage: 'blocked',
+      }));
+      await progressCard.updateProgress({
+        stage: 'blocked',
+        errorSummary: 'Transient git fetch error',
+      });
+      const retryBtnRes = await runtime.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Member One' },
+        action: {
+          value: {
+            projectId: 'blocked-proj',
+            taskSlug: 'blocked-flow',
+            action: PROGRESS_CARD_ACTIONS.RETRY,
+          },
+        },
+      });
+      expect(retryBtnRes.toast?.type).toBe('success');
+      await runtime.gate.whenIdle();
+      expect(seenPrompts).toHaveLength(3);
+      expect(seenPrompts[2]).toContain('[System Retry Triggered');
     } finally {
       await runtime.dispose();
     }

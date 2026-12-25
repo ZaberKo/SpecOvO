@@ -2981,4 +2981,61 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       await botControl.close();
     }
   });
+
+  it("prioritizes canonical planDocToken and acceptanceDocToken over legacy gate1DocToken/gate2DocToken on ProjectDashboardCard", () => {
+    const nowIso = "2026-12-26T00:00:00.000Z";
+    const card = buildProjectDashboardCard({
+      project: {
+        name: "demo-app",
+        repoPath: "/tmp/demo-app",
+        chatId: "oc_demo",
+        initialized: true,
+        maintainers: ["ou_1"],
+        members: [],
+      },
+      tab: "approval",
+      page: 1,
+      webOrigin: "https://feishu.cn",
+      tasks: [
+        {
+          project: "demo-app",
+          slug: "plan-canonical-doc",
+          threadId: "omt_p1",
+          requesterId: "ou_1",
+          stage: "plan_review",
+          revisionRound: 2,
+          planDocToken: "doxcn_plan_r2",
+          gate1DocToken: "doxcn_legacy_gate1",
+          reviewDocToken: "doxcn_generic",
+          flaggedDecisions: [],
+          checkedDecisions: [],
+          approvalState: {},
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          project: "demo-app",
+          slug: "acc-canonical-doc",
+          threadId: "omt_a1",
+          requesterId: "ou_1",
+          stage: "outcome_review",
+          revisionRound: 1,
+          acceptanceDocToken: "doxcn_accept_r1",
+          gate2DocToken: "doxcn_legacy_gate2",
+          flaggedDecisions: [],
+          checkedDecisions: [],
+          approvalState: {},
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+    });
+
+    assertValidCardV2Schema(card);
+    const serialized = JSON.stringify(card);
+    expect(serialized).toContain("https://feishu.cn/docx/doxcn_plan_r2");
+    expect(serialized).toContain("https://feishu.cn/docx/doxcn_accept_r1");
+    expect(serialized).not.toContain("doxcn_legacy_gate1");
+    expect(serialized).not.toContain("doxcn_legacy_gate2");
+  });
 });

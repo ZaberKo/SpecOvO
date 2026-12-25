@@ -867,7 +867,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
   });
 
   describe("3-Tier Anti-Rubber-Stamp Maintainer DM Approval Cards & Sibling Card Lock", () => {
-    it("blocks yellow Gate-2 approval until ALL uncollapsed checker checkboxes are ticked", async () => {
+    it("renders yellow items as numbered 1..N blocks (zero checker checkboxes or feedback inputs) and unlocks 1-click Approve immediately", async () => {
       const mock = createMockCardKitClient();
       const resolvedSpy = vi.fn();
 
@@ -879,7 +879,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         gate: "gate_2",
         revisionRound: 1,
         riskTier: "yellow",
-        verdictSummary: "Conditional accept: 2 items require explicit Maintainer confirmation.",
+        verdictSummary: "Conditional accept: 2 items highlighted for attention.",
         reviewDocUrl: "https://feishu.cn/docx/gate2_doc",
         l1DecisionHeadlines: [
           "🟡 Retry failed S3 upload chunks with 30s timeout",
@@ -905,53 +905,21 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const dispatched = await controller.dispatchToMaintainers();
       expect(dispatched).toHaveLength(1);
 
-      // Verify `checker` elements are UNCOLLAPSED top-level elements (not hidden inside collapsible_panel)
       const initialCard = mock.createdCards.get(dispatched[0]!.cardId)!;
       assertValidCardV2Schema(initialCard);
-      const topLevelCheckers = initialCard.body.elements.filter((el) => el.tag === "checker");
-      expect(topLevelCheckers).toHaveLength(2);
+      expect(initialCard.body.elements.filter((el) => el.tag === "checker")).toHaveLength(0);
+      expect(initialCard.body.elements.filter((el) => el.tag === "form")).toHaveLength(0);
+      const initialJson = JSON.stringify(initialCard);
+      expect(initialJson).toContain("1. **Confirm coding-time 30s S3 chunk retry timeout assumption**");
+      expect(initialJson).toContain("2. **Acknowledge external partner webhook delivery is Not verified**");
+      expect(initialJson).not.toContain("Confirm all");
+      expect(initialJson).not.toContain("Submit Changes");
 
-      // Maintainer ticks ONLY 1 checker
-      await controller.handleCardAction({
-        operator: { open_id: "ou_maint_a" },
-        action: {
-          checked: true,
-          value: {
-            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-            decisionId: "dec_retry_30s",
-          },
-        },
-      });
-
-      // Tapping `[ Approve ]` with 1 unticked checker MUST be blocked!
-      const blockedApprove = await controller.handleCardAction({
-        operator: { open_id: "ou_maint_a" },
-        action: {
-          value: { action: APPROVAL_CARD_ACTIONS.APPROVE },
-        },
-      });
-      expect(blockedApprove.toast?.type).toBe("warning");
-      expect(blockedApprove.toast?.content).toContain("Not verified");
-      expect(controller.isLocked()).toBe(false);
-      expect(resolvedSpy).not.toHaveBeenCalled();
-
-      // Maintainer ticks the 2nd checker and taps `[ Approve ]` -> succeeds!
-      await controller.handleCardAction({
-        operator: { open_id: "ou_maint_a" },
-        action: {
-          checked: true,
-          value: {
-            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-            decisionId: "dec_webhook_unverified",
-          },
-        },
-      });
-
+      // 1-click `[ Approve ]` succeeds immediately without requiring any checkbox ticks!
       const unlockedApprove = await controller.handleCardAction({
         operator: { open_id: "ou_maint_a" },
         action: {
           value: { action: APPROVAL_CARD_ACTIONS.APPROVE },
-          form_value: { remark: "Confirmed both items." },
         },
       });
       expect(unlockedApprove.toast?.type).toBe("success");
@@ -962,56 +930,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         handledById: "ou_maint_a",
         checkedDecisionIds: ["dec_retry_30s", "dec_webhook_unverified"],
       });
-
-      // Also verify yellow Gate-2 approval when checkers are submitted directly via `form_value`
-      // using the rendered CardKit <=20-char `chk_*` element_id / name keys.
-      const mock2 = createMockCardKitClient();
-      const formResolved = vi.fn();
-      const formController = new ApprovalCardsController({
-        client: mock2.client,
-        approvalSessionId: "appr_yellow_form",
-        projectId: "order-svc",
-        taskSlug: "retry-webhook-form",
-        gate: "gate_2",
-        revisionRound: 1,
-        riskTier: "yellow",
-        verdictSummary: "2 flagged items",
-        reviewDocUrl: "https://feishu.cn/docx/doxcnReviewForm",
-        l1DecisionHeadlines: ["Add retry"],
-        flaggedDecisions: [
-          { id: "dec_retry_30s", label: "Retry 30s" },
-          { id: "dec_webhook_unverified", label: "Webhook unverified" },
-        ],
-        getMaintainers: () => [{ openId: "ou_maint_a", name: "Alice" }],
-        onGateResolved: formResolved,
-      });
-      await formController.dispatchToMaintainers();
-      const renderedCard = [...mock2.createdCards.values()][0]!;
-      const checkerNames = renderedCard.body.elements
-        .filter((el) => el.tag === "checker")
-        .map((el) => (el as { name?: string }).name!);
-      expect(checkerNames).toHaveLength(2);
-      for (const name of checkerNames) {
-        expect(name.length).toBeLessThanOrEqual(20);
-      }
-
-      const formApprove = await formController.handleCardAction({
-        operator: { open_id: "ou_maint_a" },
-        action: {
-          value: { action: APPROVAL_CARD_ACTIONS.APPROVE },
-          form_value: {
-            [checkerNames[0]!]: true,
-            [checkerNames[1]!]: true,
-            remark: "Confirmed via form_value",
-          },
-        },
-      });
-      expect(formApprove.toast?.type).toBe("success");
-      expect(formController.isLocked()).toBe(true);
-      expect(formResolved).toHaveBeenCalledOnce();
     });
 
-    it("enforces red-tier primary rejection and blocks override without secondary confirmation + non-empty reason", async () => {
+    it("enforces red-tier primary rejection and 1-row 2-step inline button override (zero input form)", async () => {
       const mock = createMockCardKitClient();
       const controller = new ApprovalCardsController({
         client: mock.client,
@@ -1032,11 +953,12 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const redCard = mock.createdCards.get(record!.cardId)!;
       assertValidCardV2Schema(redCard);
       expect(redCard.header).toBeUndefined();
+      expect(redCard.body.elements.some((el) => el.tag === "form")).toBe(false);
       expect(JSON.stringify(redCard.body.elements[0])).toContain(
         "<text_tag color='red'>Blocking</text_tag>",
       );
-      expect(JSON.stringify(redCard)).toContain("Submit Changes");
-      expect(JSON.stringify(redCard)).toContain("Override Blocking Issue...");
+      expect(JSON.stringify(redCard)).not.toContain("Submit Changes");
+      expect(JSON.stringify(redCard)).toContain("Override & Approve...");
 
       // Direct APPROVE action is rejected
       const directApprove = await controller.handleCardAction({
@@ -1051,39 +973,27 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         operator: { open_id: "ou_maint_a" },
         action: {
           value: { action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE },
-          form_value: { override_reason: "skip" },
         },
       });
       expect(prematureConfirm.toast?.type).toBe("error");
       expect(controller.isLocked()).toBe(false);
 
-      // Step 1: Enter secondary override confirmation
+      // Step 1: Enter 1-row 2-step inline override confirmation (zero `<input>` form)
       const step1 = await controller.handleCardAction({
         operator: { open_id: "ou_maint_a" },
         action: { value: { action: APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE } },
       });
       expect(step1.card?.data).toBeDefined();
       assertValidCardV2Schema(step1.card!.data);
+      expect(step1.card!.data.body.elements.some((el) => el.tag === "form")).toBe(false);
+      expect(JSON.stringify(step1.card!.data)).toContain("Override blocking findings and approve?");
+      expect(JSON.stringify(step1.card!.data)).toContain('"content":"Confirm Approve"');
 
-      // Step 2 with empty/whitespace reason -> rejected!
-      const emptyReason = await controller.handleCardAction({
-        operator: { open_id: "ou_maint_a" },
-        action: {
-          value: { action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE },
-          form_value: { override_reason: "   " },
-        },
-      });
-      expect(emptyReason.toast?.type).toBe("warning");
-      expect(controller.isLocked()).toBe(false);
-
-      // Step 2 with explicit non-empty override reason -> approved with `isRedOverride: true`
+      // Step 2: Confirm override directly in 2 clicks without any mandatory text input!
       const validOverride = await controller.handleCardAction({
         operator: { open_id: "ou_maint_a" },
         action: {
           value: { action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE },
-          form_value: {
-            override_reason: "False positive: `zod` was only mentioned in Out of Scope text.",
-          },
         },
       });
       expect(validOverride.toast?.type).toBe("success");
@@ -1091,7 +1001,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(controller.getResolution()).toMatchObject({
         decision: "Approved",
         isRedOverride: true,
-        remark: "False positive: `zod` was only mentioned in Out of Scope text.",
       });
     });
 

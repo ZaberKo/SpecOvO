@@ -16,11 +16,14 @@ import {
   SHORT_AGENT_ID_PATTERN,
   SandboxedDurableExecutionEnv,
   TaskHerdrSessionController,
+  buildApprovalVerifiedWakePrompt,
+  buildBlockedWorkflowTurnContext,
   buildGenericSubagentSystemPrompt,
   buildGlobalAdminDmSystemPrompt,
   buildOrchestratorSystemPrompt,
   buildProjectSandboxRoots,
   buildRecoveryWakePrompt,
+  buildReviewDocCommentsTurnContext,
   createUnifiedBwrapBashTool,
   extractLastJsonFence,
   formatSubagentTaskPrompt,
@@ -694,6 +697,57 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     expect(interruptedWake).toContain('1. Newer Human Intent First:');
     expect(interruptedWake).toContain('2. Ground-Truth Idempotent Resume:');
     expect(interruptedWake).toContain('3. Clean Localized Reply:');
+
+    const redOverrideWake = buildApprovalVerifiedWakePrompt({
+      phase: 'acceptance',
+      workflowSlug: 'fix-csv',
+      approvedByName: 'Alice',
+      approvedById: 'ou_alice',
+      revisionRound: 2,
+      checkedItems: ['dec_1'],
+      isRedOverride: true,
+    });
+    expect(redOverrideWake).toContain('[System Approval Verified]');
+    expect(redOverrideWake).toContain('isRedOverride: true');
+    expect(redOverrideWake).toContain('(blocking findings overridden)');
+
+    expect(
+      buildReviewDocCommentsTurnContext({
+        phase: 'plan',
+        workflowSlug: 'fix-csv',
+        cloudDocToken: 'doxcn_plan_1',
+        cloudDocComments: [],
+        userMessageText: '1、2 可以',
+      }),
+    ).toBe('1、2 可以');
+
+    const withDocComments = buildReviewDocCommentsTurnContext({
+      phase: 'plan',
+      workflowSlug: 'fix-csv',
+      cloudDocToken: 'doxcn_plan_1',
+      cloudDocComments: [
+        {
+          commentId: 'cmt_9',
+          quote: '30 minutes TTL',
+          replies: ['Change to 45 minutes'],
+        },
+      ],
+      userMessageText: '1 可以，文档评论里的 TTL 改一下',
+    });
+    expect(withDocComments).toContain('[System Context — Unresolved Review Cloud Doc Comments]');
+    expect(withDocComments).toContain('cloudDocToken: doxcn_plan_1');
+    expect(withDocComments).toContain('Change to 45 minutes');
+    expect(withDocComments).toContain('1 可以，文档评论里的 TTL 改一下');
+
+    const blockedTurnCtx = buildBlockedWorkflowTurnContext({
+      workflowSlug: 'fix-csv',
+      errorSummary: 'Staging timeout',
+      userMessageText: '为什么卡住了？',
+    });
+    expect(blockedTurnCtx).toContain('[System Context — Workflow Blocked]');
+    expect(blockedTurnCtx).toContain('errorSummary: "Staging timeout"');
+    expect(blockedTurnCtx).toContain('no automatic retry turn runs afterward');
+    expect(blockedTurnCtx).toContain('为什么卡住了？');
 
     const devSkillsDir = path.join(specovoHome, 'skills', 'development');
     const herdrCtrl = new TaskHerdrSessionController({

@@ -697,25 +697,10 @@ export async function resolveGateViaDmCard(params: {
   if (!session) {
     throw new Error(`No active ${params.gate} approval session for ${params.projectId}/${params.slug}`);
   }
-  const task = params.store.readWorkflowState(params.projectId, params.slug);
   const operator = {
     open_id: params.maintainerId,
     name: params.maintainerName ?? params.maintainerId,
   };
-  if (params.decision === 'approve' && task.riskTier === 'yellow') {
-    for (const decisionId of task.flaggedDecisions) {
-      await session.handleCardAction({
-        operator,
-        action: {
-          checked: true,
-          value: {
-            action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-            decisionId,
-          },
-        },
-      });
-    }
-  }
   const action =
     params.decision === 'approve'
       ? APPROVAL_CARD_ACTIONS.APPROVE

@@ -7,16 +7,13 @@ import {
   countCardKitTagNodes,
   MAX_CARDKIT_V2_TAG_NODES,
   type ApprovalVerifiedWakeEvent,
-  type RevisionRequestedWakeEvent,
 } from "../../../src/feishu/cards/index.js";
 import {
   validateReviewSubmission,
   type ReviewSubmission,
 } from "../../../src/feishu/docs/index.js";
 import type {
-  BatchDocumentComment,
   CardKitV2Card,
-  CardKitV2Checker,
   FeishuSdkClient,
 } from "../../../src/feishu/types.js";
 
@@ -121,7 +118,7 @@ const SAMPLE_PLAN_SUBMISSION: ReviewSubmission = validateReviewSubmission({
 });
 
 describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
-  it("posts in-thread with risk-asymmetric Brief default, supports Points/Brief/Full zoom preserving ticked yellow checker state, enforces Maintainer-only Approve, and wakes Orchestrator", async () => {
+  it("posts in-thread with risk-asymmetric Brief default, numbered 1..N yellow items (zero checker checkboxes and zero feedback input forms), Points/Brief/Full zoom, 1-click Approve, and wakes Orchestrator", async () => {
     const mock = createMockThreadApprovalClient();
     const approvedEvents: ApprovalVerifiedWakeEvent[] = [];
 
@@ -149,9 +146,10 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
 
     // Headerless pure-white Linear Approval Card with risk-asymmetric `Brief` default:
     // - `card.header` omitted (`config.summary.content` set)
-    // - Row 0 top bar (`appr_topbar`) with phase/slug/round, `Decision Required` pill, and bordered `Review Doc ↗` button
+    // - Row 0 top bar (`appr_topbar`) with phase/round, `Decision Required` pill, and bordered `Review Doc` button
     // - Row 1 thin `hr`
-    // - Yellow item shows takeaway + key rationale; Green items show compact 1-line takeaways
+    // - Yellow item renders numbered `1. **...**` + `key` rationale; Green items show compact 1-line takeaways
+    // - Zero `checker` elements, zero `"Confirm all"` banner, and zero inline feedback `<input>` / `form`!
     const briefCard = mock.createdCards.get(posted.cardId)!;
     assertValidCardV2Schema(briefCard);
     expect(briefCard.header).toBeUndefined();
@@ -159,12 +157,18 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(briefCard.body.elements[0]?.element_id).toBe("appr_topbar");
     expect(briefCard.body.elements[1]).toMatchObject({ tag: "hr", element_id: "appr_hr" });
     expect(countCardKitTagNodes(briefCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+    expect(briefCard.body.elements.some((el) => el.tag === "checker")).toBe(false);
+    expect(briefCard.body.elements.some((el) => el.tag === "form")).toBe(false);
     const briefJson = JSON.stringify(briefCard);
-    expect(briefJson).toContain("Default workflow idle eviction timeout to 30 minutes");
+    expect(briefJson).toContain("1. **Default workflow idle eviction timeout to 30 minutes**");
     expect(briefJson).toContain("Balances memory reclamation");
     expect(briefJson).toContain("Expose Points / Brief / Full zoom buttons");
     expect(briefJson).not.toContain("Workflow sessions SHALL evict");
     expect(briefJson).not.toContain("Approval Cards MUST support Points");
+    expect(briefJson).not.toContain("Confirm all");
+    expect(briefJson).not.toContain("Submit Changes");
+    expect(briefJson).not.toContain("in_rev_feedback");
+    expect(briefJson).not.toContain("appr_rev_form");
     expect(JSON.stringify(briefCard.body.elements[0])).toContain("**Plan Review** · R1");
     expect(JSON.stringify(briefCard.body.elements[0])).toContain(
       "<text_tag color='yellow'>Decision Required</text_tag>",
@@ -176,20 +180,7 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(briefJson).not.toMatch(/[🔴🟡🟢]/u);
     expect(briefJson.split('"content":"Review Doc"')).toHaveLength(2);
 
-    // 1. Maintainer ticks the yellow `checker`
-    await controller.handleCardAction({
-      operator: { open_id: "ou_maint_alice" },
-      action: {
-        checked: true,
-        value: {
-          action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER,
-          decisionId: "timeout_policy",
-        },
-      },
-    });
-    expect(controller.getCheckedDecisions()).toEqual(["timeout_policy"]);
-
-    // 2. Any regular Member can switch TextFold zoom to `[ Full ]` and `[ Points ]` without losing ticked checker state!
+    // 1. Any thread viewer can switch TextFold zoom to `[ Full ]` and `[ Points ]`
     const fullZoom = await controller.handleCardAction({
       operator: { open_id: "ou_regular_member" },
       action: {
@@ -202,12 +193,10 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(fullZoom.card?.data).toBeDefined();
     assertValidCardV2Schema(fullZoom.card!.data);
     const fullJson = JSON.stringify(fullZoom.card!.data);
+    expect(fullJson).toContain("1. **Default workflow idle eviction timeout to 30 minutes**");
     expect(fullJson).toContain("Workflow sessions SHALL evict");
     expect(fullJson).toContain("Approval Cards MUST support Points");
-    const checkerAfterFull = fullZoom.card!.data.body.elements.find(
-      (el) => el.tag === "checker",
-    ) as CardKitV2Checker | undefined;
-    expect(checkerAfterFull?.checked).toBe(true);
+    expect(fullZoom.card!.data.body.elements.some((el) => el.tag === "checker")).toBe(false);
 
     const pointsZoom = await controller.handleCardAction({
       operator: { open_id: "ou_regular_member" },
@@ -219,14 +208,11 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
       },
     });
     const pointsJson = JSON.stringify(pointsZoom.card!.data);
+    expect(pointsJson).toContain("1. Default workflow idle eviction timeout to 30 minutes");
     expect(pointsJson).not.toContain("Balances memory reclamation");
     expect(pointsJson).not.toContain("Workflow sessions SHALL evict");
-    const checkerAfterPoints = pointsZoom.card!.data.body.elements.find(
-      (el) => el.tag === "checker",
-    ) as CardKitV2Checker | undefined;
-    expect(checkerAfterPoints?.checked).toBe(true);
 
-    // 3. Regular Member clicking `[ Approve ]` is deterministically rejected!
+    // 2. Unauthorized user clicking `[ Approve ]` is deterministically rejected!
     const memberApprove = await controller.handleCardAction({
       operator: { open_id: "ou_regular_member", name: "Bob" },
       action: {
@@ -238,9 +224,9 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(controller.isLocked()).toBe(false);
     expect(approvedEvents).toHaveLength(0);
 
-    // 4. Verified Maintainer clicks `[ Approve ]` -> locks card in-place to `Approved by Alice`,
-    //    returns raw card directly without redundant cardkit.v1.card.update, keeps collapsed Reviewed Items,
-    //    omits duplicate disabled button, and emits structured wake event
+    // 3. Authorized Maintainer clicks `[ Approve ]` in 1 click (without ticking any checkboxes!) ->
+    //    locks card in-place to `Approved by Alice`, returns raw card directly without redundant card.update,
+    //    keeps collapsed Reviewed Items, and emits structured wake event
     const maintApprove = await controller.handleCardAction({
       operator: { open_id: "ou_maint_alice", name: "Alice" },
       action: {
@@ -249,7 +235,6 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     });
     expect(maintApprove.toast?.type).toBe("success");
     expect(controller.isLocked()).toBe(true);
-    // Thread-mode callback returns `{ card: { type: "raw", data } }` directly — zero redundant card.update HTTP call!
     expect(mock.updatedCards.get(posted.cardId) ?? []).toHaveLength(0);
     expect(maintApprove.card?.data.header).toBeUndefined();
     expect(JSON.stringify(maintApprove.card?.data.body.elements[0])).toContain(
@@ -258,6 +243,7 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     const approvedJson = JSON.stringify(maintApprove.card?.data);
     expect(approvedJson).toContain("<font color='green'>✓</font> **Approved by Alice**");
     expect(approvedJson).toContain("Reviewed Items (3)");
+    expect(approvedJson).toContain("1. Default workflow idle eviction timeout to 30 minutes");
     expect(approvedJson).toContain('"expanded":false');
     expect(approvedJson).not.toContain("btn_locked_status");
     expect(approvedJson).not.toContain("btn_approve");
@@ -276,72 +262,113 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     ]);
   });
 
-  it("bundles inline feedback form + unresolved Cloud Doc comments on [ Submit Changes ] and locks card to Changes Requested", async () => {
+  it("supports 1-row 2-step inline button override for red blockingFindings (zero input form) and self-heals legacy pre-upgrade callbacks", async () => {
     const mock = createMockThreadApprovalClient();
-    const revisionEvents: RevisionRequestedWakeEvent[] = [];
-    const mockComments: BatchDocumentComment[] = [
-      {
-        commentId: "cmt_1",
-        isWhole: false,
-        isSolved: false,
-        quote: "30 minutes of true idle time",
-        replies: [{ text: "Make default 45 minutes for long builds." }],
-        combinedFeedback: "Make default 45 minutes for long builds.",
-      },
-    ];
+    const approvedEvents: ApprovalVerifiedWakeEvent[] = [];
+
+    const redSubmission: ReviewSubmission = validateReviewSubmission({
+      ...SAMPLE_PLAN_SUBMISSION,
+      blockingFindings: ["External staging OAuth endpoint unreachable from sandbox"],
+    });
 
     const controller = new ApprovalCardsController({
       client: mock.client,
-      approvalSessionId: "sess_acc_r1",
+      approvalSessionId: "sess_acc_red_r1",
       projectId: "demo-app",
       taskSlug: "in-thread-approvals",
       phase: "acceptance",
       revisionRound: 1,
-      reviewSubmission: SAMPLE_PLAN_SUBMISSION,
+      reviewSubmission: redSubmission,
       reviewDocUrl: "https://feishu.cn/docx/doxcn_acc_r1",
       reviewDocToken: "doxcn_acc_r1",
       getMaintainers: () => [{ openId: "ou_maint_alice", name: "Alice" }],
-      fetchCloudDocComments: vi.fn(async () => mockComments),
-      onRevisionRequested: (ev) => {
-        revisionEvents.push(ev);
+      isAuthorizedApprover: (openId) => openId === "ou_maint_alice" || openId === "ou_member_dev",
+      onApproved: (ev) => {
+        approvedEvents.push(ev);
       },
     });
 
     const posted = await controller.postToThread("om_thread_root_1");
-    expect(posted.phase).toBe("acceptance");
+    const initialRed = mock.createdCards.get(posted.cardId)!;
+    assertValidCardV2Schema(initialRed);
+    expect(initialRed.body.elements.some((el) => el.tag === "form")).toBe(false);
+    const initialRedJson = JSON.stringify(initialRed);
+    expect(initialRedJson).toContain("Override & Approve...");
+    expect(initialRedJson).not.toContain("in_override_reason");
+    expect(initialRedJson).not.toContain("Submit Changes");
 
-    const submitRes = await controller.handleCardAction({
+    // Legacy pre-upgrade `SUBMIT_CHANGES` or `TOGGLE_CHECKER` callback self-heals in-place without locking
+    const legacySubmit = await controller.handleCardAction({
       operator: { open_id: "ou_member_dev", name: "Dev Charlie" },
       action: {
         value: { action: APPROVAL_CARD_ACTIONS.SUBMIT_CHANGES },
-        form_value: { feedback: "Fix empty-state button alignment too." },
+        form_value: { feedback: "Old pre-upgrade card click" },
       },
     });
+    expect(legacySubmit.toast?.type).toBe("info");
+    expect(legacySubmit.toast?.content).toContain("send a message in the thread");
+    expect(controller.isLocked()).toBe(false);
+    expect(legacySubmit.card?.data).toBeDefined();
 
-    expect(submitRes.toast?.type).toBe("info");
-    expect(submitRes.toast?.content).toContain("1 Cloud Doc comment");
-    expect(controller.isLocked()).toBe(true);
-    expect(mock.updatedCards.get(posted.cardId) ?? []).toHaveLength(0);
-    expect(submitRes.card?.data.header).toBeUndefined();
-    expect(JSON.stringify(submitRes.card?.data.body.elements[0])).toContain(
-      "<text_tag color='orange'>Changes Requested</text_tag>",
-    );
-    const submitJson = JSON.stringify(submitRes.card?.data);
-    expect(submitJson).toContain("<font color='orange'>↺</font> **Changes Requested by Dev Charlie**");
-    expect(submitJson).toContain("Reviewed Items (3)");
-    expect(submitJson).not.toContain("btn_locked_status");
-    expect(submitJson).not.toContain("appr_rev_form");
-    expect(revisionEvents).toHaveLength(1);
-    expect(revisionEvents[0]).toMatchObject({
-      kind: "revision_requested",
-      phase: "acceptance",
-      workflow: "in-thread-approvals",
-      requestedBy: "ou_member_dev",
-      requestedByName: "Dev Charlie",
-      cardFeedback: "Fix empty-state button alignment too.",
-      cloudDocComments: mockComments,
-      reviewDocToken: "doxcn_acc_r1",
+    // Direct APPROVE and premature CONFIRM_OVERRIDE are rejected on `red`
+    const directApprove = await controller.handleCardAction({
+      operator: { open_id: "ou_member_dev", name: "Dev Charlie" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
     });
+    expect(directApprove.toast?.type).toBe("error");
+
+    const prematureConfirm = await controller.handleCardAction({
+      operator: { open_id: "ou_member_dev", name: "Dev Charlie" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE } },
+    });
+    expect(prematureConfirm.toast?.type).toBe("error");
+
+    // Step 1: `[ Override & Approve... ]` -> 1-row inline `Override blocking findings and approve?` + `[ Confirm Approve ]` + `[ Cancel ]`
+    const step1 = await controller.handleCardAction({
+      operator: { open_id: "ou_member_dev", name: "Dev Charlie" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE } },
+    });
+    expect(step1.toast?.type).toBe("warning");
+    expect(step1.card?.data).toBeDefined();
+    assertValidCardV2Schema(step1.card!.data);
+    expect(step1.card!.data.body.elements.some((el) => el.tag === "form")).toBe(false);
+    const step1Json = JSON.stringify(step1.card!.data);
+    expect(step1Json).toContain("Override blocking findings and approve?");
+    expect(step1Json).toContain('"content":"Confirm Approve"');
+    expect(step1Json).toContain('"content":"Cancel"');
+    expect(step1Json).not.toContain("in_override_reason");
+
+    // Cancel resets back to `[ Override & Approve... ]`
+    const cancelled = await controller.handleCardAction({
+      operator: { open_id: "ou_member_dev", name: "Dev Charlie" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE } },
+    });
+    expect(cancelled.toast?.type).toBe("info");
+    expect(JSON.stringify(cancelled.card?.data)).toContain("Override & Approve...");
+    expect(controller.isLocked()).toBe(false);
+
+    // Step 1 -> Step 2 `[ Confirm Approve ]` approves with zero text input required!
+    await controller.handleCardAction({
+      operator: { open_id: "ou_member_dev", name: "Dev Charlie" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.BEGIN_OVERRIDE } },
+    });
+    const confirmed = await controller.handleCardAction({
+      operator: { open_id: "ou_member_dev", name: "Dev Charlie" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE } },
+    });
+    expect(confirmed.toast?.type).toBe("success");
+    expect(controller.isLocked()).toBe(true);
+    expect(JSON.stringify(confirmed.card?.data)).toContain("Approved by Dev Charlie");
+    expect(approvedEvents).toEqual([
+      expect.objectContaining({
+        kind: "approval_verified",
+        phase: "acceptance",
+        approvedBy: "ou_member_dev",
+        approvedByName: "Dev Charlie",
+        isRedOverride: true,
+        checkedItems: ["timeout_policy"],
+      }),
+    ]);
   });
 
   it("auto-supersedes stale pending Approval Cards in-place to 'Superseded by Round <N>' with neutral pill and clean 1-line pointer", async () => {
@@ -461,14 +488,7 @@ describe("In-Thread Linear-Grade TextFold Approval Cards", () => {
     expect(outsiderApprove.toast?.type).toBe("error");
     expect(outsiderApprove.toast?.content).toContain("Only project group members");
 
-    // 2. Authorized bound-group Member ticks yellow checker and approves while thread is busy -> queued toast!
-    await controller.handleCardAction({
-      operator: { open_id: "ou_member_bob", name: "Bob Dev" },
-      action: {
-        checked: true,
-        value: { action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER, decisionId: "timeout_policy" },
-      },
-    });
+    // 2. Authorized bound-group Member approves in 1 click while thread is busy -> queued toast!
     const memberApprove = await controller.handleCardAction({
       operator: { open_id: "ou_member_bob", name: "Bob Dev" },
       action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
