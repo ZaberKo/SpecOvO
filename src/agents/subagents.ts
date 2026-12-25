@@ -1084,6 +1084,17 @@ export async function startGenericSubagent(
   const systemInstructions = buildGenericSubagentSystemPrompt({
     projectId: options.projectId,
     ...(options.chatId ? { chatId: options.chatId } : {}),
+    ...(resolvedHome
+      ? {
+          projectScratchDirPath: path.join(
+            resolvedHome,
+            'projects',
+            options.projectId,
+            'artifacts',
+            'tmp',
+          ),
+        }
+      : {}),
     mode,
     readOnly: effectiveReadOnly,
     changeSlug: options.changeSlug,

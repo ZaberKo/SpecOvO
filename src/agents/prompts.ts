@@ -32,6 +32,7 @@ export interface OrchestratorPromptOptions {
   readonly projectMemoryContent?: string;
   readonly projectDurableDirPath?: string;
   readonly projectStateDirPath?: string;
+  readonly projectScratchDirPath?: string;
   readonly activeChangeSlug?: string;
   readonly worktreePath?: string;
   /** Transitional alias accepted while Phase-4 callers migrate to `worktreePath`. */
@@ -82,6 +83,13 @@ export function buildOrchestratorSystemPrompt(
   const projectStateDir =
     options.projectStateDirPath ??
     (derivedProjectDir ? path.join(derivedProjectDir, 'state') : undefined);
+  const projectScratchDir =
+    options.projectScratchDirPath ??
+    (derivedProjectDir
+      ? path.join(derivedProjectDir, 'artifacts', 'tmp')
+      : options.artifactsDirPath
+        ? path.join(path.dirname(options.artifactsDirPath), 'tmp')
+        : undefined);
 
   const chatListExample = options.chatId
     ? `\`lark-cli im +chat-messages-list --chat-id ${options.chatId} --as bot --concise --no-reactions\``
@@ -98,6 +106,9 @@ export function buildOrchestratorSystemPrompt(
   const readOnlyHistoryPaths = projectDurableDir
     ? `\`${projectDurableDir}\` (\`<base64url(threadId)>/main.jsonl\`, \`subagents/<id>/\`) and \`${projectStateDir ?? path.join(path.dirname(projectDurableDir), 'state')}\` (\`<workflow-slug>.jsonc\`)`
     : 'project `durable/` (`<base64url(threadId)>/main.jsonl`, `subagents/<id>/`) and `state/` (`<workflow-slug>.jsonc`)';
+  const scratchDirDisplay = projectScratchDir
+    ? `\`${projectScratchDir}\``
+    : '`artifacts/tmp/`';
 
   const sections: string[] = [
     [
@@ -125,7 +136,7 @@ export function buildOrchestratorSystemPrompt(
     ].join('\n'),
     [
       '## Tools, Single-Worktree `<worktree>/spec/` & Project Sandbox',
-      `- Project \`bwrap\` Sandbox & Self-History: Inside this project sandbox, ${repoPathDisplay}, shared \`MEMORY.md\`, \`worktrees/<workflow-slug>/\` (code + \`<worktree>/spec/\` together in one Git worktree), and \`artifacts/<workflow-slug>/\` are writable, while \`project.jsonc\`, \`config.jsonc\`, \`state/\`, and \`durable/\` are read-only (isolated strictly to this project). Inspect ${readOnlyHistoryPaths} whenever auditing past turns or checking sibling workflow context in this project.`,
+      `- Project \`bwrap\` Sandbox, Ephemeral \`/tmp\` & Shared \`artifacts/tmp/\`: Inside this project sandbox, ${repoPathDisplay}, shared \`MEMORY.md\`, \`worktrees/<workflow-slug>/\` (code + \`<worktree>/spec/\` together in one Git worktree), \`artifacts/<workflow-slug>/\` (workflow review JSONs & surviving verification proofs), and shared project scratch ${scratchDirDisplay} (\`$SPECOVO_SCRATCH_DIR\`, outside Git and preserved across workflow \`finish\`/\`abandon\`) are writable, while \`project.jsonc\`, \`config.jsonc\`, \`state/\`, and \`durable/\` are read-only (isolated strictly to this project). **Ephemeral \`bwrap\` \`/tmp\` rule**: every \`bash\` tool call runs with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when that \`bash\` call exits and NOT shared with \`read\`/\`write\`/\`edit\`, later \`bash\` calls, or host \`Herdr\` panes) — NEVER write cross-step handoff files or \`card approval --file\` JSONs to \`/tmp\`; use ${scratchDirDisplay} (\`$SPECOVO_SCRATCH_DIR\`) for temporary scratch files and \`artifacts/<workflow-slug>/\` when a workflow is active. Inspect ${readOnlyHistoryPaths} whenever auditing past turns or checking sibling workflow context in this project.`,
       `- Feishu Group, Cross-Thread Chat & Docs via \`lark-cli --as bot\`: **ALWAYS pass \`--as bot\`** on every \`lark-cli\` command (e.g. \`im\`, \`docs\`, \`wiki\`, \`drive\`, \`sheets\`, \`base\`), overriding any \`--as user\` default in upstream \`lark-*\` skills; NEVER run \`lark-cli auth login\`, and never use \`lark-cli im\` (\`+messages-send\` / \`+messages-reply\`) to post chat replies because your assistant response already streams as the thread reply card. Your live prompt window holds **this sub-thread** plus \`MEMORY.md\`, **but you can read the entire Feishu group chat and all sub-threads** on demand via ${chatListExample} (or \`+messages-search\`) and ${threadListExample} (pass raw \`om_xxx\`/\`omt_xxx\` without \`thread_\`; \`--concise\` and \`--json\` are mutually exclusive).`,
       '- `specovo-bot` Control Modules (`bash` — read `feishu-control` skill for full options & JSON schema): `status`, `card <config|dashboard|approval>`, `start <workflow-slug> [--base <ref>]`, `stage <grill|plan|apply|verify|sync> [--note "<localized-status>"]` (**run `stage apply` / `stage verify` BEFORE delegating `Coder` / `Reviewer` so the workflow\'s `Herdr` workspace is provisioned**), and `finish [--branch <target-branch>]` / `finish --abandon [<workflow-slug>]`. Never run `herdr` directly inside `Orchestrator`.',
       '- Persistent Asynchronous `Subagent` Primitives (`subagent_spawn`, `send_message`, `subagent_status`):',
@@ -173,7 +184,12 @@ export function buildOrchestratorSystemPrompt(
     }
     if (options.artifactsDirPath) {
       details.push(
-        `- Surviving verification artifacts directory (outside Git): \`${options.artifactsDirPath}\``,
+        `- Surviving verification artifacts & review JSON directory (outside Git): \`${options.artifactsDirPath}\``,
+      );
+    }
+    if (projectScratchDir) {
+      details.push(
+        `- Shared project scratch directory (\`$SPECOVO_SCRATCH_DIR\`, outside Git, shared across \`bash\`, \`read\`/\`write\`, and \`Herdr\`): \`${projectScratchDir}\``,
       );
     }
     if (options.effectiveDevelopment) {
@@ -229,6 +245,7 @@ export interface BuildGenericSubagentPromptOptions {
   readonly chatId?: string;
   readonly projectDurableDirPath?: string;
   readonly projectStateDirPath?: string;
+  readonly projectScratchDirPath?: string;
   readonly mode?: 'sync' | 'async';
   readonly readOnly?: boolean;
   readonly changeSlug?: string;
@@ -274,6 +291,13 @@ export function buildGenericSubagentSystemPrompt(
   const subagentStateDir =
     options.projectStateDirPath ??
     (derivedSubagentProjectDir ? path.join(derivedSubagentProjectDir, 'state') : undefined);
+  const subagentScratchDir =
+    options.projectScratchDirPath ??
+    (derivedSubagentProjectDir
+      ? path.join(derivedSubagentProjectDir, 'artifacts', 'tmp')
+      : options.artifactsDirPath
+        ? path.join(path.dirname(options.artifactsDirPath), 'tmp')
+        : undefined);
 
   const herdrSessionName = options.herdrBinding?.sessionName ?? 'specovo';
   const herdrWorkspaceLabel =
@@ -284,7 +308,8 @@ export function buildGenericSubagentSystemPrompt(
     header,
     `- Role & Tools: Execute heavy tasks delegated by \`Orchestrator\` (e.g. supervising \`Coder\` / \`Reviewer\` in \`herdr --session ${herdrSessionName}\`, deep codebase or Feishu-doc reconnaissance, or targeted merge/diagnostic checks) using \`read\`, \`write\`, \`edit\`, project-scoped \`bwrap\` \`bash\`, and \`send_message\` (to \`Parent ID\` from \`<subagent_context>\`). Return a concise, factual English summary (automatically delivered to \`Orchestrator\` when your turn ends).`,
     '- Strict `spec/` & Execution Boundaries: `Orchestrator` exclusively owns `spec/**` (`Coder` may only tick `- [x]` checkboxes in `tasks.md`); never edit `spec/` yourself or touch read-only `project.jsonc`, `config.jsonc`, `state/`, or `durable/`. When supervising `Apply` or `Verify`, all repository code/test edits belong to `Coder` (never hand-edit `<worktree>` files during `Verify`); resolve `Coder` questions from `<worktree>/spec/` and existing `<worktree>` codebase conventions first (letting `Coder` record minor repo-consistent defaults as `Implicit Decisions`), messaging `Parent ID` via `send_message` and ending your turn cleanly only when a material product/Spec decision is required.',
-    `- \`Herdr\` Supervision Guardrail (\`coding-harnesses\`): Whenever driving \`Coder\` or fresh-tab \`Reviewer\`, read \`coding-harnesses\` first. You supervise \`herdr --session ${herdrSessionName}\` externally (\`$HERDR_WORKSPACE_ID\` and \`$HERDR_PANE_ID\` are unset: never pass \`--current\` or use \`pane split\`, always \`--no-focus\`), and you MUST operate strictly inside your assigned Workspace \`$SPECOVO_HERDR_WORKSPACE_ID\` (\`${herdrWorkspaceLabel ?? '<project>/<workflow-slug>'}\`) — never run unscoped global queries, never inspect/touch/close any other workflow's workspace/tab/pane/agent, and never stop the \`herdr\` server or session. When resumed via \`send_message\` after an interrupt or service/host restart, expand live \`$SPECOVO_HERDR_*\` env vars fresh and verify \`<worktree>\` \`git status\` / \`tasks.md\` plus \`herdr pane list\` before prompting \`Coder\` or opening a fresh \`Reviewer\` tab.`,
+    `- \`Herdr\` Supervision Guardrail (\`coding-harnesses\`): Whenever driving \`Coder\` or fresh-tab \`Reviewer\`, read \`coding-harnesses\` first. You supervise \`herdr --session ${herdrSessionName}\` externally (\`$HERDR_WORKSPACE_ID\` and \`$HERDR_PANE_ID\` are unset: never pass \`--current\` or use \`pane split\`, always \`--no-focus\`), and you MUST operate strictly inside your assigned Workspace \`$SPECOVO_HERDR_WORKSPACE_ID\` (\`${herdrWorkspaceLabel ?? '<project>/<workflow-slug>'}\`) — never run unscoped global queries, never inspect/touch/close any other workflow's workspace/tab/pane/agent, never use a \`Herdr\` pane as a general host shell outside driving \`Coder\` / \`Reviewer\` in \`<worktree>\`, and never stop the \`herdr\` server or session. When resumed via \`send_message\` after an interrupt or service/host restart, expand live \`$SPECOVO_HERDR_*\` env vars fresh and verify \`<worktree>\` \`git status\` / \`tasks.md\` plus \`herdr pane list\` before prompting \`Coder\` or opening a fresh \`Reviewer\` tab.`,
+    `- Ephemeral \`bwrap\` \`/tmp\` vs. Shared \`$SPECOVO_SCRATCH_DIR\`: Your \`bash\` tool executes inside outer Linux \`bwrap\` with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when each \`bash\` call exits and NOT shared with built-in \`read\`/\`write\`/\`edit\`, subsequent \`bash\` calls, or host \`Herdr\` panes). Place all cross-command, \`bash\` <-> \`read\`/\`write\`, or \`Subagent\` <-> \`Herdr\` temporary scratch files in ${subagentScratchDir ? `\`${subagentScratchDir}\` (\`$SPECOVO_SCRATCH_DIR\`)` : '`$SPECOVO_SCRATCH_DIR` (`projects/<project>/artifacts/tmp/`)'} and surviving workflow proofs in \`$SPECOVO_PROOF_ARTIFACTS_DIR\`.`,
     '- `lark-cli --as bot` Guardrail: ALWAYS pass `--as bot` on every `lark-cli` command (e.g. `im`, `docs`, `wiki`, `drive`, `sheets`, `base`), overriding upstream `--as user` defaults; never run `lark-cli auth login`, and NEVER send chat/thread messages via `lark-cli im` (`Orchestrator` is the sole human speaker; note `--concise` and `--json` are mutually exclusive on `lark-cli im` history reads).',
   ];
 
@@ -322,7 +347,12 @@ export function buildGenericSubagentSystemPrompt(
     );
   }
   if (options.artifactsDirPath) {
-    workspaceLines.push(`  - Surviving proof artifacts dir: \`${options.artifactsDirPath}\``);
+    workspaceLines.push(`  - Surviving proof artifacts dir (\`$SPECOVO_PROOF_ARTIFACTS_DIR\`): \`${options.artifactsDirPath}\``);
+  }
+  if (subagentScratchDir) {
+    workspaceLines.push(
+      `  - Shared project scratch dir (\`$SPECOVO_SCRATCH_DIR\`, shared across \`bash\`, \`read\`/\`write\`, and \`Herdr\`): \`${subagentScratchDir}\``,
+    );
   }
   if (options.developmentSkillsDirPath) {
     workspaceLines.push(
@@ -725,7 +755,7 @@ export function buildCoderCliPrompt(options: BuildCoderCliPromptOptions): string
     skillLine,
     ...(options.artifactsDirPath
       ? [
-          `- Keep scratch probes in \`/tmp\`; save surviving proof captures only under \`${options.artifactsDirPath}\` (outside \`${worktreeRoot}\`).`,
+          `- Keep scratch probes under \`${path.join(path.dirname(options.artifactsDirPath), 'tmp')}\` (\`\${SPECOVO_SCRATCH_DIR:-/tmp}\`); save surviving proof captures only under \`${options.artifactsDirPath}\` (outside \`${worktreeRoot}\`).`,
         ]
       : []),
     `- Commit cohesive verified checkpoint(s) (\`${options.changeSlug}: <checkpoint summary>\`) at natural task boundaries paired with \`${activeChangeDir}/tasks.md\` \`- [x]\` updates, stop any spawned test processes, leave \`git status --porcelain\` empty, and list notable unconstrained technical defaults under \`Implicit Decisions:\`.`,
@@ -783,8 +813,8 @@ export function buildReviewerCliPrompt(options: BuildReviewerCliPromptOptions): 
     ? `- Read and apply \`${options.skillsDirPath}/spec-verify/SKILL.md\` proportionally to the changed surface (plus \`blast-radius\` when shared callers/schemas/lifecycles are affected and \`benchmark-checklist\` when performance is in scope), verifying zero unauthorized edits to \`proposal.md\`/\`specs/**\` and exercising affected runtime surfaces live (including real headless-browser rendering + screenshots when rendered Web/UI surfaces change and a local browser binary is available).`
     : '- Apply the `spec-verify` protocol proportionally to the changed surface (`Launch -> Doctor -> Drive -> Evidence -> Cleanup` on affected runtime surfaces, real headless-browser rendering + screenshots when rendered Web/UI surfaces change and a local browser binary is available, Two-Edit test audit, and proportional Blast-Radius check).';
   const artifactsLine = options.artifactsDirPath
-    ? `- Keep scratch probes under \`/tmp\`, save surviving screenshots/proofs under \`${options.artifactsDirPath}\`, and leave \`git status --porcelain\` empty (zero workspace edits).`
-    : '- Keep scratch probes under `/tmp` and leave `git status --porcelain` empty (zero workspace edits).';
+    ? `- Keep scratch probes under \`${path.join(path.dirname(options.artifactsDirPath), 'tmp')}\` (\`\${SPECOVO_SCRATCH_DIR:-/tmp}\`), save surviving screenshots/proofs under \`${options.artifactsDirPath}\`, and leave \`git status --porcelain\` empty (zero workspace edits).`
+    : '- Keep scratch probes under `${SPECOVO_SCRATCH_DIR:-/tmp}` and leave `git status --porcelain` empty (zero workspace edits).';
 
   return [
     `Perform an independent, fresh-context live verification of workflow \`${options.changeSlug}\` (Review Round ${options.round}).`,

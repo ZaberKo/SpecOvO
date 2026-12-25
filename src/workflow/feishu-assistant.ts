@@ -564,7 +564,7 @@ export class FeishuBotSessionManager {
     const bashTool = defineTool({
       name: 'bash',
       description:
-        'Execute `specovo-bot` commands (status, card, init, start) inside the bwrap-isolated turn-scoped control environment.',
+        'Execute `specovo-bot` or `lark-cli --as bot` commands inside the bwrap-isolated turn-scoped control environment (`/tmp` is an ephemeral per-command `tmpfs` wiped after each `bash` call).',
       parameters: Type.Object({
         command: Type.String({ minLength: 1 }),
         timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 60000 })),

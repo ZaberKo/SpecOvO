@@ -22,8 +22,8 @@ Implement or revise an approved `spec/changes/<workflow-slug>/` package inside t
 - **Blocking Spec Forks vs. `Implicit Decisions`**:
   - **Pause only on high-impact contract forks**: If implementation hits a material product ambiguity, a direct `spec/` contradiction, an irreversible schema/public-API fork, or needs an unapproved third-party dependency outside `spec/CONSTITUTION.md` + `proposal.md` `## Global Updates`, pause without editing `proposal.md` / `specs/**` and output concise blocking question(s) in your terminal (grouping tightly coupled blockers if more than one).
   - **Resolve minor omissions & internals via repo conventions**: Choose internal architecture, data structures, algorithms, diagnostics, and minor unspecified observable defaults (e.g. status codes, error wording, UI micro-states, or CLI formatting where existing repository conventions establish a clear, reversible pattern) within `spec/CONSTITUTION.md` bounds, recording notable defaults under `Implicit Decisions:` in your summary for human review.
-- **`/tmp` vs. `$SPECOVO_PROOF_ARTIFACTS_DIR`**:
-  - Keep scratch probes, temporary databases, and disposable server runtime files under `/tmp`.
+- **`$SPECOVO_SCRATCH_DIR` (`artifacts/tmp/`) vs. `$SPECOVO_PROOF_ARTIFACTS_DIR`**:
+  - Keep scratch probes, temporary databases, and disposable server runtime files under `${SPECOVO_SCRATCH_DIR:-/tmp}` (project-scoped `artifacts/tmp/`, falling back to `/tmp` only when `$SPECOVO_SCRATCH_DIR` is unset).
   - Write any surviving proof screenshots or captures under `$SPECOVO_PROOF_ARTIFACTS_DIR` (outside the Git worktree) so `git status` stays clean.
 
 ## Process
@@ -49,5 +49,5 @@ Work through pending `- [ ]` items in `spec/changes/<workflow-slug>/tasks.md` (o
    - Tick `- [x]` in `spec/changes/<workflow-slug>/tasks.md` **only** after implementation and checks pass.
    - Strip debug output and transient comments, then commit at natural verified boundaries (`<workflow-slug>: <concise English summary>` — one atomic commit for a tight single-task fix or rework, or incremental checkpoint commits across multi-task builds) with matching `tasks.md` `- [x]` updates staged in the same commit.
 4. **Clean Handoff**:
-   - Terminate any background servers/processes spawned during smoke checks, remove `/tmp` scratch locks/files, confirm all `tasks.md` items are `- [x]`, confirm checks pass, and verify `git status --porcelain` is empty.
+   - Terminate any background servers/processes spawned during smoke checks, remove scratch locks/files created under `${SPECOVO_SCRATCH_DIR:-/tmp}`, confirm all `tasks.md` items are `- [x]`, confirm checks pass, and verify `git status --porcelain` is empty.
    - Return a concise English summary of changes, executed verification commands, and any `Implicit Decisions:`.

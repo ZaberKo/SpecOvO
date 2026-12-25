@@ -35,7 +35,7 @@ Execute final Spec synchronization, Git delivery, and workflow closeout once Out
 1. **Local Branch Merge (with optional `git push` per `MEMORY.md` / user request)**:
    - Acquire `flock <repoPath>/.git/specovo-merge.lock` when updating local refs in `<repoPath>`:
      - If `<repoPath>` is checked out on `<target-branch>` with a clean working tree, merge matching `MEMORY.md`, user instructions, and the repository's history convention (e.g. `--no-ff`, fast-forward on linear-history repos, or `--squash`; if `<repoPath>` has dirty uncommitted edits on `<target-branch>`, pause and ask before touching them).
-     - If `<repoPath>` is checked out on a different branch, use a disposable worktree under `/tmp/specovo-merge-<workflow-slug>` on `<target-branch>` to merge, then clean it up via `git -C <repoPath> worktree remove --force /tmp/specovo-merge-<workflow-slug>`.
+     - If `<repoPath>` is checked out on a different branch, use a disposable worktree under `"$SPECOVO_SCRATCH_DIR/merge-<workflow-slug>"` (`artifacts/tmp/merge-<workflow-slug>`, persisting across `bwrap` `bash` calls unlike ephemeral `/tmp`) on `<target-branch>` to merge, then clean it up via `git -C <repoPath> worktree remove --force "$SPECOVO_SCRATCH_DIR/merge-<workflow-slug>"`.
    - Once `<target-branch>` is merged in `<repoPath>` (and pushed if requested), run:
      ```bash
      specovo-bot finish [--branch <target-branch>]

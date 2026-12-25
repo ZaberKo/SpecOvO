@@ -2952,6 +2952,14 @@ export class ThreadOrchestratorManager {
           ? ((await getSymbolicHeadBranch(projectConfig.repoPath)) ?? undefined)
           : undefined;
 
+      const projectScratchDirPath = path.join(
+        path.resolve(this.options.specovoHome),
+        'projects',
+        projectConfig.name,
+        'artifacts',
+        'tmp',
+      );
+
       session.currentSystemPrompt = buildOrchestratorSystemPrompt({
         projectId: projectConfig.name,
         threadId,
@@ -2960,6 +2968,7 @@ export class ThreadOrchestratorManager {
         repoPath: projectConfig.repoPath,
         projectMemoryPath,
         projectMemoryContent,
+        projectScratchDirPath,
         activeChangeSlug,
         worktreePath: session.currentWorktreePath,
         artifactsDirPath: session.currentArtifactsDirPath,

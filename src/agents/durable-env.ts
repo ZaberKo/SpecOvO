@@ -608,7 +608,8 @@ export const UnifiedBashParametersSchema = Type.Object(
   {
     command: Type.String({
       minLength: 1,
-      description: 'Bash command string executed inside the outer Linux bwrap sandbox.',
+      description:
+        'Bash command string executed inside the outer Linux bwrap sandbox (`/tmp` is an ephemeral per-command tmpfs; use `$SPECOVO_SCRATCH_DIR` under `artifacts/tmp/` for shared scratch files).',
     }),
     timeoutMs: Type.Optional(
       Type.Integer({
@@ -646,7 +647,7 @@ export function createUnifiedBwrapBashTool(
   return defineTool({
     name: 'bash',
     description:
-      'Execute a bash command inside the per-project outer Linux bwrap sandbox.',
+      'Execute a bash command inside the per-project outer Linux bwrap sandbox. Note: `/tmp` inside `bwrap` is an ephemeral per-command `tmpfs` (wiped when each `bash` call exits and NOT shared with built-in `read`/`write`/`edit`, subsequent `bash` calls, or host `Herdr` panes); place any cross-command or cross-tool temporary scratch files in `$SPECOVO_SCRATCH_DIR` (`projects/<project>/artifacts/tmp/`).',
     parameters: UnifiedBashParametersSchema,
     async execute(rawArgs, api, context) {
       assert.ok(Value.Check(UnifiedBashParametersSchema, rawArgs), 'Invalid bash tool arguments');
