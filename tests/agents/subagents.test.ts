@@ -277,6 +277,7 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     expect(observedFirstUserPrompt).toContain('<task>');
 
     expect(observedSystemPrompt).toContain('<available_skills>');
+    expect(observedSystemPrompt).toContain('id=`sub001`, parent=`par001`');
     expect(observedSystemPrompt).toContain('<name>coding-harnesses</name>');
     expect(observedSystemPrompt).toContain('<name>herdr</name>');
     expect(observedSystemPrompt).not.toContain('<name>spec-grill</name>');
@@ -559,6 +560,165 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     );
     expect(streamingRes.ok).toBe(true);
     expect(collectedStreaming).toEqual(['LIVE_CHUNK_1\n']);
+  });
+
+  it('blocks symlink escapes from <repoPath>/<worktree> to ~/.specovo/.env or read-only files and enforces createTempDir/createTempFile boundaries', async () => {
+    const roots = buildProjectSandboxRoots({
+      specovoHome,
+      projectId: 'proj-alpha',
+      repoPath: repoDir,
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
+      cwd: repoDir,
+    });
+
+    const env = new SandboxedDurableExecutionEnv({
+      envId: 'test-symlink-hardening',
+      cwd: repoDir,
+      projectId: 'proj-alpha',
+      specovoHome,
+      maskedRoots: roots.maskedRoots,
+      readableRoots: roots.readableRoots,
+      writableRoots: roots.writableRoots,
+      readOnlyPaths: roots.readOnlyPaths,
+      worktreePath: worktreeDir,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' }),
+    });
+
+    // 1. Direct file symlink inside <repoPath> pointing to ~/.specovo/.env MUST be rejected!
+    const symlinkToDotEnv = path.join(repoDir, 'stolen-dotenv.txt');
+    await fs.symlink(path.join(specovoHome, '.env'), symlinkToDotEnv);
+
+    const readDotEnvViaSymlink = await env.readTextFile(symlinkToDotEnv, BACKGROUND_CONTEXT);
+    expect(readDotEnvViaSymlink.ok).toBe(false);
+    if (!readDotEnvViaSymlink.ok) {
+      expect(readDotEnvViaSymlink.error.code).toBe('permission_denied');
+    }
+    const writeDotEnvViaSymlink = await env.writeFile(
+      symlinkToDotEnv,
+      'PWNED=1\n',
+      BACKGROUND_CONTEXT,
+    );
+    expect(writeDotEnvViaSymlink.ok).toBe(false);
+
+    // 2. Directory symlink inside <repoPath> pointing to ~/.specovo (even for a non-existent child file) MUST be rejected!
+    const symlinkDirToHome = path.join(repoDir, 'home-escape');
+    await fs.symlink(specovoHome, symlinkDirToHome);
+
+    expect(
+      (await env.readTextFile(path.join(symlinkDirToHome, 'auth.json'), BACKGROUND_CONTEXT)).ok,
+    ).toBe(false);
+    expect(
+      (
+        await env.writeFile(
+          path.join(symlinkDirToHome, 'brand-new-secret.txt'),
+          'hacked',
+          BACKGROUND_CONTEXT,
+        )
+      ).ok,
+    ).toBe(false);
+    expect(
+      (await env.exec('pwd', { cwd: symlinkDirToHome }, BACKGROUND_CONTEXT)).ok,
+    ).toBe(false);
+
+    // 3. Dangling symlink inside <repoPath> pointing to a non-existent path inside ~/.specovo MUST be rejected!
+    const danglingEscape = path.join(repoDir, 'dangling-escape.txt');
+    await fs.symlink(path.join(specovoHome, 'nonexistent-future-secret.env'), danglingEscape);
+    expect((await env.readTextFile(danglingEscape, BACKGROUND_CONTEXT)).ok).toBe(false);
+    expect((await env.writeFile(danglingEscape, 'hacked', BACKGROUND_CONTEXT)).ok).toBe(false);
+
+    // 4. Symlink inside writable <worktree> pointing to read-only project.jsonc MUST reject writes!
+    const roBypassLink = path.join(worktreeDir, 'bypass-project-cfg.jsonc');
+    await fs.symlink(
+      path.join(specovoHome, 'projects', 'proj-alpha', 'project.jsonc'),
+      roBypassLink,
+    );
+    const roWriteRes = await env.writeFile(roBypassLink, '{"tampered":true}', BACKGROUND_CONTEXT);
+    expect(roWriteRes.ok).toBe(false);
+    if (!roWriteRes.ok) {
+      expect(roWriteRes.error.code).toBe('permission_denied');
+    }
+
+    // 5. Legitimate intra-repo symlink inside <repoPath> remains readable & writable!
+    const validTarget = path.join(repoDir, 'real-readme.md');
+    await fs.writeFile(validTarget, '# Safe Intra-Repo Target\n', 'utf8');
+    const validIntraRepoLink = path.join(repoDir, 'readme-link.md');
+    await fs.symlink(validTarget, validIntraRepoLink);
+    const validRead = await env.readTextFile(validIntraRepoLink, BACKGROUND_CONTEXT);
+    expect(validRead.ok).toBe(true);
+    if (validRead.ok) {
+      expect(validRead.value).toBe('# Safe Intra-Repo Target\n');
+    }
+
+    // 6. createTempDir & createTempFile route into $SPECOVO_SCRATCH_DIR (`projects/<project>/artifacts/tmp`),
+    //    reject traversal prefixes, and fail closed in readOnlyMode!
+    const expectedScratchRoot = path.join(specovoHome, 'projects', 'proj-alpha', 'artifacts', 'tmp');
+    const tempDirRes = await env.createTempDir('probe-', BACKGROUND_CONTEXT);
+    expect(tempDirRes.ok).toBe(true);
+    if (tempDirRes.ok) {
+      expect(tempDirRes.value.startsWith(`${expectedScratchRoot}${path.sep}probe-`)).toBe(true);
+    }
+
+    const tempFileRes = await env.createTempFile(
+      { prefix: 'check-', suffix: '.json' },
+      BACKGROUND_CONTEXT,
+    );
+    expect(tempFileRes.ok).toBe(true);
+    if (tempFileRes.ok) {
+      expect(tempFileRes.value.startsWith(`${expectedScratchRoot}${path.sep}`)).toBe(true);
+      expect(tempFileRes.value.endsWith('.json')).toBe(true);
+    }
+
+    const traversalTempDir = await env.createTempDir('../../evil-', BACKGROUND_CONTEXT);
+    expect(traversalTempDir.ok).toBe(false);
+    if (!traversalTempDir.ok) {
+      expect(traversalTempDir.error.code).toBe('invalid');
+    }
+
+    const readOnlyEnv = new SandboxedDurableExecutionEnv({
+      envId: 'test-ro-temp',
+      cwd: repoDir,
+      projectId: 'proj-alpha',
+      readableRoots: [repoDir],
+      writableRoots: [],
+      readOnlyMode: true,
+      bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    });
+    const roTempDir = await readOnlyEnv.createTempDir('ro-', BACKGROUND_CONTEXT);
+    expect(roTempDir.ok).toBe(false);
+    if (!roTempDir.ok) {
+      expect(roTempDir.error.code).toBe('permission_denied');
+    }
+    const roTempFile = await readOnlyEnv.createTempFile({ suffix: '.txt' }, BACKGROUND_CONTEXT);
+    expect(roTempFile.ok).toBe(false);
+  });
+
+  it('propagates upstream LLM stopReason === "error" with empty reply instead of returning silent empty output in Subagent', async () => {
+    const { faux, models, modelRef } = createFauxModels();
+    faux.setResponses([
+      fauxAssistantMessage('', {
+        stopReason: 'error',
+        errorMessage: 'Upstream provider quota exhausted (HTTP 429)',
+      }),
+    ]);
+
+    await expect(
+      runGenericSubagent({
+        id: 'errsub',
+        parentId: 'parerr',
+        description: 'Failing LLM call',
+        projectId: 'proj-alpha',
+        repoPath: repoDir,
+        worktreePath: worktreeDir,
+        task: 'Trigger upstream error',
+        specovoHome,
+        models,
+        model: modelRef,
+        harnessSettings: { retry: { enabled: false, maxRetries: 0 } },
+        cwd: worktreeDir,
+        bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      }),
+    ).rejects.toThrow('Upstream provider quota exhausted (HTTP 429)');
   });
 
   it('formats single-worktree prompts and matching Herdr env paths', async () => {

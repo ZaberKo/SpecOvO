@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Context } from '@earendil-works/chord/context';
 import {
   defineTool,
@@ -26,11 +30,10 @@ import {
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
+import { isPathEqualOrInside } from '../storage/paths.js';
 import {
-  assertWithinDirectoryBoundary,
   shellQuote,
   type SandboxCallerRole,
-  type SandboxCeilingStage,
   type SandboxedBashExecutor,
   type SandboxedBashResult,
 } from './types.js';
@@ -39,14 +42,12 @@ export interface SandboxedEnvPolicy {
   readonly envId: string;
   readonly cwd: string;
   readonly projectId: string;
-  /** @deprecated 4-stage ceilings are retired; kept optional for transitional callers. */
-  readonly stage?: SandboxCeilingStage;
   readonly callerRole?: SandboxCallerRole;
   readonly changeSlug?: string;
-  /** @deprecated Per-sender write toggling is retired; ignored. */
-  readonly projectWriteAuthorized?: boolean;
   /** Optional `SPECOVO_HOME` root treated as masked unless overridden by a more specific allowed root inside it. */
   readonly specovoHome?: string;
+  /** Optional preferred project scratch directory (`$SPECOVO_SCRATCH_DIR`) for `createTempDir`/`createTempFile`. */
+  readonly scratchDirPath?: string;
   /** Additional masked roots (e.g. sibling repos or `reposDir`) evaluated with longest-prefix mount semantics. */
   readonly maskedRoots?: readonly string[];
   readonly readableRoots: readonly string[];
@@ -173,13 +174,88 @@ export function buildProjectSandboxRoots(
   };
 }
 
-function isEqualOrInside(candidatePath: string, rootPath: string): boolean {
-  try {
-    assertWithinDirectoryBoundary(rootPath, candidatePath, true);
-    return true;
-  } catch {
-    return false;
+/**
+ * Resolves `targetPath` via `fs.realpathSync` across existing targets, existing ancestors,
+ * AND dangling symbolic links so symlink escapes (including non-existent trailing filenames
+ * inside symlinked directories or dangling symlinks pointing outside boundaries) are caught
+ * before delegating to host `NodeExecutionEnv`.
+ */
+function resolveRealPathWithMissingSuffix(
+  targetPath: string,
+  maxSymlinkHops = 40,
+): string {
+  let current = path.resolve(targetPath);
+  const trailingSegments: string[] = [];
+  let hops = 0;
+
+  while (true) {
+    try {
+      const realExisting = fs.realpathSync(current);
+      return trailingSegments.length > 0
+        ? path.resolve(realExisting, ...[...trailingSegments].reverse())
+        : realExisting;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ELOOP') {
+        throw new FileError(
+          'permission_denied',
+          `Symlink loop detected while resolving "${targetPath}"`,
+          targetPath,
+        );
+      }
+
+      try {
+        const stat = fs.lstatSync(current);
+        if (stat.isSymbolicLink()) {
+          hops += 1;
+          if (hops > maxSymlinkHops) {
+            throw new FileError(
+              'permission_denied',
+              `Exceeded symlink resolution depth while resolving "${targetPath}"`,
+              targetPath,
+            );
+          }
+          const rawLink = fs.readlinkSync(current);
+          const resolvedLink = path.resolve(path.dirname(current), rawLink);
+          current =
+            trailingSegments.length > 0
+              ? path.resolve(resolvedLink, ...[...trailingSegments].reverse())
+              : resolvedLink;
+          trailingSegments.length = 0;
+          continue;
+        }
+      } catch (innerErr) {
+        if (innerErr instanceof FileError) {
+          throw innerErr;
+        }
+        // Segment does not exist on disk; walk up to the nearest existing ancestor.
+      }
+
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return trailingSegments.length > 0
+          ? path.resolve(current, ...[...trailingSegments].reverse())
+          : current;
+      }
+      trailingSegments.push(path.basename(current));
+      current = parent;
+    }
   }
+}
+
+function canonicalizeRoots(roots: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of roots) {
+    if (!raw || raw.trim().length === 0) {
+      continue;
+    }
+    try {
+      out.push(resolveRealPathWithMissingSuffix(raw));
+    } catch {
+      out.push(path.resolve(raw));
+    }
+  }
+  return out;
 }
 
 function longestMatchingRootLength(
@@ -189,7 +265,7 @@ function longestMatchingRootLength(
   let best = -1;
   for (const rawRoot of roots) {
     const resolvedRoot = path.resolve(rawRoot);
-    if (isEqualOrInside(resolvedCandidate, resolvedRoot) && resolvedRoot.length > best) {
+    if (isPathEqualOrInside(resolvedCandidate, resolvedRoot) && resolvedRoot.length > best) {
       best = resolvedRoot.length;
     }
   }
@@ -229,15 +305,22 @@ function isAllowedUnderMountSemantics(
   return maskedLen < 0 || allowedLen > maskedLen;
 }
 
+function isSafeTempAffix(affix: string | undefined): boolean {
+  if (affix === undefined) {
+    return true;
+  }
+  return (
+    !affix.includes('\0') &&
+    !affix.includes('/') &&
+    !affix.includes('\\') &&
+    !affix.includes('..')
+  );
+}
+
 /**
  * Execution environment for `@earendil-works/pi-durable` conversations aligned with
- * SpecOvO's lightweight per-project `bwrap` boundary:
- * - Writable: `project.repoPath`, `projects/<project>/MEMORY.md`, `projects/<project>/worktrees/**`,
- *   `projects/<project>/artifacts/**`, and `/tmp/**`.
- * - Read-only (`EROFS` on write): `projects/<project>/{project.jsonc, config.jsonc, state/**, durable/**}`
- *   and `SPECOVO_HOME/skills/**`.
- * - Inaccessible: `SPECOVO_HOME/{.env, auth.json, feishu.jsonc, config.jsonc, durable/**}` and sibling projects.
- * - Routes 100% of shell executions through the outer `bwrap`-wrapped `bash` executor.
+ * SpecOvO's lightweight per-project `bwrap` boundary, with `fs.realpathSync` target/ancestor
+ * symlink boundary enforcement on every filesystem access and `createTempDir`/`createTempFile`.
  */
 export class SandboxedDurableExecutionEnv implements ExecutionEnv {
   public readonly id: string;
@@ -268,9 +351,21 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
   }
 
   private resolveTarget(inputPath: string): string {
-    return path.isAbsolute(inputPath)
-      ? path.resolve(inputPath)
-      : path.resolve(this.cwd, inputPath);
+    let normalized = inputPath;
+    if (normalized === '~') {
+      normalized = os.homedir();
+    } else if (normalized.startsWith('~/')) {
+      normalized = path.join(os.homedir(), normalized.slice(2));
+    } else if (normalized.startsWith('file://')) {
+      try {
+        normalized = fileURLToPath(normalized);
+      } catch {
+        // Keep malformed file:// strings as ordinary paths so FileError contracts hold.
+      }
+    }
+    return path.isAbsolute(normalized)
+      ? path.resolve(normalized)
+      : path.resolve(this.cwd, normalized);
   }
 
   private checkReadable(inputPath: string): Result<string, FileError> {
@@ -278,8 +373,30 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
       return err(new FileError('invalid', 'Path must not contain null bytes', inputPath));
     }
     const resolved = this.resolveTarget(inputPath);
+    let realTarget: string;
+    try {
+      realTarget = resolveRealPathWithMissingSuffix(resolved);
+    } catch (cause) {
+      if (cause instanceof FileError) {
+        return err(cause);
+      }
+      return err(
+        new FileError(
+          'permission_denied',
+          `Failed to verify canonical read path for "${resolved}"`,
+          inputPath,
+        ),
+      );
+    }
+
     const maskedRoots = collectMaskedRoots(this.policy);
-    if (!isAllowedUnderMountSemantics(resolved, this.policy.readableRoots, maskedRoots)) {
+    const canonicalReadable = canonicalizeRoots(this.policy.readableRoots);
+    const canonicalMasked = canonicalizeRoots(maskedRoots);
+
+    if (
+      !isAllowedUnderMountSemantics(resolved, this.policy.readableRoots, maskedRoots) ||
+      !isAllowedUnderMountSemantics(realTarget, canonicalReadable, canonicalMasked)
+    ) {
       return err(
         new FileError(
           'permission_denied',
@@ -305,20 +422,46 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
       );
     }
     const resolved = this.resolveTarget(inputPath);
-    if (
-      this.policy.readOnlyPaths &&
-      longestMatchingRootLength(resolved, this.policy.readOnlyPaths) >= 0
-    ) {
+    let realTarget: string;
+    try {
+      realTarget = resolveRealPathWithMissingSuffix(resolved);
+    } catch (cause) {
+      if (cause instanceof FileError) {
+        return err(cause);
+      }
       return err(
         new FileError(
           'permission_denied',
-          `Write access to read-only mount "${resolved}" is denied (EROFS)`,
+          `Failed to verify canonical write path for "${resolved}"`,
           inputPath,
         ),
       );
     }
+
+    if (this.policy.readOnlyPaths && this.policy.readOnlyPaths.length > 0) {
+      const canonicalReadOnly = canonicalizeRoots(this.policy.readOnlyPaths);
+      if (
+        longestMatchingRootLength(resolved, this.policy.readOnlyPaths) >= 0 ||
+        longestMatchingRootLength(realTarget, canonicalReadOnly) >= 0
+      ) {
+        return err(
+          new FileError(
+            'permission_denied',
+            `Write access to read-only mount "${resolved}" is denied (EROFS)`,
+            inputPath,
+          ),
+        );
+      }
+    }
+
     const maskedRoots = collectMaskedRoots(this.policy);
-    if (!isAllowedUnderMountSemantics(resolved, this.policy.writableRoots, maskedRoots)) {
+    const canonicalWritable = canonicalizeRoots(this.policy.writableRoots);
+    const canonicalMasked = canonicalizeRoots(maskedRoots);
+
+    if (
+      !isAllowedUnderMountSemantics(resolved, this.policy.writableRoots, maskedRoots) ||
+      !isAllowedUnderMountSemantics(realTarget, canonicalWritable, canonicalMasked)
+    ) {
       return err(
         new FileError(
           'permission_denied',
@@ -328,6 +471,60 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
       );
     }
     return ok(resolved);
+  }
+
+  private resolveCheckedTempRoot(): Result<string, FileError> {
+    if (this.policy.readOnlyMode) {
+      return err(
+        new FileError(
+          'permission_denied',
+          'Temporary file creation is disabled in read-only execution mode (EROFS)',
+        ),
+      );
+    }
+
+    const candidates: string[] = [];
+    if (this.policy.scratchDirPath && this.policy.scratchDirPath.trim().length > 0) {
+      candidates.push(path.resolve(this.policy.scratchDirPath));
+    }
+    if (
+      this.policy.specovoHome &&
+      this.policy.specovoHome.trim().length > 0 &&
+      this.policy.projectId.trim().length > 0
+    ) {
+      candidates.push(
+        path.join(
+          path.resolve(this.policy.specovoHome),
+          'projects',
+          this.policy.projectId,
+          'artifacts',
+          'tmp',
+        ),
+      );
+    }
+    const envScratch = process.env.SPECOVO_SCRATCH_DIR?.trim();
+    if (envScratch) {
+      candidates.push(path.resolve(envScratch));
+    }
+    const osTmp = os.tmpdir();
+    if (osTmp) {
+      candidates.push(path.resolve(osTmp));
+    }
+    candidates.push('/tmp');
+
+    for (const candidate of candidates) {
+      const checked = this.checkWritable(candidate);
+      if (checked.ok) {
+        return checked;
+      }
+    }
+
+    return err(
+      new FileError(
+        'permission_denied',
+        'No writable scratch or temporary directory is permitted by the project sandbox policy (EROFS)',
+      ),
+    );
   }
 
   public async exec(
@@ -340,17 +537,17 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         ? command
         : command.map((token) => shellQuote(token)).join(' ');
 
-    const effectiveCwd = options?.cwd ? this.resolveTarget(options.cwd) : this.cwd;
-    const maskedRoots = collectMaskedRoots(this.policy);
-    if (!isAllowedUnderMountSemantics(effectiveCwd, this.policy.readableRoots, maskedRoots)) {
+    const candidateCwd = options?.cwd ? this.resolveTarget(options.cwd) : this.cwd;
+    const checkedCwd = this.checkReadable(candidateCwd);
+    if (!checkedCwd.ok) {
       return err(
         new ExecutionError(
           'spawn_error',
-          `Execution directory "${effectiveCwd}" is outside allowed project sandbox boundaries`,
+          `Execution directory "${candidateCwd}" is outside allowed project sandbox boundaries`,
         ),
       );
     }
-
+    const effectiveCwd = checkedCwd.value;
     const activeWorktree = this.policy.worktreePath;
 
     try {
@@ -358,7 +555,6 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
       const result = await this.policy.bashExecutor({
         command: commandString,
         cwd: effectiveCwd,
-        ...(this.policy.stage ? { stage: this.policy.stage } : {}),
         callerRole: this.policy.callerRole,
         projectId: this.policy.projectId,
         changeSlug: this.policy.changeSlug,
@@ -585,18 +781,95 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
     return this.delegate.remove(checked.value, options, context);
   }
 
-  public createTempDir(
+  public async createTempDir(
     prefix: string | undefined,
     context: Context,
   ): Promise<Result<string, FileError>> {
-    return this.delegate.createTempDir(prefix, context);
+    if (context.abortSignal?.aborted) {
+      return err(new FileError('aborted', 'aborted'));
+    }
+    const safePrefix = prefix ?? 'tmp-';
+    if (!isSafeTempAffix(safePrefix)) {
+      return err(
+        new FileError(
+          'invalid',
+          'Temporary directory prefix must be a single segment without traversal characters',
+          safePrefix,
+        ),
+      );
+    }
+    const tempRoot = this.resolveCheckedTempRoot();
+    if (!tempRoot.ok) {
+      return tempRoot;
+    }
+    const prefixTarget = path.join(tempRoot.value, safePrefix);
+    const checkedPrefix = this.checkWritable(prefixTarget);
+    if (!checkedPrefix.ok) {
+      return checkedPrefix;
+    }
+    try {
+      await fsp.mkdir(tempRoot.value, { recursive: true, mode: 0o700 });
+      const created = await fsp.mkdtemp(checkedPrefix.value);
+      const verifiedCreated = this.checkWritable(created);
+      if (!verifiedCreated.ok) {
+        await fsp.rm(created, { recursive: true, force: true }).catch(() => undefined);
+        return verifiedCreated;
+      }
+      return ok(verifiedCreated.value);
+    } catch (cause) {
+      return err(
+        new FileError(
+          'unknown',
+          cause instanceof Error ? cause.message : String(cause),
+          prefixTarget,
+          cause instanceof Error ? cause : undefined,
+        ),
+      );
+    }
   }
 
-  public createTempFile(
+  public async createTempFile(
     options: { prefix?: string; suffix?: string } | undefined,
     context: Context,
   ): Promise<Result<string, FileError>> {
-    return this.delegate.createTempFile(options, context);
+    if (context.abortSignal?.aborted) {
+      return err(new FileError('aborted', 'aborted'));
+    }
+    const safePrefix = options?.prefix ?? '';
+    const safeSuffix = options?.suffix ?? '';
+    if (!isSafeTempAffix(safePrefix) || !isSafeTempAffix(safeSuffix)) {
+      return err(
+        new FileError(
+          'invalid',
+          'Temporary file prefix and suffix must be single segments without traversal characters',
+        ),
+      );
+    }
+    const dirResult = await this.createTempDir('tmp-', context);
+    if (!dirResult.ok) {
+      return dirResult;
+    }
+    const candidateFile = path.join(
+      dirResult.value,
+      `${safePrefix}${crypto.randomUUID()}${safeSuffix}`,
+    );
+    const checkedFile = this.checkWritable(candidateFile);
+    if (!checkedFile.ok) {
+      return checkedFile;
+    }
+    try {
+      await fsp.writeFile(checkedFile.value, '', { mode: 0o600 });
+      return ok(checkedFile.value);
+    } catch (cause) {
+      return err(
+        new FileError(
+          'unknown',
+          cause instanceof Error ? cause.message : String(cause),
+          checkedFile.value,
+          cause instanceof Error ? cause : undefined,
+        ),
+      );
+    }
   }
 
   public cleanup(context: Context): Promise<void> {
@@ -628,8 +901,6 @@ export interface UnifiedBwrapBashToolOptions {
   readonly onAfterExec?: (result: SandboxedBashResult) => void | Promise<void>;
   readonly getExecutionTarget: () => {
     readonly projectId: string;
-    /** @deprecated 4-stage ceilings are retired; kept optional for transitional callers. */
-    readonly stage?: SandboxCeilingStage;
     readonly callerRole?: SandboxCallerRole;
     readonly cwd: string;
     readonly changeSlug?: string;
@@ -659,7 +930,6 @@ export function createUnifiedBwrapBashTool(
       const result = await options.bashExecutor({
         command: args.command,
         cwd: target.cwd,
-        ...(target.stage ? { stage: target.stage } : {}),
         callerRole: target.callerRole,
         projectId: target.projectId,
         changeSlug: target.changeSlug,

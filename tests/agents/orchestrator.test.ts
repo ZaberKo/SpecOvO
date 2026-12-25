@@ -22,9 +22,9 @@ import {
   type ProjectAgentConfig,
   type SandboxedBashExecutor,
   type SandboxedBashRequest,
+  type StreamingTurnEvent,
 } from '../../src/agents/index.js';
 import { runGit } from '../../src/execution/index.js';
-import type { StreamingTurnEvent } from '../../src/feishu/cards/streaming-card.js';
 import { SpecovoStore } from '../../src/storage/index.js';
 
 describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents Mailbox (maxDepth=1)', () => {
@@ -286,6 +286,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     expect(observedSubagentTools).toEqual(['bash', 'edit', 'read', 'send_message', 'write']);
     const rootId1 = manager1.getThreadRootId('proj-alpha', 'omt_export_thread_1')!;
     expect(SHORT_AGENT_ID_PATTERN.test(rootId1)).toBe(true);
+    expect(observedOrchSystemPrompt).toContain(`agent_id: \`${rootId1}\``);
     expect(observedSubagentFirstUser).toContain('<subagent_context>');
     expect(observedSubagentFirstUser).toContain(`ID: ${spawnedChildId}`);
     expect(observedSubagentFirstUser).toContain(`Parent ID: ${rootId1}`);
@@ -1457,5 +1458,93 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     expect(idleWakes.some((w) => w.delivery.kind === 'message')).toBe(false);
 
     await manager.closeAll();
+  });
+
+  it('propagates upstream LLM stopReason === "error" when reply text is empty and serializes concurrent post-steer turns per thread', async () => {
+    const setup = createTestSetup();
+    setup.faux.setResponses([
+      fauxAssistantMessage('', {
+        stopReason: 'error',
+        errorMessage: 'Upstream LLM gateway timeout (504)',
+      }),
+    ]);
+
+    const errorManager = new ThreadOrchestratorManager({
+      specovoHome,
+      models: setup.models,
+      globalConfig: {
+        ...setup.globalConfig,
+        workflow: {
+          ...setup.globalConfig.workflow,
+          orchestrator: {
+            ...setup.globalConfig.workflow!.orchestrator!,
+            retry: { enabled: false, maxRetries: 0 },
+          },
+        },
+      },
+      bashExecutor: setup.bashExecutor,
+    });
+
+    await expect(
+      errorManager.handleThreadMessage({
+        projectConfig: setup.projectConfig,
+        threadId: 'omt_err_turn_1',
+        senderId: 'ou_maint_1',
+        messageText: 'Trigger upstream error',
+      }),
+    ).rejects.toThrow('Upstream LLM gateway timeout (504)');
+    await errorManager.closeAll();
+
+    // Concurrent calls dispatched at the same tick on a cold thread (before `acceptingSteers` is true)
+    // serialize cleanly through the per-thread turn mutex without clobbering `onTextSnapshot` or dropping either reply.
+    const setupMutex = createTestSetup();
+    let callIndex = 0;
+    setupMutex.faux.setResponses([
+      () => {
+        callIndex += 1;
+        return fauxAssistantMessage(`Ordered reply #${callIndex}`);
+      },
+      () => {
+        callIndex += 1;
+        return fauxAssistantMessage(`Ordered reply #${callIndex}`);
+      },
+    ]);
+
+    const mutexManager = new ThreadOrchestratorManager({
+      specovoHome,
+      models: setupMutex.models,
+      globalConfig: setupMutex.globalConfig,
+      bashExecutor: setupMutex.bashExecutor,
+    });
+
+    const snapshotsA: string[] = [];
+    const snapshotsB: string[] = [];
+    const [resA, resB] = await Promise.all([
+      mutexManager.handleThreadMessage({
+        projectConfig: setupMutex.projectConfig,
+        threadId: 'omt_mutex_1',
+        senderId: 'ou_member_1',
+        messageText: 'Concurrent turn A',
+        onTextSnapshot: (text) => snapshotsA.push(text),
+      }),
+      mutexManager.handleThreadMessage({
+        projectConfig: setupMutex.projectConfig,
+        threadId: 'omt_mutex_1',
+        senderId: 'ou_member_2',
+        messageText: 'Concurrent turn B',
+        onTextSnapshot: (text) => snapshotsB.push(text),
+      }),
+    ]);
+
+    expect(resA.status).toBe('answered');
+    expect(resB.status).toBe('answered');
+    expect([resA.replyText, resB.replyText].sort()).toEqual([
+      'Ordered reply #1',
+      'Ordered reply #2',
+    ]);
+    expect(snapshotsA.at(-1)).toBe(resA.replyText);
+    expect(snapshotsB.at(-1)).toBe(resB.replyText);
+
+    await mutexManager.closeAll();
   });
 });
