@@ -436,6 +436,8 @@ function isFormalRemoteGitUrl(value: string): boolean {
 async function readSafeReviewSubmissionFile(params: {
   readonly filePath: string;
   readonly allowedRoots: readonly string[];
+  readonly specovoHome?: string;
+  readonly allowedSpecovoHomeRoots?: readonly string[];
 }): Promise<ReviewSubmission> {
   const rawPath = params.filePath.trim();
   if (!rawPath || rawPath.includes('\0')) {
@@ -468,6 +470,28 @@ async function readSafeReviewSubmissionFile(params: {
       }
     } catch {
       continue;
+    }
+  }
+
+  if (resolvedRealFile && params.specovoHome) {
+    const resolvedHome = await fs
+      .realpath(path.resolve(params.specovoHome))
+      .catch(() => path.resolve(params.specovoHome!));
+    const homePrefix = resolvedHome.endsWith(path.sep)
+      ? resolvedHome
+      : `${resolvedHome}${path.sep}`;
+    if (resolvedRealFile.startsWith(homePrefix)) {
+      const allowedHomePrefixes: string[] = [];
+      for (const dir of params.allowedSpecovoHomeRoots ?? []) {
+        if (!dir.trim()) continue;
+        const realAllowed = await fs.realpath(path.resolve(dir)).catch(() => path.resolve(dir));
+        allowedHomePrefixes.push(
+          realAllowed.endsWith(path.sep) ? realAllowed : `${realAllowed}${path.sep}`,
+        );
+      }
+      if (!allowedHomePrefixes.some((prefix) => resolvedRealFile!.startsWith(prefix))) {
+        resolvedRealFile = undefined;
+      }
     }
   }
 
@@ -1230,17 +1254,18 @@ export class BotControlServer {
       }
 
       const scratchTmpDir = this.store.ensureProjectScratchTmpDir(projectId);
-      const allowedRoots = [
+      const allowedSpecovoHomeRoots = [
         this.store.paths.workflowArtifactsDir(projectId, targetWf.slug),
         scratchTmpDir,
         this.store.paths.artifactsRootDir(projectId),
         this.store.paths.worktreeDir(projectId, targetWf.slug),
-        '/tmp',
-        os.tmpdir(),
       ];
+      const allowedRoots = [...allowedSpecovoHomeRoots, '/tmp', os.tmpdir()];
       const submission = await readSafeReviewSubmissionFile({
         filePath,
         allowedRoots,
+        specovoHome: this.store.homeDir,
+        allowedSpecovoHomeRoots,
       });
 
       const phase: ApprovalPhase = rawPhase;

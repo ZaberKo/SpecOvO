@@ -914,11 +914,15 @@ exit 0
     fs.writeFileSync(externalTarget, 'must-not-be-deleted\n', 'utf8');
     const staleSymlink = path.join(scratchDir, 'escape-link');
     fs.symlinkSync(externalTarget, staleSymlink);
+    let backdatedSymlink = false;
     try {
       const lutimes = (fs as unknown as { lutimesSync?: typeof fs.utimesSync }).lutimesSync;
-      lutimes?.(staleSymlink, staleSeconds, staleSeconds);
+      if (typeof lutimes === 'function') {
+        lutimes(staleSymlink, staleSeconds, staleSeconds);
+        backdatedSymlink = true;
+      }
     } catch {
-      // If lutimesSync is unavailable on a platform, test with maxAgeMs=0 fallback below.
+      // Optional on platforms without lutimesSync.
     }
 
     // 4. Surviving workflow proof (> 72h old) under sibling projects/scratch-proj/artifacts/add-oauth/
@@ -929,12 +933,15 @@ exit 0
     fs.utimesSync(survivingProof, veryOldProofSeconds, veryOldProofSeconds);
 
     const pruned = await store.pruneStaleProjectScratchDirs({ nowMs });
-    expect(pruned.prunedFiles).toBeGreaterThanOrEqual(2);
+    expect(pruned.prunedFiles).toBe(backdatedSymlink ? 3 : 2);
     expect(pruned.prunedDirs).toBe(1);
 
     expect(fs.existsSync(staleFile)).toBe(false);
     expect(fs.existsSync(staleNestedFile)).toBe(false);
     expect(fs.existsSync(staleNestedDir)).toBe(false);
+    if (backdatedSymlink) {
+      expect(() => fs.lstatSync(staleSymlink)).toThrow();
+    }
     expect(fs.existsSync(freshFile)).toBe(true);
     expect(fs.existsSync(survivingProof)).toBe(true);
     expect(fs.readFileSync(externalTarget, 'utf8')).toBe('must-not-be-deleted\n');

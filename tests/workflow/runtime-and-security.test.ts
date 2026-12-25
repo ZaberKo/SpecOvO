@@ -9,7 +9,7 @@ import {
 } from '@earendil-works/pi-ai/providers/faux';
 import { describe, expect, it } from 'vitest';
 import { resolveThreadDurableDirectory } from '../../src/agents/types.js';
-import { runGit } from '../../src/execution/index.js';
+import { isHostNamespaceSeccompBlocked, runGit } from '../../src/execution/index.js';
 import {
   ConfigPanelController,
   DASHBOARD_CARD_ACTIONS,
@@ -1919,7 +1919,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         turnEnv: dmEnv,
         command: `test -S "$SPECOVO_BOT_SOCK" && ! test -e ${JSON.stringify(sb.store.paths.activeStreamsPath)} && ! test -e ${JSON.stringify(sb.store.paths.dotEnvPath)} && echo "RUN_SOCK_ISOLATED"`,
       });
-      if (!dmStatus.stderr.includes('Creating new namespace failed')) {
+      if (!isHostNamespaceSeccompBlocked(dmStatus.stderr, dmStatus.exitCode)) {
         expect(dmStatus.exitCode).toBe(0);
         expect(dmStatus.stdout.trim()).toBe('RUN_SOCK_ISOLATED');
       }
@@ -2033,6 +2033,35 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       ]);
       expect(approvalEscape.ok).toBe(false);
       expect(approvalEscape.stderr).toContain('escapes allowed sandbox directory');
+
+      // Sibling project `--file` JSON path inside `SPECOVO_HOME` MUST ALSO be rejected even when `SPECOVO_HOME` resides under `/tmp`!
+      const siblingJsonPath = path.join(
+        sb.specovoHome,
+        'projects',
+        'other-proj',
+        'artifacts',
+        'tmp',
+        'review-other.json',
+      );
+      await fs.writeFile(
+        siblingJsonPath,
+        JSON.stringify({
+          title: 'Sibling JSON Escape',
+          goal: 'Attempt cross-project review JSON read when SPECOVO_HOME is under /tmp.',
+          items: [{ id: 'x', tier: 'green', takeaway: 'x', key: 'x', full: 'x' }],
+        }),
+        'utf8',
+      );
+      const siblingFileEscape = await botControl.executeArgs(boundClaims, [
+        'card',
+        'approval',
+        '--phase',
+        'plan',
+        '--file',
+        siblingJsonPath,
+      ]);
+      expect(siblingFileEscape.ok).toBe(false);
+      expect(siblingFileEscape.stderr).toContain('Review JSON file must exist inside');
     } finally {
       await runtimeRef.dispose();
       await botControl.close();
