@@ -8,12 +8,13 @@ Owns per-project Feishu Cloud Docs (`docx`) synchronization of `<repo>/spec/`, s
 
 - **1:1 `<repo>/spec/` Cloud Docs Tree**: Per-project Cloud Docs root folder mirroring `<repo>/spec/` (`OVERVIEW`, `CONSTITUTION`, `specs/<domain>/<capability>`, and `changes/archive/<YYYY-MM-DD>-<slug>/`).
 - **Single Structured TextFold Review JSON Contract (`specovo-bot card approval --phase <plan|acceptance> --file <json-path>`)**:
-  - Validated strictly via `TypeBox` (`ReviewSubmissionSchema`):
+  - Validated strictly via `TypeBox` (`ReviewSubmissionSchema`, `additionalProperties: false`):
     - `title`: Concise human-readable review title.
     - `goal`: 1-sentence goal displayed in the pinned top callout and card lead.
     - `outOfScope?: string[]` & `removedOrBreaking?: string[]`: Explicit boundaries highlighted upfront.
-    - `revisionDeltas?: Array<{ priorFeedback: string; resolutionSummary: string; quote?: string; targetFile?: string }>`: Displayed on Round `>= 2`.
-    - `items: Array<{ id: string; tier: "yellow" | "green"; takeaway: string; key: string; full: string; sourcePath?: string; ioSampleCode?: string; screenshots?: Array<string | { path: string; caption?: string }> }>` (plus optional `blockingFindings?: string[]` if `red` blockers exist).
+    - `revisionDeltas?: Array<{ priorFeedback: string; resolutionSummary: string; quote?: string; targetFile?: string; relatedItemId?: string }>`: Displayed on Round `>= 2`.
+    - `blockingFindings?: string[]`: Optional unresolved external/non-converging blockers requiring explicit secondary override confirmation before approval.
+    - `items: Array<{ id: string; tier: "yellow" | "green"; takeaway: string; key: string; full: string; sourcePath?: string; ioSampleCode?: string; screenshots?: Array<string | { filePath: string; caption?: string }>; touchedInCurrentRound?: boolean }>` (`minLength: 1`).
   - Simultaneously drives **two** native Feishu surfaces from one single source of truth:
     1. **Single-Page Folded Review Cloud Doc (`docx`)**: Pinned top callout + L1 `takeaway` heading (`🟡`/`🟢`) -> L2 `key` rationale/trade-offs (`🟡` `folded: false`, `🟢` `folded: true`) -> L3 `full` verbatim Spec clauses or executed commands/outputs + uploaded `artifacts/<slug>/` screenshots (`folded: true`).
     2. **In-Thread Linear-Grade Approval Card (`schema: "2.0"`)**: Posted directly at the bottom of the active project group Thread (never hidden in DM), creating **separate timeline card instances** for `phase: "plan"` and `phase: "acceptance"`.
@@ -31,7 +32,7 @@ SpecOvO MUST mirror each project's in-repo `<repo>/spec/` hierarchy (`OVERVIEW`,
 ### Single-Page Inlined Review Doc & 3-Layer Risk-Asymmetric `TextStyle.folded` Layout
 
 When `Orchestrator` runs `specovo-bot card approval --phase <plan|acceptance> --file <json-path>`, SpecOvO MUST validate the JSON file against `ReviewSubmissionSchema` (resolving any `screenshots` strictly within `projects/<project>/artifacts/<slug>/` or the workflow's `/tmp` verification output) and render **1 unified single-page Feishu Cloud Doc** structured with native `docx` callouts and 3-layer `TextStyle.folded` collapsible headings:
-1. **Pinned Top Callout (Unfolded)**: States the 1-sentence `goal`, explicit `outOfScope` items, `removedOrBreaking` behaviors, and (on Round `>= 2`) `revisionDeltas` mapping each prior feedback item to its resolution.
+1. **Pinned Top Callout (Unfolded)**: States the 1-sentence `goal`, explicit `outOfScope` items, `removedOrBreaking` behaviors, and (on Round `>= 2`) `revisionDeltas` mapping each prior feedback item to its resolution while collapsing untouched items (`touchedInCurrentRound: false`).
 2. **L1 Decision / Outcome Headings (`takeaway`, Always Visible)**: Concrete decision statement or verified scenario outcome prefixed with `🟡` (attention/implicit decision/unverified boundary) or `🟢` (routine).
 3. **L2 Rationale & Trade-Offs (`key`, Risk-Asymmetric Default)**: `🟡` headings default to **`folded: false` (expanded)**; `🟢` headings default to **`folded: true` (collapsed)**.
 4. **L3 Verbatim Clauses / Live Execution Proofs (`full`, Default `folded: true`)**: Nested collapsible blocks holding verbatim `Spec` clauses (Plan Review) or executed commands, observed I/O samples (`ioSampleCode`), and uploaded verification screenshots (Outcome Acceptance).
