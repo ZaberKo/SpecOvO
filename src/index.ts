@@ -7,7 +7,7 @@
  */
 export * as storage from './storage/index.js';
 export * as execution from './execution/index.js';
-export * as feishu from './cli/feishu-namespace.js';
+export * as feishu from './feishu/index.js';
 export * as agents from './agents/index.js';
 export * as workflow from './workflow/index.js';
 export * as cli from './cli/index.js';

@@ -5,9 +5,15 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  isExecutableFileSync,
+  resolveHerdrBinary,
+  resolvePackagedLarkCliBinary,
+} from './binaries.js';
 import { atomicWriteFileSync } from './jsonc.js';
-import { resolvePackagedLarkCliBinary } from './lark-profile.js';
 import { assertPathWithinBoundary, assertSafeIdentifier, type SpecovoPaths } from './paths.js';
+
+export { resolveHerdrBinary };
 
 export const WORKFLOW_SKILL_NAMES = [
   'spec-bootstrap',
@@ -308,51 +314,6 @@ export function stripLeadingFrontmatterPreamble(markdown: string): string {
   }
 
   return lines.slice(openIndex).join('\n');
-}
-
-function isExecutableFileSync(filePath: string): boolean {
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
-      return false;
-    }
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function resolveHerdrBinary(
-  override?: string | null,
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  if (override === null) {
-    return undefined;
-  }
-  if (typeof override === 'string' && override.trim().length > 0) {
-    const trimmed = override.trim();
-    return isExecutableFileSync(trimmed) ? trimmed : undefined;
-  }
-
-  const rawPath = env.PATH ?? '';
-  for (const segment of rawPath.split(path.delimiter)) {
-    const dir = segment.trim();
-    if (!dir) {
-      continue;
-    }
-    const candidate = path.join(dir, 'herdr');
-    if (isExecutableFileSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  const fallback = path.join(os.homedir(), '.local', 'bin', 'herdr');
-  if (isExecutableFileSync(fallback)) {
-    return fallback;
-  }
-
-  return undefined;
 }
 
 function buildBinaryCacheKey(binaryPath: string): string | undefined {

@@ -48,6 +48,10 @@ export {
   type ProjectDashboardControllerOptions,
 } from "./dashboard-card.js";
 export {
+  buildMergedDeliveryCard,
+  type MergedDeliveryCardInput,
+} from "./merged-delivery-card.js";
+export {
   buildThreadProgressCard,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   DEFAULT_REMIND_COOLDOWN_MS,
@@ -79,19 +83,35 @@ export {
   type UpdateCardKitWithSequenceRetryParams,
 } from "./schema-guard.js";
 export {
+  attachTurnEventObserver,
+  boundSectionText,
   buildStreamingReplyCard,
+  clipSingleLine,
   defaultStreamingReplyFoldRegistry,
+  extractTurnEventObserver,
+  formatDuration,
+  formatToolBlock,
   handleStreamingReplyFoldAction,
+  normalizeDisplayPaths,
   sealZombieStreamingCard,
   STREAMING_CARD_ACTIONS,
   STREAMING_ZOOM_LEVELS,
   StreamingReplyCardSession,
   StreamingReplyFoldRegistry,
   stripRawDiffWalls,
+  TURN_EVENT_OBSERVER_SYMBOL,
+  type DisplayPathRoots,
   type StoredFoldableReply,
   type StreamingCardLifecycleCallbacks,
   type StreamingReplyCardState,
   type StreamingReplySessionStartParams,
+  type StreamingSubagentBlock,
+  type StreamingTextBlock,
+  type StreamingThinkingBlock,
+  type StreamingToolBlock,
+  type StreamingTurnBlock,
+  type StreamingTurnEvent,
+  type StreamingTurnEventHandler,
 } from "./streaming-card.js";
 export {
   blocks,

@@ -1197,6 +1197,18 @@ export class ApprovalCardsController {
     return this.threadCardRecord;
   }
 
+  public hydrateThreadCard(
+    record: DispatchedThreadCardRecord,
+    checkedDecisionIds?: Iterable<string>,
+  ): void {
+    this.threadCardRecord = { ...record };
+    if (checkedDecisionIds) {
+      for (const decisionId of checkedDecisionIds) {
+        this.threadCheckedSet.add(decisionId);
+      }
+    }
+  }
+
   getDispatchedCards(): ReadonlyMap<string, DispatchedDmCardRecord> {
     return this.dmRecords;
   }

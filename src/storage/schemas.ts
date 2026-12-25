@@ -339,6 +339,22 @@ export const WorkflowStageSchema = Type.Union([
 ]);
 export type WorkflowStage = Static<typeof WorkflowStageSchema>;
 
+/** Workflow stages that have reached terminal closeout and no longer hold active worktrees or sessions. */
+export const TERMINAL_TASK_STAGES = [
+  'merged',
+  'abandoned',
+  'reverted',
+] as const;
+export type TerminalTaskStage = (typeof TERMINAL_TASK_STAGES)[number];
+
+const TERMINAL_TASK_STAGE_SET: ReadonlySet<WorkflowStage> = new Set<WorkflowStage>(
+  TERMINAL_TASK_STAGES,
+);
+
+export function isActiveChangeStage(stage: WorkflowStage): boolean {
+  return !TERMINAL_TASK_STAGE_SET.has(stage);
+}
+
 export const RiskTierSchema = Type.Union([
   Type.Literal('green'),
   Type.Literal('yellow'),

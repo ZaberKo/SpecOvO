@@ -2,67 +2,17 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import path from 'node:path';
+import {
+  isExecutableFileSync,
+  resolvePackagedLarkCliBinary,
+} from './binaries.js';
 import { atomicWriteFileSync } from './jsonc.js';
+
+export { resolvePackagedLarkCliBinary };
 
 const LARK_PROFILE_STAMP_FILE = '.specovo-profile-stamp';
 const LARK_CLI_TIMEOUT_MS = 15_000;
-
-function isExecutableFileSync(filePath: string): boolean {
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
-      return false;
-    }
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isNpmLarkShim(filePath: string): boolean {
-  try {
-    const resolved = fs.realpathSync(filePath);
-    return resolved.endsWith(path.join('scripts', 'run.js'));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Resolves the native `lark-cli` binary packaged under `@larksuite/cli/bin/lark-cli`
- * or installed directly on `PATH` (skipping the npm `scripts/run.js` download shim).
- */
-export function resolvePackagedLarkCliBinary(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  try {
-    const req = createRequire(import.meta.url);
-    const pkgJsonPath = req.resolve('@larksuite/cli/package.json');
-    const candidate = path.join(path.dirname(pkgJsonPath), 'bin', 'lark-cli');
-    if (isExecutableFileSync(candidate)) {
-      return candidate;
-    }
-  } catch {
-    // Package not installed or unresolvable in this environment; fall back to PATH.
-  }
-
-  const rawPath = env.PATH ?? '';
-  for (const segment of rawPath.split(path.delimiter)) {
-    const dir = segment.trim();
-    if (!dir) {
-      continue;
-    }
-    const candidate = path.join(dir, 'lark-cli');
-    if (isExecutableFileSync(candidate) && !isNpmLarkShim(candidate)) {
-      return candidate;
-    }
-  }
-
-  return undefined;
-}
 
 export interface EnsureGlobalLarkCliProfileOptions {
   readonly larkHomeDir: string;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PathSecurityError } from './errors.js';
@@ -18,6 +19,21 @@ export function encodeDurableSessionKey(rawKey: string, label = 'sessionKey'): s
     throw new PathSecurityError(`Invalid ${label}: must be a non-empty string`);
   }
   return Buffer.from(rawKey.trim(), 'utf8').toString('base64url');
+}
+
+export function decodeDurableSessionKey(encoded: string): string | undefined {
+  if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    return undefined;
+  }
+  try {
+    const decoded = Buffer.from(encoded, 'base64url').toString('utf8');
+    if (decoded.trim().length === 0 || encodeDurableSessionKey(decoded) !== encoded) {
+      return undefined;
+    }
+    return decoded;
+  } catch {
+    return undefined;
+  }
 }
 
 function expandLeadingTilde(inputPath: string, homeDir: string): string {
@@ -127,29 +143,173 @@ export function assertSafeDurableKey(value: string, label: string): string {
   return value;
 }
 
+export interface PathBoundaryCheckOptions {
+  readonly allowEqual?: boolean;
+  readonly checkRealPathIfExists?: boolean;
+}
+
+/**
+ * Checks whether `candidatePath` is lexically equal to or nested beneath `boundaryDir`
+ * using canonical trailing `path.sep` boundary semantics.
+ */
+export function isPathEqualOrInside(candidatePath: string, boundaryDir: string): boolean {
+  const resolvedBoundary = path.resolve(boundaryDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  if (resolvedCandidate === resolvedBoundary) {
+    return true;
+  }
+  const prefix = resolvedBoundary.endsWith(path.sep)
+    ? resolvedBoundary
+    : `${resolvedBoundary}${path.sep}`;
+  return resolvedCandidate.startsWith(prefix);
+}
+
+function resolveCanonicalOrLexicalPath(inputPath: string): string {
+  const resolved = path.resolve(inputPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Checks whether `pathA` and `pathB` are identical or one resides inside the other,
+ * resolving symlinks when either path exists on disk unless `checkRealPathIfExists` is `false`.
+ */
+export function doPathsOverlap(
+  pathA: string,
+  pathB: string,
+  options?: { readonly checkRealPathIfExists?: boolean },
+): boolean {
+  if (isPathEqualOrInside(pathA, pathB) || isPathEqualOrInside(pathB, pathA)) {
+    return true;
+  }
+  if (options?.checkRealPathIfExists === false) {
+    return false;
+  }
+  const realA = resolveCanonicalOrLexicalPath(pathA);
+  const realB = resolveCanonicalOrLexicalPath(pathB);
+  if (realA === path.resolve(pathA) && realB === path.resolve(pathB)) {
+    return false;
+  }
+  return isPathEqualOrInside(realA, realB) || isPathEqualOrInside(realB, realA);
+}
+
+function resolveRealPathWithMissingSuffix(targetPath: string, maxSymlinkHops = 40): string {
+  let current = path.resolve(targetPath);
+  const trailingSegments: string[] = [];
+  let hops = 0;
+
+  while (true) {
+    try {
+      const realExisting = fs.realpathSync(current);
+      return trailingSegments.length > 0
+        ? path.resolve(realExisting, ...trailingSegments.reverse())
+        : realExisting;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ELOOP') {
+        throw new PathSecurityError(
+          `Symlink loop detected while resolving path "${targetPath}"`,
+        );
+      }
+
+      try {
+        const stat = fs.lstatSync(current);
+        if (stat.isSymbolicLink()) {
+          hops += 1;
+          if (hops > maxSymlinkHops) {
+            throw new PathSecurityError(
+              `Exceeded symlink resolution depth while resolving path "${targetPath}"`,
+            );
+          }
+          const rawLink = fs.readlinkSync(current);
+          const resolvedLink = path.resolve(path.dirname(current), rawLink);
+          current =
+            trailingSegments.length > 0
+              ? path.resolve(resolvedLink, ...[...trailingSegments].reverse())
+              : resolvedLink;
+          trailingSegments.length = 0;
+          continue;
+        }
+      } catch {
+        // Segment does not exist on disk; walk up to the nearest existing ancestor.
+      }
+
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return trailingSegments.length > 0
+          ? path.resolve(current, ...trailingSegments.reverse())
+          : current;
+      }
+      trailingSegments.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 /**
  * Strictly verifies that `candidatePath` resides inside `boundaryDir`
  * using a trailing `path.sep` check to prevent partial-prefix bypasses
- * (e.g. `/var/lib/specovo-evil` vs `/var/lib/specovo`).
+ * (e.g. `/var/lib/specovo-evil` vs `/var/lib/specovo`), and optionally
+ * resolves `fs.realpathSync` across existing targets/ancestors (including dangling symlinks)
+ * when `checkRealPathIfExists` is `true`.
  */
 export function assertPathWithinBoundary(
   boundaryDir: string,
   candidatePath: string,
-  allowExactBoundary = false,
+  options: boolean | PathBoundaryCheckOptions = false,
 ): string {
+  if (
+    typeof boundaryDir !== 'string' ||
+    boundaryDir.length === 0 ||
+    boundaryDir.includes('\0') ||
+    typeof candidatePath !== 'string' ||
+    candidatePath.length === 0 ||
+    candidatePath.includes('\0')
+  ) {
+    throw new PathSecurityError(
+      'Boundary check failed: path must be a non-empty string without NUL bytes',
+    );
+  }
+
+  const allowEqual = typeof options === 'boolean' ? options : (options.allowEqual ?? false);
+  const checkRealPath =
+    typeof options === 'object' && options !== null && options.checkRealPathIfExists === true;
+
   const resolvedBoundary = path.resolve(boundaryDir);
   const resolvedCandidate = path.resolve(candidatePath);
-  if (allowExactBoundary && resolvedCandidate === resolvedBoundary) {
-    return resolvedCandidate;
-  }
-  const prefix = resolvedBoundary.endsWith(path.sep)
+
+  const boundaryPrefix = resolvedBoundary.endsWith(path.sep)
     ? resolvedBoundary
-    : resolvedBoundary + path.sep;
-  if (!resolvedCandidate.startsWith(prefix)) {
+    : `${resolvedBoundary}${path.sep}`;
+  const isLexicalInside =
+    (allowEqual && resolvedCandidate === resolvedBoundary) ||
+    resolvedCandidate.startsWith(boundaryPrefix);
+
+  if (!isLexicalInside) {
     throw new PathSecurityError(
       `Path "${resolvedCandidate}" escapes storage boundary "${resolvedBoundary}"`,
     );
   }
+
+  if (checkRealPath) {
+    const realBoundary = resolveRealPathWithMissingSuffix(resolvedBoundary);
+    const realCandidate = resolveRealPathWithMissingSuffix(resolvedCandidate);
+    const realPrefix = realBoundary.endsWith(path.sep)
+      ? realBoundary
+      : `${realBoundary}${path.sep}`;
+    const isRealInside =
+      (allowEqual && realCandidate === realBoundary) ||
+      realCandidate.startsWith(realPrefix);
+    if (!isRealInside) {
+      throw new PathSecurityError(
+        `Path "${resolvedCandidate}" (realpath "${realCandidate}") escapes storage boundary "${resolvedBoundary}" (realpath "${realBoundary}")`,
+      );
+    }
+  }
+
   return resolvedCandidate;
 }
 
