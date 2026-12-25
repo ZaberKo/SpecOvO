@@ -1,21 +1,16 @@
 import type { Models } from '@earendil-works/pi-ai';
-import type { ModelRef } from '@earendil-works/pi-durable';
-import type {
-  SandboxedBashExecutor,
-  ThreadOrchestratorManager,
-  WorktreeLifecyclePort,
-} from '../agents/index.js';
+import type { ThreadOrchestratorManager } from '../agents/index.js';
 import type { SingleRepoMerger, SingleWorktreeManager } from '../execution/index.js';
 import type { StreamingReplyFoldRegistry } from '../feishu/cards/index.js';
 import type {
   ApprovalPhase,
-  QuoteSourceMatch,
   ReviewSubmission,
   SpecCloudDocsMirror,
 } from '../feishu/docs/index.js';
 import type { FeishuSdkClient, GateKind } from '../feishu/types.js';
-import type { ProjectConfig, SpecovoStore, WorkflowState } from '../storage/index.js';
+import type { SpecovoStore } from '../storage/index.js';
 import type { BotControlServer } from './bot-control.js';
+import type { AuxStreamingStopHandler } from './thread-messaging.js';
 
 /**
  * Port wiring the workflow engine to the project's pinned CardKit 2.0
@@ -59,70 +54,6 @@ export const SILENT_WORKFLOW_LOGGER: WorkflowLogger = {
   error: () => undefined,
 };
 
-/**
- * A single unresolved Cloud Doc inline comment paired with its verbatim `quote`,
- * aggregated `reply_list` feedback, and canonical Git source mapping.
- */
-export interface RevisionCommentInput {
-  readonly commentId: string;
-  readonly isWhole: boolean;
-  readonly quote?: string;
-  readonly feedback: string;
-  readonly sourceMatches: readonly QuoteSourceMatch[];
-}
-
-export type SpecRevisionReason = 'gate1_request_changes' | 'gate2_request_changes';
-
-export interface SpecRevisionRequest {
-  readonly project: ProjectConfig;
-  readonly task: WorkflowState;
-  readonly reason: SpecRevisionReason;
-  readonly operatorId: string;
-  readonly specWorktreePath: string;
-  /** Absolute path of `<worktree>/spec/changes/<slug>/`. */
-  readonly changeDir: string;
-  /** Token of the active review Cloud Doc receiving inline comments. */
-  readonly docToken?: string;
-  readonly comments: readonly RevisionCommentInput[];
-  readonly remark?: string;
-  readonly nextRound: number;
-}
-
-export interface SpecRevisionCommentResolution {
-  readonly commentId: string;
-  readonly resolutionSummary: string;
-}
-
-export interface SpecRevisionResult {
-  readonly resolutions: readonly SpecRevisionCommentResolution[];
-  readonly summary?: string;
-}
-
-/**
- * Pluggable author that applies batch inline-comment feedback to the canonical
- * `proposal.md` / `specs/**` files inside the workflow worktree.
- */
-export interface SpecRevisionAuthor {
-  reviseChangePackage(request: SpecRevisionRequest): Promise<SpecRevisionResult>;
-}
-
-export type GateDecisionKind = 'approved' | 'changes_requested' | 'rejected';
-
-export interface GateDecisionEvent {
-  readonly projectId: string;
-  readonly slug: string;
-  readonly gate: GateKind;
-  readonly phase: ApprovalPhase;
-  readonly round: number;
-  readonly decision: GateDecisionKind;
-  readonly operatorId: string;
-  readonly operatorName: string;
-  readonly remark?: string;
-  readonly checkedDecisionIds?: readonly string[];
-  readonly isRedOverride?: boolean;
-  readonly source: 'thread_card' | 'dm_card';
-}
-
 export interface ApprovalCardSubmissionInput {
   readonly projectId: string;
   readonly slug: string;
@@ -146,21 +77,6 @@ export interface ApprovalCardSubmissionResult {
   readonly approvalCardMessageId?: string;
 }
 
-export interface GateSubmissionResult {
-  readonly projectId: string;
-  readonly slug: string;
-  readonly gate: GateKind;
-  readonly phase: ApprovalPhase;
-  readonly round: number;
-  readonly riskTier: 'green' | 'yellow' | 'red';
-  readonly reviewDocId: string;
-  readonly reviewDocUrl: string;
-  readonly approvalSessionId: string;
-  readonly approvalCardId: string;
-  readonly approvalCardMessageId?: string;
-  readonly dispatchedMaintainers: readonly string[];
-}
-
 export interface WorkflowJobFailure {
   readonly projectId: string;
   readonly slug: string;
@@ -174,28 +90,19 @@ export interface GateWorkflowEngineOptions {
   readonly worktreeManager: SingleWorktreeManager;
   readonly merger: SingleRepoMerger;
   readonly orchestrator: ThreadOrchestratorManager;
-  readonly worktreePort: WorktreeLifecyclePort;
   /** Single global Feishu Bot client (projectId accepted for call-site compatibility). */
   readonly getClient: (projectId?: string) => FeishuSdkClient;
-  readonly models: Models;
+  readonly models?: Models;
   /** Optional `BotControlServer` so Orchestrator wake turns can call `specovo-bot`. */
   readonly botControl?: BotControlServer;
   /** Optional TextFold fold registry for streaming wake turns. */
   readonly foldRegistry?: StreamingReplyFoldRegistry;
-  /** Optional model override recorded on the `spec-apply` `Subagent` (defaults to effective `workflow.subagent`). */
-  readonly subagentModel?: ModelRef;
-  /** `bwrap`-wrapped `bash` executor; defaults to `BwrapSandbox.createStoreBackedBashExecutor(store)`. */
-  readonly bashExecutor?: SandboxedBashExecutor;
+  /** Optional auxiliary `stream.stop` handler for DM / unbound-group streaming cards. */
+  readonly auxStopHandler?: AuxStreamingStopHandler;
   /** Runs the generic `pi-durable` `Subagent` driving task-scoped `Herdr` panes. */
   readonly useHerdrSupervisor?: boolean;
   /** Optional named host `Herdr` session override (defaults to `'specovo'`; useful for test isolation). */
   readonly herdrSessionName?: string;
-  /**
-   * When true (default), `Orchestrator` drives the full post-approval lifecycle
-   * (`spec-apply` -> `spec-verify` -> `specovo-bot card approval` -> `spec-sync`).
-   */
-  readonly orchestrateLifecycleViaBot?: boolean;
-  readonly revisionAuthor?: SpecRevisionAuthor;
   readonly dashboard?: ProjectDashboardPort;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
@@ -204,7 +111,6 @@ export interface GateWorkflowEngineOptions {
     aliasId: string,
     canonicalThreadId: string,
   ) => void;
-  readonly safetyMaxRounds?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
   readonly remindCooldownMs?: number;

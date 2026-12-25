@@ -43,36 +43,80 @@ export type AuxStreamingStopHandler = (
   event: FeishuCardActionTriggerEvent,
 ) => Promise<FeishuCardActionResponse | undefined>;
 
-const auxStreamingStopHandlers = new Set<AuxStreamingStopHandler>();
-
 /**
- * Registers an auxiliary `stream.stop` handler (e.g., `FeishuBotSessionManager` for
- * DM and unbound-group streaming cards) so card action dispatchers can route stops
- * across all scopes cleanly. Returns an unregister function.
+ * Strips the synthetic `thread_` router prefix from a canonical SpecOvO `threadId`
+ * (e.g. `thread_om_root` -> `om_root`, `omt_123` -> `omt_123`).
  */
-export function registerAuxStreamingStopHandler(
-  handler: AuxStreamingStopHandler,
-): () => void {
-  auxStreamingStopHandlers.add(handler);
-  return () => {
-    auxStreamingStopHandlers.delete(handler);
-  };
+export function normalizeFeishuThreadContainerId(threadId: string): string {
+  const trimmed = threadId.trim();
+  return trimmed.startsWith('thread_')
+    ? trimmed.slice('thread_'.length).trim()
+    : trimmed;
 }
 
 /**
- * Attempts to dispatch a DM / unbound-group `stream.stop` card action to any registered
- * auxiliary streaming session manager.
+ * Extracts the `om_*` root message ID encoded in a `thread_<rootMessageId>` canonical ID,
+ * returning `undefined` when `threadId` is already an `omt_*` thread container ID.
  */
-export async function dispatchAuxStreamingStopAction(
-  event: FeishuCardActionTriggerEvent,
-): Promise<FeishuCardActionResponse | undefined> {
-  for (const handler of [...auxStreamingStopHandlers]) {
-    const res = await handler(event);
-    if (res !== undefined) {
-      return res;
-    }
+export function extractThreadPrefixedRootMessageId(threadId: string): string | undefined {
+  const trimmed = threadId.trim();
+  if (!trimmed.startsWith('thread_')) {
+    return undefined;
   }
-  return undefined;
+  const stripped = trimmed.slice('thread_'.length).trim();
+  return stripped || undefined;
+}
+
+/**
+ * Builds crash-ledger (`SPECOVO_HOME/run/active-streams.json`) lifecycle callbacks for
+ * a `StreamingReplyCardSession` across bound-group, DM, and unbound-group scopes.
+ */
+export function createActiveStreamLifecycleCallbacks(params: {
+  readonly activeStreamsPath?: string;
+  readonly key: string;
+  readonly scope: 'bound_group' | 'dm' | 'unbound_group';
+  readonly projectId?: string;
+  readonly threadId?: string;
+  readonly chatId?: string;
+  readonly dmSenderId?: string;
+}): StreamingCardLifecycleCallbacks | undefined {
+  const { activeStreamsPath } = params;
+  if (!activeStreamsPath) {
+    return undefined;
+  }
+  let startedAtIso: string | undefined;
+  let recordedMessageId: string | undefined;
+  const persistEntry = (info: {
+    readonly cardId: string;
+    readonly messageId?: string;
+    readonly sequence: number;
+  }): void => {
+    const nowIso = new Date().toISOString();
+    startedAtIso = startedAtIso ?? nowIso;
+    if (info.messageId) {
+      recordedMessageId = info.messageId;
+    }
+    upsertActiveStreamAtPath(activeStreamsPath, {
+      key: params.key,
+      scope: params.scope,
+      ...(params.projectId ? { projectId: params.projectId } : {}),
+      ...(params.threadId ? { threadId: params.threadId } : {}),
+      ...(params.chatId ? { chatId: params.chatId } : {}),
+      ...(params.dmSenderId ? { dmSenderId: params.dmSenderId } : {}),
+      cardId: info.cardId,
+      ...(recordedMessageId ? { messageId: recordedMessageId } : {}),
+      lastSequence: Math.max(1, info.sequence),
+      startedAt: startedAtIso,
+      updatedAt: nowIso,
+    });
+  };
+  return {
+    onStreamOpened: persistEntry,
+    onStreamSequenceUpdated: persistEntry,
+    onStreamClosed: (info) => {
+      removeActiveStreamAtPath(activeStreamsPath, { cardId: info.cardId });
+    },
+  };
 }
 
 interface ThreadCardState {
@@ -556,7 +600,7 @@ export interface StreamOrchestratorTurnOptions<
   ) => Promise<T>;
 }
 
-function supportsStreamingCards(client: FeishuSdkClient): boolean {
+export function supportsStreamingCards(client: FeishuSdkClient): boolean {
   const cardkit = (client as Partial<FeishuSdkClient>).cardkit?.v1;
   return (
     typeof cardkit?.card?.create === 'function' &&
@@ -633,10 +677,6 @@ export async function streamOrchestratorTurnInThread<
     if (!threadCursorPath || !info) {
       return;
     }
-    const durableDir = path.dirname(threadCursorPath);
-    if (!fs.existsSync(path.join(durableDir, 'main.jsonl'))) {
-      return;
-    }
     const existing = readSessionCursorAtPath(threadCursorPath);
     if (existing) {
       const wantThreadId = info.threadId?.trim();
@@ -654,6 +694,10 @@ export async function streamOrchestratorTurnInThread<
       }
       return;
     }
+    const durableDir = path.dirname(threadCursorPath);
+    if (!fs.existsSync(path.join(durableDir, 'main.jsonl'))) {
+      return;
+    }
     if (info.messageId?.trim()) {
       advanceSessionCursorAtPath(threadCursorPath, {
         lastMessageId: info.messageId.trim(),
@@ -663,54 +707,15 @@ export async function streamOrchestratorTurnInThread<
       });
     }
   };
-  const buildLifecycleCallbacks = (): StreamingCardLifecycleCallbacks | undefined => {
-    if (!activeStreamsPath) {
-      return undefined;
-    }
-    const streamKey = `bound_group:${options.projectId}:${options.canonicalThreadId}`;
-    let startedAtIso: string | undefined;
-    let recordedMessageId: string | undefined;
-    return {
-      onStreamOpened: (info) => {
-        const nowIso = new Date().toISOString();
-        startedAtIso = startedAtIso ?? nowIso;
-        if (info.messageId) {
-          recordedMessageId = info.messageId;
-        }
-        upsertActiveStreamAtPath(activeStreamsPath, {
-          key: streamKey,
-          scope: 'bound_group',
-          projectId: options.projectId,
-          threadId: options.canonicalThreadId,
-          ...(options.chatId ? { chatId: options.chatId } : {}),
-          cardId: info.cardId,
-          ...(recordedMessageId ? { messageId: recordedMessageId } : {}),
-          lastSequence: Math.max(1, info.sequence),
-          startedAt: startedAtIso,
-          updatedAt: nowIso,
-        });
-      },
-      onStreamSequenceUpdated: (info) => {
-        const nowIso = new Date().toISOString();
-        startedAtIso = startedAtIso ?? nowIso;
-        upsertActiveStreamAtPath(activeStreamsPath, {
-          key: streamKey,
-          scope: 'bound_group',
-          projectId: options.projectId,
-          threadId: options.canonicalThreadId,
-          ...(options.chatId ? { chatId: options.chatId } : {}),
-          cardId: info.cardId,
-          ...(recordedMessageId ? { messageId: recordedMessageId } : {}),
-          lastSequence: Math.max(1, info.sequence),
-          startedAt: startedAtIso,
-          updatedAt: nowIso,
-        });
-      },
-      onStreamClosed: (info) => {
-        removeActiveStreamAtPath(activeStreamsPath, { cardId: info.cardId });
-      },
-    };
-  };
+  const buildLifecycleCallbacks = (): StreamingCardLifecycleCallbacks | undefined =>
+    createActiveStreamLifecycleCallbacks({
+      activeStreamsPath,
+      key: `bound_group:${options.projectId}:${options.canonicalThreadId}`,
+      scope: 'bound_group',
+      projectId: options.projectId,
+      threadId: options.canonicalThreadId,
+      ...(options.chatId ? { chatId: options.chatId } : {}),
+    });
 
   // Legacy single-turn mode when no quiescent registry/orchestrator is supplied.
   if (!registry || !orchestrator) {

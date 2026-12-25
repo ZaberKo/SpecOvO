@@ -20,9 +20,15 @@ import {
 import {
   BotControlServer,
   FeishuBotSessionManager,
+  SPECOVO_BOT_USAGE,
   createSpecovoWorkflowRuntime,
   deriveTaskSlugFromPrompt,
+  detectArchivedChangeFolderName,
   executeScopedControlBash,
+  extractThreadPrefixedRootMessageId,
+  normalizeFeishuThreadContainerId,
+  parseStageArgs,
+  readWorkflowTasksMarkdown,
 } from '../../src/workflow/index.js';
 import { createWorkflowTestSandbox } from './helpers.js';
 
@@ -2068,4 +2074,131 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
     }
     await expect(fs.access(sockPath)).rejects.toThrow();
   }, 25_000);
+
+  it('isolates instance-scoped auxStopHandler across concurrent runtimes, prunes per-workflow maps on terminal closeout, and shares specovo-bot protocol helpers', async () => {
+    expect(SPECOVO_BOT_USAGE).toContain(
+      'card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]',
+    );
+    expect(parseStageArgs(['apply', '--note', 'Implementing tasks'])).toEqual({
+      ok: true,
+      stage: 'apply',
+      note: 'Implementing tasks',
+    });
+    expect(parseStageArgs(['invalid-stage']).ok).toBe(false);
+    expect(normalizeFeishuThreadContainerId('thread_om_root_1')).toBe('om_root_1');
+    expect(normalizeFeishuThreadContainerId('omt_123')).toBe('omt_123');
+    expect(extractThreadPrefixedRootMessageId('thread_om_root_1')).toBe('om_root_1');
+    expect(extractThreadPrefixedRootMessageId('omt_123')).toBeUndefined();
+
+    const sbA = await createWorkflowTestSandbox({
+      projectId: 'iso-a',
+      baseBranch: 'main',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+    const sbB = await createWorkflowTestSandbox({
+      projectId: 'iso-b',
+      baseBranch: 'main',
+      initialized: true,
+      maintainers: ['ou_maint_b'],
+      members: [],
+    });
+
+    let auxCallsA = 0;
+    let auxCallsB = 0;
+    const runtimeA = createSpecovoWorkflowRuntime({
+      store: sbA.store,
+      getClient: () => sbA.feishu.client,
+      models: sbA.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+      auxStopHandler: async () => {
+        auxCallsA += 1;
+        return { toast: { type: 'info', content: 'Stopped on runtime A' } };
+      },
+    });
+    const runtimeB = createSpecovoWorkflowRuntime({
+      store: sbB.store,
+      getClient: () => sbB.feishu.client,
+      models: sbB.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+      auxStopHandler: async () => {
+        auxCallsB += 1;
+        return { toast: { type: 'info', content: 'Stopped on runtime B' } };
+      },
+    });
+
+    try {
+      // 1. `stream.stop` on runtimeA invokes ONLY runtimeA's injected auxStopHandler (zero global Set cross-talk).
+      const stopResA = await runtimeA.handleCardAction({
+        operator: { open_id: 'ou_admin_root' },
+        action: {
+          value: {
+            action: STREAMING_CARD_ACTIONS.STOP,
+            scope: 'dm',
+            openId: 'ou_admin_root',
+          },
+        },
+      });
+      expect(stopResA.toast?.content).toBe('Stopped on runtime A');
+      expect(auxCallsA).toBe(1);
+      expect(auxCallsB).toBe(0);
+
+      // 2. Archive tasks.md helpers in `change-package.ts` resolve archived folders cleanly.
+      const archiveDir = path.join(
+        sbA.targetRepoPath,
+        'spec',
+        'changes',
+        'archive',
+        '2026-12-26-prune-check',
+      );
+      await fs.mkdir(archiveDir, { recursive: true });
+      await fs.writeFile(path.join(archiveDir, 'tasks.md'), '- [x] 1.1 Done\n', 'utf8');
+      expect(await detectArchivedChangeFolderName(sbA.targetRepoPath, 'prune-check')).toBe(
+        '2026-12-26-prune-check',
+      );
+      const archivedMd = await readWorkflowTasksMarkdown(
+        sbA.targetRepoPath,
+        path.join(sbA.tempRoot, 'nonexistent-wt'),
+        'prune-check',
+      );
+      expect(archivedMd).toEqual({ found: true, content: '- [x] 1.1 Done\n' });
+
+      // 3. Terminal closeout (`abandonTask` and `finishWorkflow`) prunes `progressCards` and `threadAnchors`.
+      await runtimeA.gate.startWorkflowIntake({
+        projectId: 'iso-a',
+        slug: 'abandon-prune',
+        threadId: 'omt_prune_1',
+        rootMessageId: 'om_prune_root_1',
+        requesterId: 'ou_maint_a',
+      });
+      expect(runtimeA.gate.getProgressCard('iso-a', 'abandon-prune')).toBeDefined();
+      expect(runtimeA.gate.getThreadAnchor('iso-a', 'abandon-prune')).toBe('om_prune_root_1');
+
+      await runtimeA.gate.abandonTask('iso-a', 'abandon-prune', 'ou_maint_a');
+      expect(runtimeA.gate.getProgressCard('iso-a', 'abandon-prune')).toBeUndefined();
+      expect(runtimeA.gate.getThreadAnchor('iso-a', 'abandon-prune')).toBeUndefined();
+
+      await runtimeA.gate.startWorkflowIntake({
+        projectId: 'iso-a',
+        slug: 'merge-prune',
+        threadId: 'omt_prune_2',
+        rootMessageId: 'om_prune_root_2',
+        requesterId: 'ou_maint_a',
+      });
+      expect(runtimeA.gate.getProgressCard('iso-a', 'merge-prune')).toBeDefined();
+      expect(runtimeA.gate.getThreadAnchor('iso-a', 'merge-prune')).toBe('om_prune_root_2');
+
+      await runtimeA.gate.finishWorkflow({
+        projectId: 'iso-a',
+        slug: 'merge-prune',
+        operatorId: 'ou_maint_a',
+      });
+      expect(runtimeA.gate.getProgressCard('iso-a', 'merge-prune')).toBeUndefined();
+      expect(runtimeA.gate.getThreadAnchor('iso-a', 'merge-prune')).toBeUndefined();
+    } finally {
+      await runtimeA.dispose();
+      await runtimeB.dispose();
+    }
+  });
 });

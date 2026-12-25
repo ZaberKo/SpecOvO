@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { BACKGROUND_CONTEXT, withAbortSignal } from '@earendil-works/chord/context';
 import { contentText, type Models } from '@earendil-works/pi-ai';
 import {
@@ -35,7 +33,11 @@ import {
 } from '../agents/prompts.js';
 import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
-import { resolveThreadDurableDirectory } from '../agents/types.js';
+import {
+  BwrapSandbox,
+  type BwrapBuildOptions,
+  type BwrapCommandSpec,
+} from '../execution/index.js';
 import {
   STREAMING_CARD_ACTIONS,
   StreamingReplyCardSession,
@@ -45,7 +47,6 @@ import {
 import {
   formatToolBlock,
   type DisplayPathRoots,
-  type StreamingCardLifecycleCallbacks,
   type StreamingTurnEventHandler,
 } from '../feishu/cards/streaming-card.js';
 import type { DirectMessageEvent } from '../feishu/gateway/router.js';
@@ -57,18 +58,30 @@ import type {
   UnboundGroupTurn,
 } from '../feishu/types.js';
 import {
-  assertPathWithinBoundary,
-  atomicWriteFileSync,
+  encodeDurableSessionKey,
   resolveEffectiveConfigFromLayers,
   resolvePackagedLarkCliBinary,
   type ResolvedWorkflowRoleConfig,
   type SpecovoStore,
 } from '../storage/index.js';
 import type { BotControlServer, BotTurnTokenPayload } from './bot-control.js';
-import { registerAuxStreamingStopHandler } from './thread-messaging.js';
+import {
+  createActiveStreamLifecycleCallbacks,
+  normalizeFeishuThreadContainerId,
+  supportsStreamingCards,
+} from './thread-messaging.js';
 import type { WorkflowLogger } from './types.js';
+import {
+  createScopedUnboundMemoryTools,
+  migrateAndCleanupUnboundChatSessions,
+  type TrackedUnboundSessionEntry,
+} from './unbound-session-migration.js';
 
-const execFileAsync = promisify(execFile);
+export {
+  createScopedUnboundMemoryTools,
+  migrateAndCleanupUnboundChatSessions,
+  resolveScopedUnboundMemoryPath,
+} from './unbound-session-migration.js';
 
 export interface FeishuBotSessionManagerOptions {
   readonly store: SpecovoStore;
@@ -114,21 +127,16 @@ interface ActiveBotStreamingEntry {
   readonly streamSession: StreamingReplyCardSession;
 }
 
-function supportsStreamingCards(client: FeishuSdkClient): boolean {
-  const cardkit = (client as Partial<FeishuSdkClient>).cardkit?.v1;
-  return (
-    typeof cardkit?.card?.create === 'function' &&
-    typeof cardkit?.card?.update === 'function' &&
-    typeof cardkit?.card?.settings === 'function' &&
-    typeof cardkit?.cardElement?.content === 'function'
-  );
-}
-
 function extractBotToolResultText(result: ToolExecutionResult): string {
   const parts: string[] = [];
   if (Array.isArray(result.output)) {
     for (const item of result.output) {
-      if (item && typeof item === 'object' && item.type === 'text' && typeof item.text === 'string') {
+      if (
+        item &&
+        typeof item === 'object' &&
+        item.type === 'text' &&
+        typeof item.text === 'string'
+      ) {
         parts.push(item.text);
       }
     }
@@ -146,29 +154,19 @@ function extractBotToolResultText(result: ToolExecutionResult): string {
   return '';
 }
 
-function encodeSessionKey(raw: string): string {
-  return Buffer.from(raw, 'utf8').toString('base64url');
-}
-
-function decodeSessionKey(encoded: string): string | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) {
-    return undefined;
-  }
-  try {
-    const raw = Buffer.from(encoded, 'base64url').toString('utf8');
-    if (Buffer.from(raw, 'utf8').toString('base64url') !== encoded) {
-      return undefined;
-    }
-    return raw;
-  } catch {
-    return undefined;
-  }
-}
-
 async function isRegularFile(filePath: string): Promise<boolean> {
   try {
     const stat = await fs.stat(filePath);
     return stat.isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
   } catch {
     return false;
   }
@@ -212,12 +210,97 @@ function resolveOrchestratorModel(
   };
 }
 
+class ControlPlaneBwrapSandbox extends BwrapSandbox {
+  private readonly hasGlobalLarkHome: boolean;
+  private readonly globalLarkHomeDir: string;
+  private readonly explicitTurnEnv: Readonly<Record<string, string>>;
+
+  public constructor(params: {
+    readonly hasGlobalLarkHome: boolean;
+    readonly globalLarkHomeDir: string;
+    readonly explicitTurnEnv: Readonly<Record<string, string>>;
+  }) {
+    super();
+    this.hasGlobalLarkHome = params.hasGlobalLarkHome;
+    this.globalLarkHomeDir = params.globalLarkHomeDir;
+    this.explicitTurnEnv = params.explicitTurnEnv;
+  }
+
+  public override async buildCommandSpec(
+    options: BwrapBuildOptions,
+  ): Promise<BwrapCommandSpec> {
+    const spec = await super.buildCommandSpec(options);
+    const resolvedSpecovoHome = path.resolve(options.specovoHome);
+
+    if (this.hasGlobalLarkHome) {
+      let alreadyMounted = false;
+      for (let i = 0; i < spec.args.length - 2; i += 1) {
+        if (
+          (spec.args[i] === '--bind' || spec.args[i] === '--bind-try') &&
+          spec.args[i + 2] === this.globalLarkHomeDir
+        ) {
+          alreadyMounted = true;
+          break;
+        }
+      }
+      if (!alreadyMounted) {
+        for (let i = spec.args.length - 2; i >= 0; i -= 1) {
+          if (
+            spec.args[i] === '--remount-ro' &&
+            spec.args[i + 1] === resolvedSpecovoHome
+          ) {
+            spec.args.splice(
+              i,
+              0,
+              '--bind-try',
+              this.globalLarkHomeDir,
+              this.globalLarkHomeDir,
+            );
+            spec.mounts.push({
+              kind: 'bind',
+              src: this.globalLarkHomeDir,
+              dest: this.globalLarkHomeDir,
+            });
+            break;
+          }
+        }
+      }
+      if (this.explicitTurnEnv.HOME === undefined) {
+        spec.env.HOME = this.globalLarkHomeDir;
+      }
+      if (this.explicitTurnEnv.XDG_DATA_HOME === undefined) {
+        spec.env.XDG_DATA_HOME = path.join(this.globalLarkHomeDir, '.local', 'share');
+      }
+      if (this.explicitTurnEnv.XDG_CONFIG_HOME === undefined) {
+        spec.env.XDG_CONFIG_HOME = path.join(this.globalLarkHomeDir, '.config');
+      }
+    } else if (this.explicitTurnEnv.HOME === undefined) {
+      spec.env.HOME = '/tmp';
+    }
+
+    if (spec.env.LANG === undefined) {
+      spec.env.LANG = process.env.LANG ?? 'C.UTF-8';
+    }
+    const packagedLarkCli = resolvePackagedLarkCliBinary();
+    if (packagedLarkCli) {
+      const larkCliBinDir = path.dirname(packagedLarkCli);
+      const pathEntries = (spec.env.PATH ?? process.env.PATH ?? '')
+        .split(path.delimiter)
+        .map((segment) => segment.trim())
+        .filter((segment) => segment.length > 0 && segment !== larkCliBinDir);
+      spec.env.PATH = [larkCliBinDir, ...pathEntries].join(path.delimiter);
+    }
+
+    return spec;
+  }
+}
+
 /**
- * Executes a `specovo-bot` bash command inside an outer Linux `bwrap` sandbox:
+ * Executes a `specovo-bot` bash command inside the `BwrapSandbox` outer Linux `bwrap` sandbox:
  * - Root filesystem is strictly read-only (`--ro-bind / /`)
  * - Fresh `--tmpfs /tmp` with ONLY the host-signed `SPECOVO_BOT_SOCK` bind-mounted
- * - Entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `durable/`)
- *   and host `~/.pi` (`~/.pi/agent/auth.json`) are masked by read-only `tmpfs`
+ * - Entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `durable/`, sibling `run/*`, `projects/*`)
+ *   plus host `~/.pi`, `$PI_CODING_AGENT_DIR`, and host `lark-cli` credential stores are masked by read-only `tmpfs`
  * - Fails closed if `bwrap` cannot run (never falls back to unsandboxed host `/bin/bash`).
  */
 export async function executeScopedControlBash(params: {
@@ -227,156 +310,54 @@ export async function executeScopedControlBash(params: {
   readonly timeoutMs?: number;
 }): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const hostHome = os.homedir();
-  const piDir = path.join(hostHome, '.pi');
   const resolvedSpecovoHome = path.resolve(params.specovoHome);
-  const runDir = path.join(resolvedSpecovoHome, 'run');
-  const workflowSkillsDir = path.join(resolvedSpecovoHome, 'skills', 'workflow');
   const globalLarkHomeDir = path.join(resolvedSpecovoHome, 'lark-home');
-  const resolvedSock = params.turnEnv.SPECOVO_BOT_SOCK
-    ? path.resolve(params.turnEnv.SPECOVO_BOT_SOCK)
-    : undefined;
-  const isPathInside = (candidate: string, boundary: string): boolean => {
-    const resolvedBoundary = path.resolve(boundary);
-    if (candidate === resolvedBoundary) return true;
-    const prefix = resolvedBoundary.endsWith(path.sep)
-      ? resolvedBoundary
-      : `${resolvedBoundary}${path.sep}`;
-    return candidate.startsWith(prefix);
-  };
-  let canBindSock = false;
-  if (
-    resolvedSock &&
-    resolvedSock.endsWith('.sock') &&
-    (isPathInside(resolvedSock, runDir) ||
-      isPathInside(resolvedSock, os.tmpdir()) ||
-      isPathInside(resolvedSock, '/tmp')) &&
-    (!isPathInside(resolvedSock, resolvedSpecovoHome) || isPathInside(resolvedSock, runDir))
-  ) {
-    try {
-      await fs.access(resolvedSock);
-      canBindSock = true;
-    } catch {
-      // Missing socket will cleanly fail inside specovo-bot.
-    }
-  }
+  const hasGlobalLarkHome = await pathExists(globalLarkHomeDir);
 
-  let hasGlobalLarkHome = false;
-  try {
-    await fs.access(globalLarkHomeDir);
-    hasGlobalLarkHome = true;
-  } catch {
-    // Absent on host; fall back to /tmp as HOME.
-  }
-
-  const bwrapArgs: string[] = [
-    '--die-with-parent',
-    '--ro-bind',
-    '/',
-    '/',
-    '--bind',
-    '/proc',
-    '/proc',
-    '--dev',
-    '/dev',
-    '--tmpfs',
-    '/tmp',
-    '--tmpfs',
-    resolvedSpecovoHome,
-    // Expose read-only `skills/workflow`, optional `lark-home`, and the single `SPECOVO_BOT_SOCK`
-    // socket file inside the masked SPECOVO_HOME BEFORE remounting SPECOVO_HOME read-only, while
-    // `.env`, `auth.json`, `config.jsonc`, `feishu.jsonc`, `durable/`, sibling `run/*`, and
-    // `projects/*` remain invisible.
-    '--ro-bind-try',
-    workflowSkillsDir,
-    workflowSkillsDir,
-    '--bind-try',
-    globalLarkHomeDir,
-    globalLarkHomeDir,
-    ...(canBindSock && resolvedSock ? ['--bind', resolvedSock, resolvedSock] : []),
-    '--remount-ro',
-    resolvedSpecovoHome,
-  ];
-
-  // Also mask host `~/.pi` and host `lark-cli` credential stores when present on disk.
-  const hostSecretDirs = [
-    piDir,
+  const additionalMaskedPaths = [
+    path.join(hostHome, '.pi'),
     path.join(hostHome, '.lark-cli'),
     path.join(hostHome, '.local', 'share', 'lark-cli'),
     path.join(hostHome, '.config', 'lark-cli'),
   ];
   const customPiDir = process.env.PI_CODING_AGENT_DIR?.trim();
   if (customPiDir) {
-    hostSecretDirs.push(path.resolve(customPiDir));
-  }
-  const maskedSet = new Set<string>([resolvedSpecovoHome]);
-  for (const dir of hostSecretDirs) {
-    const resolvedDir = path.resolve(dir);
-    if (maskedSet.has(resolvedDir)) {
-      continue;
-    }
-    maskedSet.add(resolvedDir);
-    try {
-      await fs.access(resolvedDir);
-      bwrapArgs.push('--tmpfs', resolvedDir, '--remount-ro', resolvedDir);
-    } catch {
-      // Absent on host; nothing to mask.
-    }
+    additionalMaskedPaths.push(path.resolve(customPiDir));
   }
 
-  bwrapArgs.push('--chdir', '/tmp', '--', '/bin/bash', '-c', params.command);
+  const sandbox = new ControlPlaneBwrapSandbox({
+    hasGlobalLarkHome,
+    globalLarkHomeDir,
+    explicitTurnEnv: params.turnEnv,
+  });
 
-  const safeEnv: Record<string, string> = {
-    HOME: hasGlobalLarkHome ? globalLarkHomeDir : '/tmp',
-    ...(hasGlobalLarkHome
-      ? {
-          XDG_DATA_HOME: path.join(globalLarkHomeDir, '.local', 'share'),
-          XDG_CONFIG_HOME: path.join(globalLarkHomeDir, '.config'),
-        }
-      : {}),
-    LANG: process.env.LANG ?? 'C.UTF-8',
-    GIT_TERMINAL_PROMPT: '0',
-    ...params.turnEnv,
-  };
-  const packagedLarkCli = resolvePackagedLarkCliBinary();
-  if (packagedLarkCli) {
-    const larkCliBinDir = path.dirname(packagedLarkCli);
-    const pathEntries = (safeEnv.PATH ?? process.env.PATH ?? '')
-      .split(path.delimiter)
-      .map((segment) => segment.trim())
-      .filter((segment) => segment.length > 0 && segment !== larkCliBinDir);
-    safeEnv.PATH = [larkCliBinDir, ...pathEntries].join(path.delimiter);
-  }
   try {
-    const { stdout, stderr } = await execFileAsync('/usr/bin/bwrap', bwrapArgs, {
+    const res = await sandbox.executeBash({
+      specovoHome: resolvedSpecovoHome,
+      callerRole: 'orchestrator',
+      command: params.command,
       cwd: '/tmp',
-      env: safeEnv,
-      timeout: params.timeoutMs ?? 120_000,
-      maxBuffer: 2 * 1024 * 1024,
+      extraEnv: params.turnEnv,
+      additionalMaskedPaths,
+      timeoutMs: params.timeoutMs ?? 120_000,
     });
-    return { stdout, stderr, exitCode: 0 };
-  } catch (err) {
-    const e = err as { stdout?: string; stderr?: string; code?: number | string; message?: string };
     return {
-      stdout: typeof e.stdout === 'string' ? e.stdout : '',
-      stderr: typeof e.stderr === 'string' ? e.stderr : (e.message ?? String(err)),
-      exitCode: typeof e.code === 'number' ? e.code : 1,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      exitCode: res.exitCode,
+    };
+  } catch (err) {
+    return {
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+      exitCode: 1,
     };
   }
 }
 
 /**
  * Unified `pi-durable` session manager for `Global Admin` Bot DMs and unbound-group
- * Group `Maintainer` initialization threads:
- * - **Bot DM (`p2p`)**: Only verified `feishu.jsonc` `globalAdmins` open persistent
- *   `pi-durable` sessions under `SPECOVO_HOME/durable/dm/<base64url(openId)>/`.
- *   Non-`Global Admin` DMs receive an immediate concise non-LLM redirect pointing to
- *   `@<actual-bot-name>` in their project group without creating any DM durable files.
- * - **Unbound Group**: Verified Group `Maintainer`s chat in ephemeral sessions under
- *   `SPECOVO_HOME/durable/unbound/<base64url(chatId:threadId)>/`, which are cleaned up
- *   as soon as `specovo-bot init` binds the group.
- * - **True-Idle Eviction & Dynamic `cwd` Re-Anchoring**: Respects `workflow.idleTimeoutMinutes`
- *   (evicting idle sessions cleanly from memory) and updates `conversation.configure({ cwd })`
- *   on wake for seamless host migration.
+ * Group `Maintainer` initialization threads.
  */
 export class FeishuBotSessionManager {
   private readonly store: SpecovoStore;
@@ -396,7 +377,7 @@ export class FeishuBotSessionManager {
   private readonly activeStreamingEntries = new Map<string, ActiveBotStreamingEntry>();
   private readonly unboundSessionsByChat = new Map<
     string,
-    Map<string, { readonly key: string; readonly threadId: string; readonly storageDir: string }>
+    Map<string, TrackedUnboundSessionEntry>
   >();
   private readonly unregisterStopHandler: () => void;
   private workflowSkillsDir: string | undefined;
@@ -411,7 +392,7 @@ export class FeishuBotSessionManager {
     this.idleTimeoutMsOverride = options.idleTimeoutMs;
     this.foldRegistry = options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
     this.logger = options.logger;
-    this.unregisterStopHandler = registerAuxStreamingStopHandler((event) =>
+    this.unregisterStopHandler = this.botControl.registerAuxStopHandler((event) =>
       this.tryHandleStreamingStopAction(event),
     );
   }
@@ -463,9 +444,19 @@ export class FeishuBotSessionManager {
       return;
     }
     const timer = setTimeout(() => {
-      if (session.activeTurns === 0 && this.sessions.get(session.key) === session) {
-        void this.closeSession(session.key);
+      if (session.idleTimer !== timer) {
+        return;
       }
+      session.idleTimer = undefined;
+      void this.enqueue(session.key, async () => {
+        if (
+          session.idleTimer === undefined &&
+          session.activeTurns === 0 &&
+          this.sessions.get(session.key) === session
+        ) {
+          await this.closeSession(session.key);
+        }
+      });
     }, timeoutMs);
     timer.unref?.();
     session.idleTimer = timer;
@@ -488,48 +479,6 @@ export class FeishuBotSessionManager {
         this.sessionQueues.delete(key);
       }
     });
-  }
-
-  private resolveScopedUnboundMemoryPath(
-    chatId: string,
-    rawPath: string,
-  ): { ok: true; projectId: string; memoryPath: string } | { ok: false; error: string } {
-    const bound = this.store.findProjectByChatId(chatId);
-    if (!bound) {
-      return {
-        ok: false,
-        error:
-          'Project MEMORY.md is not available yet. Run `specovo-bot init <project> [--repo <git-url>]` first.',
-      };
-    }
-
-    const trimmed = rawPath.trim();
-    if (!trimmed || trimmed.includes('\0')) {
-      return {
-        ok: false,
-        error: 'Invalid path: use "MEMORY.md" to access the newly initialized project memory file.',
-      };
-    }
-
-    const memoryPath = assertPathWithinBoundary(
-      this.store.paths.projectDir(bound.name),
-      this.store.paths.projectMemoryPath(bound.name),
-    );
-    const isAllowed =
-      trimmed === 'MEMORY.md' ||
-      trimmed === './MEMORY.md' ||
-      (path.isAbsolute(trimmed) && path.resolve(trimmed) === path.resolve(memoryPath));
-
-    if (!isAllowed) {
-      return {
-        ok: false,
-        error:
-          'Access denied: file tools in an initialization thread are strictly scoped to the newly initialized project\'s `MEMORY.md` (use path "MEMORY.md").',
-      };
-    }
-
-    this.store.ensureProjectMemoryFile(bound.name);
-    return { ok: true, projectId: bound.name, memoryPath };
   }
 
   private async getOrOpenSession(params: {
@@ -585,122 +534,12 @@ export class FeishuBotSessionManager {
       },
     });
 
-    const tools: ToolRegistration[] = [bashTool];
-
-    if (params.unboundChatId) {
-      const chatId = params.unboundChatId;
-
-      const scopedReadTool = defineTool({
-        name: 'read',
-        description:
-          'Read the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
-        parameters: Type.Object({
-          path: Type.String({ minLength: 1 }),
-          offset: Type.Optional(Type.Integer({ minimum: 1 })),
-          limit: Type.Optional(Type.Integer({ minimum: 1 })),
-        }),
-        execute: async (rawArgs) => {
-          const args = rawArgs as { path: string; offset?: number; limit?: number };
-          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
-          if (!resolved.ok) {
-            return { output: [{ type: 'text', text: resolved.error }], isError: true };
-          }
-          const content = await fs.readFile(resolved.memoryPath, 'utf8');
-          const lines = content.split('\n');
-          const start = args.offset ? Math.max(0, args.offset - 1) : 0;
-          const end = args.limit ? start + args.limit : lines.length;
-          return {
-            output: [{ type: 'text', text: lines.slice(start, end).join('\n') }],
-            isError: false,
-          };
-        },
-      });
-
-      const scopedWriteTool = defineTool({
-        name: 'write',
-        description:
-          'Write or update the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
-        parameters: Type.Object({
-          path: Type.String({ minLength: 1 }),
-          content: Type.String(),
-        }),
-        execute: async (rawArgs) => {
-          const args = rawArgs as { path: string; content: string };
-          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
-          if (!resolved.ok) {
-            return { output: [{ type: 'text', text: resolved.error }], isError: true };
-          }
-          atomicWriteFileSync(resolved.memoryPath, args.content, { mode: 0o600 });
-          return {
-            output: [{ type: 'text', text: 'Updated MEMORY.md.' }],
-            isError: false,
-          };
-        },
-      });
-
-      const scopedEditTool = defineTool({
-        name: 'edit',
-        description:
-          'Edit the newly initialized project\'s shared MEMORY.md right after `specovo-bot init` binds this group (pass path "MEMORY.md").',
-        parameters: Type.Object({
-          path: Type.String({ minLength: 1 }),
-          edits: Type.Optional(
-            Type.Array(
-              Type.Object({
-                oldText: Type.String({ minLength: 1 }),
-                newText: Type.String(),
-              }),
-              { minItems: 1 },
-            ),
-          ),
-          oldText: Type.Optional(Type.String({ minLength: 1 })),
-          newText: Type.Optional(Type.String()),
-        }),
-        execute: async (rawArgs) => {
-          const args = rawArgs as {
-            path: string;
-            edits?: Array<{ oldText: string; newText: string }>;
-            oldText?: string;
-            newText?: string;
-          };
-          const resolved = this.resolveScopedUnboundMemoryPath(chatId, args.path);
-          if (!resolved.ok) {
-            return { output: [{ type: 'text', text: resolved.error }], isError: true };
-          }
-          const editList =
-            args.edits && args.edits.length > 0
-              ? args.edits
-              : args.oldText !== undefined && args.newText !== undefined
-                ? [{ oldText: args.oldText, newText: args.newText }]
-                : [];
-          if (editList.length === 0) {
-            return {
-              output: [{ type: 'text', text: 'Missing edits (provide `edits` or `oldText` + `newText`).' }],
-              isError: true,
-            };
-          }
-          let updated = await fs.readFile(resolved.memoryPath, 'utf8');
-          for (const item of editList) {
-            const idx = updated.indexOf(item.oldText);
-            if (idx === -1) {
-              return {
-                output: [{ type: 'text', text: 'Target text not found in MEMORY.md.' }],
-                isError: true,
-              };
-            }
-            updated =
-              updated.slice(0, idx) + item.newText + updated.slice(idx + item.oldText.length);
-          }
-          atomicWriteFileSync(resolved.memoryPath, updated, { mode: 0o600 });
-          return {
-            output: [{ type: 'text', text: 'Edited MEMORY.md.' }],
-            isError: false,
-          };
-        },
-      });
-
-      tools.push(scopedReadTool, scopedWriteTool, scopedEditTool);
-    }
+    const tools: ToolRegistration[] = [
+      bashTool,
+      ...(params.unboundChatId
+        ? createScopedUnboundMemoryTools(this.store, params.unboundChatId)
+        : []),
+    ];
 
     const toolStartTimes = new Map<string, number>();
     const buildSessionPathRoots = (): DisplayPathRoots => {
@@ -808,7 +647,10 @@ export class FeishuBotSessionManager {
           const eff = resolveEffectiveConfigFromLayers({
             globalConfig: this.store.readGlobalConfig(),
           });
-          const resolved = resolveOrchestratorModel(this.models, eff.workflow.orchestrator).models;
+          const resolved = resolveOrchestratorModel(
+            this.models,
+            eff.workflow.orchestrator,
+          ).models;
           return withStreamingTurnObserver(
             resolved,
             () => sessionRef.current?.currentTurnEventHandler,
@@ -820,7 +662,8 @@ export class FeishuBotSessionManager {
           const eff = resolveEffectiveConfigFromLayers({
             globalConfig: this.store.readGlobalConfig(),
           });
-          return resolveWorkflowRoleRuntimeOptions(eff.workflow.orchestrator).harnessSettings;
+          return resolveWorkflowRoleRuntimeOptions(eff.workflow.orchestrator)
+            .harnessSettings;
         },
         env: () => new NodeExecutionEnv({ cwd: sessionRef.current?.cwd ?? cwd }),
       },
@@ -901,7 +744,6 @@ export class FeishuBotSessionManager {
     const turnAbortController = new AbortController();
     session.activeAbortController = turnAbortController;
 
-    // Refresh model, runtime options, and cwd on every turn for Global Config Card updates and host migrations.
     const effective = resolveEffectiveConfigFromLayers({
       globalConfig: this.store.readGlobalConfig(),
     });
@@ -914,8 +756,12 @@ export class FeishuBotSessionManager {
         {
           cwd: session.cwd,
           model: modelRef,
-          ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
-          ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
+          ...(runtimeOpts.thinkingLevel
+            ? { thinkingLevel: runtimeOpts.thinkingLevel }
+            : {}),
+          ...(runtimeOpts.maxTurns !== undefined
+            ? { maxTurns: runtimeOpts.maxTurns }
+            : {}),
           instructions,
         },
         BACKGROUND_CONTEXT,
@@ -936,7 +782,9 @@ export class FeishuBotSessionManager {
       }
       if (settled.status !== 'done' || settled.type !== 'input') {
         const reason =
-          'reason' in settled && typeof settled.reason === 'string' && settled.reason.trim()
+          'reason' in settled &&
+          typeof settled.reason === 'string' &&
+          settled.reason.trim()
             ? settled.reason.trim()
             : `status=${settled.status}`;
         const detail =
@@ -965,7 +813,8 @@ export class FeishuBotSessionManager {
           return { text: '', interrupted: true };
         }
         const detail =
-          typeof message.errorMessage === 'string' && message.errorMessage.trim().length > 0
+          typeof message.errorMessage === 'string' &&
+          message.errorMessage.trim().length > 0
             ? message.errorMessage.trim()
             : `Model turn ended with stopReason=${message.stopReason}.`;
         throw new Error(detail);
@@ -985,10 +834,6 @@ export class FeishuBotSessionManager {
     }
   }
 
-  /**
-   * Handles `[ Stop ]` (`STREAMING_CARD_ACTIONS.STOP`) callbacks targeting an active
-   * DM (`Global Admin`) or unbound-group streaming reply card.
-   */
   public async handleCardAction(
     event: FeishuCardActionTriggerEvent,
   ): Promise<FeishuCardActionResponse> {
@@ -1001,7 +846,7 @@ export class FeishuBotSessionManager {
     };
   }
 
-  private async tryHandleStreamingStopAction(
+  public async tryHandleStreamingStopAction(
     event: FeishuCardActionTriggerEvent,
   ): Promise<FeishuCardActionResponse | undefined> {
     const value = event.action?.value ?? {};
@@ -1081,10 +926,9 @@ export class FeishuBotSessionManager {
       const durableSession = this.sessions.get(entry.key);
       if (durableSession) {
         durableSession.interruptedByStop = true;
-        durableSession.activeAbortController?.abort(new Error('Interrupted by user stop request'));
-        // Race conversation.abort against a short 500ms budget so card.action.trigger always
-        // responds to Feishu well within its 3-second callback limit even if an upstream HTTP
-        // stream is slow to close.
+        durableSession.activeAbortController?.abort(
+          new Error('Interrupted by user stop request'),
+        );
         await Promise.race([
           durableSession.conversation
             .abort(BACKGROUND_CONTEXT, { background: true })
@@ -1102,11 +946,6 @@ export class FeishuBotSessionManager {
     };
   }
 
-  /**
-   * Executes a DM or unbound-group turn using the exact same CardKit 2.0 Markdown
-   * `StreamingReplyCardSession` (with running `[ Stop ]` interrupt support) used by
-   * bound project groups, falling back to plain text only on minimal mock clients.
-   */
   private async deliverStreamingTurn(params: {
     readonly sessionKey: string;
     readonly senderId: string;
@@ -1206,56 +1045,19 @@ export class FeishuBotSessionManager {
             sessionKey: params.sessionKey,
           };
 
-    const activeStreamsPath = this.store.paths.activeStreamsPath;
-    let streamStartedAtIso: string | undefined;
-    let recordedStreamMessageId: string | undefined;
-    const lifecycleCallbacks: StreamingCardLifecycleCallbacks = {
-      onStreamOpened: (info) => {
-        const nowIso = new Date().toISOString();
-        streamStartedAtIso = streamStartedAtIso ?? nowIso;
-        if (info.messageId) {
-          recordedStreamMessageId = info.messageId;
-        }
-        this.store.upsertActiveStream({
-          key: params.sessionKey,
-          scope: params.target.kind === 'dm' ? 'dm' : 'unbound_group',
-          ...(params.target.kind === 'dm'
-            ? { dmSenderId: params.target.openId }
-            : { chatId: params.target.chatId, threadId: params.target.threadId }),
-          cardId: info.cardId,
-          ...(recordedStreamMessageId ? { messageId: recordedStreamMessageId } : {}),
-          lastSequence: Math.max(1, info.sequence),
-          startedAt: streamStartedAtIso,
-          updatedAt: nowIso,
-        });
-      },
-      onStreamSequenceUpdated: (info) => {
-        const nowIso = new Date().toISOString();
-        streamStartedAtIso = streamStartedAtIso ?? nowIso;
-        this.store.upsertActiveStream({
-          key: params.sessionKey,
-          scope: params.target.kind === 'dm' ? 'dm' : 'unbound_group',
-          ...(params.target.kind === 'dm'
-            ? { dmSenderId: params.target.openId }
-            : { chatId: params.target.chatId, threadId: params.target.threadId }),
-          cardId: info.cardId,
-          ...(recordedStreamMessageId ? { messageId: recordedStreamMessageId } : {}),
-          lastSequence: Math.max(1, info.sequence),
-          startedAt: streamStartedAtIso,
-          updatedAt: nowIso,
-        });
-      },
-      onStreamClosed: (info) => {
-        if (activeStreamsPath) {
-          this.store.removeActiveStream({ cardId: info.cardId });
-        }
-      },
-    };
+    const lifecycleCallbacks = createActiveStreamLifecycleCallbacks({
+      activeStreamsPath: this.store.paths.activeStreamsPath,
+      key: params.sessionKey,
+      scope: params.target.kind === 'dm' ? 'dm' : 'unbound_group',
+      ...(params.target.kind === 'dm'
+        ? { dmSenderId: params.target.openId }
+        : { chatId: params.target.chatId, threadId: params.target.threadId }),
+    });
 
     const streamSession = new StreamingReplyCardSession(client, {
       foldRegistry: this.foldRegistry,
       stopActionPayload,
-      lifecycleCallbacks,
+      ...(lifecycleCallbacks ? { lifecycleCallbacks } : {}),
     });
     const started = await streamSession.start(
       params.target.kind === 'dm'
@@ -1350,13 +1152,6 @@ export class FeishuBotSessionManager {
     }
   }
 
-  /**
-   * Handles non-`/claim` Bot Direct Messages (`p2p`):
-   * - Non-`Global Admin` users immediately receive a concise non-LLM redirect pointing to
-   *   `@<actual-bot-name>` in their project group without creating any `durable/dm/` files.
-   * - Verified `Global Admin`s open a persistent per-user `pi-durable` session under
-   *   `SPECOVO_HOME/durable/dm/<base64url(senderId)>/`.
-   */
   public async handleDirectMessage(dm: DirectMessageEvent): Promise<string> {
     if (!this.isGlobalAdmin(dm.senderId)) {
       const redirect = buildNonAdminDmRedirectReply(this.getBotName?.());
@@ -1375,7 +1170,9 @@ export class FeishuBotSessionManager {
     const key = `dm:${dm.senderId}`;
     const dmCreateTimeMs =
       dm.createTimeMs ??
-      (Number.isFinite(Date.parse(dm.timestamp)) ? Date.parse(dm.timestamp) : Date.now());
+      (Number.isFinite(Date.parse(dm.timestamp))
+        ? Date.parse(dm.timestamp)
+        : Date.now());
     this.store.advanceDmCursor(dm.senderId, {
       lastMessageId: dm.messageId,
       lastCreateTimeMs: dmCreateTimeMs,
@@ -1384,7 +1181,9 @@ export class FeishuBotSessionManager {
 
     return this.enqueue(key, async () => {
       const botMention = formatBotMention(this.getBotName?.());
-      const storageDir = this.store.paths.dmDurableDir(encodeSessionKey(dm.senderId));
+      const storageDir = this.store.paths.dmDurableDir(
+        encodeDurableSessionKey(dm.senderId, 'openId'),
+      );
       const tokenPayload: Omit<BotTurnTokenPayload, 'exp'> = {
         scope: 'dm',
         senderId: dm.senderId,
@@ -1421,18 +1220,12 @@ export class FeishuBotSessionManager {
     });
   }
 
-  /**
-   * Handles natural-language conversation with a verified Group `Maintainer` (Group Owner
-   * or Group Admin) in an unbound Feishu group inside an ephemeral `pi-durable` session
-   * under `SPECOVO_HOME/durable/unbound/<base64url(chatId:threadId)>/`, cleaning up that
-   * chat's temporary unbound session directory once `specovo-bot init` binds the group.
-   */
   public async handleUnboundGroupTurn(turn: UnboundGroupTurn): Promise<string> {
     const key = `unbound:${turn.chatId}:${turn.threadId}`;
     return this.enqueue(key, async () => {
       const botMention = formatBotMention(this.getBotName?.());
       const storageDir = this.store.paths.unboundDurableDir(
-        encodeSessionKey(`${turn.chatId}:${turn.threadId}`),
+        encodeDurableSessionKey(`${turn.chatId}:${turn.threadId}`, 'unboundSession'),
       );
       let chatMap = this.unboundSessionsByChat.get(turn.chatId);
       if (!chatMap) {
@@ -1490,22 +1283,22 @@ export class FeishuBotSessionManager {
               const turnTimeMs = Number.isFinite(Date.parse(turn.timestamp))
                 ? Date.parse(turn.timestamp)
                 : Date.now();
-              const inferredFeishuThreadId = turn.threadId.startsWith('thread_')
-                ? turn.threadId.slice('thread_'.length)
-                : turn.threadId;
+              const inferredFeishuThreadId = normalizeFeishuThreadContainerId(
+                turn.threadId,
+              );
               this.store.advanceThreadCursor(boundNow.name, turn.threadId, {
                 lastMessageId: turn.messageId,
                 lastCreateTimeMs: turnTimeMs,
                 chatId: turn.chatId,
-                ...(inferredFeishuThreadId ? { feishuThreadId: inferredFeishuThreadId } : {}),
+                ...(inferredFeishuThreadId
+                  ? { feishuThreadId: inferredFeishuThreadId }
+                  : {}),
               });
             } catch {
               // Non-fatal cursor initialization after unbound -> bound promotion.
             }
             return {
-              text:
-                replyText.trim() ||
-                `Initialized project \`${boundNow.name}\`.`,
+              text: replyText.trim() || `Initialized project \`${boundNow.name}\`.`,
             };
           }
           return { text: replyText };
@@ -1514,11 +1307,6 @@ export class FeishuBotSessionManager {
     });
   }
 
-  /**
-   * Closes all active in-memory unbound `Harness` handles for `chatId` (flushing JSONL to disk),
-   * migrates any unbound thread durable session(s) into `projects/<boundProjectId>/durable/<base64url(threadId)>/`
-   * when `boundProjectId` is provided, and deletes the temporary `SPECOVO_HOME/durable/unbound/` directories.
-   */
   public async cleanupUnboundChatSessions(
     chatId: string,
     boundProjectId?: string,
@@ -1527,113 +1315,20 @@ export class FeishuBotSessionManager {
     if (!cleanChatId) {
       return;
     }
-    const cleanProjectId = boundProjectId?.trim() || undefined;
-    const unboundRoot = path.join(this.store.paths.globalDurableDir, 'unbound');
     const tracked = this.unboundSessionsByChat.get(cleanChatId);
     this.unboundSessionsByChat.delete(cleanChatId);
-
-    // 1. Close all active in-memory unbound Harness handles for `chatId` FIRST so all
-    //    `pi-durable` JSONL writes (`main.jsonl`, `doc-*.jsonl`) are flushed cleanly to disk.
-    const dirsToProcess = new Map<string, string | undefined>();
-    const closedKeys = new Set<string>();
-    if (tracked) {
-      for (const entry of tracked.values()) {
-        await this.closeSession(entry.key);
-        closedKeys.add(entry.key);
-        const safeDir = assertPathWithinBoundary(unboundRoot, entry.storageDir);
-        dirsToProcess.set(safeDir, entry.threadId.trim() || undefined);
-      }
-    }
-    const keyPrefix = `unbound:${cleanChatId}:`;
-    for (const key of [...this.sessions.keys()]) {
-      if (key.startsWith(keyPrefix) && !closedKeys.has(key)) {
-        const active = this.sessions.get(key);
-        await this.closeSession(key);
-        closedKeys.add(key);
-        if (active) {
-          const safeDir = assertPathWithinBoundary(unboundRoot, active.storageDir);
-          const threadId = key.slice(keyPrefix.length).trim() || undefined;
-          if (!dirsToProcess.has(safeDir)) {
-            dirsToProcess.set(safeDir, threadId);
-          }
-        }
-      }
-    }
-
-    // 2. Discover any persisted unbound directories on disk matching `${cleanChatId}:<threadId>`.
-    try {
-      const entries = await fs.readdir(unboundRoot, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) {
-          continue;
-        }
-        const decoded = decodeSessionKey(entry.name);
-        if (decoded && decoded.startsWith(`${cleanChatId}:`)) {
-          const fullDir = assertPathWithinBoundary(
-            unboundRoot,
-            path.join(unboundRoot, entry.name),
-          );
-          const threadId = decoded.slice(cleanChatId.length + 1).trim() || undefined;
-          if (!dirsToProcess.has(fullDir) || (!dirsToProcess.get(fullDir) && threadId)) {
-            dirsToProcess.set(fullDir, threadId);
-          }
-        }
-      }
-    } catch {
-      // Unbound root may not exist yet.
-    }
-
-    // 3. Migrate each unbound thread session into `projects/<boundProjectId>/durable/<base64url(threadId)>/`
-    //    BEFORE deleting the temporary unbound directory.
-    for (const [safeDir, threadId] of dirsToProcess.entries()) {
-      if (cleanProjectId && threadId) {
-        try {
-          const targetBoundDir = resolveThreadDurableDirectory(
-            this.store.homeDir,
-            cleanProjectId,
-            threadId,
-          );
-          const hasUnboundMain = await isRegularFile(path.join(safeDir, 'main.jsonl'));
-          const hasTargetMain = await isRegularFile(path.join(targetBoundDir, 'main.jsonl'));
-          if (hasUnboundMain && !hasTargetMain) {
-            await fs.mkdir(path.dirname(targetBoundDir), { recursive: true, mode: 0o700 });
-            try {
-              await fs.rename(safeDir, targetBoundDir);
-            } catch (renameErr) {
-              const code = (renameErr as NodeJS.ErrnoException)?.code;
-              if (code === 'EXDEV' || code === 'EEXIST' || code === 'ENOTEMPTY') {
-                await fs.mkdir(targetBoundDir, { recursive: true, mode: 0o700 });
-                await fs.cp(safeDir, targetBoundDir, { recursive: true, force: true });
-              } else {
-                throw renameErr;
-              }
-            }
-          }
-        } catch (error) {
-          this.logger?.warn('Failed to migrate unbound durable session to bound project', {
-            chatId: cleanChatId,
-            projectId: cleanProjectId,
-            threadId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-
-      try {
-        await fs.rm(safeDir, { recursive: true, force: true });
-      } catch (error) {
-        this.logger?.warn('Failed to clean temporary unbound durable session directory', {
-          chatId: cleanChatId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
+    await migrateAndCleanupUnboundChatSessions({
+      store: this.store,
+      chatId: cleanChatId,
+      ...(boundProjectId ? { boundProjectId } : {}),
+      ...(tracked ? { trackedEntries: tracked.values() } : {}),
+      activeSessionKeys: [...this.sessions.keys()],
+      getSessionStorageDir: (key) => this.sessions.get(key)?.storageDir,
+      closeSession: (key) => this.closeSession(key),
+      logger: this.logger,
+    });
   }
 
-  /**
-   * Inspects an existing `Global Admin` DM durable session on daemon startup, aborting
-   * any pre-crash unfinished `pi.live.run` so no cardless background replay occurs.
-   */
   public async inspectAndAbortDmStartupState(
     openId: string,
   ): Promise<{ readonly hadUnfinishedRun: boolean }> {
@@ -1641,36 +1336,36 @@ export class FeishuBotSessionManager {
     if (!cleanOpenId || !this.isGlobalAdmin(cleanOpenId)) {
       return { hadUnfinishedRun: false };
     }
-    const storageDir = this.store.paths.dmDurableDir(encodeSessionKey(cleanOpenId));
+    const storageDir = this.store.paths.dmDurableDir(
+      encodeDurableSessionKey(cleanOpenId, 'openId'),
+    );
     if (!(await isRegularFile(path.join(storageDir, 'main.jsonl')))) {
       return { hadUnfinishedRun: false };
     }
     const key = `dm:${cleanOpenId}`;
-    const botMention = formatBotMention(this.getBotName?.());
-    const instructions = buildGlobalAdminDmSystemPrompt(botMention);
-    const turnEnv = this.botControl.buildOrchestratorTurnEnv({
-      scope: 'dm',
-      senderId: cleanOpenId,
-      chatId: cleanOpenId,
-      threadId: cleanOpenId,
-      rootMessageId: cleanOpenId,
-      messageId: cleanOpenId,
+    return this.enqueue(key, async () => {
+      const botMention = formatBotMention(this.getBotName?.());
+      const instructions = buildGlobalAdminDmSystemPrompt(botMention);
+      const turnEnv = this.botControl.buildOrchestratorTurnEnv({
+        scope: 'dm',
+        senderId: cleanOpenId,
+        chatId: cleanOpenId,
+        threadId: cleanOpenId,
+        rootMessageId: cleanOpenId,
+        messageId: cleanOpenId,
+      });
+      const session = await this.getOrOpenSession({
+        key,
+        storageDir,
+        instructions,
+        initialTurnEnv: turnEnv,
+      });
+      const hadUnfinishedRun = this.pendingStartupUnfinishedKeys.delete(key);
+      this.armIdleTimer(session);
+      return { hadUnfinishedRun };
     });
-    const session = await this.getOrOpenSession({
-      key,
-      storageDir,
-      instructions,
-      initialTurnEnv: turnEnv,
-    });
-    const hadUnfinishedRun = this.pendingStartupUnfinishedKeys.delete(key);
-    this.armIdleTimer(session);
-    return { hadUnfinishedRun };
   }
 
-  /**
-   * Wakes an existing `Global Admin` DM session once on startup with `[System Recovery Notice]`
-   * when an in-flight DM turn crashed or offline DM messages arrived during downtime.
-   */
   public async recoverAdminDmSession(input: {
     readonly openId: string;
     readonly chatId?: string;
@@ -1685,7 +1380,9 @@ export class FeishuBotSessionManager {
     const key = `dm:${input.openId}`;
     return this.enqueue(key, async () => {
       const botMention = formatBotMention(this.getBotName?.());
-      const storageDir = this.store.paths.dmDurableDir(encodeSessionKey(input.openId));
+      const storageDir = this.store.paths.dmDurableDir(
+        encodeDurableSessionKey(input.openId, 'openId'),
+      );
       const effectiveChatId = input.chatId?.trim() || input.openId;
       const effectiveAnchor =
         input.missedMessages.at(-1)?.messageId ||

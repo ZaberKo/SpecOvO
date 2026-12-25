@@ -1,114 +1,16 @@
 #!/usr/bin/env node
 import net from 'node:net';
-
-interface ControlSocketResponse {
-  readonly ok: boolean;
-  readonly stdout?: string;
-  readonly stderr?: string;
-}
-
-const VALID_STAGE_VERBS = ['grill', 'plan', 'apply', 'verify', 'sync'] as const;
-type StageVerb = (typeof VALID_STAGE_VERBS)[number];
-
-const SPECOVO_BOT_USAGE = [
-  'Usage: specovo-bot <command> [options]',
-  '',
-  'Commands:',
-  '  status [--project <project>] [--workflow <slug>]',
-  '      Inspect accessible projects, current repo branch, active workflows, recent history, or a single workflow.',
-  '  card config [--project <project>]',
-  '      Send Global Config Card (Global Admin DM without --project) or Project Config Card (in-thread in bound groups).',
-  '  card dashboard [--project <project>]',
-  '      Ensure and refresh the single pinned Project Board in main chat + chat_tab Board Doc (or send Project Dashboard Card in Global Admin DM).',
-  '  card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]',
-  '      Validate ReviewSubmission JSON, publish the single-page folded Review Cloud Doc, supersede any prior pending card, and post a new in-thread Approval Card.',
-  '  init <project> [--repo <git-url>]',
-  '      Initialize/connect a project repository for this unbound group (Group Owner / Group Admin only).',
-  '  start <workflow-slug> [--base <ref>]',
-  '      Start a new workflow in this bound group thread with a semantic ASCII kebab-case slug and optional Git base ref (branch, tag, or commit; defaults to current HEAD).',
-  '  stage <grill|plan|apply|verify|sync> [--note "<short-status>"]',
-  '      Explicitly transition the active workflow stage, refresh tasks.md progress, and update the in-thread Workflow Card + Project Board.',
-  '  finish [--branch <target-branch>]',
-  '      Finalize an approved, merged workflow in this bound group thread (auto-detecting target branch and commit SHA from Git): sync Cloud Docs spec mirror, tear down worktree, detach thread, Unpin Workflow Card, refresh Project Board, and broadcast Merged delivery.',
-  '  finish --abandon [<workflow-slug>] [--project <project>]',
-  '      Abandon an unfinished workflow (this thread when <workflow-slug> is omitted, another thread in this project by <workflow-slug>, or with --project <project> in Global Admin DM): stop subagents/Herdr, delete worktree, detach thread, Unpin Workflow Card as Abandoned, and refresh Project Board.',
-].join('\n');
-
-function isValidStageVerb(value: string): value is StageVerb {
-  return (VALID_STAGE_VERBS as readonly string[]).includes(value);
-}
-
-function parseStageArgs(
-  args: readonly string[],
-): { ok: true; stage: StageVerb; note?: string } | { ok: false; error: string } {
-  let stage: StageVerb | undefined;
-  let note: string | undefined;
-
-  for (let i = 0; i < args.length; ) {
-    const token = args[i]!;
-    if (token === '--note') {
-      const val = args[i + 1]?.trim();
-      if (!val) {
-        return { ok: false, error: 'Missing value for --note' };
-      }
-      note = val;
-      i += 2;
-      continue;
-    }
-    if (token.startsWith('--note=')) {
-      const val = token.slice('--note='.length).trim();
-      if (!val) {
-        return { ok: false, error: 'Missing value for --note=' };
-      }
-      note = val;
-      i += 1;
-      continue;
-    }
-    if (token.startsWith('-')) {
-      return {
-        ok: false,
-        error: `Unsupported option "${token}". Usage: specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]`,
-      };
-    }
-    if (!stage) {
-      const normalized = token.trim().toLowerCase();
-      if (!isValidStageVerb(normalized)) {
-        return {
-          ok: false,
-          error: `Invalid stage "${token}". Expected one of: ${VALID_STAGE_VERBS.join(', ')}. Usage: specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]`,
-        };
-      }
-      stage = normalized;
-      i += 1;
-      continue;
-    }
-    return {
-      ok: false,
-      error: `Unexpected extra argument "${token}". Usage: specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]`,
-    };
-  }
-
-  if (!stage) {
-    return {
-      ok: false,
-      error:
-        'Missing <stage>. Expected one of: grill, plan, apply, verify, sync. Usage: specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]',
-    };
-  }
-
-  return {
-    ok: true,
-    stage,
-    ...(note !== undefined ? { note } : {}),
-  };
-}
+import {
+  SPECOVO_BOT_USAGE,
+  isHelpFlag,
+  parseStageArgs,
+  type ControlSocketResponse,
+} from '../workflow/bot-control/protocol.js';
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (
-    argv[0] === '--help' ||
-    argv[0] === '-h' ||
-    argv[0] === 'help' ||
+    isHelpFlag(argv[0]) ||
     argv.includes('--help') ||
     argv.includes('-h')
   ) {
