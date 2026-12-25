@@ -1,11 +1,30 @@
 import { spawn } from 'node:child_process';
-import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveReposDir, type SpecovoStore } from '../storage/index.js';
-import { isGitRepository } from './git.js';
+import {
+  createSpecovoPaths,
+  resolvePackagedLarkCliBinary,
+  resolveReposDir,
+  resolveSpecovoHome,
+  SpecovoStore,
+  type SpecovoPaths,
+} from '../storage/index.js';
+import {
+  appendMount,
+  evaluateMountTableAccess,
+  mountActorScopedSkills,
+  mountBaseRootFilesystem,
+  mountHostHerdrSockets,
+  mountHostSecretMasksAndIsolatedLarkHome,
+  mountMaskedReposAndSiblingPaths,
+  mountMaskedSpecovoHomeAndBotSocket,
+  mountProjectWorkspace,
+  pathExists,
+  resolveHostHerdrDirs,
+  resolveShortGlobalLarkHomeDir,
+  resolveShortTaskRuntimeSocketDir,
+} from './bwrap-mounts.js';
 import {
   buildSanitizedSandboxEnv,
   isPathEqualOrInside,
@@ -19,15 +38,21 @@ import {
   type BwrapExecOptions,
   type BwrapExecResult,
   type BwrapMountEntry,
-  type PathAccessEvaluation,
   type SandboxCallerRole,
   WorktreeError,
 } from './types.js';
-import { SingleWorktreeManager } from './worktree-manager.js';
 
-const requireFromExecution = createRequire(import.meta.url);
+export {
+  appendMount,
+  evaluateMountTableAccess,
+  resolveHostHerdrDirs,
+  resolveShortGlobalLarkHomeDir,
+  resolveShortTaskRuntimeSocketDir,
+};
 
 export const DEFAULT_SPECOVO_HERDR_SESSION = 'specovo';
+
+const DEFAULT_SIBLING_CACHE_TTL_MS = 2_000;
 
 const AMBIENT_HERDR_ENV_VARS = [
   'HERDR_SOCKET_PATH',
@@ -47,71 +72,17 @@ const AMBIENT_HERDR_ENV_VARS = [
   'SPECOVO_HERDR_REVIEWER_PREFIX',
 ] as const;
 
-function resolveHostHerdrDirs(
-  hostHome: string,
-  env: NodeJS.ProcessEnv = process.env,
-): {
-  readonly primaryConfigDir: string;
-  readonly defaultStateDir: string;
-  readonly extraBindDirs: readonly string[];
-} {
-  const defaultConfigDir = path.join(hostHome, '.config', 'herdr');
-  const defaultStateDir = path.join(hostHome, '.local', 'state', 'herdr');
-  const extra = new Set<string>();
+const HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS: readonly RegExp[] = [
+  /bwrap:\s*Creating new namespace failed:\s*(?:Function not implemented|Operation not permitted|Permission denied)/i,
+  /bwrap:\s*No permissions to creating? new namespace/i,
+  /bwrap:\s*setting up uid map:\s*(?:Operation not permitted|Permission denied)/i,
+];
 
-  const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
-  if (xdgConfigHome && path.isAbsolute(xdgConfigHome)) {
-    const candidate = path.join(path.resolve(xdgConfigHome), 'herdr');
-    if (candidate !== defaultConfigDir) {
-      extra.add(candidate);
-    }
-  }
-
-  const xdgStateHome = env.XDG_STATE_HOME?.trim();
-  if (xdgStateHome && path.isAbsolute(xdgStateHome)) {
-    const candidate = path.join(path.resolve(xdgStateHome), 'herdr');
-    if (candidate !== defaultConfigDir) {
-      extra.add(candidate);
-    }
-  }
-
-  if (defaultStateDir !== defaultConfigDir) {
-    extra.add(defaultStateDir);
-  }
-
-  return {
-    primaryConfigDir: defaultConfigDir,
-    defaultStateDir,
-    extraBindDirs: [...extra],
-  };
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.access(targetPath);
-    return true;
-  } catch {
+export function isHostNamespaceSeccompBlocked(stderr: string, exitCode: number): boolean {
+  if (exitCode === 0 || !stderr) {
     return false;
   }
-}
-
-async function resolvePackagedLarkCliBinDir(): Promise<string | undefined> {
-  try {
-    const pkgJsonPath = requireFromExecution.resolve('@larksuite/cli/package.json');
-    const binDir = path.join(path.dirname(pkgJsonPath), 'bin');
-    return (await pathExists(binDir)) ? binDir : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function resolveShortGlobalLarkHomeDir(globalLarkHome: string): string {
-  const digest = crypto
-    .createHash('sha256')
-    .update(path.resolve(globalLarkHome))
-    .digest('hex')
-    .slice(0, 12);
-  return path.posix.join('/tmp', `spv-home-${digest}`);
+  return HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS.some((pattern) => pattern.test(stderr));
 }
 
 function prependPathEntry(currentPath: string | undefined, dir: string): string {
@@ -133,179 +104,144 @@ function appendPathEntry(currentPath: string | undefined, dir: string): string {
   return [...entries, dir].join(path.delimiter);
 }
 
-const HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS: readonly RegExp[] = [
-  /bwrap:\s*Creating new namespace failed:\s*(?:Function not implemented|Operation not permitted|Permission denied)/i,
-  /bwrap:\s*No permissions to creating? new namespace/i,
-  /bwrap:\s*setting up uid map:\s*(?:Operation not permitted|Permission denied)/i,
-];
-
-/**
- * Computes a deterministic short `/tmp/spv-<12hex>` mount path (`<= 21` chars) for a workflow's
- * `.runtime` directory so Linux `AF_UNIX` sockets (`sockaddr_un.sun_path <= 108` bytes) inside
- * `Herdr` never overflow regardless of `SPECOVO_HOME` or workflow `slug` length.
- */
-export function resolveShortTaskRuntimeSocketDir(taskRuntimePath: string): string {
-  const digest = crypto
-    .createHash('sha256')
-    .update(path.resolve(taskRuntimePath))
-    .digest('hex')
-    .slice(0, 12);
-  return path.posix.join('/tmp', `spv-${digest}`);
-}
-
-export function isHostNamespaceSeccompBlocked(stderr: string, exitCode: number): boolean {
-  if (exitCode === 0 || !stderr) {
-    return false;
+let cachedLarkCliBinDir: string | null | undefined;
+function getPackagedLarkCliBinDir(): string | undefined {
+  if (cachedLarkCliBinDir !== undefined) {
+    return cachedLarkCliBinDir ?? undefined;
   }
-  return HOST_SECCOMP_NAMESPACE_ERROR_PATTERNS.some((pattern) => pattern.test(stderr));
+  const binary = resolvePackagedLarkCliBinary();
+  cachedLarkCliBinDir = binary ? path.dirname(binary) : null;
+  return cachedLarkCliBinDir ?? undefined;
 }
 
-function appendMount(mounts: BwrapMountEntry[], args: string[], entry: BwrapMountEntry): void {
-  mounts.push(entry);
-  switch (entry.kind) {
-    case 'ro-bind':
-      args.push('--ro-bind', entry.src!, entry.dest);
-      break;
-    case 'ro-bind-try':
-      args.push('--ro-bind-try', entry.src!, entry.dest);
-      break;
-    case 'bind':
-      args.push('--bind', entry.src!, entry.dest);
-      break;
-    case 'dev':
-      args.push('--dev', entry.dest);
-      break;
-    case 'tmpfs':
-      args.push('--tmpfs', entry.dest);
-      break;
-    case 'remount-ro':
-      args.push('--remount-ro', entry.dest);
-      break;
+interface CachedSiblingDiscoverySnapshot {
+  readonly expiresAtMs: number;
+  readonly statSignature: string;
+  readonly appSecretEnvVar?: string;
+  readonly configuredReposDir?: string;
+  readonly projectReposById: ReadonlyMap<string, string>;
+}
+
+function readOptionalStatSignature(targetPath: string): string {
+  try {
+    const stat = fsSync.statSync(targetPath);
+    return `${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return 'absent';
   }
 }
 
-/**
- * Evaluates effective visibility and write permission for any `candidatePath` against a
- * constructed `BwrapCommandSpec` mount table using Linux longest-prefix mount semantics.
- */
-export function evaluateMountTableAccess(
-  spec: BwrapCommandSpec,
-  candidatePath: string,
-  existingHostChecker?: (hostPath: string) => boolean,
-): PathAccessEvaluation {
-  const resolvedCandidate = path.resolve(candidatePath);
-
-  interface SimMount {
-    dest: string;
-    kind: 'ro-bind' | 'bind' | 'dev' | 'tmpfs';
-    writable: boolean;
-  }
-
-  const activeMounts: SimMount[] = [];
-
-  for (const entry of spec.mounts) {
-    const dest = path.resolve(entry.dest);
-
-    if (entry.kind === 'ro-bind-try') {
-      if (existingHostChecker && entry.src && !existingHostChecker(entry.src)) {
-        continue;
-      }
-      activeMounts.push({ dest, kind: 'ro-bind', writable: false });
-      continue;
-    }
-
-    if (entry.kind === 'remount-ro') {
-      for (let i = activeMounts.length - 1; i >= 0; i -= 1) {
-        if (activeMounts[i]!.dest === dest) {
-          activeMounts[i]!.writable = false;
-          break;
-        }
-      }
-      continue;
-    }
-
-    if (entry.kind === 'tmpfs') {
-      for (let i = activeMounts.length - 1; i >= 0; i -= 1) {
-        if (isPathEqualOrInside(activeMounts[i]!.dest, dest)) {
-          activeMounts.splice(i, 1);
-        }
-      }
-      activeMounts.push({ dest, kind: 'tmpfs', writable: true });
-      continue;
-    }
-
-    if (entry.kind === 'ro-bind') {
-      activeMounts.push({ dest, kind: 'ro-bind', writable: false });
-    } else if (entry.kind === 'bind') {
-      activeMounts.push({ dest, kind: 'bind', writable: true });
-    } else if (entry.kind === 'dev') {
-      activeMounts.push({ dest, kind: 'dev', writable: true });
-    }
-  }
-
-  let best: SimMount | undefined;
-  for (const m of activeMounts) {
-    if (isPathEqualOrInside(resolvedCandidate, m.dest)) {
-      if (!best || m.dest.length >= best.dest.length) {
-        best = m;
-      }
-    }
-  }
-
-  if (!best) {
-    return {
-      candidatePath: resolvedCandidate,
-      visible: false,
-      writable: false,
-      matchedMountDest: '/',
-      effectiveKind: 'ro-bind',
-    };
-  }
-
-  if (best.kind === 'tmpfs' && best.dest !== '/tmp') {
-    const isAutoCreatedMountParent = activeMounts.some(
-      (child) =>
-        child !== best &&
-        isPathEqualOrInside(child.dest, best.dest) &&
-        isPathEqualOrInside(child.dest, resolvedCandidate),
-    );
-    return {
-      candidatePath: resolvedCandidate,
-      visible: isAutoCreatedMountParent || resolvedCandidate === best.dest,
-      writable: best.writable,
-      matchedMountDest: best.dest,
-      effectiveKind: isAutoCreatedMountParent ? 'tmpfs' : 'masked-child',
-    };
-  }
-
-  return {
-    candidatePath: resolvedCandidate,
-    visible: true,
-    writable: best.writable,
-    matchedMountDest: best.dest,
-    effectiveKind: best.kind,
-  };
+export interface BwrapSandboxOptions {
+  readonly bwrapBinary?: string;
+  readonly bashBinary?: string;
+  readonly store?: SpecovoStore;
+  readonly siblingCacheTtlMs?: number;
 }
 
 /**
  * Lightweight per-project outer Linux `bwrap` (`bubblewrap`) sandbox wrapping `Orchestrator`,
- * generic `Subagent`, and task-scoped `Herdr` coding harnesses:
+ * generic `Subagent`, non-project DM/unbound control turns, and task-scoped `Herdr` coding harnesses:
  * - Exposes only `project.repoPath` (writable `--bind`) and `SPECOVO_HOME/projects/<project>/`
  *   mounted strictly read-only (`--ro-bind`, protecting `project.jsonc`, `config.jsonc` even when
  *   absent, `state/`, and `durable/`), overlaid with writable `--bind` mounts on `MEMORY.md`,
  *   `worktrees/`, and `artifacts/`.
  * - Masks global `SPECOVO_HOME` secrets/configs/durable (`.env`, `auth.json`, `feishu.jsonc`,
- *   `config.jsonc`, `durable/`, `run/`, sibling projects), sibling repositories, and host `~/.lark-cli`.
+ *   `config.jsonc`, `durable/`, `run/`, sibling projects), sibling repositories, and host
+ *   `~/.pi`, `$PI_CODING_AGENT_DIR`, `~/.lark-cli`, `~/.config/lark-cli`, `~/.local/share/lark-cli`.
  * - Scopes `lark-home/`, `specovo-bot` socket, `Herdr` socket, and 3-namespace skills by `callerRole`.
  * - Preserves `/proc` without `unshare`-blocking seccomp filters so nested CLI sandboxes work cleanly.
  */
 export class BwrapSandbox {
   private readonly defaultBwrapBinary: string;
   private readonly defaultBashBinary: string;
+  private readonly defaultStore?: SpecovoStore;
+  private readonly siblingCacheTtlMs: number;
+  private readonly pathsCache = new Map<string, SpecovoPaths>();
+  private readonly storeCache = new Map<string, SpecovoStore>();
+  private readonly siblingCache = new Map<string, CachedSiblingDiscoverySnapshot>();
 
-  public constructor(options?: { bwrapBinary?: string; bashBinary?: string }) {
+  public constructor(options?: BwrapSandboxOptions) {
     this.defaultBwrapBinary = validateBwrapBinary(options?.bwrapBinary ?? '/usr/bin/bwrap');
     this.defaultBashBinary = validateBashBinary(options?.bashBinary ?? '/bin/bash');
+    this.defaultStore = options?.store;
+    this.siblingCacheTtlMs = Math.max(0, options?.siblingCacheTtlMs ?? DEFAULT_SIBLING_CACHE_TTL_MS);
+  }
+
+  private resolveStoreAndPaths(options: Pick<BwrapBuildOptions, 'specovoHome' | 'store'>): {
+    readonly specovoHome: string;
+    readonly paths: SpecovoPaths;
+    readonly store: SpecovoStore;
+  } {
+    const explicitStore = options.store ?? this.defaultStore;
+    const resolvedHome = resolveSpecovoHome(options.specovoHome);
+    if (explicitStore && explicitStore.homeDir === resolvedHome) {
+      return {
+        specovoHome: explicitStore.homeDir,
+        paths: explicitStore.paths,
+        store: explicitStore,
+      };
+    }
+
+    let store = this.storeCache.get(resolvedHome);
+    if (!store) {
+      store = new SpecovoStore({ homeDir: resolvedHome });
+      this.storeCache.set(resolvedHome, store);
+      this.pathsCache.set(resolvedHome, store.paths);
+    }
+    const paths = this.pathsCache.get(resolvedHome) ?? createSpecovoPaths(resolvedHome);
+    return { specovoHome: resolvedHome, paths, store };
+  }
+
+  private discoverSiblingProjectsCached(
+    specovoHome: string,
+    paths: SpecovoPaths,
+    store: SpecovoStore,
+  ): {
+    readonly appSecretEnvVar?: string;
+    readonly configuredReposDir?: string;
+    readonly projectReposById: ReadonlyMap<string, string>;
+  } {
+    const now = Date.now();
+    const statSignature = `${readOptionalStatSignature(paths.feishuConfigPath)}|${readOptionalStatSignature(paths.projectsDir)}`;
+    const existing = this.siblingCache.get(specovoHome);
+    if (
+      existing &&
+      now < existing.expiresAtMs &&
+      existing.statSignature === statSignature
+    ) {
+      return existing;
+    }
+
+    let appSecretEnvVar: string | undefined;
+    let configuredReposDir: string | undefined;
+    const projectReposById = new Map<string, string>();
+
+    try {
+      if (store.hasFeishuConfig()) {
+        const feishuCfg = store.readFeishuConfig();
+        if (feishuCfg.appSecretEnvVar) {
+          appSecretEnvVar = feishuCfg.appSecretEnvVar;
+        }
+        if (feishuCfg.reposDir) {
+          configuredReposDir = resolveReposDir(feishuCfg.reposDir, specovoHome);
+        }
+      }
+      for (const proj of store.listValidProjects()) {
+        projectReposById.set(proj.name, proj.repoPath);
+      }
+    } catch {
+      // Optional store auto-discovery when SPECOVO_HOME has initialized configs.
+    }
+
+    const snapshot: CachedSiblingDiscoverySnapshot = {
+      expiresAtMs: now + this.siblingCacheTtlMs,
+      statSignature,
+      ...(appSecretEnvVar ? { appSecretEnvVar } : {}),
+      ...(configuredReposDir ? { configuredReposDir } : {}),
+      projectReposById,
+    };
+    this.siblingCache.set(specovoHome, snapshot);
+    return snapshot;
   }
 
   /**
@@ -328,394 +264,102 @@ export class BwrapSandbox {
       ? validateBashBinary(options.bashBinary)
       : this.defaultBashBinary;
 
-    const manager = new SingleWorktreeManager({ specovoHome: options.specovoHome });
-    const specovoHome = manager.specovoHome;
+    const { specovoHome, paths, store } = this.resolveStoreAndPaths(options);
     const targetCodeRepoPath = project ? path.resolve(project.repoPath) : undefined;
-    const projectDir = project ? manager.getProjectDir(project.name) : undefined;
+    const projectDir = project ? paths.projectDir(project.name) : undefined;
 
     const mounts: BwrapMountEntry[] = [];
     const args: string[] = ['--die-with-parent'];
 
-    // Base root read-only filesystem + full `/proc` hierarchy without seccomp filters blocking
-    // nested `unshare`/`clone` for external coding harness sandboxes.
-    appendMount(mounts, args, { kind: 'ro-bind', src: '/', dest: '/' });
-    appendMount(mounts, args, { kind: 'bind', src: '/proc', dest: '/proc' });
-    appendMount(mounts, args, { kind: 'dev', dest: '/dev' });
-    appendMount(mounts, args, { kind: 'tmpfs', dest: '/tmp' });
+    mountBaseRootFilesystem(mounts, args);
 
     // Fail-closed default: callers without explicit `callerRole` run with external harness ceiling.
     const callerRole: SandboxCallerRole = options.callerRole ?? 'subagent_cli';
     const isInternalAgent = callerRole === 'orchestrator' || callerRole === 'subagent_internal';
 
-    // Collect sibling project repositories, managed `reposDir`, and configured Feishu secret env vars.
+    const discovery = this.discoverSiblingProjectsCached(specovoHome, paths, store);
     const discoveredSiblingProjectRepos: string[] = [];
-    const discoveredSecretEnvVars = new Set<string>(['FEISHU_APP_SECRET']);
-    let configuredReposDir: string | undefined;
+    for (const [otherId, repoPath] of discovery.projectReposById.entries()) {
+      if (!project || otherId !== project.name) {
+        discoveredSiblingProjectRepos.push(repoPath);
+      }
+    }
 
+    const discoveredSecretEnvVars = new Set<string>(['FEISHU_APP_SECRET']);
     if (options.globalAppSecretEnvVar) {
       discoveredSecretEnvVars.add(options.globalAppSecretEnvVar);
     }
     if (project?.appSecretEnvVar) {
       discoveredSecretEnvVars.add(project.appSecretEnvVar);
     }
-    try {
-      if (manager.store.hasFeishuConfig()) {
-        const feishuCfg = manager.store.readFeishuConfig();
-        if (feishuCfg.appSecretEnvVar) {
-          discoveredSecretEnvVars.add(feishuCfg.appSecretEnvVar);
-        }
-        if (feishuCfg.reposDir) {
-          configuredReposDir = resolveReposDir(feishuCfg.reposDir, specovoHome);
-        }
-      }
-      for (const otherId of manager.store.listProjectIds()) {
-        const otherCfg = manager.store.readProjectConfig(otherId);
-        if (!project || otherId !== project.name) {
-          discoveredSiblingProjectRepos.push(otherCfg.repoPath);
-        }
-      }
-    } catch {
-      // Optional store auto-discovery when SPECOVO_HOME has initialized configs.
+    if (discovery.appSecretEnvVar) {
+      discoveredSecretEnvVars.add(discovery.appSecretEnvVar);
     }
 
-    // If `reposDir` exists on disk and does not contain `specovoHome`, mask `reposDir` with a
-    // tmpfs first so unregistered sibling repositories under `reposDir` are hidden too.
-    let maskedReposDirToRemountRo: string | undefined;
-    if (
-      configuredReposDir &&
-      configuredReposDir !== '/' &&
-      !isPathEqualOrInside(specovoHome, configuredReposDir) &&
-      (await pathExists(configuredReposDir))
-    ) {
-      if (!targetCodeRepoPath || targetCodeRepoPath !== configuredReposDir) {
-        appendMount(mounts, args, { kind: 'tmpfs', dest: configuredReposDir });
-        maskedReposDirToRemountRo = configuredReposDir;
-      }
-    }
+    const maskedReposDirToRemountRo = await mountMaskedReposAndSiblingPaths({
+      mounts,
+      args,
+      specovoHome,
+      targetCodeRepoPath,
+      configuredReposDir: discovery.configuredReposDir,
+      discoveredSiblingProjectRepos,
+      additionalMaskedPaths: options.additionalMaskedPaths,
+    });
 
-    const combinedMaskedPaths = new Set<string>([
-      ...discoveredSiblingProjectRepos,
-      ...(options.additionalMaskedPaths ?? []),
-    ]);
+    await mountMaskedSpecovoHomeAndBotSocket({
+      mounts,
+      args,
+      specovoHome,
+      paths,
+      callerRole,
+      isInternalAgent,
+      extraEnv: options.extraEnv,
+    });
 
-    for (const rawMaskPath of combinedMaskedPaths) {
-      const resolvedMask = path.resolve(rawMaskPath);
-      if (
-        resolvedMask === '/' ||
-        isPathEqualOrInside(specovoHome, resolvedMask) ||
-        (targetCodeRepoPath &&
-          (resolvedMask === targetCodeRepoPath ||
-            isPathEqualOrInside(targetCodeRepoPath, resolvedMask))) ||
-        (maskedReposDirToRemountRo &&
-          isPathEqualOrInside(resolvedMask, maskedReposDirToRemountRo))
-      ) {
-        continue;
-      }
-      if (!(await pathExists(resolvedMask))) {
-        continue;
-      }
-      appendMount(mounts, args, { kind: 'tmpfs', dest: resolvedMask });
-      appendMount(mounts, args, { kind: 'remount-ro', dest: resolvedMask });
-    }
+    const mountedSkillDirs = mountActorScopedSkills({
+      mounts,
+      args,
+      paths,
+      callerRole,
+    });
 
-    // Mask entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`,
-    // `durable/`, `run/`, `lark-home/`, and all sibling `projects/*`).
-    appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
-
-    // Expose the host-signed internal `specovo-bot` Unix socket strictly to `orchestrator`
-    // (mounted AFTER `--tmpfs <specovoHome>` and BEFORE `--remount-ro <specovoHome>` so sockets
-    // under `SPECOVO_HOME/run/bot-*.sock` are single-file bound while sibling `run/` files stay masked).
-    if (callerRole === 'orchestrator' && options.extraEnv?.SPECOVO_BOT_SOCK) {
-      const candidateSock = path.resolve(options.extraEnv.SPECOVO_BOT_SOCK);
-      const isAllowedBotSock =
-        candidateSock.endsWith('.sock') &&
-        (isPathEqualOrInside(candidateSock, manager.paths.runDir) ||
-          isPathEqualOrInside(candidateSock, os.tmpdir()) ||
-          isPathEqualOrInside(candidateSock, '/tmp')) &&
-        (!isPathEqualOrInside(candidateSock, specovoHome) ||
-          isPathEqualOrInside(candidateSock, manager.paths.runDir));
-      if (isAllowedBotSock && (await pathExists(candidateSock))) {
-        appendMount(mounts, args, {
-          kind: 'bind',
-          src: candidateSock,
-          dest: candidateSock,
-        });
-      }
-    }
-
-    // Expose actor-scoped platform skills strictly read-only:
-    // - `orchestrator`: `SPECOVO_HOME/skills/workflow`
-    // - `subagent_internal`: `SPECOVO_HOME/skills/workflow` + `SPECOVO_HOME/skills/subagent`
-    // - `subagent_cli` (Herdr / external harnesses): `SPECOVO_HOME/skills/development` ONLY
-    const mountedSkillDirs: string[] =
-      callerRole === 'orchestrator'
-        ? [manager.paths.workflowSkillsDir]
-        : callerRole === 'subagent_internal'
-          ? [manager.paths.workflowSkillsDir, manager.paths.subagentSkillsDir]
-          : [manager.paths.developmentSkillsDir];
-
-    for (const skillMountPath of mountedSkillDirs) {
-      appendMount(mounts, args, {
-        kind: 'ro-bind-try',
-        src: skillMountPath,
-        dest: skillMountPath,
-      });
-    }
-
-    // Mask the host user's personal `~/.lark-cli` and `~/.local/share/lark-cli` whenever present.
     const hostHome = path.resolve(os.homedir());
-    const hostLarkCliDir = path.join(hostHome, '.lark-cli');
-    const hostLarkDataDir = path.join(hostHome, '.local', 'share', 'lark-cli');
-    const [hasHostLarkCliDir, hasHostLarkDataDir] = await Promise.all([
-      pathExists(hostLarkCliDir),
-      pathExists(hostLarkDataDir),
-    ]);
+    const { syntheticLarkHome } = await mountHostSecretMasksAndIsolatedLarkHome({
+      mounts,
+      args,
+      hostHome,
+      specovoHome,
+      paths,
+      isInternalAgent,
+      targetCodeRepoPath,
+      maskedReposDirToRemountRo,
+    });
 
-    if (hasHostLarkCliDir) {
-      appendMount(mounts, args, { kind: 'tmpfs', dest: hostLarkCliDir });
-      appendMount(mounts, args, { kind: 'remount-ro', dest: hostLarkCliDir });
-    }
-    if (hasHostLarkDataDir) {
-      appendMount(mounts, args, { kind: 'tmpfs', dest: hostLarkDataDir });
-      appendMount(mounts, args, { kind: 'remount-ro', dest: hostLarkDataDir });
-    }
+    await mountHostHerdrSockets({
+      mounts,
+      args,
+      hostHome,
+      specovoHome,
+      callerRole,
+      syntheticLarkHome,
+      extraEnv: options.extraEnv,
+    });
 
-    // Mount global `SPECOVO_HOME/lark-home` strictly for internal agents (`orchestrator`, `subagent_internal`).
-    let syntheticLarkHome: string | undefined;
-    if (isInternalAgent) {
-      const globalLarkHome = manager.paths.larkHomeDir;
-      const globalLarkCliDir = path.join(globalLarkHome, '.lark-cli');
-      const globalLarkDataDir = path.join(globalLarkHome, '.local', 'share', 'lark-cli');
-      const [hasGlobalLarkCliDir, hasGlobalLarkDataDir] = await Promise.all([
-        pathExists(globalLarkCliDir),
-        pathExists(globalLarkDataDir),
-      ]);
-
-      if (hasGlobalLarkCliDir || hasGlobalLarkDataDir) {
-        const canBindDirectlyOntoHostHome =
-          (!hasGlobalLarkCliDir || hasHostLarkCliDir) &&
-          (!hasGlobalLarkDataDir || hasHostLarkDataDir);
-
-        if (canBindDirectlyOntoHostHome) {
-          if (hasGlobalLarkCliDir) {
-            appendMount(mounts, args, {
-              kind: 'bind',
-              src: globalLarkCliDir,
-              dest: hostLarkCliDir,
-            });
-          }
-          if (hasGlobalLarkDataDir) {
-            appendMount(mounts, args, {
-              kind: 'bind',
-              src: globalLarkDataDir,
-              dest: hostLarkDataDir,
-            });
-          }
-        } else {
-          syntheticLarkHome = resolveShortGlobalLarkHomeDir(globalLarkHome);
-          if (hasGlobalLarkCliDir) {
-            appendMount(mounts, args, {
-              kind: 'bind',
-              src: globalLarkCliDir,
-              dest: path.posix.join(syntheticLarkHome, '.lark-cli'),
-            });
-          }
-          if (hasGlobalLarkDataDir) {
-            appendMount(mounts, args, {
-              kind: 'bind',
-              src: globalLarkDataDir,
-              dest: path.posix.join(syntheticLarkHome, '.local', 'share', 'lark-cli'),
-            });
-          }
-          appendMount(mounts, args, {
-            kind: 'ro-bind-try',
-            src: path.join(hostHome, '.gitconfig'),
-            dest: path.posix.join(syntheticLarkHome, '.gitconfig'),
-          });
-          appendMount(mounts, args, {
-            kind: 'ro-bind-try',
-            src: path.join(hostHome, '.config', 'git'),
-            dest: path.posix.join(syntheticLarkHome, '.config', 'git'),
-          });
-          appendMount(mounts, args, {
-            kind: 'ro-bind-try',
-            src: path.join(hostHome, '.ssh'),
-            dest: path.posix.join(syntheticLarkHome, '.ssh'),
-          });
-          appendMount(mounts, args, {
-            kind: 'ro-bind-try',
-            src: path.join(hostHome, '.git-credentials'),
-            dest: path.posix.join(syntheticLarkHome, '.git-credentials'),
-          });
-        }
-      }
-    }
-
-    // Bind-mount the host Herdr config/state/socket directories (`~/.config/herdr`, plus
-    // `$XDG_CONFIG_HOME/herdr`, `$XDG_STATE_HOME/herdr`, and `~/.local/state/herdr` if present)
-    // for `subagent_internal` and `subagent_cli` so `herdr --session specovo ...` executed inside
-    // `bwrap` reaches the shared host `specovo` session socket cleanly while keeping `SPECOVO_HOME`
-    // secrets, sibling projects, and `SPECOVO_BOT_SOCK` strictly masked.
-    if (callerRole === 'subagent_internal' || callerRole === 'subagent_cli') {
-      const isSafeHerdrHostDir = (dir: string): boolean =>
-        dir !== '/' &&
-        !isPathEqualOrInside(dir, specovoHome) &&
-        !isPathEqualOrInside(specovoHome, dir);
-
-      const hostHerdrDirs = resolveHostHerdrDirs(hostHome, process.env);
-      const mountedHerdrDirs = new Set<string>();
-
-      if (isSafeHerdrHostDir(hostHerdrDirs.primaryConfigDir)) {
-        try {
-          await fs.mkdir(hostHerdrDirs.primaryConfigDir, { recursive: true });
-        } catch {
-          // Ignore if host home is read-only; bind only if present.
-        }
-        if (await pathExists(hostHerdrDirs.primaryConfigDir)) {
-          mountedHerdrDirs.add(hostHerdrDirs.primaryConfigDir);
-          appendMount(mounts, args, {
-            kind: 'bind',
-            src: hostHerdrDirs.primaryConfigDir,
-            dest: hostHerdrDirs.primaryConfigDir,
-          });
-          if (syntheticLarkHome) {
-            appendMount(mounts, args, {
-              kind: 'bind',
-              src: hostHerdrDirs.primaryConfigDir,
-              dest: path.posix.join(syntheticLarkHome, '.config', 'herdr'),
-            });
-          }
-        }
-      }
-
-      const extraHerdrCandidates = new Set<string>(hostHerdrDirs.extraBindDirs);
-      if (
-        options.extraEnv?.XDG_CONFIG_HOME &&
-        path.isAbsolute(options.extraEnv.XDG_CONFIG_HOME)
-      ) {
-        extraHerdrCandidates.add(
-          path.join(path.resolve(options.extraEnv.XDG_CONFIG_HOME), 'herdr'),
-        );
-      }
-      if (
-        options.extraEnv?.XDG_STATE_HOME &&
-        path.isAbsolute(options.extraEnv.XDG_STATE_HOME)
-      ) {
-        extraHerdrCandidates.add(
-          path.join(path.resolve(options.extraEnv.XDG_STATE_HOME), 'herdr'),
-        );
-      }
-
-      for (const candidateDir of extraHerdrCandidates) {
-        if (mountedHerdrDirs.has(candidateDir) || !isSafeHerdrHostDir(candidateDir)) {
-          continue;
-        }
-        if (await pathExists(candidateDir)) {
-          mountedHerdrDirs.add(candidateDir);
-          appendMount(mounts, args, {
-            kind: 'bind',
-            src: candidateDir,
-            dest: candidateDir,
-          });
-          if (syntheticLarkHome && candidateDir === hostHerdrDirs.defaultStateDir) {
-            appendMount(mounts, args, {
-              kind: 'bind',
-              src: candidateDir,
-              dest: path.posix.join(syntheticLarkHome, '.local', 'state', 'herdr'),
-            });
-          }
-        }
-      }
-    }
-
-    // Project Workspace Scope (shared across project `Orchestrator`, `Subagent`, and `Herdr` harnesses):
-    // - Mount `project.repoPath` writable (`--bind`)
-    // - Mount `SPECOVO_HOME/projects/<project>/` strictly read-only (`--ro-bind`) as the base mount
-    //   so `project.jsonc`, `config.jsonc` (present or absent), `state/`, and `durable/` are read-only
-    //   and creating/unlinking/renaming absent `config.jsonc` fails at kernel level (`EROFS`)
-    // - Overlay writable (`--bind`) mounts on `MEMORY.md`, `worktrees/`, and `artifacts/`.
-    let projectScratchTmpPath: string | undefined;
-    let taskArtifactsPath: string | undefined;
-    let taskRuntimePath: string | undefined;
-    let shortRuntimeMount: string | undefined;
-    let workflowWorktreePath: string | undefined;
-
-    if (project && targetCodeRepoPath && projectDir) {
-      if (await pathExists(targetCodeRepoPath)) {
-        appendMount(mounts, args, {
-          kind: 'bind',
-          src: targetCodeRepoPath,
-          dest: targetCodeRepoPath,
-        });
-      }
-
-      await fs.mkdir(projectDir, { recursive: true });
-      const projectWorktreesDir = manager.paths.worktreesDir(project.name);
-      const projectArtifactsDir = manager.paths.artifactsRootDir(project.name);
-      projectScratchTmpPath = manager.paths.projectScratchTmpDir(project.name);
-      const projectStateDir = manager.paths.stateDir(project.name);
-      const projectDurableDir = manager.paths.durableDir(project.name);
-      const projectMemoryPath = manager.paths.projectMemoryPath(project.name);
-
-      await Promise.all([
-        fs.mkdir(projectWorktreesDir, { recursive: true }),
-        fs.mkdir(projectArtifactsDir, { recursive: true }),
-        fs.mkdir(projectScratchTmpPath, { recursive: true, mode: 0o700 }),
-        fs.mkdir(projectStateDir, { recursive: true }),
-        fs.mkdir(projectDurableDir, { recursive: true }),
-      ]);
-      if (!(await pathExists(projectMemoryPath))) {
-        const memoryHandle = await fs.open(projectMemoryPath, 'a');
-        await memoryHandle.close();
-      }
-
-      appendMount(mounts, args, {
-        kind: 'ro-bind',
-        src: projectDir,
-        dest: projectDir,
-      });
-
-      appendMount(mounts, args, {
-        kind: 'bind',
-        src: projectMemoryPath,
-        dest: projectMemoryPath,
-      });
-      appendMount(mounts, args, {
-        kind: 'bind',
-        src: projectWorktreesDir,
-        dest: projectWorktreesDir,
-      });
-      appendMount(mounts, args, {
-        kind: 'bind',
-        src: projectArtifactsDir,
-        dest: projectArtifactsDir,
-      });
-
-      if (task?.slug) {
-        const candidateWt = manager.getWorktreePath(project.name, task.slug);
-        if (await isGitRepository(candidateWt)) {
-          workflowWorktreePath = candidateWt;
-        }
-        taskArtifactsPath = manager.getArtifactsPath(project.name, task.slug);
-        taskRuntimePath = manager.getTaskRuntimePath(project.name, task.slug);
-        await fs.mkdir(taskArtifactsPath, { recursive: true });
-
-        // Only mount the legacy short `/tmp/spv-*` socket dir if an explicit custom test
-        // `HERDR_SOCKET_PATH` override targeting it was provided.
-        shortRuntimeMount = resolveShortTaskRuntimeSocketDir(taskRuntimePath);
-        if (
-          options.extraEnv?.HERDR_SOCKET_PATH &&
-          isPathEqualOrInside(options.extraEnv.HERDR_SOCKET_PATH, shortRuntimeMount)
-        ) {
-          await fs.mkdir(taskRuntimePath, { recursive: true });
-          appendMount(mounts, args, {
-            kind: 'bind',
-            src: taskRuntimePath,
-            dest: shortRuntimeMount,
-          });
-        }
-      }
-    }
+    const {
+      projectScratchTmpPath,
+      taskArtifactsPath,
+      taskRuntimePath,
+      workflowWorktreePath,
+    } = await mountProjectWorkspace({
+      mounts,
+      args,
+      paths,
+      project,
+      targetCodeRepoPath,
+      projectDir,
+      task,
+      extraEnv: options.extraEnv,
+    });
 
     if (maskedReposDirToRemountRo) {
       appendMount(mounts, args, { kind: 'remount-ro', dest: maskedReposDirToRemountRo });
@@ -727,8 +371,7 @@ export class BwrapSandbox {
     // `artifacts/` overlays intact.
     appendMount(mounts, args, { kind: 'remount-ro', dest: specovoHome });
 
-    const defaultCwd =
-      workflowWorktreePath ?? targetCodeRepoPath ?? '/tmp';
+    const defaultCwd = workflowWorktreePath ?? targetCodeRepoPath ?? '/tmp';
     const effectiveCwd = options.cwd ? path.resolve(options.cwd) : defaultCwd;
 
     const allowedCwdRoots: string[] = [...mountedSkillDirs, '/tmp'];
@@ -758,10 +401,7 @@ export class BwrapSandbox {
       discoveredSecretEnvVars.add('SPECOVO_BOT_TOKEN');
     }
 
-    // Strip any ambient parent-shell Herdr env vars (including `HERDR_SESSION`, `HERDR_ENV`, and
-    // any `SPECOVO_HERDR_*` vars) unless explicitly passed via `extraEnv`, so ambient host Herdr
-    // state never leaks into `orchestrator` or `subagent_cli` sandboxes while `subagent_internal`
-    // explicitly receives its configured session and `$SPECOVO_HERDR_*` bindings below.
+    // Strip any ambient parent-shell Herdr env vars unless explicitly passed via `extraEnv`.
     for (const ambientKey of AMBIENT_HERDR_ENV_VARS) {
       if (options.extraEnv?.[ambientKey] === undefined) {
         discoveredSecretEnvVars.add(ambientKey);
@@ -786,7 +426,7 @@ export class BwrapSandbox {
       env.SPECOVO_SCRATCH_DIR = projectScratchTmpPath;
     }
     if (callerRole !== 'orchestrator' && options.extraEnv?.SPECOVO_SKILLS_DIR === undefined) {
-      env.SPECOVO_SKILLS_DIR = manager.paths.developmentSkillsDir;
+      env.SPECOVO_SKILLS_DIR = paths.developmentSkillsDir;
     }
     if (taskArtifactsPath && options.extraEnv?.SPECOVO_PROOF_ARTIFACTS_DIR === undefined) {
       env.SPECOVO_PROOF_ARTIFACTS_DIR = taskArtifactsPath;
@@ -801,7 +441,7 @@ export class BwrapSandbox {
           env.XDG_DATA_HOME = path.posix.join(syntheticLarkHome, '.local', 'share');
         }
       }
-      const larkCliBinDir = await resolvePackagedLarkCliBinDir();
+      const larkCliBinDir = getPackagedLarkCliBinDir();
       if (larkCliBinDir) {
         env.PATH = prependPathEntry(env.PATH, larkCliBinDir);
       }
@@ -972,6 +612,7 @@ export class BwrapSandbox {
 
       return this.executeBash({
         specovoHome: store.homeDir,
+        store,
         ...(project ? { project } : {}),
         ...(task ? { task } : {}),
         ...(request.stage ? { stage: request.stage } : {}),
@@ -983,6 +624,70 @@ export class BwrapSandbox {
         signal: request.signal,
         onOutput: request.onOutput,
       });
+    };
+  }
+}
+
+export interface ScopedControlBashParams {
+  readonly command: string;
+  readonly specovoHome: string;
+  readonly turnEnv: Readonly<Record<string, string>>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+  readonly store?: SpecovoStore;
+  readonly sandbox?: BwrapSandbox;
+}
+
+let defaultControlSandbox: BwrapSandbox | undefined;
+
+/**
+ * Executes a non-project DM / unbound-group `specovo-bot` bash command inside `BwrapSandbox`
+ * (`callerRole: 'orchestrator'`, `project: undefined`), masking `SPECOVO_HOME` secrets,
+ * host `~/.pi` / `$PI_CODING_AGENT_DIR` / `lark-cli` dirs, and sibling repos while binding
+ * `SPECOVO_BOT_SOCK`, read-only `skills/workflow`, and optional `SPECOVO_HOME/lark-home`.
+ */
+export async function executeScopedControlBash(
+  params: ScopedControlBashParams,
+): Promise<BwrapExecResult> {
+  const resolvedSpecovoHome = resolveSpecovoHome(params.specovoHome);
+  const globalLarkHomeDir = path.join(resolvedSpecovoHome, 'lark-home');
+  const hasGlobalLarkHome = await pathExists(globalLarkHomeDir);
+
+  const extraEnv: Record<string, string> = {
+    HOME: hasGlobalLarkHome ? globalLarkHomeDir : '/tmp',
+    ...(hasGlobalLarkHome
+      ? {
+          XDG_DATA_HOME: path.join(globalLarkHomeDir, '.local', 'share'),
+          XDG_CONFIG_HOME: path.join(globalLarkHomeDir, '.config'),
+        }
+      : {}),
+    LANG: process.env.LANG ?? 'C.UTF-8',
+    ...params.turnEnv,
+  };
+
+  try {
+    const sandbox =
+      params.sandbox ?? (defaultControlSandbox ??= new BwrapSandbox());
+    return await sandbox.executeBash({
+      specovoHome: resolvedSpecovoHome,
+      ...(params.store ? { store: params.store } : {}),
+      callerRole: 'orchestrator',
+      cwd: '/tmp',
+      command: params.command,
+      extraEnv,
+      timeoutMs: params.timeoutMs ?? 120_000,
+      ...(params.signal ? { signal: params.signal } : {}),
+      ...(params.onOutput ? { onOutput: params.onOutput } : {}),
+    });
+  } catch (error) {
+    return {
+      stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+      exitCode: 1,
+      timedOut: false,
+      cancelled: false,
+      namespaceBlockedByHostSeccomp: false,
     };
   }
 }

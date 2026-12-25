@@ -170,8 +170,6 @@ export const SUBAGENT_SKILLS: Readonly<Record<SubagentSkillName, string>> = crea
 export const DEVELOPMENT_SKILLS: Readonly<Record<DevelopmentSkillName, string>> =
   createLazySkillRecord('development', DEVELOPMENT_SKILL_NAMES);
 
-export const CURATED_SKILLS: Readonly<Record<CuratedSkillName, string>> = DEVELOPMENT_SKILLS;
-
 export type PlatformSkillPathsInput = Pick<SpecovoPaths, 'homeDir' | 'skillsDir'> &
   Partial<Pick<SpecovoPaths, 'workflowSkillsDir' | 'subagentSkillsDir' | 'developmentSkillsDir'>>;
 
@@ -265,13 +263,6 @@ export function resolvePlatformSkillFilePath(
     return resolveSubagentSkillFilePath(paths, skillName as SubagentSkillName | OfficialHerdrSkillName);
   }
   return resolveDevelopmentSkillFilePath(paths, skillName as DevelopmentSkillName);
-}
-
-export function resolveCuratedSkillFilePath(
-  paths: PlatformSkillPathsInput,
-  skillName: CuratedSkillName,
-): string {
-  return resolveDevelopmentSkillFilePath(paths, skillName);
 }
 
 /**

@@ -113,29 +113,6 @@ export interface WorktreeRepairResult {
   repaired: boolean;
 }
 
-/** @deprecated Kept for Phase-4 callers migrating from dual worktrees to `WorktreeProvisionResult`. */
-export interface SpecWorktreeProvisionResult {
-  slug: string;
-  branch: string;
-  worktreePath: string;
-  specRepoPath: string;
-  baseBranch: string;
-  baseCommitSha: string;
-  overlaps: CapabilityOverlapNotice[];
-}
-
-/** @deprecated Kept for Phase-4 callers migrating from dual worktrees to `WorktreeProvisionResult`. */
-export interface CodeWorktreeProvisionResult {
-  slug: string;
-  branch: string;
-  worktreePath: string;
-  targetRepoPath: string;
-  baseRef: string;
-  baseCommitSha: string;
-  targetBranch?: string;
-  approvedBy: string;
-}
-
 export type BwrapMountKind =
   | 'ro-bind'
   | 'ro-bind-try'
@@ -171,6 +148,8 @@ export type SandboxCallerRole = 'orchestrator' | 'subagent_internal' | 'subagent
 
 export interface BwrapBuildOptions {
   specovoHome: string;
+  /** Optional `SpecovoStore` instance reused to avoid re-instantiating stores on every command. */
+  store?: SpecovoStore;
   /** Omit for non-project DM or pre-init unbound group turns (exposes zero project dirs). */
   project?: ExecutionProjectConfig;
   /** Optional workflow metadata (used for default worktree cwd, artifacts dir, and Herdr runtime socket dir). */
@@ -301,12 +280,9 @@ export type ExecutionErrorCode =
   | 'UNAUTHORIZED_MAINTAINER'
   | 'GATE1_NOT_APPROVED'
   | 'GATE2_NOT_APPROVED'
-  | 'STAGE_CEILING_DENIED'
-  | 'PRE_SYNC_SPEC_MUTATION'
   | 'PRIMARY_CHECKOUT_DIRTY'
   | 'PRIMARY_BRANCH_MISMATCH'
   | 'WORKTREE_ERROR'
-  | 'SPEC_SYNC_INVALID'
   | 'CODE_RECONCILIATION_FAILED'
   | 'PAIRED_MERGE_FAILED'
   | 'GIT_COMMAND_FAILED'
@@ -334,24 +310,11 @@ export class ExecutionSecurityError extends ExecutionError {
 
 export class GateAuthorizationError extends ExecutionError {
   public constructor(
-    code: 'UNAUTHORIZED_MAINTAINER' | 'GATE1_NOT_APPROVED' | 'GATE2_NOT_APPROVED' | 'STAGE_CEILING_DENIED',
+    code: 'UNAUTHORIZED_MAINTAINER' | 'GATE1_NOT_APPROVED' | 'GATE2_NOT_APPROVED',
     message: string,
   ) {
     super(code, message);
     this.name = 'GateAuthorizationError';
-  }
-}
-
-/** @deprecated Pre-sync guard is retired. */
-export class PreSyncViolationError extends ExecutionError {
-  public readonly violatedPaths: readonly string[];
-  public readonly restoredPaths: readonly string[];
-
-  public constructor(message: string, violatedPaths: readonly string[], restoredPaths: readonly string[]) {
-    super('PRE_SYNC_SPEC_MUTATION', message);
-    this.name = 'PreSyncViolationError';
-    this.violatedPaths = violatedPaths;
-    this.restoredPaths = restoredPaths;
   }
 }
 

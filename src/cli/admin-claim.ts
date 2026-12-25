@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import type { FeishuSdkClient } from '../feishu/types.js';
+import type { SpecovoStore } from '../storage/store.js';
+import { describeError } from './errors.js';
 
 export const ADMIN_CLAIM_TOKEN_BYTES = 16;
 export const ADMIN_CLAIM_TTL_MS = 15 * 60 * 1000;
@@ -23,7 +26,9 @@ function sha256Digest(value: string): Buffer {
  * (zero natural-language regex heuristics). Returns the candidate token string if the DM
  * starts with `/claim`, or `undefined` for non-claim messages.
  */
-export function parseAdminClaimCommand(text: string): { readonly isClaimCommand: true; readonly token: string } | { readonly isClaimCommand: false } {
+export function parseAdminClaimCommand(
+  text: string,
+): { readonly isClaimCommand: true; readonly token: string } | { readonly isClaimCommand: false } {
   const trimmed = text.trim();
   if (!trimmed) {
     return { isClaimCommand: false };
@@ -118,4 +123,118 @@ export class AdminClaimTokenManager {
     }
     return { ok: false, reason: 'invalid' };
   }
+}
+
+export interface HandleAdminClaimDmOptions {
+  readonly dm: {
+    readonly senderId: string;
+    readonly text: string;
+  };
+  readonly store: SpecovoStore;
+  readonly claimManager: AdminClaimTokenManager;
+  readonly getClient: () => FeishuSdkClient | undefined;
+  readonly getBotName?: () => string | undefined;
+  readonly logger: {
+    info(message: string): void;
+    warn(message: string): void;
+  };
+  readonly onClaimed?: (adminOpenId: string) => void | Promise<void>;
+}
+
+async function sendDirectTextReply(
+  getClient: () => FeishuSdkClient | undefined,
+  logger: { warn(message: string): void },
+  recipientOpenId: string,
+  text: string,
+): Promise<void> {
+  const client = getClient();
+  if (!client) {
+    return;
+  }
+  try {
+    await client.im.message.create({
+      params: { receive_id_type: 'open_id' },
+      data: {
+        receive_id: recipientOpenId,
+        msg_type: 'text',
+        content: JSON.stringify({ text }),
+      },
+    });
+  } catch (error) {
+    logger.warn(
+      `Failed to send Feishu DM reply to "${recipientOpenId}": ${describeError(error)}`,
+    );
+  }
+}
+
+/**
+ * Handles inbound Feishu Bot DMs when `globalAdmins` is not yet configured or when a user
+ * sends `/claim <token>`. Returns `true` when the DM was consumed by the pairing protocol,
+ * or `false` when normal Global Admin DM session routing should proceed.
+ */
+export async function handleAdminClaimDm(options: HandleAdminClaimDmOptions): Promise<boolean> {
+  const { dm, store, claimManager, getClient, getBotName, logger, onClaimed } = options;
+  const feishu = store.readFeishuConfig();
+  const parsedClaim = parseAdminClaimCommand(dm.text);
+  const hasAdmins = feishu.globalAdmins.some((id) => id.trim().length > 0);
+
+  if (hasAdmins) {
+    if (!parsedClaim.isClaimCommand) {
+      return false;
+    }
+    claimManager.invalidate();
+    await sendDirectTextReply(
+      getClient,
+      logger,
+      dm.senderId,
+      'Global Admin is already configured. `/claim` is permanently closed.',
+    );
+    return true;
+  }
+
+  if (!parsedClaim.isClaimCommand) {
+    await sendDirectTextReply(
+      getClient,
+      logger,
+      dm.senderId,
+      'No Global Admin is configured yet. Check your SpecOvO host startup log and DM `/claim <token>` to claim Global Admin.',
+    );
+    return true;
+  }
+
+  const result = claimManager.verifyAndConsume(parsedClaim.token);
+  if (!result.ok) {
+    const reply =
+      result.reason === 'invalid'
+        ? 'Invalid claim token.'
+        : 'Claim token is expired or locked. Restart `pnpm specovo start` on the host to generate a fresh one-time token.';
+    await sendDirectTextReply(getClient, logger, dm.senderId, reply);
+    return true;
+  }
+
+  store.updateFeishuConfig((current) => ({
+    ...current,
+    globalAdmins: [...new Set([...current.globalAdmins, dm.senderId])],
+  }));
+  logger.info(`Global Admin claimed by ${dm.senderId} via one-time pairing token`);
+
+  const botName = getBotName?.()?.trim();
+  const botMention = botName ? `@${botName}` : '@<bot-name>';
+  const successLines = [
+    `✓ You are now a SpecOvO Global Admin (${dm.senderId}).`,
+    'You can chat with me naturally right here anytime (for example, ask to open Global Config or check all registered projects).',
+    `To initialize a project repository in a Feishu group, a Group Owner or Group Admin can add me to that group and mention ${botMention} with a project name or remote Git URL.`,
+  ];
+  await sendDirectTextReply(getClient, logger, dm.senderId, successLines.join('\n'));
+
+  if (onClaimed) {
+    try {
+      await onClaimed(dm.senderId);
+    } catch (error) {
+      logger.warn(
+        `Failed to deliver post-claim Global Config Card to "${dm.senderId}": ${describeError(error)}`,
+      );
+    }
+  }
+  return true;
 }

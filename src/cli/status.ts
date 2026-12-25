@@ -1,7 +1,13 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import { assertSafeIdentifier, resolveSpecovoHome } from '../storage/paths.js';
-import type { Config, FeishuConfig, WorkflowStage, WorkflowState } from '../storage/schemas.js';
+import {
+  isActiveChangeStage,
+  TERMINAL_TASK_STAGES,
+  type Config,
+  type FeishuConfig,
+  type WorkflowStage,
+  type WorkflowState,
+} from '../storage/schemas.js';
 import { isGlobalBotConfigured } from '../storage/secrets.js';
 import {
   resolveEffectiveConfigFromLayers,
@@ -20,16 +26,7 @@ import {
   type ProcessLivenessCheck,
 } from './runtime-files.js';
 
-/** Task stages that no longer hold worktrees, sessions, or progress cards. */
-export const TERMINAL_TASK_STAGES: ReadonlySet<WorkflowStage> = new Set<WorkflowStage>([
-  'merged',
-  'abandoned',
-  'reverted',
-]);
-
-export function isActiveChangeStage(stage: WorkflowStage): boolean {
-  return !TERMINAL_TASK_STAGES.has(stage);
-}
+export { TERMINAL_TASK_STAGES, isActiveChangeStage };
 
 export interface WorktreeStatus {
   readonly path: string;
@@ -146,16 +143,29 @@ function worktreeStatus(worktreePath: string | undefined): WorktreeStatus | unde
   return { path: worktreePath, exists: fs.existsSync(worktreePath) };
 }
 
-function collectTaskFiles(store: SpecovoStore, projectId: string): string[] {
+function collectInvalidSlugTaskFiles(
+  store: SpecovoStore,
+  projectId: string,
+): InvalidFileStatus[] {
   const dir = store.paths.stateDir(projectId);
   if (!fs.existsSync(dir)) {
     return [];
   }
-  return fs
+  const invalid: InvalidFileStatus[] = [];
+  const entries = fs
     .readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonc') && !entry.name.startsWith('.'))
     .map((entry) => entry.name)
     .sort();
+  for (const fileName of entries) {
+    const slug = fileName.slice(0, -'.jsonc'.length);
+    try {
+      assertSafeIdentifier(slug, 'slug');
+    } catch (error) {
+      invalid.push({ file: fileName, error: describeError(error) });
+    }
+  }
+  return invalid;
 }
 
 function buildActiveTask(
@@ -269,22 +279,18 @@ function collectProjectStatus(
 
   const taskCounts: Record<string, number> = {};
   const activeTasks: ActiveTaskStatus[] = [];
-  const invalidTasks: InvalidFileStatus[] = [];
-  let totalTasks = 0;
-  for (const fileName of collectTaskFiles(store, projectId)) {
-    const slug = fileName.slice(0, -'.jsonc'.length);
-    try {
-      assertSafeIdentifier(slug, 'slug');
-      const task = store.readWorkflowState(projectId, slug);
-      totalTasks += 1;
-      taskCounts[task.stage] = (taskCounts[task.stage] ?? 0) + 1;
-      if (isActiveChangeStage(task.stage)) {
-        activeTasks.push(buildActiveTask(store, projectId, globalConfig, projectOverrideConfig, task));
-      }
-    } catch (error) {
-      invalidTasks.push({ file: fileName, error: describeError(error) });
+  const invalidTasks: InvalidFileStatus[] = collectInvalidSlugTaskFiles(store, projectId);
+  const validTasks = store.listValidWorkflows(projectId, (slug, error) => {
+    invalidTasks.push({ file: `${slug}.jsonc`, error: describeError(error) });
+  });
+  invalidTasks.sort((a, b) => a.file.localeCompare(b.file));
+  for (const task of validTasks) {
+    taskCounts[task.stage] = (taskCounts[task.stage] ?? 0) + 1;
+    if (isActiveChangeStage(task.stage)) {
+      activeTasks.push(buildActiveTask(store, projectId, globalConfig, projectOverrideConfig, task));
     }
   }
+  const totalTasks = validTasks.length;
 
   return {
     id: project.name,
@@ -301,27 +307,6 @@ function collectProjectStatus(
     activeTasks,
     invalidTasks,
   };
-}
-
-function listProjectDirNames(store: SpecovoStore): string[] {
-  if (!fs.existsSync(store.paths.projectsDir)) {
-    return [];
-  }
-  return fs
-    .readdirSync(store.paths.projectsDir, { withFileTypes: true })
-    .filter((entry) => {
-      if (!entry.isDirectory()) {
-        return false;
-      }
-      try {
-        assertSafeIdentifier(entry.name, 'projectId');
-      } catch {
-        return false;
-      }
-      return fs.existsSync(path.join(store.paths.projectsDir, entry.name, 'project.jsonc'));
-    })
-    .map((entry) => entry.name)
-    .sort();
 }
 
 export function inspectDaemonState(
@@ -400,7 +385,7 @@ export function collectStatus(options: StatusOptions = {}): StatusReport {
   }
 
   const projects = homeExists
-    ? listProjectDirNames(store).map((projectId) => collectProjectStatus(store, globalConfig, projectId))
+    ? store.listProjectIds().map((projectId) => collectProjectStatus(store, globalConfig, projectId))
     : [];
 
   return {

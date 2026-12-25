@@ -1,5 +1,9 @@
+import type {
+  FeishuBotConfig,
+  FeishuProjectBinding,
+  FeishuProjectStoreAdapter,
+} from '../feishu/types.js';
 import type { SpecovoStore } from '../storage/store.js';
-import type { FeishuBotConfig, FeishuProjectBinding, FeishuProjectStoreAdapter } from '../feishu/types.js';
 
 /**
  * Adapts `SpecovoStore` into the decoupled `FeishuProjectStoreAdapter` consumed by
@@ -12,17 +16,8 @@ export function createFeishuStoreAdapter(
   store: SpecovoStore,
   onInvalidProject?: (projectId: string, error: unknown) => void,
 ): FeishuProjectStoreAdapter {
-  const listValidProjects = (): FeishuProjectBinding[] => {
-    const projects: FeishuProjectBinding[] = [];
-    for (const projectId of store.listProjectIds()) {
-      try {
-        projects.push(store.readProjectConfig(projectId));
-      } catch (error) {
-        onInvalidProject?.(projectId, error);
-      }
-    }
-    return projects;
-  };
+  const listValidProjects = (): FeishuProjectBinding[] =>
+    store.listValidProjects(onInvalidProject);
 
   return {
     homeDir: store.homeDir,

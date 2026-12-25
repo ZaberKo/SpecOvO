@@ -6,7 +6,7 @@ import { SpecovoStore } from '../storage/index.js';
 import { atomicWriteFileSync } from '../storage/jsonc.js';
 import { sanitizeTerminalText } from './format.js';
 import { createConfiguredModels } from './models-auth.js';
-import { createReadlineSetupPrompter, type SetupPrompter } from './setup.js';
+import { createReadlineSetupPrompter, type SetupPrompter } from './prompter.js';
 
 export interface LoginProviderInfo {
   readonly id: string;

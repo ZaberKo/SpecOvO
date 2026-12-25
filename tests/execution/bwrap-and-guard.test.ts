@@ -13,7 +13,9 @@ import {
   DEFAULT_SPECOVO_HERDR_SESSION,
   ExecutionSecurityError,
   SingleWorktreeManager,
+  assertWithinBoundary,
   evaluateMountTableAccess,
+  executeScopedControlBash,
   isHostNamespaceSeccompBlocked,
   runGit,
   type ExecutionChangeState,
@@ -944,5 +946,83 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       BACKGROUND_CONTEXT,
     );
     expect(writeRes.ok).toBe(true);
+  });
+
+  it('masks $PI_CODING_AGENT_DIR host credentials, enforces dangling/ancestor symlink checks in assertWithinBoundary, and executes executeScopedControlBash via BwrapSandbox', async () => {
+    // 1. Ancestor & dangling symlink escapes are rejected by `assertWithinBoundary`
+    const safeDir = path.join(tempRoot, 'safe-boundary');
+    const outsideDir = path.join(tempRoot, 'outside-secret');
+    await fs.mkdir(safeDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    const escapeLink = path.join(safeDir, 'escape');
+    await fs.symlink(outsideDir, escapeLink);
+
+    expect(() =>
+      assertWithinBoundary(path.join(escapeLink, 'future-secret.txt'), safeDir, 'testTarget'),
+    ).toThrow(ExecutionSecurityError);
+
+    const danglingLink = path.join(safeDir, 'dangling-secret.txt');
+    await fs.symlink(path.join(outsideDir, 'missing.txt'), danglingLink);
+    expect(() => assertWithinBoundary(danglingLink, safeDir, 'danglingTarget')).toThrow(
+      ExecutionSecurityError,
+    );
+
+    // 2. Custom `$PI_CODING_AGENT_DIR` is masked inside `BwrapSandbox` mount table
+    const fakePiAgentDir = path.join(tempRoot, 'custom-pi-agent-dir');
+    await fs.mkdir(fakePiAgentDir, { recursive: true });
+    const fakePiAuthFile = path.join(fakePiAgentDir, 'auth.json');
+    await fs.writeFile(fakePiAuthFile, '{"anthropic":{"type":"api_key","key":"secret"}}', 'utf8');
+
+    const prevPiDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = fakePiAgentDir;
+    try {
+      const spec = await sandbox.buildCommandSpec({
+        specovoHome,
+        store,
+        project: projectA,
+        callerRole: 'orchestrator',
+        command: 'true',
+      });
+      expect(evaluateMountTableAccess(spec, fakePiAuthFile)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+
+      // 3. `executeScopedControlBash` sets HOME/XDG to `SPECOVO_HOME/lark-home` when present, masks `.env` & `$PI_CODING_AGENT_DIR`, and falls back to `/tmp` when `lark-home` is absent
+      await fs.mkdir(path.join(store.paths.larkHomeDir, '.lark-cli'), { recursive: true });
+      await fs.writeFile(
+        path.join(store.paths.larkHomeDir, '.lark-cli', 'config.json'),
+        '{"apps":[{"appId":"cli_exec_test"}]}',
+        'utf8',
+      );
+      const ctrlRes = await executeScopedControlBash({
+        specovoHome,
+        store,
+        turnEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+        command: `printf "HOME=%s|XDG=%s|ENV=%s|PI=%s" "$HOME" "$XDG_DATA_HOME" "$(test -e '${store.paths.dotEnvPath}' && echo yes || echo no)" "$(test -e '${fakePiAuthFile}' && echo yes || echo no)"`,
+      });
+      if (!ctrlRes.namespaceBlockedByHostSeccomp) {
+        expect(ctrlRes.exitCode).toBe(0);
+        expect(ctrlRes.stdout).toBe(
+          `HOME=${store.paths.larkHomeDir}|XDG=${path.join(store.paths.larkHomeDir, '.local', 'share')}|ENV=no|PI=no`,
+        );
+
+        const homeWithoutLark = path.join(tempRoot, 'home-no-lark');
+        await fs.mkdir(homeWithoutLark, { recursive: true });
+        const noLarkRes = await executeScopedControlBash({
+          specovoHome: homeWithoutLark,
+          turnEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+          command: 'printf "HOME=%s" "$HOME"',
+        });
+        expect(noLarkRes.exitCode).toBe(0);
+        expect(noLarkRes.stdout).toBe('HOME=/tmp');
+      }
+    } finally {
+      if (prevPiDir === undefined) {
+        delete process.env.PI_CODING_AGENT_DIR;
+      } else {
+        process.env.PI_CODING_AGENT_DIR = prevPiDir;
+      }
+    }
   });
 });

@@ -20,6 +20,7 @@ import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messag
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { builtinModels } from '@earendil-works/pi-ai/providers/all';
+import { atomicWriteFile } from '../storage/jsonc.js';
 import type { Config, WorkflowRoleConfig } from '../storage/schemas.js';
 import { loadSpecovoDotEnv } from '../storage/secrets.js';
 import { resolveEffectiveConfigFromLayers, type SpecovoStore } from '../storage/store.js';
@@ -100,22 +101,13 @@ async function writeAuthFileAtomic(
   filePath: string,
   entries: ReadonlyMap<string, Credential>,
 ): Promise<void> {
-  const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   const serialized: Record<string, Credential> = {};
   for (const [providerId, cred] of entries.entries()) {
     serialized[providerId] = cred;
   }
-  const tempPath = path.join(
-    dir,
-    `.${path.basename(filePath)}.specovo-${process.pid}-${Date.now()}.tmp`,
-  );
-  await fs.writeFile(tempPath, `${JSON.stringify(serialized, null, 2)}\n`, {
-    encoding: 'utf8',
+  await atomicWriteFile(filePath, `${JSON.stringify(serialized, null, 2)}\n`, {
     mode: 0o600,
   });
-  await fs.chmod(tempPath, 0o600);
-  await fs.rename(tempPath, filePath);
   await fs.chmod(filePath, 0o600);
 }
 
@@ -729,8 +721,6 @@ export function syncConfiguredWorkflowModels(
     state.overriddenProviderIds.add(providerId);
   }
 }
-
-export const syncConfiguredOrchestratorModels = syncConfiguredWorkflowModels;
 
 /**
  * Constructs a `builtinModels()` catalog wired with SpecOvO's `.env` + process env
