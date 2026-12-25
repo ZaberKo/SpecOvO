@@ -7,10 +7,13 @@ import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   GLOBAL_SPECOVO_HERDR_SESSION,
+  HERDR_INTEGRATION_TARGETS,
   TaskHerdrSessionController,
   buildUniqueHerdrAgentName,
   buildUniqueHerdrReviewerPrefix,
+  parseHerdrIntegrationStatus,
   resolveHerdrBinary,
+  sanitizeInteractiveHarnessArgs,
   type Config,
   type TaskAgentState,
 } from '../../src/agents/index.js';
@@ -22,7 +25,10 @@ import {
   isHostNamespaceSeccompBlocked,
   runGit,
 } from '../../src/execution/index.js';
-import { SpecovoStore } from '../../src/storage/index.js';
+import {
+  SpecovoStore,
+  resolveEffectiveConfigFromLayers,
+} from '../../src/storage/index.js';
 
 async function initFixtureCodeRepo(repoPath: string, baseBranch = 'develop'): Promise<void> {
   await fs.mkdir(repoPath, { recursive: true });
@@ -142,6 +148,119 @@ process.on("SIGTERM", () => {
 }
 
 describe('Task 5.1: Global Named Host Herdr Session (specovo), Per-Workflow Workspaces, Fresh Reviewer Tabs & Shared Idle Reclamation', () => {
+  it('resolves 4-layer development.{coder,reviewer} inheritance, sanitizes interactive harness args for coder vs reviewer, and parses Herdr integration status', () => {
+    const resolved = resolveEffectiveConfigFromLayers({
+      globalConfig: {
+        workflow: {
+          orchestrator: {
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+          },
+        },
+        development: {
+          coder: {
+            harness: 'claude',
+            model: 'claude-sonnet-4-6',
+            permission: 'auto',
+            args: ['--continue', '--verbose'],
+          },
+          reviewer: {
+            harness: 'codex',
+            model: 'gpt-5-codex',
+            permission: 'auto',
+          },
+        },
+      },
+      projectOverrideConfig: {
+        development: {
+          coder: { model: 'claude-opus-4-6' },
+          herdrIdleTimeoutMinutes: 20,
+        },
+      },
+      taskState: {
+        coder: {
+          harness: 'pi',
+          model: 'openai-codex/gpt-5',
+          thinkingLevel: 'high',
+        },
+      },
+      runtimeOverrides: {
+        reviewer: {
+          thinkingLevel: 'medium',
+        },
+      },
+    });
+
+    expect(resolved.development.coder).toEqual({
+      harness: 'pi',
+      model: 'openai-codex/gpt-5',
+      thinkingLevel: 'high',
+      permission: 'auto',
+      args: [],
+    });
+    expect(resolved.development.reviewer).toEqual({
+      harness: 'codex',
+      model: 'gpt-5-codex',
+      thinkingLevel: 'medium',
+      permission: 'auto',
+      args: [],
+    });
+    expect(resolved.development.herdrIdleTimeoutMinutes).toBe(20);
+
+    expect(
+      sanitizeInteractiveHarnessArgs(
+        [
+          '--continue',
+          '-c',
+          '-p',
+          '--print',
+          'exec',
+          'resume',
+          '--resume',
+          'old-session',
+          '--resume=inline-id',
+          '-r',
+          'short-id',
+          '--session-id',
+          'sid-1',
+          '--fork-session',
+          '--conversation',
+          'conv-1',
+          '--session',
+          'sess-1',
+          '--verbose',
+        ],
+        'reviewer',
+      ),
+    ).toEqual(['--verbose']);
+
+    expect(
+      sanitizeInteractiveHarnessArgs(['--continue', '-p', '--print', 'exec', '--verbose'], 'coder'),
+    ).toEqual(['--continue', '--verbose']);
+
+    expect(() => sanitizeInteractiveHarnessArgs(['bad\0arg'], 'coder')).toThrow(
+      /single-line string without null bytes/,
+    );
+
+    expect(HERDR_INTEGRATION_TARGETS).toEqual({
+      claude: 'claude',
+      codex: 'codex',
+      pi: 'pi',
+      agy: 'antigravity-cli',
+    });
+
+    const parsedStatus = parseHerdrIntegrationStatus(
+      [
+        'claude: installed (/home/user/.claude/settings.json)',
+        'codex: outdated (v0.1 -> v0.2)',
+        'antigravity-cli: not installed',
+      ].join('\n'),
+    );
+    expect(parsedStatus.get('claude')).toBe('installed');
+    expect(parsedStatus.get('codex')).toBe('outdated');
+    expect(parsedStatus.get('antigravity-cli')).toBe('not_installed');
+  });
+
   it('defaults to GLOBAL_SPECOVO_HERDR_SESSION ("specovo"), formats globally unique <=32-char agent names, and exposes clean getClientEnv() without forced /tmp/spv-* sockets', async () => {
     const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-herdr-meta-'));
     const specovoHome = path.join(tempRoot, 'specovo-home');
@@ -348,6 +467,33 @@ describe('Task 5.1: Global Named Host Herdr Session (specovo), Per-Workflow Work
       // 1. ensureStarted() creates workspace, renames Tab 1 to 'coder', and populates binding & env.
       const started = await ctrl.ensureStarted();
       expect(started.workspaceId).toBeTruthy();
+
+      // Attaching a second workflow controller to the already-responding session MUST NOT
+      // rewrite or replace `shell.sh` in-place (preventing Linux ETXTBSY races).
+      const shellShPath = path.join(path.dirname(ctrl.configPath), 'shell.sh');
+      const shellStatBefore = await fs.stat(shellShPath);
+      const wtSecond = await worktrees.provisionWorktree({ project, slug: 'heal-flow-2' });
+      const secondCtrl = new TaskHerdrSessionController({
+        specovoHome,
+        project,
+        task: {
+          slug: wtSecond.slug,
+          project: project.name,
+          stage: 'coding',
+          threadId: 'omt_heal_2',
+          requesterId: 'ou_maint_1',
+        },
+        sessionName: testSession,
+        worktreePath: wtSecond.worktreePath,
+        herdrBinary: herdrBin,
+        herdrIdleTimeoutMinutes: 0,
+        env: cleanEnv,
+      });
+      await secondCtrl.ensureStarted();
+      const shellStatAfter = await fs.stat(shellShPath);
+      expect(shellStatAfter.ino).toBe(shellStatBefore.ino);
+      expect(shellStatAfter.mtimeMs).toBe(shellStatBefore.mtimeMs);
+      await secondCtrl.dispose();
 
       const binding1 = ctrl.getWorkspaceBinding();
       const expectedCoderAgent = buildUniqueHerdrAgentName({
