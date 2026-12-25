@@ -47,8 +47,6 @@ SpecOvO MUST post Approval Cards **directly inside the project group Thread** (`
 
 ### Explicit Batch Revision via Native Cloud Docs Inline Selection Comments
 
-Replaces: ### Explicit Batch Revision via Native Cloud Docs Inline Selection Comments
-
 Keep the Review Cloud Doc stable while reviewers read and comment. Whenever a bound-group user sends an in-thread message while the active workflow is in `plan_review` or `outcome_review` with a linked Review Cloud Doc token (`planDocToken` / `gate1DocToken` / `reviewDocToken` for `plan_review`; `acceptanceDocToken` / `gate2DocToken` / `reviewDocToken` for `outcome_review`), backend TypeScript MUST best-effort fetch any unresolved inline selection comments (`commentId`, `quote`, `replies`) from that Review Cloud Doc via `CloudDocBatchCommentsClient.fetchUnresolvedComments(docToken)` (treating API failures non-fatally so thread conversation is never blocked) and, when one or more unresolved comments exist, attach them alongside `cloudDocToken` to `Orchestrator`'s turn input context. When `Orchestrator` revises `<worktree>/spec/changes/<slug>/` and/or code incrementally in `projects/<project>/worktrees/<slug>/` to address those comments, `Orchestrator` SHALL reply to and resolve the addressed comment threads via `lark-cli drive --as bot` (`+add-reply` / `+resolve-comment`) so resolved comments are not re-injected on subsequent turns, and publish the next review round (auto-superseding the prior pending Approval Card).
 
 - **Scenario: Replying in-thread during `plan_review` or `outcome_review` automatically attaches unresolved Review Cloud Doc comments to `Orchestrator`'s turn**

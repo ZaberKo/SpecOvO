@@ -2158,12 +2158,7 @@ export class GateWorkflowEngine {
 
       const requesterLabel =
         task.requesterName?.trim() || (await this.resolveName(project.name, task.requesterId));
-      const reviewToken =
-        task.acceptanceDocToken ??
-        task.gate2DocToken ??
-        task.reviewDocToken ??
-        task.planDocToken ??
-        task.gate1DocToken;
+      const reviewToken = resolveActiveReviewDocToken(task);
       const reviewDocUrl = reviewToken ? this.resolveDocUrl(project.name, reviewToken) : undefined;
 
       const card = buildMergedDeliveryCard({

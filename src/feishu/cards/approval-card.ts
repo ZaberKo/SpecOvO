@@ -1065,33 +1065,31 @@ export interface ApprovalCardsSessionOptions {
   blockingFindings?: string[];
   getMaintainers: () => MaintainerRecipient[] | Promise<MaintainerRecipient[]>;
   /**
-   * Optional verifier authorizing project group members (`Maintainer` or `Member`)
-   * to submit `[ Submit Changes ]` feedback (and, when `isAuthorizedApprover` is unset,
-   * approve/confirm items) while rejecting non-group outsiders.
+   * Optional fallback verifier authorizing project group members (`Maintainer` or `Member`)
+   * when `isAuthorizedApprover` is unset, rejecting non-group outsiders.
    */
   isAuthorizedReviewer?: (openId: string) => boolean | Promise<boolean>;
   /**
    * Optional verifier authorizing project group members (`Maintainer` or `Member`)
-   * to toggle yellow checkers, click `[ Approve ]`, and confirm red overrides while
+   * to click 1-click `[ Approve ]` and confirm 2-step `red` overrides while
    * rejecting non-group outsiders.
    */
   isAuthorizedApprover?: (openId: string) => boolean | Promise<boolean>;
   /**
    * Optional callback reporting whether the workflow thread is currently busy so
-   * `[ Approve ]` and `[ Submit Changes ]` return a queued toast immediately without
+   * `[ Approve ]` / `[ Confirm Approve ]` returns a queued toast immediately without
    * interrupting the active streaming card.
    */
   isThreadBusy?: () => boolean;
-  /**
-   * Optional fetcher invoked on `[ Submit Changes ]` to bundle unresolved Cloud Doc inline comments.
-   */
+  /** @deprecated Legacy hook retained for API compatibility; Cloud Doc comments are fetched on thread turns. */
   fetchCloudDocComments?: (docToken: string) => Promise<BatchDocumentComment[]>;
-  /** Structured wake callback invoked when a verified Maintainer clicks `[ Approve ]`. */
+  /** Structured wake callback invoked when an authorized member clicks `[ Approve ]` / `[ Confirm Approve ]`. */
   onApproved?: (event: ApprovalVerifiedWakeEvent) => void | Promise<void>;
-  /** Structured wake callback invoked when `[ Submit Changes ]` is submitted. */
+  /** @deprecated Legacy hook retained for API compatibility; revisions now arrive via thread messages. */
   onRevisionRequested?: (event: RevisionRequestedWakeEvent) => void | Promise<void>;
   /** Legacy resolution callback retained for backwards compatibility with existing callers. */
   onGateResolved?: (resolution: GateApprovalResolution) => void | Promise<void>;
+  /** @deprecated Legacy hook retained for API compatibility; yellow items no longer use checkboxes. */
   onCheckerStateChanged?: (params: {
     maintainerId: string;
     checkedDecisionIds: string[];
@@ -1614,10 +1612,18 @@ export class ApprovalCardsController {
         ? this.threadOverrideStep
         : this.overrideStepByMaintainer.has(operatorId);
       if (this.riskTier !== "red" || !inOverrideStep) {
+        const resetCard = isThreadMode
+          ? this.buildThreadCard()
+          : this.buildCardForMaintainer(operatorId);
+        this.accountForCallbackCardReturn(isThreadMode, operatorId);
         return {
           toast: {
             type: "error",
             content: "Secondary override confirmation step is required before overriding.",
+          },
+          card: {
+            type: "raw",
+            data: resetCard,
           },
         };
       }
