@@ -167,7 +167,7 @@ export function isPathEqualOrInside(candidatePath: string, boundaryDir: string):
 function resolveCanonicalOrLexicalPath(inputPath: string): string {
   const resolved = path.resolve(inputPath);
   try {
-    return fs.realpathSync(resolved);
+    return resolveRealPathWithMissingSuffix(resolved);
   } catch {
     return resolved;
   }
@@ -175,7 +175,7 @@ function resolveCanonicalOrLexicalPath(inputPath: string): string {
 
 /**
  * Checks whether `pathA` and `pathB` are identical or one resides inside the other,
- * resolving symlinks when either path exists on disk unless `checkRealPathIfExists` is `false`.
+ * resolving symlinks across existing targets and ancestors unless `checkRealPathIfExists` is `false`.
  */
 export function doPathsOverlap(
   pathA: string,

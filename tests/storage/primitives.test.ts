@@ -51,6 +51,26 @@ describe('Task 1.1: cross-layer primitives and public seams', () => {
       await fs.symlink(path.join(boundary, 'nested'), aliasLink);
       expect(doPathsOverlap(boundary, aliasLink)).toBe(true);
       expect(doPathsOverlap(boundary, aliasLink, { checkRealPathIfExists: false })).toBe(false);
+      // Two non-existent leaf paths under a symlinked parent directory resolve consistently
+      expect(
+        doPathsOverlap(
+          path.join(aliasLink, 'future-repo-a'),
+          path.join(boundary, 'nested', 'future-repo-a', 'subdir'),
+        ),
+      ).toBe(true);
+      expect(
+        doPathsOverlap(
+          path.join(aliasLink, 'future-repo-a'),
+          path.join(boundary, 'nested', 'future-repo-a', 'subdir'),
+          { checkRealPathIfExists: false },
+        ),
+      ).toBe(false);
+      expect(
+        doPathsOverlap(
+          path.join(aliasLink, 'future-repo-a'),
+          path.join(boundary, 'nested', 'future-repo-b'),
+        ),
+      ).toBe(false);
 
       // Boolean 3rd arg backward compatibility
       expect(assertPathWithinBoundary(boundary, boundary, true)).toBe(path.resolve(boundary));
