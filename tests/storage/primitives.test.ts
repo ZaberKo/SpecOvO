@@ -210,4 +210,79 @@ describe('Task 1.1: cross-layer primitives and public seams', () => {
     });
     expect(controller.getCheckedDecisions()).toEqual(['dec_1']);
   });
+
+  it('provides fault-tolerant SpecovoStore.listValidProjects and listValidWorkflows across extracted storage modules', async () => {
+    const {
+      SpecovoStore,
+      resolveEffectiveConfigFromLayers,
+      readSessionCursorAtPath,
+      writeSessionCursorAtPath,
+      readActiveStreamsAtPath,
+      upsertActiveStreamAtPath,
+      pruneStaleProjectScratchDirs,
+    } = await import('../../src/storage/index.js');
+
+    expect(typeof resolveEffectiveConfigFromLayers).toBe('function');
+    expect(typeof readSessionCursorAtPath).toBe('function');
+    expect(typeof writeSessionCursorAtPath).toBe('function');
+    expect(typeof readActiveStreamsAtPath).toBe('function');
+    expect(typeof upsertActiveStreamAtPath).toBe('function');
+    expect(typeof pruneStaleProjectScratchDirs).toBe('function');
+
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-store-fault-tolerant-'));
+    try {
+      const homeDir = path.join(root, 'home');
+      const repoGood = path.join(root, 'repo-good');
+      await fs.mkdir(repoGood, { recursive: true });
+
+      const store = new SpecovoStore({ homeDir });
+      await store.initialize();
+
+      store.writeProjectConfig({
+        name: 'good-proj',
+        repoPath: repoGood,
+        chatId: 'oc_good',
+        maintainers: ['ou_1'],
+        members: [],
+        initialized: true,
+      });
+      await fs.mkdir(store.paths.projectDir('bad-proj'), { recursive: true });
+      await fs.writeFile(store.paths.projectConfigPath('bad-proj'), '{ invalid jsonc', 'utf8');
+
+      const invalidProjects: string[] = [];
+      const validProjects = store.listValidProjects((projectId) => {
+        invalidProjects.push(projectId);
+      });
+      expect(validProjects.map((p) => p.name)).toEqual(['good-proj']);
+      expect(invalidProjects).toEqual(['bad-proj']);
+
+      store.writeWorkflowState({
+        slug: 'good-task',
+        project: 'good-proj',
+        threadId: 'omt_1',
+        requesterId: 'ou_1',
+        stage: 'coding',
+        revisionRound: 0,
+        flaggedDecisions: [],
+        checkedDecisions: [],
+        approvalState: {},
+        createdAt: '2026-12-26T00:00:00.000Z',
+        updatedAt: '2026-12-26T00:00:00.000Z',
+      });
+      await fs.writeFile(
+        store.paths.workflowStatePath('good-proj', 'corrupt-task'),
+        '{ broken',
+        'utf8',
+      );
+
+      const invalidSlugs: string[] = [];
+      const validWorkflows = store.listValidWorkflows('good-proj', (slug) => {
+        invalidSlugs.push(slug);
+      });
+      expect(validWorkflows.map((w) => w.slug)).toEqual(['good-task']);
+      expect(invalidSlugs).toEqual(['corrupt-task']);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

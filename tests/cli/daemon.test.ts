@@ -954,4 +954,97 @@ describe('SpecovoDaemon', () => {
 
     await daemon.stop();
   });
+
+  it('stat-gates refreshConfiguredModels in workflow-bridge across unchanged turns and re-exports prompter helpers cleanly', async () => {
+    const cli = await import('../../src/cli/index.js');
+    const setupMod = await import('../../src/cli/setup.js');
+    const prompterMod = await import('../../src/cli/prompter.js');
+
+    expect(cli.filterSelectOptions).toBe(prompterMod.filterSelectOptions);
+    expect(setupMod.createReadlineSetupPrompter).toBe(prompterMod.createReadlineSetupPrompter);
+
+    const seeded = seedHealthyHome('daemon-stat-gate-');
+    const harness = createHarness(seeded);
+    const { SingleWorktreeManager } = await import('../../src/execution/worktree-manager.js');
+    const customWtManager = new SingleWorktreeManager({ store: seeded.store });
+    const repairSpy = vi.spyOn(customWtManager, 'repairProjectWorktrees');
+
+    const handlersFactory = cli.createDaemonWorkflowHandlers({
+      env: seeded.env,
+      piAuthPath: null,
+      worktreeManager: customWtManager,
+      useHerdrSupervisor: false,
+    });
+
+    const ctx = {
+      specovoHome: seeded.home,
+      store: seeded.store,
+      gateway: {
+        stopAll: () => {},
+        startProject: async () => undefined,
+        getClient: () => fakeSdkClient(),
+        listActiveProjectIds: () => [PROJECT_ID],
+      },
+      logger: harness.logger,
+      getProjectClient: () => fakeSdkClient(),
+    };
+
+    const handlers = await handlersFactory(ctx);
+    // `createDaemonWorkflowHandlers` no longer duplicates startup `repairProjectWorktrees` (`SpecovoDaemon.start()` owns it).
+    expect(repairSpy).not.toHaveBeenCalled();
+
+    const readGlobalSpy = vi.spyOn(seeded.store, 'readGlobalConfig');
+
+    // Repeated card actions with unchanged config.jsonc `(mtimeMs, size)` skip re-reading/re-parsing `config.jsonc`!
+    await handlers.onCardAction?.(
+      PROJECT_ID,
+      {
+        operator: { open_id: 'ou_maint_1' },
+        action: { tag: 'button', value: { action: 'stream.set_fold_level', cardId: 'missing' } },
+      } as never,
+      ctx,
+    );
+    await handlers.onCardAction?.(
+      PROJECT_ID,
+      {
+        operator: { open_id: 'ou_maint_1' },
+        action: { tag: 'button', value: { action: 'stream.set_fold_level', cardId: 'missing' } },
+      } as never,
+      ctx,
+    );
+    expect(readGlobalSpy).toHaveBeenCalledTimes(0);
+
+    // Updating `config.jsonc` on disk changes `(mtimeMs, size)`, triggering `syncConfiguredWorkflowModels` on the next event!
+    seeded.store.updateGlobalConfig((current) => ({
+      ...current,
+      workflow: {
+        ...current.workflow,
+        idleTimeoutMinutes: 45,
+      },
+    }));
+    readGlobalSpy.mockClear();
+
+    await handlers.onCardAction?.(
+      PROJECT_ID,
+      {
+        operator: { open_id: 'ou_maint_1' },
+        action: { tag: 'button', value: { action: 'stream.set_fold_level', cardId: 'missing' } },
+      } as never,
+      ctx,
+    );
+    expect(readGlobalSpy).toHaveBeenCalledTimes(1);
+
+    // Subsequent event with unchanged config is skipped again!
+    await handlers.onCardAction?.(
+      PROJECT_ID,
+      {
+        operator: { open_id: 'ou_maint_1' },
+        action: { tag: 'button', value: { action: 'stream.set_fold_level', cardId: 'missing' } },
+      } as never,
+      ctx,
+    );
+    expect(readGlobalSpy).toHaveBeenCalledTimes(1);
+
+    await handlers.onShutdown?.(ctx);
+  });
 });

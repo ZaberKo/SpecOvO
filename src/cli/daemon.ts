@@ -19,12 +19,17 @@ import type {
   RoutedOrchestratorTurn,
   UnboundGroupTurn,
 } from '../feishu/types.js';
-import type { WorkflowStage, WorkflowState } from '../storage/schemas.js';
+import { decodeDurableSessionKey } from '../storage/paths.js';
+import {
+  isActiveChangeStage,
+  type WorkflowStage,
+  type WorkflowState,
+} from '../storage/schemas.js';
 import { SpecovoStore } from '../storage/store.js';
 import { describeError } from './errors.js';
 import {
   AdminClaimTokenManager,
-  parseAdminClaimCommand,
+  handleAdminClaimDm,
 } from './admin-claim.js';
 import { assessNodeRuntime } from './node-runtime.js';
 import {
@@ -39,7 +44,6 @@ import {
   type RecoveredHeartbeatRuntime,
   type RecoveredSessionRuntime,
 } from './runtime-files.js';
-import { isActiveChangeStage } from './status.js';
 import { createFeishuStoreAdapter } from './store-adapters.js';
 import {
   createDaemonWorkflowHandlers,
@@ -221,17 +225,6 @@ const DEFAULT_STATUS_REFRESH_MS = 30_000;
 const HANDLED_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM'];
 
 type DaemonPhase = 'idle' | 'starting' | 'running' | 'stopping' | 'stopped';
-
-function decodeThreadDirectoryName(dirName: string): string | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(dirName)) {
-    return undefined;
-  }
-  const decoded = Buffer.from(dirName, 'base64url').toString('utf8');
-  if (decoded.trim().length === 0 || Buffer.from(decoded, 'utf8').toString('base64url') !== dirName) {
-    return undefined;
-  }
-  return decoded;
-}
 
 async function settleWithTimeout(
   label: string,
@@ -442,7 +435,19 @@ export class SpecovoDaemon {
         this.logger.info(
           `Received Feishu DM from ${dm.senderId} (chatId=${dm.chatId})`,
         );
-        const handledClaim = await this.handleAdminClaimDm(dm);
+        const handledClaim = await handleAdminClaimDm({
+          dm,
+          store: this.store,
+          claimManager: this.adminClaimManager,
+          getClient: () => this.gateway?.getClient(),
+          getBotName: () => this.gateway?.getBotName?.(),
+          logger: this.logger,
+          onClaimed: async (adminOpenId) => {
+            if (this.handlers.onGlobalAdminClaimed && this.context) {
+              await this.handlers.onGlobalAdminClaimed(adminOpenId, this.context);
+            }
+          },
+        });
         if (handledClaim) {
           return;
         }
@@ -492,89 +497,6 @@ export class SpecovoDaemon {
       : new MultiProjectFeishuGateway(gatewayOptions);
   }
 
-  private async sendDirectTextReply(recipientOpenId: string, text: string): Promise<void> {
-    const client = this.gateway?.getClient();
-    if (!client) {
-      return;
-    }
-    try {
-      await client.im.message.create({
-        params: { receive_id_type: 'open_id' },
-        data: {
-          receive_id: recipientOpenId,
-          msg_type: 'text',
-          content: JSON.stringify({ text }),
-        },
-      });
-    } catch (error) {
-      this.logger.warn(
-        `Failed to send Feishu DM reply to "${recipientOpenId}": ${describeError(error)}`,
-      );
-    }
-  }
-
-  private async handleAdminClaimDm(dm: DirectMessageEvent): Promise<boolean> {
-    const feishu = this.store.readFeishuConfig();
-    const parsedClaim = parseAdminClaimCommand(dm.text);
-    const hasAdmins = feishu.globalAdmins.some((id) => id.trim().length > 0);
-
-    if (hasAdmins) {
-      if (!parsedClaim.isClaimCommand) {
-        return false;
-      }
-      this.adminClaimManager.invalidate();
-      await this.sendDirectTextReply(
-        dm.senderId,
-        'Global Admin is already configured. `/claim` is permanently closed.',
-      );
-      return true;
-    }
-
-    if (!parsedClaim.isClaimCommand) {
-      await this.sendDirectTextReply(
-        dm.senderId,
-        'No Global Admin is configured yet. Check your SpecOvO host startup log and DM `/claim <token>` to claim Global Admin.',
-      );
-      return true;
-    }
-
-    const result = this.adminClaimManager.verifyAndConsume(parsedClaim.token);
-    if (!result.ok) {
-      const reply =
-        result.reason === 'invalid'
-          ? 'Invalid claim token.'
-          : 'Claim token is expired or locked. Restart `pnpm specovo start` on the host to generate a fresh one-time token.';
-      await this.sendDirectTextReply(dm.senderId, reply);
-      return true;
-    }
-
-    this.store.updateFeishuConfig((current) => ({
-      ...current,
-      globalAdmins: [...new Set([...current.globalAdmins, dm.senderId])],
-    }));
-    this.logger.info(`Global Admin claimed by ${dm.senderId} via one-time pairing token`);
-
-    const botMention = this.gateway?.getBotName?.()?.trim()
-      ? `@${this.gateway.getBotName()!.trim()}`
-      : '@<bot-name>';
-    const successLines = [
-      `✓ You are now a SpecOvO Global Admin (${dm.senderId}).`,
-      'You can chat with me naturally right here anytime (for example, ask to open Global Config or check all registered projects).',
-      `To initialize a project repository in a Feishu group, a Group Owner or Group Admin can add me to that group and mention ${botMention} with a project name or remote Git URL.`,
-    ];
-    await this.sendDirectTextReply(dm.senderId, successLines.join('\n'));
-    if (this.handlers.onGlobalAdminClaimed && this.context) {
-      try {
-        await this.handlers.onGlobalAdminClaimed(dm.senderId, this.context);
-      } catch (error) {
-        this.logger.warn(
-          `Failed to deliver post-claim Global Config Card to "${dm.senderId}": ${describeError(error)}`,
-        );
-      }
-    }
-    return true;
-  }
-
   private buildContext(gateway: DaemonGateway): DaemonContext {
     return {
       specovoHome: this.specovoHome,
@@ -610,18 +532,11 @@ export class SpecovoDaemon {
   }
 
   private listActiveTasks(projectId: string): WorkflowState[] {
-    const tasks: WorkflowState[] = [];
-    for (const slug of this.store.listWorkflowSlugs(projectId)) {
-      try {
-        const task = this.store.readWorkflowState(projectId, slug);
-        if (isActiveChangeStage(task.stage)) {
-          tasks.push(task);
-        }
-      } catch (error) {
+    return this.store
+      .listValidWorkflows(projectId, (slug, error) => {
         this.logger.warn(`Skipping invalid task ${projectId}/${slug}: ${describeError(error)}`);
-      }
-    }
-    return tasks;
+      })
+      .filter((task) => isActiveChangeStage(task.stage));
   }
 
   /**
@@ -643,7 +558,7 @@ export class SpecovoDaemon {
         if (!entry.isDirectory()) {
           continue;
         }
-        const threadId = decodeThreadDirectoryName(entry.name);
+        const threadId = decodeDurableSessionKey(entry.name);
         if (threadId === undefined) {
           continue;
         }
@@ -680,18 +595,22 @@ export class SpecovoDaemon {
 
   private async repairRegisteredProjectWorktrees(): Promise<void> {
     const worktreeManager = new SingleWorktreeManager({ store: this.store });
-    for (const projectId of this.store.listProjectIds()) {
+    const projects = this.store.listValidProjects((projectId, error) => {
+      this.logger.warn(
+        `Best-effort worktree repair skipped for project "${projectId}": ${describeError(error)}`,
+      );
+    });
+    for (const project of projects) {
       try {
-        const project = this.store.readProjectConfig(projectId);
         const result = await worktreeManager.repairProjectWorktrees(project);
         if (result.repaired) {
           this.logger.info(
-            `Repaired ${result.repairedWorktreePaths.length} Git worktree pointer(s) for project "${projectId}"`,
+            `Repaired ${result.repairedWorktreePaths.length} Git worktree pointer(s) for project "${project.name}"`,
           );
         }
       } catch (error) {
         this.logger.warn(
-          `Best-effort worktree repair skipped for project "${projectId}": ${describeError(error)}`,
+          `Best-effort worktree repair skipped for project "${project.name}": ${describeError(error)}`,
         );
       }
     }
@@ -742,7 +661,7 @@ export class SpecovoDaemon {
           if (!entry.isDirectory()) {
             continue;
           }
-          const threadId = decodeThreadDirectoryName(entry.name);
+          const threadId = decodeDurableSessionKey(entry.name);
           if (threadId === undefined) {
             continue;
           }
@@ -759,7 +678,7 @@ export class SpecovoDaemon {
         if (!entry.isDirectory()) {
           continue;
         }
-        const decoded = decodeThreadDirectoryName(entry.name);
+        const decoded = decodeDurableSessionKey(entry.name);
         if (decoded === undefined) {
           continue;
         }

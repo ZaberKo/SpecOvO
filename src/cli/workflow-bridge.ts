@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import type { Models } from '@earendil-works/pi-ai';
 import type { ModelRef } from '@earendil-works/pi-durable';
 import type { SandboxedBashExecutor } from '../agents/index.js';
@@ -19,8 +20,10 @@ import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
 import {
   ensureGlobalLarkCliProfile,
+  isActiveChangeStage,
   loadSpecovoDotEnv,
   type Config,
+  type SpecovoStore,
 } from '../storage/index.js';
 import {
   BotControlServer,
@@ -100,6 +103,26 @@ function collectValidProjectOverrideConfigs(ctx: DaemonContext): Config[] {
   return overrides;
 }
 
+function buildWorkflowConfigStatSignature(store: SpecovoStore): string {
+  const parts: string[] = [];
+  try {
+    const stat = fs.statSync(store.paths.configPath);
+    parts.push(`global:${stat.mtimeMs}:${stat.size}`);
+  } catch {
+    parts.push('global:absent');
+  }
+  for (const projectId of store.listProjectIds()) {
+    const overridePath = store.paths.projectOverrideConfigPath(projectId);
+    try {
+      const stat = fs.statSync(overridePath);
+      parts.push(`proj:${projectId}:${stat.mtimeMs}:${stat.size}`);
+    } catch {
+      // Project has no config.jsonc override.
+    }
+  }
+  return parts.join('|');
+}
+
 /**
  * Builds the `SpecovoWorkflowHandlers` factory wiring `src/workflow`
  * (`createSpecovoWorkflowRuntime`: `GateWorkflowEngine`, `ThreadOrchestratorManager`,
@@ -153,8 +176,16 @@ export function createDaemonWorkflowHandlers(
           ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
         });
     const models = options.models ?? ownedConfiguredModels!;
-    const refreshConfiguredModels = (): void => {
+    let lastSyncedConfigSignature: string | undefined = ownedConfiguredModels
+      ? buildWorkflowConfigStatSignature(ctx.store)
+      : undefined;
+
+    const refreshConfiguredModels = (force = false): void => {
       if (!ownedConfiguredModels) {
+        return;
+      }
+      const nextSignature = buildWorkflowConfigStatSignature(ctx.store);
+      if (!force && nextSignature === lastSyncedConfigSignature) {
         return;
       }
       try {
@@ -163,6 +194,7 @@ export function createDaemonWorkflowHandlers(
           ctx.store.readGlobalConfig(),
           collectValidProjectOverrideConfigs(ctx),
         );
+        lastSyncedConfigSignature = nextSignature;
       } catch (error) {
         ctx.logger.warn(
           `Failed to refresh workflow model overrides from config.jsonc: ${describeError(error)}`,
@@ -181,7 +213,7 @@ export function createDaemonWorkflowHandlers(
       ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
       env: effectiveEnv,
       onConfigUpdated: () => {
-        refreshConfiguredModels();
+        refreshConfiguredModels(true);
       },
     });
 
@@ -248,14 +280,8 @@ export function createDaemonWorkflowHandlers(
         startingWorkflowThreads.add(threadLockKey);
         try {
           const activeThreadChange = ctx.store
-            .listWorkflows(req.projectId)
-            .find(
-              (change) =>
-                change.threadId === req.threadId &&
-                change.stage !== 'merged' &&
-                change.stage !== 'abandoned' &&
-                change.stage !== 'reverted',
-            );
+            .listValidWorkflows(req.projectId)
+            .find((change) => change.threadId === req.threadId && isActiveChangeStage(change.stage));
           if (activeThreadChange) {
             return {
               ok: false,
@@ -388,24 +414,6 @@ export function createDaemonWorkflowHandlers(
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
     runtimeRef = runtime;
-
-    // Self-healing cross-server migration: repair bidirectional `.git` worktree pointers
-    // for every registered project before recovered sessions or turns run Git commands.
-    for (const projectId of ctx.store.listProjectIds()) {
-      try {
-        const project = ctx.store.readProjectConfig(projectId);
-        const repaired = await runtime.worktreeManager.repairProjectWorktrees(project);
-        if (repaired.repaired) {
-          ctx.logger.info(
-            `Repaired ${repaired.repairedWorktreePaths.length} Git worktree pointer(s) for project "${projectId}"`,
-          );
-        }
-      } catch (error) {
-        ctx.logger.warn(
-          `Best-effort worktree repair skipped for "${projectId}": ${describeError(error)}`,
-        );
-      }
-    }
 
     await options.onRuntimeCreated?.(runtime, ctx);
 

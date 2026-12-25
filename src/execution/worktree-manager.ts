@@ -404,9 +404,6 @@ export interface SingleWorktreeManagerOptions {
   store?: SpecovoStore;
 }
 
-/** @deprecated Alias of `SingleWorktreeManagerOptions` for Phase-4 callers. */
-export type DualWorktreeManagerOptions = SingleWorktreeManagerOptions;
-
 /**
  * Manages single-repository flattened Git worktrees directly at
  * `projects/<project>/worktrees/<slug>/` on branch `specovo/<slug>` (carrying both
@@ -458,21 +455,6 @@ export class SingleWorktreeManager {
     return `specovo/${slug}`;
   }
 
-  /** Alias of `getWorktreePath` kept for downstream callers during Phase-4 migration. */
-  public getTaskWorktreeRoot(projectId: string, slug: string): string {
-    return this.getWorktreePath(projectId, slug);
-  }
-
-  /** @deprecated Alias of `getWorktreePath` for Phase-4 callers. */
-  public getCodeWorktreePath(projectId: string, slug: string): string {
-    return this.getWorktreePath(projectId, slug);
-  }
-
-  /** @deprecated Alias of `getWorktreePath` for Phase-4 callers. */
-  public getSpecWorktreePath(projectId: string, slug: string): string {
-    return this.getWorktreePath(projectId, slug);
-  }
-
   public getTaskArtifactsPath(projectId: string, slug: string): string {
     return this.getArtifactsPath(projectId, slug);
   }
@@ -481,16 +463,6 @@ export class SingleWorktreeManager {
     validateSafeIdentifier(projectId, 'projectId');
     validateWorkflowSlug(slug, 'slug');
     return this.paths.taskRuntimeDir(projectId, slug);
-  }
-
-  /** @deprecated Alias of `getBranchName` for Phase-4 callers. */
-  public getCodeBranchName(slug: string): string {
-    return this.getBranchName(slug);
-  }
-
-  /** @deprecated Alias of `getBranchName` for Phase-4 callers. */
-  public getSpecBranchName(slug: string): string {
-    return this.getBranchName(slug);
   }
 
   /**
