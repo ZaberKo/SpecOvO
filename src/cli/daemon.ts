@@ -358,6 +358,7 @@ export class SpecovoDaemon {
       this.context = this.buildContext(this.gateway);
       this.handlers = await this.resolveHandlers(this.context);
 
+      await this.pruneProjectScratchDirectories();
       await this.repairRegisteredProjectWorktrees();
       await this.recoverDurableSessions(this.context);
       this.seedActiveThreadsOnGateway(this.gateway);
@@ -658,6 +659,23 @@ export class SpecovoDaemon {
     }
     sessions.sort((a, b) => `${a.projectId}/${a.threadId}`.localeCompare(`${b.projectId}/${b.threadId}`));
     return sessions;
+  }
+
+  private async pruneProjectScratchDirectories(): Promise<void> {
+    try {
+      const pruned = await this.store.pruneStaleProjectScratchDirs({
+        nowMs: this.now().getTime(),
+      });
+      if (pruned.prunedFiles > 0 || pruned.prunedDirs > 0) {
+        this.logger.info(
+          `Pruned ${pruned.prunedFiles} stale scratch file(s) and ${pruned.prunedDirs} empty directory(s) (> 24h) under projects/*/artifacts/tmp/`,
+        );
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Best-effort project scratch tmp cleanup skipped: ${describeError(error)}`,
+      );
+    }
   }
 
   private async repairRegisteredProjectWorktrees(): Promise<void> {

@@ -433,6 +433,7 @@ export class SpecCloudDocsMirror {
     changeSlug: string;
     reviewInput: SinglePageReviewDocInput;
     screenshotAllowedRootDir?: string;
+    screenshotAllowedRootDirs?: readonly string[];
     allowUnlockForNextRound?: boolean;
   }): Promise<{
     documentId: string;
@@ -459,6 +460,9 @@ export class SpecCloudDocsMirror {
       reviewInput: params.reviewInput,
       ...(params.screenshotAllowedRootDir
         ? { screenshotAllowedRootDir: params.screenshotAllowedRootDir }
+        : {}),
+      ...(params.screenshotAllowedRootDirs
+        ? { screenshotAllowedRootDirs: params.screenshotAllowedRootDirs }
         : {}),
     });
 

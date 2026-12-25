@@ -767,8 +767,12 @@ export class GateWorkflowEngine {
 
     // 2. Publish single-page folded Review Cloud Doc (with screenshot uploads from artifacts or /tmp).
     const artifactsDir = this.worktreeManager.getArtifactsPath(project.name, input.slug);
+    const scratchTmpDir = this.store.ensureProjectScratchTmpDir(project.name);
     await fs.mkdir(artifactsDir, { recursive: true });
-    await this.assertNoSpecovoHomeScreenshotEscape(input.submission, artifactsDir);
+    await this.assertNoSpecovoHomeScreenshotEscape(input.submission, [
+      artifactsDir,
+      scratchTmpDir,
+    ]);
 
     const normalizedSubmission: ReviewSubmission =
       round >= 2 && (!input.submission.revisionDeltas || input.submission.revisionDeltas.length === 0)
@@ -810,7 +814,7 @@ export class GateWorkflowEngine {
         folderToken: changeFolderToken,
         ...(existingDocToken ? { existingDocToken } : {}),
         reviewInput,
-        screenshotAllowedRootDirs: [artifactsDir, os.tmpdir(), '/tmp'],
+        screenshotAllowedRootDirs: [artifactsDir, scratchTmpDir, os.tmpdir(), '/tmp'],
       });
       documentId = published.documentId;
       reviewDocUrl = mirror.getDocUrl(documentId);
@@ -819,6 +823,7 @@ export class GateWorkflowEngine {
         changeSlug: input.slug,
         reviewInput,
         screenshotAllowedRootDir: artifactsDir,
+        screenshotAllowedRootDirs: [artifactsDir, scratchTmpDir],
         allowUnlockForNextRound: true,
       });
       documentId = published.documentId;
@@ -2039,18 +2044,23 @@ export class GateWorkflowEngine {
 
   private async assertNoSpecovoHomeScreenshotEscape(
     submission: ReviewSubmission,
-    artifactsDir: string,
+    allowedSpecovoDirs: string | readonly string[],
   ): Promise<void> {
     const resolvedHome = await fs
       .realpath(path.resolve(this.store.homeDir))
       .catch(() => path.resolve(this.store.homeDir));
     const homePrefix = resolvedHome.endsWith(path.sep) ? resolvedHome : `${resolvedHome}${path.sep}`;
-    const resolvedArtifacts = await fs
-      .realpath(path.resolve(artifactsDir))
-      .catch(() => path.resolve(artifactsDir));
-    const artifactsPrefix = resolvedArtifacts.endsWith(path.sep)
-      ? resolvedArtifacts
-      : `${resolvedArtifacts}${path.sep}`;
+    const dirList = typeof allowedSpecovoDirs === 'string' ? [allowedSpecovoDirs] : allowedSpecovoDirs;
+    const resolvedAllowedPrefixes: string[] = [];
+    for (const dir of dirList) {
+      const resolvedDir = await fs.realpath(path.resolve(dir)).catch(() => path.resolve(dir));
+      resolvedAllowedPrefixes.push(
+        resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`,
+      );
+    }
+    const primaryArtifactsDir = resolvedAllowedPrefixes[0]
+      ? resolvedAllowedPrefixes[0].slice(0, -1)
+      : path.resolve(typeof allowedSpecovoDirs === 'string' ? allowedSpecovoDirs : dirList[0] ?? '.');
 
     for (const item of submission.items) {
       for (const shot of item.screenshots ?? []) {
@@ -2058,11 +2068,14 @@ export class GateWorkflowEngine {
         if (!rawPath) continue;
         const candidate = path.isAbsolute(rawPath)
           ? path.resolve(rawPath)
-          : path.resolve(resolvedArtifacts, rawPath);
+          : path.resolve(primaryArtifactsDir, rawPath);
         const realCandidate = await fs.realpath(candidate).catch(() => candidate);
+        const isAllowedInsideHome = resolvedAllowedPrefixes.some(
+          (prefix) => candidate.startsWith(prefix) && realCandidate.startsWith(prefix),
+        );
         if (
           (candidate.startsWith(homePrefix) || realCandidate.startsWith(homePrefix)) &&
-          !(candidate.startsWith(artifactsPrefix) && realCandidate.startsWith(artifactsPrefix))
+          !isAllowedInsideHome
         ) {
           throw new Error(
             `Screenshot path "${rawPath}" escapes allowed sandbox directory`,

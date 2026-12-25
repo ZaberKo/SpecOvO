@@ -621,6 +621,7 @@ export class TaskHerdrSessionController {
   private readonly sharedSession: SharedHerdrSessionState;
   private readonly specRootPath: string;
   private readonly artifactsDirPath: string;
+  private readonly scratchDirPath: string;
   private readonly skillsDirPath: string;
   private readonly defaultCoderAgentName: string;
   private readonly reviewerAgentPrefix: string;
@@ -699,6 +700,10 @@ export class TaskHerdrSessionController {
     this.artifactsDirPath = assertWithinDirectoryBoundary(
       projectDir,
       options.artifactsDirPath ?? defaultArtifactsDir,
+    );
+    this.scratchDirPath = assertWithinDirectoryBoundary(
+      projectDir,
+      path.join(projectArtifactsRoot, 'tmp'),
     );
     this.runtimeDir = assertWithinDirectoryBoundary(
       projectDir,
@@ -1094,6 +1099,7 @@ export class TaskHerdrSessionController {
       ...(this.primaryPaneId ? { SPECOVO_HERDR_CODER_PANE_ID: this.primaryPaneId } : {}),
       SPECOVO_ACTIVE_SPEC_ROOT: this.specRootPath,
       SPECOVO_PROOF_ARTIFACTS_DIR: this.artifactsDirPath,
+      SPECOVO_SCRATCH_DIR: this.scratchDirPath,
       SPECOVO_SKILLS_DIR: this.skillsDirPath,
       SHELL: '/bin/bash',
     };
@@ -1347,6 +1353,7 @@ export class TaskHerdrSessionController {
     const session = this.sharedSession;
 
     await fs.mkdir(this.artifactsDirPath, { recursive: true });
+    await fs.mkdir(this.scratchDirPath, { recursive: true, mode: 0o700 });
     await emitCuratedSkills({
       homeDir: this.specovoHome,
       skillsDir: path.join(this.specovoHome, 'skills'),
@@ -1581,10 +1588,12 @@ export class TaskHerdrSessionController {
         }
       }
 
+      await fs.mkdir(this.scratchDirPath, { recursive: true, mode: 0o700 });
       const execEnv = this.buildExecEnv();
       const workspaceEnv: Record<string, string> = {
         SPECOVO_ACTIVE_SPEC_ROOT: this.specRootPath,
         SPECOVO_PROOF_ARTIFACTS_DIR: this.artifactsDirPath,
+        SPECOVO_SCRATCH_DIR: this.scratchDirPath,
         SPECOVO_SKILLS_DIR: this.skillsDirPath,
         PATH: execEnv.PATH ?? '/usr/bin:/bin',
         SHELL: '/bin/bash',

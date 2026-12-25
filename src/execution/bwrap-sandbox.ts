@@ -347,21 +347,6 @@ export class BwrapSandbox {
     const callerRole: SandboxCallerRole = options.callerRole ?? 'subagent_cli';
     const isInternalAgent = callerRole === 'orchestrator' || callerRole === 'subagent_internal';
 
-    // Expose the host-signed internal `specovo-bot` Unix socket strictly to `orchestrator`.
-    if (callerRole === 'orchestrator' && options.extraEnv?.SPECOVO_BOT_SOCK) {
-      const candidateSock = path.resolve(options.extraEnv.SPECOVO_BOT_SOCK);
-      if (
-        isPathEqualOrInside(candidateSock, os.tmpdir()) &&
-        (await pathExists(candidateSock))
-      ) {
-        appendMount(mounts, args, {
-          kind: 'bind',
-          src: candidateSock,
-          dest: candidateSock,
-        });
-      }
-    }
-
     // Collect sibling project repositories, managed `reposDir`, and configured Feishu secret env vars.
     const discoveredSiblingProjectRepos: string[] = [];
     const discoveredSecretEnvVars = new Set<string>(['FEISHU_APP_SECRET']);
@@ -436,6 +421,27 @@ export class BwrapSandbox {
     // Mask entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`,
     // `durable/`, `run/`, `lark-home/`, and all sibling `projects/*`).
     appendMount(mounts, args, { kind: 'tmpfs', dest: specovoHome });
+
+    // Expose the host-signed internal `specovo-bot` Unix socket strictly to `orchestrator`
+    // (mounted AFTER `--tmpfs <specovoHome>` and BEFORE `--remount-ro <specovoHome>` so sockets
+    // under `SPECOVO_HOME/run/bot-*.sock` are single-file bound while sibling `run/` files stay masked).
+    if (callerRole === 'orchestrator' && options.extraEnv?.SPECOVO_BOT_SOCK) {
+      const candidateSock = path.resolve(options.extraEnv.SPECOVO_BOT_SOCK);
+      const isAllowedBotSock =
+        candidateSock.endsWith('.sock') &&
+        (isPathEqualOrInside(candidateSock, manager.paths.runDir) ||
+          isPathEqualOrInside(candidateSock, os.tmpdir()) ||
+          isPathEqualOrInside(candidateSock, '/tmp')) &&
+        (!isPathEqualOrInside(candidateSock, specovoHome) ||
+          isPathEqualOrInside(candidateSock, manager.paths.runDir));
+      if (isAllowedBotSock && (await pathExists(candidateSock))) {
+        appendMount(mounts, args, {
+          kind: 'bind',
+          src: candidateSock,
+          dest: candidateSock,
+        });
+      }
+    }
 
     // Expose actor-scoped platform skills strictly read-only:
     // - `orchestrator`: `SPECOVO_HOME/skills/workflow`
@@ -628,6 +634,7 @@ export class BwrapSandbox {
     //   so `project.jsonc`, `config.jsonc` (present or absent), `state/`, and `durable/` are read-only
     //   and creating/unlinking/renaming absent `config.jsonc` fails at kernel level (`EROFS`)
     // - Overlay writable (`--bind`) mounts on `MEMORY.md`, `worktrees/`, and `artifacts/`.
+    let projectScratchTmpPath: string | undefined;
     let taskArtifactsPath: string | undefined;
     let taskRuntimePath: string | undefined;
     let shortRuntimeMount: string | undefined;
@@ -645,6 +652,7 @@ export class BwrapSandbox {
       await fs.mkdir(projectDir, { recursive: true });
       const projectWorktreesDir = manager.paths.worktreesDir(project.name);
       const projectArtifactsDir = manager.paths.artifactsRootDir(project.name);
+      projectScratchTmpPath = manager.paths.projectScratchTmpDir(project.name);
       const projectStateDir = manager.paths.stateDir(project.name);
       const projectDurableDir = manager.paths.durableDir(project.name);
       const projectMemoryPath = manager.paths.projectMemoryPath(project.name);
@@ -652,6 +660,7 @@ export class BwrapSandbox {
       await Promise.all([
         fs.mkdir(projectWorktreesDir, { recursive: true }),
         fs.mkdir(projectArtifactsDir, { recursive: true }),
+        fs.mkdir(projectScratchTmpPath, { recursive: true, mode: 0o700 }),
         fs.mkdir(projectStateDir, { recursive: true }),
         fs.mkdir(projectDurableDir, { recursive: true }),
       ]);
@@ -773,6 +782,9 @@ export class BwrapSandbox {
       extraEnv: options.extraEnv,
     });
 
+    if (projectScratchTmpPath && options.extraEnv?.SPECOVO_SCRATCH_DIR === undefined) {
+      env.SPECOVO_SCRATCH_DIR = projectScratchTmpPath;
+    }
     if (callerRole !== 'orchestrator' && options.extraEnv?.SPECOVO_SKILLS_DIR === undefined) {
       env.SPECOVO_SKILLS_DIR = manager.paths.developmentSkillsDir;
     }

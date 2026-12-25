@@ -229,11 +229,36 @@ export async function executeScopedControlBash(params: {
   const hostHome = os.homedir();
   const piDir = path.join(hostHome, '.pi');
   const resolvedSpecovoHome = path.resolve(params.specovoHome);
+  const runDir = path.join(resolvedSpecovoHome, 'run');
   const workflowSkillsDir = path.join(resolvedSpecovoHome, 'skills', 'workflow');
   const globalLarkHomeDir = path.join(resolvedSpecovoHome, 'lark-home');
   const resolvedSock = params.turnEnv.SPECOVO_BOT_SOCK
     ? path.resolve(params.turnEnv.SPECOVO_BOT_SOCK)
     : undefined;
+  const isPathInside = (candidate: string, boundary: string): boolean => {
+    const resolvedBoundary = path.resolve(boundary);
+    if (candidate === resolvedBoundary) return true;
+    const prefix = resolvedBoundary.endsWith(path.sep)
+      ? resolvedBoundary
+      : `${resolvedBoundary}${path.sep}`;
+    return candidate.startsWith(prefix);
+  };
+  let canBindSock = false;
+  if (
+    resolvedSock &&
+    resolvedSock.endsWith('.sock') &&
+    (isPathInside(resolvedSock, runDir) ||
+      isPathInside(resolvedSock, os.tmpdir()) ||
+      isPathInside(resolvedSock, '/tmp')) &&
+    (!isPathInside(resolvedSock, resolvedSpecovoHome) || isPathInside(resolvedSock, runDir))
+  ) {
+    try {
+      await fs.access(resolvedSock);
+      canBindSock = true;
+    } catch {
+      // Missing socket will cleanly fail inside specovo-bot.
+    }
+  }
 
   let hasGlobalLarkHome = false;
   try {
@@ -257,15 +282,17 @@ export async function executeScopedControlBash(params: {
     '/tmp',
     '--tmpfs',
     resolvedSpecovoHome,
-    // Expose read-only `skills/workflow` and optional `lark-home` inside the masked
-    // SPECOVO_HOME BEFORE remounting SPECOVO_HOME read-only, while `.env`, `auth.json`,
-    // `config.jsonc`, `feishu.jsonc`, `durable/`, and `projects/*` remain invisible.
+    // Expose read-only `skills/workflow`, optional `lark-home`, and the single `SPECOVO_BOT_SOCK`
+    // socket file inside the masked SPECOVO_HOME BEFORE remounting SPECOVO_HOME read-only, while
+    // `.env`, `auth.json`, `config.jsonc`, `feishu.jsonc`, `durable/`, sibling `run/*`, and
+    // `projects/*` remain invisible.
     '--ro-bind-try',
     workflowSkillsDir,
     workflowSkillsDir,
     '--bind-try',
     globalLarkHomeDir,
     globalLarkHomeDir,
+    ...(canBindSock && resolvedSock ? ['--bind', resolvedSock, resolvedSock] : []),
     '--remount-ro',
     resolvedSpecovoHome,
   ];
@@ -293,15 +320,6 @@ export async function executeScopedControlBash(params: {
       bwrapArgs.push('--tmpfs', resolvedDir, '--remount-ro', resolvedDir);
     } catch {
       // Absent on host; nothing to mask.
-    }
-  }
-
-  if (resolvedSock) {
-    try {
-      await fs.access(resolvedSock);
-      bwrapArgs.push('--bind', resolvedSock, resolvedSock);
-    } catch {
-      // Missing socket will cleanly fail inside specovo-bot.
     }
   }
 

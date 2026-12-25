@@ -26,7 +26,9 @@ import {
   type WorkflowStageVerb,
 } from '../feishu/types.js';
 import {
+  RESERVED_WORKFLOW_SLUGS,
   SAFE_IDENTIFIER_PATTERN,
+  assertPathWithinBoundary,
   resolveEffectiveConfigFromLayers,
   type ProjectConfig,
   type SpecovoStore,
@@ -185,6 +187,7 @@ export type BotControlHandlers = BotControlServerOptions;
 export const SEMANTIC_WORKFLOW_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,47}$/;
 
 const TURN_TOKEN_TTL_MS = 15 * 60_000;
+const SUN_PATH_SAFE_MAX_BYTES = 100;
 const TERMINAL_WORKFLOW_STAGES = new Set(['merged', 'abandoned', 'reverted']);
 const REMOTE_GIT_URL_PREFIXES = ['https://', 'http://', 'ssh://', 'git@'] as const;
 
@@ -470,7 +473,7 @@ async function readSafeReviewSubmissionFile(params: {
 
   if (!resolvedRealFile) {
     throw new Error(
-      'Review JSON file must exist inside /tmp, the workflow worktree, or the workflow artifacts directory.',
+      'Review JSON file must exist inside the project artifacts directory (artifacts/<slug>/ or artifacts/tmp/), the workflow worktree, or /tmp.',
     );
   }
 
@@ -511,6 +514,7 @@ export class BotControlServer {
 
   private readonly secretKey: Buffer = crypto.randomBytes(32);
   private readonly socketPath: string;
+  private readonly fallbackSocketDir: string | undefined;
   private server: net.Server | undefined;
 
   public constructor(options: BotControlServerOptions) {
@@ -526,16 +530,73 @@ export class BotControlServer {
     this.logger = options.logger;
 
     const suffix = crypto.randomBytes(6).toString('hex');
-    this.socketPath = path.join(os.tmpdir(), `spv-bot-${process.pid}-${suffix}.sock`);
+    const primaryRunSock = path.join(
+      this.store.paths.runDir,
+      `bot-${process.pid}-${suffix}.sock`,
+    );
+    if (Buffer.byteLength(primaryRunSock, 'utf8') <= SUN_PATH_SAFE_MAX_BYTES) {
+      this.socketPath = primaryRunSock;
+      this.fallbackSocketDir = undefined;
+    } else {
+      const fallbackDir = path.join(os.tmpdir(), `spv-run-${process.pid}-${suffix}`);
+      this.fallbackSocketDir = fallbackDir;
+      this.socketPath = path.join(fallbackDir, 'b.sock');
+    }
   }
 
   public getSocketPath(): string {
     return this.socketPath;
   }
 
+  private async pruneDeadPidBotSockets(): Promise<void> {
+    const runDir = this.store.paths.runDir;
+    let entries: Array<{ name: string }>;
+    try {
+      entries = await fs.readdir(runDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const match = /^bot-(\d+)-[0-9a-f]+\.sock$/.exec(entry.name);
+      if (!match) {
+        continue;
+      }
+      const recordedPid = Number.parseInt(match[1]!, 10);
+      if (!Number.isInteger(recordedPid) || recordedPid <= 0 || recordedPid === process.pid) {
+        continue;
+      }
+      let processAlive = true;
+      try {
+        process.kill(recordedPid, 0);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ESRCH') {
+          processAlive = false;
+        }
+      }
+      if (processAlive) {
+        continue;
+      }
+      try {
+        const candidate = assertPathWithinBoundary(runDir, path.join(runDir, entry.name));
+        await fs.unlink(candidate);
+      } catch {
+        // Best-effort cleanup of stale socket file from crashed daemon.
+      }
+    }
+  }
+
   public async start(): Promise<string> {
     if (this.server) {
       return this.socketPath;
+    }
+
+    await fs.mkdir(this.store.paths.runDir, { recursive: true, mode: 0o700 });
+    await fs.chmod(this.store.paths.runDir, 0o700).catch(() => undefined);
+    await this.pruneDeadPidBotSockets();
+    if (this.fallbackSocketDir) {
+      await fs.mkdir(this.fallbackSocketDir, { recursive: true, mode: 0o700 });
+      await fs.chmod(this.fallbackSocketDir, 0o700).catch(() => undefined);
     }
 
     const server = net.createServer((socket) => {
@@ -589,6 +650,10 @@ export class BotControlServer {
     await new Promise<void>((resolve) => {
       active.close(() => resolve());
     });
+    await fs.unlink(this.socketPath).catch(() => undefined);
+    if (this.fallbackSocketDir) {
+      await fs.rmdir(this.fallbackSocketDir).catch(() => undefined);
+    }
   }
 
   public signTurnToken(payload: Omit<BotTurnTokenPayload, 'exp'>): string {
@@ -1164,11 +1229,14 @@ export class BotControlServer {
         };
       }
 
+      const scratchTmpDir = this.store.ensureProjectScratchTmpDir(projectId);
       const allowedRoots = [
+        this.store.paths.workflowArtifactsDir(projectId, targetWf.slug),
+        scratchTmpDir,
+        this.store.paths.artifactsRootDir(projectId),
+        this.store.paths.worktreeDir(projectId, targetWf.slug),
         '/tmp',
         os.tmpdir(),
-        this.store.paths.worktreeDir(projectId, targetWf.slug),
-        this.store.paths.workflowArtifactsDir(projectId, targetWf.slug),
       ];
       const submission = await readSafeReviewSubmissionFile({
         filePath,
@@ -1355,6 +1423,14 @@ export class BotControlServer {
         stdout: '',
         stderr:
           'A semantic ASCII kebab-case <workflow-slug> is required (matching ^[a-z0-9][a-z0-9-]{1,47}$, e.g. `specovo-bot start add-oauth-login`).',
+      };
+    }
+    if (RESERVED_WORKFLOW_SLUGS.has(slug)) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr:
+          'Workflow slug "tmp" is reserved for the shared project scratch directory (`artifacts/tmp/`). Choose a descriptive kebab-case slug (e.g. `specovo-bot start fix-tmp-handling`).',
       };
     }
 

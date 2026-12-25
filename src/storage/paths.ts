@@ -8,6 +8,10 @@ export const SAFE_DURABLE_KEY_PATTERN = /^[a-zA-Z0-9._-]{1,255}$/;
 export const DEFAULT_REPOS_DIR_NAME = 'specovo-repos';
 export const SESSION_CURSOR_FILE_NAME = 'cursor.json';
 export const ACTIVE_STREAMS_FILE_NAME = 'active-streams.json';
+export const PROJECT_SCRATCH_TMP_DIR_NAME = 'tmp';
+export const RESERVED_WORKFLOW_SLUGS: ReadonlySet<string> = new Set([
+  PROJECT_SCRATCH_TMP_DIR_NAME,
+]);
 
 export function encodeDurableSessionKey(rawKey: string, label = 'sessionKey'): string {
   if (typeof rawKey !== 'string' || rawKey.trim().length === 0) {
@@ -91,6 +95,16 @@ export function assertSafeIdentifier(value: string, label: string): string {
     );
   }
   return value;
+}
+
+export function assertValidWorkflowSlugIdentifier(value: string, label = 'slug'): string {
+  const safe = assertSafeIdentifier(value, label);
+  if (RESERVED_WORKFLOW_SLUGS.has(safe)) {
+    throw new PathSecurityError(
+      `Invalid ${label} "${safe}": "${safe}" is reserved for the shared project scratch directory (artifacts/tmp/)`,
+    );
+  }
+  return safe;
 }
 
 /**
@@ -212,6 +226,7 @@ export interface SpecovoPaths {
   /** @deprecated Alias of `worktreeDir` kept temporarily for downstream callers during Phase-4 migration. */
   codeWorktreeDir(projectId: string, slug: string): string;
   artifactsRootDir(projectId: string): string;
+  projectScratchTmpDir(projectId: string): string;
   workflowArtifactsDir(projectId: string, slug: string): string;
   /** Alias of `workflowArtifactsDir` returning `projects/<project>/artifacts/<slug>`. */
   taskArtifactsDir(projectId: string, slug: string): string;
@@ -281,7 +296,7 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
   };
 
   const worktreeDir = (projectId: string, slug: string): string => {
-    const safeSlug = assertSafeIdentifier(slug, 'slug');
+    const safeSlug = assertValidWorkflowSlugIdentifier(slug, 'slug');
     return assertPathWithinBoundary(
       worktreesDir(projectId),
       path.join(worktreesDir(projectId), safeSlug),
@@ -292,8 +307,15 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     return assertPathWithinBoundary(homeDir, path.join(projectDir(projectId), 'artifacts'));
   };
 
+  const projectScratchTmpDir = (projectId: string): string => {
+    return assertPathWithinBoundary(
+      artifactsRootDir(projectId),
+      path.join(artifactsRootDir(projectId), PROJECT_SCRATCH_TMP_DIR_NAME),
+    );
+  };
+
   const workflowArtifactsDir = (projectId: string, slug: string): string => {
-    const safeSlug = assertSafeIdentifier(slug, 'slug');
+    const safeSlug = assertValidWorkflowSlugIdentifier(slug, 'slug');
     return assertPathWithinBoundary(
       artifactsRootDir(projectId),
       path.join(artifactsRootDir(projectId), safeSlug),
@@ -359,7 +381,7 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     },
     stateDir,
     workflowStatePath(projectId: string, slug: string): string {
-      const safeSlug = assertSafeIdentifier(slug, 'slug');
+      const safeSlug = assertValidWorkflowSlugIdentifier(slug, 'slug');
       return assertPathWithinBoundary(
         stateDir(projectId),
         path.join(stateDir(projectId), `${safeSlug}.jsonc`),
@@ -370,6 +392,7 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     taskWorktreeRootDir: worktreeDir,
     codeWorktreeDir: worktreeDir,
     artifactsRootDir,
+    projectScratchTmpDir,
     workflowArtifactsDir,
     taskArtifactsDir: workflowArtifactsDir,
     taskRuntimeDir(projectId: string, slug: string): string {

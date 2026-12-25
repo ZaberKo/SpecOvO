@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
+  RESERVED_WORKFLOW_SLUGS,
   assertTargetRepoIsolated,
   createSpecovoPaths,
   resolveSpecovoHome,
@@ -19,10 +20,22 @@ import { assertWithinBoundary, validateSafeIdentifier } from './security.js';
 import {
   type CapabilityOverlapNotice,
   type ExecutionProjectConfig,
+  ExecutionSecurityError,
   WorktreeError,
   type WorktreeProvisionResult,
   type WorktreeRepairResult,
 } from './types.js';
+
+function validateWorkflowSlug(slug: string, label = 'slug'): string {
+  const safe = validateSafeIdentifier(slug, label);
+  if (RESERVED_WORKFLOW_SLUGS.has(safe)) {
+    throw new ExecutionSecurityError(
+      'INVALID_IDENTIFIER',
+      `Workflow ${label} "${safe}" is reserved for the shared project scratch directory (artifacts/tmp/).`,
+    );
+  }
+  return safe;
+}
 
 export interface ResolvedCodeBaseRef {
   readonly baseRef: string;
@@ -425,18 +438,23 @@ export class SingleWorktreeManager {
 
   public getWorktreePath(projectId: string, slug: string): string {
     validateSafeIdentifier(projectId, 'projectId');
-    validateSafeIdentifier(slug, 'slug');
+    validateWorkflowSlug(slug, 'slug');
     return this.paths.worktreeDir(projectId, slug);
+  }
+
+  public getProjectScratchTmpPath(projectId: string): string {
+    validateSafeIdentifier(projectId, 'projectId');
+    return this.paths.projectScratchTmpDir(projectId);
   }
 
   public getArtifactsPath(projectId: string, slug: string): string {
     validateSafeIdentifier(projectId, 'projectId');
-    validateSafeIdentifier(slug, 'slug');
+    validateWorkflowSlug(slug, 'slug');
     return this.paths.workflowArtifactsDir(projectId, slug);
   }
 
   public getBranchName(slug: string): string {
-    validateSafeIdentifier(slug, 'slug');
+    validateWorkflowSlug(slug, 'slug');
     return `specovo/${slug}`;
   }
 
@@ -461,7 +479,7 @@ export class SingleWorktreeManager {
 
   public getTaskRuntimePath(projectId: string, slug: string): string {
     validateSafeIdentifier(projectId, 'projectId');
-    validateSafeIdentifier(slug, 'slug');
+    validateWorkflowSlug(slug, 'slug');
     return this.paths.taskRuntimeDir(projectId, slug);
   }
 
@@ -500,7 +518,7 @@ export class SingleWorktreeManager {
     plannedCapabilities?: readonly string[],
   ): Promise<CapabilityOverlapNotice[]> {
     validateSafeIdentifier(project.name, 'project.name');
-    validateSafeIdentifier(slug, 'slug');
+    validateWorkflowSlug(slug, 'slug');
 
     const targetCapabilities = new Set<string>();
     if (plannedCapabilities) {
@@ -578,7 +596,7 @@ export class SingleWorktreeManager {
   }): Promise<WorktreeProvisionResult> {
     const { project, slug, baseRef, plannedCapabilities } = options;
     validateSafeIdentifier(project.name, 'project.name');
-    validateSafeIdentifier(slug, 'slug');
+    validateWorkflowSlug(slug, 'slug');
     assertTargetRepoIsolated(this.specovoHome, project.repoPath);
 
     const targetRepoPath = path.resolve(project.repoPath);
@@ -605,9 +623,11 @@ export class SingleWorktreeManager {
       initializeEmptyRepo: true,
     });
 
+    const scratchTmpPath = this.getProjectScratchTmpPath(project.name);
     await runGit(targetRepoPath, ['worktree', 'prune']);
     await fs.mkdir(path.dirname(worktreePath), { recursive: true });
     await fs.mkdir(artifactsPath, { recursive: true });
+    await fs.mkdir(scratchTmpPath, { recursive: true, mode: 0o700 });
 
     const branch = this.getBranchName(slug);
     const worktreeAlreadyExists = await isGitRepository(worktreePath);
