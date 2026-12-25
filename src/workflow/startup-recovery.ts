@@ -589,6 +589,10 @@ async function pollAdminDmOfflineMessages(params: {
   const cursor = params.store.readDmCursor(params.openId, (msg) => params.logger?.warn(msg));
   const chatId = cursor?.chatId?.trim();
   const listFn = resolveMessageListFn(params.client);
+  // Bot identity (`tenant_access_token`) requires the P2P `chat_id` (`oc_xxx`) for
+  // `im.v1.message.list` (`container_id_type: "chat"`), whereas DM durable directories
+  // key by `open_id` (`ou_xxx`). Pre-upgrade DM directories without `cursor.json.chatId`
+  // skip historical polling on first boot until the next live DM records `chatId`.
   if (!listFn || !cursor || !chatId) {
     return {
       missedMessages: [],

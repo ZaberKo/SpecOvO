@@ -1190,4 +1190,228 @@ describe('Host-Reboot, Zombie-Card Sealing & Session-Scoped Offline Feishu Catch
 
     await postBootOrch.closeAll();
   }, 20_000);
+
+  it('keeps user_stop subagents silent while waking daemon_shutdown subagents and >24h stale crashed streams without replaying stale messages', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-sub-stop-vs-shutdown-'));
+    const specovoHome = path.join(tempRoot, 'specovo-home');
+    const repoPath = path.join(tempRoot, 'repos', 'delta');
+    await createInitializedGitRepo(repoPath);
+
+    const baseNowMs = 1_766_800_000_000;
+    const faux = fauxProvider({
+      provider: 'faux-delta',
+      models: [{ id: 'faux-delta-model' }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const env = {
+      PATH: process.env.PATH,
+      HOME: tempRoot,
+      FEISHU_APP_SECRET: 'delta-secret',
+      FAUX_API_KEY: 'delta-key',
+    };
+    const store = new SpecovoStore({ homeDir: specovoHome, env });
+    const baseCfg = createDefaultGlobalConfig();
+    await store.initialize({
+      initialConfig: {
+        ...baseCfg,
+        workflow: {
+          ...baseCfg.workflow,
+          orchestrator: {
+            provider: 'faux-delta',
+            model: 'faux-delta-model',
+            apiKeyEnvVar: 'FAUX_API_KEY',
+          },
+        },
+      },
+      initialFeishuConfig: {
+        appId: 'cli_delta_app',
+        appSecretEnvVar: 'FEISHU_APP_SECRET',
+        botOpenId: 'ou_global_bot',
+        domain: 'feishu',
+        reposDir: path.join(tempRoot, 'repos'),
+        globalAdmins: ['ou_admin_1'],
+      },
+    });
+    const project = store.writeProjectConfig({
+      name: 'delta',
+      repoPath,
+      chatId: 'oc_group_delta',
+      maintainers: ['ou_maint_alpha'],
+      members: ['ou_dev_alice'],
+      initialized: true,
+    });
+
+    faux.setResponses([
+      fauxAssistantMessage('Thread 1 init.'),
+      fauxAssistantMessage('Thread 2 init.'),
+      fauxAssistantMessage('Thread 3 init.'),
+    ]);
+    const seedOrch = new ThreadOrchestratorManager({
+      specovoHome,
+      models,
+      globalConfig: () => store.readGlobalConfig(),
+      bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    });
+    await seedOrch.handleThreadMessage({
+      projectConfig: project,
+      threadId: 'omt_user_stopped',
+      senderId: 'ou_dev_alice',
+      messageText: 'init 1',
+    });
+    await seedOrch.handleThreadMessage({
+      projectConfig: project,
+      threadId: 'omt_daemon_shutdown',
+      senderId: 'ou_dev_alice',
+      messageText: 'init 2',
+    });
+    await seedOrch.handleThreadMessage({
+      projectConfig: project,
+      threadId: 'omt_stale_crashed',
+      senderId: 'ou_dev_alice',
+      messageText: 'init 3',
+    });
+    await seedOrch.closeAll();
+
+    // 1) `omt_user_stopped`: subagent stopped intentionally by user (`interruptedBy: 'user_stop'`) -> MUST stay silent.
+    saveSubagentRegistry(
+      resolveThreadDurableDirectory(specovoHome, 'delta', 'omt_user_stopped'),
+      {
+        version: 1,
+        rootId: 'rtusr1',
+        lastCreated: 1,
+        agents: [
+          {
+            id: 'subusr',
+            parentId: 'rtusr1',
+            description: 'User-stopped subagent',
+            status: 'interrupted',
+            interruptedBy: 'user_stop',
+            cwd: repoPath,
+            startedAt: baseNowMs - 5_000,
+            endedAt: baseNowMs - 4_000,
+            creationOrder: 1,
+          },
+        ],
+        pending: [],
+      },
+    );
+    store.writeThreadCursor('delta', 'omt_user_stopped', {
+      lastMessageId: 'om_u0',
+      lastCreateTimeMs: baseNowMs - 5_000,
+      chatId: 'oc_group_delta',
+      feishuThreadId: 'omt_user_stopped',
+    });
+
+    // 2) `omt_daemon_shutdown`: subagent interrupted by graceful daemon shutdown (`interruptedBy: 'daemon_shutdown'`) -> MUST wake once.
+    saveSubagentRegistry(
+      resolveThreadDurableDirectory(specovoHome, 'delta', 'omt_daemon_shutdown'),
+      {
+        version: 1,
+        rootId: 'rtsht1',
+        lastCreated: 1,
+        agents: [
+          {
+            id: 'subsht',
+            parentId: 'rtsht1',
+            description: 'Daemon-shutdown subagent',
+            status: 'interrupted',
+            interruptedBy: 'daemon_shutdown',
+            cwd: repoPath,
+            startedAt: baseNowMs - 5_000,
+            endedAt: baseNowMs - 4_000,
+            creationOrder: 1,
+          },
+        ],
+        pending: [],
+      },
+    );
+    store.writeThreadCursor('delta', 'omt_daemon_shutdown', {
+      lastMessageId: 'om_d0',
+      lastCreateTimeMs: baseNowMs - 5_000,
+      chatId: 'oc_group_delta',
+      feishuThreadId: 'omt_daemon_shutdown',
+    });
+
+    // 3) `omt_stale_crashed`: cursor > 24h old + unsealed active stream -> MUST wake for `interrupted_execution` WITHOUT replaying >24h message!
+    const thirtyHoursAgo = baseNowMs - 30 * 60 * 60 * 1000;
+    store.writeThreadCursor('delta', 'omt_stale_crashed', {
+      lastMessageId: 'om_sc0',
+      lastCreateTimeMs: thirtyHoursAgo,
+      chatId: 'oc_group_delta',
+      feishuThreadId: 'omt_stale_crashed',
+    });
+    const nowIso = new Date(thirtyHoursAgo + 1_000).toISOString();
+    store.upsertActiveStream({
+      key: 'bound_group:delta:omt_stale_crashed',
+      scope: 'bound_group',
+      projectId: 'delta',
+      threadId: 'omt_stale_crashed',
+      chatId: 'oc_group_delta',
+      cardId: 'card_stale_crash',
+      messageId: 'om_rep_sc',
+      lastSequence: 5,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const hub = createRecoveryFeishuHub();
+    hub.addHistoryMessage('thread', 'omt_stale_crashed', {
+      message_id: 'om_sc_too_old',
+      thread_id: 'omt_stale_crashed',
+      chat_id: 'oc_group_delta',
+      msg_type: 'text',
+      create_time: String(baseNowMs - 25 * 60 * 60 * 1000),
+      sender: { id: 'ou_dev_alice', id_type: 'open_id', sender_type: 'user' },
+      body: { content: JSON.stringify({ text: 'stale 25h message must not replay' }) },
+    });
+
+    const wakes: string[] = [];
+    faux.setResponses([
+      (ctx) => {
+        wakes.push(extractTextFromPromptContext(ctx));
+        return fauxAssistantMessage('Recovered daemon_shutdown thread.');
+      },
+      (ctx) => {
+        wakes.push(extractTextFromPromptContext(ctx));
+        return fauxAssistantMessage('Recovered stale crashed stream thread.');
+      },
+    ]);
+
+    const signals = new EventEmitter() as EventEmitter & SignalTarget;
+    const daemon = new SpecovoDaemon({
+      homeDir: specovoHome,
+      env,
+      logger: silentLogger,
+      signals,
+      allowNode24: true,
+      now: () => new Date(baseNowMs),
+      workflow: {
+        models,
+        useHerdrSupervisor: false,
+        now: () => new Date(baseNowMs),
+      },
+      gatewayOverrides: {
+        createSdkClient: () => hub.client,
+        createWsClient: () => hub.wsClient,
+        createEventDispatcher: () =>
+          new Lark.EventDispatcher({ loggerLevel: Lark.LoggerLevel.error }),
+      },
+    });
+
+    await daemon.start();
+
+    expect(wakes).toHaveLength(2);
+    expect(wakes.some((w) => w.includes('"id":"subusr"'))).toBe(false);
+    expect(wakes.some((w) => w.includes('"id":"subsht"'))).toBe(true);
+    const staleCrashWake = wakes.find((w) => !w.includes('"id":"subsht"'))!;
+    expect(staleCrashWake).toContain('reason: interrupted_execution');
+    expect(staleCrashWake).not.toContain('stale 25h message');
+    expect(store.readThreadCursor('delta', 'omt_stale_crashed')?.lastMessageId).toBe(
+      'om_sc_too_old',
+    );
+
+    await daemon.stop('done');
+  }, 20_000);
 });
