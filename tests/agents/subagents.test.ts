@@ -17,8 +17,10 @@ import {
   SandboxedDurableExecutionEnv,
   TaskHerdrSessionController,
   buildGenericSubagentSystemPrompt,
+  buildGlobalAdminDmSystemPrompt,
   buildOrchestratorSystemPrompt,
   buildProjectSandboxRoots,
+  buildRecoveryWakePrompt,
   extractLastJsonFence,
   formatSubagentTaskPrompt,
   runGenericSubagent,
@@ -607,6 +609,90 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     expect(subPrompt).toContain('Feishu group chat_id: `oc_group_alpha_123`');
     expect(subPrompt).toContain('coding-harnesses');
     expect(subPrompt).toContain('"--permission-mode"');
+    expect(subPrompt).toContain('expand live `$SPECOVO_HERDR_*` env vars fresh');
+    expect(orchPrompt).toContain('[System Recovery Notice]');
+    expect(orchPrompt).toContain('cursor.json');
+    expect(orchPrompt).toContain('active-streams.json');
+
+    const dmPrompt = buildGlobalAdminDmSystemPrompt('@SpecOvO');
+    expect(dmPrompt).toContain('[System Recovery Notice]');
+    expect(dmPrompt).toContain('active-streams.json');
+
+    const compactWake = buildRecoveryWakePrompt({
+      scope: 'bound_group',
+      wasInterruptedMidTurn: false,
+      workflowSlug: 'fix-csv',
+      workflowStage: 'plan_review',
+      missedMessages: [
+        {
+          messageId: 'om_off_1',
+          senderId: 'ou_alice',
+          senderName: 'Alice',
+          timestamp: '2026-12-25T10:00:00.000Z',
+          text: 'Please also handle empty headers',
+        },
+        {
+          messageId: 'om_off_2',
+          senderId: 'ou_bob',
+          senderName: 'Bob',
+          timestamp: '2026-12-25T10:02:00.000Z',
+          text: 'Agreed, keep backwards compatibility',
+        },
+      ],
+    });
+    expect(compactWake).toContain('[System Recovery Notice]');
+    expect(compactWake).toContain('reason: missed_offline_messages');
+    expect(compactWake).toContain('workflow: fix-csv (stage: plan_review)');
+    expect(compactWake).toContain(
+      '1. [Alice (ou_alice) @ 2026-12-25T10:00:00.000Z, message_id=om_off_1]: Please also handle empty headers',
+    );
+    expect(compactWake).toContain(
+      '2. [Bob (ou_bob) @ 2026-12-25T10:02:00.000Z, message_id=om_off_2]: Agreed, keep backwards compatibility',
+    );
+    expect(compactWake).not.toContain('worktreeSnapshot:');
+    expect(compactWake).not.toContain('herdrState:');
+
+    const interruptedWake = buildRecoveryWakePrompt({
+      scope: 'bound_group',
+      wasInterruptedMidTurn: true,
+      orchestratorTurnInterrupted: true,
+      workflowSlug: 'fix-csv',
+      workflowStage: 'coding',
+      worktreeSnapshot: {
+        branch: 'specovo/fix-csv',
+        headSha: 'abc1234',
+        dirtySummary: 'M src/csv.ts',
+        tasksProgress: { done: 2, total: 4 },
+      },
+      interruptedSubagents: [
+        {
+          id: 'sub123',
+          description: 'Implement CSV parser tasks',
+          lastResultPreview: 'Completed task 2/4',
+        },
+      ],
+      pendingMailboxCount: 1,
+      missedMessages: [
+        {
+          messageId: 'om_off_3',
+          senderId: 'ou_alice',
+          senderName: 'Alice',
+          timestamp: '2026-12-25T10:05:00.000Z',
+          text: 'Also cover empty arrays',
+        },
+      ],
+    });
+    expect(interruptedWake).toContain('reason: interrupted_execution_and_missed_messages');
+    expect(interruptedWake).toContain(
+      'worktreeSnapshot: branch=specovo/fix-csv, head=abc1234, gitStatus="M src/csv.ts", tasks=2/4 done',
+    );
+    expect(interruptedWake).toContain('orchestratorTurnInterrupted=true');
+    expect(interruptedWake).toContain('"id":"sub123"');
+    expect(interruptedWake).toContain('queuedMailboxDeliveries=1');
+    expect(interruptedWake).toContain('herdrState:');
+    expect(interruptedWake).toContain('1. Newer Human Intent First:');
+    expect(interruptedWake).toContain('2. Ground-Truth Idempotent Resume:');
+    expect(interruptedWake).toContain('3. Clean Localized Reply:');
 
     const devSkillsDir = path.join(specovoHome, 'skills', 'development');
     const herdrCtrl = new TaskHerdrSessionController({

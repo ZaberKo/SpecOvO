@@ -34,6 +34,7 @@ Pass prompts via a single-quoted heredoc (`PROMPT=$(cat <<'EOF' ... EOF)`) so `b
    ```bash
    herdr --session "$HERDR_SESSION" pane list --workspace "$SPECOVO_HERDR_WORKSPACE_ID"
    ```
+   - **Post-Restart / Host-Reboot Restore (`resume_agents_on_restore = true`)**: After a service/host restart, `Herdr` restores the workspace and `coder` tab and auto-resumes hooked `Coder` CLIs into **`"idle"` waiting state** (never auto-continuing until you prompt it). Always expand fresh `$SPECOVO_HERDR_*` env vars and check `<worktree>` `git status` & `tasks.md` first: if `Coder` is still finishing startup/restore (`agent_not_ready`), wait briefly via `agent wait`; if `"idle"`, prompt `Coder` noting the restart interruption so it continues remaining tasks from current disk truth without redoing finished commits; if unhooked or `restore_error` left a bare shell, launch `Coder` via `agent start`.
    - **No `"agent"` (bare shell)**: If recovering mid-workflow, check `pane read` and `git status` first, then start `Coder` (if `agent start` returns `agent_not_ready` at a first-run startup dialog, resolve via `agent read` + `agent send-keys` + `agent wait` before prompting):
      `herdr --session "$HERDR_SESSION" agent start "$SPECOVO_HERDR_CODER_AGENT" --kind <harness> --pane "$SPECOVO_HERDR_CODER_PANE_ID" -- <flags...>`
    - **`"idle"` / `"done"`**: Reuse live `Coder` directly so context carries across rework rounds (if the user switched `coder.harness`, exit the old TUI cleanly before starting the new `<harness>`).
@@ -52,7 +53,7 @@ Pass prompts via a single-quoted heredoc (`PROMPT=$(cat <<'EOF' ... EOF)`) so `b
 
 ### Flow B — `Reviewer` (Fresh Blank `reviewer-r<N>` Tab Inside `$SPECOVO_HERDR_WORKSPACE_ID`)
 
-Run every `Verify` round `<N>` (`1, 2, ...`) in a brand-new blank Tab inside `$SPECOVO_HERDR_WORKSPACE_ID` (never reuse `Coder`'s pane and never open a second Workspace):
+Run every `Verify` round `<N>` (`1, 2, ...`) in a brand-new blank Tab inside `$SPECOVO_HERDR_WORKSPACE_ID` (never reuse `Coder`'s pane, never open a second Workspace, and never resume a half-run `Reviewer` after an interrupt/restart — if `herdr --session "$HERDR_SESSION" tab list --workspace "$SPECOVO_HERDR_WORKSPACE_ID"` shows any leftover `reviewer-r*` tab, close it via `tab close` first):
 1. **Create Blank Tab**:
    ```bash
    herdr --session "$HERDR_SESSION" tab create \
