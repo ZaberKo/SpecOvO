@@ -14,6 +14,7 @@ import {
   type WorkflowStateWithBranchMeta,
 } from "../docs/project-board-doc.js";
 import {
+  resolveActiveReviewDocToken,
   resolveFeishuWebOrigin,
   type CardKitV2Button,
   type CardKitV2Card,
@@ -150,22 +151,11 @@ function formatRoleOverrideTag(
 }
 
 function resolveReviewDocUrl(task: WorkflowState, webOrigin: string): string | undefined {
-  const token =
-    (task.stage === "outcome_review"
-      ? (task.acceptanceDocToken ?? task.gate2DocToken)
-      : undefined) ??
-    (task.stage === "plan_review"
-      ? (task.planDocToken ?? task.gate1DocToken)
-      : undefined) ??
-    task.reviewDocToken ??
-    task.acceptanceDocToken ??
-    task.gate2DocToken ??
-    task.planDocToken ??
-    task.gate1DocToken;
-  if (!token?.trim()) {
+  const token = resolveActiveReviewDocToken(task);
+  if (!token) {
     return undefined;
   }
-  return sanitizeCardUrl(`${webOrigin}/docx/${token.trim()}`);
+  return sanitizeCardUrl(`${webOrigin}/docx/${token}`);
 }
 
 function resolveBranchSummary(task: WorkflowStateWithBranchMeta): string {

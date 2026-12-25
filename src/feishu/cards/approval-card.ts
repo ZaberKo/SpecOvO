@@ -1119,13 +1119,12 @@ function readStringField(
 
 /**
  * Stateful controller for **In-Thread Linear-Grade TextFold Approval Cards**
- * (plus backwards-compatible legacy DM fan-out support until Phase 4 completes migration):
+ * (plus backwards-compatible legacy DM fan-out support):
  * - Posts separate card instances in-thread (`reply_in_thread: true`) for `phase: "plan" | "acceptance"`
- * - Built-in `[ Points ] [ Brief ] [ Full ]` TextFold zoom preserving ticked `🟡` `checker` state
- * - Deterministic `Maintainer`-only `[ Approve ]` (`operator.open_id`) blocking unticked `🟡` items
- *   and requiring secondary confirmation for `🔴` blocking findings
- * - Clean inline feedback `form` + `[ Submit Changes ]` bundling unresolved Cloud Doc inline comments
- * - `supersedeApprovalCard(nextRound)` locking stale unapproved cards in-place to `Superseded by Round <N>`.
+ * - Built-in `[ Points ] [ Brief ] [ Full ]` TextFold zoom with numbered `1..N` `🟡` decision items (zero checkboxes)
+ * - Deterministic bound-group member 1-click `[ Approve ]` (`operator.open_id`) and 1-row 2-step inline
+ *   `[ Override & Approve... ]` -> `[ Confirm Approve ]` / `[ Cancel ]` confirmation for `🔴` blocking findings (zero `<input>` forms)
+ * - `supersedeApprovalCard(nextRound)` and `markSuperseded(reason)` locking stale unapproved cards in-place.
  */
 export class ApprovalCardsController {
   private readonly client: FeishuSdkClient;

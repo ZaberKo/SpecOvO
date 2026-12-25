@@ -8,6 +8,7 @@ import {
 import type { SpecovoStore } from "../../storage/store.js";
 import {
   DocxBlockType,
+  resolveActiveReviewDocToken,
   resolveFeishuWebOrigin,
   type DocxBlockNode,
   type DocxTextElement,
@@ -163,13 +164,7 @@ function formatOverride(label: string, cfg?: DevelopmentRoleConfig): string | un
 }
 
 function resolveReviewUrl(task: WorkflowState, webOrigin: string): string | undefined {
-  const token =
-    (task.stage === "outcome_review" ? task.gate2DocToken : undefined) ??
-    (task.stage === "plan_review" ? task.gate1DocToken : undefined) ??
-    task.reviewDocToken ??
-    task.gate2DocToken ??
-    task.gate1DocToken;
-  const clean = token?.trim();
+  const clean = resolveActiveReviewDocToken(task);
   if (!clean) {
     return undefined;
   }

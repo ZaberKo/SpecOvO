@@ -673,7 +673,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     }
   }, 20_000);
 
-  it('enforces requester/Maintainer permissions on [ Abandon & Close ] and requires 2-step override reason for red Blocking Issues', async () => {
+  it('enforces bound-group member permissions on [ Abandon & Close ] and blocks direct Approve on red Blocking Findings', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'guard-proj',
       baseBranch: 'develop',
@@ -3077,7 +3077,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     }
   }, 25_000);
 
-  it('queues [ Approve ] and [ Submit Changes ] behind an active busy-thread run without interrupting Card 1, posts zero plain-text system bubbles, opens Card 2 upon quiescence, and drops stale queued wakes', async () => {
+  it('queues [ Approve ] behind an active busy-thread run without interrupting Card 1, posts zero plain-text system bubbles, opens Card 2 upon quiescence, and drops stale queued wakes', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'queue-proj',
       baseBranch: 'develop',
@@ -3245,7 +3245,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(turnPrompts[1]).toContain('Member Two');
 
       // (4) Stale queued wake drop: if Turn 3 supersedes the Approval Card (Round 2) while Round 1's
-      //     `[ Submit Changes ]` wake is queued, Round 1's stale wake is dropped cleanly without opening a spurious card!
+      //     `[ Approve ]` wake is queued, Round 1's stale wake is dropped cleanly without opening a spurious card!
       const accR1 = await runtime.gate.submitApprovalFromJson({
         projectId: 'queue-proj',
         slug: 'busy-approve-queue',
@@ -3411,8 +3411,22 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       const progressCard = runtime.gate.getProgressCard('blocked-proj', 'blocked-flow')!;
       await progressCard.updateProgress({
         stage: 'blocked',
-        errorSummary: 'Staging DB connection timed out after 30s',
+        errorSummary:
+          "Staging DB connection timed out after 30s reading '/home/zaber/.specovo/projects/blocked-proj/config.jsonc' (cursor.json) for https://github.com/acme/repo.git",
       });
+
+      // Verify sanitized errorSummary on both the rendered Workflow Card and in-memory state!
+      const blockedWfCardJson = JSON.stringify(
+        sb.feishu.cards.get(progressCard.getCardId()!),
+      );
+      expect(blockedWfCardJson).not.toContain('/home/zaber');
+      expect(blockedWfCardJson).not.toContain('.specovo');
+      expect(blockedWfCardJson).not.toContain('config.jsonc');
+      expect(blockedWfCardJson).not.toContain('cursor.json');
+      expect(blockedWfCardJson).toContain('https://github.com/acme/repo.git');
+      expect(progressCard.getState().errorSummary).not.toContain('/home/zaber');
+      expect(progressCard.getState().errorSummary).not.toContain('config.jsonc');
+      expect(progressCard.getState().errorSummary).toContain('https://github.com/acme/repo.git');
 
       // Zero hardcoded English plain-text `Blocked on ...` chat bubbles!
       const plainTextAlerts = sb.feishu.threadReplies.filter((r) => r.msgType === 'text');
@@ -3440,6 +3454,9 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(seenPrompts).toHaveLength(1);
       expect(seenPrompts[0]).toContain('[System Context — Workflow Blocked]');
       expect(seenPrompts[0]).toContain('Staging DB connection timed out after 30s');
+      expect(seenPrompts[0]).toContain('https://github.com/acme/repo.git');
+      expect(seenPrompts[0]).not.toContain('/home/zaber');
+      expect(seenPrompts[0]).not.toContain('config.jsonc');
       expect(seenPrompts[0]).not.toContain('automatically retry execution');
       // Strictly 1 reply card opened (zero post-turn `tryContextualThreadRetry` second card!), and stage stays `blocked`!
       expect(sb.feishu.threadReplies.length - repliesBeforeQuestion).toBe(1);
@@ -3494,6 +3511,154 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(seenPrompts[2]).toContain('[System Retry Triggered');
     } finally {
       await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('keeps Review Doc links consistent across Approval Card, Workflow Card (callback re-hydration & post-restart stage advance), and Dashboard after plan <- acceptance rewind', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'doc-sync-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    const runtime1 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+
+    let planR1DocToken = '';
+    let acceptDocToken = '';
+    let planR2DocToken = '';
+    let progressCardId = '';
+    try {
+      await runtime1.gate.startWorkflowIntake({
+        projectId: 'doc-sync-proj',
+        slug: 'rewind-doc-flow',
+        threadId: 'omt_rewind_1',
+        rootMessageId: 'om_rewind_root_1',
+        requesterId: 'ou_member_1',
+      });
+      progressCardId = sb.store.readWorkflowState('doc-sync-proj', 'rewind-doc-flow').progressCardId ?? '';
+
+      const planR1 = await runtime1.gate.submitApprovalFromJson({
+        projectId: 'doc-sync-proj',
+        slug: 'rewind-doc-flow',
+        phase: 'plan',
+        replyToMessageId: 'om_rewind_root_1',
+        submission: {
+          title: 'Rewind Doc Flow',
+          goal: 'Plan Round 1.',
+          items: [{ id: 'p1', tier: 'green', takeaway: 'Plan R1', key: 'K', full: 'F' }],
+        },
+      });
+      planR1DocToken = planR1.reviewDocToken;
+
+      const acceptR1 = await runtime1.gate.submitApprovalFromJson({
+        projectId: 'doc-sync-proj',
+        slug: 'rewind-doc-flow',
+        phase: 'acceptance',
+        replyToMessageId: 'om_rewind_root_1',
+        submission: {
+          title: 'Rewind Doc Flow',
+          goal: 'Acceptance Round 1.',
+          items: [{ id: 'a1', tier: 'green', takeaway: 'Accept R1', key: 'K', full: 'F' }],
+        },
+      });
+      acceptDocToken = acceptR1.reviewDocToken;
+      expect(acceptDocToken).not.toBe(planR1DocToken);
+
+      // Rewind back to `plan` and publish Plan Round 2
+      await runtime1.gate.setWorkflowStage({
+        projectId: 'doc-sync-proj',
+        slug: 'rewind-doc-flow',
+        senderId: 'ou_member_1',
+        threadId: 'omt_rewind_1',
+        rootMessageId: 'om_rewind_root_1',
+        stageVerb: 'plan',
+      });
+      const planR2 = await runtime1.gate.submitApprovalFromJson({
+        projectId: 'doc-sync-proj',
+        slug: 'rewind-doc-flow',
+        phase: 'plan',
+        replyToMessageId: 'om_rewind_root_1',
+        submission: {
+          title: 'Rewind Doc Flow',
+          goal: 'Plan Round 2 after rewind.',
+          items: [{ id: 'p2', tier: 'green', takeaway: 'Plan R2', key: 'K', full: 'F' }],
+        },
+      });
+      planR2DocToken = planR2.reviewDocToken;
+      expect(planR2DocToken).toBe(planR1DocToken);
+
+      const stateAfterRewind = sb.store.readWorkflowState('doc-sync-proj', 'rewind-doc-flow');
+      expect(stateAfterRewind.planDocToken).toBe(planR2DocToken);
+      expect(stateAfterRewind.acceptanceDocToken).toBeUndefined();
+    } finally {
+      await runtime1.dispose();
+    }
+
+    // Fresh post-restart runtime #2: verify callback re-hydration on Workflow Card links `planR2DocToken` (never stale `acceptDocToken`)!
+    const runtime2 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+    try {
+      await runtime2.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Member One' },
+        action: {
+          value: {
+            projectId: 'doc-sync-proj',
+            taskSlug: 'rewind-doc-flow',
+            action: PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE,
+          },
+        },
+      });
+      const wfCancelStep = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Member One' },
+        action: {
+          value: {
+            projectId: 'doc-sync-proj',
+            taskSlug: 'rewind-doc-flow',
+            action: PROGRESS_CARD_ACTIONS.CANCEL_ABANDON,
+          },
+        },
+      });
+      const rehydratedWfJson = JSON.stringify(wfCancelStep.card?.data);
+      expect(rehydratedWfJson).toContain(`/docx/${planR2DocToken}`);
+      expect(rehydratedWfJson).not.toContain(`/docx/${acceptDocToken}`);
+    } finally {
+      await runtime2.dispose();
+    }
+
+    // Fresh post-restart runtime #3 (no prior card button callback!): advancing via `setWorkflowStage('apply')`
+    // re-creates `ensureProgressCard` WITH `reviewDocUrl` preserved on the Workflow Card!
+    const runtime3 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+    try {
+      await runtime3.gate.setWorkflowStage({
+        projectId: 'doc-sync-proj',
+        slug: 'rewind-doc-flow',
+        senderId: 'ou_member_1',
+        threadId: 'omt_rewind_1',
+        rootMessageId: 'om_rewind_root_1',
+        stageVerb: 'apply',
+        note: 'Post-restart apply',
+      });
+      const latestProgressJson = JSON.stringify(sb.feishu.cards.get(progressCardId));
+      expect(latestProgressJson).toContain(`/docx/${planR2DocToken}`);
+      expect(latestProgressJson).not.toContain(`/docx/${acceptDocToken}`);
+    } finally {
+      await runtime3.dispose();
     }
   }, 25_000);
 });

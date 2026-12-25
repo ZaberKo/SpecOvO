@@ -32,7 +32,7 @@ export function sanitizeFeishuErrorMessage(error: unknown): string {
     .replace(/~\/[^\s),;:'"]+/g, "<path>")
     .replace(/(^|[\s(['":,=])(?:[A-Za-z]:\\|\/)[^\s),;:'"]+/g, "$1<path>")
     .replace(
-      /\b(?:config\.jsonc|feishu\.jsonc|project\.jsonc|auth\.json|\.env)\b/g,
+      /(?:^|(?<=[\s(['":,=]))(?:\.env|(?:[A-Za-z0-9._-]+\.(?:jsonc|jsonl))|auth\.json|cursor\.json|active-streams\.json)(?=$|[\s)\]'":,;!?])/g,
       "configuration",
     )
     .replace(/\s+/g, " ")

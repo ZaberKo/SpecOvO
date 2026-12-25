@@ -855,7 +855,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       controller.dispose();
     });
 
-    it("ensures buildThreadProgressCard never exposes a revert button across all stages", () => {
+    it("ensures buildThreadProgressCard never exposes a revert button across all stages and sanitizes host paths and internal filenames in blocked errorSummary", () => {
       const merged = buildThreadProgressCard({
         projectId: "p1",
         taskSlug: "t1",
@@ -863,6 +863,22 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         stage: "merged",
       });
       expect(JSON.stringify(merged)).not.toMatch(/revert/i);
+
+      const blocked = buildThreadProgressCard({
+        projectId: "p1",
+        taskSlug: "t1",
+        requesterId: "ou_1",
+        stage: "blocked",
+        errorSummary:
+          "plan-approved failed: ENOENT open '/home/zaber/.specovo/projects/p1/config.jsonc' (cursor.json, main.jsonl) while fetching https://github.com/acme/repo.git",
+      });
+      const blockedJson = JSON.stringify(blocked);
+      expect(blockedJson).not.toContain("/home/zaber");
+      expect(blockedJson).not.toContain(".specovo");
+      expect(blockedJson).not.toContain("config.jsonc");
+      expect(blockedJson).not.toContain("cursor.json");
+      expect(blockedJson).not.toContain("main.jsonl");
+      expect(blockedJson).toContain("https://github.com/acme/repo.git");
     });
   });
 

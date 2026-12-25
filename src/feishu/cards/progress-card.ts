@@ -1,3 +1,4 @@
+import { sanitizeFeishuErrorMessage } from "../safe-error.js";
 import type {
   CardKitV2Button,
   CardKitV2Card,
@@ -405,11 +406,18 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
   const slugSuffix = safeTitle ? `\n\`${safeSlug}\`` : "";
   const topBarTitle = `${formatMarkdownTextTag("Workflow", "indigo")} **${displayTitle}**${slugSuffix}`;
 
-  const statusText =
+  const sanitizedErrorSummary =
     state.stage === "blocked" && state.errorSummary?.trim()
-      ? escapeCardMarkdownText(state.errorSummary.trim())
-      : state.currentAction?.trim()
-        ? escapeCardMarkdownText(state.currentAction.trim())
+      ? sanitizeFeishuErrorMessage(state.errorSummary.trim())
+      : undefined;
+  const sanitizedCurrentAction = state.currentAction?.trim()
+    ? sanitizeFeishuErrorMessage(state.currentAction.trim())
+    : undefined;
+  const statusText =
+    sanitizedErrorSummary
+      ? escapeCardMarkdownText(sanitizedErrorSummary)
+      : sanitizedCurrentAction
+        ? escapeCardMarkdownText(sanitizedCurrentAction)
         : meta.defaultStatus;
 
   const showElapsed =
@@ -840,12 +848,11 @@ interface OptionalPinSdkApi {
 
 /**
  * Stateful lifecycle controller for a task thread's single in-place **Workflow Card**:
- * - Maintains 1 CardKit 2.0 entity updated in-place (zero chat message spam during ~30s heartbeats).
+ * - Maintains 1 CardKit 2.0 entity updated in-place (zero chat message spam across ~30s heartbeats and all stage transitions).
  * - Best-effort `Pin`s (`POST /open-apis/im/v1/pins`) on creation and `Unpin`s (`DELETE /open-apis/im/v1/pins/:message_id`)
  *   automatically upon transitioning to a terminal stage (`merged`, `abandoned`, `reverted`).
- * - Sends a separate thread alert message ONLY on blocking error (`blocked`) (never on routine updates or `merged`).
- * - Enforces bound-group member permissions on 2-step `[ Abandon ]` -> `[ Confirm Abandon ]` / `[ Cancel ]`
- *   and `[ Retry ]`.
+ * - Enforces bound-group member permissions on 2-step `[ Abandon ]` -> `[ Confirm ]` / `[ Cancel ]`
+ *   and `[ Retry ]`, sanitizing any `blocked` `errorSummary` via `sanitizeFeishuErrorMessage`.
  */
 export class ThreadProgressCardController {
   private readonly client: FeishuSdkClient;
@@ -871,7 +878,12 @@ export class ThreadProgressCardController {
 
   constructor(options: ProgressCardControllerOptions) {
     this.client = options.client;
-    this.state = { ...options.initialState };
+    this.state = {
+      ...options.initialState,
+      ...(options.initialState.errorSummary?.trim()
+        ? { errorSummary: sanitizeFeishuErrorMessage(options.initialState.errorSummary.trim()) }
+        : {}),
+    };
     this.replyToMessageId = options.replyToMessageId;
     this.getMaintainers = options.getMaintainers;
     this.getProjectMembers = options.getProjectMembers;
@@ -976,9 +988,18 @@ export class ThreadProgressCardController {
   ): Promise<CardKitV2Card> {
     const previousStage = this.state.stage;
     const nextStage = patch.stage ?? previousStage;
+    const normalizedPatch =
+      patch.errorSummary !== undefined
+        ? {
+            ...patch,
+            errorSummary: patch.errorSummary.trim()
+              ? sanitizeFeishuErrorMessage(patch.errorSummary.trim())
+              : undefined,
+          }
+        : patch;
     this.state = {
       ...this.state,
-      ...patch,
+      ...normalizedPatch,
       ...(TERMINAL_PROGRESS_STAGES.has(nextStage) || nextStage === "merging"
         ? { pendingAbandonConfirm: false }
         : {}),

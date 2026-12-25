@@ -14,7 +14,6 @@ import {
 } from '../agents/index.js';
 import {
   buildApprovalVerifiedWakePrompt,
-  buildRevisionRequestedWakePrompt,
 } from '../agents/prompts.js';
 import {
   BwrapSandbox,
@@ -43,7 +42,6 @@ import {
   type FlaggedDecisionItem,
   type GateApprovalResolution,
   type MaintainerRecipient,
-  type RevisionRequestedWakeEvent,
   type StreamingReplyFoldRegistry,
   type ThreadProgressCardState,
 } from '../feishu/cards/index.js';
@@ -57,7 +55,9 @@ import {
   type ApprovalPhase,
   type ReviewSubmission,
 } from '../feishu/docs/index.js';
+import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import {
+  resolveActiveReviewDocToken,
   resolveFeishuWebOrigin,
   type BatchDocumentComment,
   type CardKitV2Card,
@@ -87,7 +87,6 @@ import { WorkflowError, type WorkflowErrorCode } from './errors.js';
 import {
   ThreadStreamingCardRegistry,
   dispatchAuxStreamingStopAction,
-  replyInThread,
   streamOrchestratorTurnInThread,
 } from './thread-messaging.js';
 import {
@@ -284,9 +283,9 @@ function submissionHasExternalScreenshots(
  * - Flattened `projects/<project>/worktrees/<slug>/` + `projects/<project>/artifacts/<slug>/`
  * - Explicit `specovo-bot card approval --phase <plan|acceptance> --file <json>` publishing
  *   single-page folded Review Cloud Docs + in-thread TextFold-zoomable `MaintainerApprovalCard`s
- *   (with automatic stale-card superseding on follow-up rounds)
- * - Deterministic `Maintainer` `[ Approve ]` and `[ Submit Changes ]` callbacks waking
- *   `Orchestrator` in-thread with `buildApprovalVerifiedWakePrompt` / `buildRevisionRequestedWakePrompt`
+ *   (numbered `1..N` `🟡` items, 1-click `[ Approve ]`, 2-step inline `🔴` override, and automatic stale-card superseding)
+ * - Deterministic bound-group member `[ Approve ]` callbacks waking `Orchestrator` in-thread with
+ *   `buildApprovalVerifiedWakePrompt`, paired with automatic Review Cloud Doc unresolved-comment pickup on thread turns
  * - Serialized single-repository `SingleRepoMerger` merges, `<repo>/spec/` Cloud Docs mirror sync,
  *   2-step single-repo `git revert`, and live Dashboard Card + top `chat_tab` Board Doc refreshes.
  */
@@ -866,23 +865,7 @@ export class GateWorkflowEngine {
       isAuthorizedReviewer: (openId) => this.isProjectMemberOrMaintainer(project.name, openId),
       isAuthorizedApprover: (openId) => this.isProjectMemberOrMaintainer(project.name, openId),
       isThreadBusy: () => this.isWorkflowThreadBusy(project.name, input.slug),
-      fetchCloudDocComments: (docToken) =>
-        new CloudDocBatchCommentsClient(
-          this.options.getClient(project.name),
-        ).fetchUnresolvedComments(docToken),
       onApproved: (wakeEvent) => this.onApprovalVerified(sessionId, wakeEvent),
-      onRevisionRequested: (wakeEvent) => this.onRevisionRequested(sessionId, wakeEvent),
-      onCheckerStateChanged: ({ checkedDecisionIds }) => {
-        try {
-          this.store.updateWorkflowState(project.name, input.slug, (current) => ({
-            ...current,
-            checkedDecisions: [...checkedDecisionIds],
-            updatedAt: this.nowFn().toISOString(),
-          }));
-        } catch {
-          // Best-effort persistence of ticked yellow checkers.
-        }
-      },
       nowIso: () => this.nowFn().toISOString(),
     });
 
@@ -901,29 +884,36 @@ export class GateWorkflowEngine {
     this.activeSessionByGate.set(gateKey, sessionId);
     this.lastRoundByGate.set(gateKey, round);
 
-    // 4. Persist portable `WorkflowState`.
+    // 4. Persist portable `WorkflowState` (clearing any stale post-rewind `acceptanceDocToken`/`gate2DocToken` when publishing `plan`).
     const recordKey = gateRecordKey(gate);
     const nowIso = this.nowFn().toISOString();
-    this.store.updateWorkflowState(project.name, input.slug, (current) => ({
-      ...current,
-      title: normalizedSubmission.title.trim() || current.title,
-      stage,
-      revisionRound: round,
-      riskTier,
-      flaggedDecisions: flagged.map((f) => f.id),
-      checkedDecisions: [],
-      approvalCardId: threadCard.cardId,
-      ...(threadCard.messageId ? { approvalCardMessageId: threadCard.messageId } : {}),
-      reviewDocToken: documentId,
-      ...(phase === 'plan'
-        ? { planDocToken: documentId, gate1DocToken: documentId }
-        : { acceptanceDocToken: documentId, gate2DocToken: documentId }),
-      approvalState: {
-        ...current.approvalState,
-        [recordKey]: { status: 'pending' } satisfies GateApprovalRecord,
-      },
-      updatedAt: nowIso,
-    }));
+    this.store.updateWorkflowState(project.name, input.slug, (current) => {
+      const nextBase: WorkflowState = {
+        ...current,
+        title: normalizedSubmission.title.trim() || current.title,
+        stage,
+        revisionRound: round,
+        riskTier,
+        flaggedDecisions: flagged.map((f) => f.id),
+        checkedDecisions: [],
+        approvalCardId: threadCard.cardId,
+        ...(threadCard.messageId ? { approvalCardMessageId: threadCard.messageId } : {}),
+        reviewDocToken: documentId,
+        ...(phase === 'plan'
+          ? { planDocToken: documentId, gate1DocToken: documentId }
+          : { acceptanceDocToken: documentId, gate2DocToken: documentId }),
+        approvalState: {
+          ...current.approvalState,
+          [recordKey]: { status: 'pending' } satisfies GateApprovalRecord,
+        },
+        updatedAt: nowIso,
+      };
+      if (phase === 'plan') {
+        delete nextBase.acceptanceDocToken;
+        delete nextBase.gate2DocToken;
+      }
+      return nextBase;
+    });
 
     // 5. Update ThreadProgressCard + refresh pinned Dashboard Card + top `chat_tab` Board Doc.
     let checklistMarkdown: string | undefined;
@@ -1463,23 +1453,7 @@ export class GateWorkflowEngine {
       isAuthorizedReviewer: (openId) => this.isProjectMemberOrMaintainer(projectId, openId),
       isAuthorizedApprover: (openId) => this.isProjectMemberOrMaintainer(projectId, openId),
       isThreadBusy: () => this.isWorkflowThreadBusy(projectId, task.slug),
-      fetchCloudDocComments: (docToken) =>
-        new CloudDocBatchCommentsClient(
-          this.options.getClient(projectId),
-        ).fetchUnresolvedComments(docToken),
       onApproved: (wakeEvent) => this.onApprovalVerified(sessionId, wakeEvent),
-      onRevisionRequested: (wakeEvent) => this.onRevisionRequested(sessionId, wakeEvent),
-      onCheckerStateChanged: ({ checkedDecisionIds }) => {
-        try {
-          this.store.updateWorkflowState(projectId, task.slug, (current) => ({
-            ...current,
-            checkedDecisions: [...checkedDecisionIds],
-            updatedAt: this.nowFn().toISOString(),
-          }));
-        } catch {
-          // Best-effort persistence of ticked yellow checkers.
-        }
-      },
       nowIso: () => this.nowFn().toISOString(),
     });
 
@@ -1532,12 +1506,7 @@ export class GateWorkflowEngine {
       return existing;
     }
     const anchor = this.resolveThreadReplyAnchor(projectId, task);
-    const reviewToken =
-      task.acceptanceDocToken ??
-      task.gate2DocToken ??
-      task.reviewDocToken ??
-      task.planDocToken ??
-      task.gate1DocToken;
+    const reviewToken = resolveActiveReviewDocToken(task);
     const reviewDocUrl = reviewToken ? this.resolveDocUrl(projectId, reviewToken) : undefined;
     const existingMessageId = task.progressMessageId?.trim() || task.progressCardMessageId?.trim();
     const controller = new ThreadProgressCardController({
@@ -1585,7 +1554,7 @@ export class GateWorkflowEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Structured Wake Handlers (`[ Approve ]` & `[ Submit Changes ]`)
+  // Structured Wake Handlers (`[ Approve ]` & 2-Step `red` Override)
   // ---------------------------------------------------------------------------
 
   private onApprovalVerified(sessionId: string, wakeEvent: ApprovalVerifiedWakeEvent): void {
@@ -1601,22 +1570,6 @@ export class GateWorkflowEngine {
       threadId,
       `${session.phase}-approved`,
       () => this.processApprovalVerified(session, wakeEvent),
-    );
-  }
-
-  private onRevisionRequested(sessionId: string, wakeEvent: RevisionRequestedWakeEvent): void {
-    const session = this.approvalSessions.get(sessionId);
-    if (!session) {
-      return;
-    }
-    const task = this.store.getWorkflowState(session.projectId, session.slug);
-    const threadId = task?.threadId ?? session.slug;
-    this.deferApprovalWake(
-      session.projectId,
-      session.slug,
-      threadId,
-      `${session.phase}-revision`,
-      () => this.processRevisionRequested(session, wakeEvent),
     );
   }
 
@@ -1887,158 +1840,6 @@ export class GateWorkflowEngine {
 
     // Orchestrator owns `spec-sync`, Git merging onto the target branch (including any
     // multi-turn conflict confirmation in-thread), and explicit finalization via `specovo-bot finish`.
-  }
-
-  private async processRevisionRequested(
-    session: ApprovalSessionRecord,
-    wakeEvent: RevisionRequestedWakeEvent,
-  ): Promise<void> {
-    const project = this.store.readProjectConfig(session.projectId);
-    if (!this.isProjectMemberOrMaintainer(project.name, wakeEvent.requestedBy)) {
-      throw new WorkflowError(
-        'UNAUTHORIZED_OPERATOR',
-        `Operator "${wakeEvent.requestedBy}" is not a member of "${project.name}".`,
-      );
-    }
-
-    const latestTask = this.store.getWorkflowState(session.projectId, session.slug);
-    if (!latestTask || TERMINAL_STAGES.has(latestTask.stage)) {
-      this.logger.warn('Dropped stale queued revision wake (workflow missing or terminal)', {
-        projectId: session.projectId,
-        slug: session.slug,
-        phase: wakeEvent.phase,
-        stage: latestTask?.stage,
-      });
-      return;
-    }
-
-    const sessionCardId = session.controller.getThreadCard()?.cardId;
-    if (
-      session.controller.getSupersededByRound() !== undefined ||
-      session.controller.getClosedReason() !== undefined ||
-      (latestTask.approvalCardId && sessionCardId && latestTask.approvalCardId !== sessionCardId)
-    ) {
-      this.logger.warn('Dropped stale queued revision wake (card superseded or locked)', {
-        projectId: session.projectId,
-        slug: session.slug,
-        phase: wakeEvent.phase,
-        sessionCardId,
-        latestApprovalCardId: latestTask.approvalCardId,
-      });
-      return;
-    }
-
-    const task = latestTask;
-
-    const recordKey = gateRecordKey(session.gate);
-    const nextStage: WorkflowStage = wakeEvent.phase === 'plan' ? 'intake' : 'coding';
-    const nowIso = this.nowFn().toISOString();
-
-    this.store.updateWorkflowState(project.name, task.slug, (current) => ({
-      ...current,
-      stage: nextStage,
-      approvalState: {
-        ...current.approvalState,
-        [recordKey]: {
-          status: 'changes_requested',
-          approved: false,
-          approvedBy: wakeEvent.requestedBy,
-          approvedByName: wakeEvent.requestedByName,
-          decidedAt: wakeEvent.resolvedAt,
-          ...(wakeEvent.cardFeedback ? { remark: wakeEvent.cardFeedback } : {}),
-        },
-      },
-      updatedAt: nowIso,
-    }));
-
-    const commentCount = wakeEvent.cloudDocComments.length;
-    await this.updateProgressCard(project.name, task.slug, {
-      stage: nextStage,
-      currentAction:
-        commentCount > 0
-          ? `Changes requested by ${wakeEvent.requestedByName} (${commentCount} Cloud Doc comment${commentCount === 1 ? '' : 's'})`
-          : `Changes requested by ${wakeEvent.requestedByName}; waking Orchestrator`,
-    });
-    await this.syncTaskOutbound(project.name, task.slug);
-
-    const updatedTask = this.store.readWorkflowState(project.name, task.slug);
-    const worktreePath = this.worktreeManager.getWorktreePath(project.name, updatedTask.slug);
-    const artifactsDirPath = this.worktreeManager.getArtifactsPath(project.name, updatedTask.slug);
-    await fs.mkdir(artifactsDirPath, { recursive: true });
-
-    const herdrController =
-      wakeEvent.phase === 'acceptance' && this.options.useHerdrSupervisor
-        ? await this.ensureTaskHerdrController(project, updatedTask)
-        : undefined;
-
-    const wakePrompt = buildRevisionRequestedWakePrompt({
-      phase: wakeEvent.phase,
-      workflowSlug: updatedTask.slug,
-      requestedByName: wakeEvent.requestedByName,
-      requestedById: wakeEvent.requestedBy,
-      revisionRound: wakeEvent.revisionRound,
-      ...(wakeEvent.cardFeedback ? { cardFeedback: wakeEvent.cardFeedback } : {}),
-      ...(wakeEvent.reviewDocToken ? { cloudDocToken: wakeEvent.reviewDocToken } : {}),
-      ...(wakeEvent.cloudDocComments.length > 0
-        ? {
-            cloudDocComments: wakeEvent.cloudDocComments.map((comment) => ({
-              commentId: comment.commentId,
-              ...(comment.quote ? { quote: comment.quote } : {}),
-              replies: comment.replies.map((r) => r.text),
-            })),
-          }
-        : {}),
-    });
-
-    const anchor = this.resolveThreadReplyAnchor(project.name, updatedTask);
-    const botTurnEnv = this.buildBotTurnEnv(project, updatedTask, wakeEvent.requestedBy, anchor);
-
-    const turn = await streamOrchestratorTurnInThread({
-      client: this.options.getClient(project.name),
-      replyToMessageId: anchor,
-      projectId: project.name,
-      canonicalThreadId: updatedTask.threadId,
-      origin: 'system',
-      orchestrator: this.orchestrator,
-      registry: this.streamingCards,
-      stopActionPayload: {
-        scope: 'bound_group',
-        projectId: project.name,
-        threadId: updatedTask.threadId,
-      },
-      initialStatus: 'Applying requested revisions...',
-      foldRegistry: this.foldRegistry,
-      ...(this.options.onThreadAlias ? { onThreadAlias: this.options.onThreadAlias } : {}),
-      runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
-        this.orchestrator.handleThreadMessage({
-          projectConfig: project,
-          threadId: updatedTask.threadId,
-          senderId: wakeEvent.requestedBy,
-          senderName: wakeEvent.requestedByName,
-          messageText: wakePrompt,
-          changeSlug: updatedTask.slug,
-          worktreePath,
-          artifactsDirPath,
-          ...(updatedTask.coder ? { coderOverride: updatedTask.coder } : {}),
-          ...(updatedTask.reviewer ? { reviewerOverride: updatedTask.reviewer } : {}),
-          ...(herdrController ? { herdrController } : {}),
-          ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
-          allowBatchQuestions: true,
-          onToolStep,
-          onTextSnapshot,
-          onTurnEvent,
-        }),
-    });
-
-    if (
-      turn.spawnedAsyncSubagentId ||
-      !this.orchestrator.isThreadQuiescent(project.name, updatedTask.threadId)
-    ) {
-      this.trackThreadQuiescence(project.name, updatedTask.threadId);
-      if (turn.spawnedAsyncSubagentId) {
-        this.trackAsyncSubagent(project.name, updatedTask.threadId, turn.spawnedAsyncSubagentId);
-      }
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -3279,12 +3080,7 @@ export class GateWorkflowEngine {
     projectId: string,
     task: WorkflowState,
   ): ThreadProgressCardState {
-    const reviewToken =
-      task.acceptanceDocToken ??
-      task.gate2DocToken ??
-      task.reviewDocToken ??
-      task.planDocToken ??
-      task.gate1DocToken;
+    const reviewToken = resolveActiveReviewDocToken(task);
     const reviewDocUrl = reviewToken ? this.resolveDocUrl(projectId, reviewToken) : undefined;
     return {
       projectId,
@@ -3343,6 +3139,8 @@ export class GateWorkflowEngine {
       this.logger.warn('No thread anchor registered for progress card', { projectId, slug });
       return undefined;
     }
+    const reviewToken = resolveActiveReviewDocToken(task);
+    const reviewDocUrl = reviewToken ? this.resolveDocUrl(projectId, reviewToken) : undefined;
     const controller = new ThreadProgressCardController({
       client: this.options.getClient(projectId),
       initialState: {
@@ -3352,6 +3150,7 @@ export class GateWorkflowEngine {
         requesterId: task.requesterId,
         stage: task.stage,
         ...this.buildProgressCardMeta(projectId, task),
+        ...(reviewDocUrl ? { reviewDocUrl } : {}),
       },
       replyToMessageId: anchor,
       ...(task.progressCardId?.trim() ? { initialCardId: task.progressCardId.trim() } : {}),
@@ -3567,21 +3366,6 @@ export class GateWorkflowEngine {
     }
   }
 
-  private async replyToThread(projectId: string, slug: string, text: string): Promise<void> {
-    const key = this.taskKey(projectId, slug);
-    const anchor =
-      this.threadAnchors.get(key) ??
-      this.store.readWorkflowState(projectId, slug).progressCardMessageId;
-    if (!anchor) {
-      return;
-    }
-    try {
-      await replyInThread(this.options.getClient(projectId), anchor, text);
-    } catch (error) {
-      this.logger.warn('Thread reply failed', { projectId, slug, error: errorMessage(error) });
-    }
-  }
-
   private resolveThreadReplyAnchor(projectId: string, task: WorkflowState): string {
     return (
       this.getThreadAnchor(projectId, task.slug) ??
@@ -3622,7 +3406,11 @@ export class GateWorkflowEngine {
     } catch (error) {
       this.logger.error('Failed to persist blocked stage', { error: errorMessage(error) });
     }
-    await this.updateProgressCard(projectId, slug, { stage: 'blocked', errorSummary: summary });
+    const sanitizedSummary = sanitizeFeishuErrorMessage(summary);
+    await this.updateProgressCard(projectId, slug, {
+      stage: 'blocked',
+      errorSummary: sanitizedSummary,
+    });
     await this.syncTaskOutbound(projectId, slug);
   }
 

@@ -21,6 +21,7 @@ import type {
 } from '../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import {
+  resolveActiveReviewDocToken,
   resolveFeishuWebOrigin,
   type ChangeLifecycleStage,
   type WorkflowStageVerb,
@@ -258,12 +259,7 @@ function resolveWebOrigin(store: SpecovoStore): string {
 }
 
 function resolveReviewDocUrl(store: SpecovoStore, wf: WorkflowState): string | undefined {
-  const token =
-    wf.acceptanceDocToken?.trim() ||
-    wf.gate2DocToken?.trim() ||
-    wf.reviewDocToken?.trim() ||
-    wf.planDocToken?.trim() ||
-    wf.gate1DocToken?.trim();
+  const token = resolveActiveReviewDocToken(wf);
   if (!token) {
     return undefined;
   }

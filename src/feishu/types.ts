@@ -69,6 +69,53 @@ export function resolveFeishuWebOrigin(
 }
 
 /**
+ * Resolves the canonical active Review Cloud Doc token for a workflow across
+ * Approval Card, Workflow Card (`ThreadProgressCard`), Project Workflows Dashboard Card,
+ * Project Board Cloud Doc, and `specovo-bot status` — prioritizing `planDocToken` /
+ * `acceptanceDocToken` ahead of legacy `gate1DocToken` / `gate2DocToken` / `reviewDocToken`
+ * and honoring phase rewinds (`plan_review`, or post-rewind stages where `reviewDocToken`
+ * matches `planDocToken`).
+ */
+export function resolveActiveReviewDocToken(task: {
+  readonly stage?: string;
+  readonly planDocToken?: string;
+  readonly acceptanceDocToken?: string;
+  readonly gate1DocToken?: string;
+  readonly gate2DocToken?: string;
+  readonly reviewDocToken?: string;
+}): string | undefined {
+  const plan = task.planDocToken?.trim();
+  const accept = task.acceptanceDocToken?.trim();
+  const gate1 = task.gate1DocToken?.trim();
+  const gate2 = task.gate2DocToken?.trim();
+  const generic = task.reviewDocToken?.trim();
+
+  const preferPlanFirst =
+    task.stage === "plan_review" ||
+    task.stage === "intake" ||
+    task.stage === "initializing" ||
+    (Boolean(generic) &&
+      (generic === plan || generic === gate1) &&
+      generic !== accept &&
+      generic !== gate2 &&
+      task.stage !== "outcome_review" &&
+      task.stage !== "merging" &&
+      task.stage !== "merged" &&
+      task.stage !== "reverted");
+
+  const ordered = preferPlanFirst
+    ? [plan, gate1, accept, gate2, generic]
+    : [accept, gate2, plan, gate1, generic];
+
+  for (const candidate of ordered) {
+    if (candidate) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Global Feishu Bot configuration aligned with `~/.specovo/feishu.jsonc`.
  * Raw `appSecret` is NEVER stored here; only `appSecretEnvVar` is persisted.
  */
