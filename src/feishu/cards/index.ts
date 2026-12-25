@@ -17,6 +17,20 @@ export {
   type RevisionRequestedWakeEvent,
 } from "./approval-card.js";
 export {
+  CARDKIT_REHYDRATE_SEQUENCE_EPOCH_MS,
+  computeRehydratedCardSequence,
+  createAndReplyCard,
+  createAndSendCard,
+  createCardKitEntity,
+  isDeletedOrInvalidCardError,
+  replyCardKitMessage,
+  sendCardKitMessage,
+  tryDeleteMessage,
+  tryPinMessage,
+  tryPutTopNotice,
+  tryUnpinMessage,
+} from "./card-transport.js";
+export {
   buildConfigCard,
   CONFIG_CARD_ACTIONS,
   ConfigPanelController,
@@ -103,6 +117,7 @@ export {
   type DisplayPathRoots,
   type StoredFoldableReply,
   type StreamingCardLifecycleCallbacks,
+  type StreamingReplyCardStartOptions,
   type StreamingReplyCardState,
   type StreamingReplySessionStartParams,
   type StreamingSubagentBlock,
@@ -133,3 +148,21 @@ export {
   type TextFoldLevelNumber,
   type TextFoldResult,
 } from "./textfold.js";
+export {
+  APPROVAL_WORKFLOW_STAGES,
+  formatMarkdownBranchSummary,
+  formatPlainBranchSummary,
+  formatRoleOverrideTag,
+  formatUtcMinuteTimestamp,
+  getProgressStagePresentation,
+  getRiskTierBadge,
+  getWorkflowStageBadge,
+  getWorkflowStageLabel,
+  isApprovalWorkflowStage,
+  isTerminalWorkflowStage,
+  resolveWorkflowBranches,
+  resolveWorkflowReviewDocUrl,
+  riskTierEmojiPrefix,
+  sortWorkflowsLatestFirst,
+  TERMINAL_WORKFLOW_STAGES,
+} from "./workflow-presentation.js";

@@ -6,7 +6,9 @@ import {
   type FeishuSdkClient,
 } from "../types.js";
 import {
-  clearExistingDocumentChildren,
+  replaceDocumentDescendants,
+} from "./docx-client.js";
+import {
   publishSinglePageReviewDoc,
   type BuiltSinglePageReviewDoc,
   type SinglePageReviewDocInput,
@@ -572,6 +574,7 @@ export class SpecCloudDocsMirror {
     markdown: string;
   }): Promise<string> {
     let documentId = params.existingDocId?.trim() ?? "";
+    const isExisting = Boolean(documentId);
     if (!documentId) {
       const createRes = await this.client.docx.document.create({
         data: {
@@ -588,37 +591,17 @@ export class SpecCloudDocsMirror {
       if (!documentId) {
         throw new Error(`docx.document.create("${params.title}") returned no document_id`);
       }
-    } else {
-      await clearExistingDocumentChildren(this.client, documentId);
     }
 
     const converted = convertCanonicalMarkdownToDocxBlocks(params.markdown);
-    if (converted.blocks.length > 0) {
-      const descendants = converted.blocks.map((b) => ({
-        ...b,
-        parent_id: b.parent_id ?? documentId,
-      }));
-      const insertRes = await this.client.docx.documentBlockDescendant.create({
-        path: {
-          document_id: documentId,
-          block_id: documentId,
-        },
-        data: {
-          children_id: converted.rootBlockIds,
-          descendants: descendants as unknown as NonNullable<
-            NonNullable<
-              Parameters<FeishuSdkClient["docx"]["documentBlockDescendant"]["create"]>[0]
-            >["data"]
-          >["descendants"],
-          index: 0,
-        },
-      });
-      if (insertRes.code !== undefined && insertRes.code !== 0) {
-        throw new Error(
-          `Failed to write blocks to Cloud Doc "${params.title}": ${insertRes.msg ?? String(insertRes.code)}`,
-        );
-      }
-    }
+    await replaceDocumentDescendants({
+      client: this.client,
+      documentId,
+      rootBlockIds: converted.rootBlockIds,
+      blocks: converted.blocks,
+      clearExisting: isExisting,
+      errorContext: `Failed to write blocks to Cloud Doc "${params.title}"`,
+    });
 
     return documentId;
   }

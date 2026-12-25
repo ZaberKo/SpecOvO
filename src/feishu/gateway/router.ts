@@ -1,20 +1,13 @@
-import { execFile } from "node:child_process";
 import * as fs from "node:fs";
-import fsp from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import { promisify } from "node:util";
 import {
   assertPathWithinBoundary,
-  assertSafeIdentifier,
-  assertTargetRepoIsolated,
   createSpecovoPaths,
-  resolveReposDir,
-  SAFE_IDENTIFIER_PATTERN,
+  encodeDurableSessionKey,
   type SpecovoPaths,
 } from "../../storage/paths.js";
 import { STREAMING_CARD_ACTIONS } from "../cards/streaming-card.js";
-import { sanitizeFeishuErrorMessage } from "../safe-error.js";
+import { isGlobalAdmin } from "../rbac.js";
 import type {
   FeishuBotConfig,
   FeishuCardActionResponse,
@@ -28,35 +21,50 @@ import type {
   RoutedOrchestratorTurn,
   UnboundGroupTurn,
 } from "../types.js";
+import {
+  buildPreInitBlockReply,
+  buildUnboundRepoPathPrompt,
+  DEFAULT_PRE_INIT_BLOCK_REPLY,
+  DEFAULT_UNBOUND_NON_ADMIN_REPLY,
+  DEFAULT_UNBOUND_NON_MAINTAINER_REPLY,
+  DEFAULT_UNBOUND_REPO_PATH_PROMPT,
+  extractPostPlainText,
+  formatBotMention,
+  parseFeishuCreateTimeMs,
+  parseFeishuMessageContent,
+  parseIncomingFeishuMessage,
+  type ParsedFeishuMessageContent,
+} from "./message-parser.js";
+import {
+  doRepoPathsOverlap,
+  normalizeRepoComparisonPath,
+  provisionManagedProjectRepository,
+  validateUnboundBindTarget,
+  type BindUnboundGroupProjectInput,
+  type BindUnboundGroupProjectResult,
+  type ParsedUnboundBindArgs,
+} from "./project-binder.js";
 import type { GroupRoleSynchronizer } from "./role-sync.js";
 
-const execFileAsync = promisify(execFile);
-
-export function formatBotMention(botName?: string): string {
-  const trimmed = botName?.trim();
-  return trimmed ? `@${trimmed}` : "@<bot-name>";
-}
-
-export function buildPreInitBlockReply(botName?: string): string {
-  return `This project is awaiting initial Spec setup by a Project Maintainer. Once baseline specifications are initialized and approved, team members can submit requests by mentioning ${formatBotMention(botName)}.`;
-}
-
-export function buildUnboundRepoPathPrompt(botName?: string): string {
-  const mention = formatBotMention(botName);
-  return `To bind this Feishu/Lark group to a project, simply tell ${mention} a project name (to create a new repository) or a remote Git URL (https://..., ssh://..., or git@...).`;
-}
-
-export const DEFAULT_PRE_INIT_BLOCK_REPLY = buildPreInitBlockReply();
-
-export const DEFAULT_UNBOUND_NON_MAINTAINER_REPLY =
-  "Initializing a new SpecOvO project group requires a Feishu Group Owner or Group Admin.";
-
-export const DEFAULT_UNBOUND_NON_ADMIN_REPLY = DEFAULT_UNBOUND_NON_MAINTAINER_REPLY;
-
-export const DEFAULT_UNBOUND_REPO_PATH_PROMPT = buildUnboundRepoPathPrompt();
-
-const GIT_URL_PREFIXES = ["https://", "http://", "ssh://", "git@"] as const;
-const FORMAL_BRANCH_NAME_PATTERN = /^[a-zA-Z0-9._/-]+$/;
+export {
+  buildPreInitBlockReply,
+  buildUnboundRepoPathPrompt,
+  DEFAULT_PRE_INIT_BLOCK_REPLY,
+  DEFAULT_UNBOUND_NON_ADMIN_REPLY,
+  DEFAULT_UNBOUND_NON_MAINTAINER_REPLY,
+  DEFAULT_UNBOUND_REPO_PATH_PROMPT,
+  doRepoPathsOverlap,
+  extractPostPlainText,
+  formatBotMention,
+  normalizeRepoComparisonPath,
+  parseFeishuCreateTimeMs,
+  parseFeishuMessageContent,
+  validateUnboundBindTarget,
+  type BindUnboundGroupProjectInput,
+  type BindUnboundGroupProjectResult,
+  type ParsedFeishuMessageContent,
+  type ParsedUnboundBindArgs,
+};
 
 export interface DirectMessageEvent {
   projectId: string;
@@ -67,35 +75,6 @@ export interface DirectMessageEvent {
   text: string;
   timestamp: string;
 }
-
-export interface BindUnboundGroupProjectInput {
-  readonly chatId: string;
-  readonly messageId: string;
-  readonly rootMessageId?: string;
-  readonly threadId?: string;
-  readonly eventId?: string;
-  readonly senderId: string;
-  readonly target: string;
-  readonly projectId?: string;
-  readonly originalText?: string;
-  readonly rawText?: string;
-  readonly timestamp?: string;
-  /** When true, skips awaiting `onOrchestratorTurn` inline and returns `turn` for sequential handoff. */
-  readonly deferOnboardingTurn?: boolean;
-}
-
-export type BindUnboundGroupProjectResult =
-  | {
-      readonly ok: true;
-      readonly projectId: string;
-      readonly repoPath: string;
-      readonly currentBranch?: string;
-      readonly turn: RoutedOrchestratorTurn;
-    }
-  | {
-      readonly ok: false;
-      readonly reason: string;
-    };
 
 export interface StreamingStopRequest {
   readonly scope: "bound_group" | "dm" | "unbound_group";
@@ -120,369 +99,15 @@ export interface FeishuThreadRouterOptions {
   onStreamingStop?: (
     request: StreamingStopRequest,
   ) => FeishuCardActionResponse | void | Promise<FeishuCardActionResponse | void>;
+  /** @deprecated Unused legacy option retained for `GatewayFactoryOverrides` compatibility. */
   preInitBlockMessage?: string;
   unboundNonAdminReplyMessage?: string;
   dedupMaxEntries?: number;
 }
 
-export type ParsedUnboundBindArgs =
-  | {
-      readonly ok: true;
-      readonly projectId: string;
-      readonly gitUrl?: string;
-      readonly explicitId?: string;
-    }
-  | {
-      readonly ok: false;
-      readonly reason: string;
-    };
-
-interface ParsedMessageContent {
-  rawText: string;
-  cleanText: string;
-  isBotMention: boolean;
-}
-
-export function normalizeRepoComparisonPath(repoPath: string): string {
-  const resolved = path.resolve(repoPath);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-export function doRepoPathsOverlap(repoPathA: string, repoPathB: string): boolean {
-  const normA = normalizeRepoComparisonPath(repoPathA);
-  const normB = normalizeRepoComparisonPath(repoPathB);
-  if (normA === normB) {
-    return true;
-  }
-  const prefixA = normA.endsWith(path.sep) ? normA : `${normA}${path.sep}`;
-  const prefixB = normB.endsWith(path.sep) ? normB : `${normB}${path.sep}`;
-  return normA.startsWith(prefixB) || normB.startsWith(prefixA);
-}
-
-function looksLikeHostFilesystemPath(token: string): boolean {
-  return (
-    token.startsWith("/") ||
-    token.startsWith("~/") ||
-    token === "~" ||
-    token.startsWith("./") ||
-    token.startsWith("../") ||
-    token.includes("/") ||
-    token.includes("\\") ||
-    token.includes("..")
-  );
-}
-
-function deriveProjectIdFromGitUrl(gitUrl: string): string {
-  const cleaned = gitUrl.trim().replace(/[/?#]+$/, "");
-  const lastSegment = cleaned.split(/[/:]/).filter(Boolean).pop() ?? "project";
-  return sanitizeDerivedProjectId(lastSegment);
-}
-
-function isFormalGitUrlToken(token: string): boolean {
-  if (token.startsWith("-")) {
-    return false;
-  }
-  for (const prefix of GIT_URL_PREFIXES) {
-    if (token.startsWith(prefix) && token.length > prefix.length) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isValidGitBranchRef(branch: string): boolean {
-  if (
-    branch.length === 0 ||
-    branch.length > 255 ||
-    branch.startsWith("-") ||
-    branch.startsWith("/") ||
-    branch.endsWith("/") ||
-    branch.endsWith(".lock") ||
-    branch.includes("..") ||
-    branch.includes("//")
-  ) {
-    return false;
-  }
-  return FORMAL_BRANCH_NAME_PATTERN.test(branch);
-}
-
-/**
- * Deterministically validates zero-path project binding arguments extracted from natural
- * language (rejecting host filesystem paths, `file://`, `..`, and CLI option injection):
- * - `target`: either a safe project identifier (`SAFE_IDENTIFIER_PATTERN`) or a remote Git URL (`https://`, `http://`, `ssh://`, `git@`)
- * - `projectId` (optional): explicit project name override
- */
-export function validateUnboundBindTarget(input: {
-  readonly target: string;
-  readonly projectId?: string;
-}): ParsedUnboundBindArgs {
-  const target = input.target.trim();
-  const explicitId = input.projectId?.trim() || undefined;
-
-  if (!target) {
-    return { ok: false, reason: "Missing project name or Git URL" };
-  }
-  if (target.startsWith("-")) {
-    return { ok: false, reason: `Unsupported option-like target "${target}"` };
-  }
-  if (/\s/.test(target)) {
-    return {
-      ok: false,
-      reason: "Project name or Git URL must not contain whitespace",
-    };
-  }
-
-  if (explicitId !== undefined) {
-    try {
-      assertSafeIdentifier(explicitId, "project");
-    } catch {
-      return {
-        ok: false,
-        reason: `Invalid project name "${explicitId}": must match ${SAFE_IDENTIFIER_PATTERN.source}`,
-      };
-    }
-  }
-
-  if (isFormalGitUrlToken(target)) {
-    const projectId = explicitId ?? deriveProjectIdFromGitUrl(target);
-    return {
-      ok: true,
-      projectId,
-      gitUrl: target,
-      ...(explicitId !== undefined ? { explicitId } : {}),
-    };
-  }
-
-  if (looksLikeHostFilesystemPath(target)) {
-    return {
-      ok: false,
-      reason:
-        "Server filesystem paths cannot be specified from Feishu/Lark chat; provide a project name (to create a new repo) or a remote Git URL instead",
-    };
-  }
-
-  try {
-    const validatedName = assertSafeIdentifier(target, "project");
-    const projectId = explicitId ?? validatedName;
-    return {
-      ok: true,
-      projectId,
-      ...(explicitId !== undefined ? { explicitId } : {}),
-    };
-  } catch {
-    return {
-      ok: false,
-      reason: `Invalid project name "${target}": must match ${SAFE_IDENTIFIER_PATTERN.source} (or provide a Git URL starting with https://, ssh://, or git@)`,
-    };
-  }
-}
-
-function resolveTildeLocalPath(rawLocalPath: string): string {
-  const expanded = rawLocalPath.startsWith("~/")
-    ? path.join(os.homedir(), rawLocalPath.slice(2))
-    : rawLocalPath;
-  return path.resolve(expanded);
-}
-
-function sanitizeDerivedProjectId(repoPath: string): string {
-  const rawBase = path.basename(repoPath);
-  const withoutGitSuffix =
-    rawBase.endsWith(".git") && rawBase.length > 4 ? rawBase.slice(0, -4) : rawBase;
-  const replaced = withoutGitSuffix
-    .replace(/[^a-zA-Z0-9._-]+/g, "-")
-    .replace(/-{2,}/g, "-")
-    .replace(/^[^a-zA-Z0-9]+/, "")
-    .replace(/[-._]+$/, "");
-  const candidate = (replaced.length > 0 ? replaced : "project").slice(0, 116);
-  return assertSafeIdentifier(candidate, "projectId");
-}
-
-function allocateUniqueProjectId(baseId: string, existingIds: ReadonlySet<string>): string {
-  if (!existingIds.has(baseId)) {
-    return baseId;
-  }
-  let suffix = 2;
-  while (existingIds.has(`${baseId}-${suffix}`)) {
-    suffix += 1;
-  }
-  return assertSafeIdentifier(`${baseId}-${suffix}`, "projectId");
-}
-
-function extractPostPlainText(parsed: Record<string, unknown>): string {
-  const blocks: unknown[] = [];
-  if (Array.isArray(parsed.content)) {
-    blocks.push(...parsed.content);
-  } else {
-    for (const localeVal of Object.values(parsed)) {
-      if (
-        localeVal &&
-        typeof localeVal === "object" &&
-        Array.isArray((localeVal as { content?: unknown }).content)
-      ) {
-        blocks.push(...((localeVal as { content: unknown[] }).content));
-        break;
-      }
-    }
-  }
-  const parts: string[] = [];
-  for (const paragraph of blocks) {
-    if (!Array.isArray(paragraph)) {
-      continue;
-    }
-    const lineParts: string[] = [];
-    for (const node of paragraph) {
-      if (!node || typeof node !== "object") {
-        continue;
-      }
-      const record = node as Record<string, unknown>;
-      if (typeof record.text === "string") {
-        lineParts.push(record.text);
-      } else if (record.tag === "at" && typeof record.user_name === "string") {
-        lineParts.push(`@${record.user_name}`);
-      }
-    }
-    if (lineParts.length > 0) {
-      parts.push(lineParts.join(""));
-    }
-  }
-  return parts.join("\n").trim();
-}
-
-export interface ParsedFeishuMessageContent {
-  rawText: string;
-  cleanText: string;
-  isBotMention: boolean;
-}
-
-export function parseFeishuMessageContent(
-  input: {
-    readonly messageType?: string;
-    readonly content?: string;
-    readonly mentions?: ReadonlyArray<{
-      readonly key?: string;
-      readonly id?: string | { readonly open_id?: string };
-      readonly name?: string;
-    }>;
-  },
-  botOpenId?: string,
-): ParsedFeishuMessageContent {
-  let rawText = "";
-  const rawContent = input.content ?? "";
-  try {
-    const parsed = JSON.parse(rawContent) as Record<string, unknown>;
-    if (typeof parsed.text === "string") {
-      rawText = parsed.text;
-    } else if (input.messageType === "post") {
-      rawText = extractPostPlainText(parsed);
-    }
-  } catch {
-    rawText = rawContent;
-  }
-
-  // Strip ASCII NUL bytes while preserving normal whitespace/newlines.
-  rawText = rawText.replace(/\0/g, "").trim();
-
-  const mentions = input.mentions ?? [];
-  const normalizedBotId = botOpenId?.trim();
-  const matchedMentionKeys = new Set<string>();
-  let isBotMention = false;
-
-  for (const mention of mentions) {
-    const mentionOpenId =
-      typeof mention.id === "string"
-        ? mention.id.trim()
-        : mention.id?.open_id?.trim();
-    const matchesConfiguredBot =
-      normalizedBotId !== undefined && normalizedBotId.length > 0
-        ? mentionOpenId === normalizedBotId
-        : Boolean(
-            mentionOpenId?.includes("bot") ||
-              mention.name?.toLowerCase().includes("bot") ||
-              mention.name?.toLowerCase().includes("specovo"),
-          );
-
-    if (matchesConfiguredBot) {
-      isBotMention = true;
-      if (mention.key) {
-        matchedMentionKeys.add(mention.key);
-      }
-    }
-  }
-
-  // Support plain `@Bot` prefix when `botOpenId` is unset in deterministic fixtures.
-  if (!isBotMention && !normalizedBotId && /(?:^|\s)@bot\b/i.test(rawText)) {
-    isBotMention = true;
-  }
-
-  let cleanText = rawText;
-  for (const key of matchedMentionKeys) {
-    cleanText = cleanText.split(key).join(" ");
-  }
-  if (isBotMention) {
-    cleanText = cleanText.replace(/^\s*@bot\b[:\s,]*/i, "");
-  }
-  cleanText = cleanText.replace(/[ \t]{2,}/g, " ").trim();
-
-  return {
-    rawText,
-    cleanText,
-    isBotMention,
-  };
-}
-
-function parseIncomingMessage(
-  event: FeishuIncomingMessageEvent,
-  botOpenId?: string,
-): ParsedFeishuMessageContent {
-  return parseFeishuMessageContent(
-    {
-      messageType: event.message.message_type,
-      content: event.message.content,
-      mentions: event.message.mentions,
-    },
-    botOpenId,
-  );
-}
-
-export function parseFeishuCreateTimeMs(
-  createTime?: string,
-  fallbackIso?: string,
-  fallbackNowMs: number = Date.now(),
-): number {
-  if (createTime) {
-    const numeric = Number(createTime);
-    if (Number.isFinite(numeric) && numeric > 0) {
-      return Math.floor(numeric < 10_000_000_000 ? numeric * 1000 : numeric);
-    }
-  }
-  if (fallbackIso) {
-    const parsed = Date.parse(fallbackIso);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return Math.floor(parsed);
-    }
-  }
-  return Math.max(0, Math.floor(fallbackNowMs));
-}
-
-function toIsoTimestamp(createTime?: string): string {
-  return new Date(parseFeishuCreateTimeMs(createTime)).toISOString();
-}
-
-function isGlobalAdmin(feishuConfig: FeishuBotConfig, senderId: string): boolean {
-  return feishuConfig.globalAdmins.some((adminId) => adminId.trim() === senderId);
-}
-
 /**
  * Unified `@Bot` sub-thread (`thread_id`) intake, multi-group dispatcher & unbound-group
- * `globalAdmins` repository registration router.
- * - Ignores unmentioned main-group chatter without writing local JSONL files.
- * - Routes bound groups 1:1 by `project.jsonc` `chatId`.
- * - Rejects non-`globalAdmin` `@Bot` bind attempts in unbound groups without touching disk.
- * - Allows `globalAdmins` to register a local or clonable Git repository directly from an unbound group.
+ * repository registration router.
  */
 export class FeishuThreadRouter {
   private readonly store: FeishuProjectStoreAdapter;
@@ -495,7 +120,6 @@ export class FeishuThreadRouter {
   private readonly onUnboundGroupTurn?: (turn: UnboundGroupTurn) => void | Promise<void>;
   private readonly onProjectRegistered?: (project: FeishuProjectBinding) => void | Promise<void>;
   private readonly onStreamingStop?: FeishuThreadRouterOptions["onStreamingStop"];
-  private readonly preInitBlockMessage?: string;
   private readonly unboundNonAdminReplyMessage: string;
   private readonly dedupMaxEntries: number;
 
@@ -520,23 +144,38 @@ export class FeishuThreadRouter {
     this.onUnboundGroupTurn = options.onUnboundGroupTurn;
     this.onProjectRegistered = options.onProjectRegistered;
     this.onStreamingStop = options.onStreamingStop;
-    this.preInitBlockMessage = options.preInitBlockMessage;
     this.unboundNonAdminReplyMessage =
       options.unboundNonAdminReplyMessage ?? DEFAULT_UNBOUND_NON_ADMIN_REPLY;
     this.dedupMaxEntries = options.dedupMaxEntries ?? 5_000;
   }
 
-  /**
-   * Seed existing active task `threadId`s (e.g. on service restart) so in-thread replies
-   * resume durable `Orchestrator` sessions seamlessly without requiring `@Bot`.
-   */
   seedActiveThread(projectId: string, threadId: string, rootMessageId?: string): void {
+    this.seedThreadInMaps(this.getAliasMap(projectId), this.getRootMap(projectId), threadId, rootMessageId);
+  }
+
+  seedUnboundThread(chatId: string, threadId: string, rootMessageId?: string): void {
+    const cleanChatId = chatId.trim();
+    if (!cleanChatId) {
+      return;
+    }
+    this.seedThreadInMaps(
+      this.getUnboundAliasMap(cleanChatId),
+      this.getUnboundRootMap(cleanChatId),
+      threadId,
+      rootMessageId,
+    );
+  }
+
+  private seedThreadInMaps(
+    aliases: Map<string, string>,
+    roots: Map<string, string>,
+    threadId: string,
+    rootMessageId?: string,
+  ): void {
     const cleanThreadId = threadId.trim();
     if (!cleanThreadId) {
       return;
     }
-    const aliases = this.getAliasMap(projectId);
-    const roots = this.getRootMap(projectId);
     aliases.set(cleanThreadId, cleanThreadId);
     const cleanRootId = rootMessageId?.trim();
     if (cleanRootId) {
@@ -553,38 +192,6 @@ export class FeishuThreadRouter {
     }
   }
 
-  /**
-   * Seed an unbound-group onboarding `threadId` (e.g. on service restart) so in-thread
-   * replies resume durable unbound sessions seamlessly without requiring `@Bot`.
-   */
-  seedUnboundThread(chatId: string, threadId: string, rootMessageId?: string): void {
-    const cleanChatId = chatId.trim();
-    const cleanThreadId = threadId.trim();
-    if (!cleanChatId || !cleanThreadId) {
-      return;
-    }
-    const aliases = this.getUnboundAliasMap(cleanChatId);
-    const roots = this.getUnboundRootMap(cleanChatId);
-    aliases.set(cleanThreadId, cleanThreadId);
-    const cleanRootId = rootMessageId?.trim();
-    if (cleanRootId) {
-      aliases.set(cleanRootId, cleanThreadId);
-      roots.set(cleanThreadId, cleanRootId);
-    } else if (cleanThreadId.startsWith("thread_") && cleanThreadId.length > "thread_".length) {
-      const inferredRootId = cleanThreadId.slice("thread_".length);
-      aliases.set(inferredRootId, cleanThreadId);
-      if (!roots.has(cleanThreadId)) {
-        roots.set(cleanThreadId, inferredRootId);
-      }
-    } else if (!roots.has(cleanThreadId)) {
-      roots.set(cleanThreadId, cleanThreadId);
-    }
-  }
-
-  /**
-   * Bind a Feishu-assigned `thread_id` returned by `im.message.reply` (`reply_in_thread: true`)
-   * back to the canonical thread session opened by `rootMessageId`.
-   */
   registerThreadAlias(projectId: string, aliasId: string, canonicalThreadId: string): void {
     const cleanAlias = aliasId.trim();
     const cleanCanonical = canonicalThreadId.trim();
@@ -594,10 +201,6 @@ export class FeishuThreadRouter {
     this.getAliasMap(projectId).set(cleanAlias, cleanCanonical);
   }
 
-  /**
-   * Bind a Feishu-assigned `thread_id` in an unbound group so follow-up replies inside
-   * that onboarding thread route naturally without re-mentioning `@Bot`.
-   */
   registerUnboundThreadAlias(chatId: string, aliasId: string, canonicalThreadId?: string): void {
     const cleanChat = chatId.trim();
     const cleanAlias = aliasId.trim();
@@ -612,10 +215,6 @@ export class FeishuThreadRouter {
     return this.getAliasMap(projectId).has(threadOrRootId.trim());
   }
 
-  /**
-   * Resolves any Feishu `thread_id` or `message_id` alias back to the canonical thread ID
-   * tracked for `projectId` (or returns `threadOrAliasId` trimmed when already canonical).
-   */
   resolveCanonicalThreadId(projectId: string, threadOrAliasId: string): string | undefined {
     const clean = threadOrAliasId.trim();
     if (!clean) {
@@ -625,9 +224,7 @@ export class FeishuThreadRouter {
   }
 
   /**
-   * Routes `STREAMING_CARD_ACTIONS.STOP` (`stream.stop`) callbacks with live RBAC verification
-   * (any bound-group Member/Maintainer in bound groups, Global Admin in DM, Group Maintainer
-   * in unbound groups) and canonical thread resolution.
+   * Routes `STREAMING_CARD_ACTIONS.STOP` (`stream.stop`) callbacks with live RBAC verification.
    */
   async handleStreamingStopAction(
     event: FeishuCardActionTriggerEvent,
@@ -708,7 +305,7 @@ export class FeishuThreadRouter {
 
     if (scope === "dm") {
       const feishuConfig = await this.safeReadFeishuConfig();
-      if (!feishuConfig || !isGlobalAdmin(feishuConfig, operatorId)) {
+      if (!isGlobalAdmin(feishuConfig, operatorId)) {
         return {
           toast: {
             type: "error",
@@ -726,7 +323,6 @@ export class FeishuThreadRouter {
       return customRes ?? { toast: { type: "info", content: "Stopped current execution" } };
     }
 
-    // `unbound_group`
     const isMaintainer = rawChatId
       ? await this.roleSync.isChatMaintainerLive(rawChatId, operatorId)
       : false;
@@ -738,9 +334,10 @@ export class FeishuThreadRouter {
         },
       };
     }
-    const unboundCanonical = rawChatId && rawThreadId
-      ? this.getUnboundAliasMap(rawChatId).get(rawThreadId) ?? rawThreadId
-      : rawThreadId || undefined;
+    const unboundCanonical =
+      rawChatId && rawThreadId
+        ? this.getUnboundAliasMap(rawChatId).get(rawThreadId) ?? rawThreadId
+        : rawThreadId || undefined;
     const customRes = await this.onStreamingStop?.({
       scope: "unbound_group",
       operatorId,
@@ -751,9 +348,6 @@ export class FeishuThreadRouter {
     return customRes ?? { toast: { type: "info", content: "Stopped current execution" } };
   }
 
-  /**
-   * Handles streaming card callbacks dispatched through the thread router.
-   */
   async handleCardAction(
     event: FeishuCardActionTriggerEvent,
   ): Promise<FeishuCardActionResponse | undefined> {
@@ -764,30 +358,6 @@ export class FeishuThreadRouter {
     return undefined;
   }
 
-  private getUnboundAliasMap(chatId: string): Map<string, string> {
-    let map = this.unboundThreadAliases.get(chatId);
-    if (!map) {
-      map = new Map();
-      this.unboundThreadAliases.set(chatId, map);
-    }
-    return map;
-  }
-
-  private getUnboundRootMap(chatId: string): Map<string, string> {
-    let map = this.unboundThreadRoots.get(chatId);
-    if (!map) {
-      map = new Map();
-      this.unboundThreadRoots.set(chatId, map);
-    }
-    return map;
-  }
-
-  /**
-   * Dispatch an incoming `im.message.receive_v1` event received on the single global Feishu Bot:
-   * - `p2p` direct messages invoke `onDirectMessage` (`projectId: ""`)
-   * - bound project groups route to `handleIncomingMessage(project.id, event)`
-   * - unbound groups handle `globalAdmins`-gated repository binding on `@Bot` mentions
-   */
   async handleIncomingEvent(event: FeishuIncomingMessageEvent): Promise<MessageRouteOutcome> {
     const messageId = event.message?.message_id?.trim() ?? "";
     if (!messageId) {
@@ -813,7 +383,7 @@ export class FeishuThreadRouter {
       if (this.checkAndRecordDedup("p2p", event.event_id, messageId)) {
         return { kind: "ignored_duplicate", messageId };
       }
-      const parsed = parseIncomingMessage(event, botOpenId);
+      const parsed = parseIncomingFeishuMessage(event, botOpenId);
       if (this.onDirectMessage) {
         await this.onDirectMessage({
           projectId: "",
@@ -834,12 +404,11 @@ export class FeishuThreadRouter {
       return this.handleIncomingMessage(boundProject.name, event);
     }
 
-    // Unbound Feishu group (`chatId` not present in any `projects/*/project.jsonc`).
     if (this.checkAndRecordDedup(`unbound:${chatId}`, event.event_id, messageId)) {
       return { kind: "ignored_duplicate", messageId };
     }
 
-    const parsed = parseIncomingMessage(event, botOpenId);
+    const parsed = parseIncomingFeishuMessage(event, botOpenId);
     const rawThreadId = event.message.thread_id?.trim() || undefined;
     const rawRootId = event.message.root_id?.trim() || undefined;
     const unboundAliases = this.getUnboundAliasMap(chatId);
@@ -864,8 +433,6 @@ export class FeishuThreadRouter {
 
     const replyTargetId = rawRootId ?? messageId;
 
-    // Strict fail-closed live Group Maintainer check (Owner / Group Admin via `im.v1.chat.get`)
-    // BEFORE exposing initialization conversation or touching disk.
     const isMaintainer = await this.roleSync.isChatMaintainerLive(chatId, senderId);
     if (!isMaintainer) {
       const replyRes = await this.sendThreadTextReply(
@@ -882,22 +449,14 @@ export class FeishuThreadRouter {
       };
     }
 
-    const unboundRoots = this.getUnboundRootMap(chatId);
-    let canonicalThreadId: string;
-    let rootMessageId: string;
-    if (existingUnboundThreadId) {
-      canonicalThreadId = existingUnboundThreadId;
-      rootMessageId = unboundRoots.get(canonicalThreadId) ?? rawRootId ?? canonicalThreadId;
-      if (rawThreadId) unboundAliases.set(rawThreadId, canonicalThreadId);
-      if (rawRootId) unboundAliases.set(rawRootId, canonicalThreadId);
-    } else {
-      rootMessageId = rawRootId ?? messageId;
-      canonicalThreadId = rawThreadId ?? `thread_${rootMessageId}`;
-      unboundAliases.set(canonicalThreadId, canonicalThreadId);
-      unboundAliases.set(rootMessageId, canonicalThreadId);
-      unboundAliases.set(messageId, canonicalThreadId);
-      unboundRoots.set(canonicalThreadId, rootMessageId);
-    }
+    const { canonicalThreadId, rootMessageId } = this.resolveOrBindThread(
+      unboundAliases,
+      this.getUnboundRootMap(chatId),
+      existingUnboundThreadId,
+      rawThreadId,
+      rawRootId,
+      messageId,
+    );
 
     const turn: UnboundGroupTurn = {
       chatId,
@@ -933,9 +492,6 @@ export class FeishuThreadRouter {
     };
   }
 
-  /**
-   * Handle an incoming Feishu `im.message.receive_v1` event for a specific bound project.
-   */
   async handleIncomingMessage(
     projectId: string,
     event: FeishuIncomingMessageEvent,
@@ -966,12 +522,11 @@ export class FeishuThreadRouter {
       return { kind: "ignored_self_or_bot", messageId };
     }
 
-    const parsed = parseIncomingMessage(event, botOpenId);
+    const parsed = parseIncomingFeishuMessage(event, botOpenId);
     const createTimeMs = parseFeishuCreateTimeMs(event.message.create_time);
     const timestamp = new Date(createTimeMs).toISOString();
     const chatId = event.message.chat_id?.trim() ?? "";
 
-    // Route P2P direct messages separately from project group chat.
     if (event.message.chat_type === "p2p" && chatId !== project.chatId.trim()) {
       if (this.onDirectMessage) {
         await this.onDirectMessage({
@@ -987,7 +542,6 @@ export class FeishuThreadRouter {
       return { kind: "ignored_unbound_chat", messageId, chatId };
     }
 
-    // Strict 1:1 group isolation: ignore events from any group other than `project.chatId`.
     if (chatId !== project.chatId.trim()) {
       return { kind: "ignored_unbound_chat", messageId, chatId };
     }
@@ -1014,41 +568,23 @@ export class FeishuThreadRouter {
 
     const senderName = this.roleSync.getKnownMemberName(projectId, senderId);
 
-    // 1. If this message is neither inside an active SpecOvO thread nor mentions `@Bot`,
-    //    ignore unmentioned main-group chatter without writing local JSONL files.
     if (!existingCanonicalThreadId && !parsed.isBotMention) {
       return { kind: "logged_main_group_chatter", messageId };
     }
 
-    // 2. Verify sender's live group role (`Maintainer` vs `Member`).
-    //    All bound-group members (`Maintainer` and `Member`) are trusted developers with equal
-    //    `@<actual-bot-name>` sub-thread access (zero `initialized: false` lockout).
     const senderRole: ProjectRole | null = await this.roleSync.resolveUserRole(projectId, senderId);
     if (!senderRole) {
       return { kind: "ignored_non_member", messageId, senderId };
     }
 
-    // 3. Establish or reuse canonical sub-thread (`thread_id`) and link any Feishu `thread_id`/`root_id` aliases.
-    let canonicalThreadId: string;
-    let rootMessageId: string;
-
-    if (existingCanonicalThreadId) {
-      canonicalThreadId = existingCanonicalThreadId;
-      rootMessageId = roots.get(canonicalThreadId) ?? rawRootId ?? canonicalThreadId;
-      if (rawThreadId) {
-        aliases.set(rawThreadId, canonicalThreadId);
-      }
-      if (rawRootId) {
-        aliases.set(rawRootId, canonicalThreadId);
-      }
-    } else {
-      rootMessageId = rawRootId ?? messageId;
-      canonicalThreadId = rawThreadId ?? `thread_${rootMessageId}`;
-      aliases.set(canonicalThreadId, canonicalThreadId);
-      aliases.set(rootMessageId, canonicalThreadId);
-      aliases.set(messageId, canonicalThreadId);
-      roots.set(canonicalThreadId, rootMessageId);
-    }
+    const { canonicalThreadId, rootMessageId } = this.resolveOrBindThread(
+      aliases,
+      roots,
+      existingCanonicalThreadId,
+      rawThreadId,
+      rawRootId,
+      messageId,
+    );
 
     const turn: RoutedOrchestratorTurn = {
       projectId,
@@ -1073,14 +609,6 @@ export class FeishuThreadRouter {
     return { kind: "routed_to_orchestrator", turn };
   }
 
-  /**
-   * Deterministically binds an unbound Feishu group to a zero-path managed project
-   * repository (`<reposDir>/<projectId>`), re-verifying live Group `Maintainer`
-   * authority (`im.v1.chat.get` `owner_id` / `chat_managers`), rejecting host filesystem
-   * paths, initializing/cloning Git, persisting `project.jsonc` (`initialized: true`),
-   * syncing roles, pinning the Linear-grade Dashboard Card + top `chat_tab` Board Doc,
-   * and promoting the active thread into the bound project.
-   */
   async bindUnboundGroupProject(
     input: BindUnboundGroupProjectInput,
   ): Promise<BindUnboundGroupProjectResult> {
@@ -1111,164 +639,15 @@ export class FeishuThreadRouter {
       return { ok: false, reason: parsedArgs.reason };
     }
 
-    let reposDir: string;
-    let resolvedRepoPath: string;
-    try {
-      reposDir = resolveReposDir(feishuConfig.reposDir, this.store.homeDir);
-      resolvedRepoPath = assertPathWithinBoundary(
-        reposDir,
-        path.join(reposDir, parsedArgs.projectId),
-      );
-    } catch (err) {
-      return {
-        ok: false,
-        reason:
-          err instanceof Error
-            ? sanitizeFeishuErrorMessage(err)
-            : "Managed workspace root configuration is invalid",
-      };
-    }
-
     const existingProjects = await this.store.listProjects();
-    if (existingProjects.some((existing) => existing.name === parsedArgs.projectId)) {
-      return {
-        ok: false,
-        reason: `Project "${parsedArgs.projectId}" is already registered to another group; pick a different project name.`,
-      };
-    }
-    for (const existing of existingProjects) {
-      if (doRepoPathsOverlap(resolvedRepoPath, existing.repoPath)) {
-        return {
-          ok: false,
-          reason: `Project "${parsedArgs.projectId}" overlaps existing project "${existing.name}".`,
-        };
-      }
-    }
-
-    // Resolve or provision `<reposDir>/<project>` strictly inside the managed workspace root.
-    let targetExists = false;
-    try {
-      const st = await fsp.stat(resolvedRepoPath);
-      if (!st.isDirectory()) {
-        return {
-          ok: false,
-          reason: `Managed entry for "${parsedArgs.projectId}" exists and is not a directory.`,
-        };
-      }
-      targetExists = true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        return {
-          ok: false,
-          reason: `Unable to access managed workspace for "${parsedArgs.projectId}".`,
-        };
-      }
-    }
-
-    if (!targetExists) {
-      await fsp.mkdir(reposDir, { recursive: true });
-      if (parsedArgs.gitUrl) {
-        try {
-          await execFileAsync("git", ["clone", parsedArgs.gitUrl, resolvedRepoPath]);
-        } catch {
-          return {
-            ok: false,
-            reason: `Failed to clone Git repository for project "${parsedArgs.projectId}".`,
-          };
-        }
-      } else {
-        await fsp.mkdir(resolvedRepoPath, { recursive: true });
-        try {
-          await execFileAsync("git", ["-C", resolvedRepoPath, "init", "-b", "main"]);
-        } catch {
-          return {
-            ok: false,
-            reason: `Failed to initialize Git repository for project "${parsedArgs.projectId}".`,
-          };
-        }
-      }
-    } else if (parsedArgs.gitUrl) {
-      return {
-        ok: false,
-        reason: `Managed workspace directory for "${parsedArgs.projectId}" already exists; omit the Git URL to bind the existing repository or choose a different project name.`,
-      };
-    } else {
-      const entries = await fsp.readdir(resolvedRepoPath);
-      if (entries.length === 0) {
-        try {
-          await execFileAsync("git", ["-C", resolvedRepoPath, "init", "-b", "main"]);
-        } catch {
-          return {
-            ok: false,
-            reason: `Failed to initialize Git repository for project "${parsedArgs.projectId}".`,
-          };
-        }
-      }
-    }
-
-    // Re-verify isolation after resolving symlinks on the target directory.
-    if (this.store.homeDir) {
-      try {
-        const realTarget = await fsp.realpath(resolvedRepoPath);
-        assertTargetRepoIsolated(this.store.homeDir, realTarget);
-        const realReposDir = await fsp.realpath(reposDir);
-        assertPathWithinBoundary(realReposDir, realTarget);
-      } catch (err) {
-        return {
-          ok: false,
-          reason:
-            err instanceof Error
-              ? sanitizeFeishuErrorMessage(err)
-              : "Target repository escapes managed workspace boundary",
-        };
-      }
-    }
-    for (const existing of existingProjects) {
-      if (doRepoPathsOverlap(resolvedRepoPath, existing.repoPath)) {
-        return {
-          ok: false,
-          reason: `Project "${parsedArgs.projectId}" overlaps existing project "${existing.name}".`,
-        };
-      }
-    }
-
-    // Verify `<resolvedRepoPath>` is a valid Git worktree.
-    try {
-      const { stdout } = await execFileAsync("git", [
-        "-C",
-        resolvedRepoPath,
-        "rev-parse",
-        "--is-inside-work-tree",
-      ]);
-      if (stdout.trim() !== "true") {
-        return {
-          ok: false,
-          reason: `Managed workspace for "${parsedArgs.projectId}" is not a Git worktree.`,
-        };
-      }
-    } catch {
-      return {
-        ok: false,
-        reason: `Managed workspace for "${parsedArgs.projectId}" is not a valid Git repository.`,
-      };
-    }
-
-    // Detect current checked-out branch purely as informational output (never persisted statically).
-    let currentBranch: string | undefined;
-    try {
-      const { stdout } = await execFileAsync("git", [
-        "-C",
-        resolvedRepoPath,
-        "symbolic-ref",
-        "--short",
-        "HEAD",
-      ]);
-      const detected = stdout.trim();
-      if (detected && isValidGitBranchRef(detected)) {
-        currentBranch = detected;
-      }
-    } catch {
-      // Unborn or detached HEAD.
+    const provisioned = await provisionManagedProjectRepository({
+      parsedArgs,
+      feishuConfig,
+      existingProjects,
+      specovoHome: this.store.homeDir,
+    });
+    if (!provisioned.ok) {
+      return provisioned;
     }
 
     const projectId = parsedArgs.projectId;
@@ -1278,7 +657,7 @@ export class FeishuThreadRouter {
 
     const initialBinding: FeishuProjectBinding = {
       name: projectId,
-      repoPath: resolvedRepoPath,
+      repoPath: provisioned.repoPath,
       chatId: input.chatId,
       maintainers: [input.senderId],
       members: [],
@@ -1287,7 +666,6 @@ export class FeishuThreadRouter {
 
     const createdProject = await this.store.writeProjectConfig(initialBinding);
 
-    // Sync group roles from Feishu OpenAPI, preserving `senderId` in `maintainers`.
     if (this.getClient(projectId)) {
       await this.roleSync.syncProjectRoles(projectId, {
         fallbackMaintainers: [input.senderId],
@@ -1297,7 +675,6 @@ export class FeishuThreadRouter {
     const latestProject = (await this.store.getProject(projectId)) ?? createdProject;
     await this.onProjectRegistered?.(latestProject);
 
-    // Clear unbound-group temporary thread aliases and promote into the bound project.
     const priorUnboundAliases = this.unboundThreadAliases.get(input.chatId);
     const priorUnboundRoots = this.unboundThreadRoots.get(input.chatId);
     this.unboundThreadAliases.delete(input.chatId);
@@ -1354,10 +731,74 @@ export class FeishuThreadRouter {
     return {
       ok: true,
       projectId,
-      repoPath: resolvedRepoPath,
-      ...(currentBranch ? { currentBranch } : {}),
+      repoPath: provisioned.repoPath,
+      ...(provisioned.currentBranch ? { currentBranch: provisioned.currentBranch } : {}),
       turn,
     };
+  }
+
+  private resolveOrBindThread(
+    aliases: Map<string, string>,
+    roots: Map<string, string>,
+    existingCanonicalThreadId: string | undefined,
+    rawThreadId: string | undefined,
+    rawRootId: string | undefined,
+    messageId: string,
+  ): { canonicalThreadId: string; rootMessageId: string } {
+    if (existingCanonicalThreadId) {
+      const rootMessageId =
+        roots.get(existingCanonicalThreadId) ?? rawRootId ?? existingCanonicalThreadId;
+      if (rawThreadId) {
+        aliases.set(rawThreadId, existingCanonicalThreadId);
+      }
+      if (rawRootId) {
+        aliases.set(rawRootId, existingCanonicalThreadId);
+      }
+      return { canonicalThreadId: existingCanonicalThreadId, rootMessageId };
+    }
+    const rootMessageId = rawRootId ?? messageId;
+    const canonicalThreadId = rawThreadId ?? `thread_${rootMessageId}`;
+    aliases.set(canonicalThreadId, canonicalThreadId);
+    aliases.set(rootMessageId, canonicalThreadId);
+    aliases.set(messageId, canonicalThreadId);
+    roots.set(canonicalThreadId, rootMessageId);
+    return { canonicalThreadId, rootMessageId };
+  }
+
+  private getUnboundAliasMap(chatId: string): Map<string, string> {
+    let map = this.unboundThreadAliases.get(chatId);
+    if (!map) {
+      map = new Map();
+      this.unboundThreadAliases.set(chatId, map);
+    }
+    return map;
+  }
+
+  private getUnboundRootMap(chatId: string): Map<string, string> {
+    let map = this.unboundThreadRoots.get(chatId);
+    if (!map) {
+      map = new Map();
+      this.unboundThreadRoots.set(chatId, map);
+    }
+    return map;
+  }
+
+  private getAliasMap(projectId: string): Map<string, string> {
+    let map = this.projectThreadAliases.get(projectId);
+    if (!map) {
+      map = new Map<string, string>();
+      this.projectThreadAliases.set(projectId, map);
+    }
+    return map;
+  }
+
+  private getRootMap(projectId: string): Map<string, string> {
+    let map = this.projectThreadRoots.get(projectId);
+    if (!map) {
+      map = new Map<string, string>();
+      this.projectThreadRoots.set(projectId, map);
+    }
+    return map;
   }
 
   private async findProjectByChatId(chatId: string): Promise<FeishuProjectBinding | undefined> {
@@ -1428,9 +869,8 @@ export class FeishuThreadRouter {
   }
 
   private resolveStorePaths(): SpecovoPaths | undefined {
-    const maybePaths = (this.store as { paths?: SpecovoPaths }).paths;
-    if (maybePaths) {
-      return maybePaths;
+    if (this.store.paths) {
+      return this.store.paths;
     }
     const homeDir = this.store.homeDir?.trim();
     if (!homeDir) {
@@ -1462,13 +902,29 @@ export class FeishuThreadRouter {
     rawThreadId?: string,
     rawRootId?: string,
   ): string | undefined {
+    const candidates = this.buildThreadLookupCandidates(rawThreadId, rawRootId);
+    if (this.store.hasPersistedThread) {
+      for (const candidate of candidates) {
+        if (
+          this.store.hasPersistedThread({
+            scope: "unbound",
+            chatId,
+            threadId: candidate,
+          })
+        ) {
+          return candidate;
+        }
+      }
+      return undefined;
+    }
+
     const paths = this.resolveStorePaths();
     if (!paths) {
       return undefined;
     }
-    for (const candidate of this.buildThreadLookupCandidates(rawThreadId, rawRootId)) {
+    for (const candidate of candidates) {
       try {
-        const encodedKey = Buffer.from(`${chatId}:${candidate}`, "utf8").toString("base64url");
+        const encodedKey = encodeDurableSessionKey(`${chatId}:${candidate}`, "unboundThreadKey");
         const mainJsonl = path.join(paths.unboundDurableDir(encodedKey), "main.jsonl");
         if (fs.existsSync(mainJsonl)) {
           return candidate;
@@ -1485,6 +941,22 @@ export class FeishuThreadRouter {
     rawThreadId?: string,
     rawRootId?: string,
   ): string | undefined {
+    const candidates = this.buildThreadLookupCandidates(rawThreadId, rawRootId);
+    if (this.store.hasPersistedThread) {
+      for (const candidate of candidates) {
+        if (
+          this.store.hasPersistedThread({
+            scope: "project",
+            projectId,
+            threadId: candidate,
+          })
+        ) {
+          return candidate;
+        }
+      }
+      return undefined;
+    }
+
     const paths = this.resolveStorePaths();
     if (!paths) {
       return undefined;
@@ -1495,9 +967,9 @@ export class FeishuThreadRouter {
     } catch {
       return undefined;
     }
-    for (const candidate of this.buildThreadLookupCandidates(rawThreadId, rawRootId)) {
+    for (const candidate of candidates) {
       try {
-        const encodedThread = Buffer.from(candidate, "utf8").toString("base64url");
+        const encodedThread = encodeDurableSessionKey(candidate, "threadId");
         const threadDir = assertPathWithinBoundary(
           durableRoot,
           path.join(durableRoot, encodedThread),
@@ -1513,27 +985,6 @@ export class FeishuThreadRouter {
     return undefined;
   }
 
-  private getAliasMap(projectId: string): Map<string, string> {
-    let map = this.projectThreadAliases.get(projectId);
-    if (!map) {
-      map = new Map<string, string>();
-      this.projectThreadAliases.set(projectId, map);
-    }
-    return map;
-  }
-
-  private getRootMap(projectId: string): Map<string, string> {
-    let map = this.projectThreadRoots.get(projectId);
-    if (!map) {
-      map = new Map<string, string>();
-      this.projectThreadRoots.set(projectId, map);
-    }
-    return map;
-  }
-
-  /**
-   * Checks whether `messageId` was already processed for `scopeKey` (`projectId` or `"p2p"`).
-   */
   hasProcessedMessage(scopeKey: string, messageId: string): boolean {
     const cleanMsg = messageId.trim();
     if (!cleanMsg) {
@@ -1545,10 +996,6 @@ export class FeishuThreadRouter {
     );
   }
 
-  /**
-   * Marks `messageId` as processed for `scopeKey` (`projectId` or `"p2p"`) so any delayed
-   * duplicate `WSClient` event is ignored after startup offline catch-up.
-   */
   recordProcessedMessage(scopeKey: string, messageId: string): void {
     const cleanMsg = messageId.trim();
     if (!cleanMsg) {

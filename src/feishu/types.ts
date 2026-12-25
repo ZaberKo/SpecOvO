@@ -1,5 +1,6 @@
 import type * as Lark from "@larksuiteoapi/node-sdk";
 import type { SpecovoPaths } from "../storage/paths.js";
+import type { ProjectConfig } from "../storage/schemas.js";
 
 /**
  * Per-project governance and participation roles derived 1:1 from the bound Feishu group.
@@ -130,21 +131,9 @@ export interface FeishuBotConfig {
 }
 
 /**
- * Tier-2 project Feishu binding aligned with `projects/<project>/project.jsonc`.
+ * Tier-2 project Feishu binding aligned 1:1 with `ProjectConfig` (`projects/<project>/project.jsonc`).
  */
-export interface FeishuProjectBinding {
-  name: string;
-  repoPath: string;
-  chatId: string;
-  maintainers: string[];
-  members: string[];
-  initialized: boolean;
-  cloudDocsRootToken?: string;
-  dashboardCardId?: string;
-  dashboardMessageId?: string;
-  boardDocToken?: string;
-  boardChatTabId?: string;
-}
+export type FeishuProjectBinding = ProjectConfig;
 
 /**
  * Synchronized group role snapshot derived from Feishu IM Chat APIs.
@@ -169,6 +158,11 @@ export interface FeishuProjectStoreAdapter {
   findProjectByChatId?(chatId: string): FeishuProjectBinding | undefined | Promise<FeishuProjectBinding | undefined>;
   listProjects(): FeishuProjectBinding[] | Promise<FeishuProjectBinding[]>;
   writeProjectConfig?(project: FeishuProjectBinding): FeishuProjectBinding | Promise<FeishuProjectBinding>;
+  hasPersistedThread?(
+    query:
+      | { readonly scope: "project"; readonly projectId: string; readonly threadId: string }
+      | { readonly scope: "unbound"; readonly chatId: string; readonly threadId: string },
+  ): boolean;
   updateProjectRoles(
     projectId: string,
     roles: { readonly maintainers: readonly string[]; readonly members: readonly string[] },
@@ -192,7 +186,7 @@ export interface RoutedOrchestratorTurn {
   senderName?: string;
   senderRole: ProjectRole;
   isBotMention: boolean;
-  isInitialization: boolean;
+  isInitialization?: boolean;
   isNewThread?: boolean;
   text: string;
   rawText: string;

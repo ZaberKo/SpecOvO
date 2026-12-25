@@ -523,9 +523,17 @@ export async function updateCardKitWithSequenceRetry(
     }
 
     const prefix = params.errorContext ?? `Failed to update card "${params.cardId}"`;
-    throw new Error(`${prefix}: ${lastInfo.msg || String(lastInfo.code ?? "unknown error")}`);
+    const err = new Error(`${prefix}: ${lastInfo.msg || String(lastInfo.code ?? "unknown error")}`);
+    if (lastInfo.code !== undefined) {
+      Object.assign(err, { code: lastInfo.code });
+    }
+    throw err;
   }
 
   const prefix = params.errorContext ?? `Failed to update card "${params.cardId}"`;
-  throw new Error(`${prefix}: ${lastInfo.msg || String(lastInfo.code ?? "unknown error")}`);
+  const err = new Error(`${prefix}: ${lastInfo.msg || String(lastInfo.code ?? "unknown error")}`);
+  if (lastInfo.code !== undefined) {
+    Object.assign(err, { code: lastInfo.code });
+  }
+  throw err;
 }
