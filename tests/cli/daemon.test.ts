@@ -8,8 +8,8 @@ import {
   ThreadOrchestratorManager,
   type GlobalAgentConfig,
   type ProjectAgentConfig,
-  type WorktreeLifecyclePort,
 } from '../../src/agents/index.js';
+import { createFeishuStoreAdapter } from '../../src/cli/store-adapters.js';
 import {
   NodeRuntimeUnsupportedError,
   SpecovoDaemon,
@@ -381,19 +381,12 @@ describe('SpecovoDaemon', () => {
         reviewer: { harness: 'codex' },
       },
     };
-    const worktreePort: WorktreeLifecyclePort = {
-      provisionInitialWorkspace: async () => {
-        throw new Error('not used');
-      },
-      isTargetRepoEmpty: async () => false,
-    };
     const createManager = (): ThreadOrchestratorManager =>
       new ThreadOrchestratorManager({
         specovoHome: seeded.home,
         models,
         globalConfig: globalAgentConfig,
         bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
-        worktreePort,
       });
     const projectAgentConfig = (): ProjectAgentConfig => seeded.store.readProjectConfig(PROJECT_ID);
 
@@ -1046,5 +1039,54 @@ describe('SpecovoDaemon', () => {
     expect(readGlobalSpy).toHaveBeenCalledTimes(1);
 
     await handlers.onShutdown?.(ctx);
+  });
+
+  it('checks persisted project and unbound thread main.jsonl journals via createFeishuStoreAdapter.hasPersistedThread', () => {
+    const seeded = seedHealthyHome('store-adapter-persisted-thread');
+    const adapter = createFeishuStoreAdapter(seeded.store);
+    expect(typeof adapter.hasPersistedThread).toBe('function');
+
+    expect(
+      adapter.hasPersistedThread!({
+        scope: 'project',
+        projectId: PROJECT_ID,
+        threadId: 'omt_thread_abc',
+      }),
+    ).toBe(false);
+    writeDurableSession(seeded, 'omt_thread_abc');
+    expect(
+      adapter.hasPersistedThread!({
+        scope: 'project',
+        projectId: PROJECT_ID,
+        threadId: 'omt_thread_abc',
+      }),
+    ).toBe(true);
+
+    expect(
+      adapter.hasPersistedThread!({
+        scope: 'unbound',
+        chatId: 'oc_unbound_1',
+        threadId: 'omt_unbound_1',
+      }),
+    ).toBe(false);
+    const unboundDir = seeded.store.paths.unboundDurableDir(
+      Buffer.from('oc_unbound_1:omt_unbound_1', 'utf8').toString('base64url'),
+    );
+    fs.mkdirSync(unboundDir, { recursive: true });
+    fs.writeFileSync(path.join(unboundDir, 'main.jsonl'), '{"type":"header"}\n');
+    expect(
+      adapter.hasPersistedThread!({
+        scope: 'unbound',
+        chatId: 'oc_unbound_1',
+        threadId: 'omt_unbound_1',
+      }),
+    ).toBe(true);
+    expect(
+      adapter.hasPersistedThread!({
+        scope: 'project',
+        projectId: '../escape',
+        threadId: 'omt_thread_abc',
+      }),
+    ).toBe(false);
   });
 });

@@ -5,6 +5,7 @@ import {
   ThreadProgressCardController,
   buildThreadProgressCard,
   parseTasksMarkdownChecklist,
+  tryUnpinMessage,
   type ThreadProgressCardState,
 } from '../feishu/cards/index.js';
 import {
@@ -39,7 +40,6 @@ export interface ProgressCardLifecycleDeps {
   ) => void;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
-  readonly remindCooldownMs?: number;
   readonly now: () => Date;
   readonly logger: WorkflowLogger;
 }
@@ -163,9 +163,6 @@ export class ProgressCardLifecycleManager {
       ...(this.deps.progressHeartbeatIntervalMs !== undefined
         ? { heartbeatIntervalMs: this.deps.progressHeartbeatIntervalMs }
         : {}),
-      ...(this.deps.remindCooldownMs !== undefined
-        ? { remindCooldownMs: this.deps.remindCooldownMs }
-        : {}),
       now: () => this.deps.now().getTime(),
     });
     this.progressCards.set(this.taskKey(projectId, task.slug), controller);
@@ -286,22 +283,7 @@ export class ProgressCardLifecycleManager {
       return;
     }
     try {
-      const client = this.deps.getClient(projectId);
-      const pinApi = (
-        client.im as unknown as
-          | { pin?: { delete?: (payload: { path: { message_id: string } }) => Promise<unknown> } }
-          | undefined
-      )?.pin;
-      if (typeof pinApi?.delete === 'function') {
-        await pinApi.delete({ path: { message_id: cleanId } });
-        return;
-      }
-      if (typeof client.request === 'function') {
-        await client.request({
-          method: 'DELETE',
-          url: `/open-apis/im/v1/pins/${encodeURIComponent(cleanId)}`,
-        });
-      }
+      await tryUnpinMessage(this.deps.getClient(projectId), cleanId);
     } catch {
       // Optional best-effort unpin: swallow missing-scope / already-unpinned errors gracefully.
     }

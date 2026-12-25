@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import type { Models } from '@earendil-works/pi-ai';
-import type { ModelRef } from '@earendil-works/pi-durable';
 import type { SandboxedBashExecutor } from '../agents/index.js';
 import type {
   BwrapSandbox,
@@ -49,7 +48,6 @@ export interface DaemonWorkflowOptions {
   readonly models?: Models;
   readonly env?: NodeJS.ProcessEnv;
   readonly piAuthPath?: string | null;
-  readonly subagentModel?: ModelRef;
   readonly dashboard?: ProjectDashboardPort;
   readonly configCatalog?: ConfigProviderCatalog;
   readonly foldRegistry?: StreamingReplyFoldRegistry;
@@ -59,13 +57,11 @@ export interface DaemonWorkflowOptions {
   readonly sandbox?: BwrapSandbox;
   readonly bashExecutor?: SandboxedBashExecutor;
   readonly useHerdrSupervisor?: boolean;
-  readonly orchestrateLifecycleViaBot?: boolean;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
   readonly resolveMemberName?: (projectId: string, openId: string) => string | Promise<string>;
   readonly idleHibernationMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
-  readonly remindCooldownMs?: number;
   readonly cloudDocsDomainOrigin?: string;
   readonly now?: () => Date;
   readonly onRuntimeCreated?: (
@@ -381,7 +377,6 @@ export function createDaemonWorkflowHandlers(
         ? { lazyChangeIntake: options.lazyChangeIntake }
         : {}),
       models,
-      ...(options.subagentModel ? { subagentModel: options.subagentModel } : {}),
       ...(options.worktreeManager ? { worktreeManager: options.worktreeManager } : {}),
       ...(options.merger ? { merger: options.merger } : {}),
       ...(options.sandbox ? { sandbox: options.sandbox } : {}),
@@ -389,7 +384,6 @@ export function createDaemonWorkflowHandlers(
       ...(options.useHerdrSupervisor !== undefined
         ? { useHerdrSupervisor: options.useHerdrSupervisor }
         : {}),
-      orchestrateLifecycleViaBot: options.orchestrateLifecycleViaBot ?? true,
       ...(options.getMirror ? { getMirror: options.getMirror } : {}),
       ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
       ...(options.idleHibernationMs !== undefined
@@ -400,9 +394,6 @@ export function createDaemonWorkflowHandlers(
         : {}),
       ...(options.progressHeartbeatIntervalMs !== undefined
         ? { progressHeartbeatIntervalMs: options.progressHeartbeatIntervalMs }
-        : {}),
-      ...(options.remindCooldownMs !== undefined
-        ? { remindCooldownMs: options.remindCooldownMs }
         : {}),
       ...(options.cloudDocsDomainOrigin
         ? { cloudDocsDomainOrigin: options.cloudDocsDomainOrigin }

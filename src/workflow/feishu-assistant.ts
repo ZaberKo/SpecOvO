@@ -35,8 +35,8 @@ import { createPiSkillsExtension } from '../agents/skills-extension.js';
 import { ensurePlatformSkillsStaged } from '../agents/subagents.js';
 import {
   BwrapSandbox,
-  type BwrapBuildOptions,
-  type BwrapCommandSpec,
+  executeScopedControlBash,
+  type ScopedControlBashParams,
 } from '../execution/index.js';
 import {
   STREAMING_CARD_ACTIONS,
@@ -60,7 +60,6 @@ import type {
 import {
   encodeDurableSessionKey,
   resolveEffectiveConfigFromLayers,
-  resolvePackagedLarkCliBinary,
   type ResolvedWorkflowRoleConfig,
   type SpecovoStore,
 } from '../storage/index.js';
@@ -77,6 +76,10 @@ import {
   type TrackedUnboundSessionEntry,
 } from './unbound-session-migration.js';
 
+export {
+  executeScopedControlBash,
+  type ScopedControlBashParams,
+};
 export {
   createScopedUnboundMemoryTools,
   migrateAndCleanupUnboundChatSessions,
@@ -163,15 +166,6 @@ async function isRegularFile(filePath: string): Promise<boolean> {
   }
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function formatBotMention(botName?: string): string {
   const clean = botName?.trim();
   return clean ? `@${clean}` : '@SpecOvO';
@@ -210,151 +204,6 @@ function resolveOrchestratorModel(
   };
 }
 
-class ControlPlaneBwrapSandbox extends BwrapSandbox {
-  private readonly hasGlobalLarkHome: boolean;
-  private readonly globalLarkHomeDir: string;
-  private readonly explicitTurnEnv: Readonly<Record<string, string>>;
-
-  public constructor(params: {
-    readonly hasGlobalLarkHome: boolean;
-    readonly globalLarkHomeDir: string;
-    readonly explicitTurnEnv: Readonly<Record<string, string>>;
-  }) {
-    super();
-    this.hasGlobalLarkHome = params.hasGlobalLarkHome;
-    this.globalLarkHomeDir = params.globalLarkHomeDir;
-    this.explicitTurnEnv = params.explicitTurnEnv;
-  }
-
-  public override async buildCommandSpec(
-    options: BwrapBuildOptions,
-  ): Promise<BwrapCommandSpec> {
-    const spec = await super.buildCommandSpec(options);
-    const resolvedSpecovoHome = path.resolve(options.specovoHome);
-
-    if (this.hasGlobalLarkHome) {
-      let alreadyMounted = false;
-      for (let i = 0; i < spec.args.length - 2; i += 1) {
-        if (
-          (spec.args[i] === '--bind' || spec.args[i] === '--bind-try') &&
-          spec.args[i + 2] === this.globalLarkHomeDir
-        ) {
-          alreadyMounted = true;
-          break;
-        }
-      }
-      if (!alreadyMounted) {
-        for (let i = spec.args.length - 2; i >= 0; i -= 1) {
-          if (
-            spec.args[i] === '--remount-ro' &&
-            spec.args[i + 1] === resolvedSpecovoHome
-          ) {
-            spec.args.splice(
-              i,
-              0,
-              '--bind-try',
-              this.globalLarkHomeDir,
-              this.globalLarkHomeDir,
-            );
-            spec.mounts.push({
-              kind: 'bind',
-              src: this.globalLarkHomeDir,
-              dest: this.globalLarkHomeDir,
-            });
-            break;
-          }
-        }
-      }
-      if (this.explicitTurnEnv.HOME === undefined) {
-        spec.env.HOME = this.globalLarkHomeDir;
-      }
-      if (this.explicitTurnEnv.XDG_DATA_HOME === undefined) {
-        spec.env.XDG_DATA_HOME = path.join(this.globalLarkHomeDir, '.local', 'share');
-      }
-      if (this.explicitTurnEnv.XDG_CONFIG_HOME === undefined) {
-        spec.env.XDG_CONFIG_HOME = path.join(this.globalLarkHomeDir, '.config');
-      }
-    } else if (this.explicitTurnEnv.HOME === undefined) {
-      spec.env.HOME = '/tmp';
-    }
-
-    if (spec.env.LANG === undefined) {
-      spec.env.LANG = process.env.LANG ?? 'C.UTF-8';
-    }
-    const packagedLarkCli = resolvePackagedLarkCliBinary();
-    if (packagedLarkCli) {
-      const larkCliBinDir = path.dirname(packagedLarkCli);
-      const pathEntries = (spec.env.PATH ?? process.env.PATH ?? '')
-        .split(path.delimiter)
-        .map((segment) => segment.trim())
-        .filter((segment) => segment.length > 0 && segment !== larkCliBinDir);
-      spec.env.PATH = [larkCliBinDir, ...pathEntries].join(path.delimiter);
-    }
-
-    return spec;
-  }
-}
-
-/**
- * Executes a `specovo-bot` bash command inside the `BwrapSandbox` outer Linux `bwrap` sandbox:
- * - Root filesystem is strictly read-only (`--ro-bind / /`)
- * - Fresh `--tmpfs /tmp` with ONLY the host-signed `SPECOVO_BOT_SOCK` bind-mounted
- * - Entire `SPECOVO_HOME` (`.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `durable/`, sibling `run/*`, `projects/*`)
- *   plus host `~/.pi`, `$PI_CODING_AGENT_DIR`, and host `lark-cli` credential stores are masked by read-only `tmpfs`
- * - Fails closed if `bwrap` cannot run (never falls back to unsandboxed host `/bin/bash`).
- */
-export async function executeScopedControlBash(params: {
-  readonly command: string;
-  readonly specovoHome: string;
-  readonly turnEnv: Readonly<Record<string, string>>;
-  readonly timeoutMs?: number;
-}): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const hostHome = os.homedir();
-  const resolvedSpecovoHome = path.resolve(params.specovoHome);
-  const globalLarkHomeDir = path.join(resolvedSpecovoHome, 'lark-home');
-  const hasGlobalLarkHome = await pathExists(globalLarkHomeDir);
-
-  const additionalMaskedPaths = [
-    path.join(hostHome, '.pi'),
-    path.join(hostHome, '.lark-cli'),
-    path.join(hostHome, '.local', 'share', 'lark-cli'),
-    path.join(hostHome, '.config', 'lark-cli'),
-  ];
-  const customPiDir = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (customPiDir) {
-    additionalMaskedPaths.push(path.resolve(customPiDir));
-  }
-
-  const sandbox = new ControlPlaneBwrapSandbox({
-    hasGlobalLarkHome,
-    globalLarkHomeDir,
-    explicitTurnEnv: params.turnEnv,
-  });
-
-  try {
-    const res = await sandbox.executeBash({
-      specovoHome: resolvedSpecovoHome,
-      callerRole: 'orchestrator',
-      command: params.command,
-      cwd: '/tmp',
-      extraEnv: params.turnEnv,
-      additionalMaskedPaths,
-      timeoutMs: params.timeoutMs ?? 120_000,
-    });
-    return {
-      stdout: res.stdout,
-      stderr: res.stderr,
-      exitCode: res.exitCode,
-    };
-  } catch (err) {
-    return {
-      stdout: '',
-      stderr: err instanceof Error ? err.message : String(err),
-      exitCode: 1,
-    };
-  }
-}
-
 /**
  * Unified `pi-durable` session manager for `Global Admin` Bot DMs and unbound-group
  * Group `Maintainer` initialization threads.
@@ -363,6 +212,7 @@ export class FeishuBotSessionManager {
   private readonly store: SpecovoStore;
   private readonly models: Models;
   private readonly botControl: BotControlServer;
+  private readonly controlSandbox: BwrapSandbox;
   private readonly getClient: (projectId?: string) => FeishuSdkClient;
   private readonly getBotName?: () => string | undefined;
   private readonly registerUnboundThreadAlias?: FeishuBotSessionManagerOptions['registerUnboundThreadAlias'];
@@ -386,6 +236,7 @@ export class FeishuBotSessionManager {
     this.store = options.store;
     this.models = options.models;
     this.botControl = options.botControl;
+    this.controlSandbox = new BwrapSandbox({ store: options.store });
     this.getClient = options.getClient;
     this.getBotName = options.getBotName;
     this.registerUnboundThreadAlias = options.registerUnboundThreadAlias;
@@ -523,6 +374,8 @@ export class FeishuBotSessionManager {
         const res = await executeScopedControlBash({
           command: args.command,
           specovoHome: this.store.homeDir,
+          store: this.store,
+          sandbox: this.controlSandbox,
           turnEnv: sessionRef.current?.currentTurnEnv ?? params.initialTurnEnv,
           timeoutMs: args.timeoutMs,
         });

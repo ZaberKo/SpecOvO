@@ -1,8 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   FeishuBotConfig,
   FeishuProjectBinding,
   FeishuProjectStoreAdapter,
 } from '../feishu/types.js';
+import { encodeDurableSessionKey } from '../storage/paths.js';
 import type { SpecovoStore } from '../storage/store.js';
 
 /**
@@ -46,6 +49,34 @@ export function createFeishuStoreAdapter(
     },
     writeProjectConfig(project: FeishuProjectBinding): FeishuProjectBinding {
       return store.writeProjectConfig(project);
+    },
+    hasPersistedThread(query): boolean {
+      try {
+        if (query.scope === 'project') {
+          const projectId = query.projectId.trim();
+          const threadId = query.threadId.trim();
+          if (!projectId || !threadId) {
+            return false;
+          }
+          return fs.existsSync(
+            path.join(store.paths.threadDurableDir(projectId, threadId), 'main.jsonl'),
+          );
+        }
+        const chatId = query.chatId.trim();
+        const threadId = query.threadId.trim();
+        if (!chatId || !threadId) {
+          return false;
+        }
+        const encodedKey = encodeDurableSessionKey(
+          `${chatId}:${threadId}`,
+          'unboundThreadKey',
+        );
+        return fs.existsSync(
+          path.join(store.paths.unboundDurableDir(encodedKey), 'main.jsonl'),
+        );
+      } catch {
+        return false;
+      }
     },
     updateProjectRoles(projectId, roles) {
       return store.updateProjectRoles(projectId, roles);

@@ -64,7 +64,6 @@ export interface DispatchBoundThreadTurnInput {
   readonly herdrController?: TaskHerdrSessionController;
   readonly ensureHerdrIfActive?: boolean;
   readonly includeRoleOverrides?: boolean;
-  readonly allowBatchQuestions?: boolean;
   readonly releaseMailboxWake?: () => void;
 }
 
@@ -133,7 +132,6 @@ export class WorkflowTurnDispatcher {
   private readonly mailboxThreadQueues = new Map<string, Promise<void>>();
   private readonly handledMailboxDeliveryIds = new Set<string>();
   private readonly completedAsyncSubagentIds = new Set<string>();
-  private readonly pendingAsyncSubagentResolvers = new Map<string, () => void>();
   private readonly trackedQuiescentThreads = new Map<
     string,
     { readonly projectId: string; readonly threadId: string }
@@ -241,49 +239,6 @@ export class WorkflowTurnDispatcher {
     return [...this.trackedQuiescentThreads.values()];
   }
 
-  public trackAsyncSubagent(
-    projectId: string,
-    threadId: string,
-    subagentId: string,
-  ): void {
-    if (this.completedAsyncSubagentIds.has(subagentId)) {
-      return;
-    }
-    const activeBg = this.deps.orchestrator.getActiveBackgroundSubagent(
-      projectId,
-      threadId,
-      subagentId,
-    );
-    if (!activeBg) {
-      return;
-    }
-    if (this.pendingAsyncSubagentResolvers.has(subagentId)) {
-      return;
-    }
-    const waitPromise = new Promise<void>((resolve) => {
-      let settled = false;
-      const done = (): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        this.pendingAsyncSubagentResolvers.delete(subagentId);
-        this.deps.streamingCards.notifyThreadSettled(projectId, threadId);
-        resolve();
-      };
-      this.pendingAsyncSubagentResolvers.set(subagentId, done);
-      void activeBg.result.then(
-        () => {
-          setTimeout(done, 25).unref?.();
-        },
-        () => {
-          setTimeout(done, 25).unref?.();
-        },
-      );
-    });
-    this.deps.track(waitPromise);
-  }
-
   /**
    * Unified bound-group thread turn runner shared across user turns, startup session recovery,
    * verified Approval Card wakes, Subagent Mailbox wakeups, and blocked-workflow retries.
@@ -369,7 +324,6 @@ export class WorkflowTurnDispatcher {
             : {}),
           ...(herdrController ? { herdrController } : {}),
           ...(botTurnEnv ? { extraBashEnv: botTurnEnv } : {}),
-          ...(input.allowBatchQuestions ? { allowBatchQuestions: true } : {}),
           onToolStep,
           onTextSnapshot,
           onTurnEvent,
@@ -381,13 +335,6 @@ export class WorkflowTurnDispatcher {
       !this.deps.orchestrator.isThreadQuiescent(project.name, input.threadId)
     ) {
       this.trackThreadQuiescence(project.name, input.threadId);
-      if (result.spawnedAsyncSubagentId) {
-        this.trackAsyncSubagent(
-          project.name,
-          input.threadId,
-          result.spawnedAsyncSubagentId,
-        );
-      }
     }
 
     return result;
@@ -601,7 +548,6 @@ export class WorkflowTurnDispatcher {
       artifactsDirPath,
       ...(herdrController ? { herdrController } : {}),
       includeRoleOverrides: true,
-      allowBatchQuestions: true,
     });
   }
 
@@ -740,7 +686,6 @@ export class WorkflowTurnDispatcher {
       ...(artifactsDirPath ? { artifactsDirPath } : {}),
       ...(herdrController ? { herdrController } : {}),
       includeRoleOverrides: true,
-      allowBatchQuestions: true,
       releaseMailboxWake: releaseWake,
     });
 
@@ -754,13 +699,7 @@ export class WorkflowTurnDispatcher {
   public handleAsyncSubagentCompleted(event: AsyncSubagentCompletionEvent): void {
     addBoundedId(this.completedAsyncSubagentIds, event.subagentId);
     const releaseTracker = (): void => {
-      const done = this.pendingAsyncSubagentResolvers.get(event.subagentId);
-      if (done) {
-        this.pendingAsyncSubagentResolvers.delete(event.subagentId);
-        done();
-      } else {
-        this.deps.streamingCards.notifyThreadSettled(event.projectId, event.threadId);
-      }
+      this.deps.streamingCards.notifyThreadSettled(event.projectId, event.threadId);
     };
 
     if (event.deliveryId && this.handledMailboxDeliveryIds.has(event.deliveryId)) {
@@ -890,10 +829,6 @@ export class WorkflowTurnDispatcher {
       cancel();
     }
     this.quiescenceCancelers.clear();
-    for (const resolver of this.pendingAsyncSubagentResolvers.values()) {
-      resolver();
-    }
-    this.pendingAsyncSubagentResolvers.clear();
     this.trackedQuiescentThreads.clear();
   }
 }

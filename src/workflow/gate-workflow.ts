@@ -168,9 +168,6 @@ export class GateWorkflowEngine {
       ...(options.progressHeartbeatIntervalMs !== undefined
         ? { progressHeartbeatIntervalMs: options.progressHeartbeatIntervalMs }
         : {}),
-      ...(options.remindCooldownMs !== undefined
-        ? { remindCooldownMs: options.remindCooldownMs }
-        : {}),
       now: this.nowFn,
       logger: this.logger,
     });

@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-  assertPathWithinBoundary,
   createSpecovoPaths,
   encodeDurableSessionKey,
   type SpecovoPaths,
@@ -961,20 +960,9 @@ export class FeishuThreadRouter {
     if (!paths) {
       return undefined;
     }
-    let durableRoot: string;
-    try {
-      durableRoot = paths.durableDir(projectId);
-    } catch {
-      return undefined;
-    }
     for (const candidate of candidates) {
       try {
-        const encodedThread = encodeDurableSessionKey(candidate, "threadId");
-        const threadDir = assertPathWithinBoundary(
-          durableRoot,
-          path.join(durableRoot, encodedThread),
-        );
-        const mainJsonl = path.join(threadDir, "main.jsonl");
+        const mainJsonl = path.join(paths.threadDurableDir(projectId, candidate), "main.jsonl");
         if (fs.existsSync(mainJsonl)) {
           return candidate;
         }

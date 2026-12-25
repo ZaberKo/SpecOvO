@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import type { Models } from '@earendil-works/pi-ai';
-import type { ModelRef } from '@earendil-works/pi-durable';
 import {
   ThreadOrchestratorManager,
   buildBlockedWorkflowTurnContext,
@@ -53,16 +52,12 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
    */
   readonly lazyChangeIntake?: boolean;
   readonly models: Models;
-  /** @deprecated Unused compatibility option retained for cross-layer callers. */
-  readonly subagentModel?: ModelRef;
   readonly worktreeManager?: SingleWorktreeManager;
   readonly merger?: SingleRepoMerger;
   readonly sandbox?: BwrapSandbox;
   readonly bashExecutor?: SandboxedBashExecutor;
   readonly useHerdrSupervisor?: boolean;
   readonly herdrSessionName?: string;
-  /** @deprecated Unused compatibility option retained for cross-layer callers. */
-  readonly orchestrateLifecycleViaBot?: boolean;
   readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly auxStopHandler?: AuxStreamingStopHandler;
   readonly getMirror?: (projectId: string) => SpecCloudDocsMirror;
@@ -70,7 +65,6 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
   readonly idleHibernationMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
-  readonly remindCooldownMs?: number;
   readonly cloudDocsDomainOrigin?: string;
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly now?: () => Date;
@@ -262,7 +256,6 @@ export function createSpecovoWorkflowRuntime(
     merger,
     orchestrator,
     getClient: options.getClient,
-    models: options.models,
     ...(options.botControl ? { botControl: options.botControl } : {}),
     foldRegistry,
     ...(options.auxStopHandler ? { auxStopHandler: options.auxStopHandler } : {}),
@@ -279,9 +272,6 @@ export function createSpecovoWorkflowRuntime(
       : {}),
     ...(options.progressHeartbeatIntervalMs !== undefined
       ? { progressHeartbeatIntervalMs: options.progressHeartbeatIntervalMs }
-      : {}),
-    ...(options.remindCooldownMs !== undefined
-      ? { remindCooldownMs: options.remindCooldownMs }
       : {}),
     ...(options.cloudDocsDomainOrigin
       ? { cloudDocsDomainOrigin: options.cloudDocsDomainOrigin }
@@ -501,7 +491,6 @@ export function createSpecovoWorkflowRuntime(
       ...(task ? { task } : {}),
       ensureHerdrIfActive: true,
       includeRoleOverrides: true,
-      allowBatchQuestions: true,
     });
   };
 

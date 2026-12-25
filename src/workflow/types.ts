@@ -1,4 +1,3 @@
-import type { Models } from '@earendil-works/pi-ai';
 import type { ThreadOrchestratorManager } from '../agents/index.js';
 import type { SingleRepoMerger, SingleWorktreeManager } from '../execution/index.js';
 import type { StreamingReplyFoldRegistry } from '../feishu/cards/index.js';
@@ -92,7 +91,6 @@ export interface GateWorkflowEngineOptions {
   readonly orchestrator: ThreadOrchestratorManager;
   /** Single global Feishu Bot client (projectId accepted for call-site compatibility). */
   readonly getClient: (projectId?: string) => FeishuSdkClient;
-  readonly models?: Models;
   /** Optional `BotControlServer` so Orchestrator wake turns can call `specovo-bot`. */
   readonly botControl?: BotControlServer;
   /** Optional TextFold fold registry for streaming wake turns. */
@@ -113,7 +111,6 @@ export interface GateWorkflowEngineOptions {
   ) => void;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
-  readonly remindCooldownMs?: number;
   readonly cloudDocsDomainOrigin?: string;
   readonly now?: () => Date;
   readonly logger?: WorkflowLogger;

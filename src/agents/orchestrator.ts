@@ -179,8 +179,6 @@ export interface ThreadOrchestratorManagerOptions {
   ) => Pick<WorkflowState, 'coder' | 'reviewer'> | undefined;
   readonly globalAdmins?: readonly string[] | (() => readonly string[]);
   readonly bashExecutor: SandboxedBashExecutor;
-  /** @deprecated Transitional option kept until `src/workflow/` removes `worktreePort`. */
-  readonly worktreePort?: unknown;
   readonly onTaskDevelopmentOverride?: TaskDevelopmentOverrideRecorder;
   readonly onAsyncSubagentCompleted?: AsyncSubagentCompletionHandler;
   readonly onMailboxDelivery?: MailboxWakeHandler;
@@ -207,8 +205,6 @@ export interface HandleThreadMessageInput {
   readonly reviewerOverride?: DevelopmentRoleConfig;
   readonly herdrController?: TaskHerdrSessionController;
   readonly extraBashEnv?: Readonly<Record<string, string>>;
-  /** @deprecated Transitional option ignored under single-topic/calibrated dialogue rules. */
-  readonly allowBatchQuestions?: boolean;
   readonly onToolStep?: (stepDescription: string) => void | Promise<void>;
   readonly onTextSnapshot?: (fullTextSoFar: string) => void;
   readonly onTurnEvent?: StreamingTurnEventHandler;
@@ -459,22 +455,6 @@ export class ThreadOrchestratorManager {
       !this.hasRunningSubagents(projectId, threadId) &&
       !this.hasPendingMailboxDeliveries(projectId, threadId)
     );
-  }
-
-  /**
-   * @deprecated Transitional compatibility stub kept while `src/workflow/gate-workflow.ts`
-   * migrates away from pre-Mailbox background handle polling.
-   */
-  public getActiveBackgroundSubagent(
-    _projectId?: string,
-    _threadId?: string,
-    _subagentId?: string,
-  ): {
-    isRunning(): boolean;
-    cancel(): Promise<void>;
-    readonly result: Promise<unknown>;
-  } | undefined {
-    return undefined;
   }
 
   public async steerActiveTurn(

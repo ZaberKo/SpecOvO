@@ -396,13 +396,6 @@ export class CloseoutLifecycleManager {
       );
     }
     this.deps.progressLifecycle.stopTasksPolling(projectId, slug);
-    const activeBg = this.deps.orchestrator.getActiveBackgroundSubagent(
-      projectId,
-      task.threadId,
-    );
-    if (activeBg?.isRunning()) {
-      await activeBg.cancel();
-    }
     await this.deps.orchestrator.stopWorkflowSubagents(projectId, task.threadId);
     await this.deps.herdrLifecycle.stopTaskHerdrController(
       projectId,
@@ -558,7 +551,6 @@ export class CloseoutLifecycleManager {
       artifactsDirPath,
       ...(herdrController ? { herdrController } : {}),
       includeRoleOverrides: true,
-      allowBatchQuestions: true,
     });
   }
 
