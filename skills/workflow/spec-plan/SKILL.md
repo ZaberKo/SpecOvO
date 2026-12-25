@@ -34,7 +34,7 @@ Compile or revise settled decisions into a self-contained **Spec-as-Source** cha
 
 ### 3. Commit & Handoff
 
-1. Verify 1:1 `Affected Capabilities` <-> `specs/**` parity, stage `spec/changes/<workflow-slug>/`, and commit `plan(<workflow-slug>): draft change package` (or `revise <summary>`; when addressing Cloud Doc inline comments from `[System Revision Requested]`, reply to and resolve addressed threads via `lark-cli drive +add-reply` / `+resolve-comment --as bot`).
+1. Verify 1:1 `Affected Capabilities` <-> `specs/**` parity, stage `spec/changes/<workflow-slug>/`, and commit `plan(<workflow-slug>): draft change package` (or `revise <summary>`; when addressing Review Cloud Doc inline comments attached to the turn context, reply to and resolve addressed threads via `lark-cli drive +add-reply` / `+resolve-comment --as bot`).
 2. **Next Step by Context**:
    - **Mid-flight spec update for an active or interrupted `Subagent`**: Now that `spec/changes/<workflow-slug>/` is committed, message the `Subagent` via `send_message({ id, message })`.
    - **Fast-track (user requested skipping Plan Review, or already confirmed a small, unambiguous single-step fix in chat)**: Proceed directly to [../spec-apply/SKILL.md](../spec-apply/SKILL.md) (or [../spec-sync/SKILL.md](../spec-sync/SKILL.md) if zero-code).

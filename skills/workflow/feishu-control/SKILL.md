@@ -48,7 +48,7 @@ specovo-bot card approval --phase <plan|acceptance> --file <json-path> [--workfl
       {
         "id": "token-ttl",
         "tier": "yellow",
-        "takeaway": "L1 one-sentence decision or verified outcome (always visible; yellow renders a confirmation checkbox).",
+        "takeaway": "L1 one-sentence decision or verified outcome (always visible; yellow items render numbered 1..N on the card so users can reference item numbers in chat).",
         "key": "L2 rationale, trade-offs, or blast-radius check (expanded by default for yellow, folded for green).",
         "full": "L3 verbatim Spec clauses (plan) or executed commands + observed output (acceptance).",
         "sourcePath": "Optional repo-relative path",
@@ -60,7 +60,7 @@ specovo-bot card approval --phase <plan|acceptance> --file <json-path> [--workfl
   }
   ```
   - **Localization & Schema Notes**: Write all human-facing prose (`title`, `goal`, `outOfScope`, `removedOrBreaking`, `revisionDeltas`, `blockingFindings`, `takeaway`, `key`, `full`, `caption`) in the user's conversation language while keeping `id`, `tier`, repo-relative paths, and CLI commands in English. Omit optional fields (`outOfScope`, `removedOrBreaking`, `revisionDeltas`, `blockingFindings`, `sourcePath`, `ioSampleCode`, `screenshots`, `touchedInCurrentRound`) when unused; populate `blockingFindings` only when surfacing unresolved external/non-converging blockers that require explicit human override.
-  - Clicking `[ Approve ]` wakes you with `[System Approval Verified]`; submitting card feedback wakes you with `[System Revision Requested]` (bundling card text and unresolved Cloud Doc inline comments). Advancing stage or finishing via chat automatically locks any unclicked Approval Card.
+  - Approval Cards expose zero checkbox gates and zero inline feedback inputs: clicking `[ Approve ]` works in 1 click (or a 2-step inline `[ Override & Approve... ]` -> `[ Confirm Approve ]` button confirmation when `blockingFindings` is non-empty) and wakes you with `[System Approval Verified]`. Users request changes, confirm specific numbered `1..N` `yellow` items, or approve conversationally via normal thread messages — during `plan_review` or `outcome_review`, any unresolved inline comments in the Review Cloud Doc are automatically attached to your turn via `[System Context — Unresolved Review Cloud Doc Comments]` (reply to and resolve addressed comment threads via `lark-cli drive --as bot` `+add-reply` / `+resolve-comment`). Advancing stage or finishing via chat automatically locks any unclicked Approval Card.
 
 ## 3. Initialize a Project Group (Unbound Group + Group `Maintainer` Only)
 
