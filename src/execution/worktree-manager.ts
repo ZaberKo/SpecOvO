@@ -7,7 +7,6 @@ import {
   type SpecovoPaths,
   SpecovoStore,
 } from '../storage/index.js';
-import { resolveVerifiedGate1Approver } from './auth-guard.js';
 import {
   branchExists,
   getRefSha,
@@ -19,10 +18,7 @@ import {
 import { assertWithinBoundary, validateSafeIdentifier } from './security.js';
 import {
   type CapabilityOverlapNotice,
-  type CodeWorktreeProvisionResult,
-  type ExecutionChangeState,
   type ExecutionProjectConfig,
-  type SpecWorktreeProvisionResult,
   WorktreeError,
   type WorktreeProvisionResult,
   type WorktreeRepairResult,
@@ -783,90 +779,6 @@ export class SingleWorktreeManager {
     }
 
     return { removedWorktree, deletedBranch };
-  }
-
-  /**
-   * Compatibility alias forwarding to `teardownWorktree` for Phase-4 callers.
-   */
-  public async teardownTaskWorktrees(options: {
-    project: ExecutionProjectConfig;
-    slug: string;
-    deleteBranches?: boolean;
-    preserveCodeBranch?: boolean;
-    preserveBranch?: boolean;
-  }): Promise<void> {
-    await this.teardownWorktree({
-      project: options.project,
-      slug: options.slug,
-      deleteBranch: options.deleteBranches ?? true,
-      preserveBranch: options.preserveBranch ?? options.preserveCodeBranch ?? false,
-    });
-  }
-
-  /**
-   * @deprecated Compatibility bridge for Phase-4 callers migrating from dual worktrees.
-   */
-  public async provisionSpecWorktree(options: {
-    project: ExecutionProjectConfig;
-    slug: string;
-    baseRef?: string;
-    plannedCapabilities?: readonly string[];
-  }): Promise<SpecWorktreeProvisionResult> {
-    const provisioned = await this.provisionWorktree(options);
-    return {
-      slug: provisioned.slug,
-      branch: provisioned.branch,
-      worktreePath: provisioned.worktreePath,
-      specRepoPath: provisioned.targetRepoPath,
-      baseBranch: provisioned.targetBranch ?? provisioned.baseRef,
-      baseCommitSha: provisioned.baseCommitSha,
-      overlaps: provisioned.overlaps,
-    };
-  }
-
-  /**
-   * @deprecated Compatibility bridge for Phase-4 callers migrating from dual worktrees.
-   */
-  public async provisionCodeWorktree(options: {
-    project: ExecutionProjectConfig;
-    task: ExecutionChangeState;
-    maintainerId?: string;
-  }): Promise<CodeWorktreeProvisionResult> {
-    const approvedBy = resolveVerifiedGate1Approver(
-      options.project,
-      options.task,
-      options.maintainerId,
-    );
-    const provisioned = await this.provisionWorktree({
-      project: options.project,
-      slug: options.task.slug,
-      baseRef: options.task.codeBaseRef,
-    });
-    const targetBranch = options.task.codeTargetBranch ?? provisioned.targetBranch;
-    return {
-      slug: provisioned.slug,
-      branch: provisioned.branch,
-      worktreePath: provisioned.worktreePath,
-      targetRepoPath: provisioned.targetRepoPath,
-      baseRef: provisioned.baseRef,
-      baseCommitSha: provisioned.baseCommitSha,
-      ...(targetBranch ? { targetBranch } : {}),
-      approvedBy,
-    };
-  }
-
-  /**
-   * @deprecated Compatibility bridge forwarding to `teardownWorktree`.
-   */
-  public async rollbackCodeWorktree(options: {
-    project: ExecutionProjectConfig;
-    slug: string;
-  }): Promise<{ removedWorktree: boolean; deletedBranch: boolean }> {
-    return this.teardownWorktree({
-      project: options.project,
-      slug: options.slug,
-      deleteBranch: true,
-    });
   }
 }
 

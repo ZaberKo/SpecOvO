@@ -623,6 +623,8 @@ interface ActiveOrchestratorSession {
   readonly conversation: Conversation;
   readonly subagents: ThreadSubagentController;
   readonly activeTurnAbortControllers: Set<AbortController>;
+  readonly pendingSteeredSubmissions: Array<Awaited<ReturnType<Conversation['submit']>>>;
+  acceptingSteers: boolean;
   interruptedByStop: boolean;
   currentSystemPrompt: string;
   currentWorktreePath?: string;
@@ -685,8 +687,6 @@ export interface ThreadOrchestratorManagerOptions {
   readonly onTaskDevelopmentOverride?: TaskDevelopmentOverrideRecorder;
   readonly onAsyncSubagentCompleted?: AsyncSubagentCompletionHandler;
   readonly onMailboxDelivery?: MailboxWakeHandler;
-  readonly onSubagentProgress?: (event: ProgressHeartbeatEvent) => void | Promise<void>;
-  readonly onSubagentAskBot?: (question: PendingSubagentQuestion) => void | Promise<void>;
   /**
    * Optional explicit true-idle eviction timeout in milliseconds (`0` disables).
    * When omitted, resolves dynamically from `effectiveConfig.workflow.idleTimeoutMinutes * 60_000`.
@@ -1048,11 +1048,11 @@ export class ThreadOrchestratorManager {
   ): Promise<boolean> {
     const key = this.sessionKey(projectId, threadId);
     const session = this.activeSessions.get(key);
-    if (!session || session.activeForegroundTurns <= 0) {
+    if (!session || session.activeForegroundTurns <= 0 || !session.acceptingSteers) {
       return false;
     }
     try {
-      await session.conversation.submit(
+      const steeredSub = await session.conversation.submit(
         {
           type: 'input',
           content: text,
@@ -1071,6 +1071,7 @@ export class ThreadOrchestratorManager {
         },
         BACKGROUND_CONTEXT,
       );
+      session.pendingSteeredSubmissions.push(steeredSub);
       return true;
     } catch {
       return false;
@@ -1528,14 +1529,6 @@ export class ThreadOrchestratorManager {
       });
   }
 
-  public attachBackgroundSpecApply(
-    projectId: string,
-    threadId: string,
-    handle: BackgroundSubagentHandle,
-  ): void {
-    this.attachBackgroundSubagent(projectId, threadId, handle, { notifyOnCompletion: false });
-  }
-
   public getActiveBackgroundSubagent(
     projectId: string,
     threadId: string,
@@ -1576,95 +1569,6 @@ export class ThreadOrchestratorManager {
     threadId: string,
   ): BackgroundSubagentHandle | undefined {
     return this.getActiveBackgroundSubagent(projectId, threadId);
-  }
-
-  /**
-   * Centrally records a `report_progress` update from a background `Subagent` into
-   * `Orchestrator`'s durable `ThreadWorkflowDoc` and passive transcript (`type: "write"`)
-   * without burning an extra `Orchestrator` LLM turn.
-   */
-  public async recordSubagentProgress(
-    projectConfig: ProjectAgentConfig,
-    threadId: string,
-    event: ProgressHeartbeatEvent,
-  ): Promise<void> {
-    const { session } = await this.acquireOrWakeSession(
-      projectConfig,
-      threadId,
-      undefined,
-      event.changeSlug,
-    );
-    await session.conversation.commit(async (tx) => {
-      const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
-      doc.liveProgress = {
-        stage: event.stage,
-        action: event.action,
-        elapsedMs: event.elapsedMs,
-        reworkRound: event.reworkRound ?? 1,
-        updatedAt: event.timestamp,
-      };
-    }, BACKGROUND_CONTEXT);
-    await session.conversation.submit(
-      {
-        type: 'write',
-        entry: {
-          kind: 'specovo.subagent.progress',
-          data: {
-            changeSlug: event.changeSlug,
-            stage: event.stage,
-            action: event.action,
-            reworkRound: event.reworkRound ?? 1,
-            elapsedMs: event.elapsedMs,
-          },
-        },
-      },
-      BACKGROUND_CONTEXT,
-    );
-    this.maybeArmIdleHibernationTimer(session);
-  }
-
-  /**
-   * Centrally records a live `ask_bot` question parked by a background `Subagent` into
-   * `Orchestrator`'s durable `ThreadWorkflowDoc` and passive transcript.
-   */
-  public async recordSubagentQuestion(
-    projectConfig: ProjectAgentConfig,
-    threadId: string,
-    question: PendingSubagentQuestion,
-  ): Promise<void> {
-    const { session } = await this.acquireOrWakeSession(
-      projectConfig,
-      threadId,
-      undefined,
-      question.changeSlug,
-    );
-    await session.conversation.commit(async (tx) => {
-      const doc = await tx.doc(ThreadWorkflowDoc, session.conversation.id);
-      doc.pendingSubagentQuestion = {
-        questionId: question.questionId,
-        question: question.question,
-        ...(question.contextSummary ? { contextSummary: question.contextSummary } : {}),
-        ...(question.sessionName ? { sessionName: question.sessionName } : {}),
-        askedAt: question.askedAt,
-      };
-    }, BACKGROUND_CONTEXT);
-    await session.conversation.submit(
-      {
-        type: 'write',
-        entry: {
-          kind: 'specovo.subagent.ask_bot',
-          data: {
-            questionId: question.questionId,
-            changeSlug: question.changeSlug,
-            question: question.question,
-            ...(question.contextSummary ? { contextSummary: question.contextSummary } : {}),
-            ...(question.sessionName ? { sessionName: question.sessionName } : {}),
-          },
-        },
-      },
-      BACKGROUND_CONTEXT,
-    );
-    this.maybeArmIdleHibernationTimer(session);
   }
 
   private resolveIdleTimeoutMs(session: ActiveOrchestratorSession): number {
@@ -2094,9 +1998,13 @@ export class ThreadOrchestratorManager {
             rawResult?: string,
           ): Promise<'delivered' | 'queued'> => {
             const liveSession = manager.activeSessions.get(key);
-            if (liveSession && liveSession.activeForegroundTurns > 0) {
+            if (
+              liveSession &&
+              liveSession.activeForegroundTurns > 0 &&
+              liveSession.acceptingSteers
+            ) {
               try {
-                await liveSession.conversation.submit(
+                const steeredSub = await liveSession.conversation.submit(
                   {
                     type: 'input',
                     content: delivery.content,
@@ -2115,6 +2023,7 @@ export class ThreadOrchestratorManager {
                   },
                   BACKGROUND_CONTEXT,
                 );
+                liveSession.pendingSteeredSubmissions.push(steeredSub);
                 acknowledge();
                 return 'delivered';
               } catch {
@@ -2716,6 +2625,8 @@ export class ThreadOrchestratorManager {
         conversation,
         subagents,
         activeTurnAbortControllers: new Set<AbortController>(),
+        pendingSteeredSubmissions: [],
+        acceptingSteers: false,
         interruptedByStop: false,
         currentSystemPrompt: '',
         currentWorktreePath: liveWorktree,
@@ -2869,7 +2780,7 @@ export class ThreadOrchestratorManager {
         }
         if (pendingQ) {
           statusParts.push(
-            `[Parked ask_bot Question Awaiting reply_subagent (questionId=${pendingQ.questionId})]: "${pendingQ.question}"`,
+            `[Pending Subagent Message (id=${pendingQ.questionId})]: "${pendingQ.question}"`,
           );
         }
         activeRunStatusNote = statusParts.join('\n');
@@ -3027,6 +2938,7 @@ export class ThreadOrchestratorManager {
       const baseCtx = input.context ?? BACKGROUND_CONTEXT;
       const submitCtx = withAbortSignal(turnAbortController.signal, baseCtx);
 
+      session.acceptingSteers = true;
       const submission = await session.conversation.submit(
         {
           type: 'input',
@@ -3044,7 +2956,20 @@ export class ThreadOrchestratorManager {
         submitCtx,
       );
 
-      const settled = await submission.wait(baseCtx);
+      let settled = await submission.wait(baseCtx);
+      // If a `whenBusy: "steer"` landed during the final non-tool generation, `pi-durable`
+      // settles `submission` at the `final` boundary and immediately starts a continuation run
+      // for the steered submission. Drain all steered submissions before releasing the turn.
+      while (
+        !session.interruptedByStop &&
+        !turnAbortController.signal.aborted &&
+        !(settled.status === 'unanswered' && settled.reason === 'aborted') &&
+        session.pendingSteeredSubmissions.length > 0
+      ) {
+        const nextSteered = session.pendingSteeredSubmissions.shift()!;
+        settled = await nextSteered.wait(baseCtx);
+      }
+      session.acceptingSteers = false;
       if (
         session.interruptedByStop ||
         turnAbortController.signal.aborted ||
@@ -3139,6 +3064,8 @@ export class ThreadOrchestratorManager {
       };
     } finally {
       input.signal?.removeEventListener('abort', onExternalSignalAbort);
+      session.acceptingSteers = false;
+      session.pendingSteeredSubmissions.length = 0;
       session.activeTurnAbortControllers.delete(turnAbortController);
       session.activeForegroundTurns = Math.max(0, session.activeForegroundTurns - 1);
       session.currentOnToolStep = undefined;

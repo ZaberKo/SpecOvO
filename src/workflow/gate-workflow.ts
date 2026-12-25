@@ -7,10 +7,7 @@ import {
   TaskHerdrSessionController,
   type AsyncSubagentCompletionEvent,
   type MailboxWakeEvent,
-  type PendingSubagentQuestion,
-  type ProgressHeartbeatEvent,
   type SandboxedBashExecutor,
-  type SpecApplyExecutionHandle,
   type ThreadOrchestratorManager,
 } from '../agents/index.js';
 import {
@@ -325,7 +322,6 @@ export class GateWorkflowEngine {
   private readonly approvalPublishQueues = new Map<string, Promise<void>>();
   private readonly projectMergeMutex = new KeyedAsyncMutex();
   private readonly inflight = new Set<Promise<unknown>>();
-  private readonly executions = new Map<string, SpecApplyExecutionHandle>();
   private readonly taskHerdrControllers = new Map<string, TaskHerdrSessionController>();
   private readonly pendingAsyncSubagentResolvers = new Map<string, () => void>();
   private readonly completedAsyncSubagentIds = new Set<string>();
@@ -457,9 +453,6 @@ export class GateWorkflowEngine {
   }
 
   public isExecutionRunning(projectId: string, slug: string): boolean {
-    if (this.executions.get(this.taskKey(projectId, slug))?.isRunning()) {
-      return true;
-    }
     try {
       const task = this.store.readWorkflowState(projectId, slug);
       return (
@@ -469,18 +462,6 @@ export class GateWorkflowEngine {
     } catch {
       return false;
     }
-  }
-
-  public handleSubagentProgressReport(event: ProgressHeartbeatEvent): void {
-    this.onExecutionHeartbeat(event.projectId, event.changeSlug, event, true);
-  }
-
-  public async handleSubagentAskBot(question: PendingSubagentQuestion): Promise<void> {
-    await this.replyToThread(
-      question.projectId,
-      question.changeSlug,
-      `### Clarification Needed During Apply (\`${question.changeSlug}\`)\n${question.question}${question.contextSummary ? `\n\n${question.contextSummary}` : ''}\n\nReply directly in this thread so \`Orchestrator\` relays your answer into the live \`Subagent\` session.`,
-    );
   }
 
   /**
@@ -523,11 +504,6 @@ export class GateWorkflowEngine {
     }
     this.tasksPollTimers.clear();
     this.lastTasksChecklistSignature.clear();
-    for (const handle of this.executions.values()) {
-      if (handle.isRunning()) {
-        await handle.cancel();
-      }
-    }
     for (const resolver of this.pendingAsyncSubagentResolvers.values()) {
       resolver();
     }
@@ -2154,26 +2130,15 @@ export class GateWorkflowEngine {
   }
 
   /**
-   * @deprecated Host auto-merge after Orchestrator turns is retired; Orchestrator owns Git merging
-   * and explicitly closes approved workflows via `specovo-bot finish` (`finishWorkflow`).
-   */
-  public async tryCompletePendingMergeAfterTurn(
-    _projectId: string,
-    _slug: string,
-    _operatorId: string,
-  ): Promise<boolean> {
-    return false;
-  }
-
-  /**
-   * Explicit workflow finalizer invoked by `specovo-bot finish [--branch <target-branch>] [--commit <sha>]`
-   * after `Orchestrator` completes `spec-sync` and merges the workflow onto the target branch.
+   * Explicit decoupled workflow closeout invoked by `specovo-bot finish [--branch <target-branch>]`
+   * after `Orchestrator` completes `spec-sync` and merges/delivers the workflow onto the target branch.
    *
-   * Enforces a hard cryptographic Project Maintainer approval guard (`gate2` approved, or `gate1` approved
-   * for a zero-code workflow with no `tasks.md`), syncs the Cloud Docs `spec/` mirror, tears down the
-   * workflow worktree, detaches the thread, marks `WorkflowState` `merged`, `Unpin`s the Workflow Card,
-   * refreshes the pinned Project Board + top `chat_tab` Board Doc, and broadcasts the main-group
-   * `Merged` Delivery Card.
+   * Operates without a rigid backend `approvalState` gatekeeper (supporting both Approval Card `[ Approve ]`
+   * and conversational sign-offs / fast-track deliveries), syncs the Cloud Docs `spec/` mirror, tears down
+   * the workflow worktree (preserving `specovo/<slug>` only on detached-ref workflows without a target branch),
+   * locks any unclicked Approval Card as `Closed`, detaches the thread, marks `WorkflowState` `merged`,
+   * `Unpin`s the Workflow Card, refreshes the pinned Project Board + top `chat_tab` Board Doc, and broadcasts
+   * the main-group `Merged` Delivery Card.
    */
   public async finishWorkflow(input: {
     projectId: string;
@@ -2264,6 +2229,7 @@ export class GateWorkflowEngine {
         project,
         slug: input.slug,
         deleteBranch: true,
+        preserveBranch: !resolvedTargetBranch,
       });
 
       await this.orchestrator.detachWorkflowFromThread(project.name, task.threadId, input.slug);
@@ -2748,46 +2714,6 @@ export class GateWorkflowEngine {
     releaseTracker();
   }
 
-  private onExecutionHeartbeat(
-    projectId: string,
-    slug: string,
-    heartbeat: ProgressHeartbeatEvent,
-    persistStage: boolean,
-  ): void {
-    const cardStage: WorkflowStage | undefined =
-      heartbeat.stage === 'coding' || heartbeat.stage === 'verifying' ? heartbeat.stage : undefined;
-    if (persistStage && cardStage) {
-      try {
-        this.store.updateWorkflowState(projectId, slug, (current) =>
-          current.stage === 'coding' || current.stage === 'verifying'
-            ? {
-                ...current,
-                stage: cardStage,
-                reworkRound: heartbeat.reworkRound ?? current.reworkRound ?? 1,
-                updatedAt: this.nowFn().toISOString(),
-              }
-            : current,
-        );
-      } catch (error) {
-        this.logger.warn('Failed to persist heartbeat stage', { error: errorMessage(error) });
-      }
-    }
-    const card = this.progressCards.get(this.taskKey(projectId, slug));
-    if (!card) {
-      return;
-    }
-    const patch: Partial<ThreadProgressCardState> = {
-      currentAction: heartbeat.action,
-      reworkRound: {
-        current: heartbeat.reworkRound ?? 1,
-      },
-      ...(persistStage && cardStage ? { stage: cardStage } : {}),
-    };
-    void card.updateProgress(patch).catch((error: unknown) => {
-      this.logger.warn('Progress card heartbeat update failed', { error: errorMessage(error) });
-    });
-  }
-
   // ---------------------------------------------------------------------------
   // Lifecycle actions: abandon, retry, single-repo revert
   // ---------------------------------------------------------------------------
@@ -2984,10 +2910,6 @@ export class GateWorkflowEngine {
       );
     }
     this.stopTasksPolling(projectId, slug);
-    const running = this.executions.get(this.taskKey(projectId, slug));
-    if (running?.isRunning()) {
-      await running.cancel();
-    }
     const activeBg = this.orchestrator.getActiveBackgroundSubagent(projectId, task.threadId);
     if (activeBg?.isRunning()) {
       await activeBg.cancel();

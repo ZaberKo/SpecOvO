@@ -460,23 +460,19 @@ describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCar
     await session.handleTurnEvent({
       type: "tool_start",
       toolCallId: "tc_sub_1",
-      toolName: "spawn_subagent",
+      toolName: "subagent_status",
       arguments: {
-        label: "repo-census",
-        mode: "sync",
-        task: "Inspect /home/zaber/repos/evoclass_viewer/src structure",
+        id: "abc123",
       },
     });
     await session.handleTurnEvent({
       type: "tool_end",
       toolCallId: "tc_sub_1",
-      toolName: "spawn_subagent",
+      toolName: "subagent_status",
       arguments: {
-        label: "repo-census",
-        mode: "sync",
-        task: "Inspect /home/zaber/repos/evoclass_viewer/src structure",
+        id: "abc123",
       },
-      outputText: "Detected TypeScript + Vite stack.",
+      outputText: "ID: abc123\nStatus: idle\n<result>\nDetected TypeScript + Vite stack.\n</result>",
       isError: false,
       durationMs: 4200,
     });
@@ -565,7 +561,7 @@ describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCar
 
     expect((elSub as CardKitV2CollapsiblePanel).expanded).toBe(false);
     expect((elSub as CardKitV2CollapsiblePanel).header.title.content).toBe(
-      "✓ subagent · repo-census (sync) · 4.2s",
+      "✓ subagent_status abc123 · 4.2s",
     );
 
     expect((elErr as CardKitV2CollapsiblePanel).expanded).toBe(false);

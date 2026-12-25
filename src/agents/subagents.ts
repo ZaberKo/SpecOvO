@@ -1166,12 +1166,15 @@ export async function startGenericSubagent(
     isResume,
   });
 
+  const pendingSteeredSubmissions: Array<Awaited<ReturnType<Conversation['submit']>>> = [];
+  let acceptingSteers = false;
+
   const steer = async (content: string): Promise<boolean> => {
-    if (!running || finishing || harnessClosed) {
+    if (!running || finishing || harnessClosed || !acceptingSteers) {
       return false;
     }
     try {
-      await conversation.submit(
+      const steeredSub = await conversation.submit(
         {
           type: 'input',
           content,
@@ -1180,6 +1183,7 @@ export async function startGenericSubagent(
         },
         BACKGROUND_CONTEXT,
       );
+      pendingSteeredSubmissions.push(steeredSub);
       return true;
     } catch {
       return false;
@@ -1230,13 +1234,24 @@ export async function startGenericSubagent(
     let finalStatus: SubagentStatus = 'idle';
     let finalPreview = '';
     try {
+      acceptingSteers = true;
       const submission = await conversation.submit(
         { type: 'input', content: promptContent },
         submitCtx,
       );
       // Wait on `baseCtx` so `conversation.abort()` commits the clean aborted transcript
       // before `harness.close()` executes, allowing seamless subsequent resumption.
-      const settled = await submission.wait(baseCtx);
+      let settled = await submission.wait(baseCtx);
+      while (
+        cancelMode === undefined &&
+        !abortController.signal.aborted &&
+        !(settled.status === 'unanswered' && settled.reason === 'aborted') &&
+        pendingSteeredSubmissions.length > 0
+      ) {
+        const nextSteered = pendingSteeredSubmissions.shift()!;
+        settled = await nextSteered.wait(baseCtx);
+      }
+      acceptingSteers = false;
 
       if (
         cancelMode !== undefined ||
@@ -1293,6 +1308,8 @@ export async function startGenericSubagent(
       }
       throw err;
     } finally {
+      acceptingSteers = false;
+      pendingSteeredSubmissions.length = 0;
       finishing = true;
       running = false;
       harnessClosed = true;

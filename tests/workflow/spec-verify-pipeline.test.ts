@@ -268,6 +268,11 @@ describe('Single-Worktree Per-Project Sandbox, Surviving Proof Artifacts & Revie
       },
     });
 
+    let releaseAuditorBash!: () => void;
+    const auditorBashGate = new Promise<void>((resolve) => {
+      releaseAuditorBash = resolve;
+    });
+
     const seenMailboxWakeInputs: string[] = [];
     sb.fauxOrch.setResponses([
       fauxAssistantMessage(
@@ -287,6 +292,10 @@ describe('Single-Worktree Per-Project Sandbox, Surviving Proof Artifacts & Revie
     ]);
 
     sb.fauxAuditor.setResponses([
+      fauxAssistantMessage(
+        [fauxToolCall('bash', { command: 'echo qa-smoke-ok' })],
+        { stopReason: 'toolUse' },
+      ),
       fauxAssistantMessage('QA verdict: 0 Must Fix; all acceptance criteria verified.'),
     ]);
 
@@ -295,7 +304,10 @@ describe('Single-Worktree Per-Project Sandbox, Surviving Proof Artifacts & Revie
       getClient: () => sb.feishu.client,
       models: sb.models,
       lazyChangeIntake: true,
-      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+      bashExecutor: async () => {
+        await auditorBashGate;
+        return { exitCode: 0, stdout: 'qa-smoke-ok', stderr: '' };
+      },
     });
 
     try {
@@ -348,6 +360,7 @@ describe('Single-Worktree Per-Project Sandbox, Surviving Proof Artifacts & Revie
         rawText: 'Run verification now',
         timestamp: new Date().toISOString(),
       });
+      releaseAuditorBash();
       await runtime.gate.whenIdle();
 
       const streamingCards = sb.feishu.threadReplies

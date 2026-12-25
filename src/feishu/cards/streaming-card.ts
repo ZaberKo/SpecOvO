@@ -631,11 +631,12 @@ export function formatToolBlock(params: {
   if (toolName === "subagent_status") {
     const target =
       typeof args.id === "string" && args.id.trim()
-        ? ` ${args.id.trim()}`
+        ? args.id.trim()
         : typeof args.subagentId === "string" && args.subagentId.trim()
-          ? ` ${args.subagentId.trim()}`
+          ? args.subagentId.trim()
           : "";
-    const title = `${statusIcon} subagent_status${clipSingleLine(target, 48)}${durSuffix}`;
+    const targetSuffix = target ? ` ${clipSingleLine(target, 48)}` : "";
+    const title = `${statusIcon} subagent_status${targetSuffix}${durSuffix}`;
     const parts: string[] = [];
     if (Object.keys(args).length > 0) {
       parts.push(
@@ -648,55 +649,6 @@ export function formatToolBlock(params: {
     }
     if (status !== "running" && normalizedOutput.trim()) {
       parts.push(buildCodeFence("text", normalizedOutput.trim(), 1800));
-    }
-    return { title, detailMarkdown: parts.join("\n\n") || " " };
-  }
-
-  if (toolName === "spawn_subagent") {
-    const label =
-      typeof args.label === "string" && args.label.trim()
-        ? args.label.trim()
-        : args.readOnly
-          ? "recon"
-          : "subagent";
-    const mode = args.mode === "async" ? "async" : "sync";
-    const title = `${statusIcon} subagent · ${clipSingleLine(label, 52)} (${mode})${durSuffix}`;
-    const parts: string[] = [];
-    if (typeof args.task === "string" && args.task.trim()) {
-      const normTask = normalizeDisplayPaths(args.task.trim(), pathRoots);
-      parts.push(`**Brief**\n${buildCodeFence("text", normTask, 1800)}`);
-    }
-    if (status !== "running") {
-      const trimmedOut = normalizedOutput.trim();
-      if (trimmedOut) {
-        parts.push(`**Output**\n${buildCodeFence("text", trimmedOut, 2400)}`);
-      }
-    }
-    return { title, detailMarkdown: parts.join("\n\n") || " " };
-  }
-
-  if (toolName === "reply_subagent" || toolName === "steer_subagent") {
-    const title = `${statusIcon} ${toolName}${durSuffix}`;
-    const primaryInput =
-      toolName === "reply_subagent"
-        ? typeof args.replyText === "string"
-          ? args.replyText
-          : ""
-        : typeof args.guidance === "string"
-          ? args.guidance
-          : "";
-    const parts: string[] = [];
-    if (primaryInput.trim()) {
-      parts.push(
-        buildCodeFence(
-          "text",
-          normalizeDisplayPaths(primaryInput.trim(), pathRoots),
-          1500,
-        ),
-      );
-    }
-    if (status !== "running" && normalizedOutput.trim()) {
-      parts.push(buildCodeFence("text", normalizedOutput.trim(), 1500));
     }
     return { title, detailMarkdown: parts.join("\n\n") || " " };
   }

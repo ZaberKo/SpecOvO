@@ -238,12 +238,6 @@ export function createSpecovoWorkflowRuntime(
         // Non-fatal if workflow state is not registered yet.
       }
     },
-    onSubagentProgress: (event) => {
-      gateRef?.handleSubagentProgressReport(event);
-    },
-    onSubagentAskBot: async (question) => {
-      await gateRef?.handleSubagentAskBot(question);
-    },
     now: () => nowFn().getTime(),
   });
 

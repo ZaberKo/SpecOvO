@@ -24,12 +24,13 @@ SpecOvO stores all platform runtime state under `SPECOVO_HOME` (default `~/.spec
 │   ├── project.schema.json
 │   └── task.schema.json
 ├── skills/
-│   ├── workflow/                     # 7 workflow skills + 8 curated `lark-*` skills (Orchestrator sees all 15)
-│   ├── subagent/                     # `herdr` + `coding-harnesses` (`references/{claude,codex,agy,pi}.md`) (Subagent sees 10 tool-only skills with 8 `lark-*`)
+│   ├── workflow/                     # 7 workflow skills + 8 unmodified `lark-*` skills (Orchestrator sees all 15)
+│   ├── subagent/                     # unmodified `herdr` + single-file `coding-harnesses/SKILL.md` (Subagent sees 10 tool-only skills with 8 `lark-*`)
 │   └── development/                  # 6 self-contained Coder/Reviewer skills (`spec-apply`, `spec-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`)
 ├── run/
-│   ├── specovo.pid                   # Exclusive daemon PID lock
-│   └── daemon-status.json            # Live status snapshot read offline by `specovo status`
+│   ├── daemon.lock                   # Exclusive daemon PID lock (auto-recovers stale dead-PID locks)
+│   ├── daemon-status.json            # Live status snapshot read offline by `specovo status`
+│   └── herdr/<session>/herdr.toml    # Managed global Herdr session config
 └── projects/
     └── <project>/
         ├── project.jsonc             # repoPath, chatId, synced maintainers/members, cloudDocsRootToken, dashboard & boardDocToken/boardChatTabId
@@ -49,48 +50,51 @@ SpecOvO stores all platform runtime state under `SPECOVO_HOME` (default `~/.spec
 
 ## 2. End-to-End 5-Verb Workflow Lifecycle (`Grill -> Plan -> Apply -> Verify -> Sync`)
 
-Workflows are driven explicitly by `Orchestrator` through the flat internal `specovo-bot` CLI (`status`, `card <config|dashboard|approval>`, `init`, `start`, `stage <grill|plan|apply|verify|sync>`, `finish`) and structured system wake events—with **zero post-turn disk-sniffing** and **zero magic JSON sentinel blocks** in chat replies.
+Workflows are driven explicitly by `Orchestrator` through the flat internal `specovo-bot` CLI (`status`, `card <config|dashboard|approval>`, `init`, `start`, `stage <grill|plan|apply|verify|sync>`, `finish` / `finish --abandon`) and structured system wake events—scaling ceremony proportionally to behavioral risk, with **zero post-turn disk-sniffing** and **zero magic JSON sentinel blocks** in chat replies.
 
 ```text
   @<bot-name> in Feishu Project Group (or Group Maintainer mentioning `@<bot-name>` in an unbound group)
           │
           ▼
-   [1. Grill]              `specovo-bot start <slug> [--base <ref>]` provisions flattened
-          │                `projects/<project>/worktrees/<slug>/` on `specovo/<slug>` + sibling `artifacts/<slug>/`.
-          │                `Orchestrator` runs `specovo-bot stage grill` and aligns intent via `spec-bootstrap` / `spec-grill`.
+   [1. Grill]              Read-only Q&A, feasibility exploration, and initial diagnosis run in `<repoPath>`.
+          │                Once spec/code changes are warranted, `specovo-bot start <slug> [--base <ref>]`
+          │                provisions `projects/<project>/worktrees/<slug>/` + pinned `Grill` Workflow Card,
+          │                and `Orchestrator` aligns intent via `spec-grill` (or `spec-bootstrap`).
           ▼
    [2. Plan]               `Orchestrator` runs `specovo-bot stage plan`, drafts `<worktree>/spec/changes/<slug>/`
           │                (`proposal.md`, `specs/**`, `tasks.md`), and runs `specovo-bot card approval --phase plan --file <json>`
           │                -> single-page folded Plan Review Cloud Doc + in-thread TextFold Approval Card.
-          │                Maintainer ticks yellow items & clicks [ Approve ] -> wakes Orchestrator with
-          │                `[System Approval Verified]` (or [ Submit Changes ] / thread chat -> next round supersedes).
+          │                Any bound-group member ticks yellow items & clicks [ Approve ] (or confirms in-thread)
+          │                -> wakes Orchestrator with `[System Approval Verified]` (queued cleanly if thread is busy).
           ▼
-   [3. Apply]              `Orchestrator` runs `specovo-bot stage apply` and delegates via `subagent_spawn` (or `send_message`
-          │                for rework) to a persistent 6-char `Subagent`, returning immediately to `idle` while the open
-          │                `StreamingReplyCard` streams nested `Subagent` steps live with `[ Stop ]`.
-          │                `Subagent` drives interactive `Coder` (`claude`/`codex`/`agy`/`pi`) in workspace
-          │                `<project>/<slug>` inside global `herdr --session specovo` (`$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md`).
-          │                Out-of-Spec questions route cleanly back to `Orchestrator` via symmetric `send_message`.
+   [3. Apply]              `Orchestrator` runs `specovo-bot stage apply` (pre-provisioning `$SPECOVO_HERDR_*` handles)
+          │                and delegates via `subagent_spawn` / `send_message` to a persistent 6-char `Subagent`,
+          │                returning immediately to `idle` while `StreamingReplyCard` streams nested `Subagent` steps + `[ Stop ]`.
+          │                `Subagent` drives interactive `Coder` (`claude`/`codex`/`agy`/`pi`) strictly inside
+          │                `$SPECOVO_HERDR_WORKSPACE_ID` (`herdr --session specovo`, `$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md`).
+          │                Minor repo-consistent defaults record under `Implicit Decisions`; material forks route via `send_message`.
           ▼
-   [4. Verify]             `Orchestrator` runs `specovo-bot stage verify` and delegates via `subagent_spawn` / `send_message`.
-          │                `Subagent` opens a brand-new blank `Herdr` Tab (`reviewer-r<N>`) in `herdr --session specovo`
+   [4. Verify]             `Orchestrator` runs `specovo-bot stage verify` and messages the supervision `Subagent`.
+          │                `Subagent` opens a brand-new blank `Herdr` Tab (`reviewer-r<N>`) in `$SPECOVO_HERDR_WORKSPACE_ID`
           │                with zero continuation flags; `Reviewer` executes `$SPECOVO_SKILLS_DIR/spec-verify/SKILL.md`
-          │                (real headless browser + console checks + screenshots into `artifacts/<slug>/`), closes the tab,
-          │                and returns run-proven findings. Reworks via `stage apply` + `send_message` if `Must Fix > 0`;
-          │                otherwise `Orchestrator` dispatches `specovo-bot card approval --phase acceptance --file <json>`.
+          │                (surface-matched live execution + headless browser/screenshots on rendered Web/UI changes),
+          │                closes the tab, and returns run-proven findings. Reworks via `stage apply` + `send_message`
+          │                while valid `Must Fix` defects progress; otherwise dispatches `--phase acceptance`.
           ▼
-   [5. Sync & Finish]      On `[System Approval Verified]` (`phase: "acceptance"`), `Orchestrator` runs `specovo-bot stage sync`,
-                           merges deltas and archives via `git mv` inside `<worktree>/spec/`, merges onto target branch,
-                           and calls `specovo-bot finish [--branch <target>] [--commit <sha>]` to refresh Cloud Docs +
-                           `chat_tab` Board Doc, tear down `worktrees/<slug>/`, and broadcast Merged delivery.
+   [5. Sync & Finish]      On `[System Approval Verified]` (`phase: "acceptance"`) or conversational sign-off,
+                           `Orchestrator` runs `specovo-bot stage sync`, merges deltas and archives via `git mv`
+                           inside `<worktree>/spec/`, merges/delivers onto target branch, and calls
+                           `specovo-bot finish [--branch <target>]` (or `finish --abandon [<slug>]` to discard)
+                           to refresh Cloud Docs + `chat_tab` Board Doc, tear down `worktrees/<slug>/`,
+                           Unpin the Merged Workflow Card, detach the thread, and broadcast Merged delivery.
 ```
 
 - **Live host monitoring via `herdr --session specovo`**: All projects and active workflows share one named host `Herdr` session (`specovo`), organized by `<project>/<workflow-slug>` workspaces and per-role tabs (`coder`, `reviewer-r<N>`). Operators can inspect or watch live coding/review panes anytime from the Linux host by running:
   ```bash
   herdr session attach specovo
   ```
-- **Mid-run preservation & non-destructive `[ Stop ]`**: Clicking `[ Stop ]` on a streaming card cleanly interrupts active `Orchestrator` / `Subagent` turns into `interrupted` state without disposing `Herdr` workspaces or `worktrees/<slug>/`, so follow-up messages resume in place via `send_message`. Only `[ Abandon & Close ]` or `specovo-bot finish` removes the worktree.
-- **Single-repo atomic `git revert`**: `Maintainer`-only 2-step `[ Revert ]` on the Dashboard Card runs `git revert -m 1 <codeCommitSha>` on `codeTargetBranch`, reverting both code and `<repo>/spec/` in one commit (aborting cleanly on conflict).
+- **Mid-run preservation & non-destructive `[ Stop ]`**: Clicking `[ Stop ]` on a streaming card cleanly interrupts active `Orchestrator` / `Subagent` turns into `interrupted` state without disposing `Herdr` workspaces or `worktrees/<slug>/`, so follow-up messages resume in place via `send_message`. Only `[ Abandon ]` (`specovo-bot finish --abandon`) or `specovo-bot finish` removes the worktree.
+- **Single-repo atomic `git revert`**: Bound-group member 2-step `[ Revert ]` on the Dashboard Card runs `git revert -m 1 <codeCommitSha>` on `codeTargetBranch`, reverting both code and `<repo>/spec/` in one commit (aborting cleanly on conflict).
 
 ---
 
@@ -101,9 +105,9 @@ SpecOvO retires the old 4-stage write ceilings (`read_only` / `pre_gate_1` / `po
 | Resource | Project `bwrap` Mount | Purpose |
 | --- | --- | --- |
 | `project.repoPath` | Read-write (`--bind`) | Target repo source code and `<repo>/spec/` |
-| `projects/<project>/` | Read-write (`--bind`) | Free reads/writes to `MEMORY.md`, `worktrees/<slug>/`, and `artifacts/<slug>/` |
-| `projects/<project>/{project.jsonc, config.jsonc, state/, durable/}` | **Read-only (`--ro-bind`)** | Agents inspect history, config, and workflow state without tampering with RBAC, overrides, or JSONL ledgers |
-| Global `.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `~/.specovo/durable/`, sibling projects | Masked (`--tmpfs`) | Strictly isolated across projects and hidden from agents |
+| `projects/<project>/` (base) | **Read-only (`--ro-bind`)** | Exposes `project.jsonc`, `config.jsonc`, `state/`, and `durable/` read-only while blocking creation of absent `config.jsonc` |
+| `projects/<project>/{MEMORY.md, worktrees/, artifacts/}` | Read-write (`--bind` overlays) | Free reads/writes to shared `MEMORY.md`, `worktrees/<slug>/`, and `artifacts/<slug>/` |
+| Global `.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `~/.specovo/{durable,run}/`, sibling projects | Masked (`--tmpfs`) | Strictly isolated across projects and hidden from agents (secret & ambient `HERDR_*` env vars stripped) |
 
 Non-project turns (`Global Admin` DM or pre-init unbound groups) mount **no** project directories.
 
@@ -114,25 +118,25 @@ Non-project turns (`Global Admin` DM or pre-init unbound groups) mount **no** pr
 
 **True-idle reclamation:**
 - `workflow.idleTimeoutMinutes` (default `30`, `0` disables): Evicts idle `pi-durable` sessions from RAM only when zero foreground turns and zero active `Subagent` runs are in flight; reloads seamlessly from `durable/` on the next reply.
-- `development.herdrIdleTimeoutMinutes` (default `15`, `0` disables): Reclaims idle workspaces inside `herdr --session specovo` to free host memory; transparently recreated if later rework requires them.
+- `development.herdrIdleTimeoutMinutes` (default `15`, `0` disables): Stops the idle `herdr --session specovo` server once all panes across all open workspaces remain idle/done to free host memory; transparently restarted and re-provisioned when a workflow enters or resumes `Apply` / `Verify`.
 
 ---
 
-## 4. 3-Role Governance, Linear-Grade 5 Cards & Authentic TextFold UX
+## 4. 3-Role Governance, Headerless Linear-Grade 5 Cards & TextFold UX
 
 All permission gates run as deterministic backend TypeScript `operator.open_id` checks (zero prompt-injected RBAC):
 
-- **`Global Admin`** (`feishu.jsonc` `globalAdmins`): Bot DM (`/claim <token>`, `Global Config Card`, global status).
-- **Group `Maintainer`** (Feishu Group Owner + Group Admins, queried live even in unbound groups): Unbound-group `init`, `Project Config Card` edits, Approval Card `[ Approve ]`, and Dashboard `[ Revert ]`.
-- **Group `Member`**: Equal trusted developer in bound-group sub-threads.
+- **`Global Admin`** (`feishu.jsonc` `globalAdmins`): Bot DM (`/claim <token>`, `Global Config Card`, DM `Project Config Card`, global status, DM `finish --abandon`).
+- **Group `Maintainer`** (Feishu Group Owner + Group Admins, queried live even in unbound groups): Unbound-group `init` and `Project Config Card` save/reset (plus equal bound-group developer authority).
+- **Group `Member`**: Equal trusted developer alongside `Maintainer`s across all bound-group sub-threads, Approval Card `[ Approve ]` / `[ Submit Changes ]`, `specovo-bot` workflow commands, `[ Abandon ]`, `[ Retry ]`, and 2-step `[ Revert ]`.
 
-**Five Linear-grade CardKit 2.0 cards (`"schema": "2.0"`, rounded bordered `interactive_container`, low-saturation `text_tag` pills, `ud_icon` icons, `column_set` alignment, `notation` metadata):**
+**Five headerless pure-white Linear-grade CardKit 2.0 cards (`"schema": "2.0"`, rounded bordered `interactive_container`, inline Markdown `<text_tag>` pills, `ud_icon` icons, `column_set` alignment, `notation` metadata):**
 
-1. **`StreamingReplyCard`**: Hierarchical live progress card with collapsible `Orchestrator` thinking/tool steps, nested `Subagent` panels (`thinking` + `tool` children streamed live until quiescence), a non-destructive **`[ Stop ]`** action button (interrupts active runs without closing `Herdr` workspaces), and authentic `fold.ts` Markdown AST folding. Replies with `>= 80` weighted reading words and `>= 25%` hidden expose `[ Gist | Points | Brief | Full ]` zoom callbacks in-place; short replies stay unadorned `Full`.
-2. **`ConfigCard` (`Global` & `Project`)**: Unified 4-role single form (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) with `auth.json`-filtered `provider/model` dropdowns and expandable Advanced `idleTimeoutMinutes` / `herdrIdleTimeoutMinutes` inputs. `Global Config Card` runs in Bot DM (`Global Admin`-only -> `~/.specovo/config.jsonc`); `Project Config Card` replies in bound-group sub-threads (`reply_in_thread: true`, `Maintainer`-only -> `projects/<project>/config.jsonc`).
-3. **`ProjectDashboardCard`**: Pinned per bound group + on-demand; rounded bordered workflow rows with `Active` / `Awaiting Approval` / `History` pills, `[ Full Screen ↗ ]` linking the auto-synced **Project Board Cloud Doc** mounted on the group's top **`chat_tab`** (`boardDocToken` / `boardChatTabId`), `[ Abandon ]`, and `Maintainer`-only 2-step single-repo `[ Revert ]`.
-4. **`ThreadProgressCard`**: Single in-place status container with ~30s elapsed heartbeat, collapsible `tasks.md` checklist from `worktrees/<slug>/spec/changes/<slug>/tasks.md`, `[ Abandon & Close ]`, and `[ Retry ]`.
-5. **`ApprovalCard` (in-thread)**: Separate in-thread timeline instances for `plan` and `acceptance`, driven alongside the single-page folded Review Cloud Doc from one `--file <json>` `ReviewSubmissionSchema` payload; built-in TextFold zoom (`[ Points | Brief | Full ]`, defaulting to risk-asymmetric `Brief` while preserving ticked `🟡` `checker` state), `Maintainer`-only `[ Approve ]` waking `Orchestrator` (`[System Approval Verified]`), inline feedback `input` + `[ Submit Changes ]` bundling Cloud Doc selection comments (`[System Revision Requested]`), and automatic in-place `Superseded by Round <N>` locking when a new round replaces an unapproved card.
+1. **`StreamingReplyCard`**: Hierarchical live progress card remaining open across `Orchestrator ⇄ Subagent` Mailbox turns until quiescence, rendering collapsible `Orchestrator` thinking/tool steps (all completed tool panels — both succeeded and failed — auto-collapsed, with failed panels retaining a red border and `✗` prefix), 1-level nested `Subagent` panels (`thinking` + `tool` children streamed live, with 5-stage `<= 200`-tag coalescing), a non-destructive **`[ Stop ]`** action button (interrupts active runs without closing `Herdr` workspaces), and natural unadorned conversational `Answer` prose (zero chat zoom bar).
+2. **`ConfigCard` (`Global` & `Project`)**: Unified 4-role single form (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) with `auth.json`-filtered `provider/model` dropdowns and expandable Advanced `idleTimeoutMinutes` / `herdrIdleTimeoutMinutes` inputs. `Global Config Card` runs in Bot DM (`Global Admin`-only -> `~/.specovo/config.jsonc`); clicking `[ Config ]` on the pinned `Project Board` posts a dismissible (`[ Close ]`) `Project Config Card` directly in main group chat, while `specovo-bot card config` inside a thread replies in-thread (`Maintainer`-only save/reset -> `projects/<project>/config.jsonc`).
+3. **`ProjectDashboardCard`**: Single canonical pinned board in main group chat per bound group (with `im.v1.pins` deduplication and persisted `dashboardTopNoticeMessageId` preventing repeat `"clipped content to top."` notices) + DM preview; rounded bordered workflow rows with `Active · N` / `Review · N` / `History · N` tabs, `[ Board ↗ ]` linking the auto-synced **Project Board Cloud Doc** mounted on the group's top **`chat_tab`** (`boardDocToken` / `boardChatTabId`), `[ Config ]`, `[ Refresh ]`, and bound-group member 2-step `[ Abandon ]` / 2-step single-repo `[ Revert ]`.
+4. **`ThreadProgressCard` (Workflow Card)**: Single in-place vertical 5-verb stepper (`Grill`, `Plan`, `Apply`, `Verify`, `Sync`) auto-`Pin`ned on `Grill` and `Unpin`ned on `Merged` / `Abandoned`, with ~30s elapsed heartbeat, collapsible `tasks.md` checklist (snapshotted before teardown onto the green-bordered `Merged` card), `[ Review Doc ↗ ]`, `[ Retry ]`, and single-row 2-step `[ Abandon ]` -> `[ Confirm ]` / `[ Cancel ]` (paired with a main-chat **Merged Delivery broadcast card** on `specovo-bot finish`).
+5. **`ApprovalCard` (in-thread)**: Separate in-thread timeline instances for `plan` and `acceptance`, driven alongside the single-page folded Review Cloud Doc from one `--file <json>` `ReviewSubmissionSchema` payload; built-in TextFold zoom (`[ Points | Brief | Full ]`, defaulting to risk-asymmetric `Brief` while preserving ticked `🟡` `checker` state), bound-group member `[ Approve ]` waking `Orchestrator` (`[System Approval Verified]`, queued cleanly behind any busy run until quiescence), inline feedback `input` + `[ Submit Changes ]` bundling Cloud Doc selection comments (`[System Revision Requested]`), and automatic in-place `Superseded by Round <N>` / `Closed` locking.
 
 ---
 

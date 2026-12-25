@@ -29,7 +29,7 @@
 
   <rect class="card" x="636" y="53" width="268" height="52" rx="8" stroke="#93C5FD" />
   <text class="card-title" x="770" y="74" text-anchor="middle">Linear CardKit 2.0 (5 Cards)</text>
-  <text class="card-sub" x="770" y="93" text-anchor="middle">TextFold Zoom · In-Thread Config/Dash</text>
+  <text class="card-sub" x="770" y="93" text-anchor="middle">Pinned Board · Nested Stream + [Stop]</text>
 
   <!-- Connector 1 <-> 2 -->
   <line x1="480" y1="122" x2="480" y2="150" stroke="#64748B" stroke-width="1.75" marker-start="url(#arrow)" marker-end="url(#arrow)" />
@@ -47,8 +47,8 @@
   <line x1="326" y1="215" x2="344" y2="215" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrow)" />
 
   <rect class="card" x="346" y="186" width="268" height="58" rx="8" stroke="#C4B5FD" />
-  <text class="card-title" x="480" y="209" text-anchor="middle">Generic Subagent (12 Skills)</text>
-  <text class="card-sub" x="480" y="228" text-anchor="middle">spec-apply/verify · coding-harnesses</text>
+  <text class="card-title" x="480" y="209" text-anchor="middle">Persistent Subagent (10 Skills)</text>
+  <text class="card-sub" x="480" y="228" text-anchor="middle">herdr · coding-harnesses · 8 lark-*</text>
 
   <rect class="card" x="636" y="186" width="268" height="58" rx="8" stroke="#C4B5FD" />
   <text class="card-title" x="770" y="209" text-anchor="middle">~/.specovo (Local Truth)</text>
@@ -64,8 +64,8 @@
   <text class="band-title" x="56" y="315" fill="#047857">3 · LIGHTWEIGHT PER-PROJECT BWRAP SANDBOX + HERDR PANES</text>
 
   <rect class="card" x="56" y="328" width="268" height="62" rx="8" stroke="#6EE7B7" />
-  <text class="card-title" x="190" y="352" text-anchor="middle">Coder Pane (Interactive)</text>
-  <text class="card-sub" x="190" y="372" text-anchor="middle">claude / codex / agy / pi · 5 Dev Skills</text>
+  <text class="card-title" x="190" y="352" text-anchor="middle">Coder Pane (herdr --session specovo)</text>
+  <text class="card-sub" x="190" y="372" text-anchor="middle">claude / codex / agy / pi · 6 Dev Skills</text>
 
   <rect class="card" x="346" y="328" width="268" height="62" rx="8" stroke="#6EE7B7" />
   <text class="card-title" x="480" y="352" text-anchor="middle">Reviewer Pane (Fresh Blank)</text>

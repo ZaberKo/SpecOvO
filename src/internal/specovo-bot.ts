@@ -20,7 +20,7 @@ const SPECOVO_BOT_USAGE = [
   '      Send Global Config Card (Global Admin DM without --project) or Project Config Card (in-thread in bound groups).',
   '  card dashboard [--project <project>]',
   '      Ensure and refresh the single pinned Project Board in main chat + chat_tab Board Doc (or send Project Dashboard Card in Global Admin DM).',
-  '  card approval --phase <plan|acceptance> --file <json-path>',
+  '  card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]',
   '      Validate ReviewSubmission JSON, publish the single-page folded Review Cloud Doc, supersede any prior pending card, and post a new in-thread Approval Card.',
   '  init <project> [--repo <git-url>]',
   '      Initialize/connect a project repository for this unbound group (Group Owner / Group Admin only).',

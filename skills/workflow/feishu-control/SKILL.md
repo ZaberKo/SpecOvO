@@ -23,11 +23,11 @@ specovo-bot status [--project <project>] [--workflow <slug>]
 ```bash
 specovo-bot card config [--project <project>]
 specovo-bot card dashboard [--project <project>]
-specovo-bot card approval --phase <plan|acceptance> --file <json-path>
+specovo-bot card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]
 ```
 - **`card config`**: in `Global Admin` DM, sends the **Global Config Card** (or a project's **Project Config Card** when `--project <project>` is passed); in a bound group thread, posts the **Project Config Card** in-thread (`Maintainer`s save/reset).
 - **`card dashboard`**: refreshes (or re-creates and pins in main chat if missing) the single pinned **Project Workflows Dashboard Card** and syncs the group's top `chat_tab` **Project Board Cloud Doc** (in `Global Admin` DM, `--project <project>` sends a DM preview).
-- **`card approval --phase <plan|acceptance> --file <json-path>`** (bound-group workflow thread): write a validated TextFold JSON file (strict `additionalProperties: false` — do not invent extra keys) to `/tmp/review-<slug>.json`, then run this command to publish the folded **Review Cloud Doc** (auto-uploading `screenshots` from `$SPECOVO_PROOF_ARTIFACTS_DIR` or `/tmp`) and post the **In-Thread Approval Card** (auto-superseding any earlier pending card in this thread):
+- **`card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]`** (bound-group workflow thread): write a validated TextFold JSON file (strict `additionalProperties: false` — do not invent extra keys) to `/tmp/review-<slug>.json`, then run this command to publish the folded **Review Cloud Doc** (auto-uploading `screenshots` from `$SPECOVO_PROOF_ARTIFACTS_DIR` or `/tmp`) and post the **In-Thread Approval Card** (auto-superseding any earlier pending card in this thread):
   ```json
   {
     "title": "Add OAuth2 PKCE Login",
