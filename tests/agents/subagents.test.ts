@@ -21,6 +21,7 @@ import {
   buildOrchestratorSystemPrompt,
   buildProjectSandboxRoots,
   buildRecoveryWakePrompt,
+  createUnifiedBwrapBashTool,
   extractLastJsonFence,
   formatSubagentTaskPrompt,
   runGenericSubagent,
@@ -714,12 +715,48 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       artifactsDirPath: artifactsDir,
       skillsDirPath: devSkillsDir,
     });
+    const expectedScratchDir = path.join(specovoHome, 'projects', 'proj-alpha', 'artifacts', 'tmp');
     expect(herdrCtrl.getClientEnv()).toMatchObject({
       SPECOVO_HERDR_WORKSPACE_LABEL: 'proj-alpha/feat-csv',
       SPECOVO_ACTIVE_SPEC_ROOT: path.join(worktreeDir, 'spec'),
       SPECOVO_PROOF_ARTIFACTS_DIR: artifactsDir,
+      SPECOVO_SCRATCH_DIR: expectedScratchDir,
       SPECOVO_SKILLS_DIR: devSkillsDir,
     });
+
+    const unifiedBash = createUnifiedBwrapBashTool({
+      bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      getExecutionTarget: () => ({
+        projectId: 'proj-alpha',
+        callerRole: 'orchestrator',
+        cwd: worktreeDir,
+      }),
+    });
+    expect(unifiedBash.description).toContain('ephemeral per-command `tmpfs`');
+    expect(unifiedBash.description).toContain('$SPECOVO_SCRATCH_DIR');
+
+    const orchPromptScratch = buildOrchestratorSystemPrompt({
+      projectId: 'proj-alpha',
+      threadId: 'omt_1',
+      repoPath: repoDir,
+      projectMemoryPath: path.join(specovoHome, 'projects', 'proj-alpha', 'MEMORY.md'),
+      activeChangeSlug: 'feat-csv',
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
+    });
+    expect(orchPromptScratch).toContain(expectedScratchDir);
+    expect(orchPromptScratch).toContain('$SPECOVO_SCRATCH_DIR');
+    expect(orchPromptScratch).toContain('Ephemeral `bwrap` `/tmp` rule');
+
+    const subPromptScratch = buildGenericSubagentSystemPrompt({
+      projectId: 'proj-alpha',
+      changeSlug: 'feat-csv',
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
+    });
+    expect(subPromptScratch).toContain(expectedScratchDir);
+    expect(subPromptScratch).toContain('$SPECOVO_SCRATCH_DIR');
+    expect(subPromptScratch).toContain('never use a `Herdr` pane as a general host shell');
   });
 
   it('injects live herdrBinding workspace/tab/pane/agent handles into Subagent system prompt and bash env', async () => {

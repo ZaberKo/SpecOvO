@@ -915,4 +915,43 @@ describe('SpecovoDaemon', () => {
 
     await daemon.stop();
   });
+
+  it('prunes > 24h stale scratch files under projects/<project>/artifacts/tmp/ on daemon startup while preserving fresh scratch files and workflow proof directories', async () => {
+    const seeded = seedHealthyHome('daemon-scratch-prune-');
+    const harness = createHarness(seeded);
+    const bootNow = new Date('2026-12-26T10:00:00.000Z');
+    const staleEpochSec = (bootNow.getTime() - 25 * 60 * 60 * 1000) / 1000;
+    const recentEpochSec = (bootNow.getTime() - 60 * 60 * 1000) / 1000;
+    const oldProofEpochSec = (bootNow.getTime() - 72 * 60 * 60 * 1000) / 1000;
+
+    const scratchDir = seeded.store.ensureProjectScratchTmpDir(PROJECT_ID);
+    const staleScratchFile = path.join(scratchDir, 'stale-merge-note.txt');
+    const recentScratchFile = path.join(scratchDir, 'recent-grill.md');
+    fs.writeFileSync(staleScratchFile, 'expired\n', 'utf8');
+    fs.writeFileSync(recentScratchFile, 'keep\n', 'utf8');
+    fs.utimesSync(staleScratchFile, staleEpochSec, staleEpochSec);
+    fs.utimesSync(recentScratchFile, recentEpochSec, recentEpochSec);
+
+    const wfArtifactsDir = seeded.store.paths.workflowArtifactsDir(PROJECT_ID, 'feat-alpha');
+    const wfProofFile = path.join(wfArtifactsDir, 'review-plan-r1.json');
+    fs.mkdirSync(wfArtifactsDir, { recursive: true });
+    fs.writeFileSync(wfProofFile, '{"ok":true}\n', 'utf8');
+    fs.utimesSync(wfProofFile, oldProofEpochSec, oldProofEpochSec);
+
+    const daemon = new SpecovoDaemon(
+      harness.options({
+        now: () => bootNow,
+      }),
+    );
+    await daemon.start();
+
+    expect(fs.existsSync(staleScratchFile)).toBe(false);
+    expect(fs.existsSync(recentScratchFile)).toBe(true);
+    expect(fs.existsSync(wfProofFile)).toBe(true);
+    expect(
+      harness.logger.lines.some((line) => line.includes('Pruned 1 stale scratch file(s)')),
+    ).toBe(true);
+
+    await daemon.stop();
+  });
 });

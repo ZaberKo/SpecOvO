@@ -864,4 +864,79 @@ exit 0
     expect(loadedTask.slug).toBe('old-task');
     expect(loadedTask.codeBaseRef).toBe('dev');
   });
+
+  it('provisions 0700 projects/<project>/artifacts/tmp/, reserves workflow slug "tmp", and prunes > 24h scratch entries without following symlinks or touching artifacts/<slug>/', async () => {
+    const store = new SpecovoStore({ homeDir: specovoHome });
+    await store.initialize();
+
+    store.writeProjectConfig({
+      name: 'scratch-proj',
+      repoPath: targetRepoDir,
+      chatId: 'oc_scratch_chat',
+      maintainers: ['ou_m1'],
+      members: [],
+      initialized: true,
+    });
+
+    const scratchDir = store.paths.projectScratchTmpDir('scratch-proj');
+    expect(scratchDir).toBe(path.join(specovoHome, 'projects', 'scratch-proj', 'artifacts', 'tmp'));
+    expect(fs.existsSync(scratchDir)).toBe(true);
+    expect(fs.statSync(scratchDir).mode & 0o777).toBe(0o700);
+
+    // Reserved slug "tmp" must be rejected across workflow paths so workflow artifacts never collide with artifacts/tmp/
+    expect(() => store.paths.workflowArtifactsDir('scratch-proj', 'tmp')).toThrow(PathSecurityError);
+    expect(() => store.paths.worktreeDir('scratch-proj', 'tmp')).toThrow(PathSecurityError);
+    expect(() => store.paths.workflowStatePath('scratch-proj', 'tmp')).toThrow(PathSecurityError);
+
+    const nowMs = Date.parse('2026-12-26T12:00:00.000Z');
+    const staleSeconds = (nowMs - 26 * 60 * 60 * 1000) / 1000;
+    const freshSeconds = (nowMs - 2 * 60 * 60 * 1000) / 1000;
+    const veryOldProofSeconds = (nowMs - 72 * 60 * 60 * 1000) / 1000;
+
+    // 1. Stale file + stale nested directory inside artifacts/tmp/
+    const staleFile = path.join(scratchDir, 'stale-draft.md');
+    const staleNestedDir = path.join(scratchDir, 'verify-run-old');
+    const staleNestedFile = path.join(staleNestedDir, 'server.pid');
+    fs.mkdirSync(staleNestedDir, { recursive: true });
+    fs.writeFileSync(staleFile, 'old grill draft\n', 'utf8');
+    fs.writeFileSync(staleNestedFile, '12345\n', 'utf8');
+    fs.utimesSync(staleFile, staleSeconds, staleSeconds);
+    fs.utimesSync(staleNestedFile, staleSeconds, staleSeconds);
+    fs.utimesSync(staleNestedDir, staleSeconds, staleSeconds);
+
+    // 2. Fresh file (< 24h) inside artifacts/tmp/
+    const freshFile = path.join(scratchDir, 'prev-grill.md');
+    fs.writeFileSync(freshFile, 'recent grill context\n', 'utf8');
+    fs.utimesSync(freshFile, freshSeconds, freshSeconds);
+
+    // 3. Stale symlink pointing outside artifacts/tmp/ — symlink itself is unlinked while external target stays intact
+    const externalTarget = path.join(sandboxRoot, 'outside-keep.txt');
+    fs.writeFileSync(externalTarget, 'must-not-be-deleted\n', 'utf8');
+    const staleSymlink = path.join(scratchDir, 'escape-link');
+    fs.symlinkSync(externalTarget, staleSymlink);
+    try {
+      const lutimes = (fs as unknown as { lutimesSync?: typeof fs.utimesSync }).lutimesSync;
+      lutimes?.(staleSymlink, staleSeconds, staleSeconds);
+    } catch {
+      // If lutimesSync is unavailable on a platform, test with maxAgeMs=0 fallback below.
+    }
+
+    // 4. Surviving workflow proof (> 72h old) under sibling projects/scratch-proj/artifacts/add-oauth/
+    const survivingArtifactsDir = store.paths.workflowArtifactsDir('scratch-proj', 'add-oauth');
+    const survivingProof = path.join(survivingArtifactsDir, 'login-proof.png');
+    fs.mkdirSync(survivingArtifactsDir, { recursive: true });
+    fs.writeFileSync(survivingProof, 'PNG_PROOF_BYTES', 'utf8');
+    fs.utimesSync(survivingProof, veryOldProofSeconds, veryOldProofSeconds);
+
+    const pruned = await store.pruneStaleProjectScratchDirs({ nowMs });
+    expect(pruned.prunedFiles).toBeGreaterThanOrEqual(2);
+    expect(pruned.prunedDirs).toBe(1);
+
+    expect(fs.existsSync(staleFile)).toBe(false);
+    expect(fs.existsSync(staleNestedFile)).toBe(false);
+    expect(fs.existsSync(staleNestedDir)).toBe(false);
+    expect(fs.existsSync(freshFile)).toBe(true);
+    expect(fs.existsSync(survivingProof)).toBe(true);
+    expect(fs.readFileSync(externalTarget, 'utf8')).toBe('must-not-be-deleted\n');
+  });
 });

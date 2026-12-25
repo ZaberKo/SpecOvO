@@ -1,7 +1,13 @@
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  SandboxedDurableExecutionEnv,
+  buildProjectSandboxRoots,
+} from '../../src/agents/index.js';
 import {
   BwrapSandbox,
   DEFAULT_SPECOVO_HERDR_SESSION,
@@ -724,5 +730,219 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
         }
       }
     }
+  });
+
+  it('single-file binds SPECOVO_HOME/run/bot-*.sock strictly for orchestrator (after tmpfs and before remount-ro) while keeping sibling run/ files masked and hiding the socket from subagents', async () => {
+    const wt = await manager.provisionWorktree({ project: projectA, slug: 'run-sock-check' });
+    const task: ExecutionChangeState = {
+      slug: 'run-sock-check',
+      project: 'project-a',
+      stage: 'coding',
+    };
+
+    await fs.mkdir(store.paths.runDir, { recursive: true, mode: 0o700 });
+    const runSockPath = path.join(store.paths.runDir, `bot-${process.pid}-test.sock`);
+    const activeStreamsSibling = store.paths.activeStreamsPath;
+    await fs.writeFile(activeStreamsSibling, '{"streams":[{"cardId":"c1"}]}\n', { mode: 0o600 });
+
+    // Also verify a sneaky `.sock` inside SPECOVO_HOME outside `run/` is NEVER bound even when SPECOVO_HOME is under /tmp!
+    const sneakyDurableSock = path.join(store.paths.globalDurableDir, 'sneaky.sock');
+    await fs.mkdir(path.dirname(sneakyDurableSock), { recursive: true });
+    await fs.writeFile(sneakyDurableSock, '', 'utf8');
+
+    const sockServer = net.createServer((conn) => {
+      conn.on('data', () => {
+        conn.end('pong-from-run-sock\n');
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      sockServer.once('error', reject);
+      sockServer.listen(runSockPath, () => {
+        sockServer.off('error', reject);
+        resolve();
+      });
+    });
+    await fs.chmod(runSockPath, 0o600);
+
+    try {
+      const sneakySpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        callerRole: 'orchestrator',
+        command: 'true',
+        extraEnv: { SPECOVO_BOT_SOCK: sneakyDurableSock },
+      });
+      expect(evaluateMountTableAccess(sneakySpec, sneakyDurableSock)).toMatchObject({
+        visible: false,
+      });
+
+      const orchSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        callerRole: 'orchestrator',
+        command: 'true',
+        extraEnv: {
+          SPECOVO_BOT_SOCK: runSockPath,
+          SPECOVO_BOT_TOKEN: 'tok-run',
+        },
+      });
+      expect(evaluateMountTableAccess(orchSpec, runSockPath)).toMatchObject({
+        visible: true,
+        writable: true,
+      });
+      expect(evaluateMountTableAccess(orchSpec, activeStreamsSibling)).toMatchObject({
+        visible: false,
+        writable: false,
+      });
+      expect(orchSpec.env.SPECOVO_SCRATCH_DIR).toBe(store.paths.projectScratchTmpDir('project-a'));
+
+      const subSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        callerRole: 'subagent_internal',
+        command: 'true',
+        extraEnv: {
+          SPECOVO_BOT_SOCK: runSockPath,
+          SPECOVO_BOT_TOKEN: 'tok-run',
+        },
+      });
+      expect(evaluateMountTableAccess(subSpec, runSockPath)).toMatchObject({
+        visible: false,
+      });
+      expect(subSpec.env.SPECOVO_BOT_SOCK).toBeUndefined();
+      expect(subSpec.env.SPECOVO_SCRATCH_DIR).toBe(store.paths.projectScratchTmpDir('project-a'));
+
+      // Live `/usr/bin/bwrap` IPC verification against `SPECOVO_HOME/run/bot-*.sock`
+      const probeNodeIpc = `${JSON.stringify(process.execPath)} -e 'const net=require("node:net");const c=net.createConnection(process.env.SPECOVO_BOT_SOCK,()=>{c.write("ping\\n")});let d="";c.on("data",(b)=>d+=b);c.on("end",()=>{process.stdout.write(d);process.exit(0)});c.on("error",(e)=>{console.error(e.code||e.message);process.exit(2)})'`;
+      const orchLive = await sandbox.executeBash({
+        specovoHome,
+        project: projectA,
+        task,
+        callerRole: 'orchestrator',
+        cwd: wt.worktreePath,
+        command: probeNodeIpc,
+        extraEnv: {
+          SPECOVO_BOT_SOCK: runSockPath,
+          SPECOVO_BOT_TOKEN: 'tok-run',
+        },
+      });
+      if (!isHostNamespaceSeccompBlocked(orchLive.stderr, orchLive.exitCode)) {
+        expect(orchLive.exitCode).toBe(0);
+        expect(orchLive.stdout.trim()).toBe('pong-from-run-sock');
+
+        // Sibling `run/active-streams.json` and creating new files in `run/` fail inside bwrap!
+        const siblingCheck = await sandbox.executeBash({
+          specovoHome,
+          project: projectA,
+          task,
+          callerRole: 'orchestrator',
+          cwd: wt.worktreePath,
+          command: `cat ${JSON.stringify(activeStreamsSibling)} || touch ${JSON.stringify(path.join(store.paths.runDir, 'forged.sock'))}`,
+          extraEnv: {
+            SPECOVO_BOT_SOCK: runSockPath,
+            SPECOVO_BOT_TOKEN: 'tok-run',
+          },
+        });
+        expect(siblingCheck.exitCode).not.toBe(0);
+
+        // `subagent_internal` cannot access `runSockPath` even by literal path!
+        const subCheck = await sandbox.executeBash({
+          specovoHome,
+          project: projectA,
+          task,
+          callerRole: 'subagent_internal',
+          cwd: wt.worktreePath,
+          command: `test -S ${JSON.stringify(runSockPath)}`,
+          extraEnv: {
+            SPECOVO_BOT_SOCK: runSockPath,
+          },
+        });
+        expect(subCheck.exitCode).not.toBe(0);
+      }
+    } finally {
+      await new Promise<void>((resolve) => sockServer.close(() => resolve()));
+      await fs.unlink(runSockPath).catch(() => undefined);
+    }
+  });
+
+  it('keeps bwrap /tmp ephemeral per command while sharing projects/<project>/artifacts/tmp/ ($SPECOVO_SCRATCH_DIR) across bash, read/write, and workflow teardown (and rejecting slug "tmp")', async () => {
+    await expect(
+      manager.provisionWorktree({ project: projectA, slug: 'tmp' }),
+    ).rejects.toThrow(ExecutionSecurityError);
+
+    const wt = await manager.provisionWorktree({ project: projectA, slug: 'scratch-flow' });
+    const task: ExecutionChangeState = {
+      slug: 'scratch-flow',
+      project: 'project-a',
+      stage: 'intake',
+    };
+    const scratchTmpDir = store.paths.projectScratchTmpDir('project-a');
+
+    // Call 1: write both `/tmp/ephemeral-note.md` and `"$SPECOVO_SCRATCH_DIR/prev-grill.md"`
+    const writeStep = await sandbox.executeBash({
+      specovoHome,
+      project: projectA,
+      task,
+      callerRole: 'orchestrator',
+      cwd: wt.worktreePath,
+      command:
+        'echo "vanishes" > /tmp/ephemeral-note.md && echo "survives-across-calls" > "$SPECOVO_SCRATCH_DIR/prev-grill.md"',
+    });
+    if (isHostNamespaceSeccompBlocked(writeStep.stderr, writeStep.exitCode)) {
+      return;
+    }
+    expect(writeStep.exitCode).toBe(0);
+
+    // Tear down workflow `scratch-flow` (simulating `Abandon` before starting a replacement workflow)
+    await manager.teardownWorktree({ project: projectA, slug: 'scratch-flow' });
+
+    // Call 2: `/tmp/ephemeral-note.md` is gone (`ENOENT`), whereas `$SPECOVO_SCRATCH_DIR/prev-grill.md` survives!
+    const readStep = await sandbox.executeBash({
+      specovoHome,
+      project: projectA,
+      callerRole: 'orchestrator',
+      cwd: targetRepoA,
+      command:
+        'if [ -e /tmp/ephemeral-note.md ]; then echo "LEAKED_TMP"; exit 1; fi; cat "$SPECOVO_SCRATCH_DIR/prev-grill.md"',
+    });
+    expect(readStep.exitCode).toBe(0);
+    expect(readStep.stdout.trim()).toBe('survives-across-calls');
+
+    // Built-in `SandboxedDurableExecutionEnv` (`read`/`write` tools) reads and updates the exact same file!
+    const roots = buildProjectSandboxRoots({
+      specovoHome,
+      projectId: 'project-a',
+      repoPath: targetRepoA,
+      cwd: targetRepoA,
+    });
+    const durableEnv = new SandboxedDurableExecutionEnv({
+      envId: 'orch:project-a:scratch',
+      cwd: targetRepoA,
+      projectId: 'project-a',
+      callerRole: 'orchestrator',
+      specovoHome,
+      maskedRoots: roots.maskedRoots,
+      readableRoots: roots.readableRoots,
+      writableRoots: roots.writableRoots,
+      readOnlyPaths: roots.readOnlyPaths,
+      bashExecutor: sandbox.createStoreBackedBashExecutor(store),
+    });
+
+    const scratchFilePath = path.join(scratchTmpDir, 'prev-grill.md');
+    const readRes = await durableEnv.readTextFile(scratchFilePath, BACKGROUND_CONTEXT);
+    expect(readRes.ok).toBe(true);
+    if (readRes.ok) {
+      expect(readRes.value.trim()).toBe('survives-across-calls');
+    }
+
+    const writeRes = await durableEnv.writeFile(
+      path.join(scratchTmpDir, 'review-draft.json'),
+      '{"ok":true}\n',
+      BACKGROUND_CONTEXT,
+    );
+    expect(writeRes.ok).toBe(true);
   });
 });

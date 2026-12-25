@@ -627,7 +627,6 @@ export class SpecovoStore {
           };
 
     fs.mkdirSync(this.paths.homeDir, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(this.paths.runDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.schemasDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.skillsDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.paths.globalDurableDir, { recursive: true, mode: 0o700 });
@@ -680,7 +679,6 @@ export class SpecovoStore {
           };
 
     await fsp.mkdir(this.paths.homeDir, { recursive: true, mode: 0o700 });
-    await fsp.mkdir(this.paths.runDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.schemasDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.skillsDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.paths.globalDurableDir, { recursive: true, mode: 0o700 });

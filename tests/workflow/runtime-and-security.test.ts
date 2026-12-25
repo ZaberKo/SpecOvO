@@ -1814,4 +1814,229 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       await unwiredBotControl.close();
     }
   }, 30_000);
+
+  it('places BotControlServer socket under SPECOVO_HOME/run/ (with dead-PID cleanup, sun_path fallback, and bwrap DM control access), rejects reserved slug "tmp", and allows card approval --file & screenshots from artifacts/tmp/', async () => {
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'run-sock-proj',
+      baseBranch: 'develop',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+
+    // Seed a stale dead-PID socket file in `run/` and active-streams sibling to verify startup cleanup & masking
+    await fs.mkdir(sb.store.paths.runDir, { recursive: true, mode: 0o700 });
+    const staleDeadSock = path.join(sb.store.paths.runDir, 'bot-2147483640-deadbeefcafe.sock');
+    await fs.writeFile(staleDeadSock, '', 'utf8');
+    await fs.writeFile(sb.store.paths.activeStreamsPath, '{"streams":[]}\n', { mode: 0o600 });
+
+    const configPanel = new ConfigPanelController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+    });
+    const dashboard = new ProjectDashboardController({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+
+    let runtimeRef!: ReturnType<typeof createSpecovoWorkflowRuntime>;
+    const botControl = new BotControlServer({
+      store: sb.store,
+      configPanel,
+      dashboard,
+      submitApprovalCard: (input) => runtimeRef.gate.submitApprovalFromJson(input),
+      startBoundWorkflow: async (req) => {
+        const started = await runtimeRef.gate.startWorkflowIntake({
+          projectId: req.projectId,
+          slug: req.slug,
+          threadId: req.threadId,
+          rootMessageId: req.rootMessageId,
+          requesterId: req.senderId,
+        });
+        return {
+          ok: true,
+          slug: started.slug,
+          worktreePath: runtimeRef.worktreeManager.getWorktreePath(req.projectId, started.slug),
+        };
+      },
+    });
+
+    const sockPath = await botControl.start();
+    runtimeRef = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      dashboard,
+      botControl,
+      models: sb.models,
+      lazyChangeIntake: true,
+    });
+
+    try {
+      // 1. Socket lives inside `SPECOVO_HOME/run/` with `0600` permissions (never directly in world-shared `/tmp`), and dead-PID socket was pruned
+      expect(sockPath.startsWith(`${sb.store.paths.runDir}${path.sep}`)).toBe(true);
+      const sockStat = await fs.stat(sockPath);
+      expect(sockStat.mode & 0o777).toBe(0o600);
+      await expect(fs.access(staleDeadSock)).rejects.toThrow();
+
+      // 2. Long `SPECOVO_HOME` exceeding 100-byte `sun_path` safely falls back to a `0700` short dir and cleans up on `close()`
+      const deepHome = path.join(
+        sb.tempRoot,
+        'deep-nest-segment-alpha-0123456789',
+        'deep-nest-segment-beta-0123456789',
+        'deep-nest-segment-gamma-0123456789',
+      );
+      const deepStore = new (sb.store.constructor as typeof import('../../src/storage/index.js').SpecovoStore)({
+        homeDir: deepHome,
+      });
+      await deepStore.initialize();
+      const fallbackControl = new BotControlServer({
+        store: deepStore,
+        configPanel,
+        dashboard,
+      });
+      const fallbackSock = await fallbackControl.start();
+      expect(Buffer.byteLength(fallbackSock, 'utf8')).toBeLessThanOrEqual(100);
+      expect((await fs.stat(path.dirname(fallbackSock))).mode & 0o777).toBe(0o700);
+      await fallbackControl.close();
+      await expect(fs.access(fallbackSock)).rejects.toThrow();
+      await expect(fs.access(path.dirname(fallbackSock))).rejects.toThrow();
+
+      // 3. `executeScopedControlBash` reaches `SPECOVO_HOME/run/bot-*.sock` inside bwrap while `active-streams.json` and `.env` stay masked
+      const dmEnv = {
+        SPECOVO_BOT_SOCK: sockPath,
+        SPECOVO_BOT_TOKEN: botControl.signTurnToken({
+          scope: 'dm',
+          senderId: 'ou_admin_root',
+          chatId: 'oc_dm_sock',
+          threadId: 'dm_sock_1',
+          rootMessageId: 'om_dm_1',
+          messageId: 'om_dm_1',
+        }),
+      };
+      const dmStatus = await executeScopedControlBash({
+        specovoHome: sb.specovoHome,
+        turnEnv: dmEnv,
+        command: `test -S "$SPECOVO_BOT_SOCK" && ! test -e ${JSON.stringify(sb.store.paths.activeStreamsPath)} && ! test -e ${JSON.stringify(sb.store.paths.dotEnvPath)} && echo "RUN_SOCK_ISOLATED"`,
+      });
+      if (!dmStatus.stderr.includes('Creating new namespace failed')) {
+        expect(dmStatus.exitCode).toBe(0);
+        expect(dmStatus.stdout.trim()).toBe('RUN_SOCK_ISOLATED');
+      }
+
+      // 4. `specovo-bot start tmp` is rejected cleanly because `tmp` is reserved for `artifacts/tmp/`
+      const projectChatId = sb.store.readProjectConfig('run-sock-proj').chatId!;
+      const boundClaims = {
+        scope: 'bound_group' as const,
+        projectId: 'run-sock-proj',
+        senderId: 'ou_member_1',
+        chatId: projectChatId,
+        threadId: 'omt_tmp_guard_1',
+        rootMessageId: 'om_tmp_guard_1',
+        messageId: 'om_tmp_guard_1',
+        exp: Date.now() + 60_000,
+      };
+      const reservedRes = await botControl.executeArgs(boundClaims, ['start', 'tmp']);
+      expect(reservedRes.ok).toBe(false);
+      expect(reservedRes.stderr).toContain('reserved');
+      expect(reservedRes.stderr).toContain('artifacts/tmp/');
+
+      // 5. `specovo-bot card approval --file` accepts JSON and screenshots inside `projects/<project>/artifacts/tmp/` while rejecting sibling project escapes
+      const startedRes = await botControl.executeArgs(boundClaims, ['start', 'feat-scratch-card']);
+      expect(startedRes.ok).toBe(true);
+
+      const scratchTmpDir = sb.store.ensureProjectScratchTmpDir('run-sock-proj');
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64',
+      );
+      const scratchShotPath = path.join(scratchTmpDir, 'scratch-proof.png');
+      await fs.writeFile(scratchShotPath, pngBytes);
+
+      const scratchReviewJsonPath = path.join(scratchTmpDir, 'review-feat-scratch-card.json');
+      await fs.writeFile(
+        scratchReviewJsonPath,
+        JSON.stringify(
+          {
+            title: 'Scratch Review Card',
+            goal: 'Verify review JSON and screenshots load cleanly from artifacts/tmp/.',
+            items: [
+              {
+                id: 'scratch-proof',
+                tier: 'green',
+                takeaway: 'Scratch proof uploaded.',
+                key: 'Verified via artifacts/tmp/.',
+                full: 'Executed check and captured screenshot in artifacts/tmp/.',
+                screenshots: [scratchShotPath],
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      const approvalOk = await botControl.executeArgs(boundClaims, [
+        'card',
+        'approval',
+        '--phase',
+        'acceptance',
+        '--file',
+        scratchReviewJsonPath,
+      ]);
+      expect(approvalOk.ok).toBe(true);
+      expect(JSON.parse(approvalOk.stdout)).toMatchObject({
+        ok: true,
+        card: 'approval',
+        phase: 'acceptance',
+        workflow: 'feat-scratch-card',
+      });
+
+      // Sibling project `artifacts/tmp/` screenshot escape MUST still be rejected!
+      const siblingShotPath = path.join(
+        sb.specovoHome,
+        'projects',
+        'other-proj',
+        'artifacts',
+        'tmp',
+        'stolen.png',
+      );
+      await fs.mkdir(path.dirname(siblingShotPath), { recursive: true });
+      await fs.writeFile(siblingShotPath, pngBytes);
+      const badJsonPath = path.join(scratchTmpDir, 'review-escape.json');
+      await fs.writeFile(
+        badJsonPath,
+        JSON.stringify({
+          title: 'Bad Escape',
+          goal: 'Attempt cross-project screenshot escape.',
+          items: [
+            {
+              id: 'escape',
+              tier: 'green',
+              takeaway: 'Escape',
+              key: 'Escape',
+              full: 'Escape',
+              screenshots: [siblingShotPath],
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const approvalEscape = await botControl.executeArgs(boundClaims, [
+        'card',
+        'approval',
+        '--phase',
+        'acceptance',
+        '--file',
+        badJsonPath,
+      ]);
+      expect(approvalEscape.ok).toBe(false);
+      expect(approvalEscape.stderr).toContain('escapes allowed sandbox directory');
+    } finally {
+      await runtimeRef.dispose();
+      await botControl.close();
+    }
+    await expect(fs.access(sockPath)).rejects.toThrow();
+  }, 25_000);
 });
