@@ -6,7 +6,7 @@ import {
   mapCommentQuoteToCanonicalFiles,
   type CanonicalSpecFileContent,
   type QuoteSourceMatch,
-} from "./review-renderer.js";
+} from "./legacy-gate1-builder.js";
 
 interface RawDriveCommentElement {
   type?: string;

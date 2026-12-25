@@ -4,6 +4,11 @@ export {
   type MappedBatchDocumentComment,
 } from "./comments-client.js";
 export {
+  clearExistingDocumentChildren,
+  replaceDocumentDescendants,
+  type ReplaceDocumentDescendantsParams,
+} from "./docx-client.js";
+export {
   buildProjectBoardDocBlocks,
   ensureGroupBoardChatTab,
   ProjectBoardDocSynchronizer,
@@ -21,7 +26,6 @@ export {
   assertConcreteDecisionHeading,
   buildGate1ReviewInputFromChangeFiles,
   buildSinglePageReviewDocBlocks,
-  clearExistingDocumentChildren,
   gateKindToApprovalPhase,
   mapCommentQuoteToCanonicalFiles,
   MAX_SCREENSHOT_BYTES,
@@ -32,6 +36,7 @@ export {
   ReviewSubmissionSchema,
   ReviewSubmissionScreenshotSchema,
   reviewSubmissionToSinglePageDocInput,
+  uploadAndAttachDocxScreenshots,
   validateReviewSubmission,
   type ApprovalPhase,
   type BuiltSinglePageReviewDoc,
@@ -39,6 +44,7 @@ export {
   type Gate1ChangeFilesInput,
   type Gate2ScreenshotInput,
   type PendingDocxImageUpload,
+  type PostGate1SpecDeltaCalloutEntry,
   type QuoteSourceMatch,
   type ReviewDecisionItem,
   type ReviewItemTier,

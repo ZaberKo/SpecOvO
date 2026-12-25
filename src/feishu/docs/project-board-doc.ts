@@ -1,43 +1,34 @@
-import {
-  ProjectConfigSchema,
-  type DevelopmentRoleConfig,
-  type ProjectConfig,
-  type WorkflowStage,
-  type WorkflowState,
-} from "../../storage/schemas.js";
+import type { ProjectConfig, WorkflowState } from "../../storage/schemas.js";
 import type { SpecovoStore } from "../../storage/store.js";
 import {
+  formatPlainBranchSummary,
+  formatRoleOverrideTag,
+  formatUtcMinuteTimestamp,
+  getWorkflowStageLabel,
+  isApprovalWorkflowStage,
+  isTerminalWorkflowStage,
+  resolveWorkflowReviewDocUrl,
+  riskTierEmojiPrefix,
+  sortWorkflowsLatestFirst,
+} from "../cards/workflow-presentation.js";
+import {
   DocxBlockType,
-  resolveActiveReviewDocToken,
   resolveFeishuWebOrigin,
   type DocxBlockNode,
   type DocxTextElement,
   type FeishuSdkClient,
 } from "../types.js";
-import { clearExistingDocumentChildren } from "./review-renderer.js";
+import { replaceDocumentDescendants } from "./docx-client.js";
 
-/**
- * Defensive intersection type carrying optional `boardDocToken` / `boardChatTabId`
- * fields introduced in `ProjectConfigSchema` so this module compiles cleanly both
- * before and after parallel storage schema merges.
- */
-export type ProjectConfigWithBoardMeta = ProjectConfig & {
-  boardDocToken?: string;
-  boardChatTabId?: string;
-};
+/** Backward-compatible alias of `ProjectConfig` (board metadata fields are native in `ProjectConfigSchema`). */
+export type ProjectConfigWithBoardMeta = ProjectConfig;
 
-/**
- * Defensive intersection type carrying optional flattened single-worktree branch fields.
- */
-export type WorkflowStateWithBranchMeta = WorkflowState & {
-  branch?: string;
-  baseRef?: string;
-  targetBranch?: string;
-};
+/** Backward-compatible alias of `WorkflowState` (single-worktree branch fields are native in `WorkflowStateSchema`). */
+export type WorkflowStateWithBranchMeta = WorkflowState;
 
 export interface BuildProjectBoardDocParams {
-  readonly project: ProjectConfigWithBoardMeta;
-  readonly tasks: readonly WorkflowStateWithBranchMeta[];
+  readonly project: ProjectConfig;
+  readonly tasks: readonly WorkflowState[];
   readonly webOrigin: string;
   readonly botName?: string;
   readonly syncedAtIso?: string;
@@ -79,110 +70,13 @@ export interface ProjectBoardDocSynchronizerOptions {
   readonly tabName?: string;
   /**
    * Optional persistence hook invoked whenever `boardDocToken` or `boardChatTabId`
-   * is created or updated (used alongside `store.updateProjectConfig` when supported).
+   * is created or updated (used alongside `store.updateProjectConfig`).
    */
   readonly onPersistBoardMeta?: (meta: {
     readonly projectId: string;
     readonly boardDocToken: string;
     readonly boardChatTabId?: string;
   }) => void | Promise<void>;
-}
-
-const TERMINAL_STAGES: ReadonlySet<WorkflowStage> = new Set([
-  "merged",
-  "abandoned",
-  "reverted",
-]);
-
-const APPROVAL_STAGES: ReadonlySet<WorkflowStage> = new Set([
-  "plan_review",
-  "outcome_review",
-]);
-
-function stageDisplayName(stage: WorkflowStage): string {
-  switch (stage) {
-    case "initializing":
-      return "Init";
-    case "intake":
-      return "Grill";
-    case "plan_review":
-      return "Plan Review";
-    case "coding":
-      return "Apply";
-    case "verifying":
-      return "Verify";
-    case "outcome_review":
-      return "Acceptance";
-    case "merging":
-      return "Sync";
-    case "merged":
-      return "Merged";
-    case "abandoned":
-      return "Abandoned";
-    case "reverted":
-      return "Reverted";
-    case "blocked":
-      return "Blocked";
-  }
-}
-
-function riskPrefix(riskTier: WorkflowState["riskTier"]): string {
-  switch (riskTier) {
-    case "red":
-      return "🔴 ";
-    case "yellow":
-      return "🟡 ";
-    case "green":
-      return "🟢 ";
-    default:
-      return "";
-  }
-}
-
-function formatUtcMinute(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return iso.slice(0, 16);
-  }
-  const yyyy = date.getUTCFullYear();
-  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(date.getUTCDate()).padStart(2, "0");
-  const hh = String(date.getUTCHours()).padStart(2, "0");
-  const min = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd} ${hh}:${min} UTC`;
-}
-
-function formatOverride(label: string, cfg?: DevelopmentRoleConfig): string | undefined {
-  if (!cfg) {
-    return undefined;
-  }
-  const parts: string[] = [];
-  if (cfg.harness) parts.push(cfg.harness);
-  if (cfg.model) parts.push(cfg.model);
-  if (cfg.thinkingLevel) parts.push(cfg.thinkingLevel);
-  return parts.length > 0 ? `${label}=${parts.join("/")}` : undefined;
-}
-
-function resolveReviewUrl(task: WorkflowState, webOrigin: string): string | undefined {
-  const clean = resolveActiveReviewDocToken(task);
-  if (!clean) {
-    return undefined;
-  }
-  return `${webOrigin.replace(/\/+$/, "")}/docx/${encodeURIComponent(clean)}`;
-}
-
-function resolveBranchLabel(task: WorkflowStateWithBranchMeta): string {
-  const branch = task.branch?.trim() || task.codeBranch?.trim() || `specovo/${task.slug}`;
-  const base = task.baseRef?.trim() || task.codeBaseRef?.trim() || task.targetBranch?.trim() || task.codeTargetBranch?.trim();
-  return base ? `${branch} (base: ${base})` : branch;
-}
-
-function sortTasksLatestFirst(
-  tasks: readonly WorkflowStateWithBranchMeta[],
-): WorkflowStateWithBranchMeta[] {
-  return [...tasks].sort(
-    (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.slug.localeCompare(b.slug),
-  );
 }
 
 /**
@@ -194,12 +88,12 @@ export function buildProjectBoardDocBlocks(
   params: BuildProjectBoardDocParams,
 ): BuiltProjectBoardDoc {
   const { project, webOrigin } = params;
-  const sorted = sortTasksLatestFirst(params.tasks);
-  const awaitingApproval = sorted.filter((t) => APPROVAL_STAGES.has(t.stage));
+  const sorted = sortWorkflowsLatestFirst(params.tasks);
+  const awaitingApproval = sorted.filter((t) => isApprovalWorkflowStage(t.stage));
   const inFlight = sorted.filter(
-    (t) => !TERMINAL_STAGES.has(t.stage) && !APPROVAL_STAGES.has(t.stage),
+    (t) => !isTerminalWorkflowStage(t.stage) && !isApprovalWorkflowStage(t.stage),
   );
-  const history = sorted.filter((t) => TERMINAL_STAGES.has(t.stage));
+  const history = sorted.filter((t) => isTerminalWorkflowStage(t.stage));
 
   const blocks: DocxBlockNode[] = [];
   const rootBlockIds: string[] = [];
@@ -216,7 +110,9 @@ export function buildProjectBoardDocBlocks(
   const summaryLineId = nextId("brd_sum_counts");
   const metaLineId = nextId("brd_sum_meta");
   const botLabel = params.botName?.trim() ? `@${params.botName.trim()}` : "@SpecOvO";
-  const syncedText = params.syncedAtIso ? formatUtcMinute(params.syncedAtIso) : "just now";
+  const syncedText = params.syncedAtIso
+    ? formatUtcMinuteTimestamp(params.syncedAtIso)
+    : "just now";
 
   addRoot({
     block_id: calloutId,
@@ -268,7 +164,7 @@ export function buildProjectBoardDocBlocks(
 
   const appendWorkflowSection = (
     sectionTitle: string,
-    sectionTasks: readonly WorkflowStateWithBranchMeta[],
+    sectionTasks: readonly WorkflowState[],
     emptyLine: string,
     folded: boolean,
   ) => {
@@ -298,14 +194,14 @@ export function buildProjectBoardDocBlocks(
           ? `${task.title.trim()} (${task.slug})`
           : task.slug;
       const roundTag =
-        APPROVAL_STAGES.has(task.stage) && task.revisionRound > 0
+        isApprovalWorkflowStage(task.stage) && task.revisionRound > 0
           ? ` · R${task.revisionRound}`
           : "";
       const requester = task.requesterName?.trim() || task.requesterId;
-      const branchInfo = resolveBranchLabel(task);
+      const branchInfo = formatPlainBranchSummary(task);
       const overrides = [
-        formatOverride("Coder", task.coder),
-        formatOverride("Reviewer", task.reviewer),
+        formatRoleOverrideTag("Coder", task.coder, { includePermissionAndArgs: false }),
+        formatRoleOverrideTag("Reviewer", task.reviewer, { includePermissionAndArgs: false }),
       ]
         .filter((v): v is string => Boolean(v))
         .join(", ");
@@ -313,24 +209,26 @@ export function buildProjectBoardDocBlocks(
         task.stage === "merged" && task.codeCommitSha
           ? ` · Commit ${task.codeCommitSha.slice(0, 8)}`
           : "";
-      const reviewUrl = resolveReviewUrl(task, webOrigin);
+      const reviewUrl = resolveWorkflowReviewDocUrl(task, webOrigin, {
+        sanitizeForCard: false,
+      });
 
       const elements: DocxTextElement[] = [
         {
           text_run: {
-            content: `${riskPrefix(task.riskTier)}${displayTitle}`,
+            content: `${riskTierEmojiPrefix(task.riskTier)}${displayTitle}`,
             text_element_style: { bold: true },
           },
         },
         {
           text_run: {
-            content: `  [${stageDisplayName(task.stage)}${roundTag}]`,
+            content: `  [${getWorkflowStageLabel(task.stage)}${roundTag}]`,
             text_element_style: { inline_code: true },
           },
         },
         {
           text_run: {
-            content: ` — ${branchInfo} · ${requester} · ${formatUtcMinute(task.updatedAt)}${overrides ? ` · ${overrides}` : ""}${shaSuffix}`,
+            content: ` — ${branchInfo} · ${requester} · ${formatUtcMinuteTimestamp(task.updatedAt)}${overrides ? ` · ${overrides}` : ""}${shaSuffix}`,
           },
         },
       ];
@@ -422,7 +320,6 @@ export async function ensureGroupBoardChatTab(
   const existingTabId = params.existingTabId?.trim();
 
   try {
-    // Check existing chat tabs first so an already-correct tab never triggers a redundant update_tabs call.
     let listSucceeded = false;
     try {
       const listRes = await client.request<RawChatTabResponse>({
@@ -479,7 +376,6 @@ export async function ensureGroupBoardChatTab(
       // Fall through to existingTabId update fallback or create when list_tabs is unavailable.
     }
 
-    // Fallback when list_tabs failed/was unavailable and we already know the existingTabId.
     if (!listSucceeded && existingTabId) {
       const updateRes = await client.request<RawChatTabResponse>({
         method: "POST",
@@ -508,7 +404,6 @@ export async function ensureGroupBoardChatTab(
       }
     }
 
-    // Create a new top doc chat_tab on the Feishu group.
     const createRes = await client.request<RawChatTabResponse>({
       method: "POST",
       url: `/open-apis/im/v1/chats/${encodedChatId}/chat_tabs`,
@@ -530,9 +425,12 @@ export async function ensureGroupBoardChatTab(
         error: createRes?.msg ?? `chat_tab API returned code ${String(createRes?.code)}`,
       };
     }
-    const createdTab = createRes.data?.chat_tabs?.find(
-      (t) => t.tab_type === "doc" && (t.tab_name === tabName || t.tab_content?.doc === boardDocUrl),
-    ) ?? createRes.data?.chat_tabs?.[0];
+    const createdTab =
+      createRes.data?.chat_tabs?.find(
+        (t) =>
+          t.tab_type === "doc" &&
+          (t.tab_name === tabName || t.tab_content?.doc === boardDocUrl),
+      ) ?? createRes.data?.chat_tabs?.[0];
 
     return {
       mounted: true,
@@ -546,15 +444,10 @@ export async function ensureGroupBoardChatTab(
   }
 }
 
-function projectSchemaSupportsBoardMeta(): boolean {
-  const props = (ProjectConfigSchema as { properties?: Record<string, unknown> }).properties;
-  return Boolean(props && "boardDocToken" in props && "boardChatTabId" in props);
-}
-
 /**
  * Maintains 1 live-synced Linear-style full-screen **Project Board Cloud Doc** (`docx`)
  * per bound project and mounts it directly on the Feishu group's top **Chat Tab** (`im.v1.chatTab`),
- * persisting `boardDocToken` / `boardChatTabId` into `project.jsonc` when supported.
+ * persisting `boardDocToken` / `boardChatTabId` into `project.jsonc`.
  */
 export class ProjectBoardDocSynchronizer {
   private readonly store: SpecovoStore;
@@ -578,7 +471,7 @@ export class ProjectBoardDocSynchronizer {
   }
 
   public getCachedBoardDocToken(projectId: string): string | undefined {
-    const project = this.store.getProject(projectId) as ProjectConfigWithBoardMeta | undefined;
+    const project = this.store.getProject(projectId);
     return (
       project?.boardDocToken?.trim() ||
       this.cachedBoardMeta.get(projectId)?.boardDocToken
@@ -598,8 +491,8 @@ export class ProjectBoardDocSynchronizer {
    * and mounts/updates the group's top `chat_tab` (`tab_type: "doc"`).
    */
   public async syncProjectBoard(projectId: string): Promise<SyncProjectBoardResult> {
-    const project = this.store.readProjectConfig(projectId) as ProjectConfigWithBoardMeta;
-    const tasks = this.store.listWorkflows(projectId) as WorkflowStateWithBranchMeta[];
+    const project = this.store.readProjectConfig(projectId);
+    const tasks = this.store.listWorkflows(projectId);
     const webOrigin = this.resolveWebOrigin();
     const botName = this.getBotName?.();
     const built = buildProjectBoardDocBlocks({
@@ -615,6 +508,7 @@ export class ProjectBoardDocSynchronizer {
       project.boardDocToken?.trim() ||
       this.cachedBoardMeta.get(projectId)?.boardDocToken ||
       "";
+    const isExisting = Boolean(boardDocToken);
 
     if (!boardDocToken) {
       const createRes = await client.docx.document.create({
@@ -634,41 +528,17 @@ export class ProjectBoardDocSynchronizer {
       if (!boardDocToken) {
         throw new Error("Feishu docx.document.create returned no document_id for Project Board");
       }
-    } else {
-      // Clear previous blocks cleanly before repopulating (if documentBlock.get is available).
-      if (
-        typeof client.docx?.documentBlock?.get === "function" &&
-        typeof client.docx?.documentBlockChildren?.batchDelete === "function"
-      ) {
-        await clearExistingDocumentChildren(client, boardDocToken);
-      }
     }
 
-    const descendants = built.blocks.map((block) => ({
-      ...block,
-      parent_id: block.parent_id ?? boardDocToken,
-    }));
-
-    const insertRes = await client.docx.documentBlockDescendant.create({
-      path: {
-        document_id: boardDocToken,
-        block_id: boardDocToken,
-      },
-      data: {
-        children_id: built.rootBlockIds,
-        descendants: descendants as unknown as NonNullable<
-          NonNullable<
-            Parameters<FeishuSdkClient["docx"]["documentBlockDescendant"]["create"]>[0]
-          >["data"]
-        >["descendants"],
-        index: 0,
-      },
+    await replaceDocumentDescendants({
+      client,
+      documentId: boardDocToken,
+      rootBlockIds: built.rootBlockIds,
+      blocks: built.blocks,
+      clearExisting: isExisting,
+      skipClearIfUnsupported: true,
+      errorContext: "Failed to populate Project Board Cloud Doc blocks",
     });
-    if (insertRes.code !== undefined && insertRes.code !== 0) {
-      throw new Error(
-        `Failed to populate Project Board Cloud Doc blocks: ${insertRes.msg ?? String(insertRes.code)}`,
-      );
-    }
 
     const boardDocUrl = `${webOrigin}/docx/${encodeURIComponent(boardDocToken)}`;
     const existingTabId =
@@ -713,22 +583,11 @@ export class ProjectBoardDocSynchronizer {
       });
     }
 
-    if (!projectSchemaSupportsBoardMeta()) {
-      return;
-    }
-
-    try {
-      this.store.updateProjectConfig(projectId, (current) => {
-        const next = {
-          ...current,
-          boardDocToken,
-          ...(boardChatTabId ? { boardChatTabId } : {}),
-        } as ProjectConfig;
-        return next;
-      });
-    } catch {
-      // Defensive fallback if store schema rejects unknown optional keys prior to schema merge.
-    }
+    this.store.updateProjectConfig(projectId, (current) => ({
+      ...current,
+      boardDocToken,
+      ...(boardChatTabId ? { boardChatTabId } : {}),
+    }));
   }
 
   private resolveWebOrigin(): string {
