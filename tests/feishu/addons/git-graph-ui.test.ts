@@ -80,6 +80,17 @@ describe('Git Graph Add-on deterministic DAG layout & capsule grouping', () => {
     }
     expect(new Set(activeWorktreeRows.map((r) => r.lane)).size).toBe(3);
 
+    // Semantic lane coloring: rose (5) is strictly reserved for conflict/blocked worktrees;
+    // clean worktrees must never be assigned rose (5)
+    const featRow = activeWorktreeRows.find((r) => r.workflow?.slug === 'feat-search');
+    const fixRow = activeWorktreeRows.find((r) => r.workflow?.slug === 'fix-nav-header');
+    const perfRow = activeWorktreeRows.find((r) => r.workflow?.slug === 'perf-cache');
+    expect(fixRow?.colorIndex).toBe(5);
+    expect(featRow?.colorIndex).not.toBe(5);
+    expect(perfRow?.colorIndex).not.toBe(5);
+    const devRow = layout.rows.find((r) => r.branches.some((b) => b.name === 'dev'));
+    expect(devRow?.colorIndex).toBe(6);
+
     // Verify lineage map connects active worktree rows back to ancestors
     const featLineage = layout.lineageByRowId.get('worktree:feat-search');
     expect(featLineage).toBeDefined();
@@ -164,6 +175,18 @@ describe('Git Graph Add-on deterministic DAG layout & capsule grouping', () => {
     expect(fixRow?.mergeStatus).toBe('conflict');
     expect(fixRow?.conflictFiles).toContain('src/ui/header.ts');
     expect(fixRow?.overlappingSlugs).toContain('perf-cache');
+
+    // Non-worktree branch divergence against default branch (`dev`, `origin/main`)
+    const devMatrix = matrix.find((r) => r.name === 'dev');
+    expect(devMatrix?.targetBranch).toBe('main');
+    expect(devMatrix?.aheadCount).toBe(2);
+    expect(devMatrix?.behindCount).toBe(1);
+    expect(devMatrix?.mergeStatus).toBe('diverged');
+
+    const originMainMatrix = matrix.find((r) => r.name === 'origin/main');
+    expect(originMainMatrix?.aheadCount).toBe(0);
+    expect(originMainMatrix?.behindCount).toBe(0);
+    expect(originMainMatrix?.mergeStatus).toBe('up_to_date');
   });
 });
 

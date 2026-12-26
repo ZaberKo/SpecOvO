@@ -3,9 +3,11 @@ import { clear, copyTextToClipboard, el, formatRelativeTime, icon, svgEl } from 
 import {
   buildBranchMatrix,
   computeGraphLayout,
+  deriveBranchDivergenceStatus,
   type BranchMatrixRow,
   type GraphLayoutResult,
   type GraphRow,
+  type MatrixReadinessStatus,
 } from './layout.js';
 import {
   isSafeExternalUrl,
@@ -13,7 +15,6 @@ import {
   type GitGraphBranchInfo,
   type GitGraphCommitNode,
   type GitGraphFileChange,
-  type GitGraphMergeStatus,
   type GitGraphSnapshot,
   type GitGraphWorkflowItem,
   type GitGraphWorkflowStage,
@@ -48,15 +49,20 @@ interface CopyStrings {
   legendTrunk: string;
   legendWorktree: string;
   legendCapsule: string;
+  legendBranch: string;
   reviewDoc: string;
   commitsCount: (n: number) => string;
   dirtyFiles: (n: number) => string;
   fastForward: string;
   mergeable: string;
   upToDate: string;
+  diverged: string;
+  behind: string;
   conflictFiles: (n: number) => string;
   statusUnknown: string;
   overlapWith: (slugs: string[]) => string;
+  vsDefaultBranch: (branch: string) => string;
+  vsUpstreamLabel: string;
   emptyRepoTitle: string;
   emptyRepoBody: string;
   emptyFilterTitle: string;
@@ -109,22 +115,27 @@ const I18N: Record<UiLocale, CopyStrings> = {
     filterBranches: 'Branches',
     filterWorkflows: 'Workflows',
     searchLabel: 'Filter branches, workflows, commits, or files',
-    searchPlaceholder: 'Search branches, workflows, SHAs, files...',
+    searchPlaceholder: 'Filter branches, commits…',
     clearSearch: 'Clear search',
     activeWorktreesHeading: 'Active Worktrees · Merge Readiness',
     dagHeading: 'Topological Git Graph',
     legendTrunk: 'Default trunk',
     legendWorktree: 'Active worktree',
     legendCapsule: 'Workflow capsule',
+    legendBranch: 'Branch',
     reviewDoc: 'Review Doc',
     commitsCount: (n) => (n === 1 ? '1 commit' : `${n} commits`),
     dirtyFiles: (n) => `${n} dirty`,
     fastForward: 'Fast-Forward Ready',
     mergeable: 'Mergeable',
     upToDate: 'Up to Date',
+    diverged: 'Diverged',
+    behind: 'Behind',
     conflictFiles: (n) => (n === 1 ? 'Conflict · 1 file' : `Conflict · ${n} files`),
     statusUnknown: 'Precheck pending',
     overlapWith: (slugs) => `Overlap · ${slugs.join(', ')}`,
+    vsDefaultBranch: (branch) => `vs ${branch}`,
+    vsUpstreamLabel: 'Upstream sync',
     emptyRepoTitle: 'Repository has no commits yet',
     emptyRepoBody: 'Make your first commit or start a SpecOvO workflow in Feishu to populate the interactive Git Graph.',
     emptyFilterTitle: 'No matching branches, workflows, or commits',
@@ -175,22 +186,27 @@ const I18N: Record<UiLocale, CopyStrings> = {
     filterBranches: '分支',
     filterWorkflows: '工作流',
     searchLabel: '搜索分支、工作流、提交或文件路径',
-    searchPlaceholder: '搜索分支、工作流、SHA、文件...',
+    searchPlaceholder: '搜索分支、工作流或提交…',
     clearSearch: '清空搜索',
     activeWorktreesHeading: '活跃工作树 · 合并就绪度',
     dagHeading: 'Git 拓扑提交图',
     legendTrunk: '主干分支',
     legendWorktree: '活跃工作树',
     legendCapsule: '工作流胶囊',
+    legendBranch: '分支',
     reviewDoc: '评审文档',
     commitsCount: (n) => `${n} 个提交`,
     dirtyFiles: (n) => `${n} 未提交`,
     fastForward: '可快进合并',
     mergeable: '可无冲突合并',
     upToDate: '已同步最新',
+    diverged: '已分叉',
+    behind: '落后主干',
     conflictFiles: (n) => `冲突 · ${n} 个文件`,
     statusUnknown: '待预检',
     overlapWith: (slugs) => `重叠 · ${slugs.join(', ')}`,
+    vsDefaultBranch: (branch) => `相对 ${branch}`,
+    vsUpstreamLabel: '上游同步',
     emptyRepoTitle: '当前仓库暂无提交记录',
     emptyRepoBody: '完成首次提交或在飞书群中启动 SpecOvO 工作流后，此处将自动呈现交互式 Git 拓扑图。',
     emptyFilterTitle: '没有匹配的分支、工作流或提交',
@@ -260,7 +276,7 @@ function stagePillClass(stage: GitGraphWorkflowStage): string {
 }
 
 function mergeReadinessBadge(
-  status: GitGraphMergeStatus | undefined,
+  status: MatrixReadinessStatus | undefined,
   conflictCount: number,
   t: CopyStrings,
 ): { label: string; className: string } {
@@ -273,13 +289,17 @@ function mergeReadinessBadge(
       return { label: t.conflictFiles(Math.max(1, conflictCount)), className: 'pill-rose' };
     case 'up_to_date':
       return { label: t.upToDate, className: 'pill-slate' };
+    case 'diverged':
+      return { label: t.diverged, className: 'pill-amber' };
+    case 'behind':
+      return { label: t.behind, className: 'pill-slate' };
     default:
       return { label: t.statusUnknown, className: 'pill-slate' };
   }
 }
 
 function laneStrokeColor(colorIndex: number): string {
-  const safe = Math.max(0, Math.min(6, colorIndex));
+  const safe = Math.max(0, Math.min(7, colorIndex));
   return `var(--lane-${safe})`;
 }
 
@@ -963,6 +983,7 @@ export class GitGraphApp {
         { className: 'dag-legend', 'aria-hidden': 'true' },
         el('span', { className: 'legend-item' }, el('span', { className: 'legend-dot trunk' }), t.legendTrunk),
         el('span', { className: 'legend-item' }, el('span', { className: 'legend-dot worktree' }), t.legendWorktree),
+        el('span', { className: 'legend-item' }, el('span', { className: 'legend-dot branch' }), t.legendBranch),
         el('span', { className: 'legend-item' }, el('span', { className: 'legend-dot capsule' }), t.legendCapsule),
       ),
     );
@@ -1119,7 +1140,10 @@ export class GitGraphApp {
     const classes = ['dag-row'];
     if (row.kind === 'capsule') classes.push('is-capsule');
     if (row.kind === 'worktree') classes.push('is-worktree');
-    if (row.capsuleParentSlug) classes.push('is-capsule-member');
+    if (row.capsuleParentSlug) {
+      classes.push('is-capsule-member');
+      if (row.capsuleMemberLast) classes.push('is-capsule-member-last');
+    }
     if (this.isRowSelected(row)) classes.push('is-selected');
 
     const leftParts: (Node | null)[] = [];
@@ -1276,7 +1300,11 @@ export class GitGraphApp {
         className: classes.join(' '),
         role: 'listitem',
         tabIndex: 0,
-        dataset: { rowId: row.id, rowKind: row.kind },
+        dataset: {
+          rowId: row.id,
+          rowKind: row.kind,
+          capsuleStage: row.capsuleParentSlug ? row.workflow?.stage : undefined,
+        },
         on: {
           click: (e) => selectRow(e.currentTarget as HTMLElement),
           keydown: (e) => {
@@ -1453,6 +1481,15 @@ export class GitGraphApp {
             ? el('span', {
                 className: 'pill pill-amber',
                 text: t.overlapWith(row.overlappingSlugs),
+              })
+            : null,
+          !row.isDefault &&
+          row.upstream &&
+          (typeof row.aheadOfDefault === 'number' || typeof row.behindDefault === 'number') &&
+          ((row.aheadOfUpstream ?? 0) > 0 || (row.behindUpstream ?? 0) > 0)
+            ? el('span', {
+                className: 'pill mono',
+                text: `↑${row.aheadOfUpstream ?? 0} ↓${row.behindUpstream ?? 0} ${row.upstream}`,
               })
             : null,
         ),
@@ -1836,15 +1873,60 @@ export class GitGraphApp {
   private renderBranchDrawer(snap: GitGraphSnapshot, branch: GitGraphBranchInfo): void {
     const t = this.t;
     const headCommit = snap.commits.find((c) => c.sha === branch.headSha);
+    const hasDefaultDiv =
+      !branch.isDefault &&
+      (typeof branch.aheadOfDefault === 'number' || typeof branch.behindDefault === 'number');
+    const defaultStatus = hasDefaultDiv
+      ? deriveBranchDivergenceStatus(branch.aheadOfDefault, branch.behindDefault)
+      : undefined;
+    const defaultBadge = defaultStatus ? mergeReadinessBadge(defaultStatus, 0, t) : null;
+
     const badges: (Node | null)[] = [
       el('span', { className: `branch-chip${branch.isDefault ? ' is-default' : ''} mono` }, icon('git-branch', 11), branch.name),
       el('span', { className: 'pill', text: branch.kind }),
+      defaultBadge ? el('span', { className: `pill ${defaultBadge.className}`, text: defaultBadge.label }) : null,
       branch.upstream
         ? el('span', { className: 'pill mono', text: `↑${branch.aheadOfUpstream ?? 0} ↓${branch.behindUpstream ?? 0} ${branch.upstream}` })
         : null,
     ];
 
     const bodySections: (Node | null)[] = [];
+    if (hasDefaultDiv || branch.upstream) {
+      bodySections.push(
+        el(
+          'section',
+          { className: 'drawer-section' },
+          el('h2', { className: 'drawer-section-title', text: t.metadataHeading }),
+          el(
+            'div',
+            { className: 'meta-kv-grid' },
+            hasDefaultDiv
+              ? el(
+                  'div',
+                  { className: 'meta-kv' },
+                  el('span', { className: 'meta-kv-label', text: t.vsDefaultBranch(snap.defaultBranch) }),
+                  el('span', {
+                    className: 'meta-kv-val mono',
+                    text: `+${branch.aheadOfDefault ?? 0} / -${branch.behindDefault ?? 0}`,
+                  }),
+                )
+              : null,
+            branch.upstream
+              ? el(
+                  'div',
+                  { className: 'meta-kv' },
+                  el('span', { className: 'meta-kv-label', text: t.vsUpstreamLabel }),
+                  el('span', {
+                    className: 'meta-kv-val mono',
+                    text: `${branch.upstream} (↑${branch.aheadOfUpstream ?? 0} ↓${branch.behindUpstream ?? 0})`,
+                  }),
+                )
+              : null,
+          ),
+        ),
+      );
+    }
+
     if (headCommit) {
       bodySections.push(this.renderCommitListSection(t.commitsHeading, [headCommit]));
       if (headCommit.files && headCommit.files.length > 0) {
