@@ -939,6 +939,31 @@ export async function collectProjectGitGraphSnapshot(
     }
   }
 
+  const defaultBranchSha =
+    rawLocalBranches.find((b) => b.name === defaultBranch)?.headSha ??
+    (await resolveTargetCommitSha(repoPath, defaultBranch)) ??
+    undefined;
+
+  const computeDivergenceFromDefault = async (
+    headSha: string,
+    isDefault: boolean,
+  ): Promise<{ aheadOfDefault?: number; behindDefault?: number }> => {
+    if (isDefault || !defaultBranchSha || !headSha) {
+      return {};
+    }
+    if (headSha === defaultBranchSha) {
+      return { aheadOfDefault: 0, behindDefault: 0 };
+    }
+    const counts = await countAheadBehind(repoPath, defaultBranchSha, headSha);
+    if (!counts) {
+      return {};
+    }
+    return {
+      aheadOfDefault: counts.ahead,
+      behindDefault: counts.behind,
+    };
+  };
+
   const branches: GitGraphBranchInfo[] = [];
   for (const local of rawLocalBranches) {
     const matchedTask = taskByBranch.get(local.name);
@@ -964,26 +989,42 @@ export async function collectProjectGitGraphSnapshot(
       }
     }
 
+    const isDefault = local.name === defaultBranch;
+    const defaultDivergence = await computeDivergenceFromDefault(local.headSha, isDefault);
+
     branches.push({
       name: local.name,
       kind: isWorkflowBranch ? 'workflow' : 'local',
       headSha: local.headSha,
-      isDefault: local.name === defaultBranch,
+      isDefault,
       isCurrentHead: local.isCurrentHead,
       ...(inferredUpstream ? { upstream: inferredUpstream } : {}),
       ...(aheadOfUpstream !== undefined ? { aheadOfUpstream } : {}),
       ...(behindUpstream !== undefined ? { behindUpstream } : {}),
+      ...(defaultDivergence.aheadOfDefault !== undefined
+        ? { aheadOfDefault: defaultDivergence.aheadOfDefault }
+        : {}),
+      ...(defaultDivergence.behindDefault !== undefined
+        ? { behindDefault: defaultDivergence.behindDefault }
+        : {}),
       ...(workflowSlug ? { workflowSlug } : {}),
     });
   }
 
   for (const [remoteName, headSha] of remoteBranchMap.entries()) {
+    const defaultDivergence = await computeDivergenceFromDefault(headSha, false);
     branches.push({
       name: remoteName,
       kind: 'remote',
       headSha,
       isDefault: false,
       isCurrentHead: false,
+      ...(defaultDivergence.aheadOfDefault !== undefined
+        ? { aheadOfDefault: defaultDivergence.aheadOfDefault }
+        : {}),
+      ...(defaultDivergence.behindDefault !== undefined
+        ? { behindDefault: defaultDivergence.behindDefault }
+        : {}),
     });
   }
 

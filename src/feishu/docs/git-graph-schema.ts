@@ -37,6 +37,8 @@ export const GitGraphBranchInfoSchema = Type.Object(
     upstream: Type.Optional(Type.String({ minLength: 1 })),
     aheadOfUpstream: Type.Optional(Type.Integer({ minimum: 0 })),
     behindUpstream: Type.Optional(Type.Integer({ minimum: 0 })),
+    aheadOfDefault: Type.Optional(Type.Integer({ minimum: 0 })),
+    behindDefault: Type.Optional(Type.Integer({ minimum: 0 })),
     workflowSlug: Type.Optional(Type.String({ minLength: 1 })),
   },
   { additionalProperties: false },

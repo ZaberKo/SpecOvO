@@ -679,7 +679,7 @@ describe("Git Graph Schemas, Collector, Zero-Flicker Docx Sync & Event-Driven Wa
       nowIso: () => "2026-12-26T12:00:00.000Z",
     });
 
-    // Branches & upstream tracking & tags
+    // Branches & upstream tracking & divergence from default branch & tags
     const mainBr = snapshot.branches.find((b) => b.name === "main");
     expect(mainBr).toMatchObject({
       kind: "local",
@@ -688,11 +688,33 @@ describe("Git Graph Schemas, Collector, Zero-Flicker Docx Sync & Event-Driven Wa
       upstream: "origin/main",
       behindUpstream: 0,
     });
+    expect(mainBr?.aheadOfDefault).toBeUndefined();
+    expect(mainBr?.behindDefault).toBeUndefined();
     expect((mainBr?.aheadOfUpstream ?? 0) >= 4).toBe(true);
-    expect(snapshot.branches.some((b) => b.name === "dev" && b.kind === "local")).toBe(true);
-    expect(snapshot.branches.some((b) => b.name === "origin/main" && b.kind === "remote")).toBe(
-      true,
-    );
+
+    const devBr = snapshot.branches.find((b) => b.name === "dev");
+    expect(devBr).toMatchObject({
+      kind: "local",
+      isDefault: false,
+      aheadOfDefault: 1,
+      behindDefault: 6,
+    });
+
+    const originMainBr = snapshot.branches.find((b) => b.name === "origin/main");
+    expect(originMainBr).toMatchObject({
+      kind: "remote",
+      isDefault: false,
+      aheadOfDefault: 0,
+      behindDefault: 6,
+    });
+
+    const featFfBr = snapshot.branches.find((b) => b.name === "specovo/feat-ff");
+    expect(featFfBr).toMatchObject({
+      kind: "workflow",
+      workflowSlug: "feat-ff",
+      aheadOfDefault: 1,
+      behindDefault: 0,
+    });
     expect(snapshot.branches.some((b) => b.name === "origin/HEAD")).toBe(false);
     expect(
       snapshot.branches.some(
