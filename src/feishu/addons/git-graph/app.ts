@@ -1588,7 +1588,7 @@ export class GitGraphApp {
         ? CSS.escape(val)
         : val.replace(/["\\]/g, '\\$&');
     const rowId = trigger.dataset.rowId;
-    if (rowId) return `[data-row-id="${esc(rowId)}"]`;
+    if (rowId) return `.dag-row[data-row-id="${esc(rowId)}"]`;
     const wfSlug = trigger.dataset.workflowSlug;
     if (wfSlug) return `.worktree-card[data-workflow-slug="${esc(wfSlug)}"]`;
     const matrixRow = trigger.closest<HTMLElement>('[data-matrix-row-id]');

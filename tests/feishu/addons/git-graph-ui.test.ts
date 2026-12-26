@@ -512,6 +512,38 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         expect(liveState.capsuleStillExpanded).toBe(true);
         expect(liveState.featSearchText).toContain('4/5');
 
+        // 3b. Open drawer from a `.dag-row`, push a live snapshot re-rendering the DOM, close drawer,
+        // and assert focus restores to the re-rendered `.dag-row` (not SVG `<g>` or `BODY`).
+        const dagRowFocus = await evalJson<{
+          tag: string | null;
+          className: string;
+          rowId: string | null;
+        }>(`(async () => {
+          const dialog = document.querySelector('dialog.detail-drawer');
+          if (dialog?.open) {
+            dialog.close();
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const dagRow = document.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
+          dagRow?.click();
+          const thirdSnapshot = {
+            ...${JSON.stringify(updatedSnapshot)},
+            contentHash: 'live-updated-hash-002b',
+          };
+          window.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot(thirdSnapshot);
+          dialog?.close();
+          await new Promise((r) => setTimeout(r, 60));
+          const active = document.activeElement;
+          return {
+            tag: active?.tagName ?? null,
+            className: active?.className ?? '',
+            rowId: active?.getAttribute?.('data-row-id') ?? null,
+          };
+        })()`);
+        expect(dagRowFocus.tag).toBe('DIV');
+        expect(dagRowFocus.className).toContain('dag-row');
+        expect(dagRowFocus.rowId).toBe('worktree:fix-nav-header');
+
         // 4. Push hostile XSS + javascript: URL payload -> literal text only, zero script execution
         const xssPayload = '<img src=x onerror="window.__XSS_FIRED=1"><script>window.__XSS_FIRED=2</script>';
         const hostileSnapshot: GitGraphSnapshot = {
