@@ -1,77 +1,377 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="430" viewBox="0 0 960 430" role="img" aria-label="SpecOvO 3-Layer Architecture">
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="624" viewBox="0 0 1100 624" role="img" aria-label="SpecOvO Architecture">
   <defs>
-    <style>
-      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1.5; }
-      .band-title { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; }
-      .card { fill: #FFFFFF; stroke-width: 1.25; }
-      .card-title { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13.5px; font-weight: 700; fill: #0F172A; }
-      .card-sub { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11.5px; fill: #475569; }
-      .badge-text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11px; font-weight: 600; fill: #334155; }
-    </style>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748B" />
+    <!-- Subtle Engineering Dot Grid -->
+    <pattern id="dotGrid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#CBD5E1" opacity="0.48" />
+    </pattern>
+
+    <!-- Soft Ambient Glow -->
+    <radialGradient id="heroGlow" cx="50%" cy="42%" r="54%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.085" />
+      <stop offset="60%" stop-color="#8B5CF6" stop-opacity="0.025" />
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Clip Paths for Flush Top Accent Bars -->
+    <clipPath id="orchClip">
+      <rect x="40" y="146" width="1020" height="202" rx="18" />
+    </clipPath>
+
+    <!-- Cohesive Light-Studio Gradients -->
+    <linearGradient id="orchBorder" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="50%" stop-color="#7C3AED" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+
+    <linearGradient id="orchBadge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+
+    <linearGradient id="feishuBadge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#0EA5E9" />
+    </linearGradient>
+
+    <linearGradient id="subagentBadge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7C3AED" />
+      <stop offset="100%" stop-color="#A855F7" />
+    </linearGradient>
+
+    <linearGradient id="herdrBadge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#0EA5E9" />
+    </linearGradient>
+
+    <linearGradient id="repoBadge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155" />
+      <stop offset="100%" stop-color="#0F172A" />
+    </linearGradient>
+
+    <linearGradient id="stepGateBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F6F8FF" />
+      <stop offset="100%" stop-color="#EEF2FF" />
+    </linearGradient>
+
+    <linearGradient id="stepExecBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FAF7FF" />
+      <stop offset="100%" stop-color="#F5F0FF" />
+    </linearGradient>
+
+    <linearGradient id="stepNeutralBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F8FAFC" />
+    </linearGradient>
+
+    <linearGradient id="coderPaneBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F6FEFA" />
+      <stop offset="100%" stop-color="#ECFDF5" />
+    </linearGradient>
+
+    <linearGradient id="reviewerPaneBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F5FAFF" />
+      <stop offset="100%" stop-color="#EFF6FF" />
+    </linearGradient>
+
+    <!-- Soft Layered Shadows -->
+    <filter id="cardShadow" x="-8%" y="-12%" width="116%" height="132%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.05" />
+      <feDropShadow dx="0" dy="1" stdDeviation="2" flood-color="#0F172A" flood-opacity="0.035" />
+    </filter>
+
+    <filter id="heroShadow" x="-6%" y="-10%" width="112%" height="128%">
+      <feDropShadow dx="0" dy="10" stdDeviation="18" flood-color="#4F46E5" flood-opacity="0.085" />
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.045" />
+    </filter>
+
+    <!-- Arrow Markers -->
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B" />
     </marker>
+    <marker id="arrowSlateStart" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#64748B" />
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4F46E5" />
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7C3AED" />
+    </marker>
+    <marker id="arrowVioletStart" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#7C3AED" />
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669" />
+    </marker>
+
+    <style>
+      .f-sans { font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif; }
+      .f-mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .kicker { font-size: 10.5px; font-weight: 700; letter-spacing: 0.085em; }
+      .title-lg { font-size: 16px; font-weight: 700; fill: #0F172A; letter-spacing: -0.015em; }
+      .title-md { font-size: 14.5px; font-weight: 700; fill: #0F172A; letter-spacing: -0.01em; }
+      .title-sm { font-size: 13px; font-weight: 600; fill: #0F172A; }
+      .sub-md { font-size: 12px; font-weight: 450; fill: #64748B; }
+      .sub-sm { font-size: 11px; font-weight: 450; fill: #64748B; }
+      .pill-text { font-size: 10.5px; font-weight: 600; }
+      .edge-pill-text { font-size: 10.5px; font-weight: 600; fill: #475569; }
+    </style>
   </defs>
 
-  <rect class="bg" x="1" y="1" width="958" height="428" rx="16" />
+  <!-- Outer Studio Canvas -->
+  <rect x="1" y="1" width="1098" height="622" rx="20" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5" />
+  <rect x="2" y="2" width="1096" height="620" rx="19" fill="url(#dotGrid)" />
+  <rect x="2" y="2" width="1096" height="620" rx="19" fill="url(#heroGlow)" />
 
-  <!-- Layer 1: Feishu / Lark -->
-  <rect x="36" y="22" width="888" height="96" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.5" />
-  <text class="band-title" x="56" y="43" fill="#1D4ED8">1 · FEISHU / LARK COLLABORATION &amp; GOVERNANCE</text>
+  <!-- ================================================================== -->
+  <!-- TIER 1: FEISHU / LARK (SLEEK MINIMAL BAR)                          -->
+  <!-- ================================================================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="40" y="30" width="1020" height="68" rx="16" fill="#FFFFFF" stroke="#DBEAFE" stroke-width="1.25" />
+  </g>
+  <rect x="58" y="30" width="96" height="3" rx="1.5" fill="url(#feishuBadge)" />
 
-  <rect class="card" x="56" y="53" width="268" height="52" rx="8" stroke="#93C5FD" />
-  <text class="card-title" x="190" y="74" text-anchor="middle">Single Global Feishu Bot</text>
-  <text class="card-sub" x="190" y="93" text-anchor="middle">1 Group = 1 Repo · 3-Role Auth</text>
+  <!-- Feishu Brand Header -->
+  <rect x="60" y="46" width="36" height="36" rx="10" fill="url(#feishuBadge)" />
+  <path d="M 71 58 h 14 a 1.8 1.8 0 0 1 1.8 1.8 v 8 a 1.8 1.8 0 0 1 -1.8 1.8 h -8 l -4.2 3.5 v -3.5 h -1.8 a 1.8 1.8 0 0 1 -1.8 -1.8 v -8 a 1.8 1.8 0 0 1 1.8 -1.8 z"
+        fill="none" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+  <text class="f-sans title-lg" x="108" y="63">Feishu / Lark</text>
+  <text class="f-sans sub-md" x="108" y="79">Team collaboration surface · 1 project group = 1 repo</text>
 
-  <rect class="card" x="346" y="53" width="268" height="52" rx="8" stroke="#93C5FD" />
-  <text class="card-title" x="480" y="74" text-anchor="middle">TextFold Docs &amp; Thread Approvals</text>
-  <text class="card-sub" x="480" y="93" text-anchor="middle">Plan &amp; Acceptance · chat_tab Board Doc</text>
+  <!-- 3 Quiet Minimal Pills (tightly balanced, flush right to x=1036) -->
+  <rect x="700" y="49" width="102" height="30" rx="15" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <circle cx="718" cy="64" r="3.5" fill="#3B82F6" />
+  <text class="f-sans title-sm" x="729" y="68" font-size="12">Threads</text>
 
-  <rect class="card" x="636" y="53" width="268" height="52" rx="8" stroke="#93C5FD" />
-  <text class="card-title" x="770" y="74" text-anchor="middle">Linear CardKit 2.0 (5 Cards)</text>
-  <text class="card-sub" x="770" y="93" text-anchor="middle">Pinned Board · Nested Stream + [Stop]</text>
+  <rect x="812" y="49" width="114" height="30" rx="15" fill="#F5F7FF" stroke="#C7D2FE" stroke-width="1" />
+  <circle cx="830" cy="64" r="3.5" fill="#4F46E5" />
+  <text class="f-sans title-sm" x="841" y="68" font-size="12">Approvals</text>
 
-  <!-- Connector 1 <-> 2 -->
-  <line x1="480" y1="122" x2="480" y2="150" stroke="#64748B" stroke-width="1.75" marker-start="url(#arrow)" marker-end="url(#arrow)" />
-  <rect x="346" y="125" width="268" height="22" rx="11" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1" />
-  <text class="badge-text" x="480" y="140" text-anchor="middle">Single WSClient · Zero Public IP</text>
+  <rect x="936" y="49" width="100" height="30" rx="15" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <circle cx="954" cy="64" r="3.5" fill="#0EA5E9" />
+  <text class="f-sans title-sm" x="965" y="68" font-size="12">Board</text>
 
-  <!-- Layer 2: SpecOvO Daemon -->
-  <rect x="36" y="154" width="888" height="104" rx="12" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1.5" />
-  <text class="band-title" x="56" y="175" fill="#6D28D9">2 · SPECOVO LINUX SERVICE (PI-DURABLE WORKFLOW)</text>
+  <!-- ================================================================== -->
+  <!-- CONNECTOR TIER 1 <-> TIER 2 (FEISHU <-> ORCHESTRATOR)              -->
+  <!-- ================================================================== -->
+  <line x1="550" y1="102" x2="550" y2="142" stroke="#64748B" stroke-width="1.6"
+        marker-start="url(#arrowSlateStart)" marker-end="url(#arrowSlate)" />
+  <rect x="478" y="111" width="144" height="22" rx="11" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+  <text class="f-sans edge-pill-text" x="550" y="126" text-anchor="middle">Chat &amp; Approvals</text>
 
-  <rect class="card" x="56" y="186" width="268" height="58" rx="8" stroke="#C4B5FD" />
-  <text class="card-title" x="190" y="209" text-anchor="middle">Orchestrator (15 Skills)</text>
-  <text class="card-sub" x="190" y="228" text-anchor="middle">7 workflow · 8 lark-* · True-Idle Evict</text>
+  <!-- ================================================================== -->
+  <!-- TIER 2 (HERO): ORCHESTRATOR — OWNS SPEC-AS-SOURCE WORKFLOW         -->
+  <!-- ================================================================== -->
+  <g filter="url(#heroShadow)">
+    <rect x="40" y="146" width="1020" height="202" rx="18" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.5" />
+  </g>
+  <g clip-path="url(#orchClip)">
+    <rect x="40" y="146" width="1020" height="4.5" fill="url(#orchBorder)" />
+  </g>
 
-  <line x1="326" y1="215" x2="344" y2="215" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrow)" />
+  <!-- Orchestrator Header Row -->
+  <rect x="64" y="166" width="36" height="36" rx="10" fill="url(#orchBadge)" />
+  <circle cx="82" cy="184" r="3.5" fill="#FFFFFF" />
+  <circle cx="82" cy="174" r="1.8" fill="#C7D2FE" />
+  <circle cx="91" cy="188" r="1.8" fill="#C7D2FE" />
+  <circle cx="73" cy="188" r="1.8" fill="#C7D2FE" />
+  <path d="M 82 180.5 L 82 176 M 85 185.5 L 89.2 187.2 M 79 185.5 L 74.8 187.2" stroke="#E0E7FF" stroke-width="1.3" />
 
-  <rect class="card" x="346" y="186" width="268" height="58" rx="8" stroke="#C4B5FD" />
-  <text class="card-title" x="480" y="209" text-anchor="middle">Persistent Subagent (10 Skills)</text>
-  <text class="card-sub" x="480" y="228" text-anchor="middle">herdr · coding-harnesses · 8 lark-*</text>
+  <text class="f-sans title-lg" x="112" y="183">Orchestrator</text>
+  <rect x="220" y="168" width="212" height="22" rx="11" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1" />
+  <text class="f-sans kicker" x="326" y="182.5" text-anchor="middle" fill="#4338CA">SPEC-AS-SOURCE WORKFLOW</text>
+  <text class="f-sans sub-md" x="112" y="200">Persistent lead agent per thread · owns specs, human gates, delegation &amp; merges</text>
 
-  <rect class="card" x="636" y="186" width="268" height="58" rx="8" stroke="#C4B5FD" />
-  <text class="card-title" x="770" y="209" text-anchor="middle">~/.specovo (Local Truth)</text>
-  <text class="card-sub" x="770" y="228" text-anchor="middle">.env · durable/ · project/config.jsonc</text>
+  <rect x="826" y="170" width="208" height="24" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <circle cx="842" cy="182" r="3.5" fill="#6366F1" />
+  <text class="f-sans sub-sm" x="852" y="186" fill="#475569">Drives all 5 stages end-to-end</text>
 
-  <!-- Connector 2 -> 3 -->
-  <line x1="480" y1="262" x2="480" y2="290" stroke="#64748B" stroke-width="1.75" marker-start="url(#arrow)" marker-end="url(#arrow)" />
-  <rect x="340" y="265" width="280" height="22" rx="11" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1" />
-  <text class="badge-text" x="480" y="280" text-anchor="middle">herdr Socket · Per-Project bwrap Isolation</text>
+  <!-- 5-Step Workflow Track inside Orchestrator -->
+  <!-- Step 1: Grill -->
+  <rect x="64" y="220" width="170" height="84" rx="12" fill="url(#stepNeutralBg)" stroke="#CBD5E1" stroke-width="1.25" />
+  <rect x="78" y="233" width="26" height="18" rx="6" fill="#F1F5F9" />
+  <text class="f-mono" x="91" y="245.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#475569">01</text>
+  <text class="f-sans title-md" x="112" y="247">Grill</text>
+  <text class="f-sans sub-sm" x="78" y="271">Align intent, scope</text>
+  <text class="f-sans sub-sm" x="78" y="287">&amp; key trade-offs</text>
 
-  <!-- Layer 3: Outer Bwrap Sandbox -->
-  <rect x="36" y="294" width="888" height="112" rx="12" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.5" stroke-dasharray="6 3" />
-  <text class="band-title" x="56" y="315" fill="#047857">3 · LIGHTWEIGHT PER-PROJECT BWRAP SANDBOX + HERDR PANES</text>
+  <line x1="238" y1="262" x2="260" y2="262" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrowSlate)" />
 
-  <rect class="card" x="56" y="328" width="268" height="62" rx="8" stroke="#6EE7B7" />
-  <text class="card-title" x="190" y="352" text-anchor="middle">Coder Pane (herdr --session specovo)</text>
-  <text class="card-sub" x="190" y="372" text-anchor="middle">claude / codex / agy / pi · 6 Dev Skills</text>
+  <!-- Step 2: Plan -->
+  <rect x="264" y="220" width="170" height="84" rx="12" fill="url(#stepGateBg)" stroke="#A5B4FC" stroke-width="1.35" />
+  <rect x="278" y="233" width="26" height="18" rx="6" fill="#E0E7FF" />
+  <text class="f-mono" x="291" y="245.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#4338CA">02</text>
+  <text class="f-sans title-md" x="312" y="247">Plan</text>
+  <text class="f-sans sub-sm" x="278" y="271">Author delta specs</text>
+  <text class="f-sans sub-sm" x="278" y="287">&amp; task breakdown</text>
+  <line x1="349" y1="304" x2="349" y2="312" stroke="#818CF8" stroke-width="1.25" />
+  <rect x="292" y="312" width="114" height="22" rx="11" fill="#EEF2FF" stroke="#818CF8" stroke-width="1" />
+  <path d="M 304 323 l 2.4 2.4 l 4.4 -4.8" fill="none" stroke="#4338CA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+  <text class="f-sans pill-text" x="317" y="327" fill="#3730A3">Human Review</text>
 
-  <rect class="card" x="346" y="328" width="268" height="62" rx="8" stroke="#6EE7B7" />
-  <text class="card-title" x="480" y="352" text-anchor="middle">Reviewer Pane (Fresh Blank)</text>
-  <text class="card-sub" x="480" y="372" text-anchor="middle">Independent Audit · artifacts/ Proofs</text>
+  <line x1="438" y1="262" x2="460" y2="262" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrowSlate)" />
 
-  <rect class="card" x="636" y="328" width="268" height="62" rx="8" stroke="#94A3B8" />
-  <text class="card-title" x="770" y="352" text-anchor="middle">Target Repo (+ &lt;repo&gt;/spec/)</text>
-  <text class="card-sub" x="770" y="372" text-anchor="middle">Single Worktree · worktree repair</text>
+  <!-- Step 3: Apply -->
+  <rect x="464" y="220" width="170" height="84" rx="12" fill="url(#stepExecBg)" stroke="#C4B5FD" stroke-width="1.35" />
+  <rect x="478" y="233" width="26" height="18" rx="6" fill="#EDE9FE" />
+  <text class="f-mono" x="491" y="245.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#6D28D9">03</text>
+  <text class="f-sans title-md" x="512" y="247">Apply</text>
+  <text class="f-sans sub-sm" x="478" y="271">Delegate coding in</text>
+  <text class="f-sans sub-sm" x="478" y="287">isolated worktree</text>
+  <line x1="549" y1="304" x2="549" y2="348" stroke="#7C3AED" stroke-width="1.6" />
+  <circle cx="549" cy="304" r="3" fill="#7C3AED" />
+  <circle cx="549" cy="348" r="3.5" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.6" />
+
+  <line x1="638" y1="262" x2="660" y2="262" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrowSlate)" />
+
+  <!-- Step 4: Verify -->
+  <rect x="664" y="220" width="170" height="84" rx="12" fill="url(#stepGateBg)" stroke="#A5B4FC" stroke-width="1.35" />
+  <rect x="678" y="233" width="26" height="18" rx="6" fill="#E0E7FF" />
+  <text class="f-mono" x="691" y="245.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#4338CA">04</text>
+  <text class="f-sans title-md" x="712" y="247">Verify</text>
+  <text class="f-sans sub-sm" x="678" y="271">Independent live</text>
+  <text class="f-sans sub-sm" x="678" y="287">check &amp; proofs</text>
+  <line x1="749" y1="304" x2="749" y2="312" stroke="#818CF8" stroke-width="1.25" />
+  <rect x="681" y="312" width="136" height="22" rx="11" fill="#EEF2FF" stroke="#818CF8" stroke-width="1" />
+  <path d="M 693 323 l 2.4 2.4 l 4.4 -4.8" fill="none" stroke="#4338CA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+  <text class="f-sans pill-text" x="706" y="327" fill="#3730A3">Human Acceptance</text>
+  <line x1="749" y1="334" x2="749" y2="348" stroke="#7C3AED" stroke-width="1.5" stroke-dasharray="3 2.5" opacity="0.8" />
+  <circle cx="749" cy="348" r="3.2" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.5" />
+
+  <line x1="838" y1="262" x2="860" y2="262" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrowSlate)" />
+
+  <!-- Step 5: Sync -->
+  <rect x="864" y="220" width="170" height="84" rx="12" fill="url(#stepNeutralBg)" stroke="#CBD5E1" stroke-width="1.25" />
+  <rect x="878" y="233" width="26" height="18" rx="6" fill="#F1F5F9" />
+  <text class="f-mono" x="891" y="245.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#475569">05</text>
+  <text class="f-sans title-md" x="912" y="247">Sync</text>
+  <text class="f-sans sub-sm" x="878" y="271">Merge branch &amp;</text>
+  <text class="f-sans sub-sm" x="878" y="287">update living specs</text>
+  <line x1="949" y1="304" x2="949" y2="348" stroke="#4F46E5" stroke-width="1.6" />
+  <circle cx="949" cy="304" r="3" fill="#4F46E5" />
+  <circle cx="949" cy="348" r="3.5" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.6" />
+
+  <!-- ================================================================== -->
+  <!-- CONNECTORS TIER 2 -> TIER 3 (ZERO CROSSINGS, FULLY ANCHORED)       -->
+  <!-- ================================================================== -->
+  <path d="M 549 351.5 L 549 362 Q 549 372 539 372 L 176 372 Q 166 372 166 382 L 166 398"
+        fill="none" stroke="#7C3AED" stroke-width="1.65" marker-end="url(#arrowViolet)" />
+  <path d="M 749 351.5 L 749 362 Q 749 372 739 372 L 549 372"
+        fill="none" stroke="#7C3AED" stroke-width="1.6" stroke-dasharray="4 3" opacity="0.8" />
+  <rect x="266" y="361" width="192" height="22" rx="11" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1" />
+  <text class="f-sans pill-text" x="362" y="376" text-anchor="middle" fill="#6D28D9">Delegate Apply &amp; Verify ⇄</text>
+
+  <line x1="949" y1="351.5" x2="949" y2="398" stroke="#4F46E5" stroke-width="1.65" marker-end="url(#arrowIndigo)" />
+  <rect x="893" y="361" width="112" height="22" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1" />
+  <text class="f-sans pill-text" x="949" y="376" text-anchor="middle" fill="#4338CA">Merge &amp; Sync</text>
+
+  <!-- ================================================================== -->
+  <!-- TIER 3: COHESIVE LIGHT-STUDIO EXECUTION & REPOSITORY LAYER         -->
+  <!-- ================================================================== -->
+
+  <!-- MODULE A: SUBAGENTS (x=40..292, w=252, y=404..592) -->
+  <g filter="url(#cardShadow)">
+    <rect x="40" y="404" width="252" height="188" rx="16" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.35" />
+  </g>
+  <rect x="58" y="404" width="76" height="3" rx="1.5" fill="url(#subagentBadge)" />
+
+  <rect x="60" y="424" width="34" height="34" rx="9" fill="url(#subagentBadge)" />
+  <path d="M 77 434 l 8 4 l -8 4 l -8 -4 z M 69 442 l 8 4 l 8 -4 M 69 446 l 8 4 l 8 -4"
+        fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+
+  <text class="f-sans title-lg" x="104" y="440">Subagents</text>
+  <text class="f-sans sub-sm" x="104" y="456">Persistent Worker Agents</text>
+
+  <rect x="58" y="476" width="216" height="45" rx="10" fill="#FAF8FF" stroke="#EDE9FE" stroke-width="1" />
+  <text class="f-sans title-sm" x="72" y="495">Supervise Execution</text>
+  <text class="f-sans sub-sm" x="72" y="511">Steer coding &amp; fresh reviews</text>
+
+  <rect x="58" y="531" width="216" height="45" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <text class="f-sans title-sm" x="72" y="550">Protect Main Context</text>
+  <text class="f-sans sub-sm" x="72" y="566">Report concise results back</text>
+
+  <!-- Connector: Subagents <-> Herdr -->
+  <line x1="296" y1="498" x2="340" y2="498" stroke="#7C3AED" stroke-width="1.65"
+        marker-start="url(#arrowVioletStart)" marker-end="url(#arrowViolet)" />
+  <text class="f-sans pill-text" x="318" y="488" text-anchor="middle" fill="#6D28D9">drive</text>
+
+  <!-- MODULE B: HERDR (UNIFIED LIGHT STUDIO CARD, x=344..792, w=448, y=404..592) -->
+  <g filter="url(#cardShadow)">
+    <rect x="344" y="404" width="448" height="188" rx="16" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.35" />
+  </g>
+  <rect x="362" y="404" width="96" height="3" rx="1.5" fill="url(#herdrBadge)" />
+
+  <!-- Herdr Header -->
+  <rect x="364" y="424" width="34" height="34" rx="9" fill="url(#herdrBadge)" />
+  <path d="M 374 436 l 5 4.5 l -5 4.5 M 381.5 445 h 6.5" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+  <text class="f-sans title-lg" x="408" y="440">Herdr</text>
+  <text class="f-sans sub-sm" x="408" y="456">Interactive Coding Terminal Runtime</text>
+
+  <!-- Pane 1: Coder (x=362..562) -->
+  <rect x="362" y="472" width="200" height="68" rx="11" fill="url(#coderPaneBg)" stroke="#A7F3D0" stroke-width="1.2" />
+  <path d="M 376 489 l 4.5 3.8 l -4.5 3.8 M 383 496.6 h 5.5" fill="none" stroke="#059669" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+  <text class="f-sans title-md" x="396" y="497">Coder</text>
+  <rect x="500" y="483.5" width="50" height="17" rx="8.5" fill="#D1FAE5" stroke="#6EE7B7" stroke-width="0.9" />
+  <text class="f-mono" x="525" y="495" text-anchor="middle" font-size="9.5" font-weight="700" fill="#065F46">APPLY</text>
+  <text class="f-sans sub-sm" x="376" y="517">Implements spec &amp; tests</text>
+  <text class="f-sans sub-sm" x="376" y="531" fill="#94A3B8">Persistent workspace pane</text>
+
+  <!-- Pane 2: Reviewer (x=574..774) -->
+  <rect x="574" y="472" width="200" height="68" rx="11" fill="url(#reviewerPaneBg)" stroke="#BFDBFE" stroke-width="1.2" />
+  <circle cx="591" cy="492.5" r="5.5" fill="none" stroke="#0284C7" stroke-width="1.65" />
+  <path d="M 588.7 492.5 l 1.6 1.6 l 3.2 -3.3" fill="none" stroke="#0284C7" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" />
+  <text class="f-sans title-md" x="605" y="497">Reviewer</text>
+  <rect x="706" y="483.5" width="56" height="17" rx="8.5" fill="#E0F2FE" stroke="#7DD3FC" stroke-width="0.9" />
+  <text class="f-mono" x="734" y="495" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0369A1">VERIFY</text>
+  <text class="f-sans sub-sm" x="588" y="517">Fresh blind verification</text>
+  <text class="f-sans sub-sm" x="588" y="531" fill="#94A3B8">Clean isolated tab per round</text>
+
+  <!-- Harness Strip (Light Mode, flush right to x=774) -->
+  <text class="f-sans sub-sm" x="364" y="569" font-weight="600" fill="#64748B">Coding Agents</text>
+
+  <rect x="462" y="552" width="82" height="26" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" />
+  <circle cx="477" cy="565" r="3" fill="#F59E0B" />
+  <text class="f-mono" x="488" y="569" font-size="11" font-weight="600" fill="#1E293B">claude</text>
+
+  <rect x="554" y="552" width="78" height="26" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" />
+  <circle cx="569" cy="565" r="3" fill="#10B981" />
+  <text class="f-mono" x="580" y="569" font-size="11" font-weight="600" fill="#1E293B">codex</text>
+
+  <rect x="642" y="552" width="64" height="26" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" />
+  <circle cx="657" cy="565" r="3" fill="#0EA5E9" />
+  <text class="f-mono" x="668" y="569" font-size="11" font-weight="600" fill="#1E293B">agy</text>
+
+  <rect x="716" y="552" width="58" height="26" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" />
+  <circle cx="731" cy="565" r="3" fill="#8B5CF6" />
+  <text class="f-mono" x="742" y="569" font-size="11" font-weight="600" fill="#1E293B">pi</text>
+
+  <!-- Connector: Herdr -> Target Repo -->
+  <line x1="796" y1="498" x2="834" y2="498" stroke="#059669" stroke-width="1.65" marker-end="url(#arrowEmerald)" />
+  <text class="f-sans pill-text" x="815" y="488" text-anchor="middle" fill="#047857">code</text>
+
+  <!-- MODULE C: TARGET REPO (x=838..1060, w=222, y=404..592) -->
+  <g filter="url(#cardShadow)">
+    <rect x="838" y="404" width="222" height="188" rx="16" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.35" />
+  </g>
+  <rect x="856" y="404" width="76" height="3" rx="1.5" fill="#475569" />
+
+  <rect x="858" y="424" width="34" height="34" rx="9" fill="url(#repoBadge)" />
+  <circle cx="870" cy="435" r="2.2" fill="none" stroke="#FFFFFF" stroke-width="1.6" />
+  <circle cx="870" cy="447" r="2.2" fill="none" stroke="#FFFFFF" stroke-width="1.6" />
+  <circle cx="881" cy="438" r="2.2" fill="none" stroke="#FFFFFF" stroke-width="1.6" />
+  <path d="M 870 437.5 v 7 M 870 445 c 0 -4 11 -2 11 -5" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" />
+
+  <text class="f-sans title-lg" x="902" y="440">Target Repo</text>
+  <text class="f-sans sub-sm" x="902" y="456">Single Git Tree</text>
+
+  <rect x="856" y="476" width="186" height="45" rx="10" fill="#F5F7FF" stroke="#C7D2FE" stroke-width="1" />
+  <circle cx="871" cy="494" r="3.5" fill="#4F46E5" />
+  <text class="f-mono" x="882" y="498" font-size="12.5" font-weight="700" fill="#1E293B">spec/</text>
+  <text class="f-sans sub-sm" x="870" y="513">Living specs &amp; changes</text>
+
+  <rect x="856" y="531" width="186" height="45" rx="10" fill="#F0FDF4" stroke="#BBF7D0" stroke-width="1" />
+  <circle cx="871" cy="549" r="3.5" fill="#059669" />
+  <text class="f-sans title-sm" x="882" y="553">Code &amp; Worktrees</text>
+  <text class="f-sans sub-sm" x="870" y="568">Isolated per-flow branches</text>
 </svg>

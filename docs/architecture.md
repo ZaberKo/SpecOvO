@@ -64,7 +64,7 @@ Workflows are driven explicitly by `Orchestrator` through the flat internal `spe
    [2. Plan]               `Orchestrator` runs `specovo-bot stage plan`, drafts `<worktree>/spec/changes/<slug>/`
           │                (`proposal.md`, `specs/**`, `tasks.md`), and runs `specovo-bot card approval --phase plan --file <json>`
           │                -> single-page folded Plan Review Cloud Doc + in-thread TextFold Approval Card.
-          │                Any bound-group member ticks yellow items & clicks [ Approve ] (or confirms in-thread)
+          │                Any bound-group member clicks [ Approve ] (or confirms / requests changes in-thread)
           │                -> wakes Orchestrator with `[System Approval Verified]` (queued cleanly if thread is busy).
           ▼
    [3. Apply]              `Orchestrator` runs `specovo-bot stage apply` (pre-provisioning `$SPECOVO_HERDR_*` handles)
@@ -128,7 +128,7 @@ All permission gates run as deterministic backend TypeScript `operator.open_id` 
 
 - **`Global Admin`** (`feishu.jsonc` `globalAdmins`): Bot DM (`/claim <token>`, `Global Config Card`, DM `Project Config Card`, global status, DM `finish --abandon`).
 - **Group `Maintainer`** (Feishu Group Owner + Group Admins, queried live even in unbound groups): Unbound-group `init` and `Project Config Card` save/reset (plus equal bound-group developer authority).
-- **Group `Member`**: Equal trusted developer alongside `Maintainer`s across all bound-group sub-threads, Approval Card `[ Approve ]` / `[ Submit Changes ]`, `specovo-bot` workflow commands, `[ Abandon ]`, `[ Retry ]`, and 2-step `[ Revert ]`.
+- **Group `Member`**: Equal trusted developer alongside `Maintainer`s across all bound-group sub-threads, 1-click Approval Card `[ Approve ]` / 2-step `🔴` override / thread-native feedback, `specovo-bot` workflow commands, `[ Abandon ]`, `[ Retry ]`, and 2-step `[ Revert ]`.
 
 **Five headerless pure-white Linear-grade CardKit 2.0 cards (`"schema": "2.0"`, rounded bordered `interactive_container`, inline Markdown `<text_tag>` pills, `ud_icon` icons, `column_set` alignment, `notation` metadata):**
 
@@ -136,7 +136,7 @@ All permission gates run as deterministic backend TypeScript `operator.open_id` 
 2. **`ConfigCard` (`Global` & `Project`)**: Unified 4-role single form (`Orchestrator`, `Subagent`, `Coder`, `Reviewer`) with `auth.json`-filtered `provider/model` dropdowns and expandable Advanced `idleTimeoutMinutes` / `herdrIdleTimeoutMinutes` inputs. `Global Config Card` runs in Bot DM (`Global Admin`-only -> `~/.specovo/config.jsonc`); clicking `[ Config ]` on the pinned `Project Board` posts a dismissible (`[ Close ]`) `Project Config Card` directly in main group chat, while `specovo-bot card config` inside a thread replies in-thread (`Maintainer`-only save/reset -> `projects/<project>/config.jsonc`).
 3. **`ProjectDashboardCard`**: Single canonical pinned board in main group chat per bound group (with `im.v1.pins` deduplication and persisted `dashboardTopNoticeMessageId` preventing repeat `"clipped content to top."` notices) + DM preview; rounded bordered workflow rows with `Active · N` / `Review · N` / `History · N` tabs, `[ Board ↗ ]` linking the auto-synced **Project Board Cloud Doc** mounted on the group's top **`chat_tab`** (`boardDocToken` / `boardChatTabId`), `[ Config ]`, `[ Refresh ]`, and bound-group member 2-step `[ Abandon ]` / 2-step single-repo `[ Revert ]`.
 4. **`ThreadProgressCard` (Workflow Card)**: Single in-place vertical 5-verb stepper (`Grill`, `Plan`, `Apply`, `Verify`, `Sync`) auto-`Pin`ned on `Grill` and `Unpin`ned on `Merged` / `Abandoned`, with ~30s elapsed heartbeat, collapsible `tasks.md` checklist (snapshotted before teardown onto the green-bordered `Merged` card), `[ Review Doc ↗ ]`, `[ Retry ]`, and single-row 2-step `[ Abandon ]` -> `[ Confirm ]` / `[ Cancel ]` (paired with a main-chat **Merged Delivery broadcast card** on `specovo-bot finish`).
-5. **`ApprovalCard` (in-thread)**: Separate in-thread timeline instances for `plan` and `acceptance`, driven alongside the single-page folded Review Cloud Doc from one `--file <json>` `ReviewSubmissionSchema` payload; built-in TextFold zoom (`[ Points | Brief | Full ]`, defaulting to risk-asymmetric `Brief` while preserving ticked `🟡` `checker` state), bound-group member `[ Approve ]` waking `Orchestrator` (`[System Approval Verified]`, queued cleanly behind any busy run until quiescence), inline feedback `input` + `[ Submit Changes ]` bundling Cloud Doc selection comments (`[System Revision Requested]`), and automatic in-place `Superseded by Round <N>` / `Closed` locking.
+5. **`ApprovalCard` (in-thread)**: Separate in-thread timeline instances for `plan` and `acceptance`, driven alongside the single-page folded Review Cloud Doc from one `--file <json>` `ReviewSubmissionSchema` payload; built-in TextFold zoom (`[ Points | Brief | Full ]`, numbered `1..N` `🟡` items with zero checkboxes or card text inputs), bound-group member 1-click `[ Approve ]` or 2-step inline `🔴` `[ Override & Approve... ]` waking `Orchestrator` (`[System Approval Verified]`, queued cleanly behind any busy run until quiescence), natural thread feedback automatically attaching unresolved Review Cloud Doc comments, and automatic in-place `Superseded by Round <N>` / `Closed` locking.
 
 ---
 
