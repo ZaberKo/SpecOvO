@@ -17,6 +17,7 @@ import {
 
 export interface BridgeCallbacks {
   onSnapshot: (snapshot: GitGraphSnapshot, source: 'initial' | 'live') => void;
+  onWaiting?: (reason: 'syncing' | 'timeout') => void;
   onDarkMode: (isDark: boolean) => void;
   onLocale: (locale: UiLocale) => void;
   getUiState?: () => {
@@ -52,8 +53,22 @@ declare global {
   }
 }
 
-const HANDSHAKE_TIMEOUT_MS = 1200;
+const FEISHU_HANDSHAKE_TIMEOUT_MS = 8000;
 const DOC_CHANGE_DEBOUNCE_MS = 120;
+
+function hasFeishuBlockitDescriptor(): boolean {
+  try {
+    const raw = window.name;
+    if (!raw || !raw.trim().startsWith('{')) return false;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const hasBlockType =
+      typeof parsed.blockTypeId === 'string' || typeof parsed.blockTypeID === 'string';
+    const hasChannel = typeof parsed.channel === 'string' && parsed.channel.length > 0;
+    return hasBlockType && hasChannel;
+  } catch {
+    return false;
+  }
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -222,35 +237,39 @@ export async function initializeHostBridge(callbacks: BridgeCallbacks): Promise<
   };
 
   if (inIframe && !forcePreview) {
+    const isFeishuHost = hasFeishuBlockitDescriptor();
+    const handshakeTimeoutMs = FEISHU_HANDSHAKE_TIMEOUT_MS;
     let client: BlockitClient | null = null;
     try {
       client = new BlockitClient();
       const api = client.initAPI();
 
-      await withTimeout(api.LifeCycle.notifyAppReady(), HANDSHAKE_TIMEOUT_MS);
-      const docRef = await withTimeout(api.getActiveDocumentRef(), HANDSHAKE_TIMEOUT_MS);
+      await withTimeout(api.LifeCycle.notifyAppReady(), handshakeTimeoutMs);
+      const docRef = await withTimeout(api.getActiveDocumentRef(), handshakeTimeoutMs);
 
       registerWindowHarness('feishu');
 
       // Initial theme and language detection
       try {
-        const isDark = await withTimeout(api.Env.DarkMode.getIsDarkMode(), HANDSHAKE_TIMEOUT_MS);
+        const isDark = await withTimeout(api.Env.DarkMode.getIsDarkMode(), handshakeTimeoutMs);
         callbacks.onDarkMode(Boolean(isDark));
       } catch {
         callbacks.onDarkMode(window.matchMedia('(prefers-color-scheme: dark)').matches);
       }
 
       try {
-        const lang = await withTimeout(api.Env.Language.getLanguage(), HANDSHAKE_TIMEOUT_MS);
+        const lang = await withTimeout(api.Env.Language.getLanguage(), handshakeTimeoutMs);
         callbacks.onLocale(normalizeLocale(lang));
       } catch {
         callbacks.onLocale(normalizeLocale(navigator.language));
       }
 
-      // Initial snapshot read
+      // Initial snapshot read (never fabricate demo data inside a real Feishu Doc)
       const initial = await readSnapshotFromDocument(api, docRef);
       if (initial) {
         emitSnapshot(initial, 'initial');
+      } else {
+        callbacks.onWaiting?.('syncing');
       }
 
       // Debounced live document & record updates
@@ -332,7 +351,38 @@ export async function initializeHostBridge(callbacks: BridgeCallbacks): Promise<
       };
     } catch {
       client?.destroy();
-      // Fall through gracefully into standalone preview mode
+      // Never inject fake DEMO_GIT_GRAPH_SNAPSHOT data inside a non-preview Feishu/iframe host.
+      registerWindowHarness(isFeishuHost ? 'feishu' : 'standalone');
+      const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+      callbacks.onDarkMode(mediaQuery.matches);
+      const handleMediaChange = (event: MediaQueryListEvent): void => {
+        callbacks.onDarkMode(event.matches);
+      };
+      mediaQuery.addEventListener('change', handleMediaChange);
+      callbacks.onLocale(normalizeLocale(params.get('lang') ?? navigator.language));
+
+      const injected = window.__SPECOVO_INITIAL_SNAPSHOT__
+        ? parseGitGraphSnapshot(window.__SPECOVO_INITIAL_SNAPSHOT__)
+        : null;
+      if (injected) {
+        emitSnapshot(injected, 'initial');
+      } else {
+        callbacks.onWaiting?.('timeout');
+      }
+
+      return {
+        mode: isFeishuHost ? 'feishu' : 'standalone',
+        updateHeight: (): void => {},
+        toggleFullscreen: async (): Promise<boolean> => false,
+        openExternalUrl: async (url: string): Promise<boolean> => {
+          if (!isSafeExternalUrl(url)) return false;
+          window.open(url, '_blank', 'noopener,noreferrer');
+          return true;
+        },
+        destroy: (): void => {
+          mediaQuery.removeEventListener('change', handleMediaChange);
+        },
+      };
     }
   }
 

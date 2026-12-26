@@ -215,6 +215,8 @@ export function createDaemonWorkflowHandlers(
       },
     });
 
+    let gitGraphWatcherRef: ProjectGitGraphWatcher | undefined;
+
     const dashboardController = new ProjectDashboardController({
       store: ctx.store,
       getClient,
@@ -234,12 +236,19 @@ export function createDaemonWorkflowHandlers(
         await runtimeRef.gate.abandonTask(projectId, taskSlug, operatorId, {
           deferOutboundSync: true,
         });
+        gitGraphWatcherRef?.watchProject(projectId);
       },
       onPairedRevert: async (request) => {
         if (!runtimeRef) {
           return { ok: false, reason: 'Workflow runtime is not ready yet.' };
         }
-        return runtimeRef.gate.revertMergedTask(request, { deferOutboundSync: true });
+        const result = await runtimeRef.gate.revertMergedTask(request, {
+          deferOutboundSync: true,
+        });
+        if (result.ok) {
+          gitGraphWatcherRef?.watchProject(request.projectId);
+        }
+        return result;
       },
     });
 
@@ -258,6 +267,7 @@ export function createDaemonWorkflowHandlers(
         : {}),
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
+    gitGraphWatcherRef = gitGraphWatcher;
     const botControl = new BotControlServer({
       store: ctx.store,
       configPanel,

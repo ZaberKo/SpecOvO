@@ -65,6 +65,8 @@ interface CopyStrings {
   vsUpstreamLabel: string;
   emptyRepoTitle: string;
   emptyRepoBody: string;
+  waitingHostTitle: string;
+  waitingHostBody: string;
   emptyFilterTitle: string;
   emptyFilterBody: string;
   truncatedHistoryNotice: string;
@@ -138,6 +140,8 @@ const I18N: Record<UiLocale, CopyStrings> = {
     vsUpstreamLabel: 'Upstream sync',
     emptyRepoTitle: 'Repository has no commits yet',
     emptyRepoBody: 'Make your first commit or start a SpecOvO workflow in Feishu to populate the interactive Git Graph.',
+    waitingHostTitle: 'Waiting for Project Board Git Graph sync',
+    waitingHostBody: 'SpecOvO will populate the live Git Graph automatically once the Project Board data block is synchronized.',
     emptyFilterTitle: 'No matching branches, workflows, or commits',
     emptyFilterBody: 'Try clearing the search query or switching back to the All filter.',
     truncatedHistoryNotice: 'Showing the most recent commits and all active branches/worktrees to stay within Feishu Docs payload limits.',
@@ -209,6 +213,8 @@ const I18N: Record<UiLocale, CopyStrings> = {
     vsUpstreamLabel: '上游同步',
     emptyRepoTitle: '当前仓库暂无提交记录',
     emptyRepoBody: '完成首次提交或在飞书群中启动 SpecOvO 工作流后，此处将自动呈现交互式 Git 拓扑图。',
+    waitingHostTitle: '正在等待项目看板 Git 拓扑数据同步',
+    waitingHostBody: 'SpecOvO 完成项目看板数据块同步后，此处将自动呈现最新分支与工作树状态。',
     emptyFilterTitle: '没有匹配的分支、工作流或提交',
     emptyFilterBody: '请尝试清空搜索关键词，或切换回“全部”视图。',
     truncatedHistoryNotice: '为满足飞书文档块体积限制，已优先保留全部分支、活跃工作树与近期提交历史。',
@@ -333,6 +339,7 @@ export class GitGraphApp {
   private dagEdgeEls: SVGElement[] = [];
   private dagNodeEls = new Map<string, SVGElement>();
   private lastTriggerEl: HTMLElement | null = null;
+  private lastTriggerSelector: string | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(root: HTMLElement) {
@@ -371,6 +378,11 @@ export class GitGraphApp {
           this.triggerSyncPulse();
         }
         this.renderAll(source === 'live');
+      },
+      onWaiting: () => {
+        if (!this.snapshot) {
+          this.renderAll(false);
+        }
       },
       onDarkMode: (isDark) => {
         this.hostDarkMode = isDark;
@@ -481,9 +493,14 @@ export class GitGraphApp {
       this.selectedItem = null;
       this.updateSelectedRowStyles();
       const trigger = this.lastTriggerEl;
+      const selector = this.lastTriggerSelector;
       this.lastTriggerEl = null;
+      this.lastTriggerSelector = null;
       if (trigger && trigger.isConnected) {
         trigger.focus();
+      } else if (selector) {
+        const rebound = this.root.querySelector<HTMLElement>(selector);
+        rebound?.focus();
       }
     });
   }
@@ -797,7 +814,19 @@ export class GitGraphApp {
   private renderMain(): void {
     const snap = this.snapshot;
     if (!snap) {
-      clear(this.mainHost);
+      this.mainHost.replaceChildren(
+        el(
+          'section',
+          { className: 'dag-panel' },
+          el(
+            'div',
+            { className: 'empty-state' },
+            icon('folder-git', 28),
+            el('h2', { className: 'empty-state-title', text: this.t.waitingHostTitle }),
+            el('p', { className: 'empty-state-body', text: this.t.waitingHostBody }),
+          ),
+        ),
+      );
       return;
     }
 
@@ -1553,9 +1582,26 @@ export class GitGraphApp {
     }
   }
 
+  private computeTriggerSelector(trigger: HTMLElement): string | null {
+    const esc = (val: string): string =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(val)
+        : val.replace(/["\\]/g, '\\$&');
+    const rowId = trigger.dataset.rowId;
+    if (rowId) return `[data-row-id="${esc(rowId)}"]`;
+    const wfSlug = trigger.dataset.workflowSlug;
+    if (wfSlug) return `.worktree-card[data-workflow-slug="${esc(wfSlug)}"]`;
+    const matrixRow = trigger.closest<HTMLElement>('[data-matrix-row-id]');
+    if (matrixRow?.dataset.matrixRowId) {
+      return `[data-matrix-row-id="${esc(matrixRow.dataset.matrixRowId)}"] .matrix-inspect-btn`;
+    }
+    return null;
+  }
+
   private openDrawer(item: SelectedItem, trigger: HTMLElement): void {
     this.selectedItem = item;
     this.lastTriggerEl = trigger;
+    this.lastTriggerSelector = this.computeTriggerSelector(trigger);
     this.renderDrawerContents(item);
     this.updateSelectedRowStyles();
     if (!this.drawerDialog.open) {

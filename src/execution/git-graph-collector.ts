@@ -138,15 +138,12 @@ function createHostPathSanitizer(
       return undefined;
     }
     const clean = segments.join('/');
-    // Never leak specovoHome or OS home path prefixes.
+    // Never leak specovoHome, repoPath, or host OS home path prefixes.
     for (const prefix of prefixes) {
       const posixPrefix = prefix.replace(/\\/g, '/').replace(/^\/+/, '');
       if (posixPrefix && (clean === posixPrefix || clean.startsWith(`${posixPrefix}/`))) {
         return undefined;
       }
-    }
-    if (/^(?:home|Users|root|tmp)\//.test(clean)) {
-      return undefined;
     }
     return clean;
   };
@@ -232,7 +229,7 @@ async function collectWorktreeDirtyFiles(
   worktreePath: string,
   sanitizer: HostPathSanitizer,
 ): Promise<GitGraphFileChange[]> {
-  const res = await runGit(worktreePath, ['status', '--porcelain=v1', '-z'], {
+  const res = await runGit(worktreePath, ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-z'], {
     allowFailure: true,
   });
   if (res.exitCode !== 0 || !res.stdout) {
@@ -375,7 +372,7 @@ async function probeReadOnlyMergeConflicts(
   // Primary: Git >= 2.38 100% read-only in-memory merge-tree (`--write-tree --name-only --no-messages`).
   let res = await runGit(
     repoPath,
-    ['merge-tree', '--write-tree', '--name-only', '--no-messages', targetSha, headSha],
+    ['-c', 'core.quotePath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', targetSha, headSha],
     { allowFailure: true },
   );
   if (res.exitCode === 0) {
@@ -390,7 +387,7 @@ async function probeReadOnlyMergeConflicts(
   if (isUnsupportedMergeTreeFlag(res.stderr, res.exitCode)) {
     res = await runGit(
       repoPath,
-      ['merge-tree', '--write-tree', '--name-only', targetSha, headSha],
+      ['-c', 'core.quotePath=false', 'merge-tree', '--write-tree', '--name-only', targetSha, headSha],
       { allowFailure: true },
     );
     if (res.exitCode === 0) {
@@ -411,10 +408,10 @@ async function probeReadOnlyMergeConflicts(
     return { status: 'unknown', conflictFiles: [] };
   }
   const [targetDiff, headDiff] = await Promise.all([
-    runGit(repoPath, ['diff', '--name-only', `${mergeBase}..${targetSha}`], {
+    runGit(repoPath, ['-c', 'core.quotePath=false', 'diff', '--name-only', `${mergeBase}..${targetSha}`], {
       allowFailure: true,
     }),
-    runGit(repoPath, ['diff', '--name-only', `${mergeBase}..${headSha}`], {
+    runGit(repoPath, ['-c', 'core.quotePath=false', 'diff', '--name-only', `${mergeBase}..${headSha}`], {
       allowFailure: true,
     }),
   ]);
@@ -473,6 +470,8 @@ async function collectTopologicalCommits(
   const limit = maxCommits + 1;
 
   const baseNameStatusArgs = [
+    '-c',
+    'core.quotePath=false',
     'log',
     '--topo-order',
     '--date-order',
@@ -502,6 +501,8 @@ async function collectTopologicalCommits(
 
   // Also gather additions/deletions per file via `--numstat`.
   const numstatArgs = [
+    '-c',
+    'core.quotePath=false',
     'log',
     '--topo-order',
     '--date-order',
@@ -1170,7 +1171,7 @@ export async function collectProjectGitGraphSnapshot(
           }
           const diffRes = await runGit(
             repoPath,
-            ['diff', '--name-only', `${spanBase}..${headSha}`],
+            ['-c', 'core.quotePath=false', 'diff', '--name-only', `${spanBase}..${headSha}`],
             { allowFailure: true },
           );
           if (diffRes.exitCode === 0) {

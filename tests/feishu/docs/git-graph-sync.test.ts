@@ -1079,4 +1079,50 @@ describe("Git Graph Schemas, Collector, Zero-Flicker Docx Sync & Event-Driven Wa
     expect(built.dataTempBlockId).toBeUndefined();
     expect(built.blocks.some((b) => b.block_type === DocxBlockType.AddOns)).toBe(false);
   });
+
+  it("preserves repo-relative home/ and non-ASCII filenames and rebuilds add_ons when gitGraphAddonComponentTypeId migrates", async () => {
+    const { store, repoDir, projectName } = createSeededGitProject({
+      addonComponentTypeId: "blk_old_component_01",
+    });
+    await runGit(repoDir, ["init", "-b", "main"]);
+    await runGit(repoDir, ["config", "user.name", "Spec Tester"]);
+    await runGit(repoDir, ["config", "user.email", "tester@example.com"]);
+    fs.mkdirSync(path.join(repoDir, "home"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "home/index.ts"), "export const home = true;\n");
+    fs.writeFileSync(path.join(repoDir, "docs/说明.md"), "# 中文说明\n");
+    await runGit(repoDir, ["add", "."]);
+    await runGit(repoDir, ["commit", "-m", "feat: add home module and localized doc"]);
+
+    const snapshot = await collectProjectGitGraphSnapshot({ store, projectId: projectName });
+    const files = snapshot.commits[0]?.files?.map((f) => f.path) ?? [];
+    expect(files).toContain("home/index.ts");
+    expect(files).toContain("docs/说明.md");
+    expect(JSON.stringify(snapshot)).not.toContain("/tmp/");
+    expect(JSON.stringify(snapshot)).not.toContain("/home/");
+
+    const mock = createStatefulDocxMockClient();
+    const syncer = new ProjectBoardDocSynchronizer({
+      store,
+      getClient: () => mock.client,
+      nowIso: () => "2026-12-27T05:00:00.000Z",
+    });
+    const first = await syncer.syncProjectBoard(projectName);
+    expect(first.boardAddonBlockId).toBeTruthy();
+
+    // Migrate `gitGraphAddonComponentTypeId` to a new component ID and verify rebuild replaces the old add_ons block.
+    const feishuCfg = store.readFeishuConfig();
+    store.writeFeishuConfig({
+      ...feishuCfg,
+      gitGraphAddonComponentTypeId: "blk_new_component_02",
+    });
+    const second = await syncer.syncProjectBoard(projectName);
+    expect(second.boardAddonBlockId).toBeTruthy();
+    expect(second.boardAddonBlockId).not.toBe(first.boardAddonBlockId);
+    const liveBlocks = mock.docs.get(second.boardDocToken)?.blocks;
+    const newAddonBlock = second.boardAddonBlockId
+      ? liveBlocks?.get(second.boardAddonBlockId)
+      : undefined;
+    expect(newAddonBlock?.add_ons?.component_type_id).toBe("blk_new_component_02");
+  });
 });

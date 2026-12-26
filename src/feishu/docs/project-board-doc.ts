@@ -899,6 +899,24 @@ export class ProjectBoardDocSynchronizer {
       return undefined;
     }
 
+    // Verify that the live add_ons block still matches the configured `component_type_id`
+    // (if the operator migrated `gitGraphAddonComponentTypeId`, rebuild with the new component).
+    try {
+      const addonBlockRes = await params.client.docx.documentBlock.get({
+        path: {
+          document_id: params.boardDocToken,
+          block_id: params.existingAddonBlockId,
+        },
+      });
+      const liveComponentTypeId =
+        addonBlockRes?.data?.block?.add_ons?.component_type_id?.trim();
+      if (liveComponentTypeId && liveComponentTypeId !== params.componentTypeId) {
+        return undefined;
+      }
+    } catch {
+      // Best-effort check: if block inspection is unsupported, keep existing preservation behavior.
+    }
+
     const builtAddonIdx = params.built.rootBlockIds.indexOf(params.built.addonTempBlockId);
     const builtDataIdx = params.built.rootBlockIds.indexOf(params.built.dataTempBlockId);
     if (builtAddonIdx < 0 || builtDataIdx <= builtAddonIdx) {

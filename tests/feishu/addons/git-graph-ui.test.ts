@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -21,7 +22,53 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 const addonSrcDir = path.join(repoRoot, 'src', 'feishu', 'addons', 'git-graph');
 const addonDistDir = path.join(repoRoot, 'dist', 'addons', 'feishu-git-graph');
-const CHROMIUM_BIN = '/home/zaber/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome';
+function resolveChromiumBinary(): string | undefined {
+  for (const envVar of ['CHROMIUM_BIN', 'PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH']) {
+    const candidate = process.env[envVar]?.trim();
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  const playwrightCacheRoot =
+    process.env.PLAYWRIGHT_BROWSERS_PATH?.trim() ||
+    path.join(os.homedir(), '.cache', 'ms-playwright');
+  if (fs.existsSync(playwrightCacheRoot)) {
+    try {
+      const chromiumDirs = fs
+        .readdirSync(playwrightCacheRoot)
+        .filter((name) => /^chromium-\d+$/.test(name))
+        .sort((a, b) => {
+          const revA = Number.parseInt(a.slice('chromium-'.length), 10);
+          const revB = Number.parseInt(b.slice('chromium-'.length), 10);
+          return revB - revA;
+        });
+      for (const dir of chromiumDirs) {
+        for (const rel of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
+          const candidate = path.join(playwrightCacheRoot, dir, rel);
+          if (fs.existsSync(candidate)) {
+            return candidate;
+          }
+        }
+      }
+    } catch {
+      // Fall through to PATH lookup
+    }
+  }
+
+  const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  for (const bin of ['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable']) {
+    for (const dir of pathDirs) {
+      const candidate = path.join(dir, bin);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+const CHROMIUM_BIN = resolveChromiumBinary();
 
 const FORBIDDEN_SINK_RE = /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/;
 
@@ -261,7 +308,7 @@ async function startStaticServer(dir: string): Promise<{ server: http.Server; ur
 
 async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpClient }> {
   const proc = spawn(
-    CHROMIUM_BIN,
+    CHROMIUM_BIN!,
     [
       '--headless=new',
       '--no-sandbox',
@@ -375,7 +422,7 @@ async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpC
   };
 }
 
-describe.skipIf(!fs.existsSync(CHROMIUM_BIN))(
+describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
   'Git Graph Add-on live Chromium DOM, XSS & state-preservation verification',
   () => {
     it('renders DAG, preserves open drawer & expanded capsule on live pushSnapshot, and neutralizes XSS/javascript: payloads', async () => {
