@@ -10,6 +10,8 @@ import type {
 
 export type GraphRowKind = 'worktree' | 'capsule' | 'commit';
 
+export type MatrixReadinessStatus = GitGraphMergeStatus | 'diverged' | 'behind';
+
 export interface GraphRow {
   id: string;
   kind: GraphRowKind;
@@ -19,6 +21,7 @@ export interface GraphRow {
   isVirtualTip?: boolean;
   isExpanded?: boolean;
   capsuleParentSlug?: string;
+  capsuleMemberLast?: boolean;
   commit?: GitGraphCommitNode;
   workflow?: GitGraphWorkflowItem;
   constituentCommits?: GitGraphCommitNode[];
@@ -75,7 +78,7 @@ export interface BranchMatrixRow {
   targetBranch?: string;
   aheadCount?: number;
   behindCount?: number;
-  mergeStatus?: GitGraphMergeStatus;
+  mergeStatus?: MatrixReadinessStatus;
   conflictFiles: string[];
   overlappingSlugs: string[];
   overlappingFiles: string[];
@@ -87,6 +90,8 @@ export interface BranchMatrixRow {
   upstream?: string;
   aheadOfUpstream?: number;
   behindUpstream?: number;
+  aheadOfDefault?: number;
+  behindDefault?: number;
   workflow?: GitGraphWorkflowItem;
   branch?: GitGraphBranchInfo;
 }
@@ -100,13 +105,14 @@ interface InternalNode {
   isVirtualTip?: boolean;
   isExpanded?: boolean;
   capsuleParentSlug?: string;
+  capsuleMemberLast?: boolean;
   primarySha?: string;
   parentShas: string[];
   isTrunk: boolean;
   timestampMs: number;
 }
 
-const LANE_COLOR_COUNT = 7;
+const CLEAN_ACTIVE_LANE_PALETTE = [2, 6, 4] as const;
 
 function parseTimestampMs(iso: string | undefined): number {
   if (!iso) return 0;
@@ -114,13 +120,64 @@ function parseTimestampMs(iso: string | undefined): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function stableHashIndex(key: string): number {
+function pickFromPalette(key: string, palette: readonly number[]): number {
   let h = 2166136261;
   for (let i = 0; i < key.length; i += 1) {
     h ^= key.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return (Math.abs(h) % (LANE_COLOR_COUNT - 1)) + 1;
+  return palette[Math.abs(h) % palette.length]!;
+}
+
+/**
+ * Semantic lane color palette index (`--lane-0` .. `--lane-7`):
+ * - 0: Indigo — Default trunk
+ * - 1: Emerald — Merged workflow capsules & merged span commits
+ * - 2: Blue — Clean active worktree (primary)
+ * - 3: Amber — Review-stage active worktree (`plan_review` / `outcome_review`)
+ * - 4: Violet — Verifying / clean active worktree (secondary)
+ * - 5: Rose — STRICTLY reserved for `conflict` or `blocked` active worktrees
+ * - 6: Teal/Cyan — Non-workflow branches (`dev`, `origin/*`) & clean worktree (tertiary)
+ * - 7: Slate — Reverted / abandoned workflow spans
+ */
+function resolveSemanticLaneColor(row: GraphRow): number {
+  if (row.isTrunk) return 0;
+
+  const wf = row.workflow;
+  if (wf) {
+    if (wf.stage === 'blocked' || wf.mergeReadiness?.status === 'conflict') {
+      return 5;
+    }
+    if (wf.stage === 'merged') {
+      return 1;
+    }
+    if (wf.stage === 'reverted' || wf.stage === 'abandoned') {
+      return 7;
+    }
+    if (wf.stage === 'plan_review' || wf.stage === 'outcome_review') {
+      return 3;
+    }
+    if (wf.stage === 'verifying') {
+      return 4;
+    }
+    return pickFromPalette(wf.slug, CLEAN_ACTIVE_LANE_PALETTE);
+  }
+
+  // Non-workflow branches (e.g. `dev`, `origin/*`) use calm teal/cyan
+  return 6;
+}
+
+export function deriveBranchDivergenceStatus(
+  ahead: number | undefined,
+  behind: number | undefined,
+): MatrixReadinessStatus | undefined {
+  if (typeof ahead !== 'number' && typeof behind !== 'number') return undefined;
+  const a = ahead ?? 0;
+  const b = behind ?? 0;
+  if (a === 0 && b === 0) return 'up_to_date';
+  if (a > 0 && b === 0) return 'fast_forward';
+  if (a > 0 && b > 0) return 'diverged';
+  return 'behind';
 }
 
 function computeTrunkShas(
@@ -418,8 +475,8 @@ export function computeGraphLayout(
           isTrunk,
           timestampMs: parseTimestampMs(commit.timestamp),
         });
-        for (const member of capsule.constituentCommits) {
-          if (member.sha === commit.sha) continue;
+        const expandedMembers = capsule.constituentCommits.filter((m) => m.sha !== commit.sha);
+        expandedMembers.forEach((member, memberIdx) => {
           const memberId = `commit:${member.sha}`;
           rowIdBySha.set(member.sha, memberId);
           nodes.push({
@@ -428,12 +485,13 @@ export function computeGraphLayout(
             commit: member,
             workflow: capsule.workflow,
             capsuleParentSlug: capsule.workflow.slug,
+            capsuleMemberLast: memberIdx === expandedMembers.length - 1,
             primarySha: member.sha,
             parentShas: member.parents,
             isTrunk: trunkShas.has(member.sha),
             timestampMs: parseTimestampMs(member.timestamp),
           });
-        }
+        });
       }
       continue;
     }
@@ -504,6 +562,7 @@ export function computeGraphLayout(
       isVirtualTip: node.isVirtualTip,
       isExpanded: node.isExpanded,
       capsuleParentSlug: node.capsuleParentSlug,
+      capsuleMemberLast: node.capsuleMemberLast,
       commit: node.commit,
       workflow: node.workflow,
       constituentCommits: node.constituentCommits,
@@ -602,18 +661,14 @@ export function computeGraphLayout(
 
       if (matchingLanes.length > 0) {
         assignedLane = matchingLanes[0]!;
-        colorIndex = laneColorBySlot[assignedLane] || stableHashIndex(row.workflow?.slug ?? row.id);
+        colorIndex = resolveSemanticLaneColor(row);
+        laneColorBySlot[assignedLane] = colorIndex;
         for (let k = 1; k < matchingLanes.length; k += 1) {
           activeLanes[matchingLanes[k]!] = null;
         }
       } else {
         assignedLane = findFreeLane(1);
-        const colorKey =
-          row.workflow?.slug ??
-          row.branches[0]?.name ??
-          row.commit?.workflowSlug ??
-          row.id;
-        colorIndex = stableHashIndex(colorKey);
+        colorIndex = resolveSemanticLaneColor(row);
         laneColorBySlot[assignedLane] = colorIndex;
       }
     }
@@ -651,9 +706,7 @@ export function computeGraphLayout(
       if (!alreadyTracked) {
         const slot = findFreeLane(1);
         activeLanes[slot] = secondaryParentId;
-        laneColorBySlot[slot] = stableHashIndex(
-          secondaryRow.workflow?.slug ?? secondaryParentId,
-        );
+        laneColorBySlot[slot] = resolveSemanticLaneColor(secondaryRow);
         if (slot > maxLane) maxLane = slot;
       }
     }
@@ -825,12 +878,35 @@ export function buildBranchMatrix(
     const wf =
       (branch.workflowSlug ? workflowBySlug.get(branch.workflowSlug) : undefined) ??
       workflowByBranch.get(branch.name);
-    const defaultBranchStatus: GitGraphMergeStatus | undefined =
-      (branch.aheadOfUpstream ?? 0) === 0 && (branch.behindUpstream ?? 0) === 0
-        ? 'up_to_date'
-        : (branch.aheadOfUpstream ?? 0) > 0 && (branch.behindUpstream ?? 0) === 0
-          ? 'fast_forward'
-          : undefined;
+
+    const hasDefaultDivergence =
+      !branch.isDefault &&
+      (typeof branch.aheadOfDefault === 'number' || typeof branch.behindDefault === 'number');
+
+    const aheadCount = branch.isDefault
+      ? branch.aheadOfUpstream
+      : hasDefaultDivergence
+        ? branch.aheadOfDefault
+        : branch.aheadOfUpstream;
+    const behindCount = branch.isDefault
+      ? branch.behindUpstream
+      : hasDefaultDivergence
+        ? branch.behindDefault
+        : branch.behindUpstream;
+
+    const derivedStatus = deriveBranchDivergenceStatus(aheadCount, behindCount);
+    const mergeStatus: MatrixReadinessStatus | undefined = branch.isDefault
+      ? derivedStatus
+      : wf?.mergeReadiness?.status ?? derivedStatus;
+
+    const targetBranch = branch.isDefault
+      ? branch.upstream
+      : hasDefaultDivergence
+        ? snapshot.defaultBranch
+        : branch.kind === 'remote'
+          ? undefined
+          : branch.upstream ?? snapshot.defaultBranch;
+
     rows.push({
       id: `matrix:br:${branch.name}`,
       name: branch.name,
@@ -841,13 +917,10 @@ export function buildBranchMatrix(
       isCurrentHead: branch.isCurrentHead,
       baseRef: wf?.baseRef,
       baseSha: wf?.baseSha,
-      targetBranch:
-        branch.kind === 'remote'
-          ? undefined
-          : branch.upstream ?? (branch.isDefault ? undefined : snapshot.defaultBranch),
-      aheadCount: branch.aheadOfUpstream,
-      behindCount: branch.behindUpstream,
-      mergeStatus: branch.isDefault ? defaultBranchStatus : wf?.mergeReadiness?.status,
+      targetBranch,
+      aheadCount,
+      behindCount,
+      mergeStatus,
       conflictFiles: wf?.mergeReadiness?.conflictFiles ?? [],
       overlappingSlugs: wf?.mergeReadiness?.overlappingSlugs ?? [],
       overlappingFiles: wf?.mergeReadiness?.overlappingFiles ?? [],
@@ -859,6 +932,8 @@ export function buildBranchMatrix(
       upstream: branch.upstream,
       aheadOfUpstream: branch.aheadOfUpstream,
       behindUpstream: branch.behindUpstream,
+      aheadOfDefault: branch.aheadOfDefault,
+      behindDefault: branch.behindDefault,
       workflow: wf,
       branch,
     });

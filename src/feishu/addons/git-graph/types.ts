@@ -11,6 +11,8 @@ export interface GitGraphBranchInfo {
   upstream?: string;
   aheadOfUpstream?: number;
   behindUpstream?: number;
+  aheadOfDefault?: number;
+  behindDefault?: number;
   workflowSlug?: string;
 }
 
@@ -251,6 +253,8 @@ export function parseGitGraphSnapshot(raw: unknown): GitGraphSnapshot | null {
         upstream: asOptionalString(item.upstream),
         aheadOfUpstream: asOptionalNumber(item.aheadOfUpstream),
         behindUpstream: asOptionalNumber(item.behindUpstream),
+        aheadOfDefault: asOptionalNumber(item.aheadOfDefault),
+        behindDefault: asOptionalNumber(item.behindDefault),
         workflowSlug: asOptionalString(item.workflowSlug),
       });
     }

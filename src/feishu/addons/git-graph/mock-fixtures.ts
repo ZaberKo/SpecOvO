@@ -33,6 +33,8 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       headSha: 'c9f1a2b3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f801',
       isDefault: false,
       isCurrentHead: false,
+      aheadOfDefault: 0,
+      behindDefault: 0,
     },
     {
       name: 'dev',
@@ -43,6 +45,8 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       upstream: 'origin/dev',
       aheadOfUpstream: 1,
       behindUpstream: 0,
+      aheadOfDefault: 2,
+      behindDefault: 1,
     },
     {
       name: 'origin/dev',
@@ -50,6 +54,8 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       headSha: 'd7c6b5a4938271605f4e3d2c1b0a9f8e7d6c5b03',
       isDefault: false,
       isCurrentHead: false,
+      aheadOfDefault: 1,
+      behindDefault: 1,
     },
     {
       name: 'specovo/feat-search',
@@ -57,6 +63,8 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       headSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d04',
       isDefault: false,
       isCurrentHead: false,
+      aheadOfDefault: 2,
+      behindDefault: 1,
       workflowSlug: 'feat-search',
     },
     {
@@ -65,6 +73,8 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       headSha: 'b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e05',
       isDefault: false,
       isCurrentHead: false,
+      aheadOfDefault: 2,
+      behindDefault: 2,
       workflowSlug: 'fix-nav-header',
     },
     {
@@ -73,6 +83,8 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       headSha: 'e3f4a5b6c7d8e9f0a1b2c3d4e5f60718293a4b06',
       isDefault: false,
       isCurrentHead: false,
+      aheadOfDefault: 3,
+      behindDefault: 1,
       workflowSlug: 'perf-cache',
     },
   ],
