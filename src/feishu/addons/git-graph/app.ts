@@ -1771,8 +1771,14 @@ export class GitGraphApp {
           el(
             'ul',
             { className: 'checklist-list' },
-            ...wf.tasksChecklist.map((item) =>
-              el(
+            ...wf.tasksChecklist.map((item) => {
+              const trimmedText = item.text.trim();
+              const escapedId = item.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const prefixRe = new RegExp(`^${escapedId}(?:[.:)\\-]\\s*|\\s+)`);
+              const displayText = prefixRe.test(trimmedText)
+                ? trimmedText.replace(prefixRe, '')
+                : trimmedText;
+              return el(
                 'li',
                 { className: `checklist-item${item.done ? ' is-done' : ''}` },
                 el(
@@ -1781,9 +1787,9 @@ export class GitGraphApp {
                   item.done ? icon('check', 11) : null,
                 ),
                 el('span', { className: 'mono', text: item.id }),
-                el('span', { text: item.text }),
-              ),
-            ),
+                el('span', { text: displayText }),
+              );
+            }),
           ),
         ),
       );

@@ -825,6 +825,12 @@ export function buildBranchMatrix(
     const wf =
       (branch.workflowSlug ? workflowBySlug.get(branch.workflowSlug) : undefined) ??
       workflowByBranch.get(branch.name);
+    const defaultBranchStatus: GitGraphMergeStatus | undefined =
+      (branch.aheadOfUpstream ?? 0) === 0 && (branch.behindUpstream ?? 0) === 0
+        ? 'up_to_date'
+        : (branch.aheadOfUpstream ?? 0) > 0 && (branch.behindUpstream ?? 0) === 0
+          ? 'fast_forward'
+          : undefined;
     rows.push({
       id: `matrix:br:${branch.name}`,
       name: branch.name,
@@ -841,7 +847,7 @@ export function buildBranchMatrix(
           : branch.upstream ?? (branch.isDefault ? undefined : snapshot.defaultBranch),
       aheadCount: branch.aheadOfUpstream,
       behindCount: branch.behindUpstream,
-      mergeStatus: branch.isDefault ? 'up_to_date' : wf?.mergeReadiness?.status,
+      mergeStatus: branch.isDefault ? defaultBranchStatus : wf?.mergeReadiness?.status,
       conflictFiles: wf?.mergeReadiness?.conflictFiles ?? [],
       overlappingSlugs: wf?.mergeReadiness?.overlappingSlugs ?? [],
       overlappingFiles: wf?.mergeReadiness?.overlappingFiles ?? [],
