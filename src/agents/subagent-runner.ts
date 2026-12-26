@@ -381,27 +381,24 @@ export async function startGenericSubagent(
     return options.webConfig ?? { enabled: DEFAULT_WORKFLOW_WEB_ENABLED };
   };
   const initialWebConfig = resolveSubagentWebConfig();
-  const webAccessExtension = initialWebConfig.enabled
-    ? createWebAccessExtension({
-        ...(resolvedHome ? { specovoHome: resolvedHome } : {}),
-        resolveWebConfig: resolveSubagentWebConfig,
-        getModels: () => options.models,
-        getActiveRoleConfig: () =>
-          options.activeRoleConfig ?? {
-            provider: options.model.provider,
-            model: options.model.modelId,
-          },
-        ...(options.resolveEffectiveEnv
-          ? { resolveEffectiveEnv: options.resolveEffectiveEnv }
-          : {}),
-      })
-    : undefined;
+  const webAccessExtension = createWebAccessExtension({
+    ...(resolvedHome ? { specovoHome: resolvedHome } : {}),
+    resolveWebConfig: resolveSubagentWebConfig,
+    getModels: () => options.models,
+    getActiveRoleConfig: () =>
+      options.activeRoleConfig ?? {
+        provider: options.model.provider,
+        model: options.model.modelId,
+      },
+    ...(options.resolveEffectiveEnv
+      ? { resolveEffectiveEnv: options.resolveEffectiveEnv }
+      : {}),
+  });
+  const webAccessTools = webAccessExtension.tools ?? [];
 
   const registry = createRegistry();
   registry.install(GenericSubagentExtension);
-  if (webAccessExtension) {
-    registry.install(webAccessExtension);
-  }
+  registry.install(webAccessExtension);
   registry.install(
     createPiSkillsExtension({
       getSkillDirs: () => [resolvedWorkflowSkillsDir, resolvedSubagentSkillsDir],
@@ -503,6 +500,7 @@ export async function startGenericSubagent(
         model: options.model,
         ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
         ...(options.compaction ? { compaction: options.compaction } : {}),
+        modelTools: initialWebConfig.enabled ? null : { remove: webAccessTools },
         cwd: options.cwd,
         maxTurns: options.maxTurns ?? (mode === 'async' ? 32 : 16),
         instructions: systemInstructions,
@@ -524,13 +522,7 @@ export async function startGenericSubagent(
           cwd: options.cwd,
           maxTurns: options.maxTurns ?? (mode === 'async' ? 32 : 16),
           instructions: systemInstructions,
-          ...(webAccessExtension
-            ? {
-                modelTools: liveWebEnabled
-                  ? null
-                  : { remove: webAccessExtension.tools ?? [] },
-              }
-            : {}),
+          modelTools: liveWebEnabled ? null : { remove: webAccessTools },
         },
         BACKGROUND_CONTEXT,
       );

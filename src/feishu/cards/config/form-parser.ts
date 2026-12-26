@@ -640,6 +640,7 @@ export function buildGlobalConfigNext(params: {
       orchestrator: nextOrch,
       ...(omitSubagent ? {} : { subagent: submission.subagent }),
       idleTimeoutMinutes: submission.workflowIdleTimeoutMinutes,
+      ...(current.workflow?.web ? { web: current.workflow.web } : {}),
     },
     development: {
       coder: nextCoder,
@@ -721,9 +722,13 @@ export function buildProjectOverrideDiff(params: {
     submission.herdrIdleTimeoutMinutes !== globalIdle.herdrIdleTimeoutMinutes
       ? submission.herdrIdleTimeoutMinutes
       : undefined;
+  const webOverride = projectOverrideConfig?.workflow?.web;
 
   const nextOverride: Config = {
-    ...(orchOverride || subOverride || workflowIdleOverride !== undefined
+    ...(orchOverride ||
+    subOverride ||
+    workflowIdleOverride !== undefined ||
+    webOverride !== undefined
       ? {
           workflow: {
             ...(orchOverride ? { orchestrator: orchOverride } : {}),
@@ -731,6 +736,7 @@ export function buildProjectOverrideDiff(params: {
             ...(workflowIdleOverride !== undefined
               ? { idleTimeoutMinutes: workflowIdleOverride }
               : {}),
+            ...(webOverride !== undefined ? { web: webOverride } : {}),
           },
         }
       : {}),

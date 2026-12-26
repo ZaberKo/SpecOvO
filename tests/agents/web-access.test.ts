@@ -28,6 +28,7 @@ import {
   runGit,
 } from '../../src/execution/index.js';
 import {
+  CONFIG_CARD_ACTIONS,
   ConfigPanelController,
   ProjectDashboardController,
   StreamingReplyFoldRegistry,
@@ -212,6 +213,74 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
         },
       }),
     ).toThrow(SchemaValidationError);
+
+    // Saving Global Config Card or Project Config Card roles MUST preserve existing workflow.web settings
+    store.writeFeishuConfig({
+      appId: 'cli_test_app',
+      appSecretEnvVar: 'FEISHU_APP_SECRET',
+      globalAdmins: ['ou_admin_1'],
+    });
+    store.writeProjectOverrideConfig('internal', {
+      workflow: {
+        web: { enabled: false, provider: ['openai', 'tavily'] },
+      },
+    });
+    const fakeFeishu = await createWorkflowTestSandbox({
+      projectId: 'dummy',
+      baseBranch: 'main',
+      initialized: true,
+      maintainers: ['ou_m1'],
+      members: ['ou_u1'],
+    });
+    const configPanel = new ConfigPanelController({
+      store,
+      getClient: () => fakeFeishu.feishu.client,
+    });
+
+    const projSaveResp = await configPanel.handleCardAction({
+      operator: { open_id: 'ou_m1' },
+      action: {
+        tag: 'button',
+        value: {
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          scope: 'project',
+          projectId: 'internal',
+          showAdvanced: false,
+        },
+        form_value: {
+          c_harness: 'codex',
+        },
+      },
+    });
+    expect(projSaveResp.toast?.type).toBe('success');
+    expect(store.readProjectOverrideConfig('internal')?.workflow?.web).toEqual({
+      enabled: false,
+      provider: ['openai', 'tavily'],
+    });
+    expect(store.resolveEffectiveConfig('internal').workflow.web).toEqual({
+      enabled: false,
+      provider: ['openai', 'tavily'],
+    });
+
+    const globalSaveResp = await configPanel.handleCardAction({
+      operator: { open_id: 'ou_admin_1' },
+      action: {
+        tag: 'button',
+        value: {
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          scope: 'global',
+          showAdvanced: false,
+        },
+        form_value: {
+          c_permission: 'ask',
+        },
+      },
+    });
+    expect(globalSaveResp.toast?.type).toBe('success');
+    expect(store.readGlobalConfig().workflow?.web).toEqual({
+      enabled: true,
+      provider: 'exa',
+    });
   });
 
   it('enforces $ENV_VAR-only credentials in web-search.json, rejects raw secrets and !command strings, strips referenced env vars in bwrap, and materializes sanitized 0600 run/web-access/web-search.json', async () => {
@@ -911,11 +980,30 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     expect(disabledSubagentTools).toEqual(['bash', 'edit', 'read', 'send_message', 'write']);
     await managerDisabled.closeAll();
 
-    // 2. Live mid-session toggle: starts enabled -> toggled to false mid-turn (fails closed) -> next turn omits tools
-    let liveWebEnabled = true;
+    // 2. Live mid-session bidirectional toggle: starts false -> toggled true -> toggled false mid-turn (fails closed) -> next turn omits tools
+    let liveWebEnabled = false;
+    let turn0Tools: string[] = [];
+    let turn0Prompt = '';
     let turn1Tools: string[] = [];
+    let turn1Prompt = '';
     let midTurnToggleResult: { text: string; isError: boolean } = { text: '', isError: false };
     let turn2Tools: string[] = [];
+
+    const extractSystemText = (ctx: TranscriptContext): string => {
+      const parts: string[] = [];
+      for (const msg of ctx.messages) {
+        if (msg.role === 'system') {
+          if (typeof msg.content === 'string') parts.push(msg.content);
+          else parts.push(msg.content.map((c) => c.text).join('\n'));
+          if (msg.sections) {
+            for (const val of Object.values(msg.sections)) {
+              if (typeof val === 'string') parts.push(val);
+            }
+          }
+        }
+      }
+      return parts.join('\n');
+    };
 
     const fauxToggle = fauxProvider({
       provider: 'faux-toggle',
@@ -923,7 +1011,13 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     });
     fauxToggle.setResponses([
       (ctx) => {
+        turn0Tools = extractToolsFromTranscript(ctx);
+        turn0Prompt = extractSystemText(ctx);
+        return fauxAssistantMessage('Initial disabled turn.');
+      },
+      (ctx) => {
         turn1Tools = extractToolsFromTranscript(ctx);
+        turn1Prompt = extractSystemText(ctx);
         // Flip config BEFORE the tool call executes in this turn!
         liveWebEnabled = false;
         return fauxAssistantMessage(
@@ -964,9 +1058,25 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       projectConfig: projCfg,
       threadId: 'omt_toggle_1',
       senderId: 'ou_u1',
-      messageText: 'turn 1',
+      messageText: 'turn 0 (disabled)',
     });
-    expect(turn1Tools).toContain('web_search');
+    for (const webTool of WEB_ACCESS_TOOL_NAMES) {
+      expect(turn0Tools).not.toContain(webTool);
+    }
+    expect(turn0Prompt).not.toContain('Web Retrieval Tools');
+
+    // Toggle false -> true while session remains resident in memory
+    liveWebEnabled = true;
+    await managerToggle.handleThreadMessage({
+      projectConfig: projCfg,
+      threadId: 'omt_toggle_1',
+      senderId: 'ou_u1',
+      messageText: 'turn 1 (enabled then flipped mid-turn)',
+    });
+    for (const webTool of WEB_ACCESS_TOOL_NAMES) {
+      expect(turn1Tools).toContain(webTool);
+    }
+    expect(turn1Prompt).toContain('Web Retrieval Tools');
     expect(midTurnToggleResult.isError).toBe(true);
     expect(midTurnToggleResult.text).toContain('workflow.web.enabled = false');
 

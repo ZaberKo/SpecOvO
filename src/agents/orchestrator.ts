@@ -1094,29 +1094,26 @@ export class ThreadOrchestratorManager {
         normalizedSlug,
       );
 
-      const webAccessExtension = initialEffective.workflow.web.enabled
-        ? createWebAccessExtension({
-            specovoHome: resolvedHome,
-            store: this.configResolver.store,
-            resolveWebConfig: () => resolveLiveThreadEffectiveConfig().workflow.web,
-            getModels: () => {
-              const eff = resolveLiveThreadEffectiveConfig();
-              return withRoleBaseUrlModels(
-                this.getModels(),
-                eff.workflow.orchestrator,
-                () => this.configResolver.resolveEffectiveEnv(),
-              );
-            },
-            getActiveRoleConfig: () => resolveLiveThreadEffectiveConfig().workflow.orchestrator,
-            resolveEffectiveEnv: () => this.configResolver.resolveEffectiveEnv(),
-          })
-        : undefined;
+      const webAccessExtension = createWebAccessExtension({
+        specovoHome: resolvedHome,
+        store: this.configResolver.store,
+        resolveWebConfig: () => resolveLiveThreadEffectiveConfig().workflow.web,
+        getModels: () => {
+          const eff = resolveLiveThreadEffectiveConfig();
+          return withRoleBaseUrlModels(
+            this.getModels(),
+            eff.workflow.orchestrator,
+            () => this.configResolver.resolveEffectiveEnv(),
+          );
+        },
+        getActiveRoleConfig: () => resolveLiveThreadEffectiveConfig().workflow.orchestrator,
+        resolveEffectiveEnv: () => this.configResolver.resolveEffectiveEnv(),
+      });
+      const webAccessTools = webAccessExtension.tools ?? [];
 
       const registry = createRegistry();
       registry.install(OrchestratorExtension);
-      if (webAccessExtension) {
-        registry.install(webAccessExtension);
-      }
+      registry.install(webAccessExtension);
       registry.install(
         createPiSkillsExtension({
           getSkillDirs: () => [workflowSkillsDir],
@@ -1198,6 +1195,9 @@ export class ThreadOrchestratorManager {
           ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
           ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
           ...(runtimeOpts.compaction ? { compaction: runtimeOpts.compaction } : {}),
+          modelTools: initialEffective.workflow.web.enabled
+            ? null
+            : { remove: webAccessTools },
           cwd: initialFallbackCwd,
         },
       });
@@ -1276,6 +1276,9 @@ export class ThreadOrchestratorManager {
           ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
           compaction: runtimeOpts.compaction ?? null,
           instructions: null,
+          modelTools: initialEffective.workflow.web.enabled
+            ? null
+            : { remove: webAccessTools },
           cwd: currentResolvedCwd,
         },
         BACKGROUND_CONTEXT,
@@ -1301,7 +1304,7 @@ export class ThreadOrchestratorManager {
         threadId,
         durableDir,
         harness,
-        ...(webAccessExtension?.tools ? { webAccessTools: webAccessExtension.tools } : {}),
+        webAccessTools,
         conversation,
         subagents,
         activeTurnAbortControllers: new Set<AbortController>(),
