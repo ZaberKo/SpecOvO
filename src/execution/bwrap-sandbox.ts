@@ -120,6 +120,7 @@ interface CachedSiblingDiscoverySnapshot {
   readonly appSecretEnvVar?: string;
   readonly configuredReposDir?: string;
   readonly projectReposById: ReadonlyMap<string, string>;
+  readonly webSearchSecretEnvVars: readonly string[];
 }
 
 function readOptionalStatSignature(targetPath: string): string {
@@ -200,9 +201,10 @@ export class BwrapSandbox {
     readonly appSecretEnvVar?: string;
     readonly configuredReposDir?: string;
     readonly projectReposById: ReadonlyMap<string, string>;
+    readonly webSearchSecretEnvVars: readonly string[];
   } {
     const now = Date.now();
-    const statSignature = `${readOptionalStatSignature(paths.feishuConfigPath)}|${readOptionalStatSignature(paths.projectsDir)}`;
+    const statSignature = `${readOptionalStatSignature(paths.feishuConfigPath)}|${readOptionalStatSignature(paths.projectsDir)}|${readOptionalStatSignature(paths.webSearchConfigPath)}`;
     const existing = this.siblingCache.get(specovoHome);
     if (
       existing &&
@@ -215,6 +217,7 @@ export class BwrapSandbox {
     let appSecretEnvVar: string | undefined;
     let configuredReposDir: string | undefined;
     const projectReposById = new Map<string, string>();
+    const webSearchSecretEnvVars = store.getWebSearchSecretEnvVars();
 
     try {
       if (store.hasFeishuConfig()) {
@@ -239,6 +242,7 @@ export class BwrapSandbox {
       ...(appSecretEnvVar ? { appSecretEnvVar } : {}),
       ...(configuredReposDir ? { configuredReposDir } : {}),
       projectReposById,
+      webSearchSecretEnvVars,
     };
     this.siblingCache.set(specovoHome, snapshot);
     return snapshot;
@@ -294,6 +298,9 @@ export class BwrapSandbox {
     }
     if (discovery.appSecretEnvVar) {
       discoveredSecretEnvVars.add(discovery.appSecretEnvVar);
+    }
+    for (const secretVar of discovery.webSearchSecretEnvVars) {
+      discoveredSecretEnvVars.add(secretVar);
     }
 
     const maskedReposDirToRemountRo = await mountMaskedReposAndSiblingPaths({

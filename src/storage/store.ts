@@ -20,6 +20,7 @@ import {
   type ResolvedDevelopmentRoleConfig,
   type ResolvedEffectiveConfig,
   type ResolvedWorkflowRoleConfig,
+  type ResolvedWorkflowWebConfig,
   type RuntimeDevelopmentOverrides,
 } from './config-resolution.js';
 import { emitCuratedSkillsSync } from './curated-skills.js';
@@ -77,6 +78,13 @@ import {
   readSessionCursorAtPath,
   writeSessionCursorAtPath,
 } from './session-cursors.js';
+import {
+  discoverWebSearchSecretEnvVarsAtPath,
+  materializeManagedWebSearchConfigSync,
+  readWebSearchConfigAtPath,
+  type MaterializedWebSearchConfig,
+  type ValidatedWebSearchConfig,
+} from './web-search-config.js';
 
 export {
   FEISHU_CONFIG_SCHEMA_REF,
@@ -89,6 +97,7 @@ export {
   resolveEffectiveConfigFromLayers,
   normalizeConfigOverrides,
   type ResolvedWorkflowRoleConfig,
+  type ResolvedWorkflowWebConfig,
   type ResolvedDevelopmentRoleConfig,
   type ResolvedEffectiveConfig,
   type RuntimeDevelopmentOverrides,
@@ -194,6 +203,24 @@ export class SpecovoStore {
 
   public hasProjectOverrideConfig(projectId: string): boolean {
     return fs.existsSync(this.paths.projectOverrideConfigPath(projectId));
+  }
+
+  public hasWebSearchConfig(): boolean {
+    return fs.existsSync(this.paths.webSearchConfigPath);
+  }
+
+  public readWebSearchConfig(): ValidatedWebSearchConfig {
+    assertPathWithinBoundary(this.homeDir, this.paths.webSearchConfigPath);
+    return readWebSearchConfigAtPath(this.paths.webSearchConfigPath);
+  }
+
+  public getWebSearchSecretEnvVars(): string[] {
+    assertPathWithinBoundary(this.homeDir, this.paths.webSearchConfigPath);
+    return discoverWebSearchSecretEnvVarsAtPath(this.paths.webSearchConfigPath);
+  }
+
+  public materializeManagedWebSearchConfig(): MaterializedWebSearchConfig {
+    return materializeManagedWebSearchConfigSync(this.paths);
   }
 
   /**

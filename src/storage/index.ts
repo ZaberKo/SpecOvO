@@ -11,4 +11,5 @@ export * from './config-resolution.js';
 export * from './session-cursors.js';
 export * from './active-streams.js';
 export * from './project-scratch.js';
+export * from './web-search-config.js';
 export * from './store.js';

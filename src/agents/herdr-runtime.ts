@@ -400,6 +400,9 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
     ]);
     try {
       const store = new SpecovoStore({ homeDir: this.specovoHome });
+      for (const secretVar of store.getWebSearchSecretEnvVars()) {
+        blocked.add(secretVar);
+      }
       const feishuCfg = store.readFeishuConfig();
       if (feishuCfg.appSecretEnvVar) {
         blocked.add(feishuCfg.appSecretEnvVar);

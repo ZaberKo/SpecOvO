@@ -3,6 +3,7 @@ import {
   assertGlobalBaselineConfig,
   DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES,
   DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES,
+  DEFAULT_WORKFLOW_WEB_ENABLED,
   type CodingHarness,
   type Config,
   type DevelopmentPermission,
@@ -45,11 +46,17 @@ export interface ResolvedDevelopmentRoleConfig {
   readonly args: readonly string[];
 }
 
+export interface ResolvedWorkflowWebConfig {
+  readonly enabled: boolean;
+  readonly provider?: string | readonly string[];
+}
+
 export interface ResolvedEffectiveConfig {
   readonly workflow: {
     readonly orchestrator: ResolvedWorkflowRoleConfig;
     readonly subagent: ResolvedWorkflowRoleConfig;
     readonly idleTimeoutMinutes: number;
+    readonly web: ResolvedWorkflowWebConfig;
   };
   readonly development: {
     readonly coder: ResolvedDevelopmentRoleConfig;
@@ -401,6 +408,23 @@ export function resolveEffectiveConfigFromLayers(input: {
     input.projectOverrideConfig?.workflow?.idleTimeoutMinutes ??
     input.globalConfig.workflow?.idleTimeoutMinutes ??
     DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES;
+  const rawWebProvider =
+    input.projectOverrideConfig?.workflow?.web?.provider !== undefined
+      ? input.projectOverrideConfig.workflow.web.provider
+      : input.globalConfig.workflow?.web?.provider;
+  const normalizedWebProvider =
+    rawWebProvider === undefined
+      ? undefined
+      : Array.isArray(rawWebProvider)
+        ? rawWebProvider.map((entry) => entry.trim())
+        : rawWebProvider.trim();
+  const effectiveWeb: ResolvedWorkflowWebConfig = {
+    enabled:
+      input.projectOverrideConfig?.workflow?.web?.enabled ??
+      input.globalConfig.workflow?.web?.enabled ??
+      DEFAULT_WORKFLOW_WEB_ENABLED,
+    ...(normalizedWebProvider !== undefined ? { provider: normalizedWebProvider } : {}),
+  };
   const herdrIdleTimeoutMinutes =
     input.projectOverrideConfig?.development?.herdrIdleTimeoutMinutes ??
     input.globalConfig.development?.herdrIdleTimeoutMinutes ??
@@ -411,6 +435,7 @@ export function resolveEffectiveConfigFromLayers(input: {
       orchestrator: effectiveOrchestrator,
       subagent: effectiveSubagent,
       idleTimeoutMinutes,
+      web: effectiveWeb,
     },
     development: {
       coder: effectiveCoder,

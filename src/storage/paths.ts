@@ -356,6 +356,7 @@ export interface SpecovoPaths {
   readonly authPath: string;
   readonly feishuConfigPath: string;
   readonly configPath: string;
+  readonly webSearchConfigPath: string;
   readonly larkHomeDir: string;
   readonly schemasDir: string;
   readonly feishuSchemaPath: string;
@@ -368,6 +369,8 @@ export interface SpecovoPaths {
   readonly developmentSkillsDir: string;
   readonly globalDurableDir: string;
   readonly runDir: string;
+  readonly managedWebAccessDir: string;
+  readonly managedWebSearchConfigPath: string;
   readonly activeStreamsPath: string;
   readonly projectsDir: string;
   dmDurableDir(openIdBase64OrSafe: string): string;
@@ -414,6 +417,14 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
   );
   const globalDurableDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'durable'));
   const runDir = assertPathWithinBoundary(homeDir, path.join(homeDir, 'run'));
+  const managedWebAccessDir = assertPathWithinBoundary(
+    runDir,
+    path.join(runDir, 'web-access'),
+  );
+  const managedWebSearchConfigPath = assertPathWithinBoundary(
+    managedWebAccessDir,
+    path.join(managedWebAccessDir, 'web-search.json'),
+  );
   const activeStreamsPath = assertPathWithinBoundary(
     runDir,
     path.join(runDir, ACTIVE_STREAMS_FILE_NAME),
@@ -488,6 +499,7 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     authPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'auth.json')),
     feishuConfigPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'feishu.jsonc')),
     configPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'config.jsonc')),
+    webSearchConfigPath: assertPathWithinBoundary(homeDir, path.join(homeDir, 'web-search.json')),
     larkHomeDir,
     schemasDir,
     feishuSchemaPath: assertPathWithinBoundary(
@@ -512,6 +524,8 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
     developmentSkillsDir,
     globalDurableDir,
     runDir,
+    managedWebAccessDir,
+    managedWebSearchConfigPath,
     activeStreamsPath,
     projectsDir,
     dmDurableDir,
