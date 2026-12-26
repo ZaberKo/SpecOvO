@@ -11,6 +11,7 @@
     "node_modules",
     "dist",
     "tests",
-    "tmp"
+    "tmp",
+    "src/feishu/addons"
   ]
 }

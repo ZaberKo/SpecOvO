@@ -24,9 +24,9 @@
     "postinstall": "node ./scripts/postinstall.mjs",
     "specovo": "node ./dist/cli/bin.js",
     "setup": "node ./dist/cli/bin.js setup",
-    "build": "tsc -p tsconfig.build.json && node ./scripts/build-web-access-core.mjs && chmod 755 dist/cli/bin.js dist/internal/specovo-bot.js scripts/specovo-bot",
+    "build": "tsc -p tsconfig.build.json && node ./scripts/build-web-access-core.mjs && node ./scripts/build-git-graph-addon.mjs && chmod 755 dist/cli/bin.js dist/internal/specovo-bot.js scripts/specovo-bot",
     "prepack": "pnpm build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p src/feishu/addons/git-graph/tsconfig.json",
     "test": "vitest run"
   },
   "dependencies": {
@@ -39,6 +39,7 @@
     "typebox": "^1.4.10"
   },
   "devDependencies": {
+    "@lark-opdev/block-docs-addon-api": "0.0.11",
     "@types/node": "^24.19.5",
     "typescript": "^5.9.3",
     "vitest": "^3.2.7"

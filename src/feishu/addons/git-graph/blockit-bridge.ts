@@ -1,0 +1,387 @@
+import {
+  BlockitClient,
+  type BlockSnapshot,
+  type DocMiniApp,
+  type DocumentRef,
+  type TextBlockData,
+} from '@lark-opdev/block-docs-addon-api';
+import { DEMO_GIT_GRAPH_SNAPSHOT } from './mock-fixtures.js';
+import {
+  extractSnapshotFromBlockText,
+  GIT_GRAPH_DATA_MARKER,
+  isSafeExternalUrl,
+  parseGitGraphSnapshot,
+  type GitGraphSnapshot,
+  type UiLocale,
+} from './types.js';
+
+export interface BridgeCallbacks {
+  onSnapshot: (snapshot: GitGraphSnapshot, source: 'initial' | 'live') => void;
+  onDarkMode: (isDark: boolean) => void;
+  onLocale: (locale: UiLocale) => void;
+  getUiState?: () => {
+    drawerOpen: boolean;
+    expandedCapsules: string[];
+  };
+}
+
+export interface HostBridge {
+  readonly mode: 'feishu' | 'standalone';
+  updateHeight: (heightPx: number) => void;
+  toggleFullscreen: (enter: boolean) => Promise<boolean>;
+  openExternalUrl: (url: string) => Promise<boolean>;
+  destroy: () => void;
+}
+
+export interface StandaloneHostApi {
+  pushSnapshot: (snapshot: unknown) => boolean;
+  setDarkMode: (isDark: boolean) => void;
+  setLocale: (locale: UiLocale) => void;
+  getState: () => {
+    mode: 'feishu' | 'standalone';
+    contentHash: string | null;
+    drawerOpen: boolean;
+    expandedCapsules: string[];
+  };
+}
+
+declare global {
+  interface Window {
+    __SPECOVO_GIT_GRAPH_HOST__?: StandaloneHostApi;
+    __SPECOVO_INITIAL_SNAPSHOT__?: unknown;
+  }
+}
+
+const HANDSHAKE_TIMEOUT_MS = 1200;
+const DOC_CHANGE_DEBOUNCE_MS = 120;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(`Blockit handshake timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function normalizeLocale(raw: string | undefined): UiLocale {
+  if (raw && raw.toLowerCase().startsWith('zh')) return 'zh-CN';
+  return 'en-US';
+}
+
+function extractPlainTextFromBlock(
+  api: DocMiniApp,
+  block: BlockSnapshot,
+): string {
+  const data = block.data as Partial<TextBlockData> | undefined;
+  if (!data) return '';
+
+  try {
+    if (api.Block?.TextBlock?.getPlainText) {
+      const text = api.Block.TextBlock.getPlainText(data as TextBlockData);
+      if (typeof text === 'string' && text.length > 0) return text;
+    }
+  } catch {
+    // Fallback to raw block fields below
+  }
+
+  if (typeof data.plain_text === 'string' && data.plain_text.length > 0) {
+    return data.plain_text;
+  }
+
+  const elements = data.text?.elements;
+  if (Array.isArray(elements)) {
+    const parts: string[] = [];
+    for (const element of elements) {
+      if (element && 'text_run' in element && typeof element.text_run?.content === 'string') {
+        parts.push(element.text_run.content);
+      }
+    }
+    return parts.join('');
+  }
+
+  return '';
+}
+
+async function readSnapshotFromDocument(
+  api: DocMiniApp,
+  docRef: DocumentRef,
+): Promise<GitGraphSnapshot | null> {
+  try {
+    const root = await api.Document.getRootBlock(docRef);
+    const queue: BlockSnapshot[] = [];
+    if (Array.isArray(root.childSnapshots)) {
+      queue.push(...root.childSnapshots);
+    }
+
+    const visited = new Set<number>();
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (visited.has(current.id)) continue;
+      visited.add(current.id);
+
+      const blockType = String(current.type ?? '').toLowerCase();
+      if (blockType === 'code' || blockType === 'text') {
+        let plain = extractPlainTextFromBlock(api, current);
+        if (!plain && current.ref && api.Block?.getBlock) {
+          try {
+            const hydrated = await api.Block.getBlock(current.ref);
+            plain = extractPlainTextFromBlock(api, hydrated);
+          } catch {
+            // Ignore unreadable block
+          }
+        }
+        if (plain.trim().startsWith(GIT_GRAPH_DATA_MARKER)) {
+          const parsed = extractSnapshotFromBlockText(plain);
+          if (parsed) return parsed;
+        }
+      }
+
+      if (Array.isArray(current.childSnapshots) && current.childSnapshots.length > 0) {
+        queue.push(...current.childSnapshots);
+      }
+    }
+  } catch {
+    // Fall through to Record fallback
+  }
+
+  try {
+    const record = await api.Record.getRecord();
+    return extractSnapshotFromRecord(record);
+  } catch {
+    return null;
+  }
+}
+
+function extractSnapshotFromRecord(record: unknown): GitGraphSnapshot | null {
+  if (!record || typeof record !== 'object') return null;
+  const candidate = (record as Record<string, unknown>).snapshot ?? record;
+  if (typeof candidate === 'string') {
+    return extractSnapshotFromBlockText(candidate);
+  }
+  return parseGitGraphSnapshot(candidate);
+}
+
+/**
+ * Connects to the Feishu Docs `BlockitClient` when embedded inside a Feishu Docs iframe,
+ * or falls back seamlessly (with zero hanging) to a standalone preview/test harness when
+ * opened directly in Chromium or with `?preview=1`.
+ */
+export async function initializeHostBridge(callbacks: BridgeCallbacks): Promise<HostBridge> {
+  const params = new URLSearchParams(window.location.search);
+  const forcePreview = params.get('preview') === '1';
+  const inIframe = window.parent !== window;
+
+  let lastContentHash: string | null = null;
+  let lastHeightSent = 0;
+
+  const emitSnapshot = (snapshot: GitGraphSnapshot, source: 'initial' | 'live'): void => {
+    if (source === 'live' && snapshot.contentHash && snapshot.contentHash === lastContentHash) {
+      return;
+    }
+    lastContentHash = snapshot.contentHash || `${snapshot.project}:${snapshot.syncedAt}`;
+    callbacks.onSnapshot(snapshot, source);
+  };
+
+  const registerWindowHarness = (mode: 'feishu' | 'standalone'): void => {
+    window.__SPECOVO_GIT_GRAPH_HOST__ = {
+      pushSnapshot: (raw: unknown): boolean => {
+        const parsed =
+          typeof raw === 'string'
+            ? extractSnapshotFromBlockText(raw)
+            : parseGitGraphSnapshot(raw);
+        if (!parsed) return false;
+        emitSnapshot(parsed, 'live');
+        return true;
+      },
+      setDarkMode: (isDark: boolean): void => {
+        callbacks.onDarkMode(Boolean(isDark));
+      },
+      setLocale: (locale: UiLocale): void => {
+        callbacks.onLocale(normalizeLocale(locale));
+      },
+      getState: () => {
+        const ui = callbacks.getUiState?.() ?? { drawerOpen: false, expandedCapsules: [] };
+        return {
+          mode,
+          contentHash: lastContentHash,
+          drawerOpen: ui.drawerOpen,
+          expandedCapsules: ui.expandedCapsules,
+        };
+      },
+    };
+  };
+
+  if (inIframe && !forcePreview) {
+    let client: BlockitClient | null = null;
+    try {
+      client = new BlockitClient();
+      const api = client.initAPI();
+
+      await withTimeout(api.LifeCycle.notifyAppReady(), HANDSHAKE_TIMEOUT_MS);
+      const docRef = await withTimeout(api.getActiveDocumentRef(), HANDSHAKE_TIMEOUT_MS);
+
+      registerWindowHarness('feishu');
+
+      // Initial theme and language detection
+      try {
+        const isDark = await withTimeout(api.Env.DarkMode.getIsDarkMode(), HANDSHAKE_TIMEOUT_MS);
+        callbacks.onDarkMode(Boolean(isDark));
+      } catch {
+        callbacks.onDarkMode(window.matchMedia('(prefers-color-scheme: dark)').matches);
+      }
+
+      try {
+        const lang = await withTimeout(api.Env.Language.getLanguage(), HANDSHAKE_TIMEOUT_MS);
+        callbacks.onLocale(normalizeLocale(lang));
+      } catch {
+        callbacks.onLocale(normalizeLocale(navigator.language));
+      }
+
+      // Initial snapshot read
+      const initial = await readSnapshotFromDocument(api, docRef);
+      if (initial) {
+        emitSnapshot(initial, 'initial');
+      }
+
+      // Debounced live document & record updates
+      let debounceTimer: number | null = null;
+      const scheduleRescan = (): void => {
+        if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+        debounceTimer = window.setTimeout(() => {
+          debounceTimer = null;
+          void readSnapshotFromDocument(api, docRef).then((next) => {
+            if (next) emitSnapshot(next, 'live');
+          });
+        }, DOC_CHANGE_DEBOUNCE_MS);
+      };
+
+      const onDocChange = (): void => {
+        scheduleRescan();
+      };
+      const onRecordChange = (record: Record<string, unknown>): void => {
+        const parsed = extractSnapshotFromRecord(record);
+        if (parsed) {
+          emitSnapshot(parsed, 'live');
+        } else {
+          scheduleRescan();
+        }
+      };
+      const onDarkModeChange = (isDark: boolean): void => {
+        callbacks.onDarkMode(Boolean(isDark));
+      };
+
+      void api.Events.onDocumentChange(docRef, onDocChange).catch(() => {});
+      void api.Record.onRecordChange(onRecordChange).catch(() => {});
+      void api.Env.DarkMode.onDarkModeChange(onDarkModeChange).catch(() => {});
+
+      const blockitClient = client;
+      return {
+        mode: 'feishu',
+        updateHeight: (heightPx: number): void => {
+          const rounded = Math.max(360, Math.min(2400, Math.ceil(heightPx)));
+          if (Math.abs(rounded - lastHeightSent) < 4) return;
+          lastHeightSent = rounded;
+          void api.Bridge.updateHeight(rounded).catch(() => {});
+        },
+        toggleFullscreen: async (enter: boolean): Promise<boolean> => {
+          try {
+            if (enter) {
+              if (api.Service?.Fullscreen?.enterFullscreen) {
+                await api.Service.Fullscreen.enterFullscreen();
+              } else if (api.View?.Action?.requestFullscreen) {
+                await api.View.Action.requestFullscreen({});
+              }
+            } else {
+              if (api.Service?.Fullscreen?.exitFullscreen) {
+                await api.Service.Fullscreen.exitFullscreen();
+              } else if (api.View?.Action?.exitFullscreen) {
+                await api.View.Action.exitFullscreen();
+              }
+            }
+            return enter;
+          } catch {
+            return false;
+          }
+        },
+        openExternalUrl: async (url: string): Promise<boolean> => {
+          if (!isSafeExternalUrl(url)) return false;
+          try {
+            await api.Service.Hyperlink.open(url);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        destroy: (): void => {
+          if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+          void api.Events.offDocumentChange(docRef, onDocChange).catch(() => {});
+          void api.Record.offRecordChange(onRecordChange).catch(() => {});
+          void api.Env.DarkMode.offDarkModeChange(onDarkModeChange).catch(() => {});
+          blockitClient.destroy();
+        },
+      };
+    } catch {
+      client?.destroy();
+      // Fall through gracefully into standalone preview mode
+    }
+  }
+
+  // Standalone browser / test harness mode
+  registerWindowHarness('standalone');
+
+  const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  callbacks.onDarkMode(mediaQuery.matches);
+  const handleMediaChange = (event: MediaQueryListEvent): void => {
+    callbacks.onDarkMode(event.matches);
+  };
+  mediaQuery.addEventListener('change', handleMediaChange);
+
+  const paramLocale = params.get('lang');
+  callbacks.onLocale(normalizeLocale(paramLocale ?? navigator.language));
+
+  // Load injected initial snapshot if present, otherwise rich realistic demo fixture
+  const injected = window.__SPECOVO_INITIAL_SNAPSHOT__
+    ? parseGitGraphSnapshot(window.__SPECOVO_INITIAL_SNAPSHOT__)
+    : null;
+  emitSnapshot(injected ?? DEMO_GIT_GRAPH_SNAPSHOT, 'initial');
+
+  return {
+    mode: 'standalone',
+    updateHeight: (): void => {
+      // No-op outside Feishu iframe
+    },
+    toggleFullscreen: async (enter: boolean): Promise<boolean> => {
+      try {
+        if (enter && !document.fullscreenElement && document.documentElement.requestFullscreen) {
+          await document.documentElement.requestFullscreen();
+          return true;
+        }
+        if (!enter && document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen();
+          return false;
+        }
+      } catch {
+        // Ignore headless fullscreen rejections
+      }
+      return Boolean(document.fullscreenElement);
+    },
+    openExternalUrl: async (url: string): Promise<boolean> => {
+      if (!isSafeExternalUrl(url)) return false;
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return true;
+    },
+    destroy: (): void => {
+      mediaQuery.removeEventListener('change', handleMediaChange);
+    },
+  };
+}
