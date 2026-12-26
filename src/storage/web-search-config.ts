@@ -14,7 +14,12 @@ export const WEB_SEARCH_ENV_REF_PATTERN =
 const CREDENTIAL_PROPERTY_PATTERN =
   /(?:^apiKey$|^api_key$|ApiKey$|_api_key$|Secret$|_secret$|^secret$|Token$|_token$|^token$|Password$|_password$|^password$)/i;
 
-const RAW_AUTH_HEADER_VALUE_PATTERN = /^(?:Bearer|Basic|Token|Key)\s+\S+/i;
+const HEADERS_MAP_PROPERTY_PATTERN = /(?:^headers$|Headers$)/;
+
+const FORBIDDEN_CREDENTIAL_HEADER_NAME_PATTERN =
+  /^(?:authorization|proxy-authorization|x-api-key|api-key|cookie|set-cookie)$/i;
+
+const RAW_AUTH_HEADER_VALUE_PATTERN = /^(?:Bearer|Basic|Token|Key|ApiKey|Digest)\s+\S+/i;
 
 const FALLBACK_ENV_REF_SCAN_PATTERN =
   /\$(?:([A-Z][A-Z0-9_]*)|\{([A-Z][A-Z0-9_]*)\})/g;
@@ -39,7 +44,8 @@ function validateAndScrubCredentialFields(
   value: unknown,
   referencedEnvVars: Set<string>,
   currentPath = '',
-  parentKey?: string,
+  insideHeadersMap = false,
+  currentKey?: string,
 ): unknown {
   if (value === null || value === undefined) {
     return value;
@@ -47,17 +53,22 @@ function validateAndScrubCredentialFields(
 
   if (typeof value === 'string') {
     const trimmed = value.trim();
-    if (parentKey === 'headers' || parentKey === 'degoogHeaders') {
-      if (trimmed.startsWith('!')) {
+    if (insideHeadersMap) {
+      if (trimmed.startsWith('!') || trimmed.startsWith('$!') || trimmed.startsWith('$$')) {
         throw new SecretIsolationError(
           currentPath || '/',
-          'Shell-command credential values ("!command") are forbidden in web-search.json; store raw secrets in ~/.specovo/.env and reference "$ENV_VAR"',
+          'Shell-command credential values ("!command") are forbidden in web-search.json headers; store raw secrets in ~/.specovo/.env and reference "$ENV_VAR" via apiKey',
         );
       }
-      if (RAW_AUTH_HEADER_VALUE_PATTERN.test(trimmed)) {
+      if (
+        RAW_AUTH_HEADER_VALUE_PATTERN.test(trimmed) ||
+        (currentKey !== undefined &&
+          FORBIDDEN_CREDENTIAL_HEADER_NAME_PATTERN.test(currentKey) &&
+          trimmed.length > 0)
+      ) {
         throw new SecretIsolationError(
           currentPath || '/',
-          'Raw authorization header credentials are forbidden in web-search.json; store secrets in ~/.specovo/.env and configure apiKey: "$ENV_VAR" with apiKeyHeader',
+          'Authorization and credential headers are forbidden in web-search.json header maps; store secrets in ~/.specovo/.env and configure apiKey: "$ENV_VAR" with apiKeyHeader',
         );
       }
     }
@@ -70,7 +81,8 @@ function validateAndScrubCredentialFields(
         item,
         referencedEnvVars,
         `${currentPath}/${index}`,
-        parentKey,
+        insideHeadersMap,
+        currentKey,
       ),
     );
   }
@@ -79,6 +91,28 @@ function validateAndScrubCredentialFields(
     const scrubbed: Record<string, unknown> = {};
     for (const [key, entryValue] of Object.entries(value as Record<string, unknown>)) {
       const nextPath = `${currentPath}/${key}`;
+
+      if (insideHeadersMap) {
+        if (
+          (FORBIDDEN_CREDENTIAL_HEADER_NAME_PATTERN.test(key) ||
+            isWebSearchCredentialPropertyName(key)) &&
+          entryValue !== undefined &&
+          entryValue !== null
+        ) {
+          throw new SecretIsolationError(
+            nextPath,
+            `Credential header "${key}" is forbidden in web-search.json header maps; store secrets in ~/.specovo/.env and configure apiKey: "$ENV_VAR" with apiKeyHeader`,
+          );
+        }
+        scrubbed[key] = validateAndScrubCredentialFields(
+          entryValue,
+          referencedEnvVars,
+          nextPath,
+          true,
+          key,
+        );
+        continue;
+      }
 
       if (key === 'privateKey' || key === 'private_key') {
         // Leave intact for `assertNoEmbeddedSecrets` to reject immediately.
@@ -135,10 +169,12 @@ function validateAndScrubCredentialFields(
         }
       }
 
+      const childInsideHeadersMap = HEADERS_MAP_PROPERTY_PATTERN.test(key);
       scrubbed[key] = validateAndScrubCredentialFields(
         entryValue,
         referencedEnvVars,
         nextPath,
+        childInsideHeadersMap,
         key,
       );
     }

@@ -547,6 +547,8 @@ export interface BridgedModelRegistry {
   getAll(): readonly Model<Api>[];
   getAvailable(): readonly Model<Api>[];
   find(provider: string, id: string): Model<Api> | undefined;
+  findOfType: Models['getModelOfType'];
+  classify: Models['classify'];
   isUsingOAuth(model: { readonly provider: string }): boolean;
   getProviderAuth(providerId: string): ReturnType<Models['getAuth']>;
   getApiKeyAndHeaders(model: AnyModel): Promise<
@@ -600,6 +602,8 @@ export async function buildWebToolExtensionContext(params: {
     getAll: () => [...models.getModels()],
     getAvailable: () => availableModels,
     find: (provider, id) => models.getModel(provider, id),
+    findOfType: (type, provider, id) => models.getModelOfType(type, provider, id),
+    classify: (model, context, options) => models.classify(model, context, options),
     isUsingOAuth: (candidate) => {
       if (
         activeRoleConfig &&

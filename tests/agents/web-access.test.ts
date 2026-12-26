@@ -315,7 +315,7 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     expect(() => store.readWebSearchConfig()).toThrow(SecretIsolationError);
     expect(fsSync.existsSync(markerPath)).toBe(false);
 
-    // 3. Raw customSearchProviders apiKey or Authorization Bearer header -> SecretIsolationError
+    // 3. Raw customSearchProviders apiKey or credential/!command values inside header maps -> SecretIsolationError
     await fs.writeFile(
       store.paths.webSearchConfigPath,
       JSON.stringify({
@@ -333,14 +333,39 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     );
     expect(() => store.readWebSearchConfig()).toThrow(SecretIsolationError);
 
-    await fs.writeFile(
-      store.paths.webSearchConfigPath,
-      JSON.stringify({
-        degoogHeaders: { Authorization: 'Bearer live_secret_abc' },
-      }),
-      'utf8',
-    );
-    expect(() => store.readWebSearchConfig()).toThrow(SecretIsolationError);
+    for (const badHeaderPayload of [
+      { degoogHeaders: { Authorization: 'Bearer live_secret_abc' } },
+      { degoogHeaders: { Authorization: 'Basic dXNlcjpwYXNz' } },
+      { degoogHeaders: { Authorization: '!cat /etc/passwd' } },
+      { degoogHeaders: { 'X-Custom-Header': '!whoami' } },
+      { searxngHeaders: { Authorization: 'Token raw_secret_12345' } },
+      {
+        customSearchProviders: {
+          corp: {
+            url: 'https://search.example.com/q',
+            headers: { Authorization: 'Key raw_secret_12345' },
+            results: 'items',
+            fields: { title: 'title', url: 'url' },
+          },
+        },
+      },
+      {
+        customFetchProviders: {
+          corp: {
+            url: 'https://fetch.example.com/extract',
+            headers: { 'X-API-Key': 'raw_key_123' },
+            content: 'text',
+          },
+        },
+      },
+    ]) {
+      await fs.writeFile(
+        store.paths.webSearchConfigPath,
+        JSON.stringify(badHeaderPayload),
+        'utf8',
+      );
+      expect(() => store.readWebSearchConfig()).toThrow(SecretIsolationError);
+    }
 
     // 4. Valid .jsonc with comments + $ENV_VAR references + unsafe flags -> sanitized 0600 runtime config
     await fs.writeFile(
@@ -350,6 +375,7 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
         '  // Comment-tolerant Z.ai + custom search routing',
         '  "zaiApiKey": "$ZAI_API_KEY",',
         '  "zaiEndpoint": "china",',
+        '  "degoogHeaders": { "Accept-Language": "en-US" },',
         '  "allowBrowserCookies": true,',
         '  "browserCookies": { "browser": "chrome", "profile": "Default" },',
         '  "authFetch": { "corp": ["corp.example.com"] },',
@@ -853,6 +879,9 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       'openai/gpt-5',
     );
     expect(bridged.modelRegistry.find('openai', 'gpt-5')?.id).toBe('gpt-5');
+    expect(typeof bridged.modelRegistry.findOfType).toBe('function');
+    expect(typeof bridged.modelRegistry.classify).toBe('function');
+    expect(bridged.modelRegistry.findOfType('chat', 'openai', 'gpt-5')?.id).toBe('gpt-5');
     expect(bridged.modelRegistry.isUsingOAuth({ provider: 'openai' })).toBe(true);
     expect(bridged.modelRegistry.isUsingOAuth({ provider: 'deepseek' })).toBe(false);
 
