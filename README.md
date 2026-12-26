@@ -1,16 +1,21 @@
 # SpecOvO
 
-**SpecOvO** is a Linux-hosted, Feishu/Lark-native **Spec-as-Source** software factory. One global Feishu Bot connects outbound via WebSocket (`WSClient`) and pairs each project group (`chatId`) 1:1 with a Git repository whose `spec/` lives natively alongside its code. Teams collaborate in Feishu threads through the 5-step **`Grill -> Plan -> Apply -> Verify -> Sync`** workflow, while `Orchestrator` and persistent `Subagent` sessions drive local coding agents (**`claude`**, **`codex`**, **`agy`**, **`pi`**) via **`Herdr`** inside isolated worktrees.
+**SpecOvO** is a collaborative software engineering platform built on **Spec-as-Source**. Humans focus on defining what to build, making key decisions, and reviewing real results. AI turns those discussions into **specs**, the living, versioned definitions of how a system should behave and what constraints it must obey. Coding agents then **"compile"** those specs into working code, independent reviewers verify the implementation, and SpecOvO keeps the specs updated alongside every merged change.
 
 ## Architecture
 
 ![SpecOvO Architecture](docs/assets/architecture.svg)
 
-- **Spec-as-Source workflow with human checkpoints**: `Orchestrator` drives every change through `Grill -> Plan -> Apply -> Verify -> Sync` with structured TextFold **Plan Review** and **Acceptance** cards in-thread (1-click `[ Approve ]` or natural thread feedback), keeping `<repo>/spec/` as the living source of truth alongside your code.
-- **Orchestrator, Subagents & Herdr coding harnesses**: Each Feishu thread runs a durable `Orchestrator` that manages specs, approvals, and merges, delegating implementation (`Coder`) and fresh blind verification (`Reviewer`) through `Subagent`s to local `claude` / `codex` / `agy` / `pi` sessions inside `herdr --session specovo` (`herdr session attach specovo` for live host monitoring).
-- **Single global Bot & lightweight per-project isolation**: One outbound `WSClient` Bot serves all project groups (`Global Admin` DM, Group `Maintainer` init/config, equal developer authority for all bound-group members), keeping runtime state under `~/.specovo/` and per-project `bwrap` sandboxes completely outside target repositories.
+- **Spec-as-Source workflow**: `Orchestrator` drives every change through five stages:
+  - **Grill**: Clarify requirements, edge cases, and trade-offs before planning.
+  - **Plan**: Draft the delta spec and task list for human review before coding begins.
+  - **Apply**: Implement the approved spec in an isolated Git worktree.
+  - **Verify**: Run an independent `Reviewer` against the real behavior and present verification evidence for human acceptance.
+  - **Sync**: Merge the branch and update the repository's living `spec/`.
+- **Background execution and verification**: `Orchestrator` delegates coding and verification through `Subagents` and `Herdr` to local coding agents (e.g., `claude`, `codex`, `agy`, `pi`). Because `Coder` and `Reviewer` run in separate sessions in the background, implementation and testing stay automated while humans stay focused on specs and decisions.
+- **Parallel team collaboration**: Each repository pairs with a shared project group holding one live `spec/` and Project Board. Every change runs in its own thread and Git worktree, so teammates can propose, steer, and review work in parallel.
 
-> For deep dives into storage layout, `bwrap` isolation, 3-role RBAC, CardKit 2.0 surfaces, and operations, see [docs/architecture.md](docs/architecture.md).
+See [docs/architecture.md](docs/architecture.md) for storage layout, sandboxing, permissions, and operations.
 
 ---
 
@@ -18,44 +23,39 @@
 
 | Category | Requirement |
 | --- | --- |
-| **System & Runtime** | Linux with unprivileged user namespaces, **pnpm `>= 12`** (automatically manages **Node.js `>= 26.0.0`** LTS via `engines.runtime`; or Node.js 26 LTS on `PATH`), **`Git >= 2.30`** (required for automatic startup `git worktree repair` self-healing across server migrations) |
-| **Sandbox & Terminal** | **`bubblewrap` (`bwrap`)** (`/usr/bin/bwrap`), **`herdr`** (`curl -fsSL https://releases.herdr.dev/app/install.sh \| sh`, on `PATH`), **`@larksuite/cli`** (installed automatically via `pnpm install`) |
-| **Coding Harnesses (Pre-Login Required)** | Install and **sign in ahead of time** to at least one supported harness on `PATH`: **`claude`** (`claude login`), **`codex`** (`codex login`), **`agy`** (`agy` account sign-in), or **`pi`** (`pi` -> `/login`) |
-| **Target Project Toolchains** | Pre-install build, runtime, and test tools required by your target repositories (e.g., `uv` / Python, `cargo` / Rust, Go, JDK, Playwright browsers for Web/UI live verification) on the host—`bwrap` mounts host `/` read-only so `Coder` and `Reviewer` run host toolchains directly |
+| **System & Runtime** | Linux with unprivileged user namespaces, **pnpm `>= 12`** (manages **Node.js `>= 26.0.0`** LTS automatically, or Node.js 26 LTS on `PATH`), and **`Git >= 2.30`** |
+| **Sandbox & Terminal** | **`bubblewrap` (`bwrap`)**, **`herdr`** (`curl -fsSL https://releases.herdr.dev/app/install.sh \| sh`), and **`@larksuite/cli`** (installed via `pnpm install`) |
+| **Coding Agents** | Install and sign in ahead of time to at least one local coding agent on `PATH` (e.g., `claude`, `codex`, `agy`, or `pi`) |
+| **Target Toolchains** | Pre-install the build, runtime, and test tools required by your target repositories (e.g., `uv`, `cargo`, Go, JDK, Playwright) on the host |
 
 ---
 
 ## Quick Start
 
-### 1. Install, Build & Run Interactive Global Setup
-
-`pnpm install` runs a silent non-TTY `postinstall` to scaffold `~/.specovo/` (`0700`) and provisions Node.js 26 LTS via `engines.runtime`. Then run `pnpm setup` to configure the global Feishu Bot and default models interactively:
+### 1. Install, Build & Configure
 
 ```bash
 git clone <your-specovo-repo-url> SpecOvO
 cd SpecOvO
 pnpm install && pnpm build
-pnpm setup               # writes feishu.jsonc, config.jsonc, and 0600 ~/.specovo/.env
-# Optional: expose `specovo` globally on PATH via `pnpm link --global` (otherwise run `pnpm specovo <cmd>`)
+pnpm setup
 ```
 
-- Raw secrets (`FEISHU_APP_SECRET` and optional LLM API keys) are stored **only** in `0600` `~/.specovo/.env` (auto-loaded at startup without overriding explicit `process.env`, masked inside `bwrap`, and never synced to Feishu).
-- Full Feishu Open Platform scopes (including optional `chat_tab` permission) & Long Connection event setup: [docs/feishu-setup.md](docs/feishu-setup.md).
+- `pnpm setup` writes non-secret settings to `~/.specovo/feishu.jsonc` and `~/.specovo/config.jsonc`, and keeps secrets (`FEISHU_APP_SECRET` and optional API keys) local in `0600` `~/.specovo/.env`.
+- For Feishu Open Platform permissions and Long Connection setup, see [docs/feishu-setup.md](docs/feishu-setup.md).
 
-### 2. Optional: Standalone Provider Login (`pnpm specovo login`)
+### 2. Optional: OAuth Provider Login
 
-`pnpm setup` already detects existing credentials (including `~/.pi/agent/auth.json`) and can launch OAuth sign-in inline. Use `pnpm specovo login` later to add, switch, or sign out of `@earendil-works/pi-ai` OAuth providers:
+`pnpm setup` detects existing credentials and can launch OAuth login inline. To manage `@earendil-works/pi-ai` OAuth providers later:
 
 ```bash
 pnpm specovo login --list
-pnpm specovo login anthropic   # saves OAuth tokens to 0600 ~/.specovo/auth.json (also reads ~/.pi/agent/auth.json)
+pnpm specovo login anthropic
 ```
 
-> Note: SpecOvO intentionally does not bundle a custom Google AI Ultra OAuth client. Use `GEMINI_API_KEY` in `~/.specovo/.env` for `workflow` models, or select the `pi` harness for Gemini subscription coding.
+### 3. Configure Default Models & Harnesses
 
-### 3. Tune Defaults (`~/.specovo/config.jsonc`)
-
-Global `~/.specovo/config.jsonc` and per-project `~/.specovo/projects/<project>/config.jsonc` use the exact same schema (`subagent` inherits unset fields from `orchestrator`; `reviewer` inherits unset fields from `coder` and always runs in a fresh blank session):
+Global `~/.specovo/config.jsonc` and per-project `~/.specovo/projects/<project>/config.jsonc` share the same schema (`subagent` inherits unset fields from `orchestrator`; `reviewer` inherits unset fields from `coder`):
 
 ```jsonc
 {
@@ -70,45 +70,45 @@ Global `~/.specovo/config.jsonc` and per-project `~/.specovo/projects/<project>/
       "model": "claude-haiku-4-5",
       "thinkingLevel": "low"
     },
-    "idleTimeoutMinutes": 30        // true-idle pi-durable session eviction (0 disables)
+    "idleTimeoutMinutes": 30
   },
   "development": {
     "coder": {
-      "harness": "claude",          // "claude" | "codex" | "agy" | "pi"
-      "permission": "auto",         // "auto" | "ask" | "bypass"
-      "args": []                    // appended last; wins on flag conflicts
+      "harness": "claude",
+      "permission": "auto",
+      "args": []
     },
     "reviewer": {
       "harness": "codex"
     },
-    "herdrIdleTimeoutMinutes": 15   // idle Herdr workspace/session reclamation (0 disables)
+    "herdrIdleTimeoutMinutes": 15
   }
 }
 ```
 
-In any Feishu thread, users can override defaults in plain natural language (for example, *"Use `pi` with `openai-codex/gpt-5` high for coding and `codex` for review"*). Full details: [docs/models-and-agents.md](docs/models-and-agents.md).
+Teammates can also override models or coding agents per workflow in natural language inside any thread. See [docs/models-and-agents.md](docs/models-and-agents.md) for details.
 
-### 4. Verify & Start the Daemon
+### 4. Verify & Start
 
 ```bash
-pnpm specovo doctor   # offline readiness check (Git >= 2.30, bwrap, herdr, models, harnesses; never prints secrets)
-pnpm specovo start    # auto-runs `specovo setup` if unconfigured; prints a 15-min `/claim <token>` if `globalAdmins` is empty
+pnpm specovo doctor   # check prerequisites, permissions, models, and coding agents
+pnpm specovo start    # start the service (prints a 15-min `/claim <token>` if no admin is set)
 ```
 
-### 5. Register a Project Repository (Two Ways)
+### 5. Bind a Project Repository
 
-- **From Feishu/Lark in natural language (Group `Maintainer`, zero server paths)**: Create a dedicated group, invite the global Bot, and have the **Group Owner or a Group Admin** mention `@<bot-name>` naturally with a project name or remote Git URL (created/cloned strictly inside the host's configured `reposDir`, default `~/specovo-repos`):
+- **From Feishu / Lark** (Group Owner or Admin): Invite the Bot to a project group and mention it naturally:
   ```text
   @<bot-name> Bind this group to a new project called my-app
-  # or clone an existing repo:
+  # or clone an existing repository:
   @<bot-name> Connect this group to https://github.com/org/my-app.git
   ```
-- **From the Linux CLI (for custom host paths outside `reposDir`)**:
+- **From the CLI** (for custom local repository paths):
   ```bash
   pnpm specovo init --project my-app --repo /srv/repos/my-app --chat-id oc_xxxxxxxx --with-config
   ```
 
-Once bound, **all group members** collaborate freely as equal trusted developers in `@<bot-name>` sub-threads. When onboarding an uninitialized existing codebase or making broad cross-cutting changes where `<repo>/spec/OVERVIEW.md` or `<repo>/spec/CONSTITUTION.md` is not initialized yet, `Orchestrator` guides `spec-bootstrap` (existing codebase) or `spec-grill` (empty greenfield repo) inside the workflow's single worktree without hijacking narrow targeted fixes or small chores into full-repo bootstrapping.
+Once bound, any group member can mention `@<bot-name>` to start a workflow, align specs, and review outcomes.
 
 ---
 
@@ -116,15 +116,15 @@ Once bound, **all group members** collaborate freely as equal trusted developers
 
 | Command | Purpose |
 | --- | --- |
-| `specovo setup` | Interactive global wizard configuring `feishu.jsonc`, `config.jsonc`, and `0600` `~/.specovo/.env` |
-| `specovo login [provider]` | `@earendil-works/pi-ai` OAuth login (`--list`, `--logout`) saving `0600` `~/.specovo/auth.json` |
-| `specovo init` | Register or update `projects/<project>/project.jsonc` (and optional `projects/<project>/config.jsonc` overrides) |
-| `specovo doctor` | Validate Node.js 26 LTS, **`Git >= 2.30`**, `bwrap`, `herdr`, `lark-cli`, `.env`/`auth.json` permissions, models, harnesses, and `<repo>/spec/` health |
-| `specovo start` | Start the daemon, run startup `git worktree repair` on existing worktrees, and handle `SIGINT`/`SIGTERM` gracefully |
-| `specovo status` | Offline snapshot of daemon state, global Bot, bound projects, effective roles, and active workflows |
+| `specovo setup` | Interactive setup wizard for Bot credentials, defaults, and `.env` |
+| `specovo login [provider]` | Manage OAuth provider sign-ins (`--list`, `--logout`) |
+| `specovo init` | Register or update a project repository binding and optional project config |
+| `specovo doctor` | Run offline readiness checks across host tools, credentials, models, and `<repo>/spec/` |
+| `specovo start` | Start the SpecOvO service |
+| `specovo status` | Show a local snapshot of the service, bound projects, and active workflows |
 
 ## Docs
 
-- [Feishu / Lark Setup Guide](docs/feishu-setup.md) — Single global Bot scopes (including optional `chat_tab`), 3-role governance, Long Connection events, in-group initialization, and Linear-grade CardKit 2.0 + `chat_tab` Board Doc setup.
-- [Models & Coding Harnesses Guide](docs/models-and-agents.md) — `workflow.{orchestrator,subagent,idleTimeoutMinutes}`, `specovo login`, `development.{coder,reviewer,herdrIdleTimeoutMinutes}`, symmetric `subagent_spawn` / `send_message` / `subagent_status` mailbox tools, 3-actor skill visibility (`15` / `10` / `6`), and natural-language overrides.
-- [Architecture, Sandbox & Operations Guide](docs/architecture.md) — In-repo `<repo>/spec/` layout, flattened worktrees, `herdr --session specovo` (`herdr session attach specovo`), 5-verb `Grill -> Plan -> Apply -> Verify -> Sync` flow, lightweight per-project `bwrap` isolation, hierarchical nested `StreamingReplyCard` with `[ Stop ]`, server migration, `systemd`, and troubleshooting.
+- [Feishu / Lark Setup Guide](docs/feishu-setup.md): App permissions, Long Connection events, role governance, and card surfaces.
+- [Models & Coding Agents Guide](docs/models-and-agents.md): Model configuration, OAuth login, coding agent harnesses, and per-thread overrides.
+- [Architecture, Sandbox & Operations Guide](docs/architecture.md): Storage layout, `bwrap` isolation, `Herdr` session management, server migration, and `systemd`.
