@@ -28,6 +28,7 @@ import {
   BotControlServer,
   createSpecovoWorkflowRuntime,
   FeishuBotSessionManager,
+  ProjectGitGraphWatcher,
   runStartupCrashAndOfflineRecovery,
   type ProjectDashboardPort,
   type SpecovoWorkflowRuntime,
@@ -62,6 +63,7 @@ export interface DaemonWorkflowOptions {
   readonly idleHibernationMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly progressHeartbeatIntervalMs?: number;
+  readonly gitGraphWatchDebounceMs?: number;
   readonly cloudDocsDomainOrigin?: string;
   readonly now?: () => Date;
   readonly onRuntimeCreated?: (
@@ -242,6 +244,20 @@ export function createDaemonWorkflowHandlers(
     });
 
     const startingWorkflowThreads = new Set<string>();
+    const gitGraphWatcher = new ProjectGitGraphWatcher({
+      store: ctx.store,
+      syncProjectGitGraphData: async (projectId) => {
+        const boardSync = dashboardController.getBoardDocSynchronizer();
+        if (!boardSync) {
+          return;
+        }
+        await boardSync.syncProjectGitGraphData(projectId);
+      },
+      ...(options.gitGraphWatchDebounceMs !== undefined
+        ? { debounceMs: options.gitGraphWatchDebounceMs }
+        : {}),
+      logger: createWorkflowLoggerAdapter(ctx.logger),
+    });
     const botControl = new BotControlServer({
       store: ctx.store,
       configPanel,
@@ -308,6 +324,7 @@ export function createDaemonWorkflowHandlers(
             started.slug,
             worktreePath,
           );
+          gitGraphWatcher.watchProject(req.projectId);
           return {
             ok: true,
             slug: started.slug,
@@ -332,6 +349,7 @@ export function createDaemonWorkflowHandlers(
             ...(req.targetBranch ? { targetBranch: req.targetBranch } : {}),
             ...(req.commitSha ? { commitSha: req.commitSha } : {}),
           });
+          gitGraphWatcher.watchProject(req.projectId);
           return {
             ok: true,
             slug: finished.slug,
@@ -352,6 +370,7 @@ export function createDaemonWorkflowHandlers(
             ...(req.callerThreadId ? { callerThreadId: req.callerThreadId } : {}),
             ...(req.allowGlobalAdmin ? { allowGlobalAdmin: true } : {}),
           });
+          gitGraphWatcher.watchProject(req.projectId);
           return {
             ok: true,
             slug: req.slug,
@@ -482,6 +501,7 @@ export function createDaemonWorkflowHandlers(
             `Best-effort pinned Project Workflows Dashboard & chat_tab Board Doc creation failed for "${project.name}": ${describeError(error)}`,
           );
         }
+        gitGraphWatcher.watchProject(project.name);
       },
       onStarted: async (startedCtx) => {
         if (!startedCtx.getProjectClient()) {
@@ -499,6 +519,7 @@ export function createDaemonWorkflowHandlers(
             );
           }
         }
+        gitGraphWatcher.start();
         try {
           refreshConfiguredModels();
           await runStartupCrashAndOfflineRecovery({
@@ -559,6 +580,7 @@ export function createDaemonWorkflowHandlers(
         };
       },
       onShutdown: async () => {
+        await gitGraphWatcher.close();
         await botSessions.dispose();
         await botControl.close();
         await runtime.dispose();

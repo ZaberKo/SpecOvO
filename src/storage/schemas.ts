@@ -282,6 +282,14 @@ export const FeishuDomainKindSchema = Type.Union([
 ]);
 export type FeishuDomainKind = Static<typeof FeishuDomainKindSchema>;
 
+export const FEISHU_ADDON_COMPONENT_TYPE_ID_PATTERN = /^blk_[A-Za-z0-9_]+$/;
+
+export const FeishuAddonComponentTypeIdSchema = Type.String({
+  minLength: 5,
+  maxLength: 128,
+  pattern: FEISHU_ADDON_COMPONENT_TYPE_ID_PATTERN.source,
+});
+
 export const FeishuConfigSchema = Type.Object(
   {
     $schema: Type.Optional(Type.String({ minLength: 1 })),
@@ -291,13 +299,14 @@ export const FeishuConfigSchema = Type.Object(
     domain: Type.Optional(FeishuDomainKindSchema),
     feishuDomain: Type.Optional(Type.String({ minLength: 1 })),
     reposDir: Type.Optional(Type.String({ minLength: 1 })),
+    gitGraphAddonComponentTypeId: Type.Optional(FeishuAddonComponentTypeIdSchema),
     globalAdmins: Type.Array(Type.String({ minLength: 1 })),
   },
   {
     $id: 'https://specovo.internal/schemas/feishu.schema.json',
     title: 'SpecOvO Global Feishu Bot Configuration',
     description:
-      'Single global Feishu Bot connection metadata, managed workspace root, and Global Machine Admins.',
+      'Single global Feishu Bot connection metadata, managed workspace root, optional Project Board Git Graph Docs Add-on component type ID, and Global Machine Admins.',
     additionalProperties: false,
   },
 );
@@ -319,12 +328,15 @@ export const ProjectConfigSchema = Type.Object(
     dashboardTopNoticePending: Type.Optional(Type.Boolean()),
     boardDocToken: Type.Optional(Type.String({ minLength: 1 })),
     boardChatTabId: Type.Optional(Type.String({ minLength: 1 })),
+    boardAddonBlockId: Type.Optional(Type.String({ minLength: 1 })),
+    boardDataBlockId: Type.Optional(Type.String({ minLength: 1 })),
+    boardDataHash: Type.Optional(Type.String({ minLength: 1 })),
   },
   {
     $id: 'https://specovo.internal/schemas/project.schema.json',
     title: 'SpecOvO Per-Project Repository & Feishu Group Binding',
     description:
-      'Decoupled per-project name, repository path, bound Feishu group chatId, synced group roles, Cloud Docs root token, pinned Project Workflows Dashboard card IDs, and full-screen Project Board doc/tab IDs.',
+      'Decoupled per-project name, repository path, bound Feishu group chatId, synced group roles, Cloud Docs root token, pinned Project Workflows Dashboard card IDs, and full-screen Project Board doc/tab/add-on anchor IDs.',
     additionalProperties: false,
   },
 );

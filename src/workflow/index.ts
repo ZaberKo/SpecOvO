@@ -7,3 +7,4 @@ export * from './bot-control.js';
 export * from './feishu-assistant.js';
 export * from './runtime.js';
 export * from './startup-recovery.js';
+export * from './git-graph-watcher.js';

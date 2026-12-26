@@ -1,6 +1,7 @@
 export * from './types.js';
 export * from './security.js';
 export * from './git.js';
+export * from './git-graph-collector.js';
 export * from './auth-guard.js';
 export * from './worktree-manager.js';
 export * from './bwrap-mounts.js';

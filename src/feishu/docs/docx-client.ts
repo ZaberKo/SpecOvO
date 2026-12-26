@@ -6,21 +6,33 @@ type SdkDescendantPayload = NonNullable<
   >["data"]
 >["descendants"];
 
+export class DocxBlockApiError extends Error {
+  public readonly code?: number;
+
+  public constructor(message: string, code?: number) {
+    super(message);
+    this.name = "DocxBlockApiError";
+    if (code !== undefined) {
+      this.code = code;
+    }
+  }
+}
+
 /**
- * Inspects a Feishu `docx` document root block and batch-deletes all existing
- * child blocks so the document can be cleanly repopulated in-place.
+ * Inspects a Feishu `docx` document root block and returns its ordered direct
+ * child block IDs, or `undefined` when `documentBlock.get` is unavailable and
+ * `skipIfUnsupported` is enabled.
  */
-export async function clearExistingDocumentChildren(
+export async function listDocumentRootChildIds(
   client: FeishuSdkClient,
   documentId: string,
   options?: { readonly skipIfUnsupported?: boolean },
-): Promise<void> {
+): Promise<string[] | undefined> {
   if (
     options?.skipIfUnsupported &&
-    (typeof client.docx?.documentBlock?.get !== "function" ||
-      typeof client.docx?.documentBlockChildren?.batchDelete !== "function")
+    typeof client.docx?.documentBlock?.get !== "function"
   ) {
-    return;
+    return undefined;
   }
 
   const getRes = (await client.docx.documentBlock.get({
@@ -38,27 +50,154 @@ export async function clearExistingDocumentChildren(
     };
   };
   if (getRes.code !== undefined && getRes.code !== 0) {
-    throw new Error(
+    throw new DocxBlockApiError(
       `Failed to inspect existing document blocks for "${documentId}": ${getRes.msg ?? String(getRes.code)}`,
+      getRes.code,
     );
   }
-  const childCount = getRes.data?.block?.children?.length ?? 0;
-  if (childCount > 0) {
-    const delRes = await client.docx.documentBlockChildren.batchDelete({
+  return [...(getRes.data?.block?.children ?? [])];
+}
+
+/**
+ * Lists all blocks in a Feishu `docx` document via paginated `docx.documentBlock.list`,
+ * returning `undefined` if `documentBlock.list` is unavailable and `skipIfUnsupported` is set.
+ */
+export async function listDocumentBlocks(
+  client: FeishuSdkClient,
+  documentId: string,
+  options?: { readonly skipIfUnsupported?: boolean },
+): Promise<DocxBlockNode[] | undefined> {
+  if (
+    options?.skipIfUnsupported &&
+    typeof client.docx?.documentBlock?.list !== "function"
+  ) {
+    return undefined;
+  }
+
+  const allBlocks: DocxBlockNode[] = [];
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < 50; page += 1) {
+    const listRes = (await client.docx.documentBlock.list({
       path: {
         document_id: documentId,
-        block_id: documentId,
       },
-      data: {
-        start_index: 0,
-        end_index: childCount,
+      params: {
+        page_size: 500,
+        ...(pageToken ? { page_token: pageToken } : {}),
       },
-    });
-    if (delRes.code !== undefined && delRes.code !== 0) {
-      throw new Error(
-        `Failed to clear document blocks for "${documentId}": ${delRes.msg ?? String(delRes.code)}`,
+    })) as {
+      code?: number;
+      msg?: string;
+      data?: {
+        items?: DocxBlockNode[];
+        has_more?: boolean;
+        page_token?: string;
+      };
+    };
+    if (listRes.code !== undefined && listRes.code !== 0) {
+      throw new DocxBlockApiError(
+        `Failed to list document blocks for "${documentId}": ${listRes.msg ?? String(listRes.code)}`,
+        listRes.code,
       );
     }
+    if (Array.isArray(listRes.data?.items)) {
+      allBlocks.push(...listRes.data.items);
+    }
+    if (!listRes.data?.has_more || !listRes.data?.page_token) {
+      break;
+    }
+    pageToken = listRes.data.page_token;
+  }
+
+  return allBlocks;
+}
+
+/**
+ * Batch-deletes root child blocks in half-open index range `[startIndex, endIndex)`.
+ */
+export async function deleteDocumentChildRange(
+  client: FeishuSdkClient,
+  documentId: string,
+  startIndex: number,
+  endIndex: number,
+): Promise<void> {
+  if (endIndex <= startIndex) {
+    return;
+  }
+  const delRes = await client.docx.documentBlockChildren.batchDelete({
+    path: {
+      document_id: documentId,
+      block_id: documentId,
+    },
+    data: {
+      start_index: startIndex,
+      end_index: endIndex,
+    },
+  });
+  if (delRes.code !== undefined && delRes.code !== 0) {
+    throw new DocxBlockApiError(
+      `Failed to delete document blocks [${startIndex}, ${endIndex}) for "${documentId}": ${delRes.msg ?? String(delRes.code)}`,
+      delRes.code,
+    );
+  }
+}
+
+/**
+ * Updates a single text/code block's content in-place via `docx.documentBlock.patch`
+ * (`update_text_elements`), pushing live collaborative changes without recreating blocks.
+ */
+export async function patchDocumentBlockText(
+  client: FeishuSdkClient,
+  documentId: string,
+  blockId: string,
+  content: string,
+): Promise<void> {
+  if (typeof client.docx?.documentBlock?.patch !== "function") {
+    throw new DocxBlockApiError(
+      `Feishu docx.documentBlock.patch is unavailable for "${documentId}/${blockId}"`,
+    );
+  }
+  const patchRes = await client.docx.documentBlock.patch({
+    path: {
+      document_id: documentId,
+      block_id: blockId,
+    },
+    data: {
+      update_text_elements: {
+        elements: [{ text_run: { content } }],
+      },
+    },
+  });
+  if (patchRes.code !== undefined && patchRes.code !== 0) {
+    throw new DocxBlockApiError(
+      `Failed to patch document block "${blockId}" in "${documentId}": ${patchRes.msg ?? String(patchRes.code)}`,
+      patchRes.code,
+    );
+  }
+}
+
+/**
+ * Inspects a Feishu `docx` document root block and batch-deletes all existing
+ * child blocks so the document can be cleanly repopulated in-place.
+ */
+export async function clearExistingDocumentChildren(
+  client: FeishuSdkClient,
+  documentId: string,
+  options?: { readonly skipIfUnsupported?: boolean },
+): Promise<void> {
+  if (
+    options?.skipIfUnsupported &&
+    (typeof client.docx?.documentBlock?.get !== "function" ||
+      typeof client.docx?.documentBlockChildren?.batchDelete !== "function")
+  ) {
+    return;
+  }
+
+  const children = await listDocumentRootChildIds(client, documentId, options);
+  const childCount = children?.length ?? 0;
+  if (childCount > 0) {
+    await deleteDocumentChildRange(client, documentId, 0, childCount);
   }
 }
 
@@ -69,6 +208,7 @@ export interface ReplaceDocumentDescendantsParams {
   readonly blocks: readonly DocxBlockNode[];
   readonly clearExisting?: boolean;
   readonly skipClearIfUnsupported?: boolean;
+  readonly insertIndex?: number;
   readonly errorContext?: string;
 }
 
@@ -104,12 +244,12 @@ export async function replaceDocumentDescendants(
     data: {
       children_id: params.rootBlockIds,
       descendants: descendants as unknown as SdkDescendantPayload,
-      index: 0,
+      index: params.insertIndex ?? 0,
     },
   });
   if (insertRes.code !== undefined && insertRes.code !== 0) {
     const prefix = params.errorContext ?? `Failed to populate Cloud Doc "${params.documentId}"`;
-    throw new Error(`${prefix}: ${insertRes.msg ?? String(insertRes.code)}`);
+    throw new DocxBlockApiError(`${prefix}: ${insertRes.msg ?? String(insertRes.code)}`, insertRes.code);
   }
 
   const relations = (

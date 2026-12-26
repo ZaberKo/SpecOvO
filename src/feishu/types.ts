@@ -127,6 +127,7 @@ export interface FeishuBotConfig {
   domain?: FeishuDomainKind;
   feishuDomain?: string;
   reposDir?: string;
+  gitGraphAddonComponentTypeId?: string;
   globalAdmins: string[];
 }
 
@@ -610,6 +611,7 @@ export const DocxBlockType = {
   Callout: 19,
   Divider: 22,
   Image: 27,
+  AddOns: 40,
 } as const;
 
 export type DocxBlockTypeId = (typeof DocxBlockType)[keyof typeof DocxBlockType];
@@ -658,6 +660,12 @@ export interface DocxImagePayload {
   height?: number;
 }
 
+export interface DocxAddOnsPayload {
+  component_id?: string;
+  component_type_id: string;
+  record?: string;
+}
+
 export interface DocxBlockNode {
   block_id: string;
   parent_id?: string;
@@ -675,6 +683,7 @@ export interface DocxBlockNode {
   callout?: DocxCalloutPayload;
   divider?: Record<string, never>;
   image?: DocxImagePayload;
+  add_ons?: DocxAddOnsPayload;
 }
 
 /**

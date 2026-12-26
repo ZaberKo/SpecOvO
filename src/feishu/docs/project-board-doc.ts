@@ -1,3 +1,4 @@
+import { collectProjectGitGraphSnapshot } from "../../execution/git-graph-collector.js";
 import type { ProjectConfig, WorkflowState } from "../../storage/schemas.js";
 import type { SpecovoStore } from "../../storage/store.js";
 import {
@@ -18,7 +19,20 @@ import {
   type DocxTextElement,
   type FeishuSdkClient,
 } from "../types.js";
-import { replaceDocumentDescendants } from "./docx-client.js";
+import {
+  DocxBlockApiError,
+  deleteDocumentChildRange,
+  listDocumentBlocks,
+  listDocumentRootChildIds,
+  patchDocumentBlockText,
+  replaceDocumentDescendants,
+} from "./docx-client.js";
+import {
+  GIT_GRAPH_DATA_MARKER,
+  buildGitGraphAddonRecord,
+  serializeGitGraphDataBlockContent,
+  type GitGraphSnapshot,
+} from "./git-graph-schema.js";
 
 /** Backward-compatible alias of `ProjectConfig` (board metadata fields are native in `ProjectConfigSchema`). */
 export type ProjectConfigWithBoardMeta = ProjectConfig;
@@ -26,18 +40,25 @@ export type ProjectConfigWithBoardMeta = ProjectConfig;
 /** Backward-compatible alias of `WorkflowState` (single-worktree branch fields are native in `WorkflowStateSchema`). */
 export type WorkflowStateWithBranchMeta = WorkflowState;
 
+export const PROJECT_BOARD_GIT_ADDON_TEMP_ID = "brd_git_addon";
+export const PROJECT_BOARD_GIT_DATA_TEMP_ID = "brd_git_data";
+
 export interface BuildProjectBoardDocParams {
   readonly project: ProjectConfig;
   readonly tasks: readonly WorkflowState[];
   readonly webOrigin: string;
   readonly botName?: string;
   readonly syncedAtIso?: string;
+  readonly gitGraphAddonComponentTypeId?: string;
+  readonly gitGraphSnapshot?: GitGraphSnapshot;
 }
 
 export interface BuiltProjectBoardDoc {
   readonly title: string;
   readonly rootBlockIds: string[];
   readonly blocks: DocxBlockNode[];
+  readonly addonTempBlockId?: string;
+  readonly dataTempBlockId?: string;
 }
 
 export interface EnsureGroupBoardChatTabParams {
@@ -54,12 +75,34 @@ export interface EnsureGroupBoardChatTabResult {
   readonly error?: string;
 }
 
+export interface SyncProjectBoardOptions {
+  readonly snapshot?: GitGraphSnapshot;
+}
+
 export interface SyncProjectBoardResult {
   readonly boardDocToken: string;
   readonly boardDocUrl: string;
   readonly boardChatTabId?: string;
+  readonly boardAddonBlockId?: string;
+  readonly boardDataBlockId?: string;
+  readonly boardDataHash?: string;
   readonly chatTabMounted: boolean;
   readonly chatTabError?: string;
+}
+
+export interface SyncProjectGitGraphDataOptions {
+  readonly force?: boolean;
+}
+
+export interface SyncProjectGitGraphDataResult {
+  readonly updated: boolean;
+  readonly skipped: boolean;
+  readonly selfHealed?: boolean;
+  readonly reason: "addon_not_configured" | "unchanged_hash" | "patched" | "rebuilt";
+  readonly boardDocToken?: string;
+  readonly boardAddonBlockId?: string;
+  readonly boardDataBlockId?: string;
+  readonly contentHash?: string;
 }
 
 export interface ProjectBoardDocSynchronizerOptions {
@@ -69,20 +112,25 @@ export interface ProjectBoardDocSynchronizerOptions {
   readonly nowIso?: () => string;
   readonly tabName?: string;
   /**
-   * Optional persistence hook invoked whenever `boardDocToken` or `boardChatTabId`
+   * Optional persistence hook invoked whenever Project Board metadata
+   * (`boardDocToken`, `boardChatTabId`, `boardAddonBlockId`, `boardDataBlockId`, `boardDataHash`)
    * is created or updated (used alongside `store.updateProjectConfig`).
    */
   readonly onPersistBoardMeta?: (meta: {
     readonly projectId: string;
     readonly boardDocToken: string;
     readonly boardChatTabId?: string;
+    readonly boardAddonBlockId?: string;
+    readonly boardDataBlockId?: string;
+    readonly boardDataHash?: string;
   }) => void | Promise<void>;
 }
 
 /**
  * Builds a Linear-style full-screen **Project Board Cloud Doc** (`docx`) block tree
- * summarizing project health, Awaiting Approval workflows, Active workflows, and Recent History,
- * with direct clickable Review Cloud Doc links on every item.
+ * summarizing project health, optional embedded Workflow-Aware Git Graph Docs Add-on,
+ * Awaiting Approval workflows, Active workflows, Recent History, and optional folded
+ * `SPECOVO_GIT_GRAPH_DATA_V1` sync data block.
  */
 export function buildProjectBoardDocBlocks(
   params: BuildProjectBoardDocParams,
@@ -161,6 +209,23 @@ export function buildProjectBoardDocBlocks(
       },
     },
   );
+
+  const componentTypeId = params.gitGraphAddonComponentTypeId?.trim();
+  const gitSnapshot = params.gitGraphSnapshot;
+  let addonTempBlockId: string | undefined;
+  let dataTempBlockId: string | undefined;
+
+  if (componentTypeId && gitSnapshot) {
+    addonTempBlockId = PROJECT_BOARD_GIT_ADDON_TEMP_ID;
+    addRoot({
+      block_id: addonTempBlockId,
+      block_type: DocxBlockType.AddOns,
+      add_ons: {
+        component_type_id: componentTypeId,
+        record: buildGitGraphAddonRecord(gitSnapshot),
+      },
+    });
+  }
 
   const appendWorkflowSection = (
     sectionTitle: string,
@@ -275,11 +340,99 @@ export function buildProjectBoardDocBlocks(
     history.length > 5,
   );
 
+  if (componentTypeId && gitSnapshot) {
+    addRoot({
+      block_id: nextId("brd_git_data_h1"),
+      block_type: DocxBlockType.Heading1,
+      heading1: {
+        elements: [{ text_run: { content: "Git Graph Sync Data (Auto-managed)" } }],
+        style: { folded: true },
+      },
+    });
+    dataTempBlockId = PROJECT_BOARD_GIT_DATA_TEMP_ID;
+    addRoot({
+      block_id: dataTempBlockId,
+      block_type: DocxBlockType.Code,
+      code: {
+        elements: [
+          {
+            text_run: {
+              content: serializeGitGraphDataBlockContent(gitSnapshot),
+            },
+          },
+        ],
+        style: { wrap: true },
+      },
+    });
+  }
+
   return {
     title: `Project Board · ${project.name}`,
     rootBlockIds,
     blocks,
+    ...(addonTempBlockId ? { addonTempBlockId } : {}),
+    ...(dataTempBlockId ? { dataTempBlockId } : {}),
   };
+}
+
+function collectSubtreeBlocks(
+  rootIds: readonly string[],
+  allBlocks: readonly DocxBlockNode[],
+): DocxBlockNode[] {
+  const byId = new Map<string, DocxBlockNode>();
+  for (const block of allBlocks) {
+    byId.set(block.block_id, block);
+  }
+  const result: DocxBlockNode[] = [];
+  const visit = (id: string) => {
+    const node = byId.get(id);
+    if (!node) return;
+    result.push(node);
+    for (const childId of node.children ?? []) {
+      visit(childId);
+    }
+  };
+  for (const rootId of rootIds) {
+    visit(rootId);
+  }
+  return result;
+}
+
+function extractBlockPlainText(block: DocxBlockNode): string {
+  const payload =
+    block.code ??
+    block.text ??
+    block.heading1 ??
+    block.heading2 ??
+    block.heading3 ??
+    block.heading4 ??
+    block.bullet ??
+    block.ordered ??
+    block.quote;
+  if (!payload?.elements) {
+    return "";
+  }
+  return payload.elements.map((el) => el.text_run?.content ?? "").join("");
+}
+
+function isTransientOrPermissionDocxError(error: unknown): boolean {
+  if (error instanceof DocxBlockApiError && error.code !== undefined) {
+    // Rate limit (99991400 / 429) or permission denied (99991672 / 99991668 / 403)
+    return (
+      error.code === 99991400 ||
+      error.code === 429 ||
+      error.code === 99991672 ||
+      error.code === 99991668 ||
+      error.code === 403
+    );
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return (
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    msg.includes("permission") ||
+    msg.includes("access denied")
+  );
 }
 
 interface RawChatTabResponse {
@@ -444,10 +597,20 @@ export async function ensureGroupBoardChatTab(
   }
 }
 
+interface CachedBoardMeta {
+  boardDocToken: string;
+  boardChatTabId?: string;
+  boardAddonBlockId?: string;
+  boardDataBlockId?: string;
+  boardDataHash?: string;
+}
+
 /**
  * Maintains 1 live-synced Linear-style full-screen **Project Board Cloud Doc** (`docx`)
- * per bound project and mounts it directly on the Feishu group's top **Chat Tab** (`im.v1.chatTab`),
- * persisting `boardDocToken` / `boardChatTabId` into `project.jsonc`.
+ * per bound project, embeds the optional Workflow-Aware Git Graph `add_ons` block
+ * (`block_type: 40`) paired with a folded `SPECOVO_GIT_GRAPH_DATA_V1` `Code` data block
+ * updated in-place via zero-flicker `documentBlock.patch`, and mounts the doc on the
+ * Feishu group's top **Chat Tab** (`im.v1.chatTab`), persisting metadata into `project.jsonc`.
  */
 export class ProjectBoardDocSynchronizer {
   private readonly store: SpecovoStore;
@@ -456,10 +619,8 @@ export class ProjectBoardDocSynchronizer {
   private readonly nowIso: () => string;
   private readonly tabName: string;
   private readonly onPersistBoardMeta?: ProjectBoardDocSynchronizerOptions["onPersistBoardMeta"];
-  private readonly cachedBoardMeta = new Map<
-    string,
-    { boardDocToken: string; boardChatTabId?: string }
-  >();
+  private readonly cachedBoardMeta = new Map<string, CachedBoardMeta>();
+  private readonly projectOpChains = new Map<string, Promise<unknown>>();
 
   public constructor(options: ProjectBoardDocSynchronizerOptions) {
     this.store = options.store;
@@ -489,25 +650,88 @@ export class ProjectBoardDocSynchronizer {
   /**
    * Creates or updates the project's full-screen **Project Board Cloud Doc** (`docx`)
    * and mounts/updates the group's top `chat_tab` (`tab_type: "doc"`).
+   *
+   * When `feishu.jsonc` configures `gitGraphAddonComponentTypeId`, preserves any live
+   * `boardAddonBlockId` in-place so open Feishu Docs Add-on iframes never unmount during
+   * workflow state transitions.
    */
-  public async syncProjectBoard(projectId: string): Promise<SyncProjectBoardResult> {
+  public async syncProjectBoard(
+    projectId: string,
+    options?: SyncProjectBoardOptions,
+  ): Promise<SyncProjectBoardResult> {
+    return this.runSerialized(projectId, () =>
+      this.syncProjectBoardInternal(projectId, options),
+    );
+  }
+
+  /**
+   * Event-driven zero-flicker data sync for the embedded Workflow-Aware Git Graph Add-on.
+   *
+   * Collects `GitGraphSnapshot`; skips OpenAPI completely (`0` calls) when `contentHash`
+   * matches persisted `boardDataHash` (unless `force: true`). Otherwise patches ONLY
+   * `boardDataBlockId` in-place via `docx.documentBlock.patch`, falling back to full
+   * `syncProjectBoard` self-heal only when the block or document anchor was deleted.
+   */
+  public async syncProjectGitGraphData(
+    projectId: string,
+    options?: SyncProjectGitGraphDataOptions,
+  ): Promise<SyncProjectGitGraphDataResult> {
+    return this.runSerialized(projectId, () =>
+      this.syncProjectGitGraphDataInternal(projectId, options),
+    );
+  }
+
+  private runSerialized<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.projectOpChains.get(projectId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(fn);
+    const tracked = next.finally(() => {
+      if (this.projectOpChains.get(projectId) === tracked) {
+        this.projectOpChains.delete(projectId);
+      }
+    });
+    this.projectOpChains.set(projectId, tracked);
+    return next;
+  }
+
+  private async syncProjectBoardInternal(
+    projectId: string,
+    options?: SyncProjectBoardOptions,
+  ): Promise<SyncProjectBoardResult> {
     const project = this.store.readProjectConfig(projectId);
     const tasks = this.store.listWorkflows(projectId);
     const webOrigin = this.resolveWebOrigin();
     const botName = this.getBotName?.();
+    const componentTypeId = this.resolveGitGraphAddonComponentTypeId();
+
+    const snapshot =
+      componentTypeId !== undefined
+        ? (options?.snapshot ??
+          (await collectProjectGitGraphSnapshot({
+            store: this.store,
+            projectId,
+            webOrigin,
+            nowIso: this.nowIso,
+          })))
+        : undefined;
+
     const built = buildProjectBoardDocBlocks({
       project,
       tasks,
       webOrigin,
       ...(botName ? { botName } : {}),
       syncedAtIso: this.nowIso(),
+      ...(componentTypeId && snapshot
+        ? {
+            gitGraphAddonComponentTypeId: componentTypeId,
+            gitGraphSnapshot: snapshot,
+          }
+        : {}),
     });
 
     const client = this.getClient(projectId);
+    const cached = this.cachedBoardMeta.get(projectId);
     let boardDocToken =
-      project.boardDocToken?.trim() ||
-      this.cachedBoardMeta.get(projectId)?.boardDocToken ||
-      "";
+      project.boardDocToken?.trim() || cached?.boardDocToken || "";
     const isExisting = Boolean(boardDocToken);
 
     if (!boardDocToken) {
@@ -530,20 +754,70 @@ export class ProjectBoardDocSynchronizer {
       }
     }
 
-    await replaceDocumentDescendants({
-      client,
-      documentId: boardDocToken,
-      rootBlockIds: built.rootBlockIds,
-      blocks: built.blocks,
-      clearExisting: isExisting,
-      skipClearIfUnsupported: true,
-      errorContext: "Failed to populate Project Board Cloud Doc blocks",
-    });
+    let resolvedAddonBlockId: string | undefined;
+    let resolvedDataBlockId: string | undefined;
+    const resolvedDataHash = snapshot?.contentHash;
+
+    const existingAddonBlockId =
+      project.boardAddonBlockId?.trim() || cached?.boardAddonBlockId;
+    const existingDataBlockId =
+      project.boardDataBlockId?.trim() || cached?.boardDataBlockId;
+    const existingDataHash =
+      project.boardDataHash?.trim() || cached?.boardDataHash;
+
+    if (componentTypeId && snapshot && built.addonTempBlockId && built.dataTempBlockId) {
+      const preserved = await this.trySyncAroundPreservedAddon({
+        client,
+        boardDocToken,
+        isExisting,
+        componentTypeId,
+        snapshot,
+        built,
+        existingAddonBlockId,
+        existingDataBlockId,
+        existingDataHash,
+      });
+
+      if (preserved) {
+        resolvedAddonBlockId = preserved.boardAddonBlockId;
+        resolvedDataBlockId = preserved.boardDataBlockId;
+      } else {
+        const { blockIdMap } = await replaceDocumentDescendants({
+          client,
+          documentId: boardDocToken,
+          rootBlockIds: built.rootBlockIds,
+          blocks: built.blocks,
+          clearExisting: isExisting,
+          skipClearIfUnsupported: true,
+          errorContext: "Failed to populate Project Board Cloud Doc blocks",
+        });
+
+        const discovered = await this.resolveCreatedAddonAndDataBlockIds({
+          client,
+          boardDocToken,
+          componentTypeId,
+          addonTempBlockId: built.addonTempBlockId,
+          dataTempBlockId: built.dataTempBlockId,
+          blockIdMap,
+        });
+        resolvedAddonBlockId = discovered.boardAddonBlockId;
+        resolvedDataBlockId = discovered.boardDataBlockId;
+      }
+    } else {
+      await replaceDocumentDescendants({
+        client,
+        documentId: boardDocToken,
+        rootBlockIds: built.rootBlockIds,
+        blocks: built.blocks,
+        clearExisting: isExisting,
+        skipClearIfUnsupported: true,
+        errorContext: "Failed to populate Project Board Cloud Doc blocks",
+      });
+    }
 
     const boardDocUrl = `${webOrigin}/docx/${encodeURIComponent(boardDocToken)}`;
     const existingTabId =
-      project.boardChatTabId?.trim() ||
-      this.cachedBoardMeta.get(projectId)?.boardChatTabId;
+      project.boardChatTabId?.trim() || cached?.boardChatTabId;
 
     const tabResult = await ensureGroupBoardChatTab({
       client,
@@ -557,37 +831,450 @@ export class ProjectBoardDocSynchronizer {
     this.cachedBoardMeta.set(projectId, {
       boardDocToken,
       ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
+      ...(resolvedAddonBlockId ? { boardAddonBlockId: resolvedAddonBlockId } : {}),
+      ...(resolvedDataBlockId ? { boardDataBlockId: resolvedDataBlockId } : {}),
+      ...(resolvedDataHash ? { boardDataHash: resolvedDataHash } : {}),
     });
 
-    await this.persistBoardMetadata(projectId, boardDocToken, resolvedTabId);
+    await this.persistBoardMetadata({
+      projectId,
+      boardDocToken,
+      ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
+      ...(resolvedAddonBlockId ? { boardAddonBlockId: resolvedAddonBlockId } : {}),
+      ...(resolvedDataBlockId ? { boardDataBlockId: resolvedDataBlockId } : {}),
+      ...(resolvedDataHash ? { boardDataHash: resolvedDataHash } : {}),
+    });
 
     return {
       boardDocToken,
       boardDocUrl,
       ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
+      ...(resolvedAddonBlockId ? { boardAddonBlockId: resolvedAddonBlockId } : {}),
+      ...(resolvedDataBlockId ? { boardDataBlockId: resolvedDataBlockId } : {}),
+      ...(resolvedDataHash ? { boardDataHash: resolvedDataHash } : {}),
       chatTabMounted: tabResult.mounted,
       ...(tabResult.error ? { chatTabError: tabResult.error } : {}),
     };
   }
 
-  private async persistBoardMetadata(
-    projectId: string,
-    boardDocToken: string,
-    boardChatTabId?: string,
-  ): Promise<void> {
-    if (this.onPersistBoardMeta) {
-      await this.onPersistBoardMeta({
-        projectId,
-        boardDocToken,
-        ...(boardChatTabId ? { boardChatTabId } : {}),
+  private async trySyncAroundPreservedAddon(params: {
+    readonly client: FeishuSdkClient;
+    readonly boardDocToken: string;
+    readonly isExisting: boolean;
+    readonly componentTypeId: string;
+    readonly snapshot: GitGraphSnapshot;
+    readonly built: BuiltProjectBoardDoc;
+    readonly existingAddonBlockId?: string;
+    readonly existingDataBlockId?: string;
+    readonly existingDataHash?: string;
+  }): Promise<
+    { readonly boardAddonBlockId: string; readonly boardDataBlockId?: string } | undefined
+  > {
+    if (
+      !params.isExisting ||
+      !params.existingAddonBlockId ||
+      !params.built.addonTempBlockId ||
+      !params.built.dataTempBlockId
+    ) {
+      return undefined;
+    }
+    if (
+      typeof params.client.docx?.documentBlock?.get !== "function" ||
+      typeof params.client.docx?.documentBlockChildren?.batchDelete !== "function"
+    ) {
+      return undefined;
+    }
+
+    const rootChildren = await listDocumentRootChildIds(
+      params.client,
+      params.boardDocToken,
+      { skipIfUnsupported: true },
+    );
+    if (!rootChildren) {
+      return undefined;
+    }
+    const addonIndex = rootChildren.indexOf(params.existingAddonBlockId);
+    if (addonIndex < 0) {
+      // User deleted the add_ons block manually; caller will do a full self-heal rebuild.
+      return undefined;
+    }
+
+    const builtAddonIdx = params.built.rootBlockIds.indexOf(params.built.addonTempBlockId);
+    const builtDataIdx = params.built.rootBlockIds.indexOf(params.built.dataTempBlockId);
+    if (builtAddonIdx < 0 || builtDataIdx <= builtAddonIdx) {
+      return undefined;
+    }
+
+    const beforeRootIds = params.built.rootBlockIds.slice(0, builtAddonIdx);
+    const middleRootIds = params.built.rootBlockIds.slice(builtAddonIdx + 1, builtDataIdx);
+    const afterAddonWithDataRootIds = params.built.rootBlockIds.slice(builtAddonIdx + 1);
+
+    const beforeBlocks = collectSubtreeBlocks(beforeRootIds, params.built.blocks);
+    const middleBlocks = collectSubtreeBlocks(middleRootIds, params.built.blocks);
+    const afterAddonWithDataBlocks = collectSubtreeBlocks(
+      afterAddonWithDataRootIds,
+      params.built.blocks,
+    );
+
+    const dataIndex =
+      params.existingDataBlockId !== undefined
+        ? rootChildren.indexOf(params.existingDataBlockId)
+        : -1;
+    const canReuseDataBlock =
+      dataIndex > addonIndex &&
+      typeof params.client.docx?.documentBlock?.patch === "function";
+
+    if (canReuseDataBlock && params.existingDataBlockId) {
+      let dataPatchSucceeded = true;
+      if (params.existingDataHash !== params.snapshot.contentHash) {
+        try {
+          await patchDocumentBlockText(
+            params.client,
+            params.boardDocToken,
+            params.existingDataBlockId,
+            serializeGitGraphDataBlockContent(params.snapshot),
+          );
+        } catch (error) {
+          if (isTransientOrPermissionDocxError(error)) {
+            throw error;
+          }
+          dataPatchSucceeded = false;
+        }
+      }
+
+      if (dataPatchSucceeded) {
+        // Delete strictly outside `{addonIndex, dataIndex}` from high index to low index.
+        await deleteDocumentChildRange(
+          params.client,
+          params.boardDocToken,
+          dataIndex + 1,
+          rootChildren.length,
+        );
+        await deleteDocumentChildRange(
+          params.client,
+          params.boardDocToken,
+          addonIndex + 1,
+          dataIndex,
+        );
+        await deleteDocumentChildRange(
+          params.client,
+          params.boardDocToken,
+          0,
+          addonIndex,
+        );
+
+        // Live children are now `[existingAddonBlockId, existingDataBlockId]`.
+        if (beforeRootIds.length > 0) {
+          await replaceDocumentDescendants({
+            client: params.client,
+            documentId: params.boardDocToken,
+            rootBlockIds: beforeRootIds,
+            blocks: beforeBlocks,
+            clearExisting: false,
+            insertIndex: 0,
+            errorContext: "Failed to update Project Board summary block",
+          });
+        }
+        if (middleRootIds.length > 0) {
+          await replaceDocumentDescendants({
+            client: params.client,
+            documentId: params.boardDocToken,
+            rootBlockIds: middleRootIds,
+            blocks: middleBlocks,
+            clearExisting: false,
+            insertIndex: beforeRootIds.length + 1,
+            errorContext: "Failed to update Project Board workflow sections",
+          });
+        }
+
+        return {
+          boardAddonBlockId: params.existingAddonBlockId,
+          boardDataBlockId: params.existingDataBlockId,
+        };
+      }
+    }
+
+    // Preserve `existingAddonBlockId` while rebuilding summary + workflow sections + fresh data block.
+    await deleteDocumentChildRange(
+      params.client,
+      params.boardDocToken,
+      addonIndex + 1,
+      rootChildren.length,
+    );
+    await deleteDocumentChildRange(
+      params.client,
+      params.boardDocToken,
+      0,
+      addonIndex,
+    );
+
+    if (beforeRootIds.length > 0) {
+      await replaceDocumentDescendants({
+        client: params.client,
+        documentId: params.boardDocToken,
+        rootBlockIds: beforeRootIds,
+        blocks: beforeBlocks,
+        clearExisting: false,
+        insertIndex: 0,
+        errorContext: "Failed to update Project Board summary block",
       });
     }
 
-    this.store.updateProjectConfig(projectId, (current) => ({
-      ...current,
+    const { blockIdMap } = await replaceDocumentDescendants({
+      client: params.client,
+      documentId: params.boardDocToken,
+      rootBlockIds: afterAddonWithDataRootIds,
+      blocks: afterAddonWithDataBlocks,
+      clearExisting: false,
+      insertIndex: beforeRootIds.length + 1,
+      errorContext: "Failed to update Project Board workflow sections and Git data block",
+    });
+
+    const discovered = await this.resolveCreatedAddonAndDataBlockIds({
+      client: params.client,
+      boardDocToken: params.boardDocToken,
+      componentTypeId: params.componentTypeId,
+      addonTempBlockId: params.built.addonTempBlockId,
+      dataTempBlockId: params.built.dataTempBlockId,
+      blockIdMap,
+      knownAddonBlockId: params.existingAddonBlockId,
+    });
+
+    return {
+      boardAddonBlockId: params.existingAddonBlockId,
+      ...(discovered.boardDataBlockId
+        ? { boardDataBlockId: discovered.boardDataBlockId }
+        : {}),
+    };
+  }
+
+  private async resolveCreatedAddonAndDataBlockIds(params: {
+    readonly client: FeishuSdkClient;
+    readonly boardDocToken: string;
+    readonly componentTypeId: string;
+    readonly addonTempBlockId: string;
+    readonly dataTempBlockId: string;
+    readonly blockIdMap: ReadonlyMap<string, string>;
+    readonly knownAddonBlockId?: string;
+  }): Promise<{ readonly boardAddonBlockId?: string; readonly boardDataBlockId?: string }> {
+    let boardAddonBlockId =
+      params.knownAddonBlockId ?? params.blockIdMap.get(params.addonTempBlockId);
+    let boardDataBlockId = params.blockIdMap.get(params.dataTempBlockId);
+
+    if (!boardAddonBlockId || !boardDataBlockId) {
+      try {
+        const listed = await listDocumentBlocks(params.client, params.boardDocToken, {
+          skipIfUnsupported: true,
+        });
+        if (listed) {
+          if (!boardAddonBlockId) {
+            const addonNode = listed.find(
+              (b) =>
+                b.block_type === DocxBlockType.AddOns &&
+                b.add_ons?.component_type_id === params.componentTypeId,
+            );
+            if (addonNode?.block_id) {
+              boardAddonBlockId = addonNode.block_id;
+            }
+          }
+          if (!boardDataBlockId) {
+            const dataNode = listed.find(
+              (b) =>
+                b.block_type === DocxBlockType.Code &&
+                extractBlockPlainText(b).trimStart().startsWith(GIT_GRAPH_DATA_MARKER),
+            );
+            if (dataNode?.block_id) {
+              boardDataBlockId = dataNode.block_id;
+            }
+          }
+        }
+      } catch {
+        // Fall through to root-children check when documentBlock.list is unsupported.
+      }
+    }
+
+    if (!boardAddonBlockId || !boardDataBlockId) {
+      try {
+        const rootChildren = await listDocumentRootChildIds(
+          params.client,
+          params.boardDocToken,
+          { skipIfUnsupported: true },
+        );
+        if (rootChildren) {
+          if (!boardAddonBlockId && rootChildren.includes(params.addonTempBlockId)) {
+            boardAddonBlockId = params.addonTempBlockId;
+          }
+          if (!boardDataBlockId && rootChildren.includes(params.dataTempBlockId)) {
+            boardDataBlockId = params.dataTempBlockId;
+          }
+        }
+      } catch {
+        // Best-effort fallback only.
+      }
+    }
+
+    return {
+      ...(boardAddonBlockId ? { boardAddonBlockId } : {}),
+      ...(boardDataBlockId ? { boardDataBlockId } : {}),
+    };
+  }
+
+  private async syncProjectGitGraphDataInternal(
+    projectId: string,
+    options?: SyncProjectGitGraphDataOptions,
+  ): Promise<SyncProjectGitGraphDataResult> {
+    const componentTypeId = this.resolveGitGraphAddonComponentTypeId();
+    if (!componentTypeId) {
+      return {
+        updated: false,
+        skipped: true,
+        reason: "addon_not_configured",
+      };
+    }
+
+    const webOrigin = this.resolveWebOrigin();
+    const snapshot = await collectProjectGitGraphSnapshot({
+      store: this.store,
+      projectId,
+      webOrigin,
+      nowIso: this.nowIso,
+    });
+
+    const project = this.store.readProjectConfig(projectId);
+    const cached = this.cachedBoardMeta.get(projectId);
+    const boardDocToken =
+      project.boardDocToken?.trim() || cached?.boardDocToken;
+    const boardAddonBlockId =
+      project.boardAddonBlockId?.trim() || cached?.boardAddonBlockId;
+    const boardDataBlockId =
+      project.boardDataBlockId?.trim() || cached?.boardDataBlockId;
+    const boardDataHash =
+      project.boardDataHash?.trim() || cached?.boardDataHash;
+
+    if (
+      !options?.force &&
+      boardDocToken &&
+      boardAddonBlockId &&
+      boardDataBlockId &&
+      boardDataHash === snapshot.contentHash
+    ) {
+      return {
+        updated: false,
+        skipped: true,
+        reason: "unchanged_hash",
+        boardDocToken,
+        boardAddonBlockId,
+        boardDataBlockId,
+        contentHash: snapshot.contentHash,
+      };
+    }
+
+    if (!boardDocToken || !boardAddonBlockId || !boardDataBlockId) {
+      const rebuilt = await this.syncProjectBoardInternal(projectId, { snapshot });
+      return {
+        updated: true,
+        skipped: false,
+        selfHealed: true,
+        reason: "rebuilt",
+        boardDocToken: rebuilt.boardDocToken,
+        ...(rebuilt.boardAddonBlockId
+          ? { boardAddonBlockId: rebuilt.boardAddonBlockId }
+          : {}),
+        ...(rebuilt.boardDataBlockId
+          ? { boardDataBlockId: rebuilt.boardDataBlockId }
+          : {}),
+        contentHash: snapshot.contentHash,
+      };
+    }
+
+    const client = this.getClient(projectId);
+    try {
+      await patchDocumentBlockText(
+        client,
+        boardDocToken,
+        boardDataBlockId,
+        serializeGitGraphDataBlockContent(snapshot),
+      );
+    } catch (error) {
+      if (isTransientOrPermissionDocxError(error)) {
+        throw error;
+      }
+      // Data block was likely deleted manually; self-heal via full board sync (preserving addon if still present).
+      const rebuilt = await this.syncProjectBoardInternal(projectId, { snapshot });
+      return {
+        updated: true,
+        skipped: false,
+        selfHealed: true,
+        reason: "rebuilt",
+        boardDocToken: rebuilt.boardDocToken,
+        ...(rebuilt.boardAddonBlockId
+          ? { boardAddonBlockId: rebuilt.boardAddonBlockId }
+          : {}),
+        ...(rebuilt.boardDataBlockId
+          ? { boardDataBlockId: rebuilt.boardDataBlockId }
+          : {}),
+        contentHash: snapshot.contentHash,
+      };
+    }
+
+    const resolvedTabId = project.boardChatTabId?.trim() || cached?.boardChatTabId;
+    this.cachedBoardMeta.set(projectId, {
       boardDocToken,
-      ...(boardChatTabId ? { boardChatTabId } : {}),
+      ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
+      boardAddonBlockId,
+      boardDataBlockId,
+      boardDataHash: snapshot.contentHash,
+    });
+
+    await this.persistBoardMetadata({
+      projectId,
+      boardDocToken,
+      ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
+      boardAddonBlockId,
+      boardDataBlockId,
+      boardDataHash: snapshot.contentHash,
+    });
+
+    return {
+      updated: true,
+      skipped: false,
+      reason: "patched",
+      boardDocToken,
+      boardAddonBlockId,
+      boardDataBlockId,
+      contentHash: snapshot.contentHash,
+    };
+  }
+
+  private async persistBoardMetadata(meta: {
+    readonly projectId: string;
+    readonly boardDocToken: string;
+    readonly boardChatTabId?: string;
+    readonly boardAddonBlockId?: string;
+    readonly boardDataBlockId?: string;
+    readonly boardDataHash?: string;
+  }): Promise<void> {
+    if (this.onPersistBoardMeta) {
+      await this.onPersistBoardMeta(meta);
+    }
+
+    this.store.updateProjectConfig(meta.projectId, (current) => ({
+      ...current,
+      boardDocToken: meta.boardDocToken,
+      ...(meta.boardChatTabId ? { boardChatTabId: meta.boardChatTabId } : {}),
+      ...(meta.boardAddonBlockId ? { boardAddonBlockId: meta.boardAddonBlockId } : {}),
+      ...(meta.boardDataBlockId ? { boardDataBlockId: meta.boardDataBlockId } : {}),
+      ...(meta.boardDataHash ? { boardDataHash: meta.boardDataHash } : {}),
     }));
+  }
+
+  private resolveGitGraphAddonComponentTypeId(): string | undefined {
+    try {
+      const id = this.store.readFeishuConfig().gitGraphAddonComponentTypeId?.trim();
+      return id || undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private resolveWebOrigin(): string {
