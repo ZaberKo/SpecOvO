@@ -247,8 +247,15 @@ export function sanitizeWebSearchConfigForRuntime(
     }
   }
 
+  if (typeof sanitized.proxy === 'string' && sanitized.proxy.trim().length > 0) {
+    sanitized.lockProxy = true;
+  } else {
+    delete sanitized.lockProxy;
+  }
+
   sanitized.allowBrowserCookies = false;
   sanitized.githubClone = { enabled: false };
+  sanitized.video = { enabled: false };
   return sanitized;
 }
 

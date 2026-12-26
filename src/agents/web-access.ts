@@ -285,26 +285,43 @@ function withSerializedImport<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
+const SCRUBBED_AMBIENT_COOKIE_ENV_VARS = [
+  'PI_ALLOW_BROWSER_COOKIES',
+  'FEYNMAN_ALLOW_BROWSER_COOKIES',
+] as const;
+
 async function withEffectiveEnvOverlay<T>(
   effectiveEnv: NodeJS.ProcessEnv | undefined,
   fn: () => Promise<T>,
 ): Promise<T> {
-  if (!effectiveEnv) {
-    return fn();
-  }
-  const injectedKeys: string[] = [];
-  for (const [key, value] of Object.entries(effectiveEnv)) {
-    if (typeof value !== 'string' || value.length === 0) {
-      continue;
+  const savedCookieEnv = new Map<string, string>();
+  for (const cookieKey of SCRUBBED_AMBIENT_COOKIE_ENV_VARS) {
+    const existingVal = process.env[cookieKey];
+    if (existingVal !== undefined) {
+      savedCookieEnv.set(cookieKey, existingVal);
+      delete process.env[cookieKey];
     }
-    const existingCount = envOverlayRefCounts.get(key) ?? 0;
-    if (existingCount > 0) {
-      envOverlayRefCounts.set(key, existingCount + 1);
-      injectedKeys.push(key);
-    } else if (process.env[key] === undefined) {
-      process.env[key] = value;
-      envOverlayRefCounts.set(key, 1);
-      injectedKeys.push(key);
+  }
+
+  const injectedKeys: string[] = [];
+  if (effectiveEnv) {
+    for (const [key, value] of Object.entries(effectiveEnv)) {
+      if (
+        typeof value !== 'string' ||
+        value.length === 0 ||
+        (SCRUBBED_AMBIENT_COOKIE_ENV_VARS as readonly string[]).includes(key)
+      ) {
+        continue;
+      }
+      const existingCount = envOverlayRefCounts.get(key) ?? 0;
+      if (existingCount > 0) {
+        envOverlayRefCounts.set(key, existingCount + 1);
+        injectedKeys.push(key);
+      } else if (process.env[key] === undefined) {
+        process.env[key] = value;
+        envOverlayRefCounts.set(key, 1);
+        injectedKeys.push(key);
+      }
     }
   }
 
@@ -319,6 +336,9 @@ async function withEffectiveEnvOverlay<T>(
       } else {
         envOverlayRefCounts.set(key, nextCount);
       }
+    }
+    for (const [cookieKey, prevVal] of savedCookieEnv.entries()) {
+      process.env[cookieKey] = prevVal;
     }
   }
 }
@@ -838,7 +858,6 @@ export const WebSearchParametersSchema = Type.Object(
       }),
     ),
     provider: Type.Optional(ProviderSelectionSchema),
-    proxy: Type.Optional(Type.String({ description: 'Optional HTTP(S) or SOCKS proxy URL.' })),
   },
   { additionalProperties: false },
 );
@@ -881,7 +900,6 @@ export const FetchContentParametersSchema = Type.Object(
         description: 'Structured field definitions when mode is "extract".',
       }),
     ),
-    proxy: Type.Optional(Type.String({ description: 'Optional HTTP(S) or SOCKS proxy URL.' })),
   },
   { additionalProperties: false },
 );
@@ -945,7 +963,6 @@ export const SourceCheckParametersSchema = Type.Object(
       Type.Array(Type.String(), { description: 'Allowed domains, or prefix "-" to exclude.' }),
     ),
     provider: Type.Optional(ProviderSelectionSchema),
-    proxy: Type.Optional(Type.String({ description: 'Optional HTTP(S) or SOCKS proxy URL.' })),
   },
   { additionalProperties: false },
 );
@@ -1064,9 +1081,10 @@ export function createWebAccessExtension(
           'web_search',
         );
       }
+      const { proxy: _ignoredProxy, ...safeSearchArgs } = args as Record<string, unknown>;
       const result = await withEffectiveEnvOverlay(effectiveEnv, async () =>
         runtime.markToolError(
-          await runtime.core.webSearch(args as Record<string, unknown>, context.abortSignal, {
+          await runtime.core.webSearch(safeSearchArgs, context.abortSignal, {
             extensionContext,
           }),
         ),
@@ -1120,7 +1138,6 @@ export function createWebAccessExtension(
         ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
         ...(args.answerModel !== undefined ? { answerModel: args.answerModel } : {}),
         ...(args.fields !== undefined ? { fields: args.fields } : {}),
-        ...(args.proxy !== undefined ? { proxy: args.proxy } : {}),
       };
 
       const result = await withEffectiveEnvOverlay(effectiveEnv, async () =>
@@ -1200,9 +1217,10 @@ export function createWebAccessExtension(
           'source_check',
         );
       }
+      const { proxy: _ignoredProxy, ...safeSourceCheckArgs } = args as Record<string, unknown>;
       const result = await withEffectiveEnvOverlay(effectiveEnv, async () =>
         runtime.markToolError(
-          await runtime.core.sourceCheck(args as Record<string, unknown>, context.abortSignal, {
+          await runtime.core.sourceCheck(safeSourceCheckArgs, context.abortSignal, {
             extensionContext,
           }),
         ),

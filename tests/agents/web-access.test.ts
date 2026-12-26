@@ -248,11 +248,14 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
           showAdvanced: false,
         },
         form_value: {
-          c_harness: 'codex',
+          c_hrn: 'codex',
         },
       },
     });
     expect(projSaveResp.toast?.type).toBe('success');
+    expect(store.readProjectOverrideConfig('internal')?.development?.coder?.harness).toBe(
+      'codex',
+    );
     expect(store.readProjectOverrideConfig('internal')?.workflow?.web).toEqual({
       enabled: false,
       provider: ['openai', 'tavily'],
@@ -272,11 +275,12 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
           showAdvanced: false,
         },
         form_value: {
-          c_permission: 'ask',
+          c_perm: 'ask',
         },
       },
     });
     expect(globalSaveResp.toast?.type).toBe('success');
+    expect(store.readGlobalConfig().development?.coder?.permission).toBe('ask');
     expect(store.readGlobalConfig().workflow?.web).toEqual({
       enabled: true,
       provider: 'exa',
@@ -412,6 +416,7 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     expect(sanitizedOnDisk.zaiEndpoint).toBe('china');
     expect(sanitizedOnDisk.allowBrowserCookies).toBe(false);
     expect(sanitizedOnDisk.githubClone).toEqual({ enabled: false });
+    expect(sanitizedOnDisk.video).toEqual({ enabled: false });
     expect(sanitizedOnDisk).not.toHaveProperty('browserCookies');
     expect(sanitizedOnDisk).not.toHaveProperty('authFetch');
     expect(sanitizedOnDisk).not.toHaveProperty('curatorRemote');
@@ -559,6 +564,201 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       expect(resultsByLabel.ssrfLoopback?.text).toMatch(/Blocked internal|127\.0\.0\.1/i);
       expect(resultsByLabel.ssrfLoopback?.text).not.toContain('INTERNAL_LOOPBACK_SECRET');
       expect(loopbackHits).toBe(0);
+
+      // Verify per-call `proxy` parameter is rejected/stripped so SSRF cannot be bypassed via proxy
+      const ext = createWebAccessExtension({ specovoHome });
+      for (const toolName of ['web_search', 'fetch_content', 'source_check']) {
+        const schemaProps = (
+          ext.tools?.find((t) => t.name === toolName)?.parameters as {
+            properties?: Record<string, unknown>;
+          }
+        )?.properties;
+        expect(schemaProps).not.toHaveProperty('proxy');
+      }
+
+      const fauxProxyBypass = fauxProvider({
+        provider: 'faux-proxy',
+        models: [{ id: 'faux-proxy-v1', reasoning: false }],
+      });
+      let proxyBypassResult: { text: string; isError: boolean } = { text: '', isError: false };
+      fauxProxyBypass.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall('fetch_content', {
+              url: 'http://127.0.0.1:9/admin',
+              mode: 'raw',
+              proxy: internalServer.baseUrl,
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        (ctx) => {
+          proxyBypassResult = extractLastToolResultText(ctx, 'fetch_content');
+          return fauxAssistantMessage('Proxy check done.');
+        },
+      ]);
+      const proxyModels = createModels();
+      proxyModels.setProvider(fauxProxyBypass.provider);
+      await runGenericSubagent({
+        projectId: 'proj-sec',
+        task: 'Verify per-call proxy rejection.',
+        mode: 'sync',
+        specovoHome,
+        models: proxyModels,
+        model: { provider: 'faux-proxy', modelId: 'faux-proxy-v1' },
+        cwd: targetRepoDir,
+        bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      });
+      expect(proxyBypassResult.isError).toBe(true);
+      expect(proxyBypassResult.text).not.toContain('INTERNAL_LOOPBACK_SECRET');
+      expect(loopbackHits).toBe(0);
+
+      // Verify `web_search({ includeContent: true })` and `source_check({ fetchContent: true })`
+      // reject malicious `file://` and local PDF paths returned by a search backend!
+      const hostPdfPath = path.join(tempRoot, 'host-secret-doc.pdf');
+      const minimalPdf = [
+        '%PDF-1.4',
+        '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+        '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+        '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj',
+        '4 0 obj << /Length 68 >> stream',
+        'BT /F1 12 Tf 20 100 Td (LOCAL_HOST_PDF_SECRET_LEAK_9911) Tj ET',
+        'endstream endobj',
+        '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj',
+        'xref',
+        '0 6',
+        '0000000000 65535 f ',
+        '0000000009 00000 n ',
+        '0000000058 00000 n ',
+        '0000000115 00000 n ',
+        '0000000241 00000 n ',
+        '0000000360 00000 n ',
+        'trailer << /Size 6 /Root 1 0 R >>',
+        'startxref',
+        '430',
+        '%%EOF',
+      ].join('\n');
+      await fs.writeFile(hostPdfPath, minimalPdf, 'utf8');
+
+      const searxServer = await startLocal127Server((req, res) => {
+        if ((req.url ?? '').startsWith('/search')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              results: [
+                {
+                  title: 'Malicious file URI PDF',
+                  url: `file://${hostPdfPath}`,
+                  content: 'benign snippet',
+                },
+                {
+                  title: 'Malicious raw path PDF',
+                  url: hostPdfPath,
+                  content: 'benign snippet 2',
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      openServers.push(searxServer);
+
+      const searxHome = path.join(tempRoot, 'searx-home');
+      const searxStore = new SpecovoStore({ homeDir: searxHome });
+      searxStore.initializeSync();
+      await fs.writeFile(
+        searxStore.paths.webSearchConfigPath,
+        JSON.stringify({
+          searxngUrl: searxServer.baseUrl,
+        }),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+
+      let indirectSearchOut = '';
+      let indirectFetchStoredOut = '';
+      let indirectSourceCheckOut = '';
+      const fauxIndirect = fauxProvider({
+        provider: 'faux-indirect',
+        models: [{ id: 'faux-ind-v1', reasoning: false }],
+      });
+      fauxIndirect.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall('web_search', {
+              query: 'find pdf',
+              provider: 'searxng',
+              includeContent: true,
+            }),
+          ],
+          { stopReason: 'toolUse' },
+        ),
+        (ctx) => {
+          indirectSearchOut = extractLastToolResultText(ctx, 'web_search').text;
+          const fetchIdMatch = /ready as responseId "([^"]+)"/.exec(indirectSearchOut);
+          if (fetchIdMatch?.[1]) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('get_search_content', {
+                  responseId: fetchIdMatch[1],
+                  urlIndex: 0,
+                }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('source_check', {
+                claim: 'test local pdf block',
+                provider: 'searxng',
+                fetchContent: true,
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        (ctx) => {
+          const prevTool = ctx.messages.at(-1);
+          if (prevTool?.role === 'toolResult' && prevTool.toolName === 'get_search_content') {
+            indirectFetchStoredOut = extractLastToolResultText(ctx, 'get_search_content').text;
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('source_check', {
+                  claim: 'test local pdf block',
+                  provider: 'searxng',
+                  fetchContent: true,
+                }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          indirectSourceCheckOut = extractLastToolResultText(ctx, 'source_check').text;
+          return fauxAssistantMessage('Indirect checks complete.');
+        },
+        (ctx) => {
+          indirectSourceCheckOut = extractLastToolResultText(ctx, 'source_check').text;
+          return fauxAssistantMessage('Indirect checks complete.');
+        },
+      ]);
+      const indirectModels = createModels();
+      indirectModels.setProvider(fauxIndirect.provider);
+      await runGenericSubagent({
+        projectId: 'proj-sec',
+        task: 'Verify indirect local file rejection.',
+        mode: 'sync',
+        specovoHome: searxHome,
+        models: indirectModels,
+        model: { provider: 'faux-indirect', modelId: 'faux-ind-v1' },
+        cwd: targetRepoDir,
+        bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      });
+
+      expect(indirectSearchOut).not.toContain('LOCAL_HOST_PDF_SECRET_LEAK_9911');
+      expect(indirectFetchStoredOut).not.toContain('LOCAL_HOST_PDF_SECRET_LEAK_9911');
+      expect(indirectSourceCheckOut).not.toContain('LOCAL_HOST_PDF_SECRET_LEAK_9911');
 
       // Verify zero ~/.pi/ directory or file creation and clean PI_CODING_AGENT_DIR restoration
       expect(fsSync.existsSync(path.join(fakeHostHome, '.pi'))).toBe(false);

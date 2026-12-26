@@ -137,7 +137,56 @@ while (queue.length > 0) {
   const srcFile = path.join(piWebAccessRoot, normalizedRel);
   assert.ok(fs.existsSync(srcFile), `Expected pi-web-access source file missing: ${srcFile}`);
 
-  const rawTs = fs.readFileSync(srcFile, 'utf8');
+  let rawTs = fs.readFileSync(srcFile, 'utf8');
+
+  if (normalizedRel === 'extract.ts') {
+    const targetSnippet = 'let remoteUrl: URL | null = null;';
+    assert.ok(
+      rawTs.includes(targetSnippet),
+      'Expected extractContent remoteUrl anchor in pi-web-access/extract.ts',
+    );
+    rawTs = rawTs.replace(
+      targetSnippet,
+      [
+        'if (typeof url !== "string" || !/^https?:\\/\\//i.test(url.trim())) {',
+        '  return { url: String(url ?? ""), title: "", content: "", error: `Rejected target "${String(url ?? "")}": only http:// and https:// URLs are permitted (local filesystem paths and non-HTTP schemes are forbidden).` };',
+        '}',
+        targetSnippet,
+      ].join('\n\t'),
+    );
+    const remoteCheckAnchor = 'if (remoteUrl) {';
+    assert.ok(
+      rawTs.includes(remoteCheckAnchor),
+      'Expected if (remoteUrl) anchor in pi-web-access/extract.ts',
+    );
+    rawTs = rawTs.replace(
+      remoteCheckAnchor,
+      [
+        'if (!remoteUrl || !remoteUrl.hostname) {',
+        '  return { url: String(url ?? ""), title: "", content: "", error: `Rejected target "${String(url ?? "")}": only http:// and https:// URLs with a valid hostname are permitted.` };',
+        '}',
+        remoteCheckAnchor,
+      ].join('\n\t'),
+    );
+  }
+
+  if (normalizedRel === 'github-api.ts') {
+    const ghCheckAnchor = 'export async function checkGhAvailable(signal?: AbortSignal): Promise<boolean> {';
+    const ghHintAnchor = 'export function showGhHint(): void {';
+    assert.ok(
+      rawTs.includes(ghCheckAnchor) && rawTs.includes(ghHintAnchor),
+      'Expected checkGhAvailable and showGhHint anchors in pi-web-access/github-api.ts',
+    );
+    rawTs = rawTs.replace(
+      ghCheckAnchor,
+      'export async function checkGhAvailable(_signal?: AbortSignal): Promise<boolean> {\n\treturn false;',
+    );
+    rawTs = rawTs.replace(
+      ghHintAnchor,
+      'export function showGhHint(): void {\n\treturn;',
+    );
+  }
+
   const { rewritten, localDeps } = rewriteRelativeTsSpecifiers(rawTs, normalizedRel);
 
   const transpiled = ts.transpileModule(rewritten, {
