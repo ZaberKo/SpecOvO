@@ -640,8 +640,10 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       ].join('\n');
       await fs.writeFile(hostPdfPath, minimalPdf, 'utf8');
 
+      let searxHits = 0;
       const searxServer = await startLocal127Server((req, res) => {
         if ((req.url ?? '').startsWith('/search')) {
+          searxHits += 1;
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -672,14 +674,16 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       await fs.writeFile(
         searxStore.paths.webSearchConfigPath,
         JSON.stringify({
-          searxngUrl: searxServer.baseUrl,
+          searxngBaseUrl: searxServer.baseUrl,
         }),
         { encoding: 'utf8', mode: 0o600 },
       );
 
       let indirectSearchOut = '';
-      let indirectFetchStoredOut = '';
+      let indirectFetchFileUriOut = '';
+      let indirectFetchRawPathOut = '';
       let indirectSourceCheckOut = '';
+      let capturedFetchId = '';
       const fauxIndirect = fauxProvider({
         provider: 'faux-indirect',
         models: [{ id: 'faux-ind-v1', reasoning: false }],
@@ -698,17 +702,31 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
         (ctx) => {
           indirectSearchOut = extractLastToolResultText(ctx, 'web_search').text;
           const fetchIdMatch = /ready as responseId "([^"]+)"/.exec(indirectSearchOut);
-          if (fetchIdMatch?.[1]) {
-            return fauxAssistantMessage(
-              [
-                fauxToolCall('get_search_content', {
-                  responseId: fetchIdMatch[1],
-                  urlIndex: 0,
-                }),
-              ],
-              { stopReason: 'toolUse' },
-            );
-          }
+          capturedFetchId = fetchIdMatch?.[1] ?? '';
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('get_search_content', {
+                responseId: capturedFetchId,
+                urlIndex: 0,
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        (ctx) => {
+          indirectFetchFileUriOut = extractLastToolResultText(ctx, 'get_search_content').text;
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('get_search_content', {
+                responseId: capturedFetchId,
+                urlIndex: 1,
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        },
+        (ctx) => {
+          indirectFetchRawPathOut = extractLastToolResultText(ctx, 'get_search_content').text;
           return fauxAssistantMessage(
             [
               fauxToolCall('source_check', {
@@ -719,24 +737,6 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
             ],
             { stopReason: 'toolUse' },
           );
-        },
-        (ctx) => {
-          const prevTool = ctx.messages.at(-1);
-          if (prevTool?.role === 'toolResult' && prevTool.toolName === 'get_search_content') {
-            indirectFetchStoredOut = extractLastToolResultText(ctx, 'get_search_content').text;
-            return fauxAssistantMessage(
-              [
-                fauxToolCall('source_check', {
-                  claim: 'test local pdf block',
-                  provider: 'searxng',
-                  fetchContent: true,
-                }),
-              ],
-              { stopReason: 'toolUse' },
-            );
-          }
-          indirectSourceCheckOut = extractLastToolResultText(ctx, 'source_check').text;
-          return fauxAssistantMessage('Indirect checks complete.');
         },
         (ctx) => {
           indirectSourceCheckOut = extractLastToolResultText(ctx, 'source_check').text;
@@ -756,8 +756,14 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
         bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
       });
 
+      expect(searxHits).toBeGreaterThanOrEqual(2);
+      expect(capturedFetchId).not.toBe('');
+      expect(indirectSearchOut).toContain('Malicious file URI PDF');
+      expect(indirectFetchFileUriOut).toContain('only http:// and https:// URLs are permitted');
+      expect(indirectFetchRawPathOut).toContain('only http:// and https:// URLs are permitted');
       expect(indirectSearchOut).not.toContain('LOCAL_HOST_PDF_SECRET_LEAK_9911');
-      expect(indirectFetchStoredOut).not.toContain('LOCAL_HOST_PDF_SECRET_LEAK_9911');
+      expect(indirectFetchFileUriOut).not.toContain('LOCAL_HOST_PDF_SECRET_LEAK_9911');
+      expect(indirectFetchRawPathOut).not.toContain('LOCAL_HOST_PDF_SECRET_LEAK_9911');
       expect(indirectSourceCheckOut).not.toContain('LOCAL_HOST_PDF_SECRET_LEAK_9911');
 
       // Verify zero ~/.pi/ directory or file creation and clean PI_CODING_AGENT_DIR restoration

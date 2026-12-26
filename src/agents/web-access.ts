@@ -290,18 +290,23 @@ const SCRUBBED_AMBIENT_COOKIE_ENV_VARS = [
   'FEYNMAN_ALLOW_BROWSER_COOKIES',
 ] as const;
 
+let cookieScrubActiveCount = 0;
+const savedAmbientCookieEnv = new Map<string, string>();
+
 async function withEffectiveEnvOverlay<T>(
   effectiveEnv: NodeJS.ProcessEnv | undefined,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const savedCookieEnv = new Map<string, string>();
-  for (const cookieKey of SCRUBBED_AMBIENT_COOKIE_ENV_VARS) {
-    const existingVal = process.env[cookieKey];
-    if (existingVal !== undefined) {
-      savedCookieEnv.set(cookieKey, existingVal);
-      delete process.env[cookieKey];
+  if (cookieScrubActiveCount === 0) {
+    for (const cookieKey of SCRUBBED_AMBIENT_COOKIE_ENV_VARS) {
+      const existingVal = process.env[cookieKey];
+      if (existingVal !== undefined) {
+        savedAmbientCookieEnv.set(cookieKey, existingVal);
+        delete process.env[cookieKey];
+      }
     }
   }
+  cookieScrubActiveCount += 1;
 
   const injectedKeys: string[] = [];
   if (effectiveEnv) {
@@ -337,8 +342,12 @@ async function withEffectiveEnvOverlay<T>(
         envOverlayRefCounts.set(key, nextCount);
       }
     }
-    for (const [cookieKey, prevVal] of savedCookieEnv.entries()) {
-      process.env[cookieKey] = prevVal;
+    cookieScrubActiveCount = Math.max(0, cookieScrubActiveCount - 1);
+    if (cookieScrubActiveCount === 0) {
+      for (const [cookieKey, prevVal] of savedAmbientCookieEnv.entries()) {
+        process.env[cookieKey] = prevVal;
+      }
+      savedAmbientCookieEnv.clear();
     }
   }
 }
