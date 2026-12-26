@@ -207,6 +207,15 @@ export function createOrchestratorTools(
       subagentSkillsDirPath: subagentSkillsDir,
       developmentSkillsDirPath: developmentSkillsDir,
       effectiveDevelopment: effectiveCfg.development,
+      webConfig: effectiveCfg.workflow.web,
+      resolveWebConfig: () =>
+        deps.resolveEffectiveConfig(
+          activeProj.name,
+          active.currentChangeSlug,
+          active.currentRuntimeOverrides,
+        ).workflow.web,
+      activeRoleConfig: subagentRole,
+      resolveEffectiveEnv: deps.resolveEffectiveEnv,
       ...(activeHerdr ? { herdrController: activeHerdr } : {}),
       getTurnEventObserver: () =>
         deps.getTurnEventObserver(activeProj.name, deps.threadId),

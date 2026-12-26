@@ -7,6 +7,10 @@ import {
   type HarnessSettings,
   type ModelRef,
 } from '@earendil-works/pi-durable';
+import type {
+  ResolvedWorkflowRoleConfig,
+  ResolvedWorkflowWebConfig,
+} from '../storage/index.js';
 import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
 import type { StreamingTurnEventHandler } from '../storage/turn-events.js';
 import type { TaskHerdrSessionController } from './herdr-runtime.js';
@@ -103,6 +107,13 @@ export interface SubagentRuntimeLaunchContext {
   readonly subagentSkillsDirPath?: string;
   readonly developmentSkillsDirPath?: string;
   readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
+  readonly webConfig?: ResolvedWorkflowWebConfig;
+  readonly resolveWebConfig?: () => ResolvedWorkflowWebConfig;
+  readonly activeRoleConfig?: Pick<
+    ResolvedWorkflowRoleConfig,
+    'provider' | 'model' | 'apiKeyEnvVar'
+  >;
+  readonly resolveEffectiveEnv?: () => NodeJS.ProcessEnv;
   readonly herdrController?: TaskHerdrSessionController;
   readonly extraBashEnv?: Readonly<Record<string, string>>;
   readonly getTurnEventObserver: () => StreamingTurnEventHandler | undefined;
@@ -413,6 +424,12 @@ export class ThreadSubagentController {
       subagentSkillsDirPath: runtime.subagentSkillsDirPath,
       developmentSkillsDirPath: runtime.developmentSkillsDirPath,
       effectiveDevelopment: runtime.effectiveDevelopment,
+      ...(runtime.webConfig ? { webConfig: runtime.webConfig } : {}),
+      ...(runtime.resolveWebConfig ? { resolveWebConfig: runtime.resolveWebConfig } : {}),
+      ...(runtime.activeRoleConfig ? { activeRoleConfig: runtime.activeRoleConfig } : {}),
+      ...(runtime.resolveEffectiveEnv
+        ? { resolveEffectiveEnv: runtime.resolveEffectiveEnv }
+        : {}),
       artifactsDirPath: runtime.artifactsDirPath,
       changeSlug: runtime.changeSlug ?? record.changeSlug,
       herdrController: runtime.herdrController,

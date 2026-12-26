@@ -27,6 +27,11 @@ import {
 } from '@earendil-works/pi-durable/tools';
 import type { Static } from 'typebox';
 import { Value } from 'typebox/value';
+import {
+  DEFAULT_WORKFLOW_WEB_ENABLED,
+  type ResolvedWorkflowRoleConfig,
+  type ResolvedWorkflowWebConfig,
+} from '../storage/index.js';
 import { SUBAGENT_VISIBLE_SKILL_NAMES } from '../storage/curated-skills.js';
 import { createSpecovoPaths } from '../storage/paths.js';
 import type {
@@ -53,6 +58,7 @@ import {
 import { buildGenericSubagentSystemPrompt } from './prompts.js';
 import { createPiSkillsExtension } from './skills-extension.js';
 import { ensurePlatformSkillsStaged } from './subagents.js';
+import { createWebAccessExtension } from './web-access.js';
 import {
   AgentRuntimeError,
   generateShortAgentId,
@@ -109,6 +115,13 @@ export interface GenericSubagentOptions {
   readonly subagentSkillsDirPath?: string;
   readonly developmentSkillsDirPath?: string;
   readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
+  readonly webConfig?: ResolvedWorkflowWebConfig;
+  readonly resolveWebConfig?: () => ResolvedWorkflowWebConfig;
+  readonly activeRoleConfig?: Pick<
+    ResolvedWorkflowRoleConfig,
+    'provider' | 'model' | 'apiKeyEnvVar'
+  >;
+  readonly resolveEffectiveEnv?: () => NodeJS.ProcessEnv;
   readonly artifactsDirPath?: string;
   readonly changeSlug?: string;
   readonly threadId?: string;
@@ -361,8 +374,34 @@ export async function startGenericSubagent(
     ],
   });
 
+  const resolveSubagentWebConfig = (): ResolvedWorkflowWebConfig => {
+    if (options.resolveWebConfig) {
+      return options.resolveWebConfig();
+    }
+    return options.webConfig ?? { enabled: DEFAULT_WORKFLOW_WEB_ENABLED };
+  };
+  const initialWebConfig = resolveSubagentWebConfig();
+  const webAccessExtension = initialWebConfig.enabled
+    ? createWebAccessExtension({
+        ...(resolvedHome ? { specovoHome: resolvedHome } : {}),
+        resolveWebConfig: resolveSubagentWebConfig,
+        getModels: () => options.models,
+        getActiveRoleConfig: () =>
+          options.activeRoleConfig ?? {
+            provider: options.model.provider,
+            model: options.model.modelId,
+          },
+        ...(options.resolveEffectiveEnv
+          ? { resolveEffectiveEnv: options.resolveEffectiveEnv }
+          : {}),
+      })
+    : undefined;
+
   const registry = createRegistry();
   registry.install(GenericSubagentExtension);
+  if (webAccessExtension) {
+    registry.install(webAccessExtension);
+  }
   registry.install(
     createPiSkillsExtension({
       getSkillDirs: () => [resolvedWorkflowSkillsDir, resolvedSubagentSkillsDir],
@@ -420,6 +459,7 @@ export async function startGenericSubagent(
     ...(options.effectiveDevelopment
       ? { effectiveDevelopment: options.effectiveDevelopment }
       : {}),
+    webEnabled: initialWebConfig.enabled,
     herdrEnabled: Boolean(options.herdrController),
     ...(options.herdrController &&
     typeof options.herdrController.getWorkspaceBinding === 'function'
@@ -475,6 +515,7 @@ export async function startGenericSubagent(
     harness.resume();
 
     if (isResume) {
+      const liveWebEnabled = resolveSubagentWebConfig().enabled;
       await conversation.configure(
         {
           model: options.model,
@@ -483,6 +524,13 @@ export async function startGenericSubagent(
           cwd: options.cwd,
           maxTurns: options.maxTurns ?? (mode === 'async' ? 32 : 16),
           instructions: systemInstructions,
+          ...(webAccessExtension
+            ? {
+                modelTools: liveWebEnabled
+                  ? null
+                  : { remove: webAccessExtension.tools ?? [] },
+              }
+            : {}),
         },
         BACKGROUND_CONTEXT,
       );

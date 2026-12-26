@@ -268,10 +268,14 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     expect(observedOrchTools).toEqual([
       'bash',
       'edit',
+      'fetch_content',
+      'get_search_content',
       'read',
       'send_message',
+      'source_check',
       'subagent_spawn',
       'subagent_status',
+      'web_search',
       'write',
     ]);
     expect(observedOrchSystemPrompt).toContain('<available_skills>');
@@ -283,7 +287,17 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     releaseSubBash();
     await completionDone;
 
-    expect(observedSubagentTools).toEqual(['bash', 'edit', 'read', 'send_message', 'write']);
+    expect(observedSubagentTools).toEqual([
+      'bash',
+      'edit',
+      'fetch_content',
+      'get_search_content',
+      'read',
+      'send_message',
+      'source_check',
+      'web_search',
+      'write',
+    ]);
     const rootId1 = manager1.getThreadRootId('proj-alpha', 'omt_export_thread_1')!;
     expect(SHORT_AGENT_ID_PATTERN.test(rootId1)).toBe(true);
     expect(observedOrchSystemPrompt).toContain(`agent_id: \`${rootId1}\``);

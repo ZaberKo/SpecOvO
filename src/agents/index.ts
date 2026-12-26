@@ -8,4 +8,5 @@ export * from './subagents.js';
 export * from './model-routing.js';
 export * from './orchestrator-config.js';
 export * from './orchestrator-tools.js';
+export * from './web-access.js';
 export * from './orchestrator.js';

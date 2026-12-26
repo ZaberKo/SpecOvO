@@ -2,12 +2,12 @@
 
 `~/.specovo/config.jsonc` (global fallback defaults) and `~/.specovo/projects/<project>/config.jsonc` (per-project overrides) share **100% identical `ConfigSchema`** (`schemas/config.schema.json`), split into two symmetric top-level sections:
 
-1. **`workflow` (`orchestrator`, `subagent`, `idleTimeoutMinutes`)** — Internal `@earendil-works/pi-durable` + `@earendil-works/pi-ai` sessions driving Feishu threads, 5-verb `Grill -> Plan -> Apply -> Verify -> Sync` lifecycle orchestration (`specovo-bot stage <verb>`), and persistent `Subagent` mailbox supervision (`subagent_spawn` / `send_message` / `subagent_status`), with true-idle memory eviction.
+1. **`workflow` (`orchestrator`, `subagent`, `idleTimeoutMinutes`, `web`)** — Internal `@earendil-works/pi-durable` + `@earendil-works/pi-ai` sessions driving Feishu threads, 5-verb `Grill -> Plan -> Apply -> Verify -> Sync` lifecycle orchestration (`specovo-bot stage <verb>`), persistent `Subagent` mailbox supervision (`subagent_spawn` / `send_message` / `subagent_status`), in-process `pi-web-access` web retrieval tools, and true-idle memory eviction.
 2. **`development` (`coder`, `reviewer`, `herdrIdleTimeoutMinutes`)** — External local coding harnesses (**`claude`**, **`codex`**, **`agy`**, **`pi`**) launched interactively inside the unified global host **`herdr --session specovo`** (`herdr session attach specovo` for live host monitoring) bounded by per-project Linux `bwrap`, with idle workspace reclamation.
 
 ---
 
-## Part 1: `workflow.{orchestrator,subagent,idleTimeoutMinutes}` (`pi-durable` + `pi-ai`)
+## Part 1: `workflow.{orchestrator,subagent,idleTimeoutMinutes,web}` (`pi-durable` + `pi-ai`)
 
 ### 1.1 Independent Roles, Inheritance & True-Idle Session Eviction
 
@@ -40,7 +40,10 @@
       "model": "claude-haiku-4-5",
       "thinkingLevel": "low"
     },
-    "idleTimeoutMinutes": 30        // default 30; integer >= 0 (0 disables eviction)
+    "idleTimeoutMinutes": 30,       // default 30; integer >= 0 (0 disables eviction)
+    "web": {
+      "enabled": true               // default true; optional "provider": "exa" | ["openai", "tavily"]
+    }
   },
   "development": {
     "coder": {
@@ -53,6 +56,7 @@
 ```
 
 - **`workflow.idleTimeoutMinutes` (default `30`, `0` disables)**: Controls **true-idle** eviction of in-memory `pi-durable` sessions. The timer counts down **only** when a session has zero active foreground turns **and** zero running/parked async `Subagent` or background `Herdr` runs. JSONL history stays intact under `projects/<project>/durable/` (or `~/.specovo/durable/dm/` for `Global Admin` DM) and reloads transparently with dynamically re-anchored `cwd` on the next message.
+- **`workflow.web` (`enabled?: boolean`, default `true`; `provider?: string | string[]`)**: Controls built-in web retrieval tools (`web_search`, `fetch_content`, `get_search_content`, `source_check`) on bound-project `Orchestrator` and `Subagent` sessions, powered in-process by `pi-web-access`'s host-neutral `WebToolCore`. When `provider` is omitted, upstream `pi-web-access` `auto` routing reuses active `pi-ai` model logins and `~/.specovo/.env` API keys automatically; advanced routing (`searchRouting`, custom search endpoints, `"$ENV_VAR"` references into `0600` `~/.specovo/.env`) can be placed in optional `0600` `~/.specovo/web-search.json` (raw API keys and `!command` strings are rejected).
 - If `workflow.subagent` (or a project override) switches `provider` to a different provider than `orchestrator`, also specify `model` for that provider (`baseUrl` and `apiKeyEnvVar` reset cleanly on provider switches).
 
 ### 1.2 Built-in Providers & Credential Resolution (`specovo login` + `.env`)
@@ -141,8 +145,8 @@ SpecOvO enforces clean skill isolation across the three runtime actors while uns
 
 | Actor | Skills | Tools & Access |
 | --- | --- | --- |
-| **`Orchestrator`** (`workflow.orchestrator`) | **`15`**: **7** workflow (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`, `feishu-control`) + **8** unmodified `lark-*` (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`). | `read`, `write`, `edit`, `bash` + symmetric **`subagent_spawn`**, **`send_message`**, **`subagent_status`**, global `lark-home/`, and turn-signed `specovo-bot` (`status`, `card`, `init`, `start`, `stage <grill\|plan\|apply\|verify\|sync>`, `finish` / `finish --abandon`). Exclusively owns `spec/**` authoring and formal card dispatch. |
-| **Persistent `Subagent`** (`workflow.subagent`) | **`10`** (tool-only): **2** `skills/subagent/` (single-file self-contained `coding-harnesses/SKILL.md` + unmodified official `herdr`) + **8** unmodified `lark-*`. Zero `spec-*` workflow skills. | Full `read`, `write`, `edit`, `bash` + symmetric **`send_message`** (addressing `Parent ID`), global `lark-home/`, and unified `herdr --session specovo` access (`specovo-bot` omitted). Persists 6-char ID JSONL transcripts under `durable/<thread>/subagents/<id>/` so `send_message` resumes context across rework rounds or post-`[ Stop ]` steering. |
+| **`Orchestrator`** (`workflow.orchestrator`) | **`15`**: **7** workflow (`spec-bootstrap`, `spec-grill`, `spec-plan`, `spec-apply`, `spec-verify`, `spec-sync`, `feishu-control`) + **8** unmodified `lark-*` (`lark-shared`, `lark-im`, `lark-doc`, `lark-drive`, `lark-markdown`, `lark-base`, `lark-wiki`, `lark-sheets`). | `read`, `write`, `edit`, `bash` + symmetric **`subagent_spawn`**, **`send_message`**, **`subagent_status`**, plus **`web_search`**, **`fetch_content`**, **`get_search_content`**, **`source_check`** (when `workflow.web.enabled !== false`), global `lark-home/`, and turn-signed `specovo-bot` (`status`, `card`, `init`, `start`, `stage <grill\|plan\|apply\|verify\|sync>`, `finish` / `finish --abandon`). Exclusively owns `spec/**` authoring and formal card dispatch. |
+| **Persistent `Subagent`** (`workflow.subagent`) | **`10`** (tool-only): **2** `skills/subagent/` (single-file self-contained `coding-harnesses/SKILL.md` + unmodified official `herdr`) + **8** unmodified `lark-*`. Zero `spec-*` workflow skills. | Full `read`, `write`, `edit`, `bash` + symmetric **`send_message`** (addressing `Parent ID`), plus **`web_search`**, **`fetch_content`**, **`get_search_content`**, **`source_check`** (when `workflow.web.enabled !== false`), global `lark-home/`, and unified `herdr --session specovo` access (`specovo-bot` omitted). Persists 6-char ID JSONL transcripts under `durable/<thread>/subagents/<id>/` so `send_message` resumes context across rework rounds or post-`[ Stop ]` steering. |
 | **External `Coder` & `Reviewer`** (`claude` / `codex` / `agy` / `pi`) | **`6`** self-contained skills mounted read-only from `~/.specovo/skills/development/` (`SPECOVO_SKILLS_DIR`): **`spec-apply`**, **`spec-verify`**, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`. | Zero access to `workflow/`, `subagent/`, `lark-home/`, `specovo-bot`, or `.env`. Legacy `live-verify`, `create-verification-skill`, `maintain-verification-skill`, and `coding-harnesses/references/` directories are automatically pruned on startup/upgrade; `development/spec-verify` enforces surface-matched live execution across any stack (running headless-browser rendering, console-error checks, and `projects/<project>/artifacts/<slug>/` screenshots when rendered Web/UI surfaces change). |
 
 ---

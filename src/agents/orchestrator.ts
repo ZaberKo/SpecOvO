@@ -14,6 +14,7 @@ import {
   defineExtension,
   section,
   type Conversation,
+  type ToolRegistration,
 } from '@earendil-works/pi-durable';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
 import {
@@ -69,6 +70,7 @@ import {
   type InterruptedSubagentSummary,
 } from './prompts.js';
 import { createPiSkillsExtension } from './skills-extension.js';
+import { createWebAccessExtension } from './web-access.js';
 import {
   ThreadSubagentController,
   ensurePlatformSkillsStaged,
@@ -151,6 +153,7 @@ function cloneWorkflowDocState(doc: DurableThreadWorkflowState): DurableThreadWo
 interface ActiveOrchestratorSession extends OrchestratorToolSessionState {
   readonly durableDir: string;
   readonly harness: Harness;
+  readonly webAccessTools?: readonly ToolRegistration<any>[];
   readonly activeTurnAbortControllers: Set<AbortController>;
   interruptedByStop: boolean;
   currentSystemPrompt: string;
@@ -1065,15 +1068,6 @@ export class ThreadOrchestratorManager {
         ],
       });
 
-      const registry = createRegistry();
-      registry.install(OrchestratorExtension);
-      registry.install(
-        createPiSkillsExtension({
-          getSkillDirs: () => [workflowSkillsDir],
-          filterSkill: (skill) => ORCHESTRATOR_ALLOWED_SKILL_SET.has(skill.name),
-        }),
-      );
-
       const resolveActiveEffectiveConfig = (): ResolvedEffectiveConfig => {
         if (sessionBox.ref?.currentEffectiveConfig) {
           return sessionBox.ref.currentEffectiveConfig;
@@ -1082,6 +1076,53 @@ export class ThreadOrchestratorManager {
         const activeSlug = sessionBox.ref?.currentChangeSlug ?? normalizedSlug;
         return this.resolveEffectiveConfigForThread(activeProjId, threadId, activeSlug);
       };
+
+      const resolveLiveThreadEffectiveConfig = (): ResolvedEffectiveConfig => {
+        const activeProjId = sessionBox.ref?.currentProjectConfig.name ?? projectConfig.name;
+        const activeSlug = sessionBox.ref?.currentChangeSlug ?? normalizedSlug;
+        return this.resolveEffectiveConfigForThread(
+          activeProjId,
+          threadId,
+          activeSlug,
+          sessionBox.ref?.currentRuntimeOverrides,
+        );
+      };
+
+      const initialEffective = this.resolveEffectiveConfigForThread(
+        projectConfig.name,
+        threadId,
+        normalizedSlug,
+      );
+
+      const webAccessExtension = initialEffective.workflow.web.enabled
+        ? createWebAccessExtension({
+            specovoHome: resolvedHome,
+            store: this.configResolver.store,
+            resolveWebConfig: () => resolveLiveThreadEffectiveConfig().workflow.web,
+            getModels: () => {
+              const eff = resolveLiveThreadEffectiveConfig();
+              return withRoleBaseUrlModels(
+                this.getModels(),
+                eff.workflow.orchestrator,
+                () => this.configResolver.resolveEffectiveEnv(),
+              );
+            },
+            getActiveRoleConfig: () => resolveLiveThreadEffectiveConfig().workflow.orchestrator,
+            resolveEffectiveEnv: () => this.configResolver.resolveEffectiveEnv(),
+          })
+        : undefined;
+
+      const registry = createRegistry();
+      registry.install(OrchestratorExtension);
+      if (webAccessExtension) {
+        registry.install(webAccessExtension);
+      }
+      registry.install(
+        createPiSkillsExtension({
+          getSkillDirs: () => [workflowSkillsDir],
+          filterSkill: (skill) => ORCHESTRATOR_ALLOWED_SKILL_SET.has(skill.name),
+        }),
+      );
 
       const storage = await openNodeJsonlStorage(durableDir, BACKGROUND_CONTEXT);
       const harness = await Harness.open(
@@ -1145,11 +1186,6 @@ export class ThreadOrchestratorManager {
         BACKGROUND_CONTEXT,
       );
 
-      const initialEffective = this.resolveEffectiveConfigForThread(
-        projectConfig.name,
-        threadId,
-        normalizedSlug,
-      );
       const initialOrch = initialEffective.workflow.orchestrator;
       const runtimeOpts = resolveWorkflowRoleRuntimeOptions(initialOrch);
       const initialFallbackCwd = normalizedWorktree
@@ -1265,6 +1301,7 @@ export class ThreadOrchestratorManager {
         threadId,
         durableDir,
         harness,
+        ...(webAccessExtension?.tools ? { webAccessTools: webAccessExtension.tools } : {}),
         conversation,
         subagents,
         activeTurnAbortControllers: new Set<AbortController>(),
@@ -1472,6 +1509,7 @@ export class ThreadOrchestratorManager {
         artifactsDirPath: session.currentArtifactsDirPath,
         developmentSkillsDirPath: paths.developmentSkillsDir,
         effectiveDevelopment: effectiveConfig.development,
+        webEnabled: effectiveConfig.workflow.web.enabled,
       });
 
       const preTurnHead =
@@ -1491,6 +1529,13 @@ export class ThreadOrchestratorManager {
           compaction: turnRuntimeOpts.compaction ?? null,
           instructions: null,
           cwd: currentResolvedCwd,
+          ...(session.webAccessTools
+            ? {
+                modelTools: effectiveConfig.workflow.web.enabled
+                  ? null
+                  : { remove: session.webAccessTools },
+              }
+            : {}),
         },
         BACKGROUND_CONTEXT,
       );

@@ -21,6 +21,7 @@ export interface OrchestratorPromptOptions {
   readonly artifactsDirPath?: string;
   readonly developmentSkillsDirPath?: string;
   readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
+  readonly webEnabled?: boolean;
 }
 
 /**
@@ -112,6 +113,11 @@ export function buildOrchestratorSystemPrompt(
       '  - `subagent_spawn({ description, task })`: Starts a persistent 6-char ID `Subagent` asynchronously (`{"id":"abc123","status":"running"}`). State a clear objective and scope (`<worktree>` or `<repoPath>`, plus any user `coder`/`reviewer` override on `Apply`/`Verify` tasks) — never micromanage raw `herdr` CLI flags.',
       '  - `send_message({ id, message })`: Resumes an `idle`/`interrupted`/`failed` `Subagent` (across `[ Stop ]` interrupts or service/host restarts) or steers a `running` one.',
       '  - `subagent_status({ id? })`: Lists direct `Subagent`s or inspects one `Subagent`\'s latest `<result>`.',
+      ...(options.webEnabled !== false
+        ? [
+            '- Web Retrieval Tools (`web_search`, `fetch_content`, `get_search_content`, `source_check`): Use for external documentation, upstream SDK/API verification, and technical reconnaissance (prefer 2-4 varied queries in `web_search`, and page large results via `get_search_content`).',
+          ]
+        : []),
     ].join('\n'),
   ];
 
@@ -202,6 +208,7 @@ export interface BuildGenericSubagentPromptOptions {
   readonly effectiveDevelopment?: ResolvedDevelopmentRoles;
   readonly herdrEnabled?: boolean;
   readonly herdrBinding?: HerdrPromptBinding;
+  readonly webEnabled?: boolean;
   readonly label?: string;
 }
 
@@ -248,7 +255,7 @@ export function buildGenericSubagentSystemPrompt(
 
   const lines: string[] = [
     header,
-    `- Role & Tools: Execute heavy tasks delegated by \`Orchestrator\` (e.g. supervising \`Coder\` / \`Reviewer\` in \`herdr --session ${herdrSessionName}\`, deep codebase or Feishu-doc reconnaissance, or targeted merge/diagnostic checks) using \`read\`, \`write\`, \`edit\`, project-scoped \`bwrap\` \`bash\`, and \`send_message\` (to \`Parent ID\` from \`<subagent_context>\`). Return a concise, factual English summary (automatically delivered to \`Orchestrator\` when your turn ends).`,
+    `- Role & Tools: Execute heavy tasks delegated by \`Orchestrator\` (e.g. supervising \`Coder\` / \`Reviewer\` in \`herdr --session ${herdrSessionName}\`, deep codebase, web, or Feishu-doc reconnaissance, or targeted merge/diagnostic checks) using \`read\`, \`write\`, \`edit\`, project-scoped \`bwrap\` \`bash\`, \`send_message\` (to \`Parent ID\` from \`<subagent_context>\`)${options.webEnabled !== false ? ', and web retrieval tools (`web_search`, `fetch_content`, `get_search_content`, `source_check`)' : ''}. Return a concise, factual English summary (automatically delivered to \`Orchestrator\` when your turn ends).`,
     '- Strict `spec/` & Execution Boundaries: `Orchestrator` exclusively owns `spec/**` (`Coder` may only tick `- [x]` checkboxes in `tasks.md`); never edit `spec/` yourself or touch read-only `project.jsonc`, `config.jsonc`, `state/`, or `durable/`. When supervising `Apply` or `Verify`, all repository code/test edits belong to `Coder` (never hand-edit `<worktree>` files during `Verify`); resolve `Coder` questions from `<worktree>/spec/` and existing `<worktree>` codebase conventions first (letting `Coder` record minor repo-consistent defaults as `Implicit Decisions`), messaging `Parent ID` via `send_message` and ending your turn cleanly only when a material product/Spec decision is required.',
     `- \`Herdr\` Supervision Guardrail (\`coding-harnesses\`): Whenever driving \`Coder\` or fresh-tab \`Reviewer\`, read \`coding-harnesses\` first. You supervise \`herdr --session ${herdrSessionName}\` externally (\`$HERDR_WORKSPACE_ID\` and \`$HERDR_PANE_ID\` are unset: never pass \`--current\` or use \`pane split\`, always \`--no-focus\`), and you MUST operate strictly inside your assigned Workspace \`$SPECOVO_HERDR_WORKSPACE_ID\` (\`${herdrWorkspaceLabel ?? '<project>/<workflow-slug>'}\`) — never run unscoped global queries, never inspect/touch/close any other workflow's workspace/tab/pane/agent, never use a \`Herdr\` pane as a general host shell outside driving \`Coder\` / \`Reviewer\` in \`<worktree>\`, and never stop the \`herdr\` server or session. When resumed via \`send_message\` after an interrupt or service/host restart, expand live \`$SPECOVO_HERDR_*\` env vars fresh and verify \`<worktree>\` \`git status\` / \`tasks.md\` plus \`herdr pane list\` before prompting \`Coder\` or opening a fresh \`Reviewer\` tab.`,
     `- Ephemeral \`bwrap\` \`/tmp\` vs. Shared \`$SPECOVO_SCRATCH_DIR\`: Your \`bash\` tool executes inside outer Linux \`bwrap\` with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when each \`bash\` call exits and NOT shared with built-in \`read\`/\`write\`/\`edit\`, subsequent \`bash\` calls, or host \`Herdr\` panes). Place all cross-command, \`bash\` <-> \`read\`/\`write\`, or \`Subagent\` <-> \`Herdr\` temporary scratch files in ${subagentScratchDir ? `\`${subagentScratchDir}\` (\`$SPECOVO_SCRATCH_DIR\`)` : '`$SPECOVO_SCRATCH_DIR` (`projects/<project>/artifacts/tmp/`)'} and surviving workflow proofs in \`$SPECOVO_PROOF_ARTIFACTS_DIR\`.`,

@@ -266,8 +266,18 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       authorConversationId: 'par001',
     });
 
-    // Strictly 5 tools on Subagent — ask_bot, report_progress, subagent_spawn/wait/stop are retired!
-    expect(observedToolNames).toEqual(['bash', 'edit', 'read', 'send_message', 'write']);
+    // Core 5 tools + 4 pi-web-access retrieval tools (default workflow.web.enabled = true); ask_bot, report_progress, subagent_spawn/wait/stop are retired!
+    expect(observedToolNames).toEqual([
+      'bash',
+      'edit',
+      'fetch_content',
+      'get_search_content',
+      'read',
+      'send_message',
+      'source_check',
+      'web_search',
+      'write',
+    ]);
     expect(observedFirstUserPrompt).toContain('<subagent_context>');
     expect(observedFirstUserPrompt).toContain('ID: sub001');
     expect(observedFirstUserPrompt).toContain('Parent ID: par001');

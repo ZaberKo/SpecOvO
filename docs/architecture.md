@@ -13,7 +13,8 @@ SpecOvO stores all platform runtime state under `SPECOVO_HOME` (default `~/.spec
 ├── .env                              # 0600 local-only secrets (FEISHU_APP_SECRET, API keys; never synced to Feishu)
 ├── auth.json                         # 0600 pi-ai OAuth credentials written by `specovo login`
 ├── feishu.jsonc                      # Global Feishu Bot connection, reposDir & globalAdmins
-├── config.jsonc                      # Global default workflow & development settings (incl. idle timeouts)
+├── config.jsonc                      # Global default workflow & development settings (incl. idle timeouts & workflow.web)
+├── web-search.json                   # Optional 0600 pi-web-access routing config ("$ENV_VAR" refs only; raw keys forbidden)
 ├── lark-home/                        # Single global 0700 encrypted `lark-cli` Bot profile
 ├── durable/                          # Non-project pi-durable conversations (replaces legacy ~/.specovo/state/)
 │   ├── dm/<base64url(openId)>/       # Global Admin Bot DM sessions
@@ -30,7 +31,8 @@ SpecOvO stores all platform runtime state under `SPECOVO_HOME` (default `~/.spec
 ├── run/
 │   ├── daemon.lock                   # Exclusive daemon PID lock (auto-recovers stale dead-PID locks)
 │   ├── daemon-status.json            # Live status snapshot read offline by `specovo status`
-│   └── herdr/<session>/herdr.toml    # Managed global Herdr session config
+│   ├── herdr/<session>/herdr.toml    # Managed global Herdr session config
+│   └── web-access/web-search.json    # Sanitized 0600 runtime config materialized for WebToolCore
 └── projects/
     └── <project>/
         ├── project.jsonc             # repoPath, chatId, synced maintainers/members, cloudDocsRootToken, dashboard & boardDocToken/boardChatTabId
@@ -112,8 +114,8 @@ SpecOvO retires the old 4-stage write ceilings (`read_only` / `pre_gate_1` / `po
 Non-project turns (`Global Admin` DM or pre-init unbound groups) mount **no** project directories.
 
 **Unshackled actor tools & credential scoping (`callerRole`):**
-- `orchestrator` (**`15`** skills): Full `read`, `write`, `edit`, project-scoped `bwrap` `bash`, symmetric **`subagent_spawn`**, **`send_message`**, and **`subagent_status`** (`maxDepth = 1` mailbox runtime), global `SPECOVO_HOME/lark-home/`, and turn-signed `specovo-bot` Unix socket.
-- `subagent_internal` (**`10`** tool-only skills): Full `read`, `write`, `edit`, project-scoped `bwrap` `bash`, symmetric **`send_message`** (addressing `Parent ID`), global `SPECOVO_HOME/lark-home/`, and access to the unified global `herdr --session specovo` socket (`specovo-bot` omitted; zero `spec-*` workflow skills).
+- `orchestrator` (**`15`** skills): Full `read`, `write`, `edit`, project-scoped `bwrap` `bash`, symmetric **`subagent_spawn`**, **`send_message`**, and **`subagent_status`** (`maxDepth = 1` mailbox runtime), in-process `pi-web-access` retrieval tools (**`web_search`**, **`fetch_content`**, **`get_search_content`**, **`source_check`** when `workflow.web.enabled !== false`), global `SPECOVO_HOME/lark-home/`, and turn-signed `specovo-bot` Unix socket.
+- `subagent_internal` (**`10`** tool-only skills): Full `read`, `write`, `edit`, project-scoped `bwrap` `bash`, symmetric **`send_message`** (addressing `Parent ID`), in-process `pi-web-access` retrieval tools (**`web_search`**, **`fetch_content`**, **`get_search_content`**, **`source_check`** when `workflow.web.enabled !== false`), global `SPECOVO_HOME/lark-home/`, and access to the unified global `herdr --session specovo` socket (`specovo-bot` omitted; zero `spec-*` workflow skills).
 - `subagent_cli` (**`6`** self-contained skills, external `claude` / `codex` / `agy` / `pi` inside `herdr --session specovo`): Mounts **only** read-only `SPECOVO_HOME/skills/development/` (`SPECOVO_SKILLS_DIR`: `spec-apply`, `spec-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`), with zero access to `skills/workflow/`, `skills/subagent/`, `lark-home/`, `specovo-bot`, or `.env`.
 
 **True-idle reclamation:**

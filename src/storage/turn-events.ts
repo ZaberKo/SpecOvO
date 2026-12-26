@@ -599,6 +599,128 @@ export function formatToolBlock(params: {
     return { title, detailMarkdown: parts.join('\n\n') || ' ' };
   }
 
+  if (toolName === 'web_search') {
+    const queryList = Array.isArray(args.queries)
+      ? args.queries
+          .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+          .map((entry) => entry.trim())
+      : typeof args.query === 'string' && args.query.trim().length > 0
+        ? [args.query.trim()]
+        : [];
+    const querySummary =
+      queryList.length === 0
+        ? '(web)'
+        : queryList.length <= 2
+          ? queryList.join(' · ')
+          : `${queryList[0]} (+${queryList.length - 1})`;
+    const providerTag =
+      typeof args.provider === 'string' && args.provider.trim() && args.provider.trim() !== 'auto'
+        ? ` [${args.provider.trim()}]`
+        : Array.isArray(args.provider) && args.provider.length > 0
+          ? ` [${args.provider.map(String).join(', ')}]`
+          : '';
+    const title = `${statusIcon} web_search  ${clipSingleLine(`${querySummary}${providerTag}`, 70)}${durSuffix}`;
+    const parts: string[] = [];
+    if (Object.keys(args).length > 0) {
+      parts.push(
+        buildCodeFence(
+          'json',
+          normalizeDisplayPaths(JSON.stringify(args, null, 2), pathRoots),
+          1200,
+        ),
+      );
+    }
+    if (status !== 'running' && normalizedOutput.trim()) {
+      parts.push(buildCodeFence('text', normalizedOutput.trim(), MAX_TOOL_DETAIL_CHARS));
+    }
+    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+  }
+
+  if (toolName === 'fetch_content') {
+    const urlList = Array.isArray(args.urls)
+      ? args.urls
+          .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+          .map((entry) => entry.trim())
+      : typeof args.url === 'string' && args.url.trim().length > 0
+        ? [args.url.trim()]
+        : [];
+    const urlSummary =
+      urlList.length === 0
+        ? '(url)'
+        : urlList.length === 1
+          ? urlList[0]!
+          : `${urlList[0]} (+${urlList.length - 1})`;
+    const modeTag =
+      typeof args.mode === 'string' && args.mode.trim() && args.mode.trim() !== 'readable'
+        ? ` (${args.mode.trim()})`
+        : '';
+    const title = `${statusIcon} fetch_content  ${clipSingleLine(`${urlSummary}${modeTag}`, 67)}${durSuffix}`;
+    const parts: string[] = [];
+    if (Object.keys(args).length > 0) {
+      parts.push(
+        buildCodeFence(
+          'json',
+          normalizeDisplayPaths(JSON.stringify(args, null, 2), pathRoots),
+          1200,
+        ),
+      );
+    }
+    if (status !== 'running' && normalizedOutput.trim()) {
+      parts.push(buildCodeFence('text', normalizedOutput.trim(), MAX_TOOL_DETAIL_CHARS));
+    }
+    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+  }
+
+  if (toolName === 'get_search_content') {
+    const responseId =
+      typeof args.responseId === 'string' && args.responseId.trim()
+        ? args.responseId.trim()
+        : '(stored)';
+    const findTag =
+      typeof args.findText === 'string' && args.findText.trim()
+        ? ` find="${args.findText.trim()}"`
+        : Array.isArray(args.findText) && args.findText.length > 0
+          ? ` find=[${args.findText.length}]`
+          : typeof args.offset === 'number'
+            ? ` @${args.offset}`
+            : '';
+    const title = `${statusIcon} get_search_content  ${clipSingleLine(`${responseId}${findTag}`, 62)}${durSuffix}`;
+    const parts: string[] = [];
+    if (Object.keys(args).length > 0) {
+      parts.push(
+        buildCodeFence(
+          'json',
+          normalizeDisplayPaths(JSON.stringify(args, null, 2), pathRoots),
+          1200,
+        ),
+      );
+    }
+    if (status !== 'running' && normalizedOutput.trim()) {
+      parts.push(buildCodeFence('text', normalizedOutput.trim(), MAX_TOOL_DETAIL_CHARS));
+    }
+    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+  }
+
+  if (toolName === 'source_check') {
+    const claim =
+      typeof args.claim === 'string' && args.claim.trim() ? args.claim.trim() : '(claim)';
+    const title = `${statusIcon} source_check  ${clipSingleLine(claim, 68)}${durSuffix}`;
+    const parts: string[] = [];
+    if (Object.keys(args).length > 0) {
+      parts.push(
+        buildCodeFence(
+          'json',
+          normalizeDisplayPaths(JSON.stringify(args, null, 2), pathRoots),
+          1200,
+        ),
+      );
+    }
+    if (status !== 'running' && normalizedOutput.trim()) {
+      parts.push(buildCodeFence('text', normalizedOutput.trim(), MAX_TOOL_DETAIL_CHARS));
+    }
+    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+  }
+
   const title = `${statusIcon} ${clipSingleLine(toolName, 76)}${durSuffix}`;
   const parts: string[] = [];
   if (Object.keys(args).length > 0) {
