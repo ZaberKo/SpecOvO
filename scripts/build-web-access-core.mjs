@@ -117,6 +117,13 @@ function rewriteRelativeTsSpecifiers(sourceText, fileName) {
 fs.mkdirSync(outRoot, { recursive: true });
 // Copy package.json so relative `import pkg from "./package.json"` if any resolves cleanly
 fs.copyFileSync(piWebAccessPkgPath, path.join(outRoot, 'package.json'));
+// Emit a tiny CommonJS native dynamic-import bridge so callers inside Vitest VM contexts
+// invoke Node's real ESM loader (honoring `module.registerHooks`) rather than Vite SSR.
+fs.writeFileSync(
+  path.join(outRoot, '_loader.cjs'),
+  "'use strict';\nmodule.exports = function nativeImport(specifier) {\n  return import(specifier);\n};\n",
+  'utf8',
+);
 
 const queue = [...ENTRY_FILES];
 const visited = new Set();

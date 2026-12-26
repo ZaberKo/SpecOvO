@@ -226,7 +226,8 @@ function ensureVendorBundlePresent(): string {
   const repoRoot = resolveSpecovoRepoRoot();
   const vendorDir = path.join(repoRoot, 'dist', 'vendor', 'pi-web-access');
   const entryFile = path.join(vendorDir, 'web-tool-core.js');
-  if (!fs.existsSync(entryFile)) {
+  const loaderPath = path.join(vendorDir, '_loader.cjs');
+  if (!fs.existsSync(entryFile) || !fs.existsSync(loaderPath)) {
     const buildScript = path.join(repoRoot, 'scripts', 'build-web-access-core.mjs');
     execFileSync(process.execPath, [buildScript], {
       cwd: repoRoot,
@@ -417,18 +418,26 @@ async function getOrLoadWebToolRuntime(params: {
     let pageQueryMod: VendoredPageQueryModule;
     let retrievalOnlyMod: VendoredRetrievalOnlyModule;
     try {
+      const nativeDynamicImport = requireFromHere(path.join(vendorDir, '_loader.cjs')) as <
+        T = unknown,
+      >(
+        specifier: string,
+      ) => Promise<T>;
       const query = `?cfg=${runtimeKey}`;
-      [coreMod, storageMod, pageQueryMod, retrievalOnlyMod] = (await Promise.all([
-        import(`${pathToFileURL(path.join(vendorDir, 'web-tool-core.js')).href}${query}`),
-        import(`${pathToFileURL(path.join(vendorDir, 'storage.js')).href}${query}`),
-        import(`${pathToFileURL(path.join(vendorDir, 'page-query.js')).href}${query}`),
-        import(`${pathToFileURL(path.join(vendorDir, 'retrieval-only.js')).href}${query}`),
-      ])) as [
-        VendoredWebToolCoreModule,
-        VendoredStorageModule,
-        VendoredPageQueryModule,
-        VendoredRetrievalOnlyModule,
-      ];
+      [coreMod, storageMod, pageQueryMod, retrievalOnlyMod] = await Promise.all([
+        nativeDynamicImport<VendoredWebToolCoreModule>(
+          `${pathToFileURL(path.join(vendorDir, 'web-tool-core.js')).href}${query}`,
+        ),
+        nativeDynamicImport<VendoredStorageModule>(
+          `${pathToFileURL(path.join(vendorDir, 'storage.js')).href}${query}`,
+        ),
+        nativeDynamicImport<VendoredPageQueryModule>(
+          `${pathToFileURL(path.join(vendorDir, 'page-query.js')).href}${query}`,
+        ),
+        nativeDynamicImport<VendoredRetrievalOnlyModule>(
+          `${pathToFileURL(path.join(vendorDir, 'retrieval-only.js')).href}${query}`,
+        ),
+      ]);
     } finally {
       if (previousPiDir === undefined) {
         delete process.env.PI_CODING_AGENT_DIR;
