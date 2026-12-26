@@ -33,6 +33,9 @@ importers:
         specifier: ^1.4.10
         version: 1.4.10
     devDependencies:
+      '@lark-opdev/block-docs-addon-api':
+        specifier: 0.0.11
+        version: 0.0.11
       '@types/node':
         specifier: ^24.19.5
         version: 24.19.5
@@ -359,6 +362,9 @@ packages:
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
+
+  '@lark-opdev/block-docs-addon-api@0.0.11':
+    resolution: {integrity: sha512-9Utqqilx/nGkwT+7OwgrruMxjtVdAsaQOU8JjvUa1JhJmkozuebnWR1zv3W0wY6UNkuHtIi8+JQZsLnazMY9sQ==}
 
   '@larksuite/cli@1.0.101':
     resolution: {integrity: sha512-TmSw0UtsF4+JorLpTBoqZFU7JjhQwJYptCBHDI4H2zw+RnU0i/8c3Sbqkoudm5qIWXBxlkTQSH8ILOSr+26RgA==}
@@ -2399,6 +2405,8 @@ snapshots:
       hono: 4.13.28
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
+
+  '@lark-opdev/block-docs-addon-api@0.0.11': {}
 
   '@larksuite/cli@1.0.101':
     dependencies:
