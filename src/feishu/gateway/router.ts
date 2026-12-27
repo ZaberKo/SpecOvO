@@ -29,9 +29,11 @@ import {
   DEFAULT_UNBOUND_REPO_PATH_PROMPT,
   extractPostPlainText,
   formatBotMention,
+  isValidFeishuResourceKey,
   parseFeishuCreateTimeMs,
   parseFeishuMessageContent,
   parseIncomingFeishuMessage,
+  sanitizeFeishuOriginalName,
   type ParsedFeishuMessageContent,
 } from "./message-parser.js";
 import {
@@ -55,9 +57,12 @@ export {
   doRepoPathsOverlap,
   extractPostPlainText,
   formatBotMention,
+  isValidFeishuResourceKey,
   normalizeRepoComparisonPath,
   parseFeishuCreateTimeMs,
   parseFeishuMessageContent,
+  parseIncomingFeishuMessage,
+  sanitizeFeishuOriginalName,
   validateUnboundBindTarget,
   type BindUnboundGroupProjectInput,
   type BindUnboundGroupProjectResult,
@@ -585,13 +590,18 @@ export class FeishuThreadRouter {
       messageId,
     );
 
+    const rawParentId = event.message.parent_id?.trim() || undefined;
+    const messageType = event.message.message_type?.trim() || undefined;
     const turn: RoutedOrchestratorTurn = {
       projectId,
       chatId,
       threadId: canonicalThreadId,
       ...(rawThreadId ? { feishuThreadId: rawThreadId } : {}),
       rootMessageId,
+      ...(rawParentId ? { parentMessageId: rawParentId } : {}),
       messageId,
+      ...(messageType ? { messageType } : {}),
+      ...(event.message.content !== undefined ? { rawContent: event.message.content } : {}),
       createTimeMs,
       senderId,
       ...(senderName ? { senderName } : {}),
@@ -601,6 +611,8 @@ export class FeishuThreadRouter {
       isNewThread: !existingCanonicalThreadId,
       text: parsed.cleanText,
       rawText: parsed.rawText,
+      segments: parsed.segments,
+      hasAttachments: parsed.attachments.length > 0,
       timestamp,
     };
 

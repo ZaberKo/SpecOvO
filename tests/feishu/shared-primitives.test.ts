@@ -324,6 +324,8 @@ describe("Extracted Feishu shared primitives and barrel seams", () => {
       rawText: "@_user_1 ship feature",
       cleanText: "ship feature",
       isBotMention: true,
+      segments: [{ kind: "text", text: "ship feature" }],
+      attachments: [],
     });
     expect(parseFeishuCreateTimeMs("1700000000")).toBe(1_700_000_000_000);
 
