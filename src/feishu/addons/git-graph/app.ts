@@ -782,16 +782,17 @@ export class GitGraphApp {
 
     const utilities = el('div', { className: 'topbar-utilities' }, localeBtn, themeBtn);
 
-    const isHtml5BlockEmbed =
+    const isHtml5BlockMode =
       this.bridge?.mode === 'html5-block' ||
-      document.documentElement.dataset.embedMode === 'html5-block';
-    if (!isHtml5BlockEmbed) {
+      (!this.bridge && document.documentElement.dataset.embedMode === 'html5-block');
+    if (!(isHtml5BlockMode && !document.fullscreenEnabled)) {
       utilities.appendChild(
         el(
           'button',
           {
             type: 'button',
             className: 'icon-btn',
+            dataset: { action: 'toggle-fullscreen' },
             'aria-label': this.isFullscreen ? t.fullscreenExit : t.fullscreenEnter,
             title: this.isFullscreen ? t.fullscreenExit : t.fullscreenEnter,
             on: {
@@ -1320,9 +1321,6 @@ export class GitGraphApp {
               className: 'pill pill-amber',
               text: t.overlapWith(readiness.overlappingSlugs),
             })
-          : null,
-        wf.dirtyFileCount && wf.dirtyFileCount > 0
-          ? el('span', { className: 'pill pill-amber', text: t.dirtyFiles(wf.dirtyFileCount) })
           : null,
         spanCount > 1
           ? el(
@@ -1998,9 +1996,6 @@ export class GitGraphApp {
                 text: row.workflow.stageLabel || row.workflow.stage,
               })
             : null,
-          row.dirtyFileCount && row.dirtyFileCount > 0
-            ? el('span', { className: 'pill pill-amber', text: t.dirtyFiles(row.dirtyFileCount) })
-            : null,
         ),
       ),
       el('td', { dataset: { label: t.colRoute }, className: 'mono', text: routeText }),
@@ -2197,6 +2192,11 @@ export class GitGraphApp {
             ? 'pill-amber'
             : 'pill-emerald';
       badges.push(el('span', { className: `pill ${tierClass}`, text: wf.riskTier.toUpperCase() }));
+    }
+    if (wf.dirtyFileCount && wf.dirtyFileCount > 0) {
+      badges.push(
+        el('span', { className: 'pill pill-amber', text: t.dirtyFiles(wf.dirtyFileCount) }),
+      );
     }
 
     const bodySections: (Node | null)[] = [];

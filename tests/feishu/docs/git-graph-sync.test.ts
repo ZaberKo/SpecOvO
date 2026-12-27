@@ -14,6 +14,7 @@ import {
   computeGitGraphSnapshotContentHash,
   GIT_GRAPH_DATA_MARKER,
   GIT_GRAPH_MAX_DATA_CHARS,
+  MAX_HTML5_BLOCK_BYTES,
   parseGitGraphDataBlockContent,
   ProjectBoardDocSynchronizer,
   serializeGitGraphDataBlockContent,
@@ -1125,5 +1126,79 @@ describe("Git Graph Schemas, Collector, Zero-Flicker Docx Sync & Event-Driven Wa
       ? liveBlocks?.get(second.boardAddonBlockId)
       : undefined;
     expect(newAddonBlock?.add_ons?.component_type_id).toBe("blk_new_component_02");
+  });
+
+  it("wires buildSelfContainedGitGraphHtml by default in buildProjectBoardDocBlocks and ProjectBoardDocSynchronizer without buildHtml override", async () => {
+    const { store, repoDir, projectName } = createSeededGitProject({
+      projectName: "real-html5-default",
+    });
+    await runGit(repoDir, ["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const ok = true;\n");
+    await runGit(repoDir, ["add", "."]);
+    await runGit(repoDir, ["commit", "-m", "feat: initial app"]);
+    store.writeWorkflowState(
+      makeWorkflow(projectName, {
+        slug: "ship-board",
+        title: "Ship All-in-One HTML5 Board",
+        stage: "plan_review",
+      }),
+    );
+
+    const project = store.readProjectConfig(projectName);
+    const built = buildProjectBoardDocBlocks({
+      project,
+      tasks: store.listWorkflows(projectName),
+      webOrigin: "https://feishu.cn",
+    });
+    expect(built.rootBlockIds).toHaveLength(1);
+    expect(built.blocks[0]?.add_ons?.component_type_id).toBe(
+      BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+    );
+    const directRecord = JSON.parse(built.blocks[0]?.add_ons?.record ?? "{}") as { html?: string };
+    expect(typeof directRecord.html).toBe("string");
+    expect(Buffer.byteLength(directRecord.html!, "utf8")).toBeLessThanOrEqual(
+      MAX_HTML5_BLOCK_BYTES,
+    );
+    expect(directRecord.html).toContain('<meta name="use-iframe" content="true">');
+    expect(directRecord.html).toContain('<meta name="html-box-height-mode" content="viewport">');
+    expect(directRecord.html).toContain("default-src 'none'; script-src 'sha256-");
+    expect(directRecord.html).toContain("; style-src 'sha256-");
+    expect(directRecord.html).not.toContain("'unsafe-inline'");
+    expect(directRecord.html).toContain(
+      '<script id="specovo-git-graph-data" type="application/json">',
+    );
+
+    const mock = createStatefulDocxMockClient();
+    const sync = new ProjectBoardDocSynchronizer({
+      store,
+      getClient: () => mock.client,
+      nowIso: () => "2026-12-27T05:45:00.000Z",
+    });
+    const res = await sync.syncProjectBoard(projectName);
+    expect(res.skippedDocWrite).toBe(false);
+    expect(res.boardAddonBlockId).toMatch(/^blk_srv_/);
+    expect(res.boardDataBlockId).toBeUndefined();
+
+    const doc = mock.docs.get(res.boardDocToken)!;
+    expect(doc.rootChildren).toEqual([res.boardAddonBlockId]);
+    const liveBlock = doc.blocks.get(res.boardAddonBlockId!)!;
+    expect(liveBlock.block_type).toBe(DocxBlockType.AddOns);
+    expect(liveBlock.add_ons?.component_type_id).toBe(BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID);
+
+    const syncedRecord = JSON.parse(liveBlock.add_ons?.record ?? "{}") as { html?: string };
+    expect(typeof syncedRecord.html).toBe("string");
+    expect(Buffer.byteLength(syncedRecord.html!, "utf8")).toBeGreaterThan(50_000);
+    expect(Buffer.byteLength(syncedRecord.html!, "utf8")).toBeLessThanOrEqual(
+      MAX_HTML5_BLOCK_BYTES,
+    );
+    expect(syncedRecord.html).toContain('<meta name="use-iframe" content="true">');
+    expect(syncedRecord.html).toContain('<meta name="html-box-height-mode" content="viewport">');
+    expect(syncedRecord.html).toContain("default-src 'none'; script-src 'sha256-");
+    expect(syncedRecord.html).toContain("; style-src 'sha256-");
+    expect(syncedRecord.html).not.toContain("'unsafe-inline'");
+    expect(syncedRecord.html).toContain(
+      '<script id="specovo-git-graph-data" type="application/json">',
+    );
+    expect(syncedRecord.html).toContain('"slug":"ship-board"');
   });
 });

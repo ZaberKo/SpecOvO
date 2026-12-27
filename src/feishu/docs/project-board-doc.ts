@@ -23,6 +23,10 @@ import {
   replaceDocumentDescendants,
 } from "./docx-client.js";
 import {
+  BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+  buildSelfContainedGitGraphHtml,
+} from "./git-graph-html.js";
+import {
   GIT_GRAPH_DATA_MARKER,
   buildGitGraphAddonRecord,
   computeGitGraphSnapshotContentHash,
@@ -42,12 +46,7 @@ export type ProjectConfigWithBoardMeta = ProjectConfig;
 /** Backward-compatible alias of `WorkflowState` (single-worktree branch fields are native in `WorkflowStateSchema`). */
 export type WorkflowStateWithBranchMeta = WorkflowState;
 
-/**
- * Feishu's universal built-in first-party `<html5-block>` Docs Add-on component type ID
- * (`block_type: 40`, `record: JSON.stringify({ html })`, `<= 500 KB`), available on all
- * tenants including Feishu Free Edition with zero `opdev` configuration.
- */
-export const BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID = "blk_6358a421bca0001c190a9805";
+export { BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID };
 
 export const PROJECT_BOARD_GIT_ADDON_TEMP_ID = "brd_git_addon";
 export const PROJECT_BOARD_GIT_DATA_TEMP_ID = "brd_git_data";
@@ -145,70 +144,9 @@ export interface ProjectBoardDocSynchronizerOptions {
   }) => void | Promise<void>;
 }
 
-function escapeHtmlText(raw: string): string {
-  return raw
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function escapeJsonForScriptTag(json: string): string {
-  return json
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
-}
-
 function isCustomOpdevComponentTypeId(componentTypeId: string | undefined): boolean {
   const trimmed = componentTypeId?.trim();
   return Boolean(trimmed && trimmed !== BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID);
-}
-
-/**
- * Minimal self-contained fallback HTML5 document used when a caller invokes
- * `buildProjectBoardDocBlocks` or `ProjectBoardDocSynchronizer` without injecting
- * `buildSelfContainedGitGraphHtml`. Contains zero executable inline scripts and
- * safely embeds the escaped JSON snapshot inside `<script type="application/json">`.
- */
-function buildMinimalFallbackBoardHtml(snapshot: GitGraphSnapshot): string {
-  const safeProject = escapeHtmlText(snapshot.project);
-  const safeDefaultBranch = escapeHtmlText(snapshot.defaultBranch);
-  const safeJson = escapeJsonForScriptTag(JSON.stringify(snapshot));
-  const activeCount = snapshot.workflows.filter((w) => w.isActive).length;
-  const mergedCount = snapshot.workflows.filter((w) => w.stage === "merged").length;
-
-  const rowsHtml = snapshot.workflows
-    .slice(0, 50)
-    .map((wf) => {
-      const title = escapeHtmlText(wf.title || wf.slug);
-      const stage = escapeHtmlText(wf.stageLabel);
-      const owner = escapeHtmlText(wf.requester);
-      const branch = escapeHtmlText(wf.branch || wf.targetBranch || snapshot.defaultBranch);
-      return `<li><strong>${title}</strong> [${stage}] — <code>${branch}</code> · ${owner}</li>`;
-    })
-    .join("");
-
-  return [
-    "<!doctype html>",
-    '<html lang="en" data-embed-mode="html5-block">',
-    "<head>",
-    '<meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    '<meta name="use-iframe" content="true">',
-    '<meta name="html-box-height-mode" content="viewport">',
-    `<meta name="description" content="SpecOvO Project Board · ${safeProject}">`,
-    `<title>Project Board · ${safeProject}</title>`,
-    "</head>",
-    "<body>",
-    `<main><h1>${safeProject}</h1><p>Default: <code>${safeDefaultBranch}</code> · Active: ${activeCount} · Merged: ${mergedCount}</p><ul>${rowsHtml}</ul></main>`,
-    `<script id="specovo-git-graph-data" type="application/json">${safeJson}</script>`,
-    "</body>",
-    "</html>",
-  ].join("\n");
 }
 
 function synthesizeFallbackSnapshot(params: BuildProjectBoardDocParams): GitGraphSnapshot {
@@ -346,7 +284,7 @@ export function buildProjectBoardDocBlocks(
   }
 
   // Default zero-config built-in `<html5-block>`: strictly 1 root block.
-  const html = (params.buildHtml ?? buildMinimalFallbackBoardHtml)(snapshot);
+  const html = (params.buildHtml ?? buildSelfContainedGitGraphHtml)(snapshot);
   const addonTempBlockId = PROJECT_BOARD_GIT_ADDON_TEMP_ID;
   const htmlBlock: DocxBlockNode = {
     block_id: addonTempBlockId,

@@ -14,6 +14,12 @@ export {
   type ReplaceDocumentDescendantsParams,
 } from "./docx-client.js";
 export {
+  buildSelfContainedGitGraphAddonRecord,
+  buildSelfContainedGitGraphHtml,
+  escapeJsonForHtmlScript,
+  MAX_HTML5_BLOCK_BYTES,
+} from "./git-graph-html.js";
+export {
   buildGitGraphAddonRecord,
   computeGitGraphSnapshotContentHash,
   GIT_GRAPH_DATA_MARKER,

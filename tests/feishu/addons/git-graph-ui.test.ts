@@ -598,8 +598,13 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
       expect(Buffer.byteLength(richHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
       expect(Buffer.byteLength(hostileHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
 
-      const makeIframeHostPage = (srcPath: string, width: number, height: number): string =>
-        `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><style>html,body{margin:0;padding:0;overflow:hidden;}iframe{display:block;border:0;width:${width}px;height:${height}px;}</style></head><body><iframe id="board-frame" src="${srcPath}"></iframe></body></html>`;
+      const makeIframeHostPage = (
+        srcPath: string,
+        width: number,
+        height: number,
+        allowFullscreen = false,
+      ): string =>
+        `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><style>html,body{margin:0;padding:0;overflow:hidden;}iframe{display:block;border:0;width:${width}px;height:${height}px;}</style></head><body><iframe id="board-frame" src="${srcPath}" allow="${allowFullscreen ? 'fullscreen' : "fullscreen 'none'"}"></iframe></body></html>`;
 
       const { server, baseUrl } = await startFixtureServer(
         {
@@ -607,15 +612,15 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           '/board-hostile.html': { contentType: 'text/html; charset=utf-8', body: hostileHtml },
           '/host-820.html': {
             contentType: 'text/html; charset=utf-8',
-            body: makeIframeHostPage('/board-rich.html', 820, 760),
+            body: makeIframeHostPage('/board-rich.html', 820, 760, false),
           },
           '/host-1440.html': {
             contentType: 'text/html; charset=utf-8',
-            body: makeIframeHostPage('/board-rich.html', 1440, 900),
+            body: makeIframeHostPage('/board-rich.html', 1440, 900, true),
           },
           '/host-hostile.html': {
             contentType: 'text/html; charset=utf-8',
-            body: makeIframeHostPage('/board-hostile.html', 820, 760),
+            body: makeIframeHostPage('/board-hostile.html', 820, 760, false),
           },
         },
         addonDistDir,
@@ -676,6 +681,9 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           clientWidth: number;
           clippedControls: number;
           hasMiniProgress: boolean;
+          hasDirtyPillInTopology: boolean;
+          hasFullscreenBtnInSandboxedIframe: boolean;
+          fullscreenEnabledInSandboxedIframe: boolean;
           hasRealAnchorLink: boolean;
           capsuleBefore: number;
           capsuleAfter: number;
@@ -700,6 +708,13 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
             (a) => a.getAttribute('target') === '_blank' && a.getAttribute('rel') === 'noopener noreferrer' && /^https?:/.test(a.getAttribute('href') || '')
           );
 
+          const hasDirtyPillInTopology = Array.from(doc.querySelectorAll('.dag-row .pill')).some(
+            (p) => /\\bdirty\\b/i.test(p.textContent || ''),
+          );
+          const hasFullscreenBtnInSandboxedIframe = Boolean(
+            doc.querySelector('button[data-action="toggle-fullscreen"]'),
+          );
+
           const capsuleBefore = doc.querySelectorAll('.dag-row').length;
           const toggle = doc.querySelector('button[data-capsule-slug="init-auth"]');
           toggle.click();
@@ -712,6 +727,9 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
             clientWidth: doc.documentElement.clientWidth,
             clippedControls,
             hasMiniProgress: doc.querySelectorAll('.mini-progress').length > 0,
+            hasDirtyPillInTopology,
+            hasFullscreenBtnInSandboxedIframe,
+            fullscreenEnabledInSandboxedIframe: Boolean(doc.fullscreenEnabled),
             hasRealAnchorLink,
             capsuleBefore,
             capsuleAfter,
@@ -723,6 +741,9 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         expect(topo820.scrollWidth).toBeLessThanOrEqual(topo820.clientWidth);
         expect(topo820.clippedControls).toBe(0);
         expect(topo820.hasMiniProgress).toBe(false);
+        expect(topo820.hasDirtyPillInTopology).toBe(false);
+        expect(topo820.fullscreenEnabledInSandboxedIframe).toBe(false);
+        expect(topo820.hasFullscreenBtnInSandboxedIframe).toBe(false);
         expect(topo820.hasRealAnchorLink).toBe(true);
         expect(topo820.capsuleAfter).toBe(topo820.capsuleBefore + 3);
         expect(topo820.capsuleExpandedAttr).toBe('true');
@@ -843,29 +864,46 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           theme: string | undefined;
           scrollWidth: number;
           clientWidth: number;
+          fullscreenEnabledInAllowedIframe: boolean;
+          hasFullscreenBtnInAllowedIframe: boolean;
           drawerOpen: boolean;
           drawerText: string;
+          dirtyDrawerText: string;
         }>(`(() => {
           const frame = document.getElementById('board-frame');
           const doc = frame.contentDocument;
+          const dirtyRow = doc.querySelector('.dag-row[data-row-id="worktree:feat-search"]');
+          dirtyRow.click();
+          const dialog = doc.querySelector('dialog.detail-drawer');
+          const dirtyDrawerText = dialog?.textContent ?? '';
+          dialog.close();
+
           const row = doc.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
           row.click();
-          const dialog = doc.querySelector('dialog.detail-drawer');
           return {
             theme: doc.documentElement.dataset.theme,
             scrollWidth: doc.documentElement.scrollWidth,
             clientWidth: doc.documentElement.clientWidth,
+            fullscreenEnabledInAllowedIframe: Boolean(doc.fullscreenEnabled),
+            hasFullscreenBtnInAllowedIframe: Boolean(
+              doc.querySelector('button[data-action="toggle-fullscreen"]'),
+            ),
             drawerOpen: Boolean(dialog?.open),
             drawerText: dialog?.textContent ?? '',
+            dirtyDrawerText,
           };
         })()`);
 
         expect(dark1440.theme).toBe('dark');
         expect(dark1440.scrollWidth).toBeLessThanOrEqual(dark1440.clientWidth);
+        expect(dark1440.fullscreenEnabledInAllowedIframe).toBe(true);
+        expect(dark1440.hasFullscreenBtnInAllowedIframe).toBe(true);
         expect(dark1440.drawerOpen).toBe(true);
         expect(dark1440.drawerText).toContain('src/ui/header.ts');
         expect(dark1440.drawerText).toContain('perf-cache');
         expect(dark1440.drawerText).toContain('@SpecOvO merge fix-nav-header into main');
+        expect(dark1440.dirtyDrawerText).toContain('2 dirty');
+        expect(dark1440.dirtyDrawerText).toContain('Uncommitted Working Tree Changes');
 
         // 6. Hostile XSS & </script> breakout test inside real <iframe>
         await cdp.send('Emulation.setDeviceMetricsOverride', {
