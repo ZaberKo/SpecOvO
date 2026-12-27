@@ -469,7 +469,13 @@ export async function initializeHostBridge(callbacks: BridgeCallbacks): Promise<
   const injected = window.__SPECOVO_INITIAL_SNAPSHOT__
     ? parseGitGraphSnapshot(window.__SPECOVO_INITIAL_SNAPSHOT__)
     : null;
-  emitSnapshot(injected ?? DEMO_GIT_GRAPH_SNAPSHOT, 'initial');
+  if (injected) {
+    emitSnapshot(injected, 'initial');
+  } else if (typeof __SPECOVO_INCLUDE_DEMO__ !== 'undefined' && __SPECOVO_INCLUDE_DEMO__) {
+    emitSnapshot(DEMO_GIT_GRAPH_SNAPSHOT, 'initial');
+  } else {
+    callbacks.onWaiting?.('syncing');
+  }
 
   return {
     mode: 'standalone',

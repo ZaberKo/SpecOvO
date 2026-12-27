@@ -25,6 +25,7 @@
     "specovo": "node ./dist/cli/bin.js",
     "setup": "node ./dist/cli/bin.js setup",
     "build": "tsc -p tsconfig.build.json && node ./scripts/build-web-access-core.mjs && node ./scripts/build-git-graph-addon.mjs && chmod 755 dist/cli/bin.js dist/internal/specovo-bot.js scripts/specovo-bot",
+    "dev:board": "vite --config src/feishu/addons/git-graph/vite.config.ts",
     "prepack": "pnpm build",
     "typecheck": "tsc --noEmit && tsc --noEmit -p src/feishu/addons/git-graph/tsconfig.json",
     "test": "vitest run"
@@ -40,8 +41,13 @@
   },
   "devDependencies": {
     "@lark-opdev/block-docs-addon-api": "0.0.11",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^24.19.5",
+    "svelte": "^5.63.0",
+    "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
+    "vite": "^8.4.6",
     "vitest": "^3.2.7"
   }
 }

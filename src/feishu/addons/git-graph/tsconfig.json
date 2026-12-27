@@ -13,6 +13,10 @@
     "noEmit": true
   },
   "include": [
-    "./**/*.ts"
+    "./**/*.ts",
+    "./**/*.d.ts"
+  ],
+  "exclude": [
+    "./vite.config.ts"
   ]
 }

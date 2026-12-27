@@ -80,6 +80,20 @@ function resolveChromiumBinary(): string | undefined {
 
 const CHROMIUM_BIN = resolveChromiumBinary();
 const FORBIDDEN_SINK_RE = /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/;
+const FORBIDDEN_SVELTE_HTML_RE = /\{@html\b/;
+
+function walkFilesRecursive(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkFilesRecursive(abs));
+    } else if (entry.isFile()) {
+      results.push(abs);
+    }
+  }
+  return results;
+}
 
 describe('Git Graph Add-on wire contract & URL security', () => {
   it('parses valid SPECOVO_GIT_GRAPH_DATA_V1 payloads and rejects malformed input', () => {
@@ -391,14 +405,19 @@ describe('Macro DAG layout, Board grouping & Branch Matrix', () => {
 });
 
 describe('Git Graph Add-on static security & bundle invariants', () => {
-  it('contains zero innerHTML/outerHTML/insertAdjacentHTML/document.write across sources and built bundle', () => {
-    const srcFiles = fs
-      .readdirSync(addonSrcDir)
-      .filter((f) => f.endsWith('.ts') || f.endsWith('.html') || f.endsWith('.js'));
-    expect(srcFiles.length).toBeGreaterThan(0);
-    for (const file of srcFiles) {
-      const text = fs.readFileSync(path.join(addonSrcDir, file), 'utf8');
-      expect(FORBIDDEN_SINK_RE.test(text), `Forbidden DOM sink in ${file}`).toBe(false);
+  it('contains zero {@html} or innerHTML/outerHTML/insertAdjacentHTML/document.write across all source files and emits clean self-contained Vite artifacts', () => {
+    const srcFiles = walkFilesRecursive(addonSrcDir).filter((f) =>
+      /\.(ts|svelte|html|js)$/.test(f),
+    );
+    srcFiles.push(path.join(repoRoot, 'src', 'feishu', 'docs', 'git-graph-html.ts'));
+    expect(srcFiles.length).toBeGreaterThan(5);
+    for (const absFile of srcFiles) {
+      const rel = path.relative(repoRoot, absFile);
+      const text = fs.readFileSync(absFile, 'utf8');
+      expect(FORBIDDEN_SINK_RE.test(text), `Forbidden DOM sink in ${rel}`).toBe(false);
+      expect(FORBIDDEN_SVELTE_HTML_RE.test(text), `Forbidden {@html} directive in ${rel}`).toBe(
+        false,
+      );
     }
 
     expect(fs.existsSync(path.join(addonDistDir, 'app.js'))).toBe(true);
@@ -408,7 +427,10 @@ describe('Git Graph Add-on static security & bundle invariants', () => {
     expect(fs.existsSync(path.join(addonDistDir, 'block.json'))).toBe(true);
 
     const bundleJs = fs.readFileSync(path.join(addonDistDir, 'app.js'), 'utf8');
-    expect(FORBIDDEN_SINK_RE.test(bundleJs)).toBe(false);
+    const bundleCss = fs.readFileSync(path.join(addonDistDir, 'styles.css'), 'utf8');
+    expect(/<\/script/i.test(bundleJs)).toBe(false);
+    expect(/<\/style/i.test(bundleCss)).toBe(false);
+    expect(/\bimport\s+["']\.\//.test(bundleJs)).toBe(false);
 
     const distHtml = fs.readFileSync(path.join(addonDistDir, 'index.html'), 'utf8');
     expect(distHtml).toContain(
@@ -951,7 +973,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           capsuleBefore: number;
           capsuleAfter: number;
           capsuleExpandedAttr: string | null;
-        }>(`(() => {
+        }>(`(async () => {
           const frame = document.getElementById('board-frame');
           const win = frame.contentWindow;
           const doc = frame.contentDocument;
@@ -981,6 +1003,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           const capsuleBefore = doc.querySelectorAll('.dag-row').length;
           const toggle = doc.querySelector('button[data-capsule-slug="init-auth"]');
           toggle.click();
+          await new Promise((r) => setTimeout(r, 16));
           const capsuleAfter = doc.querySelectorAll('.dag-row').length;
           const refreshedToggle = doc.querySelector('button[data-capsule-slug="init-auth"]');
 
@@ -1012,6 +1035,84 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         expect(topo820.capsuleAfter).toBe(topo820.capsuleBefore + 4);
         expect(topo820.capsuleExpandedAttr).toBe('true');
 
+        // 1b. Feishu Cloud Docs native floating [ Fullscreen ] hover overlay hit-test:
+        //     Inject a simulated 106x36px overlay at fixed top:6px right:6px z-index:9999 and
+        //     verify EVERY topbar interactive control ([中/EN], [Theme], KPI pills, View tabs,
+        //     Search input) is 100% uncovered via document.elementFromPoint(cx, cy) and clickable!
+        const overlayHitTest = await evalJson<{
+          blockedControls: string[];
+          localeBtnTop: number;
+          themeBtnTop: number;
+          localeSwitchedToZh: boolean;
+          localeSwitchedBackToEn: boolean;
+        }>(`(async () => {
+          const frame = document.getElementById('board-frame');
+          const doc = frame.contentDocument;
+
+          const overlay = doc.createElement('div');
+          overlay.id = 'feishu-fullscreen-overlay';
+          overlay.textContent = 'Fullscreen';
+          overlay.style.cssText =
+            'position:fixed;top:6px;right:6px;width:106px;height:36px;z-index:9999;pointer-events:auto;background:#fff;border:1px solid #d1d5db;border-radius:8px;display:flex;align-items:center;justify-content:center;';
+          doc.body.appendChild(overlay);
+
+          const controls = Array.from(doc.querySelectorAll('.topbar button, .topbar input'));
+          const blockedControls = [];
+          for (const ctrl of controls) {
+            const rect = ctrl.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) continue;
+            const cy = rect.top + rect.height / 2;
+            const inset = Math.min(8, Math.max(2, rect.width / 4));
+            const samplePoints = [
+              [rect.left + rect.width / 2, cy],
+              [rect.left + inset, cy],
+              [rect.right - inset, cy],
+            ];
+            for (const [px, py] of samplePoints) {
+              const hit = doc.elementFromPoint(px, py);
+              if (!hit || (hit !== ctrl && !ctrl.contains(hit))) {
+                blockedControls.push(
+                  (ctrl.getAttribute('data-action') ||
+                    ctrl.getAttribute('data-kpi') ||
+                    ctrl.getAttribute('data-view-tab') ||
+                    ctrl.id ||
+                    ctrl.tagName) +
+                    ' hit=' +
+                    (hit ? hit.id || hit.className : 'null'),
+                );
+                break;
+              }
+            }
+          }
+
+          const localeBtn = doc.querySelector('button[data-action="toggle-locale"]');
+          const themeBtn = doc.querySelector('button[data-action="toggle-theme"]');
+          const localeBtnTop = localeBtn.getBoundingClientRect().top;
+          const themeBtnTop = themeBtn.getBoundingClientRect().top;
+
+          localeBtn.click();
+          await new Promise((r) => setTimeout(r, 16));
+          const localeSwitchedToZh = doc.documentElement.lang === 'zh-CN';
+          localeBtn.click();
+          await new Promise((r) => setTimeout(r, 16));
+          const localeSwitchedBackToEn = doc.documentElement.lang === 'en';
+
+          overlay.remove();
+          return {
+            blockedControls,
+            localeBtnTop,
+            themeBtnTop,
+            localeSwitchedToZh,
+            localeSwitchedBackToEn,
+          };
+        })()`);
+
+        expect(overlayHitTest.blockedControls).toEqual([]);
+        expect(overlayHitTest.localeBtnTop).toBeGreaterThanOrEqual(44);
+        expect(overlayHitTest.themeBtnTop).toBeGreaterThanOrEqual(44);
+        expect(overlayHitTest.localeSwitchedToZh).toBe(true);
+        expect(overlayHitTest.localeSwitchedBackToEn).toBe(true);
+
         // 2. Test modeless <dialog> 1-click row-to-row switching, 2nd-click toggle close, and Esc focus restore
         const focusRestore = await evalJson<{
           isModelessOpen: boolean;
@@ -1028,23 +1129,28 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           const rowA = doc.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
           const rowB = doc.querySelector('.dag-row[data-row-id="worktree:feat-search"]');
           rowA.click();
+          await new Promise((r) => setTimeout(r, 16));
           const dialog = doc.querySelector('dialog.detail-drawer');
           const isModelessOpen = Boolean(dialog.open && !dialog.matches(':modal'));
 
           // 1-click switch directly to rowB while drawer is open
           rowB.click();
+          await new Promise((r) => setTimeout(r, 16));
           const switchedTitle = doc.getElementById('drawer-title')?.textContent ?? '';
 
           // 2nd click on already-selected rowB toggles drawer closed
           rowB.click();
+          await new Promise((r) => setTimeout(r, 16));
           const toggledClosedOnSecondClick = !dialog.open;
 
           // Re-open rowA, push live update, then close with Escape key and verify focus restore
           rowA.click();
+          await new Promise((r) => setTimeout(r, 16));
           win.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot({
             ...${JSON.stringify(richSnapshot)},
             contentHash: 'live-refresh-820-001',
           });
+          await new Promise((r) => setTimeout(r, 16));
           if (!dialog.open) throw new Error('Expected dialog to stay open after live push');
           doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
           const closedByEsc = !dialog.open;
@@ -1076,11 +1182,12 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           hasAbandonedMutedRow: boolean;
           boardDrawerOpened: boolean;
           needsDecisionOmittedWhenZero: boolean;
-        }>(`(() => {
+        }>(`(async () => {
           const frame = document.getElementById('board-frame');
           const win = frame.contentWindow;
           const doc = frame.contentDocument;
           doc.querySelector('button[data-view-tab="board"]').click();
+          await new Promise((r) => setTimeout(r, 16));
 
           const scrollWidth = doc.documentElement.scrollWidth;
           const clientWidth = doc.documentElement.clientWidth;
@@ -1090,12 +1197,15 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
 
           // Clicking a Board card opens the exact same <dialog> drawer
           doc.querySelector('[data-board-workflow-slug="fix-nav-header"]').click();
+          await new Promise((r) => setTimeout(r, 16));
           const dialog = doc.querySelector('dialog.detail-drawer');
           const boardDrawerOpened = Boolean(dialog?.open);
           dialog.close();
+          await new Promise((r) => setTimeout(r, 16));
 
           // Push snapshot with 0 decision items -> Needs Decision section MUST be completely omitted
           win.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot(${JSON.stringify(noDecisionSnapshot)});
+          await new Promise((r) => setTimeout(r, 16));
           const needsDecisionOmittedWhenZero = !doc.querySelector('[data-board-section="needs-decision"]');
 
           return {
@@ -1124,11 +1234,12 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           rowCount: number;
           hasInspectCol: boolean;
           cspViolations: string[];
-        }>(`(() => {
+        }>(`(async () => {
           const frame = document.getElementById('board-frame');
           const win = frame.contentWindow;
           const doc = frame.contentDocument;
           doc.querySelector('button[data-view-tab="branches"]').click();
+          await new Promise((r) => setTimeout(r, 16));
           const wrapper = doc.querySelector('.table-wrapper');
           const headers = Array.from(doc.querySelectorAll('.matrix-table thead th')).map((th) => th.textContent?.trim() ?? '');
           return {
@@ -1191,7 +1302,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
             hasDevToDev: boolean;
             hasDuplicateOriginMain: boolean;
             kpiActiveJumpsToBoard: boolean;
-          }>(`(() => {
+          }>(`(async () => {
             const frame = document.getElementById('board-frame');
             const doc = frame.contentDocument;
 
@@ -1210,6 +1321,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
 
             // Click Grill row to verify bottom split sheet (< 960px) & hidden merge action
             grillRow.click();
+            await new Promise((r) => setTimeout(r, 16));
             const dialog = doc.querySelector('dialog.detail-drawer');
             const mainEl = doc.querySelector('main.main-content');
             const dialogRect = dialog.getBoundingClientRect();
@@ -1225,6 +1337,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
               'Branched from dev · Waiting for implementation commits',
             );
             dialog.close();
+            await new Promise((r) => setTimeout(r, 16));
 
             const capsuleRow = doc.querySelector('.dag-row[data-row-id="capsule:spec-baseline-init"]');
             const capsuleHasDevChip = Boolean(capsuleRow?.querySelector('[data-branch-chip="dev"]'));
@@ -1232,6 +1345,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
 
             // Expand 2-commit capsule and measure BOTH child rows + subject left indentation
             doc.querySelector('button[data-capsule-slug="spec-baseline-init"]').click();
+            await new Promise((r) => setTimeout(r, 16));
             const memberRows = Array.from(doc.querySelectorAll('.dag-row.is-capsule-member'));
             const memberSubjects = memberRows.map((r) => r.querySelector('.dag-subject')?.textContent?.trim() ?? '');
             const indents = memberRows.map((r) => {
@@ -1243,12 +1357,14 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
 
             // Check KPI shortcut -> Workflows (board)
             doc.querySelector('button[data-kpi="active"]').click();
+            await new Promise((r) => setTimeout(r, 16));
             const kpiActiveJumpsToBoard = doc.querySelector('button[data-view-tab="board"]')?.getAttribute('aria-selected') === 'true';
 
             // Check Branches table at this exact width
             const branchesTabBtn = doc.querySelector('button[data-view-tab="branches"]');
             const branchesTabCount = branchesTabBtn?.querySelector('.tab-count')?.textContent?.trim() ?? '';
             branchesTabBtn.click();
+            await new Promise((r) => setTimeout(r, 16));
             const wrapper = doc.querySelector('.table-wrapper');
             const tableText = wrapper?.textContent ?? '';
             const tableRowCount = doc.querySelectorAll('.matrix-table tbody tr').length;
@@ -1320,10 +1436,11 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           capsuleText: string;
           drawerStageText: string;
           localeBtnText: string;
-        }>(`(() => {
+        }>(`(async () => {
           const doc = document.getElementById('board-frame').contentDocument;
           const grillRow = doc.querySelector('.dag-row[data-row-id="worktree:slide-fulltext-search"]');
           grillRow.click();
+          await new Promise((r) => setTimeout(r, 16));
           const dialog = doc.querySelector('dialog.detail-drawer');
           return {
             docLang: doc.documentElement.lang,
@@ -1373,17 +1490,20 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           drawerOpen: boolean;
           drawerText: string;
           dirtyDrawerText: string;
-        }>(`(() => {
+        }>(`(async () => {
           const frame = document.getElementById('board-frame');
           const doc = frame.contentDocument;
           const dirtyRow = doc.querySelector('.dag-row[data-row-id="worktree:feat-search"]');
           dirtyRow.click();
+          await new Promise((r) => setTimeout(r, 16));
           const dialog = doc.querySelector('dialog.detail-drawer');
           const dirtyDrawerText = dialog?.textContent ?? '';
           dialog.close();
+          await new Promise((r) => setTimeout(r, 16));
 
           const row = doc.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
           row.click();
+          await new Promise((r) => setTimeout(r, 16));
           return {
             theme: doc.documentElement.dataset.theme,
             scrollWidth: doc.documentElement.scrollWidth,
@@ -1497,12 +1617,13 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           hasLiteralPayloadText: boolean;
           imgCount: number;
           docLinkCount: number;
-        }>(`(() => {
+        }>(`(async () => {
           const frame = document.getElementById('board-frame');
           const win = frame.contentWindow;
           const doc = frame.contentDocument;
           const row = doc.querySelector('.dag-row[data-row-id="worktree:xss-wf"]');
           row?.click();
+          await new Promise((r) => setTimeout(r, 16));
           return {
             xssFired: win.__XSS_FIRED,
             hasLiteralPayloadText: (doc.body.textContent ?? '').includes('</script><img src=x onerror=alert(1)>'),

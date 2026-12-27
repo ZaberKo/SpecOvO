@@ -22,7 +22,7 @@ export const MAX_HTML5_BLOCK_BYTES = 480_000;
  * to the single-file HTML5 wrapper (CSP, meta tags, fallback stylesheet element) automatically
  * invalidate persisted `boardDataHash` values in `ProjectBoardDocSynchronizer`.
  */
-export const BUILTIN_HTML5_TEMPLATE_VERSION = 'v2';
+export const BUILTIN_HTML5_TEMPLATE_VERSION = 'v3';
 
 interface CachedAddonAssets {
   readonly stylesPath: string;

@@ -1,0 +1,332 @@
+@import "tailwindcss" source(none);
+@source "./App.svelte";
+@source "./components";
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+
+:root,
+:host,
+.app-shell {
+  color-scheme: light dark;
+
+  --bg-canvas: light-dark(#ffffff, #0d0f12);
+  --bg-subtle: light-dark(#f8f9fb, #13161c);
+  --bg-elevated: light-dark(#ffffff, #161a22);
+  --bg-hover: light-dark(#f2f4f7, #1c212b);
+  --bg-pill: light-dark(#f1f3f7, #1d222d);
+  --border-hairline: light-dark(#e5e7eb, #252b36);
+  --border-strong: light-dark(#d1d5db, #343c4b);
+
+  --ink-primary: light-dark(#111827, #f3f4f6);
+  --ink-secondary: light-dark(#4b5563, #a0a8b8);
+  --ink-muted: light-dark(#6b7280, #7b8496);
+  --focus-ring: light-dark(#4f46e5, #818cf8);
+
+  --sem-indigo-bg: light-dark(#eef2ff, #1e2340);
+  --sem-indigo-fg: light-dark(#3730a3, #a5b4fc);
+  --sem-indigo-bd: light-dark(#c7d2fe, #373f78);
+
+  --sem-blue-bg: light-dark(#eff6ff, #17253d);
+  --sem-blue-fg: light-dark(#1d4ed8, #93c5fd);
+  --sem-blue-bd: light-dark(#bfdbfe, #25406b);
+
+  --sem-violet-bg: light-dark(#f5f3ff, #251c3d);
+  --sem-violet-fg: light-dark(#6d28d9, #c4b5fd);
+  --sem-violet-bd: light-dark(#ddd6fe, #453273);
+
+  --sem-amber-bg: light-dark(#fffbeb, #2f2414);
+  --sem-amber-fg: light-dark(#b45309, #fcd34d);
+  --sem-amber-bd: light-dark(#fde68a, #5c431c);
+
+  --sem-orange-bg: light-dark(#fff7ed, #331f14);
+  --sem-orange-fg: light-dark(#c2410c, #fdba74);
+  --sem-orange-bd: light-dark(#fed7aa, #633920);
+
+  --sem-emerald-bg: light-dark(#ecfdf5, #122920);
+  --sem-emerald-fg: light-dark(#047857, #6ee7b7);
+  --sem-emerald-bd: light-dark(#a7f3d0, #1d523d);
+
+  --sem-rose-bg: light-dark(#fff1f2, #33161b);
+  --sem-rose-fg: light-dark(#be123c, #fda4af);
+  --sem-rose-bd: light-dark(#fecdd3, #662632);
+
+  --sem-slate-bg: light-dark(#f3f4f6, #1e232c);
+  --sem-slate-fg: light-dark(#374151, #cbd5e1);
+  --sem-slate-bd: light-dark(#d1d5db, #353d4b);
+
+  --lane-0: light-dark(#4f46e5, #818cf8);
+  --lane-1: light-dark(#059669, #34d399);
+  --lane-2: light-dark(#2563eb, #60a5fa);
+  --lane-3: light-dark(#d97706, #fbbf24);
+  --lane-4: light-dark(#7c3aed, #a78bfa);
+  --lane-5: light-dark(#e11d48, #fb7185);
+  --lane-6: light-dark(#0891b2, #22d3ee);
+  --lane-7: light-dark(#64748b, #94a3b8);
+
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+:root[data-theme="dark"],
+.app-shell[data-theme="dark"],
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"],
+.app-shell[data-theme="light"],
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  button,
+  input {
+    font-family: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+}
+
+/* Required on #app for self-healing ensureStylesApplied() check */
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.visually-hidden,
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Compact reusable UI primitives */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.inline-doc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.inline-doc-btn:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.dag-sha {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.kv-box {
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+
+/* Semantic pills */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-pill);
+  color: var(--ink-secondary);
+}
+
+.pill-indigo { background: var(--sem-indigo-bg); color: var(--sem-indigo-fg); border-color: var(--sem-indigo-bd); }
+.pill-blue { background: var(--sem-blue-bg); color: var(--sem-blue-fg); border-color: var(--sem-blue-bd); }
+.pill-violet { background: var(--sem-violet-bg); color: var(--sem-violet-fg); border-color: var(--sem-violet-bd); }
+.pill-amber { background: var(--sem-amber-bg); color: var(--sem-amber-fg); border-color: var(--sem-amber-bd); }
+.pill-orange { background: var(--sem-orange-bg); color: var(--sem-orange-fg); border-color: var(--sem-orange-bd); }
+.pill-emerald { background: var(--sem-emerald-bg); color: var(--sem-emerald-fg); border-color: var(--sem-emerald-bd); }
+.pill-rose { background: var(--sem-rose-bg); color: var(--sem-rose-fg); border-color: var(--sem-rose-bd); }
+.pill-slate { background: var(--sem-slate-bg); color: var(--sem-slate-fg); border-color: var(--sem-slate-bd); }
+
+/* Branch ref chips */
+.branch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  max-width: 100%;
+}
+.branch-chip.is-default { background: var(--sem-indigo-bg); color: var(--sem-indigo-fg); border-color: var(--sem-indigo-bd); }
+.branch-chip.is-workflow { background: var(--sem-blue-bg); color: var(--sem-blue-fg); border-color: var(--sem-blue-bd); }
+.branch-chip.is-remote { background: var(--sem-slate-bg); color: var(--ink-secondary); border-color: var(--sem-slate-bd); }
+.branch-chip.is-tag { background: var(--sem-amber-bg); color: var(--sem-amber-fg); border-color: var(--sem-amber-bd); }
+
+/* DAG lineage highlight & L-tree expanded capsule member connectors */
+.dag-edge { transition: opacity 120ms ease, stroke-width 120ms ease; }
+.dag-edge.is-dashed { stroke-dasharray: 4 3; }
+.dag-node-group { transition: opacity 120ms ease; }
+.dag-stage.has-highlight .dag-row:not(.is-highlighted) { opacity: 0.42; }
+.dag-stage.has-highlight .dag-edge:not(.is-highlighted),
+.dag-stage.has-highlight .dag-node-group:not(.is-highlighted) { opacity: 0.22; }
+.dag-stage.has-highlight .dag-edge.is-highlighted { stroke-width: 2.6; }
+
+.dag-row.is-capsule-member {
+  position: relative;
+  padding-left: 36px;
+  background: var(--bg-subtle);
+}
+.dag-row.is-capsule-member::before {
+  content: '';
+  position: absolute;
+  left: 16px;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--border-strong);
+}
+.dag-row.is-capsule-member.is-capsule-member-last::before {
+  bottom: 50%;
+}
+.dag-row.is-capsule-member::after {
+  content: '';
+  position: absolute;
+  left: 16px;
+  top: 50%;
+  width: 12px;
+  height: 1.5px;
+  background: var(--border-strong);
+}
+
+/* Modeless responsive split <dialog> — strictly display:flex ONLY when [open] */
+dialog.detail-drawer {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  max-width: none;
+  max-height: none;
+  color: var(--ink-primary);
+  background: var(--bg-elevated);
+  position: relative;
+  inset: auto;
+  flex-shrink: 0;
+}
+
+dialog.detail-drawer[open] {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 46%;
+  border-top: 2px solid var(--border-strong);
+  overflow: hidden;
+}
+
+@container board (min-width: 960px) {
+  dialog.detail-drawer[open] {
+    width: 390px;
+    height: 100%;
+    border-top: 0;
+    border-left: 1px solid var(--border-hairline);
+  }
+}
+
+@keyframes jumpHighlight {
+  0% { background-color: var(--sem-indigo-bg); }
+  100% { background-color: transparent; }
+}
+.is-jump-highlight { animation: jumpHighlight 1.1s ease-out; }
+
+@keyframes syncPulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.45); opacity: 0.65; }
+}
+.sync-badge.is-pulsing .sync-dot { animation: syncPulse 0.7s ease-in-out 2; }
