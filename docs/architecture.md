@@ -31,7 +31,9 @@ SpecOvO stores all platform runtime state under `SPECOVO_HOME` (default `~/.spec
 ├── run/
 │   ├── daemon.lock                   # Exclusive daemon PID lock (auto-recovers stale dead-PID locks)
 │   ├── daemon-status.json            # Live status snapshot read offline by `specovo status`
-│   ├── herdr/<session>/herdr.toml    # Managed global Herdr session config
+│   ├── active-streams.json           # 0600 crash recovery ledger sealing pre-crash zombie streaming cards
+│   ├── bot-<pid>-<rand>.sock         # 0600 turn-signed Unix socket for Orchestrator `specovo-bot` calls
+│   ├── herdr/<session>/herdr.toml    # Managed global Herdr session config (`resume_agents_on_restore = true`)
 │   └── web-access/web-search.json    # Sanitized 0600 runtime config materialized for WebToolCore
 └── projects/
     └── <project>/
@@ -39,13 +41,16 @@ SpecOvO stores all platform runtime state under `SPECOVO_HOME` (default `~/.spec
         ├── config.jsonc              # Optional per-project overrides (identical schema to ~/.specovo/config.jsonc)
         ├── MEMORY.md                 # Shared per-project team habits & branch conventions across threads (writable inside project bwrap)
         ├── state/
-        │   └── <workflow-slug>.jsonc # Portable per-workflow ledger (zero hardcoded host worktree paths)
+        │   ├── <workflow-slug>.jsonc # Portable per-workflow ledger (zero hardcoded host worktree paths)
+        │   └── bot-cards.json        # 0600 bounded CardKit 2.0 `messageId -> Markdown` index for lossless quote-replies
         ├── durable/
-        │   └── <base64url(threadId)>/# Per-thread pi-durable Orchestrator conversation + `subagents/{registry.json,<id>/}` (read-only inside project bwrap)
+        │   └── <base64url(threadId)>/# Per-thread pi-durable Orchestrator conversation, co-located `cursor.json`, & `subagents/{registry.json,<id>/}` (read-only inside project bwrap)
         ├── worktrees/
         │   └── <workflow-slug>/      # Flattened single Git worktree on branch `specovo/<workflow-slug>` (contains <worktree>/spec/ + code)
-        └── artifacts/
-            └── <workflow-slug>/      # Surviving verification screenshots & proofs (outside Git so `git status` stays clean)
+        └── artifacts/                # Unified non-Git project artifacts root (`$SPECOVO_ARTIFACTS_DIR`, zero startup auto-pruning)
+            ├── <workflow-slug>/      # Surviving verification screenshots, proofs, & review JSON snapshots (`"tmp"` and `"attachments"` reserved)
+            ├── attachments/          # Streamed bound-group Feishu image & file attachments (`img-<8-hex>.<ext>`, `file-<8-hex>.<ext>`)
+            └── tmp/                  # Ordinary subdirectory for cross-command temporary files & disposable probes
 ```
 
 ---
@@ -102,21 +107,21 @@ Workflows are driven explicitly by `Orchestrator` through the flat internal `spe
 
 ## 3. Lightweight Per-Project `bwrap` Sandbox & Tool Surface
 
-SpecOvO retires the old 4-stage write ceilings (`read_only` / `pre_gate_1` / `post_gate_1` / `post_gate_2_sync`), per-sender mount toggling, and `pre-sync-guard` Git-diff file restoration. Every `Orchestrator`, `Subagent`, and interactive harness pane spawned under the unified global host `herdr --session specovo` runs inside a single clean per-project Linux `bubblewrap` boundary (`--die-with-parent`, `--ro-bind / /`, full `/proc`, writable `/tmp`, global `SPECOVO_HOME` secrets/configs/`durable/`/`run/` and sibling projects/repos masked via `--tmpfs`, `FEISHU_APP_SECRET` stripped):
+SpecOvO retires the old 4-stage write ceilings (`read_only` / `pre_gate_1` / `post_gate_1` / `post_gate_2_sync`), per-sender mount toggling, and `pre-sync-guard` Git-diff file restoration. Every internal `pi-durable` agent (`Orchestrator` and `Subagent`) executes `bash` inside a single clean per-project Linux `bubblewrap` boundary (`--die-with-parent`, `--ro-bind / /`, full `/proc`, **ephemeral per-command `--tmpfs /tmp`**, global `SPECOVO_HOME` secrets/configs/`durable/`/`run/` and sibling projects/repos masked via `--tmpfs`, `FEISHU_APP_SECRET` and ambient `HERDR_*` stripped, and unified writable `SPECOVO_ARTIFACTS_DIR=projects/<project>/artifacts`), whereas interactive `Coder` / `Reviewer` CLI panes under the shared global host **`herdr --session specovo`** run on the Linux host under sanitized environments (`SPECOVO_ACTIVE_SPEC_ROOT`, `SPECOVO_SKILLS_DIR`, `SPECOVO_ARTIFACTS_DIR`) and each CLI's own native sandbox flags (`--add-dir "$SPECOVO_ARTIFACTS_DIR"`):
 
 | Resource | Project `bwrap` Mount | Purpose |
 | --- | --- | --- |
 | `project.repoPath` | Read-write (`--bind`) | Target repo source code and `<repo>/spec/` |
 | `projects/<project>/` (base) | **Read-only (`--ro-bind`)** | Exposes `project.jsonc`, `config.jsonc`, `state/`, and `durable/` read-only while blocking creation of absent `config.jsonc` |
-| `projects/<project>/{MEMORY.md, worktrees/, artifacts/}` | Read-write (`--bind` overlays) | Free reads/writes to shared `MEMORY.md`, `worktrees/<slug>/`, and `artifacts/<slug>/` |
-| Global `.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `~/.specovo/{durable,run}/`, sibling projects | Masked (`--tmpfs`) | Strictly isolated across projects and hidden from agents (secret & ambient `HERDR_*` env vars stripped) |
+| `projects/<project>/{MEMORY.md, worktrees/, artifacts/}` | Read-write (`--bind` overlays) | Free reads/writes to shared `MEMORY.md`, `worktrees/<slug>/`, and unified `$SPECOVO_ARTIFACTS_DIR` (`artifacts/<slug>/`, `artifacts/attachments/`, `artifacts/tmp/`) |
+| Global `.env`, `auth.json`, `feishu.jsonc`, `config.jsonc`, `~/.specovo/{durable,run}/`, sibling projects | Masked (`--tmpfs`) | Strictly isolated across projects and hidden from agents (secret & ambient `HERDR_*` env vars stripped; `run/bot-*.sock` single-file `--bind`-mounted strictly for `Orchestrator`) |
 
 Non-project turns (`Global Admin` DM or pre-init unbound groups) mount **no** project directories.
 
 **Unshackled actor tools & credential scoping (`callerRole`):**
-- `orchestrator` (**`15`** skills): Full `read`, `write`, `edit`, project-scoped `bwrap` `bash`, symmetric **`subagent_spawn`**, **`send_message`**, and **`subagent_status`** (`maxDepth = 1` mailbox runtime), in-process `pi-web-access` retrieval tools (**`web_search`**, **`fetch_content`**, **`get_search_content`**, **`source_check`** when `workflow.web.enabled !== false`), global `SPECOVO_HOME/lark-home/`, and turn-signed `specovo-bot` Unix socket.
-- `subagent_internal` (**`10`** tool-only skills): Full `read`, `write`, `edit`, project-scoped `bwrap` `bash`, symmetric **`send_message`** (addressing `Parent ID`), in-process `pi-web-access` retrieval tools (**`web_search`**, **`fetch_content`**, **`get_search_content`**, **`source_check`** when `workflow.web.enabled !== false`), global `SPECOVO_HOME/lark-home/`, and access to the unified global `herdr --session specovo` socket (`specovo-bot` omitted; zero `spec-*` workflow skills).
-- `subagent_cli` (**`6`** self-contained skills, external `claude` / `codex` / `agy` / `pi` inside `herdr --session specovo`): Mounts **only** read-only `SPECOVO_HOME/skills/development/` (`SPECOVO_SKILLS_DIR`: `spec-apply`, `spec-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`), with zero access to `skills/workflow/`, `skills/subagent/`, `lark-home/`, `specovo-bot`, or `.env`.
+- `orchestrator` (**`15`** skills): Full image-capable `read` (`createReadTool({ images })` backed by worker-thread WASM `createNodePiImages()`), `write`, `edit`, project-scoped `bwrap` `bash`, native bound-group multimodal Feishu input (inline fitted images, `artifacts/attachments/` staged files, `post.files`, lossless `<quote>` resolution via `state/bot-cards.json`, and multimodal XML `<missed_messages>` recovery), symmetric **`subagent_spawn`**, **`send_message`**, and **`subagent_status`** (`maxDepth = 1` mailbox runtime), in-process `pi-web-access` retrieval tools (**`web_search`**, **`fetch_content`**, **`get_search_content`**, **`source_check`** when `workflow.web.enabled !== false`), global `SPECOVO_HOME/lark-home/`, and turn-signed `specovo-bot` Unix socket.
+- `subagent_internal` (**`10`** tool-only skills): Full image-capable `read` (`createReadTool({ images })`), `write`, `edit`, project-scoped `bwrap` `bash`, symmetric **`send_message`** (addressing `Parent ID`), in-process `pi-web-access` retrieval tools (**`web_search`**, **`fetch_content`**, **`get_search_content`**, **`source_check`** when `workflow.web.enabled !== false`), global `SPECOVO_HOME/lark-home/`, and access to the unified global `herdr --session specovo` socket (`specovo-bot` omitted; zero `spec-*` workflow skills).
+- `subagent_cli` (**`6`** self-contained skills, external `claude` / `codex` / `agy` / `pi` inside host `herdr --session specovo`): Mounts **only** read-only `SPECOVO_HOME/skills/development/` (`SPECOVO_SKILLS_DIR`: `spec-apply`, `spec-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`) and exposes `$SPECOVO_ARTIFACTS_DIR` via native CLI `--add-dir` / sandbox flags, with zero access to `skills/workflow/`, `skills/subagent/`, `lark-home/`, `specovo-bot`, or `.env`.
 
 **True-idle reclamation:**
 - `workflow.idleTimeoutMinutes` (default `30`, `0` disables): Evicts idle `pi-durable` sessions from RAM only when zero foreground turns and zero active `Subagent` runs are in flight; reloads seamlessly from `durable/` on the next reply.
