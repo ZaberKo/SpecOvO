@@ -865,7 +865,7 @@ exit 0
     expect(loadedTask.codeBaseRef).toBe('dev');
   });
 
-  it('provisions 0700 projects/<project>/artifacts/tmp/, reserves workflow slug "tmp", and prunes > 24h scratch entries without following symlinks or touching artifacts/<slug>/', async () => {
+  it('provisions 0700 unified projects/<project>/artifacts/{,attachments,tmp}, reserves workflow slugs "tmp" and "attachments", and persists bounded 0600 state/bot-cards.json summaries', async () => {
     const store = new SpecovoStore({ homeDir: specovoHome });
     await store.initialize();
 
@@ -878,72 +878,111 @@ exit 0
       initialized: true,
     });
 
+    const artifactsDir = store.paths.artifactsRootDir('scratch-proj');
+    const attachmentsDir = store.paths.projectAttachmentsDir('scratch-proj');
     const scratchDir = store.paths.projectScratchTmpDir('scratch-proj');
-    expect(scratchDir).toBe(path.join(specovoHome, 'projects', 'scratch-proj', 'artifacts', 'tmp'));
-    expect(fs.existsSync(scratchDir)).toBe(true);
-    expect(fs.statSync(scratchDir).mode & 0o777).toBe(0o700);
+    expect(artifactsDir).toBe(path.join(specovoHome, 'projects', 'scratch-proj', 'artifacts'));
+    expect(attachmentsDir).toBe(path.join(artifactsDir, 'attachments'));
+    expect(scratchDir).toBe(path.join(artifactsDir, 'tmp'));
 
-    // Reserved slug "tmp" must be rejected across workflow paths so workflow artifacts never collide with artifacts/tmp/
-    expect(() => store.paths.workflowArtifactsDir('scratch-proj', 'tmp')).toThrow(PathSecurityError);
-    expect(() => store.paths.worktreeDir('scratch-proj', 'tmp')).toThrow(PathSecurityError);
-    expect(() => store.paths.workflowStatePath('scratch-proj', 'tmp')).toThrow(PathSecurityError);
-
-    const nowMs = Date.parse('2026-12-26T12:00:00.000Z');
-    const staleSeconds = (nowMs - 26 * 60 * 60 * 1000) / 1000;
-    const freshSeconds = (nowMs - 2 * 60 * 60 * 1000) / 1000;
-    const veryOldProofSeconds = (nowMs - 72 * 60 * 60 * 1000) / 1000;
-
-    // 1. Stale file + stale nested directory inside artifacts/tmp/
-    const staleFile = path.join(scratchDir, 'stale-draft.md');
-    const staleNestedDir = path.join(scratchDir, 'verify-run-old');
-    const staleNestedFile = path.join(staleNestedDir, 'server.pid');
-    fs.mkdirSync(staleNestedDir, { recursive: true });
-    fs.writeFileSync(staleFile, 'old grill draft\n', 'utf8');
-    fs.writeFileSync(staleNestedFile, '12345\n', 'utf8');
-    fs.utimesSync(staleFile, staleSeconds, staleSeconds);
-    fs.utimesSync(staleNestedFile, staleSeconds, staleSeconds);
-    fs.utimesSync(staleNestedDir, staleSeconds, staleSeconds);
-
-    // 2. Fresh file (< 24h) inside artifacts/tmp/
-    const freshFile = path.join(scratchDir, 'prev-grill.md');
-    fs.writeFileSync(freshFile, 'recent grill context\n', 'utf8');
-    fs.utimesSync(freshFile, freshSeconds, freshSeconds);
-
-    // 3. Stale symlink pointing outside artifacts/tmp/ — symlink itself is unlinked while external target stays intact
-    const externalTarget = path.join(sandboxRoot, 'outside-keep.txt');
-    fs.writeFileSync(externalTarget, 'must-not-be-deleted\n', 'utf8');
-    const staleSymlink = path.join(scratchDir, 'escape-link');
-    fs.symlinkSync(externalTarget, staleSymlink);
-    let backdatedSymlink = false;
-    try {
-      const lutimes = (fs as unknown as { lutimesSync?: typeof fs.utimesSync }).lutimesSync;
-      if (typeof lutimes === 'function') {
-        lutimes(staleSymlink, staleSeconds, staleSeconds);
-        backdatedSymlink = true;
-      }
-    } catch {
-      // Optional on platforms without lutimesSync.
+    for (const dir of [artifactsDir, attachmentsDir, scratchDir]) {
+      expect(fs.existsSync(dir)).toBe(true);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
     }
 
-    // 4. Surviving workflow proof (> 72h old) under sibling projects/scratch-proj/artifacts/add-oauth/
-    const survivingArtifactsDir = store.paths.workflowArtifactsDir('scratch-proj', 'add-oauth');
-    const survivingProof = path.join(survivingArtifactsDir, 'login-proof.png');
-    fs.mkdirSync(survivingArtifactsDir, { recursive: true });
-    fs.writeFileSync(survivingProof, 'PNG_PROOF_BYTES', 'utf8');
-    fs.utimesSync(survivingProof, veryOldProofSeconds, veryOldProofSeconds);
-
-    const pruned = await store.pruneStaleProjectScratchDirs({ nowMs });
-    expect(pruned.prunedFiles).toBe(backdatedSymlink ? 3 : 2);
-    expect(pruned.prunedDirs).toBe(1);
-
-    expect(fs.existsSync(staleFile)).toBe(false);
-    expect(fs.existsSync(staleNestedFile)).toBe(false);
-    expect(fs.existsSync(staleNestedDir)).toBe(false);
-    if (backdatedSymlink) {
-      expect(() => fs.lstatSync(staleSymlink)).toThrow();
+    // Reserved slugs "tmp" and "attachments" must be rejected across workflow paths
+    for (const reserved of ['tmp', 'attachments'] as const) {
+      expect(() => store.paths.workflowArtifactsDir('scratch-proj', reserved)).toThrow(
+        PathSecurityError,
+      );
+      expect(() => store.paths.worktreeDir('scratch-proj', reserved)).toThrow(PathSecurityError);
+      expect(() => store.paths.workflowStatePath('scratch-proj', reserved)).toThrow(
+        PathSecurityError,
+      );
     }
-    expect(fs.existsSync(freshFile)).toBe(true);
-    expect(fs.existsSync(survivingProof)).toBe(true);
-    expect(fs.readFileSync(externalTarget, 'utf8')).toBe('must-not-be-deleted\n');
+
+    // Automatic pruning is completely removed from SpecovoStore
+    expect('pruneStaleProjectScratchDirs' in store).toBe(false);
+
+    // Per-project CardKit 2.0 bot-cards.json index persists atomically with 0600 permissions,
+    // enforces a bounded ring of latest entries, and fails safe on missing/corrupt files.
+    const botCardsPath = store.paths.botCardsStatePath('scratch-proj');
+    expect(botCardsPath).toBe(
+      path.join(specovoHome, 'projects', 'scratch-proj', 'state', 'bot-cards.json'),
+    );
+    expect(store.getProjectBotCardSummary('scratch-proj', 'om_missing')).toBeUndefined();
+
+    const rec1 = store.recordProjectBotCardSummary(
+      'scratch-proj',
+      'om_reply_1',
+      {
+        markdown: 'Implemented unified artifacts directory.',
+        senderName: 'SpecOvO',
+        kind: 'streaming_reply',
+        updatedAt: '2026-12-27T10:00:00.000Z',
+      },
+      { maxEntries: 3 },
+    );
+    expect(rec1?.markdown).toBe('Implemented unified artifacts directory.');
+    expect(fs.statSync(botCardsPath).mode & 0o777).toBe(0o600);
+
+    store.recordProjectBotCardSummary(
+      'scratch-proj',
+      'om_appr_1',
+      { markdown: 'Plan Review: Add multimodal input', kind: 'approval' },
+      { maxEntries: 3 },
+    );
+    store.recordProjectBotCardSummary(
+      'scratch-proj',
+      'om_prog_1',
+      { markdown: 'Workflow Apply stage active', kind: 'workflow_progress' },
+      { maxEntries: 3 },
+    );
+    // Refresh om_reply_1 so it moves to the newest slot before recording a 4th entry
+    store.recordProjectBotCardSummary(
+      'scratch-proj',
+      'om_reply_1',
+      { markdown: 'Updated reply summary', senderName: 'SpecOvO', kind: 'streaming_reply' },
+      { maxEntries: 3 },
+    );
+    store.recordProjectBotCardSummary(
+      'scratch-proj',
+      'om_merged_1',
+      { markdown: 'Merged to main', kind: 'merged_delivery' },
+      { maxEntries: 3 },
+    );
+
+    // Fresh store instance reads persisted summaries; oldest unrefreshed entry (`om_appr_1`) evicted
+    const reopened = new SpecovoStore({ homeDir: specovoHome });
+    expect(reopened.getProjectBotCardSummary('scratch-proj', 'om_appr_1')).toBeUndefined();
+    expect(reopened.getProjectBotCardSummary('scratch-proj', 'om_prog_1')?.markdown).toBe(
+      'Workflow Apply stage active',
+    );
+    expect(reopened.getProjectBotCardSummary('scratch-proj', 'om_reply_1')).toMatchObject({
+      markdown: 'Updated reply summary',
+      senderName: 'SpecOvO',
+      kind: 'streaming_reply',
+    });
+    expect(reopened.getProjectBotCardSummary('scratch-proj', 'om_merged_1')?.markdown).toBe(
+      'Merged to main',
+    );
+
+    // Corrupt file fails safe without throwing
+    fs.writeFileSync(botCardsPath, '{ broken json', 'utf8');
+    const corruptWarnings: string[] = [];
+    expect(
+      reopened.getProjectBotCardSummary('scratch-proj', 'om_reply_1', (msg) =>
+        corruptWarnings.push(msg),
+      ),
+    ).toBeUndefined();
+    expect(corruptWarnings.length).toBeGreaterThan(0);
+
+    // Subsequent record recovers cleanly over corrupt file
+    reopened.recordProjectBotCardSummary('scratch-proj', 'om_recovered', {
+      markdown: 'Recovered cleanly',
+    });
+    expect(reopened.getProjectBotCardSummary('scratch-proj', 'om_recovered')?.markdown).toBe(
+      'Recovered cleanly',
+    );
   });
 });

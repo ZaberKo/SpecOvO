@@ -878,8 +878,21 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       isRedOverride: true,
     });
     expect(redOverrideWake).toContain('[System Approval Verified]');
+    expect(redOverrideWake).toContain('approvedBy: Alice');
+    expect(redOverrideWake).not.toContain('ou_alice');
     expect(redOverrideWake).toContain('isRedOverride: true');
     expect(redOverrideWake).toContain('(blocking findings overridden)');
+
+    // When approvedByName falls back to a raw open_id, never duplicate in parentheses
+    const fallbackIdWake = buildApprovalVerifiedWakePrompt({
+      phase: 'plan',
+      workflowSlug: 'fix-csv',
+      approvedByName: 'ou_fallback_99',
+      approvedById: 'ou_fallback_99',
+      revisionRound: 1,
+    });
+    expect(fallbackIdWake).toContain('approvedBy: ou_fallback_99');
+    expect(fallbackIdWake).not.toContain('(ou_fallback_99)');
 
     expect(
       buildReviewDocCommentsTurnContext({
@@ -939,14 +952,16 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       artifactsDirPath: artifactsDir,
       skillsDirPath: devSkillsDir,
     });
-    const expectedScratchDir = path.join(specovoHome, 'projects', 'proj-alpha', 'artifacts', 'tmp');
-    expect(herdrCtrl.getClientEnv()).toMatchObject({
+    const expectedArtifactsRoot = path.join(specovoHome, 'projects', 'proj-alpha', 'artifacts');
+    const herdrClientEnv = herdrCtrl.getClientEnv();
+    expect(herdrClientEnv).toMatchObject({
       SPECOVO_HERDR_WORKSPACE_LABEL: 'proj-alpha/feat-csv',
       SPECOVO_ACTIVE_SPEC_ROOT: path.join(worktreeDir, 'spec'),
-      SPECOVO_PROOF_ARTIFACTS_DIR: artifactsDir,
-      SPECOVO_SCRATCH_DIR: expectedScratchDir,
+      SPECOVO_ARTIFACTS_DIR: expectedArtifactsRoot,
       SPECOVO_SKILLS_DIR: devSkillsDir,
     });
+    expect(herdrClientEnv.SPECOVO_PROOF_ARTIFACTS_DIR).toBeUndefined();
+    expect(herdrClientEnv.SPECOVO_SCRATCH_DIR).toBeUndefined();
 
     const unifiedBash = createUnifiedBwrapBashTool({
       bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
@@ -957,9 +972,11 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       }),
     });
     expect(unifiedBash.description).toContain('ephemeral per-command `tmpfs`');
-    expect(unifiedBash.description).toContain('$SPECOVO_SCRATCH_DIR');
+    expect(unifiedBash.description).toContain('$SPECOVO_ARTIFACTS_DIR');
+    expect(unifiedBash.description).not.toContain('SPECOVO_SCRATCH_DIR');
+    expect(unifiedBash.description).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
 
-    const orchPromptScratch = buildOrchestratorSystemPrompt({
+    const orchPromptArtifacts = buildOrchestratorSystemPrompt({
       projectId: 'proj-alpha',
       threadId: 'omt_1',
       repoPath: repoDir,
@@ -968,19 +985,23 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       worktreePath: worktreeDir,
       artifactsDirPath: artifactsDir,
     });
-    expect(orchPromptScratch).toContain(expectedScratchDir);
-    expect(orchPromptScratch).toContain('$SPECOVO_SCRATCH_DIR');
-    expect(orchPromptScratch).toContain('Ephemeral `bwrap` `/tmp` rule');
+    expect(orchPromptArtifacts).toContain(expectedArtifactsRoot);
+    expect(orchPromptArtifacts).toContain('$SPECOVO_ARTIFACTS_DIR');
+    expect(orchPromptArtifacts).toContain('Ephemeral `bwrap` `/tmp` rule');
+    expect(orchPromptArtifacts).not.toContain('SPECOVO_SCRATCH_DIR');
+    expect(orchPromptArtifacts).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
 
-    const subPromptScratch = buildGenericSubagentSystemPrompt({
+    const subPromptArtifacts = buildGenericSubagentSystemPrompt({
       projectId: 'proj-alpha',
       changeSlug: 'feat-csv',
       worktreePath: worktreeDir,
       artifactsDirPath: artifactsDir,
     });
-    expect(subPromptScratch).toContain(expectedScratchDir);
-    expect(subPromptScratch).toContain('$SPECOVO_SCRATCH_DIR');
-    expect(subPromptScratch).toContain('never use a `Herdr` pane as a general host shell');
+    expect(subPromptArtifacts).toContain(expectedArtifactsRoot);
+    expect(subPromptArtifacts).toContain('$SPECOVO_ARTIFACTS_DIR');
+    expect(subPromptArtifacts).not.toContain('SPECOVO_SCRATCH_DIR');
+    expect(subPromptArtifacts).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
+    expect(subPromptArtifacts).toContain('never use a `Herdr` pane as a general host shell');
   });
 
   it('injects live herdrBinding workspace/tab/pane/agent handles into Subagent system prompt and bash env', async () => {

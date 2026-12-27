@@ -19,6 +19,16 @@ const SENSITIVE_ENV_KEY_PATTERNS: readonly RegExp[] = [
   /VERIFICATION_TOKEN/i,
 ];
 
+const RETIRED_ARTIFACT_ENV_KEYS = new Set<string>([
+  'SPECOVO_PROOF_ARTIFACTS_DIR',
+  'SPECOVO_SCRATCH_DIR',
+]);
+
+const AMBIENT_ARTIFACT_ENV_KEYS = new Set<string>([
+  ...RETIRED_ARTIFACT_ENV_KEYS,
+  'SPECOVO_ARTIFACTS_DIR',
+]);
+
 /**
  * Validates identifiers used in directory names and branch slugs (e.g. `projectId`, `slug`)
  * against path traversal, option injection, control characters, and Git `.lock` suffixes,
@@ -199,7 +209,7 @@ export function buildSanitizedSandboxEnv(
     if (typeof value !== 'string') {
       continue;
     }
-    if (blockedExact.has(key)) {
+    if (blockedExact.has(key) || AMBIENT_ARTIFACT_ENV_KEYS.has(key)) {
       continue;
     }
     if (SENSITIVE_ENV_KEY_PATTERNS.some((pattern) => pattern.test(key))) {
@@ -214,6 +224,7 @@ export function buildSanitizedSandboxEnv(
     for (const [key, value] of Object.entries(options.extraEnv)) {
       if (
         blockedExact.has(key) ||
+        RETIRED_ARTIFACT_ENV_KEYS.has(key) ||
         SENSITIVE_ENV_KEY_PATTERNS.some((pattern) => pattern.test(key))
       ) {
         continue;

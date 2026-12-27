@@ -261,12 +261,14 @@ export class ApprovalLifecycleManager {
 
     // 2. Publish single-page folded Review Cloud Doc (with screenshot uploads from artifacts or /tmp).
     const artifactsDir = this.deps.worktreeManager.getArtifactsPath(project.name, input.slug);
-    const scratchTmpDir = this.deps.store.ensureProjectScratchTmpDir(project.name);
+    const { artifactsDir: artifactsRootDir } = this.deps.store.ensureProjectArtifactsDirs(
+      project.name,
+    );
     await fs.mkdir(artifactsDir, { recursive: true });
     await assertNoSpecovoHomeScreenshotEscape({
       specovoHome: this.deps.store.homeDir,
       submission: input.submission,
-      allowedSpecovoDirs: [artifactsDir, scratchTmpDir],
+      allowedSpecovoDirs: [artifactsDir, artifactsRootDir],
     });
 
     const normalizedSubmission: ReviewSubmission =
@@ -310,7 +312,7 @@ export class ApprovalLifecycleManager {
         folderToken: changeFolderToken,
         ...(existingDocToken ? { existingDocToken } : {}),
         reviewInput,
-        screenshotAllowedRootDirs: [artifactsDir, scratchTmpDir, os.tmpdir(), '/tmp'],
+        screenshotAllowedRootDirs: [artifactsDir, artifactsRootDir, os.tmpdir(), '/tmp'],
       });
       documentId = published.documentId;
       reviewDocUrl = mirror.getDocUrl(documentId);
@@ -319,7 +321,7 @@ export class ApprovalLifecycleManager {
         changeSlug: input.slug,
         reviewInput,
         screenshotAllowedRootDir: artifactsDir,
-        screenshotAllowedRootDirs: [artifactsDir, scratchTmpDir],
+        screenshotAllowedRootDirs: [artifactsDir, artifactsRootDir],
         allowUnlockForNextRound: true,
       });
       documentId = published.documentId;

@@ -7,6 +7,16 @@ import {
   writeActiveStreamsAtPath,
 } from './active-streams.js';
 import {
+  DEFAULT_BOT_CARDS_MAX_ENTRIES,
+  getBotCardSummaryAtPath,
+  readBotCardSummariesAtPath,
+  recordBotCardSummaryAtPath,
+  type BotCardSummaryEntry,
+  type BotCardsStateFile,
+  type RecordBotCardSummaryInput,
+  type RecordBotCardSummaryOptions,
+} from './bot-cards.js';
+import {
   createDefaultFeishuConfig,
   createDefaultGlobalConfig,
   FEISHU_CONFIG_SCHEMA_REF,
@@ -40,11 +50,9 @@ import {
   type SpecovoPaths,
 } from './paths.js';
 import {
-  DEFAULT_PROJECT_SCRATCH_MAX_AGE_MS,
+  ensureProjectArtifactsDirsAtPaths,
   ensureProjectScratchTmpDirAtPath,
-  pruneStaleProjectScratchDirs,
-  type PruneProjectScratchOptions,
-  type PruneProjectScratchResult,
+  type ProjectArtifactsDirs,
 } from './project-scratch.js';
 import {
   assertGlobalBaselineConfig,
@@ -101,11 +109,17 @@ export {
   type ResolvedDevelopmentRoleConfig,
   type ResolvedEffectiveConfig,
   type RuntimeDevelopmentOverrides,
-  DEFAULT_PROJECT_SCRATCH_MAX_AGE_MS,
+  ensureProjectArtifactsDirsAtPaths,
   ensureProjectScratchTmpDirAtPath,
-  pruneStaleProjectScratchDirs,
-  type PruneProjectScratchOptions,
-  type PruneProjectScratchResult,
+  type ProjectArtifactsDirs,
+  DEFAULT_BOT_CARDS_MAX_ENTRIES,
+  readBotCardSummariesAtPath,
+  recordBotCardSummaryAtPath,
+  getBotCardSummaryAtPath,
+  type BotCardSummaryEntry,
+  type BotCardsStateFile,
+  type RecordBotCardSummaryInput,
+  type RecordBotCardSummaryOptions,
   readSessionCursorAtPath,
   writeSessionCursorAtPath,
   advanceSessionCursorAtPath,
@@ -466,25 +480,52 @@ export class SpecovoStore {
   }
 
   /**
-   * Ensures the shared per-project temporary scratch directory (`projects/<project>/artifacts/tmp/`,
-   * mode `0700`) exists outside Git for cross-command, `bash` <-> `read`/`write`, and `Herdr` use.
+   * Ensures the unified non-Git project artifacts root (`projects/<project>/artifacts/`, mode `0700`)
+   * along with `artifacts/attachments/` and `artifacts/tmp/` exists on disk without deleting files.
    */
-  public ensureProjectScratchTmpDir(project: string): string {
-    return ensureProjectScratchTmpDirAtPath(this.paths.projectScratchTmpDir(project));
+  public ensureProjectArtifactsDirs(project: string): ProjectArtifactsDirs {
+    return ensureProjectArtifactsDirsAtPaths({
+      artifactsDir: this.paths.artifactsRootDir(project),
+      attachmentsDir: this.paths.projectAttachmentsDir(project),
+      tmpDir: this.paths.projectScratchTmpDir(project),
+    });
   }
 
   /**
-   * Prunes entries older than `maxAgeMs` (default 24 hours) inside `projects/<project>/artifacts/tmp/`
-   * without following symlinks and without touching sibling `projects/<project>/artifacts/<slug>/`
-   * directories or recent `< 24h` scratch files.
+   * Ensures the project temporary subdirectory (`projects/<project>/artifacts/tmp/`, mode `0700`)
+   * exists outside Git without deleting any existing files.
    */
-  public async pruneStaleProjectScratchDirs(
-    options: PruneProjectScratchOptions = {},
-  ): Promise<PruneProjectScratchResult> {
-    const scratchDirs = this.listProjectIds().map((projectId) =>
-      this.paths.projectScratchTmpDir(projectId),
-    );
-    return pruneStaleProjectScratchDirs(scratchDirs, options);
+  public ensureProjectScratchTmpDir(project: string): string {
+    return this.ensureProjectArtifactsDirs(project).tmpDir;
+  }
+
+  /**
+   * Atomically records a CardKit 2.0 bot-card Markdown summary in
+   * `projects/<project>/state/bot-cards.json` (`0600`, bounded to the latest 500 entries).
+   */
+  public recordProjectBotCardSummary(
+    projectId: string,
+    messageId: string,
+    entry: RecordBotCardSummaryInput,
+    options?: RecordBotCardSummaryOptions,
+  ): BotCardSummaryEntry | undefined {
+    const targetPath = this.paths.botCardsStatePath(projectId);
+    assertPathWithinBoundary(this.homeDir, targetPath);
+    return recordBotCardSummaryAtPath(targetPath, messageId, entry, options);
+  }
+
+  /**
+   * Looks up a persisted CardKit 2.0 bot-card Markdown summary by `messageId`,
+   * failing safe (`undefined`) when absent or corrupt.
+   */
+  public getProjectBotCardSummary(
+    projectId: string,
+    messageId: string,
+    onCorrupt?: (message: string) => void,
+  ): BotCardSummaryEntry | undefined {
+    const targetPath = this.paths.botCardsStatePath(projectId);
+    assertPathWithinBoundary(this.homeDir, targetPath);
+    return getBotCardSummaryAtPath(targetPath, messageId, onCorrupt);
   }
 
   public readProjectMemory(project: string): string {
@@ -599,7 +640,7 @@ export class SpecovoStore {
     });
     assertPathWithinBoundary(this.homeDir, filePath);
     atomicWriteFileSync(filePath, serialized, { mode: 0o600 });
-    this.ensureProjectScratchTmpDir(validated.name);
+    this.ensureProjectArtifactsDirs(validated.name);
     return validated;
   }
 

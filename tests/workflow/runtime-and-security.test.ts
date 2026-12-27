@@ -1930,7 +1930,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         expect(dmStatus.stdout.trim()).toBe('RUN_SOCK_ISOLATED');
       }
 
-      // 4. `specovo-bot start tmp` is rejected cleanly because `tmp` is reserved for `artifacts/tmp/`
+      // 4. `specovo-bot start tmp` and `specovo-bot start attachments` are rejected cleanly as reserved slugs
       const projectChatId = sb.store.readProjectConfig('run-sock-proj').chatId!;
       const boundClaims = {
         scope: 'bound_group' as const,
@@ -1942,38 +1942,44 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         messageId: 'om_tmp_guard_1',
         exp: Date.now() + 60_000,
       };
-      const reservedRes = await botControl.executeArgs(boundClaims, ['start', 'tmp']);
-      expect(reservedRes.ok).toBe(false);
-      expect(reservedRes.stderr).toContain('reserved');
-      expect(reservedRes.stderr).toContain('artifacts/tmp/');
+      for (const reservedSlug of ['tmp', 'attachments'] as const) {
+        const reservedRes = await botControl.executeArgs(boundClaims, ['start', reservedSlug]);
+        expect(reservedRes.ok).toBe(false);
+        expect(reservedRes.stderr).toContain('reserved');
+        expect(reservedRes.stderr).toContain('"tmp"');
+        expect(reservedRes.stderr).toContain('"attachments"');
+      }
 
-      // 5. `specovo-bot card approval --file` accepts JSON and screenshots inside `projects/<project>/artifacts/tmp/` while rejecting sibling project escapes
+      // 5. `specovo-bot card approval --file` accepts JSON and screenshots anywhere inside `projects/<project>/artifacts/` (`artifacts/`, `artifacts/attachments/`, `artifacts/tmp/`) while rejecting sibling project escapes
       const startedRes = await botControl.executeArgs(boundClaims, ['start', 'feat-scratch-card']);
       expect(startedRes.ok).toBe(true);
 
-      const scratchTmpDir = sb.store.ensureProjectScratchTmpDir('run-sock-proj');
+      const { artifactsDir, attachmentsDir, tmpDir: scratchTmpDir } =
+        sb.store.ensureProjectArtifactsDirs('run-sock-proj');
       const pngBytes = Buffer.from(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
         'base64',
       );
       const scratchShotPath = path.join(scratchTmpDir, 'scratch-proof.png');
+      const attachmentShotPath = path.join(attachmentsDir, 'img-a1b2c3d4.png');
       await fs.writeFile(scratchShotPath, pngBytes);
+      await fs.writeFile(attachmentShotPath, pngBytes);
 
-      const scratchReviewJsonPath = path.join(scratchTmpDir, 'review-feat-scratch-card.json');
+      const rootReviewJsonPath = path.join(artifactsDir, 'review-feat-scratch-card.json');
       await fs.writeFile(
-        scratchReviewJsonPath,
+        rootReviewJsonPath,
         JSON.stringify(
           {
-            title: 'Scratch Review Card',
-            goal: 'Verify review JSON and screenshots load cleanly from artifacts/tmp/.',
+            title: 'Unified Artifacts Review Card',
+            goal: 'Verify review JSON and screenshots load cleanly from anywhere under projects/<project>/artifacts/.',
             items: [
               {
-                id: 'scratch-proof',
+                id: 'unified-proof',
                 tier: 'green',
-                takeaway: 'Scratch proof uploaded.',
-                key: 'Verified via artifacts/tmp/.',
-                full: 'Executed check and captured screenshot in artifacts/tmp/.',
-                screenshots: [scratchShotPath],
+                takeaway: 'Unified artifacts proofs uploaded.',
+                key: 'Verified via artifacts/tmp/ and artifacts/attachments/.',
+                full: 'Executed check and captured screenshots in artifacts/tmp/ and artifacts/attachments/.',
+                screenshots: [scratchShotPath, attachmentShotPath],
               },
             ],
           },
@@ -1989,7 +1995,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         '--phase',
         'acceptance',
         '--file',
-        scratchReviewJsonPath,
+        rootReviewJsonPath,
       ]);
       expect(approvalOk.ok).toBe(true);
       expect(JSON.parse(approvalOk.stdout)).toMatchObject({

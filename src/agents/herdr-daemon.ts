@@ -38,6 +38,8 @@ export interface HerdrSessionParticipant {
   readonly herdrConfigDir: string;
   readonly configPath: string;
   readonly socketPath: string;
+  readonly projectArtifactsRootPath: string;
+  readonly projectAttachmentsDirPath: string;
   readonly artifactsDirPath: string;
   readonly scratchDirPath: string;
   readonly startupTimeoutMs: number;
@@ -276,6 +278,8 @@ export class SharedHerdrDaemonSupervisor {
     driver: HerdrSessionParticipant,
     signal?: AbortSignal,
   ): Promise<void> {
+    await fs.mkdir(driver.projectArtifactsRootPath, { recursive: true, mode: 0o700 });
+    await fs.mkdir(driver.projectAttachmentsDirPath, { recursive: true, mode: 0o700 });
     await fs.mkdir(driver.artifactsDirPath, { recursive: true });
     await fs.mkdir(driver.scratchDirPath, { recursive: true, mode: 0o700 });
     ensurePlatformSkillsStaged(driver.specovoHome);

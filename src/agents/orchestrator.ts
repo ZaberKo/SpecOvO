@@ -1506,7 +1506,7 @@ export class ThreadOrchestratorManager {
         projectMemoryContent,
         projectDurableDirPath: paths.durableDir(projectConfig.name),
         projectStateDirPath: paths.stateDir(projectConfig.name),
-        projectScratchDirPath: paths.projectScratchTmpDir(projectConfig.name),
+        projectArtifactsDirPath: paths.artifactsRootDir(projectConfig.name),
         activeChangeSlug,
         worktreePath: session.currentWorktreePath,
         artifactsDirPath: session.currentArtifactsDirPath,

@@ -611,7 +611,7 @@ export async function mountHostHerdrSockets(params: {
 }
 
 export interface MountedProjectWorkspace {
-  readonly projectScratchTmpPath?: string;
+  readonly projectArtifactsDir?: string;
   readonly taskArtifactsPath?: string;
   readonly taskRuntimePath?: string;
   readonly workflowWorktreePath?: string;
@@ -647,6 +647,7 @@ export async function mountProjectWorkspace(params: {
   await fs.mkdir(projectDir, { recursive: true });
   const projectWorktreesDir = paths.worktreesDir(project.name);
   const projectArtifactsDir = paths.artifactsRootDir(project.name);
+  const projectAttachmentsDir = paths.projectAttachmentsDir(project.name);
   const projectScratchTmpPath = paths.projectScratchTmpDir(project.name);
   const projectStateDir = paths.stateDir(project.name);
   const projectDurableDir = paths.durableDir(project.name);
@@ -654,7 +655,8 @@ export async function mountProjectWorkspace(params: {
 
   await Promise.all([
     fs.mkdir(projectWorktreesDir, { recursive: true }),
-    fs.mkdir(projectArtifactsDir, { recursive: true }),
+    fs.mkdir(projectArtifactsDir, { recursive: true, mode: 0o700 }),
+    fs.mkdir(projectAttachmentsDir, { recursive: true, mode: 0o700 }),
     fs.mkdir(projectScratchTmpPath, { recursive: true, mode: 0o700 }),
     fs.mkdir(projectStateDir, { recursive: true }),
     fs.mkdir(projectDurableDir, { recursive: true }),
@@ -714,7 +716,7 @@ export async function mountProjectWorkspace(params: {
   }
 
   return {
-    projectScratchTmpPath,
+    projectArtifactsDir,
     ...(taskArtifactsPath ? { taskArtifactsPath } : {}),
     ...(taskRuntimePath ? { taskRuntimePath } : {}),
     ...(workflowWorktreePath ? { workflowWorktreePath } : {}),

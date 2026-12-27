@@ -24,7 +24,7 @@ Deliver `spec/changes/<workflow-slug>/` inside `<worktree>`.
 ### 2. Delegate `Coder` Execution to the Workflow's `Herdr` Supervision `Subagent`
 
 Delegate to one `Herdr` supervision `Subagent` — spawn a fresh `Subagent` via `subagent_spawn` when no `Subagent` exists or when prior reconnaissance `Subagent`s carry bulky raw dumps, or reuse a clean, focused diagnostic `Subagent` via `send_message` when its context directly aids implementation — and reuse that supervision `Subagent` via `send_message` across `Verify` and incremental rework rounds:
-- Keep the brief concise and objective (`Subagent` automatically receives its pre-provisioned `Herdr` Workspace/Tab/Pane IDs, `$SPECOVO_PROOF_ARTIFACTS_DIR`, `$SPECOVO_SKILLS_DIR` (`skills/development`), effective `development` config, and `coding-harnesses`):
+- Keep the brief concise and objective (`Subagent` automatically receives its pre-provisioned `Herdr` Workspace/Tab/Pane IDs, `$SPECOVO_ARTIFACTS_DIR`, `$SPECOVO_SKILLS_DIR` (`skills/development`), effective `development` config, and `coding-harnesses`):
   - Target `<workflow-slug>` and `<worktree>`, instructing `Subagent` to drive `Coder` via `coding-harnesses` to execute `$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md`.
   - Any user `coder` override (e.g. harness, model, thinking, permission, or CLI args), plus specific run-proven `Must Fix` defects or revision items on rework rounds.
 

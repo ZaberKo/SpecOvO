@@ -292,7 +292,9 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       expect(subSpec.env.SPECOVO_HERDR_SESSION).toBe(DEFAULT_SPECOVO_HERDR_SESSION);
       expect(subSpec.env.HERDR_SOCKET_PATH).toBeUndefined();
       expect(subSpec.env.HC_SOCKET).toBeUndefined();
-      expect(subSpec.env.SPECOVO_PROOF_ARTIFACTS_DIR).toBe(wt.artifactsPath);
+      expect(subSpec.env.SPECOVO_ARTIFACTS_DIR).toBe(store.paths.artifactsRootDir('project-a'));
+      expect(subSpec.env.SPECOVO_PROOF_ARTIFACTS_DIR).toBeUndefined();
+      expect(subSpec.env.SPECOVO_SCRATCH_DIR).toBeUndefined();
       expect(evaluateMountTableAccess(subSpec, hostHerdrConfigDir)).toMatchObject({
         visible: true,
         writable: true,
@@ -798,7 +800,9 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
         visible: false,
         writable: false,
       });
-      expect(orchSpec.env.SPECOVO_SCRATCH_DIR).toBe(store.paths.projectScratchTmpDir('project-a'));
+      expect(orchSpec.env.SPECOVO_ARTIFACTS_DIR).toBe(store.paths.artifactsRootDir('project-a'));
+      expect(orchSpec.env.SPECOVO_PROOF_ARTIFACTS_DIR).toBeUndefined();
+      expect(orchSpec.env.SPECOVO_SCRATCH_DIR).toBeUndefined();
 
       const subSpec = await sandbox.buildCommandSpec({
         specovoHome,
@@ -815,7 +819,9 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
         visible: false,
       });
       expect(subSpec.env.SPECOVO_BOT_SOCK).toBeUndefined();
-      expect(subSpec.env.SPECOVO_SCRATCH_DIR).toBe(store.paths.projectScratchTmpDir('project-a'));
+      expect(subSpec.env.SPECOVO_ARTIFACTS_DIR).toBe(store.paths.artifactsRootDir('project-a'));
+      expect(subSpec.env.SPECOVO_PROOF_ARTIFACTS_DIR).toBeUndefined();
+      expect(subSpec.env.SPECOVO_SCRATCH_DIR).toBeUndefined();
 
       // Live `/usr/bin/bwrap` IPC verification against `SPECOVO_HOME/run/bot-*.sock`
       const probeNodeIpc = `${JSON.stringify(process.execPath)} -e 'const net=require("node:net");const c=net.createConnection(process.env.SPECOVO_BOT_SOCK,()=>{c.write("ping\\n")});let d="";c.on("data",(b)=>d+=b);c.on("end",()=>{process.stdout.write(d);process.exit(0)});c.on("error",(e)=>{console.error(e.code||e.message);process.exit(2)})'`;
@@ -870,20 +876,60 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
     }
   });
 
-  it('keeps bwrap /tmp ephemeral per command while sharing projects/<project>/artifacts/tmp/ ($SPECOVO_SCRATCH_DIR) across bash, read/write, and workflow teardown (and rejecting slug "tmp")', async () => {
+  it('keeps bwrap /tmp ephemeral per command while sharing unified projects/<project>/artifacts/ ($SPECOVO_ARTIFACTS_DIR) across bash, read/write, and workflow teardown (stripping legacy env vars and rejecting slugs "tmp" & "attachments")', async () => {
     await expect(
       manager.provisionWorktree({ project: projectA, slug: 'tmp' }),
     ).rejects.toThrow(ExecutionSecurityError);
+    await expect(
+      manager.provisionWorktree({ project: projectA, slug: 'attachments' }),
+    ).rejects.toThrow(ExecutionSecurityError);
 
-    const wt = await manager.provisionWorktree({ project: projectA, slug: 'scratch-flow' });
+    // Ambient legacy env vars in host process.env must be stripped in favor of project SPECOVO_ARTIFACTS_DIR
+    const prevProof = process.env.SPECOVO_PROOF_ARTIFACTS_DIR;
+    const prevScratch = process.env.SPECOVO_SCRATCH_DIR;
+    const prevArtifacts = process.env.SPECOVO_ARTIFACTS_DIR;
+    process.env.SPECOVO_PROOF_ARTIFACTS_DIR = '/host/stale-proof';
+    process.env.SPECOVO_SCRATCH_DIR = '/host/stale-scratch';
+    process.env.SPECOVO_ARTIFACTS_DIR = '/host/wrong-project-artifacts';
+    let wt: Awaited<ReturnType<typeof manager.provisionWorktree>>;
+    try {
+      wt = await manager.provisionWorktree({ project: projectA, slug: 'scratch-flow' });
+      const task: ExecutionChangeState = {
+        slug: 'scratch-flow',
+        project: 'project-a',
+        stage: 'intake',
+      };
+      const specWithAmbient = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        task,
+        callerRole: 'orchestrator',
+        command: 'true',
+      });
+      expect(specWithAmbient.env.SPECOVO_ARTIFACTS_DIR).toBe(
+        store.paths.artifactsRootDir('project-a'),
+      );
+      expect(specWithAmbient.env.SPECOVO_PROOF_ARTIFACTS_DIR).toBeUndefined();
+      expect(specWithAmbient.env.SPECOVO_SCRATCH_DIR).toBeUndefined();
+    } finally {
+      if (prevProof === undefined) delete process.env.SPECOVO_PROOF_ARTIFACTS_DIR;
+      else process.env.SPECOVO_PROOF_ARTIFACTS_DIR = prevProof;
+      if (prevScratch === undefined) delete process.env.SPECOVO_SCRATCH_DIR;
+      else process.env.SPECOVO_SCRATCH_DIR = prevScratch;
+      if (prevArtifacts === undefined) delete process.env.SPECOVO_ARTIFACTS_DIR;
+      else process.env.SPECOVO_ARTIFACTS_DIR = prevArtifacts;
+    }
+
     const task: ExecutionChangeState = {
       slug: 'scratch-flow',
       project: 'project-a',
       stage: 'intake',
     };
     const scratchTmpDir = store.paths.projectScratchTmpDir('project-a');
+    const attachmentsDir = store.paths.projectAttachmentsDir('project-a');
+    await fs.writeFile(path.join(attachmentsDir, 'img-12345678.png'), 'PNG_DATA', 'utf8');
 
-    // Call 1: write both `/tmp/ephemeral-note.md` and `"$SPECOVO_SCRATCH_DIR/prev-grill.md"`
+    // Call 1: write both `/tmp/ephemeral-note.md` and `"$SPECOVO_ARTIFACTS_DIR/tmp/prev-grill.md"`
     const writeStep = await sandbox.executeBash({
       specovoHome,
       project: projectA,
@@ -891,7 +937,7 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       callerRole: 'orchestrator',
       cwd: wt.worktreePath,
       command:
-        'echo "vanishes" > /tmp/ephemeral-note.md && echo "survives-across-calls" > "$SPECOVO_SCRATCH_DIR/prev-grill.md"',
+        'echo "vanishes" > /tmp/ephemeral-note.md && echo "survives-across-calls" > "$SPECOVO_ARTIFACTS_DIR/tmp/prev-grill.md" && test -z "${SPECOVO_PROOF_ARTIFACTS_DIR:-}" && test -z "${SPECOVO_SCRATCH_DIR:-}"',
     });
     if (isHostNamespaceSeccompBlocked(writeStep.stderr, writeStep.exitCode)) {
       return;
@@ -901,17 +947,18 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
     // Tear down workflow `scratch-flow` (simulating `Abandon` before starting a replacement workflow)
     await manager.teardownWorktree({ project: projectA, slug: 'scratch-flow' });
 
-    // Call 2: `/tmp/ephemeral-note.md` is gone (`ENOENT`), whereas `$SPECOVO_SCRATCH_DIR/prev-grill.md` survives!
+    // Call 2: `/tmp/ephemeral-note.md` is gone (`ENOENT`), whereas `$SPECOVO_ARTIFACTS_DIR/tmp/prev-grill.md` and `attachments/img-12345678.png` survive!
     const readStep = await sandbox.executeBash({
       specovoHome,
       project: projectA,
       callerRole: 'orchestrator',
       cwd: targetRepoA,
       command:
-        'if [ -e /tmp/ephemeral-note.md ]; then echo "LEAKED_TMP"; exit 1; fi; cat "$SPECOVO_SCRATCH_DIR/prev-grill.md"',
+        'if [ -e /tmp/ephemeral-note.md ]; then echo "LEAKED_TMP"; exit 1; fi; cat "$SPECOVO_ARTIFACTS_DIR/tmp/prev-grill.md" && cat "$SPECOVO_ARTIFACTS_DIR/attachments/img-12345678.png"',
     });
     expect(readStep.exitCode).toBe(0);
-    expect(readStep.stdout.trim()).toBe('survives-across-calls');
+    expect(readStep.stdout.trim()).toContain('survives-across-calls');
+    expect(readStep.stdout.trim()).toContain('PNG_DATA');
 
     // Built-in `SandboxedDurableExecutionEnv` (`read`/`write` tools) reads and updates the exact same file!
     const roots = buildProjectSandboxRoots({

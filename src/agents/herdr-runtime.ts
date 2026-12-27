@@ -120,6 +120,8 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
   public readonly herdrBinary: string;
   public readonly customSocketPath?: string;
   public readonly herdrConfigDir: string;
+  public readonly projectArtifactsRootPath: string;
+  public readonly projectAttachmentsDirPath: string;
   public readonly artifactsDirPath: string;
   public readonly scratchDirPath: string;
   public readonly startupTimeoutMs: number;
@@ -200,6 +202,14 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
       options.worktreePath ?? defaultWorktree,
     );
     this.specRootPath = path.join(this.worktreePath, 'spec');
+    this.projectArtifactsRootPath = assertWithinDirectoryBoundary(
+      projectDir,
+      projectArtifactsRoot,
+    );
+    this.projectAttachmentsDirPath = assertWithinDirectoryBoundary(
+      projectDir,
+      path.join(projectArtifactsRoot, 'attachments'),
+    );
     this.artifactsDirPath = assertWithinDirectoryBoundary(
       projectDir,
       options.artifactsDirPath ?? defaultArtifactsDir,
@@ -377,8 +387,7 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
       ...(this.primaryTabId ? { SPECOVO_HERDR_CODER_TAB_ID: this.primaryTabId } : {}),
       ...(this.primaryPaneId ? { SPECOVO_HERDR_CODER_PANE_ID: this.primaryPaneId } : {}),
       SPECOVO_ACTIVE_SPEC_ROOT: this.specRootPath,
-      SPECOVO_PROOF_ARTIFACTS_DIR: this.artifactsDirPath,
-      SPECOVO_SCRATCH_DIR: this.scratchDirPath,
+      SPECOVO_ARTIFACTS_DIR: this.projectArtifactsRootPath,
       SPECOVO_SKILLS_DIR: this.skillsDirPath,
       SHELL: '/bin/bash',
     };
@@ -702,12 +711,13 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
         }
       }
 
+      await fs.mkdir(this.projectArtifactsRootPath, { recursive: true, mode: 0o700 });
+      await fs.mkdir(this.projectAttachmentsDirPath, { recursive: true, mode: 0o700 });
       await fs.mkdir(this.scratchDirPath, { recursive: true, mode: 0o700 });
       const execEnv = this.buildExecEnv();
       const workspaceEnv: Record<string, string> = {
         SPECOVO_ACTIVE_SPEC_ROOT: this.specRootPath,
-        SPECOVO_PROOF_ARTIFACTS_DIR: this.artifactsDirPath,
-        SPECOVO_SCRATCH_DIR: this.scratchDirPath,
+        SPECOVO_ARTIFACTS_DIR: this.projectArtifactsRootPath,
         SPECOVO_SKILLS_DIR: this.skillsDirPath,
         PATH: execEnv.PATH ?? '/usr/bin:/bin',
         SHELL: '/bin/bash',

@@ -239,7 +239,9 @@ describe('Task 1.1: cross-layer primitives and public seams', () => {
       writeSessionCursorAtPath,
       readActiveStreamsAtPath,
       upsertActiveStreamAtPath,
-      pruneStaleProjectScratchDirs,
+      ensureProjectArtifactsDirsAtPaths,
+      recordBotCardSummaryAtPath,
+      getBotCardSummaryAtPath,
     } = await import('../../src/storage/index.js');
 
     expect(typeof resolveEffectiveConfigFromLayers).toBe('function');
@@ -247,7 +249,9 @@ describe('Task 1.1: cross-layer primitives and public seams', () => {
     expect(typeof writeSessionCursorAtPath).toBe('function');
     expect(typeof readActiveStreamsAtPath).toBe('function');
     expect(typeof upsertActiveStreamAtPath).toBe('function');
-    expect(typeof pruneStaleProjectScratchDirs).toBe('function');
+    expect(typeof ensureProjectArtifactsDirsAtPaths).toBe('function');
+    expect(typeof recordBotCardSummaryAtPath).toBe('function');
+    expect(typeof getBotCardSummaryAtPath).toBe('function');
 
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-store-fault-tolerant-'));
     try {

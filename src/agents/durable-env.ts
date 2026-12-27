@@ -46,7 +46,7 @@ export interface SandboxedEnvPolicy {
   readonly changeSlug?: string;
   /** Optional `SPECOVO_HOME` root treated as masked unless overridden by a more specific allowed root inside it. */
   readonly specovoHome?: string;
-  /** Optional preferred project scratch directory (`$SPECOVO_SCRATCH_DIR`) for `createTempDir`/`createTempFile`. */
+  /** Optional preferred project scratch directory (`projects/<project>/artifacts/tmp/`) for `createTempDir`/`createTempFile`. */
   readonly scratchDirPath?: string;
   /** Additional masked roots (e.g. sibling repos or `reposDir`) evaluated with longest-prefix mount semantics. */
   readonly maskedRoots?: readonly string[];
@@ -502,9 +502,10 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         ),
       );
     }
-    const envScratch = process.env.SPECOVO_SCRATCH_DIR?.trim();
-    if (envScratch) {
-      candidates.push(path.resolve(envScratch));
+    const envArtifacts = process.env.SPECOVO_ARTIFACTS_DIR?.trim();
+    if (envArtifacts) {
+      const resolvedArtifacts = path.resolve(envArtifacts);
+      candidates.push(path.join(resolvedArtifacts, 'tmp'), resolvedArtifacts);
     }
     const osTmp = os.tmpdir();
     if (osTmp) {
@@ -882,7 +883,7 @@ export const UnifiedBashParametersSchema = Type.Object(
     command: Type.String({
       minLength: 1,
       description:
-        'Bash command string executed inside the outer Linux bwrap sandbox (`/tmp` is an ephemeral per-command tmpfs; use `$SPECOVO_SCRATCH_DIR` under `artifacts/tmp/` for shared scratch files).',
+        'Bash command string executed inside the outer Linux bwrap sandbox (`/tmp` is an ephemeral per-command tmpfs; use `$SPECOVO_ARTIFACTS_DIR` under `projects/<project>/artifacts/` for shared temporary files and workflow/attachment artifacts).',
     }),
     timeoutMs: Type.Optional(
       Type.Integer({
@@ -918,7 +919,7 @@ export function createUnifiedBwrapBashTool(
   return defineTool({
     name: 'bash',
     description:
-      'Execute a bash command inside the per-project outer Linux bwrap sandbox. Note: `/tmp` inside `bwrap` is an ephemeral per-command `tmpfs` (wiped when each `bash` call exits and NOT shared with built-in `read`/`write`/`edit`, subsequent `bash` calls, or host `Herdr` panes); place any cross-command or cross-tool temporary scratch files in `$SPECOVO_SCRATCH_DIR` (`projects/<project>/artifacts/tmp/`).',
+      'Execute a bash command inside the per-project outer Linux bwrap sandbox. Note: `/tmp` inside `bwrap` is an ephemeral per-command `tmpfs` (wiped when each `bash` call exits and NOT shared with built-in `read`/`write`/`edit`, subsequent `bash` calls, or host `Herdr` panes); place any cross-command or cross-tool temporary files, workflow review JSONs/proofs (`artifacts/<slug>/`), and shared artifacts under `$SPECOVO_ARTIFACTS_DIR` (`projects/<project>/artifacts/`, where incoming Feishu attachments also reside under `artifacts/attachments/`).',
     parameters: UnifiedBashParametersSchema,
     async execute(rawArgs, api, context) {
       assert.ok(Value.Check(UnifiedBashParametersSchema, rawArgs), 'Invalid bash tool arguments');

@@ -31,7 +31,7 @@ function validateWorkflowSlug(slug: string, label = 'slug'): string {
   if (RESERVED_WORKFLOW_SLUGS.has(safe)) {
     throw new ExecutionSecurityError(
       'INVALID_IDENTIFIER',
-      `Workflow ${label} "${safe}" is reserved for the shared project scratch directory (artifacts/tmp/).`,
+      `Workflow ${label} "${safe}" is reserved under projects/<project>/artifacts/ ("tmp" and "attachments" cannot be used as workflow slugs).`,
     );
   }
   return safe;
@@ -595,11 +595,10 @@ export class SingleWorktreeManager {
       initializeEmptyRepo: true,
     });
 
-    const scratchTmpPath = this.getProjectScratchTmpPath(project.name);
+    this.store.ensureProjectArtifactsDirs(project.name);
     await runGit(targetRepoPath, ['worktree', 'prune']);
     await fs.mkdir(path.dirname(worktreePath), { recursive: true });
     await fs.mkdir(artifactsPath, { recursive: true });
-    await fs.mkdir(scratchTmpPath, { recursive: true, mode: 0o700 });
 
     const branch = this.getBranchName(slug);
     const worktreeAlreadyExists = await isGitRepository(worktreePath);

@@ -2510,9 +2510,11 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       const clientEnv = ctrl!.getClientEnv();
       expect(clientEnv.HERDR_ENV).toBe('1');
       expect(clientEnv.SPECOVO_SKILLS_DIR).toBe(sb.store.paths.developmentSkillsDir);
-      expect(clientEnv.SPECOVO_PROOF_ARTIFACTS_DIR).toBe(
-        runtime.worktreeManager.getArtifactsPath('fast-herdr-proj', 'fast-apply-herdr'),
+      expect(clientEnv.SPECOVO_ARTIFACTS_DIR).toBe(
+        sb.store.paths.artifactsRootDir('fast-herdr-proj'),
       );
+      expect(clientEnv.SPECOVO_PROOF_ARTIFACTS_DIR).toBeUndefined();
+      expect(clientEnv.SPECOVO_SCRATCH_DIR).toBeUndefined();
 
       // Simulate daemon restart: a fresh runtime over the same store has no in-memory Herdr controller
       // until a mid-run user turn (`handleRoutedTurn`) arrives while stage === 'coding'.

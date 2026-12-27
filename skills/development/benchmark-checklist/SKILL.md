@@ -7,7 +7,7 @@ description: >-
 
 # Benchmark & Performance Measurement Checklist
 
-Apply this checklist **only** when a change claims or targets performance improvements (latency, throughput, memory, bundle/payload size, startup, or I/O) or alters a critical hot path — never invent gratuitous benchmark suites for ordinary feature or bug work, and keep ad-hoc benchmark harnesses in `${SPECOVO_SCRATCH_DIR:-/tmp}` (`artifacts/tmp/`, falling back to `/tmp` when unset) unless `spec/` asks to commit them.
+Apply this checklist **only** when a change claims or targets performance improvements (latency, throughput, memory, bundle/payload size, startup, or I/O) or alters a critical hot path — never invent gratuitous benchmark suites for ordinary feature or bug work, and keep ad-hoc benchmark harnesses in `${SPECOVO_ARTIFACTS_DIR:-/tmp}/tmp` (`artifacts/tmp/`, falling back to `/tmp` when `$SPECOVO_ARTIFACTS_DIR` is unset) unless `spec/` asks to commit them.
 
 ## The 7-Question Measurement Audit
 

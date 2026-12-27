@@ -95,7 +95,8 @@ rl.on("line", async (line) => {
 
   if (trimmed.includes("CHECK_ENV_AND_ASK")) {
     fs.writeFileSync(path.join(process.cwd(), "src-draft.txt"), "draft-1\\n", "utf8");
-    console.log("PROOF_DIR=" + String(process.env.SPECOVO_PROOF_ARTIFACTS_DIR || ""));
+    console.log("ARTIFACTS_DIR=" + String(process.env.SPECOVO_ARTIFACTS_DIR || ""));
+    console.log("LEGACY_ARTIFACTS_STRIPPED=" + String(process.env.SPECOVO_PROOF_ARTIFACTS_DIR === undefined && process.env.SPECOVO_SCRATCH_DIR === undefined));
     console.log("SKILLS_DIR=" + String(process.env.SPECOVO_SKILLS_DIR || ""));
     console.log("HERDR_SESSION_VAL=" + String(process.env.HERDR_SESSION || ""));
     console.log("ORDERS_CRED_STRIPPED=" + String(process.env.ORDERS_BOT_CREDENTIAL === undefined));
@@ -312,10 +313,12 @@ describe('Task 5.1: Global Named Host Herdr Session (specovo), Per-Workflow Work
         HERDR_SESSION: 'specovo',
         SPECOVO_HERDR_SESSION: 'specovo',
         SPECOVO_ACTIVE_SPEC_ROOT: path.join(wt.worktreePath, 'spec'),
-        SPECOVO_PROOF_ARTIFACTS_DIR: wt.artifactsPath,
+        SPECOVO_ARTIFACTS_DIR: path.dirname(wt.artifactsPath),
         SPECOVO_SKILLS_DIR: path.join(specovoHome, 'skills', 'development'),
         SHELL: '/bin/bash',
       });
+      expect(clientEnv.SPECOVO_PROOF_ARTIFACTS_DIR).toBeUndefined();
+      expect(clientEnv.SPECOVO_SCRATCH_DIR).toBeUndefined();
       expect(clientEnv.HERDR_SOCKET_PATH).toBeUndefined();
       expect(clientEnv.HC_SOCKET).toBeUndefined();
 
@@ -814,7 +817,8 @@ describe('Task 5.1: Global Named Host Herdr Session (specovo), Per-Workflow Work
       });
       expect(blockedSnap.status).toBe('blocked');
       const blockedTranscript = await controllerA.readPaneOutput(coderA.paneId, { lines: 40 });
-      expect(blockedTranscript).toContain(`PROOF_DIR=${wtA.artifactsPath}`);
+      expect(blockedTranscript).toContain(`ARTIFACTS_DIR=${path.dirname(wtA.artifactsPath)}`);
+      expect(blockedTranscript).toContain('LEGACY_ARTIFACTS_STRIPPED=true');
       expect(blockedTranscript).toContain(`HERDR_SESSION_VAL=${testSession}`);
       expect(blockedTranscript).toContain('ORDERS_CRED_STRIPPED=true');
       expect(blockedTranscript).toContain('FEISHU_SECRET_STRIPPED=true');

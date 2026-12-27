@@ -353,7 +353,7 @@ export class BwrapSandbox {
     });
 
     const {
-      projectScratchTmpPath,
+      projectArtifactsDir,
       taskArtifactsPath,
       taskRuntimePath,
       workflowWorktreePath,
@@ -429,14 +429,11 @@ export class BwrapSandbox {
       extraEnv: options.extraEnv,
     });
 
-    if (projectScratchTmpPath && options.extraEnv?.SPECOVO_SCRATCH_DIR === undefined) {
-      env.SPECOVO_SCRATCH_DIR = projectScratchTmpPath;
+    if (projectArtifactsDir && options.extraEnv?.SPECOVO_ARTIFACTS_DIR === undefined) {
+      env.SPECOVO_ARTIFACTS_DIR = projectArtifactsDir;
     }
     if (callerRole !== 'orchestrator' && options.extraEnv?.SPECOVO_SKILLS_DIR === undefined) {
       env.SPECOVO_SKILLS_DIR = paths.developmentSkillsDir;
-    }
-    if (taskArtifactsPath && options.extraEnv?.SPECOVO_PROOF_ARTIFACTS_DIR === undefined) {
-      env.SPECOVO_PROOF_ARTIFACTS_DIR = taskArtifactsPath;
     }
 
     if (isInternalAgent) {

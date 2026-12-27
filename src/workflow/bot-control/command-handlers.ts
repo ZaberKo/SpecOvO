@@ -413,7 +413,7 @@ export async function readSafeReviewSubmissionFile(params: {
 
   if (!resolvedRealFile) {
     throw new Error(
-      'Review JSON file must exist inside the project artifacts directory (artifacts/<slug>/ or artifacts/tmp/), the workflow worktree, or /tmp.',
+      'Review JSON file must exist inside the project artifacts directory (projects/<project>/artifacts/), the workflow worktree, or /tmp.',
     );
   }
 
@@ -846,11 +846,10 @@ async function handleCard(
       };
     }
 
-    const scratchTmpDir = ctx.store.ensureProjectScratchTmpDir(projectId);
+    const { artifactsDir: artifactsRootDir } = ctx.store.ensureProjectArtifactsDirs(projectId);
     const allowedSpecovoHomeRoots = [
       ctx.store.paths.workflowArtifactsDir(projectId, targetWf.slug),
-      scratchTmpDir,
-      ctx.store.paths.artifactsRootDir(projectId),
+      artifactsRootDir,
       ctx.store.paths.worktreeDir(projectId, targetWf.slug),
     ];
     const allowedRoots = [...allowedSpecovoHomeRoots, '/tmp', os.tmpdir()];
@@ -1049,7 +1048,7 @@ async function handleStart(
       ok: false,
       stdout: '',
       stderr:
-        'Workflow slug "tmp" is reserved for the shared project scratch directory (`artifacts/tmp/`). Choose a descriptive kebab-case slug (e.g. `specovo-bot start fix-tmp-handling`).',
+        `Workflow slug "${slug}" is reserved under \`projects/<project>/artifacts/\` ("tmp" and "attachments" cannot be used as workflow slugs). Choose a descriptive kebab-case slug (e.g. \`specovo-bot start fix-${slug}-handling\`).`,
     };
   }
 

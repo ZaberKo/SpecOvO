@@ -446,32 +446,39 @@ exit 1
       expect(md).not.toContain('/tmp/review-');
       expect(md).not.toContain('/tmp/acceptance-');
       expect(md).not.toContain('/tmp/specovo-merge-');
+      expect(md).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
+      expect(md).not.toContain('SPECOVO_SCRATCH_DIR');
     }
 
-    // Verify `coding-harnesses/SKILL.md` documents host Herdr vs. Subagent bwrap boundary, strict non-bypass guardrail, and $SPECOVO_SCRATCH_DIR without stale "inside bwrap" CLI claims
+    // Verify `coding-harnesses/SKILL.md` documents host Herdr vs. Subagent bwrap boundary, strict non-bypass guardrail, and single $SPECOVO_ARTIFACTS_DIR without legacy split env vars
     const codingHarnessesMd = await fs.readFile(
       path.resolve(process.cwd(), 'skills', 'subagent', 'coding-harnesses', 'SKILL.md'),
       'utf8',
     );
-    expect(codingHarnessesMd).toContain('$SPECOVO_SCRATCH_DIR');
-    expect(codingHarnessesMd).toContain('--add-dir "$SPECOVO_SCRATCH_DIR"');
+    expect(codingHarnessesMd).toContain('$SPECOVO_ARTIFACTS_DIR');
+    expect(codingHarnessesMd).toContain('--env "SPECOVO_ARTIFACTS_DIR=$SPECOVO_ARTIFACTS_DIR"');
+    expect(codingHarnessesMd).toContain('--add-dir "$SPECOVO_ARTIFACTS_DIR"');
+    expect(codingHarnessesMd).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
+    expect(codingHarnessesMd).not.toContain('SPECOVO_SCRATCH_DIR');
     expect(codingHarnessesMd).toContain('NEVER use a `Herdr` pane as a general-purpose host shell');
     expect(codingHarnessesMd).not.toContain('`permission` inside `bwrap`');
     expect(codingHarnessesMd).not.toContain('embedded server mode inside `bwrap`');
     expect(codingHarnessesMd).not.toContain('outer `bwrap` already allows');
     expect(codingHarnessesMd).not.toContain('/tmp/<workflow-slug>-review-r<N>.md');
 
-    for (const devScratchSkill of [
+    for (const devArtifactSkill of [
       'spec-apply',
       'spec-verify',
       'blast-radius',
       'benchmark-checklist',
     ] as const) {
       const devMd = await fs.readFile(
-        path.resolve(process.cwd(), 'skills', 'development', devScratchSkill, 'SKILL.md'),
+        path.resolve(process.cwd(), 'skills', 'development', devArtifactSkill, 'SKILL.md'),
         'utf8',
       );
-      expect(devMd).toContain('SPECOVO_SCRATCH_DIR');
+      expect(devMd).toContain('SPECOVO_ARTIFACTS_DIR');
+      expect(devMd).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
+      expect(devMd).not.toContain('SPECOVO_SCRATCH_DIR');
     }
   });
 

@@ -351,7 +351,7 @@ export class SpecovoDaemon {
       this.context = this.buildContext(this.gateway);
       this.handlers = await this.resolveHandlers(this.context);
 
-      await this.pruneProjectScratchDirectories();
+      this.ensureRegisteredProjectArtifactsDirs();
       await this.repairRegisteredProjectWorktrees();
       await this.recoverDurableSessions(this.context);
       this.seedActiveThreadsOnGateway(this.gateway);
@@ -576,20 +576,15 @@ export class SpecovoDaemon {
     return sessions;
   }
 
-  private async pruneProjectScratchDirectories(): Promise<void> {
-    try {
-      const pruned = await this.store.pruneStaleProjectScratchDirs({
-        nowMs: this.now().getTime(),
-      });
-      if (pruned.prunedFiles > 0 || pruned.prunedDirs > 0) {
-        this.logger.info(
-          `Pruned ${pruned.prunedFiles} stale scratch file(s) and ${pruned.prunedDirs} empty directory(s) (> 24h) under projects/*/artifacts/tmp/`,
+  private ensureRegisteredProjectArtifactsDirs(): void {
+    for (const projectId of this.store.listProjectIds()) {
+      try {
+        this.store.ensureProjectArtifactsDirs(projectId);
+      } catch (error) {
+        this.logger.warn(
+          `Best-effort project artifacts dir initialization skipped for "${projectId}": ${describeError(error)}`,
         );
       }
-    } catch (error) {
-      this.logger.warn(
-        `Best-effort project scratch tmp cleanup skipped: ${describeError(error)}`,
-      );
     }
   }
 

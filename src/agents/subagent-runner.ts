@@ -435,6 +435,7 @@ export async function startGenericSubagent(
   );
 
   const projectScratchDirPath = specovoPaths?.projectScratchTmpDir(options.projectId);
+  const projectArtifactsDirPath = specovoPaths?.artifactsRootDir(options.projectId);
   const systemInstructions = buildGenericSubagentSystemPrompt({
     projectId: options.projectId,
     subagentId,
@@ -444,7 +445,7 @@ export async function startGenericSubagent(
       ? {
           projectDurableDirPath: specovoPaths.durableDir(options.projectId),
           projectStateDirPath: specovoPaths.stateDir(options.projectId),
-          projectScratchDirPath,
+          projectArtifactsDirPath,
         }
       : {}),
     mode,
