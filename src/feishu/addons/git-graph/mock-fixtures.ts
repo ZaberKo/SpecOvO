@@ -494,5 +494,18 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       ],
       reviewDocUrl: 'https://feishu.cn/docx/doxcnSidebar04',
     },
+    {
+      slug: 'old-sidebar-draft',
+      title: 'Experimental Floating Sidebar Draft',
+      stage: 'abandoned',
+      stageLabel: 'Abandoned',
+      isActive: false,
+      requester: 'Lin Chen',
+      updatedAt: minsAgo(720),
+      branch: 'specovo/old-sidebar-draft',
+      baseRef: 'main',
+      targetBranch: 'main',
+      spanCommitShas: [],
+    },
   ],
 };

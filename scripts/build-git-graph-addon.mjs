@@ -54,7 +54,7 @@ function transpileToCommonJs(sourceText, fileName, scriptKind) {
       esModuleInterop: true,
       isolatedModules: true,
       sourceMap: false,
-      removeComments: false,
+      removeComments: true,
     },
     reportDiagnostics: true,
   });
@@ -200,6 +200,16 @@ assert.ok(
   !FORBIDDEN_DOM_SINKS.test(bundleSource),
   'Built dist/addons/feishu-git-graph/app.js must contain zero innerHTML/outerHTML/insertAdjacentHTML/document.write sinks',
 );
+assert.ok(
+  !/<\/script/i.test(bundleSource),
+  'Built dist/addons/feishu-git-graph/app.js must not contain raw </script sequences',
+);
+
+const stylesCss = fs.readFileSync(path.join(addonSrcDir, 'styles.css'), 'utf8');
+assert.ok(
+  !/<\/style/i.test(stylesCss),
+  'styles.css must not contain raw </style sequences',
+);
 
 fs.mkdirSync(outDir, { recursive: true });
 fs.writeFileSync(path.join(outDir, 'app.js'), bundleSource, 'utf8');
@@ -210,7 +220,7 @@ assert.ok(
   'index.html must enforce strict Content-Security-Policy',
 );
 fs.writeFileSync(path.join(outDir, 'index.html'), indexHtml, 'utf8');
-fs.copyFileSync(path.join(addonSrcDir, 'styles.css'), path.join(outDir, 'styles.css'));
+fs.writeFileSync(path.join(outDir, 'styles.css'), stylesCss, 'utf8');
 
 // Emit `opdev upload`-ready templates (`app.json` & `block.json`)
 const appManifest = {

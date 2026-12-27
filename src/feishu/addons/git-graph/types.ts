@@ -125,7 +125,7 @@ export interface GitGraphSnapshot {
 
 export type UiLocale = 'zh-CN' | 'en-US';
 export type ThemePreference = 'auto' | 'light' | 'dark';
-export type ViewMode = 'graph' | 'matrix';
+export type ViewMode = 'topology' | 'board' | 'branches';
 export type FilterMode = 'all' | 'active' | 'branches' | 'workflows';
 
 const VALID_BRANCH_KINDS = new Set<string>(['local', 'remote', 'workflow']);
@@ -150,6 +150,12 @@ const VALID_WORKFLOW_STAGES = new Set<string>([
   'reverted',
   'blocked',
 ]);
+const WORKFLOW_STAGE_ALIASES: Record<string, GitGraphWorkflowStage> = {
+  grilling: 'intake',
+  planning: 'intake',
+  accepting: 'outcome_review',
+  syncing: 'merging',
+};
 const VALID_RISK_TIERS = new Set<string>(['green', 'yellow', 'red']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -298,7 +304,9 @@ export function parseGitGraphSnapshot(raw: unknown): GitGraphSnapshot | null {
       const slug = asString(item.slug);
       if (!slug) continue;
       const rawStage = asString(item.stage, 'intake');
-      const stage = (VALID_WORKFLOW_STAGES.has(rawStage) ? rawStage : 'intake') as GitGraphWorkflowStage;
+      const stage: GitGraphWorkflowStage = VALID_WORKFLOW_STAGES.has(rawStage)
+        ? (rawStage as GitGraphWorkflowStage)
+        : (WORKFLOW_STAGE_ALIASES[rawStage] ?? 'intake');
       const rawRisk = asOptionalString(item.riskTier);
       const riskTier = rawRisk && VALID_RISK_TIERS.has(rawRisk)
         ? (rawRisk as GitGraphRiskTier)
