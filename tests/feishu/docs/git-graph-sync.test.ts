@@ -1159,13 +1159,20 @@ describe("Git Graph Schemas, Collector & Hash-Deduplicated Docx Sync", () => {
     expect(Buffer.byteLength(directRecord.html!, "utf8")).toBeLessThanOrEqual(
       MAX_HTML5_BLOCK_BYTES,
     );
+    expect(directRecord.html).toContain(
+      '<meta name="description" content="SpecOvO Project Board and Macro Workflow Git Graph">',
+    );
     expect(directRecord.html).toContain('<meta name="use-iframe" content="true">');
     expect(directRecord.html).toContain('<meta name="html-box-height-mode" content="viewport">');
-    expect(directRecord.html).toContain("default-src 'none'; script-src 'sha256-");
-    expect(directRecord.html).toContain("; style-src 'sha256-");
-    expect(directRecord.html).not.toContain("'unsafe-inline'");
+    expect(directRecord.html).toMatch(
+      /default-src 'none'; script-src 'sha256-[A-Za-z0-9+/=]+'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'/,
+    );
+    expect(directRecord.html).toContain('<style id="specovo-git-graph-styles">');
     expect(directRecord.html).toContain(
       '<script id="specovo-git-graph-data" type="application/json">',
+    );
+    expect(directRecord.html).toContain(
+      '<script id="specovo-git-graph-css" type="application/json">',
     );
 
     const mock = createStatefulDocxMockClient();
@@ -1191,14 +1198,72 @@ describe("Git Graph Schemas, Collector & Hash-Deduplicated Docx Sync", () => {
     expect(Buffer.byteLength(syncedRecord.html!, "utf8")).toBeLessThanOrEqual(
       MAX_HTML5_BLOCK_BYTES,
     );
+    expect(syncedRecord.html).toContain(
+      '<meta name="description" content="SpecOvO Project Board and Macro Workflow Git Graph">',
+    );
     expect(syncedRecord.html).toContain('<meta name="use-iframe" content="true">');
     expect(syncedRecord.html).toContain('<meta name="html-box-height-mode" content="viewport">');
-    expect(syncedRecord.html).toContain("default-src 'none'; script-src 'sha256-");
-    expect(syncedRecord.html).toContain("; style-src 'sha256-");
-    expect(syncedRecord.html).not.toContain("'unsafe-inline'");
+    expect(syncedRecord.html).toMatch(
+      /default-src 'none'; script-src 'sha256-[A-Za-z0-9+/=]+'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'/,
+    );
+    expect(syncedRecord.html).toContain('<style id="specovo-git-graph-styles">');
     expect(syncedRecord.html).toContain(
       '<script id="specovo-git-graph-data" type="application/json">',
     );
+    expect(syncedRecord.html).toContain(
+      '<script id="specovo-git-graph-css" type="application/json">',
+    );
     expect(syncedRecord.html).toContain('"slug":"ship-board"');
+  });
+
+  it("invalidates persisted boardDataHash automatically when built-in HTML5 template digest changes without requiring force: true", async () => {
+    const { store, repoDir, projectName } = createSeededGitProject({
+      projectName: "template-upgrade-app",
+    });
+    await runGit(repoDir, ["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "index.ts"), "export const v = 1;\n");
+    await runGit(repoDir, ["add", "."]);
+    await runGit(repoDir, ["commit", "-m", "init"]);
+
+    const mock = createStatefulDocxMockClient();
+    let templateVersion = "template-v1";
+    const sync = new ProjectBoardDocSynchronizer({
+      store,
+      getClient: () => mock.client,
+      nowIso: () => "2026-12-27T09:00:00.000Z",
+      getHtml5TemplateDigest: () => templateVersion,
+      buildHtml: (snap) =>
+        `<!doctype html><html><body>version=${templateVersion};project=${snap.project}</body></html>`,
+    });
+
+    const first = await sync.syncProjectBoard(projectName);
+    expect(first.skippedDocWrite).toBe(false);
+    expect(first.boardDataHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // Same snapshot + same template digest -> skipped (0 docx writes)
+    const dedup = await sync.syncProjectBoard(projectName);
+    expect(dedup.skippedDocWrite).toBe(true);
+    expect(dedup.boardDataHash).toBe(first.boardDataHash);
+
+    // Upgrade built-in HTML5 template/assets without changing Git or workflow state -> automatically rebuilds!
+    templateVersion = "template-v2-self-healing-css";
+    const upgraded = await sync.syncProjectBoard(projectName);
+    expect(upgraded.skippedDocWrite).toBe(false);
+    expect(upgraded.boardDataHash).not.toBe(first.boardDataHash);
+    expect(upgraded.boardAddonBlockId).not.toBe(first.boardAddonBlockId);
+
+    const doc = mock.docs.get(upgraded.boardDocToken)!;
+    expect(doc.rootChildren).toEqual([upgraded.boardAddonBlockId]);
+    expect(doc.blocks.get(upgraded.boardAddonBlockId!)?.add_ons?.record).toContain(
+      "version=template-v2-self-healing-css",
+    );
+
+    // Subsequent syncProjectGitGraphData with another template bump also detects invalidation cleanly
+    templateVersion = "template-v3";
+    const upgradedViaDataSync = await sync.syncProjectGitGraphData(projectName);
+    expect(upgradedViaDataSync.updated).toBe(true);
+    expect(upgradedViaDataSync.skipped).toBe(false);
+    expect(upgradedViaDataSync.reason).toBe("rebuilt");
+    expect(upgradedViaDataSync.contentHash).not.toBe(upgraded.boardDataHash);
   });
 });

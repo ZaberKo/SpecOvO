@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { collectProjectGitGraphSnapshot } from "../../execution/git-graph-collector.js";
 import type { ProjectConfig, WorkflowState } from "../../storage/schemas.js";
 import type { SpecovoStore } from "../../storage/store.js";
@@ -25,6 +26,7 @@ import {
 import {
   BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
   buildSelfContainedGitGraphHtml,
+  getBuiltinHtml5TemplateDigest,
 } from "./git-graph-html.js";
 import {
   GIT_GRAPH_DATA_MARKER,
@@ -127,6 +129,11 @@ export interface ProjectBoardDocSynchronizerOptions {
   readonly tabName?: string;
   /** Optional single-file HTML5 builder for the default built-in `<html5-block>` mode. */
   readonly buildHtml?: (snapshot: GitGraphSnapshot) => string;
+  /**
+   * Optional template digest provider hashed into `boardDataHash` in default built-in
+   * `<html5-block>` mode so HTML/CSS/JS asset upgrades invalidate stale persisted hashes.
+   */
+  readonly getHtml5TemplateDigest?: () => string;
   /** Optional shared in-memory chat member name cache (shared with `ProjectDashboardController`). */
   readonly memberNameCache?: FeishuChatMemberNameCache;
   /**
@@ -550,6 +557,7 @@ export class ProjectBoardDocSynchronizer {
   private readonly nowIso: () => string;
   private readonly tabName: string;
   private readonly buildHtml?: (snapshot: GitGraphSnapshot) => string;
+  private readonly getHtml5TemplateDigest?: () => string;
   private readonly memberNameCache: FeishuChatMemberNameCache;
   private readonly onPersistBoardMeta?: ProjectBoardDocSynchronizerOptions["onPersistBoardMeta"];
   private readonly cachedBoardMeta = new Map<string, CachedBoardMeta>();
@@ -562,6 +570,7 @@ export class ProjectBoardDocSynchronizer {
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
     this.tabName = options.tabName ?? "Project Board";
     this.buildHtml = options.buildHtml;
+    this.getHtml5TemplateDigest = options.getHtml5TemplateDigest;
     this.memberNameCache = options.memberNameCache ?? new FeishuChatMemberNameCache();
     this.onPersistBoardMeta = options.onPersistBoardMeta;
   }
@@ -644,6 +653,35 @@ export class ProjectBoardDocSynchronizer {
       tasks,
       client,
     });
+  }
+
+  private computeEffectiveBoardHash(
+    snapshotContentHash: string,
+    isCustomOpdevMode: boolean,
+  ): string {
+    if (isCustomOpdevMode) {
+      return snapshotContentHash;
+    }
+
+    let templateDigest: string;
+    if (this.getHtml5TemplateDigest) {
+      templateDigest = this.getHtml5TemplateDigest();
+    } else if (this.buildHtml) {
+      try {
+        templateDigest = getBuiltinHtml5TemplateDigest();
+      } catch {
+        templateDigest = "custom-html5-builder";
+      }
+    } else {
+      templateDigest = getBuiltinHtml5TemplateDigest();
+    }
+
+    return crypto
+      .createHash("sha256")
+      .update(snapshotContentHash, "utf8")
+      .update(":html5:", "utf8")
+      .update(templateDigest, "utf8")
+      .digest("hex");
   }
 
   private async verifyLiveBoardAnchorsUnchanged(params: {
@@ -751,13 +789,18 @@ export class ProjectBoardDocSynchronizer {
       ? Boolean(existingAddonBlockId && existingDataBlockId)
       : Boolean(existingAddonBlockId && !existingDataBlockId);
 
+    const effectiveBoardHash = this.computeEffectiveBoardHash(
+      snapshot.contentHash,
+      isCustomOpdevMode,
+    );
+
     // SHA-256 `boardDataHash` deduplication: skip all `docx` block writes when unchanged!
     if (
       !options?.force &&
       isExisting &&
       modeAnchorsMatch &&
       existingAddonBlockId &&
-      existingDataHash === snapshot.contentHash
+      existingDataHash === effectiveBoardHash
     ) {
       const anchorsIntact = await this.verifyLiveBoardAnchorsUnchanged({
         client,
@@ -787,7 +830,7 @@ export class ProjectBoardDocSynchronizer {
           ...(isCustomOpdevMode && existingDataBlockId
             ? { boardDataBlockId: existingDataBlockId }
             : {}),
-          boardDataHash: snapshot.contentHash,
+          boardDataHash: effectiveBoardHash,
           componentTypeId: effectiveComponentTypeId,
         });
 
@@ -800,7 +843,7 @@ export class ProjectBoardDocSynchronizer {
             ...(isCustomOpdevMode && existingDataBlockId
               ? { boardDataBlockId: existingDataBlockId }
               : { clearBoardDataBlockId: true }),
-            boardDataHash: snapshot.contentHash,
+            boardDataHash: effectiveBoardHash,
           });
         }
 
@@ -812,7 +855,7 @@ export class ProjectBoardDocSynchronizer {
           ...(isCustomOpdevMode && existingDataBlockId
             ? { boardDataBlockId: existingDataBlockId }
             : {}),
-          boardDataHash: snapshot.contentHash,
+          boardDataHash: effectiveBoardHash,
           chatTabMounted: tabResult.mounted,
           ...(tabResult.error ? { chatTabError: tabResult.error } : {}),
           skippedDocWrite: true,
@@ -856,7 +899,7 @@ export class ProjectBoardDocSynchronizer {
 
     let resolvedAddonBlockId: string | undefined;
     let resolvedDataBlockId: string | undefined;
-    const resolvedDataHash = snapshot.contentHash;
+    const resolvedDataHash = effectiveBoardHash;
 
     if (isCustomOpdevMode && built.addonTempBlockId && built.dataTempBlockId) {
       const preserved = await this.trySyncAroundPreservedAddon({
@@ -1289,15 +1332,16 @@ export class ProjectBoardDocSynchronizer {
     const componentMatches =
       !cached?.componentTypeId || cached.componentTypeId === effectiveComponentTypeId;
 
-    // Default built-in `<html5-block>` mode: single block, hash-deduplicated.
+    // Default built-in `<html5-block>` mode: single block, hash-deduplicated (includes template digest).
     if (!isCustomOpdevMode) {
+      const effectiveBoardHash = this.computeEffectiveBoardHash(snapshot.contentHash, false);
       if (
         !options?.force &&
         componentMatches &&
         boardDocToken &&
         boardAddonBlockId &&
         !boardDataBlockId &&
-        boardDataHash === snapshot.contentHash
+        boardDataHash === effectiveBoardHash
       ) {
         return {
           updated: false,
@@ -1305,7 +1349,7 @@ export class ProjectBoardDocSynchronizer {
           reason: "unchanged_hash",
           boardDocToken,
           boardAddonBlockId,
-          contentHash: snapshot.contentHash,
+          contentHash: effectiveBoardHash,
         };
       }
 
@@ -1323,7 +1367,7 @@ export class ProjectBoardDocSynchronizer {
         ...(rebuilt.boardAddonBlockId
           ? { boardAddonBlockId: rebuilt.boardAddonBlockId }
           : {}),
-        contentHash: snapshot.contentHash,
+        contentHash: rebuilt.boardDataHash ?? effectiveBoardHash,
       };
     }
 

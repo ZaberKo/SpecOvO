@@ -1,6 +1,8 @@
 /* SpecOvO All-in-One Linear HTML5 Project Board & Macro Workflow Git Graph */
 
-:root {
+:root,
+:host,
+.app-shell {
   color-scheme: light dark;
 
   /* Raw light & dark surface/ink tokens */
@@ -179,7 +181,9 @@
 
 /* Fallback dark mode for browsers without light-dark() */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-theme="light"]),
+  :host(:not([data-theme="light"])),
+  .app-shell:not([data-theme="light"]) {
     --bg-canvas: var(--bg-canvas-dark);
     --bg-subtle: var(--bg-subtle-dark);
     --bg-elevated: var(--bg-elevated-dark);
@@ -233,26 +237,120 @@
   }
 }
 
-/* Reflect explicit meta/attribute override into CSS color-scheme */
-:root:has(> head > meta[name="color-scheme"][content="dark"]),
-:root[data-theme="dark"] {
+/* Reflect explicit attribute override into CSS color-scheme & tokens (Document + ShadowRoot safe) */
+:root[data-theme="dark"],
+:host([data-theme="dark"]),
+.app-shell[data-theme="dark"] {
   color-scheme: dark;
+  --bg-canvas: var(--bg-canvas-dark);
+  --bg-subtle: var(--bg-subtle-dark);
+  --bg-elevated: var(--bg-elevated-dark);
+  --bg-hover: var(--bg-hover-dark);
+  --bg-pill: var(--bg-pill-dark);
+  --bg-pill-active: var(--bg-pill-active-dark);
+  --fg-pill-active: var(--fg-pill-active-dark);
+  --border-hairline: var(--border-hairline-dark);
+  --border-strong: var(--border-strong-dark);
+  --ink-primary: var(--ink-primary-dark);
+  --ink-secondary: var(--ink-secondary-dark);
+  --ink-muted: var(--ink-muted-dark);
+  --focus-ring: var(--focus-ring-dark);
   --shadow-sm: var(--shadow-sm-dark);
   --shadow-card: var(--shadow-card-dark);
   --shadow-drawer: var(--shadow-drawer-dark);
+  --sem-indigo-bg: var(--sem-indigo-bg-dark);
+  --sem-indigo-fg: var(--sem-indigo-fg-dark);
+  --sem-indigo-bd: var(--sem-indigo-bd-dark);
+  --sem-blue-bg: var(--sem-blue-bg-dark);
+  --sem-blue-fg: var(--sem-blue-fg-dark);
+  --sem-blue-bd: var(--sem-blue-bd-dark);
+  --sem-violet-bg: var(--sem-violet-bg-dark);
+  --sem-violet-fg: var(--sem-violet-fg-dark);
+  --sem-violet-bd: var(--sem-violet-bd-dark);
+  --sem-amber-bg: var(--sem-amber-bg-dark);
+  --sem-amber-fg: var(--sem-amber-fg-dark);
+  --sem-amber-bd: var(--sem-amber-bd-dark);
+  --sem-orange-bg: var(--sem-orange-bg-dark);
+  --sem-orange-fg: var(--sem-orange-fg-dark);
+  --sem-orange-bd: var(--sem-orange-bd-dark);
+  --sem-emerald-bg: var(--sem-emerald-bg-dark);
+  --sem-emerald-fg: var(--sem-emerald-fg-dark);
+  --sem-emerald-bd: var(--sem-emerald-bd-dark);
+  --sem-rose-bg: var(--sem-rose-bg-dark);
+  --sem-rose-fg: var(--sem-rose-fg-dark);
+  --sem-rose-bd: var(--sem-rose-bd-dark);
+  --sem-slate-bg: var(--sem-slate-bg-dark);
+  --sem-slate-fg: var(--sem-slate-fg-dark);
+  --sem-slate-bd: var(--sem-slate-bd-dark);
+  --lane-0: var(--lane-0-dark);
+  --lane-1: var(--lane-1-dark);
+  --lane-2: var(--lane-2-dark);
+  --lane-3: var(--lane-3-dark);
+  --lane-4: var(--lane-4-dark);
+  --lane-5: var(--lane-5-dark);
+  --lane-6: var(--lane-6-dark);
+  --lane-7: var(--lane-7-dark);
 }
 
-:root:has(> head > meta[name="color-scheme"][content="light"]),
-:root[data-theme="light"] {
+:root[data-theme="light"],
+:host([data-theme="light"]),
+.app-shell[data-theme="light"] {
   color-scheme: light;
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-subtle: var(--bg-subtle-light);
+  --bg-elevated: var(--bg-elevated-light);
+  --bg-hover: var(--bg-hover-light);
+  --bg-pill: var(--bg-pill-light);
+  --bg-pill-active: var(--bg-pill-active-light);
+  --fg-pill-active: var(--fg-pill-active-light);
+  --border-hairline: var(--border-hairline-light);
+  --border-strong: var(--border-strong-light);
+  --ink-primary: var(--ink-primary-light);
+  --ink-secondary: var(--ink-secondary-light);
+  --ink-muted: var(--ink-muted-light);
+  --focus-ring: var(--focus-ring-light);
   --shadow-sm: var(--shadow-sm-light);
   --shadow-card: var(--shadow-card-light);
   --shadow-drawer: var(--shadow-drawer-light);
+  --sem-indigo-bg: var(--sem-indigo-bg-light);
+  --sem-indigo-fg: var(--sem-indigo-fg-light);
+  --sem-indigo-bd: var(--sem-indigo-bd-light);
+  --sem-blue-bg: var(--sem-blue-bg-light);
+  --sem-blue-fg: var(--sem-blue-fg-light);
+  --sem-blue-bd: var(--sem-blue-bd-light);
+  --sem-violet-bg: var(--sem-violet-bg-light);
+  --sem-violet-fg: var(--sem-violet-fg-light);
+  --sem-violet-bd: var(--sem-violet-bd-light);
+  --sem-amber-bg: var(--sem-amber-bg-light);
+  --sem-amber-fg: var(--sem-amber-fg-light);
+  --sem-amber-bd: var(--sem-amber-bd-light);
+  --sem-orange-bg: var(--sem-orange-bg-light);
+  --sem-orange-fg: var(--sem-orange-fg-light);
+  --sem-orange-bd: var(--sem-orange-bd-light);
+  --sem-emerald-bg: var(--sem-emerald-bg-light);
+  --sem-emerald-fg: var(--sem-emerald-fg-light);
+  --sem-emerald-bd: var(--sem-emerald-bd-light);
+  --sem-rose-bg: var(--sem-rose-bg-light);
+  --sem-rose-fg: var(--sem-rose-fg-light);
+  --sem-rose-bd: var(--sem-rose-bd-light);
+  --sem-slate-bg: var(--sem-slate-bg-light);
+  --sem-slate-fg: var(--sem-slate-fg-light);
+  --sem-slate-bd: var(--sem-slate-bd-light);
+  --lane-0: var(--lane-0-light);
+  --lane-1: var(--lane-1-light);
+  --lane-2: var(--lane-2-light);
+  --lane-3: var(--lane-3-light);
+  --lane-4: var(--lane-4-light);
+  --lane-5: var(--lane-5-light);
+  --lane-6: var(--lane-6-light);
+  --lane-7: var(--lane-7-light);
 }
 
 /* Modern light-dark() automatic scheme resolution */
 @supports (color: light-dark(white, black)) {
-  :root {
+  :root,
+  :host,
+  .app-shell {
     --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
     --bg-subtle: light-dark(var(--bg-subtle-light), var(--bg-subtle-dark));
     --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
@@ -343,6 +441,7 @@ a {
   outline-offset: 2px;
 }
 
+.sr-only:where(:not(:focus-within, :active)),
 .visually-hidden:where(:not(:focus-within, :active)) {
   position: absolute !important;
   clip-path: inset(50%) !important;
@@ -378,6 +477,11 @@ a {
   max-width: 100%;
   background: var(--bg-canvas);
   color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 html[data-embed-mode="html5-block"],
@@ -387,19 +491,22 @@ html[data-embed-mode="html5-block"] body {
   overflow: hidden;
 }
 
-html[data-embed-mode="html5-block"] .app-shell {
+html[data-embed-mode="html5-block"] .app-shell,
+.app-shell[data-embed-mode="html5-block"] {
   height: 100vh;
   height: 100dvh;
   min-height: 0;
   overflow: hidden;
 }
 
-html[data-embed-mode="html5-block"] .topbar {
+html[data-embed-mode="html5-block"] .topbar,
+.app-shell[data-embed-mode="html5-block"] .topbar {
   flex: 0 0 auto;
   position: relative;
 }
 
-html[data-embed-mode="html5-block"] .main-content {
+html[data-embed-mode="html5-block"] .main-content,
+.app-shell[data-embed-mode="html5-block"] .main-content {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;

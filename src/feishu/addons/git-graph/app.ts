@@ -39,6 +39,67 @@ const COMPACT_ROW_HEIGHT = 42;
 const LANE_SPACING = 18;
 const RAIL_PAD_LEFT = 18;
 const RAIL_PAD_RIGHT = 16;
+const INLINE_STYLES_SCRIPT_ID = 'specovo-git-graph-css';
+
+/**
+ * Self-healing stylesheet recovery for hosts (such as Feishu Cloud Docs `<html5-block>`)
+ * that strip, rewrite, or isolate `<head><style>` during HTML hydration.
+ * Checks whether `.app-shell` already has its stylesheet-defined `display: flex`, and if not,
+ * hydrates CSS from `#specovo-git-graph-css` via both Constructable Stylesheets
+ * (`adoptedStyleSheets`) and a fallback `<style>` node using safe `textContent` assignment.
+ */
+export function ensureStylesApplied(appRoot: HTMLElement): boolean {
+  if (window.getComputedStyle(appRoot).display === 'flex') {
+    return true;
+  }
+
+  const rootNode = appRoot.getRootNode();
+  const cssScript =
+    document.getElementById(INLINE_STYLES_SCRIPT_ID) ??
+    (rootNode instanceof ShadowRoot ? rootNode.getElementById(INLINE_STYLES_SCRIPT_ID) : null);
+  const rawJson = cssScript?.textContent?.trim();
+  if (!rawJson) {
+    return false;
+  }
+
+  let cssText: string;
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (typeof parsed !== 'string' || parsed.length === 0) {
+      return false;
+    }
+    cssText = parsed;
+  } catch {
+    return false;
+  }
+
+  if (
+    typeof CSSStyleSheet !== 'undefined' &&
+    typeof CSSStyleSheet.prototype.replaceSync === 'function' &&
+    rootNode &&
+    'adoptedStyleSheets' in rootNode
+  ) {
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(cssText);
+      const target = rootNode as Document | ShadowRoot;
+      target.adoptedStyleSheets = [...target.adoptedStyleSheets, sheet];
+    } catch {
+      // Fall through to <style> element fallback below
+    }
+  }
+
+  const container: ParentNode | null =
+    appRoot.parentElement ?? (rootNode instanceof ShadowRoot ? rootNode : document.body);
+  if (container && !container.querySelector('style[data-specovo-fallback-styles="1"]')) {
+    const styleEl = document.createElement('style');
+    styleEl.setAttribute('data-specovo-fallback-styles', '1');
+    styleEl.textContent = cssText;
+    container.appendChild(styleEl);
+  }
+
+  return window.getComputedStyle(appRoot).display === 'flex';
+}
 
 type SelectedItem =
   | { kind: 'workflow'; slug: string }
@@ -413,6 +474,7 @@ export class GitGraphApp {
   }
 
   async mount(): Promise<void> {
+    ensureStylesApplied(this.root);
     this.applyTheme();
     this.bridge = await initializeHostBridge({
       onSnapshot: (snapshot, source) => {
@@ -441,6 +503,12 @@ export class GitGraphApp {
         expandedCapsules: Array.from(this.expandedCapsules),
       }),
     });
+
+    if (this.bridge.mode === 'html5-block') {
+      document.documentElement.dataset.embedMode = 'html5-block';
+      this.root.dataset.embedMode = 'html5-block';
+      this.renderTopbar();
+    }
 
     if (typeof ResizeObserver !== 'undefined' && this.bridge.mode === 'feishu') {
       let rafId = 0;
@@ -485,12 +553,15 @@ export class GitGraphApp {
     if (this.themePreference === 'light') {
       resolvedScheme = 'light';
       document.documentElement.dataset.theme = 'light';
+      this.root.dataset.theme = 'light';
     } else if (this.themePreference === 'dark') {
       resolvedScheme = 'dark';
       document.documentElement.dataset.theme = 'dark';
+      this.root.dataset.theme = 'dark';
     } else {
       resolvedScheme = this.hostDarkMode ? 'dark' : 'light';
       document.documentElement.dataset.theme = this.hostDarkMode ? 'dark' : 'light';
+      this.root.dataset.theme = this.hostDarkMode ? 'dark' : 'light';
     }
 
     if (meta) {
@@ -784,8 +855,10 @@ export class GitGraphApp {
 
     const isHtml5BlockMode =
       this.bridge?.mode === 'html5-block' ||
-      (!this.bridge && document.documentElement.dataset.embedMode === 'html5-block');
-    if (!(isHtml5BlockMode && !document.fullscreenEnabled)) {
+      (!this.bridge &&
+        (document.documentElement.dataset.embedMode === 'html5-block' ||
+          this.root.dataset.embedMode === 'html5-block'));
+    if (!isHtml5BlockMode) {
       utilities.appendChild(
         el(
           'button',
@@ -1140,7 +1213,10 @@ export class GitGraphApp {
       const path = svgEl('path', {
         d,
         class: `dag-edge${edge.kind === 'dashed' ? ' is-dashed' : ''}`,
+        fill: 'none',
         stroke: laneStrokeColor(edge.colorIndex),
+        'stroke-width': 2,
+        'stroke-linecap': 'round',
         'data-from': edge.fromRowId,
         'data-to': edge.toRowId,
       });
@@ -2675,6 +2751,7 @@ export class GitGraphApp {
 
 const rootEl = document.getElementById('app');
 if (rootEl) {
+  ensureStylesApplied(rootEl);
   const app = new GitGraphApp(rootEl);
   void app.mount();
 }

@@ -306,13 +306,14 @@ const ICON_SHAPES: Record<IconName, IconShape[]> = {
  * Renders a crisp decorative stroke SVG icon using `createElementNS`.
  */
 export function icon(name: IconName, size = 14, className?: string): SVGSVGElement {
+  const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 14;
   const shapes = ICON_SHAPES[name];
   const children = shapes.map((s) => svgEl(s.tag, s.attrs));
   return svgEl(
     'svg',
     {
-      width: size,
-      height: size,
+      width: safeSize,
+      height: safeSize,
       viewBox: '0 0 24 24',
       fill: 'none',
       stroke: 'currentColor',

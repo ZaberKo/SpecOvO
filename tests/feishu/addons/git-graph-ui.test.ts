@@ -128,7 +128,7 @@ describe('Self-contained single-file <html5-block> HTML builder', () => {
     });
   });
 
-  it('emits valid <= 480 KB single-file HTML5 document with exact SHA-256 CSP and zero unsafe-inline', () => {
+  it('emits valid <= 480 KB single-file HTML5 document with exact SHA-256 script-src CSP, host-compatible style-src, and #specovo-git-graph-css fallback', () => {
     expect(BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID).toBe('blk_6358a421bca0001c190a9805');
     expect(MAX_HTML5_BLOCK_BYTES).toBe(480_000);
 
@@ -138,14 +138,27 @@ describe('Self-contained single-file <html5-block> HTML builder', () => {
 
     expect(html.startsWith('<!doctype html>')).toBe(true);
     expect(html).toContain('<html lang="en" data-embed-mode="html5-block">');
+    expect(html).toContain('<meta name="description" content="SpecOvO Project Board and Macro Workflow Git Graph">');
     expect(html).toContain('<meta name="use-iframe" content="true">');
     expect(html).toContain('<meta name="html-box-height-mode" content="viewport">');
-    expect(html).toContain("default-src 'none'; script-src 'sha256-");
-    expect(html).toContain("; style-src 'sha256-");
-    expect(html).toContain("; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'");
-    expect(html).not.toContain("'unsafe-inline'");
-    expect(html).not.toContain("'unsafe-eval'");
+
+    const cspMatch = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/);
+    expect(cspMatch).not.toBeNull();
+    const csp = cspMatch![1]!;
+    expect(csp).toMatch(
+      /^default-src 'none'; script-src 'sha256-[A-Za-z0-9+/=]+'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'$/,
+    );
+    const scriptSrcDirective = csp
+      .split(';')
+      .map((s) => s.trim())
+      .find((s) => s.startsWith('script-src '));
+    expect(scriptSrcDirective).toMatch(/^script-src 'sha256-[A-Za-z0-9+/=]+'$/);
+    expect(scriptSrcDirective).not.toContain("'unsafe-inline'");
+    expect(csp).not.toContain("'unsafe-eval'");
+
+    expect(html).toContain('<style id="specovo-git-graph-styles">');
     expect(html).toContain('<script id="specovo-git-graph-data" type="application/json">');
+    expect(html).toContain('<script id="specovo-git-graph-css" type="application/json">');
 
     const recordJson = buildSelfContainedGitGraphAddonRecord(DEMO_GIT_GRAPH_SNAPSHOT);
     const parsedRecord = JSON.parse(recordJson) as { html?: string };
@@ -595,6 +608,14 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
 
       const richHtml = buildSelfContainedGitGraphHtml(richSnapshot);
       const hostileHtml = buildSelfContainedGitGraphHtml(hostileSnapshot);
+      const strippedHeadStylesHtml = richHtml
+        .replace(/<style id="specovo-git-graph-styles">[\s\S]*?<\/style>/, '')
+        .replace(
+          '</head>',
+          '<style data-feishu-host-scrollbar="1">::-webkit-scrollbar{width:6px;height:6px;border-radius:3px;}</style></head>',
+        );
+      expect(strippedHeadStylesHtml).not.toContain('id="specovo-git-graph-styles"');
+      expect(strippedHeadStylesHtml).toContain('id="specovo-git-graph-css"');
       expect(Buffer.byteLength(richHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
       expect(Buffer.byteLength(hostileHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
 
@@ -609,6 +630,10 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
       const { server, baseUrl } = await startFixtureServer(
         {
           '/board-rich.html': { contentType: 'text/html; charset=utf-8', body: richHtml },
+          '/board-stripped-head.html': {
+            contentType: 'text/html; charset=utf-8',
+            body: strippedHeadStylesHtml,
+          },
           '/board-hostile.html': { contentType: 'text/html; charset=utf-8', body: hostileHtml },
           '/host-820.html': {
             contentType: 'text/html; charset=utf-8',
@@ -617,6 +642,10 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           '/host-1440.html': {
             contentType: 'text/html; charset=utf-8',
             body: makeIframeHostPage('/board-rich.html', 1440, 900, true),
+          },
+          '/host-stripped-820.html': {
+            contentType: 'text/html; charset=utf-8',
+            body: makeIframeHostPage('/board-stripped-head.html', 820, 760, true),
           },
           '/host-hostile.html': {
             contentType: 'text/html; charset=utf-8',
@@ -897,13 +926,86 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         expect(dark1440.theme).toBe('dark');
         expect(dark1440.scrollWidth).toBeLessThanOrEqual(dark1440.clientWidth);
         expect(dark1440.fullscreenEnabledInAllowedIframe).toBe(true);
-        expect(dark1440.hasFullscreenBtnInAllowedIframe).toBe(true);
+        // Inner fullscreen button is unconditionally hidden in html5-block mode (Feishu outer toolbar provides fullscreen)
+        expect(dark1440.hasFullscreenBtnInAllowedIframe).toBe(false);
         expect(dark1440.drawerOpen).toBe(true);
         expect(dark1440.drawerText).toContain('src/ui/header.ts');
         expect(dark1440.drawerText).toContain('perf-cache');
         expect(dark1440.drawerText).toContain('@SpecOvO merge fix-nav-header into main');
         expect(dark1440.dirtyDrawerText).toContain('2 dirty');
         expect(dark1440.dirtyDrawerText).toContain('Uncommitted Working Tree Changes');
+
+        // 5b. Simulated Feishu host stripping <head><style> and injecting host wrapper <style>:
+        //     ensureStylesApplied MUST self-heal from #specovo-git-graph-css with 0 CSP/console errors
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: 820,
+          height: 760,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await cdp.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-color-scheme', value: 'light' }],
+        });
+        await cdp.send('Page.navigate', { url: `${baseUrl}/host-stripped-820.html` });
+        await waitForIframeReady();
+
+        const selfHealCheck = await evalJson<{
+          appDisplay: string;
+          hasFallbackStyleTag: boolean;
+          adoptedCount: number;
+          srHiddenAllOnePx: boolean;
+          srCount: number;
+          allIconsHaveExplicitDims: boolean;
+          hasFullscreenBtn: boolean;
+          scrollWidth: number;
+          clientWidth: number;
+          titleFontFamily: string;
+          dagRowCount: number;
+          cspViolations: string[];
+        }>(`(() => {
+          const frame = document.getElementById('board-frame');
+          const win = frame.contentWindow;
+          const doc = frame.contentDocument;
+          const appRoot = doc.getElementById('app');
+          const srNodes = Array.from(doc.querySelectorAll('.visually-hidden, .sr-only'));
+          const srHiddenAllOnePx = srNodes.length > 0 && srNodes.every((node) => {
+            const cs = win.getComputedStyle(node);
+            return cs.width === '1px' && cs.height === '1px' && cs.overflow === 'hidden';
+          });
+          const icons = Array.from(doc.querySelectorAll('svg.icon'));
+          const allIconsHaveExplicitDims = icons.length > 0 && icons.every((svg) => {
+            const w = Number(svg.getAttribute('width'));
+            const h = Number(svg.getAttribute('height'));
+            return Number.isFinite(w) && w > 0 && w <= 32 && Number.isFinite(h) && h > 0 && h <= 32;
+          });
+          const titleEl = doc.querySelector('.project-title');
+          return {
+            appDisplay: win.getComputedStyle(appRoot).display,
+            hasFallbackStyleTag: Boolean(doc.querySelector('style[data-specovo-fallback-styles="1"]')),
+            adoptedCount: (doc.adoptedStyleSheets || []).length,
+            srHiddenAllOnePx,
+            srCount: srNodes.length,
+            allIconsHaveExplicitDims,
+            hasFullscreenBtn: Boolean(doc.querySelector('button[data-action="toggle-fullscreen"]')),
+            scrollWidth: doc.documentElement.scrollWidth,
+            clientWidth: doc.documentElement.clientWidth,
+            titleFontFamily: titleEl ? win.getComputedStyle(titleEl).fontFamily : '',
+            dagRowCount: doc.querySelectorAll('.dag-row').length,
+            cspViolations: win.__CSP_VIOLATIONS || [],
+          };
+        })()`);
+
+        expect(selfHealCheck.appDisplay).toBe('flex');
+        expect(selfHealCheck.hasFallbackStyleTag).toBe(true);
+        expect(selfHealCheck.adoptedCount).toBeGreaterThanOrEqual(1);
+        expect(selfHealCheck.srCount).toBeGreaterThan(0);
+        expect(selfHealCheck.srHiddenAllOnePx).toBe(true);
+        expect(selfHealCheck.allIconsHaveExplicitDims).toBe(true);
+        expect(selfHealCheck.hasFullscreenBtn).toBe(false);
+        expect(selfHealCheck.scrollWidth).toBeLessThanOrEqual(selfHealCheck.clientWidth);
+        expect(selfHealCheck.titleFontFamily).not.toMatch(/Times New Roman/i);
+        expect(selfHealCheck.dagRowCount).toBeGreaterThan(0);
+        expect(selfHealCheck.cspViolations).toEqual([]);
 
         // 6. Hostile XSS & </script> breakout test inside real <iframe>
         await cdp.send('Emulation.setDeviceMetricsOverride', {

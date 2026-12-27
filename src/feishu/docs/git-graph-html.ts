@@ -17,15 +17,24 @@ export const BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID = 'blk_6358a421bca0001c190a98
  */
 export const MAX_HTML5_BLOCK_BYTES = 480_000;
 
+/**
+ * Template version tag hashed into `getBuiltinHtml5TemplateDigest()` so structural changes
+ * to the single-file HTML5 wrapper (CSP, meta tags, fallback stylesheet element) automatically
+ * invalidate persisted `boardDataHash` values in `ProjectBoardDocSynchronizer`.
+ */
+export const BUILTIN_HTML5_TEMPLATE_VERSION = 'v2';
+
 interface CachedAddonAssets {
   readonly stylesPath: string;
   readonly stylesMtimeMs: number;
   readonly stylesCss: string;
+  readonly stylesJsonEscaped: string;
   readonly stylesSha256: string;
   readonly appJsPath: string;
   readonly appJsMtimeMs: number;
   readonly appJs: string;
   readonly appJsSha256: string;
+  readonly templateDigest: string;
 }
 
 let cachedAssets: CachedAddonAssets | null = null;
@@ -85,17 +94,39 @@ function loadBuiltAddonAssets(): CachedAddonAssets {
     throw new Error('Built app.js contains a closing </script sequence and cannot be safely inlined');
   }
 
+  const stylesSha256 = sha256Base64(stylesCss);
+  const appJsSha256 = sha256Base64(appJs);
+  const templateDigest = crypto
+    .createHash('sha256')
+    .update(BUILTIN_HTML5_TEMPLATE_VERSION, 'utf8')
+    .update('\0')
+    .update(stylesSha256, 'utf8')
+    .update('\0')
+    .update(appJsSha256, 'utf8')
+    .digest('hex');
+
   cachedAssets = {
     stylesPath,
     stylesMtimeMs: stylesStat.mtimeMs,
     stylesCss,
-    stylesSha256: sha256Base64(stylesCss),
+    stylesJsonEscaped: escapeJsonForHtmlScript(JSON.stringify(stylesCss)),
+    stylesSha256,
     appJsPath,
     appJsMtimeMs: appJsStat.mtimeMs,
     appJs,
-    appJsSha256: sha256Base64(appJs),
+    appJsSha256,
+    templateDigest,
   };
   return cachedAssets;
+}
+
+/**
+ * Returns the deterministic SHA-256 hex digest of the built-in HTML5 template wrapper plus
+ * compiled `styles.css` and `app.js` assets so `ProjectBoardDocSynchronizer` automatically
+ * invalidates stale `boardDataHash` values whenever the frontend bundle or HTML wrapper changes.
+ */
+export function getBuiltinHtml5TemplateDigest(): string {
+  return loadBuiltAddonAssets().templateDigest;
 }
 
 /**
@@ -129,8 +160,9 @@ function assembleDocument(
   const csp = [
     "default-src 'none'",
     `script-src 'sha256-${assets.appJsSha256}'`,
-    `style-src 'sha256-${assets.stylesSha256}'`,
+    "style-src 'unsafe-inline'",
     'img-src data:',
+    "font-src 'none'",
     "connect-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
@@ -144,17 +176,19 @@ function assembleDocument(
     '<head>',
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<meta name="description" content="SpecOvO Project Board and Macro Workflow Git Graph">',
     '<meta name="use-iframe" content="true">',
     '<meta name="html-box-height-mode" content="viewport">',
     '<meta name="color-scheme" content="light dark">',
     `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
     `<title>${safeTitle} · Project Board</title>`,
     '<link rel="icon" href="data:,">',
-    `<style>${assets.stylesCss}</style>`,
+    `<style id="specovo-git-graph-styles">${assets.stylesCss}</style>`,
     '</head>',
     '<body>',
-    '<div id="app" class="app-shell"></div>',
+    '<div id="app" class="app-shell" data-embed-mode="html5-block"></div>',
     `<script id="specovo-git-graph-data" type="application/json">${escapedSnapshotJson}</script>`,
+    `<script id="specovo-git-graph-css" type="application/json">${assets.stylesJsonEscaped}</script>`,
     `<script>${assets.appJs}</script>`,
     '</body>',
     '</html>',
@@ -218,8 +252,10 @@ function trimSnapshotForByteBudget(
 
 /**
  * Builds a complete, single-file self-contained HTML5 document (`<= 480,000` UTF-8 bytes)
- * embedding `styles.css`, `app.js`, and the `\u003c`-escaped JSON `GitGraphSnapshot` with
- * exact SHA-256 CSP script/style hashes (zero `'unsafe-inline'`).
+ * embedding `styles.css`, `app.js`, the `\u003c`-escaped JSON `GitGraphSnapshot`, and a
+ * belt-and-suspenders `#specovo-git-graph-css` JSON stylesheet fallback, with exact SHA-256
+ * `script-src` CSP (zero `'unsafe-inline'` in `script-src`) and Feishu `<html5-block>`
+ * host-compatible `style-src 'unsafe-inline'`.
  */
 export function buildSelfContainedGitGraphHtml(snapshot: GitGraphSnapshot): string {
   const assets = loadBuiltAddonAssets();
