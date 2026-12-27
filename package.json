@@ -24,7 +24,7 @@
     "postinstall": "node ./scripts/postinstall.mjs",
     "specovo": "node ./dist/cli/bin.js",
     "setup": "node ./dist/cli/bin.js setup",
-    "build": "tsc -p tsconfig.build.json && node ./scripts/build-web-access-core.mjs && node ./scripts/build-git-graph-addon.mjs && chmod 755 dist/cli/bin.js dist/internal/specovo-bot.js scripts/specovo-bot",
+    "build": "tsc -p tsconfig.build.json && node ./scripts/build-web-access-core.mjs && node ./scripts/build-local-docs-skill.mjs && node ./scripts/build-git-graph-addon.mjs && chmod 755 dist/cli/bin.js dist/internal/specovo-bot.js scripts/specovo-bot",
     "dev:board": "vite --config src/feishu/addons/git-graph/vite.config.ts",
     "prepack": "pnpm build",
     "typecheck": "tsc --noEmit && tsc --noEmit -p src/feishu/addons/git-graph/tsconfig.json",
@@ -36,8 +36,14 @@
     "@earendil-works/pi-durable": "^1.10.0",
     "@larksuite/cli": "^1.0.101",
     "@larksuiteoapi/node-sdk": "^1.78.0",
+    "@napi-rs/canvas": "^1.2.1",
+    "exceljs": "^4.4.0",
+    "fast-xml-parser": "^5.12.2",
+    "jszip": "^3.10.2",
+    "mammoth": "^1.13.1",
     "pi-web-access": "0.49.0",
-    "typebox": "^1.4.10"
+    "typebox": "^1.4.10",
+    "unpdf": "^3.1.0"
   },
   "devDependencies": {
     "@lark-opdev/block-docs-addon-api": "0.0.11",

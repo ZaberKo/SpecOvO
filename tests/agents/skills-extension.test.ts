@@ -128,9 +128,10 @@ Body`;
         false,
       );
       expect(workflowNames).not.toContain('lark-apps');
-      // Exact 15 Orchestrator skills, 10 tool-only Subagent skills, and 6 Development skills
-      expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(15);
-      expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(10);
+      // Exact 16 Orchestrator skills, 11 tool-only Subagent skills, and 6 Development skills
+      expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(16);
+      expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(11);
+      expect(SUBAGENT_VISIBLE_SKILL_NAMES).toContain('local-docs');
       expect(SUBAGENT_VISIBLE_SKILL_NAMES).not.toContain('spec-apply');
       expect(SUBAGENT_VISIBLE_SKILL_NAMES).not.toContain('spec-verify');
     }

@@ -23,6 +23,7 @@ export const WORKFLOW_SKILL_NAMES = [
   'spec-verify',
   'spec-sync',
   'feishu-control',
+  'local-docs',
 ] as const;
 
 export const SUBAGENT_SKILL_NAMES = [
@@ -61,6 +62,7 @@ export const ORCHESTRATOR_VISIBLE_SKILL_NAMES = [
 export const SUBAGENT_VISIBLE_SKILL_NAMES = [
   ...SUBAGENT_SKILL_NAMES,
   OFFICIAL_HERDR_SKILL_NAME,
+  'local-docs',
   ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
 ] as const;
 
@@ -610,6 +612,162 @@ function stageOfficialBinarySkillsSync(
   }
 }
 
+export const LOCAL_DOCS_REQUIRED_LIB_MODULES = [
+  'unpdf.mjs',
+  'canvas.mjs',
+  'exceljs.mjs',
+  'mammoth.mjs',
+  'jszip.mjs',
+  'xml.mjs',
+] as const;
+
+function resolveBundledLocalDocsLibRoot(): string | undefined {
+  const candidates = [
+    path.resolve(BUNDLED_SKILLS_ROOT, '..', 'dist', 'vendor', 'local-docs', 'lib'),
+    path.resolve(process.cwd(), 'dist', 'vendor', 'local-docs', 'lib'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'unpdf.mjs'))) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function resolveTmpHardlinkCacheRoot(): string {
+  const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : 'u';
+  const cacheRoot = path.join(os.tmpdir(), `specovo-local-docs-cache-${uidTag}`);
+  fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
+  return cacheRoot;
+}
+
+function stageReadOnlyAssetFileSync(srcPath: string, destPath: string, relativeKey: string): void {
+  const srcStat = fs.statSync(srcPath);
+  try {
+    const destStat = fs.lstatSync(destPath);
+    if (
+      destStat.isFile() &&
+      !destStat.isSymbolicLink() &&
+      destStat.size === srcStat.size &&
+      (destStat.ino === srcStat.ino || Math.abs(destStat.mtimeMs - srcStat.mtimeMs) < 1)
+    ) {
+      return;
+    }
+    fs.unlinkSync(destPath);
+  } catch {
+    // Destination does not exist yet.
+  }
+
+  fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
+  try {
+    fs.linkSync(srcPath, destPath);
+    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EXDEV') {
+      try {
+        const cacheRoot = resolveTmpHardlinkCacheRoot();
+        const cachedPath = assertPathWithinBoundary(cacheRoot, path.join(cacheRoot, relativeKey));
+        fs.mkdirSync(path.dirname(cachedPath), { recursive: true, mode: 0o700 });
+        let cacheReady = false;
+        try {
+          const cachedStat = fs.lstatSync(cachedPath);
+          if (cachedStat.isFile() && !cachedStat.isSymbolicLink() && cachedStat.size === srcStat.size) {
+            cacheReady = true;
+          } else {
+            fs.unlinkSync(cachedPath);
+          }
+        } catch {
+          // Not cached yet.
+        }
+        if (!cacheReady) {
+          const partPath = `${cachedPath}.part-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+          fs.copyFileSync(srcPath, partPath);
+          fs.chmodSync(partPath, 0o644);
+          fs.renameSync(partPath, cachedPath);
+        }
+        fs.linkSync(cachedPath, destPath);
+        return;
+      } catch {
+        // Fall back to direct copy below.
+      }
+    }
+  }
+  fs.copyFileSync(srcPath, destPath);
+  fs.chmodSync(destPath, 0o644);
+}
+
+function syncDirectoryMirrorSync(
+  srcDir: string,
+  destDir: string,
+  boundaryRoot: string,
+  relativePrefix = '',
+): void {
+  const safeDestDir = assertPathWithinBoundary(boundaryRoot, destDir);
+  fs.mkdirSync(safeDestDir, { recursive: true, mode: 0o700 });
+
+  const expectedNames = new Set<string>();
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) {
+      continue;
+    }
+    expectedNames.add(entry.name);
+    const srcEntryPath = path.join(srcDir, entry.name);
+    const destEntryPath = assertPathWithinBoundary(safeDestDir, path.join(safeDestDir, entry.name));
+    const relKey = relativePrefix ? `${relativePrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      try {
+        const existing = fs.lstatSync(destEntryPath);
+        if (!existing.isDirectory() || existing.isSymbolicLink()) {
+          removeManagedSkillEntrySync(safeDestDir, destEntryPath);
+        }
+      } catch {
+        // Directory will be created recursively.
+      }
+      syncDirectoryMirrorSync(srcEntryPath, destEntryPath, safeDestDir, relKey);
+    } else if (entry.isFile()) {
+      try {
+        const existing = fs.lstatSync(destEntryPath);
+        if (existing.isDirectory() && !existing.isSymbolicLink()) {
+          removeManagedSkillEntrySync(safeDestDir, destEntryPath);
+        }
+      } catch {
+        // File will be staged below.
+      }
+      stageReadOnlyAssetFileSync(srcEntryPath, destEntryPath, relKey);
+    }
+  }
+
+  for (const existingEntry of fs.readdirSync(safeDestDir, { withFileTypes: true })) {
+    if (!expectedNames.has(existingEntry.name)) {
+      removeManagedSkillEntrySync(safeDestDir, path.join(safeDestDir, existingEntry.name));
+    }
+  }
+}
+
+function stageLocalDocsSkillRuntimeSync(paths: PlatformSkillPathsInput): void {
+  const localDocsMdPath = resolveWorkflowSkillFilePath(paths, 'local-docs');
+  const localDocsDir = path.dirname(localDocsMdPath);
+  if (!fs.existsSync(localDocsDir)) {
+    return;
+  }
+
+  const vendorLibRoot = resolveBundledLocalDocsLibRoot();
+  const allowedTopEntries = new Set<string>(
+    vendorLibRoot ? ['SKILL.md', 'lib'] : ['SKILL.md'],
+  );
+  for (const entry of fs.readdirSync(localDocsDir, { withFileTypes: true })) {
+    if (!allowedTopEntries.has(entry.name)) {
+      removeManagedSkillEntrySync(localDocsDir, path.join(localDocsDir, entry.name));
+    }
+  }
+
+  if (vendorLibRoot) {
+    const destLibDir = assertPathWithinBoundary(localDocsDir, path.join(localDocsDir, 'lib'));
+    syncDirectoryMirrorSync(vendorLibRoot, destLibDir, localDocsDir, 'lib');
+  }
+}
+
 function stageBundledSkillsSync(paths: PlatformSkillPathsInput): void {
   for (const skillName of WORKFLOW_SKILL_NAMES) {
     const content = readBundledSkillMarkdownOptional('workflow', skillName);
@@ -620,6 +778,7 @@ function stageBundledSkillsSync(paths: PlatformSkillPathsInput): void {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     atomicWriteFileSync(filePath, content, { mode: 0o644 });
   }
+  stageLocalDocsSkillRuntimeSync(paths);
 
   for (const skillName of SUBAGENT_SKILL_NAMES) {
     const content = readBundledSkillMarkdownOptional('subagent', skillName);
@@ -710,8 +869,8 @@ function pruneLegacyAndStaleSkillDirectoriesSync(paths: PlatformSkillPathsInput)
 
 /**
  * Synchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
- * 1. `skills/workflow/`: 7 workflow skills (6 `spec-*` + `feishu-control`) + 8 curated `lark-*` skills (15 total for Orchestrator)
- * 2. `skills/subagent/`: `coding-harnesses` (single self-contained `SKILL.md`) + official `herdr` (10 tool-only skills total with 8 `lark-*` for Subagent)
+ * 1. `skills/workflow/`: 8 workflow skills (6 `spec-*` + `feishu-control` + self-contained `local-docs`) + 8 curated `lark-*` skills (16 total for Orchestrator)
+ * 2. `skills/subagent/`: `coding-harnesses` (single self-contained `SKILL.md`) + official `herdr` (11 tool-only skills total with `local-docs` and 8 `lark-*` for Subagent)
  * 3. `skills/development/`: 6 self-contained external `Coder`/`Reviewer` execution & verification skills (`spec-apply`, `spec-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`)
  */
 export function emitCuratedSkillsSync(

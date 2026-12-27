@@ -32,7 +32,7 @@ import {
 } from '../../src/storage/index.js';
 
 describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, development) & Official herdr/lark-cli Skill Extraction', () => {
-  it('loads all 14 bundled skills (7 workflow + 1 single-file subagent coding-harnesses + 6 development) and enforces 15 / 10 / 6 visibility without legacy skills/cli/', async () => {
+  it('loads all 15 bundled skills (8 workflow + 1 single-file subagent coding-harnesses + 6 development) and enforces 16 / 11 / 6 visibility without legacy skills/cli/', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-skills-'));
     const homeDir = path.join(tmpRoot, 'specovo-home');
     const store = new SpecovoStore({ homeDir });
@@ -46,6 +46,7 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
       'spec-verify',
       'spec-sync',
       'feishu-control',
+      'local-docs',
     ]);
     expect(SUBAGENT_SKILL_NAMES).toEqual(['coding-harnesses']);
     expect(DEVELOPMENT_SKILL_NAMES).toEqual([
@@ -57,12 +58,13 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
       'fix-root-causes-and-clean',
     ]);
     expect(CURATED_SKILL_NAMES).toEqual(DEVELOPMENT_SKILL_NAMES);
-    expect(ALL_PLATFORM_SKILLS).toHaveLength(14);
-    expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(15);
-    expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(10);
+    expect(ALL_PLATFORM_SKILLS).toHaveLength(15);
+    expect(ORCHESTRATOR_VISIBLE_SKILL_NAMES).toHaveLength(16);
+    expect(SUBAGENT_VISIBLE_SKILL_NAMES).toHaveLength(11);
     expect(SUBAGENT_VISIBLE_SKILL_NAMES).toEqual([
       'coding-harnesses',
       'herdr',
+      'local-docs',
       ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
     ]);
     expect(DEVELOPMENT_SKILL_NAMES).toHaveLength(6);

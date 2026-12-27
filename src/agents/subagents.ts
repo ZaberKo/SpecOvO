@@ -60,6 +60,11 @@ export function ensurePlatformSkillsStaged(specovoHome: string): StagedPlatformS
   const subagentSkillsDir = path.join(skillsDir, 'subagent');
   const developmentSkillsDir = path.join(skillsDir, 'development');
   const workflowSentinel = path.join(workflowSkillsDir, 'spec-grill', 'SKILL.md');
+  const localDocsSentinel = path.join(workflowSkillsDir, 'local-docs', 'SKILL.md');
+  const localDocsLibSentinel = path.join(workflowSkillsDir, 'local-docs', 'lib', 'unpdf.mjs');
+  const builtLocalDocsLibExists = fsSync.existsSync(
+    path.resolve(process.cwd(), 'dist', 'vendor', 'local-docs', 'lib', 'unpdf.mjs'),
+  );
   const subagentSentinel = path.join(subagentSkillsDir, 'coding-harnesses', 'SKILL.md');
   const developmentApplySentinel = path.join(developmentSkillsDir, 'spec-apply', 'SKILL.md');
   const developmentVerifySentinel = path.join(developmentSkillsDir, 'spec-verify', 'SKILL.md');
@@ -67,6 +72,8 @@ export function ensurePlatformSkillsStaged(specovoHome: string): StagedPlatformS
   if (
     !emittedHomesCache.has(resolvedHome) ||
     !fsSync.existsSync(workflowSentinel) ||
+    !fsSync.existsSync(localDocsSentinel) ||
+    (builtLocalDocsLibExists && !fsSync.existsSync(localDocsLibSentinel)) ||
     !fsSync.existsSync(subagentSentinel) ||
     !fsSync.existsSync(developmentApplySentinel) ||
     !fsSync.existsSync(developmentVerifySentinel)

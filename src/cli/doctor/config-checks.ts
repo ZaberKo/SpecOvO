@@ -5,6 +5,7 @@ import { withRoleBaseUrlModels } from '../../agents/orchestrator.js';
 import {
   ALL_PLATFORM_SKILLS,
   DEVELOPMENT_SKILL_NAMES,
+  LOCAL_DOCS_REQUIRED_LIB_MODULES,
   OFFICIAL_HERDR_SKILL_NAME,
   OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
   SUBAGENT_SKILL_NAMES,
@@ -298,6 +299,16 @@ export function checkCuratedSkills(store: SpecovoStore, out: CheckCollector): vo
     (skill) =>
       !fs.existsSync(resolvePlatformSkillFilePath(store.paths, skill.namespace, skill.name)),
   ).map((skill) => skill.key);
+
+  const localDocsLibDir = path.join(
+    path.dirname(resolveWorkflowSkillFilePath(store.paths, 'local-docs')),
+    'lib',
+  );
+  for (const libModule of LOCAL_DOCS_REQUIRED_LIB_MODULES) {
+    if (!fs.existsSync(path.join(localDocsLibDir, libModule))) {
+      missing.push(`workflow/local-docs/lib/${libModule}` as (typeof missing)[number]);
+    }
+  }
 
   const extractedOfficialSkills: string[] = [];
   if (fs.existsSync(resolveSubagentSkillFilePath(store.paths, OFFICIAL_HERDR_SKILL_NAME))) {

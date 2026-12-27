@@ -23,7 +23,7 @@ Bound-group Feishu conversations already stage uploaded files under `projects/<p
 
 - **`## 1. Tech Stack & Dependency Allowlist` -> `Approved Production Dependencies`**:
   - Add self-contained read-only document-parsing primitives powering the bundled `skills/workflow/local-docs/` skill for internal `pi-durable` agents (`Orchestrator` and `Subagent`):
-    - `unpdf` and `@napi-rs/canvas` (PDF metadata/bookmarks, paged text extraction, embedded image extraction, and in-process Skia PDF page-to-PNG rasterization with offline CJK CMap/standard-font assets and zero host Poppler dependency).
+    - `unpdf` and `@napi-rs/canvas` (PDF metadata/bookmarks, paged text extraction, embedded image extraction, and in-process Skia PDF page-to-PNG rasterization with system-font CJK support and zero host Poppler or network dependency).
     - `exceljs` (`.xlsx` / `.csv` worksheet structure, merged-cell resolution, cell values, and formulas).
     - `mammoth` (`.docx` clean text/HTML extraction and embedded image extraction).
     - `jszip` and `fast-xml-parser` (`.pptx` slide/speaker-note extraction and general OOXML `.docx`/`.xlsx`/`.pptx` archive XML inspection).
