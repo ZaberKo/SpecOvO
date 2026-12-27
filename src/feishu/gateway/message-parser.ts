@@ -1,4 +1,8 @@
-import type { FeishuIncomingMessageEvent } from "../types.js";
+import type {
+  FeishuIncomingMessageEvent,
+  ParsedFeishuAttachmentRef,
+  ParsedFeishuSegment,
+} from "../types.js";
 
 export function formatBotMention(botName?: string): string {
   const trimmed = botName?.trim();
@@ -27,46 +31,469 @@ export interface ParsedFeishuMessageContent {
   rawText: string;
   cleanText: string;
   isBotMention: boolean;
+  segments: ParsedFeishuSegment[];
+  attachments: ParsedFeishuAttachmentRef[];
+}
+
+const MAX_RESOURCE_KEY_LENGTH = 512;
+
+/**
+ * Validates a Feishu resource key (`image_key` / `file_key`), rejecting empty values,
+ * path separators (`/`, `\`), parent traversal (`..`), whitespace, or control characters.
+ */
+export function isValidFeishuResourceKey(value: unknown): value is string {
+  if (typeof value !== "string") {
+    return false;
+  }
+  if (value.length === 0 || value.length > MAX_RESOURCE_KEY_LENGTH) {
+    return false;
+  }
+  if (
+    value.includes("/") ||
+    value.includes("\\") ||
+    value.includes("..") ||
+    /\s/.test(value) ||
+    /[\x00-\x1f\x7f]/.test(value)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Normalizes a Feishu-supplied `file_name` without synthesizing placeholder names.
+ */
+export function sanitizeFeishuOriginalName(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const cleaned = value.replace(/\0/g, "").trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  return value as Record<string, unknown>;
+}
+
+interface ResolvedPostPayload {
+  readonly title?: string;
+  readonly content: readonly unknown[];
+  readonly files: readonly unknown[];
+}
+
+function looksLikePostLocaleBody(record: Record<string, unknown>): boolean {
+  return (
+    Array.isArray(record.content) ||
+    Array.isArray(record.files) ||
+    (typeof record.title === "string" && record.title.trim().length > 0)
+  );
+}
+
+function pickPostLocaleContainer(root: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (looksLikePostLocaleBody(root)) {
+    return root;
+  }
+  for (const preferredLocale of ["zh_cn", "en_us", "ja_jp"]) {
+    const candidate = asRecord(root[preferredLocale]);
+    if (candidate && looksLikePostLocaleBody(candidate)) {
+      return candidate;
+    }
+  }
+  for (const value of Object.values(root)) {
+    const candidate = asRecord(value);
+    if (candidate && looksLikePostLocaleBody(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function resolvePostPayload(parsed: Record<string, unknown>): ResolvedPostPayload {
+  const postWrapper = asRecord(parsed.post);
+  const searchRoot = postWrapper ?? parsed;
+  const body = pickPostLocaleContainer(searchRoot);
+
+  const title =
+    typeof body?.title === "string" && body.title.replace(/\0/g, "").trim().length > 0
+      ? body.title.replace(/\0/g, "").trim()
+      : undefined;
+
+  const content = Array.isArray(body?.content) ? body.content : [];
+
+  const files: unknown[] = [];
+  const pushFiles = (candidate: unknown): void => {
+    if (Array.isArray(candidate)) {
+      files.push(...candidate);
+    }
+  };
+  if (body) {
+    pushFiles(body.files);
+  }
+  if (postWrapper && postWrapper !== body) {
+    pushFiles(postWrapper.files);
+  }
+  if (parsed !== body && parsed !== postWrapper) {
+    pushFiles(parsed.files);
+  }
+
+  return {
+    ...(title ? { title } : {}),
+    content,
+    files,
+  };
+}
+
+function matchesBotIdentity(
+  candidateId: string | undefined,
+  candidateName: string | undefined,
+  normalizedBotId: string | undefined,
+): boolean {
+  const cleanId = candidateId?.trim();
+  if (normalizedBotId !== undefined && normalizedBotId.length > 0) {
+    return cleanId === normalizedBotId;
+  }
+  return Boolean(
+    cleanId?.toLowerCase().includes("bot") ||
+      candidateName?.toLowerCase().includes("bot") ||
+      candidateName?.toLowerCase().includes("specovo"),
+  );
+}
+
+function cleanTextFragment(
+  text: string,
+  matchedMentionKeys: ReadonlySet<string>,
+  stripPlainAtBot: boolean,
+): string {
+  let cleaned = text.replace(/\0/g, "");
+  for (const key of matchedMentionKeys) {
+    cleaned = cleaned.split(key).join(" ");
+  }
+  if (stripPlainAtBot) {
+    cleaned = cleaned.replace(/^\s*@bot\b[:\s,]*/i, "");
+  }
+  let inCodeFence = false;
+  const lines = cleaned.split("\n").map((line) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      inCodeFence = !inCodeFence;
+      return trimmed;
+    }
+    if (inCodeFence) {
+      return line;
+    }
+    return line.replace(/[ \t]{2,}/g, " ").trim();
+  });
+  return lines.join("\n").trim();
+}
+
+function formatLinkNode(record: Record<string, unknown>): string {
+  const text = typeof record.text === "string" ? record.text.replace(/\0/g, "") : "";
+  const href = typeof record.href === "string" ? record.href.replace(/\0/g, "").trim() : "";
+  if (href && text && text.trim() !== href) {
+    return `[${text}](${href})`;
+  }
+  if (text) {
+    return text;
+  }
+  return href;
+}
+
+function formatCodeBlockNode(record: Record<string, unknown>): string {
+  const code = typeof record.text === "string" ? record.text.replace(/\0/g, "") : "";
+  const lang = typeof record.language === "string" ? record.language.replace(/\0/g, "").trim() : "";
+  if (!code) {
+    return "";
+  }
+  return `\`\`\`${lang}\n${code}\n\`\`\``;
+}
+
+function renderInlinePostNodeText(record: Record<string, unknown>): string {
+  const tag = typeof record.tag === "string" ? record.tag.trim().toLowerCase() : "";
+  switch (tag) {
+    case "a":
+      return formatLinkNode(record);
+    case "code": {
+      const text = typeof record.text === "string" ? record.text.replace(/\0/g, "") : "";
+      return text ? `\`${text}\`` : "";
+    }
+    case "code_block":
+    case "pre":
+      return formatCodeBlockNode(record);
+    case "br":
+      return "\n";
+    case "hr":
+      return "\n---\n";
+    case "md":
+    case "lark_md": {
+      if (typeof record.text === "string") {
+        return record.text.replace(/\0/g, "");
+      }
+      if (typeof record.content === "string") {
+        return record.content.replace(/\0/g, "");
+      }
+      return "";
+    }
+    case "at": {
+      const userName = typeof record.user_name === "string" ? record.user_name.replace(/\0/g, "").trim() : "";
+      return userName ? `@${userName}` : "";
+    }
+    default:
+      if (typeof record.text === "string") {
+        return record.text.replace(/\0/g, "");
+      }
+      return "";
+  }
 }
 
 export function extractPostPlainText(parsed: Record<string, unknown>): string {
-  const blocks: unknown[] = [];
-  if (Array.isArray(parsed.content)) {
-    blocks.push(...parsed.content);
-  } else {
-    for (const localeVal of Object.values(parsed)) {
-      if (
-        localeVal &&
-        typeof localeVal === "object" &&
-        Array.isArray((localeVal as { content?: unknown }).content)
-      ) {
-        blocks.push(...((localeVal as { content: unknown[] }).content));
-        break;
-      }
-    }
-  }
+  const resolved = resolvePostPayload(parsed);
   const parts: string[] = [];
-  for (const paragraph of blocks) {
+  if (resolved.title) {
+    parts.push(resolved.title);
+  }
+  for (const paragraph of resolved.content) {
     if (!Array.isArray(paragraph)) {
       continue;
     }
     const lineParts: string[] = [];
     for (const node of paragraph) {
-      if (!node || typeof node !== "object") {
+      const record = asRecord(node);
+      if (!record) {
         continue;
       }
-      const record = node as Record<string, unknown>;
-      if (typeof record.text === "string") {
-        lineParts.push(record.text);
-      } else if (record.tag === "at" && typeof record.user_name === "string") {
-        lineParts.push(`@${record.user_name}`);
+      const tag = typeof record.tag === "string" ? record.tag.trim().toLowerCase() : "";
+      if (tag === "img" || tag === "media") {
+        continue;
+      }
+      const rendered = renderInlinePostNodeText(record);
+      if (rendered) {
+        lineParts.push(rendered);
       }
     }
-    if (lineParts.length > 0) {
-      parts.push(lineParts.join(""));
+    const joined = lineParts.join("");
+    if (joined.trim().length > 0) {
+      parts.push(joined);
     }
   }
-  return parts.join("\n").trim();
+  return parts.join("\n").replace(/\0/g, "").trim();
+}
+
+interface ParsedPostResult {
+  readonly rawText: string;
+  readonly cleanText: string;
+  readonly isBotMention: boolean;
+  readonly segments: ParsedFeishuSegment[];
+  readonly attachments: ParsedFeishuAttachmentRef[];
+}
+
+function parsePostMessageContent(
+  parsed: Record<string, unknown>,
+  matchedMentionKeys: ReadonlySet<string>,
+  initialIsBotMention: boolean,
+  normalizedBotId: string | undefined,
+): ParsedPostResult {
+  const resolved = resolvePostPayload(parsed);
+  const segments: ParsedFeishuSegment[] = [];
+  const attachments: ParsedFeishuAttachmentRef[] = [];
+  const seenFileKeys = new Set<string>();
+  const rawParagraphs: string[] = [];
+
+  let isBotMention = initialIsBotMention;
+  let currentCleanBuffer = "";
+
+  const flushCleanBuffer = (): void => {
+    const cleaned = cleanTextFragment(
+      currentCleanBuffer,
+      matchedMentionKeys,
+      isBotMention && !normalizedBotId,
+    );
+    currentCleanBuffer = "";
+    if (cleaned.length > 0) {
+      segments.push({ kind: "text", text: cleaned });
+    }
+  };
+
+  const appendCleanText = (fragment: string): void => {
+    if (!fragment) {
+      return;
+    }
+    currentCleanBuffer += fragment;
+  };
+
+  if (resolved.title) {
+    rawParagraphs.push(resolved.title);
+    appendCleanText(resolved.title);
+  }
+
+  for (const paragraph of resolved.content) {
+    if (!Array.isArray(paragraph)) {
+      continue;
+    }
+    const rawLineParts: string[] = [];
+    let wroteParagraphBreak = false;
+    const ensureParagraphBreak = (): void => {
+      if (!wroteParagraphBreak && currentCleanBuffer.length > 0 && !currentCleanBuffer.endsWith("\n")) {
+        currentCleanBuffer += "\n";
+      }
+      wroteParagraphBreak = true;
+    };
+
+    for (const node of paragraph) {
+      const record = asRecord(node);
+      if (!record) {
+        continue;
+      }
+      const tag = typeof record.tag === "string" ? record.tag.trim().toLowerCase() : "";
+
+      if (tag === "img") {
+        const imageKey = record.image_key;
+        if (isValidFeishuResourceKey(imageKey)) {
+          flushCleanBuffer();
+          const ref: ParsedFeishuAttachmentRef = {
+            sourceType: "image",
+            resourceKey: imageKey,
+          };
+          attachments.push(ref);
+          segments.push({
+            kind: "attachment",
+            sourceType: "image",
+            resourceKey: imageKey,
+          });
+        }
+        continue;
+      }
+
+      if (tag === "media") {
+        const fileKey = record.file_key;
+        if (isValidFeishuResourceKey(fileKey)) {
+          const originalName = sanitizeFeishuOriginalName(record.file_name);
+          flushCleanBuffer();
+          seenFileKeys.add(fileKey);
+          const ref: ParsedFeishuAttachmentRef = {
+            sourceType: "file",
+            resourceKey: fileKey,
+            ...(originalName ? { originalName } : {}),
+          };
+          attachments.push(ref);
+          segments.push({
+            kind: "attachment",
+            sourceType: "file",
+            resourceKey: fileKey,
+            ...(originalName ? { originalName } : {}),
+          });
+        }
+        continue;
+      }
+
+      if (tag === "at") {
+        const candidateId =
+          (typeof record.open_id === "string" ? record.open_id : undefined) ??
+          (typeof record.user_id === "string" ? record.user_id : undefined) ??
+          (typeof record.id === "string" ? record.id : undefined);
+        const userName =
+          typeof record.user_name === "string" ? record.user_name.replace(/\0/g, "").trim() : undefined;
+        const rendered = userName ? `@${userName}` : candidateId ? `@${candidateId}` : "@bot";
+        rawLineParts.push(rendered);
+
+        if (matchesBotIdentity(candidateId, userName, normalizedBotId)) {
+          isBotMention = true;
+          // Strip matched bot mention cleanly from text segments.
+          if (currentCleanBuffer.length > 0 && !/\s$/.test(currentCleanBuffer)) {
+            currentCleanBuffer += " ";
+          }
+        } else if (userName) {
+          ensureParagraphBreak();
+          appendCleanText(`@${userName}`);
+        }
+        continue;
+      }
+
+      const rendered = renderInlinePostNodeText(record);
+      if (rendered) {
+        rawLineParts.push(rendered);
+        ensureParagraphBreak();
+        appendCleanText(rendered);
+      }
+    }
+
+    const rawLine = rawLineParts.join("");
+    if (rawLine.trim().length > 0) {
+      rawParagraphs.push(rawLine);
+    }
+  }
+
+  // Check plain `@bot` mention fallback across accumulated text when botOpenId is unset.
+  const rawText = rawParagraphs.join("\n").replace(/\0/g, "").trim();
+  if (!isBotMention && !normalizedBotId && /(?:^|\s)@bot\b/i.test(rawText)) {
+    isBotMention = true;
+  }
+
+  flushCleanBuffer();
+
+  // If plain `@bot` was detected mid-post after an earlier text segment was flushed, strip it from text segments.
+  if (isBotMention && !normalizedBotId) {
+    for (let index = 0; index < segments.length; index += 1) {
+      const seg = segments[index];
+      if (seg?.kind !== "text") {
+        continue;
+      }
+      const stripped = seg.text.replace(/^\s*@bot\b[:\s,]*/i, "").trim();
+      if (stripped !== seg.text) {
+        if (stripped.length > 0) {
+          segments[index] = { kind: "text", text: stripped };
+        } else {
+          segments.splice(index, 1);
+          index -= 1;
+        }
+      }
+    }
+  }
+
+  // Append top-level / locale-level `post.files` after body content.
+  for (const fileEntry of resolved.files) {
+    const fileRecord = asRecord(fileEntry);
+    if (!fileRecord) {
+      continue;
+    }
+    if (fileRecord.is_folder === true) {
+      continue;
+    }
+    const fileKey = fileRecord.file_key;
+    if (!isValidFeishuResourceKey(fileKey) || seenFileKeys.has(fileKey)) {
+      continue;
+    }
+    seenFileKeys.add(fileKey);
+    const originalName = sanitizeFeishuOriginalName(fileRecord.file_name);
+    const ref: ParsedFeishuAttachmentRef = {
+      sourceType: "file",
+      resourceKey: fileKey,
+      ...(originalName ? { originalName } : {}),
+    };
+    attachments.push(ref);
+    segments.push({
+      kind: "attachment",
+      sourceType: "file",
+      resourceKey: fileKey,
+      ...(originalName ? { originalName } : {}),
+    });
+  }
+
+  const cleanText = segments
+    .filter((segment): segment is { readonly kind: "text"; readonly text: string } => segment.kind === "text")
+    .map((segment) => segment.text)
+    .join("\n")
+    .trim();
+
+  return {
+    rawText,
+    cleanText,
+    isBotMention,
+    segments,
+    attachments,
+  };
 }
 
 export function parseFeishuMessageContent(
@@ -81,21 +508,18 @@ export function parseFeishuMessageContent(
   },
   botOpenId?: string,
 ): ParsedFeishuMessageContent {
-  let rawText = "";
-  const rawContent = input.content ?? "";
-  try {
-    const parsed = JSON.parse(rawContent) as Record<string, unknown>;
-    if (typeof parsed.text === "string") {
-      rawText = parsed.text;
-    } else if (input.messageType === "post") {
-      rawText = extractPostPlainText(parsed);
-    }
-  } catch {
-    rawText = rawContent;
-  }
+  const messageType = input.messageType?.trim().toLowerCase() ?? "";
 
-  // Strip ASCII NUL bytes while preserving normal whitespace/newlines.
-  rawText = rawText.replace(/\0/g, "").trim();
+  // Voice bubbles (`message_type: "audio"`) are ignored with zero attachments.
+  if (messageType === "audio") {
+    return {
+      rawText: "",
+      cleanText: "",
+      isBotMention: false,
+      segments: [],
+      attachments: [],
+    };
+  }
 
   const mentions = input.mentions ?? [];
   const normalizedBotId = botOpenId?.trim();
@@ -107,22 +531,93 @@ export function parseFeishuMessageContent(
       typeof mention.id === "string"
         ? mention.id.trim()
         : mention.id?.open_id?.trim();
-    const matchesConfiguredBot =
-      normalizedBotId !== undefined && normalizedBotId.length > 0
-        ? mentionOpenId === normalizedBotId
-        : Boolean(
-            mentionOpenId?.includes("bot") ||
-              mention.name?.toLowerCase().includes("bot") ||
-              mention.name?.toLowerCase().includes("specovo"),
-          );
-
-    if (matchesConfiguredBot) {
+    if (matchesBotIdentity(mentionOpenId, mention.name, normalizedBotId)) {
       isBotMention = true;
       if (mention.key) {
         matchedMentionKeys.add(mention.key);
       }
     }
   }
+
+  const rawContent = input.content ?? "";
+  let parsedJson: Record<string, unknown> | undefined;
+  try {
+    const candidate: unknown = JSON.parse(rawContent);
+    parsedJson = asRecord(candidate);
+  } catch {
+    parsedJson = undefined;
+  }
+
+  if (messageType === "image") {
+    const imageKey = parsedJson?.image_key;
+    if (isValidFeishuResourceKey(imageKey)) {
+      const ref: ParsedFeishuAttachmentRef = {
+        sourceType: "image",
+        resourceKey: imageKey,
+      };
+      return {
+        rawText: "",
+        cleanText: "",
+        isBotMention,
+        segments: [{ kind: "attachment", sourceType: "image", resourceKey: imageKey }],
+        attachments: [ref],
+      };
+    }
+    return {
+      rawText: "",
+      cleanText: "",
+      isBotMention,
+      segments: [],
+      attachments: [],
+    };
+  }
+
+  if (messageType === "file") {
+    if (parsedJson && parsedJson.is_folder !== true && isValidFeishuResourceKey(parsedJson.file_key)) {
+      const fileKey = parsedJson.file_key;
+      const originalName = sanitizeFeishuOriginalName(parsedJson.file_name);
+      const ref: ParsedFeishuAttachmentRef = {
+        sourceType: "file",
+        resourceKey: fileKey,
+        ...(originalName ? { originalName } : {}),
+      };
+      return {
+        rawText: "",
+        cleanText: "",
+        isBotMention,
+        segments: [
+          {
+            kind: "attachment",
+            sourceType: "file",
+            resourceKey: fileKey,
+            ...(originalName ? { originalName } : {}),
+          },
+        ],
+        attachments: [ref],
+      };
+    }
+    return {
+      rawText: "",
+      cleanText: "",
+      isBotMention,
+      segments: [],
+      attachments: [],
+    };
+  }
+
+  if (messageType === "post" && parsedJson) {
+    return parsePostMessageContent(parsedJson, matchedMentionKeys, isBotMention, normalizedBotId);
+  }
+
+  let rawText = "";
+  if (parsedJson && typeof parsedJson.text === "string") {
+    rawText = parsedJson.text;
+  } else if (!parsedJson) {
+    rawText = rawContent;
+  }
+
+  // Strip ASCII NUL bytes while preserving normal whitespace/newlines.
+  rawText = rawText.replace(/\0/g, "").trim();
 
   // Support plain `@Bot` prefix when `botOpenId` is unset in deterministic fixtures.
   if (!isBotMention && !normalizedBotId && /(?:^|\s)@bot\b/i.test(rawText)) {
@@ -142,6 +637,8 @@ export function parseFeishuMessageContent(
     rawText,
     cleanText,
     isBotMention,
+    segments: cleanText.length > 0 ? [{ kind: "text", text: cleanText }] : [],
+    attachments: [],
   };
 }
 

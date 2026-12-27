@@ -171,6 +171,32 @@ export interface FeishuProjectStoreAdapter {
 }
 
 /**
+ * Feishu attachment resource source type (`im.v1.messageResource.get` `params.type`).
+ */
+export type FeishuAttachmentSourceType = "image" | "file";
+
+/**
+ * Validated Feishu attachment reference extracted from `image`, `file`, or `post` payloads.
+ */
+export interface ParsedFeishuAttachmentRef {
+  readonly sourceType: FeishuAttachmentSourceType;
+  readonly resourceKey: string;
+  readonly originalName?: string;
+}
+
+/**
+ * Ordered text/attachment segment parsed from a Feishu message payload.
+ */
+export type ParsedFeishuSegment =
+  | { readonly kind: "text"; readonly text: string }
+  | {
+      readonly kind: "attachment";
+      readonly sourceType: FeishuAttachmentSourceType;
+      readonly resourceKey: string;
+      readonly originalName?: string;
+    };
+
+/**
  * Routed sub-thread Orchestrator turn payload emitted by the Feishu router.
  */
 export interface RoutedOrchestratorTurn {
@@ -180,7 +206,13 @@ export interface RoutedOrchestratorTurn {
   /** Raw Feishu `thread_id` (`omt_xxx`) when provided on the incoming event. */
   feishuThreadId?: string;
   rootMessageId: string;
+  /** Raw Feishu `parent_id` when the incoming message replies to or quotes another message. */
+  parentMessageId?: string;
   messageId: string;
+  /** Raw Feishu `message_type` (`text`, `post`, `image`, `file`, etc.). */
+  messageType?: string;
+  /** Raw Feishu JSON `content` string for downstream multimodal assembly. */
+  rawContent?: string;
   /** Authoritative Feishu server timestamp in milliseconds when available. */
   createTimeMs?: number;
   senderId: string;
@@ -191,6 +223,10 @@ export interface RoutedOrchestratorTurn {
   isNewThread?: boolean;
   text: string;
   rawText: string;
+  /** Ordered interleaved text and attachment segments parsed from the incoming message. */
+  segments?: readonly ParsedFeishuSegment[];
+  /** True when the incoming message contains at least one validated image or file attachment. */
+  hasAttachments?: boolean;
   timestamp: string;
 }
 
