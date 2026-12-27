@@ -621,7 +621,10 @@ export function createSpecovoWorkflowRuntime(
       chatId: project.chatId,
       replyToMessageId: input.replyToMessageId,
       rootMessageId,
-      turnMessageId: input.replyToMessageId,
+      // Do NOT pass `turnMessageId` (`pi-durable` `requestId`) on synthetic recovery wakes:
+      // when `missedMessages` is empty (Variant B), `replyToMessageId` is the pre-crash user
+      // `messageId` already admitted in `pi-durable`, which would otherwise collide and drop
+      // `[System Recovery Notice]`.
       envMessageId: input.replyToMessageId,
       senderId: input.senderId,
       ...(input.senderName ? { senderName: input.senderName } : {}),

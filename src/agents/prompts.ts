@@ -398,7 +398,13 @@ export function buildApprovalVerifiedWakePrompt(
       ? `checkedItems: ${JSON.stringify(options.checkedItems)}`
       : 'checkedItems: []';
   const overrideLabel = options.isRedOverride ? ' (blocking findings overridden)' : '';
-  const approvedByDisplay = options.approvedByName.trim() || options.approvedById.trim();
+  const rawApprovedByName = options.approvedByName.trim();
+  const approvedByDisplay =
+    rawApprovedByName &&
+    rawApprovedByName !== options.approvedById.trim() &&
+    !/^(?:ou|om|on|oc|cli)_[A-Za-z0-9_-]+$/.test(rawApprovedByName)
+      ? rawApprovedByName
+      : 'a project member';
   const instruction =
     options.phase === 'plan'
       ? `Instruction: Plan Review was approved${overrideLabel} by ${approvedByDisplay}. Honor any recent in-thread instructions or \`MEMORY.md\` conventions: if \`spec/changes/${options.workflowSlug}/tasks.md\` is omitted (zero-code change), read and follow \`spec-sync\`; otherwise read and follow \`spec-apply\`.`

@@ -1192,4 +1192,129 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       await runtime.dispose();
     }
   }, 25_000);
+
+  it('6) Variant B crash recovery with 0 missed offline messages does not collide with pre-crash pi-durable requestId and invokes the LLM with [System Recovery Notice]', async () => {
+    const faux = fauxProvider({
+      provider: 'faux-mm-6',
+      models: [{ id: 'faux-mm-vision', input: ['text', 'image'] }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const { store } = await setupProjectWorkspace('zeta', 'faux-mm-6', 'faux-mm-vision');
+    const feishu = createMockFeishuClient();
+    feishu.setDefaultReplyThreadId('omt_varb_1');
+
+    const baseNowMs = 1_766_900_000_000;
+    let llmCallCount = 0;
+    const seenPrompts: string[] = [];
+
+    faux.setResponses([
+      (ctx) => {
+        llmCallCount += 1;
+        seenPrompts.push(userMessageToText(getLastUserMessage(ctx)));
+        return fauxAssistantMessage('Committed initial turn om_10.');
+      },
+      (ctx) => {
+        llmCallCount += 1;
+        seenPrompts.push(userMessageToText(getLastUserMessage(ctx)));
+        return fauxAssistantMessage('Resumed cleanly after Variant B crash.');
+      },
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store,
+      getClient: () => feishu.client,
+      models,
+      bashExecutor: noopBashExecutor,
+      useHerdrSupervisor: false,
+      lazyChangeIntake: true,
+      getBotOpenId: () => 'ou_bot_specovo',
+      getBotName: () => 'SpecOvO',
+      now: () => new Date(baseNowMs),
+    });
+
+    const botControl = new BotControlServer({
+      store,
+      configPanel: {} as never,
+      dashboard: {} as never,
+    });
+    const botSessions = new FeishuBotSessionManager({
+      store,
+      models,
+      botControl,
+      getClient: () => feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+
+    try {
+      // 1. Live user turn `om_10` commits with `requestId: "om_10"` in `pi-durable` and cursor at `om_10`.
+      await runtime.handleRoutedTurn({
+        projectId: 'zeta',
+        chatId: 'oc_group_zeta',
+        threadId: 'omt_varb_1',
+        feishuThreadId: 'omt_varb_1',
+        rootMessageId: 'om_10',
+        messageId: 'om_10',
+        createTimeMs: baseNowMs,
+        senderId: 'ou_zaber',
+        senderName: 'Zaber',
+        senderRole: 'Maintainer',
+        isBotMention: true,
+        isNewThread: true,
+        text: 'Start implementing feature X',
+        rawText: '@SpecOvO Start implementing feature X',
+        timestamp: new Date(baseNowMs).toISOString(),
+      });
+      expect(llmCallCount).toBe(1);
+      expect(store.readThreadCursor('zeta', 'omt_varb_1')?.lastMessageId).toBe('om_10');
+
+      // 2. Simulate daemon crash leaving a zombie stream in `run/active-streams.json` with 0 new offline messages.
+      store.upsertActiveStream({
+        key: 'bound_group:zeta:omt_varb_1',
+        scope: 'bound_group',
+        projectId: 'zeta',
+        threadId: 'omt_varb_1',
+        chatId: 'oc_group_zeta',
+        cardId: 'card_zombie_varb',
+        messageId: 'om_bot_zombie_1',
+        lastSequence: 3,
+        startedAt: new Date(baseNowMs).toISOString(),
+        updatedAt: new Date(baseNowMs + 1000).toISOString(),
+      });
+      feishu.threadListItems.set('omt_varb_1', [
+        {
+          message_id: 'om_10',
+          root_id: 'om_10',
+          thread_id: 'omt_varb_1',
+          msg_type: 'text',
+          create_time: String(baseNowMs),
+          sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
+          body: { content: JSON.stringify({ text: 'Start implementing feature X' }) },
+        },
+      ]);
+
+      const summary = await runStartupCrashAndOfflineRecovery({
+        store,
+        runtime,
+        botSessions,
+        getClient: () => feishu.client,
+        activeProjectIds: ['zeta'],
+        getBotOpenId: () => 'ou_bot_specovo',
+        getBotName: () => 'SpecOvO',
+        now: () => new Date(baseNowMs + 30_000),
+      });
+
+      expect(summary.sealedZombieCards).toBe(1);
+      expect(summary.wokenBoundThreads).toBe(1);
+      // Must genuinely invoke the LLM a 2nd time with `[System Recovery Notice]` (not deduplicate against `om_10`)!
+      expect(llmCallCount).toBe(2);
+      expect(seenPrompts[1]).toContain('[System Recovery Notice]');
+      expect(seenPrompts[1]).toContain('<interrupted_state');
+      expect(seenPrompts[1]).not.toContain('<missed_messages>');
+    } finally {
+      await botSessions.dispose();
+      await botControl.close();
+      await runtime.dispose();
+    }
+  }, 25_000);
 });

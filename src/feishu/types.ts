@@ -282,6 +282,7 @@ export type MessageRouteOutcome =
       turn: RoutedOrchestratorTurn;
     }
   | { kind: "logged_main_group_chatter"; messageId: string }
+  | { kind: "ignored_unsupported_or_empty"; messageId: string }
   | { kind: "blocked_pre_init_member"; messageId: string; threadId: string; replyMessageId?: string }
   | { kind: "ignored_non_member"; messageId: string; senderId: string }
   | { kind: "routed_to_orchestrator"; turn: RoutedOrchestratorTurn };

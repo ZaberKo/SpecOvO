@@ -406,7 +406,64 @@ describe("FeishuThreadRouter multimodal bound-group routing", () => {
       segments: [{ kind: "attachment", sourceType: "image", resourceKey: "img_v3_thread_2" }],
     });
 
-    // 4. Bot DM remains text-only untouched
+    // 4. Active-thread audio voice bubble, is_folder: true file, and empty text are ignored cleanly
+    const inThreadAudio: FeishuIncomingMessageEvent = {
+      event_id: "evt_thread_audio",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_maint" } },
+      message: {
+        message_id: "om_thread_audio_3",
+        root_id: "om_quote_root_1",
+        parent_id: "om_quote_root_1",
+        chat_id: "oc_alpha",
+        chat_type: "group",
+        message_type: "audio",
+        content: JSON.stringify({ file_key: "file_v3_audio_ignored", duration: 4000 }),
+      },
+    };
+    expect((await router.handleIncomingEvent(inThreadAudio)).kind).toBe(
+      "ignored_unsupported_or_empty",
+    );
+
+    const inThreadFolderFile: FeishuIncomingMessageEvent = {
+      event_id: "evt_thread_folder",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_maint" } },
+      message: {
+        message_id: "om_thread_folder_4",
+        root_id: "om_quote_root_1",
+        parent_id: "om_quote_root_1",
+        chat_id: "oc_alpha",
+        chat_type: "group",
+        message_type: "file",
+        content: JSON.stringify({
+          file_key: "file_v3_folder_ignored",
+          file_name: "design-assets",
+          is_folder: true,
+        }),
+      },
+    };
+    expect((await router.handleIncomingEvent(inThreadFolderFile)).kind).toBe(
+      "ignored_unsupported_or_empty",
+    );
+
+    const inThreadEmptyText: FeishuIncomingMessageEvent = {
+      event_id: "evt_thread_empty",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_member" } },
+      message: {
+        message_id: "om_thread_empty_5",
+        root_id: "om_quote_root_1",
+        parent_id: "om_quote_root_1",
+        chat_id: "oc_alpha",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "   " }),
+      },
+    };
+    expect((await router.handleIncomingEvent(inThreadEmptyText)).kind).toBe(
+      "ignored_unsupported_or_empty",
+    );
+    expect(turns).toHaveLength(2);
+
+    // 5. Bot DM remains text-only untouched
     const dmEvent: FeishuIncomingMessageEvent = {
       event_id: "evt_dm_1",
       sender: { sender_type: "user", sender_id: { open_id: "ou_maint" } },

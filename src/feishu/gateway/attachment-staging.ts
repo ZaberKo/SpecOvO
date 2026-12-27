@@ -100,7 +100,10 @@ let defaultNodeImageProcessorPromise: Promise<ImageProcessor> | undefined;
 
 async function getDefaultNodeImageProcessor(): Promise<ImageProcessor> {
   if (!defaultNodeImageProcessorPromise) {
-    defaultNodeImageProcessorPromise = createNodePiImages();
+    defaultNodeImageProcessorPromise = createNodePiImages().catch((err) => {
+      defaultNodeImageProcessorPromise = undefined;
+      throw err;
+    });
   }
   return defaultNodeImageProcessorPromise;
 }

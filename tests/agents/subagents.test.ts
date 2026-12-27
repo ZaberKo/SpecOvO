@@ -904,7 +904,7 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     expect(redOverrideWake).toContain('isRedOverride: true');
     expect(redOverrideWake).toContain('(blocking findings overridden)');
 
-    // When approvedByName falls back to a raw open_id, never duplicate in parentheses
+    // When approvedByName is empty or falls back to a raw open_id, scrub the raw ID completely
     const fallbackIdWake = buildApprovalVerifiedWakePrompt({
       phase: 'plan',
       workflowSlug: 'fix-csv',
@@ -912,8 +912,19 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       approvedById: 'ou_fallback_99',
       revisionRound: 1,
     });
-    expect(fallbackIdWake).toContain('approvedBy: ou_fallback_99');
-    expect(fallbackIdWake).not.toContain('(ou_fallback_99)');
+    expect(fallbackIdWake).toContain('approvedBy: a project member');
+    expect(fallbackIdWake).toContain('approved by a project member');
+    expect(fallbackIdWake).not.toContain('ou_fallback_99');
+
+    const emptyNameWake = buildApprovalVerifiedWakePrompt({
+      phase: 'acceptance',
+      workflowSlug: 'fix-csv',
+      approvedByName: '',
+      approvedById: 'ou_empty_88',
+      revisionRound: 1,
+    });
+    expect(emptyNameWake).toContain('approvedBy: a project member');
+    expect(emptyNameWake).not.toContain('ou_empty_88');
 
     expect(
       buildReviewDocCommentsTurnContext({

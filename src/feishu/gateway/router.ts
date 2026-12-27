@@ -581,6 +581,29 @@ export class FeishuThreadRouter {
       return { kind: "ignored_non_member", messageId, senderId };
     }
 
+    const rawParentId = event.message.parent_id?.trim() || undefined;
+    const messageType = event.message.message_type?.trim() || undefined;
+    const normalizedMessageType = messageType?.toLowerCase() ?? "";
+    const effectiveThreadRootId =
+      rawRootId ?? (existingCanonicalThreadId ? roots.get(existingCanonicalThreadId) : undefined);
+    const isExplicitQuote = Boolean(
+      rawParentId &&
+        rawParentId !== messageId &&
+        (!existingCanonicalThreadId || rawParentId !== effectiveThreadRootId),
+    );
+    const hasDeliverableContent =
+      parsed.cleanText.trim().length > 0 ||
+      parsed.attachments.length > 0 ||
+      isExplicitQuote;
+
+    if (
+      normalizedMessageType === "audio" ||
+      (normalizedMessageType === "file" && parsed.attachments.length === 0) ||
+      !hasDeliverableContent
+    ) {
+      return { kind: "ignored_unsupported_or_empty", messageId };
+    }
+
     const { canonicalThreadId, rootMessageId } = this.resolveOrBindThread(
       aliases,
       roots,
@@ -590,8 +613,6 @@ export class FeishuThreadRouter {
       messageId,
     );
 
-    const rawParentId = event.message.parent_id?.trim() || undefined;
-    const messageType = event.message.message_type?.trim() || undefined;
     const turn: RoutedOrchestratorTurn = {
       projectId,
       chatId,
