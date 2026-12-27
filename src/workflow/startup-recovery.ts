@@ -200,6 +200,7 @@ function extractParsedOfflineItem(
   item: FeishuListedMessageItem,
   botOpenId: string | undefined,
   allowAttachmentsAndQuotes: boolean,
+  fallbackRootMessageId?: string,
 ):
   | {
       readonly text: string;
@@ -224,7 +225,7 @@ function extractParsedOfflineItem(
   );
   const clean = (parsed.cleanText || parsed.rawText).trim();
   const msgId = item.message_id?.trim() ?? '';
-  const rootId = item.root_id?.trim() || undefined;
+  const rootId = item.root_id?.trim() || fallbackRootMessageId?.trim() || undefined;
   const parentId = item.parent_id?.trim() || undefined;
   const hasExplicitQuote = Boolean(
     allowAttachmentsAndQuotes &&
@@ -421,6 +422,7 @@ async function paginateOfflineWatermarkMessages(params: {
   readonly nowMs: number;
   readonly botOpenId?: string;
   readonly allowAttachmentsAndQuotes?: boolean;
+  readonly fallbackRootMessageId?: string;
   readonly dedupScopeKey: string;
   readonly router?: StartupRecoveryRouterPort;
   readonly onFastForwardHead: (head: SeenWatermarkHeadItem) => void;
@@ -541,6 +543,7 @@ async function paginateOfflineWatermarkMessages(params: {
         item,
         params.botOpenId,
         Boolean(params.allowAttachmentsAndQuotes),
+        params.fallbackRootMessageId,
       );
       if (!extracted) {
         continue;
@@ -638,6 +641,9 @@ async function pollBoundThreadOfflineMessages(params: {
     nowMs: params.nowMs,
     botOpenId: params.botOpenId,
     allowAttachmentsAndQuotes: true,
+    ...(params.fallbackRootMessageId
+      ? { fallbackRootMessageId: params.fallbackRootMessageId }
+      : {}),
     dedupScopeKey: params.project.name,
     router: params.router,
     onFastForwardHead: (head) => {

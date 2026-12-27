@@ -7,8 +7,8 @@ import { pipeline } from "node:stream/promises";
 import type { Api, ImageContent, Model, TextContent } from "@earendil-works/pi-ai";
 import type { UserInput } from "@earendil-works/pi-durable";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
-import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { imageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
+import { getSharedNodeImageProcessor } from "../../agents/images.js";
 import type {
   FeishuAttachmentSourceType,
   FeishuSdkClient,
@@ -95,18 +95,6 @@ const CONTENT_TYPE_EXT_MAP: Readonly<Record<string, string>> = {
   "text/css": "css",
   "text/javascript": "js",
 };
-
-let defaultNodeImageProcessorPromise: Promise<ImageProcessor> | undefined;
-
-async function getDefaultNodeImageProcessor(): Promise<ImageProcessor> {
-  if (!defaultNodeImageProcessorPromise) {
-    defaultNodeImageProcessorPromise = createNodePiImages().catch((err) => {
-      defaultNodeImageProcessorPromise = undefined;
-      throw err;
-    });
-  }
-  return defaultNodeImageProcessorPromise;
-}
 
 export interface BotCardSummaryLookupResult {
   readonly markdown: string;
@@ -693,7 +681,7 @@ async function buildAttachmentBlocks(params: {
   if (staged.rasterImage) {
     const openingTag = `<attachment n="${params.n}" kind="image"${originalNameAttr} mime="${escapeXmlAttribute(staged.mime)}" bytes="${staged.fileSize}" path="${escapeXmlAttribute(staged.finalPath)}">`;
     const bytes = await fs.readFile(staged.finalPath);
-    const processor = params.imageProcessor ?? (await getDefaultNodeImageProcessor());
+    const processor = params.imageProcessor ?? (await getSharedNodeImageProcessor());
     const fitted = await fitImage(bytes, staged.mime, imageLimits(params.model), processor);
 
     const blocks: Array<TextContent | ImageContent> = [{ type: "text", text: openingTag }];
