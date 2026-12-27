@@ -1299,6 +1299,20 @@ describe("assembleBoundGroupMultimodalInput & assembleSingleFeishuMessageBlocks"
     expect(cardLinkOnlyParsed.cleanText).toContain("https://acme.feishu.cn/wiki/wikcnABCDEF");
     expect(cardLinkOnlyParsed.cleanText).toContain("https://acme.feishu.cn/base/bascn777");
 
+    // 2b. Deferred container `card_link` is NOT suppressed when an earlier markdown link only shares a URL prefix!
+    const prefixCollisionParsed = parseFeishuMessageContent({
+      messageType: "interactive",
+      content: JSON.stringify({
+        header: { title: { tag: "plain_text", content: "Overview Doc" } },
+        card_link: { url: "https://acme.feishu.cn/docx/abc" },
+        elements: [
+          { tag: "markdown", content: "Appendix: https://acme.feishu.cn/docx/abc/sub" },
+        ],
+      }),
+    });
+    expect(prefixCollisionParsed.cleanText).toContain("https://acme.feishu.cn/docx/abc/sub");
+    expect(prefixCollisionParsed.cleanText).toContain("\nhttps://acme.feishu.cn/docx/abc");
+
     // 3. Upgrade-placeholder-only interactive card yields empty text and is ignored by FeishuThreadRouter
     const routedTurns: RoutedOrchestratorTurn[] = [];
     const router = new FeishuThreadRouter({

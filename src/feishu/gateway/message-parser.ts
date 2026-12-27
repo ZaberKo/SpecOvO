@@ -284,6 +284,59 @@ function extractCardTableLines(
  * `div.extra`, `a`, and `markdown`/`lark_md`/`plain_text`/`text`/`div`/`table` nodes with zero
  * regexes, deduplicating identical URLs and filtering out Feishu's CardKit upgrade placeholder.
  */
+function isUrlTokenBoundaryBefore(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "(" ||
+    ch === "[" ||
+    ch === "<" ||
+    ch === '"' ||
+    ch === "'" ||
+    ch === "|"
+  );
+}
+
+function isUrlTokenBoundaryAfter(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === ")" ||
+    ch === "]" ||
+    ch === ">" ||
+    ch === '"' ||
+    ch === "'" ||
+    ch === "|"
+  );
+}
+
+function containsExactUrlToken(entry: string, url: string): boolean {
+  if (!url) {
+    return false;
+  }
+  let searchFrom = 0;
+  while (searchFrom <= entry.length - url.length) {
+    const idx = entry.indexOf(url, searchFrom);
+    if (idx === -1) {
+      return false;
+    }
+    const before = idx > 0 ? entry[idx - 1] : undefined;
+    const afterIdx = idx + url.length;
+    const after = afterIdx < entry.length ? entry[afterIdx] : undefined;
+    if (isUrlTokenBoundaryBefore(before) && isUrlTokenBoundaryAfter(after)) {
+      return true;
+    }
+    searchFrom = idx + 1;
+  }
+  return false;
+}
+
 export function extractInteractiveCardText(rawCard: unknown): string {
   const collected: string[] = [];
   const emittedUrls = new Set<string>();
@@ -293,7 +346,7 @@ export function extractInteractiveCardText(rawCard: unknown): string {
     if (emittedUrls.has(url)) {
       return true;
     }
-    return collected.some((entry) => entry.includes(url));
+    return collected.some((entry) => containsExactUrlToken(entry, url));
   };
 
   const recordDeferredUrl = (url: string | undefined): void => {

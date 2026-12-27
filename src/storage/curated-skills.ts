@@ -621,7 +621,7 @@ export const LOCAL_DOCS_REQUIRED_LIB_MODULES = [
   'xml.mjs',
 ] as const;
 
-function resolveBundledLocalDocsLibRoot(): string | undefined {
+export function resolveBundledLocalDocsLibRoot(): string | undefined {
   const candidates = [
     path.resolve(BUNDLED_SKILLS_ROOT, '..', 'dist', 'vendor', 'local-docs', 'lib'),
     path.resolve(process.cwd(), 'dist', 'vendor', 'local-docs', 'lib'),
@@ -649,7 +649,7 @@ function stageReadOnlyAssetFileSync(srcPath: string, destPath: string, relativeK
       destStat.isFile() &&
       !destStat.isSymbolicLink() &&
       destStat.size === srcStat.size &&
-      (destStat.ino === srcStat.ino || Math.abs(destStat.mtimeMs - srcStat.mtimeMs) < 1)
+      (destStat.ino === srcStat.ino || Math.abs(destStat.mtimeMs - srcStat.mtimeMs) < 10)
     ) {
       return;
     }
@@ -672,7 +672,12 @@ function stageReadOnlyAssetFileSync(srcPath: string, destPath: string, relativeK
         let cacheReady = false;
         try {
           const cachedStat = fs.lstatSync(cachedPath);
-          if (cachedStat.isFile() && !cachedStat.isSymbolicLink() && cachedStat.size === srcStat.size) {
+          if (
+            cachedStat.isFile() &&
+            !cachedStat.isSymbolicLink() &&
+            cachedStat.size === srcStat.size &&
+            Math.abs(cachedStat.mtimeMs - srcStat.mtimeMs) < 10
+          ) {
             cacheReady = true;
           } else {
             fs.unlinkSync(cachedPath);
@@ -684,6 +689,7 @@ function stageReadOnlyAssetFileSync(srcPath: string, destPath: string, relativeK
           const partPath = `${cachedPath}.part-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
           fs.copyFileSync(srcPath, partPath);
           fs.chmodSync(partPath, 0o644);
+          fs.utimesSync(partPath, srcStat.atime, srcStat.mtime);
           fs.renameSync(partPath, cachedPath);
         }
         fs.linkSync(cachedPath, destPath);
@@ -695,6 +701,7 @@ function stageReadOnlyAssetFileSync(srcPath: string, destPath: string, relativeK
   }
   fs.copyFileSync(srcPath, destPath);
   fs.chmodSync(destPath, 0o644);
+  fs.utimesSync(destPath, srcStat.atime, srcStat.mtime);
 }
 
 function syncDirectoryMirrorSync(

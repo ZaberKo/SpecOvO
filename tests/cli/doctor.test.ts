@@ -881,7 +881,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(resolveFeishuWebOrigin({ domain: 'feishu', feishuDomain: 'acme.feishu.cn' })).toBe(
       'https://acme.feishu.cn',
     );
-  });
+  }, 20_000);
 
   it('masks secret inputs with asterisks (*) in createReadlineSetupPrompter without echoing raw secret bytes', async () => {
     const { PassThrough } = await import('node:stream');

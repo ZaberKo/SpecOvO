@@ -12,7 +12,10 @@ import type {
   ResolvedWorkflowRoleConfig,
   ResolvedWorkflowWebConfig,
 } from '../storage/index.js';
-import { emitCuratedSkillsSync } from '../storage/curated-skills.js';
+import {
+  emitCuratedSkillsSync,
+  resolveBundledLocalDocsLibRoot,
+} from '../storage/curated-skills.js';
 import type { StreamingTurnEventHandler } from '../storage/turn-events.js';
 import type { TaskHerdrSessionController } from './herdr-runtime.js';
 import {
@@ -62,9 +65,7 @@ export function ensurePlatformSkillsStaged(specovoHome: string): StagedPlatformS
   const workflowSentinel = path.join(workflowSkillsDir, 'spec-grill', 'SKILL.md');
   const localDocsSentinel = path.join(workflowSkillsDir, 'local-docs', 'SKILL.md');
   const localDocsLibSentinel = path.join(workflowSkillsDir, 'local-docs', 'lib', 'unpdf.mjs');
-  const builtLocalDocsLibExists = fsSync.existsSync(
-    path.resolve(process.cwd(), 'dist', 'vendor', 'local-docs', 'lib', 'unpdf.mjs'),
-  );
+  const builtLocalDocsLibExists = Boolean(resolveBundledLocalDocsLibRoot());
   const subagentSentinel = path.join(subagentSkillsDir, 'coding-harnesses', 'SKILL.md');
   const developmentApplySentinel = path.join(developmentSkillsDir, 'spec-apply', 'SKILL.md');
   const developmentVerifySentinel = path.join(developmentSkillsDir, 'spec-verify', 'SKILL.md');

@@ -76,7 +76,7 @@ import {
   type WorkflowCompactionSettings,
 } from './types.js';
 
-/** Tool-only allowlist (10 skills: `coding-harnesses`, `herdr`, and 8 curated `lark-*` skills) exposed to `Subagent`. */
+/** Tool-only allowlist (11 skills: `coding-harnesses`, `herdr`, `local-docs`, and 8 curated `lark-*` skills) exposed to `Subagent`. */
 const SUBAGENT_ALLOWED_SKILL_SET: ReadonlySet<string> = new Set(SUBAGENT_VISIBLE_SKILL_NAMES);
 
 export interface GenericSubagentOptions {
