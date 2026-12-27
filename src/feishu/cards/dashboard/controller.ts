@@ -413,10 +413,11 @@ export class ProjectDashboardController {
     }
     try {
       const res = await this.onSendApprovalCard(project.name, taskSlug, operatorId);
+      const memberNames = await this.resolveMemberNames(project.name);
       if (!res.ok) {
         return {
           toast: { type: "error", content: sanitizeFeishuErrorMessage(res.reason) },
-          card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+          card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
         };
       }
       return {
@@ -424,31 +425,33 @@ export class ProjectDashboardController {
           type: "success",
           content: `Dispatched ${res.gate === "gate_1" ? "Plan" : "Acceptance"} (Round ${res.round}) approval card.`,
         },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     } catch (error) {
+      const memberNames = await this.resolveMemberNames(project.name);
       return {
         toast: {
           type: "error",
           content: `Approval dispatch failed: ${sanitizeFeishuErrorMessage(error)}`,
         },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     }
   }
 
-  private handleBeginAbandonAction(
+  private async handleBeginAbandonAction(
     project: ProjectConfig,
     operatorId: string,
     taskSlug: string,
     tab: DashboardTab,
     page: number,
-  ): FeishuCardActionResponse {
+  ): Promise<FeishuCardActionResponse> {
     const task = this.store.getWorkflowState(project.name, taskSlug);
+    const memberNames = await this.resolveMemberNames(project.name);
     if (!task) {
       return {
         toast: { type: "error", content: `Workflow "${taskSlug}" was not found.` },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     }
     if (!this.checkProjectMember(project, operatorId)) {
@@ -465,7 +468,7 @@ export class ProjectDashboardController {
           type: "warning",
           content: `Workflow "${taskSlug}" is already ${getWorkflowStageLabel(task.stage)} and cannot be abandoned.`,
         },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     }
     return {
@@ -474,6 +477,7 @@ export class ProjectDashboardController {
         data: this.buildCard(project.name, {
           tab,
           page,
+          memberNames,
           pendingConfirm: { kind: "abandon", slug: taskSlug },
         }),
       },
@@ -489,9 +493,10 @@ export class ProjectDashboardController {
   ): Promise<FeishuCardActionResponse> {
     const task = this.store.getWorkflowState(project.name, taskSlug);
     if (!task) {
+      const memberNames = await this.resolveMemberNames(project.name);
       return {
         toast: { type: "error", content: `Workflow "${taskSlug}" was not found.` },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     }
     if (!this.checkProjectMember(project, operatorId)) {
@@ -510,6 +515,7 @@ export class ProjectDashboardController {
     try {
       await this.onAbandonTask(project.name, taskSlug, operatorId);
       const cachedBoardUrl = this.boardDocSync?.getBoardDocUrl(project.name);
+      const memberNames = await this.resolveMemberNames(project.name);
       void this.trySyncBoardDoc(project.name);
       return {
         toast: { type: "success", content: `Abandoned workflow "${taskSlug}".` },
@@ -518,28 +524,30 @@ export class ProjectDashboardController {
           data: this.buildCard(project.name, {
             tab,
             page,
+            memberNames,
             ...(cachedBoardUrl ? { boardDocUrl: cachedBoardUrl } : {}),
           }),
         },
       };
     } catch (error) {
+      const memberNames = await this.resolveMemberNames(project.name);
       return {
         toast: {
           type: "error",
           content: `Abandon failed: ${sanitizeFeishuErrorMessage(error)}`,
         },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     }
   }
 
-  private handleBeginRevertAction(
+  private async handleBeginRevertAction(
     project: ProjectConfig,
     operatorId: string,
     taskSlug: string,
     tab: DashboardTab,
     page: number,
-  ): FeishuCardActionResponse {
+  ): Promise<FeishuCardActionResponse> {
     if (!this.checkProjectMember(project, operatorId)) {
       return {
         toast: {
@@ -549,13 +557,14 @@ export class ProjectDashboardController {
       };
     }
     const task = this.store.getWorkflowState(project.name, taskSlug);
+    const memberNames = await this.resolveMemberNames(project.name);
     if (!task || task.stage !== "merged" || !task.codeCommitSha) {
       return {
         toast: {
           type: "warning",
           content: `Change "${taskSlug}" is not eligible for revert.`,
         },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     }
     return {
@@ -564,6 +573,7 @@ export class ProjectDashboardController {
         data: this.buildCard(project.name, {
           tab,
           page,
+          memberNames,
           pendingConfirm: { kind: "revert", slug: taskSlug },
         }),
       },
@@ -588,12 +598,13 @@ export class ProjectDashboardController {
     const task = this.store.getWorkflowState(project.name, taskSlug);
     const primarySha = task?.codeCommitSha;
     if (!task || task.stage !== "merged" || !primarySha) {
+      const memberNames = await this.resolveMemberNames(project.name);
       return {
         toast: {
           type: "warning",
           content: `Change "${taskSlug}" is not in Merged stage.`,
         },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     }
     if (!this.onPairedRevert) {
@@ -608,6 +619,7 @@ export class ProjectDashboardController {
         operatorId,
         codeCommitSha: primarySha,
       });
+      const memberNames = await this.resolveMemberNames(project.name);
       if (!res.ok) {
         return {
           toast: {
@@ -616,7 +628,7 @@ export class ProjectDashboardController {
               ? sanitizeFeishuErrorMessage(res.reason)
               : `Revert failed for "${taskSlug}".`,
           },
-          card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+          card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
         };
       }
       const cachedBoardUrl = this.boardDocSync?.getBoardDocUrl(project.name);
@@ -631,17 +643,19 @@ export class ProjectDashboardController {
           data: this.buildCard(project.name, {
             tab,
             page,
+            memberNames,
             ...(cachedBoardUrl ? { boardDocUrl: cachedBoardUrl } : {}),
           }),
         },
       };
     } catch (error) {
+      const memberNames = await this.resolveMemberNames(project.name);
       return {
         toast: {
           type: "error",
           content: `Revert failed: ${sanitizeFeishuErrorMessage(error)}`,
         },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
       };
     }
   }

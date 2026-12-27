@@ -365,7 +365,7 @@ function createStatefulDocxMockClient() {
   };
 }
 
-describe("Git Graph Schemas, Collector, Zero-Flicker Docx Sync & Event-Driven Watcher", () => {
+describe("Git Graph Schemas, Collector & Hash-Deduplicated Docx Sync", () => {
   it("validates gitGraphAddonComponentTypeId, ProjectConfig board anchor fields, emitted JSON schemas, and deterministic contentHash", () => {
     const validFeishu = validateWithSchema(
       FeishuConfigSchema,
