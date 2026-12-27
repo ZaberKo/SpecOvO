@@ -1,0 +1,50 @@
+# Delta: `feishu/bot-and-thread-cards.md`
+
+## ADDED Requirements
+
+### Bound-Group Multimodal Attachment Staging, `post.files` Extraction & Lossless `<quote>` Resolution
+
+Inside **bound Feishu project groups** (main-group `@<bot-name>` thread creation, active sub-thread follow-ups, explicit quote-replies, and startup offline thread catch-up — excluding Bot DM and unbound groups, and with zero gateway debounce timers), SpecOvO MUST parse, stage, and assemble incoming text, images, files, and quotes into a single `pi-roam`-style multimodal `UserInput` (`Array<TextContent | ImageContent>`, or plain `string` when a turn has text only and zero quotes/attachments):
+1. **Message & Rich-Text `post` Extraction**:
+   - Extract plain text and mentions from `text` and `post` messages, standalone `image` (`image_key`) and `file` (`file_key`, `file_name`) messages, inline `{ tag: "img", image_key }` and `{ tag: "media", file_key, file_name }` elements inside `post` content rows, and top-level/locale-level **`files: [{ file_key, file_name, is_folder }]`** arrays attached alongside text inside `message_type: "post"` payloads (ignoring folder entries `is_folder === true` and voice bubbles `message_type === "audio"`, and ignoring unmentioned main-group messages).
+   - Main-group messages that mention `@<bot-name>` (even when clean text after stripping `@<bot-name>` is empty because the user attached or quoted an image/file with `@<bot-name>`) and in-thread messages containing attachments or text MUST route immediately (`0ms` delay, relying on `steer` when the thread is already running).
+2. **Stream-to-Disk Staging (`artifacts/attachments/`) & Magic-Byte `kind` Normalization**:
+   - Stream each attachment via Feishu `im.v1.messageResource` (`type: "image"` for `image_key`, `type: "file"` for `file_key`) directly into `projects/<project>/artifacts/attachments/` via `.part` temp file + atomic `rename` with **zero artificial size limit** on SpecOvO's side (if Feishu's API itself fails — e.g. recalled resource or Feishu's server-side 100 MB `234001` limit — emit `<attachment n="..." kind="file" ... error="<sanitized reason>"/>` instead of dropping the turn).
+   - Inspect the downloaded file's header magic bytes (PNG, JPEG, WebP, GIF, BMP) regardless of whether Feishu delivered it as `"image"` or `"file"`:
+     - **Supported raster image**: Normalize to `kind="image"`, save as `.../artifacts/attachments/img-<8-hex>.<ext>`, fit via `fitImages`, and emit `<attachment n="<1..k>" kind="image" [original_name="..."] mime="<mime>" bytes="<size>" path="<absPath>">` + fitted `ImageContent` (+ optional `fitImages` resize note) + `</attachment>`.
+     - **Non-raster file** (including `.svg` XML, source code, logs, archives, PDFs, Office files): Normalize to `kind="file"`, save as `.../artifacts/attachments/file-<8-hex>.<ext>`, and emit self-closing `<attachment n="<1..k>" kind="file" [original_name="..."] mime="<mime>" bytes="<size>" path="<absPath>"/>`.
+   - Reset `n="1..k"` sequentially on every user turn. Include `original_name="..."` **only** when Feishu supplied a non-empty original `file_name` (omitted for pasted chat screenshots), escaping `&`, `"`, `<`, `>`, and control/newline characters in all XML attribute values.
+3. **Explicit Quote-Reply (`parent_id`) Resolution & Lossless CardKit 2.0 Bot-Card Lookup**:
+   - Treat `event.message.parent_id` as an explicit quote-reply when: (a) creating a new `@<bot-name>` thread in main group chat where `parent_id` exists (e.g. replying to an existing main-chat text/image/file/card message with `@<bot-name>`), or (b) replying inside an active thread where `parent_id` exists and `parent_id !== root_id` (quoting a specific sub-message inside the thread rather than posting a plain bottom-of-thread reply).
+   - Resolve the quoted message cleanly without regexes:
+     - First check the project's persisted CardKit 2.0 bot-card index (`projects/<project>/state/bot-cards.json`) for `parent_id` (populated whenever SpecOvO seals/completes a `StreamingReplyCard`, posts an `ApprovalCard`, updates a `Workflow Card`, or broadcasts a `Merged Delivery Card`); on hit, wrap the exact recorded Markdown in `<quote sender="<BotName>">\n...\n</quote>`.
+     - Otherwise fetch `im.v1.message.get({ path: { message_id: parent_id } })`: extract `text`, `post` (including inline images and `post.files`), `image`, or `file` attachments (staged identically as `<attachment n="..." ...>` blocks nested inside `<quote ...>...</quote>`), or traverse non-CardKit third-party `interactive` JSON AST nodes (`markdown` / `lark_md` / `plain_text` / `text` / `div`, filtering out Feishu's `"请升级至最新版本客户端，以查看内容"` upgrade placeholder). Omit raw `message_id` / `open_id` attributes on `<quote>` (using `<quote sender="<DisplayName>">` when a human/bot display name is known, or `<quote>` otherwise), do not escape the quoted body text, and degrade silently to the user's own reply if the quoted message was recalled or unreachable.
+
+- **Scenario: Single Feishu `post` message carrying text, inline image, and `post.files` attachment (including an uncompressed PNG sent as a file) dispatches as one multimodal `UserMessage`**
+  - **WHEN** a bound-group developer sends a rich-text `post` message containing `"Compare screenshot with UI mockup"`, an inline `{ tag: "img", image_key: "img_v3_1" }`, top-level `files: [{ file_key: "file_v3_2", file_name: "mockup \"v2\".png" }, { file_key: "file_v3_3", file_name: "schema.sql" }]`
+  - **THEN** SpecOvO downloads all three into `projects/<project>/artifacts/attachments/`, promotes `mockup "v2".png` to `kind="image"` with `original_name="mockup &quot;v2&quot;.png"` and inline fitted `ImageContent`, emits `img_v3_1` without `original_name`, emits self-closing `kind="file"` `original_name="schema.sql"` for `schema.sql` (`n="1"`, `"2"`, `"3"`), and submits one `role: "user"` turn immediately.
+- **Scenario: User quotes a SpecOvO CardKit 2.0 reply card inside a thread and quotes a main-chat image with `@<bot-name>`**
+  - **WHEN** SpecOvO previously sealed a `StreamingReplyCard` (`om_bot_card_1`) whose `im.v1.message.get` payload only contains `"请升级至最新版本客户端，以查看内容"` and a developer quotes `om_bot_card_1` in-thread (`parent_id: "om_bot_card_1" !== root_id`) typing `"Revise point 2"`, while in main chat another developer quotes an unmentioned screenshot `om_main_img` typing `"@SpecOvO fix this layout"`
+  - **THEN** the in-thread turn injects `<quote sender="SpecOvO">\n<exact sealed Markdown>\n</quote>\n\nRevise point 2` (never injecting `"请升级至最新版本客户端，以查看内容"`), and the main-chat quote opens a thread carrying `<quote ...><attachment n="1" kind="image" ...>...</attachment></quote>\n\nfix this layout`.
+
+## MODIFIED Requirements
+
+### Unified Natural-Language Bot Interaction (Zero Rigid Commands Beyond `/claim`), Private `specovo-bot` Control Plane & `Global Admin`-Only DM Sessions
+
+Preserve existing 3-scope routing, `Global Admin`-only DM sessions, and the 6-command `specovo-bot` control plane over `SPECOVO_HOME/run/bot-*.sock`, updating `specovo-bot` artifact and slug rules for the unified `projects/<project>/artifacts/` layout:
+- `specovo-bot card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]`: Accept `--file` and `screenshots` anywhere inside `projects/<project>/artifacts/` (`$SPECOVO_ARTIFACTS_DIR`, including `artifacts/<slug>/`, `artifacts/attachments/`, `artifacts/tmp/`), `worktrees/<slug>/`, or `/tmp` / `os.tmpdir()`.
+- `specovo-bot start <workflow-slug> [--base <ref>]`: Reject reserved `<workflow-slug>` values **`"tmp"` and `"attachments"`** (`RESERVED_WORKFLOW_SLUGS`) so workflow directories under `projects/<project>/artifacts/<workflow-slug>/` never collide with `artifacts/tmp/` or `artifacts/attachments/`.
+- `specovo-bot finish` / `specovo-bot finish --abandon`: Tear down `projects/<project>/worktrees/<workflow-slug>/` while preserving `projects/<project>/artifacts/`.
+
+- **Scenario: `specovo-bot start` rejects reserved workflow slugs `tmp` and `attachments`**
+  - **WHEN** `Orchestrator` runs `specovo-bot start tmp` or `specovo-bot start attachments`
+  - **THEN** `specovo-bot start` fails cleanly explaining that `"tmp"` and `"attachments"` are reserved under `projects/<project>/artifacts/`.
+
+### Zombie Streaming-Card Sealing & Session-Scoped Offline Feishu Message Catch-Up
+
+Preserve live `run/active-streams.json` registration, startup zombie-card sealing, `cursor.json` watermarks, `24h` max catch-up window, `ByCreateTimeDesc` polling, and `deleted: true` recall filtering, extending **bound-group thread offline catch-up** to stage attachments and quotes instead of dropping non-text messages:
+- When polling missed offline messages in a bound-group thread (`container_id_type: "thread"`), SpecOvO MUST NOT skip standalone `image`, `file`, or attachment-bearing `post` messages whose plain text is empty; instead, for accepted missed messages (`oldest -> newest`), SpecOvO MUST download and stage their images, files, and explicit quotes (`parent_id !== root_id`) into `projects/<project>/artifacts/attachments/` and assemble them into `[System Recovery Notice]`'s multimodal `<missed_messages><message sender="...">...</message></missed_messages>` `UserInput` blocks before opening the single recovery `StreamingReplyCardSession`.
+
+- **Scenario: Offline bound-thread catch-up downloads a missed screenshot and a missed text follow-up into one multimodal `<missed_messages>` recovery turn**
+  - **WHEN** bound-group thread `omt_1` receives a standalone `image` message `om_21` and a text follow-up `om_22` (`"make the header match this screenshot"`) while `SpecovoDaemon` is offline, and `SpecovoDaemon` restarts within `24h`
+  - **THEN** startup recovery downloads `om_21` into `projects/<project>/artifacts/attachments/img-<8-hex>.png`, delivers `om_21` (with inline fitted `ImageContent`) and `om_22` together inside `<missed_messages><message ...>...</message></missed_messages>` in one `[System Recovery Notice]` turn anchored under `om_22`, and advances `cursor.json` to `om_22`.
