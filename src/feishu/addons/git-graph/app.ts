@@ -114,11 +114,9 @@ interface CopyStrings {
   kpiNeedsAction: string;
   kpiActive: string;
   kpiMerged: string;
-  kpiBranches: string;
   kpiJumpNeedsAction: string;
   kpiJumpActive: string;
   kpiJumpMerged: string;
-  kpiJumpBranches: string;
   tabTopology: string;
   tabBoard: string;
   tabBranches: string;
@@ -143,6 +141,7 @@ interface CopyStrings {
   behind: string;
   noCommitsYet: string;
   noCommitsYetShort: string;
+  waitingForImplCommits: (base: string) => string;
   behindTargetBy: (target: string, n: number) => string;
   aheadSummary: (n: number) => string;
   behindSummary: (n: number) => string;
@@ -207,16 +206,14 @@ const I18N: Record<UiLocale, CopyStrings> = {
     kpiNeedsAction: 'Needs Action',
     kpiActive: 'Active',
     kpiMerged: 'Merged',
-    kpiBranches: 'Branches',
-    kpiJumpNeedsAction: 'Jump to Needs Decision on Board',
-    kpiJumpActive: 'Jump to Active workflows on Board',
-    kpiJumpMerged: 'Jump to History on Board',
-    kpiJumpBranches: 'Open Branches view',
+    kpiJumpNeedsAction: 'Jump to Needs Decision on Workflows',
+    kpiJumpActive: 'Jump to Active workflows',
+    kpiJumpMerged: 'Jump to History on Workflows',
     tabTopology: 'Topology',
-    tabBoard: 'Board',
+    tabBoard: 'Workflows',
     tabBranches: 'Branches',
     searchLabel: 'Filter workflows, branches, commits, or files',
-    searchPlaceholder: 'Filter workflows, branches…',
+    searchPlaceholder: 'Search workflows…',
     clearSearch: 'Clear search',
     dagHeading: 'Workflow & Branch Topology',
     boardNeedsDecision: 'Needs Decision',
@@ -236,6 +233,7 @@ const I18N: Record<UiLocale, CopyStrings> = {
     behind: 'Behind',
     noCommitsYet: 'No commits yet',
     noCommitsYetShort: 'No commits yet',
+    waitingForImplCommits: (base) => `Branched from ${base} · Waiting for implementation commits`,
     behindTargetBy: (target, n) => `Behind ${target} by ${n}`,
     aheadSummary: (n) => `+${n} ahead`,
     behindSummary: (n) => `-${n} behind`,
@@ -297,24 +295,22 @@ const I18N: Record<UiLocale, CopyStrings> = {
     synced: '已同步',
     kpiNeedsAction: '待决策',
     kpiActive: '进行中',
-    kpiMerged: '已合并',
-    kpiBranches: '分支',
-    kpiJumpNeedsAction: '跳转到看板中的待决策项',
-    kpiJumpActive: '跳转到看板中的进行中工作流',
-    kpiJumpMerged: '跳转到看板中的历史归档',
-    kpiJumpBranches: '查看分支对比视图',
+    kpiMerged: '已合入',
+    kpiJumpNeedsAction: '跳转到工作流中的待决策项',
+    kpiJumpActive: '跳转到工作流中的进行中任务',
+    kpiJumpMerged: '跳转到工作流中的历史归档',
     tabTopology: '拓扑图',
-    tabBoard: '看板',
-    tabBranches: '分支矩阵',
+    tabBoard: '工作流',
+    tabBranches: '分支',
     searchLabel: '搜索工作流、分支、提交或文件路径',
-    searchPlaceholder: '搜索工作流、分支或文件…',
+    searchPlaceholder: '搜索工作流、分支…',
     clearSearch: '清空搜索',
     dagHeading: '工作流与分支拓扑',
     boardNeedsDecision: '待决策',
     boardActive: '进行中',
     boardHistory: '历史归档',
     boardActiveEmpty: '当前没有进行中的工作流。',
-    boardHistoryEmpty: '暂无已合并、已放弃或已回滚的工作流。',
+    boardHistoryEmpty: '暂无已合入、已废弃或已回滚的工作流。',
     reviewDoc: '评审文档',
     commitsCount: (n) => `${n} 个提交`,
     dirtyFiles: (n) => `${n} 未提交`,
@@ -327,6 +323,7 @@ const I18N: Record<UiLocale, CopyStrings> = {
     behind: '落后目标',
     noCommitsYet: '暂无代码提交',
     noCommitsYetShort: '暂无提交',
+    waitingForImplCommits: (base) => `基于 ${base} 切出 · 当前尚无代码提交`,
     behindTargetBy: (target, n) => `落后 ${target} ${n} 个提交`,
     aheadSummary: (n) => `领先 +${n}`,
     behindSummary: (n) => `落后 -${n}`,
@@ -385,6 +382,68 @@ const I18N: Record<UiLocale, CopyStrings> = {
     tasksDetailSummary: (done, total) => `任务明细 (${done}/${total})`,
   },
 };
+
+const MERGE_READY_STAGES = new Set<GitGraphWorkflowStage>([
+  'coding',
+  'verifying',
+  'outcome_review',
+  'merging',
+]);
+
+const ZH_STAGE_BY_RAW_LABEL: Record<string, string> = {
+  init: '初始化',
+  initializing: '初始化',
+  intake: '初始化',
+  grill: '需求对齐',
+  grilling: '需求对齐',
+  plan: '方案规划',
+  planning: '方案规划',
+  'plan review': '方案待审',
+  plan_review: '方案待审',
+  apply: '编码实现',
+  coding: '编码实现',
+  verify: '独立验证',
+  verifying: '独立验证',
+  acceptance: '待验收',
+  accepting: '待验收',
+  outcome_review: '待验收',
+  sync: '同步归档',
+  syncing: '同步归档',
+  merging: '同步归档',
+  merged: '已合入',
+  abandoned: '已废弃',
+  reverted: '已回滚',
+  blocked: '已阻塞',
+};
+
+const ZH_STAGE_BY_ENUM: Record<GitGraphWorkflowStage, string> = {
+  initializing: '初始化',
+  intake: '初始化',
+  plan_review: '方案待审',
+  coding: '编码实现',
+  verifying: '独立验证',
+  outcome_review: '待验收',
+  merging: '同步归档',
+  merged: '已合入',
+  abandoned: '已废弃',
+  reverted: '已回滚',
+  blocked: '已阻塞',
+};
+
+function localizedStageLabel(
+  stage: GitGraphWorkflowStage,
+  fallbackLabel: string | undefined,
+  locale: UiLocale,
+): string {
+  if (locale !== 'zh-CN') {
+    return fallbackLabel || stage;
+  }
+  const normalizedFallback = fallbackLabel?.trim().toLowerCase();
+  if (normalizedFallback && ZH_STAGE_BY_RAW_LABEL[normalizedFallback]) {
+    return ZH_STAGE_BY_RAW_LABEL[normalizedFallback]!;
+  }
+  return ZH_STAGE_BY_ENUM[stage] ?? (fallbackLabel || stage);
+}
 
 function stagePillClass(stage: GitGraphWorkflowStage): string {
   switch (stage) {
@@ -953,18 +1012,20 @@ export class GitGraphApp {
     const kpiBar = el(
       'div',
       { className: 'kpi-bar', role: 'group', 'aria-label': 'Project summary' },
-      el(
-        'button',
-        {
-          type: 'button',
-          className: `kpi-pill ${needsActionTone}`,
-          title: t.kpiJumpNeedsAction,
-          dataset: { kpi: 'needs-action' },
-          on: { click: () => this.jumpToBoardSection('needs-decision') },
-        },
-        el('span', { className: 'kpi-label', text: t.kpiNeedsAction }),
-        el('span', { className: 'kpi-value tabular', text: String(kpi.needsAction) }),
-      ),
+      kpi.needsAction > 0
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: `kpi-pill ${needsActionTone}`,
+              title: t.kpiJumpNeedsAction,
+              dataset: { kpi: 'needs-action' },
+              on: { click: () => this.jumpToBoardSection('needs-decision') },
+            },
+            el('span', { className: 'kpi-label', text: t.kpiNeedsAction }),
+            el('span', { className: 'kpi-value tabular', text: String(kpi.needsAction) }),
+          )
+        : null,
       el(
         'button',
         {
@@ -988,18 +1049,6 @@ export class GitGraphApp {
         },
         el('span', { className: 'kpi-label', text: t.kpiMerged }),
         el('span', { className: 'kpi-value tabular', text: String(kpi.merged) }),
-      ),
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'kpi-pill is-neutral',
-          title: t.kpiJumpBranches,
-          dataset: { kpi: 'branches' },
-          on: { click: () => this.setViewMode('branches') },
-        },
-        el('span', { className: 'kpi-label', text: t.kpiBranches }),
-        el('span', { className: 'kpi-value tabular', text: String(kpi.branches) }),
       ),
     );
 
@@ -1491,7 +1540,7 @@ export class GitGraphApp {
           { className: 'dag-macro-title-group' },
           el('span', {
             className: `pill ${stagePillClass(wf.stage)}`,
-            text: wf.stageLabel || wf.stage,
+            text: localizedStageLabel(wf.stage, wf.stageLabel, this.locale),
           }),
           el('span', { className: 'dag-subject', text: wf.title || wf.slug }),
         ),
@@ -1568,7 +1617,7 @@ export class GitGraphApp {
           { className: 'dag-macro-title-group' },
           el('span', {
             className: `pill ${stagePillClass(wf.stage)}`,
-            text: wf.stageLabel || wf.stage,
+            text: localizedStageLabel(wf.stage, wf.stageLabel, this.locale),
           }),
           el('span', { className: 'dag-subject', text: wf.title || wf.slug }),
         ),
@@ -1910,7 +1959,7 @@ export class GitGraphApp {
           { className: 'decision-card-title-wrap' },
           el('span', {
             className: `pill ${stagePillClass(wf.stage)}`,
-            text: wf.stageLabel || wf.stage,
+            text: localizedStageLabel(wf.stage, wf.stageLabel, this.locale),
           }),
           el('span', { className: 'decision-card-title', text: wf.title || wf.slug }),
           el('span', { className: 'mono sub-slug', text: wf.slug }),
@@ -1980,7 +2029,7 @@ export class GitGraphApp {
           { className: 'board-row-title-line' },
           el('span', {
             className: `pill ${stagePillClass(wf.stage)}`,
-            text: wf.stageLabel || wf.stage,
+            text: localizedStageLabel(wf.stage, wf.stageLabel, this.locale),
           }),
           el('span', { className: 'board-row-title', text: wf.title || wf.slug }),
           el('span', { className: 'mono sub-slug', text: wf.slug }),
@@ -2273,7 +2322,7 @@ export class GitGraphApp {
       branchMetaPills.push(
         el('span', {
           className: `pill ${stagePillClass(row.workflow.stage)}`,
-          text: row.workflow.stageLabel || row.workflow.stage,
+          text: localizedStageLabel(row.workflow.stage, row.workflow.stageLabel, this.locale),
         }),
       );
     } else if (row.kind === 'remote') {
@@ -2443,6 +2492,11 @@ export class GitGraphApp {
     if (!this.drawerDialog.open) {
       this.drawerDialog.show();
     }
+    requestAnimationFrame(() => {
+      if (trigger.isConnected) {
+        trigger.scrollIntoView({ block: 'nearest' });
+      }
+    });
   }
 
   private renderDrawerContents(item: SelectedItem): void {
@@ -2507,8 +2561,9 @@ export class GitGraphApp {
 
   private renderWorkflowDrawer(snap: GitGraphSnapshot, wf: GitGraphWorkflowItem): void {
     const t = this.t;
+    const displayStage = localizedStageLabel(wf.stage, wf.stageLabel, this.locale);
     const badges: (Node | null)[] = [
-      el('span', { className: `pill ${stagePillClass(wf.stage)}`, text: wf.stageLabel || wf.stage }),
+      el('span', { className: `pill ${stagePillClass(wf.stage)}`, text: displayStage }),
       el('span', { className: 'branch-chip mono', text: wf.slug }),
       wf.branch
         ? el('span', { className: 'branch-chip is-workflow mono' }, icon('git-branch', 11), wf.branch)
@@ -2547,31 +2602,43 @@ export class GitGraphApp {
             ? 'readiness-card is-clean'
             : 'readiness-card';
 
-      const mergeCommand = `@SpecOvO merge ${wf.slug} into ${targetBranch}`;
-      const codeEl = el('code', { className: 'mono', text: mergeCommand });
-      const copyBtn = el(
-        'button',
-        {
-          type: 'button',
-          className: 'primary-action-btn',
-          dataset: { action: 'copy-merge-instruction' },
-          on: {
-            click: async () => {
-              const copied = await copyTextToClipboard(mergeCommand, codeEl);
-              const feedback = copied ? t.copied : t.selectToCopy;
-              copyBtn.replaceChildren(icon('check', 13), feedback);
-              this.announce(`${feedback}: ${mergeCommand}`);
-              window.setTimeout(() => {
-                if (copyBtn.isConnected) {
-                  copyBtn.replaceChildren(icon('copy', 13), t.copyMergePrompt);
-                }
-              }, 1800);
+      const canShowMergeAction =
+        wf.isActive && ahead > 0 && MERGE_READY_STAGES.has(wf.stage);
+
+      let actionRow: HTMLElement;
+      if (canShowMergeAction) {
+        const mergeCommand = `@SpecOvO merge ${wf.slug} into ${targetBranch}`;
+        const codeEl = el('code', { className: 'mono', text: mergeCommand });
+        const copyBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'primary-action-btn',
+            dataset: { action: 'copy-merge-instruction' },
+            on: {
+              click: async () => {
+                const copied = await copyTextToClipboard(mergeCommand, codeEl);
+                const feedback = copied ? t.copied : t.selectToCopy;
+                copyBtn.replaceChildren(icon('check', 13), feedback);
+                this.announce(`${feedback}: ${mergeCommand}`);
+                window.setTimeout(() => {
+                  if (copyBtn.isConnected) {
+                    copyBtn.replaceChildren(icon('copy', 13), t.copyMergePrompt);
+                  }
+                }, 1800);
+              },
             },
           },
-        },
-        icon('copy', 13),
-        t.copyMergePrompt,
-      );
+          icon('copy', 13),
+          t.copyMergePrompt,
+        );
+        actionRow = el('div', { className: 'copy-prompt-row' }, codeEl, copyBtn);
+      } else {
+        actionRow = el('p', {
+          className: 'readiness-waiting-note',
+          text: t.waitingForImplCommits(baseRef),
+        });
+      }
 
       const routeLabel =
         baseRef === targetBranch
@@ -2630,7 +2697,7 @@ export class GitGraphApp {
                   ),
                 )
               : null,
-            el('div', { className: 'copy-prompt-row' }, codeEl, copyBtn),
+            actionRow,
           ),
         ),
       );
@@ -2657,7 +2724,7 @@ export class GitGraphApp {
             el('span', { className: 'meta-kv-label', text: t.stageLabel }),
             el('span', {
               className: 'meta-kv-val',
-              text: `${wf.stageLabel || wf.stage}${wf.revisionRound ? ` · R${wf.revisionRound}` : ''}`,
+              text: `${displayStage}${wf.revisionRound ? ` · R${wf.revisionRound}` : ''}`,
             }),
           ),
           el(

@@ -1170,9 +1170,15 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
 
           const evoCheck = await evalJson<{
             hasSubToolbar: boolean;
+            hasRedundantBranchesKpi: boolean;
+            hasZeroNeedsActionKpi: boolean;
+            primaryRowSingleLine: boolean;
             grillHasBaseSha: boolean;
             grillHasUpToDate: boolean;
             grillHasNoCommitsYet: boolean;
+            grillDrawerHasMergeAction: boolean;
+            grillDrawerHasWaitingNote: boolean;
+            bottomSplitZeroOverlap: boolean;
             capsuleHasDevChip: boolean;
             capsuleHasTargetArrow: boolean;
             memberCount: number;
@@ -1190,11 +1196,35 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
             const doc = frame.contentDocument;
 
             const hasSubToolbar = Boolean(doc.querySelector('.dag-panel-header, .filter-pills'));
+            const hasRedundantBranchesKpi = Boolean(doc.querySelector('button[data-kpi="branches"]'));
+            const hasZeroNeedsActionKpi = Boolean(doc.querySelector('button[data-kpi="needs-action"]'));
+            const brandRect = doc.querySelector('.topbar-brand').getBoundingClientRect();
+            const clusterRect = doc.querySelector('.topbar-right-cluster').getBoundingClientRect();
+            const primaryRowSingleLine = Math.abs(brandRect.top - clusterRect.top) < 12;
+
             const grillRow = doc.querySelector('.dag-row[data-row-id="worktree:slide-fulltext-search"]');
             const grillText = grillRow?.textContent ?? '';
             const grillHasBaseSha = Boolean(grillRow?.querySelector('.dag-sha'));
             const grillHasUpToDate = /up to date|\\+0 \\/ -0/i.test(grillText);
             const grillHasNoCommitsYet = /no commits yet/i.test(grillText);
+
+            // Click Grill row to verify bottom split sheet (< 960px) & hidden merge action
+            grillRow.click();
+            const dialog = doc.querySelector('dialog.detail-drawer');
+            const mainEl = doc.querySelector('main.main-content');
+            const dialogRect = dialog.getBoundingClientRect();
+            const mainRect = mainEl.getBoundingClientRect();
+            const bottomSplitZeroOverlap =
+              dialog.open &&
+              dialogRect.top >= mainRect.bottom - 2 &&
+              dialogRect.width >= mainRect.width - 2;
+            const grillDrawerHasMergeAction = Boolean(
+              dialog.querySelector('[data-action="copy-merge-instruction"]'),
+            );
+            const grillDrawerHasWaitingNote = (dialog.textContent ?? '').includes(
+              'Branched from dev · Waiting for implementation commits',
+            );
+            dialog.close();
 
             const capsuleRow = doc.querySelector('.dag-row[data-row-id="capsule:spec-baseline-init"]');
             const capsuleHasDevChip = Boolean(capsuleRow?.querySelector('[data-branch-chip="dev"]'));
@@ -1211,7 +1241,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
             });
             const minSubjectIndentPx = indents.length > 0 ? Math.min(...indents) : 0;
 
-            // Check KPI shortcut -> Board
+            // Check KPI shortcut -> Workflows (board)
             doc.querySelector('button[data-kpi="active"]').click();
             const kpiActiveJumpsToBoard = doc.querySelector('button[data-view-tab="board"]')?.getAttribute('aria-selected') === 'true';
 
@@ -1225,9 +1255,15 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
 
             return {
               hasSubToolbar,
+              hasRedundantBranchesKpi,
+              hasZeroNeedsActionKpi,
+              primaryRowSingleLine,
               grillHasBaseSha,
               grillHasUpToDate,
               grillHasNoCommitsYet,
+              grillDrawerHasMergeAction,
+              grillDrawerHasWaitingNote,
+              bottomSplitZeroOverlap,
               capsuleHasDevChip,
               capsuleHasTargetArrow,
               memberCount: memberRows.length,
@@ -1246,9 +1282,15 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           })()`);
 
           expect(evoCheck.hasSubToolbar).toBe(false);
+          expect(evoCheck.hasRedundantBranchesKpi).toBe(false);
+          expect(evoCheck.hasZeroNeedsActionKpi).toBe(false);
+          expect(evoCheck.primaryRowSingleLine).toBe(true);
           expect(evoCheck.grillHasBaseSha).toBe(false);
           expect(evoCheck.grillHasUpToDate).toBe(false);
           expect(evoCheck.grillHasNoCommitsYet).toBe(true);
+          expect(evoCheck.grillDrawerHasMergeAction).toBe(false);
+          expect(evoCheck.grillDrawerHasWaitingNote).toBe(true);
+          expect(evoCheck.bottomSplitZeroOverlap).toBe(true);
           expect(evoCheck.capsuleHasDevChip).toBe(true);
           expect(evoCheck.capsuleHasTargetArrow).toBe(true);
           expect(evoCheck.memberCount).toBe(2);
@@ -1272,14 +1314,25 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         const zhAutoCheck = await evalJson<{
           docLang: string;
           tabTopologyText: string;
+          tabWorkflowsText: string;
+          tabBranchesText: string;
           grillText: string;
+          capsuleText: string;
+          drawerStageText: string;
           localeBtnText: string;
         }>(`(() => {
           const doc = document.getElementById('board-frame').contentDocument;
+          const grillRow = doc.querySelector('.dag-row[data-row-id="worktree:slide-fulltext-search"]');
+          grillRow.click();
+          const dialog = doc.querySelector('dialog.detail-drawer');
           return {
             docLang: doc.documentElement.lang,
             tabTopologyText: doc.querySelector('button[data-view-tab="topology"]')?.textContent?.trim() ?? '',
-            grillText: doc.querySelector('.dag-row[data-row-id="worktree:slide-fulltext-search"]')?.textContent ?? '',
+            tabWorkflowsText: doc.querySelector('button[data-view-tab="board"]')?.textContent?.trim() ?? '',
+            tabBranchesText: doc.querySelector('button[data-view-tab="branches"]')?.textContent?.trim() ?? '',
+            grillText: grillRow?.textContent ?? '',
+            capsuleText: doc.querySelector('.dag-row[data-row-id="capsule:spec-baseline-init"]')?.textContent ?? '',
+            drawerStageText: dialog?.textContent ?? '',
             localeBtnText: doc.querySelector('.topbar-utilities button')?.textContent?.trim() ?? '',
           };
         })()`);
@@ -1290,7 +1343,12 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         }
         expect(zhAutoCheck.docLang).toBe('zh-CN');
         expect(zhAutoCheck.tabTopologyText).toContain('拓扑图');
+        expect(zhAutoCheck.tabWorkflowsText).toContain('工作流');
+        expect(zhAutoCheck.tabBranchesText).toContain('分支');
+        expect(zhAutoCheck.grillText).toContain('需求对齐');
         expect(zhAutoCheck.grillText).toContain('暂无代码提交');
+        expect(zhAutoCheck.capsuleText).toContain('已合入');
+        expect(zhAutoCheck.drawerStageText).toContain('基于 dev 切出 · 当前尚无代码提交');
         expect(zhAutoCheck.localeBtnText).toContain('中');
 
         // 5. 1440x900 Dark Theme inside real <iframe> + open conflict drawer
