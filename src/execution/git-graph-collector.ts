@@ -22,6 +22,10 @@ import {
   type GitGraphTaskChecklistItem,
   type GitGraphWorkflowItem,
 } from '../feishu/docs/git-graph-schema.js';
+import {
+  resolveRequesterDisplayName,
+  seedMemberNamesFromWorkflows,
+} from '../feishu/docs/member-names.js';
 import { resolveFeishuWebOrigin } from '../feishu/types.js';
 import {
   assertPathWithinBoundary,
@@ -50,6 +54,8 @@ export interface CollectProjectGitGraphOptions {
   readonly nowIso?: () => string;
   readonly maxCommits?: number;
   readonly maxDataChars?: number;
+  /** Optional pre-resolved `open_id -> displayName` map (e.g. from cached `im.v1.chatMembers.get`). */
+  readonly memberNames?: ReadonlyMap<string, string>;
 }
 
 interface HostPathSanitizer {
@@ -817,6 +823,7 @@ export async function collectProjectGitGraphSnapshot(
   const tasks: WorkflowState[] = sortWorkflowsLatestFirst(
     store.listValidWorkflows(projectId),
   );
+  const resolvedMemberNames = seedMemberNamesFromWorkflows(tasks, options.memberNames);
   const taskByBranch = new Map<string, WorkflowState>();
   for (const task of tasks) {
     const br = task.branch?.trim() || task.codeBranch?.trim();
@@ -852,7 +859,9 @@ export async function collectProjectGitGraphSnapshot(
         stageLabel: getWorkflowStageLabel(task.stage),
         isActive,
         ...(task.riskTier ? { riskTier: task.riskTier } : {}),
-        requester: sanitizer.sanitizeText(task.requesterName?.trim() || task.requesterId),
+        requester: sanitizer.sanitizeText(
+          resolveRequesterDisplayName(task, resolvedMemberNames),
+        ),
         updatedAt: task.updatedAt,
         ...(branchName ? { branch: branchName } : {}),
         ...(task.codeBaseRef?.trim() ? { baseRef: task.codeBaseRef.trim() } : {}),
@@ -1266,7 +1275,9 @@ export async function collectProjectGitGraphSnapshot(
       stageLabel: getWorkflowStageLabel(task.stage),
       isActive,
       ...(task.riskTier ? { riskTier: task.riskTier } : {}),
-      requester: sanitizer.sanitizeText(task.requesterName?.trim() || task.requesterId),
+      requester: sanitizer.sanitizeText(
+        resolveRequesterDisplayName(task, resolvedMemberNames),
+      ),
       updatedAt: task.updatedAt,
       ...(branchName ? { branch: branchName } : {}),
       ...(task.codeBaseRef?.trim() ? { baseRef: task.codeBaseRef.trim() } : {}),

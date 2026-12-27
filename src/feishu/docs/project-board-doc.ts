@@ -2,21 +2,16 @@ import { collectProjectGitGraphSnapshot } from "../../execution/git-graph-collec
 import type { ProjectConfig, WorkflowState } from "../../storage/schemas.js";
 import type { SpecovoStore } from "../../storage/store.js";
 import {
-  formatPlainBranchSummary,
   formatRoleOverrideTag,
-  formatUtcMinuteTimestamp,
   getWorkflowStageLabel,
-  isApprovalWorkflowStage,
   isTerminalWorkflowStage,
   resolveWorkflowReviewDocUrl,
-  riskTierEmojiPrefix,
   sortWorkflowsLatestFirst,
 } from "../cards/workflow-presentation.js";
 import {
   DocxBlockType,
   resolveFeishuWebOrigin,
   type DocxBlockNode,
-  type DocxTextElement,
   type FeishuSdkClient,
 } from "../types.js";
 import {
@@ -30,15 +25,29 @@ import {
 import {
   GIT_GRAPH_DATA_MARKER,
   buildGitGraphAddonRecord,
+  computeGitGraphSnapshotContentHash,
   serializeGitGraphDataBlockContent,
   type GitGraphSnapshot,
+  type GitGraphWorkflowItem,
 } from "./git-graph-schema.js";
+import {
+  FeishuChatMemberNameCache,
+  resolveRequesterDisplayName,
+  seedMemberNamesFromWorkflows,
+} from "./member-names.js";
 
 /** Backward-compatible alias of `ProjectConfig` (board metadata fields are native in `ProjectConfigSchema`). */
 export type ProjectConfigWithBoardMeta = ProjectConfig;
 
 /** Backward-compatible alias of `WorkflowState` (single-worktree branch fields are native in `WorkflowStateSchema`). */
 export type WorkflowStateWithBranchMeta = WorkflowState;
+
+/**
+ * Feishu's universal built-in first-party `<html5-block>` Docs Add-on component type ID
+ * (`block_type: 40`, `record: JSON.stringify({ html })`, `<= 500 KB`), available on all
+ * tenants including Feishu Free Edition with zero `opdev` configuration.
+ */
+export const BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID = "blk_6358a421bca0001c190a9805";
 
 export const PROJECT_BOARD_GIT_ADDON_TEMP_ID = "brd_git_addon";
 export const PROJECT_BOARD_GIT_DATA_TEMP_ID = "brd_git_data";
@@ -51,6 +60,10 @@ export interface BuildProjectBoardDocParams {
   readonly syncedAtIso?: string;
   readonly gitGraphAddonComponentTypeId?: string;
   readonly gitGraphSnapshot?: GitGraphSnapshot;
+  /** Optional single-file HTML5 serializer injected by the frontend bundle layer. */
+  readonly buildHtml?: (snapshot: GitGraphSnapshot) => string;
+  /** Optional pre-resolved `open_id -> displayName` map used when synthesizing a fallback snapshot. */
+  readonly memberNames?: ReadonlyMap<string, string>;
 }
 
 export interface BuiltProjectBoardDoc {
@@ -77,6 +90,7 @@ export interface EnsureGroupBoardChatTabResult {
 
 export interface SyncProjectBoardOptions {
   readonly snapshot?: GitGraphSnapshot;
+  readonly force?: boolean;
 }
 
 export interface SyncProjectBoardResult {
@@ -88,6 +102,7 @@ export interface SyncProjectBoardResult {
   readonly boardDataHash?: string;
   readonly chatTabMounted: boolean;
   readonly chatTabError?: string;
+  readonly skippedDocWrite?: boolean;
 }
 
 export interface SyncProjectGitGraphDataOptions {
@@ -111,6 +126,10 @@ export interface ProjectBoardDocSynchronizerOptions {
   readonly getBotName?: () => string | undefined;
   readonly nowIso?: () => string;
   readonly tabName?: string;
+  /** Optional single-file HTML5 builder for the default built-in `<html5-block>` mode. */
+  readonly buildHtml?: (snapshot: GitGraphSnapshot) => string;
+  /** Optional shared in-memory chat member name cache (shared with `ProjectDashboardController`). */
+  readonly memberNameCache?: FeishuChatMemberNameCache;
   /**
    * Optional persistence hook invoked whenever Project Board metadata
    * (`boardDocToken`, `boardChatTabId`, `boardAddonBlockId`, `boardDataBlockId`, `boardDataHash`)
@@ -126,252 +145,224 @@ export interface ProjectBoardDocSynchronizerOptions {
   }) => void | Promise<void>;
 }
 
+function escapeHtmlText(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function escapeJsonForScriptTag(json: string): string {
+  return json
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function isCustomOpdevComponentTypeId(componentTypeId: string | undefined): boolean {
+  const trimmed = componentTypeId?.trim();
+  return Boolean(trimmed && trimmed !== BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID);
+}
+
 /**
- * Builds a Linear-style full-screen **Project Board Cloud Doc** (`docx`) block tree
- * summarizing project health, optional embedded Workflow-Aware Git Graph Docs Add-on,
- * Awaiting Approval workflows, Active workflows, Recent History, and optional folded
- * `SPECOVO_GIT_GRAPH_DATA_V1` sync data block.
+ * Minimal self-contained fallback HTML5 document used when a caller invokes
+ * `buildProjectBoardDocBlocks` or `ProjectBoardDocSynchronizer` without injecting
+ * `buildSelfContainedGitGraphHtml`. Contains zero executable inline scripts and
+ * safely embeds the escaped JSON snapshot inside `<script type="application/json">`.
+ */
+function buildMinimalFallbackBoardHtml(snapshot: GitGraphSnapshot): string {
+  const safeProject = escapeHtmlText(snapshot.project);
+  const safeDefaultBranch = escapeHtmlText(snapshot.defaultBranch);
+  const safeJson = escapeJsonForScriptTag(JSON.stringify(snapshot));
+  const activeCount = snapshot.workflows.filter((w) => w.isActive).length;
+  const mergedCount = snapshot.workflows.filter((w) => w.stage === "merged").length;
+
+  const rowsHtml = snapshot.workflows
+    .slice(0, 50)
+    .map((wf) => {
+      const title = escapeHtmlText(wf.title || wf.slug);
+      const stage = escapeHtmlText(wf.stageLabel);
+      const owner = escapeHtmlText(wf.requester);
+      const branch = escapeHtmlText(wf.branch || wf.targetBranch || snapshot.defaultBranch);
+      return `<li><strong>${title}</strong> [${stage}] — <code>${branch}</code> · ${owner}</li>`;
+    })
+    .join("");
+
+  return [
+    "<!doctype html>",
+    '<html lang="en" data-embed-mode="html5-block">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<meta name="use-iframe" content="true">',
+    '<meta name="html-box-height-mode" content="viewport">',
+    `<meta name="description" content="SpecOvO Project Board · ${safeProject}">`,
+    `<title>Project Board · ${safeProject}</title>`,
+    "</head>",
+    "<body>",
+    `<main><h1>${safeProject}</h1><p>Default: <code>${safeDefaultBranch}</code> · Active: ${activeCount} · Merged: ${mergedCount}</p><ul>${rowsHtml}</ul></main>`,
+    `<script id="specovo-git-graph-data" type="application/json">${safeJson}</script>`,
+    "</body>",
+    "</html>",
+  ].join("\n");
+}
+
+function synthesizeFallbackSnapshot(params: BuildProjectBoardDocParams): GitGraphSnapshot {
+  const { project, webOrigin } = params;
+  const syncedAt = params.syncedAtIso ?? new Date().toISOString();
+  const sorted = sortWorkflowsLatestFirst(params.tasks);
+  const memberNames = seedMemberNamesFromWorkflows(sorted, params.memberNames);
+
+  const workflows: GitGraphWorkflowItem[] = sorted.map((task) => {
+    const isActive = !isTerminalWorkflowStage(task.stage);
+    const branchName = task.branch?.trim() || task.codeBranch?.trim();
+    const targetBranch =
+      task.codeTargetBranch?.trim() || task.codeBaseRef?.trim() || "main";
+    const coderLabel = formatRoleOverrideTag("Coder", task.coder, {
+      includePermissionAndArgs: false,
+    });
+    const reviewerLabel = formatRoleOverrideTag("Reviewer", task.reviewer, {
+      includePermissionAndArgs: false,
+    });
+    const reviewDocUrl = resolveWorkflowReviewDocUrl(task, webOrigin, {
+      sanitizeForCard: false,
+    });
+
+    return {
+      slug: task.slug,
+      title: task.title?.trim() || task.slug,
+      stage: task.stage,
+      stageLabel: getWorkflowStageLabel(task.stage),
+      isActive,
+      ...(task.riskTier ? { riskTier: task.riskTier } : {}),
+      requester: resolveRequesterDisplayName(task, memberNames),
+      updatedAt: task.updatedAt,
+      ...(branchName ? { branch: branchName } : {}),
+      ...(task.codeBaseRef?.trim() ? { baseRef: task.codeBaseRef.trim() } : {}),
+      ...(task.codeBaseSha?.trim() ? { baseSha: task.codeBaseSha.trim() } : {}),
+      targetBranch,
+      ...(task.codeCommitSha?.trim() ? { commitSha: task.codeCommitSha.trim() } : {}),
+      ...(task.revertCodeCommitSha?.trim()
+        ? { revertCommitSha: task.revertCodeCommitSha.trim() }
+        : {}),
+      spanCommitShas: [],
+      ...(coderLabel ? { coderLabel } : {}),
+      ...(reviewerLabel ? { reviewerLabel } : {}),
+      ...(reviewDocUrl ? { reviewDocUrl } : {}),
+      revisionRound: task.revisionRound,
+    };
+  });
+
+  const base: Omit<GitGraphSnapshot, "contentHash"> = {
+    version: 1,
+    project: project.name,
+    defaultBranch: "main",
+    emptyRepo: true,
+    truncatedHistory: false,
+    syncedAt,
+    branches: [],
+    tags: [],
+    commits: [],
+    workflows,
+  };
+
+  return {
+    ...base,
+    contentHash: computeGitGraphSnapshotContentHash(base),
+  };
+}
+
+/**
+ * Builds the **All-in-One HTML5 Project Board Cloud Doc** (`docx`) block tree.
+ *
+ * - **Default Zero-Config Mode** (`gitGraphAddonComponentTypeId` unset or equal to
+ *   `BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID`): emits **strictly 1 root block** — Feishu's
+ *   built-in first-party `<html5-block>` (`block_type: 40`, `blk_6358a421bca0001c190a9805`,
+ *   `record: JSON.stringify({ html })`) with zero `Callout`, zero native headings/bullets/tables,
+ *   and zero trailing `SPECOVO_GIT_GRAPH_DATA_V1` `Code` block.
+ * - **Optional Custom `opdev` Override Mode** (`gitGraphAddonComponentTypeId` set to a custom
+ *   `blk_... !== BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID`): emits the custom `Docs Add-on` block
+ *   paired with the folded `SPECOVO_GIT_GRAPH_DATA_V1` `Code` data block for in-place
+ *   `documentBlock.patch` updates.
  */
 export function buildProjectBoardDocBlocks(
   params: BuildProjectBoardDocParams,
 ): BuiltProjectBoardDoc {
-  const { project, webOrigin } = params;
-  const sorted = sortWorkflowsLatestFirst(params.tasks);
-  const awaitingApproval = sorted.filter((t) => isApprovalWorkflowStage(t.stage));
-  const inFlight = sorted.filter(
-    (t) => !isTerminalWorkflowStage(t.stage) && !isApprovalWorkflowStage(t.stage),
-  );
-  const history = sorted.filter((t) => isTerminalWorkflowStage(t.stage));
+  const { project } = params;
+  const configuredComponentTypeId = params.gitGraphAddonComponentTypeId?.trim();
+  const snapshot = params.gitGraphSnapshot ?? synthesizeFallbackSnapshot(params);
+  const title = `Project Board · ${project.name}`;
 
-  const blocks: DocxBlockNode[] = [];
-  const rootBlockIds: string[] = [];
-  let seq = 0;
-  const nextId = (prefix: string) => `${prefix}_${++seq}`;
+  if (isCustomOpdevComponentTypeId(configuredComponentTypeId)) {
+    const addonTempBlockId = PROJECT_BOARD_GIT_ADDON_TEMP_ID;
+    const dataHeadingId = "brd_git_data_h1";
+    const dataTempBlockId = PROJECT_BOARD_GIT_DATA_TEMP_ID;
 
-  const addRoot = (node: DocxBlockNode) => {
-    rootBlockIds.push(node.block_id);
-    blocks.push(node);
-  };
-
-  // Top summary callout (unfolded)
-  const calloutId = nextId("brd_summary");
-  const summaryLineId = nextId("brd_sum_counts");
-  const metaLineId = nextId("brd_sum_meta");
-  const botLabel = params.botName?.trim() ? `@${params.botName.trim()}` : "@SpecOvO";
-  const syncedText = params.syncedAtIso
-    ? formatUtcMinuteTimestamp(params.syncedAtIso)
-    : "just now";
-
-  addRoot({
-    block_id: calloutId,
-    block_type: DocxBlockType.Callout,
-    children: [summaryLineId, metaLineId],
-    callout: {
-      background_color: 5,
-      border_color: 5,
-    },
-  });
-  blocks.push(
-    {
-      block_id: summaryLineId,
-      parent_id: calloutId,
-      block_type: DocxBlockType.Text,
-      text: {
-        elements: [
-          {
-            text_run: {
-              content: `${project.name} · `,
-              text_element_style: { bold: true },
-            },
-          },
-          {
-            text_run: {
-              content: `${awaitingApproval.length} awaiting approval · ${inFlight.length} in progress · ${history.length} archived`,
-            },
-          },
-        ],
-        style: { folded: false },
-      },
-    },
-    {
-      block_id: metaLineId,
-      parent_id: calloutId,
-      block_type: DocxBlockType.Text,
-      text: {
-        elements: [
-          {
-            text_run: {
-              content: `Maintainers: ${project.maintainers.length} · Synced ${syncedText} · Mention ${botLabel} in the project group to start or discuss a workflow.`,
-            },
-          },
-        ],
-        style: { folded: false },
-      },
-    },
-  );
-
-  const componentTypeId = params.gitGraphAddonComponentTypeId?.trim();
-  const gitSnapshot = params.gitGraphSnapshot;
-  let addonTempBlockId: string | undefined;
-  let dataTempBlockId: string | undefined;
-
-  if (componentTypeId && gitSnapshot) {
-    addonTempBlockId = PROJECT_BOARD_GIT_ADDON_TEMP_ID;
-    addRoot({
-      block_id: addonTempBlockId,
-      block_type: DocxBlockType.AddOns,
-      add_ons: {
-        component_type_id: componentTypeId,
-        record: buildGitGraphAddonRecord(gitSnapshot),
-      },
-    });
-  }
-
-  const appendWorkflowSection = (
-    sectionTitle: string,
-    sectionTasks: readonly WorkflowState[],
-    emptyLine: string,
-    folded: boolean,
-  ) => {
-    addRoot({
-      block_id: nextId("brd_h1"),
-      block_type: DocxBlockType.Heading1,
-      heading1: {
-        elements: [{ text_run: { content: `${sectionTitle} (${sectionTasks.length})` } }],
-        style: { folded },
-      },
-    });
-
-    if (sectionTasks.length === 0) {
-      addRoot({
-        block_id: nextId("brd_empty"),
-        block_type: DocxBlockType.Text,
-        text: {
-          elements: [{ text_run: { content: emptyLine } }],
+    const blocks: DocxBlockNode[] = [
+      {
+        block_id: addonTempBlockId,
+        block_type: DocxBlockType.AddOns,
+        add_ons: {
+          component_id: "",
+          component_type_id: configuredComponentTypeId!,
+          record: buildGitGraphAddonRecord(snapshot),
         },
-      });
-      return;
-    }
-
-    for (const task of sectionTasks) {
-      const displayTitle =
-        task.title?.trim() && task.title.trim() !== task.slug
-          ? `${task.title.trim()} (${task.slug})`
-          : task.slug;
-      const roundTag =
-        isApprovalWorkflowStage(task.stage) && task.revisionRound > 0
-          ? ` · R${task.revisionRound}`
-          : "";
-      const requester = task.requesterName?.trim() || task.requesterId;
-      const branchInfo = formatPlainBranchSummary(task);
-      const overrides = [
-        formatRoleOverrideTag("Coder", task.coder, { includePermissionAndArgs: false }),
-        formatRoleOverrideTag("Reviewer", task.reviewer, { includePermissionAndArgs: false }),
-      ]
-        .filter((v): v is string => Boolean(v))
-        .join(", ");
-      const shaSuffix =
-        task.stage === "merged" && task.codeCommitSha
-          ? ` · Commit ${task.codeCommitSha.slice(0, 8)}`
-          : "";
-      const reviewUrl = resolveWorkflowReviewDocUrl(task, webOrigin, {
-        sanitizeForCard: false,
-      });
-
-      const elements: DocxTextElement[] = [
-        {
-          text_run: {
-            content: `${riskTierEmojiPrefix(task.riskTier)}${displayTitle}`,
-            text_element_style: { bold: true },
-          },
+      },
+      {
+        block_id: dataHeadingId,
+        block_type: DocxBlockType.Heading1,
+        heading1: {
+          elements: [{ text_run: { content: "Git Graph Sync Data (Auto-managed)" } }],
+          style: { folded: true },
         },
-        {
-          text_run: {
-            content: `  [${getWorkflowStageLabel(task.stage)}${roundTag}]`,
-            text_element_style: { inline_code: true },
-          },
-        },
-        {
-          text_run: {
-            content: ` — ${branchInfo} · ${requester} · ${formatUtcMinuteTimestamp(task.updatedAt)}${overrides ? ` · ${overrides}` : ""}${shaSuffix}`,
-          },
-        },
-      ];
-
-      if (reviewUrl) {
-        elements.push(
-          { text_run: { content: " · " } },
-          {
-            text_run: {
-              content: "Review Doc ↗",
-              text_element_style: {
-                bold: true,
-                link: { url: reviewUrl },
+      },
+      {
+        block_id: dataTempBlockId,
+        block_type: DocxBlockType.Code,
+        code: {
+          elements: [
+            {
+              text_run: {
+                content: serializeGitGraphDataBlockContent(snapshot),
               },
             },
-          },
-        );
-      }
-
-      addRoot({
-        block_id: nextId("brd_row"),
-        block_type: DocxBlockType.Bullet,
-        bullet: { elements },
-      });
-    }
-  };
-
-  appendWorkflowSection(
-    "Awaiting Approval",
-    awaitingApproval,
-    "All clear — no workflows are currently awaiting approval.",
-    false,
-  );
-  appendWorkflowSection(
-    "Active Workflows",
-    inFlight,
-    "No active in-progress workflows right now.",
-    false,
-  );
-  appendWorkflowSection(
-    "Recent History",
-    history.slice(0, 30),
-    "No merged, abandoned, or reverted workflows yet.",
-    history.length > 5,
-  );
-
-  if (componentTypeId && gitSnapshot) {
-    addRoot({
-      block_id: nextId("brd_git_data_h1"),
-      block_type: DocxBlockType.Heading1,
-      heading1: {
-        elements: [{ text_run: { content: "Git Graph Sync Data (Auto-managed)" } }],
-        style: { folded: true },
+          ],
+          style: { wrap: true },
+        },
       },
-    });
-    dataTempBlockId = PROJECT_BOARD_GIT_DATA_TEMP_ID;
-    addRoot({
-      block_id: dataTempBlockId,
-      block_type: DocxBlockType.Code,
-      code: {
-        elements: [
-          {
-            text_run: {
-              content: serializeGitGraphDataBlockContent(gitSnapshot),
-            },
-          },
-        ],
-        style: { wrap: true },
-      },
-    });
+    ];
+
+    return {
+      title,
+      rootBlockIds: [addonTempBlockId, dataHeadingId, dataTempBlockId],
+      blocks,
+      addonTempBlockId,
+      dataTempBlockId,
+    };
   }
 
+  // Default zero-config built-in `<html5-block>`: strictly 1 root block.
+  const html = (params.buildHtml ?? buildMinimalFallbackBoardHtml)(snapshot);
+  const addonTempBlockId = PROJECT_BOARD_GIT_ADDON_TEMP_ID;
+  const htmlBlock: DocxBlockNode = {
+    block_id: addonTempBlockId,
+    block_type: DocxBlockType.AddOns,
+    add_ons: {
+      component_id: "",
+      component_type_id: BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+      record: JSON.stringify({ html }),
+    },
+  };
+
   return {
-    title: `Project Board · ${project.name}`,
-    rootBlockIds,
-    blocks,
-    ...(addonTempBlockId ? { addonTempBlockId } : {}),
-    ...(dataTempBlockId ? { dataTempBlockId } : {}),
+    title,
+    rootBlockIds: [addonTempBlockId],
+    blocks: [htmlBlock],
+    addonTempBlockId,
   };
 }
 
@@ -603,14 +594,16 @@ interface CachedBoardMeta {
   boardAddonBlockId?: string;
   boardDataBlockId?: string;
   boardDataHash?: string;
+  componentTypeId?: string;
 }
 
 /**
- * Maintains 1 live-synced Linear-style full-screen **Project Board Cloud Doc** (`docx`)
- * per bound project, embeds the optional Workflow-Aware Git Graph `add_ons` block
- * (`block_type: 40`) paired with a folded `SPECOVO_GIT_GRAPH_DATA_V1` `Code` data block
- * updated in-place via zero-flicker `documentBlock.patch`, and mounts the doc on the
- * Feishu group's top **Chat Tab** (`im.v1.chatTab`), persisting metadata into `project.jsonc`.
+ * Maintains 1 workflow-state-synced **All-in-One HTML5 Project Board Cloud Doc** (`docx`)
+ * per bound project, defaulting out-of-the-box to Feishu's universal built-in `<html5-block>`
+ * (`block_type: 40`, `blk_6358a421bca0001c190a9805`) with SHA-256 `boardDataHash`
+ * zero-write deduplication (preserving optional custom `opdev` `gitGraphAddonComponentTypeId`
+ * + folded `SPECOVO_GIT_GRAPH_DATA_V1` `Code` data block override), and mounts the doc on
+ * the Feishu group's top **Chat Tab** (`im.v1.chatTab`), persisting metadata into `project.jsonc`.
  */
 export class ProjectBoardDocSynchronizer {
   private readonly store: SpecovoStore;
@@ -618,6 +611,8 @@ export class ProjectBoardDocSynchronizer {
   private readonly getBotName?: () => string | undefined;
   private readonly nowIso: () => string;
   private readonly tabName: string;
+  private readonly buildHtml?: (snapshot: GitGraphSnapshot) => string;
+  private readonly memberNameCache: FeishuChatMemberNameCache;
   private readonly onPersistBoardMeta?: ProjectBoardDocSynchronizerOptions["onPersistBoardMeta"];
   private readonly cachedBoardMeta = new Map<string, CachedBoardMeta>();
   private readonly projectOpChains = new Map<string, Promise<unknown>>();
@@ -628,7 +623,13 @@ export class ProjectBoardDocSynchronizer {
     this.getBotName = options.getBotName;
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
     this.tabName = options.tabName ?? "Project Board";
+    this.buildHtml = options.buildHtml;
+    this.memberNameCache = options.memberNameCache ?? new FeishuChatMemberNameCache();
     this.onPersistBoardMeta = options.onPersistBoardMeta;
+  }
+
+  public getMemberNameCache(): FeishuChatMemberNameCache {
+    return this.memberNameCache;
   }
 
   public getCachedBoardDocToken(projectId: string): string | undefined {
@@ -648,12 +649,13 @@ export class ProjectBoardDocSynchronizer {
   }
 
   /**
-   * Creates or updates the project's full-screen **Project Board Cloud Doc** (`docx`)
-   * and mounts/updates the group's top `chat_tab` (`tab_type: "doc"`).
+   * Creates or updates the project's full-screen **All-in-One HTML5 Project Board Cloud Doc**
+   * (`docx`) and mounts/updates the group's top `chat_tab` (`tab_type: "doc"`).
    *
-   * When `feishu.jsonc` configures `gitGraphAddonComponentTypeId`, preserves any live
-   * `boardAddonBlockId` in-place so open Feishu Docs Add-on iframes never unmount during
-   * workflow state transitions.
+   * Skips all `docx` block-write calls (`0` write calls) when `boardDocToken` and
+   * `boardAddonBlockId` already exist and `snapshot.contentHash` matches persisted
+   * `boardDataHash` (unless `options?.force === true`, a block was manually deleted, or
+   * `gitGraphAddonComponentTypeId` migrated).
    */
   public async syncProjectBoard(
     projectId: string,
@@ -665,12 +667,13 @@ export class ProjectBoardDocSynchronizer {
   }
 
   /**
-   * Event-driven zero-flicker data sync for the embedded Workflow-Aware Git Graph Add-on.
+   * Hash-deduplicated snapshot sync for the Project Board Cloud Doc.
    *
    * Collects `GitGraphSnapshot`; skips OpenAPI completely (`0` calls) when `contentHash`
-   * matches persisted `boardDataHash` (unless `force: true`). Otherwise patches ONLY
-   * `boardDataBlockId` in-place via `docx.documentBlock.patch`, falling back to full
-   * `syncProjectBoard` self-heal only when the block or document anchor was deleted.
+   * matches persisted `boardDataHash` (unless `force: true`). In custom `opdev` mode,
+   * patches ONLY `boardDataBlockId` in-place via `docx.documentBlock.patch`; in default
+   * built-in `<html5-block>` mode, updates the single HTML5 block cleanly when the hash
+   * changes.
    */
   public async syncProjectGitGraphData(
     projectId: string,
@@ -684,13 +687,85 @@ export class ProjectBoardDocSynchronizer {
   private runSerialized<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.projectOpChains.get(projectId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(fn);
-    const tracked = next.finally(() => {
+    const tracked = next.catch(() => undefined).finally(() => {
       if (this.projectOpChains.get(projectId) === tracked) {
         this.projectOpChains.delete(projectId);
       }
     });
     this.projectOpChains.set(projectId, tracked);
     return next;
+  }
+
+  private async resolveProjectMemberNames(
+    project: ProjectConfig,
+    tasks: readonly WorkflowState[],
+    client: FeishuSdkClient,
+  ): Promise<ReadonlyMap<string, string>> {
+    return this.memberNameCache.resolveForWorkflows({
+      chatId: project.chatId,
+      tasks,
+      client,
+    });
+  }
+
+  private async verifyLiveBoardAnchorsUnchanged(params: {
+    readonly client: FeishuSdkClient;
+    readonly boardDocToken: string;
+    readonly expectedComponentTypeId: string;
+    readonly existingAddonBlockId: string;
+    readonly existingDataBlockId?: string;
+    readonly isCustomOpdevMode: boolean;
+    readonly cachedComponentTypeId?: string;
+  }): Promise<boolean> {
+    if (
+      params.cachedComponentTypeId &&
+      params.cachedComponentTypeId !== params.expectedComponentTypeId
+    ) {
+      return false;
+    }
+    if (typeof params.client.docx?.documentBlock?.get !== "function") {
+      return true;
+    }
+
+    const rootChildren = await listDocumentRootChildIds(
+      params.client,
+      params.boardDocToken,
+      { skipIfUnsupported: true },
+    );
+    if (rootChildren !== undefined) {
+      if (!rootChildren.includes(params.existingAddonBlockId)) {
+        return false;
+      }
+      if (params.isCustomOpdevMode) {
+        if (!params.existingDataBlockId || !rootChildren.includes(params.existingDataBlockId)) {
+          return false;
+        }
+      } else if (rootChildren.length !== 1) {
+        // Legacy multi-block native Docx layout still present -> upgrade cleanly to single HTML5 block.
+        return false;
+      }
+    }
+
+    try {
+      const addonBlockRes = await params.client.docx.documentBlock.get({
+        path: {
+          document_id: params.boardDocToken,
+          block_id: params.existingAddonBlockId,
+        },
+      });
+      if (addonBlockRes?.code !== undefined && addonBlockRes.code !== 0) {
+        return false;
+      }
+      const liveComponentTypeId =
+        addonBlockRes?.data?.block?.add_ons?.component_type_id?.trim();
+      if (liveComponentTypeId && liveComponentTypeId !== params.expectedComponentTypeId) {
+        return false;
+      }
+    } catch {
+      // Best-effort verification only when block get throws unexpectedly.
+    }
+
+    return true;
   }
 
   private async syncProjectBoardInternal(
@@ -701,18 +776,111 @@ export class ProjectBoardDocSynchronizer {
     const tasks = this.store.listWorkflows(projectId);
     const webOrigin = this.resolveWebOrigin();
     const botName = this.getBotName?.();
-    const componentTypeId = this.resolveGitGraphAddonComponentTypeId();
+    const client = this.getClient(projectId);
+    const memberNames = await this.resolveProjectMemberNames(project, tasks, client);
+
+    const configuredComponentTypeId = this.resolveGitGraphAddonComponentTypeId();
+    const isCustomOpdevMode = isCustomOpdevComponentTypeId(configuredComponentTypeId);
+    const effectiveComponentTypeId = isCustomOpdevMode
+      ? configuredComponentTypeId!
+      : BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID;
 
     const snapshot =
-      componentTypeId !== undefined
-        ? (options?.snapshot ??
-          (await collectProjectGitGraphSnapshot({
-            store: this.store,
+      options?.snapshot ??
+      (await collectProjectGitGraphSnapshot({
+        store: this.store,
+        projectId,
+        webOrigin,
+        nowIso: this.nowIso,
+        memberNames,
+      }));
+
+    const cached = this.cachedBoardMeta.get(projectId);
+    let boardDocToken =
+      project.boardDocToken?.trim() || cached?.boardDocToken || "";
+    const isExisting = Boolean(boardDocToken);
+
+    const existingAddonBlockId =
+      project.boardAddonBlockId?.trim() || cached?.boardAddonBlockId;
+    const existingDataBlockId =
+      project.boardDataBlockId?.trim() || cached?.boardDataBlockId;
+    const existingDataHash =
+      project.boardDataHash?.trim() || cached?.boardDataHash;
+    const existingTabId =
+      project.boardChatTabId?.trim() || cached?.boardChatTabId;
+
+    const modeAnchorsMatch = isCustomOpdevMode
+      ? Boolean(existingAddonBlockId && existingDataBlockId)
+      : Boolean(existingAddonBlockId && !existingDataBlockId);
+
+    // SHA-256 `boardDataHash` deduplication: skip all `docx` block writes when unchanged!
+    if (
+      !options?.force &&
+      isExisting &&
+      modeAnchorsMatch &&
+      existingAddonBlockId &&
+      existingDataHash === snapshot.contentHash
+    ) {
+      const anchorsIntact = await this.verifyLiveBoardAnchorsUnchanged({
+        client,
+        boardDocToken,
+        expectedComponentTypeId: effectiveComponentTypeId,
+        existingAddonBlockId,
+        existingDataBlockId,
+        isCustomOpdevMode,
+        cachedComponentTypeId: cached?.componentTypeId,
+      });
+
+      if (anchorsIntact) {
+        const boardDocUrl = `${webOrigin}/docx/${encodeURIComponent(boardDocToken)}`;
+        const tabResult = await ensureGroupBoardChatTab({
+          client,
+          chatId: project.chatId,
+          boardDocUrl,
+          ...(existingTabId ? { existingTabId } : {}),
+          tabName: this.tabName,
+        });
+        const resolvedTabId = tabResult.tabId ?? existingTabId;
+
+        this.cachedBoardMeta.set(projectId, {
+          boardDocToken,
+          ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
+          boardAddonBlockId: existingAddonBlockId,
+          ...(isCustomOpdevMode && existingDataBlockId
+            ? { boardDataBlockId: existingDataBlockId }
+            : {}),
+          boardDataHash: snapshot.contentHash,
+          componentTypeId: effectiveComponentTypeId,
+        });
+
+        if (resolvedTabId && resolvedTabId !== project.boardChatTabId) {
+          await this.persistBoardMetadata({
             projectId,
-            webOrigin,
-            nowIso: this.nowIso,
-          })))
-        : undefined;
+            boardDocToken,
+            boardChatTabId: resolvedTabId,
+            boardAddonBlockId: existingAddonBlockId,
+            ...(isCustomOpdevMode && existingDataBlockId
+              ? { boardDataBlockId: existingDataBlockId }
+              : { clearBoardDataBlockId: true }),
+            boardDataHash: snapshot.contentHash,
+          });
+        }
+
+        return {
+          boardDocToken,
+          boardDocUrl,
+          ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
+          boardAddonBlockId: existingAddonBlockId,
+          ...(isCustomOpdevMode && existingDataBlockId
+            ? { boardDataBlockId: existingDataBlockId }
+            : {}),
+          boardDataHash: snapshot.contentHash,
+          chatTabMounted: tabResult.mounted,
+          ...(tabResult.error ? { chatTabError: tabResult.error } : {}),
+          skippedDocWrite: true,
+        };
+      }
+    }
 
     const built = buildProjectBoardDocBlocks({
       project,
@@ -720,19 +888,13 @@ export class ProjectBoardDocSynchronizer {
       webOrigin,
       ...(botName ? { botName } : {}),
       syncedAtIso: this.nowIso(),
-      ...(componentTypeId && snapshot
-        ? {
-            gitGraphAddonComponentTypeId: componentTypeId,
-            gitGraphSnapshot: snapshot,
-          }
+      ...(isCustomOpdevMode
+        ? { gitGraphAddonComponentTypeId: effectiveComponentTypeId }
         : {}),
+      gitGraphSnapshot: snapshot,
+      ...(this.buildHtml ? { buildHtml: this.buildHtml } : {}),
+      memberNames,
     });
-
-    const client = this.getClient(projectId);
-    const cached = this.cachedBoardMeta.get(projectId);
-    let boardDocToken =
-      project.boardDocToken?.trim() || cached?.boardDocToken || "";
-    const isExisting = Boolean(boardDocToken);
 
     if (!boardDocToken) {
       const createRes = await client.docx.document.create({
@@ -756,21 +918,14 @@ export class ProjectBoardDocSynchronizer {
 
     let resolvedAddonBlockId: string | undefined;
     let resolvedDataBlockId: string | undefined;
-    const resolvedDataHash = snapshot?.contentHash;
+    const resolvedDataHash = snapshot.contentHash;
 
-    const existingAddonBlockId =
-      project.boardAddonBlockId?.trim() || cached?.boardAddonBlockId;
-    const existingDataBlockId =
-      project.boardDataBlockId?.trim() || cached?.boardDataBlockId;
-    const existingDataHash =
-      project.boardDataHash?.trim() || cached?.boardDataHash;
-
-    if (componentTypeId && snapshot && built.addonTempBlockId && built.dataTempBlockId) {
+    if (isCustomOpdevMode && built.addonTempBlockId && built.dataTempBlockId) {
       const preserved = await this.trySyncAroundPreservedAddon({
         client,
         boardDocToken,
         isExisting,
-        componentTypeId,
+        componentTypeId: effectiveComponentTypeId,
         snapshot,
         built,
         existingAddonBlockId,
@@ -795,7 +950,7 @@ export class ProjectBoardDocSynchronizer {
         const discovered = await this.resolveCreatedAddonAndDataBlockIds({
           client,
           boardDocToken,
-          componentTypeId,
+          componentTypeId: effectiveComponentTypeId,
           addonTempBlockId: built.addonTempBlockId,
           dataTempBlockId: built.dataTempBlockId,
           blockIdMap,
@@ -804,7 +959,8 @@ export class ProjectBoardDocSynchronizer {
         resolvedDataBlockId = discovered.boardDataBlockId;
       }
     } else {
-      await replaceDocumentDescendants({
+      // Default zero-config built-in `<html5-block>` mode: replace doc with strictly 1 root HTML5 block.
+      const { blockIdMap } = await replaceDocumentDescendants({
         client,
         documentId: boardDocToken,
         rootBlockIds: built.rootBlockIds,
@@ -813,12 +969,21 @@ export class ProjectBoardDocSynchronizer {
         skipClearIfUnsupported: true,
         errorContext: "Failed to populate Project Board Cloud Doc blocks",
       });
+
+      if (built.addonTempBlockId) {
+        const discovered = await this.resolveCreatedAddonAndDataBlockIds({
+          client,
+          boardDocToken,
+          componentTypeId: BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+          addonTempBlockId: built.addonTempBlockId,
+          blockIdMap,
+        });
+        resolvedAddonBlockId = discovered.boardAddonBlockId;
+      }
+      resolvedDataBlockId = undefined;
     }
 
     const boardDocUrl = `${webOrigin}/docx/${encodeURIComponent(boardDocToken)}`;
-    const existingTabId =
-      project.boardChatTabId?.trim() || cached?.boardChatTabId;
-
     const tabResult = await ensureGroupBoardChatTab({
       client,
       chatId: project.chatId,
@@ -833,7 +998,8 @@ export class ProjectBoardDocSynchronizer {
       ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
       ...(resolvedAddonBlockId ? { boardAddonBlockId: resolvedAddonBlockId } : {}),
       ...(resolvedDataBlockId ? { boardDataBlockId: resolvedDataBlockId } : {}),
-      ...(resolvedDataHash ? { boardDataHash: resolvedDataHash } : {}),
+      boardDataHash: resolvedDataHash,
+      componentTypeId: effectiveComponentTypeId,
     });
 
     await this.persistBoardMetadata({
@@ -841,8 +1007,10 @@ export class ProjectBoardDocSynchronizer {
       boardDocToken,
       ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
       ...(resolvedAddonBlockId ? { boardAddonBlockId: resolvedAddonBlockId } : {}),
-      ...(resolvedDataBlockId ? { boardDataBlockId: resolvedDataBlockId } : {}),
-      ...(resolvedDataHash ? { boardDataHash: resolvedDataHash } : {}),
+      ...(resolvedDataBlockId
+        ? { boardDataBlockId: resolvedDataBlockId }
+        : { clearBoardDataBlockId: true }),
+      boardDataHash: resolvedDataHash,
     });
 
     return {
@@ -851,9 +1019,10 @@ export class ProjectBoardDocSynchronizer {
       ...(resolvedTabId ? { boardChatTabId: resolvedTabId } : {}),
       ...(resolvedAddonBlockId ? { boardAddonBlockId: resolvedAddonBlockId } : {}),
       ...(resolvedDataBlockId ? { boardDataBlockId: resolvedDataBlockId } : {}),
-      ...(resolvedDataHash ? { boardDataHash: resolvedDataHash } : {}),
+      boardDataHash: resolvedDataHash,
       chatTabMounted: tabResult.mounted,
       ...(tabResult.error ? { chatTabError: tabResult.error } : {}),
+      skippedDocWrite: false,
     };
   }
 
@@ -1001,7 +1170,7 @@ export class ProjectBoardDocSynchronizer {
             blocks: middleBlocks,
             clearExisting: false,
             insertIndex: beforeRootIds.length + 1,
-            errorContext: "Failed to update Project Board workflow sections",
+            errorContext: "Failed to update Project Board sections",
           });
         }
 
@@ -1012,7 +1181,7 @@ export class ProjectBoardDocSynchronizer {
       }
     }
 
-    // Preserve `existingAddonBlockId` while rebuilding summary + workflow sections + fresh data block.
+    // Preserve `existingAddonBlockId` while rebuilding surrounding sections + fresh data block.
     await deleteDocumentChildRange(
       params.client,
       params.boardDocToken,
@@ -1045,7 +1214,7 @@ export class ProjectBoardDocSynchronizer {
       blocks: afterAddonWithDataBlocks,
       clearExisting: false,
       insertIndex: beforeRootIds.length + 1,
-      errorContext: "Failed to update Project Board workflow sections and Git data block",
+      errorContext: "Failed to update Project Board Git data block",
     });
 
     const discovered = await this.resolveCreatedAddonAndDataBlockIds({
@@ -1071,15 +1240,19 @@ export class ProjectBoardDocSynchronizer {
     readonly boardDocToken: string;
     readonly componentTypeId: string;
     readonly addonTempBlockId: string;
-    readonly dataTempBlockId: string;
+    readonly dataTempBlockId?: string;
     readonly blockIdMap: ReadonlyMap<string, string>;
     readonly knownAddonBlockId?: string;
   }): Promise<{ readonly boardAddonBlockId?: string; readonly boardDataBlockId?: string }> {
     let boardAddonBlockId =
       params.knownAddonBlockId ?? params.blockIdMap.get(params.addonTempBlockId);
-    let boardDataBlockId = params.blockIdMap.get(params.dataTempBlockId);
+    let boardDataBlockId = params.dataTempBlockId
+      ? params.blockIdMap.get(params.dataTempBlockId)
+      : undefined;
 
-    if (!boardAddonBlockId || !boardDataBlockId) {
+    const needsDataLookup = Boolean(params.dataTempBlockId && !boardDataBlockId);
+
+    if (!boardAddonBlockId || needsDataLookup) {
       try {
         const listed = await listDocumentBlocks(params.client, params.boardDocToken, {
           skipIfUnsupported: true,
@@ -1095,7 +1268,7 @@ export class ProjectBoardDocSynchronizer {
               boardAddonBlockId = addonNode.block_id;
             }
           }
-          if (!boardDataBlockId) {
+          if (params.dataTempBlockId && !boardDataBlockId) {
             const dataNode = listed.find(
               (b) =>
                 b.block_type === DocxBlockType.Code &&
@@ -1111,7 +1284,7 @@ export class ProjectBoardDocSynchronizer {
       }
     }
 
-    if (!boardAddonBlockId || !boardDataBlockId) {
+    if (!boardAddonBlockId || (params.dataTempBlockId && !boardDataBlockId)) {
       try {
         const rootChildren = await listDocumentRootChildIds(
           params.client,
@@ -1122,7 +1295,11 @@ export class ProjectBoardDocSynchronizer {
           if (!boardAddonBlockId && rootChildren.includes(params.addonTempBlockId)) {
             boardAddonBlockId = params.addonTempBlockId;
           }
-          if (!boardDataBlockId && rootChildren.includes(params.dataTempBlockId)) {
+          if (
+            params.dataTempBlockId &&
+            !boardDataBlockId &&
+            rootChildren.includes(params.dataTempBlockId)
+          ) {
             boardDataBlockId = params.dataTempBlockId;
           }
         }
@@ -1141,14 +1318,16 @@ export class ProjectBoardDocSynchronizer {
     projectId: string,
     options?: SyncProjectGitGraphDataOptions,
   ): Promise<SyncProjectGitGraphDataResult> {
-    const componentTypeId = this.resolveGitGraphAddonComponentTypeId();
-    if (!componentTypeId) {
-      return {
-        updated: false,
-        skipped: true,
-        reason: "addon_not_configured",
-      };
-    }
+    const project = this.store.readProjectConfig(projectId);
+    const tasks = this.store.listWorkflows(projectId);
+    const client = this.getClient(projectId);
+    const memberNames = await this.resolveProjectMemberNames(project, tasks, client);
+
+    const configuredComponentTypeId = this.resolveGitGraphAddonComponentTypeId();
+    const isCustomOpdevMode = isCustomOpdevComponentTypeId(configuredComponentTypeId);
+    const effectiveComponentTypeId = isCustomOpdevMode
+      ? configuredComponentTypeId!
+      : BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID;
 
     const webOrigin = this.resolveWebOrigin();
     const snapshot = await collectProjectGitGraphSnapshot({
@@ -1156,9 +1335,9 @@ export class ProjectBoardDocSynchronizer {
       projectId,
       webOrigin,
       nowIso: this.nowIso,
+      memberNames,
     });
 
-    const project = this.store.readProjectConfig(projectId);
     const cached = this.cachedBoardMeta.get(projectId);
     const boardDocToken =
       project.boardDocToken?.trim() || cached?.boardDocToken;
@@ -1169,8 +1348,51 @@ export class ProjectBoardDocSynchronizer {
     const boardDataHash =
       project.boardDataHash?.trim() || cached?.boardDataHash;
 
+    const componentMatches =
+      !cached?.componentTypeId || cached.componentTypeId === effectiveComponentTypeId;
+
+    // Default built-in `<html5-block>` mode: single block, hash-deduplicated.
+    if (!isCustomOpdevMode) {
+      if (
+        !options?.force &&
+        componentMatches &&
+        boardDocToken &&
+        boardAddonBlockId &&
+        !boardDataBlockId &&
+        boardDataHash === snapshot.contentHash
+      ) {
+        return {
+          updated: false,
+          skipped: true,
+          reason: "unchanged_hash",
+          boardDocToken,
+          boardAddonBlockId,
+          contentHash: snapshot.contentHash,
+        };
+      }
+
+      const selfHealed = !boardDocToken || !boardAddonBlockId;
+      const rebuilt = await this.syncProjectBoardInternal(projectId, {
+        snapshot,
+        force: true,
+      });
+      return {
+        updated: true,
+        skipped: false,
+        ...(selfHealed ? { selfHealed: true } : {}),
+        reason: "rebuilt",
+        boardDocToken: rebuilt.boardDocToken,
+        ...(rebuilt.boardAddonBlockId
+          ? { boardAddonBlockId: rebuilt.boardAddonBlockId }
+          : {}),
+        contentHash: snapshot.contentHash,
+      };
+    }
+
+    // Optional custom `opdev` override mode: in-place `documentBlock.patch` on `boardDataBlockId`.
     if (
       !options?.force &&
+      componentMatches &&
       boardDocToken &&
       boardAddonBlockId &&
       boardDataBlockId &&
@@ -1187,8 +1409,11 @@ export class ProjectBoardDocSynchronizer {
       };
     }
 
-    if (!boardDocToken || !boardAddonBlockId || !boardDataBlockId) {
-      const rebuilt = await this.syncProjectBoardInternal(projectId, { snapshot });
+    if (!componentMatches || !boardDocToken || !boardAddonBlockId || !boardDataBlockId) {
+      const rebuilt = await this.syncProjectBoardInternal(projectId, {
+        snapshot,
+        force: true,
+      });
       return {
         updated: true,
         skipped: false,
@@ -1205,7 +1430,6 @@ export class ProjectBoardDocSynchronizer {
       };
     }
 
-    const client = this.getClient(projectId);
     try {
       await patchDocumentBlockText(
         client,
@@ -1218,7 +1442,10 @@ export class ProjectBoardDocSynchronizer {
         throw error;
       }
       // Data block was likely deleted manually; self-heal via full board sync (preserving addon if still present).
-      const rebuilt = await this.syncProjectBoardInternal(projectId, { snapshot });
+      const rebuilt = await this.syncProjectBoardInternal(projectId, {
+        snapshot,
+        force: true,
+      });
       return {
         updated: true,
         skipped: false,
@@ -1242,6 +1469,7 @@ export class ProjectBoardDocSynchronizer {
       boardAddonBlockId,
       boardDataBlockId,
       boardDataHash: snapshot.contentHash,
+      componentTypeId: effectiveComponentTypeId,
     });
 
     await this.persistBoardMetadata({
@@ -1270,20 +1498,32 @@ export class ProjectBoardDocSynchronizer {
     readonly boardChatTabId?: string;
     readonly boardAddonBlockId?: string;
     readonly boardDataBlockId?: string;
+    readonly clearBoardDataBlockId?: boolean;
     readonly boardDataHash?: string;
   }): Promise<void> {
     if (this.onPersistBoardMeta) {
-      await this.onPersistBoardMeta(meta);
+      await this.onPersistBoardMeta({
+        projectId: meta.projectId,
+        boardDocToken: meta.boardDocToken,
+        ...(meta.boardChatTabId ? { boardChatTabId: meta.boardChatTabId } : {}),
+        ...(meta.boardAddonBlockId ? { boardAddonBlockId: meta.boardAddonBlockId } : {}),
+        ...(meta.boardDataBlockId ? { boardDataBlockId: meta.boardDataBlockId } : {}),
+        ...(meta.boardDataHash ? { boardDataHash: meta.boardDataHash } : {}),
+      });
     }
 
-    this.store.updateProjectConfig(meta.projectId, (current) => ({
-      ...current,
-      boardDocToken: meta.boardDocToken,
-      ...(meta.boardChatTabId ? { boardChatTabId: meta.boardChatTabId } : {}),
-      ...(meta.boardAddonBlockId ? { boardAddonBlockId: meta.boardAddonBlockId } : {}),
-      ...(meta.boardDataBlockId ? { boardDataBlockId: meta.boardDataBlockId } : {}),
-      ...(meta.boardDataHash ? { boardDataHash: meta.boardDataHash } : {}),
-    }));
+    this.store.updateProjectConfig(meta.projectId, (current) => {
+      const { boardDataBlockId: _existingDataBlockId, ...withoutDataBlockId } = current;
+      const base = meta.clearBoardDataBlockId ? withoutDataBlockId : current;
+      return {
+        ...base,
+        boardDocToken: meta.boardDocToken,
+        ...(meta.boardChatTabId ? { boardChatTabId: meta.boardChatTabId } : {}),
+        ...(meta.boardAddonBlockId ? { boardAddonBlockId: meta.boardAddonBlockId } : {}),
+        ...(meta.boardDataBlockId ? { boardDataBlockId: meta.boardDataBlockId } : {}),
+        ...(meta.boardDataHash ? { boardDataHash: meta.boardDataHash } : {}),
+      };
+    });
   }
 
   private resolveGitGraphAddonComponentTypeId(): string | undefined {

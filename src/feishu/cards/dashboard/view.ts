@@ -1,4 +1,8 @@
 import type { ProjectConfig, WorkflowState } from "../../../storage/schemas.js";
+import {
+  resolveRequesterDisplayName,
+  seedMemberNamesFromWorkflows,
+} from "../../docs/member-names.js";
 import type {
   CardKitV2Button,
   CardKitV2Card,
@@ -76,6 +80,8 @@ export interface BuildProjectDashboardCardParams {
   /** Optional direct URL to the project's full-screen Project Board Cloud Doc. */
   readonly boardDocUrl?: string;
   readonly pendingConfirm?: DashboardPendingConfirm;
+  /** Optional pre-resolved `open_id -> displayName` map so raw `ou_...` IDs never render on cards. */
+  readonly memberNames?: ReadonlyMap<string, string>;
 }
 
 function buildDashboardTopBar(params: {
@@ -254,8 +260,9 @@ function buildDashboardWorkflowRow(params: {
   readonly webOrigin: string;
   readonly basePayload: Record<string, unknown>;
   readonly pendingConfirm?: DashboardPendingConfirm;
+  readonly memberNames?: ReadonlyMap<string, string>;
 }): CardKitV2Element {
-  const { task, idx, webOrigin, basePayload, pendingConfirm } = params;
+  const { task, idx, webOrigin, basePayload, pendingConfirm, memberNames } = params;
   const slugText = escapeCardMarkdownText(task.slug);
   const distinctTitle =
     task.title?.trim() && task.title.trim() !== task.slug
@@ -267,7 +274,9 @@ function buildDashboardWorkflowRow(params: {
       ? ` R${task.revisionRound}`
       : "";
   const riskMeta = getRiskTierBadge(task.riskTier);
-  const requester = escapeCardMarkdownText(task.requesterName?.trim() || task.requesterId);
+  const requester = escapeCardMarkdownText(
+    resolveRequesterDisplayName(task, memberNames),
+  );
   const updated = formatUtcMinuteTimestamp(task.updatedAt);
 
   const overrideTags = [
@@ -607,6 +616,7 @@ export function buildProjectDashboardCard(
   const activeTasks = filterChangesByDashboardTab(tasks, "active");
   const approvalTasks = filterChangesByDashboardTab(tasks, "approval");
   const historyTasks = filterChangesByDashboardTab(tasks, "history");
+  const effectiveMemberNames = seedMemberNamesFromWorkflows(tasks, params.memberNames);
 
   const currentList =
     tab === "approval" ? approvalTasks : tab === "history" ? historyTasks : activeTasks;
@@ -662,6 +672,7 @@ export function buildProjectDashboardCard(
           webOrigin,
           basePayload,
           pendingConfirm,
+          memberNames: effectiveMemberNames,
         }),
       );
     }

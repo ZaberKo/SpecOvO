@@ -47,6 +47,15 @@ export {
   type GitGraphWorkflowItem,
 } from "./git-graph-schema.js";
 export {
+  FEISHU_OPEN_ID_PATTERN,
+  FeishuChatMemberNameCache,
+  formatFallbackMemberName,
+  isFeishuOpenId,
+  resolveRequesterDisplayName,
+  seedMemberNamesFromWorkflows,
+} from "./member-names.js";
+export {
+  BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
   buildProjectBoardDocBlocks,
   ensureGroupBoardChatTab,
   PROJECT_BOARD_GIT_ADDON_TEMP_ID,
