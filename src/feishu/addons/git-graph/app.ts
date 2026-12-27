@@ -1962,7 +1962,9 @@ export class GitGraphApp {
             text: localizedStageLabel(wf.stage, wf.stageLabel, this.locale),
           }),
           el('span', { className: 'decision-card-title', text: wf.title || wf.slug }),
-          el('span', { className: 'mono sub-slug', text: wf.slug }),
+          wf.title && wf.title !== wf.slug
+            ? el('span', { className: 'mono sub-slug', text: wf.slug })
+            : null,
         ),
         this.renderReviewDocLink(wf.reviewDocUrl, 'is-prominent'),
       ),
@@ -2032,7 +2034,9 @@ export class GitGraphApp {
             text: localizedStageLabel(wf.stage, wf.stageLabel, this.locale),
           }),
           el('span', { className: 'board-row-title', text: wf.title || wf.slug }),
-          el('span', { className: 'mono sub-slug', text: wf.slug }),
+          wf.title && wf.title !== wf.slug
+            ? el('span', { className: 'mono sub-slug', text: wf.slug })
+            : null,
         ),
         el(
           'div',
@@ -2095,10 +2099,12 @@ export class GitGraphApp {
         { className: 'board-row-title-line' },
         el('span', {
           className: `pill ${stagePillClass(wf.stage)}`,
-          text: wf.stageLabel || wf.stage,
+          text: localizedStageLabel(wf.stage, wf.stageLabel, this.locale),
         }),
         el('span', { className: 'board-row-title', text: wf.title || wf.slug }),
-        el('span', { className: 'mono sub-slug', text: wf.slug }),
+        wf.title && wf.title !== wf.slug
+          ? el('span', { className: 'mono sub-slug', text: wf.slug })
+          : null,
       ),
       el(
         'div',
