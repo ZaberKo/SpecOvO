@@ -1,5 +1,6 @@
 import type { ProjectConfig } from "../../../storage/schemas.js";
 import type { SpecovoStore } from "../../../storage/store.js";
+import { FeishuChatMemberNameCache } from "../../docs/member-names.js";
 import { ProjectBoardDocSynchronizer } from "../../docs/project-board-doc.js";
 import { isAuthorizedProjectMember } from "../../rbac.js";
 import { sanitizeFeishuErrorMessage } from "../../safe-error.js";
@@ -87,12 +88,17 @@ export class ProjectDashboardController {
   private readonly cardSequences = new Map<string, number>();
   private readonly pinnedViewState = new Map<string, { tab: DashboardTab; page: number }>();
   private readonly topNoticeSyncedMessages = new Set<string>();
+  private readonly memberNameCache: FeishuChatMemberNameCache;
 
   public constructor(options: ProjectDashboardControllerOptions) {
     this.store = options.store;
     this.getClient = options.getClient;
     this.getBotName = options.getBotName;
     this.nowFn = options.now ?? (() => Date.now());
+    this.memberNameCache =
+      typeof options.boardDocSync?.getMemberNameCache === "function"
+        ? options.boardDocSync.getMemberNameCache()
+        : new FeishuChatMemberNameCache();
     this.boardDocSync =
       options.enableBoardDocSync === false
         ? undefined
@@ -102,6 +108,7 @@ export class ProjectDashboardController {
             getClient: options.getClient,
             ...(options.getBotName ? { getBotName: options.getBotName } : {}),
             nowIso: () => new Date(this.nowFn()).toISOString(),
+            memberNameCache: this.memberNameCache,
           }));
     this.onOpenProjectConfig = options.onOpenProjectConfig;
     this.onSendApprovalCard = options.onSendApprovalCard;
@@ -120,6 +127,7 @@ export class ProjectDashboardController {
       page?: number;
       boardDocUrl?: string;
       pendingConfirm?: DashboardPendingConfirm;
+      memberNames?: ReadonlyMap<string, string>;
     },
   ): CardKitV2Card {
     const project = this.store.readProjectConfig(projectId);
@@ -128,6 +136,8 @@ export class ProjectDashboardController {
     const botName = this.getBotName?.();
     const boardDocUrl =
       options?.boardDocUrl ?? this.boardDocSync?.getBoardDocUrl(projectId);
+    const memberNames =
+      options?.memberNames ?? this.memberNameCache.getCachedNames(project.chatId);
     return buildProjectDashboardCard({
       project,
       tasks,
@@ -137,6 +147,26 @@ export class ProjectDashboardController {
       ...(botName ? { botName } : {}),
       ...(boardDocUrl ? { boardDocUrl } : {}),
       ...(options?.pendingConfirm ? { pendingConfirm: options.pendingConfirm } : {}),
+      ...(memberNames ? { memberNames } : {}),
+    });
+  }
+
+  private async resolveMemberNames(projectId: string): Promise<ReadonlyMap<string, string>> {
+    const project = this.store.getProject(projectId);
+    if (!project) {
+      return new Map();
+    }
+    const tasks = this.store.listWorkflows(projectId);
+    let client: FeishuSdkClient | undefined;
+    try {
+      client = this.getClient(projectId);
+    } catch {
+      client = undefined;
+    }
+    return this.memberNameCache.resolveForWorkflows({
+      chatId: project.chatId,
+      tasks,
+      ...(client ? { client } : {}),
     });
   }
 
@@ -144,6 +174,7 @@ export class ProjectDashboardController {
     projectId: string,
   ): Promise<{ cardId: string; messageId: string; boardDocUrl?: string }> {
     const boardUrl = await this.trySyncBoardDoc(projectId);
+    await this.resolveMemberNames(projectId);
     const project = this.store.readProjectConfig(projectId);
     if (project.dashboardCardId && project.dashboardMessageId) {
       return this.updateOrHealPinnedDashboard(projectId, boardUrl);
@@ -157,6 +188,7 @@ export class ProjectDashboardController {
       return;
     }
     const boardUrl = await this.trySyncBoardDoc(projectId);
+    await this.resolveMemberNames(projectId);
     await this.updateOrHealPinnedDashboard(projectId, boardUrl);
   }
 
@@ -177,10 +209,12 @@ export class ProjectDashboardController {
   ): Promise<{ cardId: string; messageId: string }> {
     const cleanId = recipientOpenId.trim();
     const boardUrl = await this.trySyncBoardDoc(projectId);
+    const memberNames = await this.resolveMemberNames(projectId);
     const card = this.buildCard(projectId, {
       tab: "active",
       page: 1,
       ...(boardUrl ? { boardDocUrl: boardUrl } : {}),
+      memberNames,
     });
     const client = this.getClient(projectId);
     return createAndSendCard({
@@ -254,14 +288,16 @@ export class ProjectDashboardController {
 
     if (action === DASHBOARD_CARD_ACTIONS.SET_TAB || action === DASHBOARD_CARD_ACTIONS.SET_PAGE) {
       recordPinnedView(tab, page);
+      const memberNames = await this.resolveMemberNames(projectId);
       return {
-        card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(projectId, { tab, page, memberNames }) },
       };
     }
 
     if (action === DASHBOARD_CARD_ACTIONS.REFRESH) {
       recordPinnedView(tab, page);
       const cachedBoardUrl = this.boardDocSync?.getBoardDocUrl(projectId);
+      const memberNames = await this.resolveMemberNames(projectId);
       void this.trySyncBoardDoc(projectId);
       if (project.chatId && project.dashboardMessageId) {
         try {
@@ -279,14 +315,16 @@ export class ProjectDashboardController {
             tab,
             page,
             ...(cachedBoardUrl ? { boardDocUrl: cachedBoardUrl } : {}),
+            memberNames,
           }),
         },
       };
     }
 
     if (action === DASHBOARD_CARD_ACTIONS.CANCEL_CONFIRM) {
+      const memberNames = await this.resolveMemberNames(projectId);
       return {
-        card: { type: "raw", data: this.buildCard(projectId, { tab, page }) },
+        card: { type: "raw", data: this.buildCard(projectId, { tab, page, memberNames }) },
       };
     }
 

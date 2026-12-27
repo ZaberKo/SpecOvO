@@ -3037,5 +3037,67 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(serialized).toContain("https://feishu.cn/docx/doxcn_accept_r1");
     expect(serialized).not.toContain("doxcn_legacy_gate1");
     expect(serialized).not.toContain("doxcn_legacy_gate2");
+    expect(serialized).toContain("Member · …1");
+    expect(serialized).not.toContain("ou_1");
+  });
+
+  it("resolves raw ou_... requesterIds via cached im.chatMembers.get on ProjectDashboardController and formats unresolvable IDs cleanly", async () => {
+    const { store } = makeSeededStore("dash-members");
+    const mock = createPanelMockClient();
+    const rawZaberId = "ou_fcdd1220f53b91606fc08803973d579d";
+    const rawMissingId = "ou_departed000000000000000000beef";
+    let chatMembersCalls = 0;
+
+    mock.client.im.chatMembers.get = vi.fn(async () => {
+      chatMembersCalls += 1;
+      return {
+        code: 0,
+        data: {
+          items: [{ member_id: rawZaberId, name: "Zaber" }],
+          has_more: false,
+        },
+      };
+    }) as unknown as typeof mock.client.im.chatMembers.get;
+
+    store.writeWorkflowState(
+      makeTask({
+        slug: "zaber-feature",
+        title: "Zaber Feature",
+        requesterId: rawZaberId,
+        requesterName: undefined,
+      }),
+    );
+    store.writeWorkflowState(
+      makeTask({
+        slug: "ghost-feature",
+        title: "Ghost Feature",
+        requesterId: rawMissingId,
+        requesterName: undefined,
+      }),
+    );
+
+    const controller = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      enableBoardDocSync: false,
+    });
+
+    const ensured = await controller.ensureProjectDashboard("demo-app");
+    expect(chatMembersCalls).toBe(1);
+    const firstCardJson = JSON.stringify(mock.createdCards.get(ensured.cardId));
+    expect(firstCardJson).toContain("Zaber");
+    expect(firstCardJson).toContain("Member · …beef");
+    expect(firstCardJson).not.toContain(rawZaberId);
+    expect(firstCardJson).not.toContain(rawMissingId);
+
+    // Refresh reuses cached member lookup (0 additional chatMembers.get calls)
+    await controller.refreshProjectDashboard("demo-app");
+    expect(chatMembersCalls).toBe(1);
+    const updates = mock.updatedCards.get(ensured.cardId) ?? [];
+    const refreshedCardJson = JSON.stringify(updates[updates.length - 1]?.card);
+    expect(refreshedCardJson).toContain("Zaber");
+    expect(refreshedCardJson).toContain("Member · …beef");
+    expect(refreshedCardJson).not.toContain(rawZaberId);
+    expect(refreshedCardJson).not.toContain(rawMissingId);
   });
 });

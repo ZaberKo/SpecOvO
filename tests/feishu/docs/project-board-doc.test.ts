@@ -3,9 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
   buildProjectBoardDocBlocks,
   buildSinglePageReviewDocBlocks,
   ensureGroupBoardChatTab,
+  FeishuChatMemberNameCache,
   ProjectBoardDocSynchronizer,
   reviewSubmissionToSinglePageDocInput,
   validateReviewSubmission,
@@ -67,11 +69,18 @@ function makeWorkflow(overrides: Partial<WorkflowState> & { slug: string }): Wor
   };
 }
 
-function createMockBoardClient(options?: { failChatTab?: boolean }) {
+function createMockBoardClient(options?: {
+  failChatTab?: boolean;
+  chatMembersPages?: Array<Array<{ member_id: string; name: string }>>;
+}) {
   let docSeq = 0;
+  let blockSeq = 0;
   const createdDocs: Array<{ docId: string; title: string; folderToken?: string }> = [];
   const writtenBlocks = new Map<string, DocxBlockNode[]>();
   const requestCalls: Array<{ method: string; url: string; data?: unknown }> = [];
+  let chatMembersGetCalls = 0;
+  let descendantCreateCalls = 0;
+  let batchDeleteCalls = 0;
   let chatTabs: Array<{
     tab_id: string;
     tab_name: string;
@@ -80,6 +89,34 @@ function createMockBoardClient(options?: { failChatTab?: boolean }) {
   }> = [];
 
   const client = {
+    im: {
+      chatMembers: {
+        get: vi.fn(
+          async (payload: { params?: { page_token?: string } }) => {
+            chatMembersGetCalls += 1;
+            const pages = options?.chatMembersPages ?? [
+              [
+                { member_id: "ou_fcdd1220f53b91606fc08803973d579d", name: "Zaber" },
+                { member_id: "ou_member_1", name: "Dev One" },
+              ],
+            ];
+            const pageIdx = payload.params?.page_token
+              ? Number.parseInt(payload.params.page_token, 10)
+              : 0;
+            const items = pages[pageIdx] ?? [];
+            const hasMore = pageIdx + 1 < pages.length;
+            return {
+              code: 0,
+              data: {
+                items,
+                has_more: hasMore,
+                ...(hasMore ? { page_token: String(pageIdx + 1) } : {}),
+              },
+            };
+          },
+        ),
+      },
+    },
     request: vi.fn(async (req: { method: string; url: string; data?: Record<string, unknown> }) => {
       requestCalls.push(req);
       if (req.url.includes("/chat_tabs")) {
@@ -127,31 +164,55 @@ function createMockBoardClient(options?: { failChatTab?: boolean }) {
         }),
       },
       documentBlock: {
-        get: vi.fn(async (payload: { path: { document_id: string } }) => {
+        get: vi.fn(async (payload: { path: { document_id: string; block_id: string } }) => {
           const current = writtenBlocks.get(payload.path.document_id) ?? [];
-          return {
-            code: 0,
-            data: {
-              block: {
-                children: current
-                  .filter((b) => b.parent_id === payload.path.document_id)
-                  .map((b) => b.block_id),
+          if (payload.path.block_id === payload.path.document_id) {
+            return {
+              code: 0,
+              data: {
+                block: {
+                  block_id: payload.path.document_id,
+                  children: current
+                    .filter((b) => b.parent_id === payload.path.document_id)
+                    .map((b) => b.block_id),
+                },
               },
-            },
-          };
+            };
+          }
+          const found = current.find((b) => b.block_id === payload.path.block_id);
+          if (!found) {
+            return { code: 1770002, msg: "not found" };
+          }
+          return { code: 0, data: { block: found } };
         }),
       },
       documentBlockChildren: {
         batchDelete: vi.fn(async (payload: { path: { document_id: string } }) => {
+          batchDeleteCalls += 1;
           writtenBlocks.set(payload.path.document_id, []);
           return { code: 0, data: {} };
         }),
       },
       documentBlockDescendant: {
         create: vi.fn(
-          async (payload: { path: { document_id: string }; data: { descendants: DocxBlockNode[] } }) => {
-            writtenBlocks.set(payload.path.document_id, payload.data.descendants);
-            return { code: 0, data: {} };
+          async (payload: {
+            path: { document_id: string };
+            data: { children_id: string[]; descendants: DocxBlockNode[] };
+          }) => {
+            descendantCreateCalls += 1;
+            const relations: Array<{ temporary_block_id: string; block_id: string }> = [];
+            const materialized = payload.data.descendants.map((node) => {
+              const srvId = `blk_srv_${++blockSeq}`;
+              relations.push({ temporary_block_id: node.block_id, block_id: srvId });
+              const isRoot = payload.data.children_id.includes(node.block_id);
+              return {
+                ...node,
+                block_id: srvId,
+                ...(isRoot ? { parent_id: payload.path.document_id } : {}),
+              };
+            });
+            writtenBlocks.set(payload.path.document_id, materialized);
+            return { code: 0, data: { block_id_relations: relations } };
           },
         ),
       },
@@ -164,11 +225,14 @@ function createMockBoardClient(options?: { failChatTab?: boolean }) {
     writtenBlocks,
     requestCalls,
     getChatTabs: () => chatTabs,
+    getChatMembersGetCalls: () => chatMembersGetCalls,
+    getDescendantCreateCalls: () => descendantCreateCalls,
+    getBatchDeleteCalls: () => batchDeleteCalls,
   };
 }
 
-describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchema", () => {
-  it("builds a Linear-style full-screen Project Board Cloud Doc grouped by Awaiting Approval, Active, and History with Review Doc links", () => {
+describe("ProjectBoardDocSynchronizer, chat_tab Fallback, Member Names & ReviewSubmissionSchema", () => {
+  it("builds a zero-config single <html5-block> Project Board Cloud Doc (zero Callout/prose/code clutter) with resolved requester names", () => {
     const { store } = createSeededBoardStore();
     const project = store.readProjectConfig("evoclass-viewer");
     const tasks = [
@@ -177,6 +241,8 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
         title: "Add OAuth Login",
         stage: "plan_review",
         riskTier: "yellow",
+        requesterId: "ou_fcdd1220f53b91606fc08803973d579d",
+        requesterName: undefined,
         gate1DocToken: "doxcn_oauth_plan",
         codeBranch: "specovo/oauth-login",
         codeBaseRef: "main",
@@ -185,14 +251,10 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
         slug: "linear-ui",
         title: "Linear Dashboard Polish",
         stage: "coding",
+        requesterId: "ou_deadbeef000000000000000000009999",
+        requesterName: undefined,
         codeBranch: "specovo/linear-ui",
         coder: { harness: "claude", model: "claude-sonnet-4-6" },
-      }),
-      makeWorkflow({
-        slug: "grill-intake",
-        title: "Voice Notes Grill",
-        stage: "intake",
-        codeBranch: "specovo/grill-intake",
       }),
       makeWorkflow({
         slug: "csv-export",
@@ -203,35 +265,61 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
       }),
     ];
 
+    const memberNames = new Map<string, string>([
+      ["ou_fcdd1220f53b91606fc08803973d579d", "Zaber"],
+    ]);
+
     const built = buildProjectBoardDocBlocks({
       project,
       tasks,
       webOrigin: "https://feishu.cn",
       botName: "SpecOvO",
       syncedAtIso: "2026-12-23T15:30:00.000Z",
+      memberNames,
     });
 
     expect(built.title).toBe("Project Board · evoclass-viewer");
-    const serialized = JSON.stringify(built.blocks);
-    expect(serialized).toContain("Awaiting Approval (1)");
-    expect(serialized).toContain("Active Workflows (2)");
-    expect(serialized).toContain("Recent History (1)");
-    expect(serialized).toContain("[Grill]");
-    expect(serialized).toContain("[Apply]");
-    expect(serialized).toContain("[Plan Review");
-    expect(serialized).toContain("[Merged]");
-    expect(serialized).not.toContain("Spec Intake");
-    expect(serialized).not.toContain("[Coding]");
-    expect(serialized).not.toContain("[Verifying]");
-    expect(serialized).not.toContain("[Merging]");
-    expect(serialized).toContain("https://feishu.cn/docx/doxcn_oauth_plan");
-    expect(serialized).toContain("https://feishu.cn/docx/doxcn_csv_gate2");
-    expect(serialized).toContain("specovo/oauth-login (base: main)");
-    expect(serialized).toContain("Coder=claude/claude-sonnet-4-6");
-    expect(built.blocks.some((b) => b.block_type === DocxBlockType.Callout)).toBe(true);
+    expect(built.rootBlockIds).toHaveLength(1);
+    expect(built.blocks).toHaveLength(1);
+    expect(built.addonTempBlockId).toBe(built.rootBlockIds[0]);
+    expect(built.dataTempBlockId).toBeUndefined();
+
+    // Zero Callout (🎁), zero Heading/Bullet prose, zero trailing Code block!
+    expect(built.blocks.some((b) => b.block_type === DocxBlockType.Callout)).toBe(false);
+    expect(built.blocks.some((b) => b.block_type === DocxBlockType.Heading1)).toBe(false);
+    expect(built.blocks.some((b) => b.block_type === DocxBlockType.Bullet)).toBe(false);
+    expect(built.blocks.some((b) => b.block_type === DocxBlockType.Code)).toBe(false);
+
+    const htmlBlock = built.blocks[0]!;
+    expect(htmlBlock.block_type).toBe(DocxBlockType.AddOns);
+    expect(htmlBlock.add_ons?.component_id).toBe("");
+    expect(htmlBlock.add_ons?.component_type_id).toBe(
+      BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+    );
+    const parsedRecord = JSON.parse(htmlBlock.add_ons?.record ?? "{}") as { html?: string };
+    expect(parsedRecord.html).toContain("<!doctype html>");
+    expect(parsedRecord.html).toContain('<meta name="use-iframe" content="true">');
+    expect(parsedRecord.html).toContain("Zaber");
+    expect(parsedRecord.html).toContain("Member · …9999");
+    expect(parsedRecord.html).not.toContain("ou_fcdd1220f53b91606fc08803973d579d");
+    expect(parsedRecord.html).not.toContain("ou_deadbeef000000000000000000009999");
+
+    // Injecting custom `buildHtml` serializer is respected directly
+    const customHtmlBuilt = buildProjectBoardDocBlocks({
+      project,
+      tasks,
+      webOrigin: "https://feishu.cn",
+      buildHtml: (snap) => `<!doctype html><html><body>custom:${snap.project}:${snap.workflows.length}</body></html>`,
+    });
+    const customRecord = JSON.parse(customHtmlBuilt.blocks[0]?.add_ons?.record ?? "{}") as {
+      html?: string;
+    };
+    expect(customRecord.html).toBe(
+      "<!doctype html><html><body>custom:evoclass-viewer:3</body></html>",
+    );
   });
 
-  it("creates and updates the Project Board Cloud Doc and mounts/updates the group top chat_tab without duplicating tabs", async () => {
+  it("creates, deduplicates unchanged hashes with 0 docx writes, updates on workflow transitions, and mounts chat_tab without duplicating tabs", async () => {
     const { store } = createSeededBoardStore();
     store.writeWorkflowState(
       makeWorkflow({
@@ -244,8 +332,13 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
     );
 
     const mock = createMockBoardClient();
-    const persisted: Array<{ projectId: string; boardDocToken: string; boardChatTabId?: string }> =
-      [];
+    const persisted: Array<{
+      projectId: string;
+      boardDocToken: string;
+      boardChatTabId?: string;
+      boardAddonBlockId?: string;
+      boardDataHash?: string;
+    }> = [];
 
     const sync = new ProjectBoardDocSynchronizer({
       store,
@@ -259,8 +352,12 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
     const first = await sync.syncProjectBoard("evoclass-viewer");
     expect(first.boardDocToken).toBe("doc_board_1");
     expect(first.boardDocUrl).toBe("https://feishu.cn/docx/doc_board_1");
+    expect(first.boardAddonBlockId).toMatch(/^blk_srv_/);
+    expect(first.boardDataBlockId).toBeUndefined();
+    expect(first.boardDataHash).toMatch(/^[0-9a-f]{64}$/);
     expect(first.chatTabMounted).toBe(true);
     expect(first.boardChatTabId).toBe("tab_1");
+    expect(first.skippedDocWrite).toBe(false);
     expect(mock.createdDocs).toHaveLength(1);
     expect(mock.createdDocs[0]?.folderToken).toBe("fld_root_evo");
     expect(mock.getChatTabs()).toHaveLength(1);
@@ -270,8 +367,21 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
       tab_content: { doc: "https://feishu.cn/docx/doc_board_1" },
     });
     expect(persisted).toHaveLength(1);
+    expect(mock.writtenBlocks.get("doc_board_1")).toHaveLength(1);
 
-    // Second sync reuses existing doc token and skips redundant chat_tabs/update_tabs when tab_name & doc URL already match!
+    // Repeat sync with zero state/Git change issues ZERO docx write calls & ZERO update_tabs calls!
+    const createsBeforeDedup = mock.getDescendantCreateCalls();
+    const deletesBeforeDedup = mock.getBatchDeleteCalls();
+    const dedup = await sync.syncProjectBoard("evoclass-viewer");
+    expect(dedup.boardDocToken).toBe("doc_board_1");
+    expect(dedup.skippedDocWrite).toBe(true);
+    expect(dedup.boardAddonBlockId).toBe(first.boardAddonBlockId);
+    expect(dedup.boardDataHash).toBe(first.boardDataHash);
+    expect(mock.getDescendantCreateCalls()).toBe(createsBeforeDedup);
+    expect(mock.getBatchDeleteCalls()).toBe(deletesBeforeDedup);
+    expect(mock.requestCalls.filter((r) => r.url.endsWith("/update_tabs"))).toHaveLength(0);
+
+    // Workflow state transition updates the single HTML5 block with new hash and keeps chat_tab intact
     store.updateWorkflowState("evoclass-viewer", "add-dark-mode", (c) => ({
       ...c,
       stage: "merged",
@@ -279,12 +389,16 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
     }));
     const second = await sync.syncProjectBoard("evoclass-viewer");
     expect(second.boardDocToken).toBe("doc_board_1");
+    expect(second.skippedDocWrite).toBe(false);
+    expect(second.boardDataHash).not.toBe(first.boardDataHash);
     expect(second.chatTabMounted).toBe(true);
     expect(second.boardChatTabId).toBe("tab_1");
     expect(mock.createdDocs).toHaveLength(1);
     expect(mock.getChatTabs()).toHaveLength(1);
     expect(mock.requestCalls.filter((r) => r.url.endsWith("/update_tabs"))).toHaveLength(0);
-    expect(JSON.stringify(mock.writtenBlocks.get("doc_board_1"))).toContain("Recent History (1)");
+    const updatedBlock = mock.writtenBlocks.get("doc_board_1")?.[0];
+    expect(updatedBlock?.block_type).toBe(DocxBlockType.AddOns);
+    expect(updatedBlock?.add_ons?.record).toContain("Merged");
 
     // Updating when tab_name or boardDocUrl differs triggers update_tabs once
     const updatedTab = await ensureGroupBoardChatTab({
@@ -297,6 +411,63 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback & ReviewSubmissionSchem
     expect(updatedTab).toEqual({ mounted: true, tabId: "tab_1" });
     expect(mock.requestCalls.filter((r) => r.url.endsWith("/update_tabs"))).toHaveLength(1);
     expect(mock.getChatTabs()[0]?.tab_content?.doc).toBe("https://feishu.cn/docx/doc_board_2");
+  });
+
+  it("resolves raw ou_... requesterIds via cached paginated im.chatMembers.get and formats unresolved IDs cleanly", async () => {
+    const { store } = createSeededBoardStore();
+    store.writeWorkflowState(
+      makeWorkflow({
+        slug: "resolved-via-api",
+        title: "Resolved via Chat Members",
+        requesterId: "ou_fcdd1220f53b91606fc08803973d579d",
+        requesterName: undefined,
+      }),
+    );
+    store.writeWorkflowState(
+      makeWorkflow({
+        slug: "resolved-page-2",
+        title: "Resolved on Page 2",
+        requesterId: "ou_page2user00000000000000000002",
+        requesterName: undefined,
+      }),
+    );
+    store.writeWorkflowState(
+      makeWorkflow({
+        slug: "departed-user",
+        title: "Departed User Workflow",
+        requesterId: "ou_departed000000000000000000cafe",
+        requesterName: undefined,
+      }),
+    );
+
+    const mock = createMockBoardClient({
+      chatMembersPages: [
+        [{ member_id: "ou_fcdd1220f53b91606fc08803973d579d", name: "Zaber" }],
+        [{ member_id: "ou_page2user00000000000000000002", name: "Alice" }],
+      ],
+    });
+    const cache = new FeishuChatMemberNameCache();
+    const sync = new ProjectBoardDocSynchronizer({
+      store,
+      getClient: () => mock.client,
+      memberNameCache: cache,
+    });
+
+    await sync.syncProjectBoard("evoclass-viewer");
+    // Paginated once across 2 pages (2 calls total)
+    expect(mock.getChatMembersGetCalls()).toBe(2);
+
+    const htmlRecord = mock.writtenBlocks.get("doc_board_1")?.[0]?.add_ons?.record ?? "";
+    expect(htmlRecord).toContain("Zaber");
+    expect(htmlRecord).toContain("Alice");
+    expect(htmlRecord).toContain("Member · …cafe");
+    expect(htmlRecord).not.toContain("ou_fcdd1220f53b91606fc08803973d579d");
+    expect(htmlRecord).not.toContain("ou_page2user00000000000000000002");
+    expect(htmlRecord).not.toContain("ou_departed000000000000000000cafe");
+
+    // Subsequent syncs hit in-memory cache (0 additional chatMembers.get calls even for departed user!)
+    await sync.syncProjectBoard("evoclass-viewer", { force: true });
+    expect(mock.getChatMembersGetCalls()).toBe(2);
   });
 
   it("degrades gracefully without throwing when im.v1.chatTab permission or API is unavailable", async () => {

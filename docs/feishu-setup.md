@@ -179,24 +179,27 @@ All governance runs inline inside Feishu via `card.action.trigger` with determin
 
 ---
 
-## 7. Optional: Interactive Workflow-Aware Git Graph Docs Add-on (Zero Public IP)
+## 7. All-in-One Interactive HTML5 Project Board & Macro Workflow Git Graph (Zero Config, Zero Public IP)
 
-SpecOvO can embed a live, interactive **Workflow-Aware Git Graph** directly at the top of each project's `chat_tab` **Project Board Cloud Doc** (`block_type: 40`). Because the static bundle is uploaded once to Feishu's official Docs Add-on CDN and reads live updates from a folded `SPECOVO_GIT_GRAPH_DATA_V1` `docx` data block patched in-place by `SpecovoDaemon`, it works on **Feishu Free Edition** with **zero inbound server ports or public IP addresses**.
+SpecOvO automatically renders an **All-in-One Linear-grade HTML5 Project Board & Macro Workflow Git Graph** inside each bound project's `chat_tab` **Project Board Cloud Doc** out of the box — with **zero `opdev` setup**, **zero app review**, **zero inbound server ports or public IP addresses**, and **frugal Feishu Free-Edition quota usage**:
 
-### One-Time Upload with `@lark-opdev/cli`
+- **Zero-Config Built-In HTML5 Block**: By default (when `gitGraphAddonComponentTypeId` is omitted in `~/.specovo/feishu.jsonc`), SpecOvO writes a single self-contained HTML5 block (`block_type: 40`, Feishu's universal built-in `blk_6358a421bca0001c190a9805`, `<= 480 KB`) unifying `Topology` (macro workflow & branch divergence graph), `Board` (`Needs Decision`, `Active`, `History`), and `Branches` (divergence & conflict matrix) inside one clean interactive view.
+- **Workflow-State-Driven Sync (No Background `.git` Polling)**: To preserve Feishu Free Edition's monthly OpenAPI quota and keep the board focused on macro progress rather than intermediate AI micro-commits, SpecOvO syncs the Project Board Cloud Doc strictly on **workflow state transitions** (`Grill`, `Plan Review`, `Apply`, `Verify`, `Acceptance`, `Sync`, `Merged`, `Abandoned`, `Reverted`, `Blocked`), project initialization, and manual **`[ Refresh ]`** clicks on the pinned Dashboard Card — guarded by canonical SHA-256 `boardDataHash` deduplication (`0` `docx` write calls when unchanged).
+- **Human Member Display Names**: Requester `ou_...` OpenIDs are resolved to Feishu display names via cached `im.v1.chatMembers.get` lookup across both the HTML5 Project Board and pinned Dashboard Card.
 
-1. Build the self-contained Docs Add-on bundle (`dist/addons/feishu-git-graph/`):
+### Optional: Custom `@lark-opdev/cli` Docs Add-on Override
+
+Most teams should leave `gitGraphAddonComponentTypeId` unset to use the zero-config built-in HTML5 Project Board above. If your organization prefers hosting a dedicated custom Feishu Docs Add-on (`opdev upload`) backed by the folded `SPECOVO_GIT_GRAPH_DATA_V1` `docx` data block patched in-place:
+
+1. Build the static Docs Add-on bundle (`dist/addons/feishu-git-graph/`):
 
    ```bash
    pnpm build
    ```
 
-2. In the [Feishu Open Platform](https://open.feishu.cn/app) console for your existing SpecOvO Custom App:
-   - Open **Add Features** -> enable **Docs Add-on** (文档小组件).
-   - Create a Docs Add-on component (for example, `SpecOvO Git Graph`) and copy its generated **Block Type ID** (`blk_...`).
-   - Under **Version Management & Release -> Auto-Approve / 免审** (available on Feishu Free Edition for self-built enterprise apps), enable auto-approval so new Add-on uploads go live immediately for your organization.
+2. In the [Feishu Open Platform](https://open.feishu.cn/app) console for your SpecOvO Custom App, enable **Docs Add-on** (文档小组件), create a component, copy its **Block Type ID** (`blk_...`), and enable **Auto-Approve / 免审** under **Version Management & Release**.
 
-3. Update `appID` (`cli_...`) and `blockTypeID` (`blk_...`) in `dist/addons/feishu-git-graph/app.json` and `dist/addons/feishu-git-graph/block.json`, then upload once via `@lark-opdev/cli`:
+3. Update `appID` (`cli_...`) and `blockTypeID` (`blk_...`) in `dist/addons/feishu-git-graph/app.json` and `dist/addons/feishu-git-graph/block.json`, upload via `@lark-opdev/cli`, and publish the version:
 
    ```bash
    npx -y @lark-opdev/cli login
@@ -204,11 +207,7 @@ SpecOvO can embed a live, interactive **Workflow-Aware Git Graph** directly at t
    npx -y @lark-opdev/cli upload
    ```
 
-4. Publish the app version in **Version Management & Release** (instant if `免审` auto-approve is enabled).
-
-### Enable in `~/.specovo/feishu.jsonc`
-
-Add `gitGraphAddonComponentTypeId` with your `blk_...` ID to `~/.specovo/feishu.jsonc` and restart `specovo`:
+4. Set `gitGraphAddonComponentTypeId` in `~/.specovo/feishu.jsonc` and restart `specovo`:
 
 ```jsonc
 // ~/.specovo/feishu.jsonc
@@ -219,10 +218,8 @@ Add `gitGraphAddonComponentTypeId` with your `blk_...` ID to `~/.specovo/feishu.
   "domain": "feishu",
   "reposDir": "/home/you/specovo-repos",
   "globalAdmins": ["ou_your_admin_open_id"],
-  // Optional: enables the live interactive Git Graph block in Project Board Cloud Docs
+  // Optional override: omit to use the zero-config built-in HTML5 Project Board
   "gitGraphAddonComponentTypeId": "blk_xxxxxxxxxxxx"
 }
 ```
-
-When `gitGraphAddonComponentTypeId` is omitted, the Project Board Cloud Doc continues working normally in clean text-only mode.
 

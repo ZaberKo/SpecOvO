@@ -8,6 +8,7 @@ import {
   runGit,
 } from "../../../src/execution/index.js";
 import {
+  BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
   buildGitGraphAddonRecord,
   buildProjectBoardDocBlocks,
   computeGitGraphSnapshotContentHash,
@@ -34,7 +35,6 @@ import {
   validateWithSchema,
   type WorkflowState,
 } from "../../../src/storage/index.js";
-import { ProjectGitGraphWatcher } from "../../../src/workflow/index.js";
 
 const tempDirs: string[] = [];
 
@@ -802,37 +802,91 @@ describe("Git Graph Schemas, Collector, Zero-Flicker Docx Sync & Event-Driven Wa
     expect(bounded.branches.length).toBe(snapshot.branches.length);
   });
 
-  it("omits add_ons when gitGraphAddonComponentTypeId is unset and skips syncProjectGitGraphData with 0 OpenAPI calls", async () => {
+  it("defaults out-of-the-box to strictly 1 built-in <html5-block> (blk_6358a421bca0001c190a9805), deduplicates unchanged hashes with 0 docx writes, self-heals deletion, and clears legacy boardDataBlockId", async () => {
     const { repoDir, projectName, store } = createSeededGitProject({
-      projectName: "text-only-app",
+      projectName: "default-html5-app",
     });
     await runGit(repoDir, ["init", "-b", "main"]);
-    fs.writeFileSync(path.join(repoDir, "README.md"), "# Text Only\n");
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# All-in-One HTML5\n");
     await runGit(repoDir, ["add", "."]);
     await runGit(repoDir, ["commit", "-m", "init"]);
 
     const mock = createStatefulDocxMockClient();
+    let clockMinute = 0;
     const sync = new ProjectBoardDocSynchronizer({
       store,
       getClient: () => mock.client,
+      nowIso: () => `2026-12-27T04:${String(clockMinute++).padStart(2, "0")}:00.000Z`,
+      buildHtml: (snap) =>
+        `<!doctype html><html><head><meta name="use-iframe" content="true"></head><body>project=${snap.project};commits=${snap.commits.length};workflows=${snap.workflows.length}</body></html>`,
     });
 
-    const boardRes = await sync.syncProjectBoard(projectName);
-    expect(boardRes.boardAddonBlockId).toBeUndefined();
-    expect(boardRes.boardDataBlockId).toBeUndefined();
-    const doc = mock.docs.get(boardRes.boardDocToken)!;
-    expect(
-      Array.from(doc.blocks.values()).some((b) => b.block_type === DocxBlockType.AddOns),
-    ).toBe(false);
+    // 1. Initial sync creates strictly 1 root block: Feishu built-in `<html5-block>` (zero Callout / Heading / Code block)
+    const first = await sync.syncProjectBoard(projectName);
+    expect(first.boardAddonBlockId).toMatch(/^blk_srv_/);
+    expect(first.boardDataBlockId).toBeUndefined();
+    expect(first.boardDataHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(first.skippedDocWrite).toBe(false);
 
-    const callsBefore = mock.getAllDocApiCallCount();
-    const dataRes = await sync.syncProjectGitGraphData(projectName);
-    expect(dataRes).toEqual({
+    const doc = mock.docs.get(first.boardDocToken)!;
+    expect(doc.rootChildren).toEqual([first.boardAddonBlockId]);
+    const liveBlocks = Array.from(doc.blocks.values());
+    expect(liveBlocks).toHaveLength(1);
+    expect(liveBlocks[0]?.block_type).toBe(DocxBlockType.AddOns);
+    expect(liveBlocks[0]?.add_ons?.component_id).toBe("");
+    expect(liveBlocks[0]?.add_ons?.component_type_id).toBe(
+      BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+    );
+    const parsedRecord = JSON.parse(liveBlocks[0]?.add_ons?.record ?? "{}") as { html?: string };
+    expect(parsedRecord.html).toContain("project=default-html5-app;commits=1;workflows=0");
+    expect(liveBlocks.some((b) => b.block_type === DocxBlockType.Callout)).toBe(false);
+    expect(liveBlocks.some((b) => b.block_type === DocxBlockType.Code)).toBe(false);
+
+    // 2. Repeat syncProjectBoard with unchanged hash makes ZERO docx writes (even though clockMinute advances!)
+    const deletesBeforeDedup = mock.batchDeleteCalls.length;
+    const createsBeforeDedup = mock.descendantCreateCalls.length;
+    const dedupBoard = await sync.syncProjectBoard(projectName);
+    expect(dedupBoard.skippedDocWrite).toBe(true);
+    expect(dedupBoard.boardAddonBlockId).toBe(first.boardAddonBlockId);
+    expect(mock.batchDeleteCalls.length).toBe(deletesBeforeDedup);
+    expect(mock.descendantCreateCalls.length).toBe(createsBeforeDedup);
+
+    // 3. Repeat syncProjectGitGraphData with unchanged hash makes ZERO OpenAPI calls at all!
+    const allCallsBefore = mock.getAllDocApiCallCount();
+    const dedupData = await sync.syncProjectGitGraphData(projectName);
+    expect(dedupData).toMatchObject({
       updated: false,
       skipped: true,
-      reason: "addon_not_configured",
+      reason: "unchanged_hash",
+      boardDocToken: first.boardDocToken,
+      boardAddonBlockId: first.boardAddonBlockId,
+      contentHash: first.boardDataHash,
     });
-    expect(mock.getAllDocApiCallCount()).toBe(callsBefore);
+    expect(mock.getAllDocApiCallCount()).toBe(allCallsBefore);
+
+    // 4. Workflow state update changes hash -> updates the single HTML5 block cleanly
+    store.writeWorkflowState(
+      makeWorkflow(projectName, {
+        slug: "linear-board",
+        title: "Linear Board",
+        stage: "plan_review",
+      }),
+    );
+    const afterTransition = await sync.syncProjectBoard(projectName);
+    expect(afterTransition.skippedDocWrite).toBe(false);
+    expect(afterTransition.boardDataHash).not.toBe(first.boardDataHash);
+    expect(doc.rootChildren).toEqual([afterTransition.boardAddonBlockId]);
+    expect(doc.blocks.get(afterTransition.boardAddonBlockId!)?.add_ons?.record).toContain(
+      "workflows=1",
+    );
+
+    // 5. Manually deleting the HTML5 block self-heals on next syncProjectBoard even if hash matches!
+    mock.manuallyDeleteBlock(first.boardDocToken, afterTransition.boardAddonBlockId!);
+    const healed = await sync.syncProjectBoard(projectName);
+    expect(healed.skippedDocWrite).toBe(false);
+    expect(healed.boardAddonBlockId).toBeDefined();
+    expect(healed.boardAddonBlockId).not.toBe(afterTransition.boardAddonBlockId);
+    expect(doc.rootChildren).toEqual([healed.boardAddonBlockId]);
   });
 
   it("embeds add_ons + folded SPECOVO_GIT_GRAPH_DATA_V1 block, deduplicates unchanged hashes with 0 API calls, patches in-place without unmounting boardAddonBlockId, and self-heals deleted blocks", async () => {
@@ -929,9 +983,12 @@ describe("Git Graph Schemas, Collector, Zero-Flicker Docx Sync & Event-Driven Wa
     expect(afterTransition.boardDataBlockId).toBe(initial.boardDataBlockId);
     expect(mock.deletedBlockIds).not.toContain(initial.boardAddonBlockId);
     expect(mock.deletedBlockIds).not.toContain(initial.boardDataBlockId);
-    // Add-on block remains right after summary callout, data block remains at the bottom
-    expect(doc.rootChildren[1]).toBe(initial.boardAddonBlockId);
+    // Add-on block remains at index 0 (zero Callout banner), data block remains at the bottom
+    expect(doc.rootChildren[0]).toBe(initial.boardAddonBlockId);
     expect(doc.rootChildren[doc.rootChildren.length - 1]).toBe(initial.boardDataBlockId);
+    expect(
+      Array.from(doc.blocks.values()).some((b) => b.block_type === DocxBlockType.Callout),
+    ).toBe(false);
 
     // 5. Self-heal when user manually deletes ONLY boardDataBlockId -> recreates data block while STILL keeping boardAddonBlockId intact!
     mock.manuallyDeleteBlock(initial.boardDocToken, initial.boardDataBlockId!);
@@ -957,127 +1014,71 @@ describe("Git Graph Schemas, Collector, Zero-Flicker Docx Sync & Event-Driven Wa
     );
   });
 
-  it("ProjectGitGraphWatcher detects live commits with debounced single-flight sync and shuts down cleanly", async () => {
-    const { repoDir, projectName, store } = createSeededGitProject({
-      projectName: "watched-app",
-      addonComponentTypeId: "blk_gitgraph_watch01",
-    });
-    await runGit(repoDir, ["init", "-b", "main"]);
-    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const step = 1;\n");
-    await runGit(repoDir, ["add", "."]);
-    await runGit(repoDir, ["commit", "-m", "initial commit"]);
-
-    const mock = createStatefulDocxMockClient();
-    const boardSync = new ProjectBoardDocSynchronizer({
-      store,
-      getClient: () => mock.client,
-    });
-    await boardSync.syncProjectBoard(projectName);
-    expect(mock.patchCalls).toHaveLength(0);
-
-    let syncInvocations = 0;
-    const watcher = new ProjectGitGraphWatcher({
-      store,
-      debounceMs: 60,
-      syncProjectGitGraphData: async (pid) => {
-        syncInvocations += 1;
-        await boardSync.syncProjectGitGraphData(pid);
-      },
-    });
-    watcher.start();
-
-    try {
-      expect(watcher.getWatchedDirectories(projectName).length).toBeGreaterThan(0);
-
-      // Idle repo triggers 0 sync calls
-      await new Promise((resolve) => setTimeout(resolve, 140));
-      expect(syncInvocations).toBe(0);
-
-      // Perform two rapid commits -> debounced watcher pushes updated commit graph in-place
-      fs.writeFileSync(path.join(repoDir, "app.ts"), "export const step = 2;\n");
-      await runGit(repoDir, ["add", "."]);
-      await runGit(repoDir, ["commit", "-m", "live commit 2"]);
-      fs.writeFileSync(path.join(repoDir, "app.ts"), "export const step = 3;\n");
-      await runGit(repoDir, ["add", "."]);
-      await runGit(repoDir, ["commit", "-m", "live commit 3"]);
-
-      const deadline = Date.now() + 4_000;
-      while (Date.now() < deadline) {
-        const latestPatch = mock.patchCalls[mock.patchCalls.length - 1];
-        const parsed = latestPatch
-          ? parseGitGraphDataBlockContent(latestPatch.content)
-          : undefined;
-        if (parsed?.commits.some((c) => c.subject === "live commit 3")) {
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-
-      const finalPatch = mock.patchCalls[mock.patchCalls.length - 1];
-      expect(finalPatch).toBeDefined();
-      const parsedFinal = parseGitGraphDataBlockContent(finalPatch!.content);
-      expect(parsedFinal?.commits.map((c) => c.subject)).toContain("live commit 3");
-      expect(mock.batchDeleteCalls).toHaveLength(0);
-
-      // Dynamically create an active worktree, re-register project watchers, and verify a worktree commit triggers sync
-      const wtDir = store.paths.worktreeDir(projectName, "live-wt");
-      fs.mkdirSync(path.dirname(wtDir), { recursive: true });
-      await runGit(repoDir, ["worktree", "add", "-b", "specovo/live-wt", wtDir, "main"]);
-      store.writeWorkflowState(
-        makeWorkflow(projectName, {
-          slug: "live-wt",
-          title: "Live Worktree",
-          stage: "coding",
-          branch: "specovo/live-wt",
-          codeBaseRef: "main",
-          codeTargetBranch: "main",
-        }),
-      );
-      watcher.watchProject(projectName);
-
-      fs.writeFileSync(path.join(wtDir, "wt-feature.ts"), "export const wt = 1;\n");
-      await runGit(wtDir, ["add", "."]);
-      await runGit(wtDir, ["commit", "-m", "worktree live commit"]);
-
-      const wtDeadline = Date.now() + 4_000;
-      while (Date.now() < wtDeadline) {
-        const latestPatch = mock.patchCalls[mock.patchCalls.length - 1];
-        const parsed = latestPatch
-          ? parseGitGraphDataBlockContent(latestPatch.content)
-          : undefined;
-        if (parsed?.commits.some((c) => c.subject === "worktree live commit")) {
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-
-      const wtPatch = mock.patchCalls[mock.patchCalls.length - 1];
-      const parsedWt = wtPatch ? parseGitGraphDataBlockContent(wtPatch.content) : undefined;
-      expect(parsedWt?.commits.map((c) => c.subject)).toContain("worktree live commit");
-    } finally {
-      await watcher.close();
-    }
-
-    // After close(), further commits do not trigger watcher callbacks
-    const countAfterClose = syncInvocations;
-    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const step = 4;\n");
-    await runGit(repoDir, ["add", "."]);
-    await runGit(repoDir, ["commit", "-m", "post-close commit 4"]);
-    await new Promise((resolve) => setTimeout(resolve, 160));
-    expect(syncInvocations).toBe(countAfterClose);
-  });
-
-  it("buildProjectBoardDocBlocks omits add_ons when snapshot or componentTypeId is absent", () => {
+  it("buildProjectBoardDocBlocks emits single built-in <html5-block> by default and custom AddOns + folded Code block when custom component_type_id is configured", () => {
     const { store, projectName } = createSeededGitProject();
     const project = store.readProjectConfig(projectName);
-    const built = buildProjectBoardDocBlocks({
+
+    const defaultBuilt = buildProjectBoardDocBlocks({
       project,
       tasks: [],
       webOrigin: "https://feishu.cn",
     });
-    expect(built.addonTempBlockId).toBeUndefined();
-    expect(built.dataTempBlockId).toBeUndefined();
-    expect(built.blocks.some((b) => b.block_type === DocxBlockType.AddOns)).toBe(false);
+    expect(defaultBuilt.rootBlockIds).toHaveLength(1);
+    expect(defaultBuilt.blocks).toHaveLength(1);
+    expect(defaultBuilt.addonTempBlockId).toBe(defaultBuilt.rootBlockIds[0]);
+    expect(defaultBuilt.dataTempBlockId).toBeUndefined();
+    expect(defaultBuilt.blocks[0]?.block_type).toBe(DocxBlockType.AddOns);
+    expect(defaultBuilt.blocks[0]?.add_ons?.component_type_id).toBe(
+      BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+    );
+
+    const customBuilt = buildProjectBoardDocBlocks({
+      project,
+      tasks: [],
+      webOrigin: "https://feishu.cn",
+      gitGraphAddonComponentTypeId: "blk_custom_opdev_01",
+    });
+    expect(customBuilt.addonTempBlockId).toBeDefined();
+    expect(customBuilt.dataTempBlockId).toBeDefined();
+    expect(customBuilt.blocks.some((b) => b.block_type === DocxBlockType.Callout)).toBe(false);
+    expect(customBuilt.blocks[0]?.add_ons?.component_type_id).toBe("blk_custom_opdev_01");
+    expect(customBuilt.blocks.some((b) => b.block_type === DocxBlockType.Code)).toBe(true);
+  });
+
+  it("clears persisted boardDataBlockId when migrating from custom opdev mode back to default zero-config HTML5 mode", async () => {
+    const { store, repoDir, projectName } = createSeededGitProject({
+      projectName: "migrate-back-app",
+      addonComponentTypeId: "blk_custom_migrate_01",
+    });
+    await runGit(repoDir, ["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "index.ts"), "export const x = 1;\n");
+    await runGit(repoDir, ["add", "."]);
+    await runGit(repoDir, ["commit", "-m", "init"]);
+
+    const mock = createStatefulDocxMockClient();
+    const syncer = new ProjectBoardDocSynchronizer({
+      store,
+      getClient: () => mock.client,
+    });
+
+    const customRes = await syncer.syncProjectBoard(projectName);
+    expect(customRes.boardDataBlockId).toBeDefined();
+    expect(store.readProjectConfig(projectName).boardDataBlockId).toBe(
+      customRes.boardDataBlockId,
+    );
+
+    // Remove custom `gitGraphAddonComponentTypeId` -> switches to single built-in HTML5 block and clears `boardDataBlockId`
+    const { gitGraphAddonComponentTypeId: _removed, ...baseFeishu } = store.readFeishuConfig();
+    store.writeFeishuConfig(baseFeishu);
+
+    const defaultRes = await syncer.syncProjectBoard(projectName);
+    expect(defaultRes.boardDataBlockId).toBeUndefined();
+    expect(store.readProjectConfig(projectName).boardDataBlockId).toBeUndefined();
+    const doc = mock.docs.get(defaultRes.boardDocToken)!;
+    expect(doc.rootChildren).toEqual([defaultRes.boardAddonBlockId]);
+    expect(doc.blocks.get(defaultRes.boardAddonBlockId!)?.add_ons?.component_type_id).toBe(
+      BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+    );
   });
 
   it("preserves repo-relative home/ and non-ASCII filenames and rebuilds add_ons when gitGraphAddonComponentTypeId migrates", async () => {
