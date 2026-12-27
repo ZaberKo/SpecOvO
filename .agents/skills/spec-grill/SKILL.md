@@ -6,8 +6,9 @@ description: >-
   requirement, dependency, or initialize a project — or when continuing an
   active spec/grill.md discussion. Checks spec/ conflicts and aligns
   requirements one question at a time. Do NOT use for pure read-only codebase
-  questions, or when approving, implementing, or accepting an existing plan in
-  spec/changes/.
+  questions, periodic spec/ ledger reconciliation against past chats/archives
+  (use spec-reconcile), or when approving, implementing, or accepting an
+  existing plan in spec/changes/.
 ---
 
 # Spec Grill
@@ -26,6 +27,7 @@ Inspect the repository silently before asking anything. Never ask the user to su
      - When the repository is empty (greenfield), start from top-level mission and user workflow first, then establish core glossary terms, tech stack/dependency allowlist, and architectural boundaries so downstream work never runs against an uninitialized constitution.
 2. Check `spec/grill.md` and active directories under `spec/changes/` (excluding `archive/`):
    - **Phase handoff check**:
+     - If the user is asking to periodically audit or reconcile living `spec/` files against prior conversations, `spec/changes/archive/`, and the codebase for stale or unsynced items (without proposing a new product change), read and follow [../spec-reconcile/SKILL.md](../spec-reconcile/SKILL.md) immediately.
      - If `spec/grill.md` exists with an empty `## Open Frontier` and the user is confirming those settled decisions, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) immediately.
      - If an active planned change (`spec/changes/<change-slug>/proposal.md`) already exists and the user's message is revising its unimplemented plan, read and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md); if approving its plan, resuming its `tasks.md`, or reporting bugs/revisions on its active build, read and follow [../spec-apply/SKILL.md](../spec-apply/SKILL.md) (or [../spec-sync/SKILL.md](../spec-sync/SKILL.md) if accepting completed work or approving a zero-code spec proposal).
    - If `spec/grill.md` exists on disk and matches the current topic, restore all settled decisions from it and resume naturally without repeating answered questions.
