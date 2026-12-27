@@ -131,6 +131,8 @@ const appManifest = {
   contributes: {
     addPanel: {
       initialHeight: 540,
+      align: 'center',
+      resizeType: 'free',
     },
   },
 };
