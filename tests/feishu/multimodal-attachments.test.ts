@@ -1213,4 +1213,223 @@ describe("assembleBoundGroupMultimodalInput & assembleSingleFeishuMessageBlocks"
     expect(joined.indexOf('<attachment n="1"')).toBeLessThan(joined.indexOf("</quote>"));
     expect(joined.indexOf("</quote>")).toBeLessThan(joined.indexOf('<attachment n="2"'));
   });
+
+  it("extracts titles and URLs from Feishu Cloud Doc interactive share cards (direct in-thread and quoted in main chat) while rejecting unsafe schemes, upgrade-only placeholders, and bot-sent cards", async () => {
+    const attachmentsDir = path.join(await makeTempDir(), "attachments");
+
+    // 1. Card with card_link + duplicate button multi_url + div.extra link + unsafe javascript: button
+    const docShareCardPayload = {
+      card_link: {
+        url: "https://acme.feishu.cn/docx/doxcn123456",
+        pc_url: "https://acme.feishu.cn/docx/doxcn123456",
+      },
+      header: {
+        title: { tag: "plain_text", content: "API PRD v2" },
+        subtitle: { tag: "plain_text", content: "Shared Feishu Cloud Doc" },
+      },
+      elements: [
+        {
+          tag: "div",
+          text: { tag: "lark_md", content: `${FEISHU_CARD_UPGRADE_PLACEHOLDER}\nOwner: Zaber` },
+          extra: {
+            tag: "button",
+            text: { tag: "plain_text", content: "查看电子表格" },
+            multi_url: { url: "https://acme.feishu.cn/sheets/shtcn987654" },
+          },
+        },
+        {
+          tag: "action",
+          actions: [
+            {
+              tag: "button",
+              text: { tag: "plain_text", content: "打开文档" },
+              multi_url: { url: "https://acme.feishu.cn/docx/doxcn123456" },
+            },
+            {
+              tag: "button",
+              text: { tag: "plain_text", content: "Callback Only" },
+              value: { action: "approve" },
+            },
+            {
+              tag: "button",
+              text: { tag: "plain_text", content: "Malicious" },
+              url: "javascript:alert(1)",
+            },
+          ],
+        },
+      ],
+    };
+
+    const parsedShare = parseFeishuMessageContent({
+      messageType: "interactive",
+      content: JSON.stringify(docShareCardPayload),
+    });
+
+    expect(parsedShare.cleanText).toContain("API PRD v2");
+    expect(parsedShare.cleanText).toContain("Shared Feishu Cloud Doc");
+    expect(parsedShare.cleanText).toContain("Owner: Zaber");
+    expect(parsedShare.cleanText).toContain("[查看电子表格](https://acme.feishu.cn/sheets/shtcn987654)");
+    expect(parsedShare.cleanText).toContain("[打开文档](https://acme.feishu.cn/docx/doxcn123456)");
+    expect(parsedShare.cleanText).not.toContain(FEISHU_CARD_UPGRADE_PLACEHOLDER);
+    expect(parsedShare.cleanText).not.toContain("Callback Only");
+    expect(parsedShare.cleanText).not.toContain("javascript:");
+    // Deduplicated: `doxcn123456` appears once (from button link), not duplicated by `card_link`!
+    expect(parsedShare.cleanText.split("https://acme.feishu.cn/docx/doxcn123456")).toHaveLength(2);
+
+    // 2. Card carrying only `card_link` (or Card 2.0 `behaviors` `open_url`) without an inner button still emits the URL!
+    const cardLinkOnlyParsed = parseFeishuMessageContent({
+      messageType: "interactive",
+      content: JSON.stringify({
+        i18n_header: {
+          zh_cn: { title: { tag: "plain_text", content: "架构知识库" } },
+        },
+        card_link: { pc_url: "https://acme.feishu.cn/wiki/wikcnABCDEF" },
+        body: {
+          elements: [
+            {
+              tag: "interactive_container",
+              behaviors: [{ type: "open_url", default_url: "https://acme.feishu.cn/base/bascn777" }],
+              elements: [{ tag: "markdown", content: "多维表格入口" }],
+            },
+          ],
+        },
+      }),
+    });
+    expect(cardLinkOnlyParsed.cleanText).toContain("架构知识库");
+    expect(cardLinkOnlyParsed.cleanText).toContain("https://acme.feishu.cn/wiki/wikcnABCDEF");
+    expect(cardLinkOnlyParsed.cleanText).toContain("https://acme.feishu.cn/base/bascn777");
+
+    // 3. Upgrade-placeholder-only interactive card yields empty text and is ignored by FeishuThreadRouter
+    const routedTurns: RoutedOrchestratorTurn[] = [];
+    const router = new FeishuThreadRouter({
+      store: {
+        readFeishuConfig: async () => ({
+          appId: "cli_test",
+          appSecretEnvVar: "FEISHU_APP_SECRET",
+          botOpenId: "ou_bot",
+          domain: "feishu",
+          globalAdmins: [],
+        }),
+        getProject: async () => ({
+          name: "demo",
+          repoPath: "/tmp/demo",
+          chatId: "oc_demo",
+          maintainers: ["ou_alice"],
+          members: [],
+          initialized: true,
+        }),
+        findProjectByChatId: async () => undefined,
+        listProjects: async () => [],
+        updateProjectRoles: async () => undefined,
+      },
+      roleSync: {
+        resolveUserRole: async () => "Maintainer",
+        getKnownMemberName: () => "Alice",
+      } as never,
+      getClient: () => undefined,
+      onOrchestratorTurn: (turn) => {
+        routedTurns.push(turn);
+      },
+    });
+    router.seedActiveThread("demo", "omt_active_1", "om_root_1");
+
+    const upgradeOnlyOutcome = await router.handleIncomingMessage("demo", {
+      event_id: "evt_upg_1",
+      sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+      message: {
+        message_id: "om_upg_1",
+        root_id: "om_root_1",
+        thread_id: "omt_active_1",
+        chat_id: "oc_demo",
+        chat_type: "group",
+        message_type: "interactive",
+        content: JSON.stringify({
+          elements: [[{ tag: "text", text: FEISHU_CARD_UPGRADE_PLACEHOLDER }]],
+        }),
+      },
+    });
+    expect(upgradeOnlyOutcome.kind).toBe("ignored_unsupported_or_empty");
+
+    const botSenderOutcome = await router.handleIncomingMessage("demo", {
+      event_id: "evt_bot_1",
+      sender: { sender_id: { open_id: "ou_other_bot" }, sender_type: "bot" },
+      message: {
+        message_id: "om_bot_share_1",
+        root_id: "om_root_1",
+        thread_id: "omt_active_1",
+        chat_id: "oc_demo",
+        chat_type: "group",
+        message_type: "interactive",
+        content: JSON.stringify(docShareCardPayload),
+      },
+    });
+    expect(botSenderOutcome.kind).toBe("ignored_self_or_bot");
+
+    const humanShareInThreadOutcome = await router.handleIncomingMessage("demo", {
+      event_id: "evt_share_1",
+      sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+      message: {
+        message_id: "om_human_share_1",
+        root_id: "om_root_1",
+        thread_id: "omt_active_1",
+        chat_id: "oc_demo",
+        chat_type: "group",
+        message_type: "interactive",
+        content: JSON.stringify(docShareCardPayload),
+      },
+    });
+    expect(humanShareInThreadOutcome.kind).toBe("routed_to_orchestrator");
+    expect(routedTurns).toHaveLength(1);
+    expect(routedTurns[0]?.text).toContain("https://acme.feishu.cn/docx/doxcn123456");
+
+    // 4. Quoting a shared Cloud Doc interactive card in main chat preserves both title and URL inside <quote>!
+    const mockQuoteClient = {
+      im: {
+        v1: {
+          message: {
+            get: async () => ({
+              code: 0,
+              data: {
+                items: [
+                  {
+                    message_id: "om_shared_doc_main",
+                    msg_type: "interactive",
+                    sender: { sender_type: "user", id: "ou_alice" },
+                    body: { content: JSON.stringify(docShareCardPayload) },
+                  },
+                ],
+              },
+            }),
+          },
+        },
+      },
+    } as unknown as FeishuSdkClient;
+
+    const quotedResult = await assembleBoundGroupMultimodalInput({
+      client: mockQuoteClient,
+      attachmentsDir,
+      messageId: "om_new_thread_1",
+      parentMessageId: "om_shared_doc_main",
+      isExistingThread: false,
+      parsed: parseFeishuMessageContent(
+        {
+          messageType: "text",
+          content: JSON.stringify({ text: "@_user_1 按这篇文档整理接口" }),
+          mentions: [{ key: "@_user_1", id: "ou_bot", name: "SpecOvO" }],
+        },
+        "ou_bot",
+      ),
+      resolveMemberName: (id) => (id === "ou_alice" ? "Alice" : undefined),
+    });
+
+    expect(Array.isArray(quotedResult.content)).toBe(true);
+    expect(quotedResult.content).toHaveLength(1);
+    const quotedBlock = (quotedResult.content as Array<{ type: string; text?: string }>)[0]!;
+    expect(quotedBlock.type).toBe("text");
+    expect(quotedBlock.text).toContain('<quote sender="Alice">');
+    expect(quotedBlock.text).toContain("API PRD v2");
+    expect(quotedBlock.text).toContain("https://acme.feishu.cn/docx/doxcn123456");
+    expect(quotedBlock.text).toContain("</quote>\n\n按这篇文档整理接口");
+    expect(quotedResult.plainTextSummary).toBe(quotedBlock.text);
+  });
 });

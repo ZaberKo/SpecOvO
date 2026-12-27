@@ -13,7 +13,7 @@
   - **Verify**: Run an independent `Reviewer` against the real behavior and present verification evidence for human acceptance.
   - **Sync**: Merge the branch and update the repository's living `spec/`.
 - **Background execution and verification**: `Orchestrator` delegates coding and verification through `Subagents` and `Herdr` to local coding agents (e.g., `claude`, `codex`, `agy`, `pi`). Because `Coder` and `Reviewer` run in separate sessions in the background, implementation and testing stay automated while humans stay focused on specs and decisions.
-- **Parallel team collaboration**: Each repository pairs with a shared project group holding one live `spec/` and Project Board. Every change runs in its own thread and Git worktree, so teammates can propose, steer, and review work in parallel.
+- **Parallel team collaboration & multimodal document intake**: Each repository pairs with a shared project group holding one live `spec/` and Project Board. Every change runs in its own thread and Git worktree with native image, `.pdf`/`.docx`/`.xlsx`/`.pptx` (via bundled self-contained `local-docs` Node libraries), and Feishu Cloud Doc (`lark-cli --as bot` + share-card URL extraction) support, so teammates can propose, steer, and review work in parallel.
 
 See [docs/architecture.md](docs/architecture.md) for storage layout, sandboxing, permissions, and operations.
 

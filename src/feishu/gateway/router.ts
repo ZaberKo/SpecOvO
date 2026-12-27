@@ -27,6 +27,7 @@ import {
   DEFAULT_UNBOUND_NON_ADMIN_REPLY,
   DEFAULT_UNBOUND_NON_MAINTAINER_REPLY,
   DEFAULT_UNBOUND_REPO_PATH_PROMPT,
+  extractInteractiveCardText,
   extractPostPlainText,
   formatBotMention,
   isValidFeishuResourceKey,
@@ -55,6 +56,7 @@ export {
   DEFAULT_UNBOUND_NON_MAINTAINER_REPLY,
   DEFAULT_UNBOUND_REPO_PATH_PROMPT,
   doRepoPathsOverlap,
+  extractInteractiveCardText,
   extractPostPlainText,
   formatBotMention,
   isValidFeishuResourceKey,
@@ -371,9 +373,11 @@ export class FeishuThreadRouter {
     const feishuConfig = await this.store.readFeishuConfig();
     const botOpenId = await this.resolveBotOpenId(feishuConfig);
     const senderId = event.sender?.sender_id?.open_id?.trim() ?? "";
+    const senderType = event.sender?.sender_type?.trim().toLowerCase() ?? "";
     if (
       !senderId ||
-      event.sender?.sender_type === "app" ||
+      senderType === "app" ||
+      senderType === "bot" ||
       (botOpenId && senderId === botOpenId)
     ) {
       return { kind: "ignored_self_or_bot", messageId };
@@ -518,9 +522,11 @@ export class FeishuThreadRouter {
     const botOpenId = await this.resolveBotOpenId(feishuConfig);
 
     const senderId = event.sender?.sender_id?.open_id?.trim() ?? "";
+    const senderType = event.sender?.sender_type?.trim().toLowerCase() ?? "";
     if (
       !senderId ||
-      event.sender?.sender_type === "app" ||
+      senderType === "app" ||
+      senderType === "bot" ||
       (botOpenId && senderId === botOpenId)
     ) {
       return { kind: "ignored_self_or_bot", messageId };

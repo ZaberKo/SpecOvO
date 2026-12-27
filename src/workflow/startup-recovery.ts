@@ -211,7 +211,7 @@ function extractParsedOfflineItem(
     }
   | undefined {
   const msgType = (item.msg_type ?? item.message_type ?? '').trim().toLowerCase();
-  if (msgType === 'interactive' || msgType === 'audio') {
+  if (msgType === 'audio' || (!allowAttachmentsAndQuotes && msgType === 'interactive')) {
     return undefined;
   }
   const rawContent = item.body?.content ?? item.content ?? '';
@@ -528,9 +528,11 @@ async function paginateOfflineWatermarkMessages(params: {
         continue;
       }
       const senderId = extractSenderOpenId(item);
+      const senderType = item.sender?.sender_type?.trim().toLowerCase() ?? '';
       if (
         !senderId ||
-        item.sender?.sender_type === 'app' ||
+        senderType === 'app' ||
+        senderType === 'bot' ||
         (params.botOpenId && senderId === params.botOpenId)
       ) {
         continue;

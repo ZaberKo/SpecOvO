@@ -16,7 +16,11 @@ import {
 } from '@earendil-works/pi-ai';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { SandboxedBashExecutor } from '../../src/agents/index.js';
+import {
+  buildGenericSubagentSystemPrompt,
+  buildOrchestratorSystemPrompt,
+  type SandboxedBashExecutor,
+} from '../../src/agents/index.js';
 import {
   FEISHU_CARD_UPGRADE_PLACEHOLDER,
   FeishuThreadRouter,
@@ -1311,6 +1315,172 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       expect(seenPrompts[1]).toContain('[System Recovery Notice]');
       expect(seenPrompts[1]).toContain('<interrupted_state');
       expect(seenPrompts[1]).not.toContain('<missed_messages>');
+    } finally {
+      await botSessions.dispose();
+      await botControl.close();
+      await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('7) offline bound-thread catch-up recovers human-shared Feishu Cloud Doc interactive cards while skipping bot cards, and Orchestrator/Subagent prompts include --as bot Cloud Doc ACL guidance', async () => {
+    const faux = fauxProvider({
+      provider: 'faux-mm-7',
+      models: [{ id: 'faux-mm-vision', input: ['text', 'image'] }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const { store } = await setupProjectWorkspace('eta', 'faux-mm-7', 'faux-mm-vision');
+    const feishu = createMockFeishuClient();
+    feishu.setDefaultReplyThreadId('omt_eta_1');
+    const baseNowMs = 1_798_500_000_000;
+
+    const orchPrompt = buildOrchestratorSystemPrompt({
+      projectId: 'eta',
+      threadId: 'omt_eta_1',
+      chatId: 'oc_group_eta',
+    });
+    const subPrompt = buildGenericSubagentSystemPrompt({
+      projectId: 'eta',
+      chatId: 'oc_group_eta',
+    });
+    expect(orchPrompt).toContain('--as bot');
+    expect(orchPrompt).toContain('tenant link-reading');
+    expect(orchPrompt).toContain('NEVER run `lark-cli auth login`');
+    expect(subPrompt).toContain('--as bot');
+    expect(subPrompt).toContain('tenant link-reading');
+    expect(subPrompt).toContain('never run `lark-cli auth login`');
+
+    const seenUserTexts: string[] = [];
+    faux.setResponses([
+      (ctx) => {
+        seenUserTexts.push(userMessageToText(getLastUserMessage(ctx)));
+        return fauxAssistantMessage('Thread opened.');
+      },
+      (ctx) => {
+        seenUserTexts.push(userMessageToText(getLastUserMessage(ctx)));
+        return fauxAssistantMessage('Read shared Cloud Doc link from offline catch-up.');
+      },
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store,
+      getClient: () => feishu.client,
+      models,
+      bashExecutor: noopBashExecutor,
+      useHerdrSupervisor: false,
+      lazyChangeIntake: true,
+      getBotOpenId: () => 'ou_bot_specovo',
+      getBotName: () => 'SpecOvO',
+      now: () => new Date(baseNowMs),
+    });
+
+    const botControl = new BotControlServer({
+      store,
+      configPanel: {} as never,
+      dashboard: {} as never,
+    });
+    const botSessions = new FeishuBotSessionManager({
+      store,
+      models,
+      botControl,
+      getClient: () => feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+
+    try {
+      await runtime.handleRoutedTurn({
+        projectId: 'eta',
+        chatId: 'oc_group_eta',
+        threadId: 'omt_eta_1',
+        feishuThreadId: 'omt_eta_1',
+        rootMessageId: 'om_eta_root',
+        messageId: 'om_eta_root',
+        createTimeMs: baseNowMs,
+        senderId: 'ou_zaber',
+        senderName: 'Zaber',
+        senderRole: 'Maintainer',
+        isBotMention: true,
+        isNewThread: true,
+        text: 'Open thread',
+        rawText: '@SpecOvO Open thread',
+        timestamp: new Date(baseNowMs).toISOString(),
+      });
+
+      // Simulate offline messages in `omt_eta_1` (reverse chronological):
+      // 1) human-shared interactive Cloud Doc card (`om_eta_doc_card`),
+      // 2) bot-sent interactive card (`om_eta_bot_card` — must be skipped),
+      // 3) upgrade-placeholder-only interactive card (`om_eta_placeholder` — must be skipped),
+      // 4) watermark `om_eta_root`.
+      feishu.threadListItems.set('omt_eta_1', [
+        {
+          message_id: 'om_eta_doc_card',
+          root_id: 'om_eta_root',
+          thread_id: 'omt_eta_1',
+          msg_type: 'interactive',
+          create_time: String(baseNowMs + 5_000),
+          sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
+          body: {
+            content: JSON.stringify({
+              header: { title: { tag: 'plain_text', content: '后端技术方案' } },
+              card_link: { url: 'https://acme.feishu.cn/docx/doxcnOffline999' },
+            }),
+          },
+        },
+        {
+          message_id: 'om_eta_bot_card',
+          root_id: 'om_eta_root',
+          thread_id: 'omt_eta_1',
+          msg_type: 'interactive',
+          create_time: String(baseNowMs + 3_000),
+          sender: { id: 'ou_other_bot', sender_type: 'bot', sender_name: 'HelperBot' },
+          body: {
+            content: JSON.stringify({
+              header: { title: { tag: 'plain_text', content: 'Bot Card Should Not Replay' } },
+              card_link: { url: 'https://acme.feishu.cn/docx/doxcnBotNoise' },
+            }),
+          },
+        },
+        {
+          message_id: 'om_eta_placeholder',
+          root_id: 'om_eta_root',
+          thread_id: 'omt_eta_1',
+          msg_type: 'interactive',
+          create_time: String(baseNowMs + 2_000),
+          sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
+          body: {
+            content: JSON.stringify({
+              elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]],
+            }),
+          },
+        },
+        {
+          message_id: 'om_eta_root',
+          root_id: 'om_eta_root',
+          thread_id: 'omt_eta_1',
+          msg_type: 'text',
+          create_time: String(baseNowMs),
+          sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
+          body: { content: JSON.stringify({ text: 'Open thread' }) },
+        },
+      ]);
+
+      const summary = await runStartupCrashAndOfflineRecovery({
+        store,
+        runtime,
+        botSessions,
+        getClient: () => feishu.client,
+        activeProjectIds: ['eta'],
+        getBotOpenId: () => 'ou_bot_specovo',
+        getBotName: () => 'SpecOvO',
+        now: () => new Date(baseNowMs + 20_000),
+      });
+
+      expect(summary.wokenBoundThreads).toBe(1);
+      expect(seenUserTexts).toHaveLength(2);
+      expect(seenUserTexts[1]).toContain('后端技术方案');
+      expect(seenUserTexts[1]).toContain('https://acme.feishu.cn/docx/doxcnOffline999');
+      expect(seenUserTexts[1]).not.toContain('doxcnBotNoise');
+      expect(seenUserTexts[1]).not.toContain('请升级至最新版本客户端，以查看内容');
     } finally {
       await botSessions.dispose();
       await botControl.close();
