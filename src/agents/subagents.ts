@@ -7,6 +7,7 @@ import {
   type HarnessSettings,
   type ModelRef,
 } from '@earendil-works/pi-durable';
+import type { ImageProcessor } from '@earendil-works/pi-durable/tools';
 import type {
   ResolvedWorkflowRoleConfig,
   ResolvedWorkflowWebConfig,
@@ -102,6 +103,7 @@ export interface SubagentRuntimeLaunchContext {
   readonly harnessSettings?: HarnessSettings;
   readonly maxTurns?: number;
   readonly bashExecutor: SandboxedBashExecutor;
+  readonly imageProcessor?: ImageProcessor;
   readonly specovoHome?: string;
   readonly workflowSkillsDirPath?: string;
   readonly subagentSkillsDirPath?: string;
@@ -419,6 +421,7 @@ export class ThreadSubagentController {
       cwd: runtime.cwd,
       worktreePath: runtime.worktreePath,
       bashExecutor: runtime.bashExecutor,
+      ...(runtime.imageProcessor ? { imageProcessor: runtime.imageProcessor } : {}),
       specovoHome: runtime.specovoHome,
       workflowSkillsDirPath: runtime.workflowSkillsDirPath,
       subagentSkillsDirPath: runtime.subagentSkillsDirPath,

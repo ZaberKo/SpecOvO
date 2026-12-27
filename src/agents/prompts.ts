@@ -1,4 +1,6 @@
 import path from 'node:path';
+import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
+import type { UserInput } from '@earendil-works/pi-durable';
 import {
   formatDevelopmentRoleSummary,
   type ResolvedDevelopmentRoles,
@@ -428,14 +430,14 @@ export interface ReviewDocCommentsTurnContextOptions {
 }
 
 /**
- * Wraps an in-thread user message sent during `plan_review` or `outcome_review` with any
- * unresolved inline selection comments fetched best-effort from the active Review Cloud Doc.
+ * Builds the `[System Context — Unresolved Review Cloud Doc Comments]` header block
+ * without appending user message text (for prepending onto multimodal `UserInput`).
  */
-export function buildReviewDocCommentsTurnContext(
-  options: ReviewDocCommentsTurnContextOptions,
+export function buildReviewDocCommentsTurnContextPrefix(
+  options: Omit<ReviewDocCommentsTurnContextOptions, 'userMessageText'>,
 ): string {
   if (options.cloudDocComments.length === 0) {
-    return options.userMessageText;
+    return '';
   }
   return [
     '[System Context — Unresolved Review Cloud Doc Comments]',
@@ -444,9 +446,21 @@ export function buildReviewDocCommentsTurnContext(
     `cloudDocToken: ${options.cloudDocToken.trim()}`,
     `cloudDocComments: ${JSON.stringify(options.cloudDocComments, null, 2)}`,
     `Instruction: Combine the user's message below with these unresolved Review Cloud Doc selection comments. If revising \`spec/changes/${options.workflowSlug}/\` or code, reply to and resolve addressed comment threads via \`lark-cli drive --as bot\` (\`+add-reply\` / \`+resolve-comment\`) so resolved comments do not repeat on subsequent turns.`,
-    '',
-    options.userMessageText,
   ].join('\n');
+}
+
+/**
+ * Wraps an in-thread user message sent during `plan_review` or `outcome_review` with any
+ * unresolved inline selection comments fetched best-effort from the active Review Cloud Doc.
+ */
+export function buildReviewDocCommentsTurnContext(
+  options: ReviewDocCommentsTurnContextOptions,
+): string {
+  const prefix = buildReviewDocCommentsTurnContextPrefix(options);
+  if (!prefix) {
+    return options.userMessageText;
+  }
+  return `${prefix}\n\n${options.userMessageText}`;
 }
 
 export interface BlockedWorkflowTurnContextOptions {
@@ -456,11 +470,11 @@ export interface BlockedWorkflowTurnContextOptions {
 }
 
 /**
- * Wraps an in-thread user message sent while a workflow is in `blocked` stage so `Orchestrator`
- * handles questions, cancellations, or recovery instructions directly in a single turn.
+ * Builds the `[System Context — Workflow Blocked]` header block without appending user text
+ * (for prepending onto multimodal `UserInput`).
  */
-export function buildBlockedWorkflowTurnContext(
-  options: BlockedWorkflowTurnContextOptions,
+export function buildBlockedWorkflowTurnContextPrefix(
+  options: Omit<BlockedWorkflowTurnContextOptions, 'userMessageText'>,
 ): string {
   return [
     '[System Context — Workflow Blocked]',
@@ -470,9 +484,17 @@ export function buildBlockedWorkflowTurnContext(
       ? [`errorSummary: ${JSON.stringify(options.errorSummary.trim())}`]
       : []),
     'Instruction: Address the user\'s message directly in this turn (no automatic retry turn runs afterward). If they are asking why it blocked or discussing options, answer without resuming execution; if they ask to cancel, run `specovo-bot finish --abandon`; if they provide guidance or ask to continue/retry, transition out of `blocked` via `specovo-bot stage <grill|plan|apply|verify|sync>` (updating `<worktree>/spec/` first if target behavior changed) and continue execution.',
-    '',
-    options.userMessageText,
   ].join('\n');
+}
+
+/**
+ * Wraps an in-thread user message sent while a workflow is in `blocked` stage so `Orchestrator`
+ * handles questions, cancellations, or recovery instructions directly in a single turn.
+ */
+export function buildBlockedWorkflowTurnContext(
+  options: BlockedWorkflowTurnContextOptions,
+): string {
+  return `${buildBlockedWorkflowTurnContextPrefix(options)}\n\n${options.userMessageText}`;
 }
 
 export interface MissedOfflineFeishuMessage {
@@ -481,6 +503,8 @@ export interface MissedOfflineFeishuMessage {
   readonly senderName?: string;
   readonly timestamp: string;
   readonly text: string;
+  /** Optional pre-assembled multimodal blocks (`<quote>`, text, `<attachment>`, inline `ImageContent`) for bound-thread offline catch-up. */
+  readonly contentBlocks?: ReadonlyArray<TextContent | ImageContent>;
 }
 
 export interface InterruptedSubagentSummary {
@@ -516,93 +540,168 @@ export interface RecoveryWakePromptOptions {
   readonly missedMessages?: readonly MissedOfflineFeishuMessage[];
 }
 
-function formatMissedMessagesSection(
-  missedMessages: readonly MissedOfflineFeishuMessage[],
-): string[] {
-  if (missedMessages.length === 0) {
-    return [];
+function escapePromptXmlAttr(value: string): string {
+  return value
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#13;')
+    .replace(/\n/g, '&#10;')
+    .replace(/\t/g, '&#9;');
+}
+
+function formatSafeRecoverySenderAttr(
+  senderName: string | undefined,
+  senderId: string,
+): string {
+  const trimmed = senderName?.trim();
+  if (
+    !trimmed ||
+    trimmed === senderId.trim() ||
+    /^(?:ou|om|on|oc|cli)_[A-Za-z0-9_-]+$/.test(trimmed)
+  ) {
+    return '';
   }
-  const lines = [`missedMessages (${missedMessages.length}, oldest -> newest):`];
-  missedMessages.forEach((msg, idx) => {
-    const speaker =
-      msg.senderName && msg.senderName.trim() && msg.senderName.trim() !== msg.senderId
-        ? `${msg.senderName.trim()} (${msg.senderId})`
-        : msg.senderId;
-    const singleLineOrTrimmed = msg.text.trim() || '(non-text message)';
-    lines.push(
-      `${idx + 1}. [${speaker} @ ${msg.timestamp}, message_id=${msg.messageId}]: ${singleLineOrTrimmed}`,
-    );
-  });
-  return lines;
+  return ` sender="${escapePromptXmlAttr(trimmed)}"`;
 }
 
 /**
- * Builds the adaptive `[System Recovery Notice]` wake prompt injected into `Orchestrator`
- * (or `Global Admin` DM) after a host reboot, crash, or service downtime.
+ * Extracts concatenated text from a `buildRecoveryWakePrompt` `UserInput` result
+ * (useful for logging and text-oriented assertions).
  */
-export function buildRecoveryWakePrompt(options: RecoveryWakePromptOptions): string {
+export function recoveryWakePromptToText(prompt: UserInput): string {
+  if (typeof prompt === 'string') {
+    return prompt;
+  }
+  return prompt
+    .filter((block): block is TextContent => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+function appendMissedMessagesBlocks(
+  target: Array<TextContent | ImageContent>,
+  missedMessages: readonly MissedOfflineFeishuMessage[],
+): void {
+  if (missedMessages.length === 0) {
+    return;
+  }
+  target.push({ type: 'text', text: '<missed_messages>' });
+  for (const msg of missedMessages) {
+    const senderAttr = formatSafeRecoverySenderAttr(msg.senderName, msg.senderId);
+    if (msg.contentBlocks && msg.contentBlocks.length > 0) {
+      target.push({ type: 'text', text: `<message${senderAttr}>` });
+      for (const block of msg.contentBlocks) {
+        target.push(block);
+      }
+      target.push({ type: 'text', text: '</message>' });
+    } else {
+      const body = msg.text.trim() || '(non-text message)';
+      target.push({
+        type: 'text',
+        text: `<message${senderAttr}>\n${body}\n</message>`,
+      });
+    }
+  }
+  target.push({ type: 'text', text: '</missed_messages>' });
+}
+
+function finalizeRecoveryPromptBlocks(
+  rawBlocks: ReadonlyArray<TextContent | ImageContent>,
+): UserInput {
+  const merged: Array<TextContent | ImageContent> = [];
+  let hasImage = false;
+  for (const block of rawBlocks) {
+    if (block.type === 'image') {
+      hasImage = true;
+      merged.push(block);
+      continue;
+    }
+    if (block.text.length === 0) {
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    if (prev && prev.type === 'text') {
+      merged[merged.length - 1] = {
+        type: 'text',
+        text: `${prev.text}\n${block.text}`,
+      };
+    } else {
+      merged.push({ type: 'text', text: block.text });
+    }
+  }
+
+  if (!hasImage) {
+    return merged
+      .filter((b): b is TextContent => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+  }
+  return merged;
+}
+
+/**
+ * Builds the concise multimodal XML `[System Recovery Notice]` wake prompt injected into
+ * `Orchestrator` (or `Global Admin` DM) after a host reboot, crash, or service downtime.
+ * Returns a plain `string` when zero inline `ImageContent` blocks exist, or an ordered
+ * `(TextContent | ImageContent)[]` array when offline messages carry inline images.
+ */
+export function buildRecoveryWakePrompt(options: RecoveryWakePromptOptions): UserInput {
   const missed = options.missedMessages ?? [];
   const interruptedSubs = options.interruptedSubagents ?? [];
   const hasMissed = missed.length > 0;
-  const reason: RecoveryWakeReason = options.wasInterruptedMidTurn
-    ? hasMissed
-      ? 'interrupted_execution_and_missed_messages'
-      : 'interrupted_execution'
-    : 'missed_offline_messages';
-
-  const lines: string[] = [
-    '[System Recovery Notice]',
-    `reason: ${reason}`,
-    `scope: ${options.scope}`,
+  const blocks: Array<TextContent | ImageContent> = [
+    { type: 'text', text: '[System Recovery Notice]' },
   ];
-
-  if (options.workflowSlug) {
-    const stageSuffix = options.workflowStage ? ` (stage: ${options.workflowStage})` : '';
-    lines.push(`workflow: ${options.workflowSlug}${stageSuffix}`);
-  }
 
   // Variant A: Session was idle before downtime; only offline user messages arrived.
   if (!options.wasInterruptedMidTurn) {
-    lines.push(...formatMissedMessagesSection(missed));
-    lines.push(
+    appendMissedMessagesBlocks(blocks, missed);
+    const instruction =
       options.scope === 'dm'
-        ? 'Instruction: These Global Admin DM message(s) arrived while SpecOvO was offline (the session was idle before downtime). Address all points cohesively in one natural reply in the admin\'s conversation language without unnecessary restart commentary or internal metadata leaks.'
-        : 'Instruction: These user message(s) arrived in Feishu while SpecOvO was offline (the session was idle before downtime). Address all points cohesively in one natural reply in the user\'s conversation language — updating and committing `<worktree>/spec/` first if target workflow behavior changed — without unnecessary restart commentary or internal metadata leaks.',
-    );
-    return lines.join('\n');
+        ? 'Address all messages above cohesively in one reply.'
+        : 'Address all messages above cohesively in one reply (updating and committing `<worktree>/spec/` first if active workflow requirements changed).';
+    blocks.push({ type: 'text', text: `\n${instruction}` });
+    return finalizeRecoveryPromptBlocks(blocks);
   }
 
   // Variant B: Mid-turn execution (Orchestrator turn and/or Subagent/Herdr) was interrupted.
+  const stateAttrs: string[] = [];
+  if (options.workflowSlug?.trim()) {
+    stateAttrs.push(`workflow="${escapePromptXmlAttr(options.workflowSlug.trim())}"`);
+  }
+  if (options.workflowStage?.trim()) {
+    stateAttrs.push(`stage="${escapePromptXmlAttr(options.workflowStage.trim())}"`);
+  }
+  const attrSuffix = stateAttrs.length > 0 ? ` ${stateAttrs.join(' ')}` : '';
+
+  const stateInnerLines: string[] = [];
   if (options.scope === 'bound_group' && options.worktreeSnapshot) {
     const snap = options.worktreeSnapshot;
     const parts: string[] = [];
     if (snap.branch) parts.push(`branch=${snap.branch}`);
     if (snap.headSha) parts.push(`head=${snap.headSha}`);
-    parts.push(`gitStatus=${JSON.stringify(snap.dirtySummary ?? 'clean')}`);
+    parts.push(`git=${snap.dirtySummary ?? 'clean'}`);
     if (snap.tasksProgress) {
       parts.push(`tasks=${snap.tasksProgress.done}/${snap.tasksProgress.total} done`);
     }
-    lines.push(`worktreeSnapshot: ${parts.join(', ')}`);
+    stateInnerLines.push(`worktree: ${parts.join(', ')}`);
   }
 
-  const interruptedParts: string[] = [
-    `orchestratorTurnInterrupted=${Boolean(options.orchestratorTurnInterrupted)} (any prior streaming card was sealed)`,
-  ];
-  if (interruptedSubs.length > 0) {
-    interruptedParts.push(
-      `interruptedSubagents=${JSON.stringify(
-        interruptedSubs.map((s) => ({
-          id: s.id,
-          description: s.description,
-          ...(s.lastResultPreview ? { lastResultPreview: s.lastResultPreview } : {}),
-        })),
-      )}`,
+  for (const sub of interruptedSubs) {
+    const previewAttr = sub.lastResultPreview?.trim()
+      ? ` last_result="${escapePromptXmlAttr(sub.lastResultPreview.trim())}"`
+      : '';
+    stateInnerLines.push(
+      `<subagent id="${escapePromptXmlAttr(sub.id)}" description="${escapePromptXmlAttr(sub.description)}"${previewAttr}/>`,
     );
   }
+
   if (options.pendingMailboxCount && options.pendingMailboxCount > 0) {
-    interruptedParts.push(`queuedMailboxDeliveries=${options.pendingMailboxCount}`);
+    stateInnerLines.push(`pending_mailbox: ${options.pendingMailboxCount}`);
   }
-  lines.push(`interruptedState: ${interruptedParts.join(', ')}`);
 
   const needsHerdrContext =
     options.scope === 'bound_group' &&
@@ -614,26 +713,51 @@ export function buildRecoveryWakePrompt(options: RecoveryWakePromptOptions): str
           options.workflowStage === 'outcome_review'),
     );
   if (needsHerdrContext) {
-    lines.push(
-      `herdrState: \`herdr --session specovo\` restores workspace \`<project>/${options.workflowSlug}\` on demand with hooked \`Coder\` sessions re-opened in \`idle\` waiting state (never auto-continuing until prompted, falling back to a bare shell in \`<worktree>\` if unhooked); interrupted \`Reviewer\` tabs are pruned and must re-run in a fresh tab.`,
+    stateInnerLines.push(
+      'herdr: Coder re-opens idle (never auto-continues until prompted; falls back to bare shell if unhooked); interrupted Reviewer tabs must re-run fresh.',
     );
   }
 
-  lines.push(...formatMissedMessagesSection(missed));
+  if (stateInnerLines.length > 0) {
+    blocks.push({
+      type: 'text',
+      text: `<interrupted_state${attrSuffix}>\n${stateInnerLines.join('\n')}\n</interrupted_state>`,
+    });
+  } else {
+    blocks.push({ type: 'text', text: `<interrupted_state${attrSuffix}/>` });
+  }
+
+  if (hasMissed) {
+    appendMissedMessagesBlocks(blocks, missed);
+  }
 
   if (options.scope === 'dm') {
-    lines.push(
-      'Instruction: Your previous DM turn was interrupted by a service/host restart (the prior streaming card was sealed). Prioritize any `missedMessages` above, re-check live state via `specovo-bot status` before repeating any mutating action, and reply naturally in the admin\'s conversation language without echoing `[System ...]` headers or internal filenames.',
+    const dmRules: string[] = [];
+    if (hasMissed) {
+      dmRules.push('- Prioritize the user\'s latest intent in `<missed_messages>` first.');
+    }
+    dmRules.push(
+      '- Re-check live state via `specovo-bot status` before repeating any mutating action, and briefly update the user.',
     );
-    return lines.join('\n');
+    blocks.push({ type: 'text', text: `\n${dmRules.join('\n')}` });
+    return finalizeRecoveryPromptBlocks(blocks);
   }
 
-  lines.push(
-    'Instruction: Execution in this thread was interrupted by a service/host restart. Judge and execute recovery using these 3 priorities:',
-    '1. Newer Human Intent First: If `missedMessages` alter requirements, pause, or ask to abandon, execute the user\'s latest directive first (update and commit `<worktree>/spec/` before resuming code if target behavior changed, or run `specovo-bot finish --abandon` if asked to cancel) rather than blindly continuing pre-restart work.',
-    '2. Ground-Truth Idempotent Resume: Trust disk/Git truth (`worktreeSnapshot`, `<worktree>/spec/`, `<repoPath>` refs) over pre-restart assumptions so already-landed commits, Approval Cards, or merges are never duplicated. For interrupted `Apply`/`Verify` work, ensure `Herdr` handles are provisioned (`specovo-bot stage apply` or `stage verify` if needed), resume the `interrupted` `Subagent` via `send_message` (instructing it to verify `herdr pane list` + `git status` & `tasks.md`, prompt the restored `idle` `Coder` or re-launch from bare shell, or run a fresh `Reviewer` tab), and yield to `idle`; for interrupted `Orchestrator`-owned `Grill`/`Plan`/`Sync` work, complete the unfinished step directly.',
-    '3. Clean Localized Reply: Briefly note in the user\'s conversation language that work is resuming after a restart (and address any `missedMessages`), without echoing `[System ...]` headers, host paths, or internal cursor/stream/journal filenames.',
+  const boundRules: string[] = [];
+  if (hasMissed) {
+    boundRules.push(
+      '- Prioritize the user\'s latest intent in `<missed_messages>` first (update and commit `<worktree>/spec/` before resuming code if requirements changed, or run `specovo-bot finish --abandon` and do NOT resume interrupted `Subagent`s when paused/cancelled).',
+    );
+  }
+  if (interruptedSubs.length > 0) {
+    boundRules.push(
+      '- Inspect `subagent_status({ id })` / `<worktree>` progress first; if unfinished, ensure `Herdr` handles are provisioned (`specovo-bot stage apply` or `stage verify` on `Apply`/`Verify`), call `send_message({ id, message })` to resume that persistent `Subagent` in-place (do NOT re-spawn via `subagent_spawn`) so it verifies `herdr pane list` + `git status`/`tasks.md` and prompts `idle` `Coder` or runs a fresh `Reviewer` tab, and yield your turn.',
+    );
+  }
+  boundRules.push(
+    '- Verify `<worktree>/spec/` and Git refs from disk truth so landed commits, Approval Cards, or merges are not duplicated, complete any unfinished `Orchestrator`-owned step (`Grill`/`Plan`/`Sync`), and briefly update the user.',
   );
 
-  return lines.join('\n');
+  blocks.push({ type: 'text', text: `\n${boundRules.join('\n')}` });
+  return finalizeRecoveryPromptBlocks(blocks);
 }

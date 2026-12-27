@@ -22,6 +22,7 @@ import {
   advanceSessionCursorAtPath,
   createSpecovoPaths,
   readSessionCursorAtPath,
+  recordBotCardSummaryAtPath,
   removeActiveStreamAtPath,
   upsertActiveStreamAtPath,
 } from '../storage/index.js';
@@ -73,6 +74,8 @@ export function extractThreadPrefixedRootMessageId(threadId: string): string | u
  */
 export function createActiveStreamLifecycleCallbacks(params: {
   readonly activeStreamsPath?: string;
+  readonly botCardsPath?: string;
+  readonly botName?: string;
   readonly key: string;
   readonly scope: 'bound_group' | 'dm' | 'unbound_group';
   readonly projectId?: string;
@@ -80,8 +83,8 @@ export function createActiveStreamLifecycleCallbacks(params: {
   readonly chatId?: string;
   readonly dmSenderId?: string;
 }): StreamingCardLifecycleCallbacks | undefined {
-  const { activeStreamsPath } = params;
-  if (!activeStreamsPath) {
+  const { activeStreamsPath, botCardsPath } = params;
+  if (!activeStreamsPath && !botCardsPath) {
     return undefined;
   }
   let startedAtIso: string | undefined;
@@ -96,25 +99,42 @@ export function createActiveStreamLifecycleCallbacks(params: {
     if (info.messageId) {
       recordedMessageId = info.messageId;
     }
-    upsertActiveStreamAtPath(activeStreamsPath, {
-      key: params.key,
-      scope: params.scope,
-      ...(params.projectId ? { projectId: params.projectId } : {}),
-      ...(params.threadId ? { threadId: params.threadId } : {}),
-      ...(params.chatId ? { chatId: params.chatId } : {}),
-      ...(params.dmSenderId ? { dmSenderId: params.dmSenderId } : {}),
-      cardId: info.cardId,
-      ...(recordedMessageId ? { messageId: recordedMessageId } : {}),
-      lastSequence: Math.max(1, info.sequence),
-      startedAt: startedAtIso,
-      updatedAt: nowIso,
-    });
+    if (activeStreamsPath) {
+      upsertActiveStreamAtPath(activeStreamsPath, {
+        key: params.key,
+        scope: params.scope,
+        ...(params.projectId ? { projectId: params.projectId } : {}),
+        ...(params.threadId ? { threadId: params.threadId } : {}),
+        ...(params.chatId ? { chatId: params.chatId } : {}),
+        ...(params.dmSenderId ? { dmSenderId: params.dmSenderId } : {}),
+        cardId: info.cardId,
+        ...(recordedMessageId ? { messageId: recordedMessageId } : {}),
+        lastSequence: Math.max(1, info.sequence),
+        startedAt: startedAtIso,
+        updatedAt: nowIso,
+      });
+    }
   };
   return {
     onStreamOpened: persistEntry,
     onStreamSequenceUpdated: persistEntry,
     onStreamClosed: (info) => {
-      removeActiveStreamAtPath(activeStreamsPath, { cardId: info.cardId });
+      if (activeStreamsPath) {
+        removeActiveStreamAtPath(activeStreamsPath, { cardId: info.cardId });
+      }
+      const msgId = info.messageId?.trim() || recordedMessageId?.trim();
+      const finalMarkdown = info.finalMarkdown?.trim();
+      if (params.scope === 'bound_group' && botCardsPath && msgId && finalMarkdown) {
+        try {
+          recordBotCardSummaryAtPath(botCardsPath, msgId, {
+            markdown: finalMarkdown,
+            senderName: params.botName?.trim() || 'SpecOvO',
+            kind: 'streaming_reply',
+          });
+        } catch {
+          // Best-effort quote index write must never break card finalization.
+        }
+      }
     },
   };
 }
@@ -588,6 +608,7 @@ export interface StreamOrchestratorTurnOptions<
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly specovoHome?: string;
   readonly chatId?: string;
+  readonly botName?: string;
   readonly onOutboundCardMessage?: (info: {
     readonly cardId: string;
     readonly messageId?: string;
@@ -657,6 +678,15 @@ export async function streamOrchestratorTurnInThread<
     ? createSpecovoPaths(effectiveSpecovoHome)
     : undefined;
   const activeStreamsPath = resolvedPaths?.activeStreamsPath;
+  const botCardsPath = resolvedPaths
+    ? (() => {
+        try {
+          return resolvedPaths.botCardsStatePath(options.projectId);
+        } catch {
+          return undefined;
+        }
+      })()
+    : undefined;
   const threadCursorPath = resolvedPaths
     ? (() => {
         try {
@@ -710,6 +740,8 @@ export async function streamOrchestratorTurnInThread<
   const buildLifecycleCallbacks = (): StreamingCardLifecycleCallbacks | undefined =>
     createActiveStreamLifecycleCallbacks({
       activeStreamsPath,
+      botCardsPath,
+      ...(options.botName ? { botName: options.botName } : {}),
       key: `bound_group:${options.projectId}:${options.canonicalThreadId}`,
       scope: 'bound_group',
       projectId: options.projectId,

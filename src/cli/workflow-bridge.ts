@@ -379,6 +379,8 @@ export function createDaemonWorkflowHandlers(
         ? { lazyChangeIntake: options.lazyChangeIntake }
         : {}),
       models,
+      getBotOpenId: () => ctx.gateway.getBotOpenId?.(),
+      getBotName: () => ctx.gateway.getBotName?.(),
       ...(options.worktreeManager ? { worktreeManager: options.worktreeManager } : {}),
       ...(options.merger ? { merger: options.merger } : {}),
       ...(options.sandbox ? { sandbox: options.sandbox } : {}),
@@ -513,6 +515,7 @@ export function createDaemonWorkflowHandlers(
             router: startedCtx.gateway.router,
             roleSync: startedCtx.gateway.roleSync,
             getBotOpenId: () => startedCtx.gateway.getBotOpenId?.(),
+            getBotName: () => startedCtx.gateway.getBotName?.(),
             ...(options.now ? { now: options.now } : {}),
             logger: createWorkflowLoggerAdapter(startedCtx.logger),
           });

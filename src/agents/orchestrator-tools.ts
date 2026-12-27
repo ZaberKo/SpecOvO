@@ -12,6 +12,7 @@ import {
   createEditTool,
   createReadTool,
   createWriteTool,
+  type ImageProcessor,
 } from '@earendil-works/pi-durable/tools';
 import { Type } from 'typebox';
 import {
@@ -73,6 +74,7 @@ export interface CreateOrchestratorToolsDeps {
   readonly fallbackProjectConfig: ProjectAgentConfig;
   readonly stagedSkillDirs: StagedPlatformSkillDirs;
   readonly bashExecutor: SandboxedBashExecutor;
+  readonly imageProcessor?: ImageProcessor;
   readonly getSession: () => OrchestratorToolSessionState | undefined;
   readonly getLiveSession: () => OrchestratorToolSessionState | undefined;
   readonly getModels: () => Models;
@@ -202,6 +204,7 @@ export function createOrchestratorTools(
         ? { maxTurns: subagentRuntimeOpts.maxTurns }
         : {}),
       bashExecutor: deps.bashExecutor,
+      ...(deps.imageProcessor ? { imageProcessor: deps.imageProcessor } : {}),
       specovoHome: deps.specovoHome,
       workflowSkillsDirPath: workflowSkillsDir,
       subagentSkillsDirPath: subagentSkillsDir,
@@ -551,7 +554,7 @@ export function createOrchestratorTools(
   });
 
   return [
-    createReadTool(),
+    createReadTool(deps.imageProcessor ? { images: deps.imageProcessor } : undefined),
     createWriteTool(),
     createEditTool(),
     unifiedBashTool,

@@ -27,6 +27,7 @@ export interface ProgressCardLifecycleDeps {
   readonly store: SpecovoStore;
   readonly worktreeManager: SingleWorktreeManager;
   readonly getClient: (projectId: string) => FeishuSdkClient;
+  readonly getBotName?: () => string | undefined;
   readonly resolveDocUrl: (projectId: string, token: string) => string;
   readonly resolveThreadReplyAnchor: (projectId: string, task: WorkflowState) => string;
   readonly getThreadAnchor: (projectId: string, slug: string) => string | undefined;
@@ -42,6 +43,24 @@ export interface ProgressCardLifecycleDeps {
   readonly progressHeartbeatIntervalMs?: number;
   readonly now: () => Date;
   readonly logger: WorkflowLogger;
+}
+
+function formatProgressCardQuoteSummary(state: Readonly<ThreadProgressCardState>): string {
+  const titlePart = state.title?.trim() ? ` — ${state.title.trim()}` : '';
+  const lines: string[] = [
+    `### Workflow \`${state.taskSlug}\`${titlePart}`,
+    `- Stage: \`${state.stage}\``,
+  ];
+  if (state.branch?.trim()) {
+    lines.push(`- Branch: \`${state.branch.trim()}\``);
+  }
+  if (state.currentAction?.trim()) {
+    lines.push(`- Status: ${state.currentAction.trim()}`);
+  }
+  if (state.errorSummary?.trim()) {
+    lines.push(`- Error: ${state.errorSummary.trim()}`);
+  }
+  return lines.join('\n');
 }
 
 function errorMessage(error: unknown): string {
@@ -227,7 +246,26 @@ export class ProgressCardLifecycleManager {
           : {}),
       }));
     }
+    if (started.messageId?.trim()) {
+      this.recordProgressCardQuoteSummary(projectId, started.messageId.trim(), controller.getState());
+    }
     return controller;
+  }
+
+  private recordProgressCardQuoteSummary(
+    projectId: string,
+    messageId: string,
+    state: Readonly<ThreadProgressCardState>,
+  ): void {
+    try {
+      this.deps.store.recordProjectBotCardSummary(projectId, messageId, {
+        markdown: formatProgressCardQuoteSummary(state),
+        senderName: this.deps.getBotName?.()?.trim() || 'SpecOvO',
+        kind: 'progress_card',
+      });
+    } catch {
+      // Best-effort quote index write must never disrupt progress card lifecycle.
+    }
   }
 
   public async handleProgressCardAction(
@@ -407,6 +445,15 @@ export class ProgressCardLifecycleManager {
         ...patch,
         ...(resolvedChecklist !== undefined ? { checklist: resolvedChecklist } : {}),
       });
+      if (card) {
+        const msgId =
+          card.getMessageId()?.trim() ||
+          task?.progressMessageId?.trim() ||
+          task?.progressCardMessageId?.trim();
+        if (msgId) {
+          this.recordProgressCardQuoteSummary(projectId, msgId, card.getState());
+        }
+      }
       if (effectiveStage) {
         this.syncTasksPollingForStage(projectId, slug, effectiveStage);
       }

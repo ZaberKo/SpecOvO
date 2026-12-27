@@ -833,20 +833,24 @@ describe('Host-Reboot, Zombie-Card Sealing & Session-Scoped Offline Feishu Catch
     expect(recoveryPrompts).toHaveLength(2);
     expect(store.readWorkflowState('alpha', 'wf-idle').stage).toBe('plan_review');
 
-    const threadWake = recoveryPrompts.find((p) => p.includes('scope: bound_group'))!;
+    const threadWake = recoveryPrompts.find((p) => p.includes('<interrupted_state'))!;
     expect(threadWake).toBeDefined();
     expect(threadWake).toContain('[System Recovery Notice]');
-    expect(threadWake).toContain('reason: interrupted_execution_and_missed_messages');
-    expect(threadWake).toContain('workflow: add-theme (stage: coding)');
+    expect(threadWake).toContain('<interrupted_state workflow="add-theme" stage="coding">');
     expect(threadWake).toContain('tasks=1/3 done');
     expect(threadWake).toContain('src-dirty.ts');
-    expect(threadWake).toContain('"id":"sub123"');
-    expect(threadWake).toContain('herdrState:');
-    // Recalled `om_12` MUST be absent; `om_11` then `om_13` MUST appear in chronological order!
+    expect(threadWake).toContain('<subagent id="sub123"');
+    expect(threadWake).toContain('herdr: Coder re-opens idle');
+    expect(threadWake).toContain('send_message({ id, message })');
+    expect(threadWake).not.toContain('reason:');
+    expect(threadWake).not.toContain('scope:');
+    expect(threadWake).not.toContain('om_11');
+    expect(threadWake).not.toContain('om_13');
+    // Recalled `om_12` MUST be absent; `use indigo` then `and add a unit test` MUST appear in chronological order!
     expect(threadWake).not.toContain('om_12');
     expect(threadWake).not.toContain('recalled mistake');
-    const idx11 = threadWake.indexOf('message_id=om_11]: use indigo');
-    const idx13 = threadWake.indexOf('message_id=om_13]: and add a unit test');
+    const idx11 = threadWake.indexOf('use indigo');
+    const idx13 = threadWake.indexOf('and add a unit test');
     expect(idx11).toBeGreaterThan(-1);
     expect(idx13).toBeGreaterThan(idx11);
 
@@ -876,12 +880,14 @@ describe('Host-Reboot, Zombie-Card Sealing & Session-Scoped Offline Feishu Catch
     });
     expect(hub.threadReplies.slice(repliesBeforeBoot)).toHaveLength(1);
 
-    // Verify Admin DM woke with compact `missed_offline_messages` mode and advanced DM cursor to `om_dm_2`!
-    const dmWake = recoveryPrompts.find((p) => p.includes('scope: dm'))!;
+    // Verify Admin DM woke with compact Variant A `<missed_messages>` mode and advanced DM cursor to `om_dm_2`!
+    const dmWake = recoveryPrompts.find((p) => !p.includes('<interrupted_state'))!;
     expect(dmWake).toBeDefined();
-    expect(dmWake).toContain('reason: missed_offline_messages');
-    expect(dmWake).toContain('message_id=om_dm_2]: show all active workflows');
-    expect(dmWake).not.toContain('worktreeSnapshot:');
+    expect(dmWake).toContain('[System Recovery Notice]');
+    expect(dmWake).toContain('<missed_messages>');
+    expect(dmWake).toContain('show all active workflows');
+    expect(dmWake).not.toContain('om_dm_2');
+    expect(dmWake).not.toContain('worktree:');
     expect(hub.dmsSent.slice(dmsBeforeBoot)).toHaveLength(1);
     expect(store.readDmCursor('ou_admin_1')?.lastMessageId).toBe('om_dm_2');
 
@@ -1403,10 +1409,11 @@ describe('Host-Reboot, Zombie-Card Sealing & Session-Scoped Offline Feishu Catch
     await daemon.start();
 
     expect(wakes).toHaveLength(2);
-    expect(wakes.some((w) => w.includes('"id":"subusr"'))).toBe(false);
-    expect(wakes.some((w) => w.includes('"id":"subsht"'))).toBe(true);
-    const staleCrashWake = wakes.find((w) => !w.includes('"id":"subsht"'))!;
-    expect(staleCrashWake).toContain('reason: interrupted_execution');
+    expect(wakes.some((w) => w.includes('<subagent id="subusr"'))).toBe(false);
+    expect(wakes.some((w) => w.includes('<subagent id="subsht"'))).toBe(true);
+    const staleCrashWake = wakes.find((w) => !w.includes('<subagent id="subsht"'))!;
+    expect(staleCrashWake).toContain('<interrupted_state');
+    expect(staleCrashWake).not.toContain('<missed_messages>');
     expect(staleCrashWake).not.toContain('stale 25h message');
     expect(store.readThreadCursor('delta', 'omt_stale_crashed')?.lastMessageId).toBe(
       'om_sc_too_old',

@@ -17,6 +17,7 @@ import {
   type Conversation,
   type Harness,
   type ToolExecutionResult,
+  type UserInput,
 } from '@earendil-works/pi-durable';
 import {
   formatToolBlock,
@@ -345,9 +346,43 @@ export async function abortHalfOpenDurableRunIfPresent(
   return hadUnfinishedRun;
 }
 
+/**
+ * Prepends leading text (e.g. Mailbox deliveries or `[System Context ...]` headers) onto
+ * a `pi-durable` `UserInput` without ever flattening or dropping `ImageContent` blocks.
+ */
+export function prependTextToUserInput(
+  prefixText: string,
+  input: UserInput,
+): UserInput {
+  const trimmedPrefix = prefixText.trim();
+  if (!trimmedPrefix) {
+    return input;
+  }
+  if (typeof input === 'string') {
+    return input.length > 0 ? `${trimmedPrefix}\n\n${input}` : trimmedPrefix;
+  }
+  return [{ type: 'text', text: trimmedPrefix }, ...input];
+}
+
+/**
+ * Extracts a plain-text representation from a `pi-durable` `UserInput` (`string` or multimodal block array).
+ */
+export function userInputToPlainText(input: UserInput): string {
+  if (typeof input === 'string') {
+    return input;
+  }
+  const parts: string[] = [];
+  for (const block of input) {
+    if (block.type === 'text' && block.text.length > 0) {
+      parts.push(block.text);
+    }
+  }
+  return parts.join('\n');
+}
+
 export interface SubmitAndCommitTurnOptions {
   readonly conversation: Conversation;
-  readonly content: string;
+  readonly content: UserInput;
   readonly requestId?: string;
   readonly entry?: Extract<Parameters<Conversation['submit']>[0], { type: 'input' }>['entry'];
   readonly submitContext: Context;

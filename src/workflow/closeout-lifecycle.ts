@@ -53,6 +53,7 @@ export interface CloseoutLifecycleDeps {
   readonly turnDispatcher: WorkflowTurnDispatcher;
   readonly getClient: (projectId: string) => FeishuSdkClient;
   readonly getMirror: (projectId: string) => SpecCloudDocsMirror;
+  readonly getBotName?: () => string | undefined;
   readonly resolveDocUrl: (projectId: string, token: string) => string;
   readonly resolveName: (projectId: string, openId: string) => Promise<string>;
   readonly resolveThreadReplyAnchor: (projectId: string, task: WorkflowState) => string;
@@ -338,7 +339,7 @@ export class CloseoutLifecycleManager {
         return;
       }
 
-      const sendRes = await createMessage({
+      const sendRes = (await createMessage({
         params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: chatId,
@@ -348,7 +349,7 @@ export class CloseoutLifecycleManager {
             data: { card_id: cardId },
           }),
         },
-      });
+      })) as { code?: number; msg?: string; data?: { message_id?: string } };
       if (sendRes?.code !== undefined && sendRes.code !== 0) {
         this.deps.logger.warn('Failed to send main-group Merged Delivery Card', {
           projectId: project.name,
@@ -356,6 +357,31 @@ export class CloseoutLifecycleManager {
           code: sendRes.code,
           msg: sendRes.msg,
         });
+      } else {
+        const broadcastMessageId = sendRes?.data?.message_id?.trim();
+        if (broadcastMessageId) {
+          const summaryLines: string[] = [
+            `### Merged · \`${task.slug}\`${task.title?.trim() ? ` — ${task.title.trim()}` : ''}`,
+          ];
+          if (params.targetBranch) {
+            summaryLines.push(`- Target branch: \`${params.targetBranch}\``);
+          }
+          if (params.codeCommitSha) {
+            summaryLines.push(`- Commit: \`${params.codeCommitSha.slice(0, 7)}\``);
+          }
+          if (requesterLabel) {
+            summaryLines.push(`- Requested by: ${requesterLabel}`);
+          }
+          try {
+            this.deps.store.recordProjectBotCardSummary(project.name, broadcastMessageId, {
+              markdown: summaryLines.join('\n'),
+              senderName: this.deps.getBotName?.()?.trim() || 'SpecOvO',
+              kind: 'merged_delivery',
+            });
+          } catch {
+            // Best-effort quote index write must never affect closeout broadcast.
+          }
+        }
       }
     } catch (error) {
       this.deps.logger.warn('Main-group Merged Delivery Card broadcast failed', {

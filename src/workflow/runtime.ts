@@ -1,9 +1,14 @@
 import crypto from 'node:crypto';
 import type { Models } from '@earendil-works/pi-ai';
+import type { UserInput } from '@earendil-works/pi-durable';
+import type { ImageProcessor } from '@earendil-works/pi-durable/tools';
 import {
   ThreadOrchestratorManager,
-  buildBlockedWorkflowTurnContext,
-  buildReviewDocCommentsTurnContext,
+  buildBlockedWorkflowTurnContextPrefix,
+  buildReviewDocCommentsTurnContextPrefix,
+  getSharedNodeImageProcessor,
+  prependTextToUserInput,
+  userInputToPlainText,
   type SandboxedBashExecutor,
 } from '../agents/index.js';
 import {
@@ -16,10 +21,16 @@ import {
   type StreamingReplyFoldRegistry,
 } from '../feishu/cards/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
+import {
+  assembleBoundGroupMultimodalInput,
+  parseFeishuMessageContent,
+  type ParsedFeishuMessageContent,
+} from '../feishu/gateway/index.js';
 import type {
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
   FeishuSdkClient,
+  ParsedFeishuAttachmentRef,
   RoutedOrchestratorTurn,
 } from '../feishu/types.js';
 import {
@@ -52,6 +63,9 @@ export interface CreateSpecovoWorkflowRuntimeOptions {
    */
   readonly lazyChangeIntake?: boolean;
   readonly models: Models;
+  readonly imageProcessor?: ImageProcessor;
+  readonly getBotOpenId?: () => string | undefined;
+  readonly getBotName?: () => string | undefined;
   readonly worktreeManager?: SingleWorktreeManager;
   readonly merger?: SingleRepoMerger;
   readonly sandbox?: BwrapSandbox;
@@ -88,7 +102,7 @@ export interface SpecovoWorkflowRuntime {
     readonly replyToMessageId: string;
     readonly senderId: string;
     readonly senderName?: string;
-    readonly wakePrompt: string;
+    readonly wakePrompt: UserInput;
     readonly initialStatus?: string;
   }): Promise<void>;
   handleCardAction(event: FeishuCardActionTriggerEvent): Promise<FeishuCardActionResponse>;
@@ -167,6 +181,48 @@ export function deriveTaskSlugFromPrompt(
   return `${withThread}-${counter}`;
 }
 
+function buildParsedContentForRoutedTurn(
+  turn: RoutedOrchestratorTurn,
+  botOpenId?: string,
+): ParsedFeishuMessageContent {
+  if (turn.segments !== undefined) {
+    const attachments: ParsedFeishuAttachmentRef[] = [];
+    for (const seg of turn.segments) {
+      if (seg.kind === 'attachment') {
+        attachments.push({
+          sourceType: seg.sourceType,
+          resourceKey: seg.resourceKey,
+          ...(seg.originalName ? { originalName: seg.originalName } : {}),
+        });
+      }
+    }
+    return {
+      rawText: turn.rawText,
+      cleanText: turn.text,
+      isBotMention: turn.isBotMention,
+      segments: [...turn.segments],
+      attachments,
+    };
+  }
+  if (turn.rawContent !== undefined && turn.messageType) {
+    return parseFeishuMessageContent(
+      {
+        messageType: turn.messageType,
+        content: turn.rawContent,
+      },
+      botOpenId,
+    );
+  }
+  const cleanText = turn.text;
+  return {
+    rawText: turn.rawText,
+    cleanText,
+    isBotMention: turn.isBotMention,
+    segments: cleanText.length > 0 ? [{ kind: 'text', text: cleanText }] : [],
+    attachments: [],
+  };
+}
+
 function findActiveChangeByThread(
   tasks: readonly WorkflowState[],
   threadId: string,
@@ -218,6 +274,7 @@ export function createSpecovoWorkflowRuntime(
     },
     globalAdmins: () => options.store.readFeishuConfig().globalAdmins,
     bashExecutor,
+    ...(options.imageProcessor ? { imageProcessor: options.imageProcessor } : {}),
     ...(options.idleHibernationMs !== undefined
       ? { idleHibernationMs: options.idleHibernationMs }
       : {}),
@@ -256,6 +313,7 @@ export function createSpecovoWorkflowRuntime(
     merger,
     orchestrator,
     getClient: options.getClient,
+    ...(options.getBotName ? { getBotName: options.getBotName } : {}),
     ...(options.botControl ? { botControl: options.botControl } : {}),
     foldRegistry,
     ...(options.auxStopHandler ? { auxStopHandler: options.auxStopHandler } : {}),
@@ -337,6 +395,19 @@ export function createSpecovoWorkflowRuntime(
     const project = options.store.readProjectConfig(turn.projectId);
     const lazyIntake = options.lazyChangeIntake ?? Boolean(options.botControl);
 
+    // `pi-durable` persisted request index (`submissionByRequest`) short-circuits replayed
+    // `messageId`s BEFORE downloading attachments or opening a duplicate streaming reply card.
+    if (
+      turn.messageId?.trim() &&
+      (await orchestrator.hasAdmittedThreadRequest(
+        project,
+        turn.threadId,
+        turn.messageId,
+      ))
+    ) {
+      return;
+    }
+
     gate.registerThreadAnchorByThread(project.name, turn.threadId, turn.rootMessageId);
     const inboundCreateTimeMs =
       turn.createTimeMs ??
@@ -356,13 +427,69 @@ export function createSpecovoWorkflowRuntime(
       ...(inferredFeishuThreadId ? { feishuThreadId: inferredFeishuThreadId } : {}),
     });
 
+    const botOpenId =
+      options.getBotOpenId?.()?.trim() ||
+      (options.store.hasFeishuConfig()
+        ? options.store.readFeishuConfig().botOpenId?.trim()
+        : undefined);
+    const botName = options.getBotName?.()?.trim() || 'SpecOvO';
+    const parsedTurnContent = buildParsedContentForRoutedTurn(turn, botOpenId);
+
     let task = findActiveChangeByThread(
       options.store.listWorkflows(project.name),
       turn.threadId,
     );
+
+    const hasExplicitQuoteCandidate = Boolean(
+      turn.parentMessageId?.trim() &&
+        turn.parentMessageId.trim() !== turn.messageId.trim() &&
+        (turn.isNewThread || turn.parentMessageId.trim() !== turn.rootMessageId.trim()),
+    );
+    const needsMultimodalAssembly =
+      parsedTurnContent.attachments.length > 0 ||
+      Boolean(turn.hasAttachments) ||
+      hasExplicitQuoteCandidate;
+
+    let assembledContent: UserInput = turn.text;
+    let assembledPlainText = turn.text;
+    if (needsMultimodalAssembly) {
+      const { attachmentsDir } = options.store.ensureProjectArtifactsDirs(project.name);
+      const imageProcessor =
+        options.imageProcessor ?? (await getSharedNodeImageProcessor());
+      const activeModel = orchestrator.resolveActiveOrchestratorModel(
+        project,
+        turn.threadId,
+        task?.slug,
+      );
+      const assembled = await assembleBoundGroupMultimodalInput({
+        client: options.getClient(project.name),
+        attachmentsDir,
+        messageId: turn.messageId,
+        rootMessageId: turn.rootMessageId,
+        ...(turn.parentMessageId ? { parentMessageId: turn.parentMessageId } : {}),
+        isExistingThread: !turn.isNewThread,
+        parsed: parsedTurnContent,
+        ...(activeModel ? { model: activeModel } : {}),
+        imageProcessor,
+        lookupBotCardSummary: (msgId) =>
+          options.store.getProjectBotCardSummary(project.name, msgId),
+        ...(options.resolveMemberName
+          ? {
+              resolveMemberName: (openId: string) =>
+                options.resolveMemberName!(project.name, openId),
+            }
+          : {}),
+        ...(botOpenId ? { botOpenId } : {}),
+        botName,
+      });
+      assembledContent = assembled.content;
+      assembledPlainText = assembled.plainTextSummary || turn.text;
+    }
+
     if (!task && !lazyIntake) {
       const existingSlugs = new Set(options.store.listWorkflowSlugs(project.name));
-      const slug = deriveTaskSlugFromPrompt(turn.text, turn.threadId, existingSlugs);
+      const summaryForSlug = assembledPlainText.trim() || turn.text.trim() || 'attachment';
+      const slug = deriveTaskSlugFromPrompt(summaryForSlug, turn.threadId, existingSlugs);
       task = await gate.startWorkflowIntake({
         projectId: project.name,
         slug,
@@ -370,23 +497,23 @@ export function createSpecovoWorkflowRuntime(
         rootMessageId: turn.rootMessageId,
         requesterId: turn.senderId,
         ...(turn.senderName ? { requesterName: turn.senderName } : {}),
-        title: turn.text.slice(0, 100),
+        title: summaryForSlug.slice(0, 100),
       });
     } else if (task) {
       gate.registerThreadAnchor(project.name, task.slug, turn.rootMessageId);
     }
 
     const wasBlockedBeforeTurn = task?.stage === 'blocked';
-    let effectiveMessageText = turn.text;
+    let effectiveUserInput: UserInput = assembledContent;
     if (task && wasBlockedBeforeTurn) {
       const blockedErrorSummary = gate
         .getProgressCard(project.name, task.slug)
         ?.getState().errorSummary;
-      effectiveMessageText = buildBlockedWorkflowTurnContext({
+      const blockedPrefix = buildBlockedWorkflowTurnContextPrefix({
         workflowSlug: task.slug,
         ...(blockedErrorSummary ? { errorSummary: blockedErrorSummary } : {}),
-        userMessageText: turn.text,
       });
+      effectiveUserInput = prependTextToUserInput(blockedPrefix, effectiveUserInput);
     } else if (
       task &&
       (task.stage === 'plan_review' || task.stage === 'outcome_review')
@@ -396,7 +523,7 @@ export function createSpecovoWorkflowRuntime(
         task,
       );
       if (activeReviewComments) {
-        effectiveMessageText = buildReviewDocCommentsTurnContext({
+        const commentsPrefix = buildReviewDocCommentsTurnContextPrefix({
           phase: activeReviewComments.phase,
           workflowSlug: task.slug,
           cloudDocToken: activeReviewComments.docToken,
@@ -405,10 +532,15 @@ export function createSpecovoWorkflowRuntime(
             ...(comment.quote ? { quote: comment.quote } : {}),
             replies: comment.replies.map((r) => r.text),
           })),
-          userMessageText: turn.text,
         });
+        effectiveUserInput = prependTextToUserInput(commentsPrefix, effectiveUserInput);
       }
     }
+
+    const effectiveMessageText =
+      typeof effectiveUserInput === 'string'
+        ? effectiveUserInput
+        : userInputToPlainText(effectiveUserInput);
 
     const result = await gate.dispatchBoundThreadTurn({
       project,
@@ -421,6 +553,9 @@ export function createSpecovoWorkflowRuntime(
       senderId: turn.senderId,
       ...(turn.senderName ? { senderName: turn.senderName } : {}),
       messageText: effectiveMessageText,
+      ...(typeof effectiveUserInput !== 'string'
+        ? { messageContent: effectiveUserInput }
+        : {}),
       origin: 'user',
       initialStatus: 'Analyzing request...',
       ...(task ? { task } : {}),
@@ -458,7 +593,7 @@ export function createSpecovoWorkflowRuntime(
     readonly replyToMessageId: string;
     readonly senderId: string;
     readonly senderName?: string;
-    readonly wakePrompt: string;
+    readonly wakePrompt: UserInput;
     readonly initialStatus?: string;
   }): Promise<void> => {
     const project = options.store.readProjectConfig(input.projectId);
@@ -475,6 +610,11 @@ export function createSpecovoWorkflowRuntime(
       gate.registerThreadAnchor(project.name, task.slug, rootMessageId);
     }
 
+    const wakePromptText =
+      typeof input.wakePrompt === 'string'
+        ? input.wakePrompt
+        : userInputToPlainText(input.wakePrompt);
+
     await gate.dispatchBoundThreadTurn({
       project,
       threadId: input.threadId,
@@ -485,7 +625,10 @@ export function createSpecovoWorkflowRuntime(
       envMessageId: input.replyToMessageId,
       senderId: input.senderId,
       ...(input.senderName ? { senderName: input.senderName } : {}),
-      messageText: input.wakePrompt,
+      messageText: wakePromptText,
+      ...(typeof input.wakePrompt !== 'string'
+        ? { messageContent: input.wakePrompt }
+        : {}),
       origin: 'system',
       initialStatus: input.initialStatus ?? 'Recovering session...',
       ...(task ? { task } : {}),

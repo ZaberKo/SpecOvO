@@ -812,19 +812,31 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
           timestamp: '2026-12-25T10:02:00.000Z',
           text: 'Agreed, keep backwards compatibility',
         },
+        {
+          messageId: 'om_off_raw',
+          senderId: 'ou_raw_99',
+          senderName: 'ou_raw_99',
+          timestamp: '2026-12-25T10:03:00.000Z',
+          text: 'No display name here',
+        },
       ],
     });
-    expect(compactWake).toContain('[System Recovery Notice]');
-    expect(compactWake).toContain('reason: missed_offline_messages');
-    expect(compactWake).toContain('workflow: fix-csv (stage: plan_review)');
-    expect(compactWake).toContain(
-      '1. [Alice (ou_alice) @ 2026-12-25T10:00:00.000Z, message_id=om_off_1]: Please also handle empty headers',
-    );
-    expect(compactWake).toContain(
-      '2. [Bob (ou_bob) @ 2026-12-25T10:02:00.000Z, message_id=om_off_2]: Agreed, keep backwards compatibility',
-    );
-    expect(compactWake).not.toContain('worktreeSnapshot:');
-    expect(compactWake).not.toContain('herdrState:');
+    expect(typeof compactWake).toBe('string');
+    const compactWakeText = String(compactWake);
+    expect(compactWakeText).toContain('[System Recovery Notice]');
+    expect(compactWakeText).toContain('<missed_messages>');
+    expect(compactWakeText).toContain('<message sender="Alice">\nPlease also handle empty headers\n</message>');
+    expect(compactWakeText).toContain('<message sender="Bob">\nAgreed, keep backwards compatibility\n</message>');
+    expect(compactWakeText).toContain('<message>\nNo display name here\n</message>');
+    expect(compactWakeText).toContain('</missed_messages>');
+    expect(compactWakeText).toContain('Address all messages above cohesively in one reply');
+    expect(compactWakeText).not.toContain('reason:');
+    expect(compactWakeText).not.toContain('scope:');
+    expect(compactWakeText).not.toContain('ou_alice');
+    expect(compactWakeText).not.toContain('ou_raw_99');
+    expect(compactWakeText).not.toContain('om_off_1');
+    expect(compactWakeText).not.toContain('<interrupted_state');
+    expect(compactWakeText).not.toContain('herdr:');
 
     const interruptedWake = buildRecoveryWakePrompt({
       scope: 'bound_group',
@@ -856,17 +868,26 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
         },
       ],
     });
-    expect(interruptedWake).toContain('reason: interrupted_execution_and_missed_messages');
-    expect(interruptedWake).toContain(
-      'worktreeSnapshot: branch=specovo/fix-csv, head=abc1234, gitStatus="M src/csv.ts", tasks=2/4 done',
+    expect(typeof interruptedWake).toBe('string');
+    const interruptedWakeText = String(interruptedWake);
+    expect(interruptedWakeText).toContain('[System Recovery Notice]');
+    expect(interruptedWakeText).toContain('<interrupted_state workflow="fix-csv" stage="coding">');
+    expect(interruptedWakeText).toContain(
+      'worktree: branch=specovo/fix-csv, head=abc1234, git=M src/csv.ts, tasks=2/4 done',
     );
-    expect(interruptedWake).toContain('orchestratorTurnInterrupted=true');
-    expect(interruptedWake).toContain('"id":"sub123"');
-    expect(interruptedWake).toContain('queuedMailboxDeliveries=1');
-    expect(interruptedWake).toContain('herdrState:');
-    expect(interruptedWake).toContain('1. Newer Human Intent First:');
-    expect(interruptedWake).toContain('2. Ground-Truth Idempotent Resume:');
-    expect(interruptedWake).toContain('3. Clean Localized Reply:');
+    expect(interruptedWakeText).toContain(
+      '<subagent id="sub123" description="Implement CSV parser tasks" last_result="Completed task 2/4"/>',
+    );
+    expect(interruptedWakeText).toContain('pending_mailbox: 1');
+    expect(interruptedWakeText).toContain('herdr: Coder re-opens idle');
+    expect(interruptedWakeText).toContain('<missed_messages>');
+    expect(interruptedWakeText).toContain('<message sender="Alice">\nAlso cover empty arrays\n</message>');
+    expect(interruptedWakeText).toContain('send_message({ id, message })');
+    expect(interruptedWakeText).toContain('do NOT re-spawn via `subagent_spawn`');
+    expect(interruptedWakeText).not.toContain('ou_alice');
+    expect(interruptedWakeText).not.toContain('om_off_3');
+    expect(interruptedWakeText).not.toContain('reason:');
+    expect(interruptedWakeText).not.toContain('scope:');
 
     const redOverrideWake = buildApprovalVerifiedWakePrompt({
       phase: 'acceptance',

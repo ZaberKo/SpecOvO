@@ -19,11 +19,13 @@ import {
   type ModelRef,
   type Storage,
 } from '@earendil-works/pi-durable';
+import { createFitImagesExtension } from '@earendil-works/pi-durable/images/fit';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
 import {
   createEditTool,
   createReadTool,
   createWriteTool,
+  type ImageProcessor,
 } from '@earendil-works/pi-durable/tools';
 import type { Static } from 'typebox';
 import { Value } from 'typebox/value';
@@ -51,6 +53,7 @@ import {
   withStreamingTurnObserver,
 } from './durable-turn.js';
 import type { TaskHerdrSessionController } from './herdr-runtime.js';
+import { getSharedNodeImageProcessor } from './images.js';
 import {
   SendMessageParametersSchema,
   formatSubagentTaskPrompt,
@@ -110,6 +113,7 @@ export interface GenericSubagentOptions {
   readonly readOnlyPaths?: readonly string[];
   readonly maskedRoots?: readonly string[];
   readonly bashExecutor: SandboxedBashExecutor;
+  readonly imageProcessor?: ImageProcessor;
   readonly specovoHome?: string;
   readonly workflowSkillsDirPath?: string;
   readonly subagentSkillsDirPath?: string;
@@ -356,10 +360,12 @@ export async function startGenericSubagent(
     },
   });
 
+  const imageProcessor = options.imageProcessor ?? (await getSharedNodeImageProcessor());
+
   const GenericSubagentExtension = defineExtension({
     name: 'specovo-generic-subagent',
     tools: [
-      createReadTool(),
+      createReadTool({ images: imageProcessor }),
       createWriteTool(),
       createEditTool(),
       unifiedBashTool,
@@ -398,6 +404,7 @@ export async function startGenericSubagent(
 
   const registry = createRegistry();
   registry.install(GenericSubagentExtension);
+  registry.install(createFitImagesExtension(imageProcessor));
   registry.install(webAccessExtension);
   registry.install(
     createPiSkillsExtension({

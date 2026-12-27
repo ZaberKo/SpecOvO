@@ -139,6 +139,7 @@ export class GateWorkflowEngine {
       store: this.store,
       worktreeManager: this.worktreeManager,
       getClient: (projectId) => this.options.getClient(projectId),
+      ...(options.getBotName ? { getBotName: options.getBotName } : {}),
       resolveDocUrl: (projectId, token) => this.resolveDocUrl(projectId, token),
       resolveThreadReplyAnchor: (projectId, task) =>
         this.resolveThreadReplyAnchor(projectId, task),
@@ -182,6 +183,7 @@ export class GateWorkflowEngine {
       foldRegistry: this.foldRegistry,
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
       getClient: (projectId) => this.options.getClient(projectId),
+      ...(options.getBotName ? { getBotName: options.getBotName } : {}),
       getAuxStopHandler: () => this.resolveAuxStopHandler(),
       resolveThreadReplyAnchor: (projectId, task) =>
         this.resolveThreadReplyAnchor(projectId, task),
@@ -211,6 +213,7 @@ export class GateWorkflowEngine {
       worktreeManager: this.worktreeManager,
       getClient: (projectId) => this.options.getClient(projectId),
       getMirror: (projectId) => this.getMirror(projectId),
+      ...(options.getBotName ? { getBotName: options.getBotName } : {}),
       resolveDocUrl: (projectId, token) => this.resolveDocUrl(projectId, token),
       registerThreadAnchor: (projectId, slug, rootMessageId) =>
         this.registerThreadAnchor(projectId, slug, rootMessageId),
@@ -245,6 +248,7 @@ export class GateWorkflowEngine {
       turnDispatcher: this.turnDispatcher,
       getClient: (projectId) => this.options.getClient(projectId),
       getMirror: (projectId) => this.getMirror(projectId),
+      ...(options.getBotName ? { getBotName: options.getBotName } : {}),
       resolveDocUrl: (projectId, token) => this.resolveDocUrl(projectId, token),
       resolveName: (projectId, openId) => this.resolveName(projectId, openId),
       resolveThreadReplyAnchor: (projectId, task) =>

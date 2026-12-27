@@ -1,8 +1,11 @@
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { Api, Model } from '@earendil-works/pi-ai';
+import type { ImageProcessor } from '@earendil-works/pi-durable/tools';
 import {
   buildRecoveryWakePrompt,
+  getSharedNodeImageProcessor,
   type MissedOfflineFeishuMessage,
   type WorktreeRecoverySnapshot,
 } from '../agents/index.js';
@@ -14,8 +17,13 @@ import {
 } from '../execution/index.js';
 import { sealZombieStreamingCard } from '../feishu/cards/index.js';
 import {
+  assembleSingleFeishuMessageBlocks,
+  type AttachmentSequenceCounter,
+} from '../feishu/gateway/index.js';
+import {
   parseFeishuCreateTimeMs,
   parseFeishuMessageContent,
+  type ParsedFeishuMessageContent,
 } from '../feishu/gateway/router.js';
 import type { FeishuSdkClient, ProjectRole } from '../feishu/types.js';
 import {
@@ -128,6 +136,8 @@ export interface RunStartupCrashAndOfflineRecoveryOptions {
   readonly router?: StartupRecoveryRouterPort;
   readonly roleSync?: StartupRecoveryRoleSyncPort;
   readonly getBotOpenId?: () => string | undefined;
+  readonly getBotName?: () => string | undefined;
+  readonly imageProcessor?: ImageProcessor;
   readonly now?: () => Date;
   readonly logger?: WorkflowLogger;
 }
@@ -186,28 +196,75 @@ function extractSenderOpenId(item: FeishuListedMessageItem): string {
   return item.sender?.sender_id?.open_id?.trim() ?? '';
 }
 
-function extractItemText(item: FeishuListedMessageItem, botOpenId?: string): string {
-  const msgType = item.msg_type ?? item.message_type;
-  if (msgType === 'interactive') {
-    return '';
+function extractParsedOfflineItem(
+  item: FeishuListedMessageItem,
+  botOpenId: string | undefined,
+  allowAttachmentsAndQuotes: boolean,
+):
+  | {
+      readonly text: string;
+      readonly parsed: ParsedFeishuMessageContent;
+      readonly rootId?: string;
+      readonly parentId?: string;
+      readonly hasExplicitQuote: boolean;
+    }
+  | undefined {
+  const msgType = (item.msg_type ?? item.message_type ?? '').trim().toLowerCase();
+  if (msgType === 'interactive' || msgType === 'audio') {
+    return undefined;
   }
   const rawContent = item.body?.content ?? item.content ?? '';
   const parsed = parseFeishuMessageContent(
     {
-      messageType: msgType,
+      messageType: msgType || undefined,
       content: rawContent,
       mentions: item.mentions,
     },
     botOpenId,
   );
-  const clean = parsed.cleanText || parsed.rawText;
-  if (clean.trim()) {
-    return clean.trim();
+  const clean = (parsed.cleanText || parsed.rawText).trim();
+  const msgId = item.message_id?.trim() ?? '';
+  const rootId = item.root_id?.trim() || undefined;
+  const parentId = item.parent_id?.trim() || undefined;
+  const hasExplicitQuote = Boolean(
+    allowAttachmentsAndQuotes &&
+      parentId &&
+      parentId !== msgId &&
+      parentId !== rootId,
+  );
+
+  if (allowAttachmentsAndQuotes) {
+    if (!clean && parsed.attachments.length === 0 && !hasExplicitQuote) {
+      return undefined;
+    }
+    return {
+      text: clean,
+      parsed,
+      ...(rootId ? { rootId } : {}),
+      ...(parentId ? { parentId } : {}),
+      hasExplicitQuote,
+    };
+  }
+
+  if (clean) {
+    return {
+      text: clean,
+      parsed,
+      ...(rootId ? { rootId } : {}),
+      ...(parentId ? { parentId } : {}),
+      hasExplicitQuote: false,
+    };
   }
   if (msgType && msgType !== 'text' && msgType !== 'post') {
-    return `[${msgType} attachment]`;
+    return {
+      text: `[${msgType} attachment]`,
+      parsed,
+      ...(rootId ? { rootId } : {}),
+      ...(parentId ? { parentId } : {}),
+      hasExplicitQuote: false,
+    };
   }
-  return '';
+  return undefined;
 }
 
 function isStaticProjectMember(project: ProjectConfig, openId: string): boolean {
@@ -337,6 +394,10 @@ interface AcceptedOfflineMessageEntry {
   readonly message: MissedOfflineFeishuMessage;
   readonly createTimeMs: number;
   readonly threadId?: string;
+  readonly parsed?: ParsedFeishuMessageContent;
+  readonly rootId?: string;
+  readonly parentId?: string;
+  readonly hasExplicitQuote?: boolean;
 }
 
 interface SeenWatermarkHeadItem {
@@ -359,6 +420,7 @@ async function paginateOfflineWatermarkMessages(params: {
   readonly cursor: SessionFeishuCursor | undefined;
   readonly nowMs: number;
   readonly botOpenId?: string;
+  readonly allowAttachmentsAndQuotes?: boolean;
   readonly dedupScopeKey: string;
   readonly router?: StartupRecoveryRouterPort;
   readonly onFastForwardHead: (head: SeenWatermarkHeadItem) => void;
@@ -475,12 +537,19 @@ async function paginateOfflineWatermarkMessages(params: {
         continue;
       }
 
-      const text = extractItemText(item, params.botOpenId);
-      if (!text) {
+      const extracted = extractParsedOfflineItem(
+        item,
+        params.botOpenId,
+        Boolean(params.allowAttachmentsAndQuotes),
+      );
+      if (!extracted) {
         continue;
       }
 
-      const decision = await params.acceptItem(item, { senderId, text });
+      const decision = await params.acceptItem(item, {
+        senderId,
+        text: extracted.text,
+      });
       if (!decision.accepted) {
         continue;
       }
@@ -491,10 +560,14 @@ async function paginateOfflineWatermarkMessages(params: {
           senderId,
           ...(decision.senderName ? { senderName: decision.senderName } : {}),
           timestamp: new Date(itemTimeMs).toISOString(),
-          text,
+          text: extracted.text,
         },
         createTimeMs: itemTimeMs,
         ...(itemThreadId ? { threadId: itemThreadId } : {}),
+        parsed: extracted.parsed,
+        ...(extracted.rootId ? { rootId: extracted.rootId } : {}),
+        ...(extracted.parentId ? { parentId: extracted.parentId } : {}),
+        hasExplicitQuote: extracted.hasExplicitQuote,
       });
     }
 
@@ -526,6 +599,9 @@ async function pollBoundThreadOfflineMessages(params: {
   readonly threadId: string;
   readonly fallbackRootMessageId?: string;
   readonly botOpenId?: string;
+  readonly botName?: string;
+  readonly model?: Model<Api>;
+  readonly imageProcessor?: ImageProcessor;
   readonly router?: StartupRecoveryRouterPort;
   readonly roleSync?: StartupRecoveryRoleSyncPort;
   readonly nowMs: number;
@@ -561,6 +637,7 @@ async function pollBoundThreadOfflineMessages(params: {
     cursor,
     nowMs: params.nowMs,
     botOpenId: params.botOpenId,
+    allowAttachmentsAndQuotes: true,
     dedupScopeKey: params.project.name,
     router: params.router,
     onFastForwardHead: (head) => {
@@ -660,8 +737,60 @@ async function pollBoundThreadOfflineMessages(params: {
     });
   }
 
+  const needsAttachmentOrQuoteStaging = pageResult.orderedEntries.some(
+    (entry) =>
+      Boolean(entry.parsed && entry.parsed.attachments.length > 0) ||
+      Boolean(entry.hasExplicitQuote),
+  );
+
+  let missedMessages: MissedOfflineFeishuMessage[];
+  if (!needsAttachmentOrQuoteStaging) {
+    missedMessages = pageResult.orderedEntries.map((entry) => entry.message);
+  } else {
+    const { attachmentsDir } = params.store.ensureProjectArtifactsDirs(params.project.name);
+    const imageProcessor =
+      params.imageProcessor ?? (await getSharedNodeImageProcessor());
+    const counter: AttachmentSequenceCounter = { next: 1 };
+    const botName = params.botName?.trim() || 'SpecOvO';
+    missedMessages = [];
+    for (const entry of pageResult.orderedEntries) {
+      if (
+        entry.parsed &&
+        (entry.parsed.attachments.length > 0 || entry.hasExplicitQuote)
+      ) {
+        const assembled = await assembleSingleFeishuMessageBlocks({
+          client: params.client,
+          attachmentsDir,
+          messageId: entry.message.messageId,
+          rootMessageId: entry.rootId ?? params.fallbackRootMessageId,
+          ...(entry.parentId ? { parentMessageId: entry.parentId } : {}),
+          isExistingThread: true,
+          parsed: entry.parsed,
+          ...(params.model ? { model: params.model } : {}),
+          imageProcessor,
+          lookupBotCardSummary: (msgId) =>
+            params.store.getProjectBotCardSummary(params.project.name, msgId),
+          resolveMemberName: (openId) =>
+            params.roleSync?.getKnownMemberName?.(params.project.name, openId),
+          ...(params.botOpenId ? { botOpenId: params.botOpenId } : {}),
+          botName,
+          counter,
+        });
+        missedMessages.push({
+          ...entry.message,
+          text: assembled.plainTextSummary || entry.message.text,
+          ...(assembled.blocks.length > 0
+            ? { contentBlocks: assembled.blocks }
+            : {}),
+        });
+      } else {
+        missedMessages.push(entry.message);
+      }
+    }
+  }
+
   return {
-    missedMessages: pageResult.orderedEntries.map((entry) => entry.message),
+    missedMessages,
     resolvedContainerId: discoveredOmt ?? containerId,
   };
 }
@@ -775,6 +904,7 @@ export async function runStartupCrashAndOfflineRecovery(
     (options.store.hasFeishuConfig()
       ? options.store.readFeishuConfig().botOpenId?.trim()
       : undefined);
+  const botName = options.getBotName?.()?.trim() || 'SpecOvO';
 
   const leftoverStreams = options.store.readActiveStreams((msg) =>
     options.logger?.warn(msg),
@@ -889,6 +1019,11 @@ export async function runStartupCrashAndOfflineRecovery(
           startupState.pendingMailboxCount > 0;
 
         const client = options.getClient(projectId) ?? options.getClient();
+        const activeModel = options.runtime.orchestrator.resolveActiveOrchestratorModel(
+          project,
+          threadId,
+          activeTask?.slug,
+        );
         const polled = await pollBoundThreadOfflineMessages({
           store: options.store,
           client,
@@ -896,6 +1031,9 @@ export async function runStartupCrashAndOfflineRecovery(
           threadId,
           fallbackRootMessageId: inferredRootId,
           botOpenId,
+          botName,
+          ...(activeModel ? { model: activeModel } : {}),
+          ...(options.imageProcessor ? { imageProcessor: options.imageProcessor } : {}),
           router: options.router,
           roleSync: options.roleSync,
           nowMs,

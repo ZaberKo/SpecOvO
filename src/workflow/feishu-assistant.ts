@@ -16,6 +16,7 @@ import {
   type ModelRef,
   type ToolExecutionResult,
   type ToolRegistration,
+  type UserInput,
 } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
@@ -579,7 +580,7 @@ export class FeishuBotSessionManager {
 
   private async runTurnOnSession(
     session: ActiveDurableSession,
-    prompt: string,
+    prompt: UserInput,
     turnEnv: Record<string, string>,
     instructions: string,
     onToolStep?: (stepDescription: string) => Promise<void>,

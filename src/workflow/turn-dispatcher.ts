@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import type { UserInput } from '@earendil-works/pi-durable';
 import {
   AgentRuntimeError,
   buildApprovalVerifiedWakePrompt,
@@ -56,6 +57,8 @@ export interface DispatchBoundThreadTurnInput {
   readonly senderId: string;
   readonly senderName?: string;
   readonly messageText: string;
+  /** Optional multimodal `pi-durable` `UserInput` (`string | (TextContent | ImageContent)[]`); supersedes `messageText` when provided. */
+  readonly messageContent?: UserInput;
   readonly origin: StreamingTurnOrigin;
   readonly initialStatus: string;
   readonly task?: WorkflowState;
@@ -77,6 +80,7 @@ export interface WorkflowTurnDispatcherDeps {
   readonly foldRegistry: StreamingReplyFoldRegistry;
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly getClient: (projectId: string) => FeishuSdkClient;
+  readonly getBotName?: () => string | undefined;
   readonly getAuxStopHandler: () => AuxStreamingStopHandler | undefined;
   readonly resolveThreadReplyAnchor: (projectId: string, task: WorkflowState) => string;
   readonly resolveGenericThreadAnchor: (projectId: string, threadId: string) => string;
@@ -293,6 +297,7 @@ export class WorkflowTurnDispatcher {
       canonicalThreadId: input.threadId,
       specovoHome: this.deps.store.homeDir,
       chatId: effectiveChatId,
+      ...(this.deps.getBotName?.() ? { botName: this.deps.getBotName() } : {}),
       origin: input.origin,
       orchestrator: this.deps.orchestrator,
       registry: this.deps.streamingCards,
@@ -312,6 +317,9 @@ export class WorkflowTurnDispatcher {
           senderId: input.senderId,
           ...(input.senderName ? { senderName: input.senderName } : {}),
           messageText: input.messageText,
+          ...(input.messageContent !== undefined
+            ? { messageContent: input.messageContent }
+            : {}),
           ...(input.turnMessageId ? { messageId: input.turnMessageId } : {}),
           changeSlug: task ? task.slug : null,
           worktreePath,

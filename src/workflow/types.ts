@@ -91,6 +91,7 @@ export interface GateWorkflowEngineOptions {
   readonly orchestrator: ThreadOrchestratorManager;
   /** Single global Feishu Bot client (projectId accepted for call-site compatibility). */
   readonly getClient: (projectId?: string) => FeishuSdkClient;
+  readonly getBotName?: () => string | undefined;
   /** Optional `BotControlServer` so Orchestrator wake turns can call `specovo-bot`. */
   readonly botControl?: BotControlServer;
   /** Optional TextFold fold registry for streaming wake turns. */

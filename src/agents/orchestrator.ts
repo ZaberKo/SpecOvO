@@ -6,17 +6,21 @@ import {
   withAbortSignal,
   type Context,
 } from '@earendil-works/chord/context';
-import type { Models } from '@earendil-works/pi-ai';
+import type { Api, Model, Models } from '@earendil-works/pi-ai';
 import {
   Harness,
+  ROOT_CONVERSATION_ID,
   createRegistry,
   defineDoc,
   defineExtension,
   section,
   type Conversation,
   type ToolRegistration,
+  type UserInput,
 } from '@earendil-works/pi-durable';
+import { createFitImagesExtension } from '@earendil-works/pi-durable/images/fit';
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
+import type { ImageProcessor } from '@earendil-works/pi-durable/tools';
 import {
   KeyedAsyncMutex,
   getRefSha,
@@ -44,10 +48,12 @@ import {
 import {
   abortHalfOpenDurableRunIfPresent,
   createToolStreamingHook,
+  prependTextToUserInput,
   submitAndCommitTurnWithSteerDrain,
   withStreamingTurnObserver,
 } from './durable-turn.js';
 import type { TaskHerdrSessionController } from './herdr-runtime.js';
+import { getSharedNodeImageProcessor } from './images.js';
 import {
   SPECOVO_MODELS_META,
   resolveOrchestratorRuntimeOptions,
@@ -182,6 +188,7 @@ export interface ThreadOrchestratorManagerOptions {
   ) => Pick<WorkflowState, 'coder' | 'reviewer'> | undefined;
   readonly globalAdmins?: readonly string[] | (() => readonly string[]);
   readonly bashExecutor: SandboxedBashExecutor;
+  readonly imageProcessor?: ImageProcessor;
   readonly onTaskDevelopmentOverride?: TaskDevelopmentOverrideRecorder;
   readonly onAsyncSubagentCompleted?: AsyncSubagentCompletionHandler;
   readonly onMailboxDelivery?: MailboxWakeHandler;
@@ -199,6 +206,8 @@ export interface HandleThreadMessageInput {
   readonly senderId: string;
   readonly senderName?: string;
   readonly messageText: string;
+  /** Optional multimodal `pi-durable` `UserInput` (`string | (TextContent | ImageContent)[]`); supersedes `messageText` when provided. */
+  readonly messageContent?: UserInput;
   readonly messageId?: string;
   readonly changeSlug?: string | null;
   /** Flattened single workflow Git worktree (`projects/<project>/worktrees/<slug>/`). */
@@ -463,7 +472,7 @@ export class ThreadOrchestratorManager {
   public async steerActiveTurn(
     projectId: string,
     threadId: string,
-    text: string,
+    content: UserInput,
     options?: {
       readonly senderId?: string;
       readonly senderName?: string;
@@ -479,7 +488,7 @@ export class ThreadOrchestratorManager {
       const steeredSub = await session.conversation.submit(
         {
           type: 'input',
-          content: text,
+          content,
           whenBusy: 'steer',
           whenIdle: 'reject',
           ...(options?.messageId ? { requestId: options.messageId } : {}),
@@ -499,6 +508,103 @@ export class ThreadOrchestratorManager {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Resolves the active `pi-ai` `Model` configured for this thread's `Orchestrator` role,
+   * used to derive provider-specific `imageLimits(model)` before fitting inline Feishu images.
+   */
+  public resolveActiveOrchestratorModel(
+    projectConfig: ProjectAgentConfig | string,
+    threadId: string,
+    changeSlug?: string,
+  ): Model<Api> | undefined {
+    const projectId =
+      typeof projectConfig === 'string' ? projectConfig : projectConfig.name;
+    const key = this.sessionKey(projectId, threadId);
+    const liveSession = this.activeSessions.get(key);
+    const effectiveSlug = changeSlug ?? liveSession?.currentChangeSlug;
+    const effectiveCfg = this.resolveEffectiveConfigForThread(
+      projectId,
+      threadId,
+      effectiveSlug,
+      liveSession?.currentRuntimeOverrides,
+    );
+    const orchRole = effectiveCfg.workflow.orchestrator;
+    const scopedModels = withRoleBaseUrlModels(
+      this.getModels(),
+      orchRole,
+      () => this.configResolver.resolveEffectiveEnv(),
+    );
+    const direct = scopedModels.getModel(orchRole.provider, orchRole.model);
+    if (direct) {
+      return direct;
+    }
+    const baseModels = this.getModels();
+    const fauxProvider = baseModels.getProviders().find((p) => p.id.startsWith('faux'));
+    if (fauxProvider) {
+      return baseModels.getModels(fauxProvider.id)?.[0];
+    }
+    return undefined;
+  }
+
+  /**
+   * Checks `pi-durable`'s persisted request index (`submissionByRequest`) to determine whether
+   * `requestId` (e.g. a Feishu `message_id`) was already admitted into this thread's conversation,
+   * allowing callers to short-circuit duplicate replays BEFORE downloading attachments.
+   */
+  public async hasAdmittedThreadRequest(
+    projectConfig: ProjectAgentConfig | string,
+    threadId: string,
+    requestId: string,
+  ): Promise<boolean> {
+    const cleanRequestId = requestId.trim();
+    if (!cleanRequestId) {
+      return false;
+    }
+    const projectId =
+      typeof projectConfig === 'string' ? projectConfig : projectConfig.name;
+    const key = this.sessionKey(projectId, threadId);
+
+    const active = this.activeSessions.get(key);
+    if (active) {
+      const existing = await active.conversation.commit(
+        (tx) => tx.submissionByRequest(active.conversation.id, cleanRequestId),
+        BACKGROUND_CONTEXT,
+      );
+      return existing !== undefined;
+    }
+
+    const pendingOpen = this.sessionOpenLocks.get(key);
+    if (pendingOpen) {
+      const opened = await pendingOpen;
+      const existing = await opened.conversation.commit(
+        (tx) => tx.submissionByRequest(opened.conversation.id, cleanRequestId),
+        BACKGROUND_CONTEXT,
+      );
+      return existing !== undefined;
+    }
+
+    const durableDir = resolveThreadDurableDirectory(
+      this.options.specovoHome,
+      projectId,
+      threadId,
+    );
+    if (!fsSync.existsSync(path.join(durableDir, 'main.jsonl'))) {
+      return false;
+    }
+
+    const storage = await openNodeJsonlStorage(durableDir, BACKGROUND_CONTEXT);
+    try {
+      const existing = await storage.submissionByRequest(
+        ROOT_CONVERSATION_ID,
+        cleanRequestId,
+        BACKGROUND_CONTEXT,
+      );
+      return existing !== undefined;
+    } finally {
+      await storage.close(BACKGROUND_CONTEXT);
     }
   }
 
@@ -1007,12 +1113,16 @@ export class ThreadOrchestratorManager {
         };
       };
 
+      const imageProcessor =
+        this.options.imageProcessor ?? (await getSharedNodeImageProcessor());
+
       const orchestratorTools = createOrchestratorTools({
         specovoHome: resolvedHome,
         threadId,
         fallbackProjectConfig: projectConfig,
         stagedSkillDirs: stagedDirs,
         bashExecutor: this.options.bashExecutor,
+        imageProcessor,
         getSession: () => sessionBox.ref,
         getLiveSession: () => this.activeSessions.get(key),
         getModels: () => this.getModels(),
@@ -1113,6 +1223,7 @@ export class ThreadOrchestratorManager {
 
       const registry = createRegistry();
       registry.install(OrchestratorExtension);
+      registry.install(createFitImagesExtension(imageProcessor));
       registry.install(webAccessExtension);
       registry.install(
         createPiSkillsExtension({
@@ -1344,6 +1455,7 @@ export class ThreadOrchestratorManager {
     input: HandleThreadMessageInput,
   ): Promise<OrchestratorTurnResult> {
     const { projectConfig, threadId, senderId, messageText } = input;
+    const incomingContent: UserInput = input.messageContent ?? messageText;
     const key = this.sessionKey(projectConfig.name, threadId);
 
     if (input.herdrController) {
@@ -1353,11 +1465,16 @@ export class ThreadOrchestratorManager {
     // Mid-run user `steer`: if an Orchestrator turn is actively running and still accepting steers,
     // steer it directly without waiting on the per-thread post-steer turn lock.
     if (this.isOrchestratorTurnRunning(projectConfig.name, threadId)) {
-      const steered = await this.steerActiveTurn(projectConfig.name, threadId, messageText, {
-        senderId,
-        senderName: input.senderName,
-        messageId: input.messageId,
-      });
+      const steered = await this.steerActiveTurn(
+        projectConfig.name,
+        threadId,
+        incomingContent,
+        {
+          senderId,
+          senderName: input.senderName,
+          messageId: input.messageId,
+        },
+      );
       if (steered) {
         const activeSession = this.activeSessions.get(key);
         return {
@@ -1545,12 +1662,14 @@ export class ThreadOrchestratorManager {
 
       // Drain any unclaimed mailbox deliveries targeting this Orchestrator's rootId.
       const queuedDeliveries = session.subagents.drainPendingForOrchestrator();
-      const contentParts: string[] = [];
-      if (queuedDeliveries.length > 0) {
-        contentParts.push(queuedDeliveries.map((d) => d.content).join('\n\n'));
-      }
-      contentParts.push(messageText);
-      const effectiveContent = contentParts.join('\n\n');
+      const incomingContent: UserInput = input.messageContent ?? messageText;
+      const effectiveContent: UserInput =
+        queuedDeliveries.length > 0
+          ? prependTextToUserInput(
+              queuedDeliveries.map((d) => d.content).join('\n\n'),
+              incomingContent,
+            )
+          : incomingContent;
 
       const baseCtx = input.context ?? BACKGROUND_CONTEXT;
       const submitCtx = withAbortSignal(turnAbortController.signal, baseCtx);

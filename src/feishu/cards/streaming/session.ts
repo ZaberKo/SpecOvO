@@ -61,6 +61,8 @@ export interface StreamingCardLifecycleCallbacks {
   }) => void;
   readonly onStreamClosed?: (info: {
     readonly cardId: string;
+    readonly messageId?: string;
+    readonly finalMarkdown?: string;
   }) => void;
 }
 
@@ -216,13 +218,31 @@ export class StreamingReplyCardSession {
     this.lifecycleCallbacks = options?.lifecycleCallbacks;
   }
 
+  public getAnswerMarkdown(): string {
+    if (this.blocks.length > 0) {
+      const textParts = this.blocks
+        .filter((b): b is MutableTextBlock => b.kind === "text")
+        .map((b) => b.content.trim())
+        .filter((part) => part.length > 0);
+      if (textParts.length > 0) {
+        return textParts.join("\n\n");
+      }
+    }
+    return this.currentText.trim();
+  }
+
   private notifyStreamClosedOnce(): void {
     if (this.streamClosedNotified || !this.cardId) {
       return;
     }
     this.streamClosedNotified = true;
+    const finalMarkdown = this.getAnswerMarkdown();
     try {
-      this.lifecycleCallbacks?.onStreamClosed?.({ cardId: this.cardId });
+      this.lifecycleCallbacks?.onStreamClosed?.({
+        cardId: this.cardId,
+        ...(this.messageId ? { messageId: this.messageId } : {}),
+        ...(finalMarkdown ? { finalMarkdown } : {}),
+      });
     } catch {
       // Never fail card finalization due to local ledger callback errors.
     }

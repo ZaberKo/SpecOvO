@@ -68,6 +68,7 @@ export interface ApprovalLifecycleDeps {
   readonly worktreeManager: SingleWorktreeManager;
   readonly getClient: (projectId: string) => FeishuSdkClient;
   readonly getMirror: (projectId: string) => SpecCloudDocsMirror;
+  readonly getBotName?: () => string | undefined;
   readonly resolveDocUrl: (projectId: string, token: string) => string;
   readonly registerThreadAnchor: (
     projectId: string,
@@ -102,6 +103,39 @@ export interface ApprovalLifecycleDeps {
 
 export function gateRecordKey(gate: GateKind): 'gate1' | 'gate2' {
   return gate === 'gate_1' ? 'gate1' : 'gate2';
+}
+
+function formatApprovalCardQuoteSummary(params: {
+  readonly phase: ApprovalPhase;
+  readonly slug: string;
+  readonly round: number;
+  readonly submission: ReviewSubmission;
+}): string {
+  const phaseLabel = params.phase === 'plan' ? 'Plan Review' : 'Outcome Acceptance';
+  const lines: string[] = [
+    `### ${phaseLabel} · \`${params.slug}\` (Round ${params.round})`,
+    `**${params.submission.title.trim()}**`,
+  ];
+  if (params.submission.goal?.trim()) {
+    lines.push(`Goal: ${params.submission.goal.trim()}`);
+  }
+  if (params.submission.blockingFindings && params.submission.blockingFindings.length > 0) {
+    lines.push('Blocking Findings:');
+    for (const finding of params.submission.blockingFindings) {
+      const clean = finding.trim();
+      if (clean) {
+        lines.push(`- ${clean}`);
+      }
+    }
+  }
+  if (params.submission.items.length > 0) {
+    lines.push('Items:');
+    params.submission.items.forEach((item, idx) => {
+      const badge = item.tier === 'yellow' ? '[Attention]' : '[OK]';
+      lines.push(`${idx + 1}. ${badge} ${item.takeaway.trim()}`);
+    });
+  }
+  return lines.join('\n');
 }
 
 function errorMessage(error: unknown): string {
@@ -374,6 +408,23 @@ export class ApprovalLifecycleManager {
     });
 
     const threadCard = await controller.postToThread(anchor);
+
+    if (threadCard.messageId?.trim()) {
+      try {
+        this.deps.store.recordProjectBotCardSummary(project.name, threadCard.messageId.trim(), {
+          markdown: formatApprovalCardQuoteSummary({
+            phase,
+            slug: input.slug,
+            round,
+            submission: normalizedSubmission,
+          }),
+          senderName: this.deps.getBotName?.()?.trim() || 'SpecOvO',
+          kind: 'approval_card',
+        });
+      } catch {
+        // Best-effort quote index write must never block Approval Card publishing.
+      }
+    }
 
     const session: ApprovalSessionRecord = {
       id: sessionId,

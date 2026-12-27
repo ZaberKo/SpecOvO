@@ -4,6 +4,7 @@ export * from './prompts.js';
 export * from './durable-env.js';
 export * from './durable-turn.js';
 export * from './herdr-runtime.js';
+export * from './images.js';
 export * from './subagents.js';
 export * from './model-routing.js';
 export * from './orchestrator-config.js';
