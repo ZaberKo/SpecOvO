@@ -169,6 +169,7 @@ export type IconName =
   | 'file-code'
   | 'layers'
   | 'table'
+  | 'kanban'
   | 'clock'
   | 'folder-git'
   | 'globe';
@@ -279,6 +280,11 @@ const ICON_SHAPES: Record<IconName, IconShape[]> = {
     { tag: 'line', attrs: { x1: 3, y1: 9, x2: 21, y2: 9 } },
     { tag: 'line', attrs: { x1: 9, y1: 3, x2: 9, y2: 21 } },
   ],
+  kanban: [
+    { tag: 'rect', attrs: { x: 3, y: 4, width: 18, height: 16, rx: 2 } },
+    { tag: 'line', attrs: { x1: 9, y1: 4, x2: 9, y2: 20 } },
+    { tag: 'line', attrs: { x1: 15, y1: 4, x2: 15, y2: 20 } },
+  ],
   clock: [
     { tag: 'circle', attrs: { cx: 12, cy: 12, r: 9 } },
     { tag: 'polyline', attrs: { points: '12 7 12 12 15 14' } },
@@ -320,6 +326,50 @@ export function icon(name: IconName, size = 14, className?: string): SVGSVGEleme
   );
 }
 
+const AVATAR_TONES = ['indigo', 'blue', 'violet', 'emerald', 'amber', 'slate'] as const;
+
+function computeInitials(displayName: string): string {
+  const trimmed = displayName.trim();
+  if (!trimmed) return '?';
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    const first = Array.from(words[0]!)[0] ?? '';
+    const last = Array.from(words[words.length - 1]!)[0] ?? '';
+    return `${first}${last}`.toUpperCase();
+  }
+  const chars = Array.from(trimmed);
+  if (chars.length === 1) return chars[0]!.toUpperCase();
+  return `${chars[0]!}${chars[1]!}`.toUpperCase();
+}
+
+function hashTone(seed: string): (typeof AVATAR_TONES)[number] {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return AVATAR_TONES[Math.abs(h) % AVATAR_TONES.length]!;
+}
+
+/**
+ * Renders a compact Linear-grade owner chip with deterministic initials avatar + display name.
+ */
+export function ownerChip(displayName: string | undefined, compact = false): HTMLElement | null {
+  const clean = displayName?.trim();
+  if (!clean) return null;
+  const tone = hashTone(clean);
+  return el(
+    'span',
+    { className: `owner-chip${compact ? ' is-compact' : ''}`, title: clean },
+    el('span', {
+      className: `owner-avatar tone-${tone}`,
+      'aria-hidden': 'true',
+      text: computeInitials(clean),
+    }),
+    el('span', { className: 'owner-name', text: clean }),
+  );
+}
+
 /**
  * Formats an ISO timestamp into a compact relative time label in `en-US` or `zh-CN`.
  */
@@ -343,10 +393,26 @@ export function formatRelativeTime(iso: string | undefined, locale: UiLocale): s
 }
 
 /**
- * Copies plain text to clipboard, with a safe detached `<textarea>` fallback when
- * the Async Clipboard API is unavailable inside a restricted iframe.
+ * Formats an ISO timestamp as `HH:mm UTC` for the header sync status badge.
  */
-export async function copyTextToClipboard(text: string): Promise<boolean> {
+export function formatUtcTime(iso: string | undefined): string {
+  if (!iso) return '--:-- UTC';
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '--:-- UTC';
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm} UTC`;
+}
+
+/**
+ * Copies plain text to clipboard, falling back cleanly to a detached `<textarea>` +
+ * `document.execCommand('copy')` when the Async Clipboard API is unavailable inside a
+ * sandboxed iframe. Returns `true` if copy succeeded, `false` if manual selection is needed.
+ */
+export async function copyTextToClipboard(
+  text: string,
+  fallbackSelectEl?: HTMLElement | null,
+): Promise<boolean> {
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       await navigator.clipboard.writeText(text);
@@ -361,14 +427,32 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     textarea.value = text;
     textarea.setAttribute('readonly', '');
     textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '0';
     textarea.style.opacity = '0';
     textarea.style.pointerEvents = 'none';
     document.body.appendChild(textarea);
+    textarea.focus();
     textarea.select();
+    textarea.setSelectionRange(0, text.length);
     const ok = document.execCommand('copy');
     textarea.remove();
-    return ok;
+    if (ok) return true;
   } catch {
-    return false;
+    // Fall through to text selection feedback
   }
+
+  if (fallbackSelectEl && typeof window.getSelection === 'function') {
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(fallbackSelectEl);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    } catch {
+      // Ignore selection error
+    }
+  }
+
+  return false;
 }

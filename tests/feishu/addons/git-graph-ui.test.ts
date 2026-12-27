@@ -8,6 +8,8 @@ import { describe, expect, it } from 'vitest';
 import {
   buildBranchMatrix,
   computeGraphLayout,
+  computeMacroKpiSummary,
+  groupWorkflowsForBoard,
 } from '../../../src/feishu/addons/git-graph/layout.js';
 import { DEMO_GIT_GRAPH_SNAPSHOT } from '../../../src/feishu/addons/git-graph/mock-fixtures.js';
 import {
@@ -17,11 +19,19 @@ import {
   parseGitGraphSnapshot,
   type GitGraphSnapshot,
 } from '../../../src/feishu/addons/git-graph/types.js';
+import {
+  BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
+  buildSelfContainedGitGraphAddonRecord,
+  buildSelfContainedGitGraphHtml,
+  escapeJsonForHtmlScript,
+  MAX_HTML5_BLOCK_BYTES,
+} from '../../../src/feishu/docs/git-graph-html.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 const addonSrcDir = path.join(repoRoot, 'src', 'feishu', 'addons', 'git-graph');
 const addonDistDir = path.join(repoRoot, 'dist', 'addons', 'feishu-git-graph');
+
 function resolveChromiumBinary(): string | undefined {
   for (const envVar of ['CHROMIUM_BIN', 'PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH']) {
     const candidate = process.env[envVar]?.trim();
@@ -69,7 +79,6 @@ function resolveChromiumBinary(): string | undefined {
 }
 
 const CHROMIUM_BIN = resolveChromiumBinary();
-
 const FORBIDDEN_SINK_RE = /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/;
 
 describe('Git Graph Add-on wire contract & URL security', () => {
@@ -101,8 +110,51 @@ describe('Git Graph Add-on wire contract & URL security', () => {
   });
 });
 
-describe('Git Graph Add-on deterministic DAG layout & capsule grouping', () => {
-  it('reserves Lane 0 for default branch trunk and assigns parallel lanes to active worktrees', () => {
+describe('Self-contained single-file <html5-block> HTML builder', () => {
+  it('escapes HTML/script breakout characters in embedded JSON', () => {
+    const raw = JSON.stringify({
+      subject: '</script><img src=x onerror=alert(1)>&\u2028\u2029',
+    });
+    const escaped = escapeJsonForHtmlScript(raw);
+    expect(escaped).not.toContain('</script>');
+    expect(escaped).not.toContain('<');
+    expect(escaped).not.toContain('>');
+    expect(escaped).not.toContain('&');
+    expect(escaped).not.toContain('\u2028');
+    expect(escaped).not.toContain('\u2029');
+    expect(escaped).toContain('\\u003c/script\\u003e');
+    expect(JSON.parse(escaped)).toEqual({
+      subject: '</script><img src=x onerror=alert(1)>&\u2028\u2029',
+    });
+  });
+
+  it('emits valid <= 480 KB single-file HTML5 document with exact SHA-256 CSP and zero unsafe-inline', () => {
+    expect(BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID).toBe('blk_6358a421bca0001c190a9805');
+    expect(MAX_HTML5_BLOCK_BYTES).toBe(480_000);
+
+    const html = buildSelfContainedGitGraphHtml(DEMO_GIT_GRAPH_SNAPSHOT);
+    const bytes = Buffer.byteLength(html, 'utf8');
+    expect(bytes).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
+
+    expect(html.startsWith('<!doctype html>')).toBe(true);
+    expect(html).toContain('<html lang="en" data-embed-mode="html5-block">');
+    expect(html).toContain('<meta name="use-iframe" content="true">');
+    expect(html).toContain('<meta name="html-box-height-mode" content="viewport">');
+    expect(html).toContain("default-src 'none'; script-src 'sha256-");
+    expect(html).toContain("; style-src 'sha256-");
+    expect(html).toContain("; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'");
+    expect(html).not.toContain("'unsafe-inline'");
+    expect(html).not.toContain("'unsafe-eval'");
+    expect(html).toContain('<script id="specovo-git-graph-data" type="application/json">');
+
+    const recordJson = buildSelfContainedGitGraphAddonRecord(DEMO_GIT_GRAPH_SNAPSHOT);
+    const parsedRecord = JSON.parse(recordJson) as { html?: string };
+    expect(parsedRecord.html).toBe(html);
+  });
+});
+
+describe('Macro DAG layout, Board grouping & Branch Matrix', () => {
+  it('reserves Lane 0 for trunk, collapses active intermediate AI commits into 1 macro branch node, and enforces semantic lane colors', () => {
     const layout = computeGraphLayout(DEMO_GIT_GRAPH_SNAPSHOT, {
       filterMode: 'all',
       searchQuery: '',
@@ -127,8 +179,15 @@ describe('Git Graph Add-on deterministic DAG layout & capsule grouping', () => {
     }
     expect(new Set(activeWorktreeRows.map((r) => r.lane)).size).toBe(3);
 
-    // Semantic lane coloring: rose (5) is strictly reserved for conflict/blocked worktrees;
-    // clean worktrees must never be assigned rose (5)
+    // Intermediate AI micro-commits of active workflows are collapsed inside their macro branch node by default
+    expect(
+      layout.rows.some((r) => r.id === 'commit:a0b1c2d3e4f5061728394a5b6c7d8e9f0a1b2c07'),
+    ).toBe(false);
+    expect(
+      layout.rows.some((r) => r.id === 'commit:b1c2d3e4f5061728394a5b6c7d8e9f0a1b2c3d08'),
+    ).toBe(false);
+
+    // Semantic lane coloring: rose (5) is strictly reserved for conflict/blocked worktrees
     const featRow = activeWorktreeRows.find((r) => r.workflow?.slug === 'feat-search');
     const fixRow = activeWorktreeRows.find((r) => r.workflow?.slug === 'fix-nav-header');
     const perfRow = activeWorktreeRows.find((r) => r.workflow?.slug === 'perf-cache');
@@ -138,14 +197,12 @@ describe('Git Graph Add-on deterministic DAG layout & capsule grouping', () => {
     const devRow = layout.rows.find((r) => r.branches.some((b) => b.name === 'dev'));
     expect(devRow?.colorIndex).toBe(6);
 
-    // Verify lineage map connects active worktree rows back to ancestors
     const featLineage = layout.lineageByRowId.get('worktree:feat-search');
-    expect(featLineage).toBeDefined();
     expect(featLineage?.has('worktree:feat-search')).toBe(true);
     expect(featLineage?.size).toBeGreaterThanOrEqual(2);
   });
 
-  it('collapses merged/reverted workflow spans into capsules and expands them in-place', () => {
+  it('collapses merged/reverted workflow spans into macro capsules and expands them in-place', () => {
     const collapsed = computeGraphLayout(DEMO_GIT_GRAPH_SNAPSHOT, {
       filterMode: 'all',
       searchQuery: '',
@@ -167,6 +224,24 @@ describe('Git Graph Add-on deterministic DAG layout & capsule grouping', () => {
     const members = expanded.rows.filter((r) => r.capsuleParentSlug === 'init-auth');
     expect(members.length).toBe(3);
     expect(expanded.rows.length).toBe(collapsed.rows.length + 3);
+  });
+
+  it('groups Board workflows into Needs Decision, Active, and History (including abandoned) and computes KPIs', () => {
+    const groups = groupWorkflowsForBoard(DEMO_GIT_GRAPH_SNAPSHOT, '');
+    expect(groups.needsDecision.map((w) => w.slug)).toEqual(['fix-nav-header']);
+    expect(groups.active.map((w) => w.slug).sort()).toEqual(['feat-search', 'perf-cache']);
+    expect(groups.history.map((w) => w.slug).sort()).toEqual([
+      'init-auth',
+      'legacy-sidebar',
+      'old-sidebar-draft',
+    ]);
+
+    const kpi = computeMacroKpiSummary(DEMO_GIT_GRAPH_SNAPSHOT);
+    expect(kpi.needsAction).toBe(1);
+    expect(kpi.hasUrgentNeedsAction).toBe(true);
+    expect(kpi.active).toBe(2);
+    expect(kpi.merged).toBe(1);
+    expect(kpi.branches).toBe(DEMO_GIT_GRAPH_SNAPSHOT.branches.length);
   });
 
   it('renders virtual dashed tip row for active worktree with zero commits ahead of baseSha', () => {
@@ -216,14 +291,12 @@ describe('Git Graph Add-on deterministic DAG layout & capsule grouping', () => {
 
     const matrix = buildBranchMatrix(DEMO_GIT_GRAPH_SNAPSHOT, '');
     expect(matrix.length).toBeGreaterThanOrEqual(5);
-    // Active worktrees appear before standard branches
     expect(matrix[0]?.kind).toBe('workflow');
     const fixRow = matrix.find((r) => r.workflow?.slug === 'fix-nav-header');
     expect(fixRow?.mergeStatus).toBe('conflict');
     expect(fixRow?.conflictFiles).toContain('src/ui/header.ts');
     expect(fixRow?.overlappingSlugs).toContain('perf-cache');
 
-    // Non-worktree branch divergence against default branch (`dev`, `origin/main`)
     const devMatrix = matrix.find((r) => r.name === 'dev');
     expect(devMatrix?.targetBranch).toBe('main');
     expect(devMatrix?.aheadCount).toBe(2);
@@ -270,32 +343,49 @@ interface CdpClient {
   close: () => Promise<void>;
   consoleErrors: string[];
   pageErrors: string[];
+  cspViolations: string[];
 }
 
-async function startStaticServer(dir: string): Promise<{ server: http.Server; url: string }> {
+async function startFixtureServer(
+  routes: Record<string, { contentType: string; body: string }>,
+  staticDir?: string,
+): Promise<{ server: http.Server; baseUrl: string }> {
   const mimeTypes: Record<string, string> = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'application/javascript; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
     '.json': 'application/json; charset=utf-8',
   };
-  const resolvedDir = path.resolve(dir);
+  const resolvedDir = staticDir ? path.resolve(staticDir) : undefined;
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-    const rel = reqUrl.pathname === '/' ? 'index.html' : reqUrl.pathname.replace(/^\/+/, '');
-    const safeName = path.basename(rel);
-    const filePath = path.join(resolvedDir, safeName);
-    if (!filePath.startsWith(resolvedDir + path.sep) || !fs.existsSync(filePath)) {
-      res.writeHead(404);
-      res.end('Not Found');
+    const route = routes[reqUrl.pathname];
+    if (route) {
+      res.writeHead(200, {
+        'Content-Type': route.contentType,
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(route.body);
       return;
     }
-    const ext = path.extname(filePath);
-    res.writeHead(200, {
-      'Content-Type': mimeTypes[ext] ?? 'application/octet-stream',
-      'X-Content-Type-Options': 'nosniff',
-    });
-    fs.createReadStream(filePath).pipe(res);
+
+    if (resolvedDir) {
+      const rel = reqUrl.pathname === '/' ? 'index.html' : reqUrl.pathname.replace(/^\/+/, '');
+      const safeName = path.basename(rel);
+      const filePath = path.join(resolvedDir, safeName);
+      if (filePath.startsWith(resolvedDir + path.sep) && fs.existsSync(filePath)) {
+        const ext = path.extname(filePath);
+        res.writeHead(200, {
+          'Content-Type': mimeTypes[ext] ?? 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+    }
+
+    res.writeHead(404);
+    res.end('Not Found');
   });
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
@@ -303,7 +393,7 @@ async function startStaticServer(dir: string): Promise<{ server: http.Server; ur
   if (!address || typeof address === 'string') {
     throw new Error('Failed to bind 127.0.0.1 ephemeral server');
   }
-  return { server, url: `http://127.0.0.1:${address.port}/` };
+  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
 }
 
 async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpClient }> {
@@ -338,7 +428,6 @@ async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpC
     });
   });
 
-  // Discover page target via HTTP endpoint derived from browser wsUrl
   const portMatch = wsUrl.match(/127\.0\.0\.1:(\d+)/);
   const targetsRes = await fetch(`http://127.0.0.1:${portMatch![1]}/json/list`);
   const targets = (await targetsRes.json()) as Array<{ type: string; webSocketDebuggerUrl: string }>;
@@ -354,6 +443,7 @@ async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpC
   const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
+  const cspViolations: string[] = [];
 
   ws.addEventListener('message', (event) => {
     const msg = JSON.parse(String(event.data)) as {
@@ -373,13 +463,21 @@ async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpC
       return;
     }
     if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
-      consoleErrors.push(JSON.stringify(msg.params));
+      const serialized = JSON.stringify(msg.params);
+      consoleErrors.push(serialized);
+      if (/Content Security Policy/i.test(serialized)) {
+        cspViolations.push(serialized);
+      }
     } else if (msg.method === 'Runtime.exceptionThrown') {
       pageErrors.push(JSON.stringify(msg.params));
     } else if (msg.method === 'Log.entryAdded') {
-      const entry = msg.params?.entry as { level?: string; text?: string } | undefined;
+      const entry = msg.params?.entry as { level?: string; text?: string; source?: string } | undefined;
       if (entry?.level === 'error') {
-        consoleErrors.push(entry.text ?? JSON.stringify(entry));
+        const text = entry.text ?? JSON.stringify(entry);
+        consoleErrors.push(text);
+        if (entry.source === 'security' || /Content Security Policy/i.test(text)) {
+          cspViolations.push(text);
+        }
       }
     }
   });
@@ -394,12 +492,6 @@ async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpC
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Log.enable');
-  await send('Emulation.setDeviceMetricsOverride', {
-    width: 1440,
-    height: 900,
-    deviceScaleFactor: 1,
-    mobile: false,
-  });
 
   return {
     proc,
@@ -407,6 +499,7 @@ async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpC
       send,
       consoleErrors,
       pageErrors,
+      cspViolations,
       close: async () => {
         ws.close();
         proc.kill('SIGTERM');
@@ -423,10 +516,111 @@ async function launchHeadlessChromium(): Promise<{ proc: ChildProcess; cdp: CdpC
 }
 
 describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
-  'Git Graph Add-on live Chromium DOM, XSS & state-preservation verification',
+  'All-in-One HTML5 Project Board live Chromium iframe, CSP, XSS & responsive verification',
   () => {
-    it('renders DAG, preserves open drawer & expanded capsule on live pushSnapshot, and neutralizes XSS/javascript: payloads', async () => {
-      const { server, url } = await startStaticServer(addonDistDir);
+    it('renders single-file <html5-block> inside real iframe at 820x760 (Light) and 1440x900 (Dark) with 0 CSP/XSS/overflow errors', async () => {
+      const maliciousTitle = '</script><img src=x onerror=alert(1)>';
+      const richSnapshot: GitGraphSnapshot = {
+        ...DEMO_GIT_GRAPH_SNAPSHOT,
+        commits: DEMO_GIT_GRAPH_SNAPSHOT.commits.map((c, idx) =>
+          idx === 0 ? { ...c, subject: `${c.subject} ${maliciousTitle}` } : c,
+        ),
+      };
+
+      const noDecisionSnapshot: GitGraphSnapshot = {
+        ...DEMO_GIT_GRAPH_SNAPSHOT,
+        contentHash: 'no-decision-hash-001',
+        workflows: DEMO_GIT_GRAPH_SNAPSHOT.workflows.filter(
+          (w) => w.stage !== 'outcome_review' && w.stage !== 'plan_review' && w.stage !== 'blocked',
+        ),
+      };
+
+      const hostileSnapshot: GitGraphSnapshot = {
+        version: 1,
+        project: `board-${maliciousTitle}`,
+        defaultBranch: 'main',
+        emptyRepo: false,
+        truncatedHistory: false,
+        syncedAt: new Date().toISOString(),
+        contentHash: 'hostile-html5-001',
+        branches: [
+          {
+            name: 'main',
+            kind: 'local',
+            headSha: '1111111111111111111111111111111111111111',
+            isDefault: true,
+            isCurrentHead: true,
+          },
+        ],
+        tags: [],
+        commits: [
+          {
+            sha: '1111111111111111111111111111111111111111',
+            shortSha: '1111111',
+            parents: [],
+            subject: maliciousTitle,
+            authorName: maliciousTitle,
+            timestamp: new Date().toISOString(),
+            refs: ['main'],
+          },
+        ],
+        workflows: [
+          {
+            slug: 'xss-wf',
+            title: maliciousTitle,
+            stage: 'plan_review',
+            stageLabel: 'Plan Review',
+            isActive: true,
+            requester: maliciousTitle,
+            updatedAt: new Date().toISOString(),
+            branch: 'specovo/xss-wf',
+            baseRef: 'main',
+            baseSha: '1111111111111111111111111111111111111111',
+            targetBranch: 'main',
+            headSha: '1111111111111111111111111111111111111111',
+            spanCommitShas: [],
+            reviewDocUrl: 'javascript:window.__XSS_FIRED=1',
+            mergeReadiness: {
+              targetBranch: 'main',
+              aheadCount: 0,
+              behindCount: 0,
+              status: 'conflict',
+              conflictFiles: [maliciousTitle],
+              overlappingSlugs: [],
+              overlappingFiles: [],
+            },
+          },
+        ],
+      };
+
+      const richHtml = buildSelfContainedGitGraphHtml(richSnapshot);
+      const hostileHtml = buildSelfContainedGitGraphHtml(hostileSnapshot);
+      expect(Buffer.byteLength(richHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
+      expect(Buffer.byteLength(hostileHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
+
+      const makeIframeHostPage = (srcPath: string, width: number, height: number): string =>
+        `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><style>html,body{margin:0;padding:0;overflow:hidden;}iframe{display:block;border:0;width:${width}px;height:${height}px;}</style></head><body><iframe id="board-frame" src="${srcPath}"></iframe></body></html>`;
+
+      const { server, baseUrl } = await startFixtureServer(
+        {
+          '/board-rich.html': { contentType: 'text/html; charset=utf-8', body: richHtml },
+          '/board-hostile.html': { contentType: 'text/html; charset=utf-8', body: hostileHtml },
+          '/host-820.html': {
+            contentType: 'text/html; charset=utf-8',
+            body: makeIframeHostPage('/board-rich.html', 820, 760),
+          },
+          '/host-1440.html': {
+            contentType: 'text/html; charset=utf-8',
+            body: makeIframeHostPage('/board-rich.html', 1440, 900),
+          },
+          '/host-hostile.html': {
+            contentType: 'text/html; charset=utf-8',
+            body: makeIframeHostPage('/board-hostile.html', 820, 760),
+          },
+        },
+        addonDistDir,
+      );
+
       const { cdp } = await launchHeadlessChromium();
 
       const evalJson = async <T>(expression: string): Promise<T> => {
@@ -443,198 +637,277 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         return val?.value as T;
       };
 
-      try {
-        await cdp.send('Page.navigate', { url });
-        // Wait until app renders initial DAG rows
-        await evalJson(`new Promise((resolve, reject) => {
+      const waitForIframeReady = async (): Promise<number> =>
+        evalJson<number>(`new Promise((resolve, reject) => {
           const start = Date.now();
           const tick = () => {
-            if (document.querySelectorAll('.dag-row').length > 0 && window.__SPECOVO_GIT_GRAPH_HOST__) {
-              resolve(true);
-            } else if (Date.now() - start > 5000) {
-              reject(new Error('Timed out waiting for Git Graph UI render'));
+            const frame = document.getElementById('board-frame');
+            const win = frame?.contentWindow;
+            const doc = frame?.contentDocument;
+            if (win?.__SPECOVO_GIT_GRAPH_HOST__ && doc?.querySelectorAll('.dag-row').length > 0) {
+              resolve(Date.now() - start);
+            } else if (Date.now() - start > 3000) {
+              reject(new Error('Timed out waiting for <html5-block> iframe boot'));
             } else {
-              setTimeout(tick, 40);
+              setTimeout(tick, 25);
             }
           };
           tick();
         })`);
 
-        // 1. Expand init-auth capsule in-place
-        const expandedCheck = await evalJson<{ before: number; after: number; ariaExpanded: string | null }>(`(() => {
-          const before = document.querySelectorAll('.dag-row').length;
-          const toggle = document.querySelector('button[data-capsule-slug="init-auth"]');
-          toggle.click();
-          const after = document.querySelectorAll('.dag-row').length;
-          const refreshed = document.querySelector('button[data-capsule-slug="init-auth"]');
-          return { before, after, ariaExpanded: refreshed?.getAttribute('aria-expanded') ?? null };
-        })()`);
-        expect(expandedCheck.after).toBe(expandedCheck.before + 3);
-        expect(expandedCheck.ariaExpanded).toBe('true');
+      try {
+        // 1. 820x760 Light Theme inside real <iframe>
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: 820,
+          height: 760,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await cdp.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-color-scheme', value: 'light' }],
+        });
+        await cdp.send('Page.navigate', { url: `${baseUrl}/host-820.html` });
+        const bootMs = await waitForIframeReady();
+        expect(bootMs).toBeLessThan(2000);
 
-        // 2. Open fix-nav-header slide-over <dialog> drawer and verify conflict diagnostics
-        const drawerInfo = await evalJson<{ open: boolean; text: string }>(`(() => {
-          const card = document.querySelector('button[data-workflow-slug="fix-nav-header"]');
-          card.click();
-          const dialog = document.querySelector('dialog.detail-drawer');
-          return { open: Boolean(dialog?.open), text: dialog?.textContent ?? '' };
-        })()`);
-        expect(drawerInfo.open).toBe(true);
-        expect(drawerInfo.text).toContain('src/ui/header.ts');
-        expect(drawerInfo.text).toContain('perf-cache');
-        expect(drawerInfo.text).toContain('@SpecOvO merge fix-nav-header into main');
-
-        // 3. Push live snapshot while drawer is OPEN & capsule is EXPANDED -> both stay preserved!
-        const updatedSnapshot: GitGraphSnapshot = {
-          ...DEMO_GIT_GRAPH_SNAPSHOT,
-          contentHash: 'demo-hash-v1-live-002',
-          syncedAt: new Date().toISOString(),
-          workflows: DEMO_GIT_GRAPH_SNAPSHOT.workflows.map((w) =>
-            w.slug === 'feat-search' ? { ...w, tasksDone: 4, tasksTotal: 5 } : w,
-          ),
-        };
-        const liveState = await evalJson<{
-          drawerStillOpen: boolean;
-          capsuleStillExpanded: boolean;
-          featSearchText: string;
+        const topo820 = await evalJson<{
+          mode: string;
+          scrollWidth: number;
+          clientWidth: number;
+          clippedControls: number;
+          hasMiniProgress: boolean;
+          hasRealAnchorLink: boolean;
+          capsuleBefore: number;
+          capsuleAfter: number;
+          capsuleExpandedAttr: string | null;
         }>(`(() => {
-          window.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot(${JSON.stringify(updatedSnapshot)});
-          const dialog = document.querySelector('dialog.detail-drawer');
-          const toggle = document.querySelector('button[data-capsule-slug="init-auth"]');
-          const featCard = document.querySelector('button[data-workflow-slug="feat-search"]');
+          const frame = document.getElementById('board-frame');
+          const win = frame.contentWindow;
+          const doc = frame.contentDocument;
+          win.__CSP_VIOLATIONS = [];
+          doc.addEventListener('securitypolicyviolation', (e) => {
+            win.__CSP_VIOLATIONS.push(e.violatedDirective + ':' + e.blockedURI);
+          });
+
+          const controls = Array.from(doc.querySelectorAll('.topbar button, .topbar input'));
+          const clippedControls = controls.filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.right > doc.documentElement.clientWidth + 1;
+          }).length;
+
+          const docLinks = Array.from(doc.querySelectorAll('a.inline-doc-btn'));
+          const hasRealAnchorLink = docLinks.length > 0 && docLinks.every(
+            (a) => a.getAttribute('target') === '_blank' && a.getAttribute('rel') === 'noopener noreferrer' && /^https?:/.test(a.getAttribute('href') || '')
+          );
+
+          const capsuleBefore = doc.querySelectorAll('.dag-row').length;
+          const toggle = doc.querySelector('button[data-capsule-slug="init-auth"]');
+          toggle.click();
+          const capsuleAfter = doc.querySelectorAll('.dag-row').length;
+          const refreshedToggle = doc.querySelector('button[data-capsule-slug="init-auth"]');
+
           return {
-            drawerStillOpen: Boolean(dialog?.open),
-            capsuleStillExpanded: toggle?.getAttribute('aria-expanded') === 'true',
-            featSearchText: featCard?.textContent ?? '',
+            mode: win.__SPECOVO_GIT_GRAPH_HOST__.getState().mode,
+            scrollWidth: doc.documentElement.scrollWidth,
+            clientWidth: doc.documentElement.clientWidth,
+            clippedControls,
+            hasMiniProgress: doc.querySelectorAll('.mini-progress').length > 0,
+            hasRealAnchorLink,
+            capsuleBefore,
+            capsuleAfter,
+            capsuleExpandedAttr: refreshedToggle?.getAttribute('aria-expanded') ?? null,
           };
         })()`);
-        expect(liveState.drawerStillOpen).toBe(true);
-        expect(liveState.capsuleStillExpanded).toBe(true);
-        expect(liveState.featSearchText).toContain('4/5');
 
-        // 3b. Open drawer from a `.dag-row`, push a live snapshot re-rendering the DOM, close drawer,
-        // and assert focus restores to the re-rendered `.dag-row` (not SVG `<g>` or `BODY`).
-        const dagRowFocus = await evalJson<{
+        expect(topo820.mode).toBe('html5-block');
+        expect(topo820.scrollWidth).toBeLessThanOrEqual(topo820.clientWidth);
+        expect(topo820.clippedControls).toBe(0);
+        expect(topo820.hasMiniProgress).toBe(false);
+        expect(topo820.hasRealAnchorLink).toBe(true);
+        expect(topo820.capsuleAfter).toBe(topo820.capsuleBefore + 3);
+        expect(topo820.capsuleExpandedAttr).toBe('true');
+
+        // 2. Test <dialog> focus restoration after live update in Topology view
+        const focusRestore = await evalJson<{
           tag: string | null;
           className: string;
           rowId: string | null;
         }>(`(async () => {
-          const dialog = document.querySelector('dialog.detail-drawer');
-          if (dialog?.open) {
-            dialog.close();
-            await new Promise((r) => setTimeout(r, 40));
-          }
-          const dagRow = document.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
-          dagRow?.click();
-          const thirdSnapshot = {
-            ...${JSON.stringify(updatedSnapshot)},
-            contentHash: 'live-updated-hash-002b',
-          };
-          window.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot(thirdSnapshot);
-          dialog?.close();
+          const frame = document.getElementById('board-frame');
+          const win = frame.contentWindow;
+          const doc = frame.contentDocument;
+          const dagRow = doc.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
+          dagRow.click();
+          const dialog = doc.querySelector('dialog.detail-drawer');
+          if (!dialog.open) throw new Error('Expected dialog to open');
+          win.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot({
+            ...${JSON.stringify(richSnapshot)},
+            contentHash: 'live-refresh-820-001',
+          });
+          if (!dialog.open) throw new Error('Expected dialog to stay open after live push');
+          dialog.close();
           await new Promise((r) => setTimeout(r, 60));
-          const active = document.activeElement;
+          const active = doc.activeElement;
           return {
             tag: active?.tagName ?? null,
             className: active?.className ?? '',
             rowId: active?.getAttribute?.('data-row-id') ?? null,
           };
         })()`);
-        expect(dagRowFocus.tag).toBe('DIV');
-        expect(dagRowFocus.className).toContain('dag-row');
-        expect(dagRowFocus.rowId).toBe('worktree:fix-nav-header');
+        expect(focusRestore.tag).toBe('DIV');
+        expect(focusRestore.className).toContain('dag-row');
+        expect(focusRestore.rowId).toBe('worktree:fix-nav-header');
 
-        // 4. Push hostile XSS + javascript: URL payload -> literal text only, zero script execution
-        const xssPayload = '<img src=x onerror="window.__XSS_FIRED=1"><script>window.__XSS_FIRED=2</script>';
-        const hostileSnapshot: GitGraphSnapshot = {
-          version: 1,
-          project: `xss-${xssPayload}`,
-          defaultBranch: 'main',
-          emptyRepo: false,
-          truncatedHistory: false,
-          syncedAt: new Date().toISOString(),
-          contentHash: 'hostile-hash-003',
-          branches: [
-            {
-              name: 'main',
-              kind: 'local',
-              headSha: '1111111111111111111111111111111111111111',
-              isDefault: true,
-              isCurrentHead: true,
-            },
-          ],
-          tags: [],
-          commits: [
-            {
-              sha: '1111111111111111111111111111111111111111',
-              shortSha: '1111111',
-              parents: [],
-              subject: xssPayload,
-              authorName: xssPayload,
-              timestamp: new Date().toISOString(),
-              refs: ['main'],
-            },
-          ],
-          workflows: [
-            {
-              slug: 'xss-wf',
-              title: xssPayload,
-              stage: 'coding',
-              stageLabel: 'Apply',
-              isActive: true,
-              requester: xssPayload,
-              updatedAt: new Date().toISOString(),
-              branch: 'specovo/xss-wf',
-              baseRef: 'main',
-              baseSha: '1111111111111111111111111111111111111111',
-              targetBranch: 'main',
-              headSha: '1111111111111111111111111111111111111111',
-              spanCommitShas: [],
-              reviewDocUrl: 'javascript:window.__XSS_FIRED=3',
-              mergeReadiness: {
-                targetBranch: 'main',
-                aheadCount: 0,
-                behindCount: 0,
-                status: 'conflict',
-                conflictFiles: [xssPayload],
-                overlappingSlugs: [],
-                overlappingFiles: [],
-              },
-            },
-          ],
-        };
-
-        const xssResult = await evalJson<{
-          xssFired: unknown;
-          hasLiteralImgText: boolean;
-          hasInjectedImgTag: boolean;
-          hasReviewDocButton: boolean;
+        // 3. Switch to Board tab at 820x760: verify Needs Decision shown when > 0, abandoned in History, zero overflow
+        const board820 = await evalJson<{
+          scrollWidth: number;
+          clientWidth: number;
+          hasNeedsDecision: boolean;
+          hasAbandonedMutedRow: boolean;
+          boardDrawerOpened: boolean;
+          needsDecisionOmittedWhenZero: boolean;
         }>(`(() => {
-          const dialog = document.querySelector('dialog.detail-drawer');
-          if (dialog?.open) dialog.close();
-          window.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot(${JSON.stringify(hostileSnapshot)});
-          const card = document.querySelector('button[data-workflow-slug="xss-wf"]');
-          card?.click();
-          const openDialog = document.querySelector('dialog.detail-drawer');
+          const frame = document.getElementById('board-frame');
+          const win = frame.contentWindow;
+          const doc = frame.contentDocument;
+          doc.querySelector('button[data-view-tab="board"]').click();
+
+          const scrollWidth = doc.documentElement.scrollWidth;
+          const clientWidth = doc.documentElement.clientWidth;
+          const hasNeedsDecision = Boolean(doc.querySelector('[data-board-section="needs-decision"]'));
+          const abandonedRow = doc.querySelector('[data-board-section="history"] [data-board-workflow-slug="old-sidebar-draft"]');
+          const hasAbandonedMutedRow = Boolean(abandonedRow?.classList.contains('is-abandoned'));
+
+          // Clicking a Board card opens the exact same <dialog> drawer
+          doc.querySelector('[data-board-workflow-slug="fix-nav-header"]').click();
+          const dialog = doc.querySelector('dialog.detail-drawer');
+          const boardDrawerOpened = Boolean(dialog?.open);
+          dialog.close();
+
+          // Push snapshot with 0 decision items -> Needs Decision section MUST be completely omitted
+          win.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot(${JSON.stringify(noDecisionSnapshot)});
+          const needsDecisionOmittedWhenZero = !doc.querySelector('[data-board-section="needs-decision"]');
+
           return {
-            xssFired: window.__XSS_FIRED,
-            hasLiteralImgText: (document.body.textContent ?? '').includes('<img src=x onerror='),
-            hasInjectedImgTag: document.querySelectorAll('img').length > 0,
-            hasReviewDocButton: Boolean(openDialog?.querySelector('.inline-doc-btn')),
+            scrollWidth,
+            clientWidth,
+            hasNeedsDecision,
+            hasAbandonedMutedRow,
+            boardDrawerOpened,
+            needsDecisionOmittedWhenZero,
           };
         })()`);
 
-        expect(xssResult.xssFired).toBeUndefined();
-        expect(xssResult.hasLiteralImgText).toBe(true);
-        expect(xssResult.hasInjectedImgTag).toBe(false);
-        expect(xssResult.hasReviewDocButton).toBe(false);
+        expect(board820.scrollWidth).toBeLessThanOrEqual(board820.clientWidth);
+        expect(board820.hasNeedsDecision).toBe(true);
+        expect(board820.hasAbandonedMutedRow).toBe(true);
+        expect(board820.boardDrawerOpened).toBe(true);
+        expect(board820.needsDecisionOmittedWhenZero).toBe(true);
 
+        // 4. Switch to Branches tab at 820x760: verify zero overflow and matrix rows render
+        const branches820 = await evalJson<{
+          scrollWidth: number;
+          clientWidth: number;
+          rowCount: number;
+          cspViolations: string[];
+        }>(`(() => {
+          const frame = document.getElementById('board-frame');
+          const win = frame.contentWindow;
+          const doc = frame.contentDocument;
+          doc.querySelector('button[data-view-tab="branches"]').click();
+          return {
+            scrollWidth: doc.documentElement.scrollWidth,
+            clientWidth: doc.documentElement.clientWidth,
+            rowCount: doc.querySelectorAll('.matrix-table tbody tr').length,
+            cspViolations: win.__CSP_VIOLATIONS || [],
+          };
+        })()`);
+        expect(branches820.scrollWidth).toBeLessThanOrEqual(branches820.clientWidth);
+        expect(branches820.rowCount).toBeGreaterThanOrEqual(5);
+        expect(branches820.cspViolations).toEqual([]);
+
+        // 5. 1440x900 Dark Theme inside real <iframe> + open conflict drawer
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: 1440,
+          height: 900,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await cdp.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-color-scheme', value: 'dark' }],
+        });
+        await cdp.send('Page.navigate', { url: `${baseUrl}/host-1440.html` });
+        await waitForIframeReady();
+
+        const dark1440 = await evalJson<{
+          theme: string | undefined;
+          scrollWidth: number;
+          clientWidth: number;
+          drawerOpen: boolean;
+          drawerText: string;
+        }>(`(() => {
+          const frame = document.getElementById('board-frame');
+          const doc = frame.contentDocument;
+          const row = doc.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
+          row.click();
+          const dialog = doc.querySelector('dialog.detail-drawer');
+          return {
+            theme: doc.documentElement.dataset.theme,
+            scrollWidth: doc.documentElement.scrollWidth,
+            clientWidth: doc.documentElement.clientWidth,
+            drawerOpen: Boolean(dialog?.open),
+            drawerText: dialog?.textContent ?? '',
+          };
+        })()`);
+
+        expect(dark1440.theme).toBe('dark');
+        expect(dark1440.scrollWidth).toBeLessThanOrEqual(dark1440.clientWidth);
+        expect(dark1440.drawerOpen).toBe(true);
+        expect(dark1440.drawerText).toContain('src/ui/header.ts');
+        expect(dark1440.drawerText).toContain('perf-cache');
+        expect(dark1440.drawerText).toContain('@SpecOvO merge fix-nav-header into main');
+
+        // 6. Hostile XSS & </script> breakout test inside real <iframe>
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: 820,
+          height: 760,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await cdp.send('Page.navigate', { url: `${baseUrl}/host-hostile.html` });
+        await waitForIframeReady();
+
+        const xssCheck = await evalJson<{
+          xssFired: unknown;
+          hasLiteralPayloadText: boolean;
+          imgCount: number;
+          docLinkCount: number;
+        }>(`(() => {
+          const frame = document.getElementById('board-frame');
+          const win = frame.contentWindow;
+          const doc = frame.contentDocument;
+          const row = doc.querySelector('.dag-row[data-row-id="worktree:xss-wf"]');
+          row?.click();
+          return {
+            xssFired: win.__XSS_FIRED,
+            hasLiteralPayloadText: (doc.body.textContent ?? '').includes('</script><img src=x onerror=alert(1)>'),
+            imgCount: doc.querySelectorAll('img').length,
+            docLinkCount: doc.querySelectorAll('a.inline-doc-btn').length,
+          };
+        })()`);
+
+        expect(xssCheck.xssFired).toBeUndefined();
+        expect(xssCheck.hasLiteralPayloadText).toBe(true);
+        expect(xssCheck.imgCount).toBe(0);
+        expect(xssCheck.docLinkCount).toBe(0);
+
+        expect(cdp.cspViolations).toEqual([]);
         expect(cdp.consoleErrors).toEqual([]);
         expect(cdp.pageErrors).toEqual([]);
       } finally {
         await cdp.close();
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
-    }, 30_000);
+    }, 35_000);
   },
 );

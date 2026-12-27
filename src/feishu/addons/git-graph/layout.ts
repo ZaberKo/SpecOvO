@@ -6,6 +6,7 @@ import type {
   GitGraphSnapshot,
   GitGraphTagInfo,
   GitGraphWorkflowItem,
+  GitGraphWorkflowStage,
 } from './types.js';
 
 export type GraphRowKind = 'worktree' | 'capsule' | 'commit';
@@ -65,6 +66,20 @@ export interface LayoutOptions {
   expandedCapsules: ReadonlySet<string>;
 }
 
+export interface BoardGroups {
+  needsDecision: GitGraphWorkflowItem[];
+  active: GitGraphWorkflowItem[];
+  history: GitGraphWorkflowItem[];
+}
+
+export interface MacroKpiSummary {
+  needsAction: number;
+  hasUrgentNeedsAction: boolean;
+  active: number;
+  merged: number;
+  branches: number;
+}
+
 export interface BranchMatrixRow {
   id: string;
   name: string;
@@ -82,8 +97,6 @@ export interface BranchMatrixRow {
   conflictFiles: string[];
   overlappingSlugs: string[];
   overlappingFiles: string[];
-  tasksDone?: number;
-  tasksTotal?: number;
   dirtyFileCount?: number;
   updatedAt?: string;
   latestSubject?: string;
@@ -114,10 +127,120 @@ interface InternalNode {
 
 const CLEAN_ACTIVE_LANE_PALETTE = [2, 6, 4] as const;
 
+export function isNeedsDecisionStage(stage: GitGraphWorkflowStage): boolean {
+  return stage === 'plan_review' || stage === 'outcome_review' || stage === 'blocked';
+}
+
+export function isHistoryStage(stage: GitGraphWorkflowStage): boolean {
+  return stage === 'merged' || stage === 'abandoned' || stage === 'reverted';
+}
+
 function parseTimestampMs(iso: string | undefined): number {
   if (!iso) return 0;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+function sortByUpdatedDesc(a: GitGraphWorkflowItem, b: GitGraphWorkflowItem): number {
+  return parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt);
+}
+
+function workflowMatchesQuery(wf: GitGraphWorkflowItem, query: string): boolean {
+  if (!query) return true;
+  const q = query.toLowerCase();
+  const fields: string[] = [
+    wf.slug,
+    wf.title,
+    wf.stage,
+    wf.stageLabel,
+    wf.requester,
+    wf.branch ?? '',
+    wf.baseRef ?? '',
+    wf.targetBranch ?? '',
+    wf.commitSha ?? '',
+    wf.revertCommitSha ?? '',
+    wf.headSha ?? '',
+    wf.coderLabel ?? '',
+    wf.reviewerLabel ?? '',
+  ];
+  if (wf.mergeReadiness) {
+    fields.push(
+      wf.mergeReadiness.targetBranch,
+      wf.mergeReadiness.status,
+      ...wf.mergeReadiness.conflictFiles,
+      ...wf.mergeReadiness.overlappingFiles,
+      ...wf.mergeReadiness.overlappingSlugs,
+    );
+  }
+  return fields.some((value) => value.toLowerCase().includes(q));
+}
+
+/**
+ * Groups workflows into Linear-grade Board sections (`Needs Decision`, `Active`, `History`),
+ * respecting the current instant search query.
+ */
+export function groupWorkflowsForBoard(
+  snapshot: GitGraphSnapshot,
+  searchQuery: string,
+): BoardGroups {
+  const trimmed = searchQuery.trim();
+  const needsDecision: GitGraphWorkflowItem[] = [];
+  const active: GitGraphWorkflowItem[] = [];
+  const history: GitGraphWorkflowItem[] = [];
+
+  for (const wf of snapshot.workflows) {
+    if (!workflowMatchesQuery(wf, trimmed)) continue;
+    if (isHistoryStage(wf.stage)) {
+      history.push(wf);
+    } else if (isNeedsDecisionStage(wf.stage)) {
+      needsDecision.push(wf);
+    } else {
+      active.push(wf);
+    }
+  }
+
+  needsDecision.sort((a, b) => {
+    const aUrgent = a.stage === 'blocked' || a.mergeReadiness?.status === 'conflict' ? 0 : 1;
+    const bUrgent = b.stage === 'blocked' || b.mergeReadiness?.status === 'conflict' ? 0 : 1;
+    return aUrgent !== bUrgent ? aUrgent - bUrgent : sortByUpdatedDesc(a, b);
+  });
+  active.sort(sortByUpdatedDesc);
+  history.sort(sortByUpdatedDesc);
+
+  return { needsDecision, active, history };
+}
+
+/**
+ * Computes the 4 top-bar macro KPI counters (`Needs Action`, `Active`, `Merged`, `Branches`).
+ */
+export function computeMacroKpiSummary(snapshot: GitGraphSnapshot): MacroKpiSummary {
+  let needsAction = 0;
+  let hasUrgentNeedsAction = false;
+  let active = 0;
+  let merged = 0;
+
+  for (const wf of snapshot.workflows) {
+    if (wf.stage === 'merged') {
+      merged += 1;
+    } else if (isHistoryStage(wf.stage)) {
+      // Reverted / abandoned stay in History without inflating Active or Merged
+    } else if (isNeedsDecisionStage(wf.stage)) {
+      needsAction += 1;
+      if (wf.stage === 'blocked' || wf.mergeReadiness?.status === 'conflict') {
+        hasUrgentNeedsAction = true;
+      }
+    } else {
+      active += 1;
+    }
+  }
+
+  return {
+    needsAction,
+    hasUrgentNeedsAction,
+    active,
+    merged,
+    branches: snapshot.branches.length,
+  };
 }
 
 function pickFromPalette(key: string, palette: readonly number[]): number {
@@ -134,7 +257,7 @@ function pickFromPalette(key: string, palette: readonly number[]): number {
  * - 0: Indigo — Default trunk
  * - 1: Emerald — Merged workflow capsules & merged span commits
  * - 2: Blue — Clean active worktree (primary)
- * - 3: Amber — Review-stage active worktree (`plan_review` / `outcome_review`)
+ * - 3: Amber — Review-stage active worktree (`plan_review` / `outcome_review` / `accepting`)
  * - 4: Violet — Verifying / clean active worktree (secondary)
  * - 5: Rose — STRICTLY reserved for `conflict` or `blocked` active worktrees
  * - 6: Teal/Cyan — Non-workflow branches (`dev`, `origin/*`) & clean worktree (tertiary)
@@ -262,11 +385,13 @@ function matchesSearchQuery(
 }
 
 /**
- * Computes the deterministic multi-lane topological Git DAG layout, including:
+ * Computes the deterministic multi-lane macro topological Git DAG layout:
  * - Lane 0 reserved for the default branch first-parent trunk
- * - Parallel lanes for active worktrees, non-default branches, and merge arcs
- * - Collapsible workflow capsules for merged/reverted `[baseSha .. commitSha]` spans
- * - Ancestor/lineage lookup sets for hover & keyboard focus path highlighting
+ * - 1 clean macro branch node per active workflow (tucking intermediate AI micro-commits
+ *   inside the node by default so the branch connects directly to its fork base commit)
+ * - 1 clean macro workflow capsule per merged/reverted `[baseSha .. commitSha]` workflow
+ *   on trunk (expandable in-place to inspect constituent commits)
+ * - Non-workflow branch tips (`main`, `dev`, `origin/*`, tags) remain clean anchor nodes
  */
 export function computeGraphLayout(
   snapshot: GitGraphSnapshot,
@@ -295,7 +420,9 @@ export function computeGraphLayout(
 
   const trunkShas = computeTrunkShas(snapshot, commitBySha);
 
-  const activeWorkflows = snapshot.workflows.filter((w) => w.isActive);
+  const activeWorkflows = snapshot.workflows.filter(
+    (w) => w.isActive && !isHistoryStage(w.stage),
+  );
   const activeWorktreeByHeadSha = new Map<string, GitGraphWorkflowItem>();
   const activeBaseShas = new Set<string>();
   for (const wf of activeWorkflows) {
@@ -313,16 +440,6 @@ export function computeGraphLayout(
     }
   }
 
-  // Build collapsible capsules for terminal (merged/reverted) workflows with >= 2 span commits
-  const capsuleByHeadSha = new Map<string, {
-    workflow: GitGraphWorkflowItem;
-    headSha: string;
-    memberShas: Set<string>;
-    constituentCommits: GitGraphCommitNode[];
-    externalParents: string[];
-  }>();
-  const collapsedMemberShaToCapsuleHead = new Map<string, string>();
-
   // Track which commits are referenced as parents by commits outside a candidate span
   const childrenBySha = new Map<string, string[]>();
   for (const commit of snapshot.commits) {
@@ -333,13 +450,103 @@ export function computeGraphLayout(
     }
   }
 
+  // Collapse intermediate AI coding micro-commits inside active workflow macro nodes
+  const activeMacroByHeadSha = new Map<string, {
+    workflow: GitGraphWorkflowItem;
+    headSha: string;
+    memberShas: Set<string>;
+    constituentCommits: GitGraphCommitNode[];
+    externalParents: string[];
+  }>();
+  const collapsedActiveMemberShaToHead = new Map<string, string>();
+
+  for (const wf of activeWorkflows) {
+    if (!wf.headSha || wf.headSha === wf.baseSha || !commitBySha.has(wf.headSha)) continue;
+    if (activeWorktreeByHeadSha.get(wf.headSha)?.slug !== wf.slug) continue;
+
+    const candidateSet = new Set<string>([wf.headSha]);
+    for (const sha of wf.spanCommitShas) {
+      if (commitBySha.has(sha) && sha !== wf.baseSha) {
+        candidateSet.add(sha);
+      }
+    }
+    const validSpanShas = Array.from(candidateSet).sort(
+      (a, b) => (commitOrderIndex.get(a) ?? 0) - (commitOrderIndex.get(b) ?? 0),
+    );
+
+    const collapsibleMembers = new Set<string>([wf.headSha]);
+    for (const sha of validSpanShas) {
+      if (sha === wf.headSha) continue;
+      const hasExternalChild = (childrenBySha.get(sha) ?? []).some((ch) => !candidateSet.has(ch));
+      if (
+        protectedExternalTipShas.has(sha) ||
+        activeBaseShas.has(sha) ||
+        hasExternalChild ||
+        trunkShas.has(sha) ||
+        collapsedActiveMemberShaToHead.has(sha)
+      ) {
+        continue;
+      }
+      collapsibleMembers.add(sha);
+    }
+
+    const constituentCommits = validSpanShas
+      .filter((sha) => collapsibleMembers.has(sha))
+      .map((sha) => commitBySha.get(sha)!)
+      .filter(Boolean);
+
+    const externalParentSet = new Set<string>();
+    const externalParents: string[] = [];
+    for (const c of constituentCommits) {
+      for (const p of c.parents) {
+        if (!collapsibleMembers.has(p) && !externalParentSet.has(p)) {
+          externalParentSet.add(p);
+          externalParents.push(p);
+        }
+      }
+    }
+    if (externalParents.length === 0 && wf.baseSha && commitBySha.has(wf.baseSha)) {
+      externalParents.push(wf.baseSha);
+    }
+
+    activeMacroByHeadSha.set(wf.headSha, {
+      workflow: wf,
+      headSha: wf.headSha,
+      memberShas: collapsibleMembers,
+      constituentCommits,
+      externalParents,
+    });
+    for (const sha of collapsibleMembers) {
+      if (sha !== wf.headSha) {
+        collapsedActiveMemberShaToHead.set(sha, wf.headSha);
+      }
+    }
+  }
+
+  // Build macro workflow capsules for terminal (merged/reverted) workflows
+  const capsuleByHeadSha = new Map<string, {
+    workflow: GitGraphWorkflowItem;
+    headSha: string;
+    memberShas: Set<string>;
+    constituentCommits: GitGraphCommitNode[];
+    externalParents: string[];
+  }>();
+  const collapsedMemberShaToCapsuleHead = new Map<string, string>();
+
   for (const wf of snapshot.workflows) {
     if (wf.isActive) continue;
     if (wf.stage !== 'merged' && wf.stage !== 'reverted') continue;
-    const validSpanShas = wf.spanCommitShas.filter((sha) => commitBySha.has(sha));
-    if (validSpanShas.length < 2) continue;
 
-    // Sort span commits in snapshot topological order
+    const rawSpan = [...wf.spanCommitShas];
+    if (wf.revertCommitSha && !rawSpan.includes(wf.revertCommitSha)) {
+      rawSpan.unshift(wf.revertCommitSha);
+    }
+    if (wf.commitSha && !rawSpan.includes(wf.commitSha)) {
+      rawSpan.push(wf.commitSha);
+    }
+    const validSpanShas = rawSpan.filter((sha) => commitBySha.has(sha));
+    if (validSpanShas.length === 0) continue;
+
     validSpanShas.sort(
       (a, b) => (commitOrderIndex.get(a) ?? 0) - (commitOrderIndex.get(b) ?? 0),
     );
@@ -351,8 +558,6 @@ export function computeGraphLayout(
 
     for (let i = 1; i < validSpanShas.length; i += 1) {
       const sha = validSpanShas[i]!;
-      // Keep any non-head commit visible if an external branch tip or active worktree base
-      // depends on it, or if an outside commit has it as a direct parent.
       const hasExternalChild = (childrenBySha.get(sha) ?? []).some((ch) => !spanSet.has(ch));
       if (
         protectedExternalTipShas.has(sha) ||
@@ -365,14 +570,11 @@ export function computeGraphLayout(
       collapsibleMembers.add(sha);
     }
 
-    if (collapsibleMembers.size < 2) continue;
-
     const constituentCommits = validSpanShas
       .filter((sha) => collapsibleMembers.has(sha))
       .map((sha) => commitBySha.get(sha)!)
       .filter(Boolean);
 
-    // External parents are parents of any collapsed member that lie outside the collapsed set
     const externalParentSet = new Set<string>();
     const externalParents: string[] = [];
     for (const c of constituentCommits) {
@@ -403,8 +605,7 @@ export function computeGraphLayout(
   const rowIdBySha = new Map<string, string>();
   const attachedWorktreeSlugs = new Set<string>();
 
-  // 1. Add virtual tip rows for active worktrees that have no unique headSha commit yet
-  //    (e.g. headSha === baseSha, or headSha not in commit list, or shared with another active worktree)
+  // 1. Virtual tip rows for active workflows without a unique head commit ahead of baseSha
   for (const wf of activeWorkflows) {
     const hasUniqueCommitTip =
       Boolean(wf.headSha) &&
@@ -433,14 +634,18 @@ export function computeGraphLayout(
 
   // 2. Walk topological commits in order
   for (const commit of snapshot.commits) {
-    if (collapsedMemberShaToCapsuleHead.has(commit.sha)) {
-      // Handled by its capsule header (or emitted inline if expanded)
+    if (
+      collapsedMemberShaToCapsuleHead.has(commit.sha) ||
+      collapsedActiveMemberShaToHead.has(commit.sha)
+    ) {
       continue;
     }
 
     const capsule = capsuleByHeadSha.get(commit.sha);
     if (capsule) {
-      const isExpanded = options.expandedCapsules.has(capsule.workflow.slug);
+      const isExpanded =
+        capsule.constituentCommits.length > 1 &&
+        options.expandedCapsules.has(capsule.workflow.slug);
       const capsuleId = `capsule:${capsule.workflow.slug}`;
       const isTrunk = capsule.constituentCommits.some((c) => trunkShas.has(c.sha));
       rowIdBySha.set(commit.sha, capsuleId);
@@ -462,7 +667,6 @@ export function computeGraphLayout(
           timestampMs: parseTimestampMs(commit.timestamp),
         });
       } else {
-        // Emit capsule header row followed by its constituent commits in-place
         nodes.push({
           id: capsuleId,
           kind: 'capsule',
@@ -496,22 +700,65 @@ export function computeGraphLayout(
       continue;
     }
 
-    const activeWf = activeWorktreeByHeadSha.get(commit.sha);
-    if (activeWf && !attachedWorktreeSlugs.has(activeWf.slug)) {
-      attachedWorktreeSlugs.add(activeWf.slug);
-      const id = `worktree:${activeWf.slug}`;
+    const activeMacro = activeMacroByHeadSha.get(commit.sha);
+    if (activeMacro && !attachedWorktreeSlugs.has(activeMacro.workflow.slug)) {
+      const wf = activeMacro.workflow;
+      attachedWorktreeSlugs.add(wf.slug);
+      const id = `worktree:${wf.slug}`;
+      const isExpanded =
+        activeMacro.constituentCommits.length > 1 &&
+        options.expandedCapsules.has(wf.slug);
       rowIdBySha.set(commit.sha, id);
-      nodes.push({
-        id,
-        kind: 'worktree',
-        commit,
-        workflow: activeWf,
-        isVirtualTip: false,
-        primarySha: commit.sha,
-        parentShas: commit.parents,
-        isTrunk: false,
-        timestampMs: parseTimestampMs(commit.timestamp),
-      });
+
+      if (!isExpanded) {
+        for (const memberSha of activeMacro.memberShas) {
+          rowIdBySha.set(memberSha, id);
+        }
+        nodes.push({
+          id,
+          kind: 'worktree',
+          commit,
+          workflow: wf,
+          constituentCommits: activeMacro.constituentCommits,
+          isVirtualTip: false,
+          isExpanded: false,
+          primarySha: commit.sha,
+          parentShas: activeMacro.externalParents,
+          isTrunk: false,
+          timestampMs: parseTimestampMs(commit.timestamp),
+        });
+      } else {
+        nodes.push({
+          id,
+          kind: 'worktree',
+          commit,
+          workflow: wf,
+          constituentCommits: activeMacro.constituentCommits,
+          isVirtualTip: false,
+          isExpanded: true,
+          primarySha: commit.sha,
+          parentShas: commit.parents,
+          isTrunk: false,
+          timestampMs: parseTimestampMs(commit.timestamp),
+        });
+        const expandedMembers = activeMacro.constituentCommits.filter((m) => m.sha !== commit.sha);
+        expandedMembers.forEach((member, memberIdx) => {
+          const memberId = `commit:${member.sha}`;
+          rowIdBySha.set(member.sha, memberId);
+          nodes.push({
+            id: memberId,
+            kind: 'commit',
+            commit: member,
+            workflow: wf,
+            capsuleParentSlug: wf.slug,
+            capsuleMemberLast: memberIdx === expandedMembers.length - 1,
+            primarySha: member.sha,
+            parentShas: member.parents,
+            isTrunk: false,
+            timestampMs: parseTimestampMs(member.timestamp),
+          });
+        });
+      }
       continue;
     }
 
@@ -550,7 +797,6 @@ export function computeGraphLayout(
     nodeDanglingParent.set(node.id, dangling);
   }
 
-  // Build unfiltered GraphRow objects for counting and filtering
   const rawRows: GraphRow[] = nodes.map((node) => {
     const sha = node.primarySha;
     return {
@@ -573,12 +819,10 @@ export function computeGraphLayout(
     };
   });
 
-  // Compute summary counts before search/filter
   const activeCount = activeWorkflows.length;
   const branchCount = snapshot.branches.length;
   const workflowCount = snapshot.workflows.length;
 
-  // Apply filter mode
   let filteredRows = rawRows;
   if (options.filterMode === 'active') {
     const activeSlugs = new Set(activeWorkflows.map((w) => w.slug));
@@ -605,21 +849,17 @@ export function computeGraphLayout(
     );
   }
 
-  // Apply instant search query
   const trimmedQuery = options.searchQuery.trim();
   if (trimmedQuery.length > 0) {
     filteredRows = filteredRows.filter((row) => matchesSearchQuery(trimmedQuery, row));
   }
 
-  // Re-wire visible parentRowIds (if intermediate rows were filtered out, preserve direct visible parents)
   const visibleRowIds = new Set(filteredRows.map((r) => r.id));
   for (const row of filteredRows) {
     row.parentRowIds = row.parentRowIds.filter((pid) => visibleRowIds.has(pid));
   }
 
-  // Deterministic multi-lane assignment:
-  // Lane 0 is strictly reserved for trunk rows (`isTrunk === true`).
-  // Parallel lanes 1..L track expected next parent row IDs for active branches/worktrees.
+  // Deterministic multi-lane assignment (Lane 0 = trunk; parallel lanes 1..L = branches/worktrees)
   const activeLanes: (string | null)[] = [null];
   const laneColorBySlot: number[] = [0];
   let maxLane = 0;
@@ -646,14 +886,12 @@ export function computeGraphLayout(
     if (row.isTrunk) {
       assignedLane = 0;
       colorIndex = 0;
-      // Clear any side lanes that were waiting to merge into this trunk row
       for (let i = 1; i < activeLanes.length; i += 1) {
         if (activeLanes[i] === row.id) {
           activeLanes[i] = null;
         }
       }
     } else {
-      // Check if an existing side lane was already expecting this row
       const matchingLanes: number[] = [];
       for (let i = 1; i < activeLanes.length; i += 1) {
         if (activeLanes[i] === row.id) matchingLanes.push(i);
@@ -677,9 +915,6 @@ export function computeGraphLayout(
     row.colorIndex = colorIndex;
     if (assignedLane > maxLane) maxLane = assignedLane;
 
-    // Advance lane expectations to this row's parents
-    // Keep side lanes reserved until the loop reaches their target parent row
-    // so parallel vertical branch edges never overlap in the SVG rail!
     const firstParentId = row.parentRowIds[0];
     if (assignedLane === 0) {
       activeLanes[0] = firstParentId ?? null;
@@ -697,7 +932,6 @@ export function computeGraphLayout(
       activeLanes[assignedLane] = null;
     }
 
-    // Reserve side lanes for secondary (merge) parents that are non-trunk
     for (let pIdx = 1; pIdx < row.parentRowIds.length; pIdx += 1) {
       const secondaryParentId = row.parentRowIds[pIdx]!;
       const secondaryRow = rowById.get(secondaryParentId);
@@ -712,7 +946,6 @@ export function computeGraphLayout(
     }
   }
 
-  // Build visual edges between rows
   const edges: GraphEdge[] = [];
   for (let i = 0; i < filteredRows.length; i += 1) {
     const row = filteredRows[i]!;
@@ -755,9 +988,6 @@ export function computeGraphLayout(
     });
   }
 
-  // Compute lineage sets for hover/focus highlighting:
-  // For any row, highlight its ancestor path back to the nearest trunk anchor (or root)
-  // plus any directly connected workflow siblings sharing the same workflowSlug.
   const lineageByRowId = new Map<string, Set<string>>();
   for (const row of filteredRows) {
     const lineage = new Set<string>([row.id]);
@@ -773,7 +1003,6 @@ export function computeGraphLayout(
         if (lineage.has(pid)) continue;
         lineage.add(pid);
         const parentRow = rowById.get(pid);
-        // If we started on a side branch/worktree, stop expanding once we land on the trunk anchor
         if (parentRow && (row.isTrunk || !parentRow.isTrunk)) {
           queue.push(pid);
         }
@@ -807,8 +1036,8 @@ export function computeGraphLayout(
 }
 
 /**
- * Builds the scannable comparison matrix for the `Branches & Matrix` view,
- * listing active worktrees first, then default/local branches, then remote tracking branches.
+ * Builds the scannable comparison matrix for the `Branches` view,
+ * listing active workflow branches first, then default/local branches, then remote branches.
  */
 export function buildBranchMatrix(
   snapshot: GitGraphSnapshot,
@@ -827,9 +1056,8 @@ export function buildBranchMatrix(
   const rows: BranchMatrixRow[] = [];
   const coveredBranchNames = new Set<string>();
 
-  // 1. Active worktrees first (highest priority for merge decisions)
   for (const wf of snapshot.workflows) {
-    if (!wf.isActive) continue;
+    if (!wf.isActive || isHistoryStage(wf.stage)) continue;
     const branchObj = wf.branch
       ? snapshot.branches.find((b) => b.name === wf.branch)
       : undefined;
@@ -853,8 +1081,6 @@ export function buildBranchMatrix(
       conflictFiles: wf.mergeReadiness?.conflictFiles ?? [],
       overlappingSlugs: wf.mergeReadiness?.overlappingSlugs ?? [],
       overlappingFiles: wf.mergeReadiness?.overlappingFiles ?? [],
-      tasksDone: wf.tasksDone,
-      tasksTotal: wf.tasksTotal,
       dirtyFileCount: wf.dirtyFileCount,
       updatedAt: wf.updatedAt,
       latestSubject: commit?.subject ?? wf.title,
@@ -863,7 +1089,6 @@ export function buildBranchMatrix(
     });
   }
 
-  // 2. Remaining branches (default first, then local, then workflow, then remote)
   const sortedBranches = [...snapshot.branches]
     .filter((b) => !coveredBranchNames.has(b.name))
     .sort((a, b) => {
@@ -924,8 +1149,6 @@ export function buildBranchMatrix(
       conflictFiles: wf?.mergeReadiness?.conflictFiles ?? [],
       overlappingSlugs: wf?.mergeReadiness?.overlappingSlugs ?? [],
       overlappingFiles: wf?.mergeReadiness?.overlappingFiles ?? [],
-      tasksDone: wf?.tasksDone,
-      tasksTotal: wf?.tasksTotal,
       dirtyFileCount: wf?.dirtyFileCount,
       updatedAt: commit?.timestamp ?? wf?.updatedAt,
       latestSubject: commit?.subject,
