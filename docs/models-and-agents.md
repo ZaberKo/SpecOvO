@@ -96,6 +96,54 @@ Both `workflow.orchestrator.baseUrl` and `workflow.subagent.baseUrl` support bui
 }
 ```
 
+### 1.4 Context Window Overrides & Compaction Tuning (1M-Context Cost/Performance Balance)
+
+#### Context Window & Output Token Overrides (`parameters`)
+
+`parameters.contextWindow` (`integer >= 1024`) and `parameters.maxTokens` (`integer >= 256`) work on **any** built-in or custom provider—not just custom proxy endpoints. When omitted, SpecOvO uses `@earendil-works/pi-ai`'s `builtinModels()` catalog values (or falls back to `128000` / `16384` for unknown custom endpoints). Changes in `config.jsonc` hot-reload automatically on the next turn without restarting `SpecovoDaemon`, and unset fields are inherited by `workflow.subagent` and per-project overrides.
+
+#### Automatic Two-Watermark Compaction (`compaction`)
+
+`pi-durable` manages long session histories with a two-watermark `compaction` policy (`compaction.{enabled, reserveTokens, backgroundTokens, keepRecentTokens, modelOverrides}`):
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| `enabled` | `true` | Enables automatic context compaction for the role. |
+| `reserveTokens` | `16384` | Sets the **hard blocking ceiling** at `contextWindow - reserveTokens`. Once crossed, the next model request pauses until compaction finishes, allocating `0.8 × reserveTokens` as the summary's own `maxTokens` budget. Provider context-overflow errors also trigger an automatic one-shot compaction retry inside the same streaming reply card. |
+| `backgroundTokens` | `32768` | Sets the **background zero-latency pre-compaction trigger** at `contextWindow - reserveTokens - backgroundTokens`. Compaction runs asynchronously in the background and swaps seamlessly at the next turn boundary without stalling the active Feishu streaming reply card (`0` disables background pre-compaction). |
+| `keepRecentTokens` | `20000` | Recent transcript and tool-output tokens preserved verbatim (un-summarized) after compaction. |
+| `modelOverrides` | *(unset)* | Optional map keyed by `"<provider>/<modelId>"` overriding `{ enabled, reserveTokens, backgroundTokens, keepRecentTokens }` per model. |
+
+#### Recommended `500k` Profile for `1M`-Context Models
+
+Built-in `1M` (`1,000,000`-token) models such as `deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro`, and `zai/glm-5.4` (or `glm-5.3`) will not start background compaction under default settings until `~951k` tokens (`1,000,000 - 16,384 - 32,768`). In long `Orchestrator` threads, letting context grow that large drives up per-turn prompt costs, increases time-to-first-token latency, and dilutes attention across earlier turns.
+
+For a balanced mix of reasoning quality, responsiveness, and token cost, cap `parameters.contextWindow` to **`500000`** and pair it with scaled compaction watermarks:
+
+```jsonc
+{
+  "$schema": "./schemas/config.schema.json",
+  "workflow": {
+    "orchestrator": {
+      "provider": "deepseek",
+      "model": "deepseek-flash", // also works for deepseek-v4-pro, zai/glm-5.4, zai/glm-5.3
+      "parameters": {
+        "contextWindow": 500000
+      },
+      "compaction": {
+        "enabled": true,
+        "reserveTokens": 32768,      // hard ceiling at ~467k (~26k summary output budget)
+        "backgroundTokens": 67232,   // non-blocking background compaction at 400k (80%)
+        "keepRecentTokens": 64000    // keep the most recent 64k tokens verbatim
+      }
+    }
+  }
+}
+```
+
+- **Mixing small- and large-window models**: Because `workflow.subagent` (and per-project overrides) inherit `orchestrator.compaction` and `orchestrator.parameters`, use `compaction.modelOverrides` keyed by `"<provider>/<modelId>"` (for example, `"anthropic/claude-haiku-4-5": { "reserveTokens": 16384, "backgroundTokens": 32768, "keepRecentTokens": 20000 }`)—or set role-specific `compaction` and `parameters.contextWindow` values on `subagent`—so smaller-window models keep accurate window sizes and proportional thresholds.
+- **Custom `deepseek` proxy for legacy `128k` models**: When routing a legacy `128k` model such as `deepseek-chat` through a custom `deepseek` `baseUrl` proxy, set `"parameters": { "contextWindow": 128000 }` explicitly so the role does not inherit a larger template window.
+
 ---
 
 ## Part 2: `development.{coder,reviewer,herdrIdleTimeoutMinutes}` Harnesses & Precedence

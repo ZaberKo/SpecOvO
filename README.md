@@ -86,7 +86,7 @@ Global `~/.specovo/config.jsonc` and per-project `~/.specovo/projects/<project>/
 }
 ```
 
-Teammates can also override models or coding agents per workflow in natural language inside any thread. See [docs/models-and-agents.md](docs/models-and-agents.md) for details.
+Teammates can also override models or coding agents per workflow in natural language inside any thread. See [docs/models-and-agents.md](docs/models-and-agents.md) for full details, including `contextWindow` and `compaction` tuning (such as capping `1M`-context models like `deepseek-flash` or `glm-5.4` to `500k` for better cost and latency).
 
 ### 4. Verify & Start
 
