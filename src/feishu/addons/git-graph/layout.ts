@@ -80,6 +80,13 @@ export interface MacroKpiSummary {
   branches: number;
 }
 
+export interface BranchRemoteSyncInfo {
+  remoteName: string;
+  ahead: number;
+  behind: number;
+  synced: boolean;
+}
+
 export interface BranchMatrixRow {
   id: string;
   name: string;
@@ -105,6 +112,7 @@ export interface BranchMatrixRow {
   behindUpstream?: number;
   aheadOfDefault?: number;
   behindDefault?: number;
+  remoteSync?: BranchRemoteSyncInfo;
   workflow?: GitGraphWorkflowItem;
   branch?: GitGraphBranchInfo;
 }
@@ -119,8 +127,10 @@ interface InternalNode {
   isExpanded?: boolean;
   capsuleParentSlug?: string;
   capsuleMemberLast?: boolean;
+  hideDuplicateRefs?: boolean;
   primarySha?: string;
   parentShas: string[];
+  explicitParentRowIds?: string[];
   isTrunk: boolean;
   timestampMs: number;
 }
@@ -210,8 +220,89 @@ export function groupWorkflowsForBoard(
   return { needsDecision, active, history };
 }
 
+export interface DeduplicatedBranchesResult {
+  branches: GitGraphBranchInfo[];
+  remoteSyncByBranchName: Map<string, BranchRemoteSyncInfo>;
+}
+
 /**
- * Computes the 4 top-bar macro KPI counters (`Needs Action`, `Active`, `Merged`, `Branches`).
+ * Folds redundant remote tracking mirrors (`origin/<X>`) into their local counterpart `<X>`
+ * so duplicate rows never inflate branch counts or clutter the Branches table.
+ * Remote-only branches (`origin/<Y>` without a local `<Y>`) are preserved as standalone entries.
+ */
+export function deduplicateTrackingBranches(
+  branches: readonly GitGraphBranchInfo[],
+): DeduplicatedBranchesResult {
+  const localByName = new Map<string, GitGraphBranchInfo>();
+  const localByUpstream = new Map<string, GitGraphBranchInfo>();
+
+  for (const branch of branches) {
+    if (branch.kind !== 'remote') {
+      localByName.set(branch.name, branch);
+      if (branch.upstream) {
+        localByUpstream.set(branch.upstream, branch);
+      }
+    }
+  }
+
+  const remoteSyncByBranchName = new Map<string, BranchRemoteSyncInfo>();
+  const foldedRemoteNames = new Set<string>();
+
+  for (const branch of branches) {
+    if (branch.kind !== 'remote') continue;
+    let counterpart = localByUpstream.get(branch.name);
+    if (!counterpart && branch.name.startsWith('origin/')) {
+      const bare = branch.name.slice('origin/'.length);
+      counterpart = localByName.get(bare);
+    }
+    if (!counterpart) continue;
+
+    foldedRemoteNames.add(branch.name);
+    const hasUpstreamCounts =
+      typeof counterpart.aheadOfUpstream === 'number' ||
+      typeof counterpart.behindUpstream === 'number';
+    const ahead = hasUpstreamCounts ? (counterpart.aheadOfUpstream ?? 0) : 0;
+    const behind = hasUpstreamCounts ? (counterpart.behindUpstream ?? 0) : 0;
+    const synced = hasUpstreamCounts
+      ? ahead === 0 && behind === 0 && counterpart.headSha === branch.headSha
+      : counterpart.headSha === branch.headSha;
+
+    remoteSyncByBranchName.set(counterpart.name, {
+      remoteName: branch.name,
+      ahead,
+      behind,
+      synced,
+    });
+  }
+
+  // Also capture upstream sync info when a local branch tracks an upstream not listed separately
+  for (const branch of branches) {
+    if (branch.kind === 'remote' || !branch.upstream) continue;
+    if (remoteSyncByBranchName.has(branch.name)) continue;
+    if (
+      typeof branch.aheadOfUpstream === 'number' ||
+      typeof branch.behindUpstream === 'number'
+    ) {
+      const ahead = branch.aheadOfUpstream ?? 0;
+      const behind = branch.behindUpstream ?? 0;
+      remoteSyncByBranchName.set(branch.name, {
+        remoteName: branch.upstream,
+        ahead,
+        behind,
+        synced: ahead === 0 && behind === 0,
+      });
+    }
+  }
+
+  return {
+    branches: branches.filter((b) => !foldedRemoteNames.has(b.name)),
+    remoteSyncByBranchName,
+  };
+}
+
+/**
+ * Computes the 4 top-bar macro KPI counters (`Needs Action`, `Active`, `Merged`, `Branches`),
+ * using deduplicated branches so identical `origin/<X>` tracking mirrors never inflate counts.
  */
 export function computeMacroKpiSummary(snapshot: GitGraphSnapshot): MacroKpiSummary {
   let needsAction = 0;
@@ -234,12 +325,23 @@ export function computeMacroKpiSummary(snapshot: GitGraphSnapshot): MacroKpiSumm
     }
   }
 
+  const { branches: dedupedBranches } = deduplicateTrackingBranches(snapshot.branches);
+  const coveredBranchNames = new Set(dedupedBranches.map((b) => b.name));
+  let unbranchedActiveWorkflows = 0;
+  for (const wf of snapshot.workflows) {
+    if (!wf.isActive || isHistoryStage(wf.stage)) continue;
+    const wfBranch = wf.branch ?? `specovo/${wf.slug}`;
+    if (!coveredBranchNames.has(wfBranch)) {
+      unbranchedActiveWorkflows += 1;
+    }
+  }
+
   return {
     needsAction,
     hasUrgentNeedsAction,
     active,
     merged,
-    branches: snapshot.branches.length,
+    branches: dedupedBranches.length + unbranchedActiveWorkflows,
   };
 }
 
@@ -644,7 +746,7 @@ export function computeGraphLayout(
     const capsule = capsuleByHeadSha.get(commit.sha);
     if (capsule) {
       const isExpanded =
-        capsule.constituentCommits.length > 1 &&
+        capsule.constituentCommits.length >= 1 &&
         options.expandedCapsules.has(capsule.workflow.slug);
       const capsuleId = `capsule:${capsule.workflow.slug}`;
       const isTrunk = capsule.constituentCommits.some((c) => trunkShas.has(c.sha));
@@ -667,6 +769,7 @@ export function computeGraphLayout(
           timestampMs: parseTimestampMs(commit.timestamp),
         });
       } else {
+        const firstChildId = `commit:${commit.sha}`;
         nodes.push({
           id: capsuleId,
           kind: 'capsule',
@@ -675,14 +778,17 @@ export function computeGraphLayout(
           constituentCommits: capsule.constituentCommits,
           isExpanded: true,
           primarySha: commit.sha,
-          parentShas: commit.parents,
+          parentShas: [],
+          explicitParentRowIds: [firstChildId],
           isTrunk,
           timestampMs: parseTimestampMs(commit.timestamp),
         });
-        const expandedMembers = capsule.constituentCommits.filter((m) => m.sha !== commit.sha);
+        const expandedMembers = capsule.constituentCommits;
         expandedMembers.forEach((member, memberIdx) => {
           const memberId = `commit:${member.sha}`;
-          rowIdBySha.set(member.sha, memberId);
+          if (member.sha !== commit.sha) {
+            rowIdBySha.set(member.sha, memberId);
+          }
           nodes.push({
             id: memberId,
             kind: 'commit',
@@ -690,6 +796,7 @@ export function computeGraphLayout(
             workflow: capsule.workflow,
             capsuleParentSlug: capsule.workflow.slug,
             capsuleMemberLast: memberIdx === expandedMembers.length - 1,
+            hideDuplicateRefs: member.sha === commit.sha,
             primarySha: member.sha,
             parentShas: member.parents,
             isTrunk: trunkShas.has(member.sha),
@@ -728,6 +835,7 @@ export function computeGraphLayout(
           timestampMs: parseTimestampMs(commit.timestamp),
         });
       } else {
+        const firstChildId = `commit:${commit.sha}`;
         nodes.push({
           id,
           kind: 'worktree',
@@ -737,14 +845,17 @@ export function computeGraphLayout(
           isVirtualTip: false,
           isExpanded: true,
           primarySha: commit.sha,
-          parentShas: commit.parents,
+          parentShas: [],
+          explicitParentRowIds: [firstChildId],
           isTrunk: false,
           timestampMs: parseTimestampMs(commit.timestamp),
         });
-        const expandedMembers = activeMacro.constituentCommits.filter((m) => m.sha !== commit.sha);
+        const expandedMembers = activeMacro.constituentCommits;
         expandedMembers.forEach((member, memberIdx) => {
           const memberId = `commit:${member.sha}`;
-          rowIdBySha.set(member.sha, memberId);
+          if (member.sha !== commit.sha) {
+            rowIdBySha.set(member.sha, memberId);
+          }
           nodes.push({
             id: memberId,
             kind: 'commit',
@@ -752,6 +863,7 @@ export function computeGraphLayout(
             workflow: wf,
             capsuleParentSlug: wf.slug,
             capsuleMemberLast: memberIdx === expandedMembers.length - 1,
+            hideDuplicateRefs: member.sha === commit.sha,
             primarySha: member.sha,
             parentShas: member.parents,
             isTrunk: false,
@@ -783,6 +895,11 @@ export function computeGraphLayout(
   const nodeParentRowIds = new Map<string, string[]>();
   const nodeDanglingParent = new Map<string, boolean>();
   for (const node of nodes) {
+    if (node.explicitParentRowIds) {
+      nodeParentRowIds.set(node.id, [...node.explicitParentRowIds]);
+      nodeDanglingParent.set(node.id, false);
+      continue;
+    }
     const parents: string[] = [];
     let dangling = false;
     for (const pSha of node.parentShas) {
@@ -812,15 +929,15 @@ export function computeGraphLayout(
       commit: node.commit,
       workflow: node.workflow,
       constituentCommits: node.constituentCommits,
-      branches: sha ? (branchesBySha.get(sha) ?? []) : [],
-      tags: sha ? (tagsBySha.get(sha) ?? []) : [],
+      branches: sha && !node.hideDuplicateRefs ? (branchesBySha.get(sha) ?? []) : [],
+      tags: sha && !node.hideDuplicateRefs ? (tagsBySha.get(sha) ?? []) : [],
       parentRowIds: nodeParentRowIds.get(node.id) ?? [],
       danglingParent: nodeDanglingParent.get(node.id) ?? false,
     };
   });
 
   const activeCount = activeWorkflows.length;
-  const branchCount = snapshot.branches.length;
+  const branchCount = deduplicateTrackingBranches(snapshot.branches).branches.length;
   const workflowCount = snapshot.workflows.length;
 
   let filteredRows = rawRows;
@@ -1089,7 +1206,11 @@ export function buildBranchMatrix(
     });
   }
 
-  const sortedBranches = [...snapshot.branches]
+  const { branches: dedupedBranches, remoteSyncByBranchName } = deduplicateTrackingBranches(
+    snapshot.branches,
+  );
+
+  const sortedBranches = [...dedupedBranches]
     .filter((b) => !coveredBranchNames.has(b.name))
     .sort((a, b) => {
       if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
@@ -1103,33 +1224,34 @@ export function buildBranchMatrix(
     const wf =
       (branch.workflowSlug ? workflowBySlug.get(branch.workflowSlug) : undefined) ??
       workflowByBranch.get(branch.name);
+    const remoteSync = remoteSyncByBranchName.get(branch.name);
 
     const hasDefaultDivergence =
       !branch.isDefault &&
       (typeof branch.aheadOfDefault === 'number' || typeof branch.behindDefault === 'number');
 
     const aheadCount = branch.isDefault
-      ? branch.aheadOfUpstream
+      ? (remoteSync?.ahead ?? branch.aheadOfUpstream)
       : hasDefaultDivergence
         ? branch.aheadOfDefault
         : branch.aheadOfUpstream;
     const behindCount = branch.isDefault
-      ? branch.behindUpstream
+      ? (remoteSync?.behind ?? branch.behindUpstream)
       : hasDefaultDivergence
         ? branch.behindDefault
         : branch.behindUpstream;
 
     const derivedStatus = deriveBranchDivergenceStatus(aheadCount, behindCount);
     const mergeStatus: MatrixReadinessStatus | undefined = branch.isDefault
-      ? derivedStatus
+      ? (remoteSync?.synced ? 'up_to_date' : derivedStatus)
       : wf?.mergeReadiness?.status ?? derivedStatus;
 
     const targetBranch = branch.isDefault
-      ? branch.upstream
+      ? (remoteSync?.remoteName ?? branch.upstream)
       : hasDefaultDivergence
         ? snapshot.defaultBranch
         : branch.kind === 'remote'
-          ? undefined
+          ? snapshot.defaultBranch
           : branch.upstream ?? snapshot.defaultBranch;
 
     rows.push({
@@ -1152,11 +1274,12 @@ export function buildBranchMatrix(
       dirtyFileCount: wf?.dirtyFileCount,
       updatedAt: commit?.timestamp ?? wf?.updatedAt,
       latestSubject: commit?.subject,
-      upstream: branch.upstream,
-      aheadOfUpstream: branch.aheadOfUpstream,
-      behindUpstream: branch.behindUpstream,
+      upstream: remoteSync?.remoteName ?? branch.upstream,
+      aheadOfUpstream: remoteSync?.ahead ?? branch.aheadOfUpstream,
+      behindUpstream: remoteSync?.behind ?? branch.behindUpstream,
       aheadOfDefault: branch.aheadOfDefault,
       behindDefault: branch.behindDefault,
+      remoteSync,
       workflow: wf,
       branch,
     });

@@ -1,4 +1,8 @@
-import { initializeHostBridge, type HostBridge } from './blockit-bridge.js';
+import {
+  detectPreferredLocale,
+  initializeHostBridge,
+  type HostBridge,
+} from './blockit-bridge.js';
 import {
   copyTextToClipboard,
   el,
@@ -22,7 +26,6 @@ import {
 } from './layout.js';
 import {
   isSafeExternalUrl,
-  type FilterMode,
   type GitGraphBranchInfo,
   type GitGraphCommitNode,
   type GitGraphFileChange,
@@ -112,21 +115,17 @@ interface CopyStrings {
   kpiActive: string;
   kpiMerged: string;
   kpiBranches: string;
+  kpiJumpNeedsAction: string;
+  kpiJumpActive: string;
+  kpiJumpMerged: string;
+  kpiJumpBranches: string;
   tabTopology: string;
   tabBoard: string;
   tabBranches: string;
-  filterAll: string;
-  filterActive: string;
-  filterBranches: string;
-  filterWorkflows: string;
   searchLabel: string;
   searchPlaceholder: string;
   clearSearch: string;
   dagHeading: string;
-  legendTrunk: string;
-  legendActive: string;
-  legendCapsule: string;
-  legendBranch: string;
   boardNeedsDecision: string;
   boardActive: string;
   boardHistory: string;
@@ -136,15 +135,30 @@ interface CopyStrings {
   commitsCount: (n: number) => string;
   dirtyFiles: (n: number) => string;
   fastForward: string;
+  fastForwardShort: string;
   cleanMerge: string;
   upToDate: string;
+  syncedStatus: string;
   diverged: string;
   behind: string;
+  noCommitsYet: string;
+  noCommitsYetShort: string;
+  behindTargetBy: (target: string, n: number) => string;
+  aheadSummary: (n: number) => string;
+  behindSummary: (n: number) => string;
   conflictFiles: (n: number) => string;
+  conflictShort: (n: number) => string;
   statusUnknown: string;
   overlapWith: (slugs: string[]) => string;
   vsDefaultBranch: (branch: string) => string;
   vsUpstreamLabel: string;
+  defaultBranchLabel: string;
+  defaultBadge: string;
+  originSyncedBadge: string;
+  remoteOnly: string;
+  vsOriginSync: (ahead: number, behind: number) => string;
+  mergedIntoTitle: (target: string) => string;
+  syncedWithRemoteTitle: (remote: string) => string;
   emptyRepoTitle: string;
   emptyRepoBody: string;
   waitingHostTitle: string;
@@ -154,12 +168,9 @@ interface CopyStrings {
   truncatedHistoryNotice: string;
   matrixCaption: string;
   colBranch: string;
-  colRoute: string;
-  colAheadBehind: string;
-  colReadiness: string;
+  colTargetBase: string;
+  colStatusDivergence: string;
   colUpdated: string;
-  colAction: string;
-  inspect: string;
   closeDrawer: string;
   mergeDecisionHeading: string;
   copyMergePrompt: string;
@@ -175,6 +186,7 @@ interface CopyStrings {
   stageLabel: string;
   coderReviewerLabel: string;
   baseTargetLabel: string;
+  targetBranchLabel: string;
   authorLabel: string;
   commitShaLabel: string;
   copySha: string;
@@ -196,21 +208,17 @@ const I18N: Record<UiLocale, CopyStrings> = {
     kpiActive: 'Active',
     kpiMerged: 'Merged',
     kpiBranches: 'Branches',
+    kpiJumpNeedsAction: 'Jump to Needs Decision on Board',
+    kpiJumpActive: 'Jump to Active workflows on Board',
+    kpiJumpMerged: 'Jump to History on Board',
+    kpiJumpBranches: 'Open Branches view',
     tabTopology: 'Topology',
     tabBoard: 'Board',
     tabBranches: 'Branches',
-    filterAll: 'All',
-    filterActive: 'Active',
-    filterBranches: 'Branches',
-    filterWorkflows: 'Workflows',
     searchLabel: 'Filter workflows, branches, commits, or files',
     searchPlaceholder: 'Filter workflows, branches…',
     clearSearch: 'Clear search',
-    dagHeading: 'Macro Workflow & Branch Topology',
-    legendTrunk: 'Trunk',
-    legendActive: 'Active workflow',
-    legendCapsule: 'Merged capsule',
-    legendBranch: 'Branch',
+    dagHeading: 'Workflow & Branch Topology',
     boardNeedsDecision: 'Needs Decision',
     boardActive: 'Active',
     boardHistory: 'History',
@@ -220,30 +228,42 @@ const I18N: Record<UiLocale, CopyStrings> = {
     commitsCount: (n) => (n === 1 ? '1 commit' : `${n} commits`),
     dirtyFiles: (n) => `${n} dirty`,
     fastForward: 'Fast-Forward Ready',
+    fastForwardShort: 'Fast-Forward',
     cleanMerge: 'Clean Merge',
     upToDate: 'Up to Date',
+    syncedStatus: 'Synced',
     diverged: 'Diverged',
     behind: 'Behind',
+    noCommitsYet: 'No commits yet',
+    noCommitsYetShort: 'No commits yet',
+    behindTargetBy: (target, n) => `Behind ${target} by ${n}`,
+    aheadSummary: (n) => `+${n} ahead`,
+    behindSummary: (n) => `-${n} behind`,
     conflictFiles: (n) => (n === 1 ? '1 Conflict File' : `${n} Conflict Files`),
+    conflictShort: (n) => (n === 1 ? '1 Conflict' : `${n} Conflicts`),
     statusUnknown: 'Precheck pending',
-    overlapWith: (slugs) => `Overlaps with ${slugs.join(', ')}`,
+    overlapWith: (slugs) => `Overlaps ${slugs.join(', ')}`,
     vsDefaultBranch: (branch) => `vs ${branch}`,
     vsUpstreamLabel: 'Upstream sync',
+    defaultBranchLabel: 'Default branch',
+    defaultBadge: 'default',
+    originSyncedBadge: 'origin synced',
+    remoteOnly: 'Remote only',
+    vsOriginSync: (ahead, behind) => `↑${ahead} / ↓${behind} vs origin`,
+    mergedIntoTitle: (target) => `Merged into ${target}`,
+    syncedWithRemoteTitle: (remote) => `Synced with ${remote}`,
     emptyRepoTitle: 'Repository has no commits yet',
     emptyRepoBody: 'Make your first commit or start a SpecOvO workflow in Feishu to populate the Project Board.',
     waitingHostTitle: 'Waiting for Project Board sync',
     waitingHostBody: 'SpecOvO will populate the Project Board automatically once workflow state is synchronized.',
     emptyFilterTitle: 'No matching workflows, branches, or commits',
-    emptyFilterBody: 'Try clearing the search query or switching back to the All filter.',
+    emptyFilterBody: 'Try clearing the search query to see all workflows, branches, and commits.',
     truncatedHistoryNotice: 'Showing recent history alongside all active workflows and branches within Feishu Cloud Docs payload limits.',
     matrixCaption: 'Branch divergence and merge-readiness matrix',
     colBranch: 'Branch',
-    colRoute: 'Route',
-    colAheadBehind: 'Divergence',
-    colReadiness: 'Merge Readiness & Overlaps',
+    colTargetBase: 'Target / Base',
+    colStatusDivergence: 'Status & Divergence',
     colUpdated: 'Updated',
-    colAction: 'Inspect',
-    inspect: 'Inspect',
     closeDrawer: 'Close details',
     mergeDecisionHeading: 'Merge Decision & Readiness',
     copyMergePrompt: 'Copy Merge Instruction',
@@ -259,6 +279,7 @@ const I18N: Record<UiLocale, CopyStrings> = {
     stageLabel: 'Stage',
     coderReviewerLabel: 'Coder / Reviewer',
     baseTargetLabel: 'Base → Target',
+    targetBranchLabel: 'Target Branch',
     authorLabel: 'Author',
     commitShaLabel: 'Commit SHA',
     copySha: 'Copy SHA',
@@ -278,21 +299,17 @@ const I18N: Record<UiLocale, CopyStrings> = {
     kpiActive: '进行中',
     kpiMerged: '已合并',
     kpiBranches: '分支',
+    kpiJumpNeedsAction: '跳转到看板中的待决策项',
+    kpiJumpActive: '跳转到看板中的进行中工作流',
+    kpiJumpMerged: '跳转到看板中的历史归档',
+    kpiJumpBranches: '查看分支对比视图',
     tabTopology: '拓扑图',
     tabBoard: '看板',
     tabBranches: '分支矩阵',
-    filterAll: '全部',
-    filterActive: '进行中',
-    filterBranches: '分支',
-    filterWorkflows: '工作流',
     searchLabel: '搜索工作流、分支、提交或文件路径',
     searchPlaceholder: '搜索工作流、分支或文件…',
     clearSearch: '清空搜索',
-    dagHeading: '宏观工作流与分支拓扑',
-    legendTrunk: '主干',
-    legendActive: '活跃工作流',
-    legendCapsule: '已合并胶囊',
-    legendBranch: '分支',
+    dagHeading: '工作流与分支拓扑',
     boardNeedsDecision: '待决策',
     boardActive: '进行中',
     boardHistory: '历史归档',
@@ -302,30 +319,42 @@ const I18N: Record<UiLocale, CopyStrings> = {
     commitsCount: (n) => `${n} 个提交`,
     dirtyFiles: (n) => `${n} 未提交`,
     fastForward: '可快进合并',
+    fastForwardShort: '可快进',
     cleanMerge: '无冲突可合并',
     upToDate: '已同步最新',
+    syncedStatus: '已同步',
     diverged: '已分叉',
-    behind: '落后主干',
+    behind: '落后目标',
+    noCommitsYet: '暂无代码提交',
+    noCommitsYetShort: '暂无提交',
+    behindTargetBy: (target, n) => `落后 ${target} ${n} 个提交`,
+    aheadSummary: (n) => `领先 +${n}`,
+    behindSummary: (n) => `落后 -${n}`,
     conflictFiles: (n) => `${n} 个冲突文件`,
+    conflictShort: (n) => `${n} 个冲突`,
     statusUnknown: '待预检',
     overlapWith: (slugs) => `与 ${slugs.join(', ')} 重叠`,
-    vsDefaultBranch: (branch) => `相对 ${branch}`,
+    vsDefaultBranch: (branch) => `对比 ${branch}`,
     vsUpstreamLabel: '上游同步',
+    defaultBranchLabel: '默认主干',
+    defaultBadge: '默认',
+    originSyncedBadge: '已同步远端',
+    remoteOnly: '仅远端',
+    vsOriginSync: (ahead, behind) => `相对远端 ↑${ahead} / ↓${behind}`,
+    mergedIntoTitle: (target) => `已合并到 ${target}`,
+    syncedWithRemoteTitle: (remote) => `已与 ${remote} 同步`,
     emptyRepoTitle: '当前仓库暂无提交记录',
     emptyRepoBody: '完成首次提交或在飞书群中启动 SpecOvO 工作流后，此处将自动呈现项目看板。',
     waitingHostTitle: '等待项目看板同步',
     waitingHostBody: 'SpecOvO 完成状态同步后，此处将自动呈现最新项目进度与分支拓扑。',
     emptyFilterTitle: '没有匹配的工作流、分支或提交',
-    emptyFilterBody: '请尝试清空搜索关键词，或切换回“全部”过滤条件。',
+    emptyFilterBody: '请尝试清空搜索关键词以查看全部工作流、分支和提交。',
     truncatedHistoryNotice: '为满足飞书文档块体积限制，已优先保留全部活跃工作流、分支与近期提交。',
     matrixCaption: '全部分支与工作流合并就绪度对比矩阵',
     colBranch: '分支',
-    colRoute: '路径',
-    colAheadBehind: '领先 / 落后',
-    colReadiness: '合并就绪度与重叠',
+    colTargetBase: '目标 / 基准',
+    colStatusDivergence: '状态与差异',
     colUpdated: '更新时间',
-    colAction: '详情',
-    inspect: '查看',
     closeDrawer: '关闭详情',
     mergeDecisionHeading: '合并决策与冲突预检',
     copyMergePrompt: '复制合并指令',
@@ -341,6 +370,7 @@ const I18N: Record<UiLocale, CopyStrings> = {
     stageLabel: '阶段',
     coderReviewerLabel: '编码 / 评审',
     baseTargetLabel: '基准 → 目标',
+    targetBranchLabel: '目标分支',
     authorLabel: '作者',
     commitShaLabel: '提交 SHA',
     copySha: '复制 SHA',
@@ -385,14 +415,20 @@ function mergeReadinessBadge(
   status: MatrixReadinessStatus | undefined,
   conflictCount: number,
   t: CopyStrings,
+  compact = false,
 ): { label: string; className: string } {
   switch (status) {
     case 'fast_forward':
-      return { label: t.fastForward, className: 'pill-emerald' };
+      return { label: compact ? t.fastForwardShort : t.fastForward, className: 'pill-emerald' };
     case 'clean':
       return { label: t.cleanMerge, className: 'pill-emerald' };
     case 'conflict':
-      return { label: t.conflictFiles(Math.max(1, conflictCount)), className: 'pill-rose' };
+      return {
+        label: compact
+          ? t.conflictShort(Math.max(1, conflictCount))
+          : t.conflictFiles(Math.max(1, conflictCount)),
+        className: 'pill-rose',
+      };
     case 'up_to_date':
       return { label: t.upToDate, className: 'pill-slate' };
     case 'diverged':
@@ -402,6 +438,53 @@ function mergeReadinessBadge(
     default:
       return { label: t.statusUnknown, className: 'pill-slate' };
   }
+}
+
+interface DedupedRowBranchChip {
+  branch: GitGraphBranchInfo;
+  syncedRemoteName?: string;
+}
+
+function dedupeRowBranchChips(branches: readonly GitGraphBranchInfo[]): DedupedRowBranchChip[] {
+  const localByName = new Map<string, GitGraphBranchInfo>();
+  const localByUpstream = new Map<string, GitGraphBranchInfo>();
+  for (const b of branches) {
+    if (b.kind !== 'remote') {
+      localByName.set(b.name, b);
+      if (b.upstream) localByUpstream.set(b.upstream, b);
+    }
+  }
+
+  const syncedRemoteByLocal = new Map<string, string>();
+  const hiddenRemotes = new Set<string>();
+  for (const b of branches) {
+    if (b.kind !== 'remote') continue;
+    let local = localByUpstream.get(b.name);
+    if (!local && b.name.startsWith('origin/')) {
+      local = localByName.get(b.name.slice('origin/'.length));
+    }
+    if (local) {
+      hiddenRemotes.add(b.name);
+      syncedRemoteByLocal.set(local.name, b.name);
+    }
+  }
+
+  return branches
+    .filter((b) => !hiddenRemotes.has(b.name))
+    .map((branch) => ({
+      branch,
+      syncedRemoteName: syncedRemoteByLocal.get(branch.name),
+    }));
+}
+
+function hasWorkflowAuthoredCommits(
+  wf: GitGraphWorkflowItem,
+  rowCommit?: GitGraphCommitNode,
+): boolean {
+  if ((wf.mergeReadiness?.aheadCount ?? 0) > 0) return true;
+  if (wf.spanCommitShas.length > 0 && wf.headSha && wf.headSha !== wf.baseSha) return true;
+  if (rowCommit && wf.headSha && wf.headSha !== wf.baseSha) return true;
+  return false;
 }
 
 function laneStrokeColor(colorIndex: number): string {
@@ -420,14 +503,13 @@ export class GitGraphApp {
   private currentLayout: GraphLayoutResult | null = null;
 
   private viewMode: ViewMode = 'topology';
-  private filterMode: FilterMode = 'all';
   private searchQuery = '';
   private readonly expandedCapsules = new Set<string>();
   private selectedItem: SelectedItem | null = null;
 
   private themePreference: ThemePreference = 'auto';
   private hostDarkMode = false;
-  private locale: UiLocale = 'en-US';
+  private locale: UiLocale = detectPreferredLocale();
   private isFullscreen = false;
   private isSyncPulsing = false;
   private syncPulseTimer: number | null = null;
@@ -435,6 +517,7 @@ export class GitGraphApp {
   // Persistent DOM anchors (preserved across live updates)
   private readonly liveRegion: HTMLElement;
   private readonly topbarHost: HTMLElement;
+  private readonly workspaceSplit: HTMLElement;
   private readonly mainHost: HTMLElement;
   private readonly drawerDialog: HTMLDialogElement;
   private searchInputEl: HTMLInputElement | null = null;
@@ -448,6 +531,7 @@ export class GitGraphApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
+    document.documentElement.lang = this.locale === 'zh-CN' ? 'zh-CN' : 'en';
     this.liveRegion = el('div', {
       className: 'visually-hidden',
       role: 'status',
@@ -458,9 +542,14 @@ export class GitGraphApp {
     this.mainHost = el('main', { className: 'main-content' });
     this.drawerDialog = el('dialog', {
       className: 'detail-drawer',
-      closedby: 'any',
       'aria-labelledby': 'drawer-title',
     });
+    this.workspaceSplit = el(
+      'div',
+      { className: 'workspace-split' },
+      this.mainHost,
+      this.drawerDialog,
+    );
 
     this.setupDialogBehavior();
     this.setupGlobalKeyboard();
@@ -468,8 +557,7 @@ export class GitGraphApp {
     this.root.replaceChildren(
       this.liveRegion,
       this.topbarHost,
-      this.mainHost,
-      this.drawerDialog,
+      this.workspaceSplit,
     );
   }
 
@@ -584,6 +672,125 @@ export class GitGraphApp {
     this.renderMain();
   }
 
+  private jumpToBoardSection(section: 'needs-decision' | 'active' | 'history'): void {
+    const changed = this.viewMode !== 'board';
+    this.viewMode = 'board';
+    if (changed) {
+      this.renderTopbar();
+      this.renderMain();
+    }
+    requestAnimationFrame(() => {
+      const target =
+        this.mainHost.querySelector<HTMLElement>(`[data-board-section="${section}"]`) ??
+        this.mainHost.querySelector<HTMLElement>('.board-view');
+      if (!target) return;
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      target.classList.remove('is-jump-highlight');
+      void target.offsetWidth;
+      target.classList.add('is-jump-highlight');
+      window.setTimeout(() => {
+        target.classList.remove('is-jump-highlight');
+      }, 1200);
+    });
+  }
+
+  private renderBranchHeadChip(
+    branch: GitGraphBranchInfo,
+    syncedRemoteName?: string,
+  ): HTMLElement {
+    const t = this.t;
+    const chipClass = branch.isDefault
+      ? 'branch-chip is-default mono'
+      : branch.kind === 'remote'
+        ? 'branch-chip is-remote mono'
+        : branch.kind === 'workflow'
+          ? 'branch-chip is-workflow mono'
+          : 'branch-chip is-local mono';
+    const title = syncedRemoteName
+      ? `${branch.name} · ${t.syncedWithRemoteTitle(syncedRemoteName)}`
+      : branch.name;
+    return el(
+      'span',
+      {
+        className: chipClass,
+        title,
+        dataset: { branchChip: branch.name },
+      },
+      icon('git-branch', 11),
+      branch.name,
+      syncedRemoteName
+        ? el('span', {
+            className: 'branch-sync-dot',
+            'aria-hidden': 'true',
+            title: t.syncedWithRemoteTitle(syncedRemoteName),
+          })
+        : null,
+    );
+  }
+
+  private renderWorkflowReadinessPills(
+    wf: GitGraphWorkflowItem,
+    targetBranch: string,
+    includeIcons = true,
+  ): HTMLElement[] {
+    const t = this.t;
+    const readiness = wf.mergeReadiness;
+    const hasConflict = readiness?.status === 'conflict';
+    const ahead = readiness?.aheadCount ?? 0;
+    const behind = readiness?.behindCount ?? 0;
+
+    if (ahead === 0 && !hasConflict) {
+      if (behind > 0) {
+        return [
+          el('span', {
+            className: 'pill pill-amber',
+            text: t.behindTargetBy(targetBranch, behind),
+          }),
+        ];
+      }
+      return [
+        el('span', {
+          className: 'pill pill-slate',
+          text: t.noCommitsYet,
+        }),
+      ];
+    }
+
+    const pills: HTMLElement[] = [];
+    if (readiness) {
+      pills.push(
+        el('span', {
+          className: 'pill mono',
+          text: `+${ahead} / -${behind}`,
+        }),
+      );
+      const badge = mergeReadinessBadge(
+        readiness.status,
+        readiness.conflictFiles.length,
+        t,
+      );
+      pills.push(
+        el(
+          'span',
+          { className: `pill ${badge.className}` },
+          includeIcons
+            ? icon(readiness.status === 'conflict' ? 'alert-triangle' : 'check-circle', 11)
+            : null,
+          badge.label,
+        ),
+      );
+      if (readiness.overlappingSlugs.length > 0) {
+        pills.push(
+          el('span', {
+            className: 'pill pill-amber',
+            text: t.overlapWith(readiness.overlappingSlugs),
+          }),
+        );
+      }
+    }
+    return pills;
+  }
+
   private renderReviewDocLink(
     url: string | undefined,
     extraClass?: string,
@@ -614,31 +821,10 @@ export class GitGraphApp {
   }
 
   private setupDialogBehavior(): void {
-    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      const isOutside = (e: PointerEvent): boolean => {
-        const rect = this.drawerDialog.getBoundingClientRect();
-        return (
-          e.clientX < rect.left ||
-          e.clientX > rect.right ||
-          e.clientY < rect.top ||
-          e.clientY > rect.bottom
-        );
-      };
-      let pressedOutside = false;
-      this.drawerDialog.addEventListener('pointerdown', (e) => {
-        pressedOutside = isOutside(e);
-      });
-      this.drawerDialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && isOutside(e) && this.drawerDialog.open) {
-          this.drawerDialog.close();
-        }
-        pressedOutside = false;
-      });
-    }
-
     this.drawerDialog.addEventListener('close', () => {
       this.drawerDialog.returnValue = '';
       this.selectedItem = null;
+      this.workspaceSplit.classList.remove('has-drawer-open');
       this.updateSelectedRowStyles();
       const trigger = this.lastTriggerEl;
       const selector = this.lastTriggerSelector;
@@ -660,6 +846,12 @@ export class GitGraphApp {
         target instanceof HTMLInputElement ||
         target instanceof HTMLTextAreaElement ||
         Boolean(target?.isContentEditable);
+
+      if (event.key === 'Escape' && this.drawerDialog.open) {
+        event.preventDefault();
+        this.drawerDialog.close();
+        return;
+      }
 
       if (event.key === '/' && !isEditable && !this.drawerDialog.open) {
         event.preventDefault();
@@ -766,8 +958,9 @@ export class GitGraphApp {
         {
           type: 'button',
           className: `kpi-pill ${needsActionTone}`,
+          title: t.kpiJumpNeedsAction,
           dataset: { kpi: 'needs-action' },
-          on: { click: () => this.setViewMode('board') },
+          on: { click: () => this.jumpToBoardSection('needs-decision') },
         },
         el('span', { className: 'kpi-label', text: t.kpiNeedsAction }),
         el('span', { className: 'kpi-value tabular', text: String(kpi.needsAction) }),
@@ -777,8 +970,9 @@ export class GitGraphApp {
         {
           type: 'button',
           className: `kpi-pill ${kpi.active > 0 ? 'is-blue' : 'is-neutral'}`,
+          title: t.kpiJumpActive,
           dataset: { kpi: 'active' },
-          on: { click: () => this.setViewMode('board') },
+          on: { click: () => this.jumpToBoardSection('active') },
         },
         el('span', { className: 'kpi-label', text: t.kpiActive }),
         el('span', { className: 'kpi-value tabular', text: String(kpi.active) }),
@@ -788,8 +982,9 @@ export class GitGraphApp {
         {
           type: 'button',
           className: `kpi-pill ${kpi.merged > 0 ? 'is-emerald' : 'is-neutral'}`,
+          title: t.kpiJumpMerged,
           dataset: { kpi: 'merged' },
-          on: { click: () => this.setViewMode('board') },
+          on: { click: () => this.jumpToBoardSection('history') },
         },
         el('span', { className: 'kpi-label', text: t.kpiMerged }),
         el('span', { className: 'kpi-value tabular', text: String(kpi.merged) }),
@@ -799,6 +994,7 @@ export class GitGraphApp {
         {
           type: 'button',
           className: 'kpi-pill is-neutral',
+          title: t.kpiJumpBranches,
           dataset: { kpi: 'branches' },
           on: { click: () => this.setViewMode('branches') },
         },
@@ -812,6 +1008,7 @@ export class GitGraphApp {
       {
         type: 'button',
         className: 'icon-btn',
+        title: this.locale === 'zh-CN' ? 'Switch to English' : '切换为中文',
         'aria-label': this.locale === 'zh-CN' ? 'Switch to English' : '切换为中文',
         on: {
           click: () => {
@@ -910,7 +1107,7 @@ export class GitGraphApp {
         id: 'tab-branches',
         label: t.tabBranches,
         iconName: 'table',
-        count: snap?.branches.length,
+        count: snap ? kpi.branches : undefined,
       },
     ];
 
@@ -1087,14 +1284,8 @@ export class GitGraphApp {
 
   private renderTopologyPanel(snap: GitGraphSnapshot): HTMLElement {
     const t = this.t;
-    const allCounts = computeGraphLayout(snap, {
-      filterMode: 'all',
-      searchQuery: '',
-      expandedCapsules: this.expandedCapsules,
-    }).counts;
-
     const layout = computeGraphLayout(snap, {
-      filterMode: this.filterMode,
+      filterMode: 'all',
       searchQuery: this.searchQuery,
       expandedCapsules: this.expandedCapsules,
     });
@@ -1103,59 +1294,10 @@ export class GitGraphApp {
     this.dagEdgeEls = [];
     this.dagNodeEls = new Map();
 
-    const filterGroup = el(
-      'div',
-      { className: 'filter-pills', role: 'group', 'aria-label': 'Topology filter' },
-      ...([
-        ['all', t.filterAll, allCounts.all],
-        ['active', t.filterActive, allCounts.active],
-        ['branches', t.filterBranches, allCounts.branches],
-        ['workflows', t.filterWorkflows, allCounts.workflows],
-      ] as const).map(([mode, label, count]) =>
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'filter-pill-btn',
-            'aria-pressed': String(this.filterMode === mode),
-            dataset: { filterMode: mode },
-            on: {
-              click: () => {
-                this.filterMode = mode;
-                this.renderMain();
-              },
-            },
-          },
-          label,
-          el('span', { className: 'seg-count tabular', text: String(count) }),
-        ),
-      ),
-    );
-
-    const header = el(
-      'div',
-      { className: 'dag-panel-header' },
-      el(
-        'div',
-        { className: 'dag-header-left' },
-        el('span', { className: 'dag-header-title', text: `${t.dagHeading}` }),
-        filterGroup,
-      ),
-      el(
-        'div',
-        { className: 'dag-legend', 'aria-hidden': 'true' },
-        el('span', { className: 'legend-item' }, el('span', { className: 'legend-dot trunk' }), t.legendTrunk),
-        el('span', { className: 'legend-item' }, el('span', { className: 'legend-dot worktree' }), t.legendActive),
-        el('span', { className: 'legend-item' }, el('span', { className: 'legend-dot branch' }), t.legendBranch),
-        el('span', { className: 'legend-item' }, el('span', { className: 'legend-dot capsule' }), t.legendCapsule),
-      ),
-    );
-
     if (layout.rows.length === 0) {
       return el(
         'section',
         { className: 'surface-panel dag-panel' },
-        header,
         el(
           'div',
           { className: 'empty-state' },
@@ -1305,7 +1447,7 @@ export class GitGraphApp {
         )
       : null;
 
-    return el('section', { className: 'surface-panel dag-panel' }, header, stage, footer);
+    return el('section', { className: 'surface-panel dag-panel' }, stage, footer);
   }
 
   private renderDagRow(row: GraphRow): HTMLElement {
@@ -1336,13 +1478,10 @@ export class GitGraphApp {
       const targetBranch =
         readiness?.targetBranch ?? wf.targetBranch ?? wf.baseRef ?? this.snapshot?.defaultBranch ?? 'main';
       const branchLabel = wf.branch ?? `specovo/${wf.slug}`;
-      const badge = mergeReadinessBadge(
-        readiness?.status,
-        readiness?.conflictFiles.length ?? 0,
-        t,
-      );
-      const shortSha =
-        row.commit?.shortSha ?? (wf.headSha ? wf.headSha.slice(0, 7) : undefined);
+      const authored = hasWorkflowAuthoredCommits(wf, row.commit);
+      const shortSha = authored
+        ? (row.commit?.shortSha ?? (wf.headSha ? wf.headSha.slice(0, 7) : undefined))
+        : undefined;
 
       const topLine = el(
         'div',
@@ -1380,24 +1519,7 @@ export class GitGraphApp {
           icon('git-branch', 11),
           `${branchLabel} ← ${targetBranch}`,
         ),
-        readiness
-          ? el('span', {
-              className: 'pill mono',
-              text: `+${readiness.aheadCount} / -${readiness.behindCount}`,
-            })
-          : null,
-        el(
-          'span',
-          { className: `pill ${badge.className}` },
-          icon(readiness?.status === 'conflict' ? 'alert-triangle' : 'check-circle', 11),
-          badge.label,
-        ),
-        readiness && readiness.overlappingSlugs.length > 0
-          ? el('span', {
-              className: 'pill pill-amber',
-              text: t.overlapWith(readiness.overlappingSlugs),
-            })
-          : null,
+        ...this.renderWorkflowReadinessPills(wf, targetBranch, true),
         spanCount > 1
           ? el(
               'button',
@@ -1434,6 +1556,10 @@ export class GitGraphApp {
         row.commit?.shortSha ??
         (wf.revertCommitSha ?? wf.commitSha)?.slice(0, 7);
 
+      const realBranchHeads = dedupeRowBranchChips(
+        row.branches.filter((b) => b.kind !== 'workflow'),
+      );
+
       const topLine = el(
         'div',
         { className: 'dag-macro-top' },
@@ -1462,7 +1588,7 @@ export class GitGraphApp {
       const bottomLine = el(
         'div',
         { className: 'dag-macro-sub' },
-        count > 1
+        count >= 1
           ? el(
               'button',
               {
@@ -1486,27 +1612,28 @@ export class GitGraphApp {
               icon(expanded ? 'chevron-down' : 'chevron-right', 12),
               el('span', { className: 'tabular', text: t.commitsCount(count) }),
             )
-          : el('span', { className: 'pill pill-slate tabular', text: t.commitsCount(Math.max(1, count)) }),
+          : null,
+        ...realBranchHeads.map(({ branch, syncedRemoteName }) =>
+          this.renderBranchHeadChip(branch, syncedRemoteName),
+        ),
+        ...row.tags.map((tag) =>
+          el('span', { className: 'branch-chip is-tag mono' }, icon('tag', 11), tag.name),
+        ),
         el('span', { className: 'mono sub-slug', text: wf.slug }),
         wf.targetBranch
-          ? el('span', { className: 'branch-chip is-default mono', text: wf.targetBranch })
+          ? el('span', {
+              className: 'capsule-target mono',
+              title: t.mergedIntoTitle(wf.targetBranch),
+              text: `→ ${wf.targetBranch}`,
+            })
           : null,
       );
 
       rowChildren.push(topLine, bottomLine);
     } else {
       const leftParts: (Node | null)[] = [];
-      for (const b of row.branches) {
-        const chipClass = b.isDefault
-          ? 'branch-chip is-default mono'
-          : b.kind === 'remote'
-            ? 'branch-chip is-remote mono'
-            : b.kind === 'workflow'
-              ? 'branch-chip is-workflow mono'
-              : 'branch-chip mono';
-        leftParts.push(
-          el('span', { className: chipClass }, icon('git-branch', 11), b.name),
-        );
+      for (const { branch, syncedRemoteName } of dedupeRowBranchChips(row.branches)) {
+        leftParts.push(this.renderBranchHeadChip(branch, syncedRemoteName));
       }
       for (const tag of row.tags) {
         leftParts.push(
@@ -1743,16 +1870,12 @@ export class GitGraphApp {
   }
 
   private renderDecisionCard(snap: GitGraphSnapshot, wf: GitGraphWorkflowItem): HTMLElement {
-    const t = this.t;
     const readiness = wf.mergeReadiness;
     const targetBranch = readiness?.targetBranch ?? wf.targetBranch ?? wf.baseRef ?? snap.defaultBranch;
     const branchLabel = wf.branch ?? `specovo/${wf.slug}`;
-    const badge = mergeReadinessBadge(
-      readiness?.status,
-      readiness?.conflictFiles.length ?? 0,
-      t,
-    );
     const isUrgent = wf.stage === 'blocked' || readiness?.status === 'conflict';
+    const isSelected =
+      this.selectedItem?.kind === 'workflow' && this.selectedItem.slug === wf.slug;
 
     const open = (trigger: HTMLElement): void => {
       this.openDrawer({ kind: 'workflow', slug: wf.slug }, trigger);
@@ -1761,7 +1884,7 @@ export class GitGraphApp {
     return el(
       'div',
       {
-        className: `decision-card${isUrgent ? ' is-urgent' : ''}`,
+        className: `decision-card${isUrgent ? ' is-urgent' : ''}${isSelected ? ' is-selected' : ''}`,
         role: 'button',
         tabIndex: 0,
         dataset: { boardWorkflowSlug: wf.slug, workflowSlug: wf.slug },
@@ -1803,26 +1926,7 @@ export class GitGraphApp {
           icon('git-branch', 11),
           `${branchLabel} ← ${targetBranch}`,
         ),
-        readiness
-          ? el('span', {
-              className: 'pill mono',
-              text: `+${readiness.aheadCount} / -${readiness.behindCount}`,
-            })
-          : null,
-        readiness
-          ? el(
-              'span',
-              { className: `pill ${badge.className}` },
-              icon(readiness.status === 'conflict' ? 'alert-triangle' : 'check-circle', 11),
-              badge.label,
-            )
-          : null,
-        readiness && readiness.overlappingSlugs.length > 0
-          ? el('span', {
-              className: 'pill pill-amber',
-              text: t.overlapWith(readiness.overlappingSlugs),
-            })
-          : null,
+        ...this.renderWorkflowReadinessPills(wf, targetBranch, true),
       ),
       el(
         'div',
@@ -1837,15 +1941,11 @@ export class GitGraphApp {
   }
 
   private renderActiveBoardRow(snap: GitGraphSnapshot, wf: GitGraphWorkflowItem): HTMLElement {
-    const t = this.t;
     const readiness = wf.mergeReadiness;
     const targetBranch = readiness?.targetBranch ?? wf.targetBranch ?? wf.baseRef ?? snap.defaultBranch;
     const branchLabel = wf.branch ?? `specovo/${wf.slug}`;
-    const badge = mergeReadinessBadge(
-      readiness?.status,
-      readiness?.conflictFiles.length ?? 0,
-      t,
-    );
+    const isSelected =
+      this.selectedItem?.kind === 'workflow' && this.selectedItem.slug === wf.slug;
 
     const open = (trigger: HTMLElement): void => {
       this.openDrawer({ kind: 'workflow', slug: wf.slug }, trigger);
@@ -1854,7 +1954,7 @@ export class GitGraphApp {
     return el(
       'div',
       {
-        className: 'board-row is-active-row',
+        className: `board-row is-active-row${isSelected ? ' is-selected' : ''}`,
         role: 'listitem',
         tabIndex: 0,
         dataset: { boardWorkflowSlug: wf.slug, workflowSlug: wf.slug },
@@ -1905,21 +2005,7 @@ export class GitGraphApp {
           icon('git-branch', 11),
           `${branchLabel} ← ${targetBranch}`,
         ),
-        readiness
-          ? el('span', {
-              className: 'pill mono',
-              text: `+${readiness.aheadCount} / -${readiness.behindCount}`,
-            })
-          : null,
-        readiness
-          ? el('span', { className: `pill ${badge.className}`, text: badge.label })
-          : null,
-        readiness && readiness.overlappingSlugs.length > 0
-          ? el('span', {
-              className: 'pill pill-amber',
-              text: t.overlapWith(readiness.overlappingSlugs),
-            })
-          : null,
+        ...this.renderWorkflowReadinessPills(wf, targetBranch, false),
       ),
     );
   }
@@ -1927,6 +2013,8 @@ export class GitGraphApp {
   private renderHistoryBoardRow(wf: GitGraphWorkflowItem): HTMLElement {
     const isAbandoned = wf.stage === 'abandoned';
     const shortSha = (wf.revertCommitSha ?? wf.commitSha)?.slice(0, 7);
+    const isSelected =
+      this.selectedItem?.kind === 'workflow' && this.selectedItem.slug === wf.slug;
 
     const open = (trigger: HTMLElement): void => {
       this.openDrawer({ kind: 'workflow', slug: wf.slug }, trigger);
@@ -1935,7 +2023,7 @@ export class GitGraphApp {
     return el(
       'div',
       {
-        className: `board-row is-history${isAbandoned ? ' is-abandoned' : ''}`,
+        className: `board-row is-history${isAbandoned ? ' is-abandoned' : ''}${isSelected ? ' is-selected' : ''}`,
         role: 'listitem',
         tabIndex: 0,
         dataset: { boardWorkflowSlug: wf.slug, workflowSlug: wf.slug, stage: wf.stage },
@@ -1999,11 +2087,19 @@ export class GitGraphApp {
       );
     }
 
-    const tbodyRows = rows.map((row) => this.renderMatrixRow(row));
+    const tbodyRows = rows.map((row) => this.renderMatrixRow(snap, row));
     const table = el(
       'table',
       { className: 'matrix-table' },
       el('caption', { id: 'matrix-caption', text: `${t.matrixCaption} (${rows.length})` }),
+      el(
+        'colgroup',
+        null,
+        el('col', { className: 'col-branch' }),
+        el('col', { className: 'col-target' }),
+        el('col', { className: 'col-status' }),
+        el('col', { className: 'col-updated' }),
+      ),
       el(
         'thead',
         null,
@@ -2011,11 +2107,9 @@ export class GitGraphApp {
           'tr',
           null,
           el('th', { scope: 'col', text: t.colBranch }),
-          el('th', { scope: 'col', text: t.colRoute }),
-          el('th', { scope: 'col', text: t.colAheadBehind }),
-          el('th', { scope: 'col', text: t.colReadiness }),
-          el('th', { scope: 'col', text: t.colUpdated }),
-          el('th', { scope: 'col', text: t.colAction }),
+          el('th', { scope: 'col', text: t.colTargetBase }),
+          el('th', { scope: 'col', text: t.colStatusDivergence }),
+          el('th', { scope: 'col', className: 'is-align-right', text: t.colUpdated }),
         ),
       ),
       el('tbody', null, ...tbodyRows),
@@ -2033,102 +2127,227 @@ export class GitGraphApp {
     );
   }
 
-  private renderMatrixRow(row: BranchMatrixRow): HTMLElement {
+  private renderMatrixRow(snap: GitGraphSnapshot, row: BranchMatrixRow): HTMLElement {
     const t = this.t;
-    const badge = mergeReadinessBadge(row.mergeStatus, row.conflictFiles.length, t);
     const branchChipClass = row.isDefault
       ? 'branch-chip is-default mono'
       : row.kind === 'remote'
         ? 'branch-chip is-remote mono'
         : row.kind === 'workflow'
           ? 'branch-chip is-workflow mono'
-          : 'branch-chip mono';
+          : 'branch-chip is-local mono';
 
-    const routeText =
-      row.baseRef && row.targetBranch
-        ? `${row.baseRef} → ${row.targetBranch}`
-        : row.targetBranch
-          ? `→ ${row.targetBranch}`
-          : '—';
+    const targetBaseText = row.isDefault
+      ? t.defaultBranchLabel
+      : row.kind === 'workflow'
+        ? row.baseRef && row.targetBranch && row.baseRef !== row.targetBranch
+          ? `${row.baseRef} → ${row.targetBranch}`
+          : row.targetBranch
+            ? `→ ${row.targetBranch}`
+            : '—'
+        : row.kind === 'remote'
+          ? t.vsDefaultBranch(snap.defaultBranch)
+          : t.vsDefaultBranch(row.targetBranch ?? snap.defaultBranch);
 
-    const divergenceText =
-      typeof row.aheadCount === 'number' || typeof row.behindCount === 'number'
-        ? `+${row.aheadCount ?? 0} / -${row.behindCount ?? 0}`
-        : '—';
+    const statusNodes: (Node | null)[] = [];
+    const ahead = row.aheadCount ?? 0;
+    const behind = row.behindCount ?? 0;
+
+    if (row.isDefault) {
+      if (row.remoteSync) {
+        if (row.remoteSync.synced) {
+          statusNodes.push(
+            el('span', { className: 'pill pill-emerald', text: t.syncedStatus }),
+          );
+        } else {
+          statusNodes.push(
+            el('span', {
+              className: 'pill pill-amber mono',
+              text: t.vsOriginSync(row.remoteSync.ahead, row.remoteSync.behind),
+            }),
+          );
+        }
+      } else {
+        statusNodes.push(
+          el('span', { className: 'pill pill-slate', text: t.syncedStatus }),
+        );
+      }
+    } else if (row.kind === 'workflow') {
+      const target = row.targetBranch ?? snap.defaultBranch;
+      if (ahead === 0 && behind === 0 && row.mergeStatus !== 'conflict') {
+        statusNodes.push(
+          el('span', { className: 'pill pill-slate', text: t.noCommitsYetShort }),
+        );
+      } else if (ahead === 0 && behind > 0 && row.mergeStatus !== 'conflict') {
+        statusNodes.push(
+          el('span', { className: 'pill pill-amber', text: t.behindTargetBy(target, behind) }),
+        );
+      } else {
+        const divText =
+          behind > 0
+            ? `${t.aheadSummary(ahead)} · ${t.behindSummary(behind)}`
+            : t.aheadSummary(ahead);
+        statusNodes.push(el('span', { className: 'matrix-div-text mono', text: divText }));
+        if (row.mergeStatus) {
+          const badge = mergeReadinessBadge(row.mergeStatus, row.conflictFiles.length, t, true);
+          statusNodes.push(
+            el('span', { className: `pill ${badge.className}`, text: badge.label }),
+          );
+        }
+        if (row.overlappingSlugs.length > 0) {
+          statusNodes.push(
+            el('span', {
+              className: 'pill pill-amber',
+              text: t.overlapWith(row.overlappingSlugs),
+            }),
+          );
+        }
+      }
+    } else {
+      const compareTarget = row.targetBranch ?? snap.defaultBranch;
+      if (ahead === 0 && behind === 0) {
+        statusNodes.push(el('span', { className: 'pill pill-slate', text: t.syncedStatus }));
+      } else if (ahead === 0 && behind > 0) {
+        statusNodes.push(
+          el('span', {
+            className: 'pill pill-amber',
+            text: t.behindTargetBy(compareTarget, behind),
+          }),
+        );
+      } else {
+        const divText =
+          behind > 0
+            ? `${t.aheadSummary(ahead)} · ${t.behindSummary(behind)}`
+            : t.aheadSummary(ahead);
+        statusNodes.push(el('span', { className: 'matrix-div-text mono', text: divText }));
+        if (row.mergeStatus) {
+          const badge = mergeReadinessBadge(row.mergeStatus, row.conflictFiles.length, t, true);
+          statusNodes.push(
+            el('span', { className: `pill ${badge.className}`, text: badge.label }),
+          );
+        }
+      }
+      if (row.remoteSync && !row.remoteSync.synced) {
+        statusNodes.push(
+          el('span', {
+            className: 'pill mono',
+            text: t.vsOriginSync(row.remoteSync.ahead, row.remoteSync.behind),
+          }),
+        );
+      }
+    }
+
+    const isSelected =
+      (row.workflow &&
+        this.selectedItem?.kind === 'workflow' &&
+        this.selectedItem.slug === row.workflow.slug) ||
+      (row.branch &&
+        this.selectedItem?.kind === 'branch' &&
+        this.selectedItem.name === row.branch.name) ||
+      (!row.workflow &&
+        !row.branch &&
+        this.selectedItem?.kind === 'commit' &&
+        this.selectedItem.sha === row.headSha);
+
+    const inspectRow = (trigger: HTMLElement): void => {
+      if (row.workflow) {
+        this.openDrawer({ kind: 'workflow', slug: row.workflow.slug }, trigger);
+      } else if (row.branch) {
+        this.openDrawer({ kind: 'branch', name: row.branch.name }, trigger);
+      } else if (row.headSha) {
+        this.openDrawer({ kind: 'commit', sha: row.headSha }, trigger);
+      }
+    };
+
+    const branchMetaPills: (Node | null)[] = [];
+    if (row.isDefault) {
+      branchMetaPills.push(
+        el('span', { className: 'pill pill-indigo', text: t.defaultBadge }),
+      );
+      if (row.remoteSync?.synced) {
+        branchMetaPills.push(
+          el('span', { className: 'pill pill-emerald', text: t.originSyncedBadge }),
+        );
+      }
+    } else if (row.workflow) {
+      branchMetaPills.push(
+        el('span', {
+          className: `pill ${stagePillClass(row.workflow.stage)}`,
+          text: row.workflow.stageLabel || row.workflow.stage,
+        }),
+      );
+    } else if (row.kind === 'remote') {
+      branchMetaPills.push(
+        el('span', { className: 'pill pill-slate', text: t.remoteOnly }),
+      );
+    }
 
     return el(
       'tr',
-      { dataset: { matrixRowId: row.id } },
+      {
+        className: `matrix-row${isSelected ? ' is-selected' : ''}`,
+        tabIndex: 0,
+        dataset: {
+          matrixRowId: row.id,
+          workflowSlug: row.workflow?.slug,
+          branchName: row.branch?.name,
+        },
+        on: {
+          click: (e) => {
+            if ((e.target as HTMLElement | null)?.closest('a, button')) return;
+            inspectRow(e.currentTarget as HTMLElement);
+          },
+          keydown: (e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              inspectRow(e.currentTarget as HTMLElement);
+            }
+          },
+        },
+      },
       el(
         'th',
         { scope: 'row' },
         el(
           'div',
-          { className: 'drawer-badges' },
-          el('span', { className: branchChipClass }, icon('git-branch', 11), row.name),
-          row.workflow
+          { className: 'matrix-branch-cell' },
+          el(
+            'div',
+            { className: 'matrix-branch-line' },
+            el('span', { className: branchChipClass, title: row.name }, icon('git-branch', 11), row.name),
+            ...branchMetaPills,
+          ),
+          row.workflow && row.workflow.title && row.workflow.title !== row.workflow.slug
             ? el('span', {
-                className: `pill ${stagePillClass(row.workflow.stage)}`,
-                text: row.workflow.stageLabel || row.workflow.stage,
-              })
-            : null,
-        ),
-      ),
-      el('td', { dataset: { label: t.colRoute }, className: 'mono', text: routeText }),
-      el('td', { dataset: { label: t.colAheadBehind }, className: 'mono', text: divergenceText }),
-      el(
-        'td',
-        { dataset: { label: t.colReadiness } },
-        el(
-          'div',
-          { className: 'drawer-badges' },
-          row.mergeStatus
-            ? el('span', { className: `pill ${badge.className}`, text: badge.label })
-            : el('span', { text: '—' }),
-          row.overlappingSlugs.length > 0
-            ? el('span', {
-                className: 'pill pill-amber',
-                text: t.overlapWith(row.overlappingSlugs),
-              })
-            : null,
-          !row.isDefault &&
-          row.upstream &&
-          (typeof row.aheadOfDefault === 'number' || typeof row.behindDefault === 'number') &&
-          ((row.aheadOfUpstream ?? 0) > 0 || (row.behindUpstream ?? 0) > 0)
-            ? el('span', {
-                className: 'pill mono',
-                text: `↑${row.aheadOfUpstream ?? 0} ↓${row.behindUpstream ?? 0} ${row.upstream}`,
+                className: 'matrix-workflow-title',
+                text: row.workflow.title,
+                title: row.workflow.title,
               })
             : null,
         ),
       ),
       el('td', {
-        dataset: { label: t.colUpdated },
-        className: 'tabular',
-        text: formatRelativeTime(row.updatedAt, this.locale) || '—',
+        dataset: { label: t.colTargetBase },
+        className: `matrix-target-cell${row.isDefault ? ' is-default-text' : ' mono'}`,
+        text: targetBaseText,
       }),
       el(
         'td',
-        { dataset: { label: t.colAction } },
+        { dataset: { label: t.colStatusDivergence } },
+        el('div', { className: 'matrix-status-cell' }, ...statusNodes),
+      ),
+      el(
+        'td',
+        {
+          dataset: { label: t.colUpdated },
+          className: 'matrix-updated-cell tabular',
+        },
         el(
-          'button',
-          {
-            type: 'button',
-            className: 'matrix-inspect-btn',
-            on: {
-              click: (e) => {
-                const trigger = e.currentTarget as HTMLElement;
-                if (row.workflow) {
-                  this.openDrawer({ kind: 'workflow', slug: row.workflow.slug }, trigger);
-                } else if (row.branch) {
-                  this.openDrawer({ kind: 'branch', name: row.branch.name }, trigger);
-                } else if (row.headSha) {
-                  this.openDrawer({ kind: 'commit', sha: row.headSha }, trigger);
-                }
-              },
-            },
-          },
-          t.inspect,
+          'div',
+          { className: 'matrix-updated-wrap' },
+          el('span', { text: formatRelativeTime(row.updatedAt, this.locale) || '—' }),
+          icon('chevron-right', 13, 'matrix-chevron'),
         ),
       ),
     );
@@ -2155,12 +2374,34 @@ export class GitGraphApp {
 
   private updateSelectedRowStyles(): void {
     const layout = this.currentLayout;
-    if (!layout) return;
-    for (const row of layout.rows) {
-      const node = this.dagRowEls.get(row.id);
-      if (node) {
-        node.classList.toggle('is-selected', this.isRowSelected(row));
+    if (layout) {
+      for (const row of layout.rows) {
+        const node = this.dagRowEls.get(row.id);
+        if (node) {
+          node.classList.toggle('is-selected', this.isRowSelected(row));
+        }
       }
+    }
+
+    for (const card of this.mainHost.querySelectorAll<HTMLElement>('[data-board-workflow-slug]')) {
+      const slug = card.dataset.boardWorkflowSlug;
+      card.classList.toggle(
+        'is-selected',
+        this.selectedItem?.kind === 'workflow' && this.selectedItem.slug === slug,
+      );
+    }
+
+    for (const tr of this.mainHost.querySelectorAll<HTMLElement>('tr[data-matrix-row-id]')) {
+      const wfSlug = tr.dataset.workflowSlug;
+      const brName = tr.dataset.branchName;
+      const selected =
+        (Boolean(wfSlug) &&
+          this.selectedItem?.kind === 'workflow' &&
+          this.selectedItem.slug === wfSlug) ||
+        (Boolean(brName) &&
+          this.selectedItem?.kind === 'branch' &&
+          this.selectedItem.name === brName);
+      tr.classList.toggle('is-selected', selected);
     }
   }
 
@@ -2175,19 +2416,32 @@ export class GitGraphApp {
     if (boardSlug) return `[data-board-workflow-slug="${esc(boardSlug)}"]`;
     const matrixRow = trigger.closest<HTMLElement>('[data-matrix-row-id]');
     if (matrixRow?.dataset.matrixRowId) {
-      return `[data-matrix-row-id="${esc(matrixRow.dataset.matrixRowId)}"] .matrix-inspect-btn`;
+      return `tr[data-matrix-row-id="${esc(matrixRow.dataset.matrixRowId)}"]`;
     }
     return null;
   }
 
+  private isSameSelectedItem(a: SelectedItem | null, b: SelectedItem): boolean {
+    if (!a || a.kind !== b.kind) return false;
+    if (a.kind === 'workflow' && b.kind === 'workflow') return a.slug === b.slug;
+    if (a.kind === 'commit' && b.kind === 'commit') return a.sha === b.sha;
+    if (a.kind === 'branch' && b.kind === 'branch') return a.name === b.name;
+    return false;
+  }
+
   private openDrawer(item: SelectedItem, trigger: HTMLElement): void {
+    if (this.drawerDialog.open && this.isSameSelectedItem(this.selectedItem, item)) {
+      this.drawerDialog.close();
+      return;
+    }
     this.selectedItem = item;
     this.lastTriggerEl = trigger;
     this.lastTriggerSelector = this.computeTriggerSelector(trigger);
     this.renderDrawerContents(item);
+    this.workspaceSplit.classList.add('has-drawer-open');
     this.updateSelectedRowStyles();
     if (!this.drawerDialog.open) {
-      this.drawerDialog.showModal();
+      this.drawerDialog.show();
     }
   }
 
@@ -2284,15 +2538,12 @@ export class GitGraphApp {
     const baseShort = wf.baseSha ? `@${wf.baseSha.slice(0, 7)}` : '';
 
     if (readiness || wf.isActive || isNeedsDecisionStage(wf.stage)) {
-      const badge = mergeReadinessBadge(
-        readiness?.status,
-        readiness?.conflictFiles.length ?? 0,
-        t,
-      );
+      const hasConflict = readiness?.status === 'conflict';
+      const ahead = readiness?.aheadCount ?? 0;
       const cardClass =
-        readiness?.status === 'conflict' || wf.stage === 'blocked'
+        hasConflict || wf.stage === 'blocked'
           ? 'readiness-card is-conflict'
-          : readiness?.status === 'clean' || readiness?.status === 'fast_forward'
+          : ahead > 0 && (readiness?.status === 'clean' || readiness?.status === 'fast_forward')
             ? 'readiness-card is-clean'
             : 'readiness-card';
 
@@ -2322,6 +2573,11 @@ export class GitGraphApp {
         t.copyMergePrompt,
       );
 
+      const routeLabel =
+        baseRef === targetBranch
+          ? `→ ${targetBranch}${baseShort}`
+          : `${baseRef}${baseShort} → ${targetBranch}`;
+
       bodySections.push(
         el(
           'section',
@@ -2333,17 +2589,11 @@ export class GitGraphApp {
             el(
               'div',
               { className: 'readiness-route' },
-              el('span', { className: 'mono', text: `${baseRef}${baseShort} → ${targetBranch}` }),
+              el('span', { className: 'mono', text: routeLabel }),
               el(
                 'div',
                 { className: 'drawer-badges' },
-                readiness
-                  ? el('span', {
-                      className: 'pill mono',
-                      text: `+${readiness.aheadCount} / -${readiness.behindCount}`,
-                    })
-                  : null,
-                el('span', { className: `pill ${badge.className}`, text: badge.label }),
+                ...this.renderWorkflowReadinessPills(wf, targetBranch, false),
               ),
             ),
             readiness && readiness.conflictFiles.length > 0
@@ -2413,8 +2663,14 @@ export class GitGraphApp {
           el(
             'div',
             { className: 'meta-kv' },
-            el('span', { className: 'meta-kv-label', text: t.baseTargetLabel }),
-            el('span', { className: 'meta-kv-val mono', text: `${baseRef} → ${targetBranch}` }),
+            el('span', {
+              className: 'meta-kv-label',
+              text: baseRef === targetBranch ? t.targetBranchLabel : t.baseTargetLabel,
+            }),
+            el('span', {
+              className: 'meta-kv-val mono',
+              text: baseRef === targetBranch ? targetBranch : `${baseRef} → ${targetBranch}`,
+            }),
           ),
           el(
             'div',
@@ -2436,9 +2692,10 @@ export class GitGraphApp {
     const commitBySha = new Map(snap.commits.map((c) => [c.sha, c]));
     const spanCommits: GitGraphCommitNode[] = [];
     const seen = new Set<string>();
+    const includeHeadSha = Boolean(wf.headSha) && wf.headSha !== wf.baseSha;
     const candidateShas = [
       ...wf.spanCommitShas,
-      ...(wf.headSha ? [wf.headSha] : []),
+      ...(includeHeadSha && wf.headSha ? [wf.headSha] : []),
       ...(wf.commitSha ? [wf.commitSha] : []),
       ...(wf.revertCommitSha ? [wf.revertCommitSha] : []),
     ];

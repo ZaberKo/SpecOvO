@@ -104,9 +104,27 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-function normalizeLocale(raw: string | undefined): UiLocale {
+export function normalizeLocale(raw: string | undefined): UiLocale {
   if (raw && raw.toLowerCase().startsWith('zh')) return 'zh-CN';
   return 'en-US';
+}
+
+export function detectPreferredLocale(
+  search: string = window.location.search,
+  hostLocale?: string,
+): UiLocale {
+  const params = new URLSearchParams(search);
+  const explicit = params.get('lang')?.trim();
+  if (explicit) {
+    return normalizeLocale(explicit);
+  }
+  if (hostLocale && hostLocale.trim().length > 0) {
+    return normalizeLocale(hostLocale);
+  }
+  const browserLang =
+    navigator.language ||
+    (Array.isArray(navigator.languages) ? navigator.languages[0] : undefined);
+  return normalizeLocale(browserLang);
 }
 
 function extractPlainTextFromBlock(
@@ -260,7 +278,7 @@ export async function initializeHostBridge(callbacks: BridgeCallbacks): Promise<
       callbacks.onDarkMode(event.matches);
     };
     mediaQuery.addEventListener('change', handleMediaChange);
-    callbacks.onLocale(normalizeLocale(params.get('lang') ?? navigator.language));
+    callbacks.onLocale(detectPreferredLocale(window.location.search));
     return () => {
       mediaQuery.removeEventListener('change', handleMediaChange);
     };
@@ -331,9 +349,9 @@ export async function initializeHostBridge(callbacks: BridgeCallbacks): Promise<
 
       try {
         const lang = await withTimeout(api.Env.Language.getLanguage(), handshakeTimeoutMs);
-        callbacks.onLocale(normalizeLocale(lang));
+        callbacks.onLocale(detectPreferredLocale(window.location.search, lang));
       } catch {
-        callbacks.onLocale(normalizeLocale(navigator.language));
+        callbacks.onLocale(detectPreferredLocale(window.location.search));
       }
 
       const initial = await readSnapshotFromDocument(api, docRef);

@@ -215,7 +215,7 @@ describe('Macro DAG layout, Board grouping & Branch Matrix', () => {
     expect(featLineage?.size).toBeGreaterThanOrEqual(2);
   });
 
-  it('collapses merged/reverted workflow spans into macro capsules and expands them in-place', () => {
+  it('collapses merged/reverted workflow spans into macro capsules and expands ALL constituent commits in-place (including 1-commit capsules)', () => {
     const collapsed = computeGraphLayout(DEMO_GIT_GRAPH_SNAPSHOT, {
       filterMode: 'all',
       searchQuery: '',
@@ -235,11 +235,44 @@ describe('Macro DAG layout, Board grouping & Branch Matrix', () => {
     const initAuthExpanded = expanded.rows.find((r) => r.id === 'capsule:init-auth');
     expect(initAuthExpanded?.isExpanded).toBe(true);
     const members = expanded.rows.filter((r) => r.capsuleParentSlug === 'init-auth');
-    expect(members.length).toBe(3);
-    expect(expanded.rows.length).toBe(collapsed.rows.length + 3);
+    expect(members.length).toBe(4);
+    expect(members[0]?.commit?.shortSha).toBe('c8e0f1a');
+    expect(members[3]?.capsuleMemberLast).toBe(true);
+    expect(expanded.rows.length).toBe(collapsed.rows.length + 4);
+
+    // Even a 1-commit merged workflow capsule can be expanded to inspect its commit subject
+    const singleCommitSnapshot: GitGraphSnapshot = {
+      ...DEMO_GIT_GRAPH_SNAPSHOT,
+      workflows: [
+        {
+          slug: 'one-commit-wf',
+          title: 'Single Commit Merged Workflow',
+          stage: 'merged',
+          stageLabel: 'Merged',
+          isActive: false,
+          requester: 'Zaber Wu',
+          updatedAt: new Date().toISOString(),
+          targetBranch: 'main',
+          commitSha: 'c9f1a2b3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f801',
+          spanCommitShas: ['c9f1a2b3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f801'],
+        },
+      ],
+    };
+    const singleExpanded = computeGraphLayout(singleCommitSnapshot, {
+      filterMode: 'all',
+      searchQuery: '',
+      expandedCapsules: new Set(['one-commit-wf']),
+    });
+    const singleCapsule = singleExpanded.rows.find((r) => r.id === 'capsule:one-commit-wf');
+    expect(singleCapsule?.isExpanded).toBe(true);
+    expect(singleCapsule?.branches.some((b) => b.name === 'main')).toBe(true);
+    const singleMembers = singleExpanded.rows.filter((r) => r.capsuleParentSlug === 'one-commit-wf');
+    expect(singleMembers.length).toBe(1);
+    expect(singleMembers[0]?.commit?.shortSha).toBe('c9f1a2b');
+    expect(singleMembers[0]?.branches).toEqual([]);
   });
 
-  it('groups Board workflows into Needs Decision, Active, and History (including abandoned) and computes KPIs', () => {
+  it('groups Board workflows into Needs Decision, Active, and History (including abandoned) and computes deduplicated KPIs', () => {
     const groups = groupWorkflowsForBoard(DEMO_GIT_GRAPH_SNAPSHOT, '');
     expect(groups.needsDecision.map((w) => w.slug)).toEqual(['fix-nav-header']);
     expect(groups.active.map((w) => w.slug).sort()).toEqual(['feat-search', 'perf-cache']);
@@ -254,7 +287,8 @@ describe('Macro DAG layout, Board grouping & Branch Matrix', () => {
     expect(kpi.hasUrgentNeedsAction).toBe(true);
     expect(kpi.active).toBe(2);
     expect(kpi.merged).toBe(1);
-    expect(kpi.branches).toBe(DEMO_GIT_GRAPH_SNAPSHOT.branches.length);
+    // origin/main & origin/dev fold into main & dev -> 5 unique branches
+    expect(kpi.branches).toBe(5);
   });
 
   it('renders virtual dashed tip row for active worktree with zero commits ahead of baseSha', () => {
@@ -294,7 +328,7 @@ describe('Macro DAG layout, Board grouping & Branch Matrix', () => {
     expect(dashedEdge?.kind).toBe('dashed');
   });
 
-  it('filters graph rows and builds prioritized branch comparison matrix', () => {
+  it('filters graph rows and builds deduplicated branch comparison matrix', () => {
     const searchByConflict = computeGraphLayout(DEMO_GIT_GRAPH_SNAPSHOT, {
       filterMode: 'all',
       searchQuery: 'src/styles/tokens.css',
@@ -303,23 +337,56 @@ describe('Macro DAG layout, Board grouping & Branch Matrix', () => {
     expect(searchByConflict.rows.some((r) => r.workflow?.slug === 'fix-nav-header')).toBe(true);
 
     const matrix = buildBranchMatrix(DEMO_GIT_GRAPH_SNAPSHOT, '');
-    expect(matrix.length).toBeGreaterThanOrEqual(5);
+    expect(matrix.length).toBe(5);
     expect(matrix[0]?.kind).toBe('workflow');
     const fixRow = matrix.find((r) => r.workflow?.slug === 'fix-nav-header');
     expect(fixRow?.mergeStatus).toBe('conflict');
     expect(fixRow?.conflictFiles).toContain('src/ui/header.ts');
     expect(fixRow?.overlappingSlugs).toContain('perf-cache');
 
+    const mainMatrix = matrix.find((r) => r.name === 'main');
+    expect(mainMatrix?.remoteSync).toEqual({
+      remoteName: 'origin/main',
+      ahead: 0,
+      behind: 0,
+      synced: true,
+    });
+
     const devMatrix = matrix.find((r) => r.name === 'dev');
     expect(devMatrix?.targetBranch).toBe('main');
     expect(devMatrix?.aheadCount).toBe(2);
     expect(devMatrix?.behindCount).toBe(1);
     expect(devMatrix?.mergeStatus).toBe('diverged');
+    expect(devMatrix?.remoteSync).toEqual({
+      remoteName: 'origin/dev',
+      ahead: 1,
+      behind: 0,
+      synced: false,
+    });
 
-    const originMainMatrix = matrix.find((r) => r.name === 'origin/main');
-    expect(originMainMatrix?.aheadCount).toBe(0);
-    expect(originMainMatrix?.behindCount).toBe(0);
-    expect(originMainMatrix?.mergeStatus).toBe('up_to_date');
+    // Tracking mirrors origin/main & origin/dev are folded into local branches
+    expect(matrix.some((r) => r.name === 'origin/main')).toBe(false);
+    expect(matrix.some((r) => r.name === 'origin/dev')).toBe(false);
+
+    // Remote-only branch with NO local counterpart is preserved as its own row
+    const withRemoteOnly: GitGraphSnapshot = {
+      ...DEMO_GIT_GRAPH_SNAPSHOT,
+      branches: [
+        ...DEMO_GIT_GRAPH_SNAPSHOT.branches,
+        {
+          name: 'origin/release-2.0',
+          kind: 'remote',
+          headSha: 'f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d10',
+          isDefault: false,
+          isCurrentHead: false,
+          aheadOfDefault: 0,
+          behindDefault: 2,
+        },
+      ],
+    };
+    const matrixWithRemoteOnly = buildBranchMatrix(withRemoteOnly, '');
+    expect(matrixWithRemoteOnly.some((r) => r.name === 'origin/release-2.0')).toBe(true);
+    expect(computeMacroKpiSummary(withRemoteOnly).branches).toBe(6);
   });
 });
 
@@ -606,7 +673,160 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         ],
       };
 
+      const evoclassSnapshot: GitGraphSnapshot = {
+        version: 1,
+        project: 'evoclass_viewer',
+        defaultBranch: 'main',
+        emptyRepo: false,
+        truncatedHistory: false,
+        syncedAt: new Date().toISOString(),
+        contentHash: 'evoclass-ux-overhaul-001',
+        branches: [
+          {
+            name: 'main',
+            kind: 'local',
+            headSha: 'b311bc3000000000000000000000000000000001',
+            isDefault: true,
+            isCurrentHead: false,
+            upstream: 'origin/main',
+            aheadOfUpstream: 0,
+            behindUpstream: 0,
+          },
+          {
+            name: 'origin/main',
+            kind: 'remote',
+            headSha: 'b311bc3000000000000000000000000000000001',
+            isDefault: false,
+            isCurrentHead: false,
+            aheadOfDefault: 0,
+            behindDefault: 0,
+          },
+          {
+            name: 'dev',
+            kind: 'local',
+            headSha: 'e630c0a000000000000000000000000000000003',
+            isDefault: false,
+            isCurrentHead: true,
+            aheadOfDefault: 2,
+            behindDefault: 0,
+          },
+          {
+            name: 'specovo/slide-fulltext-search',
+            kind: 'workflow',
+            headSha: 'e630c0a000000000000000000000000000000003',
+            isDefault: false,
+            isCurrentHead: false,
+            aheadOfDefault: 2,
+            behindDefault: 0,
+            workflowSlug: 'slide-fulltext-search',
+          },
+        ],
+        tags: [],
+        commits: [
+          {
+            sha: 'e630c0a000000000000000000000000000000003',
+            shortSha: 'e630c0a',
+            parents: ['29fc6fc000000000000000000000000000000002'],
+            subject: 'sync(spec-baseline-init): establish evoclass_viewer Spec-as-Source baseline',
+            authorName: 'Zaber',
+            timestamp: new Date(Date.now() - 86_400_000).toISOString(),
+            refs: ['HEAD -> dev', 'specovo/slide-fulltext-search'],
+            workflowSlug: 'spec-baseline-init',
+            files: [
+              { path: 'spec/OVERVIEW.md', status: 'A', additions: 88, deletions: 0 },
+              { path: 'spec/CONSTITUTION.md', status: 'A', additions: 64, deletions: 0 },
+            ],
+          },
+          {
+            sha: '29fc6fc000000000000000000000000000000002',
+            shortSha: '29fc6fc',
+            parents: ['b311bc3000000000000000000000000000000001'],
+            subject: 'plan(spec-baseline-init): draft baseline spec package',
+            authorName: 'Zaber',
+            timestamp: new Date(Date.now() - 86_400_000 - 300_000).toISOString(),
+            refs: [],
+            workflowSlug: 'spec-baseline-init',
+            files: [
+              { path: 'spec/changes/spec-baseline-init/proposal.md', status: 'A', additions: 42, deletions: 0 },
+            ],
+          },
+          {
+            sha: 'b311bc3000000000000000000000000000000001',
+            shortSha: 'b311bc3',
+            parents: ['791ceef000000000000000000000000000000000'],
+            subject: 'Document the GitHub Pages URL for the hosted viewer.',
+            authorName: 'Zaber',
+            timestamp: new Date(Date.now() - 30 * 86_400_000).toISOString(),
+            refs: ['main', 'origin/main'],
+          },
+          {
+            sha: '791ceef000000000000000000000000000000000',
+            shortSha: '791ceef',
+            parents: ['000335d000000000000000000000000000000000'],
+            subject: 'Initial setup of the project structure and configuration files.',
+            authorName: 'Zaber',
+            timestamp: new Date(Date.now() - 31 * 86_400_000).toISOString(),
+            refs: [],
+          },
+          {
+            sha: '000335d000000000000000000000000000000000',
+            shortSha: '000335d',
+            parents: [],
+            subject: 'init',
+            authorName: 'Zaber',
+            timestamp: new Date(Date.now() - 32 * 86_400_000).toISOString(),
+            refs: [],
+          },
+        ],
+        workflows: [
+          {
+            slug: 'slide-fulltext-search',
+            title: 'slide-fulltext-search',
+            stage: 'intake',
+            stageLabel: 'Grill',
+            isActive: true,
+            requester: 'Zaber',
+            updatedAt: new Date(Date.now() - 86_400_000).toISOString(),
+            branch: 'specovo/slide-fulltext-search',
+            baseRef: 'dev',
+            baseSha: 'e630c0a000000000000000000000000000000003',
+            targetBranch: 'dev',
+            headSha: 'e630c0a000000000000000000000000000000003',
+            spanCommitShas: [],
+            mergeReadiness: {
+              targetBranch: 'dev',
+              aheadCount: 0,
+              behindCount: 0,
+              status: 'up_to_date',
+              conflictFiles: [],
+              overlappingSlugs: [],
+              overlappingFiles: [],
+            },
+          },
+          {
+            slug: 'spec-baseline-init',
+            title: '建立 evoclass_viewer 的 Spec-as-Source 基线',
+            stage: 'merged',
+            stageLabel: 'Merged',
+            isActive: false,
+            requester: 'Zaber',
+            updatedAt: new Date(Date.now() - 86_400_000).toISOString(),
+            branch: 'specovo/spec-baseline-init',
+            baseRef: 'dev',
+            baseSha: 'b311bc3000000000000000000000000000000001',
+            targetBranch: 'dev',
+            commitSha: 'e630c0a000000000000000000000000000000003',
+            spanCommitShas: [
+              'e630c0a000000000000000000000000000000003',
+              '29fc6fc000000000000000000000000000000002',
+            ],
+            reviewDocUrl: 'https://feishu.cn/docx/doxcnEvoclassReview01',
+          },
+        ],
+      };
+
       const richHtml = buildSelfContainedGitGraphHtml(richSnapshot);
+      const evoclassHtml = buildSelfContainedGitGraphHtml(evoclassSnapshot);
       const hostileHtml = buildSelfContainedGitGraphHtml(hostileSnapshot);
       const strippedHeadStylesHtml = richHtml
         .replace(/<style id="specovo-git-graph-styles">[\s\S]*?<\/style>/, '')
@@ -617,6 +837,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
       expect(strippedHeadStylesHtml).not.toContain('id="specovo-git-graph-styles"');
       expect(strippedHeadStylesHtml).toContain('id="specovo-git-graph-css"');
       expect(Buffer.byteLength(richHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
+      expect(Buffer.byteLength(evoclassHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
       expect(Buffer.byteLength(hostileHtml, 'utf8')).toBeLessThanOrEqual(MAX_HTML5_BLOCK_BYTES);
 
       const makeIframeHostPage = (
@@ -630,6 +851,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
       const { server, baseUrl } = await startFixtureServer(
         {
           '/board-rich.html': { contentType: 'text/html; charset=utf-8', body: richHtml },
+          '/board-evoclass.html': { contentType: 'text/html; charset=utf-8', body: evoclassHtml },
           '/board-stripped-head.html': {
             contentType: 'text/html; charset=utf-8',
             body: strippedHeadStylesHtml,
@@ -637,19 +859,31 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           '/board-hostile.html': { contentType: 'text/html; charset=utf-8', body: hostileHtml },
           '/host-820.html': {
             contentType: 'text/html; charset=utf-8',
-            body: makeIframeHostPage('/board-rich.html', 820, 760, false),
+            body: makeIframeHostPage('/board-rich.html?lang=en', 820, 760, false),
           },
           '/host-1440.html': {
             contentType: 'text/html; charset=utf-8',
-            body: makeIframeHostPage('/board-rich.html', 1440, 900, true),
+            body: makeIframeHostPage('/board-rich.html?lang=en', 1440, 900, true),
+          },
+          '/host-evoclass-760.html': {
+            contentType: 'text/html; charset=utf-8',
+            body: makeIframeHostPage('/board-evoclass.html?lang=en', 760, 760, false),
+          },
+          '/host-evoclass-820.html': {
+            contentType: 'text/html; charset=utf-8',
+            body: makeIframeHostPage('/board-evoclass.html?lang=en', 820, 760, false),
+          },
+          '/host-evoclass-zh-820.html': {
+            contentType: 'text/html; charset=utf-8',
+            body: makeIframeHostPage('/board-evoclass.html', 820, 760, false),
           },
           '/host-stripped-820.html': {
             contentType: 'text/html; charset=utf-8',
-            body: makeIframeHostPage('/board-stripped-head.html', 820, 760, true),
+            body: makeIframeHostPage('/board-stripped-head.html?lang=en', 820, 760, true),
           },
           '/host-hostile.html': {
             contentType: 'text/html; charset=utf-8',
-            body: makeIframeHostPage('/board-hostile.html', 820, 760, false),
+            body: makeIframeHostPage('/board-hostile.html?lang=en', 820, 760, false),
           },
         },
         addonDistDir,
@@ -774,11 +1008,16 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         expect(topo820.fullscreenEnabledInSandboxedIframe).toBe(false);
         expect(topo820.hasFullscreenBtnInSandboxedIframe).toBe(false);
         expect(topo820.hasRealAnchorLink).toBe(true);
-        expect(topo820.capsuleAfter).toBe(topo820.capsuleBefore + 3);
+        // Expanding 4-commit capsule emits ALL 4 constituent commits
+        expect(topo820.capsuleAfter).toBe(topo820.capsuleBefore + 4);
         expect(topo820.capsuleExpandedAttr).toBe('true');
 
-        // 2. Test <dialog> focus restoration after live update in Topology view
+        // 2. Test modeless <dialog> 1-click row-to-row switching, 2nd-click toggle close, and Esc focus restore
         const focusRestore = await evalJson<{
+          isModelessOpen: boolean;
+          switchedTitle: string;
+          toggledClosedOnSecondClick: boolean;
+          closedByEsc: boolean;
           tag: string | null;
           className: string;
           rowId: string | null;
@@ -786,24 +1025,45 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           const frame = document.getElementById('board-frame');
           const win = frame.contentWindow;
           const doc = frame.contentDocument;
-          const dagRow = doc.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
-          dagRow.click();
+          const rowA = doc.querySelector('.dag-row[data-row-id="worktree:fix-nav-header"]');
+          const rowB = doc.querySelector('.dag-row[data-row-id="worktree:feat-search"]');
+          rowA.click();
           const dialog = doc.querySelector('dialog.detail-drawer');
-          if (!dialog.open) throw new Error('Expected dialog to open');
+          const isModelessOpen = Boolean(dialog.open && !dialog.matches(':modal'));
+
+          // 1-click switch directly to rowB while drawer is open
+          rowB.click();
+          const switchedTitle = doc.getElementById('drawer-title')?.textContent ?? '';
+
+          // 2nd click on already-selected rowB toggles drawer closed
+          rowB.click();
+          const toggledClosedOnSecondClick = !dialog.open;
+
+          // Re-open rowA, push live update, then close with Escape key and verify focus restore
+          rowA.click();
           win.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot({
             ...${JSON.stringify(richSnapshot)},
             contentHash: 'live-refresh-820-001',
           });
           if (!dialog.open) throw new Error('Expected dialog to stay open after live push');
-          dialog.close();
+          doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          const closedByEsc = !dialog.open;
           await new Promise((r) => setTimeout(r, 60));
           const active = doc.activeElement;
           return {
+            isModelessOpen,
+            switchedTitle,
+            toggledClosedOnSecondClick,
+            closedByEsc,
             tag: active?.tagName ?? null,
             className: active?.className ?? '',
             rowId: active?.getAttribute?.('data-row-id') ?? null,
           };
         })()`);
+        expect(focusRestore.isModelessOpen).toBe(true);
+        expect(focusRestore.switchedTitle).toContain('Instant Keyboard Search');
+        expect(focusRestore.toggledClosedOnSecondClick).toBe(true);
+        expect(focusRestore.closedByEsc).toBe(true);
         expect(focusRestore.tag).toBe('DIV');
         expect(focusRestore.className).toContain('dag-row');
         expect(focusRestore.rowId).toBe('worktree:fix-nav-header');
@@ -854,27 +1114,184 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         expect(board820.boardDrawerOpened).toBe(true);
         expect(board820.needsDecisionOmittedWhenZero).toBe(true);
 
-        // 4. Switch to Branches tab at 820x760: verify zero overflow and matrix rows render
+        // 4. Switch to Branches tab at 820x760: verify zero overflow on BOTH document and .table-wrapper, 4 cols, 5 deduped rows
         const branches820 = await evalJson<{
           scrollWidth: number;
           clientWidth: number;
+          tableScrollWidth: number;
+          tableClientWidth: number;
+          colCount: number;
           rowCount: number;
+          hasInspectCol: boolean;
           cspViolations: string[];
         }>(`(() => {
           const frame = document.getElementById('board-frame');
           const win = frame.contentWindow;
           const doc = frame.contentDocument;
           doc.querySelector('button[data-view-tab="branches"]').click();
+          const wrapper = doc.querySelector('.table-wrapper');
+          const headers = Array.from(doc.querySelectorAll('.matrix-table thead th')).map((th) => th.textContent?.trim() ?? '');
           return {
             scrollWidth: doc.documentElement.scrollWidth,
             clientWidth: doc.documentElement.clientWidth,
+            tableScrollWidth: wrapper ? wrapper.scrollWidth : 0,
+            tableClientWidth: wrapper ? wrapper.clientWidth : 0,
+            colCount: headers.length,
             rowCount: doc.querySelectorAll('.matrix-table tbody tr').length,
+            hasInspectCol: headers.some((h) => /inspect/i.test(h)),
             cspViolations: win.__CSP_VIOLATIONS || [],
           };
         })()`);
         expect(branches820.scrollWidth).toBeLessThanOrEqual(branches820.clientWidth);
-        expect(branches820.rowCount).toBeGreaterThanOrEqual(5);
+        expect(branches820.tableScrollWidth).toBeLessThanOrEqual(branches820.tableClientWidth);
+        expect(branches820.colCount).toBe(4);
+        expect(branches820.rowCount).toBe(5);
+        expect(branches820.hasInspectCol).toBe(false);
         expect(branches820.cspViolations).toEqual([]);
+
+        // 4b. evoclass_viewer exact topology at 760x760 and 820x760:
+        //     - zero redundant sub-filter toolbar in Topology
+        //     - unstarted Grill workflow hides base SHA & "+0 / -0 Up to Date", shows "No commits yet"
+        //     - merged capsule renders real "dev" branch head chip + "→ dev" target
+        //     - expanding 2-commit capsule renders BOTH constituent commits with subject left >= rowLeft + 34
+        //     - Branches table at 760px AND 820px has zero overflow, 3 deduped rows, zero "dev → dev"
+        for (const width of [760, 820] as const) {
+          await cdp.send('Emulation.setDeviceMetricsOverride', {
+            width,
+            height: 760,
+            deviceScaleFactor: 1,
+            mobile: false,
+          });
+          await cdp.send('Emulation.setEmulatedMedia', {
+            features: [{ name: 'prefers-color-scheme', value: 'light' }],
+          });
+          await cdp.send('Page.navigate', { url: `${baseUrl}/host-evoclass-${width}.html` });
+          await waitForIframeReady();
+
+          const evoCheck = await evalJson<{
+            hasSubToolbar: boolean;
+            grillHasBaseSha: boolean;
+            grillHasUpToDate: boolean;
+            grillHasNoCommitsYet: boolean;
+            capsuleHasDevChip: boolean;
+            capsuleHasTargetArrow: boolean;
+            memberCount: number;
+            memberSubjects: string[];
+            minSubjectIndentPx: number;
+            branchesTabCount: string;
+            tableRowCount: number;
+            tableScrollWidth: number;
+            tableClientWidth: number;
+            hasDevToDev: boolean;
+            hasDuplicateOriginMain: boolean;
+            kpiActiveJumpsToBoard: boolean;
+          }>(`(() => {
+            const frame = document.getElementById('board-frame');
+            const doc = frame.contentDocument;
+
+            const hasSubToolbar = Boolean(doc.querySelector('.dag-panel-header, .filter-pills'));
+            const grillRow = doc.querySelector('.dag-row[data-row-id="worktree:slide-fulltext-search"]');
+            const grillText = grillRow?.textContent ?? '';
+            const grillHasBaseSha = Boolean(grillRow?.querySelector('.dag-sha'));
+            const grillHasUpToDate = /up to date|\\+0 \\/ -0/i.test(grillText);
+            const grillHasNoCommitsYet = /no commits yet/i.test(grillText);
+
+            const capsuleRow = doc.querySelector('.dag-row[data-row-id="capsule:spec-baseline-init"]');
+            const capsuleHasDevChip = Boolean(capsuleRow?.querySelector('[data-branch-chip="dev"]'));
+            const capsuleHasTargetArrow = (capsuleRow?.querySelector('.capsule-target')?.textContent ?? '').trim() === '→ dev';
+
+            // Expand 2-commit capsule and measure BOTH child rows + subject left indentation
+            doc.querySelector('button[data-capsule-slug="spec-baseline-init"]').click();
+            const memberRows = Array.from(doc.querySelectorAll('.dag-row.is-capsule-member'));
+            const memberSubjects = memberRows.map((r) => r.querySelector('.dag-subject')?.textContent?.trim() ?? '');
+            const indents = memberRows.map((r) => {
+              const rowRect = r.getBoundingClientRect();
+              const subjRect = r.querySelector('.dag-subject').getBoundingClientRect();
+              return subjRect.left - rowRect.left;
+            });
+            const minSubjectIndentPx = indents.length > 0 ? Math.min(...indents) : 0;
+
+            // Check KPI shortcut -> Board
+            doc.querySelector('button[data-kpi="active"]').click();
+            const kpiActiveJumpsToBoard = doc.querySelector('button[data-view-tab="board"]')?.getAttribute('aria-selected') === 'true';
+
+            // Check Branches table at this exact width
+            const branchesTabBtn = doc.querySelector('button[data-view-tab="branches"]');
+            const branchesTabCount = branchesTabBtn?.querySelector('.tab-count')?.textContent?.trim() ?? '';
+            branchesTabBtn.click();
+            const wrapper = doc.querySelector('.table-wrapper');
+            const tableText = wrapper?.textContent ?? '';
+            const tableRowCount = doc.querySelectorAll('.matrix-table tbody tr').length;
+
+            return {
+              hasSubToolbar,
+              grillHasBaseSha,
+              grillHasUpToDate,
+              grillHasNoCommitsYet,
+              capsuleHasDevChip,
+              capsuleHasTargetArrow,
+              memberCount: memberRows.length,
+              memberSubjects,
+              minSubjectIndentPx,
+              branchesTabCount,
+              tableRowCount,
+              tableScrollWidth: wrapper ? wrapper.scrollWidth : 0,
+              tableClientWidth: wrapper ? wrapper.clientWidth : 0,
+              hasDevToDev: tableText.includes('dev → dev'),
+              hasDuplicateOriginMain: Array.from(doc.querySelectorAll('.matrix-table tbody th')).some(
+                (th) => (th.textContent ?? '').includes('origin/main'),
+              ),
+              kpiActiveJumpsToBoard,
+            };
+          })()`);
+
+          expect(evoCheck.hasSubToolbar).toBe(false);
+          expect(evoCheck.grillHasBaseSha).toBe(false);
+          expect(evoCheck.grillHasUpToDate).toBe(false);
+          expect(evoCheck.grillHasNoCommitsYet).toBe(true);
+          expect(evoCheck.capsuleHasDevChip).toBe(true);
+          expect(evoCheck.capsuleHasTargetArrow).toBe(true);
+          expect(evoCheck.memberCount).toBe(2);
+          expect(evoCheck.memberSubjects[0]).toContain('sync(spec-baseline-init)');
+          expect(evoCheck.memberSubjects[1]).toContain('plan(spec-baseline-init)');
+          expect(evoCheck.minSubjectIndentPx).toBeGreaterThanOrEqual(34);
+          expect(evoCheck.branchesTabCount).toBe('3');
+          expect(evoCheck.tableRowCount).toBe(3);
+          expect(evoCheck.tableScrollWidth).toBeLessThanOrEqual(evoCheck.tableClientWidth);
+          expect(evoCheck.hasDevToDev).toBe(false);
+          expect(evoCheck.hasDuplicateOriginMain).toBe(false);
+          expect(evoCheck.kpiActiveJumpsToBoard).toBe(true);
+        }
+
+        // 4c. Auto-detect Chinese (zh-CN) locale when navigator.language starts with zh
+        const scriptHandle = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `Object.defineProperty(Navigator.prototype, 'language', { get: () => 'zh-CN', configurable: true });`,
+        });
+        await cdp.send('Page.navigate', { url: `${baseUrl}/host-evoclass-zh-820.html` });
+        await waitForIframeReady();
+        const zhAutoCheck = await evalJson<{
+          docLang: string;
+          tabTopologyText: string;
+          grillText: string;
+          localeBtnText: string;
+        }>(`(() => {
+          const doc = document.getElementById('board-frame').contentDocument;
+          return {
+            docLang: doc.documentElement.lang,
+            tabTopologyText: doc.querySelector('button[data-view-tab="topology"]')?.textContent?.trim() ?? '',
+            grillText: doc.querySelector('.dag-row[data-row-id="worktree:slide-fulltext-search"]')?.textContent ?? '',
+            localeBtnText: doc.querySelector('.topbar-utilities button')?.textContent?.trim() ?? '',
+          };
+        })()`);
+        if (typeof scriptHandle.identifier === 'string') {
+          await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {
+            identifier: scriptHandle.identifier,
+          });
+        }
+        expect(zhAutoCheck.docLang).toBe('zh-CN');
+        expect(zhAutoCheck.tabTopologyText).toContain('拓扑图');
+        expect(zhAutoCheck.grillText).toContain('暂无代码提交');
+        expect(zhAutoCheck.localeBtnText).toContain('中');
 
         // 5. 1440x900 Dark Theme inside real <iframe> + open conflict drawer
         await cdp.send('Emulation.setDeviceMetricsOverride', {
