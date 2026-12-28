@@ -1648,7 +1648,7 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       expect(seenUserTexts).toHaveLength(1);
       expect(feishu.repliedTextMessages).toHaveLength(1);
       expect(feishu.repliedTextMessages[0]?.text).toBe(
-        'Queued for your next message:\n- COMP6708.pdf (170.7 KB)',
+        'Files received:\n- COMP6708.pdf (170.7 KB)\n\nYou can keep sending files. Waiting for your text message before processing.',
       );
       const receiptMsgId = feishu.repliedTextMessages[0]!.messageId;
 
@@ -1676,7 +1676,7 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       expect(feishu.updatedTextMessages).toHaveLength(1);
       expect(feishu.updatedTextMessages[0]).toEqual({
         messageId: receiptMsgId,
-        text: 'Queued for your next message:\n- COMP6708.pdf (170.7 KB)\n- data.xlsx (2 KB)',
+        text: 'Files received:\n- COMP6708.pdf (170.7 KB)\n- data.xlsx (2 KB)\n\nYou can keep sending files. Waiting for your text message before processing.',
       });
       const pendingOnDisk = store.readThreadPendingFiles(
         'theta',
@@ -1757,7 +1757,7 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       expect(seenUserTexts).toHaveLength(2);
       expect(feishu.repliedTextMessages).toHaveLength(2);
       expect(feishu.repliedTextMessages[1]?.text).toBe(
-        'Queued for your next message:\n- notes.pdf (4 KB)',
+        'Files received:\n- notes.pdf (4 KB)\n\nYou can keep sending files. Waiting for your text message before processing.',
       );
       expect(
         store.readThreadPendingFiles('theta', 'thread_om_theta_root')?.items,

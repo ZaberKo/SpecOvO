@@ -1037,7 +1037,7 @@ export function formatQueuedFileByteSize(bytes: number): string {
 export function formatQueuedThreadFilesReceiptText(
   items: readonly PendingThreadFileItem[],
 ): string {
-  const lines = ["Queued for your next message:"];
+  const lines = ["Files received:"];
   for (const item of items) {
     const displayName =
       item.originalName?.trim() ||
@@ -1053,6 +1053,8 @@ export function formatQueuedThreadFilesReceiptText(
       lines.push(`- ${displayName} (download failed: ${item.error || "unavailable"})`);
     }
   }
+  lines.push("");
+  lines.push("You can keep sending files. Waiting for your text message before processing.");
   return lines.join("\n");
 }
 
