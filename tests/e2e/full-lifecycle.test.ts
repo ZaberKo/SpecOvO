@@ -56,11 +56,15 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
   let docSeq = 0;
   let tabSeq = 0;
   let mediaSeq = 0;
+  let imageSeq = 0;
+  let ephemSeq = 0;
 
   const chats = new Map<string, E2EChatState>(Object.entries(chatsInit));
   const cards = new Map<string, CardKitV2Card>();
   const dmsSent: Array<{ receiveId: string; msgType: string; text?: string; cardId?: string; messageId: string }> = [];
   const groupMessages: Array<{ chatId: string; msgType: string; cardId?: string; messageId: string }> = [];
+  const ephemeralMessages: Array<{ messageId: string; chatId: string; openId: string; card: CardKitV2Card }> = [];
+  const deletedEphemeralIds: string[] = [];
   const threadReplies: Array<{ replyToMessageId: string; msgType: string; text?: string; cardId?: string; messageId: string }> = [];
   const folders = new Map<string, { name: string; parentToken: string }>();
   const movedFolders: Array<{ fileToken: string; targetFolderToken: string }> = [];
@@ -69,6 +73,7 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
   const pinnedMessageIds: string[] = [];
   const unpinnedMessageIds: string[] = [];
   const uploadedMedia: Array<{ fileToken: string; fileName: string; size: number }> = [];
+  const uploadedImages: Array<{ imgKey: string; imageType: string }> = [];
 
   const wsClient: FeishuWsClientLike & { started: boolean; closed: boolean } = {
     started: false,
@@ -83,6 +88,13 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
 
   const client = {
     im: {
+      image: {
+        create: async (payload: { data: { image_type: string } }) => {
+          const imgKey = `img_v3_${++imageSeq}`;
+          uploadedImages.push({ imgKey, imageType: payload.data.image_type });
+          return { code: 0, data: { image_key: imgKey } };
+        },
+      },
       chat: {
         get: async (payload: { path: { chat_id: string } }) => {
           const chat = chats.get(payload.path.chat_id);
@@ -265,6 +277,21 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
       if (req.url === '/open-apis/bot/v3/info') {
         return { code: 0, bot: { open_id: 'ou_global_bot', app_name: 'SpecOvO' } };
       }
+      if (req.method === 'POST' && req.url === '/open-apis/ephemeral/v1/send') {
+        const messageId = `om_ephem_${++ephemSeq}`;
+        ephemeralMessages.push({
+          messageId,
+          chatId: String(req.data?.chat_id ?? ''),
+          openId: String(req.data?.open_id ?? ''),
+          card: req.data?.card as CardKitV2Card,
+        });
+        return { code: 0, data: { message_id: messageId } };
+      }
+      if (req.method === 'POST' && req.url === '/open-apis/ephemeral/v1/delete') {
+        const messageId = String(req.data?.message_id ?? '');
+        if (messageId) deletedEphemeralIds.push(messageId);
+        return { code: 0, data: {} };
+      }
       if (req.method === 'POST' && req.url === '/open-apis/im/v1/pins') {
         const msgId = String(req.data?.message_id ?? '');
         if (msgId) pinnedMessageIds.push(msgId);
@@ -364,6 +391,8 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
     cards,
     dmsSent,
     groupMessages,
+    ephemeralMessages,
+    deletedEphemeralIds,
     threadReplies,
     folders,
     movedFolders,
@@ -372,6 +401,7 @@ function createE2EFeishuHub(chatsInit: Record<string, E2EChatState>) {
     pinnedMessageIds,
     unpinnedMessageIds,
     uploadedMedia,
+    uploadedImages,
   };
 }
 
@@ -599,30 +629,19 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
 
       // 5. Bound Group: regular `Member` (`ou_dev_member`) mentions `@SpecOvO` (no pre-init lockout!)
       //    -> `Orchestrator` starts workflow `add-csv-export`, authors spec, and submits Plan Approval Card via `specovo-bot card approval`!
-      const planReviewFile = path.join(os.tmpdir(), `e2e-plan-${Date.now()}.json`);
+      const planReviewFile = path.join(os.tmpdir(), `e2e-plan-${Date.now()}.md`);
       await fs.writeFile(
         planReviewFile,
-        JSON.stringify({
-          title: 'Add CSV Export',
-          goal: 'Provide UTF-8 BOM CSV export for spreadsheet users.',
-          outOfScope: ['Binary XLSX'],
-          items: [
-            {
-              id: 'utf8_bom',
-              tier: 'yellow',
-              takeaway: 'Include UTF-8 BOM prefix on exported CSV files',
-              key: 'Ensures Excel opens non-ASCII headers cleanly.',
-              full: '### UTF-8 BOM\nExported CSV files SHALL begin with `\\uFEFF`.',
-            },
-            {
-              id: 'rfc_quoting',
-              tier: 'green',
-              takeaway: 'Escape embedded commas and quotes per RFC 4180',
-              key: 'Standard CSV escaping.',
-              full: '### Escaping\nFields containing commas SHALL be quoted.',
-            },
-          ],
-        }),
+        [
+          '# Add CSV Export',
+          '',
+          'Provide UTF-8 BOM CSV export for spreadsheet users.',
+          '',
+          'Out of scope: Binary XLSX',
+          '',
+          '1. Include UTF-8 BOM prefix on exported CSV files. Ensures Excel opens non-ASCII headers cleanly without encoding prompts. Exported CSV files begin with `\\uFEFF`.',
+          '2. Escape embedded commas and quotes per RFC 4180. Standard CSV escaping keeps multi-line cells intact across spreadsheet readers. Fields containing commas or quotes are wrapped in double quotes.',
+        ].join('\n'),
         'utf8',
       );
 
@@ -634,10 +653,10 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
         'I created the isolated workflow worktree and submitted the Plan Review card directly in this thread. The specification defines UTF-8 BOM output for Excel compatibility alongside standard RFC 4180 escaping so downstream CSV parsers behave predictably across platforms.',
         '',
         '### Review Focus',
-        'Please review the yellow UTF-8 BOM trade-off item before clicking Approve. All routine quoting behavior is summarized cleanly as green items and can be expanded in-place with the TextFold zoom buttons or inspected verbatim inside the linked Review Cloud Doc.',
+        'Click any numbered item on the card to unfold its rationale and details in place, or switch between Points, Brief, and Full before clicking Approve.',
         '',
         '### Next Steps',
-        'Once a Project Maintainer approves the plan card above, I will immediately implement the exporter, capture verification proof artifacts outside the repository tree, and post the Outcome Acceptance card in this same thread for final sign-off.',
+        'Once approved, I will implement the exporter, capture verification proof artifacts outside the repository tree, and post the Outcome Acceptance card in this same thread for final sign-off.',
       ].join('\n');
 
       faux.setResponses([
@@ -689,7 +708,7 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       const planState = store.readWorkflowState('export-svc', 'add-csv-export');
       expect(planState.stage).toBe('plan_review');
       expect(planState.approvalCardId).toBeTruthy();
-      expect(planState.planDocToken).toBeTruthy();
+      expect(planState.planDocToken).toBeUndefined();
       expect('specWorktreePath' in planState).toBe(false);
 
       // 6. Verify completed StreamingReplyCard renders full prose cleanly (without tf_zoom_bar)
@@ -741,10 +760,9 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       )) as FeishuCardActionResponse;
       expect(JSON.stringify(approvalZoomRes.card?.data)).toContain('appr_zoom_bar');
 
-      // 7. Non-group outsider clicking `[ Approve ]` -> rejected; bound-group Member passes RBAC
-      //    (blocked only by unticked `🟡` checker), and Group Owner (`ou_group_owner`) ticks `🟡` & clicks `[ Approve ]`
+      // 7. Non-group outsider clicking `[ Approve ]` -> rejected; bound-group Member approves in 1 click
       //    -> wakes Orchestrator -> implements + captures screenshot -> posts Acceptance Approval Card!
-      const acceptReviewFile = path.join(os.tmpdir(), `e2e-accept-${Date.now()}.json`);
+      const acceptReviewFile = path.join(os.tmpdir(), `e2e-accept-${Date.now()}.md`);
       const planSessionId = runtimeRef.gate
         .getActiveApprovalSession('export-svc', 'add-csv-export', 'plan')!
         .getThreadCard()!.messageId!;
@@ -785,20 +803,14 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
           await fs.writeFile(path.join(artifactsPath, 'ui-proof.png'), TINY_PNG_BYTES);
           await fs.writeFile(
             acceptReviewFile,
-            JSON.stringify({
-              title: 'Add CSV Export',
-              goal: 'Implemented and live-verified UTF-8 BOM CSV exporter.',
-              items: [
-                {
-                  id: 'verified_csv',
-                  tier: 'green',
-                  takeaway: 'Verified UTF-8 BOM CSV output and captured screenshot proof',
-                  key: 'All live checks passed with 0 Must Fix.',
-                  full: 'Ran node smoke check and captured ui-proof.png.',
-                  screenshots: ['ui-proof.png'],
-                },
-              ],
-            }),
+            [
+              '# Add CSV Export',
+              '',
+              'Implemented and live-verified UTF-8 BOM CSV exporter.',
+              '',
+              '1. Verified UTF-8 BOM CSV output and captured screenshot proof. All live checks passed with 0 Must Fix. Ran node smoke check and captured ui-proof.png.',
+              '   ![CSV preview](ui-proof.png)',
+            ].join('\n'),
             'utf8',
           );
           return fauxAssistantMessage(
@@ -847,8 +859,8 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
 
       const acceptState = store.readWorkflowState('export-svc', 'add-csv-export');
       expect(acceptState.stage).toBe('outcome_review');
-      expect(acceptState.acceptanceDocToken).toBeTruthy();
-      expect(hub.uploadedMedia).toHaveLength(1);
+      expect(acceptState.acceptanceDocToken).toBeUndefined();
+      expect(hub.uploadedImages).toHaveLength(1);
 
       // 8. Group Owner clicks `[ Approve ]` on Acceptance Card -> Orchestrator runs `spec-sync`,
       //    merges onto `main`, and runs `specovo-bot finish` to tear down worktree, Unpin Workflow Card,
@@ -928,7 +940,7 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
       expect(repoSpec).toContain('export/csv.md');
       await expect(fs.access(worktreePath)).rejects.toThrow();
 
-      // 9. Clicking `[ Config ]` on the pinned Dashboard Card posts a dismissible Config Card directly to main group chat!
+      // 9. Clicking `[ Config ]` on the pinned Dashboard Card sends a per-user Ephemeral Config Card (only visible to clicking user, zero main-group spam)!
       const groupMsgCountBeforeCfg = hub.groupMessages.length;
       const openCfgRes = (await dispatcher.invoke(
         {
@@ -950,15 +962,14 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
         },
         { needCheck: false },
       )) as FeishuCardActionResponse;
-      expect(openCfgRes.toast?.content).toContain('in group');
-      const directCfgMessages = hub.groupMessages.slice(groupMsgCountBeforeCfg);
+      expect(openCfgRes.toast?.content).toContain('only visible to you');
+      expect(hub.groupMessages.length).toBe(groupMsgCountBeforeCfg);
       expect(
-        directCfgMessages.some(
+        hub.ephemeralMessages.some(
           (m) =>
             m.chatId === 'oc_export_group' &&
-            m.msgType === 'interactive' &&
-            Boolean(m.cardId) &&
-            JSON.stringify(hub.cards.get(m.cardId!)).includes('cfg.close'),
+            m.openId === 'ou_group_owner' &&
+            JSON.stringify(m.card).includes('cfg.close'),
         ),
       ).toBe(true);
       expect(
@@ -1199,22 +1210,16 @@ describe('End-to-End Single-Repo In-Thread Approval, 3-Role Routing, TextFold Zo
     try {
       const wt1 = store.paths.worktreeDir('multi-wf-app', 'feat-v1');
       const wt2 = store.paths.worktreeDir('multi-wf-app', 'fix-v1-bug');
-      const plan1File = path.join(os.tmpdir(), `multi-wf-plan1-${Date.now()}.json`);
+      const plan1File = path.join(os.tmpdir(), `multi-wf-plan1-${Date.now()}.md`);
       await fs.writeFile(
         plan1File,
-        JSON.stringify({
-          title: 'Feature V1',
-          goal: 'Deliver Feature V1 with temporary codex coder override.',
-          items: [
-            {
-              id: 'v1_core',
-              tier: 'green',
-              takeaway: 'Add feature v1 module',
-              key: 'Clean additive feature.',
-              full: 'Adds src/v1.ts and spec/specs/core/v1.md.',
-            },
-          ],
-        }),
+        [
+          '# Feature V1',
+          '',
+          'Deliver Feature V1 with temporary codex coder override.',
+          '',
+          '1. Add feature v1 module. Clean additive feature. Adds src/v1.ts and spec/specs/core/v1.md.',
+        ].join('\n'),
         'utf8',
       );
 

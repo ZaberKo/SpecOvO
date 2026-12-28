@@ -23,7 +23,6 @@ import {
   buildOrchestratorSystemPrompt,
   buildProjectSandboxRoots,
   buildRecoveryWakePrompt,
-  buildReviewDocCommentsTurnContext,
   createUnifiedBwrapBashTool,
   extractLastJsonFence,
   formatSubagentTaskPrompt,
@@ -937,33 +936,13 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     expect(emptyNameWake).toContain('approvedBy: a project member');
     expect(emptyNameWake).not.toContain('ou_empty_88');
 
-    expect(
-      buildReviewDocCommentsTurnContext({
-        phase: 'plan',
-        workflowSlug: 'fix-csv',
-        cloudDocToken: 'doxcn_plan_1',
-        cloudDocComments: [],
-        userMessageText: '1、2 可以',
-      }),
-    ).toBe('1、2 可以');
-
-    const withDocComments = buildReviewDocCommentsTurnContext({
-      phase: 'plan',
-      workflowSlug: 'fix-csv',
-      cloudDocToken: 'doxcn_plan_1',
-      cloudDocComments: [
-        {
-          commentId: 'cmt_9',
-          quote: '30 minutes TTL',
-          replies: ['Change to 45 minutes'],
-        },
-      ],
-      userMessageText: '1 可以，文档评论里的 TTL 改一下',
+    const orchPromptText = buildOrchestratorSystemPrompt({
+      projectId: 'proj-alpha',
+      threadId: 'th-1',
     });
-    expect(withDocComments).toContain('[System Context — Unresolved Review Cloud Doc Comments]');
-    expect(withDocComments).toContain('cloudDocToken: doxcn_plan_1');
-    expect(withDocComments).toContain('Change to 45 minutes');
-    expect(withDocComments).toContain('1 可以，文档评论里的 TTL 改一下');
+    expect(orchPromptText).not.toContain('[System Context — Unresolved Review Cloud Doc Comments]');
+    expect(orchPromptText).not.toContain('+resolve-comment');
+    expect(orchPromptText).toContain('point-first');
 
     const blockedTurnCtx = buildBlockedWorkflowTurnContext({
       workflowSlug: 'fix-csv',

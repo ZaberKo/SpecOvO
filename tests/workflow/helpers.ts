@@ -69,6 +69,18 @@ export interface FakeFeishuEnvironment {
     parentNode: string;
     size: number;
   }>;
+  readonly uploadedImages: Array<{
+    imgKey: string;
+    imageType: string;
+    bytes: number;
+  }>;
+  readonly ephemeralMessages: Array<{
+    messageId: string;
+    chatId: string;
+    openId: string;
+    card: CardKitV2Card;
+  }>;
+  readonly deletedEphemeralMessageIds: string[];
   readonly chatTabs: Map<string, Array<{ tab_id: string; tab_name: string; tab_type: string; doc?: string }>>;
   readonly pinnedMessageIds: string[];
   readonly unpinnedMessageIds: string[];
@@ -106,7 +118,21 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     parentNode: string;
     size: number;
   }> = [];
+  const uploadedImages: Array<{
+    imgKey: string;
+    imageType: string;
+    bytes: number;
+  }> = [];
+  const ephemeralMessages: Array<{
+    messageId: string;
+    chatId: string;
+    openId: string;
+    card: CardKitV2Card;
+  }> = [];
+  const deletedEphemeralMessageIds: string[] = [];
   let mediaSeq = 0;
+  let imageSeq = 0;
+  let ephemSeq = 0;
   let tabSeq = 0;
   const chatTabs = new Map<
     string,
@@ -162,6 +188,20 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
       },
     },
     im: {
+      image: {
+        create: async (payload: {
+          data: { image_type: string; image: Buffer | NodeJS.ReadableStream };
+        }) => {
+          const imgKey = `img_v3_${++imageSeq}`;
+          const bytes = Buffer.isBuffer(payload.data.image) ? payload.data.image.byteLength : 68;
+          uploadedImages.push({
+            imgKey,
+            imageType: payload.data.image_type,
+            bytes,
+          });
+          return { code: 0, data: { image_key: imgKey } };
+        },
+      },
       message: {
         create: async (payload: {
           data: { receive_id: string; msg_type: string; content: string };
@@ -412,6 +452,25 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
         return { code: 0, data: { reply_id: replyId } };
       }
 
+      if (req.method === 'POST' && req.url === '/open-apis/ephemeral/v1/send') {
+        const messageId = `om_ephem_${++ephemSeq}`;
+        ephemeralMessages.push({
+          messageId,
+          chatId: String(req.data?.chat_id ?? ''),
+          openId: String(req.data?.open_id ?? ''),
+          card: req.data?.card as CardKitV2Card,
+        });
+        return { code: 0, data: { message_id: messageId } };
+      }
+
+      if (req.method === 'POST' && req.url === '/open-apis/ephemeral/v1/delete') {
+        const messageId = String(req.data?.message_id ?? '');
+        if (messageId) {
+          deletedEphemeralMessageIds.push(messageId);
+        }
+        return { code: 0, data: {} };
+      }
+
       if (req.method === 'POST' && req.url === '/open-apis/im/v1/pins') {
         const msgId = String(req.data?.message_id ?? '');
         if (msgId) pinnedMessageIds.push(msgId);
@@ -523,6 +582,9 @@ export function createFakeFeishuEnvironment(): FakeFeishuEnvironment {
     postedCommentReplies,
     solvedCommentIds,
     uploadedMedia,
+    uploadedImages,
+    ephemeralMessages,
+    deletedEphemeralMessageIds,
     chatTabs,
     pinnedMessageIds,
     unpinnedMessageIds,

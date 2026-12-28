@@ -12,7 +12,8 @@ import {
   evaluateMountTableAccess,
   runGit,
 } from '../../src/execution/index.js';
-import { DocxBlockType } from '../../src/feishu/types.js';
+import { APPROVAL_CARD_ACTIONS } from '../../src/feishu/cards/index.js';
+import { parseReviewMarkdown } from '../../src/feishu/docs/index.js';
 import { createSpecovoWorkflowRuntime } from '../../src/workflow/index.js';
 import {
   createWorkflowTestSandbox,
@@ -163,85 +164,86 @@ describe('Single-Worktree Per-Project Sandbox, Surviving Proof Artifacts & Revie
       const validShotPath = path.join(artifactsDir, 'csv-preview.png');
       await fs.writeFile(validShotPath, TINY_PNG_BYTES);
 
-      // Submit validated ReviewSubmission JSON (`phase: "acceptance"`)
-      const submitted = await runtime.gate.submitApprovalFromJson({
+      // Submit validated point-first TextFold Markdown (`phase: "acceptance"`)
+      const submitted = await runtime.gate.submitApprovalCard({
         projectId: 'verify-gate2-proj',
         slug: 'verify-csv',
         phase: 'acceptance',
         replyToMessageId: 'om_verify_g2',
-        submission: {
-          title: 'Verify CSV Export',
-          goal: 'Verified UTF-8 CSV export CLI with live preview screenshot.',
-          outOfScope: ['Parquet binary export'],
-          items: [
-            {
-              id: 'csv_cli_proof',
-              tier: 'green',
-              takeaway: 'CLI CSV export writes UTF-8 rows and preserves quoting',
-              key: 'Executed live node CLI against sample JSON and captured preview screenshot.',
-              full: 'Command: node export-cli.js --input sample.json\nExited 0 with 2 formatted rows.',
-              sourcePath: 'spec/specs/export/csv.md',
-              ioSampleCode: '$ node export-cli.js --input sample.json\nid,name\n1,Alice',
-              screenshots: [{ filePath: 'csv-preview.png', caption: 'Rendered CSV preview' }],
-            },
-            {
-              id: 'blast_radius_unproven',
-              tier: 'yellow',
-              takeaway: 'Confirm multi-worker streaming backpressure was not stress-harnessed',
-              key: 'Single-process replay passed; multi-worker race remains unverified locally.',
-              full: 'Not verified: concurrent multi-worker backpressure under 10k rows/s.',
-              sourcePath: 'spec/changes/verify-csv/proposal.md',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Verify CSV Export',
+            '',
+            'Verified UTF-8 CSV export CLI with live preview screenshot.',
+            '',
+            'Out of scope: Parquet binary export',
+            '',
+            '1. CLI CSV export writes UTF-8 rows and preserves quoting. Executed live node CLI against sample JSON and captured preview screenshot. Exited 0 with 2 formatted rows.',
+            '   ```text',
+            '   $ node export-cli.js --input sample.json',
+            '   id,name',
+            '   1,Alice',
+            '   ```',
+            '   ![Rendered CSV preview](csv-preview.png)',
+            '2. Multi-worker streaming backpressure was not stress-harnessed locally. Single-process replay passed deterministically. Concurrent multi-worker backpressure under 10k rows/s remains an external load-test boundary.',
+          ].join('\n'),
+        ),
       });
 
       const state = sb.store.readWorkflowState('verify-gate2-proj', 'verify-csv');
       expect(state.stage).toBe('outcome_review');
-      expect(state.riskTier).toBe('yellow');
-      expect(state.flaggedDecisions).toEqual(['blast_radius_unproven']);
+      expect(state.riskTier).toBe('green');
       expect(state.approvalCardId).toBe(submitted.approvalCardId);
-      expect(state.acceptanceDocToken).toBe(submitted.reviewDocToken);
+      expect(state.acceptanceDocToken).toBeUndefined();
 
       // Worktree git status stays 100% clean because screenshot lives in sibling artifacts/<slug>/!
       const worktreeStatus = await runGit(worktreePath, ['status', '--porcelain']);
       expect(worktreeStatus.stdout.trim()).toBe('');
 
-      // Review Cloud Doc uploaded the verified PNG screenshot cleanly
-      const plainText = sb.feishu.extractDocPlainText(submitted.reviewDocToken);
-      expect(plainText).toContain('CLI CSV export writes UTF-8 rows');
-      expect(plainText).toContain('node export-cli.js --input sample.json');
-      expect(plainText).toContain('Confirm multi-worker streaming backpressure');
+      // Zero per-round Review Cloud Docs created; screenshot uploaded directly via `im.v1.image.create`
+      // and rendered inside `.local-open` unfolded item 1 on the in-thread ApprovalCard!
+      expect(sb.feishu.uploadedImages).toHaveLength(1);
+      expect(sb.feishu.uploadedImages[0]?.imageType).toBe('message');
 
-      const doc = sb.feishu.docs.get(submitted.reviewDocToken)!;
-      const imageBlocks = doc.blocks.filter((b) => b.block_type === DocxBlockType.Image);
-      expect(imageBlocks).toHaveLength(1);
-      expect(imageBlocks[0]!.image?.token).toBe('img_tok_1');
-      expect(sb.feishu.uploadedMedia).toHaveLength(1);
-      expect(sb.feishu.uploadedMedia[0]!.fileName).toMatch(/^screenshot-[0-9a-f-]+\.png$/);
+      const session = runtime.gate.getActiveApprovalSession(
+        'verify-gate2-proj',
+        'verify-csv',
+        'acceptance',
+      )!;
+      const unfoldRes = await session.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        action: {
+          value: {
+            action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+            itemIndex: 0,
+            zoomLevel: 'points',
+            openItems: [],
+          },
+        },
+      });
+      const unfoldedJson = JSON.stringify(unfoldRes.card?.data);
+      expect(unfoldedJson).toContain('CLI CSV export writes UTF-8 rows');
+      expect(unfoldedJson).toContain('node export-cli.js --input sample.json');
+      expect(unfoldedJson).toContain(sb.feishu.uploadedImages[0]!.imgKey);
 
-      // Reject path-traversal screenshot pointing outside artifacts & /tmp (e.g. `../../../config.jsonc`)
+      // Reject path-traversal screenshot pointing outside artifacts & /tmp (e.g. inside SPECOVO_HOME root)
       const outsideSecretPng = path.join(sb.store.homeDir, 'escape-shot.png');
       await fs.writeFile(outsideSecretPng, TINY_PNG_BYTES);
       await expect(
-        runtime.gate.submitApprovalFromJson({
+        runtime.gate.submitApprovalCard({
           projectId: 'verify-gate2-proj',
           slug: 'verify-csv',
           phase: 'acceptance',
-          submission: {
-            title: 'Escape Attempt',
-            goal: 'Should reject out-of-boundary screenshot.',
-            items: [
-              {
-                id: 'bad_shot',
-                tier: 'green',
-                takeaway: 'Bad screenshot path',
-                key: 'Attempts to escape artifacts directory.',
-                full: 'Should fail closed.',
-                screenshots: [outsideSecretPng],
-              },
-            ],
-          },
+          submission: parseReviewMarkdown(
+            [
+              '# Escape Attempt',
+              '',
+              'Should reject out-of-boundary screenshot.',
+              '',
+              '1. Bad screenshot path. Attempts to escape artifacts directory.',
+              `   ![escape](${outsideSecretPng})`,
+            ].join('\n'),
+          ),
         }),
       ).rejects.toThrow(/escapes allowed sandbox directory/);
     } finally {

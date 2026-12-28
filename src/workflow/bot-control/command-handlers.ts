@@ -768,7 +768,7 @@ async function handleCard(
         ok: false,
         stdout: '',
         stderr:
-          '`specovo-bot card approval --phase <plan|acceptance> --file <json-path>` can only be run inside a bound project group workflow thread.',
+          '`specovo-bot card approval --phase <plan|acceptance> --file <md-path>` can only be run inside a bound project group workflow thread.',
       };
     }
 
@@ -800,7 +800,7 @@ async function handleCard(
       return {
         ok: false,
         stdout: '',
-        stderr: `Unexpected argument "${rest[i]}". Usage: specovo-bot card approval --phase <plan|acceptance> --file <json-path>`,
+        stderr: `Unexpected argument "${rest[i]}". Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path>`,
       };
     }
 

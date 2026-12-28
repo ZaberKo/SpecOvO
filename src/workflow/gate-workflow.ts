@@ -75,8 +75,9 @@ function errorMessage(error: unknown): string {
 
 /**
  * End-to-end single-worktree workflow engine facade coordinating:
- * - `ApprovalLifecycleManager`: single-page Review Cloud Docs, `MaintainerApprovalCard` publishing,
- *   `review-<phase>-r<round>.json` persistence, and post-restart `hydrateThreadCard` re-hydration.
+ * - `ApprovalLifecycleManager`: point-first TextFold Markdown parsing, inline screenshot uploads,
+ *   in-thread `ApprovalCard` publishing, `review-<phase>-r<round>.md` persistence, and post-restart
+ *   `hydrateThreadCard` re-hydration.
  * - `ProgressCardLifecycleManager`: unified `ThreadProgressCardController` instantiation, Pin/Unpin,
  *   15s `tasks.md` checklist disk polling, and terminal pruning.
  * - `HerdrLifecycleManager`: per-workflow `TaskHerdrSessionController` supervision (`herdr --session specovo`).

@@ -5,6 +5,8 @@ import {
   createAndReplyCard,
   createAndSendCard,
   isDeletedOrInvalidCardError,
+  sendEphemeralCard,
+  tryDeleteEphemeralCard,
   tryDeleteMessage,
   tryPinMessage,
   tryPutTopNotice,
@@ -21,7 +23,6 @@ import {
   getWorkflowStageLabel,
   isApprovalWorkflowStage,
   isTerminalWorkflowStage,
-  resolveWorkflowReviewDocUrl,
   riskTierEmojiPrefix,
   sortWorkflowsLatestFirst,
 } from "../../src/feishu/cards/workflow-presentation.js";
@@ -203,9 +204,19 @@ describe("Extracted Feishu shared primitives and barrel seams", () => {
     expect(await tryPutTopNotice(mockClient, "oc_1", "om_sent")).toBe(true);
     expect(await tryDeleteMessage(mockClient, "om_sent")).toBe(true);
     expect(calls).toContain("DELETE /open-apis/im/v1/messages/om_sent");
+
+    await sendEphemeralCard({
+      client: mockClient,
+      chatId: "oc_1",
+      openId: "ou_1",
+      card: sampleCard,
+    });
+    expect(calls).toContain("POST /open-apis/ephemeral/v1/send");
+    expect(await tryDeleteEphemeralCard(mockClient, "om_ephem_1")).toBe(true);
+    expect(calls).toContain("POST /open-apis/ephemeral/v1/delete");
   });
 
-  it("formats workflow stage, risk, timestamp, branch, override, and review doc URLs consistently", () => {
+  it("formats workflow stage, risk, timestamp, branch, and override summaries consistently", () => {
     expect(isTerminalWorkflowStage("merged")).toBe(true);
     expect(isTerminalWorkflowStage("reverted")).toBe(true);
     expect(isTerminalWorkflowStage("coding")).toBe(false);
@@ -241,15 +252,10 @@ describe("Extracted Feishu shared primitives and barrel seams", () => {
       stage: "plan_review" as const,
       branch: "specovo/feat-1",
       codeBaseRef: "main",
-      planDocToken: "doc_plan_1",
-      acceptanceDocToken: "doc_acc_1",
       updatedAt: "2026-12-25T20:00:00.000Z",
     };
     expect(formatPlainBranchSummary(sampleTask)).toBe("specovo/feat-1 (base: main)");
     expect(formatMarkdownBranchSummary(sampleTask)).toBe("`specovo/feat-1` ← `main`");
-    expect(resolveWorkflowReviewDocUrl(sampleTask, "https://feishu.cn/")).toBe(
-      "https://feishu.cn/docx/doc_plan_1",
-    );
 
     const sorted = sortWorkflowsLatestFirst([
       { slug: "b", updatedAt: "2026-12-25T10:00:00.000Z" },

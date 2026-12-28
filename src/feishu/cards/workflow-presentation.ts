@@ -5,12 +5,8 @@ import {
   type WorkflowStage,
   type WorkflowState,
 } from "../../storage/schemas.js";
-import {
-  resolveActiveReviewDocToken,
-  type CardKitV2TagColor,
-  type RiskTier,
-} from "../types.js";
-import { escapeCardMarkdownText, sanitizeCardUrl } from "./schema-guard.js";
+import type { CardKitV2TagColor, RiskTier } from "../types.js";
+import { escapeCardMarkdownText } from "./schema-guard.js";
 
 export const TERMINAL_WORKFLOW_STAGES: ReadonlySet<WorkflowStage> = new Set<WorkflowStage>(
   TERMINAL_TASK_STAGES,
@@ -224,19 +220,6 @@ export function formatMarkdownBranchSummary(
   return base
     ? `\`${escapeCardMarkdownText(branch)}\` ← \`${escapeCardMarkdownText(base)}\``
     : `\`${escapeCardMarkdownText(branch)}\``;
-}
-
-export function resolveWorkflowReviewDocUrl(
-  task: Parameters<typeof resolveActiveReviewDocToken>[0],
-  webOrigin: string,
-  options?: { readonly sanitizeForCard?: boolean },
-): string | undefined {
-  const token = resolveActiveReviewDocToken(task);
-  if (!token) {
-    return undefined;
-  }
-  const rawUrl = `${webOrigin.replace(/\/+$/, "")}/docx/${encodeURIComponent(token)}`;
-  return options?.sanitizeForCard === false ? rawUrl : sanitizeCardUrl(rawUrl);
 }
 
 export function sortWorkflowsLatestFirst<T extends Pick<WorkflowState, "updatedAt" | "slug">>(

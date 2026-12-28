@@ -1,9 +1,10 @@
 ---
 name: feishu-control
 description: >-
-  Command reference and ReviewSubmission JSON schema for SpecOvO's internal
-  `specovo-bot` control modules (`status`, `card`, `init`, `start`, `stage`,
-  `finish`) across Global Admin DM, unbound groups, and bound project groups.
+  Command reference and point-first TextFold Markdown review format for
+  SpecOvO's internal `specovo-bot` control modules (`status`, `card`, `init`,
+  `start`, `stage`, `finish`) across Global Admin DM, unbound groups, and bound
+  project groups.
 ---
 
 # `specovo-bot` Control Modules Reference
@@ -23,44 +24,32 @@ specovo-bot status [--project <project>] [--workflow <slug>]
 ```bash
 specovo-bot card config [--project <project>]
 specovo-bot card dashboard [--project <project>]
-specovo-bot card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]
+specovo-bot card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]
 ```
-- **`card config`**: in `Global Admin` DM, sends the **Global Config Card** (or a project's **Project Config Card** when `--project <project>` is passed); in a bound group thread, posts the **Project Config Card** in-thread (`Maintainer`s save/reset).
+- **`card config`**: in `Global Admin` DM, sends the **Global Config Card** (or a project's **Project Config Card** when `--project <project>` is passed); in a bound group thread, posts the **Project Config Card** in-thread (`Maintainer`s save/reset; ordinary `Member`s view grayed-out `disabled: true` controls). Clicking `[ Config ]` on the pinned main-chat `Project Board` sends a per-user dismissible `[ Close ]` Feishu Ephemeral Card visible strictly to the clicking user.
 - **`card dashboard`**: refreshes (or re-creates and pins in main chat if missing) the single pinned **Project Workflows Dashboard Card** and syncs the group's top `chat_tab` **Project Board Cloud Doc** (in `Global Admin` DM, `--project <project>` sends a DM preview).
-- **`card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]`** (bound-group workflow thread): write a validated TextFold JSON file (strict `additionalProperties: false` — do not invent extra keys) to `<artifactsDir>/review-<phase>.json` or `$SPECOVO_ARTIFACTS_DIR/review-<slug>.json` (using built-in `write` or `bash` into `projects/<project>/artifacts/` — **never** write it to `/tmp/...` in one `bash` call for a later command, because `bwrap` uses an ephemeral per-command `/tmp`), then run this command to publish the folded **Review Cloud Doc** (auto-uploading `screenshots` from anywhere under `$SPECOVO_ARTIFACTS_DIR`, including `artifacts/<slug>/`, `artifacts/attachments/`, and `artifacts/tmp/`) and post the **In-Thread Approval Card** (auto-superseding any earlier pending card in this thread):
-  ```json
-  {
-    "title": "Add OAuth2 PKCE Login",
-    "goal": "One-sentence goal shown at the top of the card and review doc.",
-    "outOfScope": ["Legacy session cookie migration"],
-    "removedOrBreaking": [],
-    "revisionDeltas": [
-      {
-        "priorFeedback": "Optional (Round >= 2): feedback or inline comment addressed",
-        "resolutionSummary": "How the spec or implementation was updated",
-        "quote": "Optional Cloud Doc quoted text",
-        "targetFile": "Optional repo-relative path",
-        "relatedItemId": "Optional matching item id"
-      }
-    ],
-    "blockingFindings": [],
-    "items": [
-      {
-        "id": "token-ttl",
-        "tier": "yellow",
-        "takeaway": "L1 one-sentence decision or verified outcome (always visible; yellow items render numbered 1..N on the card so users can reference item numbers in chat).",
-        "key": "L2 rationale, trade-offs, or blast-radius check (expanded by default for yellow, folded for green).",
-        "full": "L3 verbatim Spec clauses (plan) or executed commands + observed output (acceptance).",
-        "sourcePath": "Optional repo-relative path",
-        "ioSampleCode": "Optional CLI/API/test I/O snippet",
-        "screenshots": ["login-flow.png", { "filePath": "error-state.png", "caption": "Optional localized caption" }],
-        "touchedInCurrentRound": true
-      }
-    ]
-  }
+- **`card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]`** (bound-group workflow thread): write a **point-first TextFold Markdown** file (`# Replies that fold`) to `<artifactsDir>/review-<phase>.md` or `$SPECOVO_ARTIFACTS_DIR/review-<slug>.md` (using built-in `write` or `bash` into `projects/<project>/artifacts/` — **never** write it to `/tmp/...` in one `bash` call for a later command, because `bwrap` uses an ephemeral per-command `/tmp`), then run this command to upload any referenced local screenshots and post the **In-Thread Approval Card** (defaulting to `Points` with per-item click-to-unfold `.local-open` rounded cards and global `[ Points ] [ Brief ] [ Full ]` zoom, auto-superseding any earlier pending card in this thread, with zero separate Review Cloud Doc):
+  ```markdown
+  # Add OAuth2 PKCE Login
+
+  Add PKCE S256 authorization code login with 30-minute rotating access tokens so browser clients sign in without static secrets.
+
+  Out of scope: Legacy session cookie migration; enterprise SAML SSO
+  Removed / Breaking: Retire legacy `/v1/login/password` endpoint
+  Revision: Increased access token TTL from 15m to 30m per thread feedback
+
+  1. Enforce S256 PKCE code challenges on every `/oauth/authorize` request. Plaintext `code_challenge_method=plain` lets intercepted authorization codes be replayed on mobile custom-scheme redirects. The callback rejects missing or non-S256 verifiers with HTTP 400 `invalid_grant` and records an audit counter.
+  2. Rotate refresh tokens atomically with a 30-minute access token TTL. Short-lived access tokens limit blast radius while refresh rotation detects stolen token reuse immediately. Replaying an already-rotated refresh token revokes the entire session family; operators can tune `AUTH_ACCESS_TTL_SEC` without restarting.
+     ```ts
+     const session = await rotateRefreshToken(db, presentedToken);
+     ```
+     ![OAuth PKCE login verification](./login-flow.png)
   ```
-  - **Localization & Schema Notes**: Write all human-facing prose (`title`, `goal`, `outOfScope`, `removedOrBreaking`, `revisionDeltas`, `blockingFindings`, `takeaway`, `key`, `full`, `caption`) in the user's conversation language while keeping `id`, `tier`, repo-relative paths, and CLI commands in English. Omit optional fields (`outOfScope`, `removedOrBreaking`, `revisionDeltas`, `blockingFindings`, `sourcePath`, `ioSampleCode`, `screenshots`, `touchedInCurrentRound`) when unused; populate `blockingFindings` only when surfacing unresolved external/non-converging blockers that require explicit human override.
-  - Approval Cards expose zero checkbox gates and zero inline feedback inputs: clicking `[ Approve ]` works in 1 click (or a 2-step inline `[ Override & Approve... ]` -> `[ Confirm Approve ]` button confirmation when `blockingFindings` is non-empty) and wakes you with `[System Approval Verified]`. Users request changes, confirm specific numbered `1..N` `yellow` items, or approve conversationally via normal thread messages — during `plan_review` or `outcome_review`, any unresolved inline comments in the Review Cloud Doc are automatically attached to your turn via `[System Context — Unresolved Review Cloud Doc Comments]` (reply to and resolve addressed comment threads via `lark-cli drive --as bot` `+add-reply` / `+resolve-comment`). Advancing stage or finishing via chat automatically locks any unclicked Approval Card.
+  - **Point-First Sentence Rule (`Points -> Brief -> Full`)**:
+    - Every numbered item (`1..N`) folds deterministically by sentence boundaries: **1st sentence = the standalone point** (shown at default `Points`, must make complete sense on its own without meta-openers like *"First, let's look at..."*), **2nd sentence = the reason or trade-off** (added at `Brief`), and **3rd+ sentences = concrete behavior, edge cases, or live verification outcomes** (revealed when clicking that item into its `.local-open` card or switching to `Full`, along with any indented fenced code blocks or `![caption](./shot.png)` screenshots under `$SPECOVO_ARTIFACTS_DIR`).
+    - Write clear, natural human prose in the user's conversation language (keeping code identifiers, repo-relative paths, and CLI commands in English) — **never** paste raw `MUST` / `MUST NOT` RFC-2119 spec clauses into the review Markdown.
+    - Omit `Out of scope:`, `Removed / Breaking:`, `Revision:` (Round >= 2), and `Blocking:` lines when unused; include `Blocking: <unresolved external/non-converging blocker>` only when explicit 2-step human override is required.
+  - Approval Cards expose zero checkbox gates and zero inline feedback inputs: clicking `[ Approve ]` works in 1 click (or a 2-step inline `[ Override & Approve... ]` -> `[ Confirm Approve ]` button confirmation when `Blocking:` is present) and wakes you with `[System Approval Verified]`. Users unfold individual items in-place, request changes by referencing item numbers `1..N`, or approve conversationally in the thread. Advancing stage or finishing via chat automatically locks any unclicked Approval Card.
 
 ## 3. Initialize a Project Group (Unbound Group + Group `Maintainer` Only)
 

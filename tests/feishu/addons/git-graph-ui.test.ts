@@ -681,7 +681,6 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
             targetBranch: 'main',
             headSha: '1111111111111111111111111111111111111111',
             spanCommitShas: [],
-            reviewDocUrl: 'javascript:window.__XSS_FIRED=1',
             mergeReadiness: {
               targetBranch: 'main',
               aheadCount: 0,
@@ -842,7 +841,6 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
               'e630c0a000000000000000000000000000000003',
               '29fc6fc000000000000000000000000000000002',
             ],
-            reviewDocUrl: 'https://feishu.cn/docx/doxcnEvoclassReview01',
           },
         ],
       };
@@ -969,7 +967,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
           hasDirtyPillInTopology: boolean;
           hasFullscreenBtnInSandboxedIframe: boolean;
           fullscreenEnabledInSandboxedIframe: boolean;
-          hasRealAnchorLink: boolean;
+          inlineDocLinkCount: number;
           capsuleBefore: number;
           capsuleAfter: number;
           capsuleExpandedAttr: string | null;
@@ -988,10 +986,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
             return r.right > doc.documentElement.clientWidth + 1;
           }).length;
 
-          const docLinks = Array.from(doc.querySelectorAll('a.inline-doc-btn'));
-          const hasRealAnchorLink = docLinks.length > 0 && docLinks.every(
-            (a) => a.getAttribute('target') === '_blank' && a.getAttribute('rel') === 'noopener noreferrer' && /^https?:/.test(a.getAttribute('href') || '')
-          );
+          const inlineDocLinkCount = doc.querySelectorAll('a.inline-doc-btn').length;
 
           const hasDirtyPillInTopology = Array.from(doc.querySelectorAll('.dag-row .pill')).some(
             (p) => /\\bdirty\\b/i.test(p.textContent || ''),
@@ -1016,7 +1011,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
             hasDirtyPillInTopology,
             hasFullscreenBtnInSandboxedIframe,
             fullscreenEnabledInSandboxedIframe: Boolean(doc.fullscreenEnabled),
-            hasRealAnchorLink,
+            inlineDocLinkCount,
             capsuleBefore,
             capsuleAfter,
             capsuleExpandedAttr: refreshedToggle?.getAttribute('aria-expanded') ?? null,
@@ -1030,7 +1025,7 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
         expect(topo820.hasDirtyPillInTopology).toBe(false);
         expect(topo820.fullscreenEnabledInSandboxedIframe).toBe(false);
         expect(topo820.hasFullscreenBtnInSandboxedIframe).toBe(false);
-        expect(topo820.hasRealAnchorLink).toBe(true);
+        expect(topo820.inlineDocLinkCount).toBe(0);
         // Expanding 4-commit capsule emits ALL 4 constituent commits
         expect(topo820.capsuleAfter).toBe(topo820.capsuleBefore + 4);
         expect(topo820.capsuleExpandedAttr).toBe('true');

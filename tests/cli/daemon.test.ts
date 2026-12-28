@@ -925,9 +925,9 @@ describe('SpecovoDaemon', () => {
     fs.utimesSync(oldAttachmentFile, oldEpochSec, oldEpochSec);
 
     const wfArtifactsDir = seeded.store.paths.workflowArtifactsDir(PROJECT_ID, 'feat-alpha');
-    const wfProofFile = path.join(wfArtifactsDir, 'review-plan-r1.json');
+    const wfProofFile = path.join(wfArtifactsDir, 'review-plan-r1.md');
     fs.mkdirSync(wfArtifactsDir, { recursive: true });
-    fs.writeFileSync(wfProofFile, '{"ok":true}\n', 'utf8');
+    fs.writeFileSync(wfProofFile, '# Alpha Plan\n\nGoal.\n\n1. First point.\n', 'utf8');
     fs.utimesSync(wfProofFile, oldEpochSec, oldEpochSec);
 
     const daemon = new SpecovoDaemon(

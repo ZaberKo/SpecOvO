@@ -746,7 +746,7 @@ describe("Git Graph Schemas, Collector & Hash-Deduplicated Docx Sync", () => {
     expect(searchWf.dirtyFileCount).toBe(1);
     expect(searchWf.dirtyFiles).toEqual([{ path: "src/draft.ts", status: "A" }]);
     expect(searchWf.coderLabel).toBe("Coder=claude/claude-sonnet-4-6");
-    expect(searchWf.reviewDocUrl).toBe("https://feishu.cn/docx/doxcn_search_plan");
+    expect("reviewDocUrl" in searchWf).toBe(false);
     expect(searchWf.mergeReadiness).toMatchObject({
       targetBranch: "main",
       aheadCount: 1,

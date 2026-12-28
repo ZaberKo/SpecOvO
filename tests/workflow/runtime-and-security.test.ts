@@ -201,12 +201,10 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       store: sb.store,
       getClient: () => sb.feishu.client,
       getBotName: () => 'SpecOvO',
-      onOpenProjectConfig: async (projectId, _chatId, operatorId, replyToMessageId) => {
-        await configPanel.sendProjectConfigCardToGroup(
-          projectId,
-          replyToMessageId,
-          operatorId,
-        );
+      onOpenProjectConfig: async (projectId, _chatId, operatorId) => {
+        if (operatorId) {
+          await configPanel.sendProjectConfigCardEphemeralToGroup(projectId, operatorId);
+        }
       },
     });
     const pinned = await dashboard.ensureProjectDashboard('ctrl-proj');
@@ -216,7 +214,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       store: sb.store,
       configPanel,
       dashboard,
-      submitApprovalCard: (input) => runtimeRef.gate.submitApprovalFromJson(input),
+      submitApprovalCard: (input) => runtimeRef.gate.submitApprovalCard(input),
       startBoundWorkflow: async (req) => {
         const started = await runtimeRef.gate.startWorkflowIntake({
           projectId: req.projectId,
@@ -332,7 +330,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         sb.feishu.threadReplies.some((r) => r.replyToMessageId === 'om_ctrl_root' && r.cardId),
       ).toBe(true);
 
-      // Clicking `[ Config ]` on the pinned Dashboard Card posts a dismissible Config Card directly to main group chat!
+      // Clicking `[ Config ]` on the pinned Dashboard Card sends a per-user Ephemeral Config Card (zero main-chat spam)!
       const directMsgCountBeforeCfg = sb.feishu.dmMessages.length;
       const openCfgAction = await dashboard.handleCardAction({
         operator: { open_id: 'ou_maint_a' },
@@ -347,15 +345,14 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
           },
         },
       });
-      expect(openCfgAction.toast?.content).toContain('in group');
-      const directCfgMessages = sb.feishu.dmMessages.slice(directMsgCountBeforeCfg);
+      expect(openCfgAction.toast?.content).toContain('only visible to you');
+      expect(sb.feishu.dmMessages.length).toBe(directMsgCountBeforeCfg);
       expect(
-        directCfgMessages.some(
+        sb.feishu.ephemeralMessages.some(
           (m) =>
-            m.receiveId === 'oc_export_group' &&
-            m.msgType === 'interactive' &&
-            Boolean(m.cardId) &&
-            JSON.stringify(sb.feishu.cards.get(m.cardId)).includes('cfg.close'),
+            m.chatId === 'oc_export_group' &&
+            m.openId === 'ou_maint_a' &&
+            JSON.stringify(m.card).includes('cfg.close'),
         ),
       ).toBe(true);
       expect(
@@ -398,23 +395,17 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         fs.access(sb.store.paths.workflowArtifactsDir('ctrl-proj', 'add-oauth')),
       ).resolves.toBeUndefined();
 
-      // 4. `specovo-bot card approval --phase plan --file /tmp/review-add-oauth.json` validates schema & posts in-thread card!
-      const reviewJsonPath = path.join(os.tmpdir(), `review-add-oauth-${Date.now()}.json`);
+      // 4. `specovo-bot card approval --phase plan --file /tmp/review-add-oauth.md` validates point-first Markdown & posts in-thread card!
+      const reviewMdPath = path.join(os.tmpdir(), `review-add-oauth-${Date.now()}.md`);
       await fs.writeFile(
-        reviewJsonPath,
-        JSON.stringify({
-          title: 'Add OAuth Login',
-          goal: 'Support OAuth 2.0 PKCE login flow.',
-          items: [
-            {
-              id: 'pkce_flow',
-              tier: 'green',
-              takeaway: 'Enforce S256 PKCE code challenge on all OAuth authorizations',
-              key: 'Prevents authorization code interception.',
-              full: 'Authorization endpoints SHALL require `code_challenge_method=S256`.',
-            },
-          ],
-        }),
+        reviewMdPath,
+        [
+          '# Add OAuth Login',
+          '',
+          'Support OAuth 2.0 PKCE login flow.',
+          '',
+          '1. Enforce S256 PKCE code challenge on all OAuth authorizations. Prevents authorization code interception. Callbacks reject missing verifiers with HTTP 400.',
+        ].join('\n'),
         'utf8',
       );
 
@@ -424,19 +415,36 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         '--phase',
         'plan',
         '--file',
-        reviewJsonPath,
+        reviewMdPath,
       ]);
       expect(apprRes.ok).toBe(true);
       const apprParsed = JSON.parse(apprRes.stdout) as {
         phase: string;
         workflow: string;
         approvalCardId: string;
-        reviewDocToken: string;
       };
       expect(apprParsed.phase).toBe('plan');
       expect(apprParsed.workflow).toBe('add-oauth');
       expect(apprParsed.approvalCardId).toBeTruthy();
-      expect(apprParsed.reviewDocToken).toBeTruthy();
+      expect('reviewDocToken' in apprParsed).toBe(false);
+
+      // Rejects legacy JSON payloads with zero backward-compatibility shims!
+      const legacyJsonPath = path.join(os.tmpdir(), `legacy-review-${Date.now()}.json`);
+      await fs.writeFile(
+        legacyJsonPath,
+        JSON.stringify({ title: 'Old', goal: 'Old', items: [] }),
+        'utf8',
+      );
+      const legacyAppr = await botControl.executeArgs(boundClaims, [
+        'card',
+        'approval',
+        '--phase',
+        'plan',
+        '--file',
+        legacyJsonPath,
+      ]);
+      expect(legacyAppr.ok).toBe(false);
+      expect(legacyAppr.stderr).toContain('JSON review payloads are retired');
 
       // Rejects secret file paths outside /tmp/worktree/artifacts!
       const secretAppr = await botControl.executeArgs(boundClaims, [
@@ -460,7 +468,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
           messageId: 'om_dm_1',
           exp: Date.now() + 60_000,
         },
-        ['card', 'approval', '--phase', 'plan', '--file', reviewJsonPath],
+        ['card', 'approval', '--phase', 'plan', '--file', reviewMdPath],
       );
       expect(dmAppr.ok).toBe(false);
 
@@ -1851,7 +1859,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       store: sb.store,
       configPanel,
       dashboard,
-      submitApprovalCard: (input) => runtimeRef.gate.submitApprovalFromJson(input),
+      submitApprovalCard: (input) => runtimeRef.gate.submitApprovalCard(input),
       startBoundWorkflow: async (req) => {
         const started = await runtimeRef.gate.startWorkflowIntake({
           projectId: req.projectId,
@@ -1950,7 +1958,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         expect(reservedRes.stderr).toContain('"attachments"');
       }
 
-      // 5. `specovo-bot card approval --file` accepts JSON and screenshots anywhere inside `projects/<project>/artifacts/` (`artifacts/`, `artifacts/attachments/`, `artifacts/tmp/`) while rejecting sibling project escapes
+      // 5. `specovo-bot card approval --file` accepts Markdown and screenshots anywhere inside `projects/<project>/artifacts/` (`artifacts/`, `artifacts/attachments/`, `artifacts/tmp/`) while rejecting sibling project escapes
       const startedRes = await botControl.executeArgs(boundClaims, ['start', 'feat-scratch-card']);
       expect(startedRes.ok).toBe(true);
 
@@ -1965,27 +1973,18 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       await fs.writeFile(scratchShotPath, pngBytes);
       await fs.writeFile(attachmentShotPath, pngBytes);
 
-      const rootReviewJsonPath = path.join(artifactsDir, 'review-feat-scratch-card.json');
+      const rootReviewMdPath = path.join(artifactsDir, 'review-feat-scratch-card.md');
       await fs.writeFile(
-        rootReviewJsonPath,
-        JSON.stringify(
-          {
-            title: 'Unified Artifacts Review Card',
-            goal: 'Verify review JSON and screenshots load cleanly from anywhere under projects/<project>/artifacts/.',
-            items: [
-              {
-                id: 'unified-proof',
-                tier: 'green',
-                takeaway: 'Unified artifacts proofs uploaded.',
-                key: 'Verified via artifacts/tmp/ and artifacts/attachments/.',
-                full: 'Executed check and captured screenshots in artifacts/tmp/ and artifacts/attachments/.',
-                screenshots: [scratchShotPath, attachmentShotPath],
-              },
-            ],
-          },
-          null,
-          2,
-        ),
+        rootReviewMdPath,
+        [
+          '# Unified Artifacts Review Card',
+          '',
+          'Verify review Markdown and screenshots load cleanly from anywhere under projects/<project>/artifacts/.',
+          '',
+          '1. Unified artifacts proofs uploaded. Verified via artifacts/tmp/ and artifacts/attachments/. Executed check and captured screenshots.',
+          `   ![Scratch proof](${scratchShotPath})`,
+          `   ![Attachment proof](${attachmentShotPath})`,
+        ].join('\n'),
         'utf8',
       );
 
@@ -1995,7 +1994,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         '--phase',
         'acceptance',
         '--file',
-        rootReviewJsonPath,
+        rootReviewMdPath,
       ]);
       expect(approvalOk.ok).toBe(true);
       expect(JSON.parse(approvalOk.stdout)).toMatchObject({
@@ -2016,23 +2015,17 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       );
       await fs.mkdir(path.dirname(siblingShotPath), { recursive: true });
       await fs.writeFile(siblingShotPath, pngBytes);
-      const badJsonPath = path.join(scratchTmpDir, 'review-escape.json');
+      const badMdPath = path.join(scratchTmpDir, 'review-escape.md');
       await fs.writeFile(
-        badJsonPath,
-        JSON.stringify({
-          title: 'Bad Escape',
-          goal: 'Attempt cross-project screenshot escape.',
-          items: [
-            {
-              id: 'escape',
-              tier: 'green',
-              takeaway: 'Escape',
-              key: 'Escape',
-              full: 'Escape',
-              screenshots: [siblingShotPath],
-            },
-          ],
-        }),
+        badMdPath,
+        [
+          '# Bad Escape',
+          '',
+          'Attempt cross-project screenshot escape.',
+          '',
+          `1. Escape attempt.`,
+          `   ![Stolen](${siblingShotPath})`,
+        ].join('\n'),
         'utf8',
       );
       const approvalEscape = await botControl.executeArgs(boundClaims, [
@@ -2041,27 +2034,23 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         '--phase',
         'acceptance',
         '--file',
-        badJsonPath,
+        badMdPath,
       ]);
       expect(approvalEscape.ok).toBe(false);
       expect(approvalEscape.stderr).toContain('escapes allowed sandbox directory');
 
-      // Sibling project `--file` JSON path inside `SPECOVO_HOME` MUST ALSO be rejected even when `SPECOVO_HOME` resides under `/tmp`!
-      const siblingJsonPath = path.join(
+      // Sibling project `--file` Markdown path inside `SPECOVO_HOME` MUST ALSO be rejected even when `SPECOVO_HOME` resides under `/tmp`!
+      const siblingMdPath = path.join(
         sb.specovoHome,
         'projects',
         'other-proj',
         'artifacts',
         'tmp',
-        'review-other.json',
+        'review-other.md',
       );
       await fs.writeFile(
-        siblingJsonPath,
-        JSON.stringify({
-          title: 'Sibling JSON Escape',
-          goal: 'Attempt cross-project review JSON read when SPECOVO_HOME is under /tmp.',
-          items: [{ id: 'x', tier: 'green', takeaway: 'x', key: 'x', full: 'x' }],
-        }),
+        siblingMdPath,
+        '# Sibling Markdown Escape\n\nAttempt cross-project review read.\n\n1. Escape.\n',
         'utf8',
       );
       const siblingFileEscape = await botControl.executeArgs(boundClaims, [
@@ -2070,10 +2059,10 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         '--phase',
         'plan',
         '--file',
-        siblingJsonPath,
+        siblingMdPath,
       ]);
       expect(siblingFileEscape.ok).toBe(false);
-      expect(siblingFileEscape.stderr).toContain('Review JSON file must exist inside');
+      expect(siblingFileEscape.stderr).toContain('Review Markdown file must exist inside');
     } finally {
       await runtimeRef.dispose();
       await botControl.close();
@@ -2083,7 +2072,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
 
   it('isolates instance-scoped auxStopHandler across concurrent runtimes, prunes per-workflow maps on terminal closeout, and shares specovo-bot protocol helpers', async () => {
     expect(SPECOVO_BOT_USAGE).toContain(
-      'card approval --phase <plan|acceptance> --file <json-path> [--workflow <slug>]',
+      'card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]',
     );
     expect(parseStageArgs(['apply', '--note', 'Implementing tasks'])).toEqual({
       ok: true,

@@ -164,7 +164,6 @@ export {
   isApprovalWorkflowStage,
   isTerminalWorkflowStage,
   resolveWorkflowBranches,
-  resolveWorkflowReviewDocUrl,
   riskTierEmojiPrefix,
   sortWorkflowsLatestFirst,
   TERMINAL_WORKFLOW_STAGES,

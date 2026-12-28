@@ -17,6 +17,7 @@ import {
   ProjectDashboardController,
   STREAMING_CARD_ACTIONS,
 } from '../../src/feishu/cards/index.js';
+import { parseReviewMarkdown } from '../../src/feishu/docs/index.js';
 import {
   BotControlServer,
   WorkflowError,
@@ -84,45 +85,34 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runGit(worktreePath, ['add', '-A']);
       await runGit(worktreePath, ['commit', '-m', 'plan(add-csv-export): author change package']);
 
-      // 2. Explicit `submitApprovalFromJson` (`phase: "plan"`) posts in-thread Approval Card + folded Review Cloud Doc
-      const planSub = await runtime.gate.submitApprovalFromJson({
+      // 2. Explicit `submitApprovalCard` (`phase: "plan"`) posts in-thread Approval Card with zero separate Review Cloud Doc
+      const planSub = await runtime.gate.submitApprovalCard({
         projectId: 'export-svc',
         slug: 'add-csv-export',
         phase: 'plan',
         replyToMessageId: 'om_csv_root',
-        submission: {
-          title: 'Add UTF-8 CSV Export',
-          goal: 'Support UTF-8 BOM CSV downloads for spreadsheets.',
-          outOfScope: ['XLSX binary export'],
-          items: [
-            {
-              id: 'bom_default',
-              tier: 'yellow',
-              takeaway: 'Prepend UTF-8 BOM by default for Excel compatibility',
-              key: 'Excel on Windows misdetects UTF-8 without BOM; trade-off is 3 leading bytes.',
-              full: '### UTF-8 BOM\nExported CSV files SHALL prepend `\\uFEFF` by default.',
-              sourcePath: 'spec/changes/add-csv-export/specs/export/csv.md',
-            },
-            {
-              id: 'rfc4180_quoting',
-              tier: 'green',
-              takeaway: 'Quote fields containing commas or newlines per RFC 4180',
-              key: 'Standard CSV escaping avoids column shifts on user text.',
-              full: '### Quoting\nFields with commas, quotes, or newlines SHALL be double-quoted.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Add UTF-8 CSV Export',
+            '',
+            'Support UTF-8 BOM CSV downloads for spreadsheets.',
+            '',
+            'Out of scope: XLSX binary export',
+            '',
+            '1. Prepend UTF-8 BOM by default for Excel compatibility. Excel on Windows misdetects UTF-8 without BOM while adding only 3 leading bytes. Exported CSV files prepend `\\uFEFF` by default.',
+            '2. Quote fields containing commas or newlines per RFC 4180. Standard CSV escaping avoids column shifts on user text. Fields with commas, quotes, or newlines are double-quoted.',
+          ].join('\n'),
+        ),
       });
 
       expect(planSub.phase).toBe('plan');
-      expect(planSub.riskTier).toBe('yellow');
+      expect(planSub.riskTier).toBe('green');
       expect(planSub.round).toBe(1);
 
       const afterPlanSub = sb.store.readWorkflowState('export-svc', 'add-csv-export');
       expect(afterPlanSub.stage).toBe('plan_review');
       expect(afterPlanSub.approvalCardId).toBe(planSub.approvalCardId);
-      expect(afterPlanSub.planDocToken).toBe(planSub.reviewDocToken);
-      expect(afterPlanSub.flaggedDecisions).toEqual(['bom_default']);
+      expect(afterPlanSub.planDocToken).toBeUndefined();
 
       // Board Cloud Doc & top `chat_tab` were mounted and synced!
       const projectMeta = sb.store.readProjectConfig('export-svc');
@@ -228,24 +218,20 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runGit(worktreePath, ['add', '-A']);
       await runGit(worktreePath, ['commit', '-m', 'add-csv-export: implement UTF-8 BOM']);
 
-      const acceptSub = await runtime.gate.submitApprovalFromJson({
+      const acceptSub = await runtime.gate.submitApprovalCard({
         projectId: 'export-svc',
         slug: 'add-csv-export',
         phase: 'acceptance',
         replyToMessageId: 'om_csv_root',
-        submission: {
-          title: 'Add UTF-8 CSV Export',
-          goal: 'Implemented and verified UTF-8 BOM CSV exporter with 0 Must Fix.',
-          items: [
-            {
-              id: 'verified_bom',
-              tier: 'green',
-              takeaway: 'Verified UTF-8 BOM prefix and RFC 4180 quoting in live tests',
-              key: 'All unit and live CLI assertions passed cleanly.',
-              full: 'Ran vitest and node smoke check; output begins with 0xEF 0xBB 0xBF.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Add UTF-8 CSV Export',
+            '',
+            'Implemented and verified UTF-8 BOM CSV exporter with 0 Must Fix.',
+            '',
+            '1. Verified UTF-8 BOM prefix and RFC 4180 quoting in live tests. All unit and live CLI assertions passed cleanly. Output begins with 0xEF 0xBB 0xBF.',
+          ].join('\n'),
+        ),
       });
       expect(acceptSub.phase).toBe('acceptance');
       expect(acceptSub.approvalCardId).not.toBe(planSub.approvalCardId);
@@ -307,8 +293,9 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       // Flattened worktree was torn down cleanly
       await expect(fs.access(worktreePath)).rejects.toThrow();
 
-      // Living `<repo>/spec/` Cloud Docs mirror was synced and change folder moved to archive
-      expect(sb.feishu.movedFolders.length).toBeGreaterThanOrEqual(1);
+      // Living `<repo>/spec/` Cloud Docs mirror was synced cleanly (with zero pre-merge Review Doc folders)
+      expect(sb.feishu.docs.size).toBeGreaterThanOrEqual(2);
+      expect(sb.feishu.movedFolders).toHaveLength(0);
 
       // 7. Non-group outsider is denied on Revert; bound-group Member (`ou_member_1`) executes single-repo Revert atomically!
       const outsiderRevert = await runtime.gate.revertMergedTask({
@@ -336,7 +323,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     }
   }, 25_000);
 
-  it('automatically attaches unresolved Review Cloud Doc comments to in-thread user messages during plan_review/outcome_review (isolating API failures non-fatally) and auto-supersedes stale Approval Cards on follow-up rounds', async () => {
+  it('routes in-thread user messages during plan_review/outcome_review directly without Review Cloud Doc comment polling and auto-supersedes stale Approval Cards on follow-up rounds', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'rev-proj',
       baseBranch: 'develop',
@@ -349,11 +336,11 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     sb.fauxOrch.setResponses([
       (ctx) => {
         seenTurnPrompts.push(JSON.stringify(ctx.messages.at(-1)));
-        return fauxAssistantMessage('Got your thread feedback and Cloud Doc comments; updating the plan now.');
+        return fauxAssistantMessage('Got your thread feedback; updating the plan now.');
       },
       (ctx) => {
         seenTurnPrompts.push(JSON.stringify(ctx.messages.at(-1)));
-        return fauxAssistantMessage('Drive comments API failed transiently, handled your thread reply directly.');
+        return fauxAssistantMessage('Handled your follow-up question directly.');
       },
     ]);
 
@@ -374,80 +361,49 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
 
       // Round 1 Plan Review card
-      const r1 = await runtime.gate.submitApprovalFromJson({
+      const r1 = await runtime.gate.submitApprovalCard({
         projectId: 'rev-proj',
         slug: 'refine-auth',
         phase: 'plan',
         replyToMessageId: 'om_rev_root',
-        submission: {
-          title: 'Refine Auth Tokens',
-          goal: 'Shorten session TTL to 15 minutes.',
-          items: [
-            {
-              id: 'ttl_15m',
-              tier: 'yellow',
-              takeaway: 'Set access token TTL to 15 minutes',
-              key: 'Reduces exposure window.',
-              full: 'Access tokens SHALL expire after 15 minutes.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Refine Auth Tokens',
+            '',
+            'Shorten session TTL to 15 minutes.',
+            '',
+            '1. Set access token TTL to 15 minutes. Reduces exposure window. Tokens expire after 900 seconds.',
+          ].join('\n'),
+        ),
       });
 
-      // Seed 2 unresolved Cloud Doc inline comments on Round 1's Review Doc
-      sb.feishu.seedDocComments(r1.reviewDocToken, [
-        {
-          commentId: 'cmt_1',
-          userId: 'ou_maint_a',
-          isWhole: false,
-          isSolved: false,
-          quote: 'Access tokens SHALL expire after 15 minutes.',
-          replies: [{ replyId: 'rep_1', userId: 'ou_maint_a', text: 'Make TTL 30 minutes instead.' }],
-        },
-        {
-          commentId: 'cmt_2',
-          userId: 'ou_maint_a',
-          isWhole: false,
-          isSolved: false,
-          quote: 'Reduces exposure window.',
-          replies: [{ replyId: 'rep_2', userId: 'ou_maint_a', text: 'Document refresh-token rotation too.' }],
-        },
-      ]);
-
-      // Reviewer sends a normal in-thread message (zero card `<input>` form needed!) ->
-      // runtime automatically fetches and attaches the 2 unresolved Review Cloud Doc comments!
-      await runtime.handleRoutedTurn({
-        projectId: 'rev-proj',
-        chatId: 'oc_export_group',
-        threadId: 'omt_rev_1',
-        rootMessageId: 'om_rev_root',
-        messageId: 'om_rev_reply_1',
-        senderId: 'ou_maint_a',
-        senderName: 'Bob Maintainer',
-        senderRole: 'Maintainer',
-        text: '1 可以，另外按文档评论再补上 logout 失效说明',
-        rawText: '1 可以，另外按文档评论再补上 logout 失效说明',
-        isBotMention: false,
-        timestamp: new Date().toISOString(),
-        isInitialization: false,
-      });
-
-      expect(seenTurnPrompts).toHaveLength(1);
-      expect(seenTurnPrompts[0]).toContain('[System Context — Unresolved Review Cloud Doc Comments]');
-      expect(seenTurnPrompts[0]).toContain(r1.reviewDocToken);
-      expect(seenTurnPrompts[0]).toContain('1 可以，另外按文档评论再补上 logout 失效说明');
-      expect(seenTurnPrompts[0]).toContain('Make TTL 30 minutes instead.');
-      expect(seenTurnPrompts[0]).toContain('Document refresh-token rotation too.');
-
-      // Simulate transient Drive comments API failure -> thread reply MUST still succeed non-fatally!
+      // Verify ZERO Drive comments API calls occur when a reviewer sends an in-thread message!
+      let driveCommentCallCount = 0;
       const originalRequest = sb.feishu.client.request;
       sb.feishu.client.request = (async (req: { method?: string; url?: string }) => {
-        if (req.method === 'GET' && req.url?.includes('/comments')) {
-          throw new Error('Drive API 503 Service Unavailable');
+        if (req.url?.includes('/comments')) {
+          driveCommentCallCount += 1;
         }
         return originalRequest(req as never);
       }) as typeof sb.feishu.client.request;
+
       try {
+        await runtime.handleRoutedTurn({
+          projectId: 'rev-proj',
+          chatId: 'oc_export_group',
+          threadId: 'omt_rev_1',
+          rootMessageId: 'om_rev_root',
+          messageId: 'om_rev_reply_1',
+          senderId: 'ou_maint_a',
+          senderName: 'Bob Maintainer',
+          senderRole: 'Maintainer',
+          text: '1 改成 30 分钟，另外补上 logout 失效说明',
+          rawText: '1 改成 30 分钟，另外补上 logout 失效说明',
+          isBotMention: false,
+          timestamp: new Date().toISOString(),
+          isInitialization: false,
+        });
+
         await runtime.handleRoutedTurn({
           projectId: 'rev-proj',
           chatId: 'oc_export_group',
@@ -466,59 +422,50 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       } finally {
         sb.feishu.client.request = originalRequest;
       }
+
+      expect(driveCommentCallCount).toBe(0);
       expect(seenTurnPrompts).toHaveLength(2);
+      expect(seenTurnPrompts[0]).toContain('1 改成 30 分钟，另外补上 logout 失效说明');
+      expect(seenTurnPrompts[0]).not.toContain('[System Context — Unresolved Review Cloud Doc Comments]');
       expect(seenTurnPrompts[1]).toContain('顺便问一下 refresh token 存在哪里？');
-      expect(seenTurnPrompts[1]).not.toContain('[System Context — Unresolved Review Cloud Doc Comments]');
 
       // Orchestrator posts Round 2 -> Round 1 card is automatically superseded in-place!
-      const r2 = await runtime.gate.submitApprovalFromJson({
+      const r2 = await runtime.gate.submitApprovalCard({
         projectId: 'rev-proj',
         slug: 'refine-auth',
         phase: 'plan',
         replyToMessageId: 'om_rev_root',
-        submission: {
-          title: 'Refine Auth Tokens',
-          goal: 'Set session TTL to 30 minutes with refresh rotation.',
-          revisionDeltas: [
-            {
-              priorFeedback: 'Make TTL 30 minutes instead.',
-              resolutionSummary: 'Updated access token TTL to 30 minutes.',
-            },
-          ],
-          items: [
-            {
-              id: 'ttl_30m',
-              tier: 'green',
-              takeaway: 'Set access token TTL to 30 minutes with refresh rotation',
-              key: 'Matches reviewer feedback.',
-              full: 'Access tokens SHALL expire after 30 minutes.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Refine Auth Tokens',
+            '',
+            'Set session TTL to 30 minutes with refresh rotation.',
+            '',
+            'Revision: Updated access token TTL from 15m to 30m per thread feedback',
+            '',
+            '1. Set access token TTL to 30 minutes with refresh rotation. Matches reviewer feedback. Access tokens expire after 1800 seconds.',
+          ].join('\n'),
+        ),
       });
       expect(r2.round).toBe(2);
       expect(JSON.stringify(sb.feishu.cards.get(r1.approvalCardId))).toContain('Superseded by Round 2');
 
       // Instead of clicking R2's buttons, user discusses in-thread and Orchestrator posts Round 3 ->
       // R2 card MUST be automatically superseded in-place!
-      const r3 = await runtime.gate.submitApprovalFromJson({
+      const r3 = await runtime.gate.submitApprovalCard({
         projectId: 'rev-proj',
         slug: 'refine-auth',
         phase: 'plan',
         replyToMessageId: 'om_rev_root',
-        submission: {
-          title: 'Refine Auth Tokens',
-          goal: 'Set session TTL to 30 minutes and add immediate revoke.',
-          items: [
-            {
-              id: 'ttl_30m_v3',
-              tier: 'green',
-              takeaway: 'Set access token TTL to 30 minutes with immediate revoke',
-              key: 'Updated after thread chat.',
-              full: 'Access tokens SHALL expire after 30 minutes and revoke immediately on logout.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Refine Auth Tokens',
+            '',
+            'Set session TTL to 30 minutes and add immediate revoke.',
+            '',
+            '1. Set access token TTL to 30 minutes with immediate revoke. Updated after thread chat. Revokes immediately on logout.',
+          ].join('\n'),
+        ),
       });
       expect(r3.round).toBe(3);
 
@@ -613,24 +560,20 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       ]);
 
-      const planSub = await runtime.gate.submitApprovalFromJson({
+      const planSub = await runtime.gate.submitApprovalCard({
         projectId: 'docs-only-proj',
         slug: 'bootstrap-baseline',
         phase: 'plan',
         replyToMessageId: 'om_zero_code',
-        submission: {
-          title: 'Bootstrap Baseline Spec',
-          goal: 'Capture foundational OVERVIEW.md and CONSTITUTION.md.',
-          items: [
-            {
-              id: 'baseline_overview',
-              tier: 'green',
-              takeaway: 'Establish foundational OVERVIEW.md and CONSTITUTION.md',
-              key: 'Zero-code baseline capture requires no tasks.md.',
-              full: 'Creates spec/OVERVIEW.md, spec/CONSTITUTION.md, and spec/specs/core/overview.md.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Bootstrap Baseline Spec',
+            '',
+            'Capture foundational OVERVIEW.md and CONSTITUTION.md.',
+            '',
+            '1. Establish foundational OVERVIEW.md and CONSTITUTION.md. Zero-code baseline capture requires no tasks.md. Creates spec/OVERVIEW.md, spec/CONSTITUTION.md, and spec/specs/core/overview.md.',
+          ].join('\n'),
+        ),
       });
 
       const approved = await runtime.handleCardAction({
@@ -698,25 +641,22 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         requesterId: 'ou_member_1',
       });
 
-      const redSub = await runtime.gate.submitApprovalFromJson({
+      const redSub = await runtime.gate.submitApprovalCard({
         projectId: 'guard-proj',
         slug: 'red-blocker',
         phase: 'plan',
         replyToMessageId: 'om_guard_1',
-        submission: {
-          title: 'Red Blocker Check',
-          goal: 'Verify blocking finding override protection.',
-          blockingFindings: ['Unapproved third-party dependency outside CONSTITUTION.md'],
-          items: [
-            {
-              id: 'dep_check',
-              tier: 'yellow',
-              takeaway: 'Confirm unapproved dependency exception',
-              key: 'Needs explicit override.',
-              full: 'Adds external package.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Red Blocker Check',
+            '',
+            'Verify blocking finding override protection.',
+            '',
+            'Blocking: Unapproved third-party dependency outside CONSTITUTION.md',
+            '',
+            '1. Confirm unapproved dependency exception. Needs explicit override. Adds external package.',
+          ].join('\n'),
+        ),
       });
       expect(redSub.riskTier).toBe('red');
 
@@ -838,24 +778,20 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runGit(wt1, ['add', '-A']);
       await runGit(wt1, ['commit', '-m', 'plan(herdr-override): seed tasks']);
 
-      const plan1 = await runtime.gate.submitApprovalFromJson({
+      const plan1 = await runtime.gate.submitApprovalCard({
         projectId: 'herdr-idle-proj',
         slug: 'herdr-override',
         phase: 'plan',
         replyToMessageId: 'om_herdr_root_1',
-        submission: {
-          title: 'Herdr Override Plan',
-          goal: 'Check custom herdrIdleTimeoutMinutes wiring.',
-          items: [
-            {
-              id: 'item_1',
-              tier: 'green',
-              takeaway: 'Wire custom Herdr idle timeout',
-              key: 'Uses effective config.',
-              full: 'Uses effective config from SpecovoStore.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Herdr Override Plan',
+            '',
+            'Check custom herdrIdleTimeoutMinutes wiring.',
+            '',
+            '1. Wire custom Herdr idle timeout. Uses effective config from SpecovoStore.',
+          ].join('\n'),
+        ),
       });
 
       sb.fauxOrch.setResponses([
@@ -889,24 +825,20 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
       expect(sb.store.resolveEffectiveConfig('herdr-idle-proj').development.herdrIdleTimeoutMinutes).toBe(0);
 
-      await runtime.gate.submitApprovalFromJson({
+      await runtime.gate.submitApprovalCard({
         projectId: 'herdr-idle-proj',
         slug: 'herdr-override',
         phase: 'acceptance',
         replyToMessageId: 'om_herdr_root_1',
-        submission: {
-          title: 'Herdr Override Acceptance',
-          goal: 'Verify dynamic herdrIdleTimeoutMinutes update on subsequent wake.',
-          items: [
-            {
-              id: 'acc_1',
-              tier: 'green',
-              takeaway: 'Implementation ready for check',
-              key: 'All unit tests pass.',
-              full: 'All unit tests pass.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Herdr Override Acceptance',
+            '',
+            'Verify dynamic herdrIdleTimeoutMinutes update on subsequent wake.',
+            '',
+            '1. Implementation ready for check. All unit tests pass.',
+          ].join('\n'),
+        ),
       });
 
       await runtime.handleRoutedTurn({
@@ -949,24 +881,20 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runGit(wt2, ['add', '-A']);
       await runGit(wt2, ['commit', '-m', 'plan(herdr-disabled): seed tasks']);
 
-      const plan2 = await runtime.gate.submitApprovalFromJson({
+      const plan2 = await runtime.gate.submitApprovalCard({
         projectId: 'herdr-idle-proj',
         slug: 'herdr-disabled',
         phase: 'plan',
         replyToMessageId: 'om_herdr_root_2',
-        submission: {
-          title: 'Herdr Disabled Plan',
-          goal: 'Check herdrIdleTimeoutMinutes: 0 on fresh controller.',
-          items: [
-            {
-              id: 'item_2',
-              tier: 'green',
-              takeaway: 'Disable Herdr idle reclamation',
-              key: 'Sets idleTimeoutMs to 0.',
-              full: 'Sets idleTimeoutMs to 0.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Herdr Disabled Plan',
+            '',
+            'Check herdrIdleTimeoutMinutes: 0 on fresh controller.',
+            '',
+            '1. Disable Herdr idle reclamation. Sets idleTimeoutMs to 0.',
+          ].join('\n'),
+        ),
       });
 
       const approve2 = await runtime.handleCardAction({
@@ -1032,38 +960,34 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runGit(planWt, ['add', '-A']);
       await runGit(planWt, ['commit', '-m', 'plan(restart-plan): seed']);
 
-      const planSub = await runtime1.gate.submitApprovalFromJson({
+      const planSub = await runtime1.gate.submitApprovalCard({
         projectId: 'restart-proj',
         slug: 'restart-plan',
         phase: 'plan',
         replyToMessageId: 'om_restart_plan',
-        submission: {
-          title: 'Survive Restart Plan',
-          goal: 'Verify Approval Card re-hydration across restarts.',
-          items: [
-            {
-              id: 'yellow_opt',
-              tier: 'yellow',
-              takeaway: 'Persist normalized review JSON to artifacts dir',
-              key: 'Allows full TextFold zoom after daemon restart.',
-              full: 'Full detail: review-plan-r1.json is written atomically under artifacts/restart-plan/.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Survive Restart Plan',
+            '',
+            'Verify Approval Card re-hydration across restarts.',
+            '',
+            '1. Persist canonical review Markdown to artifacts dir. Allows per-item unfold and full TextFold zoom after daemon restart. Full detail: review-plan-r1.md is written atomically under artifacts/restart-plan/.',
+          ].join('\n'),
+        ),
       });
       planApprovalSessionId = planSub.approvalSessionId;
       planApprovalCardId = planSub.approvalCardId;
       planApprovalMsgId = planSub.approvalCardMessageId ?? '';
 
-      // Verify normalized submission JSON was persisted under artifacts/<slug>/review-plan-r1.json!
+      // Verify canonical submission Markdown was persisted under artifacts/<slug>/review-plan-r1.md!
       const persistedReviewPath = path.join(
         runtime1.worktreeManager.getArtifactsPath('restart-proj', 'restart-plan'),
-        'review-plan-r1.json',
+        'review-plan-r1.md',
       );
-      const persistedJson = JSON.parse(await fs.readFile(persistedReviewPath, 'utf8')) as {
-        title: string;
-      };
-      expect(persistedJson.title).toBe('Survive Restart Plan');
+      const persistedMd = parseReviewMarkdown(await fs.readFile(persistedReviewPath, 'utf8'), {
+        allowResolvedImageKeys: true,
+      });
+      expect(persistedMd.title).toBe('Survive Restart Plan');
 
       // Seed two blocked workflows for post-restart Progress Card [ Retry ] and [ Abandon ]
       await runtime1.gate.startWorkflowIntake({
@@ -1116,7 +1040,27 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     });
 
     try {
-      // 1. Regular Member clicks [ Full ] zoom on pre-restart Approval Card -> re-hydrates from review-plan-r1.json!
+      // 1. Regular Member clicks item 1 (`.local-open`) and `[ Full ]` zoom on pre-restart Approval Card -> re-hydrates from review-plan-r1.md!
+      const toggleAfterRestart = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Alice Member' },
+        context: { open_message_id: planApprovalMsgId },
+        action: {
+          value: {
+            approvalSessionId: planApprovalSessionId,
+            projectId: 'restart-proj',
+            taskSlug: 'restart-plan',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+            itemIndex: 0,
+            zoomLevel: 'points',
+            openItems: [],
+          },
+        },
+      });
+      expect(JSON.stringify(toggleAfterRestart.card?.data)).toContain(
+        'review-plan-r1.md is written atomically',
+      );
+
       const zoomAfterRestart = await runtime2.handleCardAction({
         operator: { open_id: 'ou_member_1', name: 'Alice Member' },
         context: { open_message_id: planApprovalMsgId },
@@ -1132,7 +1076,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
       expect(JSON.stringify(zoomAfterRestart.card?.data)).toContain(
-        'review-plan-r1.json is written atomically',
+        'review-plan-r1.md is written atomically',
       );
 
       // 2. Maintainer clicks [ Approve ] on pre-restart Approval Card (yellow checker already restored!) -> wakes Orchestrator!
@@ -1273,24 +1217,20 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       ]);
 
-      const planSub = await runtime.gate.submitApprovalFromJson({
+      const planSub = await runtime.gate.submitApprovalCard({
         projectId: 'arb-proj',
         slug: 'arb-sync-fix',
         phase: 'plan',
         replyToMessageId: 'om_arb_root',
-        submission: {
-          title: 'Arbitrated Spec Sync Fix',
-          goal: 'Update API rate limit spec to 120 rpm.',
-          items: [
-            {
-              id: 'rpm_120',
-              tier: 'green',
-              takeaway: 'Raise rate limit to 120 rpm',
-              key: 'Zero-code spec update.',
-              full: 'Updates api/limits.md to 120 rpm.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Arbitrated Spec Sync Fix',
+            '',
+            'Update API rate limit spec to 120 rpm.',
+            '',
+            '1. Raise rate limit to 120 rpm. Zero-code spec update. Updates api/limits.md to 120 rpm.',
+          ].join('\n'),
+        ),
       });
 
       const appr = await runtime.handleCardAction({
@@ -1377,7 +1317,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(broadcastJson).toContain('`develop`');
       expect(broadcastJson).toContain(merged.codeCommitSha!.slice(0, 7));
       expect(broadcastJson).toContain('Alice Dev');
-      expect(broadcastJson).toContain('[Review Doc]');
+      expect(broadcastJson).not.toContain('Review Doc');
     } finally {
       await runtime.dispose();
     }
@@ -1641,24 +1581,20 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runGit(wt, ['add', '-A']);
       await runGit(wt, ['commit', '-m', 'feat(code-checklist-merge): complete tasks']);
 
-      const planRes = await runtime1.gate.submitApprovalFromJson({
+      const planRes = await runtime1.gate.submitApprovalCard({
         projectId: 'merged-heal-proj',
         slug: 'code-checklist-merge',
         phase: 'plan',
         replyToMessageId: 'om_merge_chk_root',
-        submission: {
-          title: 'Add Waveform Zoom',
-          goal: 'Add smooth 1x-16x zoom controls to the waveform timeline.',
-          items: [
-            {
-              id: 'zoom_cap',
-              tier: 'green',
-              takeaway: 'Cap waveform zoom between 1x and 16x',
-              key: 'Keeps canvas memory bounded.',
-              full: 'Zoom clamps cleanly to [1, 16].',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Add Waveform Zoom',
+            '',
+            'Add smooth 1x-16x zoom controls to the waveform timeline.',
+            '',
+            '1. Cap waveform zoom between 1x and 16x. Keeps canvas memory bounded. Zoom clamps cleanly to [1, 16].',
+          ].join('\n'),
+        ),
       });
       planSessionId = planRes.approvalSessionId;
       planMsgId = planRes.approvalCardMessageId ?? '';
@@ -2926,24 +2862,14 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         rootMessageId: 'om_decoupled_1',
         requesterId: 'ou_member_1',
       });
-      const planCard = await runtime.gate.submitApprovalFromJson({
+      const planCard = await runtime.gate.submitApprovalCard({
         projectId: 'decoupled-proj',
         slug: 'chat-approved-feature',
         phase: 'plan',
         replyToMessageId: 'om_decoupled_1',
-        submission: {
-          title: 'Chat Approved Feature',
-          goal: 'Verify conversational stage advance locks dangling Plan card.',
-          items: [
-            {
-              id: 'item_1',
-              tier: 'green',
-              takeaway: 'Add helper module',
-              key: 'Simple utility.',
-              full: 'Adds helper.ts.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          '# Chat Approved Feature\n\nVerify conversational stage advance locks dangling Plan card.\n\n1. Add helper module. Simple utility. Adds helper.ts.',
+        ),
       });
       expect(
         runtime.gate.getActiveApprovalSession('decoupled-proj', 'chat-approved-feature', 'plan'),
@@ -2983,24 +2909,14 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runGit(worktreePath, ['add', '-A']);
       await runGit(worktreePath, ['commit', '-m', 'Implement chat-approved feature']);
 
-      const acceptCard = await runtime.gate.submitApprovalFromJson({
+      const acceptCard = await runtime.gate.submitApprovalCard({
         projectId: 'decoupled-proj',
         slug: 'chat-approved-feature',
         phase: 'acceptance',
         replyToMessageId: 'om_decoupled_1',
-        submission: {
-          title: 'Chat Approved Feature',
-          goal: 'Verify finishWorkflow succeeds with zero card approvalState and locks Acceptance card.',
-          items: [
-            {
-              id: 'item_acc',
-              tier: 'green',
-              takeaway: 'Helper tests green',
-              key: 'All assertions pass.',
-              full: 'Unit tests passed.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          '# Chat Approved Feature\n\nVerify finishWorkflow succeeds with zero card approvalState and locks Acceptance card.\n\n1. Helper tests green. All assertions pass. Unit tests passed.',
+        ),
       });
       expect(
         sb.store.readWorkflowState('decoupled-proj', 'chat-approved-feature').approvalState.gate2
@@ -3044,24 +2960,14 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         rootMessageId: 'om_decoupled_2',
         requesterId: 'ou_member_1',
       });
-      const abandonPlanCard = await runtime.gate.submitApprovalFromJson({
+      const abandonPlanCard = await runtime.gate.submitApprovalCard({
         projectId: 'decoupled-proj',
         slug: 'abandon-dangling',
         phase: 'plan',
         replyToMessageId: 'om_decoupled_2',
-        submission: {
-          title: 'Abandon Dangling',
-          goal: 'Verify abandon auto-locks dangling Approval Card.',
-          items: [
-            {
-              id: 'ab_1',
-              tier: 'green',
-              takeaway: 'Draft item',
-              key: 'Draft.',
-              full: 'Draft detail.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          '# Abandon Dangling\n\nVerify abandon auto-locks dangling Approval Card.\n\n1. Draft item. Draft. Draft detail.',
+        ),
       });
       await runtime.gate.abandonTask('decoupled-proj', 'abandon-dangling', 'ou_member_2');
       expect(sb.store.readWorkflowState('decoupled-proj', 'abandon-dangling').stage).toBe(
@@ -3116,24 +3022,14 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         'utf8',
       );
 
-      const planCard = await runtime.gate.submitApprovalFromJson({
+      const planCard = await runtime.gate.submitApprovalCard({
         projectId: 'queue-proj',
         slug: 'busy-approve-queue',
         phase: 'plan',
         replyToMessageId: 'om_queue_root_1',
-        submission: {
-          title: 'Busy Queue Feature',
-          goal: 'Verify busy-thread queue mode on [ Approve ].',
-          items: [
-            {
-              id: 'q_item',
-              tier: 'green',
-              takeaway: 'Queue approval wakes cleanly after busy runs',
-              key: 'No mid-run card interruption.',
-              full: 'Wait for quiescence before opening Card 2.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          '# Busy Queue Feature\n\nVerify busy-thread queue mode on [ Approve ].\n\n1. Queue approval wakes cleanly after busy runs. No mid-run card interruption. Wait for quiescence before opening Card 2.',
+        ),
       });
 
       // Controlled gate to hold Turn 1 (Card 1) open in flight while user clicks `[ Approve ]`!
@@ -3248,24 +3144,14 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
 
       // (4) Stale queued wake drop: if Turn 3 supersedes the Approval Card (Round 2) while Round 1's
       //     `[ Approve ]` wake is queued, Round 1's stale wake is dropped cleanly without opening a spurious card!
-      const accR1 = await runtime.gate.submitApprovalFromJson({
+      const accR1 = await runtime.gate.submitApprovalCard({
         projectId: 'queue-proj',
         slug: 'busy-approve-queue',
         phase: 'acceptance',
         replyToMessageId: 'om_queue_root_1',
-        submission: {
-          title: 'Busy Queue Feature R1',
-          goal: 'Acceptance Round 1.',
-          items: [
-            {
-              id: 'acc_r1',
-              tier: 'green',
-              takeaway: 'Round 1 check',
-              key: 'R1.',
-              full: 'R1 details.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          '# Busy Queue Feature R1\n\nAcceptance Round 1.\n\n1. Round 1 check. R1. R1 details.',
+        ),
       });
 
       let markTurn3Entered!: () => void;
@@ -3282,24 +3168,14 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
           markTurn3Entered();
           await turn3Gate;
           // During busy Turn 3, publish Round 2 Approval Card superseding Round 1!
-          await runtime.gate.submitApprovalFromJson({
+          await runtime.gate.submitApprovalCard({
             projectId: 'queue-proj',
             slug: 'busy-approve-queue',
             phase: 'acceptance',
             replyToMessageId: 'om_queue_root_1',
-            submission: {
-              title: 'Busy Queue Feature R2',
-              goal: 'Acceptance Round 2.',
-              items: [
-                {
-                  id: 'acc_r2',
-                  tier: 'green',
-                  takeaway: 'Round 2 check',
-                  key: 'R2.',
-                  full: 'R2 details.',
-                },
-              ],
-            },
+            submission: parseReviewMarkdown(
+              '# Busy Queue Feature R2\n\nAcceptance Round 2.\n\n1. Round 2 check. R2. R2 details.',
+            ),
           });
           return fauxAssistantMessage('Published Round 2 acceptance card during Turn 3.');
         },
@@ -3516,7 +3392,7 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     }
   }, 25_000);
 
-  it('keeps Review Doc links consistent across Approval Card, Workflow Card (callback re-hydration & post-restart stage advance), and Dashboard after plan <- acceptance rewind', async () => {
+  it('omits Review Doc Cloud Docs and links across Approval Card, Workflow Card, and post-restart stage transitions after plan <- acceptance rewind', async () => {
     const sb = await createWorkflowTestSandbox({
       projectId: 'doc-sync-proj',
       baseBranch: 'develop',
@@ -3532,9 +3408,6 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
     });
 
-    let planR1DocToken = '';
-    let acceptDocToken = '';
-    let planR2DocToken = '';
     let progressCardId = '';
     try {
       await runtime1.gate.startWorkflowIntake({
@@ -3546,32 +3419,26 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       });
       progressCardId = sb.store.readWorkflowState('doc-sync-proj', 'rewind-doc-flow').progressCardId ?? '';
 
-      const planR1 = await runtime1.gate.submitApprovalFromJson({
+      const planR1 = await runtime1.gate.submitApprovalCard({
         projectId: 'doc-sync-proj',
         slug: 'rewind-doc-flow',
         phase: 'plan',
         replyToMessageId: 'om_rewind_root_1',
-        submission: {
-          title: 'Rewind Doc Flow',
-          goal: 'Plan Round 1.',
-          items: [{ id: 'p1', tier: 'green', takeaway: 'Plan R1', key: 'K', full: 'F' }],
-        },
+        submission: parseReviewMarkdown(
+          '# Rewind Flow\n\nPlan Round 1.\n\n1. Plan R1. Rationale. Details.',
+        ),
       });
-      planR1DocToken = planR1.reviewDocToken;
 
-      const acceptR1 = await runtime1.gate.submitApprovalFromJson({
+      const acceptR1 = await runtime1.gate.submitApprovalCard({
         projectId: 'doc-sync-proj',
         slug: 'rewind-doc-flow',
         phase: 'acceptance',
         replyToMessageId: 'om_rewind_root_1',
-        submission: {
-          title: 'Rewind Doc Flow',
-          goal: 'Acceptance Round 1.',
-          items: [{ id: 'a1', tier: 'green', takeaway: 'Accept R1', key: 'K', full: 'F' }],
-        },
+        submission: parseReviewMarkdown(
+          '# Rewind Flow\n\nAcceptance Round 1.\n\n1. Accept R1. Rationale. Details.',
+        ),
       });
-      acceptDocToken = acceptR1.reviewDocToken;
-      expect(acceptDocToken).not.toBe(planR1DocToken);
+      expect(acceptR1.approvalCardId).not.toBe(planR1.approvalCardId);
 
       // Rewind back to `plan` and publish Plan Round 2
       await runtime1.gate.setWorkflowStage({
@@ -3582,28 +3449,26 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         rootMessageId: 'om_rewind_root_1',
         stageVerb: 'plan',
       });
-      const planR2 = await runtime1.gate.submitApprovalFromJson({
+      const planR2 = await runtime1.gate.submitApprovalCard({
         projectId: 'doc-sync-proj',
         slug: 'rewind-doc-flow',
         phase: 'plan',
         replyToMessageId: 'om_rewind_root_1',
-        submission: {
-          title: 'Rewind Doc Flow',
-          goal: 'Plan Round 2 after rewind.',
-          items: [{ id: 'p2', tier: 'green', takeaway: 'Plan R2', key: 'K', full: 'F' }],
-        },
+        submission: parseReviewMarkdown(
+          '# Rewind Flow\n\nPlan Round 2 after rewind.\n\n1. Plan R2. Rationale. Details.',
+        ),
       });
-      planR2DocToken = planR2.reviewDocToken;
-      expect(planR2DocToken).toBe(planR1DocToken);
+      expect(planR2.round).toBe(2);
 
       const stateAfterRewind = sb.store.readWorkflowState('doc-sync-proj', 'rewind-doc-flow');
-      expect(stateAfterRewind.planDocToken).toBe(planR2DocToken);
+      expect(stateAfterRewind.planDocToken).toBeUndefined();
       expect(stateAfterRewind.acceptanceDocToken).toBeUndefined();
+      expect(stateAfterRewind.reviewDocToken).toBeUndefined();
     } finally {
       await runtime1.dispose();
     }
 
-    // Fresh post-restart runtime #2: verify callback re-hydration on Workflow Card links `planR2DocToken` (never stale `acceptDocToken`)!
+    // Fresh post-restart runtime #2: callback re-hydration on Workflow Card emits zero Review Doc links!
     const runtime2 = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
@@ -3632,14 +3497,13 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         },
       });
       const rehydratedWfJson = JSON.stringify(wfCancelStep.card?.data);
-      expect(rehydratedWfJson).toContain(`/docx/${planR2DocToken}`);
-      expect(rehydratedWfJson).not.toContain(`/docx/${acceptDocToken}`);
+      expect(rehydratedWfJson).not.toContain('Review Doc');
+      expect(rehydratedWfJson).not.toContain('/docx/');
     } finally {
       await runtime2.dispose();
     }
 
-    // Fresh post-restart runtime #3 (no prior card button callback!): advancing via `setWorkflowStage('apply')`
-    // re-creates `ensureProgressCard` WITH `reviewDocUrl` preserved on the Workflow Card!
+    // Fresh post-restart runtime #3: advancing via `setWorkflowStage('apply')` updates Workflow Card cleanly with zero Review Doc links!
     const runtime3 = createSpecovoWorkflowRuntime({
       store: sb.store,
       getClient: () => sb.feishu.client,
@@ -3657,8 +3521,8 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
         note: 'Post-restart apply',
       });
       const latestProgressJson = JSON.stringify(sb.feishu.cards.get(progressCardId));
-      expect(latestProgressJson).toContain(`/docx/${planR2DocToken}`);
-      expect(latestProgressJson).not.toContain(`/docx/${acceptDocToken}`);
+      expect(latestProgressJson).not.toContain('Review Doc');
+      expect(latestProgressJson).toContain('Post-restart apply');
     } finally {
       await runtime3.dispose();
     }

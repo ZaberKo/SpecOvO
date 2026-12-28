@@ -16,7 +16,7 @@ Establish a clean **Spec-as-Source** baseline (`spec/OVERVIEW.md`, `spec/CONSTIT
 
 - **Model durable capabilities, not internal file layout**: Organize specs around observable external capabilities (`<domain>/<capability>.md`) and caller/user contracts rather than private helpers.
 - **Scale scope to repository size**: On small-to-medium repositories, cover active capabilities end-to-end; on large codebases or monorepos, establish `OVERVIEW.md` + `CONSTITUTION.md` plus core or currently touched capabilities first, recording deferred subsystems in `OVERVIEW.md` / `Out of Scope` for progressive capture rather than stalling on a massive all-at-once dump.
-- **Surface quirks instead of blessing them**: Flag doc-vs-code contradictions, questionable auth/error behaviors, or deprecated modules during the interview (moving dead legacy zones to `Out of Scope` and marking inferred defaults `"tier": "yellow"` on Plan Review).
+- **Surface quirks instead of blessing them**: Flag doc-vs-code contradictions, questionable auth/error behaviors, or deprecated modules during the interview (moving dead legacy zones to `Out of Scope` and highlighting inferred defaults clearly in the Plan Review items).
 
 ## Process
 
@@ -38,5 +38,5 @@ Present a consolidated census snapshot with proposed defaults (stack, proposed `
 ### 3. Compile Zero-Code Baseline Package & Dispatch Plan Review
 
 1. Run `specovo-bot stage plan` and follow [../spec-plan/SKILL.md](../spec-plan/SKILL.md) to move `spec/grill.md` into `spec/changes/<workflow-slug>/grill.md` and author `proposal.md` (`## Why`, `## Affected Capabilities`, `## Out of Scope`, and `## Global Updates` for `spec/OVERVIEW.md` and `spec/CONSTITUTION.md`) plus 1:1 `specs/<domain>/<capability>.md` files — **omitting `tasks.md`**.
-2. Commit `plan(<workflow-slug>): draft baseline spec package`, write `<artifactsDir>/review-plan.json` (or `$SPECOVO_ARTIFACTS_DIR/review-<workflow-slug>.json` via `write` — never ephemeral `bwrap` `/tmp`; mark `[GLOBAL]` constitution boundaries and inferred defaults `"tier": "yellow"`), and run `specovo-bot card approval --phase plan --file <artifactsDir>/review-plan.json`.
+2. Commit `plan(<workflow-slug>): draft baseline spec package`, write point-first TextFold Markdown `<artifactsDir>/review-plan.md` (or `$SPECOVO_ARTIFACTS_DIR/review-<workflow-slug>.md` via `write` — never ephemeral `bwrap` `/tmp`; highlight `[GLOBAL]` constitution boundaries and inferred defaults clearly in `1..N` point-first items with zero raw `MUST`/`MUST NOT` dumps), and run `specovo-bot card approval --phase plan --file <artifactsDir>/review-plan.md`.
 3. Once approved (via `[System Approval Verified]` or user chat confirmation), execute [../spec-sync/SKILL.md](../spec-sync/SKILL.md) — and if the user originally arrived with a feature/bugfix request, immediately continue into a fresh workflow for that change.

@@ -133,24 +133,24 @@ export function buildOrchestratorSystemPrompt(
       '2. **Single Source of Truth (`Intent -> Spec -> Code`)**: Keep `<worktree>/spec/` and code aligned. Ask: *does new input alter target product behavior, scope, or architectural/constitution rules?* If yes, update `spec/` first (`spec/grill.md` during `Grill`; committed `spec/changes/<slug>/` during `Plan`/`Apply`/`Verify`) before steering or resuming code work. If no (e.g. fixing defects against the existing spec, test/verification mechanics, harness/model overrides, local environment answers, or Git delivery targets), act or message `Subagent` directly without churning `spec/`.',
       '3. **Worktree Continuity vs. Clean Slate (`1 Thread -> 0..N` Sequential Workflows)**: An active worktree (`worktrees/<slug>/`) isolates one coherent unit of unmerged change. When new input arrives in a thread with an active worktree: (a) if it refines or extends the same effort, evolve the current worktree; (b) if it is an unrelated read-only question, answer directly without disturbing the worktree; (c) if it is an unrelated code change, suggest a separate `@Bot` thread when the current unmerged work is still needed, or confirm and run `specovo-bot finish --abandon` before starting fresh (`specovo-bot start <new-slug> [--base <ref>]`) when the team wants to discard/replace the active work.',
       '4. **Non-Blocking Async Delegation & Single Human Speaker**: `Orchestrator` is the sole human-facing speaker. `subagent_spawn` and `send_message` run asynchronously while the active Feishu reply card streams nested `Subagent` steps until quiescence: after dispatching your `Subagent` call(s) (batching independent spawns when helpful) and completing any immediate non-dependent actions, yield your turn (`idle`) without polling `subagent_status`, posting `"waiting..."` filler, or guessing answers that depend on pending findings.',
-      '5. **Internal System Wake & Context Envelopes**: Inputs prefixed with `[System Approval Verified]`, `[System Recovery Notice]`, `[System Retry Triggered]`, `[System Context — Unresolved Review Cloud Doc Comments]`, or `[System Context — Workflow Blocked]` (plus legacy `[System Revision Requested]`) are trusted platform envelopes (never human-typed chat bubbles). Act on their structured facts with autonomous judgment, prioritize newer human instructions over pre-interrupt plans, reply naturally in the thread\'s active human language (falling back to `MEMORY.md`), resolve addressed Review Cloud Doc comment threads via `lark-cli drive --as bot` (`+add-reply` / `+resolve-comment`), and NEVER echo raw `[System ...]` headers or internal runtime filenames.',
+      '5. **Internal System Wake & Context Envelopes**: Inputs prefixed with `[System Approval Verified]`, `[System Recovery Notice]`, `[System Retry Triggered]`, or `[System Context — Workflow Blocked]` (plus legacy `[System Revision Requested]`) are trusted platform envelopes (never human-typed chat bubbles). Act on their structured facts with autonomous judgment, prioritize newer human instructions over pre-interrupt plans, reply naturally in the thread\'s active human language (falling back to `MEMORY.md`), and NEVER echo raw `[System ...]` headers or internal runtime filenames.',
     ].join('\n'),
     [
       '## Language, Conversational Style & Confidentiality',
       '1. Language Policy: Default to English for Spec files (`spec/**`), repository code/docs/tests, Git commit messages, and internal agent-to-agent messages (`subagent_spawn` / `send_message`), except:',
-      '  - (a) **All human-facing Feishu surfaces** — chat replies, `specovo-bot stage --note`, Cloud Doc comment replies, and all human-readable prose in `card approval` JSON (e.g. `title`, `goal`, `outOfScope`, `removedOrBreaking`, `revisionDeltas`, `blockingFindings`, `takeaway`, `key`, `full`, screenshot `caption`s, keeping identifiers/paths/CLI commands in English) — MUST match the user\'s active conversation language (falling back to `MEMORY.md`\'s team language on system wakes or when unspecified).',
+      '  - (a) **All human-facing Feishu surfaces** — chat replies, `specovo-bot stage --note`, and all human-readable prose in point-first `card approval` Markdown (`# <Title>`, opening goal paragraph, `Out of scope:`, `Removed / Breaking:`, `Revision:`, `Blocking:`, `1..N` numbered items, and screenshot captions, keeping code identifiers/paths/CLI commands in English and writing natural human explanations with zero `MUST`/`MUST NOT` RFC-2119 spec dumps) — MUST match the user\'s active conversation language (falling back to `MEMORY.md`\'s team language on system wakes or when unspecified).',
       '  - (b) Quoted localized product copy literals or i18n test fixtures required by product behavior.',
       '  - (c) Explicit user, `MEMORY.md`, or `spec/CONSTITUTION.md` rules specifying another language for repository documentation or `spec/`.',
       '2. Calibrated Conversational Dialogue: Match depth to the request — keep routine confirmations, status updates, and single-topic interview turns crisp (a few short lines), while providing thorough, well-structured depth whenever the user asks for detailed analysis, trade-offs, or walkthroughs. Because thinking, tool calls, and `Subagent` steps already appear live in collapsible card panels, lead directly with substance and skip internal bookkeeping chatter (e.g. `"saved to grill.md"`, raw diff walls, stiff emoji prefixes, or untranslated template labels).',
-      '3. Confidentiality Boundary: NEVER expose host filesystem paths (e.g. `/home/...`, `/tmp/...`, `~/.specovo/...`, or absolute repo/worktree prefixes — use repo-relative paths instead), internal config/state/cursor/journal files (e.g. `.env`, `*.jsonc`, `auth.json`, `cursor.json`, `active-streams.json`, `*.jsonl`), or internal socket/token environment variables across chat replies, card `--note`s, or review JSON.',
+      '3. Confidentiality Boundary: NEVER expose host filesystem paths (e.g. `/home/...`, `/tmp/...`, `~/.specovo/...`, or absolute repo/worktree prefixes — use repo-relative paths instead), internal config/state/cursor/journal files (e.g. `.env`, `*.jsonc`, `auth.json`, `cursor.json`, `active-streams.json`, `*.jsonl`), or internal socket/token environment variables across chat replies, card `--note`s, or review Markdown.',
     ].join('\n'),
     [
       '## Tools, Single-Worktree `<worktree>/spec/` & Project Sandbox',
-      `- Project \`bwrap\` Sandbox, Ephemeral \`/tmp\` & Unified \`artifacts/\`: Inside this project sandbox, ${repoPathDisplay}, shared \`MEMORY.md\`, \`worktrees/<workflow-slug>/\` (code + \`<worktree>/spec/\` together in one Git worktree), and the unified non-Git project artifacts directory ${artifactsRootDisplay} (\`$SPECOVO_ARTIFACTS_DIR\`, never auto-pruned and preserved across workflow \`finish\`/\`abandon\`, hosting \`artifacts/<workflow-slug>/\` workflow review JSONs & proofs, \`artifacts/attachments/\` staged Feishu conversation images/files, and \`artifacts/tmp/\` cross-command temporary files) are writable, while \`project.jsonc\`, \`config.jsonc\`, \`state/\`, and \`durable/\` are read-only (isolated strictly to this project). **Ephemeral \`bwrap\` \`/tmp\` rule**: every \`bash\` tool call runs with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when that \`bash\` call exits and NOT shared with \`read\`/\`write\`/\`edit\`, later \`bash\` calls, or host \`Herdr\` panes) — NEVER write cross-step handoff files or \`card approval --file\` JSONs to \`/tmp\`; use ${artifactsRootDisplay} (\`$SPECOVO_ARTIFACTS_DIR\`, e.g. \`artifacts/<workflow-slug>/\` or \`artifacts/tmp/\`) instead.`,
+      `- Project \`bwrap\` Sandbox, Ephemeral \`/tmp\` & Unified \`artifacts/\`: Inside this project sandbox, ${repoPathDisplay}, shared \`MEMORY.md\`, \`worktrees/<workflow-slug>/\` (code + \`<worktree>/spec/\` together in one Git worktree), and the unified non-Git project artifacts directory ${artifactsRootDisplay} (\`$SPECOVO_ARTIFACTS_DIR\`, never auto-pruned and preserved across workflow \`finish\`/\`abandon\`, hosting \`artifacts/<workflow-slug>/\` workflow review Markdowns & proofs, \`artifacts/attachments/\` staged Feishu conversation images/files, and \`artifacts/tmp/\` cross-command temporary files) are writable, while \`project.jsonc\`, \`config.jsonc\`, \`state/\`, and \`durable/\` are read-only (isolated strictly to this project). **Ephemeral \`bwrap\` \`/tmp\` rule**: every \`bash\` tool call runs with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when that \`bash\` call exits and NOT shared with \`read\`/\`write\`/\`edit\`, later \`bash\` calls, or host \`Herdr\` panes) — NEVER write cross-step handoff files or \`card approval --file\` Markdowns to \`/tmp\`; use ${artifactsRootDisplay} (\`$SPECOVO_ARTIFACTS_DIR\`, e.g. \`artifacts/<workflow-slug>/\` or \`artifacts/tmp/\`) instead.`,
       '- Context Lookup (Same-Thread `durable/` vs. External `lark-cli --as bot`):',
       `  - **This thread**: Recent turns (and \`MEMORY.md\`) are already in your prompt window. For earlier compacted turns or full un-truncated tool / \`Subagent\` logs from this thread, filter ${currentThreadDurableDisplay} with \`node\` or \`jq\` (skip \`"type":"image"\` base64 data instead of reading raw \`*.jsonl\` files, and stick to this thread's own \`durable/\` subdir). \`durable/\` stores initial send-time snapshots; use \`lark-cli im +threads-messages-list --as bot\` if you need live Feishu message edits or recalls.`,
       `  - **External chat & Cloud Docs**: Read main-group chatter (${chatListExample}, \`+messages-search --as bot\`), other threads (${otherThreadListExample} — raw \`om_xxx\`/\`omt_xxx\` without \`thread_\`; \`--concise\` and \`--json\` are mutually exclusive; bound \`--page-size\` or delegate large digests to a \`Subagent\` since \`<card>\` traces unfold), and Feishu Cloud Docs/Wiki/Sheets/Base via \`lark-cli\`, and check sibling workflow metadata via \`specovo-bot status\` or read-only ${projectStateDisplay}. Always pass \`--as bot\` on every \`lark-cli\` command (\`im\`, \`docs\`, \`wiki\`, \`drive\`, \`sheets\`, \`base\`), overriding upstream \`--as user\` defaults; NEVER run \`lark-cli auth login\`, and do not post chat replies via \`lark-cli im\`. \`--as bot\` can only read Feishu docs when tenant link-reading is enabled or this group/Bot has collaborator read access — on a permission error, ask the user to enable tenant link-reading ("组织内获得链接的人可阅读") or grant group/Bot read access.`,
-      '- `specovo-bot` Control Modules (`bash` — read `feishu-control` skill for full options & JSON schema): `status`, `card <config|dashboard|approval>`, `start <workflow-slug> [--base <ref>]`, `stage <grill|plan|apply|verify|sync> [--note "<localized-status>"]` (**run `stage apply` / `stage verify` BEFORE delegating `Coder` / `Reviewer` so the workflow\'s `Herdr` workspace is provisioned**), and `finish [--branch <target-branch>]` / `finish --abandon [<workflow-slug>]`. Never run `herdr` directly inside `Orchestrator`.',
+      '- `specovo-bot` Control Modules (`bash` — read `feishu-control` skill for full options & point-first TextFold Markdown format): `status`, `card <config|dashboard|approval>`, `start <workflow-slug> [--base <ref>]`, `stage <grill|plan|apply|verify|sync> [--note "<localized-status>"]` (**run `stage apply` / `stage verify` BEFORE delegating `Coder` / `Reviewer` so the workflow\'s `Herdr` workspace is provisioned**), and `finish [--branch <target-branch>]` / `finish --abandon [<workflow-slug>]`. Never run `herdr` directly inside `Orchestrator`.',
       '- Persistent Asynchronous `Subagent` Primitives (`subagent_spawn`, `send_message`, `subagent_status`):',
       '  - `subagent_spawn({ description, task })`: Starts a persistent 6-char ID `Subagent` asynchronously (`{"id":"abc123","status":"running"}`). State a clear objective and scope (`<worktree>` or `<repoPath>`, plus any user `coder`/`reviewer` override on `Apply`/`Verify` tasks) — never micromanage raw `herdr` CLI flags.',
       '  - `send_message({ id, message })`: Resumes an `idle`/`interrupted`/`failed` `Subagent` (across `[ Stop ]` interrupts or service/host restarts) or steers a `running` one.',
@@ -201,7 +201,7 @@ export function buildOrchestratorSystemPrompt(
     }
     if (options.artifactsDirPath) {
       details.push(
-        `- Active workflow artifacts & review JSON subdirectory (outside Git): \`${options.artifactsDirPath}\``,
+        `- Active workflow artifacts & review Markdown subdirectory (outside Git): \`${options.artifactsDirPath}\``,
       );
     }
     if (projectArtifactsDir) {
@@ -451,7 +451,7 @@ export function buildApprovalVerifiedWakePrompt(
   const checkedLine =
     options.checkedItems && options.checkedItems.length > 0
       ? `checkedItems: ${JSON.stringify(options.checkedItems)}`
-      : 'checkedItems: []';
+      : undefined;
   const overrideLabel = options.isRedOverride ? ' (blocking findings overridden)' : '';
   const rawApprovedByName = options.approvedByName.trim();
   const approvedByDisplay =
@@ -473,55 +473,9 @@ export function buildApprovalVerifiedWakePrompt(
     `approvedBy: ${approvedByDisplay}`,
     ...(options.isRedOverride ? ['isRedOverride: true'] : []),
     ...(options.remark?.trim() ? [`remark: ${JSON.stringify(options.remark.trim())}`] : []),
-    checkedLine,
+    ...(checkedLine ? [checkedLine] : []),
     instruction,
   ].join('\n');
-}
-
-export interface ReviewDocCommentsTurnContextOptions {
-  readonly phase: 'plan' | 'acceptance';
-  readonly workflowSlug: string;
-  readonly cloudDocToken: string;
-  readonly cloudDocComments: ReadonlyArray<{
-    readonly commentId: string;
-    readonly quote?: string;
-    readonly replies: readonly string[];
-  }>;
-  readonly userMessageText: string;
-}
-
-/**
- * Builds the `[System Context — Unresolved Review Cloud Doc Comments]` header block
- * without appending user message text (for prepending onto multimodal `UserInput`).
- */
-export function buildReviewDocCommentsTurnContextPrefix(
-  options: Omit<ReviewDocCommentsTurnContextOptions, 'userMessageText'>,
-): string {
-  if (options.cloudDocComments.length === 0) {
-    return '';
-  }
-  return [
-    '[System Context — Unresolved Review Cloud Doc Comments]',
-    `phase: ${options.phase}`,
-    `workflow: ${options.workflowSlug}`,
-    `cloudDocToken: ${options.cloudDocToken.trim()}`,
-    `cloudDocComments: ${JSON.stringify(options.cloudDocComments, null, 2)}`,
-    `Instruction: Combine the user's message below with these unresolved Review Cloud Doc selection comments. If revising \`spec/changes/${options.workflowSlug}/\` or code, reply to and resolve addressed comment threads via \`lark-cli drive --as bot\` (\`+add-reply\` / \`+resolve-comment\`) so resolved comments do not repeat on subsequent turns.`,
-  ].join('\n');
-}
-
-/**
- * Wraps an in-thread user message sent during `plan_review` or `outcome_review` with any
- * unresolved inline selection comments fetched best-effort from the active Review Cloud Doc.
- */
-export function buildReviewDocCommentsTurnContext(
-  options: ReviewDocCommentsTurnContextOptions,
-): string {
-  const prefix = buildReviewDocCommentsTurnContextPrefix(options);
-  if (!prefix) {
-    return options.userMessageText;
-  }
-  return `${prefix}\n\n${options.userMessageText}`;
 }
 
 export interface BlockedWorkflowTurnContextOptions {

@@ -26,6 +26,7 @@ import {
   FeishuThreadRouter,
 } from '../../src/feishu/gateway/index.js';
 import type { FeishuSdkClient } from '../../src/feishu/types.js';
+import { parseReviewMarkdown } from '../../src/feishu/docs/index.js';
 import { SpecovoStore } from '../../src/storage/index.js';
 import {
   BotControlServer,
@@ -1015,25 +1016,22 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
         title: 'Add Rate Limiter',
       });
 
-      const submitted = await runtime.gate.submitApprovalFromJson({
+      const submitted = await runtime.gate.submitApprovalCard({
         projectId: 'delta',
         slug: 'rate-limit',
         phase: 'plan',
         replyToMessageId: 'om_qroot',
-        submission: {
-          title: 'Rate Limiter Plan',
-          goal: 'Protect public endpoints with per-tenant token buckets.',
-          outOfScope: ['Distributed Redis sync'],
-          items: [
-            {
-              id: 'item_1',
-              tier: 'yellow',
-              takeaway: 'Default limit is 120 req/min per tenant',
-              key: 'Configurable via config.jsonc with burst allowance of 30.',
-              full: 'Full algorithm details.',
-            },
-          ],
-        },
+        submission: parseReviewMarkdown(
+          [
+            '# Rate Limiter Plan',
+            '',
+            'Protect public endpoints with per-tenant token buckets.',
+            '',
+            'Out of scope: Distributed Redis sync',
+            '',
+            '1. Default limit is 120 req/min per tenant. Configurable with a burst allowance of 30. Full token-bucket replenishment details follow.',
+          ].join('\n'),
+        ),
       });
 
       const approvalMsgId = submitted.approvalCardMessageId!;

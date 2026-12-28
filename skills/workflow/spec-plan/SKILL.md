@@ -34,11 +34,11 @@ Compile or revise settled decisions into a self-contained **Spec-as-Source** cha
 
 ### 3. Commit & Handoff
 
-1. Verify 1:1 `Affected Capabilities` <-> `specs/**` parity, stage `spec/changes/<workflow-slug>/`, and commit `plan(<workflow-slug>): draft change package` (or `revise <summary>`; when addressing Review Cloud Doc inline comments attached to the turn context, reply to and resolve addressed threads via `lark-cli drive +add-reply` / `+resolve-comment --as bot`).
+1. Verify 1:1 `Affected Capabilities` <-> `specs/**` parity, stage `spec/changes/<workflow-slug>/`, and commit `plan(<workflow-slug>): draft change package` (or `revise <summary>`).
 2. **Next Step by Context**:
    - **Mid-flight spec update for an active or interrupted `Subagent`**: Now that `spec/changes/<workflow-slug>/` is committed, message the `Subagent` via `send_message({ id, message })`.
    - **Fast-track (user requested skipping Plan Review, or already confirmed a small, unambiguous single-step fix in chat)**: Proceed directly to [../spec-apply/SKILL.md](../spec-apply/SKILL.md) (or [../spec-sync/SKILL.md](../spec-sync/SKILL.md) if zero-code).
-   - **Standard Plan Review**: Write `<artifactsDir>/review-plan.json` (or `$SPECOVO_ARTIFACTS_DIR/review-<workflow-slug>.json` via `write` — never ephemeral `bwrap` `/tmp`; flag decisions that warrant explicit human sign-off — e.g. `## Global Updates`, breaking/`REMOVED` behavior, new dependencies, security/schema boundaries, resolved spec conflicts, or inferred defaults — as `"tier": "yellow"`, routine items as `"tier": "green"`, and populate `revisionDeltas` + `touchedInCurrentRound` on Round >= 2; see [../feishu-control/SKILL.md](../feishu-control/SKILL.md)) and run:
+   - **Standard Plan Review**: Write point-first TextFold Markdown `<artifactsDir>/review-plan.md` (or `$SPECOVO_ARTIFACTS_DIR/review-<workflow-slug>.md` via `write` — never ephemeral `bwrap` `/tmp`; structure `# <Title>`, a 1–2 sentence opening goal, optional `Out of scope:` / `Removed / Breaking:` / `Revision:` lines, and `1..N` numbered items where **1st sentence = standalone point, 2nd sentence = reason/trade-off, 3rd+ sentences = concrete human-readable behavior**, leading with high-attention decisions such as `## Global Updates`, breaking/`REMOVED` changes, new dependencies, or inferred defaults and never pasting raw `MUST`/`MUST NOT` spec dumps; see [../feishu-control/SKILL.md](../feishu-control/SKILL.md)) and run:
      ```bash
-     specovo-bot card approval --phase plan --file <artifactsDir>/review-plan.json
+     specovo-bot card approval --phase plan --file <artifactsDir>/review-plan.md
      ```

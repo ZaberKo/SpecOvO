@@ -556,7 +556,6 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       revisionRound: 1,
       riskTier: "green",
       verdictSummary: "Routine CSV export addition.",
-      reviewDocUrl: "https://feishu.cn/docx/doc_123",
       l1DecisionHeadlines: ["Add UTF-8 CSV export endpoint"],
       getMaintainers: () =>
         store.readProjectConfig("order-svc").maintainers.map((id) => ({
