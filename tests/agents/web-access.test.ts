@@ -126,7 +126,7 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     }
   });
 
-  it('validates symmetric workflow.web schema & global/project inheritance, and emits workflow.web in config.schema.json', async () => {
+  it('validates symmetric workflow.web & workflow.showActivity schema, global/project inheritance, and emits both in config.schema.json while rejecting retired workflow.web.provider', async () => {
     const store = new SpecovoStore({ homeDir: specovoHome, env: {} });
     store.initializeSync({
       workflow: {
@@ -136,7 +136,6 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
         },
         web: {
           enabled: true,
-          provider: 'exa',
         },
       },
       development: {
@@ -148,12 +147,13 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       await fs.readFile(store.paths.configSchemaPath, 'utf8'),
     ) as {
       properties?: {
-        workflow?: { properties?: { web?: unknown } };
+        workflow?: { properties?: { web?: unknown; showActivity?: unknown } };
       };
     };
     expect(emittedSchema.properties?.workflow?.properties?.web).toBeDefined();
+    expect(emittedSchema.properties?.workflow?.properties?.showActivity).toBeDefined();
 
-    for (const projectName of ['internal', 'research', 'defaults']) {
+    for (const projectName of ['internal', 'viewer', 'defaults']) {
       const repoDir = path.join(tempRoot, `repo-${projectName}`);
       await fs.mkdir(repoDir, { recursive: true });
       store.writeProjectConfig(projectName, {
@@ -171,39 +171,38 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
         web: { enabled: false },
       },
     });
-    store.writeProjectOverrideConfig('research', {
+    store.writeProjectOverrideConfig('viewer', {
       workflow: {
-        web: { provider: ['openai', 'tavily'] },
+        showActivity: false,
       },
     });
 
     expect(store.resolveEffectiveConfig('internal').workflow.web).toEqual({
       enabled: false,
-      provider: 'exa',
     });
-    expect(store.resolveEffectiveConfig('research').workflow.web).toEqual({
+    expect(store.resolveEffectiveConfig('internal').workflow.showActivity).toBe(true);
+    expect(store.resolveEffectiveConfig('viewer').workflow.web).toEqual({
       enabled: true,
-      provider: ['openai', 'tavily'],
     });
+    expect(store.resolveEffectiveConfig('viewer').workflow.showActivity).toBe(false);
     expect(store.resolveEffectiveConfig('defaults').workflow.web).toEqual({
       enabled: true,
-      provider: 'exa',
     });
+    expect(store.resolveEffectiveConfig('defaults').workflow.showActivity).toBe(true);
 
-    // Reject empty/whitespace-only provider strings, empty arrays, and unknown properties
+    // Reject retired workflow.web.provider, non-boolean showActivity, and unknown properties
     expect(() =>
       store.writeProjectOverrideConfig('internal', {
-        workflow: { web: { provider: '' } },
+        workflow: {
+          web: { provider: 'exa' } as unknown as { enabled?: boolean },
+        },
       }),
     ).toThrow(SchemaValidationError);
     expect(() =>
       store.writeProjectOverrideConfig('internal', {
-        workflow: { web: { provider: '   ' } },
-      }),
-    ).toThrow(SchemaValidationError);
-    expect(() =>
-      store.writeProjectOverrideConfig('internal', {
-        workflow: { web: { provider: [] } },
+        workflow: {
+          showActivity: 'minimal' as unknown as boolean,
+        },
       }),
     ).toThrow(SchemaValidationError);
     expect(() =>
@@ -222,7 +221,7 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     });
     store.writeProjectOverrideConfig('internal', {
       workflow: {
-        web: { enabled: false, provider: ['openai', 'tavily'] },
+        web: { enabled: false },
       },
     });
     const fakeFeishu = await createWorkflowTestSandbox({
@@ -258,11 +257,9 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     );
     expect(store.readProjectOverrideConfig('internal')?.workflow?.web).toEqual({
       enabled: false,
-      provider: ['openai', 'tavily'],
     });
     expect(store.resolveEffectiveConfig('internal').workflow.web).toEqual({
       enabled: false,
-      provider: ['openai', 'tavily'],
     });
 
     const globalSaveResp = await configPanel.handleCardAction({
@@ -283,7 +280,6 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     expect(store.readGlobalConfig().development?.coder?.permission).toBe('ask');
     expect(store.readGlobalConfig().workflow?.web).toEqual({
       enabled: true,
-      provider: 'exa',
     });
   });
 
@@ -778,7 +774,7 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
     }
   });
 
-  it('executes web_search (with workflow.web.provider & .env $ENV_VAR), fetch_content (readable & answer modes), get_search_content, and source_check end-to-end against a 127.0.0.1 test server', async () => {
+  it('executes web_search (with web-search.json provider & .env $ENV_VAR), fetch_content (readable & answer modes), get_search_content, and source_check end-to-end against a 127.0.0.1 test server', async () => {
     const receivedAuthHeaders: string[] = [];
     const receivedQueries: string[] = [];
 
@@ -834,6 +830,7 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       store.paths.webSearchConfigPath,
       JSON.stringify(
         {
+          provider: 'local-serp',
           allowHttpBaseUrls: true,
           ssrf: {
             allowRanges: ['127.0.0.1/32'],
@@ -870,7 +867,7 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       models: [{ id: 'faux-web-v1', reasoning: false }],
     });
     faux.setResponses([
-      // 1. web_search WITHOUT passing `provider` -> uses `workflow.web.provider: 'local-serp'`
+      // 1. web_search WITHOUT passing `provider` -> uses `web-search.json` `provider: 'local-serp'`
       fauxAssistantMessage(
         [
           fauxToolCall('web_search', {
@@ -966,7 +963,6 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       model: { provider: 'faux-web', modelId: 'faux-web-v1' },
       webConfig: {
         enabled: true,
-        provider: 'local-serp',
       },
       resolveEffectiveEnv: () => store.getEffectiveEnv(),
       cwd: targetRepoDir,

@@ -2,6 +2,7 @@ import {
   CODING_HARNESS_VALUES,
   DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES,
   DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES,
+  DEFAULT_WORKFLOW_SHOW_ACTIVITY,
   DEVELOPMENT_PERMISSION_VALUES,
   THINKING_LEVEL_VALUES,
   type CodingHarness,
@@ -23,6 +24,7 @@ import {
 export {
   DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES,
   DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES,
+  DEFAULT_WORKFLOW_SHOW_ACTIVITY,
 };
 
 export const UNSET_SENTINEL = "__unset__";
@@ -67,6 +69,19 @@ export function hasAnyDefinedValue(obj: Record<string, unknown> | undefined): bo
     return false;
   }
   return Object.values(obj).some((v) => v !== undefined);
+}
+
+export function resolveEffectiveShowActivity(params: {
+  readonly globalConfig: Config;
+  readonly projectOverrideConfig?: Config;
+  readonly effective: ResolvedEffectiveConfig;
+}): boolean {
+  return (
+    params.projectOverrideConfig?.workflow?.showActivity ??
+    params.effective.workflow.showActivity ??
+    params.globalConfig.workflow?.showActivity ??
+    DEFAULT_WORKFLOW_SHOW_ACTIVITY
+  );
 }
 
 export function resolveEffectiveIdleTimeouts(params: {
@@ -484,6 +499,7 @@ export interface ParsedConfigSubmission {
   readonly subagent: WorkflowRoleConfig;
   readonly coder: DevelopmentRoleConfig;
   readonly reviewer: DevelopmentRoleConfig;
+  readonly showActivity: boolean;
   readonly workflowIdleTimeoutMinutes: number;
   readonly herdrIdleTimeoutMinutes: number;
 }
@@ -547,6 +563,31 @@ export function parseSubmittedAllRolesAndIdleTimeouts(params: {
     return parsedReviewer;
   }
 
+  const priorShowActivity = resolveEffectiveShowActivity({
+    globalConfig,
+    projectOverrideConfig,
+    effective: effectiveBefore,
+  });
+  let nextShowActivity = priorShowActivity;
+  if (formValue && "w_act" in formValue) {
+    const rawActivity = formValue.w_act;
+    if (typeof rawActivity === "boolean") {
+      nextShowActivity = rawActivity;
+    } else {
+      const strActivity = readFormString(formValue, "w_act");
+      if (strActivity) {
+        const parsedBool = parseOptionalBoolean(strActivity);
+        if (parsedBool === undefined) {
+          return {
+            ok: false,
+            reason: 'Agent Activity must be "true" or "false".',
+          };
+        }
+        nextShowActivity = parsedBool;
+      }
+    }
+  }
+
   const priorIdle = resolveEffectiveIdleTimeouts({
     globalConfig,
     projectOverrideConfig,
@@ -587,6 +628,7 @@ export function parseSubmittedAllRolesAndIdleTimeouts(params: {
       subagent: parsedSub.config,
       coder: parsedCoder.config,
       reviewer: parsedReviewer.config,
+      showActivity: nextShowActivity,
       workflowIdleTimeoutMinutes: nextWorkflowIdle,
       herdrIdleTimeoutMinutes: nextHerdrIdle,
     },
@@ -639,6 +681,9 @@ export function buildGlobalConfigNext(params: {
     workflow: {
       orchestrator: nextOrch,
       ...(omitSubagent ? {} : { subagent: submission.subagent }),
+      ...(submission.showActivity !== DEFAULT_WORKFLOW_SHOW_ACTIVITY
+        ? { showActivity: submission.showActivity }
+        : {}),
       idleTimeoutMinutes: submission.workflowIdleTimeoutMinutes,
       ...(current.workflow?.web ? { web: current.workflow.web } : {}),
     },
@@ -714,6 +759,10 @@ export function buildProjectOverrideDiff(params: {
       ? undefined
       : submission.reviewer;
 
+  const showActivityOverride =
+    submission.showActivity !== globalEffective.workflow.showActivity
+      ? submission.showActivity
+      : undefined;
   const workflowIdleOverride =
     submission.workflowIdleTimeoutMinutes !== globalIdle.workflowIdleTimeoutMinutes
       ? submission.workflowIdleTimeoutMinutes
@@ -727,12 +776,16 @@ export function buildProjectOverrideDiff(params: {
   const nextOverride: Config = {
     ...(orchOverride ||
     subOverride ||
+    showActivityOverride !== undefined ||
     workflowIdleOverride !== undefined ||
     webOverride !== undefined
       ? {
           workflow: {
             ...(orchOverride ? { orchestrator: orchOverride } : {}),
             ...(subOverride ? { subagent: subOverride } : {}),
+            ...(showActivityOverride !== undefined
+              ? { showActivity: showActivityOverride }
+              : {}),
             ...(workflowIdleOverride !== undefined
               ? { idleTimeoutMinutes: workflowIdleOverride }
               : {}),

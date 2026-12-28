@@ -3,6 +3,7 @@ import {
   assertGlobalBaselineConfig,
   DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES,
   DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES,
+  DEFAULT_WORKFLOW_SHOW_ACTIVITY,
   DEFAULT_WORKFLOW_WEB_ENABLED,
   type CodingHarness,
   type Config,
@@ -48,13 +49,13 @@ export interface ResolvedDevelopmentRoleConfig {
 
 export interface ResolvedWorkflowWebConfig {
   readonly enabled: boolean;
-  readonly provider?: string | readonly string[];
 }
 
 export interface ResolvedEffectiveConfig {
   readonly workflow: {
     readonly orchestrator: ResolvedWorkflowRoleConfig;
     readonly subagent: ResolvedWorkflowRoleConfig;
+    readonly showActivity: boolean;
     readonly idleTimeoutMinutes: number;
     readonly web: ResolvedWorkflowWebConfig;
   };
@@ -404,26 +405,19 @@ export function resolveEffectiveConfigFromLayers(input: {
     input.runtimeOverrides?.reviewer,
   );
 
+  const showActivity =
+    input.projectOverrideConfig?.workflow?.showActivity ??
+    input.globalConfig.workflow?.showActivity ??
+    DEFAULT_WORKFLOW_SHOW_ACTIVITY;
   const idleTimeoutMinutes =
     input.projectOverrideConfig?.workflow?.idleTimeoutMinutes ??
     input.globalConfig.workflow?.idleTimeoutMinutes ??
     DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES;
-  const rawWebProvider =
-    input.projectOverrideConfig?.workflow?.web?.provider !== undefined
-      ? input.projectOverrideConfig.workflow.web.provider
-      : input.globalConfig.workflow?.web?.provider;
-  const normalizedWebProvider =
-    rawWebProvider === undefined
-      ? undefined
-      : Array.isArray(rawWebProvider)
-        ? rawWebProvider.map((entry) => entry.trim())
-        : rawWebProvider.trim();
   const effectiveWeb: ResolvedWorkflowWebConfig = {
     enabled:
       input.projectOverrideConfig?.workflow?.web?.enabled ??
       input.globalConfig.workflow?.web?.enabled ??
       DEFAULT_WORKFLOW_WEB_ENABLED,
-    ...(normalizedWebProvider !== undefined ? { provider: normalizedWebProvider } : {}),
   };
   const herdrIdleTimeoutMinutes =
     input.projectOverrideConfig?.development?.herdrIdleTimeoutMinutes ??
@@ -434,6 +428,7 @@ export function resolveEffectiveConfigFromLayers(input: {
     workflow: {
       orchestrator: effectiveOrchestrator,
       subagent: effectiveSubagent,
+      showActivity,
       idleTimeoutMinutes,
       web: effectiveWeb,
     },

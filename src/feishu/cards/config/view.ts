@@ -31,6 +31,7 @@ import {
   formatProviderModelValue,
   hasAnyDefinedValue,
   resolveEffectiveIdleTimeouts,
+  resolveEffectiveShowActivity,
   UNSET_SENTINEL,
 } from "./form-parser.js";
 import {
@@ -239,6 +240,66 @@ function buildRoleHeadingElement(params: {
     tag: "markdown",
     element_id: `hdr_${params.prefix}`,
     content: `**${params.title}** ${formatMarkdownTextTag("override", "turquoise")}`,
+  };
+}
+
+function buildWorkflowActivityElement(params: {
+  readonly scope: ConfigCardScope;
+  readonly isProjectOverride: boolean;
+  readonly showActivity: boolean;
+  readonly readOnly: boolean;
+}): CardKitV2NonFormElement {
+  const labelContent =
+    params.scope === "project" && params.isProjectOverride
+      ? `**Agent Activity** ${formatMarkdownTextTag("override", "turquoise")}`
+      : "**Agent Activity**";
+
+  return {
+    tag: "column_set",
+    element_id: "row_w_act",
+    flex_mode: "none",
+    horizontal_spacing: "small",
+    columns: [
+      {
+        tag: "column",
+        width: "weighted",
+        weight: 2,
+        vertical_align: "center",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: "hdr_w_act",
+            content: labelContent,
+          },
+        ],
+      },
+      {
+        tag: "column",
+        width: "weighted",
+        weight: 4,
+        vertical_align: "center",
+        elements: [
+          {
+            tag: "select_static",
+            element_id: "w_act",
+            name: "w_act",
+            width: "fill",
+            initial_option: params.showActivity ? "true" : "false",
+            options: [
+              {
+                text: { tag: "plain_text", content: "Show thinking & tools" },
+                value: "true",
+              },
+              {
+                text: { tag: "plain_text", content: "Waiting spinner only" },
+                value: "false",
+              },
+            ],
+            ...(params.readOnly ? { disabled: true } : {}),
+          },
+        ],
+      },
+    ],
   };
 }
 
@@ -638,6 +699,12 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
         ? catalog.listAuthenticatedProviders()
         : catalog.listProviders().map((p) => p.id);
 
+  const showActivity = resolveEffectiveShowActivity({
+    globalConfig: params.globalConfig,
+    projectOverrideConfig: params.projectOverrideConfig,
+    effective: params.effective,
+  });
+
   const idleTimeouts = resolveEffectiveIdleTimeouts({
     globalConfig: params.globalConfig,
     projectOverrideConfig: params.projectOverrideConfig,
@@ -699,6 +766,12 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       showAdvanced,
       readOnly,
       catalog,
+    }),
+    buildWorkflowActivityElement({
+      scope: params.scope,
+      isProjectOverride: params.projectOverrideConfig?.workflow?.showActivity !== undefined,
+      showActivity,
+      readOnly,
     }),
     { tag: "hr", element_id: "cfg_hr_mid" },
     ...buildDevelopmentRoleElements({

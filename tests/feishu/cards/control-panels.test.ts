@@ -3261,4 +3261,79 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(refreshedCardJson).not.toContain(rawZaberId);
     expect(refreshedCardJson).not.toContain(rawMissingId);
   });
+
+  it("exposes Agent Activity (workflow.showActivity) on ConfigCard with Maintainer save/reset override diffing and Member disabled: true read-only rendering", async () => {
+    const { store } = makeSeededStore("cfg-activity");
+    const mock = createPanelMockClient();
+    const controller = new ConfigPanelController({
+      store,
+      getClient: () => mock.client,
+    });
+
+    // Default project card shows w_act = "true" without override tag
+    const initialMaintCard = controller.buildProjectConfigCard("demo-app");
+    assertValidCardV2Schema(initialMaintCard);
+    expect(countCardKitTagNodes(initialMaintCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+    const initialDefaults = extractRenderedFormDefaults(initialMaintCard);
+    expect(initialDefaults.w_act).toBe("true");
+    expect(JSON.stringify(findElementById(initialMaintCard.body.elements, "hdr_w_act"))).not.toContain(
+      "override",
+    );
+
+    // Member read-only card renders w_act disabled: true and omits Save/Reset
+    await controller.sendProjectConfigCardEphemeralToGroup("demo-app", "ou_member_1");
+    const memberCard = mock.ephemeralMessages[mock.ephemeralMessages.length - 1]!.card;
+    const memberActivitySelect = findElementById(
+      memberCard.body.elements,
+      "w_act",
+    ) as CardKitV2SelectStatic;
+    expect(memberActivitySelect?.disabled).toBe(true);
+    expect(findElementById(memberCard.body.elements, "btn_cfg_save")).toBeUndefined();
+
+    // Maintainer switches Agent Activity to "false" ("Waiting spinner only")
+    const saveFalseResp = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        tag: "button",
+        value: {
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          scope: "project",
+          projectId: "demo-app",
+          showAdvanced: false,
+        },
+        form_value: {
+          w_act: "false",
+        },
+      },
+    });
+    expect(saveFalseResp.toast?.type).toBe("success");
+    expect(store.readProjectOverrideConfig("demo-app")?.workflow?.showActivity).toBe(false);
+    expect(store.resolveEffectiveConfig("demo-app").workflow.showActivity).toBe(false);
+    const updatedCard = saveFalseResp.card?.data;
+    expect(updatedCard).toBeDefined();
+    expect(extractRenderedFormDefaults(updatedCard!).w_act).toBe("false");
+    expect(JSON.stringify(findElementById(updatedCard!.body.elements, "hdr_w_act"))).toContain(
+      "override",
+    );
+
+    // Switching back to "true" (matching global default) prunes redundant override
+    const saveTrueResp = await controller.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      action: {
+        tag: "button",
+        value: {
+          action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+          scope: "project",
+          projectId: "demo-app",
+          showAdvanced: false,
+        },
+        form_value: {
+          w_act: "true",
+        },
+      },
+    });
+    expect(saveTrueResp.toast?.type).toBe("success");
+    expect(store.readProjectOverrideConfig("demo-app")?.workflow?.showActivity).toBeUndefined();
+    expect(store.resolveEffectiveConfig("demo-app").workflow.showActivity).toBe(true);
+  });
 });

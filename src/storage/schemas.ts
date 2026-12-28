@@ -213,22 +213,11 @@ export type DevelopmentRoleConfig = Static<typeof DevelopmentRoleConfigSchema>;
 export const DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES = 30;
 export const DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES = 15;
 export const DEFAULT_WORKFLOW_WEB_ENABLED = true;
-
-export const WorkflowWebProviderNameSchema = Type.String({
-  minLength: 1,
-  pattern: '\\S',
-});
-
-export const WorkflowWebProviderSchema = Type.Union([
-  WorkflowWebProviderNameSchema,
-  Type.Array(WorkflowWebProviderNameSchema, { minItems: 1 }),
-]);
-export type WorkflowWebProvider = Static<typeof WorkflowWebProviderSchema>;
+export const DEFAULT_WORKFLOW_SHOW_ACTIVITY = true;
 
 export const WorkflowWebConfigSchema = Type.Object(
   {
     enabled: Type.Optional(Type.Boolean()),
-    provider: Type.Optional(WorkflowWebProviderSchema),
   },
   { additionalProperties: false },
 );
@@ -238,6 +227,7 @@ export const WorkflowSectionSchema = Type.Object(
   {
     orchestrator: Type.Optional(WorkflowRoleConfigSchema),
     subagent: Type.Optional(WorkflowRoleConfigSchema),
+    showActivity: Type.Optional(Type.Boolean()),
     idleTimeoutMinutes: Type.Optional(Type.Integer({ minimum: 0 })),
     web: Type.Optional(WorkflowWebConfigSchema),
   },
@@ -270,7 +260,7 @@ export const ConfigSchema = Type.Object(
     $id: 'https://specovo.internal/schemas/config.schema.json',
     title: 'SpecOvO Symmetric Runtime Configuration',
     description:
-      'Symmetric workflow (orchestrator, subagent, idleTimeoutMinutes, web) and development (coder, reviewer, herdrIdleTimeoutMinutes) configuration shared identically by ~/.specovo/config.jsonc and ~/.specovo/projects/<id>/config.jsonc.',
+      'Symmetric workflow (orchestrator, subagent, showActivity, idleTimeoutMinutes, web) and development (coder, reviewer, herdrIdleTimeoutMinutes) configuration shared identically by ~/.specovo/config.jsonc and ~/.specovo/projects/<id>/config.jsonc.',
     additionalProperties: false,
   },
 );

@@ -19,7 +19,6 @@ import {
 } from '@earendil-works/pi-durable';
 import { Type, type Static } from 'typebox';
 import {
-  atomicWriteFileSync,
   createSpecovoPaths,
   DEFAULT_WORKFLOW_WEB_ENABLED,
   parseJsonc,
@@ -364,59 +363,17 @@ function resolveEphemeralFallbackHomeDir(): string {
 
 function materializeEffectiveRuntimeDir(params: {
   readonly store: SpecovoStore;
-  readonly providerOverride?: string | readonly string[];
 }): { readonly targetDir: string; readonly serializedConfig: string } {
   const base = params.store.materializeManagedWebSearchConfig();
-  if (params.providerOverride === undefined) {
-    const serialized = `${JSON.stringify(base.sanitizedConfig, null, 2)}\n`;
-    return {
-      targetDir: base.dirPath,
-      serializedConfig: serialized,
-    };
-  }
-
-  const overlaid: Record<string, unknown> = {
-    ...base.sanitizedConfig,
-    provider: Array.isArray(params.providerOverride)
-      ? [...params.providerOverride]
-      : params.providerOverride,
-  };
-  if (Object.prototype.hasOwnProperty.call(overlaid, 'searchProvider')) {
-    overlaid.searchProvider = overlaid.provider;
-  }
-  const serialized = `${JSON.stringify(overlaid, null, 2)}\n`;
-  const profileHash = crypto.createHash('sha256').update(serialized).digest('hex').slice(0, 12);
-  const profileDir = path.join(base.dirPath, 'profiles', profileHash);
-  const profileConfigPath = path.join(profileDir, 'web-search.json');
-
-  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(profileDir, 0o700);
-
-  let upToDate = false;
-  if (fs.existsSync(profileConfigPath)) {
-    try {
-      if (fs.readFileSync(profileConfigPath, 'utf8') === serialized) {
-        fs.chmodSync(profileConfigPath, 0o600);
-        upToDate = true;
-      }
-    } catch {
-      upToDate = false;
-    }
-  }
-  if (!upToDate) {
-    atomicWriteFileSync(profileConfigPath, serialized, { mode: 0o600 });
-    fs.chmodSync(profileConfigPath, 0o600);
-  }
-
+  const serialized = `${JSON.stringify(base.sanitizedConfig, null, 2)}\n`;
   return {
-    targetDir: profileDir,
+    targetDir: base.dirPath,
     serializedConfig: serialized,
   };
 }
 
 async function getOrLoadWebToolRuntime(params: {
   readonly store: SpecovoStore;
-  readonly providerOverride?: string | readonly string[];
 }): Promise<LoadedWebToolRuntime> {
   ensureVendorResolveHookInstalled();
   const vendorDir = ensureVendorBundlePresent();
@@ -1025,7 +982,6 @@ export function createWebAccessExtension(
   const prepareCallContext = async (
     api: ToolExecutionApi<JsonObject>,
     context: Context,
-    providerOverride?: string | readonly string[],
   ): Promise<{
     readonly runtime: LoadedWebToolRuntime;
     readonly extensionContext: BridgedExtensionContext;
@@ -1048,7 +1004,6 @@ export function createWebAccessExtension(
     const [runtime, extensionContext] = await Promise.all([
       getOrLoadWebToolRuntime({
         store,
-        providerOverride,
       }),
       buildWebToolExtensionContext({
         models,
@@ -1082,7 +1037,6 @@ export function createWebAccessExtension(
       const { runtime, extensionContext, effectiveEnv } = await prepareCallContext(
         api,
         context,
-        webCfg.provider,
       );
       if (!runtime.enabledTools.webSearch) {
         return buildDisabledToolResult(
@@ -1130,7 +1084,6 @@ export function createWebAccessExtension(
       const { runtime, extensionContext, effectiveEnv } = await prepareCallContext(
         api,
         context,
-        webCfg.provider,
       );
       if (!runtime.enabledTools.fetchContent) {
         return buildDisabledToolResult(
@@ -1179,7 +1132,6 @@ export function createWebAccessExtension(
       const { runtime, effectiveEnv } = await prepareCallContext(
         api,
         context,
-        webCfg.provider,
       );
       if (!runtime.enabledTools.getSearchContent) {
         return buildDisabledToolResult(
@@ -1218,7 +1170,6 @@ export function createWebAccessExtension(
       const { runtime, extensionContext, effectiveEnv } = await prepareCallContext(
         api,
         context,
-        webCfg.provider,
       );
       if (!runtime.enabledTools.sourceCheck) {
         return buildDisabledToolResult(
