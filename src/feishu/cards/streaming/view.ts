@@ -92,11 +92,43 @@ function summarizeCardPreview(text: string, fallback: string): string {
   return singleLine.length <= 60 ? singleLine : `${singleLine.slice(0, 57)}...`;
 }
 
-function maybeBoundField(raw: string, maxFieldChars?: number): string {
-  if (maxFieldChars === undefined) {
-    return raw;
+function boundSectionTextByUtf8JsonBytes(
+  raw: string,
+  maxJsonBytes: number,
+  transform: (text: string) => string = (text) => text,
+): string {
+  const full = transform(raw);
+  if (Buffer.byteLength(JSON.stringify(full), "utf8") <= maxJsonBytes) {
+    return full;
   }
-  return boundSectionText(raw, maxFieldChars);
+  if (maxJsonBytes <= 16) {
+    return "…";
+  }
+  let lo = 1;
+  let hi = raw.length;
+  let best = "…";
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = transform(boundSectionText(raw, mid));
+    if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxJsonBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function formatBoundedCardField(
+  raw: string,
+  maxFieldUtf8Bytes: number | undefined,
+  transform: (text: string) => string,
+): string {
+  if (maxFieldUtf8Bytes === undefined) {
+    return transform(raw);
+  }
+  return boundSectionTextByUtf8JsonBytes(raw, maxFieldUtf8Bytes, transform);
 }
 
 function buildTraceCollapsiblePanel(params: {
@@ -408,7 +440,7 @@ interface BlockRenderTuning {
   readonly showActivity: boolean;
   readonly spinnerImgKey?: string;
   readonly earlierStepsLogMaxChars: number;
-  readonly maxFieldChars?: number;
+  readonly maxFieldUtf8Bytes?: number;
 }
 
 function renderSubagentBlock(
@@ -436,7 +468,11 @@ function renderSubagentBlock(
   let hasPromptElement = false;
 
   if (block.prompt?.trim()) {
-    const promptBody = maybeBoundField(block.prompt.trim(), tuning.maxFieldChars);
+    const promptContent = formatBoundedCardField(
+      block.prompt.trim(),
+      tuning.maxFieldUtf8Bytes,
+      (text) => neutralizeNonFeishuMarkdownImages(escapeCardMarkdownText(text)),
+    );
     innerElements.push({
       tag: "markdown",
       element_id: claimUniqueId(
@@ -446,7 +482,7 @@ function renderSubagentBlock(
         () => alloc.subagentCounter++,
       ),
       text_size: "notation",
-      content: neutralizeNonFeishuMarkdownImages(escapeCardMarkdownText(promptBody)),
+      content: promptContent,
     });
     hasPromptElement = true;
   }
@@ -491,9 +527,10 @@ function renderSubagentBlock(
 
     for (const child of visibleChildren) {
       if (child.kind === "thinking") {
-        const boundedThinking = maybeBoundField(child.content, tuning.maxFieldChars);
-        const safeContent = neutralizeNonFeishuMarkdownImages(
-          escapeCardMarkdownText(boundedThinking),
+        const safeContent = formatBoundedCardField(
+          child.content,
+          tuning.maxFieldUtf8Bytes,
+          (text) => neutralizeNonFeishuMarkdownImages(escapeCardMarkdownText(text)),
         );
         if (!isStreamingPhase && !safeContent.trim()) {
           continue;
@@ -550,8 +587,10 @@ function renderSubagentBlock(
         "sa_lm",
         () => alloc.childCounter++,
       );
-      const toolBody = neutralizeNonFeishuMarkdownImages(
-        maybeBoundField(child.detailMarkdown, tuning.maxFieldChars),
+      const toolBody = formatBoundedCardField(
+        child.detailMarkdown,
+        tuning.maxFieldUtf8Bytes,
+        neutralizeNonFeishuMarkdownImages,
       );
       innerElements.push(
         buildTraceCollapsiblePanel({
@@ -617,8 +656,10 @@ function renderSubagentBlock(
           ),
         });
       }
-      const summaryBody = neutralizeNonFeishuMarkdownImages(
-        maybeBoundField(cleanedSummary, tuning.maxFieldChars),
+      const summaryBody = formatBoundedCardField(
+        cleanedSummary,
+        tuning.maxFieldUtf8Bytes,
+        neutralizeNonFeishuMarkdownImages,
       );
       innerElements.push({
         tag: "markdown",
@@ -698,9 +739,10 @@ function renderTurnBlock(
   );
 
   if (block.kind === "thinking") {
-    const boundedThinking = maybeBoundField(block.content, tuning.maxFieldChars);
-    const safeContent = neutralizeNonFeishuMarkdownImages(
-      escapeCardMarkdownText(boundedThinking),
+    const safeContent = formatBoundedCardField(
+      block.content,
+      tuning.maxFieldUtf8Bytes,
+      (text) => neutralizeNonFeishuMarkdownImages(escapeCardMarkdownText(text)),
     );
     if (!isStreamingPhase && !safeContent.trim()) {
       return null;
@@ -733,8 +775,10 @@ function renderTurnBlock(
       "p_tl",
       () => alloc.rootCounter++,
     );
-    const toolBody = neutralizeNonFeishuMarkdownImages(
-      maybeBoundField(block.detailMarkdown, tuning.maxFieldChars),
+    const toolBody = formatBoundedCardField(
+      block.detailMarkdown,
+      tuning.maxFieldUtf8Bytes,
+      neutralizeNonFeishuMarkdownImages,
     );
     return buildTraceCollapsiblePanel({
       panelElementId: panelId,
@@ -756,8 +800,10 @@ function renderTurnBlock(
   if (!isStreamingPhase && !cleaned) {
     return null;
   }
-  const textBody = neutralizeNonFeishuMarkdownImages(
-    maybeBoundField(cleaned, tuning.maxFieldChars),
+  const textBody = formatBoundedCardField(
+    cleaned,
+    tuning.maxFieldUtf8Bytes,
+    neutralizeNonFeishuMarkdownImages,
   );
   return {
     tag: "markdown",
@@ -792,7 +838,7 @@ function buildElementsFromBlocks(params: {
   const coalescedRoot: CoalesceableStepBlock[] = [];
   const keptRootIndices = new Set<number>(rawBlocks.map((_, idx) => idx));
   let earlierStepsLogMaxChars = DEFAULT_EARLIER_STEPS_LOG_CHARS;
-  let maxFieldChars: number | undefined;
+  let maxFieldUtf8Bytes: number | undefined;
 
   const renderCurrent = (): CardKitV2Element[] => {
     const alloc: RenderIdAllocator = {
@@ -805,7 +851,7 @@ function buildElementsFromBlocks(params: {
       showActivity,
       spinnerImgKey,
       earlierStepsLogMaxChars,
-      maxFieldChars,
+      maxFieldUtf8Bytes,
     };
     const out: CardKitV2Element[] = [];
     if (coalescedRoot.length > 0) {
@@ -1006,14 +1052,28 @@ function buildElementsFromBlocks(params: {
     }
   }
 
-  // Final byte-size fallback when individual remaining blocks alone exceed Feishu's 30 KB limit.
-  const dynamicFloor = Math.max(
-    180,
-    Math.floor(byteCeiling / Math.max(3, keptRootIndices.size * 4)),
-  );
-  const candidateCaps = [12_000, 6_000, 3_000, 1_500, 800, 360, dynamicFloor];
-  for (const cap of candidateCaps) {
-    maxFieldChars = cap;
+  // Final UTF-8 byte-size fallback when remaining blocks alone exceed Feishu's 30 KB limit.
+  const candidateByteCaps = [18_000, 12_000, 8_000, 4_000, 2_000, 1_200, 700, 400];
+  for (const cap of candidateByteCaps) {
+    maxFieldUtf8Bytes = cap;
+    elements = renderCurrent();
+    if (fitsBudget()) {
+      return elements;
+    }
+  }
+
+  // If many separate root `text` blocks still exceed the byte budget even at 400 UTF-8 bytes each,
+  // fold oldest root blocks (preserving the latest block) into `Earlier steps (N)` until under budget.
+  for (let i = 0; i < rawBlocks.length - 1; i += 1) {
+    if (!keptRootIndices.has(i)) {
+      continue;
+    }
+    coalescedRoot.push(rawBlocks[i]!);
+    keptRootIndices.delete(i);
+    maxFieldUtf8Bytes = Math.max(
+      200,
+      Math.floor((byteCeiling - 500) / Math.max(1, keptRootIndices.size * 2)),
+    );
     elements = renderCurrent();
     if (fitsBudget()) {
       return elements;
@@ -1119,6 +1179,15 @@ export function buildStreamingReplyCard(
 
   let elements: CardKitV2Element[] = [];
 
+  const computeRemainingReplyJsonByteBudget = (): number => {
+    const existingElementsBytes =
+      elements.length > 0 ? Buffer.byteLength(JSON.stringify(elements), "utf8") : 0;
+    return Math.max(
+      512,
+      CARD_COALESCE_BYTE_THRESHOLD - reservedFooterBytes - existingElementsBytes - 600,
+    );
+  };
+
   if (state.blocks && state.blocks.length > 0) {
     elements = buildElementsFromBlocks({
       rawBlocks: state.blocks,
@@ -1129,9 +1198,14 @@ export function buildStreamingReplyCard(
       reservedFooterBytes,
     });
     if (elements.length === 0 && (!isStreaming || showActivity)) {
-      const fallbackText = neutralizeNonFeishuMarkdownImages(
-        stripRawDiffWalls(state.text),
-      );
+      const cleanedRaw = stripRawDiffWalls(state.text);
+      const fallbackText = cleanedRaw
+        ? boundSectionTextByUtf8JsonBytes(
+            cleanedRaw,
+            computeRemainingReplyJsonByteBudget(),
+            neutralizeNonFeishuMarkdownImages,
+          )
+        : "";
       elements.push({
         tag: "markdown",
         element_id: "txt_0",
@@ -1141,9 +1215,14 @@ export function buildStreamingReplyCard(
       });
     }
   } else if (!showActivity) {
-    const cleaned = neutralizeNonFeishuMarkdownImages(
-      boundSectionText(stripRawDiffWalls(state.text), 20_000),
-    );
+    const cleanedRaw = stripRawDiffWalls(state.text);
+    const cleaned = cleanedRaw
+      ? boundSectionTextByUtf8JsonBytes(
+          cleanedRaw,
+          computeRemainingReplyJsonByteBudget(),
+          neutralizeNonFeishuMarkdownImages,
+        )
+      : "";
     if (cleaned) {
       elements.push({
         tag: "markdown",
@@ -1163,11 +1242,12 @@ export function buildStreamingReplyCard(
       const headerTitle = isStreaming
         ? state.currentStatus?.trim() || toolSteps[toolSteps.length - 1] || "Working..."
         : `Completed ${toolSteps.length} ${toolSteps.length === 1 ? "step" : "steps"}`;
-      const stepLines = boundSectionText(
+      const stepLines = boundSectionTextByUtf8JsonBytes(
         toolSteps
           .map((step, idx) => `${idx + 1}. ${escapeCardMarkdownText(step)}`)
           .join("\n"),
-        DEFAULT_EARLIER_STEPS_LOG_CHARS,
+        6_000,
+        neutralizeNonFeishuMarkdownImages,
       );
       elements.push(
         buildTraceCollapsiblePanel({
@@ -1179,7 +1259,7 @@ export function buildStreamingReplyCard(
               tag: "markdown",
               element_id: "thinking_steps",
               text_size: "notation",
-              content: neutralizeNonFeishuMarkdownImages(stepLines),
+              content: stepLines,
             },
           ],
         }),
@@ -1189,13 +1269,20 @@ export function buildStreamingReplyCard(
         tag: "markdown",
         element_id: "thinking_status",
         text_size: "notation",
-        content: `*${escapeCardMarkdownText(state.currentStatus.trim())}*`,
+        content: neutralizeNonFeishuMarkdownImages(
+          `*${escapeCardMarkdownText(state.currentStatus.trim())}*`,
+        ),
       });
     }
 
-    const cleaned = neutralizeNonFeishuMarkdownImages(
-      boundSectionText(stripRawDiffWalls(state.text), 20_000),
-    );
+    const cleanedRaw = stripRawDiffWalls(state.text);
+    const cleaned = cleanedRaw
+      ? boundSectionTextByUtf8JsonBytes(
+          cleanedRaw,
+          computeRemainingReplyJsonByteBudget(),
+          neutralizeNonFeishuMarkdownImages,
+        )
+      : "";
     elements.push({
       tag: "markdown",
       element_id: "reply_content",

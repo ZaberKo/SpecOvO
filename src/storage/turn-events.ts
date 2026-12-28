@@ -341,6 +341,11 @@ export function boundSectionText(raw: string, maxChars = MAX_TOOL_DETAIL_CHARS):
   const lastNewline = cleaned.lastIndexOf('\n', maxChars);
   if (lastNewline > maxChars - 240 && lastNewline > 0) {
     cutIndex = lastNewline;
+  } else if (cutIndex > 0 && cutIndex < cleaned.length) {
+    const prevCode = cleaned.charCodeAt(cutIndex - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      cutIndex -= 1;
+    }
   }
   const head = cleaned.slice(0, cutIndex);
   const remainder = cleaned.slice(cutIndex);

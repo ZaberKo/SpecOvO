@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { loadImage } from "@napi-rs/canvas";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -5,8 +8,23 @@ import {
   type AssistantMessage,
   type Model,
   type Models,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { withStreamingTurnObserver } from "../../../src/agents/orchestrator.js";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
+import {
+  ThreadOrchestratorManager,
+  withStreamingTurnObserver,
+  type SandboxedBashExecutor,
+} from "../../../src/agents/index.js";
+import {
+  streamOrchestratorTurnInThread,
+  ThreadStreamingCardRegistry,
+} from "../../../src/workflow/thread-messaging.js";
 import {
   assertValidCardV2Schema,
   buildStreamingReplyCard,
@@ -1110,5 +1128,194 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       tag: "markdown",
       content: "直接返回干净的最终回答。",
     });
+  });
+
+  it("enforces <= 27,000 UTF-8 bytes on blockless 15,600-char CJK completions, 50..160 multi-round CJK text blocks, and thinking_status image neutralization", async () => {
+    const cjk15600 = "中文全文检索与多字节长度边界验证".repeat(975);
+    expect(cjk15600.length).toBe(15_600);
+
+    for (const showActivity of [true, false]) {
+      const mock = createMockStreamingClient();
+      const session = new StreamingReplyCardSession(mock.client, {
+        showActivity,
+        spinnerImgKey: "img_v3_0238_spinner",
+      });
+      await session.start({ replyToMessageId: "om_cjk_no_blocks" });
+      const finalCard = await session.complete(cjk15600);
+      assertValidCardV2Schema(finalCard);
+      const utf8Bytes = Buffer.byteLength(JSON.stringify(finalCard), "utf8");
+      expect(utf8Bytes).toBeLessThanOrEqual(CARD_COALESCE_BYTE_THRESHOLD);
+    }
+
+    for (const blockCount of [50, 160]) {
+      const textBlocks: StreamingTurnBlock[] = Array.from({ length: blockCount }, (_, idx) => ({
+        id: `txt_${idx}`,
+        kind: "text" as const,
+        status: "done" as const,
+        content: `第 ${idx + 1} 轮复核输出：${"多字节中文段落与卡片序列化预算回归检查。".repeat(12)}`,
+      }));
+      const multiTextCard = buildStreamingReplyCard({
+        phase: "completed",
+        showActivity: true,
+        blocks: textBlocks,
+        text: "最终汇总",
+      });
+      assertValidCardV2Schema(multiTextCard);
+      expect(countCardKitTagNodes(multiTextCard)).toBeLessThanOrEqual(185);
+      expect(Buffer.byteLength(JSON.stringify(multiTextCard), "utf8")).toBeLessThanOrEqual(
+        CARD_COALESCE_BYTE_THRESHOLD,
+      );
+    }
+
+    const legacyStatusCard = buildStreamingReplyCard({
+      phase: "streaming",
+      showActivity: true,
+      currentStatus: "Inspecting ![shot](./status-shot.png) and ![ok](img_v3_0238_valid)",
+      text: "",
+    });
+    assertValidCardV2Schema(legacyStatusCard);
+    const statusBodyJson = JSON.stringify(legacyStatusCard.body);
+    expect(statusBodyJson).not.toContain("![shot](./status-shot.png)");
+    expect(statusBodyJson).toContain("![ok](img_v3_0238_valid)");
+  });
+
+  it("preserves untruncated >700-char Subagent prompt and returned summary end-to-end through ThreadOrchestratorManager + streamOrchestratorTurnInThread", async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "specovo-e2e-subagent-card-"));
+    const specovoHome = path.join(tempRoot, "home");
+    const repoDir = path.join(tempRoot, "repo");
+    await fs.mkdir(repoDir, { recursive: true });
+
+    const faux = fauxProvider({ provider: "faux", models: [{ id: "faux-1" }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const longTaskPrompt = `TASK_PROMPT_START ${"请全面核查全文检索快捷键、跨 iframe 焦点恢复与移动端抽屉关闭逻辑。".repeat(22)} TASK_PROMPT_END_MARKER`;
+    const longSubagentReport = `SUBAGENT_REPORT_START ${"已完成全链路验证：快捷键、焦点恢复、隐藏元素过滤与单文件离线构建均通过测试。".repeat(18)} SUBAGENT_REPORT_END_MARKER`;
+    expect(longTaskPrompt.length).toBeGreaterThan(750);
+    expect(longSubagentReport.length).toBeGreaterThan(700);
+
+    let orchCalls = 0;
+    const router = (ctx: TranscriptContext) => {
+      const isSubagent = JSON.stringify(ctx.messages).includes("<subagent_context>");
+      if (!isSubagent) {
+        orchCalls += 1;
+        if (orchCalls === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall("subagent_spawn", {
+                description: "全文检索验证",
+                task: longTaskPrompt,
+              }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        }
+        if (orchCalls === 2) {
+          return fauxAssistantMessage("已启动 Subagent 执行核查。");
+        }
+        return fauxAssistantMessage("收到 Subagent 完整报告，全部通过。");
+      }
+      return fauxAssistantMessage(longSubagentReport);
+    };
+    faux.setResponses(Array.from({ length: 8 }, () => router));
+
+    const noopBash: SandboxedBashExecutor = async () => ({
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+    });
+
+    const projectConfig = {
+      name: "viewer",
+      repoPath: repoDir,
+      chatId: "oc_viewer_e2e",
+      initialized: true,
+      maintainers: ["ou_maint"],
+      members: [],
+    };
+
+    const cardRegistry = new ThreadStreamingCardRegistry();
+    let resolveQuiescent!: () => void;
+    const quiescentDone = new Promise<void>((resolve) => {
+      resolveQuiescent = resolve;
+    });
+
+    const mock = createMockStreamingClient();
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models,
+      globalConfig: {
+        workflow: {
+          orchestrator: { provider: "faux", model: "faux-1" },
+        },
+        development: {
+          coder: { harness: "claude", permission: "auto" },
+        },
+      },
+      bashExecutor: noopBash,
+      onMailboxDelivery: async (ev) => {
+        const releaseWake = cardRegistry.beginMailboxWake(ev.projectId, ev.threadId);
+        await streamOrchestratorTurnInThread({
+          client: mock.client,
+          orchestrator: manager,
+          registry: cardRegistry,
+          projectId: ev.projectId,
+          canonicalThreadId: ev.threadId,
+          replyToMessageId: "om_root_sub_e2e",
+          origin: "mailbox",
+          showActivity: false,
+          releaseMailboxWake: releaseWake,
+          runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
+            manager.handleThreadMessage({
+              projectConfig,
+              threadId: ev.threadId,
+              senderId: `subagent:${ev.delivery.from}`,
+              messageText: ev.delivery.content,
+              onToolStep,
+              onTextSnapshot,
+              onTurnEvent,
+            }),
+        });
+        resolveQuiescent();
+      },
+    });
+
+    try {
+      await streamOrchestratorTurnInThread({
+        client: mock.client,
+        orchestrator: manager,
+        registry: cardRegistry,
+        projectId: "viewer",
+        canonicalThreadId: "omt_sub_e2e",
+        replyToMessageId: "om_root_sub_e2e",
+        origin: "user",
+        showActivity: false,
+        runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
+          manager.handleThreadMessage({
+            projectConfig,
+            threadId: "omt_sub_e2e",
+            senderId: "ou_maint",
+            messageText: "帮我派 Subagent 检查全文检索",
+            onToolStep,
+            onTextSnapshot,
+            onTurnEvent,
+          }),
+      });
+
+      await quiescentDone;
+
+      const [cardId] = [...mock.createdCards.keys()];
+      expect(cardId).toBeDefined();
+      const finalCard = mock.updatedCards.get(cardId!)?.at(-1)!;
+      assertValidCardV2Schema(finalCard);
+      const finalJson = JSON.stringify(finalCard);
+      expect(finalJson).toContain("TASK_PROMPT_START");
+      expect(finalJson).toContain("TASK_PROMPT_END_MARKER");
+      expect(finalJson).toContain("SUBAGENT_REPORT_START");
+      expect(finalJson).toContain("SUBAGENT_REPORT_END_MARKER");
+    } finally {
+      await manager.closeAll();
+      await fs.rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

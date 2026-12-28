@@ -280,6 +280,7 @@ export async function startGenericSubagent(
   let running = true;
   let finishing = false;
   let harnessClosed = false;
+  let lastSentParentMessage = '';
 
   const buildBashEnv = (): Readonly<Record<string, string>> | undefined => {
     const herdrEnv = options.herdrController?.getClientEnv();
@@ -347,6 +348,7 @@ export async function startGenericSubagent(
         createdAt: nowFn(),
         ...(options.changeSlug ? { changeSlug: options.changeSlug } : {}),
       };
+      lastSentParentMessage = args.message.trim();
       await options.onSendMessage?.(delivery);
       return {
         output: [{ type: 'text', text: `Message sent to ${parentId}.` }],
@@ -661,7 +663,7 @@ export async function startGenericSubagent(
 
       const finalContext = await conversation.context(BACKGROUND_CONTEXT);
       finalStatus = 'idle';
-      finalPreview = outcome.replyText.slice(0, 240);
+      finalPreview = outcome.replyText.trim() ? outcome.replyText : lastSentParentMessage;
 
       return {
         subagentId,

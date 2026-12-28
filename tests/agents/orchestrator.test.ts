@@ -891,7 +891,8 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
           { stopReason: 'toolUse' },
         );
       }
-      return fauxAssistantMessage('UTF-8 audit complete.');
+      const fullSubagentReport = `${'UTF-8 audit verified multi-byte CJK boundaries, surrogate pairs, and CardKit JSON byte caps. '.repeat(9)}UTF8_AUDIT_REPORT_END_MARKER`;
+      return fauxAssistantMessage(fullSubagentReport);
     };
 
     setup.faux.setResponses(Array.from({ length: 8 }, () => router));
@@ -974,11 +975,12 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
         (e) => e.type === 'tool_start' && e.toolName === 'bash' && e.subagentId === childId,
       ),
     ).toBe(true);
-    expect(
-      observedEvents.some(
-        (e) => e.type === 'subagent_end' && e.subagentId === childId && e.status === 'idle',
-      ),
-    ).toBe(true);
+    const subagentEndEvent = observedEvents.find(
+      (e) => e.type === 'subagent_end' && e.subagentId === childId && e.status === 'idle',
+    );
+    expect(subagentEndEvent).toBeDefined();
+    expect(String(subagentEndEvent?.resultPreview ?? '').length).toBeGreaterThan(700);
+    expect(String(subagentEndEvent?.resultPreview ?? '')).toContain('UTF8_AUDIT_REPORT_END_MARKER');
     // Orchestrator's own events do NOT have subagentId
     expect(
       observedEvents.some((e) => e.type === 'tool_start' && e.toolName === 'subagent_spawn' && !e.subagentId),
