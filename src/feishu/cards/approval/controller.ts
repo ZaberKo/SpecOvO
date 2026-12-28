@@ -16,8 +16,8 @@ import {
   deriveRiskTier,
   normalizeZoomLevel,
   phaseDisplayTitle,
+  resolveFoldItems,
   resolvePhaseAndGate,
-  resolveYellowCheckerItems,
   type ApprovalCardZoomLevel,
   type ApprovalVerifiedWakeEvent,
   type FlaggedDecisionItem,
@@ -51,41 +51,21 @@ export interface ApprovalCardsSessionOptions {
   approvalSessionId: string;
   projectId: string;
   taskSlug: string;
-  /** Canonical review phase (`"plan"` or `"acceptance"`). Derived from `gate` if omitted. */
   phase?: ApprovalPhase;
-  /** Legacy gate kind (`"gate_1"` or `"gate_2"`). Derived from `phase` if omitted. */
   gate?: GateKind;
   revisionRound: number;
   riskTier?: RiskTier;
-  /** Structured TextFold Review JSON driving the in-thread Approval Card. */
+  /** Point-first TextFold review submission driving the in-thread Approval Card. */
   reviewSubmission?: ReviewSubmission;
   verdictSummary?: string;
-  reviewDocUrl?: string;
-  reviewDocToken?: string;
-  l1DecisionHeadlines?: string[];
-  flaggedDecisions?: FlaggedDecisionItem[];
-  blockingFindings?: string[];
+  l1DecisionHeadlines?: readonly string[];
+  flaggedDecisions?: readonly FlaggedDecisionItem[];
+  blockingFindings?: readonly string[];
   getMaintainers: () => MaintainerRecipient[] | Promise<MaintainerRecipient[]>;
-  /**
-   * Optional fallback verifier authorizing project group members (`Maintainer` or `Member`)
-   * when `isAuthorizedApprover` is unset, rejecting non-group outsiders.
-   */
   isAuthorizedReviewer?: (openId: string) => boolean | Promise<boolean>;
-  /**
-   * Optional verifier authorizing project group members (`Maintainer` or `Member`)
-   * to click 1-click `[ Approve ]` and confirm 2-step `red` overrides while
-   * rejecting non-group outsiders.
-   */
   isAuthorizedApprover?: (openId: string) => boolean | Promise<boolean>;
-  /**
-   * Optional callback reporting whether the workflow thread is currently busy so
-   * `[ Approve ]` / `[ Confirm Approve ]` returns a queued toast immediately without
-   * interrupting the active streaming card.
-   */
   isThreadBusy?: () => boolean;
-  /** Structured wake callback invoked when an authorized member clicks `[ Approve ]` / `[ Confirm Approve ]`. */
   onApproved?: (event: ApprovalVerifiedWakeEvent) => void | Promise<void>;
-  /** Legacy resolution callback retained for backwards compatibility with existing callers. */
   onGateResolved?: (resolution: GateApprovalResolution) => void | Promise<void>;
   nowIso?: () => string;
 }
@@ -108,9 +88,20 @@ function readStringField(
   return "";
 }
 
+function parseItemIndex(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    return Number.parseInt(raw.trim(), 10);
+  }
+  return undefined;
+}
+
 /**
- * Stateful controller for **In-Thread Linear-Grade TextFold Approval Cards**
- * (plus backwards-compatible legacy DM fan-out support).
+ * Stateful controller for **In-Thread Authentic TextFold Approval Cards**
+ * (`Points` default, per-item `.local-open` click-to-unfold supporting multiple open items,
+ * and global `[ Points | Brief | Full ]` zoom resetting local overrides).
  */
 export class ApprovalCardsController {
   private readonly client: FeishuSdkClient;
@@ -127,7 +118,8 @@ export class ApprovalCardsController {
   private readonly threadCheckedSet = new Set<string>();
   private readonly overrideStepByMaintainer = new Set<string>();
   private threadOverrideStep = false;
-  private zoomLevel: ApprovalCardZoomLevel = "brief";
+  private zoomLevel: ApprovalCardZoomLevel = "points";
+  private readonly localOpenItems = new Set<number>();
   private supersededByRound?: number;
   private closedReason?: string;
   private resolution: GateApprovalResolution | null = null;
@@ -140,13 +132,6 @@ export class ApprovalCardsController {
     this.gate = resolved.gate;
     this.riskTier = deriveRiskTier(options);
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
-
-    const yellowItems = resolveYellowCheckerItems(options);
-    if (this.riskTier === "yellow" && yellowItems.length === 0) {
-      throw new Error(
-        "Yellow risk-tier approval sessions must provide at least one flaggedDecisions or yellow ReviewSubmission item",
-      );
-    }
   }
 
   getPhase(): ApprovalPhase {
@@ -159,6 +144,10 @@ export class ApprovalCardsController {
 
   getZoomLevel(): ApprovalCardZoomLevel {
     return this.zoomLevel;
+  }
+
+  getLocalOpenItems(): number[] {
+    return [...this.localOpenItems].sort((a, b) => a - b);
   }
 
   getResolution(): GateApprovalResolution | null {
@@ -204,9 +193,6 @@ export class ApprovalCardsController {
     return [...(this.checkedByMaintainer.get(maintainerId.trim()) ?? [])];
   }
 
-  /**
-   * Post this Approval Card directly inside the active project group Thread (`reply_in_thread: true`).
-   */
   async postToThread(replyToMessageId: string): Promise<DispatchedThreadCardRecord> {
     const anchor = replyToMessageId.trim();
     if (!anchor) {
@@ -233,9 +219,6 @@ export class ApprovalCardsController {
     return record;
   }
 
-  /**
-   * Lock an unapproved stale Approval Card in-place as `Superseded by Round <nextRound>`.
-   */
   async supersedeApprovalCard(nextRound: number): Promise<CardKitV2Card | null> {
     if (this.isLocked()) {
       return null;
@@ -244,9 +227,6 @@ export class ApprovalCardsController {
     return this.pushAllDispatchedCardsInPlace();
   }
 
-  /**
-   * Lock a dangling unclicked Approval Card in-place as `Closed`.
-   */
   async markSuperseded(reason = "Closed — workflow advanced"): Promise<CardKitV2Card | null> {
     if (this.isLocked()) {
       return null;
@@ -255,9 +235,6 @@ export class ApprovalCardsController {
     return this.pushAllDispatchedCardsInPlace();
   }
 
-  /**
-   * Legacy helper: Create and send 1 dedicated DM approval card to each Project `Maintainer`.
-   */
   async dispatchToMaintainers(): Promise<DispatchedDmCardRecord[]> {
     const maintainers = await this.options.getMaintainers();
     const dispatched: DispatchedDmCardRecord[] = [];
@@ -292,9 +269,6 @@ export class ApprovalCardsController {
     return dispatched;
   }
 
-  /**
-   * Legacy helper: Dispatch or re-send this approval session's DM card to one verified `Maintainer`.
-   */
   async dispatchToMaintainer(maintainer: MaintainerRecipient): Promise<DispatchedDmCardRecord> {
     const cleanId = maintainer.openId.trim();
     if (!cleanId) {
@@ -371,8 +345,36 @@ export class ApprovalCardsController {
       });
     }
 
+    // Global level switch (`[ Points ] [ Brief ] [ Full ]`): sets global level and clears per-item `.local-open` overrides (`reader.js:1071`).
     if (actionKind === APPROVAL_CARD_ACTIONS.SET_ZOOM) {
       this.zoomLevel = normalizeZoomLevel(actionValue.zoomLevel);
+      this.localOpenItems.clear();
+      return this.respondWithCurrentCard(isThreadMode, operatorId);
+    }
+
+    // Per-item `.local-open` toggle (`reader.js:1892` `toggleUnit`): opens/closes clicked item in-place, supporting multiple open items simultaneously.
+    if (actionKind === APPROVAL_CARD_ACTIONS.TOGGLE_ITEM) {
+      const itemCount = resolveFoldItems(this.options).length;
+      if (actionValue.zoomLevel === "points" || actionValue.zoomLevel === "brief") {
+        this.zoomLevel = actionValue.zoomLevel;
+      }
+      if (Array.isArray(actionValue.openItems)) {
+        this.localOpenItems.clear();
+        for (const entry of actionValue.openItems) {
+          const parsed = parseItemIndex(entry);
+          if (parsed !== undefined && parsed < itemCount) {
+            this.localOpenItems.add(parsed);
+          }
+        }
+      }
+      const targetIdx = parseItemIndex(actionValue.itemIndex);
+      if (targetIdx !== undefined && targetIdx < itemCount && this.zoomLevel !== "full") {
+        if (this.localOpenItems.has(targetIdx)) {
+          this.localOpenItems.delete(targetIdx);
+        } else {
+          this.localOpenItems.add(targetIdx);
+        }
+      }
       return this.respondWithCurrentCard(isThreadMode, operatorId);
     }
 
@@ -410,8 +412,6 @@ export class ApprovalCardsController {
       });
     }
 
-    const yellowDecisionIds = resolveYellowCheckerItems(this.options).map((item) => item.id);
-
     if (actionKind === APPROVAL_CARD_ACTIONS.APPROVE) {
       if (this.riskTier === "red") {
         return {
@@ -429,7 +429,6 @@ export class ApprovalCardsController {
         handledById: operatorId,
         handledByName: operatorDisplayName,
         ...(remark ? { remark } : {}),
-        ...(yellowDecisionIds.length > 0 ? { checkedDecisionIds: yellowDecisionIds } : {}),
         source: isThreadMode ? "thread_card" : "dm_card",
         skipImmediateThreadPush: isThreadMode,
       });
@@ -497,7 +496,6 @@ export class ApprovalCardsController {
         handledById: operatorId,
         handledByName: operatorDisplayName,
         ...(optionalReason ? { remark: optionalReason } : {}),
-        ...(yellowDecisionIds.length > 0 ? { checkedDecisionIds: yellowDecisionIds } : {}),
         isRedOverride: true,
         source: isThreadMode ? "thread_card" : "dm_card",
         skipImmediateThreadPush: isThreadMode,
@@ -563,8 +561,8 @@ export class ApprovalCardsController {
       riskTier: this.riskTier,
       ...(this.options.reviewSubmission ? { reviewSubmission: this.options.reviewSubmission } : {}),
       zoomLevel: this.zoomLevel,
+      openItemIndices: this.localOpenItems,
       ...(this.options.verdictSummary ? { verdictSummary: this.options.verdictSummary } : {}),
-      ...(this.options.reviewDocUrl ? { reviewDocUrl: this.options.reviewDocUrl } : {}),
       ...(this.options.l1DecisionHeadlines
         ? { l1DecisionHeadlines: this.options.l1DecisionHeadlines }
         : {}),
@@ -592,8 +590,8 @@ export class ApprovalCardsController {
       riskTier: this.riskTier,
       ...(this.options.reviewSubmission ? { reviewSubmission: this.options.reviewSubmission } : {}),
       zoomLevel: this.zoomLevel,
+      openItemIndices: this.localOpenItems,
       ...(this.options.verdictSummary ? { verdictSummary: this.options.verdictSummary } : {}),
-      ...(this.options.reviewDocUrl ? { reviewDocUrl: this.options.reviewDocUrl } : {}),
       ...(this.options.l1DecisionHeadlines
         ? { l1DecisionHeadlines: this.options.l1DecisionHeadlines }
         : {}),

@@ -8,7 +8,7 @@ import type {
   ProjectDashboardController,
 } from '../../feishu/cards/index.js';
 import {
-  validateReviewSubmission,
+  parseReviewMarkdown,
   type ApprovalPhase,
   type ReviewSubmission,
 } from '../../feishu/docs/review-renderer.js';
@@ -319,7 +319,7 @@ export async function assertNoSpecovoHomeScreenshotEscape(params: {
 
   for (const item of params.submission.items) {
     for (const shot of item.screenshots ?? []) {
-      const rawPath = (typeof shot === 'string' ? shot : shot.filePath).trim();
+      const rawPath = (shot.filePath ?? '').trim();
       if (!rawPath) {
         continue;
       }
@@ -348,7 +348,7 @@ export async function readSafeReviewSubmissionFile(params: {
 }): Promise<ReviewSubmission> {
   const rawPath = params.filePath.trim();
   if (!rawPath || rawPath.includes('\0')) {
-    throw new Error('Invalid review JSON file path.');
+    throw new Error('Invalid review Markdown file path.');
   }
 
   let resolvedRealFile: string | undefined;
@@ -395,25 +395,50 @@ export async function readSafeReviewSubmissionFile(params: {
 
   if (!resolvedRealFile) {
     throw new Error(
-      'Review JSON file must exist inside the project artifacts directory (projects/<project>/artifacts/), the workflow worktree, or /tmp.',
+      'Review Markdown file must exist inside the project artifacts directory (projects/<project>/artifacts/), the workflow worktree, or /tmp.',
     );
   }
 
   const stat = await fs.stat(resolvedRealFile);
   if (!stat.isFile() || stat.size <= 0 || stat.size > 2 * 1024 * 1024) {
-    throw new Error('Review JSON file must be a non-empty regular file (<= 2 MiB).');
+    throw new Error('Review Markdown file must be a non-empty regular file (<= 2 MiB).');
   }
 
   const text = await fs.readFile(resolvedRealFile, 'utf8');
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (err) {
-    throw new Error(
-      `Review JSON file is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  return validateReviewSubmission(parsed);
+  const parsed = parseReviewMarkdown(text, { allowResolvedImageKeys: false });
+  const reviewFileDir = path.dirname(resolvedRealFile);
+
+  // Resolve relative `![caption](./shot.png)` paths relative to the review Markdown file's directory
+  // when the file exists there, so `./shot.png` next to `review-acceptance.md` works anywhere under `artifacts/`.
+  const resolvedItems = await Promise.all(
+    parsed.items.map(async (item) => {
+      if (!item.screenshots || item.screenshots.length === 0) {
+        return item;
+      }
+      const nextShots = await Promise.all(
+        item.screenshots.map(async (shot) => {
+          if (!shot.filePath || path.isAbsolute(shot.filePath)) {
+            return shot;
+          }
+          const siblingCandidate = path.resolve(reviewFileDir, shot.filePath);
+          const existsNextToMd = await fs
+            .stat(siblingCandidate)
+            .then((s) => s.isFile())
+            .catch(() => false);
+          return existsNextToMd ? { ...shot, filePath: siblingCandidate } : shot;
+        }),
+      );
+      return {
+        ...item,
+        screenshots: nextShots,
+      };
+    }),
+  );
+
+  return {
+    ...parsed,
+    items: resolvedItems,
+  };
 }
 
 function resolveAccessibleProject(
@@ -784,7 +809,7 @@ async function handleCard(
         ok: false,
         stdout: '',
         stderr:
-          'Missing or invalid `--phase`: expected `plan` or `acceptance`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <json-path>',
+          'Missing or invalid `--phase`: expected `plan` or `acceptance`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path>',
       };
     }
     if (!filePath) {
@@ -792,7 +817,7 @@ async function handleCard(
         ok: false,
         stdout: '',
         stderr:
-          'Missing `--file <json-path>`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <json-path>',
+          'Missing `--file <md-path>`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path>',
       };
     }
     if (!ctx.handlers.submitApprovalCard) {
@@ -875,7 +900,7 @@ async function handleCard(
     ok: false,
     stdout: '',
     stderr:
-      'Usage: specovo-bot card <config | dashboard | approval --phase <plan|acceptance> --file <json-path>>',
+      'Usage: specovo-bot card <config | dashboard | approval --phase <plan|acceptance> --file <md-path>>',
   };
 }
 

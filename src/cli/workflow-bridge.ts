@@ -256,7 +256,7 @@ export function createDaemonWorkflowHandlers(
         if (!runtimeRef) {
           throw new Error('Workflow runtime is not ready yet.');
         }
-        return runtimeRef.gate.submitApprovalFromJson(input);
+        return runtimeRef.gate.submitApprovalCard(input);
       },
       bindUnboundGroupProject: async (input) => {
         if (!ctx.gateway.router?.bindUnboundGroupProject) {

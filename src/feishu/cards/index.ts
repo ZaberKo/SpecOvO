@@ -88,6 +88,7 @@ export {
   bumpSequenceAfterCollision,
   CardSchemaViolationError,
   countCardKitTagNodes,
+  escapeCardMarkdownOutsideCode,
   escapeCardMarkdownText,
   extractFeishuCardErrorInfo,
   formatMarkdownTextTag,

@@ -506,7 +506,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
           stage: "coding",
           currentAction: "Running Coder (cc)",
           reworkRound: { current: 2, max: 3 },
-          reviewDocUrl: "https://feishu.cn/docx/gate1_doc",
           checklist,
         },
       });
@@ -547,7 +546,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const actionsRow = initialCard.body.elements.find(
         (el) => el.element_id === "progress_actions",
       );
-      expect(JSON.stringify(actionsRow)).toContain("Review Doc");
+      expect(JSON.stringify(actionsRow)).not.toContain("Review Doc");
       expect(JSON.stringify(actionsRow)).toContain('"type":"default"');
       expect(JSON.stringify(actionsRow)).not.toContain('"type":"danger_text"');
       expect(JSON.stringify(actionsRow)).not.toContain('"type":"text"');
@@ -686,7 +685,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
           taskSlug: "add-export",
           requesterId: "ou_req",
           stage: "plan_review",
-          reviewDocUrl: "https://feishu.cn/docx/gate1_doc",
         },
       });
 
@@ -758,7 +756,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         targetBranch: "dev",
         codeCommitSha: "a1b2c3d4e5f6",
         specDocUrl: "https://feishu.cn/docx/spec_export",
-        verificationDocUrl: "https://feishu.cn/docx/gate2_report",
         checklist: [
           { id: "1.1", label: "Implement CSV streaming serializer", completed: true },
           { id: "1.2", label: "Add UTF-8 BOM & timezone unit tests", completed: true },
@@ -779,7 +776,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mergedSerialized).toContain("<font color='green'>✓</font> **Sync** —");
       expect(mergedSerialized).toContain("Tasks (2 / 2)");
       expect(mergedSerialized).toContain("https://feishu.cn/docx/spec_export");
-      expect(mergedSerialized).toContain("https://feishu.cn/docx/gate2_report");
+      expect(mergedSerialized).not.toContain("Review Doc");
       expect(mergedSerialized).not.toMatch(/revert/i);
       expect(mergedSerialized).not.toContain('"tag":"button"');
       expect(mergedCard.body.elements.some((el) => el.element_id === "progress_actions")).toBe(false);
@@ -882,8 +879,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
     });
   });
 
-  describe("3-Tier Anti-Rubber-Stamp Maintainer DM Approval Cards & Sibling Card Lock", () => {
-    it("renders yellow items as numbered 1..N blocks (zero checker checkboxes or feedback inputs) and unlocks 1-click Approve immediately", async () => {
+  describe("Maintainer DM Approval Cards & Sibling Card Lock", () => {
+    it("renders numbered 1..N blocks at Points by default (zero checker checkboxes or feedback inputs) and unlocks 1-click Approve immediately", async () => {
       const mock = createMockCardKitClient();
       const resolvedSpy = vi.fn();
 
@@ -894,14 +891,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         taskSlug: "add-export",
         gate: "gate_2",
         revisionRound: 1,
-        riskTier: "yellow",
         verdictSummary: "Conditional accept: 2 items highlighted for attention.",
-        reviewDocUrl: "https://feishu.cn/docx/gate2_doc",
-        l1DecisionHeadlines: [
-          "🟡 Retry failed S3 upload chunks with 30s timeout",
-          "🟡 External partner webhook callback Not verified in sandbox",
-          "🟢 Stream UTF-8 CSV rows in 1,000-row batches",
-        ],
+        l1DecisionHeadlines: ["🟢 Stream UTF-8 CSV rows in 1,000-row batches"],
         flaggedDecisions: [
           {
             id: "dec_retry_30s",
@@ -926,10 +917,11 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(initialCard.body.elements.filter((el) => el.tag === "checker")).toHaveLength(0);
       expect(initialCard.body.elements.filter((el) => el.tag === "form")).toHaveLength(0);
       const initialJson = JSON.stringify(initialCard);
-      expect(initialJson).toContain("1. **Confirm coding-time 30s S3 chunk retry timeout assumption**");
-      expect(initialJson).toContain("2. **Acknowledge external partner webhook delivery is Not verified**");
+      expect(initialJson).toContain("1. Confirm coding-time 30s S3 chunk retry timeout assumption");
+      expect(initialJson).toContain("2. Acknowledge external partner webhook delivery is Not verified");
       expect(initialJson).not.toContain("Confirm all");
       expect(initialJson).not.toContain("Submit Changes");
+      expect(initialJson).not.toContain("Review Doc");
 
       // 1-click `[ Approve ]` succeeds immediately without requiring any checkbox ticks!
       const unlockedApprove = await controller.handleCardAction({
@@ -944,7 +936,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(controller.getResolution()).toMatchObject({
         decision: "Approved",
         handledById: "ou_maint_a",
-        checkedDecisionIds: ["dec_retry_30s", "dec_webhook_unverified"],
       });
     });
 
@@ -959,8 +950,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         revisionRound: 1,
         riskTier: "red",
         verdictSummary: "Recommend Reject: Proposal introduces unallowlisted dependency `zod`.",
-        reviewDocUrl: "https://feishu.cn/docx/gate1_red",
-        l1DecisionHeadlines: ["🟡 Validate payload schema"],
+        l1DecisionHeadlines: ["Validate payload schema"],
         blockingFindings: ["CONSTITUTION §1 violation: `zod` is strictly prohibited; use `typebox`."],
         getMaintainers: () => [{ openId: "ou_maint_a", name: "Maintainer A" }],
       });
@@ -1033,7 +1023,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         revisionRound: 1,
         riskTier: "green",
         verdictSummary: "Routine specification update.",
-        reviewDocUrl: "https://feishu.cn/docx/gate1_green",
         l1DecisionHeadlines: ["🟢 Export CSV with ISO-8601 header"],
         getMaintainers: () => [
           { openId: "ou_maint_a", name: "Maintainer A" },
@@ -1101,7 +1090,6 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
           revisionRound: 1,
           riskTier: tier,
           verdictSummary: "Summary",
-          reviewDocUrl: "https://feishu.cn/docx/1",
           l1DecisionHeadlines: ["🟢 Concrete decision statement here"],
           flaggedDecisions: [{ id: "f1", label: "Flagged item" }],
           blockingFindings: ["Blocking defect"],

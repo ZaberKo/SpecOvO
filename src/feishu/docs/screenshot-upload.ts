@@ -1,7 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { FeishuSdkClient } from "../types.js";
-import type { PendingDocxImageUpload } from "./review-schema.js";
 
 const ALLOWED_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 export const MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -205,5 +204,3 @@ export async function uploadCardMessageScreenshot(params: {
   }
   return imageKey;
 }
-
-export type { PendingDocxImageUpload };

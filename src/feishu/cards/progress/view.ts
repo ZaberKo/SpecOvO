@@ -56,7 +56,6 @@ export interface ThreadProgressCardState {
     max?: number;
   };
   specDocUrl?: string;
-  verificationDocUrl?: string;
   checklist?: TaskChecklistItem[];
   isZeroCode?: boolean;
   errorSummary?: string;
@@ -320,14 +319,10 @@ function buildProgressMetaAndDocLinks(state: ThreadProgressCardState): {
 
   const docLinks: string[] = [];
   const specUrl = sanitizeCardUrl(state.specDocUrl);
-  const verifyUrl = sanitizeCardUrl(state.verificationDocUrl);
 
   if (state.stage === "merged") {
     if (specUrl) {
       docLinks.push(`[Synced Spec](${specUrl})`);
-    }
-    if (verifyUrl) {
-      docLinks.push(`[Verification Report](${verifyUrl})`);
     }
   } else if (specUrl) {
     docLinks.push(`[Spec Folder](${specUrl})`);

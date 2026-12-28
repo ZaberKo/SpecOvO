@@ -1,149 +1,56 @@
-import assert from "node:assert/strict";
-import { Type, type Static } from "typebox";
-import { Value } from "typebox/value";
-import type { DocxBlockNode, GateKind } from "../types.js";
+import { firstSentence } from "../cards/textfold.js";
+import type { GateKind } from "../types.js";
 
 export type ApprovalPhase = "plan" | "acceptance";
-export type ReviewItemTier = "yellow" | "green";
 
-/**
- * Single structured TextFold Review JSON schema (`specovo-bot card approval --phase <plan|acceptance> --file <json>`).
- * Drives both the 3-layer folded Review Cloud Doc (`docx`) and the in-thread TextFold-zoomable Approval Card.
- */
-export const ReviewSubmissionRevisionDeltaSchema = Type.Object(
-  {
-    priorFeedback: Type.String({ minLength: 1 }),
-    resolutionSummary: Type.String({ minLength: 1 }),
-    quote: Type.Optional(Type.String()),
-    targetFile: Type.Optional(Type.String()),
-    relatedItemId: Type.Optional(Type.String()),
-  },
-  { additionalProperties: false },
-);
+export const RESOLVED_FEISHU_IMG_SCHEME = "feishu-img://";
 
-export const ReviewSubmissionScreenshotSchema = Type.Union([
-  Type.String({ minLength: 1 }),
-  Type.Object(
-    {
-      filePath: Type.String({ minLength: 1 }),
-      caption: Type.Optional(Type.String()),
-    },
-    { additionalProperties: false },
-  ),
-]);
-
-export const ReviewSubmissionItemSchema = Type.Object(
-  {
-    id: Type.String({ minLength: 1 }),
-    tier: Type.Union([Type.Literal("yellow"), Type.Literal("green")]),
-    takeaway: Type.String({ minLength: 1 }),
-    key: Type.String({ minLength: 1 }),
-    full: Type.String({ minLength: 1 }),
-    sourcePath: Type.Optional(Type.String()),
-    ioSampleCode: Type.Optional(Type.String()),
-    screenshots: Type.Optional(Type.Array(ReviewSubmissionScreenshotSchema)),
-    touchedInCurrentRound: Type.Optional(Type.Boolean()),
-  },
-  { additionalProperties: false },
-);
-
-export const ReviewSubmissionSchema = Type.Object(
-  {
-    title: Type.String({ minLength: 1 }),
-    goal: Type.String({ minLength: 1 }),
-    outOfScope: Type.Optional(Type.Array(Type.String())),
-    removedOrBreaking: Type.Optional(Type.Array(Type.String())),
-    revisionDeltas: Type.Optional(Type.Array(ReviewSubmissionRevisionDeltaSchema)),
-    blockingFindings: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
-    items: Type.Array(ReviewSubmissionItemSchema, { minLength: 1 }),
-  },
-  { additionalProperties: false },
-);
-
-export type ReviewSubmissionRevisionDelta = Static<typeof ReviewSubmissionRevisionDeltaSchema>;
-export type ReviewSubmissionScreenshot = Static<typeof ReviewSubmissionScreenshotSchema>;
-export type ReviewSubmissionItem = Static<typeof ReviewSubmissionItemSchema>;
-export type ReviewSubmission = Static<typeof ReviewSubmissionSchema>;
-
-export interface RevisionDeltaEntry {
-  /** Prior inline selection quote or overall rejection remark. */
-  priorFeedback: string;
-  quote?: string;
-  /** Exact fix applied in this round. */
-  resolutionSummary: string;
-  targetFile?: string;
-  relatedItemId?: string;
+export interface ReviewScreenshotRef {
+  /** Local filesystem path under `$SPECOVO_ARTIFACTS_DIR`, `<worktree>`, or `/tmp` before upload. */
+  readonly filePath?: string;
+  /** Optional human-readable alt/caption from `![caption](path)`. */
+  readonly caption?: string;
+  /** Resolved Feishu `img_key` returned by `im.v1.image.create` (`image_type: "message"`). */
+  readonly imgKey?: string;
 }
 
-export interface Gate2ScreenshotInput {
-  /** Local path to a test-generated screenshot inside the allowed worktree/artifact root. */
-  filePath: string;
-  caption?: string;
+export interface ReviewFoldItem {
+  /** 1-indexed item number (`1..N`). */
+  readonly index: number;
+  /** Multi-sentence prose of this item (with image tags and fenced code blocks extracted). */
+  readonly markdown: string;
+  /** Standalone 1st sentence extracted deterministically via `firstSentence(markdown)`. */
+  readonly point: string;
+  /** 2nd sentence extracted deterministically via `firstSentence(restAfterPoint)` when present. */
+  readonly secondSentence: string;
+  /** Remaining prose following `point`. */
+  readonly restAfterPoint: string;
+  /** True when additional prose, fenced code, or screenshots exist beyond `Points`. */
+  readonly hasMoreFromPoints: boolean;
+  /** True when additional prose, fenced code, or screenshots exist beyond `Brief`. */
+  readonly hasMoreFromBrief: boolean;
+  /** Optional fenced code blocks (` ```lang ... ``` `) attached to this item. */
+  readonly codeBlocks?: readonly string[];
+  /** Optional verification screenshots attached to this item. */
+  readonly screenshots?: readonly ReviewScreenshotRef[];
 }
 
-export interface ReviewDecisionItem {
-  id: string;
+export interface ReviewSubmission {
+  readonly title: string;
+  readonly goal: string;
+  readonly outOfScope?: readonly string[];
+  readonly removedOrBreaking?: readonly string[];
+  readonly revisionDeltas?: readonly string[];
+  readonly blockingFindings?: readonly string[];
+  readonly items: readonly ReviewFoldItem[];
+}
+
+export interface ParseReviewMarkdownOptions {
   /**
-   * Concrete decision or verified outcome statement (NEVER vague labels like "Auth Module").
-   * Rendered as the L1 heading prefixed with `🟡` or `🟢`.
+   * Set `true` only when re-hydrating persisted `review-<phase>-r<round>.md` artifacts
+   * written by SpecOvO after uploading screenshots to `feishu-img://<img_key>`.
    */
-  decisionHeadline: string;
-  tier: ReviewItemTier;
-  /** Canonical Git `spec/` file path (e.g. `specs/auth/session.md` or `proposal.md`). */
-  sourcePath?: string;
-  /** L2 rationale, trade-offs, AI-supplied assumptions, or coding-time implicit decisions. */
-  rationale: string;
-  tradeOffBullets?: string[];
-  /**
-   * L3 100% verbatim canonical `SHALL`/`MUST` + `WHEN`/`THEN` clauses (Gate 1)
-   * or verbatim `Reviewer` scenario test outputs & I/O samples (Gate 2).
-   */
-  verbatimContent: string;
-  /** Optional verbatim code/output sample block for Gate-2 verification proofs. */
-  ioSampleCode?: string;
-  /** Optional test-generated screenshots to upload into L3 for Gate-2 visual proof. */
-  screenshots?: Gate2ScreenshotInput[];
-  /**
-   * On Revision Round >= 2, set `false` for previously-reviewed untouched items so
-   * they collapse (`folded: true`) beneath the pinned `Revision Delta vs. Last Review`.
-   * Defaults to `true` on Round 1.
-   */
-  touchedInCurrentRound?: boolean;
-}
-
-export interface PostGate1SpecDeltaCalloutEntry {
-  filePath: string;
-  summary: string;
-}
-
-export interface SinglePageReviewDocInput {
-  gate: GateKind;
-  taskSlug: string;
-  title: string;
-  revisionRound: number;
-  /** 1-sentence goal displayed at the top of the pinned unfolded boundary callout. */
-  goalSummary: string;
-  /** Explicit `Out of Scope` items displayed in the pinned unfolded top callout. */
-  outOfScope: string[];
-  /** Explicit `Removed / Breaking Behaviors` displayed in the pinned unfolded top callout. */
-  removedOrBreaking: string[];
-  /** Mandatory on `revisionRound >= 2`: maps prior comments/rejections to exact fixes. */
-  revisionDeltas?: RevisionDeltaEntry[];
-  /** At Gate 2: Spec files under `changes/<slug>/` revised by `Bot` after initial Gate-1 approval. */
-  postGate1SpecDeltas?: PostGate1SpecDeltaCalloutEntry[];
-  items: ReviewDecisionItem[];
-}
-
-export interface PendingDocxImageUpload {
-  placeholderBlockId: string;
-  screenshot: Gate2ScreenshotInput;
-}
-
-export interface BuiltSinglePageReviewDoc {
-  title: string;
-  rootBlockIds: string[];
-  blocks: DocxBlockNode[];
-  pendingUploads: PendingDocxImageUpload[];
+  readonly allowResolvedImageKeys?: boolean;
 }
 
 export function approvalPhaseToGateKind(phase: ApprovalPhase): GateKind {
@@ -154,81 +61,683 @@ export function gateKindToApprovalPhase(gate: GateKind): ApprovalPhase {
   return gate === "gate_1" ? "plan" : "acceptance";
 }
 
-/**
- * Validates raw parsed JSON against `ReviewSubmissionSchema`, throwing a concise
- * diagnostic error listing failing field paths on invalid input.
- */
-export function validateReviewSubmission(raw: unknown): ReviewSubmission {
-  const errors = [...Value.Errors(ReviewSubmissionSchema, raw)];
-  if (errors.length > 0) {
-    const summary = errors
-      .slice(0, 6)
-      .map((err) => `${err.instancePath || "/"}: ${err.message}`)
-      .join("; ");
-    throw new Error(`Invalid ReviewSubmission JSON: ${summary}`);
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
+const ORDERED_ITEM_RE = /^(\d+)[.)]\s+(.*)$/;
+const H1_TITLE_RE = /^#\s+(.+)$/;
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\"/g, '"')
+      .replace(/\\n/g, " ")
+      .replace(/\\\\/g, "\\")
+      .trim();
   }
-  assert.ok(Value.Check(ReviewSubmissionSchema, raw), "ReviewSubmission schema invariant failed");
-  return raw as ReviewSubmission;
+  return trimmed;
 }
 
-function normalizeScreenshots(
-  raw?: readonly ReviewSubmissionScreenshot[],
-): Gate2ScreenshotInput[] | undefined {
-  if (!raw || raw.length === 0) {
-    return undefined;
+function parseInlineYamlArray(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (trimmed === "[]") {
+    return [];
   }
-  return raw
-    .map((entry) =>
-      typeof entry === "string"
-        ? { filePath: entry.trim() }
-        : {
-            filePath: entry.filePath.trim(),
-            ...(entry.caption?.trim() ? { caption: entry.caption.trim() } : {}),
-          },
-    )
-    .filter((s) => s.filePath.length > 0);
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) {
+      return [];
+    }
+    return inner
+      .split(",")
+      .map((part) => unquoteYamlScalar(part))
+      .filter((s) => s.length > 0);
+  }
+  const scalar = unquoteYamlScalar(trimmed);
+  return scalar ? [scalar] : [];
 }
 
-/**
- * Maps a validated `ReviewSubmission` JSON payload into the 3-layer folded
- * `SinglePageReviewDocInput` rendered into Feishu Cloud Docs (`docx`).
- */
-export function reviewSubmissionToSinglePageDocInput(params: {
-  readonly phase: ApprovalPhase;
-  readonly taskSlug: string;
-  readonly revisionRound: number;
-  readonly submission: ReviewSubmission;
-}): SinglePageReviewDocInput {
-  const gate = approvalPhaseToGateKind(params.phase);
-  const { submission } = params;
+interface ExtractedFrontmatter {
+  readonly title?: string;
+  readonly goal?: string;
+  readonly outOfScope: string[];
+  readonly removedOrBreaking: string[];
+  readonly revisionDeltas: string[];
+  readonly blockingFindings: string[];
+  readonly bodyLines: string[];
+}
+
+function extractOptionalFrontmatter(lines: readonly string[]): ExtractedFrontmatter {
+  const outOfScope: string[] = [];
+  const removedOrBreaking: string[] = [];
+  const revisionDeltas: string[] = [];
+  const blockingFindings: string[] = [];
+
+  if ((lines[0] ?? "").trim() !== "---") {
+    return {
+      outOfScope,
+      removedOrBreaking,
+      revisionDeltas,
+      blockingFindings,
+      bodyLines: [...lines],
+    };
+  }
+
+  let endIdx = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if ((lines[i] ?? "").trim() === "---") {
+      endIdx = i;
+      break;
+    }
+  }
+  if (endIdx === -1) {
+    return {
+      outOfScope,
+      removedOrBreaking,
+      revisionDeltas,
+      blockingFindings,
+      bodyLines: [...lines],
+    };
+  }
+
+  let title: string | undefined;
+  let goal: string | undefined;
+  let activeList: string[] | null = null;
+
+  for (let i = 1; i < endIdx; i += 1) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    const listBullet = /^-\s+(.+)$/.exec(trimmed);
+    if (listBullet && activeList) {
+      const val = unquoteYamlScalar(listBullet[1] ?? "");
+      if (val) {
+        activeList.push(val);
+      }
+      continue;
+    }
+
+    const kv = /^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/.exec(trimmed);
+    if (!kv) {
+      continue;
+    }
+    const key = (kv[1] ?? "").trim();
+    const rest = (kv[2] ?? "").trim();
+    activeList = null;
+
+    if (key === "title") {
+      const val = unquoteYamlScalar(rest);
+      if (val) title = val;
+    } else if (key === "goal") {
+      const val = unquoteYamlScalar(rest);
+      if (val) goal = val;
+    } else if (key === "outOfScope" || key === "out_of_scope") {
+      if (rest) {
+        outOfScope.push(...parseInlineYamlArray(rest));
+      } else {
+        activeList = outOfScope;
+      }
+    } else if (
+      key === "removedOrBreaking" ||
+      key === "removed_or_breaking" ||
+      key === "breaking"
+    ) {
+      if (rest) {
+        removedOrBreaking.push(...parseInlineYamlArray(rest));
+      } else {
+        activeList = removedOrBreaking;
+      }
+    } else if (key === "revisionDeltas" || key === "revision_deltas" || key === "revision") {
+      if (rest) {
+        revisionDeltas.push(...parseInlineYamlArray(rest));
+      } else {
+        activeList = revisionDeltas;
+      }
+    } else if (key === "blocking" || key === "blockingFindings" || key === "blocking_findings") {
+      if (rest) {
+        blockingFindings.push(...parseInlineYamlArray(rest));
+      } else {
+        activeList = blockingFindings;
+      }
+    }
+  }
+
   return {
-    gate,
-    taskSlug: params.taskSlug,
-    title: submission.title.trim(),
-    revisionRound: params.revisionRound,
-    goalSummary: submission.goal.trim(),
-    outOfScope: submission.outOfScope ?? [],
-    removedOrBreaking: submission.removedOrBreaking ?? [],
-    ...(submission.revisionDeltas && submission.revisionDeltas.length > 0
-      ? { revisionDeltas: submission.revisionDeltas }
-      : {}),
-    items: submission.items.map((item) => {
-      const screenshots = normalizeScreenshots(item.screenshots);
-      return {
-        id: item.id.trim(),
-        tier: item.tier,
-        decisionHeadline: item.takeaway.trim(),
-        rationale: item.key.trim(),
-        verbatimContent: item.full,
-        ...(item.sourcePath?.trim() ? { sourcePath: item.sourcePath.trim() } : {}),
-        ...(item.ioSampleCode !== undefined && item.ioSampleCode.length > 0
-          ? { ioSampleCode: item.ioSampleCode }
-          : {}),
-        ...(screenshots && screenshots.length > 0 ? { screenshots } : {}),
-        ...(item.touchedInCurrentRound !== undefined
-          ? { touchedInCurrentRound: item.touchedInCurrentRound }
-          : {}),
-      };
-    }),
+    ...(title ? { title } : {}),
+    ...(goal ? { goal } : {}),
+    outOfScope,
+    removedOrBreaking,
+    revisionDeltas,
+    blockingFindings,
+    bodyLines: lines.slice(endIdx + 1),
   };
+}
+
+function splitSemicolonList(raw: string): string[] {
+  return raw
+    .split(/\s*[;；]\s*/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function extractImagesFromLineOutsideCode(
+  line: string,
+  allowResolvedImageKeys: boolean,
+): {
+  readonly cleanedLine: string;
+  readonly screenshots: ReviewScreenshotRef[];
+} {
+  const screenshots: ReviewScreenshotRef[] = [];
+  let out = "";
+  let i = 0;
+
+  while (i < line.length) {
+    if (line[i] === "`") {
+      let ticks = 1;
+      while (i + ticks < line.length && line[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const delim = "`".repeat(ticks);
+      const closeIdx = line.indexOf(delim, i + ticks);
+      if (closeIdx !== -1) {
+        out += line.slice(i, closeIdx + ticks);
+        i = closeIdx + ticks;
+        continue;
+      }
+      out += delim;
+      i += ticks;
+      continue;
+    }
+
+    if (line[i] === "!" && line[i + 1] === "[") {
+      const altClose = line.indexOf("](", i + 2);
+      if (altClose !== -1) {
+        const targetClose = line.indexOf(")", altClose + 2);
+        if (targetClose !== -1) {
+          const rawCaption = line.slice(i + 2, altClose).trim();
+          const rawTarget = line.slice(altClose + 2, targetClose).trim();
+          if (!rawTarget) {
+            throw new Error("Invalid review Markdown: image tag ![...] has an empty path.");
+          }
+          if (rawTarget.startsWith(RESOLVED_FEISHU_IMG_SCHEME)) {
+            if (!allowResolvedImageKeys) {
+              throw new Error(
+                "Invalid review Markdown: feishu-img:// URIs are reserved for internal snapshot hydration.",
+              );
+            }
+            const imgKey = rawTarget.slice(RESOLVED_FEISHU_IMG_SCHEME.length).trim();
+            if (!imgKey) {
+              throw new Error("Invalid review Markdown: empty feishu-img:// key.");
+            }
+            screenshots.push({
+              imgKey,
+              ...(rawCaption ? { caption: rawCaption } : {}),
+            });
+          } else if (/^(?:https?:|data:|javascript:|file:)/i.test(rawTarget)) {
+            throw new Error(
+              `Invalid screenshot path "${rawTarget}": screenshots must be local files under $SPECOVO_ARTIFACTS_DIR, the workflow worktree, or /tmp.`,
+            );
+          } else {
+            screenshots.push({
+              filePath: rawTarget,
+              ...(rawCaption ? { caption: rawCaption } : {}),
+            });
+          }
+          i = targetClose + 1;
+          continue;
+        }
+      }
+    }
+
+    out += line[i]!;
+    i += 1;
+  }
+
+  return {
+    cleanedLine: out,
+    screenshots,
+  };
+}
+
+export function buildReviewFoldItem(params: {
+  readonly index: number;
+  readonly rawLines: readonly string[];
+  readonly allowResolvedImageKeys: boolean;
+}): ReviewFoldItem {
+  const codeBlocks: string[] = [];
+  const screenshots: ReviewScreenshotRef[] = [];
+  const proseParagraphs: string[] = [];
+  let currentParaLines: string[] = [];
+
+  const flushParagraph = (): void => {
+    if (currentParaLines.length === 0) {
+      return;
+    }
+    const joined = currentParaLines.join(" ").replace(/\s+/g, " ").trim();
+    if (joined) {
+      proseParagraphs.push(joined);
+    }
+    currentParaLines = [];
+  };
+
+  let i = 0;
+  while (i < params.rawLines.length) {
+    const rawLine = params.rawLines[i] ?? "";
+    const trimmed = rawLine.trim();
+    const fence = FENCE_OPEN_RE.exec(trimmed);
+    if (fence) {
+      flushParagraph();
+      const mark = fence[1] ?? "```";
+      const fenceLines = [trimmed];
+      i += 1;
+      while (i < params.rawLines.length) {
+        const inner = (params.rawLines[i] ?? "").replace(/^\s{0,4}/, "");
+        fenceLines.push(inner);
+        i += 1;
+        if (inner.trim().startsWith(mark)) {
+          break;
+        }
+      }
+      codeBlocks.push(fenceLines.join("\n"));
+      continue;
+    }
+
+    if (!trimmed) {
+      flushParagraph();
+      i += 1;
+      continue;
+    }
+
+    const { cleanedLine, screenshots: lineShots } = extractImagesFromLineOutsideCode(
+      trimmed,
+      params.allowResolvedImageKeys,
+    );
+    if (lineShots.length > 0) {
+      screenshots.push(...lineShots);
+    }
+    const cleanedTrimmed = cleanedLine.trim();
+    if (cleanedTrimmed) {
+      currentParaLines.push(cleanedTrimmed);
+    }
+    i += 1;
+  }
+  flushParagraph();
+
+  const markdown = proseParagraphs
+    .join("\n\n")
+    .replace(/^[🔴🟡🟢]\s*/u, "")
+    .trim();
+  if (!markdown) {
+    throw new Error(
+      `Invalid review Markdown: numbered item ${params.index} must contain a lead point sentence.`,
+    );
+  }
+
+  const firstParagraph = proseParagraphs[0]!.replace(/^[🔴🟡🟢]\s*/u, "").trim();
+  const s1 = firstSentence(firstParagraph);
+  const point = s1.head.trim();
+  if (!point) {
+    throw new Error(
+      `Invalid review Markdown: numbered item ${params.index} is missing its lead point sentence.`,
+    );
+  }
+
+  const remainingParagraphs = proseParagraphs.slice(1);
+  const restParts: string[] = [];
+  if (s1.rest) {
+    restParts.push(s1.rest);
+  }
+  if (remainingParagraphs.length > 0) {
+    restParts.push(remainingParagraphs.join("\n\n"));
+  }
+  const restAfterPoint = restParts.join("\n\n").trim();
+
+  const s2Source = s1.rest || remainingParagraphs[0] || "";
+  const s2 = s2Source ? firstSentence(s2Source) : { head: "", more: false, rest: "" };
+  const secondSentence = s2.head.trim();
+  const hasRemainingParagraphsAfterS2 =
+    s1.rest ? remainingParagraphs.length > 0 : remainingParagraphs.length > 1;
+
+  const hasMoreFromPoints = Boolean(
+    restAfterPoint.length > 0 || codeBlocks.length > 0 || screenshots.length > 0,
+  );
+  const hasMoreFromBrief = Boolean(
+    s2.more ||
+      hasRemainingParagraphsAfterS2 ||
+      codeBlocks.length > 0 ||
+      screenshots.length > 0,
+  );
+
+  return {
+    index: params.index,
+    markdown,
+    point,
+    secondSentence,
+    restAfterPoint,
+    hasMoreFromPoints,
+    hasMoreFromBrief,
+    ...(codeBlocks.length > 0 ? { codeBlocks } : {}),
+    ...(screenshots.length > 0 ? { screenshots } : {}),
+  };
+}
+
+/**
+ * Parses and validates a point-first TextFold review Markdown document
+ * (`specovo-bot card approval --phase <plan|acceptance> --file <review.md>`).
+ * Rejects legacy JSON review schemas with zero backward-compatibility shims.
+ */
+export function parseReviewMarkdown(
+  rawMarkdown: string,
+  options?: ParseReviewMarkdownOptions,
+): ReviewSubmission {
+  if (typeof rawMarkdown !== "string") {
+    throw new Error(
+      "Invalid review Markdown: JSON review payloads are retired. Provide a point-first Markdown (.md) string.",
+    );
+  }
+  const normalized = rawMarkdown.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
+  if (!normalized) {
+    throw new Error("Invalid review Markdown: file is empty.");
+  }
+  if (normalized.startsWith("{") || normalized.startsWith("[")) {
+    throw new Error(
+      "Invalid review Markdown: JSON review payloads are retired. Write point-first Markdown (.md) with '# <Title>', an opening goal paragraph, and numbered '1..N' items.",
+    );
+  }
+
+  const allowResolvedImageKeys = Boolean(options?.allowResolvedImageKeys);
+  const fm = extractOptionalFrontmatter(normalized.split("\n"));
+
+  let title = fm.title?.trim() ?? "";
+  const outOfScope = [...fm.outOfScope];
+  const removedOrBreaking = [...fm.removedOrBreaking];
+  const revisionDeltas = [...fm.revisionDeltas];
+  const blockingFindings = [...fm.blockingFindings];
+  const goalParagraphs: string[] = [];
+  if (fm.goal?.trim()) {
+    goalParagraphs.push(fm.goal.trim());
+  }
+
+  const rawItemLineGroups: string[][] = [];
+  let inLeadFence = false;
+  let leadFenceMark = "```";
+  let currentLeadPara: string[] = [];
+
+  const tryConsumeMetadataLine = (candidate: string): boolean => {
+    const outMatch =
+      /^(?:>\s*)?(?:[-*]\s+)?(?:\*\*)?(?:out\s+of\s+scope|不在范围内)(?:\*\*)?\s*[:：]\s*(.+)$/i.exec(
+        candidate,
+      );
+    if (outMatch?.[1]) {
+      outOfScope.push(...splitSemicolonList(outMatch[1]));
+      return true;
+    }
+    const breakMatch =
+      /^(?:>\s*)?(?:[-*]\s+)?(?:\*\*)?(?:removed\s*\/\s*breaking|removed|breaking|移除\/破坏性变更|破坏性变更)(?:\*\*)?\s*[:：]\s*(.+)$/i.exec(
+        candidate,
+      );
+    if (breakMatch?.[1]) {
+      removedOrBreaking.push(...splitSemicolonList(breakMatch[1]));
+      return true;
+    }
+    const revMatch =
+      /^(?:>\s*)?(?:[-*]\s+)?(?:\*\*)?(?:revision(?:\s+delta)?(?:\s*\([^)]*\))?|本轮修改|修订说明)(?:\*\*)?\s*[:：]\s*(.+)$/i.exec(
+        candidate,
+      );
+    if (revMatch?.[1]) {
+      revisionDeltas.push(...splitSemicolonList(revMatch[1]));
+      return true;
+    }
+    const blockMatch =
+      /^(?:>\s*)?(?:[-*]\s+)?(?:\*\*)?(?:blocking(?:\s+findings)?|阻塞项)(?:\*\*)?\s*[:：]\s*(.+)$/i.exec(
+        candidate,
+      );
+    if (blockMatch?.[1]) {
+      blockingFindings.push(...splitSemicolonList(blockMatch[1]));
+      return true;
+    }
+    return false;
+  };
+
+  const flushLeadPara = (): void => {
+    if (currentLeadPara.length === 0) {
+      return;
+    }
+    const joined = currentLeadPara.join(" ").replace(/\s+/g, " ").trim();
+    currentLeadPara = [];
+    if (!joined) {
+      return;
+    }
+    if (tryConsumeMetadataLine(joined)) {
+      return;
+    }
+    goalParagraphs.push(joined);
+  };
+
+  let idx = 0;
+  let inOrderedItems = false;
+  let inItemFence = false;
+  let itemFenceMark = "```";
+
+  while (idx < fm.bodyLines.length) {
+    const line = fm.bodyLines[idx] ?? "";
+    const trimmed = line.trim();
+
+    if (!inOrderedItems) {
+      const fence = FENCE_OPEN_RE.exec(trimmed);
+      if (fence) {
+        if (!inLeadFence) {
+          inLeadFence = true;
+          leadFenceMark = fence[1] ?? "```";
+        } else if (trimmed.startsWith(leadFenceMark)) {
+          inLeadFence = false;
+        }
+        idx += 1;
+        continue;
+      }
+      if (inLeadFence) {
+        idx += 1;
+        continue;
+      }
+
+      if (!title) {
+        const h1 = H1_TITLE_RE.exec(trimmed);
+        if (h1?.[1]?.trim()) {
+          title = h1[1].trim();
+          idx += 1;
+          continue;
+        }
+      } else if (H1_TITLE_RE.test(trimmed)) {
+        idx += 1;
+        continue;
+      }
+
+      const itemStart = !/^\s{2,}/.test(line) ? ORDERED_ITEM_RE.exec(trimmed) : null;
+      if (itemStart) {
+        flushLeadPara();
+        inOrderedItems = true;
+        rawItemLineGroups.push([itemStart[2] ?? ""]);
+        idx += 1;
+        continue;
+      }
+
+      if (!trimmed || /^---+$/.test(trimmed)) {
+        flushLeadPara();
+        idx += 1;
+        continue;
+      }
+
+      if (/^#{2,6}\s+/.test(trimmed)) {
+        flushLeadPara();
+        idx += 1;
+        continue;
+      }
+
+      if (tryConsumeMetadataLine(trimmed)) {
+        flushLeadPara();
+        idx += 1;
+        continue;
+      }
+
+      currentLeadPara.push(trimmed);
+      idx += 1;
+      continue;
+    }
+
+    // Inside `1..N` ordered items section
+    const fence = FENCE_OPEN_RE.exec(trimmed);
+    if (fence) {
+      if (!inItemFence) {
+        inItemFence = true;
+        itemFenceMark = fence[1] ?? "```";
+      } else if (trimmed.startsWith(itemFenceMark)) {
+        inItemFence = false;
+      }
+      rawItemLineGroups[rawItemLineGroups.length - 1]!.push(line);
+      idx += 1;
+      continue;
+    }
+
+    if (inItemFence) {
+      rawItemLineGroups[rawItemLineGroups.length - 1]!.push(line);
+      idx += 1;
+      continue;
+    }
+
+    const isTopLevelUnindented = !/^\s{2,}/.test(line);
+    const nextTopItem = isTopLevelUnindented ? ORDERED_ITEM_RE.exec(trimmed) : null;
+    if (nextTopItem) {
+      rawItemLineGroups.push([nextTopItem[2] ?? ""]);
+      idx += 1;
+      continue;
+    }
+
+    if (isTopLevelUnindented && trimmed && tryConsumeMetadataLine(trimmed)) {
+      idx += 1;
+      continue;
+    }
+
+    rawItemLineGroups[rawItemLineGroups.length - 1]!.push(line);
+    idx += 1;
+  }
+
+  if (!inOrderedItems) {
+    flushLeadPara();
+  }
+
+  if (!title) {
+    throw new Error(
+      "Invalid review Markdown: missing '# <Title>' heading (or frontmatter 'title').",
+    );
+  }
+  const goal = goalParagraphs.join(" ").trim();
+  if (!goal) {
+    throw new Error(
+      "Invalid review Markdown: missing opening goal paragraph before numbered '1..N' items.",
+    );
+  }
+  if (rawItemLineGroups.length === 0) {
+    throw new Error(
+      "Invalid review Markdown: expected at least one numbered item ('1. <Point sentence>. <Reason>. <Details>').",
+    );
+  }
+
+  const items = rawItemLineGroups.map((group, i) =>
+    buildReviewFoldItem({
+      index: i + 1,
+      rawLines: group,
+      allowResolvedImageKeys,
+    }),
+  );
+
+  return {
+    title,
+    goal,
+    ...(outOfScope.length > 0 ? { outOfScope } : {}),
+    ...(removedOrBreaking.length > 0 ? { removedOrBreaking } : {}),
+    ...(revisionDeltas.length > 0 ? { revisionDeltas } : {}),
+    ...(blockingFindings.length > 0 ? { blockingFindings } : {}),
+    items,
+  };
+}
+
+/**
+ * Validates raw review Markdown input (rejecting legacy JSON objects immediately).
+ */
+export function validateReviewMarkdown(
+  raw: unknown,
+  options?: ParseReviewMarkdownOptions,
+): ReviewSubmission {
+  if (typeof raw !== "string") {
+    throw new Error(
+      "Invalid review Markdown: JSON review payloads are retired. Provide a point-first Markdown (.md) document.",
+    );
+  }
+  return parseReviewMarkdown(raw, options);
+}
+
+function yamlQuote(value: string): string {
+  return JSON.stringify(value);
+}
+
+/**
+ * Serializes a `ReviewSubmission` back into canonical point-first Markdown for
+ * `projects/<project>/artifacts/<slug>/review-<phase>-r<round>.md` persistence and
+ * stateless post-restart re-hydration (encoding uploaded `imgKey`s as `feishu-img://<imgKey>`).
+ */
+export function serializeReviewMarkdown(submission: ReviewSubmission): string {
+  const lines: string[] = ["---", `title: ${yamlQuote(submission.title.trim())}`];
+
+  const writeList = (key: string, values?: readonly string[]): void => {
+    if (!values || values.length === 0) {
+      return;
+    }
+    lines.push(`${key}:`);
+    for (const v of values) {
+      const clean = v.trim();
+      if (clean) {
+        lines.push(`  - ${yamlQuote(clean)}`);
+      }
+    }
+  };
+
+  writeList("outOfScope", submission.outOfScope);
+  writeList("removedOrBreaking", submission.removedOrBreaking);
+  writeList("revisionDeltas", submission.revisionDeltas);
+  writeList("blocking", submission.blockingFindings);
+  lines.push("---", "", submission.goal.trim(), "");
+
+  submission.items.forEach((item, idx) => {
+    const paragraphs = item.markdown.split(/\n{2,}/);
+    lines.push(`${idx + 1}. ${(paragraphs[0] ?? "").trim()}`);
+    for (const extraPara of paragraphs.slice(1)) {
+      const clean = extraPara.trim();
+      if (clean) {
+        lines.push("", `   ${clean}`);
+      }
+    }
+    for (const code of item.codeBlocks ?? []) {
+      lines.push(
+        "",
+        ...code.split("\n").map((cl) => `   ${cl}`),
+      );
+    }
+    for (const shot of item.screenshots ?? []) {
+      const caption = (shot.caption ?? "").replace(/[\[\]]/g, "").trim();
+      const target = shot.imgKey
+        ? `${RESOLVED_FEISHU_IMG_SCHEME}${shot.imgKey}`
+        : (shot.filePath ?? "");
+      if (target) {
+        lines.push("", `   ![${caption}](${target})`);
+      }
+    }
+  });
+
+  lines.push("");
+  return lines.join("\n");
 }

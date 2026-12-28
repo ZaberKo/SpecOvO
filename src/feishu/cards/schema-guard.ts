@@ -31,6 +31,46 @@ export function escapeCardMarkdownText(raw: string): string {
 }
 
 /**
+ * Escapes `<`, `>`, and `&` in prose outside inline backtick spans (`` `...` ``) and
+ * fenced code blocks (` ```...``` `) so CardKit 2.0 never renders literal `&lt;` inside
+ * code spans while untrusted prose still cannot inject `<at>`, `<font>`, or `<script>` tags.
+ */
+export function escapeCardMarkdownOutsideCode(raw: string): string {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === "`") {
+      let ticks = 1;
+      while (i + ticks < raw.length && raw[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const delimiter = "`".repeat(ticks);
+      const closeIdx = raw.indexOf(delimiter, i + ticks);
+      if (closeIdx !== -1) {
+        out += raw.slice(i, closeIdx + ticks);
+        i = closeIdx + ticks;
+        continue;
+      }
+      out += delimiter;
+      i += ticks;
+      continue;
+    }
+    const ch = raw[i]!;
+    if (ch === "&") {
+      out += "&amp;";
+    } else if (ch === "<") {
+      out += "&lt;";
+    } else if (ch === ">") {
+      out += "&gt;";
+    } else {
+      out += ch;
+    }
+    i += 1;
+  }
+  return out;
+}
+
+/**
  * Validate external/Cloud-Doc URLs before embedding in CardKit markdown links or buttons.
  * Allows HTTPS URLs (and localhost/127.0.0.1 HTTP in local tests), rejecting `javascript:`, `data:`, etc.
  */
@@ -170,16 +210,16 @@ function inspectElementTree(
       if (!Array.isArray(record.elements)) {
         throw new CardSchemaViolationError(`Card 2.0 "form" at ${currentPath} requires elements[]`);
       }
-      if (!hasSubmitButtonInElements(record.elements)) {
-        throw new CardSchemaViolationError(
-          `Card 2.0 violation at ${currentPath}: "form" MUST contain at least one button with form_action_type="submit"`,
-        );
-      }
       inspectElementTree(
         record.elements,
         { insideCollapsiblePanel: ancestors.insideCollapsiblePanel, insideForm: true },
         `${currentPath}.elements`,
       );
+      if (!hasSubmitButtonInElements(record.elements)) {
+        throw new CardSchemaViolationError(
+          `Card 2.0 violation at ${currentPath}: "form" MUST contain at least one button with form_action_type="submit"`,
+        );
+      }
       continue;
     }
 

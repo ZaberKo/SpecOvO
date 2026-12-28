@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type { SingleWorktreeManager } from '../execution/index.js';
 import {
@@ -7,15 +8,18 @@ import {
   buildMaintainerApprovalCard,
   parseTasksMarkdownChecklist,
   type ApprovalVerifiedWakeEvent,
-  type FlaggedDecisionItem,
   type GateApprovalResolution,
   type MaintainerRecipient,
   type ThreadProgressCardState,
 } from '../feishu/cards/index.js';
 import {
   approvalPhaseToGateKind,
-  validateReviewSubmission,
+  parseReviewMarkdown,
+  serializeReviewMarkdown,
+  uploadCardMessageScreenshot,
   type ApprovalPhase,
+  type ReviewFoldItem,
+  type ReviewScreenshotRef,
   type ReviewSubmission,
   type SpecCloudDocsMirror,
 } from '../feishu/docs/index.js';
@@ -125,8 +129,7 @@ function formatApprovalCardQuoteSummary(params: {
   if (params.submission.items.length > 0) {
     lines.push('Items:');
     params.submission.items.forEach((item, idx) => {
-      const badge = item.tier === 'yellow' ? '[Attention]' : '[OK]';
-      lines.push(`${idx + 1}. ${badge} ${item.takeaway.trim()}`);
+      lines.push(`${idx + 1}. ${item.point.trim()}`);
     });
   }
   return lines.join('\n');
@@ -140,19 +143,53 @@ function deriveRiskTierFromSubmission(submission: ReviewSubmission): RiskTier {
   if (submission.blockingFindings && submission.blockingFindings.length > 0) {
     return 'red';
   }
-  if (submission.items.some((item) => item.tier === 'yellow')) {
-    return 'yellow';
-  }
   return 'green';
 }
 
-function extractYellowFlaggedDecisions(submission: ReviewSubmission): FlaggedDecisionItem[] {
-  return submission.items
-    .filter((item) => item.tier === 'yellow')
-    .map((item) => ({
-      id: item.id,
-      label: item.takeaway,
-    }));
+async function resolveAndUploadSubmissionScreenshots(params: {
+  readonly client: FeishuSdkClient;
+  readonly submission: ReviewSubmission;
+  readonly allowedRootDirs: readonly string[];
+}): Promise<ReviewSubmission> {
+  const hasUnresolved = params.submission.items.some((item) =>
+    item.screenshots?.some((shot) => Boolean(shot.filePath) && !shot.imgKey),
+  );
+  if (!hasUnresolved) {
+    return params.submission;
+  }
+
+  const nextItems: ReviewFoldItem[] = [];
+  for (const item of params.submission.items) {
+    if (!item.screenshots || item.screenshots.length === 0) {
+      nextItems.push(item);
+      continue;
+    }
+    const nextShots: ReviewScreenshotRef[] = [];
+    for (const shot of item.screenshots) {
+      if (shot.imgKey || !shot.filePath) {
+        nextShots.push(shot);
+        continue;
+      }
+      const imgKey = await uploadCardMessageScreenshot({
+        client: params.client,
+        filePath: shot.filePath,
+        allowedRootDirs: params.allowedRootDirs,
+      });
+      nextShots.push({
+        imgKey,
+        ...(shot.caption ? { caption: shot.caption } : {}),
+      });
+    }
+    nextItems.push({
+      ...item,
+      screenshots: nextShots,
+    });
+  }
+
+  return {
+    ...params.submission,
+    items: nextItems,
+  };
 }
 
 /**
@@ -187,7 +224,7 @@ export class ApprovalLifecycleManager {
     return id ? this.approvalSessions.get(id)?.controller : undefined;
   }
 
-  public async submitApprovalFromJson(
+  public async submitApprovalCard(
     input: ApprovalCardSubmissionInput,
   ): Promise<ApprovalCardSubmissionResult> {
     assertSafeIdentifier(input.projectId, 'projectId');
@@ -197,11 +234,11 @@ export class ApprovalLifecycleManager {
       input.projectId,
       input.slug,
       `approval-${input.phase}`,
-      () => this.submitApprovalFromJsonInternal(input),
+      () => this.submitApprovalCardInternal(input),
     );
   }
 
-  private async submitApprovalFromJsonInternal(
+  private async submitApprovalCardInternal(
     input: ApprovalCardSubmissionInput,
   ): Promise<ApprovalCardSubmissionResult> {
     const project = this.deps.store.readProjectConfig(input.projectId);
@@ -259,8 +296,9 @@ export class ApprovalLifecycleManager {
       }
     }
 
-    // 2. Persist review artifact snapshot (zero per-round Review Cloud Doc creation).
+    // 2. Validate & upload any local verification screenshots and persist `review-<phase>-r<round>.md`.
     const artifactsDir = this.deps.worktreeManager.getArtifactsPath(project.name, input.slug);
+    const worktreeDir = this.deps.worktreeManager.getWorktreePath(project.name, input.slug);
     const { artifactsDir: artifactsRootDir } = this.deps.store.ensureProjectArtifactsDirs(
       project.name,
     );
@@ -268,32 +306,38 @@ export class ApprovalLifecycleManager {
     await assertNoSpecovoHomeScreenshotEscape({
       specovoHome: this.deps.store.homeDir,
       submission: input.submission,
-      allowedSpecovoDirs: [artifactsDir, artifactsRootDir],
+      allowedSpecovoDirs: [artifactsDir, artifactsRootDir, worktreeDir],
     });
 
+    const uploadedSubmission = await resolveAndUploadSubmissionScreenshots({
+      client: this.deps.getClient(project.name),
+      submission: input.submission,
+      allowedRootDirs: [artifactsDir, artifactsRootDir, worktreeDir, os.tmpdir(), '/tmp'],
+    });
+
+    const isCjk = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/.test(
+      `${uploadedSubmission.title} ${uploadedSubmission.goal}`,
+    );
     const normalizedSubmission: ReviewSubmission =
       round >= 2 &&
-      (!input.submission.revisionDeltas || input.submission.revisionDeltas.length === 0)
+      (!uploadedSubmission.revisionDeltas || uploadedSubmission.revisionDeltas.length === 0)
         ? {
-            ...input.submission,
+            ...uploadedSubmission,
             revisionDeltas: [
-              {
-                priorFeedback:
-                  'Updated based on follow-up thread discussion or requested changes.',
-                resolutionSummary: `Re-published for Round ${round}.`,
-              },
+              isCjk
+                ? `按话题讨论更新（第 ${round} 轮）`
+                : `Updated based on follow-up thread discussion (Round ${round}).`,
             ],
           }
-        : input.submission;
+        : uploadedSubmission;
 
     await atomicWriteFile(
-      path.join(artifactsDir, `review-${phase}-r${round}.json`),
-      `${JSON.stringify(normalizedSubmission, null, 2)}\n`,
+      path.join(artifactsDir, `review-${phase}-r${round}.md`),
+      serializeReviewMarkdown(normalizedSubmission),
     );
 
-    // 3. Post new Linear-grade TextFold-zoomable Approval Card directly inside the workflow thread.
+    // 3. Post new Linear-grade TextFold Approval Card directly inside the workflow thread.
     const riskTier = deriveRiskTierFromSubmission(normalizedSubmission);
-    const flagged = extractYellowFlaggedDecisions(normalizedSubmission);
     const sessionId = `${project.name}--${input.slug}--${phase}--r${round}--${randomUUID().slice(0, 8)}`;
 
     if (input.replyToMessageId?.trim()) {
@@ -315,7 +359,6 @@ export class ApprovalLifecycleManager {
       revisionRound: round,
       riskTier,
       reviewSubmission: normalizedSubmission,
-      ...(flagged.length > 0 ? { flaggedDecisions: flagged } : {}),
       ...(normalizedSubmission.blockingFindings?.length
         ? { blockingFindings: normalizedSubmission.blockingFindings }
         : {}),
@@ -376,7 +419,7 @@ export class ApprovalLifecycleManager {
         stage,
         revisionRound: round,
         riskTier,
-        flaggedDecisions: flagged.map((f) => f.id),
+        flaggedDecisions: [],
         checkedDecisions: [],
         approvalCardId: threadCard.cardId,
         ...(threadCard.messageId ? { approvalCardMessageId: threadCard.messageId } : {}),
@@ -578,10 +621,10 @@ export class ApprovalLifecycleManager {
     try {
       const submissionPath = path.join(
         this.deps.worktreeManager.getArtifactsPath(projectId, slug),
-        `review-${phase}-r${round}.json`,
+        `review-${phase}-r${round}.md`,
       );
       const raw = await fs.readFile(submissionPath, 'utf8');
-      return validateReviewSubmission(JSON.parse(raw));
+      return parseReviewMarkdown(raw, { allowResolvedImageKeys: true });
     } catch {
       return undefined;
     }
@@ -717,20 +760,10 @@ export class ApprovalLifecycleManager {
       round,
     );
 
-    const flaggedDecisions: FlaggedDecisionItem[] = reviewSubmission
-      ? extractYellowFlaggedDecisions(reviewSubmission)
-      : task.flaggedDecisions.map((id) => ({ id, label: id }));
-
-    let riskTier: RiskTier =
-      task.riskTier ??
-      (reviewSubmission
-        ? deriveRiskTierFromSubmission(reviewSubmission)
-        : flaggedDecisions.length > 0
-          ? 'yellow'
-          : 'green');
-    if (riskTier === 'yellow' && flaggedDecisions.length === 0) {
-      riskTier = 'green';
-    }
+    const riskTier: RiskTier =
+      task.riskTier === 'red' || reviewSubmission?.blockingFindings?.length
+        ? 'red'
+        : 'green';
 
     const controller = new ApprovalCardsController({
       client: this.deps.getClient(projectId),
@@ -742,7 +775,6 @@ export class ApprovalLifecycleManager {
       revisionRound: round,
       riskTier,
       ...(reviewSubmission ? { reviewSubmission } : {}),
-      ...(flaggedDecisions.length > 0 ? { flaggedDecisions } : {}),
       ...(reviewSubmission?.blockingFindings?.length
         ? { blockingFindings: reviewSubmission.blockingFindings }
         : {}),

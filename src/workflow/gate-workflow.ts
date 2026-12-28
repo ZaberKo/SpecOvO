@@ -603,10 +603,10 @@ export class GateWorkflowEngine {
   // Collaborator facades (Approval, Progress, Herdr, Turn Dispatch, Closeout)
   // ---------------------------------------------------------------------------
 
-  public submitApprovalFromJson(
+  public submitApprovalCard(
     input: ApprovalCardSubmissionInput,
   ): Promise<ApprovalCardSubmissionResult> {
-    return this.approvalLifecycle.submitApprovalFromJson(input);
+    return this.approvalLifecycle.submitApprovalCard(input);
   }
 
   public async handleCardAction(
