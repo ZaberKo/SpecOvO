@@ -1026,6 +1026,8 @@ export class SpecovoStore {
     threadId: string,
     input: {
       readonly receiptMessageId?: string;
+      readonly receiptCardId?: string;
+      readonly receiptSequence?: number;
       readonly items: readonly PendingThreadFileItem[];
       readonly updatedAt?: string;
     },

@@ -151,6 +151,15 @@ interface MockFeishuEnv {
     readonly messageId: string;
     readonly text: string;
   }>;
+  readonly createdCards: Array<{
+    readonly cardId: string;
+    readonly rawCardJson: string;
+  }>;
+  readonly updatedCards: Array<{
+    readonly cardId: string;
+    readonly sequence: number;
+    readonly rawCardJson: string;
+  }>;
   readonly createdMainMessages: Array<{
     readonly receiveId: string;
     readonly messageId: string;
@@ -170,6 +179,8 @@ function createMockFeishuClient(): MockFeishuEnv {
   const repliedCards: MockFeishuEnv['repliedCards'] = [];
   const repliedTextMessages: MockFeishuEnv['repliedTextMessages'] = [];
   const updatedTextMessages: MockFeishuEnv['updatedTextMessages'] = [];
+  const createdCards: MockFeishuEnv['createdCards'] = [];
+  const updatedCards: MockFeishuEnv['updatedCards'] = [];
   const createdMainMessages: MockFeishuEnv['createdMainMessages'] = [];
   const resources = new Map<string, { readonly buffer: Buffer; readonly contentType?: string }>();
   const getMessages = new Map<string, Record<string, unknown>>();
@@ -307,8 +318,25 @@ function createMockFeishuClient(): MockFeishuEnv {
     cardkit: {
       v1: {
         card: {
-          create: async () => ({ code: 0, data: { card_id: `card_${++cardSeq}` } }),
-          update: async () => ({ code: 0 }),
+          create: async (req?: { data?: { data?: string } }) => {
+            const cardId = `card_${++cardSeq}`;
+            createdCards.push({
+              cardId,
+              rawCardJson: req?.data?.data ?? '',
+            });
+            return { code: 0, data: { card_id: cardId } };
+          },
+          update: async (req?: {
+            path?: { card_id?: string };
+            data?: { sequence?: number; card?: { data?: string } };
+          }) => {
+            updatedCards.push({
+              cardId: req?.path?.card_id ?? '',
+              sequence: req?.data?.sequence ?? 0,
+              rawCardJson: req?.data?.card?.data ?? '',
+            });
+            return { code: 0 };
+          },
           settings: async () => ({ code: 0 }),
         },
         cardElement: {
@@ -404,6 +432,8 @@ function createMockFeishuClient(): MockFeishuEnv {
     repliedCards,
     repliedTextMessages,
     updatedTextMessages,
+    createdCards,
+    updatedCards,
     createdMainMessages,
     resources,
     getMessages,
@@ -1539,14 +1569,25 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
     feishu.setDefaultReplyThreadId('omt_theta_1');
 
     // 174797 bytes -> 170.7 KB
+    const comp6708Bytes = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(174788, 0x41)]);
     feishu.resources.set('om_theta_pdf_1:file_v3_comp6708', {
-      buffer: Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(174788, 0x41)]),
+      buffer: comp6708Bytes,
       contentType: 'application/pdf',
     });
-    // 2048 bytes -> 2 KB
-    feishu.resources.set('om_theta_xlsx_2:file_v3_data', {
-      buffer: Buffer.alloc(2048, 0x50),
-      contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    // Exact duplicate upload (new message_id + new file_key, same filename + same bytes -> MUST deduplicate!)
+    feishu.resources.set('om_theta_pdf_dup:file_v3_comp6708_dup', {
+      buffer: comp6708Bytes,
+      contentType: 'application/pdf',
+    });
+    // Same bytes, DIFFERENT filename -> MUST keep!
+    feishu.resources.set('om_theta_pdf_renamed:file_v3_comp6708_copy', {
+      buffer: comp6708Bytes,
+      contentType: 'application/pdf',
+    });
+    // SAME filename (`COMP6708.pdf`), DIFFERENT bytes (2048 bytes -> 2 KB) -> MUST keep!
+    feishu.resources.set('om_theta_pdf_v2:file_v3_comp6708_v2', {
+      buffer: Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(2039, 0x43)]),
+      contentType: 'application/pdf',
     });
     // 4096 bytes -> 4 KB (offline trailing bare file)
     feishu.resources.set('om_theta_offline_pdf:file_v3_notes', {
@@ -1626,7 +1667,7 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       });
       expect(seenUserTexts).toHaveLength(1);
 
-      // Step 2: Upload standalone `file` #1 (`COMP6708.pdf`) in the active thread -> queued, 0 new LLM calls, 1 plain-text receipt!
+      // Step 2: Upload standalone `file` #1 (`COMP6708.pdf`) in the active thread -> queued, 0 new LLM calls, 1 CardKit 2.0 receipt (zero plain-text message.update)!
       await router.handleIncomingMessage('theta', {
         event_id: 'evt_theta_pdf_1',
         sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
@@ -1646,18 +1687,48 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
         },
       });
       expect(seenUserTexts).toHaveLength(1);
-      expect(feishu.repliedTextMessages).toHaveLength(1);
-      expect(feishu.repliedTextMessages[0]?.text).toBe(
-        'Files received:\n- COMP6708.pdf (170.7 KB)\n\nYou can keep sending files. Waiting for your text message before processing.',
+      expect(feishu.repliedTextMessages).toHaveLength(0);
+      expect(feishu.updatedTextMessages).toHaveLength(0);
+      const firstLedger = store.readThreadPendingFiles('theta', 'thread_om_theta_root');
+      expect(firstLedger?.items).toHaveLength(1);
+      const receiptCardId = firstLedger?.receiptCardId;
+      const receiptMsgId = firstLedger?.receiptMessageId;
+      expect(receiptCardId).toBeTruthy();
+      expect(receiptMsgId).toBeTruthy();
+      const createdReceiptCard = feishu.createdCards.find((c) => c.cardId === receiptCardId);
+      expect(createdReceiptCard?.rawCardJson).toContain(
+        'Files received:\\n- `COMP6708.pdf` (170.7 KB)\\n\\nYou can keep sending files. Waiting for your text message before processing.',
       );
-      const receiptMsgId = feishu.repliedTextMessages[0]!.messageId;
 
-      // Step 3: Upload standalone `file` #2 (`data.xlsx`) -> queued, 0 new LLM calls, edits SAME plain-text receipt in place!
+      // Step 2b: Re-upload the EXACT SAME `COMP6708.pdf` (same filename + same SHA-256) -> deduplicated & duplicate disk file unlinked!
       await router.handleIncomingMessage('theta', {
-        event_id: 'evt_theta_xlsx_2',
+        event_id: 'evt_theta_pdf_dup',
         sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
         message: {
-          message_id: 'om_theta_xlsx_2',
+          message_id: 'om_theta_pdf_dup',
+          root_id: 'om_theta_root',
+          parent_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          chat_id: 'oc_group_theta',
+          chat_type: 'group',
+          message_type: 'file',
+          create_time: String(baseNowMs + 2_500),
+          content: JSON.stringify({
+            file_key: 'file_v3_comp6708_dup',
+            file_name: 'COMP6708.pdf',
+          }),
+        },
+      });
+      expect(store.readThreadPendingFiles('theta', 'thread_om_theta_root')?.items).toHaveLength(1);
+      const stagedFilesAfterDup = await fs.readdir(store.paths.projectAttachmentsDir('theta'));
+      expect(stagedFilesAfterDup).toHaveLength(1);
+
+      // Step 3a: Upload SAME bytes under a DIFFERENT filename (`COMP6708_copy.pdf`) -> kept (2 items)!
+      await router.handleIncomingMessage('theta', {
+        event_id: 'evt_theta_pdf_renamed',
+        sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_theta_pdf_renamed',
           root_id: 'om_theta_root',
           parent_id: 'om_theta_root',
           thread_id: 'omt_theta_1',
@@ -1666,26 +1737,47 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
           message_type: 'file',
           create_time: String(baseNowMs + 3_000),
           content: JSON.stringify({
-            file_key: 'file_v3_data',
-            file_name: 'data.xlsx',
+            file_key: 'file_v3_comp6708_copy',
+            file_name: 'COMP6708_copy.pdf',
+          }),
+        },
+      });
+
+      // Step 3b: Upload DIFFERENT bytes under the SAME filename (`COMP6708.pdf`, 2 KB) -> kept (3 items), updates SAME CardKit 2.0 cardId in place!
+      await router.handleIncomingMessage('theta', {
+        event_id: 'evt_theta_pdf_v2',
+        sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_theta_pdf_v2',
+          root_id: 'om_theta_root',
+          parent_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          chat_id: 'oc_group_theta',
+          chat_type: 'group',
+          message_type: 'file',
+          create_time: String(baseNowMs + 4_000),
+          content: JSON.stringify({
+            file_key: 'file_v3_comp6708_v2',
+            file_name: 'COMP6708.pdf',
           }),
         },
       });
       expect(seenUserTexts).toHaveLength(1);
-      expect(feishu.repliedTextMessages).toHaveLength(1);
-      expect(feishu.updatedTextMessages).toHaveLength(1);
-      expect(feishu.updatedTextMessages[0]).toEqual({
-        messageId: receiptMsgId,
-        text: 'Files received:\n- COMP6708.pdf (170.7 KB)\n- data.xlsx (2 KB)\n\nYou can keep sending files. Waiting for your text message before processing.',
-      });
+      expect(feishu.updatedTextMessages).toHaveLength(0);
+      const receiptCardUpdates = feishu.updatedCards.filter((u) => u.cardId === receiptCardId);
+      expect(receiptCardUpdates.length).toBeGreaterThanOrEqual(2);
+      expect(receiptCardUpdates.at(-1)?.rawCardJson).toContain(
+        'Files received:\\n- `COMP6708.pdf` (170.7 KB)\\n- `COMP6708_copy.pdf` (170.7 KB)\\n- `COMP6708.pdf` (2 KB)\\n\\nYou can keep sending files. Waiting for your text message before processing.',
+      );
       const pendingOnDisk = store.readThreadPendingFiles(
         'theta',
         'thread_om_theta_root',
       );
-      expect(pendingOnDisk?.items).toHaveLength(2);
+      expect(pendingOnDisk?.items).toHaveLength(3);
       expect(pendingOnDisk?.receiptMessageId).toBe(receiptMsgId);
+      expect(pendingOnDisk?.receiptCardId).toBe(receiptCardId);
 
-      // Step 4: User sends follow-up text 15s later -> 1 merged Orchestrator turn with both attachments + text, queue cleared!
+      // Step 4: User sends follow-up text 15s later -> 1 merged Orchestrator turn with all 3 unique attachments + text, queue cleared!
       await router.handleIncomingMessage('theta', {
         event_id: 'evt_theta_followup_3',
         sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
@@ -1699,7 +1791,7 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
           message_type: 'text',
           create_time: String(baseNowMs + 18_000),
           content: JSON.stringify({
-            text: 'Summarize section 3 and compare with the sheet',
+            text: 'Summarize section 3 and compare versions',
           }),
         },
       });
@@ -1708,10 +1800,13 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
         '<attachment n="1" kind="file" original_name="COMP6708.pdf" mime="application/pdf" bytes="174797"',
       );
       expect(seenUserTexts[1]).toContain(
-        '<attachment n="2" kind="file" original_name="data.xlsx"',
+        '<attachment n="2" kind="file" original_name="COMP6708_copy.pdf" mime="application/pdf" bytes="174797"',
       );
       expect(seenUserTexts[1]).toContain(
-        'Summarize section 3 and compare with the sheet',
+        '<attachment n="3" kind="file" original_name="COMP6708.pdf" mime="application/pdf" bytes="2048"',
+      );
+      expect(seenUserTexts[1]).toContain(
+        'Summarize section 3 and compare versions',
       );
       expect(store.readThreadPendingFiles('theta', 'thread_om_theta_root')).toBeUndefined();
 
@@ -1739,7 +1834,7 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
           msg_type: 'text',
           create_time: String(baseNowMs + 18_000),
           sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
-          body: { content: JSON.stringify({ text: 'Summarize section 3 and compare with the sheet' }) },
+          body: { content: JSON.stringify({ text: 'Summarize section 3 and compare versions' }) },
         },
       ]);
 
@@ -1755,13 +1850,15 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       });
       expect(silentRecovery.wokenBoundThreads).toBe(0);
       expect(seenUserTexts).toHaveLength(2);
-      expect(feishu.repliedTextMessages).toHaveLength(2);
-      expect(feishu.repliedTextMessages[1]?.text).toBe(
-        'Files received:\n- notes.pdf (4 KB)\n\nYou can keep sending files. Waiting for your text message before processing.',
+      const offlineLedger = store.readThreadPendingFiles('theta', 'thread_om_theta_root');
+      expect(offlineLedger?.items).toHaveLength(1);
+      expect(offlineLedger?.receiptCardId).toBeTruthy();
+      const offlineReceiptCard = feishu.createdCards.find(
+        (c) => c.cardId === offlineLedger?.receiptCardId,
       );
-      expect(
-        store.readThreadPendingFiles('theta', 'thread_om_theta_root')?.items,
-      ).toHaveLength(1);
+      expect(offlineReceiptCard?.rawCardJson).toContain(
+        'Files received:\\n- `notes.pdf` (4 KB)\\n\\nYou can keep sending files. Waiting for your text message before processing.',
+      );
 
       // Step 6: Subsequent offline text message arrives -> wakes Orchestrator with pre-queued `notes.pdf` + text!
       feishu.threadListItems.set('omt_theta_1', [

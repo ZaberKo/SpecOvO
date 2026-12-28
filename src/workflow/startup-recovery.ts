@@ -18,7 +18,6 @@ import {
 import { sealZombieStreamingCard } from '../feishu/cards/index.js';
 import {
   assembleSingleFeishuMessageBlocks,
-  formatQueuedThreadFilesReceiptText,
   materializeQueuedThreadFileBlocks,
   mergePendingThreadFileItems,
   sendOrUpdateQueuedFilesReceipt,
@@ -889,7 +888,7 @@ async function pollBoundThreadOfflineMessages(params: {
         sourceMessageId: bareEntry.message.messageId,
         attachments: bareEntry.parsed?.attachments ?? [],
       });
-      mergedItems = mergePendingThreadFileItems(mergedItems, staged);
+      mergedItems = await mergePendingThreadFileItems(mergedItems, staged);
     }
     const lastBareMessageId =
       trailingBareFileEntries.at(-1)!.message.messageId;
@@ -899,14 +898,37 @@ async function pollBoundThreadOfflineMessages(params: {
       ...(currentLedger?.receiptMessageId
         ? { existingReceiptMessageId: currentLedger.receiptMessageId }
         : {}),
-      text: formatQueuedThreadFilesReceiptText(mergedItems),
+      ...(currentLedger?.receiptCardId
+        ? { existingReceiptCardId: currentLedger.receiptCardId }
+        : {}),
+      ...(currentLedger?.receiptSequence !== undefined
+        ? { existingReceiptSequence: currentLedger.receiptSequence }
+        : {}),
+      items: mergedItems,
     });
+    if (receipt.receiptMessageId && receipt.receiptCardId) {
+      params.store.recordProjectBotCardSummary(
+        params.project.name,
+        receipt.receiptMessageId,
+        {
+          markdown: receipt.markdown,
+          senderName: params.botName?.trim() || 'SpecOvO',
+          kind: 'queued-files-receipt',
+        },
+      );
+    }
     currentLedger = params.store.writeThreadPendingFiles(
       params.project.name,
       params.threadId,
       {
         ...(receipt.receiptMessageId
           ? { receiptMessageId: receipt.receiptMessageId }
+          : {}),
+        ...(receipt.receiptCardId
+          ? { receiptCardId: receipt.receiptCardId }
+          : {}),
+        ...(receipt.receiptSequence !== undefined
+          ? { receiptSequence: receipt.receiptSequence }
           : {}),
         items: mergedItems,
       },

@@ -23,7 +23,6 @@ import {
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import {
   assembleBoundGroupMultimodalInput,
-  formatQueuedThreadFilesReceiptText,
   materializeQueuedThreadFileBlocks,
   mergePendingThreadFileItems,
   parseFeishuMessageContent,
@@ -497,22 +496,44 @@ export function createSpecovoWorkflowRuntime(
           turn.threadId,
           (msg) => options.logger?.warn(msg),
         );
-        const mergedItems = mergePendingThreadFileItems(
+        const mergedItems = await mergePendingThreadFileItems(
           existingLedger?.items ?? [],
           stagedItems,
         );
-        const receiptText = formatQueuedThreadFilesReceiptText(mergedItems);
         const receipt = await sendOrUpdateQueuedFilesReceipt({
           client: options.getClient(project.name),
           replyAnchorMessageId: turn.messageId,
           ...(existingLedger?.receiptMessageId
             ? { existingReceiptMessageId: existingLedger.receiptMessageId }
             : {}),
-          text: receiptText,
+          ...(existingLedger?.receiptCardId
+            ? { existingReceiptCardId: existingLedger.receiptCardId }
+            : {}),
+          ...(existingLedger?.receiptSequence !== undefined
+            ? { existingReceiptSequence: existingLedger.receiptSequence }
+            : {}),
+          items: mergedItems,
         });
+        if (receipt.receiptMessageId && receipt.receiptCardId) {
+          options.store.recordProjectBotCardSummary(
+            project.name,
+            receipt.receiptMessageId,
+            {
+              markdown: receipt.markdown,
+              senderName: botName,
+              kind: 'queued-files-receipt',
+            },
+          );
+        }
         options.store.writeThreadPendingFiles(project.name, turn.threadId, {
           ...(receipt.receiptMessageId
             ? { receiptMessageId: receipt.receiptMessageId }
+            : {}),
+          ...(receipt.receiptCardId
+            ? { receiptCardId: receipt.receiptCardId }
+            : {}),
+          ...(receipt.receiptSequence !== undefined
+            ? { receiptSequence: receipt.receiptSequence }
             : {}),
           items: mergedItems,
         });

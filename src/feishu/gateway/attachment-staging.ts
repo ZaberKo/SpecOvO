@@ -10,7 +10,14 @@ import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { getSharedNodeImageProcessor } from "../../agents/images.js";
 import type { PendingThreadFileItem } from "../../storage/pending-thread-files.js";
+import { createAndReplyCard } from "../cards/card-transport.js";
+import {
+  assertValidCardV2Schema,
+  escapeCardMarkdownText,
+  updateCardKitWithSequenceRetry,
+} from "../cards/schema-guard.js";
 import type {
+  CardKitV2Card,
   FeishuAttachmentSourceType,
   FeishuSdkClient,
   ParsedFeishuAttachmentRef,
@@ -552,6 +559,7 @@ interface StagedAttachmentDiskResult {
   readonly ok: true;
   readonly finalPath: string;
   readonly fileSize: number;
+  readonly contentSha256: string;
   readonly rasterImage?: DetectedRasterImage;
   readonly mime: string;
 }
@@ -559,6 +567,12 @@ interface StagedAttachmentDiskResult {
 interface StagedAttachmentErrorResult {
   readonly ok: false;
   readonly error: string;
+}
+
+async function computeFileSha256(filePath: string): Promise<string> {
+  const hash = crypto.createHash("sha256");
+  await pipeline(fsSync.createReadStream(filePath), hash);
+  return hash.digest("hex");
 }
 
 async function stageAttachmentToDisk(params: {
@@ -575,8 +589,11 @@ async function stageAttachmentToDisk(params: {
   // Check for an already-finalized file on disk before calling Feishu's API.
   const existingPath = await findExistingStagedFile(resolvedDir, hash8);
   if (existingPath) {
-    const stat = await fs.stat(existingPath);
-    const header = await readLeadingBytes(existingPath, 32);
+    const [stat, header, contentSha256] = await Promise.all([
+      fs.stat(existingPath),
+      readLeadingBytes(existingPath, 32),
+      computeFileSha256(existingPath),
+    ]);
     const rasterImage = detectRasterImageMagic(header, stat.size);
     const mime = rasterImage
       ? rasterImage.mime
@@ -585,6 +602,7 @@ async function stageAttachmentToDisk(params: {
       ok: true,
       finalPath: existingPath,
       fileSize: stat.size,
+      contentSha256,
       ...(rasterImage ? { rasterImage } : {}),
       mime,
     };
@@ -613,8 +631,11 @@ async function stageAttachmentToDisk(params: {
     });
 
     const { headerContentType } = await writeResourceResponseToPartFile(response, partPath);
-    const stat = await fs.stat(partPath);
-    const header = await readLeadingBytes(partPath, 32);
+    const [stat, header, contentSha256] = await Promise.all([
+      fs.stat(partPath),
+      readLeadingBytes(partPath, 32),
+      computeFileSha256(partPath),
+    ]);
     const rasterImage = detectRasterImageMagic(header, stat.size);
 
     const { ext, mime } = rasterImage
@@ -632,6 +653,7 @@ async function stageAttachmentToDisk(params: {
       ok: true,
       finalPath,
       fileSize: stat.size,
+      contentSha256,
       ...(rasterImage ? { rasterImage } : {}),
       mime,
     };
@@ -1034,6 +1056,37 @@ export function formatQueuedFileByteSize(bytes: number): string {
   return `${(safeBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
 }
 
+function formatInlineCodeFilename(rawName: string): string {
+  const cleaned = rawName.replace(/[\r\n\t]+/g, " ").replace(/`/g, "'").trim() || "file";
+  return `\`${escapeCardMarkdownText(cleaned)}\``;
+}
+
+export function formatQueuedThreadFilesReceiptMarkdown(
+  items: readonly PendingThreadFileItem[],
+): string {
+  const lines = ["Files received:"];
+  for (const item of items) {
+    const displayName =
+      item.originalName?.trim() ||
+      (item.finalPath ? path.basename(item.finalPath) : "") ||
+      item.resourceKey;
+    const codeLabel = formatInlineCodeFilename(displayName);
+    if (item.ok) {
+      const sizeSuffix =
+        typeof item.fileSize === "number" && Number.isFinite(item.fileSize)
+          ? ` (${formatQueuedFileByteSize(item.fileSize)})`
+          : "";
+      lines.push(`- ${codeLabel}${sizeSuffix}`);
+    } else {
+      const safeError = escapeCardMarkdownText(item.error || "unavailable");
+      lines.push(`- ${codeLabel} (download failed: ${safeError})`);
+    }
+  }
+  lines.push("");
+  lines.push("You can keep sending files. Waiting for your text message before processing.");
+  return lines.join("\n");
+}
+
 export function formatQueuedThreadFilesReceiptText(
   items: readonly PendingThreadFileItem[],
 ): string {
@@ -1056,6 +1109,30 @@ export function formatQueuedThreadFilesReceiptText(
   lines.push("");
   lines.push("You can keep sending files. Waiting for your text message before processing.");
   return lines.join("\n");
+}
+
+export function buildQueuedThreadFilesReceiptCard(markdown: string): CardKitV2Card {
+  const card: CardKitV2Card = {
+    schema: "2.0",
+    config: {
+      width_mode: "fill",
+      update_multi: true,
+      summary: {
+        content: "Files received",
+      },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          element_id: "queued_files_md",
+          content: markdown,
+        },
+      ],
+    },
+  };
+  assertValidCardV2Schema(card);
+  return card;
 }
 
 export async function stageStandaloneThreadFileItems(params: {
@@ -1082,6 +1159,7 @@ export async function stageStandaloneThreadFileItems(params: {
         ok: true,
         finalPath: staged.finalPath,
         fileSize: staged.fileSize,
+        contentSha256: staged.contentSha256,
         mime: staged.mime,
         ...(staged.rasterImage ? { isRasterImage: true } : {}),
         queuedAt,
@@ -1100,20 +1178,51 @@ export async function stageStandaloneThreadFileItems(params: {
   return stagedItems;
 }
 
-export function mergePendingThreadFileItems(
+function normalizeDedupOriginalName(item: PendingThreadFileItem): string {
+  return (item.originalName ?? "").trim();
+}
+
+export async function mergePendingThreadFileItems(
   existing: readonly PendingThreadFileItem[],
   incoming: readonly PendingThreadFileItem[],
-): PendingThreadFileItem[] {
+): Promise<PendingThreadFileItem[]> {
   const merged: PendingThreadFileItem[] = [];
-  const seenKeys = new Set<string>();
-  for (const item of [...existing, ...incoming]) {
-    const dedupKey = `${item.sourceMessageId}::${item.resourceKey}`;
-    if (seenKeys.has(dedupKey)) {
+  const seenMessageResourceKeys = new Set<string>();
+  const seenNameAndHash = new Map<string, PendingThreadFileItem>();
+
+  for (const rawItem of [...existing, ...incoming]) {
+    const msgResKey = `${rawItem.sourceMessageId}::${rawItem.resourceKey}`;
+    if (seenMessageResourceKeys.has(msgResKey)) {
       continue;
     }
-    seenKeys.add(dedupKey);
+
+    let item = rawItem;
+    if (item.ok && item.finalPath && !item.contentSha256) {
+      try {
+        const sha = await computeFileSha256(item.finalPath);
+        item = { ...item, contentSha256: sha };
+      } catch {
+        // File missing or unreadable; materializeQueuedThreadFileBlocks will surface cleanly.
+      }
+    }
+
+    if (item.ok && item.contentSha256) {
+      const nameHashKey = `${normalizeDedupOriginalName(item)}\0${item.contentSha256}`;
+      const alreadyQueued = seenNameAndHash.get(nameHashKey);
+      if (alreadyQueued) {
+        seenMessageResourceKeys.add(msgResKey);
+        if (item.finalPath && item.finalPath !== alreadyQueued.finalPath) {
+          await fs.unlink(item.finalPath).catch(() => {});
+        }
+        continue;
+      }
+      seenNameAndHash.set(nameHashKey, item);
+    }
+
+    seenMessageResourceKeys.add(msgResKey);
     merged.push(item);
   }
+
   return merged;
 }
 
@@ -1250,29 +1359,96 @@ function resolveImMessageUpdateFn(client?: FeishuSdkClient): FeishuMessageUpdate
   return undefined;
 }
 
+function hasCardKitTransport(client?: FeishuSdkClient): client is FeishuSdkClient {
+  const cardApi = (
+    client as { cardkit?: { v1?: { card?: { create?: unknown; update?: unknown } } } } | undefined
+  )?.cardkit?.v1?.card;
+  return (
+    typeof cardApi?.create === "function" &&
+    typeof cardApi?.update === "function" &&
+    Boolean(resolveImMessageReplyFn(client))
+  );
+}
+
 export async function sendOrUpdateQueuedFilesReceipt(params: {
   readonly client?: FeishuSdkClient;
   readonly replyAnchorMessageId: string;
   readonly existingReceiptMessageId?: string;
-  readonly text: string;
+  readonly existingReceiptCardId?: string;
+  readonly existingReceiptSequence?: number;
+  readonly items: readonly PendingThreadFileItem[];
 }): Promise<{
   readonly receiptMessageId?: string;
+  readonly receiptCardId?: string;
+  readonly receiptSequence?: number;
+  readonly markdown: string;
   readonly updated: boolean;
 }> {
-  const content = JSON.stringify({ text: params.text });
-  const existingId = params.existingReceiptMessageId?.trim();
+  const markdown = formatQueuedThreadFilesReceiptMarkdown(params.items);
+  const plainText = formatQueuedThreadFilesReceiptText(params.items);
+  const existingMsgId = params.existingReceiptMessageId?.trim();
+  const existingCardId = params.existingReceiptCardId?.trim();
+
+  if (hasCardKitTransport(params.client)) {
+    const card = buildQueuedThreadFilesReceiptCard(markdown);
+    if (existingCardId) {
+      let seq = Math.max(1, params.existingReceiptSequence ?? 1);
+      try {
+        const updated = await updateCardKitWithSequenceRetry({
+          client: params.client,
+          cardId: existingCardId,
+          card,
+          getSequence: () => seq,
+          setSequence: (next) => {
+            seq = next;
+          },
+          uuidPrefix: "qfiles",
+        });
+        return {
+          ...(existingMsgId ? { receiptMessageId: existingMsgId } : {}),
+          receiptCardId: existingCardId,
+          receiptSequence: updated.sequence,
+          markdown,
+          updated: true,
+        };
+      } catch {
+        // Fall back to creating a fresh CardKit receipt below if the previous card was deleted/expired.
+      }
+    }
+
+    try {
+      const created = await createAndReplyCard({
+        client: params.client,
+        replyToMessageId: params.replyAnchorMessageId,
+        card,
+        replyInThread: true,
+        cardLabel: "queued files receipt card",
+      });
+      return {
+        ...(created.messageId ? { receiptMessageId: created.messageId } : {}),
+        receiptCardId: created.cardId,
+        receiptSequence: 1,
+        markdown,
+        updated: false,
+      };
+    } catch {
+      // Fall back to plain-text transport if CardKit creation failed unexpectedly.
+    }
+  }
+
+  const content = JSON.stringify({ text: plainText });
   const updateFn = resolveImMessageUpdateFn(params.client);
-  if (existingId && updateFn) {
+  if (existingMsgId && !existingCardId && updateFn) {
     try {
       const updateRes = await updateFn({
-        path: { message_id: existingId },
+        path: { message_id: existingMsgId },
         data: {
           msg_type: "text",
           content,
         },
       });
       if (updateRes?.code === undefined || updateRes.code === 0) {
-        return { receiptMessageId: existingId, updated: true };
+        return { receiptMessageId: existingMsgId, markdown, updated: true };
       }
     } catch {
       // Fall back to posting a fresh reply below if in-place edit failed.
@@ -1281,7 +1457,12 @@ export async function sendOrUpdateQueuedFilesReceipt(params: {
 
   const replyFn = resolveImMessageReplyFn(params.client);
   if (!replyFn) {
-    return { ...(existingId ? { receiptMessageId: existingId } : {}), updated: false };
+    return {
+      ...(existingMsgId ? { receiptMessageId: existingMsgId } : {}),
+      ...(existingCardId ? { receiptCardId: existingCardId } : {}),
+      markdown,
+      updated: false,
+    };
   }
 
   try {
@@ -1297,6 +1478,7 @@ export async function sendOrUpdateQueuedFilesReceipt(params: {
       const newId = replyRes?.data?.message_id?.trim();
       return {
         ...(newId ? { receiptMessageId: newId } : {}),
+        markdown,
         updated: false,
       };
     }
@@ -1304,5 +1486,10 @@ export async function sendOrUpdateQueuedFilesReceipt(params: {
     // Non-fatal: queued files remain safely persisted on disk even if receipt delivery failed.
   }
 
-  return { ...(existingId ? { receiptMessageId: existingId } : {}), updated: false };
+  return {
+    ...(existingMsgId ? { receiptMessageId: existingMsgId } : {}),
+    ...(existingCardId ? { receiptCardId: existingCardId } : {}),
+    markdown,
+    updated: false,
+  };
 }
