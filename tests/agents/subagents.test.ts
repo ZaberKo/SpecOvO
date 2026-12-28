@@ -367,9 +367,8 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
         expect(allJson).toContain(
           path.join(specovoHome, 'projects', 'proj-alpha', 'durable', 't1'),
         );
-        expect(allJson).toContain(
-          'never call `lark-cli im` to read this thread itself',
-        );
+        expect(allJson).toContain('send-time snapshots');
+        expect(allJson).not.toContain('never call `lark-cli im` to read this thread itself');
         observedWrongTargetError = allJson;
         expect(allJson).toContain('Message from par999:\\nYes, include UTF-8 BOM');
         return fauxAssistantMessage(
@@ -382,9 +381,8 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
         expect(allJson).toContain(
           path.join(specovoHome, 'projects', 'proj-alpha', 'durable', 't1'),
         );
-        expect(allJson).toContain(
-          'never call `lark-cli im` to read this thread itself',
-        );
+        expect(allJson).toContain('send-time snapshots');
+        expect(allJson).not.toContain('never call `lark-cli im` to read this thread itself');
         expect(allJson).toContain('Applied UTF-8 BOM per parent steer.');
         expect(allJson).toContain('Message from par999:\\nAlso trim trailing spaces.');
         return fauxAssistantMessage('Trimmed trailing spaces on resumed conversation.');
@@ -1044,15 +1042,15 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     expect(orchPromptArtifacts).not.toContain('SPECOVO_SCRATCH_DIR');
     expect(orchPromptArtifacts).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
     expect(orchPromptArtifacts).toContain(expectedThreadDurableDir);
-    expect(orchPromptArtifacts).toContain('NEVER call `lark-cli im` to read this thread itself');
+    expect(orchPromptArtifacts).not.toContain(
+      'NEVER call `lark-cli im` to read this thread itself',
+    );
+    expect(orchPromptArtifacts).toContain('live Feishu message edits or recalls');
     expect(orchPromptArtifacts).toContain(
       'lark-cli im +threads-messages-list --thread <other_om_xxx|omt_xxx> --as bot --concise --no-reactions',
     );
     expect(orchPromptArtifacts).not.toContain('--thread omt_alpha_42');
-    expect(orchPromptArtifacts).toContain('skipping `"type":"image"` base64 payloads');
-    expect(orchPromptArtifacts).toContain(
-      "never rummage through other threads' opaque base64 `durable/` directories",
-    );
+    expect(orchPromptArtifacts).toContain('skip `"type":"image"` base64 data');
 
     const subPromptArtifacts = buildGenericSubagentSystemPrompt({
       projectId: 'proj-alpha',
@@ -1068,12 +1066,15 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     expect(subPromptArtifacts).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
     expect(subPromptArtifacts).toContain('never use a `Herdr` pane as a general host shell');
     expect(subPromptArtifacts).toContain(expectedThreadDurableDir);
-    expect(subPromptArtifacts).toContain('never call `lark-cli im` to read this thread itself');
+    expect(subPromptArtifacts).not.toContain(
+      'never call `lark-cli im` to read this thread itself',
+    );
+    expect(subPromptArtifacts).toContain('live Feishu edits/recalls');
     expect(subPromptArtifacts).toContain(
       '+threads-messages-list --thread <other_om_xxx|omt_xxx> --as bot --concise --no-reactions',
     );
     expect(subPromptArtifacts).not.toContain('--thread omt_alpha_42');
-    expect(subPromptArtifacts).toContain('skipping `"type":"image"` base64 payloads');
+    expect(subPromptArtifacts).toContain('skip `"type":"image"` base64 data');
 
     const dmPromptBoundary = buildGlobalAdminDmSystemPrompt('@SpecOvO');
     expect(dmPromptBoundary).not.toContain('durable');
