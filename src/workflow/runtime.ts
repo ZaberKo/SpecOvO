@@ -23,7 +23,13 @@ import {
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
 import {
   assembleBoundGroupMultimodalInput,
+  formatQueuedThreadFilesReceiptText,
+  materializeQueuedThreadFileBlocks,
+  mergePendingThreadFileItems,
   parseFeishuMessageContent,
+  sendOrUpdateQueuedFilesReceipt,
+  stageStandaloneThreadFileItems,
+  type AttachmentSequenceCounter,
   type ParsedFeishuMessageContent,
 } from '../feishu/gateway/index.js';
 import type {
@@ -35,6 +41,7 @@ import type {
 } from '../feishu/types.js';
 import {
   isActiveChangeStage,
+  type PendingThreadFileItem,
   type SpecovoStore,
   type WorkflowState,
 } from '../storage/index.js';
@@ -391,6 +398,29 @@ export function createSpecovoWorkflowRuntime(
     { preserveExisting: true },
   );
 
+  const pendingFileLocks = new Map<string, Promise<void>>();
+  const withPendingFilesLock = async <T>(
+    threadKey: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const prev = pendingFileLocks.get(threadKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chain = prev.then(() => current, () => current);
+    pendingFileLocks.set(threadKey, chain);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (pendingFileLocks.get(threadKey) === chain) {
+        pendingFileLocks.delete(threadKey);
+      }
+    }
+  };
+
   const handleRoutedTurn = async (turn: RoutedOrchestratorTurn): Promise<void> => {
     const project = options.store.readProjectConfig(turn.projectId);
     const lazyIntake = options.lazyChangeIntake ?? Boolean(options.botControl);
@@ -445,6 +475,65 @@ export function createSpecovoWorkflowRuntime(
         turn.parentMessageId.trim() !== turn.messageId.trim() &&
         (turn.isNewThread || turn.parentMessageId.trim() !== turn.rootMessageId.trim()),
     );
+    const isStandaloneActiveThreadFileTurn =
+      !turn.isNewThread &&
+      turn.messageType?.trim().toLowerCase() === 'file' &&
+      parsedTurnContent.cleanText.trim().length === 0 &&
+      !hasExplicitQuoteCandidate &&
+      parsedTurnContent.attachments.length > 0;
+
+    const pendingLockKey = `${project.name}::${turn.threadId}`;
+    if (isStandaloneActiveThreadFileTurn) {
+      await withPendingFilesLock(pendingLockKey, async () => {
+        const { attachmentsDir } = options.store.ensureProjectArtifactsDirs(project.name);
+        const stagedItems = await stageStandaloneThreadFileItems({
+          client: options.getClient(project.name),
+          attachmentsDir,
+          sourceMessageId: turn.messageId,
+          attachments: parsedTurnContent.attachments,
+        });
+        const existingLedger = options.store.readThreadPendingFiles(
+          project.name,
+          turn.threadId,
+          (msg) => options.logger?.warn(msg),
+        );
+        const mergedItems = mergePendingThreadFileItems(
+          existingLedger?.items ?? [],
+          stagedItems,
+        );
+        const receiptText = formatQueuedThreadFilesReceiptText(mergedItems);
+        const receipt = await sendOrUpdateQueuedFilesReceipt({
+          client: options.getClient(project.name),
+          replyAnchorMessageId: turn.messageId,
+          ...(existingLedger?.receiptMessageId
+            ? { existingReceiptMessageId: existingLedger.receiptMessageId }
+            : {}),
+          text: receiptText,
+        });
+        options.store.writeThreadPendingFiles(project.name, turn.threadId, {
+          ...(receipt.receiptMessageId
+            ? { receiptMessageId: receipt.receiptMessageId }
+            : {}),
+          items: mergedItems,
+        });
+      });
+      return;
+    }
+
+    const queuedPendingFiles: readonly PendingThreadFileItem[] =
+      await withPendingFilesLock(pendingLockKey, async () => {
+        const existingLedger = options.store.readThreadPendingFiles(
+          project.name,
+          turn.threadId,
+          (msg) => options.logger?.warn(msg),
+        );
+        if (!existingLedger || existingLedger.items.length === 0) {
+          return [];
+        }
+        options.store.clearThreadPendingFiles(project.name, turn.threadId);
+        return existingLedger.items;
+      });
+
     const needsMultimodalAssembly =
       parsedTurnContent.attachments.length > 0 ||
       Boolean(turn.hasAttachments) ||
@@ -452,7 +541,7 @@ export function createSpecovoWorkflowRuntime(
 
     let assembledContent: UserInput = turn.text;
     let assembledPlainText = turn.text;
-    if (needsMultimodalAssembly) {
+    if (queuedPendingFiles.length > 0 || needsMultimodalAssembly) {
       const { attachmentsDir } = options.store.ensureProjectArtifactsDirs(project.name);
       const imageProcessor =
         options.imageProcessor ?? (await getSharedNodeImageProcessor());
@@ -461,34 +550,74 @@ export function createSpecovoWorkflowRuntime(
         turn.threadId,
         task?.slug,
       );
-      const assembled = await assembleBoundGroupMultimodalInput({
-        client: options.getClient(project.name),
-        attachmentsDir,
-        messageId: turn.messageId,
-        rootMessageId: turn.rootMessageId,
-        ...(turn.parentMessageId ? { parentMessageId: turn.parentMessageId } : {}),
-        isExistingThread: !turn.isNewThread,
-        parsed: parsedTurnContent,
-        ...(activeModel ? { model: activeModel } : {}),
-        imageProcessor,
-        lookupBotCardSummary: (msgId) =>
-          options.store.getProjectBotCardSummary(project.name, msgId),
-        ...(options.resolveMemberName
-          ? {
-              resolveMemberName: (openId: string) =>
-                options.resolveMemberName!(project.name, openId),
-            }
-          : {}),
-        ...(botOpenId ? { botOpenId } : {}),
-        botName,
-      });
-      assembledContent = assembled.content;
-      assembledPlainText = assembled.plainTextSummary || turn.text;
+      const counter: AttachmentSequenceCounter = { next: 1 };
+      const queuedMaterialized =
+        queuedPendingFiles.length > 0
+          ? await materializeQueuedThreadFileBlocks({
+              items: queuedPendingFiles,
+              counter,
+              ...(activeModel ? { model: activeModel } : {}),
+              imageProcessor,
+            })
+          : undefined;
+
+      if (needsMultimodalAssembly) {
+        const assembled = await assembleBoundGroupMultimodalInput({
+          client: options.getClient(project.name),
+          attachmentsDir,
+          messageId: turn.messageId,
+          rootMessageId: turn.rootMessageId,
+          ...(turn.parentMessageId ? { parentMessageId: turn.parentMessageId } : {}),
+          isExistingThread: !turn.isNewThread,
+          parsed: parsedTurnContent,
+          ...(activeModel ? { model: activeModel } : {}),
+          imageProcessor,
+          lookupBotCardSummary: (msgId) =>
+            options.store.getProjectBotCardSummary(project.name, msgId),
+          ...(options.resolveMemberName
+            ? {
+                resolveMemberName: (openId: string) =>
+                  options.resolveMemberName!(project.name, openId),
+              }
+            : {}),
+          ...(botOpenId ? { botOpenId } : {}),
+          botName,
+          counterStart: counter.next,
+        });
+        if (queuedMaterialized) {
+          const currentBlocks =
+            typeof assembled.content === 'string'
+              ? assembled.content.trim().length > 0
+                ? [{ type: 'text' as const, text: assembled.content }]
+                : []
+              : [...assembled.content];
+          assembledContent = [...queuedMaterialized.blocks, ...currentBlocks];
+          assembledPlainText = [
+            queuedMaterialized.plainTextSummary,
+            assembled.plainTextSummary || turn.text,
+          ]
+            .filter((part) => part.trim().length > 0)
+            .join('\n\n');
+        } else {
+          assembledContent = assembled.content;
+          assembledPlainText = assembled.plainTextSummary || turn.text;
+        }
+      } else if (queuedMaterialized) {
+        const currentTextBlocks =
+          turn.text.trim().length > 0
+            ? [{ type: 'text' as const, text: turn.text }]
+            : [];
+        assembledContent = [...queuedMaterialized.blocks, ...currentTextBlocks];
+        assembledPlainText = [queuedMaterialized.plainTextSummary, turn.text]
+          .filter((part) => part.trim().length > 0)
+          .join('\n\n');
+      }
     }
 
     if (!task && !lazyIntake) {
       const existingSlugs = new Set(options.store.listWorkflowSlugs(project.name));
-      const summaryForSlug = assembledPlainText.trim() || turn.text.trim() || 'attachment';
+      const summaryForSlug =
+        turn.text.trim() || assembledPlainText.trim() || 'attachment';
       const slug = deriveTaskSlugFromPrompt(summaryForSlug, turn.threadId, existingSlugs);
       task = await gate.startWorkflowIntake({
         projectId: project.name,

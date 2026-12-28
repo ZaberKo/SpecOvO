@@ -8,6 +8,7 @@ export const SAFE_IDENTIFIER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 export const SAFE_DURABLE_KEY_PATTERN = /^[a-zA-Z0-9._-]{1,255}$/;
 export const DEFAULT_REPOS_DIR_NAME = 'specovo-repos';
 export const SESSION_CURSOR_FILE_NAME = 'cursor.json';
+export const THREAD_PENDING_FILES_FILE_NAME = 'pending-files.json';
 export const ACTIVE_STREAMS_FILE_NAME = 'active-streams.json';
 export const BOT_CARDS_FILE_NAME = 'bot-cards.json';
 export const PROJECT_SCRATCH_TMP_DIR_NAME = 'tmp';
@@ -402,6 +403,7 @@ export interface SpecovoPaths {
   durableDir(projectId: string): string;
   threadDurableDir(projectId: string, threadId: string): string;
   threadCursorPath(projectId: string, threadId: string): string;
+  threadPendingFilesPath(projectId: string, threadId: string): string;
 }
 
 export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
@@ -630,6 +632,24 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
       return assertPathWithinBoundary(
         threadDir,
         path.join(threadDir, SESSION_CURSOR_FILE_NAME),
+      );
+    },
+    threadPendingFilesPath(projectId: string, threadId: string): string {
+      const projectDurableRoot = assertPathWithinBoundary(
+        homeDir,
+        path.join(projectDir(projectId), 'durable'),
+      );
+      const encoded = assertSafeDurableKey(
+        encodeDurableSessionKey(threadId, 'threadId'),
+        'threadDurableKey',
+      );
+      const threadDir = assertPathWithinBoundary(
+        projectDurableRoot,
+        path.join(projectDurableRoot, encoded),
+      );
+      return assertPathWithinBoundary(
+        threadDir,
+        path.join(threadDir, THREAD_PENDING_FILES_FILE_NAME),
       );
     },
   };

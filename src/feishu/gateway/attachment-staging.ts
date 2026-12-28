@@ -9,6 +9,7 @@ import type { UserInput } from "@earendil-works/pi-durable";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { getSharedNodeImageProcessor } from "../../agents/images.js";
+import type { PendingThreadFileItem } from "../../storage/pending-thread-files.js";
 import type {
   FeishuAttachmentSourceType,
   FeishuSdkClient,
@@ -1020,4 +1021,286 @@ export async function assembleBoundGroupMultimodalInput(
     hasMultimodalBlocks: true,
     nextCounter: counter.next,
   };
+}
+
+export function formatQueuedFileByteSize(bytes: number): string {
+  const safeBytes = Math.max(0, Math.floor(bytes));
+  if (safeBytes < 1024) {
+    return `${safeBytes} B`;
+  }
+  if (safeBytes < 1024 * 1024) {
+    return `${(safeBytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
+  }
+  return `${(safeBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+}
+
+export function formatQueuedThreadFilesReceiptText(
+  items: readonly PendingThreadFileItem[],
+): string {
+  const lines = ["Queued for your next message:"];
+  for (const item of items) {
+    const displayName =
+      item.originalName?.trim() ||
+      (item.finalPath ? path.basename(item.finalPath) : "") ||
+      item.resourceKey;
+    if (item.ok) {
+      const sizeSuffix =
+        typeof item.fileSize === "number" && Number.isFinite(item.fileSize)
+          ? ` (${formatQueuedFileByteSize(item.fileSize)})`
+          : "";
+      lines.push(`- ${displayName}${sizeSuffix}`);
+    } else {
+      lines.push(`- ${displayName} (download failed: ${item.error || "unavailable"})`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export async function stageStandaloneThreadFileItems(params: {
+  readonly client?: FeishuSdkClient;
+  readonly attachmentsDir: string;
+  readonly sourceMessageId: string;
+  readonly attachments: readonly ParsedFeishuAttachmentRef[];
+  readonly queuedAt?: string;
+}): Promise<PendingThreadFileItem[]> {
+  const queuedAt = params.queuedAt ?? new Date().toISOString();
+  const stagedItems: PendingThreadFileItem[] = [];
+  for (const attachment of params.attachments) {
+    const staged = await stageAttachmentToDisk({
+      client: params.client,
+      attachmentsDir: params.attachmentsDir,
+      sourceMessageId: params.sourceMessageId,
+      attachment,
+    });
+    if (staged.ok) {
+      stagedItems.push({
+        sourceMessageId: params.sourceMessageId,
+        resourceKey: attachment.resourceKey,
+        ...(attachment.originalName ? { originalName: attachment.originalName } : {}),
+        ok: true,
+        finalPath: staged.finalPath,
+        fileSize: staged.fileSize,
+        mime: staged.mime,
+        ...(staged.rasterImage ? { isRasterImage: true } : {}),
+        queuedAt,
+      });
+    } else {
+      stagedItems.push({
+        sourceMessageId: params.sourceMessageId,
+        resourceKey: attachment.resourceKey,
+        ...(attachment.originalName ? { originalName: attachment.originalName } : {}),
+        ok: false,
+        error: staged.error,
+        queuedAt,
+      });
+    }
+  }
+  return stagedItems;
+}
+
+export function mergePendingThreadFileItems(
+  existing: readonly PendingThreadFileItem[],
+  incoming: readonly PendingThreadFileItem[],
+): PendingThreadFileItem[] {
+  const merged: PendingThreadFileItem[] = [];
+  const seenKeys = new Set<string>();
+  for (const item of [...existing, ...incoming]) {
+    const dedupKey = `${item.sourceMessageId}::${item.resourceKey}`;
+    if (seenKeys.has(dedupKey)) {
+      continue;
+    }
+    seenKeys.add(dedupKey);
+    merged.push(item);
+  }
+  return merged;
+}
+
+export async function materializeQueuedThreadFileBlocks(params: {
+  readonly items: readonly PendingThreadFileItem[];
+  readonly counter: AttachmentSequenceCounter;
+  readonly model?: Model<Api>;
+  readonly imageProcessor?: ImageProcessor;
+}): Promise<{
+  readonly blocks: Array<TextContent | ImageContent>;
+  readonly plainTextSummary: string;
+}> {
+  const blocks: Array<TextContent | ImageContent> = [];
+  const summaryParts: string[] = [];
+
+  for (const item of params.items) {
+    const n = params.counter.next;
+    params.counter.next += 1;
+    const originalNameAttr = item.originalName
+      ? ` original_name="${escapeXmlAttribute(item.originalName)}"`
+      : "";
+
+    if (!item.ok || !item.finalPath) {
+      const errReason = item.error || "download failed";
+      const tag = `<attachment n="${n}" kind="file"${originalNameAttr} error="${escapeXmlAttribute(errReason)}"/>`;
+      blocks.push({ type: "text", text: tag });
+      summaryParts.push(tag);
+      continue;
+    }
+
+    let statSize = item.fileSize;
+    try {
+      const stat = await fs.stat(item.finalPath);
+      statSize = stat.size;
+    } catch {
+      const tag = `<attachment n="${n}" kind="file"${originalNameAttr} error="staged file missing on disk"/>`;
+      blocks.push({ type: "text", text: tag });
+      summaryParts.push(tag);
+      continue;
+    }
+
+    const mime =
+      item.mime ||
+      resolveFileExtAndMime(item.originalName, undefined, path.basename(item.finalPath)).mime;
+    const fileSize = statSize ?? 0;
+
+    if (item.isRasterImage) {
+      const openingTag = `<attachment n="${n}" kind="image"${originalNameAttr} mime="${escapeXmlAttribute(mime)}" bytes="${fileSize}" path="${escapeXmlAttribute(item.finalPath)}">`;
+      const bytes = await fs.readFile(item.finalPath);
+      const processor = params.imageProcessor ?? (await getSharedNodeImageProcessor());
+      const fitted = await fitImage(bytes, mime, imageLimits(params.model), processor);
+
+      blocks.push({ type: "text", text: openingTag });
+      const itemSummary: string[] = [openingTag];
+      if (fitted.kind === "fitted") {
+        blocks.push({
+          type: "image",
+          data: fitted.image.data,
+          mimeType: fitted.image.mimeType,
+        });
+        if (fitted.notes.length > 0) {
+          const joinedNotes = fitted.notes.join(" ");
+          blocks.push({ type: "text", text: joinedNotes });
+          itemSummary.push(joinedNotes);
+        }
+      } else {
+        blocks.push({ type: "text", text: fitted.note });
+        itemSummary.push(fitted.note);
+      }
+      blocks.push({ type: "text", text: "</attachment>" });
+      itemSummary.push("</attachment>");
+      summaryParts.push(itemSummary.join("\n"));
+      continue;
+    }
+
+    const fileTag = `<attachment n="${n}" kind="file"${originalNameAttr} mime="${escapeXmlAttribute(mime)}" bytes="${fileSize}" path="${escapeXmlAttribute(item.finalPath)}"/>`;
+    blocks.push({ type: "text", text: fileTag });
+    summaryParts.push(fileTag);
+  }
+
+  return {
+    blocks,
+    plainTextSummary: summaryParts.join("\n"),
+  };
+}
+
+type FeishuMessageReplyFn = (req: {
+  readonly path: { readonly message_id: string };
+  readonly data: {
+    readonly msg_type: string;
+    readonly reply_in_thread?: boolean;
+    readonly content: string;
+  };
+}) => Promise<{
+  readonly code?: number;
+  readonly msg?: string;
+  readonly data?: { readonly message_id?: string };
+}>;
+
+type FeishuMessageUpdateFn = (req: {
+  readonly path: { readonly message_id: string };
+  readonly data: {
+    readonly msg_type: string;
+    readonly content: string;
+  };
+}) => Promise<{
+  readonly code?: number;
+  readonly msg?: string;
+}>;
+
+function resolveImMessageReplyFn(client?: FeishuSdkClient): FeishuMessageReplyFn | undefined {
+  const imAny = (client as { im?: Record<string, unknown> } | undefined)?.im;
+  const v1Msg = (imAny?.v1 as { message?: { reply?: FeishuMessageReplyFn } } | undefined)?.message;
+  if (typeof v1Msg?.reply === "function") {
+    return v1Msg.reply.bind(v1Msg);
+  }
+  const directMsg = (imAny as { message?: { reply?: FeishuMessageReplyFn } } | undefined)?.message;
+  if (typeof directMsg?.reply === "function") {
+    return directMsg.reply.bind(directMsg);
+  }
+  return undefined;
+}
+
+function resolveImMessageUpdateFn(client?: FeishuSdkClient): FeishuMessageUpdateFn | undefined {
+  const imAny = (client as { im?: Record<string, unknown> } | undefined)?.im;
+  const v1Msg = (imAny?.v1 as { message?: { update?: FeishuMessageUpdateFn } } | undefined)?.message;
+  if (typeof v1Msg?.update === "function") {
+    return v1Msg.update.bind(v1Msg);
+  }
+  const directMsg = (imAny as { message?: { update?: FeishuMessageUpdateFn } } | undefined)?.message;
+  if (typeof directMsg?.update === "function") {
+    return directMsg.update.bind(directMsg);
+  }
+  return undefined;
+}
+
+export async function sendOrUpdateQueuedFilesReceipt(params: {
+  readonly client?: FeishuSdkClient;
+  readonly replyAnchorMessageId: string;
+  readonly existingReceiptMessageId?: string;
+  readonly text: string;
+}): Promise<{
+  readonly receiptMessageId?: string;
+  readonly updated: boolean;
+}> {
+  const content = JSON.stringify({ text: params.text });
+  const existingId = params.existingReceiptMessageId?.trim();
+  const updateFn = resolveImMessageUpdateFn(params.client);
+  if (existingId && updateFn) {
+    try {
+      const updateRes = await updateFn({
+        path: { message_id: existingId },
+        data: {
+          msg_type: "text",
+          content,
+        },
+      });
+      if (updateRes?.code === undefined || updateRes.code === 0) {
+        return { receiptMessageId: existingId, updated: true };
+      }
+    } catch {
+      // Fall back to posting a fresh reply below if in-place edit failed.
+    }
+  }
+
+  const replyFn = resolveImMessageReplyFn(params.client);
+  if (!replyFn) {
+    return { ...(existingId ? { receiptMessageId: existingId } : {}), updated: false };
+  }
+
+  try {
+    const replyRes = await replyFn({
+      path: { message_id: params.replyAnchorMessageId },
+      data: {
+        msg_type: "text",
+        reply_in_thread: true,
+        content,
+      },
+    });
+    if (replyRes?.code === undefined || replyRes.code === 0) {
+      const newId = replyRes?.data?.message_id?.trim();
+      return {
+        ...(newId ? { receiptMessageId: newId } : {}),
+        updated: false,
+      };
+    }
+  } catch {
+    // Non-fatal: queued files remain safely persisted on disk even if receipt delivery failed.
+  }
+
+  return { ...(existingId ? { receiptMessageId: existingId } : {}), updated: false };
 }

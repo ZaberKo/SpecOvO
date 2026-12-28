@@ -34,6 +34,13 @@ import {
   type RuntimeDevelopmentOverrides,
 } from './config-resolution.js';
 import { emitCuratedSkillsSync } from './curated-skills.js';
+import {
+  clearPendingThreadFilesAtPath,
+  readPendingThreadFilesAtPath,
+  writePendingThreadFilesAtPath,
+  type PendingThreadFileItem,
+  type PendingThreadFilesLedger,
+} from './pending-thread-files.js';
 import { SchemaValidationError } from './errors.js';
 import {
   atomicWriteFileSync,
@@ -1001,6 +1008,37 @@ export class SpecovoStore {
     const targetPath = this.paths.threadCursorPath(projectId, threadId);
     assertPathWithinBoundary(this.homeDir, targetPath);
     return advanceSessionCursorAtPath(targetPath, patch);
+  }
+
+  public readThreadPendingFiles(
+    projectId: string,
+    threadId: string,
+    onCorrupt?: (message: string) => void,
+  ): PendingThreadFilesLedger | undefined {
+    return readPendingThreadFilesAtPath(
+      this.paths.threadPendingFilesPath(projectId, threadId),
+      onCorrupt,
+    );
+  }
+
+  public writeThreadPendingFiles(
+    projectId: string,
+    threadId: string,
+    input: {
+      readonly receiptMessageId?: string;
+      readonly items: readonly PendingThreadFileItem[];
+      readonly updatedAt?: string;
+    },
+  ): PendingThreadFilesLedger | undefined {
+    const targetPath = this.paths.threadPendingFilesPath(projectId, threadId);
+    assertPathWithinBoundary(this.homeDir, targetPath);
+    return writePendingThreadFilesAtPath(targetPath, input);
+  }
+
+  public clearThreadPendingFiles(projectId: string, threadId: string): void {
+    const targetPath = this.paths.threadPendingFilesPath(projectId, threadId);
+    assertPathWithinBoundary(this.homeDir, targetPath);
+    clearPendingThreadFilesAtPath(targetPath);
   }
 
   public readDmCursor(

@@ -18,6 +18,11 @@ import {
 import { sealZombieStreamingCard } from '../feishu/cards/index.js';
 import {
   assembleSingleFeishuMessageBlocks,
+  formatQueuedThreadFilesReceiptText,
+  materializeQueuedThreadFileBlocks,
+  mergePendingThreadFileItems,
+  sendOrUpdateQueuedFilesReceipt,
+  stageStandaloneThreadFileItems,
   type AttachmentSequenceCounter,
 } from '../feishu/gateway/index.js';
 import {
@@ -203,6 +208,7 @@ function extractParsedOfflineItem(
   fallbackRootMessageId?: string,
 ):
   | {
+      readonly msgType: string;
       readonly text: string;
       readonly parsed: ParsedFeishuMessageContent;
       readonly rootId?: string;
@@ -239,6 +245,7 @@ function extractParsedOfflineItem(
       return undefined;
     }
     return {
+      msgType,
       text: clean,
       parsed,
       ...(rootId ? { rootId } : {}),
@@ -249,6 +256,7 @@ function extractParsedOfflineItem(
 
   if (clean) {
     return {
+      msgType,
       text: clean,
       parsed,
       ...(rootId ? { rootId } : {}),
@@ -258,6 +266,7 @@ function extractParsedOfflineItem(
   }
   if (msgType && msgType !== 'text' && msgType !== 'post') {
     return {
+      msgType,
       text: `[${msgType} attachment]`,
       parsed,
       ...(rootId ? { rootId } : {}),
@@ -394,6 +403,7 @@ async function resolveBoundThreadContainerId(params: {
 interface AcceptedOfflineMessageEntry {
   readonly message: MissedOfflineFeishuMessage;
   readonly createTimeMs: number;
+  readonly msgType?: string;
   readonly threadId?: string;
   readonly parsed?: ParsedFeishuMessageContent;
   readonly rootId?: string;
@@ -568,6 +578,7 @@ async function paginateOfflineWatermarkMessages(params: {
           text: extracted.text,
         },
         createTimeMs: itemTimeMs,
+        msgType: extracted.msgType,
         ...(itemThreadId ? { threadId: itemThreadId } : {}),
         parsed: extracted.parsed,
         ...(extracted.rootId ? { rootId: extracted.rootId } : {}),
@@ -745,56 +756,161 @@ async function pollBoundThreadOfflineMessages(params: {
     });
   }
 
-  const needsAttachmentOrQuoteStaging = pageResult.orderedEntries.some(
-    (entry) =>
-      Boolean(entry.parsed && entry.parsed.attachments.length > 0) ||
-      Boolean(entry.hasExplicitQuote),
-  );
+  const isStandaloneOfflineBareFileEntry = (
+    entry: AcceptedOfflineMessageEntry,
+  ): boolean =>
+    entry.msgType === 'file' &&
+    entry.message.text.trim().length === 0 &&
+    !entry.hasExplicitQuote &&
+    Boolean(entry.parsed && entry.parsed.attachments.length > 0);
 
-  let missedMessages: MissedOfflineFeishuMessage[];
-  if (!needsAttachmentOrQuoteStaging) {
-    missedMessages = pageResult.orderedEntries.map((entry) => entry.message);
-  } else {
-    const { attachmentsDir } = params.store.ensureProjectArtifactsDirs(params.project.name);
-    const imageProcessor =
-      params.imageProcessor ?? (await getSharedNodeImageProcessor());
-    const counter: AttachmentSequenceCounter = { next: 1 };
-    const botName = params.botName?.trim() || 'SpecOvO';
-    missedMessages = [];
-    for (const entry of pageResult.orderedEntries) {
-      if (
-        entry.parsed &&
-        (entry.parsed.attachments.length > 0 || entry.hasExplicitQuote)
-      ) {
-        const assembled = await assembleSingleFeishuMessageBlocks({
-          client: params.client,
-          attachmentsDir,
-          messageId: entry.message.messageId,
-          rootMessageId: entry.rootId ?? params.fallbackRootMessageId,
-          ...(entry.parentId ? { parentMessageId: entry.parentId } : {}),
-          isExistingThread: true,
-          parsed: entry.parsed,
-          ...(params.model ? { model: params.model } : {}),
-          imageProcessor,
-          lookupBotCardSummary: (msgId) =>
-            params.store.getProjectBotCardSummary(params.project.name, msgId),
-          resolveMemberName: (openId) =>
-            params.roleSync?.getKnownMemberName?.(params.project.name, openId),
-          ...(params.botOpenId ? { botOpenId: params.botOpenId } : {}),
-          botName,
-          counter,
-        });
-        missedMessages.push({
-          ...entry.message,
-          text: assembled.plainTextSummary || entry.message.text,
-          ...(assembled.blocks.length > 0
-            ? { contentBlocks: assembled.blocks }
-            : {}),
-        });
-      } else {
-        missedMessages.push(entry.message);
+  let splitIdx = pageResult.orderedEntries.length;
+  while (
+    splitIdx > 0 &&
+    isStandaloneOfflineBareFileEntry(pageResult.orderedEntries[splitIdx - 1]!)
+  ) {
+    splitIdx -= 1;
+  }
+  const deliverableEntries = pageResult.orderedEntries.slice(0, splitIdx);
+  const trailingBareFileEntries = pageResult.orderedEntries.slice(splitIdx);
+
+  const preExistingPending =
+    deliverableEntries.length > 0
+      ? params.store.readThreadPendingFiles(
+          params.project.name,
+          params.threadId,
+          (msg) => params.logger?.warn(msg),
+        )
+      : undefined;
+  if (deliverableEntries.length > 0 && preExistingPending) {
+    params.store.clearThreadPendingFiles(params.project.name, params.threadId);
+  }
+
+  let missedMessages: MissedOfflineFeishuMessage[] = [];
+  if (deliverableEntries.length > 0) {
+    const hasPreExistingQueued = Boolean(
+      preExistingPending && preExistingPending.items.length > 0,
+    );
+    const needsAttachmentOrQuoteStaging =
+      hasPreExistingQueued ||
+      deliverableEntries.some(
+        (entry) =>
+          Boolean(entry.parsed && entry.parsed.attachments.length > 0) ||
+          Boolean(entry.hasExplicitQuote),
+      );
+
+    if (!needsAttachmentOrQuoteStaging) {
+      missedMessages = deliverableEntries.map((entry) => entry.message);
+    } else {
+      const { attachmentsDir } = params.store.ensureProjectArtifactsDirs(
+        params.project.name,
+      );
+      const imageProcessor =
+        params.imageProcessor ?? (await getSharedNodeImageProcessor());
+      const counter: AttachmentSequenceCounter = { next: 1 };
+      const preExistingMaterialized =
+        preExistingPending && preExistingPending.items.length > 0
+          ? await materializeQueuedThreadFileBlocks({
+              items: preExistingPending.items,
+              counter,
+              ...(params.model ? { model: params.model } : {}),
+              imageProcessor,
+            })
+          : undefined;
+      const botName = params.botName?.trim() || 'SpecOvO';
+      missedMessages = [];
+      for (const entry of deliverableEntries) {
+        if (
+          entry.parsed &&
+          (entry.parsed.attachments.length > 0 || entry.hasExplicitQuote)
+        ) {
+          const assembled = await assembleSingleFeishuMessageBlocks({
+            client: params.client,
+            attachmentsDir,
+            messageId: entry.message.messageId,
+            rootMessageId: entry.rootId ?? params.fallbackRootMessageId,
+            ...(entry.parentId ? { parentMessageId: entry.parentId } : {}),
+            isExistingThread: true,
+            parsed: entry.parsed,
+            ...(params.model ? { model: params.model } : {}),
+            imageProcessor,
+            lookupBotCardSummary: (msgId) =>
+              params.store.getProjectBotCardSummary(params.project.name, msgId),
+            resolveMemberName: (openId) =>
+              params.roleSync?.getKnownMemberName?.(params.project.name, openId),
+            ...(params.botOpenId ? { botOpenId: params.botOpenId } : {}),
+            botName,
+            counter,
+          });
+          missedMessages.push({
+            ...entry.message,
+            text: assembled.plainTextSummary || entry.message.text,
+            ...(assembled.blocks.length > 0
+              ? { contentBlocks: assembled.blocks }
+              : {}),
+          });
+        } else {
+          missedMessages.push(entry.message);
+        }
+      }
+
+      if (preExistingMaterialized && missedMessages.length > 0) {
+        const first = missedMessages[0]!;
+        const existingFirstBlocks = first.contentBlocks
+          ? [...first.contentBlocks]
+          : first.text.trim().length > 0
+            ? [{ type: 'text' as const, text: first.text }]
+            : [];
+        missedMessages[0] = {
+          ...first,
+          text: [preExistingMaterialized.plainTextSummary, first.text]
+            .filter((part) => part.trim().length > 0)
+            .join('\n\n'),
+          contentBlocks: [...preExistingMaterialized.blocks, ...existingFirstBlocks],
+        };
       }
     }
+  }
+
+  if (trailingBareFileEntries.length > 0) {
+    const { attachmentsDir } = params.store.ensureProjectArtifactsDirs(
+      params.project.name,
+    );
+    let currentLedger = params.store.readThreadPendingFiles(
+      params.project.name,
+      params.threadId,
+      (msg) => params.logger?.warn(msg),
+    );
+    let mergedItems = currentLedger?.items ?? [];
+    for (const bareEntry of trailingBareFileEntries) {
+      const staged = await stageStandaloneThreadFileItems({
+        client: params.client,
+        attachmentsDir,
+        sourceMessageId: bareEntry.message.messageId,
+        attachments: bareEntry.parsed?.attachments ?? [],
+      });
+      mergedItems = mergePendingThreadFileItems(mergedItems, staged);
+    }
+    const lastBareMessageId =
+      trailingBareFileEntries.at(-1)!.message.messageId;
+    const receipt = await sendOrUpdateQueuedFilesReceipt({
+      client: params.client,
+      replyAnchorMessageId: lastBareMessageId,
+      ...(currentLedger?.receiptMessageId
+        ? { existingReceiptMessageId: currentLedger.receiptMessageId }
+        : {}),
+      text: formatQueuedThreadFilesReceiptText(mergedItems),
+    });
+    currentLedger = params.store.writeThreadPendingFiles(
+      params.project.name,
+      params.threadId,
+      {
+        ...(receipt.receiptMessageId
+          ? { receiptMessageId: receipt.receiptMessageId }
+          : {}),
+        items: mergedItems,
+      },
+    );
   }
 
   return {

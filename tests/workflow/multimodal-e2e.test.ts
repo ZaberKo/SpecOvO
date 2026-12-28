@@ -142,6 +142,15 @@ interface MockFeishuEnv {
     readonly messageId: string;
     readonly cardId: string;
   }>;
+  readonly repliedTextMessages: Array<{
+    readonly replyToMessageId: string;
+    readonly messageId: string;
+    readonly text: string;
+  }>;
+  readonly updatedTextMessages: Array<{
+    readonly messageId: string;
+    readonly text: string;
+  }>;
   readonly createdMainMessages: Array<{
     readonly receiveId: string;
     readonly messageId: string;
@@ -159,6 +168,8 @@ function createMockFeishuClient(): MockFeishuEnv {
   let docSeq = 0;
   const resourceCalls: MockFeishuEnv['resourceCalls'] = [];
   const repliedCards: MockFeishuEnv['repliedCards'] = [];
+  const repliedTextMessages: MockFeishuEnv['repliedTextMessages'] = [];
+  const updatedTextMessages: MockFeishuEnv['updatedTextMessages'] = [];
   const createdMainMessages: MockFeishuEnv['createdMainMessages'] = [];
   const resources = new Map<string, { readonly buffer: Buffer; readonly contentType?: string }>();
   const getMessages = new Map<string, Record<string, unknown>>();
@@ -195,9 +206,14 @@ function createMockFeishuClient(): MockFeishuEnv {
     }) => {
       const messageId = `om_bot_${++msgSeq}`;
       let cardId = '';
+      let plainText = '';
       try {
-        const parsed = JSON.parse(req.data.content) as { data?: { card_id?: string } };
+        const parsed = JSON.parse(req.data.content) as {
+          data?: { card_id?: string };
+          text?: string;
+        };
         cardId = parsed.data?.card_id ?? '';
+        plainText = typeof parsed.text === 'string' ? parsed.text : '';
       } catch {
         // non-card reply
       }
@@ -208,6 +224,13 @@ function createMockFeishuClient(): MockFeishuEnv {
           cardId,
         });
       }
+      if (req.data.msg_type === 'text' && plainText) {
+        repliedTextMessages.push({
+          replyToMessageId: req.path.message_id,
+          messageId,
+          text: plainText,
+        });
+      }
       return {
         code: 0,
         data: {
@@ -215,6 +238,19 @@ function createMockFeishuClient(): MockFeishuEnv {
           thread_id: defaultReplyThreadId,
         },
       };
+    },
+    update: async (req: {
+      path: { message_id: string };
+      data: { msg_type: string; content: string };
+    }) => {
+      if (req.data.msg_type === 'text') {
+        const parsed = JSON.parse(req.data.content) as { text?: string };
+        updatedTextMessages.push({
+          messageId: req.path.message_id,
+          text: parsed.text ?? '',
+        });
+      }
+      return { code: 0 };
     },
     create: async (req: {
       params: { receive_id_type: string };
@@ -366,6 +402,8 @@ function createMockFeishuClient(): MockFeishuEnv {
     client,
     resourceCalls,
     repliedCards,
+    repliedTextMessages,
+    updatedTextMessages,
     createdMainMessages,
     resources,
     getMessages,
@@ -1481,6 +1519,296 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       expect(seenUserTexts[1]).toContain('https://acme.feishu.cn/docx/doxcnOffline999');
       expect(seenUserTexts[1]).not.toContain('doxcnBotNoise');
       expect(seenUserTexts[1]).not.toContain('请升级至最新版本客户端，以查看内容');
+    } finally {
+      await botSessions.dispose();
+      await botControl.close();
+      await runtime.dispose();
+    }
+  }, 25_000);
+
+  it('8) queues standalone active-thread file uploads with an in-place plain-text list receipt, merges them into the next user message, and preserves trailing offline bare files across restarts', async () => {
+    const baseNowMs = Date.UTC(2026, 11, 28, 17, 0, 0);
+    const faux = fauxProvider({
+      provider: 'faux-mm-8',
+      models: [{ id: 'faux-theta-vision', input: ['text', 'image'] }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const { store } = await setupProjectWorkspace('theta', 'faux-mm-8', 'faux-theta-vision');
+    const feishu = createMockFeishuClient();
+    feishu.setDefaultReplyThreadId('omt_theta_1');
+
+    // 174797 bytes -> 170.7 KB
+    feishu.resources.set('om_theta_pdf_1:file_v3_comp6708', {
+      buffer: Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(174788, 0x41)]),
+      contentType: 'application/pdf',
+    });
+    // 2048 bytes -> 2 KB
+    feishu.resources.set('om_theta_xlsx_2:file_v3_data', {
+      buffer: Buffer.alloc(2048, 0x50),
+      contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    // 4096 bytes -> 4 KB (offline trailing bare file)
+    feishu.resources.set('om_theta_offline_pdf:file_v3_notes', {
+      buffer: Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(4087, 0x42)]),
+      contentType: 'application/pdf',
+    });
+
+    const seenUserTexts: string[] = [];
+    faux.setResponses([
+      (ctx) => {
+        seenUserTexts.push(userMessageToText(getLastUserMessage(ctx)));
+        return fauxAssistantMessage('Thread opened — drop your files.');
+      },
+      (ctx) => {
+        seenUserTexts.push(userMessageToText(getLastUserMessage(ctx)));
+        return fauxAssistantMessage('Analyzed COMP6708.pdf and data.xlsx together.');
+      },
+      (ctx) => {
+        seenUserTexts.push(userMessageToText(getLastUserMessage(ctx)));
+        return fauxAssistantMessage('Recovered offline notes.pdf with follow-up prompt.');
+      },
+    ]);
+
+    const runtime = createSpecovoWorkflowRuntime({
+      store,
+      getClient: () => feishu.client,
+      models,
+      bashExecutor: noopBashExecutor,
+      useHerdrSupervisor: false,
+      lazyChangeIntake: true,
+      resolveMemberName: (_pid, uid) => (uid === 'ou_zaber' ? 'Zaber' : uid),
+      getBotOpenId: () => 'ou_bot_specovo',
+      getBotName: () => 'SpecOvO',
+      now: () => new Date(baseNowMs),
+    });
+
+    const botControl = new BotControlServer({
+      store,
+      configPanel: {} as never,
+      dashboard: {} as never,
+    });
+    const botSessions = new FeishuBotSessionManager({
+      store,
+      models,
+      botControl,
+      getClient: () => feishu.client,
+      getBotName: () => 'SpecOvO',
+    });
+
+    const router = new FeishuThreadRouter({
+      store,
+      roleSync: {
+        resolveUserRole: async () => 'Maintainer',
+        getKnownMemberName: (_pid: string, uid: string) =>
+          uid === 'ou_zaber' ? 'Zaber' : undefined,
+      } as never,
+      getClient: () => feishu.client,
+      getBotOpenId: () => 'ou_bot_specovo',
+      getBotName: () => 'SpecOvO',
+      onOrchestratorTurn: (turn) => runtime.handleRoutedTurn(turn),
+    });
+
+    try {
+      // Step 1: Open thread in main group chat
+      await router.handleIncomingMessage('theta', {
+        event_id: 'evt_theta_open',
+        sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_theta_root',
+          chat_id: 'oc_group_theta',
+          chat_type: 'group',
+          message_type: 'text',
+          create_time: String(baseNowMs),
+          content: JSON.stringify({ text: '@_user_1 Let us review course materials' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot_specovo' }, name: 'SpecOvO' }],
+        },
+      });
+      expect(seenUserTexts).toHaveLength(1);
+
+      // Step 2: Upload standalone `file` #1 (`COMP6708.pdf`) in the active thread -> queued, 0 new LLM calls, 1 plain-text receipt!
+      await router.handleIncomingMessage('theta', {
+        event_id: 'evt_theta_pdf_1',
+        sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_theta_pdf_1',
+          root_id: 'om_theta_root',
+          parent_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          chat_id: 'oc_group_theta',
+          chat_type: 'group',
+          message_type: 'file',
+          create_time: String(baseNowMs + 2_000),
+          content: JSON.stringify({
+            file_key: 'file_v3_comp6708',
+            file_name: 'COMP6708.pdf',
+          }),
+        },
+      });
+      expect(seenUserTexts).toHaveLength(1);
+      expect(feishu.repliedTextMessages).toHaveLength(1);
+      expect(feishu.repliedTextMessages[0]?.text).toBe(
+        'Queued for your next message:\n- COMP6708.pdf (170.7 KB)',
+      );
+      const receiptMsgId = feishu.repliedTextMessages[0]!.messageId;
+
+      // Step 3: Upload standalone `file` #2 (`data.xlsx`) -> queued, 0 new LLM calls, edits SAME plain-text receipt in place!
+      await router.handleIncomingMessage('theta', {
+        event_id: 'evt_theta_xlsx_2',
+        sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_theta_xlsx_2',
+          root_id: 'om_theta_root',
+          parent_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          chat_id: 'oc_group_theta',
+          chat_type: 'group',
+          message_type: 'file',
+          create_time: String(baseNowMs + 3_000),
+          content: JSON.stringify({
+            file_key: 'file_v3_data',
+            file_name: 'data.xlsx',
+          }),
+        },
+      });
+      expect(seenUserTexts).toHaveLength(1);
+      expect(feishu.repliedTextMessages).toHaveLength(1);
+      expect(feishu.updatedTextMessages).toHaveLength(1);
+      expect(feishu.updatedTextMessages[0]).toEqual({
+        messageId: receiptMsgId,
+        text: 'Queued for your next message:\n- COMP6708.pdf (170.7 KB)\n- data.xlsx (2 KB)',
+      });
+      const pendingOnDisk = store.readThreadPendingFiles(
+        'theta',
+        'thread_om_theta_root',
+      );
+      expect(pendingOnDisk?.items).toHaveLength(2);
+      expect(pendingOnDisk?.receiptMessageId).toBe(receiptMsgId);
+
+      // Step 4: User sends follow-up text 15s later -> 1 merged Orchestrator turn with both attachments + text, queue cleared!
+      await router.handleIncomingMessage('theta', {
+        event_id: 'evt_theta_followup_3',
+        sender: { sender_id: { open_id: 'ou_zaber' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_theta_followup_3',
+          root_id: 'om_theta_root',
+          parent_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          chat_id: 'oc_group_theta',
+          chat_type: 'group',
+          message_type: 'text',
+          create_time: String(baseNowMs + 18_000),
+          content: JSON.stringify({
+            text: 'Summarize section 3 and compare with the sheet',
+          }),
+        },
+      });
+      expect(seenUserTexts).toHaveLength(2);
+      expect(seenUserTexts[1]).toContain(
+        '<attachment n="1" kind="file" original_name="COMP6708.pdf" mime="application/pdf" bytes="174797"',
+      );
+      expect(seenUserTexts[1]).toContain(
+        '<attachment n="2" kind="file" original_name="data.xlsx"',
+      );
+      expect(seenUserTexts[1]).toContain(
+        'Summarize section 3 and compare with the sheet',
+      );
+      expect(store.readThreadPendingFiles('theta', 'thread_om_theta_root')).toBeUndefined();
+
+      // Step 5: Offline recovery when ONLY a trailing bare `file` (`notes.pdf`) was uploaded while offline -> queues without waking LLM!
+      feishu.threadListItems.set('omt_theta_1', [
+        {
+          message_id: 'om_theta_offline_pdf',
+          root_id: 'om_theta_root',
+          parent_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          msg_type: 'file',
+          create_time: String(baseNowMs + 25_000),
+          sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
+          body: {
+            content: JSON.stringify({
+              file_key: 'file_v3_notes',
+              file_name: 'notes.pdf',
+            }),
+          },
+        },
+        {
+          message_id: 'om_theta_followup_3',
+          root_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          msg_type: 'text',
+          create_time: String(baseNowMs + 18_000),
+          sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
+          body: { content: JSON.stringify({ text: 'Summarize section 3 and compare with the sheet' }) },
+        },
+      ]);
+
+      const silentRecovery = await runStartupCrashAndOfflineRecovery({
+        store,
+        runtime,
+        botSessions,
+        getClient: () => feishu.client,
+        activeProjectIds: ['theta'],
+        getBotOpenId: () => 'ou_bot_specovo',
+        getBotName: () => 'SpecOvO',
+        now: () => new Date(baseNowMs + 30_000),
+      });
+      expect(silentRecovery.wokenBoundThreads).toBe(0);
+      expect(seenUserTexts).toHaveLength(2);
+      expect(feishu.repliedTextMessages).toHaveLength(2);
+      expect(feishu.repliedTextMessages[1]?.text).toBe(
+        'Queued for your next message:\n- notes.pdf (4 KB)',
+      );
+      expect(
+        store.readThreadPendingFiles('theta', 'thread_om_theta_root')?.items,
+      ).toHaveLength(1);
+
+      // Step 6: Subsequent offline text message arrives -> wakes Orchestrator with pre-queued `notes.pdf` + text!
+      feishu.threadListItems.set('omt_theta_1', [
+        {
+          message_id: 'om_theta_offline_text',
+          root_id: 'om_theta_root',
+          parent_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          msg_type: 'text',
+          create_time: String(baseNowMs + 35_000),
+          sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
+          body: { content: JSON.stringify({ text: 'Extract action items from notes.pdf' }) },
+        },
+        {
+          message_id: 'om_theta_offline_pdf',
+          root_id: 'om_theta_root',
+          parent_id: 'om_theta_root',
+          thread_id: 'omt_theta_1',
+          msg_type: 'file',
+          create_time: String(baseNowMs + 25_000),
+          sender: { id: 'ou_zaber', sender_type: 'user', sender_name: 'Zaber' },
+          body: {
+            content: JSON.stringify({
+              file_key: 'file_v3_notes',
+              file_name: 'notes.pdf',
+            }),
+          },
+        },
+      ]);
+
+      const wakeRecovery = await runStartupCrashAndOfflineRecovery({
+        store,
+        runtime,
+        botSessions,
+        getClient: () => feishu.client,
+        activeProjectIds: ['theta'],
+        getBotOpenId: () => 'ou_bot_specovo',
+        getBotName: () => 'SpecOvO',
+        now: () => new Date(baseNowMs + 40_000),
+      });
+      expect(wakeRecovery.wokenBoundThreads).toBe(1);
+      expect(seenUserTexts).toHaveLength(3);
+      expect(seenUserTexts[2]).toContain(
+        '<attachment n="1" kind="file" original_name="notes.pdf" mime="application/pdf" bytes="4096"',
+      );
+      expect(seenUserTexts[2]).toContain('Extract action items from notes.pdf');
+      expect(store.readThreadPendingFiles('theta', 'thread_om_theta_root')).toBeUndefined();
     } finally {
       await botSessions.dispose();
       await botControl.close();
