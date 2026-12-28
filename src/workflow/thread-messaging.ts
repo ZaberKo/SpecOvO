@@ -597,6 +597,7 @@ export interface StreamOrchestratorTurnOptions<
   readonly projectId: string;
   readonly canonicalThreadId: string;
   readonly initialStatus?: string;
+  readonly showActivity?: boolean;
   readonly origin?: StreamingTurnOrigin;
   readonly orchestrator?: QuiescenceOrchestratorPort;
   readonly registry?: ThreadStreamingCardRegistry;
@@ -754,6 +755,7 @@ export async function streamOrchestratorTurnInThread<
     const lifecycleCallbacks = buildLifecycleCallbacks();
     const session = new StreamingReplyCardSession(options.client, {
       foldRegistry,
+      ...(options.showActivity !== undefined ? { showActivity: options.showActivity } : {}),
       ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
       ...(lifecycleCallbacks ? { lifecycleCallbacks } : {}),
@@ -761,6 +763,7 @@ export async function streamOrchestratorTurnInThread<
     const started = await session.start({
       replyToMessageId: anchorId,
       initialStatus: options.initialStatus ?? 'Thinking...',
+      ...(options.showActivity !== undefined ? { showActivity: options.showActivity } : {}),
       foldRegistry,
       ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
@@ -844,6 +847,7 @@ export async function streamOrchestratorTurnInThread<
     const lifecycleCallbacks = buildLifecycleCallbacks();
     const fresh = new StreamingReplyCardSession(options.client, {
       foldRegistry,
+      ...(options.showActivity !== undefined ? { showActivity: options.showActivity } : {}),
       stopActionPayload,
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
       ...(lifecycleCallbacks ? { lifecycleCallbacks } : {}),
@@ -851,6 +855,7 @@ export async function streamOrchestratorTurnInThread<
     const started = await fresh.start({
       replyToMessageId: anchorId,
       initialStatus: options.initialStatus ?? 'Thinking...',
+      ...(options.showActivity !== undefined ? { showActivity: options.showActivity } : {}),
       foldRegistry,
       stopActionPayload,
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
@@ -881,6 +886,9 @@ export async function streamOrchestratorTurnInThread<
       if (origin === 'mailbox' && existing && !existing.isClosed()) {
         if (options.pathRoots) {
           existing.setPathRoots(options.pathRoots);
+        }
+        if (options.showActivity !== undefined) {
+          existing.setShowActivity(options.showActivity);
         }
         orchestrator.setThreadTurnEventObserver(
           options.projectId,

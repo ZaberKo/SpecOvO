@@ -21,9 +21,11 @@ import {
 } from "../card-transport.js";
 import {
   escapeCardMarkdownText,
+  neutralizeNonFeishuMarkdownImages,
   updateCardKitWithSequenceRetry,
 } from "../schema-guard.js";
 import type { TextFoldLevelNumber } from "../textfold.js";
+import { ensureSpinnerImageKey } from "./spinner.js";
 import {
   buildStreamingReplyCard,
   resolveChildThinkingMarkdownId,
@@ -31,11 +33,17 @@ import {
   type StreamingReplyFoldRegistry,
 } from "./view.js";
 
+const MAX_DIRECT_ELEMENT_STREAM_BYTES = 24_000;
+
 export interface StreamingReplySessionStartParams {
   replyToMessageId?: string;
   chatId?: string;
   receiveOpenId?: string;
   initialStatus?: string;
+  /** Controls whether `Thinking` and `Tool` panels render (`true`, default) or use the animated waiting bar (`false`). */
+  showActivity?: boolean;
+  /** Optional pre-uploaded Feishu `img_key` for the animated spinner GIF. */
+  spinnerImgKey?: string;
   /** Optional host path roots used to normalize displayed tool paths cleanly. */
   pathRoots?: DisplayPathRoots;
   /** Optional callback payload enabling the running `[ Stop ]` interrupt button. */
@@ -177,6 +185,9 @@ export class StreamingReplyCardSession {
   private closed = false;
   private interrupted = false;
   private streamingModeActive = true;
+  private showActivity = true;
+  private spinnerImgKey?: string;
+  private lastPushedCardJson: string | null = null;
   private currentStatus?: string;
   private pathRoots?: DisplayPathRoots;
   private stopActionPayload?: Record<string, unknown>;
@@ -206,6 +217,8 @@ export class StreamingReplyCardSession {
     options?: {
       replyId?: string;
       foldRegistry?: StreamingReplyFoldRegistry;
+      showActivity?: boolean;
+      spinnerImgKey?: string;
       pathRoots?: DisplayPathRoots;
       stopActionPayload?: Record<string, unknown>;
       lifecycleCallbacks?: StreamingCardLifecycleCallbacks;
@@ -213,6 +226,10 @@ export class StreamingReplyCardSession {
   ) {
     this.client = client;
     this.replyId = options?.replyId ?? `sr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    if (options?.showActivity !== undefined) {
+      this.showActivity = options.showActivity;
+    }
+    this.spinnerImgKey = options?.spinnerImgKey;
     this.pathRoots = options?.pathRoots;
     this.stopActionPayload = options?.stopActionPayload;
     this.lifecycleCallbacks = options?.lifecycleCallbacks;
@@ -306,6 +323,14 @@ export class StreamingReplyCardSession {
     return this.streamingModeActive;
   }
 
+  getShowActivity(): boolean {
+    return this.showActivity;
+  }
+
+  setShowActivity(showActivity: boolean): void {
+    this.showActivity = showActivity;
+  }
+
   setPathRoots(roots: DisplayPathRoots | undefined): void {
     this.pathRoots = roots;
   }
@@ -323,6 +348,15 @@ export class StreamingReplyCardSession {
       };
     }
 
+    if (params.showActivity !== undefined) {
+      this.showActivity = params.showActivity;
+    }
+    if (params.spinnerImgKey !== undefined) {
+      this.spinnerImgKey = params.spinnerImgKey;
+    }
+    if (!this.showActivity && !this.spinnerImgKey) {
+      this.spinnerImgKey = await ensureSpinnerImageKey(this.client);
+    }
     if (params.pathRoots) {
       this.pathRoots = params.pathRoots;
     }
@@ -339,10 +373,13 @@ export class StreamingReplyCardSession {
       blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
       toolSteps: this.toolSteps,
       text: this.currentText,
+      showActivity: this.showActivity,
+      spinnerImgKey: this.spinnerImgKey,
       stopActionPayload: this.stopActionPayload,
       streamingMode: this.streamingModeActive,
       replyId: this.replyId,
     });
+    this.lastPushedCardJson = JSON.stringify(initialCard);
 
     const cardId = await createCardKitEntity(this.client, initialCard, "streaming reply card");
     this.cardId = cardId;
@@ -669,6 +706,8 @@ export class StreamingReplyCardSession {
       blocks,
       toolSteps: this.toolSteps,
       text: this.currentText,
+      showActivity: this.showActivity,
+      spinnerImgKey: this.spinnerImgKey,
       stopActionPayload: this.stopActionPayload,
       streamingMode: this.streamingModeActive,
       replyId: this.replyId,
@@ -850,10 +889,12 @@ export class StreamingReplyCardSession {
       { type: "thinking_start" | "thinking_delta" | "thinking_end" }
     >,
   ): Promise<void> {
-    if (event.type !== "thinking_delta") {
+    if (this.showActivity && event.type !== "thinking_delta") {
       this.clearPendingElementTimer();
     }
+    const blocksBefore = this.blocks.length;
     const target = this.resolveThinkingScopeTarget(event);
+    const createdImplicitSubagent = !this.showActivity && this.blocks.length !== blocksBefore;
     const key = this.resolveBlockKey(
       "thinking",
       event.streamId,
@@ -869,7 +910,9 @@ export class StreamingReplyCardSession {
         if (!this.thinkingStartMs.has(keyed.id)) {
           this.thinkingStartMs.set(keyed.id, Date.now());
         }
-        await this.enqueueStructuralCardUpdate();
+        if (this.showActivity || createdImplicitSubagent) {
+          await this.enqueueStructuralCardUpdate();
+        }
         return;
       }
       target.closeSiblings();
@@ -885,7 +928,9 @@ export class StreamingReplyCardSession {
         this.blocksByContentKey.set(key, block);
       }
       target.appendBlock(block);
-      await this.enqueueStructuralCardUpdate();
+      if (this.showActivity || createdImplicitSubagent) {
+        await this.enqueueStructuralCardUpdate();
+      }
       return;
     }
 
@@ -899,7 +944,9 @@ export class StreamingReplyCardSession {
     if (event.type === "thinking_delta") {
       let needsStructuralPush = false;
       if (!active) {
-        this.clearPendingElementTimer();
+        if (this.showActivity) {
+          this.clearPendingElementTimer();
+        }
         target.closeSiblings();
         const id = target.allocateId();
         this.thinkingStartMs.set(id, Date.now());
@@ -919,6 +966,12 @@ export class StreamingReplyCardSession {
         event.fullThinking !== undefined
           ? event.fullThinking
           : active.content + event.delta;
+      if (!this.showActivity) {
+        if (createdImplicitSubagent) {
+          await this.enqueueStructuralCardUpdate();
+        }
+        return;
+      }
       if (needsStructuralPush) {
         await this.enqueueStructuralCardUpdate();
       } else {
@@ -965,21 +1018,27 @@ export class StreamingReplyCardSession {
         }
       }
     }
-    await this.enqueueStructuralCardUpdate();
+    if (this.showActivity || createdImplicitSubagent) {
+      await this.enqueueStructuralCardUpdate();
+    }
   }
 
   private async handleToolStartEvent(
     event: Extract<StreamingTurnEvent, { type: "tool_start" }>,
   ): Promise<void> {
-    this.clearPendingElementTimer();
+    if (this.showActivity || isDownwardSubagentToolCall(event.toolName, event.subagentId)) {
+      this.clearPendingElementTimer();
+    }
     const effectiveRoots = event.pathRoots ?? this.pathRoots;
 
     if (event.subagentId) {
+      const blocksBefore = this.blocks.length;
       const subagent = this.findOrCreateSubagentForChildEvent({
         subagentId: event.subagentId,
         subagentDescription: event.subagentDescription,
         parentToolCallId: event.parentToolCallId,
       });
+      const createdImplicitSubagent = this.blocks.length !== blocksBefore;
       this.closeOpenSubagentThinking(subagent);
       const formatted = formatToolBlock({
         toolName: event.toolName,
@@ -996,7 +1055,9 @@ export class StreamingReplyCardSession {
         title: formatted.title,
         detailMarkdown: formatted.detailMarkdown,
       });
-      await this.enqueueStructuralCardUpdate();
+      if (this.showActivity || createdImplicitSubagent) {
+        await this.enqueueStructuralCardUpdate();
+      }
       return;
     }
 
@@ -1022,7 +1083,9 @@ export class StreamingReplyCardSession {
       title: formatted.title,
       detailMarkdown: formatted.detailMarkdown,
     });
-    await this.enqueueStructuralCardUpdate();
+    if (this.showActivity) {
+      await this.enqueueStructuralCardUpdate();
+    }
   }
 
   private async handleDownwardSubagentToolStart(
@@ -1081,15 +1144,19 @@ export class StreamingReplyCardSession {
   private async handleToolEndEvent(
     event: Extract<StreamingTurnEvent, { type: "tool_end" }>,
   ): Promise<void> {
-    this.clearPendingElementTimer();
+    if (this.showActivity || isDownwardSubagentToolCall(event.toolName, event.subagentId)) {
+      this.clearPendingElementTimer();
+    }
     const effectiveRoots = event.pathRoots ?? this.pathRoots;
 
     if (event.subagentId) {
+      const blocksBefore = this.blocks.length;
       const subagent = this.findOrCreateSubagentForChildEvent({
         subagentId: event.subagentId,
         subagentDescription: event.subagentDescription,
         parentToolCallId: event.parentToolCallId,
       });
+      const createdImplicitSubagent = this.blocks.length !== blocksBefore;
       const status: "done" | "error" = event.isError ? "error" : "done";
       const formatted = formatToolBlock({
         toolName: event.toolName,
@@ -1125,7 +1192,9 @@ export class StreamingReplyCardSession {
           durationMs: event.durationMs,
         });
       }
-      await this.enqueueStructuralCardUpdate();
+      if (this.showActivity || createdImplicitSubagent) {
+        await this.enqueueStructuralCardUpdate();
+      }
       return;
     }
 
@@ -1169,7 +1238,9 @@ export class StreamingReplyCardSession {
         durationMs: event.durationMs,
       });
     }
-    await this.enqueueStructuralCardUpdate();
+    if (this.showActivity) {
+      await this.enqueueStructuralCardUpdate();
+    }
   }
 
   private async handleDownwardSubagentToolEnd(
@@ -1429,6 +1500,9 @@ export class StreamingReplyCardSession {
     }
     this.currentStatus = clean;
     this.toolSteps.push(clean);
+    if (!this.showActivity) {
+      return;
+    }
 
     await this.enqueueWrite(async () => {
       if (!this.cardId || this.closed) {
@@ -1461,6 +1535,10 @@ export class StreamingReplyCardSession {
       return;
     }
     this.currentText = sanitized;
+    if (!this.showActivity) {
+      void this.enqueueStructuralCardUpdate().catch(() => undefined);
+      return;
+    }
     this.scheduleElementContentPush("reply_content", sanitized, minIntervalMs);
   }
 
@@ -1479,6 +1557,10 @@ export class StreamingReplyCardSession {
       return;
     }
     this.currentText = nextText;
+    if (!this.showActivity) {
+      await this.enqueueStructuralCardUpdate();
+      return;
+    }
     await this.pushElementContent("reply_content", nextText || " ");
   }
 
@@ -1491,12 +1573,17 @@ export class StreamingReplyCardSession {
         return;
       }
 
-      if (!this.streamingModeActive) {
+      const safeContent = neutralizeNonFeishuMarkdownImages(content) || " ";
+      if (
+        !this.streamingModeActive ||
+        Buffer.byteLength(safeContent, "utf8") > MAX_DIRECT_ELEMENT_STREAM_BYTES
+      ) {
         const fallbackCard = this.buildLiveStreamingCard();
         await this.pushFullCardUpdate(fallbackCard);
         return;
       }
 
+      this.lastPushedCardJson = null;
       let failedStreamingPush = false;
       this.sequence += 1;
       try {
@@ -1506,7 +1593,7 @@ export class StreamingReplyCardSession {
             element_id: elementId,
           },
           data: {
-            content: content || " ",
+            content: safeContent,
             sequence: this.sequence,
             uuid: `stream_${this.cardId}_${this.sequence}`,
           },
@@ -1567,7 +1654,7 @@ export class StreamingReplyCardSession {
         }
       }
 
-      await this.pushFullCardUpdate(finalCard);
+      await this.pushFullCardUpdate(finalCard, { force: true });
     });
   }
 
@@ -1606,6 +1693,8 @@ export class StreamingReplyCardSession {
       blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
       toolSteps: this.toolSteps,
       text: this.currentText,
+      showActivity: this.showActivity,
+      spinnerImgKey: this.spinnerImgKey,
       replyId: this.replyId,
     });
 
@@ -1665,6 +1754,8 @@ export class StreamingReplyCardSession {
       blocks: this.blocks.length > 0 ? this.snapshotBlocks() : undefined,
       toolSteps: this.toolSteps,
       text: this.currentText,
+      showActivity: this.showActivity,
+      spinnerImgKey: this.spinnerImgKey,
       replyId: this.replyId,
     });
 
@@ -1699,8 +1790,15 @@ export class StreamingReplyCardSession {
     };
   }
 
-  private async pushFullCardUpdate(card: CardKitV2Card): Promise<void> {
+  private async pushFullCardUpdate(
+    card: CardKitV2Card,
+    options?: { readonly force?: boolean },
+  ): Promise<void> {
     if (!this.cardId) {
+      return;
+    }
+    const serialized = JSON.stringify(card);
+    if (!options?.force && this.lastPushedCardJson === serialized) {
       return;
     }
     const cardId = this.cardId;
@@ -1715,6 +1813,7 @@ export class StreamingReplyCardSession {
       uuidPrefix: `upd_${cardId.replace(/[^a-zA-Z0-9]/g, "").slice(-12)}`,
       errorContext: `CardKit update failed for "${cardId}"`,
     });
+    this.lastPushedCardJson = serialized;
     try {
       this.lifecycleCallbacks?.onStreamSequenceUpdated?.({
         cardId,

@@ -488,6 +488,7 @@ export interface CardKitV2Img {
   img_key: string;
   alt?: CardKitV2PlainText;
   scale_type?: "crop_center" | "crop_top" | "fit_horizontal";
+  size?: string;
   preview?: boolean;
   corner_radius?: string;
 }

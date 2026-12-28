@@ -24,7 +24,13 @@ export {
   type StreamingReplySessionStartParams,
 } from "./streaming/session.js";
 export {
+  ensureSpinnerImageKey,
+  getSpinnerGifBuffer,
+} from "./streaming/spinner.js";
+export {
   buildStreamingReplyCard,
+  CARD_COALESCE_BYTE_THRESHOLD,
+  CARD_COALESCE_TAG_THRESHOLD,
   defaultStreamingReplyFoldRegistry,
   handleStreamingReplyFoldAction,
   STREAMING_CARD_ACTIONS,

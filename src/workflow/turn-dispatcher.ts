@@ -290,6 +290,13 @@ export class WorkflowTurnDispatcher {
           )
         : undefined);
 
+    let showActivity = true;
+    try {
+      showActivity = this.deps.store.resolveEffectiveConfig(project.name).workflow.showActivity;
+    } catch {
+      // Fall back to default `true` if global baseline config is uninitialized in isolated unit tests.
+    }
+
     const result = await streamOrchestratorTurnInThread({
       client: this.deps.getClient(project.name),
       replyToMessageId: input.replyToMessageId,
@@ -298,6 +305,7 @@ export class WorkflowTurnDispatcher {
       specovoHome: this.deps.store.homeDir,
       chatId: effectiveChatId,
       ...(this.deps.getBotName?.() ? { botName: this.deps.getBotName() } : {}),
+      showActivity,
       origin: input.origin,
       orchestrator: this.deps.orchestrator,
       registry: this.deps.streamingCards,

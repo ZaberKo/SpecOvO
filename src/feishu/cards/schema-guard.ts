@@ -19,6 +19,30 @@ export class CardSchemaViolationError extends Error {
   }
 }
 
+const VALID_FEISHU_IMG_KEY_RE = /^img_v\d+_[A-Za-z0-9_-]+$/;
+
+/**
+ * Neutralizes Markdown image syntax `![alt](target)` inside CardKit 2.0 `{ tag: "markdown" }`
+ * content whenever `target` is NOT a valid Feishu `img_v*` key (including inside fenced code
+ * previews such as `write review-acceptance.md`), preventing Feishu CardKit server rejections
+ * (`ErrMsg: card contains invalid image keys;`).
+ */
+export function neutralizeNonFeishuMarkdownImages(raw: string): string {
+  if (!raw.includes("![")) {
+    return raw;
+  }
+  return raw.replace(
+    /!\[([^\]\r\n]*)\]\(([^)\r\n]*)\)/g,
+    (full, _alt: string, rawTarget: string) => {
+      const targetToken = rawTarget.trim().split(/\s+/)[0] ?? "";
+      if (VALID_FEISHU_IMG_KEY_RE.test(targetToken)) {
+        return full;
+      }
+      return `!\u200B${full.slice(1)}`;
+    },
+  );
+}
+
 /**
  * Escape untrusted plain text before interpolating into Feishu CardKit `markdown` blocks
  * so external input cannot inject HTML/CardKit tags (`<at>`, `<font>`, `<script>`, etc.).

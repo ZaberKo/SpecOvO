@@ -4,13 +4,16 @@ import {
   formatDuration,
   stripRawDiffWalls,
   type StreamingSubagentBlock,
+  type StreamingTextBlock,
   type StreamingThinkingBlock,
   type StreamingToolBlock,
   type StreamingTurnBlock,
 } from "../../../storage/turn-events.js";
 import type {
+  CardKitV2Button,
   CardKitV2Card,
   CardKitV2CollapsiblePanel,
+  CardKitV2Column,
   CardKitV2Element,
   CardKitV2NonFormElement,
   FeishuCardActionResponse,
@@ -18,8 +21,10 @@ import type {
 } from "../../types.js";
 import {
   assertValidCardV2Schema,
+  buildStandardIcon,
   countCardKitTagNodes,
   escapeCardMarkdownText,
+  neutralizeNonFeishuMarkdownImages,
 } from "../schema-guard.js";
 import type { TextFoldLevelNumber } from "../textfold.js";
 
@@ -43,6 +48,14 @@ export interface StreamingReplyCardState {
   /** Legacy step descriptions kept for backward compatibility when `blocks` is omitted. */
   toolSteps?: string[];
   text: string;
+  /**
+   * Controls whether `Thinking` and `Tool` execution panels are rendered (`true`, default)
+   * or hidden behind an animated spinning waiting bar (`false`) while preserving
+   * conversational text and `Subagent` `prompt`/`summary` dialogue.
+   */
+  showActivity?: boolean;
+  /** Optional uploaded Feishu `img_key` for the animated transparent circular spinner GIF. */
+  spinnerImgKey?: string;
   /** Optional callback payload enabling the running `[ Stop ]` interrupt button while `phase === "streaming"`. */
   stopActionPayload?: Record<string, unknown>;
   /** Marks a card finalized via user `[ Stop ]` interruption. */
@@ -58,10 +71,14 @@ export interface StreamingReplyCardState {
   replyId?: string;
 }
 
-const MAX_SUBAGENT_PROMPT_CHARS = 360;
-const MAX_COALESCED_LOG_CHARS = 3200;
-const CARD_COALESCE_TAG_THRESHOLD = 185;
-const STOP_BUTTON_TAG_NODES = 4;
+const DEFAULT_EARLIER_STEPS_LOG_CHARS = 3200;
+export const CARD_COALESCE_TAG_THRESHOLD = 185;
+/**
+ * Feishu CardKit JSON 2.0 rejects serialized card payloads exceeding `30 KB`
+ * (`30,720` bytes, error `200860: card over max size;`). Keeping total serialized
+ * card bytes `<= 27,000` leaves > 3.7 KB safety headroom for outer config & metadata.
+ */
+export const CARD_COALESCE_BYTE_THRESHOLD = 27_000;
 const VALID_STREAM_ELEMENT_ID_RE = /^(?:thk|tl|txt)_[0-9]+$/;
 const VALID_SUBAGENT_PANEL_ID_RE = /^sa_[0-9]+$/;
 const VALID_SUBAGENT_CHILD_THK_ID_RE = /^sa_thk_([0-9]+)$/;
@@ -73,6 +90,13 @@ function summarizeCardPreview(text: string, fallback: string): string {
     return fallback;
   }
   return singleLine.length <= 60 ? singleLine : `${singleLine.slice(0, 57)}...`;
+}
+
+function maybeBoundField(raw: string, maxFieldChars?: number): string {
+  if (maxFieldChars === undefined) {
+    return raw;
+  }
+  return boundSectionText(raw, maxFieldChars);
 }
 
 function buildTraceCollapsiblePanel(params: {
@@ -203,24 +227,188 @@ function claimUniqueId(
   }
 }
 
-function buildCompactChildLogMarkdown(
-  foldedChildren: readonly (StreamingThinkingBlock | StreamingToolBlock)[],
-): string {
-  const lines: string[] = [`**Earlier steps (${foldedChildren.length})**`];
-  for (const child of foldedChildren) {
-    if (child.kind === "thinking") {
-      const header = formatThinkingHeader(child);
-      const preview = clipSingleLine(child.content, 90);
-      lines.push(
-        preview
-          ? `- ${escapeCardMarkdownText(header)} — ${escapeCardMarkdownText(preview)}`
-          : `- ${escapeCardMarkdownText(header)}`,
-      );
-    } else {
-      lines.push(`- ${escapeCardMarkdownText(child.title)}`);
+type CoalesceableStepBlock =
+  | StreamingThinkingBlock
+  | StreamingToolBlock
+  | StreamingSubagentBlock
+  | StreamingTextBlock;
+
+/**
+ * Reusable collapsed-by-default (`expanded: false`) 1-line `collapsible_panel`
+ * (`Earlier steps (N)`) shared across both root `Orchestrator` and child `Subagent`
+ * levels so folded progress takes a single row identical to `Thought` and `Tool` bars.
+ */
+function buildEarlierStepsPanel(params: {
+  readonly panelElementId: string;
+  readonly markdownElementId: string;
+  readonly steps: readonly CoalesceableStepBlock[];
+  readonly maxLogChars: number;
+}): CardKitV2CollapsiblePanel {
+  let content: string;
+  if (params.maxLogChars <= 0) {
+    content = "_(Earlier steps omitted to fit Feishu card size limit.)_";
+  } else {
+    const lines: string[] = [];
+    for (const step of params.steps) {
+      if (step.kind === "thinking") {
+        const header = formatThinkingHeader(step);
+        const preview = clipSingleLine(step.content, 90);
+        lines.push(
+          preview
+            ? `- ${escapeCardMarkdownText(header)} — ${escapeCardMarkdownText(preview)}`
+            : `- ${escapeCardMarkdownText(header)}`,
+        );
+      } else if (step.kind === "tool") {
+        lines.push(`- ${escapeCardMarkdownText(step.title)}`);
+      } else if (step.kind === "subagent") {
+        const { title } = formatSubagentHeader(step);
+        const summaryPreview = step.summary
+          ? clipSingleLine(stripRawDiffWalls(step.summary), 90)
+          : "";
+        lines.push(
+          summaryPreview
+            ? `- ${escapeCardMarkdownText(title)} — ${escapeCardMarkdownText(summaryPreview)}`
+            : `- ${escapeCardMarkdownText(title)}`,
+        );
+      } else {
+        const textPreview = clipSingleLine(stripRawDiffWalls(step.content), 90);
+        if (textPreview) {
+          lines.push(`- ${escapeCardMarkdownText(textPreview)}`);
+        }
+      }
     }
+    const joined = lines.join("\n");
+    content = neutralizeNonFeishuMarkdownImages(
+      boundSectionText(joined, params.maxLogChars),
+    );
   }
-  return boundSectionText(lines.join("\n"), MAX_COALESCED_LOG_CHARS);
+
+  return buildTraceCollapsiblePanel({
+    panelElementId: params.panelElementId,
+    title: `Earlier steps (${params.steps.length})`,
+    expanded: false,
+    elements: [
+      {
+        tag: "markdown",
+        element_id: params.markdownElementId,
+        text_size: "notation",
+        content: content || " ",
+      },
+    ],
+  });
+}
+
+function buildSpinnerVisualElement(params: {
+  readonly elementId: string;
+  readonly spinnerImgKey?: string;
+}): CardKitV2NonFormElement {
+  const cleanKey = params.spinnerImgKey?.trim();
+  if (cleanKey) {
+    return {
+      tag: "img",
+      element_id: params.elementId,
+      img_key: cleanKey,
+      scale_type: "crop_center",
+      size: "16px 16px",
+      preview: false,
+    };
+  }
+  return buildStandardIcon("loading_outlined", {
+    elementId: params.elementId,
+    size: "14px 14px",
+    color: "indigo",
+  });
+}
+
+function buildStopButtonElement(
+  stopActionPayload: Record<string, unknown>,
+): CardKitV2Button {
+  return {
+    tag: "button",
+    element_id: "str_stop_btn",
+    type: "default",
+    size: "tiny",
+    text: {
+      tag: "plain_text",
+      content: "Stop",
+    },
+    behaviors: [
+      {
+        type: "callback",
+        value: {
+          ...stopActionPayload,
+          action: STREAMING_CARD_ACTIONS.STOP,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Reusable horizontal spinning waiting bar (`[ ⟳ Working… ]`, plus inline `[ Stop ]`
+ * when used as the root turn footer with `rowElementId: "str_stop_row"`).
+ */
+function buildWaitingActivityRow(params: {
+  readonly rowElementId: string;
+  readonly iconElementId: string;
+  readonly textElementId: string;
+  readonly spinnerImgKey?: string;
+  readonly stopActionPayload?: Record<string, unknown>;
+  readonly statusLabel?: string;
+}): CardKitV2NonFormElement {
+  const label = params.statusLabel?.trim() || "Working…";
+  const columns: CardKitV2Column[] = [
+    {
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      elements: [
+        buildSpinnerVisualElement({
+          elementId: params.iconElementId,
+          spinnerImgKey: params.spinnerImgKey,
+        }),
+      ],
+    },
+    {
+      tag: "column",
+      width: "weighted",
+      weight: 1,
+      vertical_align: "center",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: params.textElementId,
+          text_size: "notation",
+          content: `<font color='grey'>${escapeCardMarkdownText(label)}</font>`,
+        },
+      ],
+    },
+  ];
+
+  if (params.stopActionPayload) {
+    columns.push({
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      horizontal_align: "right",
+      elements: [buildStopButtonElement(params.stopActionPayload)],
+    });
+  }
+
+  return {
+    tag: "column_set",
+    element_id: params.rowElementId,
+    flex_mode: "none",
+    horizontal_spacing: "small",
+    columns,
+  };
+}
+
+interface BlockRenderTuning {
+  readonly showActivity: boolean;
+  readonly spinnerImgKey?: string;
+  readonly earlierStepsLogMaxChars: number;
+  readonly maxFieldChars?: number;
 }
 
 function renderSubagentBlock(
@@ -228,6 +416,7 @@ function renderSubagentBlock(
   isStreamingPhase: boolean,
   foldedChildIndices: ReadonlySet<number> | undefined,
   alloc: RenderIdAllocator,
+  tuning: BlockRenderTuning,
 ): CardKitV2CollapsiblePanel {
   const preferredPanelId = VALID_SUBAGENT_PANEL_ID_RE.test(block.id)
     ? block.id
@@ -238,73 +427,138 @@ function renderSubagentBlock(
     "sa",
     () => alloc.subagentCounter++,
   );
-  const saSuffix = panelId.startsWith("sa_") ? panelId.slice(3) : String(alloc.subagentCounter++);
+  const saSuffix = panelId.startsWith("sa_")
+    ? panelId.slice(3)
+    : String(alloc.subagentCounter++);
   const style = formatSubagentHeader(block);
 
   const innerElements: CardKitV2NonFormElement[] = [];
+  let hasPromptElement = false;
 
   if (block.prompt?.trim()) {
-    const compactPrompt = boundSectionText(block.prompt.trim(), MAX_SUBAGENT_PROMPT_CHARS);
-    innerElements.push({
-      tag: "markdown",
-      element_id: claimUniqueId(alloc, `sa_p_${saSuffix}`, "sa_p", () => alloc.subagentCounter++),
-      text_size: "notation",
-      content: escapeCardMarkdownText(compactPrompt),
-    });
-  }
-
-  const foldedChildren: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
-  const visibleChildren: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
-  for (let i = 0; i < block.children.length; i += 1) {
-    const child = block.children[i]!;
-    if (foldedChildIndices?.has(i)) {
-      foldedChildren.push(child);
-    } else {
-      visibleChildren.push(child);
-    }
-  }
-
-  if (foldedChildren.length > 0) {
+    const promptBody = maybeBoundField(block.prompt.trim(), tuning.maxFieldChars);
     innerElements.push({
       tag: "markdown",
       element_id: claimUniqueId(
         alloc,
-        `sa_col_${saSuffix}`,
-        "sa_col",
+        `sa_p_${saSuffix}`,
+        "sa_p",
         () => alloc.subagentCounter++,
       ),
       text_size: "notation",
-      content: buildCompactChildLogMarkdown(foldedChildren),
+      content: neutralizeNonFeishuMarkdownImages(escapeCardMarkdownText(promptBody)),
     });
+    hasPromptElement = true;
   }
 
-  for (const child of visibleChildren) {
-    if (child.kind === "thinking") {
-      const safeContent = escapeCardMarkdownText(child.content);
-      if (!isStreamingPhase && !safeContent.trim()) {
+  let hasMiddleActivityElements = false;
+
+  if (tuning.showActivity) {
+    const foldedChildren: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
+    const visibleChildren: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
+    for (let i = 0; i < block.children.length; i += 1) {
+      const child = block.children[i]!;
+      if (foldedChildIndices?.has(i)) {
+        foldedChildren.push(child);
+      } else {
+        visibleChildren.push(child);
+      }
+    }
+
+    if (foldedChildren.length > 0) {
+      const colPanelId = claimUniqueId(
+        alloc,
+        `sa_col_${saSuffix}`,
+        "sa_col",
+        () => alloc.subagentCounter++,
+      );
+      const colMdId = claimUniqueId(
+        alloc,
+        `sa_cm_${saSuffix}`,
+        "sa_cm",
+        () => alloc.subagentCounter++,
+      );
+      innerElements.push(
+        buildEarlierStepsPanel({
+          panelElementId: colPanelId,
+          markdownElementId: colMdId,
+          steps: foldedChildren,
+          maxLogChars: tuning.earlierStepsLogMaxChars,
+        }),
+      );
+      hasMiddleActivityElements = true;
+    }
+
+    for (const child of visibleChildren) {
+      if (child.kind === "thinking") {
+        const boundedThinking = maybeBoundField(child.content, tuning.maxFieldChars);
+        const safeContent = neutralizeNonFeishuMarkdownImages(
+          escapeCardMarkdownText(boundedThinking),
+        );
+        if (!isStreamingPhase && !safeContent.trim()) {
+          continue;
+        }
+        const preferredChildPanel = VALID_SUBAGENT_CHILD_THK_ID_RE.test(child.id)
+          ? child.id
+          : undefined;
+        const childPanelId = claimUniqueId(
+          alloc,
+          preferredChildPanel,
+          "sa_thk",
+          () => alloc.childCounter++,
+        );
+        const childBodyId = claimUniqueId(
+          alloc,
+          resolveChildThinkingMarkdownId(childPanelId),
+          "sa_tm",
+          () => alloc.childCounter++,
+        );
+        innerElements.push(
+          buildTraceCollapsiblePanel({
+            panelElementId: childPanelId,
+            title: formatThinkingHeader(child),
+            expanded: isStreamingPhase && child.status === "streaming",
+            borderColor: "grey",
+            cornerRadius: "6px",
+            headerBackgroundColor: "grey",
+            elements: [
+              {
+                tag: "markdown",
+                element_id: childBodyId,
+                text_size: "notation",
+                content: safeContent || " ",
+              },
+            ],
+          }),
+        );
+        hasMiddleActivityElements = true;
         continue;
       }
-      const preferredChildPanel = VALID_SUBAGENT_CHILD_THK_ID_RE.test(child.id)
+
+      const preferredToolPanel = VALID_SUBAGENT_CHILD_TL_ID_RE.test(child.id)
         ? child.id
         : undefined;
       const childPanelId = claimUniqueId(
         alloc,
-        preferredChildPanel,
-        "sa_thk",
+        preferredToolPanel,
+        "sa_tl",
         () => alloc.childCounter++,
       );
       const childBodyId = claimUniqueId(
         alloc,
-        resolveChildThinkingMarkdownId(childPanelId),
-        "sa_tm",
+        resolveChildToolMarkdownId(childPanelId),
+        "sa_lm",
         () => alloc.childCounter++,
+      );
+      const toolBody = neutralizeNonFeishuMarkdownImages(
+        maybeBoundField(child.detailMarkdown, tuning.maxFieldChars),
       );
       innerElements.push(
         buildTraceCollapsiblePanel({
           panelElementId: childPanelId,
-          title: formatThinkingHeader(child),
-          expanded: isStreamingPhase && child.status === "streaming",
-          borderColor: "grey",
+          title: child.title,
+          expanded: isStreamingPhase && child.status === "running",
+          borderColor: child.status === "error" ? "red" : "grey",
           cornerRadius: "6px",
           headerBackgroundColor: "grey",
           elements: [
@@ -312,52 +566,60 @@ function renderSubagentBlock(
               tag: "markdown",
               element_id: childBodyId,
               text_size: "notation",
-              content: safeContent || " ",
+              content: toolBody || " ",
             },
           ],
         }),
       );
-      continue;
+      hasMiddleActivityElements = true;
     }
-
-    const preferredToolPanel = VALID_SUBAGENT_CHILD_TL_ID_RE.test(child.id)
-      ? child.id
-      : undefined;
-    const childPanelId = claimUniqueId(
+  } else if (isStreamingPhase && block.status === "running") {
+    const rowId = claimUniqueId(
       alloc,
-      preferredToolPanel,
-      "sa_tl",
-      () => alloc.childCounter++,
+      `sa_wt_${saSuffix}`,
+      "sa_wt",
+      () => alloc.subagentCounter++,
     );
-    const childBodyId = claimUniqueId(
+    const iconId = claimUniqueId(
       alloc,
-      resolveChildToolMarkdownId(childPanelId),
-      "sa_lm",
-      () => alloc.childCounter++,
+      `sa_wi_${saSuffix}`,
+      "sa_wi",
+      () => alloc.subagentCounter++,
+    );
+    const txtId = claimUniqueId(
+      alloc,
+      `sa_wm_${saSuffix}`,
+      "sa_wm",
+      () => alloc.subagentCounter++,
     );
     innerElements.push(
-      buildTraceCollapsiblePanel({
-        panelElementId: childPanelId,
-        title: child.title,
-        expanded: isStreamingPhase && child.status === "running",
-        borderColor: child.status === "error" ? "red" : "grey",
-        cornerRadius: "6px",
-        headerBackgroundColor: "grey",
-        elements: [
-          {
-            tag: "markdown",
-            element_id: childBodyId,
-            text_size: "notation",
-            content: child.detailMarkdown || " ",
-          },
-        ],
+      buildWaitingActivityRow({
+        rowElementId: rowId,
+        iconElementId: iconId,
+        textElementId: txtId,
+        spinnerImgKey: tuning.spinnerImgKey,
       }),
     );
+    hasMiddleActivityElements = true;
   }
 
   if (block.summary?.trim()) {
     const cleanedSummary = stripRawDiffWalls(block.summary.trim());
     if (cleanedSummary) {
+      if (hasPromptElement && !hasMiddleActivityElements) {
+        innerElements.push({
+          tag: "hr",
+          element_id: claimUniqueId(
+            alloc,
+            `sa_hr_${saSuffix}`,
+            "sa_hr",
+            () => alloc.subagentCounter++,
+          ),
+        });
+      }
+      const summaryBody = neutralizeNonFeishuMarkdownImages(
+        maybeBoundField(cleanedSummary, tuning.maxFieldChars),
+      );
       innerElements.push({
         tag: "markdown",
         element_id: claimUniqueId(
@@ -367,7 +629,7 @@ function renderSubagentBlock(
           () => alloc.subagentCounter++,
         ),
         text_size: "notation",
-        content: cleanedSummary,
+        content: summaryBody,
       });
     }
   }
@@ -407,9 +669,20 @@ function renderTurnBlock(
   isStreamingPhase: boolean,
   foldedChildIndices: ReadonlySet<number> | undefined,
   alloc: RenderIdAllocator,
+  tuning: BlockRenderTuning,
 ): CardKitV2Element | null {
   if (block.kind === "subagent") {
-    return renderSubagentBlock(block, isStreamingPhase, foldedChildIndices, alloc);
+    return renderSubagentBlock(
+      block,
+      isStreamingPhase,
+      foldedChildIndices,
+      alloc,
+      tuning,
+    );
+  }
+
+  if (!tuning.showActivity && (block.kind === "thinking" || block.kind === "tool")) {
+    return null;
   }
 
   const prefix =
@@ -425,7 +698,10 @@ function renderTurnBlock(
   );
 
   if (block.kind === "thinking") {
-    const safeContent = escapeCardMarkdownText(block.content);
+    const boundedThinking = maybeBoundField(block.content, tuning.maxFieldChars);
+    const safeContent = neutralizeNonFeishuMarkdownImages(
+      escapeCardMarkdownText(boundedThinking),
+    );
     if (!isStreamingPhase && !safeContent.trim()) {
       return null;
     }
@@ -457,6 +733,9 @@ function renderTurnBlock(
       "p_tl",
       () => alloc.rootCounter++,
     );
+    const toolBody = neutralizeNonFeishuMarkdownImages(
+      maybeBoundField(block.detailMarkdown, tuning.maxFieldChars),
+    );
     return buildTraceCollapsiblePanel({
       panelElementId: panelId,
       title: block.title,
@@ -467,7 +746,7 @@ function renderTurnBlock(
           tag: "markdown",
           element_id: bodyId,
           text_size: "notation",
-          content: block.detailMarkdown || " ",
+          content: toolBody || " ",
         },
       ],
     });
@@ -477,78 +756,43 @@ function renderTurnBlock(
   if (!isStreamingPhase && !cleaned) {
     return null;
   }
+  const textBody = neutralizeNonFeishuMarkdownImages(
+    maybeBoundField(cleaned, tuning.maxFieldChars),
+  );
   return {
     tag: "markdown",
     element_id: bodyId,
-    content: cleaned || " ",
+    content: textBody || " ",
   };
 }
 
-type CoalesceableRootBlock =
-  | StreamingThinkingBlock
-  | StreamingToolBlock
-  | StreamingSubagentBlock;
+function buildElementsFromBlocks(params: {
+  readonly rawBlocks: readonly StreamingTurnBlock[];
+  readonly isStreaming: boolean;
+  readonly showActivity: boolean;
+  readonly spinnerImgKey?: string;
+  readonly reservedFooterTagNodes: number;
+  readonly reservedFooterBytes: number;
+}): CardKitV2Element[] {
+  const {
+    rawBlocks,
+    isStreaming,
+    showActivity,
+    spinnerImgKey,
+    reservedFooterTagNodes,
+    reservedFooterBytes,
+  } = params;
 
-function buildCoalescedTracePanel(
-  blocks: readonly CoalesceableRootBlock[],
-): CardKitV2CollapsiblePanel {
-  const sections: string[] = [];
-  for (const block of blocks) {
-    if (block.kind === "thinking") {
-      const header = formatThinkingHeader(block);
-      const body = escapeCardMarkdownText(block.content).trim();
-      sections.push(
-        body
-          ? `**${escapeCardMarkdownText(header)}**\n\n${body}`
-          : `**${escapeCardMarkdownText(header)}**`,
-      );
-    } else if (block.kind === "tool") {
-      const body = block.detailMarkdown.trim();
-      sections.push(
-        body
-          ? `**${escapeCardMarkdownText(block.title)}**\n\n${body}`
-          : `**${escapeCardMarkdownText(block.title)}**`,
-      );
-    } else {
-      const { title } = formatSubagentHeader(block);
-      const subParts: string[] = [`**${escapeCardMarkdownText(title)}**`];
-      if (block.children.length > 0) {
-        subParts.push(buildCompactChildLogMarkdown(block.children));
-      }
-      if (block.summary?.trim()) {
-        const cleaned = stripRawDiffWalls(block.summary.trim());
-        if (cleaned) {
-          subParts.push(cleaned);
-        }
-      }
-      sections.push(subParts.join("\n\n"));
-    }
-  }
-  const combined = boundSectionText(sections.join("\n\n---\n\n"), MAX_COALESCED_LOG_CHARS * 2);
-  return buildTraceCollapsiblePanel({
-    panelElementId: "trace_col",
-    title: `Earlier trace (${blocks.length} ${blocks.length === 1 ? "step" : "steps"})`,
-    expanded: false,
-    elements: [
-      {
-        tag: "markdown",
-        element_id: "trace_col_md",
-        text_size: "notation",
-        content: combined || " ",
-      },
-    ],
-  });
-}
-
-function buildElementsFromBlocks(
-  rawBlocks: readonly StreamingTurnBlock[],
-  isStreaming: boolean,
-  reservedFooterTagNodes = 0,
-): CardKitV2Element[] {
   const tagCeiling = Math.max(20, CARD_COALESCE_TAG_THRESHOLD - reservedFooterTagNodes);
+  const byteCeiling = Math.max(
+    4_000,
+    CARD_COALESCE_BYTE_THRESHOLD - reservedFooterBytes - 600,
+  );
   const foldedChildrenByBlock = new Map<number, Set<number>>();
-  const coalescedRoot: CoalesceableRootBlock[] = [];
+  const coalescedRoot: CoalesceableStepBlock[] = [];
   const keptRootIndices = new Set<number>(rawBlocks.map((_, idx) => idx));
+  let earlierStepsLogMaxChars = DEFAULT_EARLIER_STEPS_LOG_CHARS;
+  let maxFieldChars: number | undefined;
 
   const renderCurrent = (): CardKitV2Element[] => {
     const alloc: RenderIdAllocator = {
@@ -557,11 +801,24 @@ function buildElementsFromBlocks(
       subagentCounter: 0,
       childCounter: 0,
     };
+    const tuning: BlockRenderTuning = {
+      showActivity,
+      spinnerImgKey,
+      earlierStepsLogMaxChars,
+      maxFieldChars,
+    };
     const out: CardKitV2Element[] = [];
     if (coalescedRoot.length > 0) {
       alloc.usedIds.add("trace_col");
       alloc.usedIds.add("trace_col_md");
-      out.push(buildCoalescedTracePanel(coalescedRoot));
+      out.push(
+        buildEarlierStepsPanel({
+          panelElementId: "trace_col",
+          markdownElementId: "trace_col_md",
+          steps: coalescedRoot,
+          maxLogChars: earlierStepsLogMaxChars,
+        }),
+      );
     }
     for (let i = 0; i < rawBlocks.length; i += 1) {
       if (!keptRootIndices.has(i)) {
@@ -572,6 +829,7 @@ function buildElementsFromBlocks(
         isStreaming,
         foldedChildrenByBlock.get(i),
         alloc,
+        tuning,
       );
       if (rendered) {
         out.push(rendered);
@@ -581,8 +839,11 @@ function buildElementsFromBlocks(
   };
 
   let elements = renderCurrent();
-  const fitsBudget = (): boolean =>
+  const fitsTagBudget = (): boolean =>
     countCardKitTagNodes({ body: { elements } }) <= tagCeiling;
+  const fitsByteBudget = (): boolean =>
+    Buffer.byteLength(JSON.stringify(elements), "utf8") <= byteCeiling;
+  const fitsBudget = (): boolean => fitsTagBudget() && fitsByteBudget();
 
   if (fitsBudget()) {
     return elements;
@@ -597,58 +858,64 @@ function buildElementsFromBlocks(
     set.add(childIdx);
   };
 
-  for (let i = 0; i < rawBlocks.length; i += 1) {
-    const block = rawBlocks[i]!;
-    if (block.kind !== "subagent" || block.status === "running") {
-      continue;
-    }
-    for (let c = 0; c < block.children.length; c += 1) {
-      if (block.children[c]!.status !== "done") {
+  // Level 1: Completed child steps inside completed (`status !== "running"`) Subagent panels.
+  if (showActivity) {
+    for (let i = 0; i < rawBlocks.length; i += 1) {
+      const block = rawBlocks[i]!;
+      if (block.kind !== "subagent" || block.status === "running") {
         continue;
       }
-      foldChild(i, c);
-      elements = renderCurrent();
-      if (fitsBudget()) {
-        return elements;
+      for (let c = 0; c < block.children.length; c += 1) {
+        if (block.children[c]!.status !== "done") {
+          continue;
+        }
+        foldChild(i, c);
+        elements = renderCurrent();
+        if (fitsBudget()) {
+          return elements;
+        }
       }
     }
-  }
 
-  for (let i = 0; i < rawBlocks.length; i += 1) {
-    const block = rawBlocks[i]!;
-    if (block.kind !== "subagent" || block.status !== "running") {
-      continue;
-    }
-    for (let c = 0; c < block.children.length; c += 1) {
-      if (block.children[c]!.status !== "done") {
+    // Level 2 (Swapped ahead of running Subagent): Completed top-level Orchestrator Thinking & Tool blocks.
+    for (let i = 0; i < rawBlocks.length; i += 1) {
+      if (!keptRootIndices.has(i)) {
         continue;
       }
-      foldChild(i, c);
-      elements = renderCurrent();
-      if (fitsBudget()) {
-        return elements;
+      const block = rawBlocks[i]!;
+      if (
+        (block.kind === "thinking" && block.status === "done") ||
+        (block.kind === "tool" && block.status === "done")
+      ) {
+        coalescedRoot.push(block);
+        keptRootIndices.delete(i);
+        elements = renderCurrent();
+        if (fitsBudget()) {
+          return elements;
+        }
+      }
+    }
+
+    // Level 3 (Swapped after completed root blocks): Completed child steps inside currently `running` Subagent panels.
+    for (let i = 0; i < rawBlocks.length; i += 1) {
+      const block = rawBlocks[i]!;
+      if (block.kind !== "subagent" || block.status !== "running") {
+        continue;
+      }
+      for (let c = 0; c < block.children.length; c += 1) {
+        if (block.children[c]!.status !== "done") {
+          continue;
+        }
+        foldChild(i, c);
+        elements = renderCurrent();
+        if (fitsBudget()) {
+          return elements;
+        }
       }
     }
   }
 
-  for (let i = 0; i < rawBlocks.length; i += 1) {
-    if (!keptRootIndices.has(i)) {
-      continue;
-    }
-    const block = rawBlocks[i]!;
-    if (
-      (block.kind === "thinking" && block.status === "done") ||
-      (block.kind === "tool" && block.status === "done")
-    ) {
-      coalescedRoot.push(block);
-      keptRootIndices.delete(i);
-      elements = renderCurrent();
-      if (fitsBudget()) {
-        return elements;
-      }
-    }
-  }
-
+  // Level 4: Completed (`status !== "running"`) Subagent outer panels into root `Earlier steps (N)`.
   for (let i = 0; i < rawBlocks.length; i += 1) {
     if (!keptRootIndices.has(i)) {
       continue;
@@ -664,26 +931,29 @@ function buildElementsFromBlocks(
     }
   }
 
-  for (let i = 0; i < rawBlocks.length; i += 1) {
-    if (!keptRootIndices.has(i)) {
-      continue;
-    }
-    const block = rawBlocks[i]!;
-    if (block.kind !== "subagent") {
-      continue;
-    }
-    for (let c = 0; c < block.children.length; c += 1) {
-      const child = block.children[c]!;
-      if (child.status === "streaming" || child.status === "running") {
+  // Level 5a: Remaining non-active errored child steps and earlier root trace/subagent blocks.
+  if (showActivity) {
+    for (let i = 0; i < rawBlocks.length; i += 1) {
+      if (!keptRootIndices.has(i)) {
         continue;
       }
-      if (foldedChildrenByBlock.get(i)?.has(c)) {
+      const block = rawBlocks[i]!;
+      if (block.kind !== "subagent") {
         continue;
       }
-      foldChild(i, c);
-      elements = renderCurrent();
-      if (fitsBudget()) {
-        return elements;
+      for (let c = 0; c < block.children.length; c += 1) {
+        const child = block.children[c]!;
+        if (child.status === "streaming" || child.status === "running") {
+          continue;
+        }
+        if (foldedChildrenByBlock.get(i)?.has(c)) {
+          continue;
+        }
+        foldChild(i, c);
+        elements = renderCurrent();
+        if (fitsBudget()) {
+          return elements;
+        }
       }
     }
   }
@@ -707,6 +977,49 @@ function buildElementsFromBlocks(
     }
   }
 
+  // Extreme tag-count guard (e.g. > 180 separate root blocks): coalesce oldest root blocks until tags fit.
+  if (!fitsTagBudget()) {
+    for (let i = 0; i < rawBlocks.length - 1; i += 1) {
+      if (!keptRootIndices.has(i)) {
+        continue;
+      }
+      coalescedRoot.push(rawBlocks[i]!);
+      keptRootIndices.delete(i);
+      elements = renderCurrent();
+      if (fitsTagBudget()) {
+        break;
+      }
+    }
+  }
+
+  if (fitsBudget()) {
+    return elements;
+  }
+
+  // Level 5b (Byte-size safety fallback): Trim folded `Earlier steps (N)` inner logs first
+  // before touching any active Subagent dialogue or reply prose.
+  for (const logCap of [1200, 360, 0]) {
+    earlierStepsLogMaxChars = logCap;
+    elements = renderCurrent();
+    if (fitsBudget()) {
+      return elements;
+    }
+  }
+
+  // Final byte-size fallback when individual remaining blocks alone exceed Feishu's 30 KB limit.
+  const dynamicFloor = Math.max(
+    180,
+    Math.floor(byteCeiling / Math.max(3, keptRootIndices.size * 4)),
+  );
+  const candidateCaps = [12_000, 6_000, 3_000, 1_500, 800, 360, dynamicFloor];
+  for (const cap of candidateCaps) {
+    maxFieldChars = cap;
+    elements = renderCurrent();
+    if (fitsBudget()) {
+      return elements;
+    }
+  }
+
   return elements;
 }
 
@@ -724,27 +1037,7 @@ function buildStopActionRow(
         tag: "column",
         width: "auto",
         vertical_align: "center",
-        elements: [
-          {
-            tag: "button",
-            element_id: "str_stop_btn",
-            type: "default",
-            size: "tiny",
-            text: {
-              tag: "plain_text",
-              content: "Stop",
-            },
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  ...stopActionPayload,
-                  action: STREAMING_CARD_ACTIONS.STOP,
-                },
-              },
-            ],
-          },
-        ],
+        elements: [buildStopButtonElement(stopActionPayload)],
       },
     ],
   };
@@ -752,6 +1045,7 @@ function buildStopActionRow(
 
 function resolvePreviewSummary(state: StreamingReplyCardState): string {
   const isStreaming = state.phase === "streaming";
+  const showActivity = state.showActivity !== false;
   const fallback = isStreaming
     ? "[Generating...]"
     : state.interrupted
@@ -773,7 +1067,7 @@ function resolvePreviewSummary(state: StreamingReplyCardState): string {
       if (b.kind === "subagent") {
         return summarizeCardPreview(formatSubagentHeader(b).title, fallback);
       }
-      if (isStreaming) {
+      if (showActivity && isStreaming) {
         if (b.kind === "tool") {
           return summarizeCardPreview(b.title, fallback);
         }
@@ -785,7 +1079,7 @@ function resolvePreviewSummary(state: StreamingReplyCardState): string {
   }
 
   const cleaned = stripRawDiffWalls(state.text);
-  const source = cleaned || state.currentStatus || "";
+  const source = cleaned || (showActivity ? state.currentStatus || "" : "");
   return summarizeCardPreview(source, fallback);
 }
 
@@ -797,18 +1091,47 @@ export function buildStreamingReplyCard(
   state: StreamingReplyCardState,
 ): CardKitV2Card {
   const isStreaming = state.phase === "streaming";
+  const showActivity = state.showActivity !== false;
   const effectiveStreamingMode = state.streamingMode ?? isStreaming;
   const includeStopButton = isStreaming && state.stopActionPayload !== undefined;
+
+  let footerElement: CardKitV2Element | undefined;
+  if (!showActivity && isStreaming) {
+    footerElement = buildWaitingActivityRow({
+      rowElementId: "str_stop_row",
+      iconElementId: "str_wait_ico",
+      textElementId: "str_wait_txt",
+      spinnerImgKey: state.spinnerImgKey,
+      ...(includeStopButton && state.stopActionPayload
+        ? { stopActionPayload: state.stopActionPayload }
+        : {}),
+    });
+  } else if (includeStopButton && state.stopActionPayload) {
+    footerElement = buildStopActionRow(state.stopActionPayload);
+  }
+
+  const reservedFooterTagNodes = footerElement
+    ? countCardKitTagNodes(footerElement)
+    : 0;
+  const reservedFooterBytes = footerElement
+    ? Buffer.byteLength(JSON.stringify(footerElement), "utf8")
+    : 0;
+
   let elements: CardKitV2Element[] = [];
 
   if (state.blocks && state.blocks.length > 0) {
-    elements = buildElementsFromBlocks(
-      state.blocks,
+    elements = buildElementsFromBlocks({
+      rawBlocks: state.blocks,
       isStreaming,
-      includeStopButton ? STOP_BUTTON_TAG_NODES : 0,
-    );
-    if (elements.length === 0) {
-      const fallbackText = stripRawDiffWalls(state.text);
+      showActivity,
+      spinnerImgKey: state.spinnerImgKey,
+      reservedFooterTagNodes,
+      reservedFooterBytes,
+    });
+    if (elements.length === 0 && (!isStreaming || showActivity)) {
+      const fallbackText = neutralizeNonFeishuMarkdownImages(
+        stripRawDiffWalls(state.text),
+      );
       elements.push({
         tag: "markdown",
         element_id: "txt_0",
@@ -817,15 +1140,35 @@ export function buildStreamingReplyCard(
           (isStreaming ? " " : state.interrupted ? "_(Stopped)_" : "_(No content)_"),
       });
     }
+  } else if (!showActivity) {
+    const cleaned = neutralizeNonFeishuMarkdownImages(
+      boundSectionText(stripRawDiffWalls(state.text), 20_000),
+    );
+    if (cleaned) {
+      elements.push({
+        tag: "markdown",
+        element_id: "reply_content",
+        content: cleaned,
+      });
+    } else if (!isStreaming) {
+      elements.push({
+        tag: "markdown",
+        element_id: "reply_content",
+        content: state.interrupted ? "_(Stopped)_" : "_(No content)_",
+      });
+    }
   } else {
     const toolSteps = state.toolSteps ?? [];
     if (toolSteps.length > 0) {
       const headerTitle = isStreaming
         ? state.currentStatus?.trim() || toolSteps[toolSteps.length - 1] || "Working..."
         : `Completed ${toolSteps.length} ${toolSteps.length === 1 ? "step" : "steps"}`;
-      const stepLines = toolSteps
-        .map((step, idx) => `${idx + 1}. ${escapeCardMarkdownText(step)}`)
-        .join("\n");
+      const stepLines = boundSectionText(
+        toolSteps
+          .map((step, idx) => `${idx + 1}. ${escapeCardMarkdownText(step)}`)
+          .join("\n"),
+        DEFAULT_EARLIER_STEPS_LOG_CHARS,
+      );
       elements.push(
         buildTraceCollapsiblePanel({
           panelElementId: "thinking_panel",
@@ -836,7 +1179,7 @@ export function buildStreamingReplyCard(
               tag: "markdown",
               element_id: "thinking_steps",
               text_size: "notation",
-              content: stepLines,
+              content: neutralizeNonFeishuMarkdownImages(stepLines),
             },
           ],
         }),
@@ -850,7 +1193,9 @@ export function buildStreamingReplyCard(
       });
     }
 
-    const cleaned = stripRawDiffWalls(state.text);
+    const cleaned = neutralizeNonFeishuMarkdownImages(
+      boundSectionText(stripRawDiffWalls(state.text), 20_000),
+    );
     elements.push({
       tag: "markdown",
       element_id: "reply_content",
@@ -860,8 +1205,8 @@ export function buildStreamingReplyCard(
     });
   }
 
-  if (includeStopButton && state.stopActionPayload) {
-    elements.push(buildStopActionRow(state.stopActionPayload));
+  if (footerElement) {
+    elements.push(footerElement);
   }
 
   const card: CardKitV2Card = {

@@ -1,3 +1,4 @@
+import { loadImage } from "@napi-rs/canvas";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createAssistantMessageEventStream,
@@ -9,10 +10,21 @@ import { withStreamingTurnObserver } from "../../../src/agents/orchestrator.js";
 import {
   assertValidCardV2Schema,
   buildStreamingReplyCard,
+  CARD_COALESCE_BYTE_THRESHOLD,
+  countCardKitTagNodes,
+  ensureSpinnerImageKey,
+  formatToolBlock,
+  getSpinnerGifBuffer,
+  MAX_CARDKIT_V2_TAG_NODES,
   sealZombieStreamingCard,
   StreamingReplyCardSession,
 } from "../../../src/feishu/cards/index.js";
-import type { StreamingTurnEvent } from "../../../src/feishu/cards/streaming-card.js";
+import type {
+  StreamingSubagentBlock,
+  StreamingToolBlock,
+  StreamingTurnBlock,
+  StreamingTurnEvent,
+} from "../../../src/feishu/cards/streaming-card.js";
 import type {
   CardKitV2Card,
   CardKitV2CollapsiblePanel,
@@ -690,5 +702,413 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(elementUpdates[0]?.elementId).toBe("str_stop_row");
     expect(elementUpdates[0]?.element).toContain("Interrupted by service restart");
     expect(zombieMockInPlace.updatedCards.has("card_zombie_inplace")).toBe(false);
+  });
+
+  it("renders Subagent prompts untruncated, unifies Earlier steps (N) as a collapsed 1-line panel, folds completed root blocks before running Subagent steps, neutralizes non-Feishu Markdown images, and enforces <= 27 KB UTF-8 payload budget", () => {
+    const longSubagentPrompt = Array.from(
+      { length: 30 },
+      (_, idx) => `Requirement #${idx + 1}: verify fulltext search indexing, keyboard navigation, and accessibility markers without clipping.`,
+    ).join("\n");
+    expect(longSubagentPrompt.length).toBeGreaterThan(2000);
+
+    // 1. Under budget: 2000+ char Subagent prompt renders 100% untruncated & non-img_v* ![alt](path) is neutralized
+    const writeTool = formatToolBlock({
+      toolName: "write",
+      arguments: {
+        path: "review-acceptance.md",
+        content: "# Acceptance\n\n1. Verified search.\n![Search results](./slide-fulltext-search-r6-results.png)\n![Valid key](img_v3_0238_valid_key_1)",
+      },
+      status: "done",
+      outputText: "Wrote file.",
+      durationMs: 12,
+    });
+
+    const underBudgetCard = buildStreamingReplyCard({
+      phase: "streaming",
+      blocks: [
+        {
+          id: "tl_0",
+          kind: "tool",
+          toolCallId: "tc_write_md",
+          toolName: "write",
+          status: "done",
+          title: writeTool.title,
+          detailMarkdown: writeTool.detailMarkdown,
+          durationMs: 12,
+        },
+        {
+          id: "sa_0",
+          kind: "subagent",
+          subagentId: "k9m2xp",
+          description: "Implement course search",
+          prompt: longSubagentPrompt,
+          status: "running",
+          children: [],
+        },
+      ],
+      text: "",
+      stopActionPayload: { projectId: "evoclass_viewer", threadId: "omt_1" },
+    });
+    assertValidCardV2Schema(underBudgetCard);
+    const underBudgetJson = JSON.stringify(underBudgetCard);
+    expect(underBudgetJson).toContain("Requirement #30: verify fulltext search indexing");
+    expect(underBudgetJson).not.toContain("more lines)");
+    // Non-img_v* Markdown image syntax is neutralized with \u200B so Feishu CardKit never throws "card contains invalid image keys"
+    expect(underBudgetJson).not.toContain("![Search results](./slide-fulltext-search-r6-results.png)");
+    expect(underBudgetJson).toContain("!\\u200b[Search results](./slide-fulltext-search-r6-results.png)".replace("\\u200b", JSON.stringify("\u200B").slice(1, -1)));
+    // Valid Feishu img_v3_* key remains untouched
+    expect(underBudgetJson).toContain("![Valid key](img_v3_0238_valid_key_1)");
+
+    // 2. Swapped Level 2 before Level 3: 24 completed root blocks + running Subagent with 20 completed + 1 active child
+    // Raw tags: 24 * 4 (96) + 4 (sa) + 1 (prompt) + 21 * 4 (84) + 4 (stop) = 189 > 185 threshold.
+    // Level 2 MUST fold completed root blocks into `trace_col` ("Earlier steps (N)") BEFORE touching running Subagent children!
+    const makeTool = (idPrefix: string, idx: number, status: "done" | "running"): StreamingToolBlock => ({
+      id: `${idPrefix}_${idx}`,
+      kind: "tool",
+      toolCallId: `call_${idPrefix}_${idx}`,
+      toolName: "bash",
+      status,
+      title: `${status === "running" ? "⋯" : "✓"} $ echo ${idPrefix}-${idx}`,
+      detailMarkdown: `\`\`\`text\n${idPrefix}-${idx}\n\`\`\``,
+      durationMs: 10,
+    });
+
+    const rootSetupBlocks: StreamingTurnBlock[] = Array.from({ length: 24 }, (_, idx) =>
+      makeTool("root", idx, "done"),
+    );
+    const runningSubagentModerate: StreamingSubagentBlock = {
+      id: "sa_0",
+      kind: "subagent",
+      subagentId: "r7n4q1",
+      description: "Verify search in Chromium",
+      prompt: "Run live browser suite",
+      status: "running",
+      children: [
+        ...Array.from({ length: 20 }, (_, idx) => makeTool("sa_tl", idx, "done")),
+        makeTool("sa_tl", 99, "running"),
+      ],
+    };
+
+    const level2Card = buildStreamingReplyCard({
+      phase: "streaming",
+      blocks: [...rootSetupBlocks, runningSubagentModerate],
+      text: "",
+      stopActionPayload: { projectId: "evoclass_viewer", threadId: "omt_2" },
+    });
+    assertValidCardV2Schema(level2Card);
+    const rootEarlierPanel = level2Card.body.elements[0] as CardKitV2CollapsiblePanel;
+    expect(rootEarlierPanel.tag).toBe("collapsible_panel");
+    expect(rootEarlierPanel.element_id).toBe("trace_col");
+    expect(rootEarlierPanel.expanded).toBe(false);
+    expect(rootEarlierPanel.header.title.content).toMatch(/^Earlier steps \(\d+\)$/);
+
+    const saPanelLevel2 = level2Card.body.elements.find(
+      (el) => el.tag === "collapsible_panel" && el.element_id === "sa_0",
+    ) as CardKitV2CollapsiblePanel;
+    expect(saPanelLevel2.expanded).toBe(true);
+    // Zero child steps inside the running Subagent were folded yet!
+    expect(
+      saPanelLevel2.elements.some(
+        (el) =>
+          el.tag === "collapsible_panel" &&
+          el.header.title.content.startsWith("Earlier steps"),
+      ),
+    ).toBe(false);
+    expect(
+      saPanelLevel2.elements.filter((el) => el.tag === "collapsible_panel"),
+    ).toHaveLength(21);
+
+    // 3. Level 3: When the running Subagent itself has 48 child steps, its older children fold into
+    // the exact same reusable 1-line collapsed `collapsible_panel` (`Earlier steps (N)`, `expanded: false`)!
+    const runningSubagentLarge: StreamingSubagentBlock = {
+      ...runningSubagentModerate,
+      children: [
+        ...Array.from({ length: 47 }, (_, idx) => makeTool("sa_tl", idx, "done")),
+        makeTool("sa_tl", 99, "running"),
+      ],
+    };
+    const level3Card = buildStreamingReplyCard({
+      phase: "streaming",
+      blocks: [...rootSetupBlocks, runningSubagentLarge],
+      text: "",
+      stopActionPayload: { projectId: "evoclass_viewer", threadId: "omt_3" },
+    });
+    assertValidCardV2Schema(level3Card);
+    const saPanelLevel3 = level3Card.body.elements.find(
+      (el) => el.tag === "collapsible_panel" && el.element_id === "sa_0",
+    ) as CardKitV2CollapsiblePanel;
+    const childEarlierPanel = saPanelLevel3.elements.find(
+      (el) =>
+        el.tag === "collapsible_panel" &&
+        el.header.title.content.startsWith("Earlier steps ("),
+    ) as CardKitV2CollapsiblePanel | undefined;
+    expect(childEarlierPanel).toBeDefined();
+    expect(childEarlierPanel?.tag).toBe("collapsible_panel");
+    expect(childEarlierPanel?.expanded).toBe(false);
+
+    // 4. 30 KB UTF-8 Byte-Ceiling Protection (even with multi-byte CJK blocks > 60 KB raw UTF-8)
+    const hugeCjkChunk = "这是一段非常详细的中文架构推理与验证输出日志，用于测试飞书卡片三十千字节体积上限保护。\n".repeat(
+      450,
+    );
+    expect(Buffer.byteLength(hugeCjkChunk, "utf8")).toBeGreaterThan(45_000);
+    const oversizedCard = buildStreamingReplyCard({
+      phase: "completed",
+      blocks: [
+        {
+          id: "thk_0",
+          kind: "thinking",
+          status: "done",
+          content: hugeCjkChunk,
+          durationMs: 1200,
+        },
+        {
+          id: "sa_0",
+          kind: "subagent",
+          subagentId: "z9y8x7",
+          description: "深度分析与回归验证",
+          prompt: hugeCjkChunk,
+          status: "done",
+          children: [],
+          summary: hugeCjkChunk,
+          durationMs: 5400,
+        },
+        {
+          id: "txt_0",
+          kind: "text",
+          status: "done",
+          content: "已完成所有模块分析与修复，详见上方汇报。",
+        },
+      ],
+      text: "已完成所有模块分析与修复，详见上方汇报。",
+    });
+    assertValidCardV2Schema(oversizedCard);
+    expect(countCardKitTagNodes(oversizedCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+    const serializedBytes = Buffer.byteLength(JSON.stringify(oversizedCard), "utf8");
+    expect(serializedBytes).toBeLessThanOrEqual(CARD_COALESCE_BYTE_THRESHOLD);
+    expect(serializedBytes).toBeLessThan(30_720);
+    expect(JSON.stringify(oversizedCard)).toContain("已完成所有模块分析与修复");
+  });
+
+  it("encodes a valid 48x48 animated transparent GIF89a spinner and supports showActivity: false waiting-bar mode with cached img_key upload and zero hidden-event API churn", async () => {
+    // 1. Real Skia decoder verification of getSpinnerGifBuffer()
+    const gifBuf = getSpinnerGifBuffer();
+    expect(gifBuf.subarray(0, 6).toString("ascii")).toBe("GIF89a");
+    expect(gifBuf[gifBuf.length - 1]).toBe(0x3b);
+    expect(gifBuf.includes(Buffer.from("NETSCAPE2.0", "ascii"))).toBe(true);
+    expect(gifBuf.length).toBeLessThan(4096);
+    const decoded = await loadImage(gifBuf);
+    expect(decoded.width).toBe(48);
+    expect(decoded.height).toBe(48);
+
+    // 2. StreamingReplyCardSession with showActivity: false + im.v1.image.create caching
+    const mock = createMockStreamingClient();
+    const imageCreateSpy = vi.fn(async (payload: { data: { image_type: string; image: Buffer } }) => {
+      expect(payload.data.image_type).toBe("message");
+      expect(payload.data.image.subarray(0, 6).toString("ascii")).toBe("GIF89a");
+      return { code: 0, data: { image_key: "img_v3_0238_spinner_cached" } };
+    });
+    (mock.client.im as unknown as { v1: { image: { create: typeof imageCreateSpy } } }).v1 = {
+      image: { create: imageCreateSpy },
+    };
+
+    const key1 = await ensureSpinnerImageKey(mock.client);
+    const key2 = await ensureSpinnerImageKey(mock.client);
+    expect(key1).toBe("img_v3_0238_spinner_cached");
+    expect(key2).toBe("img_v3_0238_spinner_cached");
+    expect(imageCreateSpy).toHaveBeenCalledTimes(1);
+
+    const session = new StreamingReplyCardSession(mock.client, {
+      showActivity: false,
+      stopActionPayload: { scope: "bound_group", projectId: "evoclass_viewer", threadId: "omt_v1" },
+    });
+    const started = await session.start({
+      replyToMessageId: "om_viewer_1",
+      initialStatus: "Thinking...",
+    });
+    expect(imageCreateSpy).toHaveBeenCalledTimes(1);
+
+    // Initial card has strictly 1 top-level element: the steady horizontal waiting footer (`str_stop_row`)
+    const initialCard = mock.createdCards.get(started.cardId)!;
+    assertValidCardV2Schema(initialCard);
+    expect(initialCard.body.elements).toHaveLength(1);
+    expect(initialCard.body.elements[0]?.element_id).toBe("str_stop_row");
+    expect(JSON.stringify(initialCard)).toContain("img_v3_0238_spinner_cached");
+    expect(JSON.stringify(initialCard)).toContain("Working…");
+    expect(JSON.stringify(initialCard)).toContain("str_stop_btn");
+
+    const updatesBeforeHiddenActivity = (mock.updatedCards.get(started.cardId) ?? []).length;
+    const streamsBeforeHiddenActivity = mock.streamedElements.length;
+
+    // Hidden Orchestrator Thinking & Tool calls must NOT trigger redundant card.update or cardElement.content calls!
+    await session.handleTurnEvent({
+      type: "thinking_start",
+      streamId: "s_hide_1",
+      contentIndex: 0,
+    });
+    await session.handleTurnEvent({
+      type: "thinking_delta",
+      streamId: "s_hide_1",
+      contentIndex: 0,
+      delta: "Internal reasoning hidden in viewer group",
+      fullThinking: "Internal reasoning hidden in viewer group",
+    });
+    await session.handleTurnEvent({
+      type: "thinking_end",
+      streamId: "s_hide_1",
+      contentIndex: 0,
+      content: "Internal reasoning hidden in viewer group",
+      durationMs: 220,
+    });
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_hide_1",
+      toolName: "bash",
+      arguments: { command: "git status --short" },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_hide_1",
+      toolName: "bash",
+      arguments: { command: "git status --short" },
+      outputText: "M src/app.ts",
+      isError: false,
+      durationMs: 35,
+    });
+
+    expect((mock.updatedCards.get(started.cardId) ?? []).length).toBe(updatesBeforeHiddenActivity);
+    expect(mock.streamedElements.length).toBe(streamsBeforeHiddenActivity);
+
+    // Orchestrator speaks, then spawns Subagent `k9m2xp`
+    await session.handleTurnEvent({
+      type: "text_start",
+      streamId: "s_hide_2",
+      contentIndex: 0,
+    });
+    await session.handleTurnEvent({
+      type: "text_end",
+      streamId: "s_hide_2",
+      contentIndex: 0,
+      content: "先派 Subagent 检查全文检索实现。",
+    });
+
+    const fullTaskPrompt =
+      "请完整检查全文检索模块的快捷键、无障碍焦点恢复以及移动端抽屉互斥行为，不要遗漏边界条件。".repeat(10);
+    await session.handleTurnEvent({
+      type: "subagent_start",
+      subagentId: "k9m2xp",
+      description: "检查全文检索实现",
+      prompt: fullTaskPrompt,
+    });
+
+    const liveDuringSubagent = mock.updatedCards.get(started.cardId)?.at(-1)!;
+    assertValidCardV2Schema(liveDuringSubagent);
+    const liveDuringSubagentJson = JSON.stringify(liveDuringSubagent);
+    // Zero Thinking or Tool panels
+    expect(liveDuringSubagentJson).not.toContain("git status --short");
+    expect(liveDuringSubagentJson).not.toContain("Internal reasoning hidden");
+    // Both the running Subagent's inner spinner (`sa_wi_0`) AND the steady bottom footer (`str_wait_ico`) are rendered!
+    expect(liveDuringSubagentJson).toContain('"element_id":"sa_wi_0"');
+    expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ico"');
+    expect(liveDuringSubagentJson).toContain(fullTaskPrompt);
+
+    // Hidden child Thinking & Tool events inside running Subagent also produce ZERO extra card.update calls!
+    const updatesAfterSubagentStart = (mock.updatedCards.get(started.cardId) ?? []).length;
+    await session.handleTurnEvent({
+      type: "thinking_start",
+      subagentId: "k9m2xp",
+      streamId: "sa_s1",
+      contentIndex: 0,
+    });
+    await session.handleTurnEvent({
+      type: "thinking_end",
+      subagentId: "k9m2xp",
+      streamId: "sa_s1",
+      contentIndex: 0,
+      content: "Subagent internal thought",
+      durationMs: 110,
+    });
+    await session.handleTurnEvent({
+      type: "tool_start",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_1",
+      toolName: "read",
+      arguments: { path: "src/search.ts" },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_1",
+      toolName: "read",
+      arguments: { path: "src/search.ts" },
+      outputText: "export function search() {}",
+      isError: false,
+      durationMs: 18,
+    });
+    expect((mock.updatedCards.get(started.cardId) ?? []).length).toBe(updatesAfterSubagentStart);
+
+    // Subagent finishes and Orchestrator completes final reply
+    await session.handleTurnEvent({
+      type: "subagent_end",
+      subagentId: "k9m2xp",
+      status: "done",
+      summary: "检查完毕：快捷键、焦点恢复和抽屉互斥均符合预期。",
+      durationMs: 4200,
+    });
+    await session.handleTurnEvent({
+      type: "text_start",
+      streamId: "s_hide_3",
+      contentIndex: 0,
+    });
+    await session.handleTurnEvent({
+      type: "text_end",
+      streamId: "s_hide_3",
+      contentIndex: 0,
+      content: "Subagent 已核实完毕，可以进入验收。",
+    });
+
+    const completedCard = await session.complete("Subagent 已核实完毕，可以进入验收。");
+    assertValidCardV2Schema(completedCard);
+    const completedJson = JSON.stringify(completedCard);
+    // All spinners, Stop button, and Thinking/Tool traces are gone; conversational text + collapsed Subagent dialogue remain!
+    expect(completedJson).not.toContain("img_v3_0238_spinner_cached");
+    expect(completedJson).not.toContain("Working…");
+    expect(completedJson).not.toContain("str_stop_btn");
+    expect(completedJson).not.toContain("src/search.ts");
+    expect(completedCard.body.elements).toHaveLength(3);
+    expect(completedCard.body.elements[0]?.tag).toBe("markdown");
+    const completedSa = completedCard.body.elements[1] as CardKitV2CollapsiblePanel;
+    expect(completedSa.tag).toBe("collapsible_panel");
+    expect(completedSa.expanded).toBe(false);
+    expect(completedSa.header.title.content).toContain("✓ Subagent k9m2xp · 检查全文检索实现");
+    // Prompt and summary inside collapsed Subagent are separated by an `hr` divider
+    expect(completedSa.elements.map((el) => el.tag)).toEqual(["markdown", "hr", "markdown"]);
+    expect(completedCard.body.elements[2]?.tag).toBe("markdown");
+
+    // Pure Q&A turn without Subagents under showActivity: false finishes with strictly 1 clean markdown element
+    const qaCard = buildStreamingReplyCard({
+      phase: "completed",
+      showActivity: false,
+      blocks: [
+        { id: "thk_0", kind: "thinking", status: "done", content: "Hidden", durationMs: 100 },
+        {
+          id: "tl_0",
+          kind: "tool",
+          toolCallId: "tc_1",
+          toolName: "read",
+          status: "done",
+          title: "✓ read README.md",
+          detailMarkdown: "`README.md`",
+          durationMs: 10,
+        },
+        { id: "txt_0", kind: "text", status: "done", content: "直接返回干净的最终回答。" },
+      ],
+      text: "直接返回干净的最终回答。",
+    });
+    assertValidCardV2Schema(qaCard);
+    expect(qaCard.body.elements).toHaveLength(1);
+    expect(qaCard.body.elements[0]).toMatchObject({
+      tag: "markdown",
+      content: "直接返回干净的最终回答。",
+    });
   });
 });

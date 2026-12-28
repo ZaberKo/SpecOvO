@@ -631,7 +631,7 @@ describe("Authentic TextFold AST Engine & pi-Style Multi-Block StreamingReplyCar
     expect(firstPanel.tag).toBe("collapsible_panel");
     expect(firstPanel.element_id).toBe("trace_col");
     expect(firstPanel.expanded).toBe(false);
-    expect(firstPanel.header.title.content).toMatch(/^Earlier trace \(\d+ steps\)$/);
+    expect(firstPanel.header.title.content).toMatch(/^Earlier steps \(\d+\)$/);
 
     // Earlier content is preserved inside the coalesced trace panel, not discarded!
     const serialized = JSON.stringify(card);
