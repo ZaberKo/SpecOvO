@@ -1,0 +1,3 @@
+# Tasks — `refine-thread-context-lookup-prompts`
+
+- [ ] 1.1 Update `buildOrchestratorSystemPrompt` and `buildGenericSubagentSystemPrompt` in `src/agents/prompts.ts` (wiring `threadDurableDirPath` / `threadId` from `src/agents/orchestrator.ts` and `src/agents/subagent-runner.ts`), keep `buildGlobalAdminDmSystemPrompt` free of `durable/` lookup instructions, and add behavioral unit assertions in `tests/agents/subagents.test.ts` verifying current-thread encoded `durable/<base64url(threadId)>` injection, removal of self-thread `feishuThreadAnchor` interpolation from `+threads-messages-list --thread`, `node`/`jq` base64-image filtering rules, external `lark-cli --as bot` guidance, and DM prompt isolation.
