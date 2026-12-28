@@ -25,7 +25,7 @@ import {
   type StreamingTurnEvent,
 } from '../../src/agents/index.js';
 import { runGit } from '../../src/execution/index.js';
-import { SpecovoStore } from '../../src/storage/index.js';
+import { SpecovoStore, encodeDurableSessionKey } from '../../src/storage/index.js';
 
 describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents Mailbox (maxDepth=1)', () => {
   let tempRoot: string;
@@ -160,6 +160,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     let observedOrchTools: string[] = [];
     let observedOrchSystemPrompt = '';
     let observedSubagentTools: string[] = [];
+    let observedSubagentSystemPrompt = '';
     let observedSubagentFirstUser = '';
     let observedEmptyStatus = '';
     let observedSpawnOutput = '';
@@ -223,6 +224,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
       subCall += 1;
       if (subCall === 1) {
         observedSubagentTools = extracted.toolNames;
+        observedSubagentSystemPrompt = extracted.promptText;
         const firstUser = ctx.messages.find((m) => m.role === 'user');
         observedSubagentFirstUser = JSON.stringify(firstUser ?? '');
         return fauxAssistantMessage(
@@ -278,7 +280,16 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
       'web_search',
       'write',
     ]);
+    const expectedExportThreadDurableDir = path.join(
+      specovoHome,
+      'projects',
+      'proj-alpha',
+      'durable',
+      encodeDurableSessionKey('omt_export_thread_1', 'threadId'),
+    );
     expect(observedOrchSystemPrompt).toContain('<available_skills>');
+    expect(observedOrchSystemPrompt).toContain(expectedExportThreadDurableDir);
+    expect(observedOrchSystemPrompt).not.toContain('--thread omt_export_thread_1');
     expect(observedEmptyStatus).toContain('[]');
     expect(SHORT_AGENT_ID_PATTERN.test(spawnedChildId)).toBe(true);
     expect(turn1.spawnedAsyncSubagentId).toBe(spawnedChildId);
@@ -286,6 +297,9 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
 
     releaseSubBash();
     await completionDone;
+
+    expect(observedSubagentSystemPrompt).toContain(expectedExportThreadDurableDir);
+    expect(observedSubagentSystemPrompt).toContain('Current sub-thread: `omt_export_thread_1`');
 
     expect(observedSubagentTools).toEqual([
       'bash',
