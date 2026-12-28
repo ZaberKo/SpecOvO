@@ -13,11 +13,15 @@ import type { PendingThreadFileItem } from "../../storage/pending-thread-files.j
 import { createAndReplyCard } from "../cards/card-transport.js";
 import {
   assertValidCardV2Schema,
+  buildLinearContainer,
   escapeCardMarkdownText,
+  formatMarkdownTextTag,
   updateCardKitWithSequenceRetry,
 } from "../cards/schema-guard.js";
 import type {
   CardKitV2Card,
+  CardKitV2NonFormElement,
+  CardKitV2TagColor,
   FeishuAttachmentSourceType,
   FeishuSdkClient,
   ParsedFeishuAttachmentRef,
@@ -1056,39 +1060,141 @@ export function formatQueuedFileByteSize(bytes: number): string {
   return `${(safeBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
 }
 
-function formatInlineCodeFilename(rawName: string): string {
-  const cleaned = rawName.replace(/[\r\n\t]+/g, " ").replace(/`/g, "'").trim() || "file";
-  return `\`${escapeCardMarkdownText(cleaned)}\``;
+const MAX_VISIBLE_QUEUED_FILE_ROWS = 24;
+
+export type QueuedFilesReceiptPhase = "waiting" | "attached";
+
+function escapeProportionalFilenameForCardMarkdown(rawName: string): string {
+  const singleLine = rawName.replace(/[\r\n\t]+/g, " ").trim() || "file";
+  const htmlEscaped = escapeCardMarkdownText(singleLine);
+  return htmlEscaped.replace(/([\\_*~`[\]])/g, "\\$1");
+}
+
+function resolveQueuedFileBadge(item: PendingThreadFileItem): {
+  readonly label: string;
+  readonly color: CardKitV2TagColor;
+} {
+  if (!item.ok) {
+    return { label: "ERR", color: "red" };
+  }
+  const sourceName =
+    item.originalName?.trim() ||
+    (item.finalPath ? path.basename(item.finalPath) : "");
+  const dotIdx = sourceName.lastIndexOf(".");
+  const rawExt =
+    dotIdx > 0 && dotIdx < sourceName.length - 1
+      ? sourceName.slice(dotIdx + 1).toLowerCase().replace(/[^a-z0-9]/g, "")
+      : "";
+
+  if (rawExt === "pdf") {
+    return { label: "PDF", color: "carmine" };
+  }
+  if (rawExt === "docx" || rawExt === "doc" || rawExt === "odt" || rawExt === "rtf") {
+    return { label: rawExt.toUpperCase(), color: "blue" };
+  }
+  if (
+    rawExt === "xlsx" ||
+    rawExt === "xls" ||
+    rawExt === "csv" ||
+    rawExt === "tsv" ||
+    rawExt === "ods"
+  ) {
+    return { label: rawExt.toUpperCase(), color: "green" };
+  }
+  if (rawExt === "pptx" || rawExt === "ppt" || rawExt === "odp" || rawExt === "key") {
+    return { label: rawExt.toUpperCase(), color: "orange" };
+  }
+  if (
+    item.isRasterImage ||
+    rawExt === "png" ||
+    rawExt === "jpg" ||
+    rawExt === "jpeg" ||
+    rawExt === "webp" ||
+    rawExt === "gif" ||
+    rawExt === "bmp" ||
+    rawExt === "svg"
+  ) {
+    const imgLabel = rawExt === "jpeg" ? "JPG" : (rawExt.toUpperCase() || "IMG");
+    return { label: imgLabel, color: "violet" };
+  }
+  if (
+    rawExt === "zip" ||
+    rawExt === "tar" ||
+    rawExt === "gz" ||
+    rawExt === "tgz" ||
+    rawExt === "7z" ||
+    rawExt === "rar"
+  ) {
+    return { label: rawExt.toUpperCase(), color: "indigo" };
+  }
+  if (rawExt === "md" || rawExt === "markdown" || rawExt === "txt" || rawExt === "log") {
+    return { label: rawExt === "markdown" ? "MD" : rawExt.toUpperCase(), color: "neutral" };
+  }
+  if (
+    rawExt === "json" ||
+    rawExt === "jsonc" ||
+    rawExt === "yaml" ||
+    rawExt === "yml" ||
+    rawExt === "toml" ||
+    rawExt === "xml" ||
+    rawExt === "sql" ||
+    rawExt === "ts" ||
+    rawExt === "tsx" ||
+    rawExt === "js" ||
+    rawExt === "mjs" ||
+    rawExt === "cjs" ||
+    rawExt === "py" ||
+    rawExt === "go" ||
+    rawExt === "rs" ||
+    rawExt === "java" ||
+    rawExt === "sh" ||
+    rawExt === "html" ||
+    rawExt === "css"
+  ) {
+    return { label: rawExt.toUpperCase(), color: "turquoise" };
+  }
+
+  const fallbackLabel =
+    rawExt.length >= 2 && rawExt.length <= 5 ? rawExt.toUpperCase() : "FILE";
+  return { label: fallbackLabel, color: "neutral" };
 }
 
 export function formatQueuedThreadFilesReceiptMarkdown(
   items: readonly PendingThreadFileItem[],
+  phase: QueuedFilesReceiptPhase = "waiting",
 ): string {
-  const lines = ["Files received:"];
+  const lines = [
+    phase === "attached" ? "Files received (attached):" : "Files received:",
+  ];
   for (const item of items) {
     const displayName =
       item.originalName?.trim() ||
       (item.finalPath ? path.basename(item.finalPath) : "") ||
       item.resourceKey;
-    const codeLabel = formatInlineCodeFilename(displayName);
+    const safeName = escapeCardMarkdownText(
+      displayName.replace(/[\r\n\t]+/g, " ").replace(/`/g, "'").trim() || "file",
+    );
     if (item.ok) {
       const sizeSuffix =
         typeof item.fileSize === "number" && Number.isFinite(item.fileSize)
           ? ` (${formatQueuedFileByteSize(item.fileSize)})`
           : "";
-      lines.push(`- ${codeLabel}${sizeSuffix}`);
+      lines.push(`- \`${safeName}\`${sizeSuffix}`);
     } else {
       const safeError = escapeCardMarkdownText(item.error || "unavailable");
-      lines.push(`- ${codeLabel} (download failed: ${safeError})`);
+      lines.push(`- \`${safeName}\` (download failed: ${safeError})`);
     }
   }
-  lines.push("");
-  lines.push("You can keep sending files. Waiting for your text message before processing.");
+  if (phase === "waiting") {
+    lines.push("");
+    lines.push("You can keep sending files. Waiting for your text message before processing.");
+  }
   return lines.join("\n");
 }
 
 export function formatQueuedThreadFilesReceiptText(
   items: readonly PendingThreadFileItem[],
+  phase: QueuedFilesReceiptPhase = "waiting",
 ): string {
   const lines = ["Files received:"];
   for (const item of items) {
@@ -1106,28 +1212,176 @@ export function formatQueuedThreadFilesReceiptText(
       lines.push(`- ${displayName} (download failed: ${item.error || "unavailable"})`);
     }
   }
-  lines.push("");
-  lines.push("You can keep sending files. Waiting for your text message before processing.");
+  if (phase === "waiting") {
+    lines.push("");
+    lines.push("You can keep sending files. Waiting for your text message before processing.");
+  }
   return lines.join("\n");
 }
 
-export function buildQueuedThreadFilesReceiptCard(markdown: string): CardKitV2Card {
+export function buildQueuedThreadFilesReceiptCard(
+  items: readonly PendingThreadFileItem[],
+  phase: QueuedFilesReceiptPhase = "waiting",
+): CardKitV2Card {
+  let totalOkBytes = 0;
+  let hasOkBytes = false;
+  for (const item of items) {
+    if (item.ok && typeof item.fileSize === "number" && Number.isFinite(item.fileSize)) {
+      totalOkBytes += Math.max(0, item.fileSize);
+      hasOkBytes = true;
+    }
+  }
+  const countLabel = `${items.length}`;
+  const aggregateMeta = hasOkBytes
+    ? `${countLabel} · ${formatQueuedFileByteSize(totalOkBytes)}`
+    : countLabel;
+
+  const statusTag =
+    phase === "attached"
+      ? formatMarkdownTextTag("Attached", "neutral")
+      : formatMarkdownTextTag("Waiting", "wathet");
+
+  const visibleItems = items.slice(0, MAX_VISIBLE_QUEUED_FILE_ROWS);
+  const rowElements: CardKitV2NonFormElement[] = visibleItems.map((item, idx) => {
+    const displayName =
+      item.originalName?.trim() ||
+      (item.finalPath ? path.basename(item.finalPath) : "") ||
+      item.resourceKey;
+    const badge = resolveQueuedFileBadge(item);
+    const safeFilename = escapeProportionalFilenameForCardMarkdown(displayName);
+    const leftContent = `${formatMarkdownTextTag(badge.label, badge.color)} ${safeFilename}`;
+
+    let rightContent = "";
+    if (item.ok) {
+      if (typeof item.fileSize === "number" && Number.isFinite(item.fileSize)) {
+        rightContent = `<font color='grey'>${formatQueuedFileByteSize(item.fileSize)}</font>`;
+      }
+    } else {
+      const shortReason = (item.error || "Failed").slice(0, 40);
+      rightContent = `<font color='red'>${escapeCardMarkdownText(shortReason)}</font>`;
+    }
+
+    return {
+      tag: "column_set",
+      element_id: `qfr_r_${idx}`,
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          vertical_align: "center",
+          elements: [
+            {
+              tag: "markdown",
+              element_id: `qfr_f_${idx}`,
+              content: leftContent,
+            },
+          ],
+        },
+        ...(rightContent
+          ? [
+              {
+                tag: "column" as const,
+                width: "auto" as const,
+                vertical_align: "center" as const,
+                horizontal_align: "right" as const,
+                elements: [
+                  {
+                    tag: "markdown" as const,
+                    element_id: `qfr_s_${idx}`,
+                    text_size: "notation" as const,
+                    text_align: "right" as const,
+                    content: rightContent,
+                  },
+                ],
+              },
+            ]
+          : []),
+      ],
+    };
+  });
+
+  if (items.length > MAX_VISIBLE_QUEUED_FILE_ROWS) {
+    const extraCount = items.length - MAX_VISIBLE_QUEUED_FILE_ROWS;
+    rowElements.push({
+      tag: "markdown",
+      element_id: "qfr_more",
+      text_size: "notation",
+      content: `<font color='grey'>+${extraCount} more file${extraCount === 1 ? "" : "s"}</font>`,
+    });
+  }
+
   const card: CardKitV2Card = {
     schema: "2.0",
     config: {
       width_mode: "fill",
       update_multi: true,
       summary: {
-        content: "Files received",
+        content:
+          phase === "attached"
+            ? `Files attached (${items.length})`
+            : `Files received (${items.length})`,
       },
     },
     body: {
+      vertical_spacing: "small",
       elements: [
         {
-          tag: "markdown",
-          element_id: "queued_files_md",
-          content: markdown,
+          tag: "column_set",
+          element_id: "qfr_top",
+          flex_mode: "none",
+          horizontal_spacing: "small",
+          columns: [
+            {
+              tag: "column",
+              width: "weighted",
+              weight: 1,
+              vertical_align: "center",
+              elements: [
+                {
+                  tag: "markdown",
+                  element_id: "qfr_title",
+                  content: `**Files Received**  <font color='grey'>${aggregateMeta}</font>`,
+                },
+              ],
+            },
+            {
+              tag: "column",
+              width: "auto",
+              vertical_align: "center",
+              horizontal_align: "right",
+              elements: [
+                {
+                  tag: "markdown",
+                  element_id: "qfr_state",
+                  text_align: "right",
+                  content: statusTag,
+                },
+              ],
+            },
+          ],
         },
+        buildLinearContainer({
+          elementId: "qfr_box",
+          borderColor: "grey",
+          cornerRadius: "8px",
+          padding: "8px 12px",
+          verticalSpacing: "small",
+          elements: rowElements,
+        }),
+        ...(phase === "waiting"
+          ? [
+              {
+                tag: "markdown" as const,
+                element_id: "qfr_hint",
+                text_size: "notation" as const,
+                content:
+                  "<font color='grey'>You can keep sending files. Waiting for your text message before processing.</font>",
+              },
+            ]
+          : []),
       ],
     },
   };
@@ -1390,7 +1644,7 @@ export async function sendOrUpdateQueuedFilesReceipt(params: {
   const existingCardId = params.existingReceiptCardId?.trim();
 
   if (hasCardKitTransport(params.client)) {
-    const card = buildQueuedThreadFilesReceiptCard(markdown);
+    const card = buildQueuedThreadFilesReceiptCard(params.items, "waiting");
     if (existingCardId) {
       let seq = Math.max(1, params.existingReceiptSequence ?? 1);
       try {
@@ -1492,4 +1746,35 @@ export async function sendOrUpdateQueuedFilesReceipt(params: {
     markdown,
     updated: false,
   };
+}
+
+export async function sealQueuedFilesReceipt(params: {
+  readonly client?: FeishuSdkClient;
+  readonly receiptCardId?: string;
+  readonly receiptSequence?: number;
+  readonly items: readonly PendingThreadFileItem[];
+}): Promise<{ readonly sealed: boolean; readonly markdown: string }> {
+  const markdown = formatQueuedThreadFilesReceiptMarkdown(params.items, "attached");
+  const cardId = params.receiptCardId?.trim();
+  if (!cardId || !hasCardKitTransport(params.client) || params.items.length === 0) {
+    return { sealed: false, markdown };
+  }
+
+  let seq = Math.max(1, params.receiptSequence ?? 1);
+  try {
+    const card = buildQueuedThreadFilesReceiptCard(params.items, "attached");
+    await updateCardKitWithSequenceRetry({
+      client: params.client,
+      cardId,
+      card,
+      getSequence: () => seq,
+      setSequence: (next) => {
+        seq = next;
+      },
+      uuidPrefix: "qseal",
+    });
+    return { sealed: true, markdown };
+  } catch {
+    return { sealed: false, markdown };
+  }
 }

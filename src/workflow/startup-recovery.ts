@@ -20,6 +20,7 @@ import {
   assembleSingleFeishuMessageBlocks,
   materializeQueuedThreadFileBlocks,
   mergePendingThreadFileItems,
+  sealQueuedFilesReceipt,
   sendOrUpdateQueuedFilesReceipt,
   stageStandaloneThreadFileItems,
   type AttachmentSequenceCounter,
@@ -783,6 +784,27 @@ async function pollBoundThreadOfflineMessages(params: {
       : undefined;
   if (deliverableEntries.length > 0 && preExistingPending) {
     params.store.clearThreadPendingFiles(params.project.name, params.threadId);
+    if (preExistingPending.receiptCardId) {
+      const sealedRes = await sealQueuedFilesReceipt({
+        client: params.client,
+        receiptCardId: preExistingPending.receiptCardId,
+        ...(preExistingPending.receiptSequence !== undefined
+          ? { receiptSequence: preExistingPending.receiptSequence }
+          : {}),
+        items: preExistingPending.items,
+      });
+      if (sealedRes.sealed && preExistingPending.receiptMessageId) {
+        params.store.recordProjectBotCardSummary(
+          params.project.name,
+          preExistingPending.receiptMessageId,
+          {
+            markdown: sealedRes.markdown,
+            senderName: params.botName?.trim() || 'SpecOvO',
+            kind: 'queued-files-receipt',
+          },
+        );
+      }
+    }
   }
 
   let missedMessages: MissedOfflineFeishuMessage[] = [];

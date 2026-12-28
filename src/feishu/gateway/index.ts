@@ -12,6 +12,7 @@ export {
   formatQueuedThreadFilesReceiptText,
   materializeQueuedThreadFileBlocks,
   mergePendingThreadFileItems,
+  sealQueuedFilesReceipt,
   sendOrUpdateQueuedFilesReceipt,
   stageStandaloneThreadFileItems,
   type AssembleBoundGroupMultimodalInputParams,
@@ -21,6 +22,7 @@ export {
   type AttachmentSequenceCounter,
   type BotCardSummaryLookupResult,
   type DetectedRasterImage,
+  type QueuedFilesReceiptPhase,
 } from "./attachment-staging.js";
 export {
   GlobalFeishuGateway,

@@ -26,6 +26,7 @@ import {
   materializeQueuedThreadFileBlocks,
   mergePendingThreadFileItems,
   parseFeishuMessageContent,
+  sealQueuedFilesReceipt,
   sendOrUpdateQueuedFilesReceipt,
   stageStandaloneThreadFileItems,
   type AttachmentSequenceCounter,
@@ -41,6 +42,7 @@ import type {
 import {
   isActiveChangeStage,
   type PendingThreadFileItem,
+  type PendingThreadFilesLedger,
   type SpecovoStore,
   type WorkflowState,
 } from '../storage/index.js';
@@ -541,7 +543,7 @@ export function createSpecovoWorkflowRuntime(
       return;
     }
 
-    const queuedPendingFiles: readonly PendingThreadFileItem[] =
+    const consumedPendingLedger: PendingThreadFilesLedger | undefined =
       await withPendingFilesLock(pendingLockKey, async () => {
         const existingLedger = options.store.readThreadPendingFiles(
           project.name,
@@ -549,11 +551,36 @@ export function createSpecovoWorkflowRuntime(
           (msg) => options.logger?.warn(msg),
         );
         if (!existingLedger || existingLedger.items.length === 0) {
-          return [];
+          return undefined;
         }
         options.store.clearThreadPendingFiles(project.name, turn.threadId);
-        return existingLedger.items;
+        return existingLedger;
       });
+    const queuedPendingFiles: readonly PendingThreadFileItem[] =
+      consumedPendingLedger?.items ?? [];
+
+    const sealReceiptPromise: Promise<void> = consumedPendingLedger?.receiptCardId
+      ? sealQueuedFilesReceipt({
+          client: options.getClient(project.name),
+          receiptCardId: consumedPendingLedger.receiptCardId,
+          ...(consumedPendingLedger.receiptSequence !== undefined
+            ? { receiptSequence: consumedPendingLedger.receiptSequence }
+            : {}),
+          items: consumedPendingLedger.items,
+        }).then((sealedRes) => {
+          if (sealedRes.sealed && consumedPendingLedger.receiptMessageId) {
+            options.store.recordProjectBotCardSummary(
+              project.name,
+              consumedPendingLedger.receiptMessageId,
+              {
+                markdown: sealedRes.markdown,
+                senderName: botName,
+                kind: 'queued-files-receipt',
+              },
+            );
+          }
+        })
+      : Promise.resolve();
 
     const needsMultimodalAssembly =
       parsedTurnContent.attachments.length > 0 ||
@@ -711,6 +738,8 @@ export function createSpecovoWorkflowRuntime(
       ...(task ? { task } : {}),
       ensureHerdrIfActive: true,
     });
+
+    await sealReceiptPromise;
 
     if (result.status === 'steered' || result.status === 'interrupted') {
       return;

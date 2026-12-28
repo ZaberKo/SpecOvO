@@ -1696,8 +1696,12 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       expect(receiptCardId).toBeTruthy();
       expect(receiptMsgId).toBeTruthy();
       const createdReceiptCard = feishu.createdCards.find((c) => c.cardId === receiptCardId);
+      expect(createdReceiptCard?.rawCardJson).toContain('**Files Received**');
+      expect(createdReceiptCard?.rawCardJson).toContain("<text_tag color='wathet'>Waiting</text_tag>");
+      expect(createdReceiptCard?.rawCardJson).toContain("<text_tag color='carmine'>PDF</text_tag> COMP6708.pdf");
+      expect(createdReceiptCard?.rawCardJson).toContain('170.7 KB');
       expect(createdReceiptCard?.rawCardJson).toContain(
-        'Files received:\\n- `COMP6708.pdf` (170.7 KB)\\n\\nYou can keep sending files. Waiting for your text message before processing.',
+        'You can keep sending files. Waiting for your text message before processing.',
       );
 
       // Step 2b: Re-upload the EXACT SAME `COMP6708.pdf` (same filename + same SHA-256) -> deduplicated & duplicate disk file unlinked!
@@ -1766,8 +1770,12 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       expect(feishu.updatedTextMessages).toHaveLength(0);
       const receiptCardUpdates = feishu.updatedCards.filter((u) => u.cardId === receiptCardId);
       expect(receiptCardUpdates.length).toBeGreaterThanOrEqual(2);
-      expect(receiptCardUpdates.at(-1)?.rawCardJson).toContain(
-        'Files received:\\n- `COMP6708.pdf` (170.7 KB)\\n- `COMP6708_copy.pdf` (170.7 KB)\\n- `COMP6708.pdf` (2 KB)\\n\\nYou can keep sending files. Waiting for your text message before processing.',
+      const latestWaitingJson = receiptCardUpdates.at(-1)?.rawCardJson ?? '';
+      expect(latestWaitingJson).toContain("<text_tag color='wathet'>Waiting</text_tag>");
+      expect(latestWaitingJson).toContain('COMP6708\\\\_copy.pdf');
+      expect(latestWaitingJson).toContain('2 KB');
+      expect(latestWaitingJson).toContain(
+        'You can keep sending files. Waiting for your text message before processing.',
       );
       const pendingOnDisk = store.readThreadPendingFiles(
         'theta',
@@ -1809,6 +1817,12 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
         'Summarize section 3 and compare versions',
       );
       expect(store.readThreadPendingFiles('theta', 'thread_om_theta_root')).toBeUndefined();
+      // Receipt card automatically seals from `Waiting` -> `Attached` and removes the waiting footer!
+      const sealedUpdate = feishu.updatedCards.filter((u) => u.cardId === receiptCardId).at(-1);
+      expect(sealedUpdate?.rawCardJson).toContain("<text_tag color='neutral'>Attached</text_tag>");
+      expect(sealedUpdate?.rawCardJson).not.toContain(
+        'Waiting for your text message before processing.',
+      );
 
       // Step 5: Offline recovery when ONLY a trailing bare `file` (`notes.pdf`) was uploaded while offline -> queues without waking LLM!
       feishu.threadListItems.set('omt_theta_1', [
@@ -1856,9 +1870,9 @@ describe('Multimodal End-to-End Integration (Tasks 1.3–1.6)', () => {
       const offlineReceiptCard = feishu.createdCards.find(
         (c) => c.cardId === offlineLedger?.receiptCardId,
       );
-      expect(offlineReceiptCard?.rawCardJson).toContain(
-        'Files received:\\n- `notes.pdf` (4 KB)\\n\\nYou can keep sending files. Waiting for your text message before processing.',
-      );
+      expect(offlineReceiptCard?.rawCardJson).toContain("<text_tag color='wathet'>Waiting</text_tag>");
+      expect(offlineReceiptCard?.rawCardJson).toContain("<text_tag color='carmine'>PDF</text_tag> notes.pdf");
+      expect(offlineReceiptCard?.rawCardJson).toContain('4 KB');
 
       // Step 6: Subsequent offline text message arrives -> wakes Orchestrator with pre-queued `notes.pdf` + text!
       feishu.threadListItems.set('omt_theta_1', [
