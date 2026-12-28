@@ -21,11 +21,9 @@ import {
   formatMarkdownBranchSummary,
   formatRoleOverrideTag,
   formatUtcMinuteTimestamp,
-  getRiskTierBadge,
   getWorkflowStageBadge,
   isApprovalWorkflowStage,
   isTerminalWorkflowStage,
-  resolveWorkflowReviewDocUrl,
   sortWorkflowsLatestFirst,
 } from "../workflow-presentation.js";
 
@@ -257,12 +255,11 @@ function buildDashboardTabBar(params: {
 function buildDashboardWorkflowRow(params: {
   readonly task: WorkflowState;
   readonly idx: number;
-  readonly webOrigin: string;
   readonly basePayload: Record<string, unknown>;
   readonly pendingConfirm?: DashboardPendingConfirm;
   readonly memberNames?: ReadonlyMap<string, string>;
 }): CardKitV2Element {
-  const { task, idx, webOrigin, basePayload, pendingConfirm, memberNames } = params;
+  const { task, idx, basePayload, pendingConfirm, memberNames } = params;
   const slugText = escapeCardMarkdownText(task.slug);
   const distinctTitle =
     task.title?.trim() && task.title.trim() !== task.slug
@@ -273,7 +270,6 @@ function buildDashboardWorkflowRow(params: {
     isApprovalWorkflowStage(task.stage) && task.revisionRound > 0
       ? ` R${task.revisionRound}`
       : "";
-  const riskMeta = getRiskTierBadge(task.riskTier);
   const requester = escapeCardMarkdownText(
     resolveRequesterDisplayName(task, memberNames),
   );
@@ -295,10 +291,11 @@ function buildDashboardWorkflowRow(params: {
     `${stageMeta.label}${roundSuffix}`,
     stageMeta.color,
   );
-  const riskTag = riskMeta
-    ? formatMarkdownTextTag(riskMeta.label, riskMeta.color)
-    : undefined;
-  const statusPills = riskTag ? `${stageTag} ${riskTag}` : stageTag;
+  const blockingTag =
+    isApprovalWorkflowStage(task.stage) && task.riskTier === "red"
+      ? formatMarkdownTextTag("Blocking", "red")
+      : undefined;
+  const statusPills = blockingTag ? `${stageTag} ${blockingTag}` : stageTag;
 
   const rowElements: CardKitV2NonFormElement[] = [
     {
@@ -349,7 +346,6 @@ function buildDashboardWorkflowRow(params: {
     pendingConfirm?.kind === "revert" && pendingConfirm.slug === task.slug;
 
   const rowButtons: CardKitV2Button[] = [];
-  const docUrl = resolveWorkflowReviewDocUrl(task, webOrigin);
 
   if (isConfirmingAbandon) {
     rowElements.push({
@@ -436,17 +432,6 @@ function buildDashboardWorkflowRow(params: {
       },
     );
   } else {
-    if (docUrl) {
-      rowButtons.push({
-        tag: "button",
-        element_id: `itm_${idx}_doc`,
-        type: "default",
-        size: "tiny",
-        icon: buildStandardIcon("share_outlined"),
-        text: { tag: "plain_text", content: "Review Doc" },
-        behaviors: [{ type: "open_url", default_url: docUrl }],
-      });
-    }
     if (!isTerminalWorkflowStage(task.stage) && task.stage !== "merging") {
       rowButtons.push({
         tag: "button",
@@ -505,13 +490,9 @@ function buildDashboardWorkflowRow(params: {
     elementId: `itm_${idx}_box`,
     padding: "8px 12px 8px 12px",
     borderColor:
-      isConfirmingAbandon || isConfirmingRevert
+      isConfirmingAbandon || isConfirmingRevert || task.stage === "blocked"
         ? "red"
-        : task.stage === "blocked"
-          ? "red"
-          : isApprovalWorkflowStage(task.stage)
-            ? "orange"
-            : "grey",
+        : "grey",
     elements: rowElements,
   });
 }
@@ -669,7 +650,6 @@ export function buildProjectDashboardCard(
         buildDashboardWorkflowRow({
           task: pageItems[idx]!,
           idx,
-          webOrigin,
           basePayload,
           pendingConfirm,
           memberNames: effectiveMemberNames,

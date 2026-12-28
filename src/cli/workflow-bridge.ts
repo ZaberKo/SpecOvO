@@ -223,7 +223,11 @@ export function createDaemonWorkflowHandlers(
           await configPanel.sendProjectConfigCardDm(projectId, operatorId);
           return;
         }
-        await configPanel.sendProjectConfigCardToGroup(projectId, replyToMessageId);
+        await configPanel.sendProjectConfigCardToGroup(
+          projectId,
+          replyToMessageId,
+          operatorId,
+        );
       },
       onAbandonTask: async (projectId, taskSlug, operatorId) => {
         if (!runtimeRef) {

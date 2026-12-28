@@ -18,6 +18,8 @@ import type {
 import {
   createAndReplyCard,
   createAndSendCard,
+  sendEphemeralCard,
+  tryDeleteEphemeralCard,
   tryDeleteMessage,
 } from "../card-transport.js";
 import {
@@ -61,6 +63,7 @@ export class ConfigPanelController {
   private readonly getClient: (projectId?: string) => FeishuSdkClient;
   private readonly catalog: ConfigProviderCatalog;
   private readonly onConfigUpdated?: ConfigPanelControllerOptions["onConfigUpdated"];
+  private readonly activeEphemeralMessages = new Map<string, string>();
 
   public constructor(options: ConfigPanelControllerOptions) {
     this.store = options.store;
@@ -84,6 +87,8 @@ export class ConfigPanelController {
       effective,
       ...(viewState?.showAdvanced !== undefined ? { showAdvanced: viewState.showAdvanced } : {}),
       ...(viewState?.dismissible !== undefined ? { dismissible: viewState.dismissible } : {}),
+      ...(viewState?.ephemeral !== undefined ? { ephemeral: viewState.ephemeral } : {}),
+      ...(viewState?.readOnly !== undefined ? { readOnly: viewState.readOnly } : {}),
       ...(viewState?.openedByOpenId ? { openedByOpenId: viewState.openedByOpenId } : {}),
       catalog: this.catalog,
     });
@@ -109,9 +114,23 @@ export class ConfigPanelController {
       effective,
       ...(viewState?.showAdvanced !== undefined ? { showAdvanced: viewState.showAdvanced } : {}),
       ...(viewState?.dismissible !== undefined ? { dismissible: viewState.dismissible } : {}),
+      ...(viewState?.ephemeral !== undefined ? { ephemeral: viewState.ephemeral } : {}),
+      ...(viewState?.readOnly !== undefined ? { readOnly: viewState.readOnly } : {}),
       ...(viewState?.openedByOpenId ? { openedByOpenId: viewState.openedByOpenId } : {}),
       catalog: this.catalog,
     });
+  }
+
+  public isReadOnlyForOperator(
+    scope: ConfigCardScope,
+    projectId: string | undefined,
+    operatorId: string | undefined,
+  ): boolean {
+    const cleanOperator = operatorId?.trim();
+    if (!cleanOperator) {
+      return false;
+    }
+    return Boolean(this.verifyMutationAuthority(scope, projectId, cleanOperator));
   }
 
   public async sendGlobalConfigCardDm(
@@ -144,7 +163,10 @@ export class ConfigPanelController {
     recipientOpenId: string,
   ): Promise<{ cardId: string; messageId: string }> {
     const cleanId = recipientOpenId.trim();
-    const card = this.buildProjectConfigCard(projectId);
+    const readOnly = this.isReadOnlyForOperator("project", projectId, cleanId);
+    const card = this.buildProjectConfigCard(projectId, {
+      ...(readOnly ? { readOnly: true } : {}),
+    });
     const client = this.getClient(projectId);
     const sent = await createAndSendCard({
       client,
@@ -154,6 +176,45 @@ export class ConfigPanelController {
       cardLabel: "Config Card",
     });
     return { cardId: sent.cardId, messageId: sent.messageId };
+  }
+
+  public async sendProjectConfigCardEphemeralToGroup(
+    projectId: string,
+    recipientOpenId: string,
+  ): Promise<{ cardId: string; messageId: string }> {
+    const cleanOpenId = recipientOpenId.trim();
+    if (!cleanOpenId) {
+      throw new Error("recipientOpenId is required to send an ephemeral Project Config Card.");
+    }
+    const project = this.store.readProjectConfig(projectId);
+    const client = this.getClient(projectId);
+    const ephemeralKey = `${project.name}:${cleanOpenId}`;
+    const prevMessageId = this.activeEphemeralMessages.get(ephemeralKey);
+    if (prevMessageId) {
+      this.activeEphemeralMessages.delete(ephemeralKey);
+      await tryDeleteEphemeralCard(client, prevMessageId);
+    }
+    const readOnly = this.isReadOnlyForOperator("project", project.name, cleanOpenId);
+    const card = this.buildProjectConfigCard(projectId, {
+      dismissible: true,
+      ephemeral: true,
+      openedByOpenId: cleanOpenId,
+      ...(readOnly ? { readOnly: true } : {}),
+    });
+    const sent = await sendEphemeralCard({
+      client,
+      chatId: project.chatId,
+      openId: cleanOpenId,
+      card,
+      cardLabel: "Config Card",
+    });
+    if (sent.messageId) {
+      this.activeEphemeralMessages.set(ephemeralKey, sent.messageId);
+    }
+    return {
+      cardId: sent.messageId || "ephemeral",
+      messageId: sent.messageId,
+    };
   }
 
   public async sendProjectConfigCardToGroup(
@@ -167,11 +228,16 @@ export class ConfigPanelController {
       trimmedReply && trimmedReply !== project.dashboardMessageId?.trim()
         ? trimmedReply
         : undefined;
-    const isDirectMainChat = !replyAnchor;
     const cleanOpener = openedByOpenId?.trim() || undefined;
+    if (!replyAnchor && cleanOpener) {
+      return this.sendProjectConfigCardEphemeralToGroup(projectId, cleanOpener);
+    }
+    const isDirectMainChat = !replyAnchor;
+    const readOnly = this.isReadOnlyForOperator("project", project.name, cleanOpener);
     const card = this.buildProjectConfigCard(projectId, {
       ...(isDirectMainChat ? { dismissible: true } : {}),
-      ...(isDirectMainChat && cleanOpener ? { openedByOpenId: cleanOpener } : {}),
+      ...(cleanOpener ? { openedByOpenId: cleanOpener } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
     });
     const client = this.getClient(projectId);
     if (replyAnchor) {
@@ -220,13 +286,21 @@ export class ConfigPanelController {
 
     const showAdvanced = parseOptionalBoolean(value.showAdvanced);
     const dismissible = parseOptionalBoolean(value.dismissible);
+    const ephemeral = parseOptionalBoolean(value.ephemeral);
     const openedByOpenId =
       typeof value.openedByOpenId === "string" && value.openedByOpenId.trim().length > 0
         ? value.openedByOpenId.trim()
         : undefined;
+    const readOnly = this.isReadOnlyForOperator(
+      scope,
+      projectId,
+      operatorId || openedByOpenId,
+    );
 
     const preservedDismissState: ConfigCardViewState = {
       ...(dismissible ? { dismissible: true } : {}),
+      ...(ephemeral ? { ephemeral: true } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
       ...(openedByOpenId ? { openedByOpenId } : {}),
     };
 
@@ -254,10 +328,19 @@ export class ConfigPanelController {
       }
       const openMessageId = event.context?.open_message_id?.trim();
       if (openMessageId) {
-        await tryDeleteMessage(
-          this.getClient(scope === "project" ? projectId : undefined),
-          openMessageId,
-        );
+        const client = this.getClient(scope === "project" ? projectId : undefined);
+        if (ephemeral) {
+          await tryDeleteEphemeralCard(client, openMessageId);
+          if (scope === "project" && projectId) {
+            const targetOpener = openedByOpenId ?? operatorId;
+            const ephemeralKey = `${projectId}:${targetOpener}`;
+            if (this.activeEphemeralMessages.get(ephemeralKey) === openMessageId) {
+              this.activeEphemeralMessages.delete(ephemeralKey);
+            }
+          }
+        } else {
+          await tryDeleteMessage(client, openMessageId);
+        }
       }
       return {
         toast: {

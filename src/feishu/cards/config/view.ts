@@ -66,6 +66,8 @@ const MAX_WORKFLOW_MODEL_OPTIONS = 20;
 export interface ConfigCardViewState {
   readonly showAdvanced?: boolean;
   readonly dismissible?: boolean;
+  readonly ephemeral?: boolean;
+  readonly readOnly?: boolean;
   readonly openedByOpenId?: string;
 }
 
@@ -79,6 +81,8 @@ export interface BuildConfigCardParams {
   readonly authenticatedProviders?: readonly string[];
   readonly showAdvanced?: boolean;
   readonly dismissible?: boolean;
+  readonly ephemeral?: boolean;
+  readonly readOnly?: boolean;
   readonly openedByOpenId?: string;
   readonly catalog?: ConfigProviderCatalog;
 }
@@ -246,6 +250,7 @@ function buildWorkflowRoleElements(params: {
   readonly effectiveRole: ResolvedWorkflowRoleConfig;
   readonly authenticatedProviders: readonly string[];
   readonly showAdvanced: boolean;
+  readonly readOnly: boolean;
   readonly catalog: ConfigProviderCatalog;
 }): CardKitV2NonFormElement[] {
   const {
@@ -256,6 +261,7 @@ function buildWorkflowRoleElements(params: {
     effectiveRole,
     authenticatedProviders,
     showAdvanced,
+    readOnly,
     catalog,
   } = params;
 
@@ -288,6 +294,7 @@ function buildWorkflowRoleElements(params: {
               width: "fill",
               initial_option: modelSel.initialOption,
               options: modelSel.options,
+              ...(readOnly ? { disabled: true } : {}),
             },
           ],
         },
@@ -303,6 +310,7 @@ function buildWorkflowRoleElements(params: {
               width: "fill",
               initial_option: effectiveRole.thinkingLevel ?? UNSET_SENTINEL,
               options: buildThinkingOptions(),
+              ...(readOnly ? { disabled: true } : {}),
             },
           ],
         },
@@ -321,6 +329,7 @@ function buildWorkflowRoleElements(params: {
         content: `${title}: custom provider/model or JSON {"baseUrl":"...","maxTurns":20}`,
       },
       ...(advDefault ? { default_value: advDefault } : {}),
+      ...(readOnly ? { disabled: true } : {}),
     });
   }
 
@@ -334,8 +343,9 @@ function buildDevelopmentRoleElements(params: {
   readonly isProjectOverride: boolean;
   readonly effectiveRole: ResolvedDevelopmentRoleConfig;
   readonly showAdvanced: boolean;
+  readonly readOnly: boolean;
 }): CardKitV2NonFormElement[] {
-  const { prefix, title, scope, isProjectOverride, effectiveRole, showAdvanced } = params;
+  const { prefix, title, scope, isProjectOverride, effectiveRole, showAdvanced, readOnly } = params;
   const argsDefault = formatCliArgsForInput(effectiveRole.args);
 
   const elements: CardKitV2NonFormElement[] = [
@@ -361,6 +371,7 @@ function buildDevelopmentRoleElements(params: {
                 text: { tag: "plain_text" as const, content: h },
                 value: h,
               })),
+              ...(readOnly ? { disabled: true } : {}),
             },
           ],
         },
@@ -376,6 +387,7 @@ function buildDevelopmentRoleElements(params: {
               width: "fill",
               placeholder: { tag: "plain_text", content: "Model (blank = default)" },
               ...(effectiveRole.model ? { default_value: effectiveRole.model } : {}),
+              ...(readOnly ? { disabled: true } : {}),
             },
           ],
         },
@@ -399,6 +411,7 @@ function buildDevelopmentRoleElements(params: {
               width: "fill",
               initial_option: effectiveRole.thinkingLevel ?? UNSET_SENTINEL,
               options: buildThinkingOptions(),
+              ...(readOnly ? { disabled: true } : {}),
             },
           ],
         },
@@ -417,6 +430,7 @@ function buildDevelopmentRoleElements(params: {
                 text: { tag: "plain_text" as const, content: PERMISSION_LABELS[perm] },
                 value: perm,
               })),
+              ...(readOnly ? { disabled: true } : {}),
             },
           ],
         },
@@ -435,6 +449,7 @@ function buildDevelopmentRoleElements(params: {
         content: `${title} extra CLI args (highest priority), e.g. --max-turns 30`,
       },
       ...(argsDefault ? { default_value: argsDefault } : {}),
+      ...(readOnly ? { disabled: true } : {}),
     });
   }
 
@@ -446,11 +461,15 @@ function buildConfigCardTopBar(params: {
   readonly projectLabel: string;
   readonly showAdvanced: boolean;
   readonly dismissible: boolean;
+  readonly readOnly: boolean;
   readonly basePayload: Record<string, unknown>;
 }): CardKitV2Element {
+  const readOnlySuffix = params.readOnly
+    ? ` ${formatMarkdownTextTag("Read-only", "neutral")}`
+    : "";
   const topBarTitle = params.isGlobal
-    ? `**Global Config** ${formatMarkdownTextTag("Global Defaults", "indigo")}`
-    : `**${escapeCardMarkdownText(params.projectLabel)}** ${formatMarkdownTextTag("Project Overrides", "turquoise")}`;
+    ? `**Global Config** ${formatMarkdownTextTag("Global Defaults", "indigo")}${readOnlySuffix}`
+    : `**${escapeCardMarkdownText(params.projectLabel)}** ${formatMarkdownTextTag("Project Overrides", "turquoise")}${readOnlySuffix}`;
 
   return {
     tag: "column_set",
@@ -511,33 +530,37 @@ function buildConfigCardTopBar(params: {
                   },
                 ],
               },
-              {
-                tag: "column",
-                width: "auto",
-                vertical_align: "center",
-                elements: [
-                  {
-                    tag: "button",
-                    element_id: "btn_cfg_rst",
-                    type: "default",
-                    size: "tiny",
-                    text: {
-                      tag: "plain_text",
-                      content: "Reset",
-                    },
-                    behaviors: [
-                      {
-                        type: "callback",
-                        value: {
-                          ...params.basePayload,
-                          action: CONFIG_CARD_ACTIONS.RESET_ALL,
-                          showAdvanced: params.showAdvanced,
+              ...(params.readOnly
+                ? []
+                : [
+                    {
+                      tag: "column" as const,
+                      width: "auto" as const,
+                      vertical_align: "center" as const,
+                      elements: [
+                        {
+                          tag: "button" as const,
+                          element_id: "btn_cfg_rst",
+                          type: "default" as const,
+                          size: "tiny" as const,
+                          text: {
+                            tag: "plain_text" as const,
+                            content: "Reset",
+                          },
+                          behaviors: [
+                            {
+                              type: "callback" as const,
+                              value: {
+                                ...params.basePayload,
+                                action: CONFIG_CARD_ACTIONS.RESET_ALL,
+                                showAdvanced: params.showAdvanced,
+                              },
+                            },
+                          ],
                         },
-                      },
-                    ],
-                  },
-                ],
-              },
+                      ],
+                    },
+                  ]),
               {
                 tag: "column",
                 width: "auto",
@@ -634,12 +657,15 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
   );
   const showAdvanced = params.showAdvanced ?? hasExistingAdvanced;
   const dismissible = Boolean(params.dismissible);
+  const ephemeral = Boolean(params.ephemeral);
+  const readOnly = Boolean(params.readOnly);
   const openedByOpenId = params.openedByOpenId?.trim() || undefined;
 
   const basePayload: Record<string, unknown> = {
     scope: params.scope,
     ...(params.projectId ? { projectId: params.projectId } : {}),
     ...(dismissible ? { dismissible: true } : {}),
+    ...(ephemeral ? { ephemeral: true } : {}),
     ...(openedByOpenId ? { openedByOpenId } : {}),
   };
 
@@ -656,6 +682,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       effectiveRole: params.effective.workflow.orchestrator,
       authenticatedProviders,
       showAdvanced,
+      readOnly,
       catalog,
     }),
     ...buildWorkflowRoleElements({
@@ -670,6 +697,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       effectiveRole: params.effective.workflow.subagent,
       authenticatedProviders,
       showAdvanced,
+      readOnly,
       catalog,
     }),
     { tag: "hr", element_id: "cfg_hr_mid" },
@@ -684,6 +712,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       ),
       effectiveRole: params.effective.development.coder,
       showAdvanced,
+      readOnly,
     }),
     ...buildDevelopmentRoleElements({
       prefix: "r",
@@ -696,6 +725,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       ),
       effectiveRole: params.effective.development.reviewer,
       showAdvanced,
+      readOnly,
     }),
   ];
 
@@ -729,6 +759,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
                   content: `Default: ${DEFAULT_WORKFLOW_IDLE_TIMEOUT_MINUTES} (0 disables)`,
                 },
                 default_value: String(idleTimeouts.workflowIdleTimeoutMinutes),
+                ...(readOnly ? { disabled: true } : {}),
               },
             ],
           },
@@ -748,6 +779,7 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
                   content: `Default: ${DEFAULT_HERDR_IDLE_TIMEOUT_MINUTES} (0 disables)`,
                 },
                 default_value: String(idleTimeouts.herdrIdleTimeoutMinutes),
+                ...(readOnly ? { disabled: true } : {}),
               },
             ],
           },
@@ -756,46 +788,52 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
     );
   }
 
-  formElements.push({
-    tag: "column_set",
-    element_id: "cfg_save_row",
-    flex_mode: "none",
-    horizontal_spacing: "small",
-    columns: [
-      {
-        tag: "column",
-        width: "auto",
-        elements: [
-          {
-            tag: "button",
-            element_id: "btn_cfg_save",
-            name: "btn_cfg_save",
-            type: "primary",
-            size: "small",
-            form_action_type: "submit",
-            text: { tag: "plain_text", content: "Save" },
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  ...basePayload,
-                  action: CONFIG_CARD_ACTIONS.SAVE_ALL,
-                  showAdvanced,
+  let bodyControls: CardKitV2Element[];
+  if (readOnly) {
+    bodyControls = formElements;
+  } else {
+    formElements.push({
+      tag: "column_set",
+      element_id: "cfg_save_row",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              element_id: "btn_cfg_save",
+              name: "btn_cfg_save",
+              type: "primary",
+              size: "small",
+              form_action_type: "submit",
+              text: { tag: "plain_text", content: "Save" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    ...basePayload,
+                    action: CONFIG_CARD_ACTIONS.SAVE_ALL,
+                    showAdvanced,
+                  },
                 },
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  });
+              ],
+            },
+          ],
+        },
+      ],
+    });
 
-  const form: CardKitV2Form = {
-    tag: "form",
-    element_id: "cfg_form",
-    name: "cfg_form",
-    elements: formElements,
-  };
+    const form: CardKitV2Form = {
+      tag: "form",
+      element_id: "cfg_form",
+      name: "cfg_form",
+      elements: formElements,
+    };
+    bodyControls = [form];
+  }
 
   const elements: CardKitV2Element[] = [
     buildConfigCardTopBar({
@@ -803,10 +841,11 @@ export function buildConfigCard(params: BuildConfigCardParams): CardKitV2Card {
       projectLabel,
       showAdvanced,
       dismissible,
+      readOnly,
       basePayload,
     }),
     { tag: "hr", element_id: "cfg_hr_top" },
-    form,
+    ...bodyControls,
     ...(authenticatedProviders.length === 0
       ? [
           {

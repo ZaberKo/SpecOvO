@@ -383,7 +383,7 @@ export class ProjectDashboardController {
         type: "info",
         content: isDmContext
           ? "Sent Project Config Card to your DM."
-          : "Opened Project Config Card in group.",
+          : "Opened Project Config Card (only visible to you).",
       },
     };
   }

@@ -1,5 +1,6 @@
 import type { CardKitV2Card, FeishuSdkClient } from "../types.js";
 import {
+  assertValidCardV2Schema,
   extractFeishuCardErrorInfo,
   isSequenceCollisionError,
 } from "./schema-guard.js";
@@ -204,6 +205,70 @@ export async function createAndReplyCard(params: {
     cardId,
     ...replied,
   };
+}
+
+/**
+ * Sends a per-user Feishu Ephemeral Card (`POST /open-apis/ephemeral/v1/send`)
+ * inside a group chat so only `openId` sees it ("Only visible to you") without
+ * posting a shared group message.
+ */
+export async function sendEphemeralCard(params: {
+  readonly client: FeishuSdkClient;
+  readonly chatId: string;
+  readonly openId: string;
+  readonly card: CardKitV2Card;
+  readonly cardLabel?: string;
+}): Promise<{ messageId: string }> {
+  assertValidCardV2Schema(params.card);
+  const label = params.cardLabel ?? "ephemeral card";
+  if (typeof params.client.request !== "function") {
+    throw new Error(`Feishu SDK client.request is required to send ${label}`);
+  }
+  const res = await params.client.request<{
+    code?: number;
+    msg?: string;
+    data?: { message_id?: string };
+  }>({
+    method: "POST",
+    url: "/open-apis/ephemeral/v1/send",
+    data: {
+      chat_id: params.chatId,
+      open_id: params.openId,
+      msg_type: "interactive",
+      card: params.card,
+    },
+  });
+  if (res && res.code !== undefined && res.code !== 0) {
+    throw new Error(
+      `Failed to send ${label}: ${res.msg ?? String(res.code)}`,
+    );
+  }
+  return {
+    messageId: res?.data?.message_id?.trim() ?? "",
+  };
+}
+
+/**
+ * Best-effort deletes a per-user Feishu Ephemeral Card via `POST /open-apis/ephemeral/v1/delete`.
+ */
+export async function tryDeleteEphemeralCard(
+  client: FeishuSdkClient | undefined,
+  messageId: string,
+): Promise<boolean> {
+  const cleanId = messageId.trim();
+  if (!client || !cleanId || typeof client.request !== "function") {
+    return false;
+  }
+  try {
+    const res = await client.request<{ code?: number }>({
+      method: "POST",
+      url: "/open-apis/ephemeral/v1/delete",
+      data: { message_id: cleanId },
+    });
+    return res?.code === undefined || res.code === 0;
+  } catch {
+    return false;
+  }
 }
 
 /**

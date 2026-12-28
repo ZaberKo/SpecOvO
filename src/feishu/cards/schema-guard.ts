@@ -104,6 +104,34 @@ function validateElementId(value: unknown, path: string): void {
   }
 }
 
+function hasSubmitButtonInElements(elements: unknown[]): boolean {
+  for (const el of elements) {
+    if (!el || typeof el !== "object") {
+      continue;
+    }
+    const record = el as Record<string, unknown>;
+    if (record.tag === "button" && record.form_action_type === "submit") {
+      return true;
+    }
+    if (Array.isArray(record.elements) && hasSubmitButtonInElements(record.elements)) {
+      return true;
+    }
+    if (Array.isArray(record.columns)) {
+      for (const col of record.columns) {
+        if (
+          col &&
+          typeof col === "object" &&
+          Array.isArray((col as Record<string, unknown>).elements) &&
+          hasSubmitButtonInElements((col as Record<string, unknown>).elements as unknown[])
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function inspectElementTree(
   elements: unknown[],
   ancestors: { insideCollapsiblePanel: boolean; insideForm: boolean },
@@ -141,6 +169,11 @@ function inspectElementTree(
       }
       if (!Array.isArray(record.elements)) {
         throw new CardSchemaViolationError(`Card 2.0 "form" at ${currentPath} requires elements[]`);
+      }
+      if (!hasSubmitButtonInElements(record.elements)) {
+        throw new CardSchemaViolationError(
+          `Card 2.0 violation at ${currentPath}: "form" MUST contain at least one button with form_action_type="submit"`,
+        );
       }
       inspectElementTree(
         record.elements,

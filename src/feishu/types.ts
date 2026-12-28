@@ -529,6 +529,16 @@ export interface CardKitV2StandardIcon {
   color?: string;
 }
 
+export interface CardKitV2Img {
+  tag: "img";
+  element_id?: string;
+  img_key: string;
+  alt?: CardKitV2PlainText;
+  scale_type?: "crop_center" | "crop_top" | "fit_horizontal";
+  preview?: boolean;
+  corner_radius?: string;
+}
+
 export interface CardKitV2InteractiveContainer {
   tag: "interactive_container";
   element_id?: string;
@@ -589,7 +599,8 @@ export type CardKitV2NonFormElement =
   | CardKitV2CollapsiblePanel
   | CardKitV2InteractiveContainer
   | CardKitV2TextTag
-  | CardKitV2StandardIcon;
+  | CardKitV2StandardIcon
+  | CardKitV2Img;
 
 export type CardKitV2Element = CardKitV2NonFormElement | CardKitV2Form;
 

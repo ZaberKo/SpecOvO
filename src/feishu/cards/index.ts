@@ -25,6 +25,8 @@ export {
   isDeletedOrInvalidCardError,
   replyCardKitMessage,
   sendCardKitMessage,
+  sendEphemeralCard,
+  tryDeleteEphemeralCard,
   tryDeleteMessage,
   tryPinMessage,
   tryPutTopNotice,

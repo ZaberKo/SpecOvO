@@ -681,6 +681,7 @@ async function handleCard(
       const sent = await ctx.configPanel.sendProjectConfigCardToGroup(
         resolved.project.name,
         claims.rootMessageId,
+        claims.senderId,
       );
       return {
         ok: true,

@@ -83,12 +83,40 @@ function createPanelMockClient() {
     chatTopNotice: Array<{ action_type?: string; message_id?: string }>;
   }> = [];
   const deletedMessageIds: string[] = [];
+  const ephemeralMessages: Array<{
+    messageId: string;
+    chatId: string;
+    openId: string;
+    msgType: string;
+    card: CardKitV2Card;
+  }> = [];
+  const deletedEphemeralIds: string[] = [];
   const deletedCardIds = new Set<string>();
 
   const client = {
     request: async (req: { method?: string; url?: string; data?: Record<string, unknown> }) => {
       if (req.url === "/open-apis/bot/v3/info") {
         return { code: 0, bot: { open_id: "ou_bot_specovo", app_name: "SpecOvO" } };
+      }
+      if (req.method === "POST" && req.url === "/open-apis/ephemeral/v1/send") {
+        const card = req.data?.card as CardKitV2Card;
+        assertValidCardV2Schema(card);
+        const messageId = `om_ephem_${++msgSeq}`;
+        ephemeralMessages.push({
+          messageId,
+          chatId: String(req.data?.chat_id ?? ""),
+          openId: String(req.data?.open_id ?? ""),
+          msgType: String(req.data?.msg_type ?? ""),
+          card,
+        });
+        return { code: 0, data: { message_id: messageId } };
+      }
+      if (req.method === "POST" && req.url === "/open-apis/ephemeral/v1/delete") {
+        const msgId = String(req.data?.message_id ?? "");
+        if (msgId) {
+          deletedEphemeralIds.push(msgId);
+        }
+        return { code: 0, data: {} };
       }
       if (req.url === "/open-apis/im/v1/pins" && req.method === "POST") {
         const msgId = String(req.data?.message_id ?? "");
@@ -291,6 +319,8 @@ function createPanelMockClient() {
     pinnedMessageIds,
     topNoticeCalls,
     deletedMessageIds,
+    ephemeralMessages,
+    deletedEphemeralIds,
     deletedCardIds,
     lastSequenceByCard,
   };
@@ -920,22 +950,26 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(invalidHerdrRes.toast?.type).toBe("error");
     expect(invalidHerdrRes.toast?.content).toContain("Herdr Idle Timeout");
 
-    // Direct main-chat delivery (omitted replyToMessageId or direct helper) posts directly to
-    // project.chatId with `[ Close ]` (NEVER replying onto dashboardMessageId); explicit sub-thread
-    // anchor replies in-thread without `[ Close ]`.
+    // Direct main-chat delivery with an opener sends a per-user Ephemeral Card via
+    // `POST /open-apis/ephemeral/v1/send` (ZERO `im.message.create` spam in main group chat
+    // and NEVER replying onto dashboardMessageId); explicit sub-thread anchor replies in-thread without `[ Close ]`.
     store.updateProjectConfig("demo-app", (c) => ({
       ...c,
       dashboardMessageId: "om_pinned_dash_1",
     }));
     const repliesBefore = mock.repliedMessages.length;
     const sentBeforeDirect = mock.sentMessages.length;
+    const ephemBeforeDirect = mock.ephemeralMessages.length;
     const directSent = await controller.sendProjectConfigCardDirectToGroup("demo-app", "ou_maint_a");
     expect(mock.repliedMessages.length).toBe(repliesBefore);
-    expect(mock.sentMessages.length).toBe(sentBeforeDirect + 1);
-    expect(mock.sentMessages.at(-1)?.receiveIdType).toBe("chat_id");
-    expect(mock.sentMessages.at(-1)?.receiveId).toBe("oc_demo_chat");
+    expect(mock.sentMessages.length).toBe(sentBeforeDirect);
+    expect(mock.ephemeralMessages.length).toBe(ephemBeforeDirect + 1);
+    const ephemDirect = mock.ephemeralMessages.at(-1)!;
+    expect(ephemDirect.chatId).toBe("oc_demo_chat");
+    expect(ephemDirect.openId).toBe("ou_maint_a");
+    expect(directSent.messageId).toBe(ephemDirect.messageId);
     expect(
-      findElementById(mock.createdCards.get(directSent.cardId)!.body.elements, "btn_cfg_cls"),
+      findElementById(ephemDirect.card.body.elements, "btn_cfg_cls"),
     ).toMatchObject({
       tag: "button",
       type: "default",
@@ -946,12 +980,22 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     const threadSent = await controller.sendProjectConfigCardToGroup(
       "demo-app",
       "om_active_thread_1",
+      "ou_member_1",
     );
     expect(mock.repliedMessages.length).toBe(repliesBefore + 1);
     expect(mock.repliedMessages.at(-1)?.replyToMessageId).toBe("om_active_thread_1");
-    expect(
-      findElementById(mock.createdCards.get(threadSent.cardId)!.body.elements, "btn_cfg_cls"),
-    ).toBeUndefined();
+    const threadMemberCard = mock.createdCards.get(threadSent.cardId)!;
+    expect(findElementById(threadMemberCard.body.elements, "btn_cfg_cls")).toBeUndefined();
+    expect(findElementById(threadMemberCard.body.elements, "btn_cfg_save")).toBeUndefined();
+    expect(findElementById(threadMemberCard.body.elements, "btn_cfg_rst")).toBeUndefined();
+    expect(findElementById(threadMemberCard.body.elements, "o_mdl")).toMatchObject({
+      tag: "select_static",
+      disabled: true,
+    });
+    expect(findElementById(threadMemberCard.body.elements, "c_mdl")).toMatchObject({
+      tag: "input",
+      disabled: true,
+    });
 
     // 10. Worst-case dense auth.json (openrouter + amazon-bedrock + openai + deepseek + zai) + `+ Advanced`
     //     + `dismissible: true` with ALL 4 roles overridden stays strictly <= 195 (and <= 200) Feishu CardKit
@@ -1234,7 +1278,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(page1Json).toContain("Review · 2");
     expect(page1Json).toContain("History · 1");
     expect(page1Json).toContain("Page **1** / 2");
-    expect(page1Json).toContain("https://feishu.cn/docx/doxcn_oauth");
+    expect(page1Json).not.toContain("doxcn_oauth");
+    expect(page1Json).not.toContain("Review Doc");
+    expect(page1Json).not.toContain('"border_color":"orange"');
+    expect(page1Json).not.toContain(">Confirm</text_tag>");
+    expect(page1Json).not.toContain(">Routine</text_tag>");
     expect(page1Json).toContain("Coder=pi/openai-codex/gpt-5");
     expect(page1Json).toContain('"content":"Board"');
     expect(page1Json).toContain("<text_tag color=");
@@ -1298,6 +1346,44 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(fiveVerbDashJson).toContain("<text_tag color='indigo'>Verify</text_tag>");
     expect(fiveVerbDashJson).toContain("<text_tag color='turquoise'>Sync</text_tag>");
     expect(fiveVerbDashJson).not.toContain("Spec Intake");
+
+    // Verify red border strictly on `blocked` and `<text_tag color='red'>Blocking</text_tag>` strictly on red approval stage
+    const borderPaletteDash = buildProjectDashboardCard({
+      project: store.readProjectConfig("demo-app"),
+      tasks: [
+        makeTask({
+          slug: "red-plan",
+          stage: "plan_review",
+          riskTier: "red",
+          updatedAt: "2026-12-23T09:00:00.000Z",
+        }),
+        makeTask({
+          slug: "yellow-plan",
+          stage: "plan_review",
+          riskTier: "yellow",
+          updatedAt: "2026-12-23T08:00:00.000Z",
+        }),
+        makeTask({
+          slug: "blocked-run",
+          stage: "blocked",
+          riskTier: "red",
+          updatedAt: "2026-12-23T07:00:00.000Z",
+        }),
+      ],
+      tab: "active",
+      page: 1,
+      webOrigin: "https://feishu.cn",
+    });
+    const borderContainers = borderPaletteDash.body.elements.filter(
+      (el) => el.tag === "interactive_container",
+    );
+    expect(borderContainers).toHaveLength(3);
+    expect(borderContainers[0]).toMatchObject({ border_color: "grey" });
+    expect(JSON.stringify(borderContainers[0])).toContain("<text_tag color='red'>Blocking</text_tag>");
+    expect(borderContainers[1]).toMatchObject({ border_color: "grey" });
+    expect(JSON.stringify(borderContainers[1])).not.toContain("Confirm");
+    expect(borderContainers[2]).toMatchObject({ border_color: "red" });
+    expect(JSON.stringify(borderContainers[2])).not.toContain("<text_tag color='red'>Blocking</text_tag>");
     expect(fiveVerbDashJson).not.toContain(">Coding<");
     expect(fiveVerbDashJson).not.toContain(">Verifying<");
     expect(fiveVerbDashJson).not.toContain(">Merging<");
@@ -2063,7 +2149,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     }
   });
 
-  it("posts dismissible Project Config Card directly in main group chat on pinned Board [ Config ], preserves [ Close ] across Save/+Advanced, and deletes on authorized [ Close ]", async () => {
+  it("sends per-user Ephemeral Project Config Cards on pinned Board [ Config ] (disabled read-only for Members, editable for Maintainers, replacing prior open ephemeral card, and deleting on [ Close ])", async () => {
     const { store } = makeSeededStore("main-chat-config-close");
     const mock = createPanelMockClient();
 
@@ -2098,10 +2184,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     const repliesBefore = mock.repliedMessages.length;
     const sentBefore = mock.sentMessages.length;
 
-    // 1. Clicking `[ Config ]` on the pinned Dashboard Card in main group chat passes `replyToMessageId: undefined`,
-    //    posts directly to `project.chatId` via `im.message.create` (ZERO `im.message.reply` on `dashboardMessageId`!),
-    //    returns group toast, and renders bordered `[ Close ]` (`btn_cfg_cls`).
-    const openRes = await dashboard.handleCardAction({
+    // 1. Ordinary Member (`ou_member_1`) clicks `[ Config ]` on pinned Dashboard Card:
+    //    ZERO `im.message.create` or `im.message.reply` group messages! Sends private ephemeral card with
+    //    `Read-only` pill, `disabled: true` on every select_static & input, and NO Save / Reset buttons.
+    const memberOpenRes = await dashboard.handleCardAction({
       operator: { open_id: "ou_member_1" },
       context: { open_chat_id: "oc_demo_chat", open_message_id: pinned.messageId },
       action: {
@@ -2113,9 +2199,9 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         },
       },
     });
-    expect(openRes.toast).toEqual({
+    expect(memberOpenRes.toast).toEqual({
       type: "info",
-      content: "Opened Project Config Card in group.",
+      content: "Opened Project Config Card (only visible to you).",
     });
     expect(openConfigCalls).toEqual([
       {
@@ -2126,35 +2212,95 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       },
     ]);
     expect(mock.repliedMessages.length).toBe(repliesBefore);
-    expect(mock.sentMessages.length).toBe(sentBefore + 1);
-    const postedConfigMsg = mock.sentMessages.at(-1)!;
-    expect(postedConfigMsg.receiveIdType).toBe("chat_id");
-    expect(postedConfigMsg.receiveId).toBe("oc_demo_chat");
-
-    const postedConfigCard = mock.createdCards.get(postedConfigMsg.cardId!)!;
-    const closeBtn = findElementById(postedConfigCard.body.elements, "btn_cfg_cls");
-    expect(closeBtn).toMatchObject({
-      tag: "button",
-      type: "default",
-      size: "tiny",
-      text: { tag: "plain_text", content: "Close" },
+    expect(mock.sentMessages.length).toBe(sentBefore);
+    expect(mock.ephemeralMessages).toHaveLength(1);
+    const memberEphem = mock.ephemeralMessages[0]!;
+    expect(memberEphem.chatId).toBe("oc_demo_chat");
+    expect(memberEphem.openId).toBe("ou_member_1");
+    expect(findElementById(memberEphem.card.body.elements, "cfg_title")).toMatchObject({
+      tag: "markdown",
+      content: expect.stringContaining("<text_tag color='neutral'>Read-only</text_tag>"),
     });
+    expect(findElementById(memberEphem.card.body.elements, "cfg_form")).toBeUndefined();
+    expect(findElementById(memberEphem.card.body.elements, "btn_cfg_save")).toBeUndefined();
+    expect(findElementById(memberEphem.card.body.elements, "btn_cfg_rst")).toBeUndefined();
+    expect(findElementById(memberEphem.card.body.elements, "btn_cfg_cls")).toBeDefined();
+    for (const id of ["o_mdl", "o_thk", "s_mdl", "s_thk", "c_hrn", "c_thk", "c_perm", "r_hrn", "r_thk", "r_perm"]) {
+      expect(findElementById(memberEphem.card.body.elements, id)).toMatchObject({ disabled: true });
+    }
+    for (const id of ["c_mdl", "r_mdl"]) {
+      expect(findElementById(memberEphem.card.body.elements, id)).toMatchObject({ disabled: true });
+    }
 
-    // 2. Toggling `+ Advanced` and clicking `Save` both preserve `[ Close ]` (`btn_cfg_cls`) and `openedByOpenId`!
-    const advBtn = findElementById(postedConfigCard.body.elements, "btn_cfg_adv");
-    expect(advBtn?.tag).toBe("button");
+    // Member toggling `+ Advanced` stays `Read-only` with `disabled: true` on advanced inputs too!
+    const memberAdvBtn = findElementById(memberEphem.card.body.elements, "btn_cfg_adv");
+    const memberAdvVal =
+      memberAdvBtn?.tag === "button" && memberAdvBtn.behaviors?.[0]?.type === "callback"
+        ? memberAdvBtn.behaviors[0].value
+        : {};
+    const memberToggledAdv = await configPanel.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      context: { open_message_id: memberEphem.messageId },
+      action: { value: memberAdvVal },
+    });
+    const memberAdvCard = memberToggledAdv.card!.data;
+    expect(findElementById(memberAdvCard.body.elements, "btn_cfg_save")).toBeUndefined();
+    for (const id of ["o_adv", "s_adv", "c_args", "r_args", "w_idle", "d_idle"]) {
+      expect(findElementById(memberAdvCard.body.elements, id)).toMatchObject({ disabled: true });
+    }
+
+    // Clicking `[ Config ]` a second time as `ou_member_1` best-effort deletes their prior ephemeral card first!
+    await dashboard.handleCardAction({
+      operator: { open_id: "ou_member_1" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: pinned.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(mock.deletedEphemeralIds).toEqual([memberEphem.messageId]);
+    expect(mock.ephemeralMessages).toHaveLength(2);
+    const memberSecondEphem = mock.ephemeralMessages[1]!;
+
+    // 2. Maintainer (`ou_maint_a`) clicks `[ Config ]`: receives editable Ephemeral Card with `form`, `Save`, `Reset`, `Close`!
+    await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat", open_message_id: pinned.messageId },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+          tab: "active",
+          page: 1,
+        },
+      },
+    });
+    expect(mock.ephemeralMessages).toHaveLength(3);
+    const maintEphem = mock.ephemeralMessages[2]!;
+    expect(maintEphem.openId).toBe("ou_maint_a");
+    expect(findElementById(maintEphem.card.body.elements, "cfg_form")).toBeDefined();
+    expect(findElementById(maintEphem.card.body.elements, "btn_cfg_save")).toBeDefined();
+    expect(findElementById(maintEphem.card.body.elements, "btn_cfg_rst")).toBeDefined();
+
+    // Toggling `+ Advanced` and clicking `Save` as `ou_maint_a` preserves `[ Close ]` and `ephemeral: true`!
+    const advBtn = findElementById(maintEphem.card.body.elements, "btn_cfg_adv");
     const advCallbackVal =
       advBtn?.tag === "button" && advBtn.behaviors?.[0]?.type === "callback"
         ? advBtn.behaviors[0].value
         : {};
     expect(advCallbackVal).toMatchObject({
       dismissible: true,
-      openedByOpenId: "ou_member_1",
+      ephemeral: true,
+      openedByOpenId: "ou_maint_a",
     });
 
     const toggledAdv = await configPanel.handleCardAction({
       operator: { open_id: "ou_maint_a" },
-      context: { open_message_id: postedConfigMsg.messageId },
+      context: { open_message_id: maintEphem.messageId },
       action: { value: advCallbackVal },
     });
     const advCard = toggledAdv.card!.data;
@@ -2168,7 +2314,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         : {};
     const savedRes = await configPanel.handleCardAction({
       operator: { open_id: "ou_maint_a" },
-      context: { open_message_id: postedConfigMsg.messageId },
+      context: { open_message_id: maintEphem.messageId },
       action: {
         value: saveCallbackVal,
         form_value: {
@@ -2180,7 +2326,6 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(savedRes.toast?.type).toBe("success");
     const savedCard = savedRes.card!.data;
-    expect(findElementById(savedCard.body.elements, "btn_cfg_cls")).toBeDefined();
     const closeAfterSaveBtn = findElementById(savedCard.body.elements, "btn_cfg_cls");
     const closeAfterSaveVal =
       closeAfterSaveBtn?.tag === "button" &&
@@ -2190,31 +2335,38 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(closeAfterSaveVal).toMatchObject({
       action: CONFIG_CARD_ACTIONS.CLOSE,
       dismissible: true,
-      openedByOpenId: "ou_member_1",
+      ephemeral: true,
+      openedByOpenId: "ou_maint_a",
     });
 
-    // 3. Unrelated member (`ou_member_2`) is blocked from closing `ou_member_1`'s Config Card
+    // 3. Unrelated member (`ou_member_2`) is blocked from closing `ou_member_1`'s ephemeral Config Card
+    const memberCloseBtn = findElementById(memberSecondEphem.card.body.elements, "btn_cfg_cls");
+    const memberCloseVal =
+      memberCloseBtn?.tag === "button" && memberCloseBtn.behaviors?.[0]?.type === "callback"
+        ? memberCloseBtn.behaviors[0].value
+        : {};
     const unauthorizedClose = await configPanel.handleCardAction({
       operator: { open_id: "ou_member_2" },
-      context: { open_message_id: postedConfigMsg.messageId },
-      action: { value: closeAfterSaveVal },
+      context: { open_message_id: memberSecondEphem.messageId },
+      action: { value: memberCloseVal },
     });
     expect(unauthorizedClose.toast?.type).toBe("error");
-    expect(mock.deletedMessageIds).toEqual([]);
+    expect(mock.deletedEphemeralIds).toEqual([memberEphem.messageId]);
 
-    // 4. Opener (`ou_member_1`) CAN close the temporary Config Card -> deletes via `im.message.delete`
+    // 4. Opener (`ou_member_1`) closes their ephemeral Config Card -> deletes via `POST /open-apis/ephemeral/v1/delete`
     const openerClose = await configPanel.handleCardAction({
       operator: { open_id: "ou_member_1" },
-      context: { open_message_id: postedConfigMsg.messageId },
-      action: { value: closeAfterSaveVal },
+      context: { open_message_id: memberSecondEphem.messageId },
+      action: { value: memberCloseVal },
     });
     expect(openerClose.toast).toEqual({
       type: "info",
       content: "Closed Project Config Card.",
     });
-    expect(mock.deletedMessageIds).toEqual([postedConfigMsg.messageId]);
+    expect(mock.deletedEphemeralIds).toEqual([memberEphem.messageId, memberSecondEphem.messageId]);
+    expect(mock.deletedMessageIds).toEqual([]);
 
-    // 5. Maintainer (`ou_maint_a`) can also close any project Config Card, and fallback to `client.request(DELETE)` works when `im.message.delete` is absent
+    // 5. Non-ephemeral card close fallback (`client.request(DELETE /open-apis/im/v1/messages/...)`) still works cleanly
     const requestFallbackDeleted: string[] = [];
     const fallbackClient = {
       request: async (req: { method: string; url: string }) => {
@@ -2232,7 +2384,14 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     const maintClose = await fallbackController.handleCardAction({
       operator: { open_id: "ou_maint_a" },
       context: { open_message_id: "om_temp_cfg_2" },
-      action: { value: closeAfterSaveVal },
+      action: {
+        value: {
+          scope: "project",
+          projectId: "demo-app",
+          action: CONFIG_CARD_ACTIONS.CLOSE,
+          dismissible: true,
+        },
+      },
     });
     expect(maintClose.toast).toEqual({
       type: "info",
@@ -2982,7 +3141,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     }
   });
 
-  it("prioritizes canonical planDocToken and acceptanceDocToken over legacy gate1DocToken/gate2DocToken on ProjectDashboardCard", () => {
+  it("omits legacy Review Doc buttons and orange borders on ProjectDashboardCard approval rows even when legacy doc tokens exist on disk", () => {
     const nowIso = "2026-12-26T00:00:00.000Z";
     const card = buildProjectDashboardCard({
       project: {
@@ -3033,10 +3192,12 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
 
     assertValidCardV2Schema(card);
     const serialized = JSON.stringify(card);
-    expect(serialized).toContain("https://feishu.cn/docx/doxcn_plan_r2");
-    expect(serialized).toContain("https://feishu.cn/docx/doxcn_accept_r1");
+    expect(serialized).not.toContain("doxcn_plan_r2");
+    expect(serialized).not.toContain("doxcn_accept_r1");
     expect(serialized).not.toContain("doxcn_legacy_gate1");
     expect(serialized).not.toContain("doxcn_legacy_gate2");
+    expect(serialized).not.toContain("Review Doc");
+    expect(serialized).not.toContain('"border_color":"orange"');
     expect(serialized).toContain("Member · …1");
     expect(serialized).not.toContain("ou_1");
   });
