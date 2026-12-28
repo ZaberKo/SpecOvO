@@ -1,0 +1,3 @@
+# Tasks — `relax-same-thread-lark-cli-constraint`
+
+- [ ] 1.1 Replace the dogmatic `NEVER call lark-cli im to read this thread itself` ban in `buildOrchestratorSystemPrompt` and `buildGenericSubagentSystemPrompt` (`src/agents/prompts.ts`) with clear default guidance (routine context in live window, compacted/un-truncated same-thread logs in `durable/<base64url(threadId)>/` via `node`/`jq` filtering, and live Feishu message edits/recalls or external chats/docs via `lark-cli --as bot`), and update the corresponding prompt assertions in `tests/agents/subagents.test.ts` and `tests/agents/orchestrator.test.ts`.
