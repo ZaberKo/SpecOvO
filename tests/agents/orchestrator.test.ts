@@ -289,6 +289,7 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
     );
     expect(observedOrchSystemPrompt).toContain('<available_skills>');
     expect(observedOrchSystemPrompt).toContain(expectedExportThreadDurableDir);
+    expect(observedOrchSystemPrompt).toContain('live Feishu message edits or recalls');
     expect(observedOrchSystemPrompt).not.toContain('--thread omt_export_thread_1');
     expect(observedEmptyStatus).toContain('[]');
     expect(SHORT_AGENT_ID_PATTERN.test(spawnedChildId)).toBe(true);
