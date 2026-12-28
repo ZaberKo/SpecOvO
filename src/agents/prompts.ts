@@ -220,7 +220,7 @@ export interface BuildGenericSubagentPromptOptions {
 
 /**
  * Builds the system prompt for SpecOvO's persistent resumable generic `Subagent`
- * (`read`, `write`, `edit`, project-scoped `bwrap` `bash`, `send_message`, and 10 `<available_skills>`).
+ * (`read`, `write`, `edit`, project-scoped `bwrap` `bash`, `send_message`, and 11 `<available_skills>`).
  */
 export function buildGenericSubagentSystemPrompt(
   options: BuildGenericSubagentPromptOptions,
