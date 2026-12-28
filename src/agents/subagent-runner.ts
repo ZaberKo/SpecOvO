@@ -443,8 +443,15 @@ export async function startGenericSubagent(
 
   const projectScratchDirPath = specovoPaths?.projectScratchTmpDir(options.projectId);
   const projectArtifactsDirPath = specovoPaths?.artifactsRootDir(options.projectId);
+  const resolvedThreadDurableDirPath =
+    resolvedDurableDir && path.basename(path.dirname(resolvedDurableDir)) === 'subagents'
+      ? path.dirname(path.dirname(resolvedDurableDir))
+      : specovoPaths && options.threadId && options.threadId.trim().length > 0
+        ? specovoPaths.threadDurableDir(options.projectId, options.threadId)
+        : undefined;
   const systemInstructions = buildGenericSubagentSystemPrompt({
     projectId: options.projectId,
+    ...(options.threadId ? { threadId: options.threadId } : {}),
     subagentId,
     parentId,
     ...(options.chatId ? { chatId: options.chatId } : {}),
@@ -454,6 +461,9 @@ export async function startGenericSubagent(
           projectStateDirPath: specovoPaths.stateDir(options.projectId),
           projectArtifactsDirPath,
         }
+      : {}),
+    ...(resolvedThreadDurableDirPath
+      ? { threadDurableDirPath: resolvedThreadDurableDirPath }
       : {}),
     mode,
     readOnly: effectiveReadOnly,

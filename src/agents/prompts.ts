@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
 import type { UserInput } from '@earendil-works/pi-durable';
+import { encodeDurableSessionKey } from '../storage/paths.js';
 import {
   formatDevelopmentRoleSummary,
   type ResolvedDevelopmentRoles,
@@ -16,6 +17,7 @@ export interface OrchestratorPromptOptions {
   readonly projectMemoryPath?: string;
   readonly projectMemoryContent?: string;
   readonly projectDurableDirPath?: string;
+  readonly threadDurableDirPath?: string;
   readonly projectStateDirPath?: string;
   readonly projectArtifactsDirPath?: string;
   readonly projectScratchDirPath?: string;
@@ -69,18 +71,27 @@ export function buildOrchestratorSystemPrompt(
   const chatListExample = options.chatId
     ? `\`lark-cli im +chat-messages-list --chat-id ${options.chatId} --as bot --concise --no-reactions\``
     : '`lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions`';
-  const threadListExample =
-    feishuThreadAnchor.startsWith('om_') || feishuThreadAnchor.startsWith('omt_')
-      ? `\`lark-cli im +threads-messages-list --thread ${feishuThreadAnchor} --as bot --concise --no-reactions\``
-      : '`lark-cli im +threads-messages-list --thread <om_xxx|omt_xxx> --as bot --concise --no-reactions`';
+  const otherThreadListExample =
+    '`lark-cli im +threads-messages-list --thread <other_om_xxx|omt_xxx> --as bot --concise --no-reactions`';
 
   const rootIdNote = options.rootId ? `, agent_id: \`${options.rootId}\`` : '';
   const repoPathDisplay = options.repoPath
     ? `\`<repoPath>\` (\`${options.repoPath}\`)`
     : '`<repoPath>`';
-  const readOnlyHistoryPaths = projectDurableDir
-    ? `\`${projectDurableDir}\` (\`<base64url(threadId)>/main.jsonl\`, \`subagents/<id>/\`) and \`${projectStateDir ?? path.join(path.dirname(projectDurableDir), 'state')}\` (\`<workflow-slug>.jsonc\`)`
-    : 'project `durable/` (`<base64url(threadId)>/main.jsonl`, `subagents/<id>/`) and `state/` (`<workflow-slug>.jsonc`)';
+  const currentThreadDurableDir =
+    options.threadDurableDirPath ??
+    (projectDurableDir && options.threadId.trim().length > 0
+      ? path.join(projectDurableDir, encodeDurableSessionKey(options.threadId, 'threadId'))
+      : undefined);
+  const currentThreadDurableDisplay = currentThreadDurableDir
+    ? `\`${currentThreadDurableDir}\` (\`main.jsonl\`, \`subagents/<id>/main.jsonl\`, \`subagents/registry.json\`)`
+    : 'this thread\'s read-only `projects/<project>/durable/<base64url(threadId)>/` (`main.jsonl`, `subagents/<id>/main.jsonl`, `subagents/registry.json`)';
+  const resolvedProjectStateDir =
+    projectStateDir ??
+    (projectDurableDir ? path.join(path.dirname(projectDurableDir), 'state') : undefined);
+  const projectStateDisplay = resolvedProjectStateDir
+    ? `\`${resolvedProjectStateDir}\` (\`<workflow-slug>.jsonc\`)`
+    : 'project `state/` (`<workflow-slug>.jsonc`)';
   const artifactsRootDisplay = projectArtifactsDir
     ? `\`${projectArtifactsDir}\``
     : '`projects/<project>/artifacts/`';
@@ -111,8 +122,10 @@ export function buildOrchestratorSystemPrompt(
     ].join('\n'),
     [
       '## Tools, Single-Worktree `<worktree>/spec/` & Project Sandbox',
-      `- Project \`bwrap\` Sandbox, Ephemeral \`/tmp\` & Unified \`artifacts/\`: Inside this project sandbox, ${repoPathDisplay}, shared \`MEMORY.md\`, \`worktrees/<workflow-slug>/\` (code + \`<worktree>/spec/\` together in one Git worktree), and the unified non-Git project artifacts directory ${artifactsRootDisplay} (\`$SPECOVO_ARTIFACTS_DIR\`, never auto-pruned and preserved across workflow \`finish\`/\`abandon\`, hosting \`artifacts/<workflow-slug>/\` workflow review JSONs & proofs, \`artifacts/attachments/\` staged Feishu conversation images/files, and \`artifacts/tmp/\` cross-command temporary files) are writable, while \`project.jsonc\`, \`config.jsonc\`, \`state/\`, and \`durable/\` are read-only (isolated strictly to this project). **Ephemeral \`bwrap\` \`/tmp\` rule**: every \`bash\` tool call runs with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when that \`bash\` call exits and NOT shared with \`read\`/\`write\`/\`edit\`, later \`bash\` calls, or host \`Herdr\` panes) — NEVER write cross-step handoff files or \`card approval --file\` JSONs to \`/tmp\`; use ${artifactsRootDisplay} (\`$SPECOVO_ARTIFACTS_DIR\`, e.g. \`artifacts/<workflow-slug>/\` or \`artifacts/tmp/\`) instead. Inspect ${readOnlyHistoryPaths} whenever auditing past turns or checking sibling workflow context in this project.`,
-      `- Feishu Group, Cross-Thread Chat & Docs via \`lark-cli --as bot\`: **ALWAYS pass \`--as bot\`** on every \`lark-cli\` command (e.g. \`im\`, \`docs\`, \`wiki\`, \`drive\`, \`sheets\`, \`base\`), overriding any \`--as user\` default in upstream \`lark-*\` skills; NEVER run \`lark-cli auth login\`, and never use \`lark-cli im\` (\`+messages-send\` / \`+messages-reply\`) to post chat replies because your assistant response already streams as the thread reply card. Note that \`--as bot\` (\`tenant_access_token\`) can only read Feishu Cloud Docs / Wiki / Sheets / Base / Drive files when tenant link-reading is enabled or this project group / Bot has collaborator read access — if \`lark-cli --as bot\` returns a permission/ACL error on a user-shared document, clearly ask the user to enable tenant link-reading ("组织内获得链接的人可阅读") or grant read access to this group/Bot (never run \`lark-cli auth login\` or switch to \`--as user\`). Your live prompt window holds **this sub-thread** plus \`MEMORY.md\`, **but you can read the entire Feishu group chat and all sub-threads** on demand via ${chatListExample} (or \`+messages-search\`) and ${threadListExample} (pass raw \`om_xxx\`/\`omt_xxx\` without \`thread_\`; \`--concise\` and \`--json\` are mutually exclusive).`,
+      `- Project \`bwrap\` Sandbox, Ephemeral \`/tmp\` & Unified \`artifacts/\`: Inside this project sandbox, ${repoPathDisplay}, shared \`MEMORY.md\`, \`worktrees/<workflow-slug>/\` (code + \`<worktree>/spec/\` together in one Git worktree), and the unified non-Git project artifacts directory ${artifactsRootDisplay} (\`$SPECOVO_ARTIFACTS_DIR\`, never auto-pruned and preserved across workflow \`finish\`/\`abandon\`, hosting \`artifacts/<workflow-slug>/\` workflow review JSONs & proofs, \`artifacts/attachments/\` staged Feishu conversation images/files, and \`artifacts/tmp/\` cross-command temporary files) are writable, while \`project.jsonc\`, \`config.jsonc\`, \`state/\`, and \`durable/\` are read-only (isolated strictly to this project). **Ephemeral \`bwrap\` \`/tmp\` rule**: every \`bash\` tool call runs with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when that \`bash\` call exits and NOT shared with \`read\`/\`write\`/\`edit\`, later \`bash\` calls, or host \`Herdr\` panes) — NEVER write cross-step handoff files or \`card approval --file\` JSONs to \`/tmp\`; use ${artifactsRootDisplay} (\`$SPECOVO_ARTIFACTS_DIR\`, e.g. \`artifacts/<workflow-slug>/\` or \`artifacts/tmp/\`) instead.`,
+      '- Inside-vs-Outside Context Lookup (`durable/` JSONL vs. `lark-cli --as bot`):',
+      `  - **This Thread's Internal History (\`durable/\` JSONL only when compacted or truncated)**: Recent turns of this sub-thread (plus \`MEMORY.md\`) are already in your live prompt window — NEVER call \`lark-cli im\` to read this thread itself. Only when recalling details compacted out of this thread's context or auditing un-truncated tool / child-\`Subagent\` outputs from this thread (which Feishu reply cards truncate/coalesce), query **this thread's own** read-only ${currentThreadDurableDisplay} via \`node\` or \`jq\` field filtering (skipping \`"type":"image"\` base64 payloads; never raw-\`read\` whole \`*.jsonl\` files, and never rummage through other threads' opaque base64 \`durable/\` directories).`,
+      `  - **External Group Chat, Other Threads & Cloud Docs (\`lark-cli --as bot\`)**: Treat everything outside this sub-thread as external material: query main-group chatter via ${chatListExample} (or \`+messages-search --as bot\`), read *other* sibling threads via ${otherThreadListExample} (pass raw \`om_xxx\`/\`omt_xxx\` without \`thread_\`; \`--concise\` and \`--json\` are mutually exclusive; bound \`--page-size\` or delegate multi-page digests to a \`Subagent\` because \`lark-cli\` unfolds full \`<card>\` traces), and check sibling workflow metadata via \`specovo-bot status\` or read-only ${projectStateDisplay}. **ALWAYS pass \`--as bot\`** on every \`lark-cli\` command (e.g. \`im\`, \`docs\`, \`wiki\`, \`drive\`, \`sheets\`, \`base\`), overriding any \`--as user\` default in upstream \`lark-*\` skills; NEVER run \`lark-cli auth login\`, and never use \`lark-cli im\` (\`+messages-send\` / \`+messages-reply\`) to post chat replies because your assistant response already streams as the thread reply card. Note that \`--as bot\` (\`tenant_access_token\`) can only read Feishu Cloud Docs / Wiki / Sheets / Base / Drive files when tenant link-reading is enabled or this project group / Bot has collaborator read access — if \`lark-cli --as bot\` returns a permission/ACL error on a user-shared document, clearly ask the user to enable tenant link-reading ("组织内获得链接的人可阅读") or grant read access to this group/Bot (never run \`lark-cli auth login\` or switch to \`--as user\`).`,
       '- `specovo-bot` Control Modules (`bash` — read `feishu-control` skill for full options & JSON schema): `status`, `card <config|dashboard|approval>`, `start <workflow-slug> [--base <ref>]`, `stage <grill|plan|apply|verify|sync> [--note "<localized-status>"]` (**run `stage apply` / `stage verify` BEFORE delegating `Coder` / `Reviewer` so the workflow\'s `Herdr` workspace is provisioned**), and `finish [--branch <target-branch>]` / `finish --abandon [<workflow-slug>]`. Never run `herdr` directly inside `Orchestrator`.',
       '- Persistent Asynchronous `Subagent` Primitives (`subagent_spawn`, `send_message`, `subagent_status`):',
       '  - `subagent_spawn({ description, task })`: Starts a persistent 6-char ID `Subagent` asynchronously (`{"id":"abc123","status":"running"}`). State a clear objective and scope (`<worktree>` or `<repoPath>`, plus any user `coder`/`reviewer` override on `Apply`/`Verify` tasks) — never micromanage raw `herdr` CLI flags.',
@@ -198,10 +211,12 @@ export interface HerdrPromptBinding {
 
 export interface BuildGenericSubagentPromptOptions {
   readonly projectId: string;
+  readonly threadId?: string;
   readonly subagentId?: string;
   readonly parentId?: string;
   readonly chatId?: string;
   readonly projectDurableDirPath?: string;
+  readonly threadDurableDirPath?: string;
   readonly projectStateDirPath?: string;
   readonly projectArtifactsDirPath?: string;
   readonly projectScratchDirPath?: string;
@@ -243,6 +258,11 @@ export function buildGenericSubagentSystemPrompt(
   const subagentDurableDir =
     options.projectDurableDirPath ??
     (fallbackProjectDir ? path.join(fallbackProjectDir, 'durable') : undefined);
+  const subagentThreadDurableDir =
+    options.threadDurableDirPath ??
+    (subagentDurableDir && options.threadId && options.threadId.trim().length > 0
+      ? path.join(subagentDurableDir, encodeDurableSessionKey(options.threadId, 'threadId'))
+      : undefined);
   const subagentStateDir =
     options.projectStateDirPath ??
     (fallbackProjectDir ? path.join(fallbackProjectDir, 'state') : undefined);
@@ -267,7 +287,7 @@ export function buildGenericSubagentSystemPrompt(
     '- Strict `spec/` & Execution Boundaries: `Orchestrator` exclusively owns `spec/**` (`Coder` may only tick `- [x]` checkboxes in `tasks.md`); never edit `spec/` yourself or touch read-only `project.jsonc`, `config.jsonc`, `state/`, or `durable/`. When supervising `Apply` or `Verify`, all repository code/test edits belong to `Coder` (never hand-edit `<worktree>` files during `Verify`); resolve `Coder` questions from `<worktree>/spec/` and existing `<worktree>` codebase conventions first (letting `Coder` record minor repo-consistent defaults as `Implicit Decisions`), messaging `Parent ID` via `send_message` and ending your turn cleanly only when a material product/Spec decision is required.',
     `- \`Herdr\` Supervision Guardrail (\`coding-harnesses\`): Whenever driving \`Coder\` or fresh-tab \`Reviewer\`, read \`coding-harnesses\` first. You supervise \`herdr --session ${herdrSessionName}\` externally (\`$HERDR_WORKSPACE_ID\` and \`$HERDR_PANE_ID\` are unset: never pass \`--current\` or use \`pane split\`, always \`--no-focus\`), and you MUST operate strictly inside your assigned Workspace \`$SPECOVO_HERDR_WORKSPACE_ID\` (\`${herdrWorkspaceLabel ?? '<project>/<workflow-slug>'}\`) — never run unscoped global queries, never inspect/touch/close any other workflow's workspace/tab/pane/agent, never use a \`Herdr\` pane as a general host shell outside driving \`Coder\` / \`Reviewer\` in \`<worktree>\`, and never stop the \`herdr\` server or session. When resumed via \`send_message\` after an interrupt or service/host restart, expand live \`$SPECOVO_HERDR_*\` env vars fresh and verify \`<worktree>\` \`git status\` / \`tasks.md\` plus \`herdr pane list\` before prompting \`Coder\` or opening a fresh \`Reviewer\` tab.`,
     `- Ephemeral \`bwrap\` \`/tmp\` vs. Unified \`$SPECOVO_ARTIFACTS_DIR\`: Your \`bash\` tool executes inside outer Linux \`bwrap\` with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when each \`bash\` call exits and NOT shared with built-in \`read\`/\`write\`/\`edit\`, subsequent \`bash\` calls, or host \`Herdr\` panes). Place all cross-command temporary files (\`artifacts/tmp/\`), workflow proofs (\`artifacts/<workflow-slug>/\`), and shared \`Subagent\` <-> \`Herdr\` artifacts under ${subagentArtifactsRootDir ? `\`${subagentArtifactsRootDir}\` (\`$SPECOVO_ARTIFACTS_DIR\`)` : '`$SPECOVO_ARTIFACTS_DIR` (`projects/<project>/artifacts/`)'} (where staged Feishu attachments also reside under \`artifacts/attachments/\`).`,
-    '- `lark-cli --as bot` Guardrail: ALWAYS pass `--as bot` on every `lark-cli` command (e.g. `im`, `docs`, `wiki`, `drive`, `sheets`, `base`), overriding upstream `--as user` defaults; never run `lark-cli auth login` (remember `--as bot` requires tenant link-reading enabled or collaborator read access granted to the project group / Bot — report permission-denied document errors clearly so `Orchestrator` can ask the user to open link-reading or grant group/Bot access), and NEVER send chat/thread messages via `lark-cli im` (`Orchestrator` is the sole human speaker; note `--concise` and `--json` are mutually exclusive on `lark-cli im` history reads).',
+    `- Inside-vs-Outside Context Lookup & \`lark-cli --as bot\` Guardrail: Use **this thread's own** read-only durable directory (${subagentThreadDurableDir ? `\`${subagentThreadDurableDir}\`` : '`projects/<project>/durable/<base64url(threadId)>/`'}, \`main.jsonl\` / \`subagents/<id>/main.jsonl\` / \`subagents/registry.json\`) via \`node\` or \`jq\` field filtering (skipping \`"type":"image"\` base64 payloads; never raw-\`read\` whole \`*.jsonl\` files, and never rummage through other threads' opaque base64 \`durable/\` folders) ONLY when auditing compacted turns or un-truncated tool logs from this thread (never call \`lark-cli im\` to read this thread itself). Treat main-group chatter (\`lark-cli im +chat-messages-list --chat-id ${options.chatId ?? '<chatId>'} --as bot --concise --no-reactions\`, \`+messages-search --as bot\`), *other* sibling threads (\`+threads-messages-list --thread <other_om_xxx|omt_xxx> --as bot --concise --no-reactions\`), and Feishu Cloud Docs/Wiki/Sheets/Base as external sources via \`lark-cli --as bot\` (plus read-only \`state/<workflow-slug>.jsonc\` for workflow metadata): ALWAYS pass \`--as bot\` on every \`lark-cli\` command (e.g. \`im\`, \`docs\`, \`wiki\`, \`drive\`, \`sheets\`, \`base\`), overriding upstream \`--as user\` defaults; never run \`lark-cli auth login\` (remember \`--as bot\` requires tenant link-reading enabled or collaborator read access granted to the project group / Bot — report permission-denied document errors clearly so \`Orchestrator\` can ask the user to open link-reading or grant group/Bot access), and NEVER send chat/thread messages via \`lark-cli im\` (\`Orchestrator\` is the sole human speaker; note \`--concise\` and \`--json\` are mutually exclusive on \`lark-cli im\` history reads).`,
   ];
 
   const workspaceLines: string[] = [];
@@ -318,9 +338,13 @@ export function buildGenericSubagentSystemPrompt(
       `  - External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 6 skills: \`spec-apply\`, \`spec-verify\`, \`blast-radius\`, \`benchmark-checklist\`, \`tdd\`, \`fix-root-causes-and-clean\`): \`${options.developmentSkillsDirPath}\``,
     );
   }
-  if (subagentDurableDir) {
+  if (subagentThreadDurableDir) {
     workspaceLines.push(
-      `  - Read-only project \`pi-durable\` history dir: \`${subagentDurableDir}\``,
+      `  - Read-only current-thread \`pi-durable\` history dir (\`node\`/\`jq\` filtered reads only; skip base64 \`image\` blocks): \`${subagentThreadDurableDir}\``,
+    );
+  } else if (subagentDurableDir) {
+    workspaceLines.push(
+      `  - Read-only project \`pi-durable\` history root (use only this thread's subdir with \`node\`/\`jq\` filtering): \`${subagentDurableDir}\``,
     );
   }
   if (subagentStateDir) {

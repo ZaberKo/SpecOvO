@@ -1622,6 +1622,7 @@ export class ThreadOrchestratorManager {
         projectMemoryPath,
         projectMemoryContent,
         projectDurableDirPath: paths.durableDir(projectConfig.name),
+        threadDurableDirPath: paths.threadDurableDir(projectConfig.name, threadId),
         projectStateDirPath: paths.stateDir(projectConfig.name),
         projectArtifactsDirPath: paths.artifactsRootDir(projectConfig.name),
         activeChangeSlug,

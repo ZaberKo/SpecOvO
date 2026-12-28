@@ -32,6 +32,7 @@ import {
   type MailboxDelivery,
   type SandboxedBashRequest,
 } from '../../src/agents/index.js';
+import { encodeDurableSessionKey } from '../../src/storage/paths.js';
 
 describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/send_message) & Per-Project Sandbox Env', () => {
   let tempDir: string;
@@ -363,6 +364,12 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       ),
       (ctx) => {
         const allJson = JSON.stringify(ctx.messages);
+        expect(allJson).toContain(
+          path.join(specovoHome, 'projects', 'proj-alpha', 'durable', 't1'),
+        );
+        expect(allJson).toContain(
+          'never call `lark-cli im` to read this thread itself',
+        );
         observedWrongTargetError = allJson;
         expect(allJson).toContain('Message from par999:\\nYes, include UTF-8 BOM');
         return fauxAssistantMessage(
@@ -372,6 +379,12 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       // Second run (resume after idle) retains full conversation history!
       (ctx) => {
         const allJson = JSON.stringify(ctx.messages);
+        expect(allJson).toContain(
+          path.join(specovoHome, 'projects', 'proj-alpha', 'durable', 't1'),
+        );
+        expect(allJson).toContain(
+          'never call `lark-cli im` to read this thread itself',
+        );
         expect(allJson).toContain('Applied UTF-8 BOM per parent steer.');
         expect(allJson).toContain('Message from par999:\\nAlso trim trailing spaces.');
         return fauxAssistantMessage('Trimmed trailing spaces on resumed conversation.');
@@ -1010,21 +1023,41 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
 
     const orchPromptArtifacts = buildOrchestratorSystemPrompt({
       projectId: 'proj-alpha',
-      threadId: 'omt_1',
+      threadId: 'thread_omt_alpha_42',
+      chatId: 'oc_group_alpha_123',
       repoPath: repoDir,
       projectMemoryPath: path.join(specovoHome, 'projects', 'proj-alpha', 'MEMORY.md'),
       activeChangeSlug: 'feat-csv',
       worktreePath: worktreeDir,
       artifactsDirPath: artifactsDir,
     });
+    const expectedThreadDurableDir = path.join(
+      specovoHome,
+      'projects',
+      'proj-alpha',
+      'durable',
+      encodeDurableSessionKey('thread_omt_alpha_42', 'threadId'),
+    );
     expect(orchPromptArtifacts).toContain(expectedArtifactsRoot);
     expect(orchPromptArtifacts).toContain('$SPECOVO_ARTIFACTS_DIR');
     expect(orchPromptArtifacts).toContain('Ephemeral `bwrap` `/tmp` rule');
     expect(orchPromptArtifacts).not.toContain('SPECOVO_SCRATCH_DIR');
     expect(orchPromptArtifacts).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
+    expect(orchPromptArtifacts).toContain(expectedThreadDurableDir);
+    expect(orchPromptArtifacts).toContain('NEVER call `lark-cli im` to read this thread itself');
+    expect(orchPromptArtifacts).toContain(
+      'lark-cli im +threads-messages-list --thread <other_om_xxx|omt_xxx> --as bot --concise --no-reactions',
+    );
+    expect(orchPromptArtifacts).not.toContain('--thread omt_alpha_42');
+    expect(orchPromptArtifacts).toContain('skipping `"type":"image"` base64 payloads');
+    expect(orchPromptArtifacts).toContain(
+      "never rummage through other threads' opaque base64 `durable/` directories",
+    );
 
     const subPromptArtifacts = buildGenericSubagentSystemPrompt({
       projectId: 'proj-alpha',
+      threadId: 'thread_omt_alpha_42',
+      chatId: 'oc_group_alpha_123',
       changeSlug: 'feat-csv',
       worktreePath: worktreeDir,
       artifactsDirPath: artifactsDir,
@@ -1034,6 +1067,16 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
     expect(subPromptArtifacts).not.toContain('SPECOVO_SCRATCH_DIR');
     expect(subPromptArtifacts).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
     expect(subPromptArtifacts).toContain('never use a `Herdr` pane as a general host shell');
+    expect(subPromptArtifacts).toContain(expectedThreadDurableDir);
+    expect(subPromptArtifacts).toContain('never call `lark-cli im` to read this thread itself');
+    expect(subPromptArtifacts).toContain(
+      '+threads-messages-list --thread <other_om_xxx|omt_xxx> --as bot --concise --no-reactions',
+    );
+    expect(subPromptArtifacts).not.toContain('--thread omt_alpha_42');
+    expect(subPromptArtifacts).toContain('skipping `"type":"image"` base64 payloads');
+
+    const dmPromptBoundary = buildGlobalAdminDmSystemPrompt('@SpecOvO');
+    expect(dmPromptBoundary).not.toContain('durable');
   });
 
   it('injects live herdrBinding workspace/tab/pane/agent handles into Subagent system prompt and bash env', async () => {
