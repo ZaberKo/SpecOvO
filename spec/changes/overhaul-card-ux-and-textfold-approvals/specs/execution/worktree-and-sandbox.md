@@ -1,0 +1,4 @@
+## Concepts & State
+
+- **Single-Repository In-Repo `<repo>/spec/`, Flattened Worktrees & Unified `projects/<project>/artifacts/` (`$SPECOVO_ARTIFACTS_DIR`)**:
+  - `projects/<project>/artifacts/` (`0700`, `$SPECOVO_ARTIFACTS_DIR`) is the single unified non-Git project directory shared writable across `Orchestrator`, `Subagent`, and host `Herdr` `Coder`/`Reviewer` panes (`--add-dir "$SPECOVO_ARTIFACTS_DIR"`), surviving individual workflow `finish` / `Abandon` and daemon restarts without split `SPECOVO_PROOF_ARTIFACTS_DIR` / `SPECOVO_SCRATCH_DIR` environment variables — hosting `artifacts/<workflow-slug>/` (workflow point-first review Markdown snapshots & proof screenshots), `artifacts/attachments/` (staged Feishu conversation images & files), and ordinary `artifacts/tmp/` subdirectories so `git status` inside `worktrees/<workflow-slug>/` stays clean.
