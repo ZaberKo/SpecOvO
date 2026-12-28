@@ -351,7 +351,6 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       ],
       coderLabel: 'claude',
       reviewerLabel: 'codex',
-      reviewDocUrl: 'https://feishu.cn/docx/doxcnSearchPlan01',
       revisionRound: 1,
       mergeReadiness: {
         targetBranch: 'main',
@@ -392,7 +391,6 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       ],
       coderLabel: 'claude',
       reviewerLabel: 'codex',
-      reviewDocUrl: 'https://feishu.cn/docx/doxcnNavReview02',
       revisionRound: 2,
       mergeReadiness: {
         targetBranch: 'main',
@@ -432,7 +430,6 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
       ],
       coderLabel: 'codex',
       reviewerLabel: 'claude',
-      reviewDocUrl: 'https://feishu.cn/docx/doxcnCacheVerify03',
       revisionRound: 1,
       mergeReadiness: {
         targetBranch: 'dev',
@@ -471,7 +468,6 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
         { id: '1.2', text: 'Add session signing and audit logging', done: true },
         { id: '1.3', text: 'Complete full RBAC boundary test matrix', done: true },
       ],
-      reviewDocUrl: 'https://feishu.cn/docx/doxcnAuthReview03',
     },
     {
       slug: 'legacy-sidebar',
@@ -492,7 +488,6 @@ export const DEMO_GIT_GRAPH_SNAPSHOT: GitGraphSnapshot = {
         '71a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f914',
         '61a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f915',
       ],
-      reviewDocUrl: 'https://feishu.cn/docx/doxcnSidebar04',
     },
     {
       slug: 'old-sidebar-draft',

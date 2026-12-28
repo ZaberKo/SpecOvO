@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { FeishuSdkClient } from "../types.js";
@@ -142,7 +141,7 @@ export async function readValidatedScreenshotUpload(params: {
     );
   }
 
-  const uploadFileName = `screenshot-${randomUUID()}${detected}`;
+  const uploadFileName = `screenshot-${Date.now()}${detected}`;
   return {
     uploadFileName,
     buffer,
@@ -150,71 +149,61 @@ export async function readValidatedScreenshotUpload(params: {
 }
 
 /**
- * Validates, uploads, and attaches all pending Gate-2 test screenshots onto their
- * placeholder `Image` blocks inside a newly populated review Cloud Doc.
+ * Uploads a validated local raster screenshot for inline rendering inside a CardKit 2.0
+ * `{ tag: "img", img_key }` element via Feishu `im.v1.image.create` (`image_type: "message"`).
  */
-export async function uploadAndAttachDocxScreenshots(params: {
+export async function uploadCardMessageScreenshot(params: {
   readonly client: FeishuSdkClient;
-  readonly documentId: string;
-  readonly pendingUploads: readonly PendingDocxImageUpload[];
-  readonly blockIdMap: ReadonlyMap<string, string>;
-  readonly screenshotAllowedRootDir?: string;
-  readonly screenshotAllowedRootDirs?: readonly string[];
-}): Promise<void> {
-  if (params.pendingUploads.length === 0) {
-    return;
-  }
+  readonly filePath: string;
+  readonly allowedRootDirs: readonly string[];
+}): Promise<string> {
+  const validated = await readValidatedScreenshotUpload({
+    filePath: params.filePath,
+    allowedRootDirs: params.allowedRootDirs,
+  });
 
-  const allowedRoots = [
-    ...(params.screenshotAllowedRootDirs ?? []),
-    ...(params.screenshotAllowedRootDir ? [params.screenshotAllowedRootDir] : []),
-  ];
-  if (allowedRoots.length === 0) {
+  const imImageApi = (
+    params.client.im as unknown as {
+      v1?: {
+        image?: {
+          create?: (payload: {
+            data: { image_type: "message"; image: Buffer };
+          }) => Promise<{ code?: number; msg?: string; data?: { image_key?: string }; image_key?: string }>;
+        };
+      };
+      image?: {
+        create?: (payload: {
+          data: { image_type: "message"; image: Buffer };
+        }) => Promise<{ code?: number; msg?: string; data?: { image_key?: string }; image_key?: string }>;
+      };
+    }
+  );
+
+  const createFn = imImageApi?.v1?.image?.create ?? imImageApi?.image?.create;
+  if (typeof createFn !== "function") {
     throw new Error(
-      "screenshotAllowedRootDir is required when publishing review docs with screenshots",
+      `Feishu SDK client lacks im.v1.image.create for uploading screenshot "${path.basename(params.filePath)}"`,
     );
   }
 
-  for (const pending of params.pendingUploads) {
-    const targetBlockId =
-      params.blockIdMap.get(pending.placeholderBlockId) ?? pending.placeholderBlockId;
-    const validated = await readValidatedScreenshotUpload({
-      filePath: pending.screenshot.filePath,
-      allowedRootDirs: allowedRoots,
-    });
-
-    const uploadRes = await params.client.drive.media.uploadAll({
-      data: {
-        file_name: validated.uploadFileName,
-        parent_type: "docx_image",
-        parent_node: targetBlockId,
-        size: validated.buffer.length,
-        file: validated.buffer,
-        extra: JSON.stringify({ drive_route_token: params.documentId }),
-      },
-    });
-    const fileToken = uploadRes?.file_token;
-    if (!fileToken) {
-      throw new Error(
-        `Failed to upload Gate-2 screenshot "${pending.screenshot.filePath}": no file_token returned`,
-      );
-    }
-
-    const patchRes = await params.client.docx.documentBlock.patch({
-      path: {
-        document_id: params.documentId,
-        block_id: targetBlockId,
-      },
-      data: {
-        replace_image: {
-          token: fileToken,
-        },
-      },
-    });
-    if (patchRes.code !== undefined && patchRes.code !== 0) {
-      throw new Error(
-        `Failed to attach screenshot to block "${targetBlockId}": ${patchRes.msg ?? String(patchRes.code)}`,
-      );
-    }
+  const res = await createFn({
+    data: {
+      image_type: "message",
+      image: validated.buffer,
+    },
+  });
+  if (res && res.code !== undefined && res.code !== 0) {
+    throw new Error(
+      `Failed to upload card screenshot "${path.basename(params.filePath)}": ${res.msg ?? String(res.code)}`,
+    );
   }
+  const imageKey = res?.data?.image_key?.trim() || res?.image_key?.trim();
+  if (!imageKey) {
+    throw new Error(
+      `Failed to upload card screenshot "${path.basename(params.filePath)}": no image_key returned`,
+    );
+  }
+  return imageKey;
 }
+
+export type { PendingDocxImageUpload };

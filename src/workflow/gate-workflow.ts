@@ -28,7 +28,6 @@ import {
 import { sanitizeFeishuErrorMessage } from '../feishu/safe-error.js';
 import {
   resolveFeishuWebOrigin,
-  type BatchDocumentComment,
   type FeishuCardActionResponse,
   type FeishuCardActionTriggerEvent,
   type FeishuSdkClient,
@@ -700,20 +699,6 @@ export class GateWorkflowEngine {
     options?: { deferOutboundSync?: boolean },
   ): Promise<PairedRevertResult> {
     return this.closeoutLifecycle.revertMergedTask(request, options);
-  }
-
-  public fetchActiveReviewDocComments(
-    projectId: string,
-    task: WorkflowState,
-  ): Promise<
-    | {
-        readonly phase: ApprovalPhase;
-        readonly docToken: string;
-        readonly comments: BatchDocumentComment[];
-      }
-    | undefined
-  > {
-    return this.approvalLifecycle.fetchActiveReviewDocComments(projectId, task);
   }
 
   public async refreshProjectDashboard(projectId: string): Promise<void> {

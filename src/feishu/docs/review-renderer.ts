@@ -4,18 +4,6 @@ export {
   type ReplaceDocumentDescendantsParams,
 } from "./docx-client.js";
 export {
-  buildGate1ReviewInputFromChangeFiles,
-  mapCommentQuoteToCanonicalFiles,
-  type CanonicalSpecFileContent,
-  type Gate1ChangeFilesInput,
-  type QuoteSourceMatch,
-} from "./legacy-gate1-builder.js";
-export {
-  assertConcreteDecisionHeading,
-  buildSinglePageReviewDocBlocks,
-  publishSinglePageReviewDoc,
-} from "./review-doc-builder.js";
-export {
   approvalPhaseToGateKind,
   gateKindToApprovalPhase,
   ReviewSubmissionItemSchema,
@@ -41,5 +29,4 @@ export {
 export {
   MAX_SCREENSHOT_BYTES,
   readValidatedScreenshotUpload,
-  uploadAndAttachDocxScreenshots,
 } from "./screenshot-upload.js";

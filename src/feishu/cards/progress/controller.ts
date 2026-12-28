@@ -308,7 +308,6 @@ export class ThreadProgressCardController {
 
     this.lastRemindedAtMs = currentMs;
     const gateName = this.state.stage === "plan_review" ? "Plan Review" : "Outcome Acceptance";
-    const docHint = this.state.reviewDocUrl ? `\nReview Doc: ${this.state.reviewDocUrl}` : "";
     for (const maintainerId of maintainers) {
       await this.client.im.message.create({
         params: { receive_id_type: "open_id" },
@@ -316,7 +315,7 @@ export class ThreadProgressCardController {
           receive_id: maintainerId,
           msg_type: "text",
           content: JSON.stringify({
-            text: `Reminder: Workflow "${this.state.taskSlug}" in project "${this.state.projectId}" is awaiting ${gateName} in-thread.${docHint}`,
+            text: `Reminder: Workflow "${this.state.taskSlug}" in project "${this.state.projectId}" is awaiting ${gateName} in-thread.`,
           }),
         },
       });

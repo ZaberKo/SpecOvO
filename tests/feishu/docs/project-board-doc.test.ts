@@ -5,12 +5,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   BUILTIN_HTML5_ADDON_COMPONENT_TYPE_ID,
   buildProjectBoardDocBlocks,
-  buildSinglePageReviewDocBlocks,
+  buildSelfContainedGitGraphHtml,
   ensureGroupBoardChatTab,
   FeishuChatMemberNameCache,
   ProjectBoardDocSynchronizer,
-  reviewSubmissionToSinglePageDocInput,
-  validateReviewSubmission,
 } from "../../../src/feishu/docs/index.js";
 import {
   DocxBlockType,
@@ -495,56 +493,34 @@ describe("ProjectBoardDocSynchronizer, chat_tab Fallback, Member Names & ReviewS
     expect(noRequestResult.error).toContain("unavailable");
   });
 
-  it("validates ReviewSubmissionSchema via TypeBox and maps cleanly into 3-layer folded Review Cloud Doc blocks", () => {
-    // Rejects invalid payload (missing required goal / empty items)
-    expect(() =>
-      validateReviewSubmission({
-        title: "Missing Goal",
-        items: [],
-      }),
-    ).toThrow(/Invalid ReviewSubmission JSON/);
-
-    const validated = validateReviewSubmission({
-      title: "Add Rate Limiter Middleware",
-      goal: "Throttle abusive API bursts with a 100 req/min sliding window per tenant.",
-      outOfScope: ["Distributed Redis clustering"],
-      removedOrBreaking: ["Legacy X-RateLimit-Old header removed"],
-      items: [
+  it("omits Review Doc links completely from the single-file HTML5 Project Board bundle", () => {
+    const html = buildSelfContainedGitGraphHtml({
+      version: 1,
+      project: "demo-app",
+      defaultBranch: "main",
+      emptyRepo: false,
+      truncatedHistory: false,
+      syncedAt: "2026-12-28T00:00:00.000Z",
+      contentHash: "a".repeat(64),
+      branches: [],
+      tags: [],
+      commits: [],
+      workflows: [
         {
-          id: "limit_window",
-          tier: "yellow",
-          takeaway: "Default to 100 requests per 60s window when tenant override is unset",
-          key: "AI-assumed default aligned with current p99 peak traffic (62 req/min).",
-          full: "### Requirement: Default Limit\nThe gateway SHALL enforce 100 req/min per tenant.",
-          sourcePath: "specs/api/rate-limit.md",
-        },
-        {
-          id: "retry_after",
-          tier: "green",
-          takeaway: "Return HTTP 429 with standard Retry-After header in seconds",
-          key: "Standard RFC-9110 retry semantics.",
-          full: "### Requirement: Retry-After\nHTTP 429 responses MUST include integer Retry-After.",
-          ioSampleCode: "HTTP/1.1 429 Too Many Requests\nRetry-After: 12",
-          screenshots: ["rate-limit-toast.png"],
+          slug: "add-rate-limiter",
+          title: "Add Rate Limiter Middleware",
+          stage: "plan_review",
+          stageLabel: "Plan Review",
+          isActive: true,
+          requester: "Zaber",
+          updatedAt: "2026-12-28T00:00:00.000Z",
+          spanCommitShas: [],
+          revisionRound: 1,
         },
       ],
     });
-
-    const docInput = reviewSubmissionToSinglePageDocInput({
-      phase: "acceptance",
-      taskSlug: "add-rate-limiter",
-      revisionRound: 1,
-      submission: validated,
-    });
-    expect(docInput.gate).toBe("gate_2");
-    expect(docInput.items).toHaveLength(2);
-    expect(docInput.items[1]?.screenshots).toEqual([{ filePath: "rate-limit-toast.png" }]);
-
-    const built = buildSinglePageReviewDocBlocks(docInput);
-    const l2Headings = built.blocks.filter((b) => b.block_type === DocxBlockType.Heading2);
-    // Risk-asymmetric default: yellow expanded (`false`), green collapsed (`true`)
-    expect(l2Headings.map((h) => h.heading2?.style?.folded)).toEqual([false, true]);
-    expect(built.pendingUploads).toHaveLength(1);
-    expect(built.pendingUploads[0]?.screenshot.filePath).toBe("rate-limit-toast.png");
+    expect(html).not.toContain("Review Doc");
+    expect(html).not.toContain("评审文档");
+    expect(html).not.toContain("reviewDocUrl");
   });
 });

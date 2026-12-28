@@ -6,7 +6,6 @@ import {
   formatRoleOverrideTag,
   getWorkflowStageLabel,
   isTerminalWorkflowStage,
-  resolveWorkflowReviewDocUrl,
   sortWorkflowsLatestFirst,
 } from "../cards/workflow-presentation.js";
 import {
@@ -157,7 +156,7 @@ function isCustomOpdevComponentTypeId(componentTypeId: string | undefined): bool
 }
 
 function synthesizeFallbackSnapshot(params: BuildProjectBoardDocParams): GitGraphSnapshot {
-  const { project, webOrigin } = params;
+  const { project } = params;
   const syncedAt = params.syncedAtIso ?? new Date().toISOString();
   const sorted = sortWorkflowsLatestFirst(params.tasks);
   const memberNames = seedMemberNamesFromWorkflows(sorted, params.memberNames);
@@ -172,9 +171,6 @@ function synthesizeFallbackSnapshot(params: BuildProjectBoardDocParams): GitGrap
     });
     const reviewerLabel = formatRoleOverrideTag("Reviewer", task.reviewer, {
       includePermissionAndArgs: false,
-    });
-    const reviewDocUrl = resolveWorkflowReviewDocUrl(task, webOrigin, {
-      sanitizeForCard: false,
     });
 
     return {
@@ -197,7 +193,6 @@ function synthesizeFallbackSnapshot(params: BuildProjectBoardDocParams): GitGrap
       spanCommitShas: [],
       ...(coderLabel ? { coderLabel } : {}),
       ...(reviewerLabel ? { reviewerLabel } : {}),
-      ...(reviewDocUrl ? { reviewDocUrl } : {}),
       revisionRound: task.revisionRound,
     };
   });

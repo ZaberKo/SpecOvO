@@ -149,7 +149,6 @@ export const GitGraphWorkflowItemSchema = Type.Object(
     tasksChecklist: Type.Optional(Type.Array(GitGraphTaskChecklistItemSchema)),
     coderLabel: Type.Optional(Type.String({ minLength: 1 })),
     reviewerLabel: Type.Optional(Type.String({ minLength: 1 })),
-    reviewDocUrl: Type.Optional(Type.String({ minLength: 1 })),
     revisionRound: Type.Optional(Type.Integer({ minimum: 0 })),
     mergeReadiness: Type.Optional(GitGraphMergeReadinessSchema),
   },

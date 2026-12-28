@@ -17,10 +17,7 @@ import type {
   BindUnboundGroupProjectResult,
 } from '../../feishu/gateway/router.js';
 import { sanitizeFeishuErrorMessage } from '../../feishu/safe-error.js';
-import {
-  resolveActiveReviewDocToken,
-  resolveFeishuWebOrigin,
-} from '../../feishu/types.js';
+import { resolveFeishuWebOrigin } from '../../feishu/types.js';
 import {
   RESERVED_WORKFLOW_SLUGS,
   SAFE_IDENTIFIER_PATTERN,
@@ -123,17 +120,6 @@ function resolveWebOrigin(store: SpecovoStore): string {
   }
 }
 
-function resolveReviewDocUrl(store: SpecovoStore, wf: WorkflowState): string | undefined {
-  const token = resolveActiveReviewDocToken(wf);
-  if (!token) {
-    return undefined;
-  }
-  if (/^https?:\/\//i.test(token)) {
-    return token;
-  }
-  return `${resolveWebOrigin(store)}/docx/${encodeURIComponent(token)}`;
-}
-
 function summarizeEffectiveRoles(store: SpecovoStore, projectId?: string): Record<string, unknown> {
   const effective = resolveEffectiveConfigFromLayers({
     globalConfig: store.readGlobalConfig(),
@@ -165,8 +151,7 @@ function summarizeEffectiveRoles(store: SpecovoStore, projectId?: string): Recor
   };
 }
 
-function summarizeWorkflowItem(store: SpecovoStore, wf: WorkflowState): Record<string, unknown> {
-  const reviewDocUrl = resolveReviewDocUrl(store, wf);
+function summarizeWorkflowItem(_store: SpecovoStore, wf: WorkflowState): Record<string, unknown> {
   return {
     slug: wf.slug,
     stage: wf.stage,
@@ -175,15 +160,13 @@ function summarizeWorkflowItem(store: SpecovoStore, wf: WorkflowState): Record<s
     ...(wf.codeTargetBranch ? { codeTargetBranch: wf.codeTargetBranch } : {}),
     ...(wf.riskTier ? { riskTier: wf.riskTier } : {}),
     ...(wf.revisionRound > 0 ? { revisionRound: wf.revisionRound } : {}),
-    ...(reviewDocUrl ? { reviewDocUrl } : {}),
     ...(wf.coder ? { coderOverride: wf.coder } : {}),
     ...(wf.reviewer ? { reviewerOverride: wf.reviewer } : {}),
     updatedAt: wf.updatedAt,
   };
 }
 
-function summarizeWorkflowDetail(store: SpecovoStore, wf: WorkflowState): Record<string, unknown> {
-  const reviewDocUrl = resolveReviewDocUrl(store, wf);
+function summarizeWorkflowDetail(_store: SpecovoStore, wf: WorkflowState): Record<string, unknown> {
   return {
     slug: wf.slug,
     project: wf.project,
@@ -197,7 +180,6 @@ function summarizeWorkflowDetail(store: SpecovoStore, wf: WorkflowState): Record
     requesterId: wf.requesterId,
     ...(wf.requesterName ? { requesterName: wf.requesterName } : {}),
     revisionRound: wf.revisionRound,
-    ...(reviewDocUrl ? { reviewDocUrl } : {}),
     ...(wf.coder ? { coderOverride: wf.coder } : {}),
     ...(wf.reviewer ? { reviewerOverride: wf.reviewer } : {}),
     ...(wf.codeCommitSha ? { codeCommitSha: wf.codeCommitSha } : {}),
@@ -885,8 +867,6 @@ async function handleCard(
         ...(submitted.approvalCardMessageId
           ? { approvalCardMessageId: submitted.approvalCardMessageId }
           : {}),
-        reviewDocToken: submitted.reviewDocToken,
-        reviewDocUrl: submitted.reviewDocUrl,
       }),
     };
   }

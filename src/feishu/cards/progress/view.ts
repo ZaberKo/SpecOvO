@@ -9,7 +9,6 @@ import type {
 import {
   assertValidCardV2Schema,
   buildLinearContainer,
-  buildStandardIcon,
   buildStyledCollapsiblePanel,
   escapeCardMarkdownText,
   formatMarkdownTextTag,
@@ -56,7 +55,6 @@ export interface ThreadProgressCardState {
     current: number;
     max?: number;
   };
-  reviewDocUrl?: string;
   specDocUrl?: string;
   verificationDocUrl?: string;
   checklist?: TaskChecklistItem[];
@@ -280,7 +278,6 @@ function buildAbandonedTombstoneCard(
 function buildProgressMetaAndDocLinks(state: ThreadProgressCardState): {
   readonly metaParts: string[];
   readonly docLinks: string[];
-  readonly reviewUrl?: string;
 } {
   const metaParts: string[] = [];
   const cleanTarget = state.targetBranch?.trim();
@@ -322,7 +319,6 @@ function buildProgressMetaAndDocLinks(state: ThreadProgressCardState): {
   }
 
   const docLinks: string[] = [];
-  const reviewUrl = sanitizeCardUrl(state.reviewDocUrl);
   const specUrl = sanitizeCardUrl(state.specDocUrl);
   const verifyUrl = sanitizeCardUrl(state.verificationDocUrl);
 
@@ -332,10 +328,8 @@ function buildProgressMetaAndDocLinks(state: ThreadProgressCardState): {
     }
     if (verifyUrl) {
       docLinks.push(`[Verification Report](${verifyUrl})`);
-    } else if (reviewUrl) {
-      docLinks.push(`[Final Review Doc](${reviewUrl})`);
     }
-  } else if (specUrl && specUrl !== reviewUrl) {
+  } else if (specUrl) {
     docLinks.push(`[Spec Folder](${specUrl})`);
   }
 
@@ -343,7 +337,7 @@ function buildProgressMetaAndDocLinks(state: ThreadProgressCardState): {
     metaParts.push(docLinks.join(" · "));
   }
 
-  return { metaParts, docLinks, reviewUrl };
+  return { metaParts, docLinks };
 }
 
 function buildAbandonConfirmationRow(state: ThreadProgressCardState): CardKitV2Element {
@@ -423,7 +417,6 @@ function buildAbandonConfirmationRow(state: ThreadProgressCardState): CardKitV2E
 
 function buildStageButtons(
   state: ThreadProgressCardState,
-  reviewUrl?: string,
 ): CardKitV2Button[] {
   if (isTerminalWorkflowStage(state.stage) || state.stage === "merging") {
     return [];
@@ -435,18 +428,6 @@ function buildStageButtons(
   };
 
   const buttons: CardKitV2Button[] = [];
-
-  if (reviewUrl) {
-    buttons.push({
-      tag: "button",
-      element_id: "btn_prog_doc",
-      type: "default",
-      size: "tiny",
-      icon: buildStandardIcon("share_outlined"),
-      text: { tag: "plain_text", content: "Review Doc" },
-      behaviors: [{ type: "open_url", default_url: reviewUrl }],
-    });
-  }
 
   if (state.stage === "blocked") {
     buttons.push({
@@ -579,7 +560,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     },
   ];
 
-  const { metaParts, docLinks, reviewUrl } = buildProgressMetaAndDocLinks(state);
+  const { metaParts, docLinks } = buildProgressMetaAndDocLinks(state);
 
   const elements: CardKitV2Element[] = [
     {
@@ -687,7 +668,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
   if (isActionableStage && state.pendingAbandonConfirm) {
     elements.push(buildAbandonConfirmationRow(state));
   } else {
-    const buttons = buildStageButtons(state, reviewUrl);
+    const buttons = buildStageButtons(state);
     if (buttons.length > 0) {
       elements.push({
         tag: "column_set",

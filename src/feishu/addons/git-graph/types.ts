@@ -104,7 +104,6 @@ export interface GitGraphWorkflowItem {
   tasksChecklist?: GitGraphTaskChecklistItem[];
   coderLabel?: string;
   reviewerLabel?: string;
-  reviewDocUrl?: string;
   revisionRound?: number;
   mergeReadiness?: GitGraphMergeReadiness;
 }
@@ -335,7 +334,6 @@ export function parseGitGraphSnapshot(raw: unknown): GitGraphSnapshot | null {
         tasksChecklist: parseChecklist(item.tasksChecklist),
         coderLabel: asOptionalString(item.coderLabel),
         reviewerLabel: asOptionalString(item.reviewerLabel),
-        reviewDocUrl: asOptionalString(item.reviewDocUrl),
         revisionRound: asOptionalNumber(item.revisionRound),
         mergeReadiness: parseMergeReadiness(item.mergeReadiness),
       });

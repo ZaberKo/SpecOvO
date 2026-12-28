@@ -69,8 +69,6 @@ export interface ApprovalCardSubmissionResult {
   readonly gate: GateKind;
   readonly round: number;
   readonly riskTier: 'green' | 'yellow' | 'red';
-  readonly reviewDocToken: string;
-  readonly reviewDocUrl: string;
   readonly approvalSessionId: string;
   readonly approvalCardId: string;
   readonly approvalCardMessageId?: string;

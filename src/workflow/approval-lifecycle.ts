@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import type { SingleWorktreeManager } from '../execution/index.js';
 import {
@@ -14,17 +13,13 @@ import {
   type ThreadProgressCardState,
 } from '../feishu/cards/index.js';
 import {
-  CloudDocBatchCommentsClient,
   approvalPhaseToGateKind,
-  publishSinglePageReviewDoc,
-  reviewSubmissionToSinglePageDocInput,
   validateReviewSubmission,
   type ApprovalPhase,
   type ReviewSubmission,
   type SpecCloudDocsMirror,
 } from '../feishu/docs/index.js';
 import type {
-  BatchDocumentComment,
   CardKitV2Card,
   FeishuCardActionResponse,
   FeishuCardActionTriggerEvent,
@@ -36,7 +31,6 @@ import {
   assertSafeIdentifier,
   atomicWriteFile,
   isActiveChangeStage,
-  isPathEqualOrInside,
   type GateApprovalRecord,
   type SpecovoStore,
   type WorkflowStage,
@@ -161,37 +155,9 @@ function extractYellowFlaggedDecisions(submission: ReviewSubmission): FlaggedDec
     }));
 }
 
-function submissionHasExternalScreenshots(
-  submission: ReviewSubmission,
-  artifactsDir: string,
-): boolean {
-  const resolvedArtifacts = path.resolve(artifactsDir);
-  for (const item of submission.items) {
-    for (const shot of item.screenshots ?? []) {
-      const rawPath = typeof shot === 'string' ? shot : shot.filePath;
-      const trimmed = rawPath.trim();
-      if (!trimmed) {
-        continue;
-      }
-      if (path.isAbsolute(trimmed)) {
-        const resolved = path.resolve(trimmed);
-        if (
-          resolved === resolvedArtifacts ||
-          !isPathEqualOrInside(resolved, resolvedArtifacts)
-        ) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
 /**
- * Encapsulates Approval Card & single-page Review Cloud Doc publishing,
- * `review-<phase>-r<round>.json` persistence, lazy post-restart re-hydration via
- * `ApprovalCardsController.hydrateThreadCard(...)`, dangling-card locking, and
- * unresolved Cloud Doc comment fetching.
+ * Encapsulates in-thread TextFold Approval Card publishing, artifact snapshot
+ * persistence, lazy post-restart re-hydration, and dangling-card locking.
  */
 export class ApprovalLifecycleManager {
   private readonly deps: ApprovalLifecycleDeps;
@@ -293,7 +259,7 @@ export class ApprovalLifecycleManager {
       }
     }
 
-    // 2. Publish single-page folded Review Cloud Doc (with screenshot uploads from artifacts or /tmp).
+    // 2. Persist review artifact snapshot (zero per-round Review Cloud Doc creation).
     const artifactsDir = this.deps.worktreeManager.getArtifactsPath(project.name, input.slug);
     const { artifactsDir: artifactsRootDir } = this.deps.store.ensureProjectArtifactsDirs(
       project.name,
@@ -325,43 +291,6 @@ export class ApprovalLifecycleManager {
       `${JSON.stringify(normalizedSubmission, null, 2)}\n`,
     );
 
-    const reviewInput = reviewSubmissionToSinglePageDocInput({
-      phase,
-      taskSlug: input.slug,
-      revisionRound: round,
-      submission: normalizedSubmission,
-    });
-
-    const mirror = this.deps.getMirror(project.name);
-    let documentId: string;
-    let reviewDocUrl: string;
-    if (submissionHasExternalScreenshots(normalizedSubmission, artifactsDir)) {
-      const changeFolderToken = await mirror.ensureChangeFolder(input.slug);
-      const existingDocToken =
-        phase === 'plan'
-          ? (task.planDocToken ?? task.gate1DocToken)
-          : (task.acceptanceDocToken ?? task.gate2DocToken);
-      const published = await publishSinglePageReviewDoc({
-        client: this.deps.getClient(project.name),
-        folderToken: changeFolderToken,
-        ...(existingDocToken ? { existingDocToken } : {}),
-        reviewInput,
-        screenshotAllowedRootDirs: [artifactsDir, artifactsRootDir, os.tmpdir(), '/tmp'],
-      });
-      documentId = published.documentId;
-      reviewDocUrl = mirror.getDocUrl(documentId);
-    } else {
-      const published = await mirror.publishReviewDocForGate({
-        changeSlug: input.slug,
-        reviewInput,
-        screenshotAllowedRootDir: artifactsDir,
-        screenshotAllowedRootDirs: [artifactsDir, artifactsRootDir],
-        allowUnlockForNextRound: true,
-      });
-      documentId = published.documentId;
-      reviewDocUrl = published.url;
-    }
-
     // 3. Post new Linear-grade TextFold-zoomable Approval Card directly inside the workflow thread.
     const riskTier = deriveRiskTierFromSubmission(normalizedSubmission);
     const flagged = extractYellowFlaggedDecisions(normalizedSubmission);
@@ -386,8 +315,6 @@ export class ApprovalLifecycleManager {
       revisionRound: round,
       riskTier,
       reviewSubmission: normalizedSubmission,
-      reviewDocUrl,
-      reviewDocToken: documentId,
       ...(flagged.length > 0 ? { flaggedDecisions: flagged } : {}),
       ...(normalizedSubmission.blockingFindings?.length
         ? { blockingFindings: normalizedSubmission.blockingFindings }
@@ -439,7 +366,7 @@ export class ApprovalLifecycleManager {
     this.activeSessionByGate.set(gateKey, sessionId);
     this.lastRoundByGate.set(gateKey, round);
 
-    // 4. Persist portable `WorkflowState` (clearing any stale post-rewind `acceptanceDocToken`/`gate2DocToken` when publishing `plan`).
+    // 4. Persist portable `WorkflowState` (without creating per-round Review Cloud Doc tokens).
     const recordKey = gateRecordKey(gate);
     const nowIso = this.deps.now().toISOString();
     this.deps.store.updateWorkflowState(project.name, input.slug, (current) => {
@@ -453,20 +380,17 @@ export class ApprovalLifecycleManager {
         checkedDecisions: [],
         approvalCardId: threadCard.cardId,
         ...(threadCard.messageId ? { approvalCardMessageId: threadCard.messageId } : {}),
-        reviewDocToken: documentId,
-        ...(phase === 'plan'
-          ? { planDocToken: documentId, gate1DocToken: documentId }
-          : { acceptanceDocToken: documentId, gate2DocToken: documentId }),
         approvalState: {
           ...current.approvalState,
           [recordKey]: { status: 'pending' } satisfies GateApprovalRecord,
         },
         updatedAt: nowIso,
       };
-      if (phase === 'plan') {
-        delete nextBase.acceptanceDocToken;
-        delete nextBase.gate2DocToken;
-      }
+      delete nextBase.reviewDocToken;
+      delete nextBase.planDocToken;
+      delete nextBase.acceptanceDocToken;
+      delete nextBase.gate1DocToken;
+      delete nextBase.gate2DocToken;
       return nextBase;
     });
 
@@ -483,7 +407,6 @@ export class ApprovalLifecycleManager {
     await this.deps.updateProgressCard(project.name, input.slug, {
       stage,
       title: normalizedSubmission.title.trim() || task.title,
-      reviewDocUrl,
       currentAction: `Round ${round} ${phase === 'plan' ? 'Plan Review' : 'Outcome Acceptance'} posted in-thread`,
       ...(checklistMarkdown
         ? { checklist: parseTasksMarkdownChecklist(checklistMarkdown) }
@@ -498,8 +421,6 @@ export class ApprovalLifecycleManager {
       gate,
       round,
       riskTier,
-      reviewDocToken: documentId,
-      reviewDocUrl,
       approvalSessionId: sessionId,
       approvalCardId: threadCard.cardId,
       ...(threadCard.messageId ? { approvalCardMessageId: threadCard.messageId } : {}),
@@ -686,13 +607,6 @@ export class ApprovalLifecycleManager {
     if (!reviewSubmission) {
       return undefined;
     }
-    const reviewDocToken =
-      (params.phase === 'plan'
-        ? (task.planDocToken ?? task.gate1DocToken)
-        : (task.acceptanceDocToken ?? task.gate2DocToken)) ?? task.reviewDocToken;
-    const reviewDocUrl = reviewDocToken
-      ? this.deps.resolveDocUrl(projectId, reviewDocToken)
-      : undefined;
     const gate = approvalPhaseToGateKind(params.phase);
     return buildMaintainerApprovalCard({
       approvalSessionId:
@@ -704,7 +618,6 @@ export class ApprovalLifecycleManager {
       gate,
       revisionRound: params.round,
       reviewSubmission,
-      ...(reviewDocUrl ? { reviewDocUrl } : {}),
       ...(params.supersededByRound !== undefined
         ? { supersededByRound: params.supersededByRound }
         : {}),
@@ -819,14 +732,6 @@ export class ApprovalLifecycleManager {
       riskTier = 'green';
     }
 
-    const reviewDocToken =
-      (phase === 'plan'
-        ? (task.planDocToken ?? task.gate1DocToken)
-        : (task.acceptanceDocToken ?? task.gate2DocToken)) ?? task.reviewDocToken;
-    const reviewDocUrl = reviewDocToken
-      ? this.deps.resolveDocUrl(projectId, reviewDocToken)
-      : undefined;
-
     const controller = new ApprovalCardsController({
       client: this.deps.getClient(projectId),
       approvalSessionId: sessionId,
@@ -837,8 +742,6 @@ export class ApprovalLifecycleManager {
       revisionRound: round,
       riskTier,
       ...(reviewSubmission ? { reviewSubmission } : {}),
-      ...(reviewDocUrl ? { reviewDocUrl } : {}),
-      ...(reviewDocToken ? { reviewDocToken } : {}),
       ...(flaggedDecisions.length > 0 ? { flaggedDecisions } : {}),
       ...(reviewSubmission?.blockingFindings?.length
         ? { blockingFindings: reviewSubmission.blockingFindings }
@@ -990,60 +893,6 @@ export class ApprovalLifecycleManager {
     if (options?.pruneRoundHistory) {
       this.lastRoundByGate.delete(gate1Key);
       this.lastRoundByGate.delete(gate2Key);
-    }
-  }
-
-  public async fetchActiveReviewDocComments(
-    projectId: string,
-    task: WorkflowState,
-  ): Promise<
-    | {
-        readonly phase: ApprovalPhase;
-        readonly docToken: string;
-        readonly comments: BatchDocumentComment[];
-      }
-    | undefined
-  > {
-    const phase: ApprovalPhase | undefined =
-      task.stage === 'plan_review'
-        ? 'plan'
-        : task.stage === 'outcome_review'
-          ? 'acceptance'
-          : undefined;
-    if (!phase) {
-      return undefined;
-    }
-    const rawToken =
-      phase === 'plan'
-        ? (task.planDocToken ?? task.gate1DocToken ?? task.reviewDocToken)
-        : (task.acceptanceDocToken ?? task.gate2DocToken ?? task.reviewDocToken);
-    const docToken = rawToken?.trim();
-    if (!docToken) {
-      return undefined;
-    }
-    try {
-      const comments = await new CloudDocBatchCommentsClient(
-        this.deps.getClient(projectId),
-      ).fetchUnresolvedComments(docToken);
-      if (comments.length === 0) {
-        return undefined;
-      }
-      return {
-        phase,
-        docToken,
-        comments,
-      };
-    } catch (error) {
-      this.deps.logger.warn(
-        'Best-effort Review Cloud Doc comment fetch failed during thread turn',
-        {
-          projectId,
-          slug: task.slug,
-          phase,
-          error: errorMessage(error),
-        },
-      );
-      return undefined;
     }
   }
 }

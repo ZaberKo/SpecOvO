@@ -191,13 +191,6 @@
     isFullscreen = entered;
   }
 
-  function handleOpenExternalUrl(url: string, event: MouseEvent): void {
-    if (bridge?.mode === 'feishu') {
-      event.preventDefault();
-      void bridge.openExternalUrl(url);
-    }
-  }
-
   onMount(() => {
     let resizeObserver: ResizeObserver | null = null;
     let destroyed = false;
@@ -367,7 +360,6 @@
             {locale}
             {t}
             onSelectItem={handleSelectItem}
-            onOpenExternalUrl={handleOpenExternalUrl}
           />
         </div>
       {:else if viewMode === 'branches'}
@@ -392,7 +384,6 @@
             {t}
             onSelectItem={handleSelectItem}
             onToggleCapsule={handleToggleCapsule}
-            onOpenExternalUrl={handleOpenExternalUrl}
           />
         </div>
       {/if}
@@ -406,7 +397,6 @@
       bind:dialogEl
       onClose={handleDrawerClose}
       onAnnounce={announce}
-      onOpenExternalUrl={handleOpenExternalUrl}
     />
   </div>
 </div>

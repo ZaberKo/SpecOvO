@@ -32,7 +32,6 @@ export interface CopyStrings {
   boardHistory: string;
   boardActiveEmpty: string;
   boardHistoryEmpty: string;
-  reviewDoc: string;
   commitsCount: (n: number) => string;
   dirtyFiles: (n: number) => string;
   fastForward: string;
@@ -124,7 +123,6 @@ export const I18N: Record<UiLocale, CopyStrings> = {
     boardHistory: 'History',
     boardActiveEmpty: 'No active workflows in progress.',
     boardHistoryEmpty: 'No merged, abandoned, or reverted workflows yet.',
-    reviewDoc: 'Review Doc',
     commitsCount: (n) => (n === 1 ? '1 commit' : `${n} commits`),
     dirtyFiles: (n) => `${n} dirty`,
     fastForward: 'Fast-Forward Ready',
@@ -217,7 +215,6 @@ export const I18N: Record<UiLocale, CopyStrings> = {
     boardHistory: '历史归档',
     boardActiveEmpty: '当前没有进行中的工作流。',
     boardHistoryEmpty: '暂无已合入、已废弃或已回滚的工作流。',
-    reviewDoc: '评审文档',
     commitsCount: (n) => `${n} 个提交`,
     dirtyFiles: (n) => `${n} 未提交`,
     fastForward: '可快进合并',

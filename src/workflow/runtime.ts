@@ -5,7 +5,6 @@ import type { ImageProcessor } from '@earendil-works/pi-durable/tools';
 import {
   ThreadOrchestratorManager,
   buildBlockedWorkflowTurnContextPrefix,
-  buildReviewDocCommentsTurnContextPrefix,
   getSharedNodeImageProcessor,
   prependTextToUserInput,
   userInputToPlainText,
@@ -691,27 +690,6 @@ export function createSpecovoWorkflowRuntime(
         ...(blockedErrorSummary ? { errorSummary: blockedErrorSummary } : {}),
       });
       effectiveUserInput = prependTextToUserInput(blockedPrefix, effectiveUserInput);
-    } else if (
-      task &&
-      (task.stage === 'plan_review' || task.stage === 'outcome_review')
-    ) {
-      const activeReviewComments = await gate.fetchActiveReviewDocComments(
-        project.name,
-        task,
-      );
-      if (activeReviewComments) {
-        const commentsPrefix = buildReviewDocCommentsTurnContextPrefix({
-          phase: activeReviewComments.phase,
-          workflowSlug: task.slug,
-          cloudDocToken: activeReviewComments.docToken,
-          cloudDocComments: activeReviewComments.comments.map((comment) => ({
-            commentId: comment.commentId,
-            ...(comment.quote ? { quote: comment.quote } : {}),
-            replies: comment.replies.map((r) => r.text),
-          })),
-        });
-        effectiveUserInput = prependTextToUserInput(commentsPrefix, effectiveUserInput);
-      }
     }
 
     const effectiveMessageText =

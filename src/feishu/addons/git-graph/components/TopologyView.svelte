@@ -10,7 +10,7 @@
     stagePillTone,
   } from '../i18n.js';
   import { computeGraphLayout, type GraphEdge, type GraphRow } from '../layout.js';
-  import { isSafeExternalUrl, type GitGraphSnapshot, type UiLocale } from '../types.js';
+  import { type GitGraphSnapshot, type UiLocale } from '../types.js';
   import Icon from './Icon.svelte';
   import OwnerChip from './OwnerChip.svelte';
 
@@ -29,7 +29,6 @@
     t: CopyStrings;
     onSelectItem: (item: SelectedItem, trigger: HTMLElement) => void;
     onToggleCapsule: (slug: string) => void;
-    onOpenExternalUrl?: (url: string, event: MouseEvent) => void;
   }
 
   let {
@@ -41,7 +40,6 @@
     t,
     onSelectItem,
     onToggleCapsule,
-    onOpenExternalUrl,
   }: Props = $props();
 
   let hoveredRowId = $state<string | null>(null);
@@ -90,7 +88,6 @@
     requester: string;
     shortSha?: string;
     relTime: string;
-    reviewDocUrl?: string;
     targetBranch: string;
     branchLabel: string;
     readinessPills: ReadinessPillItem[];
@@ -205,7 +202,6 @@
         requester: wf?.requester ?? '',
         shortSha,
         relTime: formatRelativeTime(timeIso, locale),
-        reviewDocUrl: wf && isSafeExternalUrl(wf.reviewDocUrl) ? wf.reviewDocUrl : undefined,
         targetBranch,
         branchLabel: wf ? (wf.branch ?? `specovo/${wf.slug}`) : '',
         readinessPills:
@@ -232,22 +228,6 @@
     }
   }
 </script>
-
-{#snippet reviewLink(url: string)}
-  <a
-    class="inline-doc-btn is-compact"
-    href={url}
-    target="_blank"
-    rel="noopener noreferrer"
-    onclick={(e) => {
-      e.stopPropagation();
-      onOpenExternalUrl?.(url, e);
-    }}
-  >
-    <span>{t.reviewDoc}</span>
-    <Icon name="external-link" size={11} />
-  </a>
-{/snippet}
 
 {#snippet branchChipsList(chips: DedupedRowBranchChip[])}
   {#each chips as { branch, syncedRemoteName } (branch.name)}
@@ -411,9 +391,6 @@
                   <span class="dag-time tabular text-[11.5px] text-[var(--ink-muted)] whitespace-nowrap">
                     {item.relTime}
                   </span>
-                  {#if item.reviewDocUrl}
-                    {@render reviewLink(item.reviewDocUrl)}
-                  {/if}
                 </div>
               </div>
 
@@ -466,9 +443,6 @@
                   <span class="dag-time tabular text-[11.5px] text-[var(--ink-muted)] whitespace-nowrap">
                     {item.relTime}
                   </span>
-                  {#if item.reviewDocUrl}
-                    {@render reviewLink(item.reviewDocUrl)}
-                  {/if}
                 </div>
               </div>
 

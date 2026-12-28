@@ -12,10 +12,7 @@ import {
   parseTasksMarkdownChecklist,
 } from '../feishu/cards/index.js';
 import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
-import {
-  resolveActiveReviewDocToken,
-  type FeishuSdkClient,
-} from '../feishu/types.js';
+import type { FeishuSdkClient } from '../feishu/types.js';
 import {
   assertSafeIdentifier,
   isActiveChangeStage,
@@ -297,10 +294,6 @@ export class CloseoutLifecycleManager {
       const requesterLabel =
         task.requesterName?.trim() ||
         (await this.deps.resolveName(project.name, task.requesterId));
-      const reviewToken = resolveActiveReviewDocToken(task);
-      const reviewDocUrl = reviewToken
-        ? this.deps.resolveDocUrl(project.name, reviewToken)
-        : undefined;
 
       const card = buildMergedDeliveryCard({
         slug: task.slug,
@@ -309,7 +302,6 @@ export class CloseoutLifecycleManager {
         ...(params.codeCommitSha ? { codeCommitSha: params.codeCommitSha } : {}),
         ...(requesterLabel ? { requesterLabel } : {}),
         ...(params.specDocUrl ? { specDocUrl: params.specDocUrl } : {}),
-        ...(reviewDocUrl ? { reviewDocUrl } : {}),
       });
 
       const createRes = await createCard({

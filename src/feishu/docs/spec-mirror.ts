@@ -8,25 +8,8 @@ import {
 import {
   replaceDocumentDescendants,
 } from "./docx-client.js";
-import {
-  publishSinglePageReviewDoc,
-  type BuiltSinglePageReviewDoc,
-  type SinglePageReviewDocInput,
-} from "./review-renderer.js";
 
 const SAFE_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
-
-export class ReviewDocLockedError extends Error {
-  public readonly docToken: string;
-
-  constructor(docToken: string) {
-    super(
-      `Review Cloud Doc "${docToken}" is locked while awaiting Maintainer inline comments; rewrite only upon [ Request Changes ]`,
-    );
-    this.name = "ReviewDocLockedError";
-    this.docToken = docToken;
-  }
-}
 
 export function assertSafeMirrorSegment(segment: string, label: string): string {
   const trimmed = segment.trim();
@@ -212,7 +195,6 @@ export class SpecCloudDocsMirror {
   private readonly changeFolders = new Map<string, string>();
   private readonly archivedChangeFolders = new Map<string, string>();
   private readonly documents = new Map<string, string>();
-  private readonly lockedReviewDocs = new Set<string>();
 
   constructor(options: SpecCloudDocsMirrorOptions) {
     this.client = options.client;
@@ -259,21 +241,6 @@ export class SpecCloudDocsMirror {
       archivedChangeFolders: Object.fromEntries(this.archivedChangeFolders),
       documents: Object.fromEntries(this.documents),
     };
-  }
-
-  isReviewDocLocked(docToken: string): boolean {
-    return this.lockedReviewDocs.has(docToken.trim());
-  }
-
-  lockReviewDocForCommenting(docToken: string): void {
-    const clean = docToken.trim();
-    if (clean) {
-      this.lockedReviewDocs.add(clean);
-    }
-  }
-
-  unlockReviewDocForNextRound(docToken: string): void {
-    this.lockedReviewDocs.delete(docToken.trim());
   }
 
   /**
@@ -408,9 +375,6 @@ export class SpecCloudDocsMirror {
     }
 
     const existingDocId = this.documents.get(docKey);
-    if (existingDocId && this.lockedReviewDocs.has(existingDocId)) {
-      throw new ReviewDocLockedError(existingDocId);
-    }
 
     const documentId = await this.upsertMarkdownDoc({
       existingDocId,
@@ -424,59 +388,6 @@ export class SpecCloudDocsMirror {
       docKey,
       documentId,
       url: this.getDocUrl(documentId),
-    };
-  }
-
-  /**
-   * Publish a Gate-1 or Gate-2 single-page review Cloud Doc inside `changes/<change-slug>/`
-   * and immediately lock it against accidental rewrites while Maintainers add inline comments.
-   */
-  async publishReviewDocForGate(params: {
-    changeSlug: string;
-    reviewInput: SinglePageReviewDocInput;
-    screenshotAllowedRootDir?: string;
-    screenshotAllowedRootDirs?: readonly string[];
-    allowUnlockForNextRound?: boolean;
-  }): Promise<{
-    documentId: string;
-    url: string;
-    changeFolderToken: string;
-    built: BuiltSinglePageReviewDoc;
-  }> {
-    const safeSlug = assertSafeMirrorSegment(params.changeSlug, "changeSlug");
-    const changeFolderToken = await this.ensureChangeFolder(safeSlug);
-    const docKey = `changes/${safeSlug}/${params.reviewInput.gate}`;
-    const existingDocToken = this.documents.get(docKey);
-
-    if (existingDocToken && this.lockedReviewDocs.has(existingDocToken)) {
-      if (!params.allowUnlockForNextRound) {
-        throw new ReviewDocLockedError(existingDocToken);
-      }
-      this.unlockReviewDocForNextRound(existingDocToken);
-    }
-
-    const published = await publishSinglePageReviewDoc({
-      client: this.client,
-      folderToken: changeFolderToken,
-      ...(existingDocToken ? { existingDocToken } : {}),
-      reviewInput: params.reviewInput,
-      ...(params.screenshotAllowedRootDir
-        ? { screenshotAllowedRootDir: params.screenshotAllowedRootDir }
-        : {}),
-      ...(params.screenshotAllowedRootDirs
-        ? { screenshotAllowedRootDirs: params.screenshotAllowedRootDirs }
-        : {}),
-    });
-
-    this.documents.set(docKey, published.documentId);
-    // Keep the published review doc stable while Maintainers read and highlight passages.
-    this.lockReviewDocForCommenting(published.documentId);
-
-    return {
-      documentId: published.documentId,
-      url: this.getDocUrl(published.documentId),
-      changeFolderToken,
-      built: published.built,
     };
   }
 
@@ -505,14 +416,6 @@ export class SpecCloudDocsMirror {
     for (const relPath of params.modifiedLivingSpecPaths) {
       const synced = await this.syncCanonicalSpecFile(params.specRootDir, relPath);
       updatedDocIds[synced.docKey] = synced.documentId;
-    }
-
-    // Release any active review-doc locks for this merged change.
-    for (const gateKey of [`changes/${safeSlug}/gate_1`, `changes/${safeSlug}/gate_2`]) {
-      const docId = this.documents.get(gateKey);
-      if (docId) {
-        this.unlockReviewDocForNextRound(docId);
-      }
     }
 
     const activeChangeFolderToken = this.changeFolders.get(safeSlug);

@@ -1,9 +1,4 @@
 export {
-  CloudDocBatchCommentsClient,
-  type CommentResolutionInput,
-  type MappedBatchDocumentComment,
-} from "./comments-client.js";
-export {
   clearExistingDocumentChildren,
   deleteDocumentChildRange,
   DocxBlockApiError,
@@ -83,29 +78,20 @@ export {
 } from "./project-board-doc.js";
 export {
   approvalPhaseToGateKind,
-  assertConcreteDecisionHeading,
-  buildGate1ReviewInputFromChangeFiles,
-  buildSinglePageReviewDocBlocks,
   gateKindToApprovalPhase,
-  mapCommentQuoteToCanonicalFiles,
   MAX_SCREENSHOT_BYTES,
-  publishSinglePageReviewDoc,
   readValidatedScreenshotUpload,
   ReviewSubmissionItemSchema,
   ReviewSubmissionRevisionDeltaSchema,
   ReviewSubmissionSchema,
   ReviewSubmissionScreenshotSchema,
   reviewSubmissionToSinglePageDocInput,
-  uploadAndAttachDocxScreenshots,
   validateReviewSubmission,
   type ApprovalPhase,
   type BuiltSinglePageReviewDoc,
-  type CanonicalSpecFileContent,
-  type Gate1ChangeFilesInput,
   type Gate2ScreenshotInput,
   type PendingDocxImageUpload,
   type PostGate1SpecDeltaCalloutEntry,
-  type QuoteSourceMatch,
   type ReviewDecisionItem,
   type ReviewItemTier,
   type ReviewSubmission,
@@ -115,10 +101,10 @@ export {
   type RevisionDeltaEntry,
   type SinglePageReviewDocInput,
 } from "./review-renderer.js";
+export { uploadCardMessageScreenshot } from "./screenshot-upload.js";
 export {
   assertSafeMirrorSegment,
   convertCanonicalMarkdownToDocxBlocks,
-  ReviewDocLockedError,
   SpecCloudDocsMirror,
   type CloudDocsMirrorSnapshot,
   type SpecCloudDocsMirrorOptions,

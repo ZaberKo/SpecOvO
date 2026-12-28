@@ -8,11 +8,10 @@ import {
   tryUnpinMessage,
   type ThreadProgressCardState,
 } from '../feishu/cards/index.js';
-import {
-  resolveActiveReviewDocToken,
-  type FeishuCardActionResponse,
-  type FeishuCardActionTriggerEvent,
-  type FeishuSdkClient,
+import type {
+  FeishuCardActionResponse,
+  FeishuCardActionTriggerEvent,
+  FeishuSdkClient,
 } from '../feishu/types.js';
 import {
   isActiveChangeStage,
@@ -125,10 +124,6 @@ export class ProgressCardLifecycleManager {
     projectId: string,
     task: WorkflowState,
   ): ThreadProgressCardState {
-    const reviewToken = resolveActiveReviewDocToken(task);
-    const reviewDocUrl = reviewToken
-      ? this.deps.resolveDocUrl(projectId, reviewToken)
-      : undefined;
     return {
       projectId,
       taskSlug: task.slug,
@@ -136,7 +131,6 @@ export class ProgressCardLifecycleManager {
       requesterId: task.requesterId,
       stage: task.stage,
       ...this.buildProgressCardMeta(projectId, task),
-      ...(reviewDocUrl ? { reviewDocUrl } : {}),
       pendingAbandonConfirm: false,
       ...(task.stage === 'abandoned' ? { currentAction: 'Worktree deleted' } : {}),
     };
@@ -148,10 +142,6 @@ export class ProgressCardLifecycleManager {
     anchor: string,
     persistedMessageId?: string,
   ): ThreadProgressCardController {
-    const reviewToken = resolveActiveReviewDocToken(task);
-    const reviewDocUrl = reviewToken
-      ? this.deps.resolveDocUrl(projectId, reviewToken)
-      : undefined;
     const controller = new ThreadProgressCardController({
       client: this.deps.getClient(projectId),
       initialState: {
@@ -161,7 +151,6 @@ export class ProgressCardLifecycleManager {
         requesterId: task.requesterId,
         stage: task.stage,
         ...this.buildProgressCardMeta(projectId, task),
-        ...(reviewDocUrl ? { reviewDocUrl } : {}),
       },
       replyToMessageId: anchor,
       ...(task.progressCardId?.trim() ? { initialCardId: task.progressCardId.trim() } : {}),

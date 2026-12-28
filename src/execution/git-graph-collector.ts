@@ -4,7 +4,6 @@ import path from 'node:path';
 import {
   formatRoleOverrideTag,
   getWorkflowStageLabel,
-  resolveWorkflowReviewDocUrl,
   sortWorkflowsLatestFirst,
 } from '../feishu/cards/workflow-presentation.js';
 import {
@@ -26,7 +25,6 @@ import {
   resolveRequesterDisplayName,
   seedMemberNamesFromWorkflows,
 } from '../feishu/docs/member-names.js';
-import { resolveFeishuWebOrigin } from '../feishu/types.js';
 import {
   assertPathWithinBoundary,
   isActiveChangeStage,
@@ -776,14 +774,6 @@ function boundSnapshotPayload(
   return snapshot;
 }
 
-function resolveWebOriginFromStore(store: SpecovoStore): string {
-  try {
-    return resolveFeishuWebOrigin(store.readFeishuConfig());
-  } catch {
-    return 'https://feishu.cn';
-  }
-}
-
 async function resolveTargetCommitSha(
   repoPath: string,
   targetBranch: string,
@@ -815,7 +805,6 @@ export async function collectProjectGitGraphSnapshot(
   const project = store.readProjectConfig(projectId);
   const repoPath = path.resolve(project.repoPath);
   const sanitizer = createHostPathSanitizer(repoPath, store.homeDir);
-  const webOrigin = options.webOrigin ?? resolveWebOriginFromStore(store);
   const syncedAt = (options.nowIso ?? (() => new Date().toISOString()))();
   const maxCommits = Math.max(1, options.maxCommits ?? DEFAULT_MAX_COMMITS);
   const maxDataChars = Math.max(4_096, options.maxDataChars ?? GIT_GRAPH_MAX_DATA_CHARS);
@@ -849,9 +838,6 @@ export async function collectProjectGitGraphSnapshot(
       const reviewerLabel = formatRoleOverrideTag('Reviewer', task.reviewer, {
         includePermissionAndArgs: false,
       });
-      const reviewDocUrl = resolveWorkflowReviewDocUrl(task, webOrigin, {
-        sanitizeForCard: false,
-      });
       workflows.push({
         slug: task.slug,
         title: sanitizer.sanitizeText(task.title?.trim() || task.slug),
@@ -874,7 +860,6 @@ export async function collectProjectGitGraphSnapshot(
         spanCommitShas: [],
         ...(coderLabel ? { coderLabel } : {}),
         ...(reviewerLabel ? { reviewerLabel } : {}),
-        ...(reviewDocUrl ? { reviewDocUrl } : {}),
         revisionRound: task.revisionRound,
       });
     }
@@ -1260,9 +1245,6 @@ export async function collectProjectGitGraphSnapshot(
     const reviewerLabel = formatRoleOverrideTag('Reviewer', task.reviewer, {
       includePermissionAndArgs: false,
     });
-    const reviewDocUrl = resolveWorkflowReviewDocUrl(task, webOrigin, {
-      sanitizeForCard: false,
-    });
     const tasksTotal = tasksChecklist ? tasksChecklist.length : undefined;
     const tasksDone = tasksChecklist
       ? tasksChecklist.filter((t) => t.done).length
@@ -1297,7 +1279,6 @@ export async function collectProjectGitGraphSnapshot(
       ...(tasksChecklist !== undefined ? { tasksChecklist } : {}),
       ...(coderLabel ? { coderLabel } : {}),
       ...(reviewerLabel ? { reviewerLabel } : {}),
-      ...(reviewDocUrl ? { reviewDocUrl } : {}),
       revisionRound: task.revisionRound,
       ...(mergeReadiness ? { mergeReadiness } : {}),
     };

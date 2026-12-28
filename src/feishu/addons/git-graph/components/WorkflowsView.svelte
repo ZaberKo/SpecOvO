@@ -9,7 +9,6 @@
   } from '../i18n.js';
   import { groupWorkflowsForBoard } from '../layout.js';
   import {
-    isSafeExternalUrl,
     type GitGraphSnapshot,
     type GitGraphWorkflowItem,
     type UiLocale,
@@ -34,7 +33,6 @@
     locale,
     t,
     onSelectItem,
-    onOpenExternalUrl,
   }: Props = $props();
 
   interface WorkflowRowVM {
@@ -48,7 +46,6 @@
     abandoned: boolean;
     shortSha?: string;
     relTime: string;
-    reviewDocUrl?: string;
     readinessPills: ReadinessPillItem[];
   }
 
@@ -66,7 +63,6 @@
       abandoned: wf.stage === 'abandoned',
       shortSha: (wf.revertCommitSha ?? wf.commitSha)?.slice(0, 7),
       relTime: formatRelativeTime(wf.updatedAt, locale),
-      reviewDocUrl: isSafeExternalUrl(wf.reviewDocUrl) ? wf.reviewDocUrl : undefined,
       readinessPills: buildWorkflowReadinessPills(wf, targetBranch, t, true),
     };
   }
@@ -92,22 +88,6 @@
     }
   }
 </script>
-
-{#snippet reviewLink(url: string)}
-  <a
-    class="inline-doc-btn is-compact"
-    href={url}
-    target="_blank"
-    rel="noopener noreferrer"
-    onclick={(e) => {
-      e.stopPropagation();
-      onOpenExternalUrl?.(url, e);
-    }}
-  >
-    <span>{t.reviewDoc}</span>
-    <Icon name="external-link" size={11} />
-  </a>
-{/snippet}
 
 {#snippet readinessRow(item: WorkflowRowVM)}
   <div class="flex items-center gap-1.5 flex-wrap">
@@ -185,9 +165,6 @@
                     <span class="mono text-[11px] text-[var(--ink-muted)]">{item.wf.slug}</span>
                   {/if}
                 </div>
-                {#if item.reviewDocUrl}
-                  {@render reviewLink(item.reviewDocUrl)}
-                {/if}
               </div>
 
               {@render readinessRow(item)}
@@ -254,9 +231,6 @@
                   <span class="dag-time tabular text-[11.5px] text-[var(--ink-muted)] whitespace-nowrap">
                     {item.relTime}
                   </span>
-                  {#if item.reviewDocUrl}
-                    {@render reviewLink(item.reviewDocUrl)}
-                  {/if}
                 </div>
               </div>
               {@render readinessRow(item)}
@@ -326,9 +300,6 @@
                 <span class="dag-time tabular text-[11.5px] text-[var(--ink-muted)] whitespace-nowrap">
                   {item.relTime}
                 </span>
-                {#if item.reviewDocUrl}
-                  {@render reviewLink(item.reviewDocUrl)}
-                {/if}
               </div>
             </div>
           {/each}

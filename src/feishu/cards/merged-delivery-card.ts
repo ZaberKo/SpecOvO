@@ -13,7 +13,6 @@ export interface MergedDeliveryCardInput {
   readonly codeCommitSha?: string;
   readonly requesterLabel?: string;
   readonly specDocUrl?: string;
-  readonly reviewDocUrl?: string;
 }
 
 /**
@@ -28,7 +27,7 @@ export function buildMergedDeliveryCard(
   const titleMarkdown =
     cleanTitle && cleanTitle !== params.slug
       ? `**${escapeCardMarkdownText(cleanTitle)}** \`${safeSlug}\``
-      : `**${safeSlug}** \`${safeSlug}\``;
+      : `**\`${safeSlug}\`**`;
 
   const metaParts: string[] = [];
   if (params.targetBranch?.trim()) {
@@ -43,10 +42,6 @@ export function buildMergedDeliveryCard(
   const safeSpecUrl = sanitizeCardUrl(params.specDocUrl);
   if (safeSpecUrl) {
     metaParts.push(`[Synced Spec](${safeSpecUrl})`);
-  }
-  const safeReviewUrl = sanitizeCardUrl(params.reviewDocUrl);
-  if (safeReviewUrl) {
-    metaParts.push(`[Review Doc](${safeReviewUrl})`);
   }
 
   const card: CardKitV2Card = {

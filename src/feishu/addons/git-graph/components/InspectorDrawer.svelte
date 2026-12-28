@@ -12,7 +12,6 @@
   } from '../i18n.js';
   import { deriveBranchDivergenceStatus, isNeedsDecisionStage } from '../layout.js';
   import {
-    isSafeExternalUrl,
     type GitGraphCommitNode,
     type GitGraphFileChange,
     type GitGraphSnapshot,
@@ -41,7 +40,6 @@
     dialogEl = $bindable<HTMLDialogElement | null>(null),
     onClose,
     onAnnounce,
-    onOpenExternalUrl,
   }: Props = $props();
 
   let copiedKey = $state<string | null>(null);
@@ -174,7 +172,6 @@
       readinessPills: buildWorkflowReadinessPills(wf, targetBranch, t, false),
       canShowMergeAction: wf.isActive && ahead > 0 && MERGE_READY_STAGES.has(wf.stage),
       mergeCommand: `@SpecOvO merge ${wf.slug} into ${targetBranch}`,
-      reviewDocUrl: isSafeExternalUrl(wf.reviewDocUrl) ? wf.reviewDocUrl : undefined,
       spanCommits,
       aggregatedFiles,
       doneCount,
@@ -201,14 +198,8 @@
     if (!snapshot || selectedItem?.kind !== 'commit') return null;
     const commit = snapshot.commits.find((c) => c.sha === selectedItem.sha);
     if (!commit) return null;
-    const linkedWf = commit.workflowSlug
-      ? snapshot.workflows.find((w) => w.slug === commit.workflowSlug)
-      : undefined;
     return {
       commit,
-      reviewDocUrl: isSafeExternalUrl(linkedWf?.reviewDocUrl)
-        ? linkedWf!.reviewDocUrl
-        : undefined,
     };
   });
 
@@ -296,23 +287,8 @@
   </section>
 {/snippet}
 
-{#snippet headerActions(reviewDocUrl?: string)}
+{#snippet headerActions()}
   <div class="flex items-center gap-1.5 shrink-0">
-    {#if reviewDocUrl}
-      <a
-        class="inline-doc-btn h-7 px-2.5"
-        href={reviewDocUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        onclick={(e) => {
-          e.stopPropagation();
-          onOpenExternalUrl?.(reviewDocUrl, e);
-        }}
-      >
-        <span>{t.reviewDoc}</span>
-        <Icon name="external-link" size={11} />
-      </a>
-    {/if}
     <button
       type="button"
       class="icon-btn w-7"
@@ -356,7 +332,7 @@
           {/if}
         </div>
       </div>
-      {@render headerActions(wfVM.reviewDocUrl)}
+      {@render headerActions()}
     </div>
 
     <div class="drawer-body flex-1 overflow-y-auto px-4 py-3 space-y-4">
@@ -545,7 +521,7 @@
           {/if}
         </div>
       </div>
-      {@render headerActions(undefined)}
+      {@render headerActions()}
     </div>
 
     <div class="drawer-body flex-1 overflow-y-auto px-4 py-3 space-y-4">
@@ -597,7 +573,7 @@
           {/each}
         </div>
       </div>
-      {@render headerActions(commitVM.reviewDocUrl)}
+      {@render headerActions()}
     </div>
 
     <div class="drawer-body flex-1 overflow-y-auto px-4 py-3 space-y-4">
