@@ -93,19 +93,6 @@ export interface ApprovalVerifiedWakeEvent {
   readonly resolvedAt: string;
 }
 
-export interface RevisionRequestedWakeEvent {
-  readonly kind: "revision_requested";
-  readonly phase: ApprovalPhase;
-  readonly workflow: string;
-  readonly projectId: string;
-  readonly revisionRound: number;
-  readonly requestedBy: string;
-  readonly requestedByName: string;
-  readonly cardFeedback?: string;
-  readonly cloudDocComments: BatchDocumentComment[];
-  readonly resolvedAt: string;
-}
-
 export interface MaintainerApprovalCardBuildParams {
   approvalSessionId: string;
   projectId: string;
@@ -178,11 +165,6 @@ export function normalizeZoomLevel(raw: unknown): ApprovalCardZoomLevel {
     return raw;
   }
   return "points";
-}
-
-export function buildCheckerElementId(index: number, decisionId: string): string {
-  const safeSuffix = decisionId.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 12);
-  return `chk_${index}_${safeSuffix || "item"}`.slice(0, 20);
 }
 
 function stripOuterBold(text: string): string {
@@ -547,15 +529,29 @@ function buildFoldableItemsElements(params: {
   const { items, zoomLevel, openSet, basePayload } = params;
   const openItemsArray = [...openSet].sort((a, b) => a - b);
 
-  // Guard CardKit 2.0 200-tag limit on exceptionally large reviews (> 45 items)
-  if (items.length > 45) {
+  // Guard CardKit 2.0 200-tag limit on exceptionally large or screenshot-heavy reviews
+  let estimatedItemTagNodes = 0;
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx]!;
+    estimatedItemTagNodes += 2; // interactive_container + markdown
+    const itemVisible = zoomLevel === "full" || openSet.has(idx);
+    if (itemVisible && item.screenshots) {
+      for (const shot of item.screenshots) {
+        if (shot.imgKey) {
+          estimatedItemTagNodes += shot.caption ? 2 : 1;
+        }
+      }
+    }
+  }
+
+  if (items.length > 45 || estimatedItemTagNodes > 150) {
     const lines = items.map((item, idx) => {
       const num = idx + 1;
       const pointMd = escapeCardMarkdownOutsideCode(stripOuterBold(item.point));
-      if (zoomLevel === "points") {
+      if (zoomLevel === "points" && !openSet.has(idx)) {
         return `${num}. ${pointMd}${item.hasMoreFromPoints ? " <font color='grey'>…</font>" : ""}`;
       }
-      if (zoomLevel === "brief") {
+      if (zoomLevel === "brief" && !openSet.has(idx)) {
         const sec = item.secondSentence
           ? ` ${escapeCardMarkdownOutsideCode(item.secondSentence)}`
           : "";
@@ -564,15 +560,48 @@ function buildFoldableItemsElements(params: {
       const rest = item.restAfterPoint
         ? ` ${escapeCardMarkdownOutsideCode(item.restAfterPoint.replace(/\n+/g, " "))}`
         : "";
-      return `${num}. **${pointMd}**${rest}`;
+      const code =
+        item.codeBlocks && item.codeBlocks.length > 0
+          ? `\n\n${item.codeBlocks.join("\n\n")}`
+          : "";
+      return `${num}. **${pointMd}**${rest}${code}`;
     });
-    return [
+    const coalescedElements: CardKitV2Element[] = [
       {
         tag: "markdown",
         element_id: "tf_coalesced_md",
-        content: lines.join("\n"),
+        content: lines.join("\n\n"),
       },
     ];
+    let remainingImgTagBudget = 140;
+    for (let idx = 0; idx < items.length; idx += 1) {
+      if (zoomLevel !== "full" && !openSet.has(idx)) {
+        continue;
+      }
+      const shots = items[idx]!.screenshots ?? [];
+      for (let sIdx = 0; sIdx < shots.length; sIdx += 1) {
+        const shot = shots[sIdx]!;
+        if (!shot.imgKey) {
+          continue;
+        }
+        const cost = shot.caption ? 2 : 1;
+        if (remainingImgTagBudget < cost) {
+          break;
+        }
+        remainingImgTagBudget -= cost;
+        coalescedElements.push({
+          tag: "img",
+          element_id: `tf_cimg_${idx}_${sIdx}`.slice(0, 20),
+          img_key: shot.imgKey,
+          scale_type: "fit_horizontal",
+          preview: true,
+          ...(shot.caption
+            ? { alt: { tag: "plain_text", content: shot.caption.slice(0, 120) } }
+            : {}),
+        });
+      }
+    }
+    return coalescedElements;
   }
 
   const out: CardKitV2Element[] = [];

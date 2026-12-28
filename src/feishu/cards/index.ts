@@ -2,7 +2,6 @@ export {
   APPROVAL_CARD_ACTIONS,
   APPROVAL_ZOOM_LEVELS,
   ApprovalCardsController,
-  buildCheckerElementId,
   buildMaintainerApprovalCard,
   type ApprovalCardsSessionOptions,
   type ApprovalCardZoomLevel,
@@ -14,7 +13,6 @@ export {
   type GateApprovalResolution,
   type MaintainerApprovalCardBuildParams,
   type MaintainerRecipient,
-  type RevisionRequestedWakeEvent,
 } from "./approval-card.js";
 export {
   CARDKIT_REHYDRATE_SEQUENCE_EPOCH_MS,

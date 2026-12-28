@@ -511,5 +511,32 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     expect(json).not.toContain("/home/");
     expect(json).not.toContain("~/.specovo");
     expect(json).not.toContain("config.jsonc");
+
+    // Verify screenshot-heavy reviews (e.g. 35 items x 2 screenshots = 70 screenshots) stay <= 200 tags at Full zoom!
+    const heavyLines = [
+      "# Screenshot-Heavy Acceptance",
+      "",
+      "Verify 200-tag CardKit budget holds even on 35 items with 2 screenshots each.",
+      "",
+      ...Array.from({ length: 35 }, (_, idx) =>
+        [
+          `${idx + 1}. Verified scenario ${idx + 1} end to end. Checked live response. Captured dual screenshots.`,
+          `   ![Shot A ${idx + 1}](feishu-img://img_a_${idx + 1})`,
+          `   ![Shot B ${idx + 1}](feishu-img://img_b_${idx + 1})`,
+        ].join("\n"),
+      ),
+    ].join("\n");
+    const heavySubmission = parseReviewMarkdown(heavyLines, { allowResolvedImageKeys: true });
+    const heavyFullCard = buildMaintainerApprovalCard({
+      approvalSessionId: "sess_heavy",
+      projectId: "demo-app",
+      taskSlug: "heavy-slug",
+      phase: "acceptance",
+      revisionRound: 1,
+      reviewSubmission: heavySubmission,
+      zoomLevel: "full",
+    });
+    assertValidCardV2Schema(heavyFullCard);
+    expect(countCardKitTagNodes(heavyFullCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
   });
 });

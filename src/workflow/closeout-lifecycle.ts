@@ -352,8 +352,12 @@ export class CloseoutLifecycleManager {
       } else {
         const broadcastMessageId = sendRes?.data?.message_id?.trim();
         if (broadcastMessageId) {
+          const distinctTitle =
+            task.title?.trim() && task.title.trim() !== task.slug
+              ? task.title.trim()
+              : '';
           const summaryLines: string[] = [
-            `### Merged · \`${task.slug}\`${task.title?.trim() ? ` — ${task.title.trim()}` : ''}`,
+            `### Merged · \`${task.slug}\`${distinctTitle ? ` — ${distinctTitle}` : ''}`,
           ];
           if (params.targetBranch) {
             summaryLines.push(`- Target branch: \`${params.targetBranch}\``);

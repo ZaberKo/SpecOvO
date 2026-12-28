@@ -8,7 +8,6 @@ export {
 export {
   APPROVAL_CARD_ACTIONS,
   APPROVAL_ZOOM_LEVELS,
-  buildCheckerElementId,
   buildMaintainerApprovalCard,
   type ApprovalCardZoomLevel,
   type ApprovalVerifiedWakeEvent,
@@ -16,5 +15,4 @@ export {
   type FlaggedDecisionItem,
   type GateApprovalResolution,
   type MaintainerApprovalCardBuildParams,
-  type RevisionRequestedWakeEvent,
 } from "./approval/view.js";
