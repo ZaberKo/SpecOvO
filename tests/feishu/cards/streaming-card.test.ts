@@ -1177,6 +1177,55 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const statusBodyJson = JSON.stringify(legacyStatusCard.body);
     expect(statusBodyJson).not.toContain("![shot](./status-shot.png)");
     expect(statusBodyJson).toContain("![ok](img_v3_0238_valid)");
+
+    // Active `running` Subagent followed by Orchestrator post-spawn ack (`[sa_0, txt_0]`)
+    // MUST NEVER be folded into `Earlier steps (N)` even when >30 KB bytes trigger Level 5b bounding!
+    const hugePrompt = `ACTIVE_SUBAGENT_PROMPT ${"深入检查多字节全文搜索与跨窗口焦点同步逻辑。".repeat(600)}`;
+    for (const showActivity of [true, false]) {
+      const activeSubagentCard = buildStreamingReplyCard({
+        phase: "streaming",
+        showActivity,
+        spinnerImgKey: "img_v3_0238_spinner",
+        stopActionPayload: { action: "stream.stop" },
+        blocks: [
+          {
+            id: "sa_0",
+            kind: "subagent",
+            subagentId: "r9k2mp",
+            description: "全文检索深查",
+            status: "running",
+            prompt: hugePrompt,
+            children: [
+              {
+                id: "sa_thk_0",
+                kind: "thinking",
+                status: "streaming",
+                content: "正在检查焦点状态机…".repeat(300),
+              },
+            ],
+          },
+          {
+            id: "txt_0",
+            kind: "text",
+            status: "done",
+            content: "已派 Subagent 执行核查，等待返回。",
+          },
+        ],
+        text: "已派 Subagent 执行核查，等待返回。",
+      });
+      assertValidCardV2Schema(activeSubagentCard);
+      expect(Buffer.byteLength(JSON.stringify(activeSubagentCard), "utf8")).toBeLessThanOrEqual(
+        CARD_COALESCE_BYTE_THRESHOLD,
+      );
+      const firstEl = activeSubagentCard.body.elements[0] as CardKitV2CollapsiblePanel;
+      expect(firstEl.tag).toBe("collapsible_panel");
+      expect(firstEl.element_id).toBe("sa_0");
+      expect(firstEl.expanded).toBe(true);
+      expect(firstEl.header.title.content).toContain("● Subagent r9k2mp · 全文检索深查 · Running…");
+      if (!showActivity) {
+        expect(JSON.stringify(firstEl)).toContain('"element_id":"sa_wi_0"');
+      }
+    }
   });
 
   it("preserves untruncated >700-char Subagent prompt and returned summary end-to-end through ThreadOrchestratorManager + streamOrchestratorTurnInThread", async () => {
@@ -1194,7 +1243,13 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(longTaskPrompt.length).toBeGreaterThan(750);
     expect(longSubagentReport.length).toBeGreaterThan(700);
 
+    let releaseSubagent!: () => void;
+    const subagentGate = new Promise<void>((resolve) => {
+      releaseSubagent = resolve;
+    });
+
     let orchCalls = 0;
+    let subCalls = 0;
     const router = (ctx: TranscriptContext) => {
       const isSubagent = JSON.stringify(ctx.messages).includes("<subagent_context>");
       if (!isSubagent) {
@@ -1215,15 +1270,27 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
         }
         return fauxAssistantMessage("收到 Subagent 完整报告，全部通过。");
       }
+      subCalls += 1;
+      if (subCalls === 1) {
+        return fauxAssistantMessage(
+          [fauxToolCall("bash", { command: "wait-for-orch-idle" })],
+          { stopReason: "toolUse" },
+        );
+      }
       return fauxAssistantMessage(longSubagentReport);
     };
-    faux.setResponses(Array.from({ length: 8 }, () => router));
+    faux.setResponses(Array.from({ length: 10 }, () => router));
 
-    const noopBash: SandboxedBashExecutor = async () => ({
-      exitCode: 0,
-      stdout: "",
-      stderr: "",
-    });
+    const gatedBash: SandboxedBashExecutor = async (req) => {
+      if (req.command === "wait-for-orch-idle") {
+        await subagentGate;
+      }
+      return {
+        exitCode: 0,
+        stdout: "ok\n",
+        stderr: "",
+      };
+    };
 
     const projectConfig = {
       name: "viewer",
@@ -1252,7 +1319,7 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
           coder: { harness: "claude", permission: "auto" },
         },
       },
-      bashExecutor: noopBash,
+      bashExecutor: gatedBash,
       onMailboxDelivery: async (ev) => {
         const releaseWake = cardRegistry.beginMailboxWake(ev.projectId, ev.threadId);
         await streamOrchestratorTurnInThread({
@@ -1302,6 +1369,8 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
           }),
       });
 
+      // Release Subagent strictly after Turn 1 yielded to idle so quiescent Mailbox continuation runs deterministically.
+      releaseSubagent();
       await quiescentDone;
 
       const [cardId] = [...mock.createdCards.keys()];

@@ -1,3 +1,7 @@
+import {
+  hasFeishuMessageImageUploadApi,
+  uploadFeishuMessageImageBuffer,
+} from "../../docs/screenshot-upload.js";
 import type { FeishuSdkClient } from "../../types.js";
 
 const SPINNER_SIZE = 48;
@@ -232,55 +236,19 @@ export async function ensureSpinnerImageKey(
     return inflight;
   }
 
-  const imImageApi = client.im as unknown as
-    | {
-        v1?: {
-          image?: {
-            create?: (payload: {
-              data: { image_type: "message"; image: Buffer };
-            }) => Promise<{
-              code?: number;
-              msg?: string;
-              data?: { image_key?: string };
-              image_key?: string;
-            }>;
-          };
-        };
-        image?: {
-          create?: (payload: {
-            data: { image_type: "message"; image: Buffer };
-          }) => Promise<{
-            code?: number;
-            msg?: string;
-            data?: { image_key?: string };
-            image_key?: string;
-          }>;
-        };
-      }
-    | undefined;
-
-  const createFn = imImageApi?.v1?.image?.create ?? imImageApi?.image?.create;
-  if (typeof createFn !== "function") {
+  if (!hasFeishuMessageImageUploadApi(client)) {
     return undefined;
   }
 
   const uploadPromise = (async (): Promise<string | undefined> => {
     try {
-      const res = await createFn({
-        data: {
-          image_type: "message",
-          image: getSpinnerGifBuffer(),
-        },
+      const imageKey = await uploadFeishuMessageImageBuffer({
+        client,
+        buffer: getSpinnerGifBuffer(),
+        label: "specovo-spinner.gif",
       });
-      if (res && res.code !== undefined && res.code !== 0) {
-        return undefined;
-      }
-      const imageKey = res?.data?.image_key?.trim() || res?.image_key?.trim();
-      if (imageKey) {
-        resolvedSpinnerKeyByClient.set(client, imageKey);
-        return imageKey;
-      }
-      return undefined;
+      resolvedSpinnerKeyByClient.set(client, imageKey);
+      return imageKey;
     } catch {
       return undefined;
     } finally {

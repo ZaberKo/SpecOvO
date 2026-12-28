@@ -147,6 +147,80 @@ export async function readValidatedScreenshotUpload(params: {
   };
 }
 
+export function hasFeishuMessageImageUploadApi(client: FeishuSdkClient): boolean {
+  const imImageApi = client.im as unknown as
+    | {
+        v1?: { image?: { create?: unknown } };
+        image?: { create?: unknown };
+      }
+    | undefined;
+  const createFn = imImageApi?.v1?.image?.create ?? imImageApi?.image?.create;
+  return typeof createFn === "function";
+}
+
+/**
+ * Shared Feishu `im.v1.image.create` (`image_type: "message"`) buffer uploader used by
+ * CardKit 2.0 inline screenshots and animated waiting-bar spinner GIF uploads.
+ */
+export async function uploadFeishuMessageImageBuffer(params: {
+  readonly client: FeishuSdkClient;
+  readonly buffer: Buffer;
+  readonly label: string;
+}): Promise<string> {
+  const imImageApi = params.client.im as unknown as
+    | {
+        v1?: {
+          image?: {
+            create?: (payload: {
+              data: { image_type: "message"; image: Buffer };
+            }) => Promise<{
+              code?: number;
+              msg?: string;
+              data?: { image_key?: string };
+              image_key?: string;
+            }>;
+          };
+        };
+        image?: {
+          create?: (payload: {
+            data: { image_type: "message"; image: Buffer };
+          }) => Promise<{
+            code?: number;
+            msg?: string;
+            data?: { image_key?: string };
+            image_key?: string;
+          }>;
+        };
+      }
+    | undefined;
+
+  const createFn = imImageApi?.v1?.image?.create ?? imImageApi?.image?.create;
+  if (typeof createFn !== "function") {
+    throw new Error(
+      `Feishu SDK client lacks im.v1.image.create for uploading "${params.label}"`,
+    );
+  }
+
+  const res = await createFn({
+    data: {
+      image_type: "message",
+      image: params.buffer,
+    },
+  });
+  if (res && res.code !== undefined && res.code !== 0) {
+    throw new Error(
+      `Failed to upload Feishu image "${params.label}": ${res.msg ?? String(res.code)}`,
+    );
+  }
+  const imageKey = res?.data?.image_key?.trim() || res?.image_key?.trim();
+  if (!imageKey) {
+    throw new Error(
+      `Failed to upload Feishu image "${params.label}": no image_key returned`,
+    );
+  }
+  return imageKey;
+}
+
 /**
  * Uploads a validated local raster screenshot for inline rendering inside a CardKit 2.0
  * `{ tag: "img", img_key }` element via Feishu `im.v1.image.create` (`image_type: "message"`).
@@ -161,46 +235,9 @@ export async function uploadCardMessageScreenshot(params: {
     allowedRootDirs: params.allowedRootDirs,
   });
 
-  const imImageApi = (
-    params.client.im as unknown as {
-      v1?: {
-        image?: {
-          create?: (payload: {
-            data: { image_type: "message"; image: Buffer };
-          }) => Promise<{ code?: number; msg?: string; data?: { image_key?: string }; image_key?: string }>;
-        };
-      };
-      image?: {
-        create?: (payload: {
-          data: { image_type: "message"; image: Buffer };
-        }) => Promise<{ code?: number; msg?: string; data?: { image_key?: string }; image_key?: string }>;
-      };
-    }
-  );
-
-  const createFn = imImageApi?.v1?.image?.create ?? imImageApi?.image?.create;
-  if (typeof createFn !== "function") {
-    throw new Error(
-      `Feishu SDK client lacks im.v1.image.create for uploading screenshot "${path.basename(params.filePath)}"`,
-    );
-  }
-
-  const res = await createFn({
-    data: {
-      image_type: "message",
-      image: validated.buffer,
-    },
+  return uploadFeishuMessageImageBuffer({
+    client: params.client,
+    buffer: validated.buffer,
+    label: path.basename(params.filePath),
   });
-  if (res && res.code !== undefined && res.code !== 0) {
-    throw new Error(
-      `Failed to upload card screenshot "${path.basename(params.filePath)}": ${res.msg ?? String(res.code)}`,
-    );
-  }
-  const imageKey = res?.data?.image_key?.trim() || res?.image_key?.trim();
-  if (!imageKey) {
-    throw new Error(
-      `Failed to upload card screenshot "${path.basename(params.filePath)}": no image_key returned`,
-    );
-  }
-  return imageKey;
 }

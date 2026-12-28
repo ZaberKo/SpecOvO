@@ -1004,16 +1004,34 @@ function buildElementsFromBlocks(params: {
     }
   }
 
-  for (let i = 0; i < rawBlocks.length - 1; i += 1) {
-    if (!keptRootIndices.has(i)) {
+  const isActiveRootBlock = (block: StreamingTurnBlock): boolean =>
+    block.status === "streaming" || block.status === "running";
+
+  const hasAnyActiveKeptRootBlock = (): boolean => {
+    for (const idx of keptRootIndices) {
+      if (isActiveRootBlock(rawBlocks[idx]!)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
       continue;
     }
     const block = rawBlocks[i]!;
+    if (isActiveRootBlock(block)) {
+      continue;
+    }
     if (
       block.kind === "thinking" ||
       block.kind === "tool" ||
       block.kind === "subagent"
     ) {
+      if (i === rawBlocks.length - 1 && !hasAnyActiveKeptRootBlock()) {
+        continue;
+      }
       coalescedRoot.push(block);
       keptRootIndices.delete(i);
       elements = renderCurrent();
@@ -1023,10 +1041,30 @@ function buildElementsFromBlocks(params: {
     }
   }
 
-  // Extreme tag-count guard (e.g. > 180 separate root blocks): coalesce oldest root blocks until tags fit.
+  // Extreme tag-count guard (e.g. > 180 separate root blocks): coalesce non-active root blocks first.
+  if (!fitsTagBudget()) {
+    for (let i = 0; i < rawBlocks.length; i += 1) {
+      if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
+        continue;
+      }
+      const block = rawBlocks[i]!;
+      if (isActiveRootBlock(block)) {
+        continue;
+      }
+      if (i === rawBlocks.length - 1 && !hasAnyActiveKeptRootBlock()) {
+        continue;
+      }
+      coalescedRoot.push(block);
+      keptRootIndices.delete(i);
+      elements = renderCurrent();
+      if (fitsTagBudget()) {
+        break;
+      }
+    }
+  }
   if (!fitsTagBudget()) {
     for (let i = 0; i < rawBlocks.length - 1; i += 1) {
-      if (!keptRootIndices.has(i)) {
+      if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
         continue;
       }
       coalescedRoot.push(rawBlocks[i]!);
@@ -1052,7 +1090,8 @@ function buildElementsFromBlocks(params: {
     }
   }
 
-  // Final UTF-8 byte-size fallback when remaining blocks alone exceed Feishu's 30 KB limit.
+  // Final UTF-8 byte-size fallback when remaining blocks alone exceed Feishu's 30 KB limit:
+  // bound individual oversized fields while keeping all active `running`/`streaming` panels unfolded.
   const candidateByteCaps = [18_000, 12_000, 8_000, 4_000, 2_000, 1_200, 700, 400];
   for (const cap of candidateByteCaps) {
     maxFieldUtf8Bytes = cap;
@@ -1062,22 +1101,38 @@ function buildElementsFromBlocks(params: {
     }
   }
 
-  // If many separate root `text` blocks still exceed the byte budget even at 400 UTF-8 bytes each,
-  // fold oldest root blocks (preserving the latest block) into `Earlier steps (N)` until under budget.
-  for (let i = 0; i < rawBlocks.length - 1; i += 1) {
-    if (!keptRootIndices.has(i)) {
+  // If many separate non-active root `text` blocks still exceed the byte budget even at 400 UTF-8 bytes each,
+  // fold oldest non-active root blocks (never folding active `running`/`streaming` panels) into `Earlier steps (N)`.
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
       continue;
     }
-    coalescedRoot.push(rawBlocks[i]!);
+    const block = rawBlocks[i]!;
+    if (isActiveRootBlock(block)) {
+      continue;
+    }
+    if (i === rawBlocks.length - 1 && !hasAnyActiveKeptRootBlock()) {
+      continue;
+    }
+    coalescedRoot.push(block);
     keptRootIndices.delete(i);
     maxFieldUtf8Bytes = Math.max(
-      200,
+      120,
       Math.floor((byteCeiling - 500) / Math.max(1, keptRootIndices.size * 2)),
     );
     elements = renderCurrent();
     if (fitsBudget()) {
       return elements;
     }
+  }
+
+  // Ultimate byte floor when many concurrent active panels alone exceed the byte budget.
+  if (!fitsByteBudget()) {
+    maxFieldUtf8Bytes = Math.max(
+      80,
+      Math.floor((byteCeiling - 600) / Math.max(1, keptRootIndices.size * 3)),
+    );
+    elements = renderCurrent();
   }
 
   return elements;

@@ -581,7 +581,10 @@ export class ConfigPanelController {
       return {
         toast: {
           type: "success",
-          content: "Saved all 4 roles.",
+          content:
+            scope === "project"
+              ? "Saved project configuration."
+              : "Saved global configuration.",
         },
         card: {
           type: "raw",
