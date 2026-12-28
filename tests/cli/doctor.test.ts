@@ -113,7 +113,7 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
       'workflow/spec-verify',
       'workflow/spec-sync',
       'workflow/feishu-control',
-      'workflow/local-docs',
+      'workflow/doc-reader',
     ]);
     expect(skillsCheck.details?.subagentSkills).toEqual(['subagent/coding-harnesses']);
     expect(skillsCheck.details?.developmentSkills).toEqual([

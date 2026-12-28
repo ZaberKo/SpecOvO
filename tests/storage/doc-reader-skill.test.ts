@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
-  LOCAL_DOCS_REQUIRED_LIB_MODULES,
+  DOC_READER_REQUIRED_LIB_MODULES,
   SpecovoStore,
   emitCuratedSkills,
   resolveWorkflowSkillFilePath,
@@ -13,9 +13,9 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-describe('Self-contained local-docs skill (SKILL.md + lib/*.mjs, zero NODE_PATH)', () => {
-  it('stages local-docs/SKILL.md and self-contained lib/*.mjs modules, prunes stale files, and executes PDF/DOCX/XLSX/PPTX reads from an external cwd with NODE_PATH unset', async () => {
-    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-local-docs-'));
+describe('Self-contained doc-reader skill (SKILL.md + lib/*.mjs, zero NODE_PATH)', () => {
+  it('stages doc-reader/SKILL.md and self-contained lib/*.mjs modules, prunes stale files, and executes PDF/DOCX/XLSX/PPTX reads from an external cwd with NODE_PATH unset', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'specovo-doc-reader-'));
     try {
       const homeDir = path.join(tmpRoot, 'specovo-home');
       const externalRepoCwd = path.join(tmpRoot, 'external-user-repo');
@@ -26,17 +26,17 @@ describe('Self-contained local-docs skill (SKILL.md + lib/*.mjs, zero NODE_PATH)
       const store = new SpecovoStore({ homeDir });
       await store.initialize();
 
-      const skillMdPath = resolveWorkflowSkillFilePath(store.paths, 'local-docs');
+      const skillMdPath = resolveWorkflowSkillFilePath(store.paths, 'doc-reader');
       const skillDir = path.dirname(skillMdPath);
       const libDir = path.join(skillDir, 'lib');
 
-      for (const modName of LOCAL_DOCS_REQUIRED_LIB_MODULES) {
+      for (const modName of DOC_READER_REQUIRED_LIB_MODULES) {
         const stat = await fs.stat(path.join(libDir, modName));
         expect(stat.isFile()).toBe(true);
         expect(stat.size).toBeGreaterThan(100);
       }
 
-      // Verify stale files inside local-docs/ and local-docs/lib/ are pruned on re-emit.
+      // Verify stale files inside doc-reader/ and doc-reader/lib/ are pruned on re-emit.
       const staleTopFile = path.join(skillDir, 'stale-leftover.txt');
       const staleLibFile = path.join(libDir, 'obsolete.mjs');
       await fs.writeFile(staleTopFile, 'stale', 'utf8');

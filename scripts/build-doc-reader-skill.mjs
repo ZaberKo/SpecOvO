@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Builds the self-contained Node ESM runtime libraries for the bundled
- * `skills/workflow/local-docs/` skill under `dist/vendor/local-docs/lib/`:
+ * `skills/workflow/doc-reader/` skill under `dist/vendor/doc-reader/lib/`:
  *
  * - `unpdf.mjs`   (`unpdf` serverless PDF.js bundle, pre-wired to `./canvas.mjs` for `renderPageAsImage`)
  * - `canvas.mjs`  (`@napi-rs/canvas` + co-located prebuilt `skia.*.node` binary)
@@ -24,7 +24,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const requireFromRoot = createRequire(path.join(repoRoot, 'package.json'));
 
-const outLibDir = path.join(repoRoot, 'dist', 'vendor', 'local-docs', 'lib');
+const outLibDir = path.join(repoRoot, 'dist', 'vendor', 'doc-reader', 'lib');
 const outVendorDir = path.join(outLibDir, 'vendor');
 
 const NODE_EXTERNALS = [
@@ -350,7 +350,7 @@ async function main() {
   ]) {
     assert.ok(
       fs.existsSync(path.join(outLibDir, modName)),
-      `Missing expected local-docs module: ${modName}`,
+      `Missing expected doc-reader module: ${modName}`,
     );
   }
 }

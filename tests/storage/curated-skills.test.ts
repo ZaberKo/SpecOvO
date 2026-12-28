@@ -46,7 +46,7 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
       'spec-verify',
       'spec-sync',
       'feishu-control',
-      'local-docs',
+      'doc-reader',
     ]);
     expect(SUBAGENT_SKILL_NAMES).toEqual(['coding-harnesses']);
     expect(DEVELOPMENT_SKILL_NAMES).toEqual([
@@ -64,7 +64,7 @@ describe('3-Namespace Actor-Scoped Platform Skills (workflow, subagent, developm
     expect(SUBAGENT_VISIBLE_SKILL_NAMES).toEqual([
       'coding-harnesses',
       'herdr',
-      'local-docs',
+      'doc-reader',
       ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
     ]);
     expect(DEVELOPMENT_SKILL_NAMES).toHaveLength(6);

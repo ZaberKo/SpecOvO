@@ -14,7 +14,7 @@ import type {
 } from '../storage/index.js';
 import {
   emitCuratedSkillsSync,
-  resolveBundledLocalDocsLibRoot,
+  resolveBundledDocReaderLibRoot,
 } from '../storage/curated-skills.js';
 import type { StreamingTurnEventHandler } from '../storage/turn-events.js';
 import type { TaskHerdrSessionController } from './herdr-runtime.js';
@@ -63,9 +63,9 @@ export function ensurePlatformSkillsStaged(specovoHome: string): StagedPlatformS
   const subagentSkillsDir = path.join(skillsDir, 'subagent');
   const developmentSkillsDir = path.join(skillsDir, 'development');
   const workflowSentinel = path.join(workflowSkillsDir, 'spec-grill', 'SKILL.md');
-  const localDocsSentinel = path.join(workflowSkillsDir, 'local-docs', 'SKILL.md');
-  const localDocsLibSentinel = path.join(workflowSkillsDir, 'local-docs', 'lib', 'unpdf.mjs');
-  const builtLocalDocsLibExists = Boolean(resolveBundledLocalDocsLibRoot());
+  const docReaderSentinel = path.join(workflowSkillsDir, 'doc-reader', 'SKILL.md');
+  const docReaderLibSentinel = path.join(workflowSkillsDir, 'doc-reader', 'lib', 'unpdf.mjs');
+  const builtDocReaderLibExists = Boolean(resolveBundledDocReaderLibRoot());
   const subagentSentinel = path.join(subagentSkillsDir, 'coding-harnesses', 'SKILL.md');
   const developmentApplySentinel = path.join(developmentSkillsDir, 'spec-apply', 'SKILL.md');
   const developmentVerifySentinel = path.join(developmentSkillsDir, 'spec-verify', 'SKILL.md');
@@ -73,8 +73,8 @@ export function ensurePlatformSkillsStaged(specovoHome: string): StagedPlatformS
   if (
     !emittedHomesCache.has(resolvedHome) ||
     !fsSync.existsSync(workflowSentinel) ||
-    !fsSync.existsSync(localDocsSentinel) ||
-    (builtLocalDocsLibExists && !fsSync.existsSync(localDocsLibSentinel)) ||
+    !fsSync.existsSync(docReaderSentinel) ||
+    (builtDocReaderLibExists && !fsSync.existsSync(docReaderLibSentinel)) ||
     !fsSync.existsSync(subagentSentinel) ||
     !fsSync.existsSync(developmentApplySentinel) ||
     !fsSync.existsSync(developmentVerifySentinel)

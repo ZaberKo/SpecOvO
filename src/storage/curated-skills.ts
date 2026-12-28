@@ -23,7 +23,7 @@ export const WORKFLOW_SKILL_NAMES = [
   'spec-verify',
   'spec-sync',
   'feishu-control',
-  'local-docs',
+  'doc-reader',
 ] as const;
 
 export const SUBAGENT_SKILL_NAMES = [
@@ -62,7 +62,7 @@ export const ORCHESTRATOR_VISIBLE_SKILL_NAMES = [
 export const SUBAGENT_VISIBLE_SKILL_NAMES = [
   ...SUBAGENT_SKILL_NAMES,
   OFFICIAL_HERDR_SKILL_NAME,
-  'local-docs',
+  'doc-reader',
   ...OFFICIAL_LARK_WORKFLOW_SKILL_NAMES,
 ] as const;
 
@@ -612,7 +612,7 @@ function stageOfficialBinarySkillsSync(
   }
 }
 
-export const LOCAL_DOCS_REQUIRED_LIB_MODULES = [
+export const DOC_READER_REQUIRED_LIB_MODULES = [
   'unpdf.mjs',
   'canvas.mjs',
   'exceljs.mjs',
@@ -621,10 +621,10 @@ export const LOCAL_DOCS_REQUIRED_LIB_MODULES = [
   'xml.mjs',
 ] as const;
 
-export function resolveBundledLocalDocsLibRoot(): string | undefined {
+export function resolveBundledDocReaderLibRoot(): string | undefined {
   const candidates = [
-    path.resolve(BUNDLED_SKILLS_ROOT, '..', 'dist', 'vendor', 'local-docs', 'lib'),
-    path.resolve(process.cwd(), 'dist', 'vendor', 'local-docs', 'lib'),
+    path.resolve(BUNDLED_SKILLS_ROOT, '..', 'dist', 'vendor', 'doc-reader', 'lib'),
+    path.resolve(process.cwd(), 'dist', 'vendor', 'doc-reader', 'lib'),
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(path.join(candidate, 'unpdf.mjs'))) {
@@ -636,7 +636,7 @@ export function resolveBundledLocalDocsLibRoot(): string | undefined {
 
 function resolveTmpHardlinkCacheRoot(): string {
   const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : 'u';
-  const cacheRoot = path.join(os.tmpdir(), `specovo-local-docs-cache-${uidTag}`);
+  const cacheRoot = path.join(os.tmpdir(), `specovo-doc-reader-cache-${uidTag}`);
   fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
   return cacheRoot;
 }
@@ -752,26 +752,26 @@ function syncDirectoryMirrorSync(
   }
 }
 
-function stageLocalDocsSkillRuntimeSync(paths: PlatformSkillPathsInput): void {
-  const localDocsMdPath = resolveWorkflowSkillFilePath(paths, 'local-docs');
-  const localDocsDir = path.dirname(localDocsMdPath);
-  if (!fs.existsSync(localDocsDir)) {
+function stageDocReaderSkillRuntimeSync(paths: PlatformSkillPathsInput): void {
+  const docReaderMdPath = resolveWorkflowSkillFilePath(paths, 'doc-reader');
+  const docReaderDir = path.dirname(docReaderMdPath);
+  if (!fs.existsSync(docReaderDir)) {
     return;
   }
 
-  const vendorLibRoot = resolveBundledLocalDocsLibRoot();
+  const vendorLibRoot = resolveBundledDocReaderLibRoot();
   const allowedTopEntries = new Set<string>(
     vendorLibRoot ? ['SKILL.md', 'lib'] : ['SKILL.md'],
   );
-  for (const entry of fs.readdirSync(localDocsDir, { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(docReaderDir, { withFileTypes: true })) {
     if (!allowedTopEntries.has(entry.name)) {
-      removeManagedSkillEntrySync(localDocsDir, path.join(localDocsDir, entry.name));
+      removeManagedSkillEntrySync(docReaderDir, path.join(docReaderDir, entry.name));
     }
   }
 
   if (vendorLibRoot) {
-    const destLibDir = assertPathWithinBoundary(localDocsDir, path.join(localDocsDir, 'lib'));
-    syncDirectoryMirrorSync(vendorLibRoot, destLibDir, localDocsDir, 'lib');
+    const destLibDir = assertPathWithinBoundary(docReaderDir, path.join(docReaderDir, 'lib'));
+    syncDirectoryMirrorSync(vendorLibRoot, destLibDir, docReaderDir, 'lib');
   }
 }
 
@@ -785,7 +785,7 @@ function stageBundledSkillsSync(paths: PlatformSkillPathsInput): void {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     atomicWriteFileSync(filePath, content, { mode: 0o644 });
   }
-  stageLocalDocsSkillRuntimeSync(paths);
+  stageDocReaderSkillRuntimeSync(paths);
 
   for (const skillName of SUBAGENT_SKILL_NAMES) {
     const content = readBundledSkillMarkdownOptional('subagent', skillName);
@@ -876,8 +876,8 @@ function pruneLegacyAndStaleSkillDirectoriesSync(paths: PlatformSkillPathsInput)
 
 /**
  * Synchronously stages all 3 actor-isolated skill namespaces under `SPECOVO_HOME/skills/`:
- * 1. `skills/workflow/`: 8 workflow skills (6 `spec-*` + `feishu-control` + self-contained `local-docs`) + 8 curated `lark-*` skills (16 total for Orchestrator)
- * 2. `skills/subagent/`: `coding-harnesses` (single self-contained `SKILL.md`) + official `herdr` (11 tool-only skills total with `local-docs` and 8 `lark-*` for Subagent)
+ * 1. `skills/workflow/`: 8 workflow skills (6 `spec-*` + `feishu-control` + self-contained `doc-reader`) + 8 curated `lark-*` skills (16 total for Orchestrator)
+ * 2. `skills/subagent/`: `coding-harnesses` (single self-contained `SKILL.md`) + official `herdr` (11 tool-only skills total with `doc-reader` and 8 `lark-*` for Subagent)
  * 3. `skills/development/`: 6 self-contained external `Coder`/`Reviewer` execution & verification skills (`spec-apply`, `spec-verify`, `blast-radius`, `benchmark-checklist`, `tdd`, `fix-root-causes-and-clean`)
  */
 export function emitCuratedSkillsSync(

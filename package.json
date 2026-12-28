@@ -24,7 +24,7 @@
     "postinstall": "node ./scripts/postinstall.mjs",
     "specovo": "node ./dist/cli/bin.js",
     "setup": "node ./dist/cli/bin.js setup",
-    "build": "tsc -p tsconfig.build.json && node ./scripts/build-web-access-core.mjs && node ./scripts/build-local-docs-skill.mjs && node ./scripts/build-git-graph-addon.mjs && chmod 755 dist/cli/bin.js dist/internal/specovo-bot.js scripts/specovo-bot",
+    "build": "tsc -p tsconfig.build.json && node ./scripts/build-web-access-core.mjs && node ./scripts/build-doc-reader-skill.mjs && node ./scripts/build-git-graph-addon.mjs && chmod 755 dist/cli/bin.js dist/internal/specovo-bot.js scripts/specovo-bot",
     "dev:board": "vite --config src/feishu/addons/git-graph/vite.config.ts",
     "prepack": "pnpm build",
     "typecheck": "tsc --noEmit && tsc --noEmit -p src/feishu/addons/git-graph/tsconfig.json",

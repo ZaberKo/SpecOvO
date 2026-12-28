@@ -1,5 +1,5 @@
 ---
-name: local-docs
+name: doc-reader
 description: >-
   Read local binary documents (.pdf, .docx, .xlsx, .pptx, and OOXML/ZIP archives)
   using self-contained Node.js ESM libraries bundled in this skill's lib/ directory.
@@ -7,7 +7,7 @@ description: >-
   visual rendering), Word (.docx), Excel (.xlsx), or PowerPoint (.pptx) files on disk.
 ---
 
-# Local Document Reading (`local-docs`)
+# Document Reader (`doc-reader`)
 
 Read and query local `.pdf`, `.docx`, `.xlsx`, and `.pptx` files directly via `node` in `bash` using the self-contained ESM modules in this skill's `lib/` folder (`<this-skill-dir>/lib/*.mjs`).
 
@@ -17,7 +17,7 @@ Read and query local `.pdf`, `.docx`, `.xlsx`, and `.pptx` files directly via `n
 2. **Inspect structure & slice — never dump huge documents unfiltered**: Check total pages, sheet names/row counts, or slide counts first, and filter or slice to the relevant pages/rows/slides before printing to `stdout`. For multi-document or heavy extraction tasks on `Orchestrator`, delegate to a `Subagent` so raw dumps do not bloat thread context.
 3. **Visual inspection via `$SPECOVO_ARTIFACTS_DIR/tmp/` + `read`**: Remember `/tmp` inside `bwrap` is wiped after each `bash` call and is not visible to `read`. Always write rendered PDF page PNGs or extracted embedded images into `$SPECOVO_ARTIFACTS_DIR/tmp/` (never `/tmp`), then call `read` on the saved image path.
 4. **Online Feishu Cloud Docs vs. Legacy OLE2 Office Files**:
-   - Online Feishu links (`docx`, `wiki`, `sheets`, `bitable`, `drive`) use the `lark-*` skills with `lark-cli --as bot` instead of `local-docs`.
+   - Online Feishu links (`docx`, `wiki`, `sheets`, `bitable`, `drive`) use the `lark-*` skills with `lark-cli --as bot` instead of `doc-reader`.
    - Pre-2007 binary `.doc`, `.xls`, and `.ppt` (OLE2, non-ZIP) files are not OOXML archives; if encountered, ask the user to export/re-save them as `.docx`, `.xlsx`, `.pptx`, or `.pdf`.
 
 ## Bundled Self-Contained Modules (`lib/`)

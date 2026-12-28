@@ -29,7 +29,7 @@ export interface OrchestratorPromptOptions {
 
 /**
  * Builds the modular system prompt for a per-thread persistent `Orchestrator`
- * conversation in `@earendil-works/pi-durable`. Workflow skills (`spec-*` + `feishu-control` + `local-docs` + `lark-*`, 16 total)
+ * conversation in `@earendil-works/pi-durable`. Workflow skills (`spec-*` + `feishu-control` + `doc-reader` + `lark-*`, 16 total)
  * are injected dynamically via `createPiSkillsExtension` (`<available_skills>` XML).
  */
 export function buildOrchestratorSystemPrompt(
