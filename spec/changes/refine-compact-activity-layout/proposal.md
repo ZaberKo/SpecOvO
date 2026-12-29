@@ -1,14 +1,16 @@
-# Proposal: Move Compact Activity Ticker to Borderless Top Zone Above Subagents & Replies
+# Proposal: First-Principles Compact Live Progress Ticker & Natural `spec-sync` Closeout Prompt
 
 ## Why
 
-When `workflow.showActivity` is `false`, `StreamingReplyCard` previously rendered `Orchestrator`'s 4-line rolling progress ticker at the bottom below `Subagent` panels and conversational reply prose, wrapped raw shell commands (including `cd . &&` chains and `--note "..."` prose flags) and `Subagent` IDs in high-contrast dark inline-code pills (`` `...` ``), and omitted `transparent: true` on the CardKit 2.0 spinner `{ tag: "img" }` (causing Feishu to paint an opaque background rectangle behind the rotating spinner). Adding an extra bordered box around the progress ticker also created box-on-box clutter against the card border and `Subagent` panels. Moving the borderless compact progress ticker to the top of the card (separated from `Subagent` panels and reply prose below by a single `<hr>` divider), rendering uniform pill-free muted `notation` step lines (`✓ <tool> · <concise summary>`) with smart `bash` command distillation and consecutive-`Thought` coalescing, and setting `transparent: true` on the spinner image produces a clean, readable top-to-bottom hierarchy.
+1. **Compact Live Progress UX (`workflow.showActivity: false`)**: Even after moving the compact ticker to the top and removing extra boxes and inline-code pills, showing an unclickable `… N earlier step(s)` meta-line above `✓` action rows — along with completed `✓ Thought` rows and mixed raw `snake_case` RPC / `bash` tokens next to Title Case `Waiting for Subagent…` prose — created visual dissonance and wasted lines on non-actionable metadata. Rethinking `showActivity: false` from first principles as a pure 3+1 live action feed (up to 3 recent completed concrete actions + 1 active spinning status row with `transparent: true` spinner, zero `… N earlier step(s)` line, zero completed `✓ Thought` corpses, and one unified human-scannable English action vocabulary separated from `Subagent` panels and replies below by `<hr>`) makes live progress clean, aligned, and effortless to scan.
+2. **`spec-sync` Closeout Prompt**: The trailing `(or push/open a PR/hold)` parenthetical in `skills/workflow/spec-sync/SKILL.md` caused models to output a stiff `A / B / C` multiple-choice menu with a pointless `C: 先 push / 开 PR 或暂不动` option on local repos. Asking naturally in one direct sentence between merging back into `<target-branch>` (`Merged`) vs. closing out while keeping `specovo/<workflow-slug>` (`Finished`) removes template noise while still honoring any custom delivery request if the user asks.
 
 ## Affected Capabilities
 
 - `feishu/bot-and-thread-cards.md` (modified)
+- `agents/orchestrator-and-subagents.md` (modified)
 
 ## Out of Scope
 
 - Changing `workflow.showActivity: true` (`pi`-style verbose `collapsible_panel` timeline) layout or behavior.
-- Changing `config.jsonc` schema fields, `Subagent` lifecycle semantics, or `ApprovalCard` / `ThreadProgressCard` layouts.
+- Changing `config.jsonc` schema fields, `Subagent` runtime lifecycle, or `specovo-bot finish` CLI flags.

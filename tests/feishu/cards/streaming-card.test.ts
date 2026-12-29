@@ -1068,14 +1068,15 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(
       duringFifthStep.body.elements.filter((el) => el.tag === "collapsible_panel"),
     ).toHaveLength(0);
-    // 5 coalesced steps = 1 active on spinner (`web_search`) + 3 visible recent completed (`bash`, `read`, `subagent_status (all)`) + `… 1 earlier step` (coalesced `Thought` scrolled off)!
-    expect(duringFifthJson).toContain("… 1 earlier step");
-    expect(duringFifthJson).toContain("✓ bash · git status --short &amp;&amp; specovo-bot stage apply");
+    // 3 concrete completed tool actions (`Switch stage → Apply`, `Read spec/OVERVIEW.md:1-40`, `Check Subagents`) + 1 active (`Searching "feishu cardkit 2.0" (+1)…`), with ZERO `… N earlier steps` line and ZERO `✓ Thought` history row!
+    expect(duringFifthJson).not.toContain("earlier step");
+    expect(duringFifthJson).not.toContain("✓ Thought");
+    expect(duringFifthJson).toContain("✓ Switch stage → Apply");
     expect(duringFifthJson).not.toContain("--note");
     expect(duringFifthJson).not.toContain("cd .");
-    expect(duringFifthJson).toContain("✓ read · spec/OVERVIEW.md:1-40");
-    expect(duringFifthJson).toContain("✓ subagent_status (all)");
-    expect(duringFifthJson).toContain("web_search ·");
+    expect(duringFifthJson).toContain("✓ Read spec/OVERVIEW.md:1-40");
+    expect(duringFifthJson).toContain("✓ Check Subagents");
+    expect(duringFifthJson).toContain("Searching");
     expect(duringFifthJson).toContain("feishu cardkit 2.0");
     // Zero inline-code backticks anywhere in compact progress rows
     expect(duringFifthJson).not.toContain("`");
@@ -1190,9 +1191,11 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(liveDuringSubagentJson).toContain('"element_id":"sa_wi_0"');
     expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ico"');
     expect(liveDuringSubagentJson).toContain("Waiting for Subagent k9m2xp…");
-    expect(liveDuringSubagentJson).toContain("send_message → Orchestrator");
+    expect(liveDuringSubagentJson).toContain("Reporting → Orchestrator…");
     expect(liveDuringSubagentJson).not.toContain("正在核查焦点恢复与抽屉互斥");
-    expect(liveDuringSubagentJson).toContain("… 1 earlier step");
+    expect(liveDuringSubagentJson).not.toContain("earlier step");
+    expect(liveDuringSubagentJson).not.toContain("✓ Thought");
+    expect(liveDuringSubagentJson).toContain("✓ Read src/search-3.ts");
     expect(liveDuringSubagentJson).toContain(fullTaskPrompt);
 
     await session.handleTurnEvent({

@@ -31,14 +31,14 @@ Finalize Spec synchronization inside `<worktree>` once Outcome Acceptance (or ze
 ### 3. Explicit Closeout Confirmation Gate (Keep `<worktree>` Intact During `Sync`)
 
 - Check whether the user in **this thread** or `MEMORY.md` has already explicitly instructed merging into `<target-branch>` immediately upon acceptance (or specified a PR / branch-only closeout workflow):
-  - **Default (not yet confirmed)**: **Stop here** — keep `<worktree>` and `specovo/<workflow-slug>` intact without merging into `<repoPath>` or calling `specovo-bot finish`. Report concisely in-thread that `spec-sync` has been committed on `specovo/<workflow-slug>` and **ask the user whether to merge back into `<target-branch>` and close out (`Merged`), or close out without merging while keeping branch `specovo/<workflow-slug>` (`Finished`)** (or push/open a PR/hold).
+  - **Default (not yet confirmed)**: **Stop here** — keep `<worktree>` and `specovo/<workflow-slug>` intact without merging into `<repoPath>` or calling `specovo-bot finish`. Report concisely in-thread that `spec-sync` has been committed on `specovo/<workflow-slug>` and **ask the user naturally in one direct sentence whether to merge back into `<target-branch>` and close out (`Merged`), or close out without merging while keeping branch `specovo/<workflow-slug>` (`Finished`)** — do NOT format rigid `A / B / C` lettered multiple-choice menus or list unsolicited `"push / open a PR / hold"` filler options.
   - **User confirmed their choice (either now or via explicit earlier thread / `MEMORY.md` instruction)**: Proceed to Step 4.
 
 ### 4. Execute Chosen Closeout (`Merged` vs. `--no-merge` `Finished`)
 
 `specovo-bot finish` is the sole command that tears down `<worktree>` and closes `Herdr` — and it **never** performs `git merge` internally:
 
-1. **Option A — Merge Back into `<target-branch>` (`Merged`)**:
+1. **Merge Back into `<target-branch>` (`Merged`)**:
    - **Reconcile upstream `<target-branch>` advances inside `<worktree>` first**: When remote push/PR delivery is active, run `git -C <worktree> fetch origin <target-branch>`. If `<target-branch>` (or `origin/<target-branch>`) has advanced since `<worktree>` branched, reconcile inside `<worktree>` (`git -C <worktree> merge --no-edit <target-or-origin-ref>` or `rebase` matching `MEMORY.md`, user instructions, and repository history conventions) — pausing in-thread on ambiguous/product-impacting conflicts, or resolving mechanical conflicts cleanly inside `<worktree>` and verifying checks pass.
    - **Merge into `<repoPath>` under `flock`**: Acquire `flock <repoPath>/.git/specovo-merge.lock` when updating local refs in `<repoPath>`:
      - If `<repoPath>` is checked out on `<target-branch>` with a clean working tree, merge matching `MEMORY.md`, user instructions, and repository convention (e.g. `--no-ff`, fast-forward, or `--squash`; pause and ask if `<repoPath>` has dirty uncommitted edits on `<target-branch>`).
@@ -49,7 +49,7 @@ Finalize Spec synchronization inside `<worktree>` once Outcome Acceptance (or ze
      ```
      *(Pass `--workflow <workflow-slug>` whenever closing out from another thread or upgrading a previously `--no-merge` `Finished` branch after merging.)*
 
-2. **Option B — Close Out Without Merging Into `<target-branch>` (`Finished`, Branch Preserved)**:
+2. **Close Out Without Merging Into `<target-branch>` (`Finished`, Branch Preserved)**:
    - When the user wants to close `<worktree>` while keeping `specovo/<workflow-slug>` unmerged (or close out right after pushing/opening a PR), push if requested and run:
      ```bash
      specovo-bot finish --no-merge [--workflow <workflow-slug>]

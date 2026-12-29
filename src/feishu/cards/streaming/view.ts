@@ -438,25 +438,20 @@ function isTrivialSetupShellSegment(seg: string): boolean {
   );
 }
 
-/**
- * Distills raw shell command strings for 1-line `showActivity: false` progress rows:
- * strips trivial `cd`/`pwd`/`true`/`set -e` chain prefixes, heredocs, stderr redirects,
- * and verbose `--note` / `-m` / `--message` prose flags, and collapses remaining long quotes.
- */
-export function summarizeCompactBashCommand(raw: string): string {
+function cleanCleanedShellSegments(raw: string): string[] {
   const singleLine = raw
     .split(/\r?\n/)[0]!
     .replace(/<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*$/, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!singleLine) {
-    return "";
+    return [];
   }
   const allSegments = splitUnquotedShellChain(singleLine);
   const nonTrivial = allSegments.filter((seg) => !isTrivialSetupShellSegment(seg));
   const chosen = nonTrivial.length > 0 ? nonTrivial : allSegments;
 
-  const cleanedSegments = chosen
+  return chosen
     .map((seg) => {
       let s = seg
         .replace(/\s+(?:2>&1|[12]?>\/dev\/null)\b/g, "")
@@ -471,71 +466,246 @@ export function summarizeCompactBashCommand(raw: string): string {
       return s;
     })
     .filter(Boolean);
-
-  return clipSingleLine(cleanedSegments.join(" && "), 56);
 }
 
-function sanitizeCompactPlainArg(raw: string, maxChars = 56): string {
+/**
+ * Distills raw shell command strings for 1-line `showActivity: false` progress rows:
+ * strips trivial `cd`/`pwd`/`true`/`set -e` chain prefixes, heredocs, stderr redirects,
+ * and verbose `--note` / `-m` / `--message` prose flags, and collapses remaining long quotes.
+ */
+export function summarizeCompactBashCommand(raw: string): string {
+  const cleanedSegments = cleanCleanedShellSegments(raw);
+  return clipSingleLine(cleanedSegments.join(", "), 52);
+}
+
+function sanitizeCompactPlainArg(raw: string, maxChars = 52): string {
   const singleLine = raw.replace(/\s+/g, " ").trim();
   return escapeCardMarkdownText(clipSingleLine(singleLine, maxChars));
 }
 
-function deriveCompactToolParts(step: StreamingToolBlock): {
-  readonly label: string;
-  readonly arg?: string;
-} {
-  const cleanToolName = step.toolName.trim();
-  if (
-    cleanToolName === "send_message" ||
-    step.compactToolLabel?.trim().startsWith("send_message")
-  ) {
-    if (step.compactToolLabel?.trim()) {
-      return { label: step.compactToolLabel.trim() };
+function capitalizeWord(word: string): string {
+  return word ? word[0]!.toUpperCase() + word.slice(1).toLowerCase() : word;
+}
+
+function formatSemanticBashAction(
+  rawCmd: string,
+  mode: "history" | "active",
+): string {
+  const segments = cleanCleanedShellSegments(rawCmd);
+  // Scan right-to-left for a high-signal `specovo-bot`, `herdr`, or `lark-cli` action
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i]!;
+    const botMatch = /^(?:\S*\/)?specovo-bot\s+(\S+)(?:\s+(.*))?$/.exec(seg);
+    if (botMatch) {
+      const sub = botMatch[1]!;
+      const rest = (botMatch[2] ?? "").trim();
+      if (sub === "stage") {
+        const stageToken = rest.split(/\s+/)[0] ?? "";
+        const stageLabel = stageToken ? capitalizeWord(stageToken) : "Next";
+        return mode === "active"
+          ? `Switching stage → ${sanitizeCompactPlainArg(stageLabel, 20)}…`
+          : `Switch stage → ${sanitizeCompactPlainArg(stageLabel, 20)}`;
+      }
+      if (sub === "start") {
+        const slugToken = rest.split(/\s+/).find((t) => !t.startsWith("-")) ?? "";
+        const suffix = slugToken ? ` ${sanitizeCompactPlainArg(slugToken, 32)}` : "";
+        return mode === "active"
+          ? `Starting workflow${suffix}…`
+          : `Start workflow${suffix}`;
+      }
+      if (sub === "card") {
+        const cardKind = rest.split(/\s+/)[0] ?? "";
+        if (cardKind === "approval") {
+          return mode === "active" ? "Sending approval card…" : "Send approval card";
+        }
+        const kindLabel = cardKind ? `${sanitizeCompactPlainArg(cardKind, 16)} ` : "";
+        return mode === "active"
+          ? `Updating ${kindLabel}card…`
+          : `Update ${kindLabel}card`;
+      }
+      if (sub === "finish") {
+        if (/\B--abandon\b/.test(rest)) {
+          return mode === "active" ? "Abandoning workflow…" : "Abandon workflow";
+        }
+        if (/\B--no-merge\b/.test(rest)) {
+          return mode === "active"
+            ? "Finishing workflow…"
+            : "Finish workflow (keep branch)";
+        }
+        return mode === "active" ? "Finishing workflow…" : "Finish workflow";
+      }
+      if (sub === "status") {
+        return mode === "active"
+          ? "Checking workflow status…"
+          : "Check workflow status";
+      }
+    }
+
+    const herdrMatch = /^(?:\S*\/)?herdr\s+(?:--\S+\s+)*(\S+)(?:\s+(.*))?$/.exec(seg);
+    if (herdrMatch) {
+      const sub = herdrMatch[1]!;
+      const rest = (herdrMatch[2] ?? "").trim();
+      const isReviewer = /reviewer/i.test(rest);
+      const actor = isReviewer ? "Reviewer" : "Coder";
+      if (sub === "send") {
+        return mode === "active"
+          ? `Dispatching to ${actor}…`
+          : `Dispatch to ${actor}`;
+      }
+      if (sub === "wait") {
+        return mode === "active"
+          ? `Waiting for ${actor}…`
+          : `${actor} turn completed`;
+      }
+      if (sub === "read") {
+        return mode === "active"
+          ? `Reading ${actor} output…`
+          : `Read ${actor} output`;
+      }
+    }
+
+    const larkMatch = /^(?:\S*\/)?lark-cli\s+(\S+)/.exec(seg);
+    if (larkMatch) {
+      const domain = larkMatch[1]!;
+      if (domain === "docs" || domain === "doc") {
+        return mode === "active" ? "Reading Feishu doc…" : "Read Feishu doc";
+      }
+      if (domain === "wiki") {
+        return mode === "active" ? "Reading Feishu wiki…" : "Read Feishu wiki";
+      }
+      if (domain === "im") {
+        return mode === "active"
+          ? "Reading Feishu messages…"
+          : "Read Feishu messages";
+      }
+      return mode === "active" ? "Querying Feishu…" : "Query Feishu";
     }
   }
-  if (step.compactToolLabel?.trim()) {
-    const label = step.compactToolLabel.trim();
-    const rawArg = step.compactArg?.trim();
-    const distilledArg =
-      label === "bash" && rawArg ? summarizeCompactBashCommand(rawArg) : rawArg;
-    return {
-      label,
-      ...(distilledArg ? { arg: distilledArg } : {}),
-    };
+
+  const summary = clipSingleLine(segments.join(", "), 52);
+  if (!summary) {
+    return mode === "active" ? "Running command…" : "Run command";
   }
-  const stripped = step.title
+  const safeSummary = escapeCardMarkdownText(summary);
+  return mode === "active" ? `Running ${safeSummary}…` : `Run ${safeSummary}`;
+}
+
+function isStepOmittedFromCompactHistory(
+  step: StreamingThinkingBlock | StreamingToolBlock,
+): boolean {
+  if (step.kind === "thinking") {
+    return true;
+  }
+  return step.toolName.trim() === "subagent_spawn";
+}
+
+function formatCompactToolPhrase(
+  step: StreamingToolBlock,
+  mode: "history" | "active",
+): string {
+  const cleanToolName = step.toolName.trim();
+  const strippedTitle = step.title
     .replace(/^[⋯✓✗●■✕]\s*/, "")
     .replace(/\s*·\s*\d+(?:\.\d+)?(?:ms|s|m(?:\s*\d+s)?)$/, "")
     .trim();
-  if (stripped.startsWith("$ ")) {
-    const cmd = summarizeCompactBashCommand(stripped.slice(2).trim());
-    return {
-      label: "bash",
-      ...(cmd ? { arg: cmd } : {}),
-    };
+
+  const rawArg =
+    step.compactArg?.trim() ||
+    (strippedTitle.startsWith("$ ")
+      ? strippedTitle.slice(2).trim()
+      : cleanToolName && strippedTitle.startsWith(cleanToolName)
+        ? strippedTitle.slice(cleanToolName.length).trim()
+        : "");
+
+  if (cleanToolName === "subagent_spawn") {
+    return mode === "active" ? "Spawning Subagent…" : "Spawn Subagent";
   }
-  if (stripped.startsWith("send_message")) {
-    const arrowMatch = /^send_message\s*→\s*(.+)$/.exec(stripped);
+
+  if (
+    cleanToolName === "send_message" ||
+    step.compactToolLabel?.trim().startsWith("send_message") ||
+    strippedTitle.startsWith("send_message")
+  ) {
+    const labelSource = step.compactToolLabel?.trim() || strippedTitle;
+    const arrowMatch = /^send_message\s*→\s*(.+)$/.exec(labelSource);
     const rawTarget = arrowMatch?.[1]?.trim() ?? "";
-    const target =
-      !rawTarget || rawTarget.toLowerCase() === "main" || rawTarget.toLowerCase() === "orchestrator"
-        ? "Orchestrator"
-        : rawTarget;
-    return { label: `send_message → ${target}` };
-  }
-  if (cleanToolName && stripped.startsWith(cleanToolName)) {
-    const rest = stripped.slice(cleanToolName.length).trim();
-    if (cleanToolName === "subagent_status" && (!rest || rest === "(all)")) {
-      return { label: "subagent_status (all)" };
+    const isOrch =
+      !rawTarget ||
+      rawTarget.toLowerCase() === "main" ||
+      rawTarget.toLowerCase() === "orchestrator";
+    if (isOrch) {
+      return mode === "active"
+        ? "Reporting → Orchestrator…"
+        : "Report → Orchestrator";
     }
-    const distilledRest =
-      cleanToolName === "bash" && rest ? summarizeCompactBashCommand(rest) : rest;
-    return {
-      label: cleanToolName,
-      ...(distilledRest ? { arg: distilledRest } : {}),
-    };
+    const safeTarget = sanitizeCompactPlainArg(rawTarget, 24);
+    return mode === "active"
+      ? `Messaging → Subagent ${safeTarget}…`
+      : `Message → Subagent ${safeTarget}`;
   }
-  return { label: cleanToolName || stripped || "tool" };
+
+  if (cleanToolName === "subagent_status") {
+    const target =
+      rawArg && rawArg !== "(all)" ? sanitizeCompactPlainArg(rawArg, 24) : "";
+    if (target) {
+      return mode === "active"
+        ? `Checking Subagent ${target}…`
+        : `Check Subagent ${target}`;
+    }
+    return mode === "active" ? "Checking Subagents…" : "Check Subagents";
+  }
+
+  if (cleanToolName === "bash" || strippedTitle.startsWith("$ ")) {
+    return formatSemanticBashAction(rawArg, mode);
+  }
+
+  if (cleanToolName === "read") {
+    const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
+    return mode === "active" ? `Reading${target}…` : `Read${target}`;
+  }
+
+  if (cleanToolName === "edit") {
+    const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
+    return mode === "active" ? `Editing${target}…` : `Edit${target}`;
+  }
+
+  if (cleanToolName === "write") {
+    const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
+    return mode === "active" ? `Writing${target}…` : `Write${target}`;
+  }
+
+  if (cleanToolName === "web_search") {
+    const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 48)}` : "";
+    return mode === "active" ? `Searching${target}…` : `Search${target}`;
+  }
+
+  if (cleanToolName === "fetch_content") {
+    const cleanUrl = rawArg.replace(/^https?:\/\//i, "");
+    const target = cleanUrl ? ` ${sanitizeCompactPlainArg(cleanUrl, 48)}` : "";
+    return mode === "active" ? `Fetching${target}…` : `Fetch${target}`;
+  }
+
+  if (cleanToolName === "get_search_content") {
+    const queryMatch = /query=("[^"]+"|\S+)/.exec(rawArg);
+    if (queryMatch?.[1]) {
+      const q = sanitizeCompactPlainArg(queryMatch[1], 44);
+      return mode === "active" ? `Reading search ${q}…` : `Read search ${q}`;
+    }
+    return mode === "active" ? "Reading search result…" : "Read search result";
+  }
+
+  if (cleanToolName === "source_check") {
+    return mode === "active" ? "Checking web sources…" : "Check web sources";
+  }
+
+  const fallbackName = sanitizeCompactPlainArg(
+    cleanToolName || strippedTitle || "tool",
+    28,
+  );
+  const fallbackArg = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 40)}` : "";
+  return mode === "active"
+    ? `${fallbackName}${fallbackArg}…`
+    : `${fallbackName}${fallbackArg}`;
 }
 
 function formatCompactStepMarkdown(
@@ -547,18 +717,14 @@ function formatCompactStepMarkdown(
       ? "<font color='grey'>Thinking…</font>"
       : "<font color='grey'>✓ Thought</font>";
   }
-  const parts = deriveCompactToolParts(step);
-  const safeLabel = escapeCardMarkdownText(parts.label);
-  const safeArg = parts.arg ? sanitizeCompactPlainArg(parts.arg) : "";
-  const summaryText = safeArg ? `${safeLabel} · ${safeArg}` : safeLabel;
-
+  const phrase = formatCompactToolPhrase(step, mode);
   if (mode === "active") {
-    return `<font color='grey'>${summaryText}</font>`;
+    return `<font color='grey'>${phrase}</font>`;
   }
   if (step.status === "error") {
-    return `<font color='red'>✗ ${summaryText}</font>`;
+    return `<font color='red'>✗ ${phrase}</font>`;
   }
-  return `<font color='grey'>✓ ${summaryText}</font>`;
+  return `<font color='grey'>✓ ${phrase}</font>`;
 }
 
 /**
@@ -626,11 +792,10 @@ function buildWaitingActivityRow(params: {
 }
 
 /**
- * Builds the borderless 4-line rolling live progress ticker for `showActivity === false`:
- * - optional `<font color='grey'>… N earlier step(s)</font>` overflow counter,
- * - up to `MAX_COMPACT_RECENT_STEPS - 1` (`3`) recent non-expandable pill-free 1-line steps
- *   (coalescing consecutive completed `Thinking` blocks into a single `✓ Thought` row),
- * - bottom horizontal spinning active row (`⟳ <active step>` + optional `[ Stop ]`).
+ * Builds the borderless 3+1 live action feed for `showActivity === false`:
+ * - up to `MAX_COMPACT_RECENT_STEPS - 1` (`3`) recent completed concrete tool actions
+ *   (omitting completed `Thinking` / `subagent_spawn` rows and omitting any `… N earlier steps` line),
+ * - bottom horizontal spinning active row (`⟳ <active action>` + optional `[ Stop ]`).
  */
 function buildCompactRollingActivityElements(params: {
   readonly steps: readonly (StreamingThinkingBlock | StreamingToolBlock)[];
@@ -663,31 +828,16 @@ function buildCompactRollingActivityElements(params: {
       ? formatCompactStepMarkdown(steps[activeIdx]!, "active")
       : params.fallbackActiveMarkdown ?? "<font color='grey'>Working…</font>";
 
-  const rawPriorSteps =
-    activeIdx >= 0 ? steps.filter((_, idx) => idx !== activeIdx) : steps;
-  const priorSteps: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
-  for (const step of rawPriorSteps) {
-    if (
-      step.kind === "thinking" &&
-      priorSteps.at(-1)?.kind === "thinking"
-    ) {
-      continue;
-    }
-    priorSteps.push(step);
-  }
+  const priorActionSteps = steps.filter(
+    (step, idx) =>
+      idx !== activeIdx && !isStepOmittedFromCompactHistory(step),
+  );
   const maxHistoryRows = Math.max(1, MAX_COMPACT_RECENT_STEPS - 1);
-  const visiblePrior = priorSteps.slice(-maxHistoryRows);
-  const hiddenCount = priorSteps.length - visiblePrior.length;
+  const visiblePrior = priorActionSteps.slice(-maxHistoryRows);
 
-  const historyLines: string[] = [];
-  if (hiddenCount > 0) {
-    historyLines.push(
-      `<font color='grey'>… ${hiddenCount} earlier ${hiddenCount === 1 ? "step" : "steps"}</font>`,
-    );
-  }
-  for (const step of visiblePrior) {
-    historyLines.push(formatCompactStepMarkdown(step, "history"));
-  }
+  const historyLines = visiblePrior.map((step) =>
+    formatCompactStepMarkdown(step, "history"),
+  );
 
   const out: CardKitV2NonFormElement[] = [];
   if (historyLines.length > 0) {

@@ -522,7 +522,10 @@ exit 1
       'utf8',
     );
     expect(specSyncMd).toContain('Explicit Closeout Confirmation Gate');
-    expect(specSyncMd).toContain('ask the user whether to merge back into `<target-branch>`');
+    expect(specSyncMd).toContain('ask the user naturally in one direct sentence whether to merge back into `<target-branch>`');
+    expect(specSyncMd).not.toContain('push/open a PR/hold');
+    expect(specSyncMd).not.toContain('Option A');
+    expect(specSyncMd).not.toContain('Option B');
     expect(specSyncMd).toContain('specovo-bot finish --no-merge');
 
     const feishuControlMd = await fs.readFile(
@@ -554,7 +557,10 @@ exit 1
       revisionRound: 1,
     });
     expect(acceptanceWake).toContain('Do NOT automatically merge into `<repoPath>` or run `specovo-bot finish` yet');
-    expect(acceptanceWake).toContain('ask whether to merge back into the source branch');
+    expect(acceptanceWake).toContain(
+      'ask naturally in one direct sentence whether to merge back into the source branch',
+    );
+    expect(acceptanceWake).toContain('without A/B/C multiple-choice menus');
   });
 
   it('prunes legacy SPECOVO_HOME/skills/cli/, pre-upgrade skills/workflow/herdr/, and retired skills/development/{live-verify,create-verification-skill,maintain-verification-skill}/ during store initialization and postinstall', async () => {
