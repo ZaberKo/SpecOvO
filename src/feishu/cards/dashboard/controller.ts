@@ -462,7 +462,7 @@ export class ProjectDashboardController {
         },
       };
     }
-    if (isTerminalWorkflowStage(task.stage) || task.stage === "merging") {
+    if (isTerminalWorkflowStage(task.stage)) {
       return {
         toast: {
           type: "warning",

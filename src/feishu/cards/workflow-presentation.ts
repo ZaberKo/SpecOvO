@@ -81,7 +81,7 @@ const WORKFLOW_STAGE_META: Readonly<Record<WorkflowStage, WorkflowStageMeta>> = 
     dashboardColor: "turquoise",
     progressBadge: "Sync",
     progressPillColor: "turquoise",
-    defaultStatus: "Syncing specification and merging into target branch",
+    defaultStatus: "Syncing specification and awaiting target-branch delivery",
   },
   merged: {
     label: "Merged",

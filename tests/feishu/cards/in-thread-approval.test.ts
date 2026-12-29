@@ -365,6 +365,7 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     expect(controller.isLocked()).toBe(true);
     const approvedJson = JSON.stringify(maintApprove.card?.data);
     expect(approvedJson).toContain("<text_tag color='green'>Approved</text_tag>");
+    expect(approvedJson).toContain("<font color='grey'>**Plan Points** · 3</font>");
     expect(approvedJson).toContain("<font color='green'>✓</font> **Approved by Alice**");
     expect(approvedJson).not.toContain("Reviewed Items");
     expect(approvedJson).not.toContain("btn_approve");
@@ -516,6 +517,7 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     await dangling.postToThread("om_thread_root_2");
     const closed = await dangling.markSuperseded("Closed — workflow merged");
     expect(JSON.stringify(closed)).toContain("<text_tag color='neutral'>Closed</text_tag>");
+    expect(JSON.stringify(closed)).toContain("<font color='grey'>**Acceptance Checks** · 3</font>");
     expect(JSON.stringify(closed)).toContain("tf_box_0");
 
     // Verify resolveOperatorName resolves ordinary bound-group Member display names when event.operator.name is omitted
@@ -586,6 +588,9 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
       zoomLevel: "full",
     });
     assertValidCardV2Schema(heavyFullCard);
+    expect(JSON.stringify(heavyFullCard)).toContain(
+      "<font color='grey'>**Acceptance Checks** · 35</font>",
+    );
     expect(countCardKitTagNodes(heavyFullCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
   });
 });

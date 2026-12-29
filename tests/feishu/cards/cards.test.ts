@@ -843,11 +843,14 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         taskSlug: "add-export",
         requesterId: "ou_req",
         stage: "merging",
+        elapsedSeconds: 42,
       });
       const syncJson = JSON.stringify(syncCard);
       expect(syncJson).toContain("<text_tag color='turquoise'>Sync</text_tag>");
       expect(syncJson).toContain("<font color='green'>✓</font> <font color='grey'>Verify</font>");
       expect(syncJson).toContain("<font color='blue'>●</font> **Sync** —");
+      expect(syncJson).toContain("btn_abandon_close");
+      expect(syncJson).not.toContain("prog_elapsed");
 
       controller.dispose();
     });

@@ -432,7 +432,7 @@ function buildDashboardWorkflowRow(params: {
       },
     );
   } else {
-    if (!isTerminalWorkflowStage(task.stage) && task.stage !== "merging") {
+    if (!isTerminalWorkflowStage(task.stage)) {
       rowButtons.push({
         tag: "button",
         element_id: `itm_${idx}_abnd`,

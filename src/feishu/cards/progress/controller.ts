@@ -170,7 +170,7 @@ export class ThreadProgressCardController {
     this.state = {
       ...this.state,
       ...normalizedPatch,
-      ...(isTerminalWorkflowStage(nextStage) || nextStage === "merging"
+      ...(isTerminalWorkflowStage(nextStage)
         ? { pendingAbandonConfirm: false }
         : {}),
     };
@@ -342,14 +342,6 @@ export class ThreadProgressCardController {
     if (isTerminalWorkflowStage(this.state.stage)) {
       return this.respondAlreadyTerminal();
     }
-    if (this.state.stage === "merging") {
-      return {
-        toast: {
-          type: "info",
-          content: "This workflow can no longer be abandoned.",
-        },
-      };
-    }
 
     this.state = {
       ...this.state,
@@ -396,14 +388,6 @@ export class ThreadProgressCardController {
     }
     if (isTerminalWorkflowStage(this.state.stage)) {
       return this.respondAlreadyTerminal();
-    }
-    if (this.state.stage === "merging") {
-      return {
-        toast: {
-          type: "info",
-          content: "This workflow can no longer be abandoned.",
-        },
-      };
     }
 
     this.stopHeartbeat();
@@ -492,7 +476,7 @@ export class ThreadProgressCardController {
   }
 
   private syncHeartbeatForStage(stage: ChangeLifecycleStage): void {
-    if (stage === "coding" || stage === "verifying" || stage === "merging") {
+    if (stage === "coding" || stage === "verifying") {
       this.startHeartbeat();
     } else {
       this.stopHeartbeat();

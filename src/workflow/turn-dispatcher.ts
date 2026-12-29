@@ -525,7 +525,7 @@ export class WorkflowTurnDispatcher {
     await this.deps.updateProgressCard(project.name, latestTask.slug, {
       stage: nextStage,
       currentAction: shouldMergeAfterSync
-        ? `${wakeEvent.phase === 'plan' ? 'Zero-code plan' : 'Outcome'} approved by ${wakeEvent.approvedByName}; running spec-sync & merge`
+        ? `${wakeEvent.phase === 'plan' ? 'Zero-code plan' : 'Outcome'} approved by ${wakeEvent.approvedByName}; running spec-sync`
         : `Plan approved by ${wakeEvent.approvedByName}; waking Orchestrator for spec-apply`,
     });
     await this.deps.syncTaskOutbound(project.name, latestTask.slug);

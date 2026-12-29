@@ -3,6 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  buildApprovalVerifiedWakePrompt,
+  buildGenericSubagentSystemPrompt,
+  buildOrchestratorSystemPrompt,
+} from '../../src/agents/prompts.js';
+import {
   BwrapSandbox,
   SingleWorktreeManager,
   isHostNamespaceSeccompBlocked,
@@ -482,6 +487,51 @@ exit 1
       expect(devMd).not.toContain('SPECOVO_PROOF_ARTIFACTS_DIR');
       expect(devMd).not.toContain('SPECOVO_SCRATCH_DIR');
     }
+
+    // Verify lossless verbatim 4-actor relay & upfront `reviewer-report-r<N>.md` persistence
+    const subPrompt = buildGenericSubagentSystemPrompt({ projectId: 'proj-alpha' });
+    expect(subPrompt).not.toContain('Return a concise, factual English summary');
+    expect(subPrompt).toContain('lossless relay');
+    expect(subPrompt).toContain('reviewer-report-r<N>.md');
+    expect(subPrompt).toContain('verbatim without paraphrasing');
+
+    const orchPrompt = buildOrchestratorSystemPrompt({
+      projectId: 'proj-alpha',
+      threadId: 'omt_1',
+    });
+    expect(orchPrompt).toContain('reviewer-report-r<N>.md');
+    expect(orchPrompt).toContain('verbatim without lossy paraphrasing');
+
+    expect(codingHarnessesMd).toContain('reviewer-report-r<N>.md');
+    expect(codingHarnessesMd).toContain('verbatim');
+    expect(specApplyMd).toContain('reviewer-report-r<N>.md');
+    expect(specApplyMd).toContain('verbatim');
+    expect(specVerifyMd).toContain('reviewer-report-r<N>.md');
+    expect(specVerifyMd).toContain('verbatim');
+
+    const devVerifyMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/development/spec-verify/SKILL.md'),
+      'utf8',
+    );
+    expect(devVerifyMd).toContain('$SPECOVO_ARTIFACTS_DIR/<workflow-slug>/reviewer-report-r<N>.md');
+
+    // Verify decoupled post-Acceptance `spec-sync` commit -> user merge confirmation gate
+    const specSyncMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/workflow/spec-sync/SKILL.md'),
+      'utf8',
+    );
+    expect(specSyncMd).toContain('Explicit Merge Confirmation Gate');
+    expect(specSyncMd).toContain('ask the user whether to merge back into `<target-branch>`');
+
+    const acceptanceWake = buildApprovalVerifiedWakePrompt({
+      phase: 'acceptance',
+      workflowSlug: 'add-search',
+      approvedByName: 'Zaber',
+      approvedById: 'ou_zaber',
+      revisionRound: 1,
+    });
+    expect(acceptanceWake).toContain('Do NOT automatically merge into `<repoPath>` or run `specovo-bot finish` yet');
+    expect(acceptanceWake).toContain('ask whether to merge back into the source branch');
   });
 
   it('prunes legacy SPECOVO_HOME/skills/cli/, pre-upgrade skills/workflow/herdr/, and retired skills/development/{live-verify,create-verification-skill,maintain-verification-skill}/ during store initialization and postinstall', async () => {

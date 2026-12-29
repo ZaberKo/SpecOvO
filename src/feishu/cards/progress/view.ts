@@ -413,7 +413,7 @@ function buildAbandonConfirmationRow(state: ThreadProgressCardState): CardKitV2E
 function buildStageButtons(
   state: ThreadProgressCardState,
 ): CardKitV2Button[] {
-  if (isTerminalWorkflowStage(state.stage) || state.stage === "merging") {
+  if (isTerminalWorkflowStage(state.stage)) {
     return [];
   }
 
@@ -504,7 +504,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
 
   const showElapsed =
     state.elapsedSeconds !== undefined &&
-    (state.stage === "coding" || state.stage === "verifying" || state.stage === "merging");
+    (state.stage === "coding" || state.stage === "verifying");
 
   const topBarColumns: CardKitV2Column[] = [
     {
@@ -657,8 +657,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
     );
   }
 
-  const isActionableStage =
-    !isTerminalWorkflowStage(state.stage) && state.stage !== "merging";
+  const isActionableStage = !isTerminalWorkflowStage(state.stage);
 
   if (isActionableStage && state.pendingAbandonConfirm) {
     elements.push(buildAbandonConfirmationRow(state));

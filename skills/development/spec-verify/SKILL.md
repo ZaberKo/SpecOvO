@@ -58,7 +58,7 @@ Exercise the software the way a real user or caller invokes it, consulting `spec
 
 ## Output Format
 
-Emit a concise, evidence-backed human summary (`## 1. Spec & Ledger Verification` and `## 2. Code & Test Quality`) followed by a trailing fenced ` ```json ... ``` ` block with exact shape:
+Emit a concise, evidence-backed human summary (`## 1. Spec & Ledger Verification` and `## 2. Code & Test Quality`) followed by a trailing fenced ` ```json ... ``` ` block with exact shape (and whenever `$SPECOVO_ARTIFACTS_DIR` is set, also write this complete report — both human sections and the trailing JSON block — directly to `$SPECOVO_ARTIFACTS_DIR/<workflow-slug>/reviewer-report-r<N>.md`, using the round number `<N>` from your prompt or `1` by default, before ending your turn so downstream readers inspect the exact un-clipped report):
 
 ```json
 {

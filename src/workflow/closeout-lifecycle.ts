@@ -535,7 +535,7 @@ export class CloseoutLifecycleManager {
       stage: nextStage,
       errorSummary: undefined,
       currentAction: isPostAcceptanceMergeRetry
-        ? 'Retrying spec-sync & merge via Orchestrator...'
+        ? 'Retrying spec-sync via Orchestrator...'
         : cleanGuidance
           ? 'Retrying with supplemental thread guidance...'
           : 'Retrying workflow execution...',

@@ -26,7 +26,7 @@ Deliver `spec/changes/<workflow-slug>/` inside `<worktree>`.
 Delegate to one `Herdr` supervision `Subagent` — spawn a fresh `Subagent` via `subagent_spawn` when no `Subagent` exists or when prior reconnaissance `Subagent`s carry bulky raw dumps, or reuse a clean, focused diagnostic `Subagent` via `send_message` when its context directly aids implementation — and reuse that supervision `Subagent` via `send_message` across `Verify` and incremental rework rounds:
 - Keep the brief concise and objective (`Subagent` automatically receives its pre-provisioned `Herdr` Workspace/Tab/Pane IDs, `$SPECOVO_ARTIFACTS_DIR`, `$SPECOVO_SKILLS_DIR` (`skills/development`), effective `development` config, and `coding-harnesses`):
   - Target `<workflow-slug>` and `<worktree>`, instructing `Subagent` to drive `Coder` via `coding-harnesses` to execute `$SPECOVO_SKILLS_DIR/spec-apply/SKILL.md`.
-  - Any user `coder` override (e.g. harness, model, thinking, permission, or CLI args), plus specific run-proven `Must Fix` defects or revision items on rework rounds.
+  - Any user `coder` override (e.g. harness, model, thinking, permission, or CLI args); on rework rounds, pass **exact user revision wording or validated `Reviewer` `Must Fix` defects (`file:line` + failing commands/reproduction outputs + the `$SPECOVO_ARTIFACTS_DIR/<workflow-slug>/reviewer-report-r<N>.md` file path) verbatim** without lossy second-hand paraphrasing.
 
 ### 3. Ambiguity Escalations & Handoff to `Verify`
 

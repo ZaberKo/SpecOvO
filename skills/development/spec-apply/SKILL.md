@@ -39,7 +39,7 @@ Implement or revise an approved `spec/changes/<workflow-slug>/` package inside t
 
 ### 2. Execute Tasks or Rework with Cohesive Checkpoint Commits
 
-Work through pending `- [ ]` items in `spec/changes/<workflow-slug>/tasks.md` (or, on a post-verification rework / revision round where items are already `- [x]`, re-read any updated `spec/changes/<workflow-slug>/` deltas and resolve every reported defect at its root cause):
+Work through pending `- [ ]` items in `spec/changes/<workflow-slug>/tasks.md` (or, on a post-verification rework / revision round where items are already `- [x]`, re-read any updated `spec/changes/<workflow-slug>/` deltas — plus any referenced `$SPECOVO_ARTIFACTS_DIR/<workflow-slug>/reviewer-report-r<N>.md` file directly — and resolve every reported defect at its root cause):
 
 1. **Implement & Test Real Behavior** (see [../fix-root-causes-and-clean/SKILL.md](../fix-root-causes-and-clean/SKILL.md), [../blast-radius/SKILL.md](../blast-radius/SKILL.md), and [../tdd/SKILL.md](../tdd/SKILL.md)):
    - Fix root causes cleanly, migrate affected in-scope callers, and write or update proportional behavioral tests where runtime logic or contracts changed.

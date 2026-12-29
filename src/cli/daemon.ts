@@ -217,7 +217,6 @@ export class NodeRuntimeUnsupportedError extends Error {
 export const HEARTBEAT_TASK_STAGES: ReadonlySet<WorkflowStage> = new Set<WorkflowStage>([
   'coding',
   'verifying',
-  'merging',
 ]);
 
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15_000;

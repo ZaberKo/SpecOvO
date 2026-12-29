@@ -595,7 +595,7 @@ function buildFoldableItemsElements(params: {
     }
   }
 
-  if (items.length > 45 || estimatedItemTagNodes > 150) {
+  if (items.length > 45 || estimatedItemTagNodes > 148) {
     const lines = items.map((item, idx) => {
       const num = idx + 1;
       const pointMd = escapeCardMarkdownOutsideCode(stripOuterBold(item.point));
@@ -1040,7 +1040,15 @@ export function buildMaintainerApprovalCard(
   }
 
   if (items.length > 0) {
+    const sectionHeadingLabel =
+      phase === "plan" ? "Plan Points" : "Acceptance Checks";
     elements.push(
+      {
+        tag: "markdown",
+        element_id: "appr_items_hdr",
+        text_size: "notation",
+        content: `<font color='grey'>**${sectionHeadingLabel}** · ${items.length}</font>`,
+      },
       ...buildFoldableItemsElements({
         items,
         zoomLevel,
