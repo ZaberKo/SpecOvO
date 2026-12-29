@@ -945,11 +945,18 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     });
     expect(imageCreateSpy).toHaveBeenCalledTimes(1);
 
-    // Initial card has strictly 1 top-level element: the steady horizontal waiting footer (`str_stop_row`)
+    // Initial card has strictly 1 top-level element: the top tinted-grey rounded inset progress box (`str_act_box`) wrapping `str_stop_row`
     const initialCard = mock.createdCards.get(started.cardId)!;
     assertValidCardV2Schema(initialCard);
     expect(initialCard.body.elements).toHaveLength(1);
-    expect(initialCard.body.elements[0]?.element_id).toBe("str_stop_row");
+    expect(initialCard.body.elements[0]).toMatchObject({
+      tag: "interactive_container",
+      element_id: "str_act_box",
+      background_style: "grey-50",
+      has_border: true,
+      border_color: "grey",
+    });
+    expect(JSON.stringify(initialCard)).toContain('"element_id":"str_stop_row"');
     expect(JSON.stringify(initialCard)).toContain("img_v3_0238_spinner_cached");
     expect(JSON.stringify(initialCard)).toContain("Working…");
     expect(JSON.stringify(initialCard)).toContain("str_stop_btn");
@@ -1130,7 +1137,12 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const liveDuringSubagent = mock.updatedCards.get(started.cardId)?.at(-1)!;
     assertValidCardV2Schema(liveDuringSubagent);
     const liveDuringSubagentJson = JSON.stringify(liveDuringSubagent);
-    // Both the running Subagent's inner spinner (`sa_wi_0`) AND the root waiting footer (`str_wait_ico`) are rendered!
+    // Top-level ordering: `str_act_box` sits at the VERY TOP (`elements[0]`), strictly ABOVE conversational text and `Subagent k9m2xp`!
+    expect(liveDuringSubagent.body.elements[0]?.element_id).toBe("str_act_box");
+    expect(liveDuringSubagent.body.elements[1]?.tag).toBe("markdown");
+    expect(liveDuringSubagent.body.elements[2]?.tag).toBe("collapsible_panel");
+    // Both the running Subagent's inner inset box (`sa_act_0` + `sa_wi_0`) AND the root top inset box (`str_act_box` + `str_wait_ico`) are rendered!
+    expect(liveDuringSubagentJson).toContain('"element_id":"sa_act_0"');
     expect(liveDuringSubagentJson).toContain('"element_id":"sa_wi_0"');
     expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ico"');
     expect(liveDuringSubagentJson).toContain("Waiting for Subagent");
@@ -1173,7 +1185,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const completedCard = await session.complete("Subagent 已核实完毕，可以进入验收。");
     assertValidCardV2Schema(completedCard);
     const completedJson = JSON.stringify(completedCard);
-    // All spinners, Stop button, and rolling Thinking/Tool tickers are gone; conversational text + collapsed Subagent dialogue remain!
+    // All spinners, Stop button, and rolling Thinking/Tool inset boxes are gone; conversational text + collapsed Subagent dialogue remain!
+    expect(completedJson).not.toContain("str_act_box");
+    expect(completedJson).not.toContain("sa_act_0");
     expect(completedJson).not.toContain("img_v3_0238_spinner_cached");
     expect(completedJson).not.toContain("Working…");
     expect(completedJson).not.toContain("Waiting for Subagent");
@@ -1306,13 +1320,22 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       expect(Buffer.byteLength(JSON.stringify(activeSubagentCard), "utf8")).toBeLessThanOrEqual(
         CARD_COALESCE_BYTE_THRESHOLD,
       );
-      const firstEl = activeSubagentCard.body.elements[0] as CardKitV2CollapsiblePanel;
-      expect(firstEl.tag).toBe("collapsible_panel");
-      expect(firstEl.element_id).toBe("sa_0");
-      expect(firstEl.expanded).toBe(true);
-      expect(firstEl.header.title.content).toContain("● Subagent r9k2mp · 全文检索深查 · Running…");
-      if (!showActivity) {
-        expect(JSON.stringify(firstEl)).toContain('"element_id":"sa_wi_0"');
+      if (showActivity) {
+        const firstEl = activeSubagentCard.body.elements[0] as CardKitV2CollapsiblePanel;
+        expect(firstEl.tag).toBe("collapsible_panel");
+        expect(firstEl.element_id).toBe("sa_0");
+        expect(firstEl.expanded).toBe(true);
+        expect(firstEl.header.title.content).toContain("● Subagent r9k2mp · 全文检索深查 · Running…");
+      } else {
+        expect(activeSubagentCard.body.elements[0]?.element_id).toBe("str_act_box");
+        const subagentEl = activeSubagentCard.body.elements[1] as CardKitV2CollapsiblePanel;
+        expect(subagentEl.tag).toBe("collapsible_panel");
+        expect(subagentEl.element_id).toBe("sa_0");
+        expect(subagentEl.expanded).toBe(true);
+        expect(subagentEl.header.title.content).toContain("● Subagent r9k2mp · 全文检索深查 · Running…");
+        expect(activeSubagentCard.body.elements[2]?.element_id).toBe("txt_0");
+        expect(JSON.stringify(subagentEl)).toContain('"element_id":"sa_act_0"');
+        expect(JSON.stringify(subagentEl)).toContain('"element_id":"sa_wi_0"');
       }
     }
   });
@@ -1847,9 +1870,10 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(Buffer.byteLength(JSON.stringify(stressCard), "utf8")).toBeLessThanOrEqual(
       CARD_COALESCE_BYTE_THRESHOLD,
     );
-    const stressBodyNoFooter = JSON.stringify(stressCard.body.elements.slice(0, -2));
-    expect(stressBodyNoFooter).not.toContain("SECRET_HIDDEN_THOUGHT_");
-    expect(stressBodyNoFooter).not.toContain("SECRET_HIDDEN_TOOL_");
+    expect(stressCard.body.elements[0]?.element_id).toBe("str_act_box");
+    const stressBodyBelowActivityBox = JSON.stringify(stressCard.body.elements.slice(1));
+    expect(stressBodyBelowActivityBox).not.toContain("SECRET_HIDDEN_THOUGHT_");
+    expect(stressBodyBelowActivityBox).not.toContain("SECRET_HIDDEN_TOOL_");
     expect(JSON.stringify(stressCard)).not.toContain("SECRET_HIDDEN_THOUGHT_");
   });
 

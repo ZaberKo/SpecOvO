@@ -21,7 +21,7 @@ import type {
 } from "../../types.js";
 import {
   assertValidCardV2Schema,
-  buildStandardIcon,
+  buildLinearContainer,
   countCardKitTagNodes,
   escapeCardMarkdownText,
   neutralizeNonFeishuMarkdownImages,
@@ -345,11 +345,12 @@ function buildSpinnerVisualElement(params: {
       preview: false,
     };
   }
-  return buildStandardIcon("loading_outlined", {
-    elementId: params.elementId,
-    size: "14px 14px",
-    color: "indigo",
-  });
+  return {
+    tag: "markdown",
+    element_id: params.elementId,
+    text_size: "notation",
+    content: "<font color='blue'>⋯</font>",
+  };
 }
 
 function buildStopButtonElement(
@@ -591,6 +592,50 @@ function buildCompactRollingActivityElements(params: {
   return out;
 }
 
+/**
+ * Wraps `buildCompactRollingActivityElements` inside a subtle tinted-grey rounded inset
+ * CardKit 2.0 `interactive_container` (`background_style: "grey-50"`, `border_color: "grey"`,
+ * zero click `behaviors`) so live progress telemetry is visually separated from `Subagent`
+ * panels and white-canvas conversational reply prose.
+ */
+function buildCompactActivityInsetBox(params: {
+  readonly boxElementId: string;
+  readonly steps: readonly (StreamingThinkingBlock | StreamingToolBlock)[];
+  readonly historyElementId: string;
+  readonly rowElementId: string;
+  readonly iconElementId: string;
+  readonly textElementId: string;
+  readonly spinnerImgKey?: string;
+  readonly stopActionPayload?: Record<string, unknown>;
+  readonly fallbackActiveMarkdown?: string;
+  readonly cornerRadius?: string;
+  readonly padding?: string;
+}): CardKitV2NonFormElement {
+  const inner = buildCompactRollingActivityElements({
+    steps: params.steps,
+    historyElementId: params.historyElementId,
+    rowElementId: params.rowElementId,
+    iconElementId: params.iconElementId,
+    textElementId: params.textElementId,
+    spinnerImgKey: params.spinnerImgKey,
+    ...(params.stopActionPayload
+      ? { stopActionPayload: params.stopActionPayload }
+      : {}),
+    ...(params.fallbackActiveMarkdown
+      ? { fallbackActiveMarkdown: params.fallbackActiveMarkdown }
+      : {}),
+  });
+  return buildLinearContainer({
+    elementId: params.boxElementId,
+    backgroundStyle: "grey-50",
+    borderColor: "grey",
+    cornerRadius: params.cornerRadius ?? "8px",
+    padding: params.padding ?? "8px 12px",
+    verticalSpacing: "small",
+    elements: inner,
+  });
+}
+
 interface BlockRenderTuning {
   readonly showActivity: boolean;
   readonly spinnerImgKey?: string;
@@ -768,17 +813,12 @@ function renderSubagentBlock(
       hasMiddleActivityElements = true;
     }
   } else if (isStreamingPhase && block.status === "running") {
-    if (hasPromptElement) {
-      innerElements.push({
-        tag: "hr",
-        element_id: claimUniqueId(
-          alloc,
-          `sa_whr_${saSuffix}`,
-          "sa_whr",
-          () => alloc.subagentCounter++,
-        ),
-      });
-    }
+    const boxId = claimUniqueId(
+      alloc,
+      `sa_act_${saSuffix}`,
+      "sa_act",
+      () => alloc.subagentCounter++,
+    );
     const histId = claimUniqueId(
       alloc,
       `sa_wh_${saSuffix}`,
@@ -804,13 +844,16 @@ function renderSubagentBlock(
       () => alloc.subagentCounter++,
     );
     innerElements.push(
-      ...buildCompactRollingActivityElements({
+      buildCompactActivityInsetBox({
+        boxElementId: boxId,
         steps: block.children,
         historyElementId: histId,
         rowElementId: rowId,
         iconElementId: iconId,
         textElementId: txtId,
         spinnerImgKey: tuning.spinnerImgKey,
+        cornerRadius: "6px",
+        padding: "6px 10px",
       }),
     );
     hasMiddleActivityElements = true;
@@ -1467,20 +1510,26 @@ export function buildStreamingReplyCard(
   const effectiveStreamingMode = state.streamingMode ?? isStreaming;
   const includeStopButton = isStreaming && state.stopActionPayload !== undefined;
 
+  let topElements: CardKitV2Element[] = [];
   let footerElements: CardKitV2Element[] = [];
   if (!showActivity && isStreaming) {
     const rootActivitySteps: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
     const runningSubagents: StreamingSubagentBlock[] = [];
+    let hasStreamingRootText = false;
     if (state.blocks) {
       for (const b of state.blocks) {
         if (b.kind === "thinking" || b.kind === "tool") {
           rootActivitySteps.push(b);
         } else if (b.kind === "subagent" && b.status === "running") {
           runningSubagents.push(b);
+        } else if (b.kind === "text" && b.status === "streaming") {
+          hasStreamingRootText = true;
         }
       }
     }
-    let fallbackActiveMarkdown = "<font color='grey'>Working…</font>";
+    let fallbackActiveMarkdown = hasStreamingRootText
+      ? "<font color='grey'>Generating reply…</font>"
+      : "<font color='grey'>Working…</font>";
     if (runningSubagents.length === 1) {
       const sid = runningSubagents[0]!.subagentId.trim();
       fallbackActiveMarkdown = sid
@@ -1496,29 +1545,35 @@ export function buildStreamingReplyCard(
           : `<font color='grey'>Waiting for ${runningSubagents.length} Subagents…</font>`;
     }
 
-    footerElements = buildCompactRollingActivityElements({
-      steps: rootActivitySteps,
-      historyElementId: "str_wait_hst",
-      rowElementId: "str_stop_row",
-      iconElementId: "str_wait_ico",
-      textElementId: "str_wait_txt",
-      spinnerImgKey: state.spinnerImgKey,
-      ...(includeStopButton && state.stopActionPayload
-        ? { stopActionPayload: state.stopActionPayload }
-        : {}),
-      fallbackActiveMarkdown,
-    });
+    topElements = [
+      buildCompactActivityInsetBox({
+        boxElementId: "str_act_box",
+        steps: rootActivitySteps,
+        historyElementId: "str_wait_hst",
+        rowElementId: "str_stop_row",
+        iconElementId: "str_wait_ico",
+        textElementId: "str_wait_txt",
+        spinnerImgKey: state.spinnerImgKey,
+        ...(includeStopButton && state.stopActionPayload
+          ? { stopActionPayload: state.stopActionPayload }
+          : {}),
+        fallbackActiveMarkdown,
+        cornerRadius: "8px",
+        padding: "8px 12px",
+      }),
+    ];
   } else if (includeStopButton && state.stopActionPayload) {
     footerElements = [buildStopActionRow(state.stopActionPayload)];
   }
 
-  const reservedFooterTagNodes = footerElements.reduce(
+  const reservedChromeElements = [...topElements, ...footerElements];
+  const reservedFooterTagNodes = reservedChromeElements.reduce(
     (sum, el) => sum + countCardKitTagNodes(el),
     0,
   );
   const reservedFooterBytes =
-    footerElements.length > 0
-      ? Buffer.byteLength(JSON.stringify(footerElements), "utf8")
+    reservedChromeElements.length > 0
+      ? Buffer.byteLength(JSON.stringify(reservedChromeElements), "utf8")
       : 0;
 
   let elements: CardKitV2Element[] = [];
@@ -1636,6 +1691,9 @@ export function buildStreamingReplyCard(
     });
   }
 
+  if (topElements.length > 0) {
+    elements = [...topElements, ...elements];
+  }
   if (footerElements.length > 0) {
     elements.push(...footerElements);
   }
