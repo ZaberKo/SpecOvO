@@ -3,6 +3,7 @@ import {
   clipSingleLine,
   formatDuration,
   stripRawDiffWalls,
+  stripShellHeredocsAndContinuations,
   type StreamingSubagentBlock,
   type StreamingTextBlock,
   type StreamingThinkingBlock,
@@ -434,20 +435,20 @@ function isTrivialSetupShellSegment(seg: string): boolean {
     seg === "pwd" ||
     seg === "true" ||
     seg === ":" ||
-    /^set\s+-[A-Za-z-]+/.test(seg)
+    /^set\s+-[A-Za-z-]+/.test(seg) ||
+    /^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)$/.test(seg) ||
+    /^[A-Za-z_][A-Za-z0-9_]*=\$\(cat\b/.test(seg)
   );
 }
 
 function cleanCleanedShellSegments(raw: string): string[] {
-  const singleLine = raw
-    .split(/\r?\n/)[0]!
-    .replace(/<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*$/, "")
+  const heredocStripped = stripShellHeredocsAndContinuations(raw)
     .replace(/\s+/g, " ")
     .trim();
-  if (!singleLine) {
+  if (!heredocStripped) {
     return [];
   }
-  const allSegments = splitUnquotedShellChain(singleLine);
+  const allSegments = splitUnquotedShellChain(heredocStripped);
   const nonTrivial = allSegments.filter((seg) => !isTrivialSetupShellSegment(seg));
   const chosen = nonTrivial.length > 0 ? nonTrivial : allSegments;
 
@@ -468,14 +469,8 @@ function cleanCleanedShellSegments(raw: string): string[] {
     .filter(Boolean);
 }
 
-/**
- * Distills raw shell command strings for 1-line `showActivity: false` progress rows:
- * strips trivial `cd`/`pwd`/`true`/`set -e` chain prefixes, heredocs, stderr redirects,
- * and verbose `--note` / `-m` / `--message` prose flags, and collapses remaining long quotes.
- */
-export function summarizeCompactBashCommand(raw: string): string {
-  const cleanedSegments = cleanCleanedShellSegments(raw);
-  return clipSingleLine(cleanedSegments.join(", "), 52);
+function withActiveEllipsis(text: string): string {
+  return `${text.replace(/(?:…|\.{3})+$/u, "")}…`;
 }
 
 function sanitizeCompactPlainArg(raw: string, maxChars = 52): string {
@@ -487,99 +482,310 @@ function capitalizeWord(word: string): string {
   return word ? word[0]!.toUpperCase() + word.slice(1).toLowerCase() : word;
 }
 
+const SPECOVO_BOT_START_VALUE_FLAGS = new Set([
+  "--base",
+  "-b",
+  "--workflow",
+  "--project",
+]);
+
+function extractFirstPositionalToken(
+  rawRest: string,
+  flagsWithValue: ReadonlySet<string>,
+): string {
+  const tokens = rawRest.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.startsWith("-")) {
+      if (!tok.includes("=") && flagsWithValue.has(tok)) {
+        i += 1;
+      }
+      continue;
+    }
+    return tok;
+  }
+  return "";
+}
+
+function tokenizeShellWords(seg: string): string[] {
+  const tokens: string[] = [];
+  let buf = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < seg.length) {
+        buf += seg[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      buf += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (buf) {
+        tokens.push(buf);
+        buf = "";
+      }
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf) {
+    tokens.push(buf);
+  }
+  return tokens;
+}
+
+const HERDR_GLOBAL_VALUE_FLAGS = new Set(["--session", "-s", "--config", "-c"]);
+
+function parseSemanticShellSegment(
+  seg: string,
+  rawFullCmd: string,
+  mode: "history" | "active",
+): { readonly priority: number; readonly phrase: string } | undefined {
+  const botMatch = /^(?:\S*\/)?specovo-bot\s+(\S+)(?:\s+(.*))?$/.exec(seg);
+  if (botMatch) {
+    const sub = botMatch[1]!;
+    const rest = (botMatch[2] ?? "").trim();
+    if (sub === "stage") {
+      const stageToken = extractFirstPositionalToken(
+        rest,
+        new Set(["--workflow", "--project", "--note"]),
+      );
+      const stageLabel = stageToken ? capitalizeWord(stageToken) : "Next";
+      return {
+        priority: 100,
+        phrase:
+          mode === "active"
+            ? withActiveEllipsis(
+                `Switching stage → ${sanitizeCompactPlainArg(stageLabel, 20)}`,
+              )
+            : `Switch stage → ${sanitizeCompactPlainArg(stageLabel, 20)}`,
+      };
+    }
+    if (sub === "start") {
+      const slugToken = extractFirstPositionalToken(
+        rest,
+        SPECOVO_BOT_START_VALUE_FLAGS,
+      );
+      const suffix = slugToken ? ` ${sanitizeCompactPlainArg(slugToken, 32)}` : "";
+      return {
+        priority: 100,
+        phrase:
+          mode === "active"
+            ? withActiveEllipsis(`Starting workflow${suffix}`)
+            : `Start workflow${suffix}`,
+      };
+    }
+    if (sub === "card") {
+      const cardKind = extractFirstPositionalToken(
+        rest,
+        new Set(["--workflow", "--project", "--phase", "--file"]),
+      );
+      if (cardKind === "approval") {
+        return {
+          priority: 100,
+          phrase:
+            mode === "active" ? "Sending approval card…" : "Send approval card",
+        };
+      }
+      const kindLabel = cardKind ? `${sanitizeCompactPlainArg(cardKind, 16)} ` : "";
+      return {
+        priority: 100,
+        phrase:
+          mode === "active"
+            ? withActiveEllipsis(`Updating ${kindLabel}card`)
+            : `Update ${kindLabel}card`,
+      };
+    }
+    if (sub === "finish") {
+      if (/\B--abandon\b/.test(rest)) {
+        return {
+          priority: 100,
+          phrase: mode === "active" ? "Abandoning workflow…" : "Abandon workflow",
+        };
+      }
+      if (/\B--no-merge\b/.test(rest)) {
+        return {
+          priority: 100,
+          phrase:
+            mode === "active"
+              ? "Finishing workflow…"
+              : "Finish workflow (keep branch)",
+        };
+      }
+      return {
+        priority: 100,
+        phrase: mode === "active" ? "Finishing workflow…" : "Finish workflow",
+      };
+    }
+    if (sub === "status") {
+      return {
+        priority: 55,
+        phrase:
+          mode === "active"
+            ? "Checking workflow status…"
+            : "Check workflow status",
+      };
+    }
+  }
+
+  const tokens = tokenizeShellWords(seg);
+  const binBase = tokens[0]?.split("/").at(-1) ?? "";
+  if (binBase === "herdr" || binBase === "hc") {
+    let idx = 1;
+    while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
+      const flag = tokens[idx]!;
+      if (!flag.includes("=") && HERDR_GLOBAL_VALUE_FLAGS.has(flag)) {
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+    }
+    const domain = tokens[idx] ?? "";
+    const sub = tokens[idx + 1] ?? "";
+    const actor =
+      /reviewer/i.test(seg) ||
+      (!/coder/i.test(seg) && /reviewer/i.test(rawFullCmd))
+        ? "Reviewer"
+        : "Coder";
+
+    if (
+      (domain === "agent" && sub === "prompt") ||
+      (domain === "pane" && sub === "send-text") ||
+      domain === "send"
+    ) {
+      return {
+        priority: 90,
+        phrase:
+          mode === "active"
+            ? `Dispatching to ${actor}…`
+            : `Dispatch to ${actor}`,
+      };
+    }
+    if ((domain === "agent" && sub === "wait") || domain === "wait") {
+      return {
+        priority: 85,
+        phrase:
+          mode === "active"
+            ? `Waiting for ${actor}…`
+            : `${actor} turn completed`,
+      };
+    }
+    if (domain === "agent" && sub === "start") {
+      return {
+        priority: 80,
+        phrase: mode === "active" ? `Starting ${actor}…` : `Start ${actor}`,
+      };
+    }
+    if (domain === "tab" && sub === "create") {
+      return {
+        priority: 75,
+        phrase:
+          mode === "active" ? `Opening ${actor} tab…` : `Open ${actor} tab`,
+      };
+    }
+    if (domain === "tab" && sub === "close") {
+      return {
+        priority: 75,
+        phrase:
+          mode === "active" ? `Closing ${actor} tab…` : `Close ${actor} tab`,
+      };
+    }
+    if (
+      ((domain === "agent" || domain === "pane") && sub === "read") ||
+      domain === "read"
+    ) {
+      return {
+        priority: 70,
+        phrase:
+          mode === "active"
+            ? `Reading ${actor} output…`
+            : `Read ${actor} output`,
+      };
+    }
+    if ((domain === "agent" || domain === "pane") && sub === "send-keys") {
+      return {
+        priority: 68,
+        phrase:
+          mode === "active"
+            ? `Sending input to ${actor}…`
+            : `Send input to ${actor}`,
+      };
+    }
+    if (
+      domain === "status" ||
+      sub === "list" ||
+      sub === "get" ||
+      sub === "status"
+    ) {
+      return {
+        priority: 50,
+        phrase:
+          mode === "active"
+            ? "Checking Herdr workspace…"
+            : "Check Herdr workspace",
+      };
+    }
+  }
+
+  const larkMatch = /^(?:\S*\/)?lark-cli\s+(\S+)/.exec(seg);
+  if (larkMatch) {
+    const domain = larkMatch[1]!;
+    if (domain === "docs" || domain === "doc") {
+      return {
+        priority: 65,
+        phrase: mode === "active" ? "Reading Feishu doc…" : "Read Feishu doc",
+      };
+    }
+    if (domain === "wiki") {
+      return {
+        priority: 65,
+        phrase:
+          mode === "active" ? "Reading Feishu wiki…" : "Read Feishu wiki",
+      };
+    }
+    if (domain === "im") {
+      return {
+        priority: 65,
+        phrase:
+          mode === "active"
+            ? "Reading Feishu messages…"
+            : "Read Feishu messages",
+      };
+    }
+    return {
+      priority: 65,
+      phrase: mode === "active" ? "Querying Feishu…" : "Query Feishu",
+    };
+  }
+
+  return undefined;
+}
+
 function formatSemanticBashAction(
   rawCmd: string,
   mode: "history" | "active",
 ): string {
   const segments = cleanCleanedShellSegments(rawCmd);
-  // Scan right-to-left for a high-signal `specovo-bot`, `herdr`, or `lark-cli` action
-  for (let i = segments.length - 1; i >= 0; i -= 1) {
-    const seg = segments[i]!;
-    const botMatch = /^(?:\S*\/)?specovo-bot\s+(\S+)(?:\s+(.*))?$/.exec(seg);
-    if (botMatch) {
-      const sub = botMatch[1]!;
-      const rest = (botMatch[2] ?? "").trim();
-      if (sub === "stage") {
-        const stageToken = rest.split(/\s+/)[0] ?? "";
-        const stageLabel = stageToken ? capitalizeWord(stageToken) : "Next";
-        return mode === "active"
-          ? `Switching stage → ${sanitizeCompactPlainArg(stageLabel, 20)}…`
-          : `Switch stage → ${sanitizeCompactPlainArg(stageLabel, 20)}`;
-      }
-      if (sub === "start") {
-        const slugToken = rest.split(/\s+/).find((t) => !t.startsWith("-")) ?? "";
-        const suffix = slugToken ? ` ${sanitizeCompactPlainArg(slugToken, 32)}` : "";
-        return mode === "active"
-          ? `Starting workflow${suffix}…`
-          : `Start workflow${suffix}`;
-      }
-      if (sub === "card") {
-        const cardKind = rest.split(/\s+/)[0] ?? "";
-        if (cardKind === "approval") {
-          return mode === "active" ? "Sending approval card…" : "Send approval card";
-        }
-        const kindLabel = cardKind ? `${sanitizeCompactPlainArg(cardKind, 16)} ` : "";
-        return mode === "active"
-          ? `Updating ${kindLabel}card…`
-          : `Update ${kindLabel}card`;
-      }
-      if (sub === "finish") {
-        if (/\B--abandon\b/.test(rest)) {
-          return mode === "active" ? "Abandoning workflow…" : "Abandon workflow";
-        }
-        if (/\B--no-merge\b/.test(rest)) {
-          return mode === "active"
-            ? "Finishing workflow…"
-            : "Finish workflow (keep branch)";
-        }
-        return mode === "active" ? "Finishing workflow…" : "Finish workflow";
-      }
-      if (sub === "status") {
-        return mode === "active"
-          ? "Checking workflow status…"
-          : "Check workflow status";
-      }
+  let bestMatch: { readonly priority: number; readonly phrase: string } | undefined;
+  for (const seg of segments) {
+    const parsed = parseSemanticShellSegment(seg, rawCmd, mode);
+    if (parsed && (!bestMatch || parsed.priority >= bestMatch.priority)) {
+      bestMatch = parsed;
     }
-
-    const herdrMatch = /^(?:\S*\/)?herdr\s+(?:--\S+\s+)*(\S+)(?:\s+(.*))?$/.exec(seg);
-    if (herdrMatch) {
-      const sub = herdrMatch[1]!;
-      const rest = (herdrMatch[2] ?? "").trim();
-      const isReviewer = /reviewer/i.test(rest);
-      const actor = isReviewer ? "Reviewer" : "Coder";
-      if (sub === "send") {
-        return mode === "active"
-          ? `Dispatching to ${actor}…`
-          : `Dispatch to ${actor}`;
-      }
-      if (sub === "wait") {
-        return mode === "active"
-          ? `Waiting for ${actor}…`
-          : `${actor} turn completed`;
-      }
-      if (sub === "read") {
-        return mode === "active"
-          ? `Reading ${actor} output…`
-          : `Read ${actor} output`;
-      }
-    }
-
-    const larkMatch = /^(?:\S*\/)?lark-cli\s+(\S+)/.exec(seg);
-    if (larkMatch) {
-      const domain = larkMatch[1]!;
-      if (domain === "docs" || domain === "doc") {
-        return mode === "active" ? "Reading Feishu doc…" : "Read Feishu doc";
-      }
-      if (domain === "wiki") {
-        return mode === "active" ? "Reading Feishu wiki…" : "Read Feishu wiki";
-      }
-      if (domain === "im") {
-        return mode === "active"
-          ? "Reading Feishu messages…"
-          : "Read Feishu messages";
-      }
-      return mode === "active" ? "Querying Feishu…" : "Query Feishu";
-    }
+  }
+  if (bestMatch) {
+    return bestMatch.phrase;
   }
 
   const summary = clipSingleLine(segments.join(", "), 52);
@@ -587,7 +793,9 @@ function formatSemanticBashAction(
     return mode === "active" ? "Running command…" : "Run command";
   }
   const safeSummary = escapeCardMarkdownText(summary);
-  return mode === "active" ? `Running ${safeSummary}…` : `Run ${safeSummary}`;
+  return mode === "active"
+    ? withActiveEllipsis(`Running ${safeSummary}`)
+    : `Run ${safeSummary}`;
 }
 
 function isStepOmittedFromCompactHistory(
@@ -661,35 +869,47 @@ function formatCompactToolPhrase(
 
   if (cleanToolName === "read") {
     const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
-    return mode === "active" ? `Reading${target}…` : `Read${target}`;
+    return mode === "active"
+      ? withActiveEllipsis(`Reading${target}`)
+      : `Read${target}`;
   }
 
   if (cleanToolName === "edit") {
     const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
-    return mode === "active" ? `Editing${target}…` : `Edit${target}`;
+    return mode === "active"
+      ? withActiveEllipsis(`Editing${target}`)
+      : `Edit${target}`;
   }
 
   if (cleanToolName === "write") {
     const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
-    return mode === "active" ? `Writing${target}…` : `Write${target}`;
+    return mode === "active"
+      ? withActiveEllipsis(`Writing${target}`)
+      : `Write${target}`;
   }
 
   if (cleanToolName === "web_search") {
     const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 48)}` : "";
-    return mode === "active" ? `Searching${target}…` : `Search${target}`;
+    return mode === "active"
+      ? withActiveEllipsis(`Searching${target}`)
+      : `Search${target}`;
   }
 
   if (cleanToolName === "fetch_content") {
     const cleanUrl = rawArg.replace(/^https?:\/\//i, "");
     const target = cleanUrl ? ` ${sanitizeCompactPlainArg(cleanUrl, 48)}` : "";
-    return mode === "active" ? `Fetching${target}…` : `Fetch${target}`;
+    return mode === "active"
+      ? withActiveEllipsis(`Fetching${target}`)
+      : `Fetch${target}`;
   }
 
   if (cleanToolName === "get_search_content") {
     const queryMatch = /query=("[^"]+"|\S+)/.exec(rawArg);
     if (queryMatch?.[1]) {
       const q = sanitizeCompactPlainArg(queryMatch[1], 44);
-      return mode === "active" ? `Reading search ${q}…` : `Read search ${q}`;
+      return mode === "active"
+        ? withActiveEllipsis(`Reading search ${q}`)
+        : `Read search ${q}`;
     }
     return mode === "active" ? "Reading search result…" : "Read search result";
   }
@@ -704,7 +924,7 @@ function formatCompactToolPhrase(
   );
   const fallbackArg = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 40)}` : "";
   return mode === "active"
-    ? `${fallbackName}${fallbackArg}…`
+    ? withActiveEllipsis(`${fallbackName}${fallbackArg}`)
     : `${fallbackName}${fallbackArg}`;
 }
 

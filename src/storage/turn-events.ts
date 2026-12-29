@@ -483,6 +483,66 @@ function summarizeGenericCompactArg(
   return undefined;
 }
 
+/**
+ * Strips heredoc payloads (`<<'EOF' ... EOF`) and joins backslash line continuations
+ * across a multiline shell script so compact progress summaries retain substantive
+ * commands (`herdr ...`, `specovo-bot ...`, `pnpm test`) following a heredoc prompt.
+ */
+export function stripShellHeredocsAndContinuations(raw: string): string {
+  if (!raw) {
+    return '';
+  }
+  const joinedContinuations = raw.replace(/\\\r?\n\s*/g, ' ');
+  const lines = joinedContinuations.split(/\r?\n/);
+  const kept: string[] = [];
+  let activeDelimiter: string | null = null;
+  let skipClosingSubshellParen = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (activeDelimiter !== null) {
+      if (trimmed === activeDelimiter) {
+        activeDelimiter = null;
+      }
+      continue;
+    }
+    if (skipClosingSubshellParen) {
+      skipClosingSubshellParen = false;
+      if (trimmed === ')' || trimmed === ')"' || trimmed === ")'") {
+        continue;
+      }
+    }
+    if (!trimmed || trimmed.startsWith('#')) {
+      continue;
+    }
+    const hdMatch =
+      /<<-?\s*(?:(['"])([A-Za-z_][A-Za-z0-9_]*)\1|([A-Za-z_][A-Za-z0-9_]*))/.exec(
+        trimmed,
+      );
+    if (hdMatch) {
+      activeDelimiter = hdMatch[2] ?? hdMatch[3] ?? null;
+      const beforeHd = trimmed.slice(0, hdMatch.index).trim();
+      skipClosingSubshellParen = /\$\([^)]*$/.test(beforeHd);
+      const withoutHdToken = trimmed
+        .replace(
+          /<<-?\s*(?:(['"])[A-Za-z_][A-Za-z0-9_]*\1|[A-Za-z_][A-Za-z0-9_]*)/,
+          '',
+        )
+        .trim();
+      if (/^[A-Za-z_][A-Za-z0-9_]*=\$\(cat\s*$/.test(withoutHdToken)) {
+        continue;
+      }
+      if (withoutHdToken) {
+        kept.push(withoutHdToken);
+      }
+      continue;
+    }
+    kept.push(trimmed);
+  }
+
+  return kept.join(' ; ');
+}
+
 export function formatToolBlock(params: {
   readonly toolName: string;
   readonly arguments: Record<string, unknown>;
@@ -532,11 +592,12 @@ export function formatToolBlock(params: {
         parts.push('_(no output)_');
       }
     }
+    const strippedCompactCmd = stripShellHeredocsAndContinuations(normalizedCmd);
     return {
       title,
       detailMarkdown: parts.join('\n\n') || ' ',
       compactToolLabel: 'bash',
-      compactArg: clipSingleLine(cmdHeader, 70),
+      compactArg: clipSingleLine(strippedCompactCmd || cmdHeader, 320),
     };
   }
 

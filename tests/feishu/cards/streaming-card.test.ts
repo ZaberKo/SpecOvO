@@ -1209,6 +1209,181 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       durationMs: 8,
     });
 
+    // Canonical multiline heredoc `herdr --session "$HERDR_SESSION" agent prompt ... --wait` + `agent wait` + `tab create` + errored command + long clipped command (no `……`)
+    const canonicalHerdrHeredocCmd = [
+      "PROMPT=$(cat <<'EOF'",
+      "Implement reader swipe page turn and run pnpm test",
+      "EOF",
+      ")",
+      'herdr --session "$HERDR_SESSION" agent prompt "$SPECOVO_HERDR_CODER_PANE_ID" "$PROMPT" --wait --timeout 300000',
+      'herdr --session "$HERDR_SESSION" agent read "$SPECOVO_HERDR_CODER_PANE_ID" --source recent-unwrapped --lines 250',
+    ].join("\n");
+    await session.handleTurnEvent({
+      type: "tool_start",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_herdr_prompt",
+      toolName: "bash",
+      arguments: { command: canonicalHerdrHeredocCmd },
+    });
+    const duringHerdrPromptJson = JSON.stringify(
+      mock.updatedCards.get(started.cardId)?.at(-1),
+    );
+    expect(duringHerdrPromptJson).toContain("Dispatching to Coder…");
+    expect(duringHerdrPromptJson).not.toContain("PROMPT=");
+    await session.handleTurnEvent({
+      type: "tool_end",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_herdr_prompt",
+      toolName: "bash",
+      arguments: { command: canonicalHerdrHeredocCmd },
+      outputText: "ok",
+      isError: false,
+      durationMs: 1200,
+    });
+
+    const reviewerTabCmd = [
+      'herdr --session "$HERDR_SESSION" tab create \\',
+      '  --workspace "$SPECOVO_HERDR_WORKSPACE_ID" \\',
+      '  --label "reviewer-r1" \\',
+      '  --no-focus',
+    ].join("\n");
+    await session.handleTurnEvent({
+      type: "tool_start",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_herdr_rev",
+      toolName: "bash",
+      arguments: { command: reviewerTabCmd },
+    });
+    expect(
+      JSON.stringify(mock.updatedCards.get(started.cardId)?.at(-1)),
+    ).toContain("Opening Reviewer tab…");
+    await session.handleTurnEvent({
+      type: "tool_end",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_herdr_rev",
+      toolName: "bash",
+      arguments: { command: reviewerTabCmd },
+      outputText: "{}",
+      isError: false,
+      durationMs: 40,
+    });
+
+    await session.handleTurnEvent({
+      type: "tool_start",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_herdr_wait",
+      toolName: "bash",
+      arguments: {
+        command:
+          'herdr --session "$HERDR_SESSION" agent wait "$SPECOVO_HERDR_REVIEWER_PREFIX" --timeout 300000',
+      },
+    });
+    expect(
+      JSON.stringify(mock.updatedCards.get(started.cardId)?.at(-1)),
+    ).toContain("Waiting for Reviewer…");
+    await session.handleTurnEvent({
+      type: "tool_end",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_herdr_wait",
+      toolName: "bash",
+      arguments: {
+        command:
+          'herdr --session "$HERDR_SESSION" agent wait "$SPECOVO_HERDR_REVIEWER_PREFIX" --timeout 300000',
+      },
+      outputText: "done",
+      isError: false,
+      durationMs: 900,
+    });
+
+    const afterHerdrWaitJson = JSON.stringify(
+      mock.updatedCards.get(started.cardId)?.at(-1),
+    );
+    expect(afterHerdrWaitJson).toContain("✓ Dispatch to Coder");
+    expect(afterHerdrWaitJson).toContain("✓ Open Reviewer tab");
+    expect(afterHerdrWaitJson).toContain("✓ Reviewer turn completed");
+
+    const longShellCmd =
+      "pnpm exec vitest run tests/feishu/cards/streaming-card.test.ts tests/feishu/cards/cards.test.ts --reporter=verbose";
+    await session.handleTurnEvent({
+      type: "tool_start",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_err",
+      toolName: "bash",
+      arguments: { command: longShellCmd },
+    });
+    const duringLongCmdJson = JSON.stringify(
+      mock.updatedCards.get(started.cardId)?.at(-1),
+    );
+    expect(duringLongCmdJson).not.toContain("……");
+    await session.handleTurnEvent({
+      type: "tool_end",
+      subagentId: "k9m2xp",
+      toolCallId: "sa_tc_err",
+      toolName: "bash",
+      arguments: { command: longShellCmd },
+      outputText: "1 test failed",
+      isError: true,
+      durationMs: 420,
+    });
+    const afterSubagentToolsJson = JSON.stringify(
+      mock.updatedCards.get(started.cardId)?.at(-1),
+    );
+    // Rolling 3-history window: `Dispatch to Coder` rolled off once 4th step (`✗ Run ...`) finished, leaving `Open Reviewer tab`, `Reviewer turn completed`, and red `✗ Run ...`!
+    expect(afterSubagentToolsJson).not.toContain("✓ Dispatch to Coder");
+    expect(afterSubagentToolsJson).toContain("✓ Open Reviewer tab");
+    expect(afterSubagentToolsJson).toContain("✓ Reviewer turn completed");
+    expect(afterSubagentToolsJson).toContain("<font color='red'>✗ Run pnpm exec vitest run");
+
+    // Verify flag-first `specovo-bot start --base main <slug>`, `card approval`, `finish --no-merge`, and `lark-cli` semantic phrases directly
+    const vocabCheckCard = buildStreamingReplyCard({
+      phase: "streaming",
+      showActivity: false,
+      blocks: [
+        {
+          id: "tl_v1",
+          kind: "tool",
+          toolCallId: "v1",
+          toolName: "bash",
+          status: "done",
+          title: "✓ $ specovo-bot start --base main refine-layout",
+          detailMarkdown: " ",
+        },
+        {
+          id: "tl_v2",
+          kind: "tool",
+          toolCallId: "v2",
+          toolName: "bash",
+          status: "done",
+          title: "✓ $ lark-cli docs +fetch --doc-token dcn123 --as bot",
+          detailMarkdown: " ",
+        },
+        {
+          id: "tl_v3",
+          kind: "tool",
+          toolCallId: "v3",
+          toolName: "bash",
+          status: "done",
+          title: "✓ $ specovo-bot finish --no-merge",
+          detailMarkdown: " ",
+        },
+        {
+          id: "tl_v4",
+          kind: "tool",
+          toolCallId: "v4",
+          toolName: "bash",
+          status: "running",
+          title: "⋯ $ specovo-bot card --phase acceptance approval --file out.md",
+          detailMarkdown: " ",
+        },
+      ],
+      text: "",
+    });
+    const vocabJson = JSON.stringify(vocabCheckCard);
+    expect(vocabJson).toContain("✓ Start workflow refine-layout");
+    expect(vocabJson).toContain("✓ Read Feishu doc");
+    expect(vocabJson).toContain("✓ Finish workflow (keep branch)");
+    expect(vocabJson).toContain("Sending approval card…");
+
     // Subagent finishes and Orchestrator completes final reply -> ALL rolling tickers vanish cleanly!
     await session.handleTurnEvent({
       type: "subagent_end",

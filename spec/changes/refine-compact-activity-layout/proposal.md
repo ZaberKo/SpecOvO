@@ -1,14 +1,21 @@
-# Proposal: First-Principles Compact Live Progress Ticker & Natural `spec-sync` Closeout Prompt
+# Proposal: First-Principles Compact Live Action Feed & Natural `spec-sync` Closeout Prompt
 
 ## Why
 
-1. **Compact Live Progress UX (`workflow.showActivity: false`)**: Even after moving the compact ticker to the top and removing extra boxes and inline-code pills, showing an unclickable `… N earlier step(s)` meta-line above `✓` action rows — along with completed `✓ Thought` rows and mixed raw `snake_case` RPC / `bash` tokens next to Title Case `Waiting for Subagent…` prose — created visual dissonance and wasted lines on non-actionable metadata. Rethinking `showActivity: false` from first principles as a pure 3+1 live action feed (up to 3 recent completed concrete actions + 1 active spinning status row with `transparent: true` spinner, zero `… N earlier step(s)` line, zero completed `✓ Thought` corpses, and one unified human-scannable English action vocabulary separated from `Subagent` panels and replies below by `<hr>`) makes live progress clean, aligned, and effortless to scan.
-2. **`spec-sync` Closeout Prompt**: The trailing `(or push/open a PR/hold)` parenthetical in `skills/workflow/spec-sync/SKILL.md` caused models to output a stiff `A / B / C` multiple-choice menu with a pointless `C: 先 push / 开 PR 或暂不动` option on local repos. Asking naturally in one direct sentence between merging back into `<target-branch>` (`Merged`) vs. closing out while keeping `specovo/<workflow-slug>` (`Finished`) removes template noise while still honoring any custom delivery request if the user asks.
+1. **Compact Live Action Feed (`workflow.showActivity: false`)**: Even after moving the compact ticker to the top and removing extra boxes and inline-code pills, showing an unclickable `… N earlier step(s)` meta-line above `✓` action rows — along with completed `✓ Thought` rows and mixed raw `snake_case` RPC / `bash` tokens next to Title Case `Waiting for Subagent…` prose — created visual dissonance and wasted lines on non-actionable metadata. Rethinking `showActivity: false` from first principles as a pure 3+1 borderless top live action feed (up to 3 recent completed concrete actions + 1 active spinning status row with `transparent: true` spinner, zero `… N earlier step(s)` line, zero completed `✓ Thought` or `subagent_spawn` corpses, and one unified human-scannable English action vocabulary — including multiline heredoc-aware `herdr` `Coder`/`Reviewer` actions — separated from `Subagent` panels and replies below by `<hr>`) makes live progress clean, aligned, and effortless to scan.
+2. **`spec-sync` Closeout Prompt**: The trailing `(or push/open a PR/hold)` parenthetical and `Option A` / `Option B` labels in `skills/workflow/spec-sync/SKILL.md` caused models to output a stiff `A / B / C` multiple-choice menu with a pointless `C: 先 push / 开 PR 或暂不动` option on local repos. Asking naturally in one direct sentence between merging back into `<target-branch>` (`Merged`) vs. closing out while keeping `specovo/<workflow-slug>` (`Finished`) removes template noise while still honoring any custom delivery request if the user asks.
+
+## Global Updates
+
+- `spec/CONSTITUTION.md`: Under `## 3. Conventions & Taste` (`pi-Style Hierarchical Quiescent StreamingReplyCard`), replace the `workflow.showActivity === false` `4-line compact rolling live progress ticker` (`… N earlier steps` + `Thought` / `<tool> <args>` rows) description with the borderless top `3+1` live action feed (`<= 3` recent completed concrete actions + `1` active `transparent: true` spinning status row in unified pill-free English action phrasing, separated from `Subagent` panels and reply prose below by `<hr>`, omitting `… N earlier step(s)` and completed `Thought`/`subagent_spawn` rows, and auto-clearing on completion).
+- `spec/OVERVIEW.md`: Update the `feishu/bot-and-thread-cards.md` capability summary (`## 3. Capability Map`) to describe `workflow.showActivity: false` as the borderless top `3+1` live action feed + `transparent: true` animated spinner auto-clearing on completion.
 
 ## Affected Capabilities
 
 - `feishu/bot-and-thread-cards.md` (modified)
 - `agents/orchestrator-and-subagents.md` (modified)
+- `execution/worktree-and-sandbox.md` (modified)
+- `storage/config-and-state.md` (modified)
 
 ## Out of Scope
 
