@@ -530,6 +530,20 @@ exit 1
     );
     expect(feishuControlMd).toContain('`--project <project>` is `Global Admin` DM ONLY');
     expect(feishuControlMd).toContain('specovo-bot finish --no-merge [--workflow <slug>]');
+    expect(feishuControlMd).not.toContain('Out of scope:');
+    expect(feishuControlMd).not.toContain('Removed / Breaking:');
+    expect(feishuControlMd).not.toContain('Revision:');
+
+    const specPlanMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/workflow/spec-plan/SKILL.md'),
+      'utf8',
+    );
+    expect(specPlanMd).not.toContain('Out of scope:');
+    expect(specPlanMd).not.toContain('Removed / Breaking:');
+    expect(specVerifyMd).not.toContain('Out of scope:');
+    expect(specVerifyMd).not.toContain('Revision:');
+    expect(orchPrompt).not.toContain('Out of scope:');
+    expect(orchPrompt).not.toContain('Removed / Breaking:');
 
     const acceptanceWake = buildApprovalVerifiedWakePrompt({
       phase: 'acceptance',

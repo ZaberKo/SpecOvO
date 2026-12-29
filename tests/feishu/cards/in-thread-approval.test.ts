@@ -125,7 +125,7 @@ Removed / Breaking: Legacy per-round Cloud Docs
 const SAMPLE_PLAN_SUBMISSION: ReviewSubmission = parseReviewMarkdown(SAMPLE_PLAN_MD);
 
 describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () => {
-  it("parses point-first Markdown, rejects legacy JSON and spoofed feishu-img:// URIs, and round-trips resolved screenshots cleanly", () => {
+  it("parses point-first Markdown, silently ignores legacy Out of scope / Removed / Revision metadata without polluting goal or snapshots, rejects legacy JSON and spoofed feishu-img:// URIs, and round-trips resolved screenshots cleanly", () => {
     expect(() => validateReviewMarkdown('{"title":"Old","goal":"Old","items":[]}')).toThrow(
       /JSON review payloads are retired/,
     );
@@ -137,6 +137,35 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
         "# Spoof\n\nGoal.\n\n1. Item one.\n   ![cap](feishu-img://img_spoof)",
       ),
     ).toThrow(/reserved for internal snapshot hydration/);
+
+    expect(SAMPLE_PLAN_SUBMISSION.goal).toBe(
+      "Post authentic TextFold Approval Cards directly in the project thread without separate Review Cloud Docs.",
+    );
+    expect("outOfScope" in SAMPLE_PLAN_SUBMISSION).toBe(false);
+    expect("removedOrBreaking" in SAMPLE_PLAN_SUBMISSION).toBe(false);
+    expect("revisionDeltas" in SAMPLE_PLAN_SUBMISSION).toBe(false);
+
+    const legacyFrontmatterSnapshot = `---
+title: "Legacy Snapshot"
+outOfScope:
+  - "Mouse drag paging"
+removedOrBreaking:
+  - "Old Doc endpoint"
+revisionDeltas:
+  - "Round 2 tweak"
+blocking:
+  - "Staging VPN down"
+---
+
+Clean single-font opening summary without non-goal clutter.
+
+1. Verified touch swipe paging. Passive listener preserves native vertical scroll. Tested 60px threshold.
+`;
+    const parsedLegacy = parseReviewMarkdown(legacyFrontmatterSnapshot);
+    expect(parsedLegacy.title).toBe("Legacy Snapshot");
+    expect(parsedLegacy.goal).toBe("Clean single-font opening summary without non-goal clutter.");
+    expect(parsedLegacy.blockingFindings).toEqual(["Staging VPN down"]);
+    expect("outOfScope" in parsedLegacy).toBe(false);
 
     const withResolvedShot: ReviewSubmission = {
       ...SAMPLE_PLAN_SUBMISSION,
@@ -150,35 +179,45 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
       ),
     };
     const serialized = serializeReviewMarkdown(withResolvedShot);
+    expect(serialized).not.toContain("outOfScope:");
+    expect(serialized).not.toContain("removedOrBreaking:");
+    expect(serialized).not.toContain("revisionDeltas:");
     const rehydrated = parseReviewMarkdown(serialized, { allowResolvedImageKeys: true });
     expect(rehydrated.title).toBe("Linear-Grade In-Thread Approvals");
-    expect(rehydrated.outOfScope).toEqual(["External H5 approval portal"]);
-    expect(rehydrated.removedOrBreaking).toEqual(["Legacy per-round Cloud Docs"]);
     expect(rehydrated.items).toHaveLength(3);
     expect(rehydrated.items[0]?.screenshots).toEqual([
       { imgKey: "img_v3_uploaded_1", caption: "Search modal proof" },
     ]);
   });
 
-  it("defaults to Points with borderless 1..N items, unfolds multiple items simultaneously into .local-open cards, resets localOpen on global Points/Brief/Full switch, and approves in 1 click", async () => {
+  it("cycles per-item clicks across all 3 TextFold levels (Points -> Brief -> Full -> Points), skips duplicate levels on 2-sentence items, omits click callbacks on 1-sentence items, renders zero Out of scope sub-blocks, and preserves 3-level cycling across global modes and post-Approve", async () => {
     const mock = createMockThreadApprovalClient();
     const approvedEvents: ApprovalVerifiedWakeEvent[] = [];
 
-    const submissionWithImg: ReviewSubmission = parseReviewMarkdown(
-      serializeReviewMarkdown({
-        ...SAMPLE_PLAN_SUBMISSION,
-        items: SAMPLE_PLAN_SUBMISSION.items.map((it, idx) =>
-          idx === 1
-            ? {
-                ...it,
-                codeBlocks: ["```ts\nconst level = 'points';\n```"],
-                screenshots: [{ imgKey: "img_v3_proof", caption: "Unfolded card preview" }],
-              }
-            : it,
-        ),
-      }),
-      { allowResolvedImageKeys: true },
-    );
+    // Item 1 (idx 0): 3 sentences (Points != Brief != Full)
+    // Item 2 (idx 1): 2 sentences + code block + screenshot (Points != Brief != Full)
+    // Item 3 (idx 2): 2 sentences only, zero code/screenshot (Brief === Full -> 2 distinct visual states)
+    // Item 4 (idx 3): 1 sentence only, zero code/screenshot (Points === Brief === Full -> non-clickable)
+    const multiShapeMd = `# Linear-Grade In-Thread Approvals
+
+Post authentic TextFold Approval Cards directly in the project thread without separate Review Cloud Docs.
+
+Out of scope: External H5 approval portal
+Removed / Breaking: Legacy per-round Cloud Docs
+Revision: Tightened sentence folding
+
+1. Default workflow idle eviction timeout to 30 minutes. This balances memory reclamation with active review sessions without dropping open subagents. Operators can tune \`workflow.idleTimeoutMinutes\` from 0 to 1440 in Advanced Config.
+2. Render folded numbered items borderless at \`Points\` by default and frame unfolded items in \`.local-open\` cards. Matching \`reader.js\` keeps the overview scannable while allowing multiple items (including \`<mark>\` code spans) to hold independent levels simultaneously.
+   \`\`\`ts
+   const level = 'points';
+   \`\`\`
+   ![Unfolded card preview](feishu-img://img_v3_proof)
+3. Auto-supersede stale pending Approval Cards when a newer round posts. Prior unapproved cards update immediately to \`Superseded by Round N\` with action buttons removed.
+4. Keep single-sentence items clean without redundant unfold ellipses.
+`;
+    const submissionWithImg: ReviewSubmission = parseReviewMarkdown(multiShapeMd, {
+      allowResolvedImageKeys: true,
+    });
 
     const controller = new ApprovalCardsController({
       client: mock.client,
@@ -200,8 +239,9 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     expect(mock.threadReplies).toHaveLength(1);
     expect(mock.threadReplies[0]?.replyInThread).toBe(true);
 
-    // 1. Default view is `Points` (`az_pts` primary): all 3 items render borderless (`has_border: false`)
-    //    showing ONLY their 1st sentence + grey `…`, with zero Review Doc buttons and zero yellow pills!
+    // 1. Default view is `Points` (`az_pts` primary): all 4 items render borderless (`has_border: false`),
+    //    zero `Out of scope:` / `Removed / Breaking:` / `Revision:` notation sub-blocks exist,
+    //    and 1-sentence item 4 (`tf_box_3`) has zero click callback!
     const pointsCard = mock.createdCards.get(posted.cardId)!;
     assertValidCardV2Schema(pointsCard);
     expect(pointsCard.header).toBeUndefined();
@@ -210,7 +250,12 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
       tag: "button",
       type: "primary",
     });
+    expect(findElementById(pointsCard.body.elements, "approval_lead_meta")).toBeUndefined();
+    expect(findElementById(pointsCard.body.elements, "appr_rev_deltas")).toBeUndefined();
     const pointsJson = JSON.stringify(pointsCard);
+    expect(pointsJson).not.toContain("Out of scope");
+    expect(pointsJson).not.toContain("Removed / Breaking");
+    expect(pointsJson).not.toContain("Tightened sentence folding");
     expect(pointsJson).not.toContain("Review Doc");
     expect(pointsJson).not.toContain("Decision Required");
     expect(pointsJson).toContain("1. Default workflow idle eviction timeout to 30 minutes.");
@@ -225,89 +270,160 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
       pointsCard.body.elements,
       "tf_box_1",
     ) as CardKitV2InteractiveContainer;
+    const box3Points = findElementById(
+      pointsCard.body.elements,
+      "tf_box_3",
+    ) as CardKitV2InteractiveContainer;
     expect(box0Points.has_border).toBe(false);
     expect(box1Points.has_border).toBe(false);
+    expect(box3Points.has_border).toBe(false);
+    expect(box3Points.behaviors).toBeUndefined();
 
-    // 2. Click item 1 (`itemIndex: 0`) AND item 2 (`itemIndex: 1`) -> BOTH stay open simultaneously
-    //    as `.local-open` grey-bordered rounded cards (`has_border: true, border_color: "grey"`)
-    //    while item 3 (`tf_box_2`) stays borderless folded!
-    const open0 = await controller.handleCardAction({
-      operator: { open_id: "ou_regular_member" },
-      action: {
-        value: {
-          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
-          itemIndex: 0,
-          zoomLevel: "points",
-          openItems: [],
-        },
-      },
-    });
-    expect(controller.getLocalOpenItems()).toEqual([0]);
-    const open0And1 = await controller.handleCardAction({
+    // 2. Click 3-state item 2 (`itemIndex: 1`) three times at default `Points`:
+    //    Click 1: `Points -> Brief` (`.local-open` grey border, bold 1st + 2nd sentence + `…`, NO screenshot/code yet!)
+    const item1Click1 = await controller.handleCardAction({
       operator: { open_id: "ou_regular_member" },
       action: {
         value: {
           action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
           itemIndex: 1,
           zoomLevel: "points",
-          openItems: [0],
+          itemLevels: {},
         },
       },
     });
-    expect(controller.getLocalOpenItems()).toEqual([0, 1]);
-    const multiOpenCard = open0And1.card!.data;
-    assertValidCardV2Schema(multiOpenCard);
+    expect(controller.getItemLevels()).toEqual({ 1: "brief" });
+    expect(controller.getLocalOpenItems()).toEqual([1]);
+    const item1BriefCard = item1Click1.card!.data;
+    assertValidCardV2Schema(item1BriefCard);
+    expect(findElementById(item1BriefCard.body.elements, "tf_box_1")).toMatchObject({
+      has_border: true,
+      border_color: "grey",
+    });
+    const item1BriefJson = JSON.stringify(item1BriefCard);
+    expect(item1BriefJson).toContain("`<mark>`");
+    expect(item1BriefJson).not.toContain("&lt;mark&gt;");
+    expect(item1BriefJson).toContain("Matching `reader.js` keeps the overview scannable");
+    expect(item1BriefJson).not.toContain("img_v3_proof");
+    expect(item1BriefJson).not.toContain("const level = 'points';");
 
-    const openBox0 = findElementById(
-      multiOpenCard.body.elements,
-      "tf_box_0",
-    ) as CardKitV2InteractiveContainer;
-    const openBox1 = findElementById(
-      multiOpenCard.body.elements,
-      "tf_box_1",
-    ) as CardKitV2InteractiveContainer;
-    const closedBox2 = findElementById(
-      multiOpenCard.body.elements,
-      "tf_box_2",
-    ) as CardKitV2InteractiveContainer;
-    expect(openBox0).toMatchObject({ has_border: true, border_color: "grey" });
-    expect(openBox1).toMatchObject({ has_border: true, border_color: "grey" });
-    expect(closedBox2).toMatchObject({ has_border: false });
-
-    const multiOpenJson = JSON.stringify(multiOpenCard);
-    expect(multiOpenJson).toContain(
-      "1. **Default workflow idle eviction timeout to 30 minutes.** This balances memory reclamation",
-    );
-    // `<mark>` inside inline backticks is NOT mangled into `&lt;mark&gt;`!
-    expect(multiOpenJson).toContain("`<mark>`");
-    expect(multiOpenJson).not.toContain("&lt;mark&gt;");
-    // Inline uploaded screenshot & code block render inside unfolded item 2!
-    expect(multiOpenJson).toContain("img_v3_proof");
-    expect(multiOpenJson).toContain("const level = 'points';");
-    // Item 3 remains folded at Points
-    expect(multiOpenJson).not.toContain("Prior unapproved cards update immediately");
-
-    // Clicking item 1 (`itemIndex: 0`) again folds item 1 back while keeping item 2 open!
-    const fold0Back = await controller.handleCardAction({
+    //    Click 2 on item 2 (`itemIndex: 1`) + Click 1 on item 1 (`itemIndex: 0`):
+    //    item 2 advances `Brief -> Full` (revealing code + screenshot) while item 1 advances `Points -> Brief` simultaneously!
+    await controller.handleCardAction({
       operator: { open_id: "ou_regular_member" },
       action: {
         value: {
           action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
           itemIndex: 0,
           zoomLevel: "points",
-          openItems: [0, 1],
+          itemLevels: { "1": "brief" },
         },
       },
     });
-    expect(controller.getLocalOpenItems()).toEqual([1]);
-    expect(
-      findElementById(fold0Back.card!.data.body.elements, "tf_box_0"),
-    ).toMatchObject({ has_border: false });
-    expect(
-      findElementById(fold0Back.card!.data.body.elements, "tf_box_1"),
-    ).toMatchObject({ has_border: true });
+    const item1Click2 = await controller.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 1,
+          zoomLevel: "points",
+          itemLevels: { "0": "brief", "1": "brief" },
+        },
+      },
+    });
+    expect(controller.getItemLevels()).toEqual({ 0: "brief", 1: "full" });
+    expect(controller.getLocalOpenItems()).toEqual([0, 1]);
+    const multiOpenCard = item1Click2.card!.data;
+    assertValidCardV2Schema(multiOpenCard);
+    expect(findElementById(multiOpenCard.body.elements, "tf_box_0")).toMatchObject({
+      has_border: true,
+      border_color: "grey",
+    });
+    expect(findElementById(multiOpenCard.body.elements, "tf_box_1")).toMatchObject({
+      has_border: true,
+      border_color: "grey",
+    });
+    expect(findElementById(multiOpenCard.body.elements, "tf_box_2")).toMatchObject({
+      has_border: false,
+    });
+    const multiOpenJson = JSON.stringify(multiOpenCard);
+    // Item 1 is at `Brief` (1st + 2nd sentence, NOT 3rd sentence yet!)
+    expect(multiOpenJson).toContain(
+      "1. **Default workflow idle eviction timeout to 30 minutes.** This balances memory reclamation",
+    );
+    expect(multiOpenJson).not.toContain("0 to 1440 in Advanced Config");
+    // Item 2 is at `Full` (code block + inline screenshot visible!)
+    expect(multiOpenJson).toContain("img_v3_proof");
+    expect(multiOpenJson).toContain("const level = 'points';");
 
-    // 3. Clicking global `[ Brief ]` clears `localOpenItems` (`reader.js:1071`) and shows 1st + 2nd sentences borderless
+    //    Click 3 on item 2 (`itemIndex: 1`): `Full -> Points` (borderless folded, while item 1 stays at `Brief`!)
+    const item1Click3 = await controller.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 1,
+          zoomLevel: "points",
+          itemLevels: { "0": "brief", "1": "full" },
+        },
+      },
+    });
+    expect(controller.getItemLevels()).toEqual({ 0: "brief" });
+    expect(
+      findElementById(item1Click3.card!.data.body.elements, "tf_box_1"),
+    ).toMatchObject({ has_border: false });
+    expect(JSON.stringify(item1Click3.card!.data)).not.toContain("img_v3_proof");
+
+    // 2b. 2-sentence item 3 (`itemIndex: 2`, `Brief === Full`) skips duplicate state: `Points -> Full -> Points` in 2 clicks!
+    const twoSentOpen = await controller.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 2,
+          zoomLevel: "points",
+          itemLevels: { "0": "brief" },
+        },
+      },
+    });
+    expect(controller.getItemLevels()).toEqual({ 0: "brief", 2: "full" });
+    expect(JSON.stringify(twoSentOpen.card!.data)).toContain(
+      "Prior unapproved cards update immediately",
+    );
+    const twoSentClose = await controller.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 2,
+          zoomLevel: "points",
+          itemLevels: { "0": "brief", "2": "full" },
+        },
+      },
+    });
+    expect(controller.getItemLevels()).toEqual({ 0: "brief" });
+    expect(JSON.stringify(twoSentClose.card!.data)).not.toContain(
+      "Prior unapproved cards update immediately",
+    );
+
+    // 2c. Legacy `openItems: [1]` callback from a pre-upgrade card folds cleanly back to `Points`!
+    const legacyFoldBack = await controller.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 1,
+          zoomLevel: "points",
+          openItems: [1],
+        },
+      },
+    });
+    expect(controller.getItemLevels()).toEqual({});
+    expect(
+      findElementById(legacyFoldBack.card!.data.body.elements, "tf_box_1"),
+    ).toMatchObject({ has_border: false });
+
+    // 3. Clicking global `[ Brief ]` clears `itemLevels` (`reader.js:1071`) and shows 1st + 2nd sentences borderless
     const briefZoom = await controller.handleCardAction({
       operator: { open_id: "ou_regular_member" },
       action: {
@@ -318,6 +434,7 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
       },
     });
     expect(controller.getZoomLevel()).toBe("brief");
+    expect(controller.getItemLevels()).toEqual({});
     expect(controller.getLocalOpenItems()).toEqual([]);
     const briefJson = JSON.stringify(briefZoom.card!.data);
     expect(briefJson).toContain(
@@ -328,7 +445,7 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
       findElementById(briefZoom.card!.data.body.elements, "tf_box_1"),
     ).toMatchObject({ has_border: false });
 
-    // 4. Global `[ Full ]` reveals all sentences, code blocks, and screenshots without item click callbacks
+    // 4. Global `[ Full ]` reveals all sentences, code blocks, and screenshots AND keeps multi-sentence items clickable (`Full -> Points -> Brief -> Full`)!
     const fullZoom = await controller.handleCardAction({
       operator: { open_id: "ou_regular_member" },
       action: {
@@ -345,7 +462,20 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
       fullZoom.card!.data.body.elements,
       "tf_box_1",
     ) as CardKitV2InteractiveContainer;
-    expect(fullBox1.behaviors).toBeUndefined();
+    expect(fullBox1.behaviors).toHaveLength(1);
+    const foldFromFullToPoints = await controller.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 1,
+          zoomLevel: "full",
+          itemLevels: {},
+        },
+      },
+    });
+    expect(controller.getItemLevels()).toEqual({ 1: "points" });
+    expect(JSON.stringify(foldFromFullToPoints.card!.data)).not.toContain("img_v3_proof");
 
     // 5. Unauthorized outsider clicking `[ Approve ]` is rejected
     const outsiderApprove = await controller.handleCardAction({
@@ -356,7 +486,7 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     expect(controller.isLocked()).toBe(false);
 
     // 6. Authorized group member clicks `[ Approve ]` -> folds items back to `Points` while preserving
-    // interactive TextFold zoom/unfold + inline screenshots, and locks bottom row to `Approved by Alice`
+    // interactive 3-level TextFold cycling + inline screenshots, and locks bottom row to `Approved by Alice`
     const maintApprove = await controller.handleCardAction({
       operator: { open_id: "ou_maint_alice", name: "Alice" },
       action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
@@ -365,31 +495,43 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     expect(controller.isLocked()).toBe(true);
     const approvedJson = JSON.stringify(maintApprove.card?.data);
     expect(approvedJson).toContain("<text_tag color='green'>Approved</text_tag>");
-    expect(approvedJson).toContain("<font color='grey'>**Plan Points** · 3</font>");
+    expect(approvedJson).toContain("<font color='grey'>**Plan Points** · 4</font>");
     expect(approvedJson).toContain("<font color='green'>✓</font> **Approved by Alice**");
     expect(approvedJson).not.toContain("Reviewed Items");
     expect(approvedJson).not.toContain("btn_approve");
-    // TextFold zoom controls (`az_pts`, `az_brf`, `az_ful`) and folded `tf_box_0..2` rows remain active!
     expect(approvedJson).toContain("az_pts");
     expect(approvedJson).toContain("tf_box_1");
     expect(approvedJson).not.toContain("img_v3_proof"); // Folded at `Points` right after approve
 
-    // 7. Clicking item 2 (`itemIndex: 1`) AFTER `[ Approve ]` unfolds `.local-open` and renders inline screenshot `img_v3_proof`!
-    const postApproveUnfold = await controller.handleCardAction({
+    // 7. Clicking item 2 (`itemIndex: 1`) AFTER `[ Approve ]` cycles `Points -> Brief -> Full` (revealing `img_v3_proof` on 2nd click)!
+    const postApproveBrief = await controller.handleCardAction({
       operator: { open_id: "ou_member_dev" },
       action: {
         value: {
           action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
           itemIndex: 1,
           zoomLevel: "points",
-          openItems: [],
+          itemLevels: {},
         },
       },
     });
-    expect(postApproveUnfold.toast).toBeUndefined();
-    const postApproveUnfoldJson = JSON.stringify(postApproveUnfold.card?.data);
-    expect(postApproveUnfoldJson).toContain("img_v3_proof");
-    expect(postApproveUnfoldJson).toContain("<font color='green'>✓</font> **Approved by Alice**");
+    expect(postApproveBrief.toast).toBeUndefined();
+    expect(JSON.stringify(postApproveBrief.card?.data)).not.toContain("img_v3_proof");
+
+    const postApproveFull = await controller.handleCardAction({
+      operator: { open_id: "ou_member_dev" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 1,
+          zoomLevel: "points",
+          itemLevels: { "1": "brief" },
+        },
+      },
+    });
+    const postApproveFullJson = JSON.stringify(postApproveFull.card?.data);
+    expect(postApproveFullJson).toContain("img_v3_proof");
+    expect(postApproveFullJson).toContain("<font color='green'>✓</font> **Approved by Alice**");
 
     expect(approvedEvents).toEqual([
       expect.objectContaining({
@@ -550,10 +692,7 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
       taskSlug: "clean-slug",
       phase: "plan",
       revisionRound: 2,
-      reviewSubmission: {
-        ...SAMPLE_PLAN_SUBMISSION,
-        revisionDeltas: ["Tightened idle timeout lead sentence per thread feedback"],
-      },
+      reviewSubmission: SAMPLE_PLAN_SUBMISSION,
       zoomLevel: "full",
     });
     assertValidCardV2Schema(card);

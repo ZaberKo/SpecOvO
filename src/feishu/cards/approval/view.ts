@@ -106,7 +106,11 @@ export interface MaintainerApprovalCardBuildParams {
   reviewSubmission?: ReviewSubmission;
   /** Active global TextFold level (`"points"` | `"brief"` | `"full"`). Default: `"points"`. */
   zoomLevel?: ApprovalCardZoomLevel;
-  /** 0-indexed item numbers currently unfolded in-place via `.local-open` click-to-unfold. */
+  /** Per-item TextFold level overrides (`idx -> "points" | "brief" | "full"`). */
+  itemLevels?:
+    | ReadonlyMap<number, ApprovalCardZoomLevel>
+    | Readonly<Record<number, ApprovalCardZoomLevel>>;
+  /** Legacy fallback: 0-indexed item numbers unfolded directly to `"full"` when `itemLevels` is omitted. */
   openItemIndices?: Iterable<number>;
   verdictSummary?: string;
   l1DecisionHeadlines?: readonly string[];
@@ -159,11 +163,21 @@ export function phaseDisplayTitle(phase: ApprovalPhase): string {
   return phase === "plan" ? "Plan Review" : "Outcome Acceptance";
 }
 
+export const ZOOM_LEVEL_RANK: Record<ApprovalCardZoomLevel, number> = {
+  points: 0,
+  brief: 1,
+  full: 2,
+};
+
 export function normalizeZoomLevel(raw: unknown): ApprovalCardZoomLevel {
   if (raw === "points" || raw === "brief" || raw === "full") {
     return raw;
   }
   return "points";
+}
+
+function isValidZoomLevel(raw: unknown): raw is ApprovalCardZoomLevel {
+  return raw === "points" || raw === "brief" || raw === "full";
 }
 
 function parseStatelessItemIndex(raw: unknown): number | undefined {
@@ -176,68 +190,162 @@ function parseStatelessItemIndex(raw: unknown): number | undefined {
   return undefined;
 }
 
+export function computeNextItemZoomLevel(
+  current: ApprovalCardZoomLevel,
+  globalZoomLevel: ApprovalCardZoomLevel,
+  item?: ReviewFoldItem,
+): ApprovalCardZoomLevel {
+  if (item && !item.hasMoreFromPoints) {
+    return current;
+  }
+  if (item && !item.hasMoreFromBrief) {
+    // 2-sentence item with no 3rd+ sentences, code blocks, or screenshots (`Brief` === `Full`).
+    if (current === "points") {
+      return globalZoomLevel === "brief" ? "brief" : "full";
+    }
+    return "points";
+  }
+  if (current === "points") {
+    return "brief";
+  }
+  if (current === "brief") {
+    return "full";
+  }
+  return "points";
+}
+
+function deriveLocallyUnfoldedSet(
+  zoomLevel: ApprovalCardZoomLevel,
+  itemLevels: ReadonlyMap<number, ApprovalCardZoomLevel>,
+): Set<number> {
+  const out = new Set<number>();
+  const globalRank = ZOOM_LEVEL_RANK[zoomLevel];
+  for (const [idx, lvl] of itemLevels) {
+    if (ZOOM_LEVEL_RANK[lvl] > globalRank) {
+      out.add(idx);
+    }
+  }
+  return out;
+}
+
 export function computeNextStatelessTextFoldView(params: {
   readonly action: string;
   readonly actionValue: Record<string, unknown>;
   readonly currentZoomLevel: ApprovalCardZoomLevel;
-  readonly currentOpenItems: ReadonlySet<number>;
+  readonly currentItemLevels?: ReadonlyMap<number, ApprovalCardZoomLevel>;
+  readonly currentOpenItems?: ReadonlySet<number>;
+  readonly items?: readonly ReviewFoldItem[];
   readonly itemCount: number;
 }): {
   readonly handled: boolean;
   readonly zoomLevel: ApprovalCardZoomLevel;
+  readonly itemLevels: Map<number, ApprovalCardZoomLevel>;
   readonly openItems: Set<number>;
 } {
   if (params.action === APPROVAL_CARD_ACTIONS.SET_ZOOM) {
     return {
       handled: true,
       zoomLevel: normalizeZoomLevel(params.actionValue.zoomLevel),
+      itemLevels: new Map<number, ApprovalCardZoomLevel>(),
       openItems: new Set<number>(),
     };
   }
   if (params.action === APPROVAL_CARD_ACTIONS.TOGGLE_ITEM) {
-    const nextZoom: ApprovalCardZoomLevel =
-      params.actionValue.zoomLevel === "points" ||
-      params.actionValue.zoomLevel === "brief" ||
-      params.actionValue.zoomLevel === "full"
-        ? params.actionValue.zoomLevel
-        : params.currentZoomLevel;
-    const nextOpen = new Set<number>();
-    if (Array.isArray(params.actionValue.openItems)) {
-      for (const entry of params.actionValue.openItems) {
-        const parsed = parseStatelessItemIndex(entry);
-        if (parsed !== undefined && parsed < params.itemCount) {
-          nextOpen.add(parsed);
+    const nextZoom: ApprovalCardZoomLevel = isValidZoomLevel(params.actionValue.zoomLevel)
+      ? params.actionValue.zoomLevel
+      : params.currentZoomLevel;
+    const nextItemLevels = new Map<number, ApprovalCardZoomLevel>();
+
+    const rawItemLevels = params.actionValue.itemLevels;
+    if (
+      rawItemLevels !== null &&
+      typeof rawItemLevels === "object" &&
+      !Array.isArray(rawItemLevels)
+    ) {
+      for (const [rawKey, rawLvl] of Object.entries(
+        rawItemLevels as Record<string, unknown>,
+      )) {
+        const parsed = parseStatelessItemIndex(rawKey);
+        if (
+          parsed !== undefined &&
+          parsed < params.itemCount &&
+          isValidZoomLevel(rawLvl) &&
+          rawLvl !== nextZoom
+        ) {
+          nextItemLevels.set(parsed, rawLvl);
         }
       }
-    } else {
+    } else if (Array.isArray(params.actionValue.openItems)) {
+      if (nextZoom !== "full") {
+        for (const entry of params.actionValue.openItems) {
+          const parsed = parseStatelessItemIndex(entry);
+          if (parsed !== undefined && parsed < params.itemCount) {
+            nextItemLevels.set(parsed, "full");
+          }
+        }
+      }
+    } else if (params.currentItemLevels) {
+      for (const [idx, lvl] of params.currentItemLevels) {
+        if (idx >= 0 && idx < params.itemCount && lvl !== nextZoom) {
+          nextItemLevels.set(idx, lvl);
+        }
+      }
+    } else if (params.currentOpenItems && nextZoom !== "full") {
       for (const existing of params.currentOpenItems) {
         if (existing >= 0 && existing < params.itemCount) {
-          nextOpen.add(existing);
+          nextItemLevels.set(existing, "full");
         }
       }
     }
+
     const targetIdx = parseStatelessItemIndex(params.actionValue.itemIndex);
+    const targetItem =
+      targetIdx !== undefined ? params.items?.[targetIdx] : undefined;
     if (
       targetIdx !== undefined &&
       targetIdx < params.itemCount &&
-      nextZoom !== "full"
+      (!targetItem || targetItem.hasMoreFromPoints)
     ) {
-      if (nextOpen.has(targetIdx)) {
-        nextOpen.delete(targetIdx);
+      const prevLevel = nextItemLevels.get(targetIdx) ?? nextZoom;
+      const cycledLevel = computeNextItemZoomLevel(
+        prevLevel,
+        nextZoom,
+        targetItem,
+      );
+      if (cycledLevel === nextZoom) {
+        nextItemLevels.delete(targetIdx);
       } else {
-        nextOpen.add(targetIdx);
+        nextItemLevels.set(targetIdx, cycledLevel);
       }
     }
+
     return {
       handled: true,
       zoomLevel: nextZoom,
-      openItems: nextOpen,
+      itemLevels: nextItemLevels,
+      openItems: deriveLocallyUnfoldedSet(nextZoom, nextItemLevels),
     };
+  }
+
+  const fallbackLevels = new Map<number, ApprovalCardZoomLevel>();
+  if (params.currentItemLevels) {
+    for (const [idx, lvl] of params.currentItemLevels) {
+      if (idx >= 0 && idx < params.itemCount && lvl !== params.currentZoomLevel) {
+        fallbackLevels.set(idx, lvl);
+      }
+    }
+  } else if (params.currentOpenItems && params.currentZoomLevel !== "full") {
+    for (const idx of params.currentOpenItems) {
+      if (idx >= 0 && idx < params.itemCount) {
+        fallbackLevels.set(idx, "full");
+      }
+    }
   }
   return {
     handled: false,
     zoomLevel: params.currentZoomLevel,
-    openItems: new Set<number>(params.currentOpenItems),
+    itemLevels: fallbackLevels,
+    openItems: deriveLocallyUnfoldedSet(params.currentZoomLevel, fallbackLevels),
   };
 }
 
@@ -437,48 +545,13 @@ function buildApprovalLeadElements(
     ? `**${distinctSubmissionTitle}** \`${safeSlug}\``
     : `**\`${safeSlug}\`**`;
 
-  const out: CardKitV2Element[] = [
+  return [
     {
       tag: "markdown",
       element_id: "approval_lead",
       content: `${leadHeading}\n${escapeCardMarkdownOutsideCode(leadText)}`,
     },
   ];
-
-  const leadMetaParts: string[] = [];
-  if (params.reviewSubmission?.outOfScope?.length) {
-    leadMetaParts.push(
-      `Out of scope: ${escapeCardMarkdownOutsideCode(params.reviewSubmission.outOfScope.join("; "))}`,
-    );
-  }
-  if (params.reviewSubmission?.removedOrBreaking?.length) {
-    leadMetaParts.push(
-      `Removed / Breaking: ${escapeCardMarkdownOutsideCode(params.reviewSubmission.removedOrBreaking.join("; "))}`,
-    );
-  }
-  if (leadMetaParts.length > 0) {
-    out.push({
-      tag: "markdown",
-      element_id: "approval_lead_meta",
-      text_size: "notation",
-      content: leadMetaParts.join(" · "),
-    });
-  }
-
-  if (params.revisionRound >= 2 && params.reviewSubmission?.revisionDeltas?.length) {
-    const deltaLines = params.reviewSubmission.revisionDeltas
-      .slice(0, 5)
-      .map((d) => `- ${escapeCardMarkdownOutsideCode(d)}`)
-      .join("\n");
-    out.push({
-      tag: "markdown",
-      element_id: "appr_rev_deltas",
-      text_size: "notation",
-      content: `**Revision (R${params.revisionRound}):**\n${deltaLines}`,
-    });
-  }
-
-  return out;
 }
 
 function buildResolvedApprovalFooterElement(params: {
@@ -574,19 +647,25 @@ function buildFullItemChildElements(params: {
 function buildFoldableItemsElements(params: {
   readonly items: readonly ReviewFoldItem[];
   readonly zoomLevel: ApprovalCardZoomLevel;
-  readonly openSet: ReadonlySet<number>;
+  readonly itemLevels: ReadonlyMap<number, ApprovalCardZoomLevel>;
   readonly basePayload: Record<string, unknown>;
 }): CardKitV2Element[] {
-  const { items, zoomLevel, openSet, basePayload } = params;
-  const openItemsArray = [...openSet].sort((a, b) => a - b);
+  const { items, zoomLevel, itemLevels, basePayload } = params;
+  const serializedItemLevels: Record<string, ApprovalCardZoomLevel> = {};
+  for (const idx of [...itemLevels.keys()].sort((a, b) => a - b)) {
+    const lvl = itemLevels.get(idx);
+    if (lvl && lvl !== zoomLevel) {
+      serializedItemLevels[String(idx)] = lvl;
+    }
+  }
 
   // Guard CardKit 2.0 200-tag limit on exceptionally large or screenshot-heavy reviews
   let estimatedItemTagNodes = 0;
   for (let idx = 0; idx < items.length; idx += 1) {
     const item = items[idx]!;
+    const effectiveLevel = itemLevels.get(idx) ?? zoomLevel;
     estimatedItemTagNodes += 2; // interactive_container + markdown
-    const itemVisible = zoomLevel === "full" || openSet.has(idx);
-    if (itemVisible && item.screenshots) {
+    if (effectiveLevel === "full" && item.screenshots) {
       for (const shot of item.screenshots) {
         if (shot.imgKey) {
           estimatedItemTagNodes += shot.caption ? 2 : 1;
@@ -598,11 +677,12 @@ function buildFoldableItemsElements(params: {
   if (items.length > 45 || estimatedItemTagNodes > 148) {
     const lines = items.map((item, idx) => {
       const num = idx + 1;
+      const effectiveLevel = itemLevels.get(idx) ?? zoomLevel;
       const pointMd = escapeCardMarkdownOutsideCode(stripOuterBold(item.point));
-      if (zoomLevel === "points" && !openSet.has(idx)) {
+      if (effectiveLevel === "points") {
         return `${num}. ${pointMd}${item.hasMoreFromPoints ? " <font color='grey'>…</font>" : ""}`;
       }
-      if (zoomLevel === "brief" && !openSet.has(idx)) {
+      if (effectiveLevel === "brief") {
         const sec = item.secondSentence
           ? ` ${escapeCardMarkdownOutsideCode(item.secondSentence)}`
           : "";
@@ -626,7 +706,8 @@ function buildFoldableItemsElements(params: {
     ];
     let remainingImgTagBudget = 140;
     for (let idx = 0; idx < items.length; idx += 1) {
-      if (zoomLevel !== "full" && !openSet.has(idx)) {
+      const effectiveLevel = itemLevels.get(idx) ?? zoomLevel;
+      if (effectiveLevel !== "full") {
         continue;
       }
       const shots = items[idx]!.screenshots ?? [];
@@ -656,70 +737,32 @@ function buildFoldableItemsElements(params: {
   }
 
   const out: CardKitV2Element[] = [];
+  const globalRank = ZOOM_LEVEL_RANK[zoomLevel];
 
   for (let idx = 0; idx < items.length; idx += 1) {
     const item = items[idx]!;
     const num = idx + 1;
-    const isLocallyOpen = zoomLevel !== "full" && openSet.has(idx);
+    const effectiveLevel = itemLevels.get(idx) ?? zoomLevel;
+    const isLocallyUnfolded = ZOOM_LEVEL_RANK[effectiveLevel] > globalRank;
+    const canCycle = item.hasMoreFromPoints;
 
-    if (zoomLevel === "full") {
-      const container: CardKitV2InteractiveContainer = {
-        tag: "interactive_container",
-        element_id: `tf_box_${idx}`.slice(0, 20),
-        width: "fill",
-        height: "auto",
-        background_style: "default",
-        has_border: false,
-        corner_radius: "6px",
-        padding: "4px 6px",
-        vertical_spacing: "small",
-        elements: buildFullItemChildElements({ item, idx }),
-      };
-      out.push(container);
-      continue;
+    let itemElements: CardKitV2NonFormElement[];
+    if (effectiveLevel === "full") {
+      itemElements = buildFullItemChildElements({ item, idx });
+    } else {
+      const pointClean = escapeCardMarkdownOutsideCode(stripOuterBold(item.point));
+      const foldedContent =
+        effectiveLevel === "points"
+          ? `${num}. ${pointClean}${item.hasMoreFromPoints ? " <font color='grey'>…</font>" : ""}`
+          : `${num}. **${pointClean}**${item.secondSentence ? ` ${escapeCardMarkdownOutsideCode(item.secondSentence)}` : ""}${item.hasMoreFromBrief ? " <font color='grey'>…</font>" : ""}`;
+      itemElements = [
+        {
+          tag: "markdown",
+          element_id: `tf_md_${idx}`.slice(0, 20),
+          content: foldedContent,
+        },
+      ];
     }
-
-    if (isLocallyOpen) {
-      // `.local-open` framed micro-card (`reader.css:314`): rounded grey border, bold lead sentence + full details,
-      // click again to fold back to the active global level.
-      const container: CardKitV2InteractiveContainer = {
-        tag: "interactive_container",
-        element_id: `tf_box_${idx}`.slice(0, 20),
-        width: "fill",
-        height: "auto",
-        background_style: "default",
-        has_border: true,
-        border_color: "grey",
-        corner_radius: "8px",
-        padding: "8px 12px",
-        vertical_spacing: "small",
-        behaviors: [
-          {
-            type: "callback",
-            value: {
-              ...basePayload,
-              action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
-              itemIndex: idx,
-              zoomLevel,
-              openItems: openItemsArray,
-            },
-          },
-        ],
-        elements: buildFullItemChildElements({ item, idx }),
-      };
-      out.push(container);
-      continue;
-    }
-
-    // Borderless folded row (`Points` or `Brief`)
-    const pointClean = escapeCardMarkdownOutsideCode(stripOuterBold(item.point));
-    const canUnfold =
-      zoomLevel === "points" ? item.hasMoreFromPoints : item.hasMoreFromBrief;
-
-    const foldedContent =
-      zoomLevel === "points"
-        ? `${num}. ${pointClean}${item.hasMoreFromPoints ? " <font color='grey'>…</font>" : ""}`
-        : `${num}. **${pointClean}**${item.secondSentence ? ` ${escapeCardMarkdownOutsideCode(item.secondSentence)}` : ""}${item.hasMoreFromBrief ? " <font color='grey'>…</font>" : ""}`;
 
     const container: CardKitV2InteractiveContainer = {
       tag: "interactive_container",
@@ -727,11 +770,19 @@ function buildFoldableItemsElements(params: {
       width: "fill",
       height: "auto",
       background_style: "default",
-      has_border: false,
-      corner_radius: "6px",
-      padding: "4px 6px",
+      has_border: isLocallyUnfolded,
+      ...(isLocallyUnfolded
+        ? {
+            border_color: "grey" as const,
+            corner_radius: "8px",
+            padding: "8px 12px",
+          }
+        : {
+            corner_radius: "6px",
+            padding: "4px 6px",
+          }),
       vertical_spacing: "small",
-      ...(canUnfold
+      ...(canCycle
         ? {
             behaviors: [
               {
@@ -741,19 +792,13 @@ function buildFoldableItemsElements(params: {
                   action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
                   itemIndex: idx,
                   zoomLevel,
-                  openItems: openItemsArray,
+                  itemLevels: serializedItemLevels,
                 },
               },
             ],
           }
         : {}),
-      elements: [
-        {
-          tag: "markdown",
-          element_id: `tf_md_${idx}`.slice(0, 20),
-          content: foldedContent,
-        },
-      ],
+      elements: itemElements,
     };
     out.push(container);
   }
@@ -898,8 +943,8 @@ function buildApprovalActionRow(params: {
 
   const hintText = showFoldHint
     ? isCjk
-      ? "<font color='grey'>点击任意条目展开全文 · 在话题回复编号即可提修改意见</font>"
-      : "<font color='grey'>Click any item to unfold · reply with item # to request changes</font>"
+      ? "<font color='grey'>点击任意条目切换摘要/全文 · 在话题回复编号即可提修改意见</font>"
+      : "<font color='grey'>Click any item to cycle detail · reply with item # to request changes</font>"
     : isCjk
       ? "<font color='grey'>在话题回复编号即可提修改意见</font>"
       : "<font color='grey'>Reply with item # in thread to request changes</font>";
@@ -975,11 +1020,35 @@ export function buildMaintainerApprovalCard(
     params.blockingFindings ?? params.reviewSubmission?.blockingFindings ?? [];
   const items = resolveFoldItems(params);
 
-  const openSet = new Set<number>();
-  if (params.openItemIndices && zoomLevel !== "full") {
+  const itemLevels = new Map<number, ApprovalCardZoomLevel>();
+  if (params.itemLevels instanceof Map) {
+    for (const [rawIdx, lvl] of params.itemLevels.entries()) {
+      if (
+        Number.isInteger(rawIdx) &&
+        rawIdx >= 0 &&
+        rawIdx < items.length &&
+        isValidZoomLevel(lvl) &&
+        lvl !== zoomLevel
+      ) {
+        itemLevels.set(rawIdx, lvl);
+      }
+    }
+  } else if (params.itemLevels && typeof params.itemLevels === "object") {
+    for (const [rawKey, lvl] of Object.entries(params.itemLevels)) {
+      const parsed = parseStatelessItemIndex(rawKey);
+      if (
+        parsed !== undefined &&
+        parsed < items.length &&
+        isValidZoomLevel(lvl) &&
+        lvl !== zoomLevel
+      ) {
+        itemLevels.set(parsed, lvl);
+      }
+    }
+  } else if (params.openItemIndices && zoomLevel !== "full") {
     for (const rawIdx of params.openItemIndices) {
       if (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < items.length) {
-        openSet.add(rawIdx);
+        itemLevels.set(rawIdx, "full");
       }
     }
   }
@@ -1052,7 +1121,7 @@ export function buildMaintainerApprovalCard(
       ...buildFoldableItemsElements({
         items,
         zoomLevel,
-        openSet,
+        itemLevels,
         basePayload,
       }),
     );
@@ -1108,16 +1177,14 @@ export function buildMaintainerApprovalCard(
   const isCjk = containsCjk(
     `${params.reviewSubmission?.title ?? ""} ${params.reviewSubmission?.goal ?? ""} ${items.map((i) => i.point).join(" ")}`,
   );
-  const anyUnfoldable =
-    zoomLevel !== "full" &&
-    items.some((i) => (zoomLevel === "points" ? i.hasMoreFromPoints : i.hasMoreFromBrief));
+  const anyCyclable = items.some((i) => i.hasMoreFromPoints);
 
   elements.push(
     buildApprovalActionRow({
       riskTier,
       overrideConfirmStep: params.overrideConfirmStep,
       isCjk,
-      showFoldHint: anyUnfoldable || openSet.size > 0,
+      showFoldHint: anyCyclable,
       basePayload,
     }),
   );

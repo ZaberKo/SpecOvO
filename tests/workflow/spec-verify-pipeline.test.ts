@@ -210,18 +210,35 @@ describe('Single-Worktree Per-Project Sandbox, Surviving Proof Artifacts & Revie
         'verify-csv',
         'acceptance',
       )!;
-      const unfoldRes = await session.handleCardAction({
+      const unfoldBriefRes = await session.handleCardAction({
         operator: { open_id: 'ou_member_1' },
         action: {
           value: {
             action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
             itemIndex: 0,
             zoomLevel: 'points',
-            openItems: [],
+            itemLevels: {},
           },
         },
       });
-      const unfoldedJson = JSON.stringify(unfoldRes.card?.data);
+      const briefJson = JSON.stringify(unfoldBriefRes.card?.data);
+      expect(briefJson).toContain('CLI CSV export writes UTF-8 rows');
+      expect(briefJson).toContain('Executed live node CLI against sample JSON');
+      expect(briefJson).not.toContain('node export-cli.js --input sample.json');
+      expect(briefJson).not.toContain(sb.feishu.uploadedImages[0]!.imgKey);
+
+      const unfoldFullRes = await session.handleCardAction({
+        operator: { open_id: 'ou_member_1' },
+        action: {
+          value: {
+            action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+            itemIndex: 0,
+            zoomLevel: 'points',
+            itemLevels: { '0': 'brief' },
+          },
+        },
+      });
+      const unfoldedJson = JSON.stringify(unfoldFullRes.card?.data);
       expect(unfoldedJson).toContain('CLI CSV export writes UTF-8 rows');
       expect(unfoldedJson).toContain('node export-cli.js --input sample.json');
       expect(unfoldedJson).toContain(sb.feishu.uploadedImages[0]!.imgKey);

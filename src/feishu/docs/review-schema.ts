@@ -38,9 +38,6 @@ export interface ReviewFoldItem {
 export interface ReviewSubmission {
   readonly title: string;
   readonly goal: string;
-  readonly outOfScope?: readonly string[];
-  readonly removedOrBreaking?: readonly string[];
-  readonly revisionDeltas?: readonly string[];
   readonly blockingFindings?: readonly string[];
   readonly items: readonly ReviewFoldItem[];
 }
@@ -658,9 +655,6 @@ export function parseReviewMarkdown(
   return {
     title,
     goal,
-    ...(outOfScope.length > 0 ? { outOfScope } : {}),
-    ...(removedOrBreaking.length > 0 ? { removedOrBreaking } : {}),
-    ...(revisionDeltas.length > 0 ? { revisionDeltas } : {}),
     ...(blockingFindings.length > 0 ? { blockingFindings } : {}),
     items,
   };
@@ -706,9 +700,6 @@ export function serializeReviewMarkdown(submission: ReviewSubmission): string {
     }
   };
 
-  writeList("outOfScope", submission.outOfScope);
-  writeList("removedOrBreaking", submission.removedOrBreaking);
-  writeList("revisionDeltas", submission.revisionDeltas);
   writeList("blocking", submission.blockingFindings);
   lines.push("---", "", submission.goal.trim(), "");
 

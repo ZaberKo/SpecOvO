@@ -320,21 +320,7 @@ export class ApprovalLifecycleManager {
       allowedRootDirs: [artifactsDir, artifactsRootDir, worktreeDir, os.tmpdir(), '/tmp'],
     });
 
-    const isCjk = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/.test(
-      `${uploadedSubmission.title} ${uploadedSubmission.goal}`,
-    );
-    const normalizedSubmission: ReviewSubmission =
-      round >= 2 &&
-      (!uploadedSubmission.revisionDeltas || uploadedSubmission.revisionDeltas.length === 0)
-        ? {
-            ...uploadedSubmission,
-            revisionDeltas: [
-              isCjk
-                ? `按话题讨论更新（第 ${round} 轮）`
-                : `Updated based on follow-up thread discussion (Round ${round}).`,
-            ],
-          }
-        : uploadedSubmission;
+    const normalizedSubmission: ReviewSubmission = uploadedSubmission;
 
     await atomicWriteFile(
       path.join(artifactsDir, `review-${phase}-r${round}.md`),
@@ -707,7 +693,7 @@ export class ApprovalLifecycleManager {
       action: actionKind,
       actionValue: params.actionValue ?? {},
       currentZoomLevel: 'points' satisfies ApprovalCardZoomLevel,
-      currentOpenItems: new Set<number>(),
+      items: reviewSubmission.items,
       itemCount: reviewSubmission.items.length,
     });
     const gate = approvalPhaseToGateKind(params.phase);
@@ -722,7 +708,7 @@ export class ApprovalLifecycleManager {
       revisionRound: params.round,
       reviewSubmission,
       zoomLevel: foldState.zoomLevel,
-      openItemIndices: [...foldState.openItems],
+      itemLevels: foldState.itemLevels,
       ...(params.supersededByRound !== undefined
         ? { supersededByRound: params.supersededByRound }
         : {}),

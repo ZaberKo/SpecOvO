@@ -1040,8 +1040,8 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
     });
 
     try {
-      // 1. Regular Member clicks item 1 (`.local-open`) and `[ Full ]` zoom on pre-restart Approval Card -> re-hydrates from review-plan-r1.md!
-      const toggleAfterRestart = await runtime2.handleCardAction({
+      // 1. Regular Member clicks item 1 twice (`Points -> Brief -> Full`) and `[ Full ]` zoom on pre-restart Approval Card -> re-hydrates from review-plan-r1.md!
+      const toggleBriefAfterRestart = await runtime2.handleCardAction({
         operator: { open_id: 'ou_member_1', name: 'Alice Member' },
         context: { open_message_id: planApprovalMsgId },
         action: {
@@ -1053,11 +1053,33 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
             action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
             itemIndex: 0,
             zoomLevel: 'points',
-            openItems: [],
+            itemLevels: {},
           },
         },
       });
-      expect(JSON.stringify(toggleAfterRestart.card?.data)).toContain(
+      const briefAfterRestartJson = JSON.stringify(toggleBriefAfterRestart.card?.data);
+      expect(briefAfterRestartJson).toContain(
+        'Allows per-item unfold and full TextFold zoom after daemon restart.',
+      );
+      expect(briefAfterRestartJson).not.toContain('review-plan-r1.md is written atomically');
+
+      const toggleFullAfterRestart = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_member_1', name: 'Alice Member' },
+        context: { open_message_id: planApprovalMsgId },
+        action: {
+          value: {
+            approvalSessionId: planApprovalSessionId,
+            projectId: 'restart-proj',
+            taskSlug: 'restart-plan',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+            itemIndex: 0,
+            zoomLevel: 'points',
+            itemLevels: { '0': 'brief' },
+          },
+        },
+      });
+      expect(JSON.stringify(toggleFullAfterRestart.card?.data)).toContain(
         'review-plan-r1.md is written atomically',
       );
 

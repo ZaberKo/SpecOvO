@@ -18,6 +18,7 @@ import {
   phaseDisplayTitle,
   resolveFoldItems,
   resolvePhaseAndGate,
+  ZOOM_LEVEL_RANK,
   type ApprovalCardZoomLevel,
   type ApprovalVerifiedWakeEvent,
   type FlaggedDecisionItem,
@@ -111,7 +112,7 @@ export class ApprovalCardsController {
   private readonly overrideStepByMaintainer = new Set<string>();
   private threadOverrideStep = false;
   private zoomLevel: ApprovalCardZoomLevel = "points";
-  private readonly localOpenItems = new Set<number>();
+  private readonly localItemLevels = new Map<number, ApprovalCardZoomLevel>();
   private supersededByRound?: number;
   private closedReason?: string;
   private resolution: GateApprovalResolution | null = null;
@@ -138,8 +139,26 @@ export class ApprovalCardsController {
     return this.zoomLevel;
   }
 
+  getItemLevels(): Record<number, ApprovalCardZoomLevel> {
+    const out: Record<number, ApprovalCardZoomLevel> = {};
+    for (const idx of [...this.localItemLevels.keys()].sort((a, b) => a - b)) {
+      const lvl = this.localItemLevels.get(idx);
+      if (lvl && lvl !== this.zoomLevel) {
+        out[idx] = lvl;
+      }
+    }
+    return out;
+  }
+
   getLocalOpenItems(): number[] {
-    return [...this.localOpenItems].sort((a, b) => a - b);
+    const globalRank = ZOOM_LEVEL_RANK[this.zoomLevel];
+    const out: number[] = [];
+    for (const [idx, lvl] of this.localItemLevels.entries()) {
+      if (ZOOM_LEVEL_RANK[lvl] > globalRank) {
+        out.push(idx);
+      }
+    }
+    return out.sort((a, b) => a - b);
   }
 
   getResolution(): GateApprovalResolution | null {
@@ -216,7 +235,7 @@ export class ApprovalCardsController {
       return null;
     }
     this.zoomLevel = "points";
-    this.localOpenItems.clear();
+    this.localItemLevels.clear();
     this.supersededByRound = nextRound;
     return this.pushAllDispatchedCardsInPlace();
   }
@@ -226,7 +245,7 @@ export class ApprovalCardsController {
       return null;
     }
     this.zoomLevel = "points";
-    this.localOpenItems.clear();
+    this.localItemLevels.clear();
     this.closedReason = reason.trim() || "Closed — workflow advanced";
     return this.pushAllDispatchedCardsInPlace();
   }
@@ -317,18 +336,20 @@ export class ApprovalCardsController {
     // Global level switch (`[ Points ] [ Brief ] [ Full ]`) and per-item `.local-open` toggle
     // stay active both before and after `Approved` / `Closed` / `Superseded` resolution so
     // readers can continue inspecting folded items and inline verification screenshots.
+    const foldItems = resolveFoldItems(this.options);
     const foldUpdate = computeNextStatelessTextFoldView({
       action: actionKind,
       actionValue,
       currentZoomLevel: this.zoomLevel,
-      currentOpenItems: this.localOpenItems,
-      itemCount: resolveFoldItems(this.options).length,
+      currentItemLevels: this.localItemLevels,
+      items: foldItems,
+      itemCount: foldItems.length,
     });
     if (foldUpdate.handled) {
       this.zoomLevel = foldUpdate.zoomLevel;
-      this.localOpenItems.clear();
-      for (const idx of foldUpdate.openItems) {
-        this.localOpenItems.add(idx);
+      this.localItemLevels.clear();
+      for (const [idx, lvl] of foldUpdate.itemLevels.entries()) {
+        this.localItemLevels.set(idx, lvl);
       }
       return this.respondWithCurrentCard(isThreadMode, operatorId);
     }
@@ -561,7 +582,7 @@ export class ApprovalCardsController {
       riskTier: this.riskTier,
       ...(this.options.reviewSubmission ? { reviewSubmission: this.options.reviewSubmission } : {}),
       zoomLevel: this.zoomLevel,
-      openItemIndices: this.localOpenItems,
+      itemLevels: this.localItemLevels,
       ...(this.options.verdictSummary ? { verdictSummary: this.options.verdictSummary } : {}),
       ...(this.options.l1DecisionHeadlines
         ? { l1DecisionHeadlines: this.options.l1DecisionHeadlines }
@@ -590,7 +611,7 @@ export class ApprovalCardsController {
       riskTier: this.riskTier,
       ...(this.options.reviewSubmission ? { reviewSubmission: this.options.reviewSubmission } : {}),
       zoomLevel: this.zoomLevel,
-      openItemIndices: this.localOpenItems,
+      itemLevels: this.localItemLevels,
       ...(this.options.verdictSummary ? { verdictSummary: this.options.verdictSummary } : {}),
       ...(this.options.l1DecisionHeadlines
         ? { l1DecisionHeadlines: this.options.l1DecisionHeadlines }
@@ -685,7 +706,7 @@ export class ApprovalCardsController {
   }): Promise<CardKitV2Card> {
     const resolvedAt = this.nowIso();
     this.zoomLevel = "points";
-    this.localOpenItems.clear();
+    this.localItemLevels.clear();
     this.resolution = {
       gate: this.gate,
       phase: this.phase,
