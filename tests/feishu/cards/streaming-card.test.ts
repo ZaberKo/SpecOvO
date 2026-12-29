@@ -945,21 +945,21 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     });
     expect(imageCreateSpy).toHaveBeenCalledTimes(1);
 
-    // Initial card has strictly 1 top-level element: the top tinted-grey rounded inset progress box (`str_act_box`) wrapping `str_stop_row`
+    // Initial card has strictly 1 top-level element: borderless `str_stop_row` (no outer box, no dangling `<hr>` before content)
     const initialCard = mock.createdCards.get(started.cardId)!;
     assertValidCardV2Schema(initialCard);
     expect(initialCard.body.elements).toHaveLength(1);
     expect(initialCard.body.elements[0]).toMatchObject({
-      tag: "interactive_container",
-      element_id: "str_act_box",
-      background_style: "grey-50",
-      has_border: true,
-      border_color: "grey",
+      tag: "column_set",
+      element_id: "str_stop_row",
     });
-    expect(JSON.stringify(initialCard)).toContain('"element_id":"str_stop_row"');
-    expect(JSON.stringify(initialCard)).toContain("img_v3_0238_spinner_cached");
-    expect(JSON.stringify(initialCard)).toContain("Working…");
-    expect(JSON.stringify(initialCard)).toContain("str_stop_btn");
+    const initialJson = JSON.stringify(initialCard);
+    expect(initialJson).not.toContain("interactive_container");
+    expect(initialJson).not.toContain("str_act_hr");
+    expect(initialJson).toContain('"transparent":true');
+    expect(initialJson).toContain("img_v3_0238_spinner_cached");
+    expect(initialJson).toContain("Working…");
+    expect(initialJson).toContain("str_stop_btn");
 
     const streamsBeforeHiddenActivity = mock.streamedElements.length;
 
@@ -991,17 +991,36 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       content: "Internal reasoning hidden in viewer group",
       durationMs: 220,
     });
+    // Back-to-back completed thinking block coalesces into a single `✓ Thought` entry
+    await session.handleTurnEvent({
+      type: "thinking_start",
+      streamId: "s_hide_1b",
+      contentIndex: 0,
+    });
+    await session.handleTurnEvent({
+      type: "thinking_end",
+      streamId: "s_hide_1b",
+      contentIndex: 0,
+      content: "Second adjacent reasoning block",
+      durationMs: 90,
+    });
     await session.handleTurnEvent({
       type: "tool_start",
       toolCallId: "tc_hide_1",
       toolName: "bash",
-      arguments: { command: "git status --short" },
+      arguments: {
+        command:
+          'cd . && git status --short && specovo-bot stage apply --note "开始按变更包实现滑动翻页与手机端适配"',
+      },
     });
     await session.handleTurnEvent({
       type: "tool_end",
       toolCallId: "tc_hide_1",
       toolName: "bash",
-      arguments: { command: "git status --short" },
+      arguments: {
+        command:
+          'cd . && git status --short && specovo-bot stage apply --note "开始按变更包实现滑动翻页与手机端适配"',
+      },
       outputText: "M src/app.ts",
       isError: false,
       durationMs: 35,
@@ -1049,14 +1068,17 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(
       duringFifthStep.body.elements.filter((el) => el.tag === "collapsible_panel"),
     ).toHaveLength(0);
-    // 5 total steps = 1 active on spinner (`web_search`) + 3 visible recent completed (`read`, `subagent_status (all)`, `bash` — wait: steps 2,3,4 = `bash`, `read`, `subagent_status (all)`) + `… 1 earlier step` (`Thought` scrolled off)!
+    // 5 coalesced steps = 1 active on spinner (`web_search`) + 3 visible recent completed (`bash`, `read`, `subagent_status (all)`) + `… 1 earlier step` (coalesced `Thought` scrolled off)!
     expect(duringFifthJson).toContain("… 1 earlier step");
-    expect(duringFifthJson).toContain("✓ bash");
-    expect(duringFifthJson).toContain("`git status --short`");
-    expect(duringFifthJson).toContain("`spec/OVERVIEW.md:1-40`");
-    expect(duringFifthJson).toContain("subagent_status (all)");
-    expect(duringFifthJson).toContain("web_search");
+    expect(duringFifthJson).toContain("✓ bash · git status --short &amp;&amp; specovo-bot stage apply");
+    expect(duringFifthJson).not.toContain("--note");
+    expect(duringFifthJson).not.toContain("cd .");
+    expect(duringFifthJson).toContain("✓ read · spec/OVERVIEW.md:1-40");
+    expect(duringFifthJson).toContain("✓ subagent_status (all)");
+    expect(duringFifthJson).toContain("web_search ·");
     expect(duringFifthJson).toContain("feishu cardkit 2.0");
+    // Zero inline-code backticks anywhere in compact progress rows
+    expect(duringFifthJson).not.toContain("`");
     // Tool outputs never appear in compact mode
     expect(duringFifthJson).not.toContain("M src/app.ts");
 
@@ -1084,8 +1106,13 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     });
     const liveDuringText = mock.updatedCards.get(started.cardId)?.at(-1)!;
     expect(JSON.stringify(liveDuringText)).toContain("Generating reply…");
-    expect(liveDuringText.body.elements[0]?.element_id).toBe("str_act_box");
-    expect(liveDuringText.body.elements[1]?.tag).toBe("markdown");
+    expect(liveDuringText.body.elements[0]?.element_id).toBe("str_wait_hst");
+    expect(liveDuringText.body.elements[1]?.element_id).toBe("str_stop_row");
+    expect(liveDuringText.body.elements[2]).toMatchObject({
+      tag: "hr",
+      element_id: "str_act_hr",
+    });
+    expect(liveDuringText.body.elements[3]?.tag).toBe("markdown");
     await session.handleTurnEvent({
       type: "text_end",
       streamId: "s_hide_2",
@@ -1147,17 +1174,24 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const liveDuringSubagent = mock.updatedCards.get(started.cardId)?.at(-1)!;
     assertValidCardV2Schema(liveDuringSubagent);
     const liveDuringSubagentJson = JSON.stringify(liveDuringSubagent);
-    // Top-level ordering: `str_act_box` sits at the VERY TOP (`elements[0]`), strictly ABOVE conversational text and `Subagent k9m2xp`!
-    expect(liveDuringSubagent.body.elements[0]?.element_id).toBe("str_act_box");
-    expect(liveDuringSubagent.body.elements[1]?.tag).toBe("markdown");
-    expect(liveDuringSubagent.body.elements[2]?.tag).toBe("collapsible_panel");
-    // Both the running Subagent's inner inset box (`sa_act_0` + `sa_wi_0`) AND the root top inset box (`str_act_box` + `str_wait_ico`) are rendered!
-    expect(liveDuringSubagentJson).toContain('"element_id":"sa_act_0"');
+    // Top-level ordering: borderless `[str_wait_hst, str_stop_row, str_act_hr]` sits at the VERY TOP, strictly ABOVE conversational text and `Subagent k9m2xp`!
+    expect(liveDuringSubagent.body.elements[0]?.element_id).toBe("str_wait_hst");
+    expect(liveDuringSubagent.body.elements[1]?.element_id).toBe("str_stop_row");
+    expect(liveDuringSubagent.body.elements[2]).toMatchObject({
+      tag: "hr",
+      element_id: "str_act_hr",
+    });
+    expect(liveDuringSubagent.body.elements[3]?.tag).toBe("markdown");
+    expect(liveDuringSubagent.body.elements[4]?.tag).toBe("collapsible_panel");
+    // Both the running Subagent's borderless inner ticker (`sa_wi_0`) AND the root top ticker (`str_wait_ico`) are rendered without extra boxes or backticks!
+    expect(liveDuringSubagentJson).not.toContain("interactive_container");
+    expect(liveDuringSubagentJson).not.toContain("`");
+    expect(liveDuringSubagentJson).toContain('"transparent":true');
     expect(liveDuringSubagentJson).toContain('"element_id":"sa_wi_0"');
     expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ico"');
-    expect(liveDuringSubagentJson).toContain("Waiting for Subagent");
-    expect(liveDuringSubagentJson).toContain("`k9m2xp`");
+    expect(liveDuringSubagentJson).toContain("Waiting for Subagent k9m2xp…");
     expect(liveDuringSubagentJson).toContain("send_message → Orchestrator");
+    expect(liveDuringSubagentJson).not.toContain("正在核查焦点恢复与抽屉互斥");
     expect(liveDuringSubagentJson).toContain("… 1 earlier step");
     expect(liveDuringSubagentJson).toContain(fullTaskPrompt);
 
@@ -1196,8 +1230,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     assertValidCardV2Schema(completedCard);
     const completedJson = JSON.stringify(completedCard);
     // All spinners, Stop button, and rolling Thinking/Tool inset boxes are gone; conversational text + collapsed Subagent dialogue remain!
-    expect(completedJson).not.toContain("str_act_box");
-    expect(completedJson).not.toContain("sa_act_0");
+    expect(completedJson).not.toContain("str_act_hr");
+    expect(completedJson).not.toContain("str_wait_hst");
+    expect(completedJson).not.toContain("str_stop_row");
     expect(completedJson).not.toContain("img_v3_0238_spinner_cached");
     expect(completedJson).not.toContain("Working…");
     expect(completedJson).not.toContain("Waiting for Subagent");
@@ -1337,14 +1372,18 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
         expect(firstEl.expanded).toBe(true);
         expect(firstEl.header.title.content).toContain("● Subagent r9k2mp · 全文检索深查 · Running…");
       } else {
-        expect(activeSubagentCard.body.elements[0]?.element_id).toBe("str_act_box");
-        const subagentEl = activeSubagentCard.body.elements[1] as CardKitV2CollapsiblePanel;
+        expect(activeSubagentCard.body.elements[0]?.element_id).toBe("str_stop_row");
+        expect(activeSubagentCard.body.elements[1]).toMatchObject({
+          tag: "hr",
+          element_id: "str_act_hr",
+        });
+        const subagentEl = activeSubagentCard.body.elements[2] as CardKitV2CollapsiblePanel;
         expect(subagentEl.tag).toBe("collapsible_panel");
         expect(subagentEl.element_id).toBe("sa_0");
         expect(subagentEl.expanded).toBe(true);
         expect(subagentEl.header.title.content).toContain("● Subagent r9k2mp · 全文检索深查 · Running…");
-        expect(activeSubagentCard.body.elements[2]?.element_id).toBe("txt_0");
-        expect(JSON.stringify(subagentEl)).toContain('"element_id":"sa_act_0"');
+        expect(activeSubagentCard.body.elements[3]?.element_id).toBe("txt_0");
+        expect(JSON.stringify(subagentEl)).not.toContain("interactive_container");
         expect(JSON.stringify(subagentEl)).toContain('"element_id":"sa_wi_0"');
       }
     }
@@ -1880,10 +1919,12 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(Buffer.byteLength(JSON.stringify(stressCard), "utf8")).toBeLessThanOrEqual(
       CARD_COALESCE_BYTE_THRESHOLD,
     );
-    expect(stressCard.body.elements[0]?.element_id).toBe("str_act_box");
-    const stressBodyBelowActivityBox = JSON.stringify(stressCard.body.elements.slice(1));
-    expect(stressBodyBelowActivityBox).not.toContain("SECRET_HIDDEN_THOUGHT_");
-    expect(stressBodyBelowActivityBox).not.toContain("SECRET_HIDDEN_TOOL_");
+    expect(stressCard.body.elements[0]?.element_id).toBe("str_wait_hst");
+    expect(stressCard.body.elements[1]?.element_id).toBe("str_stop_row");
+    expect(stressCard.body.elements[2]?.element_id).toBe("str_act_hr");
+    const stressBodyBelowActivity = JSON.stringify(stressCard.body.elements.slice(3));
+    expect(stressBodyBelowActivity).not.toContain("SECRET_HIDDEN_THOUGHT_");
+    expect(stressBodyBelowActivity).not.toContain("SECRET_HIDDEN_TOOL_");
     expect(JSON.stringify(stressCard)).not.toContain("SECRET_HIDDEN_THOUGHT_");
   });
 

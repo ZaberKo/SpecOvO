@@ -17,7 +17,7 @@ const SPINNER_DOT_RADIUS = 3.9;
  *   Light Mode (`#FFFFFF`) and Feishu Dark Mode (`#1F2329`) with zero matte halo.
  */
 const SPINNER_PALETTE: ReadonlyArray<readonly [number, number, number]> = [
-  [0, 0, 0], // 0: transparent
+  [255, 255, 255], // 0: transparent (white RGB matte prevents dark downscaling fringes)
   [99, 102, 241], // 1: #6366F1 (active head)
   [114, 117, 243], // 2: #7275F3
   [129, 140, 248], // 3: #818CF8
@@ -245,7 +245,7 @@ export async function ensureSpinnerImageKey(
       const imageKey = await uploadFeishuMessageImageBuffer({
         client,
         buffer: getSpinnerGifBuffer(),
-        label: "specovo-spinner.gif",
+        label: "specovo-spinner-v2.gif",
       });
       resolvedSpinnerKeyByClient.set(client, imageKey);
       return imageKey;

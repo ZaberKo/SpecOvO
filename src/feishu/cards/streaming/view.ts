@@ -21,7 +21,6 @@ import type {
 } from "../../types.js";
 import {
   assertValidCardV2Schema,
-  buildLinearContainer,
   countCardKitTagNodes,
   escapeCardMarkdownText,
   neutralizeNonFeishuMarkdownImages,
@@ -340,6 +339,7 @@ function buildSpinnerVisualElement(params: {
       tag: "img",
       element_id: params.elementId,
       img_key: cleanKey,
+      transparent: true,
       scale_type: "crop_center",
       size: "16px 16px",
       preview: false,
@@ -379,19 +379,128 @@ function buildStopButtonElement(
 
 export const MAX_COMPACT_RECENT_STEPS = 4;
 
-function sanitizeInlineCodeArg(raw: string): string {
-  const singleLine = raw.replace(/\s+/g, " ").replace(/`/g, "'").trim();
-  return clipSingleLine(singleLine, 70);
+const COMPACT_PROSE_FLAG_RE =
+  /\s+(?:--(?:note|message|summary|title|reason|prompt|body|description)|-m)(?:=|\s+)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)/g;
+
+function splitUnquotedShellChain(cmd: string): string[] {
+  const segments: string[] = [];
+  let buf = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (quote) {
+      buf += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < cmd.length) {
+        buf += cmd[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === "&" && cmd[i + 1] === "&") {
+      if (buf.trim()) {
+        segments.push(buf.trim());
+      }
+      buf = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      if (buf.trim()) {
+        segments.push(buf.trim());
+      }
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf.trim()) {
+    segments.push(buf.trim());
+  }
+  return segments;
+}
+
+function isTrivialSetupShellSegment(seg: string): boolean {
+  return (
+    /^cd(?:\s+\S+)?$/.test(seg) ||
+    seg === "pwd" ||
+    seg === "true" ||
+    seg === ":" ||
+    /^set\s+-[A-Za-z-]+/.test(seg)
+  );
+}
+
+/**
+ * Distills raw shell command strings for 1-line `showActivity: false` progress rows:
+ * strips trivial `cd`/`pwd`/`true`/`set -e` chain prefixes, heredocs, stderr redirects,
+ * and verbose `--note` / `-m` / `--message` prose flags, and collapses remaining long quotes.
+ */
+export function summarizeCompactBashCommand(raw: string): string {
+  const singleLine = raw
+    .split(/\r?\n/)[0]!
+    .replace(/<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!singleLine) {
+    return "";
+  }
+  const allSegments = splitUnquotedShellChain(singleLine);
+  const nonTrivial = allSegments.filter((seg) => !isTrivialSetupShellSegment(seg));
+  const chosen = nonTrivial.length > 0 ? nonTrivial : allSegments;
+
+  const cleanedSegments = chosen
+    .map((seg) => {
+      let s = seg
+        .replace(/\s+(?:2>&1|[12]?>\/dev\/null)\b/g, "")
+        .replace(COMPACT_PROSE_FLAG_RE, "")
+        .replace(/^(herdr\s+send\s+\S+)\s+(?:"[^"]*(?:"|$)|'[^']*(?:'|$)).*$/, "$1")
+        .replace(/"([^"]{22,})"(?=\s|$)/g, '"…"')
+        .replace(/'([^']{22,})'(?=\s|$)/g, "'…'")
+        .replace(/"[^"]{12,}(?:…|\.\.\.)?$/, '"…"')
+        .replace(/'[^']{12,}(?:…|\.\.\.)?$/, "'…'")
+        .trim();
+      s = s.replace(/\s+/g, " ");
+      return s;
+    })
+    .filter(Boolean);
+
+  return clipSingleLine(cleanedSegments.join(" && "), 56);
+}
+
+function sanitizeCompactPlainArg(raw: string, maxChars = 56): string {
+  const singleLine = raw.replace(/\s+/g, " ").trim();
+  return escapeCardMarkdownText(clipSingleLine(singleLine, maxChars));
 }
 
 function deriveCompactToolParts(step: StreamingToolBlock): {
   readonly label: string;
   readonly arg?: string;
 } {
+  const cleanToolName = step.toolName.trim();
+  if (
+    cleanToolName === "send_message" ||
+    step.compactToolLabel?.trim().startsWith("send_message")
+  ) {
+    if (step.compactToolLabel?.trim()) {
+      return { label: step.compactToolLabel.trim() };
+    }
+  }
   if (step.compactToolLabel?.trim()) {
+    const label = step.compactToolLabel.trim();
+    const rawArg = step.compactArg?.trim();
+    const distilledArg =
+      label === "bash" && rawArg ? summarizeCompactBashCommand(rawArg) : rawArg;
     return {
-      label: step.compactToolLabel.trim(),
-      ...(step.compactArg?.trim() ? { arg: step.compactArg.trim() } : {}),
+      label,
+      ...(distilledArg ? { arg: distilledArg } : {}),
     };
   }
   const stripped = step.title
@@ -399,7 +508,7 @@ function deriveCompactToolParts(step: StreamingToolBlock): {
     .replace(/\s*·\s*\d+(?:\.\d+)?(?:ms|s|m(?:\s*\d+s)?)$/, "")
     .trim();
   if (stripped.startsWith("$ ")) {
-    const cmd = stripped.slice(2).trim();
+    const cmd = summarizeCompactBashCommand(stripped.slice(2).trim());
     return {
       label: "bash",
       ...(cmd ? { arg: cmd } : {}),
@@ -414,18 +523,19 @@ function deriveCompactToolParts(step: StreamingToolBlock): {
         : rawTarget;
     return { label: `send_message → ${target}` };
   }
-  const cleanName = step.toolName.trim();
-  if (cleanName && stripped.startsWith(cleanName)) {
-    const rest = stripped.slice(cleanName.length).trim();
-    if (cleanName === "subagent_status" && (!rest || rest === "(all)")) {
+  if (cleanToolName && stripped.startsWith(cleanToolName)) {
+    const rest = stripped.slice(cleanToolName.length).trim();
+    if (cleanToolName === "subagent_status" && (!rest || rest === "(all)")) {
       return { label: "subagent_status (all)" };
     }
+    const distilledRest =
+      cleanToolName === "bash" && rest ? summarizeCompactBashCommand(rest) : rest;
     return {
-      label: cleanName,
-      ...(rest ? { arg: rest } : {}),
+      label: cleanToolName,
+      ...(distilledRest ? { arg: distilledRest } : {}),
     };
   }
-  return { label: cleanName || stripped || "tool" };
+  return { label: cleanToolName || stripped || "tool" };
 }
 
 function formatCompactStepMarkdown(
@@ -439,16 +549,16 @@ function formatCompactStepMarkdown(
   }
   const parts = deriveCompactToolParts(step);
   const safeLabel = escapeCardMarkdownText(parts.label);
-  const safeArg = parts.arg ? sanitizeInlineCodeArg(parts.arg) : "";
-  const argSpan = safeArg ? ` \`${safeArg}\`` : "";
+  const safeArg = parts.arg ? sanitizeCompactPlainArg(parts.arg) : "";
+  const summaryText = safeArg ? `${safeLabel} · ${safeArg}` : safeLabel;
 
   if (mode === "active") {
-    return `<font color='grey'>${safeLabel}</font>${argSpan}`;
+    return `<font color='grey'>${summaryText}</font>`;
   }
   if (step.status === "error") {
-    return `<font color='red'>✗ ${safeLabel}</font>${argSpan}`;
+    return `<font color='red'>✗ ${summaryText}</font>`;
   }
-  return `<font color='grey'>✓ ${safeLabel}</font>${argSpan}`;
+  return `<font color='grey'>✓ ${summaryText}</font>`;
 }
 
 /**
@@ -516,10 +626,10 @@ function buildWaitingActivityRow(params: {
 }
 
 /**
- * Builds the inner elements of the 4-line rolling live progress ticker for `showActivity === false`
- * (wrapped inside `buildCompactActivityInsetBox`):
+ * Builds the borderless 4-line rolling live progress ticker for `showActivity === false`:
  * - optional `<font color='grey'>… N earlier step(s)</font>` overflow counter,
- * - up to `MAX_COMPACT_RECENT_STEPS - 1` (`3`) recent non-expandable 1-line steps,
+ * - up to `MAX_COMPACT_RECENT_STEPS - 1` (`3`) recent non-expandable pill-free 1-line steps
+ *   (coalescing consecutive completed `Thinking` blocks into a single `✓ Thought` row),
  * - bottom horizontal spinning active row (`⟳ <active step>` + optional `[ Stop ]`).
  */
 function buildCompactRollingActivityElements(params: {
@@ -553,8 +663,18 @@ function buildCompactRollingActivityElements(params: {
       ? formatCompactStepMarkdown(steps[activeIdx]!, "active")
       : params.fallbackActiveMarkdown ?? "<font color='grey'>Working…</font>";
 
-  const priorSteps =
+  const rawPriorSteps =
     activeIdx >= 0 ? steps.filter((_, idx) => idx !== activeIdx) : steps;
+  const priorSteps: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
+  for (const step of rawPriorSteps) {
+    if (
+      step.kind === "thinking" &&
+      priorSteps.at(-1)?.kind === "thinking"
+    ) {
+      continue;
+    }
+    priorSteps.push(step);
+  }
   const maxHistoryRows = Math.max(1, MAX_COMPACT_RECENT_STEPS - 1);
   const visiblePrior = priorSteps.slice(-maxHistoryRows);
   const hiddenCount = priorSteps.length - visiblePrior.length;
@@ -591,50 +711,6 @@ function buildCompactRollingActivityElements(params: {
     }),
   );
   return out;
-}
-
-/**
- * Wraps `buildCompactRollingActivityElements` inside a subtle tinted-grey rounded inset
- * CardKit 2.0 `interactive_container` (`background_style: "grey-50"`, `border_color: "grey"`,
- * zero click `behaviors`) so live progress telemetry is visually separated from `Subagent`
- * panels and white-canvas conversational reply prose.
- */
-function buildCompactActivityInsetBox(params: {
-  readonly boxElementId: string;
-  readonly steps: readonly (StreamingThinkingBlock | StreamingToolBlock)[];
-  readonly historyElementId: string;
-  readonly rowElementId: string;
-  readonly iconElementId: string;
-  readonly textElementId: string;
-  readonly spinnerImgKey?: string;
-  readonly stopActionPayload?: Record<string, unknown>;
-  readonly fallbackActiveMarkdown?: string;
-  readonly cornerRadius?: string;
-  readonly padding?: string;
-}): CardKitV2NonFormElement {
-  const inner = buildCompactRollingActivityElements({
-    steps: params.steps,
-    historyElementId: params.historyElementId,
-    rowElementId: params.rowElementId,
-    iconElementId: params.iconElementId,
-    textElementId: params.textElementId,
-    spinnerImgKey: params.spinnerImgKey,
-    ...(params.stopActionPayload
-      ? { stopActionPayload: params.stopActionPayload }
-      : {}),
-    ...(params.fallbackActiveMarkdown
-      ? { fallbackActiveMarkdown: params.fallbackActiveMarkdown }
-      : {}),
-  });
-  return buildLinearContainer({
-    elementId: params.boxElementId,
-    backgroundStyle: "grey-50",
-    borderColor: "grey",
-    cornerRadius: params.cornerRadius ?? "8px",
-    padding: params.padding ?? "8px 12px",
-    verticalSpacing: "small",
-    elements: inner,
-  });
 }
 
 interface BlockRenderTuning {
@@ -814,12 +890,9 @@ function renderSubagentBlock(
       hasMiddleActivityElements = true;
     }
   } else if (isStreamingPhase && block.status === "running") {
-    const boxId = claimUniqueId(
-      alloc,
-      `sa_act_${saSuffix}`,
-      "sa_act",
-      () => alloc.subagentCounter++,
-    );
+    if (hasPromptElement) {
+      innerElements.push({ tag: "hr" });
+    }
     const histId = claimUniqueId(
       alloc,
       `sa_wh_${saSuffix}`,
@@ -845,16 +918,13 @@ function renderSubagentBlock(
       () => alloc.subagentCounter++,
     );
     innerElements.push(
-      buildCompactActivityInsetBox({
-        boxElementId: boxId,
+      ...buildCompactRollingActivityElements({
         steps: block.children,
         historyElementId: histId,
         rowElementId: rowId,
         iconElementId: iconId,
         textElementId: txtId,
         spinnerImgKey: tuning.spinnerImgKey,
-        cornerRadius: "6px",
-        padding: "6px 10px",
       }),
     );
     hasMiddleActivityElements = true;
@@ -1534,7 +1604,7 @@ export function buildStreamingReplyCard(
     if (runningSubagents.length === 1) {
       const sid = runningSubagents[0]!.subagentId.trim();
       fallbackActiveMarkdown = sid
-        ? `<font color='grey'>Waiting for Subagent</font> \`${sanitizeInlineCodeArg(sid)}\`<font color='grey'>…</font>`
+        ? `<font color='grey'>Waiting for Subagent ${sanitizeCompactPlainArg(sid, 24)}…</font>`
         : "<font color='grey'>Waiting for Subagent…</font>";
     } else if (runningSubagents.length > 1) {
       const ids = runningSubagents
@@ -1542,32 +1612,33 @@ export function buildStreamingReplyCard(
         .filter(Boolean);
       fallbackActiveMarkdown =
         ids.length > 0
-          ? `<font color='grey'>Waiting for ${runningSubagents.length} Subagents (</font>\`${sanitizeInlineCodeArg(ids.join(", "))}\`<font color='grey'>)…</font>`
+          ? `<font color='grey'>Waiting for ${runningSubagents.length} Subagents (${sanitizeCompactPlainArg(ids.join(", "), 40)})…</font>`
           : `<font color='grey'>Waiting for ${runningSubagents.length} Subagents…</font>`;
     }
 
-    topElements = [
-      buildCompactActivityInsetBox({
-        boxElementId: "str_act_box",
-        steps: rootActivitySteps,
-        historyElementId: "str_wait_hst",
-        rowElementId: "str_stop_row",
-        iconElementId: "str_wait_ico",
-        textElementId: "str_wait_txt",
-        spinnerImgKey: state.spinnerImgKey,
-        ...(includeStopButton && state.stopActionPayload
-          ? { stopActionPayload: state.stopActionPayload }
-          : {}),
-        fallbackActiveMarkdown,
-        cornerRadius: "8px",
-        padding: "8px 12px",
-      }),
-    ];
+    topElements = buildCompactRollingActivityElements({
+      steps: rootActivitySteps,
+      historyElementId: "str_wait_hst",
+      rowElementId: "str_stop_row",
+      iconElementId: "str_wait_ico",
+      textElementId: "str_wait_txt",
+      spinnerImgKey: state.spinnerImgKey,
+      ...(includeStopButton && state.stopActionPayload
+        ? { stopActionPayload: state.stopActionPayload }
+        : {}),
+      fallbackActiveMarkdown,
+    });
   } else if (includeStopButton && state.stopActionPayload) {
     footerElements = [buildStopActionRow(state.stopActionPayload)];
   }
 
-  const reservedChromeElements = [...topElements, ...footerElements];
+  const topDividerPlaceholder: CardKitV2Element[] =
+    topElements.length > 0 ? [{ tag: "hr", element_id: "str_act_hr" }] : [];
+  const reservedChromeElements = [
+    ...topElements,
+    ...topDividerPlaceholder,
+    ...footerElements,
+  ];
   const reservedFooterTagNodes = reservedChromeElements.reduce(
     (sum, el) => sum + countCardKitTagNodes(el),
     0,
@@ -1693,7 +1764,10 @@ export function buildStreamingReplyCard(
   }
 
   if (topElements.length > 0) {
-    elements = [...topElements, ...elements];
+    elements =
+      elements.length > 0
+        ? [...topElements, { tag: "hr", element_id: "str_act_hr" }, ...elements]
+        : [...topElements];
   }
   if (footerElements.length > 0) {
     elements.push(...footerElements);

@@ -487,6 +487,7 @@ export interface CardKitV2Img {
   element_id?: string;
   img_key: string;
   alt?: CardKitV2PlainText;
+  transparent?: boolean;
   scale_type?: "crop_center" | "crop_top" | "fit_horizontal";
   size?: string;
   preview?: boolean;
