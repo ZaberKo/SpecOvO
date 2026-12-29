@@ -475,9 +475,15 @@ export function createSpecovoWorkflowRuntime(
         turn.parentMessageId.trim() !== turn.messageId.trim() &&
         (turn.isNewThread || turn.parentMessageId.trim() !== turn.rootMessageId.trim()),
     );
+    const normalizedMsgType = turn.messageType?.trim().toLowerCase() ?? '';
+    const isFileOnlyTurnType =
+      normalizedMsgType === 'file' ||
+      (normalizedMsgType === 'post' &&
+        parsedTurnContent.attachments.length > 0 &&
+        parsedTurnContent.attachments.every((att) => att.sourceType === 'file'));
     const isStandaloneActiveThreadFileTurn =
       !turn.isNewThread &&
-      turn.messageType?.trim().toLowerCase() === 'file' &&
+      isFileOnlyTurnType &&
       parsedTurnContent.cleanText.trim().length === 0 &&
       !hasExplicitQuoteCandidate &&
       parsedTurnContent.attachments.length > 0;
@@ -552,34 +558,10 @@ export function createSpecovoWorkflowRuntime(
         if (!existingLedger || existingLedger.items.length === 0) {
           return undefined;
         }
-        options.store.clearThreadPendingFiles(project.name, turn.threadId);
         return existingLedger;
       });
     const queuedPendingFiles: readonly PendingThreadFileItem[] =
       consumedPendingLedger?.items ?? [];
-
-    const sealReceiptPromise: Promise<void> = consumedPendingLedger?.receiptCardId
-      ? sealQueuedFilesReceipt({
-          client: options.getClient(project.name),
-          receiptCardId: consumedPendingLedger.receiptCardId,
-          ...(consumedPendingLedger.receiptSequence !== undefined
-            ? { receiptSequence: consumedPendingLedger.receiptSequence }
-            : {}),
-          items: consumedPendingLedger.items,
-        }).then((sealedRes) => {
-          if (sealedRes.sealed && consumedPendingLedger.receiptMessageId) {
-            options.store.recordProjectBotCardSummary(
-              project.name,
-              consumedPendingLedger.receiptMessageId,
-              {
-                markdown: sealedRes.markdown,
-                senderName: botName,
-                kind: 'queued-files-receipt',
-              },
-            );
-          }
-        })
-      : Promise.resolve();
 
     const needsMultimodalAssembly =
       parsedTurnContent.attachments.length > 0 ||
@@ -697,27 +679,131 @@ export function createSpecovoWorkflowRuntime(
         ? effectiveUserInput
         : userInputToPlainText(effectiveUserInput);
 
-    const result = await gate.dispatchBoundThreadTurn({
-      project,
-      threadId: turn.threadId,
-      chatId: turn.chatId,
-      replyToMessageId: turn.messageId,
-      rootMessageId: turn.rootMessageId,
-      turnMessageId: turn.messageId,
-      envMessageId: turn.messageId,
-      senderId: turn.senderId,
-      ...(turn.senderName ? { senderName: turn.senderName } : {}),
-      messageText: effectiveMessageText,
-      ...(typeof effectiveUserInput !== 'string'
-        ? { messageContent: effectiveUserInput }
-        : {}),
-      origin: 'user',
-      initialStatus: 'Analyzing request...',
-      ...(task ? { task } : {}),
-      ensureHerdrIfActive: true,
-    });
+    if (consumedPendingLedger && consumedPendingLedger.items.length > 0) {
+      const consumedKeys = new Set(
+        consumedPendingLedger.items.map(
+          (item) => `${item.sourceMessageId}:${item.resourceKey}`,
+        ),
+      );
+      await withPendingFilesLock(pendingLockKey, async () => {
+        const currentLedger = options.store.readThreadPendingFiles(
+          project.name,
+          turn.threadId,
+          (msg) => options.logger?.warn(msg),
+        );
+        const remaining = (currentLedger?.items ?? []).filter(
+          (item) => !consumedKeys.has(`${item.sourceMessageId}:${item.resourceKey}`),
+        );
+        if (remaining.length === 0) {
+          options.store.clearThreadPendingFiles(project.name, turn.threadId);
+        } else {
+          options.store.writeThreadPendingFiles(project.name, turn.threadId, {
+            ...(currentLedger?.receiptMessageId
+              ? { receiptMessageId: currentLedger.receiptMessageId }
+              : {}),
+            ...(currentLedger?.receiptCardId
+              ? { receiptCardId: currentLedger.receiptCardId }
+              : {}),
+            ...(currentLedger?.receiptSequence !== undefined
+              ? { receiptSequence: currentLedger.receiptSequence }
+              : {}),
+            items: remaining,
+          });
+        }
+      });
+    }
 
-    await sealReceiptPromise;
+    let result: Awaited<ReturnType<typeof gate.dispatchBoundThreadTurn>>;
+    try {
+      result = await gate.dispatchBoundThreadTurn({
+        project,
+        threadId: turn.threadId,
+        chatId: turn.chatId,
+        replyToMessageId: turn.messageId,
+        rootMessageId: turn.rootMessageId,
+        turnMessageId: turn.messageId,
+        envMessageId: turn.messageId,
+        senderId: turn.senderId,
+        ...(turn.senderName ? { senderName: turn.senderName } : {}),
+        messageText: effectiveMessageText,
+        ...(typeof effectiveUserInput !== 'string'
+          ? { messageContent: effectiveUserInput }
+          : {}),
+        origin: 'user',
+        initialStatus: 'Analyzing request...',
+        ...(task ? { task } : {}),
+        ensureHerdrIfActive: true,
+      });
+    } catch (turnError) {
+      if (consumedPendingLedger && consumedPendingLedger.items.length > 0) {
+        const wasAdmitted = turn.messageId
+          ? await orchestrator
+              .hasAdmittedThreadRequest(project, turn.threadId, turn.messageId)
+              .catch(() => false)
+          : false;
+        if (!wasAdmitted) {
+          await withPendingFilesLock(pendingLockKey, async () => {
+            const currentLedger = options.store.readThreadPendingFiles(
+              project.name,
+              turn.threadId,
+              (msg) => options.logger?.warn(msg),
+            );
+            const restored = await mergePendingThreadFileItems(
+              consumedPendingLedger.items,
+              currentLedger?.items ?? [],
+            );
+            options.store.writeThreadPendingFiles(project.name, turn.threadId, {
+              ...(currentLedger?.receiptMessageId ?? consumedPendingLedger.receiptMessageId
+                ? {
+                    receiptMessageId:
+                      currentLedger?.receiptMessageId ??
+                      consumedPendingLedger.receiptMessageId,
+                  }
+                : {}),
+              ...(currentLedger?.receiptCardId ?? consumedPendingLedger.receiptCardId
+                ? {
+                    receiptCardId:
+                      currentLedger?.receiptCardId ?? consumedPendingLedger.receiptCardId,
+                  }
+                : {}),
+              ...((currentLedger?.receiptSequence ??
+                consumedPendingLedger.receiptSequence) !== undefined
+                ? {
+                    receiptSequence:
+                      currentLedger?.receiptSequence ??
+                      consumedPendingLedger.receiptSequence,
+                  }
+                : {}),
+              items: restored,
+            });
+          });
+        }
+      }
+      throw turnError;
+    }
+
+    if (consumedPendingLedger?.receiptCardId) {
+      await sealQueuedFilesReceipt({
+        client: options.getClient(project.name),
+        receiptCardId: consumedPendingLedger.receiptCardId,
+        ...(consumedPendingLedger.receiptSequence !== undefined
+          ? { receiptSequence: consumedPendingLedger.receiptSequence }
+          : {}),
+        items: consumedPendingLedger.items,
+      }).then((sealedRes) => {
+        if (sealedRes.sealed && consumedPendingLedger.receiptMessageId) {
+          options.store.recordProjectBotCardSummary(
+            project.name,
+            consumedPendingLedger.receiptMessageId,
+            {
+              markdown: sealedRes.markdown,
+              senderName: botName,
+              kind: 'queued-files-receipt',
+            },
+          );
+        }
+      });
+    }
 
     if (result.status === 'steered' || result.status === 'interrupted') {
       return;

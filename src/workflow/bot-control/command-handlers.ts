@@ -404,7 +404,7 @@ export async function readSafeReviewSubmissionFile(params: {
 
   if (!resolvedRealFile) {
     throw new Error(
-      'Review Markdown file must exist inside the project artifacts directory (projects/<project>/artifacts/), the workflow worktree, or /tmp.',
+      'Review Markdown file must exist inside the project artifacts directory ($SPECOVO_ARTIFACTS_DIR) or the workflow worktree.',
     );
   }
 

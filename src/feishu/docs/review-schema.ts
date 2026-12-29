@@ -255,7 +255,7 @@ function extractImagesFromLineOutsideCode(
             });
           } else if (/^(?:https?:|data:|javascript:|file:)/i.test(rawTarget)) {
             throw new Error(
-              `Invalid screenshot path "${rawTarget}": screenshots must be local files under $SPECOVO_ARTIFACTS_DIR, the workflow worktree, or /tmp.`,
+              `Invalid screenshot path "${rawTarget}": screenshots must be local files under $SPECOVO_ARTIFACTS_DIR or the workflow worktree.`,
             );
           } else {
             screenshots.push({
@@ -787,13 +787,30 @@ function yamlQuote(value: string): string {
   return JSON.stringify(value);
 }
 
+function isAmbiguousBodyGoal(goal: string): boolean {
+  if (goal.includes("\n")) {
+    return true;
+  }
+  return (
+    /^(?:#|---|>|[-*]\s+|\d+[.)]\s+|```|~~~)/.test(goal) ||
+    /^(?:\*\*)?(?:out\s+of\s+scope|不在范围内|removed|breaking|移除\/破坏性变更|破坏性变更|revision|本轮修改|修订说明|blocking|阻塞项)(?:\*\*)?\s*[:：]/i.test(
+      goal,
+    )
+  );
+}
+
 /**
  * Serializes a `ReviewSubmission` back into canonical point-first Markdown for
  * `projects/<project>/artifacts/<slug>/review-<phase>-r<round>.md` persistence and
  * stateless post-restart re-hydration (encoding uploaded `imgKey`s as `feishu-img://<imgKey>`).
  */
 export function serializeReviewMarkdown(submission: ReviewSubmission): string {
+  const cleanGoal = submission.goal.trim();
+  const putGoalInFrontmatter = isAmbiguousBodyGoal(cleanGoal);
   const lines: string[] = ["---", `title: ${yamlQuote(submission.title.trim())}`];
+  if (putGoalInFrontmatter) {
+    lines.push(`goal: ${yamlQuote(cleanGoal)}`);
+  }
 
   const writeList = (key: string, values?: readonly string[]): void => {
     if (!values || values.length === 0) {
@@ -809,7 +826,11 @@ export function serializeReviewMarkdown(submission: ReviewSubmission): string {
   };
 
   writeList("blocking", submission.blockingFindings);
-  lines.push("---", "", submission.goal.trim(), "");
+  if (putGoalInFrontmatter) {
+    lines.push("---", "");
+  } else {
+    lines.push("---", "", cleanGoal, "");
+  }
 
   submission.items.forEach((item, idx) => {
     const paragraphs = item.markdown.split(/\n{2,}/);

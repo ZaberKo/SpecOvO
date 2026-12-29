@@ -228,15 +228,15 @@ export class BwrapSandbox {
         if (feishuCfg.appSecretEnvVar) {
           appSecretEnvVar = feishuCfg.appSecretEnvVar;
         }
-        if (feishuCfg.reposDir) {
-          configuredReposDir = resolveReposDir(feishuCfg.reposDir, specovoHome);
-        }
+        configuredReposDir = resolveReposDir(feishuCfg.reposDir, specovoHome);
+      } else {
+        configuredReposDir = resolveReposDir(undefined, specovoHome);
       }
       for (const proj of store.listValidProjects()) {
         projectReposById.set(proj.name, proj.repoPath);
       }
     } catch {
-      // Optional store auto-discovery when SPECOVO_HOME has initialized configs.
+      configuredReposDir = configuredReposDir ?? resolveReposDir(undefined, specovoHome);
     }
 
     const snapshot: CachedSiblingDiscoverySnapshot = {

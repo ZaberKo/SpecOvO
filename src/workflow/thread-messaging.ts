@@ -735,7 +735,7 @@ export async function streamOrchestratorTurnInThread<
     if (info.messageId?.trim()) {
       advanceSessionCursorAtPath(threadCursorPath, {
         lastMessageId: info.messageId.trim(),
-        lastCreateTimeMs: Date.now(),
+        lastCreateTimeMs: Math.max(0, Date.now() - 2_000),
         ...(options.chatId?.trim() ? { chatId: options.chatId.trim() } : {}),
         ...(info.threadId?.trim() ? { feishuThreadId: info.threadId.trim() } : {}),
       });

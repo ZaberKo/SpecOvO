@@ -141,6 +141,7 @@ export class ProgressCardLifecycleManager {
     task: WorkflowState,
     anchor: string,
     persistedMessageId?: string,
+    initialChecklist?: ThreadProgressCardState['checklist'],
   ): ThreadProgressCardController {
     const controller = new ThreadProgressCardController({
       client: this.deps.getClient(projectId),
@@ -151,6 +152,9 @@ export class ProgressCardLifecycleManager {
         requesterId: task.requesterId,
         stage: task.stage,
         ...this.buildProgressCardMeta(projectId, task),
+        ...(initialChecklist && initialChecklist.length > 0
+          ? { checklist: initialChecklist }
+          : {}),
       },
       replyToMessageId: anchor,
       ...(task.progressCardId?.trim() ? { initialCardId: task.progressCardId.trim() } : {}),
@@ -211,13 +215,24 @@ export class ProgressCardLifecycleManager {
       });
       return undefined;
     }
+    const diskChecklist = isActiveChangeStage(task.stage)
+      ? await this.readWorktreeTasksChecklist(projectId, slug)
+      : [];
+    if (diskChecklist.length > 0) {
+      this.lastTasksChecklistSignature.set(
+        key,
+        this.buildChecklistSignature(diskChecklist),
+      );
+    }
     const controller = this.createProgressCardController(
       projectId,
       task,
       anchor,
       persistedMessageId,
+      diskChecklist,
     );
     const started = await controller.ensureStarted();
+    this.syncTasksPollingForStage(projectId, slug, task.stage);
     if (
       (started.cardId && task.progressCardId !== started.cardId) ||
       (started.messageId &&

@@ -232,8 +232,8 @@ export class GateWorkflowEngine {
       updateProgressCard: (projectId, slug, patch) =>
         this.progressLifecycle.updateProgressCard(projectId, slug, patch),
       syncTaskOutbound: (projectId, slug) => this.syncTaskOutbound(projectId, slug),
-      enqueueApprovalJob: (queues, projectId, slug, label, fn) =>
-        this.enqueueOnMap(queues, projectId, slug, label, fn),
+      enqueueApprovalJob: (_queues, projectId, slug, label, fn) =>
+        this.enqueueTaskJob(projectId, slug, label, fn),
       now: this.nowFn,
       logger: this.logger,
     });
@@ -260,6 +260,8 @@ export class GateWorkflowEngine {
       syncTaskOutbound: (projectId, slug) => this.syncTaskOutbound(projectId, slug),
       pruneTerminalAnchors: (projectId, slug, threadId) =>
         this.pruneTerminalAnchors(projectId, slug, threadId),
+      enqueueTaskJob: (projectId, slug, label, fn) =>
+        this.enqueueTaskJob(projectId, slug, label, fn),
       track: (promise) => this.track(promise),
       recordFailure: (projectId, slug, job, error) =>
         this.recordFailure(projectId, slug, job, error),
@@ -572,54 +574,69 @@ export class GateWorkflowEngine {
       );
     }
 
-    const nowIso = this.nowFn().toISOString();
-    const updated = this.store.updateWorkflowState(
+    return this.enqueueTaskJob(
       input.projectId,
       activeWf.slug,
-      (current) => ({
-        ...current,
-        stage: nextStage,
-        updatedAt: nowIso,
-      }),
-    );
+      `stage-${input.stageVerb}`,
+      async () => {
+        const latestWf = this.store.readWorkflowState(input.projectId, activeWf.slug);
+        if (!isActiveChangeStage(latestWf.stage)) {
+          throw new WorkflowError(
+            'INVALID_STAGE',
+            `Workflow "${activeWf.slug}" is already "${latestWf.stage}" and cannot advance to "${input.stageVerb}".`,
+          );
+        }
 
-    const exceptPhase: ApprovalPhase | undefined =
-      nextStage === 'plan_review'
-        ? 'plan'
-        : nextStage === 'outcome_review'
-          ? 'acceptance'
-          : undefined;
-    await this.approvalLifecycle.lockOpenApprovalCards(
-      input.projectId,
-      activeWf.slug,
-      `Closed — workflow advanced to ${input.stageVerb}`,
-      {
-        ...(exceptPhase ? { exceptPhase } : {}),
-        previousTask: activeWf,
+        const nowIso = this.nowFn().toISOString();
+        const updated = this.store.updateWorkflowState(
+          input.projectId,
+          activeWf.slug,
+          (current) => ({
+            ...current,
+            stage: nextStage,
+            updatedAt: nowIso,
+          }),
+        );
+
+        const exceptPhase: ApprovalPhase | undefined =
+          nextStage === 'plan_review'
+            ? 'plan'
+            : nextStage === 'outcome_review'
+              ? 'acceptance'
+              : undefined;
+        await this.approvalLifecycle.lockOpenApprovalCards(
+          input.projectId,
+          activeWf.slug,
+          `Closed — workflow advanced to ${input.stageVerb}`,
+          {
+            ...(exceptPhase ? { exceptPhase } : {}),
+            previousTask: latestWf,
+          },
+        );
+
+        if (
+          (nextStage === 'coding' || nextStage === 'verifying') &&
+          this.options.useHerdrSupervisor
+        ) {
+          const project = this.store.readProjectConfig(input.projectId);
+          await this.herdrLifecycle.ensureTaskHerdrController(project, updated);
+        }
+
+        const checklist = await this.progressLifecycle.readWorktreeTasksChecklist(
+          input.projectId,
+          activeWf.slug,
+        );
+        const trimmedNote = input.note?.trim();
+        await this.progressLifecycle.updateProgressCard(input.projectId, activeWf.slug, {
+          stage: nextStage,
+          ...(nextStage !== 'blocked' ? { errorSummary: undefined } : {}),
+          ...(trimmedNote !== undefined ? { currentAction: trimmedNote || undefined } : {}),
+          ...(checklist.length > 0 ? { checklist } : {}),
+        });
+        await this.syncTaskOutbound(input.projectId, activeWf.slug);
+        return updated;
       },
     );
-
-    if (
-      (nextStage === 'coding' || nextStage === 'verifying') &&
-      this.options.useHerdrSupervisor
-    ) {
-      const project = this.store.readProjectConfig(input.projectId);
-      await this.herdrLifecycle.ensureTaskHerdrController(project, updated);
-    }
-
-    const checklist = await this.progressLifecycle.readWorktreeTasksChecklist(
-      input.projectId,
-      activeWf.slug,
-    );
-    const trimmedNote = input.note?.trim();
-    await this.progressLifecycle.updateProgressCard(input.projectId, activeWf.slug, {
-      stage: nextStage,
-      ...(nextStage !== 'blocked' ? { errorSummary: undefined } : {}),
-      ...(trimmedNote !== undefined ? { currentAction: trimmedNote || undefined } : {}),
-      ...(checklist.length > 0 ? { checklist } : {}),
-    });
-    await this.syncTaskOutbound(input.projectId, activeWf.slug);
-    return updated;
   }
 
   // ---------------------------------------------------------------------------

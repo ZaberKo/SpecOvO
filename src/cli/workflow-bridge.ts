@@ -400,7 +400,8 @@ export function createDaemonWorkflowHandlers(
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
     await botControl.start();
-
+    let initSucceeded = false;
+    try {
     const effectiveDashboard: ProjectDashboardPort = options.dashboard ?? dashboardController;
     const memberNameCache = new FeishuChatMemberNameCache();
     const resolveMemberName =
@@ -493,7 +494,7 @@ export function createDaemonWorkflowHandlers(
       logger: createWorkflowLoggerAdapter(ctx.logger),
     });
 
-    return {
+    const handlersResult: SpecovoWorkflowHandlers = {
       onOrchestratorTurn: async (turn) => {
         refreshConfiguredModels();
         await runtime.handleRoutedTurn(turn);
@@ -634,5 +635,12 @@ export function createDaemonWorkflowHandlers(
         await runtime.dispose();
       },
     };
+    initSucceeded = true;
+    return handlersResult;
+    } finally {
+      if (!initSucceeded) {
+        await botControl.close().catch(() => undefined);
+      }
+    }
   };
 }

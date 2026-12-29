@@ -446,6 +446,7 @@ async function paginateOfflineWatermarkMessages(params: {
     | { readonly accepted: boolean; readonly senderName?: string };
 }): Promise<{
   readonly fastForwarded: boolean;
+  readonly pollFailed: boolean;
   readonly orderedEntries: readonly AcceptedOfflineMessageEntry[];
   readonly newestSeenItem?: SeenWatermarkHeadItem;
 }> {
@@ -478,7 +479,7 @@ async function paginateOfflineWatermarkMessages(params: {
     } catch (error) {
       params.onFastForwardError(error);
     }
-    return { fastForwarded: true, orderedEntries: [] };
+    return { fastForwarded: true, pollFailed: false, orderedEntries: [] };
   }
 
   const cursor = params.cursor;
@@ -486,6 +487,7 @@ async function paginateOfflineWatermarkMessages(params: {
   let newestSeenItem: SeenWatermarkHeadItem | undefined;
   let pageToken: string | undefined;
   let reachedWatermark = false;
+  let pollFailed = false;
 
   for (let page = 0; page < MAX_CATCHUP_PAGES && !reachedWatermark; page += 1) {
     let listRes: FeishuMessageListResponse;
@@ -501,6 +503,7 @@ async function paginateOfflineWatermarkMessages(params: {
         },
       });
     } catch (error) {
+      pollFailed = true;
       params.onPollError(error);
       break;
     }
@@ -520,7 +523,7 @@ async function paginateOfflineWatermarkMessages(params: {
         undefined,
         params.nowMs,
       );
-      if (msgId === cursor.lastMessageId || itemTimeMs < cursor.lastCreateTimeMs) {
+      if (msgId === cursor.lastMessageId || itemTimeMs + 2_000 < cursor.lastCreateTimeMs) {
         reachedWatermark = true;
         break;
       }
@@ -603,6 +606,7 @@ async function paginateOfflineWatermarkMessages(params: {
 
   return {
     fastForwarded: false,
+    pollFailed,
     orderedEntries,
     ...(newestSeenItem ? { newestSeenItem } : {}),
   };
@@ -733,27 +737,29 @@ async function pollBoundThreadOfflineMessages(params: {
     );
   }
 
-  if (latestUser) {
-    params.store.advanceThreadCursor(params.project.name, params.threadId, {
-      lastMessageId: latestUser.message.messageId,
-      lastCreateTimeMs: latestUser.createTimeMs,
-      chatId: params.project.chatId,
-      ...(discoveredOmt ? { feishuThreadId: discoveredOmt } : {}),
-    });
-  } else if (pageResult.newestSeenItem) {
-    params.store.advanceThreadCursor(params.project.name, params.threadId, {
-      lastMessageId: pageResult.newestSeenItem.messageId,
-      lastCreateTimeMs: pageResult.newestSeenItem.createTimeMs,
-      chatId: params.project.chatId,
-      ...(discoveredOmt ? { feishuThreadId: discoveredOmt } : {}),
-    });
-  } else if (discoveredOmt && discoveredOmt !== cursor.feishuThreadId) {
-    params.store.advanceThreadCursor(params.project.name, params.threadId, {
-      lastMessageId: cursor.lastMessageId,
-      lastCreateTimeMs: cursor.lastCreateTimeMs,
-      chatId: params.project.chatId,
-      feishuThreadId: discoveredOmt,
-    });
+  if (!pageResult.pollFailed) {
+    if (latestUser) {
+      params.store.advanceThreadCursor(params.project.name, params.threadId, {
+        lastMessageId: latestUser.message.messageId,
+        lastCreateTimeMs: latestUser.createTimeMs,
+        chatId: params.project.chatId,
+        ...(discoveredOmt ? { feishuThreadId: discoveredOmt } : {}),
+      });
+    } else if (pageResult.newestSeenItem) {
+      params.store.advanceThreadCursor(params.project.name, params.threadId, {
+        lastMessageId: pageResult.newestSeenItem.messageId,
+        lastCreateTimeMs: pageResult.newestSeenItem.createTimeMs,
+        chatId: params.project.chatId,
+        ...(discoveredOmt ? { feishuThreadId: discoveredOmt } : {}),
+      });
+    } else if (discoveredOmt && discoveredOmt !== cursor.feishuThreadId) {
+      params.store.advanceThreadCursor(params.project.name, params.threadId, {
+        lastMessageId: cursor.lastMessageId,
+        lastCreateTimeMs: cursor.lastCreateTimeMs,
+        chatId: params.project.chatId,
+        feishuThreadId: discoveredOmt,
+      });
+    }
   }
 
   const isStandaloneOfflineBareFileEntry = (
@@ -1039,18 +1045,20 @@ async function pollAdminDmOfflineMessages(params: {
   }
 
   const latestUser = pageResult.orderedEntries.at(-1);
-  if (latestUser) {
-    params.store.advanceDmCursor(params.openId, {
-      lastMessageId: latestUser.message.messageId,
-      lastCreateTimeMs: latestUser.createTimeMs,
-      chatId,
-    });
-  } else if (pageResult.newestSeenItem) {
-    params.store.advanceDmCursor(params.openId, {
-      lastMessageId: pageResult.newestSeenItem.messageId,
-      lastCreateTimeMs: pageResult.newestSeenItem.createTimeMs,
-      chatId,
-    });
+  if (!pageResult.pollFailed) {
+    if (latestUser) {
+      params.store.advanceDmCursor(params.openId, {
+        lastMessageId: latestUser.message.messageId,
+        lastCreateTimeMs: latestUser.createTimeMs,
+        chatId,
+      });
+    } else if (pageResult.newestSeenItem) {
+      params.store.advanceDmCursor(params.openId, {
+        lastMessageId: pageResult.newestSeenItem.messageId,
+        lastCreateTimeMs: pageResult.newestSeenItem.createTimeMs,
+        chatId,
+      });
+    }
   }
 
   return {

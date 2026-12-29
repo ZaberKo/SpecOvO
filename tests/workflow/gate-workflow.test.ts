@@ -3572,4 +3572,142 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       await runtime3.dispose();
     }
   }, 25_000);
+
+  it('rejects zero-commit merged finish, resolves exact landed merge commit SHA when target branch advances, preserves post-restart revisionRound, and round-trips ambiguous goal prefixes', async () => {
+    // 1. Ambiguous goal prefix round-trip in serializeReviewMarkdown
+    const { serializeReviewMarkdown } = await import('../../src/feishu/docs/review-schema.js');
+    const serializedSpecialGoal = serializeReviewMarkdown({
+      title: 'Special Goal Prefix',
+      goal: '1. Keep 100% compatibility with existing REST payloads while removing dead shims.',
+      items: [
+        {
+          index: 1,
+          markdown: 'Validate payload schema. Reject unknown keys. Emit structured diagnostics.',
+          point: 'Validate payload schema.',
+          secondSentence: 'Reject unknown keys.',
+          restAfterPoint: 'Reject unknown keys. Emit structured diagnostics.',
+          hasMoreFromPoints: true,
+          hasMoreFromBrief: true,
+        },
+      ],
+    });
+    const reparsedSpecialGoal = parseReviewMarkdown(serializedSpecialGoal, {
+      allowResolvedImageKeys: true,
+    });
+    expect(reparsedSpecialGoal.goal).toBe(
+      '1. Keep 100% compatibility with existing REST payloads while removing dead shims.',
+    );
+    expect(reparsedSpecialGoal.items).toHaveLength(1);
+
+    // 2. Zero-commit merged finish rejection + exact landed merge commit SHA resolution + post-restart revisionRound
+    const sb = await createWorkflowTestSandbox({
+      projectId: 'closeout-proj',
+      baseBranch: 'dev',
+      initialized: true,
+      maintainers: ['ou_maint_a'],
+      members: ['ou_member_1'],
+    });
+    const runtime1 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+    try {
+      await runtime1.gate.startWorkflowIntake({
+        projectId: 'closeout-proj',
+        slug: 'zero-commit-check',
+        threadId: 'omt_zero_1',
+        rootMessageId: 'om_zero_root_1',
+        requesterId: 'ou_member_1',
+      });
+
+      // Advance target branch `dev` with a teammate commit while workflow has zero commits:
+      // merged finish MUST fail instead of hijacking target branch HEAD!
+      await fs.writeFile(
+        path.join(sb.targetRepoPath, 'early-teammate.txt'),
+        'early teammate commit\n',
+        'utf8',
+      );
+      await runGit(sb.targetRepoPath, ['add', 'early-teammate.txt']);
+      await runGit(sb.targetRepoPath, ['commit', '-m', 'chore: early teammate commit']);
+
+      await expect(
+        runtime1.gate.finishWorkflow({
+          projectId: 'closeout-proj',
+          slug: 'zero-commit-check',
+          operatorId: 'ou_member_1',
+          targetBranch: 'dev',
+        }),
+      ).rejects.toThrow(/no new commits beyond base/i);
+
+      // Publish R1 plan, advance to apply, then simulate daemon restart and re-plan -> MUST be R2!
+      const r1 = await runtime1.gate.submitApprovalCard({
+        projectId: 'closeout-proj',
+        slug: 'zero-commit-check',
+        phase: 'plan',
+        replyToMessageId: 'om_zero_root_1',
+        submission: parseReviewMarkdown(
+          '# Plan R1\n\nInitial plan summary.\n\n1. Add feature flag. Keep default safe. Add unit test.',
+        ),
+      });
+      expect(r1.round).toBe(1);
+      await runtime1.gate.setWorkflowStage({
+        projectId: 'closeout-proj',
+        slug: 'zero-commit-check',
+        senderId: 'ou_member_1',
+        threadId: 'omt_zero_1',
+        stageVerb: 'apply',
+      });
+    } finally {
+      await runtime1.dispose();
+    }
+
+    const runtime2 = createSpecovoWorkflowRuntime({
+      store: sb.store,
+      getClient: () => sb.feishu.client,
+      models: sb.models,
+      bashExecutor: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    });
+    try {
+      const r2 = await runtime2.gate.submitApprovalCard({
+        projectId: 'closeout-proj',
+        slug: 'zero-commit-check',
+        phase: 'plan',
+        replyToMessageId: 'om_zero_root_1',
+        submission: parseReviewMarkdown(
+          '# Plan R2\n\nRevised plan summary.\n\n1. Add feature flag v2. Keep default safe. Add unit test.',
+        ),
+      });
+      expect(r2.round).toBe(2);
+
+      // Commit on workflow worktree, merge --no-ff onto dev (recording mergeCommitSha),
+      // then push an UNRELATED teammate commit onto dev before calling finishWorkflow!
+      const wt = runtime2.worktreeManager.getWorktreePath('closeout-proj', 'zero-commit-check');
+      await fs.writeFile(path.join(wt, 'feature.txt'), 'landed feature\n', 'utf8');
+      await runGit(wt, ['add', 'feature.txt']);
+      await runGit(wt, ['commit', '-m', 'feat: landed feature']);
+
+      await runGit(sb.targetRepoPath, ['merge', '--no-ff', 'specovo/zero-commit-check', '-m', 'Merge zero-commit-check']);
+      const exactMergeSha = (await runGit(sb.targetRepoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+
+      await fs.writeFile(path.join(sb.targetRepoPath, 'teammate.txt'), 'unrelated teammate commit\n', 'utf8');
+      await runGit(sb.targetRepoPath, ['add', 'teammate.txt']);
+      await runGit(sb.targetRepoPath, ['commit', '-m', 'chore: unrelated teammate commit']);
+      const newerDevHead = (await runGit(sb.targetRepoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+      expect(newerDevHead).not.toBe(exactMergeSha);
+
+      const finished = await runtime2.gate.finishWorkflow({
+        projectId: 'closeout-proj',
+        slug: 'zero-commit-check',
+        operatorId: 'ou_member_1',
+        targetBranch: 'dev',
+      });
+      expect(finished.stage).toBe('merged');
+      // MUST record exactMergeSha, NOT newerDevHead!
+      expect(finished.codeCommitSha).toBe(exactMergeSha);
+    } finally {
+      await runtime2.dispose();
+    }
+  }, 25_000);
 });

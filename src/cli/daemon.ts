@@ -355,10 +355,13 @@ export class SpecovoDaemon {
       await this.recoverDurableSessions(this.context);
       this.seedActiveThreadsOnGateway(this.gateway);
       await this.startProjectGateways(this.gateway);
+      this.installSignalHandlers();
       await this.recoverProgressHeartbeats(this.context);
       await this.handlers.onStarted?.(this.context);
 
-      this.installSignalHandlers();
+      if (this.phase !== 'starting') {
+        return;
+      }
       this.phase = 'running';
       this.publishStatus('running');
       this.startStatusRefresh();

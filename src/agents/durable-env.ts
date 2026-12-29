@@ -816,6 +816,7 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
         await fsp.rm(created, { recursive: true, force: true }).catch(() => undefined);
         return verifiedCreated;
       }
+      this.createdTempDirs.add(verifiedCreated.value);
       return ok(verifiedCreated.value);
     } catch (cause) {
       return err(
@@ -873,8 +874,15 @@ export class SandboxedDurableExecutionEnv implements ExecutionEnv {
     }
   }
 
-  public cleanup(context: Context): Promise<void> {
-    return this.delegate.cleanup(context);
+  private readonly createdTempDirs = new Set<string>();
+
+  public async cleanup(context: Context): Promise<void> {
+    const dirs = [...this.createdTempDirs];
+    this.createdTempDirs.clear();
+    await Promise.all(
+      dirs.map((dir) => fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined)),
+    );
+    await this.delegate.cleanup(context);
   }
 }
 

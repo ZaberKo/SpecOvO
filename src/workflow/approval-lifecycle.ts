@@ -259,9 +259,12 @@ export class ApprovalLifecycleManager {
     const gate = approvalPhaseToGateKind(phase);
     const stage: WorkflowStage = phase === 'plan' ? 'plan_review' : 'outcome_review';
     const gateKey = this.gateKey(project.name, input.slug, gate);
-    const prevRound =
-      this.lastRoundByGate.get(gateKey) ??
-      (task.stage === stage && task.revisionRound > 0 ? task.revisionRound : 0);
+    const savedRound = await this.findHighestSavedRound(project.name, input.slug, phase);
+    const prevRound = Math.max(
+      this.lastRoundByGate.get(gateKey) ?? 0,
+      task.stage === stage && task.revisionRound > 0 ? task.revisionRound : 0,
+      savedRound,
+    );
     const round = prevRound + 1;
 
     // 1. Auto-supersede any prior unapproved Approval Card in this workflow thread (including across daemon restarts).
@@ -388,6 +391,18 @@ export class ApprovalLifecycleManager {
       }
     }
 
+    // 4. Re-verify active workflow state after async uploads/card creation before mutating disk.
+    const latestBeforeWrite = this.deps.store.readWorkflowState(project.name, input.slug);
+    if (!isActiveChangeStage(latestBeforeWrite.stage)) {
+      await controller
+        .markSuperseded(`Closed — workflow is ${latestBeforeWrite.stage}`)
+        .catch(() => undefined);
+      throw new WorkflowError(
+        'INVALID_STAGE',
+        `Workflow "${input.slug}" became "${latestBeforeWrite.stage}" while publishing the approval card.`,
+      );
+    }
+
     const session: ApprovalSessionRecord = {
       id: sessionId,
       projectId: project.name,
@@ -401,7 +416,7 @@ export class ApprovalLifecycleManager {
     this.activeSessionByGate.set(gateKey, sessionId);
     this.lastRoundByGate.set(gateKey, round);
 
-    // 4. Persist portable `WorkflowState` (without creating per-round Review Cloud Doc tokens).
+    // 5. Persist portable `WorkflowState` (without creating per-round Review Cloud Doc tokens).
     const recordKey = gateRecordKey(gate);
     const nowIso = this.deps.now().toISOString();
     this.deps.store.updateWorkflowState(project.name, input.slug, (current) => {

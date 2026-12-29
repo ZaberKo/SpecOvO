@@ -59,6 +59,12 @@ export interface CloseoutLifecycleDeps {
   readonly isProjectMemberOrMaintainer: (projectId: string, openId: string) => boolean;
   readonly syncTaskOutbound: (projectId: string, slug: string) => Promise<void>;
   readonly pruneTerminalAnchors: (projectId: string, slug: string, threadId: string) => void;
+  readonly enqueueTaskJob: <T>(
+    projectId: string,
+    slug: string,
+    label: string,
+    fn: () => Promise<T>,
+  ) => Promise<T>;
   readonly track: <T>(promise: Promise<T>) => Promise<T>;
   readonly recordFailure: (
     projectId: string,
@@ -81,10 +87,11 @@ function errorMessage(error: unknown): string {
  */
 export class CloseoutLifecycleManager {
   private readonly deps: CloseoutLifecycleDeps;
-  private readonly projectMergeMutex = new KeyedAsyncMutex();
+  private readonly projectMergeMutex: KeyedAsyncMutex;
 
   public constructor(deps: CloseoutLifecycleDeps) {
     this.deps = deps;
+    this.projectMergeMutex = deps.merger.projectMutex ?? new KeyedAsyncMutex();
   }
 
   private assertAuthorizedProjectMember(
@@ -174,6 +181,49 @@ export class CloseoutLifecycleManager {
     return false;
   }
 
+  private async resolveLandedWorkflowCommitSha(params: {
+    readonly repoPath: string;
+    readonly workflowTipSha: string;
+    readonly targetCheckSha: string;
+  }): Promise<string> {
+    const { repoPath, workflowTipSha, targetCheckSha } = params;
+    if (workflowTipSha === targetCheckSha) {
+      return workflowTipSha;
+    }
+
+    const mergesRes = await runGit(
+      repoPath,
+      [
+        'rev-list',
+        '--ancestry-path',
+        '--merges',
+        '--reverse',
+        `${workflowTipSha}..${targetCheckSha}`,
+      ],
+      { allowFailure: true },
+    );
+    if (mergesRes.exitCode === 0) {
+      const oldestMerge = mergesRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean);
+      if (oldestMerge) {
+        return oldestMerge;
+      }
+    }
+
+    const ancRes = await runGit(
+      repoPath,
+      ['merge-base', '--is-ancestor', workflowTipSha, targetCheckSha],
+      { allowFailure: true },
+    );
+    if (ancRes.exitCode === 0) {
+      return workflowTipSha;
+    }
+
+    return targetCheckSha;
+  }
+
   public async finishWorkflow(input: {
     projectId: string;
     slug: string;
@@ -186,7 +236,8 @@ export class CloseoutLifecycleManager {
     assertSafeIdentifier(input.projectId, 'projectId');
     assertSafeIdentifier(input.slug, 'slug');
 
-    return this.projectMergeMutex.runExclusive(input.projectId, async () => {
+    return this.deps.enqueueTaskJob(input.projectId, input.slug, 'finish', () =>
+      this.projectMergeMutex.runExclusive(input.projectId, async () => {
       const project = this.deps.store.readProjectConfig(input.projectId);
       const task = this.deps.store.readWorkflowState(project.name, input.slug);
 
@@ -361,13 +412,27 @@ export class CloseoutLifecycleManager {
         );
       }
 
-      const resolvedCommitSha =
+      const fallbackHeadSha =
         explicitCommitSha ||
         targetBranchHeadSha ||
         (await getRefSha(project.repoPath, 'HEAD')) ||
         undefined;
 
-      const targetCheckSha = targetBranchHeadSha || resolvedCommitSha;
+      const targetCheckSha = targetBranchHeadSha || fallbackHeadSha;
+      if (
+        task.codeBaseSha?.trim() &&
+        workflowTipSha &&
+        workflowTipSha === task.codeBaseSha.trim() &&
+        (task.stage === 'finished' ||
+          (targetCheckSha !== undefined && targetCheckSha !== workflowTipSha))
+      ) {
+        throw new WorkflowError(
+          'INVALID_STAGE',
+          `Branch "${workflowBranch}" has no new commits beyond base ${workflowTipSha.slice(0, 7)}. Commit your changes and merge "${workflowBranch}" first, or run "specovo-bot finish --no-merge" / "specovo-bot finish --abandon".`,
+        );
+      }
+
+      let resolvedCommitSha = explicitCommitSha || fallbackHeadSha;
       if (
         (await isGitRepository(project.repoPath)) &&
         workflowTipSha &&
@@ -379,18 +444,20 @@ export class CloseoutLifecycleManager {
           workflowTipSha,
           targetCheckSha,
         });
-        const upgradingUnmergedWithoutProgress =
-          task.stage === 'finished' &&
-          Boolean(task.codeBaseSha?.trim()) &&
-          workflowTipSha !== task.codeBaseSha?.trim() &&
-          !landed;
-        if (!landed || upgradingUnmergedWithoutProgress) {
+        if (!landed) {
           const targetLabel = resolvedTargetBranch ?? targetCheckSha.slice(0, 7);
           const branchFlagHint = resolvedTargetBranch ? ` --branch ${resolvedTargetBranch}` : '';
           throw new WorkflowError(
             'INVALID_STAGE',
             `Branch "${workflowBranch}" (${workflowTipSha.slice(0, 7)}) has not been merged into "${targetLabel}" yet. Merge "${workflowBranch}" into "${targetLabel}" first and re-run "specovo-bot finish${branchFlagHint}", or pass "--no-merge" to close out while preserving "${workflowBranch}".`,
           );
+        }
+        if (!explicitCommitSha) {
+          resolvedCommitSha = await this.resolveLandedWorkflowCommitSha({
+            repoPath: project.repoPath,
+            workflowTipSha,
+            targetCheckSha,
+          });
         }
       }
 
@@ -509,7 +576,8 @@ export class CloseoutLifecycleManager {
       });
 
       return mergedTask;
-    });
+      }),
+    );
   }
 
   public async postMergedDeliveryBroadcast(params: {
