@@ -636,6 +636,31 @@ export class ApprovalLifecycleManager {
     return session.controller.handleCardAction(event);
   }
 
+  private async findHighestSavedRound(
+    projectId: string,
+    slug: string,
+    phase: ApprovalPhase,
+  ): Promise<number> {
+    try {
+      const dir = this.deps.worktreeManager.getArtifactsPath(projectId, slug);
+      const entries = await fs.readdir(dir);
+      const prefix = `review-${phase}-r`;
+      let maxRound = 0;
+      for (const name of entries) {
+        if (!name.startsWith(prefix) || !name.endsWith('.md')) {
+          continue;
+        }
+        const parsed = Number.parseInt(name.slice(prefix.length, -3), 10);
+        if (Number.isInteger(parsed) && parsed > maxRound) {
+          maxRound = parsed;
+        }
+      }
+      return maxRound;
+    } catch {
+      return 0;
+    }
+  }
+
   private async loadReviewSubmissionArtifact(
     projectId: string,
     slug: string,
@@ -735,46 +760,51 @@ export class ApprovalLifecycleManager {
       (phase === 'acceptance' && task.stage === 'merging');
 
     const wasChangesRequested = gateRecord?.status === 'changes_requested';
+    const highestSavedRound = await this.findHighestSavedRound(projectId, task.slug, phase);
+    const supersededByRound = highestSavedRound > round ? highestSavedRound : undefined;
 
     let resolution: GateApprovalResolution | undefined;
     let closedReason: string | undefined;
-    if (hasMovedPastGate || wasChangesRequested) {
-      if (gateRecord?.status === 'approved' || wasChangesRequested) {
-        const handledById = gateRecord?.approvedBy ?? task.requesterId;
-        let storedName = gateRecord?.approvedByName?.trim() || '';
-        if (!storedName || isFeishuOpenId(storedName)) {
-          const resolved = (await this.deps.resolveMemberName(projectId, handledById)).trim();
-          if (resolved && !isFeishuOpenId(resolved)) {
-            storedName = resolved;
+    if (supersededByRound === undefined) {
+      if (hasMovedPastGate || wasChangesRequested) {
+        if (gateRecord?.status === 'approved' || wasChangesRequested) {
+          const handledById = gateRecord?.approvedBy ?? task.requesterId;
+          let storedName = gateRecord?.approvedByName?.trim() || '';
+          if (!storedName || isFeishuOpenId(storedName)) {
+            const resolved = (await this.deps.resolveMemberName(projectId, handledById)).trim();
+            if (resolved && !isFeishuOpenId(resolved)) {
+              storedName = resolved;
+            }
           }
+          const handledByName = storedName || gateRecord?.approvedBy?.trim() || 'Maintainer';
+          resolution = {
+            gate,
+            phase,
+            projectId,
+            taskSlug: task.slug,
+            revisionRound: round,
+            decision: wasChangesRequested ? 'Rejected' : 'Approved',
+            handledById,
+            handledByName,
+            ...(gateRecord?.remark ? { remark: gateRecord.remark } : {}),
+            source: 'thread_card',
+            resolvedAt: gateRecord?.approvedAt ?? gateRecord?.decidedAt ?? task.updatedAt,
+          };
+        } else {
+          closedReason = `Closed — workflow is ${task.stage}`;
         }
-        const handledByName = storedName || gateRecord?.approvedBy?.trim() || 'Maintainer';
-        resolution = {
-          gate,
-          phase,
-          projectId,
-          taskSlug: task.slug,
-          revisionRound: round,
-          decision: wasChangesRequested ? 'Rejected' : 'Approved',
-          handledById,
-          handledByName,
-          ...(gateRecord?.remark ? { remark: gateRecord.remark } : {}),
-          source: 'thread_card',
-          resolvedAt: gateRecord?.approvedAt ?? gateRecord?.decidedAt ?? task.updatedAt,
-        };
-      } else {
-        closedReason = `Closed — workflow is ${task.stage}`;
+      } else if (task.stage === 'abandoned') {
+        closedReason = 'Closed — workflow abandoned';
       }
-    } else if (task.stage === 'abandoned') {
-      closedReason = 'Closed — workflow abandoned';
     }
 
     const rehydratedLockedCard =
-      resolution || closedReason
+      supersededByRound !== undefined || resolution || closedReason
         ? await this.buildRehydratedLockedApprovalCard(projectId, task, {
             ...(params.sessionId ? { sessionId: params.sessionId } : {}),
             phase,
             round,
+            ...(supersededByRound !== undefined ? { supersededByRound } : {}),
             ...(resolution ? { resolution } : {}),
             ...(closedReason ? { closedReason } : {}),
             ...(params.actionValue ? { actionValue: params.actionValue } : {}),
@@ -792,11 +822,14 @@ export class ApprovalLifecycleManager {
       };
     }
 
-    const toastContent = resolution
-      ? resolution.decision === 'Approved'
-        ? `Already approved by ${resolution.handledByName}.`
-        : `Changes already requested by ${resolution.handledByName}.`
-      : `Workflow "${task.slug}" is already ${task.stage}.`;
+    const toastContent =
+      supersededByRound !== undefined
+        ? `Superseded by Round ${supersededByRound}. Please use the latest approval card.`
+        : resolution
+          ? resolution.decision === 'Approved'
+            ? `Already approved by ${resolution.handledByName}.`
+            : `Changes already requested by ${resolution.handledByName}.`
+          : `Workflow "${task.slug}" is already ${task.stage}.`;
 
     return {
       toast: {
