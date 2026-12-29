@@ -7,6 +7,7 @@ An independent 4-subagent audit across SpecOvO's runtime, gateway, CardKit views
 ## Affected Capabilities
 
 - `agents/orchestrator-and-subagents.md` (modified)
+- `storage/config-and-state.md` (modified)
 
 ## Out of Scope
 

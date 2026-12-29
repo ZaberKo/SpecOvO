@@ -1089,4 +1089,77 @@ describe('SpecovoDaemon', () => {
       }),
     ).toBe(false);
   });
+
+  it('projects terminal WSClient reconnect exhaustion into daemon-status.json on heartbeat when self-heal fails', async () => {
+    const seeded = seedHealthyHome('daemon-ws-failed-status');
+    const runtimePaths = resolveDaemonRuntimePaths(seeded.home);
+    let failReconnect = false;
+
+    class ExhaustibleWsClient extends FakeWsClient {
+      public state: 'connected' | 'failed' = 'connected';
+      public override async start(): Promise<void> {
+        await super.start();
+        if (failReconnect) {
+          throw new Error('simulated WebSocket auth failure on reconnect');
+        }
+      }
+      public getConnectionStatus(): { state: string; lastError?: string } {
+        return {
+          state: this.state,
+          ...(this.state === 'failed' ? { lastError: 'system_busy' } : {}),
+        };
+      }
+    }
+
+    const wsInstances: ExhaustibleWsClient[] = [];
+    const harness = createHarness(seeded);
+    const baseOpts = harness.options({ statusRefreshMs: 35 });
+    const daemon = new SpecovoDaemon({
+      ...baseOpts,
+      gatewayOverrides: {
+        ...baseOpts.gatewayOverrides,
+        createWsClient: ({ appId }) => {
+          const client = new ExhaustibleWsClient(appId);
+          wsInstances.push(client);
+          return client;
+        },
+      },
+    });
+
+    await daemon.start();
+    try {
+      expect(wsInstances).toHaveLength(1);
+      expect(readDaemonStatus(runtimePaths)).toMatchObject({
+        state: 'running',
+        projects: [{ id: PROJECT_ID, gateway: 'connected' }],
+      });
+
+      // Simulate SDK exhausting internal auto-reconnect and subsequent watchdog self-heal failing
+      failReconnect = true;
+      wsInstances[0]!.state = 'failed';
+      const gw = daemon.getGateway() as unknown as MultiProjectFeishuGateway;
+      await gw.checkWsWatchdogAndHeal();
+
+      await vi.waitFor(
+        () => {
+          const snap = readDaemonStatus(runtimePaths);
+          expect(snap).not.toBe('corrupt');
+          expect(snap).toMatchObject({
+            state: 'running',
+            lastError: expect.stringContaining('simulated WebSocket auth failure on reconnect'),
+            projects: [
+              {
+                id: PROJECT_ID,
+                gateway: 'failed',
+                error: expect.stringContaining('simulated WebSocket auth failure on reconnect'),
+              },
+            ],
+          });
+        },
+        { timeout: 2_000, interval: 25 },
+      );
+    } finally {
+      await daemon.stop('test cleanup');
+    }
+  });
 });
