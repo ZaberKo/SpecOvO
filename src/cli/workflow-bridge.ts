@@ -172,7 +172,7 @@ export function createDaemonWorkflowHandlers(
       ? undefined
       : createConfiguredModels({
           store: ctx.store,
-          env: effectiveEnv,
+          ...(options.env !== undefined ? { env: options.env } : {}),
           ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
         });
     const models = options.models ?? ownedConfiguredModels!;
@@ -206,12 +206,17 @@ export function createDaemonWorkflowHandlers(
       options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
     let runtimeRef: SpecovoWorkflowRuntime | undefined;
 
+    const resolveLivePanelEnv = (): NodeJS.ProcessEnv =>
+      options.env !== undefined
+        ? loadSpecovoDotEnv(ctx.store.paths.dotEnvPath, options.env)
+        : ctx.store.getEffectiveEnv();
+
     const configPanel = new ConfigPanelController({
       store: ctx.store,
       getClient,
       ...(options.configCatalog ? { catalog: options.configCatalog } : {}),
       ...(options.piAuthPath !== undefined ? { piAuthPath: options.piAuthPath } : {}),
-      env: effectiveEnv,
+      env: resolveLivePanelEnv,
       onConfigUpdated: () => {
         refreshConfiguredModels(true);
       },

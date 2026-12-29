@@ -271,6 +271,7 @@ export class SharedHerdrDaemonSupervisor {
       await this.startPromise;
     }
 
+    this.idleSinceMs = driver.nowFn();
     this.reconcileIdleMonitor(driver.nowFn);
   }
 

@@ -76,11 +76,12 @@ function resolveDefaultPiAuthJsonPath(env: NodeJS.ProcessEnv = process.env): str
 export function readAuthenticatedAuthJsonProviders(options: {
   readonly specovoAuthPath?: string | null;
   readonly piAuthPath?: string | null;
-  readonly env?: NodeJS.ProcessEnv;
+  readonly env?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv);
 }): string[] {
+  const resolvedEnv = typeof options.env === "function" ? options.env() : options.env;
   const effectivePiPath =
     options.piAuthPath === undefined
-      ? resolveDefaultPiAuthJsonPath(options.env)
+      ? resolveDefaultPiAuthJsonPath(resolvedEnv)
       : options.piAuthPath;
   const set = new Set<string>();
   for (const id of readAuthJsonProviderKeysSync(options.specovoAuthPath)) {
@@ -96,7 +97,7 @@ export interface CreatePiAiProviderCatalogOptions {
   readonly models?: Models;
   readonly specovoAuthPath?: string | null;
   readonly piAuthPath?: string | null;
-  readonly env?: NodeJS.ProcessEnv;
+  readonly env?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv);
 }
 
 /**

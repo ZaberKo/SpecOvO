@@ -228,6 +228,16 @@ export interface MailboxWakeEvent {
   readonly delivery: MailboxDelivery;
   readonly subagentStatus: SubagentStatus;
   readonly elapsedMs: number;
+  /**
+   * Claims explicit ownership of acknowledging `delivery.id` so the caller does not
+   * auto-acknowledge when `onMailboxDelivery` resolves before queued turn execution settles.
+   */
+  readonly deferAcknowledge?: () => void;
+  /**
+   * Marks `delivery.id` durably consumed in `subagents/registry.json` once the wake turn
+   * has actually processed (or cleanly discarded) the delivery.
+   */
+  readonly acknowledge?: () => void;
 }
 
 export interface AsyncSubagentCompletionEvent {

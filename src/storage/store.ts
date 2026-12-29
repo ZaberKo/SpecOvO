@@ -189,6 +189,8 @@ export class SpecovoStore {
   public readonly specovoHome: string;
   public readonly paths: SpecovoPaths;
   private readonly baseEnv: NodeJS.ProcessEnv;
+  private cachedDotEnvSignature: string | undefined;
+  private cachedDotEnvEntries: Record<string, string> = {};
 
   constructor(options: SpecovoStoreOptions = {}) {
     this.baseEnv = options.env ?? process.env;
@@ -197,21 +199,53 @@ export class SpecovoStore {
     this.paths = createSpecovoPaths(this.homeDir);
   }
 
+  private readDotEnvCached(): Record<string, string> {
+    try {
+      const stat = fs.statSync(this.paths.dotEnvPath);
+      const sig = `${stat.mtimeMs}:${stat.size}`;
+      if (sig === this.cachedDotEnvSignature) {
+        return this.cachedDotEnvEntries;
+      }
+      const parsed = readSpecovoDotEnv(this.paths.dotEnvPath);
+      this.cachedDotEnvSignature = sig;
+      this.cachedDotEnvEntries = parsed;
+      return parsed;
+    } catch {
+      this.cachedDotEnvSignature = 'missing';
+      this.cachedDotEnvEntries = {};
+      return {};
+    }
+  }
+
   /**
    * Returns the effective environment dictionary merging `~/.specovo/.env`
-   * underneath `this.baseEnv` (`process.env > .env`).
+   * underneath `this.baseEnv` (`process.env > .env`), backed by a stat-gated `.env` cache.
    */
   public getEffectiveEnv(): NodeJS.ProcessEnv {
-    return loadSpecovoDotEnv(this.paths.dotEnvPath, this.baseEnv);
+    const fileEntries = this.readDotEnvCached();
+    const merged: NodeJS.ProcessEnv = { ...fileEntries };
+    for (const [key, value] of Object.entries(this.baseEnv)) {
+      if (value !== undefined && value !== '') {
+        merged[key] = value;
+      } else if (!(key in fileEntries)) {
+        merged[key] = value;
+      }
+    }
+    return merged;
   }
 
   public readDotEnv(): Record<string, string> {
-    return readSpecovoDotEnv(this.paths.dotEnvPath);
+    return { ...this.readDotEnvCached() };
+  }
+
+  public getDotEnvSecretEnvVars(): string[] {
+    return Object.keys(this.readDotEnvCached()).sort();
   }
 
   public upsertDotEnv(updates: Readonly<Record<string, string | null | undefined>>): void {
     assertPathWithinBoundary(this.homeDir, this.paths.dotEnvPath);
     upsertSpecovoDotEnv(this.paths.dotEnvPath, updates);
+    this.cachedDotEnvSignature = undefined;
   }
 
   public hasFeishuConfig(): boolean {

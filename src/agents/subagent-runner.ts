@@ -299,14 +299,27 @@ export async function startGenericSubagent(
 
   const unifiedBashTool = createUnifiedBwrapBashTool({
     bashExecutor: options.bashExecutor,
-    getExecutionTarget: () => ({
-      projectId: options.projectId,
-      callerRole: 'subagent_internal',
-      cwd: options.cwd,
-      changeSlug: options.changeSlug,
-      ...(activeWorktree ? { worktreePath: activeWorktree } : {}),
-      env: buildBashEnv(),
-    }),
+    getExecutionTarget: async () => {
+      if (
+        options.herdrController &&
+        typeof options.herdrController.ensureStarted === 'function' &&
+        (typeof options.herdrController.isDisposed !== 'function' ||
+          !options.herdrController.isDisposed()) &&
+        (!options.herdrController.isDaemonRunning() ||
+          (typeof options.herdrController.getWorkspaceBinding === 'function' &&
+            !options.herdrController.getWorkspaceBinding().workspaceId))
+      ) {
+        await options.herdrController.ensureStarted(abortController.signal).catch(() => undefined);
+      }
+      return {
+        projectId: options.projectId,
+        callerRole: 'subagent_internal',
+        cwd: options.cwd,
+        changeSlug: options.changeSlug,
+        ...(activeWorktree ? { worktreePath: activeWorktree } : {}),
+        env: buildBashEnv(),
+      };
+    },
   });
 
   const sendMessageTool = defineTool({
@@ -391,6 +404,7 @@ export async function startGenericSubagent(
   const initialWebConfig = resolveSubagentWebConfig();
   const webAccessExtension = createWebAccessExtension({
     ...(resolvedHome ? { specovoHome: resolvedHome } : {}),
+    projectId: options.projectId,
     resolveWebConfig: resolveSubagentWebConfig,
     getModels: () => options.models,
     getActiveRoleConfig: () =>

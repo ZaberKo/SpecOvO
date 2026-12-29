@@ -132,7 +132,8 @@ export interface SubagentRuntimeLaunchContext {
     record: SubagentRecord,
     acknowledge: () => void,
     rawResult?: string,
-  ) => Promise<'delivered' | 'queued'>;
+    options?: { readonly waitForWakeTurn?: boolean },
+  ) => Promise<'delivered' | 'scheduled' | 'queued'>;
   readonly onStateChanged?: () => void;
 }
 
@@ -263,6 +264,10 @@ export class ThreadSubagentController {
 
   public hasActiveWakeCallbacks(): boolean {
     return this.activeWakeCallbacks > 0;
+  }
+
+  public noteScheduledWakeCallbackSettled(): void {
+    this.activeWakeCallbacks = Math.max(0, this.activeWakeCallbacks - 1);
   }
 
   public drainPendingForOrchestrator(): MailboxDelivery[] {
@@ -447,7 +452,9 @@ export class ThreadSubagentController {
       extraBashEnv: runtime.extraBashEnv,
       getTurnEventObserver: runtime.getTurnEventObserver,
       onSendMessage: async (delivery) => {
-        await this.enqueueAndDeliverToParent(delivery, record, runtime);
+        await this.enqueueAndDeliverToParent(delivery, record, runtime, undefined, {
+          waitForWakeTurn: false,
+        });
       },
       now: this.nowFn,
     });
@@ -542,6 +549,7 @@ export class ThreadSubagentController {
     record: SubagentRecord,
     runtime: SubagentRuntimeLaunchContext,
     rawResult?: string,
+    options?: { readonly waitForWakeTurn?: boolean },
   ): Promise<void> {
     if (record.status === 'stopped') {
       return;
@@ -560,26 +568,39 @@ export class ThreadSubagentController {
     };
     this.activeWakeCallbacks += 1;
     runtime.onStateChanged?.();
+    const waitForWakeTurn = options?.waitForWakeTurn !== false;
+
+    const finalizeOutcome = (outcome: 'delivered' | 'scheduled' | 'queued'): void => {
+      if (outcome === 'delivered') {
+        acknowledge();
+      } else if (outcome === 'queued' && !acknowledged) {
+        this.mailbox.releaseDelivery(delivery.id);
+      }
+    };
+
     try {
       const outcome = await runtime.deliverToOrchestrator(
         delivery,
         record,
         acknowledge,
         rawResult,
+        { waitForWakeTurn },
       );
-      if (outcome === 'delivered') {
-        acknowledge();
-      } else if (!acknowledged) {
-        this.mailbox.release(this.rootId);
+      if (outcome === 'scheduled') {
+        // Wake turn is running asynchronously and owns its own activeWakeCallbacks lifetime.
+        return;
       }
+      finalizeOutcome(outcome);
     } catch {
       if (!acknowledged) {
-        this.mailbox.release(this.rootId);
+        this.mailbox.releaseDelivery(delivery.id);
       }
     } finally {
-      this.activeWakeCallbacks = Math.max(0, this.activeWakeCallbacks - 1);
-      runtime.onStateChanged?.();
+      // Only decrement synchronously when not handed off to a background `'scheduled'` wake.
+      // (`deliverToOrchestrator` handles cleanup via the wrapped callback when `'scheduled'`.)
     }
+    this.activeWakeCallbacks = Math.max(0, this.activeWakeCallbacks - 1);
+    runtime.onStateChanged?.();
   }
 
   /**

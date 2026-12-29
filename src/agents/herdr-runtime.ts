@@ -138,7 +138,6 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
   private _idleTimeoutMs: number;
   private _idleCheckIntervalMs: number;
   private readonly onIdleReclaimed?: () => void;
-  private cachedBlockedSecrets?: Set<string>;
 
   private disposed = false;
   private idleReclaimed = false;
@@ -399,9 +398,6 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
   }
 
   private collectBlockedSecretEnvVars(): Set<string> {
-    if (this.cachedBlockedSecrets) {
-      return new Set(this.cachedBlockedSecrets);
-    }
     const blocked = new Set<string>([
       DEFAULT_FEISHU_APP_SECRET_ENV_VAR,
       'SPECOVO_BOT_SOCK',
@@ -412,11 +408,15 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
       for (const secretVar of store.getWebSearchSecretEnvVars()) {
         blocked.add(secretVar);
       }
-      const feishuCfg = store.readFeishuConfig();
-      if (feishuCfg.appSecretEnvVar) {
-        blocked.add(feishuCfg.appSecretEnvVar);
+      for (const dotEnvVar of store.getDotEnvSecretEnvVars()) {
+        blocked.add(dotEnvVar);
       }
-      this.cachedBlockedSecrets = new Set(blocked);
+      if (store.hasFeishuConfig()) {
+        const feishuCfg = store.readFeishuConfig();
+        if (feishuCfg.appSecretEnvVar) {
+          blocked.add(feishuCfg.appSecretEnvVar);
+        }
+      }
     } catch {
       // Optional SPECOVO_HOME store lookup when standalone unit fixtures omit feishu.jsonc.
     }
@@ -688,8 +688,9 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
               }).catch(() => undefined);
             }
           }
-          // Prune any leftover `reviewer-r*` tabs from an interrupted verification run
-          // when re-attaching to a restored workspace, keeping the `coder` tab intact.
+          // Prune any leftover non-working `reviewer-r*` tabs from an interrupted verification
+          // run when re-attaching to a restored workspace, keeping the `coder` tab and any
+          // actively `working`/`blocked` reviewer pane intact.
           for (const t of tabs) {
             if (
               t.tab_id &&
@@ -697,10 +698,19 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
               typeof t.label === 'string' &&
               /^reviewer(?:-r\d+|$)/i.test(t.label.trim())
             ) {
-              await this.runHerdrCommand(['tab', 'close', t.tab_id], {
-                timeoutMs: 5_000,
-                signal,
-              }).catch(() => undefined);
+              const tabHasLiveAgent = panes.some((p) => {
+                if (p.tab_id !== t.tab_id) {
+                  return false;
+                }
+                const status = typeof p.agent_status === 'string' ? p.agent_status.trim().toLowerCase() : '';
+                return status === 'working' || status === 'blocked';
+              });
+              if (!tabHasLiveAgent) {
+                await this.runHerdrCommand(['tab', 'close', t.tab_id], {
+                  timeoutMs: 5_000,
+                  signal,
+                }).catch(() => undefined);
+              }
             }
           }
           return {
@@ -889,13 +899,17 @@ export class TaskHerdrSessionController implements HerdrSessionParticipant {
     this.disposed = true;
 
     if (this.supervisor.isDaemonRunning()) {
-      let targetWorkspaceId = this._workspaceId;
-      if (!targetWorkspaceId) {
-        const workspaces = await this.listWorkspacesRaw().catch(() => []);
-        targetWorkspaceId =
-          workspaces.find((ws) => ws.label === this.workspaceLabel)?.workspace_id ?? null;
+      const targetIds = new Set<string>();
+      if (this._workspaceId) {
+        targetIds.add(this._workspaceId);
       }
-      if (targetWorkspaceId) {
+      const workspaces = await this.listWorkspacesRaw().catch(() => []);
+      for (const ws of workspaces) {
+        if (ws.label === this.workspaceLabel && ws.workspace_id) {
+          targetIds.add(ws.workspace_id);
+        }
+      }
+      for (const targetWorkspaceId of targetIds) {
         await this.runHerdrCommand(['workspace', 'close', targetWorkspaceId], {
           timeoutMs: 5_000,
         }).catch(() => undefined);

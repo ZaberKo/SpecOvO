@@ -183,7 +183,9 @@ export class SpecovoCredentialStore implements CredentialStore {
   private readonly piAuthPath: string | null;
   private readonly locks = new Map<string, Promise<unknown>>();
   private cachedSpecovoCreds: Map<string, Credential> | undefined;
+  private cachedSpecovoSignature: string | undefined;
   private cachedPiCreds: Map<string, Credential> | undefined;
+  private cachedPiSignature: string | undefined;
 
   public constructor(options: CreateConfiguredModelsOptions) {
     this.store = options.store;
@@ -227,16 +229,32 @@ export class SpecovoCredentialStore implements CredentialStore {
     }
   }
 
-  private async ensureSpecovoCreds(): Promise<Map<string, Credential>> {
-    if (!this.cachedSpecovoCreds) {
+  private async statAuthSignature(filePath: string | null): Promise<string> {
+    if (!filePath) {
+      return 'disabled';
+    }
+    try {
+      const stat = await fs.stat(filePath);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
+  private async ensureSpecovoCreds(forceReload = false): Promise<Map<string, Credential>> {
+    const sig = await this.statAuthSignature(this.specovoAuthPath);
+    if (forceReload || !this.cachedSpecovoCreds || sig !== this.cachedSpecovoSignature) {
       this.cachedSpecovoCreds = await readAuthFile(this.specovoAuthPath);
+      this.cachedSpecovoSignature = sig;
     }
     return this.cachedSpecovoCreds;
   }
 
-  private async ensurePiCreds(): Promise<Map<string, Credential>> {
-    if (!this.cachedPiCreds) {
+  private async ensurePiCreds(forceReload = false): Promise<Map<string, Credential>> {
+    const sig = await this.statAuthSignature(this.piAuthPath);
+    if (forceReload || !this.cachedPiCreds || sig !== this.cachedPiSignature) {
       this.cachedPiCreds = await readAuthFile(this.piAuthPath);
+      this.cachedPiSignature = sig;
     }
     return this.cachedPiCreds;
   }
@@ -306,8 +324,8 @@ export class SpecovoCredentialStore implements CredentialStore {
   ): Promise<Credential | undefined> {
     return this.withProviderLock(providerId, async () => {
       options?.signal?.throwIfAborted();
-      const specovoCreds = await this.ensureSpecovoCreds();
-      const piCreds = await this.ensurePiCreds();
+      const specovoCreds = await this.ensureSpecovoCreds(true);
+      const piCreds = await this.ensurePiCreds(true);
       const envCred = this.resolveGlobalOrchestratorEnvCredential(providerId);
 
       const current =
@@ -319,12 +337,18 @@ export class SpecovoCredentialStore implements CredentialStore {
       if (envCred && next === envCred) {
         return envCred;
       }
-      specovoCreds.set(providerId, next);
+      const latestSpecovoCreds = await this.ensureSpecovoCreds(true);
+      latestSpecovoCreds.set(providerId, next);
       if (this.specovoAuthPath) {
-        await writeAuthFileAtomic(this.specovoAuthPath, specovoCreds);
+        await writeAuthFileAtomic(this.specovoAuthPath, latestSpecovoCreds);
+        this.cachedSpecovoCreds = latestSpecovoCreds;
+        this.cachedSpecovoSignature = await this.statAuthSignature(this.specovoAuthPath);
       } else if (this.piAuthPath) {
-        piCreds.set(providerId, next);
-        await writeAuthFileAtomic(this.piAuthPath, piCreds);
+        const latestPiCreds = await this.ensurePiCreds(true);
+        latestPiCreds.set(providerId, next);
+        await writeAuthFileAtomic(this.piAuthPath, latestPiCreds);
+        this.cachedPiCreds = latestPiCreds;
+        this.cachedPiSignature = await this.statAuthSignature(this.piAuthPath);
       }
       return next;
     });
@@ -333,9 +357,11 @@ export class SpecovoCredentialStore implements CredentialStore {
   public async delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
     await this.withProviderLock(providerId, async () => {
       options?.signal?.throwIfAborted();
-      const specovoCreds = await this.ensureSpecovoCreds();
+      const specovoCreds = await this.ensureSpecovoCreds(true);
       if (specovoCreds.delete(providerId) && this.specovoAuthPath) {
         await writeAuthFileAtomic(this.specovoAuthPath, specovoCreds);
+        this.cachedSpecovoCreds = specovoCreds;
+        this.cachedSpecovoSignature = await this.statAuthSignature(this.specovoAuthPath);
       }
     });
   }

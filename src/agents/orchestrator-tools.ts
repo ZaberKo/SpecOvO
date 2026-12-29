@@ -227,7 +227,8 @@ export function createOrchestratorTools(
         record: SubagentRecord,
         acknowledge: () => void,
         rawResult?: string,
-      ): Promise<'delivered' | 'queued'> => {
+        options?: { readonly waitForWakeTurn?: boolean },
+      ): Promise<'delivered' | 'scheduled' | 'queued'> => {
         const liveSession = deps.getLiveSession();
         if (
           liveSession &&
@@ -268,43 +269,79 @@ export function createOrchestratorTools(
           return 'queued';
         }
 
-        // Acknowledge before dispatching wake callbacks so `hasPendingMailboxDeliveries()`
-        // and `isThreadQuiescent()` reflect delivery immediately inside the callback, while
-        // `hasActiveWakeCallbacks()` keeps `isThreadBusy()` true until async callbacks settle.
-        acknowledge();
-        const elapsedMs = Math.max(0, deps.now() - record.startedAt);
-        const resolvedSlug = delivery.changeSlug ?? liveSession?.currentChangeSlug;
-        if (mailboxDeliveryHandler) {
-          await mailboxDeliveryHandler({
-            projectId: activeProj.name,
-            threadId: deps.threadId,
-            rootId: active.subagents.rootId,
-            ...(resolvedSlug ? { changeSlug: resolvedSlug } : {}),
-            delivery,
-            subagentStatus: record.status,
-            elapsedMs,
-          });
+        const runWakeDispatch = async (): Promise<void> => {
+          let deferredByHandler = false;
+          let callbackAcked = false;
+          const markAcked = (): void => {
+            callbackAcked = true;
+            acknowledge();
+          };
+          const elapsedMs = Math.max(0, deps.now() - record.startedAt);
+          const resolvedSlug = delivery.changeSlug ?? liveSession?.currentChangeSlug;
+          try {
+            if (mailboxDeliveryHandler) {
+              await mailboxDeliveryHandler({
+                projectId: activeProj.name,
+                threadId: deps.threadId,
+                rootId: active.subagents.rootId,
+                ...(resolvedSlug ? { changeSlug: resolvedSlug } : {}),
+                delivery,
+                subagentStatus: record.status,
+                elapsedMs,
+                deferAcknowledge: () => {
+                  deferredByHandler = true;
+                },
+                acknowledge: markAcked,
+              });
+            }
+            if (!deferredByHandler) {
+              markAcked();
+            }
+            if (asyncSubagentCompletionHandler) {
+              await asyncSubagentCompletionHandler({
+                projectId: activeProj.name,
+                threadId: deps.threadId,
+                ...(resolvedSlug ? { changeSlug: resolvedSlug } : {}),
+                subagentId: delivery.from,
+                label: delivery.description,
+                description: delivery.description,
+                deliveryId: delivery.id,
+                deliveryKind: delivery.kind,
+                deliveryContent: delivery.content,
+                status: record.status === 'failed' ? 'error' : 'completed',
+                answerText: rawResult ?? delivery.content,
+                ...(record.status === 'failed'
+                  ? { errorMessage: rawResult ?? delivery.content }
+                  : {}),
+                elapsedMs,
+              });
+            }
+            if (deferredByHandler && !callbackAcked) {
+              active.subagents.mailbox.releaseDelivery(delivery.id);
+            }
+          } catch (err) {
+            if (!callbackAcked) {
+              active.subagents.mailbox.releaseDelivery(delivery.id);
+            }
+            throw err;
+          }
+        };
+
+        if (options?.waitForWakeTurn === false) {
+          void runWakeDispatch()
+            .catch(() => undefined)
+            .finally(() => {
+              active.subagents.noteScheduledWakeCallbackSettled();
+              const currentLive = deps.getLiveSession();
+              if (currentLive) {
+                deps.onSubagentActivityChanged(currentLive);
+              }
+            });
+          return 'scheduled';
         }
-        if (asyncSubagentCompletionHandler) {
-          await asyncSubagentCompletionHandler({
-            projectId: activeProj.name,
-            threadId: deps.threadId,
-            ...(resolvedSlug ? { changeSlug: resolvedSlug } : {}),
-            subagentId: delivery.from,
-            label: delivery.description,
-            description: delivery.description,
-            deliveryId: delivery.id,
-            deliveryKind: delivery.kind,
-            deliveryContent: delivery.content,
-            status: record.status === 'failed' ? 'error' : 'completed',
-            answerText: rawResult ?? delivery.content,
-            ...(record.status === 'failed'
-              ? { errorMessage: rawResult ?? delivery.content }
-              : {}),
-            elapsedMs,
-          });
-        }
-        return 'delivered';
+
+        await runWakeDispatch();
+        return 'queued';
       },
       onStateChanged: () => {
         const liveSession = deps.getLiveSession();

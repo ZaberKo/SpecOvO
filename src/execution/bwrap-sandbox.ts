@@ -204,7 +204,7 @@ export class BwrapSandbox {
     readonly webSearchSecretEnvVars: readonly string[];
   } {
     const now = Date.now();
-    const statSignature = `${readOptionalStatSignature(paths.feishuConfigPath)}|${readOptionalStatSignature(paths.projectsDir)}|${readOptionalStatSignature(paths.webSearchConfigPath)}`;
+    const statSignature = `${readOptionalStatSignature(paths.feishuConfigPath)}|${readOptionalStatSignature(paths.projectsDir)}|${readOptionalStatSignature(paths.webSearchConfigPath)}|${readOptionalStatSignature(paths.dotEnvPath)}`;
     const existing = this.siblingCache.get(specovoHome);
     if (
       existing &&
@@ -217,7 +217,10 @@ export class BwrapSandbox {
     let appSecretEnvVar: string | undefined;
     let configuredReposDir: string | undefined;
     const projectReposById = new Map<string, string>();
-    const webSearchSecretEnvVars = store.getWebSearchSecretEnvVars();
+    const secretSet = new Set<string>([
+      ...store.getWebSearchSecretEnvVars(),
+      ...store.getDotEnvSecretEnvVars(),
+    ]);
 
     try {
       if (store.hasFeishuConfig()) {
@@ -242,7 +245,7 @@ export class BwrapSandbox {
       ...(appSecretEnvVar ? { appSecretEnvVar } : {}),
       ...(configuredReposDir ? { configuredReposDir } : {}),
       projectReposById,
-      webSearchSecretEnvVars,
+      webSearchSecretEnvVars: [...secretSet],
     };
     this.siblingCache.set(specovoHome, snapshot);
     return snapshot;

@@ -161,6 +161,7 @@ interface ActiveOrchestratorSession extends OrchestratorToolSessionState {
   readonly harness: Harness;
   readonly webAccessTools?: readonly ToolRegistration<any>[];
   readonly activeTurnAbortControllers: Set<AbortController>;
+  inFlightAcquisitions: number;
   interruptedByStop: boolean;
   currentSystemPrompt: string;
   currentEffectiveConfig?: ResolvedEffectiveConfig;
@@ -821,18 +822,28 @@ export class ThreadOrchestratorManager {
 
   public async hibernateThread(projectId: string, threadId: string): Promise<boolean> {
     const key = this.sessionKey(projectId, threadId);
-    const existing = this.activeSessions.get(key);
-    if (!existing) {
-      return false;
-    }
-    this.cancelIdleHibernationTimer(existing);
-    this.activeSessions.delete(key);
-    if (!existing.subagents.hasRunning() && !existing.subagents.hasPendingDeliveries()) {
-      this.subagentControllers.delete(key);
-    }
-    this.hibernatedThreads.add(key);
-    await existing.harness.close(BACKGROUND_CONTEXT);
-    return true;
+    return this.threadTurnMutex.runExclusive(key, async () => {
+      const existing = this.activeSessions.get(key);
+      if (!existing) {
+        return false;
+      }
+      if (
+        existing.inFlightAcquisitions > 0 ||
+        existing.activeForegroundTurns > 0 ||
+        this.isThreadBusy(projectId, threadId)
+      ) {
+        this.maybeArmIdleHibernationTimer(existing);
+        return false;
+      }
+      this.cancelIdleHibernationTimer(existing);
+      this.activeSessions.delete(key);
+      if (!existing.subagents.hasRunning() && !existing.subagents.hasPendingDeliveries()) {
+        this.subagentControllers.delete(key);
+      }
+      this.hibernatedThreads.add(key);
+      await existing.harness.close(BACKGROUND_CONTEXT);
+      return true;
+    });
   }
 
   public async closeAll(): Promise<void> {
@@ -1055,8 +1066,14 @@ export class ThreadOrchestratorManager {
       inMemory.currentTargetRepoPath = path.resolve(projectConfig.repoPath);
       inMemory.currentProjectConfig = projectConfig;
       inMemory.lastActiveAt = this.nowFn();
-      const currentResolvedCwd = inMemory.currentWorktreePath ?? inMemory.currentTargetRepoPath;
-      await inMemory.conversation.configure({ cwd: currentResolvedCwd }, BACKGROUND_CONTEXT);
+      this.cancelIdleHibernationTimer(inMemory);
+      inMemory.inFlightAcquisitions += 1;
+      try {
+        const currentResolvedCwd = inMemory.currentWorktreePath ?? inMemory.currentTargetRepoPath;
+        await inMemory.conversation.configure({ cwd: currentResolvedCwd }, BACKGROUND_CONTEXT);
+      } finally {
+        inMemory.inFlightAcquisitions = Math.max(0, inMemory.inFlightAcquisitions - 1);
+      }
       return { session: inMemory, wokeFromHibernation: false };
     }
 
@@ -1207,6 +1224,7 @@ export class ThreadOrchestratorManager {
       const webAccessExtension = createWebAccessExtension({
         specovoHome: resolvedHome,
         store: this.configResolver.store,
+        projectId: projectConfig.name,
         resolveWebConfig: () => resolveLiveThreadEffectiveConfig().workflow.web,
         getModels: () => {
           const eff = resolveLiveThreadEffectiveConfig();
@@ -1419,6 +1437,7 @@ export class ThreadOrchestratorManager {
         conversation,
         subagents,
         activeTurnAbortControllers: new Set<AbortController>(),
+        inFlightAcquisitions: 0,
         pendingSteeredSubmissions: [],
         acceptingSteers: false,
         interruptedByStop: false,

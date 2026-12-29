@@ -48,7 +48,7 @@ export interface ConfigPanelControllerOptions {
   readonly catalog?: ConfigProviderCatalog;
   /** Optional override for host `~/.pi/agent/auth.json` path (pass `null` to disable host fallback). */
   readonly piAuthPath?: string | null;
-  readonly env?: NodeJS.ProcessEnv;
+  readonly env?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv);
   /**
    * Delay (ms) after returning the `cfg.close` `card.action.trigger` ACK before deleting the
    * triggering message (`ephemeral/v1/delete` or `im.message.delete`) so Feishu completes the
@@ -84,7 +84,7 @@ export class ConfigPanelController {
       createPiAiProviderCatalog({
         specovoAuthPath: options.store.paths.authPath,
         piAuthPath: options.piAuthPath,
-        env: options.env,
+        env: options.env ?? (() => options.store.getEffectiveEnv()),
       });
     this.closeDeleteDelayMs = Math.max(
       0,

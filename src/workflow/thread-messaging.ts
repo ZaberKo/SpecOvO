@@ -605,6 +605,8 @@ export interface StreamOrchestratorTurnOptions<
   readonly pathRoots?: DisplayPathRoots;
   /** Optional release callback for a Mailbox wake counter held by the caller. */
   readonly releaseMailboxWake?: () => void;
+  /** Optional Mailbox acknowledgment invoked once the wake turn completes cleanly before quiescence check. */
+  readonly acknowledgeMailboxDelivery?: () => void;
   readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly specovoHome?: string;
@@ -665,6 +667,7 @@ export async function streamOrchestratorTurnInThread<
       ) {
         await replyInThread(options.client, anchorId, result.replyText);
       }
+      options.acknowledgeMailboxDelivery?.();
       return result;
     } finally {
       options.releaseMailboxWake?.();
@@ -804,6 +807,7 @@ export async function streamOrchestratorTurnInThread<
     try {
       result = await options.runTurn(onToolStep, onTextSnapshot, onTurnEvent);
       syncOutboundCursorMetadata(latestOutboundStarted);
+      options.acknowledgeMailboxDelivery?.();
     } catch (error) {
       const safeReason = sanitizeFeishuErrorMessage(error);
       await session
@@ -981,6 +985,7 @@ export async function streamOrchestratorTurnInThread<
   }
 
   releaseRun();
+  options.acknowledgeMailboxDelivery?.();
   options.releaseMailboxWake?.();
 
   await registry.runTransition(options.projectId, options.canonicalThreadId, async () => {

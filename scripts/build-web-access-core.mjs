@@ -124,6 +124,46 @@ fs.writeFileSync(
   "'use strict';\nmodule.exports = function nativeImport(specifier) {\n  return import(specifier);\n};\n",
   'utf8',
 );
+// Emit an AsyncLocalStorage-backed `process` proxy so vendored `pi-web-access` modules read
+// `.env` secrets and per-call runtime paths without EVER mutating global `process.env`.
+fs.writeFileSync(
+  path.join(outRoot, '_specovo-env.js'),
+  [
+    "import { AsyncLocalStorage } from 'node:async_hooks';",
+    "const alsKey = Symbol.for('specovo.webAccess.envAls');",
+    'const als = globalThis[alsKey] ?? (globalThis[alsKey] = new AsyncLocalStorage());',
+    'const envProxy = new Proxy(Object.create(null), {',
+    '  get(_target, prop) {',
+    "    if (typeof prop !== 'string') return Reflect.get(globalThis.process.env, prop);",
+    '    const store = als.getStore();',
+    '    return store ? store[prop] : globalThis.process.env[prop];',
+    '  },',
+    '  has(_target, prop) {',
+    '    const store = als.getStore();',
+    '    return store ? prop in store : prop in globalThis.process.env;',
+    '  },',
+    '  ownKeys() {',
+    '    const store = als.getStore();',
+    '    return Reflect.ownKeys(store ?? globalThis.process.env);',
+    '  },',
+    '  getOwnPropertyDescriptor(_target, prop) {',
+    '    const store = als.getStore();',
+    '    const val = store ? store[prop] : globalThis.process.env[prop];',
+    '    if (val === undefined) return undefined;',
+    '    return { configurable: true, enumerable: true, writable: true, value: val };',
+    '  },',
+    '});',
+    'export const __specovoProcess = new Proxy(globalThis.process, {',
+    '  get(target, prop) {',
+    "    if (prop === 'env') return envProxy;",
+    '    const val = Reflect.get(target, prop, target);',
+    "    return typeof val === 'function' ? val.bind(target) : val;",
+    '  },',
+    '});',
+    '',
+  ].join('\n'),
+  'utf8',
+);
 
 const queue = [...ENTRY_FILES];
 const visited = new Set();
@@ -187,6 +227,16 @@ while (queue.length > 0) {
     );
   }
 
+  if (normalizedRel === 'pdf-extract.ts') {
+    const pdfDirAnchor = 'outputDir = DEFAULT_OUTPUT_DIR,';
+    if (rawTs.includes(pdfDirAnchor)) {
+      rawTs = rawTs.replace(
+        pdfDirAnchor,
+        'outputDir = process.env.SPECOVO_WEB_PDF_OUTPUT_DIR || DEFAULT_OUTPUT_DIR,',
+      );
+    }
+  }
+
   const { rewritten, localDeps } = rewriteRelativeTsSpecifiers(rawTs, normalizedRel);
 
   const transpiled = ts.transpileModule(rewritten, {
@@ -205,8 +255,12 @@ while (queue.length > 0) {
 
   const outRel = normalizedRel.replace(/\.ts$/, '.js');
   const outFile = path.join(outRoot, outRel);
+  const depth = normalizedRel.split('/').length - 1;
+  const envImportSpec =
+    depth > 0 ? `${'../'.repeat(depth)}_specovo-env.js` : './_specovo-env.js';
+  const injectedOutput = `import { __specovoProcess as process } from ${JSON.stringify(envImportSpec)};\n${transpiled.outputText}`;
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
-  fs.writeFileSync(outFile, transpiled.outputText, 'utf8');
+  fs.writeFileSync(outFile, injectedOutput, 'utf8');
 
   for (const dep of localDeps) {
     const depRel = path.posix.normalize(path.posix.join(path.posix.dirname(normalizedRel), dep));

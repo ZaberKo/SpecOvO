@@ -83,6 +83,14 @@ export class ThreadMailbox {
     }
   }
 
+  public releaseDelivery(deliveryId: string): void {
+    this.claimed.delete(deliveryId);
+  }
+
+  public hasUnclaimedPendingFor(to: string): boolean {
+    return this.pending.some((d) => d.to === to && !this.claimed.has(d.id));
+  }
+
   public acknowledge(deliveryId: string): boolean {
     const idx = this.pending.findIndex((d) => d.id === deliveryId);
     this.claimed.delete(deliveryId);

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -125,6 +126,7 @@ interface VendoredWebToolCoreModule {
 
 interface VendoredStorageModule {
   storeResult(id: string, data: unknown): void;
+  storeFetchedContentResult?(id: string, data: unknown): unknown;
   deleteResult(id: string): void;
 }
 
@@ -143,9 +145,12 @@ interface VendoredRetrievalOnlyModule {
 interface LoadedWebToolRuntime {
   readonly key: string;
   readonly managedDir: string;
+  readonly projectScopeKey: string;
+  readonly cacheRootDir: string;
   readonly enabledTools: Record<keyof VendoredToolNames, boolean>;
   readonly core: VendoredWebToolCoreInstance;
   readonly markToolError: VendoredWebToolCoreModule['markToolError'];
+  readonly ownedResponseIds: Set<string>;
 }
 
 interface ModuleResolveContext {
@@ -182,7 +187,17 @@ let cachedRepoRoot: string | undefined;
 let ephemeralFallbackHomeDir: string | undefined;
 let importMutexChain: Promise<void> = Promise.resolve();
 const runtimeCache = new Map<string, LoadedWebToolRuntime>();
-const envOverlayRefCounts = new Map<string, number>();
+
+const WEB_ACCESS_ENV_ALS_KEY = Symbol.for('specovo.webAccess.envAls');
+function getWebAccessEnvAls(): AsyncLocalStorage<NodeJS.ProcessEnv> {
+  const g = globalThis as Record<symbol, AsyncLocalStorage<NodeJS.ProcessEnv> | undefined>;
+  let als = g[WEB_ACCESS_ENV_ALS_KEY];
+  if (!als) {
+    als = new AsyncLocalStorage<NodeJS.ProcessEnv>();
+    g[WEB_ACCESS_ENV_ALS_KEY] = als;
+  }
+  return als;
+}
 
 interface CachedAuthFileSnapshot {
   readonly mtimeMs: number;
@@ -226,7 +241,8 @@ function ensureVendorBundlePresent(): string {
   const vendorDir = path.join(repoRoot, 'dist', 'vendor', 'pi-web-access');
   const entryFile = path.join(vendorDir, 'web-tool-core.js');
   const loaderPath = path.join(vendorDir, '_loader.cjs');
-  if (!fs.existsSync(entryFile) || !fs.existsSync(loaderPath)) {
+  const envProxyPath = path.join(vendorDir, '_specovo-env.js');
+  if (!fs.existsSync(entryFile) || !fs.existsSync(loaderPath) || !fs.existsSync(envProxyPath)) {
     const buildScript = path.join(repoRoot, 'scripts', 'build-web-access-core.mjs');
     execFileSync(process.execPath, [buildScript], {
       cwd: repoRoot,
@@ -289,66 +305,34 @@ const SCRUBBED_AMBIENT_COOKIE_ENV_VARS = [
   'FEYNMAN_ALLOW_BROWSER_COOKIES',
 ] as const;
 
-let cookieScrubActiveCount = 0;
-const savedAmbientCookieEnv = new Map<string, string>();
-
 async function withEffectiveEnvOverlay<T>(
   effectiveEnv: NodeJS.ProcessEnv | undefined,
+  extraEnv: Readonly<Record<string, string | undefined>>,
   fn: () => Promise<T>,
 ): Promise<T> {
-  if (cookieScrubActiveCount === 0) {
-    for (const cookieKey of SCRUBBED_AMBIENT_COOKIE_ENV_VARS) {
-      const existingVal = process.env[cookieKey];
-      if (existingVal !== undefined) {
-        savedAmbientCookieEnv.set(cookieKey, existingVal);
-        delete process.env[cookieKey];
-      }
-    }
-  }
-  cookieScrubActiveCount += 1;
-
-  const injectedKeys: string[] = [];
+  const overlay: NodeJS.ProcessEnv = { ...process.env };
   if (effectiveEnv) {
     for (const [key, value] of Object.entries(effectiveEnv)) {
-      if (
-        typeof value !== 'string' ||
-        value.length === 0 ||
-        (SCRUBBED_AMBIENT_COOKIE_ENV_VARS as readonly string[]).includes(key)
-      ) {
+      if (typeof value !== 'string' || value.length === 0) {
         continue;
       }
-      const existingCount = envOverlayRefCounts.get(key) ?? 0;
-      if (existingCount > 0) {
-        envOverlayRefCounts.set(key, existingCount + 1);
-        injectedKeys.push(key);
-      } else if (process.env[key] === undefined) {
-        process.env[key] = value;
-        envOverlayRefCounts.set(key, 1);
-        injectedKeys.push(key);
+      const existing = overlay[key];
+      if (existing === undefined || existing === '') {
+        overlay[key] = value;
       }
     }
   }
-
-  try {
-    return await fn();
-  } finally {
-    for (const key of injectedKeys) {
-      const nextCount = (envOverlayRefCounts.get(key) ?? 1) - 1;
-      if (nextCount <= 0) {
-        envOverlayRefCounts.delete(key);
-        delete process.env[key];
-      } else {
-        envOverlayRefCounts.set(key, nextCount);
-      }
-    }
-    cookieScrubActiveCount = Math.max(0, cookieScrubActiveCount - 1);
-    if (cookieScrubActiveCount === 0) {
-      for (const [cookieKey, prevVal] of savedAmbientCookieEnv.entries()) {
-        process.env[cookieKey] = prevVal;
-      }
-      savedAmbientCookieEnv.clear();
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (value === undefined) {
+      delete overlay[key];
+    } else {
+      overlay[key] = value;
     }
   }
+  for (const cookieKey of SCRUBBED_AMBIENT_COOKIE_ENV_VARS) {
+    delete overlay[cookieKey];
+  }
+  return getWebAccessEnvAls().run(overlay, fn);
 }
 
 function resolveEphemeralFallbackHomeDir(): string {
@@ -374,13 +358,17 @@ function materializeEffectiveRuntimeDir(params: {
 
 async function getOrLoadWebToolRuntime(params: {
   readonly store: SpecovoStore;
+  readonly projectScopeKey: string;
 }): Promise<LoadedWebToolRuntime> {
   ensureVendorResolveHookInstalled();
   const vendorDir = ensureVendorBundlePresent();
   const { targetDir, serializedConfig } = materializeEffectiveRuntimeDir(params);
+  const safeScope = params.projectScopeKey.replace(/[^A-Za-z0-9_.-]/g, '_');
+  const cacheRootDir = path.join(targetDir, 'cache', safeScope);
+  fs.mkdirSync(cacheRootDir, { recursive: true, mode: 0o700 });
   const runtimeKey = crypto
     .createHash('sha256')
-    .update(`${targetDir}\0${serializedConfig}`)
+    .update(`${targetDir}\0${safeScope}\0${serializedConfig}`)
     .digest('hex')
     .slice(0, 16);
 
@@ -397,42 +385,40 @@ async function getOrLoadWebToolRuntime(params: {
       return doubleCheck;
     }
 
-    const previousPiDir = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = targetDir;
-    let coreMod: VendoredWebToolCoreModule;
-    let storageMod: VendoredStorageModule;
-    let pageQueryMod: VendoredPageQueryModule;
-    let retrievalOnlyMod: VendoredRetrievalOnlyModule;
-    try {
-      const nativeDynamicImport = requireFromHere(path.join(vendorDir, '_loader.cjs')) as <
-        T = unknown,
-      >(
-        specifier: string,
-      ) => Promise<T>;
-      const query = `?cfg=${runtimeKey}`;
-      [coreMod, storageMod, pageQueryMod, retrievalOnlyMod] = await Promise.all([
-        nativeDynamicImport<VendoredWebToolCoreModule>(
-          `${pathToFileURL(path.join(vendorDir, 'web-tool-core.js')).href}${query}`,
-        ),
-        nativeDynamicImport<VendoredStorageModule>(
-          `${pathToFileURL(path.join(vendorDir, 'storage.js')).href}${query}`,
-        ),
-        nativeDynamicImport<VendoredPageQueryModule>(
-          `${pathToFileURL(path.join(vendorDir, 'page-query.js')).href}${query}`,
-        ),
-        nativeDynamicImport<VendoredRetrievalOnlyModule>(
-          `${pathToFileURL(path.join(vendorDir, 'retrieval-only.js')).href}${query}`,
-        ),
-      ]);
-    } finally {
-      if (previousPiDir === undefined) {
-        delete process.env.PI_CODING_AGENT_DIR;
-      } else {
-        process.env.PI_CODING_AGENT_DIR = previousPiDir;
-      }
-    }
+    const importEnv = {
+      PI_CODING_AGENT_DIR: targetDir,
+      PI_WEB_ACCESS_CACHE_ROOT: cacheRootDir,
+    };
+    const [coreMod, storageMod, pageQueryMod, retrievalOnlyMod] = await withEffectiveEnvOverlay(
+      undefined,
+      importEnv,
+      async () => {
+        const nativeDynamicImport = requireFromHere(path.join(vendorDir, '_loader.cjs')) as <
+          T = unknown,
+        >(
+          specifier: string,
+        ) => Promise<T>;
+        const query = `?cfg=${runtimeKey}`;
+        return Promise.all([
+          nativeDynamicImport<VendoredWebToolCoreModule>(
+            `${pathToFileURL(path.join(vendorDir, 'web-tool-core.js')).href}${query}`,
+          ),
+          nativeDynamicImport<VendoredStorageModule>(
+            `${pathToFileURL(path.join(vendorDir, 'storage.js')).href}${query}`,
+          ),
+          nativeDynamicImport<VendoredPageQueryModule>(
+            `${pathToFileURL(path.join(vendorDir, 'page-query.js')).href}${query}`,
+          ),
+          nativeDynamicImport<VendoredRetrievalOnlyModule>(
+            `${pathToFileURL(path.join(vendorDir, 'retrieval-only.js')).href}${query}`,
+          ),
+        ]);
+      },
+    );
 
-    const config = coreMod.loadConfig();
+    const config = await withEffectiveEnvOverlay(undefined, importEnv, async () =>
+      coreMod.loadConfig(),
+    );
     retrievalOnlyMod.getRetrievalOnlyPolicy(config);
     const enabledTools: Record<keyof VendoredToolNames, boolean> = {
       webSearch: coreMod.isToolEnabled(config, 'webSearch'),
@@ -447,12 +433,15 @@ async function getOrLoadWebToolRuntime(params: {
       fetchModes: coreMod.resolveFetchModeConfig(config),
     };
 
+    const ownedResponseIds = new Set<string>();
     const storedIds: string[] = [];
     const remember = (id: string): void => {
+      ownedResponseIds.add(id);
       storedIds.push(id);
       while (storedIds.length > MAX_STORED_RESULTS) {
         const oldest = storedIds.shift();
         if (oldest) {
+          ownedResponseIds.delete(oldest);
           storageMod.deleteResult(oldest);
         }
       }
@@ -461,7 +450,11 @@ async function getOrLoadWebToolRuntime(params: {
     const core = coreMod.createWebToolCore({
       settings,
       storeFetchedContent(id, data) {
-        storageMod.storeResult(id, data);
+        if (typeof storageMod.storeFetchedContentResult === 'function') {
+          storageMod.storeFetchedContentResult(id, data);
+        } else {
+          storageMod.storeResult(id, data);
+        }
         remember(id);
       },
       publishResult(data) {
@@ -478,9 +471,12 @@ async function getOrLoadWebToolRuntime(params: {
     const loaded: LoadedWebToolRuntime = {
       key: runtimeKey,
       managedDir: targetDir,
+      projectScopeKey: safeScope,
+      cacheRootDir,
       enabledTools,
       core,
       markToolError: coreMod.markToolError,
+      ownedResponseIds,
     };
 
     if (runtimeCache.size >= MAX_CACHED_RUNTIMES) {
@@ -937,6 +933,7 @@ export type SourceCheckParameters = Static<typeof SourceCheckParametersSchema>;
 export interface CreateWebAccessExtensionOptions {
   readonly specovoHome?: string;
   readonly store?: SpecovoStore;
+  readonly projectId?: string;
   readonly resolveWebConfig?: () => ResolvedWorkflowWebConfig;
   readonly getModels?: () => Models;
   readonly getActiveRoleConfig?: () =>
@@ -986,6 +983,7 @@ export function createWebAccessExtension(
     readonly runtime: LoadedWebToolRuntime;
     readonly extensionContext: BridgedExtensionContext;
     readonly effectiveEnv: NodeJS.ProcessEnv;
+    readonly extraEnv: Readonly<Record<string, string>>;
   }> => {
     const store = resolveStore();
     const effectiveEnv = resolveEffectiveEnv();
@@ -1001,9 +999,21 @@ export function createWebAccessExtension(
       ? createSpecovoPaths(path.resolve(options.specovoHome)).authPath
       : store.paths.authPath;
 
+    const runtimeExtraEnv = (rt: LoadedWebToolRuntime): Record<string, string> => {
+      const pdfDir = options.projectId
+        ? path.join(store.paths.projectScratchTmpDir(options.projectId), 'web-pdf')
+        : path.join(rt.cacheRootDir, 'web-pdf');
+      return {
+        PI_CODING_AGENT_DIR: rt.managedDir,
+        PI_WEB_ACCESS_CACHE_ROOT: rt.cacheRootDir,
+        SPECOVO_WEB_PDF_OUTPUT_DIR: pdfDir,
+      };
+    };
+
     const [runtime, extensionContext] = await Promise.all([
       getOrLoadWebToolRuntime({
         store,
+        projectScopeKey: options.projectId ?? '__default__',
       }),
       buildWebToolExtensionContext({
         models,
@@ -1015,7 +1025,7 @@ export function createWebAccessExtension(
       }),
     ]);
 
-    return { runtime, extensionContext, effectiveEnv };
+    return { runtime, extensionContext, effectiveEnv, extraEnv: runtimeExtraEnv(runtime) };
   };
 
   const webSearchTool = defineTool({
@@ -1034,7 +1044,7 @@ export function createWebAccessExtension(
           'web_search',
         );
       }
-      const { runtime, extensionContext, effectiveEnv } = await prepareCallContext(
+      const { runtime, extensionContext, effectiveEnv, extraEnv } = await prepareCallContext(
         api,
         context,
       );
@@ -1045,7 +1055,7 @@ export function createWebAccessExtension(
         );
       }
       const { proxy: _ignoredProxy, ...safeSearchArgs } = args as Record<string, unknown>;
-      const result = await withEffectiveEnvOverlay(effectiveEnv, async () =>
+      const result = await withEffectiveEnvOverlay(effectiveEnv, extraEnv, async () =>
         runtime.markToolError(
           await runtime.core.webSearch(safeSearchArgs, context.abortSignal, {
             extensionContext,
@@ -1081,7 +1091,7 @@ export function createWebAccessExtension(
         };
       }
 
-      const { runtime, extensionContext, effectiveEnv } = await prepareCallContext(
+      const { runtime, extensionContext, effectiveEnv, extraEnv } = await prepareCallContext(
         api,
         context,
       );
@@ -1102,7 +1112,7 @@ export function createWebAccessExtension(
         ...(args.fields !== undefined ? { fields: args.fields } : {}),
       };
 
-      const result = await withEffectiveEnvOverlay(effectiveEnv, async () =>
+      const result = await withEffectiveEnvOverlay(effectiveEnv, extraEnv, async () =>
         runtime.markToolError(
           await runtime.core.fetchContent(sanitizedArgs, context.abortSignal, {
             extensionContext,
@@ -1129,7 +1139,7 @@ export function createWebAccessExtension(
           'get_search_content',
         );
       }
-      const { runtime, effectiveEnv } = await prepareCallContext(
+      const { runtime, effectiveEnv, extraEnv } = await prepareCallContext(
         api,
         context,
       );
@@ -1139,7 +1149,13 @@ export function createWebAccessExtension(
           'get_search_content',
         );
       }
-      const result = await withEffectiveEnvOverlay(effectiveEnv, async () =>
+      if (!runtime.ownedResponseIds.has(args.responseId)) {
+        return buildDisabledToolResult(
+          `Stored responseId "${args.responseId}" was not found or expired for this project.`,
+          'get_search_content',
+        );
+      }
+      const result = await withEffectiveEnvOverlay(effectiveEnv, extraEnv, async () =>
         runtime.markToolError(
           await runtime.core.getSearchContent(
             args as Record<string, unknown>,
@@ -1167,7 +1183,7 @@ export function createWebAccessExtension(
           'source_check',
         );
       }
-      const { runtime, extensionContext, effectiveEnv } = await prepareCallContext(
+      const { runtime, extensionContext, effectiveEnv, extraEnv } = await prepareCallContext(
         api,
         context,
       );
@@ -1178,7 +1194,7 @@ export function createWebAccessExtension(
         );
       }
       const { proxy: _ignoredProxy, ...safeSourceCheckArgs } = args as Record<string, unknown>;
-      const result = await withEffectiveEnvOverlay(effectiveEnv, async () =>
+      const result = await withEffectiveEnvOverlay(effectiveEnv, extraEnv, async () =>
         runtime.markToolError(
           await runtime.core.sourceCheck(safeSourceCheckArgs, context.abortSignal, {
             extensionContext,

@@ -900,14 +900,23 @@ export interface UnifiedBwrapBashToolOptions {
   readonly bashExecutor: SandboxedBashExecutor;
   readonly onStep?: (command: string) => void | Promise<void>;
   readonly onAfterExec?: (result: SandboxedBashResult) => void | Promise<void>;
-  readonly getExecutionTarget: () => {
-    readonly projectId: string;
-    readonly callerRole?: SandboxCallerRole;
-    readonly cwd: string;
-    readonly changeSlug?: string;
-    readonly worktreePath?: string;
-    readonly env?: Readonly<Record<string, string>>;
-  };
+  readonly getExecutionTarget: () =>
+    | {
+        readonly projectId: string;
+        readonly callerRole?: SandboxCallerRole;
+        readonly cwd: string;
+        readonly changeSlug?: string;
+        readonly worktreePath?: string;
+        readonly env?: Readonly<Record<string, string>>;
+      }
+    | Promise<{
+        readonly projectId: string;
+        readonly callerRole?: SandboxCallerRole;
+        readonly cwd: string;
+        readonly changeSlug?: string;
+        readonly worktreePath?: string;
+        readonly env?: Readonly<Record<string, string>>;
+      }>;
 }
 
 /**
@@ -925,7 +934,7 @@ export function createUnifiedBwrapBashTool(
       assert.ok(Value.Check(UnifiedBashParametersSchema, rawArgs), 'Invalid bash tool arguments');
       const args = rawArgs as { command: string; timeoutMs?: number };
       await options.onStep?.(args.command);
-      const target = options.getExecutionTarget();
+      const target = await options.getExecutionTarget();
       const activeWorktree = target.worktreePath;
 
       const result = await options.bashExecutor({

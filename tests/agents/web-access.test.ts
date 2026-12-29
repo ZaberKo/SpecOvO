@@ -1461,4 +1461,175 @@ describe('pi-durable Web Access Extension (pi-web-access WebToolCore Integration
       expect(tool.replay).toBe('safe');
     }
   });
+
+  it('never mutates global process.env during web_search (even when ambient env is empty string), strips .env secrets from bwrap, and isolates responseIds across projects', async () => {
+    const store = new SpecovoStore({ homeDir: specovoHome });
+    store.initializeSync();
+    store.upsertDotEnv({
+      ANTHROPIC_API_KEY: 'sk-ant-dotenv-secret-001',
+      CORP_SEARCH_KEY: 'corp-dotenv-secret-002',
+    });
+
+    let observedHeaderDuringCall: string | undefined;
+    let processEnvSnapshotDuringCall: {
+      readonly anthropic: string | undefined;
+      readonly corp: string | undefined;
+    } = { anthropic: undefined, corp: undefined };
+
+    const searchServer = await startLocal127Server((req, res) => {
+      observedHeaderDuringCall = String(req.headers['x-api-key'] ?? '');
+      processEnvSnapshotDuringCall = {
+        anthropic: process.env.ANTHROPIC_API_KEY,
+        corp: process.env.CORP_SEARCH_KEY,
+      };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          items: [
+            {
+              title: 'SpecOvO AsyncLocalStorage Guide',
+              url: 'https://docs.example.com/als',
+              snippet: 'Isolates credentials per async context without mutating process.env.',
+            },
+          ],
+        }),
+      );
+    });
+    openServers.push(searchServer);
+
+    await fs.writeFile(
+      store.paths.webSearchConfigPath,
+      JSON.stringify({
+        provider: 'corp',
+        allowHttpBaseUrls: true,
+        ssrf: {
+          allowRanges: ['127.0.0.1/32'],
+        },
+        customSearchProviders: {
+          corp: {
+            url: `${searchServer.baseUrl}/search`,
+            method: 'GET',
+            apiKey: '$CORP_SEARCH_KEY',
+            apiKeyHeader: 'X-API-Key',
+            query: { q: '{query}' },
+            results: 'items',
+            fields: { title: 'title', url: 'url', snippet: 'snippet' },
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+    const prevCorp = process.env.CORP_SEARCH_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    process.env.CORP_SEARCH_KEY = '';
+
+    try {
+      // 1. BwrapSandbox strips ALL `.env` keys even if leaked onto process.env
+      store.writeProjectConfig('proj-a', {
+        name: 'proj-a',
+        repoPath: targetRepoDir,
+        chatId: 'oc_proj_a',
+        maintainers: ['ou_m1'],
+        members: ['ou_u1'],
+        initialized: true,
+      });
+      const sandbox = new BwrapSandbox({ store, siblingCacheTtlMs: 0 });
+      const bwrapSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        store,
+        project: store.readProjectConfig('proj-a'),
+        callerRole: 'orchestrator',
+        command: 'env',
+      });
+      expect(bwrapSpec.env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(bwrapSpec.env.CORP_SEARCH_KEY).toBeUndefined();
+
+      // 2. Run web_search in proj-a and try reading its responseId from proj-b
+      const faux = fauxProvider({
+        provider: 'faux-als',
+        models: [{ id: 'faux-als-v1', reasoning: false }],
+      });
+      const models = createModels();
+      models.setProvider(faux.provider);
+      let capturedResponseId = '';
+      let projBReadResult = { text: '', isError: false };
+      let step = 0;
+      faux.setResponses([
+        () => {
+          step += 1;
+          return fauxAssistantMessage(
+            [fauxToolCall('web_search', { query: 'als isolation', provider: 'corp' })],
+            { stopReason: 'toolUse' },
+          );
+        },
+        (ctx) => {
+          step += 1;
+          const res = extractLastToolResultText(ctx, 'web_search');
+          const m = res.text.match(/responseId["':=\s]+([A-Za-z0-9_-]+)/i) ??
+            JSON.stringify(ctx.messages).match(/"responseId":"([A-Za-z0-9_-]+)"/);
+          capturedResponseId = m?.[1] ?? '';
+          return fauxAssistantMessage(`Done search: ${capturedResponseId}`);
+        },
+        () => {
+          step += 1;
+          return fauxAssistantMessage(
+            [fauxToolCall('get_search_content', { responseId: capturedResponseId || 'missing' })],
+            { stopReason: 'toolUse' },
+          );
+        },
+        (ctx) => {
+          projBReadResult = extractLastToolResultText(ctx, 'get_search_content');
+          return fauxAssistantMessage('Checked cross-project read.');
+        },
+      ]);
+
+      await runGenericSubagent({
+        id: 'als111',
+        parentId: 'par111',
+        description: 'Project A search',
+        projectId: 'proj-a',
+        repoPath: targetRepoDir,
+        threadId: 'omt_als_a',
+        task: 'Search corp docs',
+        specovoHome,
+        models,
+        model: { provider: 'faux-als', modelId: 'faux-als-v1' },
+        cwd: targetRepoDir,
+        bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      });
+
+      expect(observedHeaderDuringCall).toBe('corp-dotenv-secret-002');
+      // Global process.env was NEVER mutated during the live HTTP request!
+      expect(processEnvSnapshotDuringCall).toEqual({
+        anthropic: undefined,
+        corp: '',
+      });
+      expect(capturedResponseId.length).toBeGreaterThan(0);
+
+      // Project B cannot read Project A's responseId
+      await runGenericSubagent({
+        id: 'als222',
+        parentId: 'par222',
+        description: 'Project B probe',
+        projectId: 'proj-b',
+        repoPath: targetRepoDir,
+        threadId: 'omt_als_b',
+        task: 'Try reading proj-a responseId',
+        specovoHome,
+        models,
+        model: { provider: 'faux-als', modelId: 'faux-als-v1' },
+        cwd: targetRepoDir,
+        bashExecutor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      });
+      expect(projBReadResult.isError).toBe(true);
+      expect(projBReadResult.text).toContain('not found or expired for this project');
+    } finally {
+      if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevAnthropic;
+      if (prevCorp === undefined) delete process.env.CORP_SEARCH_KEY;
+      else process.env.CORP_SEARCH_KEY = prevCorp;
+    }
+  });
 });

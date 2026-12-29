@@ -1578,4 +1578,198 @@ describe('Task 5.2: Persistent Per-Thread Orchestrator & Symmetric pi-subagents 
 
     await mutexManager.closeAll();
   });
+
+  it('does not deadlock when Orchestrator calls stopWorkflowSubagents inside a Subagent send_message wake turn, preserves delivery on wake error, and reloads auth.json live', async () => {
+    // 1. ThreadMailbox.releaseDelivery only releases the targeted delivery ID
+    const { ThreadMailbox } = await import('../../src/agents/mailbox-registry.js');
+    const mb = new ThreadMailbox([
+      {
+        id: 'd1',
+        from: 'sub111',
+        to: 'root00',
+        kind: 'message',
+        description: 'a',
+        content: 'one',
+        createdAt: 1,
+      },
+      {
+        id: 'd2',
+        from: 'sub222',
+        to: 'root00',
+        kind: 'message',
+        description: 'b',
+        content: 'two',
+        createdAt: 2,
+      },
+    ]);
+    expect(mb.take('root00')?.id).toBe('d1');
+    expect(mb.take('root00')?.id).toBe('d2');
+    expect(mb.hasUnclaimedPendingFor('root00')).toBe(false);
+    mb.releaseDelivery('d1');
+    expect(mb.hasUnclaimedPendingFor('root00')).toBe(true);
+    expect(mb.take('root00')?.id).toBe('d1');
+    expect(mb.take('root00')).toBeUndefined();
+
+    // 2. Non-blocking Subagent send_message + stopWorkflowSubagents inside wake turn (zero deadlock)
+    //    AND busy hibernateThread refusal while foreground turn is active
+    const setup = createTestSetup();
+    let resolveStopInsideWake!: () => void;
+    const stopInsideWakeDone = new Promise<void>((r) => {
+      resolveStopInsideWake = r;
+    });
+    let releaseSubBash!: () => void;
+    const subBashGate = new Promise<void>((r) => {
+      releaseSubBash = r;
+    });
+    let hibernateResultDuringTurn: boolean | undefined;
+
+    let orchStep = 0;
+    let subStep = 0;
+    let manager!: ThreadOrchestratorManager;
+    const router = (ctx: TranscriptContext) => {
+      const isSub = isSubagentTurn(extractPromptAndTools(ctx));
+      if (!isSub) {
+        orchStep += 1;
+        if (orchStep === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('subagent_spawn', {
+                description: 'Blocker notifier',
+                task: 'Send upward message while parent is idle.',
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          );
+        }
+        return fauxAssistantMessage('Spawned blocker notifier.');
+      }
+      subStep += 1;
+      if (subStep === 1) {
+        return fauxAssistantMessage(
+          [fauxToolCall('bash', { command: 'wait-until-parent-idle' })],
+          { stopReason: 'toolUse' },
+        );
+      }
+      if (subStep === 2) {
+        const pm = JSON.stringify(ctx.messages).match(/Parent ID: ([a-z0-9]{6})/);
+        const parentId = pm?.[1] ?? '';
+        return fauxAssistantMessage(
+          [
+            fauxToolCall('send_message', {
+              id: parentId,
+              message: 'Blocked on external API; abandoning workflow.',
+            }),
+            fauxToolCall('bash', { command: 'post-send-hold' }),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage('Finished.');
+    };
+    setup.faux.setResponses(Array.from({ length: 10 }, () => router));
+
+    manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models: setup.models,
+      globalConfig: setup.globalConfig,
+      bashExecutor: async (req) => {
+        if (req.command === 'wait-until-parent-idle') {
+          await subBashGate;
+        } else if (req.command === 'post-send-hold') {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+      async onMailboxDelivery(ev) {
+        if (ev.delivery.kind === 'message') {
+          ev.deferAcknowledge?.();
+          await Promise.race([
+            manager.stopWorkflowSubagents(setup.projectConfig.name, 'omt_no_deadlock_1'),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error('Deadlocked in stopWorkflowSubagents!')), 2000),
+            ),
+          ]);
+          ev.acknowledge?.();
+          resolveStopInsideWake();
+        }
+      },
+    });
+
+    const turnPromise = manager.handleThreadMessage({
+      projectConfig: setup.projectConfig,
+      threadId: 'omt_no_deadlock_1',
+      senderId: 'ou_maint_1',
+      messageText: 'Start workflow subagent',
+      changeSlug: 'fix-export',
+      worktreePath: worktreeDir,
+    });
+    // Attempt hibernate while foreground turn is acquiring/running -> must return false
+    const turnRes = await turnPromise;
+    expect(turnRes.status).toBe('answered');
+    // Subagent is currently running -> hibernateThread MUST refuse!
+    hibernateResultDuringTurn = await manager.hibernateThread(
+      setup.projectConfig.name,
+      'omt_no_deadlock_1',
+    );
+    expect(hibernateResultDuringTurn).toBe(false);
+
+    releaseSubBash();
+    await stopInsideWakeDone;
+    await manager.closeAll();
+
+    // 3. SpecovoCredentialStore stat-gated auth.json reload & non-clobbering modify()
+    const { SpecovoCredentialStore } = await import('../../src/cli/models-auth.js');
+    const { SpecovoStore } = await import('../../src/storage/store.js');
+    const authStore = new SpecovoStore({ homeDir: specovoHome, env: {} });
+    authStore.initializeSync();
+    await fs.writeFile(
+      authStore.paths.authPath,
+      JSON.stringify({
+        anthropic: { type: 'api_key', key: 'sk-ant-initial' },
+      }),
+      { mode: 0o600 },
+    );
+    const credStore = new SpecovoCredentialStore({
+      store: authStore,
+      piAuthPath: null,
+    });
+    expect(await credStore.read('anthropic')).toEqual({
+      type: 'api_key',
+      key: 'sk-ant-initial',
+    });
+    expect(await credStore.read('openai')).toBeUndefined();
+
+    // Simulate external `specovo login openai` writing auth.json while daemon is live
+    await new Promise((r) => setTimeout(r, 15));
+    await fs.writeFile(
+      authStore.paths.authPath,
+      JSON.stringify({
+        anthropic: { type: 'api_key', key: 'sk-ant-initial' },
+        openai: { type: 'oauth', refresh: 'ref_1', access: 'acc_1', expires: 9999999999999 },
+      }),
+      { mode: 0o600 },
+    );
+    expect(await credStore.read('openai')).toEqual({
+      type: 'oauth',
+      refresh: 'ref_1',
+      access: 'acc_1',
+      expires: 9999999999999,
+    });
+
+    // Modifying anthropic MUST NOT clobber the externally added openai credential
+    await credStore.modify('anthropic', async () => ({
+      type: 'api_key',
+      key: 'sk-ant-rotated',
+    }));
+    const persistedAuth = JSON.parse(
+      await fs.readFile(authStore.paths.authPath, 'utf8'),
+    ) as Record<string, unknown>;
+    expect(persistedAuth.anthropic).toEqual({ type: 'api_key', key: 'sk-ant-rotated' });
+    expect(persistedAuth.openai).toEqual({
+      type: 'oauth',
+      refresh: 'ref_1',
+      access: 'acc_1',
+      expires: 9999999999999,
+    });
+  });
 });

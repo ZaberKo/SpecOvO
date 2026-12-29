@@ -68,6 +68,7 @@ export interface DispatchBoundThreadTurnInput {
   readonly ensureHerdrIfActive?: boolean;
   readonly includeRoleOverrides?: boolean;
   readonly releaseMailboxWake?: () => void;
+  readonly acknowledgeMailboxDelivery?: () => void;
 }
 
 export interface WorkflowTurnDispatcherDeps {
@@ -310,6 +311,9 @@ export class WorkflowTurnDispatcher {
       orchestrator: this.deps.orchestrator,
       registry: this.deps.streamingCards,
       ...(input.releaseMailboxWake ? { releaseMailboxWake: input.releaseMailboxWake } : {}),
+      ...(input.acknowledgeMailboxDelivery
+        ? { acknowledgeMailboxDelivery: input.acknowledgeMailboxDelivery }
+        : {}),
       stopActionPayload: {
         scope: 'bound_group',
         projectId: project.name,
@@ -588,6 +592,7 @@ export class WorkflowTurnDispatcher {
   }
 
   public handleMailboxDelivery(event: MailboxWakeEvent): Promise<void> {
+    event.deferAcknowledge?.();
     if (event.delivery.id) {
       addBoundedId(this.handledMailboxDeliveryIds, event.delivery.id);
     }
@@ -641,6 +646,7 @@ export class WorkflowTurnDispatcher {
         event.changeSlug,
       );
       if (explicitTask && !isActiveChangeStage(explicitTask.stage)) {
+        event.acknowledge?.();
         releaseWake();
         this.deps.streamingCards.notifyThreadSettled(event.projectId, event.threadId);
         return;
@@ -703,6 +709,7 @@ export class WorkflowTurnDispatcher {
       ...(herdrController ? { herdrController } : {}),
       includeRoleOverrides: true,
       releaseMailboxWake: releaseWake,
+      ...(event.acknowledge ? { acknowledgeMailboxDelivery: event.acknowledge } : {}),
     });
 
     if (activeTask && (activeTask.stage === 'coding' || activeTask.stage === 'verifying')) {
