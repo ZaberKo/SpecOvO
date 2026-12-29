@@ -963,8 +963,8 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
 
     const streamsBeforeHiddenActivity = mock.streamedElements.length;
 
-    // Orchestrator runs 5 root steps (Thinking + 4 tools): intermediate thinking_delta tokens emit 0 element pushes,
-    // while the borderless 4-line rolling ticker shows `… N earlier steps` + recent non-expandable 1-line steps + active spinner!
+    // Orchestrator runs root steps (Thinking + 4 tools): intermediate thinking_delta tokens emit 0 element pushes,
+    // while the borderless top 3+1 live action feed shows up to 3 concrete actions + active spinner (omitting `… N earlier steps` and completed `Thought`)!
     await session.handleTurnEvent({
       type: "thinking_start",
       streamId: "s_hide_1",
@@ -991,7 +991,7 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       content: "Internal reasoning hidden in viewer group",
       durationMs: 220,
     });
-    // Back-to-back completed thinking block coalesces into a single `✓ Thought` entry
+    // Back-to-back completed thinking blocks leave zero `✓ Thought` history rows in the compact 3+1 action feed
     await session.handleTurnEvent({
       type: "thinking_start",
       streamId: "s_hide_1b",
@@ -1383,6 +1383,65 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(vocabJson).toContain("✓ Read Feishu doc");
     expect(vocabJson).toContain("✓ Finish workflow (keep branch)");
     expect(vocabJson).toContain("Sending approval card…");
+    // Verify quoted flag arguments, quoted >=22-char slugs, `herdr tab close` / `workspace list`, chained `tab close reviewer-r1` + `agent prompt CODER`, and clean fallback `Run <cmd>` quote preservation!
+    const quoteEdgeCases: ReadonlyArray<readonly [string, string]> = [
+      ['herdr --session "$HERDR_SESSION" tab close reviewer-r1', "✓ Close Reviewer tab"],
+      ['herdr --session "$HERDR_SESSION" workspace list --json', "✓ Check Herdr workspace"],
+      [
+        'specovo-bot start --base "main" refine-compact-activity-layout',
+        "✓ Start workflow refine-compact-activity-layout",
+      ],
+      [
+        'specovo-bot start "refine-compact-activity-layout"',
+        "✓ Start workflow refine-compact-activity-layout",
+      ],
+      [
+        'specovo-bot card --workflow "feat-a" approval --phase plan --file out.md',
+        "✓ Send approval card",
+      ],
+      [
+        'git -C "worktrees/feat-a" status --short --branch',
+        '✓ Run git -C "worktrees/feat-a" status --short --branch',
+      ],
+      ["node -e 'ok' --input-type=module", "✓ Run node -e 'ok' --input-type=module"],
+      [
+        [
+          'herdr --session "$HERDR_SESSION" tab close reviewer-r1',
+          "PROMPT=$(cat <<'EOF'",
+          "Fix issue",
+          "EOF",
+          ")",
+          'herdr --session "$HERDR_SESSION" agent prompt "$SPECOVO_HERDR_CODER_PANE_ID" "$PROMPT" --wait',
+        ].join("\n"),
+        "✓ Dispatch to Coder",
+      ],
+    ];
+    for (const [cmd, expectedLabel] of quoteEdgeCases) {
+      const formatted = formatToolBlock({
+        toolName: "bash",
+        arguments: { command: cmd },
+        status: "done",
+      });
+      const probeCard = buildStreamingReplyCard({
+        phase: "streaming",
+        showActivity: false,
+        blocks: [
+          {
+            id: "tl_q0",
+            kind: "tool",
+            toolCallId: "tq0",
+            toolName: "bash",
+            status: "done",
+            ...formatted,
+          },
+        ],
+        text: "",
+      });
+      const histContent = (probeCard.body.elements[0] as { content?: string })?.content ?? "";
+      expect(histContent).toContain(expectedLabel);
+      expect(histContent).not.toContain('…"');
+      expect(histContent).not.toContain("…'");
+    }
 
     // Subagent finishes and Orchestrator completes final reply -> ALL rolling tickers vanish cleanly!
     await session.handleTurnEvent({

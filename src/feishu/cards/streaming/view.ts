@@ -441,7 +441,51 @@ function isTrivialSetupShellSegment(seg: string): boolean {
   );
 }
 
-function cleanCleanedShellSegments(raw: string): string[] {
+function collapseLongShellQuotes(
+  seg: string,
+  maxQuotedInnerChars = 22,
+): string {
+  let out = "";
+  let i = 0;
+  while (i < seg.length) {
+    const ch = seg[i]!;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let inner = "";
+      let j = i + 1;
+      let closed = false;
+      while (j < seg.length) {
+        const c = seg[j]!;
+        if (c === "\\" && quote === '"' && j + 1 < seg.length) {
+          inner += c + seg[j + 1]!;
+          j += 2;
+          continue;
+        }
+        if (c === quote) {
+          closed = true;
+          j += 1;
+          break;
+        }
+        inner += c;
+        j += 1;
+      }
+      if (!closed) {
+        out += inner.length >= 12 ? `${quote}…${quote}` : `${quote}${inner}`;
+      } else if (inner.length > maxQuotedInnerChars) {
+        out += `${quote}…${quote}`;
+      } else {
+        out += `${quote}${inner}${quote}`;
+      }
+      i = j;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function extractSubstantiveShellSegments(raw: string): string[] {
   const heredocStripped = stripShellHeredocsAndContinuations(raw)
     .replace(/\s+/g, " ")
     .trim();
@@ -453,20 +497,25 @@ function cleanCleanedShellSegments(raw: string): string[] {
   const chosen = nonTrivial.length > 0 ? nonTrivial : allSegments;
 
   return chosen
-    .map((seg) => {
-      let s = seg
+    .map((seg) =>
+      seg
         .replace(/\s+(?:2>&1|[12]?>\/dev\/null)\b/g, "")
         .replace(COMPACT_PROSE_FLAG_RE, "")
-        .replace(/^(herdr\s+send\s+\S+)\s+(?:"[^"]*(?:"|$)|'[^']*(?:'|$)).*$/, "$1")
-        .replace(/"([^"]{22,})"(?=\s|$)/g, '"…"')
-        .replace(/'([^']{22,})'(?=\s|$)/g, "'…'")
-        .replace(/"[^"]{12,}(?:…|\.\.\.)?$/, '"…"')
-        .replace(/'[^']{12,}(?:…|\.\.\.)?$/, "'…'")
-        .trim();
-      s = s.replace(/\s+/g, " ");
-      return s;
-    })
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
     .filter(Boolean);
+}
+
+function formatFallbackShellSegment(seg: string): string {
+  return collapseLongShellQuotes(
+    seg.replace(
+      /^(herdr\s+send\s+\S+)\s+(?:"[^"]*(?:"|$)|'[^']*(?:'|$)).*$/,
+      "$1",
+    ),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function withActiveEllipsis(text: string): string {
@@ -489,11 +538,10 @@ const SPECOVO_BOT_START_VALUE_FLAGS = new Set([
   "--project",
 ]);
 
-function extractFirstPositionalToken(
-  rawRest: string,
+function extractFirstPositionalFromTokens(
+  tokens: readonly string[],
   flagsWithValue: ReadonlySet<string>,
 ): string {
-  const tokens = rawRest.split(/\s+/).filter(Boolean);
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
     if (tok.startsWith("-")) {
@@ -552,13 +600,15 @@ function parseSemanticShellSegment(
   rawFullCmd: string,
   mode: "history" | "active",
 ): { readonly priority: number; readonly phrase: string } | undefined {
-  const botMatch = /^(?:\S*\/)?specovo-bot\s+(\S+)(?:\s+(.*))?$/.exec(seg);
-  if (botMatch) {
-    const sub = botMatch[1]!;
-    const rest = (botMatch[2] ?? "").trim();
+  const tokens = tokenizeShellWords(seg);
+  const binBase = tokens[0]?.split("/").at(-1) ?? "";
+
+  if (binBase === "specovo-bot") {
+    const sub = tokens[1] ?? "";
+    const restTokens = tokens.slice(2);
     if (sub === "stage") {
-      const stageToken = extractFirstPositionalToken(
-        rest,
+      const stageToken = extractFirstPositionalFromTokens(
+        restTokens,
         new Set(["--workflow", "--project", "--note"]),
       );
       const stageLabel = stageToken ? capitalizeWord(stageToken) : "Next";
@@ -573,11 +623,11 @@ function parseSemanticShellSegment(
       };
     }
     if (sub === "start") {
-      const slugToken = extractFirstPositionalToken(
-        rest,
+      const slugToken = extractFirstPositionalFromTokens(
+        restTokens,
         SPECOVO_BOT_START_VALUE_FLAGS,
       );
-      const suffix = slugToken ? ` ${sanitizeCompactPlainArg(slugToken, 32)}` : "";
+      const suffix = slugToken ? ` ${sanitizeCompactPlainArg(slugToken, 40)}` : "";
       return {
         priority: 100,
         phrase:
@@ -587,8 +637,8 @@ function parseSemanticShellSegment(
       };
     }
     if (sub === "card") {
-      const cardKind = extractFirstPositionalToken(
-        rest,
+      const cardKind = extractFirstPositionalFromTokens(
+        restTokens,
         new Set(["--workflow", "--project", "--phase", "--file"]),
       );
       if (cardKind === "approval") {
@@ -608,13 +658,13 @@ function parseSemanticShellSegment(
       };
     }
     if (sub === "finish") {
-      if (/\B--abandon\b/.test(rest)) {
+      if (restTokens.includes("--abandon")) {
         return {
           priority: 100,
           phrase: mode === "active" ? "Abandoning workflow…" : "Abandon workflow",
         };
       }
-      if (/\B--no-merge\b/.test(rest)) {
+      if (restTokens.includes("--no-merge")) {
         return {
           priority: 100,
           phrase:
@@ -639,8 +689,6 @@ function parseSemanticShellSegment(
     }
   }
 
-  const tokens = tokenizeShellWords(seg);
-  const binBase = tokens[0]?.split("/").at(-1) ?? "";
   if (binBase === "herdr" || binBase === "hc") {
     let idx = 1;
     while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
@@ -738,9 +786,8 @@ function parseSemanticShellSegment(
     }
   }
 
-  const larkMatch = /^(?:\S*\/)?lark-cli\s+(\S+)/.exec(seg);
-  if (larkMatch) {
-    const domain = larkMatch[1]!;
+  if (binBase === "lark-cli") {
+    const domain = tokens[1] ?? "";
     if (domain === "docs" || domain === "doc") {
       return {
         priority: 65,
@@ -776,9 +823,9 @@ function formatSemanticBashAction(
   rawCmd: string,
   mode: "history" | "active",
 ): string {
-  const segments = cleanCleanedShellSegments(rawCmd);
+  const rawSegments = extractSubstantiveShellSegments(rawCmd);
   let bestMatch: { readonly priority: number; readonly phrase: string } | undefined;
-  for (const seg of segments) {
+  for (const seg of rawSegments) {
     const parsed = parseSemanticShellSegment(seg, rawCmd, mode);
     if (parsed && (!bestMatch || parsed.priority >= bestMatch.priority)) {
       bestMatch = parsed;
@@ -788,7 +835,10 @@ function formatSemanticBashAction(
     return bestMatch.phrase;
   }
 
-  const summary = clipSingleLine(segments.join(", "), 52);
+  const fallbackSegments = rawSegments
+    .map(formatFallbackShellSegment)
+    .filter(Boolean);
+  const summary = clipSingleLine(fallbackSegments.join(", "), 52);
   if (!summary) {
     return mode === "active" ? "Running command…" : "Run command";
   }
