@@ -74,6 +74,7 @@ export class ConfigPanelController {
   private readonly onConfigUpdated?: ConfigPanelControllerOptions["onConfigUpdated"];
   private readonly activeEphemeralMessages = new Map<string, string>();
   private readonly pendingCloseDeletes = new Set<Promise<void>>();
+  private readonly pendingCloseTimers = new Set<NodeJS.Timeout>();
 
   public constructor(options: ConfigPanelControllerOptions) {
     this.store = options.store;
@@ -95,6 +96,9 @@ export class ConfigPanelController {
   public async flushPendingCloseDeletes(): Promise<void> {
     if (this.pendingCloseDeletes.size === 0) {
       return;
+    }
+    for (const timer of this.pendingCloseTimers) {
+      timer.ref?.();
     }
     await Promise.all([...this.pendingCloseDeletes]);
   }
@@ -375,6 +379,7 @@ export class ConfigPanelController {
         const client = this.getClient(scope === "project" ? projectId : undefined);
         const deleteTask = new Promise<void>((resolve) => {
           const timer = setTimeout(async () => {
+            this.pendingCloseTimers.delete(timer);
             try {
               for (const msgId of candidateMessageIds) {
                 if (ephemeral) {
@@ -387,6 +392,7 @@ export class ConfigPanelController {
               resolve();
             }
           }, this.closeDeleteDelayMs);
+          this.pendingCloseTimers.add(timer);
           timer.unref?.();
         });
         this.pendingCloseDeletes.add(deleteTask);

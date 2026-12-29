@@ -799,7 +799,12 @@ export class StreamingReplyCardSession {
     if (existing) {
       existing.subagentId = event.subagentId;
       if (event.description.trim()) {
-        existing.description = event.description.trim();
+        const cleanIncoming = event.description.trim().replace(/^↳\s*/, "");
+        existing.description = existing.description.startsWith("↳ ")
+          ? cleanIncoming
+            ? `↳ ${cleanIncoming}`
+            : existing.description
+          : event.description.trim();
       }
       if (normalizedPrompt && !existing.prompt) {
         existing.prompt = normalizedPrompt;
@@ -1037,6 +1042,7 @@ export class StreamingReplyCardSession {
         arguments: event.arguments,
         status: "running",
         pathRoots: effectiveRoots,
+        isSubagentCaller: true,
       });
       subagent.children.push({
         id: `sa_tl_${this.nextChildSeq++}`,
@@ -1208,6 +1214,7 @@ export class StreamingReplyCardSession {
         outputText: event.outputText,
         durationMs: event.durationMs,
         pathRoots: effectiveRoots,
+        isSubagentCaller: true,
       });
       let existing: MutableToolBlock | undefined;
       for (let i = subagent.children.length - 1; i >= 0; i -= 1) {

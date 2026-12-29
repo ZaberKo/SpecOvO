@@ -1803,5 +1803,299 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(finalJson).toContain("```json\\n[\\n  {\\n    \\\"id\\\": \\\"a1b2c3\\\"");
     expect(finalJson).toContain("https://open.feishu.cn/doc/cardkit");
     expect(finalJson).toContain('resp_99 query=\\"ephemeral delete\\" url#0');
+
+    // 4. `showActivity: false` tag-overflow stress check (55 running Subagents + 40 hidden root steps):
+    // hidden root Thinking & Tool steps MUST NEVER leak into a root `Earlier steps (N)` collapsible_panel!
+    const stressBlocks: StreamingTurnBlock[] = [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        id: `thk_h_${i}`,
+        kind: "thinking" as const,
+        status: "done" as const,
+        content: `SECRET_HIDDEN_THOUGHT_${i}`,
+        durationMs: 50,
+      })),
+      ...Array.from({ length: 20 }, (_, i) => ({
+        id: `tl_h_${i}`,
+        kind: "tool" as const,
+        toolCallId: `tc_h_${i}`,
+        toolName: "bash",
+        status: "done" as const,
+        title: `✓ $ SECRET_HIDDEN_TOOL_${i} · 10ms`,
+        detailMarkdown: `\`\`\`bash\nSECRET_HIDDEN_TOOL_${i}\n\`\`\``,
+        durationMs: 10,
+      })),
+      ...Array.from({ length: 55 }, (_, i) => ({
+        id: `sa_stress_${i}`,
+        kind: "subagent" as const,
+        subagentId: `sg${String(i).padStart(4, "0")}`,
+        description: `Parallel task ${i}`,
+        prompt: `Run task ${i}`,
+        status: "running" as const,
+        children: [],
+      })),
+    ];
+    const stressCard = buildStreamingReplyCard({
+      phase: "streaming",
+      showActivity: false,
+      spinnerImgKey: "img_v3_0238_spinner",
+      stopActionPayload: { scope: "bound_group", projectId: "demo-app", threadId: "omt_stress" },
+      blocks: stressBlocks,
+      text: "",
+    });
+    assertValidCardV2Schema(stressCard);
+    expect(countCardKitTagNodes(stressCard)).toBeLessThanOrEqual(185);
+    expect(Buffer.byteLength(JSON.stringify(stressCard), "utf8")).toBeLessThanOrEqual(
+      CARD_COALESCE_BYTE_THRESHOLD,
+    );
+    const stressBodyNoFooter = JSON.stringify(stressCard.body.elements.slice(0, -2));
+    expect(stressBodyNoFooter).not.toContain("SECRET_HIDDEN_THOUGHT_");
+    expect(stressBodyNoFooter).not.toContain("SECRET_HIDDEN_TOOL_");
+    expect(JSON.stringify(stressCard)).not.toContain("SECRET_HIDDEN_THOUGHT_");
+  });
+
+  it("renders upward 6-char Parent ID send_message as 'send_message → Orchestrator' and preserves '↳ <description>' across real isResume subagent_start end-to-end", async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "specovo-e2e-custom-tools-"));
+    const specovoHome = path.join(tempRoot, "home");
+    const repoDir = path.join(tempRoot, "repo");
+    await fs.mkdir(repoDir, { recursive: true });
+
+    const faux = fauxProvider({ provider: "faux", models: [{ id: "faux-1" }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    let releaseRound1!: () => void;
+    const round1Gate = new Promise<void>((resolve) => {
+      releaseRound1 = resolve;
+    });
+    let releaseAfterUpwardMsg!: () => void;
+    const afterUpwardMsgGate = new Promise<void>((resolve) => {
+      releaseAfterUpwardMsg = resolve;
+    });
+    let releaseRound2!: () => void;
+    const round2Gate = new Promise<void>((resolve) => {
+      releaseRound2 = resolve;
+    });
+
+    let capturedParentId = "";
+    let capturedSubagentId = "";
+    let orchTurnCalls = 0;
+    let subTurnCalls = 0;
+
+    const router = (ctx: TranscriptContext) => {
+      const serialized = JSON.stringify(ctx.messages);
+      const isSubagent = serialized.includes("<subagent_context>");
+      if (!isSubagent) {
+        orchTurnCalls += 1;
+        if (orchTurnCalls === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall("subagent_spawn", {
+                description: "Audit search index",
+                task: "Inspect DOMParser indexer.",
+              }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        }
+        if (orchTurnCalls === 2) {
+          const spawnOut = JSON.stringify(ctx.messages.at(-1) ?? "");
+          const idMatch = /"id\\":\\"([a-z0-9]{6})\\"/.exec(spawnOut);
+          if (idMatch?.[1]) {
+            capturedSubagentId = idMatch[1];
+          }
+          return fauxAssistantMessage("Spawned Subagent for Round 1.");
+        }
+        if (orchTurnCalls === 3) {
+          return fauxAssistantMessage("Noted interim upward Subagent message.");
+        }
+        if (orchTurnCalls === 4) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall("send_message", {
+                id: capturedSubagentId,
+                message: "Run Round 2 focus check.",
+              }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        }
+        if (orchTurnCalls === 5) {
+          return fauxAssistantMessage("Woke Subagent for Round 2.");
+        }
+        return fauxAssistantMessage("Both Subagent rounds verified.");
+      }
+
+      subTurnCalls += 1;
+      const parentMatch = /Parent ID:\s*([a-z0-9]{6})/.exec(serialized);
+      if (parentMatch?.[1]) {
+        capturedParentId = parentMatch[1];
+      }
+      if (subTurnCalls === 1) {
+        return fauxAssistantMessage(
+          [fauxToolCall("bash", { command: "wait-round-1" })],
+          { stopReason: "toolUse" },
+        );
+      }
+      if (subTurnCalls === 2) {
+        return fauxAssistantMessage(
+          [
+            fauxToolCall("send_message", {
+              id: capturedParentId,
+              message: "Interim upward status update from Subagent.",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }
+      if (subTurnCalls === 3) {
+        return fauxAssistantMessage(
+          [fauxToolCall("bash", { command: "wait-after-upward" })],
+          { stopReason: "toolUse" },
+        );
+      }
+      if (subTurnCalls === 4) {
+        return fauxAssistantMessage("Round 1 Subagent report.");
+      }
+      if (subTurnCalls === 5) {
+        return fauxAssistantMessage(
+          [fauxToolCall("bash", { command: "wait-round-2" })],
+          { stopReason: "toolUse" },
+        );
+      }
+      return fauxAssistantMessage("Round 2 Subagent report.");
+    };
+    faux.setResponses(Array.from({ length: 16 }, () => router));
+
+    const gatedBash: SandboxedBashExecutor = async (req) => {
+      if (req.command === "wait-round-1") {
+        await round1Gate;
+      } else if (req.command === "wait-after-upward") {
+        await afterUpwardMsgGate;
+      } else if (req.command === "wait-round-2") {
+        await round2Gate;
+      }
+      return { exitCode: 0, stdout: "ok\n", stderr: "" };
+    };
+
+    const projectConfig = {
+      name: "viewer",
+      repoPath: repoDir,
+      chatId: "oc_viewer_e2e_tools",
+      initialized: true,
+      maintainers: ["ou_maint"],
+      members: [],
+    };
+
+    const cardRegistry = new ThreadStreamingCardRegistry();
+    let completedDeliveries = 0;
+    let resolveAllDone!: () => void;
+    const allDone = new Promise<void>((resolve) => {
+      resolveAllDone = resolve;
+    });
+
+    const mock = createMockStreamingClient();
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models,
+      globalConfig: {
+        workflow: {
+          orchestrator: { provider: "faux", model: "faux-1" },
+        },
+        development: {
+          coder: { harness: "claude", permission: "auto" },
+        },
+      },
+      bashExecutor: gatedBash,
+      onMailboxDelivery: async (ev) => {
+        const isTerminalSubagentDelivery = ev.delivery.kind !== "message";
+        if (isTerminalSubagentDelivery) {
+          completedDeliveries += 1;
+        }
+        const releaseWake = cardRegistry.beginMailboxWake(ev.projectId, ev.threadId);
+        await streamOrchestratorTurnInThread({
+          client: mock.client,
+          orchestrator: manager,
+          registry: cardRegistry,
+          projectId: ev.projectId,
+          canonicalThreadId: ev.threadId,
+          replyToMessageId: "om_root_tools_e2e",
+          origin: "mailbox",
+          showActivity: true,
+          releaseMailboxWake: releaseWake,
+          runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
+            manager.handleThreadMessage({
+              projectConfig,
+              threadId: ev.threadId,
+              senderId: `subagent:${ev.delivery.from}`,
+              messageText: ev.delivery.content,
+              onToolStep,
+              onTextSnapshot,
+              onTurnEvent,
+            }),
+        });
+        if (!isTerminalSubagentDelivery) {
+          releaseAfterUpwardMsg();
+        } else if (completedDeliveries === 1) {
+          releaseRound2();
+        } else if (completedDeliveries >= 2) {
+          resolveAllDone();
+        }
+      },
+    });
+
+    try {
+      await streamOrchestratorTurnInThread({
+        client: mock.client,
+        orchestrator: manager,
+        registry: cardRegistry,
+        projectId: "viewer",
+        canonicalThreadId: "omt_tools_e2e",
+        replyToMessageId: "om_root_tools_e2e",
+        origin: "user",
+        showActivity: true,
+        runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
+          manager.handleThreadMessage({
+            projectConfig,
+            threadId: "omt_tools_e2e",
+            senderId: "ou_maint",
+            messageText: "Run two-round Subagent audit",
+            onToolStep,
+            onTextSnapshot,
+            onTurnEvent,
+          }),
+      });
+
+      releaseRound1();
+      await allDone;
+
+      expect(capturedParentId).toMatch(/^[a-z0-9]{6}$/);
+      expect(capturedSubagentId).toMatch(/^[a-z0-9]{6}$/);
+
+      const [cardId] = [...mock.createdCards.keys()];
+      expect(cardId).toBeDefined();
+      const finalCard = mock.updatedCards.get(cardId!)?.at(-1)!;
+      assertValidCardV2Schema(finalCard);
+      const finalJson = JSON.stringify(finalCard);
+
+      // 1. Real 6-char Parent ID upward `send_message` renders `send_message → Orchestrator` (never raw 6-char rootId!)
+      expect(finalJson).toContain("send_message → Orchestrator");
+      expect(finalJson).not.toContain(`send_message → ${capturedParentId}`);
+
+      // 2. Round 2 woken Subagent panel preserves `↳ Audit search index` across real `isResume: true` `subagent_start`!
+      const saPanels = finalCard.body.elements.filter(
+        (el): el is CardKitV2CollapsiblePanel =>
+          el.tag === "collapsible_panel" && Boolean(el.element_id?.startsWith("sa_")),
+      );
+      expect(saPanels).toHaveLength(2);
+      expect(saPanels[0]!.header.title.content).toContain(
+        `✓ Subagent ${capturedSubagentId} · Audit search index`,
+      );
+      expect(saPanels[1]!.header.title.content).toContain(
+        `✓ Subagent ${capturedSubagentId} · ↳ Audit search index`,
+      );
+    } finally {
+      await manager.closeAll();
+      await fs.rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

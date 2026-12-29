@@ -1010,7 +1010,13 @@ function buildElementsFromBlocks(params: {
   );
   const foldedChildrenByBlock = new Map<number, Set<number>>();
   const coalescedRoot: CoalesceableStepBlock[] = [];
-  const keptRootIndices = new Set<number>(rawBlocks.map((_, idx) => idx));
+  const keptRootIndices = new Set<number>(
+    rawBlocks.flatMap((block, idx) =>
+      !showActivity && (block.kind === "thinking" || block.kind === "tool")
+        ? []
+        : [idx],
+    ),
+  );
   let earlierStepsLogMaxChars = DEFAULT_EARLIER_STEPS_LOG_CHARS;
   let maxFieldUtf8Bytes: number | undefined;
 
@@ -1271,7 +1277,11 @@ function buildElementsFromBlocks(params: {
       if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
         continue;
       }
-      coalescedRoot.push(rawBlocks[i]!);
+      const block = rawBlocks[i]!;
+      if (!showActivity && (block.kind === "thinking" || block.kind === "tool")) {
+        continue;
+      }
+      coalescedRoot.push(block);
       keptRootIndices.delete(i);
       elements = renderCurrent();
       if (fitsTagBudget()) {

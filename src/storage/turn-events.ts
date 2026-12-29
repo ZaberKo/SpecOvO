@@ -490,13 +490,14 @@ export function formatToolBlock(params: {
   readonly outputText?: string;
   readonly durationMs?: number;
   readonly pathRoots?: DisplayPathRoots;
+  readonly isSubagentCaller?: boolean;
 }): {
   readonly title: string;
   readonly detailMarkdown: string;
   readonly compactToolLabel: string;
   readonly compactArg?: string;
 } {
-  const { toolName, status, durationMs, pathRoots } = params;
+  const { toolName, status, durationMs, pathRoots, isSubagentCaller } = params;
   const args = params.arguments ?? {};
   const statusIcon = status === 'running' ? '⋯' : status === 'error' ? '✗' : '✓';
   const dur = status === 'running' ? '' : formatDuration(durationMs);
@@ -639,7 +640,10 @@ export function formatToolBlock(params: {
           ? args.id.trim()
           : '';
     const displayTo =
-      !rawTo || rawTo.toLowerCase() === 'main' || rawTo.toLowerCase() === 'orchestrator'
+      isSubagentCaller ||
+      !rawTo ||
+      rawTo.toLowerCase() === 'main' ||
+      rawTo.toLowerCase() === 'orchestrator'
         ? 'Orchestrator'
         : rawTo;
     const title = `${statusIcon} send_message → ${clipSingleLine(displayTo, 48)}${durSuffix}`;
