@@ -453,7 +453,7 @@ function formatCompactStepMarkdown(
 
 /**
  * Reusable horizontal spinning waiting bar (`[ ⟳ <markdown> ]`, plus inline `[ Stop ]`
- * when used as the root turn footer with `rowElementId: "str_stop_row"`).
+ * when used as the root active status row with `rowElementId: "str_stop_row"`).
  */
 function buildWaitingActivityRow(params: {
   readonly rowElementId: string;
@@ -516,7 +516,8 @@ function buildWaitingActivityRow(params: {
 }
 
 /**
- * Builds the borderless 4-line rolling live progress ticker for `showActivity === false`:
+ * Builds the inner elements of the 4-line rolling live progress ticker for `showActivity === false`
+ * (wrapped inside `buildCompactActivityInsetBox`):
  * - optional `<font color='grey'>… N earlier step(s)</font>` overflow counter,
  * - up to `MAX_COMPACT_RECENT_STEPS - 1` (`3`) recent non-expandable 1-line steps,
  * - bottom horizontal spinning active row (`⟳ <active step>` + optional `[ Stop ]`).

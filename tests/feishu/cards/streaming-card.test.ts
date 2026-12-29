@@ -1077,6 +1077,16 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       contentIndex: 0,
     });
     await session.handleTurnEvent({
+      type: "text_delta",
+      streamId: "s_hide_2",
+      contentIndex: 0,
+      delta: "先派 Subagent ",
+    });
+    const liveDuringText = mock.updatedCards.get(started.cardId)?.at(-1)!;
+    expect(JSON.stringify(liveDuringText)).toContain("Generating reply…");
+    expect(liveDuringText.body.elements[0]?.element_id).toBe("str_act_box");
+    expect(liveDuringText.body.elements[1]?.tag).toBe("markdown");
+    await session.handleTurnEvent({
       type: "text_end",
       streamId: "s_hide_2",
       contentIndex: 0,
