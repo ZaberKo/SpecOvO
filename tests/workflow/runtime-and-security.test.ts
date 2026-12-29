@@ -1424,7 +1424,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       expect(helpRes.stdout).toContain('finish [--branch <target-branch>] [--workflow <slug>]');
       expect(helpRes.stdout).toContain('finish --no-merge [--workflow <slug>]');
       expect(helpRes.stdout).toContain('finish --abandon [--workflow <slug>]');
-      expect(helpRes.stdout).not.toContain('--project <project>');
+      expect(helpRes.stdout).not.toContain('--project');
       expect(helpRes.stdout).not.toContain('init <project>');
       expect(helpRes.stdout).not.toContain('--commit');
 

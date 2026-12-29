@@ -133,7 +133,7 @@ export function formatSpecovoBotUsage(scope?: BotTurnScope): string {
     return [
       'Usage: specovo-bot <command> [options]',
       '',
-      'Project Group Scope: Automatically targets this group\'s bound project (`--project` is not used here).',
+      'Project Group Scope: Automatically targets this group\'s bound project.',
       'Workflow Resolution: Omitting `--workflow <slug>` targets the active workflow attached to this thread;',
       '                     pass `--workflow <slug>` explicitly when this thread has no active workflow.',
       '',

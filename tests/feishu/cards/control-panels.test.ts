@@ -3006,7 +3006,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
 
       const boundHelpRes = await execFileAsync(binPath, ["--help"], { env: boundEnv });
       expect(boundHelpRes.stdout).toContain("finish --no-merge [--workflow <slug>]");
-      expect(boundHelpRes.stdout).not.toContain("--project <project>");
+      expect(boundHelpRes.stdout).not.toContain("--project");
       expect(boundHelpRes.stdout).not.toContain("init <project>");
 
       const expectedPairs = [
