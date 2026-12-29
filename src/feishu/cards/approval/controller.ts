@@ -93,8 +93,9 @@ function readStringField(
 
 /**
  * Stateful controller for **In-Thread Authentic TextFold Approval Cards**
- * (`Points` default, per-item `.local-open` click-to-unfold supporting multiple open items,
- * and global `[ Points | Brief | Full ]` zoom resetting local overrides).
+ * (`Points` default, per-item 3-level click cycling `Points -> Brief -> Full -> Points`
+ * with `.local-open` cards supporting multiple overridden items, and global
+ * `[ Points | Brief | Full ]` zoom resetting local overrides).
  */
 export class ApprovalCardsController {
   private readonly client: FeishuSdkClient;

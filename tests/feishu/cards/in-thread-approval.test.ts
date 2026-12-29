@@ -406,7 +406,37 @@ Revision: Tightened sentence folding
       "Prior unapproved cards update immediately",
     );
 
-    // 2c. Legacy `openItems: [1]` callback from a pre-upgrade card folds cleanly back to `Points`!
+    // 2c. 1-sentence item with screenshot (`secondSentence === ""`) skips empty Brief and jumps `Points -> Full -> Points`!
+    const oneSentWithShot = parseReviewMarkdown(
+      "# One Sentence Shot\n\nGoal.\n\n1. Verified login screen visually.\n   ![shot](feishu-img://img_1sent)\n",
+      { allowResolvedImageKeys: true },
+    );
+    const oneSentCtrl = new ApprovalCardsController({
+      client: mock.client,
+      approvalSessionId: "sess_1sent_shot",
+      projectId: "demo-app",
+      taskSlug: "one-sent-shot",
+      phase: "acceptance",
+      revisionRound: 1,
+      reviewSubmission: oneSentWithShot,
+      getMaintainers: () => [{ openId: "ou_maint_alice", name: "Alice" }],
+    });
+    await oneSentCtrl.postToThread("om_thread_1sent");
+    const oneSentClick1 = await oneSentCtrl.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 0,
+          zoomLevel: "points",
+          itemLevels: {},
+        },
+      },
+    });
+    expect(oneSentCtrl.getItemLevels()).toEqual({ 0: "full" });
+    expect(JSON.stringify(oneSentClick1.card?.data)).toContain("img_1sent");
+
+    // 2d. Legacy `openItems: [1]` callback from a pre-upgrade card folds cleanly back to `Points`!
     const legacyFoldBack = await controller.handleCardAction({
       operator: { open_id: "ou_regular_member" },
       action: {

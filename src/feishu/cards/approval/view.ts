@@ -198,10 +198,10 @@ export function computeNextItemZoomLevel(
   if (item && !item.hasMoreFromPoints) {
     return current;
   }
-  if (item && !item.hasMoreFromBrief) {
-    // 2-sentence item with no 3rd+ sentences, code blocks, or screenshots (`Brief` === `Full`).
+  if (item && (!item.hasMoreFromBrief || !item.secondSentence)) {
+    // Either 2 sentences only (`Brief` === `Full`) or 1 sentence + code/screenshot (`Points` prose === `Brief` prose).
     if (current === "points") {
-      return globalZoomLevel === "brief" ? "brief" : "full";
+      return !item.hasMoreFromBrief && globalZoomLevel === "brief" ? "brief" : "full";
     }
     return "points";
   }
@@ -1007,7 +1007,8 @@ function finalizeApprovalCard(params: {
 /**
  * Build a headerless pure-white Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`)
  * **In-Thread Authentic TextFold Approval Card** (`Points` default, borderless folded items,
- * per-item `.local-open` click-to-unfold, and global `[ Points | Brief | Full ]` zoom).
+ * per-item 3-level click cycling `Points -> Brief -> Full -> Points` with `.local-open` cards,
+ * and global `[ Points | Brief | Full ]` zoom).
  */
 export function buildMaintainerApprovalCard(
   params: MaintainerApprovalCardBuildParams,
