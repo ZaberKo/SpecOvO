@@ -2174,6 +2174,7 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     // Strictly 2 Subagent panels (Round 1 steered in-place + Round 2 woken with `↳ Audit search index`), zero stuck `Running…`!
     expect(saPanels).toHaveLength(2);
     expect(saPanels[0]!.header.title.content).toContain("✓ Subagent a1b2c3 · Audit search index");
+    expect(JSON.stringify(saPanels[0]!)).toContain("Task prompt · +1 follow-up");
     expect(JSON.stringify(saPanels[0]!)).toContain("↳ Follow-up:");
     expect(JSON.stringify(saPanels[0]!)).toContain("Also verify display:none handling.");
     expect(JSON.stringify(saPanels[0]!)).toContain("send_message → Orchestrator");
