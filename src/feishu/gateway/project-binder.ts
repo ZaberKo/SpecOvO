@@ -287,7 +287,14 @@ export async function provisionManagedProjectRepository(params: {
     await fsp.mkdir(reposDir, { recursive: true });
     if (parsedArgs.gitUrl) {
       try {
-        await execFileAsync("git", ["clone", parsedArgs.gitUrl, resolvedRepoPath]);
+        await execFileAsync("git", ["clone", parsedArgs.gitUrl, resolvedRepoPath], {
+          timeout: 120_000,
+          env: {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: "0",
+            GCM_INTERACTIVE: "never",
+          },
+        });
       } catch {
         return {
           ok: false,

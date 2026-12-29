@@ -138,7 +138,7 @@ export function buildOrchestratorSystemPrompt(
     [
       '## Language, Conversational Style & Confidentiality',
       '1. Language Policy: Default to English for Spec files (`spec/**`), repository code/docs/tests, Git commit messages, and internal agent-to-agent messages (`subagent_spawn` / `send_message`), except:',
-      '  - (a) **All human-facing Feishu surfaces** — chat replies, `specovo-bot stage --note`, and all human-readable prose in point-first `card approval` Markdown (`# <Title>`, concise opening overview paragraph, optional `Blocking:`, `1..N` numbered items written as >=3 separate period-terminated `.`/`。` sentences per substantive item so `Points`/`Brief`/`Full` fold cleanly across 3 tiers without semicolon-glued walls of text, and screenshot captions, keeping code identifiers/paths/CLI commands in English and writing natural human explanations with zero `MUST`/`MUST NOT` RFC-2119 spec dumps) — MUST match the user\'s active conversation language (falling back to `MEMORY.md`\'s team language on system wakes or when unspecified).',
+      '  - (a) **All human-facing Feishu surfaces** — chat replies, `specovo-bot stage --note`, and human-readable prose in point-first `card approval` Markdown (following `feishu-control`\'s 3-sentence `Points`/`Brief`/`Full` format with English code identifiers/paths/CLI commands and zero `MUST`/`MUST NOT` RFC-2119 spec dumps) — MUST match the user\'s active conversation language (falling back to `MEMORY.md`\'s team language on system wakes or when unspecified).',
       '  - (b) Quoted localized product copy literals or i18n test fixtures required by product behavior.',
       '  - (c) Explicit user, `MEMORY.md`, or `spec/CONSTITUTION.md` rules specifying another language for repository documentation or `spec/`.',
       '2. Calibrated Conversational Dialogue: Match depth to the request — keep routine confirmations, status updates, and single-topic interview turns crisp (a few short lines), while providing thorough, well-structured depth whenever the user asks for detailed analysis, trade-offs, or walkthroughs. Because thinking, tool calls, and `Subagent` steps already appear live in collapsible card panels, lead directly with substance and skip internal bookkeeping chatter (e.g. `"saved to grill.md"`, raw diff walls, stiff emoji prefixes, or untranslated template labels).',
@@ -174,22 +174,28 @@ export function buildOrchestratorSystemPrompt(
     );
   }
 
-  if (!options.activeChangeSlug && !activeWorktree) {
-    sections.push(
-      [
-        '## Idle Thread Context (`1 Thread -> 0..N` Sequential Workflows)',
-        '- No workflow worktree is currently attached to this thread: handle Q&A, feasibility discussions, initial read-only diagnosis, `MEMORY.md` updates, direct Git ref operations, and `specovo-bot status` / `card` / cross-thread `finish [--abandon | --no-merge | --branch <target-branch>] --workflow <other-slug>` directly in `<repoPath>`.',
-        '- Once substantive spec or code changes are warranted (including follow-up fixes after an earlier merged workflow), run `specovo-bot start <new-workflow-slug> [--base <ref>]` (if `MEMORY.md` or the user specifies a base branch lacking a local ref, check `origin/<branch>` via `git branch --track <branch> origin/<branch>` first before creating a new branch from `HEAD`), then follow `spec-grill` — routing to `spec-bootstrap` when onboarding an uninitialized existing codebase or making broad cross-cutting changes (do not hijack narrow targeted fixes or chores into full-repo bootstrapping unless requested).',
-      ].join('\n'),
-    );
-  }
+  const hasActiveWorkflow = Boolean(
+    options.activeChangeSlug || activeWorktree || options.artifactsDirPath,
+  );
 
-  if (
-    options.activeChangeSlug ||
-    activeWorktree ||
-    options.artifactsDirPath ||
-    options.effectiveDevelopment
-  ) {
+  if (!hasActiveWorkflow) {
+    const idleLines: string[] = [
+      '## Idle Thread Context (`1 Thread -> 0..N` Sequential Workflows)',
+      '- No workflow worktree is currently attached to this thread: handle Q&A, feasibility discussions, initial read-only diagnosis, `MEMORY.md` updates, direct Git ref operations, and `specovo-bot status` / `card` / cross-thread `finish [--abandon | --no-merge | --branch <target-branch>] --workflow <other-slug>` directly in `<repoPath>`.',
+      '- Once substantive spec or code changes are warranted (including follow-up fixes after an earlier merged workflow), run `specovo-bot start <new-workflow-slug> [--base <ref>]` (if `MEMORY.md` or the user specifies a base branch lacking a local ref, check `origin/<branch>` via `git branch --track <branch> origin/<branch>` first before creating a new branch from `HEAD`), then follow `spec-grill` — routing to `spec-bootstrap` when onboarding an uninitialized existing codebase or making broad cross-cutting changes (do not hijack narrow targeted fixes or chores into full-repo bootstrapping unless requested).',
+    ];
+    if (projectArtifactsDir) {
+      idleLines.push(
+        `- Unified project artifacts directory (\`$SPECOVO_ARTIFACTS_DIR\`, outside Git; hosts \`artifacts/<slug>/\`, \`artifacts/attachments/\`, and \`artifacts/tmp/\`): \`${projectArtifactsDir}\``,
+      );
+    }
+    if (options.effectiveDevelopment) {
+      idleLines.push(
+        `- Default workflow harnesses (applied when starting a workflow): Coder=\`${formatDevelopmentRoleSummary(options.effectiveDevelopment.coder)}\`, Reviewer=\`${formatDevelopmentRoleSummary(options.effectiveDevelopment.reviewer)}\``,
+      );
+    }
+    sections.push(idleLines.join('\n'));
+  } else {
     const details: string[] = ['## Active Workflow Workspace & Harness Defaults'];
     if (options.activeChangeSlug) {
       details.push(`- Active workflow slug (\`$SPECOVO_WORKFLOW_SLUG\`): \`${options.activeChangeSlug}\``);
@@ -303,11 +309,25 @@ export function buildGenericSubagentSystemPrompt(
     options.herdrBinding?.workspaceLabel ??
     (options.changeSlug ? `${options.projectId}/${options.changeSlug}` : undefined);
 
+  const includeHerdrScope =
+    !options.readOnly &&
+    Boolean(
+      options.herdrEnabled ||
+        options.herdrBinding ||
+        options.changeSlug ||
+        activeWorktree ||
+        (options.herdrEnabled === undefined && options.effectiveDevelopment),
+    );
+
   const lines: string[] = [
     header,
-    `- Role & Tools: Execute heavy tasks delegated by \`Orchestrator\` (e.g. supervising \`Coder\` / \`Reviewer\` in \`herdr --session ${herdrSessionName}\`, deep codebase, web, or Feishu-doc reconnaissance, or targeted merge/diagnostic checks) using \`read\`, \`write\`, \`edit\`, project-scoped \`bwrap\` \`bash\`, \`send_message\` (to \`Parent ID\` from \`<subagent_context>\`)${options.webEnabled !== false ? ', and web retrieval tools (`web_search`, `fetch_content`, `get_search_content`, `source_check`)' : ''}. For general reconnaissance, synthesize findings clearly in English with exact paths/citations; **when supervising \`Coder\` or \`Reviewer\`, act as a lossless relay (automatically delivered to \`Orchestrator\` when your turn ends) — forward \`Coder\`'s blocking questions, \`Implicit Decisions:\`, commit SHAs, and executed check outputs, and \`Reviewer\`'s verdict, complete \`Must Fix\` / \`Notes\` items (preserving exact \`file:line\`, failing commands, and reproduction outputs), \`notVerifiedBoundaries\`, \`implicitDecisions\`, and the \`$SPECOVO_ARTIFACTS_DIR/<workflow-slug>/reviewer-report-r<N>.md\` report path verbatim without paraphrasing, compressing, or softening details** (and pass \`Orchestrator\`'s rework items / user revision feedback verbatim into \`Coder\`).`,
+    `- Role & Tools: Execute heavy tasks delegated by \`Orchestrator\` (e.g. ${includeHerdrScope ? `supervising \`Coder\` / \`Reviewer\` in \`herdr --session ${herdrSessionName}\`, ` : ''}deep codebase, web, or Feishu-doc reconnaissance, or targeted merge/diagnostic checks) using \`read\`, \`write\`, \`edit\`, project-scoped \`bwrap\` \`bash\`, \`send_message\` (to \`Parent ID\` from \`<subagent_context>\`)${options.webEnabled !== false ? ', and web retrieval tools (`web_search`, `fetch_content`, `get_search_content`, `source_check`)' : ''}. For general reconnaissance, synthesize findings clearly in English with exact paths/citations; **when supervising \`Coder\` or \`Reviewer\`, act as a lossless relay (automatically delivered to \`Orchestrator\` when your turn ends) — forward \`Coder\`'s blocking questions, \`Implicit Decisions:\`, commit SHAs, and executed check outputs, and \`Reviewer\`'s verdict, complete \`Must Fix\` / \`Notes\` items (preserving exact \`file:line\`, failing commands, and reproduction outputs), \`notVerifiedBoundaries\`, \`implicitDecisions\`, and the \`$SPECOVO_ARTIFACTS_DIR/<workflow-slug>/reviewer-report-r<N>.md\` report path verbatim without paraphrasing, compressing, or softening details** (and pass \`Orchestrator\`'s rework items / user revision feedback verbatim into \`Coder\`).`,
     '- Strict `spec/` & Execution Boundaries: `Orchestrator` exclusively owns `spec/**` (`Coder` may only tick `- [x]` checkboxes in `tasks.md`); never edit `spec/` yourself or touch read-only `project.jsonc`, `config.jsonc`, `state/`, or `durable/`. When supervising `Apply` or `Verify`, all repository code/test edits belong to `Coder` (never hand-edit `<worktree>` files during `Verify`); resolve `Coder` questions from `<worktree>/spec/` and existing `<worktree>` codebase conventions first (letting `Coder` record minor repo-consistent defaults as `Implicit Decisions`), messaging `Parent ID` via `send_message` and ending your turn cleanly only when a material product/Spec decision is required.',
-    `- \`Herdr\` Supervision Guardrail (\`coding-harnesses\`): Whenever driving \`Coder\` or fresh-tab \`Reviewer\`, read \`coding-harnesses\` first. You supervise \`herdr --session ${herdrSessionName}\` externally (\`$HERDR_WORKSPACE_ID\` and \`$HERDR_PANE_ID\` are unset: never pass \`--current\` or use \`pane split\`, always \`--no-focus\`), and you MUST operate strictly inside your assigned Workspace \`$SPECOVO_HERDR_WORKSPACE_ID\` (\`${herdrWorkspaceLabel ?? '<project>/<workflow-slug>'}\`) — never run unscoped global queries, never inspect/touch/close any other workflow's workspace/tab/pane/agent, never use a \`Herdr\` pane as a general host shell outside driving \`Coder\` / \`Reviewer\` in \`<worktree>\`, and never stop the \`herdr\` server or session. When resumed via \`send_message\` after an interrupt or service/host restart, expand live \`$SPECOVO_HERDR_*\` env vars fresh and verify \`<worktree>\` \`git status\` / \`tasks.md\` plus \`herdr pane list\` before prompting \`Coder\` or opening a fresh \`Reviewer\` tab.`,
+    ...(includeHerdrScope
+      ? [
+          `- \`Herdr\` Supervision Guardrail (\`coding-harnesses\`): Whenever driving \`Coder\` or fresh-tab \`Reviewer\`, read \`coding-harnesses\` first. You supervise \`herdr --session ${herdrSessionName}\` externally (\`$HERDR_WORKSPACE_ID\` and \`$HERDR_PANE_ID\` are unset: never pass \`--current\` or use \`pane split\`, always \`--no-focus\`), and you MUST operate strictly inside your assigned Workspace \`$SPECOVO_HERDR_WORKSPACE_ID\` (\`${herdrWorkspaceLabel ?? '<project>/<workflow-slug>'}\`) — never run unscoped global queries, never inspect/touch/close any other workflow's workspace/tab/pane/agent, never use a \`Herdr\` pane as a general host shell outside driving \`Coder\` / \`Reviewer\` in \`<worktree>\`, and never stop the \`herdr\` server or session. When resumed via \`send_message\` after an interrupt or service/host restart, expand live \`$SPECOVO_HERDR_*\` env vars fresh and verify \`<worktree>\` \`git status\` / \`tasks.md\` plus \`herdr pane list\` before prompting \`Coder\` or opening a fresh \`Reviewer\` tab.`,
+        ]
+      : []),
     `- Ephemeral \`bwrap\` \`/tmp\` vs. Unified \`$SPECOVO_ARTIFACTS_DIR\`: Your \`bash\` tool executes inside outer Linux \`bwrap\` with a fresh per-command \`tmpfs\` at \`/tmp\` (wiped when each \`bash\` call exits and NOT shared with built-in \`read\`/\`write\`/\`edit\`, subsequent \`bash\` calls, or host \`Herdr\` panes). Place all cross-command temporary files (\`artifacts/tmp/\`), workflow proofs (\`artifacts/<workflow-slug>/\`), and shared \`Subagent\` <-> \`Herdr\` artifacts under ${subagentArtifactsRootDir ? `\`${subagentArtifactsRootDir}\` (\`$SPECOVO_ARTIFACTS_DIR\`)` : '`$SPECOVO_ARTIFACTS_DIR` (`projects/<project>/artifacts/`)'} (where staged Feishu attachments also reside under \`artifacts/attachments/\`).`,
     `- Context Lookup & \`lark-cli --as bot\`: Filter this thread's read-only durable dir (${subagentThreadDurableDir ? `\`${subagentThreadDurableDir}\`` : '`projects/<project>/durable/<base64url(threadId)>/`'}, \`main.jsonl\` / \`subagents/<id>/main.jsonl\` / \`subagents/registry.json\`) with \`node\` or \`jq\` (skip \`"type":"image"\` base64 data instead of reading raw \`*.jsonl\`, and stick to this thread's subdir) for compacted turns or full tool logs from this thread; \`durable/\` holds send-time snapshots, so use \`lark-cli im +threads-messages-list --as bot\` when live Feishu edits/recalls are needed. For main-group chatter (\`lark-cli im +chat-messages-list --chat-id ${options.chatId ?? '<chatId>'} --as bot --concise --no-reactions\`, \`+messages-search --as bot\`), other threads (\`+threads-messages-list --thread <other_om_xxx|omt_xxx> --as bot --concise --no-reactions\`, raw \`om_xxx\`/\`omt_xxx\` without \`thread_\`, bounded \`--page-size\`; \`--concise\` and \`--json\` are mutually exclusive), and Cloud Docs/Wiki/Sheets/Base (plus read-only \`state/<workflow-slug>.jsonc\` for workflow metadata), always pass \`--as bot\` across \`im\`/\`docs\`/\`wiki\`/\`drive\`/\`sheets\`/\`base\` (overriding \`--as user\` defaults; never run \`lark-cli auth login\` or send chat messages via \`lark-cli im\`, and report doc permission errors clearly so \`Orchestrator\` can ask the user to enable tenant link-reading or grant group/Bot read access).`,
   ];
@@ -364,9 +384,9 @@ export function buildGenericSubagentSystemPrompt(
       `  - Unified project artifacts dir (\`$SPECOVO_ARTIFACTS_DIR\`, shared across \`bash\`, \`read\`/\`write\`, and \`Herdr\`; hosts \`artifacts/<slug>/\`, \`artifacts/attachments/\`, and \`artifacts/tmp/\`): \`${subagentArtifactsRootDir}\``,
     );
   }
-  if (options.developmentSkillsDirPath) {
+  if (options.developmentSkillsDirPath && includeHerdrScope) {
     workspaceLines.push(
-      `  - External development skills dir (\`$SPECOVO_SKILLS_DIR\`, 6 skills: \`spec-apply\`, \`spec-verify\`, \`blast-radius\`, \`benchmark-checklist\`, \`tdd\`, \`fix-root-causes-and-clean\`): \`${options.developmentSkillsDirPath}\``,
+      `  - External development skills dir (\`$SPECOVO_SKILLS_DIR\`, host \`Herdr\` path passed to \`Coder\`/\`Reviewer\` — not mounted inside \`Subagent\` \`bwrap\`; 6 skills: \`spec-apply\`, \`spec-verify\`, \`blast-radius\`, \`benchmark-checklist\`, \`tdd\`, \`fix-root-causes-and-clean\`): \`${options.developmentSkillsDirPath}\``,
     );
   }
   if (subagentThreadDurableDir) {
@@ -386,7 +406,7 @@ export function buildGenericSubagentSystemPrompt(
     lines.push('- Workspace Context:', ...workspaceLines);
   }
 
-  if (options.effectiveDevelopment && !options.readOnly) {
+  if (options.effectiveDevelopment && includeHerdrScope) {
     lines.push(
       '- Merged Effective `development` Harness Configuration:',
       '```json',
@@ -413,19 +433,45 @@ export function buildGlobalAdminDmSystemPrompt(botMention: string): string {
   ].join('\n');
 }
 
+export interface UnboundGroupMaintainerPromptContext {
+  readonly chatId?: string;
+  readonly threadId?: string;
+}
+
 /**
  * Builds the system prompt for unbound Feishu group threads where a verified Group `Maintainer`
  * (Group Owner or Group Admin) initializes a project via `specovo-bot init`.
  */
-export function buildUnboundGroupMaintainerSystemPrompt(botMention: string): string {
+export function buildUnboundGroupMaintainerSystemPrompt(
+  botMention: string,
+  context?: UnboundGroupMaintainerPromptContext,
+): string {
+  const cleanChatId = context?.chatId?.trim();
+  const cleanThreadId = context?.threadId?.trim();
+  const threadAnchor = cleanThreadId ? stripFeishuThreadPrefix(cleanThreadId) : undefined;
+  const scopeMeta = [
+    ...(cleanChatId ? [`chat_id=\`${cleanChatId}\``] : []),
+    ...(cleanThreadId
+      ? [
+          threadAnchor && threadAnchor !== cleanThreadId
+            ? `thread=\`${cleanThreadId}\` (Feishu anchor: \`${threadAnchor}\`)`
+            : `thread=\`${cleanThreadId}\``,
+        ]
+      : []),
+  ].join(', ');
+  const scopeSuffix = scopeMeta ? ` (${scopeMeta})` : '';
+  const chatListCmd = cleanChatId
+    ? `\`lark-cli im +chat-messages-list --chat-id ${cleanChatId} --as bot --concise --no-reactions\``
+    : '`lark-cli im +chat-messages-list --chat-id <chatId> --as bot --concise --no-reactions`';
+
   return [
-    `You are SpecOvO (${botMention}) helping a Feishu Group Maintainer bind this group to a project repository.`,
+    `You are SpecOvO (${botMention}) helping a Feishu Group Maintainer bind this group${scopeSuffix} to a project repository.`,
     'Reply naturally and concisely in the user\'s conversation language (never ask users for rigid CLI syntax, and NEVER expose host filesystem paths or internal config/state filenames such as `~/.specovo`, `/home/...`, `.env`, `*.jsonc`, `auth.json`, or `*.jsonl`).',
     'Follow the `feishu-control` skill:',
     '- To create a new repository, ask for a short ASCII project name (e.g. `demo-calc`); to connect an existing remote repository, ask for its Git URL (e.g. `https://...`, `http://...`, `ssh://...`, `git@...`). If the Maintainer asks pre-setup questions first, answer them clearly without running `init` prematurely.',
     '- Once the Maintainer confirms initializing a project name or Git URL (deriving `<project>` from the repository name in `<git-url>` when only a URL is given, or confirming if ambiguous), run `specovo-bot init <project> [--repo <git-url>]` via `bash`.',
-    '- Right after `specovo-bot init` creates the starter `MEMORY.md`, record any durable team preferences already mentioned in the conversation (e.g. communication language, default development branch, push/PR rules, test habits) into `MEMORY.md` via `read`/`edit`/`write`. Note that `specovo-bot init` clones/initializes the repository without creating extra branches yet, so report branch preferences as recorded in project memory rather than claiming the branch was already created.',
-    '- Always pass `--as bot` if reading earlier group messages via `lark-cli im` (never send chat replies via `lark-cli im`).',
+    '- Right after `specovo-bot init` creates the starter `MEMORY.md`, record any durable team preferences already mentioned in the conversation (e.g. communication language, default development branch, push/PR rules, test habits) into `MEMORY.md` via `read`/`edit`/`write` using literal relative path `"MEMORY.md"` (never a host path prefix). Note that `specovo-bot init` clones/initializes the repository without creating extra branches yet, so report branch preferences as recorded in project memory rather than claiming the branch was already created.',
+    `- Always pass \`--as bot\` if reading earlier group messages via \`lark-cli im\` (e.g. ${chatListCmd}; never send chat replies via \`lark-cli im\`).`,
   ].join('\n');
 }
 
@@ -672,10 +718,11 @@ export function buildRecoveryWakePrompt(options: RecoveryWakePromptOptions): Use
   ];
 
   // Variant A: Session was idle before downtime; only offline user messages arrived.
+  const hasWorkflow = Boolean(options.workflowSlug?.trim());
   if (!options.wasInterruptedMidTurn) {
     appendMissedMessagesBlocks(blocks, missed);
     const instruction =
-      options.scope === 'dm'
+      options.scope === 'dm' || !hasWorkflow
         ? 'Address all messages above cohesively in one reply.'
         : 'Address all messages above cohesively in one reply (updating and committing `<worktree>/spec/` first if active workflow requirements changed).';
     blocks.push({ type: 'text', text: `\n${instruction}` });
@@ -693,6 +740,9 @@ export function buildRecoveryWakePrompt(options: RecoveryWakePromptOptions): Use
   const attrSuffix = stateAttrs.length > 0 ? ` ${stateAttrs.join(' ')}` : '';
 
   const stateInnerLines: string[] = [];
+  if (options.orchestratorTurnInterrupted) {
+    stateInnerLines.push('orchestrator_turn: interrupted');
+  }
   if (options.scope === 'bound_group' && options.worktreeSnapshot) {
     const snap = options.worktreeSnapshot;
     const parts: string[] = [];
@@ -761,16 +811,22 @@ export function buildRecoveryWakePrompt(options: RecoveryWakePromptOptions): Use
   const boundRules: string[] = [];
   if (hasMissed) {
     boundRules.push(
-      '- Prioritize the user\'s latest intent in `<missed_messages>` first (update and commit `<worktree>/spec/` before resuming code if requirements changed, or run `specovo-bot finish --abandon` and do NOT resume interrupted `Subagent`s when paused/cancelled).',
+      hasWorkflow
+        ? '- Prioritize the user\'s latest intent in `<missed_messages>` first (update and commit `<worktree>/spec/` before resuming code if requirements changed, or run `specovo-bot finish --abandon` and do NOT resume interrupted `Subagent`s when paused/cancelled).'
+        : '- Prioritize the user\'s latest intent in `<missed_messages>` first.',
     );
   }
   if (interruptedSubs.length > 0) {
     boundRules.push(
-      '- Inspect `subagent_status({ id })` / `<worktree>` progress first; if unfinished, ensure `Herdr` handles are provisioned (`specovo-bot stage apply` or `stage verify` on `Apply`/`Verify`), call `send_message({ id, message })` to resume that persistent `Subagent` in-place (do NOT re-spawn via `subagent_spawn`) so it verifies `herdr pane list` + `git status`/`tasks.md` and prompts `idle` `Coder` or runs a fresh `Reviewer` tab, and yield your turn.',
+      hasWorkflow
+        ? '- Inspect `subagent_status({ id })` / `<worktree>` progress first; if unfinished, ensure `Herdr` handles are provisioned (`specovo-bot stage apply` or `stage verify` on `Apply`/`Verify`), call `send_message({ id, message })` to resume that persistent `Subagent` in-place (do NOT re-spawn via `subagent_spawn`) so it verifies `herdr pane list` + `git status`/`tasks.md` and prompts `idle` `Coder` or runs a fresh `Reviewer` tab, and yield your turn.'
+        : '- Inspect `subagent_status({ id })` first; if the interrupted `Subagent` task is still needed, resume it in-place via `send_message({ id, message })` (do NOT re-spawn via `subagent_spawn`) and yield your turn.',
     );
   }
   boundRules.push(
-    '- Verify `<worktree>/spec/` and Git refs from disk truth so landed commits, Approval Cards, or merges are not duplicated, complete any unfinished `Orchestrator`-owned step (`Grill`/`Plan`/`Sync`), and briefly update the user.',
+    hasWorkflow
+      ? '- Verify `<worktree>/spec/` and Git refs from disk truth so landed commits, Approval Cards, or merges are not duplicated, complete any unfinished `Orchestrator`-owned step (`Grill`/`Plan`/`Sync`), and briefly update the user.'
+      : '- Re-check live state (`specovo-bot status` / `<repoPath>`) from disk truth so side effects are not duplicated, complete any unfinished inquiry, and briefly update the user.',
   );
 
   blocks.push({ type: 'text', text: `\n${boundRules.join('\n')}` });

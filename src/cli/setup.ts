@@ -585,14 +585,31 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
       globalAdmins,
     });
 
-    // 2. Persist non-secret workflow/development defaults to `~/.specovo/config.jsonc`.
-    const { apiKeyEnvVar: _prevApiKeyEnvVar, ...restOrch } = currentConfig.workflow?.orchestrator ?? {};
+    // 2. Persist non-secret workflow/development defaults to `~/.specovo/config.jsonc`
+    //    (clearing provider-specific baseUrl/parameters when switching provider, and clearing
+    //    CLI-specific model/args/thinkingLevel when switching coding harness).
+    const {
+      apiKeyEnvVar: _prevApiKeyEnvVar,
+      baseUrl: prevBaseUrl,
+      parameters: prevParameters,
+      ...restOrch
+    } = currentConfig.workflow?.orchestrator ?? {};
+    const prevCoder = currentConfig.development?.coder;
+    const coderHarnessChanged = Boolean(prevCoder?.harness && prevCoder.harness !== coderHarness);
+    const {
+      model: prevCoderModel,
+      args: prevCoderArgs,
+      thinkingLevel: prevCoderThinkingLevel,
+      ...restCoder
+    } = prevCoder ?? {};
     store.writeGlobalConfig({
       ...currentConfig,
       workflow: {
         ...currentConfig.workflow,
         orchestrator: {
           ...restOrch,
+          ...(!providerChanged && prevBaseUrl ? { baseUrl: prevBaseUrl } : {}),
+          ...(!providerChanged && prevParameters ? { parameters: prevParameters } : {}),
           provider: orchestratorProvider,
           model: orchestratorModel,
           ...(apiKeyEnvVar ? { apiKeyEnvVar } : {}),
@@ -602,7 +619,12 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRepo
         ...currentConfig.development,
         coder: {
           permission: 'auto',
-          ...currentConfig.development?.coder,
+          ...restCoder,
+          ...(!coderHarnessChanged && prevCoderModel ? { model: prevCoderModel } : {}),
+          ...(!coderHarnessChanged && prevCoderArgs ? { args: prevCoderArgs } : {}),
+          ...(!coderHarnessChanged && prevCoderThinkingLevel
+            ? { thinkingLevel: prevCoderThinkingLevel }
+            : {}),
           harness: coderHarness,
         },
       },

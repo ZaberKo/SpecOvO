@@ -49,6 +49,7 @@ import { HerdrLifecycleManager } from './herdr-lifecycle.js';
 import { ProgressCardLifecycleManager } from './progress-lifecycle.js';
 import {
   ThreadStreamingCardRegistry,
+  extractThreadPrefixedRootMessageId,
   normalizeFeishuThreadContainerId,
   type AuxStreamingStopHandler,
 } from './thread-messaging.js';
@@ -788,7 +789,14 @@ export class GateWorkflowEngine {
     if (openMsgId) {
       return openMsgId;
     }
-    return normalizeFeishuThreadContainerId(threadId);
+    const cursorMsgId = this.store.readThreadCursor(projectId, threadId)?.lastMessageId;
+    if (cursorMsgId && cursorMsgId.startsWith('om_')) {
+      return cursorMsgId;
+    }
+    return (
+      extractThreadPrefixedRootMessageId(threadId) ??
+      normalizeFeishuThreadContainerId(threadId)
+    );
   }
 
   private resolveThreadReplyAnchor(projectId: string, task: WorkflowState): string {

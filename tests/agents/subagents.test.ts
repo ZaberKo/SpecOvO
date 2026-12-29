@@ -16,6 +16,8 @@ import {
   SHORT_AGENT_ID_PATTERN,
   SandboxedDurableExecutionEnv,
   TaskHerdrSessionController,
+  ThreadOrchestratorManager,
+  WebSearchParametersSchema,
   buildApprovalVerifiedWakePrompt,
   buildBlockedWorkflowTurnContext,
   buildGenericSubagentSystemPrompt,
@@ -23,6 +25,7 @@ import {
   buildOrchestratorSystemPrompt,
   buildProjectSandboxRoots,
   buildRecoveryWakePrompt,
+  buildUnboundGroupMaintainerSystemPrompt,
   createUnifiedBwrapBashTool,
   extractLastJsonFence,
   formatSubagentTaskPrompt,
@@ -1157,4 +1160,165 @@ describe('Task 5.2: Symmetric 5-Tool Persistent Subagent (read/write/edit/bash/s
       });
     }
   }, 25_000);
+
+  it('separates idle vs active Orchestrator workspace headers, refreshes currentSystemPrompt mid-turn, gates Herdr out of idle/read-only Subagents, and honors orchestratorTurnInterrupted & unbound chatId', async () => {
+    const idleOrch = buildOrchestratorSystemPrompt({
+      projectId: 'proj-alpha',
+      threadId: 'thread_omt_idle_1',
+      chatId: 'oc_group_alpha',
+      projectArtifactsDirPath: path.join(specovoHome, 'projects', 'proj-alpha', 'artifacts'),
+      effectiveDevelopment: {
+        coder: { harness: 'claude', permission: 'auto', args: [] },
+        reviewer: { harness: 'codex', permission: 'auto', args: [] },
+      },
+    });
+    expect(idleOrch).toContain('## Idle Thread Context');
+    expect(idleOrch).not.toContain('## Active Workflow Workspace & Harness Defaults');
+    expect(idleOrch).toContain('Default workflow harnesses');
+
+    const activeOrch = buildOrchestratorSystemPrompt({
+      projectId: 'proj-alpha',
+      threadId: 'thread_omt_active_1',
+      activeChangeSlug: 'feat-csv',
+      worktreePath: worktreeDir,
+      artifactsDirPath: artifactsDir,
+      effectiveDevelopment: {
+        coder: { harness: 'claude', permission: 'auto', args: [] },
+        reviewer: { harness: 'codex', permission: 'auto', args: [] },
+      },
+    });
+    expect(activeOrch).toContain('## Active Workflow Workspace & Harness Defaults');
+    expect(activeOrch).not.toContain('## Idle Thread Context');
+
+    // Mid-turn promoteThreadToChange & detachWorkflowFromThread immediately update currentSystemPrompt
+    const { faux, models } = createFauxModels();
+    const seenPrompts: string[] = [];
+    const manager = new ThreadOrchestratorManager({
+      specovoHome,
+      models,
+      globalConfig: {
+        workflow: {
+          orchestrator: { provider: 'faux-sub', model: 'faux-sub-v1' },
+          subagent: { provider: 'faux-sub', model: 'faux-sub-v1' },
+        },
+        development: {
+          coder: { harness: 'claude', permission: 'auto' },
+        },
+      },
+      bashExecutor: async (req) => {
+        if (req.command === 'promote-mid-turn') {
+          manager.promoteThreadToChange('proj-alpha', 'omt_mid_1', 'feat-csv', worktreeDir);
+        } else if (req.command === 'detach-mid-turn') {
+          await manager.detachWorkflowFromThread('proj-alpha', 'omt_mid_1', 'feat-csv');
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      },
+    });
+
+    const extractLatestContractSection = (ctx: TranscriptContext): string => {
+      let latest = '';
+      for (const msg of ctx.messages) {
+        if (msg.role === 'system' && msg.sections && 'specovo_orchestrator_contract' in msg.sections) {
+          const val = msg.sections.specovo_orchestrator_contract;
+          if (typeof val === 'string') {
+            latest = val;
+          }
+        }
+      }
+      return latest;
+    };
+
+    faux.setResponses([
+      (ctx) => {
+        seenPrompts.push(extractLatestContractSection(ctx));
+        return fauxAssistantMessage([fauxToolCall('bash', { command: 'promote-mid-turn' })], {
+          stopReason: 'toolUse',
+        });
+      },
+      (ctx) => {
+        seenPrompts.push(extractLatestContractSection(ctx));
+        return fauxAssistantMessage([fauxToolCall('bash', { command: 'detach-mid-turn' })], {
+          stopReason: 'toolUse',
+        });
+      },
+      (ctx) => {
+        seenPrompts.push(extractLatestContractSection(ctx));
+        return fauxAssistantMessage('Promoted and detached mid-turn.');
+      },
+    ]);
+
+    try {
+      await manager.handleThreadMessage({
+        projectConfig: {
+          name: 'proj-alpha',
+          repoPath: repoDir,
+          chatId: 'oc_group_alpha',
+          maintainers: ['ou_m1'],
+          initialized: true,
+        },
+        threadId: 'omt_mid_1',
+        senderId: 'ou_m1',
+        messageText: 'Start and close workflow in one turn',
+      });
+    } finally {
+      await manager.closeAll();
+    }
+
+    expect(seenPrompts).toHaveLength(3);
+    expect(seenPrompts[0]).toContain('## Idle Thread Context');
+    expect(seenPrompts[0]).not.toContain('## Active Workflow Workspace & Harness Defaults');
+    expect(seenPrompts[1]).toContain('## Active Workflow Workspace & Harness Defaults');
+    expect(seenPrompts[1]).toContain('Active workflow slug (`$SPECOVO_WORKFLOW_SLUG`): `feat-csv`');
+    expect(seenPrompts[1]).not.toContain('## Idle Thread Context');
+    expect(seenPrompts[2]).toContain('## Idle Thread Context');
+    expect(seenPrompts[2]).not.toContain('## Active Workflow Workspace & Harness Defaults');
+
+    // Non-coding / idle Subagents omit Herdr guardrail, $SPECOVO_SKILLS_DIR, and effectiveDevelopment JSON
+    const idleSub = buildGenericSubagentSystemPrompt({
+      projectId: 'proj-alpha',
+      herdrEnabled: false,
+      developmentSkillsDirPath: path.join(specovoHome, 'skills', 'development'),
+      effectiveDevelopment: {
+        coder: { harness: 'claude', permission: 'auto', args: [] },
+        reviewer: { harness: 'codex', permission: 'auto', args: [] },
+      },
+    });
+    expect(idleSub).not.toContain('`Herdr` Supervision Guardrail');
+    expect(idleSub).not.toContain('$SPECOVO_SKILLS_DIR');
+    expect(idleSub).not.toContain('Merged Effective `development` Harness Configuration');
+
+    const codingSub = buildGenericSubagentSystemPrompt({
+      projectId: 'proj-alpha',
+      changeSlug: 'feat-csv',
+      worktreePath: worktreeDir,
+      developmentSkillsDirPath: path.join(specovoHome, 'skills', 'development'),
+    });
+    expect(codingSub).toContain('`Herdr` Supervision Guardrail');
+    expect(codingSub).toContain('not mounted inside `Subagent` `bwrap`');
+
+    // buildRecoveryWakePrompt honors orchestratorTurnInterrupted on idle threads without empty <interrupted_state/>
+    const idleCrashWake = String(
+      buildRecoveryWakePrompt({
+        scope: 'bound_group',
+        wasInterruptedMidTurn: true,
+        orchestratorTurnInterrupted: true,
+      }),
+    );
+    expect(idleCrashWake).toContain('<interrupted_state>\norchestrator_turn: interrupted\n</interrupted_state>');
+    expect(idleCrashWake).not.toContain('<interrupted_state/>');
+    expect(idleCrashWake).not.toContain('<worktree>/spec/');
+
+    // Unbound Maintainer prompt injects chatId, threadId anchor, and literal "MEMORY.md" rule
+    const unboundPrompt = buildUnboundGroupMaintainerSystemPrompt('@SpecOvO', {
+      chatId: 'oc_unbound_42',
+      threadId: 'thread_omt_99',
+    });
+    expect(unboundPrompt).toContain('--chat-id oc_unbound_42');
+    expect(unboundPrompt).toContain('Feishu anchor: `omt_99`');
+    expect(unboundPrompt).toContain('literal relative path `"MEMORY.md"`');
+
+    expect(
+      (WebSearchParametersSchema.properties.queries as { description?: string }).description,
+    ).toContain('2-4 varied search queries');
+  });
 });

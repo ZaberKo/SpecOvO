@@ -17,7 +17,7 @@ Act as an independent, fresh-context verifier judging an implementation against 
 
 - Judge strictly from disk files, Git history, and real execution inside **one brand-new blank `Reviewer` session** — zero author narrative.
 - **Unified `$SPECOVO_ARTIFACTS_DIR` (`projects/<project>/artifacts/`) Boundary**:
-  - Keep ephemeral probe scripts, scratch fixtures/databases, copied bug-repro trees, and disposable runtime state strictly under `${SPECOVO_ARTIFACTS_DIR:-/tmp}/tmp/<workflow-slug>-verify-$RUN_ID/` (initializing e.g. `SCRATCH_ROOT="${SPECOVO_ARTIFACTS_DIR:+${SPECOVO_ARTIFACTS_DIR}/tmp}"` or `SCRATCH_ROOT="${SCRATCH_ROOT:-/tmp}"` and `RUN_ID="$$"`, falling back to `/tmp` only when `$SPECOVO_ARTIFACTS_DIR` is unset or when a local Unix `.sock` path would exceed ~100 bytes).
+  - Keep ephemeral probe scripts, scratch fixtures/databases, copied bug-repro trees, and disposable runtime state strictly under `SCRATCH_DIR="${SPECOVO_ARTIFACTS_DIR:-/tmp}/tmp/<workflow-slug>-verify-$$"` (falling back to `/tmp` only when `$SPECOVO_ARTIFACTS_DIR` is unset or when a local Unix `.sock` path would exceed ~100 bytes).
   - Write surviving screenshots and I/O proof captures strictly under `$SPECOVO_ARTIFACTS_DIR/<workflow-slug>/` (outside the Git worktree) — never inside the repository.
 - Leave `git status --porcelain` 100% empty before, during, and after verification.
 

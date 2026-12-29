@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 
 /**
@@ -32,8 +33,11 @@ export interface HostProbe {
   platform(): NodeJS.Platform;
   /** Effective user id of the current process (`undefined` on non-POSIX hosts). */
   currentUid(): number | undefined;
-  /** Resolves an executable by bare name through `PATH` (no shell involved). */
-  resolveExecutable(name: string): Promise<string | undefined>;
+  /** Resolves an executable by bare name through `PATH` (and optional `~/.local/bin`, `~/.cargo/bin` fallback dirs). */
+  resolveExecutable(
+    name: string,
+    options?: { readonly includeUserLocalBins?: boolean },
+  ): Promise<string | undefined>;
   /** Returns true when `absolutePath` is an executable regular file. */
   isExecutableFile(absolutePath: string): Promise<boolean>;
   stat(absolutePath: string): Promise<ProbeFileStat | undefined>;
@@ -82,17 +86,32 @@ export class NodeHostProbe implements HostProbe {
     return typeof process.getuid === 'function' ? process.getuid() : undefined;
   }
 
-  public async resolveExecutable(name: string): Promise<string | undefined> {
+  public async resolveExecutable(
+    name: string,
+    options?: { readonly includeUserLocalBins?: boolean },
+  ): Promise<string | undefined> {
     if (!BARE_EXECUTABLE_NAME_PATTERN.test(name)) {
       return undefined;
     }
     const searchPath = this.env.PATH ?? '';
-    for (const rawDir of searchPath.split(path.delimiter)) {
-      if (rawDir.trim().length === 0 || !path.isAbsolute(rawDir)) {
+    const candidateDirs = searchPath.split(path.delimiter);
+    if (options?.includeUserLocalBins) {
+      const homeDir =
+        typeof this.env.HOME === 'string' && this.env.HOME.trim().length > 0
+          ? this.env.HOME.trim()
+          : os.homedir();
+      candidateDirs.push(path.join(homeDir, '.local', 'bin'));
+      candidateDirs.push(path.join(homeDir, '.cargo', 'bin'));
+    }
+    const seen = new Set<string>();
+    for (const rawDir of candidateDirs) {
+      const cleanDir = rawDir.trim();
+      if (cleanDir.length === 0 || !path.isAbsolute(cleanDir) || seen.has(cleanDir)) {
         // Relative PATH entries are ignored to avoid resolving binaries from the CWD.
         continue;
       }
-      const candidate = path.join(rawDir, name);
+      seen.add(cleanDir);
+      const candidate = path.join(cleanDir, name);
       if (await this.isExecutableFile(candidate)) {
         return candidate;
       }

@@ -48,6 +48,7 @@ import {
   serializeJsonc,
 } from './jsonc.js';
 import {
+  RESERVED_WORKFLOW_SLUGS,
   assertPathWithinBoundary,
   assertSafeIdentifier,
   assertTargetRepoIsolated,
@@ -920,6 +921,9 @@ export class SpecovoStore {
         continue;
       }
       const slug = entry.name.slice(0, -'.jsonc'.length);
+      if (RESERVED_WORKFLOW_SLUGS.has(slug)) {
+        continue;
+      }
       try {
         assertSafeIdentifier(slug, 'slug');
         slugs.push(slug);

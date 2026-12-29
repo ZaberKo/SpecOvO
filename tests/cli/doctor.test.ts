@@ -19,6 +19,8 @@ import {
   type DoctorReport,
 } from '../../src/cli/doctor.js';
 import { runInit } from '../../src/cli/init.js';
+import { NodeHostProbe } from '../../src/cli/host-probe.js';
+import { deriveTaskSlugFromPrompt } from '../../src/workflow/runtime.js';
 import { runLogin, type LoginReport } from '../../src/cli/login.js';
 import {
   createConfiguredModels,
@@ -1306,5 +1308,115 @@ describe('specovo doctor, postinstall, setup, login, and init', () => {
     expect(setupRes.herdrIntegrationTarget).toBe('antigravity-cli');
     expect(setupRes.herdrIntegrationInstalled).toBe(false);
     expect(formatSetupReport(setupRes)).toContain('herdr integration install antigravity-cli');
+  });
+
+  it('clears stale provider/harness fields on setup & init switches, probes ~/.local/bin/herdr, and filters RESERVED_WORKFLOW_SLUGS', async () => {
+    const tempRoot = makeTempRoot('setup-init-switch-cleanup');
+    const homeDir = path.join(tempRoot, 'specovo-home');
+    const repoDir = path.join(tempRoot, 'demo-repo');
+    initGitRepo(repoDir);
+
+    const store = new SpecovoStore({ homeDir });
+    await store.initialize();
+    store.writeGlobalConfig({
+      workflow: {
+        orchestrator: {
+          provider: 'openai',
+          model: 'gpt-5',
+          baseUrl: 'https://custom-openai.example.com/v1',
+          apiKeyEnvVar: 'CUSTOM_OPENAI_KEY',
+          parameters: { temperature: 0.2 },
+        },
+      },
+      development: {
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          thinkingLevel: 'high',
+          permission: 'auto',
+          args: ['--permission-mode', 'acceptEdits'],
+        },
+      },
+    });
+
+    await runSetup({
+      homeDir,
+      nonInteractive: true,
+      appId: 'cli_switch_1',
+      appSecret: 'sec_switch_1',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      apiKey: 'sk-ant-new',
+      coderHarness: 'codex',
+      larkCliBinary: null,
+      herdrBinary: null,
+    });
+
+    const switchedGlobal = store.readGlobalConfig();
+    expect(switchedGlobal.workflow?.orchestrator?.provider).toBe('anthropic');
+    expect(switchedGlobal.workflow?.orchestrator?.baseUrl).toBeUndefined();
+    expect(switchedGlobal.workflow?.orchestrator?.parameters).toBeUndefined();
+    expect(switchedGlobal.workflow?.orchestrator?.apiKeyEnvVar).toBe('ANTHROPIC_API_KEY');
+    expect(switchedGlobal.development?.coder?.harness).toBe('codex');
+    expect(switchedGlobal.development?.coder?.model).toBeUndefined();
+    expect(switchedGlobal.development?.coder?.args).toBeUndefined();
+    expect(switchedGlobal.development?.coder?.thinkingLevel).toBeUndefined();
+
+    // Project override config clears CLI-specific fields when switching coder/reviewer harness
+    await runInit({
+      homeDir,
+      projectId: 'demo-proj',
+      repoPath: repoDir,
+      chatId: 'oc_demo_proj',
+      withOverrideConfig: true,
+      coderHarness: 'claude',
+    });
+    store.updateProjectOverrideConfig('demo-proj', (curr) => ({
+      ...curr,
+      development: {
+        coder: {
+          harness: 'claude',
+          model: 'claude-sonnet-4-6',
+          thinkingLevel: 'high',
+          permission: 'bypass',
+          args: ['--add-dir', '/extra'],
+        },
+      },
+    }));
+
+    await runInit({
+      homeDir,
+      projectId: 'demo-proj',
+      coderHarness: 'pi',
+    });
+    const switchedOverride = store.readProjectOverrideConfig('demo-proj');
+    expect(switchedOverride?.development?.coder?.harness).toBe('pi');
+    expect(switchedOverride?.development?.coder?.permission).toBe('bypass');
+    expect(switchedOverride?.development?.coder?.model).toBeUndefined();
+    expect(switchedOverride?.development?.coder?.thinkingLevel).toBeUndefined();
+    expect(switchedOverride?.development?.coder?.args).toBeUndefined();
+
+    // NodeHostProbe resolves ~/.local/bin/herdr when includeUserLocalBins is true even with empty PATH
+    const fakeHome = path.join(tempRoot, 'fake-user-home');
+    const localBin = path.join(fakeHome, '.local', 'bin');
+    fs.mkdirSync(localBin, { recursive: true });
+    const fakeHerdr = path.join(localBin, 'herdr');
+    fs.writeFileSync(fakeHerdr, '#!/bin/sh\necho "herdr 0.9.9"\n', { mode: 0o755 });
+    const hostProbe = new NodeHostProbe({ env: { PATH: '', HOME: fakeHome } });
+    expect(await hostProbe.resolveExecutable('herdr')).toBeUndefined();
+    expect(await hostProbe.resolveExecutable('herdr', { includeUserLocalBins: true })).toBe(
+      fakeHerdr,
+    );
+
+    // RESERVED_WORKFLOW_SLUGS are excluded from listWorkflowSlugs and deriveTaskSlugFromPrompt
+    const stateDir = store.paths.stateDir('demo-proj');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'tmp.jsonc'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(stateDir, 'attachments.jsonc'), '{}\n', 'utf8');
+    expect(store.listWorkflowSlugs('demo-proj')).toEqual([]);
+    expect(deriveTaskSlugFromPrompt('tmp', 'omt_abcd1234', new Set())).not.toBe('tmp');
+    expect(deriveTaskSlugFromPrompt('attachments', 'omt_abcd1234', new Set())).not.toBe(
+      'attachments',
+    );
   });
 });

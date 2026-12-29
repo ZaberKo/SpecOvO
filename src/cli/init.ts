@@ -179,18 +179,64 @@ export async function runInit(options: RunInitOptions = {}): Promise<InitReport>
     projectOverrideConfigCreated = !overrideExisted;
 
     if (options.coderHarness !== undefined || options.reviewerHarness !== undefined) {
-      store.updateProjectOverrideConfig(projectId, (current: Config) => ({
-        ...current,
-        development: {
-          ...current.development,
-          ...(options.coderHarness
-            ? { coder: { ...current.development?.coder, harness: options.coderHarness } }
-            : {}),
-          ...(options.reviewerHarness
-            ? { reviewer: { ...current.development?.reviewer, harness: options.reviewerHarness } }
-            : {}),
-        },
-      }));
+      store.updateProjectOverrideConfig(projectId, (current: Config) => {
+        const prevCoder = current.development?.coder;
+        const coderChanged = Boolean(
+          options.coderHarness && prevCoder?.harness && prevCoder.harness !== options.coderHarness,
+        );
+        const {
+          model: prevCoderModel,
+          args: prevCoderArgs,
+          thinkingLevel: prevCoderThinking,
+          ...restCoder
+        } = prevCoder ?? {};
+
+        const prevReviewer = current.development?.reviewer;
+        const reviewerChanged = Boolean(
+          options.reviewerHarness &&
+            prevReviewer?.harness &&
+            prevReviewer.harness !== options.reviewerHarness,
+        );
+        const {
+          model: prevRevModel,
+          args: prevRevArgs,
+          thinkingLevel: prevRevThinking,
+          ...restReviewer
+        } = prevReviewer ?? {};
+
+        return {
+          ...current,
+          development: {
+            ...current.development,
+            ...(options.coderHarness
+              ? {
+                  coder: {
+                    ...restCoder,
+                    ...(!coderChanged && prevCoderModel ? { model: prevCoderModel } : {}),
+                    ...(!coderChanged && prevCoderArgs ? { args: prevCoderArgs } : {}),
+                    ...(!coderChanged && prevCoderThinking
+                      ? { thinkingLevel: prevCoderThinking }
+                      : {}),
+                    harness: options.coderHarness,
+                  },
+                }
+              : {}),
+            ...(options.reviewerHarness
+              ? {
+                  reviewer: {
+                    ...restReviewer,
+                    ...(!reviewerChanged && prevRevModel ? { model: prevRevModel } : {}),
+                    ...(!reviewerChanged && prevRevArgs ? { args: prevRevArgs } : {}),
+                    ...(!reviewerChanged && prevRevThinking
+                      ? { thinkingLevel: prevRevThinking }
+                      : {}),
+                    harness: options.reviewerHarness,
+                  },
+                }
+              : {}),
+          },
+        };
+      });
     } else if (!overrideExisted) {
       atomicWriteFileSync(projectOverrideConfigPath, renderEmptyProjectOverrideTemplateJsonc(), {
         mode: 0o600,

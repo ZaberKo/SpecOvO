@@ -383,7 +383,8 @@ export async function checkHerdr(
   out: CheckCollector,
 ): Promise<string | undefined> {
   const herdrPath =
-    (await probe.resolveExecutable('herdr')) ?? (await probe.resolveExecutable('hc'));
+    (await probe.resolveExecutable('herdr', { includeUserLocalBins: true })) ??
+    (await probe.resolveExecutable('hc', { includeUserLocalBins: true }));
   if (!herdrPath) {
     out.add({
       id: 'binary.herdr',

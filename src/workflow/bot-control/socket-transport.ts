@@ -96,13 +96,21 @@ export class BotControlSocketTransport {
     const server = net.createServer((socket) => {
       socket.setEncoding('utf8');
       let buffer = '';
+      let closed = false;
       socket.on('data', (chunk) => {
+        if (closed) {
+          return;
+        }
         buffer += chunk;
         const nl = buffer.indexOf('\n');
+        const lineLength = nl === -1 ? buffer.length : nl;
+        if (lineLength > 65_536) {
+          closed = true;
+          buffer = '';
+          socket.end(`${JSON.stringify({ ok: false, stderr: 'Request too large.' })}\n`);
+          return;
+        }
         if (nl === -1) {
-          if (buffer.length > 65_536) {
-            socket.end(`${JSON.stringify({ ok: false, stderr: 'Request too large.' })}\n`);
-          }
           return;
         }
         const line = buffer.slice(0, nl);

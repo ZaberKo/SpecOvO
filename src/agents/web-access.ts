@@ -793,7 +793,7 @@ export const WebSearchParametersSchema = Type.Object(
   {
     queries: Type.Optional(
       Type.Array(Type.String(), {
-        description: 'Preferred; up to 3 varied search queries run concurrently.',
+        description: 'Preferred; 2-4 varied search queries run concurrently.',
       }),
     ),
     query: Type.Optional(Type.String({ description: 'Single search query.' })),

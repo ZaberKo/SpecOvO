@@ -39,6 +39,7 @@ import type {
   RoutedOrchestratorTurn,
 } from '../feishu/types.js';
 import {
+  RESERVED_WORKFLOW_SLUGS,
   isActiveChangeStage,
   type PendingThreadFileItem,
   type PendingThreadFilesLedger,
@@ -174,15 +175,18 @@ export function deriveTaskSlugFromPrompt(
     ((firstCode >= 97 && firstCode <= 122) || (firstCode >= 48 && firstCode <= 57));
   const safeStem = startsAlphaNum ? rawStem : `req-${threadDigest}`;
 
-  if (!existingSlugs.has(safeStem)) {
+  const isTakenOrReserved = (candidate: string): boolean =>
+    RESERVED_WORKFLOW_SLUGS.has(candidate) || existingSlugs.has(candidate);
+
+  if (!isTakenOrReserved(safeStem)) {
     return safeStem;
   }
   const withThread = `${safeStem}-${threadDigest}`;
-  if (!existingSlugs.has(withThread)) {
+  if (!isTakenOrReserved(withThread)) {
     return withThread;
   }
   let counter = 2;
-  while (existingSlugs.has(`${withThread}-${counter}`)) {
+  while (isTakenOrReserved(`${withThread}-${counter}`)) {
     counter += 1;
   }
   return `${withThread}-${counter}`;

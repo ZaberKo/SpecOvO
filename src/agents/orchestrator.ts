@@ -164,6 +164,8 @@ interface ActiveOrchestratorSession extends OrchestratorToolSessionState {
   inFlightAcquisitions: number;
   interruptedByStop: boolean;
   currentSystemPrompt: string;
+  currentRepoBranch?: string;
+  currentProjectMemoryContent?: string;
   currentEffectiveConfig?: ResolvedEffectiveConfig;
   currentOnToolStep?: (stepDescription: string) => void | Promise<void>;
   currentOnTextSnapshot?: (fullTextSoFar: string) => void;
@@ -301,6 +303,7 @@ export class ThreadOrchestratorManager {
       projectId,
       changeSlug,
     );
+    this.refreshSessionSystemPrompt(session);
     void session.conversation
       .configure({ cwd: resolvedWorktree }, BACKGROUND_CONTEXT)
       .catch(() => undefined);
@@ -336,6 +339,7 @@ export class ThreadOrchestratorManager {
     session.currentArtifactsDirPath = undefined;
     session.currentRuntimeOverrides = undefined;
     session.currentEffectiveConfig = undefined;
+    this.refreshSessionSystemPrompt(session);
 
     try {
       await session.conversation.commit(async (tx) => {
@@ -1631,26 +1635,9 @@ export class ThreadOrchestratorManager {
         ? ((await getSymbolicHeadBranch(projectConfig.repoPath)) ?? undefined)
         : undefined;
 
-      session.currentSystemPrompt = buildOrchestratorSystemPrompt({
-        projectId: projectConfig.name,
-        threadId,
-        rootId: session.subagents.rootId,
-        ...(projectConfig.chatId ? { chatId: projectConfig.chatId } : {}),
-        ...(currentRepoBranch ? { currentRepoBranch } : {}),
-        repoPath: projectConfig.repoPath,
-        projectMemoryPath,
-        projectMemoryContent,
-        projectDurableDirPath: paths.durableDir(projectConfig.name),
-        threadDurableDirPath: paths.threadDurableDir(projectConfig.name, threadId),
-        projectStateDirPath: paths.stateDir(projectConfig.name),
-        projectArtifactsDirPath: paths.artifactsRootDir(projectConfig.name),
-        activeChangeSlug,
-        worktreePath: session.currentWorktreePath,
-        artifactsDirPath: session.currentArtifactsDirPath,
-        developmentSkillsDirPath: paths.developmentSkillsDir,
-        effectiveDevelopment: effectiveConfig.development,
-        webEnabled: effectiveConfig.workflow.web.enabled,
-      });
+      session.currentRepoBranch = currentRepoBranch;
+      session.currentProjectMemoryContent = projectMemoryContent;
+      this.refreshSessionSystemPrompt(session, effectiveConfig, activeChangeSlug);
 
       const preTurnHead =
         session.currentWorktreePath && (await isGitRepository(session.currentWorktreePath))
@@ -1793,5 +1780,46 @@ export class ThreadOrchestratorManager {
       session.currentOnTurnEvent = undefined;
       this.maybeArmIdleHibernationTimer(session);
     }
+  }
+
+  private refreshSessionSystemPrompt(
+    session: ActiveOrchestratorSession,
+    explicitEffectiveConfig?: ResolvedEffectiveConfig,
+    explicitChangeSlug?: string,
+  ): void {
+    const projectConfig = session.currentProjectConfig;
+    const paths = this.configResolver.store.paths;
+    const activeChangeSlug = explicitChangeSlug ?? session.currentChangeSlug;
+    const effectiveConfig =
+      explicitEffectiveConfig ??
+      this.resolveEffectiveConfigForThread(
+        projectConfig.name,
+        session.threadId,
+        activeChangeSlug,
+        session.currentRuntimeOverrides,
+      );
+    session.currentEffectiveConfig = effectiveConfig;
+    session.currentSystemPrompt = buildOrchestratorSystemPrompt({
+      projectId: projectConfig.name,
+      threadId: session.threadId,
+      rootId: session.subagents.rootId,
+      ...(projectConfig.chatId ? { chatId: projectConfig.chatId } : {}),
+      ...(session.currentRepoBranch ? { currentRepoBranch: session.currentRepoBranch } : {}),
+      repoPath: projectConfig.repoPath,
+      projectMemoryPath: paths.projectMemoryPath(projectConfig.name),
+      projectMemoryContent: session.currentProjectMemoryContent ?? '',
+      projectDurableDirPath: paths.durableDir(projectConfig.name),
+      threadDurableDirPath: paths.threadDurableDir(projectConfig.name, session.threadId),
+      projectStateDirPath: paths.stateDir(projectConfig.name),
+      projectArtifactsDirPath: paths.artifactsRootDir(projectConfig.name),
+      ...(activeChangeSlug ? { activeChangeSlug } : {}),
+      ...(session.currentWorktreePath ? { worktreePath: session.currentWorktreePath } : {}),
+      ...(session.currentArtifactsDirPath
+        ? { artifactsDirPath: session.currentArtifactsDirPath }
+        : {}),
+      developmentSkillsDirPath: paths.developmentSkillsDir,
+      effectiveDevelopment: effectiveConfig.development,
+      webEnabled: effectiveConfig.workflow.web.enabled,
+    });
   }
 }

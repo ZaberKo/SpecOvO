@@ -180,8 +180,9 @@ export function buildNonAdminDmRedirectReply(botName?: string): string {
 function resolveOrchestratorModel(
   models: Models,
   roleCfg: ResolvedWorkflowRoleConfig,
+  resolveEnv?: () => NodeJS.ProcessEnv,
 ): { models: Models; modelRef: ModelRef } {
-  const scopedModels = withRoleBaseUrlModels(models, roleCfg);
+  const scopedModels = withRoleBaseUrlModels(models, roleCfg, resolveEnv);
   const direct = scopedModels.getModel(roleCfg.provider, roleCfg.model);
   if (direct) {
     return {
@@ -358,7 +359,11 @@ export class FeishuBotSessionManager {
     });
     const orchRole = effective.workflow.orchestrator;
     const runtimeOpts = resolveWorkflowRoleRuntimeOptions(orchRole);
-    const { modelRef } = resolveOrchestratorModel(this.models, orchRole);
+    const { modelRef } = resolveOrchestratorModel(
+      this.models,
+      orchRole,
+      () => this.store.getEffectiveEnv(),
+    );
 
     const sessionRef: { current?: ActiveDurableSession } = {};
 
@@ -368,7 +373,7 @@ export class FeishuBotSessionManager {
         'Execute `specovo-bot` or `lark-cli --as bot` commands inside the bwrap-isolated turn-scoped control environment (`/tmp` is an ephemeral per-command `tmpfs` wiped after each `bash` call).',
       parameters: Type.Object({
         command: Type.String({ minLength: 1 }),
-        timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 60000 })),
+        timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 120000 })),
       }),
       execute: async (rawArgs) => {
         const args = rawArgs as { command: string; timeoutMs?: number };
@@ -504,6 +509,7 @@ export class FeishuBotSessionManager {
           const resolved = resolveOrchestratorModel(
             this.models,
             eff.workflow.orchestrator,
+            () => this.store.getEffectiveEnv(),
           ).models;
           return withStreamingTurnObserver(
             resolved,
@@ -556,7 +562,8 @@ export class FeishuBotSessionManager {
       {
         cwd,
         model: modelRef,
-        ...(runtimeOpts.thinkingLevel ? { thinkingLevel: runtimeOpts.thinkingLevel } : {}),
+        thinkingLevel: runtimeOpts.thinkingLevel ?? null,
+        compaction: runtimeOpts.compaction ?? null,
         ...(runtimeOpts.maxTurns !== undefined ? { maxTurns: runtimeOpts.maxTurns } : {}),
         instructions: params.instructions,
       },
@@ -603,16 +610,19 @@ export class FeishuBotSessionManager {
     });
     const orchRole = effective.workflow.orchestrator;
     const runtimeOpts = resolveWorkflowRoleRuntimeOptions(orchRole);
-    const { modelRef } = resolveOrchestratorModel(this.models, orchRole);
+    const { modelRef } = resolveOrchestratorModel(
+      this.models,
+      orchRole,
+      () => this.store.getEffectiveEnv(),
+    );
 
     try {
       await session.conversation.configure(
         {
           cwd: session.cwd,
           model: modelRef,
-          ...(runtimeOpts.thinkingLevel
-            ? { thinkingLevel: runtimeOpts.thinkingLevel }
-            : {}),
+          thinkingLevel: runtimeOpts.thinkingLevel ?? null,
+          compaction: runtimeOpts.compaction ?? null,
           ...(runtimeOpts.maxTurns !== undefined
             ? { maxTurns: runtimeOpts.maxTurns }
             : {}),
@@ -1108,7 +1118,10 @@ export class FeishuBotSessionManager {
         ...(turn.eventId ? { eventId: turn.eventId } : {}),
       };
       const turnEnv = this.botControl.buildOrchestratorTurnEnv(tokenPayload);
-      const instructions = buildUnboundGroupMaintainerSystemPrompt(botMention);
+      const instructions = buildUnboundGroupMaintainerSystemPrompt(botMention, {
+        chatId: turn.chatId,
+        threadId: turn.threadId,
+      });
 
       return this.deliverStreamingTurn({
         sessionKey: key,
