@@ -1387,4 +1387,138 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       await fs.rm(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("keeps multi-subagent and parallel running child-tool bursts strictly under 200 tags and 27,000 UTF-8 bytes", () => {
+    const heavyText = "Analyzing TypeScript module contracts and test coverage.\n".repeat(40);
+
+    // 1. 8 concurrent running Subagents, each with 1 streaming Thinking + 2 running bash tools
+    const eightSubagentsCard = buildStreamingReplyCard({
+      phase: "streaming",
+      showActivity: true,
+      stopActionPayload: {
+        scope: "bound_group",
+        projectId: "demo-app",
+        threadId: "omt_burst_8",
+      },
+      blocks: Array.from({ length: 8 }, (_, i) => ({
+        id: `sa_${i}`,
+        kind: "subagent" as const,
+        subagentId: `ag000${i}`,
+        description: `Check pkg ${i}`,
+        prompt: heavyText,
+        status: "running" as const,
+        children: [
+          {
+            id: `sa_thk_${i}`,
+            kind: "thinking" as const,
+            status: "streaming" as const,
+            content: heavyText,
+          },
+          {
+            id: `sa_tl_${i}_a`,
+            kind: "tool" as const,
+            toolCallId: `tc_${i}_a`,
+            toolName: "bash",
+            status: "running" as const,
+            title: "⋯ $ grep -rn foo src/",
+            detailMarkdown: "```bash\n" + heavyText + "\n```",
+          },
+          {
+            id: `sa_tl_${i}_b`,
+            kind: "tool" as const,
+            toolCallId: `tc_${i}_b`,
+            toolName: "bash",
+            status: "running" as const,
+            title: "⋯ $ grep -rn bar src/",
+            detailMarkdown: "```bash\n" + heavyText + "\n```",
+          },
+        ],
+      })),
+      text: "",
+    });
+    assertValidCardV2Schema(eightSubagentsCard);
+    expect(countCardKitTagNodes(eightSubagentsCard)).toBeLessThanOrEqual(185);
+    expect(Buffer.byteLength(JSON.stringify(eightSubagentsCard), "utf8")).toBeLessThanOrEqual(
+      27_000,
+    );
+    // All 8 active Subagent panels remain unfolded (no root Earlier steps folding of active panels)
+    const eightJson = JSON.stringify(eightSubagentsCard);
+    for (let i = 0; i < 8; i += 1) {
+      expect(eightJson).toContain(`ag000${i}`);
+    }
+
+    // 2. 1 running Subagent with 32 parallel running bash tools (byte burst)
+    const thirtyTwoToolsCard = buildStreamingReplyCard({
+      phase: "streaming",
+      showActivity: true,
+      stopActionPayload: {
+        scope: "bound_group",
+        projectId: "demo-app",
+        threadId: "omt_burst_32",
+      },
+      blocks: [
+        {
+          id: "sa_0",
+          kind: "subagent",
+          subagentId: "ag_wide",
+          description: "Parallel grep burst",
+          prompt: heavyText,
+          status: "running",
+          children: Array.from({ length: 32 }, (_, c) => ({
+            id: `tl_${c}`,
+            kind: "tool" as const,
+            toolCallId: `tc_${c}`,
+            toolName: "bash",
+            status: "running" as const,
+            title: `⋯ $ grep -rn sym_${c} src/`,
+            detailMarkdown: "```bash\n" + heavyText + "\n```",
+          })),
+        },
+      ],
+      text: "",
+    });
+    assertValidCardV2Schema(thirtyTwoToolsCard);
+    expect(countCardKitTagNodes(thirtyTwoToolsCard)).toBeLessThanOrEqual(185);
+    expect(Buffer.byteLength(JSON.stringify(thirtyTwoToolsCard), "utf8")).toBeLessThanOrEqual(
+      27_000,
+    );
+
+    // 3. 1 running Subagent with 55 parallel running bash tools (tag burst > 200 without overflow guard)
+    const fiftyFiveToolsCard = buildStreamingReplyCard({
+      phase: "streaming",
+      showActivity: true,
+      stopActionPayload: {
+        scope: "bound_group",
+        projectId: "demo-app",
+        threadId: "omt_burst_55",
+      },
+      blocks: [
+        {
+          id: "sa_0",
+          kind: "subagent",
+          subagentId: "ag_mega",
+          description: "Mega parallel tool burst",
+          prompt: heavyText,
+          status: "running",
+          children: Array.from({ length: 55 }, (_, c) => ({
+            id: `tl55_${c}`,
+            kind: "tool" as const,
+            toolCallId: `tc55_${c}`,
+            toolName: "bash",
+            status: "running" as const,
+            title: `⋯ $ grep -rn mega_${c} src/`,
+            detailMarkdown: "```bash\n" + heavyText + "\n```",
+          })),
+        },
+      ],
+      text: "",
+    });
+    assertValidCardV2Schema(fiftyFiveToolsCard);
+    expect(countCardKitTagNodes(fiftyFiveToolsCard)).toBeLessThanOrEqual(185);
+    expect(Buffer.byteLength(JSON.stringify(fiftyFiveToolsCard), "utf8")).toBeLessThanOrEqual(
+      27_000,
+    );
+    expect(JSON.stringify(fiftyFiveToolsCard)).toContain("Earlier steps (");
+    expect(JSON.stringify(fiftyFiveToolsCard)).toContain("mega_54");
+  });
 });

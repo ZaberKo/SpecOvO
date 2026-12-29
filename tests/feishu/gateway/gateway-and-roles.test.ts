@@ -1740,4 +1740,56 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       },
     ]);
   });
+
+  it("configures default Lark.WSClient with 15s handshakeTimeoutMs and 15s pingTimeout liveness watchdog", async () => {
+    const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "specovo-ws-defaults-"));
+    try {
+      const store = new SpecovoStore({ homeDir: tempHome });
+      store.initializeSync();
+      store.writeFeishuConfig({
+        appId: "cli_ws_default_probe",
+        appSecretEnvVar: "SPECOVO_FEISHU_APP_SECRET",
+        domain: "feishu",
+        globalAdmins: ["ou_admin"],
+      });
+
+      const startSpy = vi
+        .spyOn(Lark.WSClient.prototype, "start")
+        .mockImplementation(async function (this: Lark.WSClient) {
+          const internal = this as unknown as {
+            handshakeTimeoutMs?: number;
+            pingTimeoutSec?: number;
+          };
+          expect(internal.handshakeTimeoutMs).toBe(15_000);
+          expect(internal.pingTimeoutSec).toBe(15);
+        });
+
+      const gateway = new GlobalFeishuGateway({
+        store: {
+          homeDir: tempHome,
+          readFeishuConfig: () => store.readFeishuConfig(),
+          getProject: (id) => store.getProject(id),
+          listProjects: () => store.listProjects(),
+          updateProjectRoles: (id, roles) => store.updateProjectRoles(id, roles),
+        },
+        env: { SPECOVO_FEISHU_APP_SECRET: "sec_ws_default_probe" },
+        syncRolesOnStart: false,
+        onOrchestratorTurn: () => {},
+        createSdkClient: () =>
+          ({
+            request: async () => ({
+              code: 0,
+              bot: { open_id: "ou_probe_bot", app_name: "ProbeBot" },
+            }),
+          }) as unknown as FeishuSdkClient,
+      });
+
+      await gateway.startAll();
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      gateway.stopAll();
+      startSpy.mockRestore();
+    } finally {
+      await fs.rm(tempHome, { recursive: true, force: true });
+    }
+  });
 });

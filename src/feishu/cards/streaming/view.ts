@@ -1063,6 +1063,31 @@ function buildElementsFromBlocks(params: {
     }
   }
   if (!fitsTagBudget()) {
+    // If parallel active child steps inside running Subagents alone breach the 200-node CardKit ceiling
+    // (e.g. >= 46 parallel tool calls in one turn), fold oldest excess child steps while keeping the newest active steps expanded.
+    if (showActivity) {
+      for (let i = 0; i < rawBlocks.length && !fitsTagBudget(); i += 1) {
+        if (!keptRootIndices.has(i)) {
+          continue;
+        }
+        const block = rawBlocks[i]!;
+        if (block.kind !== "subagent") {
+          continue;
+        }
+        for (let c = 0; c < block.children.length - 1; c += 1) {
+          if (foldedChildrenByBlock.get(i)?.has(c)) {
+            continue;
+          }
+          foldChild(i, c);
+          elements = renderCurrent();
+          if (fitsTagBudget()) {
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!fitsTagBudget()) {
     for (let i = 0; i < rawBlocks.length - 1; i += 1) {
       if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
         continue;
@@ -1092,8 +1117,8 @@ function buildElementsFromBlocks(params: {
 
   // Final UTF-8 byte-size fallback when remaining blocks alone exceed Feishu's 30 KB limit:
   // bound individual oversized fields while keeping all active `running`/`streaming` panels unfolded.
-  const candidateByteCaps = [18_000, 12_000, 8_000, 4_000, 2_000, 1_200, 700, 400];
-  for (const cap of candidateByteCaps) {
+  const primaryByteCaps = [18_000, 12_000, 8_000, 4_000, 2_000, 1_200, 700, 400];
+  for (const cap of primaryByteCaps) {
     maxFieldUtf8Bytes = cap;
     elements = renderCurrent();
     if (fitsBudget()) {
@@ -1102,7 +1127,7 @@ function buildElementsFromBlocks(params: {
   }
 
   // If many separate non-active root `text` blocks still exceed the byte budget even at 400 UTF-8 bytes each,
-  // fold oldest non-active root blocks (never folding active `running`/`streaming` panels) into `Earlier steps (N)`.
+  // fold oldest non-active root blocks (never folding active `running`/`streaming` panels, and never raising maxFieldUtf8Bytes above 400).
   for (let i = 0; i < rawBlocks.length; i += 1) {
     if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
       continue;
@@ -1116,9 +1141,12 @@ function buildElementsFromBlocks(params: {
     }
     coalescedRoot.push(block);
     keptRootIndices.delete(i);
-    maxFieldUtf8Bytes = Math.max(
-      120,
-      Math.floor((byteCeiling - 500) / Math.max(1, keptRootIndices.size * 2)),
+    maxFieldUtf8Bytes = Math.min(
+      400,
+      Math.max(
+        120,
+        Math.floor((byteCeiling - 500) / Math.max(1, keptRootIndices.size * 2)),
+      ),
     );
     elements = renderCurrent();
     if (fitsBudget()) {
@@ -1126,13 +1154,46 @@ function buildElementsFromBlocks(params: {
     }
   }
 
-  // Ultimate byte floor when many concurrent active panels alone exceed the byte budget.
-  if (!fitsByteBudget()) {
-    maxFieldUtf8Bytes = Math.max(
-      80,
-      Math.floor((byteCeiling - 600) / Math.max(1, keptRootIndices.size * 3)),
-    );
+  // Tighter monotonic field caps when many concurrent active panels/child tools alone exceed 27 KB at 400 bytes/field.
+  for (const cap of [260, 160, 96, 60, 36]) {
+    maxFieldUtf8Bytes = cap;
     elements = renderCurrent();
+    if (fitsBudget()) {
+      return elements;
+    }
+  }
+
+  // Emergency structural byte guard if dozens of empty panel wrappers still exceed byteCeiling even at 36 bytes/field.
+  if (!fitsBudget() && showActivity) {
+    for (let i = 0; i < rawBlocks.length && !fitsBudget(); i += 1) {
+      if (!keptRootIndices.has(i)) {
+        continue;
+      }
+      const block = rawBlocks[i]!;
+      if (block.kind !== "subagent") {
+        continue;
+      }
+      for (let c = 0; c < block.children.length - 1; c += 1) {
+        if (foldedChildrenByBlock.get(i)?.has(c)) {
+          continue;
+        }
+        foldChild(i, c);
+        elements = renderCurrent();
+        if (fitsBudget()) {
+          return elements;
+        }
+      }
+    }
+  }
+  if (!fitsBudget()) {
+    for (let i = 0; i < rawBlocks.length - 1 && !fitsBudget(); i += 1) {
+      if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
+        continue;
+      }
+      coalescedRoot.push(rawBlocks[i]!);
+      keptRootIndices.delete(i);
+      elements = renderCurrent();
+    }
   }
 
   return elements;
