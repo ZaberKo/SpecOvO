@@ -30,7 +30,10 @@ import {
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
-import { isPathEqualOrInside } from '../storage/paths.js';
+import {
+  isPathEqualOrInside,
+  resolveRealPathWithMissingSuffix as resolveCanonicalPathWithMissingSuffix,
+} from '../storage/paths.js';
 import {
   shellQuote,
   type SandboxCallerRole,
@@ -176,70 +179,21 @@ export function buildProjectSandboxRoots(
 
 /**
  * Resolves `targetPath` via `fs.realpathSync` across existing targets, existing ancestors,
- * AND dangling symbolic links so symlink escapes (including non-existent trailing filenames
- * inside symlinked directories or dangling symlinks pointing outside boundaries) are caught
- * before delegating to host `NodeExecutionEnv`.
+ * AND dangling symbolic links, mapping `PathSecurityError` symlink loops/depth limits to
+ * `pi-durable`'s `FileError('permission_denied', ...)`.
  */
 function resolveRealPathWithMissingSuffix(
   targetPath: string,
   maxSymlinkHops = 40,
 ): string {
-  let current = path.resolve(targetPath);
-  const trailingSegments: string[] = [];
-  let hops = 0;
-
-  while (true) {
-    try {
-      const realExisting = fs.realpathSync(current);
-      return trailingSegments.length > 0
-        ? path.resolve(realExisting, ...[...trailingSegments].reverse())
-        : realExisting;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code === 'ELOOP') {
-        throw new FileError(
-          'permission_denied',
-          `Symlink loop detected while resolving "${targetPath}"`,
-          targetPath,
-        );
-      }
-
-      try {
-        const stat = fs.lstatSync(current);
-        if (stat.isSymbolicLink()) {
-          hops += 1;
-          if (hops > maxSymlinkHops) {
-            throw new FileError(
-              'permission_denied',
-              `Exceeded symlink resolution depth while resolving "${targetPath}"`,
-              targetPath,
-            );
-          }
-          const rawLink = fs.readlinkSync(current);
-          const resolvedLink = path.resolve(path.dirname(current), rawLink);
-          current =
-            trailingSegments.length > 0
-              ? path.resolve(resolvedLink, ...[...trailingSegments].reverse())
-              : resolvedLink;
-          trailingSegments.length = 0;
-          continue;
-        }
-      } catch (innerErr) {
-        if (innerErr instanceof FileError) {
-          throw innerErr;
-        }
-        // Segment does not exist on disk; walk up to the nearest existing ancestor.
-      }
-
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return trailingSegments.length > 0
-          ? path.resolve(current, ...[...trailingSegments].reverse())
-          : current;
-      }
-      trailingSegments.push(path.basename(current));
-      current = parent;
-    }
+  try {
+    return resolveCanonicalPathWithMissingSuffix(targetPath, maxSymlinkHops);
+  } catch (error) {
+    throw new FileError(
+      'permission_denied',
+      error instanceof Error ? error.message : `Failed to resolve "${targetPath}"`,
+      targetPath,
+    );
   }
 }
 

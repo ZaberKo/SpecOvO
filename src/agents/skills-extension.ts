@@ -269,10 +269,80 @@ function loadSkillFile(skillMdPath: string): LoadedPiSkill | undefined {
   };
 }
 
+interface CachedSkillsDirEntry {
+  readonly signature: string;
+  readonly skills: readonly LoadedPiSkill[];
+}
+
+const MAX_SKILLS_DIR_CACHE_ENTRIES = 64;
+const skillsDirCache = new Map<string, CachedSkillsDirEntry>();
+
+function computeSkillsTreeSignature(resolvedRoot: string, rootStat: fs.Stats): string | undefined {
+  const parts: string[] = [`root:${rootStat.mtimeMs}`];
+  const visitedRealDirs = new Set<string>();
+
+  const walkSig = (currentDir: string): boolean => {
+    let realDir: string;
+    try {
+      realDir = fs.realpathSync(currentDir);
+    } catch {
+      return false;
+    }
+    if (visitedRealDirs.has(realDir)) {
+      return true;
+    }
+    visitedRealDirs.add(realDir);
+
+    const skillMdCandidate = path.join(currentDir, 'SKILL.md');
+    try {
+      const mdStat = fs.statSync(skillMdCandidate);
+      if (mdStat.isFile()) {
+        parts.push(`md:${skillMdCandidate}:${mdStat.mtimeMs}:${mdStat.size}`);
+        return true;
+      }
+    } catch {
+      // No SKILL.md directly at `currentDir`; inspect subdirectories.
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') {
+        continue;
+      }
+      const entryPath = path.join(currentDir, entry.name);
+      let isDir = entry.isDirectory();
+      if (!isDir && entry.isSymbolicLink()) {
+        try {
+          isDir = fs.statSync(entryPath).isDirectory();
+        } catch {
+          isDir = false;
+        }
+      }
+      if (isDir) {
+        parts.push(`dir:${entry.name}`);
+        if (!walkSig(entryPath)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  return walkSig(resolvedRoot) ? parts.join('|') : undefined;
+}
+
 /**
  * Recursively discovers `<subdir>/SKILL.md` under `dirPath` following Pi's `agentskills.io`
  * rules: once a directory contains `SKILL.md`, it is loaded as a skill and NOT recursed into
  * (so `references/*.md` files inside skill directories are never treated as top-level skills).
+ * Results are cached per `resolvedRoot` and invalidated automatically whenever any subdirectory
+ * or `SKILL.md` `(mtimeMs, size)` changes.
  */
 export function loadSkillsFromDir(dirPath: string): LoadedPiSkill[] {
   if (!dirPath || !fs.existsSync(dirPath)) {
@@ -284,10 +354,20 @@ export function loadSkillsFromDir(dirPath: string): LoadedPiSkill[] {
   try {
     rootStat = fs.statSync(resolvedRoot);
   } catch {
+    skillsDirCache.delete(resolvedRoot);
     return [];
   }
   if (!rootStat.isDirectory()) {
+    skillsDirCache.delete(resolvedRoot);
     return [];
+  }
+
+  const signature = computeSkillsTreeSignature(resolvedRoot, rootStat);
+  if (signature !== undefined) {
+    const cached = skillsDirCache.get(resolvedRoot);
+    if (cached && cached.signature === signature) {
+      return [...cached.skills];
+    }
   }
 
   const skills: LoadedPiSkill[] = [];
@@ -350,6 +430,18 @@ export function loadSkillsFromDir(dirPath: string): LoadedPiSkill[] {
 
   walk(resolvedRoot);
   skills.sort((a, b) => a.name.localeCompare(b.name));
+  if (signature !== undefined) {
+    if (skillsDirCache.size >= MAX_SKILLS_DIR_CACHE_ENTRIES && !skillsDirCache.has(resolvedRoot)) {
+      const oldestKey = skillsDirCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        skillsDirCache.delete(oldestKey);
+      }
+    }
+    skillsDirCache.set(resolvedRoot, {
+      signature,
+      skills: [...skills],
+    });
+  }
   return skills;
 }
 

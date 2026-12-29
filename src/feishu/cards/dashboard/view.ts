@@ -32,8 +32,6 @@ export const DASHBOARD_CARD_ACTIONS = {
   SET_PAGE: "dash.page",
   REFRESH: "dash.refresh",
   OPEN_CONFIG: "dash.open_config",
-  /** @deprecated Legacy DM approval dispatch action retained for backwards compatibility only. */
-  SEND_APPROVAL: "dash.send_approval",
   BEGIN_ABANDON: "dash.begin_abandon",
   CONFIRM_ABANDON: "dash.confirm_abandon",
   BEGIN_REVERT: "dash.begin_revert",

@@ -8,7 +8,7 @@ import type {
   GateKind,
   RiskTier,
 } from "../../types.js";
-import { createAndReplyCard, createAndSendCard } from "../card-transport.js";
+import { createAndReplyCard } from "../card-transport.js";
 import { updateCardKitWithSequenceRetry } from "../schema-guard.js";
 import {
   APPROVAL_CARD_ACTIONS,
@@ -28,14 +28,6 @@ import {
 export interface MaintainerRecipient {
   openId: string;
   name: string;
-}
-
-export interface DispatchedDmCardRecord {
-  maintainerId: string;
-  maintainerName: string;
-  cardId: string;
-  messageId?: string;
-  sequence: number;
 }
 
 export interface DispatchedThreadCardRecord {
@@ -106,11 +98,7 @@ export class ApprovalCardsController {
   private readonly nowIso: () => string;
 
   private threadCardRecord: DispatchedThreadCardRecord | null = null;
-  private readonly dmRecords = new Map<string, DispatchedDmCardRecord>();
-  private readonly extraDmRecords = new Map<string, DispatchedDmCardRecord[]>();
-  private readonly checkedByMaintainer = new Map<string, Set<string>>();
   private readonly threadCheckedSet = new Set<string>();
-  private readonly overrideStepByMaintainer = new Set<string>();
   private threadOverrideStep = false;
   private zoomLevel: ApprovalCardZoomLevel = "points";
   private readonly localItemLevels = new Map<number, ApprovalCardZoomLevel>();
@@ -198,11 +186,8 @@ export class ApprovalCardsController {
     }
   }
 
-  getCheckedDecisions(maintainerId?: string): string[] {
-    if (this.threadCardRecord || !maintainerId) {
-      return [...this.threadCheckedSet];
-    }
-    return [...(this.checkedByMaintainer.get(maintainerId.trim()) ?? [])];
+  getCheckedDecisions(): string[] {
+    return [...this.threadCheckedSet];
   }
 
   async postToThread(replyToMessageId: string): Promise<DispatchedThreadCardRecord> {
@@ -238,7 +223,7 @@ export class ApprovalCardsController {
     this.zoomLevel = "points";
     this.localItemLevels.clear();
     this.supersededByRound = nextRound;
-    return this.pushAllDispatchedCardsInPlace();
+    return this.updateThreadCardInPlace();
   }
 
   async markSuperseded(reason = "Closed — workflow advanced"): Promise<CardKitV2Card | null> {
@@ -248,72 +233,7 @@ export class ApprovalCardsController {
     this.zoomLevel = "points";
     this.localItemLevels.clear();
     this.closedReason = reason.trim() || "Closed — workflow advanced";
-    return this.pushAllDispatchedCardsInPlace();
-  }
-
-  async dispatchToMaintainers(): Promise<DispatchedDmCardRecord[]> {
-    const maintainers = await this.options.getMaintainers();
-    const dispatched: DispatchedDmCardRecord[] = [];
-
-    for (const maintainer of maintainers) {
-      const openId = maintainer.openId.trim();
-      if (!openId) {
-        continue;
-      }
-      this.checkedByMaintainer.set(openId, new Set<string>());
-
-      const card = this.buildCardForMaintainer(openId);
-      const created = await createAndSendCard({
-        client: this.client,
-        receiveIdType: "open_id",
-        receiveId: openId,
-        card,
-        cardLabel: "Maintainer DM approval card",
-      });
-
-      const record: DispatchedDmCardRecord = {
-        maintainerId: openId,
-        maintainerName: maintainer.name.trim() || openId,
-        cardId: created.cardId,
-        ...(created.messageId ? { messageId: created.messageId } : {}),
-        sequence: 1,
-      };
-      this.dmRecords.set(openId, record);
-      dispatched.push(record);
-    }
-
-    return dispatched;
-  }
-
-  async dispatchToMaintainer(maintainer: MaintainerRecipient): Promise<DispatchedDmCardRecord> {
-    const cleanId = maintainer.openId.trim();
-    if (!cleanId) {
-      throw new Error("Cannot dispatch approval card: empty maintainer open_id");
-    }
-    const card = this.buildCardForMaintainer(cleanId);
-    const created = await createAndSendCard({
-      client: this.client,
-      receiveIdType: "open_id",
-      receiveId: cleanId,
-      card,
-      cardLabel: "Maintainer DM approval card",
-    });
-
-    const record: DispatchedDmCardRecord = {
-      maintainerId: cleanId,
-      maintainerName: maintainer.name?.trim() || cleanId,
-      cardId: created.cardId,
-      messageId: created.messageId,
-      sequence: 1,
-    };
-    const previous = this.dmRecords.get(cleanId);
-    if (previous && previous.cardId !== record.cardId) {
-      const extras = this.extraDmRecords.get(cleanId) ?? [];
-      extras.push(previous);
-      this.extraDmRecords.set(cleanId, extras);
-    }
-    this.dmRecords.set(cleanId, record);
-    return record;
+    return this.updateThreadCardInPlace();
   }
 
   async handleCardAction(
@@ -332,7 +252,6 @@ export class ApprovalCardsController {
     const actionValue = event.action?.value ?? {};
     const formValue = event.action?.form_value;
     const actionKind = typeof actionValue.action === "string" ? actionValue.action : "";
-    const isThreadMode = this.threadCardRecord !== null;
 
     // Global level switch (`[ Points ] [ Brief ] [ Full ]`) and per-item `.local-open` toggle
     // stay active both before and after `Approved` / `Closed` / `Superseded` resolution so
@@ -352,18 +271,18 @@ export class ApprovalCardsController {
       for (const [idx, lvl] of foldUpdate.itemLevels.entries()) {
         this.localItemLevels.set(idx, lvl);
       }
-      return this.respondWithCurrentCard(isThreadMode, operatorId);
+      return this.respondWithCurrentCard();
     }
 
     if (this.supersededByRound !== undefined) {
-      return this.respondWithCurrentCard(isThreadMode, operatorId, {
+      return this.respondWithCurrentCard({
         type: "info",
         content: `Superseded by Round ${this.supersededByRound}. Please use the latest approval card.`,
       });
     }
 
     if (this.closedReason !== undefined) {
-      return this.respondWithCurrentCard(isThreadMode, operatorId, {
+      return this.respondWithCurrentCard({
         type: "info",
         content: this.closedReason,
       });
@@ -371,12 +290,10 @@ export class ApprovalCardsController {
 
     if (this.resolution) {
       const lockedMessage =
-        this.resolution.source === "thread_card"
-          ? this.resolution.decision === "Approved"
-            ? `Already approved by ${this.resolution.handledByName}.`
-            : `Changes already requested by ${this.resolution.handledByName}.`
-          : `Already handled by ${this.resolution.handledByName}: ${this.resolution.decision}.`;
-      return this.respondWithCurrentCard(isThreadMode, operatorId, {
+        this.resolution.decision === "Approved"
+          ? `Already approved by ${this.resolution.handledByName}.`
+          : `Changes already requested by ${this.resolution.handledByName}.`;
+      return this.respondWithCurrentCard({
         type: "info",
         content: lockedMessage,
       });
@@ -427,7 +344,7 @@ export class ApprovalCardsController {
       actionKind === APPROVAL_CARD_ACTIONS.REQUEST_CHANGES ||
       actionKind === APPROVAL_CARD_ACTIONS.REJECT_WITH_REASON
     ) {
-      return this.respondWithCurrentCard(isThreadMode, operatorId, {
+      return this.respondWithCurrentCard({
         type: "info",
         content:
           "Approval card updated — tap Approve directly or send a message in the thread to request changes.",
@@ -447,13 +364,11 @@ export class ApprovalCardsController {
 
       const remark = readStringField(formValue, actionValue, ["remark", "feedback"]);
       const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
-      this.accountForCallbackCardReturn(isThreadMode, operatorId);
+      this.accountForCallbackCardReturn();
       const lockedCard = await this.commitApprovalResolution({
         handledById: operatorId,
         handledByName: operatorDisplayName,
         ...(remark ? { remark } : {}),
-        source: isThreadMode ? "thread_card" : "dm_card",
-        skipImmediateThreadPush: isThreadMode,
       });
 
       return {
@@ -476,35 +391,24 @@ export class ApprovalCardsController {
           toast: { type: "info", content: "Override applies only to Blocking Findings." },
         };
       }
-      if (isThreadMode) {
-        this.threadOverrideStep = true;
-      } else {
-        this.overrideStepByMaintainer.add(operatorId);
-      }
-      return this.respondWithCurrentCard(isThreadMode, operatorId, {
+      this.threadOverrideStep = true;
+      return this.respondWithCurrentCard({
         type: "warning",
         content: "Confirm overriding blocking findings on the card.",
       });
     }
 
     if (actionKind === APPROVAL_CARD_ACTIONS.CANCEL_OVERRIDE) {
-      if (isThreadMode) {
-        this.threadOverrideStep = false;
-      } else {
-        this.overrideStepByMaintainer.delete(operatorId);
-      }
-      return this.respondWithCurrentCard(isThreadMode, operatorId, {
+      this.threadOverrideStep = false;
+      return this.respondWithCurrentCard({
         type: "info",
         content: "Override cancelled.",
       });
     }
 
     if (actionKind === APPROVAL_CARD_ACTIONS.CONFIRM_OVERRIDE) {
-      const inOverrideStep = isThreadMode
-        ? this.threadOverrideStep
-        : this.overrideStepByMaintainer.has(operatorId);
-      if (this.riskTier !== "red" || !inOverrideStep) {
-        return this.respondWithCurrentCard(isThreadMode, operatorId, {
+      if (this.riskTier !== "red" || !this.threadOverrideStep) {
+        return this.respondWithCurrentCard({
           type: "error",
           content: "Secondary override confirmation step is required before overriding.",
         });
@@ -514,14 +418,12 @@ export class ApprovalCardsController {
         (typeof event.action?.input_value === "string" ? event.action.input_value.trim() : "");
 
       const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
-      this.accountForCallbackCardReturn(isThreadMode, operatorId);
+      this.accountForCallbackCardReturn();
       const lockedCard = await this.commitApprovalResolution({
         handledById: operatorId,
         handledByName: operatorDisplayName,
         ...(optionalReason ? { remark: optionalReason } : {}),
         isRedOverride: true,
-        source: isThreadMode ? "thread_card" : "dm_card",
-        skipImmediateThreadPush: isThreadMode,
       });
 
       return {
@@ -547,29 +449,14 @@ export class ApprovalCardsController {
   }
 
   private respondWithCurrentCard(
-    isThreadMode: boolean,
-    operatorId: string,
     toast?: NonNullable<FeishuCardActionResponse["toast"]>,
   ): FeishuCardActionResponse {
-    const data = isThreadMode
-      ? this.buildThreadCard()
-      : this.buildCardForMaintainer(operatorId);
-    this.accountForCallbackCardReturn(isThreadMode, operatorId);
+    const data = this.buildThreadCard();
+    this.accountForCallbackCardReturn();
     return {
       ...(toast ? { toast } : {}),
       card: { type: "raw", data },
     };
-  }
-
-  private async pushAllDispatchedCardsInPlace(): Promise<CardKitV2Card> {
-    if (this.threadCardRecord) {
-      return this.updateThreadCardInPlace();
-    }
-    let lastCard: CardKitV2Card | null = null;
-    for (const maintainerId of this.dmRecords.keys()) {
-      lastCard = await this.updateSingleMaintainerCard(maintainerId);
-    }
-    return lastCard ?? this.buildThreadCard();
   }
 
   private buildThreadCard(): CardKitV2Card {
@@ -601,51 +488,9 @@ export class ApprovalCardsController {
     });
   }
 
-  private buildCardForMaintainer(maintainerId: string): CardKitV2Card {
-    return buildMaintainerApprovalCard({
-      approvalSessionId: this.options.approvalSessionId,
-      projectId: this.options.projectId,
-      taskSlug: this.options.taskSlug,
-      phase: this.phase,
-      gate: this.gate,
-      revisionRound: this.options.revisionRound,
-      riskTier: this.riskTier,
-      ...(this.options.reviewSubmission ? { reviewSubmission: this.options.reviewSubmission } : {}),
-      zoomLevel: this.zoomLevel,
-      itemLevels: this.localItemLevels,
-      ...(this.options.verdictSummary ? { verdictSummary: this.options.verdictSummary } : {}),
-      ...(this.options.l1DecisionHeadlines
-        ? { l1DecisionHeadlines: this.options.l1DecisionHeadlines }
-        : {}),
-      ...(this.options.flaggedDecisions ? { flaggedDecisions: this.options.flaggedDecisions } : {}),
-      ...(this.options.blockingFindings ? { blockingFindings: this.options.blockingFindings } : {}),
-      checkedDecisionIds: this.checkedByMaintainer.get(maintainerId),
-      overrideConfirmStep: this.overrideStepByMaintainer.has(maintainerId),
-      ...(this.supersededByRound !== undefined
-        ? { supersededByRound: this.supersededByRound }
-        : {}),
-      ...(this.closedReason !== undefined ? { closedReason: this.closedReason } : {}),
-      ...(this.resolution ? { resolution: this.resolution } : {}),
-      deliveryMode: "dm",
-    });
-  }
-
-  private accountForCallbackCardReturn(isThreadMode: boolean, operatorId: string): void {
-    if (isThreadMode) {
-      if (this.threadCardRecord) {
-        this.threadCardRecord.sequence += 2;
-      }
-      return;
-    }
-    const primary = this.dmRecords.get(operatorId);
-    if (primary) {
-      primary.sequence += 2;
-    }
-    const extras = this.extraDmRecords.get(operatorId);
-    if (extras) {
-      for (const extra of extras) {
-        extra.sequence += 2;
-      }
+  private accountForCallbackCardReturn(): void {
+    if (this.threadCardRecord) {
+      this.threadCardRecord.sequence += 2;
     }
   }
 
@@ -669,41 +514,12 @@ export class ApprovalCardsController {
     return card;
   }
 
-  private async updateSingleMaintainerCard(maintainerId: string): Promise<CardKitV2Card> {
-    const card = this.buildCardForMaintainer(maintainerId);
-    const records: DispatchedDmCardRecord[] = [];
-    const primary = this.dmRecords.get(maintainerId);
-    if (primary) {
-      records.push(primary);
-    }
-    const extras = this.extraDmRecords.get(maintainerId);
-    if (extras) {
-      records.push(...extras);
-    }
-    for (const record of records) {
-      await updateCardKitWithSequenceRetry({
-        client: this.client,
-        cardId: record.cardId,
-        card,
-        getSequence: () => record.sequence,
-        setSequence: (nextSeq) => {
-          record.sequence = nextSeq;
-        },
-        uuidPrefix: "appr",
-        errorContext: `Failed to update Maintainer DM card "${record.cardId}"`,
-      });
-    }
-    return card;
-  }
-
   private async commitApprovalResolution(params: {
     handledById: string;
     handledByName: string;
     remark?: string;
     checkedDecisionIds?: string[];
     isRedOverride?: boolean;
-    source: "thread_card" | "dm_card";
-    skipImmediateThreadPush?: boolean;
   }): Promise<CardKitV2Card> {
     const resolvedAt = this.nowIso();
     this.zoomLevel = "points";
@@ -720,23 +536,11 @@ export class ApprovalCardsController {
       ...(params.remark ? { remark: params.remark } : {}),
       ...(params.checkedDecisionIds ? { checkedDecisionIds: params.checkedDecisionIds } : {}),
       ...(params.isRedOverride ? { isRedOverride: true } : {}),
-      source: params.source,
+      source: "thread_card",
       resolvedAt,
     };
 
-    let actingCard: CardKitV2Card | undefined;
-    if (this.threadCardRecord) {
-      actingCard = params.skipImmediateThreadPush
-        ? this.buildThreadCard()
-        : await this.updateThreadCardInPlace();
-    } else {
-      for (const maintainerId of this.dmRecords.keys()) {
-        const updated = await this.updateSingleMaintainerCard(maintainerId);
-        if (maintainerId === params.handledById) {
-          actingCard = updated;
-        }
-      }
-    }
+    const actingCard = this.buildThreadCard();
 
     if (this.options.onApproved) {
       await this.options.onApproved({
@@ -758,11 +562,6 @@ export class ApprovalCardsController {
       await this.options.onGateResolved(this.resolution);
     }
 
-    return (
-      actingCard ??
-      (this.threadCardRecord
-        ? this.buildThreadCard()
-        : this.buildCardForMaintainer(params.handledById))
-    );
+    return actingCard;
   }
 }

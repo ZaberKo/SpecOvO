@@ -186,67 +186,6 @@ export interface BwrapExecResult {
   namespaceBlockedByHostSeccomp: boolean;
 }
 
-export interface SpecRuleContradiction {
-  capabilityPath: string;
-  requirementHeading: string;
-  reason: string;
-  baselineSummary: string;
-  deltaSummary: string;
-}
-
-export interface CodeReconciliationContext {
-  project: ExecutionProjectConfig;
-  task: ExecutionChangeState;
-  worktreePath: string;
-  targetBranch: string;
-  previousMergeBaseSha: string;
-  latestBaseSha: string;
-  baseBranchAdvanced: boolean;
-  hasGitConflicts: boolean;
-  conflictedFiles: string[];
-  archiveRelativePath?: string;
-}
-
-export interface CodeReconciliationResult {
-  resolved: boolean;
-  verifiedByReviewer: boolean;
-  summary?: string;
-}
-
-export type CodeReconciliationCallback = (
-  context: CodeReconciliationContext,
-) => Promise<CodeReconciliationResult>;
-
-export interface MergedCommitsRecord {
-  projectId: string;
-  slug: string;
-  codeCommitSha: string;
-  /** @deprecated Legacy alias of `codeCommitSha` for Phase-4 callers. */
-  specCommitSha?: string;
-  archiveRelativePath?: string;
-}
-
-export interface MergeAcceptedTaskOptions {
-  project: ExecutionProjectConfig;
-  task: ExecutionChangeState;
-  maintainerId: string;
-  reconcileCode?: CodeReconciliationCallback;
-  onMerged?: (record: MergedCommitsRecord) => Promise<void> | void;
-  now?: Date;
-  requireAllTasksChecked?: boolean;
-  cleanupWorktreesOnMerge?: boolean;
-}
-
-export interface PairedMergeResult {
-  status: 'merged' | 'paused_for_arbitration';
-  codeCommitSha?: string;
-  /** @deprecated Legacy alias of `codeCommitSha` for Phase-4 callers. */
-  specCommitSha?: string;
-  archiveRelativePath?: string;
-  reconciledCode: boolean;
-  contradictions?: SpecRuleContradiction[];
-}
-
 export interface RevertMergedTaskOptions {
   project: ExecutionProjectConfig;
   task: Pick<

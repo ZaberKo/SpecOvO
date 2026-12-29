@@ -14,14 +14,10 @@ import {
   tryUnpinMessage,
 } from "../card-transport.js";
 import { updateCardKitWithSequenceRetry } from "../schema-guard.js";
-import {
-  isApprovalWorkflowStage,
-  isTerminalWorkflowStage,
-} from "../workflow-presentation.js";
+import { isTerminalWorkflowStage } from "../workflow-presentation.js";
 import {
   buildThreadProgressCard,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
-  DEFAULT_REMIND_COOLDOWN_MS,
   PROGRESS_CARD_ACTIONS,
   type ThreadProgressCardState,
 } from "./view.js";
@@ -44,7 +40,6 @@ export interface ProgressCardControllerOptions {
     guidanceText?: string;
   }) => void | Promise<void>;
   heartbeatIntervalMs?: number;
-  remindCooldownMs?: number;
   now?: () => number;
 }
 
@@ -61,7 +56,6 @@ export class ThreadProgressCardController {
   private readonly onAbandonAndClose?: ProgressCardControllerOptions["onAbandonAndClose"];
   private readonly onRetry?: ProgressCardControllerOptions["onRetry"];
   private readonly heartbeatIntervalMs: number;
-  private readonly remindCooldownMs: number;
   private readonly now: () => number;
 
   private cardId: string | null = null;
@@ -69,7 +63,6 @@ export class ThreadProgressCardController {
   private sequence = 1;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private activeRunStartedAtMs: number | null = null;
-  private lastRemindedAtMs: number | null = null;
   private pinnedMessageId: string | null = null;
   private unpinnedMessageId: string | null = null;
 
@@ -88,7 +81,6 @@ export class ThreadProgressCardController {
     this.onAbandonAndClose = options.onAbandonAndClose;
     this.onRetry = options.onRetry;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
-    this.remindCooldownMs = options.remindCooldownMs ?? DEFAULT_REMIND_COOLDOWN_MS;
     this.now = options.now ?? (() => Date.now());
 
     if (options.initialCardId?.trim()) {
@@ -250,10 +242,6 @@ export class ThreadProgressCardController {
       requesterId: this.state.requesterId,
     });
 
-    if (actionKind === PROGRESS_CARD_ACTIONS.REMIND_MAINTAINER) {
-      return this.handleLegacyRemindMaintainer(maintainers);
-    }
-
     if (actionKind === PROGRESS_CARD_ACTIONS.ABANDON_AND_CLOSE) {
       return this.handleBeginAbandon(isAuthorized);
     }
@@ -274,57 +262,6 @@ export class ThreadProgressCardController {
       toast: {
         type: "warning",
         content: "Unrecognized progress card action.",
-      },
-    };
-  }
-
-  private async handleLegacyRemindMaintainer(
-    maintainers: readonly string[],
-  ): Promise<FeishuCardActionResponse> {
-    if (!isApprovalWorkflowStage(this.state.stage)) {
-      return {
-        toast: {
-          type: "info",
-          content: "This workflow is not currently waiting for Maintainer approval.",
-        },
-      };
-    }
-    const currentMs = this.now();
-    if (
-      this.lastRemindedAtMs !== null &&
-      currentMs - this.lastRemindedAtMs < this.remindCooldownMs
-    ) {
-      const remainingMin = Math.max(
-        1,
-        Math.ceil((this.remindCooldownMs - (currentMs - this.lastRemindedAtMs)) / 60_000),
-      );
-      return {
-        toast: {
-          type: "warning",
-          content: `A reminder was sent recently. Please wait ${remainingMin}m before nudging again.`,
-        },
-      };
-    }
-
-    this.lastRemindedAtMs = currentMs;
-    const gateName = this.state.stage === "plan_review" ? "Plan Review" : "Outcome Acceptance";
-    for (const maintainerId of maintainers) {
-      await this.client.im.message.create({
-        params: { receive_id_type: "open_id" },
-        data: {
-          receive_id: maintainerId,
-          msg_type: "text",
-          content: JSON.stringify({
-            text: `Reminder: Workflow "${this.state.taskSlug}" in project "${this.state.projectId}" is awaiting ${gateName} in-thread.`,
-          }),
-        },
-      });
-    }
-
-    return {
-      toast: {
-        type: "success",
-        content: "Sent a polite review reminder to Project Maintainers.",
       },
     };
   }

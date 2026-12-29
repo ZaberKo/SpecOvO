@@ -1189,7 +1189,6 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     );
 
     const openedConfigFor: string[] = [];
-    const sentApprovalCalls: Array<{ projectId: string; slug: string; operatorId: string }> = [];
     const abandonedCalls: Array<{ projectId: string; slug: string; operatorId: string }> = [];
     const revertCalls: Array<{ projectId: string; slug: string; operatorId: string }> = [];
 
@@ -1199,10 +1198,6 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       getBotName: () => "SpecOvO",
       onOpenProjectConfig: (pid) => {
         openedConfigFor.push(pid);
-      },
-      onSendApprovalCard: async (projectId, slug, operatorId) => {
-        sentApprovalCalls.push({ projectId, slug, operatorId });
-        return { ok: true, gate: "gate_1", round: 1 };
       },
       onAbandonTask: async (projectId, slug, operatorId) => {
         abandonedCalls.push({ projectId, slug, operatorId });
@@ -1400,55 +1395,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(openCfgRes.toast?.type).toBe("info");
     expect(openedConfigFor).toEqual(["demo-app"]);
 
-    // 5. `[ Send Approval Card ]` blocks non-group outsider, succeeds for both Member and Maintainer
-    const outsiderSendAppr = await dashboard.handleCardAction({
-      operator: { open_id: "ou_outsider" },
-      action: {
-        value: {
-          projectId: "demo-app",
-          action: DASHBOARD_CARD_ACTIONS.SEND_APPROVAL,
-          taskSlug: "oauth-login",
-          tab: "approval",
-          page: 1,
-        },
-      },
-    });
-    expect(outsiderSendAppr.toast?.type).toBe("error");
-    expect(sentApprovalCalls).toHaveLength(0);
-
-    const memberSendAppr = await dashboard.handleCardAction({
-      operator: { open_id: "ou_member_1" },
-      action: {
-        value: {
-          projectId: "demo-app",
-          action: DASHBOARD_CARD_ACTIONS.SEND_APPROVAL,
-          taskSlug: "oauth-login",
-          tab: "approval",
-          page: 1,
-        },
-      },
-    });
-    expect(memberSendAppr.toast?.type).toBe("success");
-
-    const maintSendAppr = await dashboard.handleCardAction({
-      operator: { open_id: "ou_maint_a" },
-      action: {
-        value: {
-          projectId: "demo-app",
-          action: DASHBOARD_CARD_ACTIONS.SEND_APPROVAL,
-          taskSlug: "oauth-login",
-          tab: "approval",
-          page: 1,
-        },
-      },
-    });
-    expect(maintSendAppr.toast?.type).toBe("success");
-    expect(sentApprovalCalls).toEqual([
-      { projectId: "demo-app", slug: "oauth-login", operatorId: "ou_member_1" },
-      { projectId: "demo-app", slug: "oauth-login", operatorId: "ou_maint_a" },
-    ]);
-
-    // 6. `[ Abandon ]`: non-group outsider blocked; any bound-group Member (even non-requester Member_2) succeeds via 2-step confirm!
+    // 5. `[ Abandon ]`: non-group outsider blocked; any bound-group Member (even non-requester Member_2) succeeds via 2-step confirm!
     const outsiderAbandon = await dashboard.handleCardAction({
       operator: { open_id: "ou_outsider" },
       action: {

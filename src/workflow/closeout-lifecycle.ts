@@ -826,89 +826,98 @@ export class CloseoutLifecycleManager {
     operatorId: string,
     guidanceText?: string,
   ): Promise<void> {
-    const project = this.deps.store.readProjectConfig(projectId);
-    const task = this.deps.store.readWorkflowState(projectId, slug);
-    const cleanGuidance = guidanceText?.trim();
-    this.assertAuthorizedProjectMember(project, operatorId, task.slug);
-    if (task.stage !== 'blocked') {
-      throw new WorkflowError(
-        'INVALID_STAGE',
-        `Workflow "${slug}" is not blocked (stage "${task.stage}").`,
-      );
-    }
-    const worktreePath = this.deps.worktreeManager.getWorktreePath(project.name, slug);
-    const artifactsDirPath = this.deps.worktreeManager.getArtifactsPath(
-      project.name,
+    const turnInput = await this.deps.enqueueTaskJob(
+      projectId,
       slug,
+      'retry',
+      async () => {
+        const project = this.deps.store.readProjectConfig(projectId);
+        const task = this.deps.store.readWorkflowState(projectId, slug);
+        const cleanGuidance = guidanceText?.trim();
+        this.assertAuthorizedProjectMember(project, operatorId, task.slug);
+        if (task.stage !== 'blocked') {
+          throw new WorkflowError(
+            'INVALID_STAGE',
+            `Workflow "${slug}" is not blocked (stage "${task.stage}").`,
+          );
+        }
+        const worktreePath = this.deps.worktreeManager.getWorktreePath(project.name, slug);
+        const artifactsDirPath = this.deps.worktreeManager.getArtifactsPath(
+          project.name,
+          slug,
+        );
+        const isPostAcceptanceMergeRetry = task.approvalState.gate2?.status === 'approved';
+        const fallbackNextStage: WorkflowStage = isPostAcceptanceMergeRetry
+          ? 'merging'
+          : task.approvalState.gate1?.status === 'approved'
+            ? 'coding'
+            : 'intake';
+        const nextStage: WorkflowStage =
+          task.blockedFromStage &&
+          task.blockedFromStage !== 'blocked' &&
+          isActiveChangeStage(task.blockedFromStage)
+            ? task.blockedFromStage
+            : fallbackNextStage;
+        this.deps.store.updateWorkflowState(projectId, slug, (current) => {
+          const next: WorkflowState = {
+            ...current,
+            stage: nextStage,
+            updatedAt: this.deps.now().toISOString(),
+          };
+          delete next.blockedFromStage;
+          return next;
+        });
+        await this.deps.progressLifecycle.updateProgressCard(projectId, slug, {
+          stage: nextStage,
+          blockedFromStage: undefined,
+          errorSummary: undefined,
+          currentAction:
+            nextStage === 'merging' || isPostAcceptanceMergeRetry
+              ? 'Retrying spec-sync via Orchestrator...'
+              : cleanGuidance
+                ? 'Retrying with supplemental thread guidance...'
+                : 'Retrying workflow execution...',
+        });
+        await this.deps.syncTaskOutbound(projectId, slug);
+
+        const updatedTask = this.deps.store.readWorkflowState(projectId, slug);
+        const anchor = this.deps.resolveThreadReplyAnchor(project.name, updatedTask);
+        const herdrController =
+          nextStage === 'coding' ||
+          nextStage === 'verifying' ||
+          nextStage === 'outcome_review'
+            ? await this.deps.herdrLifecycle.ensureTaskHerdrController(project, updatedTask)
+            : undefined;
+
+        const retryPrompt = [
+          `[System Retry Triggered for workflow \`${slug}\`]`,
+          ...(cleanGuidance ? [`Guidance: ${cleanGuidance}`] : []),
+          nextStage === 'merging'
+            ? 'Complete spec-sync and commit it on the worktree branch first, then ask the user in-thread for explicit confirmation before merging onto the target branch and calling `specovo-bot finish` (unless thread instructions or MEMORY.md already requested immediate merge).'
+            : nextStage === 'coding'
+              ? 'Resume implementation/verification in the existing worktree and submit the acceptance approval card when ready.'
+              : 'Resume planning in the existing worktree and submit the plan approval card when ready.',
+        ].join('\n');
+
+        return {
+          project,
+          threadId: updatedTask.threadId,
+          replyToMessageId: anchor,
+          rootMessageId: anchor,
+          senderId: operatorId,
+          messageText: retryPrompt,
+          origin: 'system' as const,
+          initialStatus: 'Retrying workflow...',
+          task: updatedTask,
+          worktreePath,
+          artifactsDirPath,
+          ...(herdrController ? { herdrController } : {}),
+          includeRoleOverrides: true,
+        };
+      },
     );
-    const isPostAcceptanceMergeRetry = task.approvalState.gate2?.status === 'approved';
-    const fallbackNextStage: WorkflowStage = isPostAcceptanceMergeRetry
-      ? 'merging'
-      : task.approvalState.gate1?.status === 'approved'
-        ? 'coding'
-        : 'intake';
-    const nextStage: WorkflowStage =
-      task.blockedFromStage &&
-      task.blockedFromStage !== 'blocked' &&
-      isActiveChangeStage(task.blockedFromStage)
-        ? task.blockedFromStage
-        : fallbackNextStage;
-    this.deps.store.updateWorkflowState(projectId, slug, (current) => {
-      const next: WorkflowState = {
-        ...current,
-        stage: nextStage,
-        updatedAt: this.deps.now().toISOString(),
-      };
-      delete next.blockedFromStage;
-      return next;
-    });
-    await this.deps.progressLifecycle.updateProgressCard(projectId, slug, {
-      stage: nextStage,
-      blockedFromStage: undefined,
-      errorSummary: undefined,
-      currentAction:
-        nextStage === 'merging' || isPostAcceptanceMergeRetry
-          ? 'Retrying spec-sync via Orchestrator...'
-          : cleanGuidance
-            ? 'Retrying with supplemental thread guidance...'
-            : 'Retrying workflow execution...',
-    });
-    await this.deps.syncTaskOutbound(projectId, slug);
 
-    const updatedTask = this.deps.store.readWorkflowState(projectId, slug);
-    const anchor = this.deps.resolveThreadReplyAnchor(project.name, updatedTask);
-    const herdrController =
-      nextStage === 'coding' ||
-      nextStage === 'verifying' ||
-      nextStage === 'outcome_review'
-        ? await this.deps.herdrLifecycle.ensureTaskHerdrController(project, updatedTask)
-        : undefined;
-
-    const retryPrompt = [
-      `[System Retry Triggered for workflow \`${slug}\`]`,
-      ...(cleanGuidance ? [`Guidance: ${cleanGuidance}`] : []),
-      nextStage === 'merging'
-        ? 'Complete spec-sync and commit it on the worktree branch first, then ask the user in-thread for explicit confirmation before merging onto the target branch and calling `specovo-bot finish` (unless thread instructions or MEMORY.md already requested immediate merge).'
-        : nextStage === 'coding'
-          ? 'Resume implementation/verification in the existing worktree and submit the acceptance approval card when ready.'
-          : 'Resume planning in the existing worktree and submit the plan approval card when ready.',
-    ].join('\n');
-
-    await this.deps.turnDispatcher.dispatchBoundThreadTurn({
-      project,
-      threadId: updatedTask.threadId,
-      replyToMessageId: anchor,
-      rootMessageId: anchor,
-      senderId: operatorId,
-      messageText: retryPrompt,
-      origin: 'system',
-      initialStatus: 'Retrying workflow...',
-      task: updatedTask,
-      worktreePath,
-      artifactsDirPath,
-      ...(herdrController ? { herdrController } : {}),
-      includeRoleOverrides: true,
-    });
+    await this.deps.turnDispatcher.dispatchBoundThreadTurn(turnInput);
   }
 
   public async revertMergedTask(

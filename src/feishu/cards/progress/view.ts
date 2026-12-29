@@ -22,8 +22,6 @@ import {
 } from "../workflow-presentation.js";
 
 export const PROGRESS_CARD_ACTIONS = {
-  /** @deprecated Retained for legacy card callbacks; Approvals now post directly in-thread. */
-  REMIND_MAINTAINER: "progress.remind_maintainer",
   ABANDON_AND_CLOSE: "progress.abandon_and_close",
   CONFIRM_ABANDON: "progress.confirm_abandon",
   CANCEL_ABANDON: "progress.cancel_abandon",
@@ -31,7 +29,6 @@ export const PROGRESS_CARD_ACTIONS = {
 } as const;
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
-export const DEFAULT_REMIND_COOLDOWN_MS = 30 * 60_000;
 
 export interface TaskChecklistItem {
   id?: string;
@@ -71,7 +68,7 @@ export function parseTasksMarkdownChecklist(tasksMarkdown: string): TaskChecklis
   const items: TaskChecklistItem[] = [];
   const lines = tasksMarkdown.split(/\r?\n/);
   for (const line of lines) {
-    const match = /^\s*[-*]\s+\[([ xX])\]\s+(?:(\d+\.\d+)\s+)?(.+)$/.exec(line);
+    const match = /^\s*[-*+]\s+\[([ xX])\]\s+(?:(\d+\.\d+)\s+)?(.+)$/.exec(line);
     if (!match) {
       continue;
     }

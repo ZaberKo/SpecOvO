@@ -5,7 +5,6 @@ export {
 export {
   buildThreadProgressCard,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
-  DEFAULT_REMIND_COOLDOWN_MS,
   formatElapsedDuration,
   parseTasksMarkdownChecklist,
   PROGRESS_CARD_ACTIONS,

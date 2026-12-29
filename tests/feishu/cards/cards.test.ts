@@ -690,25 +690,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
 
       await controller.ensureStarted();
 
-      // 1. First `[ Remind Maintainer ]` sends polite DMs to both Maintainers
-      const remind1 = await controller.handleCardAction({
-        operator: { open_id: "ou_req" },
-        action: { value: { action: PROGRESS_CARD_ACTIONS.REMIND_MAINTAINER } },
-      });
-      expect(remind1.toast?.type).toBe("success");
-      expect(mock.dmsCreated).toHaveLength(2);
-
-      // 2. Second click 5 minutes later is throttled by 30m cooldown (zero extra DMs)
-      nowMs += 5 * 60_000;
-      const remind2 = await controller.handleCardAction({
-        operator: { open_id: "ou_req" },
-        action: { value: { action: PROGRESS_CARD_ACTIONS.REMIND_MAINTAINER } },
-      });
-      expect(remind2.toast?.type).toBe("warning");
-      expect(remind2.toast?.content).toContain("25m");
-      expect(mock.dmsCreated).toHaveLength(2);
-
-      // 3. Transition to `blocked`: headerless card renders red error container + Blocked pill and sends 1 single alert message
+      // Transition to `blocked`: headerless card renders red error container + Blocked pill and sends 1 single alert message
       const blockedCard = await controller.updateProgress({
         stage: "blocked",
         errorSummary: "Auto-rework exhausted (3/3 rounds): CSV header timezone mismatch",
@@ -912,10 +894,10 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         onGateResolved: resolvedSpy,
       });
 
-      const dispatched = await controller.dispatchToMaintainers();
-      expect(dispatched).toHaveLength(1);
+      const posted = await controller.postToThread("om_thread_root_1");
+      expect(posted.cardId).toBeTruthy();
 
-      const initialCard = mock.createdCards.get(dispatched[0]!.cardId)!;
+      const initialCard = mock.createdCards.get(posted.cardId)!;
       assertValidCardV2Schema(initialCard);
       expect(initialCard.body.elements.filter((el) => el.tag === "checker")).toHaveLength(0);
       expect(initialCard.body.elements.filter((el) => el.tag === "form")).toHaveLength(0);
@@ -958,8 +940,8 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         getMaintainers: () => [{ openId: "ou_maint_a", name: "Maintainer A" }],
       });
 
-      const [record] = await controller.dispatchToMaintainers();
-      const redCard = mock.createdCards.get(record!.cardId)!;
+      const record = await controller.postToThread("om_thread_red_1");
+      const redCard = mock.createdCards.get(record.cardId)!;
       assertValidCardV2Schema(redCard);
       expect(redCard.header).toBeUndefined();
       expect(redCard.body.elements.some((el) => el.tag === "form")).toBe(false);
@@ -1013,7 +995,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       });
     });
 
-    it("locks sibling Maintainer DM cards in-place immediately to 'Handled by <Name>: Approved' and invokes resolution callback", async () => {
+    it("locks in-thread Approval Card in-place immediately to 'Approved by <Name>' and invokes resolution callback", async () => {
       const mock = createMockCardKitClient();
       const onGateResolvedSpy = vi.fn();
 
@@ -1034,34 +1016,24 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         onGateResolved: onGateResolvedSpy,
       });
 
-      const dispatched = await controller.dispatchToMaintainers();
-      expect(dispatched).toHaveLength(2);
-      const cardIdA = dispatched[0]!.cardId;
-      const cardIdB = dispatched[1]!.cardId;
+      const posted = await controller.postToThread("om_thread_multi_1");
+      expect(posted.cardId).toBeTruthy();
 
-      // Maintainer A approves Gate 1 from their DM card
+      // Maintainer A approves Gate 1 from the in-thread card
       const approveRes = await controller.handleCardAction({
         operator: { open_id: "ou_maint_a", name: "Maintainer A" },
         action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
       });
       expect(approveRes.toast?.type).toBe("success");
 
-      // Maintainer B's DM card updates in-place immediately to "Handled by Maintainer A: Approved" with zero duplicate disabled button
-      const siblingBUpdates = mock.updatedCards.get(cardIdB) ?? [];
-      expect(siblingBUpdates).toHaveLength(1);
-      const siblingBJson = JSON.stringify(siblingBUpdates[0]);
-      expect(siblingBJson).toContain("<font color='green'>✓</font> **Handled by Maintainer A: Approved**");
-      expect(siblingBJson).not.toContain("Reviewed Items");
-      expect(siblingBJson).toContain("tf_box_0");
-      expect(siblingBJson).toContain("az_pts");
-      expect(siblingBJson).not.toContain("btn_locked_status");
-      expect(siblingBJson).not.toContain("btn_approve");
-      expect(siblingBJson).not.toContain("appr_rev_form");
-
-      // Maintainer A's card also updated to locked state
-      expect(JSON.stringify(mock.updatedCards.get(cardIdA)?.[0])).toContain(
-        "Handled by Maintainer A: Approved",
-      );
+      const lockedCardJson = JSON.stringify(approveRes.card?.data);
+      expect(lockedCardJson).toContain("<font color='green'>✓</font> **Approved by Maintainer A**");
+      expect(lockedCardJson).not.toContain("Reviewed Items");
+      expect(lockedCardJson).toContain("tf_box_0");
+      expect(lockedCardJson).toContain("az_pts");
+      expect(lockedCardJson).not.toContain("btn_locked_status");
+      expect(lockedCardJson).not.toContain("btn_approve");
+      expect(lockedCardJson).not.toContain("appr_rev_form");
 
       // Gate resolution callback notified
       expect(onGateResolvedSpy).toHaveBeenCalledOnce();
@@ -1075,15 +1047,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         operator: { open_id: "ou_maint_b" },
         action: { value: { action: APPROVAL_CARD_ACTIONS.REQUEST_CHANGES } },
       });
-      expect(duplicateTap.toast?.content).toContain("Already handled by Maintainer A: Approved");
-
-      // Also verify dispatchToMaintainer sends a fresh DM approval card on demand
-      const singleDispatched = await controller.dispatchToMaintainer({
-        openId: "ou_maint_b",
-        name: "Maintainer B",
-      });
-      expect(singleDispatched.maintainerId).toBe("ou_maint_b");
-      expect(singleDispatched.cardId).toBeTruthy();
+      expect(duplicateTap.toast?.content).toContain("Already approved by Maintainer A.");
 
       // Ensure static card builders for all 3 tiers omit card.header and pass Card 2.0 schema check
       for (const tier of ["green", "yellow", "red"] as const) {
@@ -1372,9 +1336,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(mock.getCollisionCount()).toBe(0);
 
       // (b) Multi-maintainer DM cards: zoom + tick checker + forced serverSeq jump + [ Approve ] locking both cards!
-      const dmController = new ApprovalCardsController({
+      const threadSeqController = new ApprovalCardsController({
         client: mock.client,
-        approvalSessionId: "strict_dm_appr",
+        approvalSessionId: "strict_thread_appr_2",
         projectId: "evoclass_viewer",
         taskSlug: "fix-card-seq",
         gate: "gate_2",
@@ -1387,41 +1351,22 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
         ],
       });
 
-      const dispatched = await dmController.dispatchToMaintainers();
-      const cardA = dispatched[0]!.cardId;
-      const cardB = dispatched[1]!.cardId;
+      const posted = await threadSeqController.postToThread("om_thread_seq_2");
+      const cardA = posted.cardId;
 
-      const dmZoom = await dmController.handleCardAction({
+      const zoomRes = await threadSeqController.handleCardAction({
         operator: { open_id: "ou_maint_a" },
         action: { value: { action: APPROVAL_CARD_ACTIONS.SET_ZOOM, zoomLevel: "full" } },
       });
-      mock.advanceServerOnCallbackRawCard(cardA, dmZoom);
+      mock.advanceServerOnCallbackRawCard(cardA, zoomRes);
 
-      const dmTick = await dmController.handleCardAction({
-        operator: { open_id: "ou_maint_a" },
-        action: {
-          checked: true,
-          value: { action: APPROVAL_CARD_ACTIONS.TOGGLE_CHECKER, decisionId: "dec_2" },
-        },
-      });
-      mock.advanceServerOnCallbackRawCard(cardA, dmTick);
+      // Force an external server sequence jump on cardA to prove retry recovery works across supersedeApprovalCard!
+      mock.serverSeqByCard.set(cardA, (mock.serverSeqByCard.get(cardA) ?? 1) + 12);
 
-      // Force an external server sequence jump on cardB to prove retry recovery works across sibling lock too!
-      mock.serverSeqByCard.set(cardB, (mock.serverSeqByCard.get(cardB) ?? 1) + 12);
-
-      const dmApprove = await dmController.handleCardAction({
-        operator: { open_id: "ou_maint_a", name: "Alice" },
-        action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
-      });
-      mock.advanceServerOnCallbackRawCard(cardA, dmApprove);
-
-      expect(dmApprove.toast?.type).toBe("success");
-      expect(dmController.isLocked()).toBe(true);
+      await threadSeqController.supersedeApprovalCard(2);
+      expect(threadSeqController.isLocked()).toBe(true);
       expect(JSON.stringify(mock.updatedCards.get(cardA)?.at(-1)?.card)).toContain(
-        "Handled by Alice: Approved",
-      );
-      expect(JSON.stringify(mock.updatedCards.get(cardB)?.at(-1)?.card)).toContain(
-        "Handled by Alice: Approved",
+        "Superseded by Round 2",
       );
       expect(mock.getCollisionCount()).toBe(1);
     });

@@ -15,7 +15,10 @@ import {
   isGitRepository,
   runGit,
 } from '../execution/index.js';
-import { sealZombieStreamingCard } from '../feishu/cards/index.js';
+import {
+  parseTasksMarkdownChecklist,
+  sealZombieStreamingCard,
+} from '../feishu/cards/index.js';
 import {
   assembleSingleFeishuMessageBlocks,
   materializeQueuedThreadFileBlocks,
@@ -287,19 +290,125 @@ function isStaticProjectMember(project: ProjectConfig, openId: string): boolean 
 function countMarkdownTaskCheckboxes(
   markdown: string,
 ): { readonly done: number; readonly total: number } | undefined {
-  let done = 0;
-  let total = 0;
-  for (const line of markdown.split(/\r?\n/)) {
-    const match = /^\s*[-*+]\s+\[([ xX])\]\s+/.exec(line);
-    if (!match) {
-      continue;
+  const items = parseTasksMarkdownChecklist(markdown);
+  if (items.length === 0) {
+    return undefined;
+  }
+  const done = items.filter((item) => item.completed).length;
+  return { done, total: items.length };
+}
+
+const DURABLE_TAIL_SCAN_MAX_BYTES = 256 * 1024;
+
+/**
+ * Fast read-only tail check on `<durableDir>/main.jsonl` to determine whether a session
+ * may have an unfinished `pi-durable` run without instantiating `Harness.open`.
+ * Returns `false` ONLY when `main.jsonl` ends cleanly after a settled assistant `"entry"`
+ * commit with zero subsequent `"submission.*"` or `"task.*"` writes; fails safe (`true`)
+ * on any parse uncertainty or in-flight submission/task tail.
+ */
+function mayHaveUnfinishedMainJsonlRun(durableDir: string): boolean {
+  const mainPath = path.join(durableDir, 'main.jsonl');
+  let fd: number | undefined;
+  try {
+    const stat = fsSync.statSync(mainPath);
+    if (!stat.isFile() || stat.size === 0) {
+      return false;
     }
-    total += 1;
-    if (match[1]?.toLowerCase() === 'x') {
-      done += 1;
+    const readBytes = Math.min(stat.size, DURABLE_TAIL_SCAN_MAX_BYTES);
+    const offset = stat.size - readBytes;
+    const buf = Buffer.alloc(readBytes);
+    fd = fsSync.openSync(mainPath, 'r');
+    const actual = fsSync.readSync(fd, buf, 0, readBytes, offset);
+    let text = buf.subarray(0, actual).toString('utf8');
+    if (offset > 0) {
+      const firstNl = text.indexOf('\n');
+      if (firstNl === -1) {
+        return true;
+      }
+      text = text.slice(firstNl + 1);
+    }
+    const lines = text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0) {
+      return false;
+    }
+
+    let sawAssistantEntry = false;
+    let sawOpenWorkAfter = false;
+    for (const rawLine of lines) {
+      const parsed = JSON.parse(rawLine) as {
+        readonly writes?: ReadonlyArray<{
+          readonly type?: string;
+          readonly value?: {
+            readonly model?: ReadonlyArray<{ readonly role?: string }>;
+          };
+        }>;
+      };
+      for (const write of parsed.writes ?? []) {
+        const writeType = typeof write.type === 'string' ? write.type : '';
+        if (
+          writeType === 'entry' &&
+          Array.isArray(write.value?.model) &&
+          write.value.model.some((m) => m?.role === 'assistant')
+        ) {
+          sawAssistantEntry = true;
+          sawOpenWorkAfter = false;
+        } else if (
+          writeType.startsWith('submission.') ||
+          writeType.startsWith('task.')
+        ) {
+          sawOpenWorkAfter = true;
+        }
+      }
+    }
+    return !sawAssistantEntry || sawOpenWorkAfter;
+  } catch {
+    return true;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fsSync.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
     }
   }
-  return total > 0 ? { done, total } : undefined;
+}
+
+/**
+ * Fast read-only check on `<threadDurableDir>/subagents/registry.json` (never creating files)
+ * to see whether any subagent was `running`/`interrupted` or left pending Mailbox deliveries.
+ */
+function hasPendingSubagentOrMailboxOnDisk(threadDurableDir: string): boolean {
+  const registryPath = path.join(threadDurableDir, 'subagents', 'registry.json');
+  if (!fsSync.existsSync(registryPath)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(registryPath, 'utf8')) as {
+      readonly agents?: ReadonlyArray<{
+        readonly status?: string;
+        readonly interruptedBy?: string;
+      }>;
+      readonly pending?: readonly unknown[];
+    };
+    if (Array.isArray(parsed.pending) && parsed.pending.length > 0) {
+      return true;
+    }
+    if (Array.isArray(parsed.agents)) {
+      return parsed.agents.some(
+        (entry) =>
+          entry?.status === 'running' ||
+          (entry?.status === 'interrupted' && entry?.interruptedBy !== 'user_stop'),
+      );
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 async function collectWorktreeRecoverySnapshot(
@@ -1178,22 +1287,9 @@ export async function runStartupCrashAndOfflineRecovery(
       options.router?.seedActiveThread?.(projectId, threadId, inferredRootId);
 
       try {
-        const startupState =
-          await options.runtime.orchestrator.consumeThreadStartupRecoveryState({
-            projectConfig: project,
-            threadId,
-            ...(activeTask ? { changeSlug: activeTask.slug, worktreePath } : {}),
-          });
         const streamInterrupted = interruptedBoundThreads.has(
           `${projectId}::${threadId}`,
         );
-        const orchestratorTurnInterrupted =
-          streamInterrupted || startupState.hadUnfinishedRun;
-        const wasInterruptedMidTurn =
-          orchestratorTurnInterrupted ||
-          startupState.interruptedSubagents.length > 0 ||
-          startupState.pendingMailboxCount > 0;
-
         const client = options.getClient(projectId) ?? options.getClient();
         const activeModel = options.runtime.orchestrator.resolveActiveOrchestratorModel(
           project,
@@ -1215,6 +1311,31 @@ export async function runStartupCrashAndOfflineRecovery(
           nowMs,
           logger: options.logger,
         });
+
+        const needsHarnessInspection =
+          Boolean(activeTask) ||
+          streamInterrupted ||
+          polled.missedMessages.length > 0 ||
+          hasPendingSubagentOrMailboxOnDisk(threadDurableDir) ||
+          mayHaveUnfinishedMainJsonlRun(threadDurableDir);
+
+        if (!needsHarnessInspection) {
+          silentBoundThreads += 1;
+          continue;
+        }
+
+        const startupState =
+          await options.runtime.orchestrator.consumeThreadStartupRecoveryState({
+            projectConfig: project,
+            threadId,
+            ...(activeTask ? { changeSlug: activeTask.slug, worktreePath } : {}),
+          });
+        const orchestratorTurnInterrupted =
+          streamInterrupted || startupState.hadUnfinishedRun;
+        const wasInterruptedMidTurn =
+          orchestratorTurnInterrupted ||
+          startupState.interruptedSubagents.length > 0 ||
+          startupState.pendingMailboxCount > 0;
 
         if (!wasInterruptedMidTurn && polled.missedMessages.length === 0) {
           silentBoundThreads += 1;
@@ -1314,9 +1435,7 @@ export async function runStartupCrashAndOfflineRecovery(
       }
 
       try {
-        const dmStartup = await options.botSessions.inspectAndAbortDmStartupState(openId);
         const streamInterrupted = interruptedAdminDms.has(openId);
-        const wasInterruptedMidTurn = streamInterrupted || dmStartup.hadUnfinishedRun;
         const polledDm = await pollAdminDmOfflineMessages({
           store: options.store,
           client: options.getClient(),
@@ -1326,6 +1445,19 @@ export async function runStartupCrashAndOfflineRecovery(
           nowMs,
           logger: options.logger,
         });
+
+        const needsDmHarnessInspection =
+          streamInterrupted ||
+          polledDm.missedMessages.length > 0 ||
+          mayHaveUnfinishedMainJsonlRun(dmDir);
+
+        if (!needsDmHarnessInspection) {
+          silentAdminDms += 1;
+          continue;
+        }
+
+        const dmStartup = await options.botSessions.inspectAndAbortDmStartupState(openId);
+        const wasInterruptedMidTurn = streamInterrupted || dmStartup.hadUnfinishedRun;
 
         if (!wasInterruptedMidTurn && polledDm.missedMessages.length === 0) {
           silentAdminDms += 1;

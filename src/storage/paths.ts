@@ -201,7 +201,7 @@ export function doPathsOverlap(
   return isPathEqualOrInside(realA, realB) || isPathEqualOrInside(realB, realA);
 }
 
-function resolveRealPathWithMissingSuffix(targetPath: string, maxSymlinkHops = 40): string {
+export function resolveRealPathWithMissingSuffix(targetPath: string, maxSymlinkHops = 40): string {
   let current = path.resolve(targetPath);
   const trailingSegments: string[] = [];
   let hops = 0;

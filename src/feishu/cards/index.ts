@@ -10,7 +10,6 @@ export {
   type ApprovalCardsSessionOptions,
   type ApprovalCardZoomLevel,
   type ApprovalVerifiedWakeEvent,
-  type DispatchedDmCardRecord,
   type DispatchedThreadCardRecord,
   type FlaggedDecisionCategory,
   type FlaggedDecisionItem,
@@ -72,7 +71,6 @@ export {
 export {
   buildThreadProgressCard,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
-  DEFAULT_REMIND_COOLDOWN_MS,
   formatElapsedDuration,
   parseTasksMarkdownChecklist,
   PROGRESS_CARD_ACTIONS,

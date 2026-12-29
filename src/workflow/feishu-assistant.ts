@@ -926,7 +926,6 @@ export class FeishuBotSessionManager {
     }
 
     const streamSession = new StreamingReplyCardSession(client, {
-      foldRegistry: this.foldRegistry,
       showActivity,
       stopActionPayload,
       ...(lifecycleCallbacks ? { lifecycleCallbacks } : {}),
@@ -937,14 +936,12 @@ export class FeishuBotSessionManager {
             receiveOpenId: params.target.openId,
             initialStatus: 'Thinking...',
             showActivity,
-            foldRegistry: this.foldRegistry,
             stopActionPayload,
           }
         : {
             replyToMessageId: params.target.replyToMessageId,
             initialStatus: 'Thinking...',
             showActivity,
-            foldRegistry: this.foldRegistry,
             stopActionPayload,
           },
     );

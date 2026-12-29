@@ -10,7 +10,6 @@ import {
   type FeishuCardActionResponse,
   type FeishuCardActionTriggerEvent,
   type FeishuSdkClient,
-  type GateKind,
 } from "../../types.js";
 import {
   computeRehydratedCardSequence,
@@ -52,12 +51,6 @@ export interface ProjectDashboardControllerOptions {
     operatorId?: string,
     replyToMessageId?: string,
   ) => void | Promise<void>;
-  /** @deprecated Legacy DM approval dispatch hook retained for backwards compile compatibility. */
-  readonly onSendApprovalCard?: (
-    projectId: string,
-    taskSlug: string,
-    operatorId: string,
-  ) => Promise<{ ok: true; gate: GateKind; round: number } | { ok: false; reason: string }>;
   readonly onAbandonTask?: (
     projectId: string,
     taskSlug: string,
@@ -88,7 +81,6 @@ export class ProjectDashboardController {
   private readonly openConfigCallbackBudgetMs: number;
   private readonly onBackgroundError?: ProjectDashboardControllerOptions["onBackgroundError"];
   private readonly onOpenProjectConfig?: ProjectDashboardControllerOptions["onOpenProjectConfig"];
-  private readonly onSendApprovalCard?: ProjectDashboardControllerOptions["onSendApprovalCard"];
   private readonly onAbandonTask?: ProjectDashboardControllerOptions["onAbandonTask"];
   private readonly onPairedRevert?: ProjectDashboardControllerOptions["onPairedRevert"];
 
@@ -123,7 +115,6 @@ export class ProjectDashboardController {
     );
     this.onBackgroundError = options.onBackgroundError;
     this.onOpenProjectConfig = options.onOpenProjectConfig;
-    this.onSendApprovalCard = options.onSendApprovalCard;
     this.onAbandonTask = options.onAbandonTask;
     this.onPairedRevert = options.onPairedRevert;
   }
@@ -357,10 +348,6 @@ export class ProjectDashboardController {
       return this.handleOpenConfigAction(project, operatorId, event);
     }
 
-    if (action === DASHBOARD_CARD_ACTIONS.SEND_APPROVAL) {
-      return this.handleLegacySendApprovalAction(project, operatorId, taskSlug, tab, page);
-    }
-
     if (action === DASHBOARD_CARD_ACTIONS.BEGIN_ABANDON) {
       return this.handleBeginAbandonAction(project, operatorId, taskSlug, tab, page);
     }
@@ -452,57 +439,6 @@ export class ProjectDashboardController {
       if (timer !== undefined) {
         clearTimeout(timer);
       }
-    }
-  }
-
-  private async handleLegacySendApprovalAction(
-    project: ProjectConfig,
-    operatorId: string,
-    taskSlug: string,
-    tab: DashboardTab,
-    page: number,
-  ): Promise<FeishuCardActionResponse> {
-    if (!this.checkProjectMember(project, operatorId)) {
-      return {
-        toast: {
-          type: "error",
-          content: "Permission denied: Only project group members may request approval cards.",
-        },
-      };
-    }
-    if (!taskSlug) {
-      return { toast: { type: "error", content: "Missing workflow slug." } };
-    }
-    if (!this.onSendApprovalCard) {
-      return {
-        toast: { type: "warning", content: "Approval dispatch handler is not wired." },
-      };
-    }
-    try {
-      const res = await this.onSendApprovalCard(project.name, taskSlug, operatorId);
-      const memberNames = await this.resolveMemberNames(project.name);
-      if (!res.ok) {
-        return {
-          toast: { type: "error", content: sanitizeFeishuErrorMessage(res.reason) },
-          card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
-        };
-      }
-      return {
-        toast: {
-          type: "success",
-          content: `Dispatched ${res.gate === "gate_1" ? "Plan" : "Acceptance"} (Round ${res.round}) approval card.`,
-        },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
-      };
-    } catch (error) {
-      const memberNames = await this.resolveMemberNames(project.name);
-      return {
-        toast: {
-          type: "error",
-          content: `Approval dispatch failed: ${sanitizeFeishuErrorMessage(error)}`,
-        },
-        card: { type: "raw", data: this.buildCard(project.name, { tab, page, memberNames }) },
-      };
     }
   }
 

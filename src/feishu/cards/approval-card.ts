@@ -1,7 +1,6 @@
 export {
   ApprovalCardsController,
   type ApprovalCardsSessionOptions,
-  type DispatchedDmCardRecord,
   type DispatchedThreadCardRecord,
   type MaintainerRecipient,
 } from "./approval/controller.js";

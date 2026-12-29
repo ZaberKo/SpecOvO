@@ -607,7 +607,6 @@ export interface StreamOrchestratorTurnOptions<
   readonly releaseMailboxWake?: () => void;
   /** Optional Mailbox acknowledgment invoked once the wake turn completes cleanly before quiescence check. */
   readonly acknowledgeMailboxDelivery?: () => void;
-  readonly foldRegistry?: StreamingReplyFoldRegistry;
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly specovoHome?: string;
   readonly chatId?: string;
@@ -675,7 +674,6 @@ export async function streamOrchestratorTurnInThread<
     }
   }
 
-  const foldRegistry = options.foldRegistry ?? defaultStreamingReplyFoldRegistry;
   const { registry, orchestrator } = options;
   const effectiveSpecovoHome = options.specovoHome ?? registry?.getSpecovoHome();
   const resolvedPaths = effectiveSpecovoHome
@@ -757,7 +755,6 @@ export async function streamOrchestratorTurnInThread<
   if (!registry || !orchestrator) {
     const lifecycleCallbacks = buildLifecycleCallbacks();
     const session = new StreamingReplyCardSession(options.client, {
-      foldRegistry,
       ...(options.showActivity !== undefined ? { showActivity: options.showActivity } : {}),
       ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
@@ -767,7 +764,6 @@ export async function streamOrchestratorTurnInThread<
       replyToMessageId: anchorId,
       initialStatus: options.initialStatus ?? 'Thinking...',
       ...(options.showActivity !== undefined ? { showActivity: options.showActivity } : {}),
-      foldRegistry,
       ...(options.stopActionPayload ? { stopActionPayload: options.stopActionPayload } : {}),
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
     });
@@ -850,7 +846,6 @@ export async function streamOrchestratorTurnInThread<
   const openFreshSession = async (): Promise<StreamingReplyCardSession> => {
     const lifecycleCallbacks = buildLifecycleCallbacks();
     const fresh = new StreamingReplyCardSession(options.client, {
-      foldRegistry,
       ...(options.showActivity !== undefined ? { showActivity: options.showActivity } : {}),
       stopActionPayload,
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
@@ -860,7 +855,6 @@ export async function streamOrchestratorTurnInThread<
       replyToMessageId: anchorId,
       initialStatus: options.initialStatus ?? 'Thinking...',
       ...(options.showActivity !== undefined ? { showActivity: options.showActivity } : {}),
-      foldRegistry,
       stopActionPayload,
       ...(options.pathRoots ? { pathRoots: options.pathRoots } : {}),
     });

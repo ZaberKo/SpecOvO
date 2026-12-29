@@ -7,6 +7,7 @@ import {
   buildGenericSubagentSystemPrompt,
   buildOrchestratorSystemPrompt,
 } from '../../src/agents/prompts.js';
+import { loadSkillsFromDir } from '../../src/agents/skills-extension.js';
 import {
   BwrapSandbox,
   SingleWorktreeManager,
@@ -653,5 +654,29 @@ exit 1
     await expect(
       fs.access(path.join(postinstallHome, 'skills', 'development', 'spec-verify', 'SKILL.md')),
     ).resolves.toBeUndefined();
+
+    // Verify `loadSkillsFromDir` caches unchanged skill directories and invalidates immediately when a SKILL.md changes
+    const cacheTestDir = path.join(tmpRoot, 'cached-skills-root');
+    await fs.mkdir(path.join(cacheTestDir, 'alpha-skill'), { recursive: true });
+    const alphaMdPath = path.join(cacheTestDir, 'alpha-skill', 'SKILL.md');
+    await fs.writeFile(
+      alphaMdPath,
+      '---\nname: alpha-skill\ndescription: Initial description\n---\n# Alpha\n',
+      'utf8',
+    );
+    const initialLoaded = loadSkillsFromDir(cacheTestDir);
+    expect(initialLoaded).toHaveLength(1);
+    expect(initialLoaded[0]?.description).toBe('Initial description');
+    expect(loadSkillsFromDir(cacheTestDir)[0]?.description).toBe('Initial description');
+
+    await fs.writeFile(
+      alphaMdPath,
+      '---\nname: alpha-skill\ndescription: Updated description after edit\n---\n# Alpha v2\n',
+      'utf8',
+    );
+    const nextMtime = new Date(Date.now() + 5_000);
+    await fs.utimes(alphaMdPath, nextMtime, nextMtime);
+    const reloaded = loadSkillsFromDir(cacheTestDir);
+    expect(reloaded[0]?.description).toBe('Updated description after edit');
   });
 });

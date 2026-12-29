@@ -52,10 +52,6 @@ export interface StreamingReplySessionStartParams {
   pathRoots?: DisplayPathRoots;
   /** Optional callback payload enabling the running `[ Stop ]` interrupt button. */
   stopActionPayload?: Record<string, unknown>;
-  /** @deprecated Compatibility option retained for existing callers. */
-  foldRegistry?: StreamingReplyFoldRegistry;
-  /** @deprecated Compatibility option retained for existing callers. */
-  defaultFoldLevel?: TextFoldLevelNumber;
 }
 
 export type StreamingReplyCardStartOptions = StreamingReplySessionStartParams;
@@ -222,7 +218,6 @@ export class StreamingReplyCardSession {
     client: FeishuSdkClient,
     options?: {
       replyId?: string;
-      foldRegistry?: StreamingReplyFoldRegistry;
       showActivity?: boolean;
       spinnerImgKey?: string;
       pathRoots?: DisplayPathRoots;

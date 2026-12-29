@@ -78,7 +78,6 @@ export interface WorkflowTurnDispatcherDeps {
   readonly streamingCards: ThreadStreamingCardRegistry;
   readonly herdrLifecycle: HerdrLifecycleManager;
   readonly botControl?: BotControlServer;
-  readonly foldRegistry: StreamingReplyFoldRegistry;
   readonly onThreadAlias?: ThreadAliasRegistrar;
   readonly getClient: (projectId: string) => FeishuSdkClient;
   readonly getBotName?: () => string | undefined;
@@ -320,7 +319,6 @@ export class WorkflowTurnDispatcher {
         threadId: input.threadId,
       },
       initialStatus: input.initialStatus,
-      foldRegistry: this.deps.foldRegistry,
       ...(this.deps.onThreadAlias ? { onThreadAlias: this.deps.onThreadAlias } : {}),
       runTurn: (onToolStep, onTextSnapshot, onTurnEvent) =>
         this.deps.orchestrator.handleThreadMessage({
@@ -391,7 +389,7 @@ export class WorkflowTurnDispatcher {
         if (this.deps.isDisposed()) {
           return;
         }
-        await this.deps.enqueueTaskJob(projectId, slug, label, fn);
+        await fn();
       })
       .catch(async (error: unknown) => {
         if (
@@ -424,151 +422,163 @@ export class WorkflowTurnDispatcher {
     session: ApprovalSessionRecord,
     wakeEvent: ApprovalVerifiedWakeEvent,
   ): Promise<void> {
-    const project = this.deps.store.readProjectConfig(session.projectId);
-    if (!this.deps.isProjectMemberOrMaintainer(project.name, wakeEvent.approvedBy)) {
-      throw new WorkflowError(
-        'UNAUTHORIZED_OPERATOR',
-        `Operator "${wakeEvent.approvedBy}" is not a member of "${project.name}".`,
-      );
-    }
+    const turnInput = await this.deps.enqueueTaskJob(
+      session.projectId,
+      session.slug,
+      'approval-verified',
+      async (): Promise<DispatchBoundThreadTurnInput | undefined> => {
+        const project = this.deps.store.readProjectConfig(session.projectId);
+        if (!this.deps.isProjectMemberOrMaintainer(project.name, wakeEvent.approvedBy)) {
+          throw new WorkflowError(
+            'UNAUTHORIZED_OPERATOR',
+            `Operator "${wakeEvent.approvedBy}" is not a member of "${project.name}".`,
+          );
+        }
 
-    const latestTask = this.deps.store.getWorkflowState(session.projectId, session.slug);
-    if (!latestTask || !isActiveChangeStage(latestTask.stage)) {
-      this.deps.logger.warn(
-        'Dropped stale queued approval wake (workflow missing or terminal)',
-        {
-          projectId: session.projectId,
-          slug: session.slug,
+        const latestTask = this.deps.store.getWorkflowState(session.projectId, session.slug);
+        if (!latestTask || !isActiveChangeStage(latestTask.stage)) {
+          this.deps.logger.warn(
+            'Dropped stale queued approval wake (workflow missing or terminal)',
+            {
+              projectId: session.projectId,
+              slug: session.slug,
+              phase: wakeEvent.phase,
+              stage: latestTask?.stage,
+            },
+          );
+          return undefined;
+        }
+
+        const sessionCardId = session.controller.getThreadCard()?.cardId;
+        if (
+          session.controller.getSupersededByRound() !== undefined ||
+          session.controller.getClosedReason() !== undefined ||
+          (latestTask.approvalCardId &&
+            sessionCardId &&
+            latestTask.approvalCardId !== sessionCardId)
+        ) {
+          this.deps.logger.warn(
+            'Dropped stale queued approval wake (card superseded or locked)',
+            {
+              projectId: session.projectId,
+              slug: session.slug,
+              phase: wakeEvent.phase,
+              sessionCardId,
+              latestApprovalCardId: latestTask.approvalCardId,
+            },
+          );
+          return undefined;
+        }
+
+        const expectedStage: WorkflowStage =
+          wakeEvent.phase === 'plan' ? 'plan_review' : 'outcome_review';
+        if (latestTask.stage !== expectedStage) {
+          this.deps.logger.warn('Ignored stale approval wake event', {
+            projectId: session.projectId,
+            slug: session.slug,
+            phase: wakeEvent.phase,
+            stage: latestTask.stage,
+          });
+          return undefined;
+        }
+
+        const worktreePath = this.deps.worktreeManager.getWorktreePath(
+          project.name,
+          latestTask.slug,
+        );
+        const artifactsDirPath = this.deps.worktreeManager.getArtifactsPath(
+          project.name,
+          latestTask.slug,
+        );
+        await fs.mkdir(artifactsDirPath, { recursive: true });
+
+        const isZeroCodePlan =
+          wakeEvent.phase === 'plan' &&
+          !(await hasChangeTasksMarkdown(worktreePath, latestTask.slug));
+        const shouldMergeAfterSync = wakeEvent.phase === 'acceptance' || isZeroCodePlan;
+
+        const recordKey = gateRecordKey(session.gate);
+        const nowIso = this.deps.now().toISOString();
+        const approvalRecord: GateApprovalRecord = {
+          status: 'approved',
+          approved: true,
+          approvedBy: wakeEvent.approvedBy,
+          approvedByName: wakeEvent.approvedByName,
+          approvedAt: wakeEvent.resolvedAt,
+          decidedAt: wakeEvent.resolvedAt,
+          ...(wakeEvent.remark ? { remark: wakeEvent.remark } : {}),
+          ...(wakeEvent.isRedOverride && wakeEvent.remark
+            ? { overrideReason: wakeEvent.remark }
+            : {}),
+        };
+
+        const nextStage: WorkflowStage = shouldMergeAfterSync ? 'merging' : 'coding';
+        this.deps.store.updateWorkflowState(project.name, latestTask.slug, (current) => ({
+          ...current,
+          stage: nextStage,
+          checkedDecisions:
+            wakeEvent.checkedItems.length > 0
+              ? [...wakeEvent.checkedItems]
+              : current.checkedDecisions,
+          approvalState: {
+            ...current.approvalState,
+            [recordKey]: approvalRecord,
+            ...(isZeroCodePlan ? { gate2: approvalRecord } : {}),
+          },
+          ...(nextStage === 'coding' ? { reworkRound: 0 } : {}),
+          updatedAt: nowIso,
+        }));
+
+        await this.deps.updateProgressCard(project.name, latestTask.slug, {
+          stage: nextStage,
+          currentAction: shouldMergeAfterSync
+            ? `${wakeEvent.phase === 'plan' ? 'Zero-code plan' : 'Outcome'} approved by ${wakeEvent.approvedByName}; running spec-sync`
+            : `Plan approved by ${wakeEvent.approvedByName}; waking Orchestrator for spec-apply`,
+        });
+        await this.deps.syncTaskOutbound(project.name, latestTask.slug);
+
+        const updatedTask = this.deps.store.readWorkflowState(project.name, latestTask.slug);
+        const herdrController = !shouldMergeAfterSync
+          ? await this.deps.herdrLifecycle.ensureTaskHerdrController(project, updatedTask)
+          : undefined;
+
+        const wakePrompt = buildApprovalVerifiedWakePrompt({
           phase: wakeEvent.phase,
-          stage: latestTask?.stage,
-        },
-      );
-      return;
-    }
+          workflowSlug: latestTask.slug,
+          approvedByName: wakeEvent.approvedByName,
+          approvedById: wakeEvent.approvedBy,
+          revisionRound: wakeEvent.revisionRound,
+          checkedItems: wakeEvent.checkedItems,
+          ...(wakeEvent.isRedOverride ? { isRedOverride: true } : {}),
+          ...(wakeEvent.remark ? { remark: wakeEvent.remark } : {}),
+        });
 
-    const sessionCardId = session.controller.getThreadCard()?.cardId;
-    if (
-      session.controller.getSupersededByRound() !== undefined ||
-      session.controller.getClosedReason() !== undefined ||
-      (latestTask.approvalCardId &&
-        sessionCardId &&
-        latestTask.approvalCardId !== sessionCardId)
-    ) {
-      this.deps.logger.warn(
-        'Dropped stale queued approval wake (card superseded or locked)',
-        {
-          projectId: session.projectId,
-          slug: session.slug,
-          phase: wakeEvent.phase,
-          sessionCardId,
-          latestApprovalCardId: latestTask.approvalCardId,
-        },
-      );
-      return;
-    }
-
-    const expectedStage: WorkflowStage =
-      wakeEvent.phase === 'plan' ? 'plan_review' : 'outcome_review';
-    if (latestTask.stage !== expectedStage) {
-      this.deps.logger.warn('Ignored stale approval wake event', {
-        projectId: session.projectId,
-        slug: session.slug,
-        phase: wakeEvent.phase,
-        stage: latestTask.stage,
-      });
-      return;
-    }
-
-    const worktreePath = this.deps.worktreeManager.getWorktreePath(
-      project.name,
-      latestTask.slug,
-    );
-    const artifactsDirPath = this.deps.worktreeManager.getArtifactsPath(
-      project.name,
-      latestTask.slug,
-    );
-    await fs.mkdir(artifactsDirPath, { recursive: true });
-
-    const isZeroCodePlan =
-      wakeEvent.phase === 'plan' &&
-      !(await hasChangeTasksMarkdown(worktreePath, latestTask.slug));
-    const shouldMergeAfterSync = wakeEvent.phase === 'acceptance' || isZeroCodePlan;
-
-    const recordKey = gateRecordKey(session.gate);
-    const nowIso = this.deps.now().toISOString();
-    const approvalRecord: GateApprovalRecord = {
-      status: 'approved',
-      approved: true,
-      approvedBy: wakeEvent.approvedBy,
-      approvedByName: wakeEvent.approvedByName,
-      approvedAt: wakeEvent.resolvedAt,
-      decidedAt: wakeEvent.resolvedAt,
-      ...(wakeEvent.remark ? { remark: wakeEvent.remark } : {}),
-      ...(wakeEvent.isRedOverride && wakeEvent.remark
-        ? { overrideReason: wakeEvent.remark }
-        : {}),
-    };
-
-    const nextStage: WorkflowStage = shouldMergeAfterSync ? 'merging' : 'coding';
-    this.deps.store.updateWorkflowState(project.name, latestTask.slug, (current) => ({
-      ...current,
-      stage: nextStage,
-      checkedDecisions:
-        wakeEvent.checkedItems.length > 0
-          ? [...wakeEvent.checkedItems]
-          : current.checkedDecisions,
-      approvalState: {
-        ...current.approvalState,
-        [recordKey]: approvalRecord,
-        ...(isZeroCodePlan ? { gate2: approvalRecord } : {}),
+        const anchor = this.deps.resolveThreadReplyAnchor(project.name, updatedTask);
+        return {
+          project,
+          threadId: updatedTask.threadId,
+          replyToMessageId: anchor,
+          rootMessageId: anchor,
+          senderId: wakeEvent.approvedBy,
+          senderName: wakeEvent.approvedByName,
+          messageText: wakePrompt,
+          origin: 'system',
+          initialStatus: shouldMergeAfterSync
+            ? 'Syncing specification and archiving change...'
+            : 'Starting implementation...',
+          task: updatedTask,
+          worktreePath,
+          artifactsDirPath,
+          ...(herdrController ? { herdrController } : {}),
+          includeRoleOverrides: true,
+        };
       },
-      ...(nextStage === 'coding' ? { reworkRound: 0 } : {}),
-      updatedAt: nowIso,
-    }));
+    );
 
-    await this.deps.updateProgressCard(project.name, latestTask.slug, {
-      stage: nextStage,
-      currentAction: shouldMergeAfterSync
-        ? `${wakeEvent.phase === 'plan' ? 'Zero-code plan' : 'Outcome'} approved by ${wakeEvent.approvedByName}; running spec-sync`
-        : `Plan approved by ${wakeEvent.approvedByName}; waking Orchestrator for spec-apply`,
-    });
-    await this.deps.syncTaskOutbound(project.name, latestTask.slug);
-
-    const updatedTask = this.deps.store.readWorkflowState(project.name, latestTask.slug);
-    const herdrController = !shouldMergeAfterSync
-      ? await this.deps.herdrLifecycle.ensureTaskHerdrController(project, updatedTask)
-      : undefined;
-
-    const wakePrompt = buildApprovalVerifiedWakePrompt({
-      phase: wakeEvent.phase,
-      workflowSlug: latestTask.slug,
-      approvedByName: wakeEvent.approvedByName,
-      approvedById: wakeEvent.approvedBy,
-      revisionRound: wakeEvent.revisionRound,
-      checkedItems: wakeEvent.checkedItems,
-      ...(wakeEvent.isRedOverride ? { isRedOverride: true } : {}),
-      ...(wakeEvent.remark ? { remark: wakeEvent.remark } : {}),
-    });
-
-    const anchor = this.deps.resolveThreadReplyAnchor(project.name, updatedTask);
-    await this.dispatchBoundThreadTurn({
-      project,
-      threadId: updatedTask.threadId,
-      replyToMessageId: anchor,
-      rootMessageId: anchor,
-      senderId: wakeEvent.approvedBy,
-      senderName: wakeEvent.approvedByName,
-      messageText: wakePrompt,
-      origin: 'system',
-      initialStatus: shouldMergeAfterSync
-        ? 'Syncing specification and archiving change...'
-        : 'Starting implementation...',
-      task: updatedTask,
-      worktreePath,
-      artifactsDirPath,
-      ...(herdrController ? { herdrController } : {}),
-      includeRoleOverrides: true,
-    });
+    if (!turnInput) {
+      return;
+    }
+    await this.dispatchBoundThreadTurn(turnInput);
   }
 
   private findActiveWorkflowForThread(

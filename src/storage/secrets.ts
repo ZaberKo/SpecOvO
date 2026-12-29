@@ -187,26 +187,6 @@ export function loadSpecovoDotEnv(
 }
 
 /**
- * Populates `targetEnv` (`process.env` by default) from `~/.specovo/.env`
- * without overwriting any pre-existing non-empty environment variables.
- */
-export function applySpecovoDotEnvToProcessEnv(
-  dotEnvPath: string,
-  targetEnv: NodeJS.ProcessEnv = process.env,
-): Record<string, string> {
-  const fileEntries = readSpecovoDotEnv(dotEnvPath);
-  const applied: Record<string, string> = {};
-  for (const [key, value] of Object.entries(fileEntries)) {
-    const current = targetEnv[key];
-    if (current === undefined || current === '') {
-      targetEnv[key] = value;
-      applied[key] = value;
-    }
-  }
-  return applied;
-}
-
-/**
  * Atomically upserts key/value secrets into `~/.specovo/.env` with strict
  * owner-only `0600` permissions while preserving existing comments and
  * unrelated variables. Passing `null` or `undefined` removes a key.

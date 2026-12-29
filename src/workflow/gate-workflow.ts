@@ -156,7 +156,7 @@ export class GateWorkflowEngine {
         );
       },
       onRetryRequested: (projectId, slug, operatorId, guidanceText) => {
-        this.deferTaskJob(projectId, slug, 'retry', () =>
+        this.deferRetryWake(projectId, slug, () =>
           this.closeoutLifecycle.retryTaskInternal(
             projectId,
             slug,
@@ -182,7 +182,6 @@ export class GateWorkflowEngine {
       streamingCards: this.streamingCards,
       herdrLifecycle: this.herdrLifecycle,
       ...(options.botControl ? { botControl: options.botControl } : {}),
-      foldRegistry: this.foldRegistry,
       ...(options.onThreadAlias ? { onThreadAlias: options.onThreadAlias } : {}),
       getClient: (projectId) => this.options.getClient(projectId),
       ...(options.getBotName ? { getBotName: options.getBotName } : {}),
@@ -974,5 +973,31 @@ export class GateWorkflowEngine {
         `${label} failed: ${errorMessage(error)}`,
       );
     });
+  }
+
+  private deferRetryWake(
+    projectId: string,
+    slug: string,
+    fn: () => Promise<void>,
+  ): void {
+    const run = fn().catch(async (error: unknown) => {
+      this.recordFailure(projectId, slug, 'retry', error);
+      if (
+        error instanceof WorkflowError &&
+        (error.code === 'UNAUTHORIZED_OPERATOR' ||
+          error.code === 'UNAUTHORIZED_MAINTAINER')
+      ) {
+        return;
+      }
+      if (error instanceof AgentRuntimeError && error.code === 'SUBAGENT_CANCELLED') {
+        return;
+      }
+      await this.markTaskBlocked(
+        projectId,
+        slug,
+        `retry failed: ${errorMessage(error)}`,
+      );
+    });
+    this.track(run);
   }
 }
