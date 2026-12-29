@@ -198,12 +198,19 @@ export function computeNextItemZoomLevel(
   if (item && !item.hasMoreFromPoints) {
     return current;
   }
-  if (item && (!item.hasMoreFromBrief || !item.secondSentence)) {
-    // Either 2 sentences only (`Brief` === `Full`) or 1 sentence + code/screenshot (`Points` prose === `Brief` prose).
+  if (item && !item.hasMoreFromBrief) {
+    // 2-sentence item with zero 3rd+ sentences, code blocks, or screenshots (`Brief` === `Full`).
     if (current === "points") {
-      return !item.hasMoreFromBrief && globalZoomLevel === "brief" ? "brief" : "full";
+      return globalZoomLevel === "brief" ? "brief" : "full";
     }
     return "points";
+  }
+  if (item && !item.secondSentence) {
+    // 1-sentence item + code/screenshot (`Points` prose === `Brief` prose, media shown at `Full`).
+    if (current === "full") {
+      return globalZoomLevel === "brief" ? "brief" : "points";
+    }
+    return "full";
   }
   if (current === "points") {
     return "brief";

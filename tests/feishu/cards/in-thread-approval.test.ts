@@ -212,6 +212,28 @@ title: "滑动翻页"
     );
     expect(cjkParsed.items[1]?.secondSentence).toContain("否则 iOS Safari 点击按钮后打不开文件选择器。");
     expect(cjkParsed.items[1]?.hasMoreFromBrief).toBe(true);
+
+    // Regression: multi-backtick inline code spans and HTML character entities (`&amp; `, `&lt; `, `&#39; `)
+    // MUST NOT be cleaved mid-span or mid-entity by `splitAtTopLevelSemicolon`!
+    const multiTickAndEntityMd = `# Safe Semicolon Boundaries
+
+Ensure inline code and HTML entities stay intact.
+
+1. Escape nested backticks in inline code spans such as \`\`const a = 1; const b = 2;\`\` before emitting CardKit markdown. Keep Markdown bold balanced.
+2. Enforce strict tenant &amp; user RBAC checks across every approval callback endpoint. Reject outsiders cleanly.
+3. Guard CardKit tag counts &lt; 200 elements &amp; &#39;schema&#39; === &#x27;2.0&#x27; when rendering inline screenshots. Coalesce overflow items gracefully.
+`;
+    const safeParsed = parseReviewMarkdown(multiTickAndEntityMd);
+    expect(safeParsed.items[0]?.point).toBe(
+      "Escape nested backticks in inline code spans such as ``const a = 1; const b = 2;`` before emitting CardKit markdown.",
+    );
+    expect(safeParsed.items[0]?.secondSentence).toBe("Keep Markdown bold balanced.");
+    expect(safeParsed.items[1]?.point).toBe(
+      "Enforce strict tenant &amp; user RBAC checks across every approval callback endpoint.",
+    );
+    expect(safeParsed.items[2]?.point).toBe(
+      "Guard CardKit tag counts &lt; 200 elements &amp; &#39;schema&#39; === &#x27;2.0&#x27; when rendering inline screenshots.",
+    );
   });
 
   it("cycles per-item clicks across all 3 TextFold levels (Points -> Brief -> Full -> Points), skips duplicate levels on 2-sentence items, omits click callbacks on 1-sentence items, renders zero Out of scope sub-blocks, and preserves 3-level cycling across global modes and post-Approve", async () => {
@@ -459,6 +481,41 @@ Revision: Tightened sentence folding
     });
     expect(oneSentCtrl.getItemLevels()).toEqual({ 0: "full" });
     expect(JSON.stringify(oneSentClick1.card?.data)).toContain("img_1sent");
+
+    // At global `Brief`, clicking a 1-sentence + screenshot item unfolds `Brief -> Full` (revealing `img_1sent`)
+    // and clicking again folds back `Full -> Brief` (clearing `itemLevels` with zero dead click)!
+    await oneSentCtrl.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.SET_ZOOM, zoomLevel: "brief" } },
+    });
+    expect(oneSentCtrl.getZoomLevel()).toBe("brief");
+    expect(oneSentCtrl.getItemLevels()).toEqual({});
+    const oneSentBriefClick1 = await oneSentCtrl.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 0,
+          zoomLevel: "brief",
+          itemLevels: {},
+        },
+      },
+    });
+    expect(oneSentCtrl.getItemLevels()).toEqual({ 0: "full" });
+    expect(JSON.stringify(oneSentBriefClick1.card?.data)).toContain("img_1sent");
+    const oneSentBriefClick2 = await oneSentCtrl.handleCardAction({
+      operator: { open_id: "ou_regular_member" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 0,
+          zoomLevel: "brief",
+          itemLevels: { "0": "full" },
+        },
+      },
+    });
+    expect(oneSentCtrl.getItemLevels()).toEqual({});
+    expect(JSON.stringify(oneSentBriefClick2.card?.data)).not.toContain("img_1sent");
 
     // 2d. Legacy `openItems: [1]` callback from a pre-upgrade card folds cleanly back to `Points`!
     const legacyFoldBack = await controller.handleCardAction({

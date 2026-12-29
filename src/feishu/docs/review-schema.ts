@@ -100,24 +100,15 @@ function parseInlineYamlArray(raw: string): string[] {
 interface ExtractedFrontmatter {
   readonly title?: string;
   readonly goal?: string;
-  readonly outOfScope: string[];
-  readonly removedOrBreaking: string[];
-  readonly revisionDeltas: string[];
   readonly blockingFindings: string[];
   readonly bodyLines: string[];
 }
 
 function extractOptionalFrontmatter(lines: readonly string[]): ExtractedFrontmatter {
-  const outOfScope: string[] = [];
-  const removedOrBreaking: string[] = [];
-  const revisionDeltas: string[] = [];
   const blockingFindings: string[] = [];
 
   if ((lines[0] ?? "").trim() !== "---") {
     return {
-      outOfScope,
-      removedOrBreaking,
-      revisionDeltas,
       blockingFindings,
       bodyLines: [...lines],
     };
@@ -132,9 +123,6 @@ function extractOptionalFrontmatter(lines: readonly string[]): ExtractedFrontmat
   }
   if (endIdx === -1) {
     return {
-      outOfScope,
-      removedOrBreaking,
-      revisionDeltas,
       blockingFindings,
       bodyLines: [...lines],
     };
@@ -142,7 +130,7 @@ function extractOptionalFrontmatter(lines: readonly string[]): ExtractedFrontmat
 
   let title: string | undefined;
   let goal: string | undefined;
-  let activeList: string[] | null = null;
+  let activeList: "blocking" | "ignore" | null = null;
 
   for (let i = 1; i < endIdx; i += 1) {
     const line = lines[i] ?? "";
@@ -152,9 +140,11 @@ function extractOptionalFrontmatter(lines: readonly string[]): ExtractedFrontmat
     }
     const listBullet = /^-\s+(.+)$/.exec(trimmed);
     if (listBullet && activeList) {
-      const val = unquoteYamlScalar(listBullet[1] ?? "");
-      if (val) {
-        activeList.push(val);
+      if (activeList === "blocking") {
+        const val = unquoteYamlScalar(listBullet[1] ?? "");
+        if (val) {
+          blockingFindings.push(val);
+        }
       }
       continue;
     }
@@ -173,33 +163,24 @@ function extractOptionalFrontmatter(lines: readonly string[]): ExtractedFrontmat
     } else if (key === "goal") {
       const val = unquoteYamlScalar(rest);
       if (val) goal = val;
-    } else if (key === "outOfScope" || key === "out_of_scope") {
-      if (rest) {
-        outOfScope.push(...parseInlineYamlArray(rest));
-      } else {
-        activeList = outOfScope;
-      }
     } else if (
+      key === "outOfScope" ||
+      key === "out_of_scope" ||
       key === "removedOrBreaking" ||
       key === "removed_or_breaking" ||
-      key === "breaking"
+      key === "breaking" ||
+      key === "revisionDeltas" ||
+      key === "revision_deltas" ||
+      key === "revision"
     ) {
-      if (rest) {
-        removedOrBreaking.push(...parseInlineYamlArray(rest));
-      } else {
-        activeList = removedOrBreaking;
-      }
-    } else if (key === "revisionDeltas" || key === "revision_deltas" || key === "revision") {
-      if (rest) {
-        revisionDeltas.push(...parseInlineYamlArray(rest));
-      } else {
-        activeList = revisionDeltas;
+      if (!rest) {
+        activeList = "ignore";
       }
     } else if (key === "blocking" || key === "blockingFindings" || key === "blocking_findings") {
       if (rest) {
         blockingFindings.push(...parseInlineYamlArray(rest));
       } else {
-        activeList = blockingFindings;
+        activeList = "blocking";
       }
     }
   }
@@ -207,9 +188,6 @@ function extractOptionalFrontmatter(lines: readonly string[]): ExtractedFrontmat
   return {
     ...(title ? { title } : {}),
     ...(goal ? { goal } : {}),
-    outOfScope,
-    removedOrBreaking,
-    revisionDeltas,
     blockingFindings,
     bodyLines: lines.slice(endIdx + 1),
   };
@@ -322,63 +300,97 @@ function joinClauseRemainder(left: string, right: string): string {
   return endsCjkPunct && startsCjk ? `${a}${b}` : `${a} ${b}`;
 }
 
+const HTML_ENTITY_AT_END_RE = /&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);$/;
+
 /**
- * Splits a compound clause at its first top-level semicolon (`；`, or ASCII `;` followed by whitespace)
- * outside inline code spans, parentheses `()`/`（）`, brackets `[]`, and quotes `""`/`“”`
- * when both halves meet the minimum clause lengths.
+ * Splits a compound clause at its first top-level semicolon (`；`, or ASCII `;` followed by whitespace
+ * that is not terminating an HTML character entity) outside inline code spans (including multi-backtick spans),
+ * parentheses `()`/`（）`, brackets `[]`, and quotes `""`/`“”` when both halves meet the minimum clause lengths.
  */
 function splitAtTopLevelSemicolon(
   text: string,
   minHeadChars: number,
   minRestChars: number,
 ): { readonly head: string; readonly rest: string } | null {
-  let inCode = false;
   let parenDepth = 0;
   let inAsciiDoubleQuote = false;
   let curlyQuoteDepth = 0;
 
-  for (let i = 0; i < text.length; i += 1) {
+  let i = 0;
+  while (i < text.length) {
     const c = text[i] ?? "";
     if (c === "`") {
-      inCode = !inCode;
-      continue;
-    }
-    if (inCode) {
+      let ticks = 1;
+      while (i + ticks < text.length && text[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const delim = "`".repeat(ticks);
+      let searchFrom = i + ticks;
+      let matchedClose = -1;
+      while (searchFrom < text.length) {
+        const idx = text.indexOf(delim, searchFrom);
+        if (idx === -1) {
+          break;
+        }
+        if (text[idx - 1] !== "`" && text[idx + ticks] !== "`") {
+          matchedClose = idx;
+          break;
+        }
+        searchFrom = idx + 1;
+      }
+      if (matchedClose !== -1) {
+        i = matchedClose + ticks;
+      } else {
+        // Unclosed backtick run extends to end of text
+        break;
+      }
       continue;
     }
     if (c === '"' && text[i - 1] !== "\\") {
       inAsciiDoubleQuote = !inAsciiDoubleQuote;
+      i += 1;
       continue;
     }
     if (inAsciiDoubleQuote) {
+      i += 1;
       continue;
     }
     if (c === "“" || c === "「" || c === "『") {
       curlyQuoteDepth += 1;
+      i += 1;
       continue;
     }
     if (c === "”" || c === "」" || c === "』") {
       curlyQuoteDepth = Math.max(0, curlyQuoteDepth - 1);
+      i += 1;
       continue;
     }
     if (curlyQuoteDepth > 0) {
+      i += 1;
       continue;
     }
     if (c === "(" || c === "（" || c === "[") {
       parenDepth += 1;
+      i += 1;
       continue;
     }
     if (c === ")" || c === "）" || c === "]") {
       parenDepth = Math.max(0, parenDepth - 1);
+      i += 1;
       continue;
     }
     if (parenDepth > 0) {
+      i += 1;
       continue;
     }
 
     const isCjkSemi = c === "；";
-    const isAsciiSemiBoundary = c === ";" && /^\s/.test(text.slice(i + 1));
+    const isAsciiSemiBoundary =
+      c === ";" &&
+      /^\s/.test(text.slice(i + 1)) &&
+      !HTML_ENTITY_AT_END_RE.test(text.slice(0, i + 1));
     if (!isCjkSemi && !isAsciiSemiBoundary) {
+      i += 1;
       continue;
     }
 
@@ -390,6 +402,7 @@ function splitAtTopLevelSemicolon(
         rest: rawRest,
       };
     }
+    i += 1;
   }
 
   return null;
@@ -565,9 +578,6 @@ export function parseReviewMarkdown(
   const fm = extractOptionalFrontmatter(normalized.split("\n"));
 
   let title = fm.title?.trim() ?? "";
-  const outOfScope = [...fm.outOfScope];
-  const removedOrBreaking = [...fm.removedOrBreaking];
-  const revisionDeltas = [...fm.revisionDeltas];
   const blockingFindings = [...fm.blockingFindings];
   const goalParagraphs: string[] = [];
   if (fm.goal?.trim()) {
@@ -580,28 +590,11 @@ export function parseReviewMarkdown(
   let currentLeadPara: string[] = [];
 
   const tryConsumeMetadataLine = (candidate: string): boolean => {
-    const outMatch =
-      /^(?:>\s*)?(?:[-*]\s+)?(?:\*\*)?(?:out\s+of\s+scope|不在范围内)(?:\*\*)?\s*[:：]\s*(.+)$/i.exec(
+    if (
+      /^(?:>\s*)?(?:[-*]\s+)?(?:\*\*)?(?:out\s+of\s+scope|不在范围内|removed\s*\/\s*breaking|removed|breaking|移除\/破坏性变更|破坏性变更|revision(?:\s+delta)?(?:\s*\([^)]*\))?|本轮修改|修订说明)(?:\*\*)?\s*[:：]\s*(.+)$/i.test(
         candidate,
-      );
-    if (outMatch?.[1]) {
-      outOfScope.push(...splitSemicolonList(outMatch[1]));
-      return true;
-    }
-    const breakMatch =
-      /^(?:>\s*)?(?:[-*]\s+)?(?:\*\*)?(?:removed\s*\/\s*breaking|removed|breaking|移除\/破坏性变更|破坏性变更)(?:\*\*)?\s*[:：]\s*(.+)$/i.exec(
-        candidate,
-      );
-    if (breakMatch?.[1]) {
-      removedOrBreaking.push(...splitSemicolonList(breakMatch[1]));
-      return true;
-    }
-    const revMatch =
-      /^(?:>\s*)?(?:[-*]\s+)?(?:\*\*)?(?:revision(?:\s+delta)?(?:\s*\([^)]*\))?|本轮修改|修订说明)(?:\*\*)?\s*[:：]\s*(.+)$/i.exec(
-        candidate,
-      );
-    if (revMatch?.[1]) {
-      revisionDeltas.push(...splitSemicolonList(revMatch[1]));
+      )
+    ) {
       return true;
     }
     const blockMatch =
