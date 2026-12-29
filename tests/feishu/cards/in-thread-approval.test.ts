@@ -213,25 +213,32 @@ title: "滑动翻页"
     expect(cjkParsed.items[1]?.secondSentence).toContain("否则 iOS Safari 点击按钮后打不开文件选择器。");
     expect(cjkParsed.items[1]?.hasMoreFromBrief).toBe(true);
 
-    // Regression: multi-backtick inline code spans and HTML character entities (`&amp; `, `&lt; `, `&#39; `)
-    // MUST NOT be cleaved mid-span or mid-entity by `splitAtTopLevelSemicolon`!
+    // Regression: multi-backtick inline code spans (including spans wrapping literal backticks or periods)
+    // and HTML character entities (`&amp; `, `&lt; `, `&#39; `) MUST NOT be cleaved or corrupted!
     const multiTickAndEntityMd = `# Safe Semicolon Boundaries
 
 Ensure inline code and HTML entities stay intact.
 
-1. Escape nested backticks in inline code spans such as \`\`const a = 1; const b = 2;\`\` before emitting CardKit markdown. Keep Markdown bold balanced.
-2. Enforce strict tenant &amp; user RBAC checks across every approval callback endpoint. Reject outsiders cleanly.
-3. Guard CardKit tag counts &lt; 200 elements &amp; &#39;schema&#39; === &#x27;2.0&#x27; when rendering inline screenshots. Coalesce overflow items gracefully.
+1. Escape nested backticks in inline code spans such as \`\`const a = 1; const b = 2;\`\` and \`\`const msg = "Hi. Bye";\`\` before emitting CardKit markdown. Keep Markdown bold balanced. Verify schema passes.
+2. Escape stray backtick tokens such as \`\`foo \` bar\`\` before building CardKit elements；随后校验 \`schema: "2.0"\` 字段。最后确认卡片渲染通过。
+3. Enforce strict tenant &amp; user RBAC checks across every approval callback endpoint. Reject outsiders cleanly.
+4. Guard CardKit tag counts &lt; 200 elements &amp; &#39;schema&#39; === &#x27;2.0&#x27; when rendering inline screenshots. Coalesce overflow items gracefully.
 `;
     const safeParsed = parseReviewMarkdown(multiTickAndEntityMd);
     expect(safeParsed.items[0]?.point).toBe(
-      "Escape nested backticks in inline code spans such as ``const a = 1; const b = 2;`` before emitting CardKit markdown.",
+      "Escape nested backticks in inline code spans such as ``const a = 1; const b = 2;`` and ``const msg = \"Hi. Bye\";`` before emitting CardKit markdown.",
     );
     expect(safeParsed.items[0]?.secondSentence).toBe("Keep Markdown bold balanced.");
+    expect(safeParsed.items[0]?.hasMoreFromBrief).toBe(true);
     expect(safeParsed.items[1]?.point).toBe(
+      "Escape stray backtick tokens such as ``foo ` bar`` before building CardKit elements；",
+    );
+    expect(safeParsed.items[1]?.secondSentence).toBe("随后校验 `schema: \"2.0\"` 字段。");
+    expect(safeParsed.items[1]?.hasMoreFromBrief).toBe(true);
+    expect(safeParsed.items[2]?.point).toBe(
       "Enforce strict tenant &amp; user RBAC checks across every approval callback endpoint.",
     );
-    expect(safeParsed.items[2]?.point).toBe(
+    expect(safeParsed.items[3]?.point).toBe(
       "Guard CardKit tag counts &lt; 200 elements &amp; &#39;schema&#39; === &#x27;2.0&#x27; when rendering inline screenshots.",
     );
   });
@@ -838,9 +845,32 @@ Revision: Tightened sentence folding
       zoomLevel: "full",
     });
     assertValidCardV2Schema(heavyFullCard);
-    expect(JSON.stringify(heavyFullCard)).toContain(
+    const heavyFullJson = JSON.stringify(heavyFullCard);
+    expect(heavyFullJson).toContain(
       "<font color='grey'>**Acceptance Checks** · 35</font>",
     );
+    expect(heavyFullJson).toContain(
+      "Reply with item # in thread to request changes",
+    );
+    expect(heavyFullJson).not.toContain("Click any item to cycle detail");
     expect(countCardKitTagNodes(heavyFullCard)).toBeLessThanOrEqual(MAX_CARDKIT_V2_TAG_NODES);
+
+    // Verify Chinese review Markdown keeps framework UI chrome 100% English (zero Chinese footer hint)!
+    const cjkReviewCard = buildMaintainerApprovalCard({
+      approvalSessionId: "sess_cjk_chrome",
+      projectId: "demo-app",
+      taskSlug: "reader-swipe-page-turn",
+      phase: "plan",
+      revisionRound: 2,
+      reviewSubmission: parseReviewMarkdown(
+        "# 滑动翻页\n\n增加触屏与触控板横向翻页。\n\n1. 注入触屏左右滑监听。使用被动监听避免阻塞纵向滚动。实测 60px 阈值稳定触发。\n",
+      ),
+    });
+    const cjkChromeJson = JSON.stringify(cjkReviewCard);
+    expect(cjkChromeJson).toContain(
+      "Click any item to cycle detail · reply with item # to request changes",
+    );
+    expect(cjkChromeJson).not.toContain("点击任意条目");
+    expect(cjkChromeJson).not.toContain("在话题回复编号");
   });
 });

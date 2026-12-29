@@ -369,10 +369,6 @@ function stripOuterBold(text: string): string {
   return trimmed;
 }
 
-function containsCjk(text: string): boolean {
-  return /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/.test(text);
-}
-
 export function resolveFoldItems(
   params: Pick<
     MaintainerApprovalCardBuildParams,
@@ -816,11 +812,10 @@ function buildFoldableItemsElements(params: {
 function buildApprovalActionRow(params: {
   readonly riskTier: RiskTier;
   readonly overrideConfirmStep?: boolean;
-  readonly isCjk: boolean;
   readonly showFoldHint: boolean;
   readonly basePayload: Record<string, unknown>;
 }): CardKitV2Element {
-  const { riskTier, overrideConfirmStep, isCjk, showFoldHint, basePayload } = params;
+  const { riskTier, overrideConfirmStep, showFoldHint, basePayload } = params;
 
   if (riskTier === "red" && overrideConfirmStep) {
     return {
@@ -949,12 +944,8 @@ function buildApprovalActionRow(params: {
         };
 
   const hintText = showFoldHint
-    ? isCjk
-      ? "<font color='grey'>点击任意条目切换摘要/全文 · 在话题回复编号即可提修改意见</font>"
-      : "<font color='grey'>Click any item to cycle detail · reply with item # to request changes</font>"
-    : isCjk
-      ? "<font color='grey'>在话题回复编号即可提修改意见</font>"
-      : "<font color='grey'>Reply with item # in thread to request changes</font>";
+    ? "<font color='grey'>Click any item to cycle detail · reply with item # to request changes</font>"
+    : "<font color='grey'>Reply with item # in thread to request changes</font>";
 
   return {
     tag: "column_set",
@@ -1182,16 +1173,15 @@ export function buildMaintainerApprovalCard(
     });
   }
 
-  const isCjk = containsCjk(
-    `${params.reviewSubmission?.title ?? ""} ${params.reviewSubmission?.goal ?? ""} ${items.map((i) => i.point).join(" ")}`,
+  const hasCoalescedItems = elements.some(
+    (el) => "element_id" in el && el.element_id === "tf_coalesced_md",
   );
-  const anyCyclable = items.some((i) => i.hasMoreFromPoints);
+  const anyCyclable = !hasCoalescedItems && items.some((i) => i.hasMoreFromPoints);
 
   elements.push(
     buildApprovalActionRow({
       riskTier,
       overrideConfirmStep: params.overrideConfirmStep,
-      isCjk,
       showFoldHint: anyCyclable,
       basePayload,
     }),

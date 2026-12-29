@@ -10,6 +10,7 @@ Clicking a numbered item on an in-thread TextFold Approval Card previously toggl
 
 ## Out of Scope
 
+- Framework UI chrome i18n (all CardKit buttons, badges, section subheadings, and footer hints remain English-only; localized prose applies strictly to agent-authored review Markdown and chat replies).
 - Downgrading CardKit JSON 2.0 (`update_multi: true`) Approval Cards to 2-state `collapsible_panel` drawers or legacy Card JSON 1.0 (`update_multi: false` is prohibited by Feishu CardKit 2.0 `300302`, and `ephemeral/v1/send` is unsupported inside sub-threads).
 - Modifying `proposal.md`'s `## Out of Scope` section inside `<worktree>/spec/changes/<slug>/proposal.md` or altering the functional `Blocking:` 2-step red-override gate.
 

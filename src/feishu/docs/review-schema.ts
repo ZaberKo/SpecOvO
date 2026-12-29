@@ -1,4 +1,4 @@
-import { firstSentence } from "../cards/textfold.js";
+import { firstSentence, scanInlineMarkdownBalance } from "../cards/textfold.js";
 import type { GateKind } from "../types.js";
 
 export type ApprovalPhase = "plan" | "acceptance";
@@ -280,12 +280,13 @@ function extractImagesFromLineOutsideCode(
 }
 
 function balanceInlineSpans(s: string): string {
+  const { unclosedCodeDelim, boldDelimsOutsideCode } = scanInlineMarkdownBalance(s);
   let out = s;
-  if ((out.match(/\*\*/g) ?? []).length % 2) {
-    out += "**";
+  if (unclosedCodeDelim) {
+    out += unclosedCodeDelim;
   }
-  if ((out.match(/`/g) ?? []).length % 2) {
-    out += "`";
+  if (boldDelimsOutsideCode % 2 === 1) {
+    out += "**";
   }
   return out;
 }

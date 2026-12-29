@@ -129,15 +129,63 @@ export function blocks(md: string): TextFoldBlock[] {
 }
 
 /**
- * Closes any bold (`**`) or inline code (`` ` ``) span that a sentence cut left open.
+ * Scans inline backtick code spans using CommonMark `N`-backtick delimiter matching,
+ * returning any trailing unclosed backtick delimiter (if present) plus the count of
+ * `**` bold delimiters appearing strictly outside inline code spans.
+ */
+export function scanInlineMarkdownBalance(s: string): {
+  readonly unclosedCodeDelim: string | null;
+  readonly boldDelimsOutsideCode: number;
+} {
+  let boldDelimsOutsideCode = 0;
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === "`") {
+      let ticks = 1;
+      while (i + ticks < s.length && s[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const delim = "`".repeat(ticks);
+      let searchFrom = i + ticks;
+      let matchedClose = -1;
+      while (searchFrom < s.length) {
+        const idx = s.indexOf(delim, searchFrom);
+        if (idx === -1) {
+          break;
+        }
+        if (s[idx - 1] !== "`" && s[idx + ticks] !== "`") {
+          matchedClose = idx;
+          break;
+        }
+        searchFrom = idx + 1;
+      }
+      if (matchedClose !== -1) {
+        i = matchedClose + ticks;
+        continue;
+      }
+      return { unclosedCodeDelim: delim, boldDelimsOutsideCode };
+    }
+    if (s[i] === "*" && s[i + 1] === "*") {
+      boldDelimsOutsideCode += 1;
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return { unclosedCodeDelim: null, boldDelimsOutsideCode };
+}
+
+/**
+ * Closes any bold (`**`) or inline code (`N`-backtick) span that a sentence cut left open.
  */
 function balance(s: string): string {
+  const { unclosedCodeDelim, boldDelimsOutsideCode } = scanInlineMarkdownBalance(s);
   let out = s;
-  if ((out.match(/\*\*/g) ?? []).length % 2) {
-    out += "**";
+  if (unclosedCodeDelim) {
+    out += unclosedCodeDelim;
   }
-  if ((out.match(/`/g) ?? []).length % 2) {
-    out += "`";
+  if (boldDelimsOutsideCode % 2 === 1) {
+    out += "**";
   }
   return out;
 }
@@ -153,32 +201,53 @@ function cut(text: string, at: number): { head: string; more: boolean; rest: str
 
 /**
  * Extract the text's first sentence and whether more follows it.
- * Inline code spans are never cut; Chinese/Japanese stops (`。！？`) end a sentence
- * without requiring a trailing space; decimals (`3.5`), identifiers (`a.b`), ellipses,
- * and common abbreviations (`e.g.`, `i.e.`, `etc.`) are preserved.
+ * Single- and multi-backtick inline code spans are never cut; Chinese/Japanese stops (`。！？`)
+ * end a sentence without requiring a trailing space; decimals (`3.5`), identifiers (`a.b`),
+ * ellipses, and common abbreviations (`e.g.`, `i.e.`, `etc.`) are preserved.
  */
 export function firstSentence(text: string): { head: string; more: boolean; rest: string } {
-  let inCode = false;
-  for (let i = 0; i < text.length; i += 1) {
+  let i = 0;
+  while (i < text.length) {
     const c = text[i] ?? "";
     if (c === "`") {
-      inCode = !inCode;
-      continue;
-    }
-    if (inCode) {
-      continue;
+      let ticks = 1;
+      while (i + ticks < text.length && text[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const delim = "`".repeat(ticks);
+      let searchFrom = i + ticks;
+      let matchedClose = -1;
+      while (searchFrom < text.length) {
+        const idx = text.indexOf(delim, searchFrom);
+        if (idx === -1) {
+          break;
+        }
+        if (text[idx - 1] !== "`" && text[idx + ticks] !== "`") {
+          matchedClose = idx;
+          break;
+        }
+        searchFrom = idx + 1;
+      }
+      if (matchedClose !== -1) {
+        i = matchedClose + ticks;
+        continue;
+      }
+      break;
     }
     if ("。！？".includes(c)) {
       return cut(text, i + 1);
     }
     if (!".!?".includes(c)) {
+      i += 1;
       continue;
     }
     const after = /^([*_)"'”’\]]*)(\s+|$)/.exec(text.slice(i + 1));
     if (!after) {
+      i += 1;
       continue;
     }
     if (ABBREV.test(text.slice(0, i + 1))) {
+      i += 1;
       continue;
     }
     return cut(text, i + 1 + (after[1] ?? "").length);
